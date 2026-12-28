@@ -1555,6 +1555,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-sound-opl4"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "wasmulator-sound-opll"
 version = "0.1.0"
 dependencies = [
@@ -1566,6 +1575,15 @@ name = "wasmulator-sound-psg"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "wasmulator-sound-y8950"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

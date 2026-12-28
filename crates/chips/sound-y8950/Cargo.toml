@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "wasmulator-sound-y8950"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room Yamaha Y8950 (MSX-AUDIO) OPL1 FM + 4-bit Delta-T ADPCM synthesizer core for wasmulator"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+serde_json = { workspace = true }
