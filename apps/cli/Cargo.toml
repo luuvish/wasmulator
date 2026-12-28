@@ -22,6 +22,7 @@ tui-audio = ["dep:cpal"]
 wasmulator-core-api = { workspace = true }
 wasmulator-runtime-common = { workspace = true }
 wasmulator-nes = { workspace = true }
+wasmulator-msx = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 miniz_oxide = { workspace = true }

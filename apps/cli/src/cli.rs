@@ -50,13 +50,35 @@ pub struct RunArgs {
     #[arg(long)]
     pub system: String,
 
-    /// Path to primary ROM / disc / cartridge image.
+    /// Path to primary ROM / disc / cartridge image (optional for BIOS-only or floppy/tape MSX boots).
+    /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
+    /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     #[arg(long)]
-    pub media: PathBuf,
+    pub media: Option<PathBuf>,
+
+    /// Optional Cartridge Slot B image (MSX slot 1).
+    #[arg(long)]
+    pub cart_b: Option<PathBuf>,
+
+    /// Optional Floppy Drive A `.dsk` image (MSX slot 2, mounted writable when permitted).
+    #[arg(long)]
+    pub floppy_a: Option<PathBuf>,
+
+    /// Optional Floppy Drive B `.dsk` image (MSX slot 3, mounted writable when permitted).
+    #[arg(long)]
+    pub floppy_b: Option<PathBuf>,
+
+    /// Optional Cassette Deck `.cas` image (MSX slot 4).
+    #[arg(long)]
+    pub cassette: Option<PathBuf>,
 
     /// Optional path to user-supplied BIOS / firmware image (repeatable, `path` or `slot=path`).
     #[arg(long)]
     pub bios: Vec<String>,
+
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
+    #[arg(long)]
+    pub profile: Option<String>,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -116,13 +138,37 @@ pub struct BenchArgs {
     #[arg(long)]
     pub system: String,
 
-    /// Path to benchmark ROM / media image.
+    /// Path to benchmark ROM / media image (optional for BIOS-only or floppy/tape MSX boots).
     #[arg(long)]
-    pub media: PathBuf,
+    pub media: Option<PathBuf>,
 
-    /// Optional path to user-supplied BIOS / firmware image.
+    /// Optional Cartridge Slot B image (MSX slot 1).
+    #[arg(long)]
+    pub cart_b: Option<PathBuf>,
+
+    /// Optional Floppy Drive A `.dsk` image (MSX slot 2).
+    #[arg(long)]
+    pub floppy_a: Option<PathBuf>,
+
+    /// Optional Floppy Drive B `.dsk` image (MSX slot 3).
+    #[arg(long)]
+    pub floppy_b: Option<PathBuf>,
+
+    /// Optional Cassette Deck `.cas` image (MSX slot 4).
+    #[arg(long)]
+    pub cassette: Option<PathBuf>,
+
+    /// Optional path to user-supplied BIOS / firmware image (repeatable, `path` or `slot=path`).
     #[arg(long)]
     pub bios: Vec<String>,
+
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Optional region hint (`ntsc` or `pal`).
+    #[arg(long)]
+    pub region: Option<String>,
 
     /// Number of measured video frames.
     #[arg(long, default_value_t = 1200)]
@@ -198,13 +244,37 @@ pub struct DebugArgs {
     #[arg(long)]
     pub system: String,
 
-    /// Path to ROM / media image.
+    /// Path to ROM / media image (optional for BIOS-only or floppy/tape MSX boots).
     #[arg(long)]
-    pub media: PathBuf,
+    pub media: Option<PathBuf>,
 
-    /// Optional path to user-supplied BIOS / firmware image.
+    /// Optional Cartridge Slot B image (MSX slot 1).
+    #[arg(long)]
+    pub cart_b: Option<PathBuf>,
+
+    /// Optional Floppy Drive A `.dsk` image (MSX slot 2, mounted writable when permitted).
+    #[arg(long)]
+    pub floppy_a: Option<PathBuf>,
+
+    /// Optional Floppy Drive B `.dsk` image (MSX slot 3, mounted writable when permitted).
+    #[arg(long)]
+    pub floppy_b: Option<PathBuf>,
+
+    /// Optional Cassette Deck `.cas` image (MSX slot 4).
+    #[arg(long)]
+    pub cassette: Option<PathBuf>,
+
+    /// Optional path to user-supplied BIOS / firmware image (repeatable, `path` or `slot=path`).
     #[arg(long)]
     pub bios: Vec<String>,
+
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Optional region hint (`ntsc` or `pal`).
+    #[arg(long)]
+    pub region: Option<String>,
 
     /// Optional GDB Remote Serial Protocol listen address (`host:port`, e.g. `127.0.0.1:2345`).
     #[arg(long)]
@@ -230,13 +300,37 @@ pub struct TuiArgs {
     #[arg(long)]
     pub system: String,
 
-    /// Path to ROM / media image.
+    /// Path to ROM / media image (optional for BIOS-only or floppy/tape MSX boots).
     #[arg(long)]
-    pub media: PathBuf,
+    pub media: Option<PathBuf>,
 
-    /// Optional path to user-supplied BIOS / firmware image.
+    /// Optional Cartridge Slot B image (MSX slot 1).
+    #[arg(long)]
+    pub cart_b: Option<PathBuf>,
+
+    /// Optional Floppy Drive A `.dsk` image (MSX slot 2, mounted writable when permitted).
+    #[arg(long)]
+    pub floppy_a: Option<PathBuf>,
+
+    /// Optional Floppy Drive B `.dsk` image (MSX slot 3, mounted writable when permitted).
+    #[arg(long)]
+    pub floppy_b: Option<PathBuf>,
+
+    /// Optional Cassette Deck `.cas` image (MSX slot 4).
+    #[arg(long)]
+    pub cassette: Option<PathBuf>,
+
+    /// Optional path to user-supplied BIOS / firmware image (repeatable, `path` or `slot=path`).
     #[arg(long)]
     pub bios: Vec<String>,
+
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Optional region hint (`ntsc` or `pal`).
+    #[arg(long)]
+    pub region: Option<String>,
 
     /// Terminal graphics protocol (`auto`, `kitty`, `sixel`, `halfblock`).
     #[arg(long, value_enum, default_value_t = GraphicsModeArg::Auto)]
@@ -284,6 +378,29 @@ pub fn parse_bios_specs(specs: &[String]) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// Collects optional MSX / multi-slot CLI media flags into `(slot_id, PathBuf)` pairs.
+pub fn collect_extra_media_slots(
+    cart_b: Option<&PathBuf>,
+    floppy_a: Option<&PathBuf>,
+    floppy_b: Option<&PathBuf>,
+    cassette: Option<&PathBuf>,
+) -> Vec<(u8, PathBuf)> {
+    let mut slots = Vec::new();
+    if let Some(p) = cart_b {
+        slots.push((1, p.clone()));
+    }
+    if let Some(p) = floppy_a {
+        slots.push((2, p.clone()));
+    }
+    if let Some(p) = floppy_b {
+        slots.push((3, p.clone()));
+    }
+    if let Some(p) = cassette {
+        slots.push((4, p.clone()));
+    }
+    slots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,15 +430,57 @@ mod tests {
 
         let cli = Cli::try_parse_from([
             "wasmulator",
+            "run",
+            "--system",
+            "msx",
+            "--profile",
+            "korean-msx2plus",
+            "--region",
+            "pal",
+            "--bios",
+            "cbios_main=main.rom",
+            "--bios",
+            "cbios_logo=logo.rom",
+            "--cart-b",
+            "scc.rom",
+            "--floppy-a",
+            "disk_a.dsk",
+            "--floppy-b",
+            "disk_b.dsk",
+            "--cassette",
+            "tape.cas",
+            "--frames",
+            "60",
+        ])
+        .unwrap();
+        let Command::Run(msx_run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(msx_run.profile.as_deref(), Some("korean-msx2plus"));
+        assert_eq!(msx_run.region.as_deref(), Some("pal"));
+        assert!(msx_run.media.is_none());
+        assert_eq!(msx_run.cart_b, Some(PathBuf::from("scc.rom")));
+        assert_eq!(msx_run.floppy_a, Some(PathBuf::from("disk_a.dsk")));
+        assert_eq!(msx_run.floppy_b, Some(PathBuf::from("disk_b.dsk")));
+        assert_eq!(msx_run.cassette, Some(PathBuf::from("tape.cas")));
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
             "bench",
             "--system",
-            "nes",
+            "msx",
+            "--profile",
+            "msx2plus",
+            "--region",
+            "ntsc",
+            "--bios",
+            "cbios_main=cbios.rom",
             "--media",
-            "nestest.nes",
+            "msxdiag.rom",
             "--frames",
-            "1200",
+            "600",
             "--warmup",
-            "120",
+            "60",
             "--json-out",
             "bench.json",
         ])
@@ -362,9 +521,13 @@ mod tests {
             "wasmulator",
             "debug",
             "--system",
-            "nes",
+            "msx",
+            "--profile",
+            "msx2",
+            "--region",
+            "ntsc",
             "--media",
-            "game.nes",
+            "game.rom",
             "--gdb",
             "127.0.0.1:2345",
         ])
@@ -375,9 +538,13 @@ mod tests {
             "wasmulator",
             "tui",
             "--system",
-            "nes",
+            "msx",
+            "--profile",
+            "msx2plus",
+            "--region",
+            "ntsc",
             "--media",
-            "game.nes",
+            "game.rom",
             "--graphics",
             "halfblock",
             "--mute",

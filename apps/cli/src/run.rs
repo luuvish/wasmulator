@@ -14,7 +14,7 @@ use wasmulator_runtime_common::{
     WMOV_MAGIC,
 };
 
-use crate::cli::{parse_bios_specs, parse_system_id, RunArgs};
+use crate::cli::{collect_extra_media_slots, parse_bios_specs, parse_system_id, RunArgs};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
 use crate::media_io::{surface_to_rgba, write_rgba_png, write_wav_stereo_pcm16};
@@ -94,6 +94,30 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[3] & 0xFF,
             rec.flags & 0xFF,
         ),
+        SystemId::Msx => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"af\":\"0x{:04X}\",\"bc\":\"0x{:04X}\",\"de\":\"0x{:04X}\",\"hl\":\"0x{:04X}\",\"ix\":\"0x{:04X}\",\"iy\":\"0x{:04X}\",\"sp\":\"0x{:04X}\",\"af_alt\":\"0x{:04X}\",\"bc_alt\":\"0x{:04X}\",\"de_alt\":\"0x{:04X}\",\"hl_alt\":\"0x{:04X}\",\"i\":\"0x{:02X}\",\"r\":\"0x{:02X}\",\"wz\":\"0x{:04X}\",\"im\":\"0x{:02X}\",\"iff\":\"0x{:02X}\"}},\"flags\":\"0x{:02X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0xFFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFFFF,
+            rec.regs[1] & 0xFFFF,
+            rec.regs[2] & 0xFFFF,
+            rec.regs[3] & 0xFFFF,
+            rec.regs[4] & 0xFFFF,
+            rec.regs[5] & 0xFFFF,
+            rec.regs[6] & 0xFFFF,
+            rec.regs[7] & 0xFFFF,
+            rec.regs[8] & 0xFFFF,
+            rec.regs[9] & 0xFFFF,
+            rec.regs[10] & 0xFFFF,
+            rec.regs[11] & 0xFF,
+            rec.regs[12] & 0xFF,
+            rec.regs[13] & 0xFFFF,
+            rec.regs[14] & 0xFF,
+            rec.regs[15] & 0xFF,
+            rec.flags & 0xFF,
+        ),
         _ => {
             let mut regs_json = String::from("{");
             for (i, &v) in rec.regs.iter().enumerate() {
@@ -149,8 +173,16 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
     let config = MachineLaunchConfig {
         system,
         media_path: args.media.clone(),
+        extra_media_slots: collect_extra_media_slots(
+            args.cart_b.as_ref(),
+            args.floppy_a.as_ref(),
+            args.floppy_b.as_ref(),
+            args.cassette.as_ref(),
+        ),
         bios_slots: parse_bios_specs(&args.bios),
+        profile: args.profile.clone(),
         region: args.region.clone(),
+        writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
     mount_launch_assets(&mut *machine, &config)?;
@@ -343,8 +375,13 @@ mod tests {
         let mut machine = MockMachine::new();
         let args = RunArgs {
             system: String::from("nes"),
-            media: tmp.join("dummy.nes"),
+            media: Some(tmp.join("dummy.nes")),
+            cart_b: None,
+            floppy_a: None,
+            floppy_b: None,
+            cassette: None,
             bios: vec![],
+            profile: None,
             frames: Some(5),
             movie: None,
             record_movie: Some(movie_path.clone()),

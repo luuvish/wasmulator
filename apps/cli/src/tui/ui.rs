@@ -6,6 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use wasmulator_core_api::{KeyboardLayout, SystemId};
 
 use crate::media_io::surface_to_rgba;
 use crate::tui::graphics::{GraphicsProtocol, HalfBlockViewport};
@@ -147,6 +148,30 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         "STUB"
     };
 
+    let kb_badge = if app.has_keyboard {
+        let layout_lbl = match app.keyboard_layout {
+            KeyboardLayout::Intl => "Intl",
+            KeyboardLayout::Jis => "JIS",
+            KeyboardLayout::Korean2Bulsik => "KR2B",
+        };
+        if app.keyboard_capture {
+            Span::styled(
+                format!(" KB:{layout_lbl} [CAP] "),
+                Style::default()
+                    .bg(Color::Blue)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                format!(" KB:{layout_lbl} "),
+                Style::default().fg(Color::LightCyan),
+            )
+        }
+    } else {
+        Span::raw("")
+    };
+
     let line = Line::from(vec![
         Span::styled(
             format!(" wasmulator [{}] ", desc.display_name),
@@ -157,6 +182,7 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         run_badge,
         Span::raw(" "),
         rec_badge,
+        kb_badge,
         Span::raw(format!(
             " {} | GFX:{} | FPS:{:5.1} | {:.2}ms | Slot:{} | Rew:{}f | Aud:{} ",
             app.media_name,
@@ -177,8 +203,14 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
 /// Panel 1: Live Display Viewport + FPS / frame-time bar.
 fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Option<Rect> {
+    let dims = app
+        .framebuffer
+        .meta(0)
+        .filter(|m| m.width > 0 && m.height > 0)
+        .map(|m| format!(" {}x{}", m.width, m.height))
+        .unwrap_or_default();
     let title = format!(
-        " [1] Display Viewport ({}) — Frame #{} | {:.2} ms/f ",
+        " [1] Display Viewport ({}{dims}) — Frame #{} | {:.2} ms/f ",
         app.protocol.label(),
         app.total_frames,
         app.avg_frame_ms()
@@ -230,28 +262,37 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let cache = &app.inspector_cache;
     let mut lines = Vec::new();
 
-    // Register header line(s)
+    // Register header line(s), wrapped cleanly to `inner.width` so all Z80/6502 registers stay visible.
     if cache.registers.is_empty() {
         lines.push(Line::from(Span::styled(
             "DebugInspector not exposed by active core",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
+        let max_cols = usize::from(inner.width).max(32);
         let mut reg_spans = Vec::new();
+        let mut col_used = 0usize;
         for r in &cache.registers {
             let w = ((r.bits as usize).max(4)).div_ceil(4);
+            let label = format!("{}:", r.name);
+            let val = format!("{:0w$X} ", r.value);
+            let token_len = label.len() + val.len();
+            if col_used > 0 && col_used + token_len > max_cols {
+                lines.push(Line::from(std::mem::take(&mut reg_spans)));
+                col_used = 0;
+            }
+            reg_spans.push(Span::styled(label, Style::default().fg(Color::Yellow)));
             reg_spans.push(Span::styled(
-                format!("{}:", r.name),
-                Style::default().fg(Color::Yellow),
-            ));
-            reg_spans.push(Span::styled(
-                format!("{:0w$X} ", r.value),
+                val,
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             ));
+            col_used += token_len;
         }
-        lines.push(Line::from(reg_spans));
+        if !reg_spans.is_empty() {
+            lines.push(Line::from(reg_spans));
+        }
     }
 
     lines.push(Line::from(Span::styled(
@@ -300,7 +341,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Style::default().fg(Color::Gray)
         };
         lines.push(Line::from(Span::styled(
-            format!("{prefix}${:04X}  {:<9} {}", dl.addr, bytes_str, dl.text),
+            format!("{prefix}${:04X}  {:<11} {}", dl.addr, bytes_str, dl.text),
             style,
         )));
     }
@@ -397,13 +438,21 @@ fn render_memory_cheat_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     frame.render_widget(Paragraph::new(cheat_lines), split[1]);
 }
 
-/// Panel 4: PPU / VRAM / Palette / OAM Viewer (`VideoDebugSnapshot`).
+/// Panel 4: PPU / VDP / VRAM / Slots / Palette / OAM Viewer (`VideoDebugSnapshot`).
 fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let v = &app.inspector_cache.video;
-    let title = format!(
-        " [4] PPU / VRAM / Palette / OAM (SL:{:03} DOT:{:03}) ",
-        v.scanline, v.dot
-    );
+    let is_msx = app.machine.descriptor().id == SystemId::Msx;
+    let title = if is_msx {
+        format!(
+            " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
+            v.scanline, v.dot
+        )
+    } else {
+        format!(
+            " [4] PPU / VRAM / Palette / OAM (SL:{:03} DOT:{:03}) ",
+            v.scanline, v.dot
+        )
+    };
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -413,18 +462,55 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
     let mut lines = Vec::new();
 
-    // Extra PPU registers
+    // Decoded MSX Slot/Page Map & Memory Mapper summary when exposed by MsxMachine
+    if is_msx {
+        let find_reg = |name: &str| {
+            v.extra_registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value as u8)
+        };
+        if let Some(pri) = find_reg("PRI_SLOT") {
+            let p0 = pri & 0x03;
+            let p1 = (pri >> 2) & 0x03;
+            let p2 = (pri >> 4) & 0x03;
+            let p3 = (pri >> 6) & 0x03;
+            let fc = find_reg("MAP_FC").unwrap_or(3);
+            let fd = find_reg("MAP_FD").unwrap_or(2);
+            let fe = find_reg("MAP_FE").unwrap_or(1);
+            let ff = find_reg("MAP_FF").unwrap_or(0);
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Slots: P0=S{p0} P1=S{p1} P2=S{p2} P3=S{p3} | Map: FC=${fc:02X} FD=${fd:02X} FE=${fe:02X} FF=${ff:02X}"
+                ),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
+
+    // Extra PPU / VDP registers
     if !v.extra_registers.is_empty() {
         let reg_line: String = v
             .extra_registers
             .iter()
+            .filter(|r| {
+                !is_msx
+                    || !matches!(
+                        r.name.as_ref(),
+                        "PRI_SLOT" | "MAP_FC" | "MAP_FD" | "MAP_FE" | "MAP_FF"
+                    )
+            })
             .map(|r| format!("{}=${:02X}", r.name, r.value))
             .collect::<Vec<_>>()
             .join("  ");
-        lines.push(Line::from(Span::styled(
-            reg_line,
-            Style::default().fg(Color::Yellow),
-        )));
+        if !reg_line.is_empty() {
+            lines.push(Line::from(Span::styled(
+                reg_line,
+                Style::default().fg(Color::Yellow),
+            )));
+        }
     }
 
     // Palette color swatches (up to 32 entries, 16 per row)
@@ -483,7 +569,11 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else {
         app.status_message.clone()
     };
-    let hints = " [Space]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit";
+    let hints = if app.has_keyboard {
+        " [Space]Play [F6]KB-Cap [F11]KB-Layout [F7]Step [F5/F9]Save/Load [r/R]Rew [1-4]Panels [?]Help [q]Quit"
+    } else {
+        " [Space]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
+    };
 
     let lines = vec![
         Line::from(Span::styled(
@@ -496,8 +586,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
-    let w = area.width.min(68);
-    let h = area.height.min(18);
+    let w = area.width.min(72);
+    let h = area.height.min(20);
     let modal = Rect::new(
         area.x + area.width.saturating_sub(w) / 2,
         area.y + area.height.saturating_sub(h) / 2,
@@ -507,11 +597,12 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Clear, modal);
     let text = "\
   Gamepad P1: Arrows=D-Pad  Z=A  X=B  Enter=Start  S=Select\n\
+  MSX Input : F6/Ctrl+K=Toggle Keyboard Capture  F11=Layout (Intl/JIS/KR2B)\n\
   Execution : Space/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
   Rewind/Mov: r=Rewind 1f  R=Rewind 10f  F10=Toggle .wmov Recording\n\
-  Panels    : 1=Viewport  2=CPU/Disasm  3=Memory/Cheats  4=PPU/OAM\n\
+  Panels    : 1=Viewport  2=CPU/Disasm  3=Memory/Cheats  4=PPU/VDP/Slots\n\
   Debugger  : b=Toggle Breakpoint at PC  v=Cycle Memory Region\n\
               PgUp/PgDn=Scroll Hex  g=Goto Hex Address\n\
   RAM Search: 0=Snapshot  ==Exact  +=Inc  -=Dec  !=Changed  c=Add Cheat\n\

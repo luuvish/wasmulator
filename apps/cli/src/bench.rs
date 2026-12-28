@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink};
 use wasmulator_runtime_common::xxhash64;
 
-use crate::cli::{parse_bios_specs, parse_system_id, BenchArgs};
+use crate::cli::{collect_extra_media_slots, parse_bios_specs, parse_system_id, BenchArgs};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, MachineFactory, MachineLaunchConfig};
 use crate::run::allocate_framebuffer;
@@ -53,17 +53,22 @@ pub fn execute_bench(
     let config = MachineLaunchConfig {
         system,
         media_path: args.media.clone(),
+        extra_media_slots: collect_extra_media_slots(
+            args.cart_b.as_ref(),
+            args.floppy_a.as_ref(),
+            args.floppy_b.as_ref(),
+            args.cassette.as_ref(),
+        ),
         bios_slots: parse_bios_specs(&args.bios),
-        region: None,
+        profile: args.profile.clone(),
+        region: args.region.clone(),
+        writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
     mount_launch_assets(&mut *machine, &config)?;
-    let report = bench_machine(
-        &mut *machine,
-        &args.media.display().to_string(),
-        args.frames,
-        args.warmup,
-    )?;
+    let media_label = config.media_display_label();
+    let report = bench_machine(&mut *machine, &media_label, args.frames, args.warmup)?;
+    machine.flush_persistent_storage()?;
 
     if let Some(json_path) = &args.json_out {
         if let Some(parent) = json_path.parent() {

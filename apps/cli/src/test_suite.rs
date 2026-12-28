@@ -7,6 +7,7 @@
 //! - `framebuffer_hash`: `xxHash64` framebuffer check + nametable text fallback
 //! - `[determinism]`: SaveState split-run determinism & Rewind round-trip determinism via `.wmov.jsonl`
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -43,8 +44,23 @@ pub struct SuiteManifest {
 /// Automated SaveState split-run & Rewind round-trip determinism check specification.
 #[derive(Clone, Debug, Deserialize)]
 pub struct DeterminismSpec {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
     pub smoke_rom: String,
     pub smoke_movie: String,
+    #[serde(default)]
+    pub bios: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cart_b: Option<String>,
+    #[serde(default)]
+    pub floppy_a: Option<String>,
+    #[serde(default)]
+    pub floppy_b: Option<String>,
+    #[serde(default)]
+    pub cassette: Option<String>,
     pub total_frames: u64,
     pub save_state_split_frame: u64,
     pub rewind_frames: u64,
@@ -56,9 +72,22 @@ pub struct TestCaseSpec {
     pub name: String,
     pub suite: String,
     pub category: String,
-    pub rom: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub rom: Option<String>,
     #[serde(default)]
     pub region: Option<String>,
+    #[serde(default)]
+    pub bios: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cart_b: Option<String>,
+    #[serde(default)]
+    pub floppy_a: Option<String>,
+    #[serde(default)]
+    pub floppy_b: Option<String>,
+    #[serde(default)]
+    pub cassette: Option<String>,
     pub frames: u64,
     #[serde(default = "default_true")]
     pub required: bool,
@@ -198,7 +227,7 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
     // 1. Prefer an explicit full CPU bus region covering `addr`.
     if let Some(r) = regions.iter().find(|r| {
         let n = r.name.to_ascii_lowercase();
-        (n == "cpu" || n == "cpu_bus" || n == "bus" || n == "system")
+        (n == "cpu" || n == "cpu_bus" || n == "bus" || n == "system" || n == "slots")
             && addr >= r.base_addr
             && addr < r.base_addr.saturating_add(r.size)
     }) {
@@ -256,7 +285,7 @@ pub fn extract_nametable_ascii(inspector: &dyn DebugInspector) -> String {
     let Some(region) = target else {
         return String::new();
     };
-    let len = (region.size as usize).min(4096);
+    let len = (region.size as usize).min(8192);
     let mut raw = vec![0u8; len];
     let read = inspector.read_memory(region.id, 0, &mut raw);
     let mut text = String::with_capacity(read);
@@ -779,6 +808,44 @@ fn hash_f32_slice(samples: &[f32]) -> u64 {
     xxhash64(&bytes, 0)
 }
 
+fn resolve_asset_entry(asset_root: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        asset_root.join(p)
+    }
+}
+
+fn resolve_bios_map(asset_root: &Path, bios: &BTreeMap<String, String>) -> Vec<(String, PathBuf)> {
+    bios.iter()
+        .map(|(slot, rel)| (slot.clone(), resolve_asset_entry(asset_root, rel)))
+        .collect()
+}
+
+fn resolve_extra_media_map(
+    asset_root: &Path,
+    cart_b: Option<&str>,
+    floppy_a: Option<&str>,
+    floppy_b: Option<&str>,
+    cassette: Option<&str>,
+) -> Vec<(u8, PathBuf)> {
+    let mut out = Vec::new();
+    if let Some(rel) = cart_b.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push((1, resolve_asset_entry(asset_root, rel)));
+    }
+    if let Some(rel) = floppy_a.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push((2, resolve_asset_entry(asset_root, rel)));
+    }
+    if let Some(rel) = floppy_b.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push((3, resolve_asset_entry(asset_root, rel)));
+    }
+    if let Some(rel) = cassette.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push((4, resolve_asset_entry(asset_root, rel)));
+    }
+    out
+}
+
 /// Executes the entire declarative test suite manifest via `factory`.
 pub fn execute_test_suite(
     args: &TestSuiteArgs,
@@ -799,7 +866,19 @@ pub fn execute_test_suite(
                 Some(f) => "determinism".contains(f) || f.contains("determinism"),
             };
             if include_det {
-                let rom_path = asset_root.join(&det.smoke_rom);
+                let media_path = if det.smoke_rom.trim().is_empty() {
+                    None
+                } else {
+                    Some(resolve_asset_entry(&asset_root, &det.smoke_rom))
+                };
+                let bios_slots = resolve_bios_map(&asset_root, &det.bios);
+                let extra_media_slots = resolve_extra_media_map(
+                    &asset_root,
+                    det.cart_b.as_deref(),
+                    det.floppy_a.as_deref(),
+                    det.floppy_b.as_deref(),
+                    det.cassette.as_deref(),
+                );
                 let movie_path = resolve_repo_path(&args.manifest, &det.smoke_movie);
                 let movie = load_movie_file(&movie_path)?;
                 let mut inputs = Vec::with_capacity(det.total_frames as usize);
@@ -808,9 +887,12 @@ pub fn execute_test_suite(
                 }
                 let launch = MachineLaunchConfig {
                     system: system_id,
-                    media_path: rom_path,
-                    bios_slots: vec![],
-                    region: Some(String::from("ntsc")),
+                    media_path,
+                    extra_media_slots,
+                    bios_slots,
+                    profile: det.profile.clone(),
+                    region: det.region.clone().or_else(|| Some(String::from("ntsc"))),
+                    writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
                     factory,
@@ -837,16 +919,59 @@ pub fn execute_test_suite(
         }
 
         let t0 = Instant::now();
-        let rom_path = asset_root.join(&case.rom);
-        if !rom_path.is_file() {
+        let media_path = case
+            .rom
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|rel| resolve_asset_entry(&asset_root, rel));
+        if let Some(ref rom_path) = media_path {
+            if !rom_path.is_file() {
+                outcomes.push(CaseOutcome {
+                    name: case.name.clone(),
+                    required: case.required,
+                    passed: false,
+                    duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    detail: format!(
+                        "missing test ROM '{}' (run fetch-suites.py to populate asset_root)",
+                        rom_path.display()
+                    ),
+                });
+                continue;
+            }
+        }
+
+        let bios_slots = resolve_bios_map(&asset_root, &case.bios);
+        if let Some((slot, missing_bios)) = bios_slots.iter().find(|(_, p)| !p.is_file()) {
             outcomes.push(CaseOutcome {
                 name: case.name.clone(),
                 required: case.required,
                 passed: false,
                 duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 detail: format!(
-                    "missing test ROM '{}' (run fetch-suites.py to populate asset_root)",
-                    rom_path.display()
+                    "missing BIOS '{slot}' at '{}' (run fetch-suites.py to populate asset_root)",
+                    missing_bios.display()
+                ),
+            });
+            continue;
+        }
+
+        let extra_media_slots = resolve_extra_media_map(
+            &asset_root,
+            case.cart_b.as_deref(),
+            case.floppy_a.as_deref(),
+            case.floppy_b.as_deref(),
+            case.cassette.as_deref(),
+        );
+        if let Some((slot, missing_media)) = extra_media_slots.iter().find(|(_, p)| !p.is_file()) {
+            outcomes.push(CaseOutcome {
+                name: case.name.clone(),
+                required: case.required,
+                passed: false,
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                detail: format!(
+                    "missing media slot {slot} at '{}' (run fetch-suites.py to populate asset_root)",
+                    missing_media.display()
                 ),
             });
             continue;
@@ -854,9 +979,12 @@ pub fn execute_test_suite(
 
         let launch = MachineLaunchConfig {
             system: system_id,
-            media_path: rom_path,
-            bios_slots: vec![],
+            media_path,
+            extra_media_slots,
+            bios_slots,
+            profile: case.profile.clone(),
             region: case.region.clone(),
+            writable_file_backing: false,
         };
 
         let result = (|| -> Result<(bool, String), CliError> {
@@ -1012,6 +1140,81 @@ mod tests {
     }
 
     #[test]
+    fn parses_real_msx_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/msx.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "msx");
+            let det = manifest.determinism.as_ref().expect("determinism section");
+            assert_eq!(det.profile.as_deref(), Some("msx2plus"));
+            assert_eq!(det.region.as_deref(), Some("ntsc"));
+            assert!(det.bios.contains_key("cbios_main"));
+            assert!(det.bios.contains_key("cbios_logo"));
+            assert!(det.bios.contains_key("cbios_sub"));
+            assert_eq!(manifest.cases.len(), 6);
+            assert_eq!(manifest.cases[0].profile.as_deref(), Some("msx1"));
+            assert!(manifest.cases[3].bios.contains_key("fmpac"));
+            assert_eq!(
+                manifest.cases[5].profile.as_deref(),
+                Some("korean-msx2plus")
+            );
+        }
+    }
+
+    #[test]
+    fn parses_bios_only_and_multi_slot_msx_manifest() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wasmulator-msx-manifest-unit-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let manifest_path = tmp.join("msx-multi.toml");
+        fs::write(
+            &manifest_path,
+            "schema_version = 1\n\
+             system = \"msx\"\n\
+             asset_root = \"local/test-suites\"\n\n\
+             [[cases]]\n\
+             name = \"bios-only-boot\"\n\
+             suite = \"cbios\"\n\
+             category = \"boot\"\n\
+             profile = \"msx2\"\n\
+             rom = \"\"\n\
+             frames = 30\n\
+             [cases.bios]\n\
+             cbios_main = \"msx/cbios/cbios_main_msx2.rom\"\n\
+             [cases.pass]\n\
+             kind = \"framebuffer_hash\"\n\
+             hash_algo = \"xxhash64\"\n\n\
+             [[cases]]\n\
+             name = \"floppy-and-cassette\"\n\
+             suite = \"media\"\n\
+             category = \"io\"\n\
+             profile = \"msx2plus\"\n\
+             floppy_a = \"disk_a.dsk\"\n\
+             floppy_b = \"disk_b.dsk\"\n\
+             cassette = \"tape.cas\"\n\
+             cart_b = \"scc.rom\"\n\
+             frames = 10\n\
+             [cases.pass]\n\
+             kind = \"framebuffer_hash\"\n\
+             hash_algo = \"xxhash64\"\n",
+        )
+        .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.cases.len(), 2);
+        assert_eq!(manifest.cases[0].rom.as_deref(), Some(""));
+        assert!(manifest.cases[1].rom.is_none());
+        assert_eq!(manifest.cases[1].floppy_a.as_deref(), Some("disk_a.dsk"));
+        assert_eq!(manifest.cases[1].floppy_b.as_deref(), Some("disk_b.dsk"));
+        assert_eq!(manifest.cases[1].cassette.as_deref(), Some("tape.cas"));
+        assert_eq!(manifest.cases[1].cart_b.as_deref(), Some("scc.rom"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn nestest_log_runner_matches_golden_and_checks_result_bytes() {
         let tmp =
             std::env::temp_dir().join(format!("wasmulator-nestest-unit-{}", std::process::id()));
@@ -1115,12 +1318,7 @@ mod tests {
         inputs[5].pad0_buttons = button_bits::A;
         inputs[12].pad0_buttons = button_bits::START;
 
-        let launch = MachineLaunchConfig {
-            system: SystemId::Nes,
-            media_path: rom_path,
-            bios_slots: vec![],
-            region: None,
-        };
+        let launch = MachineLaunchConfig::new(SystemId::Nes, Some(rom_path));
         let outcomes = run_determinism_checks(&MockFactory, &launch, &inputs, 20, 10, 6).unwrap();
         assert_eq!(outcomes.len(), 2);
         assert!(outcomes[0].passed, "{}", outcomes[0].detail);
