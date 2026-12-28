@@ -2820,6 +2820,44 @@ fn fmpac_cartridge_mmio_expansion_audio_auto_y8950_and_cas_boot_glitch() {
         let mut sram_val = [0u8; 1];
         m.read_memory(1, 0xC000, &mut sram_val);
         assert_eq!(sram_val[0], 0x5A, "FM-PAC 8 KiB SRAM read/write");
+
+        // Disabling $7FF6 bit 0 stops $7C/$7D from driving OPLL on MSX2, and hard reset / eject
+        // restores audio.opll_enabled() back to false (no OPLL state leak).
+        m.bus_mut().write_mem(0x7FF6, 0x00);
+        assert!(!m.bus().slots.has_fmpac_cartridge_io_enabled());
+        m.bus_mut().audio.set_opll_enabled(false);
+        m.bus_mut().write_io(0x007C, 0x30);
+        m.bus_mut().write_io(0x007D, 0x30);
+        assert!(
+            !m.bus().audio.opll_enabled(),
+            "$7C/$7D must stay gated off on MSX2 when FM-PAC $7FF6 bit 0 is 0"
+        );
+        m.bus_mut().write_mem(0x7FF6, 0x01);
+        assert!(m.bus().audio.opll_enabled());
+        m.eject_media(media_slots::CART_B).unwrap();
+        assert!(
+            !m.bus().audio.opll_enabled(),
+            "ejecting FM-PAC cart / hard reset must clear OPLL enable on MSX2"
+        );
+    }
+
+    // 1b. SaveState restore before HBlank on an active Line-IRQ scanline preserves exact
+    // cycles_to_next_scanline = cycles_until_next_event() (no 56-cycle FH delay).
+    {
+        let mut m = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::Msx2Plus));
+        m.bus_mut().vdp.write_register(0, 0x16); // IE1 = 1
+        m.bus_mut().vdp.write_register(1, 0x40);
+        m.bus_mut().vdp.write_register(9, 0x80);
+        m.bus_mut().vdp.write_register(19, 0); // matches scanline 0 (R#23 = 0)
+        m.bus_mut().vdp.write_register(23, 0);
+        let snap = m.bus().save_scheduler_section(0);
+        m.bus_mut().restore_scheduler_section(&snap);
+        // Advancing 172 cycles must flush VDP right at HBlank and assert FH on scanline 0!
+        m.bus_mut().advance_after_instruction(172);
+        assert!(
+            m.bus().vdp.irq_line(),
+            "restored scheduler must wake at VDP_HBLANK_START_CYCLE (172) for active Line IRQ"
+        );
     }
 
     // 2. AUD-2: Runtime set_expansion_audio(msx_audio, moonsound) enables Y8950 & OPL4 FM-only

@@ -383,6 +383,7 @@ impl MsxBus {
         self.ppi.reset();
         self.rtc.reset(hard);
         self.audio.reset();
+        self.audio.set_opll_enabled(self.config.enable_fmpac);
         self.fdc.reset();
         self.cassette.set_motor(false);
         if hard {
@@ -702,7 +703,7 @@ impl MsxBus {
         self.system_control = state.system_control;
         self.joysticks = state.joysticks;
         let _ = self.scheduler.restore(&state.scheduler);
-        self.cycles_to_next_scanline = self.vdp.cycles_until_line_end().max(1);
+        self.cycles_to_next_scanline = self.vdp.cycles_until_next_event().max(1);
         self.refresh_irq_line();
     }
 }
@@ -892,14 +893,14 @@ impl BusZ80 for MsxBus {
         match p {
             // OPLL YM2413 MSX-MUSIC / FM-PAC ($7C = addr, $7D = data)
             0x7C => {
-                if self.audio.opll_enabled() || self.slots.has_fmpac_cartridge_io_enabled() {
+                if self.config.enable_fmpac || self.slots.has_fmpac_cartridge_io_enabled() {
                     self.catch_up_audio();
                     self.audio.set_opll_enabled(true);
                     self.audio.write_opll_addr(val);
                 }
             }
             0x7D => {
-                if self.audio.opll_enabled() || self.slots.has_fmpac_cartridge_io_enabled() {
+                if self.config.enable_fmpac || self.slots.has_fmpac_cartridge_io_enabled() {
                     self.catch_up_audio();
                     self.audio.set_opll_enabled(true);
                     self.audio.write_opll_data(val);

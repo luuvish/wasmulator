@@ -26,6 +26,11 @@ use palette::{rgb333_to_rgba, TMS9918A_PALETTE, V9938_DEFAULT_RGB333};
 pub const VDP_MAX_WIDTH: usize = 512;
 /// Maximum MSX VDP output framebuffer height (`424` scanlines in interlaced 212-line modes).
 pub const VDP_MAX_HEIGHT: usize = 424;
+/// Z80 cycle offset within a 228-cycle scanline where HSync + left border ends and active pixels
+/// begin (~42 dot clocks = `28` Z80 cycles, strictly greater than the 23-cycle maximum Z80
+/// instruction length so frame-wrap instruction overshoot cannot overwrite Frame N row 0 before
+/// presentation).
+pub const VDP_ACTIVE_START_CYCLE: u32 = 28;
 /// Z80 cycle offset within a 228-cycle scanline where active display ends and HBlank begins
 /// (`256 / 342 * 228 ≈ 171`, rounded to `172` matching V9938/V9958 HR and FH timing).
 pub const VDP_HBLANK_START_CYCLE: u32 = 172;
@@ -736,8 +741,9 @@ impl Vdp {
 
     // --- Scanline & Cycle Advancement ---
 
-    /// Advances the VDP by `z80_cycles` CPU cycles (updating active scanline rendering, HBlank
-    /// Line IRQ at cycle `172`, VDP commands, scanline counters, VBlank IRQ, and interlace fields).
+    /// Advances the VDP by `z80_cycles` CPU cycles (updating active scanline rendering at
+    /// `VDP_ACTIVE_START_CYCLE`, HBlank Line IRQ at `VDP_HBLANK_START_CYCLE`, VDP commands,
+    /// scanline counters, VBlank IRQ, and interlace fields).
     pub fn step_cycles(&mut self, z80_cycles: u32) {
         if z80_cycles == 0 {
             return;
@@ -745,14 +751,31 @@ impl Vdp {
         self.step_command(z80_cycles);
         let mut remaining = z80_cycles;
         while remaining > 0 {
-            let active = self.active_lines();
-            // Render active scanline `self.scanline` as the beam enters active display (`lc == 0`),
-            // reflecting all VDP register updates completed during the preceding HBlank.
-            if self.line_cycle == 0 && self.scanline < active {
-                self.in_vblank = false;
-                self.render_scanline(self.scanline);
+            // Phase 1: HSync + left border (`0..VDP_ACTIVE_START_CYCLE`). Rendering at cycle 28
+            // (> 23-cycle max Z80 instruction) ensures frame-wrap overshoot into scanline 0 never
+            // overwrites Frame N's row 0 (or next interlace field) before frame presentation.
+            if self.line_cycle < VDP_ACTIVE_START_CYCLE {
+                let to_active = VDP_ACTIVE_START_CYCLE - self.line_cycle;
+                if remaining < to_active {
+                    self.line_cycle += remaining;
+                    self.in_hblank = false;
+                    break;
+                }
+                remaining -= to_active;
+                self.line_cycle = VDP_ACTIVE_START_CYCLE;
+                self.in_hblank = false;
+                if self.scanline < self.active_lines() {
+                    self.in_vblank = false;
+                    self.render_scanline(self.scanline);
+                }
+                if remaining == 0 {
+                    break;
+                }
             }
 
+            // Phase 2: Active display (`VDP_ACTIVE_START_CYCLE..VDP_HBLANK_START_CYCLE`).
+            // Crossing into HBlank asserts V9938/V9958 Horizontal Line IRQ (`FH`) so the Z80 has
+            // the full HBlank + left-border window before the next scanline begins active display.
             if self.line_cycle < VDP_HBLANK_START_CYCLE {
                 let to_hblank = VDP_HBLANK_START_CYCLE - self.line_cycle;
                 if remaining < to_hblank {
@@ -763,14 +786,13 @@ impl Vdp {
                 remaining -= to_hblank;
                 self.line_cycle = VDP_HBLANK_START_CYCLE;
                 self.in_hblank = true;
-                // Assert V9938/V9958 Horizontal Line IRQ (`FH`) at HBlank entry of `self.scanline`
-                // so the Z80 has the full HBlank window before the next scanline begins active display.
                 self.update_line_irq_for_scanline(self.scanline);
                 if remaining == 0 {
                     break;
                 }
             }
 
+            // Phase 3: HBlank (`VDP_HBLANK_START_CYCLE..MSX_Z80_CYCLES_PER_LINE`).
             let to_end = MSX_Z80_CYCLES_PER_LINE - self.line_cycle;
             if remaining < to_end {
                 self.line_cycle += remaining;
@@ -1802,10 +1824,35 @@ mod tests {
         v.write_register(7, 0x08);
         v.write_register(15, 1);
         let _ = v.read_port(1); // ack FH
-                                // Finish scanline 10 and render scanline 11
-        v.step_cycles(MSX_Z80_CYCLES_PER_LINE - VDP_HBLANK_START_CYCLE + 1);
+                                // Finish scanline 10 and enter active display of scanline 11
+        v.step_cycles(MSX_Z80_CYCLES_PER_LINE - VDP_HBLANK_START_CYCLE + VDP_ACTIVE_START_CYCLE);
         assert_eq!(v.pixel_rgba(0, 10), v.palette_rgba()[4]);
         assert_eq!(v.pixel_rgba(0, 11), v.palette_rgba()[8]);
+
+        // Frame-wrap Z80 instruction overshoot (<= 23 cycles past end of scanline 261) must set
+        // frame_complete and flip interlace odd_field WITHOUT immediately clobbering Frame N row 0!
+        v.reset(true);
+        v.write_register(0, 0x06); // Screen 5
+        v.write_register(1, 0x40); // BL = 1
+        v.write_register(7, 0x04); // Frame N backdrop = Blue
+        v.write_register(9, 0x80); // 212 lines
+        for _ in 0..261 {
+            v.step_scanline();
+        }
+        // Change backdrop during last VBlank line (scanline 261) before frame-wrap overshoot.
+        v.step_cycles(220);
+        v.write_register(7, 0x08); // Frame N+1 backdrop = Red
+        v.step_cycles(23); // Max Z80 instruction overshoots 15 cycles into scanline 0 (< 28)!
+        assert!(v.frame_complete());
+        assert_eq!(v.scanline(), 0);
+        assert_eq!(
+            v.pixel_rgba(0, 0),
+            v.palette_rgba()[4],
+            "Frame N row 0 must NOT be overwritten by Frame N+1 during frame-wrap overshoot"
+        );
+        // Once Frame N+1 crosses VDP_ACTIVE_START_CYCLE, row 0 updates to Frame N+1's Red backdrop.
+        v.step_cycles(VDP_ACTIVE_START_CYCLE);
+        assert_eq!(v.pixel_rgba(0, 0), v.palette_rgba()[8]);
     }
 
     #[test]
