@@ -678,3 +678,76 @@ fn fm_percussive_vs_sustained_ksr_and_adpcm_level_deltan_roundtrip() {
         "halving Delta-N must double playback duration ({eos_fast} vs {eos_slow})"
     );
 }
+
+#[test]
+fn adpcm_full_scale_interpolation_no_debug_overflow() {
+    // 1. Direct worst-case full-scale swings (-32768 -> +32767 and +32767 -> -32768)
+    //    across fractional phases up to 0xFFFF where |delta| * frac = 65535 * 65535 > i32::MAX.
+    let mut engine = AdpcmEngine::new(1024);
+    engine.busy = true;
+    engine.ctrl1 = 0xA0; // START | MEM_DATA
+    engine.level = 0xFF;
+    engine.delta_n = 0;
+
+    let swings: [(i32, i32); 2] = [(-32_768, 32_767), (32_767, -32_768)];
+    let fracs: [u32; 7] = [0x0000, 0x0001, 0x7FFF, 0x8000, 0x8001, 0xFFFE, 0xFFFF];
+
+    for (prev, curr) in swings {
+        for frac in fracs {
+            engine.prev_signal = prev;
+            engine.signal = curr;
+            engine.phase_accum = frac;
+
+            let (sample, flags) = engine.clock_sample();
+            assert_eq!(flags, 0);
+
+            let expected_interp =
+                i64::from(prev) + (((i64::from(curr) - i64::from(prev)) * i64::from(frac)) >> 16);
+            let expected = ((expected_interp * 255) >> 9).clamp(-32_768, 32_767) as i16;
+            assert_eq!(
+                sample, expected,
+                "interpolation mismatch for {prev} -> {curr} at frac={frac:#06X}"
+            );
+        }
+    }
+
+    // 2. Real register-driven Delta-T playback swinging between extreme positive/negative
+    //    rails at max step (ADPCM_STEP_MAX = 24576 -> delta = +/-46080) with high fractional phase.
+    let mut chip = Y8950::with_ram_size(4096);
+    let ram = chip.adpcm_ram_mut();
+    // Ramp step to max via positive rail nibbles (0x7), then alternate full negative (0xFF) /
+    // full positive (0x77) pairs to hit both -32768 and +32767 rails at ADPCM_STEP_MAX.
+    ram[0..8].fill(0x77);
+    for (i, slot) in ram[8..64].iter_mut().enumerate() {
+        *slot = if i % 2 == 0 { 0xFF } else { 0x77 };
+    }
+    chip.write_register(0x08, 0x04); // 64K mode (1 byte/unit)
+    chip.write_register(0x09, 0x00);
+    chip.write_register(0x0B, 0x3F); // 64 bytes
+    chip.write_register(0x10, 0xFF);
+    chip.write_register(0x11, 0xFF); // Delta-N = 0xFFFF (hits frac = 0xFFFE, 0xFFFD, ...)
+    chip.write_register(0x12, 0xFF); // Max volume
+    chip.write_register(0x07, 0xB0); // START | MEM_DATA | REPEAT
+
+    let mut min_out = i16::MAX;
+    let mut max_out = i16::MIN;
+    let mut saw_large_swing = false;
+    for _ in 0..512 {
+        let s = chip.clock_sample();
+        min_out = min_out.min(s);
+        max_out = max_out.max(s);
+        if (chip.adpcm().signal - chip.adpcm().prev_signal).abs() > 32_768
+            && (chip.adpcm().phase_accum & 0xFFFF) > 0x8000
+        {
+            saw_large_swing = true;
+        }
+    }
+    assert!(
+        saw_large_swing,
+        "playback test must exercise |delta| > 32768 with high frac (> 0x8000)"
+    );
+    assert!(
+        max_out > 10_000 && min_out < -10_000,
+        "expected strong bidirectional full-scale ADPCM output (min={min_out}, max={max_out})"
+    );
+}

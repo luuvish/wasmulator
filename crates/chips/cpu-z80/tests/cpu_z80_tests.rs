@@ -1361,11 +1361,13 @@ fn single_step_tests_z80_if_present() {
         .collect();
     entries.sort();
 
+    let file_count = entries.len();
     let mut total_cases = 0usize;
     for path in entries {
         let text = std::fs::read_to_string(&path).expect("read SingleStepTests/z80 JSON file");
         total_cases += run_single_step_z80_json(&text, usize::MAX);
     }
+    println!("SingleStepTests/z80: passed {total_cases} vectors across {file_count} files");
     assert!(
         total_cases > 0,
         "SingleStepTests/z80 directory contained no JSON files"
@@ -1450,13 +1452,56 @@ fn parse_zx_tap_code_block(tap: &[u8]) -> Option<(u16, Vec<u8>)> {
     None
 }
 
+/// Dedicated Z80 bus for ZX Spectrum 48K Issue 3 `.tap` test harnesses (e.g. `raxoft/z80test`).
+struct ZxTapBus {
+    ram: [u8; 65536],
+}
+
+impl ZxTapBus {
+    fn new() -> Self {
+        Self { ram: [0u8; 65536] }
+    }
+
+    fn load(&mut self, addr: u16, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            self.ram[addr.wrapping_add(i as u16) as usize] = b;
+        }
+    }
+}
+
+impl BusZ80 for ZxTapBus {
+    fn read_mem(&mut self, addr: u16) -> u8 {
+        self.ram[addr as usize]
+    }
+
+    fn write_mem(&mut self, addr: u16, val: u8) {
+        self.ram[addr as usize] = val;
+    }
+
+    fn peek_mem(&self, addr: u16) -> u8 {
+        self.ram[addr as usize]
+    }
+
+    fn read_io(&mut self, port: u16) -> u8 {
+        // ZX Spectrum 48K Issue 3 ULA: even ports ($FE) return 0xBF
+        // (unused bits 7,5 = 1, floating EAR bit 6 = 0, unpressed keyboard bits 4..0 = 1).
+        if (port & 1) == 0 {
+            0xBF
+        } else {
+            0xFF
+        }
+    }
+
+    fn write_io(&mut self, _port: u16, _val: u8) {}
+}
+
 /// Execute a ZX Spectrum `.tap` CODE binary (such as Patrik Rak's `raxoft/z80test`),
 /// trapping `RST $10` (`0x0010`) for character output and `CHAN-OPEN` (`0x1601`) as a no-op.
 fn run_zx_tap(tap: &[u8], max_steps: u64) -> String {
     let (load_addr, payload) =
         parse_zx_tap_code_block(tap).expect("TAP image must contain a CODE block");
 
-    let mut bus = TestBus::new();
+    let mut bus = ZxTapBus::new();
     bus.load(load_addr, &payload);
     bus.ram[0x0000] = 0x76; // HALT exit
     bus.ram[0x0010] = 0xC9; // RST 10h -> RET (print char in A)
@@ -1513,8 +1558,25 @@ fn cpm_bdos_and_zx_tap_runner_self_tests() {
     assert_eq!(cpm_out, "OK!");
 
     // 2. Clean-room synthetic ZX Spectrum .tap binary loading at $8000:
-    //    LD A, 'O'; RST $10; LD A, 'K'; RST $10; RET
-    let code = [0x3E, b'O', 0xD7, 0x3E, b'K', 0xD7, 0xC9];
+    //    Verify Issue 3 ULA even port ($FE) reads 0xBF and odd port ($FF) reads 0xFF, then print "OK".
+    //    IN A, ($FE); CP $BF; JR NZ, fail; IN A, ($FF); CP $FF; JR NZ, fail;
+    //    LD A, 'O'; RST $10; LD A, 'K'; RST $10; RET; fail: LD A, '!'; RST $10; RET
+    let code = [
+        0xDB, 0xFE, // IN A, ($FE)
+        0xFE, 0xBF, // CP $BF
+        0x20, 0x0F, // JR NZ, fail (+15)
+        0xDB, 0xFF, // IN A, ($FF)
+        0xFE, 0xFF, // CP $FF
+        0x20, 0x09, // JR NZ, fail (+9)
+        0x3E, b'O', // LD A, 'O'
+        0xD7, // RST $10
+        0x3E, b'K', // LD A, 'K'
+        0xD7, // RST $10
+        0xC9, // RET
+        0x3E, b'!', // fail: LD A, '!'
+        0xD7, // RST $10
+        0xC9, // RET
+    ];
     let mut header = vec![0x00u8, 0x03];
     header.extend_from_slice(b"TEST      ");
     header.extend_from_slice(&(code.len() as u16).to_le_bytes());
@@ -1851,9 +1913,14 @@ fn z80test_suite_if_present() {
         return;
     };
 
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("read z80test directory")
+        .map(|entry| entry.expect("dir entry").path())
+        .collect();
+    paths.sort();
+
     let mut ran_any = false;
-    for entry in std::fs::read_dir(&dir).expect("read z80test directory") {
-        let path = entry.expect("dir entry").path();
+    for path in paths {
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -1869,9 +1936,15 @@ fn z80test_suite_if_present() {
             }
             _ => continue,
         };
+        println!("=== {} ===\n{out}", path.display());
         assert!(
             !out.contains("ERROR") && !out.contains("FAIL"),
             "{} reported failures:\n{out}",
+            path.display()
+        );
+        assert!(
+            out.contains("all tests passed"),
+            "{} did not reach completion:\n{out}",
             path.display()
         );
         ran_any = true;

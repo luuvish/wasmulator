@@ -491,9 +491,13 @@ impl AdpcmEngine {
         }
 
         // Exact 16-bit integer linear interpolation between previous and current ADPCM sample.
-        let frac = (self.phase_accum & 0xFFFF) as i32;
-        let interp = self.prev_signal + (((self.signal - self.prev_signal) * frac) >> 16);
-        let scaled = ((interp * i32::from(self.level)) >> 9).clamp(-32_768, 32_767) as i16;
+        // Widen to i64 so full-scale -32768 <-> +32767 swings (|delta| <= 65535) * frac (<= 65535)
+        // never overflow i32 in debug or release builds.
+        let frac = i64::from(self.phase_accum & 0xFFFF);
+        let prev = i64::from(self.prev_signal);
+        let curr = i64::from(self.signal);
+        let interp = prev + (((curr - prev) * frac) >> 16);
+        let scaled = ((interp * i64::from(self.level)) >> 9).clamp(-32_768, 32_767) as i16;
         self.last_output = scaled;
         (scaled, flags)
     }
