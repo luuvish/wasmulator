@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "wasmulator-sound-opl4"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room Yamaha YMF278B (OPL4 / MoonSound) OPL3 FM + 24-channel PCM wavetable core for wasmulator"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+serde_json = { workspace = true }
