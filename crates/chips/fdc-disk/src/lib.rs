@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MIT
+//! Clean-room Floppy Disk Controller chip crate (`WD2793` and `TC8566AF`) for wasmulator.
+//!
+//! Designed for MSX1/MSX2/MSX2+ disk interfaces with `#![no_std]` (`extern crate alloc`),
+//! `#![forbid(unsafe_code)]`, zero heap allocation in hot register/byte-transfer loops,
+//! raw `.dsk` BPB/length geometry detection backed by `wasmulator_core_api::BlockStorage`,
+//! 2-drive mount/eject/hot-swap + dirty/flush persistence, and deterministic `serde` SaveStates.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod crc;
+pub mod disk;
+pub mod tc8566;
+pub mod wd2793;
+
+use alloc::boxed::Box;
+use core::fmt;
+use serde::{Deserialize, Serialize};
+use wasmulator_core_api::BlockStorage;
+
+pub use disk::{
+    DiskError, DiskGeometry, DriveSnapshot, FloppyDrive, FloppyDriveSet, MAX_DRIVES,
+    MAX_PHYSICAL_TRACK, MAX_SECTOR_SIZE, STANDARD_SECTOR_SIZE,
+};
+pub use tc8566::{Tc8566, Tc8566BusLayout, Tc8566Snapshot};
+pub use wd2793::{
+    MotorState, Wd2793, Wd2793BusLayout, Wd2793Snapshot, DEFAULT_CLOCK_HZ, MAX_TRACK_BYTES,
+    TRACK_BYTES,
+};
+
+/// Errors returned when restoring a controller from a SaveState snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotError {
+    /// Snapshot controller variant does not match the target [`FdcController`].
+    ControllerMismatch,
+    /// Snapshot buffer length exceeds hardware bounds.
+    InvalidBufferLength(usize),
+    /// Snapshot drive index exceeds `0..MAX_DRIVES`.
+    InvalidDriveIndex(u8),
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ControllerMismatch => {
+                f.write_str("FDC savestate snapshot variant does not match controller type")
+            }
+            Self::InvalidBufferLength(n) => {
+                write!(f, "invalid FDC savestate transfer buffer length: {n}")
+            }
+            Self::InvalidDriveIndex(d) => {
+                write!(f, "invalid FDC savestate drive index: {d}")
+            }
+        }
+    }
+}
+
+/// Unified serializable SaveState snapshot for [`FdcController`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FdcSnapshot {
+    Wd2793(Wd2793Snapshot),
+    Tc8566(Tc8566Snapshot),
+}
+
+/// Unified Floppy Disk Controller wrapper selecting between [`Wd2793`] and [`Tc8566`].
+pub enum FdcController {
+    /// Western Digital WD2793 (Philips/Sony/Panasonic/National MSX Disk ROMs).
+    Wd2793(Box<Wd2793>),
+    /// Toshiba TC8566AF (NEC uPD765A-compatible MSX2/MSX2+/turboR Disk ROMs).
+    Tc8566(Box<Tc8566>),
+}
+
+impl FdcController {
+    /// Creates a new WD2793 controller with standard `$7FF8..=$7FFF` MSX layout.
+    pub fn new_wd2793() -> Self {
+        Self::Wd2793(Box::default())
+    }
+
+    /// Creates a new TC8566AF controller with standard `$7FF2..=$7FF5` MSX layout.
+    pub fn new_tc8566() -> Self {
+        Self::Tc8566(Box::default())
+    }
+
+    /// Resets the active controller while keeping mounted disks attached.
+    pub fn reset(&mut self) {
+        match self {
+            Self::Wd2793(c) => c.reset(),
+            Self::Tc8566(c) => c.reset(),
+        }
+    }
+
+    /// Reads from the active controller's memory-mapped MSX register window.
+    #[inline]
+    pub fn read_mem(&mut self, addr: u16) -> u8 {
+        match self {
+            Self::Wd2793(c) => c.read_mem(addr),
+            Self::Tc8566(c) => c.read_mem(addr),
+        }
+    }
+
+    /// Writes to the active controller's memory-mapped MSX register window.
+    #[inline]
+    pub fn write_mem(&mut self, addr: u16, val: u8) {
+        match self {
+            Self::Wd2793(c) => c.write_mem(addr, val),
+            Self::Tc8566(c) => c.write_mem(addr, val),
+        }
+    }
+
+    /// Advances controller timers by `cycles` CPU cycles.
+    #[inline]
+    pub fn step_cycles(&mut self, cycles: u32) {
+        match self {
+            Self::Wd2793(c) => c.step_cycles(cycles),
+            Self::Tc8566(c) => c.step_cycles(cycles),
+        }
+    }
+
+    /// Advances controller timers by `micros` microseconds.
+    #[inline]
+    pub fn step_us(&mut self, micros: u32) {
+        match self {
+            Self::Wd2793(c) => c.step_us(micros),
+            Self::Tc8566(c) => c.step_us(micros),
+        }
+    }
+
+    /// Mounts a raw `.dsk` image into Drive A (`0`) or Drive B (`1`).
+    pub fn mount_disk(
+        &mut self,
+        drive: usize,
+        storage: Box<dyn BlockStorage>,
+    ) -> Result<DiskGeometry, DiskError> {
+        match self {
+            Self::Wd2793(c) => c.mount_disk(drive, storage),
+            Self::Tc8566(c) => c.mount_disk(drive, storage),
+        }
+    }
+
+    /// Mounts a raw `.dsk` image with explicit [`DiskGeometry`] into `drive`.
+    pub fn mount_disk_with_geometry(
+        &mut self,
+        drive: usize,
+        storage: Box<dyn BlockStorage>,
+        geometry: DiskGeometry,
+    ) -> Result<(), DiskError> {
+        match self {
+            Self::Wd2793(c) => c.mount_disk_with_geometry(drive, storage, geometry),
+            Self::Tc8566(c) => c.mount_disk_with_geometry(drive, storage, geometry),
+        }
+    }
+
+    /// Ejects the disk from `drive`, flushing pending writes first.
+    pub fn eject_disk(&mut self, drive: usize) -> Option<Box<dyn BlockStorage>> {
+        match self {
+            Self::Wd2793(c) => c.eject_disk(drive),
+            Self::Tc8566(c) => c.eject_disk(drive),
+        }
+    }
+
+    /// Returns `true` if a disk is mounted in `drive`.
+    #[inline]
+    pub fn is_disk_mounted(&self, drive: usize) -> bool {
+        match self {
+            Self::Wd2793(c) => c.is_disk_mounted(drive),
+            Self::Tc8566(c) => c.is_disk_mounted(drive),
+        }
+    }
+
+    /// Returns the detected geometry of `drive`, if mounted.
+    #[inline]
+    pub fn disk_geometry(&self, drive: usize) -> Option<DiskGeometry> {
+        match self {
+            Self::Wd2793(c) => c.disk_geometry(drive),
+            Self::Tc8566(c) => c.disk_geometry(drive),
+        }
+    }
+
+    /// Returns `true` if `drive` is write-protected.
+    #[inline]
+    pub fn is_write_protected(&self, drive: usize) -> bool {
+        match self {
+            Self::Wd2793(c) => c.is_write_protected(drive),
+            Self::Tc8566(c) => c.is_write_protected(drive),
+        }
+    }
+
+    /// Toggles the virtual write-protect tab override on `drive`.
+    #[inline]
+    pub fn set_write_protected(&mut self, drive: usize, protect: bool) {
+        match self {
+            Self::Wd2793(c) => c.set_write_protected(drive, protect),
+            Self::Tc8566(c) => c.set_write_protected(drive, protect),
+        }
+    }
+
+    /// Returns `true` if any mounted drive has unflushed writes.
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        match self {
+            Self::Wd2793(c) => c.is_dirty(),
+            Self::Tc8566(c) => c.is_dirty(),
+        }
+    }
+
+    /// Returns `true` if `drive` has unflushed writes.
+    #[inline]
+    pub fn is_drive_dirty(&self, drive: usize) -> bool {
+        match self {
+            Self::Wd2793(c) => c.is_drive_dirty(drive),
+            Self::Tc8566(c) => c.is_drive_dirty(drive),
+        }
+    }
+
+    /// Flushes all modified sectors across all mounted drives back to [`BlockStorage`].
+    pub fn flush(&mut self) -> Result<(), DiskError> {
+        match self {
+            Self::Wd2793(c) => c.flush(),
+            Self::Tc8566(c) => c.flush(),
+        }
+    }
+
+    /// Flushes modified sectors for a single drive back to [`BlockStorage`].
+    pub fn flush_drive(&mut self, drive: usize) -> Result<(), DiskError> {
+        match self {
+            Self::Wd2793(c) => c.flush_drive(drive),
+            Self::Tc8566(c) => c.flush_drive(drive),
+        }
+    }
+
+    /// Captures a deterministic SaveState snapshot without embedding disk image data.
+    pub fn save_snapshot(&self) -> FdcSnapshot {
+        match self {
+            Self::Wd2793(c) => FdcSnapshot::Wd2793(c.save_snapshot()),
+            Self::Tc8566(c) => FdcSnapshot::Tc8566(c.save_snapshot()),
+        }
+    }
+
+    /// Restores controller state deterministically from an [`FdcSnapshot`].
+    pub fn load_snapshot(&mut self, snap: &FdcSnapshot) -> Result<(), SnapshotError> {
+        match (self, snap) {
+            (Self::Wd2793(c), FdcSnapshot::Wd2793(s)) => c.load_snapshot(s),
+            (Self::Tc8566(c), FdcSnapshot::Tc8566(s)) => c.load_snapshot(s),
+            _ => Err(SnapshotError::ControllerMismatch),
+        }
+    }
+}

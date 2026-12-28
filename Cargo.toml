@@ -12,6 +12,7 @@ members = [
     "crates/chips/sound-opll",
     "crates/chips/sound-y8950",
     "crates/chips/sound-opl4",
+    "crates/chips/fdc-disk",
     "crates/systems/sys-nes",
     "apps/cli",
 ]
@@ -36,6 +37,7 @@ wasmulator-sound-psg = { path = "crates/chips/sound-psg" }
 wasmulator-sound-opll = { path = "crates/chips/sound-opll" }
 wasmulator-sound-y8950 = { path = "crates/chips/sound-y8950" }
 wasmulator-sound-opl4 = { path = "crates/chips/sound-opl4" }
+wasmulator-fdc-disk = { path = "crates/chips/fdc-disk" }
 
 # Internal system engines
 wasmulator-nes = { path = "crates/systems/sys-nes" }
