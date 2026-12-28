@@ -62,6 +62,9 @@ pub fn execute_bench(
         bios_slots: parse_bios_specs(&args.bios),
         profile: args.profile.clone(),
         region: args.region.clone(),
+        mapper: args.mapper.clone(),
+        msx_audio: args.msx_audio,
+        moonsound: args.moonsound,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

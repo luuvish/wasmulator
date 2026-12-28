@@ -182,6 +182,9 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         bios_slots: parse_bios_specs(&args.bios),
         profile: args.profile.clone(),
         region: args.region.clone(),
+        mapper: args.mapper.clone(),
+        msx_audio: args.msx_audio,
+        moonsound: args.moonsound,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -382,6 +385,9 @@ mod tests {
             cassette: None,
             bios: vec![],
             profile: None,
+            mapper: None,
+            msx_audio: false,
+            moonsound: false,
             frames: Some(5),
             movie: None,
             record_movie: Some(movie_path.clone()),
