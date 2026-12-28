@@ -1530,6 +1530,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-fdc-disk"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "wasmulator-core-api",
+]
+
+[[package]]
 name = "wasmulator-nes"
 version = "0.1.0"
 dependencies = [

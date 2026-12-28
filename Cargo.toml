@@ -9,6 +9,7 @@ members = [
     "crates/chips/cpu-6502",
     "crates/chips/sound-psg",
     "crates/chips/sound-opll",
+    "crates/chips/fdc-disk",
     "crates/systems/sys-nes",
     "apps/cli",
 ]
@@ -30,6 +31,7 @@ wasmulator-wasm-bridge = { path = "crates/wasm-bridge" }
 wasmulator-cpu-6502 = { path = "crates/chips/cpu-6502" }
 wasmulator-sound-psg = { path = "crates/chips/sound-psg" }
 wasmulator-sound-opll = { path = "crates/chips/sound-opll" }
+wasmulator-fdc-disk = { path = "crates/chips/fdc-disk" }
 
 # Internal system engines
 wasmulator-nes = { path = "crates/systems/sys-nes" }
