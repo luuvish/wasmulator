@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! Clean-room MSX / MSX2 / MSX2+ system engine subsystems (`wasmulator-msx`).
+//! Clean-room MSX / MSX2 / MSX2+ system engine (`wasmulator-msx`).
 //!
-//! Wave 1 core subsystems:
-//! - [`profile`]: Machine profiles (`Msx1`, `Msx2`, `Msx2Plus`, `KoreanMsx2`, `KoreanMsx2Plus`),
-//!   timing regions, configuration, and static [`profile::MSX_DESCRIPTOR`].
-//! - [`vdp`]: Unified scanline/catch-up **TMS9918A / V9938 / V9958** VDP (Screens 0..=12 incl.
-//!   YJK/YAE SIMD, Sprite Mode 1 & 2, H/V scroll, interlace, full 12-command engine, IRQs).
-//! - [`scc`]: Konami SCC (K051649) and SCC+ (K052539) 5-channel wavetable synthesizer.
-//! - [`megarom`]: MegaROM mappers, auto-detection heuristic, SHA-256 fingerprint, GM2 SRAM.
-//! - [`cassette`]: Standard MSX `.cas` loader, block index, BIOS fast-load, realtime FSK motor.
-//! - [`ppi`]: Intel 8255A PPI (`$A8..=$AB`) & 11×8 Keyboard Matrix (Intl / JIS / Korean 2-bulsik).
-//! - [`rtc`]: Deterministic Ricoh RP5C01 RTC (`$B4/$B5`, 4 register blocks, SRAM blocks 2/3).
-//! - [`slots`]: 4×4 expanded slot router, 256 KiB..4 MiB Memory Mapper (`$FC..=$FF`), Kanji I/O
-//!   (`$D8..=$DB`), Korean Hangul ROM slot, and 4 KiB Fastmem + Dirty-Page bitset integration.
+//! Exposes [`MsxMachine`] implementing [`wasmulator_core_api::Machine`] and
+//! [`wasmulator_core_api::DebugInspector`], plus [`WasmulatorMsx`] generated via
+//! [`wasmulator_wasm_bridge::export_wasm_machine!`] alongside MSX-specific WASM control plane
+//! methods aligned with `apps/web/src/abi/wasm-loader.ts`.
 
+pub mod audio;
+pub mod bus;
 pub mod cassette;
+pub mod debug;
+pub mod machine;
 pub mod megarom;
 pub mod ppi;
 pub mod profile;
@@ -22,3 +18,98 @@ pub mod rtc;
 pub mod scc;
 pub mod slots;
 pub mod vdp;
+
+pub use audio::MsxAudioMixer;
+pub use bus::{MsxBus, MsxEvent, MsxJoystickPorts};
+pub use machine::{MsxMachine, MSX_SCHEMA_VERSION};
+pub use profile::{MsxConfig, MsxFdcKind, MsxProfile, MsxRegion, MSX_DESCRIPTOR};
+
+use wasm_bindgen::prelude::wasm_bindgen;
+
+wasmulator_wasm_bridge::export_wasm_machine!(
+    pub struct WasmulatorMsx => MsxMachine,
+    new: MsxMachine::new,
+    schema_version: MSX_SCHEMA_VERSION
+);
+
+#[wasm_bindgen]
+impl WasmulatorMsx {
+    /// Selects the active MSX machine profile (`"msx1"`, `"msx2"`, `"msx2plus"`, `"korean-msx2"`,
+    /// `"korean-msx2plus"`) and video timing region (`"ntsc"`, `"pal"`).
+    pub fn set_msx_profile(&mut self, profile: &str, region: &str) {
+        let p = MsxProfile::from_slug(profile).unwrap_or(MsxProfile::Msx2Plus);
+        let r = MsxRegion::from_slug(region).unwrap_or(MsxRegion::Ntsc);
+        self.bridge_mut().machine_mut().set_profile_and_region(p, r);
+        let _ = self.bridge_mut().memory_epoch();
+    }
+
+    /// Selects the active MSX profile while keeping the current video region.
+    pub fn set_profile(&mut self, profile: &str) {
+        let region = self.bridge().machine().config().region;
+        let p = MsxProfile::from_slug(profile).unwrap_or(MsxProfile::Msx2Plus);
+        self.bridge_mut()
+            .machine_mut()
+            .set_profile_and_region(p, region);
+        let _ = self.bridge_mut().memory_epoch();
+    }
+
+    /// Selects the active video region (`"ntsc"` or `"pal"`) while keeping the current profile.
+    pub fn set_region(&mut self, region: &str) {
+        let profile = self.bridge().machine().config().profile;
+        let r = MsxRegion::from_slug(region).unwrap_or(MsxRegion::Ntsc);
+        self.bridge_mut()
+            .machine_mut()
+            .set_profile_and_region(profile, r);
+        let _ = self.bridge_mut().memory_epoch();
+    }
+
+    /// Rewinds the mounted `.cas` cassette tape back to block 0 / byte offset 0.
+    pub fn cassette_rewind(&mut self) {
+        self.bridge_mut().machine_mut().cassette_rewind();
+    }
+
+    /// Fast-forwards the mounted `.cas` cassette tape to the next block.
+    pub fn cassette_fast_forward(&mut self) {
+        self.bridge_mut().machine_mut().cassette_fast_forward();
+    }
+
+    /// Seeks the mounted `.cas` cassette tape directly to `block_index`.
+    pub fn cassette_seek(&mut self, block_index: u32) {
+        let _ = self
+            .bridge_mut()
+            .machine_mut()
+            .cassette_seek(block_index as usize);
+    }
+
+    /// Returns JSON cassette deck status matching `apps/web`'s `CassetteStatus` contract.
+    pub fn cassette_status_json(&self) -> String {
+        self.bridge().machine().cassette_status_json()
+    }
+
+    /// Exports raw bytes for a writable media slot (Floppy A/B `.dsk` or Game Master 2 SRAM).
+    pub fn export_media(&mut self, slot_id: u8) -> Vec<u8> {
+        self.bridge_mut().machine_mut().export_media_bytes(slot_id)
+    }
+
+    /// Returns `true` when an OPL4 PCM wavebank (BYO or open replacement) is currently loaded.
+    pub fn opl4_wavebank_loaded(&self) -> bool {
+        self.bridge().machine().opl4_wavebank_loaded()
+    }
+
+    /// Routes MSX Mouse protocol explicitly (`0` = Port A, `1` = Port B, `< 0` = automatic).
+    pub fn set_mouse_port(&mut self, port: i8) {
+        let opt = if port == 0 || port == 1 {
+            Some(port as u8)
+        } else {
+            None
+        };
+        self.bridge_mut().machine_mut().set_mouse_port(opt);
+    }
+
+    /// Toggles MSX BIOS cassette fast-load hooks (`TAPION`/`TAPIN`/`TAPIOF`).
+    pub fn set_cassette_fast_load(&mut self, enabled: bool) {
+        self.bridge_mut()
+            .machine_mut()
+            .set_cassette_fast_load(enabled);
+    }
+}

@@ -1551,10 +1551,16 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
+ "wasm-bindgen",
  "wasmulator-core-api",
+ "wasmulator-cpu-z80",
+ "wasmulator-fdc-disk",
  "wasmulator-runtime-common",
+ "wasmulator-sound-opl4",
  "wasmulator-sound-opll",
  "wasmulator-sound-psg",
+ "wasmulator-sound-y8950",
+ "wasmulator-wasm-bridge",
 ]
 
 [[package]]
