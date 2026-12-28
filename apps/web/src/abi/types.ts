@@ -21,6 +21,42 @@ export type TransportMode = "sab" | "transferable";
 
 export type RendererBackendKind = "webgpu" | "webgl2";
 
+export type KeyboardLayoutId = "intl" | "jis" | "korean-2bulsik";
+
+export type MsxMachineProfile =
+  | "msx1"
+  | "msx2"
+  | "msx2plus"
+  | "korean-msx2"
+  | "korean-msx2plus";
+
+export type MsxRegion = "ntsc" | "pal";
+
+export interface MsxProfileConfig {
+  readonly profile: MsxMachineProfile;
+  readonly region: MsxRegion;
+}
+
+export interface CassetteStatus {
+  readonly loaded: boolean;
+  readonly name: string | null;
+  readonly blockIndex: number;
+  readonly blockCount: number;
+  readonly byteOffset: number;
+  readonly byteLength: number;
+  readonly motorOn: boolean;
+}
+
+export type FirmwareStatusKind = "loaded" | "hle" | "open-cbios" | "missing";
+
+export const MSX_MEDIA_SLOT = {
+  CART_A: 0,
+  CART_B: 1,
+  FLOPPY_A: 2,
+  FLOPPY_B: 3,
+  CASSETTE: 4,
+} as const;
+
 export interface DisplayDescriptor {
   readonly id: number;
   readonly maxWidth: number;
@@ -42,7 +78,7 @@ export type InputDeviceKind =
       readonly kind: "keyboard-matrix";
       readonly rows: number;
       readonly cols: number;
-      readonly layouts: readonly ("intl" | "jis" | "korean-2bulsik")[];
+      readonly layouts: readonly KeyboardLayoutId[];
     }
   | {
       readonly kind: "pointer";
@@ -66,6 +102,7 @@ export interface MediaSlotDescriptor {
   readonly extensions: readonly string[];
   readonly writable: boolean;
   readonly required: boolean;
+  readonly hotSwappable?: boolean;
 }
 
 export interface FirmwareSlotDescriptor {
@@ -73,7 +110,9 @@ export interface FirmwareSlotDescriptor {
   readonly key: string;
   readonly label: string;
   readonly required: boolean;
+  readonly hleAvailable?: boolean;
   readonly expectedSizeBytes?: number;
+  readonly category?: "cbios" | "bios" | "extension" | "wavebank";
 }
 
 export interface SystemDescriptor {
@@ -158,8 +197,22 @@ export interface CoreInstance {
   readonly descriptor: SystemDescriptor;
   readonly memoryEpoch: number;
   reset(kind: ResetKind): void;
-  mountMedia(slotId: number, name: string, bytes: Uint8Array, totalSize?: number): void;
+  mountMedia(
+    slotId: number,
+    name: string,
+    bytes: Uint8Array,
+    totalSize?: number,
+    writable?: boolean,
+  ): void;
   ejectMedia(slotId: number): void;
+  mountFirmware?(slotKey: string, bytes: Uint8Array): void;
+  setMsxProfile?(profile: MsxMachineProfile, region: MsxRegion): void;
+  getMsxProfile?(): MsxProfileConfig;
+  getMediaBytes?(slotId: number): Uint8Array | null;
+  consumeDirtyMediaSlots?(): number[];
+  cassetteControl?(action: "rewind" | "fast-forward" | "seek", blockIndex?: number): CassetteStatus;
+  getCassetteStatus?(): CassetteStatus;
+  getOpl4WavebankLoaded?(): boolean;
   setPalette(rgb192: Uint8Array | null): void;
   setAudioSampleRate(sampleRate: number): void;
   setDrcRatio(ratio: number): void;
@@ -237,6 +290,33 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
     return "psp";
   }
   return null;
+}
+
+export function detectMediaSlotForFilename(
+  slug: SystemSlug,
+  filename: string,
+  occupiedSlots?: ReadonlySet<number>,
+): number {
+  const lower = filename.toLowerCase();
+  if (slug === "msx") {
+    if (lower.endsWith(".dsk")) {
+      if (occupiedSlots?.has(MSX_MEDIA_SLOT.FLOPPY_A) && !occupiedSlots.has(MSX_MEDIA_SLOT.FLOPPY_B)) {
+        return MSX_MEDIA_SLOT.FLOPPY_B;
+      }
+      return MSX_MEDIA_SLOT.FLOPPY_A;
+    }
+    if (lower.endsWith(".cas")) {
+      return MSX_MEDIA_SLOT.CASSETTE;
+    }
+    if (lower.endsWith(".rom") || lower.endsWith(".mx1") || lower.endsWith(".mx2")) {
+      if (occupiedSlots?.has(MSX_MEDIA_SLOT.CART_A) && !occupiedSlots.has(MSX_MEDIA_SLOT.CART_B)) {
+        return MSX_MEDIA_SLOT.CART_B;
+      }
+      return MSX_MEDIA_SLOT.CART_A;
+    }
+    return MSX_MEDIA_SLOT.CART_A;
+  }
+  return 0;
 }
 
 export function nativeFps(desc: SystemDescriptor): number {

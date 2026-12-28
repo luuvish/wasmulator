@@ -17,6 +17,10 @@ export interface ToolbarState {
   activePanel: PanelTabId;
   mediaName: string | null;
   isMockCore: boolean;
+  hasKeyboardMatrix: boolean;
+  keyboardCaptured: boolean;
+  hasRelativePointer: boolean;
+  pointerLocked: boolean;
 }
 
 export class WmulToolbarElement extends HTMLElement {
@@ -31,6 +35,10 @@ export class WmulToolbarElement extends HTMLElement {
     activePanel: "display",
     mediaName: null,
     isMockCore: true,
+    hasKeyboardMatrix: false,
+    keyboardCaptured: false,
+    hasRelativePointer: false,
+    pointerLocked: false,
   };
 
   private rendered = false;
@@ -98,6 +106,8 @@ export class WmulToolbarElement extends HTMLElement {
           <button type="button" class="wmul-tab" data-panel="storage">Storage</button>
           <button type="button" class="wmul-tab" data-panel="cheats">Cheats</button>
           <button type="button" class="wmul-tab" data-panel="movie">Movie</button>
+          <button type="button" class="wmul-btn" data-action="toggle-kbd-capture" data-el="kbd-btn" hidden title="Capture Keyboard Matrix (Ctrl+Shift+K / Esc to release)">KBD</button>
+          <button type="button" class="wmul-btn" data-action="toggle-mouse-lock" data-el="mouse-btn" hidden title="Lock MSX Mouse (Pointer Lock)">Mouse</button>
           <button type="button" class="wmul-btn" data-action="toggle-vpad" data-el="vpad-btn" title="Virtual Touch Pad">Pad</button>
           <button type="button" class="wmul-btn" data-action="toggle-hud" data-el="hud-btn" title="Telemetry HUD">HUD</button>
           <button type="button" class="wmul-btn" data-action="fullscreen" title="Fullscreen (F11)">Full</button>
@@ -163,6 +173,20 @@ export class WmulToolbarElement extends HTMLElement {
     if (mute) {
       mute.textContent = this.state.muted ? "Muted" : "Audio On";
       mute.classList.toggle("is-active", this.state.muted);
+    }
+
+    const kbdBtn = this.querySelector<HTMLButtonElement>('[data-el="kbd-btn"]');
+    if (kbdBtn) {
+      kbdBtn.hidden = !this.state.hasKeyboardMatrix;
+      kbdBtn.classList.toggle("is-active", this.state.keyboardCaptured);
+      kbdBtn.textContent = this.state.keyboardCaptured ? "KBD ON" : "KBD";
+    }
+
+    const mouseBtn = this.querySelector<HTMLButtonElement>('[data-el="mouse-btn"]');
+    if (mouseBtn) {
+      mouseBtn.hidden = !this.state.hasRelativePointer;
+      mouseBtn.classList.toggle("is-active", this.state.pointerLocked);
+      mouseBtn.textContent = this.state.pointerLocked ? "Mouse ON" : "Mouse";
     }
 
     const vpad = this.querySelector<HTMLButtonElement>('[data-el="vpad-btn"]');

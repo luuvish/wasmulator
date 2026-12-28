@@ -35,6 +35,16 @@ interface ProgramUniforms {
   uLcdGamma: WebGLUniformLocation | null;
 }
 
+const MAX_CACHED_GL_TEXTURES = 4;
+
+interface CachedGlTexture {
+  readonly key: string;
+  readonly width: number;
+  readonly height: number;
+  readonly texture: WebGLTexture;
+  initialized: boolean;
+}
+
 export class WebGl2Backend implements RenderBackend {
   readonly kind = "webgl2" as const;
 
@@ -42,6 +52,7 @@ export class WebGl2Backend implements RenderBackend {
   private readonly gl: WebGL2RenderingContext;
   private readonly vao: WebGLVertexArrayObject;
   private readonly texture: WebGLTexture;
+  private readonly textureCache = new Map<string, CachedGlTexture>();
   private readonly builtInProg: ProgramUniforms;
   private customProg: ProgramUniforms | null = null;
   private activeProg: ProgramUniforms;
@@ -50,8 +61,7 @@ export class WebGl2Backend implements RenderBackend {
   private activeParams: [number, number, number, number] = [0, 0, 0, 0];
   private customName: string | null = null;
   private calibration: CalibrationConfig = createDefaultCalibration();
-  private srcWidth = 0;
-  private srcHeight = 0;
+  private activeFilter: number;
 
   private constructor(
     canvas: HTMLCanvasElement | OffscreenCanvas,
@@ -67,12 +77,9 @@ export class WebGl2Backend implements RenderBackend {
     }
     this.vao = vao;
     this.texture = tex;
+    this.activeFilter = gl.NEAREST;
 
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    this.configureTextureParams(this.texture, this.activeFilter);
 
     const compiled = this.compileProgram(PRESENT_2D_GLSL_VERT, PRESENT_2D_GLSL_FRAG);
     if (!compiled.ok || !compiled.program) {
@@ -136,9 +143,7 @@ export class WebGl2Backend implements RenderBackend {
       meta.id === "nearest-integer" || meta.id === "lcd-dot-grid"
         ? this.gl.NEAREST
         : this.gl.LINEAR;
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.texture);
-    this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MIN_FILTER, filter);
-    this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MAG_FILTER, filter);
+    this.applyFilterToAllTextures(filter);
     return {
       ok: true,
       activeShaderName: meta.name,
@@ -176,9 +181,7 @@ export class WebGl2Backend implements RenderBackend {
     this.activeProg = this.customProg;
     this.customName = preset.name;
     this.activeParams = [...preset.params];
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.texture);
-    this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MIN_FILTER, this.gl.LINEAR);
-    this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MAG_FILTER, this.gl.LINEAR);
+    this.applyFilterToAllTextures(this.gl.LINEAR);
     return {
       ok: true,
       activeShaderName: preset.name,
@@ -189,26 +192,34 @@ export class WebGl2Backend implements RenderBackend {
   present2D(surface: VideoSurfaceView, frameIndex: number): RenderFrameMetrics {
     const t0 = performance.now();
     const gl = this.gl;
+    const width = Math.max(1, surface.width | 0);
+    const height = Math.max(1, surface.height | 0);
 
     const vp = computeDisplayViewport(
       this.canvas.width,
       this.canvas.height,
-      surface.width,
-      surface.height,
+      width,
+      height,
       this.calibration,
     );
 
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    const entry = this.acquireTexture(width, height);
+    gl.bindTexture(gl.TEXTURE_2D, entry.texture);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    if (this.srcWidth !== surface.width || this.srcHeight !== surface.height) {
-      this.srcWidth = surface.width;
-      this.srcHeight = surface.height;
+    const rowPixels =
+      surface.strideBytes > width * 4 ? Math.floor(surface.strideBytes / 4) : 0;
+    if (typeof gl.UNPACK_ROW_LENGTH === "number") {
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, rowPixels);
+    }
+
+    if (!entry.initialized) {
+      entry.initialized = true;
       gl.texImage2D(
         gl.TEXTURE_2D,
         0,
         gl.RGBA8,
-        surface.width,
-        surface.height,
+        width,
+        height,
         0,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
@@ -220,12 +231,15 @@ export class WebGl2Backend implements RenderBackend {
         0,
         0,
         0,
-        surface.width,
-        surface.height,
+        width,
+        height,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
         surface.pixels,
       );
+    }
+    if (rowPixels !== 0 && typeof gl.UNPACK_ROW_LENGTH === "number") {
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
     }
 
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -240,11 +254,11 @@ export class WebGl2Backend implements RenderBackend {
     gl.useProgram(p.program);
     gl.bindVertexArray(this.vao);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    gl.bindTexture(gl.TEXTURE_2D, entry.texture);
 
     if (p.uTex) gl.uniform1i(p.uTex, 0);
     if (p.uResolution) gl.uniform2f(p.uResolution, vp.width, vp.height);
-    if (p.uSourceSize) gl.uniform2f(p.uSourceSize, surface.width, surface.height);
+    if (p.uSourceSize) gl.uniform2f(p.uSourceSize, width, height);
     if (p.uParams) {
       gl.uniform4f(
         p.uParams,
@@ -276,8 +290,76 @@ export class WebGl2Backend implements RenderBackend {
       this.customProg = null;
     }
     gl.deleteProgram(this.builtInProg.program);
-    gl.deleteTexture(this.texture);
+    let defaultDeleted = false;
+    for (const entry of this.textureCache.values()) {
+      if (entry.texture === this.texture) defaultDeleted = true;
+      gl.deleteTexture(entry.texture);
+    }
+    this.textureCache.clear();
+    if (!defaultDeleted) {
+      gl.deleteTexture(this.texture);
+    }
     gl.deleteVertexArray(this.vao);
+  }
+
+  private configureTextureParams(tex: WebGLTexture, filter: number): void {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  }
+
+  private applyFilterToAllTextures(filter: number): void {
+    this.activeFilter = filter;
+    const gl = this.gl;
+    if (this.textureCache.size === 0) {
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      return;
+    }
+    for (const entry of this.textureCache.values()) {
+      gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    }
+  }
+
+  private acquireTexture(width: number, height: number): CachedGlTexture {
+    const key = `${width}x${height}`;
+    const existing = this.textureCache.get(key);
+    if (existing) {
+      // Promote to MRU for zero-reallocation MSX dynamic resolution switching
+      this.textureCache.delete(key);
+      this.textureCache.set(key, existing);
+      return existing;
+    }
+
+    let tex: WebGLTexture;
+    if (this.textureCache.size === 0) {
+      tex = this.texture;
+    } else {
+      const created = this.gl.createTexture();
+      tex = created ?? this.texture;
+    }
+    this.configureTextureParams(tex, this.activeFilter);
+
+    const entry: CachedGlTexture = { key, width, height, texture: tex, initialized: false };
+    this.textureCache.set(key, entry);
+
+    while (this.textureCache.size > MAX_CACHED_GL_TEXTURES) {
+      const oldestKey = this.textureCache.keys().next().value;
+      if (!oldestKey || oldestKey === key) break;
+      const oldest = this.textureCache.get(oldestKey);
+      this.textureCache.delete(oldestKey);
+      if (oldest && oldest.texture !== this.texture) {
+        this.gl.deleteTexture(oldest.texture);
+      }
+    }
+
+    return entry;
   }
 
   private compileProgram(

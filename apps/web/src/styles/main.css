@@ -416,6 +416,85 @@ body {
   margin-bottom: 6px;
 }
 
+.wmul-slot-row--bare {
+  padding: 0;
+  border: 0;
+  margin-bottom: 0;
+  background: transparent;
+}
+
+.wmul-slot-card {
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+
+.wmul-slot-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.wmul-slot-meta strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wmul-cas-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.wmul-status-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.wmul-status-pill--loaded {
+  color: var(--ok);
+  border-color: rgba(63, 185, 80, 0.5);
+  background: rgba(63, 185, 80, 0.12);
+}
+
+.wmul-status-pill--open-cbios,
+.wmul-status-pill--hle {
+  color: var(--accent-hover);
+  border-color: rgba(88, 166, 255, 0.45);
+  background: rgba(56, 139, 253, 0.12);
+}
+
+.wmul-status-pill--missing {
+  color: var(--text-1);
+  border-color: var(--border);
+  background: rgba(159, 176, 197, 0.08);
+}
+
+.wmul-notice-banner {
+  padding: 7px 9px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(210, 153, 34, 0.5);
+  background: rgba(210, 153, 34, 0.12);
+  color: #f4d37d;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 .wmul-port-card {
   background: var(--bg-2);
   border: 1px solid var(--border);

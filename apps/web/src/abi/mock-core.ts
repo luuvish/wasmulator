@@ -2,14 +2,25 @@
 // Built-in clean-room interactive test-pattern mock core adapter (used until per-system .wasm is placed in public/wasm/).
 
 import { generateNtscYiqPalette } from "../renderer/calibration.js";
-import { createEmptyInputFrame, PAD_BIT, unpackInputFrame } from "./input-frame.js";
+import {
+  createEmptyInputFrame,
+  PAD_BIT,
+  POINTER_FLAG,
+  unpackInputFrame,
+} from "./input-frame.js";
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
+  MSX_MEDIA_SLOT,
   SystemId,
   systemIdFromSlug,
+  type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
   type FrameStats,
+  type InterlaceField,
+  type MsxMachineProfile,
+  type MsxProfileConfig,
+  type MsxRegion,
   type ResetKind,
   type SystemDescriptor,
   type SystemSlug,
@@ -19,6 +30,57 @@ import {
 const MOCK_SCHEMA_VERSION = 1;
 const MOCK_WRAM_SIZE = 2048;
 const MOCK_BATTERY_RAM_SIZE = 8192;
+
+/** Standard 8-byte MSX `.cas` cassette header marker (`1F A6 DE BA CC 13 7D 74`). */
+export const MSX_CAS_HEADER_MAGIC = new Uint8Array([
+  0x1f, 0xa6, 0xde, 0xba, 0xcc, 0x13, 0x7d, 0x74,
+]);
+
+/**
+ * Scans an MSX `.cas` tape image for standard 8-byte block headers (`1F A6 DE BA CC 13 7D 74`)
+ * aligned on 8-byte boundaries (falling back to byte-wise scan if unaligned).
+ */
+export function parseCasBlockOffsets(bytes: Uint8Array): number[] {
+  const offsets: number[] = [];
+  if (bytes.byteLength < MSX_CAS_HEADER_MAGIC.length) {
+    return offsets;
+  }
+  const matchesAt = (pos: number): boolean => {
+    for (let j = 0; j < MSX_CAS_HEADER_MAGIC.length; j++) {
+      if (bytes[pos + j] !== MSX_CAS_HEADER_MAGIC[j]) return false;
+    }
+    return true;
+  };
+  for (let i = 0; i <= bytes.byteLength - MSX_CAS_HEADER_MAGIC.length; i += 8) {
+    if (matchesAt(i)) {
+      offsets.push(i);
+    }
+  }
+  if (offsets.length === 0) {
+    for (let i = 0; i <= bytes.byteLength - MSX_CAS_HEADER_MAGIC.length; i++) {
+      if (matchesAt(i)) {
+        offsets.push(i);
+        i += 7;
+      }
+    }
+  }
+  return offsets;
+}
+
+export function msxProfileDisplayName(profile: MsxMachineProfile): string {
+  switch (profile) {
+    case "msx1":
+      return "MSX1";
+    case "msx2":
+      return "MSX2";
+    case "msx2plus":
+      return "MSX2+";
+    case "korean-msx2":
+      return "MSX2 (Korean)";
+    case "korean-msx2plus":
+      return "MSX2+ (Korean)";
+  }
+}
 
 export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
   switch (slug) {
@@ -85,8 +147,8 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         displays: [
           {
             id: 0,
-            maxWidth: 256,
-            maxHeight: 212,
+            maxWidth: 512,
+            maxHeight: 424,
             parNum: 1,
             parDen: 1,
             aspectNum: 4,
@@ -98,29 +160,175 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
           {
             portId: 0,
             label: "Port A Pad",
-            device: { kind: "gamepad", buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"], axes: [] },
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"],
+              axes: [],
+            },
           },
           {
             portId: 1,
             label: "Port B Pad",
-            device: { kind: "gamepad", buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"], axes: [] },
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"],
+              axes: [],
+            },
           },
           {
             portId: 2,
             label: "MSX Keyboard",
-            device: { kind: "keyboard-matrix", rows: 11, cols: 8, layouts: ["intl", "jis", "korean-2bulsik"] },
+            device: {
+              kind: "keyboard-matrix",
+              rows: 11,
+              cols: 8,
+              layouts: ["intl", "jis", "korean-2bulsik"],
+            },
+          },
+          {
+            portId: 3,
+            label: "MSX Mouse",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
           },
         ],
         mediaSlots: [
-          { slotId: 0, label: "Cartridge A", extensions: [".rom", ".mx1", ".mx2"], writable: false, required: false },
-          { slotId: 1, label: "Floppy A", extensions: [".dsk"], writable: true, required: false },
-          { slotId: 2, label: "Cassette", extensions: [".cas"], writable: false, required: false },
+          {
+            slotId: MSX_MEDIA_SLOT.CART_A,
+            label: "Cartridge A",
+            extensions: [".rom", ".mx1", ".mx2"],
+            writable: false,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: MSX_MEDIA_SLOT.CART_B,
+            label: "Cartridge B",
+            extensions: [".rom", ".mx1", ".mx2"],
+            writable: false,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: MSX_MEDIA_SLOT.FLOPPY_A,
+            label: "Floppy A",
+            extensions: [".dsk"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: MSX_MEDIA_SLOT.FLOPPY_B,
+            label: "Floppy B",
+            extensions: [".dsk"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: MSX_MEDIA_SLOT.CASSETTE,
+            label: "Cassette",
+            extensions: [".cas"],
+            writable: false,
+            required: false,
+            hotSwappable: true,
+          },
         ],
         firmwareSlots: [
-          { slotId: 0, key: "msx-main-bios", label: "MAIN BIOS (or C-BIOS)", required: false },
-          { slotId: 1, key: "msx-sub-bios", label: "SUB BIOS", required: false },
-          { slotId: 2, key: "msx-hangul-rom", label: "Hangul / Kanji ROM", required: false },
-          { slotId: 3, key: "msx-opl4-wavebank", label: "OPL4 Wavebank (BYO/Open)", required: false },
+          {
+            slotId: 0,
+            key: "cbios_main",
+            label: "Open C-BIOS Main ROM",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 32768,
+            category: "cbios",
+          },
+          {
+            slotId: 1,
+            key: "cbios_logo",
+            label: "Open C-BIOS Logo ROM",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 16384,
+            category: "cbios",
+          },
+          {
+            slotId: 2,
+            key: "cbios_sub",
+            label: "Open C-BIOS Sub ROM",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 16384,
+            category: "cbios",
+          },
+          {
+            slotId: 3,
+            key: "main",
+            label: "BYO MAIN BIOS",
+            required: false,
+            hleAvailable: false,
+            expectedSizeBytes: 32768,
+            category: "bios",
+          },
+          {
+            slotId: 4,
+            key: "sub",
+            label: "BYO SUB BIOS (MSX2/2+)",
+            required: false,
+            hleAvailable: false,
+            expectedSizeBytes: 16384,
+            category: "bios",
+          },
+          {
+            slotId: 5,
+            key: "disk",
+            label: "BYO DISK BIOS (FDC)",
+            required: false,
+            hleAvailable: false,
+            expectedSizeBytes: 16384,
+            category: "bios",
+          },
+          {
+            slotId: 6,
+            key: "fmpac",
+            label: "BYO FM-PAC / MSX-MUSIC ROM",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 16384,
+            category: "extension",
+          },
+          {
+            slotId: 7,
+            key: "kanji",
+            label: "BYO Kanji Font ROM",
+            required: false,
+            hleAvailable: false,
+            expectedSizeBytes: 131072,
+            category: "extension",
+          },
+          {
+            slotId: 8,
+            key: "hangul",
+            label: "BYO Korean Hangul ROM",
+            required: false,
+            hleAvailable: false,
+            expectedSizeBytes: 32768,
+            category: "extension",
+          },
+          {
+            slotId: 9,
+            key: "opl4_wavebank",
+            label: "OPL4 PCM Wavebank (BYO / Open)",
+            required: false,
+            hleAvailable: false,
+            expectedSizeBytes: 2097152,
+            category: "wavebank",
+          },
         ],
         supportsGpu3d: false,
         supportsSaveState: true,
@@ -249,14 +457,24 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
   }
 }
 
+interface MockMediaSlotState {
+  name: string;
+  bytes: Uint8Array;
+  writable: boolean;
+  dirty: boolean;
+}
+
 export class MockCore implements CoreInstance {
   readonly isMock = true;
   readonly handlesNativeRewind = false;
-  readonly descriptor: SystemDescriptor;
+  descriptor: SystemDescriptor;
   readonly memoryEpoch = 1;
 
-  private readonly width: number;
-  private readonly height: number;
+  private readonly maxWidth: number;
+  private readonly maxHeight: number;
+  private width: number;
+  private height: number;
+  private interlacedField: InterlaceField = "progressive";
   private readonly rgba: Uint8Array;
   private readonly wram = new Uint8Array(MOCK_WRAM_SIZE);
   private readonly batteryRam = new Uint8Array(MOCK_BATTERY_RAM_SIZE);
@@ -273,18 +491,41 @@ export class MockCore implements CoreInstance {
   private p1Y = 120;
   private p2X = 160;
   private p2Y = 120;
+  private mouseX = 128;
+  private mouseY = 106;
+  private mouseButtons = 0;
   private mediaFingerprint = new Uint8Array(32);
   private mediaColorSeed = 0;
   private activeCheats: readonly CheatEntry[] = [];
   private readonly decodedInput = createEmptyInputFrame();
 
+  private readonly mediaSlots = new Map<number, MockMediaSlotState>();
+  private readonly firmwareSlots = new Map<string, Uint8Array>();
+  private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
+  private cassetteBlocks: number[] = [];
+  private cassetteBlockIndex = 0;
+  private cassetteMotorOn = false;
+
   constructor(slug: SystemSlug = "nes") {
     this.descriptor = createSystemDescriptor(slug);
     const primary = this.descriptor.displays[0]!;
-    this.width = primary.maxWidth;
-    this.height = primary.maxHeight;
-    this.rgba = new Uint8Array(this.width * this.height * 4);
+    this.maxWidth = primary.maxWidth;
+    this.maxHeight = primary.maxHeight;
+    // MSX starts in standard 256x212 (Screen 1-5/8/12) and dynamically switches to 512x212 / 512x424
+    this.width = slug === "msx" ? 256 : primary.maxWidth;
+    this.height = slug === "msx" ? 212 : primary.maxHeight;
+    this.rgba = new Uint8Array(this.maxWidth * this.maxHeight * 4);
     this.reset("hard");
+  }
+
+  setDisplayMode(
+    width: number,
+    height: number,
+    field: InterlaceField = "progressive",
+  ): void {
+    this.width = Math.max(1, Math.min(this.maxWidth, width | 0));
+    this.height = Math.max(1, Math.min(this.maxHeight, height | 0));
+    this.interlacedField = field;
   }
 
   reset(kind: ResetKind): void {
@@ -293,6 +534,9 @@ export class MockCore implements CoreInstance {
     this.p1Y = Math.floor(this.height * 0.5);
     this.p2X = Math.floor(this.width * 0.65);
     this.p2Y = Math.floor(this.height * 0.5);
+    this.mouseX = Math.floor(this.width * 0.5);
+    this.mouseY = Math.floor(this.height * 0.5);
+    this.mouseButtons = 0;
     this.phase = 0;
     if (kind === "hard") {
       this.wram.fill(0);
@@ -300,26 +544,153 @@ export class MockCore implements CoreInstance {
     this.syncWramFromState();
   }
 
-  mountMedia(_slotId: number, name: string, bytes: Uint8Array): void {
-    // Compute lightweight deterministic fingerprint from filename & header bytes
-    this.mediaFingerprint.fill(0);
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < name.length; i++) {
-      hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+  mountMedia(
+    slotId: number,
+    name: string,
+    bytes: Uint8Array,
+    _totalSize?: number,
+    writable?: boolean,
+  ): void {
+    const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
+    const isWritable = writable ?? slotDesc?.writable ?? false;
+    const isHotSwappable = slotDesc?.hotSwappable ?? false;
+    const copy = new Uint8Array(bytes);
+
+    this.mediaSlots.set(slotId, {
+      name,
+      bytes: copy,
+      writable: isWritable,
+      dirty: false,
+    });
+
+    if (this.descriptor.slug === "msx" && slotId === MSX_MEDIA_SLOT.CASSETTE) {
+      this.cassetteBlocks = parseCasBlockOffsets(copy);
+      this.cassetteBlockIndex = 0;
+      this.cassetteMotorOn = false;
     }
-    const sampleLimit = Math.min(bytes.byteLength, 4096);
-    for (let i = 0; i < sampleLimit; i++) {
-      hash = Math.imul(hash ^ bytes[i]!, 0x01000193) >>> 0;
-      this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ bytes[i]!) & 0xff;
+
+    if (slotId === 0 || !isHotSwappable) {
+      // Compute lightweight deterministic fingerprint from filename & header bytes
+      this.mediaFingerprint.fill(0);
+      let hash = 0x811c9dc5;
+      for (let i = 0; i < name.length; i++) {
+        hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+      }
+      const sampleLimit = Math.min(copy.byteLength, 4096);
+      for (let i = 0; i < sampleLimit; i++) {
+        hash = Math.imul(hash ^ copy[i]!, 0x01000193) >>> 0;
+        this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ copy[i]!) & 0xff;
+      }
+      this.mediaColorSeed = hash & 0x3f;
+      this.reset("hard");
     }
-    this.mediaColorSeed = hash & 0x3f;
-    this.reset("hard");
   }
 
-  ejectMedia(_slotId: number): void {
-    this.mediaFingerprint.fill(0);
-    this.mediaColorSeed = 0;
-    this.reset("hard");
+  ejectMedia(slotId: number): void {
+    const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
+    this.mediaSlots.delete(slotId);
+    if (this.descriptor.slug === "msx" && slotId === MSX_MEDIA_SLOT.CASSETTE) {
+      this.cassetteBlocks = [];
+      this.cassetteBlockIndex = 0;
+      this.cassetteMotorOn = false;
+    }
+    if (slotId === 0 || !slotDesc?.hotSwappable) {
+      this.mediaFingerprint.fill(0);
+      this.mediaColorSeed = 0;
+      this.reset("hard");
+    }
+  }
+
+  mountFirmware(slotKey: string, bytes: Uint8Array): void {
+    this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
+  }
+
+  getOpl4WavebankLoaded(): boolean {
+    return this.firmwareSlots.has("opl4_wavebank");
+  }
+
+  setMsxProfile(profile: MsxMachineProfile, region: MsxRegion): void {
+    this.msxProfile = { profile, region };
+    if (this.descriptor.slug === "msx") {
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: msxProfileDisplayName(profile),
+        nativeFpsNum: region === "pal" ? 50 : 60,
+        nativeFpsDen: 1,
+      };
+    }
+  }
+
+  getMsxProfile(): MsxProfileConfig {
+    return this.msxProfile;
+  }
+
+  getMediaBytes(slotId: number): Uint8Array | null {
+    const slot = this.mediaSlots.get(slotId);
+    return slot ? new Uint8Array(slot.bytes) : null;
+  }
+
+  writeMediaSectorByte(slotId: number, offset: number, value: number): boolean {
+    const slot = this.mediaSlots.get(slotId);
+    if (!slot || !slot.writable || offset < 0 || offset >= slot.bytes.byteLength) {
+      return false;
+    }
+    slot.bytes[offset] = value & 0xff;
+    slot.dirty = true;
+    return true;
+  }
+
+  consumeDirtyMediaSlots(): number[] {
+    const dirty: number[] = [];
+    for (const [slotId, slot] of this.mediaSlots.entries()) {
+      if (slot.writable && slot.dirty) {
+        slot.dirty = false;
+        dirty.push(slotId);
+      }
+    }
+    return dirty;
+  }
+
+  cassetteControl(
+    action: "rewind" | "fast-forward" | "seek",
+    blockIndex?: number,
+  ): CassetteStatus {
+    const count = this.cassetteBlocks.length;
+    if (action === "rewind") {
+      this.cassetteBlockIndex = 0;
+    } else if (action === "fast-forward") {
+      if (count > 0) {
+        this.cassetteBlockIndex = Math.min(count - 1, this.cassetteBlockIndex + 1);
+      }
+    } else if (action === "seek" && blockIndex !== undefined && count > 0) {
+      this.cassetteBlockIndex = Math.max(0, Math.min(count - 1, blockIndex | 0));
+    }
+    return this.getCassetteStatus();
+  }
+
+  getCassetteStatus(): CassetteStatus {
+    const cas = this.mediaSlots.get(MSX_MEDIA_SLOT.CASSETTE);
+    if (!cas) {
+      return {
+        loaded: false,
+        name: null,
+        blockIndex: 0,
+        blockCount: 0,
+        byteOffset: 0,
+        byteLength: 0,
+        motorOn: false,
+      };
+    }
+    const byteOffset = this.cassetteBlocks[this.cassetteBlockIndex] ?? 0;
+    return {
+      loaded: true,
+      name: cas.name,
+      blockIndex: this.cassetteBlockIndex,
+      blockCount: this.cassetteBlocks.length,
+      byteOffset,
+      byteLength: cas.bytes.byteLength,
+      motorOn: this.cassetteMotorOn,
+    };
   }
 
   setPalette(rgb192: Uint8Array | null): void {
@@ -398,10 +769,32 @@ export class MockCore implements CoreInstance {
     if ((p2 & PAD_BIT.UP) !== 0) this.p2Y = (this.p2Y - 2 + this.height) % this.height;
     if ((p2 & PAD_BIT.DOWN) !== 0) this.p2Y = (this.p2Y + 2) % this.height;
 
+    // Update relative MSX Mouse cursor if active
+    if (
+      (this.decodedInput.pointerFlags & (POINTER_FLAG.ACTIVE | POINTER_FLAG.RELATIVE)) ===
+      (POINTER_FLAG.ACTIVE | POINTER_FLAG.RELATIVE)
+    ) {
+      this.mouseX = Math.max(0, Math.min(this.width - 1, this.mouseX + this.decodedInput.pointerX));
+      this.mouseY = Math.max(0, Math.min(this.height - 1, this.mouseY + this.decodedInput.pointerY));
+      this.mouseButtons = this.decodedInput.pointerButtons;
+    }
+
     // Persist score-like counter to battery RAM when Start is pressed so OPFS debounced flush can be observed
     if ((p1 & PAD_BIT.START) !== 0) {
       this.batteryRam[0] = ((this.batteryRam[0] ?? 0) + 1) & 0xff;
       this.batteryDirty = true;
+    }
+
+    // On MSX with mounted writable floppy, pressing F5 (Row 7 Col 1) marks floppy sector dirty for OPFS testability
+    if (
+      this.descriptor.slug === "msx" &&
+      ((this.decodedInput.keyboardMatrix[7] ?? 0) & (1 << 1)) !== 0
+    ) {
+      const floppyA = this.mediaSlots.get(MSX_MEDIA_SLOT.FLOPPY_A);
+      if (floppyA && floppyA.writable && floppyA.bytes.byteLength > 0) {
+        floppyA.bytes[0] = ((floppyA.bytes[0] ?? 0) + 1) & 0xff;
+        floppyA.dirty = true;
+      }
     }
 
     this.frameIndex++;
@@ -453,14 +846,15 @@ export class MockCore implements CoreInstance {
   }
 
   getVideoSurface(_displayId = 0): VideoSurfaceView {
+    const byteLen = this.width * this.height * 4;
     return {
       displayId: 0,
       width: this.width,
       height: this.height,
       strideBytes: this.width * 4,
       format: "rgba8888",
-      pixels: this.rgba,
-      interlacedField: "progressive",
+      pixels: this.rgba.subarray(0, byteLen),
+      interlacedField: this.interlacedField,
     };
   }
 
@@ -593,6 +987,27 @@ export class MockCore implements CoreInstance {
     // 4. Draw Player 2 controllable 12x12 sprite (coral/green)
     const p2Color = (p2Buttons & PAD_BIT.A) !== 0 ? 0x2a : 0x24;
     this.drawSquare(this.p2X - 6, this.p2Y - 6, 12, p2Color, 0x30);
+
+    // 5. On MSX, render active 11x8 keyboard matrix activity indicators & relative mouse reticle
+    if (this.descriptor.slug === "msx") {
+      for (let row = 0; row < 11; row++) {
+        const bits = this.decodedInput.keyboardMatrix[row] ?? 0;
+        for (let col = 0; col < 8; col++) {
+          const pressed = (bits & (1 << col)) !== 0;
+          this.drawSquare(
+            18 + row * 8,
+            h - 32 + col * 3,
+            pressed ? 6 : 2,
+            pressed ? 0x2a : 0x00,
+            pressed ? 0x30 : 0x00,
+          );
+        }
+      }
+      if (this.mouseButtons !== 0 || (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0) {
+        const cursorPal = (this.mouseButtons & 1) !== 0 ? 0x28 : (this.mouseButtons & 2) !== 0 ? 0x16 : 0x30;
+        this.drawSquare(this.mouseX - 3, this.mouseY - 3, 7, cursorPal, 0x2c);
+      }
+    }
   }
 
   private drawSquare(x0: number, y0: number, size: number, fillPal: number, borderPal: number): void {

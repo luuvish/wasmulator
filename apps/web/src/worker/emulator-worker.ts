@@ -125,6 +125,9 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     activeShaderName: renderer ? renderer.activeShaderName : "Nearest Integer",
     rewindStats: getRewindStats(),
     movieStats: getMovieStats(),
+    msxProfile: core.getMsxProfile?.(),
+    cassetteStatus: core.getCassetteStatus?.(),
+    opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
   });
 }
 
@@ -205,16 +208,19 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "mount-media": {
       if (!core) return;
       try {
+        const slotDesc = core.descriptor.mediaSlots.find((s) => s.slotId === msg.slotId);
+        const isWritable = msg.writable ?? slotDesc?.writable ?? false;
+
         if (msg.pinnedKey) {
           try {
             const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
             if (syncHandle) {
-              const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, false);
+              const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, isWritable);
               blockStorage.mount(msg.slotId, dev);
               activeMediaBacking = dev.kind;
               const headerSample = new Uint8Array(Math.min(65536, dev.byteLength));
               dev.readSync(0, headerSample);
-              core.mountMedia(msg.slotId, msg.name, headerSample, dev.byteLength);
+              core.mountMedia(msg.slotId, msg.name, headerSample, dev.byteLength, isWritable);
               rewindBuffer.clear();
               post({
                 type: "notice",
@@ -240,10 +246,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           const strategy = selectMediaBackingStrategy(msg.file.size);
           if (strategy === "memory") {
             const bytes = new Uint8Array(await msg.file.arrayBuffer());
-            const dev = new MemoryBlockDevice(msg.name, bytes, false);
+            const dev = new MemoryBlockDevice(msg.name, bytes, isWritable);
             blockStorage.mount(msg.slotId, dev);
             activeMediaBacking = dev.kind;
-            core.mountMedia(msg.slotId, msg.name, bytes, bytes.byteLength);
+            core.mountMedia(msg.slotId, msg.name, bytes, bytes.byteLength, isWritable);
           } else {
             // > 64 MiB: instant zero-copy Worker FileReaderSync streaming
             const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
@@ -251,20 +257,33 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             activeMediaBacking = dev.kind;
             const headerSample = new Uint8Array(Math.min(65536, dev.byteLength));
             dev.readSync(0, headerSample);
-            core.mountMedia(msg.slotId, msg.name, headerSample, dev.byteLength);
+            core.mountMedia(msg.slotId, msg.name, headerSample, dev.byteLength, false);
           }
-          rewindBuffer.clear();
+          if (!slotDesc?.hotSwappable) {
+            rewindBuffer.clear();
+          }
+          const casStatus = core.getCassetteStatus?.();
+          if (casStatus) {
+            post({ type: "cassette-status", status: casStatus });
+          }
+          const slotLabel = slotDesc?.label ?? `Slot ${msg.slotId}`;
           post({
             type: "notice",
             severity: "info",
-            message: `Loaded '${msg.name}' via ${activeMediaBacking === "memory" ? "RAM (≤64 MiB)" : "FileReaderSync instant stream (>64 MiB)"}.`,
+            message: `Mounted '${msg.name}' in ${slotLabel} (${activeMediaBacking === "memory" ? (isWritable ? "Writable RAM/OPFS" : "RAM ≤64 MiB") : "FileReaderSync stream >64 MiB"}).`,
           });
         } else if (msg.bytes) {
-          const dev = new MemoryBlockDevice(msg.name, msg.bytes, false);
+          const dev = new MemoryBlockDevice(msg.name, msg.bytes, isWritable);
           blockStorage.mount(msg.slotId, dev);
           activeMediaBacking = dev.kind;
-          core.mountMedia(msg.slotId, msg.name, msg.bytes, msg.bytes.byteLength);
-          rewindBuffer.clear();
+          core.mountMedia(msg.slotId, msg.name, msg.bytes, msg.bytes.byteLength, isWritable);
+          if (!slotDesc?.hotSwappable) {
+            rewindBuffer.clear();
+          }
+          const casStatus = core.getCassetteStatus?.();
+          if (casStatus) {
+            post({ type: "cassette-status", status: casStatus });
+          }
         }
       } catch (err) {
         post({
@@ -276,10 +295,95 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     }
 
     case "eject-media": {
+      const slotDesc = core?.descriptor.mediaSlots.find((s) => s.slotId === msg.slotId);
       blockStorage.eject(msg.slotId);
-      activeMediaBacking = undefined;
+      if (msg.slotId === 0) {
+        activeMediaBacking = undefined;
+      }
       core?.ejectMedia(msg.slotId);
+      if (!slotDesc?.hotSwappable) {
+        rewindBuffer.clear();
+      }
+      const casStatus = core?.getCassetteStatus?.();
+      if (casStatus) {
+        post({ type: "cassette-status", status: casStatus });
+      }
+      break;
+    }
+
+    case "mount-firmware": {
+      if (!core) return;
+      try {
+        core.mountFirmware?.(msg.slotKey, msg.bytes);
+        post({
+          type: "firmware-mounted",
+          slotKey: msg.slotKey,
+          ok: true,
+          opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
+        });
+      } catch (err) {
+        post({
+          type: "firmware-mounted",
+          slotKey: msg.slotKey,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      break;
+    }
+
+    case "set-msx-profile": {
+      if (!core) return;
+      core.setMsxProfile?.(msg.profile, msg.region);
       rewindBuffer.clear();
+      post({
+        type: "msx-profile-updated",
+        profile: msg.profile,
+        region: msg.region,
+        displayName: core.descriptor.displayName,
+        nativeFpsNum: core.descriptor.nativeFpsNum,
+        nativeFpsDen: core.descriptor.nativeFpsDen,
+      });
+      break;
+    }
+
+    case "cassette-control": {
+      if (!core || !core.cassetteControl) return;
+      const status = core.cassetteControl(msg.action, msg.blockIndex);
+      post({ type: "cassette-status", status });
+      break;
+    }
+
+    case "flush-media-slot": {
+      const dev = blockStorage.get(msg.slotId);
+      dev?.flushSync();
+      let bytes: Uint8Array | null = core?.getMediaBytes?.(msg.slotId) ?? null;
+      if (!bytes && dev && dev.byteLength > 0) {
+        const buf = new Uint8Array(dev.byteLength);
+        const read = dev.readSync(0, buf);
+        bytes = read > 0 ? buf.subarray(0, read) : null;
+      }
+      if (bytes) {
+        const copy = new Uint8Array(bytes);
+        post(
+          {
+            type: "media-slot-data",
+            reqId: msg.reqId,
+            slotId: msg.slotId,
+            reason: msg.reason,
+            bytes: copy,
+          },
+          [copy.buffer],
+        );
+      } else {
+        post({
+          type: "media-slot-data",
+          reqId: msg.reqId,
+          slotId: msg.slotId,
+          reason: msg.reason,
+          bytes: null,
+        });
+      }
       break;
     }
 
@@ -368,6 +472,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       }
 
       const batteryDirty = core.consumeBatteryDirty();
+      const dirtyMediaSlots = core.consumeDirtyMediaSlots?.() ?? [];
       post(
         {
           type: "frame-done",
@@ -379,10 +484,13 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           rewindStats: getRewindStats(),
           movieStats: getMovieStats(),
           batteryDirty,
+          dirtyMediaSlots: dirtyMediaSlots.length > 0 ? dirtyMediaSlots : undefined,
+          cassetteStatus: core.getCassetteStatus?.(),
           mediaBacking: activeMediaBacking,
           framePixels,
           frameWidth,
           frameHeight,
+          frameInterlacedField: surface.interlacedField,
         },
         transfer,
       );

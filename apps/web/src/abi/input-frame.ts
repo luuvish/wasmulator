@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Fixed-size 64-byte binary InputFrame encoder/decoder matching crates/core-api/src/input.rs byte-for-byte.
 
+import type { KeyboardLayoutId } from "./types.js";
+
 export const INPUT_FRAME_BYTES = 64;
 
 /** Canonical button bit definitions matching `wasmulator_core_api::button_bits`. */
@@ -38,6 +40,54 @@ export const enum KeyboardLayoutCode {
   Intl = 0,
   Jis = 1,
   Korean2Bulsik = 2,
+}
+
+export function keyboardLayoutToCode(layout: KeyboardLayoutId): KeyboardLayoutCode {
+  switch (layout) {
+    case "jis":
+      return KeyboardLayoutCode.Jis;
+    case "korean-2bulsik":
+      return KeyboardLayoutCode.Korean2Bulsik;
+    case "intl":
+    default:
+      return KeyboardLayoutCode.Intl;
+  }
+}
+
+export function keyboardLayoutFromCode(code: number): KeyboardLayoutId {
+  switch (code) {
+    case KeyboardLayoutCode.Jis:
+      return "jis";
+    case KeyboardLayoutCode.Korean2Bulsik:
+      return "korean-2bulsik";
+    case KeyboardLayoutCode.Intl:
+    default:
+      return "intl";
+  }
+}
+
+export function setMatrixKeyInFrame(
+  state: InputFrameState,
+  row: number,
+  col: number,
+  pressed: boolean,
+): void {
+  if (row < 0 || row >= 16 || col < 0 || col >= 8) return;
+  const bit = 1 << col;
+  if (pressed) {
+    state.keyboardMatrix[row] = (state.keyboardMatrix[row] ?? 0) | bit;
+  } else {
+    state.keyboardMatrix[row] = (state.keyboardMatrix[row] ?? 0) & ~bit;
+  }
+}
+
+export function isMatrixKeyPressedInFrame(
+  state: InputFrameState,
+  row: number,
+  col: number,
+): boolean {
+  if (row < 0 || row >= 16 || col < 0 || col >= 8) return false;
+  return ((state.keyboardMatrix[row] ?? 0) & (1 << col)) !== 0;
 }
 
 export type PadButtonName = keyof typeof PAD_BIT;

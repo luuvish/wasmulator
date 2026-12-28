@@ -3,9 +3,13 @@
 // WebGPU/WebGL2 fallback), and SAB/Transferable dual-mode transport.
 
 import type {
+  CassetteStatus,
   CheatEntry,
   FrameStats,
   MovieStats,
+  MsxMachineProfile,
+  MsxProfileConfig,
+  MsxRegion,
   RamSearchHit,
   RamSearchOp,
   RendererBackendKind,
@@ -36,6 +40,8 @@ export interface TelemetryFrameEvent {
   readonly rewindStats: RewindStats;
   readonly movieStats: MovieStats;
   readonly batteryDirty: boolean;
+  readonly dirtyMediaSlots?: readonly number[];
+  readonly cassetteStatus?: CassetteStatus;
   readonly mediaBacking?: "memory" | "file-reader-sync" | "opfs-sync-handle";
 }
 
@@ -48,6 +54,24 @@ export interface WorkerReadyEvent {
   readonly activeShaderName: string;
   readonly rewindStats: RewindStats;
   readonly movieStats: MovieStats;
+  readonly msxProfile?: MsxProfileConfig;
+  readonly cassetteStatus?: CassetteStatus;
+  readonly opl4WavebankLoaded?: boolean;
+}
+
+export interface MsxProfileUpdatedEvent {
+  readonly profile: MsxMachineProfile;
+  readonly region: MsxRegion;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface FirmwareMountedEvent {
+  readonly slotKey: string;
+  readonly ok: boolean;
+  readonly opl4WavebankLoaded?: boolean;
+  readonly error?: string;
 }
 
 export interface WorkerClientCallbacks {
@@ -56,6 +80,9 @@ export interface WorkerClientCallbacks {
   onShaderResult(res: ShaderApplyResult): void;
   onOpfsLockError(resourceKey: string, reason: string): void;
   onNotice(message: string, severity: "info" | "warn" | "error"): void;
+  onCassetteStatus?(status: CassetteStatus): void;
+  onMsxProfileUpdated?(ev: MsxProfileUpdatedEvent): void;
+  onFirmwareMounted?(ev: FirmwareMountedEvent): void;
 }
 
 export class EmulatorWorkerClient {
@@ -85,6 +112,7 @@ export class EmulatorWorkerClient {
     { resolve: (res: { bytes: Uint8Array; frameCount: number }) => void; reject: (err: Error) => void }
   >();
   private readonly pendingBattery = new Map<number, (bytes: Uint8Array | null) => void>();
+  private readonly pendingMediaSlot = new Map<number, (bytes: Uint8Array | null) => void>();
 
   constructor(callbacks: WorkerClientCallbacks) {
     this.callbacks = callbacks;
@@ -159,16 +187,54 @@ export class EmulatorWorkerClient {
     this.post({ type: "load-system", systemSlug });
   }
 
-  mountMediaFile(slotId: number, file: File): void {
-    this.post({ type: "mount-media", slotId, name: file.name, file });
+  mountMediaFile(slotId: number, file: File, writable?: boolean): void {
+    this.post({ type: "mount-media", slotId, name: file.name, file, writable });
   }
 
-  mountPinnedMedia(slotId: number, name: string, pinnedKey: string): void {
-    this.post({ type: "mount-media", slotId, name, pinnedKey });
+  mountMediaBytes(slotId: number, name: string, bytes: Uint8Array, writable?: boolean): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      {
+        type: "mount-media",
+        slotId,
+        name,
+        bytes: copy,
+        writable,
+      } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  mountPinnedMedia(slotId: number, name: string, pinnedKey: string, writable?: boolean): void {
+    this.post({ type: "mount-media", slotId, name, pinnedKey, writable });
   }
 
   ejectMedia(slotId: number): void {
     this.post({ type: "eject-media", slotId });
+  }
+
+  mountFirmware(slotKey: string, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "mount-firmware", slotKey, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  setMsxProfile(profile: MsxMachineProfile, region: MsxRegion): void {
+    this.post({ type: "set-msx-profile", profile, region });
+  }
+
+  cassetteControl(action: "rewind" | "fast-forward" | "seek", blockIndex?: number): void {
+    this.post({ type: "cassette-control", action, blockIndex });
+  }
+
+  flushMediaSlot(slotId: number, reason: string): Promise<Uint8Array | null> {
+    const reqId = this.nextReqId++;
+    return new Promise((resolve) => {
+      this.pendingMediaSlot.set(reqId, resolve);
+      this.post({ type: "flush-media-slot", reqId, slotId, reason });
+    });
   }
 
   reset(kind: ResetKind): void {
@@ -376,6 +442,9 @@ export class EmulatorWorkerClient {
           activeShaderName: this.mainRenderer?.activeShaderName ?? msg.activeShaderName,
           rewindStats: msg.rewindStats,
           movieStats: msg.movieStats,
+          msxProfile: msg.msxProfile,
+          cassetteStatus: msg.cassetteStatus,
+          opl4WavebankLoaded: msg.opl4WavebankLoaded,
         });
         break;
       }
@@ -397,7 +466,7 @@ export class EmulatorWorkerClient {
               strideBytes: msg.frameWidth * 4,
               format: "rgba8888",
               pixels: msg.framePixels,
-              interlacedField: "progressive",
+              interlacedField: msg.frameInterlacedField ?? "progressive",
             },
             msg.stats.frameIndex,
           );
@@ -414,6 +483,8 @@ export class EmulatorWorkerClient {
           rewindStats: msg.rewindStats,
           movieStats: msg.movieStats,
           batteryDirty: msg.batteryDirty,
+          dirtyMediaSlots: msg.dirtyMediaSlots,
+          cassetteStatus: msg.cassetteStatus,
           mediaBacking: msg.mediaBacking,
         });
         break;
@@ -474,6 +545,41 @@ export class EmulatorWorkerClient {
           this.pendingBattery.delete(msg.reqId);
           resolve(msg.bytes);
         }
+        break;
+      }
+
+      case "media-slot-data": {
+        const resolve = this.pendingMediaSlot.get(msg.reqId);
+        if (resolve) {
+          this.pendingMediaSlot.delete(msg.reqId);
+          resolve(msg.bytes);
+        }
+        break;
+      }
+
+      case "cassette-status": {
+        this.callbacks.onCassetteStatus?.(msg.status);
+        break;
+      }
+
+      case "msx-profile-updated": {
+        this.callbacks.onMsxProfileUpdated?.({
+          profile: msg.profile,
+          region: msg.region,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "firmware-mounted": {
+        this.callbacks.onFirmwareMounted?.({
+          slotKey: msg.slotKey,
+          ok: msg.ok,
+          opl4WavebankLoaded: msg.opl4WavebankLoaded,
+          error: msg.error,
+        });
         break;
       }
 

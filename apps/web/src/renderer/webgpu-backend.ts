@@ -23,6 +23,16 @@ import type {
 } from "./types.js";
 
 const UNIFORM_BUFFER_BYTES = 64;
+const MAX_CACHED_SURFACES = 4;
+
+interface CachedGpuSurface {
+  readonly key: string;
+  readonly width: number;
+  readonly height: number;
+  readonly texture: GPUTexture;
+  readonly bgNearest: GPUBindGroup;
+  readonly bgLinear: GPUBindGroup;
+}
 
 export class WebGpuBackend implements RenderBackend {
   readonly kind = "webgpu" as const;
@@ -47,10 +57,8 @@ export class WebGpuBackend implements RenderBackend {
   private customName: string | null = null;
   private calibration: CalibrationConfig = createDefaultCalibration();
 
-  private srcTexture: GPUTexture | null = null;
-  private srcWidth = 0;
-  private srcHeight = 0;
-  private bindGroup: GPUBindGroup | null = null;
+  private readonly surfaceCache = new Map<string, CachedGpuSurface>();
+  private activeSurface: CachedGpuSurface | null = null;
   private usingNearestSampler = true;
 
   private constructor(
@@ -202,10 +210,7 @@ export class WebGpuBackend implements RenderBackend {
           meta.defaultParams[3],
         ];
     const wantNearest = meta.id === "nearest-integer" || meta.id === "lcd-dot-grid";
-    if (wantNearest !== this.usingNearestSampler) {
-      this.usingNearestSampler = wantNearest;
-      this.rebuildBindGroup();
-    }
+    this.usingNearestSampler = wantNearest;
     return {
       ok: true,
       activeShaderName: meta.name,
@@ -270,10 +275,7 @@ export class WebGpuBackend implements RenderBackend {
       this.activePipeline = pipeline;
       this.customName = preset.name;
       this.activeParams = [...preset.params];
-      if (this.usingNearestSampler) {
-        this.usingNearestSampler = false;
-        this.rebuildBindGroup();
-      }
+      this.usingNearestSampler = false;
       return {
         ok: true,
         activeShaderName: preset.name,
@@ -293,29 +295,32 @@ export class WebGpuBackend implements RenderBackend {
 
   present2D(surface: VideoSurfaceView, frameIndex: number): RenderFrameMetrics {
     const t0 = performance.now();
-    this.ensureSourceTexture(surface.width, surface.height);
+    const width = Math.max(1, surface.width | 0);
+    const height = Math.max(1, surface.height | 0);
+    const entry = this.ensureSourceTexture(width, height);
 
     const vp = computeDisplayViewport(
       this.canvas.width,
       this.canvas.height,
-      surface.width,
-      surface.height,
+      width,
+      height,
       this.calibration,
     );
 
-    // Upload RGBA8 pixels directly without extra copy
+    // Upload RGBA8 pixels directly without extra copy; safely guard strideBytes
+    const bytesPerRow = Math.max(width * 4, surface.strideBytes | 0);
     this.device.queue.writeTexture(
-      { texture: this.srcTexture! },
+      { texture: entry.texture },
       surface.pixels as unknown as BufferSource,
-      { bytesPerRow: surface.strideBytes, rowsPerImage: surface.height },
-      [surface.width, surface.height],
+      { bytesPerRow, rowsPerImage: height },
+      [width, height],
     );
 
     // Pack 64-byte uniform buffer
     this.uniformF32[0] = vp.width;
     this.uniformF32[1] = vp.height;
-    this.uniformF32[2] = surface.width;
-    this.uniformF32[3] = surface.height;
+    this.uniformF32[2] = width;
+    this.uniformF32[3] = height;
     this.uniformF32[4] = this.activeParams[0];
     this.uniformF32[5] = this.activeParams[1];
     this.uniformF32[6] = this.activeParams[2];
@@ -327,7 +332,8 @@ export class WebGpuBackend implements RenderBackend {
     this.uniformU32[12] = frameIndex >>> 0;
     this.uniformU32[13] = getBuiltInShaderMeta(this.activeBuiltIn).modeIndex >>> 0;
     this.uniformU32[14] = this.calibration.lcdColorCorrection ? 1 : 0;
-    this.uniformU32[15] = 0;
+    this.uniformU32[15] =
+      surface.interlacedField === "even" ? 1 : surface.interlacedField === "odd" ? 2 : 0;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
 
@@ -344,7 +350,7 @@ export class WebGpuBackend implements RenderBackend {
     });
 
     pass.setPipeline(this.activePipeline);
-    pass.setBindGroup(0, this.bindGroup!);
+    pass.setBindGroup(0, this.usingNearestSampler ? entry.bgNearest : entry.bgLinear);
     pass.setViewport(vp.x, vp.y, vp.width, vp.height, 0, 1);
     pass.draw(3, 1, 0, 0);
     pass.end();
@@ -360,40 +366,72 @@ export class WebGpuBackend implements RenderBackend {
   }
 
   dispose(): void {
-    this.srcTexture?.destroy();
+    for (const entry of this.surfaceCache.values()) {
+      entry.texture.destroy();
+    }
+    this.surfaceCache.clear();
+    this.activeSurface = null;
     this.uniformBuffer.destroy();
     this.device.destroy();
   }
 
-  private ensureSourceTexture(width: number, height: number): void {
-    if (this.srcTexture && this.srcWidth === width && this.srcHeight === height) {
-      return;
+  private ensureSourceTexture(width: number, height: number): CachedGpuSurface {
+    if (
+      this.activeSurface &&
+      this.activeSurface.width === width &&
+      this.activeSurface.height === height
+    ) {
+      return this.activeSurface;
     }
-    this.srcTexture?.destroy();
-    this.srcWidth = width;
-    this.srcHeight = height;
-    this.srcTexture = this.device.createTexture({
-      label: "wmul-src-rgba",
+
+    const key = `${width}x${height}`;
+    const cached = this.surfaceCache.get(key);
+    if (cached) {
+      // Promote to MRU for zero-reallocation switching across MSX 256x212 / 512x212 / 512x424
+      this.surfaceCache.delete(key);
+      this.surfaceCache.set(key, cached);
+      this.activeSurface = cached;
+      return cached;
+    }
+
+    const texture = this.device.createTexture({
+      label: `wmul-src-rgba-${key}`,
       size: [width, height],
       format: "rgba8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    this.rebuildBindGroup();
-  }
-
-  private rebuildBindGroup(): void {
-    if (!this.srcTexture) return;
-    this.bindGroup = this.device.createBindGroup({
-      label: "wmul-present-bg",
+    const view = texture.createView();
+    const bgNearest = this.device.createBindGroup({
+      label: `wmul-present-bg-nearest-${key}`,
       layout: this.bindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
-        {
-          binding: 1,
-          resource: this.usingNearestSampler ? this.nearestSampler : this.linearSampler,
-        },
-        { binding: 2, resource: this.srcTexture.createView() },
+        { binding: 1, resource: this.nearestSampler },
+        { binding: 2, resource: view },
       ],
     });
+    const bgLinear = this.device.createBindGroup({
+      label: `wmul-present-bg-linear-${key}`,
+      layout: this.bindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 1, resource: this.linearSampler },
+        { binding: 2, resource: view },
+      ],
+    });
+
+    const entry: CachedGpuSurface = { key, width, height, texture, bgNearest, bgLinear };
+    this.surfaceCache.set(key, entry);
+
+    while (this.surfaceCache.size > MAX_CACHED_SURFACES) {
+      const oldestKey = this.surfaceCache.keys().next().value;
+      if (!oldestKey || oldestKey === key) break;
+      const oldest = this.surfaceCache.get(oldestKey);
+      this.surfaceCache.delete(oldestKey);
+      oldest?.texture.destroy();
+    }
+
+    this.activeSurface = entry;
+    return entry;
   }
 }

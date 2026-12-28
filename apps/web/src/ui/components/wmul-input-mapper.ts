@@ -1,20 +1,51 @@
 // SPDX-License-Identifier: MIT
 // <wmul-input-mapper> Web Component: auto-built dynamically from SystemDescriptor.inputPorts,
-// supporting local 2P split keyboard rebinding, 2 Web Gamepads, deadzone slider, and virtual pad toggle.
+// supporting local 2P split keyboard rebinding, 2 Web Gamepads, deadzone slider, virtual pad toggle,
+// MSX KeyboardMatrix layout selector (Intl / JIS / Korean 2-bulsik) + keyboard-capture toggle,
+// and MSX relative Mouse Pointer Lock controls.
 
-import type { InputBindingsSnapshot } from "../../input/input-manager.js";
+import type { KeyboardLayoutId, SystemDescriptor } from "../../abi/types.js";
+import {
+  getMsxLayoutDisplayName,
+  getMsxLayoutHint,
+  type InputBindingsSnapshot,
+} from "../../input/input-manager.js";
+
+export interface InputMapperExtraState {
+  readonly descriptor?: SystemDescriptor;
+  readonly keyboardLayout?: KeyboardLayoutId;
+  readonly keyboardCaptured?: boolean;
+  readonly pointerLocked?: boolean;
+}
 
 export class WmulInputMapperElement extends HTMLElement {
   private bindings: InputBindingsSnapshot | null = null;
   private gamepads: string[] = [];
   private vpadVisible = false;
+  private descriptor: SystemDescriptor | null = null;
+  private keyboardLayout: KeyboardLayoutId = "intl";
+  private keyboardCaptured = false;
+  private pointerLocked = false;
   private capturing: { portId: number; button: string } | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
 
-  update(bindings: InputBindingsSnapshot, gamepads: string[], vpadVisible: boolean): void {
+  update(
+    bindings: InputBindingsSnapshot,
+    gamepads: string[],
+    vpadVisible: boolean,
+    extra?: InputMapperExtraState,
+  ): void {
     this.bindings = bindings;
     this.gamepads = gamepads;
     this.vpadVisible = vpadVisible;
+    if (extra) {
+      if (extra.descriptor !== undefined) this.descriptor = extra.descriptor;
+      if (extra.keyboardLayout !== undefined) this.keyboardLayout = extra.keyboardLayout;
+      if (extra.keyboardCaptured !== undefined) this.keyboardCaptured = extra.keyboardCaptured;
+      if (extra.pointerLocked !== undefined) this.pointerLocked = extra.pointerLocked;
+    } else if (bindings.keyboardLayout) {
+      this.keyboardLayout = bindings.keyboardLayout;
+    }
     this.render();
   }
 
@@ -90,6 +121,61 @@ export class WmulInputMapperElement extends HTMLElement {
       })
       .join("");
 
+    const kbdPort = this.descriptor?.inputPorts.find((p) => p.device.kind === "keyboard-matrix");
+    const relMousePort = this.descriptor?.inputPorts.find(
+      (p) => p.device.kind === "pointer" && p.device.relative,
+    );
+
+    const kbdMatrixHtml =
+      kbdPort && kbdPort.device.kind === "keyboard-matrix"
+        ? `
+          <div class="wmul-port-card" data-el="kbd-matrix-card">
+            <h4>${kbdPort.label} (${kbdPort.device.rows}×${kbdPort.device.cols} Matrix)</h4>
+            <div class="wmul-field">
+              <label for="wmul-kbd-layout">Keyboard Layout</label>
+              <select id="wmul-kbd-layout" class="wmul-select" data-el="kbd-layout">
+                ${kbdPort.device.layouts
+                  .map(
+                    (layout) =>
+                      `<option value="${layout}" ${layout === this.keyboardLayout ? "selected" : ""}>${getMsxLayoutDisplayName(layout)}</option>`,
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <div class="wmul-row">
+              <button
+                type="button"
+                class="wmul-btn ${this.keyboardCaptured ? "wmul-btn--accent is-active" : ""}"
+                data-el="kbd-capture-toggle"
+              >
+                ${this.keyboardCaptured ? "Keyboard Capture: ON (Esc to release)" : "Enable Keyboard Capture (Ctrl+Shift+K)"}
+              </button>
+            </div>
+            <p class="wmul-hint">${getMsxLayoutHint(this.keyboardLayout)}</p>
+            <p class="wmul-hint">When Capture is ON, all typing routes into the keyboard matrix instead of emulator shortcuts (Space/Tab/Backspace/F5).</p>
+          </div>
+        `
+        : "";
+
+    const mouseHtml =
+      relMousePort && relMousePort.device.kind === "pointer"
+        ? `
+          <div class="wmul-port-card" data-el="mouse-lock-card">
+            <h4>${relMousePort.label} (${relMousePort.device.buttons}-Button Relative)</h4>
+            <div class="wmul-row">
+              <button
+                type="button"
+                class="wmul-btn ${this.pointerLocked ? "wmul-btn--accent is-active" : ""}"
+                data-el="mouse-lock-btn"
+              >
+                ${this.pointerLocked ? "Mouse Locked (Press Esc to release)" : "Lock Mouse to Display (Pointer Lock)"}
+              </button>
+            </div>
+            <p class="wmul-hint">Streams relative movement deltas and Left/Right buttons via browser Pointer Lock.</p>
+          </div>
+        `
+        : "";
+
     this.innerHTML = `
       <section class="wmul-panel">
         <div class="wmul-panel-head">
@@ -109,9 +195,25 @@ export class WmulInputMapperElement extends HTMLElement {
           <input type="range" min="0" max="0.45" step="0.01" value="${this.bindings.analogDeadzone}" data-el="deadzone" />
         </label>
 
+        ${kbdMatrixHtml}
+        ${mouseHtml}
         ${portsHtml}
       </section>
     `;
+
+    this.querySelector<HTMLSelectElement>('[data-el="kbd-layout"]')?.addEventListener("change", (ev) => {
+      const layout = (ev.target as HTMLSelectElement).value as KeyboardLayoutId;
+      this.keyboardLayout = layout;
+      this.emit("wmul:kbd-layout-change", { layout });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="kbd-capture-toggle"]')?.addEventListener("click", () => {
+      this.emit("wmul:kbd-capture-toggle", { enabled: !this.keyboardCaptured });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="mouse-lock-btn"]')?.addEventListener("click", () => {
+      this.emit("wmul:mouse-lock-toggle", { lock: !this.pointerLocked });
+    });
 
     this.querySelector<HTMLButtonElement>('[data-el="reset-keys"]')?.addEventListener("click", () => {
       this.cancelCapture();

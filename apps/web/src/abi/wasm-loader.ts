@@ -6,15 +6,20 @@
 // - Graceful fallback to built-in interactive MockCore when /wasm/wasmulator-<system>.wasm is absent.
 
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
-import { createSystemDescriptor, MockCore } from "./mock-core.js";
+import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-core.js";
 import type {
+  CassetteStatus,
   CheatEntry,
   CoreInstance,
   DisplayDescriptor,
   FirmwareSlotDescriptor,
   FrameStats,
   InputPortDescriptor,
+  KeyboardLayoutId,
   MediaSlotDescriptor,
+  MsxMachineProfile,
+  MsxProfileConfig,
+  MsxRegion,
   ResetKind,
   RewindStats,
   SystemDescriptor,
@@ -79,6 +84,13 @@ export interface WasmBridgeMachineInstance {
   debug_read_memory(regionId: number, offset: number, len: number): Uint8Array;
   debug_write_memory(regionId: number, offset: number, data: Uint8Array): number;
   set_palette?(rgb192: Uint8Array): void;
+  set_msx_profile?(profile: string, region: string): void;
+  cassette_rewind?(): void;
+  cassette_fast_forward?(): void;
+  cassette_seek?(blockIndex: number): void;
+  cassette_status_json?(): string;
+  export_media?(slotId: number): Uint8Array;
+  opl4_wavebank_loaded?(): boolean;
   free?(): void;
 }
 
@@ -111,12 +123,14 @@ interface RustSystemDescriptorJson {
     extensions: string[];
     writable: boolean;
     required: boolean;
+    hot_swappable?: boolean;
   }>;
   firmware_slots?: Array<{
     slot_id: number;
     id: string;
     display_name: string;
     required: boolean;
+    hle_available?: boolean;
     expected_size?: number | null;
   }>;
   supports_gpu_3d?: boolean;
@@ -124,7 +138,27 @@ interface RustSystemDescriptorJson {
   default_rewind_stride?: number;
 }
 
-function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): SystemDescriptor {
+function normalizeRustKeyboardLayout(raw: string): KeyboardLayoutId | null {
+  const lower = raw.toLowerCase().replace(/[_-]/g, "");
+  if (lower === "intl") return "intl";
+  if (lower === "jis") return "jis";
+  if (lower === "korean2bulsik") return "korean-2bulsik";
+  return null;
+}
+
+function normalizeExtension(ext: string): string {
+  const trimmed = ext.trim().toLowerCase();
+  return trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
+}
+
+function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] {
+  if (key.startsWith("cbios_")) return "cbios";
+  if (key.includes("wavebank")) return "wavebank";
+  if (key === "main" || key === "sub" || key === "disk") return "bios";
+  return "extension";
+}
+
+export function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): SystemDescriptor {
   const fallback = createSystemDescriptor(slug);
   try {
     const raw = JSON.parse(jsonText) as RustSystemDescriptorJson;
@@ -157,6 +191,9 @@ function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): SystemDesc
               };
             }
             if (p.kind.type === "KeyboardMatrix") {
+              const parsedLayouts = p.kind.layouts
+                .map(normalizeRustKeyboardLayout)
+                .filter((l): l is KeyboardLayoutId => l !== null);
               return {
                 portId: p.port_id,
                 label: p.label,
@@ -164,7 +201,10 @@ function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): SystemDesc
                   kind: "keyboard-matrix",
                   rows: p.kind.rows,
                   cols: p.kind.cols,
-                  layouts: ["intl", "jis", "korean-2bulsik"],
+                  layouts:
+                    parsedLayouts.length > 0
+                      ? parsedLayouts
+                      : ["intl", "jis", "korean-2bulsik"],
                 },
               };
             }
@@ -193,9 +233,10 @@ function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): SystemDesc
         ? raw.media_slots.map((m) => ({
             slotId: m.slot_id,
             label: m.name,
-            extensions: m.extensions,
+            extensions: m.extensions.map(normalizeExtension),
             writable: m.writable,
             required: m.required,
+            hotSwappable: m.hot_swappable ?? false,
           }))
         : [...fallback.mediaSlots];
 
@@ -206,7 +247,9 @@ function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): SystemDesc
             key: f.id,
             label: f.display_name,
             required: f.required,
+            hleAvailable: f.hle_available ?? false,
             expectedSizeBytes: f.expected_size ?? undefined,
+            category: inferFirmwareCategory(f.id),
           }))
         : [...fallback.firmwareSlots];
 
@@ -237,7 +280,7 @@ function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): SystemDesc
 export class WasmHybridCore implements CoreInstance {
   readonly isMock = false;
   readonly handlesNativeRewind = true;
-  readonly descriptor: SystemDescriptor;
+  descriptor: SystemDescriptor;
   private readonly memory: WebAssembly.Memory;
   private readonly bridge: WasmBridgeMachineInstance;
   private cachedBuffer: ArrayBufferLike | null = null;
@@ -251,6 +294,9 @@ export class WasmHybridCore implements CoreInstance {
   private rewindMaxMiB = 64;
   private rewindStride: number;
   private rewindBufferedFrames = 0;
+  private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
+  private readonly loadedFirmwareKeys = new Set<string>();
+  private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
   constructor(
     slug: SystemSlug,
@@ -304,16 +350,126 @@ export class WasmHybridCore implements CoreInstance {
     this.refreshLinearMemoryViews(true);
   }
 
-  mountMedia(slotId: number, _name: string, bytes: Uint8Array): void {
-    this.bridge.mount_media(slotId, bytes, false);
+  mountMedia(
+    slotId: number,
+    _name: string,
+    bytes: Uint8Array,
+    _totalSize?: number,
+    writable?: boolean,
+  ): void {
+    const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
+    const isWritable = writable ?? slotDesc?.writable ?? false;
+    this.bridge.mount_media(slotId, bytes, isWritable);
+    if (isWritable) {
+      this.mountedWritableSlots.set(slotId, new Uint8Array(bytes));
+    }
     this.rewindBufferedFrames = 0;
     this.refreshLinearMemoryViews(true);
   }
 
   ejectMedia(slotId: number): void {
     this.bridge.eject_media(slotId);
+    this.mountedWritableSlots.delete(slotId);
     this.rewindBufferedFrames = 0;
     this.refreshLinearMemoryViews(true);
+  }
+
+  mountFirmware(slotKey: string, bytes: Uint8Array): void {
+    this.bridge.mount_firmware(slotKey, bytes);
+    this.loadedFirmwareKeys.add(slotKey);
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setMsxProfile(profile: MsxMachineProfile, region: MsxRegion): void {
+    this.msxProfile = { profile, region };
+    if (this.bridge.set_msx_profile) {
+      this.bridge.set_msx_profile(profile, region);
+      this.refreshLinearMemoryViews(true);
+    }
+    if (this.descriptor.slug === "msx") {
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: msxProfileDisplayName(profile),
+        nativeFpsNum: region === "pal" ? 50 : 60,
+        nativeFpsDen: 1,
+      };
+    }
+  }
+
+  getMsxProfile(): MsxProfileConfig {
+    return this.msxProfile;
+  }
+
+  getMediaBytes(slotId: number): Uint8Array | null {
+    if (this.bridge.export_media) {
+      try {
+        const exported = this.bridge.export_media(slotId);
+        if (exported && exported.byteLength > 0) {
+          this.mountedWritableSlots.set(slotId, new Uint8Array(exported));
+          return exported;
+        }
+      } catch {
+        // Fallback to cached writable slot bytes
+      }
+    }
+    const cached = this.mountedWritableSlots.get(slotId);
+    return cached ? new Uint8Array(cached) : null;
+  }
+
+  consumeDirtyMediaSlots(): number[] {
+    if (this.mountedWritableSlots.size === 0 || !this.bridge.persistent_dirty()) {
+      return [];
+    }
+    return Array.from(this.mountedWritableSlots.keys());
+  }
+
+  cassetteControl(
+    action: "rewind" | "fast-forward" | "seek",
+    blockIndex?: number,
+  ): CassetteStatus {
+    if (action === "rewind") {
+      this.bridge.cassette_rewind?.();
+    } else if (action === "fast-forward") {
+      this.bridge.cassette_fast_forward?.();
+    } else if (action === "seek" && blockIndex !== undefined) {
+      this.bridge.cassette_seek?.(blockIndex | 0);
+    }
+    return this.getCassetteStatus();
+  }
+
+  getCassetteStatus(): CassetteStatus {
+    if (this.bridge.cassette_status_json) {
+      try {
+        const parsed = JSON.parse(this.bridge.cassette_status_json()) as Partial<CassetteStatus>;
+        return {
+          loaded: Boolean(parsed.loaded),
+          name: parsed.name ?? null,
+          blockIndex: parsed.blockIndex ?? 0,
+          blockCount: parsed.blockCount ?? 0,
+          byteOffset: parsed.byteOffset ?? 0,
+          byteLength: parsed.byteLength ?? 0,
+          motorOn: Boolean(parsed.motorOn),
+        };
+      } catch {
+        // Ignore malformed JSON
+      }
+    }
+    return {
+      loaded: false,
+      name: null,
+      blockIndex: 0,
+      blockCount: 0,
+      byteOffset: 0,
+      byteLength: 0,
+      motorOn: false,
+    };
+  }
+
+  getOpl4WavebankLoaded(): boolean {
+    if (this.bridge.opl4_wavebank_loaded) {
+      return this.bridge.opl4_wavebank_loaded();
+    }
+    return this.loadedFirmwareKeys.has("opl4_wavebank");
   }
 
   setPalette(rgb192: Uint8Array | null): void {

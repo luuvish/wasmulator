@@ -5,11 +5,34 @@
 import {
   createEmptyInputFrame,
   INPUT_FRAME_BYTES,
+  keyboardLayoutToCode,
   packInputFrame,
   padButtonBit,
+  POINTER_FLAG,
   type InputFrameState,
 } from "../abi/input-frame.js";
-import type { InputPortDescriptor, SystemDescriptor } from "../abi/types.js";
+import type {
+  InputPortDescriptor,
+  KeyboardLayoutId,
+  SystemDescriptor,
+} from "../abi/types.js";
+import {
+  isMsxMatrixKeyCode,
+  writePressedCodesToMsxMatrix,
+} from "./msx-keyboard.js";
+
+export {
+  getMsxLayoutDisplayName,
+  getMsxLayoutHint,
+  isMsxMatrixKeyCode,
+  KOREAN_2BULSIK_JAMO_LABELS,
+  mapKeyboardCodeToMsxMatrix,
+  MSX_KEYBOARD_COLS,
+  MSX_KEYBOARD_ROWS,
+  MSX_LAYOUT_TABLES,
+  writePressedCodesToMsxMatrix,
+  type MsxMatrixCoord,
+} from "./msx-keyboard.js";
 
 export interface PortKeyBindings {
   readonly portId: number;
@@ -21,6 +44,7 @@ export interface InputBindingsSnapshot {
   readonly systemSlug: string;
   readonly ports: PortKeyBindings[];
   readonly analogDeadzone: number;
+  readonly keyboardLayout?: KeyboardLayoutId;
 }
 
 const DEFAULT_P1_KEYS: Record<string, string> = {
@@ -130,6 +154,13 @@ export class InputManager {
   private pointerX = 0;
   private pointerY = 0;
   private pointerButtons = 0;
+  private mouseLocked = false;
+  private relativeDeltaX = 0;
+  private relativeDeltaY = 0;
+  private relativeMouseButtons = 0;
+  private keyboardLayout: KeyboardLayoutId = "intl";
+  private keyboardCaptureEnabled = false;
+  private readonly manualMatrix = new Uint8Array(16);
   private micLevel = 0;
   private frameSeq = 0;
 
@@ -151,14 +182,28 @@ export class InputManager {
       this.bindings = {
         systemSlug: descriptor.slug,
         analogDeadzone: savedBindings.analogDeadzone,
+        keyboardLayout: savedBindings.keyboardLayout,
         ports: savedBindings.ports.map((p) => ({
           portId: p.portId,
           label: p.label,
           buttons: { ...p.buttons },
         })),
       };
+      if (savedBindings.keyboardLayout) {
+        this.keyboardLayout = savedBindings.keyboardLayout;
+      }
     } else {
       this.bindings = buildDefaultBindings(descriptor);
+    }
+    if (!this.hasKeyboardMatrix()) {
+      this.keyboardCaptureEnabled = false;
+      this.manualMatrix.fill(0);
+    }
+    if (!this.hasRelativePointer()) {
+      this.mouseLocked = false;
+      this.relativeDeltaX = 0;
+      this.relativeDeltaY = 0;
+      this.relativeMouseButtons = 0;
     }
     this.emitChange();
   }
@@ -168,7 +213,95 @@ export class InputManager {
   }
 
   getBindings(): InputBindingsSnapshot {
-    return this.bindings;
+    return {
+      ...this.bindings,
+      ...(this.hasKeyboardMatrix() ? { keyboardLayout: this.keyboardLayout } : {}),
+    };
+  }
+
+  hasKeyboardMatrix(): boolean {
+    return this.descriptor.inputPorts.some((p) => p.device.kind === "keyboard-matrix");
+  }
+
+  hasRelativePointer(): boolean {
+    return this.descriptor.inputPorts.some(
+      (p) => p.device.kind === "pointer" && p.device.relative,
+    );
+  }
+
+  getKeyboardLayout(): KeyboardLayoutId {
+    return this.keyboardLayout;
+  }
+
+  setKeyboardLayout(layout: KeyboardLayoutId): void {
+    if (this.keyboardLayout === layout) return;
+    this.keyboardLayout = layout;
+    this.bindings = { ...this.bindings, keyboardLayout: layout };
+    this.emitChange();
+  }
+
+  isKeyboardCaptured(): boolean {
+    return this.keyboardCaptureEnabled && this.hasKeyboardMatrix();
+  }
+
+  setKeyboardCapture(enabled: boolean): void {
+    const next = enabled && this.hasKeyboardMatrix();
+    if (this.keyboardCaptureEnabled === next) return;
+    this.keyboardCaptureEnabled = next;
+    if (!next) {
+      this.pressedKeys.clear();
+      this.manualMatrix.fill(0);
+    }
+    this.emitChange();
+  }
+
+  setMatrixKey(row: number, col: number, pressed: boolean): void {
+    if (row < 0 || row >= 16 || col < 0 || col >= 8) return;
+    const bit = 1 << col;
+    if (pressed) {
+      this.manualMatrix[row] = (this.manualMatrix[row] ?? 0) | bit;
+    } else {
+      this.manualMatrix[row] = (this.manualMatrix[row] ?? 0) & ~bit;
+    }
+  }
+
+  clearMatrixKeys(): void {
+    this.manualMatrix.fill(0);
+  }
+
+  isPointerLockActive(): boolean {
+    return this.mouseLocked && this.hasRelativePointer();
+  }
+
+  setPointerLockActive(active: boolean): void {
+    const next = active && this.hasRelativePointer();
+    if (this.mouseLocked === next) return;
+    this.mouseLocked = next;
+    if (!next) {
+      this.relativeDeltaX = 0;
+      this.relativeDeltaY = 0;
+      this.relativeMouseButtons = 0;
+    }
+    this.emitChange();
+  }
+
+  accumulateRelativePointerDelta(dx: number, dy: number): void {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    this.relativeDeltaX = Math.max(-32768, Math.min(32767, this.relativeDeltaX + dx));
+    this.relativeDeltaY = Math.max(-32768, Math.min(32767, this.relativeDeltaY + dy));
+  }
+
+  setRelativePointerButtons(buttonsMask: number): void {
+    this.relativeMouseButtons = buttonsMask & 0xff;
+  }
+
+  setRelativeMouseButton(button: "left" | "right", pressed: boolean): void {
+    const bit = button === "left" ? 1 : 2;
+    if (pressed) {
+      this.relativeMouseButtons |= bit;
+    } else {
+      this.relativeMouseButtons &= ~bit;
+    }
   }
 
   rebindKey(portId: number, button: string, code: string): void {
@@ -199,6 +332,34 @@ export class InputManager {
   attachKeyboard(target: Window = window): () => void {
     this.keyDownBound = (ev: KeyboardEvent) => {
       if (this.isEditableTarget(ev.target)) return;
+
+      // Ctrl+Shift+K toggles keyboard-capture mode on systems with a KeyboardMatrix port
+      if (
+        this.hasKeyboardMatrix() &&
+        ev.ctrlKey &&
+        ev.shiftKey &&
+        ev.code === "KeyK" &&
+        !ev.repeat
+      ) {
+        ev.preventDefault();
+        this.setKeyboardCapture(!this.keyboardCaptureEnabled);
+        return;
+      }
+
+      if (this.keyboardCaptureEnabled && this.hasKeyboardMatrix()) {
+        // Escape releases keyboard capture cleanly so user regains host/emulator shortcuts
+        if (ev.code === "Escape" && !ev.shiftKey) {
+          ev.preventDefault();
+          this.setKeyboardCapture(false);
+          return;
+        }
+        if (isMsxMatrixKeyCode(ev.code, this.keyboardLayout)) {
+          ev.preventDefault();
+        }
+        this.pressedKeys.add(ev.code);
+        return;
+      }
+
       if (this.isBoundCode(ev.code)) {
         ev.preventDefault();
       }
@@ -209,7 +370,11 @@ export class InputManager {
     };
     this.blurBound = () => {
       this.pressedKeys.clear();
+      this.manualMatrix.fill(0);
       this.virtualPad0Mask = 0;
+      this.relativeDeltaX = 0;
+      this.relativeDeltaY = 0;
+      this.relativeMouseButtons = 0;
     };
     target.addEventListener("keydown", this.keyDownBound);
     target.addEventListener("keyup", this.keyUpBound);
@@ -218,6 +383,57 @@ export class InputManager {
       if (this.keyDownBound) target.removeEventListener("keydown", this.keyDownBound);
       if (this.keyUpBound) target.removeEventListener("keyup", this.keyUpBound);
       if (this.blurBound) target.removeEventListener("blur", this.blurBound);
+    };
+  }
+
+  attachPointerLock(
+    canvas: HTMLCanvasElement,
+    doc: Document = document,
+    win: Window = window,
+  ): () => void {
+    const onPointerLockChange = (): void => {
+      this.setPointerLockActive(doc.pointerLockElement === canvas);
+    };
+    const onMouseMove = (ev: MouseEvent): void => {
+      if (!this.mouseLocked || !this.hasRelativePointer()) return;
+      this.accumulateRelativePointerDelta(ev.movementX, ev.movementY);
+    };
+    const onMouseDown = (ev: MouseEvent): void => {
+      if (!this.mouseLocked || !this.hasRelativePointer()) return;
+      if (ev.button === 0) {
+        ev.preventDefault();
+        this.setRelativeMouseButton("left", true);
+      } else if (ev.button === 2) {
+        ev.preventDefault();
+        this.setRelativeMouseButton("right", true);
+      }
+    };
+    const onMouseUp = (ev: MouseEvent): void => {
+      if (!this.mouseLocked || !this.hasRelativePointer()) return;
+      if (ev.button === 0) {
+        this.setRelativeMouseButton("left", false);
+      } else if (ev.button === 2) {
+        this.setRelativeMouseButton("right", false);
+      }
+    };
+    const onContextMenu = (ev: MouseEvent): void => {
+      if (this.mouseLocked && this.hasRelativePointer()) {
+        ev.preventDefault();
+      }
+    };
+
+    doc.addEventListener("pointerlockchange", onPointerLockChange);
+    win.addEventListener("mousemove", onMouseMove);
+    win.addEventListener("mousedown", onMouseDown);
+    win.addEventListener("mouseup", onMouseUp);
+    canvas.addEventListener("contextmenu", onContextMenu);
+
+    return () => {
+      doc.removeEventListener("pointerlockchange", onPointerLockChange);
+      win.removeEventListener("mousemove", onMouseMove);
+      win.removeEventListener("mousedown", onMouseDown);
+      win.removeEventListener("mouseup", onMouseUp);
+      canvas.removeEventListener("contextmenu", onContextMenu);
     };
   }
 
@@ -269,15 +485,19 @@ export class InputManager {
     let axis1Y = 0;
 
     // 1. Keyboard bindings (Port 0 & Port 1 local split keyboard)
-    for (const port of this.bindings.ports) {
-      let mask = 0;
-      for (const [btn, code] of Object.entries(port.buttons)) {
-        if (code && this.pressedKeys.has(code)) {
-          mask |= padButtonBit(btn);
+    // When keyboard-capture mode is active for a KeyboardMatrix system (e.g. MSX),
+    // physical keyboard input routes exclusively to the keyboard matrix instead of joypads.
+    if (!this.isKeyboardCaptured()) {
+      for (const port of this.bindings.ports) {
+        let mask = 0;
+        for (const [btn, code] of Object.entries(port.buttons)) {
+          if (code && this.pressedKeys.has(code)) {
+            mask |= padButtonBit(btn);
+          }
         }
+        if (port.portId === 0) pad0 |= mask;
+        else if (port.portId === 1) pad1 |= mask;
       }
-      if (port.portId === 0) pad0 |= mask;
-      else if (port.portId === 1) pad1 |= mask;
     }
 
     // 2. Local 2P Web Gamepads (Gamepad 0 -> Port 0, Gamepad 1 -> Port 1)
@@ -318,10 +538,59 @@ export class InputManager {
     this.frameState.pad1Axes[1] = axis1Y;
     this.frameState.pad1Axes[2] = 0;
     this.frameState.pad1Axes[3] = 0;
-    this.frameState.pointerX = this.pointerX;
-    this.frameState.pointerY = this.pointerY;
-    this.frameState.pointerButtons = this.pointerButtons;
-    this.frameState.pointerFlags = this.pointerButtons !== 0 ? 1 : 0;
+    // 3. Pointer / Relative Mouse (MSX Pointer Lock) or Absolute Touch (NDS)
+    const relativePort = this.descriptor.inputPorts.find(
+      (p) => p.device.kind === "pointer" && p.device.relative,
+    );
+    if (relativePort && relativePort.device.kind === "pointer") {
+      const hasActivity =
+        this.mouseLocked ||
+        this.relativeDeltaX !== 0 ||
+        this.relativeDeltaY !== 0 ||
+        this.relativeMouseButtons !== 0;
+      if (hasActivity) {
+        const displayId = relativePort.device.displayId & 0b11;
+        this.frameState.pointerX = Math.max(-32768, Math.min(32767, Math.round(this.relativeDeltaX)));
+        this.frameState.pointerY = Math.max(-32768, Math.min(32767, Math.round(this.relativeDeltaY)));
+        this.frameState.pointerButtons = this.relativeMouseButtons & 0xff;
+        this.frameState.pointerFlags =
+          POINTER_FLAG.ACTIVE |
+          POINTER_FLAG.RELATIVE |
+          (displayId << POINTER_FLAG.DISPLAY_ID_SHIFT);
+        // Reset accumulated relative deltas immediately after frame consumption
+        this.relativeDeltaX = 0;
+        this.relativeDeltaY = 0;
+      } else {
+        this.frameState.pointerX = 0;
+        this.frameState.pointerY = 0;
+        this.frameState.pointerButtons = 0;
+        this.frameState.pointerFlags = 0;
+      }
+    } else {
+      const absPort = this.descriptor.inputPorts.find(
+        (p) => p.device.kind === "pointer" && !p.device.relative,
+      );
+      const displayId = absPort && absPort.device.kind === "pointer" ? absPort.device.displayId & 0b11 : 0;
+      this.frameState.pointerX = this.pointerX;
+      this.frameState.pointerY = this.pointerY;
+      this.frameState.pointerButtons = this.pointerButtons;
+      this.frameState.pointerFlags =
+        this.pointerButtons !== 0
+          ? POINTER_FLAG.ACTIVE | (displayId << POINTER_FLAG.DISPLAY_ID_SHIFT)
+          : 0;
+    }
+
+    // 4. Keyboard Matrix (11x8 MSX rows 0..10 packed into bytes 32..48 + layout byte 48)
+    this.frameState.keyboardMatrix.set(this.manualMatrix);
+    if (this.isKeyboardCaptured()) {
+      writePressedCodesToMsxMatrix(
+        this.pressedKeys,
+        this.keyboardLayout,
+        this.frameState.keyboardMatrix,
+      );
+    }
+    this.frameState.keyboardLayout = keyboardLayoutToCode(this.keyboardLayout);
+
     this.frameState.micLevel = this.micLevel;
     this.frameState.micFlags = this.micLevel > 0 ? 1 : 0;
     this.frameState.systemFlags = 0;

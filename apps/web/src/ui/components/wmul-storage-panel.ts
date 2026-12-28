@@ -1,22 +1,62 @@
 // SPDX-License-Identifier: MIT
-// <wmul-storage-panel> Web Component: OPFS quota, SaveState slots, battery debounced auto-flush,
-// Pin to OPFS Library / eviction, and BYO-BIOS local OPFS slots.
+// <wmul-storage-panel> Web Component: MSX Machine Profile selector, Multi-slot media manager
+// (Cart A/B, writable Floppy A/B with OPFS persistence/export/hot-swap, Cassette .cas deck controls),
+// OPFS quota, SaveState slots, battery debounced auto-flush, Pin to OPFS Library / eviction,
+// and local BYO Firmware / BIOS / Hangul / OPL4 wavebank slot management.
 
-import type { FirmwareSlotDescriptor } from "../../abi/types.js";
+import {
+  MSX_MEDIA_SLOT,
+  type CassetteStatus,
+  type FirmwareSlotDescriptor,
+  type MediaSlotDescriptor,
+  type MsxMachineProfile,
+  type MsxProfileConfig,
+  type MsxRegion,
+  type SystemSlug,
+} from "../../abi/types.js";
 import type { FlushStatus } from "../../storage/debounced-flush.js";
-import type { OpfsQuotaInfo, StoredFileMeta } from "../../storage/opfs-store.js";
+import {
+  classifyFirmwareSlotStatus,
+  type OpfsQuotaInfo,
+  type StoredFileMeta,
+} from "../../storage/opfs-store.js";
+
+export { classifyFirmwareSlotStatus };
+
+export interface MountedMediaSlotInfo {
+  readonly slotId: number;
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly writable: boolean;
+  readonly dirty: boolean;
+}
 
 export interface StoragePanelState {
+  systemSlug: SystemSlug;
   quota: OpfsQuotaInfo;
   flushStatus: FlushStatus;
   readOnlyConflict: boolean;
   mediaName: string | null;
   mediaBacking?: string;
   canPinCurrentMedia: boolean;
+  mediaSlots: readonly MediaSlotDescriptor[];
+  mountedMediaBySlot: ReadonlyMap<number, MountedMediaSlotInfo>;
+  cassetteStatus: CassetteStatus | null;
+  msxProfile: MsxProfileConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
   installedFirmwareKeys: ReadonlySet<string>;
+  installedFirmwareSizes: ReadonlyMap<string, number>;
+  opl4WavebankLoaded: boolean;
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function fmtBytes(n: number): string {
@@ -28,15 +68,22 @@ function fmtBytes(n: number): string {
 
 export class WmulStoragePanelElement extends HTMLElement {
   private state: StoragePanelState = {
+    systemSlug: "nes",
     quota: { backend: "opfs", usageBytes: 0, quotaBytes: 0 },
     flushStatus: { dirty: false, flushing: false, flushCount: 0, lastFlushedAt: null, lastReason: null },
     readOnlyConflict: false,
     mediaName: null,
     canPinCurrentMedia: false,
+    mediaSlots: [],
+    mountedMediaBySlot: new Map(),
+    cassetteStatus: null,
+    msxProfile: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
     installedFirmwareKeys: new Set(),
+    installedFirmwareSizes: new Map(),
+    opl4WavebankLoaded: false,
   };
 
   update(patch: Partial<StoragePanelState>): void {
@@ -51,6 +98,7 @@ export class WmulStoragePanelElement extends HTMLElement {
   private render(): void {
     const q = this.state.quota;
     const f = this.state.flushStatus;
+    const isMsx = this.state.systemSlug === "msx";
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
       : f.flushing
@@ -60,6 +108,105 @@ export class WmulStoragePanelElement extends HTMLElement {
           : f.lastFlushedAt
             ? `Saved (${f.lastReason ?? "ok"})`
             : "Clean";
+
+    const msxProfileHtml =
+      isMsx && this.state.msxProfile
+        ? `
+          <div class="wmul-port-card" data-el="msx-profile-card">
+            <h4>MSX Machine Profile</h4>
+            <div class="wmul-field">
+              <label for="wmul-msx-profile">Hardware Model</label>
+              <select id="wmul-msx-profile" class="wmul-select" data-el="msx-profile">
+                <option value="msx1" ${this.state.msxProfile.profile === "msx1" ? "selected" : ""}>MSX1 (TMS9918A · 64 KiB)</option>
+                <option value="msx2" ${this.state.msxProfile.profile === "msx2" ? "selected" : ""}>MSX2 (V9938 · Memory Mapper · FDD)</option>
+                <option value="msx2plus" ${this.state.msxProfile.profile === "msx2plus" ? "selected" : ""}>MSX2+ (V9958 YJK/YAE · MSX-MUSIC)</option>
+                <option value="korean-msx2" ${this.state.msxProfile.profile === "korean-msx2" ? "selected" : ""}>Korean MSX2 (Hangul Slot · 2-bulsik)</option>
+                <option value="korean-msx2plus" ${this.state.msxProfile.profile === "korean-msx2plus" ? "selected" : ""}>Korean MSX2+ (V9958 · Hangul · 2-bulsik)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-msx-region">Video Timing</label>
+              <select id="wmul-msx-region" class="wmul-select" data-el="msx-region">
+                <option value="ntsc" ${this.state.msxProfile.region === "ntsc" ? "selected" : ""}>NTSC (60 Hz)</option>
+                <option value="pal" ${this.state.msxProfile.region === "pal" ? "selected" : ""}>PAL (50 Hz)</option>
+              </select>
+            </div>
+          </div>
+        `
+        : "";
+
+    const mediaSlotsHtml =
+      this.state.mediaSlots.length > 0
+        ? `
+          <hr class="wmul-sep" />
+          <h4>Media Slots</h4>
+          ${this.state.mediaSlots
+            .map((slot) => {
+              const mounted = this.state.mountedMediaBySlot.get(slot.slotId);
+              const accept = slot.extensions.join(",");
+              const loadLabel = mounted ? (slot.hotSwappable ? "Swap" : "Replace") : "Load";
+              const metaText = mounted
+                ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${mounted.writable ? (mounted.dirty ? " · Dirty" : " · Writable") : ""}`
+                : `Empty (${slot.extensions.join(", ")})`;
+
+              const casStatus = this.state.cassetteStatus;
+              const casBlockSelect =
+                casStatus && casStatus.blockCount > 1
+                  ? `<select class="wmul-select" data-cas-seek aria-label="Cassette Block Index">
+                      ${Array.from({ length: casStatus.blockCount }, (_, idx) =>
+                        `<option value="${idx}" ${idx === casStatus.blockIndex ? "selected" : ""}>Block ${idx + 1}</option>`,
+                      ).join("")}
+                    </select>`
+                  : "";
+              const casControls =
+                isMsx && slot.slotId === MSX_MEDIA_SLOT.CASSETTE && casStatus?.loaded
+                  ? `
+                    <div class="wmul-cas-bar" data-el="cassette-controls">
+                      <span class="wmul-hint">
+                        Tape Block <strong>${casStatus.blockIndex + 1} / ${Math.max(1, casStatus.blockCount)}</strong>
+                        · Offset ${fmtBytes(casStatus.byteOffset)}
+                        ${casStatus.motorOn ? " · Motor ON" : ""}
+                      </span>
+                      <div class="wmul-row">
+                        <button type="button" class="wmul-btn" data-cas-action="rewind" title="Rewind cassette to start">Rewind</button>
+                        <button type="button" class="wmul-btn" data-cas-action="fast-forward" title="Advance to next .cas block">FF</button>
+                        ${casBlockSelect}
+                      </div>
+                    </div>
+                  `
+                  : "";
+
+              return `
+                <div class="wmul-slot-card" data-media-slot="${slot.slotId}">
+                  <div class="wmul-slot-row wmul-slot-row--bare">
+                    <div class="wmul-slot-meta">
+                      <strong>${escapeHtml(slot.label)}</strong>
+                      <span class="wmul-hint">${metaText}</span>
+                    </div>
+                    <div class="wmul-row">
+                      <label class="wmul-btn">
+                        ${loadLabel}
+                        <input type="file" hidden accept="${accept}" data-slot-upload="${slot.slotId}" />
+                      </label>
+                      ${
+                        mounted && slot.writable
+                          ? `<button type="button" class="wmul-btn" data-slot-export="${slot.slotId}" title="Download updated .dsk image">.dsk</button>`
+                          : ""
+                      }
+                      ${
+                        mounted
+                          ? `<button type="button" class="wmul-btn wmul-btn--danger" data-slot-eject="${slot.slotId}">Eject</button>`
+                          : ""
+                      }
+                    </div>
+                  </div>
+                  ${casControls}
+                </div>
+              `;
+            })
+            .join("")}
+        `
+        : "";
 
     const slotsHtml = this.state.stateSlots
       .map(
@@ -86,15 +233,24 @@ export class WmulStoragePanelElement extends HTMLElement {
             .map(
               (p) => `
               <div class="wmul-slot-row">
-                <div><strong>${p.name}</strong> <span class="wmul-hint">${fmtBytes(p.sizeBytes)}</span></div>
+                <div><strong>${escapeHtml(p.name)}</strong> <span class="wmul-hint">${fmtBytes(p.sizeBytes)}</span></div>
                 <div class="wmul-row">
-                  <button type="button" class="wmul-btn" data-pin-mount="${p.key}" data-pin-name="${p.name}">Boot</button>
-                  <button type="button" class="wmul-btn wmul-btn--danger" data-pin-evict="${p.key}">Evict</button>
+                  <button type="button" class="wmul-btn" data-pin-mount="${escapeHtml(p.key)}" data-pin-name="${escapeHtml(p.name)}">Boot</button>
+                  <button type="button" class="wmul-btn wmul-btn--danger" data-pin-evict="${escapeHtml(p.key)}">Evict</button>
                 </div>
               </div>
             `,
             )
             .join("");
+
+    const opl4NoticeHtml =
+      isMsx && !this.state.opl4WavebankLoaded
+        ? `
+          <div class="wmul-notice-banner" data-el="opl4-notice" role="status">
+            OPL4 PCM wavebank not loaded: MoonSound FM/OPL3 runs normally; PCM wavetable channels emit safe silence until a local BYO or open CC0/MIT wavebank is loaded in <code>opl4_wavebank</code>.
+          </div>
+        `
+        : "";
 
     const biosHtml =
       this.state.firmwareSlots.length === 0
@@ -102,18 +258,26 @@ export class WmulStoragePanelElement extends HTMLElement {
         : this.state.firmwareSlots
             .map((fw) => {
               const installed = this.state.installedFirmwareKeys.has(fw.key);
+              const size = this.state.installedFirmwareSizes.get(fw.key);
+              const status = classifyFirmwareSlotStatus(fw, installed);
+              const expectedHint = fw.expectedSizeBytes
+                ? ` · ${fmtBytes(fw.expectedSizeBytes)}`
+                : "";
               return `
-                <div class="wmul-slot-row">
-                  <div>
-                    <strong>${fw.label}</strong>
-                    <span class="wmul-hint">${installed ? "Stored in local OPFS" : fw.required ? "Required" : "Optional (HLE default)"}</span>
+                <div class="wmul-slot-row" data-fw-slot="${escapeHtml(fw.key)}">
+                  <div class="wmul-slot-meta">
+                    <div class="wmul-row">
+                      <strong>${escapeHtml(fw.label)}</strong>
+                      <span class="wmul-status-pill wmul-status-pill--${status.kind}">${status.label}</span>
+                    </div>
+                    <span class="wmul-hint"><code>firmware/${this.state.systemSlug}/${escapeHtml(fw.key)}</code>${size !== undefined ? ` · ${fmtBytes(size)}` : expectedHint}</span>
                   </div>
                   <div class="wmul-row">
                     <label class="wmul-btn">
-                      Load
-                      <input type="file" hidden data-bios-key="${fw.key}" />
+                      ${installed ? "Replace" : "Load"}
+                      <input type="file" hidden data-bios-key="${escapeHtml(fw.key)}" />
                     </label>
-                    ${installed ? `<button type="button" class="wmul-btn wmul-btn--danger" data-bios-del="${fw.key}">Clear</button>` : ""}
+                    ${installed ? `<button type="button" class="wmul-btn wmul-btn--danger" data-bios-del="${escapeHtml(fw.key)}">Clear</button>` : ""}
                   </div>
                 </div>
               `;
@@ -122,12 +286,14 @@ export class WmulStoragePanelElement extends HTMLElement {
 
     this.innerHTML = `
       <section class="wmul-panel">
-        <h3 class="wmul-panel-title">Storage, SaveStates &amp; OPFS</h3>
+        <h3 class="wmul-panel-title">Storage, Media &amp; Firmware</h3>
 
-        <div class="wmul-info-card">
+        ${msxProfileHtml}
+
+        <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
           <div class="wmul-hud-row"><span>Usage</span><strong>${fmtBytes(q.usageBytes)}${q.quotaBytes ? ` / ${fmtBytes(q.quotaBytes)}` : ""}</strong></div>
-          <div class="wmul-hud-row"><span>Save Sync</span><strong>${flushLabel}</strong></div>
+          <div class="wmul-hud-row"><span>Save / Disk Sync</span><strong>${flushLabel}</strong></div>
           <div class="wmul-hud-row"><span>Media Mode</span><strong>${this.state.mediaBacking ?? "None"}</strong></div>
         </div>
 
@@ -136,6 +302,8 @@ export class WmulStoragePanelElement extends HTMLElement {
           <button type="button" class="wmul-btn" data-el="pin-current" ${this.state.canPinCurrentMedia ? "" : "disabled"}>Pin Media to OPFS</button>
           ${this.state.mediaName ? `<button type="button" class="wmul-btn wmul-btn--danger" data-el="eject-media">Eject</button>` : ""}
         </div>
+
+        ${mediaSlotsHtml}
 
         <hr class="wmul-sep" />
         <h4>SaveState Slots (WMLT)</h4>
@@ -150,10 +318,23 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${pinnedHtml}
 
         <hr class="wmul-sep" />
-        <h4>Local BYO-BIOS / Firmware (Never Uploaded)</h4>
+        <h4>Local BYO Firmware / BIOS / Wavebanks (Never Uploaded)</h4>
+        ${opl4NoticeHtml}
         ${biosHtml}
       </section>
     `;
+
+    const profileSel = this.querySelector<HTMLSelectElement>('[data-el="msx-profile"]');
+    const regionSel = this.querySelector<HTMLSelectElement>('[data-el="msx-region"]');
+    const emitProfile = (): void => {
+      if (!profileSel || !regionSel) return;
+      this.emit("wmul:msx-profile-change", {
+        profile: profileSel.value as MsxMachineProfile,
+        region: regionSel.value as MsxRegion,
+      });
+    };
+    profileSel?.addEventListener("change", emitProfile);
+    regionSel?.addEventListener("change", emitProfile);
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {
       this.emit("wmul:flush-saves");
@@ -163,6 +344,42 @@ export class WmulStoragePanelElement extends HTMLElement {
     });
     this.querySelector('[data-el="eject-media"]')?.addEventListener("click", () => {
       this.emit("wmul:eject-media");
+    });
+
+    this.querySelectorAll<HTMLInputElement>("[data-slot-upload]").forEach((input) => {
+      input.addEventListener("change", () => {
+        const file = input.files?.[0];
+        const slotId = Number(input.dataset.slotUpload);
+        if (!file || Number.isNaN(slotId)) return;
+        this.emit("wmul:slot-upload", { slotId, file });
+        input.value = "";
+      });
+    });
+
+    this.querySelectorAll<HTMLButtonElement>("[data-slot-eject]").forEach((btn) => {
+      btn.addEventListener("click", () =>
+        this.emit("wmul:slot-eject", { slotId: Number(btn.dataset.slotEject) }),
+      );
+    });
+
+    this.querySelectorAll<HTMLButtonElement>("[data-slot-export]").forEach((btn) => {
+      btn.addEventListener("click", () =>
+        this.emit("wmul:slot-export", { slotId: Number(btn.dataset.slotExport) }),
+      );
+    });
+
+    this.querySelectorAll<HTMLButtonElement>("[data-cas-action]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const action = btn.dataset.casAction as "rewind" | "fast-forward";
+        this.emit("wmul:cassette-control", { action });
+      });
+    });
+
+    this.querySelector<HTMLSelectElement>("[data-cas-seek]")?.addEventListener("change", (ev) => {
+      const blockIndex = Number((ev.target as HTMLSelectElement).value);
+      if (!Number.isNaN(blockIndex)) {
+        this.emit("wmul:cassette-control", { action: "seek", blockIndex });
+      }
     });
 
     this.querySelectorAll<HTMLButtonElement>("[data-state-save]").forEach((btn) => {

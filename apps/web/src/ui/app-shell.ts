@@ -5,8 +5,15 @@
 import { parseCheatCode } from "../abi/cheats.js";
 import { createSystemDescriptor } from "../abi/mock-core.js";
 import {
+  detectMediaSlotForFilename,
   detectSystemFromFilename,
+  MSX_MEDIA_SLOT,
+  type CassetteStatus,
   type CheatEntry,
+  type KeyboardLayoutId,
+  type MsxMachineProfile,
+  type MsxProfileConfig,
+  type MsxRegion,
   type RendererBackendKind,
   type SystemDescriptor,
   type SystemSlug,
@@ -24,6 +31,7 @@ import {
   type RewindMode,
 } from "../pacing/frame-pacer.js";
 import {
+  createCalibrationForSystem,
   createDefaultCalibration,
   parsePalFile,
   type CalibrationConfig,
@@ -51,7 +59,10 @@ import type { WmulDisplayPanelElement } from "./components/wmul-display-panel.js
 import type { WmulHudElement } from "./components/wmul-hud.js";
 import type { WmulInputMapperElement } from "./components/wmul-input-mapper.js";
 import type { WmulMoviePanelElement } from "./components/wmul-movie-panel.js";
-import type { WmulStoragePanelElement } from "./components/wmul-storage-panel.js";
+import type {
+  MountedMediaSlotInfo,
+  WmulStoragePanelElement,
+} from "./components/wmul-storage-panel.js";
 import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
 import { ToastManager } from "./toast.js";
 
@@ -96,6 +107,21 @@ export class WasmulatorApp {
   private currentMediaKey = "nes-default";
   private currentMediaName: string | null = null;
   private currentMediaBacking: string | undefined;
+  private readonly mountedSlots = new Map<
+    number,
+    {
+      slotId: number;
+      name: string;
+      sizeBytes: number;
+      writable: boolean;
+      dirty: boolean;
+      opfsKey: string;
+    }
+  >();
+  private readonly dirtyFloppySlots = new Set<number>();
+  private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
+  private cassetteStatus: CassetteStatus | null = null;
+  private opl4WavebankLoaded = false;
   private readOnlyConflict = false;
   private readOnlyReason = "";
   private cheats: CheatEntry[] = [];
@@ -103,6 +129,7 @@ export class WasmulatorApp {
   private rafId = 0;
   private unbindVpad: (() => void) | null = null;
   private unbindLifecycle: (() => void) | null = null;
+  private unbindPointerLock: (() => void) | null = null;
   private lastHudUpdate = 0;
 
   // DOM Elements
@@ -139,9 +166,15 @@ export class WasmulatorApp {
     await this.opfs.init();
 
     // Load persisted user preferences
-    const savedCal = await this.opfs.loadJson<CalibrationConfig>("calibration");
+    const savedCal =
+      (await this.opfs.loadJson<CalibrationConfig>(`calibration-${this.systemSlug}`)) ??
+      (await this.opfs.loadJson<CalibrationConfig>("calibration"));
     if (savedCal) {
       this.calibration = { ...this.calibration, ...savedCal };
+    }
+    const savedMsxProfile = await this.opfs.loadJson<MsxProfileConfig>("msx-profile");
+    if (savedMsxProfile) {
+      this.msxProfile = savedMsxProfile;
     }
 
     // Acquire exclusive OPFS lock for initial save namespace
@@ -179,6 +212,11 @@ export class WasmulatorApp {
         this.descriptor = ev.descriptor;
         this.systemSlug = ev.descriptor.slug;
         this.activeShaderName = ev.activeShaderName;
+        this.cassetteStatus = ev.cassetteStatus ?? null;
+        this.opl4WavebankLoaded = Boolean(ev.opl4WavebankLoaded);
+        if (ev.msxProfile && this.systemSlug !== "msx") {
+          this.msxProfile = ev.msxProfile;
+        }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
           nativeFpsDen: ev.descriptor.nativeFpsDen,
@@ -189,6 +227,10 @@ export class WasmulatorApp {
           systemSlug: this.systemSlug,
           isMockCore: ev.isMock,
           mediaName: this.currentMediaName,
+          hasKeyboardMatrix: this.input.hasKeyboardMatrix(),
+          keyboardCaptured: this.input.isKeyboardCaptured(),
+          hasRelativePointer: this.input.hasRelativePointer(),
+          pointerLocked: this.input.isPointerLockActive(),
         });
         this.hudEl.update({
           transportMode: ev.transportMode,
@@ -203,12 +245,11 @@ export class WasmulatorApp {
           movie: ev.movieStats,
           rewindMode: this.pacer.getConfig().rewind,
         });
-        this.workerClient?.setCalibration(this.calibration);
+        void this.initializeSystemRuntimeState(ev.descriptor);
         this.syncEmptyStateOverlay();
         if (ev.notice) {
           this.toast.show(ev.notice, "info", 5500);
         }
-        void this.refreshStoragePanel();
       },
       onFrame: (ev) => this.handleFrameTelemetry(ev),
       onShaderResult: (res) => {
@@ -228,6 +269,34 @@ export class WasmulatorApp {
         this.locks.markSyncHandleConflict(resourceKey, reason);
       },
       onNotice: (message, severity) => this.toast.show(message, severity),
+      onCassetteStatus: (status) => {
+        this.cassetteStatus = status;
+        void this.refreshStoragePanel();
+      },
+      onMsxProfileUpdated: (ev) => {
+        this.msxProfile = { profile: ev.profile, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        void this.refreshStoragePanel();
+      },
+      onFirmwareMounted: (ev) => {
+        if (ev.opl4WavebankLoaded !== undefined) {
+          this.opl4WavebankLoaded = ev.opl4WavebankLoaded;
+        }
+        if (!ev.ok && ev.error) {
+          this.toast.show(`Firmware '${ev.slotKey}' failed: ${ev.error}`, "warn");
+        }
+        void this.refreshStoragePanel();
+      },
     });
 
     await this.workerClient.init({
@@ -237,8 +306,13 @@ export class WasmulatorApp {
       sampleRate: actualSampleRate,
     });
 
-    // Attach keyboard, resize observer, drag-and-drop, and lifecycle flush hooks
+    // Attach keyboard, pointer lock, resize observer, drag-and-drop, and lifecycle flush hooks
     this.input.attachKeyboard(window);
+    this.unbindPointerLock = this.input.attachPointerLock(this.canvasEl, document, window);
+    this.input.onChange(() => {
+      this.syncInputBadges();
+      this.refreshInputPanel();
+    });
     this.attachGlobalShortcuts();
     this.attachDragAndDrop();
     this.attachCanvasResizeObserver();
@@ -388,6 +462,20 @@ export class WasmulatorApp {
       this.toolbarEl.update({ muted: nextMuted });
     });
     this.root.addEventListener("wmul:toggle-vpad", () => this.setVirtualPadVisible(!this.vpadVisible));
+    this.root.addEventListener("wmul:toggle-kbd-capture", () => {
+      const next = !this.input.isKeyboardCaptured();
+      this.input.setKeyboardCapture(next);
+      this.toast.show(
+        next
+          ? "Keyboard Capture ON — typing routed to MSX matrix (press Esc to release)."
+          : "Keyboard Capture OFF.",
+        "info",
+        2600,
+      );
+    });
+    this.root.addEventListener("wmul:toggle-mouse-lock", () => {
+      this.toggleMousePointerLock(!this.input.isPointerLockActive());
+    });
     this.root.addEventListener("wmul:toggle-hud", () => {
       this.hudVisible = !this.hudVisible;
       this.hudEl.update({ visible: this.hudVisible });
@@ -422,7 +510,7 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:calibration-change", (ev) => {
       this.calibration = (ev as CustomEvent<{ calibration: CalibrationConfig }>).detail.calibration;
       this.workerClient?.setCalibration(this.calibration);
-      void this.opfs.saveJson("calibration", this.calibration);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
     });
     this.root.addEventListener("wmul:auto-frameskip-change", (ev) => {
       const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail.enabled;
@@ -467,6 +555,60 @@ export class WasmulatorApp {
     });
     this.root.addEventListener("wmul:vpad-set", (ev) => {
       this.setVirtualPadVisible((ev as CustomEvent<{ visible: boolean }>).detail.visible);
+    });
+    this.root.addEventListener("wmul:kbd-layout-change", (ev) => {
+      const { layout } = (ev as CustomEvent<{ layout: KeyboardLayoutId }>).detail;
+      this.input.setKeyboardLayout(layout);
+      void this.opfs.saveJson(`keys-${this.systemSlug}`, this.input.getBindings());
+      this.toast.show(`Keyboard layout switched to ${layout}.`, "info", 2000);
+    });
+    this.root.addEventListener("wmul:kbd-capture-toggle", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.input.setKeyboardCapture(enabled);
+      this.toast.show(
+        enabled
+          ? "Keyboard Capture ON — typing routed to MSX matrix (press Esc to release)."
+          : "Keyboard Capture OFF.",
+        "info",
+        2600,
+      );
+    });
+    this.root.addEventListener("wmul:mouse-lock-toggle", (ev) => {
+      const { lock } = (ev as CustomEvent<{ lock: boolean }>).detail;
+      this.toggleMousePointerLock(lock);
+    });
+
+    // MSX Machine Profile, Multi-Slot Media & Cassette events
+    this.root.addEventListener("wmul:msx-profile-change", (ev) => {
+      const { profile, region } = (
+        ev as CustomEvent<{ profile: MsxMachineProfile; region: MsxRegion }>
+      ).detail;
+      this.msxProfile = { profile, region };
+      void this.opfs.saveJson("msx-profile", this.msxProfile);
+      this.workerClient?.setMsxProfile(profile, region);
+      if (profile === "korean-msx2" || profile === "korean-msx2plus") {
+        this.input.setKeyboardLayout("korean-2bulsik");
+        void this.opfs.saveJson(`keys-${this.systemSlug}`, this.input.getBindings());
+      }
+      this.toast.show(`MSX profile set to ${profile} (${region.toUpperCase()}).`, "info", 2600);
+    });
+    this.root.addEventListener("wmul:slot-upload", (ev) => {
+      const { slotId, file } = (ev as CustomEvent<{ slotId: number; file: File }>).detail;
+      void this.mountFileIntoSlot(slotId, file);
+    });
+    this.root.addEventListener("wmul:slot-eject", (ev) => {
+      const { slotId } = (ev as CustomEvent<{ slotId: number }>).detail;
+      void this.ejectMediaSlot(slotId);
+    });
+    this.root.addEventListener("wmul:slot-export", (ev) => {
+      const { slotId } = (ev as CustomEvent<{ slotId: number }>).detail;
+      void this.exportMediaSlot(slotId);
+    });
+    this.root.addEventListener("wmul:cassette-control", (ev) => {
+      const { action, blockIndex } = (
+        ev as CustomEvent<{ action: "rewind" | "fast-forward" | "seek"; blockIndex?: number }>
+      ).detail;
+      this.workerClient?.cassetteControl(action, blockIndex);
     });
 
     // Storage / SaveState / OPFS events
@@ -518,14 +660,25 @@ export class WasmulatorApp {
       const { key, filename, bytes } = (
         ev as CustomEvent<{ key: string; filename: string; bytes: Uint8Array }>
       ).detail;
-      await this.opfs.writeBytes("bios", key, bytes);
-      this.toast.show(`Stored local BYO-BIOS '${filename}' in OPFS.`, "info");
+      await this.opfs.writeFirmware(this.systemSlug, key, bytes);
+      this.workerClient?.mountFirmware(key, bytes);
+      if (key === "opl4_wavebank") {
+        this.opl4WavebankLoaded = true;
+      }
+      this.toast.show(
+        `Stored local firmware '${filename}' in OPFS (firmware/${this.systemSlug}/${key}).`,
+        "info",
+      );
       await this.refreshStoragePanel();
     });
     this.root.addEventListener("wmul:bios-delete", async (ev) => {
       const { key } = (ev as CustomEvent<{ key: string }>).detail;
+      await this.opfs.deleteFirmware(this.systemSlug, key);
       await this.opfs.deleteEntry("bios", key);
-      this.toast.show("Cleared BYO-BIOS slot.", "info");
+      if (key === "opl4_wavebank") {
+        this.opl4WavebankLoaded = false;
+      }
+      this.toast.show(`Cleared firmware slot '${key}'.`, "info");
       await this.refreshStoragePanel();
     });
 
@@ -599,7 +752,15 @@ export class WasmulatorApp {
   private async ejectCurrentMedia(): Promise<void> {
     await this.flushCtrl.flushNow("eject");
     this.locks.release(this.currentMediaKey);
-    this.workerClient?.ejectMedia(0);
+    for (const slotId of Array.from(this.mountedSlots.keys())) {
+      this.workerClient?.ejectMedia(slotId);
+    }
+    if (this.mountedSlots.size === 0) {
+      this.workerClient?.ejectMedia(0);
+    }
+    this.mountedSlots.clear();
+    this.dirtyFloppySlots.clear();
+    this.cassetteStatus = null;
     this.currentFile = null;
     this.currentMediaName = null;
     this.hasMountedMedia = false;
@@ -612,10 +773,52 @@ export class WasmulatorApp {
     this.toast.show("Media ejected.", "info", 2000);
   }
 
+  private async ejectMediaSlot(slotId: number): Promise<void> {
+    const slotInfo = this.mountedSlots.get(slotId);
+    if (slotInfo?.writable && slotInfo.dirty) {
+      await this.flushSingleFloppySlot(slotId, "eject");
+    }
+    this.workerClient?.ejectMedia(slotId);
+    this.mountedSlots.delete(slotId);
+    this.dirtyFloppySlots.delete(slotId);
+    if (slotId === MSX_MEDIA_SLOT.CASSETTE) {
+      this.cassetteStatus = null;
+    }
+    this.hasMountedMedia = this.mountedSlots.size > 0;
+    const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
+    this.currentMediaName = primarySlot?.name ?? null;
+    this.toolbarEl.update({ mediaName: this.currentMediaName });
+    this.syncEmptyStateOverlay();
+    await this.refreshStoragePanel();
+    this.toast.show(`Ejected ${slotInfo?.name ?? `slot ${slotId}`}.`, "info", 2000);
+  }
+
+  private async exportMediaSlot(slotId: number): Promise<void> {
+    if (!this.workerClient) return;
+    const slotInfo = this.mountedSlots.get(slotId);
+    const bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
+    if (!bytes) {
+      this.toast.show("No disk image data available to export.", "warn");
+      return;
+    }
+    const name = slotInfo?.name ?? `msx-slot${slotId}.dsk`;
+    triggerDownload(name, bytes);
+    this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
+  }
+
   private async switchSystem(slug: SystemSlug): Promise<void> {
     await this.flushCtrl.flushNow("eject");
     this.locks.release(this.currentMediaKey);
+    this.input.setKeyboardCapture(false);
+    if (document.pointerLockElement === this.canvasEl) {
+      document.exitPointerLock?.();
+    }
     this.systemSlug = slug;
+    this.descriptor = createSystemDescriptor(slug);
+    this.mountedSlots.clear();
+    this.dirtyFloppySlots.clear();
+    this.cassetteStatus = null;
+    this.opl4WavebankLoaded = false;
     this.currentFile = null;
     this.currentMediaName = null;
     this.hasMountedMedia = false;
@@ -624,6 +827,73 @@ export class WasmulatorApp {
     await this.acquireSaveLock(this.currentMediaKey);
     this.workerClient?.loadSystem(slug);
     this.syncEmptyStateOverlay();
+  }
+
+  private async mountFileIntoSlot(slotId: number, file: File): Promise<void> {
+    const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
+    const isWritable = Boolean(slotDesc?.writable);
+    const isHotSwappable = Boolean(slotDesc?.hotSwappable);
+
+    // Flush existing dirty floppy in this slot before hot-swapping
+    const prevSlot = this.mountedSlots.get(slotId);
+    if (prevSlot?.writable && prevSlot.dirty) {
+      await this.flushSingleFloppySlot(slotId, "eject");
+    }
+
+    if (!isHotSwappable) {
+      await this.flushCtrl.flushNow("eject");
+      this.locks.release(this.currentMediaKey);
+      this.currentFile = file;
+      this.currentMediaKey = `${this.systemSlug}-${file.name}`;
+      await this.acquireSaveLock(this.currentMediaKey);
+    }
+
+    const opfsKey = `${this.systemSlug}-dsk-${file.name}`;
+    if (isWritable) {
+      // Restore previously persisted writable .dsk image from OPFS if present
+      const persisted = await this.opfs.readFloppyImage(opfsKey);
+      const bytes = persisted ?? new Uint8Array(await file.arrayBuffer());
+      this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
+      if (persisted) {
+        this.toast.show(`Restored persisted writable disk '${file.name}' from OPFS.`, "info", 3200);
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: bytes.byteLength,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+    } else {
+      this.workerClient?.mountMediaFile(slotId, file, false);
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: file.size,
+        writable: false,
+        dirty: false,
+        opfsKey,
+      });
+    }
+
+    this.hasMountedMedia = true;
+    const primarySlot = this.mountedSlots.get(0) ?? this.mountedSlots.get(slotId);
+    this.currentMediaName = primarySlot?.name ?? file.name;
+    this.pacer.resetClock();
+    this.syncEmptyStateOverlay();
+    if (this.running) {
+      void this.audio.resume();
+    }
+    this.toolbarEl.update({ mediaName: this.currentMediaName });
+
+    if (!isHotSwappable) {
+      const savedBattery = await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
+      if (savedBattery) {
+        this.workerClient?.loadBattery(savedBattery);
+      }
+    }
+    await this.refreshStoragePanel();
   }
 
   private async handleDroppedOrSelectedFile(file: File): Promise<void> {
@@ -662,28 +932,12 @@ export class WasmulatorApp {
       await this.switchSystem(detected);
     }
 
-    await this.flushCtrl.flushNow("eject");
-    this.locks.release(this.currentMediaKey);
-    this.currentFile = file;
-    this.currentMediaName = file.name;
-    this.hasMountedMedia = true;
-    this.currentMediaKey = `${this.systemSlug}-${file.name}`;
-    await this.acquireSaveLock(this.currentMediaKey);
-
-    this.workerClient?.mountMediaFile(0, file);
-    this.pacer.resetClock();
-    this.syncEmptyStateOverlay();
-    if (this.running) {
-      void this.audio.resume();
-    }
-    this.toolbarEl.update({ mediaName: file.name });
-
-    // Restore persisted battery RAM if available
-    const savedBattery = await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
-    if (savedBattery) {
-      this.workerClient?.loadBattery(savedBattery);
-    }
-    await this.refreshStoragePanel();
+    const targetSlot = detectMediaSlotForFilename(
+      this.systemSlug,
+      file.name,
+      new Set(this.mountedSlots.keys()),
+    );
+    await this.mountFileIntoSlot(targetSlot, file);
   }
 
   private applyCustomShaderJson(filename: string, jsonText: string): void {
@@ -775,16 +1029,122 @@ export class WasmulatorApp {
   private async performBatteryFlush(reason: FlushReason): Promise<void> {
     if (!this.workerClient || this.readOnlyConflict) return;
     const bytes = await this.workerClient.flushBattery(reason);
+    if (bytes) {
+      try {
+        await this.opfs.writeBytes("saves", `${this.currentMediaKey}.sav`, bytes);
+      } catch (err) {
+        if (isOpfsLockError(err)) {
+          this.locks.markSyncHandleConflict(this.currentMediaKey);
+          return;
+        }
+        throw err;
+      }
+    }
+
+    // Flush dirty writable floppy slots (.dsk) via 2s debounced / immediate OPFS persistence
+    const slotsToFlush =
+      reason === "manual-save"
+        ? Array.from(this.mountedSlots.values())
+            .filter((s) => s.writable)
+            .map((s) => s.slotId)
+        : Array.from(this.dirtyFloppySlots);
+    for (const slotId of slotsToFlush) {
+      await this.flushSingleFloppySlot(slotId, reason);
+    }
+  }
+
+  private async flushSingleFloppySlot(slotId: number, reason: FlushReason): Promise<void> {
+    if (!this.workerClient || this.readOnlyConflict) return;
+    const info = this.mountedSlots.get(slotId);
+    if (!info || !info.writable) return;
+    const bytes = await this.workerClient.flushMediaSlot(slotId, reason);
     if (!bytes) return;
     try {
-      await this.opfs.writeBytes("saves", `${this.currentMediaKey}.sav`, bytes);
+      await this.opfs.writeFloppyImage(info.opfsKey, bytes);
+      info.dirty = false;
+      info.sizeBytes = bytes.byteLength;
+      this.dirtyFloppySlots.delete(slotId);
     } catch (err) {
       if (isOpfsLockError(err)) {
-        this.locks.markSyncHandleConflict(this.currentMediaKey);
+        this.locks.markSyncHandleConflict(info.opfsKey);
       } else {
         throw err;
       }
     }
+  }
+
+  private async initializeSystemRuntimeState(descriptor: SystemDescriptor): Promise<void> {
+    // Load per-system calibration (MSX defaults to 4:3 without NES overscan crop)
+    const savedSysCal = await this.opfs.loadJson<CalibrationConfig>(
+      `calibration-${descriptor.slug}`,
+    );
+    this.calibration = savedSysCal
+      ? { ...createCalibrationForSystem(descriptor.slug), ...savedSysCal }
+      : createCalibrationForSystem(descriptor.slug);
+    this.workerClient?.setCalibration(this.calibration);
+    this.displayPanelEl.update({
+      shaderId: this.activeShaderId,
+      activeShaderName: this.activeShaderName,
+      calibration: this.calibration,
+      autoFrameskip: this.pacer.getConfig().autoFrameskip,
+    });
+
+    // Auto-mount any locally stored OPFS firmware slots into the worker/WASM core
+    let hasOpl4 = false;
+    for (const fw of descriptor.firmwareSlots) {
+      const bytes =
+        (await this.opfs.readFirmware(descriptor.slug, fw.key)) ??
+        (await this.opfs.readBytes("bios", fw.key));
+      if (bytes) {
+        this.workerClient?.mountFirmware(fw.key, bytes);
+        if (fw.key === "opl4_wavebank") hasOpl4 = true;
+      }
+    }
+    this.opl4WavebankLoaded = hasOpl4;
+
+    if (descriptor.slug === "msx") {
+      this.workerClient?.setMsxProfile(this.msxProfile.profile, this.msxProfile.region);
+      if (
+        (this.msxProfile.profile === "korean-msx2" ||
+          this.msxProfile.profile === "korean-msx2plus") &&
+        this.input.getKeyboardLayout() === "intl"
+      ) {
+        this.input.setKeyboardLayout("korean-2bulsik");
+      }
+      if (!hasOpl4) {
+        this.toast.show(
+          "MSX OPL4 PCM wavebank not loaded: FM/OPL3 runs normally; PCM stays silent until a local BYO or open wavebank is added in Storage.",
+          "info",
+          5000,
+        );
+      }
+    }
+
+    await this.refreshStoragePanel();
+  }
+
+  private toggleMousePointerLock(lock: boolean): void {
+    if (!this.input.hasRelativePointer()) return;
+    if (lock) {
+      if (typeof this.canvasEl.requestPointerLock === "function") {
+        this.canvasEl.requestPointerLock();
+      } else {
+        this.toast.show("Pointer Lock API is unavailable in this browser.", "warn");
+      }
+    } else if (document.pointerLockElement === this.canvasEl) {
+      document.exitPointerLock?.();
+    } else {
+      this.input.setPointerLockActive(false);
+    }
+  }
+
+  private syncInputBadges(): void {
+    this.toolbarEl.update({
+      hasKeyboardMatrix: this.input.hasKeyboardMatrix(),
+      keyboardCaptured: this.input.isKeyboardCaptured(),
+      hasRelativePointer: this.input.hasRelativePointer(),
+      pointerLocked: this.input.isPointerLockActive(),
+    });
   }
 
   private togglePause(): void {
@@ -850,14 +1210,21 @@ export class WasmulatorApp {
       this.input.getBindings(),
       this.input.getConnectedGamepadNames(),
       this.vpadVisible,
+      {
+        descriptor: this.descriptor,
+        keyboardLayout: this.input.getKeyboardLayout(),
+        keyboardCaptured: this.input.isKeyboardCaptured(),
+        pointerLocked: this.input.isPointerLockActive(),
+      },
     );
   }
 
   private async refreshStoragePanel(): Promise<void> {
-    const [quota, pinnedFiles, stateEntries, biosEntries] = await Promise.all([
+    const [quota, pinnedFiles, stateEntries, fwEntries, legacyBiosEntries] = await Promise.all([
       this.opfs.getQuotaInfo(),
       this.opfs.listEntries("pinned"),
       this.opfs.listEntries("states"),
+      this.opfs.listFirmware(this.systemSlug),
       this.opfs.listEntries("bios"),
     ]);
 
@@ -872,17 +1239,49 @@ export class WasmulatorApp {
       };
     });
 
+    const installedKeys = new Set<string>();
+    const installedSizes = new Map<string, number>();
+    for (const entry of legacyBiosEntries) {
+      installedKeys.add(entry.key);
+      installedSizes.set(entry.key, entry.sizeBytes);
+    }
+    for (const entry of fwEntries) {
+      installedKeys.add(entry.key);
+      installedSizes.set(entry.key, entry.sizeBytes);
+    }
+    if (this.systemSlug === "msx") {
+      this.opl4WavebankLoaded = installedKeys.has("opl4_wavebank");
+    }
+
+    const mountedView = new Map<number, MountedMediaSlotInfo>();
+    for (const [slotId, info] of this.mountedSlots.entries()) {
+      mountedView.set(slotId, {
+        slotId,
+        name: info.name,
+        sizeBytes: info.sizeBytes,
+        writable: info.writable,
+        dirty: info.dirty,
+      });
+    }
+
     this.storagePanelEl.update({
+      systemSlug: this.systemSlug,
       quota,
       flushStatus: this.flushCtrl.getStatus(),
       readOnlyConflict: this.readOnlyConflict,
       mediaName: this.currentMediaName,
       mediaBacking: this.currentMediaBacking,
       canPinCurrentMedia: Boolean(this.currentFile),
+      mediaSlots: this.descriptor.mediaSlots,
+      mountedMediaBySlot: mountedView,
+      cassetteStatus: this.cassetteStatus,
+      msxProfile: this.systemSlug === "msx" ? this.msxProfile : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
-      installedFirmwareKeys: new Set(biosEntries.map((b) => b.key)),
+      installedFirmwareKeys: installedKeys,
+      installedFirmwareSizes: installedSizes,
+      opl4WavebankLoaded: this.opl4WavebankLoaded,
     });
   }
 
@@ -893,7 +1292,22 @@ export class WasmulatorApp {
     if (ev.mediaBacking) {
       this.currentMediaBacking = ev.mediaBacking;
     }
+    if (ev.cassetteStatus) {
+      this.cassetteStatus = ev.cassetteStatus;
+    }
+    let needsFlush = false;
     if (ev.batteryDirty && !this.readOnlyConflict) {
+      needsFlush = true;
+    }
+    if (ev.dirtyMediaSlots && ev.dirtyMediaSlots.length > 0 && !this.readOnlyConflict) {
+      for (const slotId of ev.dirtyMediaSlots) {
+        this.dirtyFloppySlots.add(slotId);
+        const info = this.mountedSlots.get(slotId);
+        if (info) info.dirty = true;
+      }
+      needsFlush = true;
+    }
+    if (needsFlush) {
       this.flushCtrl.markDirty();
     }
 
@@ -980,6 +1394,9 @@ export class WasmulatorApp {
 
   private attachGlobalShortcuts(): void {
     window.addEventListener("keydown", (ev) => {
+      if (this.input.isKeyboardCaptured()) {
+        return;
+      }
       const t = ev.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) {
         return;
@@ -1005,6 +1422,9 @@ export class WasmulatorApp {
     });
 
     window.addEventListener("keyup", (ev) => {
+      if (this.input.isKeyboardCaptured()) {
+        return;
+      }
       if (ev.code === "Backspace") {
         this.setRewindMode("off");
       } else if (ev.code === "Tab") {
@@ -1065,6 +1485,7 @@ export class WasmulatorApp {
     cancelAnimationFrame(this.rafId);
     this.unbindVpad?.();
     this.unbindLifecycle?.();
+    this.unbindPointerLock?.();
     this.flushCtrl.dispose();
     this.locks.dispose();
     this.audio.dispose();

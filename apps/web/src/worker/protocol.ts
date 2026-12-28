@@ -2,9 +2,14 @@
 // Typed Main <-> Emulator Worker RPC message protocol.
 
 import type {
+  CassetteStatus,
   CheatEntry,
   FrameStats,
+  InterlaceField,
   MovieStats,
+  MsxMachineProfile,
+  MsxProfileConfig,
+  MsxRegion,
   RamSearchHit,
   RamSearchOp,
   RendererBackendKind,
@@ -42,8 +47,17 @@ export type MainToWorkerMessage =
       file?: File;
       bytes?: Uint8Array;
       pinnedKey?: string;
+      writable?: boolean;
     }
   | { type: "eject-media"; slotId: number }
+  | { type: "mount-firmware"; slotKey: string; bytes: Uint8Array }
+  | { type: "set-msx-profile"; profile: MsxMachineProfile; region: MsxRegion }
+  | {
+      type: "cassette-control";
+      action: "rewind" | "fast-forward" | "seek";
+      blockIndex?: number;
+    }
+  | { type: "flush-media-slot"; reqId: number; slotId: number; reason: string }
   | { type: "reset"; kind: ResetKind }
   | {
       type: "step";
@@ -87,6 +101,9 @@ export type WorkerToMainMessage =
       activeShaderName: string;
       rewindStats: RewindStats;
       movieStats: MovieStats;
+      msxProfile?: MsxProfileConfig;
+      cassetteStatus?: CassetteStatus;
+      opl4WavebankLoaded?: boolean;
     }
   | {
       type: "frame-done";
@@ -98,10 +115,13 @@ export type WorkerToMainMessage =
       rewindStats: RewindStats;
       movieStats: MovieStats;
       batteryDirty: boolean;
+      dirtyMediaSlots?: number[];
+      cassetteStatus?: CassetteStatus;
       mediaBacking?: "memory" | "file-reader-sync" | "opfs-sync-handle";
       framePixels?: Uint8Array;
       frameWidth?: number;
       frameHeight?: number;
+      frameInterlacedField?: InterlaceField;
     }
   | { type: "step-skipped"; rewindStats?: RewindStats }
   | { type: "shader-result"; result: ShaderApplyResult }
@@ -110,6 +130,29 @@ export type WorkerToMainMessage =
   | { type: "ram-search-result"; reqId: number; hits: RamSearchHit[]; candidateCount: number }
   | { type: "movie-stop-result"; reqId: number; bytes?: Uint8Array; frameCount: number; error?: string }
   | { type: "battery-data"; reqId: number; reason: string; bytes: Uint8Array | null }
+  | {
+      type: "media-slot-data";
+      reqId: number;
+      slotId: number;
+      reason: string;
+      bytes: Uint8Array | null;
+    }
+  | { type: "cassette-status"; status: CassetteStatus }
+  | {
+      type: "msx-profile-updated";
+      profile: MsxMachineProfile;
+      region: MsxRegion;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "firmware-mounted";
+      slotKey: string;
+      ok: boolean;
+      opl4WavebankLoaded?: boolean;
+      error?: string;
+    }
   | { type: "opfs-lock-error"; resourceKey: string; reason: string }
   | { type: "notice"; message: string; severity: "info" | "warn" | "error" }
   | { type: "error"; message: string };

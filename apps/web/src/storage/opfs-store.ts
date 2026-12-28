@@ -1,8 +1,30 @@
 // SPDX-License-Identifier: MIT
-// Automatic OPFS persistence for battery saves, SaveStates (.wstate), settings, BYO-BIOS,
-// and optional "Pin to OPFS Library" with quota inspection and one-click eviction.
+// Automatic OPFS persistence for battery saves, writable floppies (.dsk), SaveStates (.wstate),
+// settings, local BYO firmware (`firmware/<system>/<slot_id>`), and optional "Pin to OPFS Library"
+// with quota inspection and one-click eviction.
 
+import type {
+  FirmwareSlotDescriptor,
+  FirmwareStatusKind,
+  SystemSlug,
+} from "../abi/types.js";
 import { isOpfsLockError } from "./opfs-lock.js";
+
+export function classifyFirmwareSlotStatus(
+  slot: FirmwareSlotDescriptor,
+  installed: boolean,
+): { kind: FirmwareStatusKind; label: string } {
+  if (installed) {
+    return { kind: "loaded", label: "Loaded" };
+  }
+  if (slot.category === "cbios" || slot.key.startsWith("cbios_")) {
+    return { kind: "open-cbios", label: "Open C-BIOS" };
+  }
+  if (slot.hleAvailable) {
+    return { kind: "hle", label: "HLE" };
+  }
+  return { kind: "missing", label: "Missing" };
+}
 
 export interface OpfsQuotaInfo {
   readonly backend: "opfs" | "memory-fallback";
@@ -17,7 +39,14 @@ export interface StoredFileMeta {
   readonly updatedAt: number;
 }
 
-export type OpfsNamespace = "saves" | "states" | "bios" | "pinned" | "settings";
+export type OpfsNamespace =
+  | "saves"
+  | "floppies"
+  | "states"
+  | "bios"
+  | "firmware"
+  | "pinned"
+  | "settings";
 
 function sanitizeSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "default";
@@ -216,6 +245,144 @@ export class OpfsStore {
       return null;
     }
     return fileHandle.createSyncAccessHandle();
+  }
+
+  async writeFirmware(
+    systemSlug: SystemSlug,
+    slotKey: string,
+    bytes: Uint8Array,
+  ): Promise<void> {
+    await this.init();
+    const safeSystem = sanitizeSegment(systemSlug);
+    const safeSlot = sanitizeSegment(slotKey);
+    const memKey = `firmware/${safeSystem}/${safeSlot}`;
+
+    if (!this.usingOpfs || !this.rootDir) {
+      this.memoryFallback.set(memKey, {
+        bytes: new Uint8Array(bytes),
+        updatedAt: Date.now(),
+      });
+      return;
+    }
+
+    try {
+      const fwDir = await this.rootDir.getDirectoryHandle("firmware", { create: true });
+      const sysDir = await fwDir.getDirectoryHandle(safeSystem, { create: true });
+      const fileHandle = await sysDir.getFileHandle(safeSlot, { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(bytes as unknown as FileSystemWriteChunkType);
+      await writable.close();
+    } catch (err) {
+      if (isOpfsLockError(err)) {
+        throw err;
+      }
+      this.memoryFallback.set(memKey, {
+        bytes: new Uint8Array(bytes),
+        updatedAt: Date.now(),
+      });
+    }
+  }
+
+  async readFirmware(systemSlug: SystemSlug, slotKey: string): Promise<Uint8Array | null> {
+    await this.init();
+    const safeSystem = sanitizeSegment(systemSlug);
+    const safeSlot = sanitizeSegment(slotKey);
+    const memKey = `firmware/${safeSystem}/${safeSlot}`;
+
+    if (!this.usingOpfs || !this.rootDir) {
+      const entry = this.memoryFallback.get(memKey);
+      return entry ? new Uint8Array(entry.bytes) : null;
+    }
+
+    try {
+      const fwDir = await this.rootDir.getDirectoryHandle("firmware", { create: false });
+      const sysDir = await fwDir.getDirectoryHandle(safeSystem, { create: false });
+      const fileHandle = await sysDir.getFileHandle(safeSlot, { create: false });
+      const file = await fileHandle.getFile();
+      return new Uint8Array(await file.arrayBuffer());
+    } catch {
+      const mem = this.memoryFallback.get(memKey);
+      return mem ? new Uint8Array(mem.bytes) : null;
+    }
+  }
+
+  async deleteFirmware(systemSlug: SystemSlug, slotKey: string): Promise<void> {
+    await this.init();
+    const safeSystem = sanitizeSegment(systemSlug);
+    const safeSlot = sanitizeSegment(slotKey);
+    this.memoryFallback.delete(`firmware/${safeSystem}/${safeSlot}`);
+    if (!this.usingOpfs || !this.rootDir) return;
+
+    try {
+      const fwDir = await this.rootDir.getDirectoryHandle("firmware", { create: false });
+      const sysDir = await fwDir.getDirectoryHandle(safeSystem, { create: false });
+      await sysDir.removeEntry(safeSlot);
+    } catch {
+      // Already removed
+    }
+  }
+
+  async listFirmware(systemSlug: SystemSlug): Promise<StoredFileMeta[]> {
+    await this.init();
+    const safeSystem = sanitizeSegment(systemSlug);
+    const results: StoredFileMeta[] = [];
+
+    if (!this.usingOpfs || !this.rootDir) {
+      const prefix = `firmware/${safeSystem}/`;
+      for (const [fullKey, entry] of this.memoryFallback.entries()) {
+        if (fullKey.startsWith(prefix)) {
+          const name = fullKey.slice(prefix.length);
+          results.push({
+            key: name,
+            name,
+            sizeBytes: entry.bytes.byteLength,
+            updatedAt: entry.updatedAt,
+          });
+        }
+      }
+      return results.sort((a, b) => a.key.localeCompare(b.key));
+    }
+
+    try {
+      const fwDir = await this.rootDir.getDirectoryHandle("firmware", { create: false });
+      const sysDir = await fwDir.getDirectoryHandle(safeSystem, { create: false });
+      const iter = (sysDir as unknown as {
+        values?: () => AsyncIterable<FileSystemHandle>;
+      }).values;
+      if (typeof iter === "function") {
+        for await (const handle of iter.call(sysDir)) {
+          if (handle.kind === "file") {
+            const file = await (handle as FileSystemFileHandle).getFile();
+            results.push({
+              key: handle.name,
+              name: handle.name,
+              sizeBytes: file.size,
+              updatedAt: file.lastModified,
+            });
+          }
+        }
+      }
+    } catch {
+      // Directory not created yet
+    }
+
+    return results.sort((a, b) => a.key.localeCompare(b.key));
+  }
+
+  async writeFloppyImage(key: string, bytes: Uint8Array): Promise<void> {
+    await this.writeBytes("floppies", key, bytes);
+  }
+
+  async readFloppyImage(key: string): Promise<Uint8Array | null> {
+    return this.readBytes("floppies", key);
+  }
+
+  async deleteFloppyImage(key: string): Promise<void> {
+    await this.deleteEntry("floppies", key);
+  }
+
+  async listFloppyImages(): Promise<StoredFileMeta[]> {
+    return this.listEntries("floppies");
   }
 
   async saveJson<T>(key: string, value: T): Promise<void> {

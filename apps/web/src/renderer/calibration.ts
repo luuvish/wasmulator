@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Display calibration utilities: PAR (8:7 / 1:1 / 4:3), NES overscan crop,
+// MSX dynamic 256/512px & 212/424px 4:3 aspect preservation,
 // clean-room mathematical NTSC YIQ 64-color palette, and user .pal file parser.
+
+import type { SystemSlug } from "../abi/types.js";
 
 export type ParMode = "8:7" | "1:1" | "4:3";
 
@@ -35,6 +38,47 @@ export function createDefaultCalibration(): CalibrationConfig {
     hingeGapPx: 0,
     scale3d: 1,
   };
+}
+
+export function createCalibrationForSystem(
+  slug: SystemSlug,
+  overrides?: Partial<CalibrationConfig>,
+): CalibrationConfig {
+  const base = createDefaultCalibration();
+  switch (slug) {
+    case "msx":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        ...overrides,
+      };
+    case "snes":
+      return {
+        ...base,
+        parMode: "8:7",
+        overscanCrop: false,
+        ...overrides,
+      };
+    case "nds":
+      return {
+        ...base,
+        parMode: "1:1",
+        overscanCrop: false,
+        lcdColorCorrection: true,
+        ...overrides,
+      };
+    case "psp":
+      return {
+        ...base,
+        parMode: "1:1",
+        overscanCrop: false,
+        ...overrides,
+      };
+    case "nes":
+    default:
+      return { ...base, ...overrides };
+  }
 }
 
 export function computeDisplayViewport(
