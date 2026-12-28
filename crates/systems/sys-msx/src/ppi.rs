@@ -129,7 +129,7 @@ pub enum MsxKey {
 
 impl MsxKey {
     /// Returns the MSX matrix `(row, col)` coordinates for this key under `layout`.
-    pub const fn matrix_position(self, layout: KeyboardLayout) -> (u8, u8) {
+    pub const fn matrix_position(self, _layout: KeyboardLayout) -> (u8, u8) {
         match self {
             // Row 0
             Self::Digit0 => (0, 0),
@@ -149,15 +149,9 @@ impl MsxKey {
             Self::BracketLeft => (1, 5),
             Self::BracketRight => (1, 6),
             Self::Semicolon => (1, 7),
-            // Row 2
-            Self::Quote => match layout {
-                KeyboardLayout::Jis => (2, 0),
-                KeyboardLayout::Intl | KeyboardLayout::Korean2Bulsik => (2, 1),
-            },
-            Self::Backquote => match layout {
-                KeyboardLayout::Jis => (2, 1),
-                KeyboardLayout::Intl | KeyboardLayout::Korean2Bulsik => (2, 0),
-            },
+            // Row 2: Bit 0 = Quote (' / " on Intl/Korean, : / * on JIS), Bit 1 = Backquote (` / ~)
+            Self::Quote => (2, 0),
+            Self::Backquote => (2, 1),
             Self::Comma => (2, 2),
             Self::Period => (2, 3),
             Self::Slash => (2, 4),
@@ -530,6 +524,23 @@ mod tests {
         assert_eq!(korean_2bulsik_jamo(q_r, q_c, true), Some('ㅃ'));
         let (k_r, k_c) = MsxKey::K.matrix_position(KeyboardLayout::Korean2Bulsik);
         assert_eq!(korean_2bulsik_jamo(k_r, k_c, false), Some('ㅏ'));
+
+        // Verify Row 2 Col 0 = Quote ('/") and Row 2 Col 1 = Backquote (`/~) across all layouts
+        for layout in [
+            KeyboardLayout::Intl,
+            KeyboardLayout::Jis,
+            KeyboardLayout::Korean2Bulsik,
+        ] {
+            assert_eq!(MsxKey::Quote.matrix_position(layout), (2, 0));
+            assert_eq!(MsxKey::Backquote.matrix_position(layout), (2, 1));
+        }
+        ppi.set_layout(KeyboardLayout::Intl);
+        ppi.set_key(MsxKey::Quote, true);
+        ppi.write_port(0xAA, 0x50 | 2);
+        assert_eq!(ppi.read_port(0xA9), !(1u8 << 0));
+        ppi.set_key(MsxKey::Quote, false);
+        ppi.set_key(MsxKey::Backquote, true);
+        assert_eq!(ppi.read_port(0xA9), !(1u8 << 1));
 
         // Verify InputFrame ingestion + JIS layout switch
         let mut frame = InputFrame::neutral();
