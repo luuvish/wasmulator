@@ -32,10 +32,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Validate test-asset manifest & run fetcher unit tests
+      - name: Validate test-asset manifest & run Python tool unit tests
         run: |
           python3 tools/test-fetch/fetch-suites.py --dry-run
           python3 -m unittest discover -s tools/test-fetch -p "test_*.py" -v
+          python3 -m unittest discover -s tools/msx-open-wavebank -p "test_*.py" -v
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -70,7 +71,7 @@ jobs:
           done
 
   wasm-simd128-build:
-    name: WASM simd128 Build & Gzipped Size Budget (NES <= 300 KiB)
+    name: WASM simd128 Build & Gzipped Size Budget (NES <= 300 KiB, MSX <= 400 KiB)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -150,6 +151,47 @@ jobs:
         with:
           name: wasmulator-nes-wasm
           path: dist/wasm/wasmulator-nes.wasm
+
+      - name: Build wasmulator-msx.wasm (+simd128), optimize & enforce <= 400 KiB gzipped budget
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+          MSX_WASM_MAX_GZIP_BYTES: 409600
+        run: |
+          if [ ! -f crates/systems/sys-msx/Cargo.toml ]; then
+            echo "crates/systems/sys-msx/Cargo.toml not present yet; skipping MSX .wasm budget gate."
+            exit 0
+          fi
+
+          PKG_NAME="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/systems/sys-msx/Cargo.toml").read_text())["package"]["name"])')"
+          LIB_STEM="${PKG_NAME//-/_}"
+
+          cargo build \
+            --manifest-path crates/systems/sys-msx/Cargo.toml \
+            --release \
+            --target wasm32-unknown-unknown
+
+          RAW_WASM="target/wasm32-unknown-unknown/release/${LIB_STEM}.wasm"
+          test -f "$RAW_WASM"
+
+          mkdir -p dist/wasm
+          OPT_WASM="dist/wasm/wasmulator-msx.wasm"
+          wasm-opt -O3 --enable-simd --strip-debug "$RAW_WASM" -o "$OPT_WASM"
+
+          RAW_BYTES="$(wc -c < "$OPT_WASM" | tr -d '[:space:]')"
+          GZIP_BYTES="$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d '[:space:]')"
+          echo "MSX WASM optimized size: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzipped (budget: ${MSX_WASM_MAX_GZIP_BYTES} bytes)"
+
+          if [ "$GZIP_BYTES" -gt "$MSX_WASM_MAX_GZIP_BYTES" ]; then
+            echo "::error::MSX gzipped .wasm size (${GZIP_BYTES} bytes) exceeds 400 KiB budget (${MSX_WASM_MAX_GZIP_BYTES} bytes)!"
+            exit 1
+          fi
+
+      - name: Upload optimized MSX WASM artifact
+        if: hashFiles('dist/wasm/wasmulator-msx.wasm') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasmulator-msx-wasm
+          path: dist/wasm/wasmulator-msx.wasm
 
   web-build-and-test:
     name: Web TypeScript Typecheck, Unit Tests & Vite Build
@@ -370,3 +412,182 @@ jobs:
         with:
           name: nes-bench-results
           path: bench-results/current/nes.json
+
+  open-test-suites-msx:
+    name: Cached Open Test Suites (Z80 SingleStepTests + z80test + Headless MSX ROMs)
+    runs-on: ubuntu-latest
+    needs: [rust-check-and-test]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache git-ignored open MSX test suites
+        uses: actions/cache@v4
+        with:
+          path: local/test-suites
+          key: open-test-suites-msx-v1-${{ hashFiles('tests/fetch-suites.toml') }}
+
+      - name: Fetch and SHA-256 verify open MSX test suites
+        run: |
+          python3 tools/test-fetch/fetch-suites.py --system msx
+          python3 tools/test-fetch/fetch-suites.py --system msx --verify-only
+
+      - name: Generate and verify clean-room procedural OPL4 open wavebank
+        run: |
+          python3 tools/msx-open-wavebank/generate_open_wavebank.py
+          python3 tools/msx-open-wavebank/generate_open_wavebank.py --verify
+
+      - name: Run Tier 1 Z80 SingleStepTests & raxoft/z80test
+        if: hashFiles('crates/chips/cpu-z80/Cargo.toml') != ''
+        env:
+          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
+          WASMULATOR_Z80_TESTS_DIR: ${{ github.workspace }}/local/test-suites/single-step-z80/v1
+          WASMULATOR_Z80TEST_DIR: ${{ github.workspace }}/local/test-suites/z80test
+        run: |
+          cargo test --manifest-path crates/chips/cpu-z80/Cargo.toml --release
+
+      - name: Run Tier 2 headless MSX ROM suite (wasmulator test-suite)
+        if: hashFiles('apps/cli/Cargo.toml') != '' && hashFiles('tests/suites/msx.toml') != ''
+        run: |
+          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
+            test-suite --manifest tests/suites/msx.toml
+
+  bench-regression-gate-msx:
+    name: Performance Budget & >10% Regression Gate (MSX CLI >= 15x)
+    runs-on: ubuntu-latest
+    needs: [open-test-suites-msx]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check apps/cli & sys-msx presence
+        id: cli_msx_check
+        run: |
+          if [ -f apps/cli/Cargo.toml ] && [ -f crates/systems/sys-msx/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.12
+        if: steps.cli_msx_check.outputs.present == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        if: steps.cli_msx_check.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        if: steps.cli_msx_check.outputs.present == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore cached open MSX test suites
+        if: steps.cli_msx_check.outputs.present == 'true'
+        uses: actions/cache@v4
+        with:
+          path: local/test-suites
+          key: open-test-suites-msx-v1-${{ hashFiles('tests/fetch-suites.toml') }}
+
+      - name: Verify MSX benchmark workload (C-BIOS + MSX Diagnostics v2)
+        if: steps.cli_msx_check.outputs.present == 'true'
+        run: |
+          python3 tools/test-fetch/fetch-suites.py --suite msx-cbios --suite msx-diagnostics-v2
+          python3 tools/test-fetch/fetch-suites.py --suite msx-cbios --suite msx-diagnostics-v2 --verify-only
+
+      - name: Restore main MSX benchmark baseline (PR comparison)
+        if: steps.cli_msx_check.outputs.present == 'true'
+        uses: actions/cache@v4
+        with:
+          path: bench-results/baseline-msx
+          key: bench-baseline-msx-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            bench-baseline-msx-main-
+            bench-baseline-msx-
+
+      - name: Run headless MSX benchmark and enforce budget + >10% regression gate
+        if: steps.cli_msx_check.outputs.present == 'true'
+        run: |
+          mkdir -p bench-results/current bench-results/baseline-msx
+          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
+            bench \
+            --system msx \
+            --media local/test-suites/msx/msx-diagnostics-v2/msxdiag.rom \
+            --bios cbios_main=local/test-suites/msx/cbios/cbios_main_msx2+.rom \
+            --bios cbios_logo=local/test-suites/msx/cbios/cbios_logo_msx2+.rom \
+            --bios cbios_sub=local/test-suites/msx/cbios/cbios_sub_msx2+.rom \
+            --frames 1200 \
+            --warmup 120 \
+            --json-out bench-results/current/msx.json
+
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          current_path = pathlib.Path("bench-results/current/msx.json")
+          baseline_path = pathlib.Path("bench-results/baseline-msx/msx.json")
+          current = json.loads(current_path.read_text(encoding="utf-8"))
+
+          def extract_ms_and_fps(doc: dict) -> tuple[float, float]:
+              ms = doc.get("avg_frame_ms") or doc.get("frame_time_ms") or doc.get("ms_per_frame")
+              fps = doc.get("fps")
+              if ms is None and fps:
+                  ms = 1000.0 / float(fps)
+              if fps is None and ms:
+                  fps = 1000.0 / float(ms)
+              if ms is None or fps is None:
+                  raise ValueError(f"Unrecognized benchmark JSON schema: {sorted(doc.keys())}")
+              return float(ms), float(fps)
+
+          cur_ms, cur_fps = extract_ms_and_fps(current)
+          min_cli_fps = 900.0  # MSX CLI native budget: >= 15x realtime (>= 900 FPS)
+          print(f"MSX CLI benchmark: {cur_ms:.4f} ms/frame ({cur_fps:.1f} FPS, {cur_fps / 59.9227:.1f}x realtime)")
+
+          if cur_fps < min_cli_fps:
+              print(f"::error::MSX CLI throughput ({cur_fps:.1f} FPS) fell below 15x realtime budget ({min_cli_fps:.0f} FPS)!")
+              sys.exit(1)
+
+          if baseline_path.is_file():
+              baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+              base_ms, base_fps = extract_ms_and_fps(baseline)
+              regression_pct = ((cur_ms - base_ms) / base_ms) * 100.0
+              print(
+                  f"Baseline comparison: current={cur_ms:.4f} ms ({cur_fps:.1f} FPS) vs "
+                  f"baseline={base_ms:.4f} ms ({base_fps:.1f} FPS) -> delta={regression_pct:+.2f}%"
+              )
+              if regression_pct > 10.0:
+                  print(
+                      f"::error::MSX performance regression {regression_pct:+.2f}% exceeds hard 10% CI failure gate!"
+                  )
+                  sys.exit(1)
+              elif regression_pct > 5.0:
+                  print(
+                      f"::warning::MSX performance regression {regression_pct:+.2f}% exceeds 5% warning threshold."
+                  )
+          else:
+              print("No prior MSX main baseline cached yet; skipping relative regression diff.")
+
+          if os.environ.get("GITHUB_REF_NAME") == "main":
+              baseline_path.write_text(current_path.read_text(encoding="utf-8"), encoding="utf-8")
+          PY
+
+      - name: Upload MSX benchmark JSON artifact
+        if: steps.cli_msx_check.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: msx-bench-results
+          path: bench-results/current/msx.json

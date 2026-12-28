@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: MIT
+# Declarative open-source MSX1 / MSX2 / MSX2+ verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/msx.toml [--filter <name>]
+#
+# All open-source test ROMs and C-BIOS v0.38 firmware images are procured on demand into
+# git-ignored `local/test-suites/` via `python3 tools/test-fetch/fetch-suites.py --system msx`.
+# Zero ROM or BIOS binaries are committed to Git.
+#
+# Note: `bengalack/vdpcmd` (`local/test-suites/msx/vdpcmd/vdpcmd.com`) ships an MSX-DOS
+# executable rather than a standalone cartridge ROM; V9938/V9958 command engine verification
+# runs via `crates/systems/sys-msx` integration tests alongside these C-BIOS cartridge cases.
+
+schema_version = 1
+system = "msx"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated determinism invariants (docs/architecture/04-verification-and-oracle.md Section 5):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism: run(N), rewind(K), replay(K) == identical state/frame/audio
+[determinism]
+profile = "msx2plus"
+region = "ntsc"
+smoke_rom = "msx/msx-diagnostics-v2/msxdiag.rom"
+smoke_movie = "tests/movies/msx-smoke.wmov.jsonl"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+[determinism.bios]
+cbios_main = "msx/cbios/cbios_main_msx2+.rom"
+cbios_logo = "msx/cbios/cbios_logo_msx2+.rom"
+cbios_sub = "msx/cbios/cbios_sub_msx2+.rom"
+
+# =============================================================================
+# 1. MSX1 / MSX2 / MSX2+ & Korean Profiles — C-BIOS v0.38 + MSX Diagnostics v2
+#    (MIT knightfox75/msx_diagnostics_v2 v2.0.3 + BSD-2-Clause C-BIOS v0.38)
+# =============================================================================
+
+[[cases]]
+name = "msx1-cbios-diagnostics-ntsc"
+suite = "msx-diagnostics-v2"
+category = "boot"
+profile = "msx1"
+rom = "msx/msx-diagnostics-v2/msxdiag.rom"
+region = "ntsc"
+frames = 180
+required = true
+description = "MSX1 (TMS9918A, 64 KiB RAM, NTSC 60 Hz) C-BIOS v0.38 + MSX Diagnostics v2 boot verification"
+
+[cases.bios]
+cbios_main = "msx/cbios/cbios_main_msx1.rom"
+cbios_logo = "msx/cbios/cbios_logo_msx1.rom"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "msx1-cbios-diagnostics-pal"
+suite = "msx-diagnostics-v2"
+category = "boot"
+profile = "msx1"
+rom = "msx/msx-diagnostics-v2/msxdiag.rom"
+region = "pal"
+frames = 150
+required = true
+description = "MSX1 (TMS9918A, PAL 50 Hz) C-BIOS v0.38 EU + MSX Diagnostics v2 boot verification"
+
+[cases.bios]
+cbios_main = "msx/cbios/cbios_main_msx1_eu.rom"
+cbios_logo = "msx/cbios/cbios_logo_msx1.rom"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "msx2-cbios-diagnostics-ntsc"
+suite = "msx-diagnostics-v2"
+category = "vdp"
+profile = "msx2"
+rom = "msx/msx-diagnostics-v2/msxdiag.rom"
+region = "ntsc"
+frames = 180
+required = true
+description = "MSX2 (V9938, Memory Mapper, RTC, NTSC) C-BIOS v0.38 + MSX Diagnostics v2 verification"
+
+[cases.bios]
+cbios_main = "msx/cbios/cbios_main_msx2.rom"
+cbios_logo = "msx/cbios/cbios_logo_msx2.rom"
+cbios_sub = "msx/cbios/cbios_sub_msx2.rom"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "msx2plus-cbios-diagnostics-ntsc"
+suite = "msx-diagnostics-v2"
+category = "vdp"
+profile = "msx2plus"
+rom = "msx/msx-diagnostics-v2/msxdiag.rom"
+region = "ntsc"
+frames = 180
+required = true
+description = "MSX2+ (V9958, Memory Mapper, OPLL MSX-MUSIC, NTSC) C-BIOS v0.38 + MSX Diagnostics v2 verification"
+
+[cases.bios]
+cbios_main = "msx/cbios/cbios_main_msx2+.rom"
+cbios_logo = "msx/cbios/cbios_logo_msx2+.rom"
+cbios_sub = "msx/cbios/cbios_sub_msx2+.rom"
+fmpac = "msx/cbios/cbios_music.rom"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "korean-msx2-cbios-diagnostics-ntsc"
+suite = "msx-diagnostics-v2"
+category = "profile"
+profile = "korean-msx2"
+rom = "msx/msx-diagnostics-v2/msxdiag.rom"
+region = "ntsc"
+frames = 180
+required = true
+description = "Korean MSX2 profile (2-bulsik keyboard layout, V9938) C-BIOS v0.38 + MSX Diagnostics v2 verification"
+
+[cases.bios]
+cbios_main = "msx/cbios/cbios_main_msx2.rom"
+cbios_logo = "msx/cbios/cbios_logo_msx2.rom"
+cbios_sub = "msx/cbios/cbios_sub_msx2.rom"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "korean-msx2plus-cbios-diagnostics-ntsc"
+suite = "msx-diagnostics-v2"
+category = "profile"
+profile = "korean-msx2plus"
+rom = "msx/msx-diagnostics-v2/msxdiag.rom"
+region = "ntsc"
+frames = 180
+required = true
+description = "Korean MSX2+ profile (2-bulsik keyboard layout, V9958, OPLL) C-BIOS v0.38 + MSX Diagnostics v2 verification"
+
+[cases.bios]
+cbios_main = "msx/cbios/cbios_main_msx2+.rom"
+cbios_logo = "msx/cbios/cbios_logo_msx2+.rom"
+cbios_sub = "msx/cbios/cbios_sub_msx2+.rom"
+fmpac = "msx/cbios/cbios_music.rom"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

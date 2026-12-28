@@ -47,13 +47,34 @@ class FetchSuitesTests(unittest.TestCase):
 
         # Ensure every committed asset in tests/fetch-suites.toml has a real pinned 64-hex SHA-256.
         all_dests: set[str] = set()
+        asset_sha_by_dest: dict[str, str] = {}
+        suite_ids: set[str] = set()
         for suite in manifest["suites"]:
+            suite_ids.add(suite["id"])
             for asset in suite["assets"]:
                 self.assertTrue(
                     fetch_suites.is_valid_sha256(asset["sha256"]),
                     f"Asset {suite['id']}/{asset['id']} is missing a verified SHA-256 pin",
                 )
-                all_dests.add(asset["dest"])
+                dest = asset["dest"]
+                all_dests.add(dest)
+                asset_sha_by_dest[dest] = asset["sha256"]
+                if asset.get("kind") == "archive":
+                    prefix = dest.rstrip("/")
+                    for rel in asset.get("expected_files", []):
+                        all_dests.add(f"{prefix}/{rel}")
+
+        # Verify expected Phase 1 NES and Phase 2 MSX suites are declared.
+        for required_suite in (
+            "single-step-65x02-nes",
+            "nes-nestest",
+            "single-step-z80",
+            "z80test",
+            "msx-cbios",
+            "msx-diagnostics-v2",
+            "msx-vdpcmd",
+        ):
+            self.assertIn(required_suite, suite_ids)
 
         # Cross-validate tests/suites/nes.toml against tests/fetch-suites.toml and smoke movie.
         nes_suite_path = repo_root / "tests" / "suites" / "nes.toml"
@@ -83,6 +104,62 @@ class FetchSuitesTests(unittest.TestCase):
         self.assertEqual(movie_lines[0]["total_frames"], nes_suite["determinism"]["total_frames"])
         summed_frames = sum(entry.get("repeat", 1) for entry in movie_lines[1:])
         self.assertEqual(summed_frames, movie_lines[0]["total_frames"])
+
+        # Cross-validate tests/suites/msx.toml against tests/fetch-suites.toml and smoke movie.
+        valid_msx_profiles = {"msx1", "msx2", "msx2plus", "korean-msx2", "korean-msx2plus"}
+        msx_suite_path = repo_root / "tests" / "suites" / "msx.toml"
+        msx_suite = fetch_suites.loads_toml(msx_suite_path.read_text(encoding="utf-8"))
+        self.assertEqual(msx_suite["schema_version"], 1)
+        self.assertEqual(msx_suite["system"], "msx")
+        msx_det = msx_suite["determinism"]
+        self.assertIn(msx_det["profile"], valid_msx_profiles)
+        self.assertIn(msx_det["smoke_rom"], all_dests)
+        self.assertIn("cbios_main", msx_det["bios"])
+        for slot_id, bios_rel in msx_det["bios"].items():
+            self.assertIn(
+                bios_rel,
+                all_dests,
+                f"MSX determinism BIOS slot {slot_id} references unprocured asset {bios_rel}",
+            )
+
+        covered_profiles: set[str] = set()
+        for case in msx_suite["cases"]:
+            self.assertIn(case["profile"], valid_msx_profiles)
+            covered_profiles.add(case["profile"])
+            self.assertIn(
+                case["rom"],
+                all_dests,
+                f"MSX test case {case['name']} references unprocured ROM {case['rom']}",
+            )
+            for slot_id, bios_rel in case.get("bios", {}).items():
+                self.assertIn(
+                    bios_rel,
+                    all_dests,
+                    f"MSX case {case['name']} BIOS slot {slot_id} references unprocured asset {bios_rel}",
+                )
+        self.assertEqual(covered_profiles, valid_msx_profiles)
+
+        msx_movie_path = repo_root / msx_det["smoke_movie"]
+        self.assertTrue(msx_movie_path.is_file())
+        msx_movie_lines = [
+            json.loads(line)
+            for line in msx_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(msx_movie_lines[0]["type"], "header")
+        self.assertEqual(msx_movie_lines[0]["system"], "msx")
+        self.assertEqual(msx_movie_lines[0]["total_frames"], msx_det["total_frames"])
+        self.assertEqual(
+            msx_movie_lines[0]["media_fingerprint"],
+            asset_sha_by_dest[msx_det["smoke_rom"]],
+        )
+        msx_summed = sum(entry.get("repeat", 1) for entry in msx_movie_lines[1:])
+        self.assertEqual(msx_summed, msx_movie_lines[0]["total_frames"])
+        # Ensure MSX smoke movie exercises gamepad, keyboard matrix, and relative mouse inputs.
+        runs = msx_movie_lines[1:]
+        self.assertTrue(any(r.get("pad0", 0) or r.get("pad1", 0) for r in runs))
+        self.assertTrue(any(r.get("keyboard_matrix") for r in runs))
+        self.assertTrue(any(r.get("pointer_x", 0) or r.get("pointer_y", 0) for r in runs))
 
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -388,6 +465,85 @@ sha256 = "{_sha256_bytes(b'x')}"
                     extract_prefixes=[],
                     expected_files=[],
                 )
+
+    def test_fetch_zip_archive_strip_components_and_exact_file_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            serve_dir = tmp / "upstream"
+            serve_dir.mkdir()
+            out_dir = tmp / "local" / "test-suites"
+
+            cbios_zip = serve_dir / "cbios-0.38.zip"
+            main_bytes = b"\xf3\xaf" + (b"\x00" * 30)
+            sub_bytes = b"CD" + (b"\x01" * 30)
+            with zipfile.ZipFile(cbios_zip, "w") as zf:
+                zf.writestr("cbios-0.38/roms/cbios_main_msx2+.rom", main_bytes)
+                zf.writestr("cbios-0.38/roms/cbios_sub_msx2+.rom", sub_bytes)
+                zf.writestr("cbios-0.38/doc/cbios.txt", b"BSD-2-Clause")
+                zf.writestr("cbios-0.38/configs/openMSX/roms/cbios_main_msx2+.rom", b"ignored")
+            zip_sha = _sha256_bytes(cbios_zip.read_bytes())
+
+            manifest_path = tmp / "fetch-cbios.toml"
+            manifest_path.write_text(
+                f"""# SPDX-License-Identifier: MIT
+schema_version = 1
+output_dir = "local/test-suites"
+allowed_licenses = ["BSD-2-Clause"]
+
+[[suites]]
+id = "msx-cbios"
+system = "msx"
+tier = 2
+license = "BSD-2-Clause"
+
+[[suites.assets]]
+id = "cbios-roms"
+kind = "archive"
+archive_format = "zip"
+url = "{cbios_zip.as_uri()}"
+dest = "msx/cbios"
+strip_components = 2
+extract_prefixes = ["cbios_main_msx2+.rom", "cbios_sub_msx2+.rom"]
+expected_files = ["cbios_main_msx2+.rom", "cbios_sub_msx2+.rom"]
+sha256 = "{zip_sha}"
+""",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                fetch_suites.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--output-dir",
+                        str(out_dir),
+                        "--allow-local-urls",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                (out_dir / "msx" / "cbios" / "cbios_main_msx2+.rom").read_bytes(),
+                main_bytes,
+            )
+            self.assertEqual(
+                (out_dir / "msx" / "cbios" / "cbios_sub_msx2+.rom").read_bytes(),
+                sub_bytes,
+            )
+            self.assertFalse((out_dir / "msx" / "cbios" / "cbios.txt").exists())
+            self.assertEqual(
+                fetch_suites.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--output-dir",
+                        str(out_dir),
+                        "--allow-local-urls",
+                        "--verify-only",
+                    ]
+                ),
+                0,
+            )
 
 
 if __name__ == "__main__":

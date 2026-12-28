@@ -2,7 +2,7 @@
 
 **wasmulator** is a clean-room, MIT-licensed, performance-first multi-system emulation platform written in Rust for **Web (WebAssembly)** and **CLI** environments.
 
-> **Status**: Phase 0 — Architecture, System Specifications, and Compliance Governance (Finalized via Design Review). Implementation begins in Phase 1.
+> **Status**: Phase 1 Complete (Core Platform, Web/CLI/TUI & NES 20+ Mappers) · Phase 2 Active (MSX1 / MSX2 / MSX2+ Max v1 Engine, Shared Silicon, Open Verification & Web/CLI Integration).
 
 ## Core Principles
 

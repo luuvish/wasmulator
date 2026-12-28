@@ -645,3 +645,475 @@ kind = "file"
 url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/mmc3_test_2/rom_singles/6-MMC3_alt.nes"
 dest = "nes/blargg-mmc3/6-MMC3_alt.nes"
 sha256 = "56698b6918453d161a8d4e51f66e363d6966b054939c8176c53c401a6b55269b"
+
+# =============================================================================
+# Phase 2 — MSX / MSX2 / MSX2+ Open Test Suites & Open Firmware
+# =============================================================================
+#
+# Tier 1: Silicon / CPU Single-Step Instruction Test Vectors (Zilog Z80A)
+# Upstream commit: SingleStepTests/z80 @ ebe1875d48f374bcfd4b505d8eb8ee751568b5f7
+# Curated 46-opcode suite (46,000 exact bus-cycle vectors) covering official
+# unprefixed instructions, CB bit/rotate/undocumented SLL, ED 16-bit ALU/I-O/
+# block transfers/searches (LDI/LDIR/CPI/CPIR/INI/INIR/OUTI/OTIR), DD/FD
+# indexed & undocumented half-index (IXH/IXL/IYH/IYL), DDCB/FDCB combo ops,
+# and undocumented XY / Q / MEMPTR (WZ) flag behaviors.
+# =============================================================================
+
+[[suites]]
+id = "single-step-z80"
+system = "msx"
+tier = 1
+description = "SingleStepTests/z80 JSON instruction-by-instruction vectors for Zilog Z80 (v1)"
+upstream_repo = "https://github.com/SingleStepTests/z80"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/z80/blob/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/LICENSE"
+attribution = "Thomas Harte / SingleStepTests contributors"
+
+[[suites.assets]]
+id = "z80-00-nop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/00.json"
+dest = "single-step-z80/v1/00.json"
+sha256 = "410958fb7f0183ec268b52f2288068722a6c9c5e738822c94b3edde1dceb5420"
+
+[[suites.assets]]
+id = "z80-09-add-hl-bc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/09.json"
+dest = "single-step-z80/v1/09.json"
+sha256 = "7cecd9597249575d8263368c7c0673b163bad7ad7d0c76753ec10484908be04a"
+
+[[suites.assets]]
+id = "z80-10-djnz"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/10.json"
+dest = "single-step-z80/v1/10.json"
+sha256 = "5c40264f301a7427621c34d94261fb9f845dd4790bc10dcb439480ae0d2c3b13"
+
+[[suites.assets]]
+id = "z80-20-jr-nz"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/20.json"
+dest = "single-step-z80/v1/20.json"
+sha256 = "59e84df8f1c91e29af8f6c36778298c7572204446c612de5ea0e726ba607a0cd"
+
+[[suites.assets]]
+id = "z80-27-daa"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/27.json"
+dest = "single-step-z80/v1/27.json"
+sha256 = "636a5160adda4a356866faf6958cbca870242dfe7ad3580ffa4f68254155580b"
+
+[[suites.assets]]
+id = "z80-37-scf"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/37.json"
+dest = "single-step-z80/v1/37.json"
+sha256 = "3cb7ca94c400154112fd03ead580f5e14146da9ea21dfca5521cdfe28e4c81cc"
+
+[[suites.assets]]
+id = "z80-3f-ccf"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/3f.json"
+dest = "single-step-z80/v1/3f.json"
+sha256 = "2792a4da5dc5cbde9e808bac618cf1cd23ff5cbb0b132733eca037840d96ad4f"
+
+[[suites.assets]]
+id = "z80-76-halt"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/76.json"
+dest = "single-step-z80/v1/76.json"
+sha256 = "6ff516ac7c9cf8195cbe15d97ebe8785bff8cdd7ec48141f0fae9659156b2cca"
+
+[[suites.assets]]
+id = "z80-86-add-a-hl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/86.json"
+dest = "single-step-z80/v1/86.json"
+sha256 = "18841a635728542ab826dde86c381cc160371ffa5825820b7c00fe6f628d78ad"
+
+[[suites.assets]]
+id = "z80-9e-sbc-a-hl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/9e.json"
+dest = "single-step-z80/v1/9e.json"
+sha256 = "cb9b41a7ea39538e84c84abec7c514cdf88fcf5f9f882342a81558450793047f"
+
+[[suites.assets]]
+id = "z80-c3-jp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/c3.json"
+dest = "single-step-z80/v1/c3.json"
+sha256 = "bf0113df679f596364f06410142550be66b352ae11778d5756dd21dfc8674f0a"
+
+[[suites.assets]]
+id = "z80-c9-ret"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/c9.json"
+dest = "single-step-z80/v1/c9.json"
+sha256 = "52f8ae0856dab2458663dc966e7b617346382555b722b8e40a019ec15284629d"
+
+[[suites.assets]]
+id = "z80-cd-call"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/cd.json"
+dest = "single-step-z80/v1/cd.json"
+sha256 = "8ccaa054df93b030b1f4f220f41618f8cbf2f745fe7ab2612c0ae522305be47a"
+
+[[suites.assets]]
+id = "z80-d3-out-n-a"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/d3.json"
+dest = "single-step-z80/v1/d3.json"
+sha256 = "e2e44c8501b2b987888129b2c0d5f8bda2c76f4ada94ae495a99fe562c9369ef"
+
+[[suites.assets]]
+id = "z80-db-in-a-n"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/db.json"
+dest = "single-step-z80/v1/db.json"
+sha256 = "53ac97d80da40177133d5cce866ab2a6221de703696496cff7234e181dbe58c8"
+
+[[suites.assets]]
+id = "z80-e3-ex-sp-hl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/e3.json"
+dest = "single-step-z80/v1/e3.json"
+sha256 = "31dd758ffb43ab6e40168d6c4d896172991c6349a50f5458f44c1717e845debc"
+
+[[suites.assets]]
+id = "z80-cb-06-rlc-hl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/cb%2006.json"
+dest = "single-step-z80/v1/cb_06.json"
+sha256 = "4aed3a7dda2ddff8a953c4e092e32365e9a9926cee73c8ed7aa713ca1ec37f51"
+
+[[suites.assets]]
+id = "z80-cb-30-sll-b"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/cb%2030.json"
+dest = "single-step-z80/v1/cb_30.json"
+sha256 = "7f5f49caa4c5f5daba018f10f949bf833d69818b59218a71e005f1b6dd575788"
+
+[[suites.assets]]
+id = "z80-cb-36-sll-hl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/cb%2036.json"
+dest = "single-step-z80/v1/cb_36.json"
+sha256 = "cfd752490d7f0fe3ab300eb5691d110f4bd2b358513c037b255372cc3a1f470d"
+
+[[suites.assets]]
+id = "z80-cb-46-bit0-hl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/cb%2046.json"
+dest = "single-step-z80/v1/cb_46.json"
+sha256 = "9e1ede3e36a267edcd3cfedb2e640ccf9ce4714676a463b32c44e940d95d843f"
+
+[[suites.assets]]
+id = "z80-cb-7e-bit7-hl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/cb%207e.json"
+dest = "single-step-z80/v1/cb_7e.json"
+sha256 = "c39cdf4fbb7e7c759af2e67f95c32f29a7f90b5211687da807fe8e67ff08cbaa"
+
+[[suites.assets]]
+id = "z80-cb-ce-set1-hl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/cb%20ce.json"
+dest = "single-step-z80/v1/cb_ce.json"
+sha256 = "f2b91a4fe0d271ee5014f3141c3676145bed8eff5930983f79ec43dfa3aeb492"
+
+[[suites.assets]]
+id = "z80-ed-42-sbc-hl-bc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%2042.json"
+dest = "single-step-z80/v1/ed_42.json"
+sha256 = "d5348d64364c935970a33076e70b6972fb8157eea966e3d8795eb8089a58177b"
+
+[[suites.assets]]
+id = "z80-ed-44-neg"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%2044.json"
+dest = "single-step-z80/v1/ed_44.json"
+sha256 = "fd4e782c4646eaf4ebf0de9273e9574ccc42876e141df3fc8b717edd9b2faccc"
+
+[[suites.assets]]
+id = "z80-ed-4a-adc-hl-bc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%204a.json"
+dest = "single-step-z80/v1/ed_4a.json"
+sha256 = "6fe86abc7ad7bee52e90ec073cc913ab690afe7e0a6e9b9779d56bb58122d046"
+
+[[suites.assets]]
+id = "z80-ed-57-ld-a-i"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%2057.json"
+dest = "single-step-z80/v1/ed_57.json"
+sha256 = "c2cdce45b80eb60d18dd2cd7e38c2252d19931e42757b70514fd242972c44813"
+
+[[suites.assets]]
+id = "z80-ed-67-rrd"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%2067.json"
+dest = "single-step-z80/v1/ed_67.json"
+sha256 = "4acb3a2b6e2ce2c474768a34fbe9b256c1c845db4675dc975a69da50f2532227"
+
+[[suites.assets]]
+id = "z80-ed-70-in-f-c"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%2070.json"
+dest = "single-step-z80/v1/ed_70.json"
+sha256 = "cab10514862c44b87304767701348dabb1b6c7e33bee59554bb382398debaaa6"
+
+[[suites.assets]]
+id = "z80-ed-71-out-c-0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%2071.json"
+dest = "single-step-z80/v1/ed_71.json"
+sha256 = "42138cedbb767f03d791fa1ed855dedfe22da964e78209485a528dda5b1fe783"
+
+[[suites.assets]]
+id = "z80-ed-a0-ldi"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%20a0.json"
+dest = "single-step-z80/v1/ed_a0.json"
+sha256 = "ffdfbb28d81b1d0af7fc865173e74ee9c9a770409ba801dd61d3922e58d05894"
+
+[[suites.assets]]
+id = "z80-ed-a1-cpi"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%20a1.json"
+dest = "single-step-z80/v1/ed_a1.json"
+sha256 = "ee0bb83c5dc0b9628d27c03cb5fd8d424fcefe980e60c6744ea64a38c893fefa"
+
+[[suites.assets]]
+id = "z80-ed-a2-ini"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%20a2.json"
+dest = "single-step-z80/v1/ed_a2.json"
+sha256 = "e769fbbf76861916e4f4e6897b2073c431b81a5fd575c68edbf4939a73951009"
+
+[[suites.assets]]
+id = "z80-ed-a3-outi"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%20a3.json"
+dest = "single-step-z80/v1/ed_a3.json"
+sha256 = "e214d9d25b6ee49dc7cc06ff83b0e4a6e35f3c9036b457e68842ba77072f04cf"
+
+[[suites.assets]]
+id = "z80-ed-b0-ldir"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%20b0.json"
+dest = "single-step-z80/v1/ed_b0.json"
+sha256 = "164f322ed9edf8775c41429fad95c5f6754e6ff93f4afe3507b1fb13afa232ee"
+
+[[suites.assets]]
+id = "z80-ed-b1-cpir"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%20b1.json"
+dest = "single-step-z80/v1/ed_b1.json"
+sha256 = "8e273e5c3ec2d7efd7fd93e02bfa07dd657807318c1394d86e191f63d4c1ac1d"
+
+[[suites.assets]]
+id = "z80-ed-b2-inir"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%20b2.json"
+dest = "single-step-z80/v1/ed_b2.json"
+sha256 = "f5d12ac86b7af6bc72eb3170531ec8e316bca6a79e3b91459058616b1dbf03d7"
+
+[[suites.assets]]
+id = "z80-ed-b3-otir"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/ed%20b3.json"
+dest = "single-step-z80/v1/ed_b3.json"
+sha256 = "a3fb7199e5e4831e18963bea87867facfb1e4929bcc19727a65f9ea2e05fe732"
+
+[[suites.assets]]
+id = "z80-dd-26-ld-ixh-n"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/dd%2026.json"
+dest = "single-step-z80/v1/dd_26.json"
+sha256 = "1d11eb0211f1e711747621dbb965250a454f7e804661c8e85abb9da08c76c73a"
+
+[[suites.assets]]
+id = "z80-dd-36-ld-ixd-n"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/dd%2036.json"
+dest = "single-step-z80/v1/dd_36.json"
+sha256 = "70424ba50074e51464d68b94aa84bb2f4941271809872d9f5e831cbd3595f159"
+
+[[suites.assets]]
+id = "z80-dd-84-add-a-ixh"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/dd%2084.json"
+dest = "single-step-z80/v1/dd_84.json"
+sha256 = "a0c07e1aef69b01ad359952eda74c15e865d6350e204784eab295f6b6b43fd54"
+
+[[suites.assets]]
+id = "z80-fd-09-add-iy-bc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/fd%2009.json"
+dest = "single-step-z80/v1/fd_09.json"
+sha256 = "d09f9b60c5f2acfa99c87e5308dd7902e185400a83e0e6a194e69b807ef373b9"
+
+[[suites.assets]]
+id = "z80-fd-7e-ld-a-iyd"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/fd%207e.json"
+dest = "single-step-z80/v1/fd_7e.json"
+sha256 = "56f40d9a9b8c076930170d50b5d28295284d10943ed6af445676c099bb5fccb5"
+
+[[suites.assets]]
+id = "z80-ddcb-00-rlc-ixd-b"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/dd%20cb%20__%2000.json"
+dest = "single-step-z80/v1/dd_cb_00.json"
+sha256 = "bc3b4a64c62d73f376be67306812db672779d95bd4ce964f58b0fc746ec36c9b"
+
+[[suites.assets]]
+id = "z80-ddcb-36-sll-ixd"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/dd%20cb%20__%2036.json"
+dest = "single-step-z80/v1/dd_cb_36.json"
+sha256 = "4593297ddb7785805359a93178fefde423587966931ede1e2301c76ddfc6ba85"
+
+[[suites.assets]]
+id = "z80-ddcb-46-bit0-ixd"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/dd%20cb%20__%2046.json"
+dest = "single-step-z80/v1/dd_cb_46.json"
+sha256 = "185ba4f25183067a1452d3446915edca662f43ab809a890f9b3597bdbbd79ac6"
+
+[[suites.assets]]
+id = "z80-fdcb-80-res0-iyd-b"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/z80/ebe1875d48f374bcfd4b505d8eb8ee751568b5f7/v1/fd%20cb%20__%2080.json"
+dest = "single-step-z80/v1/fd_cb_80.json"
+sha256 = "5b03f1db9b2e60b898c0553dfb776a15eb1bbf3da4aff6621bb6b1fc68510aef"
+
+# =============================================================================
+# Tier 1: Exhaustive Zilog Z80 Instruction & Flag Exerciser (MIT raxoft/z80test)
+# Note: ZEXDOC/ZEXALL is copyleft and intentionally excluded; raxoft/z80test
+# provides MIT-licensed full/doc/CCF/MEMPTR verification for CI.
+# =============================================================================
+
+[[suites]]
+id = "z80test"
+system = "msx"
+tier = 1
+description = "Patrik Rak raxoft/z80test v1.2a Zilog Z80 exhaustive flag/register/CCF/MEMPTR exerciser (.tap)"
+upstream_repo = "https://github.com/raxoft/z80test"
+license = "MIT"
+license_url = "https://github.com/raxoft/z80test/blob/v1.2a/LICENSE"
+attribution = "Patrik Rak"
+
+[[suites.assets]]
+id = "z80test-1.2a-taps"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/raxoft/z80test/releases/download/v1.2a/z80test-1.2a.zip"
+dest = "z80test"
+strip_components = 1
+extract_prefixes = [
+  "z80doc.tap",
+  "z80full.tap",
+  "z80ccf.tap",
+  "z80memptr.tap",
+]
+expected_files = [
+  "z80doc.tap",
+  "z80full.tap",
+  "z80ccf.tap",
+  "z80memptr.tap",
+]
+sha256 = "7df0443d703e6b3114ea04b4cdef3e13b91421c62e37185c1036d06864cacbaf"
+
+# =============================================================================
+# Open Firmware: C-BIOS v0.38 (BSD-2-Clause)
+# Clean-room MSX1 / MSX2 / MSX2+ Main, Sub, Logo, Music, Disk, and Kanji ROMs.
+# =============================================================================
+
+[[suites]]
+id = "msx-cbios"
+system = "msx"
+tier = 2
+description = "C-BIOS v0.38 open-source clean-room MSX1/MSX2/MSX2+ BIOS firmware suite"
+upstream_repo = "https://github.com/cbios/cbios"
+license = "BSD-2-Clause"
+license_url = "https://github.com/cbios/cbios/blob/v0.38/doc/cbios.txt"
+attribution = "BouKiCHi & C-BIOS contributors"
+
+[[suites.assets]]
+id = "cbios-0.38-roms"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/cbios/cbios/releases/download/v0.38/cbios-0.38.zip"
+dest = "msx/cbios"
+strip_components = 2
+extract_prefixes = [
+  "cbios_main_msx1.rom",
+  "cbios_main_msx1_eu.rom",
+  "cbios_main_msx2.rom",
+  "cbios_main_msx2+.rom",
+  "cbios_logo_msx1.rom",
+  "cbios_logo_msx2.rom",
+  "cbios_logo_msx2+.rom",
+  "cbios_sub_msx2.rom",
+  "cbios_sub_msx2+.rom",
+  "cbios_music.rom",
+  "cbios_disk.rom",
+  "cbios_kanji.rom",
+]
+expected_files = [
+  "cbios_main_msx1.rom",
+  "cbios_main_msx1_eu.rom",
+  "cbios_main_msx2.rom",
+  "cbios_main_msx2+.rom",
+  "cbios_logo_msx1.rom",
+  "cbios_logo_msx2.rom",
+  "cbios_logo_msx2+.rom",
+  "cbios_sub_msx2.rom",
+  "cbios_sub_msx2+.rom",
+  "cbios_music.rom",
+  "cbios_disk.rom",
+  "cbios_kanji.rom",
+]
+sha256 = "1f86c67c73e152db02d66406cd6254a01cafa526a0a738f1593e4b4bc8b983fa"
+
+# =============================================================================
+# Tier 2: Open-Source MSX Hardware Diagnostic & VDP Command Suites
+# =============================================================================
+
+[[suites]]
+id = "msx-diagnostics-v2"
+system = "msx"
+tier = 2
+description = "NightFox MSX Diagnostics v2.0.3 (32 KiB cartridge ROM for MSX1/MSX2/MSX2+ hardware tests)"
+upstream_repo = "https://github.com/knightfox75/msx_diagnostics_v2"
+license = "MIT"
+license_url = "https://github.com/knightfox75/msx_diagnostics_v2/blob/v2.0.3/LICENSE"
+attribution = "Cesar Rincon (NightFox)"
+
+[[suites.assets]]
+id = "msxdiag-v2.0.3-rom"
+kind = "file"
+url = "https://github.com/knightfox75/msx_diagnostics_v2/releases/download/v2.0.3/msxdiag.rom"
+dest = "msx/msx-diagnostics-v2/msxdiag.rom"
+sha256 = "c3d5dde75b6a2bfb03e818018a3aa879570e00e1c69bc7b4fc5e9bc4dc352ad6"
+
+[[suites]]
+id = "msx-vdpcmd"
+system = "msx"
+tier = 2
+description = "bengalack/vdpcmd V9938/V9958 VDP command engine benchmark & timing suite (MSX-DOS .com)"
+upstream_repo = "https://github.com/bengalack/vdpcmd"
+license = "MIT"
+license_url = "https://github.com/bengalack/vdpcmd/blob/ddcc20325cc667e487e72a819832af5c3b0b93d3/LICENSE"
+attribution = "bengalack"
+
+[[suites.assets]]
+id = "vdpcmd-com"
+kind = "file"
+url = "https://raw.githubusercontent.com/bengalack/vdpcmd/ddcc20325cc667e487e72a819832af5c3b0b93d3/dska/vdpcmd.com"
+dest = "msx/vdpcmd/vdpcmd.com"
+sha256 = "f7a5abec8428b37e7aa6e82cf5744e3b06b29f78b33a07a782170a461970c9b0"
