@@ -80,6 +80,18 @@ pub struct RunArgs {
     #[arg(long)]
     pub profile: Option<String>,
 
+    /// Optional MSX Cartridge Slot A MegaROM mapper override (e.g. `plain`, `konami`, `konamiscc`, `ascii8`, `ascii16`, `linear`, `gamemaster2`).
+    #[arg(long)]
+    pub mapper: Option<String>,
+
+    /// Enable MSX-AUDIO (Yamaha Y8950 FM + ADPCM) expansion sound hardware (MSX only).
+    #[arg(long, default_value_t = false)]
+    pub msx_audio: bool,
+
+    /// Enable MoonSound (Yamaha YMF278B OPL4 FM + 512 KiB PCM SRAM) expansion sound hardware (MSX only).
+    #[arg(long, default_value_t = false)]
+    pub moonsound: bool,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -165,6 +177,18 @@ pub struct BenchArgs {
     /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
     #[arg(long)]
     pub profile: Option<String>,
+
+    /// Optional MSX Cartridge Slot A MegaROM mapper override (e.g. `plain`, `konami`, `konamiscc`, `ascii8`, `ascii16`, `linear`, `gamemaster2`).
+    #[arg(long)]
+    pub mapper: Option<String>,
+
+    /// Enable MSX-AUDIO (Yamaha Y8950 FM + ADPCM) expansion sound hardware (MSX only).
+    #[arg(long, default_value_t = false)]
+    pub msx_audio: bool,
+
+    /// Enable MoonSound (Yamaha YMF278B OPL4 FM + 512 KiB PCM SRAM) expansion sound hardware (MSX only).
+    #[arg(long, default_value_t = false)]
+    pub moonsound: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -272,6 +296,18 @@ pub struct DebugArgs {
     #[arg(long)]
     pub profile: Option<String>,
 
+    /// Optional MSX Cartridge Slot A MegaROM mapper override (e.g. `plain`, `konami`, `konamiscc`, `ascii8`, `ascii16`, `linear`, `gamemaster2`).
+    #[arg(long)]
+    pub mapper: Option<String>,
+
+    /// Enable MSX-AUDIO (Yamaha Y8950 FM + ADPCM) expansion sound hardware (MSX only).
+    #[arg(long, default_value_t = false)]
+    pub msx_audio: bool,
+
+    /// Enable MoonSound (Yamaha YMF278B OPL4 FM + 512 KiB PCM SRAM) expansion sound hardware (MSX only).
+    #[arg(long, default_value_t = false)]
+    pub moonsound: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -327,6 +363,18 @@ pub struct TuiArgs {
     /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
     #[arg(long)]
     pub profile: Option<String>,
+
+    /// Optional MSX Cartridge Slot A MegaROM mapper override (e.g. `plain`, `konami`, `konamiscc`, `ascii8`, `ascii16`, `linear`, `gamemaster2`).
+    #[arg(long)]
+    pub mapper: Option<String>,
+
+    /// Enable MSX-AUDIO (Yamaha Y8950 FM + ADPCM) expansion sound hardware (MSX only).
+    #[arg(long, default_value_t = false)]
+    pub msx_audio: bool,
+
+    /// Enable MoonSound (Yamaha YMF278B OPL4 FM + 512 KiB PCM SRAM) expansion sound hardware (MSX only).
+    #[arg(long, default_value_t = false)]
+    pub moonsound: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -449,6 +497,10 @@ mod tests {
             "disk_b.dsk",
             "--cassette",
             "tape.cas",
+            "--mapper",
+            "ascii8",
+            "--msx-audio",
+            "--moonsound",
             "--frames",
             "60",
         ])
@@ -458,6 +510,9 @@ mod tests {
         };
         assert_eq!(msx_run.profile.as_deref(), Some("korean-msx2plus"));
         assert_eq!(msx_run.region.as_deref(), Some("pal"));
+        assert_eq!(msx_run.mapper.as_deref(), Some("ascii8"));
+        assert!(msx_run.msx_audio);
+        assert!(msx_run.moonsound);
         assert!(msx_run.media.is_none());
         assert_eq!(msx_run.cart_b, Some(PathBuf::from("scc.rom")));
         assert_eq!(msx_run.floppy_a, Some(PathBuf::from("disk_a.dsk")));
@@ -477,6 +532,10 @@ mod tests {
             "cbios_main=cbios.rom",
             "--media",
             "msxdiag.rom",
+            "--mapper",
+            "konamiscc",
+            "--msx-audio",
+            "--moonsound",
             "--frames",
             "600",
             "--warmup",
@@ -485,7 +544,12 @@ mod tests {
             "bench.json",
         ])
         .unwrap();
-        assert!(matches!(cli.command, Command::Bench(_)));
+        let Command::Bench(msx_bench) = cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(msx_bench.mapper.as_deref(), Some("konamiscc"));
+        assert!(msx_bench.msx_audio);
+        assert!(msx_bench.moonsound);
 
         let cli = Cli::try_parse_from([
             "wasmulator",
@@ -528,11 +592,20 @@ mod tests {
             "ntsc",
             "--media",
             "game.rom",
+            "--mapper",
+            "linear",
+            "--msx-audio",
+            "--moonsound",
             "--gdb",
             "127.0.0.1:2345",
         ])
         .unwrap();
-        assert!(matches!(cli.command, Command::Debug(_)));
+        let Command::Debug(msx_dbg) = cli.command else {
+            panic!("expected Debug");
+        };
+        assert_eq!(msx_dbg.mapper.as_deref(), Some("linear"));
+        assert!(msx_dbg.msx_audio);
+        assert!(msx_dbg.moonsound);
 
         let cli = Cli::try_parse_from([
             "wasmulator",
@@ -545,11 +618,20 @@ mod tests {
             "ntsc",
             "--media",
             "game.rom",
+            "--mapper",
+            "gamemaster2",
+            "--msx-audio",
+            "--moonsound",
             "--graphics",
             "halfblock",
             "--mute",
         ])
         .unwrap();
-        assert!(matches!(cli.command, Command::Tui(_)));
+        let Command::Tui(msx_tui) = cli.command else {
+            panic!("expected Tui");
+        };
+        assert_eq!(msx_tui.mapper.as_deref(), Some("gamemaster2"));
+        assert!(msx_tui.msx_audio);
+        assert!(msx_tui.moonsound);
     }
 }

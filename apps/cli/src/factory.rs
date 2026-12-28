@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Synchronous file-backed `BlockStorage`, cheat spec parsing, and `MachineFactory`.
 
+use std::any::Any;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,12 +9,43 @@ use std::path::{Path, PathBuf};
 use wasmulator_core_api::{
     BlockStorage, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
+use wasmulator_msx::megarom::MapperKind;
 use wasmulator_msx::profile::media_slots as msx_media_slots;
 use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
 use wasmulator_runtime_common::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
 
 use crate::error::CliError;
+
+/// Canonical comma-separated list of valid MSX MegaROM mapper slugs for CLI/manifest errors.
+pub const MSX_MAPPER_SLUGS: &str = "plain, konami, konamiscc, konamisccplus, ascii8, ascii16, rtype, crossblaim, linear, superloderunner, gamemaster2, msxdos2";
+
+/// Parses an MSX `--mapper <slug>` override using [`MapperKind::from_slug`].
+pub fn parse_msx_mapper(raw: &str) -> Result<MapperKind, CliError> {
+    MapperKind::from_slug(raw).ok_or_else(|| {
+        CliError::InvalidArgument(format!(
+            "unknown MSX mapper '{raw}' (expected one of: {MSX_MAPPER_SLUGS})"
+        ))
+    })
+}
+
+/// CLI-local [`Machine`] supertrait enabling safe downcasting to concrete system engines
+/// (such as [`MsxMachine`] for `--mapper` override, profile inspection, and cassette transport)
+/// without modifying `wasmulator-core-api`.
+pub trait CliMachine: Machine + Any {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+impl<T: Machine + Any> CliMachine for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
 
 /// Threshold matching `docs/architecture/03-storage-and-savestate.md`:
 /// media `<= 64 MiB` loads directly into RAM; `> 64 MiB` streams via `FileBlockStorage` + 64 KiB LRU.
@@ -223,6 +255,12 @@ pub struct MachineLaunchConfig {
     pub bios_slots: Vec<(String, PathBuf)>,
     pub profile: Option<String>,
     pub region: Option<String>,
+    /// Optional MSX Cartridge Slot A MegaROM mapper override (`MapperKind::from_slug`).
+    pub mapper: Option<String>,
+    /// Enable MSX-AUDIO (Yamaha Y8950 FM + ADPCM) expansion sound hardware (MSX only).
+    pub msx_audio: bool,
+    /// Enable MoonSound (Yamaha YMF278B OPL4 FM + 512 KiB PCM SRAM) expansion sound hardware (MSX only).
+    pub moonsound: bool,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk` open via `FileBlockStorage::open_read_write`. Set to `false` in `test-suite`
     /// runs so shared test fixtures are never mutated on disk.
@@ -239,6 +277,9 @@ impl MachineLaunchConfig {
             bios_slots: Vec::new(),
             profile: None,
             region: None,
+            mapper: None,
+            msx_audio: false,
+            moonsound: false,
             writable_file_backing: true,
         }
     }
@@ -258,9 +299,9 @@ impl MachineLaunchConfig {
     }
 }
 
-/// Abstract factory for instantiating system engines (`Box<dyn Machine>`).
+/// Abstract factory for instantiating system engines (`Box<dyn CliMachine>`).
 pub trait MachineFactory {
-    fn create(&self, config: &MachineLaunchConfig) -> Result<Box<dyn Machine>, CliError>;
+    fn create(&self, config: &MachineLaunchConfig) -> Result<Box<dyn CliMachine>, CliError>;
 }
 
 /// Default production machine factory wiring implemented Phase 1+ engines.
@@ -268,7 +309,15 @@ pub trait MachineFactory {
 pub struct DefaultMachineFactory;
 
 impl MachineFactory for DefaultMachineFactory {
-    fn create(&self, config: &MachineLaunchConfig) -> Result<Box<dyn Machine>, CliError> {
+    fn create(&self, config: &MachineLaunchConfig) -> Result<Box<dyn CliMachine>, CliError> {
+        if config.system != SystemId::Msx {
+            if let Some(raw_mapper) = config.mapper.as_deref() {
+                return Err(CliError::InvalidArgument(format!(
+                    "--mapper '{raw_mapper}' is only supported for '--system msx'"
+                )));
+            }
+        }
+
         match config.system {
             SystemId::Nes => {
                 let region = match config.region.as_deref() {
@@ -297,7 +346,16 @@ impl MachineFactory for DefaultMachineFactory {
                     })?,
                     None => MsxRegion::Ntsc,
                 };
-                let msx_cfg = MsxConfig::for_profile(profile).with_region(region);
+                if let Some(raw_mapper) = config.mapper.as_deref() {
+                    let _ = parse_msx_mapper(raw_mapper)?;
+                }
+                let mut msx_cfg = MsxConfig::for_profile(profile).with_region(region);
+                if config.msx_audio {
+                    msx_cfg.enable_msx_audio = true;
+                }
+                if config.moonsound {
+                    msx_cfg.enable_moonsound = true;
+                }
                 Ok(Box::new(MsxMachine::with_config(msx_cfg)))
             }
             other => Err(CliError::UnsupportedSystem(format!(
@@ -307,11 +365,23 @@ impl MachineFactory for DefaultMachineFactory {
     }
 }
 
-/// Mounts firmware slots and primary/secondary media slots onto a newly created [`Machine`].
+/// Mounts firmware slots and primary/secondary media slots onto a newly created [`CliMachine`].
 pub fn mount_launch_assets(
-    machine: &mut dyn Machine,
+    machine: &mut dyn CliMachine,
     config: &MachineLaunchConfig,
 ) -> Result<(), CliError> {
+    let msx_mapper_override = match config.mapper.as_deref() {
+        Some(raw) => {
+            if config.system != SystemId::Msx {
+                return Err(CliError::InvalidArgument(format!(
+                    "--mapper '{raw}' is only supported for '--system msx'"
+                )));
+            }
+            Some(parse_msx_mapper(raw)?)
+        }
+        None => None,
+    };
+
     // 1. Mount all firmware / BIOS slots first so system slots and expansions are ready.
     for (raw_slot_id, path) in &config.bios_slots {
         let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
@@ -335,9 +405,25 @@ pub fn mount_launch_assets(
         media_bindings.push((*slot_id, path.as_path()));
     }
 
-    // 3. Mount each media slot with read-only or writable backing per SystemDescriptor.
+    // 3. Mount each media slot with read-only or writable backing per SystemDescriptor,
+    //    applying MSX `--mapper` override to Cartridge Slot A when specified.
     let desc = machine.descriptor();
     for &(slot_id, path) in &media_bindings {
+        if config.system == SystemId::Msx && slot_id == msx_media_slots::CART_A {
+            if let Some(mapper) = msx_mapper_override {
+                let bytes = fs::read(path)?;
+                let msx = machine
+                    .as_any_mut()
+                    .downcast_mut::<MsxMachine>()
+                    .ok_or_else(|| {
+                        CliError::InvalidArgument(String::from(
+                            "--mapper override requires an MsxMachine instance",
+                        ))
+                    })?;
+                msx.load_rom_bytes(msx_media_slots::CART_A, bytes, Some(mapper))?;
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -508,5 +594,83 @@ mod tests {
             resolve_primary_media_slot(SystemId::Nes, Path::new("disk.dsk")),
             0
         );
+    }
+
+    #[test]
+    fn msx_factory_mapper_override_and_expansion_audio_flags() {
+        let factory = DefaultMachineFactory;
+
+        // Valid mapper slugs parse cleanly; invalid slug lists valid slugs.
+        assert_eq!(parse_msx_mapper("plain").unwrap(), MapperKind::Plain);
+        assert_eq!(
+            parse_msx_mapper("konamiscc").unwrap(),
+            MapperKind::KonamiScc
+        );
+        assert_eq!(parse_msx_mapper("ASCII8").unwrap(), MapperKind::Ascii8);
+        assert_eq!(parse_msx_mapper("gm2").unwrap(), MapperKind::GameMaster2);
+        let err = parse_msx_mapper("not-a-mapper").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("plain"));
+        assert!(msg.contains("ascii8"));
+        assert!(msg.contains("gamemaster2"));
+
+        // `--msx-audio` and `--moonsound` wire directly into MsxConfig and MsxAudioMixer.
+        let mut cfg = MachineLaunchConfig::new(SystemId::Msx, None);
+        cfg.msx_audio = true;
+        cfg.moonsound = true;
+        let machine = factory.create(&cfg).unwrap();
+        let msx = machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+        assert!(msx.config().enable_msx_audio);
+        assert!(msx.config().enable_moonsound);
+        assert!(msx.bus().audio.y8950_enabled());
+        assert!(msx.bus().audio.opl4_enabled());
+
+        // Default flags leave both expansion audio chips disabled.
+        let default_cfg = MachineLaunchConfig::new(SystemId::Msx, None);
+        let default_machine = factory.create(&default_cfg).unwrap();
+        let default_msx = default_machine
+            .as_any()
+            .downcast_ref::<MsxMachine>()
+            .unwrap();
+        assert!(!default_msx.config().enable_msx_audio);
+        assert!(!default_msx.config().enable_moonsound);
+
+        // `--mapper` overrides MegaROM auto-detection via `MsxMachine::load_rom_bytes`.
+        let tmp = std::env::temp_dir().join(format!(
+            "wasmulator-mapper-override-{}.rom",
+            std::process::id()
+        ));
+        let mut rom = vec![0u8; 64 * 1024];
+        rom[0] = b'A';
+        rom[1] = b'B';
+        fs::write(&tmp, &rom).unwrap();
+
+        let mut ov_cfg = MachineLaunchConfig::new(SystemId::Msx, Some(tmp.clone()));
+        ov_cfg.mapper = Some(String::from("ascii8"));
+        let mut ov_machine = factory.create(&ov_cfg).unwrap();
+        mount_launch_assets(&mut *ov_machine, &ov_cfg).unwrap();
+        let ov_msx = ov_machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+        assert_eq!(
+            ov_msx.bus().slots.cartridge_a().unwrap().mapper(),
+            MapperKind::Ascii8
+        );
+
+        // Invalid mapper slug rejected cleanly.
+        let mut bad_mapper = MachineLaunchConfig::new(SystemId::Msx, Some(tmp.clone()));
+        bad_mapper.mapper = Some(String::from("bogus"));
+        assert!(matches!(
+            factory.create(&bad_mapper),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // `--mapper` on non-MSX rejected cleanly.
+        let mut nes_mapper = MachineLaunchConfig::new(SystemId::Nes, None);
+        nes_mapper.mapper = Some(String::from("ascii8"));
+        assert!(matches!(
+            factory.create(&nes_mapper),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        let _ = fs::remove_file(&tmp);
     }
 }

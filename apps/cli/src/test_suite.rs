@@ -49,6 +49,12 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub region: Option<String>,
     #[serde(default)]
+    pub mapper: Option<String>,
+    #[serde(default)]
+    pub msx_audio: bool,
+    #[serde(default)]
+    pub moonsound: bool,
+    #[serde(default)]
     pub smoke_rom: String,
     pub smoke_movie: String,
     #[serde(default)]
@@ -78,6 +84,12 @@ pub struct TestCaseSpec {
     pub rom: Option<String>,
     #[serde(default)]
     pub region: Option<String>,
+    #[serde(default)]
+    pub mapper: Option<String>,
+    #[serde(default)]
+    pub msx_audio: bool,
+    #[serde(default)]
+    pub moonsound: bool,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -892,6 +904,9 @@ pub fn execute_test_suite(
                     bios_slots,
                     profile: det.profile.clone(),
                     region: det.region.clone().or_else(|| Some(String::from("ntsc"))),
+                    mapper: det.mapper.clone(),
+                    msx_audio: det.msx_audio,
+                    moonsound: det.moonsound,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -984,6 +999,9 @@ pub fn execute_test_suite(
             bios_slots,
             profile: case.profile.clone(),
             region: case.region.clone(),
+            mapper: case.mapper.clone(),
+            msx_audio: case.msx_audio,
+            moonsound: case.moonsound,
             writable_file_backing: false,
         };
 
@@ -1108,12 +1126,13 @@ pub fn execute_test_suite(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::factory::CliMachine;
     use crate::mock::{BlarggSimConfig, MockMachine};
     use wasmulator_core_api::button_bits;
 
     struct MockFactory;
     impl MachineFactory for MockFactory {
-        fn create(&self, _config: &MachineLaunchConfig) -> Result<Box<dyn Machine>, CliError> {
+        fn create(&self, _config: &MachineLaunchConfig) -> Result<Box<dyn CliMachine>, CliError> {
             Ok(Box::new(MockMachine::new()))
         }
     }
@@ -1193,6 +1212,9 @@ mod tests {
              suite = \"media\"\n\
              category = \"io\"\n\
              profile = \"msx2plus\"\n\
+             mapper = \"ascii8\"\n\
+             msx_audio = true\n\
+             moonsound = true\n\
              floppy_a = \"disk_a.dsk\"\n\
              floppy_b = \"disk_b.dsk\"\n\
              cassette = \"tape.cas\"\n\
@@ -1206,7 +1228,13 @@ mod tests {
         let manifest = parse_suite_manifest(&manifest_path).unwrap();
         assert_eq!(manifest.cases.len(), 2);
         assert_eq!(manifest.cases[0].rom.as_deref(), Some(""));
+        assert!(manifest.cases[0].mapper.is_none());
+        assert!(!manifest.cases[0].msx_audio);
+        assert!(!manifest.cases[0].moonsound);
         assert!(manifest.cases[1].rom.is_none());
+        assert_eq!(manifest.cases[1].mapper.as_deref(), Some("ascii8"));
+        assert!(manifest.cases[1].msx_audio);
+        assert!(manifest.cases[1].moonsound);
         assert_eq!(manifest.cases[1].floppy_a.as_deref(), Some("disk_a.dsk"));
         assert_eq!(manifest.cases[1].floppy_b.as_deref(), Some("disk_b.dsk"));
         assert_eq!(manifest.cases[1].cassette.as_deref(), Some("tape.cas"));

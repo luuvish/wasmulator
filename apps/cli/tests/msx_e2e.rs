@@ -383,6 +383,9 @@ fn msx_e2e_run_compare_movie_cheats_trace_and_bench() {
         bios: vec![format!("main={}", bios_path.display())],
         profile: Some(String::from("msx2plus")),
         region: Some(String::from("ntsc")),
+        mapper: None,
+        msx_audio: false,
+        moonsound: false,
         frames,
         movie,
         record_movie: rec,
@@ -528,6 +531,9 @@ fn msx_e2e_run_compare_movie_cheats_trace_and_bench() {
             bios: vec![format!("main={}", bios_path.display())],
             profile: Some(String::from("msx2plus")),
             region: Some(String::from("ntsc")),
+            mapper: None,
+            msx_audio: false,
+            moonsound: false,
             frames: 30,
             warmup: 5,
             json_out: Some(bench_json.clone()),
@@ -585,6 +591,9 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
             bios: vec![format!("main={}", bios_path.display())],
             profile: Some(String::from("msx2plus")),
             region: Some(String::from("ntsc")),
+            mapper: None,
+            msx_audio: false,
+            moonsound: false,
             frames: Some(10),
             movie: None,
             record_movie: None,
@@ -620,6 +629,9 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
             bios: vec![format!("main={}", bios_path.display())],
             profile: Some(String::from("msx2plus")),
             region: Some(String::from("ntsc")),
+            mapper: None,
+            msx_audio: false,
+            moonsound: false,
             frames: Some(10),
             movie: None,
             record_movie: None,
@@ -648,6 +660,9 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
             bios: vec![format!("main={}", simple_bios.display())],
             profile: Some(String::from("msx2")),
             region: Some(String::from("pal")),
+            mapper: None,
+            msx_audio: false,
+            moonsound: false,
             frames: Some(3),
             movie: None,
             record_movie: None,
@@ -689,6 +704,9 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
             ],
             profile: Some(String::from("korean-msx2plus")),
             region: Some(String::from("ntsc")),
+            mapper: None,
+            msx_audio: false,
+            moonsound: false,
             frames: Some(2),
             movie: None,
             record_movie: None,
@@ -926,4 +944,299 @@ fn msx_e2e_real_cbios_test_suite_and_determinism() {
         "MSX suite failed: {:?}",
         report.outcomes
     );
+}
+
+#[test]
+fn msx_e2e_cli_mapper_override_and_expansion_audio_flags() {
+    use wasmulator_msx::megarom::MapperKind;
+    use wasmulator_msx::MsxMachine;
+
+    let tmp = temp_test_dir("mapper-audio-flags");
+
+    // Synthetic BIOS that probes Y8950 status ($C0 -> $C000) and OPL4 status ($C4 -> $C001),
+    // then halts cleanly.
+    let mut asm = Z80Asm::new();
+    asm.di();
+    asm.ld_a(0xC0); // Page 3 = Slot 3 (RAM)
+    asm.out_n_a(0xA8);
+    asm.in_a_n(0xC0);
+    asm.ld_mem_a(0xC000);
+    asm.in_a_n(0xC4);
+    asm.ld_mem_a(0xC001);
+    asm.halt();
+    let bios_path = tmp.join("probe_audio_bios.rom");
+    fs::write(&bios_path, asm.into_bios_32k()).unwrap();
+
+    // 64 KiB ROM with "AB" header at +0x0000 (auto-detect would choose Plain/Linear).
+    let mut rom = vec![0u8; 64 * 1024];
+    rom[0] = b'A';
+    rom[1] = b'B';
+    let rom_path = tmp.join("override_test.rom");
+    fs::write(&rom_path, &rom).unwrap();
+
+    let factory = DefaultMachineFactory;
+
+    // 1. Without --msx-audio / --moonsound, ports $C0 and $C4 read 0xFF (absent).
+    {
+        let mut launch = MachineLaunchConfig::new(SystemId::Msx, Some(rom_path.clone()));
+        launch.bios_slots = vec![(String::from("main"), bios_path.clone())];
+        launch.profile = Some(String::from("msx2plus"));
+        let mut m = factory.create(&launch).unwrap();
+        mount_launch_assets(&mut *m, &launch).unwrap();
+        let args = RunArgs {
+            system: String::from("msx"),
+            media: Some(rom_path.clone()),
+            cart_b: None,
+            floppy_a: None,
+            floppy_b: None,
+            cassette: None,
+            bios: vec![],
+            profile: Some(String::from("msx2plus")),
+            mapper: None,
+            msx_audio: false,
+            moonsound: false,
+            frames: Some(2),
+            movie: None,
+            record_movie: None,
+            dump_frame: None,
+            dump_audio: None,
+            dump_trace: None,
+            cheats: vec![],
+            region: None,
+        };
+        wasmulator_cli::run::run_machine(&mut *m, &args, &CheatEngine::new()).unwrap();
+        let mut out = [0u8; 2];
+        m.inspector().unwrap().read_memory(0, 0x0000, &mut out);
+        assert_eq!(out, [0xFF, 0xFF], "Y8950 & OPL4 must be absent by default");
+    }
+
+    // 2. With --mapper ascii8 --msx-audio --moonsound, mapper is forced to Ascii8 and both
+    //    Y8950 ($C0) and OPL4 ($C4) respond active (!= 0xFF) without needing a wavebank ROM.
+    {
+        let mut launch = MachineLaunchConfig::new(SystemId::Msx, Some(rom_path.clone()));
+        launch.bios_slots = vec![(String::from("main"), bios_path.clone())];
+        launch.profile = Some(String::from("msx2plus"));
+        launch.mapper = Some(String::from("ascii8"));
+        launch.msx_audio = true;
+        launch.moonsound = true;
+        let mut m = factory.create(&launch).unwrap();
+        mount_launch_assets(&mut *m, &launch).unwrap();
+        {
+            let msx = m.as_any().downcast_ref::<MsxMachine>().unwrap();
+            assert_eq!(
+                msx.bus().slots.cartridge_a().unwrap().mapper(),
+                MapperKind::Ascii8
+            );
+            assert!(msx.config().enable_msx_audio);
+            assert!(msx.config().enable_moonsound);
+        }
+        let args = RunArgs {
+            system: String::from("msx"),
+            media: Some(rom_path.clone()),
+            cart_b: None,
+            floppy_a: None,
+            floppy_b: None,
+            cassette: None,
+            bios: vec![],
+            profile: Some(String::from("msx2plus")),
+            mapper: Some(String::from("ascii8")),
+            msx_audio: true,
+            moonsound: true,
+            frames: Some(2),
+            movie: None,
+            record_movie: None,
+            dump_frame: None,
+            dump_audio: None,
+            dump_trace: None,
+            cheats: vec![],
+            region: None,
+        };
+        wasmulator_cli::run::run_machine(&mut *m, &args, &CheatEngine::new()).unwrap();
+        let mut out = [0u8; 2];
+        m.inspector().unwrap().read_memory(0, 0x0000, &mut out);
+        assert_ne!(out[0], 0xFF, "Y8950 port $C0 must respond with --msx-audio");
+        assert_ne!(
+            out[1], 0xFF,
+            "OPL4 port $C4 must respond with --moonsound (FM+SRAM without wavebank)"
+        );
+    }
+
+    // 3. Invalid --mapper fails cleanly with valid slug list.
+    let err = execute_run(
+        &RunArgs {
+            system: String::from("msx"),
+            media: Some(rom_path),
+            cart_b: None,
+            floppy_a: None,
+            floppy_b: None,
+            cassette: None,
+            bios: vec![format!("main={}", bios_path.display())],
+            profile: Some(String::from("msx2plus")),
+            mapper: Some(String::from("invalid_mapper")),
+            msx_audio: false,
+            moonsound: false,
+            frames: Some(1),
+            movie: None,
+            record_movie: None,
+            dump_frame: None,
+            dump_audio: None,
+            dump_trace: None,
+            cheats: vec![],
+            region: None,
+        },
+        &factory,
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("unknown MSX mapper"));
+    assert!(msg.contains("ascii8"));
+    assert!(msg.contains("konamiscc"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn msx_e2e_tui_korean_profile_space_floppy_hotswap_and_cassette_controls() {
+    use wasmulator_msx::MsxMachine;
+
+    let tmp = temp_test_dir("tui-msx-ux");
+    let bios_path = tmp.join("bios.rom");
+    let rom_path = tmp.join("scr5.rom");
+    let dsk_a1 = tmp.join("disk_a1.dsk");
+    let dsk_a2 = tmp.join("disk_a2.dsk");
+    let dsk_b1 = tmp.join("disk_b1.dsk");
+    let cas_path = tmp.join("multi.cas");
+
+    fs::write(&bios_path, build_cart_trampoline_bios()).unwrap();
+    fs::write(&rom_path, build_synthetic_msx_cart_rom(0x06, 0x80)).unwrap();
+    fs::write(&dsk_a1, make_720k_dsk(b"DISKA_1")).unwrap();
+    fs::write(&dsk_a2, make_720k_dsk(b"DISKA_2")).unwrap();
+    fs::write(&dsk_b1, make_720k_dsk(b"DISKB_1")).unwrap();
+
+    let mut cas = Vec::new();
+    cas.extend_from_slice(&CAS_HEADER);
+    cas.extend_from_slice(&[0xD0; 10]);
+    cas.extend_from_slice(b"DEMO1 ");
+    cas.extend_from_slice(&CAS_HEADER);
+    cas.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+    fs::write(&cas_path, &cas).unwrap();
+
+    let factory = DefaultMachineFactory;
+    let mut launch = MachineLaunchConfig::new(SystemId::Msx, Some(rom_path.clone()));
+    launch.bios_slots = vec![(String::from("main"), bios_path.clone())];
+    launch.extra_media_slots = vec![(2, dsk_a1.clone()), (4, cas_path.clone())];
+    launch.profile = Some(String::from("korean-msx2"));
+    let mut m = factory.create(&launch).unwrap();
+    mount_launch_assets(&mut *m, &launch).unwrap();
+
+    let mut app = TuiApp::new(
+        m,
+        String::from("scr5.rom"),
+        GraphicsProtocol::HalfBlock,
+        false,
+        CheatEngine::new(),
+    )
+    .unwrap();
+
+    // TUI-4: korean-msx2 initializes automatically to Korean2Bulsik.
+    assert_eq!(app.keyboard_layout, KeyboardLayout::Korean2Bulsik);
+
+    for _ in 0..4 {
+        app.step_frame().unwrap();
+    }
+    let counter_before_swap = {
+        let mut b = [0u8; 1];
+        app.machine
+            .inspector()
+            .unwrap()
+            .read_memory(0, 0x0000, &mut b);
+        b[0]
+    };
+    assert!(counter_before_swap > 0);
+
+    // TUI-1: Space passes through to MSX Space (no pause); `p` toggles pause.
+    app.handle_key(KeyEvent::from(KeyCode::Char(' '))).unwrap();
+    assert!(app.running);
+    app.step_frame().unwrap();
+    let (sp_r, sp_c) = MsxKey::Space.matrix_position(KeyboardLayout::Korean2Bulsik);
+    assert!(app.current_input.matrix_key_pressed(sp_r, sp_c));
+    app.handle_key(KeyEvent::from(KeyCode::Char('p'))).unwrap();
+    assert!(!app.running);
+    app.handle_key(KeyEvent::from(KeyCode::Char('p'))).unwrap();
+    assert!(app.running);
+
+    // TUI-2: Runtime Floppy A hot-swap (`F8`) and Floppy B hot-swap (`Shift+F8`) preserve RAM (no reset!).
+    let frames_before_swap = app.total_frames;
+    app.handle_key(KeyEvent::from(KeyCode::F(8))).unwrap();
+    for ch in dsk_a2.to_str().unwrap().chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
+    assert!(app.status_message.contains("Swapped Floppy A"));
+
+    app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::SHIFT))
+        .unwrap();
+    for ch in dsk_b1.to_str().unwrap().chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
+    assert!(app.status_message.contains("Swapped Floppy B"));
+
+    let counter_after_swap = {
+        let mut b = [0u8; 1];
+        app.machine
+            .inspector()
+            .unwrap()
+            .read_memory(0, 0x0000, &mut b);
+        b[0]
+    };
+    assert_eq!(app.total_frames, frames_before_swap);
+    assert!(
+        counter_after_swap >= counter_before_swap,
+        "Floppy hot-swap must NOT reset guest RAM or CPU"
+    );
+    {
+        let msx = app.machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+        assert!(msx.bus().fdc.is_disk_mounted(0));
+        assert!(msx.bus().fdc.is_disk_mounted(1));
+    }
+
+    // TUI-2: Cassette Fast-Forward (`Ctrl+F`) & Rewind (`Ctrl+R`)
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
+        .unwrap();
+    {
+        let msx = app.machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+        assert_eq!(msx.bus().cassette.current_block_index(), 1);
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        .unwrap();
+    {
+        let msx = app.machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+        assert_eq!(msx.bus().cassette.current_block_index(), 0);
+    }
+
+    // TUI-3 & TUI-5: Enter capture mode, toggle Hangul via F12, switch to JIS, and type '"' & ':'.
+    app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+    app.handle_key(KeyEvent::from(KeyCode::F(12))).unwrap();
+    app.step_frame().unwrap();
+    let (h_r, h_c) = MsxKey::CodeKanaHangul.matrix_position(KeyboardLayout::Korean2Bulsik);
+    assert!(app.current_input.matrix_key_pressed(h_r, h_c));
+
+    // Cycle Korean2Bulsik -> Intl -> JIS via F11 twice.
+    app.handle_key(KeyEvent::from(KeyCode::F(11))).unwrap();
+    app.handle_key(KeyEvent::from(KeyCode::F(11))).unwrap();
+    assert_eq!(app.keyboard_layout, KeyboardLayout::Jis);
+
+    for _ in 0..8 {
+        app.step_frame().unwrap();
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Char('"'), KeyModifiers::SHIFT))
+        .unwrap();
+    app.step_frame().unwrap();
+    let (d2_r, d2_c) = MsxKey::Digit2.matrix_position(KeyboardLayout::Jis);
+    let (sh_r, sh_c) = MsxKey::Shift.matrix_position(KeyboardLayout::Jis);
+    assert!(app.current_input.matrix_key_pressed(d2_r, d2_c));
+    assert!(app.current_input.matrix_key_pressed(sh_r, sh_c));
+
+    let _ = fs::remove_dir_all(&tmp);
 }

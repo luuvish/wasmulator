@@ -569,10 +569,12 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else {
         app.status_message.clone()
     };
-    let hints = if app.has_keyboard {
-        " [Space]Play [F6]KB-Cap [F11]KB-Layout [F7]Step [F5/F9]Save/Load [r/R]Rew [1-4]Panels [?]Help [q]Quit"
+    let hints = if app.has_keyboard && app.keyboard_capture {
+        " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [F12/Alt+H]Hangul/Code [Alt+C]Caps [Pause/Alt+X]Stop [End/Alt+S]Select [Ctrl+C]Quit"
+    } else if app.has_keyboard {
+        " [Space]MSX-Space [p/F2]Pause [F6]KB-Cap [F11]Layout [F8/S+F8]DiskA/B [Ctrl+R/F]Tape [F5/F9]State [?]Help [q]Quit"
     } else {
-        " [Space]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
+        " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
 
     let lines = vec![
@@ -586,8 +588,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
-    let w = area.width.min(72);
-    let h = area.height.min(20);
+    let w = area.width.min(78);
+    let h = area.height.min(24);
     let modal = Rect::new(
         area.x + area.width.saturating_sub(w) / 2,
         area.y + area.height.saturating_sub(h) / 2,
@@ -597,8 +599,14 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Clear, modal);
     let text = "\
   Gamepad P1: Arrows=D-Pad  Z=A  X=B  Enter=Start  S=Select\n\
-  MSX Input : F6/Ctrl+K=Toggle Keyboard Capture  F11=Layout (Intl/JIS/KR2B)\n\
-  Execution : Space/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
+  MSX Normal: Arrows/Enter/Space -> MSX Matrix  p/F2=Play/Pause\n\
+  MSX KB Cap: F6/Ctrl+K=Toggle Capture  F11=Layout (Intl/JIS/KR2B)\n\
+              F12/Alt+Space/Alt+H=Hangul/Kana/Code  Alt+C=Caps\n\
+              Pause/Alt+X=Stop  End/Alt+S=Select\n\
+  MSX Media : F8=Swap/Eject Floppy A  Shift+F8/Alt+8=Swap/Eject Floppy B\n\
+              Ctrl+R=Cassette Rewind  Ctrl+F=Cassette Fast-Forward\n\
+  Execution : Space/p/F2=Play/Pause (NES)  p/F2=Play/Pause (MSX)\n\
+              F7/n=Step Instr  F8/.=Step Frame (NES)  .=Step Frame (MSX)\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
   Rewind/Mov: r=Rewind 1f  R=Rewind 10f  F10=Toggle .wmov Recording\n\
@@ -679,5 +687,65 @@ mod tests {
             }
         }
         assert!(screen2.contains("wasmulator TUI Hotkeys"));
+    }
+
+    #[test]
+    fn tui_footer_adapts_dynamically_for_nes_vs_msx_and_capture_mode() {
+        use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile};
+
+        let render_screen = |app: &TuiApp| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+            terminal
+                .draw(|f| {
+                    let _ = draw_tui(f, app);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let mut s = String::new();
+            for y in 0..30 {
+                for x in 0..140 {
+                    s.push_str(buf.cell((x, y)).unwrap().symbol());
+                }
+                s.push('\n');
+            }
+            s
+        };
+
+        let nes_app = TuiApp::new(
+            Box::new(MockMachine::new()),
+            String::from("mock.nes"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        let nes_screen = render_screen(&nes_app);
+        assert!(nes_screen.contains("[Space/p]Play/Pause"));
+        assert!(!nes_screen.contains("[Space]MSX-Space"));
+
+        let mut msx_app = TuiApp::new(
+            Box::new(MsxMachine::with_config(MsxConfig::for_profile(
+                MsxProfile::KoreanMsx2,
+            ))),
+            String::from("kor.rom"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        let msx_normal = render_screen(&msx_app);
+        assert!(msx_normal.contains("KB:KR2B"));
+        assert!(msx_normal.contains("[Space]MSX-Space"));
+        assert!(msx_normal.contains("[p/F2]Pause"));
+        assert!(msx_normal.contains("[F8/S+F8]DiskA/B"));
+        assert!(msx_normal.contains("[Ctrl+R/F]Tape"));
+
+        msx_app.keyboard_capture = true;
+        let msx_cap = render_screen(&msx_app);
+        assert!(msx_cap.contains("KB:KR2B [CAP]"));
+        assert!(msx_cap.contains("[F12/Alt+H]Hangul/Code"));
+        assert!(msx_cap.contains("[Alt+C]Caps"));
+        assert!(msx_cap.contains("[Pause/Alt+X]Stop"));
+        assert!(msx_cap.contains("[End/Alt+S]Select"));
     }
 }

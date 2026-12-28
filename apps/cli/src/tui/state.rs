@@ -3,22 +3,25 @@
 //! SaveState slots, Dirty-Page Rewind, `.wmov` recording, RAM cheat search, and debugger ops.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use wasmulator_core_api::{
     button_bits, Breakpoint, BreakpointKind, DisasmLine, FrameContext, InputDeviceKind, InputFrame,
-    KeyboardLayout, Machine, MemoryRegionDesc, OwnedFramebuffer, RegisterEntry, ResetKind,
-    SystemId, VideoDebugSnapshot,
+    KeyboardLayout, MemoryRegionDesc, OwnedFramebuffer, RegisterEntry, ResetKind, SystemId,
+    VideoDebugSnapshot,
 };
 use wasmulator_msx::ppi::{MsxKey, MSX_KB_COLS, MSX_KB_ROWS};
+use wasmulator_msx::profile::media_slots as msx_media_slots;
+use wasmulator_msx::MsxMachine;
 use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
 };
 
 use crate::error::CliError;
+use crate::factory::{open_media_storage_for_slot, CliMachine};
 use crate::run::{allocate_framebuffer, save_movie_file};
 use crate::tui::audio::TuiAudioOutput;
 use crate::tui::graphics::GraphicsProtocol;
@@ -46,7 +49,7 @@ pub struct InspectorCache {
 
 /// Complete state of an interactive `wasmulator tui` session.
 pub struct TuiApp {
-    pub machine: Box<dyn Machine>,
+    pub machine: Box<dyn CliMachine>,
     pub framebuffer: OwnedFramebuffer,
     pub audio: TuiAudioOutput,
     pub protocol: GraphicsProtocol,
@@ -103,17 +106,19 @@ pub struct TuiApp {
     pub status_message: String,
 }
 
-/// Active mini-prompt at the bottom of the TUI for RAM search exact value or cheat entry.
+/// Active mini-prompt at the bottom of the TUI for RAM search, cheat entry, memory jump, or floppy swap.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     RamExactSearch,
     AddCheatCode,
     GotoMemoryAddr,
+    SwapFloppyA,
+    SwapFloppyB,
 }
 
 impl TuiApp {
     pub fn new(
-        mut machine: Box<dyn Machine>,
+        mut machine: Box<dyn CliMachine>,
         media_name: String,
         protocol: GraphicsProtocol,
         enable_audio: bool,
@@ -139,7 +144,11 @@ impl TuiApp {
             .input_ports
             .iter()
             .any(|p| matches!(p.kind, InputDeviceKind::KeyboardMatrix { .. }));
-        let keyboard_layout = KeyboardLayout::Intl;
+        let keyboard_layout = machine
+            .as_any()
+            .downcast_ref::<MsxMachine>()
+            .map(|msx| msx.config().profile.default_keyboard_layout())
+            .unwrap_or(KeyboardLayout::Intl);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -470,6 +479,117 @@ impl TuiApp {
         self.status_message = format!("Keyboard layout: {label}");
     }
 
+    /// Hot-swaps a writable floppy `.dsk` image into `slot_id` (MSX Floppy A = 2, Floppy B = 3),
+    /// or ejects the drive when `raw_path` is empty, WITHOUT resetting the machine.
+    pub fn swap_or_eject_floppy(&mut self, slot_id: u8, raw_path: &str) {
+        let drive_label = match slot_id {
+            msx_media_slots::FLOPPY_A => "A",
+            msx_media_slots::FLOPPY_B => "B",
+            _ => "?",
+        };
+        let cleaned = raw_path.trim().trim_matches('"').trim_matches('\'').trim();
+        if cleaned.is_empty() {
+            match self.machine.eject_media(slot_id) {
+                Ok(()) => {
+                    self.status_message = format!("Ejected Floppy {drive_label}");
+                }
+                Err(err) => {
+                    self.status_message = format!("Floppy {drive_label} eject error: {err}");
+                }
+            }
+            return;
+        }
+
+        let path = Path::new(cleaned);
+        match open_media_storage_for_slot(path, true, true) {
+            Ok(storage) => {
+                let writable = storage.is_writable();
+                let _ = self.machine.flush_persistent_storage();
+                match self.machine.mount_media(slot_id, storage) {
+                    Ok(()) => {
+                        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(cleaned);
+                        let mode = if writable { "RW" } else { "RO" };
+                        self.status_message =
+                            format!("Swapped Floppy {drive_label} ({mode}): {name}");
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Floppy {drive_label} mount error: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                self.status_message = format!("Floppy {drive_label} open error: {err}");
+            }
+        }
+    }
+
+    /// Rewinds the MSX cassette deck to the start of the `.cas` tape (block 0).
+    pub fn cassette_rewind(&mut self) {
+        let Some(msx) = self.machine.as_any_mut().downcast_mut::<MsxMachine>() else {
+            self.status_message = String::from("Cassette controls are only available on MSX");
+            return;
+        };
+        if !msx.bus().cassette.is_loaded() {
+            self.status_message = String::from("Cassette: no .cas image loaded");
+            return;
+        }
+        msx.cassette_rewind();
+        let count = msx.bus().cassette.block_count();
+        let total = msx.bus().cassette.total_bytes();
+        self.status_message = format!("Cassette rewound: block 0/{count} (0/{total} B)");
+    }
+
+    /// Fast-forwards the MSX cassette deck to the next `.cas` tape block.
+    pub fn cassette_fast_forward(&mut self) {
+        let Some(msx) = self.machine.as_any_mut().downcast_mut::<MsxMachine>() else {
+            self.status_message = String::from("Cassette controls are only available on MSX");
+            return;
+        };
+        if !msx.bus().cassette.is_loaded() {
+            self.status_message = String::from("Cassette: no .cas image loaded");
+            return;
+        }
+        msx.cassette_fast_forward();
+        let idx = msx.bus().cassette.current_block_index();
+        let count = msx.bus().cassette.block_count();
+        let pos = msx.bus().cassette.position_bytes();
+        let total = msx.bus().cassette.total_bytes();
+        self.status_message = format!("Cassette FF: block {idx}/{count} ({pos}/{total} B)");
+    }
+
+    /// Seeks the MSX cassette deck directly to `block_index`.
+    pub fn cassette_seek(&mut self, block_index: usize) -> bool {
+        let Some(msx) = self.machine.as_any_mut().downcast_mut::<MsxMachine>() else {
+            self.status_message = String::from("Cassette controls are only available on MSX");
+            return false;
+        };
+        if !msx.bus().cassette.is_loaded() {
+            self.status_message = String::from("Cassette: no .cas image loaded");
+            return false;
+        }
+        let ok = msx.cassette_seek(block_index);
+        let idx = msx.bus().cassette.current_block_index();
+        let count = msx.bus().cassette.block_count();
+        if ok {
+            self.status_message = format!("Cassette seek: block {idx}/{count}");
+        } else {
+            self.status_message =
+                format!("Cassette seek failed: block {block_index} out of range (0..{count})");
+        }
+        ok
+    }
+
+    fn toggle_pause(&mut self) {
+        self.running = !self.running;
+        self.status_message = if self.running {
+            String::from("Resumed")
+        } else if self.machine.descriptor().id == SystemId::Msx {
+            String::from("Paused (F7=step instr, .=step frame)")
+        } else {
+            String::from("Paused (F7=step instr, F8/.=step frame)")
+        };
+    }
+
     fn build_frame_input(&mut self) -> InputFrame {
         let mut mask = 0u32;
         for (bit, &rem) in self.button_hold_frames.iter().enumerate() {
@@ -504,14 +624,23 @@ impl TuiApp {
     }
 
     fn handle_msx_captured_key(&mut self, key: KeyEvent) {
+        let alt_special = is_alt_special_msx_chord(key.code, key.modifiers);
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             self.press_msx_key(MsxKey::Ctrl, false);
         }
-        if key.modifiers.contains(KeyModifiers::ALT) {
+        if key.modifiers.contains(KeyModifiers::ALT) && !alt_special {
             self.press_msx_key(MsxKey::Graph, false);
         }
-        if let Some((msx_key, needs_shift)) = map_crossterm_to_msx_key(key.code) {
-            let shift = needs_shift || key.modifiers.contains(KeyModifiers::SHIFT);
+        if let Some((msx_key, needs_shift)) =
+            map_crossterm_to_msx_key(key.code, key.modifiers, self.keyboard_layout)
+        {
+            // For printable `Char` keys (other than `Space`), `needs_shift` already encodes the
+            // exact guest Shift state required by `self.keyboard_layout` (e.g. `:` is unshifted on
+            // JIS even though US keyboards emit `Shift+;`).
+            let inherit_host_shift = !matches!(key.code, KeyCode::Char(_))
+                || (key.code == KeyCode::Char(' ') && !alt_special);
+            let shift =
+                needs_shift || (inherit_host_shift && key.modifiers.contains(KeyModifiers::SHIFT));
             self.press_msx_key(msx_key, shift);
         }
     }
@@ -545,7 +674,7 @@ impl TuiApp {
             return Ok(());
         }
 
-        // Modal text prompt handling (RAM search exact value / add cheat / jump address).
+        // Modal text prompt handling (RAM search / add cheat / jump address / floppy swap).
         if let Some(kind) = self.prompt_mode {
             match key.code {
                 KeyCode::Esc => {
@@ -562,7 +691,7 @@ impl TuiApp {
                     self.prompt_input.clear();
                     self.submit_prompt(kind, &entered);
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.prompt_input.push(c);
                 }
                 _ => {}
@@ -573,6 +702,32 @@ impl TuiApp {
         // Route all keys directly to the guest keyboard matrix when MSX capture mode is active.
         if self.has_keyboard && self.keyboard_capture {
             self.handle_msx_captured_key(key);
+            return Ok(());
+        }
+
+        let is_msx = self.machine.descriptor().id == SystemId::Msx;
+
+        // MSX normal-mode modifier hotkeys: Cassette transport (Ctrl+R / Ctrl+F) and Floppy B swap (Shift+F8 / Alt+8).
+        if is_msx && key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.cassette_rewind();
+                    return Ok(());
+                }
+                KeyCode::Char('f') | KeyCode::Char('F') => {
+                    self.cassette_fast_forward();
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if is_msx
+            && ((key.code == KeyCode::F(8) && key.modifiers.contains(KeyModifiers::SHIFT))
+                || (key.code == KeyCode::Char('8') && key.modifiers.contains(KeyModifiers::ALT)))
+        {
+            self.prompt_mode = Some(PromptKind::SwapFloppyB);
+            self.prompt_input.clear();
+            self.status_message = String::from("Swap Floppy B path (empty = eject): ");
             return Ok(());
         }
 
@@ -592,19 +747,32 @@ impl TuiApp {
             KeyCode::Char('2') => self.toggle_panel(1),
             KeyCode::Char('3') => self.toggle_panel(2),
             KeyCode::Char('4') => self.toggle_panel(3),
-            // Execution controls
-            KeyCode::Char(' ') | KeyCode::F(2) => {
-                self.running = !self.running;
-                self.status_message = if self.running {
-                    String::from("Resumed")
+            // Execution controls: Space passes through to MSX Space on MSX, pauses on NES; `p`/F2 pause everywhere.
+            KeyCode::Char(' ') => {
+                if is_msx {
+                    self.press_msx_key(MsxKey::Space, false);
                 } else {
-                    String::from("Paused (F7=step instr, F8=step frame)")
-                };
+                    self.toggle_pause();
+                }
+            }
+            KeyCode::Char('p') | KeyCode::F(2) => {
+                self.toggle_pause();
             }
             KeyCode::F(7) | KeyCode::Char('n') => {
                 self.step_instruction()?;
             }
-            KeyCode::F(8) | KeyCode::Char('.') => {
+            KeyCode::F(8) => {
+                if is_msx {
+                    self.prompt_mode = Some(PromptKind::SwapFloppyA);
+                    self.prompt_input.clear();
+                    self.status_message = String::from("Swap Floppy A path (empty = eject): ");
+                } else {
+                    self.running = false;
+                    self.step_frame()?;
+                    self.status_message = format!("Stepped 1 frame (#{})", self.total_frames);
+                }
+            }
+            KeyCode::Char('.') => {
                 self.running = false;
                 self.step_frame()?;
                 self.status_message = format!("Stepped 1 frame (#{})", self.total_frames);
@@ -809,20 +977,54 @@ impl TuiApp {
                     self.status_message = format!("Invalid hex address '{input}'");
                 }
             }
+            PromptKind::SwapFloppyA => {
+                self.swap_or_eject_floppy(msx_media_slots::FLOPPY_A, input);
+            }
+            PromptKind::SwapFloppyB => {
+                self.swap_or_eject_floppy(msx_media_slots::FLOPPY_B, input);
+            }
         }
     }
 }
 
-/// Maps a terminal [`KeyCode`] to an MSX matrix [`MsxKey`] and whether Shift must be held.
-pub fn map_crossterm_to_msx_key(code: KeyCode) -> Option<(MsxKey, bool)> {
+fn is_alt_special_msx_chord(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::ALT)
+        && matches!(
+            code,
+            KeyCode::Char(' ' | 'h' | 'H' | 'c' | 'C' | 'x' | 'X' | 's' | 'S')
+        )
+}
+
+/// Maps a terminal [`KeyCode`] + [`KeyModifiers`] under `layout` to an MSX matrix [`MsxKey`] and
+/// whether MSX Shift must be held.
+///
+/// Supports layout-aware punctuation for [`KeyboardLayout::Jis`] vs [`KeyboardLayout::Intl`] /
+/// [`KeyboardLayout::Korean2Bulsik`], plus terminal bindings for MSX special keys:
+/// - `CodeKanaHangul` (`CODE` / `かな` / `한/영`): `F12`, `Alt+Space`, `Alt+H`
+/// - `Caps`: `CapsLock`, `Alt+C`
+/// - `Stop`: `Pause`, `Alt+X`
+/// - `Select`: `End`, `Alt+S`
+pub fn map_crossterm_to_msx_key(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    layout: KeyboardLayout,
+) -> Option<(MsxKey, bool)> {
+    if modifiers.contains(KeyModifiers::ALT) {
+        match code {
+            KeyCode::Char(' ' | 'h' | 'H') => return Some((MsxKey::CodeKanaHangul, false)),
+            KeyCode::Char('c' | 'C') => return Some((MsxKey::Caps, false)),
+            KeyCode::Char('x' | 'X') => return Some((MsxKey::Stop, false)),
+            KeyCode::Char('s' | 'S') => return Some((MsxKey::Select, false)),
+            _ => {}
+        }
+    }
+
     match code {
         KeyCode::Char(c) => match c {
             '0' => Some((MsxKey::Digit0, false)),
-            ')' => Some((MsxKey::Digit0, true)),
             '1' => Some((MsxKey::Digit1, false)),
             '!' => Some((MsxKey::Digit1, true)),
             '2' => Some((MsxKey::Digit2, false)),
-            '@' => Some((MsxKey::Digit2, true)),
             '3' => Some((MsxKey::Digit3, false)),
             '#' => Some((MsxKey::Digit3, true)),
             '4' => Some((MsxKey::Digit4, false)),
@@ -830,29 +1032,13 @@ pub fn map_crossterm_to_msx_key(code: KeyCode) -> Option<(MsxKey, bool)> {
             '5' => Some((MsxKey::Digit5, false)),
             '%' => Some((MsxKey::Digit5, true)),
             '6' => Some((MsxKey::Digit6, false)),
-            '^' => Some((MsxKey::Digit6, true)),
             '7' => Some((MsxKey::Digit7, false)),
-            '&' => Some((MsxKey::Digit7, true)),
             '8' => Some((MsxKey::Digit8, false)),
-            '*' => Some((MsxKey::Digit8, true)),
             '9' => Some((MsxKey::Digit9, false)),
-            '(' => Some((MsxKey::Digit9, true)),
             '-' => Some((MsxKey::Minus, false)),
-            '_' => Some((MsxKey::Minus, true)),
-            '=' => Some((MsxKey::Equal, false)),
-            '+' => Some((MsxKey::Equal, true)),
-            '\\' => Some((MsxKey::Backslash, false)),
+            '\\' | '\u{00A5}' | '\u{20A9}' => Some((MsxKey::Backslash, false)),
             '|' => Some((MsxKey::Backslash, true)),
-            '[' => Some((MsxKey::BracketLeft, false)),
-            '{' => Some((MsxKey::BracketLeft, true)),
-            ']' => Some((MsxKey::BracketRight, false)),
-            '}' => Some((MsxKey::BracketRight, true)),
             ';' => Some((MsxKey::Semicolon, false)),
-            ':' => Some((MsxKey::Semicolon, true)),
-            '\'' => Some((MsxKey::Quote, false)),
-            '"' => Some((MsxKey::Quote, true)),
-            '`' => Some((MsxKey::Backquote, false)),
-            '~' => Some((MsxKey::Backquote, true)),
             ',' => Some((MsxKey::Comma, false)),
             '<' => Some((MsxKey::Comma, true)),
             '.' => Some((MsxKey::Period, false)),
@@ -860,6 +1046,52 @@ pub fn map_crossterm_to_msx_key(code: KeyCode) -> Option<(MsxKey, bool)> {
             '/' => Some((MsxKey::Slash, false)),
             '?' => Some((MsxKey::Slash, true)),
             ' ' => Some((MsxKey::Space, false)),
+            // Layout-dependent punctuation (Japanese JIS vs International / Korean 2-bulsik).
+            '"' | '\'' | '&' | '(' | ')' | '*' | '+' | ':' | '=' | '^' | '_' | '@' | '[' | '{'
+            | ']' | '}' | '`' | '~' => match layout {
+                KeyboardLayout::Jis => match c {
+                    '"' => Some((MsxKey::Digit2, true)),
+                    '&' => Some((MsxKey::Digit6, true)),
+                    '\'' => Some((MsxKey::Digit7, true)),
+                    '(' => Some((MsxKey::Digit8, true)),
+                    ')' => Some((MsxKey::Digit9, true)),
+                    '=' => Some((MsxKey::Minus, true)),
+                    '^' => Some((MsxKey::Equal, false)),
+                    '~' => Some((MsxKey::Equal, true)),
+                    '@' => Some((MsxKey::BracketLeft, false)),
+                    '`' => Some((MsxKey::BracketLeft, true)),
+                    '[' => Some((MsxKey::BracketRight, false)),
+                    '{' => Some((MsxKey::BracketRight, true)),
+                    '+' => Some((MsxKey::Semicolon, true)),
+                    ':' => Some((MsxKey::Quote, false)),
+                    '*' => Some((MsxKey::Quote, true)),
+                    ']' => Some((MsxKey::Backquote, false)),
+                    '}' => Some((MsxKey::Backquote, true)),
+                    '_' => Some((MsxKey::DeadOrRo, true)),
+                    _ => None,
+                },
+                KeyboardLayout::Intl | KeyboardLayout::Korean2Bulsik => match c {
+                    ')' => Some((MsxKey::Digit0, true)),
+                    '@' => Some((MsxKey::Digit2, true)),
+                    '^' => Some((MsxKey::Digit6, true)),
+                    '&' => Some((MsxKey::Digit7, true)),
+                    '*' => Some((MsxKey::Digit8, true)),
+                    '(' => Some((MsxKey::Digit9, true)),
+                    '_' => Some((MsxKey::Minus, true)),
+                    '=' => Some((MsxKey::Equal, false)),
+                    '+' => Some((MsxKey::Equal, true)),
+                    '[' => Some((MsxKey::BracketLeft, false)),
+                    '{' => Some((MsxKey::BracketLeft, true)),
+                    ']' => Some((MsxKey::BracketRight, false)),
+                    '}' => Some((MsxKey::BracketRight, true)),
+                    ':' => Some((MsxKey::Semicolon, true)),
+                    '\'' => Some((MsxKey::Quote, false)),
+                    '"' => Some((MsxKey::Quote, true)),
+                    '`' => Some((MsxKey::Backquote, false)),
+                    '~' => Some((MsxKey::Backquote, true)),
+                    _ => None,
+                },
+            },
             'a'..='z' | 'A'..='Z' => {
                 let shift = c.is_ascii_uppercase();
                 let key = match c.to_ascii_lowercase() {
@@ -910,6 +1142,10 @@ pub fn map_crossterm_to_msx_key(code: KeyCode) -> Option<(MsxKey, bool)> {
         KeyCode::F(3) => Some((MsxKey::F3, false)),
         KeyCode::F(4) => Some((MsxKey::F4, false)),
         KeyCode::F(5) => Some((MsxKey::F5, false)),
+        KeyCode::F(12) => Some((MsxKey::CodeKanaHangul, false)),
+        KeyCode::CapsLock => Some((MsxKey::Caps, false)),
+        KeyCode::Pause => Some((MsxKey::Stop, false)),
+        KeyCode::End => Some((MsxKey::Select, false)),
         _ => None,
     }
 }
@@ -995,6 +1231,338 @@ mod tests {
         }
         app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
         assert_eq!(app.cheats.table().entries().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn msx_tui_space_passthrough_pause_and_korean_default_layout() {
+        use wasmulator_msx::{MsxConfig, MsxProfile};
+
+        // TUI-4: Korean profiles initialize automatically to Korean2Bulsik; others to Intl.
+        for (profile, expected_layout) in [
+            (MsxProfile::Msx1, KeyboardLayout::Intl),
+            (MsxProfile::Msx2, KeyboardLayout::Intl),
+            (MsxProfile::Msx2Plus, KeyboardLayout::Intl),
+            (MsxProfile::KoreanMsx2, KeyboardLayout::Korean2Bulsik),
+            (MsxProfile::KoreanMsx2Plus, KeyboardLayout::Korean2Bulsik),
+        ] {
+            let msx = MsxMachine::with_config(MsxConfig::for_profile(profile));
+            let app = TuiApp::new(
+                Box::new(msx),
+                String::from("msx.rom"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            assert_eq!(app.keyboard_layout, expected_layout);
+            assert_eq!(app.current_input.layout(), expected_layout);
+        }
+
+        // TUI-1: On MSX in normal mode, Space passes through to MsxKey::Space and does NOT pause;
+        // `p` and `F2` toggle pause.
+        let mut app = TuiApp::new(
+            Box::new(MsxMachine::with_config(MsxConfig::for_profile(
+                MsxProfile::Msx2Plus,
+            ))),
+            String::from("msx2p.rom"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        assert!(app.running);
+        app.handle_key(KeyEvent::from(KeyCode::Char(' '))).unwrap();
+        assert!(app.running, "Space must NOT pause emulation on MSX");
+        app.step_frame().unwrap();
+        let (sp_r, sp_c) = MsxKey::Space.matrix_position(KeyboardLayout::Intl);
+        assert!(
+            app.current_input.matrix_key_pressed(sp_r, sp_c),
+            "Space in MSX normal mode must press MsxKey::Space"
+        );
+
+        // `p` pauses and resumes MSX cleanly.
+        app.handle_key(KeyEvent::from(KeyCode::Char('p'))).unwrap();
+        assert!(!app.running);
+        assert!(app.status_message.contains("Paused"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('p'))).unwrap();
+        assert!(app.running);
+
+        // `F2` also toggles pause on MSX.
+        app.handle_key(KeyEvent::from(KeyCode::F(2))).unwrap();
+        assert!(!app.running);
+        app.handle_key(KeyEvent::from(KeyCode::F(2))).unwrap();
+        assert!(app.running);
+    }
+
+    #[test]
+    fn msx_tui_special_keys_and_jis_punctuation_mapping() {
+        use wasmulator_msx::{MsxConfig, MsxProfile};
+
+        // TUI-3: Direct and Alt-chord mappings for CodeKanaHangul, Caps, Stop, Select.
+        for layout in [
+            KeyboardLayout::Intl,
+            KeyboardLayout::Jis,
+            KeyboardLayout::Korean2Bulsik,
+        ] {
+            assert_eq!(
+                map_crossterm_to_msx_key(KeyCode::F(12), KeyModifiers::NONE, layout),
+                Some((MsxKey::CodeKanaHangul, false))
+            );
+            assert_eq!(
+                map_crossterm_to_msx_key(KeyCode::Char(' '), KeyModifiers::ALT, layout),
+                Some((MsxKey::CodeKanaHangul, false))
+            );
+            assert_eq!(
+                map_crossterm_to_msx_key(KeyCode::Char('h'), KeyModifiers::ALT, layout),
+                Some((MsxKey::CodeKanaHangul, false))
+            );
+            assert_eq!(
+                map_crossterm_to_msx_key(KeyCode::CapsLock, KeyModifiers::NONE, layout),
+                Some((MsxKey::Caps, false))
+            );
+            assert_eq!(
+                map_crossterm_to_msx_key(KeyCode::Char('c'), KeyModifiers::ALT, layout),
+                Some((MsxKey::Caps, false))
+            );
+            assert_eq!(
+                map_crossterm_to_msx_key(KeyCode::Pause, KeyModifiers::NONE, layout),
+                Some((MsxKey::Stop, false))
+            );
+            assert_eq!(
+                map_crossterm_to_msx_key(KeyCode::Char('x'), KeyModifiers::ALT, layout),
+                Some((MsxKey::Stop, false))
+            );
+            assert_eq!(
+                map_crossterm_to_msx_key(KeyCode::End, KeyModifiers::NONE, layout),
+                Some((MsxKey::Select, false))
+            );
+            assert_eq!(
+                map_crossterm_to_msx_key(KeyCode::Char('s'), KeyModifiers::ALT, layout),
+                Some((MsxKey::Select, false))
+            );
+        }
+
+        // TUI-5: JIS punctuation table matches Japanese MSX BIOS matrix positions.
+        let jis_cases = [
+            ('"', MsxKey::Digit2, true),
+            ('&', MsxKey::Digit6, true),
+            ('\'', MsxKey::Digit7, true),
+            ('(', MsxKey::Digit8, true),
+            (')', MsxKey::Digit9, true),
+            ('-', MsxKey::Minus, false),
+            ('=', MsxKey::Minus, true),
+            ('^', MsxKey::Equal, false),
+            ('~', MsxKey::Equal, true),
+            ('\\', MsxKey::Backslash, false),
+            ('\u{00A5}', MsxKey::Backslash, false),
+            ('|', MsxKey::Backslash, true),
+            ('@', MsxKey::BracketLeft, false),
+            ('`', MsxKey::BracketLeft, true),
+            ('[', MsxKey::BracketRight, false),
+            ('{', MsxKey::BracketRight, true),
+            (';', MsxKey::Semicolon, false),
+            ('+', MsxKey::Semicolon, true),
+            (':', MsxKey::Quote, false),
+            ('*', MsxKey::Quote, true),
+            (']', MsxKey::Backquote, false),
+            ('}', MsxKey::Backquote, true),
+            ('_', MsxKey::DeadOrRo, true),
+        ];
+        for (ch, expected_key, expected_shift) in jis_cases {
+            assert_eq!(
+                map_crossterm_to_msx_key(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                    KeyboardLayout::Jis
+                ),
+                Some((expected_key, expected_shift)),
+                "JIS mapping mismatch for '{ch}'"
+            );
+        }
+
+        // Intl layout retains standard QWERTY punctuation positions.
+        assert_eq!(
+            map_crossterm_to_msx_key(KeyCode::Char('"'), KeyModifiers::NONE, KeyboardLayout::Intl),
+            Some((MsxKey::Quote, true))
+        );
+        assert_eq!(
+            map_crossterm_to_msx_key(KeyCode::Char(':'), KeyModifiers::NONE, KeyboardLayout::Intl),
+            Some((MsxKey::Semicolon, true))
+        );
+        assert_eq!(
+            map_crossterm_to_msx_key(KeyCode::Char('='), KeyModifiers::NONE, KeyboardLayout::Intl),
+            Some((MsxKey::Equal, false))
+        );
+
+        // Verify capture mode delivers Alt+'h' -> CodeKanaHangul WITHOUT asserting Graph,
+        // and delivers Shift+':' on JIS -> Quote WITHOUT asserting MSX Shift.
+        let mut app = TuiApp::new(
+            Box::new(MsxMachine::with_config(MsxConfig::for_profile(
+                MsxProfile::KoreanMsx2,
+            ))),
+            String::from("kor.rom"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        assert_eq!(app.keyboard_layout, KeyboardLayout::Korean2Bulsik);
+        app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        assert!(app.keyboard_capture);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT))
+            .unwrap();
+        app.step_frame().unwrap();
+        let (han_r, han_c) = MsxKey::CodeKanaHangul.matrix_position(KeyboardLayout::Korean2Bulsik);
+        let (gr_r, gr_c) = MsxKey::Graph.matrix_position(KeyboardLayout::Korean2Bulsik);
+        assert!(app.current_input.matrix_key_pressed(han_r, han_c));
+        assert!(
+            !app.current_input.matrix_key_pressed(gr_r, gr_c),
+            "Alt+H must NOT spuriously hold MSX GRAPH"
+        );
+
+        // Decay hold frames, switch to JIS, and type ':' with host SHIFT modifier (US QWERTY Shift+;).
+        for _ in 0..8 {
+            app.step_frame().unwrap();
+        }
+        app.keyboard_layout = KeyboardLayout::Jis;
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::SHIFT))
+            .unwrap();
+        app.step_frame().unwrap();
+        let (q_r, q_c) = MsxKey::Quote.matrix_position(KeyboardLayout::Jis);
+        let (sh_r, sh_c) = MsxKey::Shift.matrix_position(KeyboardLayout::Jis);
+        assert!(app.current_input.matrix_key_pressed(q_r, q_c));
+        assert!(
+            !app.current_input.matrix_key_pressed(sh_r, sh_c),
+            "JIS ':' must NOT hold MSX Shift even when host keyboard reports KeyModifiers::SHIFT"
+        );
+    }
+
+    #[test]
+    fn msx_tui_floppy_hotswap_eject_and_cassette_controls() {
+        use wasmulator_core_api::Machine;
+        use wasmulator_msx::cassette::CAS_HEADER;
+        use wasmulator_msx::{MsxConfig, MsxProfile};
+
+        let tmp =
+            std::env::temp_dir().join(format!("wasmulator-tui-msx-io-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dsk_a = tmp.join("disk_a.dsk");
+        let dsk_b = tmp.join("disk_b.dsk");
+        std::fs::write(&dsk_a, vec![0u8; 720 * 1024]).unwrap();
+        std::fs::write(&dsk_b, vec![0u8; 720 * 1024]).unwrap();
+
+        let mut cas = Vec::new();
+        cas.extend_from_slice(&CAS_HEADER);
+        cas.extend_from_slice(&[0xD0; 10]);
+        cas.extend_from_slice(b"BLOCK0");
+        cas.extend_from_slice(&CAS_HEADER);
+        cas.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x00]);
+        cas.extend_from_slice(&CAS_HEADER);
+        cas.extend_from_slice(&[0x55, 0x66, 0x77, 0x88, 0x00, 0x00, 0x00, 0x00]);
+
+        let mut msx = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::Msx2Plus));
+        msx.mount_media(
+            msx_media_slots::CASSETTE,
+            Box::new(wasmulator_core_api::MemoryBlockStorage::new_read_only(cas)),
+        )
+        .unwrap();
+
+        let mut app = TuiApp::new(
+            Box::new(msx),
+            String::from("msx.rom"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            app.step_frame().unwrap();
+        }
+        let frames_before = app.total_frames;
+
+        // F8 opens Floppy A prompt; Esc cancels cleanly.
+        app.handle_key(KeyEvent::from(KeyCode::F(8))).unwrap();
+        assert_eq!(app.prompt_mode, Some(PromptKind::SwapFloppyA));
+        app.handle_key(KeyEvent::from(KeyCode::Esc)).unwrap();
+        assert_eq!(app.prompt_mode, None);
+        assert_eq!(app.status_message, "Prompt cancelled");
+
+        // F8 -> type path + Enter hot-swaps Floppy A WITHOUT resetting.
+        app.handle_key(KeyEvent::from(KeyCode::F(8))).unwrap();
+        for ch in dsk_a.to_str().unwrap().chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch))).unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        assert_eq!(app.prompt_mode, None);
+        assert!(app.status_message.contains("Swapped Floppy A"));
+        assert_eq!(app.total_frames, frames_before);
+        {
+            let m = app.machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+            assert!(m.bus().fdc.is_disk_mounted(0));
+            assert!(!m.bus().fdc.is_disk_mounted(1));
+        }
+
+        // Shift+F8 -> type path + Enter hot-swaps Floppy B WITHOUT resetting.
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::SHIFT))
+            .unwrap();
+        assert_eq!(app.prompt_mode, Some(PromptKind::SwapFloppyB));
+        for ch in dsk_b.to_str().unwrap().chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch))).unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        assert!(app.status_message.contains("Swapped Floppy B"));
+        {
+            let m = app.machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+            assert!(m.bus().fdc.is_disk_mounted(1));
+        }
+
+        // Alt+8 + empty Enter ejects Floppy B; F8 + empty Enter ejects Floppy A.
+        app.handle_key(KeyEvent::new(KeyCode::Char('8'), KeyModifiers::ALT))
+            .unwrap();
+        assert_eq!(app.prompt_mode, Some(PromptKind::SwapFloppyB));
+        app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        assert!(app.status_message.contains("Ejected Floppy B"));
+
+        app.handle_key(KeyEvent::from(KeyCode::F(8))).unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        assert!(app.status_message.contains("Ejected Floppy A"));
+        {
+            let m = app.machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+            assert!(!m.bus().fdc.is_disk_mounted(0));
+            assert!(!m.bus().fdc.is_disk_mounted(1));
+        }
+        assert_eq!(app.total_frames, frames_before);
+
+        // Cassette Fast-Forward (Ctrl+F) & Rewind (Ctrl+R) operate on MsxMachine cassette deck.
+        {
+            let m = app.machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+            assert_eq!(m.bus().cassette.current_block_index(), 0);
+            assert_eq!(m.bus().cassette.block_count(), 3);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(app.status_message.contains("Cassette FF: block 1/3"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(app.status_message.contains("Cassette FF: block 2/3"));
+        {
+            let m = app.machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+            assert_eq!(m.bus().cassette.current_block_index(), 2);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(app.status_message.contains("Cassette rewound: block 0/3"));
+        {
+            let m = app.machine.as_any().downcast_ref::<MsxMachine>().unwrap();
+            assert_eq!(m.bus().cassette.current_block_index(), 0);
+        }
+
+        // Plain `r` (no Ctrl) still triggers Dirty-Page Rewind on MSX.
+        app.handle_key(KeyEvent::from(KeyCode::Char('r'))).unwrap();
+        assert_eq!(app.total_frames, frames_before - 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
