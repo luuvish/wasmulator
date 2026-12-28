@@ -39,7 +39,7 @@ const DC_BLOCK_ALPHA: f32 = 0.9980;
 const GAIN_PSG: f32 = 0.35;
 const GAIN_KEY_CLICK: f32 = 0.20;
 const GAIN_SCC: f32 = 0.35;
-const GAIN_OPLL: f32 = 0.38;
+const GAIN_OPLL: f32 = 0.70;
 const GAIN_Y8950: f32 = 0.38;
 const GAIN_OPL4: f32 = 0.42;
 

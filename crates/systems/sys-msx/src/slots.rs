@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use wasmulator_core_api::CoreError;
 use wasmulator_runtime_common::{FastmemPageTable, PAGE_SIZE};
 
-use crate::megarom::{Cartridge, CartridgeSaveState};
+use crate::megarom::{Cartridge, CartridgeSaveState, MapperKind};
 use crate::profile::{MsxConfig, MsxProfile};
 
 /// Size of one MSX memory page / mapper segment (16 KiB).
@@ -19,9 +19,11 @@ pub const MIN_RAM_BYTES: usize = 64 * 1024;
 /// Maximum MSX2/MSX2+ Memory Mapper RAM size (4 MiB = 256 × 16 KiB segments).
 pub const MAX_RAM_BYTES: usize = 4 * 1024 * 1024;
 
-/// Korean Hangul ROM device mounted in a dedicated subslot (Daewoo CPC-300/400 / Zemmix layout).
+/// Korean Hangul ROM device mounted in a dedicated subslot (Daewoo CPC-300/400 / Zemmix / Qnix layout).
 ///
-/// - `<= 16 KiB`: fixed at `$4000..=$7FFF`.
+/// - `<= 16 KiB`: inspects the `"AB"` ROM header — maps to Page 2 (`$8000..=$BFFF`) if its
+///   `INIT`/`STATEMENT`/`DEVICE`/`TEXT` vector targets `$8000..=$BFFF` (e.g. Qnix `Msxhan.rom`),
+///   otherwise Page 1 (`$4000..=$7FFF`).
 /// - `32 KiB`: flat at `$4000..=$BFFF`.
 /// - `> 32 KiB` (e.g. 128 KiB / 256 KiB Korean Hangul BIOS/Font ROM): 2 × 16 KiB switchable banks
 ///   at `$4000..=$7FFF` (switched by writes to `$6000..=$6FFF`) and `$8000..=$BFFF` (switched by
@@ -29,14 +31,36 @@ pub const MAX_RAM_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct HangulRomDevice {
     rom: Vec<u8>,
+    small_base: u16,
     bank0: u8,
     bank1: u8,
 }
 
+/// Computes the load base (`$4000` or `$8000`) for a `<= 16 KiB` Hangul ROM from its `"AB"` header.
+fn compute_hangul_small_base(rom: &[u8]) -> u16 {
+    if rom.len() <= MSX_PAGE_SIZE && rom.len() >= 6 && &rom[0..2] == b"AB" {
+        for off in [2usize, 4, 6, 8] {
+            if off + 2 <= rom.len() {
+                let vec = u16::from_le_bytes([rom[off], rom[off + 1]]);
+                if vec != 0 {
+                    return if (0x8000..=0xBFFF).contains(&vec) {
+                        0x8000
+                    } else {
+                        0x4000
+                    };
+                }
+            }
+        }
+    }
+    0x4000
+}
+
 impl HangulRomDevice {
     pub fn new(rom: Vec<u8>) -> Self {
+        let small_base = compute_hangul_small_base(&rom);
         Self {
             rom,
+            small_base,
             bank0: 0,
             bank1: 1,
         }
@@ -72,11 +96,12 @@ impl HangulRomDevice {
         if self.rom.is_empty() {
             return 0xFF;
         }
-        if self.rom.len() <= 16384 {
-            if (0x4000..=0x7FFF).contains(&addr) {
+        if self.rom.len() <= MSX_PAGE_SIZE {
+            let base = self.small_base;
+            if addr >= base && addr < base.saturating_add(MSX_PAGE_SIZE as u16) {
                 return self
                     .rom
-                    .get((addr - 0x4000) as usize)
+                    .get((addr - base) as usize)
                     .copied()
                     .unwrap_or(0xFF);
             }
@@ -214,6 +239,16 @@ pub struct SlotManager {
     kanji1_addr: u32,
     /// Current 17-bit byte address inside JIS Level 2 Kanji ROM (`$DA`/`$DB`).
     kanji2_addr: u32,
+    /// Number of 16 KiB pages occupied by the currently mounted Sub BIOS (`0`, `1`, or `2`).
+    sub_bios_pages: u8,
+    /// Active `(primary, subslot)` hosting the internal FM-PAC BIOS (`(3, 1)` for 16 KiB Sub BIOS,
+    /// automatically relocated to `(2, 1)` when a 32 KiB Sub BIOS such as Korean `Msx2ext.rom`
+    /// occupies Pages 0..=1 of Slot `3-1`).
+    fmpac_slot: Option<(u8, u8)>,
+    /// Active `(primary, subslot)` hosting the Korean Hangul ROM (`(3, 3)` by default, or
+    /// unexpanded `(2, 0)` on MSX1 when a `<= 16 KiB` Page-2 ROM such as Qnix `Msxhan.rom` is
+    /// mounted without Cart B so its unexpanded `CALSLT` hook stack depth matches IQ-1000 hardware).
+    hangul_slot: Option<(u8, u8)>,
 }
 
 impl SlotManager {
@@ -250,6 +285,9 @@ impl SlotManager {
             kanji_rom: Vec::new(),
             kanji1_addr: 0,
             kanji2_addr: 0,
+            sub_bios_pages: 0,
+            fmpac_slot: None,
+            hangul_slot: None,
         };
 
         // Mount RAM in standard MSX slot 3-0 (MemoryMapper on MSX2/2+, PlainRam on MSX1).
@@ -468,28 +506,83 @@ impl SlotManager {
         self.clear_rom_overlay(0, 0, 2, 1);
     }
 
-    /// Convenience helper: mounts FM-PAC / MSX-MUSIC BIOS (16 KiB at `$4000..=$7FFF`, page `1`)
-    /// in expanded Slot `3-1` alongside Sub BIOS at page `0` (NEVER expands Slot 0).
+    /// Extracts raw page `page_idx` bytes from a `RomPages` device inside `(primary, subslot)`.
+    fn extract_rom_page(&self, primary: usize, subslot: usize, page_idx: usize) -> Option<Vec<u8>> {
+        match &self.slots[primary][subslot] {
+            SlotDevice::RomPages(pages) => pages.get(page_idx).and_then(|p| p.clone()),
+            _ => None,
+        }
+    }
+
+    /// Convenience helper: mounts FM-PAC / MSX-MUSIC BIOS (16 KiB at `$4000..=$7FFF`, page `1`).
+    ///
+    /// Placed in Slot `3-1` Page 1 alongside a standard 16 KiB Sub BIOS (Page 0), or
+    /// automatically placed in expanded Slot `2-1` Page 1 whenever a 32 KiB Sub BIOS (such as
+    /// Korean `msx2extk/Msx2ext.rom`) occupies Pages `0..=1` of Slot `3-1`, ensuring Cart A
+    /// (`1-0`), Cart B (`2-0`), FM-PAC (`2-1`), Sub BIOS (`3-1`), Disk BIOS (`3-2`), and Hangul
+    /// ROM (`3-3`) all coexist with zero collisions.
     pub fn mount_fmpac_bios(&mut self, rom: Vec<u8>) {
-        self.set_expanded(3, true);
-        self.mount_rom_overlay(3, 1, 1, 1, rom);
+        self.clear_fmpac_bios();
+        if self.sub_bios_pages > 1 {
+            self.relocate_hangul_to_slot_3_3();
+            self.set_expanded(2, true);
+            self.mount_rom_overlay(2, 1, 1, 1, rom);
+            self.fmpac_slot = Some((2, 1));
+        } else {
+            self.set_expanded(3, true);
+            self.mount_rom_overlay(3, 1, 1, 1, rom);
+            self.fmpac_slot = Some((3, 1));
+        }
     }
 
-    /// Clears FM-PAC BIOS (page `1`) in expanded Slot `3-1` without disturbing Sub BIOS.
+    /// Clears FM-PAC BIOS from whichever slot (`3-1` or `2-1`) currently hosts it without
+    /// disturbing a 32 KiB Sub BIOS occupying Slot `3-1` Page `1`.
     pub fn clear_fmpac_bios(&mut self) {
-        self.clear_rom_overlay(3, 1, 1, 1);
+        if let Some((pri, sub)) = self.fmpac_slot.take() {
+            self.clear_rom_overlay(pri, sub, 1, 1);
+            if pri == 2
+                && matches!(self.slots[2][1], SlotDevice::Empty)
+                && matches!(self.slots[2][2], SlotDevice::Empty)
+                && matches!(self.slots[2][3], SlotDevice::Empty)
+            {
+                self.set_expanded(2, false);
+            }
+        }
     }
 
-    /// Convenience helper: mounts MSX2/2+ Sub BIOS (16 KiB at `$0000..=$3FFF`, page `0`) in
-    /// expanded Slot `3-1` without disturbing FM-PAC BIOS at page `1`.
+    /// Convenience helper: mounts MSX2/2+ Sub BIOS (16 KiB Page 0 or 32 KiB Pages `0..=1`) in
+    /// expanded Slot `3-1`. If a 32 KiB Sub BIOS is mounted while FM-PAC BIOS occupies Slot `3-1`
+    /// Page 1, FM-PAC is automatically relocated to Slot `2-1` Page 1 without clobbering either ROM.
     pub fn mount_sub_bios(&mut self, rom: Vec<u8>) {
         self.set_expanded(3, true);
-        self.mount_rom_overlay(3, 1, 0, 1, rom);
+        let pages = rom.len().div_ceil(MSX_PAGE_SIZE).min(2) as u8;
+        if pages > 1 && self.fmpac_slot == Some((3, 1)) {
+            if let Some(fmpac_bytes) = self.extract_rom_page(3, 1, 1) {
+                self.clear_rom_overlay(3, 1, 1, 1);
+                self.relocate_hangul_to_slot_3_3();
+                self.set_expanded(2, true);
+                self.mount_rom_overlay(2, 1, 1, 1, fmpac_bytes);
+                self.fmpac_slot = Some((2, 1));
+            }
+        }
+        let clear_span = if self.fmpac_slot == Some((3, 1)) {
+            1
+        } else {
+            self.sub_bios_pages.max(pages).max(2)
+        };
+        self.mount_rom_overlay(3, 1, 0, clear_span, rom);
+        self.sub_bios_pages = pages;
     }
 
-    /// Clears Sub BIOS (page `0`) in expanded Slot `3-1` without disturbing FM-PAC BIOS.
+    /// Clears Sub BIOS (Pages `0..=1`, or Page `0` only if FM-PAC shares Page `1` of Slot `3-1`).
     pub fn clear_sub_bios(&mut self) {
-        self.clear_rom_overlay(3, 1, 0, 1);
+        let clear_span = if self.fmpac_slot == Some((3, 1)) {
+            1
+        } else {
+            2
+        };
+        self.clear_rom_overlay(3, 1, 0, clear_span);
+        self.sub_bios_pages = 0;
     }
 
     /// Convenience helper: mounts Disk BIOS (16 KiB at `$4000..=$7FFF`, page `1`) in Slot `3-2`.
@@ -505,16 +598,57 @@ impl SlotManager {
         }
     }
 
-    /// Convenience helper: mounts Korean Hangul ROM (Daewoo/Zemmix layout) in Slot `3-3`.
-    pub fn mount_hangul_rom(&mut self, rom: Vec<u8>) {
-        self.set_expanded(3, true);
-        self.mount_device(3, 3, SlotDevice::HangulRom(HangulRomDevice::new(rom)));
+    /// Relocates a Hangul ROM temporarily parked in unexpanded Slot `2-0` into expanded Slot `3-3`
+    /// before Slot `2` is used by Cart B or expanded for FM-PAC.
+    fn relocate_hangul_to_slot_3_3(&mut self) {
+        if self.hangul_slot == Some((2, 0)) {
+            let prev = core::mem::replace(&mut self.slots[2][0], SlotDevice::Empty);
+            if matches!(prev, SlotDevice::HangulRom(_)) {
+                self.set_expanded(3, true);
+                self.mount_device(3, 3, prev);
+                self.hangul_slot = Some((3, 3));
+            } else {
+                self.slots[2][0] = prev;
+                self.hangul_slot = None;
+            }
+        }
     }
 
-    /// Clears Korean Hangul ROM from Slot `3-3`.
+    /// Convenience helper: mounts Korean Hangul ROM (Daewoo/Zemmix layout).
+    ///
+    /// - On MSX2/MSX2+ (or whenever Slot `3` is expanded, Slot `2` is occupied, or the ROM is
+    ///   `> 16 KiB` / Page-1), mounts in expanded Slot `3-3`.
+    /// - On unexpanded MSX1 with an empty Slot `2`, a `<= 16 KiB` Page-2 Hangul ROM (such as
+    ///   Qnix `Msxhan.rom` on Daewoo IQ-1000) mounts in unexpanded Slot `2-0` so its unexpanded
+    ///   `CALSLT` stack-unwind hook matches real hardware; if Cart B is later mounted, it
+    ///   automatically relocates to Slot `3-3`.
+    pub fn mount_hangul_rom(&mut self, rom: Vec<u8>) {
+        self.clear_hangul_rom();
+        let dev = HangulRomDevice::new(rom);
+        if !self.expanded[3]
+            && !self.expanded[2]
+            && matches!(self.slots[2][0], SlotDevice::Empty)
+            && dev.len() <= MSX_PAGE_SIZE
+            && dev.small_base == 0x8000
+        {
+            self.mount_device(2, 0, SlotDevice::HangulRom(dev));
+            self.hangul_slot = Some((2, 0));
+        } else {
+            self.set_expanded(3, true);
+            self.mount_device(3, 3, SlotDevice::HangulRom(dev));
+            self.hangul_slot = Some((3, 3));
+        }
+    }
+
+    /// Clears Korean Hangul ROM from whichever slot currently hosts it.
     pub fn clear_hangul_rom(&mut self) {
-        if self.expanded[3] {
-            self.mount_device(3, 3, SlotDevice::Empty);
+        if let Some((pri, sub)) = self.hangul_slot.take() {
+            if matches!(
+                self.slots[pri as usize][sub as usize],
+                SlotDevice::HangulRom(_)
+            ) {
+                self.mount_device(pri, sub, SlotDevice::Empty);
+            }
         }
     }
 
@@ -539,6 +673,7 @@ impl SlotManager {
 
     /// Mounts a cartridge into Cartridge Slot B (Primary Slot `2`).
     pub fn mount_cartridge_b(&mut self, cart: Cartridge) {
+        self.relocate_hangul_to_slot_3_3();
         self.mount_device(2, 0, SlotDevice::Cartridge(Box::new(cart)));
     }
 
@@ -549,7 +684,9 @@ impl SlotManager {
 
     /// Ejects Cartridge Slot B.
     pub fn eject_cartridge_b(&mut self) {
-        self.mount_device(2, 0, SlotDevice::Empty);
+        if matches!(self.slots[2][0], SlotDevice::Cartridge(_)) {
+            self.mount_device(2, 0, SlotDevice::Empty);
+        }
     }
 
     /// Returns the cartridge in Slot A (if mounted).
@@ -596,6 +733,9 @@ impl SlotManager {
 
     /// Removes and returns the cartridge in Slot B (useful when rebuilding slots on profile change).
     pub fn take_cartridge_b(&mut self) -> Option<Cartridge> {
+        if !matches!(self.slots[2][0], SlotDevice::Cartridge(_)) {
+            return None;
+        }
         let prev = core::mem::replace(&mut self.slots[2][0], SlotDevice::Empty);
         self.rebuild_fastmem();
         match prev {
@@ -609,6 +749,27 @@ impl SlotManager {
     pub fn has_scc_cartridge(&self) -> bool {
         self.cartridge_a().is_some_and(|c| c.scc().is_some())
             || self.cartridge_b().is_some_and(|c| c.scc().is_some())
+    }
+
+    /// Returns `true` if a mounted Panasonic FM-PAC cartridge has enabled OPLL I/O (`$7C`/`$7D`)
+    /// via register `$7FF6` bit 0.
+    #[inline]
+    pub fn has_fmpac_cartridge_io_enabled(&self) -> bool {
+        self.cartridge_a()
+            .is_some_and(Cartridge::fmpac_opll_io_enabled)
+            || self
+                .cartridge_b()
+                .is_some_and(Cartridge::fmpac_opll_io_enabled)
+    }
+
+    /// Returns `true` if Page 1 (`$4000..=$7FFF`) currently routes to a mounted `FmPac` cartridge.
+    #[inline]
+    pub fn is_active_fmpac_cartridge_page1(&self) -> bool {
+        let (pri, sub) = self.active_slot_for_page(1);
+        matches!(
+            &self.slots[pri][sub],
+            SlotDevice::Cartridge(cart) if cart.mapper() == MapperKind::FmPac
+        )
     }
 
     /// Marks the 4 KiB RAM dirty page containing byte offset `ram_offset`.
@@ -1349,6 +1510,117 @@ mod tests {
             slots.write(0xFFFF, 0x00);
             slots.write(0xC123, 0x9A);
             assert_eq!(slots.read(0xC123), 0x9A);
+        }
+    }
+
+    #[test]
+    fn kor1_page2_hangul_rom_and_kor2_32k_sub_fmpac_coexistence() {
+        // KOR-1: <= 16 KiB Hangul ROM with "AB" header pointing to $8000..=$BFFF maps to Page 2.
+        let mut han_p2 = vec![0x11u8; 16384];
+        han_p2[0..6].copy_from_slice(&[b'A', b'B', 0x10, 0x80, 0xCC, 0x80]);
+        let dev_p2 = HangulRomDevice::new(han_p2.clone());
+        assert_eq!(dev_p2.read(0x4000), 0xFF);
+        assert_eq!(dev_p2.read(0x8000), b'A');
+        assert_eq!(dev_p2.read(0x8001), b'B');
+
+        // <= 16 KiB Hangul ROM pointing to $4000..=$7FFF still maps to Page 1.
+        let mut han_p1 = vec![0x22u8; 16384];
+        han_p1[0..4].copy_from_slice(&[b'A', b'B', 0x10, 0x40]);
+        let dev_p1 = HangulRomDevice::new(han_p1);
+        assert_eq!(dev_p1.read(0x4000), b'A');
+        assert_eq!(dev_p1.read(0x8000), 0xFF);
+
+        // On unexpanded MSX1, Page-2 16 KiB Hangul ROM mounts in unexpanded Slot 2-0 (keeping
+        // Slot 3 unexpanded for Qnix Msxhan.rom's unexpanded CALSLT hook) and auto-relocates to
+        // Slot 3-3 if Cart B is mounted.
+        let mut msx1 = SlotManager::for_profile(MsxProfile::Msx1, 64);
+        msx1.mount_hangul_rom(han_p2);
+        assert!(!msx1.is_expanded(3), "Slot 3 stays unexpanded on MSX1");
+        msx1.write_primary_slot(0b00_10_00_00); // Page 2 = Slot 2
+        assert_eq!(msx1.read(0x8000), b'A');
+        let cart_b_rom = vec![0xBBu8; 16384];
+        msx1.mount_cartridge_b(Cartridge::from_bytes_auto(cart_b_rom).unwrap());
+        assert!(msx1.is_expanded(3), "Hangul relocated to Slot 3-3");
+        msx1.write_primary_slot(0b11_11_11_00); // Page 2 = Slot 3, Page 3 = Slot 3
+        msx1.write(0xFFFF, 0b00_11_00_00); // Page 2 = 3-3 (Hangul), Page 3 = 3-0 (RAM)
+        assert_eq!(msx1.read(0x8000), b'A');
+
+        // KOR-2: 32 KiB Korean Sub-ROM (3-1 Pages 0..=1) + 16 KiB FM-PAC (auto-placed in 2-1 Page 1)
+        // + Cart A (1-0) + Cart B (2-0) + Disk (3-2) + 32 KiB Hangul (3-3) all coexist with zero
+        // collision in BOTH mount orders, and clear_sub_bios() clears both Page 0 & Page 1!
+        for fmpac_first in [false, true] {
+            let mut slots = SlotManager::for_profile(MsxProfile::KoreanMsx2, 128);
+            let mut sub32 = vec![0x30u8; 32768];
+            sub32[0] = b'0';
+            sub32[0x4000] = b'1';
+            let mut fmpac = vec![0x40u8; 16384];
+            fmpac[0] = b'F';
+            let mut disk = vec![0x50u8; 16384];
+            disk[0] = b'D';
+            let mut han32 = vec![0x60u8; 32768];
+            han32[0] = b'H';
+            han32[0x4000] = b'K';
+            let mut cart_a = vec![0xA0u8; 16384];
+            cart_a[0] = b'A';
+            let mut cart_b = vec![0xB0u8; 16384];
+            cart_b[0] = b'B';
+
+            if fmpac_first {
+                slots.mount_fmpac_bios(fmpac);
+                slots.mount_sub_bios(sub32);
+            } else {
+                slots.mount_sub_bios(sub32);
+                slots.mount_fmpac_bios(fmpac);
+            }
+            slots.mount_disk_bios(disk);
+            slots.mount_hangul_rom(han32);
+            slots.mount_cartridge_a(Cartridge::from_bytes_auto(cart_a).unwrap());
+            slots.mount_cartridge_b(Cartridge::from_bytes_auto(cart_b).unwrap());
+
+            // Verify 32 KiB Sub-ROM occupies Slot 3-1 Pages 0 AND 1 untouched!
+            slots.write_primary_slot(0xFF);
+            slots.write(0xFFFF, 0b00_00_01_01); // Page 0=3-1, Page 1=3-1
+            assert_eq!(
+                slots.read(0x0000),
+                b'0',
+                "Sub-ROM Page 0 (fmpac_first={fmpac_first})"
+            );
+            assert_eq!(
+                slots.read(0x4000),
+                b'1',
+                "Sub-ROM Page 1 (fmpac_first={fmpac_first})"
+            );
+
+            // Verify Disk (3-2) and 32 KiB Hangul (3-3)
+            slots.write(0xFFFF, 0b00_11_10_00); // Page 1=3-2, Page 2=3-3
+            assert_eq!(slots.read(0x4000), b'D');
+            assert_eq!(slots.read(0x8000), b'K');
+
+            // Verify Cart A (1-0)
+            slots.write_primary_slot(0b11_00_01_00); // Page 1 = Slot 1
+            assert_eq!(slots.read(0x4000), b'A');
+
+            // Verify Cart B (2-0) AND FM-PAC (2-1) in expanded Slot 2!
+            assert!(slots.is_expanded(2));
+            slots.write_primary_slot(0b10_00_10_00); // Page 1 = Slot 2, Page 3 = Slot 2
+            slots.write(0xFFFF, 0b00_00_00_00); // Page 1 = 2-0 (Cart B)
+            assert_eq!(slots.read(0x4000), b'B', "Cart B in Slot 2-0");
+            slots.write(0xFFFF, 0b00_00_01_00); // Page 1 = 2-1 (FM-PAC)
+            assert_eq!(slots.read(0x4000), b'F', "FM-PAC in Slot 2-1");
+
+            // Verify clear_sub_bios() clears BOTH Page 0 and Page 1 of Slot 3-1 without harming FM-PAC
+            slots.clear_sub_bios();
+            slots.write_primary_slot(0xFF);
+            slots.write(0xFFFF, 0b00_00_01_01);
+            assert_eq!(slots.read(0x0000), 0xFF, "Sub-ROM Page 0 cleared");
+            assert_eq!(slots.read(0x4000), 0xFF, "Sub-ROM Page 1 cleared");
+            slots.write_primary_slot(0b10_00_10_00);
+            slots.write(0xFFFF, 0b00_00_01_00);
+            assert_eq!(
+                slots.read(0x4000),
+                b'F',
+                "FM-PAC still intact after clear_sub_bios"
+            );
         }
     }
 }

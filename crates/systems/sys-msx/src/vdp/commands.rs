@@ -332,9 +332,10 @@ impl Vdp {
             return;
         };
 
-        let sx = u16::from(self.regs[32]) | (u16::from(self.regs[33] & 0x01) << 8);
+        let x_mask = geo.width - 1;
+        let sx = (u16::from(self.regs[32]) | (u16::from(self.regs[33] & 0x01) << 8)) & x_mask;
         let sy = u16::from(self.regs[34]) | (u16::from(self.regs[35] & 0x03) << 8);
-        let dx = u16::from(self.regs[36]) | (u16::from(self.regs[37] & 0x01) << 8);
+        let dx = (u16::from(self.regs[36]) | (u16::from(self.regs[37] & 0x01) << 8)) & x_mask;
         let dy = u16::from(self.regs[38]) | (u16::from(self.regs[39] & 0x03) << 8);
         let raw_nx = u16::from(self.regs[40]) | (u16::from(self.regs[41] & 0x01) << 8);
         let raw_ny = u16::from(self.regs[42]) | (u16::from(self.regs[43] & 0x03) << 8);
@@ -489,9 +490,9 @@ impl Vdp {
         self.cmd_write_pixel(geo, self.cmd.cur_dx, self.cmd.dy, value, self.cmd.log_op);
 
         self.cmd.rem_x = self.cmd.rem_x.saturating_sub(1);
-        if self.cmd.rem_x > 0 {
-            self.cmd.cur_dx =
-                (i32::from(self.cmd.cur_dx) + dix).rem_euclid(i32::from(geo.width)) as u16;
+        let next_dx = i32::from(self.cmd.cur_dx) + dix;
+        if self.cmd.rem_x > 0 && next_dx >= 0 && next_dx < i32::from(geo.width) {
+            self.cmd.cur_dx = next_dx as u16;
         } else {
             self.cmd.rem_y = self.cmd.rem_y.saturating_sub(1);
             self.cmd.dy = (i32::from(self.cmd.dy) + diy).rem_euclid(1024) as u16;
@@ -522,9 +523,9 @@ impl Vdp {
         self.cmd_write_byte(geo, self.cmd.cur_dx, self.cmd.dy, value);
 
         self.cmd.rem_x = self.cmd.rem_x.saturating_sub(1);
-        if self.cmd.rem_x > 0 {
-            self.cmd.cur_dx =
-                (i32::from(self.cmd.cur_dx) + dix).rem_euclid(i32::from(geo.width)) as u16;
+        let next_dx = i32::from(self.cmd.cur_dx) + dix;
+        if self.cmd.rem_x > 0 && next_dx >= 0 && next_dx < i32::from(geo.width) {
+            self.cmd.cur_dx = next_dx as u16;
         } else {
             self.cmd.rem_y = self.cmd.rem_y.saturating_sub(1);
             self.cmd.dy = (i32::from(self.cmd.dy) + diy).rem_euclid(1024) as u16;
@@ -553,9 +554,9 @@ impl Vdp {
         };
 
         self.cmd.rem_x = self.cmd.rem_x.saturating_sub(1);
-        if self.cmd.rem_x > 0 {
-            self.cmd.cur_sx =
-                (i32::from(self.cmd.cur_sx) + dix).rem_euclid(i32::from(geo.width)) as u16;
+        let next_sx = i32::from(self.cmd.cur_sx) + dix;
+        if self.cmd.rem_x > 0 && next_sx >= 0 && next_sx < i32::from(geo.width) {
+            self.cmd.cur_sx = next_sx as u16;
         } else {
             self.cmd.rem_y = self.cmd.rem_y.saturating_sub(1);
             self.cmd.sy = (i32::from(self.cmd.sy) + diy).rem_euclid(1024) as u16;
@@ -707,9 +708,9 @@ impl Vdp {
                     self.cmd.log_op,
                 );
                 self.cmd.rem_x = self.cmd.rem_x.saturating_sub(1);
-                if self.cmd.rem_x > 0 {
-                    self.cmd.cur_dx =
-                        (i32::from(self.cmd.cur_dx) + dix).rem_euclid(i32::from(geo.width)) as u16;
+                let next_dx = i32::from(self.cmd.cur_dx) + dix;
+                if self.cmd.rem_x > 0 && next_dx >= 0 && next_dx < i32::from(geo.width) {
+                    self.cmd.cur_dx = next_dx as u16;
                 } else {
                     self.cmd.rem_y = self.cmd.rem_y.saturating_sub(1);
                     self.cmd.dy = (i32::from(self.cmd.dy) + diy).rem_euclid(1024) as u16;
@@ -726,11 +727,16 @@ impl Vdp {
                 let src = self.cmd_read_pixel(geo, self.cmd.cur_sx, self.cmd.sy);
                 self.cmd_write_pixel(geo, self.cmd.cur_dx, self.cmd.dy, src, self.cmd.log_op);
                 self.cmd.rem_x = self.cmd.rem_x.saturating_sub(1);
-                if self.cmd.rem_x > 0 {
-                    self.cmd.cur_sx =
-                        (i32::from(self.cmd.cur_sx) + dix).rem_euclid(i32::from(geo.width)) as u16;
-                    self.cmd.cur_dx =
-                        (i32::from(self.cmd.cur_dx) + dix).rem_euclid(i32::from(geo.width)) as u16;
+                let next_sx = i32::from(self.cmd.cur_sx) + dix;
+                let next_dx = i32::from(self.cmd.cur_dx) + dix;
+                if self.cmd.rem_x > 0
+                    && next_sx >= 0
+                    && next_sx < i32::from(geo.width)
+                    && next_dx >= 0
+                    && next_dx < i32::from(geo.width)
+                {
+                    self.cmd.cur_sx = next_sx as u16;
+                    self.cmd.cur_dx = next_dx as u16;
                 } else {
                     self.cmd.rem_y = self.cmd.rem_y.saturating_sub(1);
                     self.cmd.sy = (i32::from(self.cmd.sy) + diy).rem_euclid(1024) as u16;
@@ -750,9 +756,9 @@ impl Vdp {
                 let step = i32::from(geo.pixels_per_byte) * dix;
                 self.cmd_write_byte(geo, self.cmd.cur_dx, self.cmd.dy, self.cmd.color);
                 self.cmd.rem_x = self.cmd.rem_x.saturating_sub(1);
-                if self.cmd.rem_x > 0 {
-                    self.cmd.cur_dx =
-                        (i32::from(self.cmd.cur_dx) + step).rem_euclid(i32::from(geo.width)) as u16;
+                let next_dx = i32::from(self.cmd.cur_dx) + step;
+                if self.cmd.rem_x > 0 && next_dx >= 0 && next_dx < i32::from(geo.width) {
+                    self.cmd.cur_dx = next_dx as u16;
                 } else {
                     self.cmd.rem_y = self.cmd.rem_y.saturating_sub(1);
                     self.cmd.dy = (i32::from(self.cmd.dy) + diy).rem_euclid(1024) as u16;
@@ -770,11 +776,16 @@ impl Vdp {
                 let byte = self.cmd_read_byte(geo, self.cmd.cur_sx, self.cmd.sy);
                 self.cmd_write_byte(geo, self.cmd.cur_dx, self.cmd.dy, byte);
                 self.cmd.rem_x = self.cmd.rem_x.saturating_sub(1);
-                if self.cmd.rem_x > 0 {
-                    self.cmd.cur_sx =
-                        (i32::from(self.cmd.cur_sx) + step).rem_euclid(i32::from(geo.width)) as u16;
-                    self.cmd.cur_dx =
-                        (i32::from(self.cmd.cur_dx) + step).rem_euclid(i32::from(geo.width)) as u16;
+                let next_sx = i32::from(self.cmd.cur_sx) + step;
+                let next_dx = i32::from(self.cmd.cur_dx) + step;
+                if self.cmd.rem_x > 0
+                    && next_sx >= 0
+                    && next_sx < i32::from(geo.width)
+                    && next_dx >= 0
+                    && next_dx < i32::from(geo.width)
+                {
+                    self.cmd.cur_sx = next_sx as u16;
+                    self.cmd.cur_dx = next_dx as u16;
                 } else {
                     self.cmd.rem_y = self.cmd.rem_y.saturating_sub(1);
                     self.cmd.sy = (i32::from(self.cmd.sy) + diy).rem_euclid(1024) as u16;

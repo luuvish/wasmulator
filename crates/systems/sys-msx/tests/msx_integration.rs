@@ -2751,3 +2751,195 @@ fn byo_main_bios_suppresses_cbios_logo_and_clear_firmware_unmounts_live_slots() 
     assert_eq!(m.bus().slots.peek(0x0000), 0xFF); // Slot 3-1 Sub cleared
     assert_eq!(m.bus().slots.peek(0x4000), 0xFF); // Slot 3-2 Disk cleared
 }
+
+#[test]
+fn fmpac_cartridge_mmio_expansion_audio_auto_y8950_and_cas_boot_glitch() {
+    use wasmulator_cpu_z80::BusZ80;
+    use wasmulator_msx::cassette::CAS_HEADER;
+
+    let mut fb = OwnedFramebuffer::new_single(512, 424);
+    let inp = InputFrame::neutral();
+
+    // 1. AUD-1 + AUD-3: 64 KiB FmPac cartridge in Cart B on MSX2 (no internal OPLL!) enables
+    // OPLL via $7FF6 = 0x01, programs OPLL via MMIO $7FF4/$7FF5 AND I/O $7C/$7D, and unlocks
+    // 8 KiB SRAM via $5FFE/$5FFF = 0x4D/0x69.
+    {
+        let mut fmpac_rom = vec![0x00u8; 64 * 1024];
+        fmpac_rom[0x0018..0x0020].copy_from_slice(b"PAC2OPLL");
+
+        let mut asm = Z80Asm::new();
+        asm.di();
+        // Map Page 1 ($4000..=$7FFF) to Slot 2 (Cart B), Page 3 to Slot 3 (RAM): $A8 = 0b11_00_10_00 = 0xC8
+        asm.ld_a(0xC8);
+        asm.out_n_a(0xA8);
+        // Enable OPLL via FM-PAC $7FF6 = 0x01
+        asm.ld_a(0x01);
+        asm.ld_mem_a(0x7FF6);
+        // Program OPLL Channel 0 via FM-PAC MMIO $7FF4/$7FF5 (Piano patch, max vol, F-num, Key-On)
+        asm.ld_a(0x30);
+        asm.ld_mem_a(0x7FF4);
+        asm.ld_a(0x30);
+        asm.ld_mem_a(0x7FF5);
+        asm.ld_a(0x10);
+        asm.ld_mem_a(0x7FF4);
+        asm.ld_a(0xAC);
+        asm.ld_mem_a(0x7FF5);
+        asm.ld_a(0x20);
+        asm.ld_mem_a(0x7FF4);
+        asm.ld_a(0x19);
+        asm.ld_mem_a(0x7FF5);
+        // Also program OPLL Channel 1 via I/O $7C/$7D (gated on FmPac $7FF6 bit 0!)
+        asm.opll_reg(0x31, 0x30);
+        asm.opll_reg(0x11, 0xD0);
+        asm.opll_reg(0x21, 0x19);
+        // Unlock FM-PAC 8 KiB SRAM ($5FFE=0x4D, $5FFF=0x69), write 0x5A at $4100, read back into $C000
+        asm.ld_a(0x4D);
+        asm.ld_mem_a(0x5FFE);
+        asm.ld_a(0x69);
+        asm.ld_mem_a(0x5FFF);
+        asm.ld_a(0x5A);
+        asm.ld_mem_a(0x4100);
+        asm.ld_a_mem(0x4100);
+        asm.ld_mem_a(0xC000);
+        asm.halt();
+
+        let mut m = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::Msx2));
+        assert!(!m.config().enable_fmpac, "MSX2 has no built-in OPLL");
+        m.mount_firmware(firmware_ids::MAIN, asm.into_bios_32k())
+            .unwrap();
+        m.load_rom_bytes(media_slots::CART_B, fmpac_rom, None)
+            .unwrap();
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        run_frames(&mut m, 2, &inp, &mut fb, &mut audio);
+
+        let peak = peak_amplitude(audio.samples());
+        assert!(
+            peak > 0.05 && peak < 0.95,
+            "FM-PAC cartridge OPLL output should be loud and unclipped (got peak={peak})"
+        );
+        let mut sram_val = [0u8; 1];
+        m.read_memory(1, 0xC000, &mut sram_val);
+        assert_eq!(sram_val[0], 0x5A, "FM-PAC 8 KiB SRAM read/write");
+
+        // Disabling $7FF6 bit 0 stops $7C/$7D from driving OPLL on MSX2, and hard reset / eject
+        // restores audio.opll_enabled() back to false (no OPLL state leak).
+        m.bus_mut().write_mem(0x7FF6, 0x00);
+        assert!(!m.bus().slots.has_fmpac_cartridge_io_enabled());
+        m.bus_mut().audio.set_opll_enabled(false);
+        m.bus_mut().write_io(0x007C, 0x30);
+        m.bus_mut().write_io(0x007D, 0x30);
+        assert!(
+            !m.bus().audio.opll_enabled(),
+            "$7C/$7D must stay gated off on MSX2 when FM-PAC $7FF6 bit 0 is 0"
+        );
+        m.bus_mut().write_mem(0x7FF6, 0x01);
+        assert!(m.bus().audio.opll_enabled());
+        m.eject_media(media_slots::CART_B).unwrap();
+        assert!(
+            !m.bus().audio.opll_enabled(),
+            "ejecting FM-PAC cart / hard reset must clear OPLL enable on MSX2"
+        );
+    }
+
+    // 1b. SaveState restore before HBlank on an active Line-IRQ scanline preserves exact
+    // cycles_to_next_scanline = cycles_until_next_event() (no 56-cycle FH delay).
+    {
+        let mut m = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::Msx2Plus));
+        m.bus_mut().vdp.write_register(0, 0x16); // IE1 = 1
+        m.bus_mut().vdp.write_register(1, 0x40);
+        m.bus_mut().vdp.write_register(9, 0x80);
+        m.bus_mut().vdp.write_register(19, 0); // matches scanline 0 (R#23 = 0)
+        m.bus_mut().vdp.write_register(23, 0);
+        let snap = m.bus().save_scheduler_section(0);
+        m.bus_mut().restore_scheduler_section(&snap);
+        // Advancing 172 cycles must flush VDP right at HBlank and assert FH on scanline 0!
+        m.bus_mut().advance_after_instruction(172);
+        assert!(
+            m.bus().vdp.irq_line(),
+            "restored scheduler must wake at VDP_HBLANK_START_CYCLE (172) for active Line IRQ"
+        );
+    }
+
+    // 2. AUD-2: Runtime set_expansion_audio(msx_audio, moonsound) enables Y8950 & OPL4 FM-only
+    // + 512 KiB SRAM without wavebank, and MSX-AUDIO BIOS cartridge auto-enables Y8950!
+    {
+        let mut m = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::Msx2Plus));
+        assert_eq!(
+            m.bus_mut().read_io(0x00C0),
+            0xFF,
+            "Y8950 disabled by default"
+        );
+        assert_eq!(
+            m.bus_mut().read_io(0x00C4),
+            0xFF,
+            "OPL4 disabled by default"
+        );
+
+        m.set_expansion_audio(true, true);
+        assert_ne!(
+            m.bus_mut().read_io(0x00C0),
+            0xFF,
+            "Y8950 responds after set_expansion_audio(true, true)"
+        );
+        assert_ne!(
+            m.bus_mut().read_io(0x00C4),
+            0xFF,
+            "OPL4 FM responds after set_expansion_audio(true, true) without wavebank"
+        );
+        assert!(!m.opl4_wavebank_loaded());
+
+        // Verify auto-enabling Y8950 when mounting a synthetic MSX-AUDIO BIOS cartridge
+        let mut m2 = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::Msx2Plus));
+        let mut msxaudio_rom = vec![0x00u8; 128 * 1024];
+        msxaudio_rom[0x0080..0x0085].copy_from_slice(b"AUDIO");
+        m2.load_rom_bytes(media_slots::CART_A, msxaudio_rom, None)
+            .unwrap();
+        assert!(m2.config().enable_msx_audio);
+        assert_ne!(
+            m2.bus_mut().read_io(0x00C0),
+            0xFF,
+            "MSX-AUDIO BIOS cartridge must auto-enable Y8950"
+        );
+    }
+
+    // 3. CAS-1: Boot-time PPI mode-set `OUT ($AB), $82` (brief motor-ON glitch) followed by
+    // `OUT ($AA), $10` (motor OFF) must NOT consume Block 0's CAS_HEADER!
+    {
+        let mut cas = Vec::new();
+        cas.extend_from_slice(&CAS_HEADER);
+        cas.extend_from_slice(&[0xD0; 10]);
+        cas.extend_from_slice(b"TEST  ");
+
+        let mut asm = Z80Asm::new();
+        asm.di();
+        asm.ld_a(0x82);
+        asm.out_n_a(0xAB); // clears Port C -> motor ON glitch!
+                           // Wait ~250 cycles (matching real MSX BIOS boot sequence before setting Port C = 0x10)
+        asm.ld_b(20);
+        let lp = asm.pos();
+        asm.djnz((lp as i32 - (asm.pos() as i32 + 2)) as i8);
+        asm.ld_a(0x10);
+        asm.out_n_a(0xAA); // motor OFF
+        asm.halt();
+
+        let mut m = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::Msx1));
+        m.mount_firmware(firmware_ids::MAIN, asm.into_bios_32k())
+            .unwrap();
+        m.mount_media(
+            media_slots::CASSETTE,
+            Box::new(MemoryBlockStorage::new_read_only(cas)),
+        )
+        .unwrap();
+        m.reset(ResetKind::Hard);
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        run_frames(&mut m, 1, &inp, &mut fb, &mut audio);
+
+        assert_eq!(
+            m.bus().cassette.position_bytes(),
+            0,
+            "boot-time PPI motor glitch must leave Block 0 CAS_HEADER intact"
+        );
+        assert!(m.bus_mut().cassette.bios_read_header());
+        assert_eq!(m.bus_mut().cassette.bios_read_byte(), Some(0xD0));
+    }
+}

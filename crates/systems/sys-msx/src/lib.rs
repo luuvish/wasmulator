@@ -121,4 +121,12 @@ impl WasmulatorMsx {
             .machine_mut()
             .set_cassette_fast_load(enabled);
     }
+
+    /// Enables or disables optional MSX expansion audio chips (`MSX-AUDIO` Y8950 and
+    /// `MoonSound` OPL4 FM + 512 KiB PCM SRAM).
+    pub fn set_expansion_audio(&mut self, msx_audio: bool, moonsound: bool) {
+        self.bridge_mut()
+            .machine_mut()
+            .set_expansion_audio(msx_audio, moonsound);
+    }
 }

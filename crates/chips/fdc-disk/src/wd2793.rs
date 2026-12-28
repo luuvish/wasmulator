@@ -1330,10 +1330,14 @@ impl Wd2793 {
             return;
         }
 
+        // When head settle (`E`) is clear, still model a realistic IBM System 34 MFM Gap 2
+        // (22 B) + Sync (12 B) + 3×A1 + DAM (1 B) + 2 B margin (~40 byte periods ≈ 4,560 Z80
+        // cycles) so real Disk BIOS loops (e.g. National $7FB8 / cbios_disk.rom) reach their
+        // first DRQ poll without triggering spurious LOST_DATA.
         let delay = if settle {
             ms_to_cycles(self.clock_hz, 15).max(1)
         } else {
-            self.byte_cycles()
+            self.byte_cycles().saturating_mul(40)
         };
         self.active_op = Wd2793Op::WaitingStart { kind, timer: delay };
     }

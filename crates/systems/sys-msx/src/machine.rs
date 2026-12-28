@@ -24,7 +24,7 @@ use crate::audio::{
 };
 use crate::bus::{FdcSectionState, MsxBus, MsxSchedulerState};
 use crate::cassette::CassetteSaveState;
-use crate::megarom::{Cartridge, MapperKind};
+use crate::megarom::{is_msx_audio_bios_rom, Cartridge, MapperKind};
 use crate::ppi::Ppi8255;
 use crate::profile::{
     firmware_ids, media_slots, MsxConfig, MsxFdcKind, MsxProfile, MsxRegion, MSX_DESCRIPTOR,
@@ -345,6 +345,7 @@ impl MsxMachine {
             self.bus.slots.mount_fmpac_bios(fmpac.clone());
             self.bus.audio.set_opll_enabled(true);
             self.config.enable_fmpac = true;
+            self.bus.config.enable_fmpac = true;
         }
         if let Some(kanji) = self.firmware.kanji_rom.as_ref() {
             self.bus.slots.mount_kanji_rom(kanji.clone());
@@ -356,6 +357,7 @@ impl MsxMachine {
             self.bus.audio.load_opl4_wavebank(wb);
             self.bus.audio.set_opl4_enabled(true);
             self.config.enable_moonsound = true;
+            self.bus.config.enable_moonsound = true;
         }
     }
 
@@ -432,6 +434,7 @@ impl MsxMachine {
                 let internal = self.config.profile.has_internal_opll();
                 self.bus.audio.set_opll_enabled(internal);
                 self.config.enable_fmpac = internal;
+                self.bus.config.enable_fmpac = internal;
                 Ok(())
             }
             firmware_ids::KANJI => {
@@ -462,6 +465,7 @@ impl MsxMachine {
         bytes: Vec<u8>,
         mapper_override: Option<MapperKind>,
     ) -> Result<(), CoreError> {
+        let auto_enable_y8950 = is_msx_audio_bios_rom(&bytes);
         let mut cart = match mapper_override {
             Some(m) => Cartridge::from_bytes_with_mapper(bytes, m)?,
             None => Cartridge::from_bytes_auto(bytes)?,
@@ -484,6 +488,11 @@ impl MsxMachine {
             self.bus.slots.mount_cartridge_a(cart);
         } else {
             self.bus.slots.mount_cartridge_b(cart);
+        }
+        if auto_enable_y8950 {
+            self.config.enable_msx_audio = true;
+            self.bus.config.enable_msx_audio = true;
+            self.bus.audio.set_y8950_enabled(true);
         }
         self.reset(ResetKind::Hard);
         Ok(())
@@ -538,6 +547,20 @@ impl MsxMachine {
     pub fn set_fdc_kind(&mut self, kind: MsxFdcKind) {
         self.bus.set_fdc_kind(kind);
         self.config.fdc_kind = kind;
+    }
+
+    /// Enables or disables optional MSX expansion audio hardware (`MSX-AUDIO` Y8950 and
+    /// `MoonSound` OPL4).
+    ///
+    /// MoonSound OPL4 operates in OPL3 FM-only + 512 KiB writable PCM SRAM mode whenever
+    /// `moonsound` is enabled, even without an external `opl4_wavebank` ROM loaded.
+    pub fn set_expansion_audio(&mut self, msx_audio: bool, moonsound: bool) {
+        self.config.enable_msx_audio = msx_audio;
+        self.config.enable_moonsound = moonsound;
+        self.bus.config.enable_msx_audio = msx_audio;
+        self.bus.config.enable_moonsound = moonsound;
+        self.bus.audio.set_y8950_enabled(msx_audio);
+        self.bus.audio.set_opl4_enabled(moonsound);
     }
 
     /// Returns `true` if an OPL4 PCM wavebank is loaded.
@@ -1089,6 +1112,7 @@ impl Machine for MsxMachine {
                 self.bus.slots.mount_fmpac_bios(data);
                 self.bus.audio.set_opll_enabled(true);
                 self.config.enable_fmpac = true;
+                self.bus.config.enable_fmpac = true;
                 Ok(())
             }
             firmware_ids::KANJI => {
@@ -1105,6 +1129,7 @@ impl Machine for MsxMachine {
                 self.bus.audio.load_opl4_wavebank(&data);
                 self.bus.audio.set_opl4_enabled(true);
                 self.config.enable_moonsound = true;
+                self.bus.config.enable_moonsound = true;
                 self.firmware.opl4_wavebank = Some(data);
                 Ok(())
             }
