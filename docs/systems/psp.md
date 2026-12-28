@@ -1,77 +1,86 @@
 # System Specification: PSP (`crates/systems/sys-psp`)
 
-- **Target Phase**: Phase 5 (High-Clock 3D, Clean-Room HLE OS Kernel, Optical Disc Streaming)
-- **WASM Artifact**: `wasmulator-psp.wasm`
+- **Target Phase**: Phase 5 (Strict Single Phase Gate — High-Clock 3D, Clean-Room HLE OS Kernel, Optical Disc Streaming)
+- **WASM Artifact**: `wasmulator-psp.wasm` (`wasm32-unknown-unknown + simd128`)
 - **Web Frame Budget**: **≤ 14.0 ms** (hard ceiling 16.0 ms; CLI native ≥ 3× realtime)
+- **Determinism Class**: 3D Dual Determinism (guest CPU/RAM/Audio/SaveState/`GpuCommandBuffer` bit-exact across CLI & WASM; 3D rendered pixels verified via PSNR / perceptual tolerance)
 - **Native Frame Rate**: `59.94 Hz` (`60000 / 1001`)
-- **Display**: Single widescreen display, `480 × 272`, aspect `16:9` (with optional 1× / 2× / 3× GPU 3D internal resolution scaling)
-- **BIOS / Firmware**: **Clean-Room HLE OS Kernel (`sce*`)** — zero proprietary firmware/PRX files required
+- **Display**: Single widescreen display `480 × 272` (`16:9`), official **`1×–4×` internal GU 3D resolution scaling**
+- **BIOS / Firmware / Keys**: **Clean-Room HLE OS Kernel (`sce*`)** — **zero proprietary firmware, PRX, fonts, or Kirk AES/ECDSA decryption keys in Git**
 
 ---
 
 ## 1. Two-Stage CPU Execution Strategy (`crates/chips/cpu-mips-allegrex`)
 
-The PSP main CPU (**Allegrex**: MIPS32 R2 subset + Allegrex custom instructions + FPU + **128-register VFPU vector processor** @ up to 333 MHz) is the single largest performance challenge in WebAssembly. `cpu-mips-allegrex` therefore isolates execution behind a `BlockExecutor` trait supporting two planned stages:
+The PSP Allegrex CPU (MIPS32 R2 subset + Allegrex custom ops + FPU + **128-register VFPU** @ up to 333 MHz) isolates execution behind a `BlockExecutor` trait supporting two planned stages:
 
-1. **Stage 1 — Decoded IR Superblock Interpreter + WASM SIMD (`simd128`)**:
-   - Decodes MIPS32/FPU/VFPU basic blocks once into compact pre-decoded IR ops (resolving branch delay slots and register indices ahead of time).
-   - Accelerates VFPU vector/matrix operations (`vmmul`, `vtfm4`, `vdot`, `vcrs`, etc.) using `core::arch::wasm32` 128-bit SIMD lanes.
-   - Fastmem 4 KiB page table over 32 MiB (or 64 MiB) Main RAM + 2 MiB VRAM + 16 KiB Scratchpad; invalidates decoded blocks on `sceKernelIcacheInvalidate*` or code-page writes.
-   - HLE traps for standard tight hot loops (e.g., idle threads, `sceKernelDelayThread`, DMA memory clears).
+1. **Stage 1 — Decoded IR Superblock Interpreter + `wasm32 simd128`**:
+   - Pre-decodes MIPS32/FPU/VFPU basic blocks once into compact IR micro-ops (resolving branch delay slots ahead of time).
+   - Accelerates VFPU vector/matrix instructions (`vmmul`, `vtfm4`, `vdot`, `vcrs`, etc.) via `core::arch::wasm32` `f32x4` SIMD intrinsics.
+   - 4 KiB Fastmem page table over 32/64 MiB Main RAM + 2 MiB EDRAM VRAM + 16 KiB Scratchpad, with Dirty-Page write-watch bits driving both icache invalidation and Rewind XOR deltas.
+   - HLE traps for thread-yield / idle / `sceKernelDelayThread` loops.
 2. **Stage 2 — Dynamic WASM-JIT (Performance Escalation Backend)**:
-   - Engaged when Stage 1 profiling exceeds the **14.0 ms** Web Worker frame budget on target 3D workloads.
-   - Pure-Rust WASM bytecode emitter compiles hot MIPS basic blocks (identified by execution counters) into small dynamic `.wasm` modules instantiated via `WebAssembly.Module` inside the Worker, sharing the emulator's linear `WebAssembly.Memory` directly.
-   - Requires zero changes to HLE kernel, memory map, or GU renderer thanks to the `BlockExecutor` abstraction.
+   - Engaged when Stage 1 profiling exceeds the **14.0 ms** desktop Web Worker budget on target 3D workloads.
+   - Pure-Rust WASM bytecode emitter compiles hot MIPS basic blocks into dynamic `.wasm` modules instantiated via `WebAssembly.Module` inside the Worker, sharing linear `WebAssembly.Memory` directly — zero changes to HLE, bus, or GU code.
 
 ---
 
-## 2. Clean-Room HLE OS Kernel (`sys-psp-hle`)
+## 2. Clean-Room HLE OS Kernel (`sys-psp-hle`) & Zero Crypto Keys
 
-Unlike 8/16-bit consoles, PSP software interacts with hardware almost exclusively through documented OS system calls identified by 32-bit NIDs. `sys-psp-hle` implements a clean-room HLE kernel strictly from public ABI/behavioral specifications and homebrew test validation:
+Implemented strictly from public ABI/NID specifications and black-box homebrew testing:
 
-- **Executable Loader**: Static ELF, relocatable PRX (unencrypted homebrew / decrypted user images), and `EBOOT.PBP` container parser; NID syscall import resolver.
-- **Core HLE Modules (v1 Priority)**:
-  - **Threading & Sync**: `ThreadManForUser` (cooperative/preemptive threads, priorities, semaphores, event flags, mutexes, lightweight mutexes, alarms, callbacks, delays).
-  - **Memory**: `SysMemUserForUser` (user/kernel memory partitions, block allocation).
-  - **I/O & Filesystem**: `IoFileMgrForUser`, `sceUmdUser` (async/sync file ops across `umd0:/`, `disc0:/`, `ms0:/`, `flash0:/` virtual font fallback).
-  - **Display & Graphics**: `sceDisplay` (VBlank wait, framebuffer flip, pixel formats 565/5551/4444/8888), `sceGe_user` (display list enqueue/sync/stall, EDRAM address).
+- **Executable Loader & Zero-Key Compliance**:
+  - Supports **unencrypted static ELF, relocatable PRX, `EBOOT.PBP`, and unencrypted/user-decrypted UMD ISO/CSO** images.
+  - **Zero proprietary Kirk keys committed**: encrypted commercial `EBOOT.BIN`/`PRX` images are detected cleanly and report a neutral informational notice without attempting proprietary decryption.
+- **Core v1 HLE Modules**:
+  - **Threading & Sync**: `ThreadManForUser` (preemptive/cooperative threads, priorities, semaphores, event flags, mutexes, lightweight mutexes, alarms, callbacks, delays).
+  - **Memory**: `SysMemUserForUser` (user/kernel partitions, heap block allocation).
+  - **I/O & Filesystem**: `IoFileMgrForUser`, `sceUmdUser` (`umd0:/`, `disc0:/`, `ms0:/`, `flash0:/` virtual open-font fallback).
+  - **Display & Graphics**: `sceDisplay` (VBlank wait, framebuffer flip, 565/5551/4444/8888 formats), `sceGe_user` (display list enqueue/sync/stall, EDRAM address).
   - **Input**: `sceCtrl` (digital buttons + 8-bit analog stick sampling buffer).
-  - **Audio**: `sceAudio` (channel reserve/output blocking), `sceSasCore` (32-voice VAG/PCM software synthesizer with ADSR & reverb).
-  - **System & Utility**: `sceRtc`, `scePower`, `sceUtility` (clean-room headless/minimal Web UI dialogs for SaveData load/save and message prompts), `sceFont` (backed by permissive open-source fallback fonts, or optional user BYO fonts).
+  - **Audio**: `sceAudio` (channel reserve/output), `sceSasCore` (32-voice VAG/ADPCM/PCM software synth with ADSR & reverb) → **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+  - **System, Utility & Fonts**: `sceRtc`, `scePower`, **`sceUtility`** (SaveData, MsgDialog, OSK bridged to clean Vanilla TS Web modals and deterministic CLI auto-confirm scripts), `sceFont` (permissive open-source fallback fonts + optional local BYO fonts).
+  - **Local Loopback Network Stub (v1)**: `sceNet*`, `sceWlan*`, and `sceNetAdhoc*` implement clean-room local loopback dummy stubs so titles executing network/ad-hoc initialization checks proceed cleanly without hanging. *(Real networked multiplayer is v2.)*
 
 ---
 
-## 3. GU 3D Graphics Engine → WebGPU / WebGL2
+## 3. GU 3D Engine → `SHADER_PSP_GU` (`1×–4×`) & Virtual EDRAM RTT
 
-- Parses PSP GE display lists (`sceGeListEnQueue`) into batched commands on the shared **`GpuCommandBuffer`**:
-  - Hardware transform & lighting (world/view/proj/bone-skinning matrices, up to 4 lights, morphing, bezier/spline patches tessellated on CPU or compute).
-  - 2D "Through" mode vertices, sprites, scissor/viewport, depth/alpha/stencil tests, logic ops, color keying, fog, CLUT/palette & swizzled VRAM texture decoding with 64-bit hash texture caching.
-  - Render-to-texture / framebuffer effects (`FBP`/`ZBP` tracking in 2 MiB EDRAM) mapped cleanly onto WebGPU/WebGL2 render targets.
+- Parses GE display lists into deterministic `GpuCommandBuffer` batches targeting dedicated **`SHADER_PSP_GU`** pipelines on WebGPU (primary) and WebGL2 (fallback):
+  - Hardware transform & lighting (world/view/proj/8-bone skinning, up to 4 lights, morphing, CPU/compute spline & bezier tessellation).
+  - 2D "Through" vertices, sprites, scissor/viewport, depth/alpha/stencil tests, logic ops, color keying, fog, CLUT/palette & swizzled VRAM texture decoding with 64-bit content-hash caching.
+  - Official **`1×–4×` internal 3D resolution scaling**.
+- **GPU→GPU Virtual EDRAM RTT & Async Readback**:
+  - Tracks `FBP`/`ZBP` render targets inside the 2 MiB EDRAM as **virtual GPU textures** at matching scale (zero CPU readback stalls for post-effects and render-to-texture).
+  - Rare direct CPU reads from EDRAM framebuffers are served by the shared **async 1-frame-delayed readback cache** (or lightweight fallback) without blocking `run_frame()`.
 
 ---
 
-## 4. Large Media, Virtual Memory Stick & Media Codecs
+## 4. UMD ISO/CSO Streaming, `ms0:/` OPFS & Async WebCodecs Media
 
 - **UMD Images (`.iso` / `.cso`)**:
-  - Accessed strictly via synchronous chunked `BlockStorage` (`FileReaderSync` instant drop-in or OPFS `SyncAccessHandle` + 64 KiB Rust LRU cache; `CsoBlockStorage` transparent zlib decompression).
-  - ISO9660 reader parses `PSP_GAME/PARAM.SFO` and `SYSDIR/BOOT.BIN`/`EBOOT.BIN` on demand with minimal RAM footprint.
+  - Accessed via synchronous chunked `BlockStorage`: default **`FileReaderSync`** instant 0-copy drop-in play (or user-pinned OPFS `SyncAccessHandle`) + **64 KiB Rust LRU Cache** + transparent `CsoBlockStorage` zlib decompression.
+  - On-demand ISO9660 reader parses `PSP_GAME/PARAM.SFO` and `SYSDIR/BOOT.BIN`/`EBOOT.BIN`.
 - **Virtual Memory Stick (`ms0:/`)**:
-  - Persisted in a dedicated OPFS directory tree (Web) or local sandbox directory (CLI), supporting save data (`ms0:/PSP/SAVEDATA/...`) and homebrew apps.
-- **Audio / Video Decoding (`sceMpeg`, `sceAtrac3plus`, `sceMp3`)**:
-  - **H.264 / AVC Video (`sceMpeg`)**: Offloaded to the browser's **WebCodecs (`VideoDecoder`)** API when available (zero GPL FFmpeg dependency!), with graceful silent/skip fallback in headless CLI.
-  - **Audio Streams**: Pure-Rust MIT/BSD-licensed decoders (and clean-room VAG/ADPCM in `sceSasCore`), strictly passing `deny.toml` license enforcement.
+  - Backed by OPFS directory tree (Web, 2s debounced auto-flush + `BroadcastChannel` multi-tab lock guard) or local sandbox directory (CLI).
+- **Async WebCodecs H.264 Prefetch (`sceMpeg`) & MIT/BSD Audio**:
+  - **Video (`sceMpeg`)**: Submitted H.264 access units feed a non-blocking Worker **`WebCodecs VideoDecoder` prefetch ring buffer** (1–2 frame lead time); synchronous `run_frame()` consumes ready frames (holding the previous frame on initial latency) and never awaits inside WASM. Headless CLI and browsers without H.264 WebCodecs use a clean silent/skip stub so gameplay proceeds uninterrupted.
+  - **Audio (`sceAtrac3plus`, `sceMp3`)**: MIT/BSD-licensed pure-Rust audio decoders only (passing `deny.toml`; zero GPL FFmpeg dependency).
 
 ---
 
-## 5. Input Descriptors
+## 5. Inputs, Adaptive Rewind, Cheats & TUI
 
-- `Gamepad` (`D-Pad`, neutral labeled face buttons `N/S/E/W` mapped to PSP top/bottom/left/right face buttons, `L`, `R`, `Start`, `Select`, `Home`, `Hold`) + 1× 2-axis `Analog` stick (with configurable deadzone & circularity clamping).
+- **Inputs**: `Gamepad` (`D-Pad`, neutral labeled face buttons `N/S/E/W`, `L`, `R`, `Start`, `Select`, `Home`, `Hold`) + 2-axis `Analog` stick (configurable deadzone & circularity clamping) + responsive neutral SVG virtual touch overlay.
+- **Adaptive Dirty-Page Rewind (v1)**: 4–10 frame keyframe stride using Allegrex Fastmem Dirty-Page bitset + XOR delta + `lz4` + headless micro-replay within 64 MiB default ring buffer cap.
+- **Cheats & Movie (v1)**: Raw RAM & CWCheat memory codes applied once per frame (zero hot-loop cost); full `.wmov` support including analog stick axes.
+- **TUI / `DebugInspector`**: Allegrex MIPS32/FPU/VFPU register & disassembly views, HLE thread/module/memory partition inspector, GE display list stats, breakpoints & GDB-stub.
 
 ---
 
-## 6. Verification & Exit Criteria
+## 6. Strict Phase 5 Verification & Exit Criteria
 
-1. **Tier 1 (CPU/VFPU)**: Clean-room MIPS32, Allegrex extensions, and VFPU vector/matrix unit test suites pass 100% (identical results on Stage 1 IR interpreter and Stage 2 WASM-JIT if enabled).
-2. **Tier 2 (Open Homebrew & Syscall Suites)**: Open-source PSP homebrew and `sce*` kernel/GU/audio test suites pass in headless CLI CI.
-3. **Tier 3 (Black-Box Oracle)**: `wasmulator compare` frame (PSNR/visual diff) and audio checks pass against external reference outputs on local test workloads; WebGPU and WebGL2 parity confirmed.
-4. **Performance**: UMD ISO/CSO boots cleanly via chunked streaming without tab OOM; Web Worker frame time **≤ 14.0 ms** on target 3D workloads.
+1. **Tier 1 (CPU/VFPU)**: 100% pass on MIPS32, Allegrex extensions, and VFPU unit test suites (bit-identical across Stage 1 IR and Stage 2 WASM-JIT if engaged).
+2. **Tier 2 (Manifest-Fetched Open Homebrew & Syscall Suites)**: Open PSP homebrew & `sce*` kernel/GU/audio/loopback-net test suites pass in CLI CI.
+3. **Tier 3 (Dual Determinism & Black-Box Oracle)**: `GpuCommandBuffer` + audio + SaveState bit-exact across CLI & WASM; WebGPU vs WebGL2 PSNR parity verified at `1×` and `2×/4×`; `wasmulator compare` passes local oracle checks.
+4. **Performance**: 1.5+ GiB UMD ISO/CSO boots instantaneously via `FileReaderSync` without OOM; Web Worker **≤ 14.0 ms** (engaging Stage 2 WASM-JIT if required), CLI **≥ 3× realtime**, SaveState ≤ 50 ms, Dirty-Page Rewind + `.wmov` + Cheats + TUI + compliance gates green.

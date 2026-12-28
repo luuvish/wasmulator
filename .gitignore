@@ -6,7 +6,7 @@
 node_modules/
 *.tsbuildinfo
 
-# Local development & benchmark artifacts
+# Local development, reference black-box workspace & benchmark artifacts
 /local/
 /tmp/
 /oracle-output/
@@ -17,7 +17,7 @@ node_modules/
 *.wav
 *.png
 
-# Strictly ignored: ROMs, firmware, BIOS, disc/floppy images, save files
+# Strictly ignored: ROMs, firmware, BIOS, disc/floppy images, save/movie captures
 *.nes
 *.unf
 *.fds
@@ -49,12 +49,14 @@ node_modules/
 *.dim
 *.bios
 *.fw
+*.pal
 *.sav
 *.srm
 *.eep
 *.fla
 *.state
 *.wstate
+*.wmov
 
 # Archives & executables
 *.zip
