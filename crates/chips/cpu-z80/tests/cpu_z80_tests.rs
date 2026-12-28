@@ -1562,20 +1562,20 @@ fn cpm_bdos_and_zx_tap_runner_self_tests() {
     //    IN A, ($FE); CP $BF; JR NZ, fail; IN A, ($FF); CP $FF; JR NZ, fail;
     //    LD A, 'O'; RST $10; LD A, 'K'; RST $10; RET; fail: LD A, '!'; RST $10; RET
     let code = [
-        0xDB, 0xFE, // IN A, ($FE)
-        0xFE, 0xBF, // CP $BF
-        0x20, 0x0F, // JR NZ, fail (+15)
-        0xDB, 0xFF, // IN A, ($FF)
-        0xFE, 0xFF, // CP $FF
-        0x20, 0x09, // JR NZ, fail (+9)
-        0x3E, b'O', // LD A, 'O'
-        0xD7, // RST $10
-        0x3E, b'K', // LD A, 'K'
-        0xD7, // RST $10
-        0xC9, // RET
-        0x3E, b'!', // fail: LD A, '!'
-        0xD7, // RST $10
-        0xC9, // RET
+        0xDB, 0xFE, // 0..2:   IN A, ($FE)
+        0xFE, 0xBF, // 2..4:   CP $BF
+        0x20, 0x0D, // 4..6:   JR NZ, fail (+13 -> offset 19)
+        0xDB, 0xFF, // 6..8:   IN A, ($FF)
+        0xFE, 0xFF, // 8..10:  CP $FF
+        0x20, 0x07, // 10..12: JR NZ, fail (+7 -> offset 19)
+        0x3E, b'O', // 12..14: LD A, 'O'
+        0xD7, // 14..15: RST $10
+        0x3E, b'K', // 15..17: LD A, 'K'
+        0xD7, // 17..18: RST $10
+        0xC9, // 18..19: RET
+        0x3E, b'!', // 19..21: fail: LD A, '!'
+        0xD7, // 21..22: RST $10
+        0xC9, // 22..23: RET
     ];
     let mut header = vec![0x00u8, 0x03];
     header.extend_from_slice(b"TEST      ");
