@@ -617,10 +617,13 @@ impl Vdp {
     }
 
     /// Port `$99` write: 2-byte control latch for VRAM address setup or direct register write.
+    ///
+    /// First byte latches into `control_first` without disturbing `vram_addr` so register writes
+    /// (such as C-BIOS `INIPLT` calling `SETWRT` followed by `WRTVDP R#16`) preserve the active
+    /// VRAM address pointer.
     pub fn write_control(&mut self, value: u8) {
         if !self.control_latch {
             self.control_first = value;
-            self.vram_addr = (self.vram_addr & !0xFF) | u32::from(value);
             self.control_latch = true;
         } else {
             self.control_latch = false;
@@ -1622,5 +1625,21 @@ mod tests {
         assert_eq!(snap.chip, VdpChip::V9958);
         assert_eq!(snap.screen_mode, ScreenMode::Yjk);
         assert_eq!(snap.vram_size, 128 * 1024);
+    }
+
+    #[test]
+    fn write_control_register_preserves_active_vram_address() {
+        let mut v = Vdp::new(VdpChip::V9938, MsxRegion::Ntsc);
+        // Set VRAM write address to $2020 (Screen 1 palette table address in MSX2 BIOS / C-BIOS).
+        set_vram_write_addr(&mut v, 0x2020);
+        // Write VDP register R#16 = 0 via port $99 (matching C-BIOS Sub ROM INIPLT sequence).
+        v.write_port(1, 0x00);
+        v.write_port(1, 0x90);
+        // Subsequent port $98 write must land at $2020, NOT $2000 (Screen 1 color table)!
+        v.write_port(0, 0xAB);
+        v.write_port(0, 0xCD);
+        assert_eq!(v.vram()[0x2000], 0x00, "$2000 must not be clobbered");
+        assert_eq!(v.vram()[0x2020], 0xAB);
+        assert_eq!(v.vram()[0x2021], 0xCD);
     }
 }

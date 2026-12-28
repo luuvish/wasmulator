@@ -680,7 +680,7 @@ impl BusZ80 for MsxBus {
             self.catch_up_fdc();
             self.fdc.read_mem(addr)
         } else {
-            self.slots.read(addr)
+            self.slots.read_non_fastmem(addr)
         };
         if self.track_mem_access {
             self.last_mem_access = Some((addr, val, false));

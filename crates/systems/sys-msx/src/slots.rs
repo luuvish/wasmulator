@@ -135,6 +135,10 @@ pub enum SlotDevice {
         base_page: u8,
         page_count: u8,
     },
+    /// Page-granular fixed ROM bank allowing non-overlapping ROMs to share a single slot/subslot
+    /// (e.g. Slot 0 Main BIOS at pages 0..=1 + C-BIOS Logo at page 2; Slot 3-1 Sub BIOS at page 0
+    /// + FM-PAC BIOS at page 1).
+    RomPages([Option<Vec<u8>>; 4]),
     /// Flat unmapped 64 KiB RAM (MSX1) backed by `SlotManager::ram`.
     PlainRam,
     /// MSX2/MSX2+ Memory Mapper (64 KiB..4 MiB) controlled by I/O ports `$FC..=$FF`.
@@ -222,12 +226,16 @@ impl SlotManager {
         let ram_segments = ram_bytes / MSX_PAGE_SIZE;
         let dirty_pages = ram_bytes / PAGE_SIZE;
 
+        // Primary Slot 0 MUST remain unexpanded (standard MSX hardware & C-BIOS v0.38 layout:
+        // Main BIOS at Slot 0 Pages 0..=1, C-BIOS Logo at Slot 0 Page 2).
+        // Slot 3 is expanded on MSX2/MSX2+/Korean profiles (3-0 RAM/Mapper, 3-1 Sub+FM-PAC,
+        // 3-2 Disk/FDC, 3-3 Hangul).
         let expanded = match profile {
             MsxProfile::Msx1 => [false, false, false, false],
             MsxProfile::Msx2
             | MsxProfile::Msx2Plus
             | MsxProfile::KoreanMsx2
-            | MsxProfile::KoreanMsx2Plus => [true, false, false, true],
+            | MsxProfile::KoreanMsx2Plus => [false, false, false, true],
         };
 
         let mut mgr = Self {
@@ -284,7 +292,7 @@ impl SlotManager {
 
     /// Configures whether primary slot `primary` (`0..=3`) is expanded.
     pub fn set_expanded(&mut self, primary: u8, expanded: bool) {
-        if primary < 4 {
+        if primary < 4 && self.expanded[primary as usize] != expanded {
             self.expanded[primary as usize] = expanded;
             self.rebuild_fastmem();
         }
@@ -336,33 +344,98 @@ impl SlotManager {
         self.slots.get_mut(p)?.get_mut(s)
     }
 
-    /// Convenience helper: mounts Main BIOS (32 KiB at `$0000..=$7FFF`) in Slot `0-0`.
+    /// Overlays fixed ROM bytes into 16 KiB pages starting at `base_page` inside
+    /// `(primary, subslot)` without disturbing unrelated pages in the same slot/subslot.
+    fn mount_rom_overlay(
+        &mut self,
+        primary: u8,
+        subslot: u8,
+        base_page: u8,
+        clear_span: u8,
+        rom: Vec<u8>,
+    ) {
+        if primary >= 4 || subslot >= 4 || base_page >= 4 {
+            return;
+        }
+        let p = usize::from(primary);
+        let s = if self.expanded[p] {
+            usize::from(subslot)
+        } else {
+            0
+        };
+
+        let mut pages = match core::mem::take(&mut self.slots[p][s]) {
+            SlotDevice::RomPages(existing) => existing,
+            SlotDevice::Rom {
+                data,
+                base_page: eb,
+                page_count: ec,
+            } => {
+                let mut arr: [Option<Vec<u8>>; 4] = Default::default();
+                for i in 0..usize::from(ec) {
+                    let idx = usize::from(eb) + i;
+                    if idx < 4 {
+                        let start = i * MSX_PAGE_SIZE;
+                        let end = (start + MSX_PAGE_SIZE).min(data.len());
+                        if start < end {
+                            arr[idx] = Some(data[start..end].to_vec());
+                        }
+                    }
+                }
+                arr
+            }
+            _ => Default::default(),
+        };
+
+        let base = usize::from(base_page);
+        let clear_end = (base + usize::from(clear_span)).min(4);
+        for slot_page in &mut pages[base..clear_end] {
+            *slot_page = None;
+        }
+
+        let page_count = rom.len().div_ceil(MSX_PAGE_SIZE).min(4 - base);
+        for i in 0..page_count {
+            let start = i * MSX_PAGE_SIZE;
+            let end = (start + MSX_PAGE_SIZE).min(rom.len());
+            if start < end {
+                pages[base + i] = Some(rom[start..end].to_vec());
+            }
+        }
+
+        self.slots[p][s] = SlotDevice::RomPages(pages);
+        self.rebuild_fastmem();
+    }
+
+    /// Convenience helper: mounts Main BIOS (32 KiB at `$0000..=$7FFF`, pages `0..=1`) in
+    /// unexpanded Primary Slot `0` without disturbing C-BIOS Logo ROM in page `2`.
     pub fn mount_main_bios(&mut self, rom: Vec<u8>) {
-        self.mount_device(0, 0, SlotDevice::rom(rom, 0));
+        self.mount_rom_overlay(0, 0, 0, 2, rom);
     }
 
-    /// Convenience helper: mounts C-BIOS Logo ROM (16 KiB at `$4000..=$7FFF`) in Slot `0-1`.
+    /// Convenience helper: mounts C-BIOS Logo ROM (16 KiB at `$8000..=$BFFF`, page `2`) in
+    /// unexpanded Primary Slot `0` alongside Main BIOS (NEVER expands Slot 0).
     pub fn mount_cbios_logo(&mut self, rom: Vec<u8>) {
-        self.set_expanded(0, true);
-        self.mount_device(0, 1, SlotDevice::rom(rom, 1));
+        self.mount_rom_overlay(0, 0, 2, 1, rom);
     }
 
-    /// Convenience helper: mounts FM-PAC / MSX-MUSIC BIOS (16 KiB at `$4000..=$7FFF`) in Slot `0-2`.
+    /// Convenience helper: mounts FM-PAC / MSX-MUSIC BIOS (16 KiB at `$4000..=$7FFF`, page `1`)
+    /// in expanded Slot `3-1` alongside Sub BIOS at page `0` (NEVER expands Slot 0).
     pub fn mount_fmpac_bios(&mut self, rom: Vec<u8>) {
-        self.set_expanded(0, true);
-        self.mount_device(0, 2, SlotDevice::rom(rom, 1));
+        self.set_expanded(3, true);
+        self.mount_rom_overlay(3, 1, 1, 1, rom);
     }
 
-    /// Convenience helper: mounts MSX2/2+ Sub BIOS (16 KiB at `$0000..=$3FFF`) in Slot `3-1`.
+    /// Convenience helper: mounts MSX2/2+ Sub BIOS (16 KiB at `$0000..=$3FFF`, page `0`) in
+    /// expanded Slot `3-1` without disturbing FM-PAC BIOS at page `1`.
     pub fn mount_sub_bios(&mut self, rom: Vec<u8>) {
         self.set_expanded(3, true);
-        self.mount_device(3, 1, SlotDevice::rom(rom, 0));
+        self.mount_rom_overlay(3, 1, 0, 1, rom);
     }
 
-    /// Convenience helper: mounts Disk BIOS (16 KiB at `$4000..=$7FFF`) in Slot `3-2`.
+    /// Convenience helper: mounts Disk BIOS (16 KiB at `$4000..=$7FFF`, page `1`) in Slot `3-2`.
     pub fn mount_disk_bios(&mut self, rom: Vec<u8>) {
         self.set_expanded(3, true);
-        self.mount_device(3, 2, SlotDevice::rom(rom, 1));
+        self.mount_rom_overlay(3, 2, 1, 1, rom);
     }
 
     /// Convenience helper: mounts Korean Hangul ROM (Daewoo/Zemmix layout) in Slot `3-3`.
@@ -667,6 +740,12 @@ impl SlotManager {
         self.read_slow(addr)
     }
 
+    /// Reads from a non-Fastmem address (ROM, Cartridge, Hangul ROM, or expanded `$FFFF`).
+    #[inline]
+    pub fn read_non_fastmem(&self, addr: u16) -> u8 {
+        self.read_slow(addr)
+    }
+
     /// Side-effect-free peek for debugger / disassembly views.
     #[inline]
     pub fn peek(&self, addr: u16) -> u8 {
@@ -700,6 +779,10 @@ impl SlotManager {
                     0xFF
                 }
             }
+            SlotDevice::RomPages(pages) => match &pages[page] {
+                Some(data) => data.get(addr as usize & 0x3FFF).copied().unwrap_or(0xFF),
+                None => 0xFF,
+            },
             SlotDevice::PlainRam => {
                 let off = page * MSX_PAGE_SIZE + (addr as usize & 0x3FFF);
                 self.ram.get(off).copied().unwrap_or(0xFF)
@@ -770,7 +853,7 @@ impl SlotManager {
             }
             SlotDevice::Cartridge(cart) => cart.write(addr, value),
             SlotDevice::HangulRom(hr) => hr.write(addr, value),
-            SlotDevice::Empty | SlotDevice::Rom { .. } => {}
+            SlotDevice::Empty | SlotDevice::Rom { .. } | SlotDevice::RomPages(_) => {}
         }
     }
 
@@ -1083,5 +1166,108 @@ mod tests {
         let mut msx2 = SlotManager::for_profile(MsxProfile::Msx2, 256);
         msx2.write_mapper(0xFC, 0x05);
         assert_eq!(msx2.read_mapper(0xFC), 0xF5);
+    }
+
+    #[test]
+    fn slot0_stays_unexpanded_with_cbios_logo_and_slot3_coexists_with_sub_fmpac_disk_hangul() {
+        for profile in [
+            MsxProfile::Msx1,
+            MsxProfile::Msx2,
+            MsxProfile::Msx2Plus,
+            MsxProfile::KoreanMsx2,
+            MsxProfile::KoreanMsx2Plus,
+        ] {
+            let mut slots = SlotManager::for_profile(profile, profile.default_ram_kib());
+            assert!(
+                !slots.is_expanded(0),
+                "{profile:?}: Primary Slot 0 must default to unexpanded"
+            );
+            assert!(
+                !slots.is_expanded(1) && !slots.is_expanded(2),
+                "{profile:?}: Cartridge slots 1 and 2 must default to unexpanded"
+            );
+            assert_eq!(
+                slots.is_expanded(3),
+                profile != MsxProfile::Msx1,
+                "{profile:?}: Slot 3 expansion mismatch"
+            );
+
+            // Mount C-BIOS Logo BEFORE Main BIOS, then Main BIOS, then verify Slot 0 Pages 0..=2!
+            let mut logo = vec![0x22u8; 16384];
+            logo[0] = b'L';
+            let mut main = vec![0x11u8; 32768];
+            main[0] = b'M';
+            main[0x4000] = b'N';
+
+            slots.mount_cbios_logo(logo.clone());
+            assert!(
+                !slots.is_expanded(0),
+                "{profile:?}: mount_cbios_logo must NEVER expand Slot 0"
+            );
+            slots.mount_main_bios(main.clone());
+            assert!(
+                !slots.is_expanded(0),
+                "{profile:?}: mount_main_bios must NEVER expand Slot 0"
+            );
+
+            // Default primary_slot == 0x00 -> all pages read Slot 0
+            assert_eq!(slots.read(0x0000), b'M');
+            assert_eq!(slots.read(0x4000), b'N');
+            assert_eq!(slots.read(0x8000), b'L');
+            assert_eq!(slots.read(0xC000), 0xFF);
+            // Slot 0 is unexpanded -> writing $FFFF must NOT turn $FFFF into a subslot register!
+            slots.write(0xFFFF, 0x01);
+            assert_eq!(slots.read(0xFFFF), 0xFF);
+            assert_eq!(slots.read(0x0000), b'M');
+
+            // Re-mounting logo after main must preserve Main BIOS at $0000..=$7FFF!
+            logo[0] = b'G';
+            slots.mount_cbios_logo(logo);
+            assert_eq!(slots.read(0x0000), b'M');
+            assert_eq!(slots.read(0x4000), b'N');
+            assert_eq!(slots.read(0x8000), b'G');
+
+            // Mount Sub BIOS (3-1 page 0), FM-PAC (3-1 page 1), Disk (3-2 page 1), Hangul (3-3 pages 1..2)
+            let mut fmpac = vec![0x44u8; 16384];
+            fmpac[0] = b'F';
+            let mut sub = vec![0x33u8; 16384];
+            sub[0] = b'S';
+            let mut disk = vec![0x55u8; 16384];
+            disk[0] = b'D';
+            let mut hangul = vec![0x66u8; 32768];
+            hangul[0] = b'H';
+            hangul[0x4000] = b'K';
+
+            // Mount FM-PAC BEFORE Sub BIOS to verify order independence in Slot 3-1
+            slots.mount_fmpac_bios(fmpac);
+            assert!(
+                !slots.is_expanded(0),
+                "{profile:?}: mount_fmpac_bios must NEVER expand Slot 0"
+            );
+            assert!(slots.is_expanded(3));
+            slots.mount_sub_bios(sub);
+            slots.mount_disk_bios(disk);
+            slots.mount_hangul_rom(hangul);
+
+            // Switch all pages to Primary Slot 3 (0xFF)
+            slots.write_primary_slot(0xFF);
+            // Subslots of Slot 3: Page 0 = 3-1 (Sub), Page 1 = 3-1 (FM-PAC), Page 2 = 3-3 (Hangul), Page 3 = 3-0 (RAM)
+            slots.write(0xFFFF, 0b00_11_01_01);
+            assert_eq!(slots.read(0x0000), b'S', "Slot 3-1 Page 0 = Sub BIOS");
+            assert_eq!(slots.read(0x4000), b'F', "Slot 3-1 Page 1 = FM-PAC BIOS");
+            assert_eq!(slots.read(0x8000), b'K', "Slot 3-3 Page 2 = Hangul ROM");
+
+            // Check Disk BIOS in Slot 3-2 Page 1 and Hangul Page 1 in Slot 3-3
+            slots.write(0xFFFF, 0b00_00_10_00);
+            assert_eq!(slots.read(0x4000), b'D', "Slot 3-2 Page 1 = Disk BIOS");
+            slots.write(0xFFFF, 0b00_11_11_00);
+            assert_eq!(slots.read(0x4000), b'H', "Slot 3-3 Page 1 = Hangul ROM");
+            assert_eq!(slots.read(0x8000), b'K', "Slot 3-3 Page 2 = Hangul ROM");
+
+            // Check Slot 3-0 Main RAM still intact
+            slots.write(0xFFFF, 0x00);
+            slots.write(0xC123, 0x9A);
+            assert_eq!(slots.read(0xC123), 0x9A);
+        }
     }
 }

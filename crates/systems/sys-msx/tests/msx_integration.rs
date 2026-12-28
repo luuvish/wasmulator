@@ -7,6 +7,8 @@
 //! bit-exact determinism, `CheatEngine`, `DebugInspector`, breakpoints, `CpuTraceRecord`, and
 //! `WasmulatorMsx` Hybrid ABI.
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -26,8 +28,8 @@ use wasmulator_msx::{
     MsxConfig, MsxFdcKind, MsxMachine, MsxProfile, MsxRegion, WasmulatorMsx, MSX_SCHEMA_VERSION,
 };
 use wasmulator_runtime_common::{
-    load_machine_state, save_machine_state, sha256, CheatEngine, RewindBuffer, RewindConfig,
-    SchemaPolicy,
+    load_machine_state, save_machine_state, sha256, xxhash64, CheatEngine, RewindBuffer,
+    RewindConfig, SchemaPolicy,
 };
 
 /// Minimal Z80 machine-code assembler helper for clean-room integration test programs.
@@ -2123,4 +2125,426 @@ fn throughput_screen12_yjk_and_expansion_audio_budget_check() {
         rx_all >= 15.0,
         "expected >= 15x realtime even with all expansion audio active, got {rx_all:.1}x ({ms_all:.3} ms/frame)"
     );
+}
+
+// =================================================================================================
+// 10. Real C-BIOS v0.38 + MSX Diagnostics v2 Verification Across All 5 Profiles
+// =================================================================================================
+
+/// Locates `local/test-suites/msx` if fetched (supports main repo checkouts, git worktrees, and
+/// `WASMULATOR_TEST_SUITES_DIR`).
+fn find_msx_test_suites_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("WASMULATOR_TEST_SUITES_DIR") {
+        let p = PathBuf::from(dir);
+        if p.join("cbios").is_dir() {
+            return Some(p);
+        }
+        if p.join("msx/cbios").is_dir() {
+            return Some(p.join("msx"));
+        }
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent()?.parent()?.parent()?;
+    let direct = repo_root.join("local/test-suites/msx");
+    if direct.join("cbios").is_dir() {
+        return Some(direct);
+    }
+
+    // In a git worktree, `<repo_root>/.git` is a file containing `gitdir: <main>/.git/worktrees/<id>`.
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&dot_git) {
+            if let Some(gitdir_str) = content.trim().strip_prefix("gitdir:") {
+                let raw = PathBuf::from(gitdir_str.trim());
+                let gitdir = if raw.is_absolute() {
+                    raw
+                } else {
+                    repo_root.join(raw)
+                };
+                for ancestor in gitdir.ancestors() {
+                    if ancestor.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                        if let Some(main_root) = ancestor.parent() {
+                            let candidate = main_root.join("local/test-suites/msx");
+                            if candidate.join("cbios").is_dir() {
+                                return Some(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn analyze_framebuffer(fb: &OwnedFramebuffer) -> (u16, u16, usize, usize, u64) {
+    let meta = fb.meta(0).expect("display 0 meta");
+    let px = fb.presented_pixels(0).expect("display 0 pixels");
+    let hash = xxhash64(px, 0);
+    let mut colors = BTreeSet::new();
+    let border = [px[0], px[1], px[2], px[3]];
+    let mut non_border_pixels = 0usize;
+    for chunk in px.chunks_exact(4) {
+        let c = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        colors.insert(c);
+        if c != border {
+            non_border_pixels += 1;
+        }
+    }
+    (
+        meta.width,
+        meta.height,
+        colors.len(),
+        non_border_pixels,
+        hash,
+    )
+}
+
+fn read_text1_screen_text(m: &MsxMachine) -> String {
+    let v = &m.bus().vdp;
+    let pnt = usize::from(v.register(2) & 0x7F) << 10;
+    let mut out = String::new();
+    for row in 0..24usize {
+        let start = pnt + row * 40;
+        if let Some(slice) = v.vram().get(start..start + 40) {
+            for &b in slice {
+                out.push(if (0x20..=0x7E).contains(&b) {
+                    b as char
+                } else {
+                    ' '
+                });
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn real_cbios_v038_msxdiag_and_logo_boot_all_5_profiles() {
+    let Some(msx_dir) = find_msx_test_suites_dir() else {
+        println!(
+            "Skipping real_cbios_v038_msxdiag_and_logo_boot_all_5_profiles: local/test-suites/msx not fetched"
+        );
+        return;
+    };
+
+    let cbios_dir = msx_dir.join("cbios");
+    let msxdiag =
+        std::fs::read(msx_dir.join("msx-diagnostics-v2/msxdiag.rom")).expect("read msxdiag.rom");
+    let cbios_music = std::fs::read(cbios_dir.join("cbios_music.rom")).expect("read cbios_music");
+    let cbios_disk = std::fs::read(cbios_dir.join("cbios_disk.rom")).expect("read cbios_disk");
+    let cbios_kanji = std::fs::read(cbios_dir.join("cbios_kanji.rom")).expect("read cbios_kanji");
+
+    struct Case<'a> {
+        profile: MsxProfile,
+        region: MsxRegion,
+        main_rom: &'a str,
+        logo_rom: &'a str,
+        sub_rom: Option<&'a str>,
+        mount_fmpac: bool,
+        expected_basic_ver: &'a str,
+    }
+
+    let cases = [
+        Case {
+            profile: MsxProfile::Msx1,
+            region: MsxRegion::Ntsc,
+            main_rom: "cbios_main_msx1.rom",
+            logo_rom: "cbios_logo_msx1.rom",
+            sub_rom: None,
+            mount_fmpac: false,
+            expected_basic_ver: "C-BIOS BASIC version 1.0",
+        },
+        Case {
+            profile: MsxProfile::Msx1,
+            region: MsxRegion::Pal,
+            main_rom: "cbios_main_msx1_eu.rom",
+            logo_rom: "cbios_logo_msx1.rom",
+            sub_rom: None,
+            mount_fmpac: false,
+            expected_basic_ver: "C-BIOS BASIC version 1.0",
+        },
+        Case {
+            profile: MsxProfile::Msx2,
+            region: MsxRegion::Ntsc,
+            main_rom: "cbios_main_msx2.rom",
+            logo_rom: "cbios_logo_msx2.rom",
+            sub_rom: Some("cbios_sub_msx2.rom"),
+            mount_fmpac: false,
+            expected_basic_ver: "C-BIOS BASIC version 2.0",
+        },
+        Case {
+            profile: MsxProfile::Msx2Plus,
+            region: MsxRegion::Ntsc,
+            main_rom: "cbios_main_msx2+.rom",
+            logo_rom: "cbios_logo_msx2+.rom",
+            sub_rom: Some("cbios_sub_msx2+.rom"),
+            mount_fmpac: true,
+            expected_basic_ver: "C-BIOS BASIC version 3.0",
+        },
+        Case {
+            profile: MsxProfile::KoreanMsx2,
+            region: MsxRegion::Ntsc,
+            main_rom: "cbios_main_msx2.rom",
+            logo_rom: "cbios_logo_msx2.rom",
+            sub_rom: Some("cbios_sub_msx2.rom"),
+            mount_fmpac: false,
+            expected_basic_ver: "C-BIOS BASIC version 2.0",
+        },
+        Case {
+            profile: MsxProfile::KoreanMsx2Plus,
+            region: MsxRegion::Ntsc,
+            main_rom: "cbios_main_msx2+.rom",
+            logo_rom: "cbios_logo_msx2+.rom",
+            sub_rom: Some("cbios_sub_msx2+.rom"),
+            mount_fmpac: true,
+            expected_basic_ver: "C-BIOS BASIC version 3.0",
+        },
+    ];
+
+    let inp = InputFrame::neutral();
+    let mut fb = OwnedFramebuffer::new_single(512, 424);
+    let mut audio = NullAudioSink::new();
+
+    // 1. C-BIOS v0.38 + msxdiag.rom across all 5 profiles (including MSX1 PAL):
+    //    - Frame 120: C-BIOS Logo (7 colors on MSX1, 15 colors on MSX2/MSX2+/Korean)
+    //    - Frame 360: MSX Diagnostics v2 10-color Graphics 2 splash screen (all 5 profiles)
+    //    - Frame 600: MSX Diagnostics v2.0.3 Text1 interactive menu (all 5 profiles)
+    for c in &cases {
+        let cfg = MsxConfig::for_profile(c.profile).with_region(c.region);
+        let mut m = MsxMachine::with_config(cfg);
+        m.mount_firmware(
+            firmware_ids::CBIOS_MAIN,
+            std::fs::read(cbios_dir.join(c.main_rom)).expect("read cbios main"),
+        )
+        .unwrap();
+        m.mount_firmware(
+            firmware_ids::CBIOS_LOGO,
+            std::fs::read(cbios_dir.join(c.logo_rom)).expect("read cbios logo"),
+        )
+        .unwrap();
+        if let Some(sub) = c.sub_rom {
+            m.mount_firmware(
+                firmware_ids::CBIOS_SUB,
+                std::fs::read(cbios_dir.join(sub)).expect("read cbios sub"),
+            )
+            .unwrap();
+        }
+        if c.mount_fmpac {
+            m.mount_firmware(firmware_ids::FMPAC, cbios_music.clone())
+                .unwrap();
+        }
+        assert!(
+            !m.bus().slots.is_expanded(0),
+            "{:?}: Primary Slot 0 must remain unexpanded",
+            c.profile
+        );
+
+        m.load_rom_bytes(media_slots::CART_A, msxdiag.clone(), None)
+            .unwrap();
+
+        let t0 = Instant::now();
+        let mut snap_logo = None;
+        let mut snap_180 = None;
+        let mut snap_300 = None;
+        let mut snap_360 = None;
+        for frame in 1..=600usize {
+            let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+            m.run_frame(&mut ctx).unwrap();
+            match frame {
+                120 => snap_logo = Some(analyze_framebuffer(&fb)),
+                180 => snap_180 = Some(analyze_framebuffer(&fb)),
+                300 => snap_300 = Some(analyze_framebuffer(&fb)),
+                360 => snap_360 = Some(analyze_framebuffer(&fb)),
+                _ => {}
+            }
+        }
+        let elapsed = t0.elapsed();
+        let fps = 600.0 / elapsed.as_secs_f64();
+        let snap_600 = analyze_framebuffer(&fb);
+        let vram_nonzero = m.bus().vdp.vram().iter().filter(|&&b| b != 0).count();
+        let menu_text = read_text1_screen_text(&m);
+
+        let (_, _, logo_colors, logo_nbp, logo_hash) = snap_logo.unwrap();
+        let (_, _, f180_colors, f180_nbp, f180_hash) = snap_180.unwrap();
+        let (_, _, f300_colors, f300_nbp, f300_hash) = snap_300.unwrap();
+        let (_, _, f360_colors, f360_nbp, f360_hash) = snap_360.unwrap();
+        let (_, _, f600_colors, f600_nbp, f600_hash) = snap_600;
+
+        println!(
+            "[C-BIOS + msxdiag] {:15} ({:?}) f120=({logo_colors}c,{logo_nbp}px,{logo_hash:016x}) f180=({f180_colors}c,{f180_nbp}px,{f180_hash:016x}) f300=({f300_colors}c,{f300_nbp}px,{f300_hash:016x}) f360=({f360_colors}c,{f360_nbp}px,{f360_hash:016x}) f600=({f600_colors}c,{f600_nbp}px,{f600_hash:016x}) vram_nz={vram_nonzero} {fps:.0} FPS ({:.1}x)",
+            c.profile.slug(),
+            c.region,
+            fps / 60.0
+        );
+
+        // C-BIOS Logo must render multi-color graphics (7 colors on MSX1, 15 on MSX2/2+/Korean).
+        let min_logo_colors = if c.profile == MsxProfile::Msx1 { 7 } else { 15 };
+        assert!(
+            logo_colors >= min_logo_colors && logo_nbp >= 10_000,
+            "{:?} ({:?}): expected C-BIOS logo >= {min_logo_colors} colors & >= 10000 non-border px at f=120, got {logo_colors}c / {logo_nbp}px",
+            c.profile,
+            c.region
+        );
+
+        // Frame 180 (used by tests/suites/msx.toml) must be visibly rendered, never solid black/blue!
+        assert!(
+            f180_colors >= 2 && f180_nbp >= 500,
+            "{:?} ({:?}): frame 180 must have visible multi-color output, got {f180_colors}c / {f180_nbp}px",
+            c.profile,
+            c.region
+        );
+
+        // Frame 360: all 5 profiles display MSX Diagnostics v2's 10-color Graphics 2 splash screen.
+        assert!(
+            f360_colors >= 10 && f360_nbp >= 10_000,
+            "{:?} ({:?}) + msxdiag: expected 10-color splash at f=360, got {f360_colors}c / {f360_nbp}px (hash={f360_hash:016x})",
+            c.profile,
+            c.region
+        );
+        if c.profile == MsxProfile::Msx1 {
+            assert!(
+                f300_colors >= 10 && f300_nbp >= 10_000,
+                "MSX1 ({:?}) + msxdiag: expected 10-color splash at f=300, got {f300_colors}c / {f300_nbp}px",
+                c.region
+            );
+        }
+
+        // Frame 600: MSX Diagnostics v2.0.3 interactive menu rendered in VRAM & framebuffer.
+        assert!(
+            f600_colors >= 2 && f600_nbp >= 3_000 && vram_nonzero >= 5_000,
+            "{:?} ({:?}) + msxdiag: expected diagnostic menu at f=600, got {f600_colors}c / {f600_nbp}px / vram_nz={vram_nonzero}",
+            c.profile,
+            c.region
+        );
+        assert!(
+            menu_text.contains("MSX DIAGNOSTICS v2.0.3"),
+            "{:?} ({:?}): expected 'MSX DIAGNOSTICS v2.0.3' in Text1 VRAM at f=600",
+            c.profile,
+            c.region
+        );
+
+        // Release-mode throughput check on real C-BIOS v0.38 + msxdiag.rom (>= 15x realtime / >= 900 FPS)
+        #[cfg(not(debug_assertions))]
+        assert!(
+            fps >= 900.0,
+            "{:?} ({:?}) real C-BIOS + msxdiag release throughput {fps:.1} FPS < 900 FPS (15x realtime)",
+            c.profile,
+            c.region
+        );
+    }
+
+    // 2. BIOS-only C-BIOS Logo boot (no cartridge) across all 5 profiles for 300 frames
+    for c in &cases {
+        if c.region == MsxRegion::Pal {
+            continue;
+        }
+        let cfg = MsxConfig::for_profile(c.profile).with_region(c.region);
+        let mut m = MsxMachine::with_config(cfg);
+        m.mount_firmware(
+            firmware_ids::CBIOS_MAIN,
+            std::fs::read(cbios_dir.join(c.main_rom)).expect("read cbios main"),
+        )
+        .unwrap();
+        m.mount_firmware(
+            firmware_ids::CBIOS_LOGO,
+            std::fs::read(cbios_dir.join(c.logo_rom)).expect("read cbios logo"),
+        )
+        .unwrap();
+        if let Some(sub) = c.sub_rom {
+            m.mount_firmware(
+                firmware_ids::CBIOS_SUB,
+                std::fs::read(cbios_dir.join(sub)).expect("read cbios sub"),
+            )
+            .unwrap();
+        }
+        if c.mount_fmpac {
+            m.mount_firmware(firmware_ids::FMPAC, cbios_music.clone())
+                .unwrap();
+        }
+        m.reset(ResetKind::Hard);
+
+        let mut snap_120 = None;
+        for frame in 1..=300usize {
+            let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+            m.run_frame(&mut ctx).unwrap();
+            if frame == 120 {
+                snap_120 = Some(analyze_framebuffer(&fb));
+            }
+        }
+
+        let (_, _, logo_colors, logo_nbp, logo_hash) = snap_120.unwrap();
+        let (_, _, f300_colors, f300_nbp, f300_hash) = analyze_framebuffer(&fb);
+        let vram_nonzero = m.bus().vdp.vram().iter().filter(|&&b| b != 0).count();
+        let screen_text = read_text1_screen_text(&m);
+
+        println!(
+            "[C-BIOS Logo only] {:15} ({:?}) f120=({logo_colors}c,{logo_nbp}px,{logo_hash:016x}) f300=({f300_colors}c,{f300_nbp}px,{f300_hash:016x}) vram_nz={vram_nonzero}",
+            c.profile.slug(),
+            c.region
+        );
+
+        let min_logo_colors = if c.profile == MsxProfile::Msx1 { 7 } else { 15 };
+        assert!(
+            logo_colors >= min_logo_colors && logo_nbp >= 10_000,
+            "{:?} BIOS-only logo: expected >= {min_logo_colors}c & >= 10000px at f=120, got {logo_colors}c / {logo_nbp}px",
+            c.profile
+        );
+        assert!(
+            f300_colors >= 2 && f300_nbp >= 900 && vram_nonzero >= 2_000,
+            "{:?} BIOS-only f=300: expected C-BIOS BASIC screen (>= 2c, >= 900px), got {f300_colors}c / {f300_nbp}px / vram_nz={vram_nonzero}",
+            c.profile
+        );
+        assert!(
+            screen_text.contains(c.expected_basic_ver),
+            "{:?} BIOS-only f=300: expected '{}' in Text1 VRAM",
+            c.profile,
+            c.expected_basic_ver
+        );
+    }
+
+    // 3. Full-expansion coexistence: Slot 0 (Main + Logo, unexpanded) + Slot 3 (3-0 Mapper,
+    //    3-1 Sub + FM-PAC, 3-2 Disk, 3-3 Korean Hangul) + Kanji ROM + msxdiag.rom in Slot 1!
+    {
+        let mut m = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::KoreanMsx2Plus));
+        m.mount_firmware(
+            firmware_ids::CBIOS_MAIN,
+            std::fs::read(cbios_dir.join("cbios_main_msx2+.rom")).expect("read cbios main"),
+        )
+        .unwrap();
+        m.mount_firmware(
+            firmware_ids::CBIOS_LOGO,
+            std::fs::read(cbios_dir.join("cbios_logo_msx2+.rom")).expect("read cbios logo"),
+        )
+        .unwrap();
+        m.mount_firmware(
+            firmware_ids::CBIOS_SUB,
+            std::fs::read(cbios_dir.join("cbios_sub_msx2+.rom")).expect("read cbios sub"),
+        )
+        .unwrap();
+        m.mount_firmware(firmware_ids::FMPAC, cbios_music).unwrap();
+        m.mount_firmware(firmware_ids::DISK, cbios_disk).unwrap();
+        m.mount_firmware(firmware_ids::KANJI, cbios_kanji).unwrap();
+        m.mount_firmware(firmware_ids::HANGUL, vec![0xFFu8; 128 * 1024])
+            .unwrap();
+        assert!(!m.bus().slots.is_expanded(0));
+        assert!(m.bus().slots.is_expanded(3));
+
+        m.load_rom_bytes(media_slots::CART_A, msxdiag, None)
+            .unwrap();
+        for _ in 0..360 {
+            let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+            m.run_frame(&mut ctx).unwrap();
+        }
+        let (_, _, colors, nbp, hash) = analyze_framebuffer(&fb);
+        println!(
+            "[Full-expansion KoreanMsx2Plus + Disk + Music + Kanji + Hangul + msxdiag] f360=({colors}c,{nbp}px,{hash:016x})"
+        );
+        assert!(
+            colors >= 10 && nbp >= 10_000,
+            "Full-expansion KoreanMsx2Plus + msxdiag must cleanly boot 10-color splash, got {colors}c / {nbp}px"
+        );
+    }
 }
