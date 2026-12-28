@@ -42,7 +42,12 @@ import {
   InputManager,
   KOREAN_2BULSIK_JAMO_LABELS,
   mapKeyboardCodeToMsxMatrix,
+  MSX_GAMEPLAY_PASSTHROUGH_CODES,
 } from "../src/input/input-manager.js";
+import {
+  resolveGlobalShortcut,
+  shouldHardResetOnMediaMount,
+} from "../src/ui/shell-policy.js";
 import {
   computeDisplayViewport,
   createCalibrationForSystem,
@@ -907,4 +912,126 @@ test("Dynamic MSX resolutions (256x212, 512x212, 256x424, 512x424) preserve exac
     g.GPUTextureUsage = prevTex;
     g.GPUShaderStage = prevStage;
   }
+});
+
+test("MSX Web UX: Space/Enter/Arrows/F1 work without Capture, Space never pauses MSX, and initial Floppy A boot vs Swap reset policy", () => {
+  // 1. Global shortcuts: Space pauses NES, NEVER pauses MSX (KeyP pauses MSX when Capture OFF)
+  assert.equal(resolveGlobalShortcut("Space", false, false), "toggle-pause");
+  assert.equal(resolveGlobalShortcut("Space", true, false), null);
+  assert.equal(resolveGlobalShortcut("KeyP", true, false), "toggle-pause");
+  assert.equal(resolveGlobalShortcut("KeyP", true, true), null);
+  assert.equal(resolveGlobalShortcut("F5", true, false), "quick-save");
+  assert.equal(resolveGlobalShortcut("F5", true, true), null);
+
+  // 2. MSX gameplay passthrough keys work even when Keyboard Capture is OFF
+  const mgr = new InputManager(createSystemDescriptor("msx"));
+  assert.equal(mgr.isKeyboardCaptured(), false);
+  assert.ok(MSX_GAMEPLAY_PASSTHROUGH_CODES.has("Space"));
+  assert.ok(MSX_GAMEPLAY_PASSTHROUGH_CODES.has("Enter"));
+  assert.ok(MSX_GAMEPLAY_PASSTHROUGH_CODES.has("F1"));
+
+  mgr.setKeyState("Space", true);
+  mgr.setKeyState("Enter", true);
+  mgr.setKeyState("ArrowRight", true);
+  mgr.setKeyState("F1", true);
+  mgr.setKeyState("KeyX", true);
+  const frame = unpackInputFrame(mgr.samplePacked([]));
+  assert.equal(isMatrixKeyPressedInFrame(frame, 8, 0), true, "Space -> MSX Row 8 Col 0");
+  assert.equal(isMatrixKeyPressedInFrame(frame, 7, 7), true, "Enter -> MSX Row 7 Col 7 (Return)");
+  assert.equal(isMatrixKeyPressedInFrame(frame, 8, 7), true, "ArrowRight -> MSX Row 8 Col 7");
+  assert.equal(isMatrixKeyPressedInFrame(frame, 6, 5), true, "F1 -> MSX Row 6 Col 5");
+  assert.equal(frame.pad0Buttons & PAD_BIT.RIGHT, PAD_BIT.RIGHT, "ArrowRight also drives Joystick Port A");
+  assert.equal(frame.pad0Buttons & PAD_BIT.A, PAD_BIT.A, "KeyX drives Joystick Port A Trigger A");
+  assert.equal(isMatrixKeyPressedInFrame(frame, 5, 5), false, "Letter KeyX must not leak into MSX matrix when Capture OFF");
+
+  // 3. Initial Floppy A boot triggers hard reset; mid-game Swap / Floppy B / Cart present stay hot-swap
+  assert.equal(
+    shouldHardResetOnMediaMount("msx", MSX_MEDIA_SLOT.FLOPPY_A, new Set()),
+    true,
+    "Mounting Floppy A into empty slot with no carts must hard-reset to boot the disk",
+  );
+  assert.equal(
+    shouldHardResetOnMediaMount("msx", MSX_MEDIA_SLOT.FLOPPY_A, new Set([MSX_MEDIA_SLOT.FLOPPY_A])),
+    false,
+    "Swapping an already-mounted Floppy A (Disk 1 -> Disk 2) must stay a pure hot-swap with NO reset",
+  );
+  assert.equal(
+    shouldHardResetOnMediaMount("msx", MSX_MEDIA_SLOT.FLOPPY_B, new Set()),
+    false,
+    "Mounting Floppy B must never reset",
+  );
+  assert.equal(
+    shouldHardResetOnMediaMount("msx", MSX_MEDIA_SLOT.FLOPPY_A, new Set([MSX_MEDIA_SLOT.CART_A])),
+    false,
+    "Mounting Floppy A while Cart A is present must not reset the running cartridge",
+  );
+  assert.equal(
+    shouldHardResetOnMediaMount("nes", 0, new Set()),
+    false,
+  );
+
+  // 4. clearFirmware unmounts firmware on MockCore and forwards clear_firmware on WasmHybridCore
+  const mock = new MockCore("msx");
+  mock.mountFirmware("opl4_wavebank", new Uint8Array(64));
+  assert.equal(mock.getOpl4WavebankLoaded(), true);
+  mock.clearFirmware("opl4_wavebank");
+  assert.equal(mock.getOpl4WavebankLoaded(), false);
+
+  const clearedKeys: string[] = [];
+  const memory = new WebAssembly.Memory({ initial: 16, maximum: 20 });
+  const fakeBridge: WasmBridgeMachineInstance = {
+    descriptor_json: () => JSON.stringify({ display_name: "MSX2+" }),
+    hot_buffer_layout_json: () => "{}",
+    memory_epoch: () => 1,
+    input_buffer_ptr: () => 0,
+    input_buffer_len: () => 64,
+    video_buffer_ptr: () => 16384,
+    video_buffer_len: () => 512 * 424 * 4,
+    video_width: () => 256,
+    video_height: () => 212,
+    video_format: () => 0,
+    video_field: () => 0,
+    audio_buffer_ptr: () => 4096,
+    audio_buffer_capacity_samples: () => 256,
+    audio_samples_written: () => 0,
+    gpu_cmd_buffer_ptr: () => 0,
+    gpu_cmd_buffer_len: () => 0,
+    block_io_buffer_ptr: () => 0,
+    block_io_buffer_len: () => 0,
+    set_audio_sample_rate_hz: () => {},
+    frame_number: () => BigInt(0),
+    persistent_dirty: () => false,
+    run_frame: () => 0,
+    reset: () => {},
+    mount_media: () => {},
+    eject_media: () => {},
+    mount_firmware: () => {},
+    clear_firmware: (slotId: string) => {
+      clearedKeys.push(slotId);
+    },
+    flush_persistent_storage: () => {},
+    save_state: () => new Uint8Array(64),
+    load_state: () => {},
+    add_cheat: () => 1,
+    remove_cheat: () => true,
+    set_cheat_enabled: () => true,
+    clear_cheats: () => {},
+    cheats_json: () => "{}",
+    set_rewind_config: () => {},
+    rewind_frames: () => BigInt(0),
+    rewind_memory_bytes: () => 0,
+    start_movie_recording: () => {},
+    stop_movie_recording: () => new Uint8Array(0),
+    load_movie: () => BigInt(0),
+    stop_movie_playback: () => {},
+    debug_memory_regions_json: () => "[]",
+    debug_read_memory: () => new Uint8Array(0),
+    debug_write_memory: () => 0,
+  };
+  const hybrid = new WasmHybridCore("msx", memory, fakeBridge);
+  hybrid.mountFirmware("opl4_wavebank", new Uint8Array(64));
+  assert.equal(hybrid.getOpl4WavebankLoaded(), true);
+  hybrid.clearFirmware("opl4_wavebank");
+  assert.deepEqual(clearedKeys, ["opl4_wavebank"]);
+  assert.equal(hybrid.getOpl4WavebankLoaded(), false);
 });

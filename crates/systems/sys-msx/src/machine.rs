@@ -15,6 +15,7 @@ use wasmulator_core_api::{
     SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, SystemId,
 };
 use wasmulator_cpu_z80::{flags, BusZ80, CpuZ80, CPU_Z80_STATE_BYTES};
+use wasmulator_fdc_disk::{Tc8566BusLayout, Wd2793BusLayout};
 use wasmulator_runtime_common::sha256;
 
 use crate::audio::{
@@ -35,6 +36,86 @@ use crate::vdp::VdpCoreState;
 /// Current SaveState schema version for `SystemId::Msx`.
 pub const MSX_SCHEMA_VERSION: u16 = 1;
 
+/// Detected MSX Floppy Disk Controller silicon & interface wiring from a Disk BIOS ROM image.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DetectedDiskFdc {
+    /// Western Digital WD2793 memory-mapped at `$7FF8..=$7FFF` (Philips / Sony / Sharp / Sanyo).
+    Wd2793Standard,
+    /// Western Digital WD2793 memory-mapped at `$7FB8..=$7FBF` (National / SVI-738).
+    Wd2793National,
+    /// Western Digital WD1793/WD2793 Z80 I/O-mapped at `$D0..=$D4` (Microsol CDX-2 / Gradiente / DDX).
+    Wd2793MicrosolIo,
+    /// Toshiba TC8566AF (uPD765A-compatible) memory-mapped at `$7FF2..=$7FF5` (Panasonic MSX2+/turboR).
+    Tc8566Msx7FF2,
+}
+
+/// Inspects Z80 address/port operand patterns inside an MSX Disk BIOS ROM image to automatically
+/// identify its Floppy Disk Controller silicon and bus wiring.
+///
+/// Returns `None` if no recognized FDC register interface is referenced (for example, a pure
+/// 64 KiB MSX-DOS 2 kernel ROM cartridge with no built-in FDC hardware driver, or a minimal
+/// synthetic test stub).
+pub fn detect_disk_rom_fdc(rom: &[u8]) -> Option<DetectedDiskFdc> {
+    let count_u16 = |val: u16| -> usize {
+        let le = val.to_le_bytes();
+        rom.windows(2).filter(|w| *w == le).count()
+    };
+    let count_io = |port: u8| -> usize {
+        rom.windows(2)
+            .filter(|w| (w[0] == 0xDB || w[0] == 0xD3) && w[1] == port)
+            .count()
+    };
+
+    // Toshiba TC8566AF ($7FF2 = DOR, $7FF4 = MSR, $7FF5 = Data FIFO)
+    let tc_7ff2 = count_u16(0x7FF2);
+    let tc_7ff4 = count_u16(0x7FF4);
+    let tc_7ff5 = count_u16(0x7FF5);
+    let tc_score = if tc_7ff4 > 0 && tc_7ff5 > 0 {
+        tc_7ff2 + tc_7ff4 + tc_7ff5
+    } else {
+        0
+    };
+
+    // Standard WD2793 ($7FF8 = Cmd/Stat, $7FFC = Side, $7FFD = Drive/Motor, $7FFF = !DRQ/!INTRQ)
+    let wd_7ff8 = count_u16(0x7FF8);
+    let wd_ctrl = count_u16(0x7FFC) + count_u16(0x7FFD) + count_u16(0x7FFF);
+    let std_score = if wd_7ff8 > 0 && wd_ctrl > 0 {
+        wd_7ff8 + wd_ctrl
+    } else {
+        0
+    };
+
+    // National WD2793 ($7FB8 = Cmd/Stat, $7FBC = Control & !INTRQ/!DRQ)
+    let nat_7fb8 = count_u16(0x7FB8);
+    let nat_7fbc = count_u16(0x7FBC);
+    let nat_score = if nat_7fb8 > 0 && nat_7fbc > 0 {
+        nat_7fb8 + nat_7fbc
+    } else {
+        0
+    };
+
+    // Microsol CDX-2 / Gradiente / DDX-30 I/O-mapped WD1793/WD2793 (ports $D0..=$D4)
+    let io_d0 = count_io(0xD0);
+    let io_d4 = count_io(0xD4);
+    let mic_score = if io_d0 > 0 && io_d4 > 0 {
+        io_d0 + io_d4
+    } else {
+        0
+    };
+
+    let candidates = [
+        (tc_score, DetectedDiskFdc::Tc8566Msx7FF2),
+        (std_score, DetectedDiskFdc::Wd2793Standard),
+        (nat_score, DetectedDiskFdc::Wd2793National),
+        (mic_score, DetectedDiskFdc::Wd2793MicrosolIo),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(score, _)| *score > 0)
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, kind)| kind)
+}
+
 /// Retained firmware ROMs so profile/region switches preserve mounted BIOS/extension ROMs cleanly.
 #[derive(Clone, Debug, Default)]
 struct FirmwareBank {
@@ -46,6 +127,7 @@ struct FirmwareBank {
     cbios_sub: Option<Vec<u8>>,
     prefer_byo_sub: bool,
     disk_bios: Option<Vec<u8>>,
+    disk_fdc: Option<DetectedDiskFdc>,
     fmpac_bios: Option<Vec<u8>>,
     kanji_rom: Option<Vec<u8>>,
     hangul_rom: Option<Vec<u8>>,
@@ -189,31 +271,59 @@ impl MsxMachine {
         self.reset(ResetKind::Hard);
     }
 
+    /// Returns `true` when a real BYO Main BIOS is active instead of open C-BIOS.
+    #[inline]
+    fn using_byo_main(&self) -> bool {
+        self.firmware.prefer_byo_main && self.firmware.main_bios.is_some()
+    }
+
+    /// Returns `true` when a real BYO Sub BIOS is active instead of open C-BIOS Sub.
+    #[inline]
+    fn using_byo_sub(&self) -> bool {
+        self.firmware.prefer_byo_sub && self.firmware.sub_bios.is_some()
+    }
+
+    /// Applies the detected FDC controller & bus layout to `self.bus` and `self.config`.
+    fn apply_detected_fdc(&mut self, detected: DetectedDiskFdc) {
+        match detected {
+            DetectedDiskFdc::Wd2793Standard => {
+                self.bus.set_wd2793_layout(Wd2793BusLayout::Standard7FF8);
+                self.config.fdc_kind = MsxFdcKind::Wd2793;
+            }
+            DetectedDiskFdc::Wd2793National => {
+                self.bus.set_wd2793_layout(Wd2793BusLayout::National7FB8);
+                self.config.fdc_kind = MsxFdcKind::Wd2793;
+            }
+            DetectedDiskFdc::Wd2793MicrosolIo => {
+                self.bus.set_wd2793_layout(Wd2793BusLayout::MicrosolIoD0);
+                self.config.fdc_kind = MsxFdcKind::Wd2793;
+            }
+            DetectedDiskFdc::Tc8566Msx7FF2 => {
+                self.bus.set_tc8566_layout(Tc8566BusLayout::Msx7FF2);
+                self.config.fdc_kind = MsxFdcKind::Tc8566;
+            }
+        }
+    }
+
     /// Re-mounts all cached firmware blobs into `self.bus` according to the active `MsxProfile`.
     fn apply_all_firmware(&mut self) {
-        let main_rom = if self.firmware.prefer_byo_main {
-            self.firmware
-                .main_bios
-                .as_ref()
-                .or(self.firmware.cbios_main.as_ref())
+        if self.using_byo_main() {
+            if let Some(rom) = self.firmware.main_bios.as_ref() {
+                self.bus.slots.mount_main_bios(rom.clone());
+            }
+            // Never expose C-BIOS Logo ROM at Slot 0 Page 2 when a real BYO Main BIOS is active.
+            self.bus.slots.clear_cbios_logo();
         } else {
-            self.firmware
-                .cbios_main
-                .as_ref()
-                .or(self.firmware.main_bios.as_ref())
-        };
-        if let Some(rom) = main_rom {
-            self.bus.slots.mount_main_bios(rom.clone());
-        }
-        if let Some(logo) = self.firmware.cbios_logo.as_ref() {
-            self.bus.slots.mount_cbios_logo(logo.clone());
+            if let Some(rom) = self.firmware.cbios_main.as_ref() {
+                self.bus.slots.mount_main_bios(rom.clone());
+            }
+            if let Some(logo) = self.firmware.cbios_logo.as_ref() {
+                self.bus.slots.mount_cbios_logo(logo.clone());
+            }
         }
         if self.config.profile != MsxProfile::Msx1 {
-            let sub_rom = if self.firmware.prefer_byo_sub {
-                self.firmware
-                    .sub_bios
-                    .as_ref()
-                    .or(self.firmware.cbios_sub.as_ref())
+            let sub_rom = if self.using_byo_sub() {
+                self.firmware.sub_bios.as_ref()
             } else {
                 self.firmware
                     .cbios_sub
@@ -227,6 +337,9 @@ impl MsxMachine {
         if let Some(disk) = self.firmware.disk_bios.as_ref() {
             self.bus.slots.mount_disk_bios(disk.clone());
             self.bus.fdc_enabled = true;
+            if let Some(detected) = self.firmware.disk_fdc {
+                self.apply_detected_fdc(detected);
+            }
         }
         if let Some(fmpac) = self.firmware.fmpac_bios.as_ref() {
             self.bus.slots.mount_fmpac_bios(fmpac.clone());
@@ -243,6 +356,102 @@ impl MsxMachine {
             self.bus.audio.load_opl4_wavebank(wb);
             self.bus.audio.set_opl4_enabled(true);
             self.config.enable_moonsound = true;
+        }
+    }
+
+    /// Unmounts and clears a firmware slot (`"main"`, `"sub"`, `"disk"`, `"cbios_main"`,
+    /// `"cbios_logo"`, `"cbios_sub"`, `"fmpac"`, `"kanji"`, `"hangul"`, `"opl4_wavebank"`).
+    pub fn clear_firmware(&mut self, slot_id: &str) -> Result<(), CoreError> {
+        match slot_id {
+            firmware_ids::MAIN => {
+                self.firmware.main_bios = None;
+                self.firmware.prefer_byo_main = false;
+                self.bus.slots.clear_main_bios();
+                if let Some(cbios) = self.firmware.cbios_main.clone() {
+                    self.bus.slots.mount_main_bios(cbios);
+                }
+                if let Some(logo) = self.firmware.cbios_logo.clone() {
+                    self.bus.slots.mount_cbios_logo(logo);
+                }
+                Ok(())
+            }
+            firmware_ids::CBIOS_MAIN => {
+                self.firmware.cbios_main = None;
+                if !self.using_byo_main() {
+                    self.bus.slots.clear_main_bios();
+                    if let Some(main) = self.firmware.main_bios.clone() {
+                        self.firmware.prefer_byo_main = true;
+                        self.bus.slots.mount_main_bios(main);
+                        self.bus.slots.clear_cbios_logo();
+                    }
+                }
+                Ok(())
+            }
+            firmware_ids::CBIOS_LOGO => {
+                self.firmware.cbios_logo = None;
+                self.bus.slots.clear_cbios_logo();
+                Ok(())
+            }
+            firmware_ids::SUB => {
+                self.firmware.sub_bios = None;
+                self.firmware.prefer_byo_sub = false;
+                if self.config.profile != MsxProfile::Msx1 {
+                    self.bus.slots.clear_sub_bios();
+                    if let Some(cbios_sub) = self.firmware.cbios_sub.clone() {
+                        self.bus.slots.mount_sub_bios(cbios_sub);
+                    }
+                }
+                Ok(())
+            }
+            firmware_ids::CBIOS_SUB => {
+                self.firmware.cbios_sub = None;
+                if self.config.profile != MsxProfile::Msx1 && !self.using_byo_sub() {
+                    self.bus.slots.clear_sub_bios();
+                    if let Some(sub) = self.firmware.sub_bios.clone() {
+                        self.firmware.prefer_byo_sub = true;
+                        self.bus.slots.mount_sub_bios(sub);
+                    }
+                }
+                Ok(())
+            }
+            firmware_ids::DISK => {
+                self.firmware.disk_bios = None;
+                self.firmware.disk_fdc = None;
+                self.bus.slots.clear_disk_bios();
+                self.bus.set_wd2793_layout(Wd2793BusLayout::Standard7FF8);
+                self.config.fdc_kind = MsxFdcKind::Wd2793;
+                if !self.bus.fdc.is_disk_mounted(0) && !self.bus.fdc.is_disk_mounted(1) {
+                    self.bus.fdc_enabled = self.config.profile.has_memory_mapper();
+                    self.config.enable_fdc = self.bus.fdc_enabled;
+                }
+                Ok(())
+            }
+            firmware_ids::FMPAC => {
+                self.firmware.fmpac_bios = None;
+                self.bus.slots.clear_fmpac_bios();
+                let internal = self.config.profile.has_internal_opll();
+                self.bus.audio.set_opll_enabled(internal);
+                self.config.enable_fmpac = internal;
+                Ok(())
+            }
+            firmware_ids::KANJI => {
+                self.firmware.kanji_rom = None;
+                self.bus.slots.clear_kanji_rom();
+                Ok(())
+            }
+            firmware_ids::HANGUL => {
+                self.firmware.hangul_rom = None;
+                self.bus.slots.clear_hangul_rom();
+                Ok(())
+            }
+            firmware_ids::OPL4_WAVEBANK => {
+                self.firmware.opl4_wavebank = None;
+                self.bus.audio.load_opl4_wavebank(&[]);
+                Ok(())
+            }
+            other => Err(CoreError::InvalidState(format!(
+                "unknown MSX firmware slot '{other}'"
+            ))),
         }
     }
 
@@ -817,17 +1026,26 @@ impl Machine for MsxMachine {
                 self.firmware.main_bios = Some(data.clone());
                 self.firmware.prefer_byo_main = true;
                 self.bus.slots.mount_main_bios(data);
+                // Clear any C-BIOS Logo ROM from Slot 0 Page 2 so real Main BIOS boots cleanly.
+                self.bus.slots.clear_cbios_logo();
                 Ok(())
             }
             firmware_ids::CBIOS_MAIN => {
                 self.firmware.cbios_main = Some(data.clone());
-                self.firmware.prefer_byo_main = false;
-                self.bus.slots.mount_main_bios(data);
+                if self.firmware.main_bios.is_none() {
+                    self.firmware.prefer_byo_main = false;
+                    self.bus.slots.mount_main_bios(data);
+                    if let Some(logo) = self.firmware.cbios_logo.clone() {
+                        self.bus.slots.mount_cbios_logo(logo);
+                    }
+                }
                 Ok(())
             }
             firmware_ids::CBIOS_LOGO => {
                 self.firmware.cbios_logo = Some(data.clone());
-                self.bus.slots.mount_cbios_logo(data);
+                if !self.using_byo_main() {
+                    self.bus.slots.mount_cbios_logo(data);
+                }
                 Ok(())
             }
             firmware_ids::SUB => {
@@ -840,17 +1058,30 @@ impl Machine for MsxMachine {
             }
             firmware_ids::CBIOS_SUB => {
                 self.firmware.cbios_sub = Some(data.clone());
-                self.firmware.prefer_byo_sub = false;
-                if self.config.profile != MsxProfile::Msx1 {
-                    self.bus.slots.mount_sub_bios(data);
+                if self.firmware.sub_bios.is_none() {
+                    self.firmware.prefer_byo_sub = false;
+                    if self.config.profile != MsxProfile::Msx1 {
+                        self.bus.slots.mount_sub_bios(data);
+                    }
                 }
                 Ok(())
             }
             firmware_ids::DISK => {
+                if data.len() > crate::slots::MSX_PAGE_SIZE {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "Disk BIOS slot expects a 16 KiB MSX Disk BIOS ROM (got {} KiB; 64 KiB MSX-DOS 2 kernel/turboR ROMs cannot be loaded into the 16 KiB 'disk' BIOS slot — load a 16 KiB Disk.rom instead)",
+                        data.len() / 1024
+                    )));
+                }
+                let detected = detect_disk_rom_fdc(&data);
                 self.firmware.disk_bios = Some(data.clone());
+                self.firmware.disk_fdc = detected;
                 self.bus.slots.mount_disk_bios(data);
                 self.bus.fdc_enabled = true;
                 self.config.enable_fdc = true;
+                if let Some(fdc) = detected {
+                    self.apply_detected_fdc(fdc);
+                }
                 Ok(())
             }
             firmware_ids::FMPAC => {

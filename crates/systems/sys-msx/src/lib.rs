@@ -24,7 +24,7 @@ pub use bus::{MsxBus, MsxEvent, MsxJoystickPorts};
 pub use machine::{MsxMachine, MSX_SCHEMA_VERSION};
 pub use profile::{MsxConfig, MsxFdcKind, MsxProfile, MsxRegion, MSX_DESCRIPTOR};
 
-use wasm_bindgen::prelude::wasm_bindgen;
+use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
 wasmulator_wasm_bridge::export_wasm_machine!(
     pub struct WasmulatorMsx => MsxMachine,
@@ -34,6 +34,15 @@ wasmulator_wasm_bridge::export_wasm_machine!(
 
 #[wasm_bindgen]
 impl WasmulatorMsx {
+    /// Unmounts and clears a previously loaded firmware slot from the live MSX machine.
+    pub fn clear_firmware(&mut self, slot_id: &str) -> Result<(), JsValue> {
+        self.bridge_mut()
+            .machine_mut()
+            .clear_firmware(slot_id)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let _ = self.bridge_mut().memory_epoch();
+        Ok(())
+    }
     /// Selects the active MSX machine profile (`"msx1"`, `"msx2"`, `"msx2plus"`, `"korean-msx2"`,
     /// `"korean-msx2plus"`) and video timing region (`"ntsc"`, `"pal"`).
     pub fn set_msx_profile(&mut self, profile: &str, region: &str) {

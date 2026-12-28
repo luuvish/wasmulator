@@ -332,6 +332,27 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "clear-firmware": {
+      if (!core) return;
+      try {
+        core.clearFirmware?.(msg.slotKey);
+        post({
+          type: "firmware-cleared",
+          slotKey: msg.slotKey,
+          ok: true,
+          opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
+        });
+      } catch (err) {
+        post({
+          type: "firmware-cleared",
+          slotKey: msg.slotKey,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      break;
+    }
+
     case "set-msx-profile": {
       if (!core) return;
       core.setMsxProfile?.(msg.profile, msg.region);

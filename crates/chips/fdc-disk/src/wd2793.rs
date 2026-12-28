@@ -52,7 +52,7 @@ pub mod status {
     pub const NOT_READY: u8 = 0x80;
 }
 
-/// Memory-mapped MSX interface wiring for WD2793.
+/// Memory-mapped or I/O-mapped MSX interface wiring for WD2793.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Wd2793BusLayout {
     /// Standard Philips / Sony / Panasonic / Sanyo MSX layout (`$7FF8..=$7FFF`).
@@ -62,11 +62,16 @@ pub enum Wd2793BusLayout {
     /// - `$7FFF` (Read): Bit 7 = `!DRQ` (0 = active), Bit 6 = `!INTRQ` (0 = active)
     #[default]
     Standard7FF8,
-    /// National CF-3300 / FS-4000 layout (`$7FB8..=$7FBF`).
+    /// National CF-3300 / FS-4000 / Spectravideo SVI-738 layout (`$7FB8..=$7FBF`).
     /// - `$7FB8..=$7FBB`: WD2793 Status/Command, Track, Sector, Data
     /// - `$7FBC` (Write): Bit 0 = Drive A, Bit 1 = Drive B, Bit 2 = Side, Bit 3 = Motor ON
-    /// - `$7FBC` (Read): Bit 7 = `!INTRQ` (0 = active), Bit 6 = `!DRQ` (0 = active)
+    /// - `$7FBC` (Read): Bit 7 = `INTRQ` (1 = active), Bit 6 = `!DRQ` (0 = active)
     National7FB8,
+    /// Microsol CDX-2 / Gradiente / DDX-30 Z80 I/O-mapped layout (ports `$D0..=$D4`).
+    /// - `$D0..=$D3`: WD2793 Status/Command, Track, Sector, Data
+    /// - `$D4` (Write): Bit 0 = Drive A, Bit 1 = Drive B, Bit 4 = Side, Bit 5 = Motor ON
+    /// - `$D4` (Read): Bit 7 = `INTRQ` (active-high), Bit 6 = `DRQ` (active-high)
+    MicrosolIoD0,
 }
 
 /// Spindle motor operational state for WD2793 drives.
@@ -744,9 +749,9 @@ impl Wd2793 {
                 val
             }
             Wd2793BusLayout::National7FB8 => {
-                // National CF-3300 layout: Bit 7 = !INTRQ (active low), Bit 6 = !DRQ (active low).
+                // National CF-3300 / SVI-738 layout: Bit 7 = INTRQ (active high), Bit 6 = !DRQ (active low).
                 let mut val = 0x3F;
-                if !self.intrq {
+                if self.intrq {
                     val |= 0x80;
                 }
                 if !self.drq {
@@ -754,10 +759,22 @@ impl Wd2793 {
                 }
                 val
             }
+            Wd2793BusLayout::MicrosolIoD0 => {
+                // Microsol CDX-2 / Gradiente / DDX-30 I/O port $D4:
+                // Bit 7 = INTRQ (active high), Bit 6 = DRQ (active high).
+                let mut val = 0x00;
+                if self.intrq {
+                    val |= 0x80;
+                }
+                if self.drq {
+                    val |= 0x40;
+                }
+                val
+            }
         }
     }
 
-    // ---- MSX Memory-Mapped Bus API ----
+    // ---- MSX Memory-Mapped / I/O-Mapped Bus API ----
 
     /// Reads a register by 0-based offset (`0..=7`) according to the configured bus layout.
     #[inline]
@@ -774,7 +791,7 @@ impl Wd2793 {
                 7 => self.read_irq_drq_port(),
                 _ => 0xFF,
             },
-            Wd2793BusLayout::National7FB8 => match offset & 0x07 {
+            Wd2793BusLayout::National7FB8 | Wd2793BusLayout::MicrosolIoD0 => match offset & 0x07 {
                 0 => self.read_status(),
                 1 => self.read_track(),
                 2 => self.read_sector(),
@@ -824,6 +841,26 @@ impl Wd2793 {
                     self.set_drive_select(drive);
                     self.set_side((val >> 2) & 0x01);
                     self.set_motor((val & 0x08) != 0);
+                }
+                _ => {}
+            },
+            Wd2793BusLayout::MicrosolIoD0 => match offset & 0x07 {
+                0 => self.write_command(val),
+                1 => self.write_track(val),
+                2 => self.write_sector(val),
+                3 => self.write_data(val),
+                4 => {
+                    self.control_latch = val;
+                    let drive = if (val & 0x01) != 0 {
+                        Some(0)
+                    } else if (val & 0x02) != 0 {
+                        Some(1)
+                    } else {
+                        None
+                    };
+                    self.set_drive_select(drive);
+                    self.set_side((val >> 4) & 0x01);
+                    self.set_motor((val & 0x20) != 0);
                 }
                 _ => {}
             },

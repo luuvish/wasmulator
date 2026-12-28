@@ -79,9 +79,26 @@ impl FdcController {
         Self::Wd2793(Box::default())
     }
 
+    /// Creates a new WD2793 controller with an explicit MSX bus layout (`Standard7FF8`,
+    /// `National7FB8`, or `MicrosolIoD0`).
+    pub fn new_wd2793_with_layout(layout: Wd2793BusLayout) -> Self {
+        Self::Wd2793(Box::new(Wd2793::with_layout(layout, DEFAULT_CLOCK_HZ)))
+    }
+
     /// Creates a new TC8566AF controller with standard `$7FF2..=$7FF5` MSX layout.
     pub fn new_tc8566() -> Self {
         Self::Tc8566(Box::default())
+    }
+
+    /// Creates a new TC8566AF controller with an explicit MSX bus layout.
+    pub fn new_tc8566_with_layout(layout: Tc8566BusLayout) -> Self {
+        Self::Tc8566(Box::new(Tc8566::with_layout(layout, DEFAULT_CLOCK_HZ)))
+    }
+
+    /// Returns `true` when the active controller is a Microsol I/O-mapped WD2793 (`$D0..=$D4`).
+    #[inline]
+    pub fn uses_microsol_io(&self) -> bool {
+        matches!(self, Self::Wd2793(wd) if wd.bus_layout() == Wd2793BusLayout::MicrosolIoD0)
     }
 
     /// Resets the active controller while keeping mounted disks attached.

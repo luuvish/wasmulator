@@ -406,16 +406,66 @@ impl SlotManager {
         self.rebuild_fastmem();
     }
 
+    /// Clears `clear_span` fixed 16 KiB pages starting at `base_page` inside `(primary, subslot)`
+    /// without disturbing unrelated pages in the same slot/subslot.
+    fn clear_rom_overlay(&mut self, primary: u8, subslot: u8, base_page: u8, clear_span: u8) {
+        if primary >= 4 || subslot >= 4 || base_page >= 4 {
+            return;
+        }
+        let p = usize::from(primary);
+        let s = if self.expanded[p] {
+            usize::from(subslot)
+        } else {
+            0
+        };
+
+        let base = usize::from(base_page);
+        let clear_end = (base + usize::from(clear_span)).min(4);
+        match &mut self.slots[p][s] {
+            SlotDevice::RomPages(pages) => {
+                for slot_page in &mut pages[base..clear_end] {
+                    *slot_page = None;
+                }
+                if pages.iter().all(Option::is_none) {
+                    self.slots[p][s] = SlotDevice::Empty;
+                }
+            }
+            SlotDevice::Rom {
+                base_page: eb,
+                page_count: ec,
+                ..
+            } => {
+                let rom_start = usize::from(*eb);
+                let rom_end = rom_start + usize::from(*ec);
+                if rom_start >= base && rom_end <= clear_end {
+                    self.slots[p][s] = SlotDevice::Empty;
+                }
+            }
+            _ => {}
+        }
+        self.rebuild_fastmem();
+    }
+
     /// Convenience helper: mounts Main BIOS (32 KiB at `$0000..=$7FFF`, pages `0..=1`) in
     /// unexpanded Primary Slot `0` without disturbing C-BIOS Logo ROM in page `2`.
     pub fn mount_main_bios(&mut self, rom: Vec<u8>) {
         self.mount_rom_overlay(0, 0, 0, 2, rom);
     }
 
+    /// Clears Main BIOS pages (`0..=1`) in Primary Slot `0` without disturbing page `2`.
+    pub fn clear_main_bios(&mut self) {
+        self.clear_rom_overlay(0, 0, 0, 2);
+    }
+
     /// Convenience helper: mounts C-BIOS Logo ROM (16 KiB at `$8000..=$BFFF`, page `2`) in
     /// unexpanded Primary Slot `0` alongside Main BIOS (NEVER expands Slot 0).
     pub fn mount_cbios_logo(&mut self, rom: Vec<u8>) {
         self.mount_rom_overlay(0, 0, 2, 1, rom);
+    }
+
+    /// Clears C-BIOS Logo ROM (page `2`) in Primary Slot `0` without disturbing Main BIOS.
+    pub fn clear_cbios_logo(&mut self) {
+        self.clear_rom_overlay(0, 0, 2, 1);
     }
 
     /// Convenience helper: mounts FM-PAC / MSX-MUSIC BIOS (16 KiB at `$4000..=$7FFF`, page `1`)
@@ -425,11 +475,21 @@ impl SlotManager {
         self.mount_rom_overlay(3, 1, 1, 1, rom);
     }
 
+    /// Clears FM-PAC BIOS (page `1`) in expanded Slot `3-1` without disturbing Sub BIOS.
+    pub fn clear_fmpac_bios(&mut self) {
+        self.clear_rom_overlay(3, 1, 1, 1);
+    }
+
     /// Convenience helper: mounts MSX2/2+ Sub BIOS (16 KiB at `$0000..=$3FFF`, page `0`) in
     /// expanded Slot `3-1` without disturbing FM-PAC BIOS at page `1`.
     pub fn mount_sub_bios(&mut self, rom: Vec<u8>) {
         self.set_expanded(3, true);
         self.mount_rom_overlay(3, 1, 0, 1, rom);
+    }
+
+    /// Clears Sub BIOS (page `0`) in expanded Slot `3-1` without disturbing FM-PAC BIOS.
+    pub fn clear_sub_bios(&mut self) {
+        self.clear_rom_overlay(3, 1, 0, 1);
     }
 
     /// Convenience helper: mounts Disk BIOS (16 KiB at `$4000..=$7FFF`, page `1`) in Slot `3-2`.
@@ -438,15 +498,36 @@ impl SlotManager {
         self.mount_rom_overlay(3, 2, 1, 1, rom);
     }
 
+    /// Clears Disk BIOS from Slot `3-2`.
+    pub fn clear_disk_bios(&mut self) {
+        if self.expanded[3] {
+            self.mount_device(3, 2, SlotDevice::Empty);
+        }
+    }
+
     /// Convenience helper: mounts Korean Hangul ROM (Daewoo/Zemmix layout) in Slot `3-3`.
     pub fn mount_hangul_rom(&mut self, rom: Vec<u8>) {
         self.set_expanded(3, true);
         self.mount_device(3, 3, SlotDevice::HangulRom(HangulRomDevice::new(rom)));
     }
 
+    /// Clears Korean Hangul ROM from Slot `3-3`.
+    pub fn clear_hangul_rom(&mut self) {
+        if self.expanded[3] {
+            self.mount_device(3, 3, SlotDevice::Empty);
+        }
+    }
+
     /// Convenience helper: mounts JIS Kanji ROM (128 KiB JIS-1 or 256 KiB JIS-1+JIS-2) for `$D8..=$DB`.
     pub fn mount_kanji_rom(&mut self, rom: Vec<u8>) {
         self.kanji_rom = rom;
+        self.kanji1_addr = 0;
+        self.kanji2_addr = 0;
+    }
+
+    /// Clears JIS Kanji ROM.
+    pub fn clear_kanji_rom(&mut self) {
+        self.kanji_rom.clear();
         self.kanji1_addr = 0;
         self.kanji2_addr = 0;
     }

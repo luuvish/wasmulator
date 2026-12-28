@@ -749,7 +749,7 @@ fn wd2793_national_7fb8_bus_layout() {
     assert_eq!(fdc.side(), 0);
     assert!(fdc.is_motor_ready());
 
-    // Read Sector 1 via $7FB8..$7FBC (National layout: bit 7 = !INTRQ, bit 6 = !DRQ)
+    // Read Sector 1 via $7FB8..$7FBC (National layout: bit 7 = INTRQ active high, bit 6 = !DRQ active low)
     fdc.write_mem(0x7FBA, 1);
     fdc.write_mem(0x7FB8, 0x80);
     let mut out = Vec::new();
@@ -757,7 +757,7 @@ fn wd2793_national_7fb8_bus_layout() {
         let p = fdc.read_mem(0x7FBC);
         if (p & 0x40) == 0 {
             out.push(fdc.read_mem(0x7FBB));
-        } else if (p & 0x80) == 0 {
+        } else if (p & 0x80) != 0 {
             break;
         } else {
             fdc.step_cycles(40);
@@ -1243,4 +1243,76 @@ fn tc8566_overrun_sk_skip_and_not_ready() {
     let res = tc_read_result(&mut fdc, 7);
     assert_eq!(res[0], st0::IC_ABNORMAL);
     assert_eq!(res[1], st1::OR);
+}
+
+#[test]
+fn wd2793_microsol_io_d0_d4_bus_layout_and_savestate() {
+    let geom = DiskGeometry::MSX_720K;
+    let img_a = make_dsk_image(geom, 0xF9);
+    let mut img_b = make_dsk_image(geom, 0xF9);
+    // Distinct marker on Drive B Side 1 Sector 2
+    let off_b = geom.chs_to_offset(0, 1, 2).unwrap() as usize;
+    img_b[off_b..off_b + 4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    let mut fdc = Wd2793::with_layout(Wd2793BusLayout::MicrosolIoD0, DEFAULT_CLOCK_HZ);
+    fdc.set_motor_spinup_cycles(0);
+    fdc.mount_disk(0, Box::new(MemoryBlockStorage::new_writable(img_a.clone())))
+        .unwrap();
+    fdc.mount_disk(
+        1,
+        Box::new(MemoryBlockStorage::new_read_only(img_b.clone())),
+    )
+    .unwrap();
+
+    // Port $D4 write: Drive A (bit 0) + Side 0 (bit 4=0) + Motor ON (bit 5) = 0x21
+    fdc.write_mem(0x00D4, 0x21);
+    assert_eq!(fdc.selected_drive(), Some(0));
+    assert_eq!(fdc.side(), 0);
+    assert!(fdc.is_motor_ready());
+
+    // Read Sector 1 via Microsol I/O ports $D0..=$D4 (bit 7 = INTRQ high, bit 6 = DRQ high)
+    fdc.write_mem(0x00D2, 1);
+    fdc.write_mem(0x00D0, 0x80);
+    let mut out_a = Vec::new();
+    for _ in 0..50_000 {
+        let p = fdc.read_mem(0x00D4);
+        if (p & 0x40) != 0 {
+            out_a.push(fdc.read_mem(0x00D3));
+        } else if (p & 0x80) != 0 {
+            break;
+        } else {
+            fdc.step_cycles(40);
+        }
+    }
+    assert_eq!(out_a.as_slice(), &img_a[..512]);
+    let _ = fdc.read_mem(0x00D0); // clear INTRQ
+
+    // Select Drive B (bit 1) + Side 1 (bit 4) + Motor ON (bit 5) = 0x32 and read Sector 2
+    fdc.write_mem(0x00D4, 0x32);
+    assert_eq!(fdc.selected_drive(), Some(1));
+    assert_eq!(fdc.side(), 1);
+    fdc.write_mem(0x00D2, 2);
+    fdc.write_mem(0x00D0, 0x80);
+    let mut out_b = Vec::new();
+    for _ in 0..50_000 {
+        let p = fdc.read_mem(0x00D4);
+        if (p & 0x40) != 0 {
+            out_b.push(fdc.read_mem(0x00D3));
+        } else if (p & 0x80) != 0 {
+            break;
+        } else {
+            fdc.step_cycles(40);
+        }
+    }
+    assert_eq!(&out_b[..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(out_b.as_slice(), &img_b[off_b..off_b + 512]);
+
+    // SaveState round-trip preserves MicrosolIoD0 layout cleanly
+    let snap = fdc.save_snapshot();
+    assert_eq!(snap.bus_layout, Wd2793BusLayout::MicrosolIoD0);
+    let mut restored = Wd2793::new();
+    restored.load_snapshot(&snap).unwrap();
+    assert_eq!(restored.bus_layout(), Wd2793BusLayout::MicrosolIoD0);
+    assert_eq!(restored.selected_drive(), Some(1));
+    assert_eq!(restored.side(), 1);
 }

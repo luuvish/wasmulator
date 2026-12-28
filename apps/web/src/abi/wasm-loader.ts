@@ -65,6 +65,7 @@ export interface WasmBridgeMachineInstance {
   mount_media(slotId: number, bytes: Uint8Array, writable: boolean): void;
   eject_media(slotId: number): void;
   mount_firmware(slotId: string, bytes: Uint8Array): void;
+  clear_firmware?(slotId: string): void;
   flush_persistent_storage(): void;
   save_state(compress: boolean): Uint8Array;
   load_state(bytes: Uint8Array, verifyFingerprint: boolean): void;
@@ -377,6 +378,12 @@ export class WasmHybridCore implements CoreInstance {
   mountFirmware(slotKey: string, bytes: Uint8Array): void {
     this.bridge.mount_firmware(slotKey, bytes);
     this.loadedFirmwareKeys.add(slotKey);
+    this.refreshLinearMemoryViews(true);
+  }
+
+  clearFirmware(slotKey: string): void {
+    this.bridge.clear_firmware?.(slotKey);
+    this.loadedFirmwareKeys.delete(slotKey);
     this.refreshLinearMemoryViews(true);
   }
 

@@ -408,12 +408,48 @@ impl MsxBus {
         if self.fdc_kind == kind {
             return;
         }
-        let d0 = self.fdc.eject_disk(0);
-        let d1 = self.fdc.eject_disk(1);
-        let mut next = match kind {
+        let next = match kind {
             MsxFdcKind::Wd2793 => FdcController::new_wd2793(),
             MsxFdcKind::Tc8566 => FdcController::new_tc8566(),
         };
+        self.replace_fdc_controller(kind, next);
+    }
+
+    /// Switches FDC controller to an explicit WD2793 bus layout (`Standard7FF8`, `National7FB8`,
+    /// or `MicrosolIoD0`) while preserving any mounted floppy drives.
+    pub fn set_wd2793_layout(&mut self, layout: Wd2793BusLayout) {
+        if let FdcController::Wd2793(wd) = &self.fdc {
+            if wd.bus_layout() == layout {
+                self.fdc_kind = MsxFdcKind::Wd2793;
+                self.config.fdc_kind = MsxFdcKind::Wd2793;
+                return;
+            }
+        }
+        self.replace_fdc_controller(
+            MsxFdcKind::Wd2793,
+            FdcController::new_wd2793_with_layout(layout),
+        );
+    }
+
+    /// Switches FDC controller to an explicit TC8566AF bus layout (`Msx7FF2` or `Msx7FF8`) while
+    /// preserving any mounted floppy drives.
+    pub fn set_tc8566_layout(&mut self, layout: Tc8566BusLayout) {
+        if let FdcController::Tc8566(tc) = &self.fdc {
+            if tc.bus_layout() == layout {
+                self.fdc_kind = MsxFdcKind::Tc8566;
+                self.config.fdc_kind = MsxFdcKind::Tc8566;
+                return;
+            }
+        }
+        self.replace_fdc_controller(
+            MsxFdcKind::Tc8566,
+            FdcController::new_tc8566_with_layout(layout),
+        );
+    }
+
+    fn replace_fdc_controller(&mut self, kind: MsxFdcKind, mut next: FdcController) {
+        let d0 = self.fdc.eject_disk(0);
+        let d1 = self.fdc.eject_disk(1);
         if let Some(s) = d0 {
             let _ = next.mount_disk(0, s);
         }
@@ -571,6 +607,7 @@ impl MsxBus {
             FdcController::Wd2793(wd) => match wd.bus_layout() {
                 Wd2793BusLayout::Standard7FF8 => (0x3FF8..=0x3FFF).contains(&page_off),
                 Wd2793BusLayout::National7FB8 => (0x3FB8..=0x3FBF).contains(&page_off),
+                Wd2793BusLayout::MicrosolIoD0 => false,
             },
             FdcController::Tc8566(tc) => match tc.bus_layout() {
                 Tc8566BusLayout::Msx7FF2 => (0x3FF2..=0x3FF5).contains(&page_off),
@@ -808,6 +845,12 @@ impl BusZ80 for MsxBus {
                 }
             }
 
+            // Microsol CDX-2 / Gradiente / DDX-30 I/O-mapped WD2793 FDC ($D0..=$D4)
+            0xD0..=0xD4 if self.fdc_enabled && self.fdc.uses_microsol_io() => {
+                self.catch_up_fdc();
+                self.fdc.read_mem(u16::from(p))
+            }
+
             // JIS Kanji ROM ($D8..=$DB)
             0xD8..=0xDB => {
                 if self.config.profile.has_kanji_rom() {
@@ -957,6 +1000,12 @@ impl BusZ80 for MsxBus {
                     self.audio.write_opl4_fm2_data(val);
                     self.refresh_irq_line();
                 }
+            }
+
+            // Microsol CDX-2 / Gradiente / DDX-30 I/O-mapped WD2793 FDC ($D0..=$D4)
+            0xD0..=0xD4 if self.fdc_enabled && self.fdc.uses_microsol_io() => {
+                self.catch_up_fdc();
+                self.fdc.write_mem(u16::from(p), val);
             }
 
             // JIS Kanji ROM ($D8..=$DB)

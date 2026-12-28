@@ -83,6 +83,7 @@ export interface WorkerClientCallbacks {
   onCassetteStatus?(status: CassetteStatus): void;
   onMsxProfileUpdated?(ev: MsxProfileUpdatedEvent): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
+  onFirmwareCleared?(ev: FirmwareMountedEvent): void;
 }
 
 export class EmulatorWorkerClient {
@@ -219,6 +220,10 @@ export class EmulatorWorkerClient {
       { type: "mount-firmware", slotKey, bytes: copy } satisfies MainToWorkerMessage,
       [copy.buffer],
     );
+  }
+
+  clearFirmware(slotKey: string): void {
+    this.post({ type: "clear-firmware", slotKey });
   }
 
   setMsxProfile(profile: MsxMachineProfile, region: MsxRegion): void {
@@ -575,6 +580,16 @@ export class EmulatorWorkerClient {
 
       case "firmware-mounted": {
         this.callbacks.onFirmwareMounted?.({
+          slotKey: msg.slotKey,
+          ok: msg.ok,
+          opl4WavebankLoaded: msg.opl4WavebankLoaded,
+          error: msg.error,
+        });
+        break;
+      }
+
+      case "firmware-cleared": {
+        this.callbacks.onFirmwareCleared?.({
           slotKey: msg.slotKey,
           ok: msg.ok,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,

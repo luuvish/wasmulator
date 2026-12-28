@@ -158,7 +158,12 @@ export class WmulToolbarElement extends HTMLElement {
     }
 
     const playBtn = this.querySelector<HTMLButtonElement>('[data-el="play-btn"]');
-    if (playBtn) playBtn.textContent = this.state.running ? "Pause" : "Resume";
+    if (playBtn) {
+      playBtn.textContent = this.state.running ? "Pause" : "Resume";
+      playBtn.title = this.state.hasKeyboardMatrix
+        ? "Pause / Resume (P)"
+        : "Pause / Resume (Space)";
+    }
 
     const ff = this.querySelector<HTMLSelectElement>('[data-el="ff"]');
     if (ff) ff.value = this.state.fastForward;

@@ -152,7 +152,7 @@ export class WmulInputMapperElement extends HTMLElement {
               </button>
             </div>
             <p class="wmul-hint">${getMsxLayoutHint(this.keyboardLayout)}</p>
-            <p class="wmul-hint">When Capture is ON, all typing routes into the keyboard matrix instead of emulator shortcuts (Space/Tab/Backspace/F5).</p>
+            <p class="wmul-hint">Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.</p>
           </div>
         `
         : "";

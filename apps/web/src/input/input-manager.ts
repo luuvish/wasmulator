@@ -47,6 +47,27 @@ export interface InputBindingsSnapshot {
   readonly keyboardLayout?: KeyboardLayoutId;
 }
 
+/**
+ * Essential MSX gameplay/control keys forwarded into the MSX 11x8 keyboard matrix even when
+ * full Keyboard Capture mode is OFF (so Space, Return/Enter, cursor arrows, F1..F4, and Escape
+ * work out of the box for disk/action games like Ys II without interfering with letter joypad
+ * bindings like KeyX/KeyZ or quick-save F5/F7).
+ */
+export const MSX_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
+  "Space",
+  "Enter",
+  "NumpadEnter",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "Escape",
+]);
+
 const DEFAULT_P1_KEYS: Record<string, string> = {
   UP: "ArrowUp",
   DOWN: "ArrowDown",
@@ -360,7 +381,10 @@ export class InputManager {
         return;
       }
 
-      if (this.isBoundCode(ev.code)) {
+      if (
+        this.isBoundCode(ev.code) ||
+        (this.hasKeyboardMatrix() && MSX_GAMEPLAY_PASSTHROUGH_CODES.has(ev.code))
+      ) {
         ev.preventDefault();
       }
       this.pressedKeys.add(ev.code);
@@ -588,6 +612,18 @@ export class InputManager {
         this.keyboardLayout,
         this.frameState.keyboardMatrix,
       );
+    } else if (this.hasKeyboardMatrix()) {
+      // Pass essential MSX gameplay keys (Space, Enter/Return, Arrows, F1..F4, Escape) through to
+      // the keyboard matrix even when full Keyboard Capture is OFF so MSX games work immediately.
+      for (const code of this.pressedKeys) {
+        if (MSX_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
+          writePressedCodesToMsxMatrix(
+            [code],
+            this.keyboardLayout,
+            this.frameState.keyboardMatrix,
+          );
+        }
+      }
     }
     this.frameState.keyboardLayout = keyboardLayoutToCode(this.keyboardLayout);
 

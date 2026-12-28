@@ -51,6 +51,7 @@ export type MainToWorkerMessage =
     }
   | { type: "eject-media"; slotId: number }
   | { type: "mount-firmware"; slotKey: string; bytes: Uint8Array }
+  | { type: "clear-firmware"; slotKey: string }
   | { type: "set-msx-profile"; profile: MsxMachineProfile; region: MsxRegion }
   | {
       type: "cassette-control";
@@ -148,6 +149,13 @@ export type WorkerToMainMessage =
     }
   | {
       type: "firmware-mounted";
+      slotKey: string;
+      ok: boolean;
+      opl4WavebankLoaded?: boolean;
+      error?: string;
+    }
+  | {
+      type: "firmware-cleared";
       slotKey: string;
       ok: boolean;
       opl4WavebankLoaded?: boolean;

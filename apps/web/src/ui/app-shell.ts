@@ -64,7 +64,14 @@ import type {
   WmulStoragePanelElement,
 } from "./components/wmul-storage-panel.js";
 import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
+import {
+  resolveGlobalShortcut,
+  shouldHardResetOnMediaMount,
+  type GlobalShortcutAction,
+} from "./shell-policy.js";
 import { ToastManager } from "./toast.js";
+
+export { resolveGlobalShortcut, shouldHardResetOnMediaMount, type GlobalShortcutAction };
 
 function triggerDownload(filename: string, bytes: Uint8Array): void {
   const copy = new Uint8Array(bytes.byteLength);
@@ -122,6 +129,8 @@ export class WasmulatorApp {
   private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
+  private pendingBiosHardReset = false;
+  private readonly pendingFirmwareUploads = new Map<string, string>();
   private readOnlyConflict = false;
   private readOnlyReason = "";
   private cheats: CheatEntry[] = [];
@@ -292,8 +301,49 @@ export class WasmulatorApp {
         if (ev.opl4WavebankLoaded !== undefined) {
           this.opl4WavebankLoaded = ev.opl4WavebankLoaded;
         }
+        const uploadedFilename = this.pendingFirmwareUploads.get(ev.slotKey);
+        this.pendingFirmwareUploads.delete(ev.slotKey);
+
+        if (!ev.ok) {
+          if (uploadedFilename) {
+            void this.opfs.deleteFirmware(this.systemSlug, ev.slotKey).then(() => {
+              void this.refreshStoragePanel();
+            });
+          }
+          this.toast.show(
+            `Firmware '${ev.slotKey}' rejected: ${ev.error ?? "invalid image"}`,
+            "warn",
+            7000,
+          );
+          void this.refreshStoragePanel();
+          return;
+        }
+
+        if (uploadedFilename) {
+          if (!this.hasMountedMedia) {
+            this.pendingBiosHardReset = false;
+            this.workerClient?.reset("hard");
+            this.toast.show(
+              `Stored local firmware '${uploadedFilename}' in OPFS (firmware/${this.systemSlug}/${ev.slotKey}).`,
+              "info",
+            );
+          } else {
+            this.pendingBiosHardReset = true;
+            this.toast.show(
+              `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.`,
+              "info",
+              4500,
+            );
+          }
+        }
+        void this.refreshStoragePanel();
+      },
+      onFirmwareCleared: (ev) => {
+        if (ev.opl4WavebankLoaded !== undefined) {
+          this.opl4WavebankLoaded = ev.opl4WavebankLoaded;
+        }
         if (!ev.ok && ev.error) {
-          this.toast.show(`Firmware '${ev.slotKey}' failed: ${ev.error}`, "warn");
+          this.toast.show(`Clear firmware '${ev.slotKey}' failed: ${ev.error}`, "warn");
         }
         void this.refreshStoragePanel();
       },
@@ -440,8 +490,14 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:open-rom", () => this.romFileInput.click());
     this.root.addEventListener("wmul:toggle-play", () => this.togglePause());
     this.root.addEventListener("wmul:reset-soft", () => {
-      this.workerClient?.reset("soft");
-      this.toast.show("Soft reset triggered.", "info", 1800);
+      if (this.pendingBiosHardReset) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+        this.toast.show("Hard reset triggered with updated BIOS.", "info", 2200);
+      } else {
+        this.workerClient?.reset("soft");
+        this.toast.show("Soft reset triggered.", "info", 1800);
+      }
     });
     this.root.addEventListener("wmul:ff-change", (ev) => {
       const mode = (ev as CustomEvent<{ mode: FastForwardMode }>).detail.mode;
@@ -661,24 +717,33 @@ export class WasmulatorApp {
         ev as CustomEvent<{ key: string; filename: string; bytes: Uint8Array }>
       ).detail;
       await this.opfs.writeFirmware(this.systemSlug, key, bytes);
+      this.pendingFirmwareUploads.set(key, filename);
       this.workerClient?.mountFirmware(key, bytes);
       if (key === "opl4_wavebank") {
         this.opl4WavebankLoaded = true;
       }
-      this.toast.show(
-        `Stored local firmware '${filename}' in OPFS (firmware/${this.systemSlug}/${key}).`,
-        "info",
-      );
       await this.refreshStoragePanel();
     });
     this.root.addEventListener("wmul:bios-delete", async (ev) => {
       const { key } = (ev as CustomEvent<{ key: string }>).detail;
       await this.opfs.deleteFirmware(this.systemSlug, key);
       await this.opfs.deleteEntry("bios", key);
+      this.workerClient?.clearFirmware(key);
       if (key === "opl4_wavebank") {
         this.opl4WavebankLoaded = false;
       }
-      this.toast.show(`Cleared firmware slot '${key}'.`, "info");
+      if (!this.hasMountedMedia) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+        this.toast.show(`Cleared firmware slot '${key}'.`, "info");
+      } else {
+        this.pendingBiosHardReset = true;
+        this.toast.show(
+          `Cleared firmware slot '${key}' — click Reset to reboot.`,
+          "info",
+          4000,
+        );
+      }
       await this.refreshStoragePanel();
     });
 
@@ -833,6 +898,8 @@ export class WasmulatorApp {
     const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
     const isWritable = Boolean(slotDesc?.writable);
     const isHotSwappable = Boolean(slotDesc?.hotSwappable);
+    const occupiedBefore = new Set(this.mountedSlots.keys());
+    const autoBootReset = shouldHardResetOnMediaMount(this.systemSlug, slotId, occupiedBefore);
 
     // Flush existing dirty floppy in this slot before hot-swapping
     const prevSlot = this.mountedSlots.get(slotId);
@@ -854,6 +921,10 @@ export class WasmulatorApp {
       const persisted = await this.opfs.readFloppyImage(opfsKey);
       const bytes = persisted ?? new Uint8Array(await file.arrayBuffer());
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
+      if (autoBootReset) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+      }
       if (persisted) {
         this.toast.show(`Restored persisted writable disk '${file.name}' from OPFS.`, "info", 3200);
       }
@@ -1089,9 +1160,15 @@ export class WasmulatorApp {
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
-    // Auto-mount any locally stored OPFS firmware slots into the worker/WASM core
+    // Auto-mount any locally stored OPFS firmware slots into the worker/WASM core.
+    // Mount open C-BIOS fallbacks before BYO Main/Sub BIOS so real BYO BIOS always takes priority.
+    const orderedFw = [...descriptor.firmwareSlots].sort((a, b) => {
+      const aCbios = a.key.startsWith("cbios_") ? 0 : 1;
+      const bCbios = b.key.startsWith("cbios_") ? 0 : 1;
+      return aCbios - bCbios;
+    });
     let hasOpl4 = false;
-    for (const fw of descriptor.firmwareSlots) {
+    for (const fw of orderedFw) {
       const bytes =
         (await this.opfs.readFirmware(descriptor.slug, fw.key)) ??
         (await this.opfs.readBytes("bios", fw.key));
@@ -1394,26 +1471,30 @@ export class WasmulatorApp {
 
   private attachGlobalShortcuts(): void {
     window.addEventListener("keydown", (ev) => {
-      if (this.input.isKeyboardCaptured()) {
-        return;
-      }
       const t = ev.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) {
         return;
       }
-      if (ev.code === "Space" && !ev.repeat) {
+      const action = resolveGlobalShortcut(
+        ev.code,
+        this.input.hasKeyboardMatrix(),
+        this.input.isKeyboardCaptured(),
+      );
+      if (!action) return;
+
+      if (action === "toggle-pause" && !ev.repeat) {
         ev.preventDefault();
         this.togglePause();
-      } else if (ev.code === "F5") {
+      } else if (action === "quick-save") {
         ev.preventDefault();
         void this.saveStateToSlot(1);
-      } else if (ev.code === "F7") {
+      } else if (action === "quick-load") {
         ev.preventDefault();
         void this.loadStateFromSlot(1);
-      } else if (ev.code === "Backspace" && !ev.repeat) {
+      } else if (action === "rewind" && !ev.repeat) {
         ev.preventDefault();
         this.setRewindMode("1x");
-      } else if (ev.code === "Tab" && !ev.repeat) {
+      } else if (action === "fast-forward" && !ev.repeat) {
         ev.preventDefault();
         this.pacer.updateConfig({ fastForward: "2x" });
         this.audio.setModeMuted(true);
@@ -1422,12 +1503,14 @@ export class WasmulatorApp {
     });
 
     window.addEventListener("keyup", (ev) => {
-      if (this.input.isKeyboardCaptured()) {
-        return;
-      }
-      if (ev.code === "Backspace") {
+      const action = resolveGlobalShortcut(
+        ev.code,
+        this.input.hasKeyboardMatrix(),
+        this.input.isKeyboardCaptured(),
+      );
+      if (action === "rewind") {
         this.setRewindMode("off");
-      } else if (ev.code === "Tab") {
+      } else if (action === "fast-forward") {
         this.pacer.updateConfig({ fastForward: "off" });
         this.audio.setModeMuted(false);
         this.toolbarEl.update({ fastForward: "off" });

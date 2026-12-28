@@ -605,6 +605,10 @@ export class MockCore implements CoreInstance {
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
   }
 
+  clearFirmware(slotKey: string): void {
+    this.firmwareSlots.delete(slotKey);
+  }
+
   getOpl4WavebankLoaded(): boolean {
     return this.firmwareSlots.has("opl4_wavebank");
   }

@@ -206,6 +206,7 @@ export interface CoreInstance {
   ): void;
   ejectMedia(slotId: number): void;
   mountFirmware?(slotKey: string, bytes: Uint8Array): void;
+  clearFirmware?(slotKey: string): void;
   setMsxProfile?(profile: MsxMachineProfile, region: MsxRegion): void;
   getMsxProfile?(): MsxProfileConfig;
   getMediaBytes?(slotId: number): Uint8Array | null;

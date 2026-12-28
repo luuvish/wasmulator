@@ -2548,3 +2548,206 @@ fn real_cbios_v038_msxdiag_and_logo_boot_all_5_profiles() {
         );
     }
 }
+
+#[test]
+fn disk_bios_auto_detects_fdc_layouts_and_rejects_oversized_kernel_rom() {
+    use wasmulator_cpu_z80::BusZ80;
+    use wasmulator_fdc_disk::{FdcController, Tc8566BusLayout, Wd2793BusLayout};
+    use wasmulator_msx::machine::{detect_disk_rom_fdc, DetectedDiskFdc};
+
+    // Build synthetic 16 KiB clean-room Disk BIOS stubs referencing each standard MSX FDC layout.
+    let make_stub = |ops: &[u8]| -> Vec<u8> {
+        let mut rom = vec![0x00u8; 16 * 1024];
+        rom[0] = b'A';
+        rom[1] = b'B';
+        rom[0x10..0x10 + ops.len()].copy_from_slice(ops);
+        rom
+    };
+
+    // 1. Standard WD2793 ($7FF8..=$7FFF): LD A,($7FF8); LD ($7FFD),A; LD A,($7FFF)
+    let std_rom = make_stub(&[0x3A, 0xF8, 0x7F, 0x32, 0xFD, 0x7F, 0x3A, 0xFF, 0x7F]);
+    assert_eq!(
+        detect_disk_rom_fdc(&std_rom),
+        Some(DetectedDiskFdc::Wd2793Standard)
+    );
+
+    // 2. National WD2793 ($7FB8..=$7FBF): LD A,($7FB8); LD ($7FBC),A
+    let nat_rom = make_stub(&[0x3A, 0xB8, 0x7F, 0x32, 0xBC, 0x7F]);
+    assert_eq!(
+        detect_disk_rom_fdc(&nat_rom),
+        Some(DetectedDiskFdc::Wd2793National)
+    );
+
+    // 3. Microsol I/O-mapped WD2793 ($D0..=$D4): IN A,($D0); OUT ($D4),A; IN A,($D4)
+    let mic_rom = make_stub(&[0xDB, 0xD0, 0xD3, 0xD4, 0xDB, 0xD4]);
+    assert_eq!(
+        detect_disk_rom_fdc(&mic_rom),
+        Some(DetectedDiskFdc::Wd2793MicrosolIo)
+    );
+
+    // 4. Toshiba TC8566AF ($7FF2..=$7FF5): LD ($7FF2),A; LD A,($7FF4); LD A,($7FF5)
+    let tc_rom = make_stub(&[0x32, 0xF2, 0x7F, 0x3A, 0xF4, 0x7F, 0x3A, 0xF5, 0x7F]);
+    assert_eq!(
+        detect_disk_rom_fdc(&tc_rom),
+        Some(DetectedDiskFdc::Tc8566Msx7FF2)
+    );
+
+    let mut m = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::Msx2Plus));
+
+    // Mount National Disk BIOS -> auto-configures WD2793 National7FB8
+    m.mount_firmware(firmware_ids::DISK, nat_rom).unwrap();
+    assert!(matches!(
+        &m.bus().fdc,
+        FdcController::Wd2793(wd) if wd.bus_layout() == Wd2793BusLayout::National7FB8
+    ));
+
+    // Mount TC8566 Disk BIOS -> auto-configures TC8566 Msx7FF2
+    m.mount_firmware(firmware_ids::DISK, tc_rom).unwrap();
+    assert!(matches!(
+        &m.bus().fdc,
+        FdcController::Tc8566(tc) if tc.bus_layout() == Tc8566BusLayout::Msx7FF2
+    ));
+
+    // Mount Microsol Disk BIOS -> auto-configures WD2793 MicrosolIoD0 and routes Z80 I/O $D0..=$D4
+    m.mount_firmware(firmware_ids::DISK, mic_rom).unwrap();
+    assert!(matches!(
+        &m.bus().fdc,
+        FdcController::Wd2793(wd) if wd.bus_layout() == Wd2793BusLayout::MicrosolIoD0
+    ));
+    // Profile switch preserves auto-detected MicrosolIoD0 layout!
+    m.set_profile_and_region(MsxProfile::Msx2, MsxRegion::Ntsc);
+    assert!(matches!(
+        &m.bus().fdc,
+        FdcController::Wd2793(wd) if wd.bus_layout() == Wd2793BusLayout::MicrosolIoD0
+    ));
+
+    // Mount a synthetic 720 KiB floppy in Drive A and read Sector 1 over Z80 I/O ports $D0..=$D4
+    let mut dsk = vec![0u8; 720 * 1024];
+    dsk[0] = 0xEB;
+    dsk[1] = 0xFE;
+    dsk[2] = 0x90;
+    dsk[21] = 0xF9;
+    dsk[511] = 0xA5;
+    m.mount_media(
+        media_slots::FLOPPY_A,
+        Box::new(MemoryBlockStorage::new_read_only(dsk.clone())),
+    )
+    .unwrap();
+    if let FdcController::Wd2793(wd) = &mut m.bus_mut().fdc {
+        wd.set_motor_spinup_cycles(0);
+    }
+    m.bus_mut().write_io(0x00D4, 0x21); // Drive A + Side 0 + Motor ON
+    m.bus_mut().write_io(0x00D2, 1); // Sector 1
+    m.bus_mut().write_io(0x00D0, 0x80); // Read Sector
+    let mut read_buf = Vec::new();
+    for _ in 0..50_000 {
+        let p = m.bus_mut().read_io(0x00D4);
+        if (p & 0x40) != 0 {
+            read_buf.push(m.bus_mut().read_io(0x00D3));
+        } else if (p & 0x80) != 0 {
+            break;
+        } else {
+            m.bus_mut().fdc.step_cycles(40);
+        }
+    }
+    assert_eq!(read_buf.as_slice(), &dsk[..512]);
+
+    // Reject oversized 64 KiB MSX-DOS 2 kernel ROM cleanly without disturbing active Disk BIOS
+    let err = m
+        .mount_firmware(firmware_ids::DISK, vec![0x00u8; 64 * 1024])
+        .expect_err("64 KiB ROM in 16 KiB 'disk' slot must return descriptive InvalidMedia error");
+    assert!(
+        err.to_string().contains("16 KiB"),
+        "expected helpful 16 KiB Disk BIOS guidance, got: {err}"
+    );
+    assert!(
+        matches!(
+            &m.bus().fdc,
+            FdcController::Wd2793(wd) if wd.bus_layout() == Wd2793BusLayout::MicrosolIoD0
+        ),
+        "failed mount must not disturb previously mounted Disk BIOS"
+    );
+
+    // Mount Standard WD2793 Disk BIOS -> auto-switches back to Standard7FF8
+    m.mount_firmware(firmware_ids::DISK, std_rom).unwrap();
+    assert!(matches!(
+        &m.bus().fdc,
+        FdcController::Wd2793(wd) if wd.bus_layout() == Wd2793BusLayout::Standard7FF8
+    ));
+}
+
+#[test]
+fn byo_main_bios_suppresses_cbios_logo_and_clear_firmware_unmounts_live_slots() {
+    let mut m = MsxMachine::with_config(MsxConfig::for_profile(MsxProfile::Msx2Plus));
+
+    let mut cbios_main = vec![0x11u8; 32 * 1024];
+    cbios_main[0] = b'C';
+    let mut cbios_logo = vec![0x22u8; 16 * 1024];
+    cbios_logo[0] = b'L';
+    let mut byo_main = vec![0x33u8; 32 * 1024];
+    byo_main[0] = b'B';
+    let mut byo_sub = vec![0x44u8; 16 * 1024];
+    byo_sub[0] = b'S';
+    let mut cbios_sub = vec![0x55u8; 16 * 1024];
+    cbios_sub[0] = b's';
+    let mut disk_rom = vec![0x66u8; 16 * 1024];
+    disk_rom[0] = b'D';
+
+    // 1. Mount C-BIOS Main + Logo -> Slot 0 Page 0 = 'C', Page 2 ($8000) = 'L'
+    m.mount_firmware(firmware_ids::CBIOS_MAIN, cbios_main.clone())
+        .unwrap();
+    m.mount_firmware(firmware_ids::CBIOS_LOGO, cbios_logo.clone())
+        .unwrap();
+    assert_eq!(m.bus().slots.peek(0x0000), b'C');
+    assert_eq!(m.bus().slots.peek(0x8000), b'L');
+
+    // 2. Mount real BYO Main BIOS -> Slot 0 Page 0 = 'B' AND Page 2 ($8000) cleared to 0xFF!
+    m.mount_firmware(firmware_ids::MAIN, byo_main).unwrap();
+    assert_eq!(m.bus().slots.peek(0x0000), b'B');
+    assert_eq!(
+        m.bus().slots.peek(0x8000),
+        0xFF,
+        "C-BIOS Logo must NOT remain mapped in Slot 0 Page 2 when BYO Main BIOS is active"
+    );
+
+    // 3. Profile switch (apply_all_firmware) MUST NOT re-mount C-BIOS Logo while BYO Main is active
+    m.set_profile_and_region(MsxProfile::Msx2, MsxRegion::Ntsc);
+    assert_eq!(m.bus().slots.peek(0x0000), b'B');
+    assert_eq!(m.bus().slots.peek(0x8000), 0xFF);
+
+    // 4. Mounting C-BIOS Main/Logo/Sub while BYO Main/Sub are installed must NOT shadow BYO BIOS
+    m.mount_firmware(firmware_ids::SUB, byo_sub).unwrap();
+    m.mount_firmware(firmware_ids::CBIOS_MAIN, cbios_main)
+        .unwrap();
+    m.mount_firmware(firmware_ids::CBIOS_LOGO, cbios_logo)
+        .unwrap();
+    m.mount_firmware(firmware_ids::CBIOS_SUB, cbios_sub)
+        .unwrap();
+    assert_eq!(m.bus().slots.peek(0x0000), b'B');
+    assert_eq!(m.bus().slots.peek(0x8000), 0xFF);
+
+    // Verify Slot 3-1 Page 0 is BYO Sub ('S'), not C-BIOS Sub ('s')
+    m.bus_mut().slots.write_primary_slot(0xFF);
+    m.bus_mut().slots.write(0xFFFF, 0b00_00_00_01);
+    assert_eq!(m.bus().slots.peek(0x0000), b'S');
+    m.bus_mut().slots.write_primary_slot(0x00);
+
+    // 5. Clearing BYO Main falls back cleanly to cached C-BIOS Main + C-BIOS Logo
+    m.clear_firmware(firmware_ids::MAIN).unwrap();
+    assert_eq!(m.bus().slots.peek(0x0000), b'C');
+    assert_eq!(m.bus().slots.peek(0x8000), b'L');
+
+    // 6. Clearing C-BIOS Main, C-BIOS Logo, Sub, C-BIOS Sub, and Disk unmounts every live slot
+    m.mount_firmware(firmware_ids::DISK, disk_rom).unwrap();
+    m.clear_firmware(firmware_ids::CBIOS_MAIN).unwrap();
+    m.clear_firmware(firmware_ids::CBIOS_LOGO).unwrap();
+    m.clear_firmware(firmware_ids::SUB).unwrap();
+    m.clear_firmware(firmware_ids::CBIOS_SUB).unwrap();
+    m.clear_firmware(firmware_ids::DISK).unwrap();
+    assert_eq!(m.bus().slots.peek(0x0000), 0xFF);
+    assert_eq!(m.bus().slots.peek(0x8000), 0xFF);
+    m.bus_mut().slots.write_primary_slot(0xFF);
+    m.bus_mut().slots.write(0xFFFF, 0b00_00_10_01);
+    assert_eq!(m.bus().slots.peek(0x0000), 0xFF); // Slot 3-1 Sub cleared
+    assert_eq!(m.bus().slots.peek(0x4000), 0xFF); // Slot 3-2 Disk cleared
+}
