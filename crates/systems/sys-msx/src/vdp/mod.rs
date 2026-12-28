@@ -26,6 +26,9 @@ use palette::{rgb333_to_rgba, TMS9918A_PALETTE, V9938_DEFAULT_RGB333};
 pub const VDP_MAX_WIDTH: usize = 512;
 /// Maximum MSX VDP output framebuffer height (`424` scanlines in interlaced 212-line modes).
 pub const VDP_MAX_HEIGHT: usize = 424;
+/// Z80 cycle offset within a 228-cycle scanline where active display ends and HBlank begins
+/// (`256 / 342 * 228 ≈ 171`, rounded to `172` matching V9938/V9958 HR and FH timing).
+pub const VDP_HBLANK_START_CYCLE: u32 = 172;
 
 /// VDP silicon generation.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -699,6 +702,13 @@ impl Vdp {
         self.regs[r] = value;
 
         match r {
+            0 => {
+                // Per V9938/V9958 spec, clearing IE1 (R#0 bit 4) immediately clears any latched
+                // horizontal line IRQ flag (FH) so it cannot persist into VBlank.
+                if (value & 0x10) == 0 {
+                    self.status_line_irq = false;
+                }
+            }
             14 => {
                 // High 3 bits of 17-bit VRAM address (`A16..A14`).
                 self.vram_addr =
@@ -726,50 +736,98 @@ impl Vdp {
 
     // --- Scanline & Cycle Advancement ---
 
-    /// Advances the VDP by `z80_cycles` CPU cycles (updating HBlank, VDP commands, scanlines,
-    /// Line IRQ, and VBlank IRQ).
+    /// Advances the VDP by `z80_cycles` CPU cycles (updating active scanline rendering, HBlank
+    /// Line IRQ at cycle `172`, VDP commands, scanline counters, VBlank IRQ, and interlace fields).
     pub fn step_cycles(&mut self, z80_cycles: u32) {
         if z80_cycles == 0 {
             return;
         }
         self.step_command(z80_cycles);
-        self.line_cycle += z80_cycles;
-        while self.line_cycle >= MSX_Z80_CYCLES_PER_LINE {
-            self.line_cycle -= MSX_Z80_CYCLES_PER_LINE;
-            self.step_scanline_internal(false);
+        let mut remaining = z80_cycles;
+        while remaining > 0 {
+            let active = self.active_lines();
+            // Render active scanline `self.scanline` as the beam enters active display (`lc == 0`),
+            // reflecting all VDP register updates completed during the preceding HBlank.
+            if self.line_cycle == 0 && self.scanline < active {
+                self.in_vblank = false;
+                self.render_scanline(self.scanline);
+            }
+
+            if self.line_cycle < VDP_HBLANK_START_CYCLE {
+                let to_hblank = VDP_HBLANK_START_CYCLE - self.line_cycle;
+                if remaining < to_hblank {
+                    self.line_cycle += remaining;
+                    self.in_hblank = false;
+                    break;
+                }
+                remaining -= to_hblank;
+                self.line_cycle = VDP_HBLANK_START_CYCLE;
+                self.in_hblank = true;
+                // Assert V9938/V9958 Horizontal Line IRQ (`FH`) at HBlank entry of `self.scanline`
+                // so the Z80 has the full HBlank window before the next scanline begins active display.
+                self.update_line_irq_for_scanline(self.scanline);
+                if remaining == 0 {
+                    break;
+                }
+            }
+
+            let to_end = MSX_Z80_CYCLES_PER_LINE - self.line_cycle;
+            if remaining < to_end {
+                self.line_cycle += remaining;
+                self.in_hblank = true;
+                break;
+            }
+            remaining -= to_end;
+            self.line_cycle = 0;
+            self.in_hblank = false;
+            self.advance_scanline_counter();
         }
-        self.in_hblank = self.line_cycle >= 172;
     }
 
     /// Advances exactly one full scanline (`228` Z80 cycles), rendering active lines and updating
     /// VDP commands, Line IRQ, VBlank IRQ, and interlace fields.
     pub fn step_scanline(&mut self) {
-        self.step_scanline_internal(true);
+        self.step_cycles(MSX_Z80_CYCLES_PER_LINE);
     }
 
-    fn step_scanline_internal(&mut self, advance_cmd: bool) {
-        if advance_cmd {
-            self.step_command(MSX_Z80_CYCLES_PER_LINE);
+    /// Evaluates V9938/V9958 Horizontal Line Interrupt (`FH`, `S#1` bit 0) for `scanline`.
+    ///
+    /// - When `IE1 == 1` (`R#0` bit 4), `FH` latches `true` on match (`(scanline + R#23) & 0xFF == R#19`)
+    ///   and remains latched until `S#1` is read or `IE1` is cleared.
+    /// - When `IE1 == 0`, `FH` never latches across scanlines (it only reflects a live match on
+    ///   the current active scanline and clears immediately on subsequent scanlines and VBlank).
+    #[inline]
+    fn update_line_irq_for_scanline(&mut self, scanline: u16) {
+        if self.chip == VdpChip::Tms9918a {
+            return;
         }
-
+        let ie1 = (self.regs[0] & 0x10) != 0;
         let active = self.active_lines();
-        if self.scanline < active {
-            self.in_vblank = false;
-            // V9938/V9958 Horizontal Line IRQ compares `(scanline + R#23) & 0xFF == R#19`.
-            if self.chip != VdpChip::Tms9918a {
-                let target_y = (self.scanline as u8).wrapping_add(self.regs[23]);
-                if target_y == self.regs[19] {
+        if scanline < active {
+            let target_y = (scanline as u8).wrapping_add(self.regs[23]);
+            let matched = target_y == self.regs[19];
+            if ie1 {
+                if matched {
                     self.status_line_irq = true;
                 }
+            } else {
+                self.status_line_irq = matched;
             }
-            self.render_scanline(self.scanline);
+        } else if !ie1 {
+            self.status_line_irq = false;
         }
+    }
 
+    fn advance_scanline_counter(&mut self) {
+        let active = self.active_lines();
         self.scanline += 1;
         if self.scanline == active {
             // VBlank begins immediately upon completion of the last active display scanline.
             self.in_vblank = true;
             self.status_vblank = true;
+            if (self.regs[0] & 0x10) == 0 {
+                self.status_line_irq = false;
+            }
             self.update_blink();
         } else if self.scanline >= self.region.lines_per_frame() {
             self.scanline = 0;
@@ -899,6 +957,26 @@ impl Vdp {
     #[inline]
     pub const fn cycles_until_line_end(&self) -> u32 {
         MSX_Z80_CYCLES_PER_LINE.saturating_sub(self.line_cycle)
+    }
+
+    /// Returns the remaining Z80 cycles until the next VDP timing boundary that can raise an IRQ:
+    /// HBlank entry (`172`) when `IE1 == 1` matches the current active scanline, otherwise end of
+    /// the current scanline (`228`).
+    #[inline]
+    pub const fn cycles_until_next_event(&self) -> u32 {
+        if !matches!(self.chip, VdpChip::Tms9918a)
+            && (self.regs[0] & 0x10) != 0
+            && self.line_cycle < VDP_HBLANK_START_CYCLE
+        {
+            let active = if (self.regs[9] & 0x80) != 0 { 212 } else { 192 };
+            if self.scanline < active {
+                let target_y = (self.scanline as u8).wrapping_add(self.regs[23]);
+                if target_y == self.regs[19] {
+                    return VDP_HBLANK_START_CYCLE - self.line_cycle;
+                }
+            }
+        }
+        self.cycles_until_line_end()
     }
 
     /// Captures all VDP register/status/command state excluding VRAM bytes (for `"VDP"` section).
@@ -1226,7 +1304,9 @@ mod tests {
             v.step_scanline();
         }
         assert!(!v.irq_line());
-        v.step_scanline(); // scanline 40 -> (40 + 10) == 50 -> FH=1 -> IRQ!
+        // Entering HBlank (cycle 172) of scanline 40 asserts FH BEFORE scanline 41 renders!
+        v.step_cycles(VDP_HBLANK_START_CYCLE);
+        assert_eq!(v.scanline(), 40);
         assert!(v.irq_line());
         v.write_register(15, 1); // select S#1
         let s1 = v.read_port(1);
@@ -1641,5 +1721,186 @@ mod tests {
         assert_eq!(v.vram()[0x2000], 0x00, "$2000 must not be clobbered");
         assert_eq!(v.vram()[0x2020], 0xAB);
         assert_eq!(v.vram()[0x2021], 0xCD);
+    }
+
+    #[test]
+    fn vdp_line_irq_ie1_latch_and_hblank_split_timing() {
+        // VDP-1: When IE1 == 0, FH (S#1 bit 0) must NOT remain latched across scanlines/VBlank,
+        // and clearing IE1 via R#0 must immediately clear a latched FH.
+        let mut v = Vdp::new(VdpChip::V9958, MsxRegion::Ntsc);
+        v.write_register(0, 0x06); // Screen 5 (G4), IE1 = 0
+        v.write_register(1, 0x40); // BL = 1
+        v.write_register(9, 0x80); // 212 lines
+        v.write_register(19, 10); // Line target = 10
+        v.write_register(23, 0);
+
+        for _ in 0..10 {
+            v.step_scanline();
+        }
+        v.step_cycles(VDP_HBLANK_START_CYCLE);
+        v.write_register(15, 1);
+        assert_eq!(
+            v.read_port(1) & 0x01,
+            1,
+            "FH reflects live match on scanline 10 when IE1 == 0"
+        );
+        // Advancing past scanline 10 without reading S#1 clears FH on scanline 11 and VBlank
+        v.reset(true);
+        v.write_register(0, 0x06); // IE1 = 0
+        v.write_register(1, 0x40);
+        v.write_register(9, 0x80);
+        v.write_register(19, 10);
+        for _ in 0..212 {
+            v.step_scanline();
+        }
+        v.write_register(15, 1);
+        assert_eq!(
+            v.read_port(1) & 0x01,
+            0,
+            "FH must NOT stay latched into VBlank when IE1 == 0"
+        );
+
+        // When IE1 == 1, FH latches across scanlines until S#1 is read OR R#0 clears IE1.
+        v.reset(true);
+        v.write_register(0, 0x16); // IE1 = 1
+        v.write_register(1, 0x40);
+        v.write_register(9, 0x80);
+        v.write_register(19, 10);
+        for _ in 0..15 {
+            v.step_scanline();
+        }
+        assert!(v.irq_line(), "FH stays latched across lines while IE1 == 1");
+        v.write_register(0, 0x06); // clear IE1
+        assert!(!v.irq_line());
+        v.write_register(15, 1);
+        assert_eq!(
+            v.read_port(1) & 0x01,
+            0,
+            "clearing IE1 in R#0 must clear latched FH"
+        );
+
+        // VDP-3: HBlank Line IRQ timing — FH fires at cycle 172 of line 10 AFTER line 10 renders
+        // and BEFORE line 11 renders, so updating backdrop/R#7 in HBlank splits cleanly at y=11.
+        v.reset(true);
+        v.write_register(0, 0x16); // Screen 5, IE1 = 1
+        v.write_register(1, 0x40); // BL = 1
+        v.write_register(7, 0x04); // Blue backdrop
+        v.write_register(9, 0x80);
+        v.write_register(19, 10);
+        for _ in 0..10 {
+            v.step_scanline();
+        }
+        // Step into HBlank (172 cycles) of scanline 10
+        assert_eq!(v.cycles_until_next_event(), VDP_HBLANK_START_CYCLE);
+        v.step_cycles(VDP_HBLANK_START_CYCLE);
+        assert_eq!(v.scanline(), 10);
+        assert!(
+            v.irq_line(),
+            "FH must assert at HBlank start of target line"
+        );
+        // Update backdrop to color 8 (Red) during HBlank of scanline 10
+        v.write_register(7, 0x08);
+        v.write_register(15, 1);
+        let _ = v.read_port(1); // ack FH
+                                // Finish scanline 10 and render scanline 11
+        v.step_cycles(MSX_Z80_CYCLES_PER_LINE - VDP_HBLANK_START_CYCLE + 1);
+        assert_eq!(v.pixel_rgba(0, 10), v.palette_rgba()[4]);
+        assert_eq!(v.pixel_rgba(0, 11), v.palette_rgba()[8]);
+    }
+
+    #[test]
+    fn vdp_screen4_v9958_smooth_hscroll_and_command_edge_clipping() {
+        // VDP-2: V9958 smooth horizontal scroll (R#25 SP2/MSK, R#26 coarse, R#27 fine) in Screen 4.
+        let mut v = Vdp::new(VdpChip::V9958, MsxRegion::Ntsc);
+        v.write_register(0, 0x04); // M4=1 -> Screen 4 (Graphics 3)
+        v.write_register(1, 0x40); // BL=1
+        v.write_register(2, 0x06); // PNT page 0 = $1800, paired page 1 = $1C00
+        v.write_register(3, 0xFF); // CT = $2000
+        v.write_register(4, 0x03); // PGT = $0000
+        v.write_register(7, 0x01); // Black backdrop
+        v.write_register(9, 0x80); // 212 lines
+
+        // Pattern 1 = solid 0xFF (color 10 yellow), Pattern 2 = solid 0xFF (color 6 red)
+        set_vram_write_addr(&mut v, 8);
+        for _ in 0..8 {
+            v.write_port(0, 0xFF);
+        }
+        set_vram_write_addr(&mut v, 16);
+        for _ in 0..8 {
+            v.write_port(0, 0xFF);
+        }
+        set_vram_write_addr(&mut v, 0x2000 + 8);
+        for _ in 0..8 {
+            v.write_port(0, 0xA1); // fg=10, bg=1
+        }
+        set_vram_write_addr(&mut v, 0x2000 + 16);
+        for _ in 0..8 {
+            v.write_port(0, 0x61); // fg=6, bg=1
+        }
+        // Page 0 ($1800) col 2 = tile 1 (yellow); Page 1 ($1C00) col 2 = tile 2 (red)
+        set_vram_write_addr(&mut v, 0x1800 + 2);
+        v.write_port(0, 1);
+        set_vram_write_addr(&mut v, 0x1C00 + 2);
+        v.write_port(0, 2);
+
+        // SP2=1, MSK=1, coarse=32 (+256px -> Page 1), fine=3 (+3px right shift)
+        v.write_register(25, 0x03); // SP2=1, MSK=1
+        v.write_register(26, 32); // Page 1
+        v.write_register(27, 3); // Shift right by 3px -> col 2 (x=16..23) moves to screen x=19..26
+        v.run_frame();
+        assert_eq!(
+            v.pixel_rgba(0, 0),
+            v.palette_rgba()[1],
+            "MSK masks left 8px"
+        );
+        assert_eq!(
+            v.pixel_rgba(18, 0),
+            v.palette_rgba()[1],
+            "pixel just before shifted tile 2"
+        );
+        assert_eq!(
+            v.pixel_rgba(19, 0),
+            v.palette_rgba()[6],
+            "Page 1 tile 2 scrolled smoothly to x=19"
+        );
+        assert_eq!(
+            v.pixel_rgba(26, 0),
+            v.palette_rgba()[6],
+            "Page 1 tile 2 ends at x=26"
+        );
+
+        // V9938 horizontal screen-edge clipping (Super Lode Runner BLTVM LMMC regression):
+        // Writing an 8x2 LMMC block at DX=254 must clip at X=255 per row without wrapping to X=0
+        // or hanging with CE=1 waiting for clipped pixels.
+        v.reset(true);
+        v.write_register(0, 0x06); // Screen 5 (4bpp 256px)
+        v.write_register(1, 0x40);
+        v.write_register(9, 0x80);
+        v.write_register(36, 254); // DX=254
+        v.write_register(37, 0);
+        v.write_register(38, 10); // DY=10
+        v.write_register(39, 0);
+        v.write_register(40, 8); // NX=8 (6 pixels clipped past X=255!)
+        v.write_register(41, 0);
+        v.write_register(42, 2); // NY=2
+        v.write_register(43, 0);
+        v.write_register(45, 0x00); // DIX=0 (right), DIY=0 (down)
+        v.write_register(44, 0x09); // row 0, X=254
+        v.write_register(46, 0xB0); // LMMC IMP -> writes (254,10)
+        v.write_register(44, 0x0A); // writes (255,10) -> clips row 0, advances to (254,11)
+        v.write_register(44, 0x0B); // writes (254,11)
+        v.write_register(44, 0x0C); // writes (255,11) -> clips row 1, finishes command!
+        v.write_register(15, 2);
+        assert_eq!(
+            v.read_port(1) & 0x01,
+            0,
+            "LMMC must terminate cleanly (CE=0) after horizontal edge clipping"
+        );
+        // Verify pixel (0, 10) and (0, 11) were NOT overwritten by horizontal wrap
+        assert_eq!(v.vram()[10 * 128], 0x00);
+        assert_eq!(v.vram()[11 * 128], 0x00);
+        // Verify pixels (254..255, 10) == (0x9, 0xA) and (254..255, 11) == (0xB, 0xC)
+        assert_eq!(v.vram()[10 * 128 + 127], 0x9A);
+        assert_eq!(v.vram()[11 * 128 + 127], 0xBC);
     }
 }

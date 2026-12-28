@@ -11,6 +11,20 @@ use crate::profile::MSX_Z80_CLOCK_HZ;
 /// Standard 8-byte MSX `.cas` block header signature (`1F A6 DE BA CC 13 7D 74`).
 pub const CAS_HEADER: [u8; 8] = [0x1F, 0xA6, 0xDE, 0xBA, 0xCC, 0x13, 0x7D, 0x74];
 
+/// Mechanical cassette motor relay spin-up duration in Z80 cycles (~2.8 ms at 3.58 MHz).
+/// Prevents brief boot-time PPI `OUT ($AB), $82` motor-ON glitches (~60 µs) from advancing tape
+/// position past Block 0's `CAS_HEADER`.
+const CAS_MOTOR_SPINUP_CYCLES: u32 = 10_000;
+
+/// Realistic 2400 Hz carrier pilot half-cycles for a long header (file header / Block 0).
+/// Real MSX BIOS `TAPION` (`$1A63`: `LD HL, $0457`) requires 1,111 full cycles (2,222 half-cycles)
+/// at 1200 baud, so 4,800 half-cycles (2,400 full cycles ≈ 1.0 s) locks reliably with margin.
+const CAS_LONG_HEADER_HALF_CYCLES: u32 = 4_800;
+
+/// Realistic 2400 Hz carrier pilot half-cycles for a short data-block header.
+/// Exceeds `TAPION`'s 2,222 half-cycle lock threshold so multi-block realtime FSK loads succeed.
+const CAS_SHORT_HEADER_HALF_CYCLES: u32 = 2_800;
+
 /// Supported MSX cassette FSK baud rates.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CassetteBaud {
@@ -84,6 +98,8 @@ enum StreamStage {
         /// Sub-phase within current bit (`0..2` for bit 0, `0..4` for bit 1).
         sub_phase: u8,
     },
+    /// Motor relay spin-up delay before tape transport starts advancing.
+    MotorSpinUp { remaining_cycles: u32 },
 }
 
 /// Serializable guest SaveState snapshot for [`CassetteDeck`] (excludes static `.cas` image bytes).
@@ -186,9 +202,25 @@ impl CassetteDeck {
 
     #[inline]
     pub fn set_motor(&mut self, on: bool) {
-        self.motor_on = on;
-        if !on {
+        if on && !self.motor_on {
+            self.motor_on = true;
             self.cycle_accum = 0;
+            if matches!(self.stage, StreamStage::Idle) {
+                self.stage = StreamStage::MotorSpinUp {
+                    remaining_cycles: CAS_MOTOR_SPINUP_CYCLES,
+                };
+            }
+        } else if !on {
+            self.motor_on = false;
+            self.cycle_accum = 0;
+            // Cancelling during spin-up or before carrier completes preserves CAS_HEADER position.
+            if matches!(
+                self.stage,
+                StreamStage::MotorSpinUp { .. } | StreamStage::HeaderCarrier { .. }
+            ) {
+                self.stage = StreamStage::Idle;
+                self.signal_level = false;
+            }
         }
     }
 
@@ -324,6 +356,17 @@ impl CassetteDeck {
 
         loop {
             match self.stage {
+                StreamStage::MotorSpinUp { remaining_cycles } => {
+                    if self.cycle_accum < remaining_cycles {
+                        self.stage = StreamStage::MotorSpinUp {
+                            remaining_cycles: remaining_cycles - self.cycle_accum,
+                        };
+                        self.cycle_accum = 0;
+                        return;
+                    }
+                    self.cycle_accum -= remaining_cycles;
+                    self.stage = StreamStage::Idle;
+                }
                 StreamStage::Idle => {
                     if self.byte_pos >= self.raw.len() {
                         self.cycle_accum = 0;
@@ -332,20 +375,30 @@ impl CassetteDeck {
                     }
                     // Check whether we are positioned on a CAS_HEADER boundary.
                     if self.raw[self.byte_pos..].starts_with(&CAS_HEADER) {
-                        // Update current_block index for accurate transport reporting.
-                        if let Some((idx, _)) = self
+                        // Update current_block index for accurate transport reporting, but defer
+                        // consuming the 8-byte CAS_HEADER until the carrier pilot finishes so a
+                        // brief motor pulse never skips Block 0!
+                        let mut is_long_header = true;
+                        if let Some((idx, block)) = self
                             .blocks
                             .iter()
                             .enumerate()
                             .find(|(_, b)| b.header_offset == self.byte_pos)
                         {
                             self.current_block = idx;
+                            is_long_header = idx == 0 || block.kind != CasBlockKind::Data;
                         }
-                        self.byte_pos += CAS_HEADER.len();
-                        // Short carrier burst (~160 half-cycles of 2400 Hz = ~33 ms) so realtime
-                        // loops lock onto header pulses cleanly without excessive waiting.
+                        let base_half_cycles = if is_long_header {
+                            CAS_LONG_HEADER_HALF_CYCLES
+                        } else {
+                            CAS_SHORT_HEADER_HALF_CYCLES
+                        };
+                        let half_cycles = match self.baud {
+                            CassetteBaud::Baud1200 => base_half_cycles,
+                            CassetteBaud::Baud2400 => base_half_cycles * 2,
+                        };
                         self.stage = StreamStage::HeaderCarrier {
-                            remaining_half_cycles: 160,
+                            remaining_half_cycles: half_cycles,
                         };
                     } else {
                         let byte = self.raw[self.byte_pos];
@@ -360,13 +413,18 @@ impl CassetteDeck {
                 StreamStage::HeaderCarrier {
                     remaining_half_cycles,
                 } => {
+                    // Drive current half-cycle level first (even -> high, odd -> low), so the
+                    // final carrier half-cycle ends low right before ByteBits start-bit rising edge.
+                    self.signal_level = (remaining_half_cycles & 1) == 0;
                     let step = self.baud.one_quarter_period_cycles();
                     if self.cycle_accum < step {
                         return;
                     }
                     self.cycle_accum -= step;
-                    self.signal_level = !self.signal_level;
                     if remaining_half_cycles <= 1 {
+                        if self.raw[self.byte_pos..].starts_with(&CAS_HEADER) {
+                            self.byte_pos += CAS_HEADER.len();
+                        }
                         self.stage = StreamStage::Idle;
                     } else {
                         self.stage = StreamStage::HeaderCarrier {
@@ -389,12 +447,12 @@ impl CassetteDeck {
                     } else {
                         (self.baud.zero_half_period_cycles(), 2u8)
                     };
+                    // Assert square-wave level for this exact sub-phase before waiting `step` cycles.
+                    self.signal_level = (sub_phase & 1) == 0;
                     if self.cycle_accum < step {
                         return;
                     }
                     self.cycle_accum -= step;
-                    // Alternating square wave: sub_phase 0 -> high, 1 -> low, 2 -> high, 3 -> low.
-                    self.signal_level = (sub_phase & 1) == 0;
                     let next_sub = sub_phase + 1;
                     if next_sub < total_sub {
                         self.stage = StreamStage::ByteBits {
@@ -455,7 +513,9 @@ pub fn parse_cas_blocks(data: &[u8]) -> Result<Vec<CasBlock>, CoreError> {
         )));
     }
 
-    // Standard MSX .cas headers sit on 8-byte boundaries; scan 8-byte aligned first.
+    // Scan byte-by-byte across the entire .cas buffer so both standard 8-byte aligned and
+    // real-world unaligned multi-block .cas images (e.g., headers at offsets 0, 24, 39, 50)
+    // are discovered cleanly without merging or dropping unaligned blocks.
     let mut header_offsets = Vec::new();
     let mut pos = 0usize;
     while pos + CAS_HEADER.len() <= data.len() {
@@ -463,20 +523,7 @@ pub fn parse_cas_blocks(data: &[u8]) -> Result<Vec<CasBlock>, CoreError> {
             header_offsets.push(pos);
             pos += CAS_HEADER.len();
         } else {
-            pos += 8;
-        }
-    }
-
-    // Fallback unaligned scan if no aligned header was found.
-    if header_offsets.is_empty() {
-        let mut p = 0usize;
-        while p + CAS_HEADER.len() <= data.len() {
-            if data[p..p + CAS_HEADER.len()] == CAS_HEADER {
-                header_offsets.push(p);
-                p += CAS_HEADER.len();
-            } else {
-                p += 1;
-            }
+            pos += 1;
         }
     }
 
@@ -613,11 +660,23 @@ mod tests {
         deck.tick(100_000);
         assert_eq!(deck.position_bytes(), 0);
 
-        // Motor ON: ticking produces alternating FSK carrier and byte pulses
+        // Brief motor-ON glitch (like MSX BIOS boot `OUT ($AB), $82` for ~228 cycles) must NOT
+        // consume Block 0's CAS_HEADER.
+        deck.set_motor(true);
+        deck.tick(500);
+        deck.set_motor(false);
+        assert_eq!(
+            deck.position_bytes(),
+            0,
+            "brief motor glitch must preserve Block 0 CAS_HEADER"
+        );
+
+        // Motor ON sustained: ticking emits full 2400 Hz carrier pilot (>= 2,400 half-cycles)
+        // and then advances into framed byte FSK pulses.
         deck.set_motor(true);
         let mut transitions = 0u32;
         let mut prev = deck.signal_level();
-        for _ in 0..400 {
+        for _ in 0..8_000 {
             deck.tick(500);
             let cur = deck.signal_level();
             if cur != prev {
@@ -625,7 +684,10 @@ mod tests {
                 prev = cur;
             }
         }
-        assert!(transitions > 50, "expected FSK pulse transitions");
+        assert!(
+            transitions >= 4_800,
+            "expected >= 4,800 carrier+data FSK transitions, got {transitions}"
+        );
         assert!(deck.position_bytes() > 8);
 
         // SaveState round-trip preserves exact streaming position and phase
@@ -642,5 +704,84 @@ mod tests {
         // Reject invalid .cas without header
         let mut bad = CassetteDeck::new();
         assert!(bad.load_cas_bytes(vec![0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn cas_unaligned_multiblock_scan_and_fsk_pulse_widths() {
+        // CAS-3: Build a 4-block synthetic .cas with headers at unaligned offsets 0, 24, 39, 50.
+        let mut unaligned = Vec::new();
+        unaligned.extend_from_slice(&CAS_HEADER); // offset 0
+        unaligned.extend_from_slice(&[0x23u8; 16]); // len 16 -> next at 24
+        assert_eq!(unaligned.len(), 24);
+        unaligned.extend_from_slice(&CAS_HEADER); // offset 24
+        unaligned.extend_from_slice(b"SAMPLE!"); // len 7 -> next at 39 (unaligned!)
+        assert_eq!(unaligned.len(), 39);
+        unaligned.extend_from_slice(&CAS_HEADER); // offset 39
+        unaligned.extend_from_slice(&[0x00, 0x40, 0x00]); // len 3 -> next at 50 (unaligned!)
+        assert_eq!(unaligned.len(), 50);
+        unaligned.extend_from_slice(&CAS_HEADER); // offset 50
+        unaligned.extend_from_slice(&[0xBF, 0xB2, 0x98, 0x84]);
+
+        let blocks = parse_cas_blocks(&unaligned).expect("parse unaligned multi-block .cas");
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(
+            blocks.iter().map(|b| b.header_offset).collect::<Vec<_>>(),
+            vec![0, 24, 39, 50]
+        );
+        assert_eq!(
+            blocks.iter().map(|b| b.payload_len).collect::<Vec<_>>(),
+            vec![16, 7, 3, 4]
+        );
+
+        // Verify BIOS fast-load reads first byte of every unaligned block in sequence.
+        let mut deck = CassetteDeck::new();
+        deck.load_cas_bytes(unaligned).unwrap();
+        let expected_first = [0x23u8, b'S', 0x00, 0xBF];
+        for &exp in &expected_first {
+            assert!(deck.bios_read_header());
+            assert_eq!(deck.bios_read_byte(), Some(exp));
+        }
+
+        // CAS-2: Verify realtime FSK decodes exact byte 0xD0 after spin-up + >= 4800 pilot half-cycles.
+        let mut single = Vec::new();
+        single.extend_from_slice(&CAS_HEADER);
+        single.push(0xD0);
+        let mut fsk = CassetteDeck::new();
+        fsk.load_cas_bytes(single).unwrap();
+        fsk.set_motor(true);
+
+        // Measure edge durations across spin-up + pilot + 1 framed byte (1 start + 8 data + 2 stop).
+        let mut half_periods = Vec::new();
+        let mut cur_len = 0u32;
+        let mut prev = fsk.signal_level();
+        let mut saw_first_edge = false;
+        for _ in 0..450_000 {
+            fsk.tick(10);
+            cur_len += 10;
+            let lvl = fsk.signal_level();
+            if lvl != prev {
+                if saw_first_edge {
+                    half_periods.push(cur_len);
+                }
+                saw_first_edge = true;
+                cur_len = 0;
+                prev = lvl;
+            }
+        }
+        // Pilot emits 4,800 half-cycles of ~746 cycles (2400 Hz), followed by start bit 0 (~1491 cycles).
+        let short_pilot_count = half_periods.iter().take_while(|&&d| d < 1100).count();
+        assert!(
+            short_pilot_count >= 4_790,
+            "long header carrier must exceed MSX BIOS TAPION threshold (2,222 half-cycles), got {short_pilot_count}"
+        );
+        let long_pulse_count = half_periods[short_pilot_count..]
+            .iter()
+            .filter(|&&d| (1200..=1800).contains(&d))
+            .count();
+        // 0xD0 = 0b1101_0000 -> 1 start bit ('0') + 5 zero data bits = 6 zero bits * 2 half-cycles = 12 long pulses!
+        assert_eq!(
+            long_pulse_count, 12,
+            "0xD0 framed as 1 start + 8 data + 2 stop must emit 12 half-cycles of 1200 Hz"
+        );
     }
 }

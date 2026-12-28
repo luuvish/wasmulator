@@ -395,7 +395,7 @@ impl MsxBus {
         self.pending_fdc_cycles = 0;
         self.pending_cas_cycles = 0;
         self.cassette_fast_load_active = false;
-        self.cycles_to_next_scanline = self.vdp.cycles_until_line_end();
+        self.cycles_to_next_scanline = self.vdp.cycles_until_next_event().max(1);
         self.irq_cached = false;
         self.system_control = 0;
         self.last_mem_access = None;
@@ -479,7 +479,7 @@ impl MsxBus {
     fn reschedule_events(&mut self) {
         let now = self.total_cycles;
         self.scheduler.advance_to(now);
-        let to_line = u64::from(self.vdp.cycles_until_line_end().max(1));
+        let to_line = u64::from(self.vdp.cycles_until_next_event().max(1));
         let lines_left = u64::from(
             self.config
                 .region
@@ -540,7 +540,7 @@ impl MsxBus {
         if pending > 0 {
             self.pending_vdp_cycles = 0;
             self.vdp.step_cycles(pending);
-            self.cycles_to_next_scanline = self.vdp.cycles_until_line_end().max(1);
+            self.cycles_to_next_scanline = self.vdp.cycles_until_next_event().max(1);
             self.scheduler.advance_to(self.total_cycles);
             while self.scheduler.pop_due().is_some() {}
             if self.scheduler.is_empty() {
@@ -739,13 +739,32 @@ impl BusZ80 for MsxBus {
             self.catch_up_fdc();
             self.fdc.write_mem(addr, val);
         } else {
-            // Catch up audio before cartridge SCC/SCC+ register writes for cycle-exact sound!
+            // Catch up audio before cartridge SCC/SCC+ or FM-PAC OPLL MMIO ($7FF4/$7FF5/$7FF6) writes!
             if (0x9800..=0x9FFF).contains(&addr) || (0xB800..=0xBFFF).contains(&addr) {
                 let page = (addr >> 14) as usize;
                 let (pri, _) = self.slots.active_slot_for_page(page);
                 if (pri == 1 || pri == 2) && self.slots.has_scc_cartridge() {
                     self.catch_up_audio();
                 }
+            } else if matches!(addr, 0x7FF4..=0x7FF6)
+                && self.slots.is_active_fmpac_cartridge_page1()
+            {
+                self.catch_up_audio();
+                if addr == 0x7FF4 {
+                    self.audio.set_opll_enabled(true);
+                    self.audio.write_opll_addr(val);
+                } else if addr == 0x7FF5 {
+                    self.audio.set_opll_enabled(true);
+                    self.audio.write_opll_data(val);
+                }
+                self.slots.write(addr, val);
+                if addr == 0x7FF6 && (val & 0x01) != 0 {
+                    self.audio.set_opll_enabled(true);
+                }
+                if self.track_mem_access {
+                    self.last_mem_access = Some((addr, val, true));
+                }
+                return;
             }
             self.slots.write(addr, val);
         }
@@ -873,14 +892,16 @@ impl BusZ80 for MsxBus {
         match p {
             // OPLL YM2413 MSX-MUSIC / FM-PAC ($7C = addr, $7D = data)
             0x7C => {
-                if self.audio.opll_enabled() {
+                if self.audio.opll_enabled() || self.slots.has_fmpac_cartridge_io_enabled() {
                     self.catch_up_audio();
+                    self.audio.set_opll_enabled(true);
                     self.audio.write_opll_addr(val);
                 }
             }
             0x7D => {
-                if self.audio.opll_enabled() {
+                if self.audio.opll_enabled() || self.slots.has_fmpac_cartridge_io_enabled() {
                     self.catch_up_audio();
+                    self.audio.set_opll_enabled(true);
                     self.audio.write_opll_data(val);
                 }
             }
@@ -903,6 +924,7 @@ impl BusZ80 for MsxBus {
             0x98..=0x9B => {
                 self.catch_up_vdp();
                 self.vdp.write_port(p - 0x98, val);
+                self.cycles_to_next_scanline = self.vdp.cycles_until_next_event().max(1);
                 self.refresh_irq_line();
             }
 

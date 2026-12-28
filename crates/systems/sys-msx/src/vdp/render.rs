@@ -193,7 +193,9 @@ impl Vdp {
         }
     }
 
-    /// Screen 2 (Graphics 2) and Screen 4 (Graphics 3): 3-bank pattern & color tables.
+    /// Screen 2 (Graphics 2) and Screen 4 (Graphics 3): 3-bank pattern & color tables
+    /// with V9938/V9958 vertical scroll (`R#23`) and V9958 smooth horizontal scroll
+    /// (`R#25` SP2, `R#26` coarse, `R#27` fine).
     fn render_graphics2_or_3(&self, y: u16, is_g3: bool, row: &mut [u8]) {
         let vscroll = if self.chip == VdpChip::Tms9918a {
             0u8
@@ -229,35 +231,90 @@ impl Vdp {
         let tile_row = u32::from(eff_y >> 3);
         let third = (tile_row >> 3) & 0x03;
         let fine_y = u32::from(eff_y & 7);
+        let row_in_pnt = (tile_row % 32) * 32;
 
-        for col in 0..32u32 {
-            let ch = self.vram_read_logical((pnt + (tile_row % 32) * 32 + col) & self.vram_mask);
-            let full_idx = (third << 8) | u32::from(ch);
-            let pat = self.vram_read_logical(
-                (pgt_base + (full_idx & pgt_mask) * 8 + fine_y) & self.vram_mask,
-            );
-            let cbyte = self
-                .vram_read_logical((ct_base + (full_idx & ct_mask) * 8 + fine_y) & self.vram_mask);
+        let (sp2, hscroll_coarse, hscroll_fine) = self.hscroll_params();
 
-            let fg_idx = (cbyte >> 4) & 0x0F;
-            let bg_idx = cbyte & 0x0F;
-            let fg = if fg_idx == 0 && !tp_opaque {
-                bg_default
-            } else {
-                self.palette_rgba[fg_idx as usize]
-            };
-            let bg = if bg_idx == 0 && !tp_opaque {
-                bg_default
-            } else {
-                self.palette_rgba[bg_idx as usize]
-            };
+        if !sp2 && hscroll_coarse == 0 && hscroll_fine == 0 {
+            for col in 0..32u32 {
+                let ch = self.vram_read_logical((pnt + row_in_pnt + col) & self.vram_mask);
+                let full_idx = (third << 8) | u32::from(ch);
+                let pat = self.vram_read_logical(
+                    (pgt_base + (full_idx & pgt_mask) * 8 + fine_y) & self.vram_mask,
+                );
+                let cbyte = self.vram_read_logical(
+                    (ct_base + (full_idx & ct_mask) * 8 + fine_y) & self.vram_mask,
+                );
 
-            let base_x = (col as usize) * 8;
-            for bit in 0..8usize {
-                let off = (base_x + bit) * 4;
-                let px = if (pat & (0x80 >> bit)) != 0 { fg } else { bg };
-                row[off..off + 4].copy_from_slice(&px);
+                let fg_idx = (cbyte >> 4) & 0x0F;
+                let bg_idx = cbyte & 0x0F;
+                let fg = if fg_idx == 0 && !tp_opaque {
+                    bg_default
+                } else {
+                    self.palette_rgba[fg_idx as usize]
+                };
+                let bg = if bg_idx == 0 && !tp_opaque {
+                    bg_default
+                } else {
+                    self.palette_rgba[bg_idx as usize]
+                };
+
+                let base_x = (col as usize) * 8;
+                for bit in 0..8usize {
+                    let off = (base_x + bit) * 4;
+                    let px = if (pat & (0x80 >> bit)) != 0 { fg } else { bg };
+                    row[off..off + 4].copy_from_slice(&px);
+                }
             }
+            return;
+        }
+
+        // V9958 smooth horizontal scroll across 1 or 2 adjacent 1 KiB Pattern Name Tables.
+        // Cache tile pattern/colors across adjacent pixels in the same 8px tile (<= 33 fetches/line).
+        let mut cached_key = u32::MAX;
+        let mut pat = 0u8;
+        let mut fg = bg_default;
+        let mut bg = bg_default;
+
+        for screen_x in 0..256i32 {
+            let total_x = hscroll_coarse * 8 + screen_x - hscroll_fine;
+            let x_in_page = total_x.rem_euclid(256) as u32;
+            let col = x_in_page >> 3;
+            let bit = (x_in_page & 7) as usize;
+            let page_toggle = if sp2 {
+                (total_x.div_euclid(256) & 1) as u32
+            } else {
+                0
+            };
+            let tile_key = (page_toggle << 5) | col;
+            if tile_key != cached_key {
+                cached_key = tile_key;
+                let pnt_page = if sp2 { pnt ^ (page_toggle << 10) } else { pnt };
+                let ch = self.vram_read_logical((pnt_page + row_in_pnt + col) & self.vram_mask);
+                let full_idx = (third << 8) | u32::from(ch);
+                pat = self.vram_read_logical(
+                    (pgt_base + (full_idx & pgt_mask) * 8 + fine_y) & self.vram_mask,
+                );
+                let cbyte = self.vram_read_logical(
+                    (ct_base + (full_idx & ct_mask) * 8 + fine_y) & self.vram_mask,
+                );
+                let fg_idx = (cbyte >> 4) & 0x0F;
+                let bg_idx = cbyte & 0x0F;
+                fg = if fg_idx == 0 && !tp_opaque {
+                    bg_default
+                } else {
+                    self.palette_rgba[fg_idx as usize]
+                };
+                bg = if bg_idx == 0 && !tp_opaque {
+                    bg_default
+                } else {
+                    self.palette_rgba[bg_idx as usize]
+                };
+            }
+
+            let off = (screen_x as usize) * 4;
+            let px = if (pat & (0x80 >> bit)) != 0 { fg } else { bg };
+            row[off..off + 4].copy_from_slice(&px);
         }
     }
 

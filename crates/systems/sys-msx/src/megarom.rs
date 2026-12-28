@@ -42,6 +42,9 @@ pub enum MapperKind {
     GameMaster2,
     /// MSX-DOS2 64 KiB ROM: 4 × 16 KiB banks at `$4000..=$7FFF` switched via `$6000..=$6FFF`.
     MsxDos2,
+    /// Panasonic FM-PAC 64 KiB cartridge: 4 × 16 KiB banks (`$7FF7`), OPLL enable (`$7FF6`),
+    /// OPLL MMIO (`$7FF4`/`$7FF5`), and 8 KiB battery-backed SRAM (`$5FFE`/`$5FFF` = `0x4D`/`0x69`).
+    FmPac,
 }
 
 impl MapperKind {
@@ -85,6 +88,8 @@ impl MapperKind {
             Some(Self::GameMaster2)
         } else if s.eq_ignore_ascii_case("msxdos2") || s.eq_ignore_ascii_case("msx-dos2") {
             Some(Self::MsxDos2)
+        } else if s.eq_ignore_ascii_case("fmpac") || s.eq_ignore_ascii_case("fm-pac") {
+            Some(Self::FmPac)
         } else {
             None
         }
@@ -145,7 +150,7 @@ impl Cartridge {
             MapperKind::KonamiSccPlus => Some(Scc::new(SccVariant::SccPlus)),
             _ => None,
         };
-        let sram = if mapper == MapperKind::GameMaster2 {
+        let sram = if matches!(mapper, MapperKind::GameMaster2 | MapperKind::FmPac) {
             vec![0u8; GM2_SRAM_SIZE]
         } else {
             Vec::new()
@@ -178,7 +183,9 @@ impl Cartridge {
             | MapperKind::KonamiScc
             | MapperKind::KonamiSccPlus
             | MapperKind::GameMaster2 => [0, 1, 2, 3],
-            MapperKind::Ascii8 | MapperKind::Ascii16 | MapperKind::MsxDos2 => [0, 0, 0, 0],
+            MapperKind::Ascii8 | MapperKind::Ascii16 | MapperKind::MsxDos2 | MapperKind::FmPac => {
+                [0, 0, 0, 0]
+            }
             MapperKind::RType => [0x0F, 0, 0, 0],
             MapperKind::CrossBlaim => [0, 1, 0, 0],
             MapperKind::Plain | MapperKind::Linear | MapperKind::SuperLodeRunner => [0, 0, 0, 0],
@@ -222,10 +229,22 @@ impl Cartridge {
         self.scc.as_mut()
     }
 
-    /// Returns whether this cartridge carries battery-backed SRAM (Game Master 2).
+    /// Returns whether this cartridge carries battery-backed SRAM (Game Master 2 or FM-PAC).
     #[inline]
     pub fn has_battery_sram(&self) -> bool {
         !self.sram.is_empty()
+    }
+
+    /// Returns `true` if this is a Panasonic FM-PAC cartridge whose OPLL I/O ports (`$7C`/`$7D`)
+    /// are enabled via `$7FF6` bit 0.
+    #[inline]
+    pub const fn fmpac_opll_io_enabled(&self) -> bool {
+        matches!(self.mapper, MapperKind::FmPac) && (self.banks[1] & 0x01) != 0
+    }
+
+    #[inline]
+    const fn is_fmpac_sram_active(&self) -> bool {
+        self.banks[2] == 0x4D && self.banks[3] == 0x69
     }
 
     /// Read-only view of Game Master 2 battery-backed 8 KiB SRAM.
@@ -387,6 +406,26 @@ impl Cartridge {
                     0xFF
                 }
             }
+            MapperKind::FmPac => {
+                if !(0x4000..=0x7FFF).contains(&addr) {
+                    return 0xFF;
+                }
+                match addr {
+                    0x7FF6 => self.banks[1] & 0x11,
+                    0x7FF7 => self.banks[0] & 0x03,
+                    _ if self.is_fmpac_sram_active() => match addr {
+                        0x4000..=0x5FFD => self
+                            .sram
+                            .get((addr - 0x4000) as usize)
+                            .copied()
+                            .unwrap_or(0xFF),
+                        0x5FFE => 0x4D,
+                        0x5FFF => 0x69,
+                        _ => 0xFF,
+                    },
+                    _ => self.read_rom_16k(self.banks[0] & 0x03, addr),
+                }
+            }
         }
     }
 
@@ -471,6 +510,31 @@ impl Cartridge {
                     self.banks[0] = value & 0x03;
                 }
             }
+            MapperKind::FmPac => match addr {
+                0x5FFE => {
+                    self.banks[2] = value;
+                    if self.is_fmpac_sram_active() && self.sram.len() >= 0x2000 {
+                        self.sram[0x1FFE] = 0x4D;
+                        self.sram[0x1FFF] = 0x69;
+                    }
+                }
+                0x5FFF => {
+                    self.banks[3] = value;
+                    if self.is_fmpac_sram_active() && self.sram.len() >= 0x2000 {
+                        self.sram[0x1FFE] = 0x4D;
+                        self.sram[0x1FFF] = 0x69;
+                    }
+                }
+                0x4000..=0x5FFD if self.is_fmpac_sram_active() => {
+                    if let Some(cell) = self.sram.get_mut((addr - 0x4000) as usize) {
+                        *cell = value;
+                        self.sram_dirty = true;
+                    }
+                }
+                0x7FF6 => self.banks[1] = value & 0x11,
+                0x7FF7 => self.banks[0] = value & 0x03,
+                _ => {}
+            },
         }
     }
 
@@ -654,17 +718,34 @@ fn compute_plain_base(rom: &[u8]) -> u16 {
     0x4000
 }
 
-/// Clean-room MSX MegaROM auto-detection heuristic inspecting ROM size and Z80 `LD (nn), A`
-/// (`0x32 lo hi`) bank-switch instruction frequency.
+/// Returns `true` if `rom` carries an MSX-AUDIO (Y8950) cartridge BIOS header or signature.
+pub fn is_msx_audio_bios_rom(rom: &[u8]) -> bool {
+    rom.get(0x80..0x85) == Some(b"AUDIO")
+        || rom.get(0x4080..0x4085) == Some(b"AUDIO")
+        || rom.windows(9).any(|w| w == b"MSX-AUDIO")
+        || rom.windows(5).any(|w| w == b"Y8950")
+}
+
+/// Clean-room MSX MegaROM auto-detection heuristic inspecting ROM size, known hardware headers
+/// (FM-PAC, Game Master 2), and full-ROM Z80 `LD (nn), A` (`0x32 lo hi`) bank-switch instruction
+/// frequency.
 pub fn detect_mapper(rom: &[u8]) -> MapperKind {
     let len = rom.len();
     if len <= 32 * 1024 {
         return MapperKind::Plain;
     }
 
-    // Scan Z80 `LD (nn), A` (0x32, lo, hi) switch writes across the ROM (up to first 64 KiB
-    // where bootstrap/bank-switch code resides, or full ROM for smaller MegaROMs).
-    let scan_end = len.min(64 * 1024);
+    // Panasonic FM-PAC 64 KiB cartridge ("PAC2OPLL" / "APRLOPLL" header at +0x18).
+    if len == 64 * 1024
+        && (matches!(rom.get(0x18..0x20), Some(b"PAC2OPLL" | b"APRLOPLL"))
+            || rom[..256].windows(8).any(|w| w == b"PAC2OPLL"))
+    {
+        return MapperKind::FmPac;
+    }
+
+    // Scan Z80 `LD (nn), A` (0x32, lo, hi) bank-switch writes across the ENTIRE ROM so MegaROMs
+    // whose early pages use register-indirect switching (e.g. Hydlide 3) are detected accurately.
+    let scan_end = len;
     let mut hits_0000 = 0u32;
     let mut hits_4045 = 0u32;
     let mut hits_5000 = 0u32;
@@ -713,13 +794,10 @@ pub fn detect_mapper(rom: &[u8]) -> MapperKind {
         + hits_a000
         + hits_b000;
 
-    // 48 KiB or 64 KiB ROM checks
+    // 48 KiB or 64 KiB ROM checks (never classify <= 64 KiB ROMs as SuperLodeRunner!)
     if len <= 64 * 1024 {
         if hits_4045 > 0 && total_bank_hits == 0 {
             return MapperKind::CrossBlaim;
-        }
-        if hits_0000 > 0 && total_bank_hits == 0 {
-            return MapperKind::SuperLodeRunner;
         }
         if len == 64 * 1024 && hits_6000 > 0 && (hits_7000 + hits_8000 + hits_9000 + hits_a000) == 0
         {
@@ -736,14 +814,31 @@ pub fn detect_mapper(rom: &[u8]) -> MapperKind {
         }
     }
 
-    // R-Type signature: 384 KiB ROM with $7000 switching
-    if len == 384 * 1024 && hits_7000 > 0 && hits_6800 == 0 && hits_9000 == 0 {
+    // Super Lode Runner: 128 KiB ROM with "AB" header targeting Page 2 ($8000..=$BFFF) and
+    // dominant `LD ($0000), A` bus-snooped bank writes.
+    if len == 128 * 1024 && rom.get(0..2) == Some(b"AB") && rom.len() >= 10 {
+        let has_page2_vec = [2usize, 4, 6, 8].into_iter().any(|off| {
+            let v = u16::from_le_bytes([rom[off], rom[off + 1]]);
+            (0x8000..=0xBFFF).contains(&v)
+        });
+        if has_page2_vec && hits_0000 >= 4 && hits_0000 > total_bank_hits * 2 {
+            return MapperKind::SuperLodeRunner;
+        }
+    }
+
+    // R-Type signature: 384 KiB ROM with dominant $7000 switching
+    if len == 384 * 1024 && hits_9000 == 0 && hits_8000 == 0 && hits_7000 > (hits_6800 + hits_7800)
+    {
         return MapperKind::RType;
     }
 
-    // Game Master 2: 128 KiB Konami mapper using $6000/$8000/$A000 + SRAM writes to $B000..$BFFF
+    // Game Master 2: 128 KiB Konami mapper + 8 KiB battery-backed SRAM
     if len == 128 * 1024
         && (rom.windows(5).any(|w| w == b"RC755")
+            || rom.windows(21).any(|w| w == b"--SRAM\0DISK\0UTILITY--")
+            || rom.windows(21).any(|w| w == b"--SRAM DISK UTILITY--")
+            || (rom.windows(11).any(|w| w == b"GAME MASTER")
+                && rom.windows(4).any(|w| w == b"SRAM"))
             || (hits_6000 > 0 && hits_8000 > 0 && hits_a000 > 0 && hits_b000 > 0 && hits_9000 == 0))
     {
         return MapperKind::GameMaster2;
@@ -754,15 +849,28 @@ pub fn detect_mapper(rom: &[u8]) -> MapperKind {
         return MapperKind::KonamiSccPlus;
     }
 
-    // Score standard MegaROM mappers
-    let score_konami_scc = hits_5000 * 2 + hits_7000 + hits_9000 * 3 + hits_b000 * 2;
-    let score_konami = hits_6000 + hits_8000 * 3 + hits_a000 * 3;
-    let score_ascii8 = hits_6000 + hits_6800 * 3 + hits_7000 + hits_7800 * 3;
-    let score_ascii16 = if hits_6800 == 0 && hits_7800 == 0 && hits_8000 == 0 && hits_9000 == 0 {
-        (hits_6000 + hits_7000) * 2
+    // Score standard MegaROM mappers (resilient to incidental byte hits across large 256K-1M ROMs).
+    let score_konami_scc = if hits_9000 > 0 {
+        hits_5000 * 2 + hits_7000 + hits_9000 * 3 + hits_b000 * 2
     } else {
         0
     };
+    let score_konami = if hits_8000 > 0
+        && hits_a000 > 0
+        && (hits_8000 + hits_a000) > (hits_6800 + hits_7800) * 2
+    {
+        hits_6000 + hits_8000 * 3 + hits_a000 * 3
+    } else {
+        0
+    };
+    let score_ascii8 = hits_6000 + hits_6800 * 3 + hits_7000 + hits_7800 * 3;
+    let ascii16_base = hits_6000 + hits_7000;
+    let score_ascii16 =
+        if hits_6800 == 0 && hits_7800 == 0 && ascii16_base > (hits_8000 + hits_9000) * 2 {
+            ascii16_base * 2
+        } else {
+            0
+        };
 
     let mut best = MapperKind::Ascii8;
     let mut best_score = score_ascii8;
@@ -983,10 +1091,20 @@ mod tests {
         rom_cb[0..3].copy_from_slice(&[0x32, 0x45, 0x40]);
         assert_eq!(detect_mapper(&rom_cb), MapperKind::CrossBlaim);
 
-        // Super Lode Runner (64 KiB + LD ($0000), A)
-        let mut rom_slr = vec![0u8; 64 * 1024];
-        rom_slr[0..3].copy_from_slice(&[0x32, 0x00, 0x00]);
+        // Super Lode Runner (128 KiB, "AB" with Page-2 vector + dominant LD ($0000), A)
+        let mut rom_slr = vec![0u8; 128 * 1024];
+        rom_slr[0..2].copy_from_slice(b"AB");
+        rom_slr[8..10].copy_from_slice(&0x8010u16.to_le_bytes()); // TEXT = $8010 (Page 2)
+        for k in 0..6 {
+            rom_slr[16 + k * 3..16 + k * 3 + 3].copy_from_slice(&[0x32, 0x00, 0x00]);
+        }
         assert_eq!(detect_mapper(&rom_slr), MapperKind::SuperLodeRunner);
+
+        // 64 KiB ROM with "AB" at +0x4000 and an incidental LD ($0000), A must detect Plain (NOT SuperLodeRunner!)
+        let mut rom_painter = vec![0u8; 64 * 1024];
+        rom_painter[0x4000..0x4002].copy_from_slice(b"AB");
+        rom_painter[0x4020..0x4023].copy_from_slice(&[0x32, 0x00, 0x00]);
+        assert_eq!(detect_mapper(&rom_painter), MapperKind::Plain);
 
         // R-Type (384 KiB + LD ($7000), A)
         let mut rom_rt = vec![0u8; 384 * 1024];
@@ -997,5 +1115,82 @@ mod tests {
         let mut rom_dos = vec![0u8; 64 * 1024];
         rom_dos[0..3].copy_from_slice(&[0x32, 0x00, 0x60]);
         assert_eq!(detect_mapper(&rom_dos), MapperKind::MsxDos2);
+    }
+
+    #[test]
+    fn auto_detect_full_rom_gm2_fmpac_msxaudio_and_fmpac_banking_sram() {
+        // MAP-2: 512 KiB ROM with LD ($6800), A / LD ($7800), A only past the first 64 KiB
+        // (matching Hydlide 3 layout) must detect Ascii8, not Ascii16.
+        let mut rom_512 = vec![0u8; 512 * 1024];
+        rom_512[0x0010..0x0016].copy_from_slice(&[0x32, 0x00, 0x60, 0x32, 0x00, 0x70]);
+        rom_512[0x18000..0x18006].copy_from_slice(&[0x32, 0x00, 0x68, 0x32, 0x00, 0x78]);
+        assert_eq!(detect_mapper(&rom_512), MapperKind::Ascii8);
+
+        // R-Type (384 KiB) with dominant LD ($7000), A and incidental LD ($6800), A stays RType.
+        let mut rom_rt = vec![0u8; 384 * 1024];
+        for i in 0..8 {
+            rom_rt[i * 4..i * 4 + 3].copy_from_slice(&[0x32, 0x00, 0x70]);
+        }
+        rom_rt[0x20000..0x20003].copy_from_slice(&[0x32, 0x00, 0x68]);
+        assert_eq!(detect_mapper(&rom_rt), MapperKind::RType);
+
+        // MAP-3: 128 KiB Game Master 2 detection via NUL-delimited or space-delimited utility string.
+        let mut rom_gm2_nul = vec![0u8; 128 * 1024];
+        rom_gm2_nul[0x4100..0x4115].copy_from_slice(b"--SRAM\0DISK\0UTILITY--");
+        assert_eq!(detect_mapper(&rom_gm2_nul), MapperKind::GameMaster2);
+
+        let mut rom_gm2_spc = vec![0u8; 128 * 1024];
+        rom_gm2_spc[0x4100..0x4115].copy_from_slice(b"--SRAM DISK UTILITY--");
+        assert_eq!(detect_mapper(&rom_gm2_spc), MapperKind::GameMaster2);
+
+        // AUD-1: 64 KiB FM-PAC cartridge detection ("PAC2OPLL" / "APRLOPLL"), banking, OPLL enable,
+        // and 8 KiB battery SRAM unlock ($5FFE/$5FFF = 0x4D/0x69) + SaveState round-trip.
+        let mut rom_fmpac = make_banked_rom(4, 16384);
+        rom_fmpac[0x0018..0x0020].copy_from_slice(b"PAC2OPLL");
+        rom_fmpac[0x0030..0x0033].copy_from_slice(&[0x32, 0x00, 0x00]); // incidental $0000 hit
+        assert_eq!(detect_mapper(&rom_fmpac), MapperKind::FmPac);
+        assert_eq!(MapperKind::from_slug("fmpac"), Some(MapperKind::FmPac));
+        assert_eq!(MapperKind::from_slug("fm-pac"), Some(MapperKind::FmPac));
+
+        let mut fp = Cartridge::from_bytes_auto(rom_fmpac).unwrap();
+        assert_eq!(fp.mapper(), MapperKind::FmPac);
+        assert!(fp.has_battery_sram());
+        assert!(!fp.fmpac_opll_io_enabled());
+        assert_eq!(fp.read(0x4000), 0); // bank 0
+        fp.write(0x7FF7, 2);
+        assert_eq!(fp.read(0x4000), 2); // bank 2
+        assert_eq!(fp.read(0x7FF7), 2);
+        fp.write(0x7FF6, 0x01); // enable OPLL I/O ($7C/$7D)
+        assert!(fp.fmpac_opll_io_enabled());
+        assert_eq!(fp.read(0x7FF6), 0x01);
+
+        // Unlock 8 KiB SRAM via $5FFE=0x4D, $5FFF=0x69 and write/read SRAM bytes
+        fp.write(0x5FFE, 0x4D);
+        fp.write(0x5FFF, 0x69);
+        assert_eq!(fp.read(0x5FFE), 0x4D);
+        assert_eq!(fp.read(0x5FFF), 0x69);
+        fp.write(0x4123, 0xA7);
+        assert!(fp.is_sram_dirty());
+        assert_eq!(fp.read(0x4123), 0xA7);
+
+        // SaveState round-trip preserves FM-PAC bank, OPLL enable, SRAM unlock & data
+        let snap = fp.save_state();
+        let enc = postcard::to_allocvec(&snap).expect("serialize FmPac state");
+        let dec: CartridgeSaveState = postcard::from_bytes(&enc).expect("deserialize FmPac state");
+        fp.reset();
+        fp.load_state(dec).unwrap();
+        assert!(fp.fmpac_opll_io_enabled());
+        assert_eq!(fp.read(0x7FF7), 2);
+        assert_eq!(fp.read(0x4123), 0xA7);
+
+        // Locking SRAM restores ROM reads at $4000..=$5FFD
+        fp.write(0x5FFE, 0x00);
+        assert_eq!(fp.read(0x4000), 2);
+
+        // AUD-2: MSX-AUDIO BIOS cartridge detection helper
+        let mut msxaudio = vec![0u8; 128 * 1024];
+        msxaudio[0x0080..0x0085].copy_from_slice(b"AUDIO");
+        assert!(is_msx_audio_bios_rom(&msxaudio));
+        assert!(!is_msx_audio_bios_rom(&vec![0u8; 32 * 1024]));
     }
 }

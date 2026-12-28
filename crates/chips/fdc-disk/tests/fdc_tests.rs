@@ -1191,8 +1191,8 @@ fn wd2793_deleted_dam_ready_transition_irq_and_mid_read_eject() {
     // Hot-swap eject mid-sector-read cleanly aborts with NOT_READY + INTRQ
     fdc.write_mem(0x7FFA, 1);
     fdc.write_mem(0x7FF8, 0x80);
-    // Wait until DRQ asserts for first byte
-    for _ in 0..100 {
+    // Wait until DRQ asserts for first byte (past IBM MFM Gap 2 + DAM preamble)
+    for _ in 0..200 {
         if fdc.drq() {
             break;
         }
@@ -1315,4 +1315,43 @@ fn wd2793_microsol_io_d0_d4_bus_layout_and_savestate() {
     assert_eq!(restored.bus_layout(), Wd2793BusLayout::MicrosolIoD0);
     assert_eq!(restored.selected_drive(), Some(1));
     assert_eq!(restored.side(), 1);
+}
+
+#[test]
+fn wd2793_gap2_preamble_prevents_lost_data_on_national_7fb8_setup_latency() {
+    let geom = DiskGeometry::MSX_720K;
+    let img = make_dsk_image(geom, 0xF9);
+    let mut fdc = Wd2793::with_layout(Wd2793BusLayout::National7FB8, DEFAULT_CLOCK_HZ);
+    fdc.set_motor_spinup_cycles(0);
+    fdc.mount_disk(0, Box::new(MemoryBlockStorage::new_read_only(img.clone())))
+        .unwrap();
+
+    // Drive A + Side 0 + Motor ON (already spun up, simulating post-Sector-0 reads)
+    fdc.write_mem(0x7FBC, 0x09);
+    fdc.write_mem(0x7FBA, 2); // Sector 2
+    fdc.write_mem(0x7FB8, 0x80); // Read Sector with settle=false
+
+    // Simulate ~500 Z80 T-states of Disk BIOS setup between command write and first DRQ poll
+    // (exceeding the old 228-cycle window that caused cbios_disk.rom LOST_DATA).
+    fdc.step_cycles(500);
+    assert!(
+        !fdc.drq(),
+        "DRQ must not assert during Gap 2 + DAM preamble before BIOS enters poll loop"
+    );
+    assert_eq!(fdc.peek_status() & wd_status::LOST_DATA, 0);
+
+    let mut out = Vec::with_capacity(512);
+    for _ in 0..50_000 {
+        let p = fdc.read_mem(0x7FBC);
+        if (p & 0x40) == 0 {
+            out.push(fdc.read_mem(0x7FBB));
+        } else if (p & 0x80) != 0 {
+            break;
+        } else {
+            fdc.step_cycles(40);
+        }
+    }
+    let st = fdc.read_mem(0x7FB8);
+    assert_eq!(st, 0x00, "expected clean sector read with zero LOST_DATA");
+    assert_eq!(out.as_slice(), &img[512..1024]);
 }
