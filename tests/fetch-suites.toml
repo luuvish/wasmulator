@@ -1,0 +1,647 @@
+# SPDX-License-Identifier: MIT
+# Open-source test asset procurement manifest for wasmulator.
+#
+# Policy (docs/compliance/trademark-and-assets.md, docs/architecture/04-verification-and-oracle.md):
+# - ZERO binaries, ROMs, BIOSes, or archives are committed to Git.
+# - Every entry MUST use a verified permissive license from `allowed_licenses`.
+# - Every asset is pinned to an immutable upstream Git commit SHA and exact SHA-256 digest.
+# - All fetched files are placed strictly inside git-ignored `local/test-suites/`.
+#
+# Usage:
+#   python3 tools/test-fetch/fetch-suites.py --dry-run
+#   python3 tools/test-fetch/fetch-suites.py --system nes
+#   python3 tools/test-fetch/fetch-suites.py --system nes --verify-only
+#   python3 tools/test-fetch/fetch-suites.py --suite nes-nestest
+
+schema_version = 1
+output_dir = "local/test-suites"
+
+allowed_licenses = [
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "Zlib",
+  "CC0-1.0",
+  "Unlicense",
+  "Public-Domain",
+]
+
+# =============================================================================
+# Tier 1: Silicon / CPU Single-Step Instruction Test Vectors (NES 2A03 / 6502)
+# Upstream commit: SingleStepTests/65x02 @ 2f6980a2d95757486c7bee24355c360e40e2a224
+# Curated 37-opcode suite (370,000 exact bus-cycle vectors) covering every
+# 6502 addressing mode, 2A03 decimal-disabled ADC/SBC, RMW dummy writes,
+# JMP indirect page-wrap bug, interrupts/stack, branches, and all stable
+# undocumented/illegal opcode families required by docs/systems/nes.md.
+# =============================================================================
+
+[[suites]]
+id = "single-step-65x02-nes"
+system = "nes"
+tier = 1
+description = "SingleStepTests/65x02 JSON instruction-by-instruction vectors for Ricoh 2A03 / NES 6502 (nes6502/v1)"
+upstream_repo = "https://github.com/SingleStepTests/65x02"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/65x02/blob/2f6980a2d95757486c7bee24355c360e40e2a224/LICENSE"
+attribution = "Thomas Harte / SingleStepTests contributors"
+
+[[suites.assets]]
+id = "nes6502-00-brk"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/00.json"
+dest = "single-step-65x02/nes6502/v1/00.json"
+sha256 = "992496ca570c8a47c69abcec84c36b7c71e6c1f1129a42afd9129e596840f7b3"
+
+[[suites.assets]]
+id = "nes6502-20-jsr"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/20.json"
+dest = "single-step-65x02/nes6502/v1/20.json"
+sha256 = "c012080ae8e7874f10eb039429640ab951fc08a0de5a83fe394abc4312953c46"
+
+[[suites.assets]]
+id = "nes6502-40-rti"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/40.json"
+dest = "single-step-65x02/nes6502/v1/40.json"
+sha256 = "19d59c74ec21d763472fc17d5b2e74fa86f919444dbf6c2bc8babcd7df84b060"
+
+[[suites.assets]]
+id = "nes6502-60-rts"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/60.json"
+dest = "single-step-65x02/nes6502/v1/60.json"
+sha256 = "9e0daebf2293839d2773f7a8b2ac36ad4b801626870afb95d0f0dce4308e6ea3"
+
+[[suites.assets]]
+id = "nes6502-48-pha"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/48.json"
+dest = "single-step-65x02/nes6502/v1/48.json"
+sha256 = "0ae92295b068c35791f73fc3c6810d10bfab7a799979104490ea865b289fd064"
+
+[[suites.assets]]
+id = "nes6502-28-plp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/28.json"
+dest = "single-step-65x02/nes6502/v1/28.json"
+sha256 = "caeccef19502cec23ed340e0b38399cf97f17da7337afec1814ddd9165a1e186"
+
+[[suites.assets]]
+id = "nes6502-4c-jmp-abs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/4c.json"
+dest = "single-step-65x02/nes6502/v1/4c.json"
+sha256 = "2543610481933cdc62a576cfde7f4d312a7b635f95d818eed3c72221d021b0bf"
+
+[[suites.assets]]
+id = "nes6502-6c-jmp-ind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/6c.json"
+dest = "single-step-65x02/nes6502/v1/6c.json"
+sha256 = "17b88745c723e72cbd2d1d89527845b42509dbe849323bae791e206178fb125c"
+
+[[suites.assets]]
+id = "nes6502-d0-bne"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/d0.json"
+dest = "single-step-65x02/nes6502/v1/d0.json"
+sha256 = "87d080ad2d8e49a100d1e78dd56d5da7cc230fbffbde71a080d783b7f239034e"
+
+[[suites.assets]]
+id = "nes6502-a9-lda-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/a9.json"
+dest = "single-step-65x02/nes6502/v1/a9.json"
+sha256 = "443c6fb0c69bb164827cb364ffca6ebc0592e3fbe125628448944dd458162257"
+
+[[suites.assets]]
+id = "nes6502-b5-lda-zpx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/b5.json"
+dest = "single-step-65x02/nes6502/v1/b5.json"
+sha256 = "381238d6c3749a8ca25b0deb18d4a92017dff517076995029ab0ba3023dcdd23"
+
+[[suites.assets]]
+id = "nes6502-bd-lda-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/bd.json"
+dest = "single-step-65x02/nes6502/v1/bd.json"
+sha256 = "52c2c6697c403b95b548d294ee4d989187833863aac6ba09e9550881e798fbb8"
+
+[[suites.assets]]
+id = "nes6502-a1-lda-indx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/a1.json"
+dest = "single-step-65x02/nes6502/v1/a1.json"
+sha256 = "8e497c4d09d7b05e94c9a3391d872209214566b163bdd259dce50b63cc017185"
+
+[[suites.assets]]
+id = "nes6502-b1-lda-indy"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/b1.json"
+dest = "single-step-65x02/nes6502/v1/b1.json"
+sha256 = "cde94cf40df69dc4e6b183130d02d108daa7e5ffe80e3f80525ae8e4fd79282d"
+
+[[suites.assets]]
+id = "nes6502-9d-sta-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/9d.json"
+dest = "single-step-65x02/nes6502/v1/9d.json"
+sha256 = "008c14e719649d04709eae270046e7d99376a9c660b189f08e3d8e23076601fb"
+
+[[suites.assets]]
+id = "nes6502-91-sta-indy"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/91.json"
+dest = "single-step-65x02/nes6502/v1/91.json"
+sha256 = "1840420638e2a010a492ba3e8fc51f225b5e9b46fd8bcc98b646c0cc046cafdc"
+
+[[suites.assets]]
+id = "nes6502-69-adc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/69.json"
+dest = "single-step-65x02/nes6502/v1/69.json"
+sha256 = "8eb25776eb073dfce637c50d3adc5055d5fee7f687d4cafbcad6ae1eab810def"
+
+[[suites.assets]]
+id = "nes6502-e9-sbc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/e9.json"
+dest = "single-step-65x02/nes6502/v1/e9.json"
+sha256 = "c1c437ba5dc753498f6d2522c3cefc7f718ad799036c2c3a36f56a911f015d14"
+
+[[suites.assets]]
+id = "nes6502-24-bit-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/24.json"
+dest = "single-step-65x02/nes6502/v1/24.json"
+sha256 = "9963e5ad7e6f4d050c0593f0dd50cc78ac95ffb6e9e757f27ee0b3795161a461"
+
+[[suites.assets]]
+id = "nes6502-c9-cmp-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/c9.json"
+dest = "single-step-65x02/nes6502/v1/c9.json"
+sha256 = "4320237c88fd14ad4bc4b43a50a721de9766a203d1d152d217b3f7ee89a43db2"
+
+[[suites.assets]]
+id = "nes6502-e6-inc-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/e6.json"
+dest = "single-step-65x02/nes6502/v1/e6.json"
+sha256 = "e05ea9f6b60d852c0ef075695919d5babffd482a92cdfc5c7494438b5ed7f680"
+
+[[suites.assets]]
+id = "nes6502-fe-inc-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/fe.json"
+dest = "single-step-65x02/nes6502/v1/fe.json"
+sha256 = "d603849b155e8ba86e493f2e9868146585490e409c54e9e6dfd2e190506aebeb"
+
+[[suites.assets]]
+id = "nes6502-ea-nop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/ea.json"
+dest = "single-step-65x02/nes6502/v1/ea.json"
+sha256 = "68625f81510cd200384b22a5c6cfac05c2c2fcd327a9582bfc459b755ad7cbce"
+
+[[suites.assets]]
+id = "nes6502-a7-lax-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/a7.json"
+dest = "single-step-65x02/nes6502/v1/a7.json"
+sha256 = "4c90b78627e95d99279d5e1929dc3bf546613a2e4d39932baf442b15a5ff7e3b"
+
+[[suites.assets]]
+id = "nes6502-87-sax-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/87.json"
+dest = "single-step-65x02/nes6502/v1/87.json"
+sha256 = "51fe0583b3b7dc4b74b7f9e42a42bb2af50102b9feb67b412194eb4470741e7d"
+
+[[suites.assets]]
+id = "nes6502-c7-dcp-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/c7.json"
+dest = "single-step-65x02/nes6502/v1/c7.json"
+sha256 = "0353a5e2b4807513ad9066e05c9003e9aa3d3b133f532b3c7c5cdd9c9716a70b"
+
+[[suites.assets]]
+id = "nes6502-e7-isb-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/e7.json"
+dest = "single-step-65x02/nes6502/v1/e7.json"
+sha256 = "b6ae2e7126c8e9d537093d05c6aada3944868cc81ec7c8823a4ad84235ebcf37"
+
+[[suites.assets]]
+id = "nes6502-07-slo-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/07.json"
+dest = "single-step-65x02/nes6502/v1/07.json"
+sha256 = "a4b8fc82f2f1e006bda55caa01735c1510198422445ef58d05d972a1dafb7a55"
+
+[[suites.assets]]
+id = "nes6502-27-rla-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/27.json"
+dest = "single-step-65x02/nes6502/v1/27.json"
+sha256 = "ff66e6732c530247457cfc3e1459a3ee0cca6cba5ca40d1ae4388a9e9825a40b"
+
+[[suites.assets]]
+id = "nes6502-47-sre-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/47.json"
+dest = "single-step-65x02/nes6502/v1/47.json"
+sha256 = "59434bdc45e8ffea4fcc7f4d41dddd017fe03c705f023e3a9e028fb04af55b0a"
+
+[[suites.assets]]
+id = "nes6502-67-rra-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/67.json"
+dest = "single-step-65x02/nes6502/v1/67.json"
+sha256 = "1174f4e2bf98b120fcc6ee1a9065fdc23e0f187b12e0a60584cd69236414c08a"
+
+[[suites.assets]]
+id = "nes6502-0b-anc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/0b.json"
+dest = "single-step-65x02/nes6502/v1/0b.json"
+sha256 = "54961484f78f6986c27f95169760ceacc5e6d8dc5f7204f4280ef4853957ecd4"
+
+[[suites.assets]]
+id = "nes6502-4b-alr-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/4b.json"
+dest = "single-step-65x02/nes6502/v1/4b.json"
+sha256 = "5cf53928ba228edc39aa92fc31d452431220acb6f69af27e912b02654c32fd75"
+
+[[suites.assets]]
+id = "nes6502-6b-arr-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/6b.json"
+dest = "single-step-65x02/nes6502/v1/6b.json"
+sha256 = "75cbf1929269dc3a91bbe324058b61d0ce68dba0575252bb23d961d7b91a2012"
+
+[[suites.assets]]
+id = "nes6502-cb-axs-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/cb.json"
+dest = "single-step-65x02/nes6502/v1/cb.json"
+sha256 = "0bb58e4268930b6318c239913023d4816dd83f38dffd5ec5db4cac1a8398eeff"
+
+[[suites.assets]]
+id = "nes6502-eb-sbc-illegal"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/eb.json"
+dest = "single-step-65x02/nes6502/v1/eb.json"
+sha256 = "948acaa4a74a672fdc422f9f2f55854cb907f980f6ee4b5e92f8ddd0590b707c"
+
+[[suites.assets]]
+id = "nes6502-1c-top-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/nes6502/v1/1c.json"
+dest = "single-step-65x02/nes6502/v1/1c.json"
+sha256 = "f42a5d929d489e418403d9dfe9b1c794670960ea96f2714749d0cb1f2fa36e42"
+
+# =============================================================================
+# Tier 2: Open-Source NES Hardware Test ROMs (nestest & Blargg Suites)
+# Upstream commit: christopherpow/nes-test-roms @ 95d8f621ae55cee0d09b91519a8989ae0e64753b
+# =============================================================================
+
+[[suites]]
+id = "nes-nestest"
+system = "nes"
+tier = 2
+description = "Kevin Horton (kevtris) nestest CPU verification ROM and canonical Nintendulator golden trace log"
+upstream_repo = "https://github.com/christopherpow/nes-test-roms"
+license = "Public-Domain"
+license_url = "https://github.com/christopherpow/nes-test-roms/tree/95d8f621ae55cee0d09b91519a8989ae0e64753b/other"
+attribution = "Kevin Horton (kevtris)"
+
+[[suites.assets]]
+id = "nestest-rom"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/other/nestest.nes"
+dest = "nes/nestest/nestest.nes"
+sha256 = "f67d55fd6b3cf0bad1cc85f1df0d739c65b53e79cecb7fea8f77ec0eadab0004"
+
+[[suites.assets]]
+id = "nestest-log"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/other/nestest.log"
+dest = "nes/nestest/nestest.log"
+sha256 = "442c4dd5539c7e88b3fd73c7b732a7eadbd22b47c2cd9e58397ef147f64f6f8f"
+
+[[suites]]
+id = "nes-blargg-cpu"
+system = "nes"
+tier = 2
+description = "Blargg open-source NES CPU instruction, timing, branch, dummy-read, and interrupt test ROMs"
+upstream_repo = "https://github.com/christopherpow/nes-test-roms"
+license = "Public-Domain"
+license_url = "https://github.com/christopherpow/nes-test-roms/tree/95d8f621ae55cee0d09b91519a8989ae0e64753b/instr_test-v5"
+attribution = "Shay Green (blargg)"
+
+[[suites.assets]]
+id = "instr-test-v5-official"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/instr_test-v5/official_only.nes"
+dest = "nes/blargg-cpu/instr_test-v5/official_only.nes"
+sha256 = "589b8835deb5cbc69618dac193a3dbd675540f7f2794e2d2a92e97beb8abc3cb"
+
+[[suites.assets]]
+id = "instr-test-v5-all"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/instr_test-v5/all_instrs.nes"
+dest = "nes/blargg-cpu/instr_test-v5/all_instrs.nes"
+sha256 = "353870c157242e3d428ef7387109deaee0d2e158bdb432ab9aae4e657072c785"
+
+[[suites.assets]]
+id = "instr-timing"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/instr_timing/instr_timing.nes"
+dest = "nes/blargg-cpu/instr_timing/instr_timing.nes"
+sha256 = "3d1bca14266f1e25b75a34ddd29c9df1ce9c6d990c8663a218f72e7861660fb0"
+
+[[suites.assets]]
+id = "cpu-dummy-reads"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/cpu_dummy_reads/cpu_dummy_reads.nes"
+dest = "nes/blargg-cpu/cpu_dummy_reads/cpu_dummy_reads.nes"
+sha256 = "db4f91b80c5fbc123e7dcb420fb7fea9b8a18613edf4de7f3d1e3ed95e3117c9"
+
+[[suites.assets]]
+id = "cpu-interrupts-v2"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/cpu_interrupts_v2/cpu_interrupts.nes"
+dest = "nes/blargg-cpu/cpu_interrupts_v2/cpu_interrupts.nes"
+sha256 = "ccbac4e824eb96ecfe8b82d331a083be186eb6776aa57e25c52251eaf7df9c4f"
+
+[[suites.assets]]
+id = "branch-timing-1-basics"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/branch_timing_tests/1.Branch_Basics.nes"
+dest = "nes/blargg-cpu/branch_timing_tests/1.Branch_Basics.nes"
+sha256 = "7b69e3044eaeb86317147a900d1f4a467b666f59d375ec1ba6658233f23786cd"
+
+[[suites.assets]]
+id = "branch-timing-2-backward"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/branch_timing_tests/2.Backward_Branch.nes"
+dest = "nes/blargg-cpu/branch_timing_tests/2.Backward_Branch.nes"
+sha256 = "f7966e9b86b04b4adb987439a442e926e9cfe6bb71436dd5dd56f41f9eb029a4"
+
+[[suites.assets]]
+id = "branch-timing-3-forward"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/branch_timing_tests/3.Forward_Branch.nes"
+dest = "nes/blargg-cpu/branch_timing_tests/3.Forward_Branch.nes"
+sha256 = "d0fbc6b1899bc948172c45f37a981eb0dade212d7e807cc56efedae93d6f9c9b"
+
+[[suites]]
+id = "nes-blargg-ppu"
+system = "nes"
+tier = 2
+description = "Blargg open-source NES PPU VBL/NMI, VRAM/palette/OAM, sprite-0 hit, and sprite-overflow test ROMs"
+upstream_repo = "https://github.com/christopherpow/nes-test-roms"
+license = "Public-Domain"
+license_url = "https://github.com/christopherpow/nes-test-roms/tree/95d8f621ae55cee0d09b91519a8989ae0e64753b/ppu_vbl_nmi"
+attribution = "Shay Green (blargg)"
+
+[[suites.assets]]
+id = "ppu-vbl-nmi-all"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/ppu_vbl_nmi/ppu_vbl_nmi.nes"
+dest = "nes/blargg-ppu/ppu_vbl_nmi/ppu_vbl_nmi.nes"
+sha256 = "8dbab1be785585c399cf055ef02147b788ab75fd80e81cf9568a2feafc03fb7d"
+
+[[suites.assets]]
+id = "ppu-vbl-01-basics"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/ppu_vbl_nmi/rom_singles/01-vbl_basics.nes"
+dest = "nes/blargg-ppu/ppu_vbl_nmi/01-vbl_basics.nes"
+sha256 = "06aea5af4edab4e3141c939cd5ac9936f8758203b25dcaf84ae1a09db49e024a"
+
+[[suites.assets]]
+id = "ppu-vbl-02-set-time"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/ppu_vbl_nmi/rom_singles/02-vbl_set_time.nes"
+dest = "nes/blargg-ppu/ppu_vbl_nmi/02-vbl_set_time.nes"
+sha256 = "dd98856130078844e3aa4bd95a9be8ab501ea84c089f1d8ad49a1b20af4b3a80"
+
+[[suites.assets]]
+id = "ppu-vbl-03-clear-time"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/ppu_vbl_nmi/rom_singles/03-vbl_clear_time.nes"
+dest = "nes/blargg-ppu/ppu_vbl_nmi/03-vbl_clear_time.nes"
+sha256 = "787fdaa4dd6c5b6df5f4308fb6d55b57e2c2f69bd5ecdf8ad5c69735db4fcc72"
+
+[[suites.assets]]
+id = "ppu-vbl-04-nmi-control"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/ppu_vbl_nmi/rom_singles/04-nmi_control.nes"
+dest = "nes/blargg-ppu/ppu_vbl_nmi/04-nmi_control.nes"
+sha256 = "84722c75b896c47c8642f83220230fe14f0a31e55e26ecb83c400e6a26d91b32"
+
+[[suites.assets]]
+id = "ppu-vbl-05-nmi-timing"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/ppu_vbl_nmi/rom_singles/05-nmi_timing.nes"
+dest = "nes/blargg-ppu/ppu_vbl_nmi/05-nmi_timing.nes"
+sha256 = "72e515d689d7404ae5779b8c9c4c7b3563a755a94bd44864516f1b03df044482"
+
+[[suites.assets]]
+id = "ppu-2005-palette-ram"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/blargg_ppu_tests_2005.09.15b/palette_ram.nes"
+dest = "nes/blargg-ppu/ppu_2005/palette_ram.nes"
+sha256 = "11c1de16c67795b247169819a34b9d4dd46165478d6de19d7cd6e7311e906a80"
+
+[[suites.assets]]
+id = "ppu-2005-sprite-ram"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/blargg_ppu_tests_2005.09.15b/sprite_ram.nes"
+dest = "nes/blargg-ppu/ppu_2005/sprite_ram.nes"
+sha256 = "81275795ea64dfe22f05e35ef3316e6cf84eba40fc9538fc637a08bf263a3110"
+
+[[suites.assets]]
+id = "ppu-2005-vbl-clear-time"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/blargg_ppu_tests_2005.09.15b/vbl_clear_time.nes"
+dest = "nes/blargg-ppu/ppu_2005/vbl_clear_time.nes"
+sha256 = "1a1d3ae8062ce0d4f1f3eafa35bf3c3e5df94fe198e7630a09678a60b03b73a0"
+
+[[suites.assets]]
+id = "ppu-2005-vram-access"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/blargg_ppu_tests_2005.09.15b/vram_access.nes"
+dest = "nes/blargg-ppu/ppu_2005/vram_access.nes"
+sha256 = "a0cde2a3c98d9f62afcba62d4e8f4f4228574ff96ce96fbfdc777e1393c16ee6"
+
+[[suites.assets]]
+id = "sprite-hit-01-basics"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/sprite_hit_tests_2005.10.05/01.basics.nes"
+dest = "nes/blargg-ppu/sprite_hit/01.basics.nes"
+sha256 = "51819e8e502bd88fe3b7244198a074dbeef2e848f66c587be04b04f1f0d4bb52"
+
+[[suites.assets]]
+id = "sprite-hit-02-alignment"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/sprite_hit_tests_2005.10.05/02.alignment.nes"
+dest = "nes/blargg-ppu/sprite_hit/02.alignment.nes"
+sha256 = "125bbb3ce1e67370f1f4559c2ad3221e52a3e98880b9789400292b5f3a8b39e6"
+
+[[suites.assets]]
+id = "sprite-hit-05-left-clip"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/sprite_hit_tests_2005.10.05/05.left_clip.nes"
+dest = "nes/blargg-ppu/sprite_hit/05.left_clip.nes"
+sha256 = "69b329658c17b953f149c2f0de77eb272089df22c815bd2fd3d6f43206791c13"
+
+[[suites.assets]]
+id = "sprite-hit-06-right-edge"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/sprite_hit_tests_2005.10.05/06.right_edge.nes"
+dest = "nes/blargg-ppu/sprite_hit/06.right_edge.nes"
+sha256 = "8e6653fcb869e06873e29e5e4423122ea72ba0bf38f3ba9e39f471420db759a4"
+
+[[suites.assets]]
+id = "sprite-hit-09-timing-basics"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/sprite_hit_tests_2005.10.05/09.timing_basics.nes"
+dest = "nes/blargg-ppu/sprite_hit/09.timing_basics.nes"
+sha256 = "311698c717e50150edd0b5fd0016c41de686463205c20efb5630d6adb90859fd"
+
+[[suites.assets]]
+id = "sprite-overflow-01-basics"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/sprite_overflow_tests/1.Basics.nes"
+dest = "nes/blargg-ppu/sprite_overflow/1.Basics.nes"
+sha256 = "1a6782f63ccb3a3dd1aa6a24272036c9c3aa232c2d1ff0b21e872741a3ee4fe2"
+
+[[suites]]
+id = "nes-blargg-apu"
+system = "nes"
+tier = 2
+description = "Blargg open-source NES APU length counter, frame IRQ, jitter, and DMC test ROMs"
+upstream_repo = "https://github.com/christopherpow/nes-test-roms"
+license = "Public-Domain"
+license_url = "https://github.com/christopherpow/nes-test-roms/tree/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test"
+attribution = "Shay Green (blargg)"
+
+[[suites.assets]]
+id = "apu-test-all"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test/apu_test.nes"
+dest = "nes/blargg-apu/apu_test/apu_test.nes"
+sha256 = "00d4722bae1c82a14528dd3220462d3fb9ce4b14b8cec996619dea23e07fef0a"
+
+[[suites.assets]]
+id = "apu-01-len-ctr"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test/rom_singles/1-len_ctr.nes"
+dest = "nes/blargg-apu/apu_test/1-len_ctr.nes"
+sha256 = "aacf86c1d773badd11392e54506a43a06a3dd0b67a4c255909d1daf770a4a1e2"
+
+[[suites.assets]]
+id = "apu-02-len-table"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test/rom_singles/2-len_table.nes"
+dest = "nes/blargg-apu/apu_test/2-len_table.nes"
+sha256 = "c002ff1483b4dfb36a6eb004d49739cd58a2dff16e0bac167d5a7c12235caeeb"
+
+[[suites.assets]]
+id = "apu-03-irq-flag"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test/rom_singles/3-irq_flag.nes"
+dest = "nes/blargg-apu/apu_test/3-irq_flag.nes"
+sha256 = "dd888551665937391a2d691b1f96d1858316dbfce4951306146e9e396367f079"
+
+[[suites.assets]]
+id = "apu-04-jitter"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test/rom_singles/4-jitter.nes"
+dest = "nes/blargg-apu/apu_test/4-jitter.nes"
+sha256 = "bff573d72d0f134fe307f0bb8b968b8d2ffdb85e8aadad9c152839068d6db32a"
+
+[[suites.assets]]
+id = "apu-05-len-timing"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test/rom_singles/5-len_timing.nes"
+dest = "nes/blargg-apu/apu_test/5-len_timing.nes"
+sha256 = "4d88f8cc0b21303dc151af4d0f4169d79284634a73082d7ea1ae5cfafedd1e46"
+
+[[suites.assets]]
+id = "apu-06-irq-flag-timing"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test/rom_singles/6-irq_flag_timing.nes"
+dest = "nes/blargg-apu/apu_test/6-irq_flag_timing.nes"
+sha256 = "fc1daff82dd1a49c7c1242392ffbf1c6f44fb70156868582117f2a844cc4dffd"
+
+[[suites.assets]]
+id = "apu-07-dmc-basics"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test/rom_singles/7-dmc_basics.nes"
+dest = "nes/blargg-apu/apu_test/7-dmc_basics.nes"
+sha256 = "547324867ee0ba2aa11401001d8d1288530aa4e0ecaaac1667ce79980a388ec1"
+
+[[suites.assets]]
+id = "apu-08-dmc-rates"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/apu_test/rom_singles/8-dmc_rates.nes"
+dest = "nes/blargg-apu/apu_test/8-dmc_rates.nes"
+sha256 = "5d9a79a505b37fa277cacc95a362f7e2a56e59ace7a698213d78432cc06a8867"
+
+[[suites]]
+id = "nes-blargg-mmc3"
+system = "nes"
+tier = 2
+description = "Blargg open-source NES MMC3 (Mapper 4) A12 clocking and scanline IRQ test ROMs"
+upstream_repo = "https://github.com/christopherpow/nes-test-roms"
+license = "Public-Domain"
+license_url = "https://github.com/christopherpow/nes-test-roms/tree/95d8f621ae55cee0d09b91519a8989ae0e64753b/mmc3_test_2"
+attribution = "Shay Green (blargg)"
+
+[[suites.assets]]
+id = "mmc3-1-clocking"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/mmc3_test_2/rom_singles/1-clocking.nes"
+dest = "nes/blargg-mmc3/1-clocking.nes"
+sha256 = "b06d8a97f0ca672be92c841d6af7d1e650696e86e9cc0cf6eeb90d67a6ab499b"
+
+[[suites.assets]]
+id = "mmc3-2-details"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/mmc3_test_2/rom_singles/2-details.nes"
+dest = "nes/blargg-mmc3/2-details.nes"
+sha256 = "e7af16c764b119e60effb7b1cfeec3dd8e2e657041283693cdbbeedb4081f1e3"
+
+[[suites.assets]]
+id = "mmc3-3-a12-clocking"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/mmc3_test_2/rom_singles/3-A12_clocking.nes"
+dest = "nes/blargg-mmc3/3-A12_clocking.nes"
+sha256 = "b375f15b9f9d372c8084b9c50928be9e41a3ac48be831ce82d203c18891433ad"
+
+[[suites.assets]]
+id = "mmc3-4-scanline-timing"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/mmc3_test_2/rom_singles/4-scanline_timing.nes"
+dest = "nes/blargg-mmc3/4-scanline_timing.nes"
+sha256 = "14a220b9d1272acc7a820ab38e9762a7cdf2d54c65e753be87f23dfcaf1bb845"
+
+[[suites.assets]]
+id = "mmc3-5-rev-b"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/mmc3_test_2/rom_singles/5-MMC3.nes"
+dest = "nes/blargg-mmc3/5-MMC3.nes"
+sha256 = "e0824123d60b83868dac1189b28250f8e10376a01be468a5a74aa59937cb32ca"
+
+[[suites.assets]]
+id = "mmc3-6-rev-a-alt"
+kind = "file"
+url = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/95d8f621ae55cee0d09b91519a8989ae0e64753b/mmc3_test_2/rom_singles/6-MMC3_alt.nes"
+dest = "nes/blargg-mmc3/6-MMC3_alt.nes"
+sha256 = "56698b6918453d161a8d4e51f66e363d6966b054939c8176c53c401a6b55269b"

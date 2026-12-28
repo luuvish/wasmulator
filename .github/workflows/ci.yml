@@ -1,0 +1,372 @@
+# SPDX-License-Identifier: MIT
+name: CI — Build, Test, WASM Budget & Performance Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  rust-check-and-test:
+    name: Rust fmt, Clippy, Headless Tests & Fetcher Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate test-asset manifest & run fetcher unit tests
+        run: |
+          python3 tools/test-fetch/fetch-suites.py --dry-run
+          python3 -m unittest discover -s tools/test-fetch -p "test_*.py" -v
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        if: hashFiles('Cargo.toml') != ''
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (headless workspace, zero warnings)
+        if: hashFiles('Cargo.toml') != ''
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run headless Rust workspace unit tests (tui-audio disabled)
+        if: hashFiles('Cargo.toml') != ''
+        run: |
+          # Verify default workspace build stays headless (no OS audio / cpal requirement).
+          cargo test --workspace
+
+      - name: Test standalone chip crates if not yet workspace members
+        run: |
+          for manifest in crates/chips/*/Cargo.toml; do
+            [ -f "$manifest" ] || continue
+            echo "Checking $manifest"
+            cargo fmt --manifest-path "$manifest" -- --check
+            cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
+            cargo test --manifest-path "$manifest"
+          done
+
+  wasm-simd128-build:
+    name: WASM simd128 Build & Gzipped Size Budget (NES <= 300 KiB)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32-unknown-unknown
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and WASM artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-simd128
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends binaryen
+          wasm-opt --version
+
+      - name: Check core & chip crates on wasm32-unknown-unknown (+simd128)
+        if: hashFiles('Cargo.toml') != ''
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          for manifest in \
+            crates/core-api/Cargo.toml \
+            crates/runtime-common/Cargo.toml \
+            crates/wasm-bridge/Cargo.toml \
+            crates/chips/*/Cargo.toml; do
+            [ -f "$manifest" ] || continue
+            echo "Checking WASM target for $manifest"
+            cargo check --manifest-path "$manifest" --target wasm32-unknown-unknown
+          done
+
+      - name: Build wasmulator-nes.wasm (+simd128), optimize & enforce <= 300 KiB gzipped budget
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+          NES_WASM_MAX_GZIP_BYTES: 307200
+        run: |
+          if [ ! -f crates/systems/sys-nes/Cargo.toml ]; then
+            echo "crates/systems/sys-nes/Cargo.toml not present yet; skipping NES .wasm budget gate."
+            exit 0
+          fi
+
+          PKG_NAME="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/systems/sys-nes/Cargo.toml").read_text())["package"]["name"])')"
+          LIB_STEM="${PKG_NAME//-/_}"
+
+          cargo build \
+            --manifest-path crates/systems/sys-nes/Cargo.toml \
+            --release \
+            --target wasm32-unknown-unknown
+
+          RAW_WASM="target/wasm32-unknown-unknown/release/${LIB_STEM}.wasm"
+          if [ ! -f "$RAW_WASM" ]; then
+            RAW_WASM="$(find target/wasm32-unknown-unknown/release -maxdepth 1 -name '*.wasm' | head -n 1)"
+          fi
+          test -f "$RAW_WASM"
+
+          mkdir -p dist/wasm
+          OPT_WASM="dist/wasm/wasmulator-nes.wasm"
+          wasm-opt -O3 --enable-simd --strip-debug "$RAW_WASM" -o "$OPT_WASM"
+
+          RAW_BYTES="$(wc -c < "$OPT_WASM" | tr -d '[:space:]')"
+          GZIP_BYTES="$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d '[:space:]')"
+          echo "NES WASM optimized size: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzipped (budget: ${NES_WASM_MAX_GZIP_BYTES} bytes)"
+
+          if [ "$GZIP_BYTES" -gt "$NES_WASM_MAX_GZIP_BYTES" ]; then
+            echo "::error::NES gzipped .wasm size (${GZIP_BYTES} bytes) exceeds 300 KiB budget (${NES_WASM_MAX_GZIP_BYTES} bytes)!"
+            exit 1
+          fi
+
+      - name: Upload optimized NES WASM artifact
+        if: hashFiles('dist/wasm/wasmulator-nes.wasm') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasmulator-nes-wasm
+          path: dist/wasm/wasmulator-nes.wasm
+
+  web-build-and-test:
+    name: Web TypeScript Typecheck, Unit Tests & Vite Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check apps/web presence
+        id: web_check
+        run: |
+          if [ -f apps/web/package.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js 22
+        if: steps.web_check.outputs.present == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install web dependencies
+        if: steps.web_check.outputs.present == 'true'
+        working-directory: apps/web
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: TypeScript typecheck
+        if: steps.web_check.outputs.present == 'true'
+        working-directory: apps/web
+        run: npx tsc --noEmit
+
+      - name: Run web unit tests
+        if: steps.web_check.outputs.present == 'true'
+        working-directory: apps/web
+        run: npm test --if-present
+
+      - name: Vite production build
+        if: steps.web_check.outputs.present == 'true'
+        working-directory: apps/web
+        run: npm run build
+
+  open-test-suites:
+    name: Cached Open Test Suites (SingleStepTests + Headless NES ROMs)
+    runs-on: ubuntu-latest
+    needs: [rust-check-and-test]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache git-ignored open test suites
+        uses: actions/cache@v4
+        with:
+          path: local/test-suites
+          key: open-test-suites-v1-${{ hashFiles('tests/fetch-suites.toml') }}
+
+      - name: Fetch and SHA-256 verify open NES test suites
+        run: |
+          python3 tools/test-fetch/fetch-suites.py --system nes
+          python3 tools/test-fetch/fetch-suites.py --system nes --verify-only
+
+      - name: Run Tier 1 6502 SingleStepTests
+        if: hashFiles('crates/chips/cpu-6502/Cargo.toml') != ''
+        env:
+          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
+          WASMULATOR_6502_TESTS_DIR: ${{ github.workspace }}/local/test-suites/single-step-65x02/nes6502/v1
+        run: |
+          cargo test --manifest-path crates/chips/cpu-6502/Cargo.toml --release
+
+      - name: Run Tier 2 headless NES ROM suite (wasmulator test-suite)
+        if: hashFiles('apps/cli/Cargo.toml') != ''
+        run: |
+          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
+            test-suite --manifest tests/suites/nes.toml
+
+  bench-regression-gate:
+    name: Performance Budget & >10% Regression Gate (NES CLI >= 20x)
+    runs-on: ubuntu-latest
+    needs: [open-test-suites]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check apps/cli presence
+        id: cli_check
+        run: |
+          if [ -f apps/cli/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.12
+        if: steps.cli_check.outputs.present == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        if: steps.cli_check.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        if: steps.cli_check.outputs.present == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore cached open test suites
+        if: steps.cli_check.outputs.present == 'true'
+        uses: actions/cache@v4
+        with:
+          path: local/test-suites
+          key: open-test-suites-v1-${{ hashFiles('tests/fetch-suites.toml') }}
+
+      - name: Verify nestest benchmark workload
+        if: steps.cli_check.outputs.present == 'true'
+        run: |
+          python3 tools/test-fetch/fetch-suites.py --suite nes-nestest
+          python3 tools/test-fetch/fetch-suites.py --suite nes-nestest --verify-only
+
+      - name: Restore main benchmark baseline (PR comparison)
+        if: steps.cli_check.outputs.present == 'true'
+        uses: actions/cache@v4
+        with:
+          path: bench-results/baseline
+          key: bench-baseline-nes-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            bench-baseline-nes-main-
+            bench-baseline-nes-
+
+      - name: Run headless NES benchmark and enforce budget + >10% regression gate
+        if: steps.cli_check.outputs.present == 'true'
+        run: |
+          mkdir -p bench-results/current bench-results/baseline
+          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
+            bench \
+            --system nes \
+            --media local/test-suites/nes/nestest/nestest.nes \
+            --frames 1200 \
+            --warmup 120 \
+            --json-out bench-results/current/nes.json
+
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          current_path = pathlib.Path("bench-results/current/nes.json")
+          baseline_path = pathlib.Path("bench-results/baseline/nes.json")
+          current = json.loads(current_path.read_text(encoding="utf-8"))
+
+          def extract_ms_and_fps(doc: dict) -> tuple[float, float]:
+              # Accept either avg_frame_ms / frame_time_ms / ms_per_frame and fps / realtime_multiplier.
+              ms = doc.get("avg_frame_ms") or doc.get("frame_time_ms") or doc.get("ms_per_frame")
+              fps = doc.get("fps")
+              if ms is None and fps:
+                  ms = 1000.0 / float(fps)
+              if fps is None and ms:
+                  fps = 1000.0 / float(ms)
+              if ms is None or fps is None:
+                  raise ValueError(f"Unrecognized benchmark JSON schema: {sorted(doc.keys())}")
+              return float(ms), float(fps)
+
+          cur_ms, cur_fps = extract_ms_and_fps(current)
+          min_cli_fps = 1200.0  # NES CLI native budget: >= 20x realtime (60 Hz * 20)
+          print(f"NES CLI benchmark: {cur_ms:.4f} ms/frame ({cur_fps:.1f} FPS, {cur_fps / 60.0988:.1f}x realtime)")
+
+          if cur_fps < min_cli_fps:
+              print(f"::error::NES CLI throughput ({cur_fps:.1f} FPS) fell below 20x realtime budget ({min_cli_fps:.0f} FPS)!")
+              sys.exit(1)
+
+          if baseline_path.is_file():
+              baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+              base_ms, base_fps = extract_ms_and_fps(baseline)
+              regression_pct = ((cur_ms - base_ms) / base_ms) * 100.0
+              print(
+                  f"Baseline comparison: current={cur_ms:.4f} ms ({cur_fps:.1f} FPS) vs "
+                  f"baseline={base_ms:.4f} ms ({base_fps:.1f} FPS) -> delta={regression_pct:+.2f}%"
+              )
+              if regression_pct > 10.0:
+                  print(
+                      f"::error::Performance regression {regression_pct:+.2f}% exceeds hard 10% CI failure gate!"
+                  )
+                  sys.exit(1)
+              elif regression_pct > 5.0:
+                  print(
+                      f"::warning::Performance regression {regression_pct:+.2f}% exceeds 5% warning threshold."
+                  )
+          else:
+              print("No prior main baseline cached yet; skipping relative regression diff.")
+
+          if os.environ.get("GITHUB_REF_NAME") == "main":
+              baseline_path.write_text(current_path.read_text(encoding="utf-8"), encoding="utf-8")
+          PY
+
+      - name: Upload NES benchmark JSON artifact
+        if: steps.cli_check.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nes-bench-results
+          path: bench-results/current/nes.json

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-wasm-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Hybrid WASM<->JS ABI bridge (wasm-bindgen control plane + raw linear-memory hot views) for wasmulator system cores."
+
+[features]
+default = []
+# Enable raw extern "C" host_block_read / host_block_write imports for >64 MiB streaming cores (NDS/PSP).
+host-block-imports = []
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime-common = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }

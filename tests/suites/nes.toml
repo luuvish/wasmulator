@@ -1,0 +1,842 @@
+# SPDX-License-Identifier: MIT
+# Declarative open-source NES verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/nes.toml [--filter <name>]
+#
+# All test ROMs and golden logs are procured on demand into git-ignored
+# `local/test-suites/` via `python3 tools/test-fetch/fetch-suites.py --system nes`.
+# Zero ROM binaries are committed to Git.
+
+schema_version = 1
+system = "nes"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated determinism invariants (docs/architecture/04-verification-and-oracle.md Section 5):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism: run(N), rewind(K), replay(K) == identical state/frame/audio
+[determinism]
+smoke_rom = "nes/nestest/nestest.nes"
+smoke_movie = "tests/movies/nes-smoke.wmov.jsonl"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. CPU Golden Trace (nestest automation mode at PC = $C000)
+# =============================================================================
+
+[[cases]]
+name = "nestest-cpu-trace"
+suite = "nes-nestest"
+category = "cpu"
+rom = "nes/nestest/nestest.nes"
+region = "ntsc"
+frames = 1
+required = true
+description = "Kevtris nestest automated CPU trace match against canonical nestest.log (official + stable illegal opcodes)"
+
+[cases.pass]
+kind = "nestest_log"
+entry_pc = 0xC000
+golden_log = "nes/nestest/nestest.log"
+max_instructions = 8991
+official_only_instructions = 5003
+verify_cycles = true
+result_addrs = [0x0002, 0x0003]
+expected_result_bytes = [0x00, 0x00]
+
+# =============================================================================
+# 2. Blargg CPU Instruction, Timing & Interrupt Suites ($6000 protocol)
+# =============================================================================
+
+[[cases]]
+name = "blargg-instr-v5-official"
+suite = "nes-blargg-cpu"
+category = "cpu"
+rom = "nes/blargg-cpu/instr_test-v5/official_only.nes"
+region = "ntsc"
+frames = 2400
+required = true
+description = "Blargg instr_test-v5 official 6502/2A03 instructions"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "passed"
+
+[[cases]]
+name = "blargg-instr-v5-all"
+suite = "nes-blargg-cpu"
+category = "cpu"
+rom = "nes/blargg-cpu/instr_test-v5/all_instrs.nes"
+region = "ntsc"
+frames = 3000
+required = true
+description = "Blargg instr_test-v5 official + stable undocumented/illegal instructions"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "passed"
+
+[[cases]]
+name = "blargg-instr-timing"
+suite = "nes-blargg-cpu"
+category = "cpu"
+rom = "nes/blargg-cpu/instr_timing/instr_timing.nes"
+region = "ntsc"
+frames = 1800
+required = true
+description = "Blargg exact instruction cycle count and branch timing suite"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "passed"
+
+[[cases]]
+name = "blargg-cpu-dummy-reads"
+suite = "nes-blargg-cpu"
+category = "cpu"
+rom = "nes/blargg-cpu/cpu_dummy_reads/cpu_dummy_reads.nes"
+region = "ntsc"
+frames = 300
+required = true
+description = "Blargg CPU dummy-read bus side-effect verification (CNROM nametable output)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "Passed"
+
+[[cases]]
+name = "blargg-cpu-interrupts"
+suite = "nes-blargg-cpu"
+category = "cpu"
+rom = "nes/blargg-cpu/cpu_interrupts_v2/cpu_interrupts.nes"
+region = "ntsc"
+frames = 1200
+required = true
+description = "Blargg CPU IRQ/NMI/CLI latency and interrupt polling tests"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "passed"
+
+# =============================================================================
+# 3. Blargg PPU VBL / NMI Suites ($6000 protocol)
+# =============================================================================
+
+[[cases]]
+name = "blargg-ppu-vbl-01-basics"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_vbl_nmi/01-vbl_basics.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg PPU VBL flag basics and $2002 mirroring"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-ppu-vbl-02-set-time"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_vbl_nmi/02-vbl_set_time.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg PPU VBL set timing and $2002 race suppression"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-ppu-vbl-03-clear-time"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_vbl_nmi/03-vbl_clear_time.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg PPU VBL pre-render clear timing"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-ppu-vbl-04-nmi-control"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_vbl_nmi/04-nmi_control.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg PPU $2000 NMI enable/disable edge behavior"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-ppu-vbl-05-nmi-timing"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_vbl_nmi/05-nmi_timing.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg PPU NMI trigger cycle timing"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-ppu-vbl-nmi-all"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_vbl_nmi/ppu_vbl_nmi.nes"
+region = "ntsc"
+frames = 1800
+required = true
+description = "Blargg combined PPU VBL/NMI timing suite"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "passed"
+
+# =============================================================================
+# 4. Blargg APU Suites ($6000 protocol)
+# =============================================================================
+
+[[cases]]
+name = "blargg-apu-01-len-ctr"
+suite = "nes-blargg-apu"
+category = "apu"
+rom = "nes/blargg-apu/apu_test/1-len_ctr.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg APU length counter basics"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-apu-02-len-table"
+suite = "nes-blargg-apu"
+category = "apu"
+rom = "nes/blargg-apu/apu_test/2-len_table.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg APU length counter lookup table"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-apu-03-irq-flag"
+suite = "nes-blargg-apu"
+category = "apu"
+rom = "nes/blargg-apu/apu_test/3-irq_flag.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg APU frame counter IRQ flag"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-apu-04-jitter"
+suite = "nes-blargg-apu"
+category = "apu"
+rom = "nes/blargg-apu/apu_test/4-jitter.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg APU frame counter reset cycle jitter"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-apu-05-len-timing"
+suite = "nes-blargg-apu"
+category = "apu"
+rom = "nes/blargg-apu/apu_test/5-len_timing.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg APU length counter clock timing"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-apu-06-irq-flag-timing"
+suite = "nes-blargg-apu"
+category = "apu"
+rom = "nes/blargg-apu/apu_test/6-irq_flag_timing.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg APU frame IRQ assertion/clear timing"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-apu-07-dmc-basics"
+suite = "nes-blargg-apu"
+category = "apu"
+rom = "nes/blargg-apu/apu_test/7-dmc_basics.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg APU DMC channel playback and IRQ basics"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-apu-08-dmc-rates"
+suite = "nes-blargg-apu"
+category = "apu"
+rom = "nes/blargg-apu/apu_test/8-dmc_rates.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg APU DMC period rate table verification"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-apu-all"
+suite = "nes-blargg-apu"
+category = "apu"
+rom = "nes/blargg-apu/apu_test/apu_test.nes"
+region = "ntsc"
+frames = 1800
+required = true
+description = "Blargg combined APU test suite"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "passed"
+
+# =============================================================================
+# 5. Blargg MMC3 (Mapper 4) IRQ & Clocking Suites ($6000 protocol)
+# =============================================================================
+
+[[cases]]
+name = "blargg-mmc3-1-clocking"
+suite = "nes-blargg-mmc3"
+category = "mapper"
+rom = "nes/blargg-mmc3/1-clocking.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg MMC3 IRQ counter basic clocking"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-mmc3-2-details"
+suite = "nes-blargg-mmc3"
+category = "mapper"
+rom = "nes/blargg-mmc3/2-details.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg MMC3 IRQ reload and register edge cases"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-mmc3-3-a12-clocking"
+suite = "nes-blargg-mmc3"
+category = "mapper"
+rom = "nes/blargg-mmc3/3-A12_clocking.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg MMC3 PPU A12 rising-edge filter clocking"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-mmc3-4-scanline-timing"
+suite = "nes-blargg-mmc3"
+category = "mapper"
+rom = "nes/blargg-mmc3/4-scanline_timing.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg MMC3 scanline IRQ firing timing"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-mmc3-5-rev-b"
+suite = "nes-blargg-mmc3"
+category = "mapper"
+rom = "nes/blargg-mmc3/5-MMC3.nes"
+region = "ntsc"
+frames = 600
+required = true
+description = "Blargg standard Sharp MMC3B/C IRQ behavior"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+[[cases]]
+name = "blargg-mmc3-6-rev-a-alt"
+suite = "nes-blargg-mmc3"
+category = "mapper"
+rom = "nes/blargg-mmc3/6-MMC3_alt.nes"
+region = "ntsc"
+frames = 600
+required = false
+description = "Blargg alternate Sharp MMC3A / MMC6 IRQ behavior (mutually exclusive with Rev B default)"
+
+[cases.pass]
+kind = "blargg_6000"
+status_addr = 0x6000
+signature_addr = 0x6001
+signature = [0xDE, 0xB0, 0x61]
+running_status = 0x80
+reset_request_status = 0x81
+reset_delay_frames = 6
+expected_status = 0x00
+text_addr = 0x6004
+expected_text_contains = "Passed"
+
+# =============================================================================
+# 6. Legacy 2005 Blargg Screen-Rendered Suites (Branch / PPU / Sprite-0 / Overflow)
+#    Evaluated via framebuffer xxHash64 once golden NTSC YIQ hashes are recorded,
+#    with nametable text / determinism fallback before golden hashes are frozen.
+# =============================================================================
+
+[[cases]]
+name = "blargg-branch-1-basics"
+suite = "nes-blargg-cpu"
+category = "cpu"
+rom = "nes/blargg-cpu/branch_timing_tests/1.Branch_Basics.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg conditional branch cycle basics"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "PASSED"
+
+[[cases]]
+name = "blargg-branch-2-backward"
+suite = "nes-blargg-cpu"
+category = "cpu"
+rom = "nes/blargg-cpu/branch_timing_tests/2.Backward_Branch.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg backward branch page-crossing timing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "PASSED"
+
+[[cases]]
+name = "blargg-branch-3-forward"
+suite = "nes-blargg-cpu"
+category = "cpu"
+rom = "nes/blargg-cpu/branch_timing_tests/3.Forward_Branch.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg forward branch page-crossing timing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "PASSED"
+
+[[cases]]
+name = "blargg-ppu2005-palette-ram"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_2005/palette_ram.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg 2005 PPU palette RAM mirroring and access"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "$01"
+
+[[cases]]
+name = "blargg-ppu2005-sprite-ram"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_2005/sprite_ram.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg 2005 PPU OAM read/write and $4014 DMA"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "$01"
+
+[[cases]]
+name = "blargg-ppu2005-vbl-clear-time"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_2005/vbl_clear_time.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg 2005 PPU VBL clear timing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "$01"
+
+[[cases]]
+name = "blargg-ppu2005-vram-access"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/ppu_2005/vram_access.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg 2005 PPU VRAM read buffer and palette read latch"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "$01"
+
+[[cases]]
+name = "blargg-sprite-hit-01-basics"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/sprite_hit/01.basics.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg PPU sprite-0 hit basic detection"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "PASSED"
+
+[[cases]]
+name = "blargg-sprite-hit-02-alignment"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/sprite_hit/02.alignment.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg PPU sprite-0 hit pixel alignment"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "PASSED"
+
+[[cases]]
+name = "blargg-sprite-hit-05-left-clip"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/sprite_hit/05.left_clip.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg PPU sprite-0 hit left 8px clipping"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "PASSED"
+
+[[cases]]
+name = "blargg-sprite-hit-06-right-edge"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/sprite_hit/06.right_edge.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg PPU sprite-0 hit x=255 right-edge exclusion"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "PASSED"
+
+[[cases]]
+name = "blargg-sprite-hit-09-timing-basics"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/sprite_hit/09.timing_basics.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg PPU sprite-0 hit scanline timing basics"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "PASSED"
+
+[[cases]]
+name = "blargg-sprite-overflow-01-basics"
+suite = "nes-blargg-ppu"
+category = "ppu"
+rom = "nes/blargg-ppu/sprite_overflow/1.Basics.nes"
+region = "ntsc"
+frames = 180
+required = true
+description = "Blargg PPU sprite overflow flag basics"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+nametable_contains = "PASSED"

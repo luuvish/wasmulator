@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: MIT
+//! Headless `wasmulator run` execution engine with movie, PNG/WAV, trace JSONL, and cheat support.
+
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use wasmulator_core_api::{
+    CpuTraceRecord, DebugProbe, FrameContext, InputFrame, Machine, NullAudioSink, OwnedFramebuffer,
+    SystemDescriptor, SystemId, VecAudioSink, CANONICAL_SAMPLE_RATE_HZ,
+};
+use wasmulator_runtime_common::{
+    decode_wmlt, export_jsonl, import_jsonl, xxhash64, CheatEngine, WmovMovie, WmovPlayer,
+    WMOV_MAGIC,
+};
+
+use crate::cli::{parse_bios_specs, parse_system_id, RunArgs};
+use crate::error::CliError;
+use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
+use crate::media_io::{surface_to_rgba, write_rgba_png, write_wav_stereo_pcm16};
+
+/// Summary metrics returned by [`run_machine`].
+#[derive(Clone, Debug)]
+pub struct RunReport {
+    pub system: SystemId,
+    pub frames_executed: u64,
+    pub total_cycles: u64,
+    pub total_instructions: u64,
+    pub final_frame_hash: Option<u64>,
+    pub audio_frames_captured: usize,
+    pub trace_records_written: u64,
+}
+
+/// Allocates a single- or dual-screen [`OwnedFramebuffer`] matching `desc.displays`.
+pub fn allocate_framebuffer(desc: &SystemDescriptor) -> OwnedFramebuffer {
+    match desc.displays {
+        [] => OwnedFramebuffer::new_single(256, 240),
+        [d0] => OwnedFramebuffer::new_single(d0.max_width.max(1), d0.max_height.max(1)),
+        [d0, d1, ..] => OwnedFramebuffer::new_dual(
+            (d0.max_width.max(1), d0.max_height.max(1)),
+            (d1.max_width.max(1), d1.max_height.max(1)),
+        ),
+    }
+}
+
+/// Loads either a binary `.wmov` container or human-editable `.wmov.jsonl` file.
+pub fn load_movie_file(path: &Path) -> Result<WmovMovie, CliError> {
+    let bytes = fs::read(path)?;
+    if bytes.len() >= 4 && bytes[0..4] == WMOV_MAGIC {
+        Ok(WmovMovie::decode(&bytes)?)
+    } else {
+        let text = String::from_utf8(bytes).map_err(|e| {
+            CliError::InvalidArgument(format!("movie file is not WMOV or UTF-8: {e}"))
+        })?;
+        Ok(import_jsonl(&text)?)
+    }
+}
+
+/// Saves a [`WmovMovie`] as `.wmov.jsonl` if `path` ends with `.jsonl`, else binary `.wmov`.
+pub fn save_movie_file(path: &Path, movie: &WmovMovie) -> Result<(), CliError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let is_jsonl = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.ends_with(".jsonl"))
+        .unwrap_or(false);
+    if is_jsonl {
+        let text = export_jsonl(movie)?;
+        fs::write(path, text)?;
+    } else {
+        let bin = movie.encode()?;
+        fs::write(path, bin)?;
+    }
+    Ok(())
+}
+
+/// Formats a [`CpuTraceRecord`] into the canonical JSONL trace format specified in
+/// `docs/architecture/04-verification-and-oracle.md` Section 4.
+pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String {
+    match system {
+        SystemId::Nes => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"a\":\"0x{:02X}\",\"x\":\"0x{:02X}\",\"y\":\"0x{:02X}\",\"sp\":\"0x{:02X}\"}},\"flags\":\"0x{:02X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0xFFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFF,
+            rec.regs[1] & 0xFF,
+            rec.regs[2] & 0xFF,
+            rec.regs[3] & 0xFF,
+            rec.flags & 0xFF,
+        ),
+        _ => {
+            let mut regs_json = String::from("{");
+            for (i, &v) in rec.regs.iter().enumerate() {
+                if i > 0 {
+                    regs_json.push(',');
+                }
+                regs_json.push_str(&format!("\"r{i}\":\"0x{v:08X}\""));
+            }
+            regs_json.push('}');
+            format!(
+                "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:08X}\",\"op\":\"0x{:08X}\",\"regs\":{},\"flags\":\"0x{:08X}\"}}",
+                rec.cpu_id, rec.cycle, rec.pc, rec.opcode, regs_json, rec.flags
+            )
+        }
+    }
+}
+
+struct JsonlTraceProbe<W: Write> {
+    system: SystemId,
+    writer: W,
+    count: u64,
+    io_err: Option<std::io::Error>,
+}
+
+impl<W: Write> JsonlTraceProbe<W> {
+    fn new(system: SystemId, writer: W) -> Self {
+        Self {
+            system,
+            writer,
+            count: 0,
+            io_err: None,
+        }
+    }
+}
+
+impl<W: Write> DebugProbe for JsonlTraceProbe<W> {
+    fn on_cpu_trace(&mut self, record: &CpuTraceRecord) {
+        if self.io_err.is_some() {
+            return;
+        }
+        let line = format_trace_jsonl_line(self.system, record);
+        if let Err(err) = writeln!(self.writer, "{line}") {
+            self.io_err = Some(err);
+        } else {
+            self.count += 1;
+        }
+    }
+}
+
+/// Executes `wasmulator run` using the given [`MachineFactory`].
+pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunReport, CliError> {
+    let system = parse_system_id(&args.system)?;
+    let config = MachineLaunchConfig {
+        system,
+        media_path: args.media.clone(),
+        bios_slots: parse_bios_specs(&args.bios),
+        region: args.region.clone(),
+    };
+    let mut machine = factory.create(&config)?;
+    mount_launch_assets(&mut *machine, &config)?;
+    let cheats = parse_cheat_specs(system, &args.cheats)?;
+    run_machine(&mut *machine, args, &cheats)
+}
+
+/// Runs an already-initialized [`Machine`] according to [`RunArgs`] and [`CheatEngine`].
+pub fn run_machine(
+    machine: &mut dyn Machine,
+    args: &RunArgs,
+    cheats: &CheatEngine,
+) -> Result<RunReport, CliError> {
+    let desc = machine.descriptor();
+    let system = desc.id;
+    let mut fb = allocate_framebuffer(desc);
+
+    let mut player = if let Some(movie_path) = &args.movie {
+        let movie = load_movie_file(movie_path)?;
+        if let Some(init_bytes) = movie.initial_state.as_deref() {
+            let (_hdr, mut reader) = decode_wmlt(init_bytes, Some(system), None, None)?;
+            machine.load_state(&mut reader)?;
+        }
+        Some(WmovPlayer::new(movie))
+    } else {
+        None
+    };
+
+    let target_frames = args
+        .frames
+        .or_else(|| player.as_ref().map(|p| p.total_frames()))
+        .unwrap_or(60);
+
+    let mut recorder = if args.record_movie.is_some() {
+        let mut mov = WmovMovie::new(system, machine.media_fingerprint());
+        mov.set_cheat_hash(cheats.active_table_hash());
+        Some(mov)
+    } else {
+        None
+    };
+
+    if cheats.table().has_active_cheats() {
+        machine.sync_cheats(cheats.table());
+    }
+
+    let capture_audio = args.dump_audio.is_some();
+    let mut vec_audio = if capture_audio {
+        VecAudioSink::with_capacity_frames((target_frames as usize).saturating_mul(850).max(2048))
+    } else {
+        VecAudioSink::with_capacity_frames(0)
+    };
+    let mut null_audio = NullAudioSink::new();
+
+    let mut trace_probe = if let Some(trace_path) = &args.dump_trace {
+        if let Some(parent) = trace_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = File::create(trace_path)?;
+        Some(JsonlTraceProbe::new(system, BufWriter::new(file)))
+    } else {
+        None
+    };
+
+    let mut total_cycles = 0u64;
+    let mut total_instructions = 0u64;
+    let mut frames_executed = 0u64;
+
+    for frame_idx in 0..target_frames {
+        let input = player
+            .as_mut()
+            .and_then(|p| p.next_frame())
+            .unwrap_or_else(InputFrame::neutral);
+
+        if let Some(rec) = recorder.as_mut() {
+            rec.push_frame(input);
+        }
+
+        if cheats.table().has_active_cheats() {
+            if let Some(insp) = machine.inspector() {
+                cheats.apply_frame_to_inspector(insp);
+            }
+        }
+
+        let is_last_frame = frame_idx + 1 == target_frames;
+        let present_video = args.dump_frame.is_some() || is_last_frame;
+        fb.begin_frame();
+
+        if let Some(probe) = trace_probe.as_mut() {
+            // Instruction-level stepping until one video frame completes.
+            const MAX_INSTR_PER_FRAME: u32 = 2_000_000;
+            let mut steps = 0u32;
+            loop {
+                let st = if capture_audio {
+                    let mut ctx = FrameContext::new(&input, &mut fb, &mut vec_audio)
+                        .with_present_video(present_video);
+                    machine.step_instruction(&mut ctx, Some(probe))?
+                } else {
+                    let mut ctx = FrameContext::new(&input, &mut fb, &mut null_audio)
+                        .with_present_video(present_video);
+                    machine.step_instruction(&mut ctx, Some(probe))?
+                };
+                total_cycles = total_cycles.saturating_add(st.cycles_executed as u64);
+                total_instructions =
+                    total_instructions.saturating_add(st.instructions_executed as u64);
+                steps += 1;
+                if st.frame_completed || steps >= MAX_INSTR_PER_FRAME {
+                    break;
+                }
+            }
+            if let Some(err) = probe.io_err.take() {
+                return Err(CliError::Io(err));
+            }
+        } else {
+            let stats = if capture_audio {
+                let mut ctx = FrameContext::new(&input, &mut fb, &mut vec_audio)
+                    .with_present_video(present_video);
+                machine.run_frame(&mut ctx)?
+            } else {
+                let mut ctx = FrameContext::new(&input, &mut fb, &mut null_audio)
+                    .with_present_video(present_video);
+                machine.run_frame(&mut ctx)?
+            };
+            total_cycles = total_cycles.saturating_add(stats.cycles_executed);
+            total_instructions = total_instructions.saturating_add(stats.instructions_executed);
+        }
+
+        frames_executed += 1;
+    }
+
+    let trace_records_written = if let Some(mut probe) = trace_probe {
+        probe.writer.flush()?;
+        probe.count
+    } else {
+        0
+    };
+
+    let final_frame_hash = fb.presented_pixels(0).map(|px| xxhash64(px, 0));
+
+    if let Some(png_path) = &args.dump_frame {
+        let meta = fb.meta(0).ok_or_else(|| {
+            CliError::MediaCodec(String::from("no primary display metadata available"))
+        })?;
+        let raw = fb.presented_pixels(0).ok_or_else(|| {
+            CliError::MediaCodec(String::from(
+                "machine did not present a video frame to dump",
+            ))
+        })?;
+        let img = surface_to_rgba(raw, meta.width, meta.height, meta.stride_bytes, meta.format)?;
+        write_rgba_png(png_path, img.width, img.height, &img.pixels)?;
+    }
+
+    if let Some(wav_path) = &args.dump_audio {
+        write_wav_stereo_pcm16(wav_path, CANONICAL_SAMPLE_RATE_HZ, vec_audio.samples())?;
+    }
+
+    if let (Some(out_path), Some(mov)) = (&args.record_movie, &recorder) {
+        save_movie_file(out_path, mov)?;
+    }
+
+    machine.flush_persistent_storage()?;
+
+    Ok(RunReport {
+        system,
+        frames_executed,
+        total_cycles,
+        total_instructions,
+        final_frame_hash,
+        audio_frames_captured: vec_audio.frames(),
+        trace_records_written,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_io::{read_rgba_png, read_wav};
+    use crate::mock::MockMachine;
+
+    #[test]
+    fn run_machine_dumps_png_wav_trace_and_movie() {
+        let tmp = std::env::temp_dir().join(format!("wasmulator-run-test-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let png_path = tmp.join("frame.png");
+        let wav_path = tmp.join("audio.wav");
+        let trace_path = tmp.join("trace.jsonl");
+        let movie_path = tmp.join("rec.wmov");
+
+        let mut machine = MockMachine::new();
+        let args = RunArgs {
+            system: String::from("nes"),
+            media: tmp.join("dummy.nes"),
+            bios: vec![],
+            frames: Some(5),
+            movie: None,
+            record_movie: Some(movie_path.clone()),
+            dump_frame: Some(png_path.clone()),
+            dump_audio: Some(wav_path.clone()),
+            dump_trace: None,
+            cheats: vec![String::from("0010:8:AB")],
+            region: None,
+        };
+        let cheats = parse_cheat_specs(SystemId::Nes, &args.cheats).unwrap();
+        let report = run_machine(&mut machine, &args, &cheats).unwrap();
+        assert_eq!(report.frames_executed, 5);
+        assert!(report.final_frame_hash.is_some());
+        assert!(report.audio_frames_captured >= 5 * 790);
+        assert_eq!(machine.mem[0x0010], 0xAB);
+
+        let img = read_rgba_png(&png_path).unwrap();
+        assert_eq!((img.width, img.height), (256, 240));
+
+        let wav = read_wav(&wav_path).unwrap();
+        assert_eq!(wav.sample_rate_hz, 48_000);
+        assert_eq!(wav.channels, 2);
+        assert!(wav.frame_count() >= 5 * 790);
+
+        let mov = load_movie_file(&movie_path).unwrap();
+        assert_eq!(mov.total_frames(), 5);
+
+        // Now test trace dumping mode.
+        let mut trace_machine = MockMachine::new();
+        let trace_args = RunArgs {
+            frames: Some(2),
+            dump_frame: None,
+            dump_audio: None,
+            record_movie: None,
+            dump_trace: Some(trace_path.clone()),
+            cheats: vec![],
+            ..args
+        };
+        let trace_report =
+            run_machine(&mut trace_machine, &trace_args, &CheatEngine::new()).unwrap();
+        assert!(trace_report.trace_records_written > 0);
+        let trace_text = fs::read_to_string(&trace_path).unwrap();
+        assert!(trace_text
+            .lines()
+            .next()
+            .unwrap()
+            .contains("\"pc\":\"0xC000\""));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-runtime-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared runtime building blocks for wasmulator: EventScheduler, Fastmem, 16-tap SIMD Sinc DRC audio resampler, LRU/CSO BlockStorage, WMLT SaveState, Dirty-Page Rewind, WMOV movie, and CheatEngine."
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+lz4_flex = { workspace = true }
+miniz_oxide = { workspace = true }

@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT
+// <wmul-display-panel> Web Component: 4 built-in MIT shaders, custom .wshader.json upload,
+// PAR (8:7 / 1:1 / 4:3), NES overscan crop, user .pal upload, and Auto-Frameskip controls.
+
+import type { CalibrationConfig, ParMode } from "../../renderer/calibration.js";
+import { BUILT_IN_SHADERS, getBuiltInShaderMeta } from "../../renderer/post-shaders.js";
+import type { BuiltInShaderId } from "../../renderer/types.js";
+
+export interface DisplayPanelState {
+  shaderId: BuiltInShaderId;
+  activeShaderName: string;
+  params: [number, number, number, number];
+  calibration: CalibrationConfig;
+  autoFrameskip: boolean;
+  paletteName: string;
+}
+
+export class WmulDisplayPanelElement extends HTMLElement {
+  private state: DisplayPanelState = {
+    shaderId: "nearest-integer",
+    activeShaderName: "Nearest Integer",
+    params: [0, 0, 0, 0],
+    calibration: {
+      parMode: "8:7",
+      overscanCrop: true,
+      integerScale: false,
+      lcdColorCorrection: false,
+      dualScreenLayout: "stacked",
+      hingeGapPx: 0,
+      scale3d: 1,
+    },
+    autoFrameskip: false,
+    paletteName: "Built-in NTSC YIQ",
+  };
+
+  private rendered = false;
+
+  connectedCallback(): void {
+    if (!this.rendered) {
+      this.render();
+      this.rendered = true;
+    }
+  }
+
+  update(patch: Partial<DisplayPanelState>): void {
+    this.state = {
+      ...this.state,
+      ...patch,
+      calibration: patch.calibration ? { ...patch.calibration } : this.state.calibration,
+      params: patch.params ? [...patch.params] : this.state.params,
+    };
+    if (this.rendered) {
+      this.sync();
+    }
+  }
+
+  private emit<T>(name: string, detail?: T): void {
+    this.dispatchEvent(new CustomEvent(name, { detail, bubbles: true }));
+  }
+
+  private render(): void {
+    const shaderOptions = BUILT_IN_SHADERS.map(
+      (s) => `<option value="${s.id}">${s.name}</option>`,
+    ).join("");
+
+    this.innerHTML = `
+      <section class="wmul-panel">
+        <h3 class="wmul-panel-title">Display &amp; Post Shaders</h3>
+
+        <div class="wmul-field">
+          <label for="wmul-shader-select">Built-in MIT Shader</label>
+          <select id="wmul-shader-select" class="wmul-select" data-el="shader-select">${shaderOptions}</select>
+          <p class="wmul-hint" data-el="shader-desc"></p>
+        </div>
+
+        <div class="wmul-field" data-el="params-wrap">
+          <label>Shader Parameters</label>
+          <div class="wmul-param-grid" data-el="param-grid"></div>
+        </div>
+
+        <div class="wmul-field">
+          <label>Custom Single-Pass Shader (<code>.wshader.json</code>)</label>
+          <div class="wmul-row">
+            <input type="file" accept=".json,.wshader.json" data-el="custom-shader-file" class="wmul-file-input" />
+          </div>
+          <p class="wmul-hint">Active: <strong data-el="active-shader">Nearest Integer</strong> (auto-falls back to Nearest Integer on compile error)</p>
+        </div>
+
+        <hr class="wmul-sep" />
+
+        <div class="wmul-field">
+          <label for="wmul-par-select">Pixel Aspect Ratio (PAR)</label>
+          <select id="wmul-par-select" class="wmul-select" data-el="par">
+            <option value="8:7">8:7 (NTSC NES / SNES)</option>
+            <option value="1:1">1:1 (Square Pixels)</option>
+            <option value="4:3">4:3 (Classic CRT)</option>
+          </select>
+        </div>
+
+        <label class="wmul-check">
+          <input type="checkbox" data-el="overscan" />
+          <span>NES Overscan Crop (8px top &amp; bottom)</span>
+        </label>
+
+        <label class="wmul-check">
+          <input type="checkbox" data-el="integer-scale" />
+          <span>Integer Scaling Lock</span>
+        </label>
+
+        <label class="wmul-check">
+          <input type="checkbox" data-el="lcd-gamma" />
+          <span>LCD Color / Gamma Correction</span>
+        </label>
+
+        <label class="wmul-check">
+          <input type="checkbox" data-el="auto-frameskip" />
+          <span>Auto-Frameskip (optional catch-up skip)</span>
+        </label>
+
+        <hr class="wmul-sep" />
+
+        <div class="wmul-field">
+          <label>NES Palette (<code>.pal</code> 192B / 1536B)</label>
+          <div class="wmul-row">
+            <input type="file" accept=".pal" data-el="pal-file" class="wmul-file-input" />
+            <button type="button" class="wmul-btn" data-el="pal-reset">Reset YIQ</button>
+          </div>
+          <p class="wmul-hint">Current: <strong data-el="pal-name">Built-in NTSC YIQ</strong></p>
+        </div>
+      </section>
+    `;
+
+    this.querySelector<HTMLSelectElement>('[data-el="shader-select"]')?.addEventListener("change", (ev) => {
+      const id = (ev.target as HTMLSelectElement).value as BuiltInShaderId;
+      const meta = getBuiltInShaderMeta(id);
+      this.state.shaderId = id;
+      this.state.params = [...meta.defaultParams];
+      this.emit("wmul:shader-select", { shaderId: id, params: [...this.state.params] });
+      this.sync();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="custom-shader-file"]')?.addEventListener("change", async (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const file = input.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      this.emit("wmul:custom-shader-upload", { filename: file.name, jsonText: text });
+      input.value = "";
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="par"]')?.addEventListener("change", (ev) => {
+      this.state.calibration.parMode = (ev.target as HTMLSelectElement).value as ParMode;
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
+      this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="integer-scale"]')?.addEventListener("change", (ev) => {
+      this.state.calibration.integerScale = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="lcd-gamma"]')?.addEventListener("change", (ev) => {
+      this.state.calibration.lcdColorCorrection = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="auto-frameskip"]')?.addEventListener("change", (ev) => {
+      this.state.autoFrameskip = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:auto-frameskip-change", { enabled: this.state.autoFrameskip });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="pal-file"]')?.addEventListener("change", async (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const file = input.files?.[0];
+      if (!file) return;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      this.emit("wmul:palette-upload", { filename: file.name, bytes });
+      input.value = "";
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="pal-reset"]')?.addEventListener("click", () => {
+      this.emit("wmul:palette-reset");
+    });
+
+    this.sync();
+  }
+
+  private sync(): void {
+    const meta = getBuiltInShaderMeta(this.state.shaderId);
+    const sel = this.querySelector<HTMLSelectElement>('[data-el="shader-select"]');
+    if (sel) sel.value = this.state.shaderId;
+
+    const desc = this.querySelector<HTMLElement>('[data-el="shader-desc"]');
+    if (desc) desc.textContent = meta.description;
+
+    const activeEl = this.querySelector<HTMLElement>('[data-el="active-shader"]');
+    if (activeEl) activeEl.textContent = this.state.activeShaderName;
+
+    const par = this.querySelector<HTMLSelectElement>('[data-el="par"]');
+    if (par) par.value = this.state.calibration.parMode;
+
+    const ov = this.querySelector<HTMLInputElement>('[data-el="overscan"]');
+    if (ov) ov.checked = this.state.calibration.overscanCrop;
+
+    const intS = this.querySelector<HTMLInputElement>('[data-el="integer-scale"]');
+    if (intS) intS.checked = this.state.calibration.integerScale;
+
+    const lcd = this.querySelector<HTMLInputElement>('[data-el="lcd-gamma"]');
+    if (lcd) lcd.checked = this.state.calibration.lcdColorCorrection;
+
+    const af = this.querySelector<HTMLInputElement>('[data-el="auto-frameskip"]');
+    if (af) af.checked = this.state.autoFrameskip;
+
+    const pal = this.querySelector<HTMLElement>('[data-el="pal-name"]');
+    if (pal) pal.textContent = this.state.paletteName;
+
+    const grid = this.querySelector<HTMLElement>('[data-el="param-grid"]');
+    const wrap = this.querySelector<HTMLElement>('[data-el="params-wrap"]');
+    if (grid) {
+      grid.innerHTML = "";
+      let activeParamCount = 0;
+      meta.paramLabels.forEach((label, idx) => {
+        if (label === "Unused") return;
+        activeParamCount++;
+        const row = document.createElement("label");
+        row.className = "wmul-slider-row";
+        const val = this.state.params[idx] ?? 0;
+        const max = label === "Sharpness" ? 2.0 : 0.75;
+        row.innerHTML = `<span>${label}: <strong>${val.toFixed(2)}</strong></span>`;
+        const range = document.createElement("input");
+        range.type = "range";
+        range.min = "0";
+        range.max = String(max);
+        range.step = "0.01";
+        range.value = String(val);
+        range.addEventListener("input", () => {
+          const nextVal = Number(range.value);
+          this.state.params[idx] = nextVal;
+          const strong = row.querySelector("strong");
+          if (strong) strong.textContent = nextVal.toFixed(2);
+          this.emit("wmul:shader-select", {
+            shaderId: this.state.shaderId,
+            params: [...this.state.params],
+          });
+        });
+        row.appendChild(range);
+        grid.appendChild(row);
+      });
+      if (wrap) {
+        wrap.hidden = activeParamCount === 0;
+      }
+    }
+  }
+}
+
+if (typeof customElements !== "undefined" && !customElements.get("wmul-display-panel")) {
+  customElements.define("wmul-display-panel", WmulDisplayPanelElement);
+}

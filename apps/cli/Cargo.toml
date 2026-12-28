@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native Rust CLI, verification/oracle comparator, GDB RSP stub, and Full Terminal TUI for wasmulator."
+
+[[bin]]
+name = "wasmulator"
+path = "src/main.rs"
+
+[features]
+default = []
+# Opt-in live native audio playback for `wasmulator tui`. Disabled by default so
+# headless CI builds carry zero OS audio library dependencies.
+tui-audio = ["dep:cpal"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime-common = { workspace = true }
+wasmulator-nes = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+miniz_oxide = { workspace = true }
+
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+png = "0.17"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+crossterm = "0.28"
+cpal = { version = "0.15", optional = true }

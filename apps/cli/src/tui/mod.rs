@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT
+//! Full Terminal TUI driver (`wasmulator tui`) built on `ratatui` + `crossterm`.
+
+pub mod audio;
+pub mod graphics;
+pub mod state;
+pub mod ui;
+
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+use crossterm::cursor::MoveTo;
+use crossterm::event::{self, Event};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+
+use crate::cli::{parse_bios_specs, parse_system_id, TuiArgs};
+use crate::error::CliError;
+use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
+use crate::media_io::surface_to_rgba;
+use crate::tui::graphics::{
+    detect_protocol, encode_kitty_rgba, encode_sixel_rgba, kitty_clear_sequence,
+    resize_rgba_nearest, GraphicsProtocol,
+};
+use crate::tui::state::TuiApp;
+use crate::tui::ui::draw_tui;
+
+struct TerminalGuard {
+    clear_kitty_on_drop: bool,
+}
+
+impl TerminalGuard {
+    fn enter(clear_kitty_on_drop: bool) -> Result<Self, CliError> {
+        enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        Ok(Self {
+            clear_kitty_on_drop,
+        })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.clear_kitty_on_drop {
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(kitty_clear_sequence().as_bytes());
+            let _ = stdout.flush();
+        }
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    }
+}
+
+/// Top-level entry point for `wasmulator tui`.
+pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), CliError> {
+    let system = parse_system_id(&args.system)?;
+    let config = MachineLaunchConfig {
+        system,
+        media_path: args.media.clone(),
+        bios_slots: parse_bios_specs(&args.bios),
+        region: None,
+    };
+    let mut machine = factory.create(&config)?;
+    mount_launch_assets(&mut *machine, &config)?;
+    let cheats = parse_cheat_specs(system, &args.cheats)?;
+
+    let protocol = detect_protocol(args.graphics);
+    let enable_audio = args.audio && !args.mute;
+    let media_name = args
+        .media
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media")
+        .to_string();
+
+    let mut app = TuiApp::new(machine, media_name, protocol, enable_audio, cheats)?;
+    run_tui_loop(&mut app)?;
+    app.machine.flush_persistent_storage()?;
+    Ok(())
+}
+
+/// Runs the interactive terminal event & frame-pacing loop.
+pub fn run_tui_loop(app: &mut TuiApp) -> Result<(), CliError> {
+    let _guard = TerminalGuard::enter(app.protocol == GraphicsProtocol::Kitty)?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let target_fps = app.machine.descriptor().native_fps().clamp(30.0, 120.0);
+    let frame_period = Duration::from_secs_f64(1.0 / target_fps);
+    let mut next_frame = Instant::now();
+    let mut fps_window_start = Instant::now();
+    let mut fps_window_frames = 0u64;
+    let mut kitty_placement_active = false;
+
+    while !app.should_quit {
+        // Drain pending keyboard input events without blocking frame pacing.
+        while event::poll(Duration::from_millis(0))? {
+            if let Event::Key(key_ev) = event::read()? {
+                app.handle_key(key_ev)?;
+                if app.should_quit {
+                    break;
+                }
+            }
+        }
+        if app.should_quit {
+            break;
+        }
+
+        let now = Instant::now();
+        if app.running && now >= next_frame {
+            app.step_frame()?;
+            fps_window_frames += 1;
+            let dt = fps_window_start.elapsed().as_secs_f64();
+            if dt >= 0.5 {
+                app.last_tick_fps = fps_window_frames as f64 / dt;
+                fps_window_frames = 0;
+                fps_window_start = Instant::now();
+            }
+            next_frame = (next_frame + frame_period).max(now);
+        }
+
+        let mut layout_meta = ui::UiLayoutMeta::default();
+        terminal.draw(|frame| {
+            layout_meta = draw_tui(frame, app);
+        })?;
+
+        // Flush Tier 1 (Kitty) or Tier 2 (Sixel) direct pixel output into viewport area.
+        if app.protocol != GraphicsProtocol::HalfBlock {
+            match (layout_meta.viewport_inner, app.show_help) {
+                (Some(vp), false) => {
+                    flush_pixel_protocol(app, vp)?;
+                    if app.protocol == GraphicsProtocol::Kitty {
+                        kitty_placement_active = true;
+                    }
+                }
+                _ => {
+                    if kitty_placement_active {
+                        let mut stdout = io::stdout();
+                        stdout.write_all(kitty_clear_sequence().as_bytes())?;
+                        stdout.flush()?;
+                        kitty_placement_active = false;
+                    }
+                }
+            }
+        }
+
+        let wait = if app.running {
+            next_frame
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(8))
+        } else {
+            Duration::from_millis(16)
+        };
+        if !wait.is_zero() {
+            let _ = event::poll(wait)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn flush_pixel_protocol(app: &TuiApp, vp: ratatui::layout::Rect) -> Result<(), CliError> {
+    let (Some(meta), Some(raw)) = (app.framebuffer.meta(0), app.framebuffer.presented_pixels(0))
+    else {
+        return Ok(());
+    };
+    let img = surface_to_rgba(raw, meta.width, meta.height, meta.stride_bytes, meta.format)?;
+    let mut stdout = io::stdout();
+    execute!(stdout, MoveTo(vp.x, vp.y))?;
+
+    match app.protocol {
+        GraphicsProtocol::Kitty => {
+            let seq = encode_kitty_rgba(
+                &img.pixels,
+                img.width,
+                img.height,
+                vp.width,
+                vp.height,
+                true,
+            );
+            stdout.write_all(seq.as_bytes())?;
+            stdout.flush()?;
+        }
+        GraphicsProtocol::Sixel => {
+            let target_w = ((vp.width as u32) * 8).min(img.width.max(1));
+            let target_h = ((vp.height as u32) * 16).min(img.height.max(1));
+            let scaled =
+                resize_rgba_nearest(&img.pixels, img.width, img.height, target_w, target_h);
+            let seq = encode_sixel_rgba(&scaled, target_w, target_h);
+            stdout.write_all(seq.as_bytes())?;
+            stdout.flush()?;
+        }
+        GraphicsProtocol::HalfBlock => {}
+    }
+
+    Ok(())
+}

@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT
+//! Shared high-performance runtime building blocks for all wasmulator system engines and hosts.
+
+pub mod audio_drc;
+pub mod cheat;
+pub mod fastmem;
+pub mod hash;
+pub mod movie;
+pub mod rewind;
+pub mod savestate;
+pub mod scheduler;
+pub mod storage;
+
+pub use audio_drc::{DrcConfig, DrcResampler, DrcResamplerSnapshot, SINC_PHASES, SINC_TAPS};
+pub use cheat::{
+    CheatEngine, NesGameGenieDecoder, ProActionReplayDecoder, RamCandidate, RamSearcher,
+    RawCheatDecoder, SearchFilter, SearchWidth, SnesGameGenieDecoder,
+};
+pub use fastmem::{
+    DirtyPageBitset, FastmemPageTable, PageEntry, PageKind, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,
+};
+pub use hash::{crc32c, sha256, xxhash64, Crc32cHasher, Sha256};
+pub use movie::{
+    export_jsonl, import_jsonl, MovieError, WmovHeader, WmovMovie, WmovPlayer, WmovRun,
+    WMOV_FLAG_HAS_CHEATS, WMOV_FLAG_HAS_INITIAL_STATE, WMOV_FORMAT_VERSION, WMOV_HEADER_LEN,
+    WMOV_MAGIC,
+};
+pub use rewind::{
+    RewindBuffer, RewindConfig, RewindError, RewindStats, DEFAULT_REWIND_MAX_BYTES,
+    MAX_REWIND_STRIDE, MIN_REWIND_STRIDE,
+};
+pub use savestate::{
+    decode_wmlt, encode_wmlt, load_machine_state, save_machine_state, SchemaPolicy, WmltHeader,
+    WmltOptions, WMLT_CONTAINER_VERSION, WMLT_FLAG_LZ4_COMPRESSED, WMLT_HEADER_LEN, WMLT_MAGIC,
+};
+pub use scheduler::{EventScheduler, ScheduledEvent, SchedulerFullError, SchedulerSnapshot};
+pub use storage::{
+    CsoBlockStorage, LruBlockCache, LruCacheStats, DEFAULT_WASM_CACHE_BLOCKS, LRU_BLOCK_SIZE,
+};

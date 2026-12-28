@@ -1,0 +1,1177 @@
+// SPDX-License-Identifier: MIT
+//! Declarative test-suite runner (`wasmulator test-suite --manifest <path.toml>`).
+//!
+//! Supports:
+//! - `nestest_log`: line-by-line PC/opcode/A/X/Y/P/SP/cycle check + result RAM check
+//! - `blargg_6000`: polling `$6000`, `$DE $B0 $61` signature, `0x81` soft-reset delay, `$6004` text
+//! - `framebuffer_hash`: `xxHash64` framebuffer check + nametable text fallback
+//! - `[determinism]`: SaveState split-run determinism & Rewind round-trip determinism via `.wmov.jsonl`
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use wasmulator_core_api::{
+    CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, InputFrame, Machine, NullAudioSink,
+    ResetKind, SystemId, VecAudioSink,
+};
+use wasmulator_runtime_common::{
+    load_machine_state, save_machine_state, xxhash64, RewindBuffer, RewindConfig, SchemaPolicy,
+};
+
+use crate::cli::{parse_system_id, TestSuiteArgs};
+use crate::compare::parse_nestest_trace_line;
+use crate::error::CliError;
+use crate::factory::{mount_launch_assets, MachineFactory, MachineLaunchConfig};
+use crate::run::{allocate_framebuffer, load_movie_file};
+
+/// Top-level declarative test suite manifest (`tests/suites/<system>.toml`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct SuiteManifest {
+    pub schema_version: u32,
+    pub system: String,
+    pub asset_root: String,
+    #[serde(default)]
+    pub fetch_manifest: Option<String>,
+    #[serde(default)]
+    pub determinism: Option<DeterminismSpec>,
+    #[serde(default)]
+    pub cases: Vec<TestCaseSpec>,
+}
+
+/// Automated SaveState split-run & Rewind round-trip determinism check specification.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DeterminismSpec {
+    pub smoke_rom: String,
+    pub smoke_movie: String,
+    pub total_frames: u64,
+    pub save_state_split_frame: u64,
+    pub rewind_frames: u64,
+}
+
+/// Single test case entry in a suite manifest.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TestCaseSpec {
+    pub name: String,
+    pub suite: String,
+    pub category: String,
+    pub rom: String,
+    #[serde(default)]
+    pub region: Option<String>,
+    pub frames: u64,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub pass: PassCriteria,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_verify_cycles() -> bool {
+    true
+}
+
+fn default_reset_delay() -> u64 {
+    6
+}
+
+/// Pass criteria union matching `tests/suites/nes.toml`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PassCriteria {
+    NestestLog {
+        entry_pc: u32,
+        golden_log: String,
+        max_instructions: usize,
+        #[serde(default)]
+        official_only_instructions: Option<usize>,
+        #[serde(default = "default_verify_cycles")]
+        verify_cycles: bool,
+        #[serde(default)]
+        result_addrs: Vec<u32>,
+        #[serde(default)]
+        expected_result_bytes: Vec<u8>,
+    },
+    #[serde(rename = "blargg_6000")]
+    Blargg6000 {
+        status_addr: u32,
+        signature_addr: u32,
+        signature: Vec<u8>,
+        running_status: u8,
+        reset_request_status: u8,
+        #[serde(default = "default_reset_delay")]
+        reset_delay_frames: u64,
+        expected_status: u8,
+        text_addr: u32,
+        #[serde(default)]
+        expected_text_contains: Option<String>,
+    },
+    FramebufferHash {
+        hash_algo: String,
+        #[serde(default)]
+        expected_hash: String,
+        #[serde(default)]
+        nametable_contains: Option<String>,
+    },
+}
+
+/// Outcome of a single test case or determinism invariant.
+#[derive(Clone, Debug, Serialize)]
+pub struct CaseOutcome {
+    pub name: String,
+    pub required: bool,
+    pub passed: bool,
+    pub duration_ms: f64,
+    pub detail: String,
+}
+
+/// Complete report for a `test-suite` invocation.
+#[derive(Clone, Debug, Serialize)]
+pub struct SuiteReport {
+    pub system: String,
+    pub manifest: String,
+    pub total_cases: usize,
+    pub passed_required: usize,
+    pub failed_required: usize,
+    pub passed_optional: usize,
+    pub failed_optional: usize,
+    pub outcomes: Vec<CaseOutcome>,
+}
+
+impl SuiteReport {
+    pub fn all_required_passed(&self) -> bool {
+        self.failed_required == 0
+    }
+}
+
+/// Loads and parses a declarative suite TOML manifest.
+pub fn parse_suite_manifest(path: &Path) -> Result<SuiteManifest, CliError> {
+    let text = fs::read_to_string(path)?;
+    let manifest: SuiteManifest = toml::from_str(&text)?;
+    if manifest.schema_version != 1 {
+        return Err(CliError::InvalidArgument(format!(
+            "unsupported suite manifest schema_version {} (expected 1)",
+            manifest.schema_version
+        )));
+    }
+    Ok(manifest)
+}
+
+/// Resolves a repository-relative path (such as `asset_root` or `smoke_movie`) by probing the
+/// current working directory and walking up parent directories from `manifest_path`.
+pub fn resolve_repo_path(manifest_path: &Path, relative: &str) -> PathBuf {
+    let p = Path::new(relative);
+    if p.is_absolute() || p.exists() {
+        return p.to_path_buf();
+    }
+    if let Ok(abs_manifest) = fs::canonicalize(manifest_path) {
+        let mut dir = abs_manifest.parent();
+        while let Some(d) = dir {
+            let cand = d.join(p);
+            if cand.exists() {
+                return cand;
+            }
+            dir = d.parent();
+        }
+    }
+    if let Some(parent) = manifest_path.parent() {
+        let mut dir = Some(parent);
+        while let Some(d) = dir {
+            let cand = d.join(p);
+            if cand.exists() {
+                return cand;
+            }
+            dir = d.parent();
+        }
+    }
+    p.to_path_buf()
+}
+
+/// Reads bytes from a linear CPU bus address using the best matching region in [`DebugInspector`].
+pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]) -> usize {
+    let regions = inspector.memory_regions();
+
+    // 1. Prefer an explicit full CPU bus region covering `addr`.
+    if let Some(r) = regions.iter().find(|r| {
+        let n = r.name.to_ascii_lowercase();
+        (n == "cpu" || n == "cpu_bus" || n == "bus" || n == "system")
+            && addr >= r.base_addr
+            && addr < r.base_addr.saturating_add(r.size)
+    }) {
+        return inspector.read_memory(r.id, addr - r.base_addr, out);
+    }
+
+    // 2. Fall back to any non-video region containing `addr` (e.g. WRAM $0000, SRAM $6000).
+    if let Some(r) = regions.iter().find(|r| {
+        let n = r.name.to_ascii_lowercase();
+        let is_video = n.contains("vram")
+            || n.contains("ppu")
+            || n.contains("chr")
+            || n.contains("oam")
+            || n.contains("nametable")
+            || n.contains("palette");
+        !is_video && addr >= r.base_addr && addr < r.base_addr.saturating_add(r.size)
+    }) {
+        return inspector.read_memory(r.id, addr - r.base_addr, out);
+    }
+
+    // 3. Final fallback: first region whose range covers `addr`.
+    if let Some(r) = regions
+        .iter()
+        .find(|r| addr >= r.base_addr && addr < r.base_addr.saturating_add(r.size))
+    {
+        return inspector.read_memory(r.id, addr - r.base_addr, out);
+    }
+
+    0
+}
+
+/// Reads a null-terminated ASCII string from CPU memory starting at `addr`.
+pub fn read_cpu_cstr(inspector: &dyn DebugInspector, addr: u32, max_len: usize) -> String {
+    let mut buf = vec![0u8; max_len];
+    let n = read_cpu_memory(inspector, addr, &mut buf);
+    let end = buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Extracts printable ASCII text from nametable/VRAM memory regions for screen-rendered ROMs.
+pub fn extract_nametable_ascii(inspector: &dyn DebugInspector) -> String {
+    let regions = inspector.memory_regions();
+    let target = regions
+        .iter()
+        .find(|r| {
+            let n = r.name.to_ascii_lowercase();
+            n.contains("nametable") || n.contains("vram") || n.contains("ciram")
+        })
+        .or_else(|| {
+            regions
+                .iter()
+                .find(|r| r.name.to_ascii_lowercase().contains("ppu"))
+        });
+
+    let Some(region) = target else {
+        return String::new();
+    };
+    let len = (region.size as usize).min(4096);
+    let mut raw = vec![0u8; len];
+    let read = inspector.read_memory(region.id, 0, &mut raw);
+    let mut text = String::with_capacity(read);
+    for &b in &raw[..read] {
+        if (0x20..=0x7E).contains(&b) {
+            text.push(b as char);
+        } else {
+            text.push(' ');
+        }
+    }
+    text
+}
+
+struct CaptureSingleProbe {
+    last: Option<CpuTraceRecord>,
+}
+
+impl DebugProbe for CaptureSingleProbe {
+    fn on_cpu_trace(&mut self, record: &CpuTraceRecord) {
+        self.last = Some(*record);
+    }
+}
+
+/// Runs a `nestest_log` golden CPU trace verification case against `machine`.
+pub fn run_nestest_case(
+    machine: &mut dyn Machine,
+    golden_log_path: &Path,
+    entry_pc: u32,
+    max_instructions: usize,
+    verify_cycles: bool,
+    result_addrs: &[u32],
+    expected_result_bytes: &[u8],
+) -> Result<(bool, String), CliError> {
+    let log_text = fs::read_to_string(golden_log_path)?;
+    let mut golden = Vec::with_capacity(max_instructions);
+    for (idx, line) in log_text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        golden.push(parse_nestest_trace_line(trimmed, idx + 1)?);
+        if golden.len() >= max_instructions {
+            break;
+        }
+    }
+    if golden.is_empty() {
+        return Err(CliError::InvalidArgument(String::from(
+            "golden nestest.log is empty",
+        )));
+    }
+
+    machine.reset(ResetKind::Hard);
+    {
+        let insp = machine.inspector().ok_or_else(|| {
+            CliError::TestSuiteFailed(String::from(
+                "nestest_log requires DebugInspector support on target machine",
+            ))
+        })?;
+        if !insp.write_register(0, "PC", entry_pc) {
+            return Err(CliError::TestSuiteFailed(format!(
+                "failed to set entry PC=0x{entry_pc:04X} via DebugInspector::write_register"
+            )));
+        }
+    }
+
+    let mut fb = allocate_framebuffer(machine.descriptor());
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+    let mut cycle_offset: Option<i64> = None;
+
+    for (idx, expected) in golden.iter().enumerate() {
+        let mut probe = CaptureSingleProbe { last: None };
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+        machine.step_instruction(&mut ctx, Some(&mut probe))?;
+        let Some(actual) = probe.last else {
+            return Ok((
+                false,
+                format!("line {}: machine did not emit CpuTraceRecord", idx + 1),
+            ));
+        };
+
+        let exp_a = expected.regs.get("a").copied().unwrap_or(0) & 0xFF;
+        let exp_x = expected.regs.get("x").copied().unwrap_or(0) & 0xFF;
+        let exp_y = expected.regs.get("y").copied().unwrap_or(0) & 0xFF;
+        let exp_sp = expected.regs.get("sp").copied().unwrap_or(0) & 0xFF;
+
+        let act_pc = actual.pc & 0xFFFF;
+        let act_op = actual.opcode & 0xFF;
+        let act_a = actual.regs[0] & 0xFF;
+        let act_x = actual.regs[1] & 0xFF;
+        let act_y = actual.regs[2] & 0xFF;
+        let act_sp = actual.regs[3] & 0xFF;
+        let act_p = actual.flags & 0xFF;
+
+        let cyc_ok = if verify_cycles {
+            // Allow an initial reset cycle offset only on line 0 if the core starts at 0 instead
+            // of 7, then enforce strict 100% cycle-delta equality on every subsequent instruction!
+            let off = *cycle_offset.get_or_insert(if actual.cycle == 0 && expected.cycle == 7 {
+                7
+            } else {
+                0
+            });
+            (actual.cycle as i64 + off) == expected.cycle as i64
+        } else {
+            true
+        };
+
+        if act_pc != (expected.pc & 0xFFFF)
+            || act_op != (expected.op & 0xFF)
+            || act_a != exp_a
+            || act_x != exp_x
+            || act_y != exp_y
+            || act_p != (expected.flags & 0xFF)
+            || act_sp != exp_sp
+            || !cyc_ok
+        {
+            return Ok((
+                false,
+                format!(
+                    "divergence at line {}: actual(PC={:04X} OP={:02X} A={:02X} X={:02X} Y={:02X} P={:02X} SP={:02X} CYC={}) != expected(PC={:04X} OP={:02X} A={:02X} X={:02X} Y={:02X} P={:02X} SP={:02X} CYC={})",
+                    idx + 1,
+                    act_pc,
+                    act_op,
+                    act_a,
+                    act_x,
+                    act_y,
+                    act_p,
+                    act_sp,
+                    actual.cycle,
+                    expected.pc & 0xFFFF,
+                    expected.op & 0xFF,
+                    exp_a,
+                    exp_x,
+                    exp_y,
+                    expected.flags & 0xFF,
+                    exp_sp,
+                    expected.cycle
+                ),
+            ));
+        }
+    }
+
+    // Verify result RAM bytes (e.g. $0002 = 0x00, $0003 = 0x00).
+    if !result_addrs.is_empty() && result_addrs.len() == expected_result_bytes.len() {
+        let insp = machine.inspector().ok_or_else(|| {
+            CliError::TestSuiteFailed(String::from("missing DebugInspector for result check"))
+        })?;
+        for (&addr, &exp_byte) in result_addrs.iter().zip(expected_result_bytes.iter()) {
+            let mut b = [0u8; 1];
+            if read_cpu_memory(insp, addr, &mut b) != 1 || b[0] != exp_byte {
+                return Ok((
+                    false,
+                    format!(
+                        "result byte mismatch at ${addr:04X}: got 0x{:02X}, expected 0x{exp_byte:02X}",
+                        b[0]
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok((
+        true,
+        format!("matched all {} golden instructions", golden.len()),
+    ))
+}
+
+/// Runs a Blargg `$6000` status-protocol ROM case against `machine`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_blargg_6000_case(
+    machine: &mut dyn Machine,
+    max_frames: u64,
+    status_addr: u32,
+    signature_addr: u32,
+    signature: &[u8],
+    running_status: u8,
+    reset_request_status: u8,
+    reset_delay_frames: u64,
+    expected_status: u8,
+    text_addr: u32,
+    expected_text_contains: Option<&str>,
+) -> Result<(bool, String), CliError> {
+    let mut fb = allocate_framebuffer(machine.descriptor());
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+
+    let mut signature_seen = false;
+    let mut pending_reset_countdown: Option<u64> = None;
+    let mut awaiting_post_reset_clear = false;
+    let mut last_status: Option<u8> = None;
+
+    for frame in 1..=max_frames {
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+        machine.run_frame(&mut ctx)?;
+
+        if let Some(rem) = pending_reset_countdown.as_mut() {
+            if *rem <= 1 {
+                pending_reset_countdown = None;
+                awaiting_post_reset_clear = true;
+                machine.reset(ResetKind::Soft);
+            } else {
+                *rem -= 1;
+            }
+            continue;
+        }
+
+        let Some(insp) = machine.inspector() else {
+            return Ok((
+                false,
+                String::from("machine does not implement DebugInspector for blargg_6000"),
+            ));
+        };
+
+        let mut sig_buf = vec![0u8; signature.len()];
+        let sig_read = read_cpu_memory(insp, signature_addr, &mut sig_buf);
+        if sig_read == signature.len() && sig_buf.as_slice() == signature {
+            signature_seen = true;
+        }
+
+        if !signature_seen {
+            continue;
+        }
+
+        let mut status_buf = [0u8; 1];
+        if read_cpu_memory(insp, status_addr, &mut status_buf) != 1 {
+            continue;
+        }
+        let status = status_buf[0];
+        last_status = Some(status);
+
+        if awaiting_post_reset_clear {
+            if status == reset_request_status {
+                // Ignore stale 0x81 still sitting in PRG-RAM while ROM reboot initializes.
+                continue;
+            }
+            awaiting_post_reset_clear = false;
+        }
+
+        if status == running_status {
+            continue;
+        }
+        if status == reset_request_status {
+            if reset_delay_frames == 0 {
+                awaiting_post_reset_clear = true;
+                machine.reset(ResetKind::Soft);
+            } else {
+                pending_reset_countdown = Some(reset_delay_frames);
+            }
+            continue;
+        }
+
+        // Terminal status reached (< 0x80 or other non-running code).
+        let text = read_cpu_cstr(insp, text_addr, 2048).trim().to_string();
+        let text_lc = text.to_ascii_lowercase();
+        let text_ok = expected_text_contains
+            .map(|needle| text_lc.contains(&needle.to_ascii_lowercase()))
+            .unwrap_or(true);
+        let passed = status == expected_status && text_ok;
+        let sanitized = text.replace('\n', " | ");
+        return Ok((
+            passed,
+            format!("frame {frame}: status=0x{status:02X} text=\"{sanitized}\""),
+        ));
+    }
+
+    let final_text = machine
+        .inspector()
+        .map(|insp| {
+            read_cpu_cstr(insp, text_addr, 256)
+                .trim()
+                .replace('\n', " | ")
+        })
+        .unwrap_or_default();
+    Ok((
+        false,
+        format!(
+            "timed out after {max_frames} frames (signature_seen={signature_seen}, last_status={last_status:?}, text=\"{final_text}\")"
+        ),
+    ))
+}
+
+/// Runs a `framebuffer_hash` (with optional `nametable_contains` fallback) case against `machine`.
+pub fn run_framebuffer_hash_case(
+    machine: &mut dyn Machine,
+    frames: u64,
+    expected_hash: &str,
+    nametable_contains: Option<&str>,
+) -> Result<(bool, String), CliError> {
+    let mut fb = allocate_framebuffer(machine.descriptor());
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+
+    for f in 0..frames {
+        fb.begin_frame();
+        let present = f + 1 == frames;
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(present);
+        machine.run_frame(&mut ctx)?;
+    }
+
+    let Some(pixels) = fb.presented_pixels(0) else {
+        return Ok((
+            false,
+            String::from("no framebuffer presented on final frame"),
+        ));
+    };
+    let actual_hash = format!("{:016x}", xxhash64(pixels, 0));
+
+    if !expected_hash.trim().is_empty() {
+        let matched = actual_hash.eq_ignore_ascii_case(expected_hash.trim());
+        return Ok((
+            matched,
+            format!("xxhash64={actual_hash} (expected {})", expected_hash.trim()),
+        ));
+    }
+
+    if let Some(needle) = nametable_contains {
+        let text = machine
+            .inspector()
+            .map(|insp| extract_nametable_ascii(insp))
+            .unwrap_or_default();
+        let matched = text
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase());
+        let snippet: String = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        return Ok((
+            matched,
+            format!(
+                "xxhash64={actual_hash}, nametable {} \"{needle}\" (text=\"{snippet}\")",
+                if matched { "contains" } else { "missing" }
+            ),
+        ));
+    }
+
+    Ok((true, format!("xxhash64={actual_hash} (smoke rendered)")))
+}
+
+/// Verifies BOTH automated determinism invariants from `docs/architecture/04-verification-and-oracle.md`:
+/// 1. SaveState split-run determinism: `hash(run(N)) == hash(load(save(N/2)) + run(N/2))`
+/// 2. Rewind round-trip determinism: `run(N)` == `run(N) -> rewind(K) -> replay(K)`
+pub fn run_determinism_checks(
+    factory: &dyn MachineFactory,
+    launch: &MachineLaunchConfig,
+    movie_inputs: &[InputFrame],
+    total_frames: u64,
+    split_frame: u64,
+    rewind_frames: u64,
+) -> Result<Vec<CaseOutcome>, CliError> {
+    let mut outcomes = Vec::new();
+    let frame_input = |idx: u64| -> InputFrame {
+        movie_inputs
+            .get(idx as usize)
+            .copied()
+            .unwrap_or_else(InputFrame::neutral)
+    };
+
+    // --- 1. SaveState Split-Run Determinism ---
+    let t0 = Instant::now();
+    let mut m_full = factory.create(launch)?;
+    mount_launch_assets(&mut *m_full, launch)?;
+    let mut fb_full = allocate_framebuffer(m_full.descriptor());
+    let mut audio_full_post = VecAudioSink::with_capacity_frames(65_536);
+    let mut null_audio = NullAudioSink::new();
+
+    for f in 0..total_frames {
+        let inp = frame_input(f);
+        fb_full.begin_frame();
+        if f >= split_frame {
+            let mut ctx = FrameContext::new(&inp, &mut fb_full, &mut audio_full_post);
+            m_full.run_frame(&mut ctx)?;
+        } else {
+            let mut ctx =
+                FrameContext::new(&inp, &mut fb_full, &mut null_audio).with_present_video(false);
+            m_full.run_frame(&mut ctx)?;
+        }
+    }
+    let full_video_hash = fb_full
+        .presented_pixels(0)
+        .map(|px| xxhash64(px, 0))
+        .unwrap_or(0);
+    let full_audio_hash = hash_f32_slice(audio_full_post.samples());
+    let full_state = save_machine_state(&*m_full, 1, false)?;
+    let full_state_hash = xxhash64(&full_state, 0);
+
+    // Run split half 1 -> SaveState -> fresh Machine -> LoadState -> half 2
+    let mut m_split = factory.create(launch)?;
+    mount_launch_assets(&mut *m_split, launch)?;
+    let mut fb_split = allocate_framebuffer(m_split.descriptor());
+    for f in 0..split_frame {
+        let inp = frame_input(f);
+        fb_split.begin_frame();
+        let mut ctx =
+            FrameContext::new(&inp, &mut fb_split, &mut null_audio).with_present_video(false);
+        m_split.run_frame(&mut ctx)?;
+    }
+    let split_wmlt = save_machine_state(&*m_split, 1, true)?;
+
+    let mut m_resumed = factory.create(launch)?;
+    mount_launch_assets(&mut *m_resumed, launch)?;
+    load_machine_state(
+        &mut *m_resumed,
+        &split_wmlt,
+        1,
+        SchemaPolicy::StrictExact,
+        true,
+    )?;
+
+    let mut audio_split_post = VecAudioSink::with_capacity_frames(65_536);
+    for f in split_frame..total_frames {
+        let inp = frame_input(f);
+        fb_split.begin_frame();
+        let mut ctx = FrameContext::new(&inp, &mut fb_split, &mut audio_split_post);
+        m_resumed.run_frame(&mut ctx)?;
+    }
+    let split_video_hash = fb_split
+        .presented_pixels(0)
+        .map(|px| xxhash64(px, 0))
+        .unwrap_or(0);
+    let split_audio_hash = hash_f32_slice(audio_split_post.samples());
+    let split_final_state = save_machine_state(&*m_resumed, 1, false)?;
+    let split_state_hash = xxhash64(&split_final_state, 0);
+
+    let ss_pass = full_video_hash == split_video_hash
+        && full_audio_hash == split_audio_hash
+        && full_state_hash == split_state_hash;
+    outcomes.push(CaseOutcome {
+        name: String::from("determinism-savestate-split-run"),
+        required: true,
+        passed: ss_pass,
+        duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        detail: format!(
+            "split={split_frame}/{total_frames}: video={full_video_hash:016x}/{split_video_hash:016x} audio={full_audio_hash:016x}/{split_audio_hash:016x} state={full_state_hash:016x}/{split_state_hash:016x}"
+        ),
+    });
+
+    // --- 2. Rewind Round-Trip Determinism ---
+    let t1 = Instant::now();
+    let mut m_rw = factory.create(launch)?;
+    mount_launch_assets(&mut *m_rw, launch)?;
+    let stride = m_rw.descriptor().default_rewind_stride.max(1);
+    let mut fb_rw = allocate_framebuffer(m_rw.descriptor());
+    let mut rewind = RewindBuffer::new(RewindConfig {
+        enabled: true,
+        stride,
+        schema_version: 1,
+        ..RewindConfig::default()
+    });
+
+    // Record initial frame 0 state before stepping 1..=total_frames.
+    rewind.record_machine_frame(&mut *m_rw, 0, InputFrame::neutral())?;
+    let mut audio_ref_tail = VecAudioSink::with_capacity_frames(32_768);
+    let tail_start = total_frames.saturating_sub(rewind_frames);
+
+    for f in 0..total_frames {
+        let inp = frame_input(f);
+        fb_rw.begin_frame();
+        if f >= tail_start {
+            let mut ctx = FrameContext::new(&inp, &mut fb_rw, &mut audio_ref_tail);
+            m_rw.run_frame(&mut ctx)?;
+        } else {
+            let mut ctx =
+                FrameContext::new(&inp, &mut fb_rw, &mut null_audio).with_present_video(false);
+            m_rw.run_frame(&mut ctx)?;
+        }
+        rewind.record_machine_frame(&mut *m_rw, f + 1, inp)?;
+    }
+    let ref_rw_video = fb_rw
+        .presented_pixels(0)
+        .map(|px| xxhash64(px, 0))
+        .unwrap_or(0);
+    let ref_rw_audio = hash_f32_slice(audio_ref_tail.samples());
+    let ref_rw_state = xxhash64(&save_machine_state(&*m_rw, 1, false)?, 0);
+
+    // Rewind `rewind_frames` frames and replay identically.
+    let landed = rewind.rewind_frames(rewind_frames as usize, &mut *m_rw, &mut fb_rw)?;
+    let mut audio_replay_tail = VecAudioSink::with_capacity_frames(32_768);
+    for f in tail_start..total_frames {
+        let inp = frame_input(f);
+        fb_rw.begin_frame();
+        let mut ctx = FrameContext::new(&inp, &mut fb_rw, &mut audio_replay_tail);
+        m_rw.run_frame(&mut ctx)?;
+    }
+    let rep_rw_video = fb_rw
+        .presented_pixels(0)
+        .map(|px| xxhash64(px, 0))
+        .unwrap_or(0);
+    let rep_rw_audio = hash_f32_slice(audio_replay_tail.samples());
+    let rep_rw_state = xxhash64(&save_machine_state(&*m_rw, 1, false)?, 0);
+
+    let rw_pass = landed == tail_start
+        && ref_rw_video == rep_rw_video
+        && ref_rw_audio == rep_rw_audio
+        && ref_rw_state == rep_rw_state;
+    outcomes.push(CaseOutcome {
+        name: String::from("determinism-rewind-round-trip"),
+        required: true,
+        passed: rw_pass,
+        duration_ms: t1.elapsed().as_secs_f64() * 1000.0,
+        detail: format!(
+            "rewind={rewind_frames} (landed={landed}, stride={stride}): video={ref_rw_video:016x}/{rep_rw_video:016x} audio={ref_rw_audio:016x}/{rep_rw_audio:016x} state={ref_rw_state:016x}/{rep_rw_state:016x}"
+        ),
+    });
+
+    Ok(outcomes)
+}
+
+fn hash_f32_slice(samples: &[f32]) -> u64 {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for &s in samples {
+        // Canonicalize -0.0 to +0.0 before hashing.
+        let v = if s == 0.0 { 0.0f32 } else { s };
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    xxhash64(&bytes, 0)
+}
+
+/// Executes the entire declarative test suite manifest via `factory`.
+pub fn execute_test_suite(
+    args: &TestSuiteArgs,
+    factory: &dyn MachineFactory,
+) -> Result<SuiteReport, CliError> {
+    let manifest = parse_suite_manifest(&args.manifest)?;
+    let system_id: SystemId = parse_system_id(&manifest.system)?;
+    let asset_root = resolve_repo_path(&args.manifest, &manifest.asset_root);
+    let filter_lc = args.filter.as_deref().map(str::to_ascii_lowercase);
+
+    let mut outcomes = Vec::new();
+
+    // 1. Run `[determinism]` checks unless skipped or filtered out.
+    if !args.skip_determinism {
+        if let Some(det) = &manifest.determinism {
+            let include_det = match filter_lc.as_deref() {
+                None => true,
+                Some(f) => "determinism".contains(f) || f.contains("determinism"),
+            };
+            if include_det {
+                let rom_path = asset_root.join(&det.smoke_rom);
+                let movie_path = resolve_repo_path(&args.manifest, &det.smoke_movie);
+                let movie = load_movie_file(&movie_path)?;
+                let mut inputs = Vec::with_capacity(det.total_frames as usize);
+                for i in 0..det.total_frames {
+                    inputs.push(movie.frame_at(i).unwrap_or_else(InputFrame::neutral));
+                }
+                let launch = MachineLaunchConfig {
+                    system: system_id,
+                    media_path: rom_path,
+                    bios_slots: vec![],
+                    region: Some(String::from("ntsc")),
+                };
+                let det_outcomes = run_determinism_checks(
+                    factory,
+                    &launch,
+                    &inputs,
+                    det.total_frames,
+                    det.save_state_split_frame,
+                    det.rewind_frames,
+                )?;
+                outcomes.extend(det_outcomes);
+            }
+        }
+    }
+
+    // 2. Run all matching `[[cases]]`.
+    for case in &manifest.cases {
+        if let Some(f) = filter_lc.as_deref() {
+            let matched = case.name.to_ascii_lowercase().contains(f)
+                || case.suite.to_ascii_lowercase().contains(f)
+                || case.category.to_ascii_lowercase().contains(f);
+            if !matched {
+                continue;
+            }
+        }
+
+        let t0 = Instant::now();
+        let rom_path = asset_root.join(&case.rom);
+        if !rom_path.is_file() {
+            outcomes.push(CaseOutcome {
+                name: case.name.clone(),
+                required: case.required,
+                passed: false,
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                detail: format!(
+                    "missing test ROM '{}' (run fetch-suites.py to populate asset_root)",
+                    rom_path.display()
+                ),
+            });
+            continue;
+        }
+
+        let launch = MachineLaunchConfig {
+            system: system_id,
+            media_path: rom_path,
+            bios_slots: vec![],
+            region: case.region.clone(),
+        };
+
+        let result = (|| -> Result<(bool, String), CliError> {
+            let mut machine = factory.create(&launch)?;
+            mount_launch_assets(&mut *machine, &launch)?;
+
+            match &case.pass {
+                PassCriteria::NestestLog {
+                    entry_pc,
+                    golden_log,
+                    max_instructions,
+                    verify_cycles,
+                    result_addrs,
+                    expected_result_bytes,
+                    ..
+                } => {
+                    let log_path = asset_root.join(golden_log);
+                    run_nestest_case(
+                        &mut *machine,
+                        &log_path,
+                        *entry_pc,
+                        *max_instructions,
+                        *verify_cycles,
+                        result_addrs,
+                        expected_result_bytes,
+                    )
+                }
+                PassCriteria::Blargg6000 {
+                    status_addr,
+                    signature_addr,
+                    signature,
+                    running_status,
+                    reset_request_status,
+                    reset_delay_frames,
+                    expected_status,
+                    text_addr,
+                    expected_text_contains,
+                } => run_blargg_6000_case(
+                    &mut *machine,
+                    case.frames,
+                    *status_addr,
+                    *signature_addr,
+                    signature,
+                    *running_status,
+                    *reset_request_status,
+                    *reset_delay_frames,
+                    *expected_status,
+                    *text_addr,
+                    expected_text_contains.as_deref(),
+                ),
+                PassCriteria::FramebufferHash {
+                    expected_hash,
+                    nametable_contains,
+                    ..
+                } => run_framebuffer_hash_case(
+                    &mut *machine,
+                    case.frames,
+                    expected_hash,
+                    nametable_contains.as_deref(),
+                ),
+            }
+        })();
+
+        match result {
+            Ok((passed, detail)) => outcomes.push(CaseOutcome {
+                name: case.name.clone(),
+                required: case.required,
+                passed,
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                detail,
+            }),
+            Err(err) => outcomes.push(CaseOutcome {
+                name: case.name.clone(),
+                required: case.required,
+                passed: false,
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                detail: format!("error: {err}"),
+            }),
+        }
+    }
+
+    let mut passed_required = 0;
+    let mut failed_required = 0;
+    let mut passed_optional = 0;
+    let mut failed_optional = 0;
+    for o in &outcomes {
+        match (o.required, o.passed) {
+            (true, true) => passed_required += 1,
+            (true, false) => failed_required += 1,
+            (false, true) => passed_optional += 1,
+            (false, false) => failed_optional += 1,
+        }
+    }
+
+    let report = SuiteReport {
+        system: manifest.system,
+        manifest: args.manifest.display().to_string(),
+        total_cases: outcomes.len(),
+        passed_required,
+        failed_required,
+        passed_optional,
+        failed_optional,
+        outcomes,
+    };
+
+    if let Some(json_path) = &args.json_out {
+        if let Some(parent) = json_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(
+            json_path,
+            format!("{}\n", serde_json::to_string_pretty(&report)?),
+        )?;
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::{BlarggSimConfig, MockMachine};
+    use wasmulator_core_api::button_bits;
+
+    struct MockFactory;
+    impl MachineFactory for MockFactory {
+        fn create(&self, _config: &MachineLaunchConfig) -> Result<Box<dyn Machine>, CliError> {
+            Ok(Box::new(MockMachine::new()))
+        }
+    }
+
+    #[test]
+    fn parses_real_nes_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/nes.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "nes");
+            assert!(manifest.determinism.is_some());
+            assert_eq!(manifest.cases.len(), 40);
+            assert!(matches!(
+                manifest.cases[0].pass,
+                PassCriteria::NestestLog {
+                    entry_pc: 0xC000,
+                    max_instructions: 8991,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn nestest_log_runner_matches_golden_and_checks_result_bytes() {
+        let tmp =
+            std::env::temp_dir().join(format!("wasmulator-nestest-unit-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let log_path = tmp.join("mini.log");
+        fs::write(
+            &log_path,
+            "C000  4C F5 C5  JMP $C5F5                       A:00 X:00 Y:00 P:24 SP:FD PPU:  0, 21 CYC:7\n\
+             C5F5  A2 00     LDX #$00                        A:00 X:00 Y:00 P:24 SP:FD PPU:  0, 30 CYC:10\n",
+        )
+        .unwrap();
+
+        let mut machine = MockMachine::new();
+        machine.canned_traces = vec![
+            CpuTraceRecord {
+                cpu_id: 0,
+                cycle: 7,
+                pc: 0xC000,
+                opcode: 0x4C,
+                regs: {
+                    let mut r = [0; 16];
+                    r[3] = 0xFD;
+                    r
+                },
+                flags: 0x24,
+            },
+            CpuTraceRecord {
+                cpu_id: 0,
+                cycle: 10,
+                pc: 0xC5F5,
+                opcode: 0xA2,
+                regs: {
+                    let mut r = [0; 16];
+                    r[3] = 0xFD;
+                    r
+                },
+                flags: 0x24,
+            },
+        ];
+
+        let (ok, msg) = run_nestest_case(
+            &mut machine,
+            &log_path,
+            0xC000,
+            2,
+            true,
+            &[0x0002, 0x0003],
+            &[0x00, 0x00],
+        )
+        .unwrap();
+        assert!(ok, "expected pass: {msg}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blargg_6000_handles_soft_reset_and_pass_text() {
+        let mut machine = MockMachine::new();
+        machine.blargg_sim =
+            Some(BlarggSimConfig::pass_after(15, "01-basics\n\nPassed\n").with_soft_reset(4));
+
+        let (ok, detail) = run_blargg_6000_case(
+            &mut machine,
+            30,
+            0x6000,
+            0x6001,
+            &[0xDE, 0xB0, 0x61],
+            0x80,
+            0x81,
+            3,
+            0x00,
+            0x6004,
+            Some("Passed"),
+        )
+        .unwrap();
+        assert!(ok, "expected blargg pass: {detail}");
+        assert_eq!(machine.soft_resets, 1);
+    }
+
+    #[test]
+    fn framebuffer_hash_and_nametable_fallback_work() {
+        let mut machine = MockMachine::new();
+        machine.write_nametable_ascii(0x40, "01.BASICS  PASSED!");
+
+        let (ok, detail) = run_framebuffer_hash_case(&mut machine, 3, "", Some("PASSED")).unwrap();
+        assert!(ok, "expected nametable pass: {detail}");
+    }
+
+    #[test]
+    fn determinism_checks_verify_savestate_split_and_rewind_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("wasmulator-det-unit-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let rom_path = tmp.join("smoke.nes");
+        fs::write(
+            &rom_path,
+            b"NES\x1a\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
+
+        let mut inputs = vec![InputFrame::neutral(); 20];
+        inputs[5].pad0_buttons = button_bits::A;
+        inputs[12].pad0_buttons = button_bits::START;
+
+        let launch = MachineLaunchConfig {
+            system: SystemId::Nes,
+            media_path: rom_path,
+            bios_slots: vec![],
+            region: None,
+        };
+        let outcomes = run_determinism_checks(&MockFactory, &launch, &inputs, 20, 10, 6).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].passed, "{}", outcomes[0].detail);
+        assert!(outcomes[1].passed, "{}", outcomes[1].detail);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn execute_test_suite_filters_and_writes_json_report() {
+        let tmp = std::env::temp_dir().join(format!("wasmulator-suite-e2e-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let rom_path = tmp.join("dummy.nes");
+        fs::write(
+            &rom_path,
+            b"NES\x1a\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
+        let manifest_path = tmp.join("mini.toml");
+        let report_path = tmp.join("report.json");
+        fs::write(
+            &manifest_path,
+            format!(
+                "schema_version = 1\nsystem = \"nes\"\nasset_root = \"{}\"\n\n\
+                 [[cases]]\nname = \"smoke-fb\"\nsuite = \"mini\"\ncategory = \"ppu\"\n\
+                 rom = \"dummy.nes\"\nframes = 2\nrequired = true\n\
+                 [cases.pass]\nkind = \"framebuffer_hash\"\nhash_algo = \"xxhash64\"\nexpected_hash = \"\"\n\n\
+                 [[cases]]\nname = \"other-case\"\nsuite = \"mini\"\ncategory = \"cpu\"\n\
+                 rom = \"missing.nes\"\nframes = 2\nrequired = true\n\
+                 [cases.pass]\nkind = \"framebuffer_hash\"\nhash_algo = \"xxhash64\"\nexpected_hash = \"\"\n",
+                tmp.display()
+            ),
+        )
+        .unwrap();
+
+        let args = TestSuiteArgs {
+            manifest: manifest_path,
+            filter: Some(String::from("smoke-fb")),
+            skip_determinism: true,
+            json_out: Some(report_path.clone()),
+        };
+        let report = execute_test_suite(&args, &MockFactory).unwrap();
+        assert_eq!(report.total_cases, 1);
+        assert!(report.all_required_passed());
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(
+            saved.get("passed_required").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

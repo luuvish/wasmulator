@@ -1,0 +1,956 @@
+// SPDX-License-Identifier: MIT
+//! Clean-room GDB Remote Serial Protocol (RSP) stub and interactive CLI debugger (`wasmulator debug`).
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+use wasmulator_core_api::{
+    BreakpointKind, FrameContext, InputFrame, Machine, NullAudioSink, ResetKind,
+};
+use wasmulator_runtime_common::CheatEngine;
+
+use crate::cli::{parse_bios_specs, parse_system_id, DebugArgs};
+use crate::error::CliError;
+use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
+use crate::run::allocate_framebuffer;
+use crate::test_suite::read_cpu_memory;
+
+/// Computes the 8-bit modulo-256 GDB RSP checksum over packet payload bytes.
+pub fn rsp_checksum(payload: &[u8]) -> u8 {
+    payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
+}
+
+/// Escapes reserved RSP bytes (`#`, `$`, `}`, `*`) using `}` + `(byte ^ 0x20)`.
+pub fn rsp_escape(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for &b in raw {
+        if matches!(b, b'#' | b'$' | b'}' | b'*') {
+            out.push(b'}');
+            out.push(b ^ 0x20);
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Unescapes an RSP payload containing `}` escape sequences.
+pub fn rsp_unescape(escaped: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(escaped.len());
+    let mut i = 0;
+    while i < escaped.len() {
+        if escaped[i] == b'}' && i + 1 < escaped.len() {
+            out.push(escaped[i + 1] ^ 0x20);
+            i += 2;
+        } else {
+            out.push(escaped[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Frames a payload into a wire GDB RSP packet `$<payload>#<xx>`.
+pub fn frame_rsp_packet(payload: &[u8]) -> Vec<u8> {
+    let escaped = rsp_escape(payload);
+    let csum = rsp_checksum(&escaped);
+    let mut out = Vec::with_capacity(escaped.len() + 4);
+    out.push(b'$');
+    out.extend_from_slice(&escaped);
+    out.push(b'#');
+    out.extend_from_slice(format!("{csum:02x}").as_bytes());
+    out
+}
+
+/// Parses a single framed RSP packet `$<data>#<xx>` and validates its checksum.
+pub fn parse_rsp_packet(wire: &[u8]) -> Result<Vec<u8>, CliError> {
+    let start = wire
+        .iter()
+        .position(|&b| b == b'$')
+        .ok_or_else(|| CliError::Gdb(String::from("missing '$' packet start")))?;
+    let hash = wire[start + 1..]
+        .iter()
+        .position(|&b| b == b'#')
+        .map(|off| start + 1 + off)
+        .ok_or_else(|| CliError::Gdb(String::from("missing '#' packet terminator")))?;
+    if hash + 3 > wire.len() {
+        return Err(CliError::Gdb(String::from("truncated RSP checksum")));
+    }
+    let body = &wire[start + 1..hash];
+    let csum_str = std::str::from_utf8(&wire[hash + 1..hash + 3])
+        .map_err(|_| CliError::Gdb(String::from("non-UTF8 RSP checksum")))?;
+    let expected = u8::from_str_radix(csum_str, 16)
+        .map_err(|_| CliError::Gdb(format!("invalid RSP checksum '{csum_str}'")))?;
+    let actual = rsp_checksum(body);
+    if actual != expected {
+        return Err(CliError::Gdb(format!(
+            "RSP checksum mismatch: expected 0x{expected:02x}, got 0x{actual:02x}"
+        )));
+    }
+    Ok(rsp_unescape(body))
+}
+
+fn bytes_to_hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, CliError> {
+    let trimmed = hex.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return Err(CliError::Gdb(String::from("odd-length hex string")));
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    let raw = trimmed.as_bytes();
+    for pair in raw.chunks_exact(2) {
+        let s = std::str::from_utf8(pair)
+            .map_err(|_| CliError::Gdb(String::from("invalid hex utf8")))?;
+        let byte = u8::from_str_radix(s, 16)
+            .map_err(|_| CliError::Gdb(format!("invalid hex byte '{s}'")))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn write_cpu_memory(
+    inspector: &mut dyn wasmulator_core_api::DebugInspector,
+    addr: u32,
+    data: &[u8],
+) -> usize {
+    let regions = inspector.memory_regions();
+    if let Some(r) = regions.iter().find(|r| {
+        let n = r.name.to_ascii_lowercase();
+        (n == "cpu" || n == "cpu_bus" || n == "bus" || n == "system")
+            && addr >= r.base_addr
+            && addr < r.base_addr.saturating_add(r.size)
+    }) {
+        return inspector.write_memory(r.id, addr - r.base_addr, data);
+    }
+    if let Some(r) = regions
+        .iter()
+        .find(|r| r.writable && addr >= r.base_addr && addr < r.base_addr.saturating_add(r.size))
+    {
+        return inspector.write_memory(r.id, addr - r.base_addr, data);
+    }
+    0
+}
+
+/// Outcome of handling a single GDB RSP command packet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RspAction {
+    Reply(String),
+    Continue,
+    Detach(String),
+    Kill,
+}
+
+/// Stateful clean-room GDB RSP session backed by any [`Machine`] implementing [`DebugInspector`].
+pub struct GdbSession {
+    /// Maps `(BreakpointKind, addr)` -> inspector breakpoint ID so `z0..z4` clears cleanly.
+    breakpoints: HashMap<(u8, u32), u32>,
+}
+
+impl Default for GdbSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GdbSession {
+    pub fn new() -> Self {
+        Self {
+            breakpoints: HashMap::new(),
+        }
+    }
+
+    /// Processes a single unframed RSP command payload and returns the reply / control action.
+    pub fn handle_command(
+        &mut self,
+        machine: &mut dyn Machine,
+        cmd: &str,
+    ) -> Result<RspAction, CliError> {
+        if cmd == "?" {
+            return Ok(RspAction::Reply(String::from("S05")));
+        }
+        if cmd.starts_with("qSupported") {
+            return Ok(RspAction::Reply(String::from(
+                "PacketSize=4096;swbreak+;hwbreak+",
+            )));
+        }
+        if cmd == "qAttached" {
+            return Ok(RspAction::Reply(String::from("1")));
+        }
+        if cmd == "qC" {
+            return Ok(RspAction::Reply(String::from("QC1")));
+        }
+        if cmd == "qfThreadInfo" {
+            return Ok(RspAction::Reply(String::from("m1")));
+        }
+        if cmd == "qsThreadInfo" {
+            return Ok(RspAction::Reply(String::from("l")));
+        }
+        if cmd.starts_with("Hg") || cmd.starts_with("Hc") {
+            return Ok(RspAction::Reply(String::from("OK")));
+        }
+        if cmd == "D" {
+            return Ok(RspAction::Detach(String::from("OK")));
+        }
+        if cmd == "k" {
+            return Ok(RspAction::Kill);
+        }
+
+        // Read all registers (`g`)
+        if cmd == "g" {
+            let Some(insp) = machine.inspector() else {
+                return Ok(RspAction::Reply(String::from("E01")));
+            };
+            let regs = insp.read_registers(0);
+            let mut hex = String::new();
+            for r in regs {
+                let nbytes = ((r.bits as usize).max(8)).div_ceil(8).min(4);
+                let le = r.value.to_le_bytes();
+                hex.push_str(&bytes_to_hex_lower(&le[..nbytes]));
+            }
+            return Ok(RspAction::Reply(hex));
+        }
+
+        // Write all registers (`G<hex>`)
+        if let Some(hex_data) = cmd.strip_prefix('G') {
+            let Some(insp) = machine.inspector() else {
+                return Ok(RspAction::Reply(String::from("E01")));
+            };
+            let bytes = match hex_to_bytes(hex_data) {
+                Ok(b) => b,
+                Err(_) => return Ok(RspAction::Reply(String::from("E02"))),
+            };
+            let regs = insp.read_registers(0);
+            let mut offset = 0usize;
+            for r in regs {
+                let nbytes = ((r.bits as usize).max(8)).div_ceil(8).min(4);
+                if offset + nbytes > bytes.len() {
+                    break;
+                }
+                let mut val_bytes = [0u8; 4];
+                val_bytes[..nbytes].copy_from_slice(&bytes[offset..offset + nbytes]);
+                let val = u32::from_le_bytes(val_bytes);
+                insp.write_register(0, &r.name, val);
+                offset += nbytes;
+            }
+            return Ok(RspAction::Reply(String::from("OK")));
+        }
+
+        // Read single register (`p<n>`)
+        if let Some(idx_hex) = cmd.strip_prefix('p') {
+            let Some(insp) = machine.inspector() else {
+                return Ok(RspAction::Reply(String::from("E01")));
+            };
+            let Ok(idx) = usize::from_str_radix(idx_hex, 16) else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let regs = insp.read_registers(0);
+            if let Some(r) = regs.get(idx) {
+                let nbytes = ((r.bits as usize).max(8)).div_ceil(8).min(4);
+                let le = r.value.to_le_bytes();
+                return Ok(RspAction::Reply(bytes_to_hex_lower(&le[..nbytes])));
+            }
+            return Ok(RspAction::Reply(String::from("E03")));
+        }
+
+        // Write single register (`P<n>=<hex>`)
+        if let Some(rest) = cmd.strip_prefix('P') {
+            let Some(insp) = machine.inspector() else {
+                return Ok(RspAction::Reply(String::from("E01")));
+            };
+            let Some((idx_hex, val_hex)) = rest.split_once('=') else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let Ok(idx) = usize::from_str_radix(idx_hex, 16) else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let Ok(bytes) = hex_to_bytes(val_hex) else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let regs = insp.read_registers(0);
+            if let Some(r) = regs.get(idx) {
+                let mut le = [0u8; 4];
+                let n = bytes.len().min(4);
+                le[..n].copy_from_slice(&bytes[..n]);
+                let val = u32::from_le_bytes(le);
+                if insp.write_register(0, &r.name, val) {
+                    return Ok(RspAction::Reply(String::from("OK")));
+                }
+            }
+            return Ok(RspAction::Reply(String::from("E03")));
+        }
+
+        // Read memory (`m<addr>,<len>`)
+        if let Some(rest) = cmd.strip_prefix('m') {
+            let Some(insp) = machine.inspector() else {
+                return Ok(RspAction::Reply(String::from("E01")));
+            };
+            let Some((addr_s, len_s)) = rest.split_once(',') else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let Ok(addr) = u32::from_str_radix(addr_s, 16) else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let Ok(len) = usize::from_str_radix(len_s, 16) else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let capped = len.min(2048);
+            let mut buf = vec![0u8; capped];
+            let read = read_cpu_memory(insp, addr, &mut buf);
+            return Ok(RspAction::Reply(bytes_to_hex_lower(&buf[..read])));
+        }
+
+        // Write memory (`M<addr>,<len>:<hex>`)
+        if let Some(rest) = cmd.strip_prefix('M') {
+            let Some(insp) = machine.inspector() else {
+                return Ok(RspAction::Reply(String::from("E01")));
+            };
+            let Some((head, hex_data)) = rest.split_once(':') else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let Some((addr_s, _len_s)) = head.split_once(',') else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let Ok(addr) = u32::from_str_radix(addr_s, 16) else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let Ok(data) = hex_to_bytes(hex_data) else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let written = write_cpu_memory(insp, addr, &data);
+            if written == data.len() {
+                return Ok(RspAction::Reply(String::from("OK")));
+            }
+            return Ok(RspAction::Reply(String::from("E04")));
+        }
+
+        // Single step (`s` or `s<addr>`)
+        if cmd == "s" || cmd.starts_with('s') {
+            if cmd.len() > 1 {
+                if let Ok(addr) = u32::from_str_radix(&cmd[1..], 16) {
+                    if let Some(insp) = machine.inspector() {
+                        insp.write_register(0, "PC", addr);
+                    }
+                }
+            }
+            let mut fb = allocate_framebuffer(machine.descriptor());
+            let mut audio = NullAudioSink::new();
+            let input = InputFrame::neutral();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+            machine.step_instruction(&mut ctx, None)?;
+            return Ok(RspAction::Reply(String::from("S05")));
+        }
+
+        // Continue (`c` or `c<addr>`)
+        if cmd == "c" || cmd.starts_with('c') {
+            if cmd.len() > 1 {
+                if let Ok(addr) = u32::from_str_radix(&cmd[1..], 16) {
+                    if let Some(insp) = machine.inspector() {
+                        insp.write_register(0, "PC", addr);
+                    }
+                }
+            }
+            return Ok(RspAction::Continue);
+        }
+
+        // Insert breakpoint/watchpoint (`Z<type>,<addr>,<kind>`)
+        if let Some(rest) = cmd.strip_prefix('Z') {
+            let parts: Vec<&str> = rest.split(',').collect();
+            if parts.len() >= 2 {
+                if let (Ok(tp), Ok(addr)) =
+                    (parts[0].parse::<u8>(), u32::from_str_radix(parts[1], 16))
+                {
+                    let kind = match tp {
+                        0 | 1 => BreakpointKind::Execute,
+                        2 => BreakpointKind::Write,
+                        3 => BreakpointKind::Read,
+                        4 => BreakpointKind::ReadWrite,
+                        _ => return Ok(RspAction::Reply(String::new())),
+                    };
+                    if let Some(insp) = machine.inspector() {
+                        let id = insp.set_breakpoint(0, addr, kind);
+                        self.breakpoints.insert((tp, addr), id);
+                        return Ok(RspAction::Reply(String::from("OK")));
+                    }
+                    return Ok(RspAction::Reply(String::from("E01")));
+                }
+            }
+            return Ok(RspAction::Reply(String::from("E02")));
+        }
+
+        // Remove breakpoint/watchpoint (`z<type>,<addr>,<kind>`)
+        if let Some(rest) = cmd.strip_prefix('z') {
+            let parts: Vec<&str> = rest.split(',').collect();
+            if parts.len() >= 2 {
+                if let (Ok(tp), Ok(addr)) =
+                    (parts[0].parse::<u8>(), u32::from_str_radix(parts[1], 16))
+                {
+                    if let Some(id) = self.breakpoints.remove(&(tp, addr)) {
+                        if let Some(insp) = machine.inspector() {
+                            insp.clear_breakpoint(id);
+                        }
+                    }
+                    return Ok(RspAction::Reply(String::from("OK")));
+                }
+            }
+            return Ok(RspAction::Reply(String::from("E02")));
+        }
+
+        // Unsupported/unknown packet -> empty reply per GDB RSP specification.
+        Ok(RspAction::Reply(String::new()))
+    }
+}
+
+/// Reads one RSP packet from a byte reader (skipping `+`/`-` ACKs; returning `None` on EOF).
+fn read_rsp_packet_from_io<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<Option<Vec<u8>>, CliError> {
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {
+                if byte[0] == b'$' {
+                    break;
+                }
+                if byte[0] == 0x03 {
+                    // Ctrl-C interrupt outside continue loop -> treat as halt query.
+                    return Ok(Some(b"?".to_vec()));
+                }
+            }
+            Err(e) => return Err(CliError::Io(e)),
+        }
+    }
+
+    let mut wire = vec![b'$'];
+    loop {
+        let n = reader.read(&mut byte)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        wire.push(byte[0]);
+        if byte[0] == b'#' {
+            let mut csum = [0u8; 2];
+            reader.read_exact(&mut csum)?;
+            wire.extend_from_slice(&csum);
+            break;
+        }
+    }
+
+    match parse_rsp_packet(&wire) {
+        Ok(payload) => {
+            writer.write_all(b"+")?;
+            writer.flush()?;
+            Ok(Some(payload))
+        }
+        Err(_) => {
+            writer.write_all(b"-")?;
+            writer.flush()?;
+            Ok(Some(Vec::new()))
+        }
+    }
+}
+
+/// Runs a blocking GDB Remote Serial Protocol TCP server on `bind_addr`.
+pub fn run_gdb_server(machine: &mut dyn Machine, bind_addr: &str) -> Result<(), CliError> {
+    let listener = TcpListener::bind(bind_addr)?;
+    println!("wasmulator GDB RSP listening on {bind_addr} (waiting for client...)");
+    let (mut stream, peer) = listener.accept()?;
+    println!("GDB client connected from {peer}");
+    serve_gdb_stream(machine, &mut stream)?;
+    println!("GDB session closed cleanly.");
+    Ok(())
+}
+
+/// Serves a single connected GDB RSP TCP stream until detach, kill, or disconnect.
+pub fn serve_gdb_stream(machine: &mut dyn Machine, stream: &mut TcpStream) -> Result<(), CliError> {
+    let mut read_half = stream.try_clone()?;
+    serve_gdb_io_with_poll(machine, &mut read_half, stream, |r| {
+        let _ = r.set_read_timeout(Some(Duration::from_millis(1)));
+        let mut peek = [0u8; 1];
+        let interrupted = match r.read(&mut peek) {
+            Ok(0) => true,
+            Ok(_) if peek[0] == 0x03 => true,
+            Ok(_) => false,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                false
+            }
+            Err(_) => true,
+        };
+        let _ = r.set_read_timeout(None);
+        interrupted
+    })
+}
+
+/// Serves a GDB RSP session over arbitrary `Read` + `Write` streams (enables sandbox-safe testing).
+pub fn serve_gdb_io<R: Read, W: Write>(
+    machine: &mut dyn Machine,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    serve_gdb_io_with_poll(machine, reader, writer, |_| false)
+}
+
+fn serve_gdb_io_with_poll<R: Read, W: Write, F>(
+    machine: &mut dyn Machine,
+    reader: &mut R,
+    writer: &mut W,
+    mut poll_interrupt: F,
+) -> Result<(), CliError>
+where
+    F: FnMut(&mut R) -> bool,
+{
+    let mut session = GdbSession::new();
+    let mut fb = allocate_framebuffer(machine.descriptor());
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+
+    while let Some(payload) = read_rsp_packet_from_io(reader, writer)? {
+        if payload.is_empty() {
+            continue;
+        }
+        let cmd = String::from_utf8_lossy(&payload);
+        match session.handle_command(machine, &cmd)? {
+            RspAction::Reply(resp) => {
+                writer.write_all(&frame_rsp_packet(resp.as_bytes()))?;
+                writer.flush()?;
+            }
+            RspAction::Continue => {
+                let stop_reply = loop {
+                    let mut hit = false;
+                    for _ in 0..256 {
+                        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio)
+                            .with_present_video(false);
+                        let st = machine.step_instruction(&mut ctx, None)?;
+                        if st.hit_breakpoint.is_some() {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if hit {
+                        break "S05";
+                    }
+                    if poll_interrupt(reader) {
+                        break "S02";
+                    }
+                };
+                writer.write_all(&frame_rsp_packet(stop_reply.as_bytes()))?;
+                writer.flush()?;
+            }
+            RspAction::Detach(resp) => {
+                writer.write_all(&frame_rsp_packet(resp.as_bytes()))?;
+                writer.flush()?;
+                break;
+            }
+            RspAction::Kill => {
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Interactive CLI stepping debugger fallback when `--gdb` is omitted.
+pub fn run_interactive_repl<R: BufRead, W: Write>(
+    machine: &mut dyn Machine,
+    mut reader: R,
+    mut writer: W,
+) -> Result<(), CliError> {
+    let mut fb = allocate_framebuffer(machine.descriptor());
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+
+    writeln!(
+        writer,
+        "wasmulator interactive debugger ({}). Type 'help' for commands.",
+        machine.descriptor().display_name
+    )?;
+
+    let mut line = String::new();
+    loop {
+        write!(writer, "(wdbg) ")?;
+        writer.flush()?;
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(&cmd) = tokens.first() else {
+            continue;
+        };
+
+        match cmd {
+            "h" | "help" => {
+                writeln!(
+                    writer,
+                    "Commands:\n  s|step [N]           Step N instructions (default 1)\n  f|frame [N]          Run N video frames (default 1)\n  c|cont [max_steps]   Continue until breakpoint (default 100000)\n  r|regs               Print CPU registers\n  d|disasm [addr] [N]  Disassemble N instructions\n  x|mem <addr> [len]   Hex dump CPU memory\n  b|break <addr>       Add execute breakpoint (hex)\n  del <id>             Clear breakpoint by ID\n  bp                   List active breakpoints\n  video                Show VideoDebugSnapshot summary\n  reset                Soft reset machine\n  q|quit               Exit debugger"
+                )?;
+            }
+            "s" | "step" => {
+                let n = tokens
+                    .get(1)
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let mut total_cyc = 0u64;
+                let mut hit = None;
+                for _ in 0..n {
+                    let mut ctx =
+                        FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+                    let st = machine.step_instruction(&mut ctx, None)?;
+                    total_cyc += st.cycles_executed as u64;
+                    if st.hit_breakpoint.is_some() {
+                        hit = st.hit_breakpoint;
+                        break;
+                    }
+                }
+                writeln!(
+                    writer,
+                    "Stepped {n} instruction(s), cycles={total_cyc}, bp={hit:?}"
+                )?;
+            }
+            "f" | "frame" => {
+                let n = tokens
+                    .get(1)
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let mut last_frame = 0u64;
+                for _ in 0..n {
+                    fb.begin_frame();
+                    let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+                    let st = machine.run_frame(&mut ctx)?;
+                    last_frame = st.frame_number;
+                }
+                writeln!(writer, "Ran {n} frame(s); current frame={last_frame}")?;
+            }
+            "c" | "cont" => {
+                let limit = tokens
+                    .get(1)
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .unwrap_or(100_000);
+                let mut ran = 0u32;
+                let mut hit = None;
+                for _ in 0..limit {
+                    let mut ctx =
+                        FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+                    let st = machine.step_instruction(&mut ctx, None)?;
+                    ran += 1;
+                    if st.hit_breakpoint.is_some() {
+                        hit = st.hit_breakpoint;
+                        break;
+                    }
+                }
+                writeln!(writer, "Continued {ran} instructions; hit_bp={hit:?}")?;
+            }
+            "r" | "regs" => {
+                if let Some(insp) = machine.inspector() {
+                    let parts: Vec<String> = insp
+                        .read_registers(0)
+                        .into_iter()
+                        .map(|r| {
+                            let width = ((r.bits as usize).max(4)).div_ceil(4);
+                            format!("{}=0x{:0width$X}", r.name, r.value)
+                        })
+                        .collect();
+                    writeln!(writer, "{}", parts.join("  "))?;
+                } else {
+                    writeln!(writer, "DebugInspector unavailable")?;
+                }
+            }
+            "d" | "disasm" => {
+                if let Some(insp) = machine.inspector() {
+                    let pc = insp
+                        .read_registers(0)
+                        .into_iter()
+                        .find(|r| r.name.eq_ignore_ascii_case("PC"))
+                        .map(|r| r.value)
+                        .unwrap_or(0);
+                    let addr = tokens.get(1).and_then(|t| parse_hex_addr(t)).unwrap_or(pc);
+                    let count = tokens
+                        .get(2)
+                        .and_then(|t| t.parse::<usize>().ok())
+                        .unwrap_or(8);
+                    for dl in insp.disassemble(0, addr, count) {
+                        let bytes: Vec<String> = dl.bytes[..dl.byte_len as usize]
+                            .iter()
+                            .map(|b| format!("{b:02X}"))
+                            .collect();
+                        writeln!(
+                            writer,
+                            "  ${:04X}: {:<11} {}",
+                            dl.addr,
+                            bytes.join(" "),
+                            dl.text
+                        )?;
+                    }
+                }
+            }
+            "x" | "mem" => {
+                if let (Some(insp), Some(addr)) = (
+                    machine.inspector(),
+                    tokens.get(1).and_then(|t| parse_hex_addr(t)),
+                ) {
+                    let len = tokens
+                        .get(2)
+                        .and_then(|t| t.parse::<usize>().ok())
+                        .unwrap_or(64)
+                        .min(512);
+                    let mut buf = vec![0u8; len];
+                    let n = read_cpu_memory(insp, addr, &mut buf);
+                    for (row_idx, chunk) in buf[..n].chunks(16).enumerate() {
+                        let row_addr = addr + (row_idx * 16) as u32;
+                        let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
+                        let ascii: String = chunk
+                            .iter()
+                            .map(|&b| {
+                                if (0x20..=0x7E).contains(&b) {
+                                    b as char
+                                } else {
+                                    '.'
+                                }
+                            })
+                            .collect();
+                        writeln!(writer, "  ${row_addr:04X}: {:<47} |{ascii}|", hex.join(" "))?;
+                    }
+                } else {
+                    writeln!(writer, "Usage: mem <hex_addr> [len]")?;
+                }
+            }
+            "b" | "break" => {
+                if let (Some(insp), Some(addr)) = (
+                    machine.inspector(),
+                    tokens.get(1).and_then(|t| parse_hex_addr(t)),
+                ) {
+                    let id = insp.set_breakpoint(0, addr, BreakpointKind::Execute);
+                    writeln!(writer, "Breakpoint #{id} set at ${addr:04X}")?;
+                } else {
+                    writeln!(writer, "Usage: break <hex_addr>")?;
+                }
+            }
+            "del" => {
+                if let (Some(insp), Some(id)) = (
+                    machine.inspector(),
+                    tokens.get(1).and_then(|t| t.parse::<u32>().ok()),
+                ) {
+                    insp.clear_breakpoint(id);
+                    writeln!(writer, "Cleared breakpoint #{id}")?;
+                }
+            }
+            "bp" => {
+                if let Some(insp) = machine.inspector() {
+                    let bps = insp.list_breakpoints();
+                    if bps.is_empty() {
+                        writeln!(writer, "(no breakpoints)")?;
+                    } else {
+                        for bp in bps {
+                            writeln!(
+                                writer,
+                                "  #{} cpu={} ${:04X} {:?} enabled={}",
+                                bp.id, bp.cpu_id, bp.addr, bp.kind, bp.enabled
+                            )?;
+                        }
+                    }
+                }
+            }
+            "video" => {
+                if let Some(insp) = machine.inspector() {
+                    let v = insp.inspect_video_state();
+                    writeln!(
+                        writer,
+                        "Video frame={} scanline={} dot={} palettes={} layers={} oam={}",
+                        v.frame,
+                        v.scanline,
+                        v.dot,
+                        v.palettes_rgba.len(),
+                        v.layers.len(),
+                        v.oam_summary.len()
+                    )?;
+                }
+            }
+            "reset" => {
+                machine.reset(ResetKind::Soft);
+                writeln!(writer, "Soft reset issued.")?;
+            }
+            "q" | "quit" | "exit" => break,
+            other => writeln!(writer, "Unknown command '{other}' (type 'help')")?,
+        }
+    }
+    Ok(())
+}
+
+fn parse_hex_addr(s: &str) -> Option<u32> {
+    let t = s
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .trim_start_matches('$');
+    u32::from_str_radix(t, 16).ok()
+}
+
+/// Top-level entry point for `wasmulator debug`.
+pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(), CliError> {
+    let system = parse_system_id(&args.system)?;
+    let config = MachineLaunchConfig {
+        system,
+        media_path: args.media.clone(),
+        bios_slots: parse_bios_specs(&args.bios),
+        region: None,
+    };
+    let mut machine = factory.create(&config)?;
+    mount_launch_assets(&mut *machine, &config)?;
+    let cheats: CheatEngine = parse_cheat_specs(system, &args.cheats)?;
+    if cheats.table().has_active_cheats() {
+        machine.sync_cheats(cheats.table());
+    }
+
+    if let Some(addr) = &args.gdb {
+        run_gdb_server(&mut *machine, addr)
+    } else {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        run_interactive_repl(&mut *machine, stdin.lock(), stdout.lock())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockMachine;
+    use std::io::Cursor;
+
+    #[test]
+    fn rsp_packet_framing_checksum_and_escaping() {
+        let raw = b"OK$#}*data";
+        let framed = frame_rsp_packet(raw);
+        assert_eq!(framed[0], b'$');
+        let parsed = parse_rsp_packet(&framed).unwrap();
+        assert_eq!(parsed, raw);
+
+        // Tampering with checksum must be rejected.
+        let mut corrupt = framed.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] = if corrupt[last] == b'0' { b'1' } else { b'0' };
+        assert!(parse_rsp_packet(&corrupt).is_err());
+    }
+
+    #[test]
+    fn gdb_session_handles_regs_memory_step_breakpoints_and_detach() {
+        let mut machine = MockMachine::new();
+        let mut session = GdbSession::new();
+
+        assert_eq!(
+            session.handle_command(&mut machine, "?").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+
+        // Read all regs (A, X, Y, SP, P = 1B each; PC = 2B LE => 7 bytes = 14 hex chars)
+        let RspAction::Reply(regs_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected reply");
+        };
+        assert_eq!(regs_hex.len(), 14);
+        assert!(regs_hex.ends_with("00c0")); // PC = 0xC000 LE
+
+        // Write memory at $0010 and read it back
+        assert_eq!(
+            session.handle_command(&mut machine, "M10,2:dead").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m10,2").unwrap(),
+            RspAction::Reply(String::from("dead"))
+        );
+
+        // Set & clear software breakpoint
+        assert_eq!(
+            session.handle_command(&mut machine, "Z0,c001,1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.breakpoints.len(), 1);
+
+        // Single step advances PC from $C000 -> $C001
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.pc, 0xC001);
+
+        assert_eq!(
+            session.handle_command(&mut machine, "z0,c001,1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert!(machine.breakpoints.is_empty());
+
+        // Clean detach
+        assert_eq!(
+            session.handle_command(&mut machine, "D").unwrap(),
+            RspAction::Detach(String::from("OK"))
+        );
+    }
+
+    #[test]
+    fn interactive_repl_steps_inspects_and_quits() {
+        let mut machine = MockMachine::new();
+        let script = "regs\ndisasm C000 3\nbreak C001\nstep 1\nmem 0000 16\nvideo\nquit\n";
+        let mut out = Vec::new();
+        run_interactive_repl(&mut machine, Cursor::new(script), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("PC=0xC000"));
+        assert!(text.contains("NOP"));
+        assert!(text.contains("Breakpoint #1 set at $C001"));
+        assert!(text.contains("bp=Some(1)"));
+        assert!(text.contains("Video frame="));
+    }
+
+    #[test]
+    fn gdb_wire_session_breakpoint_continue_and_detach() {
+        let mut machine = MockMachine::new();
+        let mut client_wire = Vec::new();
+        for cmd in ["?", "qSupported", "Z0,c002,1", "c", "D"] {
+            client_wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+
+        let mut reader = Cursor::new(client_wire);
+        let mut server_wire = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut server_wire).unwrap();
+        assert_eq!(machine.pc, 0xC002);
+
+        // Parse all framed replies emitted by the stub.
+        let mut replies = Vec::new();
+        let mut idx = 0usize;
+        while idx < server_wire.len() {
+            if server_wire[idx] == b'$' {
+                let end = server_wire[idx..]
+                    .iter()
+                    .position(|&b| b == b'#')
+                    .map(|off| idx + off + 3)
+                    .unwrap();
+                let payload = parse_rsp_packet(&server_wire[idx..end]).unwrap();
+                replies.push(String::from_utf8(payload).unwrap());
+                idx = end;
+            } else {
+                idx += 1;
+            }
+        }
+
+        assert_eq!(replies.len(), 5);
+        assert_eq!(replies[0], "S05");
+        assert!(replies[1].contains("swbreak+"));
+        assert_eq!(replies[2], "OK");
+        assert_eq!(replies[3], "S05");
+        assert_eq!(replies[4], "OK");
+    }
+}

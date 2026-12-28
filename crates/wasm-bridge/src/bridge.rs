@@ -1,0 +1,883 @@
+// SPDX-License-Identifier: MIT
+//! Generic Hybrid WASM↔JS runtime bridge wrapping any `wasmulator_core_api::Machine`.
+
+use wasmulator_core_api::{
+    BlockStorage, CoreError, FrameContext, GpuCommandBuffer, InputFrame, Machine,
+    MemoryBlockStorage, NullAudioSink, OwnedFramebuffer, ResetKind, SliceAudioSink, StepStats,
+    SystemDescriptor, CANONICAL_SAMPLE_RATE_HZ, INPUT_FRAME_BYTES,
+};
+use wasmulator_runtime_common::{
+    load_machine_state, save_machine_state, CheatEngine, RewindBuffer, RewindConfig, RewindStats,
+    SchemaPolicy, WmltHeader, WmovMovie, WmovPlayer, DEFAULT_REWIND_MAX_BYTES, LRU_BLOCK_SIZE,
+};
+
+use crate::layout::{FrameRunSummary, HotBufferLayout, MemoryEpochTracker, TrackedPointers};
+
+/// Default pre-allocated audio output capacity in stereo frames (`4096` frames = `8192` `f32`s).
+pub const DEFAULT_AUDIO_RING_FRAMES: usize = 4096;
+/// Default pre-allocated 3D `GpuCommandBuffer` capacity in bytes (256 KiB) for 3D systems.
+pub const DEFAULT_GPU_CMD_CAPACITY: usize = 256 * 1024;
+
+/// Core Hybrid ABI host adapter wrapping any [`Machine`].
+///
+/// All hot buffers (`input_buf`, `framebuffer`, `audio_buf`, `gpu_cmd_buf`, `block_io_buf`) are
+/// heap-allocated once at construction so their linear-memory addresses remain stable across
+/// moves of `WasmMachineBridge` itself. `run_frame()` performs zero JS allocations and zero
+/// JSON/serde serialization.
+pub struct WasmMachineBridge<M: Machine> {
+    machine: M,
+    schema_version: u16,
+    /// Boxed fixed 64-byte `InputFrame` slot with a stable linear-memory pointer.
+    input_buf: Box<[u8; INPUT_FRAME_BYTES]>,
+    framebuffer: OwnedFramebuffer,
+    audio_buf: Vec<f32>,
+    audio_sample_rate_hz: u32,
+    gpu_cmd_buf: GpuCommandBuffer,
+    block_io_buf: Vec<u8>,
+    cheats: CheatEngine,
+    rewind: RewindBuffer,
+    movie_recorder: Option<WmovMovie>,
+    movie_player: Option<WmovPlayer>,
+    last_frame: FrameRunSummary,
+    epoch_tracker: MemoryEpochTracker,
+}
+
+impl<M: Machine> WasmMachineBridge<M> {
+    /// Initializes all pre-allocated linear-memory hot buffers from `machine.descriptor()`.
+    pub fn new(machine: M, schema_version: u16) -> Self {
+        let desc = machine.descriptor();
+        let framebuffer = match desc.displays {
+            [d0] => OwnedFramebuffer::new_single(d0.max_width, d0.max_height),
+            [d0, d1, ..] => OwnedFramebuffer::new_dual(
+                (d0.max_width, d0.max_height),
+                (d1.max_width, d1.max_height),
+            ),
+            [] => OwnedFramebuffer::new_single(256, 240),
+        };
+
+        let gpu_cap = if desc.supports_gpu_3d {
+            DEFAULT_GPU_CMD_CAPACITY
+        } else {
+            64
+        };
+        let gpu_cmd_buf = GpuCommandBuffer::with_capacity(gpu_cap);
+        let input_buf = Box::new([0u8; INPUT_FRAME_BYTES]);
+        let audio_buf = vec![0.0f32; DEFAULT_AUDIO_RING_FRAMES * 2];
+        let block_io_buf = vec![0u8; LRU_BLOCK_SIZE];
+
+        let rewind = RewindBuffer::new(RewindConfig {
+            enabled: desc.supports_save_state,
+            stride: desc.default_rewind_stride.max(1),
+            max_bytes: DEFAULT_REWIND_MAX_BYTES,
+            schema_version,
+        });
+
+        let ptrs = TrackedPointers {
+            input: input_buf.as_ptr() as usize,
+            video0: framebuffer.buffer(0).map_or(0, |b| b.as_ptr() as usize),
+            video1: framebuffer.buffer(1).map_or(0, |b| b.as_ptr() as usize),
+            audio: audio_buf.as_ptr() as usize,
+            gpu_cmd: gpu_cmd_buf.as_ptr() as usize,
+            block_io: block_io_buf.as_ptr() as usize,
+        };
+
+        let mut bridge = Self {
+            machine,
+            schema_version,
+            input_buf,
+            framebuffer,
+            audio_buf,
+            audio_sample_rate_hz: CANONICAL_SAMPLE_RATE_HZ,
+            gpu_cmd_buf,
+            block_io_buf,
+            cheats: CheatEngine::new(),
+            rewind,
+            movie_recorder: None,
+            movie_player: None,
+            last_frame: FrameRunSummary::default(),
+            epoch_tracker: MemoryEpochTracker::new(ptrs),
+        };
+        bridge.last_frame.memory_epoch = bridge.epoch_tracker.epoch();
+        bridge
+    }
+
+    #[inline]
+    pub fn machine(&self) -> &M {
+        &self.machine
+    }
+
+    #[inline]
+    pub fn machine_mut(&mut self) -> &mut M {
+        &mut self.machine
+    }
+
+    #[inline]
+    pub fn descriptor(&self) -> &'static SystemDescriptor {
+        self.machine.descriptor()
+    }
+
+    /// Control plane: returns static [`SystemDescriptor`] serialized as JSON.
+    pub fn descriptor_json(&self) -> String {
+        serde_json::to_string(self.machine.descriptor()).unwrap_or_else(|_| String::from("{}"))
+    }
+
+    fn current_ptrs(&self) -> TrackedPointers {
+        TrackedPointers {
+            input: self.input_buf.as_ptr() as usize,
+            video0: self
+                .framebuffer
+                .buffer(0)
+                .map_or(0, |b| b.as_ptr() as usize),
+            video1: self
+                .framebuffer
+                .buffer(1)
+                .map_or(0, |b| b.as_ptr() as usize),
+            audio: self.audio_buf.as_ptr() as usize,
+            gpu_cmd: self.gpu_cmd_buf.as_ptr() as usize,
+            block_io: self.block_io_buf.as_ptr() as usize,
+        }
+    }
+
+    /// Checks for WASM linear memory growth (`memory.grow`) or pointer relocation and returns the
+    /// current monotonic `memory_epoch`.
+    #[inline]
+    pub fn memory_epoch(&mut self) -> u32 {
+        let ptrs = self.current_ptrs();
+        self.epoch_tracker.refresh(ptrs)
+    }
+
+    /// Returns all hot linear-memory buffer pointers, capacities, and current `memory_epoch`.
+    pub fn hot_buffer_layout(&mut self) -> HotBufferLayout {
+        let epoch = self.memory_epoch();
+        let v0 = self.framebuffer.buffer(0).unwrap_or(&[]);
+        let v1 = self.framebuffer.buffer(1).unwrap_or(&[]);
+        HotBufferLayout {
+            memory_epoch: epoch,
+            input_ptr: self.input_buf.as_ptr() as u32,
+            input_len: INPUT_FRAME_BYTES as u32,
+            video0_ptr: v0.as_ptr() as u32,
+            video0_capacity_bytes: v0.len() as u32,
+            video1_ptr: v1.as_ptr() as u32,
+            video1_capacity_bytes: v1.len() as u32,
+            audio_ptr: self.audio_buf.as_ptr() as u32,
+            audio_capacity_samples: self.audio_buf.len() as u32,
+            gpu_cmd_ptr: self.gpu_cmd_buf.as_ptr() as u32,
+            gpu_cmd_capacity_bytes: self.gpu_cmd_buf.capacity() as u32,
+            block_io_ptr: self.block_io_buf.as_ptr() as u32,
+            block_io_capacity_bytes: self.block_io_buf.len() as u32,
+        }
+    }
+
+    pub fn hot_buffer_layout_json(&mut self) -> String {
+        let layout = self.hot_buffer_layout();
+        serde_json::to_string(&layout).unwrap_or_else(|_| String::from("{}"))
+    }
+
+    // --- Raw Linear Memory Pointer Accessors (Hot Data Plane) ---
+
+    #[inline]
+    pub fn input_buffer_ptr(&self) -> u32 {
+        self.input_buf.as_ptr() as u32
+    }
+
+    #[inline]
+    pub const fn input_buffer_len(&self) -> u32 {
+        INPUT_FRAME_BYTES as u32
+    }
+
+    #[inline]
+    pub fn input_buffer_mut(&mut self) -> &mut [u8; INPUT_FRAME_BYTES] {
+        &mut self.input_buf
+    }
+
+    #[inline]
+    pub fn video_buffer_ptr(&self, display_id: u8) -> u32 {
+        self.framebuffer
+            .buffer(display_id)
+            .map_or(0, |b| b.as_ptr() as u32)
+    }
+
+    #[inline]
+    pub fn video_buffer_len(&self, display_id: u8) -> u32 {
+        self.framebuffer
+            .buffer(display_id)
+            .map_or(0, |b| b.len() as u32)
+    }
+
+    #[inline]
+    pub fn video_width(&self, display_id: u8) -> u16 {
+        self.framebuffer.meta(display_id).map_or(0, |m| m.width)
+    }
+
+    #[inline]
+    pub fn video_height(&self, display_id: u8) -> u16 {
+        self.framebuffer.meta(display_id).map_or(0, |m| m.height)
+    }
+
+    #[inline]
+    pub fn video_format(&self, display_id: u8) -> u8 {
+        self.framebuffer
+            .meta(display_id)
+            .map_or(0, |m| m.format as u8)
+    }
+
+    #[inline]
+    pub fn video_field(&self, display_id: u8) -> u8 {
+        self.framebuffer
+            .meta(display_id)
+            .map_or(0, |m| m.field as u8)
+    }
+
+    #[inline]
+    pub fn audio_buffer_ptr(&self) -> u32 {
+        self.audio_buf.as_ptr() as u32
+    }
+
+    #[inline]
+    pub fn audio_buffer_capacity_samples(&self) -> u32 {
+        self.audio_buf.len() as u32
+    }
+
+    #[inline]
+    pub const fn audio_samples_written(&self) -> u32 {
+        self.last_frame.audio_samples_written
+    }
+
+    #[inline]
+    pub fn audio_output_slice(&self) -> &[f32] {
+        let n = (self.last_frame.audio_samples_written as usize).min(self.audio_buf.len());
+        &self.audio_buf[..n]
+    }
+
+    #[inline]
+    pub fn gpu_cmd_buffer_ptr(&self) -> u32 {
+        self.gpu_cmd_buf.as_ptr() as u32
+    }
+
+    #[inline]
+    pub fn gpu_cmd_buffer_len(&self) -> u32 {
+        self.last_frame.gpu_command_bytes
+    }
+
+    #[inline]
+    pub fn block_io_buffer_ptr(&self) -> u32 {
+        self.block_io_buf.as_ptr() as u32
+    }
+
+    #[inline]
+    pub fn block_io_buffer_len(&self) -> u32 {
+        self.block_io_buf.len() as u32
+    }
+
+    #[inline]
+    pub const fn last_frame_summary(&self) -> FrameRunSummary {
+        self.last_frame
+    }
+
+    #[inline]
+    pub fn set_audio_sample_rate_hz(&mut self, sample_rate_hz: u32) {
+        self.audio_sample_rate_hz = sample_rate_hz.clamp(8_000, 192_000);
+    }
+
+    // --- Lifecycle & Media Control Plane ---
+
+    pub fn reset(&mut self, hard: bool) {
+        self.machine.reset(if hard {
+            ResetKind::Hard
+        } else {
+            ResetKind::Soft
+        });
+        self.rewind.clear();
+        self.last_frame.frame_number = 0;
+        self.memory_epoch();
+    }
+
+    pub fn mount_media_bytes(
+        &mut self,
+        slot_id: u8,
+        bytes: Vec<u8>,
+        writable: bool,
+    ) -> Result<(), CoreError> {
+        let storage = if writable {
+            MemoryBlockStorage::new_writable(bytes)
+        } else {
+            MemoryBlockStorage::new_read_only(bytes)
+        };
+        self.mount_media_storage(slot_id, Box::new(storage))
+    }
+
+    pub fn mount_media_storage(
+        &mut self,
+        slot_id: u8,
+        storage: Box<dyn BlockStorage>,
+    ) -> Result<(), CoreError> {
+        self.machine.mount_media(slot_id, storage)?;
+        self.rewind.clear();
+        self.machine.sync_cheats(self.cheats.table());
+        self.memory_epoch();
+        Ok(())
+    }
+
+    pub fn eject_media(&mut self, slot_id: u8) -> Result<(), CoreError> {
+        self.machine.eject_media(slot_id)?;
+        self.rewind.clear();
+        self.memory_epoch();
+        Ok(())
+    }
+
+    pub fn mount_firmware(&mut self, slot_id: &str, bytes: Vec<u8>) -> Result<(), CoreError> {
+        self.machine.mount_firmware(slot_id, bytes)?;
+        self.memory_epoch();
+        Ok(())
+    }
+
+    pub fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+        self.machine.flush_persistent_storage()
+    }
+
+    // --- Hot Per-Frame Execution Path ---
+
+    /// Executes exactly one native emulated frame using the pre-allocated linear-memory buffers.
+    ///
+    /// Performs zero JS heap allocations and zero JSON/serde crossings. Returns the number of
+    /// 48 kHz (or host-rate) stereo audio frames written into `audio_buffer_ptr`.
+    pub fn run_frame(
+        &mut self,
+        drc_fill_ratio: f32,
+        present_video: bool,
+    ) -> Result<u32, CoreError> {
+        let input = if let Some(player) = self.movie_player.as_mut() {
+            if let Some(frame_input) = player.next_frame() {
+                frame_input
+            } else {
+                self.movie_player = None;
+                InputFrame::from_bytes(&self.input_buf)
+            }
+        } else {
+            InputFrame::from_bytes(&self.input_buf)
+        };
+
+        if let Some(rec) = self.movie_recorder.as_mut() {
+            rec.push_frame(input);
+        }
+
+        // Zero-hot-loop-cost cheats: apply RAM cheats at frame boundary and sync CoW ROM table.
+        if self.cheats.table().has_active_cheats() {
+            if let Some(insp) = self.machine.inspector() {
+                self.cheats.apply_frame_to_inspector(insp);
+            }
+        }
+        self.machine.sync_cheats(self.cheats.table());
+
+        self.framebuffer.begin_frame();
+        let supports_3d = self.machine.descriptor().supports_gpu_3d;
+        if supports_3d {
+            self.gpu_cmd_buf.clear();
+        }
+
+        let (stats, audio_samples_written) = {
+            let mut audio_sink = SliceAudioSink::new(
+                &mut self.audio_buf,
+                self.audio_sample_rate_hz,
+                drc_fill_ratio,
+            );
+            let mut ctx = FrameContext::new(&input, &mut self.framebuffer, &mut audio_sink)
+                .with_present_video(present_video);
+            if supports_3d {
+                ctx.gpu_commands = Some(&mut self.gpu_cmd_buf);
+            }
+            let stats = self.machine.run_frame(&mut ctx)?;
+            (stats, audio_sink.written_samples() as u32)
+        };
+
+        if self.rewind.config().enabled && self.machine.descriptor().supports_save_state {
+            // Best-effort rewind snapshot; never breaks gameplay if serialization is disabled.
+            let _ = self
+                .rewind
+                .record_machine_frame(&mut self.machine, stats.frame_number, input);
+        }
+
+        let epoch = self.memory_epoch();
+        let m0 = self.framebuffer.meta(0).unwrap_or_default();
+        let m1 = self.framebuffer.meta(1).unwrap_or_default();
+        let gpu_bytes = if supports_3d && !self.gpu_cmd_buf.is_empty() {
+            self.gpu_cmd_buf.len() as u32
+        } else {
+            stats.gpu_command_bytes
+        };
+
+        self.last_frame = FrameRunSummary {
+            frame_number: stats.frame_number,
+            cycles_executed: stats.cycles_executed,
+            instructions_executed: stats.instructions_executed,
+            audio_frames_produced: audio_samples_written / 2,
+            audio_samples_written,
+            gpu_command_bytes: gpu_bytes,
+            video0_width: m0.width,
+            video0_height: m0.height,
+            video0_format: m0.format as u8,
+            video0_field: m0.field as u8,
+            video0_updated: m0.presented,
+            video1_width: m1.width,
+            video1_height: m1.height,
+            video1_format: m1.format as u8,
+            video1_field: m1.field as u8,
+            video1_updated: m1.presented,
+            persistent_dirty: stats.persistent_dirty,
+            memory_epoch: epoch,
+        };
+
+        Ok(self.last_frame.audio_frames_produced)
+    }
+
+    // --- SaveState (`WMLT`) ---
+
+    pub fn save_state_wmlt(&self, compress: bool) -> Result<Vec<u8>, CoreError> {
+        save_machine_state(&self.machine, self.schema_version, compress)
+    }
+
+    pub fn load_state_wmlt(
+        &mut self,
+        bytes: &[u8],
+        verify_fingerprint: bool,
+    ) -> Result<WmltHeader, CoreError> {
+        let header = load_machine_state(
+            &mut self.machine,
+            bytes,
+            self.schema_version,
+            SchemaPolicy::StrictExact,
+            verify_fingerprint,
+        )?;
+        self.rewind.clear();
+        self.memory_epoch();
+        Ok(header)
+    }
+
+    // --- Cheats ---
+
+    pub fn add_cheat(&mut self, name: &str, code: &str) -> Result<u32, String> {
+        let sys_id = self.machine.descriptor().id;
+        let id = self
+            .cheats
+            .parse_and_add(sys_id, name, code)
+            .map_err(|e| e.to_string())?;
+        self.machine.sync_cheats(self.cheats.table());
+        Ok(id)
+    }
+
+    pub fn remove_cheat(&mut self, id: u32) -> bool {
+        let removed = self.cheats.table_mut().remove(id);
+        if removed {
+            self.machine.sync_cheats(self.cheats.table());
+        }
+        removed
+    }
+
+    pub fn set_cheat_enabled(&mut self, id: u32, enabled: bool) -> bool {
+        let found = self.cheats.table_mut().set_enabled(id, enabled);
+        if found {
+            self.machine.sync_cheats(self.cheats.table());
+        }
+        found
+    }
+
+    pub fn clear_cheats(&mut self) {
+        self.cheats.table_mut().clear();
+        self.machine.sync_cheats(self.cheats.table());
+    }
+
+    pub fn cheats_json(&self) -> String {
+        serde_json::to_string(self.cheats.table()).unwrap_or_else(|_| String::from("{}"))
+    }
+
+    // --- Rewind ---
+
+    pub fn set_rewind_config(&mut self, enabled: bool, max_mb: u32, stride: u8) {
+        let max_bytes = (max_mb.max(1) as usize).saturating_mul(1024 * 1024);
+        self.rewind.set_config(RewindConfig {
+            enabled,
+            stride,
+            max_bytes,
+            schema_version: self.schema_version,
+        });
+        self.memory_epoch();
+    }
+
+    pub fn rewind_frames(&mut self, count: usize) -> Result<u64, String> {
+        let landed = self
+            .rewind
+            .rewind_frames(count, &mut self.machine, &mut self.framebuffer)
+            .map_err(|e| e.to_string())?;
+        self.last_frame.frame_number = landed;
+        self.last_frame.audio_samples_written = 0;
+        self.last_frame.audio_frames_produced = 0;
+        self.last_frame.memory_epoch = self.memory_epoch();
+        Ok(landed)
+    }
+
+    pub fn rewind_stats(&self) -> RewindStats {
+        self.rewind.stats()
+    }
+
+    pub fn rewind_memory_bytes(&self) -> usize {
+        self.rewind.memory_usage_bytes()
+    }
+
+    // --- Movie (`WMOV`) ---
+
+    pub fn start_movie_recording(&mut self, embed_initial_state: bool) -> Result<(), CoreError> {
+        let sys_id = self.machine.descriptor().id;
+        let fp = self.machine.media_fingerprint();
+        let mut movie = WmovMovie::new(sys_id, fp);
+        movie.set_cheat_hash(self.cheats.active_table_hash());
+        if embed_initial_state {
+            let state = self.save_state_wmlt(true)?;
+            movie.set_initial_state(state);
+        }
+        self.movie_recorder = Some(movie);
+        Ok(())
+    }
+
+    pub fn stop_movie_recording(&mut self) -> Result<Vec<u8>, String> {
+        let movie = self
+            .movie_recorder
+            .take()
+            .ok_or_else(|| String::from("no active movie recording"))?;
+        movie.encode().map_err(|e| e.to_string())
+    }
+
+    pub fn load_movie_bytes(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        let movie = WmovMovie::decode(bytes).map_err(|e| e.to_string())?;
+        let total = movie.total_frames();
+        if let Some(init_state) = movie.initial_state.as_deref() {
+            self.load_state_wmlt(init_state, false)
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.reset(true);
+        }
+        self.movie_player = Some(WmovPlayer::new(movie));
+        Ok(total)
+    }
+
+    pub fn stop_movie_playback(&mut self) {
+        self.movie_player = None;
+    }
+
+    // --- Debug / Inspector Control Plane ---
+
+    pub fn step_instruction(&mut self) -> Result<StepStats, CoreError> {
+        let input = InputFrame::from_bytes(&self.input_buf);
+        let mut audio = NullAudioSink::new();
+        let mut ctx = FrameContext::new(&input, &mut self.framebuffer, &mut audio);
+        let stats = self.machine.step_instruction(&mut ctx, None)?;
+        self.memory_epoch();
+        Ok(stats)
+    }
+
+    pub fn step_cycles(&mut self, max_cycles: u32) -> Result<StepStats, CoreError> {
+        let input = InputFrame::from_bytes(&self.input_buf);
+        let mut audio = NullAudioSink::new();
+        let mut ctx = FrameContext::new(&input, &mut self.framebuffer, &mut audio);
+        let stats = self.machine.step_cycles(max_cycles, &mut ctx)?;
+        self.memory_epoch();
+        Ok(stats)
+    }
+
+    pub fn debug_registers_json(&mut self, cpu_id: u8) -> String {
+        match self.machine.inspector() {
+            Some(insp) => {
+                let regs = insp.read_registers(cpu_id);
+                serde_json::to_string(&regs).unwrap_or_else(|_| String::from("[]"))
+            }
+            None => String::from("[]"),
+        }
+    }
+
+    pub fn debug_disassemble_json(&mut self, cpu_id: u8, addr: u32, count: usize) -> String {
+        match self.machine.inspector() {
+            Some(insp) => {
+                let lines = insp.disassemble(cpu_id, addr, count);
+                serde_json::to_string(&lines).unwrap_or_else(|_| String::from("[]"))
+            }
+            None => String::from("[]"),
+        }
+    }
+
+    pub fn debug_memory_regions_json(&mut self) -> String {
+        match self.machine.inspector() {
+            Some(insp) => {
+                serde_json::to_string(insp.memory_regions()).unwrap_or_else(|_| String::from("[]"))
+            }
+            None => String::from("[]"),
+        }
+    }
+
+    pub fn debug_read_memory(&mut self, region_id: u8, offset: u32, len: usize) -> Vec<u8> {
+        match self.machine.inspector() {
+            Some(insp) => {
+                let mut out = vec![0u8; len.min(1024 * 1024)];
+                let n = insp.read_memory(region_id, offset, &mut out);
+                out.truncate(n);
+                out
+            }
+            None => Vec::new(),
+        }
+    }
+
+    pub fn debug_write_memory(&mut self, region_id: u8, offset: u32, data: &[u8]) -> usize {
+        match self.machine.inspector() {
+            Some(insp) => insp.write_memory(region_id, offset, data),
+            None => 0,
+        }
+    }
+
+    pub fn debug_video_snapshot_json(&mut self) -> String {
+        match self.machine.inspector() {
+            Some(insp) => {
+                let snap = insp.inspect_video_state();
+                serde_json::to_string(&snap).unwrap_or_else(|_| String::from("{}"))
+            }
+            None => String::from("{}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmulator_core_api::{
+        BreakpointKind, CheatTable, DebugInspector, DebugProbe, DisasmLine, DisplayDescriptor,
+        FrameStats, GpuCommandOpcode, InterlaceField, MemoryRegionDesc, PixelFormat, RegisterEntry,
+        SaveStateReader, SaveStateWriter, ShaderPipelineId, SystemId, VideoDebugSnapshot,
+    };
+
+    static DUAL_3D_DESC: SystemDescriptor = SystemDescriptor {
+        id: SystemId::Nds,
+        display_name: "MOCK-NDS",
+        native_fps_num: 33_513_982,
+        native_fps_den: 560_190,
+        displays: &[
+            DisplayDescriptor {
+                id: 0,
+                label: "Top",
+                max_width: 256,
+                max_height: 192,
+                par_num: 1,
+                par_den: 1,
+                aspect_num: 4,
+                aspect_den: 3,
+                touch_capable: false,
+            },
+            DisplayDescriptor {
+                id: 1,
+                label: "Bottom",
+                max_width: 256,
+                max_height: 192,
+                par_num: 1,
+                par_den: 1,
+                aspect_num: 4,
+                aspect_den: 3,
+                touch_capable: true,
+            },
+        ],
+        input_ports: &[],
+        media_slots: &[],
+        firmware_slots: &[],
+        supports_gpu_3d: true,
+        supports_save_state: true,
+        default_rewind_stride: 4,
+    };
+
+    static REGIONS: &[MemoryRegionDesc] = &[MemoryRegionDesc {
+        id: 0,
+        name: "WRAM",
+        base_addr: 0,
+        size: 64,
+        writable: true,
+    }];
+
+    struct Dual3dMock {
+        frame: u64,
+        wram: [u8; 64],
+    }
+
+    impl DebugInspector for Dual3dMock {
+        fn cpu_count(&self) -> u8 {
+            2
+        }
+        fn read_registers(&self, cpu_id: u8) -> Vec<RegisterEntry> {
+            vec![RegisterEntry::new(
+                "R15",
+                if cpu_id == 0 {
+                    0x0200_0000
+                } else {
+                    0x0380_0000
+                },
+                32,
+            )]
+        }
+        fn disassemble(&self, _: u8, addr: u32, count: usize) -> Vec<DisasmLine> {
+            (0..count)
+                .map(|i| DisasmLine {
+                    addr: addr + (i as u32) * 4,
+                    bytes: [0; 8],
+                    byte_len: 4,
+                    text: String::from("NOP"),
+                })
+                .collect()
+        }
+        fn memory_regions(&self) -> &'static [MemoryRegionDesc] {
+            REGIONS
+        }
+        fn read_memory(&self, region_id: u8, offset: u32, out: &mut [u8]) -> usize {
+            if region_id != 0 || offset as usize >= self.wram.len() {
+                return 0;
+            }
+            let n = out.len().min(self.wram.len() - offset as usize);
+            out[..n].copy_from_slice(&self.wram[offset as usize..offset as usize + n]);
+            n
+        }
+        fn write_memory(&mut self, region_id: u8, offset: u32, data: &[u8]) -> usize {
+            if region_id != 0 || offset as usize >= self.wram.len() {
+                return 0;
+            }
+            let n = data.len().min(self.wram.len() - offset as usize);
+            self.wram[offset as usize..offset as usize + n].copy_from_slice(&data[..n]);
+            n
+        }
+        fn inspect_video_state(&self) -> VideoDebugSnapshot {
+            VideoDebugSnapshot {
+                frame: self.frame,
+                ..VideoDebugSnapshot::default()
+            }
+        }
+        fn set_breakpoint(&mut self, _: u8, _: u32, _: BreakpointKind) -> u32 {
+            1
+        }
+        fn clear_breakpoint(&mut self, _: u32) {}
+    }
+
+    impl Machine for Dual3dMock {
+        fn descriptor(&self) -> &'static SystemDescriptor {
+            &DUAL_3D_DESC
+        }
+        fn reset(&mut self, _: ResetKind) {
+            self.frame = 0;
+            self.wram.fill(0);
+        }
+        fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+            self.frame += 1;
+            ctx.video.present(
+                0,
+                256,
+                192,
+                PixelFormat::Rgba8888,
+                InterlaceField::Progressive,
+            );
+            ctx.video.present(
+                1,
+                256,
+                192,
+                PixelFormat::Rgba8888,
+                InterlaceField::Progressive,
+            );
+            if let Some(gpu) = ctx.gpu_commands.as_deref_mut() {
+                gpu.push_begin_pass(0, 1, 0xFF00_0000, 1.0);
+                gpu.push_bind_pipeline(ShaderPipelineId::Nds3d, 0);
+                gpu.push_draw_arrays(3, 0, 12);
+                gpu.push_end_pass();
+            }
+            Ok(FrameStats {
+                frame_number: self.frame,
+                video_updated: true,
+                ..FrameStats::default()
+            })
+        }
+        fn step_cycles(
+            &mut self,
+            c: u32,
+            _: &mut FrameContext<'_>,
+        ) -> Result<StepStats, CoreError> {
+            Ok(StepStats {
+                cycles_executed: c,
+                ..StepStats::default()
+            })
+        }
+        fn step_instruction(
+            &mut self,
+            _: &mut FrameContext<'_>,
+            _: Option<&mut dyn DebugProbe>,
+        ) -> Result<StepStats, CoreError> {
+            Ok(StepStats {
+                cycles_executed: 4,
+                instructions_executed: 1,
+                ..StepStats::default()
+            })
+        }
+        fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+            writer.write_section_bytes("WRAM", 1, &self.wram)?;
+            Ok(())
+        }
+        fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+            let (_, data) = reader.read_section_bytes("WRAM")?;
+            self.wram.copy_from_slice(data);
+            Ok(())
+        }
+        fn take_dirty_pages(&mut self, out: &mut [u64]) {
+            out.fill(0);
+        }
+        fn sync_cheats(&mut self, _: &CheatTable) {}
+        fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn inspector(&mut self) -> Option<&mut dyn DebugInspector> {
+            Some(self)
+        }
+    }
+
+    #[test]
+    fn dual_screen_3d_gpu_commands_and_inspector_ram_cheats() {
+        let mut bridge = WasmMachineBridge::new(
+            Dual3dMock {
+                frame: 0,
+                wram: [0; 64],
+            },
+            1,
+        );
+        let layout = bridge.hot_buffer_layout();
+        assert_eq!(layout.video0_capacity_bytes, 256 * 192 * 4);
+        assert_eq!(layout.video1_capacity_bytes, 256 * 192 * 4);
+        assert!(layout.gpu_cmd_capacity_bytes >= DEFAULT_GPU_CMD_CAPACITY as u32);
+
+        // Add raw RAM cheat writing 0x77 to WRAM offset 0x10 at frame boundary.
+        bridge.add_cheat("HP", "0010:8:77").unwrap();
+        bridge.run_frame(0.5, true).unwrap();
+
+        assert_eq!(bridge.debug_read_memory(0, 0x10, 1), vec![0x77]);
+        assert!(bridge.gpu_cmd_buffer_len() > 12);
+        let ops: Vec<GpuCommandOpcode> = bridge.gpu_cmd_buf.iter().map(|c| c.opcode).collect();
+        assert_eq!(
+            ops,
+            vec![
+                GpuCommandOpcode::BeginPass,
+                GpuCommandOpcode::BindPipeline,
+                GpuCommandOpcode::DrawArrays,
+                GpuCommandOpcode::EndPass,
+            ]
+        );
+        assert!(bridge.debug_registers_json(0).contains("R15"));
+        assert!(bridge
+            .debug_disassemble_json(0, 0x0200_0000, 2)
+            .contains("NOP"));
+        assert!(bridge.debug_memory_regions_json().contains("WRAM"));
+        assert!(bridge.debug_video_snapshot_json().contains("\"frame\":1"));
+        assert_eq!(bridge.step_instruction().unwrap().instructions_executed, 1);
+        assert_eq!(bridge.step_cycles(128).unwrap().cycles_executed, 128);
+    }
+}

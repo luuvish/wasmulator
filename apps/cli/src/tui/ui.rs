@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: MIT
+//! Ratatui 4-panel dashboard renderer for `wasmulator tui`.
+
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::Frame;
+
+use crate::media_io::surface_to_rgba;
+use crate::tui::graphics::{GraphicsProtocol, HalfBlockViewport};
+use crate::tui::state::TuiApp;
+
+/// Layout geometry returned by [`draw_tui`] so Kitty/Sixel protocols can flush into the viewport.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct UiLayoutMeta {
+    pub viewport_inner: Option<Rect>,
+}
+
+/// Renders the entire Full Terminal TUI frame (header, 1-to-4 toggleable panels, footer, help).
+pub fn draw_tui(frame: &mut Frame<'_>, app: &TuiApp) -> UiLayoutMeta {
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(8),
+            Constraint::Length(2),
+        ])
+        .split(frame.area());
+
+    render_header_bar(frame, root[0], app);
+
+    let mut meta = UiLayoutMeta::default();
+    let vis = app.panels_visible;
+    let left_any = vis[0] || vis[2];
+    let right_any = vis[1] || vis[3];
+
+    if left_any && right_any {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(root[1]);
+        render_column_pair(frame, cols[0], vis[0], vis[2], app, true, &mut meta);
+        render_column_pair(frame, cols[1], vis[1], vis[3], app, false, &mut meta);
+    } else if left_any {
+        render_column_pair(frame, root[1], vis[0], vis[2], app, true, &mut meta);
+    } else {
+        render_column_pair(frame, root[1], vis[1], vis[3], app, false, &mut meta);
+    }
+
+    render_footer(frame, root[2], app);
+
+    if app.show_help {
+        render_help_modal(frame, frame.area());
+    }
+
+    meta
+}
+
+fn render_column_pair(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    top_vis: bool,
+    bot_vis: bool,
+    app: &TuiApp,
+    is_left: bool,
+    meta: &mut UiLayoutMeta,
+) {
+    match (top_vis, bot_vis) {
+        (true, true) => {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+                .split(area);
+            if is_left {
+                meta.viewport_inner = render_viewport_panel(frame, rows[0], app);
+                render_memory_cheat_panel(frame, rows[1], app);
+            } else {
+                render_cpu_panel(frame, rows[0], app);
+                render_video_panel(frame, rows[1], app);
+            }
+        }
+        (true, false) => {
+            if is_left {
+                meta.viewport_inner = render_viewport_panel(frame, area, app);
+            } else {
+                render_cpu_panel(frame, area, app);
+            }
+        }
+        (false, true) => {
+            if is_left {
+                render_memory_cheat_panel(frame, area, app);
+            } else {
+                render_video_panel(frame, area, app);
+            }
+        }
+        (false, false) => {}
+    }
+}
+
+fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let desc = app.machine.descriptor();
+    let run_badge = if !app.running {
+        Span::styled(
+            " PAUSED ",
+            Style::default()
+                .bg(Color::Yellow)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if app.fast_forward {
+        Span::styled(
+            " FF 4x ",
+            Style::default()
+                .bg(Color::Magenta)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            " RUN ",
+            Style::default()
+                .bg(Color::Green)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+
+    let rec_badge = if app.recording_movie.is_some() {
+        Span::styled(
+            " REC ",
+            Style::default()
+                .bg(Color::Red)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::raw("")
+    };
+
+    let rw_stats = app.rewind.stats();
+    let audio_lbl = if app.audio.is_muted() {
+        "MUTE"
+    } else if app.audio.has_live_backend() {
+        "LIVE"
+    } else {
+        "STUB"
+    };
+
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" wasmulator [{}] ", desc.display_name),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        run_badge,
+        Span::raw(" "),
+        rec_badge,
+        Span::raw(format!(
+            " {} | GFX:{} | FPS:{:5.1} | {:.2}ms | Slot:{} | Rew:{}f | Aud:{} ",
+            app.media_name,
+            app.protocol.label(),
+            app.last_tick_fps,
+            app.avg_frame_ms(),
+            app.active_slot,
+            rw_stats.total_frames_rewindable,
+            audio_lbl
+        )),
+    ]);
+
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(Color::Rgb(24, 28, 36)).fg(Color::White)),
+        area,
+    );
+}
+
+/// Panel 1: Live Display Viewport + FPS / frame-time bar.
+fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Option<Rect> {
+    let title = format!(
+        " [1] Display Viewport ({}) — Frame #{} | {:.2} ms/f ",
+        app.protocol.label(),
+        app.total_frames,
+        app.avg_frame_ms()
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+
+    if app.protocol == GraphicsProtocol::HalfBlock {
+        if let (Some(meta), Some(raw)) =
+            (app.framebuffer.meta(0), app.framebuffer.presented_pixels(0))
+        {
+            if let Ok(img) =
+                surface_to_rgba(raw, meta.width, meta.height, meta.stride_bytes, meta.format)
+            {
+                frame.render_widget(
+                    HalfBlockViewport::new(&img.pixels, img.width, img.height),
+                    inner,
+                );
+            }
+        } else {
+            frame.render_widget(
+                Paragraph::new("Waiting for video frame...")
+                    .style(Style::default().fg(Color::DarkGray)),
+                inner,
+            );
+        }
+    }
+
+    Some(inner)
+}
+
+/// Panel 2: CPU Registers, Disassembly & Breakpoints (`DebugInspector`).
+fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let block = Block::default()
+        .title(" [2] CPU Registers, Disassembly & Breakpoints ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::LightBlue));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let cache = &app.inspector_cache;
+    let mut lines = Vec::new();
+
+    // Register header line(s)
+    if cache.registers.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "DebugInspector not exposed by active core",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        let mut reg_spans = Vec::new();
+        for r in &cache.registers {
+            let w = ((r.bits as usize).max(4)).div_ceil(4);
+            reg_spans.push(Span::styled(
+                format!("{}:", r.name),
+                Style::default().fg(Color::Yellow),
+            ));
+            reg_spans.push(Span::styled(
+                format!("{:0w$X} ", r.value),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(reg_spans));
+    }
+
+    lines.push(Line::from(Span::styled(
+        format!(
+            "Breakpoints ({}) [b=toggle at PC]:",
+            cache.breakpoints.len()
+        ),
+        Style::default().fg(Color::DarkGray),
+    )));
+    if !cache.breakpoints.is_empty() {
+        let bp_list: Vec<String> = cache
+            .breakpoints
+            .iter()
+            .take(6)
+            .map(|bp| format!("#{}:${:04X}", bp.id, bp.addr))
+            .collect();
+        lines.push(Line::from(Span::styled(
+            format!("  {}", bp_list.join("  ")),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    // Disassembly lines
+    for dl in &cache.disassembly {
+        let is_pc = dl.addr == cache.pc;
+        let has_bp = cache.breakpoints.iter().any(|bp| bp.addr == dl.addr);
+        let prefix = match (is_pc, has_bp) {
+            (true, true) => "*>",
+            (true, false) => "->",
+            (false, true) => "* ",
+            (false, false) => "  ",
+        };
+        let bytes_str: String = dl.bytes[..dl.byte_len as usize]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let style = if is_pc {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if has_bp {
+            Style::default().fg(Color::Red)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{prefix}${:04X}  {:<9} {}", dl.addr, bytes_str, dl.text),
+            style,
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Panel 3: Memory Hex & Interactive RAM Cheat Search.
+fn render_memory_cheat_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let region_label = app
+        .inspector_cache
+        .regions
+        .get(app.selected_region_idx)
+        .map(|r| format!("{} (${:04X}, {}B)", r.name, r.base_addr, r.size))
+        .unwrap_or_else(|| String::from("None"));
+    let title = format!(
+        " [3] Memory Hex ({region_label}) & Cheats ({}) ",
+        app.cheats.table().entries().len()
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Green));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+        .split(inner);
+
+    // Left: Hex + ASCII rows
+    let base_addr = app
+        .inspector_cache
+        .regions
+        .get(app.selected_region_idx)
+        .map(|r| r.base_addr.saturating_add(app.mem_scroll_offset))
+        .unwrap_or(0);
+    let mut hex_lines = Vec::new();
+    for (row_idx, chunk) in app.inspector_cache.memory_slice.chunks(16).enumerate() {
+        let addr = base_addr.saturating_add((row_idx * 16) as u32);
+        let hex: String = chunk
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| {
+                if (0x20..=0x7E).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        hex_lines.push(Line::from(vec![
+            Span::styled(format!("{addr:04X}: "), Style::default().fg(Color::Yellow)),
+            Span::raw(format!("{hex:<47} ")),
+            Span::styled(ascii, Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(hex_lines), split[0]);
+
+    // Right: RAM Search & Active Cheats
+    let mut cheat_lines = Vec::new();
+    let cands = app.ram_searcher.candidates();
+    cheat_lines.push(Line::from(Span::styled(
+        format!("RAM Search ({} hits)", cands.len()),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    cheat_lines.push(Line::from(Span::styled(
+        "0:rst =:eq +:inc -:dec !:chg",
+        Style::default().fg(Color::DarkGray),
+    )));
+    for cand in cands.iter().take(5) {
+        cheat_lines.push(Line::from(format!(
+            "${:04X}: {:02X}->{:02X}",
+            cand.offset, cand.previous, cand.current
+        )));
+    }
+    cheat_lines.push(Line::from(Span::styled(
+        format!("Cheats ({}) [c=add]", app.cheats.table().entries().len()),
+        Style::default()
+            .fg(Color::Magenta)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for entry in app.cheats.table().entries().iter().take(4) {
+        let mark = if entry.enabled { "+" } else { "-" };
+        cheat_lines.push(Line::from(format!("[{mark}] {}", entry.raw_code)));
+    }
+    frame.render_widget(Paragraph::new(cheat_lines), split[1]);
+}
+
+/// Panel 4: PPU / VRAM / Palette / OAM Viewer (`VideoDebugSnapshot`).
+fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let v = &app.inspector_cache.video;
+    let title = format!(
+        " [4] PPU / VRAM / Palette / OAM (SL:{:03} DOT:{:03}) ",
+        v.scanline, v.dot
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Magenta));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = Vec::new();
+
+    // Extra PPU registers
+    if !v.extra_registers.is_empty() {
+        let reg_line: String = v
+            .extra_registers
+            .iter()
+            .map(|r| format!("{}=${:02X}", r.name, r.value))
+            .collect::<Vec<_>>()
+            .join("  ");
+        lines.push(Line::from(Span::styled(
+            reg_line,
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    // Palette color swatches (up to 32 entries, 16 per row)
+    if !v.palettes_rgba.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("Palettes ({}):", v.palettes_rgba.len()),
+            Style::default().fg(Color::Cyan),
+        )));
+        for chunk in v.palettes_rgba.chunks(16).take(2) {
+            let mut spans = Vec::with_capacity(chunk.len() + 1);
+            spans.push(Span::raw("  "));
+            for &rgba in chunk {
+                let r = ((rgba >> 24) & 0xFF) as u8;
+                let g = ((rgba >> 16) & 0xFF) as u8;
+                let b = ((rgba >> 8) & 0xFF) as u8;
+                spans.push(Span::styled("██", Style::default().fg(Color::Rgb(r, g, b))));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
+    // Layers summary
+    if !v.layers.is_empty() {
+        let layer_str: String = v
+            .layers
+            .iter()
+            .map(|l| {
+                format!(
+                    "{}[{} {}x{}]",
+                    l.name,
+                    if l.enabled { "ON" } else { "OFF" },
+                    l.width,
+                    l.height
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("  ");
+        lines.push(Line::from(format!("Layers: {layer_str}")));
+    }
+
+    // OAM entries
+    lines.push(Line::from(Span::styled(
+        format!("OAM ({}):", v.oam_summary.len()),
+        Style::default().fg(Color::Cyan),
+    )));
+    for entry in v.oam_summary.iter().take(6) {
+        lines.push(Line::from(format!("  {entry}")));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let status = if app.prompt_mode.is_some() {
+        format!("{}{}_", app.status_message, app.prompt_input)
+    } else {
+        app.status_message.clone()
+    };
+    let hints = " [Space]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit";
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!(" {status}"),
+            Style::default().fg(Color::White).bg(Color::Rgb(30, 36, 48)),
+        )),
+        Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray))),
+    ];
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
+    let w = area.width.min(68);
+    let h = area.height.min(18);
+    let modal = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, modal);
+    let text = "\
+  Gamepad P1: Arrows=D-Pad  Z=A  X=B  Enter=Start  S=Select\n\
+  Execution : Space/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
+              Tab=Fast-Forward 4x  F4=Soft Reset\n\
+  States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
+  Rewind/Mov: r=Rewind 1f  R=Rewind 10f  F10=Toggle .wmov Recording\n\
+  Panels    : 1=Viewport  2=CPU/Disasm  3=Memory/Cheats  4=PPU/OAM\n\
+  Debugger  : b=Toggle Breakpoint at PC  v=Cycle Memory Region\n\
+              PgUp/PgDn=Scroll Hex  g=Goto Hex Address\n\
+  RAM Search: 0=Snapshot  ==Exact  +=Inc  -=Dec  !=Changed  c=Add Cheat\n\
+  Audio/Exit: m=Mute/Unmute  ?/F1=Close Help  q/Esc/Ctrl+C=Quit";
+    let widget = Paragraph::new(text)
+        .block(
+            Block::default()
+                .title(" wasmulator TUI Hotkeys ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow)),
+        )
+        .style(Style::default().bg(Color::Rgb(18, 22, 30)).fg(Color::White));
+    frame.render_widget(widget, modal);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockMachine;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use wasmulator_runtime_common::CheatEngine;
+
+    #[test]
+    fn tui_renders_all_4_panels_into_test_backend() {
+        let mut app = TuiApp::new(
+            Box::new(MockMachine::new()),
+            String::from("mock.nes"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        app.step_frame().unwrap();
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut layout = UiLayoutMeta::default();
+        terminal
+            .draw(|f| {
+                layout = draw_tui(f, &app);
+            })
+            .unwrap();
+
+        assert!(layout.viewport_inner.is_some());
+        let buf = terminal.backend().buffer();
+        // Flatten buffer text to verify all 4 panels & header rendered.
+        let mut screen = String::new();
+        for y in 0..40 {
+            for x in 0..120 {
+                screen.push_str(buf.cell((x, y)).unwrap().symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("[1] Display Viewport"));
+        assert!(screen.contains("[2] CPU Registers"));
+        assert!(screen.contains("[3] Memory Hex"));
+        assert!(screen.contains("[4] PPU / VRAM"));
+        assert!(screen.contains('▀'));
+
+        // Verify toggling panels and help modal renders cleanly without panicking.
+        app.panels_visible = [true, false, false, false];
+        app.show_help = true;
+        terminal
+            .draw(|f| {
+                let _ = draw_tui(f, &app);
+            })
+            .unwrap();
+        let buf2 = terminal.backend().buffer();
+        let mut screen2 = String::new();
+        for y in 0..40 {
+            for x in 0..120 {
+                screen2.push_str(buf2.cell((x, y)).unwrap().symbol());
+            }
+        }
+        assert!(screen2.contains("wasmulator TUI Hotkeys"));
+    }
+}

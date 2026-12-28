@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MIT
+//! System metadata descriptors, lifecycle types, execution stats, and core error types.
+
+use alloc::string::String;
+use core::fmt;
+use serde::{Deserialize, Serialize};
+
+use crate::savestate::SaveStateError;
+use crate::storage::StorageError;
+
+/// Stable numeric identifier for each emulated hardware family.
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SystemId {
+    Nes = 1,
+    Msx = 2,
+    Snes = 3,
+    Nds = 4,
+    Psp = 5,
+}
+
+impl SystemId {
+    /// Converts a raw little-endian `u16` discriminant into a [`SystemId`].
+    #[inline]
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Nes),
+            2 => Some(Self::Msx),
+            3 => Some(Self::Snes),
+            4 => Some(Self::Nds),
+            5 => Some(Self::Psp),
+            _ => None,
+        }
+    }
+
+    /// Returns the lowercase canonical slug for CLI flags, filenames, and JSON.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nes => "nes",
+            Self::Msx => "msx",
+            Self::Snes => "snes",
+            Self::Nds => "nds",
+            Self::Psp => "psp",
+        }
+    }
+
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`).
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        if slug.eq_ignore_ascii_case("nes") {
+            Some(Self::Nes)
+        } else if slug.eq_ignore_ascii_case("msx") {
+            Some(Self::Msx)
+        } else if slug.eq_ignore_ascii_case("snes") {
+            Some(Self::Snes)
+        } else if slug.eq_ignore_ascii_case("nds") {
+            Some(Self::Nds)
+        } else if slug.eq_ignore_ascii_case("psp") {
+            Some(Self::Psp)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for SystemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Static capability descriptor exposed by every [`crate::Machine`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SystemDescriptor {
+    pub id: SystemId,
+    /// Descriptive neutral display name (e.g. `"NES"`, `"MSX2+"`).
+    pub display_name: &'static str,
+    /// Exact rational frame rate numerator (e.g. `39_375_000` for NTSC NES).
+    pub native_fps_num: u32,
+    /// Exact rational frame rate denominator (e.g. `655_171` for NTSC NES).
+    pub native_fps_den: u32,
+    pub displays: &'static [DisplayDescriptor],
+    pub input_ports: &'static [InputPortDescriptor],
+    pub media_slots: &'static [MediaSlotDescriptor],
+    pub firmware_slots: &'static [FirmwareSlotDescriptor],
+    pub supports_gpu_3d: bool,
+    pub supports_save_state: bool,
+    /// Recommended Rewind snapshot stride (`1` for 8/16-bit, `4..=10` for NDS/PSP).
+    pub default_rewind_stride: u8,
+}
+
+impl SystemDescriptor {
+    /// Computes the nominal floating-point frame rate in Hz.
+    #[inline]
+    pub fn native_fps(&self) -> f64 {
+        if self.native_fps_den == 0 {
+            60.0
+        } else {
+            self.native_fps_num as f64 / self.native_fps_den as f64
+        }
+    }
+}
+
+/// Static metadata for a display output screen.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DisplayDescriptor {
+    /// `0` = primary display, `1` = secondary display (e.g. NDS bottom screen).
+    pub id: u8,
+    pub label: &'static str,
+    pub max_width: u16,
+    pub max_height: u16,
+    /// Pixel Aspect Ratio numerator (e.g. `8` for NTSC `8:7`).
+    pub par_num: u16,
+    /// Pixel Aspect Ratio denominator (e.g. `7` for NTSC `8:7`).
+    pub par_den: u16,
+    /// Display Aspect Ratio numerator (e.g. `4` for `4:3`, `16` for `16:9`).
+    pub aspect_num: u16,
+    /// Display Aspect Ratio denominator (e.g. `3` for `4:3`, `9` for `16:9`).
+    pub aspect_den: u16,
+    /// `true` when pointer clicks/touches map onto this display (e.g. NDS Display 1).
+    pub touch_capable: bool,
+}
+
+/// Descriptor for a single digital button on a gamepad port.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ButtonDescriptor {
+    /// Bit index (`0..32`) inside [`crate::InputFrame::pad0_buttons`] or `pad1_buttons`.
+    pub bit: u8,
+    /// Stable programmatic identifier (e.g. `"up"`, `"a"`, `"start"`).
+    pub id: &'static str,
+    /// Neutral human-readable label (e.g. `"D-Pad Up"`, `"A"`, `"N"`).
+    pub label: &'static str,
+}
+
+/// Descriptor for an analog axis on a gamepad port.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AxisDescriptor {
+    /// Axis index (`0` = LX, `1` = LY, `2` = RX, `3` = RY).
+    pub index: u8,
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Recommended radial deadzone percentage (`0..=100`).
+    pub default_deadzone_pct: u8,
+}
+
+/// Supported physical keyboard matrix layouts (used by MSX).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KeyboardLayout {
+    #[default]
+    Intl = 0,
+    Jis = 1,
+    Korean2Bulsik = 2,
+}
+
+impl KeyboardLayout {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Intl),
+            1 => Some(Self::Jis),
+            2 => Some(Self::Korean2Bulsik),
+            _ => None,
+        }
+    }
+}
+
+/// Input device class attached to a system port.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type")]
+pub enum InputDeviceKind {
+    Gamepad {
+        buttons: &'static [ButtonDescriptor],
+        axes: &'static [AxisDescriptor],
+    },
+    KeyboardMatrix {
+        rows: u8,
+        cols: u8,
+        layouts: &'static [KeyboardLayout],
+    },
+    Pointer {
+        display_id: u8,
+        relative: bool,
+        buttons: u8,
+    },
+    Microphone,
+}
+
+/// Static descriptor for a single input port.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct InputPortDescriptor {
+    pub port_id: u8,
+    pub label: &'static str,
+    pub kind: InputDeviceKind,
+    pub required: bool,
+}
+
+/// Static descriptor for a removable or mounted media slot (cartridge, floppy, cassette, UMD).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MediaSlotDescriptor {
+    pub slot_id: u8,
+    pub name: &'static str,
+    pub extensions: &'static [&'static str],
+    pub writable: bool,
+    pub required: bool,
+    pub hot_swappable: bool,
+}
+
+/// Static descriptor for an optional or required user-supplied firmware / BIOS / wavebank slot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FirmwareSlotDescriptor {
+    pub slot_id: u8,
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub required: bool,
+    pub hle_available: bool,
+    pub expected_size: Option<u32>,
+}
+
+/// Hard or soft machine reset request.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResetKind {
+    Soft = 0,
+    Hard = 1,
+}
+
+/// Telemetry returned by [`crate::Machine::run_frame`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameStats {
+    pub cycles_executed: u64,
+    pub instructions_executed: u64,
+    pub frame_number: u64,
+    pub audio_frames_produced: u32,
+    pub gpu_command_bytes: u32,
+    pub video_updated: bool,
+    pub persistent_dirty: bool,
+}
+
+/// Telemetry returned by [`crate::Machine::step_cycles`] and [`crate::Machine::step_instruction`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepStats {
+    pub cycles_executed: u32,
+    pub instructions_executed: u32,
+    pub frame_completed: bool,
+    pub hit_breakpoint: Option<u32>,
+}
+
+/// Unified error type returned across the core platform boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreError {
+    InvalidMedia(String),
+    UnsupportedMapper(u32),
+    UnsupportedFormat(String),
+    MissingFirmware(&'static str),
+    EncryptedMediaUnsupported(&'static str),
+    InvalidSlot(u8),
+    Storage(StorageError),
+    SaveState(SaveStateError),
+    InvalidState(String),
+    BufferTooSmall { needed: usize, available: usize },
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMedia(msg) => write!(f, "invalid media: {msg}"),
+            Self::UnsupportedMapper(id) => write!(f, "unsupported mapper #{id}"),
+            Self::UnsupportedFormat(msg) => write!(f, "unsupported format: {msg}"),
+            Self::MissingFirmware(slot) => write!(f, "missing required firmware slot '{slot}'"),
+            Self::EncryptedMediaUnsupported(msg) => {
+                write!(
+                    f,
+                    "encrypted media is not supported without user firmware: {msg}"
+                )
+            }
+            Self::InvalidSlot(slot) => write!(f, "invalid media slot {slot}"),
+            Self::Storage(err) => write!(f, "storage error: {err}"),
+            Self::SaveState(err) => write!(f, "savestate error: {err}"),
+            Self::InvalidState(msg) => write!(f, "invalid machine state: {msg}"),
+            Self::BufferTooSmall { needed, available } => {
+                write!(
+                    f,
+                    "buffer too small: needed {needed} bytes, available {available}"
+                )
+            }
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for CoreError {}
+
+impl From<StorageError> for CoreError {
+    #[inline]
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}
+
+impl From<SaveStateError> for CoreError {
+    #[inline]
+    fn from(err: SaveStateError) -> Self {
+        Self::SaveState(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUTTONS: &[ButtonDescriptor] = &[ButtonDescriptor {
+        bit: 4,
+        id: "a",
+        label: "A",
+    }];
+    const AXES: &[AxisDescriptor] = &[AxisDescriptor {
+        index: 0,
+        id: "lx",
+        label: "Stick X",
+        default_deadzone_pct: 12,
+    }];
+    const LAYOUTS: &[KeyboardLayout] = &[
+        KeyboardLayout::Intl,
+        KeyboardLayout::Jis,
+        KeyboardLayout::Korean2Bulsik,
+    ];
+
+    #[test]
+    fn system_id_round_trip_and_descriptor_fps() {
+        for (raw, slug, expected) in [
+            (1, "nes", SystemId::Nes),
+            (2, "MSX", SystemId::Msx),
+            (3, "snes", SystemId::Snes),
+            (4, "Nds", SystemId::Nds),
+            (5, "psp", SystemId::Psp),
+        ] {
+            assert_eq!(SystemId::from_u16(raw), Some(expected));
+            assert_eq!(SystemId::from_slug(slug), Some(expected));
+        }
+        assert_eq!(SystemId::from_u16(99), None);
+        assert_eq!(SystemId::from_slug("unknown"), None);
+
+        let desc = SystemDescriptor {
+            id: SystemId::Nes,
+            display_name: "NES",
+            native_fps_num: 39_375_000,
+            native_fps_den: 655_171,
+            displays: &[],
+            input_ports: &[
+                InputPortDescriptor {
+                    port_id: 0,
+                    label: "P1",
+                    kind: InputDeviceKind::Gamepad {
+                        buttons: BUTTONS,
+                        axes: AXES,
+                    },
+                    required: true,
+                },
+                InputPortDescriptor {
+                    port_id: 1,
+                    label: "Keyboard",
+                    kind: InputDeviceKind::KeyboardMatrix {
+                        rows: 11,
+                        cols: 8,
+                        layouts: LAYOUTS,
+                    },
+                    required: false,
+                },
+                InputPortDescriptor {
+                    port_id: 2,
+                    label: "Touch",
+                    kind: InputDeviceKind::Pointer {
+                        display_id: 1,
+                        relative: false,
+                        buttons: 1,
+                    },
+                    required: false,
+                },
+                InputPortDescriptor {
+                    port_id: 3,
+                    label: "Mic",
+                    kind: InputDeviceKind::Microphone,
+                    required: false,
+                },
+            ],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+        assert!((desc.native_fps() - 60.0988).abs() < 0.001);
+        assert_eq!(desc.input_ports.len(), 4);
+    }
+}

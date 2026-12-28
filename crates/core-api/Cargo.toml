@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-core-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core platform traits, POD descriptors, input/video/audio/storage contracts, and DebugInspector for wasmulator."
+
+[features]
+default = ["std"]
+std = ["serde/std"]
+
+[dependencies]
+serde = { workspace = true }
+postcard = { workspace = true }

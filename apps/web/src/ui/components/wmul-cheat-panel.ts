@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT
+// <wmul-cheat-panel> Web Component: Cheat code list (Raw / Game Genie / PAR) + interactive RAM search.
+
+import type { CheatEntry, RamSearchHit, RamSearchOp } from "../../abi/types.js";
+
+export class WmulCheatPanelElement extends HTMLElement {
+  private cheats: CheatEntry[] = [];
+  private hits: RamSearchHit[] = [];
+  private candidateCount = 0;
+
+  connectedCallback(): void {
+    this.render();
+  }
+
+  updateCheats(cheats: CheatEntry[]): void {
+    this.cheats = cheats;
+    this.render();
+  }
+
+  updateSearchResults(hits: RamSearchHit[], candidateCount: number): void {
+    this.hits = hits;
+    this.candidateCount = candidateCount;
+    this.render();
+  }
+
+  private emit<T>(name: string, detail?: T): void {
+    this.dispatchEvent(new CustomEvent(name, { detail, bubbles: true }));
+  }
+
+  private render(): void {
+    const cheatListHtml =
+      this.cheats.length === 0
+        ? `<p class="wmul-hint">No active cheats. Supports Raw (<code>0000:FF</code>), Pro Action Replay, and NES Game Genie.</p>`
+        : this.cheats
+            .map(
+              (c) => `
+              <div class="wmul-slot-row">
+                <label class="wmul-check">
+                  <input type="checkbox" data-cheat-toggle="${c.id}" ${c.enabled ? "checked" : ""} />
+                  <span><strong>${c.name}</strong> <code>${c.code}</code></span>
+                </label>
+                <button type="button" class="wmul-btn wmul-btn--danger" data-cheat-del="${c.id}">×</button>
+              </div>
+            `,
+            )
+            .join("");
+
+    const hitsHtml =
+      this.hits.length === 0
+        ? `<p class="wmul-hint">Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).</p>`
+        : `<div class="wmul-ram-table">
+            ${this.hits
+              .slice(0, 20)
+              .map(
+                (h) => `
+                <div class="wmul-ram-row">
+                  <code>$${h.addr.toString(16).toUpperCase().padStart(4, "0")}</code>
+                  <span>Now: <strong>${h.value}</strong> (0x${h.value.toString(16).toUpperCase().padStart(2, "0")})</span>
+                  <span>Prev: ${h.previous}</span>
+                  <button type="button" class="wmul-btn" data-ram-freeze="${h.addr}" data-ram-val="${h.value}">Freeze</button>
+                </div>
+              `,
+              )
+              .join("")}
+          </div>`;
+
+    this.innerHTML = `
+      <section class="wmul-panel">
+        <h3 class="wmul-panel-title">Universal Cheat Engine</h3>
+        <form class="wmul-cheat-form" data-el="add-form">
+          <input type="text" class="wmul-input" placeholder="Code (e.g. 0000:80 or SXIOPO)" data-el="code" required />
+          <input type="text" class="wmul-input" placeholder="Label (optional)" data-el="name" />
+          <button type="submit" class="wmul-btn wmul-btn--accent">Add</button>
+        </form>
+        <div class="wmul-mt">${cheatListHtml}</div>
+
+        <hr class="wmul-sep" />
+        <div class="wmul-panel-head">
+          <h4>Interactive RAM Search</h4>
+          <span class="wmul-hint">${this.candidateCount} matches</span>
+        </div>
+        <div class="wmul-row">
+          <select class="wmul-select" data-el="search-op">
+            <option value="exact">Exact Value</option>
+            <option value="changed">Changed</option>
+            <option value="unchanged">Unchanged</option>
+            <option value="increased">Increased</option>
+            <option value="decreased">Decreased</option>
+            <option value="lt">Less Than</option>
+            <option value="gt">Greater Than</option>
+          </select>
+          <input type="number" class="wmul-input wmul-input--sm" min="0" max="255" value="0" data-el="search-val" />
+        </div>
+        <div class="wmul-row wmul-mt">
+          <button type="button" class="wmul-btn wmul-btn--accent" data-el="search-run">Filter</button>
+          <button type="button" class="wmul-btn" data-el="search-reset">Reset Search</button>
+        </div>
+        <div class="wmul-mt">${hitsHtml}</div>
+      </section>
+    `;
+
+    this.querySelector<HTMLFormElement>('[data-el="add-form"]')?.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const code = this.querySelector<HTMLInputElement>('[data-el="code"]')?.value ?? "";
+      const name = this.querySelector<HTMLInputElement>('[data-el="name"]')?.value ?? "";
+      this.emit("wmul:cheat-add", { code, name });
+    });
+
+    this.querySelectorAll<HTMLInputElement>("[data-cheat-toggle]").forEach((cb) => {
+      cb.addEventListener("change", () =>
+        this.emit("wmul:cheat-toggle", { id: cb.dataset.cheatToggle, enabled: cb.checked }),
+      );
+    });
+    this.querySelectorAll<HTMLButtonElement>("[data-cheat-del]").forEach((btn) => {
+      btn.addEventListener("click", () =>
+        this.emit("wmul:cheat-delete", { id: btn.dataset.cheatDel }),
+      );
+    });
+
+    this.querySelector('[data-el="search-run"]')?.addEventListener("click", () => {
+      const op = (this.querySelector<HTMLSelectElement>('[data-el="search-op"]')?.value ??
+        "exact") as RamSearchOp;
+      const targetValue = Number(
+        this.querySelector<HTMLInputElement>('[data-el="search-val"]')?.value ?? 0,
+      );
+      this.emit("wmul:ram-search", { op, targetValue, reset: false });
+    });
+
+    this.querySelector('[data-el="search-reset"]')?.addEventListener("click", () => {
+      const op = (this.querySelector<HTMLSelectElement>('[data-el="search-op"]')?.value ??
+        "exact") as RamSearchOp;
+      const targetValue = Number(
+        this.querySelector<HTMLInputElement>('[data-el="search-val"]')?.value ?? 0,
+      );
+      this.emit("wmul:ram-search", { op, targetValue, reset: true });
+    });
+
+    this.querySelectorAll<HTMLButtonElement>("[data-ram-freeze]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const addr = Number(btn.dataset.ramFreeze ?? 0);
+        const val = Number(btn.dataset.ramVal ?? 0);
+        const hexCode = `${addr.toString(16).toUpperCase().padStart(4, "0")}:${val.toString(16).toUpperCase().padStart(2, "0")}`;
+        this.emit("wmul:cheat-add", { code: hexCode, name: `Freeze $${addr.toString(16).toUpperCase().padStart(4, "0")}` });
+      });
+    });
+  }
+}
+
+if (typeof customElements !== "undefined" && !customElements.get("wmul-cheat-panel")) {
+  customElements.define("wmul-cheat-panel", WmulCheatPanelElement);
+}

@@ -1,0 +1,1075 @@
+// SPDX-License-Identifier: MIT
+// Pure Vanilla TypeScript Application Shell orchestrating Worker, Renderer, AudioEngine,
+// FramePacer, InputManager, OPFS Storage + BroadcastChannel Lock Guard, and Web Components.
+
+import { parseCheatCode } from "../abi/cheats.js";
+import { createSystemDescriptor } from "../abi/mock-core.js";
+import {
+  detectSystemFromFilename,
+  type CheatEntry,
+  type RendererBackendKind,
+  type SystemDescriptor,
+  type SystemSlug,
+  type TransportMode,
+} from "../abi/types.js";
+import { AudioEngine } from "../audio/audio-engine.js";
+import { InputManager, type InputBindingsSnapshot } from "../input/input-manager.js";
+import {
+  bindVirtualPadPointerEvents,
+  renderVirtualPadSvgMarkup,
+} from "../input/virtual-pad-svg.js";
+import {
+  FramePacer,
+  type FastForwardMode,
+  type RewindMode,
+} from "../pacing/frame-pacer.js";
+import {
+  createDefaultCalibration,
+  parsePalFile,
+  type CalibrationConfig,
+} from "../renderer/calibration.js";
+import { parseCustomShaderPreset } from "../renderer/post-shaders.js";
+import type { BuiltInShaderId } from "../renderer/types.js";
+import {
+  attachLifecycleFlushHooks,
+  DebouncedFlushController,
+  type FlushReason,
+} from "../storage/debounced-flush.js";
+import { isOpfsLockError, OpfsLockManager } from "../storage/opfs-lock.js";
+import { OpfsStore } from "../storage/opfs-store.js";
+import { createTransportBundle } from "../transport/transport.js";
+import { EmulatorWorkerClient, type TelemetryFrameEvent } from "../worker/worker-client.js";
+import "./components/wmul-cheat-panel.js";
+import "./components/wmul-display-panel.js";
+import "./components/wmul-hud.js";
+import "./components/wmul-input-mapper.js";
+import "./components/wmul-movie-panel.js";
+import "./components/wmul-storage-panel.js";
+import "./components/wmul-toolbar.js";
+import type { WmulCheatPanelElement } from "./components/wmul-cheat-panel.js";
+import type { WmulDisplayPanelElement } from "./components/wmul-display-panel.js";
+import type { WmulHudElement } from "./components/wmul-hud.js";
+import type { WmulInputMapperElement } from "./components/wmul-input-mapper.js";
+import type { WmulMoviePanelElement } from "./components/wmul-movie-panel.js";
+import type { WmulStoragePanelElement } from "./components/wmul-storage-panel.js";
+import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
+import { ToastManager } from "./toast.js";
+
+function triggerDownload(filename: string, bytes: Uint8Array): void {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export class WasmulatorApp {
+  private readonly root: HTMLElement;
+  private readonly toast: ToastManager;
+  private readonly opfs = new OpfsStore();
+  private readonly locks = new OpfsLockManager();
+  private readonly audio = new AudioEngine();
+  private readonly pacer = new FramePacer();
+  private readonly input: InputManager;
+  private readonly flushCtrl: DebouncedFlushController;
+  private workerClient: EmulatorWorkerClient | null = null;
+
+  private descriptor: SystemDescriptor = createSystemDescriptor("nes");
+  private systemSlug: SystemSlug = "nes";
+  private coreIsMock = true;
+  private hasMountedMedia = false;
+  private transportMode: TransportMode = "transferable";
+  private rendererBackend: RendererBackendKind = "webgl2";
+  private running = true;
+  private workerReady = false;
+  private hudVisible = true;
+  private vpadVisible = false;
+  private activePanel: PanelTabId = "display";
+  private calibration: CalibrationConfig = createDefaultCalibration();
+  private activeShaderId: BuiltInShaderId = "nearest-integer";
+  private activeShaderName = "Nearest Integer";
+  private currentFile: File | null = null;
+  private currentMediaKey = "nes-default";
+  private currentMediaName: string | null = null;
+  private currentMediaBacking: string | undefined;
+  private readOnlyConflict = false;
+  private readOnlyReason = "";
+  private cheats: CheatEntry[] = [];
+  private rewindMaxMiB = 64;
+  private rafId = 0;
+  private unbindVpad: (() => void) | null = null;
+  private unbindLifecycle: (() => void) | null = null;
+  private lastHudUpdate = 0;
+
+  // DOM Elements
+  private toolbarEl!: WmulToolbarElement;
+  private hudEl!: WmulHudElement;
+  private displayPanelEl!: WmulDisplayPanelElement;
+  private inputPanelEl!: WmulInputMapperElement;
+  private storagePanelEl!: WmulStoragePanelElement;
+  private cheatPanelEl!: WmulCheatPanelElement;
+  private moviePanelEl!: WmulMoviePanelElement;
+  private canvasEl!: HTMLCanvasElement;
+  private stageEl!: HTMLElement;
+  private viewportEl!: HTMLElement;
+  private emptyOverlayEl!: HTMLElement;
+  private drawerEl!: HTMLElement;
+  private vpadEl!: HTMLElement;
+  private conflictBannerEl!: HTMLElement;
+  private conflictMsgEl!: HTMLElement;
+  private dropOverlayEl!: HTMLElement;
+  private romFileInput!: HTMLInputElement;
+
+  constructor(root: HTMLElement) {
+    this.root = root;
+    this.toast = new ToastManager(root);
+    this.input = new InputManager(this.descriptor);
+    this.flushCtrl = new DebouncedFlushController(
+      (reason) => this.performBatteryFlush(reason),
+      2000,
+    );
+  }
+
+  async mount(): Promise<void> {
+    this.buildLayout();
+    await this.opfs.init();
+
+    // Load persisted user preferences
+    const savedCal = await this.opfs.loadJson<CalibrationConfig>("calibration");
+    if (savedCal) {
+      this.calibration = { ...this.calibration, ...savedCal };
+    }
+
+    // Acquire exclusive OPFS lock for initial save namespace
+    this.locks.onChange((state) => {
+      if (state.status === "read-only-conflict") {
+        this.setReadOnlyConflict(true, state.reason ?? "Active in another tab.");
+      } else if (state.status === "owned") {
+        this.setReadOnlyConflict(false, "");
+      } else if (state.status === "released" && this.readOnlyConflict) {
+        this.toast.show(
+          state.reason ?? "Lock released in other tab. Click 'Claim Lock' to resume saving.",
+          "info",
+        );
+      }
+    });
+    await this.acquireSaveLock(this.currentMediaKey);
+
+    // Initialize Audio + Transport (Mode A SAB if crossOriginIsolated, else Mode B Transferable)
+    const transport = createTransportBundle(48000);
+    this.transportMode = transport.mode;
+    this.hudEl.update({ transportMode: transport.mode });
+    let actualSampleRate = 48000;
+    try {
+      actualSampleRate = await this.audio.init(transport);
+    } catch {
+      // Keep running silently if host audio subsystem is unavailable
+    }
+
+    this.workerClient = new EmulatorWorkerClient({
+      onReady: (ev) => {
+        this.workerReady = true;
+        this.coreIsMock = ev.isMock;
+        this.transportMode = ev.transportMode;
+        this.rendererBackend = ev.rendererBackend;
+        this.descriptor = ev.descriptor;
+        this.systemSlug = ev.descriptor.slug;
+        this.activeShaderName = ev.activeShaderName;
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.descriptor.nativeFpsNum,
+          nativeFpsDen: ev.descriptor.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        void this.applyDescriptorToUi(ev.descriptor);
+        this.toolbarEl.update({
+          systemSlug: this.systemSlug,
+          isMockCore: ev.isMock,
+          mediaName: this.currentMediaName,
+        });
+        this.hudEl.update({
+          transportMode: ev.transportMode,
+          rendererBackend: ev.rendererBackend,
+          activeShaderName: ev.activeShaderName,
+          sampleRate: actualSampleRate,
+          rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+          rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+        });
+        this.moviePanelEl.update({
+          rewind: ev.rewindStats,
+          movie: ev.movieStats,
+          rewindMode: this.pacer.getConfig().rewind,
+        });
+        this.workerClient?.setCalibration(this.calibration);
+        this.syncEmptyStateOverlay();
+        if (ev.notice) {
+          this.toast.show(ev.notice, "info", 5500);
+        }
+        void this.refreshStoragePanel();
+      },
+      onFrame: (ev) => this.handleFrameTelemetry(ev),
+      onShaderResult: (res) => {
+        this.activeShaderName = res.activeShaderName;
+        this.hudEl.update({ activeShaderName: res.activeShaderName });
+        this.displayPanelEl.update({
+          activeShaderName: res.activeShaderName,
+          ...(res.fellBackToNearest ? { shaderId: "nearest-integer" } : {}),
+        });
+        if (res.warning) {
+          this.toast.show(res.warning, "warn", 6500);
+        } else {
+          this.toast.show(`Shader active: ${res.activeShaderName}`, "info", 2400);
+        }
+      },
+      onOpfsLockError: (resourceKey, reason) => {
+        this.locks.markSyncHandleConflict(resourceKey, reason);
+      },
+      onNotice: (message, severity) => this.toast.show(message, severity),
+    });
+
+    await this.workerClient.init({
+      systemSlug: this.systemSlug,
+      canvas: this.canvasEl,
+      transport,
+      sampleRate: actualSampleRate,
+    });
+
+    // Attach keyboard, resize observer, drag-and-drop, and lifecycle flush hooks
+    this.input.attachKeyboard(window);
+    this.attachGlobalShortcuts();
+    this.attachDragAndDrop();
+    this.attachCanvasResizeObserver();
+
+    this.flushCtrl.onStatus(() => {
+      void this.refreshStoragePanel();
+    });
+
+    this.unbindLifecycle = attachLifecycleFlushHooks((reason) => {
+      void this.flushCtrl.flushNow(reason);
+      if (reason === "visibility-hidden") {
+        void this.audio.suspend();
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && this.running) {
+        this.pacer.resetClock();
+        void this.audio.resume();
+      }
+    });
+
+    window.addEventListener("gamepadconnected", () => this.refreshInputPanel());
+    window.addEventListener("gamepaddisconnected", () => this.refreshInputPanel());
+
+    // Start main rAF pacing loop
+    void this.audio.resume();
+    this.startLoop();
+  }
+
+  private buildLayout(): void {
+    this.root.innerHTML = `
+      <wmul-toolbar></wmul-toolbar>
+      <div class="wmul-conflict-banner" data-el="conflict-banner" hidden role="alert">
+        <span data-el="conflict-msg">Save storage is locked by another tab. Running in safe Read-Only mode.</span>
+        <button type="button" class="wmul-btn wmul-btn--accent" data-el="claim-lock">Claim Lock</button>
+      </div>
+      <main class="wmul-workspace">
+        <div class="wmul-stage" data-el="stage">
+          <wmul-hud></wmul-hud>
+          <div class="wmul-viewport" data-el="viewport">
+            <canvas class="wmul-canvas" data-el="canvas" width="640" height="480" aria-label="Emulator Display"></canvas>
+            <div class="wmul-empty-overlay" data-el="empty-overlay" hidden>
+              <div class="wmul-empty-card">
+                <div class="wmul-empty-badges">
+                  <span class="wmul-badge wmul-badge--wasm" data-el="empty-core-badge">NES · WASM simd128</span>
+                  <span class="wmul-badge" data-el="empty-transport-badge">SAB (COOP/COEP)</span>
+                  <span class="wmul-badge" data-el="empty-renderer-badge">WebGPU</span>
+                </div>
+                <h2 class="wmul-empty-title" data-el="empty-prompt">Drop a .nes ROM here or click Open ROM</h2>
+                <button type="button" class="wmul-btn wmul-btn--accent wmul-empty-cta" data-el="empty-open-rom">Open ROM</button>
+                <p class="wmul-empty-note">100% local in-browser execution — zero files leave your device. Audio activates automatically on your first click or keypress.</p>
+              </div>
+            </div>
+            <div class="wmul-drop-overlay" data-el="drop-overlay" hidden>
+              <div class="wmul-drop-card">Drop ROM / Media / .wstate / .wmov / .wshader.json / .pal</div>
+            </div>
+            <div class="wmul-vpad-container" data-el="vpad" hidden></div>
+          </div>
+        </div>
+        <aside class="wmul-drawer" data-el="drawer">
+          <wmul-display-panel data-tab="display"></wmul-display-panel>
+          <wmul-input-mapper data-tab="input" hidden></wmul-input-mapper>
+          <wmul-storage-panel data-tab="storage" hidden></wmul-storage-panel>
+          <wmul-cheat-panel data-tab="cheats" hidden></wmul-cheat-panel>
+          <wmul-movie-panel data-tab="movie" hidden></wmul-movie-panel>
+        </aside>
+      </main>
+      <footer class="wmul-footer">
+        <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP) belong to their respective owners.</span>
+      </footer>
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.nds,.srl,.iso,.cso,.pbp,.elf,.prx" />
+    `;
+
+    this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
+    this.hudEl = this.root.querySelector("wmul-hud") as WmulHudElement;
+    this.displayPanelEl = this.root.querySelector("wmul-display-panel") as WmulDisplayPanelElement;
+    this.inputPanelEl = this.root.querySelector("wmul-input-mapper") as WmulInputMapperElement;
+    this.storagePanelEl = this.root.querySelector("wmul-storage-panel") as WmulStoragePanelElement;
+    this.cheatPanelEl = this.root.querySelector("wmul-cheat-panel") as WmulCheatPanelElement;
+    this.moviePanelEl = this.root.querySelector("wmul-movie-panel") as WmulMoviePanelElement;
+    this.canvasEl = this.root.querySelector('[data-el="canvas"]') as HTMLCanvasElement;
+    this.stageEl = this.root.querySelector('[data-el="stage"]') as HTMLElement;
+    this.viewportEl = this.root.querySelector('[data-el="viewport"]') as HTMLElement;
+    this.emptyOverlayEl = this.root.querySelector('[data-el="empty-overlay"]') as HTMLElement;
+    this.drawerEl = this.root.querySelector('[data-el="drawer"]') as HTMLElement;
+    this.vpadEl = this.root.querySelector('[data-el="vpad"]') as HTMLElement;
+    this.conflictBannerEl = this.root.querySelector('[data-el="conflict-banner"]') as HTMLElement;
+    this.conflictMsgEl = this.root.querySelector('[data-el="conflict-msg"]') as HTMLElement;
+    this.dropOverlayEl = this.root.querySelector('[data-el="drop-overlay"]') as HTMLElement;
+    this.romFileInput = this.root.querySelector('[data-el="rom-input"]') as HTMLInputElement;
+
+    this.wireUiEvents();
+    this.updatePanelVisibility();
+  }
+
+  private wireUiEvents(): void {
+    this.root.querySelector('[data-el="empty-open-rom"]')?.addEventListener("click", () => {
+      this.romFileInput.click();
+    });
+
+    this.root.querySelector('[data-el="claim-lock"]')?.addEventListener("click", async () => {
+      await this.acquireSaveLock(this.currentMediaKey);
+      if (!this.readOnlyConflict) {
+        this.toast.show("OPFS exclusive save lock acquired.", "info");
+      } else {
+        this.toast.show("Another tab still holds the lock. Close the other tab and retry.", "warn");
+      }
+    });
+
+    this.romFileInput.addEventListener("change", () => {
+      const file = this.romFileInput.files?.[0];
+      if (file) {
+        void this.handleDroppedOrSelectedFile(file);
+      }
+      this.romFileInput.value = "";
+    });
+
+    // Toolbar actions
+    this.root.addEventListener("wmul:system-change", (ev) => {
+      const slug = (ev as CustomEvent<{ systemSlug: SystemSlug }>).detail.systemSlug;
+      void this.switchSystem(slug);
+    });
+    this.root.addEventListener("wmul:open-rom", () => this.romFileInput.click());
+    this.root.addEventListener("wmul:toggle-play", () => this.togglePause());
+    this.root.addEventListener("wmul:reset-soft", () => {
+      this.workerClient?.reset("soft");
+      this.toast.show("Soft reset triggered.", "info", 1800);
+    });
+    this.root.addEventListener("wmul:ff-change", (ev) => {
+      const mode = (ev as CustomEvent<{ mode: FastForwardMode }>).detail.mode;
+      this.pacer.updateConfig({ fastForward: mode, rewind: "off" });
+      this.audio.setModeMuted(mode !== "off");
+      this.toolbarEl.update({ fastForward: mode, rewind: "off" });
+    });
+    this.root.addEventListener("wmul:toggle-rewind", () => {
+      const cur = this.pacer.getConfig().rewind;
+      const next: RewindMode = cur === "off" ? "1x" : cur === "1x" ? "2x" : "off";
+      this.setRewindMode(next);
+    });
+    this.root.addEventListener("wmul:quick-save", () => void this.saveStateToSlot(1));
+    this.root.addEventListener("wmul:quick-load", () => void this.loadStateFromSlot(1));
+    this.root.addEventListener("wmul:toggle-mute", () => {
+      const nextMuted = !this.audio.getStatus().muted;
+      this.audio.setUserMuted(nextMuted);
+      this.toolbarEl.update({ muted: nextMuted });
+    });
+    this.root.addEventListener("wmul:toggle-vpad", () => this.setVirtualPadVisible(!this.vpadVisible));
+    this.root.addEventListener("wmul:toggle-hud", () => {
+      this.hudVisible = !this.hudVisible;
+      this.hudEl.update({ visible: this.hudVisible });
+      this.toolbarEl.update({ hudVisible: this.hudVisible });
+    });
+    this.root.addEventListener("wmul:fullscreen", () => {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen();
+      } else {
+        void this.stageEl.requestFullscreen?.();
+      }
+    });
+    this.root.addEventListener("wmul:panel-change", (ev) => {
+      this.activePanel = (ev as CustomEvent<{ panel: PanelTabId }>).detail.panel;
+      this.updatePanelVisibility();
+    });
+
+    // Display panel events
+    this.root.addEventListener("wmul:shader-select", (ev) => {
+      const { shaderId, params } = (
+        ev as CustomEvent<{ shaderId: BuiltInShaderId; params: [number, number, number, number] }>
+      ).detail;
+      this.activeShaderId = shaderId;
+      void this.workerClient?.setBuiltInShader(shaderId, params);
+    });
+    this.root.addEventListener("wmul:custom-shader-upload", (ev) => {
+      const { filename, jsonText } = (
+        ev as CustomEvent<{ filename: string; jsonText: string }>
+      ).detail;
+      this.applyCustomShaderJson(filename, jsonText);
+    });
+    this.root.addEventListener("wmul:calibration-change", (ev) => {
+      this.calibration = (ev as CustomEvent<{ calibration: CalibrationConfig }>).detail.calibration;
+      this.workerClient?.setCalibration(this.calibration);
+      void this.opfs.saveJson("calibration", this.calibration);
+    });
+    this.root.addEventListener("wmul:auto-frameskip-change", (ev) => {
+      const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail.enabled;
+      this.pacer.updateConfig({ autoFrameskip: enabled });
+    });
+    this.root.addEventListener("wmul:palette-upload", (ev) => {
+      const { filename, bytes } = (ev as CustomEvent<{ filename: string; bytes: Uint8Array }>).detail;
+      try {
+        const rgb192 = parsePalFile(bytes);
+        this.workerClient?.setPalette(rgb192);
+        this.displayPanelEl.update({ paletteName: filename });
+        this.toast.show(`Loaded palette '${filename}'.`, "info");
+      } catch (err) {
+        this.toast.show(err instanceof Error ? err.message : String(err), "warn");
+      }
+    });
+    this.root.addEventListener("wmul:palette-reset", () => {
+      this.workerClient?.setPalette(null);
+      this.displayPanelEl.update({ paletteName: "Built-in NTSC YIQ" });
+      this.toast.show("Restored mathematical NTSC YIQ palette.", "info");
+    });
+
+    // Input mapper events
+    this.root.addEventListener("wmul:rebind-key", (ev) => {
+      const { portId, button, code } = (
+        ev as CustomEvent<{ portId: number; button: string; code: string }>
+      ).detail;
+      this.input.rebindKey(portId, button, code);
+      void this.opfs.saveJson(`keys-${this.systemSlug}`, this.input.getBindings());
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:reset-bindings", () => {
+      this.input.resetBindings();
+      void this.opfs.saveJson(`keys-${this.systemSlug}`, this.input.getBindings());
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:deadzone-change", (ev) => {
+      const deadzone = (ev as CustomEvent<{ deadzone: number }>).detail.deadzone;
+      this.input.setAnalogDeadzone(deadzone);
+      void this.opfs.saveJson(`keys-${this.systemSlug}`, this.input.getBindings());
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:vpad-set", (ev) => {
+      this.setVirtualPadVisible((ev as CustomEvent<{ visible: boolean }>).detail.visible);
+    });
+
+    // Storage / SaveState / OPFS events
+    this.root.addEventListener("wmul:flush-saves", () => void this.flushCtrl.flushNow("manual-save"));
+    this.root.addEventListener("wmul:pin-media", () => void this.pinCurrentMedia());
+    this.root.addEventListener("wmul:eject-media", () => void this.ejectCurrentMedia());
+    this.root.addEventListener("wmul:pin-mount", (ev) => {
+      const { key, name } = (ev as CustomEvent<{ key: string; name: string }>).detail;
+      this.currentMediaName = name;
+      this.hasMountedMedia = true;
+      this.currentMediaKey = `${this.systemSlug}-${key}`;
+      this.workerClient?.mountPinnedMedia(0, name, key);
+      this.pacer.resetClock();
+      this.syncEmptyStateOverlay();
+      void this.audio.resume();
+      this.toolbarEl.update({ mediaName: name });
+    });
+    this.root.addEventListener("wmul:pin-evict", async (ev) => {
+      const { key } = (ev as CustomEvent<{ key: string }>).detail;
+      await this.opfs.deleteEntry("pinned", key);
+      this.toast.show("Evicted pinned media from OPFS library.", "info");
+      await this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:state-save", (ev) => {
+      const { slot } = (ev as CustomEvent<{ slot: number }>).detail;
+      void this.saveStateToSlot(slot);
+    });
+    this.root.addEventListener("wmul:state-load", (ev) => {
+      const { slot } = (ev as CustomEvent<{ slot: number }>).detail;
+      void this.loadStateFromSlot(slot);
+    });
+    this.root.addEventListener("wmul:state-export", async (ev) => {
+      const { slot } = (ev as CustomEvent<{ slot: number }>).detail;
+      const bytes = await this.opfs.readBytes("states", `${this.currentMediaKey}-slot${slot}.wstate`);
+      if (bytes) {
+        triggerDownload(`${this.currentMediaKey}-slot${slot}.wstate`, bytes);
+      }
+    });
+    this.root.addEventListener("wmul:state-import", async (ev) => {
+      const { bytes, filename } = (ev as CustomEvent<{ bytes: Uint8Array; filename: string }>).detail;
+      try {
+        await this.workerClient?.loadState(bytes);
+        this.toast.show(`Loaded SaveState '${filename}'.`, "info");
+      } catch (err) {
+        this.toast.show(`SaveState load failed: ${err instanceof Error ? err.message : String(err)}`, "warn");
+      }
+    });
+    this.root.addEventListener("wmul:bios-upload", async (ev) => {
+      const { key, filename, bytes } = (
+        ev as CustomEvent<{ key: string; filename: string; bytes: Uint8Array }>
+      ).detail;
+      await this.opfs.writeBytes("bios", key, bytes);
+      this.toast.show(`Stored local BYO-BIOS '${filename}' in OPFS.`, "info");
+      await this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:bios-delete", async (ev) => {
+      const { key } = (ev as CustomEvent<{ key: string }>).detail;
+      await this.opfs.deleteEntry("bios", key);
+      this.toast.show("Cleared BYO-BIOS slot.", "info");
+      await this.refreshStoragePanel();
+    });
+
+    // Cheat & RAM search events
+    this.root.addEventListener("wmul:cheat-add", (ev) => {
+      const { code, name } = (ev as CustomEvent<{ code: string; name: string }>).detail;
+      try {
+        const entry = parseCheatCode(code, name);
+        this.cheats = [...this.cheats, entry];
+        this.workerClient?.syncCheats(this.cheats);
+        this.cheatPanelEl.updateCheats(this.cheats);
+        this.toast.show(`Added cheat '${entry.name}'.`, "info", 2200);
+      } catch (err) {
+        this.toast.show(err instanceof Error ? err.message : String(err), "warn");
+      }
+    });
+    this.root.addEventListener("wmul:cheat-toggle", (ev) => {
+      const { id, enabled } = (ev as CustomEvent<{ id: string; enabled: boolean }>).detail;
+      this.cheats = this.cheats.map((c) => (c.id === id ? { ...c, enabled } : c));
+      this.workerClient?.syncCheats(this.cheats);
+      this.cheatPanelEl.updateCheats(this.cheats);
+    });
+    this.root.addEventListener("wmul:cheat-delete", (ev) => {
+      const { id } = (ev as CustomEvent<{ id: string }>).detail;
+      this.cheats = this.cheats.filter((c) => c.id !== id);
+      this.workerClient?.syncCheats(this.cheats);
+      this.cheatPanelEl.updateCheats(this.cheats);
+    });
+    this.root.addEventListener("wmul:ram-search", async (ev) => {
+      const { op, targetValue, reset } = (
+        ev as CustomEvent<{ op: Parameters<EmulatorWorkerClient["ramSearch"]>[0]; targetValue: number; reset: boolean }>
+      ).detail;
+      if (!this.workerClient) return;
+      const res = await this.workerClient.ramSearch(op, targetValue, reset);
+      this.cheatPanelEl.updateSearchResults(res.hits, res.candidateCount);
+    });
+
+    // Movie & Rewind events
+    this.root.addEventListener("wmul:rewind-config", (ev) => {
+      const { enabled, maxMiB } = (ev as CustomEvent<{ enabled: boolean; maxMiB: number }>).detail;
+      this.rewindMaxMiB = maxMiB;
+      this.workerClient?.setRewindConfig(enabled, maxMiB);
+    });
+    this.root.addEventListener("wmul:rewind-mode", (ev) => {
+      const { mode } = (ev as CustomEvent<{ mode: RewindMode }>).detail;
+      this.setRewindMode(mode);
+    });
+    this.root.addEventListener("wmul:movie-record-start", () => {
+      this.workerClient?.startMovieRecord(true);
+    });
+    this.root.addEventListener("wmul:movie-record-stop", async () => {
+      if (!this.workerClient) return;
+      try {
+        const res = await this.workerClient.stopMovieRecord();
+        triggerDownload(`${this.currentMediaKey}.wmov`, res.bytes);
+        this.toast.show(`Saved .wmov movie (${res.frameCount} frames).`, "info");
+      } catch (err) {
+        this.toast.show(err instanceof Error ? err.message : String(err), "warn");
+      }
+    });
+    this.root.addEventListener("wmul:movie-play-start", (ev) => {
+      const { bytes } = (ev as CustomEvent<{ bytes: Uint8Array }>).detail;
+      this.workerClient?.startMoviePlay(bytes);
+    });
+    this.root.addEventListener("wmul:movie-play-stop", () => {
+      this.workerClient?.stopMoviePlay();
+      this.toast.show("Stopped movie playback.", "info");
+    });
+  }
+
+  private async ejectCurrentMedia(): Promise<void> {
+    await this.flushCtrl.flushNow("eject");
+    this.locks.release(this.currentMediaKey);
+    this.workerClient?.ejectMedia(0);
+    this.currentFile = null;
+    this.currentMediaName = null;
+    this.hasMountedMedia = false;
+    this.currentMediaBacking = undefined;
+    this.currentMediaKey = `${this.systemSlug}-default`;
+    await this.acquireSaveLock(this.currentMediaKey);
+    this.toolbarEl.update({ mediaName: null });
+    this.syncEmptyStateOverlay();
+    await this.refreshStoragePanel();
+    this.toast.show("Media ejected.", "info", 2000);
+  }
+
+  private async switchSystem(slug: SystemSlug): Promise<void> {
+    await this.flushCtrl.flushNow("eject");
+    this.locks.release(this.currentMediaKey);
+    this.systemSlug = slug;
+    this.currentFile = null;
+    this.currentMediaName = null;
+    this.hasMountedMedia = false;
+    this.currentMediaBacking = undefined;
+    this.currentMediaKey = `${slug}-default`;
+    await this.acquireSaveLock(this.currentMediaKey);
+    this.workerClient?.loadSystem(slug);
+    this.syncEmptyStateOverlay();
+  }
+
+  private async handleDroppedOrSelectedFile(file: File): Promise<void> {
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith(".wshader.json")) {
+      this.applyCustomShaderJson(file.name, await file.text());
+      return;
+    }
+    if (lower.endsWith(".pal")) {
+      try {
+        const rgb = parsePalFile(new Uint8Array(await file.arrayBuffer()));
+        this.workerClient?.setPalette(rgb);
+        this.displayPanelEl.update({ paletteName: file.name });
+        this.toast.show(`Loaded palette '${file.name}'.`, "info");
+      } catch (err) {
+        this.toast.show(err instanceof Error ? err.message : String(err), "warn");
+      }
+      return;
+    }
+    if (lower.endsWith(".wstate")) {
+      try {
+        await this.workerClient?.loadState(new Uint8Array(await file.arrayBuffer()));
+        this.toast.show(`Loaded SaveState '${file.name}'.`, "info");
+      } catch (err) {
+        this.toast.show(err instanceof Error ? err.message : String(err), "warn");
+      }
+      return;
+    }
+    if (lower.endsWith(".wmov")) {
+      this.workerClient?.startMoviePlay(new Uint8Array(await file.arrayBuffer()));
+      return;
+    }
+
+    const detected = detectSystemFromFilename(file.name);
+    if (detected && detected !== this.systemSlug) {
+      await this.switchSystem(detected);
+    }
+
+    await this.flushCtrl.flushNow("eject");
+    this.locks.release(this.currentMediaKey);
+    this.currentFile = file;
+    this.currentMediaName = file.name;
+    this.hasMountedMedia = true;
+    this.currentMediaKey = `${this.systemSlug}-${file.name}`;
+    await this.acquireSaveLock(this.currentMediaKey);
+
+    this.workerClient?.mountMediaFile(0, file);
+    this.pacer.resetClock();
+    this.syncEmptyStateOverlay();
+    if (this.running) {
+      void this.audio.resume();
+    }
+    this.toolbarEl.update({ mediaName: file.name });
+
+    // Restore persisted battery RAM if available
+    const savedBattery = await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
+    if (savedBattery) {
+      this.workerClient?.loadBattery(savedBattery);
+    }
+    await this.refreshStoragePanel();
+  }
+
+  private applyCustomShaderJson(filename: string, jsonText: string): void {
+    const parsed = parseCustomShaderPreset(jsonText);
+    if (!parsed.ok || !parsed.preset) {
+      // Automatically fall back to Nearest Integer with clean warning toast
+      void this.workerClient?.setBuiltInShader("nearest-integer");
+      this.activeShaderId = "nearest-integer";
+      this.activeShaderName = "Nearest Integer";
+      this.displayPanelEl.update({
+        shaderId: "nearest-integer",
+        activeShaderName: "Nearest Integer",
+      });
+      this.toast.show(
+        `${filename}: ${parsed.error ?? "Invalid shader preset"} — fell back to Nearest Integer.`,
+        "warn",
+        6500,
+      );
+      return;
+    }
+    void this.workerClient?.setCustomShader(parsed.preset);
+  }
+
+  private async saveStateToSlot(slot: number): Promise<void> {
+    if (!this.workerClient) return;
+    if (this.readOnlyConflict) {
+      this.toast.show("Cannot overwrite OPFS SaveState while in Read-Only Lock Conflict mode.", "warn");
+      return;
+    }
+    try {
+      const bytes = await this.workerClient.saveState();
+      await this.opfs.writeBytes("states", `${this.currentMediaKey}-slot${slot}.wstate`, bytes);
+      this.toast.show(`Saved Slot ${slot} (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info", 2200);
+      await this.refreshStoragePanel();
+    } catch (err) {
+      if (isOpfsLockError(err)) {
+        this.locks.markSyncHandleConflict(this.currentMediaKey);
+      }
+      this.toast.show(`SaveState failed: ${err instanceof Error ? err.message : String(err)}`, "warn");
+    }
+  }
+
+  private async loadStateFromSlot(slot: number): Promise<void> {
+    if (!this.workerClient) return;
+    const bytes = await this.opfs.readBytes("states", `${this.currentMediaKey}-slot${slot}.wstate`);
+    if (!bytes) {
+      this.toast.show(`Slot ${slot} is empty.`, "warn", 2000);
+      return;
+    }
+    try {
+      await this.workerClient.loadState(bytes);
+      this.toast.show(`Loaded Slot ${slot}.`, "info", 2000);
+    } catch (err) {
+      this.toast.show(`LoadState failed: ${err instanceof Error ? err.message : String(err)}`, "warn");
+    }
+  }
+
+  private async pinCurrentMedia(): Promise<void> {
+    if (!this.currentFile) return;
+    try {
+      this.toast.show(`Pinning '${this.currentFile.name}' to OPFS Library...`, "info", 3000);
+      await this.opfs.pinMediaFile(this.currentFile.name, this.currentFile);
+      this.toast.show(`Pinned '${this.currentFile.name}' to OPFS Library.`, "info");
+      await this.refreshStoragePanel();
+    } catch (err) {
+      this.toast.show(`Pin failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+    }
+  }
+
+  private async acquireSaveLock(resourceKey: string): Promise<void> {
+    const state = await this.locks.acquire(resourceKey);
+    if (state.status === "read-only-conflict") {
+      this.setReadOnlyConflict(true, state.reason ?? "Held by another browser tab.");
+    } else {
+      this.setReadOnlyConflict(false, "");
+    }
+  }
+
+  private setReadOnlyConflict(conflict: boolean, reason: string): void {
+    this.readOnlyConflict = conflict;
+    this.readOnlyReason = reason;
+    this.conflictBannerEl.hidden = !conflict;
+    if (conflict) {
+      this.conflictMsgEl.textContent = `OPFS Lock Conflict (Read-Only Mode): ${reason}`;
+    }
+    void this.refreshStoragePanel();
+  }
+
+  private async performBatteryFlush(reason: FlushReason): Promise<void> {
+    if (!this.workerClient || this.readOnlyConflict) return;
+    const bytes = await this.workerClient.flushBattery(reason);
+    if (!bytes) return;
+    try {
+      await this.opfs.writeBytes("saves", `${this.currentMediaKey}.sav`, bytes);
+    } catch (err) {
+      if (isOpfsLockError(err)) {
+        this.locks.markSyncHandleConflict(this.currentMediaKey);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  private togglePause(): void {
+    this.running = !this.running;
+    this.toolbarEl.update({ running: this.running });
+    if (this.running) {
+      this.pacer.resetClock();
+      void this.audio.resume();
+    } else {
+      void this.audio.suspend();
+      void this.flushCtrl.flushNow("pause");
+    }
+  }
+
+  private setRewindMode(mode: RewindMode): void {
+    this.pacer.updateConfig({ rewind: mode, fastForward: "off" });
+    this.audio.setModeMuted(mode !== "off");
+    this.toolbarEl.update({ rewind: mode, fastForward: "off" });
+  }
+
+  private setVirtualPadVisible(visible: boolean): void {
+    this.vpadVisible = visible;
+    this.vpadEl.hidden = !visible;
+    this.toolbarEl.update({ vpadVisible: visible });
+    this.refreshInputPanel();
+  }
+
+  private updatePanelVisibility(): void {
+    this.drawerEl.hidden = this.activePanel === "none";
+    this.drawerEl.querySelectorAll<HTMLElement>("[data-tab]").forEach((el) => {
+      el.hidden = el.dataset.tab !== this.activePanel;
+    });
+    this.toolbarEl.update({ activePanel: this.activePanel });
+    if (this.activePanel === "storage") {
+      void this.refreshStoragePanel();
+    } else if (this.activePanel === "input") {
+      this.refreshInputPanel();
+    }
+  }
+
+  private async applyDescriptorToUi(descriptor: SystemDescriptor): Promise<void> {
+    const savedKeys = await this.opfs.loadJson<InputBindingsSnapshot>(`keys-${descriptor.slug}`);
+    this.input.setDescriptor(descriptor, savedKeys);
+
+    // Rebuild neutral MIT SVG virtual touch pad for active SystemDescriptor
+    this.unbindVpad?.();
+    this.vpadEl.innerHTML = renderVirtualPadSvgMarkup(descriptor);
+    this.unbindVpad = bindVirtualPadPointerEvents(this.vpadEl, (btn, pressed) => {
+      this.input.setVirtualButton(btn, pressed);
+    });
+
+    this.displayPanelEl.update({
+      shaderId: this.activeShaderId,
+      activeShaderName: this.activeShaderName,
+      calibration: this.calibration,
+      autoFrameskip: this.pacer.getConfig().autoFrameskip,
+    });
+    this.refreshInputPanel();
+  }
+
+  private refreshInputPanel(): void {
+    this.inputPanelEl.update(
+      this.input.getBindings(),
+      this.input.getConnectedGamepadNames(),
+      this.vpadVisible,
+    );
+  }
+
+  private async refreshStoragePanel(): Promise<void> {
+    const [quota, pinnedFiles, stateEntries, biosEntries] = await Promise.all([
+      this.opfs.getQuotaInfo(),
+      this.opfs.listEntries("pinned"),
+      this.opfs.listEntries("states"),
+      this.opfs.listEntries("bios"),
+    ]);
+
+    const stateMap = new Map(stateEntries.map((e) => [e.key, e]));
+    const stateSlots = [1, 2, 3, 4].map((slot) => {
+      const meta = stateMap.get(`${this.currentMediaKey}-slot${slot}.wstate`);
+      return {
+        slot,
+        present: Boolean(meta),
+        updatedAt: meta?.updatedAt,
+        sizeBytes: meta?.sizeBytes,
+      };
+    });
+
+    this.storagePanelEl.update({
+      quota,
+      flushStatus: this.flushCtrl.getStatus(),
+      readOnlyConflict: this.readOnlyConflict,
+      mediaName: this.currentMediaName,
+      mediaBacking: this.currentMediaBacking,
+      canPinCurrentMedia: Boolean(this.currentFile),
+      stateSlots,
+      pinnedFiles,
+      firmwareSlots: this.descriptor.firmwareSlots,
+      installedFirmwareKeys: new Set(biosEntries.map((b) => b.key)),
+    });
+  }
+
+  private handleFrameTelemetry(ev: TelemetryFrameEvent): void {
+    const now = performance.now();
+    this.pacer.recordWorkerMs(ev.stats.workerMs);
+    const fps = this.pacer.recordPresentedFrames(1, now);
+    if (ev.mediaBacking) {
+      this.currentMediaBacking = ev.mediaBacking;
+    }
+    if (ev.batteryDirty && !this.readOnlyConflict) {
+      this.flushCtrl.markDirty();
+    }
+
+    // Throttle DOM HUD updates to ~6 Hz to avoid main-thread layout churn
+    if (now - this.lastHudUpdate >= 160) {
+      this.lastHudUpdate = now;
+      this.hudEl.update({
+        fps,
+        workerMs: ev.stats.workerMs,
+        gpuMs: ev.gpuMs,
+        audioFillPct: ev.audioFillPct,
+        drcRatio: ev.drcRatio,
+        rendererBackend: ev.rendererBackend,
+        rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+        rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+      });
+      if (this.activePanel === "movie") {
+        this.moviePanelEl.update({
+          rewind: ev.rewindStats,
+          movie: ev.movieStats,
+          rewindMode: this.pacer.getConfig().rewind,
+        });
+      }
+    }
+  }
+
+  private isIdleWaitingForMedia(): boolean {
+    return !this.coreIsMock && !this.hasMountedMedia;
+  }
+
+  private syncEmptyStateOverlay(): void {
+    const showEmpty = this.workerReady && this.isIdleWaitingForMedia();
+    this.emptyOverlayEl.hidden = !showEmpty;
+    if (showEmpty) {
+      this.audio.clearBuffer();
+      const coreBadge = this.emptyOverlayEl.querySelector('[data-el="empty-core-badge"]');
+      const transportBadge = this.emptyOverlayEl.querySelector('[data-el="empty-transport-badge"]');
+      const rendererBadge = this.emptyOverlayEl.querySelector('[data-el="empty-renderer-badge"]');
+      const promptEl = this.emptyOverlayEl.querySelector('[data-el="empty-prompt"]');
+
+      if (coreBadge) {
+        coreBadge.textContent = `${this.descriptor.displayName} · WASM simd128`;
+      }
+      if (transportBadge) {
+        transportBadge.textContent =
+          this.transportMode === "sab" ? "SAB (COOP/COEP)" : "Transferable";
+      }
+      if (rendererBadge) {
+        rendererBadge.textContent = this.rendererBackend === "webgpu" ? "WebGPU" : "WebGL2";
+      }
+      if (promptEl) {
+        const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
+        const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
+        promptEl.textContent = `Drop a ${ext} ROM here or click Open ROM`;
+      }
+      this.hudEl.update({
+        fps: 0,
+        workerMs: 0,
+        gpuMs: 0,
+        audioFillPct: 0,
+      });
+    }
+  }
+
+  private startLoop(): void {
+    const loop = (nowMs: number): void => {
+      this.rafId = requestAnimationFrame(loop);
+      if (!this.running || !this.workerReady || !this.workerClient || this.isIdleWaitingForMedia()) {
+        return;
+      }
+
+      const plan = this.pacer.tick(nowMs);
+      if (plan.action === "idle" || plan.steps <= 0) return;
+
+      if (plan.action === "rewind") {
+        this.workerClient.rewindStep(plan.steps);
+      } else {
+        const packed = this.input.samplePacked();
+        this.workerClient.step(plan.steps, plan.skipVideoSteps, plan.muteAudio, packed);
+      }
+    };
+    this.rafId = requestAnimationFrame(loop);
+  }
+
+  private attachGlobalShortcuts(): void {
+    window.addEventListener("keydown", (ev) => {
+      const t = ev.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) {
+        return;
+      }
+      if (ev.code === "Space" && !ev.repeat) {
+        ev.preventDefault();
+        this.togglePause();
+      } else if (ev.code === "F5") {
+        ev.preventDefault();
+        void this.saveStateToSlot(1);
+      } else if (ev.code === "F7") {
+        ev.preventDefault();
+        void this.loadStateFromSlot(1);
+      } else if (ev.code === "Backspace" && !ev.repeat) {
+        ev.preventDefault();
+        this.setRewindMode("1x");
+      } else if (ev.code === "Tab" && !ev.repeat) {
+        ev.preventDefault();
+        this.pacer.updateConfig({ fastForward: "2x" });
+        this.audio.setModeMuted(true);
+        this.toolbarEl.update({ fastForward: "2x" });
+      }
+    });
+
+    window.addEventListener("keyup", (ev) => {
+      if (ev.code === "Backspace") {
+        this.setRewindMode("off");
+      } else if (ev.code === "Tab") {
+        this.pacer.updateConfig({ fastForward: "off" });
+        this.audio.setModeMuted(false);
+        this.toolbarEl.update({ fastForward: "off" });
+      }
+    });
+  }
+
+  private attachDragAndDrop(): void {
+    let dragDepth = 0;
+    const onEnter = (ev: DragEvent): void => {
+      ev.preventDefault();
+      dragDepth++;
+      this.dropOverlayEl.hidden = false;
+    };
+    const onOver = (ev: DragEvent): void => {
+      ev.preventDefault();
+    };
+    const onLeave = (): void => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) this.dropOverlayEl.hidden = true;
+    };
+    const onDrop = (ev: DragEvent): void => {
+      ev.preventDefault();
+      dragDepth = 0;
+      this.dropOverlayEl.hidden = true;
+      const file = ev.dataTransfer?.files?.[0];
+      if (file) {
+        void this.handleDroppedOrSelectedFile(file);
+      }
+    };
+    this.root.addEventListener("dragenter", onEnter);
+    this.root.addEventListener("dragover", onOver);
+    this.root.addEventListener("dragleave", onLeave);
+    this.root.addEventListener("drop", onDrop);
+  }
+
+  private attachCanvasResizeObserver(): void {
+    const syncSize = (): void => {
+      const rect = this.viewportEl.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = Math.max(256, Math.floor(rect.width * dpr));
+      const h = Math.max(240, Math.floor(rect.height * dpr));
+      this.workerClient?.resize(w, h);
+    };
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => syncSize());
+      ro.observe(this.viewportEl);
+    } else {
+      window.addEventListener("resize", syncSize);
+    }
+    syncSize();
+  }
+
+  dispose(): void {
+    cancelAnimationFrame(this.rafId);
+    this.unbindVpad?.();
+    this.unbindLifecycle?.();
+    this.flushCtrl.dispose();
+    this.locks.dispose();
+    this.audio.dispose();
+    this.workerClient?.dispose();
+    void this.rewindMaxMiB;
+    void this.readOnlyReason;
+  }
+}

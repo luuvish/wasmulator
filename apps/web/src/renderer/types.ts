@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT
+// Shared renderer interfaces, built-in post-shader IDs, custom .wshader.json types,
+// and forward-compatible 3D GpuCommandBuffer & 64-bit TextureCache scaffolds.
+
+import type { RendererBackendKind, VideoSurfaceView } from "../abi/types.js";
+import type { CalibrationConfig } from "./calibration.js";
+
+export type BuiltInShaderId =
+  | "nearest-integer"
+  | "sharp-bilinear"
+  | "lightweight-crt"
+  | "lcd-dot-grid";
+
+export interface BuiltInShaderMeta {
+  readonly id: BuiltInShaderId;
+  readonly name: string;
+  readonly modeIndex: number;
+  readonly description: string;
+  readonly defaultParams: readonly [number, number, number, number];
+  readonly paramLabels: readonly [string, string, string, string];
+}
+
+export interface CustomShaderPreset {
+  readonly name: string;
+  readonly version: 1;
+  readonly wgsl?: string;
+  readonly glsl300?: string;
+  readonly params: [number, number, number, number];
+}
+
+export interface ShaderApplyResult {
+  readonly ok: boolean;
+  readonly activeShaderName: string;
+  readonly fellBackToNearest: boolean;
+  readonly warning?: string;
+}
+
+export interface RenderFrameMetrics {
+  readonly gpuMs: number;
+  readonly backend: RendererBackendKind;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+}
+
+export interface RenderBackend {
+  readonly kind: RendererBackendKind;
+  readonly activeShaderName: string;
+  resize(width: number, height: number): void;
+  setCalibration(config: CalibrationConfig): void;
+  setBuiltInShader(
+    id: BuiltInShaderId,
+    params?: readonly [number, number, number, number],
+  ): Promise<ShaderApplyResult>;
+  setCustomShader(preset: CustomShaderPreset): Promise<ShaderApplyResult>;
+  present2D(surface: VideoSurfaceView, frameIndex: number): RenderFrameMetrics;
+  dispose(): void;
+}
+
+// Forward-compatible 3D pipeline IDs (Phase 4 NDS GX / Phase 5 PSP GU)
+export const enum ShaderPipelineId {
+  Present2D = 0,
+  Nds3D = 1,
+  PspGu = 2,
+}
+
+export interface GpuCommandBatchHeader {
+  readonly pipelineId: ShaderPipelineId;
+  readonly virtualRenderTargetId: number;
+  readonly internalScale: 1 | 2 | 3 | 4;
+  readonly commandBytesLength: number;
+}
+
+/**
+ * 64-bit content-hash LRU Texture Cache scaffold shared by 2D & future 3D pipelines.
+ */
+export class TextureHashCache<T> {
+  private readonly entries = new Map<bigint, T>();
+  private readonly maxEntries: number;
+  private readonly onEvict?: (resource: T) => void;
+
+  constructor(maxEntries = 512, onEvict?: (resource: T) => void) {
+    this.maxEntries = Math.max(16, maxEntries);
+    this.onEvict = onEvict;
+  }
+
+  get(hash: bigint): T | undefined {
+    const found = this.entries.get(hash);
+    if (found !== undefined) {
+      // Refresh LRU order
+      this.entries.delete(hash);
+      this.entries.set(hash, found);
+    }
+    return found;
+  }
+
+  set(hash: bigint, value: T): void {
+    if (this.entries.has(hash)) {
+      this.entries.delete(hash);
+    } else if (this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        const old = this.entries.get(oldestKey);
+        this.entries.delete(oldestKey);
+        if (old !== undefined) {
+          this.onEvict?.(old);
+        }
+      }
+    }
+    this.entries.set(hash, value);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  clear(): void {
+    if (this.onEvict) {
+      for (const val of this.entries.values()) {
+        this.onEvict(val);
+      }
+    }
+    this.entries.clear();
+  }
+}

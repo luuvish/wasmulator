@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: MIT
+// Dedicated Emulator Web Worker:
+// - Dynamically loads /wasm/wasmulator-<system>.wasm via Hybrid ABI (or built-in MockCore)
+// - Runs WebGPU primary / WebGL2 fallback directly on OffscreenCanvas (or Transferable fallback)
+// - Dual-mode transport: Mode A (SAB Input + SAB SPSC Audio + Atomics DRC) / Mode B (Transferable + MessagePort)
+// - Sync BlockStorage bridge (<=64 MiB RAM, >64 MiB FileReaderSync, optional OPFS SyncAccessHandle)
+// - Rewind XOR-delta buffer, WMOV movie record/replay, CheatEngine + RAM Search.
+
+import { RamSearcher } from "../abi/cheats.js";
+import { INPUT_FRAME_BYTES } from "../abi/input-frame.js";
+import {
+  decodeWmov,
+  encodeWmov,
+  RewindBuffer,
+  type WmovMovie,
+} from "../abi/rewind-and-containers.js";
+import type {
+  CoreInstance,
+  MovieStats,
+  SystemSlug,
+  TransportMode,
+} from "../abi/types.js";
+import { loadSystemCore } from "../abi/wasm-loader.js";
+import { createHostRenderer } from "../renderer/create-renderer.js";
+import type { RenderBackend } from "../renderer/types.js";
+import {
+  FileReaderSyncBlockDevice,
+  MemoryBlockDevice,
+  OpfsSyncHandleBlockDevice,
+  selectMediaBackingStrategy,
+  WorkerBlockStorageBridge,
+  type BlockBackingKind,
+} from "../storage/block-storage.js";
+import { isOpfsLockError } from "../storage/opfs-lock.js";
+import { OpfsStore } from "../storage/opfs-store.js";
+import {
+  AUDIO_RING_CAPACITY_FRAMES,
+  AUDIO_TARGET_WATERMARK_FRAMES,
+  SabAudioRingBuffer,
+  SabInputSlot,
+} from "../transport/sab-ring-buffer.js";
+import { computeDrcRatioFromFill } from "../transport/transport.js";
+import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
+
+const workerScope = self as unknown as WorkerGlobalScopeLike;
+
+let core: CoreInstance | null = null;
+let renderer: RenderBackend | null = null;
+let transportMode: TransportMode = "transferable";
+let sabInput: SabInputSlot | null = null;
+let sabAudio: SabAudioRingBuffer | null = null;
+let audioPort: MessagePort | null = null;
+let portAudioFillFrames = AUDIO_TARGET_WATERMARK_FRAMES;
+let portAudioCapacity = AUDIO_RING_CAPACITY_FRAMES;
+let sampleRate = 48000;
+let drcRatio = 1.0;
+
+const blockStorage = new WorkerBlockStorageBridge();
+const opfsStore = new OpfsStore();
+const ramSearcher = new RamSearcher();
+const rewindBuffer = new RewindBuffer(64, 1);
+const scratchInput = new Uint8Array(INPUT_FRAME_BYTES);
+
+let activeMediaBacking: BlockBackingKind | undefined;
+let movieMode: "idle" | "recording" | "playing" = "idle";
+let recordedFrames: Uint8Array[] = [];
+let recordedInitialState: Uint8Array = new Uint8Array(0);
+let playbackMovie: WmovMovie | null = null;
+let playbackCursor = 0;
+
+function post(msg: WorkerToMainMessage, transfer?: Transferable[]): void {
+  workerScope.postMessage(msg, transfer);
+}
+
+function getRewindStats() {
+  if (core?.handlesNativeRewind && core.getRewindStats) {
+    return core.getRewindStats();
+  }
+  return rewindBuffer.getStats();
+}
+
+function getMovieStats(): MovieStats {
+  if (movieMode === "recording") {
+    return {
+      state: "recording",
+      frameIndex: recordedFrames.length,
+      totalFrames: recordedFrames.length,
+    };
+  }
+  if (movieMode === "playing" && playbackMovie) {
+    return {
+      state: "playing",
+      frameIndex: playbackCursor,
+      totalFrames: playbackMovie.frames.length,
+    };
+  }
+  return { state: "idle", frameIndex: 0, totalFrames: 0 };
+}
+
+async function initSystem(slug: SystemSlug): Promise<void> {
+  core?.dispose();
+  rewindBuffer.clear();
+  ramSearcher.reset();
+  movieMode = "idle";
+  recordedFrames = [];
+  playbackMovie = null;
+  playbackCursor = 0;
+
+  const loaded = await loadSystemCore(slug, blockStorage);
+  core = loaded.core;
+  core.setAudioSampleRate(sampleRate);
+  if (core.handlesNativeRewind) {
+    rewindBuffer.clear();
+  } else {
+    rewindBuffer.setStride(core.descriptor.defaultRewindStride);
+  }
+
+  post({
+    type: "ready",
+    descriptor: core.descriptor,
+    isMock: loaded.isMock,
+    notice: loaded.notice,
+    transportMode,
+    rendererBackend: renderer ? renderer.kind : "main-thread",
+    activeShaderName: renderer ? renderer.activeShaderName : "Nearest Integer",
+    rewindStats: getRewindStats(),
+    movieStats: getMovieStats(),
+  });
+}
+
+function pushAudioToTransport(samples: Float32Array, muteAudio: boolean): number {
+  const frameCount = samples.length >>> 1;
+  if (transportMode === "sab" && sabAudio) {
+    if (!muteAudio && frameCount > 0) {
+      sabAudio.writeStereoInterleaved(samples, frameCount);
+    }
+    drcRatio = sabAudio.computeDrcRatio(0.005);
+    core?.setDrcRatio(drcRatio);
+    return sabAudio.fillPercent();
+  }
+
+  if (audioPort) {
+    if (!muteAudio && frameCount > 0) {
+      // Transfer a tight copy so WASM linear memory stays intact
+      const copy = new Float32Array(samples);
+      audioPort.postMessage({ type: "samples", samples: copy }, [copy.buffer]);
+    }
+    drcRatio = computeDrcRatioFromFill(portAudioFillFrames, AUDIO_TARGET_WATERMARK_FRAMES, 0.005);
+    core?.setDrcRatio(drcRatio);
+    return (portAudioFillFrames / Math.max(1, portAudioCapacity)) * 100;
+  }
+
+  return 0;
+}
+
+async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
+  switch (msg.type) {
+    case "init": {
+      transportMode = msg.transportMode;
+      sampleRate = msg.sampleRate || 48000;
+
+      if (msg.transportMode === "sab" && msg.inputSab && msg.audioSab) {
+        sabInput = new SabInputSlot(msg.inputSab);
+        sabAudio = new SabAudioRingBuffer(msg.audioSab);
+        audioPort = null;
+      } else {
+        sabInput = null;
+        sabAudio = null;
+        audioPort = msg.audioPort ?? null;
+        if (audioPort) {
+          audioPort.onmessage = (ev: MessageEvent) => {
+            const data = ev.data as { type?: string; fillFrames?: number; capacityFrames?: number };
+            if (data?.type === "fill") {
+              portAudioFillFrames = data.fillFrames ?? AUDIO_TARGET_WATERMARK_FRAMES;
+              portAudioCapacity = data.capacityFrames ?? AUDIO_RING_CAPACITY_FRAMES;
+            }
+          };
+        }
+      }
+
+      if (msg.offscreenCanvas) {
+        try {
+          msg.offscreenCanvas.width = Math.max(1, msg.canvasWidth);
+          msg.offscreenCanvas.height = Math.max(1, msg.canvasHeight);
+          renderer = await createHostRenderer(msg.offscreenCanvas, "auto");
+        } catch (err) {
+          renderer = null;
+          post({
+            type: "notice",
+            severity: "warn",
+            message: `Worker OffscreenCanvas GPU init failed (${err instanceof Error ? err.message : String(err)}); using main-thread canvas fallback.`,
+          });
+        }
+      }
+
+      await initSystem(msg.systemSlug);
+      break;
+    }
+
+    case "load-system": {
+      await initSystem(msg.systemSlug);
+      break;
+    }
+
+    case "mount-media": {
+      if (!core) return;
+      try {
+        if (msg.pinnedKey) {
+          try {
+            const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
+            if (syncHandle) {
+              const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, false);
+              blockStorage.mount(msg.slotId, dev);
+              activeMediaBacking = dev.kind;
+              const headerSample = new Uint8Array(Math.min(65536, dev.byteLength));
+              dev.readSync(0, headerSample);
+              core.mountMedia(msg.slotId, msg.name, headerSample, dev.byteLength);
+              rewindBuffer.clear();
+              post({
+                type: "notice",
+                severity: "info",
+                message: `Mounted pinned OPFS image '${msg.name}' (${(dev.byteLength / (1024 * 1024)).toFixed(1)} MiB).`,
+              });
+              break;
+            }
+          } catch (err) {
+            if (isOpfsLockError(err)) {
+              post({
+                type: "opfs-lock-error",
+                resourceKey: `pinned/${msg.pinnedKey}`,
+                reason: "OPFS SyncAccessHandle locked by another tab (NoModificationAllowedError).",
+              });
+              return;
+            }
+            throw err;
+          }
+        }
+
+        if (msg.file) {
+          const strategy = selectMediaBackingStrategy(msg.file.size);
+          if (strategy === "memory") {
+            const bytes = new Uint8Array(await msg.file.arrayBuffer());
+            const dev = new MemoryBlockDevice(msg.name, bytes, false);
+            blockStorage.mount(msg.slotId, dev);
+            activeMediaBacking = dev.kind;
+            core.mountMedia(msg.slotId, msg.name, bytes, bytes.byteLength);
+          } else {
+            // > 64 MiB: instant zero-copy Worker FileReaderSync streaming
+            const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
+            blockStorage.mount(msg.slotId, dev);
+            activeMediaBacking = dev.kind;
+            const headerSample = new Uint8Array(Math.min(65536, dev.byteLength));
+            dev.readSync(0, headerSample);
+            core.mountMedia(msg.slotId, msg.name, headerSample, dev.byteLength);
+          }
+          rewindBuffer.clear();
+          post({
+            type: "notice",
+            severity: "info",
+            message: `Loaded '${msg.name}' via ${activeMediaBacking === "memory" ? "RAM (≤64 MiB)" : "FileReaderSync instant stream (>64 MiB)"}.`,
+          });
+        } else if (msg.bytes) {
+          const dev = new MemoryBlockDevice(msg.name, msg.bytes, false);
+          blockStorage.mount(msg.slotId, dev);
+          activeMediaBacking = dev.kind;
+          core.mountMedia(msg.slotId, msg.name, msg.bytes, msg.bytes.byteLength);
+          rewindBuffer.clear();
+        }
+      } catch (err) {
+        post({
+          type: "error",
+          message: `Failed to mount '${msg.name}': ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      break;
+    }
+
+    case "eject-media": {
+      blockStorage.eject(msg.slotId);
+      activeMediaBacking = undefined;
+      core?.ejectMedia(msg.slotId);
+      rewindBuffer.clear();
+      break;
+    }
+
+    case "reset": {
+      core?.reset(msg.kind);
+      rewindBuffer.clear();
+      break;
+    }
+
+    case "step": {
+      if (!core) {
+        post({ type: "step-skipped" });
+        return;
+      }
+      if (transportMode === "sab" && sabInput) {
+        sabInput.read(scratchInput);
+      } else if (msg.inputBytes) {
+        scratchInput.set(msg.inputBytes.subarray(0, INPUT_FRAME_BYTES));
+      }
+
+      const steps = Math.max(1, Math.min(8, msg.steps | 0));
+      let lastStats = null;
+      let audioFillPct = 0;
+
+      for (let i = 0; i < steps; i++) {
+        let frameInput: Uint8Array = scratchInput;
+        if (movieMode === "playing" && playbackMovie) {
+          const next = playbackMovie.frames[playbackCursor];
+          if (next) {
+            frameInput = next;
+            playbackCursor++;
+          } else {
+            movieMode = "idle";
+            post({
+              type: "notice",
+              severity: "info",
+              message: "WMOV movie playback completed.",
+            });
+          }
+        } else if (movieMode === "recording") {
+          recordedFrames.push(new Uint8Array(scratchInput));
+        }
+
+        const skipVideo = i < msg.skipVideoSteps;
+        lastStats = core.runFrame(frameInput, skipVideo);
+
+        const audio = core.getAudioSamples();
+        audioFillPct = pushAudioToTransport(audio, msg.muteAudio);
+
+        // When backed by WasmHybridCore (`crates/wasm-bridge`), Rust handles Dirty-Page XOR + lz4
+        // rewind natively inside `run_frame()` with zero WASM->JS heap allocation.
+        if (
+          !core.handlesNativeRewind &&
+          rewindBuffer.getStats().enabled &&
+          core.descriptor.supportsSaveState
+        ) {
+          try {
+            rewindBuffer.push(core.saveState());
+          } catch {
+            // Skip rewind capture if core doesn't support saveState yet
+          }
+        }
+      }
+
+      if (!lastStats) {
+        post({ type: "step-skipped", rewindStats: getRewindStats() });
+        return;
+      }
+
+      const surface = core.getVideoSurface(0);
+      let gpuMs = 0;
+      let framePixels: Uint8Array | undefined;
+      let frameWidth: number | undefined;
+      let frameHeight: number | undefined;
+      let transfer: Transferable[] | undefined;
+
+      if (renderer) {
+        const metrics = renderer.present2D(surface, lastStats.frameIndex);
+        gpuMs = metrics.gpuMs;
+      } else {
+        // Main-thread renderer fallback: transfer copy of RGBA frame
+        framePixels = new Uint8Array(surface.pixels);
+        frameWidth = surface.width;
+        frameHeight = surface.height;
+        transfer = [framePixels.buffer];
+      }
+
+      const batteryDirty = core.consumeBatteryDirty();
+      post(
+        {
+          type: "frame-done",
+          stats: lastStats,
+          gpuMs,
+          rendererBackend: renderer ? renderer.kind : "main-thread",
+          audioFillPct,
+          drcRatio,
+          rewindStats: getRewindStats(),
+          movieStats: getMovieStats(),
+          batteryDirty,
+          mediaBacking: activeMediaBacking,
+          framePixels,
+          frameWidth,
+          frameHeight,
+        },
+        transfer,
+      );
+      break;
+    }
+
+    case "rewind-step": {
+      if (!core) {
+        post({ type: "step-skipped" });
+        return;
+      }
+      let landedFrame = 0;
+      if (core.handlesNativeRewind && core.rewindFrames) {
+        try {
+          const landed = core.rewindFrames(msg.steps);
+          if (landed === null) {
+            post({ type: "step-skipped", rewindStats: getRewindStats() });
+            return;
+          }
+          landedFrame = landed;
+        } catch (err) {
+          post({ type: "step-skipped", rewindStats: getRewindStats() });
+          post({
+            type: "notice",
+            severity: "warn",
+            message: `Rewind restore failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+          return;
+        }
+      } else {
+        const restored = rewindBuffer.pop(msg.steps);
+        if (!restored) {
+          post({ type: "step-skipped", rewindStats: getRewindStats() });
+          return;
+        }
+        try {
+          core.loadState(restored);
+        } catch (err) {
+          post({ type: "step-skipped", rewindStats: getRewindStats() });
+          post({
+            type: "notice",
+            severity: "warn",
+            message: `Rewind restore failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+          return;
+        }
+      }
+
+      // Render the restored frame immediately (audio muted)
+      const surface = core.getVideoSurface(0);
+      let gpuMs = 0;
+      let framePixels: Uint8Array | undefined;
+      let frameWidth: number | undefined;
+      let frameHeight: number | undefined;
+      let transfer: Transferable[] | undefined;
+
+      if (renderer) {
+        const metrics = renderer.present2D(surface, landedFrame);
+        gpuMs = metrics.gpuMs;
+      } else {
+        framePixels = new Uint8Array(surface.pixels);
+        frameWidth = surface.width;
+        frameHeight = surface.height;
+        transfer = [framePixels.buffer];
+      }
+
+      post(
+        {
+          type: "frame-done",
+          stats: {
+            frameIndex: landedFrame,
+            cyclesExecuted: 0,
+            audioFramesProduced: 0,
+            workerMs: 0.1,
+            dirtyPagesCount: 0,
+          },
+          gpuMs,
+          rendererBackend: renderer ? renderer.kind : "main-thread",
+          audioFillPct: 0,
+          drcRatio: 1.0,
+          rewindStats: getRewindStats(),
+          movieStats: getMovieStats(),
+          batteryDirty: false,
+          framePixels,
+          frameWidth,
+          frameHeight,
+        },
+        transfer,
+      );
+      break;
+    }
+
+    case "set-calibration": {
+      renderer?.setCalibration(msg.calibration);
+      break;
+    }
+
+    case "set-builtin-shader": {
+      if (!renderer) {
+        post({
+          type: "shader-result",
+          result: { ok: true, activeShaderName: msg.shaderId, fellBackToNearest: false },
+        });
+        return;
+      }
+      const result = await renderer.setBuiltInShader(msg.shaderId, msg.params);
+      post({ type: "shader-result", result });
+      break;
+    }
+
+    case "set-custom-shader": {
+      if (!renderer) {
+        post({
+          type: "shader-result",
+          result: {
+            ok: false,
+            activeShaderName: "Nearest Integer",
+            fellBackToNearest: true,
+            warning: "Worker renderer inactive; custom shader applied on main-thread backend.",
+          },
+        });
+        return;
+      }
+      const result = await renderer.setCustomShader(msg.preset);
+      post({ type: "shader-result", result });
+      break;
+    }
+
+    case "set-palette": {
+      core?.setPalette(msg.rgb192);
+      break;
+    }
+
+    case "resize": {
+      renderer?.resize(msg.width, msg.height);
+      break;
+    }
+
+    case "save-state": {
+      if (!core) {
+        post({ type: "save-state-result", reqId: msg.reqId, error: "Core not initialized" });
+        return;
+      }
+      try {
+        const bytes = core.saveState();
+        post({ type: "save-state-result", reqId: msg.reqId, bytes }, [bytes.buffer]);
+      } catch (err) {
+        post({
+          type: "save-state-result",
+          reqId: msg.reqId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      break;
+    }
+
+    case "load-state": {
+      if (!core) {
+        post({ type: "load-state-result", reqId: msg.reqId, ok: false, error: "Core not initialized" });
+        return;
+      }
+      try {
+        core.loadState(msg.bytes);
+        rewindBuffer.clear();
+        post({ type: "load-state-result", reqId: msg.reqId, ok: true });
+      } catch (err) {
+        post({
+          type: "load-state-result",
+          reqId: msg.reqId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      break;
+    }
+
+    case "set-rewind-config": {
+      if (core?.handlesNativeRewind && core.setRewindConfig) {
+        rewindBuffer.clear();
+        core.setRewindConfig(
+          msg.enabled,
+          msg.maxMiB,
+          msg.stride ?? core.descriptor.defaultRewindStride,
+        );
+      } else {
+        rewindBuffer.setEnabled(msg.enabled);
+        rewindBuffer.setMaxMiB(msg.maxMiB);
+        if (msg.stride !== undefined) {
+          rewindBuffer.setStride(msg.stride);
+        }
+      }
+      break;
+    }
+
+    case "sync-cheats": {
+      core?.syncCheats(msg.cheats);
+      break;
+    }
+
+    case "ram-search": {
+      if (!core) {
+        post({ type: "ram-search-result", reqId: msg.reqId, hits: [], candidateCount: 0 });
+        return;
+      }
+      if (msg.reset) {
+        ramSearcher.reset();
+      }
+      const ram = core.readRam(0, core.getRamSize());
+      const hits = ramSearcher.search(ram, msg.op, msg.targetValue, 64);
+      post({
+        type: "ram-search-result",
+        reqId: msg.reqId,
+        hits,
+        candidateCount: ramSearcher.candidateCount,
+      });
+      break;
+    }
+
+    case "ram-write": {
+      core?.writeRam(msg.addr, new Uint8Array([msg.value & 0xff]));
+      break;
+    }
+
+    case "movie-record-start": {
+      if (!core) return;
+      recordedFrames = [];
+      if (msg.includeInitialState && core.descriptor.supportsSaveState) {
+        try {
+          recordedInitialState = core.saveState();
+        } catch {
+          recordedInitialState = new Uint8Array(0);
+        }
+      } else {
+        recordedInitialState = new Uint8Array(0);
+        core.reset("hard");
+      }
+      movieMode = "recording";
+      post({ type: "notice", severity: "info", message: "Started recording .wmov movie." });
+      break;
+    }
+
+    case "movie-record-stop": {
+      if (!core || movieMode !== "recording") {
+        post({ type: "movie-stop-result", reqId: msg.reqId, frameCount: 0, error: "Not recording" });
+        return;
+      }
+      movieMode = "idle";
+      const bytes = encodeWmov({
+        systemId: core.descriptor.id,
+        flags: recordedInitialState.byteLength > 0 ? 1 : 0,
+        mediaFingerprint: new Uint8Array(32),
+        firmwareFingerprint: new Uint8Array(32),
+        cheatHash: new Uint8Array(32),
+        initialState: recordedInitialState,
+        frames: recordedFrames,
+      });
+      const count = recordedFrames.length;
+      recordedFrames = [];
+      recordedInitialState = new Uint8Array(0);
+      post({ type: "movie-stop-result", reqId: msg.reqId, bytes, frameCount: count }, [
+        bytes.buffer,
+      ]);
+      break;
+    }
+
+    case "movie-play-start": {
+      if (!core) return;
+      try {
+        const movie = decodeWmov(msg.bytes);
+        if (movie.systemId !== core.descriptor.id) {
+          throw new Error(`Movie system ID (${movie.systemId}) does not match active system (${core.descriptor.id}).`);
+        }
+        if (movie.initialState.byteLength > 0) {
+          core.loadState(movie.initialState);
+        } else {
+          core.reset("hard");
+        }
+        playbackMovie = movie;
+        playbackCursor = 0;
+        movieMode = "playing";
+        rewindBuffer.clear();
+        post({
+          type: "notice",
+          severity: "info",
+          message: `Playing .wmov movie (${movie.frames.length} frames).`,
+        });
+      } catch (err) {
+        post({
+          type: "error",
+          message: `Could not play .wmov: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      break;
+    }
+
+    case "movie-play-stop": {
+      movieMode = "idle";
+      playbackMovie = null;
+      playbackCursor = 0;
+      break;
+    }
+
+    case "load-battery": {
+      core?.loadBatteryRam(msg.bytes);
+      break;
+    }
+
+    case "flush-battery": {
+      blockStorage.flushAll();
+      const bytes = core ? core.getBatteryRam() : null;
+      if (bytes) {
+        post({ type: "battery-data", reqId: msg.reqId, reason: msg.reason, bytes }, [bytes.buffer]);
+      } else {
+        post({ type: "battery-data", reqId: msg.reqId, reason: msg.reason, bytes: null });
+      }
+      break;
+    }
+
+    case "set-sample-rate": {
+      sampleRate = msg.sampleRate;
+      core?.setAudioSampleRate(sampleRate);
+      break;
+    }
+  }
+}
+
+let messageQueue: Promise<void> = Promise.resolve();
+
+workerScope.addEventListener("message", (ev: MessageEvent) => {
+  const msg = ev.data as MainToWorkerMessage;
+  messageQueue = messageQueue
+    .then(() => handleMessage(msg))
+    .catch((err) => {
+      post({
+        type: "error",
+        message: `Worker unhandled error: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    });
+});

@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT
+//! Bidirectional `.wmov` <-> `.wmov.jsonl` converter (`wasmulator movie <export|import>`).
+
+use std::fs;
+use std::path::Path;
+
+use wasmulator_runtime_common::{export_jsonl, import_jsonl, WmovMovie};
+
+use crate::cli::{MovieAction, MovieArgs};
+use crate::error::CliError;
+
+/// Summary of a completed `wasmulator movie` conversion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovieConvertSummary {
+    pub action: MovieAction,
+    pub system: String,
+    pub total_frames: u64,
+    pub rle_runs: usize,
+    pub has_initial_state: bool,
+    pub output_bytes: usize,
+}
+
+/// Executes `wasmulator movie <export|import> <input> <output>`.
+pub fn execute_movie(args: &MovieArgs) -> Result<MovieConvertSummary, CliError> {
+    convert_movie(args.action, &args.input, &args.output)
+}
+
+/// Performs `.wmov` <-> `.wmov.jsonl` conversion between `input` and `output`.
+pub fn convert_movie(
+    action: MovieAction,
+    input: &Path,
+    output: &Path,
+) -> Result<MovieConvertSummary, CliError> {
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    match action {
+        MovieAction::Export => {
+            let bin = fs::read(input)?;
+            let movie = WmovMovie::decode(&bin)?;
+            let jsonl = export_jsonl(&movie)?;
+            fs::write(output, &jsonl)?;
+            Ok(MovieConvertSummary {
+                action,
+                system: movie.header.system_id.as_str().to_string(),
+                total_frames: movie.total_frames(),
+                rle_runs: movie.runs.len(),
+                has_initial_state: movie.initial_state.is_some(),
+                output_bytes: jsonl.len(),
+            })
+        }
+        MovieAction::Import => {
+            let text = fs::read_to_string(input)?;
+            let movie = import_jsonl(&text)?;
+            let bin = movie.encode()?;
+            fs::write(output, &bin)?;
+            Ok(MovieConvertSummary {
+                action,
+                system: movie.header.system_id.as_str().to_string(),
+                total_frames: movie.total_frames(),
+                rle_runs: movie.runs.len(),
+                has_initial_state: movie.initial_state.is_some(),
+                output_bytes: bin.len(),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmulator_core_api::{button_bits, InputFrame, SystemId};
+
+    #[test]
+    fn movie_export_import_round_trip() {
+        let tmp =
+            std::env::temp_dir().join(format!("wasmulator-movie-test-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let wmov_in = tmp.join("sample.wmov");
+        let jsonl_mid = tmp.join("sample.wmov.jsonl");
+        let wmov_out = tmp.join("roundtrip.wmov");
+
+        let mut movie = WmovMovie::new(SystemId::Nes, [0x55u8; 32]);
+        movie.push_run(30, InputFrame::neutral());
+        let mut press = InputFrame::neutral();
+        press.pad0_buttons = button_bits::A | button_bits::START;
+        movie.push_run(10, press);
+        let original_bin = movie.encode().unwrap();
+        fs::write(&wmov_in, &original_bin).unwrap();
+
+        let exp = convert_movie(MovieAction::Export, &wmov_in, &jsonl_mid).unwrap();
+        assert_eq!(exp.total_frames, 40);
+        assert_eq!(exp.rle_runs, 2);
+
+        let imp = convert_movie(MovieAction::Import, &jsonl_mid, &wmov_out).unwrap();
+        assert_eq!(imp.total_frames, 40);
+        assert_eq!(imp.rle_runs, 2);
+
+        let final_bin = fs::read(&wmov_out).unwrap();
+        assert_eq!(final_bin, original_bin);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

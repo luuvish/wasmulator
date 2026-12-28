@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "wasmulator-sound-psg"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room AY-3-8910 / YM2149 / Sunsoft 5B PSG audio core for wasmulator"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1.0", default-features = false, features = ["derive"], optional = true }

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+dist/
+dist-test/
+.vite/
+node_modules/
+*.tsbuildinfo
+public/wasm/*
+!public/wasm/README.md

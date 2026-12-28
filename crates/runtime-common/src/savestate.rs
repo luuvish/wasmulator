@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: MIT
+//! `WMLT` binary SaveState container (52-byte header + CRC32C + optional `lz4_flex` compression).
+
+use wasmulator_core_api::{
+    CoreError, Machine, SaveStateError, SaveStateReader, SaveStateWriter, SystemId,
+};
+
+use crate::hash::crc32c;
+
+/// 4-byte container magic (`0x57, 0x4D, 0x4C, 0x54`).
+pub const WMLT_MAGIC: [u8; 4] = *b"WMLT";
+/// Current `WMLT` container format version.
+pub const WMLT_CONTAINER_VERSION: u16 = 1;
+/// Exact fixed `WMLT` binary header length in bytes.
+pub const WMLT_HEADER_LEN: usize = 52;
+/// Header flag bit 0: payload is compressed with `lz4_flex` raw block compression.
+pub const WMLT_FLAG_LZ4_COMPRESSED: u16 = 1 << 0;
+/// Hard safety cap on uncompressed SaveState payload (128 MiB) to guard against corrupt files.
+pub const WMLT_MAX_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+
+/// Parsed 52-byte `WMLT` SaveState container header.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct WmltHeader {
+    pub container_version: u16,
+    pub flags: u16,
+    pub system_id: SystemId,
+    pub system_schema_version: u16,
+    pub uncompressed_len: u32,
+    pub payload_crc32c: u32,
+    pub media_fingerprint: [u8; 32],
+}
+
+impl WmltHeader {
+    #[inline]
+    pub const fn is_compressed(&self) -> bool {
+        (self.flags & WMLT_FLAG_LZ4_COMPRESSED) != 0
+    }
+
+    pub fn to_bytes(&self) -> [u8; WMLT_HEADER_LEN] {
+        let mut out = [0u8; WMLT_HEADER_LEN];
+        out[0..4].copy_from_slice(&WMLT_MAGIC);
+        out[4..6].copy_from_slice(&self.container_version.to_le_bytes());
+        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..10].copy_from_slice(&(self.system_id as u16).to_le_bytes());
+        out[10..12].copy_from_slice(&self.system_schema_version.to_le_bytes());
+        out[12..16].copy_from_slice(&self.uncompressed_len.to_le_bytes());
+        out[16..20].copy_from_slice(&self.payload_crc32c.to_le_bytes());
+        out[20..52].copy_from_slice(&self.media_fingerprint);
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, SaveStateError> {
+        if raw.len() < WMLT_HEADER_LEN {
+            return Err(SaveStateError::TruncatedData);
+        }
+        if raw[0..4] != WMLT_MAGIC {
+            return Err(SaveStateError::InvalidMagic);
+        }
+        let container_version = u16::from_le_bytes([raw[4], raw[5]]);
+        if container_version != WMLT_CONTAINER_VERSION {
+            return Err(SaveStateError::UnsupportedContainerVersion(
+                container_version,
+            ));
+        }
+        let flags = u16::from_le_bytes([raw[6], raw[7]]);
+        let raw_sys = u16::from_le_bytes([raw[8], raw[9]]);
+        let system_id =
+            SystemId::from_u16(raw_sys).ok_or(SaveStateError::UnknownSystemId(raw_sys))?;
+        let system_schema_version = u16::from_le_bytes([raw[10], raw[11]]);
+        let uncompressed_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        let payload_crc32c = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let mut media_fingerprint = [0u8; 32];
+        media_fingerprint.copy_from_slice(&raw[20..52]);
+        Ok(Self {
+            container_version,
+            flags,
+            system_id,
+            system_schema_version,
+            uncompressed_len,
+            payload_crc32c,
+            media_fingerprint,
+        })
+    }
+}
+
+/// Options controlling `WMLT` SaveState container encoding.
+#[derive(Copy, Clone, Debug)]
+pub struct WmltOptions {
+    pub compress: bool,
+    pub media_fingerprint: [u8; 32],
+}
+
+impl Default for WmltOptions {
+    fn default() -> Self {
+        Self {
+            compress: true,
+            media_fingerprint: [0u8; 32],
+        }
+    }
+}
+
+/// Schema compatibility enforcement policy during SaveState loading.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SchemaPolicy {
+    /// Pre-v1.0 policy: reject any schema version mismatch cleanly.
+    StrictExact,
+    /// Post-v1.0 policy: accept schemas in `[min_version, current_version]` for section migration.
+    AllowBackwardCompatible { min_version: u16 },
+}
+
+/// Wraps a populated [`SaveStateWriter`] into a complete `WMLT` container byte vector.
+pub fn encode_wmlt(
+    writer: &SaveStateWriter,
+    options: WmltOptions,
+) -> Result<Vec<u8>, SaveStateError> {
+    let raw = writer.payload();
+    if raw.len() > WMLT_MAX_UNCOMPRESSED_BYTES {
+        return Err(SaveStateError::PayloadTooLarge(raw.len()));
+    }
+    let uncompressed_len =
+        u32::try_from(raw.len()).map_err(|_| SaveStateError::PayloadTooLarge(raw.len()))?;
+    let checksum = crc32c(raw);
+
+    let (flags, body) = if options.compress {
+        (WMLT_FLAG_LZ4_COMPRESSED, lz4_flex::block::compress(raw))
+    } else {
+        (0u16, raw.to_vec())
+    };
+
+    let header = WmltHeader {
+        container_version: WMLT_CONTAINER_VERSION,
+        flags,
+        system_id: writer.system_id(),
+        system_schema_version: writer.schema_version(),
+        uncompressed_len,
+        payload_crc32c: checksum,
+        media_fingerprint: options.media_fingerprint,
+    };
+
+    let mut out = Vec::with_capacity(WMLT_HEADER_LEN + body.len());
+    out.extend_from_slice(&header.to_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Validates a `WMLT` container (magic, version, system, schema, fingerprint, CRC32C) and returns
+/// `(WmltHeader, SaveStateReader)`.
+pub fn decode_wmlt(
+    bytes: &[u8],
+    expected_system: Option<SystemId>,
+    expected_schema: Option<(u16, SchemaPolicy)>,
+    expected_fingerprint: Option<[u8; 32]>,
+) -> Result<(WmltHeader, SaveStateReader), SaveStateError> {
+    let header = WmltHeader::from_bytes(bytes)?;
+
+    if let Some(sys) = expected_system {
+        if header.system_id != sys {
+            return Err(SaveStateError::SystemMismatch {
+                expected: sys,
+                actual: header.system_id,
+            });
+        }
+    }
+
+    if let Some((current_schema, policy)) = expected_schema {
+        let ok = match policy {
+            SchemaPolicy::StrictExact => header.system_schema_version == current_schema,
+            SchemaPolicy::AllowBackwardCompatible { min_version } => {
+                header.system_schema_version >= min_version
+                    && header.system_schema_version <= current_schema
+            }
+        };
+        if !ok {
+            return Err(SaveStateError::SchemaVersionMismatch {
+                expected: current_schema,
+                actual: header.system_schema_version,
+            });
+        }
+    }
+
+    if let Some(fp) = expected_fingerprint {
+        if fp != [0u8; 32]
+            && header.media_fingerprint != [0u8; 32]
+            && header.media_fingerprint != fp
+        {
+            return Err(SaveStateError::FingerprintMismatch);
+        }
+    }
+
+    let expected_len = header.uncompressed_len as usize;
+    if expected_len > WMLT_MAX_UNCOMPRESSED_BYTES {
+        return Err(SaveStateError::PayloadTooLarge(expected_len));
+    }
+
+    let body = &bytes[WMLT_HEADER_LEN..];
+    let payload = if header.is_compressed() {
+        lz4_flex::block::decompress(body, expected_len)
+            .map_err(|e| SaveStateError::CompressionError(e.to_string()))?
+    } else {
+        if body.len() != expected_len {
+            return Err(SaveStateError::TruncatedData);
+        }
+        body.to_vec()
+    };
+
+    if payload.len() != expected_len {
+        return Err(SaveStateError::TruncatedData);
+    }
+
+    let actual_crc = crc32c(&payload);
+    if actual_crc != header.payload_crc32c {
+        return Err(SaveStateError::ChecksumMismatch {
+            expected: header.payload_crc32c,
+            actual: actual_crc,
+        });
+    }
+
+    let reader =
+        SaveStateReader::from_payload(header.system_id, header.system_schema_version, payload)?;
+    Ok((header, reader))
+}
+
+/// High-level helper that serializes a [`Machine`] into a `WMLT` container byte vector.
+pub fn save_machine_state(
+    machine: &dyn Machine,
+    schema_version: u16,
+    compress: bool,
+) -> Result<Vec<u8>, CoreError> {
+    let sys_id = machine.descriptor().id;
+    let mut writer = SaveStateWriter::new(sys_id, schema_version);
+    machine.save_state(&mut writer)?;
+    let bytes = encode_wmlt(
+        &writer,
+        WmltOptions {
+            compress,
+            media_fingerprint: machine.media_fingerprint(),
+        },
+    )?;
+    Ok(bytes)
+}
+
+/// High-level helper that verifies a `WMLT` container and restores state into `machine`.
+pub fn load_machine_state(
+    machine: &mut dyn Machine,
+    bytes: &[u8],
+    expected_schema: u16,
+    policy: SchemaPolicy,
+    verify_fingerprint: bool,
+) -> Result<WmltHeader, CoreError> {
+    let sys_id = machine.descriptor().id;
+    let fp = if verify_fingerprint {
+        Some(machine.media_fingerprint())
+    } else {
+        None
+    };
+    let (header, mut reader) =
+        decode_wmlt(bytes, Some(sys_id), Some((expected_schema, policy)), fp)?;
+    machine.load_state(&mut reader)?;
+    Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wmlt_round_trip_compressed_and_uncompressed() {
+        let mut writer = SaveStateWriter::new(SystemId::Nes, 3);
+        let ram = vec![0x42u8; 4096];
+        writer.write_section_bytes("WRAM", 1, &ram).unwrap();
+        writer.write_section_bytes("PPU", 1, &[1, 2, 3, 4]).unwrap();
+
+        let fp = [0xABu8; 32];
+        let compressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: true,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        let uncompressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: false,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        assert!(compressed.len() < uncompressed.len());
+
+        let (hdr, reader) = decode_wmlt(
+            &compressed,
+            Some(SystemId::Nes),
+            Some((3, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(hdr.is_compressed());
+        assert_eq!(hdr.media_fingerprint, fp);
+        assert_eq!(reader.read_section_bytes("WRAM").unwrap().1, &ram[..]);
+        assert_eq!(reader.read_section_bytes("PPU").unwrap().1, &[1, 2, 3, 4]);
+
+        // Uncompressed decode works identically.
+        let (hdr2, reader2) = decode_wmlt(
+            &uncompressed,
+            Some(SystemId::Nes),
+            Some((3, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(!hdr2.is_compressed());
+        assert_eq!(reader2.read_section_bytes("PPU").unwrap().1, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn wmlt_rejects_corrupt_crc_and_schema_mismatch() {
+        let mut writer = SaveStateWriter::new(SystemId::Snes, 2);
+        writer
+            .write_section_bytes("CPU_65816", 1, &[9, 8, 7, 6])
+            .unwrap();
+        let mut bytes = encode_wmlt(&writer, WmltOptions::default()).unwrap();
+
+        // Schema mismatch under StrictExact.
+        let err = decode_wmlt(
+            &bytes,
+            Some(SystemId::Snes),
+            Some((3, SchemaPolicy::StrictExact)),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            SaveStateError::SchemaVersionMismatch {
+                expected: 3,
+                actual: 2
+            }
+        );
+
+        // Allowed under backward-compatible migration range [1..=3].
+        assert!(decode_wmlt(
+            &bytes,
+            Some(SystemId::Snes),
+            Some((3, SchemaPolicy::AllowBackwardCompatible { min_version: 1 })),
+            None,
+        )
+        .is_ok());
+
+        // Corrupt a byte in the compressed body -> checksum or decompression failure.
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        let corrupt = decode_wmlt(&bytes, Some(SystemId::Snes), None, None).unwrap_err();
+        assert!(matches!(
+            corrupt,
+            SaveStateError::ChecksumMismatch { .. }
+                | SaveStateError::CompressionError(_)
+                | SaveStateError::TruncatedData
+        ));
+    }
+}
