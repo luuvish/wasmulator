@@ -27,10 +27,12 @@ import {
   parseCasBlockOffsets,
 } from "../src/abi/mock-core.js";
 import {
+  DEFAULT_MSX_EXPANSION_AUDIO,
   detectMediaSlotForFilename,
   detectSystemFromFilename,
   MSX_MEDIA_SLOT,
   SystemId,
+  type MsxExpansionAudioConfig,
   type VideoSurfaceView,
 } from "../src/abi/types.js";
 import {
@@ -45,7 +47,9 @@ import {
   MSX_GAMEPLAY_PASSTHROUGH_CODES,
 } from "../src/input/input-manager.js";
 import {
+  MSX_EXPANSION_AUDIO_STORAGE_KEY,
   resolveGlobalShortcut,
+  resolveMsxExpansionAudioConfig,
   shouldHardResetOnMediaMount,
 } from "../src/ui/shell-policy.js";
 import {
@@ -1034,4 +1038,145 @@ test("MSX Web UX: Space/Enter/Arrows/F1 work without Capture, Space never pauses
   hybrid.clearFirmware("opl4_wavebank");
   assert.deepEqual(clearedKeys, ["opl4_wavebank"]);
   assert.equal(hybrid.getOpl4WavebankLoaded(), false);
+});
+
+test("MSX Expansion Audio (MSX-AUDIO Y8950 & MoonSound OPL4): defaults, MockCore/WasmHybridCore forwarding, wavebank auto-enable & OPFS persistence", async () => {
+  // 1. Default state is both OFF
+  assert.deepEqual(DEFAULT_MSX_EXPANSION_AUDIO, { msxAudio: false, moonsound: false });
+
+  // 2. MockCore default state, explicit toggling, and auto-enabling MoonSound on opl4_wavebank mount
+  const mock = new MockCore("msx");
+  assert.deepEqual(mock.getMsxExpansionAudio(), { msxAudio: false, moonsound: false });
+
+  mock.setMsxExpansionAudio(true, false);
+  assert.deepEqual(mock.getMsxExpansionAudio(), { msxAudio: true, moonsound: false });
+
+  mock.setMsxExpansionAudio(false, true);
+  assert.deepEqual(mock.getMsxExpansionAudio(), { msxAudio: false, moonsound: true });
+
+  mock.setMsxExpansionAudio(false, false);
+  assert.deepEqual(mock.getMsxExpansionAudio(), { msxAudio: false, moonsound: false });
+
+  mock.mountFirmware("opl4_wavebank", new Uint8Array(128));
+  assert.equal(mock.getOpl4WavebankLoaded(), true);
+  assert.deepEqual(
+    mock.getMsxExpansionAudio(),
+    { msxAudio: false, moonsound: true },
+    "Mounting opl4_wavebank must automatically enable moonsound",
+  );
+
+  // Clearing wavebank keeps MoonSound toggle active so FM/OPL3 + 512 KiB SRAM works without a wavebank
+  mock.clearFirmware("opl4_wavebank");
+  assert.equal(mock.getOpl4WavebankLoaded(), false);
+  assert.deepEqual(mock.getMsxExpansionAudio(), { msxAudio: false, moonsound: true });
+
+  // 3. WasmHybridCore forwards setMsxExpansionAudio -> bridge.set_expansion_audio(msxAudio, moonsound)
+  const memory = new WebAssembly.Memory({ initial: 16, maximum: 20 });
+  const expansionCalls: Array<{ msxAudio: boolean; moonsound: boolean }> = [];
+  const makeBaseBridge = (): WasmBridgeMachineInstance => ({
+    descriptor_json: () => JSON.stringify({ display_name: "MSX2+" }),
+    hot_buffer_layout_json: () => "{}",
+    memory_epoch: () => 1,
+    input_buffer_ptr: () => 0,
+    input_buffer_len: () => 64,
+    video_buffer_ptr: () => 16384,
+    video_buffer_len: () => 512 * 424 * 4,
+    video_width: () => 256,
+    video_height: () => 212,
+    video_format: () => 0,
+    video_field: () => 0,
+    audio_buffer_ptr: () => 4096,
+    audio_buffer_capacity_samples: () => 256,
+    audio_samples_written: () => 0,
+    gpu_cmd_buffer_ptr: () => 0,
+    gpu_cmd_buffer_len: () => 0,
+    block_io_buffer_ptr: () => 0,
+    block_io_buffer_len: () => 0,
+    set_audio_sample_rate_hz: () => {},
+    frame_number: () => BigInt(0),
+    persistent_dirty: () => false,
+    run_frame: () => 0,
+    reset: () => {},
+    mount_media: () => {},
+    eject_media: () => {},
+    mount_firmware: () => {},
+    flush_persistent_storage: () => {},
+    save_state: () => new Uint8Array(64),
+    load_state: () => {},
+    add_cheat: () => 1,
+    remove_cheat: () => true,
+    set_cheat_enabled: () => true,
+    clear_cheats: () => {},
+    cheats_json: () => "{}",
+    set_rewind_config: () => {},
+    rewind_frames: () => BigInt(0),
+    rewind_memory_bytes: () => 0,
+    start_movie_recording: () => {},
+    stop_movie_recording: () => new Uint8Array(0),
+    load_movie: () => BigInt(0),
+    stop_movie_playback: () => {},
+    debug_memory_regions_json: () => "[]",
+    debug_read_memory: () => new Uint8Array(0),
+    debug_write_memory: () => 0,
+  });
+
+  const bridgeWithAudio: WasmBridgeMachineInstance = {
+    ...makeBaseBridge(),
+    set_expansion_audio: (msxAudio: boolean, moonsound: boolean) => {
+      expansionCalls.push({ msxAudio, moonsound });
+    },
+  };
+  const hybrid = new WasmHybridCore("msx", memory, bridgeWithAudio);
+  assert.deepEqual(hybrid.getMsxExpansionAudio(), { msxAudio: false, moonsound: false });
+
+  hybrid.setMsxExpansionAudio(true, false);
+  hybrid.setMsxExpansionAudio(true, true);
+  hybrid.setMsxExpansionAudio(false, true);
+  assert.deepEqual(expansionCalls, [
+    { msxAudio: true, moonsound: false },
+    { msxAudio: true, moonsound: true },
+    { msxAudio: false, moonsound: true },
+  ]);
+  assert.deepEqual(hybrid.getMsxExpansionAudio(), { msxAudio: false, moonsound: true });
+
+  hybrid.setMsxExpansionAudio(false, false);
+  hybrid.mountFirmware("opl4_wavebank", new Uint8Array(256));
+  assert.deepEqual(hybrid.getMsxExpansionAudio(), { msxAudio: false, moonsound: true });
+
+  // Optional chaining safety when running against older WASM without set_expansion_audio export
+  const legacyHybrid = new WasmHybridCore("msx", memory, makeBaseBridge());
+  legacyHybrid.setMsxExpansionAudio(true, true);
+  assert.deepEqual(legacyHybrid.getMsxExpansionAudio(), { msxAudio: true, moonsound: true });
+
+  // 4. OPFS persistence (`msx-expansion-audio`) & startup resolution policy
+  assert.deepEqual(resolveMsxExpansionAudioConfig(null, false), {
+    msxAudio: false,
+    moonsound: false,
+  });
+  assert.deepEqual(resolveMsxExpansionAudioConfig(null, true), {
+    msxAudio: false,
+    moonsound: true,
+  });
+  assert.deepEqual(
+    resolveMsxExpansionAudioConfig({ msxAudio: true, moonsound: false }, true),
+    { msxAudio: true, moonsound: false },
+  );
+
+  const store = new OpfsStore();
+  await store.init();
+  assert.equal(await store.loadJson<MsxExpansionAudioConfig>(MSX_EXPANSION_AUDIO_STORAGE_KEY), null);
+
+  const savedCfg: MsxExpansionAudioConfig = { msxAudio: true, moonsound: true };
+  await store.saveJson(MSX_EXPANSION_AUDIO_STORAGE_KEY, savedCfg);
+  const loadedCfg = await store.loadJson<MsxExpansionAudioConfig>(MSX_EXPANSION_AUDIO_STORAGE_KEY);
+  assert.deepEqual(loadedCfg, savedCfg);
+  assert.deepEqual(resolveMsxExpansionAudioConfig(loadedCfg, false), savedCfg);
+
+  // 5. Unaligned MSX .cas block headers after offset 0 are all parsed (CAS-3 parity in MockCore)
+  const unalignedCas = new Uint8Array(64);
+  unalignedCas.set(MSX_CAS_HEADER_MAGIC, 0);
+  unalignedCas.set(MSX_CAS_HEADER_MAGIC, 24);
+  unalignedCas.set(MSX_CAS_HEADER_MAGIC, 39);
+  unalignedCas.set(MSX_CAS_HEADER_MAGIC, 50);
+  assert.deepEqual(parseCasBlockOffsets(unalignedCas), [0, 24, 39, 50]);
 });

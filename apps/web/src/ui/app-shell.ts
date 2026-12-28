@@ -5,12 +5,14 @@
 import { parseCheatCode } from "../abi/cheats.js";
 import { createSystemDescriptor } from "../abi/mock-core.js";
 import {
+  DEFAULT_MSX_EXPANSION_AUDIO,
   detectMediaSlotForFilename,
   detectSystemFromFilename,
   MSX_MEDIA_SLOT,
   type CassetteStatus,
   type CheatEntry,
   type KeyboardLayoutId,
+  type MsxExpansionAudioConfig,
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
@@ -65,13 +67,21 @@ import type {
 } from "./components/wmul-storage-panel.js";
 import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
 import {
+  MSX_EXPANSION_AUDIO_STORAGE_KEY,
   resolveGlobalShortcut,
+  resolveMsxExpansionAudioConfig,
   shouldHardResetOnMediaMount,
   type GlobalShortcutAction,
 } from "./shell-policy.js";
 import { ToastManager } from "./toast.js";
 
-export { resolveGlobalShortcut, shouldHardResetOnMediaMount, type GlobalShortcutAction };
+export {
+  MSX_EXPANSION_AUDIO_STORAGE_KEY,
+  resolveGlobalShortcut,
+  resolveMsxExpansionAudioConfig,
+  shouldHardResetOnMediaMount,
+  type GlobalShortcutAction,
+};
 
 function triggerDownload(filename: string, bytes: Uint8Array): void {
   const copy = new Uint8Array(bytes.byteLength);
@@ -127,6 +137,8 @@ export class WasmulatorApp {
   >();
   private readonly dirtyFloppySlots = new Set<number>();
   private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
+  private msxExpansionAudio: MsxExpansionAudioConfig = { ...DEFAULT_MSX_EXPANSION_AUDIO };
+  private hasSavedMsxExpansionAudio = false;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
   private pendingBiosHardReset = false;
@@ -184,6 +196,13 @@ export class WasmulatorApp {
     const savedMsxProfile = await this.opfs.loadJson<MsxProfileConfig>("msx-profile");
     if (savedMsxProfile) {
       this.msxProfile = savedMsxProfile;
+    }
+    const savedMsxExpansionAudio = await this.opfs.loadJson<MsxExpansionAudioConfig>(
+      MSX_EXPANSION_AUDIO_STORAGE_KEY,
+    );
+    if (savedMsxExpansionAudio) {
+      this.hasSavedMsxExpansionAudio = true;
+      this.msxExpansionAudio = resolveMsxExpansionAudioConfig(savedMsxExpansionAudio, false);
     }
 
     // Acquire exclusive OPFS lock for initial save namespace
@@ -297,6 +316,13 @@ export class WasmulatorApp {
         this.pacer.resetClock();
         void this.refreshStoragePanel();
       },
+      onMsxExpansionAudioUpdated: (cfg) => {
+        this.msxExpansionAudio = {
+          msxAudio: Boolean(cfg.msxAudio),
+          moonsound: Boolean(cfg.moonsound),
+        };
+        void this.refreshStoragePanel();
+      },
       onFirmwareMounted: (ev) => {
         if (ev.opl4WavebankLoaded !== undefined) {
           this.opl4WavebankLoaded = ev.opl4WavebankLoaded;
@@ -319,18 +345,36 @@ export class WasmulatorApp {
           return;
         }
 
+        let autoEnabledMoonsound = false;
+        if (
+          uploadedFilename &&
+          ev.slotKey === "opl4_wavebank" &&
+          !this.msxExpansionAudio.moonsound
+        ) {
+          this.msxExpansionAudio = {
+            ...this.msxExpansionAudio,
+            moonsound: true,
+          };
+          this.hasSavedMsxExpansionAudio = true;
+          autoEnabledMoonsound = true;
+          void this.opfs.saveJson(MSX_EXPANSION_AUDIO_STORAGE_KEY, this.msxExpansionAudio);
+        }
+
         if (uploadedFilename) {
+          const moonsoundSuffix = autoEnabledMoonsound
+            ? " MoonSound (OPL4 FM + 24ch PCM) auto-enabled."
+            : "";
           if (!this.hasMountedMedia) {
             this.pendingBiosHardReset = false;
             this.workerClient?.reset("hard");
             this.toast.show(
-              `Stored local firmware '${uploadedFilename}' in OPFS (firmware/${this.systemSlug}/${ev.slotKey}).`,
+              `Stored local firmware '${uploadedFilename}' in OPFS (firmware/${this.systemSlug}/${ev.slotKey}).${moonsoundSuffix}`,
               "info",
             );
           } else {
             this.pendingBiosHardReset = true;
             this.toast.show(
-              `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.`,
+              `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
               "info",
               4500,
             );
@@ -634,7 +678,7 @@ export class WasmulatorApp {
       this.toggleMousePointerLock(lock);
     });
 
-    // MSX Machine Profile, Multi-Slot Media & Cassette events
+    // MSX Machine Profile, Expansion Audio, Multi-Slot Media & Cassette events
     this.root.addEventListener("wmul:msx-profile-change", (ev) => {
       const { profile, region } = (
         ev as CustomEvent<{ profile: MsxMachineProfile; region: MsxRegion }>
@@ -642,11 +686,51 @@ export class WasmulatorApp {
       this.msxProfile = { profile, region };
       void this.opfs.saveJson("msx-profile", this.msxProfile);
       this.workerClient?.setMsxProfile(profile, region);
+      this.workerClient?.setMsxExpansionAudio(
+        this.msxExpansionAudio.msxAudio,
+        this.msxExpansionAudio.moonsound,
+      );
       if (profile === "korean-msx2" || profile === "korean-msx2plus") {
         this.input.setKeyboardLayout("korean-2bulsik");
         void this.opfs.saveJson(`keys-${this.systemSlug}`, this.input.getBindings());
       }
       this.toast.show(`MSX profile set to ${profile} (${region.toUpperCase()}).`, "info", 2600);
+    });
+    this.root.addEventListener("wmul:msx-expansion-audio-change", (ev) => {
+      const { msxAudio, moonsound } = (
+        ev as CustomEvent<MsxExpansionAudioConfig>
+      ).detail;
+      const prev = this.msxExpansionAudio;
+      this.msxExpansionAudio = {
+        msxAudio: Boolean(msxAudio),
+        moonsound: Boolean(moonsound),
+      };
+      this.hasSavedMsxExpansionAudio = true;
+      void this.opfs.saveJson(MSX_EXPANSION_AUDIO_STORAGE_KEY, this.msxExpansionAudio);
+      this.workerClient?.setMsxExpansionAudio(
+        this.msxExpansionAudio.msxAudio,
+        this.msxExpansionAudio.moonsound,
+      );
+      if (prev.msxAudio !== this.msxExpansionAudio.msxAudio) {
+        this.toast.show(
+          this.msxExpansionAudio.msxAudio
+            ? "MSX-AUDIO (Y8950 FM + ADPCM) enabled."
+            : "MSX-AUDIO (Y8950) disabled.",
+          "info",
+          2600,
+        );
+      } else if (prev.moonsound !== this.msxExpansionAudio.moonsound) {
+        this.toast.show(
+          this.msxExpansionAudio.moonsound
+            ? this.opl4WavebankLoaded
+              ? "MoonSound (OPL4 FM + 24ch PCM wavebank) enabled."
+              : "MoonSound enabled: OPL4 FM/OPL3 + 512 KiB PCM SRAM active (add opl4_wavebank for ROM wavetable)."
+            : "MoonSound (OPL4) disabled.",
+          "info",
+          3200,
+        );
+      }
+      void this.refreshStoragePanel();
     });
     this.root.addEventListener("wmul:slot-upload", (ev) => {
       const { slotId, file } = (ev as CustomEvent<{ slotId: number; file: File }>).detail;
@@ -1180,7 +1264,14 @@ export class WasmulatorApp {
     this.opl4WavebankLoaded = hasOpl4;
 
     if (descriptor.slug === "msx") {
+      if (!this.hasSavedMsxExpansionAudio) {
+        this.msxExpansionAudio = resolveMsxExpansionAudioConfig(null, hasOpl4);
+      }
       this.workerClient?.setMsxProfile(this.msxProfile.profile, this.msxProfile.region);
+      this.workerClient?.setMsxExpansionAudio(
+        this.msxExpansionAudio.msxAudio,
+        this.msxExpansionAudio.moonsound,
+      );
       if (
         (this.msxProfile.profile === "korean-msx2" ||
           this.msxProfile.profile === "korean-msx2plus") &&
@@ -1190,7 +1281,9 @@ export class WasmulatorApp {
       }
       if (!hasOpl4) {
         this.toast.show(
-          "MSX OPL4 PCM wavebank not loaded: FM/OPL3 runs normally; PCM stays silent until a local BYO or open wavebank is added in Storage.",
+          this.msxExpansionAudio.moonsound
+            ? "MSX MoonSound ON (no wavebank): FM/OPL3 + 512 KiB PCM SRAM active; ROM wavetable stays silent until opl4_wavebank is added in Storage."
+            : "MSX OPL4 wavebank not loaded: toggle MoonSound ON in Storage for FM/OPL3 + 512 KiB PCM SRAM, or load opl4_wavebank for ROM wavetable.",
           "info",
           5000,
         );
@@ -1353,6 +1446,7 @@ export class WasmulatorApp {
       mountedMediaBySlot: mountedView,
       cassetteStatus: this.cassetteStatus,
       msxProfile: this.systemSlug === "msx" ? this.msxProfile : null,
+      msxExpansionAudio: this.msxExpansionAudio,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -1436,9 +1530,13 @@ export class WasmulatorApp {
         rendererBadge.textContent = this.rendererBackend === "webgpu" ? "WebGPU" : "WebGL2";
       }
       if (promptEl) {
-        const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
-        const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
-        promptEl.textContent = `Drop a ${ext} ROM here or click Open ROM`;
+        if (this.systemSlug === "msx") {
+          promptEl.textContent = "Drop a .rom / .dsk / .cas file here or click Open ROM";
+        } else {
+          const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
+          const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
+          promptEl.textContent = `Drop a ${ext} ROM here or click Open ROM`;
+        }
       }
       this.hudEl.update({
         fps: 0,

@@ -358,6 +358,25 @@ body {
   color: var(--text-0);
 }
 
+.wmul-check input[type="checkbox"] {
+  accent-color: var(--accent);
+  margin: 0;
+}
+
+.wmul-expansion-group {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.wmul-expansion-heading {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-1);
+  margin-bottom: 4px;
+}
+
 .wmul-slider-row {
   display: flex;
   flex-direction: column;

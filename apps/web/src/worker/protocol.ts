@@ -7,6 +7,7 @@ import type {
   FrameStats,
   InterlaceField,
   MovieStats,
+  MsxExpansionAudioConfig,
   MsxMachineProfile,
   MsxProfileConfig,
   MsxRegion,
@@ -53,6 +54,7 @@ export type MainToWorkerMessage =
   | { type: "mount-firmware"; slotKey: string; bytes: Uint8Array }
   | { type: "clear-firmware"; slotKey: string }
   | { type: "set-msx-profile"; profile: MsxMachineProfile; region: MsxRegion }
+  | { type: "set-msx-expansion-audio"; msxAudio: boolean; moonsound: boolean }
   | {
       type: "cassette-control";
       action: "rewind" | "fast-forward" | "seek";
@@ -103,6 +105,7 @@ export type WorkerToMainMessage =
       rewindStats: RewindStats;
       movieStats: MovieStats;
       msxProfile?: MsxProfileConfig;
+      msxExpansionAudio?: MsxExpansionAudioConfig;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
     }
@@ -148,10 +151,16 @@ export type WorkerToMainMessage =
       nativeFpsDen: number;
     }
   | {
+      type: "msx-expansion-audio-updated";
+      msxAudio: boolean;
+      moonsound: boolean;
+    }
+  | {
       type: "firmware-mounted";
       slotKey: string;
       ok: boolean;
       opl4WavebankLoaded?: boolean;
+      msxExpansionAudio?: MsxExpansionAudioConfig;
       error?: string;
     }
   | {
@@ -159,6 +168,7 @@ export type WorkerToMainMessage =
       slotKey: string;
       ok: boolean;
       opl4WavebankLoaded?: boolean;
+      msxExpansionAudio?: MsxExpansionAudioConfig;
       error?: string;
     }
   | { type: "opfs-lock-error"; resourceKey: string; reason: string }

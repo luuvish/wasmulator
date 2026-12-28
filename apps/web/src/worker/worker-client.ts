@@ -7,6 +7,7 @@ import type {
   CheatEntry,
   FrameStats,
   MovieStats,
+  MsxExpansionAudioConfig,
   MsxMachineProfile,
   MsxProfileConfig,
   MsxRegion,
@@ -55,6 +56,7 @@ export interface WorkerReadyEvent {
   readonly rewindStats: RewindStats;
   readonly movieStats: MovieStats;
   readonly msxProfile?: MsxProfileConfig;
+  readonly msxExpansionAudio?: MsxExpansionAudioConfig;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
 }
@@ -71,6 +73,7 @@ export interface FirmwareMountedEvent {
   readonly slotKey: string;
   readonly ok: boolean;
   readonly opl4WavebankLoaded?: boolean;
+  readonly msxExpansionAudio?: MsxExpansionAudioConfig;
   readonly error?: string;
 }
 
@@ -82,6 +85,7 @@ export interface WorkerClientCallbacks {
   onNotice(message: string, severity: "info" | "warn" | "error"): void;
   onCassetteStatus?(status: CassetteStatus): void;
   onMsxProfileUpdated?(ev: MsxProfileUpdatedEvent): void;
+  onMsxExpansionAudioUpdated?(config: MsxExpansionAudioConfig): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
   onFirmwareCleared?(ev: FirmwareMountedEvent): void;
 }
@@ -228,6 +232,10 @@ export class EmulatorWorkerClient {
 
   setMsxProfile(profile: MsxMachineProfile, region: MsxRegion): void {
     this.post({ type: "set-msx-profile", profile, region });
+  }
+
+  setMsxExpansionAudio(msxAudio: boolean, moonsound: boolean): void {
+    this.post({ type: "set-msx-expansion-audio", msxAudio, moonsound });
   }
 
   cassetteControl(action: "rewind" | "fast-forward" | "seek", blockIndex?: number): void {
@@ -448,6 +456,7 @@ export class EmulatorWorkerClient {
           rewindStats: msg.rewindStats,
           movieStats: msg.movieStats,
           msxProfile: msg.msxProfile,
+          msxExpansionAudio: msg.msxExpansionAudio,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
         });
@@ -578,11 +587,20 @@ export class EmulatorWorkerClient {
         break;
       }
 
+      case "msx-expansion-audio-updated": {
+        this.callbacks.onMsxExpansionAudioUpdated?.({
+          msxAudio: msg.msxAudio,
+          moonsound: msg.moonsound,
+        });
+        break;
+      }
+
       case "firmware-mounted": {
         this.callbacks.onFirmwareMounted?.({
           slotKey: msg.slotKey,
           ok: msg.ok,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
+          msxExpansionAudio: msg.msxExpansionAudio,
           error: msg.error,
         });
         break;
@@ -593,6 +611,7 @@ export class EmulatorWorkerClient {
           slotKey: msg.slotKey,
           ok: msg.ok,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
+          msxExpansionAudio: msg.msxExpansionAudio,
           error: msg.error,
         });
         break;

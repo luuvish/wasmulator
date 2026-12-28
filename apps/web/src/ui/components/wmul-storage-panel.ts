@@ -5,10 +5,12 @@
 // and local BYO Firmware / BIOS / Hangul / OPL4 wavebank slot management.
 
 import {
+  DEFAULT_MSX_EXPANSION_AUDIO,
   MSX_MEDIA_SLOT,
   type CassetteStatus,
   type FirmwareSlotDescriptor,
   type MediaSlotDescriptor,
+  type MsxExpansionAudioConfig,
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
@@ -43,6 +45,7 @@ export interface StoragePanelState {
   mountedMediaBySlot: ReadonlyMap<number, MountedMediaSlotInfo>;
   cassetteStatus: CassetteStatus | null;
   msxProfile: MsxProfileConfig | null;
+  msxExpansionAudio: MsxExpansionAudioConfig;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -78,6 +81,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     mountedMediaBySlot: new Map(),
     cassetteStatus: null,
     msxProfile: null,
+    msxExpansionAudio: { ...DEFAULT_MSX_EXPANSION_AUDIO },
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -130,6 +134,34 @@ export class WmulStoragePanelElement extends HTMLElement {
                 <option value="ntsc" ${this.state.msxProfile.region === "ntsc" ? "selected" : ""}>NTSC (60 Hz)</option>
                 <option value="pal" ${this.state.msxProfile.region === "pal" ? "selected" : ""}>PAL (50 Hz)</option>
               </select>
+            </div>
+            <div class="wmul-expansion-group" data-el="msx-expansion-audio">
+              <span class="wmul-expansion-heading">Expansion Audio</span>
+              <label class="wmul-check">
+                <input
+                  type="checkbox"
+                  data-el="msx-audio-toggle"
+                  ${this.state.msxExpansionAudio.msxAudio ? "checked" : ""}
+                />
+                <span>MSX-AUDIO (Y8950 FM + ADPCM)</span>
+              </label>
+              <label class="wmul-check">
+                <input
+                  type="checkbox"
+                  data-el="msx-moonsound-toggle"
+                  ${this.state.msxExpansionAudio.moonsound ? "checked" : ""}
+                />
+                <span>MoonSound (OPL4 FM + 24ch PCM)</span>
+              </label>
+              <p class="wmul-hint">
+                ${
+                  this.state.msxExpansionAudio.moonsound
+                    ? this.state.opl4WavebankLoaded
+                      ? "MoonSound active with OPL4 PCM wavebank ROM + 512 KiB SRAM."
+                      : "MoonSound active: OPL3 FM + 512 KiB PCM SRAM ready without a wavebank (load opl4_wavebank below for ROM wavetable)."
+                    : "Toggle MoonSound ON to use OPL4 FM/OPL3 + 512 KiB PCM SRAM even with no wavebank ROM."
+                }
+              </p>
             </div>
           </div>
         `
@@ -247,7 +279,11 @@ export class WmulStoragePanelElement extends HTMLElement {
       isMsx && !this.state.opl4WavebankLoaded
         ? `
           <div class="wmul-notice-banner" data-el="opl4-notice" role="status">
-            OPL4 PCM wavebank not loaded: MoonSound FM/OPL3 runs normally; PCM wavetable channels emit safe silence until a local BYO or open CC0/MIT wavebank is loaded in <code>opl4_wavebank</code>.
+            ${
+              this.state.msxExpansionAudio.moonsound
+                ? `MoonSound is ON without an OPL4 wavebank ROM: FM/OPL3 + 512 KiB PCM SRAM work normally; ROM wavetable channels emit safe silence until a local BYO or open CC0/MIT wavebank is loaded in <code>opl4_wavebank</code>.`
+                : `OPL4 PCM wavebank not loaded: MoonSound FM/OPL3 + 512 KiB PCM SRAM works even with no wavebank when <strong>MoonSound (OPL4 FM + 24ch PCM)</strong> is toggled ON above. Loading a local BYO or open CC0/MIT wavebank in <code>opl4_wavebank</code> auto-enables MoonSound and unlocks ROM wavetable channels.`
+            }
           </div>
         `
         : "";
@@ -335,6 +371,18 @@ export class WmulStoragePanelElement extends HTMLElement {
     };
     profileSel?.addEventListener("change", emitProfile);
     regionSel?.addEventListener("change", emitProfile);
+
+    const msxAudioToggle = this.querySelector<HTMLInputElement>('[data-el="msx-audio-toggle"]');
+    const moonsoundToggle = this.querySelector<HTMLInputElement>('[data-el="msx-moonsound-toggle"]');
+    const emitExpansionAudio = (): void => {
+      if (!msxAudioToggle || !moonsoundToggle) return;
+      this.emit("wmul:msx-expansion-audio-change", {
+        msxAudio: msxAudioToggle.checked,
+        moonsound: moonsoundToggle.checked,
+      });
+    };
+    msxAudioToggle?.addEventListener("change", emitExpansionAudio);
+    moonsoundToggle?.addEventListener("change", emitExpansionAudio);
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {
       this.emit("wmul:flush-saves");

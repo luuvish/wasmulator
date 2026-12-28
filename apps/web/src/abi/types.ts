@@ -37,6 +37,16 @@ export interface MsxProfileConfig {
   readonly region: MsxRegion;
 }
 
+export interface MsxExpansionAudioConfig {
+  readonly msxAudio: boolean;
+  readonly moonsound: boolean;
+}
+
+export const DEFAULT_MSX_EXPANSION_AUDIO: MsxExpansionAudioConfig = {
+  msxAudio: false,
+  moonsound: false,
+};
+
 export interface CassetteStatus {
   readonly loaded: boolean;
   readonly name: string | null;
@@ -209,6 +219,8 @@ export interface CoreInstance {
   clearFirmware?(slotKey: string): void;
   setMsxProfile?(profile: MsxMachineProfile, region: MsxRegion): void;
   getMsxProfile?(): MsxProfileConfig;
+  setMsxExpansionAudio?(msxAudio: boolean, moonsound: boolean): void;
+  getMsxExpansionAudio?(): MsxExpansionAudioConfig;
   getMediaBytes?(slotId: number): Uint8Array | null;
   consumeDirtyMediaSlots?(): number[];
   cassetteControl?(action: "rewind" | "fast-forward" | "seek", blockIndex?: number): CassetteStatus;

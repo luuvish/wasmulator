@@ -2,7 +2,38 @@
 // Pure UI shell interaction policies (shortcut routing & initial floppy boot vs hot-swap reset)
 // kept free of browser/Vite-only imports so Node unit tests exercise them directly.
 
-import { MSX_MEDIA_SLOT, type SystemSlug } from "../abi/types.js";
+import {
+  DEFAULT_MSX_EXPANSION_AUDIO,
+  MSX_MEDIA_SLOT,
+  type MsxExpansionAudioConfig,
+  type SystemSlug,
+} from "../abi/types.js";
+
+export const MSX_EXPANSION_AUDIO_STORAGE_KEY = "msx-expansion-audio";
+
+/**
+ * Resolves the effective MSX expansion audio configuration from persisted OPFS settings
+ * and whether an OPL4 PCM wavebank is loaded.
+ *
+ * Defaults to `{ msxAudio: false, moonsound: false }`, automatically enabling
+ * `moonsound: true` when `opl4_wavebank` firmware is loaded and no explicit user toggle
+ * has been saved yet.
+ */
+export function resolveMsxExpansionAudioConfig(
+  persisted: Partial<MsxExpansionAudioConfig> | null | undefined,
+  opl4WavebankLoaded: boolean,
+): MsxExpansionAudioConfig {
+  if (persisted && typeof persisted === "object") {
+    return {
+      msxAudio: Boolean(persisted.msxAudio),
+      moonsound: Boolean(persisted.moonsound),
+    };
+  }
+  return {
+    msxAudio: DEFAULT_MSX_EXPANSION_AUDIO.msxAudio,
+    moonsound: opl4WavebankLoaded || DEFAULT_MSX_EXPANSION_AUDIO.moonsound,
+  };
+}
 
 export type GlobalShortcutAction =
   | "toggle-pause"

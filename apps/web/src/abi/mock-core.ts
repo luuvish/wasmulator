@@ -10,6 +10,7 @@ import {
 } from "./input-frame.js";
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
+  DEFAULT_MSX_EXPANSION_AUDIO,
   MSX_MEDIA_SLOT,
   SystemId,
   systemIdFromSlug,
@@ -18,6 +19,7 @@ import {
   type CoreInstance,
   type FrameStats,
   type InterlaceField,
+  type MsxExpansionAudioConfig,
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
@@ -37,8 +39,8 @@ export const MSX_CAS_HEADER_MAGIC = new Uint8Array([
 ]);
 
 /**
- * Scans an MSX `.cas` tape image for standard 8-byte block headers (`1F A6 DE BA CC 13 7D 74`)
- * aligned on 8-byte boundaries (falling back to byte-wise scan if unaligned).
+ * Scans an MSX `.cas` tape image byte-by-byte for standard 8-byte block headers
+ * (`1F A6 DE BA CC 13 7D 74`), supporting both 8-byte-aligned and unaligned `.cas` blocks.
  */
 export function parseCasBlockOffsets(bytes: Uint8Array): number[] {
   const offsets: number[] = [];
@@ -51,17 +53,10 @@ export function parseCasBlockOffsets(bytes: Uint8Array): number[] {
     }
     return true;
   };
-  for (let i = 0; i <= bytes.byteLength - MSX_CAS_HEADER_MAGIC.length; i += 8) {
+  for (let i = 0; i <= bytes.byteLength - MSX_CAS_HEADER_MAGIC.length; i++) {
     if (matchesAt(i)) {
       offsets.push(i);
-    }
-  }
-  if (offsets.length === 0) {
-    for (let i = 0; i <= bytes.byteLength - MSX_CAS_HEADER_MAGIC.length; i++) {
-      if (matchesAt(i)) {
-        offsets.push(i);
-        i += 7;
-      }
+      i += MSX_CAS_HEADER_MAGIC.length - 1;
     }
   }
   return offsets;
@@ -502,6 +497,7 @@ export class MockCore implements CoreInstance {
   private readonly mediaSlots = new Map<number, MockMediaSlotState>();
   private readonly firmwareSlots = new Map<string, Uint8Array>();
   private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
+  private msxExpansionAudio: MsxExpansionAudioConfig = { ...DEFAULT_MSX_EXPANSION_AUDIO };
   private cassetteBlocks: number[] = [];
   private cassetteBlockIndex = 0;
   private cassetteMotorOn = false;
@@ -603,6 +599,12 @@ export class MockCore implements CoreInstance {
 
   mountFirmware(slotKey: string, bytes: Uint8Array): void {
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
+    if (slotKey === "opl4_wavebank") {
+      this.msxExpansionAudio = {
+        ...this.msxExpansionAudio,
+        moonsound: true,
+      };
+    }
   }
 
   clearFirmware(slotKey: string): void {
@@ -627,6 +629,17 @@ export class MockCore implements CoreInstance {
 
   getMsxProfile(): MsxProfileConfig {
     return this.msxProfile;
+  }
+
+  setMsxExpansionAudio(msxAudio: boolean, moonsound: boolean): void {
+    this.msxExpansionAudio = {
+      msxAudio: Boolean(msxAudio),
+      moonsound: Boolean(moonsound),
+    };
+  }
+
+  getMsxExpansionAudio(): MsxExpansionAudioConfig {
+    return this.msxExpansionAudio;
   }
 
   getMediaBytes(slotId: number): Uint8Array | null {

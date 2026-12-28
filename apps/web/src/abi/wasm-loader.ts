@@ -7,24 +7,26 @@
 
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-core.js";
-import type {
-  CassetteStatus,
-  CheatEntry,
-  CoreInstance,
-  DisplayDescriptor,
-  FirmwareSlotDescriptor,
-  FrameStats,
-  InputPortDescriptor,
-  KeyboardLayoutId,
-  MediaSlotDescriptor,
-  MsxMachineProfile,
-  MsxProfileConfig,
-  MsxRegion,
-  ResetKind,
-  RewindStats,
-  SystemDescriptor,
-  SystemSlug,
-  VideoSurfaceView,
+import {
+  DEFAULT_MSX_EXPANSION_AUDIO,
+  type CassetteStatus,
+  type CheatEntry,
+  type CoreInstance,
+  type DisplayDescriptor,
+  type FirmwareSlotDescriptor,
+  type FrameStats,
+  type InputPortDescriptor,
+  type KeyboardLayoutId,
+  type MediaSlotDescriptor,
+  type MsxExpansionAudioConfig,
+  type MsxMachineProfile,
+  type MsxProfileConfig,
+  type MsxRegion,
+  type ResetKind,
+  type RewindStats,
+  type SystemDescriptor,
+  type SystemSlug,
+  type VideoSurfaceView,
 } from "./types.js";
 
 export interface SyncBlockStorageHost {
@@ -86,6 +88,7 @@ export interface WasmBridgeMachineInstance {
   debug_write_memory(regionId: number, offset: number, data: Uint8Array): number;
   set_palette?(rgb192: Uint8Array): void;
   set_msx_profile?(profile: string, region: string): void;
+  set_expansion_audio?(msxAudio: boolean, moonsound: boolean): void;
   cassette_rewind?(): void;
   cassette_fast_forward?(): void;
   cassette_seek?(blockIndex: number): void;
@@ -296,6 +299,7 @@ export class WasmHybridCore implements CoreInstance {
   private rewindStride: number;
   private rewindBufferedFrames = 0;
   private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
+  private msxExpansionAudio: MsxExpansionAudioConfig = { ...DEFAULT_MSX_EXPANSION_AUDIO };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -378,6 +382,12 @@ export class WasmHybridCore implements CoreInstance {
   mountFirmware(slotKey: string, bytes: Uint8Array): void {
     this.bridge.mount_firmware(slotKey, bytes);
     this.loadedFirmwareKeys.add(slotKey);
+    if (slotKey === "opl4_wavebank") {
+      this.msxExpansionAudio = {
+        ...this.msxExpansionAudio,
+        moonsound: true,
+      };
+    }
     this.refreshLinearMemoryViews(true);
   }
 
@@ -405,6 +415,22 @@ export class WasmHybridCore implements CoreInstance {
 
   getMsxProfile(): MsxProfileConfig {
     return this.msxProfile;
+  }
+
+  setMsxExpansionAudio(msxAudio: boolean, moonsound: boolean): void {
+    this.msxExpansionAudio = {
+      msxAudio: Boolean(msxAudio),
+      moonsound: Boolean(moonsound),
+    };
+    this.bridge.set_expansion_audio?.(
+      this.msxExpansionAudio.msxAudio,
+      this.msxExpansionAudio.moonsound,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getMsxExpansionAudio(): MsxExpansionAudioConfig {
+    return this.msxExpansionAudio;
   }
 
   getMediaBytes(slotId: number): Uint8Array | null {

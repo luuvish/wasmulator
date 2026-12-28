@@ -126,6 +126,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     rewindStats: getRewindStats(),
     movieStats: getMovieStats(),
     msxProfile: core.getMsxProfile?.(),
+    msxExpansionAudio: core.getMsxExpansionAudio?.(),
     cassetteStatus: core.getCassetteStatus?.(),
     opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
   });
@@ -320,6 +321,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           slotKey: msg.slotKey,
           ok: true,
           opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
+          msxExpansionAudio: core.getMsxExpansionAudio?.(),
         });
       } catch (err) {
         post({
@@ -341,6 +343,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           slotKey: msg.slotKey,
           ok: true,
           opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
+          msxExpansionAudio: core.getMsxExpansionAudio?.(),
         });
       } catch (err) {
         post({
@@ -364,6 +367,21 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         displayName: core.descriptor.displayName,
         nativeFpsNum: core.descriptor.nativeFpsNum,
         nativeFpsDen: core.descriptor.nativeFpsDen,
+      });
+      break;
+    }
+
+    case "set-msx-expansion-audio": {
+      if (!core) return;
+      core.setMsxExpansionAudio?.(msg.msxAudio, msg.moonsound);
+      const updated = core.getMsxExpansionAudio?.() ?? {
+        msxAudio: msg.msxAudio,
+        moonsound: msg.moonsound,
+      };
+      post({
+        type: "msx-expansion-audio-updated",
+        msxAudio: updated.msxAudio,
+        moonsound: updated.moonsound,
       });
       break;
     }
