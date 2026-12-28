@@ -14,6 +14,7 @@ members = [
     "crates/chips/sound-opl4",
     "crates/chips/fdc-disk",
     "crates/systems/sys-nes",
+    "crates/systems/sys-msx",
     "apps/cli",
 ]
 
@@ -41,6 +42,7 @@ wasmulator-fdc-disk = { path = "crates/chips/fdc-disk" }
 
 # Internal system engines
 wasmulator-nes = { path = "crates/systems/sys-nes" }
+wasmulator-msx = { path = "crates/systems/sys-msx" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

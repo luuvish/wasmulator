@@ -1546,6 +1546,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-msx"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "wasmulator-core-api",
+ "wasmulator-runtime-common",
+ "wasmulator-sound-opll",
+ "wasmulator-sound-psg",
+]
+
+[[package]]
 name = "wasmulator-nes"
 version = "0.1.0"
 dependencies = [
