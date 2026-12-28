@@ -7,6 +7,7 @@ members = [
     "crates/runtime-common",
     "crates/wasm-bridge",
     "crates/chips/cpu-6502",
+    "crates/chips/cpu-z80",
     "crates/chips/sound-psg",
     "crates/chips/sound-opll",
     "crates/systems/sys-nes",
@@ -28,6 +29,7 @@ wasmulator-wasm-bridge = { path = "crates/wasm-bridge" }
 
 # Internal reusable silicon/chip crates
 wasmulator-cpu-6502 = { path = "crates/chips/cpu-6502" }
+wasmulator-cpu-z80 = { path = "crates/chips/cpu-z80" }
 wasmulator-sound-psg = { path = "crates/chips/sound-psg" }
 wasmulator-sound-opll = { path = "crates/chips/sound-opll" }
 

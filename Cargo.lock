@@ -1530,6 +1530,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cpu-z80"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "wasmulator-nes"
 version = "0.1.0"
 dependencies = [
