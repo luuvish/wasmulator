@@ -194,6 +194,32 @@ impl MsxRegion {
     }
 }
 
+/// Selectable MSX Floppy Disk Controller silicon variant.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MsxFdcKind {
+    /// Western Digital WD2793 (`$7FF8..=$7FFF`, Philips/Sony/Sanyo/National Disk ROMs).
+    #[default]
+    Wd2793,
+    /// Toshiba TC8566AF (`$7FF2..=$7FF5`, NEC uPD765A-compatible Panasonic MSX2+/turboR).
+    Tc8566,
+}
+
+impl MsxFdcKind {
+    /// Parses a case-insensitive FDC controller slug (`"wd2793"` or `"tc8566"`).
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        if slug.eq_ignore_ascii_case("wd2793") || slug.eq_ignore_ascii_case("wd") {
+            Some(Self::Wd2793)
+        } else if slug.eq_ignore_ascii_case("tc8566")
+            || slug.eq_ignore_ascii_case("tc8566af")
+            || slug.eq_ignore_ascii_case("upd765")
+        {
+            Some(Self::Tc8566)
+        } else {
+            None
+        }
+    }
+}
+
 /// Complete MSX machine configuration.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MsxConfig {
@@ -206,6 +232,7 @@ pub struct MsxConfig {
     pub enable_msx_audio: bool,
     pub enable_moonsound: bool,
     pub enable_fdc: bool,
+    pub fdc_kind: MsxFdcKind,
 }
 
 impl MsxConfig {
@@ -220,7 +247,22 @@ impl MsxConfig {
             enable_msx_audio: false,
             enable_moonsound: false,
             enable_fdc: profile.has_memory_mapper(),
+            fdc_kind: MsxFdcKind::Wd2793,
         }
+    }
+
+    /// Builder helper selecting video timing region.
+    #[inline]
+    pub const fn with_region(mut self, region: MsxRegion) -> Self {
+        self.region = region;
+        self
+    }
+
+    /// Builder helper selecting floppy disk controller silicon (`WD2793` or `TC8566`).
+    #[inline]
+    pub const fn with_fdc_kind(mut self, fdc_kind: MsxFdcKind) -> Self {
+        self.fdc_kind = fdc_kind;
+        self
     }
 
     /// Returns RAM size normalized to a valid MSX power-of-two multiple of 16 KiB (`64..=4096` KiB).

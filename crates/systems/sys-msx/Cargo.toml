@@ -6,7 +6,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Clean-room MSX / MSX2 / MSX2+ system engine subsystems for wasmulator."
+description = "Clean-room MSX / MSX2 / MSX2+ system engine for wasmulator."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -14,9 +14,15 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 wasmulator-core-api = { workspace = true }
 wasmulator-runtime-common = { workspace = true }
+wasmulator-wasm-bridge = { workspace = true }
+wasmulator-cpu-z80 = { workspace = true, features = ["serde"] }
 wasmulator-sound-psg = { workspace = true, features = ["serde"] }
 wasmulator-sound-opll = { workspace = true, features = ["serde"] }
+wasmulator-sound-y8950 = { workspace = true, features = ["serde"] }
+wasmulator-sound-opl4 = { workspace = true, features = ["serde"] }
+wasmulator-fdc-disk = { workspace = true }
 serde = { workspace = true }
+wasm-bindgen = { workspace = true }
 
 [dev-dependencies]
 postcard = { workspace = true }

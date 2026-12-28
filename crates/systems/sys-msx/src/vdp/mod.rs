@@ -16,7 +16,7 @@ mod render;
 mod sprites;
 
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::InterlaceField;
+use wasmulator_core_api::{CoreError, InterlaceField};
 
 use crate::profile::{MsxRegion, MSX_Z80_CYCLES_PER_LINE};
 use commands::VdpCommandEngine;
@@ -159,6 +159,39 @@ mod serde_regs_64 {
 
 fn default_vdp_framebuffer() -> Vec<u8> {
     vec![0u8; VDP_MAX_WIDTH * VDP_MAX_HEIGHT * 4]
+}
+
+/// Serializable VDP register/status/command state excluding VRAM bytes (saved separately in `"VRAM"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VdpCoreState {
+    pub chip: VdpChip,
+    pub region: MsxRegion,
+    #[serde(with = "serde_regs_64")]
+    pub regs: [u8; 64],
+    pub palette_rgb333: [(u8, u8, u8); 16],
+    pub vram_addr: u32,
+    pub read_buffer: u8,
+    pub control_latch: bool,
+    pub control_first: u8,
+    pub palette_latch: bool,
+    pub palette_first: u8,
+    pub status_vblank: bool,
+    pub status_5th_sprite: bool,
+    pub status_collision: bool,
+    pub status_5th_sprite_num: u8,
+    pub status_line_irq: bool,
+    pub in_vblank: bool,
+    pub in_hblank: bool,
+    pub collision_x: u16,
+    pub collision_y: u16,
+    pub scanline: u16,
+    pub line_cycle: u32,
+    pub frame_count: u64,
+    pub frame_complete: bool,
+    pub odd_field: bool,
+    pub blink_counter: u16,
+    pub blink_phase_alt: bool,
+    pub cmd: VdpCommandEngine,
 }
 
 /// Complete unified TMS9918A / V9938 / V9958 Video Display Processor state.
@@ -843,6 +876,128 @@ impl Vdp {
     #[inline]
     pub fn palette_rgba(&self) -> &[[u8; 4]; 16] {
         &self.palette_rgba
+    }
+
+    /// Updates a single RGB333 palette entry (used by `DebugInspector` palette edits).
+    #[inline]
+    pub fn set_palette_rgb333_entry(&mut self, idx: usize, r3: u8, g3: u8, b3: u8) {
+        if idx < 16 {
+            let r = r3 & 0x07;
+            let g = g3 & 0x07;
+            let b = b3 & 0x07;
+            self.palette_rgb333[idx] = (r, g, b);
+            if self.chip != VdpChip::Tms9918a {
+                self.palette_rgba[idx] = rgb333_to_rgba(r, g, b);
+            }
+        }
+    }
+
+    /// Returns the remaining Z80 cycles until the end of the current scanline (`1..=228`).
+    #[inline]
+    pub const fn cycles_until_line_end(&self) -> u32 {
+        MSX_Z80_CYCLES_PER_LINE.saturating_sub(self.line_cycle)
+    }
+
+    /// Captures all VDP register/status/command state excluding VRAM bytes (for `"VDP"` section).
+    pub fn save_core_state(&self) -> VdpCoreState {
+        VdpCoreState {
+            chip: self.chip,
+            region: self.region,
+            regs: self.regs,
+            palette_rgb333: self.palette_rgb333,
+            vram_addr: self.vram_addr,
+            read_buffer: self.read_buffer,
+            control_latch: self.control_latch,
+            control_first: self.control_first,
+            palette_latch: self.palette_latch,
+            palette_first: self.palette_first,
+            status_vblank: self.status_vblank,
+            status_5th_sprite: self.status_5th_sprite,
+            status_collision: self.status_collision,
+            status_5th_sprite_num: self.status_5th_sprite_num,
+            status_line_irq: self.status_line_irq,
+            in_vblank: self.in_vblank,
+            in_hblank: self.in_hblank,
+            collision_x: self.collision_x,
+            collision_y: self.collision_y,
+            scanline: self.scanline,
+            line_cycle: self.line_cycle,
+            frame_count: self.frame_count,
+            frame_complete: self.frame_complete,
+            odd_field: self.odd_field,
+            blink_counter: self.blink_counter,
+            blink_phase_alt: self.blink_phase_alt,
+            cmd: self.cmd.clone(),
+        }
+    }
+
+    /// Restores VDP core state and VRAM bytes atomically (for `"VDP"` + `"VRAM"` SaveState sections).
+    pub fn load_core_state(&mut self, state: VdpCoreState, vram: &[u8]) -> Result<(), CoreError> {
+        let expected_vram = state.chip.vram_size();
+        if vram.len() != expected_vram {
+            return Err(CoreError::InvalidState(format!(
+                "MSX VRAM size mismatch in SaveState: expected {} bytes for {:?}, got {}",
+                expected_vram,
+                state.chip,
+                vram.len()
+            )));
+        }
+        self.chip = state.chip;
+        self.region = state.region;
+        self.regs = state.regs;
+        self.vram.resize(expected_vram, 0);
+        self.vram.copy_from_slice(vram);
+        self.vram_mask = (expected_vram - 1) as u32;
+        self.palette_rgb333 = state.palette_rgb333;
+        self.rebuild_palette_rgba();
+
+        self.vram_addr = state.vram_addr & self.vram_mask;
+        self.read_buffer = state.read_buffer;
+        self.control_latch = state.control_latch;
+        self.control_first = state.control_first;
+        self.palette_latch = state.palette_latch;
+        self.palette_first = state.palette_first;
+        self.status_vblank = state.status_vblank;
+        self.status_5th_sprite = state.status_5th_sprite;
+        self.status_collision = state.status_collision;
+        self.status_5th_sprite_num = state.status_5th_sprite_num;
+        self.status_line_irq = state.status_line_irq;
+        self.in_vblank = state.in_vblank;
+        self.in_hblank = state.in_hblank;
+        self.collision_x = state.collision_x;
+        self.collision_y = state.collision_y;
+        self.scanline = state.scanline;
+        self.line_cycle = state.line_cycle;
+        self.frame_count = state.frame_count;
+        self.frame_complete = state.frame_complete;
+        self.odd_field = state.odd_field;
+        self.blink_counter = state.blink_counter;
+        self.blink_phase_alt = state.blink_phase_alt;
+        self.cmd = state.cmd;
+        Ok(())
+    }
+
+    /// Renders a 128×128 RGBA8888 atlas of the active 256-tile Pattern Generator Table for TUI/Web debuggers.
+    pub fn render_pattern_atlas(&self) -> Vec<u8> {
+        let mut out = vec![0u8; 128 * 128 * 4];
+        let pgt = self.pattern_gen_base();
+        let fg = self.palette_rgba[15];
+        let bg = self.palette_rgba[1];
+        for tile in 0..256u32 {
+            let tx = (tile & 15) as usize * 8;
+            let ty = (tile >> 4) as usize * 8;
+            for row in 0..8u32 {
+                let pat = self.vram_read_logical((pgt + tile * 8 + row) & self.vram_mask);
+                let py = ty + row as usize;
+                for col in 0..8usize {
+                    let px = tx + col;
+                    let off = (py * 128 + px) * 4;
+                    let color = if (pat & (0x80 >> col)) != 0 { fg } else { bg };
+                    out[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        out
     }
 
     /// Builds a structured inspector snapshot for CLI/TUI video debugging.

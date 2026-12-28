@@ -157,6 +157,20 @@ impl SlotDevice {
     }
 }
 
+/// Serializable SaveState snapshot for [`SlotManager`] excluding main RAM and SCC audio state
+/// (stored separately in the `"RAM"` and `"SCC"` SaveState sections).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotsMapperState {
+    pub expanded: [bool; 4],
+    pub primary_slot: u8,
+    pub subslot_regs: [u8; 4],
+    pub mapper_regs: [u8; 4],
+    pub kanji1_addr: u32,
+    pub kanji2_addr: u32,
+    pub hangul_banks: Vec<(u8, u8, u8, u8)>,
+    pub cart_states: Vec<(u8, u8, CartridgeSaveState)>,
+}
+
 /// Serializable SaveState snapshot for [`SlotManager`] (guest RAM, slot/mapper registers, Kanji
 /// cursors, Hangul banks, and cartridge guest states).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,12 +406,89 @@ impl SlotManager {
         }
     }
 
+    /// Returns a mutable reference to the cartridge in Slot A (if mounted).
+    pub fn cartridge_a_mut(&mut self) -> Option<&mut Cartridge> {
+        match &mut self.slots[1][0] {
+            SlotDevice::Cartridge(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// Returns the cartridge in Slot B (if mounted).
     pub fn cartridge_b(&self) -> Option<&Cartridge> {
         match &self.slots[2][0] {
             SlotDevice::Cartridge(c) => Some(c),
             _ => None,
         }
+    }
+
+    /// Returns a mutable reference to the cartridge in Slot B (if mounted).
+    pub fn cartridge_b_mut(&mut self) -> Option<&mut Cartridge> {
+        match &mut self.slots[2][0] {
+            SlotDevice::Cartridge(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Removes and returns the cartridge in Slot A (useful when rebuilding slots on profile change).
+    pub fn take_cartridge_a(&mut self) -> Option<Cartridge> {
+        let prev = core::mem::replace(&mut self.slots[1][0], SlotDevice::Empty);
+        self.rebuild_fastmem();
+        match prev {
+            SlotDevice::Cartridge(c) => Some(*c),
+            _ => None,
+        }
+    }
+
+    /// Removes and returns the cartridge in Slot B (useful when rebuilding slots on profile change).
+    pub fn take_cartridge_b(&mut self) -> Option<Cartridge> {
+        let prev = core::mem::replace(&mut self.slots[2][0], SlotDevice::Empty);
+        self.rebuild_fastmem();
+        match prev {
+            SlotDevice::Cartridge(c) => Some(*c),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if any mounted cartridge contains an SCC or SCC+ sound chip.
+    #[inline]
+    pub fn has_scc_cartridge(&self) -> bool {
+        self.cartridge_a().is_some_and(|c| c.scc().is_some())
+            || self.cartridge_b().is_some_and(|c| c.scc().is_some())
+    }
+
+    /// Marks the 4 KiB RAM dirty page containing byte offset `ram_offset`.
+    #[inline]
+    pub fn mark_ram_dirty(&mut self, ram_offset: usize) {
+        if ram_offset < self.ram.len() {
+            self.fastmem
+                .dirty_bitset_mut()
+                .mark_dirty(ram_offset / PAGE_SIZE);
+        }
+    }
+
+    /// Hot-path Fastmem RAM read (`Some(byte)` on RAM page hit, `None` on MMIO/ROM/Cart/Subslot).
+    #[inline(always)]
+    pub fn read_fastmem(&self, addr: u16) -> Option<u8> {
+        self.fastmem.read_u8(u32::from(addr), &self.ram, &[])
+    }
+
+    /// Hot-path Fastmem RAM write (`true` on RAM page hit with automatic DirtyPage mark).
+    #[inline(always)]
+    pub fn write_fastmem(&mut self, addr: u16, value: u8) -> bool {
+        self.fastmem.write_u8(u32::from(addr), value, &mut self.ram)
+    }
+
+    /// Returns current Memory Mapper segment registers (`$FC..=$FF`).
+    #[inline]
+    pub const fn mapper_regs(&self) -> [u8; 4] {
+        self.mapper_regs
+    }
+
+    /// Returns current primary/subslot register array (`[slot0..slot3]`).
+    #[inline]
+    pub const fn subslot_regs(&self) -> [u8; 4] {
+        self.subslot_regs
     }
 
     /// Returns the currently active `(primary_slot, subslot)` for Z80 16 KiB page `page` (`0..=3`).
@@ -695,6 +786,79 @@ impl SlotManager {
             }
         }
         sum
+    }
+
+    /// Captures deterministic SaveState of slot/mapper registers, Kanji cursors, Hangul banks,
+    /// and cartridge mapper/SRAM states (excluding main RAM and SCC audio state which are saved
+    /// in their dedicated `"RAM"` and `"SCC"` sections).
+    pub fn save_mapper_state(&self) -> SlotsMapperState {
+        let mut hangul_banks = Vec::new();
+        let mut cart_states = Vec::new();
+        for (p, pri) in self.slots.iter().enumerate() {
+            for (s, dev) in pri.iter().enumerate() {
+                match dev {
+                    SlotDevice::HangulRom(hr) => {
+                        let (b0, b1) = hr.banks();
+                        hangul_banks.push((p as u8, s as u8, b0, b1));
+                    }
+                    SlotDevice::Cartridge(cart) => {
+                        let mut cs = cart.save_state();
+                        cs.scc = None;
+                        cart_states.push((p as u8, s as u8, cs));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        SlotsMapperState {
+            expanded: self.expanded,
+            primary_slot: self.primary_slot,
+            subslot_regs: self.subslot_regs,
+            mapper_regs: self.mapper_regs,
+            kanji1_addr: self.kanji1_addr,
+            kanji2_addr: self.kanji2_addr,
+            hangul_banks,
+            cart_states,
+        }
+    }
+
+    /// Restores slot/mapper state alongside raw RAM bytes (and preserves cartridge SCC until
+    /// `"SCC"` section restores it).
+    pub fn load_mapper_state(
+        &mut self,
+        state: SlotsMapperState,
+        ram_bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        if ram_bytes.len() != self.ram.len() {
+            return Err(CoreError::InvalidState(format!(
+                "MSX RAM size mismatch in SaveState: expected {} bytes, got {}",
+                self.ram.len(),
+                ram_bytes.len()
+            )));
+        }
+        self.expanded = state.expanded;
+        self.primary_slot = state.primary_slot;
+        self.subslot_regs = state.subslot_regs;
+        self.mapper_regs = state.mapper_regs;
+        self.ram.copy_from_slice(ram_bytes);
+        self.kanji1_addr = state.kanji1_addr;
+        self.kanji2_addr = state.kanji2_addr;
+
+        for (p, s, b0, b1) in state.hangul_banks {
+            if let Some(SlotDevice::HangulRom(hr)) = self.device_mut(p, s) {
+                hr.set_banks(b0, b1);
+            }
+        }
+        for (p, s, mut cs) in state.cart_states {
+            if let Some(SlotDevice::Cartridge(cart)) = self.device_mut(p, s) {
+                // Keep current SCC option shape; the `"SCC"` SaveState section overwrites it next.
+                cs.scc = cart.scc().cloned();
+                cart.load_state(cs)?;
+            }
+        }
+        self.rebuild_fastmem();
+        self.fastmem.dirty_bitset_mut().mark_all_dirty();
+        Ok(())
     }
 
     /// Captures deterministic SaveState of RAM, slot/mapper registers, Kanji cursors, Hangul banks,
