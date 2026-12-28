@@ -5,7 +5,11 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use wasmulator_core_api::{BlockStorage, Machine, MemoryBlockStorage, StorageError, SystemId};
+use wasmulator_core_api::{
+    BlockStorage, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
+};
+use wasmulator_msx::profile::media_slots as msx_media_slots;
+use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
 use wasmulator_runtime_common::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
 
@@ -136,13 +140,122 @@ pub fn open_media_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliError
     }
 }
 
-/// Configuration passed into [`MachineFactory::create`].
+/// Opens a media path with appropriate read/write permissions for a media slot.
+///
+/// - When `slot_writable && writable_file_backing`, opens `FileBlockStorage::open_read_write`
+///   so writes flush back to disk via `Machine::flush_persistent_storage()`. If the OS denies
+///   write access (e.g. a read-only file), falls back cleanly to a read-only RAM/file view.
+/// - When `slot_writable && !writable_file_backing` (e.g. declarative `test-suite` runs), opens
+///   an in-memory writable copy so shared test fixtures are never mutated on disk.
+/// - When `!slot_writable`, opens read-only via [`open_media_storage`].
+pub fn open_media_storage_for_slot(
+    path: &Path,
+    slot_writable: bool,
+    writable_file_backing: bool,
+) -> Result<Box<dyn BlockStorage>, CliError> {
+    if !slot_writable {
+        return open_media_storage(path);
+    }
+    if writable_file_backing {
+        match FileBlockStorage::open_read_write(path) {
+            Ok(fbs) => Ok(Box::new(fbs)),
+            Err(CliError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                open_media_storage(path)
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        let meta = fs::metadata(path)?;
+        if meta.len() <= SMALL_MEDIA_RAM_THRESHOLD {
+            let bytes = fs::read(path)?;
+            Ok(Box::new(MemoryBlockStorage::new_writable(bytes)))
+        } else {
+            open_media_storage(path)
+        }
+    }
+}
+
+/// Resolves the target media slot ID for `--media <path>` on `system`.
+///
+/// On MSX, `.dsk` routes cleanly to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
+/// and cartridge images (`.rom`, `.mx1`, `.mx2`, or fallback) route to Cartridge A (slot 0).
+pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
+    if system == SystemId::Msx {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("dsk") {
+                return msx_media_slots::FLOPPY_A;
+            }
+            if ext.eq_ignore_ascii_case("cas") {
+                return msx_media_slots::CASSETTE;
+            }
+        }
+    }
+    0
+}
+
+/// Normalizes firmware slot names for `system` (e.g. bare `--bios <path>` -> `cbios_main` / `main` on MSX).
+fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path) -> String {
+    if system != SystemId::Msx {
+        return raw_slot.to_string();
+    }
+    let lowered = raw_slot.trim().to_ascii_lowercase();
+    if lowered == "bios" {
+        let is_cbios = path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().contains("cbios"));
+        if is_cbios {
+            String::from("cbios_main")
+        } else {
+            String::from("main")
+        }
+    } else {
+        lowered
+    }
+}
+
+/// Configuration passed into [`MachineFactory::create`] and [`mount_launch_assets`].
 #[derive(Clone, Debug)]
 pub struct MachineLaunchConfig {
     pub system: SystemId,
-    pub media_path: PathBuf,
+    pub media_path: Option<PathBuf>,
+    pub extra_media_slots: Vec<(u8, PathBuf)>,
     pub bios_slots: Vec<(String, PathBuf)>,
+    pub profile: Option<String>,
     pub region: Option<String>,
+    /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
+    /// MSX `.dsk` open via `FileBlockStorage::open_read_write`. Set to `false` in `test-suite`
+    /// runs so shared test fixtures are never mutated on disk.
+    pub writable_file_backing: bool,
+}
+
+impl MachineLaunchConfig {
+    /// Convenience constructor for single-media launches with default writable file backing.
+    pub fn new(system: SystemId, media_path: Option<PathBuf>) -> Self {
+        Self {
+            system,
+            media_path,
+            extra_media_slots: Vec::new(),
+            bios_slots: Vec::new(),
+            profile: None,
+            region: None,
+            writable_file_backing: true,
+        }
+    }
+
+    /// Returns a human-readable primary media label (for benchmark/TUI titles).
+    pub fn media_display_label(&self) -> String {
+        if let Some(p) = &self.media_path {
+            return p.display().to_string();
+        }
+        if let Some((_, p)) = self.extra_media_slots.first() {
+            return p.display().to_string();
+        }
+        if let Some((_, p)) = self.bios_slots.first() {
+            return p.display().to_string();
+        }
+        format!("{}-bios", self.system)
+    }
 }
 
 /// Abstract factory for instantiating system engines (`Box<dyn Machine>`).
@@ -167,6 +280,26 @@ impl MachineFactory for DefaultMachineFactory {
                     overscan_crop: false,
                 })))
             }
+            SystemId::Msx => {
+                let profile = match config.profile.as_deref() {
+                    Some(raw) => MsxProfile::from_slug(raw).ok_or_else(|| {
+                        CliError::InvalidArgument(format!(
+                            "unknown MSX profile '{raw}' (expected one of: msx1, msx2, msx2plus, korean-msx2, korean-msx2plus)"
+                        ))
+                    })?,
+                    None => MsxProfile::Msx2Plus,
+                };
+                let region = match config.region.as_deref() {
+                    Some(raw) => MsxRegion::from_slug(raw).ok_or_else(|| {
+                        CliError::InvalidArgument(format!(
+                            "unknown MSX region '{raw}' (expected one of: ntsc, pal)"
+                        ))
+                    })?,
+                    None => MsxRegion::Ntsc,
+                };
+                let msx_cfg = MsxConfig::for_profile(profile).with_region(region);
+                Ok(Box::new(MsxMachine::with_config(msx_cfg)))
+            }
             other => Err(CliError::UnsupportedSystem(format!(
                 "system '{other}' is scheduled for a future phase"
             ))),
@@ -174,17 +307,63 @@ impl MachineFactory for DefaultMachineFactory {
     }
 }
 
-/// Mounts primary media + optional firmware slots onto a newly created [`Machine`].
+/// Mounts firmware slots and primary/secondary media slots onto a newly created [`Machine`].
 pub fn mount_launch_assets(
     machine: &mut dyn Machine,
     config: &MachineLaunchConfig,
 ) -> Result<(), CliError> {
-    for (slot_id, path) in &config.bios_slots {
+    // 1. Mount all firmware / BIOS slots first so system slots and expansions are ready.
+    for (raw_slot_id, path) in &config.bios_slots {
+        let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
         let data = fs::read(path)?;
-        machine.mount_firmware(slot_id, data)?;
+        machine.mount_firmware(&slot_id, data)?;
     }
-    let storage = open_media_storage(&config.media_path)?;
-    machine.mount_media(0, storage)?;
+
+    // 2. Collect primary + secondary media slot bindings and reject duplicate slot assignments.
+    let mut media_bindings: Vec<(u8, &Path)> = Vec::new();
+    if let Some(primary_path) = &config.media_path {
+        let slot_id = resolve_primary_media_slot(config.system, primary_path);
+        media_bindings.push((slot_id, primary_path.as_path()));
+    }
+    for (slot_id, path) in &config.extra_media_slots {
+        if media_bindings.iter().any(|&(s, _)| s == *slot_id) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot {slot_id} specified multiple times (conflict with '{}')",
+                path.display()
+            )));
+        }
+        media_bindings.push((*slot_id, path.as_path()));
+    }
+
+    // 3. Mount each media slot with read-only or writable backing per SystemDescriptor.
+    let desc = machine.descriptor();
+    for &(slot_id, path) in &media_bindings {
+        let slot_writable = desc
+            .media_slots
+            .iter()
+            .find(|s| s.slot_id == slot_id)
+            .is_some_and(|s| s.writable);
+        let storage =
+            open_media_storage_for_slot(path, slot_writable, config.writable_file_backing)?;
+        machine.mount_media(slot_id, storage)?;
+    }
+
+    // 4. Validate that every required media slot for this system was provided.
+    for slot in desc.media_slots {
+        if slot.required && !media_bindings.iter().any(|&(s, _)| s == slot.slot_id) {
+            return Err(CliError::InvalidArgument(format!(
+                "missing required media for '{}' slot {} ('{}'); pass --media <path>",
+                desc.id, slot.slot_id, slot.name
+            )));
+        }
+    }
+
+    // 5. On MSX, perform a clean hard reset after all firmware + multi-slot media are mounted
+    //    so BIOS-only, floppy-only, and tape-only sessions start cleanly from cycle 0.
+    if config.system == SystemId::Msx {
+        machine.reset(ResetKind::Hard);
+    }
+
     Ok(())
 }
 
@@ -279,5 +458,55 @@ mod tests {
         ));
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn msx_factory_profiles_regions_and_extension_routing() {
+        let factory = DefaultMachineFactory;
+        for profile in ["msx1", "msx2", "msx2plus", "korean-msx2", "korean-msx2plus"] {
+            for region in ["ntsc", "pal"] {
+                let mut cfg = MachineLaunchConfig::new(SystemId::Msx, None);
+                cfg.profile = Some(profile.to_string());
+                cfg.region = Some(region.to_string());
+                let machine = factory.create(&cfg).unwrap();
+                assert_eq!(machine.descriptor().id, SystemId::Msx);
+            }
+        }
+
+        // Unknown MSX profile and region return crisp InvalidArgument errors.
+        let mut bad = MachineLaunchConfig::new(SystemId::Msx, None);
+        bad.profile = Some(String::from("msx99"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+        bad.profile = Some(String::from("msx2"));
+        bad.region = Some(String::from("secam"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // MSX primary `--media` extension routing
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Msx, Path::new("disk.dsk")),
+            msx_media_slots::FLOPPY_A
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Msx, Path::new("TAPE.CAS")),
+            msx_media_slots::CASSETTE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Msx, Path::new("game.rom")),
+            msx_media_slots::CART_A
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Msx, Path::new("game.mx2")),
+            msx_media_slots::CART_A
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Nes, Path::new("disk.dsk")),
+            0
+        );
     }
 }

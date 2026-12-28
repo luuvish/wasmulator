@@ -8,9 +8,11 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use wasmulator_core_api::{
-    button_bits, Breakpoint, BreakpointKind, DisasmLine, FrameContext, InputFrame, Machine,
-    MemoryRegionDesc, OwnedFramebuffer, RegisterEntry, ResetKind, VideoDebugSnapshot,
+    button_bits, Breakpoint, BreakpointKind, DisasmLine, FrameContext, InputDeviceKind, InputFrame,
+    KeyboardLayout, Machine, MemoryRegionDesc, OwnedFramebuffer, RegisterEntry, ResetKind,
+    SystemId, VideoDebugSnapshot,
 };
+use wasmulator_msx::ppi::{MsxKey, MSX_KB_COLS, MSX_KB_ROWS};
 use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
@@ -84,9 +86,18 @@ pub struct TuiApp {
     pub prompt_mode: Option<PromptKind>,
     pub prompt_input: String,
 
-    /// Held gamepad buttons with short frame decay (terminals often omit KeyRelease).
+    /// Held gamepad buttons & optional keyboard matrix keys with short frame decay
+    /// (terminals often omit KeyRelease events).
     pub current_input: InputFrame,
     button_hold_frames: [u8; 16],
+    key_hold_frames: [[u8; MSX_KB_COLS]; MSX_KB_ROWS],
+    /// Whether the active system exposes a `KeyboardMatrix` (e.g. MSX).
+    pub has_keyboard: bool,
+    /// When `true` on keyboard systems, alphanumeric/punctuation keys route directly to the
+    /// guest keyboard matrix instead of TUI dashboard hotkeys (`F6` or `Ctrl+K` toggles).
+    pub keyboard_capture: bool,
+    /// Active keyboard matrix layout (`Intl`, `Jis`, `Korean2Bulsik`).
+    pub keyboard_layout: KeyboardLayout,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -124,6 +135,14 @@ impl TuiApp {
         // Record initial frame 0 into rewind ring buffer.
         let _ = rewind.record_machine_frame(&mut *machine, 0, InputFrame::neutral());
 
+        let has_keyboard = desc
+            .input_ports
+            .iter()
+            .any(|p| matches!(p.kind, InputDeviceKind::KeyboardMatrix { .. }));
+        let keyboard_layout = KeyboardLayout::Intl;
+        let mut current_input = InputFrame::neutral();
+        current_input.keyboard_layout = keyboard_layout as u8;
+
         let mut app = Self {
             machine,
             framebuffer,
@@ -150,8 +169,12 @@ impl TuiApp {
             mem_scroll_offset: 0,
             prompt_mode: None,
             prompt_input: String::new(),
-            current_input: InputFrame::neutral(),
+            current_input,
             button_hold_frames: [0; 16],
+            key_hold_frames: [[0; MSX_KB_COLS]; MSX_KB_ROWS],
+            has_keyboard,
+            keyboard_capture: false,
+            keyboard_layout,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -419,6 +442,34 @@ impl TuiApp {
         }
     }
 
+    /// Pulses an MSX physical keyboard matrix key (plus optional Shift) for 6 frames.
+    pub fn press_msx_key(&mut self, key: MsxKey, shift: bool) {
+        let (row, col) = key.matrix_position(self.keyboard_layout);
+        if (row as usize) < MSX_KB_ROWS && (col as usize) < MSX_KB_COLS {
+            self.key_hold_frames[row as usize][col as usize] = 6;
+        }
+        if shift {
+            let (sr, sc) = MsxKey::Shift.matrix_position(self.keyboard_layout);
+            self.key_hold_frames[sr as usize][sc as usize] = 6;
+        }
+    }
+
+    /// Cycles the active MSX keyboard layout (`Intl` -> `JIS` -> `Korean 2-bulsik`).
+    pub fn cycle_keyboard_layout(&mut self) {
+        self.keyboard_layout = match self.keyboard_layout {
+            KeyboardLayout::Intl => KeyboardLayout::Jis,
+            KeyboardLayout::Jis => KeyboardLayout::Korean2Bulsik,
+            KeyboardLayout::Korean2Bulsik => KeyboardLayout::Intl,
+        };
+        self.current_input.keyboard_layout = self.keyboard_layout as u8;
+        let label = match self.keyboard_layout {
+            KeyboardLayout::Intl => "International",
+            KeyboardLayout::Jis => "Japanese JIS",
+            KeyboardLayout::Korean2Bulsik => "Korean 2-bulsik",
+        };
+        self.status_message = format!("Keyboard layout: {label}");
+    }
+
     fn build_frame_input(&mut self) -> InputFrame {
         let mut mask = 0u32;
         for (bit, &rem) in self.button_hold_frames.iter().enumerate() {
@@ -427,12 +478,41 @@ impl TuiApp {
             }
         }
         self.current_input.pad0_buttons = mask;
+        self.current_input.keyboard_layout = self.keyboard_layout as u8;
+        self.current_input.keyboard_matrix = [0u8; 16];
+        for (row, cols) in self.key_hold_frames.iter().enumerate() {
+            let mut bits = 0u8;
+            for (col, &rem) in cols.iter().enumerate() {
+                if rem > 0 {
+                    bits |= 1u8 << col;
+                }
+            }
+            self.current_input.keyboard_matrix[row] = bits;
+        }
         self.current_input
     }
 
     fn decay_button_holds(&mut self) {
         for rem in &mut self.button_hold_frames {
             *rem = rem.saturating_sub(1);
+        }
+        for cols in &mut self.key_hold_frames {
+            for rem in cols.iter_mut() {
+                *rem = rem.saturating_sub(1);
+            }
+        }
+    }
+
+    fn handle_msx_captured_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.press_msx_key(MsxKey::Ctrl, false);
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            self.press_msx_key(MsxKey::Graph, false);
+        }
+        if let Some((msx_key, needs_shift)) = map_crossterm_to_msx_key(key.code) {
+            let shift = needs_shift || key.modifiers.contains(KeyModifiers::SHIFT);
+            self.press_msx_key(msx_key, shift);
         }
     }
 
@@ -441,6 +521,27 @@ impl TuiApp {
         // Ctrl+C always exits cleanly.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return Ok(());
+        }
+
+        // F6 or Ctrl+K toggles keyboard matrix capture mode on keyboard-equipped systems (MSX).
+        if self.has_keyboard
+            && (key.code == KeyCode::F(6)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))))
+        {
+            self.keyboard_capture = !self.keyboard_capture;
+            self.status_message = if self.keyboard_capture {
+                String::from("MSX Keyboard Capture ON (F6 or Ctrl+K to return to TUI hotkeys)")
+            } else {
+                String::from("MSX Keyboard Capture OFF (TUI hotkeys active)")
+            };
+            return Ok(());
+        }
+
+        // F11 cycles keyboard matrix layout (Intl / JIS / Korean 2-bulsik) on keyboard systems.
+        if self.has_keyboard && key.code == KeyCode::F(11) {
+            self.cycle_keyboard_layout();
             return Ok(());
         }
 
@@ -466,6 +567,12 @@ impl TuiApp {
                 }
                 _ => {}
             }
+            return Ok(());
+        }
+
+        // Route all keys directly to the guest keyboard matrix when MSX capture mode is active.
+        if self.has_keyboard && self.keyboard_capture {
+            self.handle_msx_captured_key(key);
             return Ok(());
         }
 
@@ -595,14 +702,39 @@ impl TuiApp {
                     self.ram_searcher.candidates().len()
                 );
             }
-            // Gamepad P1 controls
-            KeyCode::Up => self.press_gamepad_bit(button_bits::UP.trailing_zeros() as usize),
-            KeyCode::Down => self.press_gamepad_bit(button_bits::DOWN.trailing_zeros() as usize),
-            KeyCode::Left => self.press_gamepad_bit(button_bits::LEFT.trailing_zeros() as usize),
-            KeyCode::Right => self.press_gamepad_bit(button_bits::RIGHT.trailing_zeros() as usize),
+            // Gamepad P1 controls (+ MSX cursor/Return matrix convenience in normal mode)
+            KeyCode::Up => {
+                self.press_gamepad_bit(button_bits::UP.trailing_zeros() as usize);
+                if self.machine.descriptor().id == SystemId::Msx {
+                    self.press_msx_key(MsxKey::Up, false);
+                }
+            }
+            KeyCode::Down => {
+                self.press_gamepad_bit(button_bits::DOWN.trailing_zeros() as usize);
+                if self.machine.descriptor().id == SystemId::Msx {
+                    self.press_msx_key(MsxKey::Down, false);
+                }
+            }
+            KeyCode::Left => {
+                self.press_gamepad_bit(button_bits::LEFT.trailing_zeros() as usize);
+                if self.machine.descriptor().id == SystemId::Msx {
+                    self.press_msx_key(MsxKey::Left, false);
+                }
+            }
+            KeyCode::Right => {
+                self.press_gamepad_bit(button_bits::RIGHT.trailing_zeros() as usize);
+                if self.machine.descriptor().id == SystemId::Msx {
+                    self.press_msx_key(MsxKey::Right, false);
+                }
+            }
             KeyCode::Char('z') => self.press_gamepad_bit(button_bits::A.trailing_zeros() as usize),
             KeyCode::Char('x') => self.press_gamepad_bit(button_bits::B.trailing_zeros() as usize),
-            KeyCode::Enter => self.press_gamepad_bit(button_bits::START.trailing_zeros() as usize),
+            KeyCode::Enter => {
+                self.press_gamepad_bit(button_bits::START.trailing_zeros() as usize);
+                if self.machine.descriptor().id == SystemId::Msx {
+                    self.press_msx_key(MsxKey::Return, false);
+                }
+            }
             KeyCode::Char('s') => {
                 self.press_gamepad_bit(button_bits::SELECT.trailing_zeros() as usize)
             }
@@ -678,6 +810,107 @@ impl TuiApp {
                 }
             }
         }
+    }
+}
+
+/// Maps a terminal [`KeyCode`] to an MSX matrix [`MsxKey`] and whether Shift must be held.
+pub fn map_crossterm_to_msx_key(code: KeyCode) -> Option<(MsxKey, bool)> {
+    match code {
+        KeyCode::Char(c) => match c {
+            '0' => Some((MsxKey::Digit0, false)),
+            ')' => Some((MsxKey::Digit0, true)),
+            '1' => Some((MsxKey::Digit1, false)),
+            '!' => Some((MsxKey::Digit1, true)),
+            '2' => Some((MsxKey::Digit2, false)),
+            '@' => Some((MsxKey::Digit2, true)),
+            '3' => Some((MsxKey::Digit3, false)),
+            '#' => Some((MsxKey::Digit3, true)),
+            '4' => Some((MsxKey::Digit4, false)),
+            '$' => Some((MsxKey::Digit4, true)),
+            '5' => Some((MsxKey::Digit5, false)),
+            '%' => Some((MsxKey::Digit5, true)),
+            '6' => Some((MsxKey::Digit6, false)),
+            '^' => Some((MsxKey::Digit6, true)),
+            '7' => Some((MsxKey::Digit7, false)),
+            '&' => Some((MsxKey::Digit7, true)),
+            '8' => Some((MsxKey::Digit8, false)),
+            '*' => Some((MsxKey::Digit8, true)),
+            '9' => Some((MsxKey::Digit9, false)),
+            '(' => Some((MsxKey::Digit9, true)),
+            '-' => Some((MsxKey::Minus, false)),
+            '_' => Some((MsxKey::Minus, true)),
+            '=' => Some((MsxKey::Equal, false)),
+            '+' => Some((MsxKey::Equal, true)),
+            '\\' => Some((MsxKey::Backslash, false)),
+            '|' => Some((MsxKey::Backslash, true)),
+            '[' => Some((MsxKey::BracketLeft, false)),
+            '{' => Some((MsxKey::BracketLeft, true)),
+            ']' => Some((MsxKey::BracketRight, false)),
+            '}' => Some((MsxKey::BracketRight, true)),
+            ';' => Some((MsxKey::Semicolon, false)),
+            ':' => Some((MsxKey::Semicolon, true)),
+            '\'' => Some((MsxKey::Quote, false)),
+            '"' => Some((MsxKey::Quote, true)),
+            '`' => Some((MsxKey::Backquote, false)),
+            '~' => Some((MsxKey::Backquote, true)),
+            ',' => Some((MsxKey::Comma, false)),
+            '<' => Some((MsxKey::Comma, true)),
+            '.' => Some((MsxKey::Period, false)),
+            '>' => Some((MsxKey::Period, true)),
+            '/' => Some((MsxKey::Slash, false)),
+            '?' => Some((MsxKey::Slash, true)),
+            ' ' => Some((MsxKey::Space, false)),
+            'a'..='z' | 'A'..='Z' => {
+                let shift = c.is_ascii_uppercase();
+                let key = match c.to_ascii_lowercase() {
+                    'a' => MsxKey::A,
+                    'b' => MsxKey::B,
+                    'c' => MsxKey::C,
+                    'd' => MsxKey::D,
+                    'e' => MsxKey::E,
+                    'f' => MsxKey::F,
+                    'g' => MsxKey::G,
+                    'h' => MsxKey::H,
+                    'i' => MsxKey::I,
+                    'j' => MsxKey::J,
+                    'k' => MsxKey::K,
+                    'l' => MsxKey::L,
+                    'm' => MsxKey::M,
+                    'n' => MsxKey::N,
+                    'o' => MsxKey::O,
+                    'p' => MsxKey::P,
+                    'q' => MsxKey::Q,
+                    'r' => MsxKey::R,
+                    's' => MsxKey::S,
+                    't' => MsxKey::T,
+                    'u' => MsxKey::U,
+                    'v' => MsxKey::V,
+                    'w' => MsxKey::W,
+                    'x' => MsxKey::X,
+                    'y' => MsxKey::Y,
+                    _ => MsxKey::Z,
+                };
+                Some((key, shift))
+            }
+            _ => None,
+        },
+        KeyCode::Enter => Some((MsxKey::Return, false)),
+        KeyCode::Backspace => Some((MsxKey::Backspace, false)),
+        KeyCode::Tab => Some((MsxKey::Tab, false)),
+        KeyCode::Esc => Some((MsxKey::Esc, false)),
+        KeyCode::Home => Some((MsxKey::Home, false)),
+        KeyCode::Insert => Some((MsxKey::Insert, false)),
+        KeyCode::Delete => Some((MsxKey::Delete, false)),
+        KeyCode::Left => Some((MsxKey::Left, false)),
+        KeyCode::Up => Some((MsxKey::Up, false)),
+        KeyCode::Down => Some((MsxKey::Down, false)),
+        KeyCode::Right => Some((MsxKey::Right, false)),
+        KeyCode::F(1) => Some((MsxKey::F1, false)),
+        KeyCode::F(2) => Some((MsxKey::F2, false)),
+        KeyCode::F(3) => Some((MsxKey::F3, false)),
+        KeyCode::F(4) => Some((MsxKey::F4, false)),
+        KeyCode::F(5) => Some((MsxKey::F5, false)),
+        _ => None,
     }
 }
 

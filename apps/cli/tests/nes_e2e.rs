@@ -51,9 +51,12 @@ fn nes_e2e_run_compare_movie_gdb_and_tui() {
     let factory = DefaultMachineFactory;
     let launch = MachineLaunchConfig {
         system: SystemId::Nes,
-        media_path: rom_path.clone(),
+        media_path: Some(rom_path.clone()),
+        extra_media_slots: vec![],
         bios_slots: vec![],
+        profile: None,
         region: Some(String::from("ntsc")),
+        writable_file_backing: true,
     };
 
     // 1. Two independent deterministic runs -> frame/audio/trace/movie dumps + oracle compare
@@ -70,8 +73,13 @@ fn nes_e2e_run_compare_movie_gdb_and_tui() {
         mount_launch_assets(&mut *m, &launch).unwrap();
         let args = RunArgs {
             system: String::from("nes"),
-            media: rom_path.clone(),
+            media: Some(rom_path.clone()),
+            cart_b: None,
+            floppy_a: None,
+            floppy_b: None,
+            cassette: None,
             bios: vec![],
+            profile: None,
             frames: Some(15),
             movie: None,
             record_movie: rec,
@@ -116,8 +124,13 @@ fn nes_e2e_run_compare_movie_gdb_and_tui() {
         mount_launch_assets(&mut *m, &launch).unwrap();
         let args = RunArgs {
             system: String::from("nes"),
-            media: rom_path.clone(),
+            media: Some(rom_path.clone()),
+            cart_b: None,
+            floppy_a: None,
+            floppy_b: None,
+            cassette: None,
             bios: vec![],
+            profile: None,
             frames: Some(1),
             movie: None,
             record_movie: None,

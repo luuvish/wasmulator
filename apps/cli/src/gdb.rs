@@ -7,11 +7,12 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use wasmulator_core_api::{
-    BreakpointKind, FrameContext, InputFrame, Machine, NullAudioSink, ResetKind,
+    BreakpointKind, FrameContext, InputFrame, Machine, NullAudioSink, RegisterEntry, ResetKind,
+    SystemId,
 };
 use wasmulator_runtime_common::CheatEngine;
 
-use crate::cli::{parse_bios_specs, parse_system_id, DebugArgs};
+use crate::cli::{collect_extra_media_slots, parse_bios_specs, parse_system_id, DebugArgs};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
 use crate::run::allocate_framebuffer;
@@ -125,7 +126,7 @@ fn write_cpu_memory(
     let regions = inspector.memory_regions();
     if let Some(r) = regions.iter().find(|r| {
         let n = r.name.to_ascii_lowercase();
-        (n == "cpu" || n == "cpu_bus" || n == "bus" || n == "system")
+        (n == "cpu" || n == "cpu_bus" || n == "bus" || n == "system" || n == "slots")
             && addr >= r.base_addr
             && addr < r.base_addr.saturating_add(r.size)
     }) {
@@ -138,6 +139,77 @@ fn write_cpu_memory(
         return inspector.write_memory(r.id, addr - r.base_addr, data);
     }
     0
+}
+
+/// Canonical GDB Remote Serial Protocol Z80 register mapping (`SystemId::Msx`):
+/// twelve 16-bit core/shadow registers in standard GNU GDB Z80 order (`AF..HL'`),
+/// followed by 8-bit control registers (`I, R, IM, IFF1, IFF2`) and 16-bit internal `WZ`.
+pub const Z80_GDB_REGS: &[(&str, u8)] = &[
+    ("AF", 16),
+    ("BC", 16),
+    ("DE", 16),
+    ("HL", 16),
+    ("SP", 16),
+    ("PC", 16),
+    ("IX", 16),
+    ("IY", 16),
+    ("AF'", 16),
+    ("BC'", 16),
+    ("DE'", 16),
+    ("HL'", 16),
+    ("I", 8),
+    ("R", 8),
+    ("IM", 8),
+    ("IFF1", 8),
+    ("IFF2", 8),
+    ("WZ", 16),
+];
+
+/// Resolves the ordered `(name, bits, value)` GDB RSP register list for `system`.
+fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String, u8, u32)> {
+    match system {
+        SystemId::Msx => Z80_GDB_REGS
+            .iter()
+            .map(|&(name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (name.to_string(), bits, value)
+            })
+            .collect(),
+        _ => regs
+            .iter()
+            .map(|r| (r.name.to_string(), r.bits, r.value))
+            .collect(),
+    }
+}
+
+/// Generates a clean-room GDB `target.xml` register description matching `gdb_register_entries`.
+fn build_target_xml(system: SystemId, entries: &[(String, u8, u32)]) -> String {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target version=\"1.0\">",
+    );
+    if system == SystemId::Msx {
+        xml.push_str("<architecture>z80</architecture>");
+    }
+    xml.push_str("<feature name=\"org.wasmulator.cpu\">");
+    for (idx, (name, bits, _)) in entries.iter().enumerate() {
+        let lower = name.to_ascii_lowercase().replace('\'', "_alt");
+        let type_attr = if lower == "pc" {
+            " type=\"code_ptr\""
+        } else if lower == "sp" {
+            " type=\"data_ptr\""
+        } else {
+            ""
+        };
+        xml.push_str(&format!(
+            "<reg name=\"{lower}\" bitsize=\"{bits}\" regnum=\"{idx}\"{type_attr}/>"
+        ));
+    }
+    xml.push_str("</feature></target>");
+    xml
 }
 
 /// Outcome of handling a single GDB RSP command packet.
@@ -179,8 +251,33 @@ impl GdbSession {
         }
         if cmd.starts_with("qSupported") {
             return Ok(RspAction::Reply(String::from(
-                "PacketSize=4096;swbreak+;hwbreak+",
+                "PacketSize=4096;swbreak+;hwbreak+;qXfer:features:read+",
             )));
+        }
+        if let Some(rest) = cmd.strip_prefix("qXfer:features:read:target.xml:") {
+            let system = machine.descriptor().id;
+            let Some(insp) = machine.inspector() else {
+                return Ok(RspAction::Reply(String::from("E01")));
+            };
+            let Some((off_s, len_s)) = rest.split_once(',') else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let (Ok(offset), Ok(len)) = (
+                usize::from_str_radix(off_s, 16),
+                usize::from_str_radix(len_s, 16),
+            ) else {
+                return Ok(RspAction::Reply(String::from("E02")));
+            };
+            let entries = gdb_register_entries(system, &insp.read_registers(0));
+            let xml = build_target_xml(system, &entries);
+            let bytes = xml.as_bytes();
+            if offset >= bytes.len() {
+                return Ok(RspAction::Reply(String::from("l")));
+            }
+            let end = offset.saturating_add(len).min(bytes.len());
+            let prefix = if end >= bytes.len() { 'l' } else { 'm' };
+            let slice = String::from_utf8_lossy(&bytes[offset..end]);
+            return Ok(RspAction::Reply(format!("{prefix}{slice}")));
         }
         if cmd == "qAttached" {
             return Ok(RspAction::Reply(String::from("1")));
@@ -206,14 +303,15 @@ impl GdbSession {
 
         // Read all registers (`g`)
         if cmd == "g" {
+            let system = machine.descriptor().id;
             let Some(insp) = machine.inspector() else {
                 return Ok(RspAction::Reply(String::from("E01")));
             };
-            let regs = insp.read_registers(0);
+            let regs = gdb_register_entries(system, &insp.read_registers(0));
             let mut hex = String::new();
-            for r in regs {
-                let nbytes = ((r.bits as usize).max(8)).div_ceil(8).min(4);
-                let le = r.value.to_le_bytes();
+            for (_name, bits, value) in regs {
+                let nbytes = ((bits as usize).max(8)).div_ceil(8).min(4);
+                let le = value.to_le_bytes();
                 hex.push_str(&bytes_to_hex_lower(&le[..nbytes]));
             }
             return Ok(RspAction::Reply(hex));
@@ -221,6 +319,7 @@ impl GdbSession {
 
         // Write all registers (`G<hex>`)
         if let Some(hex_data) = cmd.strip_prefix('G') {
+            let system = machine.descriptor().id;
             let Some(insp) = machine.inspector() else {
                 return Ok(RspAction::Reply(String::from("E01")));
             };
@@ -228,17 +327,17 @@ impl GdbSession {
                 Ok(b) => b,
                 Err(_) => return Ok(RspAction::Reply(String::from("E02"))),
             };
-            let regs = insp.read_registers(0);
+            let regs = gdb_register_entries(system, &insp.read_registers(0));
             let mut offset = 0usize;
-            for r in regs {
-                let nbytes = ((r.bits as usize).max(8)).div_ceil(8).min(4);
+            for (name, bits, _) in regs {
+                let nbytes = ((bits as usize).max(8)).div_ceil(8).min(4);
                 if offset + nbytes > bytes.len() {
                     break;
                 }
                 let mut val_bytes = [0u8; 4];
                 val_bytes[..nbytes].copy_from_slice(&bytes[offset..offset + nbytes]);
                 let val = u32::from_le_bytes(val_bytes);
-                insp.write_register(0, &r.name, val);
+                insp.write_register(0, &name, val);
                 offset += nbytes;
             }
             return Ok(RspAction::Reply(String::from("OK")));
@@ -246,16 +345,17 @@ impl GdbSession {
 
         // Read single register (`p<n>`)
         if let Some(idx_hex) = cmd.strip_prefix('p') {
+            let system = machine.descriptor().id;
             let Some(insp) = machine.inspector() else {
                 return Ok(RspAction::Reply(String::from("E01")));
             };
             let Ok(idx) = usize::from_str_radix(idx_hex, 16) else {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
-            let regs = insp.read_registers(0);
-            if let Some(r) = regs.get(idx) {
-                let nbytes = ((r.bits as usize).max(8)).div_ceil(8).min(4);
-                let le = r.value.to_le_bytes();
+            let regs = gdb_register_entries(system, &insp.read_registers(0));
+            if let Some((_, bits, value)) = regs.get(idx) {
+                let nbytes = ((*bits as usize).max(8)).div_ceil(8).min(4);
+                let le = value.to_le_bytes();
                 return Ok(RspAction::Reply(bytes_to_hex_lower(&le[..nbytes])));
             }
             return Ok(RspAction::Reply(String::from("E03")));
@@ -263,6 +363,7 @@ impl GdbSession {
 
         // Write single register (`P<n>=<hex>`)
         if let Some(rest) = cmd.strip_prefix('P') {
+            let system = machine.descriptor().id;
             let Some(insp) = machine.inspector() else {
                 return Ok(RspAction::Reply(String::from("E01")));
             };
@@ -275,13 +376,13 @@ impl GdbSession {
             let Ok(bytes) = hex_to_bytes(val_hex) else {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
-            let regs = insp.read_registers(0);
-            if let Some(r) = regs.get(idx) {
+            let regs = gdb_register_entries(system, &insp.read_registers(0));
+            if let Some((name, _, _)) = regs.get(idx) {
                 let mut le = [0u8; 4];
                 let n = bytes.len().min(4);
                 le[..n].copy_from_slice(&bytes[..n]);
                 let val = u32::from_le_bytes(le);
-                if insp.write_register(0, &r.name, val) {
+                if insp.write_register(0, name, val) {
                     return Ok(RspAction::Reply(String::from("OK")));
                 }
             }
@@ -807,8 +908,16 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
     let config = MachineLaunchConfig {
         system,
         media_path: args.media.clone(),
+        extra_media_slots: collect_extra_media_slots(
+            args.cart_b.as_ref(),
+            args.floppy_a.as_ref(),
+            args.floppy_b.as_ref(),
+            args.cassette.as_ref(),
+        ),
         bios_slots: parse_bios_specs(&args.bios),
-        region: None,
+        profile: args.profile.clone(),
+        region: args.region.clone(),
+        writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
     mount_launch_assets(&mut *machine, &config)?;
@@ -817,13 +926,15 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         machine.sync_cheats(cheats.table());
     }
 
-    if let Some(addr) = &args.gdb {
+    let res = if let Some(addr) = &args.gdb {
         run_gdb_server(&mut *machine, addr)
     } else {
         let stdin = io::stdin();
         let stdout = io::stdout();
         run_interactive_repl(&mut *machine, stdin.lock(), stdout.lock())
-    }
+    };
+    machine.flush_persistent_storage()?;
+    res
 }
 
 #[cfg(test)]
@@ -952,5 +1063,97 @@ mod tests {
         assert_eq!(replies[2], "OK");
         assert_eq!(replies[3], "S05");
         assert_eq!(replies[4], "OK");
+    }
+
+    #[test]
+    fn gdb_session_handles_z80_msx_registers_xml_slots_and_breakpoints() {
+        use wasmulator_msx::profile::firmware_ids;
+        use wasmulator_msx::MsxMachine;
+
+        let mut bios = vec![0u8; 32 * 1024];
+        // $0000: DI (F3), LD A, $C0 (3E C0), OUT ($A8), A (D3 A8), LD A, $42 (3E 42), JP $0007 (C3 07 00)
+        bios[0..10].copy_from_slice(&[0xF3, 0x3E, 0xC0, 0xD3, 0xA8, 0x3E, 0x42, 0xC3, 0x07, 0x00]);
+        let mut machine = MsxMachine::new();
+        machine.mount_firmware(firmware_ids::MAIN, bios).unwrap();
+        machine.reset(ResetKind::Hard);
+
+        let mut session = GdbSession::new();
+        // target.xml advertises Z80 architecture and 16/8-bit registers
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,1000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>z80</architecture>"));
+        assert!(xml.contains("name=\"af\" bitsize=\"16\""));
+        assert!(xml.contains("name=\"i\" bitsize=\"8\""));
+
+        // `g` returns 12*2 + 5*1 + 2 = 31 bytes = 62 hex chars
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 62);
+
+        // `p5` reads PC (16-bit LE = 0000), `P6=3412` writes IX = 0x1234, `Pc=5a` writes I = 0x5A
+        assert_eq!(
+            session.handle_command(&mut machine, "p5").unwrap(),
+            RspAction::Reply(String::from("0000"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "P6=3412").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "p6").unwrap(),
+            RspAction::Reply(String::from("3412"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "Pc=5a").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "pc").unwrap(),
+            RspAction::Reply(String::from("5a"))
+        );
+
+        // `m0,5` reads active SLOTS space at $0000 (BIOS opcodes!)
+        assert_eq!(
+            session.handle_command(&mut machine, "m0,5").unwrap(),
+            RspAction::Reply(String::from("f33ec0d3a8"))
+        );
+
+        // Single-step 3 instructions to map Page 3 = RAM, then write/read $C010 via `M`/`m`
+        for _ in 0..3 {
+            assert_eq!(
+                session.handle_command(&mut machine, "s").unwrap(),
+                RspAction::Reply(String::from("S05"))
+            );
+        }
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "Mc010,2:beef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "mc010,2").unwrap(),
+            RspAction::Reply(String::from("beef"))
+        );
+
+        // Round-trip `G` preserves modified registers
+        let RspAction::Reply(snapshot_g) = session.handle_command(&mut machine, "g").unwrap()
+        else {
+            panic!("expected g reply");
+        };
+        assert_eq!(
+            session
+                .handle_command(&mut machine, &format!("G{snapshot_g}"))
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.cpu().ix, 0x1234);
+        assert_eq!(machine.cpu().i, 0x5A);
     }
 }

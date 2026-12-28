@@ -18,7 +18,7 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use crate::cli::{parse_bios_specs, parse_system_id, TuiArgs};
+use crate::cli::{collect_extra_media_slots, parse_bios_specs, parse_system_id, TuiArgs};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
 use crate::media_io::surface_to_rgba;
@@ -61,8 +61,16 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
     let config = MachineLaunchConfig {
         system,
         media_path: args.media.clone(),
+        extra_media_slots: collect_extra_media_slots(
+            args.cart_b.as_ref(),
+            args.floppy_a.as_ref(),
+            args.floppy_b.as_ref(),
+            args.cassette.as_ref(),
+        ),
         bios_slots: parse_bios_specs(&args.bios),
-        region: None,
+        profile: args.profile.clone(),
+        region: args.region.clone(),
+        writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
     mount_launch_assets(&mut *machine, &config)?;
@@ -72,9 +80,13 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
     let enable_audio = args.audio && !args.mute;
     let media_name = args
         .media
-        .file_name()
+        .as_ref()
+        .or(args.floppy_a.as_ref())
+        .or(args.cassette.as_ref())
+        .or(args.cart_b.as_ref())
+        .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
-        .unwrap_or("media")
+        .unwrap_or(system.as_str())
         .to_string();
 
     let mut app = TuiApp::new(machine, media_name, protocol, enable_audio, cheats)?;
