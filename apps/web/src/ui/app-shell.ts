@@ -10,12 +10,14 @@ import {
   detectSystemFromMedia,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
+  MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
   PSP_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
+  SMS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
   type CheatEntry,
@@ -26,6 +28,10 @@ import {
   type GbaRuntimeConfig,
   type GbaVideoOptions,
   type KeyboardLayoutId,
+  type MdPadMode,
+  type MdRegion,
+  type MdRuntimeConfig,
+  type MdVideoOptions,
   type MsxExpansionAudioConfig,
   type MsxMachineProfile,
   type MsxProfileConfig,
@@ -47,6 +53,9 @@ import {
   type PsxRuntimeConfig,
   type PsxVideoOptions,
   type RendererBackendKind,
+  type SmsProfile,
+  type SmsRuntimeConfig,
+  type SmsVideoOptions,
   type SnesMousePort,
   type SnesRegion,
   type SnesRuntimeConfig,
@@ -117,6 +126,7 @@ import {
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
+  formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
   GB_CONFIG_STORAGE_KEY,
   GB_FAST_BOOT_DEFAULT_BADGE,
@@ -125,6 +135,9 @@ import {
   gbaBatterySaveFilename,
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
+  MD_CONFIG_STORAGE_KEY,
+  MD_DIRECT_BOOT_BADGE,
+  mdBatterySaveFilename,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
@@ -143,6 +156,7 @@ import {
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
+  resolveMdRuntimeConfig,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
   resolvePc88RuntimeConfig,
@@ -150,16 +164,21 @@ import {
   resolvePspRuntimeConfig,
   resolvePsxRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
+  resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldUpdatePrimaryMediaSession,
+  SMS_CONFIG_STORAGE_KEY,
+  SMS_DIRECT_BOOT_DEFAULT_BADGE,
+  smsBatterySaveFilename,
   snesBatterySaveFilename,
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   type GlobalShortcutAction,
   type Pc88FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
+  type SmsFirmwareStatusSummary,
 } from "./shell-policy.js";
 import { ToastManager } from "./toast.js";
 
@@ -171,6 +190,7 @@ export {
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
+  formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
   GB_CONFIG_STORAGE_KEY,
   GB_FAST_BOOT_DEFAULT_BADGE,
@@ -179,6 +199,9 @@ export {
   gbaBatterySaveFilename,
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
+  MD_CONFIG_STORAGE_KEY,
+  MD_DIRECT_BOOT_BADGE,
+  mdBatterySaveFilename,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
@@ -197,6 +220,7 @@ export {
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
+  resolveMdRuntimeConfig,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
   resolvePc88RuntimeConfig,
@@ -204,16 +228,21 @@ export {
   resolvePspRuntimeConfig,
   resolvePsxRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
+  resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldUpdatePrimaryMediaSession,
+  SMS_CONFIG_STORAGE_KEY,
+  SMS_DIRECT_BOOT_DEFAULT_BADGE,
+  smsBatterySaveFilename,
   snesBatterySaveFilename,
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   type GlobalShortcutAction,
   type Pc88FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
+  type SmsFirmwareStatusSummary,
 };
 
 function triggerDownload(filename: string, bytes: Uint8Array): void {
@@ -282,6 +311,8 @@ export class WasmulatorApp {
   private psxConfig: PsxRuntimeConfig = resolvePsxRuntimeConfig(null);
   private pceConfig: PceRuntimeConfig = resolvePceRuntimeConfig(null);
   private pc88Config: Pc88RuntimeConfig = resolvePc88RuntimeConfig(null);
+  private mdConfig: MdRuntimeConfig = resolveMdRuntimeConfig(null);
+  private smsConfig: SmsRuntimeConfig = resolveSmsRuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -385,6 +416,14 @@ export class WasmulatorApp {
     if (savedPc88Config) {
       this.pc88Config = resolvePc88RuntimeConfig(savedPc88Config);
     }
+    const savedMdConfig = await this.opfs.loadJson<MdRuntimeConfig>(MD_CONFIG_STORAGE_KEY);
+    if (savedMdConfig) {
+      this.mdConfig = resolveMdRuntimeConfig(savedMdConfig);
+    }
+    const savedSmsConfig = await this.opfs.loadJson<SmsRuntimeConfig>(SMS_CONFIG_STORAGE_KEY);
+    if (savedSmsConfig) {
+      this.smsConfig = resolveSmsRuntimeConfig(savedSmsConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -454,6 +493,12 @@ export class WasmulatorApp {
         }
         if (ev.pc88Config && this.systemSlug !== "pc88") {
           this.pc88Config = resolvePc88RuntimeConfig(ev.pc88Config);
+        }
+        if (ev.mdConfig && this.systemSlug !== "md") {
+          this.mdConfig = resolveMdRuntimeConfig(ev.mdConfig);
+        }
+        if (ev.smsConfig && this.systemSlug !== "sms") {
+          this.smsConfig = resolveSmsRuntimeConfig(ev.smsConfig);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -724,6 +769,68 @@ export class WasmulatorApp {
         this.rebuildVirtualPad();
         this.refreshInputPanel();
       },
+      onMdRegionUpdated: (ev) => {
+        this.mdConfig = { ...this.mdConfig, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          mdConfig: this.mdConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onMdPadModeUpdated: (mode) => {
+        this.mdConfig = { ...this.mdConfig, padMode: mode };
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+      },
+      onMdVideoOptionsUpdated: (options) => {
+        this.mdConfig = { ...this.mdConfig, videoOptions: options };
+        this.calibration = {
+          ...this.calibration,
+          deinterlace: options.deinterlace,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          mdConfig: this.mdConfig,
+        });
+      },
+      onSmsProfileUpdated: (ev) => {
+        this.smsConfig = { ...this.smsConfig, profile: ev.profile };
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.rebuildVirtualPad();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          smsConfig: this.smsConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onSmsVideoOptionsUpdated: (options) => {
+        this.smsConfig = { ...this.smsConfig, videoOptions: options };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          smsConfig: this.smsConfig,
+        });
+      },
       onPspUtilityDialog: (request) => {
         this.utilityModalEl.openRequest(request);
       },
@@ -894,10 +1001,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, Mega Drive, SMS/Game Gear) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.md,.gen,.smd,.sms,.gg,.sg" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -1437,6 +1544,89 @@ export class WasmulatorApp {
         2400,
       );
     });
+    this.root.addEventListener("wmul:md-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: MdRegion }>).detail;
+      this.mdConfig = { ...this.mdConfig, region };
+      void this.opfs.saveJson(MD_CONFIG_STORAGE_KEY, this.mdConfig);
+      this.workerClient?.setMdRegion(region);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        mdConfig: this.mdConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`Mega Drive region set to ${region.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:md-pad-mode-change", (ev) => {
+      const { mode } = (ev as CustomEvent<{ mode: MdPadMode }>).detail;
+      this.mdConfig = { ...this.mdConfig, padMode: mode };
+      void this.opfs.saveJson(MD_CONFIG_STORAGE_KEY, this.mdConfig);
+      this.workerClient?.setMdPadMode(mode);
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+      this.toast.show(
+        `Mega Drive controller set to ${mode === "6button" ? "6-Button Pad" : "3-Button Pad"}.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:md-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: MdVideoOptions }>).detail;
+      this.mdConfig = {
+        ...this.mdConfig,
+        videoOptions: {
+          deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+          compositeBlend: Boolean(options.compositeBlend),
+          spriteLimit: Boolean(options.spriteLimit),
+          ym2612Ladder: Boolean(options.ym2612Ladder),
+        },
+      };
+      this.calibration = {
+        ...this.calibration,
+        deinterlace: this.mdConfig.videoOptions.deinterlace,
+      };
+      void this.opfs.saveJson(MD_CONFIG_STORAGE_KEY, this.mdConfig);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setMdVideoOptions(this.mdConfig.videoOptions);
+      this.workerClient?.setCalibration(this.calibration);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        calibration: this.calibration,
+        mdConfig: this.mdConfig,
+      });
+    });
+    this.root.addEventListener("wmul:sms-profile-change", (ev) => {
+      const { profile } = (ev as CustomEvent<{ profile: SmsProfile }>).detail;
+      this.smsConfig = { ...this.smsConfig, profile };
+      void this.opfs.saveJson(SMS_CONFIG_STORAGE_KEY, this.smsConfig);
+      this.workerClient?.setSmsProfile(profile);
+      this.rebuildVirtualPad();
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        smsConfig: this.smsConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`SMS / Game Gear profile set to ${profile}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:sms-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: SmsVideoOptions }>).detail;
+      this.smsConfig = {
+        ...this.smsConfig,
+        videoOptions: {
+          fmSoundUnit:
+            options.fmSoundUnit === "on" || options.fmSoundUnit === "off"
+              ? options.fmSoundUnit
+              : "auto",
+          spriteLimit: Boolean(options.spriteLimit),
+          ggLcdColorCorrection: Boolean(options.ggLcdColorCorrection),
+        },
+      };
+      void this.opfs.saveJson(SMS_CONFIG_STORAGE_KEY, this.smsConfig);
+      this.workerClient?.setSmsVideoOptions(this.smsConfig.videoOptions);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        smsConfig: this.smsConfig,
+      });
+    });
     this.root.addEventListener("wmul:auto-frameskip-change", (ev) => {
       const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail.enabled;
       this.pacer.updateConfig({ autoFrameskip: enabled });
@@ -1779,6 +1969,8 @@ export class WasmulatorApp {
     const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     const isPceBram = this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM;
+    const isMdSave = this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE;
+    const isSmsSave = this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE;
     if (
       isSnesSram ||
       isNdsSave ||
@@ -1786,11 +1978,15 @@ export class WasmulatorApp {
       isGbaSave ||
       isGbSave ||
       isPceBram ||
+      isMdSave ||
+      isSmsSave ||
       (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) ||
       (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) ||
       (this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) ||
+      (this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.CARTRIDGE) ||
+      (this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "pce" &&
         (slotId === PCE_MEDIA_SLOT.HUCARD || slotId === PCE_MEDIA_SLOT.CDROM_DISC))
     ) {
@@ -1821,6 +2017,14 @@ export class WasmulatorApp {
       this.mountedSlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
       this.dirtyFloppySlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
     }
+    if (this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(MD_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(MD_MEDIA_SLOT.SAVE);
+    }
+    if (this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(SMS_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(SMS_MEDIA_SLOT.SAVE);
+    }
     if (
       this.systemSlug === "pce" &&
       !this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD) &&
@@ -1849,7 +2053,11 @@ export class WasmulatorApp {
                 : this.systemSlug === "pce"
                   ? this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD) ||
                     this.mountedSlots.has(PCE_MEDIA_SLOT.CDROM_DISC)
-                  : this.mountedSlots.size > 0;
+                  : this.systemSlug === "md"
+                    ? this.mountedSlots.has(MD_MEDIA_SLOT.CARTRIDGE)
+                    : this.systemSlug === "sms"
+                      ? this.mountedSlots.has(SMS_MEDIA_SLOT.CARTRIDGE)
+                      : this.mountedSlots.size > 0;
     const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
     this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? null) : null;
     this.toolbarEl.update({ mediaName: this.currentMediaName });
@@ -1867,11 +2075,16 @@ export class WasmulatorApp {
     const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     const isPceBram = this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM;
+    const isMdSave = this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE;
+    const isSmsSave = this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE;
     const isPsxMc =
       this.systemSlug === "psx" &&
       (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
-    if (!bytes && (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram)) {
+    if (
+      !bytes &&
+      (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram || isMdSave || isSmsSave)
+    ) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
     if (!bytes) {
@@ -1890,7 +2103,11 @@ export class WasmulatorApp {
                     ? `No PSX Memory Card (${slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1"}) data available to export.`
                     : isPceBram
                       ? "No PCE 2 KiB BRAM backup data available to export."
-                      : "No disk image data available to export.",
+                      : isMdSave
+                        ? "No Mega Drive SRAM / EEPROM save data available to export."
+                        : isSmsSave
+                          ? "No SMS / Game Gear SRAM / EEPROM save data available to export."
+                          : "No disk image data available to export.",
         "warn",
       );
       return;
@@ -1907,15 +2124,19 @@ export class WasmulatorApp {
               ? "gb-save"
               : isPceBram
                 ? "pce-bram"
-                : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd)$/i, "");
+                : isMdSave
+                  ? "md-save"
+                  : isSmsSave
+                    ? "sms-save"
+                    : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|sms|gg|sg)$/i, "");
     const name =
       slotInfo?.name ??
-      (isSnesSram
+      (isSnesSram || isMdSave
         ? `${baseStem}.srm`
         : isPceBram
           ? `${baseStem}.brm`
-          : isNdsSave || isPspMs || isGbaSave || isGbSave
+          : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave
             ? `${baseStem}.sav`
             : isPsxMc
               ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
@@ -1965,6 +2186,8 @@ export class WasmulatorApp {
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     const isPceBram = this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM;
     const isPceDisc = this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.CDROM_DISC;
+    const isMdSave = this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE;
+    const isSmsSave = this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE;
     const isPsxMc =
       this.systemSlug === "psx" &&
       (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
@@ -2005,7 +2228,7 @@ export class WasmulatorApp {
       return;
     }
 
-    if (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram) {
+    if (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram || isMdSave || isSmsSave) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const isGbRtcFile = isGbSave && file.name.toLowerCase().endsWith(".rtc");
       const saveKey = isSnesSram
@@ -2018,9 +2241,13 @@ export class WasmulatorApp {
               ? gbaBatterySaveFilename(this.currentMediaKey)
               : isPceBram
                 ? pceBramSaveFilename(this.currentMediaKey)
-              : isGbRtcFile
-                ? gbRtcSaveFilename(this.currentMediaKey)
-                : gbBatterySaveFilename(this.currentMediaKey);
+                : isMdSave
+                  ? mdBatterySaveFilename(this.currentMediaKey)
+                  : isSmsSave
+                    ? smsBatterySaveFilename(this.currentMediaKey)
+                    : isGbRtcFile
+                      ? gbRtcSaveFilename(this.currentMediaKey)
+                      : gbBatterySaveFilename(this.currentMediaKey);
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (!this.readOnlyConflict) {
         await this.opfs.writeBytes("saves", saveKey, bytes);
@@ -2047,7 +2274,11 @@ export class WasmulatorApp {
                 ? `Loaded GBA Save Backup '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
                 : isPceBram
                   ? `Loaded PCE 2 KiB BRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-                : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+                  : isMdSave
+                    ? `Loaded Mega Drive Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                    : isSmsSave
+                      ? `Loaded SMS / Game Gear Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                      : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
         "info",
       );
       await this.refreshStoragePanel();
@@ -2122,7 +2353,10 @@ export class WasmulatorApp {
           : this.systemSlug === "pce"
             ? ((await this.opfs.readBytes("saves", pceBramSaveFilename(this.currentMediaKey))) ??
               (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
-            : await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
+            : this.systemSlug === "md"
+              ? ((await this.opfs.readBytes("saves", mdBatterySaveFilename(this.currentMediaKey))) ??
+                (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
+              : await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
       if (savedBattery) {
         this.workerClient?.loadBattery(savedBattery);
         if (this.systemSlug === "snes") {
@@ -2184,6 +2418,26 @@ export class WasmulatorApp {
             writable: true,
             dirty: false,
             opfsKey: pceBramSaveFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "md") {
+          const srmName = `${file.name.replace(/\.(md|gen|smd|bin)$/i, "")}.srm`;
+          this.mountedSlots.set(MD_MEDIA_SLOT.SAVE, {
+            slotId: MD_MEDIA_SLOT.SAVE,
+            name: srmName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: mdBatterySaveFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "sms") {
+          const savName = `${file.name.replace(/\.(sms|gg|sg)$/i, "")}.sav`;
+          this.mountedSlots.set(SMS_MEDIA_SLOT.SAVE, {
+            slotId: SMS_MEDIA_SLOT.SAVE,
+            name: savName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: smsBatterySaveFilename(this.currentMediaKey),
           });
         }
       }
@@ -2358,7 +2612,11 @@ export class WasmulatorApp {
             ? gbBatterySaveFilename(this.currentMediaKey)
             : this.systemSlug === "pce"
               ? pceBramSaveFilename(this.currentMediaKey)
-              : `${this.currentMediaKey}.sav`;
+              : this.systemSlug === "md"
+                ? mdBatterySaveFilename(this.currentMediaKey)
+                : this.systemSlug === "sms"
+                  ? smsBatterySaveFilename(this.currentMediaKey)
+                  : `${this.currentMediaKey}.sav`;
       try {
         await this.opfs.writeBytes("saves", saveKey, bytes);
         if (this.systemSlug === "snes") {
@@ -2403,6 +2661,20 @@ export class WasmulatorApp {
             bramInfo.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(PCE_MEDIA_SLOT.BRAM);
+        } else if (this.systemSlug === "md") {
+          const saveInfo = this.mountedSlots.get(MD_MEDIA_SLOT.SAVE);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(MD_MEDIA_SLOT.SAVE);
+        } else if (this.systemSlug === "sms") {
+          const saveInfo = this.mountedSlots.get(SMS_MEDIA_SLOT.SAVE);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(SMS_MEDIA_SLOT.SAVE);
         }
       } catch (err) {
         if (isOpfsLockError(err)) {
@@ -2427,7 +2699,9 @@ export class WasmulatorApp {
         !(this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK) &&
         !(this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) &&
-        !(this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM),
+        !(this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) &&
+        !(this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE) &&
+        !(this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE),
     );
     for (const slotId of slotsToFlush) {
       await this.flushSingleFloppySlot(slotId, reason);
@@ -2510,6 +2784,11 @@ export class WasmulatorApp {
         scale3d: this.psxConfig.videoOptions.resolutionScale,
         deinterlace: this.psxConfig.videoOptions.deinterlace,
       };
+    } else if (descriptor.slug === "md") {
+      this.calibration = {
+        ...this.calibration,
+        deinterlace: this.mdConfig.videoOptions.deinterlace,
+      };
     }
     this.workerClient?.setCalibration(this.calibration);
     this.displayPanelEl.update({
@@ -2526,6 +2805,8 @@ export class WasmulatorApp {
       psxVideoOptions: this.psxConfig.videoOptions,
       pceConfig: this.pceConfig,
       pc88Config: this.pc88Config,
+      mdConfig: this.mdConfig,
+      smsConfig: this.smsConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -2640,6 +2921,15 @@ export class WasmulatorApp {
         this.pc88Config.mode,
         this.pc88Config.scanlines200,
       );
+    } else if (descriptor.slug === "md") {
+      this.workerClient?.setMdRegion(this.mdConfig.region);
+      this.workerClient?.setMdPadMode(this.mdConfig.padMode);
+      this.workerClient?.setMdVideoOptions(this.mdConfig.videoOptions);
+      this.rebuildVirtualPad();
+    } else if (descriptor.slug === "sms") {
+      this.workerClient?.setSmsProfile(this.smsConfig.profile);
+      this.workerClient?.setSmsVideoOptions(this.smsConfig.videoOptions);
+      this.rebuildVirtualPad();
     }
 
     await this.refreshStoragePanel();
@@ -2720,6 +3010,8 @@ export class WasmulatorApp {
     this.unbindVpad?.();
     this.vpadEl.innerHTML = renderVirtualPadSvgMarkup(this.descriptor, {
       pcePadMode: this.pceConfig.padConfig.mode,
+      mdPadMode: this.mdConfig.padMode,
+      smsProfile: this.smsConfig.profile,
     });
     this.unbindVpad = bindVirtualPadPointerEvents(
       this.vpadEl,
@@ -2756,6 +3048,8 @@ export class WasmulatorApp {
       psxVideoOptions: this.psxConfig.videoOptions,
       pceConfig: this.pceConfig,
       pc88Config: this.pc88Config,
+      mdConfig: this.mdConfig,
+      smsConfig: this.smsConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.cheatPanelEl.setSystemSlug(descriptor.slug);
@@ -2778,6 +3072,7 @@ export class WasmulatorApp {
         syntheticBlowActive: this.micCapture.isSyntheticBlowActive,
         lidClosed: this.input.isLidClosed(),
         pcePadConfig: this.pceConfig.padConfig,
+        mdPadMode: this.mdConfig.padMode,
       },
     );
   }
@@ -2848,6 +3143,8 @@ export class WasmulatorApp {
       psxControllerMode: this.systemSlug === "psx" ? this.psxConfig.controllerMode : null,
       pceProfile: this.systemSlug === "pce" ? this.pceConfig.hardwareProfile : null,
       pc88Config: this.systemSlug === "pc88" ? this.pc88Config : null,
+      mdRegion: this.systemSlug === "md" ? this.mdConfig.region : null,
+      smsProfile: this.systemSlug === "sms" ? this.smsConfig.profile : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -2955,6 +3252,12 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "pc88") {
           promptEl.textContent =
             "Drop a .d88 / .d77 / .t88 / .cmt file here or click Open ROM";
+        } else if (this.systemSlug === "md") {
+          promptEl.textContent =
+            "Drop a .md / .gen / .smd Mega Drive ROM here or click Open ROM";
+        } else if (this.systemSlug === "sms") {
+          promptEl.textContent =
+            "Drop a .sms / .gg / .sg ROM here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;

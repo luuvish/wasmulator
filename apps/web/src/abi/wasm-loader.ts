@@ -14,6 +14,7 @@ import {
   validateGbBootRomBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
+  validateSmsFirmwareBytes,
 } from "../storage/opfs-store.js";
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import {
@@ -21,19 +22,26 @@ import {
   MockCore,
   msxProfileDisplayName,
   pc88ProfileDisplayName,
+  smsProfileDisplayName,
 } from "./mock-core.js";
 import {
   createZeroRumbleState,
   DEFAULT_GBA_VIDEO_OPTIONS,
+  DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
+  DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
+  MD_MEDIA_SLOT,
+  MD_NTSC_FPS,
+  MD_PAL_FPS,
+  MD_REGION_CODE,
   NDS_MEDIA_SLOT,
   normalizeRumbleState,
   PC88_FPS_15KHZ,
@@ -43,6 +51,12 @@ import {
   PSX_MEDIA_SLOT,
   PSX_NTSC_FPS,
   PSX_PAL_FPS,
+  SMS_FM_MODE_CODE,
+  SMS_MEDIA_SLOT,
+  SMS_NTSC_FPS,
+  SMS_PAL_FPS,
+  SMS_PROFILE_CODE,
+  smsFmModeFromCode,
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
@@ -59,6 +73,9 @@ import {
   type GbaVideoOptions,
   type InputPortDescriptor,
   type KeyboardLayoutId,
+  type MdPadMode,
+  type MdRegion,
+  type MdVideoOptions,
   type MediaSlotDescriptor,
   type MsxExpansionAudioConfig,
   type MsxMachineProfile,
@@ -81,6 +98,9 @@ import {
   type RewindStats,
   type RumblePair,
   type RumbleState,
+  type SmsFmMode,
+  type SmsProfile,
+  type SmsVideoOptions,
   type SnesMousePort,
   type SnesRegion,
   type SnesVideoOptions,
@@ -149,7 +169,9 @@ export interface WasmBridgeMachineInstance {
   debug_read_memory(regionId: number, offset: number, len: number): Uint8Array;
   debug_write_memory(regionId: number, offset: number, data: Uint8Array): number;
   set_palette?(rgb192: Uint8Array): void;
-  set_region?(region: string): void;
+  set_region?(region: string | number): void;
+  set_pad_mode?(sixButton: boolean): void;
+  set_profile?(profile: number): void;
   set_msx_profile?(profile: string, region: string): void;
   set_pc88_profile?(profile: string, mode: string, scanlines200: boolean): void;
   set_expansion_audio?(msxAudio: boolean, moonsound: boolean): void;
@@ -165,10 +187,10 @@ export interface WasmBridgeMachineInstance {
   set_pce_pad_mode?(mode: string, turboI: boolean, turboII: boolean): void;
   set_video_options?(
     arg0: boolean | number,
-    pgxpEnabled?: boolean,
-    dithering?: boolean,
-    trueColor24?: boolean,
-    deinterlaceBob?: boolean,
+    arg1?: boolean,
+    arg2?: boolean,
+    arg3?: boolean,
+    arg4?: boolean,
   ): void;
   video_options_json?(): string;
   set_controller_mode?(mode: string): void;
@@ -264,7 +286,9 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "pc88-n88-1" ||
     key === "pc88-n88-2" ||
     key === "pc88-n88-3" ||
-    key === "pc88-disk"
+    key === "pc88-disk" ||
+    key === "sms-bios" ||
+    key === "gg-bios"
   ) {
     return "bios";
   }
@@ -466,6 +490,11 @@ export class WasmHybridCore implements CoreInstance {
   private pceVideoOptions: PceVideoOptions = { ...DEFAULT_PCE_VIDEO_OPTIONS };
   private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
+  private mdRegion: MdRegion = "auto";
+  private mdPadMode: MdPadMode = "6button";
+  private mdVideoOptions: MdVideoOptions = { ...DEFAULT_MD_VIDEO_OPTIONS };
+  private smsProfile: SmsProfile = "auto";
+  private smsVideoOptions: SmsVideoOptions = { ...DEFAULT_SMS_VIDEO_OPTIONS };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -531,6 +560,76 @@ export class WasmHybridCore implements CoreInstance {
         };
       } catch {
         // Keep default PSX video options
+      }
+    } else if (slug === "md" && typeof bridge.video_options_json === "function") {
+      try {
+        const parsed = JSON.parse(bridge.video_options_json()) as {
+          deinterlace_bob?: boolean;
+          deinterlace?: string;
+          composite_blend?: boolean;
+          compositeBlend?: boolean;
+          sprite_limit?: boolean;
+          spriteLimit?: boolean;
+          ym2612_ladder?: boolean;
+          ym2612Ladder?: boolean;
+        };
+        const deinterlace =
+          parsed.deinterlace === "bob" || parsed.deinterlace_bob === true ? "bob" : "weave";
+        const compositeBlend =
+          typeof (parsed.composite_blend ?? parsed.compositeBlend) === "boolean"
+            ? Boolean(parsed.composite_blend ?? parsed.compositeBlend)
+            : DEFAULT_MD_VIDEO_OPTIONS.compositeBlend;
+        const spriteLimit =
+          typeof (parsed.sprite_limit ?? parsed.spriteLimit) === "boolean"
+            ? Boolean(parsed.sprite_limit ?? parsed.spriteLimit)
+            : DEFAULT_MD_VIDEO_OPTIONS.spriteLimit;
+        const ym2612Ladder =
+          typeof (parsed.ym2612_ladder ?? parsed.ym2612Ladder) === "boolean"
+            ? Boolean(parsed.ym2612_ladder ?? parsed.ym2612Ladder)
+            : DEFAULT_MD_VIDEO_OPTIONS.ym2612Ladder;
+        this.mdVideoOptions = {
+          deinterlace,
+          compositeBlend,
+          spriteLimit,
+          ym2612Ladder,
+        };
+      } catch {
+        // Keep default MD video options
+      }
+    } else if (slug === "sms" && typeof bridge.video_options_json === "function") {
+      try {
+        const parsed = JSON.parse(bridge.video_options_json()) as {
+          fm_mode?: number;
+          fm_sound_unit?: string;
+          fmSoundUnit?: string;
+          sprite_limit?: boolean;
+          spriteLimit?: boolean;
+          gg_lcd_cc?: boolean;
+          gg_lcd_color_correction?: boolean;
+          ggLcdColorCorrection?: boolean;
+        };
+        let fmSoundUnit: SmsFmMode = DEFAULT_SMS_VIDEO_OPTIONS.fmSoundUnit;
+        const rawFmStr = parsed.fm_sound_unit ?? parsed.fmSoundUnit;
+        if (rawFmStr === "on" || rawFmStr === "off" || rawFmStr === "auto") {
+          fmSoundUnit = rawFmStr;
+        } else if (typeof parsed.fm_mode === "number") {
+          fmSoundUnit = smsFmModeFromCode(parsed.fm_mode);
+        }
+        const spriteLimit =
+          typeof (parsed.sprite_limit ?? parsed.spriteLimit) === "boolean"
+            ? Boolean(parsed.sprite_limit ?? parsed.spriteLimit)
+            : DEFAULT_SMS_VIDEO_OPTIONS.spriteLimit;
+        const rawCc =
+          parsed.gg_lcd_cc ?? parsed.gg_lcd_color_correction ?? parsed.ggLcdColorCorrection;
+        const ggLcdColorCorrection =
+          typeof rawCc === "boolean" ? rawCc : DEFAULT_SMS_VIDEO_OPTIONS.ggLcdColorCorrection;
+        this.smsVideoOptions = {
+          fmSoundUnit,
+          spriteLimit,
+          ggLcdColorCorrection,
+        };
+      } catch {
+        // Keep default SMS video options
       }
     }
     this.detectRamRegionSize();
@@ -628,6 +727,11 @@ export class WasmHybridCore implements CoreInstance {
       const check = validatePceSysCardBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid PCE firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "sms") {
+      const check = validateSmsFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid SMS/GG firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -998,6 +1102,114 @@ export class WasmHybridCore implements CoreInstance {
     return this.pcePadConfig;
   }
 
+  setMdRegion(region: MdRegion): void {
+    const norm: MdRegion =
+      region === "ntsc-u" || region === "ntsc-j" || region === "pal" ? region : "auto";
+    this.mdRegion = norm;
+    if (this.bridge.set_region) {
+      this.bridge.set_region(MD_REGION_CODE[norm]);
+      this.refreshLinearMemoryViews(false);
+    }
+    if (this.descriptor.slug === "md") {
+      const fps = norm === "pal" ? MD_PAL_FPS : MD_NTSC_FPS;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getMdRegion(): MdRegion {
+    return this.mdRegion;
+  }
+
+  setMdPadMode(mode: MdPadMode): void {
+    const norm: MdPadMode = mode === "3button" ? "3button" : "6button";
+    this.mdPadMode = norm;
+    this.bridge.set_pad_mode?.(norm === "6button");
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getMdPadMode(): MdPadMode {
+    return this.mdPadMode;
+  }
+
+  setMdVideoOptions(options: MdVideoOptions): void {
+    this.mdVideoOptions = {
+      deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+      compositeBlend: Boolean(options.compositeBlend),
+      spriteLimit: Boolean(options.spriteLimit),
+      ym2612Ladder: Boolean(options.ym2612Ladder),
+    };
+    this.bridge.set_video_options?.(
+      this.mdVideoOptions.deinterlace === "bob",
+      this.mdVideoOptions.compositeBlend,
+      this.mdVideoOptions.spriteLimit,
+      this.mdVideoOptions.ym2612Ladder,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getMdVideoOptions(): MdVideoOptions {
+    return { ...this.mdVideoOptions };
+  }
+
+  get handlesNativeSmsColorCorrection(): boolean {
+    return typeof this.bridge.set_video_options === "function";
+  }
+
+  setSmsProfile(profile: SmsProfile): void {
+    const norm: SmsProfile =
+      profile === "sms-ntsc" ||
+      profile === "sms-pal" ||
+      profile === "sms-japan-fm" ||
+      profile === "game-gear" ||
+      profile === "sg1000"
+        ? profile
+        : "auto";
+    this.smsProfile = norm;
+    this.bridge.set_profile?.(SMS_PROFILE_CODE[norm]);
+    if (this.descriptor.slug === "sms") {
+      const fps = norm === "sms-pal" ? SMS_PAL_FPS : SMS_NTSC_FPS;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: smsProfileDisplayName(norm),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    if (this.bridge.rewind_memory_bytes() === 0) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  getSmsProfile(): SmsProfile {
+    return this.smsProfile;
+  }
+
+  setSmsVideoOptions(options: SmsVideoOptions): void {
+    this.smsVideoOptions = {
+      fmSoundUnit:
+        options.fmSoundUnit === "on" || options.fmSoundUnit === "off"
+          ? options.fmSoundUnit
+          : "auto",
+      spriteLimit: Boolean(options.spriteLimit),
+      ggLcdColorCorrection: Boolean(options.ggLcdColorCorrection),
+    };
+    this.bridge.set_video_options?.(
+      SMS_FM_MODE_CODE[this.smsVideoOptions.fmSoundUnit],
+      this.smsVideoOptions.spriteLimit,
+      this.smsVideoOptions.ggLcdColorCorrection,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getSmsVideoOptions(): SmsVideoOptions {
+    return { ...this.smsVideoOptions };
+  }
+
   mountHostMedia(
     slotId: number,
     _name: string,
@@ -1302,6 +1514,12 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "pce") {
       return this.getMediaBytes(PCE_MEDIA_SLOT.BRAM);
     }
+    if (this.descriptor.slug === "md") {
+      return this.getMediaBytes(MD_MEDIA_SLOT.SAVE);
+    }
+    if (this.descriptor.slug === "sms") {
+      return this.getMediaBytes(SMS_MEDIA_SLOT.SAVE);
+    }
     return null;
   }
 
@@ -1341,6 +1559,14 @@ export class WasmHybridCore implements CoreInstance {
     } else if (this.descriptor.slug === "pce" && bytes.byteLength > 0) {
       this.bridge.mount_media(PCE_MEDIA_SLOT.BRAM, bytes, true);
       this.mountedWritableSlots.set(PCE_MEDIA_SLOT.BRAM, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "md" && bytes.byteLength > 0) {
+      this.bridge.mount_media(MD_MEDIA_SLOT.SAVE, bytes, true);
+      this.mountedWritableSlots.set(MD_MEDIA_SLOT.SAVE, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "sms" && bytes.byteLength > 0) {
+      this.bridge.mount_media(SMS_MEDIA_SLOT.SAVE, bytes, true);
+      this.mountedWritableSlots.set(SMS_MEDIA_SLOT.SAVE, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
     }
   }
@@ -1410,6 +1636,8 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   psx: "WasmulatorPsx",
   pce: "WasmulatorPce",
   pc88: "WasmulatorPc88",
+  md: "WasmulatorMd",
+  sms: "WasmulatorSms",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

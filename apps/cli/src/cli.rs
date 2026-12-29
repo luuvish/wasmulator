@@ -1042,7 +1042,7 @@ pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) 
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms)"
         ))
     })
 }
@@ -2121,11 +2121,17 @@ mod tests {
         assert_eq!(parse_system_id("PSX").unwrap(), SystemId::Psx);
         assert_eq!(parse_system_id("pce").unwrap(), SystemId::Pce);
         assert_eq!(parse_system_id("PCE").unwrap(), SystemId::Pce);
-        let err = parse_system_id("md").unwrap_err().to_string();
+        assert_eq!(parse_system_id("md").unwrap(), SystemId::Md);
+        assert_eq!(parse_system_id("MD").unwrap(), SystemId::Md);
+        assert_eq!(parse_system_id("sms").unwrap(), SystemId::Sms);
+        assert_eq!(parse_system_id("SMS").unwrap(), SystemId::Sms);
+        let err = parse_system_id("x68k").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
         assert!(err.contains("pce"), "error should list pce: {err}");
+        assert!(err.contains("md"), "error should list md: {err}");
+        assert!(err.contains("sms"), "error should list sms: {err}");
     }
 
     #[test]

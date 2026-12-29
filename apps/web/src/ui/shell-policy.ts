@@ -5,6 +5,8 @@
 import {
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_RUNTIME_CONFIG,
+  DEFAULT_MD_RUNTIME_CONFIG,
+  DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_NDS_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
@@ -13,6 +15,8 @@ import {
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSP_RUNTIME_CONFIG,
   DEFAULT_PSX_RUNTIME_CONFIG,
+  DEFAULT_SMS_RUNTIME_CONFIG,
+  DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_RUNTIME_CONFIG,
   GB_FIRMWARE_KEYS,
   GBA_FIRMWARE_KEYS,
@@ -23,6 +27,7 @@ import {
   PCE_FIRMWARE_KEYS,
   PSP_FIRMWARE_KEYS,
   PSX_FIRMWARE_KEYS,
+  SMS_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
   type DisplayDescriptor,
   type GbDmgPaletteColors,
@@ -30,6 +35,9 @@ import {
   type GbHardwareProfile,
   type GbRuntimeConfig,
   type GbaRuntimeConfig,
+  type MdPadMode,
+  type MdRegion,
+  type MdRuntimeConfig,
   type MsxExpansionAudioConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
@@ -46,6 +54,9 @@ import {
   type PsxDeinterlaceMode,
   type PsxRegion,
   type PsxRuntimeConfig,
+  type SmsFmMode,
+  type SmsProfile,
+  type SmsRuntimeConfig,
   type SnesMousePort,
   type SnesRuntimeConfig,
   type SystemSlug,
@@ -72,6 +83,137 @@ export const PCE_HLE_DEFAULT_BADGE =
 export const PC88_CONFIG_STORAGE_KEY = "pc88-config";
 export const PC88_HLE_DEFAULT_BADGE =
   "Clean-Room HLE N88-BASIC & Disk BIOS Active (Embedded JIS Font)";
+export const MD_CONFIG_STORAGE_KEY = "md-config";
+export const MD_DIRECT_BOOT_BADGE =
+  "Direct Cartridge Boot Active (No BIOS required; TMSS handled cleanly)";
+export const SMS_CONFIG_STORAGE_KEY = "sms-config";
+export const SMS_DIRECT_BOOT_DEFAULT_BADGE =
+  "Direct Cartridge Boot Active (No BIOS required; optional BYO sms-bios / gg-bios)";
+
+export interface SmsFirmwareStatusSummary {
+  readonly mode: "direct-boot" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function resolveMdRuntimeConfig(
+  persisted: Partial<MdRuntimeConfig> | null | undefined,
+): MdRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      region: DEFAULT_MD_RUNTIME_CONFIG.region,
+      padMode: DEFAULT_MD_RUNTIME_CONFIG.padMode,
+      videoOptions: { ...DEFAULT_MD_VIDEO_OPTIONS },
+    };
+  }
+  const region: MdRegion =
+    persisted.region === "ntsc-u" || persisted.region === "ntsc-j" || persisted.region === "pal"
+      ? persisted.region
+      : "auto";
+  const padMode: MdPadMode = persisted.padMode === "3button" ? "3button" : "6button";
+  const deinterlace = persisted.videoOptions?.deinterlace === "bob" ? "bob" : "weave";
+  const compositeBlend =
+    typeof persisted.videoOptions?.compositeBlend === "boolean"
+      ? persisted.videoOptions.compositeBlend
+      : DEFAULT_MD_VIDEO_OPTIONS.compositeBlend;
+  const spriteLimit =
+    typeof persisted.videoOptions?.spriteLimit === "boolean"
+      ? persisted.videoOptions.spriteLimit
+      : DEFAULT_MD_VIDEO_OPTIONS.spriteLimit;
+  const ym2612Ladder =
+    typeof persisted.videoOptions?.ym2612Ladder === "boolean"
+      ? persisted.videoOptions.ym2612Ladder
+      : DEFAULT_MD_VIDEO_OPTIONS.ym2612Ladder;
+  return {
+    region,
+    padMode,
+    videoOptions: {
+      deinterlace,
+      compositeBlend,
+      spriteLimit,
+      ym2612Ladder,
+    },
+  };
+}
+
+export function mdBatterySaveFilename(mediaKey: string): string {
+  return `${mediaKey}.srm`;
+}
+
+export function resolveSmsRuntimeConfig(
+  persisted: Partial<SmsRuntimeConfig> | null | undefined,
+): SmsRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      profile: DEFAULT_SMS_RUNTIME_CONFIG.profile,
+      videoOptions: { ...DEFAULT_SMS_VIDEO_OPTIONS },
+    };
+  }
+  const rawProf = persisted.profile;
+  const profile: SmsProfile =
+    rawProf === "sms-ntsc" ||
+    rawProf === "sms-pal" ||
+    rawProf === "sms-japan-fm" ||
+    rawProf === "game-gear" ||
+    rawProf === "sg1000"
+      ? rawProf
+      : "auto";
+  const rawFm = persisted.videoOptions?.fmSoundUnit;
+  const fmSoundUnit: SmsFmMode = rawFm === "on" || rawFm === "off" ? rawFm : "auto";
+  const spriteLimit =
+    typeof persisted.videoOptions?.spriteLimit === "boolean"
+      ? persisted.videoOptions.spriteLimit
+      : DEFAULT_SMS_VIDEO_OPTIONS.spriteLimit;
+  const ggLcdColorCorrection =
+    typeof persisted.videoOptions?.ggLcdColorCorrection === "boolean"
+      ? persisted.videoOptions.ggLcdColorCorrection
+      : DEFAULT_SMS_VIDEO_OPTIONS.ggLcdColorCorrection;
+  return {
+    profile,
+    videoOptions: {
+      fmSoundUnit,
+      spriteLimit,
+      ggLcdColorCorrection,
+    },
+  };
+}
+
+export function formatSmsFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): SmsFirmwareStatusSummary {
+  const loadedKeys = SMS_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "direct-boot",
+      badgeText: SMS_DIRECT_BOOT_DEFAULT_BADGE,
+      noticeText:
+        "Cartridges boot directly with zero proprietary BIOS shipped. Optional local BYO sms-bios and gg-bios images stay strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === SMS_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: "BYO SMS & Game Gear BIOS Loaded (2/2)",
+      noticeText:
+        "Local BYO SMS BIOS and Game Gear BIOS are active in OPFS (strictly local, never uploaded). Clear slots below to return to Direct Cartridge Boot.",
+      loadedKeys,
+    };
+  }
+  const activeLabel = loadedKeys[0] === "sms-bios" ? "SMS BIOS" : "Game Gear BIOS";
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO ${activeLabel} Loaded (1/2) · Direct Boot Active for remaining model`,
+    noticeText:
+      "Optional local BYO BIOS images stay strictly in OPFS. Unpopulated slots boot cartridges directly without requiring a BIOS.",
+    loadedKeys,
+  };
+}
+
+export function smsBatterySaveFilename(mediaKey: string): string {
+  return `${mediaKey}.sav`;
+}
 
 export interface Pc88FirmwareStatusSummary {
   readonly mode: "hle" | "byo-partial" | "byo-all";

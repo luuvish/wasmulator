@@ -189,6 +189,23 @@ export function createCalibrationForSystem(
         lcdColorCorrection: false,
         ...overrides,
       };
+    case "md":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        deinterlace: "weave",
+        ...overrides,
+      };
+    case "sms":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
     case "nes":
     default:
       return { ...base, ...overrides };
@@ -206,7 +223,7 @@ export function resolveLogicalDisplaySize(
   const sw = Math.max(1, sourceWidth | 0);
   const sh = Math.max(1, sourceHeight | 0);
   const isHiRes = sw === 512;
-  const isInterlacedHeight = sh >= 400 && (sw === 256 || sw === 512);
+  const isInterlacedHeight = sh >= 400 && (sw === 256 || sw === 320 || sw === 512);
   return {
     logicalWidth: isHiRes ? 256 : sw,
     logicalHeight: isInterlacedHeight ? Math.round(sh / 2) : sh,
@@ -742,5 +759,66 @@ export function applyPceCompositeColorSpaceRgb(r: number, g: number, b: number):
     clampColorChannel(cr * 255),
     clampColorChannel(cg * 255),
     clampColorChannel(cb * 255),
+  ];
+}
+
+/**
+ * Clean-room Mega Drive YM7101 VDP 9-bit CRAM (`0000_BBB0_GGG0_RRR0` or packed 9-bit `BBB_GGG_RRR`)
+ * to 8-bit RGB using the hardware 3-bit DAC nonlinearity curve.
+ */
+const MD_VDP_3BIT_DAC_LUT = [0, 52, 87, 116, 144, 172, 206, 255] as const;
+
+export function mdCram9ToRgb888(cram9: number): GbRgbTriple {
+  const b3 = (cram9 >>> 6) & 0x07;
+  const g3 = (cram9 >>> 3) & 0x07;
+  const r3 = cram9 & 0x07;
+  return [
+    MD_VDP_3BIT_DAC_LUT[r3]!,
+    MD_VDP_3BIT_DAC_LUT[g3]!,
+    MD_VDP_3BIT_DAC_LUT[b3]!,
+  ];
+}
+
+/**
+ * Clean-room Sega Master System 6-bit CRAM (`--BBGGRR`, 64 colors) to 8-bit RGB.
+ */
+export function smsCram6ToRgb888(cram6: number): GbRgbTriple {
+  const r2 = cram6 & 0x03;
+  const g2 = (cram6 >>> 2) & 0x03;
+  const b2 = (cram6 >>> 4) & 0x03;
+  return [r2 * 85, g2 * 85, b2 * 85];
+}
+
+/**
+ * Clean-room Sega Game Gear 12-bit CRAM (`BBBB_GGGG_RRRR`, 4096 colors) to 8-bit RGB.
+ */
+export function ggCram12ToRgb888(cram12: number): GbRgbTriple {
+  const r4 = cram12 & 0x0f;
+  const g4 = (cram12 >>> 4) & 0x0f;
+  const b4 = (cram12 >>> 8) & 0x0f;
+  return [r4 * 17, g4 * 17, b4 * 17];
+}
+
+/**
+ * Clean-room Game Gear backlit TFT LCD color-correction curve approximating the native
+ * Game Gear LCD gamma response and subtle channel cross-talk.
+ */
+export function applyGgLcdColorCorrectionRgb(r: number, g: number, b: number): GbRgbTriple {
+  const rn = Math.max(0, Math.min(1, r / 255));
+  const gn = Math.max(0, Math.min(1, g / 255));
+  const bn = Math.max(0, Math.min(1, b / 255));
+
+  const lr = Math.pow(rn, 2.35);
+  const lg = Math.pow(gn, 2.35);
+  const lb = Math.pow(bn, 2.35);
+
+  const cr = lr * 0.9 + lg * 0.07 + lb * 0.03;
+  const cg = lr * 0.04 + lg * 0.87 + lb * 0.09;
+  const cb = lr * 0.02 + lg * 0.1 + lb * 0.88;
+
+  return [
+    clampColorChannel(Math.pow(Math.max(0, Math.min(1, cr)), 1 / 2.2) * 255),
+    clampColorChannel(Math.pow(Math.max(0, Math.min(1, cg)), 1 / 2.2) * 255),
+    clampColorChannel(Math.pow(Math.max(0, Math.min(1, cb)), 1 / 2.2) * 255),
   ];
 }
