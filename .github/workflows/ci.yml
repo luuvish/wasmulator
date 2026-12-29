@@ -63,7 +63,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phase 5 (`psp`) or Phases 6-15 requires adding only one entry here.
+          # Adding Phase 5 (`psp`) or Phases 7-15 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -218,6 +218,39 @@ jobs:
                   "test_env": {
                       "WASMULATOR_ARM_TESTS_DIR": "single-step-arm7tdmi/v1",
                       "WASMULATOR_JSMOLKA_ARM7_DIR": "nds/jsmolka-arm7",
+                  },
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "gba",
+                  "label": "GBA",
+                  "crate": "wasmulator-gba",
+                  "crate_path": "crates/systems/sys-gba",
+                  "feature": "sys-gba",
+                  "wasm_name": "wasmulator-gba.wasm",
+                  "wasm_artifact": "wasmulator-gba-wasm",
+                  "max_gzip_bytes": 409600,
+                  "suite_manifest": "tests/suites/gba.toml",
+                  "bench_media": "local/test-suites/gba/jsmolka-tests/arm/arm.gba",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.7275,
+                  "min_realtime_x": 15,
+                  "fetch_system": "gba",
+                  "chip_crates": [
+                      "wasmulator-cpu-arm",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-arm",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-arm",
+                      "wasmulator-gba",
+                  ],
+                  "test_env": {
+                      "WASMULATOR_ARM_TESTS_DIR": "single-step-arm7tdmi/v1",
+                      "WASMULATOR_GBA_TESTS_DIR": "gba/jsmolka-tests",
                   },
                   "pre_test_commands": [],
               },

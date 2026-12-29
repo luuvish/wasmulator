@@ -2898,3 +2898,32 @@ kind = "file"
 url = "https://raw.githubusercontent.com/mattcurrie/cgb-acid2/v1.1/img/reference.png"
 dest = "gb/acid2/cgb-acid2-reference.png"
 sha256 = "9ea9c262c5383353e77d715d021a0f7c5ccbe438f88082cb225756e50c4fdf01"
+
+# =============================================================================
+# Tier 2: Open-Source GBA Hardware & Instruction Test ROMs (jsmolka/gba-tests)
+# Upstream commit: jsmolka/gba-tests @ a7113b67e63f83a9b321696ddd7042ccfad6c881
+# =============================================================================
+
+[[suites]]
+id = "gba-jsmolka-tests"
+system = "gba"
+tier = 2
+description = "jsmolka/gba-tests MIT GBA ARM7TDMI ARM and Thumb hardware verification ROMs"
+upstream_repo = "https://github.com/jsmolka/gba-tests"
+license = "MIT"
+license_url = "https://github.com/jsmolka/gba-tests/blob/a7113b67e63f83a9b321696ddd7042ccfad6c881/LICENSE"
+attribution = "Jakub Smolka (jsmolka)"
+
+[[suites.assets]]
+id = "gba-jsmolka-arm"
+kind = "file"
+url = "https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881/arm/arm.gba"
+dest = "gba/jsmolka-tests/arm/arm.gba"
+sha256 = "77ee88662552bdc885c1080c0172ff119d54db791bd73b21808cf1ff1fe5b40e"
+
+[[suites.assets]]
+id = "gba-jsmolka-thumb"
+kind = "file"
+url = "https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881/thumb/thumb.gba"
+dest = "gba/jsmolka-tests/thumb/thumb.gba"
+sha256 = "b5cb2291df4ab314b31c598acd9bff2ccfa0b38efff29daadfe97422ce369b67"
