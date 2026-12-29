@@ -137,4 +137,41 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn movie_pc88_keyboard_joypad_mouse_round_trip() {
+        use wasmulator_core_api::pointer_flags;
+
+        let tmp =
+            std::env::temp_dir().join(format!("wasmulator-movie-pc88-test-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let wmov_in = tmp.join("pc88_input.wmov");
+        let jsonl_mid = tmp.join("pc88_input.wmov.jsonl");
+        let wmov_out = tmp.join("pc88_input_rt.wmov");
+
+        let mut movie = WmovMovie::new(SystemId::Pc88, [0x88u8; 32]);
+        movie.push_run(10, InputFrame::neutral());
+        let mut frame = InputFrame::neutral();
+        frame.pad_buttons[0] = button_bits::UP | button_bits::A | button_bits::B;
+        frame.set_matrix_key(2, 1, true); // PC-88 'A' (Row 2 Col 1)
+        frame.set_matrix_key(9, 6, true); // PC-88 SPACE (Row 9 Col 6)
+        frame.pointer_flags = pointer_flags::ACTIVE | pointer_flags::RELATIVE;
+        frame.pointer_x = 12;
+        frame.pointer_y = -6;
+        frame.pointer_buttons = 1;
+        movie.push_run(15, frame);
+        let original_bin = movie.encode().unwrap();
+        fs::write(&wmov_in, &original_bin).unwrap();
+
+        let exp = convert_movie(MovieAction::Export, &wmov_in, &jsonl_mid).unwrap();
+        assert_eq!(exp.system, "pc88");
+        assert_eq!(exp.total_frames, 25);
+
+        let imp = convert_movie(MovieAction::Import, &jsonl_mid, &wmov_out).unwrap();
+        assert_eq!(imp.system, "pc88");
+        assert_eq!(imp.total_frames, 25);
+        assert_eq!(fs::read(&wmov_out).unwrap(), original_bin);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

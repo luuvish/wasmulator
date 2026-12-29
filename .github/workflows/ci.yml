@@ -391,6 +391,53 @@ jobs:
                   },
                   "pre_test_commands": [],
               },
+              {
+                  "id": "pc88",
+                  "label": "PC-8801",
+                  "crate": "wasmulator-pc88",
+                  "crate_path": "crates/systems/sys-pc88",
+                  "feature": "sys-pc88",
+                  "wasm_name": "wasmulator-pc88.wasm",
+                  "wasm_artifact": "wasmulator-pc88-wasm",
+                  "max_gzip_bytes": 716800,
+                  "suite_manifest": "tests/suites/pc88.toml",
+                  "bench_media": "local/test-suites/pc88/open-tests/pc88-gvram-alu-palette.d88",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 55.42,
+                  "min_realtime_x": 15,
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opn",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-jis-font",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-z80",
+                      "crates/chips/sound-opn",
+                      "crates/chips/fdc-disk",
+                      "crates/chips/jis-font",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opn",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-jis-font",
+                      "wasmulator-pc88",
+                  ],
+                  "test_env": {
+                      "WASMULATOR_Z80_TESTS_DIR": "single-step-z80/v1",
+                      "WASMULATOR_Z80TEST_DIR": "z80test",
+                  },
+                  "pre_test_commands": [
+                      "python3 tools/test-fetch/fetch-suites.py --suite single-step-z80 --suite z80test",
+                      "python3 tools/test-fetch/fetch-suites.py --suite single-step-z80 --suite z80test --verify-only",
+                      "python3 tools/pc88-open-tests/generate_pc88_tests.py",
+                      "python3 tools/pc88-open-tests/generate_pc88_tests.py --verify",
+                  ],
+              },
           ]
 
           SHARED_EXACT = {
@@ -535,6 +582,7 @@ jobs:
           python3 tools/test-fetch/fetch-suites.py --dry-run
           python3 -m unittest discover -s tools/test-fetch -p "test_*.py" -v
           python3 -m unittest discover -s tools/msx-open-wavebank -p "test_*.py" -v
+          python3 -m unittest discover -s tools/pc88-open-tests -p "test_*.py" -v
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

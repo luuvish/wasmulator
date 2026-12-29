@@ -100,6 +100,10 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub pce_turbo_ii: bool,
     #[serde(default)]
+    pub pc88_mode: Option<String>,
+    #[serde(default, alias = "pc88_scanlines")]
+    pub scanlines_200: bool,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -117,9 +121,9 @@ pub struct DeterminismSpec {
     pub mc1: Option<String>,
     #[serde(default)]
     pub cart_b: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "drive_1")]
     pub floppy_a: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "drive_2")]
     pub floppy_b: Option<String>,
     #[serde(default)]
     pub cassette: Option<String>,
@@ -187,6 +191,10 @@ pub struct TestCaseSpec {
     #[serde(default)]
     pub pce_turbo_ii: bool,
     #[serde(default)]
+    pub pc88_mode: Option<String>,
+    #[serde(default, alias = "pc88_scanlines")]
+    pub scanlines_200: bool,
+    #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
     pub firmware: BTreeMap<String, String>,
@@ -200,9 +208,9 @@ pub struct TestCaseSpec {
     pub mc1: Option<String>,
     #[serde(default)]
     pub cart_b: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "drive_1")]
     pub floppy_a: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "drive_2")]
     pub floppy_b: Option<String>,
     #[serde(default)]
     pub cassette: Option<String>,
@@ -363,6 +371,7 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
             || n == "cpu_bus"
             || n == "bus"
             || n == "bus24"
+            || n == "bus_main"
             || n == "arm9_bus"
             || n == "system"
             || n == "slots")
@@ -405,14 +414,19 @@ pub fn read_cpu_cstr(inspector: &dyn DebugInspector, addr: u32, max_len: usize) 
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-/// Extracts printable ASCII text from nametable/VRAM memory regions for screen-rendered ROMs.
+/// Extracts printable ASCII text from nametable/TVRAM/VRAM memory regions for screen-rendered ROMs.
 pub fn extract_nametable_ascii(inspector: &dyn DebugInspector) -> String {
     let regions = inspector.memory_regions();
     let target = regions
         .iter()
         .find(|r| {
             let n = r.name.to_ascii_lowercase();
-            n.contains("nametable") || n.contains("vram") || n.contains("ciram")
+            n.contains("nametable") || n.contains("tvram") || n.contains("ciram")
+        })
+        .or_else(|| {
+            regions
+                .iter()
+                .find(|r| r.name.to_ascii_lowercase().contains("vram"))
         })
         .or_else(|| {
             regions
@@ -1303,6 +1317,18 @@ fn resolve_extra_media_map(
     cassette: Option<&str>,
 ) -> Vec<(u8, PathBuf)> {
     let mut out = Vec::new();
+    if system == SystemId::Pc88 {
+        if let Some(rel) = floppy_a.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((0, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = floppy_b.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((1, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = cassette.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((2, resolve_asset_entry(asset_root, rel)));
+        }
+        return out;
+    }
     if let Some(rel) = save.map(str::trim).filter(|s| !s.is_empty()) {
         let save_slot = if system == SystemId::Pce { 2 } else { 1 };
         out.push((save_slot, resolve_asset_entry(asset_root, rel)));
@@ -1410,6 +1436,8 @@ pub fn execute_test_suite(
                     pce_pad_mode: det.pce_pad_mode.clone(),
                     pce_turbo_i: det.pce_turbo_i,
                     pce_turbo_ii: det.pce_turbo_ii,
+                    pc88_mode: det.pc88_mode.clone(),
+                    pc88_scanlines: det.scanlines_200,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1530,6 +1558,8 @@ pub fn execute_test_suite(
             pce_pad_mode: case.pce_pad_mode.clone(),
             pce_turbo_i: case.pce_turbo_i,
             pce_turbo_ii: case.pce_turbo_ii,
+            pc88_mode: case.pc88_mode.clone(),
+            pc88_scanlines: case.scanlines_200,
             writable_file_backing: false,
         };
 
@@ -1847,6 +1877,90 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "pce-cd-seek-cdrom2"));
         }
+    }
+
+    #[test]
+    fn parses_real_pc88_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/pc88.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "pc88");
+            assert!(manifest.determinism.is_some());
+            assert!(!manifest.cases.is_empty());
+        }
+    }
+
+    #[test]
+    fn parses_pc88_manifest_options_and_drive_routing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wasmulator-pc88-manifest-unit-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let manifest_path = tmp.join("pc88-unit.toml");
+        fs::write(
+            &manifest_path,
+            "schema_version = 1\n\
+             system = \"pc88\"\n\
+             asset_root = \"local/test-suites\"\n\n\
+             [determinism]\n\
+             profile = \"pc8801ma\"\n\
+             pc88_mode = \"v2\"\n\
+             scanlines_200 = true\n\
+             smoke_rom = \"pc88/open-tests/pc88-gvram-alu-palette.d88\"\n\
+             smoke_movie = \"tests/movies/pc88-smoke.wmov.jsonl\"\n\
+             total_frames = 120\n\
+             save_state_split_frame = 60\n\
+             rewind_frames = 30\n\n\
+             [[cases]]\n\
+             name = \"pc88-dual-drive\"\n\
+             suite = \"open\"\n\
+             category = \"fdd\"\n\
+             profile = \"pc8801mk2sr\"\n\
+             pc88_mode = \"v1h\"\n\
+             scanlines_200 = false\n\
+             drive_1 = \"pc88/d1.d88\"\n\
+             drive_2 = \"pc88/d2.d88\"\n\
+             cassette = \"pc88/tape.t88\"\n\
+             frames = 30\n\
+             [cases.pass]\n\
+             kind = \"framebuffer_hash\"\n\
+             hash_algo = \"xxhash64\"\n",
+        )
+        .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "pc88");
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.profile.as_deref(), Some("pc8801ma"));
+        assert_eq!(det.pc88_mode.as_deref(), Some("v2"));
+        assert!(det.scanlines_200);
+        let c = &manifest.cases[0];
+        assert_eq!(c.profile.as_deref(), Some("pc8801mk2sr"));
+        assert_eq!(c.pc88_mode.as_deref(), Some("v1h"));
+        assert!(!c.scanlines_200);
+        let slots = resolve_extra_media_map(
+            SystemId::Pc88,
+            Path::new("/assets"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            c.floppy_a.as_deref(),
+            c.floppy_b.as_deref(),
+            c.cassette.as_deref(),
+        );
+        assert_eq!(
+            slots,
+            vec![
+                (0, PathBuf::from("/assets/pc88/d1.d88")),
+                (1, PathBuf::from("/assets/pc88/d2.d88")),
+                (2, PathBuf::from("/assets/pc88/tape.t88")),
+            ]
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

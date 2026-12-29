@@ -130,7 +130,7 @@ fn read_cpu_memory_for_cpu(
     if cpu_id == 1 {
         let regions = inspector.memory_regions();
         if let Some(r) = regions.iter().find(|r| {
-            r.name.eq_ignore_ascii_case("arm7_bus")
+            (r.name.eq_ignore_ascii_case("arm7_bus") || r.name.eq_ignore_ascii_case("sub_ram"))
                 && addr >= r.base_addr
                 && addr < r.base_addr.saturating_add(r.size)
         }) {
@@ -172,7 +172,7 @@ fn write_cpu_memory_for_cpu(
     }
     if cpu_id == 1 {
         if let Some(r) = regions.iter().find(|r| {
-            r.name.eq_ignore_ascii_case("arm7_bus")
+            (r.name.eq_ignore_ascii_case("arm7_bus") || r.name.eq_ignore_ascii_case("sub_ram"))
                 && addr >= r.base_addr
                 && addr < r.base_addr.saturating_add(r.size)
         }) {
@@ -185,6 +185,7 @@ fn write_cpu_memory_for_cpu(
             || n == "cpu_bus"
             || n == "bus"
             || n == "bus24"
+            || n == "bus_main"
             || n == "arm9_bus"
             || n == "system"
             || n == "slots")
@@ -202,7 +203,7 @@ fn write_cpu_memory_for_cpu(
     0
 }
 
-/// Canonical GDB Remote Serial Protocol Z80 register mapping (`SystemId::Msx`):
+/// Canonical GDB Remote Serial Protocol Z80 register mapping (`SystemId::Msx` & `SystemId::Pc88`):
 /// twelve 16-bit core/shadow registers in standard GNU GDB Z80 order (`AF..HL'`),
 /// followed by 8-bit control registers (`I, R, IM, IFF1, IFF2`) and 16-bit internal `WZ`.
 pub const Z80_GDB_REGS: &[(&str, u8)] = &[
@@ -434,7 +435,7 @@ fn gdb_register_entries(
     regs: &[RegisterEntry],
 ) -> Vec<(String, String, u8, u32)> {
     match system {
-        SystemId::Msx => Z80_GDB_REGS
+        SystemId::Msx | SystemId::Pc88 => Z80_GDB_REGS
             .iter()
             .map(|&(name, bits)| {
                 let value = regs
@@ -567,7 +568,9 @@ fn build_target_xml(system: SystemId, entries: &[(String, String, u8, u32)]) -> 
         return xml;
     }
     match system {
-        SystemId::Msx | SystemId::Gb => xml.push_str("<architecture>z80</architecture>"),
+        SystemId::Msx | SystemId::Gb | SystemId::Pc88 => {
+            xml.push_str("<architecture>z80</architecture>")
+        }
         SystemId::Snes => xml.push_str("<architecture>w65816</architecture>"),
         SystemId::Nds | SystemId::Gba => xml.push_str("<architecture>arm</architecture>"),
         SystemId::Pce => xml.push_str("<architecture>huc6280</architecture>"),
@@ -1175,7 +1178,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
             "h" | "help" => {
                 writeln!(
                     writer,
-                    "Commands:\n  s|step [N]           Step N instructions (default 1)\n  f|frame [N]          Run N video frames (default 1)\n  c|cont [max_steps]   Continue until breakpoint (default 100000)\n  cpu [id]             Select or print active CPU (e.g. 0=ARM9, 1=ARM7 on NDS)\n  r|regs               Print CPU registers\n  d|disasm [addr] [N]  Disassemble N instructions\n  x|mem <addr> [len]   Hex dump CPU memory\n  b|break <addr>       Add execute breakpoint (hex)\n  del <id>             Clear breakpoint by ID\n  bp                   List active breakpoints\n  video                Show VideoDebugSnapshot summary\n  reset                Soft reset machine\n  q|quit               Exit debugger"
+                    "Commands:\n  s|step [N]           Step N instructions (default 1)\n  f|frame [N]          Run N video frames (default 1)\n  c|cont [max_steps]   Continue until breakpoint (default 100000)\n  cpu [id]             Select or print active CPU (0=Main Z80, 1=Sub Z80 on PC-88; 0=ARM9, 1=ARM7 on NDS)\n  r|regs [all]         Print active CPU registers (or all CPUs with 'all')\n  d|disasm [addr] [N]  Disassemble N instructions\n  x|mem <addr> [len]   Hex dump CPU memory\n  b|break <addr>       Add execute breakpoint (hex)\n  del <id>             Clear breakpoint by ID\n  bp                   List active breakpoints\n  video                Show VideoDebugSnapshot summary\n  reset                Soft reset machine\n  q|quit               Exit debugger"
                 )?;
             }
             "cpu" => {
@@ -1183,11 +1186,33 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                     .inspector()
                     .map(|i| i.cpu_count().max(1))
                     .unwrap_or(1);
+                let cpu_desc = |cid: u8| -> &'static str {
+                    match (sys_id, cid) {
+                        (SystemId::Pc88, 0) => "Main Z80",
+                        (SystemId::Pc88, 1) => "Sub Z80 (FDD)",
+                        (SystemId::Nds, 0) => "ARM946E-S",
+                        (SystemId::Nds, 1) => "ARM7TDMI",
+                        (SystemId::Snes, 0) => "65C816",
+                        (SystemId::Snes, 1) => "SPC700",
+                        _ => "CPU",
+                    }
+                };
                 if let Some(arg) = tokens.get(1) {
-                    if let Ok(cid) = arg.parse::<u8>() {
+                    let parsed = if sys_id == SystemId::Pc88 && arg.eq_ignore_ascii_case("main") {
+                        Ok(0u8)
+                    } else if sys_id == SystemId::Pc88 && arg.eq_ignore_ascii_case("sub") {
+                        Ok(1u8)
+                    } else {
+                        arg.parse::<u8>()
+                    };
+                    if let Ok(cid) = parsed {
                         if cid < count {
                             selected_cpu = cid;
-                            writeln!(writer, "Selected CPU #{selected_cpu} (of {count})")?;
+                            writeln!(
+                                writer,
+                                "Selected CPU #{selected_cpu} [{}] (of {count})",
+                                cpu_desc(selected_cpu)
+                            )?;
                         } else {
                             writeln!(writer, "Invalid CPU id {cid} (available: 0..{count})")?;
                         }
@@ -1195,7 +1220,11 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         writeln!(writer, "Usage: cpu [0..{}]", count.saturating_sub(1))?;
                     }
                 } else {
-                    writeln!(writer, "Active CPU: #{selected_cpu} (of {count})")?;
+                    writeln!(
+                        writer,
+                        "Active CPU: #{selected_cpu} [{}] (of {count})",
+                        cpu_desc(selected_cpu)
+                    )?;
                 }
             }
             "s" | "step" => {
@@ -1267,15 +1296,30 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
             }
             "r" | "regs" => {
                 if let Some(insp) = machine.inspector() {
-                    let parts: Vec<String> = insp
-                        .read_registers(selected_cpu)
-                        .into_iter()
-                        .map(|r| {
-                            let width = ((r.bits as usize).max(4)).div_ceil(4);
-                            format!("{}=0x{:0width$X}", r.name, r.value)
-                        })
-                        .collect();
-                    writeln!(writer, "{}", parts.join("  "))?;
+                    if tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("all")) {
+                        let count = insp.cpu_count().max(1);
+                        for cid in 0..count {
+                            let parts: Vec<String> = insp
+                                .read_registers(cid)
+                                .into_iter()
+                                .map(|r| {
+                                    let width = ((r.bits as usize).max(4)).div_ceil(4);
+                                    format!("{}=0x{:0width$X}", r.name, r.value)
+                                })
+                                .collect();
+                            writeln!(writer, "[CPU #{cid}] {}", parts.join("  "))?;
+                        }
+                    } else {
+                        let parts: Vec<String> = insp
+                            .read_registers(selected_cpu)
+                            .into_iter()
+                            .map(|r| {
+                                let width = ((r.bits as usize).max(4)).div_ceil(4);
+                                format!("{}=0x{:0width$X}", r.name, r.value)
+                            })
+                            .collect();
+                        writeln!(writer, "{}", parts.join("  "))?;
+                    }
                 } else {
                     writeln!(writer, "DebugInspector unavailable")?;
                 }
@@ -1504,6 +1548,8 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         pce_pad_mode: args.pce_pad_mode.clone(),
         pce_turbo_i: args.pce_turbo_i,
         pce_turbo_ii: args.pce_turbo_ii,
+        pc88_mode: args.pc88_mode.clone(),
+        pc88_scanlines: args.pc88_scanlines,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -2373,5 +2419,129 @@ mod tests {
         let mut out = Vec::new();
         serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
         assert_eq!(machine.cpu().pc, 0xE006);
+    }
+
+    #[cfg(feature = "sys-pc88")]
+    #[test]
+    fn gdb_session_handles_dual_z80_pc88_registers_xml_mem_and_breakpoints() {
+        use wasmulator_core_api::MemoryBlockStorage;
+        use wasmulator_pc88::{build_synthetic_smoke_d88, Pc88Machine};
+
+        let mut machine = Pc88Machine::new();
+        machine
+            .mount_media(
+                0,
+                Box::new(MemoryBlockStorage::new_writable(build_synthetic_smoke_d88())),
+            )
+            .unwrap();
+        machine.reset(ResetKind::Hard);
+
+        let mut session = GdbSession::new();
+
+        // Dual-Z80 threads: thread 1 = Main Z80, thread 2 = Sub Z80 (FDD)
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1,2"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "qC").unwrap(),
+            RspAction::Reply(String::from("QC1"))
+        );
+
+        // target.xml advertises Z80 architecture and 16/8-bit registers
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,1000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>z80</architecture>"));
+        assert!(xml.contains("name=\"af\" bitsize=\"16\""));
+        assert!(xml.contains("name=\"i\" bitsize=\"8\""));
+
+        // `g` returns 12*2 + 5*1 + 2 = 31 bytes = 62 hex chars
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 62);
+
+        // Main Z80 PC = $0000 LE; write IX = 0x1234 (`P6=3412`) and read back
+        assert_eq!(
+            session.handle_command(&mut machine, "p5").unwrap(),
+            RspAction::Reply(String::from("0000"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "P6=3412").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.main_cpu().ix, 0x1234);
+
+        // Main bus read (`m0,4` reads HLE Main ROM reset vector: F3 31 F0 EF) & Main RAM R/W at $B080
+        assert_eq!(
+            session.handle_command(&mut machine, "m0,4").unwrap(),
+            RspAction::Reply(String::from("f331f0ef"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "Mb080,2:beef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "mb080,2").unwrap(),
+            RspAction::Reply(String::from("beef"))
+        );
+
+        // Switch thread to Sub Z80 (`Hg2`): write Sub IX (`P6=7856`) and Sub-RAM at `$4010`
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg2").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "qC").unwrap(),
+            RspAction::Reply(String::from("QC2"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "P6=7856").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.sub_cpu().ix, 0x5678);
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M4010,2:cafe")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m4010,2").unwrap(),
+            RspAction::Reply(String::from("cafe"))
+        );
+
+        // Switch back to Main Z80 (`Hg1`), step, and hit breakpoint at `$C000` (IPL boot entry!)
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.main_cpu().pc, 0x0001);
+
+        assert_eq!(
+            session.handle_command(&mut machine, "Z0,c000,1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let mut wire = Vec::new();
+        for cmd in ["c", "p5", "z0,c000,1", "D"] {
+            wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+        let mut reader = Cursor::new(wire);
+        let mut out = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
+        assert_eq!(machine.main_cpu().pc, 0xC000);
     }
 }

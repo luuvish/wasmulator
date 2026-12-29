@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room NEC PC-8801mkII SR / PC-8801MA verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/pc88.toml [--filter <name>]
+#
+# All 5 clean-room 2D `.d88` IPL-bootable hardware test disks are generated deterministically
+# on demand into git-ignored `local/test-suites/pc88/open-tests/` via:
+#   python3 tools/pc88-open-tests/generate_pc88_tests.py
+#   python3 tools/pc88-open-tests/generate_pc88_tests.py --verify
+# Zero `.d88` disk images, proprietary NEC ROMs, or binary files are committed to Git.
+#
+# Full Tier 1 shared silicon & engine suites (Z80 SingleStepTests/z80 + z80test, YM2203/YM2608
+# OPN/OPNA FM/SSG/Rhythm/ADPCM-B, uPD765A/.d88 FDC, embedded JIS X 0208 Kanji font, and
+# sys-pc88 Dual-Z80/HLE/BYO/SaveState/Rewind) run via:
+#   python3 tools/test-fetch/fetch-suites.py --suite single-step-z80 --suite z80test
+#   cargo test -p wasmulator-cpu-z80 --release
+#   cargo test -p wasmulator-sound-opn --release
+#   cargo test -p wasmulator-fdc-disk --release
+#   cargo test -p wasmulator-jis-font --release
+#   cargo test -p wasmulator-pc88 --release
+
+schema_version = 1
+system = "pc88"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism (1-frame Dirty-Page XOR+LZ4):
+#   run(N), rewind(K), replay(K) == bit-exact state/frame/audio
+# - Smoke movie (`tests/movies/pc88-smoke.wmov.jsonl`, WMOV v2) exercises all 12 rows of the
+#   12x8 PC-88 keyboard matrix (Intl & JIS layouts), all 6 OPN joypad buttons, and relative
+#   PC-88 bus mouse deltas & buttons.
+[determinism]
+profile = "pc8801ma"
+smoke_rom = "pc88/open-tests/pc88-gvram-alu-palette.d88"
+smoke_movie = "tests/movies/pc88-smoke.wmov.jsonl"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. HLE Disk IPL Boot, uPD3301 CRTC 80x25 Text/Attrs & JIS Kanji L1/L2
+# =============================================================================
+
+[[cases]]
+name = "pc88-mk2sr-ipl-crtc-kanji"
+suite = "pc88-open-tests"
+category = "crtc"
+profile = "pc8801mk2sr"
+rom = "pc88/open-tests/pc88-ipl-crtc-kanji.d88"
+frames = 120
+required = true
+description = "PC-8801mkII SR (4 MHz) HLE IPL boot, uPD3301 CRTC 80x25 text/attrs & JIS Kanji L1/L2 ($E8-$EF)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "pc88-ma-ipl-crtc-kanji"
+suite = "pc88-open-tests"
+category = "crtc"
+profile = "pc8801ma"
+rom = "pc88/open-tests/pc88-ipl-crtc-kanji.d88"
+frames = 120
+required = true
+description = "PC-8801MA (8 MHz) HLE IPL boot, uPD3301 CRTC 80x25 text/attrs & JIS Kanji L1/L2 ($E8-$EF)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. V2 640x200 Planar GVRAM, Hardware ALU ($32-$35) & 512-Color Analog Palette
+# =============================================================================
+
+[[cases]]
+name = "pc88-mk2sr-gvram-alu-palette"
+suite = "pc88-open-tests"
+category = "gvram"
+profile = "pc8801mk2sr"
+rom = "pc88/open-tests/pc88-gvram-alu-palette.d88"
+frames = 120
+required = true
+description = "PC-8801mkII SR (4 MHz) V2 3-plane GVRAM, Hardware ALU SET/RESET/XOR/transfer & 512-color palette"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "pc88-ma-gvram-alu-palette"
+suite = "pc88-open-tests"
+category = "gvram"
+profile = "pc8801ma"
+rom = "pc88/open-tests/pc88-gvram-alu-palette.d88"
+frames = 120
+required = true
+description = "PC-8801MA (8 MHz) V2 3-plane GVRAM, Hardware ALU SET/RESET/XOR/transfer & 512-color palette"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 3. YM2203 OPN ($44/$45) & YM2608 OPNA ($46/$47) FM/SSG/Rhythm/ADPCM-B Sound
+# =============================================================================
+
+[[cases]]
+name = "pc88-mk2sr-opn-sound"
+suite = "pc88-open-tests"
+category = "audio"
+profile = "pc8801mk2sr"
+rom = "pc88/open-tests/pc88-opn-opna-sound.d88"
+frames = 120
+required = true
+description = "PC-8801mkII SR (4 MHz / YM2203 OPN) 3 FM + 3 SSG + Timer A/B IRQ & visual progress bar"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "pc88-ma-opna-sound"
+suite = "pc88-open-tests"
+category = "audio"
+profile = "pc8801ma"
+rom = "pc88/open-tests/pc88-opn-opna-sound.d88"
+frames = 120
+required = true
+description = "PC-8801MA (8 MHz / YM2608 OPNA) 6 FM + 3 SSG + 6-ch Rhythm + ADPCM-B + Timer A/B IRQ"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 4. Dual-Z80 i8255 PPI ($FC-$FF) + uPD765A .d88 Sector Read/Write Verification
+# =============================================================================
+
+[[cases]]
+name = "pc88-mk2sr-fdd-subcpu-rw"
+suite = "pc88-open-tests"
+category = "fdd"
+profile = "pc8801mk2sr"
+rom = "pc88/open-tests/pc88-fdd-subcpu-rw.d88"
+frames = 120
+required = true
+description = "PC-8801mkII SR (4 MHz) Main <-> Sub-CPU i8255 PPI handshake & uPD765A Drive 1 .d88 sector R/W"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "pc88-ma-fdd-subcpu-rw"
+suite = "pc88-open-tests"
+category = "fdd"
+profile = "pc8801ma"
+rom = "pc88/open-tests/pc88-fdd-subcpu-rw.d88"
+frames = 120
+required = true
+description = "PC-8801MA (8 MHz) Main <-> Sub-CPU i8255 PPI handshake & uPD765A Drive 1 .d88 sector R/W"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 5. VRTC ($40 bit 5) Frame Sync, 600 Hz Timer IRQ & 12x8 Keyboard / OPN Joypad
+# =============================================================================
+
+[[cases]]
+name = "pc88-mk2sr-vrtc-input-timing"
+suite = "pc88-open-tests"
+category = "timing"
+profile = "pc8801mk2sr"
+rom = "pc88/open-tests/pc88-vrtc-input-timing.d88"
+frames = 120
+required = true
+description = "PC-8801mkII SR (4 MHz) VRTC ($40 bit 5) sync, 600 Hz IRQ, 12x8 keyboard & OPN joypad visualizer"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "pc88-ma-vrtc-input-timing"
+suite = "pc88-open-tests"
+category = "timing"
+profile = "pc8801ma"
+rom = "pc88/open-tests/pc88-vrtc-input-timing.d88"
+frames = 120
+required = true
+description = "PC-8801MA (8 MHz) VRTC ($40 bit 5) sync, 600 Hz IRQ, 12x8 keyboard & OPN joypad visualizer"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
