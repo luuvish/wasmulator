@@ -1558,6 +1558,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cpu-sm83"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "wasmulator-cpu-spc700"
 version = "0.1.0"
 dependencies = [
@@ -1580,6 +1587,19 @@ dependencies = [
  "postcard",
  "serde",
  "wasmulator-core-api",
+]
+
+[[package]]
+name = "wasmulator-gb"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "serde",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-sm83",
+ "wasmulator-runtime-common",
+ "wasmulator-wasm-bridge",
 ]
 
 [[package]]

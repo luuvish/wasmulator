@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-gb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Game Boy / Game Boy Color (DMG/CGB) system engine for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime-common = { workspace = true }
+wasmulator-wasm-bridge = { workspace = true }
+wasmulator-cpu-sm83 = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+miniz_oxide = { workspace = true }
