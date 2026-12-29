@@ -368,13 +368,18 @@ impl PspMemory {
 
     /// Zero-fills `len` bytes at guest address `addr` (e.g., ELF `.bss`).
     pub fn zero_bytes(&mut self, addr: u32, len: usize) {
+        self.fill_bytes(addr, 0, len);
+    }
+
+    /// Fills `len` bytes at guest address `addr` with `val`, marking all affected RAM pages dirty.
+    pub fn fill_bytes(&mut self, addr: u32, val: u8, len: usize) {
         if len == 0 {
             return;
         }
         if let Some((off, first_page)) = self.main_ram_offset(addr) {
             if let Some(end) = off.checked_add(len) {
                 if end <= self.main_ram.len() {
-                    self.main_ram[off..end].fill(0);
+                    self.main_ram[off..end].fill(val);
                     let last_page = (end - 1) >> PAGE_SHIFT;
                     for p in first_page..=last_page {
                         self.mark_main_ram_dirty(p);
@@ -383,8 +388,91 @@ impl PspMemory {
                 }
             }
         }
+        let phys = addr & 0x1FFF_FFFF;
+        if (EDRAM_BASE..EDRAM_BASE + 0x0080_0000).contains(&phys) {
+            let off = (phys as usize) & (EDRAM_BYTES - 1);
+            if let Some(end) = off.checked_add(len) {
+                if end <= EDRAM_BYTES {
+                    self.edram[off..end].fill(val);
+                    self.edram_cpu_written = true;
+                    return;
+                }
+            }
+        }
+        if (SCRATCHPAD_BASE..SCRATCHPAD_BASE + SCRATCHPAD_BYTES as u32).contains(&phys) {
+            let off = (phys - SCRATCHPAD_BASE) as usize;
+            if let Some(end) = off.checked_add(len) {
+                if end <= SCRATCHPAD_BYTES {
+                    self.scratchpad[off..end].fill(val);
+                    return;
+                }
+            }
+        }
         for i in 0..len {
-            self.write8(addr.wrapping_add(i as u32), 0);
+            self.write8(addr.wrapping_add(i as u32), val);
+        }
+    }
+
+    /// Copies `len` bytes from guest `src` to guest `dst` (fast contiguous RAM/EDRAM paths with
+    /// overlap safety and full dirty-page / EDRAM write tracking).
+    pub fn copy_bytes(&mut self, dst: u32, src: u32, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let dst_ram = self.main_ram_offset(dst).and_then(|(off, first_page)| {
+            off.checked_add(len)
+                .filter(|&e| e <= self.main_ram.len())
+                .map(|end| (off, end, first_page))
+        });
+        let src_ram = self.main_ram_offset(src).and_then(|(off, _)| {
+            off.checked_add(len)
+                .filter(|&e| e <= self.main_ram.len())
+                .map(|end| (off, end))
+        });
+
+        let edram_range = |addr: u32| -> Option<(usize, usize)> {
+            let phys = addr & 0x1FFF_FFFF;
+            if (EDRAM_BASE..EDRAM_BASE + 0x0080_0000).contains(&phys) {
+                let off = (phys as usize) & (EDRAM_BYTES - 1);
+                off.checked_add(len)
+                    .filter(|&e| e <= EDRAM_BYTES)
+                    .map(|end| (off, end))
+            } else {
+                None
+            }
+        };
+        let dst_edram = edram_range(dst);
+        let src_edram = edram_range(src);
+
+        match (dst_ram, src_ram, dst_edram, src_edram) {
+            (Some((d_off, d_end, first_page)), Some((s_off, s_end)), _, _) => {
+                self.main_ram.copy_within(s_off..s_end, d_off);
+                let last_page = (d_end - 1) >> PAGE_SHIFT;
+                for p in first_page..=last_page {
+                    self.mark_main_ram_dirty(p);
+                }
+            }
+            (_, _, Some((d_off, _)), Some((s_off, s_end))) => {
+                self.edram.copy_within(s_off..s_end, d_off);
+                self.edram_cpu_written = true;
+            }
+            (Some((d_off, d_end, first_page)), _, _, Some((s_off, s_end))) => {
+                self.main_ram[d_off..d_end].copy_from_slice(&self.edram[s_off..s_end]);
+                let last_page = (d_end - 1) >> PAGE_SHIFT;
+                for p in first_page..=last_page {
+                    self.mark_main_ram_dirty(p);
+                }
+            }
+            (_, Some((s_off, s_end)), Some((d_off, d_end)), _) => {
+                self.edram[d_off..d_end].copy_from_slice(&self.main_ram[s_off..s_end]);
+                self.edram_cpu_written = true;
+            }
+            _ => {
+                // Safe general fallback handling scratchpad, mirrors, or cross-region copies.
+                let mut tmp = vec![0u8; len];
+                self.read_bytes(src, &mut tmp);
+                self.write_bytes(dst, &tmp);
+            }
         }
     }
 

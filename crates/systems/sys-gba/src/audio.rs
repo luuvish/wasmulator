@@ -17,6 +17,12 @@ use crate::profile::GBA_AUDIO_CYCLES_PER_SAMPLE;
 /// CPU cycles per 512 Hz DMG frame sequencer tick (`16_777_216 / 512 = 32_768`).
 const FRAME_SEQ_CYCLES: u32 = 32_768;
 
+/// Stereo 1-pole high-pass DC-blocker pole coefficient at `32,768 Hz` (`fc ≈ 20.9 Hz`),
+/// modeling the GBA's output AC-coupling capacitor to remove Direct Sound mixing DC bias.
+const DC_BLOCK_R: f32 = 0.996;
+/// Subnormal flush threshold ensuring bit-identical zero decay across x86, ARM, and WASM.
+const DC_FLUSH_EPS: f32 = 1.0e-15;
+
 /// Standard DMG 8-step pulse duty waveforms (`12.5%`, `25%`, `50%`, `75%`).
 const DUTY_TABLE: [[u8; 8]; 4] = [
     [0, 0, 0, 0, 0, 0, 0, 1],
@@ -454,7 +460,7 @@ impl NoiseChannel {
 }
 
 /// Complete GBA Audio Engine (4 PSG channels + Direct Sound FIFO A/B + `SOUNDCNT_*`/`SOUNDBIAS`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GbaAudio {
     pub ch1: PulseChannel,
     pub ch2: PulseChannel,
@@ -469,6 +475,10 @@ pub struct GbaAudio {
     pub frame_seq_accum: u32,
     pub frame_seq_step: u8,
     pub sample_accum: u32,
+    /// Stereo 1-pole HPF DC-blocker previous raw input `[L, R]` (serialized for SaveState/Rewind).
+    pub prev_in: [f32; 2],
+    /// Stereo 1-pole HPF DC-blocker previous filtered output `[L, R]` (serialized for SaveState/Rewind).
+    pub prev_out: [f32; 2],
 }
 
 impl Default for GbaAudio {
@@ -494,6 +504,8 @@ impl GbaAudio {
             frame_seq_accum: 0,
             frame_seq_step: 0,
             sample_accum: 0,
+            prev_in: [0.0; 2],
+            prev_out: [0.0; 2],
         }
     }
 
@@ -557,10 +569,30 @@ impl GbaAudio {
         self.sample_accum += cycles;
         while self.sample_accum >= GBA_AUDIO_CYCLES_PER_SAMPLE {
             self.sample_accum -= GBA_AUDIO_CYCLES_PER_SAMPLE;
-            let (l, r) = self.mix_stereo_sample();
+            let (raw_l, raw_r) = self.mix_stereo_sample();
+            let (l, r) = self.apply_dc_block(raw_l, raw_r);
             out_samples.push(l);
             out_samples.push(r);
         }
+    }
+
+    /// Applies deterministic stereo 1-pole HPF DC blocker (`y[n] = x[n] - x[n-1] + R * y[n-1]`)
+    /// modeling the GBA's output AC-coupling capacitor.
+    #[inline]
+    fn apply_dc_block(&mut self, raw_l: f32, raw_r: f32) -> (f32, f32) {
+        let mut out_l = raw_l - self.prev_in[0] + DC_BLOCK_R * self.prev_out[0];
+        let mut out_r = raw_r - self.prev_in[1] + DC_BLOCK_R * self.prev_out[1];
+        if out_l.abs() < DC_FLUSH_EPS {
+            out_l = 0.0;
+        }
+        if out_r.abs() < DC_FLUSH_EPS {
+            out_r = 0.0;
+        }
+        self.prev_in[0] = raw_l;
+        self.prev_in[1] = raw_r;
+        self.prev_out[0] = out_l;
+        self.prev_out[1] = out_r;
+        (out_l.clamp(-1.0, 1.0), out_r.clamp(-1.0, 1.0))
     }
 
     fn tick_frame_sequencer(&mut self) {
@@ -936,5 +968,79 @@ mod tests {
         assert!(samples
             .iter()
             .all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)));
+    }
+
+    #[test]
+    fn dc_blocker_decays_steady_dc_and_passes_ac_cleanly() {
+        // 1. Steady stereo DC bias (+0.5 on L via FIFO_A, -0.25 on R via FIFO_B) decays smoothly to 0.
+        let mut audio = GbaAudio::new();
+        audio.write_io8(0x84, 0x80); // Master enable
+                                     // FIFO_A 100% Left-only (`1<<2 | 1<<9 = 0x0204`), FIFO_B 100% Right-only (`1<<3 | 1<<12 = 0x1008`)
+        audio.write_io16(0x82, 0x120C);
+        audio.fifo_a.latched_sample = 64; // raw L = +0.5
+        audio.fifo_b.latched_sample = -32; // raw R = -0.25
+
+        let mut dc_samples = Vec::new();
+        audio.step(GBA_AUDIO_CYCLES_PER_SAMPLE * 2048, &mut dc_samples);
+        assert_eq!(dc_samples.len(), 2048 * 2);
+
+        // Initial edge step passes through at full amplitude with opposite stereo polarities.
+        assert!(
+            (dc_samples[0] - 0.5).abs() < 1e-4,
+            "initial L={}",
+            dc_samples[0]
+        );
+        assert!(
+            (dc_samples[1] - (-0.25)).abs() < 1e-4,
+            "initial R={}",
+            dc_samples[1]
+        );
+        // Magnitude decays monotonically sample-by-sample on steady DC.
+        for i in 1..2048 {
+            assert!(dc_samples[i * 2].abs() <= dc_samples[(i - 1) * 2].abs() + 1e-7);
+            assert!(dc_samples[i * 2 + 1].abs() <= dc_samples[(i - 1) * 2 + 1].abs() + 1e-7);
+        }
+        // Tail approaches 0.0 cleanly (0.5 * 0.996^2047 ≈ 1.38e-4).
+        let tail_l = dc_samples[(2048 - 1) * 2];
+        let tail_r = dc_samples[(2048 - 1) * 2 + 1];
+        assert!(
+            tail_l.abs() < 1e-3,
+            "expected L DC decay near 0, got {tail_l}"
+        );
+        assert!(
+            tail_r.abs() < 1e-3,
+            "expected R DC decay near 0, got {tail_r}"
+        );
+
+        // 2. AC signal (512 Hz square wave, ±0.5) riding on a -0.125 DC bias:
+        //    DC bias is removed while AC amplitude passes cleanly!
+        audio.reset();
+        audio.write_io8(0x84, 0x80);
+        audio.write_io16(0x82, 0x0304); // FIFO_A 100% L+R
+        let mut ac_samples = Vec::new();
+        for half_cycle in 0..100 {
+            // Alternating +48 (+0.375) and -80 (-0.625) every 32 samples -> 512 Hz AC ±0.5 + DC -0.125
+            audio.fifo_a.latched_sample = if half_cycle % 2 == 0 { 48 } else { -80 };
+            audio.step(GBA_AUDIO_CYCLES_PER_SAMPLE * 32, &mut ac_samples);
+        }
+        // Inspect the settled second half (exact integer number of cycles: 25 full periods = 1600 frames).
+        let settled = &ac_samples[1600 * 2..];
+        let mut sum_l = 0.0f64;
+        let mut peak_l = 0.0f32;
+        for pair in settled.chunks_exact(2) {
+            assert!(pair[0].is_finite() && (-1.0..=1.0).contains(&pair[0]));
+            assert_eq!(pair[0].to_bits(), pair[1].to_bits());
+            sum_l += f64::from(pair[0]);
+            peak_l = peak_l.max(pair[0].abs());
+        }
+        let mean_l = sum_l / (settled.len() / 2) as f64;
+        assert!(
+            mean_l.abs() < 0.005,
+            "expected AC-coupled DC offset near 0, got {mean_l}"
+        );
+        assert!(
+            peak_l > 0.45,
+            "expected 512 Hz AC signal to pass cleanly, got peak={peak_l}"
+        );
     }
 }

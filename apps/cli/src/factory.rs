@@ -24,6 +24,8 @@ use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
 use wasmulator_nds::{crc16_nds, NdsConfig, NdsMachine, NDS_HEADER_BYTES};
 #[cfg(feature = "sys-nes")]
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
+#[cfg(feature = "sys-psp")]
+use wasmulator_psp::{PspConfig, PspMachine};
 use wasmulator_runtime_common::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
 #[cfg(feature = "sys-snes")]
 use wasmulator_snes::{
@@ -73,6 +75,17 @@ pub(crate) mod nds_firmware_ids {
 }
 
 #[allow(dead_code)]
+pub(crate) mod psp_media_slots {
+    pub const UMD_DISC: u8 = 0;
+    pub const MEMORY_STICK: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod psp_firmware_ids {
+    pub const FONT: &str = "psp-font";
+}
+
+#[allow(dead_code)]
 pub(crate) mod gba_media_slots {
     pub const CARTRIDGE: u8 = 0;
     pub const SAVE: u8 = 1;
@@ -98,6 +111,7 @@ pub(crate) mod gb_firmware_ids {
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
+    feature = "sys-psp",
     feature = "sys-gba",
     feature = "sys-gb"
 ))]
@@ -153,6 +167,14 @@ const _: () = {
     assert!(const_str_eq(nds_firmware_ids::FIRMWARE, fw::FIRMWARE));
 };
 
+#[cfg(feature = "sys-psp")]
+const _: () = {
+    use wasmulator_psp::profile::{firmware_ids as fw, media_slots as slots};
+    assert!(psp_media_slots::UMD_DISC == slots::UMD_DISC);
+    assert!(psp_media_slots::MEMORY_STICK == slots::MEMORY_STICK);
+    assert!(const_str_eq(psp_firmware_ids::FONT, fw::FONT));
+};
+
 #[cfg(feature = "sys-gba")]
 const _: () = {
     use wasmulator_gba::profile::{firmware_ids as fw, media_slots as slots};
@@ -175,6 +197,7 @@ const _: () = {
     feature = "sys-msx",
     feature = "sys-snes",
     feature = "sys-nds",
+    feature = "sys-psp",
     feature = "sys-gba",
     feature = "sys-gb"
 )))]
@@ -598,6 +621,7 @@ pub fn open_growable_save_storage(
 /// - On MSX: `.dsk` -> Floppy A (slot 2), `.cas` -> Cassette (slot 4), else Cartridge A (slot 0).
 /// - On SNES: `.srm`/`.sav` -> Battery SRAM (slot 1), else Cartridge (slot 0).
 /// - On NDS: `.sav`/`.dsv` -> Save Backup (slot 1), else Game Card (slot 0).
+/// - On PSP: `.sav`/`.img`/`.ms0` -> Memory Stick `ms0:/` (slot 1), else UMD/Executable (slot 0).
 pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         match system {
@@ -616,6 +640,13 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
             }
             SystemId::Nds if ext.eq_ignore_ascii_case("sav") || ext.eq_ignore_ascii_case("dsv") => {
                 return nds_media_slots::SAVE_BACKUP;
+            }
+            SystemId::Psp
+                if ext.eq_ignore_ascii_case("sav")
+                    || ext.eq_ignore_ascii_case("img")
+                    || ext.eq_ignore_ascii_case("ms0") =>
+            {
+                return psp_media_slots::MEMORY_STICK;
             }
             SystemId::Gba
                 if ext.eq_ignore_ascii_case("sav")
@@ -717,6 +748,13 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Psp => match lowered.as_str() {
+            "psp-font" | "psp_font" | "font" | "pgf" => String::from(psp_firmware_ids::FONT),
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(psp_firmware_ids::FONT)
+            }
+            _ => lowered,
+        },
         SystemId::Gba => match lowered.as_str() {
             "gba-bios" | "gba_bios" | "gbabios" | "gba" | "bios" => {
                 String::from(gba_firmware_ids::BIOS)
@@ -784,6 +822,12 @@ pub struct MachineLaunchConfig {
     pub nds_3d_scale: Option<u8>,
     /// Enable NDS LCD color/gamma correction LUT (NDS only).
     pub nds_lcd_correction: bool,
+    /// PSP internal hardware GU 3D resolution scale factor (`1..=4`, default `1`).
+    pub psp_3d_scale: Option<u8>,
+    /// Enable Stage 2 `WasmJitBackend` on PSP (`false` = Stage 1 IR+SIMD).
+    pub psp_wasm_jit: bool,
+    /// Enable PSP LCD color/gamma correction LUT (PSP only).
+    pub psp_lcd_correction: bool,
     /// Enable GBA reflective LCD color/gamma correction LUT (GBA only).
     pub gba_lcd_color_correction: bool,
     /// Optional GB DMG 4-shade palette preset (`classic-olive`, `pocket-gray`, `grayscale`, or 4 `#RRGGBB` triples).
@@ -791,8 +835,9 @@ pub struct MachineLaunchConfig {
     /// Optional CGB reflective TFT LCD color-correction override (`None` defaults to `true`).
     pub gb_color_correction: Option<bool>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
-    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, GBA `.sav`, and GB/GBC `.sav`/`.rtc` flush back to disk. Set to `false` in `test-suite`
-    /// runs so shared test fixtures are never mutated on disk.
+    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, and GB/GBC `.sav`/`.rtc`
+    /// flush back to disk. Set to `false` in `test-suite` runs so shared test fixtures are never
+    /// mutated on disk.
     pub writable_file_backing: bool,
 }
 
@@ -814,6 +859,9 @@ impl MachineLaunchConfig {
             snes_mouse_port: None,
             nds_3d_scale: None,
             nds_lcd_correction: false,
+            psp_3d_scale: None,
+            psp_wasm_jit: false,
+            psp_lcd_correction: false,
             gba_lcd_color_correction: false,
             gb_palette: None,
             gb_color_correction: None,
@@ -973,6 +1021,36 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Nds, "sys-nds"))
                 }
             }
+            SystemId::Psp => {
+                #[cfg(feature = "sys-psp")]
+                {
+                    let scale = match config.psp_3d_scale {
+                        None => 1,
+                        Some(s @ 1..=4) => s,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid PSP 3D scale '{other}' (expected 1..=4)"
+                            )));
+                        }
+                    };
+                    let psp_cfg = PspConfig::default()
+                        .with_internal_3d_scale(scale)
+                        .with_software_3d_enabled(true)
+                        .with_use_wasm_jit(config.psp_wasm_jit)
+                        .with_headless_utility_auto_confirm(true);
+                    let mut machine = PspMachine::with_config(psp_cfg);
+                    machine.set_psp_3d_scale(scale);
+                    machine.set_software_3d_enabled(true);
+                    machine.set_use_wasm_jit(config.psp_wasm_jit);
+                    machine.set_headless_utility_auto_confirm(true);
+                    machine.set_lcd_color_correction(config.psp_lcd_correction);
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-psp"))]
+                {
+                    Err(disabled_system_error(SystemId::Psp, "sys-psp"))
+                }
+            }
             SystemId::Gba => {
                 #[cfg(feature = "sys-gba")]
                 {
@@ -1012,9 +1090,6 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Gb, "sys-gb"))
                 }
             }
-            other => Err(CliError::UnsupportedSystem(format!(
-                "system '{other}' is scheduled for a future phase"
-            ))),
         }
     }
 }
@@ -1104,6 +1179,19 @@ pub fn mount_launch_assets(
             continue;
         }
         if config.system == SystemId::Nds && slot_id == nds_media_slots::SAVE_BACKUP {
+            let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
+        if config.system == SystemId::Psp && slot_id == psp_media_slots::UMD_DISC {
+            // Stream UMD ISO/CSO & executable media synchronously via `FileBlockStorage`
+            // directly into `sys-psp`'s built-in 64 KiB `LruBlockCache` + `CsoBlockStorage`
+            // so 1.5+ GiB discs boot instantaneously with zero full-file RAM read!
+            let storage = FileBlockStorage::open_read_only(path)?;
+            machine.mount_media(slot_id, Box::new(storage))?;
+            continue;
+        }
+        if config.system == SystemId::Psp && slot_id == psp_media_slots::MEMORY_STICK {
             let storage = open_growable_save_storage(path, config.writable_file_backing)?;
             machine.mount_media(slot_id, storage)?;
             continue;
@@ -1218,6 +1306,58 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
                 if !ards_block.is_empty() {
                     raw_entries.push(ards_block.join("\n"));
                 }
+            } else if system == SystemId::Psp {
+                // Keep contiguous multi-line CWCheat blocks intact so pointer/multi-write/
+                // conditional opcodes (`0x4`/`0x6`/`0x8`/`0xD`/`0xE`) decode together; flush on
+                // blank lines, `_C0`/`_C1` cheat boundaries, or Raw `:` entries.
+                let mut cw_block: Vec<String> = Vec::new();
+                let flush_cw = |block: &mut Vec<String>, out: &mut Vec<String>| {
+                    let has_code_line = block.iter().any(|l| {
+                        let b = l.as_bytes();
+                        !(b.len() >= 2
+                            && b[0] == b'_'
+                            && matches!(
+                                b[1],
+                                b'S' | b's' | b'G' | b'g' | b'C' | b'c' | b'N' | b'n'
+                            ))
+                    });
+                    if has_code_line {
+                        out.push(block.join("\n"));
+                    }
+                    block.clear();
+                };
+                for line in content.lines() {
+                    let line = line
+                        .split("//")
+                        .next()
+                        .unwrap_or("")
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if line.is_empty() {
+                        flush_cw(&mut cw_block, &mut raw_entries);
+                        continue;
+                    }
+                    let b = line.as_bytes();
+                    if b.len() >= 2 && b[0] == b'_' && matches!(b[1], b'C' | b'c') {
+                        flush_cw(&mut cw_block, &mut raw_entries);
+                        continue;
+                    }
+                    if b.len() >= 2
+                        && b[0] == b'_'
+                        && matches!(b[1], b'S' | b's' | b'G' | b'g' | b'N' | b'n')
+                    {
+                        continue;
+                    }
+                    if line.contains(':') {
+                        flush_cw(&mut cw_block, &mut raw_entries);
+                        raw_entries.push(line.to_string());
+                    } else {
+                        cw_block.push(line.to_string());
+                    }
+                }
+                flush_cw(&mut cw_block, &mut raw_entries);
             } else {
                 for line in content.lines() {
                     let line = line.split('#').next().unwrap_or("").trim();
@@ -1226,35 +1366,35 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
                     }
                 }
             }
-        } else if matches!(system, SystemId::Nds | SystemId::Gba) {
+        } else if matches!(system, SystemId::Nds | SystemId::Psp | SystemId::Gba) {
             for comma_part in trimmed.split(',') {
                 let comma_part = comma_part.trim();
                 if comma_part.is_empty() {
                     continue;
                 }
                 if !comma_part.contains(':') {
-                    // Preserve `;` and newlines inside Action Replay DS scripts.
+                    // Preserve `;` and newlines inside multi-line ARDS / CWCheat scripts.
                     raw_entries.push(comma_part.to_string());
                 } else {
-                    // Mixed or Raw `;`-separated entries: group consecutive non-Raw ARDS lines.
-                    let mut ards_group = Vec::new();
+                    // Mixed or Raw `;`-separated entries: group consecutive non-Raw lines.
+                    let mut script_group = Vec::new();
                     for semi_part in comma_part.split(';') {
                         let semi_part = semi_part.trim();
                         if semi_part.is_empty() {
                             continue;
                         }
                         if semi_part.contains(':') {
-                            if !ards_group.is_empty() {
-                                raw_entries.push(ards_group.join("; "));
-                                ards_group.clear();
+                            if !script_group.is_empty() {
+                                raw_entries.push(script_group.join("; "));
+                                script_group.clear();
                             }
                             raw_entries.push(semi_part.to_string());
                         } else {
-                            ards_group.push(semi_part.to_string());
+                            script_group.push(semi_part.to_string());
                         }
                     }
-                    if !ards_group.is_empty() {
-                        raw_entries.push(ards_group.join("; "));
+                    if !script_group.is_empty() {
+                        raw_entries.push(script_group.join("; "));
                     }
                 }
             }
@@ -2323,6 +2463,86 @@ mod tests {
         smoke.load_rom_bytes(build_nds_bench_smoke_rom()).unwrap();
     }
 
+    #[cfg(feature = "sys-psp")]
+    #[test]
+    fn psp_factory_options_cheats_firmware_and_routing() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Psp, None);
+        cfg.psp_3d_scale = Some(3);
+        cfg.psp_wasm_jit = true;
+        cfg.psp_lcd_correction = true;
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Psp);
+        let psp = machine.as_any().downcast_ref::<PspMachine>().unwrap();
+        assert_eq!(psp.config().clamped_3d_scale(), 3);
+        assert!(psp.config().software_3d_enabled);
+        assert!(psp.config().use_wasm_jit);
+        assert!(psp.config().headless_utility_auto_confirm);
+        assert!(psp.config().lcd_color_correction);
+
+        // Invalid 3D scale rejected cleanly
+        let mut bad = MachineLaunchConfig::new(SystemId::Psp, None);
+        bad.psp_3d_scale = Some(5);
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // Firmware slot normalization
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Psp, "psp-font", Path::new("open.pgf")),
+            psp_firmware_ids::FONT
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Psp, "font", Path::new("open.pgf")),
+            psp_firmware_ids::FONT
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Psp, "bios", Path::new("open.pgf")),
+            psp_firmware_ids::FONT
+        );
+
+        // Media slot routing
+        for sample in ["game.iso", "game.cso", "EBOOT.PBP", "smoke.elf", "mod.prx"] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::Psp, Path::new(sample)),
+                psp_media_slots::UMD_DISC
+            );
+        }
+        for save in ["stick.sav", "stick.img", "stick.ms0"] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::Psp, Path::new(save)),
+                psp_media_slots::MEMORY_STICK
+            );
+        }
+
+        // CWCheat (static + multi-line pointer) + Raw cheats
+        let engine = parse_cheat_specs(
+            SystemId::Psp,
+            &[String::from(
+                "_L 0x20150000 0x0000270F, _L 0x60150010 0x0000BEEF; _L 0x00010001 0x00000010, 08950020:16:CAFE",
+            )],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 3);
+        assert!(matches!(
+            engine.table().entries()[0].kind,
+            CheatKind::RamWrite {
+                addr: 0x0895_0000,
+                value: 0x0000_270F,
+                ..
+            }
+        ));
+        assert!(matches!(
+            engine.table().entries()[2].kind,
+            CheatKind::RamWrite {
+                addr: 0x0895_0020,
+                value: 0xCAFE,
+                ..
+            }
+        ));
+    }
+
     #[cfg(feature = "sys-gba")]
     #[test]
     fn gba_factory_options_cheats_firmware_and_smoke_rom() {
@@ -2455,6 +2675,7 @@ mod tests {
             (SystemId::Msx, cfg!(feature = "sys-msx"), "sys-msx"),
             (SystemId::Snes, cfg!(feature = "sys-snes"), "sys-snes"),
             (SystemId::Nds, cfg!(feature = "sys-nds"), "sys-nds"),
+            (SystemId::Psp, cfg!(feature = "sys-psp"), "sys-psp"),
             (SystemId::Gba, cfg!(feature = "sys-gba"), "sys-gba"),
             (SystemId::Gb, cfg!(feature = "sys-gb"), "sys-gb"),
         ];

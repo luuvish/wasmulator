@@ -651,13 +651,53 @@ impl PspHleKernel {
             KernelDcacheWritebackAll
             | KernelDcacheWritebackInvalidateAll
             | KernelDcacheWritebackRange
-            | KernelDcacheWritebackInvalidateRange => {
+            | KernelDcacheWritebackInvalidateRange
+            | KernelDcacheInvalidateRange => {
                 cpu.write_gpr(reg::V0 as u8, 0);
             }
             KernelIcacheInvalidateAll | KernelIcacheInvalidateRange => {
                 mem.full_icache_dirty = true;
                 cpu.icache_epoch = cpu.icache_epoch.wrapping_add(1);
                 cpu.write_gpr(reg::V0 as u8, 0);
+            }
+            KernelCpuSuspendIntr => {
+                let prev = u32::from(self.threads.cpu_intr_enabled);
+                self.threads.cpu_intr_enabled = false;
+                cpu.write_gpr(reg::V0 as u8, prev);
+            }
+            KernelCpuResumeIntr => {
+                self.threads.cpu_intr_enabled = a0 != 0;
+                cpu.write_gpr(reg::V0 as u8, 0);
+            }
+            KernelMemcpy => {
+                let len = (a2 as usize).min(64 * 1024 * 1024);
+                mem.copy_bytes(a0, a1, len);
+                cpu.write_gpr(reg::V0 as u8, a0);
+            }
+            KernelMemset => {
+                let len = (a2 as usize).min(64 * 1024 * 1024);
+                mem.fill_bytes(a0, (a1 & 0xFF) as u8, len);
+                cpu.write_gpr(reg::V0 as u8, a0);
+            }
+            DmacMemcpy => {
+                let len = (a2 as usize).min(64 * 1024 * 1024);
+                mem.copy_bytes(a0, a1, len);
+                cpu.write_gpr(reg::V0 as u8, 0);
+            }
+            KernelStdin => {
+                cpu.write_gpr(reg::V0 as u8, 0);
+            }
+            KernelStdout => {
+                cpu.write_gpr(reg::V0 as u8, 1);
+            }
+            KernelStderr => {
+                cpu.write_gpr(reg::V0 as u8, 2);
+            }
+            KernelSelfStopUnloadModule => {
+                self.sysmem.exit_requested = true;
+                cpu.halted = true;
+                cpu.write_gpr(reg::V0 as u8, 0);
+                yield_now = true;
             }
 
             // ================= IoFileMgrForUser & sceUmdUser =================
@@ -882,6 +922,15 @@ impl PspHleKernel {
             GeRestoreContext => {
                 let ret = self.display.ge_restore_context(a0, mem, ge);
                 cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            GeGetCmd => {
+                let val = if a0 < 256 {
+                    let op = a0 as u8;
+                    (u32::from(op) << 24) | (ge.state.cmd_reg(op) & 0x00FF_FFFF)
+                } else {
+                    0x8000_0107 // SCE_KERNEL_ERROR_INVALID_INDEX
+                };
+                cpu.write_gpr(reg::V0 as u8, val);
             }
 
             // ================= sceCtrl =================
@@ -1566,10 +1615,10 @@ impl PspHleKernel {
             PowerGetBatteryLifePercent => {
                 cpu.write_gpr(reg::V0 as u8, self.sys_net.battery_percent as u32);
             }
-            PowerGetCpuClockFrequency => {
+            PowerGetCpuClockFrequency | PowerGetCpuClockFrequencyInt => {
                 cpu.write_gpr(reg::V0 as u8, self.sys_net.cpu_freq_mhz);
             }
-            PowerGetBusClockFrequency => {
+            PowerGetBusClockFrequency | PowerGetBusClockFrequencyInt => {
                 cpu.write_gpr(reg::V0 as u8, self.sys_net.bus_freq_mhz);
             }
             PowerGetPllClockFrequency => {

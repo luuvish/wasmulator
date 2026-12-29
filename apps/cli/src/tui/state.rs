@@ -23,6 +23,8 @@ use wasmulator_msx::ppi::MsxKey;
 use wasmulator_msx::MsxMachine;
 #[cfg(feature = "sys-nds")]
 use wasmulator_nds::NdsMachine;
+#[cfg(feature = "sys-psp")]
+use wasmulator_psp::PspMachine;
 use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
@@ -135,6 +137,8 @@ pub struct InspectorCache {
     pub regions: Vec<MemoryRegionDesc>,
     pub memory_slice: Vec<u8>,
     pub video: VideoDebugSnapshot,
+    pub psp_module_summary: Option<String>,
+    pub psp_ram_blocks: Vec<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -225,6 +229,18 @@ pub struct TuiApp {
     /// NDS synthetic Mic Blow pulse counter (`k`/`F12` pulses; `K` latches).
     pub nds_mic_blow_latched: bool,
     nds_mic_blow_frames: u8,
+
+    /// PSP Hold switch latch (`H` toggles; sets `button_bits::HOLD`).
+    pub psp_hold_switch: bool,
+    /// PSP 2-axis analog stick persistent deflection (`Shift+Arrows` nudges, `o` centers).
+    pub psp_analog_x: i16,
+    pub psp_analog_y: i16,
+    /// Transient directional analog pulse (`i`/`j`/`k`/`l` deflects for 6 frames).
+    psp_analog_pulse_x: i16,
+    psp_analog_pulse_y: i16,
+    psp_analog_pulse_frames: u8,
+    /// PSP Panel 2 register bank view (`0`=MIPS32 GPR/CP0, `1`=COP1 FPU, `2`=COP2 VFPU).
+    pub psp_reg_bank: u8,
 
     /// GBA debug PPU BG0..BG3/OBJ layer visibility mask (`5..9` toggles).
     pub gba_layer_mask: u8,
@@ -400,6 +416,13 @@ impl TuiApp {
             nds_touch_y: 96,
             nds_mic_blow_latched: false,
             nds_mic_blow_frames: 0,
+            psp_hold_switch: false,
+            psp_analog_x: 0,
+            psp_analog_y: 0,
+            psp_analog_pulse_x: 0,
+            psp_analog_pulse_y: 0,
+            psp_analog_pulse_frames: 0,
+            psp_reg_bank: 0,
             gba_layer_mask,
             gba_lcd_color_correction,
             gb_color_correction,
@@ -425,6 +448,96 @@ impl TuiApp {
     #[inline]
     pub const fn nds_mic_active(&self) -> bool {
         self.nds_mic_blow_latched || self.nds_mic_blow_frames > 0
+    }
+
+    /// Returns the active PSP 2-axis analog stick `(lx, ly)` deflection in `[-32767..=32767]`.
+    #[inline]
+    pub const fn psp_analog_xy(&self) -> (i16, i16) {
+        if self.psp_analog_pulse_frames > 0 {
+            let x = if self.psp_analog_pulse_x != 0 {
+                self.psp_analog_pulse_x
+            } else {
+                self.psp_analog_x
+            };
+            let y = if self.psp_analog_pulse_y != 0 {
+                self.psp_analog_pulse_y
+            } else {
+                self.psp_analog_y
+            };
+            (x, y)
+        } else {
+            (self.psp_analog_x, self.psp_analog_y)
+        }
+    }
+
+    /// Returns the short label for the active PSP register bank in Panel 2 (`GPR`/`FPU`/`VFPU`).
+    #[inline]
+    pub const fn psp_reg_bank_label(&self) -> &'static str {
+        match self.psp_reg_bank % 3 {
+            0 => "GPR",
+            1 => "FPU",
+            _ => "VFPU",
+        }
+    }
+
+    /// Cycles the PSP Panel 2 register bank between MIPS32 GPR/CP0, COP1 FPU, and COP2 VFPU.
+    pub fn cycle_psp_reg_bank(&mut self) {
+        if self.machine.descriptor().id != SystemId::Psp {
+            return;
+        }
+        self.psp_reg_bank = (self.psp_reg_bank + 1) % 3;
+        self.status_message = format!("PSP Register Bank: {}", self.psp_reg_bank_label());
+    }
+
+    /// Toggles the PSP Hold switch latch (`button_bits::HOLD`).
+    pub fn toggle_psp_hold(&mut self) {
+        if self.machine.descriptor().id != SystemId::Psp {
+            return;
+        }
+        self.psp_hold_switch = !self.psp_hold_switch;
+        self.status_message = if self.psp_hold_switch {
+            String::from("PSP Hold ON (press 'H' again to release)")
+        } else {
+            String::from("PSP Hold OFF")
+        };
+    }
+
+    /// Adjusts persistent PSP analog stick deflection (clamped to `[-32767..=32767]`).
+    pub fn nudge_psp_analog(&mut self, dx: i16, dy: i16) {
+        if self.machine.descriptor().id != SystemId::Psp {
+            return;
+        }
+        self.psp_analog_x =
+            (i32::from(self.psp_analog_x) + i32::from(dx)).clamp(-32_767, 32_767) as i16;
+        self.psp_analog_y =
+            (i32::from(self.psp_analog_y) + i32::from(dy)).clamp(-32_767, 32_767) as i16;
+        self.status_message = format!(
+            "PSP Analog: ({}, {}) [o=Center]",
+            self.psp_analog_x, self.psp_analog_y
+        );
+    }
+
+    /// Pulses transient PSP analog stick deflection for 6 frames (`i`/`j`/`k`/`l`).
+    pub fn pulse_psp_analog(&mut self, x: i16, y: i16) {
+        if self.machine.descriptor().id != SystemId::Psp {
+            return;
+        }
+        self.psp_analog_pulse_x = x;
+        self.psp_analog_pulse_y = y;
+        self.psp_analog_pulse_frames = 6;
+    }
+
+    /// Recenters the PSP 2-axis analog stick to `(0, 0)`.
+    pub fn center_psp_analog(&mut self) {
+        if self.machine.descriptor().id != SystemId::Psp {
+            return;
+        }
+        self.psp_analog_x = 0;
+        self.psp_analog_y = 0;
+        self.psp_analog_pulse_x = 0;
+        self.psp_analog_pulse_y = 0;
+        self.psp_analog_pulse_frames = 0;
+        self.status_message = String::from("PSP Analog centered (0, 0)");
     }
 
     /// Computes rolling average frame execution time in milliseconds.
@@ -465,6 +578,41 @@ impl TuiApp {
             self.nds_layer_mask_a = nds.ppu_layer_mask(false);
             self.nds_layer_mask_b = nds.ppu_layer_mask(true);
         }
+
+        #[cfg(feature = "sys-psp")]
+        let (psp_module_summary, psp_ram_blocks) = self
+            .machine
+            .as_any()
+            .downcast_ref::<PspMachine>()
+            .map(|psp| {
+                let title = psp
+                    .title_sfo()
+                    .map(|s| format!("{} [{}]", s.title, s.disc_id))
+                    .unwrap_or_else(|| String::from("PSP Executable"));
+                let mhz = psp.bus().hle.sys_net.cpu_freq_mhz;
+                let ram_mb = psp.config().ram_size_mb;
+                let nblocks = psp.bus().hle.sysmem.blocks.len();
+                let summary = format!("{title} | {mhz} MHz | {ram_mb} MiB | {nblocks} memblk");
+                let blocks: Vec<String> = psp
+                    .bus()
+                    .hle
+                    .sysmem
+                    .blocks
+                    .iter()
+                    .take(4)
+                    .map(|b| {
+                        format!(
+                            "P{} '{}' ${:08X} ({}B)",
+                            b.partition_id, b.name, b.addr, b.size
+                        )
+                    })
+                    .collect();
+                (Some(summary), blocks)
+            })
+            .unwrap_or((None, Vec::new()));
+        #[cfg(not(feature = "sys-psp"))]
+        let (psp_module_summary, psp_ram_blocks): (Option<String>, Vec<String>) =
+            (None, Vec::new());
 
         #[cfg(feature = "sys-gba")]
         if let Some(gba) = self.machine.as_any().downcast_ref::<GbaMachine>() {
@@ -550,6 +698,7 @@ impl TuiApp {
         };
 
         let cpu_label = match (system, self.selected_cpu_id) {
+            (SystemId::Psp, _) => String::from("Allegrex MIPS32"),
             (SystemId::Nds, 0) => String::from("ARM946E-S"),
             (SystemId::Nds, 1) => String::from("ARM7TDMI"),
             (SystemId::Gba, _) => String::from("ARM7TDMI"),
@@ -596,6 +745,8 @@ impl TuiApp {
             regions,
             memory_slice,
             video,
+            psp_module_summary,
+            psp_ram_blocks,
         };
     }
 
@@ -608,6 +759,11 @@ impl TuiApp {
             let input = self.build_frame_input();
             if self.cheats.table().has_active_cheats() {
                 self.machine.sync_cheats(self.cheats.table());
+                if self.machine.descriptor().id == SystemId::Psp {
+                    if let Some(insp) = self.machine.inspector() {
+                        self.cheats.apply_frame_to_inspector(insp);
+                    }
+                }
             }
 
             let present = i + 1 == frames_to_run;
@@ -1387,7 +1543,16 @@ impl TuiApp {
         if self.machine.descriptor().id == SystemId::Nds && self.nds_lid_closed {
             mask |= button_bits::LID;
         }
+        if self.machine.descriptor().id == SystemId::Psp && self.psp_hold_switch {
+            mask |= button_bits::HOLD;
+        }
         self.current_input.pad_buttons[0] = mask;
+        if self.machine.descriptor().id == SystemId::Psp {
+            let (ax, ay) = self.psp_analog_xy();
+            self.current_input.pad_axes[0] = [ax, ay, 0, 0, 0, 0];
+        } else {
+            self.current_input.pad_axes[0] = [0; 6];
+        }
         self.current_input.keyboard_layout = self.keyboard_layout as u8;
         self.current_input.keyboard_matrix = [0u8; 16];
         for (row, cols) in self.key_hold_frames.iter().enumerate() {
@@ -1437,6 +1602,11 @@ impl TuiApp {
             *rem = rem.saturating_sub(1);
         }
         self.nds_mic_blow_frames = self.nds_mic_blow_frames.saturating_sub(1);
+        self.psp_analog_pulse_frames = self.psp_analog_pulse_frames.saturating_sub(1);
+        if self.psp_analog_pulse_frames == 0 {
+            self.psp_analog_pulse_x = 0;
+            self.psp_analog_pulse_y = 0;
+        }
         for cols in &mut self.key_hold_frames {
             for rem in cols.iter_mut() {
                 *rem = rem.saturating_sub(1);
@@ -1531,6 +1701,7 @@ impl TuiApp {
         let is_msx = self.machine.descriptor().id == SystemId::Msx;
         let is_snes = self.machine.descriptor().id == SystemId::Snes;
         let is_nds = self.machine.descriptor().id == SystemId::Nds;
+        let is_psp = self.machine.descriptor().id == SystemId::Psp;
         let is_gba = self.machine.descriptor().id == SystemId::Gba;
         let is_gb = self.machine.descriptor().id == SystemId::Gb;
 
@@ -1550,10 +1721,36 @@ impl TuiApp {
             }
         }
 
-        // Multi-CPU view toggle (`F3`/`C`) on SNES (65C816/SPC700/Coproc) and NDS (ARM9/ARM7).
+        // Multi-CPU view toggle (`F3`/`C`) on SNES (65C816/SPC700/Coproc) and NDS (ARM9/ARM7),
+        // or MIPS32/FPU/VFPU register bank cycle on PSP.
         if (is_snes || is_nds) && (key.code == KeyCode::F(3) || key.code == KeyCode::Char('C')) {
             self.cycle_cpu_view();
             return Ok(());
+        }
+        if is_psp && (key.code == KeyCode::F(3) || key.code == KeyCode::Char('C')) {
+            self.cycle_psp_reg_bank();
+            return Ok(());
+        }
+        if is_psp && key.modifiers.contains(KeyModifiers::SHIFT) {
+            match key.code {
+                KeyCode::Up => {
+                    self.nudge_psp_analog(0, -8_192);
+                    return Ok(());
+                }
+                KeyCode::Down => {
+                    self.nudge_psp_analog(0, 8_192);
+                    return Ok(());
+                }
+                KeyCode::Left => {
+                    self.nudge_psp_analog(-8_192, 0);
+                    return Ok(());
+                }
+                KeyCode::Right => {
+                    self.nudge_psp_analog(8_192, 0);
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
 
         // NDS-specific hotkeys: Dual-Screen Layout (`F6`/`L`), Layer engine target (`F11`),
@@ -1947,18 +2144,27 @@ impl TuiApp {
                     self.press_gamepad_bit(button_bits::B.trailing_zeros() as usize);
                 }
             }
-            KeyCode::Char('a') if is_snes || is_nds => {
+            KeyCode::Char('a') if is_snes || is_nds || is_psp => {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
-            KeyCode::Char('d') if is_snes || is_nds => {
+            KeyCode::Char('d') if is_snes || is_nds || is_psp => {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
-            KeyCode::Char('w') if is_snes || is_nds || is_gba => {
+            KeyCode::Char('w') if is_snes || is_nds || is_psp || is_gba => {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
-            KeyCode::Char('e') if is_snes || is_nds || is_gba => {
+            KeyCode::Char('e') if is_snes || is_nds || is_psp || is_gba => {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
+            KeyCode::Char('h') if is_psp => {
+                self.press_gamepad_bit(button_bits::HOME.trailing_zeros() as usize);
+            }
+            KeyCode::Char('H') if is_psp => self.toggle_psp_hold(),
+            KeyCode::Char('i') if is_psp => self.pulse_psp_analog(0, -28_000),
+            KeyCode::Char('k') if is_psp => self.pulse_psp_analog(0, 28_000),
+            KeyCode::Char('j') if is_psp => self.pulse_psp_analog(-28_000, 0),
+            KeyCode::Char('l') if is_psp => self.pulse_psp_analog(28_000, 0),
+            KeyCode::Char('o') if is_psp => self.center_psp_analog(),
             KeyCode::Char('l') if is_nds => self.toggle_nds_lid(),
             KeyCode::Char('t') if is_nds => self.toggle_nds_touch(),
             KeyCode::Char('k') if is_nds => self.pulse_nds_mic_blow(),

@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: MIT
+# Declarative open-source PSP verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/psp.toml [--filter <name>]
+#
+# All open-source PSP test assets are unencrypted PSPSDK EBOOT.PBP releases
+# procured on demand into git-ignored `local/test-suites/` via:
+#   python3 tools/test-fetch/fetch-suites.py --system psp
+# Zero ROMs, UMD disc images, proprietary firmware, PRX, fonts, or Kirk
+# AES/ECDSA decryption keys are committed to Git.
+#
+# Note: Tier 1 Allegrex MIPS32/FPU/VFPU IR + Stage 2 WASM-JIT, GE/GU 3D
+# (`SHADER_PSP_GU` + Virtual EDRAM RTT), audio (VAG/SasCore/sceAudio/MP3/
+# ATRAC3+), and clean-room HLE `sce*` kernel + loopback net stub suites run via:
+#   cargo test -p wasmulator-cpu-mips-allegrex --release
+#   cargo test -p wasmulator-sound-psp --release
+#   cargo test -p wasmulator-psp-ge --release
+#   cargo test -p wasmulator-psp --release
+
+schema_version = 1
+system = "psp"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated determinism invariants (docs/architecture/04-verification-and-oracle.md Section 5):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism: run(N), rewind(K), replay(K) == identical state/frame/gpu/audio
+# - Smoke movie exercises all 13 PSP neutral digital buttons (up/down/left/right/n/s/e/w/l/r/
+#   select/start/home) and 2-axis analog stick (`pad0_axes` LX/LY incl. deadzone & clamping).
+[determinism]
+smoke_rom = "psp/graphicsdemo/EBOOT.PBP"
+smoke_movie = "tests/movies/psp-smoke.wmov.jsonl"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. chriopter/pspdx-demo v0.1.2 (MIT) — Minimal Clean-Room HLE & Display Boot
+# =============================================================================
+
+[[cases]]
+name = "pspdx-demo-boot-120f"
+suite = "psp-pspdx-demo"
+category = "boot"
+rom = "psp/pspdx-demo/EBOOT.PBP"
+frames = 120
+required = true
+description = "chriopter/pspdx-demo v0.1.2 unencrypted PSPSDK EBOOT.PBP minimal HLE kernel & sceDisplay boot smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. chriopter/psp-graphicsdemo v0.1.4 (BSD-3-Clause) — GU 3D & Virtual RTT
+# =============================================================================
+
+[[cases]]
+name = "graphicsdemo-gu3d-180f"
+suite = "psp-graphicsdemo"
+category = "gu3d"
+rom = "psp/graphicsdemo/EBOOT.PBP"
+frames = 180
+required = true
+description = "chriopter/psp-graphicsdemo v0.1.4 clean-room HLE boot & 180-frame GU 3D / Virtual EDRAM RTT smoke render"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "graphicsdemo-gu3d-rtt-300f"
+suite = "psp-graphicsdemo"
+category = "gu3d"
+rom = "psp/graphicsdemo/EBOOT.PBP"
+frames = 300
+required = true
+description = "chriopter/psp-graphicsdemo v0.1.4 sustained 300-frame GU 3D + Virtual EDRAM RTT & WGP1 command buffer determinism check"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 3. SandstoneDev/PSPBench v1.5 (MIT) — User-Mode GE & Memory Benchmarks
+# =============================================================================
+
+[[cases]]
+name = "pspbench-gebench-180f"
+suite = "psp-pspbench"
+category = "bench"
+rom = "psp/pspbench/GEBENCH/EBOOT.PBP"
+frames = 180
+required = true
+description = "SandstoneDev/PSPBench v1.5 user-mode GEBENCH graphics engine benchmark EBOOT.PBP smoke run"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "pspbench-membench-180f"
+suite = "psp-pspbench"
+category = "bench"
+rom = "psp/pspbench/MEMBENCH/EBOOT.PBP"
+frames = 180
+required = true
+description = "SandstoneDev/PSPBench v1.5 user-mode MEMBENCH memory throughput & sceDmac benchmark EBOOT.PBP smoke run"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

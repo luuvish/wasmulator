@@ -147,6 +147,12 @@ fn write_cpu_memory_for_cpu(
     data: &[u8],
 ) -> usize {
     let regions = inspector.memory_regions();
+    if let Some(r) = regions
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case("psp_bus"))
+    {
+        return inspector.write_memory(r.id, addr, data);
+    }
     if cpu_id == 1 {
         if let Some(r) = regions.iter().find(|r| {
             r.name.eq_ignore_ascii_case("arm7_bus")
@@ -257,8 +263,90 @@ pub const SM83_GDB_REGS: &[(&str, u8)] = &[
     ("IF", 8),
 ];
 
-/// Resolves the ordered `(name, bits, value)` GDB RSP register list for `system`.
-fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String, u8, u32)> {
+/// Canonical GDB Remote Serial Protocol MIPS32 Allegrex little-endian register mapping (`SystemId::Psp`):
+/// 32 GPRs (`r0..r31`), `sr`, `lo`, `hi`, `bad`, `cause`, `pc`, 32 COP1 FPU regs (`f0..f31`),
+/// `fcsr`, `fir` = 72 × 32-bit = 288 bytes (576 hex chars).
+/// Tuple layout: `(gdb_name, inspector_name, bits)`.
+pub const MIPS32_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("r0", "$zero", 32),
+    ("r1", "$at", 32),
+    ("r2", "$v0", 32),
+    ("r3", "$v1", 32),
+    ("r4", "$a0", 32),
+    ("r5", "$a1", 32),
+    ("r6", "$a2", 32),
+    ("r7", "$a3", 32),
+    ("r8", "$t0", 32),
+    ("r9", "$t1", 32),
+    ("r10", "$t2", 32),
+    ("r11", "$t3", 32),
+    ("r12", "$t4", 32),
+    ("r13", "$t5", 32),
+    ("r14", "$t6", 32),
+    ("r15", "$t7", 32),
+    ("r16", "$s0", 32),
+    ("r17", "$s1", 32),
+    ("r18", "$s2", 32),
+    ("r19", "$s3", 32),
+    ("r20", "$s4", 32),
+    ("r21", "$s5", 32),
+    ("r22", "$s6", 32),
+    ("r23", "$s7", 32),
+    ("r24", "$t8", 32),
+    ("r25", "$t9", 32),
+    ("r26", "$k0", 32),
+    ("r27", "$k1", 32),
+    ("r28", "$gp", 32),
+    ("r29", "$sp", 32),
+    ("r30", "$fp", 32),
+    ("r31", "$ra", 32),
+    ("sr", "CP0_STATUS", 32),
+    ("lo", "LO", 32),
+    ("hi", "HI", 32),
+    ("bad", "CP0_BADVADDR", 32),
+    ("cause", "CP0_CAUSE", 32),
+    ("pc", "PC", 32),
+    ("f0", "$f0", 32),
+    ("f1", "$f1", 32),
+    ("f2", "$f2", 32),
+    ("f3", "$f3", 32),
+    ("f4", "$f4", 32),
+    ("f5", "$f5", 32),
+    ("f6", "$f6", 32),
+    ("f7", "$f7", 32),
+    ("f8", "$f8", 32),
+    ("f9", "$f9", 32),
+    ("f10", "$f10", 32),
+    ("f11", "$f11", 32),
+    ("f12", "$f12", 32),
+    ("f13", "$f13", 32),
+    ("f14", "$f14", 32),
+    ("f15", "$f15", 32),
+    ("f16", "$f16", 32),
+    ("f17", "$f17", 32),
+    ("f18", "$f18", 32),
+    ("f19", "$f19", 32),
+    ("f20", "$f20", 32),
+    ("f21", "$f21", 32),
+    ("f22", "$f22", 32),
+    ("f23", "$f23", 32),
+    ("f24", "$f24", 32),
+    ("f25", "$f25", 32),
+    ("f26", "$f26", 32),
+    ("f27", "$f27", 32),
+    ("f28", "$f28", 32),
+    ("f29", "$f29", 32),
+    ("f30", "$f30", 32),
+    ("f31", "$f31", 32),
+    ("fcsr", "FCR31", 32),
+    ("fir", "FCR0", 32),
+];
+
+/// Resolves the ordered `(gdb_name, inspector_name, bits, value)` GDB RSP register list for `system`.
+fn gdb_register_entries(
+    system: SystemId,
+    regs: &[RegisterEntry],
+) -> Vec<(String, String, u8, u32)> {
     match system {
         SystemId::Msx => Z80_GDB_REGS
             .iter()
@@ -268,7 +356,7 @@ fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String
                     .find(|r| r.name.eq_ignore_ascii_case(name))
                     .map(|r| r.value)
                     .unwrap_or(0);
-                (name.to_string(), bits, value)
+                (name.to_string(), name.to_string(), bits, value)
             })
             .collect(),
         SystemId::Snes => W65816_GDB_REGS
@@ -279,7 +367,7 @@ fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String
                     .find(|r| r.name.eq_ignore_ascii_case(name))
                     .map(|r| r.value)
                     .unwrap_or(0);
-                (name.to_string(), bits, value)
+                (name.to_string(), name.to_string(), bits, value)
             })
             .collect(),
         SystemId::Nds | SystemId::Gba => ARM32_GDB_REGS
@@ -290,7 +378,18 @@ fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String
                     .find(|r| r.name.eq_ignore_ascii_case(name))
                     .map(|r| r.value)
                     .unwrap_or(0);
-                (name.to_string(), bits, value)
+                (name.to_string(), name.to_string(), bits, value)
+            })
+            .collect(),
+        SystemId::Psp => MIPS32_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
             })
             .collect(),
         SystemId::Gb => SM83_GDB_REGS
@@ -301,21 +400,62 @@ fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String
                     .find(|r| r.name.eq_ignore_ascii_case(name))
                     .map(|r| r.value)
                     .unwrap_or(0);
-                (name.to_string(), bits, value)
+                (name.to_string(), name.to_string(), bits, value)
             })
             .collect(),
         _ => regs
             .iter()
-            .map(|r| (r.name.to_string(), r.bits, r.value))
+            .map(|r| (r.name.to_string(), r.name.to_string(), r.bits, r.value))
             .collect(),
     }
 }
 
 /// Generates a clean-room GDB `target.xml` register description matching `gdb_register_entries`.
-fn build_target_xml(system: SystemId, entries: &[(String, u8, u32)]) -> String {
+fn build_target_xml(system: SystemId, entries: &[(String, String, u8, u32)]) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target version=\"1.0\">",
     );
+    if system == SystemId::Psp {
+        xml.push_str("<architecture>mips</architecture>");
+        xml.push_str("<feature name=\"org.gnu.gdb.mips.cpu\">");
+        for idx in (0..32).chain([33, 34, 37]) {
+            if let Some((name, _, bits, _)) = entries.get(idx) {
+                let type_attr = if idx == 37 {
+                    " type=\"code_ptr\""
+                } else if idx == 29 {
+                    " type=\"data_ptr\""
+                } else {
+                    ""
+                };
+                xml.push_str(&format!(
+                    "<reg name=\"{name}\" bitsize=\"{bits}\" regnum=\"{idx}\"{type_attr}/>"
+                ));
+            }
+        }
+        xml.push_str("</feature><feature name=\"org.gnu.gdb.mips.cp0\">");
+        for idx in [32, 35, 36] {
+            if let Some((name, _, bits, _)) = entries.get(idx) {
+                xml.push_str(&format!(
+                    "<reg name=\"{name}\" bitsize=\"{bits}\" regnum=\"{idx}\"/>"
+                ));
+            }
+        }
+        xml.push_str("</feature><feature name=\"org.gnu.gdb.mips.fpu\">");
+        for idx in 38..entries.len() {
+            if let Some((name, _, bits, _)) = entries.get(idx) {
+                let type_attr = if idx < 70 {
+                    " type=\"ieee_single\""
+                } else {
+                    ""
+                };
+                xml.push_str(&format!(
+                    "<reg name=\"{name}\" bitsize=\"{bits}\" regnum=\"{idx}\"{type_attr}/>"
+                ));
+            }
+        }
+        xml.push_str("</feature></target>");
+        return xml;
+    }
     match system {
         SystemId::Msx | SystemId::Gb => xml.push_str("<architecture>z80</architecture>"),
         SystemId::Snes => xml.push_str("<architecture>w65816</architecture>"),
@@ -328,7 +468,7 @@ fn build_target_xml(system: SystemId, entries: &[(String, u8, u32)]) -> String {
         "org.wasmulator.cpu"
     };
     xml.push_str(&format!("<feature name=\"{feature_name}\">"));
-    for (idx, (name, bits, _)) in entries.iter().enumerate() {
+    for (idx, (name, _, bits, _)) in entries.iter().enumerate() {
         let lower = name.to_ascii_lowercase().replace('\'', "_alt");
         let type_attr = if lower == "pc" {
             " type=\"code_ptr\""
@@ -482,7 +622,7 @@ impl GdbSession {
             };
             let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
             let mut hex = String::new();
-            for (_name, bits, value) in regs {
+            for (_gdb_name, _insp_name, bits, value) in regs {
                 let nbytes = ((bits as usize).max(8)).div_ceil(8).min(4);
                 let le = value.to_le_bytes();
                 hex.push_str(&bytes_to_hex_lower(&le[..nbytes]));
@@ -502,7 +642,7 @@ impl GdbSession {
             };
             let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
             let mut offset = 0usize;
-            for (name, bits, _) in regs {
+            for (_gdb_name, insp_name, bits, _) in regs {
                 let nbytes = ((bits as usize).max(8)).div_ceil(8).min(4);
                 if offset + nbytes > bytes.len() {
                     break;
@@ -510,7 +650,7 @@ impl GdbSession {
                 let mut val_bytes = [0u8; 4];
                 val_bytes[..nbytes].copy_from_slice(&bytes[offset..offset + nbytes]);
                 let val = u32::from_le_bytes(val_bytes);
-                insp.write_register(self.selected_cpu, &name, val);
+                insp.write_register(self.selected_cpu, &insp_name, val);
                 offset += nbytes;
             }
             return Ok(RspAction::Reply(String::from("OK")));
@@ -526,7 +666,7 @@ impl GdbSession {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
             let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
-            if let Some((_, bits, value)) = regs.get(idx) {
+            if let Some((_, _, bits, value)) = regs.get(idx) {
                 let nbytes = ((*bits as usize).max(8)).div_ceil(8).min(4);
                 let le = value.to_le_bytes();
                 return Ok(RspAction::Reply(bytes_to_hex_lower(&le[..nbytes])));
@@ -550,12 +690,12 @@ impl GdbSession {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
             let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
-            if let Some((name, _, _)) = regs.get(idx) {
+            if let Some((_, insp_name, _, _)) = regs.get(idx) {
                 let mut le = [0u8; 4];
                 let n = bytes.len().min(4);
                 le[..n].copy_from_slice(&bytes[..n]);
                 let val = u32::from_le_bytes(le);
-                if insp.write_register(self.selected_cpu, name, val) {
+                if insp.write_register(self.selected_cpu, insp_name, val) {
                     return Ok(RspAction::Reply(String::from("OK")));
                 }
             }
@@ -1208,6 +1348,9 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         snes_mouse_port: args.snes_mouse_port,
         nds_3d_scale: args.nds_3d_scale,
         nds_lcd_correction: args.nds_lcd_correction,
+        psp_3d_scale: args.psp_3d_scale,
+        psp_wasm_jit: args.psp_wasm_jit,
+        psp_lcd_correction: args.psp_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
         gb_palette: args.gb_palette.clone(),
         gb_color_correction: resolve_gb_color_correction(
@@ -1221,6 +1364,11 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
     let cheats: CheatEngine = parse_cheat_specs(system, &args.cheats)?;
     if cheats.table().has_active_cheats() {
         machine.sync_cheats(cheats.table());
+        if system == SystemId::Psp {
+            if let Some(insp) = machine.inspector() {
+                cheats.apply_frame_to_inspector(insp);
+            }
+        }
     }
 
     let res = if let Some(addr) = &args.gdb {
@@ -1775,5 +1923,116 @@ mod tests {
         let mut out = Vec::new();
         serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
         assert_eq!(machine.cpu().pc, 0x0150);
+    }
+
+    #[cfg(feature = "sys-psp")]
+    #[test]
+    fn gdb_session_handles_mips32_psp_registers_xml_32bit_mem_and_breakpoints() {
+        use wasmulator_psp::PspMachine;
+
+        let mut machine = PspMachine::new();
+        let mut session = GdbSession::new();
+
+        // qfThreadInfo advertises primary Allegrex CPU (thread 1)
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "qC").unwrap(),
+            RspAction::Reply(String::from("QC1"))
+        );
+
+        // target.xml advertises MIPS32 architecture with 32 GPRs, sr, lo, hi, bad, cause, pc, and FPU regs
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,2000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>mips</architecture>"));
+        for reg in [
+            "name=\"r0\" bitsize=\"32\" regnum=\"0\"",
+            "name=\"r29\" bitsize=\"32\" regnum=\"29\" type=\"data_ptr\"",
+            "name=\"r31\" bitsize=\"32\" regnum=\"31\"",
+            "name=\"sr\" bitsize=\"32\" regnum=\"32\"",
+            "name=\"lo\" bitsize=\"32\" regnum=\"33\"",
+            "name=\"hi\" bitsize=\"32\" regnum=\"34\"",
+            "name=\"bad\" bitsize=\"32\" regnum=\"35\"",
+            "name=\"cause\" bitsize=\"32\" regnum=\"36\"",
+            "name=\"pc\" bitsize=\"32\" regnum=\"37\" type=\"code_ptr\"",
+            "name=\"f0\" bitsize=\"32\" regnum=\"38\" type=\"ieee_single\"",
+            "name=\"f31\" bitsize=\"32\" regnum=\"69\" type=\"ieee_single\"",
+            "name=\"fcsr\" bitsize=\"32\" regnum=\"70\"",
+            "name=\"fir\" bitsize=\"32\" regnum=\"71\"",
+        ] {
+            assert!(xml.contains(reg), "target.xml missing {reg}");
+        }
+
+        // `g` returns 72 * 4 = 288 bytes = 576 hex chars
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 576);
+
+        // Read PC (`p25` -> reg 37 = 0x0890_0000 LE = 00009008), write $v0 (`P2=...`), write $f0 (`P26=...`)
+        assert_eq!(
+            session.handle_command(&mut machine, "p25").unwrap(),
+            RspAction::Reply(String::from("00009008"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "P2=78563412").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.cpu().gpr(2), 0x1234_5678);
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "P26=00005040")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.cpu().fpu().read_bits(0), 3.25f32.to_bits());
+
+        // 32-bit PSP_BUS memory write & read (both cached 0x08950000 and uncached 0x48950000 mirror)
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M08950000,4:cafebabe")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m08950000,4").unwrap(),
+            RspAction::Reply(String::from("cafebabe"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m48950000,4").unwrap(),
+            RspAction::Reply(String::from("cafebabe"))
+        );
+
+        // Single-step advances Allegrex PC from 0x0890_0000 -> 0x0890_0004
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.cpu().pc(), 0x0890_0004);
+
+        // Software execute breakpoint at 0x0890_0010 + continue hits cleanly
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "Z0,08900010,4")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let mut wire = Vec::new();
+        for cmd in ["c", "p25", "z0,08900010,4", "D"] {
+            wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+        let mut reader = Cursor::new(wire);
+        let mut out = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
+        assert_eq!(machine.cpu().pc(), 0x0890_0010);
     }
 }

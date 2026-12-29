@@ -209,6 +209,21 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Psp {
+        let (ax, ay) = app.psp_analog_xy();
+        let hold_tag = if app.psp_hold_switch { " HOLD" } else { "" };
+        let stick_tag = if ax != 0 || ay != 0 {
+            format!(" STICK({ax},{ay})")
+        } else {
+            String::new()
+        };
+        Span::styled(
+            format!(
+                " CPU:Allegrex [{}{hold_tag}{stick_tag}] ",
+                app.psp_reg_bank_label()
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else if desc.id == SystemId::Gba {
         let cc_tag = if app.gba_lcd_color_correction {
             " [LCD-CC]"
@@ -274,13 +289,17 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
 /// Panel 1: Live Display Viewport + FPS / frame-time bar.
 fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Option<Rect> {
-    let is_nds = app.machine.descriptor().id == SystemId::Nds;
+    let sys = app.machine.descriptor().id;
+    let is_nds = sys == SystemId::Nds;
+    let is_psp = sys == SystemId::Psp;
     let dims = if is_nds {
         if app.nds_side_by_side {
             String::from(" 512x192 Side-by-Side [F6]")
         } else {
             String::from(" 256x384 Stacked [F6]")
         }
+    } else if is_psp {
+        String::from(" 480x272 16:9")
     } else {
         app.framebuffer
             .meta(0)
@@ -329,9 +348,16 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let sys = app.machine.descriptor().id;
     let is_snes = sys == SystemId::Snes;
     let is_nds = sys == SystemId::Nds;
+    let is_psp = sys == SystemId::Psp;
     let is_gba = sys == SystemId::Gba;
     let is_gb = sys == SystemId::Gb;
-    let title = if cache.cpu_count > 1 {
+    let title = if is_psp {
+        format!(
+            " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
+            cache.cpu_label,
+            app.psp_reg_bank_label()
+        )
+    } else if cache.cpu_count > 1 {
         format!(
             " [2] CPU: {} ({}/{}) [F3=Switch] & Breakpoints ",
             cache.cpu_label,
@@ -374,7 +400,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
     let mut lines = Vec::new();
 
-    // Register header line(s), wrapped cleanly to `inner.width` so all 65816/SPC700/Z80/6502 registers stay visible.
+    // Register header line(s), wrapped cleanly to `inner.width` so all registers stay visible.
     if cache.registers.is_empty() {
         lines.push(Line::from(Span::styled(
             "DebugInspector not exposed by active core",
@@ -384,7 +410,39 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         let max_cols = usize::from(inner.width).max(32);
         let mut reg_spans = Vec::new();
         let mut col_used = 0usize;
-        for r in &cache.registers {
+        let bank = app.psp_reg_bank % 3;
+        let filtered_regs: Vec<&wasmulator_core_api::RegisterEntry> = if is_psp {
+            match bank {
+                0 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        !r.name.starts_with("$f")
+                            && !r.name.starts_with('S')
+                            && !r.name.starts_with("VCR_")
+                            && r.name != "CYC"
+                    })
+                    .collect(),
+                1 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| r.name == "PC" || r.name == "FCR31" || r.name.starts_with("$f"))
+                    .collect(),
+                _ => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        r.name == "PC"
+                            || r.name.starts_with("VCR_")
+                            || r.name.starts_with("S0")
+                            || r.name.starts_with("S1")
+                    })
+                    .collect(),
+            }
+        } else {
+            cache.registers.iter().collect()
+        };
+        for r in filtered_regs {
             let w = ((r.bits as usize).max(4)).div_ceil(4);
             let label = format!("{}:", r.name);
             let val = format!("{:0w$X} ", r.value);
@@ -427,6 +485,29 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         let if_reg = find_u32("IF");
         lines.push(Line::from(Span::styled(
             format!("Flags: Z:{z} N:{n} H:{h} C:{c} | IME:{ime} IE:${ie:02X} IF:${if_reg:02X}"),
+            Style::default().fg(Color::LightCyan),
+        )));
+    }
+
+    if is_psp && app.psp_reg_bank.is_multiple_of(3) {
+        let find_r = |name: &str| {
+            cache
+                .registers
+                .iter()
+                .find(|r| r.name == name)
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "FPU: $f0:{:08X} $f1:{:08X} FCR31:{:08X} | VFPU: S000:{:.2} S001:{:.2} CC:{:02X}",
+                find_r("$f0"),
+                find_r("$f1"),
+                find_r("FCR31"),
+                f32::from_bits(find_r("S000")),
+                f32::from_bits(find_r("S001")),
+                find_r("VCR_CC") & 0x3F
+            ),
             Style::default().fg(Color::LightCyan),
         )));
     }
@@ -489,7 +570,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
-    let addr_w = if is_nds || is_gba {
+    let addr_w = if is_nds || is_psp || is_gba {
         8
     } else if is_snes && cache.selected_cpu_id != 1 {
         6
@@ -661,6 +742,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_msx = sys == SystemId::Msx;
     let is_snes = sys == SystemId::Snes;
     let is_nds = sys == SystemId::Nds;
+    let is_psp = sys == SystemId::Psp;
     let is_gba = sys == SystemId::Gba;
     let is_gb = sys == SystemId::Gb;
     let title = if is_msx {
@@ -678,6 +760,14 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             " [4] NDS 2D/3D GX / VRAM / PAL / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
             v.scanline, v.dot
         )
+    } else if is_psp {
+        let vcnt = v
+            .extra_registers
+            .iter()
+            .find(|r| r.name == "DISP_VCOUNT")
+            .map(|r| r.value)
+            .unwrap_or(0);
+        format!(" [4] PSP GE 3D / Display / HLE Kernel (VCNT:{vcnt}) ")
     } else if is_gba {
         format!(
             " [4] GBA PPU / VRAM / PAL / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
@@ -702,6 +792,56 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     frame.render_widget(block, area);
 
     let mut lines = Vec::new();
+
+    // PSP GE 3D, Display, and HLE Kernel telemetry
+    if is_psp {
+        let find_u32 = |name: &str| {
+            v.extra_registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        let batches = find_u32("GE_BATCHES");
+        let tris = find_u32("GE_TRIS");
+        let verts = find_u32("GE_VERTS");
+        let scale = find_u32("GE_3D_SCALE").max(1);
+        let rtts = find_u32("GE_ACTIVE_RTTS");
+        let threads = find_u32("HLE_THREADS");
+        let syscalls = find_u32("HLE_SYSCALLS");
+        let fbp = find_u32("DISP_FBP");
+        let fbw = find_u32("DISP_FBW");
+        let psm = find_u32("DISP_PSM");
+        let jit_on = find_u32("CPU_USE_JIT") != 0;
+        let jit_cnt = find_u32("CPU_JIT_COMPILED");
+        let jit_lbl = if jit_on {
+            format!("JIT:ON({jit_cnt})")
+        } else {
+            String::from("Stage1-IR")
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "GE3D: Batches:{batches} Tris:{tris} Verts:{verts} | {scale}x | RTTs:{rtts} | {jit_lbl}"
+            ),
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "DISP: FBP:${fbp:08X} FBW:{fbw} PSM:{psm} | HLE: Threads:{threads} Syscalls:{syscalls}"
+            ),
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if let Some(mod_sum) = &app.inspector_cache.psp_module_summary {
+            lines.push(Line::from(Span::styled(
+                format!("Module: {mod_sum}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
 
     // NDS 3D GX telemetry (polygons/vertices/WGP1 command bytes) & Main/Sub BG/OBJ layer toggles
     if is_nds {
@@ -877,7 +1017,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
 
     // Extra PPU / VDP registers
-    if !v.extra_registers.is_empty() {
+    if !v.extra_registers.is_empty() && !is_psp {
         let reg_line: String = v
             .extra_registers
             .iter()
@@ -981,13 +1121,27 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         lines.push(Line::from(format!("Layers: {layer_str}")));
     }
 
-    // OAM entries
+    // OAM entries (or HLE Threads on PSP)
+    let list_label = if is_psp {
+        format!("HLE Threads ({}):", v.oam_summary.len())
+    } else {
+        format!("OAM ({}):", v.oam_summary.len())
+    };
     lines.push(Line::from(Span::styled(
-        format!("OAM ({}):", v.oam_summary.len()),
+        list_label,
         Style::default().fg(Color::Cyan),
     )));
     for entry in v.oam_summary.iter().take(6) {
         lines.push(Line::from(format!("  {entry}")));
+    }
+    if is_psp && !app.inspector_cache.psp_ram_blocks.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("SysMem ({}):", app.inspector_cache.psp_ram_blocks.len()),
+            Style::default().fg(Color::Cyan),
+        )));
+        for blk in app.inspector_cache.psp_ram_blocks.iter().take(3) {
+            lines.push(Line::from(format!("  {blk}")));
+        }
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -1001,6 +1155,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
     let is_snes = app.machine.descriptor().id == SystemId::Snes;
     let is_nds = app.machine.descriptor().id == SystemId::Nds;
+    let is_psp = app.machine.descriptor().id == SystemId::Psp;
     let is_gba = app.machine.descriptor().id == SystemId::Gba;
     let is_gb = app.machine.descriptor().id == SystemId::Gb;
     let hints = if app.has_keyboard && app.keyboard_capture {
@@ -1013,6 +1168,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z/x/a/d/w/e]SNES-Pad [F6/M]Mouse [F3]CPU [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [r/R]Rewind [?]Help [q]Quit"
     } else if is_nds {
         " [z/x/a/d/w/e]NDS-Pad [l]Lid [t]Touch [k/K]Mic [F6/L]Layout [F3]ARM9/7 [5-9]BG/OBJ [F5/F9]State [?]Help [q]Quit"
+    } else if is_psp {
+        " [z=E x=S a=N d=W w=L e=R h=Home H=Hold] [i/j/k/l|S+Arr]Stick [o]Center [F3]GPR/FPU/VFPU [F5/F9]State [?]Help [q]Quit"
     } else if is_gba {
         " [z/x/w/e]GBA-Pad [F6]LCD-CC [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [r/R]Rewind [1-4]Panels [?]Help [q]Quit"
     } else if is_gb {
@@ -1033,7 +1190,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
     let w = area.width.min(82);
-    let h = area.height.min(30);
+    let h = area.height.min(34);
     let modal = Rect::new(
         area.x + area.width.saturating_sub(w) / 2,
         area.y + area.height.saturating_sub(h) / 2,
@@ -1049,6 +1206,9 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               t=Touch Down/Up (Shift+Arrows/Mouse=Move)  k/F12=Mic Blow  K=Latch\n\
   NDS View  : F6/L(upper)=Stacked/Side-by-Side  F3/C=ARM9/ARM7\n\
               5-9=BG0..BG3/OBJ (F11=Main/Sub, Alt+1..5=Sub Engine B)\n\
+  PSP Pad/IO: A=N  X=S  Z=E  D=W  W=L  E=R  Enter=Start  S=Select  h=Home  H=Hold\n\
+              i/j/k/l=Analog Pulse  Shift+Arrows=Analog Nudge  o=Center Stick\n\
+  PSP Debug : F3/C=Cycle Allegrex Bank (MIPS32 GPR / COP1 FPU / COP2 VFPU)\n\
   GBA Pad   : W=L  E=R  |  F6=Toggle LCD Color Correction  5-9=BG0..BG3/OBJ\n\
   GB / GBC  : F6=Toggle CGB LCD Color Correction  F11=Cycle DMG Palette\n\
   MSX Normal: Arrows/Enter/Space -> MSX Matrix  p/F2=Play/Pause\n\
@@ -1061,7 +1221,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
   Rewind/Mov: r=Rewind 1f  R=Rewind 10f  F10=Toggle .wmov Recording\n\
-  Panels    : 1=Viewport  2=CPU/Disasm  3=Memory/Cheats  4=PPU/VDP/GX3D\n\
+  Panels    : 1=Viewport  2=CPU/Disasm  3=Memory/Cheats  4=PPU/VDP/GX3D/GE\n\
   Debugger  : b=Toggle Breakpoint at PC  v=Cycle Memory Region\n\
               PgUp/PgDn=Scroll Hex  g=Goto Hex Address\n\
   RAM Search: 0=Snapshot  ==Exact  +=Inc  -=Dec  !=Changed  c=Add Cheat\n\
@@ -1249,6 +1409,26 @@ mod tests {
             assert!(nds_screen.contains("SW-3D"));
             assert!(nds_screen.contains("[z/x/a/d/w/e]NDS-Pad"));
             assert!(nds_screen.contains("[l]Lid [t]Touch [k/K]Mic"));
+        }
+
+        #[cfg(feature = "sys-psp")]
+        {
+            let psp_m = wasmulator_psp::PspMachine::new();
+            let mut psp_app = TuiApp::new(
+                Box::new(psp_m),
+                String::from("psp-synthetic-smoke.elf"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            psp_app.step_frame().unwrap();
+            let psp_screen = render_screen(&psp_app);
+            assert!(psp_screen.contains("CPU: Allegrex MIPS32 [GPR]"));
+            assert!(psp_screen.contains("480x272 16:9"));
+            assert!(psp_screen.contains("GE3D:"));
+            assert!(psp_screen.contains("HLE Threads"));
+            assert!(psp_screen.contains("[z=E x=S a=N d=W w=L e=R h=Home H=Hold]"));
         }
 
         #[cfg(feature = "sys-gba")]

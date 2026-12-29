@@ -104,4 +104,37 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn movie_psp_analog_axes_round_trip() {
+        let tmp =
+            std::env::temp_dir().join(format!("wasmulator-movie-psp-test-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let wmov_in = tmp.join("psp_analog.wmov");
+        let jsonl_mid = tmp.join("psp_analog.wmov.jsonl");
+        let wmov_out = tmp.join("psp_analog_rt.wmov");
+
+        let mut movie = WmovMovie::new(SystemId::Psp, [0x77u8; 32]);
+        movie.push_run(10, InputFrame::neutral());
+        let mut steer = InputFrame::neutral();
+        steer.pad_buttons[0] = button_bits::A | button_bits::L | button_bits::HOME;
+        steer.pad_axes[0] = [24_000, -16_000, 0, 0, 0, 0];
+        movie.push_run(15, steer);
+        let original_bin = movie.encode().unwrap();
+        fs::write(&wmov_in, &original_bin).unwrap();
+
+        let exp = convert_movie(MovieAction::Export, &wmov_in, &jsonl_mid).unwrap();
+        assert_eq!(exp.system, "psp");
+        assert_eq!(exp.total_frames, 25);
+        let jsonl_text = fs::read_to_string(&jsonl_mid).unwrap();
+        assert!(jsonl_text.contains("24000"));
+        assert!(jsonl_text.contains("-16000"));
+
+        let imp = convert_movie(MovieAction::Import, &jsonl_mid, &wmov_out).unwrap();
+        assert_eq!(imp.system, "psp");
+        assert_eq!(imp.total_frames, 25);
+        assert_eq!(fs::read(&wmov_out).unwrap(), original_bin);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

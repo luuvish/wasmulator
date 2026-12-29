@@ -514,6 +514,13 @@ impl GeFrame {
         self.batches.is_empty() && self.pass_clears.is_empty()
     }
 
+    /// Returns `true` if any recorded pass clear or draw batch targets the primary display (`0`).
+    #[inline]
+    pub fn has_primary_pass(&self) -> bool {
+        self.batches.iter().any(|b| b.render_target_id == 0)
+            || self.pass_clears.iter().any(|c| c.render_target_id == 0)
+    }
+
     #[inline]
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
@@ -557,6 +564,11 @@ impl VirtualRttSlot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualRttTracker {
     pub primary_fbp: u32,
+    /// History of EDRAM addresses recently presented via `sceDisplaySetFrameBuf` (double/triple-buffer swap chain).
+    #[serde(default)]
+    pub known_display_fbps: [u32; 4],
+    #[serde(default)]
+    pub known_display_count: u8,
     slots: [VirtualRttSlot; MAX_VIRTUAL_RTTS],
     use_seq: u64,
 }
@@ -569,8 +581,11 @@ impl Default for VirtualRttTracker {
 
 impl VirtualRttTracker {
     pub fn new(primary_fbp: u32) -> Self {
+        let norm = normalize_edram_or_ram_addr(primary_fbp, true);
         Self {
-            primary_fbp: normalize_edram_or_ram_addr(primary_fbp, true),
+            primary_fbp: norm,
+            known_display_fbps: [norm, 0, 0, 0],
+            known_display_count: 1,
             slots: [
                 VirtualRttSlot::empty(1),
                 VirtualRttSlot::empty(2),
@@ -589,9 +604,74 @@ impl VirtualRttTracker {
         *self = Self::new(primary_fbp);
     }
 
+    #[inline]
+    fn record_display_fbp(&mut self, norm: u32) {
+        let count = (self.known_display_count as usize).min(self.known_display_fbps.len());
+        if self.known_display_fbps[..count].contains(&norm) {
+            return;
+        }
+        if count < self.known_display_fbps.len() {
+            self.known_display_fbps[count] = norm;
+            self.known_display_count = (count + 1) as u8;
+        } else {
+            self.known_display_fbps.rotate_left(1);
+            self.known_display_fbps[3] = norm;
+        }
+    }
+
+    #[inline]
+    pub fn is_known_display_fbp(&self, fbp: u32) -> bool {
+        let norm = normalize_edram_or_ram_addr(fbp, true);
+        let count = (self.known_display_count as usize).min(self.known_display_fbps.len());
+        self.known_display_fbps[..count].contains(&norm)
+    }
+
+    /// Allocates a spare Virtual RTT slot (`1..=8`) for a displaced `old_primary_fbp` that
+    /// already received draws in the current frame, never colliding with `avoid_rtt_id`.
+    fn alloc_displaced_primary_slot(
+        &mut self,
+        old_primary_fbp: u32,
+        fbw: u16,
+        psm: FrameBufferPixelFormat,
+        avoid_rtt_id: Option<u32>,
+    ) -> u32 {
+        self.use_seq = self.use_seq.wrapping_add(1);
+        let seq = self.use_seq;
+        // Prefer first inactive slot (excluding `avoid_rtt_id`), else LRU slot (excluding `avoid_rtt_id`).
+        let mut chosen = None;
+        let mut oldest_seq = u64::MAX;
+        for (i, s) in self.slots.iter().enumerate() {
+            if Some(s.id) == avoid_rtt_id {
+                continue;
+            }
+            if !s.active {
+                chosen = Some(i);
+                break;
+            }
+            if s.last_used_seq < oldest_seq {
+                oldest_seq = s.last_used_seq;
+                chosen = Some(i);
+            }
+        }
+        let idx = chosen.unwrap_or(0);
+        let slot = &mut self.slots[idx];
+        slot.fbp = old_primary_fbp;
+        slot.fbw = fbw.max(PSP_SCREEN_WIDTH);
+        slot.width = PSP_SCREEN_WIDTH;
+        slot.height = PSP_SCREEN_HEIGHT;
+        slot.psm = psm;
+        slot.active = true;
+        slot.dirty = true;
+        slot.readback_requested = false;
+        slot.last_used_seq = seq;
+        slot.id
+    }
+
     /// Updates which EDRAM `FBP` address is treated as the primary display (`render_target_id = 0`).
     pub fn set_primary_fbp(&mut self, fbp: u32) {
         let norm = normalize_edram_or_ram_addr(fbp, true);
+        self.record_display_fbp(self.primary_fbp);
+        self.record_display_fbp(norm);
         self.primary_fbp = norm;
         for s in &mut self.slots {
             if s.active && s.fbp == norm {
@@ -600,6 +680,134 @@ impl VirtualRttTracker {
                 s.readback_requested = false;
             }
         }
+    }
+
+    /// Swaps `fbp` to primary display (`render_target_id = 0`) and remaps any already-recorded
+    /// current-frame clears and draw batches targeting `fbp` from their temporary Virtual RTT slot
+    /// (`1..=8`) to `0` (displacing any earlier `0` draws for the previous front buffer into a
+    /// spare RTT slot so the two buffers never collide).
+    pub fn swap_primary_fbp_and_remap(
+        &mut self,
+        fbp: u32,
+        frame: &mut GeFrame,
+        default_fbw: u16,
+        default_psm: FrameBufferPixelFormat,
+    ) {
+        let new_norm = normalize_edram_or_ram_addr(fbp, true);
+        let old_primary = self.primary_fbp;
+        self.record_display_fbp(old_primary);
+        self.record_display_fbp(new_norm);
+        if new_norm == old_primary {
+            return;
+        }
+
+        let old_rtt_id = self
+            .slots
+            .iter()
+            .find(|s| s.active && s.fbp == new_norm)
+            .map(|s| s.id);
+
+        if frame.has_primary_pass() {
+            let displaced_id = self.alloc_displaced_primary_slot(
+                old_primary,
+                default_fbw,
+                default_psm,
+                old_rtt_id,
+            );
+            for clear in &mut frame.pass_clears {
+                if clear.render_target_id == 0 {
+                    clear.render_target_id = displaced_id;
+                }
+            }
+            for batch in &mut frame.batches {
+                if batch.render_target_id == 0 {
+                    batch.render_target_id = displaced_id;
+                }
+            }
+        }
+
+        self.primary_fbp = new_norm;
+        if let Some(oid) = old_rtt_id {
+            for s in &mut self.slots {
+                if s.id == oid {
+                    s.active = false;
+                    s.dirty = false;
+                    s.readback_requested = false;
+                }
+            }
+            for clear in &mut frame.pass_clears {
+                if clear.render_target_id == oid {
+                    clear.render_target_id = 0;
+                }
+            }
+            for batch in &mut frame.batches {
+                if batch.render_target_id == oid {
+                    batch.render_target_id = 0;
+                }
+            }
+        }
+    }
+
+    /// Promotes a double/triple-buffered back-buffer render pass to primary (`render_target_id = 0`)
+    /// at frame finalization when guest code waits for VBlank BEFORE calling `sceDisplaySetFrameBuf`
+    /// (the standard PSPSDK `sceDisplayWaitVblankStart(); sceGuSwapBuffers();` pattern).
+    ///
+    /// Only triggers when:
+    /// - The frame has recorded GE draws/clears, none of which targeted `render_target_id == 0`;
+    /// - A tracked RTT slot matches a previously displayed swap-chain `FBP` (`known_display_fbps`);
+    /// - That slot is NOT sampled as a `BatchTexture::VirtualRtt` in this frame and has NO pending
+    ///   async CPU readback request (`readback_requested == false`).
+    pub fn promote_swapchain_backbuffer(&mut self, frame: &mut GeFrame) -> bool {
+        if frame.is_empty() || frame.has_primary_pass() {
+            return false;
+        }
+        let mut candidate: Option<(usize, u32, u64)> = None;
+        for (idx, s) in self.slots.iter().enumerate() {
+            if !s.active || s.fbp == self.primary_fbp || s.readback_requested {
+                continue;
+            }
+            if !self.is_known_display_fbp(s.fbp) {
+                continue;
+            }
+            let rt_id = s.id;
+            let has_draws_or_clears = frame.batches.iter().any(|b| b.render_target_id == rt_id)
+                || frame
+                    .pass_clears
+                    .iter()
+                    .any(|c| c.render_target_id == rt_id);
+            if !has_draws_or_clears {
+                continue;
+            }
+            let sampled_as_rtt = frame
+                .batches
+                .iter()
+                .any(|b| b.texture == BatchTexture::VirtualRtt(rt_id));
+            if sampled_as_rtt {
+                continue;
+            }
+            if candidate.is_none_or(|(_, _, best_seq)| s.last_used_seq >= best_seq) {
+                candidate = Some((idx, rt_id, s.last_used_seq));
+            }
+        }
+
+        let Some((slot_idx, back_rtt_id, _)) = candidate else {
+            return false;
+        };
+
+        for clear in &mut frame.pass_clears {
+            if clear.render_target_id == back_rtt_id {
+                clear.render_target_id = 0;
+            }
+        }
+        for batch in &mut frame.batches {
+            if batch.render_target_id == back_rtt_id {
+                batch.render_target_id = 0;
+            }
+        }
+        let slot = &mut self.slots[slot_idx];
+        slot.active = false;
+        slot.dirty = false;
+        true
     }
 
     /// Maps an active draw `FBP` to `0` (primary display) or a tracked Virtual RTT slot `1..=8`.

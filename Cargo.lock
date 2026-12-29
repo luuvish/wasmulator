@@ -1515,6 +1515,7 @@ dependencies = [
  "wasmulator-msx",
  "wasmulator-nds",
  "wasmulator-nes",
+ "wasmulator-psp",
  "wasmulator-runtime-common",
  "wasmulator-snes",
 ]

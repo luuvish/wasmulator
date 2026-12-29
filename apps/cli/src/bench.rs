@@ -5,14 +5,14 @@ use std::fs;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink};
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
     feature = "sys-gba",
     feature = "sys-gb"
 ))]
-use wasmulator_core_api::{MemoryBlockStorage, SystemId};
+use wasmulator_core_api::MemoryBlockStorage;
+use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink, SystemId};
 
 use crate::cli::{
     collect_all_media_slots, parse_firmware_specs, resolve_gb_color_correction, resolve_system_id,
@@ -27,7 +27,7 @@ use crate::factory::{build_gba_bench_smoke_rom, gba_media_slots};
 use crate::factory::{build_nds_bench_smoke_rom, nds_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
-use crate::factory::{mount_launch_assets, MachineFactory, MachineLaunchConfig};
+use crate::factory::{mount_launch_assets, psp_media_slots, MachineFactory, MachineLaunchConfig};
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -108,6 +108,9 @@ pub fn execute_bench(
         snes_mouse_port: args.snes_mouse_port,
         nds_3d_scale: args.nds_3d_scale,
         nds_lcd_correction: args.nds_lcd_correction,
+        psp_3d_scale: args.psp_3d_scale,
+        psp_wasm_jit: args.psp_wasm_jit,
+        psp_lcd_correction: args.psp_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
         gb_palette: args.gb_palette.clone(),
         gb_color_correction: resolve_gb_color_correction(
@@ -264,7 +267,17 @@ pub fn execute_bench(
         }
     } else {
         mount_launch_assets(&mut *machine, &config)?;
-        config.media_display_label()
+        if system == SystemId::Psp
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == psp_media_slots::UMD_DISC)
+        {
+            String::from("psp-synthetic-smoke.elf")
+        } else {
+            config.media_display_label()
+        }
     };
 
     let report = bench_machine(&mut *machine, &media_label, args.frames, args.warmup)?;
@@ -364,6 +377,7 @@ mod tests {
     #[cfg(any(
         feature = "sys-snes",
         feature = "sys-nds",
+        feature = "sys-psp",
         feature = "sys-gba",
         feature = "sys-gb"
     ))]
@@ -435,6 +449,28 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "nds");
         assert_eq!(report.media, "nds-synthetic-smoke.nds");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-psp")]
+    #[test]
+    fn execute_bench_psp_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("psp")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "psp");
+        assert_eq!(report.media, "psp-synthetic-smoke.elf");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

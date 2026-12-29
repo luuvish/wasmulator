@@ -2,7 +2,7 @@
 
 **wasmulator** is a clean-room, MIT-licensed, performance-first multi-system emulation platform written in Rust for **Web (WebAssembly)** and **CLI** environments.
 
-> **Status**: Phase 1 Complete (Core Platform, Web/CLI/TUI & NES 20+ Mappers) · Phase 2 Complete (MSX1 / MSX2 / MSX2+ Max v1, Shared Silicon, Korean 2-bulsik & Open Verification) · Phase 3 Complete (SNES 65C816, Scanline PPU Modes 0–7 & Pseudo-HiRes, SPC700/S-DSP & All 9 v1 Coprocessors) · Phase 4 & 4.5 Complete (NDS Dual-CPU ARM946E-S + ARM7TDMI, Dual-Screen 2D, `1×–4×` Hardware 3D `SHADER_NDS_3D` & `DISPCAPCNT` Virtual RTT, 128B 4P `InputFrame`/`WMOV` v2, Declarative CI Matrix) · Phase 6 Complete (GBA ARM7TDMI @ 16.78 MHz Reusing `cpu-arm`, Scanline PPU Modes 0–5 `240×160` + LCD Gamma, 4-ch PSG + Dual Direct Sound FIFO, SRAM/EEPROM/Flash/RTC Auto-Detect, Clean-Room HLE BIOS Default + Optional BYO `gba-bios`) · Phase 7 Complete (GB / GBC Sharp SM83 `cpu-sm83`, Scanline/Mid-Line Catch-Up `160×144` DMG/CGB PPU, 4-ch APU + 48 kHz Sinc DRC, MBC1/MBC1M/MBC2/MBC3/MBC30+RTC/MBC5+Rumble/HuC1/MMM01, Game Genie/GameShark Cheats, Clean-Room Instant Fast-Boot Default + Optional BYO `gb-boot`/`gbc-boot`).
+> **Status**: Phase 1 Complete (Core Platform, Web/CLI/TUI & NES 20+ Mappers) · Phase 2 Complete (MSX1 / MSX2 / MSX2+ Max v1, Shared Silicon, Korean 2-bulsik & Open Verification) · Phase 3 Complete (SNES 65C816, Scanline PPU Modes 0–7 & Pseudo-HiRes, SPC700/S-DSP & All 9 v1 Coprocessors) · Phase 4 & 4.5 Complete (NDS Dual-CPU ARM946E-S + ARM7TDMI, Dual-Screen 2D, `1×–4×` Hardware 3D `SHADER_NDS_3D` & `DISPCAPCNT` Virtual RTT, 128B 4P `InputFrame`/`WMOV` v2, Declarative CI Matrix) · Phase 5 Complete (PSP Allegrex MIPS32/FPU/VFPU IR+`simd128` & Stage 2 WASM-JIT, Clean-Room HLE `sce*` Kernel + Loopback Net Stub, `1×–4×` Hardware GU 3D `SHADER_PSP_GU` & Virtual EDRAM RTT, UMD ISO/CSO `FileReaderSync` + `ms0:/` OPFS, Async WebCodecs H.264 Prefetch, `sceUtility` Modal, CWCheat, Zero Kirk Keys) · Phase 6 Complete (GBA ARM7TDMI @ 16.78 MHz Reusing `cpu-arm`, Scanline PPU Modes 0–5 `240×160` + LCD Gamma, 4-ch PSG + Dual Direct Sound FIFO, SRAM/EEPROM/Flash/RTC Auto-Detect, Clean-Room HLE BIOS Default + Optional BYO `gba-bios`) · Phase 7 Complete (GB / GBC Sharp SM83 `cpu-sm83`, Scanline/Mid-Line Catch-Up `160×144` DMG/CGB PPU, 4-ch APU + 48 kHz Sinc DRC, MBC1/MBC1M/MBC2/MBC3/MBC30+RTC/MBC5+Rumble/HuC1/MMM01, Game Genie/GameShark Cheats, Clean-Room Instant Fast-Boot Default + Optional BYO `gb-boot`/`gbc-boot`).
 
 ## Core Principles
 
@@ -61,41 +61,46 @@ npm --prefix apps/web run build:wasm:nes
 npm --prefix apps/web run build:wasm:msx
 npm --prefix apps/web run build:wasm:snes
 npm --prefix apps/web run build:wasm:nds
+npm --prefix apps/web run build:wasm:psp
 npm --prefix apps/web run build:wasm:gba
 npm --prefix apps/web run build:wasm:gb
 npm --prefix apps/web run dev
 ```
 
-### Fetch Open Test Suites & Run Phase 4 NDS / Phase 6 GBA / Phase 7 GB Verification
+### Fetch Open Test Suites & Run Phase 5 PSP / Phase 6 GBA / Phase 7 GB Verification
 
-All open-source CPU vectors and hardware test ROMs are pinned by SHA-256 in [`tests/fetch-suites.toml`](tests/fetch-suites.toml) and downloaded on demand into git-ignored `local/test-suites/`:
+All open-source CPU vectors and hardware test ROMs/homebrew releases are pinned by SHA-256 in [`tests/fetch-suites.toml`](tests/fetch-suites.toml) and downloaded on demand into git-ignored `local/test-suites/`:
 
 ```bash
-# Fetch & verify GB/GBC (SingleStepTests/sm83, Blargg, Mooneye, SameSuite, dmg-acid2, cgb-acid2),
-# GBA (jsmolka/gba-tests), and NDS (SingleStepTests/ARM7TDMI, jsmolka/gba-tests, Jaklyy/polyrastertest);
-# prior systems use --system nes|msx|snes
+# Fetch & verify PSP (chriopter/psp-graphicsdemo, SandstoneDev/PSPBench, chriopter/pspdx-demo —
+# all unencrypted PSPSDK EBOOT.PBP, zero Kirk keys), GBA (jsmolka/gba-tests), and GB/GBC
+# (SingleStepTests/sm83, Blargg, Mooneye, SameSuite, dmg-acid2, cgb-acid2);
+# prior systems use --system nes|msx|snes|nds
+python3 tools/test-fetch/fetch-suites.py --system psp
+python3 tools/test-fetch/fetch-suites.py --system psp --verify-only
 python3 tools/test-fetch/fetch-suites.py --system gb
 python3 tools/test-fetch/fetch-suites.py --system gb --verify-only
 python3 tools/test-fetch/fetch-suites.py --system gba
 python3 tools/test-fetch/fetch-suites.py --system gba --verify-only
-python3 tools/test-fetch/fetch-suites.py --system nds
-python3 tools/test-fetch/fetch-suites.py --system nds --verify-only
 
-# Tier 1: SM83 & ARM7TDMI SingleStepTests + GB/GBA/NDS engine suites
+# Tier 1: PSP Allegrex/Audio/GE, Shared ARM7TDMI, and SM83 SingleStepTests + engine suites
+cargo test -p wasmulator-cpu-mips-allegrex --release
+cargo test -p wasmulator-sound-psp --release
+cargo test -p wasmulator-psp-ge --release
+cargo test -p wasmulator-psp --release
 WASMULATOR_SM83_TESTS_DIR=local/test-suites/gb/single-step-sm83/v1 \
   cargo test -p wasmulator-cpu-sm83 --release
 cargo test -p wasmulator-gb --release
 cargo test -p wasmulator-cpu-arm --release
 cargo test -p wasmulator-gba --release
-cargo test -p wasmulator-nds --release
 
-# Tier 2: Declarative GB/GBC, GBA & NDS ROM suites + SaveState/Rewind determinism checks
+# Tier 2: Declarative PSP, GBA & GB/GBC ROM suites + SaveState/Rewind determinism checks
+cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/psp.toml
 cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/gb.toml
 cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/gba.toml
-cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/nds.toml
 ```
 
-### GB / GBC, GBA & NDS CLI, TUI & Benchmark Examples
+### PSP, GBA & GB / GBC CLI, TUI & Benchmark Examples
 
 ```bash
 # Headless GB/GBC run (Clean-Room Instant Fast-Boot default; optional BYO boot ROM via --firmware gb-boot=... / gbc-boot=...)
@@ -109,7 +114,21 @@ cargo run --release -p wasmulator-cli -- tui --system gb \
 
 # Native headless GB/GBC throughput benchmark (Phase 7 CLI budget: >= 30.0x realtime / >= 1800 FPS)
 cargo run --release -p wasmulator-cli -- bench --system gb \
-  --media local/test-suites/gb/acid2/cgb-acid2.gbc \
+  --media local/test-suites/gb/blargg/cpu_instrs/01-special.gb \
+  --frames 1200 --warmup 120
+
+# Headless PSP run with frame/audio/WGP1 dump or deterministic movie replay
+cargo run --release -p wasmulator-cli -- run --system psp \
+  --media local/test-suites/psp/graphicsdemo/EBOOT.PBP \
+  --frames 180 --dump-frame out/psp.png
+
+# Full Terminal TUI for PSP (auto-detected Kitty / Sixel / Half-Block + MIPS32/VFPU/HLE/GE inspector)
+cargo run --release -p wasmulator-cli -- tui --system psp \
+  --media local/test-suites/psp/graphicsdemo/EBOOT.PBP
+
+# Native headless PSP throughput benchmark (Phase 5 CLI budget: >= 3.0x realtime / >= 180 FPS)
+cargo run --release -p wasmulator-cli -- bench --system psp \
+  --media local/test-suites/psp/graphicsdemo/EBOOT.PBP \
   --frames 1200 --warmup 120
 
 # Headless GBA run (Clean-Room HLE BIOS default; optional 16 KiB BYO BIOS via --firmware gba-bios=/path/to/gba_bios.bin)
@@ -125,20 +144,6 @@ cargo run --release -p wasmulator-cli -- tui --system gba \
 cargo run --release -p wasmulator-cli -- bench --system gba \
   --media local/test-suites/gba/jsmolka-tests/arm/arm.gba \
   --frames 1200 --warmup 120
-
-# Headless NDS run with dual-screen frame/audio dump or deterministic movie replay
-cargo run --release -p wasmulator-cli -- run --system nds \
-  --media local/test-suites/nds/polyrastertest/polyrastertest.nds \
-  --frames 180 --dump-frame out/nds.png
-
-# Full Terminal TUI for NDS (auto-detected Kitty / Sixel / Half-Block + ARM9/ARM7/VRAM/3D inspector)
-cargo run --release -p wasmulator-cli -- tui --system nds \
-  --media local/test-suites/nds/polyrastertest/polyrastertest.nds
-
-# Native headless NDS throughput benchmark (Phase 4 CLI budget: >= 5.0x realtime / >= 300 FPS)
-cargo run --release -p wasmulator-cli -- bench --system nds \
-  --media local/test-suites/nds/polyrastertest/polyrastertest.nds \
-  --frames 1200 --warmup 120
 ```
 
 > **GB / GBC Clean-Room Instant Fast-Boot Default & Optional BYO Boot ROMs (`gb-boot` / `gbc-boot`)**:
@@ -146,15 +151,15 @@ cargo run --release -p wasmulator-cli -- bench --system nds \
 > - **Optional BYO Boot ROMs (`gb-boot` 256 B, `gbc-boot` 2304 B)**: User-supplied local DMG/CGB boot ROMs can optionally be mounted via the browser OPFS firmware manager or CLI (`--firmware gb-boot=/path/to/dmg_boot.bin` / `--firmware gbc-boot=/path/to/cgb_boot.bin`) for authentic boot animation and `$FF50` cartridge handoff.
 > - **Cartridge MBCs, RTC, Rumble & Calibration**: Supports `ROM Only`, `MBC1`/`MBC1M`, `MBC2`, `MBC3`/`MBC30` (+ 48-byte latched RTC persistence), `MBC5` (+ Rumble haptic telemetry), `HuC1`, and `MMM01`, alongside hardware profiles (`auto|dmg|cgb`), selectable 4-shade DMG palettes (`classic-olive`, `pocket-gray`, `grayscale`, custom), CGB reflective LCD color correction, and Game Genie / GameShark cheats.
 
+> **PSP Clean-Room HLE Kernel, Zero Kirk Keys, `1×–4×` GU 3D & UMD ISO/CSO Streaming**:
+> - **Clean-Room HLE `sce*` Kernel & Zero Kirk Keys**: Executes unencrypted static ELF, relocatable PRX, `EBOOT.PBP`, and unencrypted/user-decrypted UMD `.iso`/`.cso` images out of the box with **zero proprietary firmware, PRX, fonts, or Kirk AES/ECDSA decryption keys in Git** (encrypted `~PSP` executables display a neutral informational notice without attempting decryption). Includes clean-room loopback stubs for `sceNet*`/`sceWlan*`/`sceNetAdhoc*` and optional local BYO font mounting (`psp-font`).
+> - **`1×–4×` Hardware GU 3D, Virtual EDRAM RTT & Stage 2 WASM-JIT**: Allegrex MIPS32/FPU/VFPU runs via Stage 1 IR+`simd128` and optional Stage 2 `WasmJitBackend`; WebGPU (primary) and WebGL2 (fallback) run dedicated `SHADER_PSP_GU` pipelines with `1×–4×` internal scaling and GPU→GPU Virtual EDRAM Render Targets (`FBP`/`ZBP`) with zero synchronous CPU readback stalls.
+> - **UMD ISO/CSO `FileReaderSync`, `ms0:/` OPFS, Async WebCodecs, `sceUtility` & CWCheat**: Large UMD `.iso`/`.cso` images stream instantaneously at 0 s startup via Worker `FileReaderSync` + 64 KiB Rust LRU cache (with optional **Pin to OPFS**), `ms0:/` persists to OPFS with multi-tab lock guard, `sceMpeg` streams H.264 through a non-blocking Worker WebCodecs prefetch ring (with silent headless/fallback skip), `sceUtility` bridges cleanly to Vanilla TS Web modals / deterministic CLI auto-confirm, and CWCheat/Raw RAM cheats apply once per frame.
+
 > **GBA Clean-Room HLE BIOS Default & Optional BYO BIOS (`gba-bios`)**:
 > - **Clean-Room HLE BIOS**: GBA boots cartridges and handles documented SWI calls (`SoftReset`, `RegisterRamReset`, `Halt`, `IntrWait`, `VBlankIntrWait`, `Div`/`Sqrt`/`ArcTan*`, `CpuSet`/`CpuFastSet`, `BgAffineSet`/`ObjAffineSet`, `BitUnPack`, `LZ77`/`Huff`/`RL`/`Diff` decompression, `MidiKey2Freq`, `SoundDriver*`) out of the box with **zero proprietary BIOS bytes in Git**.
 > - **Optional BYO BIOS (`gba-bios`, 16 KiB)**: User-supplied local 16 KiB BIOS dumps can optionally be mounted via the browser OPFS firmware manager (`gba-bios`) or CLI (`--firmware gba-bios=/path/to/gba_bios.bin` / `--bios gba-bios=/path/to/gba_bios.bin`) for exact BIOS read-latch parity.
-> - **Cartridge Saves, RTC & Display**: SRAM (32 KiB), EEPROM (512 B / 8 KiB), Flash (64 KiB / 128 KiB), and GPIO Seiko S-3511A RTC auto-detect and persist automatically to OPFS, paired with the GBA reflective LCD gamma/color-correction toggle and GameShark/Action Replay cheat support.
-
-> **NDS Clean-Room HLE BIOS, Zero Blowfish Keys, Optional BYO BIOS/Firmware & >64 MiB Streaming**:
-> - **Clean-Room HLE BIOS**: Direct-boot execution and documented SWI math/decompression calls run out of the box with **zero proprietary BIOS/firmware or Blowfish keytables committed to Git**. Encrypted Secure Area ROMs require user-supplied local dumps mounted via browser OPFS firmware slots or CLI `--firmware`/`--bios` flags (`nds-bios7`, `nds-bios9`, `nds-firmware`), e.g. `--firmware nds-bios7=/path/to/bios7.bin --firmware nds-bios9=/path/to/bios9.bin --firmware nds-firmware=/path/to/firmware.bin`.
-> - **Dual-Screen, `1×–4×` Hardware 3D & Virtual RTT**: WebGPU (primary) and WebGL2 (fallback) run dedicated `SHADER_NDS_3D` pipelines (W-buffering, toon/highlight tables, edge marking, fog, shadow volumes, `1×–4×` internal scaling) and track `DISPCAPCNT` captures as GPU→GPU Virtual Render Targets with Stacked/Side-by-Side/Hybrid layouts, hinge-gap (px) & LCD gamma toggles, Display 1 absolute touch, and Microphone (Web Audio + push-to-blow fallback).
-> - **Large ROMs (>64 MiB)**: ROMs `> 64 MiB` (up to 512 MiB) stream instantaneously at 0 s startup via Worker `FileReaderSync` + 64 KiB Rust LRU cache, with optional **Pin to OPFS** (`SyncAccessHandle`) for persistent offline access. (Prior-phase optional BYO firmware slots such as SNES uPD77C25 `snes-dsp1`–`snes-dsp4` and MSX C-BIOS/BYO-BIOS remain supported identically.)
+> - **Cartridge Saves, RTC & Display**: SRAM (32 KiB), EEPROM (512 B / 8 KiB), Flash (64 KiB / 128 KiB), and GPIO Seiko S-3511A RTC auto-detect and persist automatically to OPFS, paired with the GBA reflective LCD gamma/color-correction toggle and GameShark/Action Replay cheat support. (Prior-phase optional BYO firmware slots — NDS `nds-bios7`/`nds-bios9`/`nds-firmware`, SNES `snes-dsp1`–`snes-dsp4`, and MSX C-BIOS/BYO-BIOS — remain supported identically.)
 
 ---
 
@@ -162,8 +167,8 @@ cargo run --release -p wasmulator-cli -- bench --system nds \
 
 **wasmulator**는 **MIT 라이선스**와 **엄격한 클린룸 원칙** 아래 Rust로 개발하는 **성능 우선 멀티 플랫폼 에뮬레이터(Web WASM + CLI/TUI)**입니다.
 
-- **현재 진행 현황**: **Phase 1(NES 20+ 매퍼)**, **Phase 2(MSX1/2/2+·한국형 2벌식·Y8950/OPL4)**, **Phase 3(SNES 65C816·SPC700·확장칩 9종 전체)**, **Phase 4 & 4.5(NDS 듀얼 CPU·`1×–4×` 하드웨어 3D·`DISPCAPCNT` Virtual RTT·128B 4P `InputFrame`/`WMOV` v2·선언형 CI 매트릭스)**, **Phase 6(GBA ARM7TDMI·Modes 0–5·Direct Sound FIFO·SRAM/EEPROM/Flash/RTC·클린룸 HLE BIOS)**, 그리고 **Phase 7(GB/GBC Sharp SM83 `cpu-sm83`·`160×144` DMG/CGB 스캔라인/미드라인 PPU·4채널 APU·MBC1/1M/2/3/30+RTC/5+Rumble/HuC1/MMM01·Game Genie/GameShark 치트·클린룸 즉시 부팅 + 선택적 BYO `gb-boot`/`gbc-boot`·`SingleStepTests/sm83`·Blargg/Mooneye/SameSuite/`dmg-acid2`/`cgb-acid2` 오픈 검증)** 완료.
-- **대상 기종 (v1 및 Post-v1 확장, Phase별 단일 엄격 게이트)**: `NES` → `MSX1/2/2+` → `SNES` → `NDS` → `PSP` → `GBA` → **`GB/GBC`(Phase 7)** → `PS1` · `PC Engine` · `PC-8801` · `Mega Drive`/`SMS` · `X68000` · `PC-9801` · `N64` · `Dreamcast`.
+- **현재 진행 현황**: **v1 5개 전 기종(Phase 1~5) 및 Post-v1 Phase 6~7 완료** — **Phase 1(NES 20+ 매퍼)**, **Phase 2(MSX1/2/2+·한국형 2벌식·Y8950/OPL4)**, **Phase 3(SNES 65C816·SPC700·확장칩 9종 전체)**, **Phase 4 & 4.5(NDS 듀얼 CPU·`1×–4×` `SHADER_NDS_3D`·`DISPCAPCNT` Virtual RTT·128B 4P `InputFrame`/`WMOV` v2·선언형 CI 매트릭스)**, **Phase 5(PSP Allegrex MIPS32/FPU/VFPU IR+`simd128` & Stage 2 WASM-JIT·클린룸 HLE `sce*`·`1×–4×` GU 3D `SHADER_PSP_GU`·Virtual EDRAM RTT·UMD ISO/CSO 스트리밍·비동기 WebCodecs·`sceUtility`·CWCheat·Kirk 암호키 0개)**, **Phase 6(GBA ARM7TDMI·Modes 0–5·Direct Sound FIFO·SRAM/EEPROM/Flash/RTC·클린룸 HLE BIOS)**, 그리고 **Phase 7(GB/GBC Sharp SM83 `cpu-sm83`·`160×144` DMG/CGB 스캔라인/미드라인 PPU·4채널 APU·MBC1/1M/2/3/30+RTC/5+Rumble/HuC1/MMM01·Game Genie/GameShark 치트·클린룸 즉시 부팅 + 선택적 BYO `gb-boot`/`gbc-boot`·`SingleStepTests/sm83`·Blargg/Mooneye/SameSuite/`dmg-acid2`/`cgb-acid2` 오픈 검증)** 완료.
+- **대상 기종 (v1 및 Post-v1 확장, Phase별 단일 엄격 게이트)**: `NES` → `MSX1/2/2+` → `SNES` → `NDS` → **`PSP`(Phase 5 완료)** → **`GBA`(Phase 6 완료)** → **`GB/GBC`(Phase 7 완료)** → `PS1` · `PC Engine` · `PC-8801` · `Mega Drive`/`SMS` · `X68000` · `PC-9801` · `N64` · `Dreamcast`.
 - **공통 플랫폼 기능 (v1)**: WebGPU 우선 + WebGL2 폴백(기종 전용 3D 셰이더, 내장 4종 + `.wshader.json` 커스텀 셰이더), SAB + Transferable 이중 모드, 16-tap+ SIMD Sinc 오디오 DRC, 전 기종 실시간 Rewind(Dirty-Page XOR 델타+`lz4`), 결정론적 입력 무비(`.wmov`), 범용 메모리 치트 엔진, 로컬 2P & 중립 SVG 가상 터치 컨트롤러, 풀 터미널 TUI(`wasmulator tui`) + GDB-stub.
 - **저작권·상표권 엄수**: 저장소에 상용 ROM, BIOS, 폰트, 암호화 키(PSP Kirk / NDS Blowfish)를 일절 포함하지 않으며, 모든 소스 파일의 `SPDX-License-Identifier: MIT` 헤더와 `cargo-deny`/npm 허용 라이선스·CycloneDX SBOM을 자동 검수합니다.
 

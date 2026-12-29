@@ -306,7 +306,8 @@ impl DisplayGeState {
     ) {
         let w = PSP_SCREEN_WIDTH;
         let h = PSP_SCREEN_HEIGHT;
-        let use_sw_3d = config.software_3d_enabled && !ge.frame.is_empty();
+        ge.finalize_frame_targets();
+        let use_sw_3d = config.software_3d_enabled && ge.frame.has_primary_pass();
         let sw_pixels: Option<&[u8]> = if use_sw_3d {
             Some(ge.render_software_3d())
         } else {
