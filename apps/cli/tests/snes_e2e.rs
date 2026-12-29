@@ -11,6 +11,8 @@
 //!   512x224 / 512x448 across Kitty/Sixel/HalfBlock, 65816+SPC700+SA-1 panels, BG/OBJ layer toggles,
 //!   12-button SNES pad, and SNES Mouse mode).
 
+#![cfg(feature = "sys-snes")]
+
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -1009,7 +1011,7 @@ fn snes_e2e_tui_panels_dynamic_hires_layers_12btn_pad_and_mouse() {
         app.handle_key(KeyEvent::from(code)).unwrap();
         app.step_frame().unwrap();
         assert_ne!(
-            app.current_input.pad0_buttons & expected_bit,
+            app.current_input.pad_buttons[0] & expected_bit,
             0,
             "SNES pad button bit 0x{expected_bit:X} must activate for key {code:?}"
         );

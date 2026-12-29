@@ -193,6 +193,10 @@ macro_rules! export_wasm_machine {
                 self.inner.last_frame_summary().persistent_dirty
             }
 
+            pub fn last_frame_rumble(&self, port: u8) -> u16 {
+                self.inner.last_frame_rumble(port)
+            }
+
             // --- Hot Per-Frame Execution ---
 
             pub fn run_frame(
@@ -406,7 +410,7 @@ mod tests {
 
         fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
             self.frame += 1;
-            if (ctx.input.pad0_buttons & button_bits::A) != 0 {
+            if ctx.input.button_pressed(0, button_bits::A) {
                 self.score = self.score.wrapping_add(10);
             } else {
                 self.score = self.score.wrapping_add(1);
@@ -430,6 +434,12 @@ mod tests {
             let samples = [0.25f32; 1600];
             ctx.audio.push_stereo_f32(&samples);
 
+            let rumble = if ctx.input.button_pressed(0, button_bits::A) {
+                [[128, 255], [0, 0], [64, 32], [0, 0]]
+            } else {
+                [[0; 2]; 4]
+            };
+
             Ok(FrameStats {
                 cycles_executed: 29_780,
                 instructions_executed: 10_000,
@@ -438,6 +448,7 @@ mod tests {
                 gpu_command_bytes: 0,
                 video_updated: ctx.present_video,
                 persistent_dirty: false,
+                rumble,
             })
         }
 
@@ -507,7 +518,7 @@ mod tests {
     fn hybrid_abi_bridge_end_to_end() {
         let mut core = WasmMockNes::new();
         assert!(core.descriptor_json().contains("\"MOCK-NES\""));
-        assert_eq!(core.input_buffer_len(), 64);
+        assert_eq!(core.input_buffer_len(), 128);
         assert_eq!(core.video_buffer_len(0), 256 * 240 * 4);
         assert_eq!(core.audio_buffer_capacity_samples(), 8192);
         assert!(core.memory_epoch() >= 1);
@@ -515,9 +526,9 @@ mod tests {
         core.mount_media(0, &[0x4E, 0x45, 0x53, 0x1A], false)
             .unwrap();
 
-        // Write InputFrame directly into the hot linear-memory buffer (simulating JS DataView).
+        // Write 128-byte InputFrame directly into the hot linear-memory buffer (simulating JS DataView).
         let mut inp = InputFrame::neutral();
-        inp.pad0_buttons = button_bits::A;
+        inp.set_button(0, button_bits::A, true);
         core.bridge_mut()
             .input_buffer_mut()
             .copy_from_slice(&inp.to_bytes());
@@ -529,6 +540,11 @@ mod tests {
         assert_eq!(core.video_height(0), 240);
         assert_eq!(core.frame_number(), 1);
         assert_eq!(core.bridge().machine().score, 10);
+        assert_eq!(core.last_frame_rumble(0), 128 | (255 << 8));
+        assert_eq!(core.last_frame_rumble(1), 0);
+        assert_eq!(core.last_frame_rumble(2), 64 | (32 << 8));
+        assert_eq!(core.last_frame_rumble(3), 0);
+        assert_eq!(core.last_frame_rumble(4), 0);
 
         // SaveState round-trip via WMLT.
         let state = core.save_state(true).unwrap();

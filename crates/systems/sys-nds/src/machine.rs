@@ -1028,6 +1028,7 @@ impl Machine for NdsMachine {
             gpu_command_bytes,
             video_updated: ctx.present_video,
             persistent_dirty: self.has_dirty_save(),
+            rumble: [[0; 2]; 4],
         })
     }
 

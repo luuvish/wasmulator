@@ -29,7 +29,7 @@ pub const DEFAULT_GPU_CMD_CAPACITY: usize = 256 * 1024;
 pub struct WasmMachineBridge<M: Machine> {
     machine: M,
     schema_version: u16,
-    /// Boxed fixed 64-byte `InputFrame` slot with a stable linear-memory pointer.
+    /// Boxed fixed 128-byte `InputFrame` slot with a stable linear-memory pointer.
     input_buf: Box<[u8; INPUT_FRAME_BYTES]>,
     framebuffer: OwnedFramebuffer,
     audio_buf: Vec<f32>,
@@ -281,6 +281,18 @@ impl<M: Machine> WasmMachineBridge<M> {
         self.last_frame
     }
 
+    /// Zero-allocation haptic rumble getter for `port` (`0..4`): returns
+    /// `(low_motor as u16) | ((high_motor as u16) << 8)`, or `0` for `port >= 4`.
+    #[inline]
+    pub const fn last_frame_rumble(&self, port: u8) -> u16 {
+        if (port as usize) < 4 {
+            let pair = self.last_frame.rumble[port as usize];
+            (pair[0] as u16) | ((pair[1] as u16) << 8)
+        } else {
+            0
+        }
+    }
+
     #[inline]
     pub fn set_audio_sample_rate_hz(&mut self, sample_rate_hz: u32) {
         self.audio_sample_rate_hz = sample_rate_hz.clamp(8_000, 192_000);
@@ -296,6 +308,7 @@ impl<M: Machine> WasmMachineBridge<M> {
         });
         self.rewind.clear();
         self.last_frame.frame_number = 0;
+        self.last_frame.rumble = [[0; 2]; 4];
         self.memory_epoch();
     }
 
@@ -455,6 +468,7 @@ impl<M: Machine> WasmMachineBridge<M> {
             video1_updated: m1.presented,
             persistent_dirty: stats.persistent_dirty,
             memory_epoch: epoch,
+            rumble: stats.rumble,
         };
 
         Ok(self.last_frame.audio_frames_produced)
@@ -541,6 +555,7 @@ impl<M: Machine> WasmMachineBridge<M> {
         self.last_frame.frame_number = landed;
         self.last_frame.audio_samples_written = 0;
         self.last_frame.audio_frames_produced = 0;
+        self.last_frame.rumble = [[0; 2]; 4];
         self.last_frame.memory_epoch = self.memory_epoch();
         Ok(landed)
     }
@@ -846,6 +861,7 @@ mod tests {
             Ok(FrameStats {
                 frame_number: self.frame,
                 video_updated: true,
+                rumble: [[0x40, 0x80], [0x00, 0xFF], [0x12, 0x34], [0xAA, 0x55]],
                 ..FrameStats::default()
             })
         }
@@ -930,6 +946,7 @@ mod tests {
     fn dual_screen_3d_gpu_commands_and_inspector_ram_cheats() {
         let mut bridge = WasmMachineBridge::new(Dual3dMock::new(), 1);
         let layout = bridge.hot_buffer_layout();
+        assert_eq!(layout.input_len, 128);
         assert_eq!(layout.video0_capacity_bytes, 256 * 192 * 4);
         assert_eq!(layout.video1_capacity_bytes, 256 * 192 * 4);
         assert!(layout.gpu_cmd_capacity_bytes >= DEFAULT_GPU_CMD_CAPACITY as u32);
@@ -939,6 +956,17 @@ mod tests {
         bridge.add_cheat("ARDS32", "00000020 11223344").unwrap();
         let epoch_before = bridge.memory_epoch();
         bridge.run_frame(0.5, true).unwrap();
+
+        assert_eq!(
+            bridge.last_frame_summary().rumble,
+            [[0x40, 0x80], [0x00, 0xFF], [0x12, 0x34], [0xAA, 0x55]]
+        );
+        assert_eq!(bridge.last_frame_rumble(0), 0x8040);
+        assert_eq!(bridge.last_frame_rumble(1), 0xFF00);
+        assert_eq!(bridge.last_frame_rumble(2), 0x3412);
+        assert_eq!(bridge.last_frame_rumble(3), 0x55AA);
+        assert_eq!(bridge.last_frame_rumble(4), 0);
+        assert_eq!(bridge.last_frame_rumble(255), 0);
 
         assert_eq!(bridge.debug_read_memory(0, 0x10, 1), vec![0x77]);
         assert_eq!(
@@ -1118,5 +1146,40 @@ mod tests {
         assert_eq!(st.writes, 1);
         assert_eq!(st.written_bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(st.flushes, 1);
+    }
+
+    #[test]
+    fn frame_run_summary_serde_defaults_rumble_and_supports_aux_display() {
+        // Legacy JSON missing `rumble` must deserialize cleanly with zeroed 4P motors.
+        let legacy_json = r#"{
+            "frame_number": 7,
+            "cycles_executed": 1000,
+            "instructions_executed": 250,
+            "audio_frames_produced": 800,
+            "audio_samples_written": 1600,
+            "gpu_command_bytes": 0,
+            "video0_width": 640,
+            "video0_height": 480,
+            "video0_format": 0,
+            "video0_field": 0,
+            "video0_updated": true,
+            "video1_width": 48,
+            "video1_height": 32,
+            "video1_format": 0,
+            "video1_field": 0,
+            "video1_updated": true,
+            "persistent_dirty": false,
+            "memory_epoch": 1
+        }"#;
+        let parsed: FrameRunSummary = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.rumble, [[0, 0]; 4]);
+        assert_eq!(parsed.video1_width, 48);
+        assert_eq!(parsed.video1_height, 32);
+
+        let mut with_rumble = parsed;
+        with_rumble.rumble = [[10, 20], [30, 40], [50, 60], [255, 128]];
+        let encoded = serde_json::to_string(&with_rumble).unwrap();
+        let round_tripped: FrameRunSummary = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(round_tripped, with_rumble);
     }
 }

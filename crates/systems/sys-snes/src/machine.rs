@@ -466,6 +466,7 @@ impl Machine for SnesMachine {
             gpu_command_bytes: 0,
             video_updated: ctx.present_video,
             persistent_dirty: self.has_dirty_persistent_storage(),
+            rumble: [[0; 2]; 4],
         })
     }
 

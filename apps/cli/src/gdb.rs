@@ -1325,6 +1325,7 @@ mod tests {
         assert_eq!(replies[4], "OK");
     }
 
+    #[cfg(feature = "sys-msx")]
     #[test]
     fn gdb_session_handles_z80_msx_registers_xml_slots_and_breakpoints() {
         use wasmulator_msx::profile::firmware_ids;
@@ -1417,6 +1418,7 @@ mod tests {
         assert_eq!(machine.cpu().i, 0x5A);
     }
 
+    #[cfg(feature = "sys-snes")]
     #[test]
     fn gdb_session_handles_65816_snes_registers_xml_24bit_mem_and_breakpoints() {
         use crate::factory::build_snes_bench_smoke_rom;
@@ -1530,6 +1532,7 @@ mod tests {
         assert_eq!(machine.cpu().pc24(), 0x00_8003);
     }
 
+    #[cfg(feature = "sys-nds")]
     #[test]
     fn gdb_session_handles_arm32_nds_dual_cpu_xml_32bit_mem_and_breakpoints() {
         use crate::factory::build_nds_bench_smoke_rom;

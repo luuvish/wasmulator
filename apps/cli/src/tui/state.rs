@@ -13,22 +13,76 @@ use wasmulator_core_api::{
     GpuCommandBuffer, InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc,
     OwnedFramebuffer, RegisterEntry, ResetKind, SystemId, VideoDebugSnapshot,
 };
-use wasmulator_msx::ppi::{MsxKey, MSX_KB_COLS, MSX_KB_ROWS};
-use wasmulator_msx::profile::media_slots as msx_media_slots;
+#[cfg(feature = "sys-msx")]
+use wasmulator_msx::ppi::MsxKey;
+#[cfg(feature = "sys-msx")]
 use wasmulator_msx::MsxMachine;
-use wasmulator_nds::{layer_mask as nds_layer_mask, NdsMachine};
+#[cfg(feature = "sys-nds")]
+use wasmulator_nds::NdsMachine;
 use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
 };
-use wasmulator_snes::{layer_mask as snes_layer_mask, SnesMachine};
+#[cfg(feature = "sys-snes")]
+use wasmulator_snes::SnesMachine;
 
 use crate::error::CliError;
-use crate::factory::{add_cli_cheat, open_media_storage_for_slot, CliMachine};
+use crate::factory::{add_cli_cheat, msx_media_slots, open_media_storage_for_slot, CliMachine};
 use crate::media_io::{framebuffer_to_rgba, RgbaImage};
 use crate::run::{allocate_framebuffer, save_movie_file};
 use crate::tui::audio::TuiAudioOutput;
 use crate::tui::graphics::{fit_halfblock_rect, GraphicsProtocol};
+
+const MSX_KB_ROWS: usize = 11;
+const MSX_KB_COLS: usize = 8;
+
+#[allow(dead_code)]
+pub(crate) mod snes_layer_mask {
+    pub const BG1: u8 = 1 << 0;
+    pub const BG2: u8 = 1 << 1;
+    pub const BG3: u8 = 1 << 2;
+    pub const BG4: u8 = 1 << 3;
+    pub const OBJ: u8 = 1 << 4;
+    pub const ALL: u8 = 0x1F;
+}
+
+#[allow(dead_code)]
+pub(crate) mod nds_layer_mask {
+    pub const BG0: u8 = 1 << 0;
+    pub const BG1: u8 = 1 << 1;
+    pub const BG2: u8 = 1 << 2;
+    pub const BG3: u8 = 1 << 3;
+    pub const OBJ: u8 = 1 << 4;
+    pub const ALL: u8 = 0x1F;
+}
+
+#[cfg(feature = "sys-msx")]
+const _: () = {
+    assert!(MSX_KB_ROWS == wasmulator_msx::ppi::MSX_KB_ROWS);
+    assert!(MSX_KB_COLS == wasmulator_msx::ppi::MSX_KB_COLS);
+};
+
+#[cfg(feature = "sys-snes")]
+const _: () = {
+    use wasmulator_snes::layer_mask as up;
+    assert!(snes_layer_mask::BG1 == up::BG1);
+    assert!(snes_layer_mask::BG2 == up::BG2);
+    assert!(snes_layer_mask::BG3 == up::BG3);
+    assert!(snes_layer_mask::BG4 == up::BG4);
+    assert!(snes_layer_mask::OBJ == up::OBJ);
+    assert!(snes_layer_mask::ALL == up::ALL);
+};
+
+#[cfg(feature = "sys-nds")]
+const _: () = {
+    use wasmulator_nds::layer_mask as up;
+    assert!(nds_layer_mask::BG0 == up::BG0);
+    assert!(nds_layer_mask::BG1 == up::BG1);
+    assert!(nds_layer_mask::BG2 == up::BG2);
+    assert!(nds_layer_mask::BG3 == up::BG3);
+    assert!(nds_layer_mask::OBJ == up::OBJ);
+    assert!(nds_layer_mask::ALL == up::ALL);
+};
 
 /// Interactive TUI panel identifiers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -192,16 +246,20 @@ impl TuiApp {
             .input_ports
             .iter()
             .any(|p| matches!(p.kind, InputDeviceKind::KeyboardMatrix { .. }));
+        #[cfg(feature = "sys-msx")]
         let keyboard_layout = machine
             .as_any()
             .downcast_ref::<MsxMachine>()
             .map(|msx| msx.config().profile.default_keyboard_layout())
             .unwrap_or(KeyboardLayout::Intl);
+        #[cfg(not(feature = "sys-msx"))]
+        let keyboard_layout = KeyboardLayout::Intl;
         let has_snes_mouse = desc.id == SystemId::Snes
             || desc
                 .input_ports
                 .iter()
                 .any(|p| matches!(p.kind, InputDeviceKind::Pointer { relative: true, .. }));
+        #[cfg(feature = "sys-snes")]
         let (snes_mouse_mode, snes_mouse_port, snes_layer_mask) = machine
             .as_any()
             .downcast_ref::<SnesMachine>()
@@ -214,11 +272,16 @@ impl TuiApp {
                 )
             })
             .unwrap_or((false, 0, snes_layer_mask::ALL));
+        #[cfg(not(feature = "sys-snes"))]
+        let (snes_mouse_mode, snes_mouse_port, snes_layer_mask) = (false, 0, snes_layer_mask::ALL);
+        #[cfg(feature = "sys-nds")]
         let (nds_layer_mask_a, nds_layer_mask_b) = machine
             .as_any()
             .downcast_ref::<NdsMachine>()
             .map(|nds| (nds.ppu_layer_mask(false), nds.ppu_layer_mask(true)))
             .unwrap_or((nds_layer_mask::ALL, nds_layer_mask::ALL));
+        #[cfg(not(feature = "sys-nds"))]
+        let (nds_layer_mask_a, nds_layer_mask_b) = (nds_layer_mask::ALL, nds_layer_mask::ALL);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -307,6 +370,7 @@ impl TuiApp {
     /// Refreshes Panel 2/3/4 inspector data via `DebugInspector`.
     pub fn refresh_inspector_cache(&mut self) {
         let system = self.machine.descriptor().id;
+        #[cfg(feature = "sys-snes")]
         let coproc_name = self
             .machine
             .as_any()
@@ -324,7 +388,10 @@ impl TuiApp {
                     None
                 }
             });
+        #[cfg(not(feature = "sys-snes"))]
+        let coproc_name: Option<String> = None;
 
+        #[cfg(feature = "sys-nds")]
         if let Some(nds) = self.machine.as_any().downcast_ref::<NdsMachine>() {
             self.nds_layer_mask_a = nds.ppu_layer_mask(false);
             self.nds_layer_mask_b = nds.ppu_layer_mask(true);
@@ -625,24 +692,33 @@ impl TuiApp {
 
     /// Toggles an individual SNES PPU background/sprite debug visibility layer (`BG1..BG4`/`OBJ`).
     pub fn toggle_snes_layer(&mut self, bit: u8) {
-        let Some(snes) = self.machine.as_any_mut().downcast_mut::<SnesMachine>() else {
+        #[cfg(feature = "sys-snes")]
+        {
+            let Some(snes) = self.machine.as_any_mut().downcast_mut::<SnesMachine>() else {
+                self.status_message =
+                    String::from("BG/OBJ layer toggles are only available on SNES");
+                return;
+            };
+            let next = snes.ppu_layer_mask() ^ bit;
+            snes.set_ppu_layer_mask(next);
+            self.snes_layer_mask = next;
+            let label = match bit {
+                snes_layer_mask::BG1 => "BG1",
+                snes_layer_mask::BG2 => "BG2",
+                snes_layer_mask::BG3 => "BG3",
+                snes_layer_mask::BG4 => "BG4",
+                snes_layer_mask::OBJ => "OBJ",
+                _ => "Layer",
+            };
+            let state = if (next & bit) != 0 { "ON" } else { "OFF" };
+            self.refresh_inspector_cache();
+            self.status_message = format!("SNES {label} {state} (mask=0x{next:02X})");
+        }
+        #[cfg(not(feature = "sys-snes"))]
+        {
+            let _ = bit;
             self.status_message = String::from("BG/OBJ layer toggles are only available on SNES");
-            return;
-        };
-        let next = snes.ppu_layer_mask() ^ bit;
-        snes.set_ppu_layer_mask(next);
-        self.snes_layer_mask = next;
-        let label = match bit {
-            snes_layer_mask::BG1 => "BG1",
-            snes_layer_mask::BG2 => "BG2",
-            snes_layer_mask::BG3 => "BG3",
-            snes_layer_mask::BG4 => "BG4",
-            snes_layer_mask::OBJ => "OBJ",
-            _ => "Layer",
-        };
-        let state = if (next & bit) != 0 { "ON" } else { "OFF" };
-        self.refresh_inspector_cache();
-        self.status_message = format!("SNES {label} {state} (mask=0x{next:02X})");
+        }
     }
 
     /// Toggles SNES Mouse emulation mode (`Arrows`/`z`/`x` + terminal mouse -> SNES Mouse port).
@@ -656,6 +732,7 @@ impl TuiApp {
         self.mouse_delta_y = 0;
         self.mouse_button_hold = [0; 2];
         self.last_mouse_pos = None;
+        #[cfg(feature = "sys-snes")]
         if let Some(snes) = self.machine.as_any_mut().downcast_mut::<SnesMachine>() {
             if self.snes_mouse_mode {
                 snes.set_mouse_port(Some(self.snes_mouse_port));
@@ -679,6 +756,7 @@ impl TuiApp {
             return;
         }
         self.snes_mouse_port = if self.snes_mouse_port == 0 { 1 } else { 0 };
+        #[cfg(feature = "sys-snes")]
         if self.snes_mouse_mode {
             if let Some(snes) = self.machine.as_any_mut().downcast_mut::<SnesMachine>() {
                 snes.set_mouse_port(Some(self.snes_mouse_port));
@@ -689,30 +767,39 @@ impl TuiApp {
 
     /// Toggles an individual NDS 2D Engine A (Main) or Engine B (Sub) BG0..BG3/OBJ debug layer.
     pub fn toggle_nds_layer(&mut self, engine_b: bool, bit: u8) {
-        let Some(nds) = self.machine.as_any_mut().downcast_mut::<NdsMachine>() else {
+        #[cfg(feature = "sys-nds")]
+        {
+            let Some(nds) = self.machine.as_any_mut().downcast_mut::<NdsMachine>() else {
+                self.status_message =
+                    String::from("NDS BG/OBJ layer toggles are only available on NDS");
+                return;
+            };
+            let next = nds.ppu_layer_mask(engine_b) ^ bit;
+            nds.set_ppu_layer_mask(engine_b, next);
+            if engine_b {
+                self.nds_layer_mask_b = next;
+            } else {
+                self.nds_layer_mask_a = next;
+            }
+            let eng = if engine_b { "Sub" } else { "Main" };
+            let label = match bit {
+                nds_layer_mask::BG0 => "BG0",
+                nds_layer_mask::BG1 => "BG1",
+                nds_layer_mask::BG2 => "BG2",
+                nds_layer_mask::BG3 => "BG3",
+                nds_layer_mask::OBJ => "OBJ",
+                _ => "Layer",
+            };
+            let state = if (next & bit) != 0 { "ON" } else { "OFF" };
+            self.refresh_inspector_cache();
+            self.status_message = format!("NDS {eng} {label} {state} (mask=0x{next:02X})");
+        }
+        #[cfg(not(feature = "sys-nds"))]
+        {
+            let _ = (engine_b, bit);
             self.status_message =
                 String::from("NDS BG/OBJ layer toggles are only available on NDS");
-            return;
-        };
-        let next = nds.ppu_layer_mask(engine_b) ^ bit;
-        nds.set_ppu_layer_mask(engine_b, next);
-        if engine_b {
-            self.nds_layer_mask_b = next;
-        } else {
-            self.nds_layer_mask_a = next;
         }
-        let eng = if engine_b { "Sub" } else { "Main" };
-        let label = match bit {
-            nds_layer_mask::BG0 => "BG0",
-            nds_layer_mask::BG1 => "BG1",
-            nds_layer_mask::BG2 => "BG2",
-            nds_layer_mask::BG3 => "BG3",
-            nds_layer_mask::OBJ => "OBJ",
-            _ => "Layer",
-        };
-        let state = if (next & bit) != 0 { "ON" } else { "OFF" };
-        self.refresh_inspector_cache();
-        self.status_message = format!("NDS {eng} {label} {state} (mask=0x{next:02X})");
     }
 
     /// Toggles NDS dual-screen compositing between Stacked (`256×384`) and Side-by-Side (`512×192`).
@@ -920,6 +1007,7 @@ impl TuiApp {
     }
 
     /// Pulses an MSX physical keyboard matrix key (plus optional Shift) for 6 frames.
+    #[cfg(feature = "sys-msx")]
     pub fn press_msx_key(&mut self, key: MsxKey, shift: bool) {
         let (row, col) = key.matrix_position(self.keyboard_layout);
         if (row as usize) < MSX_KB_ROWS && (col as usize) < MSX_KB_COLS {
@@ -993,58 +1081,81 @@ impl TuiApp {
 
     /// Rewinds the MSX cassette deck to the start of the `.cas` tape (block 0).
     pub fn cassette_rewind(&mut self) {
-        let Some(msx) = self.machine.as_any_mut().downcast_mut::<MsxMachine>() else {
-            self.status_message = String::from("Cassette controls are only available on MSX");
-            return;
-        };
-        if !msx.bus().cassette.is_loaded() {
-            self.status_message = String::from("Cassette: no .cas image loaded");
-            return;
+        #[cfg(feature = "sys-msx")]
+        {
+            let Some(msx) = self.machine.as_any_mut().downcast_mut::<MsxMachine>() else {
+                self.status_message = String::from("Cassette controls are only available on MSX");
+                return;
+            };
+            if !msx.bus().cassette.is_loaded() {
+                self.status_message = String::from("Cassette: no .cas image loaded");
+                return;
+            }
+            msx.cassette_rewind();
+            let count = msx.bus().cassette.block_count();
+            let total = msx.bus().cassette.total_bytes();
+            self.status_message = format!("Cassette rewound: block 0/{count} (0/{total} B)");
         }
-        msx.cassette_rewind();
-        let count = msx.bus().cassette.block_count();
-        let total = msx.bus().cassette.total_bytes();
-        self.status_message = format!("Cassette rewound: block 0/{count} (0/{total} B)");
+        #[cfg(not(feature = "sys-msx"))]
+        {
+            self.status_message = String::from("Cassette controls are only available on MSX");
+        }
     }
 
     /// Fast-forwards the MSX cassette deck to the next `.cas` tape block.
     pub fn cassette_fast_forward(&mut self) {
-        let Some(msx) = self.machine.as_any_mut().downcast_mut::<MsxMachine>() else {
-            self.status_message = String::from("Cassette controls are only available on MSX");
-            return;
-        };
-        if !msx.bus().cassette.is_loaded() {
-            self.status_message = String::from("Cassette: no .cas image loaded");
-            return;
+        #[cfg(feature = "sys-msx")]
+        {
+            let Some(msx) = self.machine.as_any_mut().downcast_mut::<MsxMachine>() else {
+                self.status_message = String::from("Cassette controls are only available on MSX");
+                return;
+            };
+            if !msx.bus().cassette.is_loaded() {
+                self.status_message = String::from("Cassette: no .cas image loaded");
+                return;
+            }
+            msx.cassette_fast_forward();
+            let idx = msx.bus().cassette.current_block_index();
+            let count = msx.bus().cassette.block_count();
+            let pos = msx.bus().cassette.position_bytes();
+            let total = msx.bus().cassette.total_bytes();
+            self.status_message = format!("Cassette FF: block {idx}/{count} ({pos}/{total} B)");
         }
-        msx.cassette_fast_forward();
-        let idx = msx.bus().cassette.current_block_index();
-        let count = msx.bus().cassette.block_count();
-        let pos = msx.bus().cassette.position_bytes();
-        let total = msx.bus().cassette.total_bytes();
-        self.status_message = format!("Cassette FF: block {idx}/{count} ({pos}/{total} B)");
+        #[cfg(not(feature = "sys-msx"))]
+        {
+            self.status_message = String::from("Cassette controls are only available on MSX");
+        }
     }
 
     /// Seeks the MSX cassette deck directly to `block_index`.
     pub fn cassette_seek(&mut self, block_index: usize) -> bool {
-        let Some(msx) = self.machine.as_any_mut().downcast_mut::<MsxMachine>() else {
+        #[cfg(feature = "sys-msx")]
+        {
+            let Some(msx) = self.machine.as_any_mut().downcast_mut::<MsxMachine>() else {
+                self.status_message = String::from("Cassette controls are only available on MSX");
+                return false;
+            };
+            if !msx.bus().cassette.is_loaded() {
+                self.status_message = String::from("Cassette: no .cas image loaded");
+                return false;
+            }
+            let ok = msx.cassette_seek(block_index);
+            let idx = msx.bus().cassette.current_block_index();
+            let count = msx.bus().cassette.block_count();
+            if ok {
+                self.status_message = format!("Cassette seek: block {idx}/{count}");
+            } else {
+                self.status_message =
+                    format!("Cassette seek failed: block {block_index} out of range (0..{count})");
+            }
+            ok
+        }
+        #[cfg(not(feature = "sys-msx"))]
+        {
+            let _ = block_index;
             self.status_message = String::from("Cassette controls are only available on MSX");
-            return false;
-        };
-        if !msx.bus().cassette.is_loaded() {
-            self.status_message = String::from("Cassette: no .cas image loaded");
-            return false;
+            false
         }
-        let ok = msx.cassette_seek(block_index);
-        let idx = msx.bus().cassette.current_block_index();
-        let count = msx.bus().cassette.block_count();
-        if ok {
-            self.status_message = format!("Cassette seek: block {idx}/{count}");
-        } else {
-            self.status_message =
-                format!("Cassette seek failed: block {block_index} out of range (0..{count})");
-        }
-        ok
     }
 
     fn toggle_pause(&mut self) {
@@ -1068,7 +1179,7 @@ impl TuiApp {
         if self.machine.descriptor().id == SystemId::Nds && self.nds_lid_closed {
             mask |= button_bits::LID;
         }
-        self.current_input.pad0_buttons = mask;
+        self.current_input.pad_buttons[0] = mask;
         self.current_input.keyboard_layout = self.keyboard_layout as u8;
         self.current_input.keyboard_matrix = [0u8; 16];
         for (row, cols) in self.key_hold_frames.iter().enumerate() {
@@ -1125,6 +1236,7 @@ impl TuiApp {
         }
     }
 
+    #[cfg(feature = "sys-msx")]
     fn handle_msx_captured_key(&mut self, key: KeyEvent) {
         let alt_special = is_alt_special_msx_chord(key.code, key.modifiers);
         if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1203,6 +1315,7 @@ impl TuiApp {
 
         // Route all keys directly to the guest keyboard matrix when MSX capture mode is active.
         if self.has_keyboard && self.keyboard_capture {
+            #[cfg(feature = "sys-msx")]
             self.handle_msx_captured_key(key);
             return Ok(());
         }
@@ -1403,6 +1516,7 @@ impl TuiApp {
             // Execution controls: Space passes through to MSX Space on MSX, pauses on NES; `p`/F2 pause everywhere.
             KeyCode::Char(' ') => {
                 if is_msx {
+                    #[cfg(feature = "sys-msx")]
                     self.press_msx_key(MsxKey::Space, false);
                 } else {
                     self.toggle_pause();
@@ -1534,6 +1648,7 @@ impl TuiApp {
                     self.mouse_delta_y = self.mouse_delta_y.saturating_sub(step);
                 } else {
                     self.press_gamepad_bit(button_bits::UP.trailing_zeros() as usize);
+                    #[cfg(feature = "sys-msx")]
                     if is_msx {
                         self.press_msx_key(MsxKey::Up, false);
                     }
@@ -1549,6 +1664,7 @@ impl TuiApp {
                     self.mouse_delta_y = self.mouse_delta_y.saturating_add(step);
                 } else {
                     self.press_gamepad_bit(button_bits::DOWN.trailing_zeros() as usize);
+                    #[cfg(feature = "sys-msx")]
                     if is_msx {
                         self.press_msx_key(MsxKey::Down, false);
                     }
@@ -1564,6 +1680,7 @@ impl TuiApp {
                     self.mouse_delta_x = self.mouse_delta_x.saturating_sub(step);
                 } else {
                     self.press_gamepad_bit(button_bits::LEFT.trailing_zeros() as usize);
+                    #[cfg(feature = "sys-msx")]
                     if is_msx {
                         self.press_msx_key(MsxKey::Left, false);
                     }
@@ -1579,6 +1696,7 @@ impl TuiApp {
                     self.mouse_delta_x = self.mouse_delta_x.saturating_add(step);
                 } else {
                     self.press_gamepad_bit(button_bits::RIGHT.trailing_zeros() as usize);
+                    #[cfg(feature = "sys-msx")]
                     if is_msx {
                         self.press_msx_key(MsxKey::Right, false);
                     }
@@ -1616,6 +1734,7 @@ impl TuiApp {
             KeyCode::Char('K') if is_nds => self.toggle_nds_mic_blow_latch(),
             KeyCode::Enter => {
                 self.press_gamepad_bit(button_bits::START.trailing_zeros() as usize);
+                #[cfg(feature = "sys-msx")]
                 if is_msx {
                     self.press_msx_key(MsxKey::Return, false);
                 }
@@ -1715,6 +1834,7 @@ impl TuiApp {
     }
 }
 
+#[cfg(feature = "sys-msx")]
 fn is_alt_special_msx_chord(code: KeyCode, modifiers: KeyModifiers) -> bool {
     modifiers.contains(KeyModifiers::ALT)
         && matches!(
@@ -1732,6 +1852,7 @@ fn is_alt_special_msx_chord(code: KeyCode, modifiers: KeyModifiers) -> bool {
 /// - `Caps`: `CapsLock`, `Alt+C`
 /// - `Stop`: `Pause`, `Alt+X`
 /// - `Select`: `End`, `Alt+S`
+#[cfg(feature = "sys-msx")]
 pub fn map_crossterm_to_msx_key(
     code: KeyCode,
     modifiers: KeyModifiers,
@@ -1963,6 +2084,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sys-msx")]
     #[test]
     fn msx_tui_space_passthrough_pause_and_korean_default_layout() {
         use wasmulator_msx::{MsxConfig, MsxProfile};
@@ -2024,6 +2146,7 @@ mod tests {
         assert!(app.running);
     }
 
+    #[cfg(feature = "sys-msx")]
     #[test]
     fn msx_tui_special_keys_and_jis_punctuation_mapping() {
         use wasmulator_msx::{MsxConfig, MsxProfile};
@@ -2168,6 +2291,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sys-msx")]
     #[test]
     fn msx_tui_floppy_hotswap_eject_and_cassette_controls() {
         use wasmulator_core_api::Machine;

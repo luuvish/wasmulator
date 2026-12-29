@@ -418,6 +418,7 @@ impl Machine for NesMachine {
             gpu_command_bytes: 0,
             video_updated: ctx.present_video,
             persistent_dirty,
+            rumble: [[0; 2]; 4],
         })
     }
 

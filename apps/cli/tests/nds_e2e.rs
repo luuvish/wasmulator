@@ -14,6 +14,8 @@
 //!   3D GX telemetry, Main/Sub BG/OBJ layer toggles, 13-button pad (incl. Lid), Touch & Mic Blow
 //! - >64 MiB (96 MiB sparse) chunked `FileBlockStorage` streaming through 64 KiB LRU without OOM.
 
+#![cfg(feature = "sys-nds")]
+
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1144,7 +1146,7 @@ fn nds_e2e_tui_dual_screen_arm9_arm7_3d_telemetry_layers_and_inputs() {
         app.handle_key(KeyEvent::from(code)).unwrap();
         app.step_frame().unwrap();
         assert_ne!(
-            app.current_input.pad0_buttons & expected_bit,
+            app.current_input.pad_buttons[0] & expected_bit,
             0,
             "NDS pad bit 0x{expected_bit:X} must activate for {code:?}"
         );
@@ -1153,10 +1155,10 @@ fn nds_e2e_tui_dual_screen_arm9_arm7_3d_telemetry_layers_and_inputs() {
     // 13th button: Lid Close (`l`)
     app.handle_key(KeyEvent::from(KeyCode::Char('l'))).unwrap();
     app.step_frame().unwrap();
-    assert_ne!(app.current_input.pad0_buttons & button_bits::LID, 0);
+    assert_ne!(app.current_input.pad_buttons[0] & button_bits::LID, 0);
     app.handle_key(KeyEvent::from(KeyCode::Char('l'))).unwrap();
     app.step_frame().unwrap();
-    assert_eq!(app.current_input.pad0_buttons & button_bits::LID, 0);
+    assert_eq!(app.current_input.pad_buttons[0] & button_bits::LID, 0);
 
     // Synthetic Touch (`t` + `Shift+Right` / `Shift+Down`)
     app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT))

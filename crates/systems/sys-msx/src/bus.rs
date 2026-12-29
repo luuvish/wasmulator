@@ -115,8 +115,8 @@ impl MsxJoystickPorts {
     /// Updates live 2P gamepad and relative MSX Mouse state from a host [`InputFrame`].
     #[inline]
     pub fn update_from_input_frame(&mut self, frame: &InputFrame) {
-        self.pad_low[0] = pack_msx_pad_active_low(frame.pad0_buttons);
-        self.pad_low[1] = pack_msx_pad_active_low(frame.pad1_buttons);
+        self.pad_low[0] = pack_msx_pad_active_low(frame.pad_buttons[0]);
+        self.pad_low[1] = pack_msx_pad_active_low(frame.pad_buttons[1]);
 
         let active = (frame.pointer_flags & pointer_flags::ACTIVE) != 0;
         self.pointer_active = active;

@@ -1531,8 +1531,8 @@ mod tests {
         .unwrap();
 
         let mut inputs = vec![InputFrame::neutral(); 20];
-        inputs[5].pad0_buttons = button_bits::A;
-        inputs[12].pad0_buttons = button_bits::START;
+        inputs[5].pad_buttons[0] = button_bits::A;
+        inputs[12].pad_buttons[0] = button_bits::START;
 
         let launch = MachineLaunchConfig::new(SystemId::Nes, Some(rom_path));
         let outcomes = run_determinism_checks(&MockFactory, &launch, &inputs, 20, 10, 6).unwrap();

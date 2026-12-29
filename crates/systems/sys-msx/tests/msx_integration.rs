@@ -1595,7 +1595,7 @@ fn z80_keyboard_matrix_layouts_gamepads_and_msx_mouse_protocol() {
     inp.set_matrix_key(kr_r, kr_c, true);
     inp.set_matrix_key(hj_r, hj_c, true);
     inp.set_matrix_key(q_r, q_c, true);
-    inp.pad1_buttons = button_bits::UP | button_bits::A;
+    inp.pad_buttons[1] = button_bits::UP | button_bits::A;
     inp.pointer_flags = pointer_flags::ACTIVE | pointer_flags::RELATIVE;
     inp.pointer_x = 18; // right +18 -> MSX mouse raw X = -18
     inp.pointer_y = -25; // up -25 -> MSX mouse raw Y = +25
@@ -1756,7 +1756,7 @@ fn savestate_all_15_sections_split_run_and_rewind_bit_exact_determinism() {
         .map(|i| {
             let mut f = InputFrame::neutral();
             if i % 3 == 0 {
-                f.pad0_buttons = button_bits::A;
+                f.pad_buttons[0] = button_bits::A;
             }
             f
         })
@@ -2023,7 +2023,7 @@ fn cheat_engine_debug_inspector_breakpoints_trace_and_wasm_export() {
     // 4. WasmulatorMsx Hybrid ABI end-to-end verification
     let mut wasm_msx = WasmulatorMsx::new();
     assert!(wasm_msx.descriptor_json().contains("\"MSX\""));
-    assert_eq!(wasm_msx.input_buffer_len(), 64);
+    assert_eq!(wasm_msx.input_buffer_len(), 128);
     assert_eq!(wasm_msx.video_buffer_len(0), 512 * 424 * 4);
     wasm_msx.mount_firmware(firmware_ids::MAIN, &bios).unwrap();
     wasm_msx.set_msx_profile("korean-msx2plus", "pal");

@@ -1057,9 +1057,9 @@ fn savestate_split_run_and_rewind_roundtrip_determinism() {
         .map(|i| {
             let mut f = InputFrame::neutral();
             if (10..20).contains(&i) {
-                f.pad0_buttons = button_bits::DOWN;
+                f.pad_buttons[0] = button_bits::DOWN;
             } else if i == 25 {
-                f.pad0_buttons = button_bits::START;
+                f.pad_buttons[0] = button_bits::START;
             }
             f
         })

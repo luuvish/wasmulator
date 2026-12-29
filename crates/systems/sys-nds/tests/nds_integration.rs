@@ -867,7 +867,7 @@ fn touch_mic_lid_and_ards_cheats() {
 
     // Frame 1: Pad A|X|Y|LID, Display 1 touch at (160, 112), Live Mic = 180
     let mut inp = InputFrame::neutral();
-    inp.pad0_buttons = button_bits::A | button_bits::X | button_bits::Y | button_bits::LID;
+    inp.pad_buttons[0] = button_bits::A | button_bits::X | button_bits::Y | button_bits::LID;
     inp.pointer_x = 160;
     inp.pointer_y = 112;
     inp.pointer_flags = pointer_flags::ACTIVE | (1 << pointer_flags::DISPLAY_ID_SHIFT);

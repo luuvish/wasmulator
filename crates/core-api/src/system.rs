@@ -110,7 +110,7 @@ impl SystemDescriptor {
 /// Static metadata for a display output screen.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DisplayDescriptor {
-    /// `0` = primary display, `1` = secondary display (e.g. NDS bottom screen).
+    /// `0` = primary display, `1` = secondary display (e.g. NDS bottom screen or Dreamcast VMU `48×32` LCD).
     pub id: u8,
     pub label: &'static str,
     pub max_width: u16,
@@ -130,7 +130,7 @@ pub struct DisplayDescriptor {
 /// Descriptor for a single digital button on a gamepad port.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ButtonDescriptor {
-    /// Bit index (`0..32`) inside [`crate::InputFrame::pad0_buttons`] or `pad1_buttons`.
+    /// Bit index (`0..32`) inside [`crate::InputFrame::pad_buttons`]`[port]`.
     pub bit: u8,
     /// Stable programmatic identifier (e.g. `"up"`, `"a"`, `"start"`).
     pub id: &'static str,
@@ -141,7 +141,7 @@ pub struct ButtonDescriptor {
 /// Descriptor for an analog axis on a gamepad port.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AxisDescriptor {
-    /// Axis index (`0` = LX, `1` = LY, `2` = RX, `3` = RY).
+    /// Axis index (`0` = LX, `1` = LY, `2` = RX, `3` = RY, `4` = LT, `5` = RT).
     pub index: u8,
     pub id: &'static str,
     pub label: &'static str,
@@ -241,6 +241,9 @@ pub struct FrameStats {
     pub gpu_command_bytes: u32,
     pub video_updated: bool,
     pub persistent_dirty: bool,
+    /// Per-port haptic rumble motor intensities (`[low_motor, high_motor]` in `0..=255` for ports `0..4`).
+    #[serde(default)]
+    pub rumble: [[u8; 2]; 4],
 }
 
 /// Telemetry returned by [`crate::Machine::step_cycles`] and [`crate::Machine::step_instruction`].
@@ -398,5 +401,11 @@ mod tests {
         };
         assert!((desc.native_fps() - 60.0988).abs() < 0.001);
         assert_eq!(desc.input_ports.len(), 4);
+    }
+
+    #[test]
+    fn frame_stats_rumble_defaults_to_zero() {
+        let stats = FrameStats::default();
+        assert_eq!(stats.rumble, [[0, 0]; 4]);
     }
 }

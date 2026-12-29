@@ -5,18 +5,19 @@ use std::fs;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::{
-    FrameContext, InputFrame, Machine, MemoryBlockStorage, NullAudioSink, SystemId,
-};
-use wasmulator_nds::profile::media_slots as nds_media_slots;
-use wasmulator_snes::profile::media_slots as snes_media_slots;
+use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink};
+#[cfg(any(feature = "sys-snes", feature = "sys-nds"))]
+use wasmulator_core_api::{MemoryBlockStorage, SystemId};
 
 use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, BenchArgs};
 use crate::error::CliError;
-use crate::factory::{
-    build_nds_bench_smoke_rom, build_snes_bench_smoke_rom, mount_launch_assets,
-    normalize_firmware_slot_id, open_growable_save_storage, MachineFactory, MachineLaunchConfig,
-};
+#[cfg(feature = "sys-nds")]
+use crate::factory::{build_nds_bench_smoke_rom, nds_media_slots};
+#[cfg(feature = "sys-snes")]
+use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
+use crate::factory::{mount_launch_assets, MachineFactory, MachineLaunchConfig};
+#[cfg(any(feature = "sys-snes", feature = "sys-nds"))]
+use crate::factory::{normalize_firmware_slot_id, open_growable_save_storage};
 use crate::media_io::hash_framebuffer;
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
 
@@ -96,57 +97,78 @@ pub fn execute_bench(
 
     // Support `wasmulator bench --system snes` and `wasmulator bench --system nds` without
     // requiring an external ROM path by mounting clean-room synthetic homebrew smoke ROMs.
+    #[cfg(feature = "sys-snes")]
     let use_snes_smoke = system == SystemId::Snes
         && config.media_path.is_none()
         && !config
             .extra_media_slots
             .iter()
             .any(|&(slot, _)| slot == snes_media_slots::CARTRIDGE);
+    #[cfg(not(feature = "sys-snes"))]
+    let use_snes_smoke = false;
+
+    #[cfg(feature = "sys-nds")]
     let use_nds_smoke = system == SystemId::Nds
         && config.media_path.is_none()
         && !config
             .extra_media_slots
             .iter()
             .any(|&(slot, _)| slot == nds_media_slots::GAME_CARD);
+    #[cfg(not(feature = "sys-nds"))]
+    let use_nds_smoke = false;
 
     let media_label = if use_snes_smoke {
-        for (raw_slot_id, path) in &config.bios_slots {
-            let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
-            let data = fs::read(path)?;
-            machine.mount_firmware(&slot_id, data)?;
-        }
-        machine.mount_media(
-            snes_media_slots::CARTRIDGE,
-            Box::new(MemoryBlockStorage::new_read_only(
-                build_snes_bench_smoke_rom(),
-            )),
-        )?;
-        for (slot_id, path) in &config.extra_media_slots {
-            if *slot_id == snes_media_slots::BATTERY_SRAM {
-                let store = open_growable_save_storage(path, config.writable_file_backing)?;
-                machine.mount_media(*slot_id, store)?;
+        #[cfg(feature = "sys-snes")]
+        {
+            for (raw_slot_id, path) in &config.bios_slots {
+                let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
+                let data = fs::read(path)?;
+                machine.mount_firmware(&slot_id, data)?;
             }
+            machine.mount_media(
+                snes_media_slots::CARTRIDGE,
+                Box::new(MemoryBlockStorage::new_read_only(
+                    build_snes_bench_smoke_rom(),
+                )),
+            )?;
+            for (slot_id, path) in &config.extra_media_slots {
+                if *slot_id == snes_media_slots::BATTERY_SRAM {
+                    let store = open_growable_save_storage(path, config.writable_file_backing)?;
+                    machine.mount_media(*slot_id, store)?;
+                }
+            }
+            String::from("snes-synthetic-smoke.sfc")
         }
-        String::from("snes-synthetic-smoke.sfc")
+        #[cfg(not(feature = "sys-snes"))]
+        {
+            unreachable!()
+        }
     } else if use_nds_smoke {
-        for (raw_slot_id, path) in &config.bios_slots {
-            let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
-            let data = fs::read(path)?;
-            machine.mount_firmware(&slot_id, data)?;
-        }
-        machine.mount_media(
-            nds_media_slots::GAME_CARD,
-            Box::new(MemoryBlockStorage::new_read_only(
-                build_nds_bench_smoke_rom(),
-            )),
-        )?;
-        for (slot_id, path) in &config.extra_media_slots {
-            if *slot_id == nds_media_slots::SAVE_BACKUP {
-                let store = open_growable_save_storage(path, config.writable_file_backing)?;
-                machine.mount_media(*slot_id, store)?;
+        #[cfg(feature = "sys-nds")]
+        {
+            for (raw_slot_id, path) in &config.bios_slots {
+                let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
+                let data = fs::read(path)?;
+                machine.mount_firmware(&slot_id, data)?;
             }
+            machine.mount_media(
+                nds_media_slots::GAME_CARD,
+                Box::new(MemoryBlockStorage::new_read_only(
+                    build_nds_bench_smoke_rom(),
+                )),
+            )?;
+            for (slot_id, path) in &config.extra_media_slots {
+                if *slot_id == nds_media_slots::SAVE_BACKUP {
+                    let store = open_growable_save_storage(path, config.writable_file_backing)?;
+                    machine.mount_media(*slot_id, store)?;
+                }
+            }
+            String::from("nds-synthetic-smoke.nds")
         }
-        String::from("nds-synthetic-smoke.nds")
+        #[cfg(not(feature = "sys-nds"))]
+        {
+            unreachable!()
+        }
     } else {
         mount_launch_assets(&mut *machine, &config)?;
         config.media_display_label()
@@ -246,6 +268,7 @@ pub fn bench_machine(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "sys-snes", feature = "sys-nds"))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
 
@@ -276,6 +299,7 @@ mod tests {
         assert_eq!(json.get("frames").and_then(|v| v.as_u64()), Some(30));
     }
 
+    #[cfg(feature = "sys-snes")]
     #[test]
     fn execute_bench_snes_synthetic_smoke_fallback() {
         let factory = DefaultMachineFactory;
@@ -297,6 +321,7 @@ mod tests {
         assert_ne!(report.final_frame_hash, "0000000000000000");
     }
 
+    #[cfg(feature = "sys-nds")]
     #[test]
     fn execute_bench_nds_synthetic_smoke_fallback() {
         let factory = DefaultMachineFactory;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! End-to-end integration tests wiring `wasmulator-cli` against the real `wasmulator-nes` core.
 
+#![cfg(feature = "sys-nes")]
+
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};

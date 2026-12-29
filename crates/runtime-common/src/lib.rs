@@ -23,8 +23,8 @@ pub use fastmem::{
 pub use hash::{crc32c, sha256, xxhash64, Crc32cHasher, Sha256};
 pub use movie::{
     export_jsonl, import_jsonl, MovieError, WmovHeader, WmovMovie, WmovPlayer, WmovRun,
-    WMOV_FLAG_HAS_CHEATS, WMOV_FLAG_HAS_INITIAL_STATE, WMOV_FORMAT_VERSION, WMOV_HEADER_LEN,
-    WMOV_MAGIC,
+    WMOV_FLAG_HAS_CHEATS, WMOV_FLAG_HAS_INITIAL_STATE, WMOV_FORMAT_VERSION, WMOV_FORMAT_VERSION_V1,
+    WMOV_HEADER_LEN, WMOV_MAGIC,
 };
 pub use rewind::{
     RewindBuffer, RewindConfig, RewindError, RewindStats, DEFAULT_REWIND_MAX_BYTES,

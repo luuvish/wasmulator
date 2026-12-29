@@ -13,7 +13,12 @@ name = "wasmulator"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["all-systems"]
+sys-nes = ["dep:wasmulator-nes"]
+sys-msx = ["dep:wasmulator-msx"]
+sys-snes = ["dep:wasmulator-snes"]
+sys-nds = ["dep:wasmulator-nds"]
+all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds"]
 # Opt-in live native audio playback for `wasmulator tui`. Disabled by default so
 # headless CI builds carry zero OS audio library dependencies.
 tui-audio = ["dep:cpal"]
@@ -21,10 +26,10 @@ tui-audio = ["dep:cpal"]
 [dependencies]
 wasmulator-core-api = { workspace = true }
 wasmulator-runtime-common = { workspace = true }
-wasmulator-nes = { workspace = true }
-wasmulator-msx = { workspace = true }
-wasmulator-snes = { workspace = true }
-wasmulator-nds = { workspace = true }
+wasmulator-nes = { workspace = true, optional = true }
+wasmulator-msx = { workspace = true, optional = true }
+wasmulator-snes = { workspace = true, optional = true }
+wasmulator-nds = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 miniz_oxide = { workspace = true }
