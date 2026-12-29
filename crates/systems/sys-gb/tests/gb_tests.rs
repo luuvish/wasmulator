@@ -724,6 +724,160 @@ fn mbc30_huc1_mmm01_and_sgb_hook_contracts() {
     assert_eq!(&pkts[0][1..], &[0u8; 15]);
 }
 
+#[test]
+fn battery_growable_flush_standalone_rtc_import_and_rtc_tick_dirty() {
+    use std::sync::{Arc, Mutex};
+    use wasmulator_core_api::{BlockStorage, StorageError};
+
+    /// Clean-room growable writable `BlockStorage` mirroring CLI's `GrowableFileBlockStorage`
+    /// (starts at 0 bytes and expands on `write_at`).
+    struct GrowableMemStorage {
+        buf: Arc<Mutex<Vec<u8>>>,
+        flushes: Arc<Mutex<u32>>,
+    }
+
+    impl BlockStorage for GrowableMemStorage {
+        fn len(&self) -> u64 {
+            self.buf.lock().unwrap().len() as u64
+        }
+
+        fn is_writable(&self) -> bool {
+            true
+        }
+
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, StorageError> {
+            let b = self.buf.lock().unwrap();
+            let off = offset as usize;
+            if off >= b.len() {
+                return Ok(0);
+            }
+            let n = out.len().min(b.len() - off);
+            out[..n].copy_from_slice(&b[off..off + n]);
+            Ok(n)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, StorageError> {
+            let mut b = self.buf.lock().unwrap();
+            let off = offset as usize;
+            let end = off + data.len();
+            if b.len() < end {
+                b.resize(end, 0);
+            }
+            b[off..end].copy_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> Result<(), StorageError> {
+            *self.flushes.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    // MBC3 + Timer + RAM + Battery ($10, 32 KiB SRAM).
+    // Program writes $C3 to SRAM $A000 and then spins indefinitely without touching SRAM again.
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0x3E, 0x0A, 0xEA, 0x00, 0x00, // RAMG = $0A (enable SRAM/RTC)
+        0x3E, 0x00, 0xEA, 0x00, 0x40, // Select SRAM bank 0
+        0x3E, 0xC3, 0xEA, 0x00, 0xA0, // ($A000) = $C3
+        0x18, 0xFE,                   // JR self (idle spin; only RTC continues ticking)
+    ];
+    let rom = make_synthetic_rom(0x10, 0x00, 0x03, 0x00, code);
+
+    // 1. Brand-new 0-byte growable storage expands to full 32 KiB + 48 B on flush!
+    let shared_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let flushes = Arc::new(Mutex::new(0u32));
+    let mut m = GbMachine::new();
+    m.load_rom_bytes(&rom).unwrap();
+    m.mount_media(
+        media_slots::SAVE_RAM,
+        Box::new(GrowableMemStorage {
+            buf: Arc::clone(&shared_buf),
+            flushes: Arc::clone(&flushes),
+        }),
+    )
+    .unwrap();
+
+    let input = InputFrame::neutral();
+    let mut fb = null_fb();
+    let mut aud = NullAudioSink::new();
+    let mut ctx = FrameContext::new(&input, &mut fb, &mut aud).with_present_video(false);
+    let st0 = m.run_frame(&mut ctx).unwrap();
+    assert!(st0.persistent_dirty, "SRAM write must mark persistent_dirty");
+    m.flush_persistent_storage().unwrap();
+    assert_eq!(shared_buf.lock().unwrap().len(), 32_768 + MBC3_RTC_BYTES);
+    assert_eq!(shared_buf.lock().unwrap()[0], 0xC3);
+    assert_eq!(*flushes.lock().unwrap(), 1);
+
+    // 2. Standalone 48-byte `.rtc` import onto MBC3 `0x10` updates RTC while preserving SRAM
+    //    AND preserving the mounted growable `.sav` battery slot!
+    let custom_rtc = Mbc3Rtc {
+        seconds: 42,
+        minutes: 15,
+        hours: 7,
+        latched_seconds: 11,
+        timestamp_unix_sec: 1_700_000_000,
+        ..Mbc3Rtc::default()
+    };
+    let rtc_blob = custom_rtc.to_bytes_48().to_vec();
+    m.mount_media(
+        media_slots::SAVE_RAM,
+        Box::new(MemoryBlockStorage::new_read_only(rtc_blob)),
+    )
+    .unwrap();
+
+    let after_import = m.export_media_bytes(media_slots::SAVE_RAM);
+    assert_eq!(after_import.len(), 32_768 + MBC3_RTC_BYTES);
+    assert_eq!(
+        after_import[0], 0xC3,
+        "standalone 48-byte .rtc import must NOT overwrite SRAM[0..48]"
+    );
+    let imported_rtc = Mbc3Rtc::from_bytes_48(&after_import[32_768..]).unwrap();
+    assert_eq!(imported_rtc.seconds, 42);
+    assert_eq!(imported_rtc.minutes, 15);
+    assert_eq!(imported_rtc.hours, 7);
+    assert_eq!(imported_rtc.latched_seconds, 11);
+    assert_eq!(imported_rtc.timestamp_unix_sec, 1_700_000_000);
+
+    // Flushing still writes into the original growable `.sav` slot (not clobbered by `.rtc`).
+    m.flush_persistent_storage().unwrap();
+    assert_eq!(*flushes.lock().unwrap(), 2);
+    assert_eq!(shared_buf.lock().unwrap()[0], 0xC3);
+    let flushed_rtc = Mbc3Rtc::from_bytes_48(&shared_buf.lock().unwrap()[32_768..]).unwrap();
+    assert_eq!(flushed_rtc.seconds, 42);
+
+    // 3. Pure RTC ticking (with zero SRAM writes) marks `persistent_dirty` once >= 1 second elapses!
+    let mut saw_rtc_dirty = false;
+    for _ in 0..65 {
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut aud).with_present_video(false);
+        let st = m.run_frame(&mut ctx).unwrap();
+        if st.persistent_dirty {
+            saw_rtc_dirty = true;
+            break;
+        }
+    }
+    assert!(
+        saw_rtc_dirty,
+        "MBC3 RTC advancing >= 1 second must mark FrameStats::persistent_dirty"
+    );
+    m.flush_persistent_storage().unwrap();
+    assert_eq!(*flushes.lock().unwrap(), 3);
+    let ticked_rtc = Mbc3Rtc::from_bytes_48(&shared_buf.lock().unwrap()[32_768..]).unwrap();
+    assert_eq!(ticked_rtc.seconds, 43);
+    assert_eq!(ticked_rtc.timestamp_unix_sec, 1_700_000_001);
+
+    // 4. Fixed-capacity smaller storage still falls back safely without returning OutOfBounds error.
+    let fixed_small = MemoryBlockStorage::new_writable(vec![0u8; 32_768]);
+    let mut m_fixed = GbMachine::new();
+    m_fixed.load_rom_bytes(&rom).unwrap();
+    m_fixed
+        .mount_media(media_slots::SAVE_RAM, Box::new(fixed_small))
+        .unwrap();
+    let mut ctx = FrameContext::new(&input, &mut fb, &mut aud).with_present_video(false);
+    m_fixed.run_frame(&mut ctx).unwrap();
+    m_fixed.flush_persistent_storage().unwrap();
+}
+
 // ============================================================================
 // 2. Real Open-Source Test ROM Verification Harnesses
 // ============================================================================

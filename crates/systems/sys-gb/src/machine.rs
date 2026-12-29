@@ -14,7 +14,7 @@ use wasmulator_runtime_common::DrcResamplerSnapshot;
 
 use crate::apu::Apu;
 use crate::bus::{GbBus, GbBusSaveState, WRAM_BYTES};
-use crate::cartridge::{BatterySaveSlot, Cartridge, CartridgeSaveState};
+use crate::cartridge::{BatterySaveSlot, Cartridge, CartridgeSaveState, MBC3_RTC_BYTES};
 use crate::ppu::Ppu;
 use crate::profile::{
     firmware_ids, media_slots, GbConfig, GbDmgPalettePreset, GbEffectiveMode, GbHardwareProfile,
@@ -432,6 +432,24 @@ impl Machine for GbMachine {
                 Ok(())
             }
             media_slots::SAVE_RAM => {
+                // Standalone 48-byte `.rtc` import onto an MBC3+RAM cartridge: update RTC
+                // without clobbering existing battery SRAM or an already-mounted `.sav` slot.
+                let is_standalone_rtc = storage.len() == MBC3_RTC_BYTES as u64
+                    && self
+                        .bus
+                        .cart
+                        .as_ref()
+                        .is_some_and(|c| c.header.has_rtc && !c.ram.is_empty());
+                if is_standalone_rtc {
+                    let raw = storage.read_all()?;
+                    if let Some(cart) = self.bus.cart.as_mut() {
+                        cart.import_save_bytes(&raw);
+                        if self.bus.battery_slot.is_some() {
+                            cart.ram_dirty = true;
+                        }
+                    }
+                    return Ok(());
+                }
                 let mut slot = BatterySaveSlot::new(storage);
                 if let Some(cart) = self.bus.cart.as_mut() {
                     slot.load_into_cart(cart)?;

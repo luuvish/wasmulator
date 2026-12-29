@@ -4,7 +4,7 @@
 //! `HuC1`, `MMM01`), and battery SRAM + RTC persistence.
 
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::{BlockStorage, CoreError};
+use wasmulator_core_api::{BlockStorage, CoreError, StorageError};
 use wasmulator_runtime_common::sha256;
 
 /// Standard 48-byte little-endian MBC3 RTC binary persistence footer size
@@ -252,16 +252,20 @@ impl Mbc3Rtc {
     }
 
     /// Advances the live RTC counters by `dot_cycles` (at `4.194304 MHz`) when not halted.
+    /// Returns `true` if at least one whole second elapsed.
     #[inline]
-    pub fn tick_cycles(&mut self, dot_cycles: u32) {
+    pub fn tick_cycles(&mut self, dot_cycles: u32) -> bool {
         if self.is_halted() {
-            return;
+            return false;
         }
         self.subsec_cycles += dot_cycles;
+        let mut advanced = false;
         while self.subsec_cycles >= CYCLES_PER_SECOND {
             self.subsec_cycles -= CYCLES_PER_SECOND;
             self.advance_seconds(1);
+            advanced = true;
         }
+        advanced
     }
 
     /// Advances the live RTC registers by `secs` seconds.
@@ -424,12 +428,30 @@ impl BatterySaveSlot {
         if payload.is_empty() {
             return Ok(());
         }
-        let max_len = self.storage.len() as usize;
-        if max_len == 0 {
-            return Ok(());
+        // Write full payload first so growable storage (e.g. CLI `--save` starting at 0 B or
+        // expanding to append a 48-byte MBC3 RTC tail) can grow. Only fall back to clamping on
+        // fixed-capacity buffers that report `StorageError::OutOfBounds`.
+        let mut written = 0usize;
+        while written < payload.len() {
+            match self.storage.write_at(written as u64, &payload[written..]) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(StorageError::OutOfBounds { .. }) => {
+                    let max_len = (self.storage.len() as usize).min(payload.len());
+                    while written < max_len {
+                        let n = self
+                            .storage
+                            .write_at(written as u64, &payload[written..max_len])?;
+                        if n == 0 {
+                            break;
+                        }
+                        written += n;
+                    }
+                    break;
+                }
+                Err(err) => return Err(CoreError::from(err)),
+            }
         }
-        let write_len = payload.len().min(max_len);
-        self.storage.write_at(0, &payload[..write_len])?;
         self.storage.flush()?;
         Ok(())
     }
@@ -557,8 +579,8 @@ impl Cartridge {
     /// Advances MBC3 RTC and accumulates MBC5 rumble duty over `dot_cycles`.
     #[inline]
     pub fn tick_dots(&mut self, dot_cycles: u32) {
-        if self.header.has_rtc {
-            self.rtc.tick_cycles(dot_cycles);
+        if self.header.has_rtc && self.rtc.tick_cycles(dot_cycles) {
+            self.ram_dirty = true;
         }
         if self.header.has_rumble && self.rumble_active {
             self.rumble_active_dots = self.rumble_active_dots.saturating_add(dot_cycles);
@@ -1027,10 +1049,19 @@ impl Cartridge {
         if bytes.is_empty() {
             return;
         }
+        // Standalone 48-byte MBC3 `.rtc` import (no valid GB SRAM size is 48 B):
+        // update RTC state while preserving any existing battery SRAM intact.
+        if self.header.has_rtc && bytes.len() == MBC3_RTC_BYTES {
+            if let Some(rtc) = Mbc3Rtc::from_bytes_48(bytes) {
+                self.rtc = rtc;
+            }
+            return;
+        }
         if self.ram.is_empty() && self.header.has_rtc && bytes.len() >= MBC3_RTC_BYTES {
             if let Some(rtc) = Mbc3Rtc::from_bytes_48(&bytes[..MBC3_RTC_BYTES]) {
                 self.rtc = rtc;
             }
+            self.ram_dirty = false;
             return;
         }
         let copy_len = bytes.len().min(self.ram.len());
