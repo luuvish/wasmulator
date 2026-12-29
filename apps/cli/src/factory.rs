@@ -1090,6 +1090,9 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Gb, "sys-gb"))
                 }
             }
+            SystemId::Psx => Err(CliError::UnsupportedSystem(String::from(
+                "system 'psx' is not wired into wasmulator-cli yet",
+            ))),
         }
     }
 }

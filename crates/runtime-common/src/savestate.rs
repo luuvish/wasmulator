@@ -402,8 +402,16 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (8..=16) remain rejected as UnknownSystemId.
-        for reserved in [8u16, 12, 16] {
+        // SystemId::Psx = 8 is now active in WMLT headers.
+        let mut psx_raw = encoded.clone();
+        psx_raw[8..10].copy_from_slice(&8u16.to_le_bytes());
+        assert_eq!(
+            WmltHeader::from_bytes(&psx_raw).unwrap().system_id,
+            SystemId::Psx
+        );
+
+        // Reserved discriminants (9..=16) remain rejected as UnknownSystemId.
+        for reserved in [9u16, 12, 16] {
             let mut raw = encoded.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(

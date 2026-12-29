@@ -211,19 +211,52 @@ interface GPUBlendComponent {
   dstFactor?: string;
 }
 
+interface GPUBlendState {
+  color: GPUBlendComponent;
+  alpha: GPUBlendComponent;
+}
+
 interface GPUColorTargetState {
   format: GPUTextureFormat;
-  blend?: {
-    color: GPUBlendComponent;
-    alpha: GPUBlendComponent;
-  };
+  blend?: GPUBlendState;
   writeMask?: number;
+}
+
+type GPUCompareFunction =
+  | "never"
+  | "less"
+  | "equal"
+  | "less-equal"
+  | "greater"
+  | "not-equal"
+  | "greater-equal"
+  | "always";
+
+type GPUStencilOperation =
+  | "keep"
+  | "zero"
+  | "replace"
+  | "invert"
+  | "increment-clamp"
+  | "decrement-clamp"
+  | "increment-wrap"
+  | "decrement-wrap";
+
+interface GPUStencilFaceState {
+  compare?: GPUCompareFunction;
+  failOp?: GPUStencilOperation;
+  depthFailOp?: GPUStencilOperation;
+  passOp?: GPUStencilOperation;
 }
 
 interface GPUDepthStencilState {
   format: GPUTextureFormat;
   depthWriteEnabled: boolean;
-  depthCompare: "never" | "less" | "equal" | "less-equal" | "greater" | "not-equal" | "greater-equal" | "always";
+  depthCompare: GPUCompareFunction;
+  stencilFront?: GPUStencilFaceState;
+  stencilBack?: GPUStencilFaceState;
+  stencilReadMask?: number;
+  stencilWriteMask?: number;
 }
 
 interface GPURenderPipelineDescriptor {
@@ -259,6 +292,9 @@ interface GPUCommandEncoder {
       depthClearValue?: number;
       depthLoadOp?: "clear" | "load";
       depthStoreOp?: "store" | "discard";
+      stencilClearValue?: number;
+      stencilLoadOp?: "clear" | "load";
+      stencilStoreOp?: "store" | "discard";
     };
   }): GPURenderPassEncoder;
   copyTextureToTexture?(
@@ -281,6 +317,7 @@ interface GPURenderPassEncoder {
   setIndexBuffer?(buffer: GPUBuffer, indexFormat: "uint16" | "uint32", offset?: number, size?: number): void;
   setViewport(x: number, y: number, width: number, height: number, minDepth: number, maxDepth: number): void;
   setScissorRect?(x: number, y: number, width: number, height: number): void;
+  setStencilReference?(reference: number): void;
   draw(vertexCount: number, instanceCount?: number, firstVertex?: number, firstInstance?: number): void;
   drawIndexed?(
     indexCount: number,

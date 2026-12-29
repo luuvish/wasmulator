@@ -8,12 +8,14 @@ import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_NDS_RUNTIME_CONFIG,
   DEFAULT_PSP_RUNTIME_CONFIG,
+  DEFAULT_PSX_RUNTIME_CONFIG,
   DEFAULT_SNES_RUNTIME_CONFIG,
   GB_FIRMWARE_KEYS,
   GBA_FIRMWARE_KEYS,
   MSX_MEDIA_SLOT,
   NDS_FIRMWARE_KEYS,
   PSP_FIRMWARE_KEYS,
+  PSX_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
   type DisplayDescriptor,
   type GbDmgPaletteColors,
@@ -27,6 +29,11 @@ import {
   type NdsRuntimeConfig,
   type Psp3dScale,
   type PspRuntimeConfig,
+  type Psx3dScale,
+  type PsxControllerMode,
+  type PsxDeinterlaceMode,
+  type PsxRegion,
+  type PsxRuntimeConfig,
   type SnesMousePort,
   type SnesRuntimeConfig,
   type SystemSlug,
@@ -45,6 +52,85 @@ export const GBA_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active";
 export const GB_CONFIG_STORAGE_KEY = "gb-config";
 export const GB_FAST_BOOT_DEFAULT_BADGE =
   "Clean-Room Instant Fast-Boot Active (No Boot ROM required)";
+export const PSX_CONFIG_STORAGE_KEY = "psx-config";
+export const PSX_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active (Zero Proprietary BIOS)";
+
+export interface PsxFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function resolvePsxRuntimeConfig(
+  persisted: Partial<PsxRuntimeConfig> | null | undefined,
+): PsxRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      region: DEFAULT_PSX_RUNTIME_CONFIG.region,
+      videoOptions: { ...DEFAULT_PSX_RUNTIME_CONFIG.videoOptions },
+      controllerMode: DEFAULT_PSX_RUNTIME_CONFIG.controllerMode,
+    };
+  }
+  const region: PsxRegion =
+    persisted.region === "ntsc" || persisted.region === "pal" ? persisted.region : "auto";
+  const rawScale = persisted.videoOptions?.resolutionScale;
+  const resolutionScale: Psx3dScale =
+    rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+  const pgxpEnabled =
+    typeof persisted.videoOptions?.pgxpEnabled === "boolean"
+      ? persisted.videoOptions.pgxpEnabled
+      : DEFAULT_PSX_RUNTIME_CONFIG.videoOptions.pgxpEnabled;
+  const dithering =
+    typeof persisted.videoOptions?.dithering === "boolean"
+      ? persisted.videoOptions.dithering
+      : DEFAULT_PSX_RUNTIME_CONFIG.videoOptions.dithering;
+  const trueColor24 =
+    typeof persisted.videoOptions?.trueColor24 === "boolean"
+      ? persisted.videoOptions.trueColor24
+      : DEFAULT_PSX_RUNTIME_CONFIG.videoOptions.trueColor24;
+  const deinterlace: PsxDeinterlaceMode =
+    persisted.videoOptions?.deinterlace === "bob" ? "bob" : "weave";
+  const controllerMode: PsxControllerMode =
+    persisted.controllerMode === "digital" ? "digital" : "dualshock";
+  return {
+    region,
+    videoOptions: {
+      resolutionScale,
+      pgxpEnabled,
+      dithering,
+      trueColor24,
+      deinterlace,
+    },
+    controllerMode,
+  };
+}
+
+export function formatPsxFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): PsxFirmwareStatusSummary {
+  const loadedKeys = PSX_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO PSX BIOS Loaded (512 KiB)",
+      noticeText:
+        "Local BYO PSX BIOS (512 KiB) is stored strictly in OPFS (never uploaded). Clear psx-bios below to return to Clean-Room HLE BIOS.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: PSX_HLE_DEFAULT_BADGE,
+    noticeText:
+      "Clean-Room HLE BIOS implements A0/B0/C0 kernel syscalls, cdrom:, memory card, and PS-X EXE / SYSTEM.CNF boot out of the box (zero proprietary BIOS shipped). Optionally load a local 512 KiB psx-bios image into OPFS.",
+    loadedKeys,
+  };
+}
+
+export function psxMemoryCardFilename(slot: "mc0" | "mc1"): string {
+  return `psx-${slot}.mcr`;
+}
 
 export interface GbaFirmwareStatusSummary {
   readonly mode: "hle" | "byo";

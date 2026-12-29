@@ -20,7 +20,9 @@ import {
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
   createDefaultPspGuSlot0,
+  createDefaultPsx3dSlot0,
   detectGpuStreamPipeline,
+  detectPsxDisplayDimensions,
   GpuCommandOpcode,
   GpuIndexFormat,
   GpuPrimitiveTopology,
@@ -36,19 +38,31 @@ import {
   packNds3dUniformSlot0,
   packNds3dUniformSlot1,
   packPspGuUniformSlot0,
+  packPsx3dUniformSlot0,
   PSP_GU_BASE_HEIGHT,
   PSP_GU_BASE_WIDTH,
   PSP_GU_UNIFORM_SLOT0_BYTES,
   PSP_GU_VERTEX_STRIDE_BYTES,
   PSP_TEX_FLAG,
   PSP_VIRTUAL_RTT_POOL_SIZE,
+  PSX_3D_BASE_HEIGHT,
+  PSX_3D_BASE_WIDTH,
+  PSX_3D_FLAG_BIT,
+  PSX_3D_UNIFORM_SLOT0_BYTES,
+  PSX_3D_VERTEX_STRIDE_BYTES,
+  PSX_BLEND_MODE,
+  PSX_PIPELINE_FLAG,
+  PSX_TEX_FLAG,
+  PSX_VIRTUAL_RTT_POOL_SIZE,
   resolvePspRttSlotIndex,
+  resolvePsxRttSlotIndex,
   unpackRgba32ToFloat4,
   VIRTUAL_RTT_POOL_SIZE,
   WGP1_HEADER_BYTES,
 } from "./gpu-command-decoder.js";
 import { NDS_3D_COMPOSITE_WGSL, NDS_3D_WGSL } from "./nds-3d-shaders.js";
 import { PSP_GU_COMPOSITE_WGSL, PSP_GU_WGSL } from "./psp-gu-shaders.js";
+import { PSX_3D_COMPOSITE_WGSL, PSX_3D_WGSL } from "./psx-3d-shaders.js";
 import {
   buildCustomWgslSource,
   getBuiltInShaderMeta,
@@ -158,6 +172,42 @@ interface PspGpu3dResources {
   stagingReadbackInFlight: boolean;
 }
 
+interface PsxGpu3dResources {
+  readonly bindGroupLayout: GPUBindGroupLayout;
+  readonly pipelineLayout: GPUPipelineLayout;
+  readonly shaderModule: GPUShaderModule;
+  readonly pipelineCache: Map<number, GPURenderPipeline>;
+  readonly slot0Buffer: GPUBuffer;
+  readonly samplerDefault: GPUSampler;
+  readonly samplerByFlags: Map<number, GPUSampler>;
+  readonly defaultWhiteTex: GPUTexture;
+  readonly defaultWhiteBg: GPUBindGroup;
+  readonly overlayBindGroupLayout: GPUBindGroupLayout;
+  readonly overlayPipelineLayout: GPUPipelineLayout;
+  readonly overlayPipeline: GPURenderPipeline;
+  readonly overlayUniformBuffer: GPUBuffer;
+  vertexBuffer: GPUBuffer;
+  vertexCapacityBytes: number;
+  indexBuffer: GPUBuffer;
+  indexCapacityBytes: number;
+  scale: 1 | 2 | 3 | 4;
+  baseWidth: number;
+  baseHeight: number;
+  targetWidth: number;
+  targetHeight: number;
+  colorTarget: GPUTexture;
+  colorTargetView: GPUTextureView;
+  overlayBg: GPUBindGroup;
+  depthStencilTarget: GPUTexture;
+  depthStencilView: GPUTextureView;
+  rttTextures: GPUTexture[];
+  rttViews: GPUTextureView[];
+  rttBindGroups: GPUBindGroup[];
+  stagingReadbackBuf: GPUBuffer | null;
+  stagingReadbackBytesPerRow: number;
+  stagingReadbackInFlight: boolean;
+}
+
 export class WebGpuBackend implements RenderBackend {
   readonly kind = "webgpu" as const;
 
@@ -192,19 +242,24 @@ export class WebGpuBackend implements RenderBackend {
   private activeSurface: CachedGpuSurface | null = null;
   private usingNearestSampler = true;
 
-  // Lazy-initialized Hardware 3D SHADER_NDS_3D & SHADER_PSP_GU pipelines + Virtual RTT state
+  // Lazy-initialized Hardware 3D SHADER_NDS_3D, SHADER_PSP_GU & SHADER_PSX_3D pipelines + Virtual RTT state
   private gpu3d: Gpu3dResources | null = null;
   private psp3d: PspGpu3dResources | null = null;
+  private psx3d: PsxGpu3dResources | null = null;
   private readonly tex3dCache = new TextureHashCache<CachedGpu3dTexture>(512, (entry) => {
     entry.texture.destroy();
   });
   private readonly pspTex3dCache = new TextureHashCache<CachedGpu3dTexture>(512, (entry) => {
     entry.texture.destroy();
   });
+  private readonly psxTex3dCache = new TextureHashCache<CachedGpu3dTexture>(512, (entry) => {
+    entry.texture.destroy();
+  });
   private readonly rttReadback = new AsyncVirtualRttReadbackCache(VIRTUAL_RTT_POOL_SIZE + 1);
   private readonly slot0Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT0_BYTES);
   private readonly slot1Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT1_BYTES);
   private readonly pspSlot0Scratch = new Uint8Array(PSP_GU_UNIFORM_SLOT0_BYTES);
+  private readonly psxSlot0Scratch = new Uint8Array(PSX_3D_UNIFORM_SLOT0_BYTES);
   private uploadPadScratch = new Uint8Array(256);
   private active3dPipeline: ShaderPipelineId = ShaderPipelineId.Nds3D;
   private target3dDisplayId: 0 | 1 = 0;
@@ -481,6 +536,10 @@ export class WebGpuBackend implements RenderBackend {
       this.hasActive3dFrame &&
       this.active3dPipeline === ShaderPipelineId.PspGu &&
       this.psp3d !== null;
+    const compositePsx3d =
+      this.hasActive3dFrame &&
+      this.active3dPipeline === ShaderPipelineId.Psx3d &&
+      this.psx3d !== null;
     if (compositePsp3d && this.psp3d) {
       this.packPresentUniforms(
         this.uniformF32Overlay,
@@ -492,6 +551,17 @@ export class WebGpuBackend implements RenderBackend {
         "progressive",
       );
       this.device.queue.writeBuffer(this.psp3d.overlayUniformBuffer, 0, this.uniformDataOverlay);
+    } else if (compositePsx3d && this.psx3d) {
+      this.packPresentUniforms(
+        this.uniformF32Overlay,
+        this.uniformU32Overlay,
+        vp,
+        this.psx3d.targetWidth,
+        this.psx3d.targetHeight,
+        frameIndex,
+        surface.interlacedField,
+      );
+      this.device.queue.writeBuffer(this.psx3d.overlayUniformBuffer, 0, this.uniformDataOverlay);
     }
 
     const encoder = this.device.createCommandEncoder({ label: "wmul-frame" });
@@ -515,6 +585,12 @@ export class WebGpuBackend implements RenderBackend {
     if (compositePsp3d && this.psp3d) {
       pass.setPipeline(this.psp3d.overlayPipeline);
       pass.setBindGroup(0, this.psp3d.overlayBg);
+      pass.setViewport(vp.x, vp.y, vp.width, vp.height, 0, 1);
+      pass.draw(3, 1, 0, 0);
+    } else if (compositePsx3d && this.psx3d) {
+      // Present 1x-4x SHADER_PSX_3D framebuffer onto the 4:3 display viewport
+      pass.setPipeline(this.psx3d.overlayPipeline);
+      pass.setBindGroup(0, this.psx3d.overlayBg);
       pass.setViewport(vp.x, vp.y, vp.width, vp.height, 0, 1);
       pass.draw(3, 1, 0, 0);
     }
@@ -697,18 +773,33 @@ export class WebGpuBackend implements RenderBackend {
       new DataView(cmdBytes.buffer, cmdBytes.byteOffset, WGP1_HEADER_BYTES).getUint32(8, true) === 0
     ) {
       const isPsp = this.active3dPipeline === ShaderPipelineId.PspGu;
+      const isPsx = this.active3dPipeline === ShaderPipelineId.Psx3d;
+      const baseW = isPsx
+        ? (this.psx3d?.baseWidth ?? PSX_3D_BASE_WIDTH)
+        : isPsp
+          ? PSP_GU_BASE_WIDTH
+          : NDS_3D_BASE_WIDTH;
+      const baseH = isPsx
+        ? (this.psx3d?.baseHeight ?? PSX_3D_BASE_HEIGHT)
+        : isPsp
+          ? PSP_GU_BASE_HEIGHT
+          : NDS_3D_BASE_HEIGHT;
       const metrics: Gpu3dExecutionMetrics = {
         backend: "webgpu",
         internalScale: scale,
-        targetWidth: (isPsp ? PSP_GU_BASE_WIDTH : NDS_3D_BASE_WIDTH) * scale,
-        targetHeight: (isPsp ? PSP_GU_BASE_HEIGHT : NDS_3D_BASE_HEIGHT) * scale,
+        targetWidth: baseW * scale,
+        targetHeight: baseH * scale,
         commandCount: 0,
         passCount: 0,
         drawCalls: 0,
         trianglesSubmitted: 0,
         texturesUploaded: 0,
         textureCacheHits: 0,
-        textureCacheSize: isPsp ? this.pspTex3dCache.size : this.tex3dCache.size,
+        textureCacheSize: isPsx
+          ? this.psxTex3dCache.size
+          : isPsp
+            ? this.pspTex3dCache.size
+            : this.tex3dCache.size,
         rttCaptures: 0,
         rttBinds: 0,
         gpuMs: performance.now() - t0,
@@ -720,6 +811,9 @@ export class WebGpuBackend implements RenderBackend {
     const detectedPipeline = detectGpuStreamPipeline(cmdBytes);
     if (detectedPipeline === ShaderPipelineId.PspGu) {
       return this.executePspGuCommands(cmdBytes, scale, frameIndex, t0);
+    }
+    if (detectedPipeline === ShaderPipelineId.Psx3d) {
+      return this.executePsx3dCommands(cmdBytes, scale, frameIndex, t0);
     }
 
     this.active3dPipeline = ShaderPipelineId.Nds3D;
@@ -1081,8 +1175,10 @@ export class WebGpuBackend implements RenderBackend {
     this.target3dDisplayId = 0;
     this.dispose3dResources();
     this.disposePsp3dResources();
+    this.disposePsx3dResources();
     this.tex3dCache.clear();
     this.pspTex3dCache.clear();
+    this.psxTex3dCache.clear();
     this.rttReadback.clear();
     this.uniformBuffer.destroy();
     this.uniformBufferSecondary?.destroy();
@@ -2356,5 +2452,892 @@ export class WebGpuBackend implements RenderBackend {
     this.psp3d.vertexBuffer.destroy();
     this.psp3d.indexBuffer.destroy();
     this.psp3d = null;
+  }
+
+  private executePsx3dCommands(
+    cmdBytes: Uint8Array,
+    scale: 1 | 2 | 3 | 4,
+    frameIndex: number,
+    t0: number,
+  ): Gpu3dExecutionMetrics {
+    this.active3dPipeline = ShaderPipelineId.Psx3d;
+    const disp = detectPsxDisplayDimensions(cmdBytes);
+    const res = this.ensurePsx3dResources(scale, disp.width, disp.height);
+
+    let commandCount = 0;
+    let passCount = 0;
+    let drawCalls = 0;
+    let drawCallsSinceUniform = 0;
+    let trianglesSubmitted = 0;
+    let texturesUploaded = 0;
+    let textureCacheHits = 0;
+    let rttCaptures = 0;
+    let rttBinds = 0;
+
+    let activeBindGroup: GPUBindGroup = res.defaultWhiteBg;
+    let activeIndexFormat: "uint16" | "uint32" = "uint16";
+    let activeRenderTargetId = 0;
+    let activePipelineFlags = 0;
+    let activeViewport = {
+      x: 0,
+      y: 0,
+      width: res.targetWidth,
+      height: res.targetHeight,
+      minDepth: 0,
+      maxDepth: 1,
+    };
+    let activeScissor: { x: number; y: number; width: number; height: number } | null = null;
+    let pendingReadback: {
+      rttId: number;
+      staging: GPUBuffer;
+      bpr: number;
+      w: number;
+      h: number;
+    } | null = null;
+    const passRef: { current: GPURenderPassEncoder | null } = { current: null };
+    let encoder = this.device.createCommandEncoder({ label: "wmul-psx-3d" });
+
+    const closePassIfOpen = (): void => {
+      if (passRef.current) {
+        passRef.current.end();
+        passRef.current = null;
+      }
+    };
+
+    const flushEncoderBeforeUniformWrite = (): void => {
+      if (drawCallsSinceUniform === 0) return;
+      closePassIfOpen();
+      this.device.queue.submit([encoder.finish()]);
+      encoder = this.device.createCommandEncoder({ label: "wmul-psx-3d-cont" });
+      drawCallsSinceUniform = 0;
+    };
+
+    const applyStencilRef = (pass: GPURenderPassEncoder, pipeFlags: number): void => {
+      const maskCheck = (pipeFlags & PSX_PIPELINE_FLAG.MASK_CHECK) !== 0;
+      const forceMask = (pipeFlags & PSX_PIPELINE_FLAG.FORCE_MASK) !== 0;
+      const ref = !maskCheck && forceMask ? 1 : 0;
+      (pass as unknown as { setStencilReference?: (v: number) => void }).setStencilReference?.(ref);
+    };
+
+    const ensurePassOpen = (
+      renderTargetId = activeRenderTargetId,
+      clearFlags = 0,
+      clearRgba = 0xff000000,
+      clearDepth = 1.0,
+    ): GPURenderPassEncoder => {
+      if (passRef.current) return passRef.current;
+      const [r, g, b, a] = unpackRgba32ToFloat4(clearRgba);
+      const isRtt = renderTargetId >= 1 && renderTargetId <= PSX_VIRTUAL_RTT_POOL_SIZE;
+      const colorView = isRtt
+        ? (res.rttViews[renderTargetId - 1] ?? res.colorTargetView)
+        : res.colorTargetView;
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: colorView,
+            clearValue: { r, g, b, a },
+            loadOp: (clearFlags & 1) !== 0 ? "clear" : "load",
+            storeOp: "store",
+          },
+        ],
+        depthStencilAttachment: {
+          view: res.depthStencilView,
+          depthClearValue: clearDepth,
+          depthLoadOp: (clearFlags & 2) !== 0 ? "clear" : "load",
+          depthStoreOp: "store",
+          stencilClearValue: 0,
+          stencilLoadOp: (clearFlags & 2) !== 0 ? "clear" : "load",
+          stencilStoreOp: "store",
+        },
+      });
+      pass.setPipeline(this.getPsx3dPipeline(res, GpuPrimitiveTopology.TriangleList, activePipelineFlags));
+      pass.setBindGroup(0, activeBindGroup);
+      pass.setVertexBuffer?.(0, res.vertexBuffer);
+      pass.setViewport(
+        activeViewport.x,
+        activeViewport.y,
+        activeViewport.width,
+        activeViewport.height,
+        activeViewport.minDepth,
+        activeViewport.maxDepth,
+      );
+      if (activeScissor) {
+        pass.setScissorRect?.(
+          activeScissor.x,
+          activeScissor.y,
+          activeScissor.width,
+          activeScissor.height,
+        );
+      }
+      applyStencilRef(pass, activePipelineFlags);
+      passRef.current = pass;
+      return pass;
+    };
+
+    const syncUniformBlendAndPassFlags = (pipeFlags: number): void => {
+      const view = new DataView(this.psxSlot0Scratch.buffer);
+      const blendMode = pipeFlags & PSX_PIPELINE_FLAG.BLEND_MODE_MASK;
+      let uFlags = view.getUint32(0, true);
+      uFlags &= ~(PSX_3D_FLAG_BIT.OPAQUE_PASS_ONLY | PSX_3D_FLAG_BIT.SEMI_PASS_ONLY);
+      if ((pipeFlags & PSX_PIPELINE_FLAG.OPAQUE_ONLY) !== 0) {
+        uFlags |= PSX_3D_FLAG_BIT.OPAQUE_PASS_ONLY;
+      }
+      if ((pipeFlags & PSX_PIPELINE_FLAG.SEMI_ONLY) !== 0) {
+        uFlags |= PSX_3D_FLAG_BIT.SEMI_PASS_ONLY;
+      }
+      view.setUint32(0, uFlags >>> 0, true);
+      view.setUint32(8, scale >>> 0, true);
+      view.setUint32(12, blendMode >>> 0, true);
+      this.device.queue.writeBuffer(res.slot0Buffer, 0, this.psxSlot0Scratch);
+    };
+
+    for (const cmd of iterateGpuCommands(cmdBytes)) {
+      commandCount++;
+      switch (cmd.opcode) {
+        case GpuCommandOpcode.BeginPass: {
+          closePassIfOpen();
+          passCount++;
+          activeRenderTargetId = cmd.renderTargetId;
+          activeViewport = {
+            x: 0,
+            y: 0,
+            width: res.targetWidth,
+            height: res.targetHeight,
+            minDepth: 0,
+            maxDepth: 1,
+          };
+          activeScissor = null;
+          if (cmd.renderTargetId === 0) {
+            this.hasActive3dFrame = true;
+          }
+          ensurePassOpen(cmd.renderTargetId, cmd.clearFlags, cmd.clearRgba, cmd.clearDepth);
+          break;
+        }
+        case GpuCommandOpcode.EndPass: {
+          closePassIfOpen();
+          break;
+        }
+        case GpuCommandOpcode.BindPipeline: {
+          if (cmd.flags !== activePipelineFlags) {
+            flushEncoderBeforeUniformWrite();
+            activePipelineFlags = cmd.flags;
+            syncUniformBlendAndPassFlags(activePipelineFlags);
+          }
+          if (passRef.current) {
+            passRef.current.setPipeline(
+              this.getPsx3dPipeline(res, GpuPrimitiveTopology.TriangleList, activePipelineFlags),
+            );
+            applyStencilRef(passRef.current, activePipelineFlags);
+          }
+          break;
+        }
+        case GpuCommandOpcode.SetViewport: {
+          activeViewport = {
+            x: cmd.x * scale,
+            y: cmd.y * scale,
+            width: Math.max(1, cmd.width * scale),
+            height: Math.max(1, cmd.height * scale),
+            minDepth: cmd.minDepth,
+            maxDepth: cmd.maxDepth,
+          };
+          const pass = ensurePassOpen();
+          pass.setViewport(
+            activeViewport.x,
+            activeViewport.y,
+            activeViewport.width,
+            activeViewport.height,
+            activeViewport.minDepth,
+            activeViewport.maxDepth,
+          );
+          break;
+        }
+        case GpuCommandOpcode.SetScissor: {
+          const sx = Math.max(0, Math.min(res.targetWidth, cmd.x * scale));
+          const sy = Math.max(0, Math.min(res.targetHeight, cmd.y * scale));
+          const sw = Math.max(0, Math.min(res.targetWidth - sx, cmd.width * scale));
+          const sh = Math.max(0, Math.min(res.targetHeight - sy, cmd.height * scale));
+          activeScissor = { x: sx, y: sy, width: sw, height: sh };
+          const pass = ensurePassOpen();
+          pass.setScissorRect?.(sx, sy, sw, sh);
+          break;
+        }
+        case GpuCommandOpcode.UploadTexture: {
+          const cached = this.psxTex3dCache.get(cmd.contentHash);
+          if (cached) {
+            textureCacheHits++;
+          } else {
+            texturesUploaded++;
+            const tw = Math.max(1, cmd.width);
+            const th = Math.max(1, cmd.height);
+            const texture = this.device.createTexture({
+              label: `wmul-psx-tex-${tw}x${th}`,
+              size: [tw, th],
+              format: "rgba8unorm",
+              usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+            });
+            this.device.queue.writeTexture(
+              { texture },
+              cmd.data as unknown as BufferSource,
+              { bytesPerRow: tw * 4, rowsPerImage: th },
+              [tw, th],
+            );
+            const view = texture.createView();
+            const sampler = this.getPsx3dSampler(res, cmd.texFlags);
+            const bindGroup = this.device.createBindGroup({
+              label: "wmul-psx-3d-tex-bg",
+              layout: res.bindGroupLayout,
+              entries: [
+                { binding: 0, resource: { buffer: res.slot0Buffer } },
+                { binding: 1, resource: sampler },
+                { binding: 2, resource: view },
+              ],
+            });
+            this.psxTex3dCache.set(cmd.contentHash, {
+              width: tw,
+              height: th,
+              texFlags: cmd.texFlags,
+              texture,
+              view,
+              bindGroup,
+            });
+          }
+          break;
+        }
+        case GpuCommandOpcode.BindTexture: {
+          const entry = this.psxTex3dCache.get(cmd.contentHash);
+          activeBindGroup = entry ? entry.bindGroup : res.defaultWhiteBg;
+          if (passRef.current) {
+            passRef.current.setBindGroup(0, activeBindGroup);
+          }
+          break;
+        }
+        case GpuCommandOpcode.SetUniforms: {
+          if (cmd.slot === 0 && cmd.data.byteLength >= PSX_3D_UNIFORM_SLOT0_BYTES) {
+            flushEncoderBeforeUniformWrite();
+            this.psxSlot0Scratch.set(cmd.data.subarray(0, PSX_3D_UNIFORM_SLOT0_BYTES));
+            const view = new DataView(this.psxSlot0Scratch.buffer);
+            let uFlags = view.getUint32(0, true);
+            if ((activePipelineFlags & PSX_PIPELINE_FLAG.OPAQUE_ONLY) !== 0) {
+              uFlags |= PSX_3D_FLAG_BIT.OPAQUE_PASS_ONLY;
+            }
+            if ((activePipelineFlags & PSX_PIPELINE_FLAG.SEMI_ONLY) !== 0) {
+              uFlags |= PSX_3D_FLAG_BIT.SEMI_PASS_ONLY;
+            }
+            view.setUint32(0, uFlags >>> 0, true);
+            view.setUint32(8, scale >>> 0, true);
+            const activeBlend = activePipelineFlags & PSX_PIPELINE_FLAG.BLEND_MODE_MASK;
+            if (activeBlend !== 0) {
+              view.setUint32(12, activeBlend >>> 0, true);
+            }
+            this.device.queue.writeBuffer(res.slot0Buffer, 0, this.psxSlot0Scratch);
+          }
+          break;
+        }
+        case GpuCommandOpcode.UploadVertices: {
+          flushEncoderBeforeUniformWrite();
+          const alignedLen = Math.max(4, (cmd.data.byteLength + 3) & ~3);
+          if (alignedLen > res.vertexCapacityBytes) {
+            res.vertexBuffer.destroy();
+            res.vertexCapacityBytes = Math.max(alignedLen, res.vertexCapacityBytes * 2);
+            res.vertexBuffer = this.device.createBuffer({
+              label: "wmul-psx-3d-vbo",
+              size: res.vertexCapacityBytes,
+              usage: (GPUBufferUsage.VERTEX ?? 0x20) | GPUBufferUsage.COPY_DST,
+            });
+          }
+          if (cmd.data.byteLength > 0) {
+            this.writeBufferAligned4(res.vertexBuffer, cmd.data);
+          }
+          if (passRef.current) {
+            passRef.current.setVertexBuffer?.(0, res.vertexBuffer);
+          }
+          break;
+        }
+        case GpuCommandOpcode.UploadIndices: {
+          flushEncoderBeforeUniformWrite();
+          activeIndexFormat = cmd.indexFormat === GpuIndexFormat.Uint32 ? "uint32" : "uint16";
+          const alignedLen = Math.max(4, (cmd.data.byteLength + 3) & ~3);
+          if (alignedLen > res.indexCapacityBytes) {
+            res.indexBuffer.destroy();
+            res.indexCapacityBytes = Math.max(alignedLen, res.indexCapacityBytes * 2);
+            res.indexBuffer = this.device.createBuffer({
+              label: "wmul-psx-3d-ibo",
+              size: res.indexCapacityBytes,
+              usage: (GPUBufferUsage.INDEX ?? 0x10) | GPUBufferUsage.COPY_DST,
+            });
+          }
+          if (cmd.data.byteLength > 0) {
+            this.writeBufferAligned4(res.indexBuffer, cmd.data);
+          }
+          if (passRef.current) {
+            passRef.current.setIndexBuffer?.(res.indexBuffer, activeIndexFormat);
+          }
+          break;
+        }
+        case GpuCommandOpcode.DrawArrays: {
+          const pass = ensurePassOpen();
+          pass.setPipeline(this.getPsx3dPipeline(res, cmd.topology, activePipelineFlags));
+          pass.setBindGroup(0, activeBindGroup);
+          pass.setVertexBuffer?.(0, res.vertexBuffer);
+          applyStencilRef(pass, activePipelineFlags);
+          pass.draw(cmd.vertexCount, 1, cmd.firstVertex, 0);
+          drawCalls++;
+          drawCallsSinceUniform++;
+          trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
+          break;
+        }
+        case GpuCommandOpcode.DrawIndexed: {
+          const pass = ensurePassOpen();
+          pass.setPipeline(this.getPsx3dPipeline(res, cmd.topology, activePipelineFlags));
+          pass.setBindGroup(0, activeBindGroup);
+          pass.setVertexBuffer?.(0, res.vertexBuffer);
+          pass.setIndexBuffer?.(res.indexBuffer, activeIndexFormat);
+          applyStencilRef(pass, activePipelineFlags);
+          pass.drawIndexed?.(cmd.indexCount, 1, cmd.firstIndex, cmd.baseVertex, 0);
+          drawCalls++;
+          drawCallsSinceUniform++;
+          trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
+          break;
+        }
+        case GpuCommandOpcode.BindVirtualRtt: {
+          const rttIdx = resolvePsxRttSlotIndex(cmd.rttId);
+          rttBinds++;
+          activeBindGroup = res.rttBindGroups[rttIdx] ?? res.defaultWhiteBg;
+          if (passRef.current) {
+            passRef.current.setBindGroup(0, activeBindGroup);
+          }
+          break;
+        }
+        case GpuCommandOpcode.CaptureVirtualRtt: {
+          closePassIfOpen();
+          const rttIdx = resolvePsxRttSlotIndex(cmd.rttId);
+          rttCaptures++;
+          const srcTex =
+            activeRenderTargetId >= 1 && activeRenderTargetId <= PSX_VIRTUAL_RTT_POOL_SIZE
+              ? (res.rttTextures[activeRenderTargetId - 1] ?? res.colorTarget)
+              : res.colorTarget;
+          const dstTex = res.rttTextures[rttIdx];
+          if (dstTex) {
+            if (srcTex !== dstTex) {
+              encoder.copyTextureToTexture?.(
+                { texture: srcTex },
+                { texture: dstTex },
+                [res.targetWidth, res.targetHeight],
+              );
+            }
+            if (
+              (cmd.flags & CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK) !== 0 &&
+              !res.stagingReadbackInFlight &&
+              res.stagingReadbackBuf &&
+              encoder.copyTextureToBuffer
+            ) {
+              res.stagingReadbackInFlight = true;
+              const staging = res.stagingReadbackBuf;
+              const bpr = res.stagingReadbackBytesPerRow;
+              encoder.copyTextureToBuffer(
+                { texture: dstTex },
+                { buffer: staging, bytesPerRow: bpr, rowsPerImage: res.targetHeight },
+                [res.targetWidth, res.targetHeight],
+              );
+              pendingReadback = {
+                rttId: cmd.rttId,
+                staging,
+                bpr,
+                w: res.targetWidth,
+                h: res.targetHeight,
+              };
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    closePassIfOpen();
+    this.device.queue.submit([encoder.finish()]);
+    if (pendingReadback) {
+      const rb = pendingReadback;
+      this.rttReadback.scheduleReadback(rb.rttId, frameIndex, scale, rb.w, rb.h, async () => {
+        try {
+          if (
+            this.psx3d?.stagingReadbackBuf !== rb.staging ||
+            !rb.staging.mapAsync ||
+            !rb.staging.getMappedRange ||
+            !rb.staging.unmap
+          ) {
+            return null;
+          }
+          const mapReadMode = typeof GPUMapMode !== "undefined" ? GPUMapMode.READ : 1;
+          await rb.staging.mapAsync(mapReadMode);
+          if (this.psx3d?.stagingReadbackBuf !== rb.staging) {
+            return null;
+          }
+          try {
+            const mapped = new Uint8Array(rb.staging.getMappedRange());
+            const tight = new Uint8Array(rb.w * rb.h * 4);
+            const rowBytes = rb.w * 4;
+            for (let y = 0; y < rb.h; y++) {
+              tight.set(mapped.subarray(y * rb.bpr, y * rb.bpr + rowBytes), y * rowBytes);
+            }
+            return tight;
+          } finally {
+            rb.staging.unmap();
+          }
+        } finally {
+          if (this.psx3d && this.psx3d.stagingReadbackBuf === rb.staging) {
+            this.psx3d.stagingReadbackInFlight = false;
+          }
+        }
+      });
+    }
+
+    const metrics: Gpu3dExecutionMetrics = {
+      backend: "webgpu",
+      internalScale: scale,
+      targetWidth: res.targetWidth,
+      targetHeight: res.targetHeight,
+      commandCount,
+      passCount,
+      drawCalls,
+      trianglesSubmitted,
+      texturesUploaded,
+      textureCacheHits,
+      textureCacheSize: this.psxTex3dCache.size,
+      rttCaptures,
+      rttBinds,
+      gpuMs: performance.now() - t0,
+    };
+    this.last3dMetrics = metrics;
+    return metrics;
+  }
+
+  private ensurePsx3dResources(
+    scale: 1 | 2 | 3 | 4,
+    baseWidth: number,
+    baseHeight: number,
+  ): PsxGpu3dResources {
+    const targetWidth = baseWidth * scale;
+    const targetHeight = baseHeight * scale;
+
+    if (
+      this.psx3d &&
+      this.psx3d.scale === scale &&
+      this.psx3d.baseWidth === baseWidth &&
+      this.psx3d.baseHeight === baseHeight
+    ) {
+      return this.psx3d;
+    }
+
+    if (this.psx3d) {
+      this.rebuildPsx3dTargets(this.psx3d, scale, baseWidth, baseHeight, targetWidth, targetHeight);
+      return this.psx3d;
+    }
+
+    const bindGroupLayout = this.device.createBindGroupLayout({
+      label: "wmul-psx-3d-bgl",
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: "uniform" },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.FRAGMENT,
+          sampler: { type: "filtering" },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: "float" },
+        },
+      ],
+    });
+
+    const pipelineLayout = this.device.createPipelineLayout({
+      label: "wmul-psx-3d-pl",
+      bindGroupLayouts: [bindGroupLayout],
+    });
+
+    const shaderModule = this.device.createShaderModule({
+      label: "wmul-shader-psx-3d",
+      code: PSX_3D_WGSL,
+    });
+
+    const overlayBindGroupLayout = this.device.createBindGroupLayout({
+      label: "wmul-psx-3d-overlay-bgl",
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: "uniform" },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.FRAGMENT,
+          sampler: { type: "filtering" },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: "float" },
+        },
+      ],
+    });
+    const overlayPipelineLayout = this.device.createPipelineLayout({
+      label: "wmul-psx-3d-overlay-pl-layout",
+      bindGroupLayouts: [overlayBindGroupLayout],
+    });
+    const compositeMod = this.device.createShaderModule({
+      label: "wmul-psx-3d-overlay",
+      code: PSX_3D_COMPOSITE_WGSL,
+    });
+    const overlayPipeline = this.device.createRenderPipeline({
+      label: "wmul-psx-3d-overlay-pl",
+      layout: overlayPipelineLayout,
+      vertex: { module: compositeMod, entryPoint: "vs_main" },
+      fragment: {
+        module: compositeMod,
+        entryPoint: "fs_main",
+        targets: [{ format: this.format }],
+      },
+      primitive: { topology: "triangle-list" },
+    });
+
+    const slot0Buffer = this.device.createBuffer({
+      label: "wmul-psx-3d-slot0",
+      size: PSX_3D_UNIFORM_SLOT0_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    packPsx3dUniformSlot0(createDefaultPsx3dSlot0(scale, baseWidth, baseHeight), this.psxSlot0Scratch);
+    this.device.queue.writeBuffer(slot0Buffer, 0, this.psxSlot0Scratch);
+
+    const samplerDefault = this.device.createSampler({
+      label: "wmul-psx-3d-smp-0",
+      magFilter: "nearest",
+      minFilter: "nearest",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+    });
+    const samplerByFlags = new Map<number, GPUSampler>([[0, samplerDefault]]);
+
+    const defaultWhiteTex = this.device.createTexture({
+      label: "wmul-psx-3d-white",
+      size: [1, 1],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.device.queue.writeTexture(
+      { texture: defaultWhiteTex },
+      new Uint8Array([255, 255, 255, 255]),
+      { bytesPerRow: 4, rowsPerImage: 1 },
+      [1, 1],
+    );
+    const defaultWhiteBg = this.device.createBindGroup({
+      label: "wmul-psx-3d-white-bg",
+      layout: bindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: slot0Buffer } },
+        { binding: 1, resource: samplerDefault },
+        { binding: 2, resource: defaultWhiteTex.createView() },
+      ],
+    });
+
+    const initialVboBytes = 128 * 1024;
+    const initialIboBytes = 32 * 1024;
+    const vertexBuffer = this.device.createBuffer({
+      label: "wmul-psx-3d-vbo",
+      size: initialVboBytes,
+      usage: (GPUBufferUsage.VERTEX ?? 0x20) | GPUBufferUsage.COPY_DST,
+    });
+    const indexBuffer = this.device.createBuffer({
+      label: "wmul-psx-3d-ibo",
+      size: initialIboBytes,
+      usage: (GPUBufferUsage.INDEX ?? 0x10) | GPUBufferUsage.COPY_DST,
+    });
+
+    const overlayUniformBuffer = this.device.createBuffer({
+      label: "wmul-psx-3d-overlay-uniforms",
+      size: UNIFORM_BUFFER_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    const res: PsxGpu3dResources = {
+      bindGroupLayout,
+      pipelineLayout,
+      shaderModule,
+      pipelineCache: new Map<number, GPURenderPipeline>(),
+      slot0Buffer,
+      samplerDefault,
+      samplerByFlags,
+      defaultWhiteTex,
+      defaultWhiteBg,
+      overlayBindGroupLayout,
+      overlayPipelineLayout,
+      overlayPipeline,
+      overlayUniformBuffer,
+      vertexBuffer,
+      vertexCapacityBytes: initialVboBytes,
+      indexBuffer,
+      indexCapacityBytes: initialIboBytes,
+      scale,
+      baseWidth,
+      baseHeight,
+      targetWidth,
+      targetHeight,
+      colorTarget: defaultWhiteTex,
+      colorTargetView: defaultWhiteTex.createView(),
+      overlayBg: defaultWhiteBg,
+      depthStencilTarget: defaultWhiteTex,
+      depthStencilView: defaultWhiteTex.createView(),
+      rttTextures: [],
+      rttViews: [],
+      rttBindGroups: [],
+      stagingReadbackBuf: null,
+      stagingReadbackBytesPerRow: 0,
+      stagingReadbackInFlight: false,
+    };
+
+    this.createPsx3dTargets(res, scale, baseWidth, baseHeight, targetWidth, targetHeight);
+    this.psx3d = res;
+    return res;
+  }
+
+  private getPsx3dPipeline(
+    res: PsxGpu3dResources,
+    topology: GpuPrimitiveTopology,
+    pipeFlags: number,
+  ): GPURenderPipeline {
+    const blendMode = pipeFlags & PSX_PIPELINE_FLAG.BLEND_MODE_MASK;
+    const maskCheck = (pipeFlags & PSX_PIPELINE_FLAG.MASK_CHECK) !== 0;
+    const forceMask = (pipeFlags & PSX_PIPELINE_FLAG.FORCE_MASK) !== 0;
+    const depthTest = (pipeFlags & PSX_PIPELINE_FLAG.DEPTH_TEST) !== 0;
+    const key =
+      ((topology & 7) << 8) |
+      blendMode |
+      (maskCheck ? 8 : 0) |
+      (forceMask ? 16 : 0) |
+      (depthTest ? 32 : 0);
+
+    const cached = res.pipelineCache.get(key);
+    if (cached) return cached;
+
+    let gpuTopology: "triangle-list" | "triangle-strip" | "line-list" | "line-strip" | "point-list" =
+      "triangle-list";
+    switch (topology) {
+      case GpuPrimitiveTopology.TriangleStrip:
+        gpuTopology = "triangle-strip";
+        break;
+      case GpuPrimitiveTopology.LineList:
+        gpuTopology = "line-list";
+        break;
+      case GpuPrimitiveTopology.LineStrip:
+        gpuTopology = "line-strip";
+        break;
+      case GpuPrimitiveTopology.PointList:
+        gpuTopology = "point-list";
+        break;
+      default:
+        gpuTopology = "triangle-list";
+        break;
+    }
+
+    let blend: GPUBlendState | undefined;
+    if (blendMode === PSX_BLEND_MODE.HALF_ADD) {
+      blend = {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      };
+    } else if (blendMode === PSX_BLEND_MODE.ADD || blendMode === PSX_BLEND_MODE.ADD_QUARTER) {
+      blend = {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+      };
+    } else if (blendMode === PSX_BLEND_MODE.SUBTRACT) {
+      blend = {
+        color: { srcFactor: "one", dstFactor: "one", operation: "reverse-subtract" },
+        alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+      };
+    }
+
+    const stencilFace: GPUStencilFaceState = {
+      compare: maskCheck ? "equal" : "always",
+      failOp: "keep",
+      depthFailOp: "keep",
+      passOp: forceMask ? (maskCheck ? "increment-clamp" : "replace") : "keep",
+    };
+
+    const vertexBuffers: GPUVertexBufferLayout[] = [
+      {
+        arrayStride: PSX_3D_VERTEX_STRIDE_BYTES,
+        stepMode: "vertex",
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: "float32x4" },
+          { shaderLocation: 1, offset: 16, format: "float32x4" },
+          { shaderLocation: 2, offset: 32, format: "float32x2" },
+          { shaderLocation: 3, offset: 40, format: "float32x2" },
+        ],
+      },
+    ];
+
+    const created = this.device.createRenderPipeline({
+      label: `wmul-psx-3d-pl-${key}`,
+      layout: res.pipelineLayout,
+      vertex: { module: res.shaderModule, entryPoint: "vs_psx_3d", buffers: vertexBuffers },
+      fragment: {
+        module: res.shaderModule,
+        entryPoint: "fs_psx_3d",
+        targets: [blend ? { format: "rgba8unorm", blend } : { format: "rgba8unorm" }],
+      },
+      primitive: { topology: gpuTopology, cullMode: "none" },
+      depthStencil: {
+        format: "depth24plus-stencil8",
+        depthWriteEnabled: depthTest,
+        depthCompare: depthTest ? "less-equal" : "always",
+        stencilReadMask: 0x01,
+        stencilWriteMask: forceMask ? 0x01 : 0x00,
+        stencilFront: stencilFace,
+        stencilBack: stencilFace,
+      },
+    });
+    res.pipelineCache.set(key, created);
+    return created;
+  }
+
+  private getPsx3dSampler(res: PsxGpu3dResources, texFlags: number): GPUSampler {
+    const key = texFlags & 0x07;
+    const cached = res.samplerByFlags.get(key);
+    if (cached) return cached;
+    const modeU: "clamp-to-edge" | "repeat" =
+      (key & PSX_TEX_FLAG.REPEAT_U) !== 0 ? "repeat" : "clamp-to-edge";
+    const modeV: "clamp-to-edge" | "repeat" =
+      (key & PSX_TEX_FLAG.REPEAT_V) !== 0 ? "repeat" : "clamp-to-edge";
+    const filter: "nearest" | "linear" =
+      (key & PSX_TEX_FLAG.LINEAR) !== 0 ? "linear" : "nearest";
+    const created = this.device.createSampler({
+      label: `wmul-psx-3d-smp-${key}`,
+      magFilter: filter,
+      minFilter: filter,
+      addressModeU: modeU,
+      addressModeV: modeV,
+    });
+    res.samplerByFlags.set(key, created);
+    return created;
+  }
+
+  private createPsx3dTargets(
+    res: PsxGpu3dResources,
+    scale: 1 | 2 | 3 | 4,
+    baseWidth: number,
+    baseHeight: number,
+    width: number,
+    height: number,
+  ): void {
+    const texUsage =
+      GPUTextureUsage.RENDER_ATTACHMENT |
+      GPUTextureUsage.TEXTURE_BINDING |
+      (GPUTextureUsage.COPY_SRC ?? 1) |
+      GPUTextureUsage.COPY_DST;
+
+    res.scale = scale;
+    res.baseWidth = baseWidth;
+    res.baseHeight = baseHeight;
+    res.targetWidth = width;
+    res.targetHeight = height;
+
+    res.colorTarget = this.device.createTexture({
+      label: `wmul-psx-3d-color-${width}x${height}`,
+      size: [width, height],
+      format: "rgba8unorm",
+      usage: texUsage,
+    });
+    res.colorTargetView = res.colorTarget.createView();
+    res.overlayBg = this.device.createBindGroup({
+      label: `wmul-psx-3d-overlay-bg-${width}x${height}`,
+      layout: res.overlayBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: res.overlayUniformBuffer } },
+        { binding: 1, resource: this.linearSampler },
+        { binding: 2, resource: res.colorTargetView },
+      ],
+    });
+
+    res.depthStencilTarget = this.device.createTexture({
+      label: `wmul-psx-3d-depth-${width}x${height}`,
+      size: [width, height],
+      format: "depth24plus-stencil8",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    res.depthStencilView = res.depthStencilTarget.createView();
+
+    res.rttTextures = [];
+    res.rttViews = [];
+    res.rttBindGroups = [];
+    for (let i = 0; i < PSX_VIRTUAL_RTT_POOL_SIZE; i++) {
+      const rtt = this.device.createTexture({
+        label: `wmul-psx-rtt-${i + 1}-${width}x${height}`,
+        size: [width, height],
+        format: "rgba8unorm",
+        usage: texUsage,
+      });
+      const rttView = rtt.createView();
+      const bg = this.device.createBindGroup({
+        label: `wmul-psx-rtt-bg-${i + 1}-${width}x${height}`,
+        layout: res.bindGroupLayout,
+        entries: [
+          { binding: 0, resource: { buffer: res.slot0Buffer } },
+          { binding: 1, resource: this.nearestSampler },
+          { binding: 2, resource: rttView },
+        ],
+      });
+      res.rttTextures.push(rtt);
+      res.rttViews.push(rttView);
+      res.rttBindGroups.push(bg);
+    }
+
+    const bpr = Math.ceil((width * 4) / 256) * 256;
+    res.stagingReadbackBytesPerRow = bpr;
+    res.stagingReadbackInFlight = false;
+    res.stagingReadbackBuf = this.device.createBuffer({
+      label: `wmul-psx-rtt-staging-${width}x${height}`,
+      size: bpr * height,
+      usage: (GPUBufferUsage.MAP_READ ?? 1) | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  private rebuildPsx3dTargets(
+    res: PsxGpu3dResources,
+    scale: 1 | 2 | 3 | 4,
+    baseWidth: number,
+    baseHeight: number,
+    width: number,
+    height: number,
+  ): void {
+    res.colorTarget.destroy();
+    res.depthStencilTarget.destroy();
+    for (const rtt of res.rttTextures) {
+      rtt.destroy();
+    }
+    res.stagingReadbackBuf?.destroy();
+    this.createPsx3dTargets(res, scale, baseWidth, baseHeight, width, height);
+  }
+
+  private disposePsx3dResources(): void {
+    if (!this.psx3d) return;
+    this.psx3d.colorTarget.destroy();
+    this.psx3d.depthStencilTarget.destroy();
+    for (const rtt of this.psx3d.rttTextures) {
+      rtt.destroy();
+    }
+    this.psx3d.stagingReadbackBuf?.destroy();
+    this.psx3d.defaultWhiteTex.destroy();
+    this.psx3d.overlayUniformBuffer.destroy();
+    this.psx3d.slot0Buffer.destroy();
+    this.psx3d.vertexBuffer.destroy();
+    this.psx3d.indexBuffer.destroy();
+    this.psx3d.pipelineCache.clear();
+    this.psx3d = null;
   }
 }

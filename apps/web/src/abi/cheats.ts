@@ -493,6 +493,452 @@ export function parseGbaCheatCode(rawCode: string, name?: string): CheatEntry {
   return entries[0]!;
 }
 
+export const PSX_MAIN_RAM_MASK = 0x001fffff;
+
+export type PsxGameSharkCondOp = "eq" | "ne" | "lt" | "gt";
+
+export interface PsxGameSharkCondition {
+  readonly addr: number;
+  readonly size: 1 | 2;
+  readonly op: PsxGameSharkCondOp;
+  readonly value: number;
+}
+
+export type PsxGameSharkAction =
+  | { readonly kind: "write"; readonly addr: number; readonly size: 1 | 2; readonly value: number }
+  | { readonly kind: "inc"; readonly addr: number; readonly size: 1 | 2; readonly delta: number }
+  | { readonly kind: "dec"; readonly addr: number; readonly size: 1 | 2; readonly delta: number }
+  | {
+      readonly kind: "slide";
+      readonly addr: number;
+      readonly size: 1 | 2;
+      readonly baseValue: number;
+      readonly count: number;
+      readonly addrStep: number;
+      readonly valueStep: number;
+    };
+
+export interface PsxGameSharkStep {
+  readonly conditions: readonly PsxGameSharkCondition[];
+  readonly action: PsxGameSharkAction;
+}
+
+export interface PsxGameSharkProgram {
+  readonly normalizedCode: string;
+  readonly steps: readonly PsxGameSharkStep[];
+  readonly hasDynamicOps: boolean;
+}
+
+function stripOptionalHexPrefix(tok: string): string {
+  if (tok.startsWith("0X") || tok.startsWith("0x")) {
+    return tok.slice(2);
+  }
+  return tok;
+}
+
+function assertAllHex(hex: string, context: string): void {
+  for (let i = 0; i < hex.length; i++) {
+    const ch = hex[i]!;
+    if (!/^[0-9A-Fa-f]$/.test(ch)) {
+      throw new Error(`Invalid character '${ch}' in PSX GameShark code '${context}'.`);
+    }
+  }
+}
+
+function tokenizePsxGameSharkLines(
+  rawCode: string,
+): Array<readonly [number, number, string, string]> {
+  const stripped = rawCode
+    .split(/\r?\n/)
+    .map((line) => {
+      const hashIdx = line.indexOf("#");
+      const slashIdx = line.indexOf("//");
+      let end = line.length;
+      if (hashIdx >= 0 && hashIdx < end) end = hashIdx;
+      if (slashIdx >= 0 && slashIdx < end) end = slashIdx;
+      return line.slice(0, end);
+    })
+    .join("\n");
+
+  const tokens = stripped
+    .split(/[\s;]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+
+  if (tokens.length === 0) {
+    throw new Error("PSX GameShark code cannot be empty.");
+  }
+
+  const pairs: Array<readonly [number, number, string, string]> = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const rawTok = tokens[i]!;
+    const dashIdx = rawTok.indexOf("-");
+    let w0Hex: string;
+    let w1Hex: string;
+
+    if (dashIdx >= 0) {
+      const lhs = stripOptionalHexPrefix(rawTok.slice(0, dashIdx)).toUpperCase();
+      const rhs = stripOptionalHexPrefix(rawTok.slice(dashIdx + 1)).toUpperCase();
+      assertAllHex(lhs, rawTok);
+      assertAllHex(rhs, rawTok);
+      if (lhs.length !== 8 || rhs.length !== 4) {
+        throw new Error(
+          `Invalid PSX GameShark code length in '${rawTok}': expected 8-hex + 4-hex (TTAAAAAA-VVVV).`,
+        );
+      }
+      w0Hex = lhs;
+      w1Hex = rhs;
+    } else {
+      const clean = stripOptionalHexPrefix(rawTok).toUpperCase();
+      assertAllHex(clean, rawTok);
+      if (clean.length === 12) {
+        w0Hex = clean.slice(0, 8);
+        w1Hex = clean.slice(8, 12);
+      } else if (clean.length === 8) {
+        const nextTok = tokens[i + 1];
+        if (!nextTok) {
+          throw new Error(
+            `Invalid PSX GameShark code length in '${rawTok}': missing 4-hex value word (TTAAAAAA VVVV).`,
+          );
+        }
+        const rhs = stripOptionalHexPrefix(nextTok).toUpperCase();
+        assertAllHex(rhs, nextTok);
+        if (rhs.length !== 4) {
+          throw new Error(
+            `Invalid PSX GameShark value length in '${nextTok}': expected 4 hex digits (got ${rhs.length}).`,
+          );
+        }
+        i++;
+        w0Hex = clean;
+        w1Hex = rhs;
+      } else {
+        throw new Error(
+          `Invalid PSX GameShark code length in '${rawTok}': expected 8-hex + 4-hex or 12-hex (got ${clean.length}).`,
+        );
+      }
+    }
+
+    pairs.push([
+      Number.parseInt(w0Hex, 16) >>> 0,
+      Number.parseInt(w1Hex, 16) & 0xffff,
+      w0Hex,
+      w1Hex,
+    ]);
+  }
+
+  return pairs;
+}
+
+/**
+ * Clean-room PS1 / PSX GameShark & Action Replay decoder matching
+ * `crates/runtime-common/src/cheat.rs::PsxGameSharkDecoder` 100% identically:
+ * - Syntax: `TTAAAAAA VVVV`, `TTAAAAAA-VVVV`, or contiguous `TTAAAAAAVVVV` (optional `0x`, `#`/`//` comments)
+ * - Address masking: `addr = w0 & 0x001F_FFFF` (2 MiB PSX Main RAM offset; no bit-0 clearing on decode)
+ * - Opcodes:
+ *   - `30`: 8-bit RAM write (`VV`)
+ *   - `80`: 16-bit LE RAM write (`VVVV`)
+ *   - `10` / `11`: 16-bit LE wrapping inc / dec (`VVVV`)
+ *   - `20` / `21`: 8-bit wrapping inc / dec (`VV`)
+ *   - `D0`/`D1`/`D2`/`D3`: 16-bit unsigned conditional (`==`, `!=`, `<`, `>`) guarding next logical op
+ *   - `E0`/`E1`/`E2`/`E3`: 8-bit unsigned conditional (`==`, `!=`, `<`, `>`) guarding next logical op
+ *   - `50`: Multi-write slide (`5000NNSS VVVV` + `80`/`30` base line; `NN` in `1..=255`, byte2 == 0)
+ */
+export class PsxGameSharkDecoder {
+  static decodeProgram(rawCode: string): PsxGameSharkProgram {
+    const pairs = tokenizePsxGameSharkLines(rawCode);
+    const normalizedCode = pairs.map((p) => `${p[2]} ${p[3]}`).join("\n");
+    const steps: PsxGameSharkStep[] = [];
+    let pendingConds: PsxGameSharkCondition[] = [];
+    let hasDynamicOps = false;
+
+    const flushConds = (): readonly PsxGameSharkCondition[] => {
+      const captured = pendingConds;
+      pendingConds = [];
+      return captured;
+    };
+
+    for (let idx = 0; idx < pairs.length; idx++) {
+      const [w0, w1, w0Hex, w1Hex] = pairs[idx]!;
+      const tt = (w0 >>> 24) & 0xff;
+      const addr = (w0 & PSX_MAIN_RAM_MASK) >>> 0;
+      const val16 = w1 & 0xffff;
+      const val8 = w1 & 0xff;
+      const lineStr = `${w0Hex} ${w1Hex}`;
+
+      switch (tt) {
+        case 0x30: {
+          const conds = flushConds();
+          const staticSameAddrEq =
+            conds.length === 1 &&
+            conds[0]!.op === "eq" &&
+            conds[0]!.size === 1 &&
+            conds[0]!.addr === addr;
+          if (conds.length > 0 && !staticSameAddrEq) hasDynamicOps = true;
+          steps.push({
+            conditions: conds,
+            action: { kind: "write", addr, size: 1, value: val8 },
+          });
+          break;
+        }
+        case 0x80: {
+          const conds = flushConds();
+          const staticSameAddrEq =
+            conds.length === 1 &&
+            conds[0]!.op === "eq" &&
+            conds[0]!.size === 2 &&
+            conds[0]!.addr === addr;
+          if (conds.length > 0 && !staticSameAddrEq) hasDynamicOps = true;
+          steps.push({
+            conditions: conds,
+            action: { kind: "write", addr, size: 2, value: val16 },
+          });
+          break;
+        }
+        case 0x10:
+          hasDynamicOps = true;
+          steps.push({
+            conditions: flushConds(),
+            action: { kind: "inc", addr, size: 2, delta: val16 },
+          });
+          break;
+        case 0x11:
+          hasDynamicOps = true;
+          steps.push({
+            conditions: flushConds(),
+            action: { kind: "dec", addr, size: 2, delta: val16 },
+          });
+          break;
+        case 0x20:
+          hasDynamicOps = true;
+          steps.push({
+            conditions: flushConds(),
+            action: { kind: "inc", addr, size: 1, delta: val8 },
+          });
+          break;
+        case 0x21:
+          hasDynamicOps = true;
+          steps.push({
+            conditions: flushConds(),
+            action: { kind: "dec", addr, size: 1, delta: val8 },
+          });
+          break;
+        case 0xd0:
+        case 0xd1:
+        case 0xd2:
+        case 0xd3: {
+          const op: PsxGameSharkCondOp =
+            tt === 0xd0 ? "eq" : tt === 0xd1 ? "ne" : tt === 0xd2 ? "lt" : "gt";
+          pendingConds.push({ addr, size: 2, op, value: val16 });
+          break;
+        }
+        case 0xe0:
+        case 0xe1:
+        case 0xe2:
+        case 0xe3: {
+          const op: PsxGameSharkCondOp =
+            tt === 0xe0 ? "eq" : tt === 0xe1 ? "ne" : tt === 0xe2 ? "lt" : "gt";
+          pendingConds.push({ addr, size: 1, op, value: val8 });
+          break;
+        }
+        case 0x50: {
+          const midByte = (w0 >>> 16) & 0xff;
+          if (midByte !== 0) {
+            throw new Error(
+              `Invalid PSX GameShark 50 slide header '${lineStr}': byte 2 must be 00 (got ${midByte.toString(16).toUpperCase().padStart(2, "0")}).`,
+            );
+          }
+          const count = (w0 >>> 8) & 0xff;
+          if (count === 0) {
+            throw new Error(
+              `Invalid PSX GameShark 50 slide count 0 in '${lineStr}' (expected 1..255).`,
+            );
+          }
+          const addrStep = w0 & 0xff;
+          const next = pairs[idx + 1];
+          if (!next) {
+            throw new Error(
+              `Incomplete PSX GameShark 50 slide code '${lineStr}': missing base 80/30 line.`,
+            );
+          }
+          idx++;
+          const [baseW0, baseW1, baseW0Hex, baseW1Hex] = next;
+          const baseTt = (baseW0 >>> 24) & 0xff;
+          if (baseTt !== 0x80 && baseTt !== 0x30) {
+            throw new Error(
+              `Invalid PSX GameShark 50 slide base opcode '${baseW0Hex} ${baseW1Hex}': expected 80 or 30.`,
+            );
+          }
+          const baseAddr = (baseW0 & PSX_MAIN_RAM_MASK) >>> 0;
+          const size: 1 | 2 = baseTt === 0x80 ? 2 : 1;
+          const mask = size === 2 ? 0xffff : 0xff;
+          const baseVal = baseW1 & mask;
+          const conds = flushConds();
+          if (conds.length > 0) hasDynamicOps = true;
+
+          // Keep the 50 slide as a single atomic step so any guarding conditional(s)
+          // evaluate ONCE for the entire slide (matching Rust `SlideWrite` 100% even
+          // when an early write overwrites the tested address).
+          steps.push({
+            conditions: conds,
+            action: {
+              kind: "slide",
+              addr: baseAddr,
+              size,
+              baseValue: baseVal,
+              count,
+              addrStep,
+              valueStep: val16,
+            },
+          });
+          break;
+        }
+        default:
+          throw new Error(
+            `Unsupported PSX GameShark opcode 0x${tt.toString(16).toUpperCase().padStart(2, "0")} in '${lineStr}'.`,
+          );
+      }
+    }
+
+    if (pendingConds.length > 0) {
+      throw new Error(
+        "Invalid PSX GameShark syntax: trailing conditional code without a guarded operation.",
+      );
+    }
+
+    if (steps.length === 0) {
+      throw new Error(`PSX GameShark code '${rawCode}' produced no operations.`);
+    }
+
+    return { normalizedCode, steps, hasDynamicOps };
+  }
+
+  static decodeLines(rawCode: string, name?: string): CheatEntry[] {
+    const program = PsxGameSharkDecoder.decodeProgram(rawCode);
+    const expanded: Array<{
+      readonly addr: number;
+      readonly size: 1 | 2;
+      readonly value: number;
+      readonly compare?: number;
+    }> = [];
+
+    for (const step of program.steps) {
+      const act = step.action;
+      if (act.kind === "slide") {
+        const mask = act.size === 2 ? 0xffff : 0xff;
+        for (let i = 0; i < act.count; i++) {
+          expanded.push({
+            addr: ((act.addr + i * act.addrStep) & PSX_MAIN_RAM_MASK) >>> 0,
+            size: act.size,
+            value: (act.baseValue + i * act.valueStep) & mask,
+          });
+        }
+      } else {
+        const cond0 = step.conditions.length === 1 ? step.conditions[0] : undefined;
+        const compare =
+          act.kind === "write" &&
+          cond0 &&
+          cond0.op === "eq" &&
+          cond0.addr === act.addr &&
+          cond0.size === act.size
+            ? cond0.value
+            : undefined;
+        expanded.push({
+          addr: act.addr,
+          size: act.size,
+          value: act.kind === "write" ? act.value : act.delta,
+          ...(compare !== undefined ? { compare } : {}),
+        });
+      }
+    }
+
+    return expanded.map((item, idx) => {
+      const baseName =
+        name?.trim() || `PSX GS ${item.addr.toString(16).toUpperCase().padStart(6, "0")}`;
+      const label = expanded.length === 1 ? baseName : `${baseName} #${idx + 1}`;
+      return {
+        id: makeCheatId(),
+        name: label,
+        code: program.normalizedCode,
+        kind: "ram-write",
+        enabled: true,
+        addr: item.addr,
+        size: item.size,
+        value: item.value,
+        ...(item.compare !== undefined ? { compare: item.compare } : {}),
+      };
+    });
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    return PsxGameSharkDecoder.decodeLines(rawCode, name)[0]!;
+  }
+
+  /**
+   * Executes a decoded PSX GameShark program against a PSX Main RAM byte slice (little-endian),
+   * supporting all `30`/`80`/`10`/`11`/`20`/`21`/`D0..D3`/`E0..E3`/`50` semantics identically to Rust.
+   */
+  static applyProgram(ram: Uint8Array, program: PsxGameSharkProgram): number {
+    const readVal = (addr: number, size: 1 | 2): number | null => {
+      if (size === 2) {
+        if (addr + 1 >= ram.byteLength) return null;
+        return (ram[addr]! | (ram[addr + 1]! << 8)) & 0xffff;
+      }
+      if (addr >= ram.byteLength) return null;
+      return ram[addr]! & 0xff;
+    };
+
+    const writeVal = (addr: number, size: 1 | 2, value: number): boolean => {
+      if (size === 2) {
+        if (addr + 1 >= ram.byteLength) return false;
+        ram[addr] = value & 0xff;
+        ram[addr + 1] = (value >>> 8) & 0xff;
+        return true;
+      }
+      if (addr >= ram.byteLength) return false;
+      ram[addr] = value & 0xff;
+      return true;
+    };
+
+    let applied = 0;
+    for (const step of program.steps) {
+      let condPass = true;
+      for (const c of step.conditions) {
+        const cur = readVal(c.addr, c.size);
+        if (cur === null) {
+          condPass = false;
+          break;
+        }
+        if (c.op === "eq" && cur !== c.value) condPass = false;
+        else if (c.op === "ne" && cur === c.value) condPass = false;
+        else if (c.op === "lt" && !(cur < c.value)) condPass = false;
+        else if (c.op === "gt" && !(cur > c.value)) condPass = false;
+        if (!condPass) break;
+      }
+      if (!condPass) continue;
+
+      const act = step.action;
+      if (act.kind === "write") {
+        if (writeVal(act.addr, act.size, act.value)) applied++;
+      } else if (act.kind === "slide") {
+        const mask = act.size === 2 ? 0xffff : 0xff;
+        for (let i = 0; i < act.count; i++) {
+          const slideAddr = ((act.addr + i * act.addrStep) & PSX_MAIN_RAM_MASK) >>> 0;
+          const slideVal = (act.baseValue + i * act.valueStep) & mask;
+          if (writeVal(slideAddr, act.size, slideVal)) applied++;
+        }
+      } else {
+        const cur = readVal(act.addr, act.size);
+        if (cur === null) continue;
+        const mask = act.size === 2 ? 0xffff : 0xff;
+        const next =
+          act.kind === "inc" ? (cur + act.delta) & mask : (cur - act.delta) & mask;
+        if (writeVal(act.addr, act.size, next)) applied++;
+      }
+    }
+    return applied;
+  }
+}
+
 /**
  * Returns a system-appropriate cheat syntax hint for `<wmul-cheat-panel>`.
  */
@@ -506,8 +952,10 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports PSP CWCheat (_L 0x0AAAAAAA 0x000000VV) and Raw RAM (ADDR:VAL / ADDR:SIZE:VAL).";
     case "nds":
       return "Supports Action Replay DS (XXXXXXXX YYYYYYYY) and Raw RAM (ADDR:VAL / ADDR:SIZE:VAL).";
+    case "psx":
+      return "Supports PSX GameShark / Action Replay (80012345 03E7, 30/80/10/11/20/21/D0-D3/E0-E3/50) and Raw RAM (ADDR:VAL / ADDR:SIZE:VAL).";
     default:
-      return "Supports Raw (0000:FF), GBA GameShark/AR (02001234 000000FF), GB/GBC Game Genie (XXX-XXX / XXX-XXX-XXX), GB GameShark (01XXYYYY), PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
+      return "Supports Raw (0000:FF), PSX GameShark (80012345 03E7), GBA GameShark/AR (02001234 000000FF), GB/GBC Game Genie (XXX-XXX / XXX-XXX-XXX), GB GameShark (01XXYYYY), PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
 }
 
@@ -524,8 +972,10 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. _L 0x00000000 0x000000FF, 0000:80)";
     case "nds":
       return "Code (e.g. 02001234 000003E7, 0000:80)";
+    case "psx":
+      return "Code (e.g. 80012340 03E7, 30012345 0063, 0000:80)";
     default:
-      return "Code (e.g. 0000:80, 02001234 000000FF, _L 0x00000000 0x000000FF, SXIOPO)";
+      return "Code (e.g. 0000:80, 80012340 03E7, 02001234 000000FF, _L 0x00000000 0x000000FF, SXIOPO)";
   }
 }
 
@@ -630,6 +1080,11 @@ export function parseCheatCode(
     throw new Error(
       `Unrecognized GB/GBC cheat '${rawCode}'. Use Raw (C000:FF or C000:1:FF), Game Genie (XXX-XXX / XXX-XXX-XXX), or GameShark (01XXYYYY).`,
     );
+  }
+
+  // PSX explicit mode: route non-raw syntax to PsxGameSharkDecoder (matches Rust 100%)
+  if (systemSlug === "psx") {
+    return PsxGameSharkDecoder.decode(rawCode, name);
   }
 
   // Unambiguous GB / GBC Game Genie formats in generic mode: XXX-XXX, XXX-XXX-XXX, or 9 hex digits

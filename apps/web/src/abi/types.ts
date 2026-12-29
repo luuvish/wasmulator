@@ -9,9 +9,10 @@ export const enum SystemId {
   Psp = 5,
   Gba = 6,
   Gb = 7,
+  Psx = 8,
 }
 
-export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp" | "gba" | "gb";
+export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp" | "gba" | "gb" | "psx";
 
 export type ResetKind = "soft" | "hard";
 
@@ -312,6 +313,62 @@ export interface GbCartridgeHeaderInfo {
   readonly hasRumble: boolean;
   readonly ramSizeBytes: number;
 }
+
+export type PsxRegion = "auto" | "ntsc" | "pal";
+
+export type PsxDeinterlaceMode = "weave" | "bob";
+
+export type PsxControllerMode = "digital" | "dualshock";
+
+export type Psx3dScale = 1 | 2 | 3 | 4;
+
+export interface PsxVideoOptions {
+  readonly resolutionScale: Psx3dScale;
+  readonly pgxpEnabled: boolean;
+  readonly dithering: boolean;
+  readonly trueColor24: boolean;
+  readonly deinterlace: PsxDeinterlaceMode;
+}
+
+export const DEFAULT_PSX_VIDEO_OPTIONS: PsxVideoOptions = {
+  resolutionScale: 1,
+  pgxpEnabled: true,
+  dithering: true,
+  trueColor24: false,
+  deinterlace: "weave",
+};
+
+export interface PsxRuntimeConfig {
+  readonly region: PsxRegion;
+  readonly videoOptions: PsxVideoOptions;
+  readonly controllerMode: PsxControllerMode;
+}
+
+export const DEFAULT_PSX_RUNTIME_CONFIG: PsxRuntimeConfig = {
+  region: "auto",
+  videoOptions: { ...DEFAULT_PSX_VIDEO_OPTIONS },
+  controllerMode: "dualshock",
+};
+
+export const PSX_MEDIA_SLOT = {
+  DISC: 0,
+  MC0: 1,
+  MC1: 2,
+} as const;
+
+export const PSX_FIRMWARE_KEYS = ["psx-bios"] as const;
+export const PSX_BIOS_SIZE_BYTES = 524288; // 512 KiB
+export const PSX_MEMORY_CARD_SIZE_BYTES = 131072; // 128 KiB
+
+export const PSX_NTSC_FPS = {
+  num: 60000,
+  den: 1001,
+} as const;
+
+export const PSX_PAL_FPS = {
+  num: 50,
+  den: 1,
+} as const;
 
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
@@ -622,6 +679,14 @@ export interface CoreInstance {
   readonly handlesNativeGbColorCorrection?: boolean;
   getGbRtcState?(): GbMbc3RtcState | null;
   setGbRtcState?(rtc: GbMbc3RtcState | null): void;
+  setPsxRegion?(region: PsxRegion): void;
+  getPsxRegion?(): PsxRegion;
+  setPsxVideoOptions?(options: PsxVideoOptions): void;
+  getPsxVideoOptions?(): PsxVideoOptions;
+  setPsxControllerMode?(mode: PsxControllerMode): void;
+  getPsxControllerMode?(): PsxControllerMode;
+  swapPsxDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
+  swapPsxHostDisc?(name: string, handle: number, totalSize: number): boolean;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -656,7 +721,16 @@ export interface CoreInstance {
   dispose(): void;
 }
 
-export const SYSTEM_SLUGS: readonly SystemSlug[] = ["nes", "msx", "snes", "nds", "psp", "gba", "gb"];
+export const SYSTEM_SLUGS: readonly SystemSlug[] = [
+  "nes",
+  "msx",
+  "snes",
+  "nds",
+  "psp",
+  "gba",
+  "gb",
+  "psx",
+];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
   switch (id) {
@@ -674,6 +748,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "gba";
     case SystemId.Gb:
       return "gb";
+    case SystemId.Psx:
+      return "psx";
   }
 }
 
@@ -693,7 +769,102 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Gba;
     case "gb":
       return SystemId.Gb;
+    case "psx":
+      return SystemId.Psx;
   }
+}
+
+function asciiMatchAt(bytes: Uint8Array, offset: number, ascii: string): boolean {
+  if (offset < 0 || offset + ascii.length > bytes.byteLength) return false;
+  for (let i = 0; i < ascii.length; i++) {
+    if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function hasRawCdSyncHeader(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 12) return false;
+  if (bytes[0] !== 0x00 || bytes[11] !== 0x00) return false;
+  for (let i = 1; i <= 10; i++) {
+    if (bytes[i] !== 0xff) return false;
+  }
+  return true;
+}
+
+/**
+ * Inspects optional file header bytes (up to ~40 KiB covering ISO9660 PVD at LBA 16) to
+ * cleanly disambiguate PSX executables (`PS-X EXE`), CHD v4/v5 (`MComprHD`), raw 2352-byte
+ * CD-ROM images, and PSX CD-XA / ISO9660 discs from PSP UMD `.iso`/`.cso` images.
+ */
+export function detectSystemFromMedia(
+  filename: string,
+  headerBytes?: Uint8Array,
+): SystemSlug | null {
+  const lower = filename.toLowerCase();
+
+  // Explicit header magic checks take priority when header bytes are supplied
+  if (headerBytes && headerBytes.byteLength >= 8) {
+    // PS-X EXE executable magic ("PS-X EXE")
+    if (asciiMatchAt(headerBytes, 0, "PS-X EXE")) {
+      return "psx";
+    }
+    // Compressed Hunks of Data ("MComprHD")
+    if (asciiMatchAt(headerBytes, 0, "MComprHD")) {
+      return "psx";
+    }
+    // PSP compressed ISO ("CISO") or EBOOT ("\x00PBP") or encrypted "~PSP"
+    if (
+      asciiMatchAt(headerBytes, 0, "CISO") ||
+      asciiMatchAt(headerBytes, 0, "~PSP") ||
+      (headerBytes[0] === 0x00 &&
+        headerBytes[1] === 0x50 &&
+        headerBytes[2] === 0x42 &&
+        headerBytes[3] === 0x50)
+    ) {
+      return "psp";
+    }
+    // Raw 2352-byte CD-ROM sync pattern (00 FF*10 00) — PSX Mode 2/Mode 1 raw disc image
+    if (hasRawCdSyncHeader(headerBytes)) {
+      return "psx";
+    }
+    // Check ISO9660 Primary Volume Descriptor (PVD) at LBA 16 (2048B/sector -> 0x8000)
+    // or raw 2352B/sector (Mode 2 Form 1 -> 16*2352 + 24 = 37656; Mode 1 -> 16*2352 + 16 = 37648)
+    const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
+    for (const pvdOff of pvdOffsets) {
+      if (
+        pvdOff + 40 <= headerBytes.byteLength &&
+        headerBytes[pvdOff] === 0x01 &&
+        asciiMatchAt(headerBytes, pvdOff + 1, "CD001")
+      ) {
+        if (asciiMatchAt(headerBytes, pvdOff + 8, "PSP GAME")) {
+          return "psp";
+        }
+        // Standard PSX disc ISO9660 system identifier or CD-XA001 marker at PVD+0x400
+        const psxSysId = String.fromCharCode(
+          0x50,
+          0x4c,
+          0x41,
+          0x59,
+          0x53,
+          0x54,
+          0x41,
+          0x54,
+          0x49,
+          0x4f,
+          0x4e,
+        );
+        if (
+          asciiMatchAt(headerBytes, pvdOff + 8, psxSysId) ||
+          asciiMatchAt(headerBytes, pvdOff + 0x400, "CD-XA001")
+        ) {
+          return "psx";
+        }
+      }
+    }
+  }
+
+  if (lower.endsWith(".cso")) return "psp";
+  return detectSystemFromFilename(filename);
 }
 
 export function detectSystemFromFilename(filename: string): SystemSlug | null {
@@ -717,6 +888,15 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
     return "snes";
   }
   if (lower.endsWith(".nds") || lower.endsWith(".srl") || lower.endsWith(".ids")) return "nds";
+  if (
+    lower.endsWith(".cue") ||
+    lower.endsWith(".chd") ||
+    lower.endsWith(".psexe") ||
+    lower.endsWith(".psx") ||
+    lower.endsWith(".m3u")
+  ) {
+    return "psx";
+  }
   if (
     lower.endsWith(".iso") ||
     lower.endsWith(".cso") ||
@@ -786,6 +966,27 @@ export function detectMediaSlotForFilename(
       return GB_MEDIA_SLOT.SAVE_RAM;
     }
     return GB_MEDIA_SLOT.CARTRIDGE;
+  }
+  if (slug === "psx") {
+    if (lower.endsWith(".mc1")) {
+      return PSX_MEDIA_SLOT.MC1;
+    }
+    if (
+      lower.endsWith(".mcr") ||
+      lower.endsWith(".mcd") ||
+      lower.endsWith(".mc0") ||
+      lower.endsWith(".gme") ||
+      lower.endsWith(".mem")
+    ) {
+      if (/(?:^|[._-])(?:mc1|card2|slot2)(?:[._-]|$)/.test(lower)) {
+        return PSX_MEDIA_SLOT.MC1;
+      }
+      if (occupiedSlots?.has(PSX_MEDIA_SLOT.MC0) && !occupiedSlots.has(PSX_MEDIA_SLOT.MC1)) {
+        return PSX_MEDIA_SLOT.MC1;
+      }
+      return PSX_MEDIA_SLOT.MC0;
+    }
+    return PSX_MEDIA_SLOT.DISC;
   }
   return 0;
 }

@@ -34,7 +34,11 @@ export interface VirtualPadButtonSpec {
 export interface VirtualPadLayout {
   readonly systemName: string;
   readonly hasShoulders: boolean;
+  readonly hasL2R2: boolean;
+  readonly shoulderLeftId: string;
+  readonly shoulderRightId: string;
   readonly hasAnalogStick: boolean;
+  readonly hasRightAnalogStick: boolean;
   readonly actionButtons: readonly VirtualPadButtonSpec[];
   readonly centerButtons: readonly string[];
 }
@@ -45,8 +49,12 @@ export function deriveVirtualPadLayout(descriptor: SystemDescriptor): VirtualPad
   const axes = port0 && port0.device.kind === "gamepad" ? port0.device.axes : [];
   const has = (name: string): boolean => btns.includes(name);
 
-  const hasShoulders = has("L") || has("R");
+  const hasShoulders = has("L") || has("R") || has("L1") || has("R1");
+  const hasL2R2 = has("L2") || has("R2");
+  const shoulderLeftId = has("L1") ? "L1" : "L";
+  const shoulderRightId = has("R1") ? "R1" : "R";
   const hasAnalogStick = axes.length >= 2;
+  const hasRightAnalogStick = axes.length >= 4;
   const actionButtons: VirtualPadButtonSpec[] = [];
 
   if (has("N") && has("S") && has("E") && has("W")) {
@@ -80,7 +88,11 @@ export function deriveVirtualPadLayout(descriptor: SystemDescriptor): VirtualPad
   return {
     systemName: descriptor.displayName,
     hasShoulders,
+    hasL2R2,
+    shoulderLeftId,
+    shoulderRightId,
     hasAnalogStick,
+    hasRightAnalogStick,
     actionButtons,
     centerButtons,
   };
@@ -103,10 +115,21 @@ export function renderVirtualPadSvgMarkup(descriptor: SystemDescriptor): string 
     .join("");
 
   const shouldersHtml = layout.hasShoulders
-    ? `<div class="vpad-shoulders">
-        <button type="button" class="vpad-pill" data-btn="L" aria-label="Left Shoulder">L</button>
-        <button type="button" class="vpad-pill" data-btn="R" aria-label="Right Shoulder">R</button>
-      </div>`
+    ? layout.hasL2R2
+      ? `<div class="vpad-shoulders">
+          <div class="vpad-shoulder-pair">
+            <button type="button" class="vpad-pill" data-btn="L2" aria-label="Left Trigger L2">L2</button>
+            <button type="button" class="vpad-pill" data-btn="${layout.shoulderLeftId}" aria-label="Left Shoulder ${layout.shoulderLeftId}">${layout.shoulderLeftId}</button>
+          </div>
+          <div class="vpad-shoulder-pair">
+            <button type="button" class="vpad-pill" data-btn="${layout.shoulderRightId}" aria-label="Right Shoulder ${layout.shoulderRightId}">${layout.shoulderRightId}</button>
+            <button type="button" class="vpad-pill" data-btn="R2" aria-label="Right Trigger R2">R2</button>
+          </div>
+        </div>`
+      : `<div class="vpad-shoulders">
+          <button type="button" class="vpad-pill" data-btn="${layout.shoulderLeftId}" aria-label="Left Shoulder">${layout.shoulderLeftId}</button>
+          <button type="button" class="vpad-pill" data-btn="${layout.shoulderRightId}" aria-label="Right Shoulder">${layout.shoulderRightId}</button>
+        </div>`
     : "";
 
   const centerHtml = layout.centerButtons
@@ -123,11 +146,21 @@ export function renderVirtualPadSvgMarkup(descriptor: SystemDescriptor): string 
 
   const analogStickSvg = layout.hasAnalogStick
     ? `
-        <svg class="vpad-stick" data-el="vpad-stick" viewBox="0 0 120 120" width="112" height="112" role="slider" aria-label="Analog Thumbstick">
+        <svg class="vpad-stick" data-el="vpad-stick" viewBox="0 0 120 120" width="112" height="112" role="slider" aria-label="Left Analog Thumbstick">
           <circle cx="60" cy="60" r="50" class="vpad-stick-base" />
           <line x1="60" y1="18" x2="60" y2="102" class="vpad-stick-axis" />
           <line x1="18" y1="60" x2="102" y2="60" class="vpad-stick-axis" />
           <circle cx="60" cy="60" r="22" class="vpad-stick-knob" data-el="vpad-stick-knob" />
+        </svg>`
+    : "";
+
+  const rightAnalogStickSvg = layout.hasRightAnalogStick
+    ? `
+        <svg class="vpad-stick" data-el="vpad-stick-right" viewBox="0 0 120 120" width="112" height="112" role="slider" aria-label="Right Analog Thumbstick">
+          <circle cx="60" cy="60" r="50" class="vpad-stick-base" />
+          <line x1="60" y1="18" x2="60" y2="102" class="vpad-stick-axis" />
+          <line x1="18" y1="60" x2="102" y2="60" class="vpad-stick-axis" />
+          <circle cx="60" cy="60" r="22" class="vpad-stick-knob" data-el="vpad-stick-right-knob" />
         </svg>`
     : "";
 
@@ -148,9 +181,12 @@ export function renderVirtualPadSvgMarkup(descriptor: SystemDescriptor): string 
         ${analogStickSvg}
       </div>
       <div class="vpad-center">${centerHtml}</div>
-      <svg class="vpad-actions" viewBox="0 0 160 160" width="144" height="144" aria-label="Action Buttons">
-        ${actionSvg}
-      </svg>
+      <div class="vpad-right-cluster">
+        ${rightAnalogStickSvg}
+        <svg class="vpad-actions" viewBox="0 0 160 160" width="144" height="144" aria-label="Action Buttons">
+          ${actionSvg}
+        </svg>
+      </div>
     </div>
   `;
 }
@@ -178,35 +214,57 @@ export function computeVirtualStickVector(
 
 /**
  * Binds multi-touch PointerEvents on a rendered virtual touch pad container,
- * supporting both digital buttons and the responsive SVG Analog Thumbstick simultaneously.
+ * supporting digital buttons and dual responsive SVG Analog Thumbsticks simultaneously.
  */
 export function bindVirtualPadPointerEvents(
   container: HTMLElement,
   onButtonChange: (button: string, pressed: boolean) => void,
   onAnalogChange?: (x: number, y: number) => void,
+  onRightAnalogChange?: (x: number, y: number) => void,
 ): () => void {
   const activePointers = new Map<number, string>();
   let stickPointerId: number | null = null;
+  let rightStickPointerId: number | null = null;
   const stickEl = container.querySelector<SVGSVGElement>('[data-el="vpad-stick"]');
   const stickKnobEl = container.querySelector<SVGCircleElement>('[data-el="vpad-stick-knob"]');
+  const rightStickEl = container.querySelector<SVGSVGElement>('[data-el="vpad-stick-right"]');
+  const rightStickKnobEl = container.querySelector<SVGCircleElement>(
+    '[data-el="vpad-stick-right-knob"]',
+  );
 
-  const updateStickVisual = (nx: number, ny: number): void => {
-    if (!stickKnobEl) return;
-    stickKnobEl.setAttribute("cx", String(60 + nx * 28));
-    stickKnobEl.setAttribute("cy", String(60 + ny * 28));
-    stickEl?.classList.toggle("is-active", nx !== 0 || ny !== 0);
+  const updateStickVisual = (
+    el: SVGSVGElement | null,
+    knobEl: SVGCircleElement | null,
+    nx: number,
+    ny: number,
+  ): void => {
+    if (!knobEl) return;
+    knobEl.setAttribute("cx", String(60 + nx * 28));
+    knobEl.setAttribute("cy", String(60 + ny * 28));
+    el?.classList.toggle("is-active", nx !== 0 || ny !== 0);
   };
 
   const releaseStick = (): void => {
     if (stickPointerId === null) return;
     stickPointerId = null;
-    updateStickVisual(0, 0);
+    updateStickVisual(stickEl, stickKnobEl, 0, 0);
     onAnalogChange?.(0, 0);
+  };
+
+  const releaseRightStick = (): void => {
+    if (rightStickPointerId === null) return;
+    rightStickPointerId = null;
+    updateStickVisual(rightStickEl, rightStickKnobEl, 0, 0);
+    onRightAnalogChange?.(0, 0);
   };
 
   const releasePointer = (pointerId: number): void => {
     if (pointerId === stickPointerId) {
       releaseStick();
+      return;
+    }
+    if (pointerId === rightStickPointerId) {
+      releaseRightStick();
       return;
     }
     const prevBtn = activePointers.get(pointerId);
@@ -229,13 +287,13 @@ export function bindVirtualPadPointerEvents(
     return hit?.getAttribute("data-btn") ?? null;
   };
 
-  const isInsideStick = (target: EventTarget | null): boolean => {
-    if (!stickEl || !(target instanceof Element)) return false;
-    return target.closest('[data-el="vpad-stick"]') === stickEl;
+  const isInsideEl = (target: EventTarget | null, el: SVGSVGElement | null, attr: string): boolean => {
+    if (!el || !(target instanceof Element)) return false;
+    return target.closest(`[data-el="${attr}"]`) === el;
   };
 
   const onDown = (ev: PointerEvent): void => {
-    if (isInsideStick(ev.target) && stickEl && stickPointerId === null) {
+    if (isInsideEl(ev.target, stickEl, "vpad-stick") && stickEl && stickPointerId === null) {
       ev.preventDefault();
       stickPointerId = ev.pointerId;
       const [nx, ny] = computeVirtualStickVector(
@@ -243,8 +301,25 @@ export function bindVirtualPadPointerEvents(
         ev.clientY,
         stickEl.getBoundingClientRect(),
       );
-      updateStickVisual(nx, ny);
+      updateStickVisual(stickEl, stickKnobEl, nx, ny);
       onAnalogChange?.(nx, ny);
+      return;
+    }
+
+    if (
+      isInsideEl(ev.target, rightStickEl, "vpad-stick-right") &&
+      rightStickEl &&
+      rightStickPointerId === null
+    ) {
+      ev.preventDefault();
+      rightStickPointerId = ev.pointerId;
+      const [nx, ny] = computeVirtualStickVector(
+        ev.clientX,
+        ev.clientY,
+        rightStickEl.getBoundingClientRect(),
+      );
+      updateStickVisual(rightStickEl, rightStickKnobEl, nx, ny);
+      onRightAnalogChange?.(nx, ny);
       return;
     }
 
@@ -266,8 +341,20 @@ export function bindVirtualPadPointerEvents(
         ev.clientY,
         stickEl.getBoundingClientRect(),
       );
-      updateStickVisual(nx, ny);
+      updateStickVisual(stickEl, stickKnobEl, nx, ny);
       onAnalogChange?.(nx, ny);
+      return;
+    }
+
+    if (ev.pointerId === rightStickPointerId && rightStickEl) {
+      ev.preventDefault();
+      const [nx, ny] = computeVirtualStickVector(
+        ev.clientX,
+        ev.clientY,
+        rightStickEl.getBoundingClientRect(),
+      );
+      updateStickVisual(rightStickEl, rightStickKnobEl, nx, ny);
+      onRightAnalogChange?.(nx, ny);
       return;
     }
 
@@ -300,6 +387,7 @@ export function bindVirtualPadPointerEvents(
     window.removeEventListener("pointerup", onUp);
     window.removeEventListener("pointercancel", onUp);
     releaseStick();
+    releaseRightStick();
     for (const id of Array.from(activePointers.keys())) {
       releasePointer(id);
     }
