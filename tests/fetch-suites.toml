@@ -1117,3 +1117,880 @@ kind = "file"
 url = "https://raw.githubusercontent.com/bengalack/vdpcmd/ddcc20325cc667e487e72a819832af5c3b0b93d3/dska/vdpcmd.com"
 dest = "msx/vdpcmd/vdpcmd.com"
 sha256 = "f7a5abec8428b37e7aa6e82cf5744e3b06b29f78b33a07a782170a461970c9b0"
+
+# =============================================================================
+# Phase 3 — SNES Open Test Suites (65C816, SPC700, CPU/APU/PPU/DMA/HDMA ROMs)
+# =============================================================================
+#
+# Tier 1: Silicon / CPU Single-Step Instruction Test Vectors (WDC 65C816)
+# Upstream commit: SingleStepTests/65816 @ 307c63f5673c8c6b861c52f71ddb89212a227480
+# Curated 68-file suite (34 opcodes × emulation `.e.json` + native `.n.json`,
+# 640,400 exact bus-cycle vectors) covering 6502 emulation vs 65C816 native
+# 8/16-bit register modes, REP/SEP/XCE/XBA, stack-relative, 24-bit long and
+# indirect-long addressing, block moves (MVN/MVP), PEA/PEI/PER, JSL/JML/RTL,
+# BRK/COP/RTI, and binary/decimal ADC/SBC.
+# =============================================================================
+
+[[suites]]
+id = "single-step-65816"
+system = "snes"
+tier = 1
+description = "SingleStepTests/65816 JSON instruction-by-instruction vectors for WDC 65C816 emulation & native modes (v1)"
+upstream_repo = "https://github.com/SingleStepTests/65816"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/65816/blob/307c63f5673c8c6b861c52f71ddb89212a227480/LICENCE"
+attribution = "Thomas Harte / SingleStepTests contributors"
+
+[[suites.assets]]
+id = "w65816-00-e-brk"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/00.e.json"
+dest = "single-step-65816/v1/00.e.json"
+sha256 = "8b142c5ba506d1c0b6390495b8963932dc2b88800dc96ef574e7fdff09d8265a"
+
+[[suites.assets]]
+id = "w65816-00-n-brk"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/00.n.json"
+dest = "single-step-65816/v1/00.n.json"
+sha256 = "27e32b58f97d530f0d0e7fa8ea8d16702609daa268704d205b17296ba7f9180d"
+
+[[suites.assets]]
+id = "w65816-02-e-cop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/02.e.json"
+dest = "single-step-65816/v1/02.e.json"
+sha256 = "8b9997aa384a0dc26b529721e0741f84bff1a6fbf80f551ab3de180ce999dc1a"
+
+[[suites.assets]]
+id = "w65816-02-n-cop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/02.n.json"
+dest = "single-step-65816/v1/02.n.json"
+sha256 = "88aa026a94b343a9d1da754b72ec42cc6c71ff325f498271b8c17c440a525e8c"
+
+[[suites.assets]]
+id = "w65816-03-e-ora-sr"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/03.e.json"
+dest = "single-step-65816/v1/03.e.json"
+sha256 = "35abd834aca8902cb63f97ba42126caa4980648507e3e6c14df03aacf781eebb"
+
+[[suites.assets]]
+id = "w65816-03-n-ora-sr"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/03.n.json"
+dest = "single-step-65816/v1/03.n.json"
+sha256 = "d040ba71ff40e5699138a5e3826c5da9c8d0479584a88e932235ed2fdadd0acf"
+
+[[suites.assets]]
+id = "w65816-07-e-ora-dp-ind-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/07.e.json"
+dest = "single-step-65816/v1/07.e.json"
+sha256 = "b269a81e9a61947b32c53a67f100f01b86b81824b8e9c3dd613c676fbe314b2b"
+
+[[suites.assets]]
+id = "w65816-07-n-ora-dp-ind-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/07.n.json"
+dest = "single-step-65816/v1/07.n.json"
+sha256 = "96a756ad72a8565c28026091bf9a74cb72e1657fc5b943fc122926a8a2b7c8c1"
+
+[[suites.assets]]
+id = "w65816-13-e-ora-sr-indy"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/13.e.json"
+dest = "single-step-65816/v1/13.e.json"
+sha256 = "bf7fb785f775e847f296d1250df857a248b2be24fd607df7a99917bdce831c5f"
+
+[[suites.assets]]
+id = "w65816-13-n-ora-sr-indy"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/13.n.json"
+dest = "single-step-65816/v1/13.n.json"
+sha256 = "f0cc659a9a596452726a7f4756a72c8dd5be388e57791c5810c18f02863a3fa6"
+
+[[suites.assets]]
+id = "w65816-17-e-ora-dp-ind-long-y"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/17.e.json"
+dest = "single-step-65816/v1/17.e.json"
+sha256 = "a4d8312a399f89519cd44e1c733cebf7a886848bc913aaa1c9826f656b1e2500"
+
+[[suites.assets]]
+id = "w65816-17-n-ora-dp-ind-long-y"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/17.n.json"
+dest = "single-step-65816/v1/17.n.json"
+sha256 = "f378f88860e59c45c05ea0d1bc440cf8203949b424b638297497fd051e3ca0dd"
+
+[[suites.assets]]
+id = "w65816-20-e-jsr-abs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/20.e.json"
+dest = "single-step-65816/v1/20.e.json"
+sha256 = "8e9fb477204f5f86d175c7453239cdac99575106e662fe2cbd60483f44e23d9a"
+
+[[suites.assets]]
+id = "w65816-20-n-jsr-abs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/20.n.json"
+dest = "single-step-65816/v1/20.n.json"
+sha256 = "5bf8010a9bab224e5ac5394df31a5cca30e18dbed6aad9fd30013e6f8c26a378"
+
+[[suites.assets]]
+id = "w65816-22-e-jsl-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/22.e.json"
+dest = "single-step-65816/v1/22.e.json"
+sha256 = "0dded278502117ecf47f936fbdc1924cb109b72ef9f287a5a2279a82e440b1bd"
+
+[[suites.assets]]
+id = "w65816-22-n-jsl-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/22.n.json"
+dest = "single-step-65816/v1/22.n.json"
+sha256 = "e31eb6c21bfa0ba97c2780163a0c233b205e2552ff40287664fc265d578f9c60"
+
+[[suites.assets]]
+id = "w65816-28-e-plp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/28.e.json"
+dest = "single-step-65816/v1/28.e.json"
+sha256 = "afe32ebbe1a16dd56f557aa2c3c3fa32ce3df348924fa3f6c74e3cc959bb6801"
+
+[[suites.assets]]
+id = "w65816-28-n-plp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/28.n.json"
+dest = "single-step-65816/v1/28.n.json"
+sha256 = "ef73d7e11709f5f7340598fd794ef3a3a10c9bb975638b98fd90a29f1701dc4a"
+
+[[suites.assets]]
+id = "w65816-40-e-rti"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/40.e.json"
+dest = "single-step-65816/v1/40.e.json"
+sha256 = "bf47d1bc884b64714c30e58b2430a70a7d7bfbdc1445f29e0bf9b45461f38692"
+
+[[suites.assets]]
+id = "w65816-40-n-rti"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/40.n.json"
+dest = "single-step-65816/v1/40.n.json"
+sha256 = "ab92b51a271e390b22380a97813753329a9a566f204b82368a8b803d90ee5f42"
+
+[[suites.assets]]
+id = "w65816-44-e-mvp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/44.e.json"
+dest = "single-step-65816/v1/44.e.json"
+sha256 = "58ed188b1a8c72b0bf55852a7b88b3ef108672be1f1bf8f168ca26a4c862e4f7"
+
+[[suites.assets]]
+id = "w65816-44-n-mvp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/44.n.json"
+dest = "single-step-65816/v1/44.n.json"
+sha256 = "39a9b7e929d636e1553ed3163b8d2c6851e063915134685062856580b24824c6"
+
+[[suites.assets]]
+id = "w65816-54-e-mvn"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/54.e.json"
+dest = "single-step-65816/v1/54.e.json"
+sha256 = "7928b23fba517b8cb87df5fba08862843b87429abd0377c6cce808aef0d2d3b2"
+
+[[suites.assets]]
+id = "w65816-54-n-mvn"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/54.n.json"
+dest = "single-step-65816/v1/54.n.json"
+sha256 = "d6344e3a88a375cf932491656615855cb60ca806e3025d860cd1945871726ec2"
+
+[[suites.assets]]
+id = "w65816-5c-e-jml-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/5c.e.json"
+dest = "single-step-65816/v1/5c.e.json"
+sha256 = "e571b0eb9c48c79d679500a34dd0d376bed4a02d0edb0ddcc6f82e1f15f837e1"
+
+[[suites.assets]]
+id = "w65816-5c-n-jml-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/5c.n.json"
+dest = "single-step-65816/v1/5c.n.json"
+sha256 = "45bd6aa7874d460558bd68272b8fa376180eb35f2460381b360ff3c697241fec"
+
+[[suites.assets]]
+id = "w65816-60-e-rts"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/60.e.json"
+dest = "single-step-65816/v1/60.e.json"
+sha256 = "a1e9722c8dd11c5aeaf56c3b2a8f3d4ef552d5e859e2582662f8b6f2c05d3ecb"
+
+[[suites.assets]]
+id = "w65816-60-n-rts"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/60.n.json"
+dest = "single-step-65816/v1/60.n.json"
+sha256 = "00a54bd6396ae66101a78cfdbef462b28b54162a36bec7ed1e075d80f61a9bff"
+
+[[suites.assets]]
+id = "w65816-62-e-per"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/62.e.json"
+dest = "single-step-65816/v1/62.e.json"
+sha256 = "72ff0c2c5672df0193a22f239e6d7898af8479edf88bb0e0787cbadbda12ca7d"
+
+[[suites.assets]]
+id = "w65816-62-n-per"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/62.n.json"
+dest = "single-step-65816/v1/62.n.json"
+sha256 = "c3b3ff9f1eefcff48965b2a015d762a3e60d0cdef9180b6bc6b1853111bbc441"
+
+[[suites.assets]]
+id = "w65816-69-e-adc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/69.e.json"
+dest = "single-step-65816/v1/69.e.json"
+sha256 = "e5ce5587f641bb5d162ae5a009b494e51ed01f4cd8c85ef915e25def4e81065a"
+
+[[suites.assets]]
+id = "w65816-69-n-adc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/69.n.json"
+dest = "single-step-65816/v1/69.n.json"
+sha256 = "aeed02ea054a91e3a3668620943cabde6b4f99281c0a4d5e4f092d7d556a3990"
+
+[[suites.assets]]
+id = "w65816-6b-e-rtl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/6b.e.json"
+dest = "single-step-65816/v1/6b.e.json"
+sha256 = "51fd1f03c2491b9e3896255d1eb7fb47091eb273759993161032e28d2d6185f8"
+
+[[suites.assets]]
+id = "w65816-6b-n-rtl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/6b.n.json"
+dest = "single-step-65816/v1/6b.n.json"
+sha256 = "e6e844b77cbb82e02019463c82c2a4142322084460aebecf20ab42b14749a70e"
+
+[[suites.assets]]
+id = "w65816-72-e-adc-dp-ind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/72.e.json"
+dest = "single-step-65816/v1/72.e.json"
+sha256 = "f3c40555682a1f79dcf02ce48324b2d39092fd671c622e0ddde532eca9ece4b8"
+
+[[suites.assets]]
+id = "w65816-72-n-adc-dp-ind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/72.n.json"
+dest = "single-step-65816/v1/72.n.json"
+sha256 = "fb1fdcde0882727145cf51e2eae115159b05750eee45de289d4ffb0d54508da0"
+
+[[suites.assets]]
+id = "w65816-80-e-bra"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/80.e.json"
+dest = "single-step-65816/v1/80.e.json"
+sha256 = "b6a992434dad1b19c86697cc0b126a9cf7f4ef14884393644c357da4905a08bb"
+
+[[suites.assets]]
+id = "w65816-80-n-bra"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/80.n.json"
+dest = "single-step-65816/v1/80.n.json"
+sha256 = "74e85bcff742cfadb2250125f8cbbe9c6000641a7363ce7bc3c5e3e39cc5b0b3"
+
+[[suites.assets]]
+id = "w65816-82-e-brl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/82.e.json"
+dest = "single-step-65816/v1/82.e.json"
+sha256 = "a088fa02dae719d0efac779419a10a8711c849d6e3e61f7c9199a303cc912ca1"
+
+[[suites.assets]]
+id = "w65816-82-n-brl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/82.n.json"
+dest = "single-step-65816/v1/82.n.json"
+sha256 = "2555ec2e426da31c6853d26e2e969100f88cda9e6bc3e5f512735d1a610b0c59"
+
+[[suites.assets]]
+id = "w65816-a9-e-lda-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/a9.e.json"
+dest = "single-step-65816/v1/a9.e.json"
+sha256 = "9566d8f79608b76552fe51d845c63764f6cb2100f808a3a0edc0b688b6422c76"
+
+[[suites.assets]]
+id = "w65816-a9-n-lda-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/a9.n.json"
+dest = "single-step-65816/v1/a9.n.json"
+sha256 = "fdd8717c43a32879c49212b21c4b4fd3c6735ed49abd3386337f03276061235b"
+
+[[suites.assets]]
+id = "w65816-af-e-lda-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/af.e.json"
+dest = "single-step-65816/v1/af.e.json"
+sha256 = "7071637184ce488cd3a00482f309e4f01e727f3a4f158a720a8067f81ed65c98"
+
+[[suites.assets]]
+id = "w65816-af-n-lda-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/af.n.json"
+dest = "single-step-65816/v1/af.n.json"
+sha256 = "2aad3d3ef6a82e897d4a15d3bde0660f3d40f1b1b9b2028d379df8b21194b701"
+
+[[suites.assets]]
+id = "w65816-b7-e-lda-dp-ind-long-y"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/b7.e.json"
+dest = "single-step-65816/v1/b7.e.json"
+sha256 = "2a15196d0649170935c80f1060224cc2074b091d4991054494b0919e140b1134"
+
+[[suites.assets]]
+id = "w65816-b7-n-lda-dp-ind-long-y"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/b7.n.json"
+dest = "single-step-65816/v1/b7.n.json"
+sha256 = "287b972711cb06052f1eccfac7c1ab1b223f540f9beff3212cbcec6ee88fc316"
+
+[[suites.assets]]
+id = "w65816-bf-e-lda-long-x"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/bf.e.json"
+dest = "single-step-65816/v1/bf.e.json"
+sha256 = "bb9489bbc7007526f23b5567a21a78901bfaf75a2a06d7ef8b9afc67395bf783"
+
+[[suites.assets]]
+id = "w65816-bf-n-lda-long-x"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/bf.n.json"
+dest = "single-step-65816/v1/bf.n.json"
+sha256 = "56e500470e1b526da940531ef738d6fbf45c0dd043c70dafcbba9257fe4b7174"
+
+[[suites.assets]]
+id = "w65816-c2-e-rep"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/c2.e.json"
+dest = "single-step-65816/v1/c2.e.json"
+sha256 = "1dce83a5ff9ffc753b08fb25aff84481352439d0e1e70047025e9b159ecc14ff"
+
+[[suites.assets]]
+id = "w65816-c2-n-rep"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/c2.n.json"
+dest = "single-step-65816/v1/c2.n.json"
+sha256 = "363697a362c358ea422df2e1f83ddb9c7ff7b29366c1f7ed018742878a5f86f4"
+
+[[suites.assets]]
+id = "w65816-d4-e-pei"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/d4.e.json"
+dest = "single-step-65816/v1/d4.e.json"
+sha256 = "013e98ce8a219fe083eabac17336511f090bdc37867bc36c29b734b469a56574"
+
+[[suites.assets]]
+id = "w65816-d4-n-pei"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/d4.n.json"
+dest = "single-step-65816/v1/d4.n.json"
+sha256 = "5871d62ca0c43114a579975a2cc048e0b323034a72ca6f05ad2f8d268a95b1dc"
+
+[[suites.assets]]
+id = "w65816-dc-e-jml-abs-ind-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/dc.e.json"
+dest = "single-step-65816/v1/dc.e.json"
+sha256 = "828f70dd6eed5dfd39cb2a937689b060bc6eec6248983e8677edb1c36338eb2f"
+
+[[suites.assets]]
+id = "w65816-dc-n-jml-abs-ind-long"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/dc.n.json"
+dest = "single-step-65816/v1/dc.n.json"
+sha256 = "739718ea6606ba314a422809d9855348a7e95e5282afe73916e2b65041f2b96e"
+
+[[suites.assets]]
+id = "w65816-e2-e-sep"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/e2.e.json"
+dest = "single-step-65816/v1/e2.e.json"
+sha256 = "93b506b2eaf2907e4bda338056c5ed735acbf10b394e499c8a290a749edf0d22"
+
+[[suites.assets]]
+id = "w65816-e2-n-sep"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/e2.n.json"
+dest = "single-step-65816/v1/e2.n.json"
+sha256 = "0f9c51d05c34ec7d420b34a41d1ad57d1eeb221a5b96ecac6c606ecec34010b2"
+
+[[suites.assets]]
+id = "w65816-e9-e-sbc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/e9.e.json"
+dest = "single-step-65816/v1/e9.e.json"
+sha256 = "8acd107baf2acc923ecc26e934fe7871c717bd599c14c49051586889584c3b03"
+
+[[suites.assets]]
+id = "w65816-e9-n-sbc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/e9.n.json"
+dest = "single-step-65816/v1/e9.n.json"
+sha256 = "55eb92acc42395d54c9e6ecefa1aa3d7b1e12994a85e6aace47eb4d41e13d62f"
+
+[[suites.assets]]
+id = "w65816-ea-e-nop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/ea.e.json"
+dest = "single-step-65816/v1/ea.e.json"
+sha256 = "072f38c03fb9589f99678761c64b28c7653d2badcefe43640ca66997d16e809c"
+
+[[suites.assets]]
+id = "w65816-ea-n-nop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/ea.n.json"
+dest = "single-step-65816/v1/ea.n.json"
+sha256 = "2998ec6bb37e672dc4ce2d5eaf9b63e26d24ff32f753f6ee99363c7786e8c1f2"
+
+[[suites.assets]]
+id = "w65816-eb-e-xba"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/eb.e.json"
+dest = "single-step-65816/v1/eb.e.json"
+sha256 = "49bf9d250e6038bfda9b0f644efa595a6e3b7e8e9c9c3c3c506686ad38bdd06a"
+
+[[suites.assets]]
+id = "w65816-eb-n-xba"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/eb.n.json"
+dest = "single-step-65816/v1/eb.n.json"
+sha256 = "384f2ebf67666d062062b58e0172930d2f131b30aa28d1fac166ef3799ba65c3"
+
+[[suites.assets]]
+id = "w65816-f4-e-pea"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/f4.e.json"
+dest = "single-step-65816/v1/f4.e.json"
+sha256 = "c50fcd75e7840ee54d143cc33c045750b81e43eb790f74db5478e8c22a46b61e"
+
+[[suites.assets]]
+id = "w65816-f4-n-pea"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/f4.n.json"
+dest = "single-step-65816/v1/f4.n.json"
+sha256 = "594e8a2055383c933cfb6b933873c105d7594b331ddb1dec61a3ecd509587301"
+
+[[suites.assets]]
+id = "w65816-fb-e-xce"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/fb.e.json"
+dest = "single-step-65816/v1/fb.e.json"
+sha256 = "f71d717cfb923de0027c38387cdbf54ffcd147d0ef67f34761c4ccb11856e777"
+
+[[suites.assets]]
+id = "w65816-fb-n-xce"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/fb.n.json"
+dest = "single-step-65816/v1/fb.n.json"
+sha256 = "002184f2c35fc2d6a19678d7d6f881b3887b063eaffc259ae4abce1eae3409e5"
+
+[[suites.assets]]
+id = "w65816-fc-e-jsr-abs-ind-x"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/fc.e.json"
+dest = "single-step-65816/v1/fc.e.json"
+sha256 = "38266e983f7bf4500969ba4109ad30f649ba54712e587364b1b7aa4245d1b0bf"
+
+[[suites.assets]]
+id = "w65816-fc-n-jsr-abs-ind-x"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65816/307c63f5673c8c6b861c52f71ddb89212a227480/v1/fc.n.json"
+dest = "single-step-65816/v1/fc.n.json"
+sha256 = "5345997f0be4652df60cbf94de2ecb61ff26a6b9a7cae81ee55e5dec2232e789"
+
+# =============================================================================
+# Tier 1: Silicon / CPU Single-Step Instruction Test Vectors (Sony SPC700)
+# Upstream commit: SingleStepTests/spc700 @ 67d15f492b2740964abd4efd1229e0ec9c342228
+# Curated 35-opcode suite (35,000 exact bus-cycle vectors) covering 16-bit YA
+# ALU/load/store (ADDW/SUBW/CMPW/INCW/DECW/MOVW), MUL/DIV, DAA/DAS, 1-bit
+# carry/memory ops (SET1/BBC/TSET1/TCLR1/AND1/EOR1/MOV1/NOT1), CBNE/DBNZ,
+# CALL/TCALL/PCALL/RET/RETI/BRK, and carry flag ops.
+# =============================================================================
+
+[[suites]]
+id = "single-step-spc700"
+system = "snes"
+tier = 1
+description = "SingleStepTests/spc700 JSON instruction-by-instruction vectors for Sony SPC700 audio CPU (v1)"
+upstream_repo = "https://github.com/SingleStepTests/spc700"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/spc700/blob/67d15f492b2740964abd4efd1229e0ec9c342228/LICENSE"
+attribution = "Thomas Harte / SingleStepTests contributors"
+
+[[suites.assets]]
+id = "spc700-00-nop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/00.json"
+dest = "single-step-spc700/v1/00.json"
+sha256 = "7e4ebfd180a1ca2be5e0dd14a5223a5e83f64fe4cbe5ec489c839ce5735bef47"
+
+[[suites.assets]]
+id = "spc700-02-set1-0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/02.json"
+dest = "single-step-spc700/v1/02.json"
+sha256 = "8c0b5c96124f582669e9dc46ae997c51e32b5047f36b8ef63edd59a4c47e5773"
+
+[[suites.assets]]
+id = "spc700-0e-tset1"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/0e.json"
+dest = "single-step-spc700/v1/0e.json"
+sha256 = "c8e297026731137b94973b2d6d4c5e192fb62a34689e6b66c9b03ebd9149c190"
+
+[[suites.assets]]
+id = "spc700-13-bbc-0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/13.json"
+dest = "single-step-spc700/v1/13.json"
+sha256 = "6c2168d525990e1597009fb3cb20e3989f39cc9722b57f25d4b853221c6ef1af"
+
+[[suites.assets]]
+id = "spc700-1a-decw"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/1a.json"
+dest = "single-step-spc700/v1/1a.json"
+sha256 = "13ec46b31529123444af9be494f1346e2aed7050479c97ff115eb4890db4d167"
+
+[[suites.assets]]
+id = "spc700-2e-cbne-dp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/2e.json"
+dest = "single-step-spc700/v1/2e.json"
+sha256 = "d127ba5cde0f073aca46d30087962be5c32e9a07d532b3c4652be6ab65e9cb34"
+
+[[suites.assets]]
+id = "spc700-3a-incw"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/3a.json"
+dest = "single-step-spc700/v1/3a.json"
+sha256 = "ea20c40b42fa64b5fd4fa15cd1d1251d81c966b61732230f49ad411af7d4f6ec"
+
+[[suites.assets]]
+id = "spc700-3f-call"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/3f.json"
+dest = "single-step-spc700/v1/3f.json"
+sha256 = "207bfed338b3751699198a0081ab2f255b2a5d61fceef2484d00093ad8ed9206"
+
+[[suites.assets]]
+id = "spc700-4a-and1"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/4a.json"
+dest = "single-step-spc700/v1/4a.json"
+sha256 = "88beffc9ff959906b284d8a96fbd4e0347c99cba55ccdb9d8ef51d5f23116229"
+
+[[suites.assets]]
+id = "spc700-4e-tclr1"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/4e.json"
+dest = "single-step-spc700/v1/4e.json"
+sha256 = "e5dd86a152f865829886e82d55d5c977b638e65f5e8bad5a45fc4e6fad360f3e"
+
+[[suites.assets]]
+id = "spc700-5a-cmpw"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/5a.json"
+dest = "single-step-spc700/v1/5a.json"
+sha256 = "5d0177f582537e9ae293549748a10d3913bb7877f87023e2da0b8915b403df6c"
+
+[[suites.assets]]
+id = "spc700-5f-jmp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/5f.json"
+dest = "single-step-spc700/v1/5f.json"
+sha256 = "05471d6cb4860e88cb0193d6e90d7aa08b9de3ed12d6dd18ec98699cf7c4b734"
+
+[[suites.assets]]
+id = "spc700-6e-dbnz-dp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/6e.json"
+dest = "single-step-spc700/v1/6e.json"
+sha256 = "3ef6f981d84461c45a7bf042eb5a5f68ab1910d3219e28cc9484a0eab3d13255"
+
+[[suites.assets]]
+id = "spc700-6f-ret"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/6f.json"
+dest = "single-step-spc700/v1/6f.json"
+sha256 = "bcbfe9bf6d8696dbc359c55ea70d4e1e7236a6c42e8d6c4310080631228bffe1"
+
+[[suites.assets]]
+id = "spc700-7a-addw"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/7a.json"
+dest = "single-step-spc700/v1/7a.json"
+sha256 = "507db33de1aefdadf8a2b4c8db72bdfb63d1bbf0b8a9064d4e4f9698f1c769d4"
+
+[[suites.assets]]
+id = "spc700-7f-reti"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/7f.json"
+dest = "single-step-spc700/v1/7f.json"
+sha256 = "3fa2adb7e943f658a75af57bf72871d7a440efbf78b6552307a62be8de9ce948"
+
+[[suites.assets]]
+id = "spc700-88-adc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/88.json"
+dest = "single-step-spc700/v1/88.json"
+sha256 = "ca6a1fac69093fd43be04f302781ce2c203d86a9e811dd552d233ae6a16b0a59"
+
+[[suites.assets]]
+id = "spc700-8a-eor1"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/8a.json"
+dest = "single-step-spc700/v1/8a.json"
+sha256 = "9e29dc6d9042ff661e2d8502cfb9fd8f0434755c39abb3a5226b00d2875a3ce5"
+
+[[suites.assets]]
+id = "spc700-9a-subw"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/9a.json"
+dest = "single-step-spc700/v1/9a.json"
+sha256 = "eac2202f9383d7a771cb210af3b4825bb04beac7b89a6dbb14061cc9b02005a0"
+
+[[suites.assets]]
+id = "spc700-9e-div-ya-x"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/9e.json"
+dest = "single-step-spc700/v1/9e.json"
+sha256 = "e054aa486b60c72120aecc7f6e4a666c321285f931fdbc7cc30d8f5fdba34676"
+
+[[suites.assets]]
+id = "spc700-aa-mov1-c-mem"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/aa.json"
+dest = "single-step-spc700/v1/aa.json"
+sha256 = "a5f9eeb232d24bfc1803ee651c8e1537d4a59e9f79c9f430e2defb338fa2d612"
+
+[[suites.assets]]
+id = "spc700-ba-movw-ya-dp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/ba.json"
+dest = "single-step-spc700/v1/ba.json"
+sha256 = "41e88ae656e486cf9a4ab46c0ce2f65279ba0ac6c0081ae9d65a7de93430d02d"
+
+[[suites.assets]]
+id = "spc700-be-das"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/be.json"
+dest = "single-step-spc700/v1/be.json"
+sha256 = "825bbe1a83536f5ec95c166ef4f5e37e309de962d71a297890ffd1890a95170e"
+
+[[suites.assets]]
+id = "spc700-ca-mov1-mem-c"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/ca.json"
+dest = "single-step-spc700/v1/ca.json"
+sha256 = "409bdf1527169b5cb87ae6e0dcde45714ba1764390d8dab08c87a17e85823d60"
+
+[[suites.assets]]
+id = "spc700-cf-mul-ya"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/cf.json"
+dest = "single-step-spc700/v1/cf.json"
+sha256 = "f943a1aa7afb7396e35bd307267299084845725692ef51dc75812ae64f2137f6"
+
+[[suites.assets]]
+id = "spc700-da-movw-dp-ya"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/da.json"
+dest = "single-step-spc700/v1/da.json"
+sha256 = "61d5cfae2d5968e46d8acba8918803bafd825f76da682a68d8f8f14a29c7fe9a"
+
+[[suites.assets]]
+id = "spc700-df-daa"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/df.json"
+dest = "single-step-spc700/v1/df.json"
+sha256 = "884310a0cee9efcc77a2a875c2092bac31254049689093cd314835d875ce8f22"
+
+[[suites.assets]]
+id = "spc700-ea-not1"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/ea.json"
+dest = "single-step-spc700/v1/ea.json"
+sha256 = "50f4deb7f8c7336d8ab3cd0354fd761f9a602c529d567b1a025e7682bb549241"
+
+[[suites.assets]]
+id = "spc700-fe-dbnz-y"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/fe.json"
+dest = "single-step-spc700/v1/fe.json"
+sha256 = "3ce25ff5cdad2b3bbffead068ce82141a65ce48b85c86533b071fb368ab12bad"
+
+[[suites.assets]]
+id = "spc700-0f-brk"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/0f.json"
+dest = "single-step-spc700/v1/0f.json"
+sha256 = "db4f159f7a20666e8e6156f4d276a6758e86bac7e563a08b8109705ff3c7560f"
+
+[[suites.assets]]
+id = "spc700-01-tcall-0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/01.json"
+dest = "single-step-spc700/v1/01.json"
+sha256 = "0f8658ce1ef5919ecd4d5e076e96edd4c8e9eed6f8d534d214376fa06ba83f3f"
+
+[[suites.assets]]
+id = "spc700-4f-pcall"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/4f.json"
+dest = "single-step-spc700/v1/4f.json"
+sha256 = "e1039eda37a613c4d4ee80c8a9b5320f19807bf9afc0d279c25e090eb024b67f"
+
+[[suites.assets]]
+id = "spc700-60-clrc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/60.json"
+dest = "single-step-spc700/v1/60.json"
+sha256 = "4232c8cf9729aa2228f9fe06d8aa3cfadf2bfd56a604448db1f46f241dd7fc97"
+
+[[suites.assets]]
+id = "spc700-80-setc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/80.json"
+dest = "single-step-spc700/v1/80.json"
+sha256 = "472a216bb2aad233e6bcebc2a37d0e006ecd978722ad572b9667f7c83a22791c"
+
+[[suites.assets]]
+id = "spc700-ed-notc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/spc700/67d15f492b2740964abd4efd1229e0ec9c342228/v1/ed.json"
+dest = "single-step-spc700/v1/ed.json"
+sha256 = "dca6dbf49f9e0bfffe6f2507aa35870e158498686cd1823f6c0cf9d1ba723ca6"
+
+# =============================================================================
+# Tier 2: Open-Source SNES Hardware Test ROMs (gilyon/snes-tests & undisbeliever)
+# =============================================================================
+
+[[suites]]
+id = "snes-gilyon-tests"
+system = "snes"
+tier = 2
+description = "gilyon/snes-tests v1.4 open-source SNES 65C816 CPU (basic/full) and SPC700 hardware test ROMs"
+upstream_repo = "https://github.com/gilyon/snes-tests"
+license = "MIT"
+license_url = "https://github.com/gilyon/snes-tests/blob/v1.4/LICENSE"
+attribution = "gilyon / snes-tests contributors"
+
+[[suites.assets]]
+id = "gilyon-snes-tests-v1.4"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/gilyon/snes-tests/releases/download/v1.4/snes-tests.zip"
+dest = "snes/gilyon-snes-tests"
+strip_components = 0
+extract_prefixes = [
+  "cputest/cputest-basic.sfc",
+  "cputest/cputest-full.sfc",
+  "spctest/spctest.sfc",
+]
+expected_files = [
+  "cputest/cputest-basic.sfc",
+  "cputest/cputest-full.sfc",
+  "spctest/spctest.sfc",
+]
+sha256 = "c3a39e15a9f3789fe143e54dfa035c988204576eafacf97df8ff3546a917c5e9"
+
+[[suites]]
+id = "snes-undisbeliever-tests"
+system = "snes"
+tier = 2
+description = "undisbeliever/snes-test-roms v20210217 open-source SNES PPU INIDISP, HDMA, and S-CPU DMA hardware test ROMs"
+upstream_repo = "https://github.com/undisbeliever/snes-test-roms"
+license = "Zlib"
+license_url = "https://github.com/undisbeliever/snes-test-roms/blob/v20210217/LICENSE"
+attribution = "Marcus Rowe (undisbeliever)"
+
+[[suites.assets]]
+id = "undisbeliever-snes-test-roms-20210217"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/undisbeliever/snes-test-roms/releases/download/v20210217/snes-test-roms-20210217.zip"
+dest = "snes/undisbeliever"
+strip_components = 1
+extract_prefixes = [
+  "hdma-2100-glitch-2ch-0a.sfc",
+  "hdma-2100-glitch-2ch-81.sfc",
+  "hdma-2100-glitch.sfc",
+  "hdma-21ff-2100-0f-glitch.sfc",
+  "hdma-21ff-2100-glitch.sfc",
+  "hdma-21ff-glitch.sfc",
+  "hdmaen_latch_test.sfc",
+  "hdmaen_latch_test_2.sfc",
+  "inidisp_brightness_delay.sfc",
+  "inidisp_d7_glitch_test.sfc",
+  "inidisp_enable_display_mid_frame.sfc",
+  "inidisp_forgot_to_force_blank.sfc",
+  "inidisp_hammer_0f.sfc",
+  "inidisp_hammer_0f00.sfc",
+  "inidisp_hammer_0f0f.sfc",
+  "inidisp_hammer_0f8f.sfc",
+  "inidisp_hammer_0f8f_fast.sfc",
+  "inidisp_hammer_0f_long.sfc",
+  "inidisp_hammer_8f0f.sfc",
+  "scpu-a-dma-bug-1.sfc",
+  "scpu-a-dma-bug-2.sfc",
+  "scpu-a-dma-bug-3.sfc",
+  "scpu-a-dma-bug-5.sfc",
+  "scpu-a-dma-bug-ch0.sfc",
+  "scpu-a-dma-bug-fix.sfc",
+  "scpu-a-dma-bug-fix2.sfc",
+  "scpu-a-dma-bug-r2.sfc",
+  "scpu-a-dma-bug-strange.sfc",
+  "scpu-a-dma-bug-two-regs.sfc",
+]
+expected_files = [
+  "hdma-2100-glitch-2ch-0a.sfc",
+  "hdma-2100-glitch-2ch-81.sfc",
+  "hdma-2100-glitch.sfc",
+  "hdma-21ff-2100-0f-glitch.sfc",
+  "hdma-21ff-2100-glitch.sfc",
+  "hdma-21ff-glitch.sfc",
+  "hdmaen_latch_test.sfc",
+  "hdmaen_latch_test_2.sfc",
+  "inidisp_brightness_delay.sfc",
+  "inidisp_d7_glitch_test.sfc",
+  "inidisp_enable_display_mid_frame.sfc",
+  "inidisp_forgot_to_force_blank.sfc",
+  "inidisp_hammer_0f.sfc",
+  "inidisp_hammer_0f00.sfc",
+  "inidisp_hammer_0f0f.sfc",
+  "inidisp_hammer_0f8f.sfc",
+  "inidisp_hammer_0f8f_fast.sfc",
+  "inidisp_hammer_0f_long.sfc",
+  "inidisp_hammer_8f0f.sfc",
+  "scpu-a-dma-bug-1.sfc",
+  "scpu-a-dma-bug-2.sfc",
+  "scpu-a-dma-bug-3.sfc",
+  "scpu-a-dma-bug-5.sfc",
+  "scpu-a-dma-bug-ch0.sfc",
+  "scpu-a-dma-bug-fix.sfc",
+  "scpu-a-dma-bug-fix2.sfc",
+  "scpu-a-dma-bug-r2.sfc",
+  "scpu-a-dma-bug-strange.sfc",
+  "scpu-a-dma-bug-two-regs.sfc",
+]
+sha256 = "00945927bee494317663accaeb21d854b6cdfef674813e6c119877a8eeacb1c4"

@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: MIT
+# Declarative open-source SNES verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/snes.toml [--filter <name>]
+#
+# All open-source SNES test ROMs are procured on demand into git-ignored
+# `local/test-suites/` via `python3 tools/test-fetch/fetch-suites.py --system snes`.
+# Zero ROM or proprietary DSP firmware binaries are committed to Git.
+
+schema_version = 1
+system = "snes"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated determinism invariants (docs/architecture/04-verification-and-oracle.md Section 5):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism: run(N), rewind(K), replay(K) == identical state/frame/audio
+[determinism]
+region = "ntsc"
+smoke_rom = "snes/gilyon-snes-tests/cputest/cputest-basic.sfc"
+smoke_movie = "tests/movies/snes-smoke.wmov.jsonl"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. gilyon/snes-tests v1.4 (MIT) — 65C816 CPU & Sony SPC700 Hardware Tests
+# =============================================================================
+
+[[cases]]
+name = "gilyon-cputest-basic-ntsc"
+suite = "snes-gilyon-tests"
+category = "cpu"
+rom = "snes/gilyon-snes-tests/cputest/cputest-basic.sfc"
+region = "ntsc"
+frames = 180
+required = true
+description = "gilyon/snes-tests 65C816 basic CPU instruction & flag verification ROM (NTSC 60.0988 Hz)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "gilyon-cputest-basic-pal"
+suite = "snes-gilyon-tests"
+category = "boot"
+rom = "snes/gilyon-snes-tests/cputest/cputest-basic.sfc"
+region = "pal"
+frames = 150
+required = true
+description = "gilyon/snes-tests 65C816 basic CPU ROM under PAL 50.0070 Hz timing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "gilyon-cputest-full-ntsc"
+suite = "snes-gilyon-tests"
+category = "cpu"
+rom = "snes/gilyon-snes-tests/cputest/cputest-full.sfc"
+region = "ntsc"
+frames = 300
+required = true
+description = "gilyon/snes-tests exhaustive 65C816 emulation & native mode CPU test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "gilyon-spctest-ntsc"
+suite = "snes-gilyon-tests"
+category = "apu"
+rom = "snes/gilyon-snes-tests/spctest/spctest.sfc"
+region = "ntsc"
+frames = 240
+required = true
+description = "gilyon/snes-tests Sony SPC700 IPL upload & instruction test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. undisbeliever/snes-test-roms v20210217 (Zlib) — PPU INIDISP, HDMA & DMA
+# =============================================================================
+
+[[cases]]
+name = "undisbeliever-inidisp-brightness-delay"
+suite = "snes-undisbeliever-tests"
+category = "ppu"
+rom = "snes/undisbeliever/inidisp_brightness_delay.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever S-PPU INIDISP ($2100) master brightness mid-frame write timing test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "undisbeliever-inidisp-enable-mid-frame"
+suite = "snes-undisbeliever-tests"
+category = "ppu"
+rom = "snes/undisbeliever/inidisp_enable_display_mid_frame.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever S-PPU enabling display mid-frame via INIDISP ($2100)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "undisbeliever-inidisp-forgot-force-blank"
+suite = "snes-undisbeliever-tests"
+category = "ppu"
+rom = "snes/undisbeliever/inidisp_forgot_to_force_blank.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever S-PPU VRAM/OAM access behavior outside forced blanking"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "undisbeliever-inidisp-d7-glitch"
+suite = "snes-undisbeliever-tests"
+category = "ppu"
+rom = "snes/undisbeliever/inidisp_d7_glitch_test.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever S-PPU INIDISP bit 7 force-blank toggle test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "undisbeliever-hdmaen-latch"
+suite = "snes-undisbeliever-tests"
+category = "hdma"
+rom = "snes/undisbeliever/hdmaen_latch_test.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever HDMAEN ($420C) channel enable latch timing test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "undisbeliever-hdmaen-latch-2"
+suite = "snes-undisbeliever-tests"
+category = "hdma"
+rom = "snes/undisbeliever/hdmaen_latch_test_2.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever HDMAEN ($420C) secondary latch edge-case test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "undisbeliever-hdma-2100-glitch"
+suite = "snes-undisbeliever-tests"
+category = "hdma"
+rom = "snes/undisbeliever/hdma-2100-glitch.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever HDMA writes to INIDISP ($2100) scanline interaction test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "undisbeliever-scpu-a-dma-bug-fix"
+suite = "snes-undisbeliever-tests"
+category = "dma"
+rom = "snes/undisbeliever/scpu-a-dma-bug-fix.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever S-CPU general DMA + HDMA interaction regression test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "undisbeliever-scpu-a-dma-bug-ch0"
+suite = "snes-undisbeliever-tests"
+category = "dma"
+rom = "snes/undisbeliever/scpu-a-dma-bug-ch0.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever S-CPU DMA channel 0 transfer interaction test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "undisbeliever-scpu-a-dma-bug-two-regs"
+suite = "snes-undisbeliever-tests"
+category = "dma"
+rom = "snes/undisbeliever/scpu-a-dma-bug-two-regs.sfc"
+region = "ntsc"
+frames = 120
+required = true
+description = "undisbeliever S-CPU multi-register DMA transfer test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
