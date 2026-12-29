@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "wasmulator-sound-opn"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["wasmulator contributors"]
+description = "Clean-room Yamaha OPN (YM2203 / YM2608 / YM2612) 4-operator FM, SSG, Rhythm, ADPCM-B, and DAC audio core for wasmulator"
+
+# Standalone during Phase 10 Wave 1; Wave 2 registers this crate into root Cargo.toml.
+[workspace]
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "wasmulator-sound-psg/serde"]
+
+[dependencies]
+wasmulator-sound-psg = { path = "../sound-psg" }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }
+
+[dev-dependencies]
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+serde_json = "1.0"
