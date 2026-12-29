@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: MIT
 
-# Standalone workspace for Wave 1 verification; Wave 2 removes this when registering in root Cargo.toml.
-[workspace]
-
 [package]
 name = "wasmulator-sound-opm"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-authors = ["wasmulator contributors"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "Clean-room Yamaha YM2151 (OPM) 8-channel 4-operator FM and OKI MSM6258 4-bit ADPCM audio core for wasmulator"
 
 [features]
@@ -18,8 +15,8 @@ std = ["alloc", "serde?/std"]
 serde = ["dep:serde"]
 
 [dependencies]
-serde = { version = "1.0", default-features = false, features = ["derive"], optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
-postcard = { version = "1.1", default-features = false, features = ["alloc"] }
-serde_json = "1.0"
+postcard = { workspace = true }
+serde_json = { workspace = true }

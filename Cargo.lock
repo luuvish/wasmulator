@@ -1868,6 +1868,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-sound-opm"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "wasmulator-sound-opn"
 version = "0.1.0"
 dependencies = [
@@ -1925,6 +1934,23 @@ dependencies = [
  "wasm-bindgen",
  "wasmulator-core-api",
  "wasmulator-runtime-common",
+]
+
+[[package]]
+name = "wasmulator-x68k"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-m68k",
+ "wasmulator-fdc-disk",
+ "wasmulator-jis-font",
+ "wasmulator-runtime-common",
+ "wasmulator-sound-opm",
+ "wasmulator-wasm-bridge",
 ]
 
 [[package]]
