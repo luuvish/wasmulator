@@ -21,6 +21,7 @@ import {
   GpuCommandOpcode,
   GpuIndexFormat,
   GpuPrimitiveTopology,
+  isValidWgp1Header,
   iterateGpuCommands,
   NDS_3D_BASE_HEIGHT,
   NDS_3D_BASE_WIDTH,
@@ -32,6 +33,7 @@ import {
   packNds3dUniformSlot1,
   unpackRgba32ToFloat4,
   VIRTUAL_RTT_POOL_SIZE,
+  WGP1_HEADER_BYTES,
 } from "./gpu-command-decoder.js";
 import {
   buildNds3dGlslFragmentSource,
@@ -127,7 +129,8 @@ export class WebGl2Backend implements RenderBackend {
   private readonly rttReadback = new AsyncVirtualRttReadbackCache(VIRTUAL_RTT_POOL_SIZE);
   private readonly slot0Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT0_BYTES);
   private readonly slot1Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT1_BYTES);
-  private has3dOutputThisFrame = false;
+  private target3dDisplayId: 0 | 1 = 0;
+  private hasActive3dFrame = false;
   private last3dMetrics: Gpu3dExecutionMetrics | null = null;
 
   private constructor(
@@ -286,7 +289,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     this.drawPresentQuad(entry.texture, vp, width, height, frameIndex);
-    this.has3dOutputThisFrame = false;
+    this.hasActive3dFrame = false;
 
     return {
       gpuMs: performance.now() - t0,
@@ -302,7 +305,8 @@ export class WebGl2Backend implements RenderBackend {
   /**
    * Presents dual NDS screens (Display 0 Top + Display 1 Bottom) using the configured layout
    * (`stacked`, `side-by-side`, or `hybrid`), physical hinge gap (px), LCD gamma/color correction,
-   * and optional GPU-composited `1x-4x` Hardware 3D output on Display 0.
+   * and optional GPU-composited `1x-4x` Hardware 3D output on Display 0 or Display 1
+   * (selected by `BeginPass.render_target_id`, e.g. NDS `POWCNT1` bit 15).
    */
   presentDual2D(
     top: VideoSurfaceView,
@@ -342,9 +346,9 @@ export class WebGl2Backend implements RenderBackend {
     // Display 0 (Top Screen)
     this.drawPresentQuad(topEntry.texture, dual.top, topW, topH, frameIndex);
 
-    // Composite 1x-4x Hardware 3D FBO texture over Display 0 using alpha-preserving composite shader
-    // Flip V (uvMinY=1, uvMaxY=0) because WebGL FBO origin is bottom-left vs top-left CPU surfaces
-    if (this.has3dOutputThisFrame && this.gl3d) {
+    // Composite 1x-4x Hardware 3D FBO texture over Display 0 when target3dDisplayId === 0.
+    // Flip V (uvMinY=1, uvMaxY=0) because WebGL FBO origin is bottom-left vs top-left CPU surfaces.
+    if (this.hasActive3dFrame && this.gl3d && this.target3dDisplayId === 0) {
       gl.enable?.(gl.BLEND);
       gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       this.drawComposite3dQuad(this.gl3d.compositeProg, this.gl3d.colorTex, {
@@ -357,7 +361,21 @@ export class WebGl2Backend implements RenderBackend {
 
     // Display 1 (Bottom Touch Screen)
     this.drawPresentQuad(botEntry.texture, dual.bottom, botW, botH, frameIndex);
-    this.has3dOutputThisFrame = false;
+
+    // Composite 1x-4x Hardware 3D FBO texture over Display 1 when target3dDisplayId === 1
+    // (e.g. NDS POWCNT1 bit 15 = 0 placing Engine A + 3D BG0 on the Bottom Touch Screen).
+    if (this.hasActive3dFrame && this.gl3d && this.target3dDisplayId === 1) {
+      gl.enable?.(gl.BLEND);
+      gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawComposite3dQuad(this.gl3d.compositeProg, this.gl3d.colorTex, {
+        ...dual.bottom,
+        uvMinY: 1,
+        uvMaxY: 0,
+      });
+      gl.disable?.(gl.BLEND);
+    }
+
+    this.hasActive3dFrame = false;
 
     const totalW = Math.max(dual.top.x + dual.top.width, dual.bottom.x + dual.bottom.width) -
       Math.min(dual.top.x, dual.bottom.x);
@@ -388,6 +406,33 @@ export class WebGl2Backend implements RenderBackend {
     const t0 = performance.now();
     const gl = this.gl;
     const scale = (Math.max(1, Math.min(4, internalScale | 0)) as 1 | 2 | 3 | 4);
+    this.hasActive3dFrame = false;
+
+    if (
+      cmdBytes.byteLength <= WGP1_HEADER_BYTES ||
+      !isValidWgp1Header(cmdBytes) ||
+      new DataView(cmdBytes.buffer, cmdBytes.byteOffset, WGP1_HEADER_BYTES).getUint32(8, true) === 0
+    ) {
+      const metrics: Gpu3dExecutionMetrics = {
+        backend: "webgl2",
+        internalScale: scale,
+        targetWidth: NDS_3D_BASE_WIDTH * scale,
+        targetHeight: NDS_3D_BASE_HEIGHT * scale,
+        commandCount: 0,
+        passCount: 0,
+        drawCalls: 0,
+        trianglesSubmitted: 0,
+        texturesUploaded: 0,
+        textureCacheHits: 0,
+        textureCacheSize: this.tex3dCache.size,
+        rttCaptures: 0,
+        rttBinds: 0,
+        gpuMs: performance.now() - t0,
+      };
+      this.last3dMetrics = metrics;
+      return metrics;
+    }
+
     const res = this.ensure3dResources(scale);
 
     let commandCount = 0;
@@ -436,6 +481,8 @@ export class WebGl2Backend implements RenderBackend {
       switch (cmd.opcode) {
         case GpuCommandOpcode.BeginPass: {
           passCount++;
+          this.target3dDisplayId = (cmd.renderTargetId & 1) as 0 | 1;
+          this.hasActive3dFrame = true;
           gl.bindFramebuffer?.(gl.FRAMEBUFFER, res.mainFbo);
           gl.disable?.(gl.SCISSOR_TEST);
           let clearMask = 0;
@@ -620,7 +667,6 @@ export class WebGl2Backend implements RenderBackend {
     gl.disable?.(gl.SCISSOR_TEST);
     gl.disable?.(gl.DEPTH_TEST);
     gl.disable?.(gl.BLEND);
-    this.has3dOutputThisFrame = drawCalls > 0;
 
     const metrics: Gpu3dExecutionMetrics = {
       backend: "webgl2",
@@ -666,6 +712,8 @@ export class WebGl2Backend implements RenderBackend {
     if (!defaultDeleted) {
       gl.deleteTexture(this.texture);
     }
+    this.hasActive3dFrame = false;
+    this.target3dDisplayId = 0;
     this.dispose3dResources();
     this.tex3dCache.clear();
     this.rttReadback.clear();

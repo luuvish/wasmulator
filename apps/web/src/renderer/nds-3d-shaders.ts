@@ -315,8 +315,9 @@ export function buildNds3dGlslFragmentSource(): string {
 
 /**
  * Alpha-preserving 1x-4x 3D composite shader for WebGPU `presentDual2D`:
- * blends transparent 3D color-target pixels cleanly over Display 0's 2D layers while preserving
- * full 1x-4x internal resolution and applying optional NDS LCD gamma/color correction.
+ * blends transparent 3D color-target pixels cleanly over the active target display's
+ * (Display 0 or Display 1) 2D layers while preserving full 1x-4x internal resolution
+ * and applying optional NDS LCD gamma/color correction.
  */
 export const NDS_3D_COMPOSITE_WGSL = `// SPDX-License-Identifier: MIT
 struct WmulUniforms {

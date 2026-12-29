@@ -22,6 +22,7 @@ import {
   GpuCommandOpcode,
   GpuIndexFormat,
   GpuPrimitiveTopology,
+  isValidWgp1Header,
   iterateGpuCommands,
   NDS_3D_BASE_HEIGHT,
   NDS_3D_BASE_WIDTH,
@@ -33,6 +34,7 @@ import {
   packNds3dUniformSlot1,
   unpackRgba32ToFloat4,
   VIRTUAL_RTT_POOL_SIZE,
+  WGP1_HEADER_BYTES,
 } from "./gpu-command-decoder.js";
 import { NDS_3D_COMPOSITE_WGSL, NDS_3D_WGSL } from "./nds-3d-shaders.js";
 import {
@@ -146,7 +148,8 @@ export class WebGpuBackend implements RenderBackend {
   private readonly slot0Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT0_BYTES);
   private readonly slot1Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT1_BYTES);
   private uploadPadScratch = new Uint8Array(256);
-  private has3dOutputThisFrame = false;
+  private target3dDisplayId: 0 | 1 = 0;
+  private hasActive3dFrame = false;
   private last3dMetrics: Gpu3dExecutionMetrics | null = null;
 
   private constructor(
@@ -434,7 +437,7 @@ export class WebGpuBackend implements RenderBackend {
     pass.end();
 
     this.device.queue.submit([encoder.finish()]);
-    this.has3dOutputThisFrame = false;
+    this.hasActive3dFrame = false;
 
     return {
       gpuMs: performance.now() - t0,
@@ -450,7 +453,8 @@ export class WebGpuBackend implements RenderBackend {
   /**
    * Presents dual NDS screens (Display 0 Top + Display 1 Bottom) using the configured layout
    * (`stacked`, `side-by-side`, or `hybrid`), physical hinge gap (px), LCD gamma/color correction,
-   * and optional GPU-composited `1x-4x` Hardware 3D output on Display 0.
+   * and optional GPU-composited `1x-4x` Hardware 3D output on Display 0 or Display 1
+   * (selected by `BeginPass.render_target_id`, e.g. NDS `POWCNT1` bit 15).
    */
   presentDual2D(
     top: VideoSurfaceView,
@@ -512,11 +516,12 @@ export class WebGpuBackend implements RenderBackend {
     );
     this.device.queue.writeBuffer(secondaryUniformBuf, 0, this.uniformDataSecondary);
 
-    if (this.has3dOutputThisFrame && this.gpu3d) {
+    const overlayViewport = this.target3dDisplayId === 1 ? dual.bottom : dual.top;
+    if (this.hasActive3dFrame && this.gpu3d) {
       this.packPresentUniforms(
         this.uniformF32Overlay,
         this.uniformU32Overlay,
-        dual.top,
+        overlayViewport,
         this.gpu3d.targetWidth,
         this.gpu3d.targetHeight,
         frameIndex,
@@ -543,8 +548,8 @@ export class WebGpuBackend implements RenderBackend {
     pass.setViewport(dual.top.x, dual.top.y, dual.top.width, dual.top.height, 0, 1);
     pass.draw(3, 1, 0, 0);
 
-    // Composite high-resolution 1x-4x Hardware 3D output over Display 0 when 3D commands ran
-    if (this.has3dOutputThisFrame && this.gpu3d) {
+    // Composite high-resolution 1x-4x Hardware 3D output over Display 0 when target3dDisplayId === 0
+    if (this.hasActive3dFrame && this.gpu3d && this.target3dDisplayId === 0) {
       pass.setPipeline(this.gpu3d.overlayPipeline);
       pass.setBindGroup(0, this.gpu3d.colorTargetOverlayBg);
       pass.setViewport(dual.top.x, dual.top.y, dual.top.width, dual.top.height, 0, 1);
@@ -557,9 +562,18 @@ export class WebGpuBackend implements RenderBackend {
     pass.setViewport(dual.bottom.x, dual.bottom.y, dual.bottom.width, dual.bottom.height, 0, 1);
     pass.draw(3, 1, 0, 0);
 
+    // Composite high-resolution 1x-4x Hardware 3D output over Display 1 when target3dDisplayId === 1
+    // (e.g. NDS POWCNT1 bit 15 = 0 placing Engine A + 3D BG0 on the Bottom Touch Screen)
+    if (this.hasActive3dFrame && this.gpu3d && this.target3dDisplayId === 1) {
+      pass.setPipeline(this.gpu3d.overlayPipeline);
+      pass.setBindGroup(0, this.gpu3d.colorTargetOverlayBg);
+      pass.setViewport(dual.bottom.x, dual.bottom.y, dual.bottom.width, dual.bottom.height, 0, 1);
+      pass.draw(3, 1, 0, 0);
+    }
+
     pass.end();
     this.device.queue.submit([encoder.finish()]);
-    this.has3dOutputThisFrame = false;
+    this.hasActive3dFrame = false;
 
     const totalW = Math.max(dual.top.x + dual.top.width, dual.bottom.x + dual.bottom.width) -
       Math.min(dual.top.x, dual.bottom.x);
@@ -589,6 +603,33 @@ export class WebGpuBackend implements RenderBackend {
   ): Gpu3dExecutionMetrics {
     const t0 = performance.now();
     const scale = (Math.max(1, Math.min(4, internalScale | 0)) as 1 | 2 | 3 | 4);
+    this.hasActive3dFrame = false;
+
+    if (
+      cmdBytes.byteLength <= WGP1_HEADER_BYTES ||
+      !isValidWgp1Header(cmdBytes) ||
+      new DataView(cmdBytes.buffer, cmdBytes.byteOffset, WGP1_HEADER_BYTES).getUint32(8, true) === 0
+    ) {
+      const metrics: Gpu3dExecutionMetrics = {
+        backend: "webgpu",
+        internalScale: scale,
+        targetWidth: NDS_3D_BASE_WIDTH * scale,
+        targetHeight: NDS_3D_BASE_HEIGHT * scale,
+        commandCount: 0,
+        passCount: 0,
+        drawCalls: 0,
+        trianglesSubmitted: 0,
+        texturesUploaded: 0,
+        textureCacheHits: 0,
+        textureCacheSize: this.tex3dCache.size,
+        rttCaptures: 0,
+        rttBinds: 0,
+        gpuMs: performance.now() - t0,
+      };
+      this.last3dMetrics = metrics;
+      return metrics;
+    }
+
     const res = this.ensure3dResources(scale);
 
     let commandCount = 0;
@@ -650,6 +691,8 @@ export class WebGpuBackend implements RenderBackend {
         case GpuCommandOpcode.BeginPass: {
           closePassIfOpen();
           passCount++;
+          this.target3dDisplayId = (cmd.renderTargetId & 1) as 0 | 1;
+          this.hasActive3dFrame = true;
           ensurePassOpen(cmd.clearFlags, cmd.clearRgba, cmd.clearDepth);
           break;
         }
@@ -906,7 +949,6 @@ export class WebGpuBackend implements RenderBackend {
         }
       });
     }
-    this.has3dOutputThisFrame = drawCalls > 0;
 
     const metrics: Gpu3dExecutionMetrics = {
       backend: "webgpu",
@@ -942,6 +984,8 @@ export class WebGpuBackend implements RenderBackend {
     }
     this.surfaceCache.clear();
     this.activeSurface = null;
+    this.hasActive3dFrame = false;
+    this.target3dDisplayId = 0;
     this.dispose3dResources();
     this.tex3dCache.clear();
     this.rttReadback.clear();

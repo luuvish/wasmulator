@@ -104,6 +104,7 @@ import {
   getNdsRuntimeConfig,
   mountLargeMediaDevice,
 } from "../src/worker/nds-control.js";
+import { presentMainThreadFrame } from "../src/worker/worker-client.js";
 
 function makeBaseNdsBridge(
   overrides: Partial<WasmBridgeMachineInstance> = {},
@@ -974,6 +975,548 @@ test("1x-4x SHADER_NDS_3D execution on WebGPU & WebGL2, CPU reference parity + P
   assert.equal(cached1x.byteLength, 256 * 192 * 4);
   assert.equal(cached1x[0], 200);
   assert.equal(readback.getSlotStats(1)?.readyFrameIndex, 0);
+});
+
+test("NDS 3D BeginPass render_target_id routes 3D overlay to Display 0 (Top) or Display 1 (Bottom Touch) and clears stale 3D on empty gpuCmdBytes (WebGPU & WebGL2)", async () => {
+  const buildTargetStream = (renderTargetId: number, includeTriangle = true): Uint8Array => {
+    const b = new GpuCommandStreamBuilder(512);
+    b.pushBeginPass(renderTargetId, 0x03, 0xff102030, 1.0);
+    b.pushBindPipeline(ShaderPipelineId.Nds3D, 0);
+    b.pushSetViewport(0, 0, 256, 192, 0, 1);
+    b.pushSetScissor(0, 0, 256, 192);
+    if (includeTriangle) {
+      const vBuf = new Uint8Array(3 * NDS_3D_VERTEX_STRIDE_BYTES);
+      const vf = new Float32Array(vBuf.buffer);
+      vf[0] = 0.0;
+      vf[1] = 0.5;
+      vf[3] = 1.0;
+      vf[7] = 1.0;
+      vf[12] = -0.5;
+      vf[13] = -0.5;
+      vf[15] = 1.0;
+      vf[19] = 1.0;
+      vf[24] = 0.5;
+      vf[25] = -0.5;
+      vf[27] = 1.0;
+      vf[31] = 1.0;
+      b.pushUploadVertices(NDS_3D_VERTEX_STRIDE_BYTES, 3, vBuf);
+      b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 3);
+    }
+    b.pushEndPass();
+    return b.toOwnedBytes();
+  };
+
+  const streamDisplay0 = buildTargetStream(0, true);
+  const streamDisplay1 = buildTargetStream(1, true);
+  const streamDisplay1ClearOnly = buildTargetStream(1, false);
+  const emptyBytes = new Uint8Array(0);
+  const headerOnlyBytes = new GpuCommandStreamBuilder(64).toOwnedBytes();
+  assert.equal(headerOnlyBytes.byteLength, 12);
+
+  // Valid WGP1 stream with 1 command (Nop) and 0 BeginPass commands
+  const nopOnlyBytes = new Uint8Array(20);
+  nopOnlyBytes.set([0x57, 0x47, 0x50, 0x31], 0); // "WGP1"
+  const nopView = new DataView(nopOnlyBytes.buffer);
+  nopView.setUint16(4, 1, true); // version 1
+  nopView.setUint32(8, 1, true); // 1 command
+  nopView.setUint16(12, GpuCommandOpcode.Nop, true);
+  nopView.setUint32(16, 0, true); // payloadLen 0
+
+  const topSurf = {
+    displayId: 0,
+    width: 256,
+    height: 192,
+    strideBytes: 256 * 4,
+    format: "rgba8888" as const,
+    pixels: new Uint8Array(256 * 192 * 4).fill(0x22),
+    interlacedField: "progressive" as const,
+  };
+  const botSurf = {
+    displayId: 1,
+    width: 256,
+    height: 192,
+    strideBytes: 256 * 4,
+    format: "rgba8888" as const,
+    pixels: new Uint8Array(256 * 192 * 4).fill(0x44),
+    interlacedField: "progressive" as const,
+  };
+
+  const canvasW = 800;
+  const canvasH = 600;
+  // Hybrid layout gives distinct x, y, width, and height for Display 0 vs Display 1
+  const hybridCal = createCalibrationForSystem("nds", {
+    dualScreenLayout: "hybrid",
+    hingeGapPx: 24,
+    lcdColorCorrection: true,
+    integerScale: false,
+  });
+  const dual = computeDualScreenLayout(canvasW, canvasH, hybridCal, 256, 192, 256, 192);
+  assert.ok(dual.top.width !== dual.bottom.width);
+  assert.ok(dual.top.x !== dual.bottom.x);
+  assert.ok(dual.top.y !== dual.bottom.y);
+
+  const toGlViewport = (vp: { x: number; y: number; width: number; height: number }): [number, number, number, number] => [
+    vp.x,
+    canvasH - vp.y - vp.height,
+    vp.width,
+    vp.height,
+  ];
+  const toGpuViewport = (vp: { x: number; y: number; width: number; height: number }): [number, number, number, number] => [
+    vp.x,
+    vp.y,
+    vp.width,
+    vp.height,
+  ];
+
+  // --- 1. WebGL2 Backend verification ---
+  type GlDrawRecord = {
+    programTag: string;
+    viewport: [number, number, number, number];
+    blendEnabled: boolean;
+    uvRect: [number, number, number, number] | null;
+  };
+  const shaderSources = new WeakMap<object, string>();
+  const programTags = new WeakMap<object, string>();
+  const uUvRectLoc = { name: "u_uv_rect" };
+  let activeGlProgram: object | null = null;
+  let activeGlViewport: [number, number, number, number] = [0, 0, 0, 0];
+  let activeGlBlend = false;
+  let activeGlUvRect: [number, number, number, number] | null = null;
+  let activeGlFbo: object | null = null;
+  let glPresentDraws: GlDrawRecord[] = [];
+
+  const fakeGl = {
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    CLAMP_TO_EDGE: 0x812f,
+    REPEAT: 0x2901,
+    MIRRORED_REPEAT: 0x8370,
+    NEAREST: 0x2600,
+    LINEAR: 0x2601,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    UNPACK_ROW_LENGTH: 0x0cf2,
+    RGBA8: 0x8058,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_SHORT: 0x1403,
+    UNSIGNED_INT: 0x1405,
+    FLOAT: 0x1406,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    TRIANGLES: 0x0004,
+    TRIANGLE_STRIP: 0x0005,
+    POINTS: 0x0000,
+    LINES: 0x0001,
+    LINE_STRIP: 0x0003,
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
+    RENDERBUFFER: 0x8d41,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_ATTACHMENT: 0x8d00,
+    DEPTH_COMPONENT24: 0x81a6,
+    DEPTH_TEST: 0x0b71,
+    SCISSOR_TEST: 0x0c11,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    LEQUAL: 0x0203,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    UNIFORM_BUFFER: 0x8a11,
+    DYNAMIC_DRAW: 0x88e8,
+    createVertexArray: () => ({}),
+    createTexture: () => ({}),
+    createBuffer: () => ({}),
+    createFramebuffer: () => ({}),
+    createRenderbuffer: () => ({}),
+    bindTexture: () => {},
+    bindBuffer: () => {},
+    bindBufferBase: () => {},
+    bindFramebuffer: (_target: number, fbo: object | null) => {
+      activeGlFbo = fbo;
+    },
+    bindRenderbuffer: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    renderbufferStorage: () => {},
+    framebufferTexture2D: () => {},
+    framebufferRenderbuffer: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    getUniformBlockIndex: () => 0,
+    uniformBlockBinding: () => {},
+    texParameteri: () => {},
+    pixelStorei: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    viewport: (x: number, y: number, w: number, h: number) => {
+      activeGlViewport = [x, y, w, h];
+    },
+    scissor: () => {},
+    depthRange: () => {},
+    depthFunc: () => {},
+    blendFunc: () => {},
+    enable: (cap: number) => {
+      if (cap === 0x0be2) activeGlBlend = true;
+    },
+    disable: (cap: number) => {
+      if (cap === 0x0be2) activeGlBlend = false;
+    },
+    clearColor: () => {},
+    clearDepth: () => {},
+    clear: () => {},
+    useProgram: (prog: object | null) => {
+      activeGlProgram = prog;
+    },
+    bindVertexArray: () => {},
+    activeTexture: () => {},
+    uniform1i: () => {},
+    uniform2f: () => {},
+    uniform4f: (loc: object | null, a: number, b: number, c: number, d: number) => {
+      if (loc === uUvRectLoc) activeGlUvRect = [a, b, c, d];
+    },
+    uniform1ui: () => {},
+    drawArrays: () => {
+      if (activeGlFbo === null) {
+        glPresentDraws.push({
+          programTag: (activeGlProgram && programTags.get(activeGlProgram)) ?? "unknown",
+          viewport: [...activeGlViewport],
+          blendEnabled: activeGlBlend,
+          uvRect: activeGlUvRect ? [...activeGlUvRect] : null,
+        });
+      }
+    },
+    drawElements: () => {},
+    blitFramebuffer: () => {},
+    createShader: () => ({}),
+    shaderSource: (shader: object, src: string) => {
+      shaderSources.set(shader, src);
+    },
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => "",
+    deleteShader: () => {},
+    createProgram: () => ({}),
+    attachShader: (prog: object, shader: object) => {
+      const src = shaderSources.get(shader) ?? "";
+      if (src.includes("if (texel.a < 0.004)")) {
+        programTags.set(prog, "composite3d");
+      } else if (src.includes("Nds3dUniformSlot0")) {
+        programTags.set(prog, "nds3d");
+      } else if (!programTags.has(prog)) {
+        programTags.set(prog, "present2d");
+      }
+    },
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => "",
+    deleteProgram: () => {},
+    getUniformLocation: (_prog: object, name: string) => (name === "u_uv_rect" ? uUvRectLoc : {}),
+    deleteTexture: () => {},
+    deleteBuffer: () => {},
+    deleteFramebuffer: () => {},
+    deleteRenderbuffer: () => {},
+    deleteVertexArray: () => {},
+  };
+
+  const glCanvas = {
+    width: canvasW,
+    height: canvasH,
+    getContext: (kind: string) => (kind === "webgl2" ? fakeGl : null),
+  } as unknown as HTMLCanvasElement;
+  const glBackend = WebGl2Backend.create(glCanvas);
+  assert.ok(glBackend !== null);
+  glBackend.setCalibration(hybridCal);
+
+  // WebGL2: BeginPass(render_target_id = 0) -> 3D composited over Display 0 (Top)
+  glBackend.executeGpuCommands(streamDisplay0, 1, 1);
+  glPresentDraws = [];
+  glBackend.presentDual2D(topSurf, botSurf, 1);
+  assert.deepEqual(glPresentDraws, [
+    { programTag: "present2d", viewport: toGlViewport(dual.top), blendEnabled: false, uvRect: [0, 0, 1, 1] },
+    { programTag: "composite3d", viewport: toGlViewport(dual.top), blendEnabled: true, uvRect: [0, 1, 1, 0] },
+    { programTag: "present2d", viewport: toGlViewport(dual.bottom), blendEnabled: false, uvRect: [0, 0, 1, 1] },
+  ]);
+
+  // WebGL2: BeginPass(render_target_id = 1) -> 3D composited over Display 1 (Bottom Touch, POWCNT1 bit 15 = 0)
+  glBackend.executeGpuCommands(streamDisplay1, 1, 2);
+  glPresentDraws = [];
+  glBackend.presentDual2D(topSurf, botSurf, 2);
+  assert.deepEqual(glPresentDraws, [
+    { programTag: "present2d", viewport: toGlViewport(dual.top), blendEnabled: false, uvRect: [0, 0, 1, 1] },
+    { programTag: "present2d", viewport: toGlViewport(dual.bottom), blendEnabled: false, uvRect: [0, 0, 1, 1] },
+    { programTag: "composite3d", viewport: toGlViewport(dual.bottom), blendEnabled: true, uvRect: [0, 1, 1, 0] },
+  ]);
+
+  // WebGL2: Clear-only BeginPass(render_target_id = 1) with 0 draw calls still composites onto Display 1
+  glBackend.executeGpuCommands(streamDisplay1ClearOnly, 1, 3);
+  glPresentDraws = [];
+  glBackend.presentDual2D(topSurf, botSurf, 3);
+  assert.equal(glPresentDraws.length, 3);
+  assert.equal(glPresentDraws[2]!.programTag, "composite3d");
+  assert.deepEqual(glPresentDraws[2]!.viewport, toGlViewport(dual.bottom));
+
+  // WebGL2: Empty / header-only / 0-pass gpuCmdBytes clears armed stale 3D state cleanly
+  for (const clearingStream of [emptyBytes, headerOnlyBytes, nopOnlyBytes]) {
+    glBackend.executeGpuCommands(streamDisplay1, 1, 4);
+    const emptyMetrics = glBackend.executeGpuCommands(clearingStream, 1, 5);
+    assert.equal(emptyMetrics.passCount, 0);
+    glPresentDraws = [];
+    glBackend.presentDual2D(topSurf, botSurf, 5);
+    assert.deepEqual(glPresentDraws, [
+      { programTag: "present2d", viewport: toGlViewport(dual.top), blendEnabled: false, uvRect: [0, 0, 1, 1] },
+      { programTag: "present2d", viewport: toGlViewport(dual.bottom), blendEnabled: false, uvRect: [0, 0, 1, 1] },
+    ]);
+  }
+
+  // WebGL2: Main-thread fallback helper (worker-client.ts) routes Display 1 3D and clears stale 3D on empty frame
+  glPresentDraws = [];
+  presentMainThreadFrame(glBackend, {
+    frameIndex: 10,
+    framePixels: topSurf.pixels,
+    frameWidth: 256,
+    frameHeight: 192,
+    frame1Pixels: botSurf.pixels,
+    frame1Width: 256,
+    frame1Height: 192,
+    gpuCmdBytes: streamDisplay1,
+    nds3dScale: 1,
+  });
+  assert.equal(glPresentDraws.length, 3);
+  assert.equal(glPresentDraws[2]!.programTag, "composite3d");
+  assert.deepEqual(glPresentDraws[2]!.viewport, toGlViewport(dual.bottom));
+
+  // Arm stale 3D directly, then present a frame with no gpuCmdBytes (3D disabled on screen transition)
+  glBackend.executeGpuCommands(streamDisplay1, 1, 11);
+  glPresentDraws = [];
+  presentMainThreadFrame(glBackend, {
+    frameIndex: 12,
+    framePixels: topSurf.pixels,
+    frameWidth: 256,
+    frameHeight: 192,
+    frame1Pixels: botSurf.pixels,
+    frame1Width: 256,
+    frame1Height: 192,
+    gpuCmdBytes: undefined,
+    nds3dScale: 1,
+  });
+  assert.equal(glPresentDraws.length, 2, "Main-thread fallback clears stale WebGL2 3D overlay when gpuCmdBytes is absent");
+  assert.ok(glPresentDraws.every((d) => d.programTag === "present2d"));
+  glBackend.dispose();
+
+  // --- 2. WebGPU Backend verification ---
+  type GpuDrawRecord = {
+    pipelineLabel: string;
+    viewport: [number, number, number, number];
+  };
+  let gpuPresentDraws: GpuDrawRecord[] = [];
+  let overlayUniformResolutions: Array<[number, number]> = [];
+
+  const fakeDevice = {
+    queue: {
+      writeBuffer: (
+        buf: { label?: string },
+        _offset: number,
+        data: BufferSource,
+      ) => {
+        if (buf.label === "wmul-nds-3d-overlay-uniforms") {
+          const ab = data instanceof ArrayBuffer ? data : data.buffer;
+          const byteOffset = data instanceof ArrayBuffer ? 0 : data.byteOffset;
+          const f32 = new Float32Array(ab, byteOffset, 2);
+          overlayUniformResolutions.push([f32[0]!, f32[1]!]);
+        }
+      },
+      writeTexture: () => {},
+      submit: () => {},
+    },
+    lost: new Promise(() => {}),
+    createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+    createBuffer: (desc?: { label?: string }) => ({
+      label: desc?.label ?? "buf",
+      destroy: () => {},
+    }),
+    createTexture: () => ({ createView: () => ({}), destroy: () => {} }),
+    createSampler: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createBindGroup: () => ({}),
+    createRenderPipeline: (desc?: { label?: string }) => ({
+      label: desc?.label ?? "pl",
+      getBindGroupLayout: () => ({}),
+    }),
+    createCommandEncoder: (encDesc?: { label?: string }) => ({
+      beginRenderPass: () => {
+        let curPipeline = "";
+        let curViewport: [number, number, number, number] = [0, 0, 0, 0];
+        const isDualPresent = encDesc?.label === "wmul-dual-frame";
+        return {
+          setPipeline: (pl: { label?: string }) => {
+            curPipeline = pl.label ?? "";
+          },
+          setBindGroup: () => {},
+          setVertexBuffer: () => {},
+          setIndexBuffer: () => {},
+          setViewport: (x: number, y: number, w: number, h: number) => {
+            curViewport = [x, y, w, h];
+          },
+          setScissorRect: () => {},
+          draw: () => {
+            if (isDualPresent) {
+              gpuPresentDraws.push({
+                pipelineLabel: curPipeline,
+                viewport: [...curViewport],
+              });
+            }
+          },
+          drawIndexed: () => {},
+          end: () => {},
+        };
+      },
+      copyTextureToTexture: () => {},
+      copyTextureToBuffer: () => {},
+      finish: () => ({}),
+    }),
+    pushErrorScope: () => {},
+    popErrorScope: async () => null,
+    destroy: () => {},
+  };
+
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const prevBuf = g.GPUBufferUsage;
+  const prevTex = g.GPUTextureUsage;
+  const prevStage = g.GPUShaderStage;
+
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      gpu: {
+        requestAdapter: async () => ({ requestDevice: async () => fakeDevice }),
+        getPreferredCanvasFormat: () => "bgra8unorm",
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+  g.GPUBufferUsage = { MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64 };
+  g.GPUTextureUsage = { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 };
+  g.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 };
+
+  try {
+    const gpuCanvas = {
+      width: canvasW,
+      height: canvasH,
+      getContext: (kind: string) =>
+        kind === "webgpu"
+          ? { configure: () => {}, getCurrentTexture: () => ({ createView: () => ({}) }) }
+          : null,
+    } as unknown as HTMLCanvasElement;
+    const gpuBackend = await WebGpuBackend.create(gpuCanvas);
+    assert.ok(gpuBackend !== null);
+    gpuBackend.setCalibration(hybridCal);
+
+    // WebGPU: BeginPass(render_target_id = 0) -> 3D composited over Display 0 (Top)
+    gpuBackend.executeGpuCommands(streamDisplay0, 1, 1);
+    gpuPresentDraws = [];
+    overlayUniformResolutions = [];
+    gpuBackend.presentDual2D(topSurf, botSurf, 1);
+    assert.deepEqual(gpuPresentDraws, [
+      { pipelineLabel: "wmul-present-builtin", viewport: toGpuViewport(dual.top) },
+      { pipelineLabel: "wmul-nds-3d-overlay-pl", viewport: toGpuViewport(dual.top) },
+      { pipelineLabel: "wmul-present-builtin", viewport: toGpuViewport(dual.bottom) },
+    ]);
+    assert.deepEqual(overlayUniformResolutions, [[dual.top.width, dual.top.height]]);
+
+    // WebGPU: BeginPass(render_target_id = 1) -> 3D composited over Display 1 (Bottom Touch, POWCNT1 bit 15 = 0)
+    gpuBackend.executeGpuCommands(streamDisplay1, 1, 2);
+    gpuPresentDraws = [];
+    overlayUniformResolutions = [];
+    gpuBackend.presentDual2D(topSurf, botSurf, 2);
+    assert.deepEqual(gpuPresentDraws, [
+      { pipelineLabel: "wmul-present-builtin", viewport: toGpuViewport(dual.top) },
+      { pipelineLabel: "wmul-present-builtin", viewport: toGpuViewport(dual.bottom) },
+      { pipelineLabel: "wmul-nds-3d-overlay-pl", viewport: toGpuViewport(dual.bottom) },
+    ]);
+    assert.deepEqual(overlayUniformResolutions, [[dual.bottom.width, dual.bottom.height]]);
+
+    // WebGPU: Clear-only BeginPass(render_target_id = 1) with 0 draw calls still composites onto Display 1
+    gpuBackend.executeGpuCommands(streamDisplay1ClearOnly, 1, 3);
+    gpuPresentDraws = [];
+    overlayUniformResolutions = [];
+    gpuBackend.presentDual2D(topSurf, botSurf, 3);
+    assert.equal(gpuPresentDraws.length, 3);
+    assert.equal(gpuPresentDraws[2]!.pipelineLabel, "wmul-nds-3d-overlay-pl");
+    assert.deepEqual(gpuPresentDraws[2]!.viewport, toGpuViewport(dual.bottom));
+
+    // WebGPU: Empty / header-only / 0-pass gpuCmdBytes clears armed stale 3D state cleanly
+    for (const clearingStream of [emptyBytes, headerOnlyBytes, nopOnlyBytes]) {
+      gpuBackend.executeGpuCommands(streamDisplay1, 1, 4);
+      const emptyMetrics = gpuBackend.executeGpuCommands(clearingStream, 1, 5);
+      assert.equal(emptyMetrics.passCount, 0);
+      gpuPresentDraws = [];
+      overlayUniformResolutions = [];
+      gpuBackend.presentDual2D(topSurf, botSurf, 5);
+      assert.deepEqual(gpuPresentDraws, [
+        { pipelineLabel: "wmul-present-builtin", viewport: toGpuViewport(dual.top) },
+        { pipelineLabel: "wmul-present-builtin", viewport: toGpuViewport(dual.bottom) },
+      ]);
+      assert.deepEqual(overlayUniformResolutions, []);
+    }
+
+    // WebGPU: Main-thread fallback helper (worker-client.ts) routes Display 1 3D and clears stale 3D on empty frame
+    gpuPresentDraws = [];
+    overlayUniformResolutions = [];
+    presentMainThreadFrame(gpuBackend, {
+      frameIndex: 10,
+      framePixels: topSurf.pixels,
+      frameWidth: 256,
+      frameHeight: 192,
+      frame1Pixels: botSurf.pixels,
+      frame1Width: 256,
+      frame1Height: 192,
+      gpuCmdBytes: streamDisplay1,
+      nds3dScale: 1,
+    });
+    assert.equal(gpuPresentDraws.length, 3);
+    assert.equal(gpuPresentDraws[2]!.pipelineLabel, "wmul-nds-3d-overlay-pl");
+    assert.deepEqual(gpuPresentDraws[2]!.viewport, toGpuViewport(dual.bottom));
+    assert.deepEqual(overlayUniformResolutions, [[dual.bottom.width, dual.bottom.height]]);
+
+    // Arm stale 3D directly, then present a frame with empty gpuCmdBytes -> 2D-only
+    gpuBackend.executeGpuCommands(streamDisplay1, 1, 11);
+    gpuPresentDraws = [];
+    overlayUniformResolutions = [];
+    presentMainThreadFrame(gpuBackend, {
+      frameIndex: 12,
+      framePixels: topSurf.pixels,
+      frameWidth: 256,
+      frameHeight: 192,
+      frame1Pixels: botSurf.pixels,
+      frame1Width: 256,
+      frame1Height: 192,
+      gpuCmdBytes: emptyBytes,
+      nds3dScale: 1,
+    });
+    assert.equal(gpuPresentDraws.length, 2, "Main-thread fallback clears stale WebGPU 3D overlay on empty gpuCmdBytes");
+    assert.ok(gpuPresentDraws.every((d) => d.pipelineLabel === "wmul-present-builtin"));
+    assert.deepEqual(overlayUniformResolutions, []);
+    gpuBackend.dispose();
+  } finally {
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, "navigator", prevNavDesc);
+    }
+    g.GPUBufferUsage = prevBuf;
+    g.GPUTextureUsage = prevTex;
+    g.GPUShaderStage = prevStage;
+  }
 });
 
 test("Dual-Screen Stacked / Side-by-Side / Hybrid + hinge-gap Display 1 Touch coordinate mapping", () => {
