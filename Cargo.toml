@@ -5,6 +5,7 @@ resolver = "2"
 members = [
     "crates/core-api",
     "crates/runtime-common",
+    "crates/runtime-jit",
     "crates/wasm-bridge",
     "crates/chips/cpu-6502",
     "crates/chips/cpu-65816",
@@ -16,6 +17,7 @@ members = [
     "crates/chips/cpu-sm83",
     "crates/chips/cpu-huc6280",
     "crates/chips/cpu-m68k",
+    "crates/chips/cpu-x86",
     "crates/chips/sound-psg",
     "crates/chips/sound-opll",
     "crates/chips/sound-y8950",
@@ -41,6 +43,7 @@ members = [
     "crates/systems/sys-pc88",
     "crates/systems/sys-md",
     "crates/systems/sys-sms",
+    "crates/systems/sys-pc98",
     "apps/cli",
 ]
 
@@ -55,6 +58,7 @@ readme = "README.md"
 # Internal platform crates
 wasmulator-core-api = { path = "crates/core-api" }
 wasmulator-runtime-common = { path = "crates/runtime-common" }
+wasmulator-runtime-jit = { path = "crates/runtime-jit" }
 wasmulator-wasm-bridge = { path = "crates/wasm-bridge" }
 
 # Internal reusable silicon/chip crates
@@ -68,6 +72,7 @@ wasmulator-cpu-spc700 = { path = "crates/chips/cpu-spc700" }
 wasmulator-cpu-sm83 = { path = "crates/chips/cpu-sm83" }
 wasmulator-cpu-huc6280 = { path = "crates/chips/cpu-huc6280" }
 wasmulator-cpu-m68k = { path = "crates/chips/cpu-m68k" }
+wasmulator-cpu-x86 = { path = "crates/chips/cpu-x86" }
 wasmulator-sound-psg = { path = "crates/chips/sound-psg" }
 wasmulator-sound-opll = { path = "crates/chips/sound-opll" }
 wasmulator-sound-y8950 = { path = "crates/chips/sound-y8950" }
@@ -95,6 +100,7 @@ wasmulator-pce = { path = "crates/systems/sys-pce" }
 wasmulator-pc88 = { path = "crates/systems/sys-pc88" }
 wasmulator-md = { path = "crates/systems/sys-md" }
 wasmulator-sms = { path = "crates/systems/sys-sms" }
+wasmulator-pc98 = { path = "crates/systems/sys-pc98" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
@@ -103,6 +109,7 @@ postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 wasm-bindgen = "=0.2.113"
+js-sys = "0.3"
 
 [profile.release]
 opt-level = 3

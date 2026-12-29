@@ -1616,6 +1616,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cpu-x86"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "serde",
+ "serde_json",
+ "wasmulator-runtime-jit",
+]
+
+[[package]]
 name = "wasmulator-cpu-z80"
 version = "0.1.0"
 dependencies = [
@@ -1741,6 +1751,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-pc98"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-cdrom-drive",
+ "wasmulator-core-api",
+ "wasmulator-cpu-x86",
+ "wasmulator-fdc-disk",
+ "wasmulator-jis-font",
+ "wasmulator-runtime-common",
+ "wasmulator-runtime-jit",
+ "wasmulator-sound-opn",
+ "wasmulator-sound-psg",
+ "wasmulator-wasm-bridge",
+]
+
+[[package]]
 name = "wasmulator-pce"
 version = "0.1.0"
 dependencies = [
@@ -1811,6 +1843,10 @@ dependencies = [
  "serde_json",
  "wasmulator-core-api",
 ]
+
+[[package]]
+name = "wasmulator-runtime-jit"
+version = "0.1.0"
 
 [[package]]
 name = "wasmulator-sms"

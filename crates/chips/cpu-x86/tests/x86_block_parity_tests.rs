@@ -510,3 +510,159 @@ fn test_parity_80286_pm_and_386_page_fault_restart() {
         0x1234_5678
     );
 }
+
+#[cfg(feature = "runtime-jit")]
+#[test]
+fn test_three_way_bit_exact_parity_interpreter_stage1_stage2_runtime_jit() {
+    use wasmulator_cpu_x86::{CpuX86, WasmJitExecutor};
+
+    const fn make_seg(base: u32, limit: u32, acc: u8, gran: u8) -> u64 {
+        (limit as u64 & 0xFFFF)
+            | ((base as u64 & 0xFFFF) << 16)
+            | (((base as u64 >> 16) & 0xFF) << 32)
+            | ((acc as u64) << 40)
+            | ((((gran as u64) & 0xF0) | ((limit as u64 >> 16) & 0x0F)) << 48)
+            | (((base as u64 >> 24) & 0xFF) << 56)
+    }
+
+    // Exercise a hot 32-bit protected-mode integer + branch + ALU + ADC/SBB + TEST + SMC + bailout
+    // workload across ALL THREE executors simultaneously:
+    //   1. InterpreterExecutor
+    //   2. Stage 1 DecodedBlockCache
+    //   3. Stage 2 WasmJitExecutor (backed by wasmulator-runtime-jit::BlockCodeCache<EmbeddedWasmRunner>)
+    let mut bus = ParityBus::new(0x40000);
+    bus.w64(0x1008, make_seg(0, 0xF_FFFF, 0x9A, 0xC0));
+    bus.w64(0x1010, make_seg(0, 0xF_FFFF, 0x92, 0xC0));
+
+    // Hot 32-bit compute loop at 0x2000 (runs 64 iterations -> promotes to Stage 2 WASM-JIT!):
+    //   2000: MOV EAX, 0x12345678    (B8 78 56 34 12)
+    //   2005: MOV EBX, 0x00000007    (BB 07 00 00 00)
+    //   200A: MOV ECX, 64            (B9 40 00 00 00)
+    //   200F: XOR EDX, EDX           (31 D2)
+    // loop_top (0x2011):
+    //   2011: ADD EAX, EBX           (01 D8)
+    //   2013: ADC EDX, 0x13          (83 D2 13)
+    //   2016: XOR EAX, EDX           (31 D0)
+    //   2018: SUB EBX, 3             (83 EB 03)
+    //   201B: SBB EAX, 1             (83 D8 01)
+    //   201E: INC EBX                (43)
+    //   201F: XCHG EAX, ESI          (96)
+    //   2020: ADD ESI, 5             (83 C6 05)
+    //   2023: XCHG EAX, ESI          (96)
+    //   2024: TEST AL, 1             (A8 01)
+    //   2026: JZ +2 (skip INC EDX)   (74 02)
+    //   2028: INC EDX                (42)
+    //   2029: NOP                    (90)
+    //   202A: DEC ECX                (49)
+    //   202B: JNZ loop_top (-0x1C)   (75 E4)
+    //   202D: MOV [0x6000], EAX      (A3 00 60 00 00) -> partial-block bailout after register ops!
+    //   2032: MOV [0x6004], EDX      (89 15 04 60 00 00)
+    //   2038: MOV ECX, 24            (B9 18 00 00 00)
+    // smc_loop (0x203D):
+    //   203D: ADD EAX, 1             (83 C0 01) -> promoted to Stage 2, then SMC-modified!
+    //   2040: INC BYTE PTR [0x203F]  (FE 05 3F 20 00 00) -> SMC modifies imm8 in same page!
+    //   2046: LOOP smc_loop (-11=F5) (E2 F5)
+    //   2048: MOV [0x6008], EAX      (A3 08 60 00 00)
+    //   204D: HLT                    (F4)
+    bus.load(
+        0x2000,
+        &[
+            0xB8, 0x78, 0x56, 0x34, 0x12, // MOV EAX, 0x12345678
+            0xBB, 0x07, 0x00, 0x00, 0x00, // MOV EBX, 7
+            0xB9, 0x40, 0x00, 0x00, 0x00, // MOV ECX, 64
+            0x31, 0xD2, // XOR EDX, EDX
+            // 0x2011:
+            0x01, 0xD8, // ADD EAX, EBX
+            0x83, 0xD2, 0x13, // ADC EDX, 0x13
+            0x31, 0xD0, // XOR EAX, EDX
+            0x83, 0xEB, 0x03, // SUB EBX, 3
+            0x83, 0xD8, 0x01, // SBB EAX, 1
+            0x43, // INC EBX
+            0x96, // XCHG EAX, ESI
+            0x83, 0xC6, 0x05, // ADD ESI, 5
+            0x96, // XCHG EAX, ESI
+            0xA8, 0x01, // TEST AL, 1
+            0x74, 0x02, // JZ +2 -> 0x202A
+            0x42, // INC EDX
+            0x90, // NOP
+            0x49, // DEC ECX
+            0x75, 0xE4, // JNZ 0x2011 (0x202D - 0x1C = 0x2011)
+            // 0x202D:
+            0xA3, 0x00, 0x60, 0x00, 0x00, // MOV [0x6000], EAX
+            0x89, 0x15, 0x04, 0x60, 0x00, 0x00, // MOV [0x6004], EDX
+            0xB9, 0x18, 0x00, 0x00, 0x00, // MOV ECX, 24
+            // 0x203D:
+            0x83, 0xC0, 0x01, // ADD EAX, 1 (imm8 @ 0x203F)
+            0xFE, 0x05, 0x3F, 0x20, 0x00, 0x00, // INC BYTE PTR [0x203F] (SMC!)
+            0xE2, 0xF5, // LOOP 0x203D (0x2048 - 11 = 0x203D)
+            0xA3, 0x08, 0x60, 0x00, 0x00, // MOV [0x6008], EAX
+            0xF4, // HLT
+        ],
+    );
+
+    let cs32 = SegmentReg::from_descriptor(0x08, make_seg(0, 0xF_FFFF, 0x9A, 0xC0), true);
+    let ds32 = SegmentReg::from_descriptor(0x10, make_seg(0, 0xF_FFFF, 0x92, 0xC0), true);
+    let setup = |s: &mut wasmulator_cpu_x86::X86State| {
+        s.gdtr = DescriptorTableReg::new(0x1000, 0x18);
+        s.cr0 = cr0::PE | cr0::ET;
+        s.cpl = 0;
+        s.segs[seg::CS] = cs32;
+        s.segs[seg::DS] = ds32;
+        s.segs[seg::ES] = ds32;
+        s.segs[seg::SS] = ds32;
+        s.eip = 0x2000;
+        s.set_reg32(reg::ESP, 0x9000);
+    };
+
+    let mut interp = X86InterpreterCpu::new(CpuModel::I80386);
+    let mut stage1 = X86Cpu::new(CpuModel::I80386);
+    let mut stage2 = CpuX86 {
+        state: wasmulator_cpu_x86::X86State::new(CpuModel::I80386),
+        executor: WasmJitExecutor::with_hot_threshold(4),
+    };
+    setup(&mut interp.state);
+    setup(&mut stage1.state);
+    setup(&mut stage2.state);
+
+    let mut bus_i = bus.clone();
+    let mut bus_1 = bus.clone();
+    let mut bus_2 = bus;
+
+    // Deliberately vary odd/prime cycle budgets to test partial-block tail stopping parity!
+    let budgets = [17u32, 31, 53, 97, 131, 211, 307, 509, 1009, 2003, 4096];
+    for (ci, &budget) in budgets.iter().enumerate() {
+        let cyc_i = interp.step_block(&mut bus_i, budget);
+        let cyc_1 = stage1.step_block(&mut bus_1, budget);
+        let cyc_2 = stage2.step_block(&mut bus_2, budget);
+
+        assert_eq!(cyc_i, cyc_1, "chunk {ci}: interp != stage1 cycles");
+        assert_eq!(cyc_i, cyc_2, "chunk {ci}: interp != stage2 JIT cycles");
+        assert_eq!(
+            interp.snapshot(),
+            stage1.snapshot(),
+            "chunk {ci}: interp != stage1 snapshot"
+        );
+        assert_eq!(
+            interp.snapshot(),
+            stage2.snapshot(),
+            "chunk {ci}: interp != stage2 JIT snapshot"
+        );
+        assert_eq!(bus_i.ram, bus_1.ram, "chunk {ci}: interp != stage1 RAM");
+        assert_eq!(bus_i.ram, bus_2.ram, "chunk {ci}: interp != stage2 JIT RAM");
+    }
+
+    assert!(stage2.state.halted, "workload must reach HLT");
+    let stats = stage2.executor.jit_stats();
+    assert!(
+        stats.blocks_compiled >= 2,
+        "Stage 2 WASM-JIT must compile hot blocks, got {stats:?}"
+    );
+    assert!(
+        stats.blocks_executed >= 50,
+        "Stage 2 WASM-JIT must execute compiled WASM blocks, got {stats:?}"
+    );
+    assert!(
+        stats.smc_invalidations >= 1,
+        "Stage 2 WASM-JIT must record SMC page invalidations, got {stats:?}"
+    );
+}

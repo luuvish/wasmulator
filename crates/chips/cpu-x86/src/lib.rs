@@ -41,6 +41,8 @@ pub mod ir;
 pub mod jit_lower;
 pub mod mmu;
 pub mod state;
+#[cfg(feature = "runtime-jit")]
+pub mod wasm_jit;
 
 pub use bus::X86Bus;
 pub use cache::{BlockExecutor, DecodedBlockCache, InterpreterExecutor};
@@ -58,9 +60,15 @@ pub use state::{
     cr0, eflags, exc, reg, seg, CpuModel, DescriptorTableReg, SegmentReg, SystemSegReg, TlbCache,
     X86Snapshot, X86State,
 };
+#[cfg(feature = "runtime-jit")]
+pub use wasm_jit::{WasmJitExecutor, X86_JIT_LAYOUT};
 
 /// Type alias for Stage 1 x86 CPU using [`DecodedBlockCache`].
 pub type X86Cpu = CpuX86<DecodedBlockCache>;
+
+/// Type alias for Stage 2 x86 CPU using [`WasmJitExecutor`] backed by `wasmulator-runtime-jit`.
+#[cfg(feature = "runtime-jit")]
+pub type X86JitCpu = CpuX86<WasmJitExecutor>;
 
 /// Type alias for exact single-step reference x86 CPU using [`InterpreterExecutor`].
 pub type X86InterpreterCpu = CpuX86<InterpreterExecutor>;

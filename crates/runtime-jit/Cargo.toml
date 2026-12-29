@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: MIT
 
-# Removed when registered in root Cargo.toml
-[workspace]
-
 [package]
 name = "wasmulator-runtime-jit"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-authors = ["wasmulator contributors"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "Shared Stage 2 ISA-agnostic dynamic WebAssembly 1.0 MVP JIT compiler, validator, bytecode runner, and block code cache for wasmulator."
 
 [dependencies]

@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-pc98"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room NEC PC-9801 / PC-9821 system engine (V30/286/386DX+80387 + Stage 2 runtime-jit, dual uPD7220 GDC/GRCG/EGC + 256-color PEGC, PC-9801-26K/86 OPN/OPNA + CS4231 WSS, uPD765A FDD + CoW WCOV HDD + IDE CD-ROM, clean-room HLE BIOS + jis-font) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime-common = { workspace = true }
+wasmulator-runtime-jit = { workspace = true }
+wasmulator-wasm-bridge = { workspace = true }
+wasmulator-cpu-x86 = { workspace = true, features = ["std", "runtime-jit"] }
+wasmulator-sound-opn = { workspace = true, features = ["serde"] }
+wasmulator-sound-psg = { workspace = true, features = ["serde"] }
+wasmulator-fdc-disk = { workspace = true }
+wasmulator-cdrom-drive = { workspace = true }
+wasmulator-jis-font = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }
+js-sys = { workspace = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+miniz_oxide = { workspace = true }
