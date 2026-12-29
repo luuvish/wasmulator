@@ -19,6 +19,7 @@ members = [
     "crates/systems/sys-nes",
     "crates/systems/sys-msx",
     "crates/systems/sys-snes",
+    "crates/systems/sys-nds",
     "apps/cli",
 ]
 
@@ -51,6 +52,7 @@ wasmulator-snes-coproc = { path = "crates/chips/snes-coproc" }
 wasmulator-nes = { path = "crates/systems/sys-nes" }
 wasmulator-msx = { path = "crates/systems/sys-msx" }
 wasmulator-snes = { path = "crates/systems/sys-snes" }
+wasmulator-nds = { path = "crates/systems/sys-nds" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
