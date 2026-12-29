@@ -2895,7 +2895,7 @@ impl CheatEngine {
                     Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
                 }
             }
-            SystemId::Msx => {
+            SystemId::Msx | SystemId::Pc88 => {
                 if stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
                     ProActionReplayDecoder.decode(trimmed)
                 } else {
@@ -5320,5 +5320,21 @@ mod tests {
         assert_eq!(engine_phys.sync_rom_cheats(&mut pt_phys, &rom), 1);
         assert_eq!(pt_phys.read_u8(0x02_8123, &[], &rom), Some(0xEA));
         assert_eq!(rom[0x02_8123], 0xA9); // underlying ROM untouched (CoW)
+    }
+
+    #[test]
+    fn pc88_raw_ram_cheat_routing() {
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::Pc88, "Gold", "C010:16:03E7")
+            .expect("decode PC-88 raw 16-bit RAM cheat");
+        engine
+            .parse_and_add(SystemId::Pc88, "HpCmp", "0:B020:8:63=01")
+            .expect("decode PC-88 raw conditional RAM cheat");
+        assert_eq!(engine.table().entries().len(), 2);
+        assert!(matches!(
+            CheatEngine::decode_for_system(SystemId::Pc88, "INVALID"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
     }
 }

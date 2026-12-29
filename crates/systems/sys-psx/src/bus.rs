@@ -39,6 +39,8 @@ pub struct PsxBus {
     pub dirty_pages: DirtyPageBitset,
     /// Bitset of Main RAM 4 KiB pages written by DMA/HLE needing CPU `DecodedBlockCache` invalidation.
     pub dma_invalidated_pages: [u64; 8],
+    /// Fast summary flag indicating whether any bit in `dma_invalidated_pages` is set.
+    pub dma_invalidated_any: bool,
     /// `1 KiB` Scratchpad fast SRAM (`0x1F80_0000..=0x1F80_03FF`).
     pub scratchpad: [u8; PSX_SCRATCHPAD_BYTES],
     /// Optional user-supplied `512 KiB` BYO BIOS (`None` -> Clean-Room HLE BIOS active).
@@ -76,6 +78,7 @@ impl PsxBus {
             ram: vec![0u8; PSX_MAIN_RAM_BYTES],
             dirty_pages: DirtyPageBitset::new(MAIN_RAM_PAGES),
             dma_invalidated_pages: [0u64; 8],
+            dma_invalidated_any: false,
             scratchpad: [0u8; PSX_SCRATCHPAD_BYTES],
             byo_bios: None,
             hle_rom_stub: build_virtual_bios_rom(),
@@ -111,6 +114,7 @@ impl PsxBus {
         self.ram.fill(0);
         self.dirty_pages.mark_all_dirty();
         self.dma_invalidated_pages = [u64::MAX; 8];
+        self.dma_invalidated_any = true;
         self.scratchpad.fill(0);
         self.i_stat = 0;
         self.i_mask = 0;
@@ -148,6 +152,7 @@ impl PsxBus {
         let bit = page & 63;
         if word < self.dma_invalidated_pages.len() {
             self.dma_invalidated_pages[word] |= 1u64 << bit;
+            self.dma_invalidated_any = true;
         }
     }
 
@@ -164,6 +169,7 @@ impl PsxBus {
             self.dirty_pages.mark_dirty(p);
             self.dma_invalidated_pages[p >> 6] |= 1u64 << (p & 63);
         }
+        self.dma_invalidated_any = true;
         if offset < 0x90 && end > 0x80 {
             self.hle.custom_exception_handler = true;
         }
@@ -182,6 +188,7 @@ impl PsxBus {
             self.dirty_pages.mark_dirty(p);
             self.dma_invalidated_pages[p >> 6] |= 1u64 << (p & 63);
         }
+        self.dma_invalidated_any = true;
     }
 
     /// Reads a 32-bit little-endian word directly from Main RAM (wrapped to 2 MiB).
@@ -380,7 +387,20 @@ impl PsxBus {
         u32::from_le_bytes([b0, b1, b2, b3])
     }
 
+    #[inline(always)]
     fn read_io_u32(&mut self, phys: u32) -> u32 {
+        // Fast path for the two most frequently polled PS1 MMIO status registers.
+        if phys == 0x1F80_1070 {
+            return self.i_stat;
+        }
+        if phys == 0x1F80_1814 {
+            return self.gpu.read_gpustat();
+        }
+        self.read_io_u32_slow(phys)
+    }
+
+    #[inline(never)]
+    fn read_io_u32_slow(&mut self, phys: u32) -> u32 {
         match phys {
             // Memory Control 1
             0x1F80_1000..=0x1F80_1023 => {
@@ -566,11 +586,8 @@ impl BusR3000a for PsxBus {
         0xFFFF
     }
 
-    #[inline]
+    #[inline(always)]
     fn read32(&mut self, addr: u32) -> u32 {
-        if addr == 0xFFFE_0130 {
-            return self.cache_ctrl;
-        }
         let phys = virtual_to_physical(addr);
         if phys < 0x0080_0000 {
             let off = (phys & 0x001F_FFFC) as usize;
@@ -580,6 +597,9 @@ impl BusR3000a for PsxBus {
                 self.ram[off + 2],
                 self.ram[off + 3],
             ]);
+        }
+        if (0x1F80_1000..0x1F80_3000).contains(&phys) {
+            return self.read_io_u32(phys);
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys) {
             let off = (phys & 0x3FC) as usize;
@@ -593,8 +613,8 @@ impl BusR3000a for PsxBus {
         if (0x1FC0_0000..0x1FC8_0000).contains(&phys) {
             return self.read_bios_u32((phys - 0x1FC0_0000) as usize);
         }
-        if (0x1F80_1000..0x1F80_3000).contains(&phys) {
-            return self.read_io_u32(phys);
+        if addr == 0xFFFE_0130 {
+            return self.cache_ctrl;
         }
         0xFFFF_FFFF
     }
@@ -709,6 +729,11 @@ impl BusR3000a for PsxBus {
     #[inline]
     fn should_yield(&self) -> bool {
         self.yield_requested
+    }
+
+    #[inline(always)]
+    fn has_pc_hook_in_page(&self, page_vaddr: u32) -> bool {
+        self.byo_bios.is_none() && (page_vaddr & 0x1FFF_F000) == 0
     }
 
     #[inline]

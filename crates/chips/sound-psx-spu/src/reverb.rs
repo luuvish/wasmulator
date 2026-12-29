@@ -323,6 +323,50 @@ impl ReverbEngine {
         Self::clamp_i16(acc >> 14)
     }
 
+    /// Bit-exact fast path for [`ReverbEngine::tick`] when all 32 reverb registers are zero,
+    /// `master_write_enable == false`, and `IRQ9` is disabled.
+    #[inline]
+    pub(crate) fn tick_zero_regs(&mut self, in_l: i16, in_r: i16, ram: &[u8]) -> (i16, i16) {
+        self.in_pos = (self.in_pos + 1) & IN_HIST_MASK;
+        self.in_hist_l[self.in_pos] = in_l;
+        self.in_hist_r[self.in_pos] = in_r;
+
+        if !self.half_rate_phase {
+            self.half_rate_phase = true;
+            let base = self.mbase_bytes();
+            let area = (SPU_RAM_BYTES as u32) - base;
+            let cur_rel = if base == 0 {
+                self.cur_addr & ((SPU_RAM_BYTES as u32) - 1)
+            } else {
+                self.cur_addr.saturating_sub(base) % area
+            };
+            let addr = ((base + cur_rel) & ((SPU_RAM_BYTES as u32) - 2)) as usize;
+            let val = i16::from_le_bytes([ram[addr], ram[addr + 1]]);
+
+            let next_addr = self.cur_addr + 2;
+            self.cur_addr = if (next_addr as usize) >= SPU_RAM_BYTES {
+                base
+            } else {
+                next_addr
+            };
+
+            self.out_pos = (self.out_pos + 1) & OUT_HIST_MASK;
+            self.out_hist_l[self.out_pos] = val;
+            self.out_hist_r[self.out_pos] = val;
+
+            (
+                Self::upsample_fir_even(&self.out_hist_l, self.out_pos),
+                Self::upsample_fir_even(&self.out_hist_r, self.out_pos),
+            )
+        } else {
+            self.half_rate_phase = false;
+            (
+                Self::upsample_fir_odd(&self.out_hist_l, self.out_pos),
+                Self::upsample_fir_odd(&self.out_hist_r, self.out_pos),
+            )
+        }
+    }
+
     /// Processes one 44.1 kHz stereo tick through the PSX hardware reverb engine.
     ///
     /// Accesses `ram` directly in-place and invokes static-dispatch `on_ram_access(addr)` on every
@@ -355,11 +399,30 @@ impl ReverbEngine {
 
             let base = self.mbase_bytes();
             let area = (SPU_RAM_BYTES as u32) - base;
-            let cur_rel = self.cur_addr.saturating_sub(base) % area;
+            let cur_rel = if base == 0 {
+                self.cur_addr & ((SPU_RAM_BYTES as u32) - 1)
+            } else {
+                self.cur_addr.saturating_sub(base) % area
+            };
             let wrap = |offset_bytes: i32| -> u32 {
-                let rel = i64::from(cur_rel) + i64::from(offset_bytes);
-                let wrapped = rel.rem_euclid(i64::from(area)) as u32;
-                (base + wrapped) & ((SPU_RAM_BYTES as u32) - 2)
+                if base == 0 {
+                    cur_rel.wrapping_add(offset_bytes as u32) & ((SPU_RAM_BYTES as u32) - 2)
+                } else {
+                    let area_i = area as i32;
+                    let mut rel = (cur_rel as i32) + offset_bytes;
+                    if rel < 0 {
+                        rel += area_i;
+                        if rel < 0 {
+                            rel = rel.rem_euclid(area_i);
+                        }
+                    } else if rel >= area_i {
+                        rel -= area_i;
+                        if rel >= area_i {
+                            rel %= area_i;
+                        }
+                    }
+                    (base + (rel as u32)) & ((SPU_RAM_BYTES as u32) - 2)
+                }
             };
 
             let rev_read = |ram: &[u8], on_access: &mut F, offset_bytes: i32| -> i32 {

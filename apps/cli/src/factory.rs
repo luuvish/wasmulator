@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "sys-psx")]
+use wasmulator_cdrom_drive::{parse_cue, parse_m3u, OpenedDisc};
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
@@ -26,6 +28,8 @@ use wasmulator_nds::{crc16_nds, NdsConfig, NdsMachine, NDS_HEADER_BYTES};
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
 #[cfg(feature = "sys-psp")]
 use wasmulator_psp::{PspConfig, PspMachine};
+#[cfg(feature = "sys-psx")]
+use wasmulator_psx::{PsxConfig, PsxControllerMode, PsxMachine, PsxRegion, PsxVideoOptions};
 use wasmulator_runtime_common::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
 #[cfg(feature = "sys-snes")]
 use wasmulator_snes::{
@@ -108,12 +112,25 @@ pub(crate) mod gb_firmware_ids {
     pub const GBC_BOOT: &str = "gbc-boot";
 }
 
+#[allow(dead_code)]
+pub(crate) mod psx_media_slots {
+    pub const DISC: u8 = 0;
+    pub const MC0: u8 = 1;
+    pub const MC1: u8 = 2;
+}
+
+#[allow(dead_code)]
+pub(crate) mod psx_firmware_ids {
+    pub const BIOS: &str = "psx-bios";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
     feature = "sys-psp",
     feature = "sys-gba",
-    feature = "sys-gb"
+    feature = "sys-gb",
+    feature = "sys-psx"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -192,6 +209,15 @@ const _: () = {
     assert!(const_str_eq(gb_firmware_ids::GBC_BOOT, fw::GBC_BOOT));
 };
 
+#[cfg(feature = "sys-psx")]
+const _: () = {
+    use wasmulator_psx::profile::{firmware_ids as fw, media_slots as slots};
+    assert!(psx_media_slots::DISC == slots::DISC);
+    assert!(psx_media_slots::MC0 == slots::MC0);
+    assert!(psx_media_slots::MC1 == slots::MC1);
+    assert!(const_str_eq(psx_firmware_ids::BIOS, fw::BIOS));
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -199,7 +225,8 @@ const _: () = {
     feature = "sys-nds",
     feature = "sys-psp",
     feature = "sys-gba",
-    feature = "sys-gb"
+    feature = "sys-gb",
+    feature = "sys-psx"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -659,6 +686,16 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
             SystemId::Gb if ext.eq_ignore_ascii_case("sav") || ext.eq_ignore_ascii_case("rtc") => {
                 return gb_media_slots::SAVE_RAM;
             }
+            SystemId::Psx
+                if ext.eq_ignore_ascii_case("mcr")
+                    || ext.eq_ignore_ascii_case("mcd")
+                    || ext.eq_ignore_ascii_case("mc0") =>
+            {
+                return psx_media_slots::MC0;
+            }
+            SystemId::Psx if ext.eq_ignore_ascii_case("mc1") => {
+                return psx_media_slots::MC1;
+            }
             _ => {}
         }
     }
@@ -793,6 +830,15 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Psx => match lowered.as_str() {
+            "psx-bios" | "psx_bios" | "psxbios" | "psx" | "bios" => {
+                String::from(psx_firmware_ids::BIOS)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(psx_firmware_ids::BIOS)
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -834,10 +880,18 @@ pub struct MachineLaunchConfig {
     pub gb_palette: Option<String>,
     /// Optional CGB reflective TFT LCD color-correction override (`None` defaults to `true`).
     pub gb_color_correction: Option<bool>,
+    /// PSX internal `SHADER_PSX_3D` resolution scale factor (`1..=4`, default `1`).
+    pub psx_scale: Option<u8>,
+    /// Optional PSX PGXP sub-pixel perspective correction override (`None` defaults to `true`).
+    pub psx_pgxp: Option<bool>,
+    /// Optional PSX 4×4 Bayer dithering override (`None` defaults to `true`).
+    pub psx_dither: Option<bool>,
+    /// Optional PSX SIO0 controller mode (`digital` or `dualshock`; defaults to `dualshock`).
+    pub psx_controller: Option<String>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
-    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, and GB/GBC `.sav`/`.rtc`
-    /// flush back to disk. Set to `false` in `test-suite` runs so shared test fixtures are never
-    /// mutated on disk.
+    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`, and
+    /// PSX `mc0`/`mc1` `.mcr` flush back to disk. Set to `false` in `test-suite` runs so shared
+    /// test fixtures are never mutated on disk.
     pub writable_file_backing: bool,
 }
 
@@ -865,6 +919,10 @@ impl MachineLaunchConfig {
             gba_lcd_color_correction: false,
             gb_palette: None,
             gb_color_correction: None,
+            psx_scale: None,
+            psx_pgxp: None,
+            psx_dither: None,
+            psx_controller: None,
             writable_file_backing: true,
         }
     }
@@ -1090,14 +1148,174 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Gb, "sys-gb"))
                 }
             }
-            SystemId::Psx => Err(CliError::UnsupportedSystem(String::from(
-                "system 'psx' is not wired into wasmulator-cli yet",
+            SystemId::Psx => {
+                #[cfg(feature = "sys-psx")]
+                {
+                    let region = match config.region.as_deref() {
+                        None => PsxRegion::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => PsxRegion::Auto,
+                            "ntsc" | "ntsc-u" | "ntsc-j" | "us" | "jp" | "60hz" => PsxRegion::Ntsc,
+                            "pal" | "eu" | "europe" | "50hz" => PsxRegion::Pal,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown PSX region '{raw}' (expected one of: auto, ntsc, pal)"
+                                )));
+                            }
+                        },
+                    };
+                    let scale = match config.psx_scale {
+                        None => 1,
+                        Some(s @ 1..=4) => s,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid PSX 3D scale '{other}' (expected 1..=4)"
+                            )));
+                        }
+                    };
+                    let controller_mode = match config.psx_controller.as_deref() {
+                        None => PsxControllerMode::DualShock,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "digital" | "standard" | "pad" => PsxControllerMode::Digital,
+                            "dualshock" | "analog" => PsxControllerMode::DualShock,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown PSX controller mode '{raw}' (expected one of: digital, dualshock)"
+                                )));
+                            }
+                        },
+                    };
+                    let video = PsxVideoOptions {
+                        resolution_scale: scale,
+                        pgxp_enabled: config.psx_pgxp.unwrap_or(true),
+                        dithering: config.psx_dither.unwrap_or(true),
+                        ..PsxVideoOptions::default()
+                    };
+                    let psx_cfg = PsxConfig::default()
+                        .with_region(region)
+                        .with_video(video)
+                        .with_controller_mode(controller_mode)
+                        .with_software_3d_enabled(true);
+                    Ok(Box::new(PsxMachine::with_config(psx_cfg)))
+                }
+                #[cfg(not(feature = "sys-psx"))]
+                {
+                    Err(disabled_system_error(SystemId::Psx, "sys-psx"))
+                }
+            }
+            SystemId::Pc88 => Err(CliError::UnsupportedSystem(String::from(
+                "system 'pc88' is not wired into wasmulator-cli yet",
             ))),
             SystemId::Pce => Err(CliError::UnsupportedSystem(String::from(
                 "system 'pce' is scheduled for Phase 9 Wave 2 CLI integration",
             ))),
         }
     }
+}
+
+/// Opens a read-only streaming [`BlockStorage`] for PSX optical discs / executables:
+/// always streams via [`FileBlockStorage`] (wrapping in a 64 KiB `LruBlockCache` when
+/// `> 64 MiB`) so 700 MiB+ CD-ROM images mount instantaneously with zero full-file RAM copy.
+#[cfg(feature = "sys-psx")]
+fn open_psx_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliError> {
+    let fbs = FileBlockStorage::open_read_only(path)?;
+    if fbs.len() > SMALL_MEDIA_RAM_THRESHOLD {
+        Ok(Box::new(LruBlockCache::new(
+            fbs,
+            DEFAULT_WASM_CACHE_BLOCKS * 4,
+        )))
+    } else {
+        Ok(Box::new(fbs))
+    }
+}
+
+/// Opens a single PSX disc entry (`.cue`, `.chd`, `.iso`, `.bin`) as a boxed [`OpenedDisc`].
+#[cfg(feature = "sys-psx")]
+fn open_psx_optical_entry(
+    path: &Path,
+) -> Result<Box<dyn wasmulator_cdrom_drive::CdImage>, CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cue" {
+        let cue_text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&cue_text).map_err(|e| {
+            CliError::InvalidArgument(format!("invalid .cue sheet '{}': {e}", path.display()))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+        for cue_file in &sheet.files {
+            let file_path = base_dir.join(&cue_file.filename);
+            files.push(open_psx_stream_storage(&file_path)?);
+        }
+        let opened = OpenedDisc::open_cue(&cue_text, files).map_err(|e| {
+            CliError::InvalidArgument(format!("failed to open .cue '{}': {e}", path.display()))
+        })?;
+        Ok(Box::new(opened))
+    } else {
+        let storage = open_psx_stream_storage(path)?;
+        let opened = OpenedDisc::open_auto(storage).map_err(|e| {
+            CliError::InvalidArgument(format!("failed to open disc '{}': {e}", path.display()))
+        })?;
+        Ok(Box::new(opened))
+    }
+}
+
+/// Mounts a PSX disc or executable path (`.cue`, `.m3u`, `.chd`, `.iso`, `.bin`, `.psexe`, `.psx`)
+/// onto `machine` via streaming [`FileBlockStorage`] without reading large discs into RAM.
+#[cfg(feature = "sys-psx")]
+fn mount_psx_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cue" {
+        let cue_text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&cue_text).map_err(|e| {
+            CliError::InvalidArgument(format!("invalid .cue sheet '{}': {e}", path.display()))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+        for cue_file in &sheet.files {
+            let file_path = base_dir.join(&cue_file.filename);
+            files.push(open_psx_stream_storage(&file_path)?);
+        }
+        let psx = machine
+            .as_any_mut()
+            .downcast_mut::<PsxMachine>()
+            .ok_or_else(|| {
+                CliError::InvalidArgument(String::from(
+                    ".cue mounting requires a PsxMachine instance",
+                ))
+            })?;
+        psx.mount_cue_disc(&cue_text, files)?;
+        return Ok(());
+    }
+    if ext == "m3u" {
+        let m3u_text = fs::read_to_string(path)?;
+        let playlist = parse_m3u(&m3u_text);
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut entries = playlist.entries.iter();
+        let first_rel = entries.next().ok_or_else(|| {
+            CliError::InvalidArgument(format!("empty .m3u playlist '{}'", path.display()))
+        })?;
+        let first_path = base_dir.join(first_rel);
+        mount_psx_disc_path(machine, &first_path)?;
+        if let Some(psx) = machine.as_any_mut().downcast_mut::<PsxMachine>() {
+            for rel in entries {
+                let extra_path = base_dir.join(rel);
+                let disc = open_psx_optical_entry(&extra_path)?;
+                psx.bus_mut().cdrom.tray.add_disc(disc);
+            }
+        }
+        return Ok(());
+    }
+    let storage = open_psx_stream_storage(path)?;
+    machine.mount_media(psx_media_slots::DISC, storage)?;
+    Ok(())
 }
 
 /// Mounts firmware slots and primary/secondary media slots onto a newly created [`CliMachine`].
@@ -1212,6 +1430,24 @@ pub fn mount_launch_assets(
             machine.mount_media(slot_id, storage)?;
             continue;
         }
+        if config.system == SystemId::Psx && slot_id == psx_media_slots::DISC {
+            #[cfg(feature = "sys-psx")]
+            {
+                mount_psx_disc_path(machine, path)?;
+                continue;
+            }
+            #[cfg(not(feature = "sys-psx"))]
+            {
+                return Err(disabled_system_error(SystemId::Psx, "sys-psx"));
+            }
+        }
+        if config.system == SystemId::Psx
+            && (slot_id == psx_media_slots::MC0 || slot_id == psx_media_slots::MC1)
+        {
+            let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -1223,7 +1459,12 @@ pub fn mount_launch_assets(
     }
 
     // 4. Validate that every required media slot for this system was provided.
+    //    PSX ships a built-in clean-room synthetic smoke `PS-X EXE` (and can boot BYO `psx-bios`
+    //    without a disc), so allow omitting slot 0 on PSX just like PSP.
     for slot in desc.media_slots {
+        if config.system == SystemId::Psx && slot.slot_id == psx_media_slots::DISC {
+            continue;
+        }
         if slot.required && !media_bindings.iter().any(|&(s, _)| s == slot.slot_id) {
             return Err(CliError::InvalidArgument(format!(
                 "missing required media for '{}' slot {} ('{}'); pass --media <path>",
@@ -1287,8 +1528,8 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
         let trimmed = spec.trim();
         if let Some(file_path) = trimmed.strip_prefix('@') {
             let content = fs::read_to_string(file_path)?;
-            if matches!(system, SystemId::Nds | SystemId::Gba) {
-                // Keep contiguous multi-line ARDS / GBA GameShark/AR blocks intact so slide,
+            if matches!(system, SystemId::Nds | SystemId::Gba | SystemId::Psx) {
+                // Keep contiguous multi-line ARDS / GBA / PSX GameShark blocks intact so slide,
                 // offset, conditional, and multi-byte patch opcodes decode together; flush on
                 // blank lines or Raw `:` entries.
                 let mut ards_block = Vec::new();
@@ -1372,7 +1613,10 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
                     }
                 }
             }
-        } else if matches!(system, SystemId::Nds | SystemId::Psp | SystemId::Gba) {
+        } else if matches!(
+            system,
+            SystemId::Nds | SystemId::Psp | SystemId::Gba | SystemId::Psx
+        ) {
             for comma_part in trimmed.split(',') {
                 let comma_part = comma_part.trim();
                 if comma_part.is_empty() {
@@ -2673,6 +2917,91 @@ mod tests {
         assert_eq!(wasmulator_gb::GBC_BOOT_ROM_BYTES, 2304);
     }
 
+    #[cfg(feature = "sys-psx")]
+    #[test]
+    fn psx_factory_options_cheats_firmware_and_routing() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Psx, None);
+        cfg.region = Some(String::from("pal"));
+        cfg.psx_scale = Some(3);
+        cfg.psx_pgxp = Some(false);
+        cfg.psx_dither = Some(false);
+        cfg.psx_controller = Some(String::from("digital"));
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Psx);
+        let psx = machine.as_any().downcast_ref::<PsxMachine>().unwrap();
+        assert_eq!(psx.config().region, PsxRegion::Pal);
+        assert_eq!(psx.config().video.resolution_scale, 3);
+        assert!(!psx.config().video.pgxp_enabled);
+        assert!(!psx.config().video.dithering);
+        assert_eq!(psx.config().controller_mode, PsxControllerMode::Digital);
+        assert!(psx.config().software_3d_enabled);
+
+        // Invalid region, 3D scale, and controller mode rejected cleanly
+        let mut bad = MachineLaunchConfig::new(SystemId::Psx, None);
+        bad.region = Some(String::from("secam"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+        bad.region = None;
+        bad.psx_scale = Some(5);
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+        bad.psx_scale = None;
+        bad.psx_controller = Some(String::from("mouse"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // Firmware slot normalization
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Psx, "psx-bios", Path::new("scph.bin")),
+            psx_firmware_ids::BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Psx, "bios", Path::new("scph.bin")),
+            psx_firmware_ids::BIOS
+        );
+
+        // Media slot routing
+        for disc in [
+            "game.cue",
+            "game.chd",
+            "game.iso",
+            "game.bin",
+            "demo.psexe",
+            "demo.psx",
+            "set.m3u",
+        ] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::Psx, Path::new(disc)),
+                psx_media_slots::DISC
+            );
+        }
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Psx, Path::new("card0.mcr")),
+            psx_media_slots::MC0
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Psx, Path::new("card1.mc1")),
+            psx_media_slots::MC1
+        );
+
+        // PSX GameShark (static 80/30, multi-line conditional D0 + slide 50) + Raw cheats
+        let engine = parse_cheat_specs(
+            SystemId::Psx,
+            &[String::from(
+                "80020010 03E7, D0020020 0001; 30020024 005A, 50000202 0001; 80020030 0010, 00020040:16:BEEF",
+            )],
+        )
+        .unwrap();
+        assert!(engine.table().entries().len() >= 4);
+    }
+
     #[test]
     fn factory_respects_per_system_cargo_features() {
         let factory = DefaultMachineFactory;
@@ -2684,6 +3013,7 @@ mod tests {
             (SystemId::Psp, cfg!(feature = "sys-psp"), "sys-psp"),
             (SystemId::Gba, cfg!(feature = "sys-gba"), "sys-gba"),
             (SystemId::Gb, cfg!(feature = "sys-gb"), "sys-gb"),
+            (SystemId::Psx, cfg!(feature = "sys-psx"), "sys-psx"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);

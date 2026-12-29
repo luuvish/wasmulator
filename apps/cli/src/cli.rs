@@ -46,22 +46,31 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`).
     #[arg(long)]
     pub system: Option<String>,
 
     /// Path to ROM / disc / cartridge image (repeatable; accepts `<path>` or `<slot>=<path>`,
     /// e.g. `--media game.sfc --media 1=game.srm`, `--media game.nds --media 1=game.sav`,
-    /// `--media game.iso --media 1=ms0.img`, `--media game.gba --media 1=game.sav`, or `--media game.gb --media 1=game.sav`).
+    /// `--media game.iso --media 1=ms0.img`, `--media game.gba --media 1=game.sav`,
+    /// `--media game.gb --media 1=game.sav`, or `--media game.chd --media 1=mc0.mcr --media 2=mc1.mcr`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     #[arg(long)]
     pub media: Vec<String>,
 
-    /// Optional writable Save / Memory Stick file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1; auto-flushed on exit).
+    /// Optional writable Save / Memory Stick / PSX Memory Card 1 file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
+
+    /// Optional writable PSX Memory Card 1 (`mc0`, slot 1, 128 KiB `.mcr`/`.mcd`).
+    #[arg(long)]
+    pub mc0: Option<PathBuf>,
+
+    /// Optional writable PSX Memory Card 2 (`mc1`, slot 2, 128 KiB `.mcr`/`.mcd`).
+    #[arg(long)]
+    pub mc1: Option<PathBuf>,
 
     /// Optional Cartridge Slot B image (MSX slot 1).
     #[arg(long)]
@@ -85,7 +94,8 @@ pub struct RunArgs {
 
     /// Optional BYO coprocessor/system firmware image (repeatable, e.g. `snes-dsp1=dsp1.bin`,
     /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`,
-    /// `psp-font=font.pgf`, `gba-bios=gba_bios.bin`, `gb-boot=dmg_boot.bin`, `gbc-boot=cgb_boot.bin`).
+    /// `psp-font=font.pgf`, `gba-bios=gba_bios.bin`, `gb-boot=dmg_boot.bin`, `gbc-boot=cgb_boot.bin`,
+    /// `psx-bios=psx_bios.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -163,6 +173,30 @@ pub struct RunArgs {
     )]
     pub no_gb_color_correction: bool,
 
+    /// Internal PSX hardware 3D (`SHADER_PSX_3D`) resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "psx-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub psx_scale: Option<u8>,
+
+    /// Enable or disable PSX PGXP sub-pixel perspective-correct vertices (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub psx_pgxp: Option<bool>,
+
+    /// Disable PSX PGXP sub-pixel perspective correction (authentic PS1 affine coordinates).
+    #[arg(long, default_value_t = false, conflicts_with = "psx_pgxp")]
+    pub no_psx_pgxp: bool,
+
+    /// Enable or disable PSX 4×4 Bayer dithering (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub psx_dither: Option<bool>,
+
+    /// Disable PSX 4×4 Bayer dithering.
+    #[arg(long, default_value_t = false, conflicts_with = "psx_dither")]
+    pub no_psx_dither: bool,
+
+    /// PSX SIO0 controller mode (`digital` or `dualshock`; defaults to `dualshock`).
+    #[arg(long)]
+    pub psx_controller: Option<String>,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -231,9 +265,17 @@ pub struct BenchArgs {
     #[arg(long)]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM save file (`.srm`/`.sav`, SNES slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 save file (`.srm`/`.sav`/`.mcr`, slot 1).
     #[arg(long)]
     pub save: Option<PathBuf>,
+
+    /// Optional writable PSX Memory Card 1 (`mc0`, slot 1, 128 KiB `.mcr`/`.mcd`).
+    #[arg(long)]
+    pub mc0: Option<PathBuf>,
+
+    /// Optional writable PSX Memory Card 2 (`mc1`, slot 2, 128 KiB `.mcr`/`.mcd`).
+    #[arg(long)]
+    pub mc1: Option<PathBuf>,
 
     /// Optional Cartridge Slot B image (MSX slot 1).
     #[arg(long)]
@@ -333,6 +375,30 @@ pub struct BenchArgs {
     )]
     pub no_gb_color_correction: bool,
 
+    /// Internal PSX hardware 3D (`SHADER_PSX_3D`) resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "psx-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub psx_scale: Option<u8>,
+
+    /// Enable or disable PSX PGXP sub-pixel perspective-correct vertices (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub psx_pgxp: Option<bool>,
+
+    /// Disable PSX PGXP sub-pixel perspective correction (authentic PS1 affine coordinates).
+    #[arg(long, default_value_t = false, conflicts_with = "psx_pgxp")]
+    pub no_psx_pgxp: bool,
+
+    /// Enable or disable PSX 4×4 Bayer dithering (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub psx_dither: Option<bool>,
+
+    /// Disable PSX 4×4 Bayer dithering.
+    #[arg(long, default_value_t = false, conflicts_with = "psx_dither")]
+    pub no_psx_dither: bool,
+
+    /// PSX SIO0 controller mode (`digital` or `dualshock`; defaults to `dualshock`).
+    #[arg(long)]
+    pub psx_controller: Option<String>,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -356,6 +422,8 @@ impl Default for BenchArgs {
             system: None,
             media: Vec::new(),
             save: None,
+            mc0: None,
+            mc1: None,
             cart_b: None,
             floppy_a: None,
             floppy_b: None,
@@ -378,6 +446,12 @@ impl Default for BenchArgs {
             gb_palette: None,
             gb_color_correction: None,
             no_gb_color_correction: false,
+            psx_scale: None,
+            psx_pgxp: None,
+            no_psx_pgxp: false,
+            psx_dither: None,
+            no_psx_dither: false,
+            psx_controller: None,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -453,9 +527,17 @@ pub struct DebugArgs {
     #[arg(long)]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM save file (`.srm`/`.sav`, SNES slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 save file (`.srm`/`.sav`/`.mcr`, slot 1).
     #[arg(long)]
     pub save: Option<PathBuf>,
+
+    /// Optional writable PSX Memory Card 1 (`mc0`, slot 1, 128 KiB `.mcr`/`.mcd`).
+    #[arg(long)]
+    pub mc0: Option<PathBuf>,
+
+    /// Optional writable PSX Memory Card 2 (`mc1`, slot 2, 128 KiB `.mcr`/`.mcd`).
+    #[arg(long)]
+    pub mc1: Option<PathBuf>,
 
     /// Optional Cartridge Slot B image (MSX slot 1).
     #[arg(long)]
@@ -554,6 +636,30 @@ pub struct DebugArgs {
         conflicts_with = "gb_color_correction"
     )]
     pub no_gb_color_correction: bool,
+
+    /// Internal PSX hardware 3D (`SHADER_PSX_3D`) resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "psx-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub psx_scale: Option<u8>,
+
+    /// Enable or disable PSX PGXP sub-pixel perspective-correct vertices (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub psx_pgxp: Option<bool>,
+
+    /// Disable PSX PGXP sub-pixel perspective correction (authentic PS1 affine coordinates).
+    #[arg(long, default_value_t = false, conflicts_with = "psx_pgxp")]
+    pub no_psx_pgxp: bool,
+
+    /// Enable or disable PSX 4×4 Bayer dithering (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub psx_dither: Option<bool>,
+
+    /// Disable PSX 4×4 Bayer dithering.
+    #[arg(long, default_value_t = false, conflicts_with = "psx_dither")]
+    pub no_psx_dither: bool,
+
+    /// PSX SIO0 controller mode (`digital` or `dualshock`; defaults to `dualshock`).
+    #[arg(long)]
+    pub psx_controller: Option<String>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -588,9 +694,17 @@ pub struct TuiArgs {
     #[arg(long)]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM save file (`.srm`/`.sav`, SNES slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 save file (`.srm`/`.sav`/`.mcr`, slot 1).
     #[arg(long)]
     pub save: Option<PathBuf>,
+
+    /// Optional writable PSX Memory Card 1 (`mc0`, slot 1, 128 KiB `.mcr`/`.mcd`).
+    #[arg(long)]
+    pub mc0: Option<PathBuf>,
+
+    /// Optional writable PSX Memory Card 2 (`mc1`, slot 2, 128 KiB `.mcr`/`.mcd`).
+    #[arg(long)]
+    pub mc1: Option<PathBuf>,
 
     /// Optional Cartridge Slot B image (MSX slot 1).
     #[arg(long)]
@@ -690,6 +804,30 @@ pub struct TuiArgs {
     )]
     pub no_gb_color_correction: bool,
 
+    /// Internal PSX hardware 3D (`SHADER_PSX_3D`) resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "psx-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub psx_scale: Option<u8>,
+
+    /// Enable or disable PSX PGXP sub-pixel perspective-correct vertices (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub psx_pgxp: Option<bool>,
+
+    /// Disable PSX PGXP sub-pixel perspective correction (authentic PS1 affine coordinates).
+    #[arg(long, default_value_t = false, conflicts_with = "psx_pgxp")]
+    pub no_psx_pgxp: bool,
+
+    /// Enable or disable PSX 4×4 Bayer dithering (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub psx_dither: Option<bool>,
+
+    /// Disable PSX 4×4 Bayer dithering.
+    #[arg(long, default_value_t = false, conflicts_with = "psx_dither")]
+    pub no_psx_dither: bool,
+
+    /// PSX SIO0 controller mode (`digital` or `dualshock`; defaults to `dualshock`).
+    #[arg(long)]
+    pub psx_controller: Option<String>,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -711,14 +849,19 @@ pub struct TuiArgs {
     pub cheats: Vec<String>,
 }
 
-/// Resolves effective CGB LCD color-correction override from `--gb-color-correction` and
-/// `--no-gb-color-correction` flags (`None` preserves `GbConfig::default().color_correction == true`).
-pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) -> Option<bool> {
+/// Resolves an optional boolean flag paired with a `--no-*` negation switch.
+pub const fn resolve_bool_override(explicit: Option<bool>, disable: bool) -> Option<bool> {
     if disable {
         Some(false)
     } else {
         explicit
     }
+}
+
+/// Resolves effective CGB LCD color-correction override from `--gb-color-correction` and
+/// `--no-gb-color-correction` flags (`None` preserves `GbConfig::default().color_correction == true`).
+pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) -> Option<bool> {
+    resolve_bool_override(explicit, disable)
 }
 
 /// Parses a `--system` CLI flag into [`SystemId`].
@@ -730,9 +873,49 @@ pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     })
 }
 
+/// Probes an existing `.iso` file's ISO9660 Primary Volume Descriptor (sector 16) to distinguish
+/// PS1 optical discs (`PLAYSTATION` / `CD-XA001`) from PSP UMD ISOs without scanning the file.
+fn probe_iso_is_psx(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if len < 17 * 2048 {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(16 * 2048)).is_err() {
+        return false;
+    }
+    let mut pvd = [0u8; 2048];
+    if f.read_exact(&mut pvd).is_err() {
+        return false;
+    }
+    if &pvd[1..6] != b"CD001" {
+        return false;
+    }
+    let sys_id = &pvd[8..40];
+    let has_psp = sys_id
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"PSP GAME"))
+        || pvd[40..72]
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"PSP_GAME"));
+    if has_psp {
+        return false;
+    }
+    sys_id
+        .windows(11)
+        .any(|w| w.eq_ignore_ascii_case(b"PLAYSTATION"))
+        || pvd[1024..1032].eq_ignore_ascii_case(b"CD-XA001")
+}
+
 /// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc`/`.fig`/`.swc` -> SNES,
 /// `.nes`/`.unf`/`.fds` -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX,
-/// `.nds`/`.srl`/`.ids` -> NDS, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> PSP, `.gba` -> GBA, `.gb`/`.gbc` -> GB/GBC).
+/// `.nds`/`.srl`/`.ids` -> NDS, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> PSP [header-aware `.iso`],
+/// `.gba` -> GBA, `.gb`/`.gbc` -> GB/GBC, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> PSX).
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("sfc")
@@ -757,8 +940,20 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("ids")
     {
         Some(SystemId::Nds)
-    } else if ext.eq_ignore_ascii_case("iso")
-        || ext.eq_ignore_ascii_case("cso")
+    } else if ext.eq_ignore_ascii_case("cue")
+        || ext.eq_ignore_ascii_case("chd")
+        || ext.eq_ignore_ascii_case("psexe")
+        || ext.eq_ignore_ascii_case("psx")
+        || ext.eq_ignore_ascii_case("m3u")
+    {
+        Some(SystemId::Psx)
+    } else if ext.eq_ignore_ascii_case("iso") {
+        if probe_iso_is_psx(path) {
+            Some(SystemId::Psx)
+        } else {
+            Some(SystemId::Psp)
+        }
+    } else if ext.eq_ignore_ascii_case("cso")
         || ext.eq_ignore_ascii_case("pbp")
         || ext.eq_ignore_ascii_case("elf")
         || ext.eq_ignore_ascii_case("prx")
@@ -806,7 +1001,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u)",
     )))
 }
 
@@ -969,6 +1164,32 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((1, path));
+        } else if system == SystemId::Psx
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("mcr")
+                    || e.eq_ignore_ascii_case("mcd")
+                    || e.eq_ignore_ascii_case("mc0")
+                    || e.eq_ignore_ascii_case("mc1")
+            })
+        {
+            let is_mc1 = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mc1"));
+            let slot_id = if is_mc1 {
+                2
+            } else if !extra.iter().any(|&(s, _)| s == 1) {
+                1
+            } else {
+                2
+            };
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
         } else {
             return Err(CliError::InvalidArgument(format!(
                 "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
@@ -1759,5 +1980,138 @@ mod tests {
         };
         assert_eq!(psp_tui.psp_3d_scale, Some(2));
         assert!(psp_tui.psp_wasm_jit);
+    }
+
+    #[test]
+    fn infers_psx_system_and_parses_psx_flags() {
+        for sample in [
+            "game.cue",
+            "GAME.CUE",
+            "disc.chd",
+            "DISC.CHD",
+            "demo.psexe",
+            "DEMO.PSEXE",
+            "homebrew.psx",
+            "HOMEBREW.PSX",
+            "multidisc.m3u",
+            "MULTIDISC.M3U",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Psx),
+                "expected SystemId::Psx for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Psx
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "disc.chd",
+            "--mc0",
+            "card0.mcr",
+            "--mc1",
+            "card1.mcr",
+            "--firmware",
+            "psx-bios=scph.bin",
+            "--psx-scale",
+            "4",
+            "--no-psx-pgxp",
+            "--no-psx-dither",
+            "--psx-controller",
+            "digital",
+            "--dump-gpu",
+            "frame.wgp1",
+            "--frames",
+            "10",
+        ])
+        .unwrap();
+        let Command::Run(psx_run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(psx_run.system.is_none());
+        assert_eq!(psx_run.psx_scale, Some(4));
+        assert_eq!(
+            resolve_bool_override(psx_run.psx_pgxp, psx_run.no_psx_pgxp),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_override(psx_run.psx_dither, psx_run.no_psx_dither),
+            Some(false)
+        );
+        assert_eq!(psx_run.psx_controller.as_deref(), Some("digital"));
+        assert_eq!(psx_run.mc0, Some(PathBuf::from("card0.mcr")));
+        assert_eq!(psx_run.mc1, Some(PathBuf::from("card1.mcr")));
+
+        // Out-of-range --psx-scale rejected cleanly by clap
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "disc.chd",
+            "--psx-scale",
+            "0",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "disc.chd",
+            "--psx-scale",
+            "5",
+        ])
+        .is_err());
+
+        // Secondary .mcr / .mc1 auto-routing in collect_all_media_slots
+        let (p, e) = collect_all_media_slots(
+            SystemId::Psx,
+            &[
+                String::from("disc.cue"),
+                String::from("slot1.mcr"),
+                String::from("slot2.mc1"),
+            ],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p, Some(PathBuf::from("disc.cue")));
+        assert_eq!(
+            e,
+            vec![
+                (1, PathBuf::from("slot1.mcr")),
+                (2, PathBuf::from("slot2.mc1"))
+            ]
+        );
+
+        // PSX bench, debug, and tui parse flags cleanly without --media
+        let bench_cli = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "psx",
+            "--psx-scale",
+            "2",
+            "--psx-pgxp",
+            "--psx-dither=false",
+            "--psx-controller",
+            "dualshock",
+        ])
+        .unwrap();
+        let Command::Bench(psx_bench) = bench_cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(psx_bench.system.as_deref(), Some("psx"));
+        assert_eq!(psx_bench.psx_scale, Some(2));
+        assert_eq!(psx_bench.psx_pgxp, Some(true));
+        assert_eq!(psx_bench.psx_dither, Some(false));
+        assert_eq!(psx_bench.psx_controller.as_deref(), Some("dualshock"));
     }
 }

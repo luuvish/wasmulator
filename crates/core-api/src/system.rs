@@ -12,11 +12,11 @@ use crate::storage::StorageError;
 ///
 /// Discriminants `1..=5` cover the v1 roadmap (Phases 1–5), `6 = Gba` activates Phase 6
 /// (`sys-gba`), `7 = Gb` activates Phase 7 (`sys-gb`), `8 = Psx` activates Phase 8
-/// (`sys-psx`), and `9 = Pce` activates Phase 9 (`sys-pce`). Discriminants `10..=16` remain
-/// permanently reserved in `docs/PLAN.md` for the Post-v1 Expansion Roadmap to preserve
-/// `.wstate` / `.wmov` wire compatibility and are activated as each phase opens:
-/// `10 = Pc88`, `11 = Md`, `12 = Sms`,
-/// `13 = X68k`, `14 = Pc98`, `15 = N64`, `16 = Dc`.
+/// (`sys-psx`), `9 = Pce` activates Phase 9 (`sys-pce`), and `10 = Pc88` activates
+/// Phase 10 (`sys-pc88`). Discriminants `11..=16` remain permanently reserved in
+/// `docs/PLAN.md` for the Post-v1 Expansion Roadmap to preserve `.wstate` / `.wmov`
+/// wire compatibility and are activated as each phase opens:
+/// `11 = Md`, `12 = Sms`, `13 = X68k`, `14 = Pc98`, `15 = N64`, `16 = Dc`.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SystemId {
@@ -29,6 +29,7 @@ pub enum SystemId {
     Gb = 7,
     Psx = 8,
     Pce = 9,
+    Pc88 = 10,
 }
 
 impl SystemId {
@@ -45,6 +46,7 @@ impl SystemId {
             7 => Some(Self::Gb),
             8 => Some(Self::Psx),
             9 => Some(Self::Pce),
+            10 => Some(Self::Pc88),
             _ => None,
         }
     }
@@ -62,10 +64,11 @@ impl SystemId {
             Self::Gb => "gb",
             Self::Psx => "psx",
             Self::Pce => "pce",
+            Self::Pc88 => "pc88",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -85,6 +88,8 @@ impl SystemId {
             Some(Self::Psx)
         } else if slug.eq_ignore_ascii_case("pce") {
             Some(Self::Pce)
+        } else if slug.eq_ignore_ascii_case("pc88") {
+            Some(Self::Pc88)
         } else {
             None
         }
@@ -376,6 +381,9 @@ mod tests {
             (9, "pce", SystemId::Pce),
             (9, "PCE", SystemId::Pce),
             (9, "Pce", SystemId::Pce),
+            (10, "pc88", SystemId::Pc88),
+            (10, "PC88", SystemId::Pc88),
+            (10, "Pc88", SystemId::Pc88),
         ] {
             assert_eq!(SystemId::from_u16(raw), Some(expected));
             assert_eq!(expected as u16, raw);
@@ -383,13 +391,13 @@ mod tests {
             assert_eq!(expected.as_str(), slug.to_ascii_lowercase());
             assert_eq!(expected.to_string(), expected.as_str());
         }
-        // Reserved wire discriminants (`0`, `10..=16`) stay inactive until their phases open.
+        // Reserved wire discriminants (`0`, `11..=16`) stay inactive until their phases open.
         assert_eq!(SystemId::from_u16(0), None);
-        for reserved in 10..=16 {
+        for reserved in 11..=16 {
             assert_eq!(SystemId::from_u16(reserved), None);
         }
         assert_eq!(SystemId::from_u16(99), None);
-        for reserved_slug in ["pc88", "md", "sms", "x68k", "pc98", "n64", "dc", "unknown"] {
+        for reserved_slug in ["md", "sms", "x68k", "pc98", "n64", "dc", "unknown"] {
             assert_eq!(SystemId::from_slug(reserved_slug), None);
         }
 

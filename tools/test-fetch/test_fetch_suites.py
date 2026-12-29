@@ -356,6 +356,77 @@ class FetchSuitesTests(unittest.TestCase):
         ):
             self.assertIn(expected_suite, pce_suites_covered)
 
+        # Cross-validate tests/suites/psx.toml and WMOV v2 DualShock smoke movie.
+        psx_suite_path = repo_root / "tests" / "suites" / "psx.toml"
+        self.assertTrue(psx_suite_path.is_file())
+        psx_suite_text = psx_suite_path.read_text(encoding="utf-8")
+        psx_suite = fetch_suites.loads_toml(psx_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(psx_suite_text), psx_suite)
+        self.assertEqual(psx_suite["schema_version"], 1)
+        self.assertEqual(psx_suite["system"], "psx")
+        self.assertEqual(psx_suite["asset_root"], "local/test-suites")
+
+        psx_det = psx_suite["determinism"]
+        self.assertEqual(psx_det["total_frames"], 120)
+        self.assertEqual(psx_det["save_state_split_frame"], 60)
+        self.assertEqual(psx_det["rewind_frames"], 30)
+        if psx_det.get("smoke_rom"):
+            self.assertIn(psx_det["smoke_rom"], all_dests)
+
+        seen_psx_cases: set[str] = set()
+        self.assertGreaterEqual(len(psx_suite["cases"]), 4)
+        for case in psx_suite["cases"]:
+            self.assertNotIn(case["name"], seen_psx_cases)
+            seen_psx_cases.add(case["name"])
+            if case.get("rom"):
+                self.assertIn(case["rom"], all_dests)
+            self.assertIn(case["pass"]["kind"], valid_pass_kinds)
+
+        psx_movie_path = repo_root / psx_det["smoke_movie"]
+        self.assertTrue(psx_movie_path.is_file())
+        psx_movie_lines = [
+            json.loads(line)
+            for line in psx_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        psx_hdr = psx_movie_lines[0]
+        self.assertEqual(psx_hdr["type"], "header")
+        self.assertEqual(psx_hdr["version"], 2)
+        self.assertEqual(psx_hdr["system"], "psx")
+        self.assertEqual(psx_hdr["total_frames"], psx_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(psx_hdr[fp_key]))
+
+        psx_cursor = 0
+        psx_pad0 = 0
+        psx_axes: list[list[int]] = [[], [], [], []]
+        for entry in psx_movie_lines[1:]:
+            self.assertEqual(entry["frame"], psx_cursor)
+            repeat = entry.get("repeat", 1)
+            self.assertIsInstance(repeat, int)
+            self.assertGreater(repeat, 0)
+            psx_cursor += repeat
+            psx_pad0 |= int(entry.get("pad0", 0))
+            if "pad0_axes" in entry:
+                axes = entry["pad0_axes"]
+                self.assertEqual(len(axes), 6)
+                for idx in range(4):
+                    self.assertGreaterEqual(axes[idx], -32768)
+                    self.assertLessEqual(axes[idx], 32767)
+                    psx_axes[idx].append(axes[idx])
+        self.assertEqual(psx_cursor, psx_hdr["total_frames"])
+        # All 16 PSX DualShock buttons: D-Pad + N/S/E/W + L1/R1 + Select/Start + L2/R2/L3/R3
+        self.assertEqual(
+            psx_pad0 & 0x78FFF,
+            0x78FFF,
+            f"PSX smoke movie must exercise all 16 DualShock buttons (0x78FFF), got 0x{psx_pad0:05X}",
+        )
+        for idx, axis_vals in enumerate(psx_axes):
+            self.assertTrue(
+                any(v > 0 for v in axis_vals) and any(v < 0 for v in axis_vals),
+                f"PSX smoke movie axis {idx} must exercise both positive and negative deflections",
+            )
+
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

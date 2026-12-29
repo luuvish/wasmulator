@@ -25,6 +25,8 @@ use wasmulator_msx::MsxMachine;
 use wasmulator_nds::NdsMachine;
 #[cfg(feature = "sys-psp")]
 use wasmulator_psp::PspMachine;
+#[cfg(feature = "sys-psx")]
+use wasmulator_psx::{PsxControllerMode, PsxMachine};
 use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
@@ -139,6 +141,10 @@ pub struct InspectorCache {
     pub video: VideoDebugSnapshot,
     pub psp_module_summary: Option<String>,
     pub psp_ram_blocks: Vec<String>,
+    pub psx_vram_summary: Option<String>,
+    pub psx_spu_summary: Option<String>,
+    pub psx_cdrom_summary: Option<String>,
+    pub psx_sio_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -188,7 +194,7 @@ pub struct TuiApp {
     /// Held gamepad buttons & optional keyboard matrix keys with short frame decay
     /// (terminals often omit KeyRelease events).
     pub current_input: InputFrame,
-    button_hold_frames: [u8; 16],
+    button_hold_frames: [u8; 32],
     key_hold_frames: [[u8; MSX_KB_COLS]; MSX_KB_ROWS],
     /// Whether the active system exposes a `KeyboardMatrix` (e.g. MSX).
     pub has_keyboard: bool,
@@ -257,6 +263,22 @@ pub struct TuiApp {
     pub gb_mbc_label: String,
     /// Whether MBC5 Rumble haptic motor was active on the most recent frame.
     pub gb_rumble_active: bool,
+
+    /// PSX Panel 2 register bank view (`0`=R3000A GPR, `1`=COP0/IRQ, `2`=COP2 GTE).
+    pub psx_reg_bank: u8,
+    /// PSX DualShock left analog stick persistent deflection (`Shift+Arrows` nudges, `o` centers).
+    pub psx_analog_x: i16,
+    pub psx_analog_y: i16,
+    /// Transient directional PSX analog pulse (`i`/`j`/`k`/`l` deflects for 6 frames).
+    psx_analog_pulse_x: i16,
+    psx_analog_pulse_y: i16,
+    psx_analog_pulse_frames: u8,
+    /// PSX runtime PGXP, dithering, resolution scale (`1..=4`), controller mode, and rumble telemetry.
+    pub psx_pgxp_enabled: bool,
+    pub psx_dithering: bool,
+    pub psx_resolution_scale: u8,
+    pub psx_digital_mode: bool,
+    pub psx_rumble_active: bool,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -360,6 +382,23 @@ impl TuiApp {
             .unwrap_or(true);
         #[cfg(not(feature = "sys-gb"))]
         let gb_color_correction = true;
+        #[cfg(feature = "sys-psx")]
+        let (psx_pgxp_enabled, psx_dithering, psx_resolution_scale, psx_digital_mode) = machine
+            .as_any()
+            .downcast_ref::<PsxMachine>()
+            .map(|psx| {
+                let v = psx.video_options();
+                (
+                    v.pgxp_enabled,
+                    v.dithering,
+                    v.resolution_scale,
+                    psx.config().controller_mode == PsxControllerMode::Digital,
+                )
+            })
+            .unwrap_or((true, true, 1, false));
+        #[cfg(not(feature = "sys-psx"))]
+        let (psx_pgxp_enabled, psx_dithering, psx_resolution_scale, psx_digital_mode) =
+            (true, true, 1, false);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -392,7 +431,7 @@ impl TuiApp {
             prompt_mode: None,
             prompt_input: String::new(),
             current_input,
-            button_hold_frames: [0; 16],
+            button_hold_frames: [0; 32],
             key_hold_frames: [[0; MSX_KB_COLS]; MSX_KB_ROWS],
             has_keyboard,
             keyboard_capture: false,
@@ -430,6 +469,17 @@ impl TuiApp {
             gb_effective_mode_label: String::new(),
             gb_mbc_label: String::new(),
             gb_rumble_active: false,
+            psx_reg_bank: 0,
+            psx_analog_x: 0,
+            psx_analog_y: 0,
+            psx_analog_pulse_x: 0,
+            psx_analog_pulse_y: 0,
+            psx_analog_pulse_frames: 0,
+            psx_pgxp_enabled,
+            psx_dithering,
+            psx_resolution_scale,
+            psx_digital_mode,
+            psx_rumble_active: false,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -538,6 +588,158 @@ impl TuiApp {
         self.psp_analog_pulse_y = 0;
         self.psp_analog_pulse_frames = 0;
         self.status_message = String::from("PSP Analog centered (0, 0)");
+    }
+
+    /// Returns the active PSX DualShock left analog stick `(lx, ly)` in `[-32767..=32767]`.
+    #[inline]
+    pub const fn psx_analog_xy(&self) -> (i16, i16) {
+        if self.psx_analog_pulse_frames > 0 {
+            let x = if self.psx_analog_pulse_x != 0 {
+                self.psx_analog_pulse_x
+            } else {
+                self.psx_analog_x
+            };
+            let y = if self.psx_analog_pulse_y != 0 {
+                self.psx_analog_pulse_y
+            } else {
+                self.psx_analog_y
+            };
+            (x, y)
+        } else {
+            (self.psx_analog_x, self.psx_analog_y)
+        }
+    }
+
+    /// Returns the short label for the active PSX register bank in Panel 2 (`R3000A`/`COP0`/`GTE`).
+    #[inline]
+    pub const fn psx_reg_bank_label(&self) -> &'static str {
+        match self.psx_reg_bank % 3 {
+            0 => "R3000A",
+            1 => "COP0",
+            _ => "GTE",
+        }
+    }
+
+    /// Cycles the PSX Panel 2 register bank between R3000A GPRs, COP0/IRQ, and COP2 GTE.
+    pub fn cycle_psx_reg_bank(&mut self) {
+        if self.machine.descriptor().id != SystemId::Psx {
+            return;
+        }
+        self.psx_reg_bank = (self.psx_reg_bank + 1) % 3;
+        self.status_message = format!("PSX Register Bank: {}", self.psx_reg_bank_label());
+    }
+
+    /// Adjusts persistent PSX DualShock left analog stick deflection.
+    pub fn nudge_psx_analog(&mut self, dx: i16, dy: i16) {
+        if self.machine.descriptor().id != SystemId::Psx {
+            return;
+        }
+        self.psx_analog_x =
+            (i32::from(self.psx_analog_x) + i32::from(dx)).clamp(-32_767, 32_767) as i16;
+        self.psx_analog_y =
+            (i32::from(self.psx_analog_y) + i32::from(dy)).clamp(-32_767, 32_767) as i16;
+        self.status_message = format!(
+            "PSX DualShock Stick: ({}, {}) [o=Center]",
+            self.psx_analog_x, self.psx_analog_y
+        );
+    }
+
+    /// Pulses transient PSX DualShock left analog stick deflection for 6 frames (`i`/`j`/`k`/`l`).
+    pub fn pulse_psx_analog(&mut self, x: i16, y: i16) {
+        if self.machine.descriptor().id != SystemId::Psx {
+            return;
+        }
+        self.psx_analog_pulse_x = x;
+        self.psx_analog_pulse_y = y;
+        self.psx_analog_pulse_frames = 6;
+    }
+
+    /// Recenters the PSX DualShock analog stick to `(0, 0)`.
+    pub fn center_psx_analog(&mut self) {
+        if self.machine.descriptor().id != SystemId::Psx {
+            return;
+        }
+        self.psx_analog_x = 0;
+        self.psx_analog_y = 0;
+        self.psx_analog_pulse_x = 0;
+        self.psx_analog_pulse_y = 0;
+        self.psx_analog_pulse_frames = 0;
+        self.status_message = String::from("PSX DualShock Stick centered (0, 0)");
+    }
+
+    /// Toggles PSX PGXP sub-pixel perspective correction live (`F6`).
+    pub fn toggle_psx_pgxp(&mut self) {
+        #[cfg(feature = "sys-psx")]
+        {
+            let Some(psx) = self.machine.as_any_mut().downcast_mut::<PsxMachine>() else {
+                return;
+            };
+            let mut opts = psx.video_options();
+            opts.pgxp_enabled = !opts.pgxp_enabled;
+            psx.set_video_options(opts);
+            self.psx_pgxp_enabled = opts.pgxp_enabled;
+            self.refresh_inspector_cache();
+            self.status_message = if opts.pgxp_enabled {
+                String::from("PSX PGXP ON")
+            } else {
+                String::from("PSX PGXP OFF (Affine)")
+            };
+        }
+    }
+
+    /// Toggles PSX 4×4 Bayer dithering live (`F11`).
+    pub fn toggle_psx_dithering(&mut self) {
+        #[cfg(feature = "sys-psx")]
+        {
+            let Some(psx) = self.machine.as_any_mut().downcast_mut::<PsxMachine>() else {
+                return;
+            };
+            let mut opts = psx.video_options();
+            opts.dithering = !opts.dithering;
+            psx.set_video_options(opts);
+            self.psx_dithering = opts.dithering;
+            self.refresh_inspector_cache();
+            self.status_message = if opts.dithering {
+                String::from("PSX 4x4 Bayer Dithering ON")
+            } else {
+                String::from("PSX 4x4 Bayer Dithering OFF")
+            };
+        }
+    }
+
+    /// Cycles PSX `SHADER_PSX_3D` internal scale (`1x -> 2x -> 3x -> 4x -> 1x`, `F12`).
+    pub fn cycle_psx_scale(&mut self) {
+        #[cfg(feature = "sys-psx")]
+        {
+            let Some(psx) = self.machine.as_any_mut().downcast_mut::<PsxMachine>() else {
+                return;
+            };
+            let mut opts = psx.video_options();
+            opts.resolution_scale = (opts.resolution_scale % 4) + 1;
+            psx.set_video_options(opts);
+            self.psx_resolution_scale = opts.resolution_scale;
+            self.refresh_inspector_cache();
+            self.status_message = format!("PSX 3D Scale: {}x", opts.resolution_scale);
+        }
+    }
+
+    /// Toggles PSX SIO0 controller mode between DualShock (`0x73`) and Digital (`0x41`, `M`).
+    pub fn toggle_psx_controller_mode(&mut self) {
+        #[cfg(feature = "sys-psx")]
+        {
+            let Some(psx) = self.machine.as_any_mut().downcast_mut::<PsxMachine>() else {
+                return;
+            };
+            let next = if psx.config().controller_mode == PsxControllerMode::Digital {
+                PsxControllerMode::DualShock
+            } else {
+                PsxControllerMode::Digital
+            };
+            psx.set_controller_mode(next);
+            self.psx_digital_mode = next == PsxControllerMode::Digital;
+            self.refresh_inspector_cache();
+            self.status_message = format!("PSX Controller Mode: {}", next.as_str());
+        }
     }
 
     /// Computes rolling average frame execution time in milliseconds.
@@ -659,6 +861,95 @@ impl TuiApp {
                 .unwrap_or_else(|| String::from("None"));
         }
 
+        #[cfg(feature = "sys-psx")]
+        let (psx_vram_summary, psx_spu_summary, psx_cdrom_summary, psx_sio_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<PsxMachine>()
+            .map(|psx| {
+                let v = psx.video_options();
+                self.psx_pgxp_enabled = v.pgxp_enabled;
+                self.psx_dithering = v.dithering;
+                self.psx_resolution_scale = v.resolution_scale;
+                self.psx_digital_mode =
+                    psx.config().controller_mode == PsxControllerMode::Digital;
+
+                let bus = psx.bus();
+                let (dw, dh) = bus.gpu.display_dimensions();
+                let vram_sum = format!(
+                    "Disp:{dw}x{dh} ({}x) PGXP:{} Dith:{} Draw:({},{})-({},{}) Prims:{} WGP1:{}cmds",
+                    v.resolution_scale,
+                    if v.pgxp_enabled { "ON" } else { "OFF" },
+                    if v.dithering { "ON" } else { "OFF" },
+                    bus.gpu.reg.draw_area_x1,
+                    bus.gpu.reg.draw_area_y1,
+                    bus.gpu.reg.draw_area_x2,
+                    bus.gpu.reg.draw_area_y2,
+                    bus.gpu.last_primitives_drawn,
+                    bus.gpu.last_wgp1_commands,
+                );
+                let active_voices = bus
+                    .spu
+                    .voices()
+                    .iter()
+                    .filter(|voice| voice.read_reg(6) > 0)
+                    .count();
+                let spucnt = bus.spu.read_u16(0x1F80_1DAA);
+                let spustat = bus.spu.read_spustat();
+                let rev_on = (spucnt & 0x0080) != 0;
+                let spu_sum = format!(
+                    "Voices:{active_voices}/24 SPUCNT:${spucnt:04X} STAT:${spustat:04X} Rev:{} IRQ9:{}",
+                    if rev_on { "ON" } else { "OFF" },
+                    u8::from(bus.spu.irq_pending()),
+                );
+                let tray = &bus.cdrom.tray;
+                let disc_lbl = if tray.is_lid_open() {
+                    "LidOpen"
+                } else if tray.has_disc() {
+                    "Loaded"
+                } else {
+                    "NoDisc"
+                };
+                let reg_lbl = if psx.effective_is_pal() { "PAL" } else { "NTSC" };
+                let cd_sum = format!(
+                    "Tray:{disc_lbl} ({} disc, {} swap) {reg_lbl} AudioFIFO:{} BIOS:{}",
+                    tray.disc_count(),
+                    tray.swap_counter(),
+                    bus.cdrom.audio_fifo_len(),
+                    if bus.is_hle_bios_active() { "HLE" } else { "BYO" },
+                );
+                let mc_flag = |idx: usize| -> &'static str {
+                    let mc = &bus.sio.memcards[idx];
+                    if !mc.inserted {
+                        "Empty"
+                    } else if mc.dirty {
+                        "Dirty"
+                    } else {
+                        "OK"
+                    }
+                };
+                let sio_sum = format!(
+                    "Pad:{} MC0:{} MC1:{}",
+                    psx.config().controller_mode.as_str(),
+                    mc_flag(0),
+                    mc_flag(1),
+                );
+                (
+                    Some(vram_sum),
+                    Some(spu_sum),
+                    Some(cd_sum),
+                    Some(sio_sum),
+                )
+            })
+            .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-psx"))]
+        let (psx_vram_summary, psx_spu_summary, psx_cdrom_summary, psx_sio_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -698,6 +989,7 @@ impl TuiApp {
         };
 
         let cpu_label = match (system, self.selected_cpu_id) {
+            (SystemId::Psx, _) => String::from("MIPS R3000A"),
             (SystemId::Psp, _) => String::from("Allegrex MIPS32"),
             (SystemId::Nds, 0) => String::from("ARM946E-S"),
             (SystemId::Nds, 1) => String::from("ARM7TDMI"),
@@ -747,6 +1039,10 @@ impl TuiApp {
             video,
             psp_module_summary,
             psp_ram_blocks,
+            psx_vram_summary,
+            psx_spu_summary,
+            psx_cdrom_summary,
+            psx_sio_summary,
         };
     }
 
@@ -780,6 +1076,9 @@ impl TuiApp {
             if self.machine.descriptor().id == SystemId::Gb {
                 self.gb_rumble_active = stats.rumble[0][0] > 0 || stats.rumble[0][1] > 0;
             }
+            if self.machine.descriptor().id == SystemId::Psx {
+                self.psx_rumble_active = stats.rumble[0][0] > 0 || stats.rumble[0][1] > 0;
+            }
             self.total_frames = self.total_frames.saturating_add(1);
 
             if let Some(mov) = self.recording_movie.as_mut() {
@@ -812,7 +1111,10 @@ impl TuiApp {
         let st = self.machine.step_instruction(&mut ctx, None)?;
         self.refresh_inspector_cache();
         let sys = self.machine.descriptor().id;
-        let addr_w = if matches!(sys, SystemId::Nds | SystemId::Gba | SystemId::Psp) {
+        let addr_w = if matches!(
+            sys,
+            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
+        ) {
             8
         } else if sys == SystemId::Snes && self.selected_cpu_id != 1 {
             6
@@ -923,7 +1225,10 @@ impl TuiApp {
         let cpu_id = self.selected_cpu_id;
         let pc = self.inspector_cache.pc;
         let sys = self.machine.descriptor().id;
-        let addr_w = if matches!(sys, SystemId::Nds | SystemId::Gba | SystemId::Psp) {
+        let addr_w = if matches!(
+            sys,
+            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
+        ) {
             8
         } else if sys == SystemId::Snes && cpu_id != 1 {
             6
@@ -1550,6 +1855,9 @@ impl TuiApp {
         if self.machine.descriptor().id == SystemId::Psp {
             let (ax, ay) = self.psp_analog_xy();
             self.current_input.pad_axes[0] = [ax, ay, 0, 0, 0, 0];
+        } else if self.machine.descriptor().id == SystemId::Psx {
+            let (ax, ay) = self.psx_analog_xy();
+            self.current_input.pad_axes[0] = [ax, ay, 0, 0, 0, 0];
         } else {
             self.current_input.pad_axes[0] = [0; 6];
         }
@@ -1606,6 +1914,11 @@ impl TuiApp {
         if self.psp_analog_pulse_frames == 0 {
             self.psp_analog_pulse_x = 0;
             self.psp_analog_pulse_y = 0;
+        }
+        self.psx_analog_pulse_frames = self.psx_analog_pulse_frames.saturating_sub(1);
+        if self.psx_analog_pulse_frames == 0 {
+            self.psx_analog_pulse_x = 0;
+            self.psx_analog_pulse_y = 0;
         }
         for cols in &mut self.key_hold_frames {
             for rem in cols.iter_mut() {
@@ -1704,6 +2017,51 @@ impl TuiApp {
         let is_psp = self.machine.descriptor().id == SystemId::Psp;
         let is_gba = self.machine.descriptor().id == SystemId::Gba;
         let is_gb = self.machine.descriptor().id == SystemId::Gb;
+        let is_psx = self.machine.descriptor().id == SystemId::Psx;
+
+        if is_psx {
+            if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
+                self.cycle_psx_reg_bank();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(6) {
+                self.toggle_psx_pgxp();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.toggle_psx_dithering();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.cycle_psx_scale();
+                return Ok(());
+            }
+            if key.code == KeyCode::Char('M') {
+                self.toggle_psx_controller_mode();
+                return Ok(());
+            }
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                match key.code {
+                    KeyCode::Up => {
+                        self.nudge_psx_analog(0, -8_192);
+                        return Ok(());
+                    }
+                    KeyCode::Down => {
+                        self.nudge_psx_analog(0, 8_192);
+                        return Ok(());
+                    }
+                    KeyCode::Left => {
+                        self.nudge_psx_analog(-8_192, 0);
+                        return Ok(());
+                    }
+                    KeyCode::Right => {
+                        self.nudge_psx_analog(8_192, 0);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         if is_gba && key.code == KeyCode::F(6) {
             self.toggle_gba_lcd_color_correction();
@@ -1941,6 +2299,18 @@ impl TuiApp {
             KeyCode::Char('7') if is_gba => self.toggle_gba_layer(gba_layer_mask::BG2),
             KeyCode::Char('8') if is_gba => self.toggle_gba_layer(gba_layer_mask::BG3),
             KeyCode::Char('9') if is_gba => self.toggle_gba_layer(gba_layer_mask::OBJ),
+            KeyCode::Char('5') if is_psx => {
+                self.press_gamepad_bit(button_bits::L2.trailing_zeros() as usize)
+            }
+            KeyCode::Char('6') if is_psx => {
+                self.press_gamepad_bit(button_bits::R2.trailing_zeros() as usize)
+            }
+            KeyCode::Char('7') if is_psx => {
+                self.press_gamepad_bit(button_bits::L3.trailing_zeros() as usize)
+            }
+            KeyCode::Char('8') if is_psx => {
+                self.press_gamepad_bit(button_bits::R3.trailing_zeros() as usize)
+            }
             // Execution controls: Space passes through to MSX Space on MSX, pauses on NES; `p`/F2 pause everywhere.
             KeyCode::Char(' ') => {
                 if is_msx {
@@ -2144,16 +2514,16 @@ impl TuiApp {
                     self.press_gamepad_bit(button_bits::B.trailing_zeros() as usize);
                 }
             }
-            KeyCode::Char('a') if is_snes || is_nds || is_psp => {
+            KeyCode::Char('a') if is_snes || is_nds || is_psp || is_psx => {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
-            KeyCode::Char('d') if is_snes || is_nds || is_psp => {
+            KeyCode::Char('d') if is_snes || is_nds || is_psp || is_psx => {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
-            KeyCode::Char('w') if is_snes || is_nds || is_psp || is_gba => {
+            KeyCode::Char('w') if is_snes || is_nds || is_psp || is_gba || is_psx => {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
-            KeyCode::Char('e') if is_snes || is_nds || is_psp || is_gba => {
+            KeyCode::Char('e') if is_snes || is_nds || is_psp || is_gba || is_psx => {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
             KeyCode::Char('h') if is_psp => {
@@ -2165,6 +2535,11 @@ impl TuiApp {
             KeyCode::Char('j') if is_psp => self.pulse_psp_analog(-28_000, 0),
             KeyCode::Char('l') if is_psp => self.pulse_psp_analog(28_000, 0),
             KeyCode::Char('o') if is_psp => self.center_psp_analog(),
+            KeyCode::Char('i') if is_psx => self.pulse_psx_analog(0, -28_000),
+            KeyCode::Char('k') if is_psx => self.pulse_psx_analog(0, 28_000),
+            KeyCode::Char('j') if is_psx => self.pulse_psx_analog(-28_000, 0),
+            KeyCode::Char('l') if is_psx => self.pulse_psx_analog(28_000, 0),
+            KeyCode::Char('o') if is_psx => self.center_psx_analog(),
             KeyCode::Char('l') if is_nds => self.toggle_nds_lid(),
             KeyCode::Char('t') if is_nds => self.toggle_nds_touch(),
             KeyCode::Char('k') if is_nds => self.pulse_nds_mic_blow(),

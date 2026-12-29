@@ -13,8 +13,8 @@ use wasmulator_core_api::{
 use wasmulator_runtime_common::CheatEngine;
 
 use crate::cli::{
-    collect_all_media_slots, parse_firmware_specs, resolve_gb_color_correction, resolve_system_id,
-    DebugArgs,
+    collect_all_media_slots, parse_firmware_specs, resolve_bool_override,
+    resolve_gb_color_correction, resolve_system_id, DebugArgs,
 };
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
@@ -152,6 +152,23 @@ fn write_cpu_memory_for_cpu(
         .find(|r| r.name.eq_ignore_ascii_case("psp_bus"))
     {
         return inspector.write_memory(r.id, addr, data);
+    }
+    if let Some(psx_bus) = regions
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case("psx_bus"))
+    {
+        // Route 2 MiB Main RAM virtual addresses (`0x0000_0000..`, `0x8000_0000..`, `0xA000_0000..`)
+        // through region 0 (`MAIN_RAM`) so GDB code patches invalidate R3000A's DecodedBlockCache.
+        let phys = addr & 0x1FFF_FFFF;
+        if phys < 0x0020_0000 {
+            if let Some(ram) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("main_ram"))
+            {
+                return inspector.write_memory(ram.id, phys, data);
+            }
+        }
+        return inspector.write_memory(psx_bus.id, addr, data);
     }
     if cpu_id == 1 {
         if let Some(r) = regions.iter().find(|r| {
@@ -342,6 +359,50 @@ pub const MIPS32_GDB_REGS: &[(&str, &str, u8)] = &[
     ("fir", "FCR0", 32),
 ];
 
+/// Canonical GDB Remote Serial Protocol MIPS I R3000A little-endian register mapping (`SystemId::Psx`):
+/// 32 GPRs (`r0..r31`), `sr`, `lo`, `hi`, `bad`, `cause`, `pc` = 38 × 32-bit = 152 bytes (304 hex chars).
+/// Tuple layout: `(gdb_name, inspector_name, bits)`.
+pub const MIPS_R3000A_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("r0", "$zero", 32),
+    ("r1", "$at", 32),
+    ("r2", "$v0", 32),
+    ("r3", "$v1", 32),
+    ("r4", "$a0", 32),
+    ("r5", "$a1", 32),
+    ("r6", "$a2", 32),
+    ("r7", "$a3", 32),
+    ("r8", "$t0", 32),
+    ("r9", "$t1", 32),
+    ("r10", "$t2", 32),
+    ("r11", "$t3", 32),
+    ("r12", "$t4", 32),
+    ("r13", "$t5", 32),
+    ("r14", "$t6", 32),
+    ("r15", "$t7", 32),
+    ("r16", "$s0", 32),
+    ("r17", "$s1", 32),
+    ("r18", "$s2", 32),
+    ("r19", "$s3", 32),
+    ("r20", "$s4", 32),
+    ("r21", "$s5", 32),
+    ("r22", "$s6", 32),
+    ("r23", "$s7", 32),
+    ("r24", "$t8", 32),
+    ("r25", "$t9", 32),
+    ("r26", "$k0", 32),
+    ("r27", "$k1", 32),
+    ("r28", "$gp", 32),
+    ("r29", "$sp", 32),
+    ("r30", "$fp", 32),
+    ("r31", "$ra", 32),
+    ("sr", "COP0_SR", 32),
+    ("lo", "LO", 32),
+    ("hi", "HI", 32),
+    ("bad", "COP0_BADVADDR", 32),
+    ("cause", "COP0_CAUSE", 32),
+    ("pc", "PC", 32),
+];
+
 /// Resolves the ordered `(gdb_name, inspector_name, bits, value)` GDB RSP register list for `system`.
 fn gdb_register_entries(
     system: SystemId,
@@ -392,6 +453,17 @@ fn gdb_register_entries(
                 (gdb_name.to_string(), insp_name.to_string(), bits, value)
             })
             .collect(),
+        SystemId::Psx => MIPS_R3000A_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
         SystemId::Gb => SM83_GDB_REGS
             .iter()
             .map(|&(name, bits)| {
@@ -415,7 +487,7 @@ fn build_target_xml(system: SystemId, entries: &[(String, String, u8, u32)]) -> 
     let mut xml = String::from(
         "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target version=\"1.0\">",
     );
-    if system == SystemId::Psp {
+    if matches!(system, SystemId::Psp | SystemId::Psx) {
         xml.push_str("<architecture>mips</architecture>");
         xml.push_str("<feature name=\"org.gnu.gdb.mips.cpu\">");
         for idx in (0..32).chain([33, 34, 37]) {
@@ -440,17 +512,19 @@ fn build_target_xml(system: SystemId, entries: &[(String, String, u8, u32)]) -> 
                 ));
             }
         }
-        xml.push_str("</feature><feature name=\"org.gnu.gdb.mips.fpu\">");
-        for idx in 38..entries.len() {
-            if let Some((name, _, bits, _)) = entries.get(idx) {
-                let type_attr = if idx < 70 {
-                    " type=\"ieee_single\""
-                } else {
-                    ""
-                };
-                xml.push_str(&format!(
-                    "<reg name=\"{name}\" bitsize=\"{bits}\" regnum=\"{idx}\"{type_attr}/>"
-                ));
+        if system == SystemId::Psp {
+            xml.push_str("</feature><feature name=\"org.gnu.gdb.mips.fpu\">");
+            for idx in 38..entries.len() {
+                if let Some((name, _, bits, _)) = entries.get(idx) {
+                    let type_attr = if idx < 70 {
+                        " type=\"ieee_single\""
+                    } else {
+                        ""
+                    };
+                    xml.push_str(&format!(
+                        "<reg name=\"{name}\" bitsize=\"{bits}\" regnum=\"{idx}\"{type_attr}/>"
+                    ));
+                }
             }
         }
         xml.push_str("</feature></target>");
@@ -754,7 +828,10 @@ impl GdbSession {
                 let raw_addr = &cmd[1..];
                 if let Ok(addr) = u32::from_str_radix(raw_addr, 16) {
                     if let Some(insp) = machine.inspector() {
-                        if matches!(system, SystemId::Nds | SystemId::Gba | SystemId::Psp) {
+                        if matches!(
+                            system,
+                            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
+                        ) {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
                             if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
@@ -784,7 +861,10 @@ impl GdbSession {
                 let raw_addr = &cmd[1..];
                 if let Ok(addr) = u32::from_str_radix(raw_addr, 16) {
                     if let Some(insp) = machine.inspector() {
-                        if matches!(system, SystemId::Nds | SystemId::Gba | SystemId::Psp) {
+                        if matches!(
+                            system,
+                            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
+                        ) {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
                             if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
@@ -1041,7 +1121,10 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
 
         let sys_id = machine.descriptor().id;
         let default_addr_w = |addr: u32| -> usize {
-            if matches!(sys_id, SystemId::Nds | SystemId::Gba | SystemId::Psp) || addr > 0x00FF_FFFF
+            if matches!(
+                sys_id,
+                SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
+            ) || addr > 0x00FF_FFFF
             {
                 8
             } else if sys_id == SystemId::Snes || addr > 0xFFFF {
@@ -1324,7 +1407,7 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
             args.cassette.as_ref(),
         ],
     )?;
-    let (media_path, extra_media_slots) = collect_all_media_slots(
+    let (media_path, mut extra_media_slots) = collect_all_media_slots(
         system,
         &args.media,
         args.save.as_ref(),
@@ -1333,6 +1416,24 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         args.floppy_b.as_ref(),
         args.cassette.as_ref(),
     )?;
+    if let Some(mc0) = args.mc0.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 1) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 1 specified multiple times (conflict with --mc0 '{}')",
+                mc0.display()
+            )));
+        }
+        extra_media_slots.push((1, mc0.clone()));
+    }
+    if let Some(mc1) = args.mc1.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --mc1 '{}')",
+                mc1.display()
+            )));
+        }
+        extra_media_slots.push((2, mc1.clone()));
+    }
     let config = MachineLaunchConfig {
         system,
         media_path,
@@ -1357,6 +1458,10 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
             args.gb_color_correction,
             args.no_gb_color_correction,
         ),
+        psx_scale: args.psx_scale,
+        psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
+        psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
+        psx_controller: args.psx_controller.clone(),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -2034,5 +2139,104 @@ mod tests {
         let mut out = Vec::new();
         serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
         assert_eq!(machine.cpu().pc(), 0x0890_0010);
+    }
+
+    #[cfg(feature = "sys-psx")]
+    #[test]
+    fn gdb_session_handles_mips_r3000a_psx_registers_xml_mem_and_breakpoints() {
+        use wasmulator_psx::PsxMachine;
+
+        let mut machine = PsxMachine::new();
+        let mut session = GdbSession::new();
+
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "qC").unwrap(),
+            RspAction::Reply(String::from("QC1"))
+        );
+
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,2000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>mips</architecture>"));
+        for reg in [
+            "name=\"r0\" bitsize=\"32\" regnum=\"0\"",
+            "name=\"r29\" bitsize=\"32\" regnum=\"29\" type=\"data_ptr\"",
+            "name=\"r31\" bitsize=\"32\" regnum=\"31\"",
+            "name=\"sr\" bitsize=\"32\" regnum=\"32\"",
+            "name=\"lo\" bitsize=\"32\" regnum=\"33\"",
+            "name=\"hi\" bitsize=\"32\" regnum=\"34\"",
+            "name=\"bad\" bitsize=\"32\" regnum=\"35\"",
+            "name=\"cause\" bitsize=\"32\" regnum=\"36\"",
+            "name=\"pc\" bitsize=\"32\" regnum=\"37\" type=\"code_ptr\"",
+        ] {
+            assert!(xml.contains(reg), "PSX target.xml missing {reg}");
+        }
+        assert!(!xml.contains("org.gnu.gdb.mips.fpu"));
+
+        // `g` returns 38 * 4 = 152 bytes = 304 hex chars
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 304);
+
+        // Initial smoke PS-X EXE entry PC = 0x8001_0000 LE = 00000180
+        assert_eq!(
+            session.handle_command(&mut machine, "p25").unwrap(),
+            RspAction::Reply(String::from("00000180"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "P2=78563412").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.cpu().gpr(2), 0x1234_5678);
+
+        // 32-bit PSX_BUS memory write & read across KSEG0 (0x8002_0080) and KSEG1 (0xA002_0080)
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M80020080,4:deadbeef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m80020080,4").unwrap(),
+            RspAction::Reply(String::from("deadbeef"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "ma0020080,4").unwrap(),
+            RspAction::Reply(String::from("deadbeef"))
+        );
+
+        // Single-step advances R3000A PC from 0x8001_0000 -> 0x8001_0004
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.cpu().pc(), 0x8001_0004);
+
+        // Software execute breakpoint at 0x8001_0010 + continue hits cleanly
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "Z0,80010010,4")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let mut wire = Vec::new();
+        for cmd in ["c", "p25", "z0,80010010,4", "D"] {
+            wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+        let mut reader = Cursor::new(wire);
+        let mut out = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
+        assert_eq!(machine.cpu().pc(), 0x8001_0010);
     }
 }
