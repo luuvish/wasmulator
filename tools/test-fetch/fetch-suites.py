@@ -354,12 +354,35 @@ def load_and_validate_manifest(
                     raise ManifestError(
                         f"Archive asset {suite_id}/{asset_id} has invalid strip_components {strip_n!r}"
                     )
+                for prefix in asset.get("archive_prefixes", []):
+                    validate_relative_subpath(
+                        prefix.rstrip("/"), f"{suite_id}/{asset_id}.archive_prefixes"
+                    )
                 for prefix in asset.get("extract_prefixes", []):
                     validate_relative_subpath(
                         prefix.rstrip("/"), f"{suite_id}/{asset_id}.extract_prefixes"
                     )
                 for expected in asset.get("expected_files", []):
                     validate_relative_subpath(expected, f"{suite_id}/{asset_id}.expected_files")
+                keep_archive = asset.get("keep_archive", True)
+                if not isinstance(keep_archive, bool):
+                    raise ManifestError(
+                        f"Archive asset {suite_id}/{asset_id} has non-boolean keep_archive {keep_archive!r}"
+                    )
+                extracted_sha = asset.get("extracted_sha256")
+                if extracted_sha is not None:
+                    if not isinstance(extracted_sha, str) or (
+                        extracted_sha != UNVERIFIED_SENTINEL and not is_valid_sha256(extracted_sha)
+                    ):
+                        raise ManifestError(
+                            f"Archive asset {suite_id}/{asset_id} has invalid extracted_sha256 "
+                            f"{extracted_sha!r} (expected 64 lowercase hex chars or {UNVERIFIED_SENTINEL!r})"
+                        )
+                elif not keep_archive:
+                    raise ManifestError(
+                        f"Archive asset {suite_id}/{asset_id} sets keep_archive = false and "
+                        f"must also pin 'extracted_sha256' for tamper-evident verification"
+                    )
 
     return data, output_root
 
@@ -407,6 +430,13 @@ def cached_archive_path(output_root: Path, suite_id: str, asset: dict[str, Any])
     return output_root / ".archives" / suite_id / f"{asset['id']}.{fmt}"
 
 
+def compute_extracted_tree_sha256(files_map: dict[str, str]) -> str:
+    hasher = hashlib.sha256()
+    for rel_path in sorted(files_map):
+        hasher.update(f"{rel_path}\0{files_map[rel_path]}\n".encode("utf-8"))
+    return hasher.hexdigest()
+
+
 def verify_asset_on_disk(
     suite_id: str,
     asset: dict[str, Any],
@@ -432,16 +462,26 @@ def verify_asset_on_disk(
         return True, f"verified file {rel_dest} ({actual[:12]}...)"
 
     # kind == "archive"
-    archive_file = cached_archive_path(output_root, suite_id, asset)
-    if not archive_file.is_file():
-        return False, f"missing cached verified archive {archive_file}"
-    actual_archive_sha = sha256_file(archive_file)
-    if not hmac.compare_digest(actual_archive_sha, expected_sha):
+    keep_archive = asset.get("keep_archive", True)
+    expected_tree_sha = asset.get("extracted_sha256")
+    if expected_tree_sha is not None and not is_valid_sha256(expected_tree_sha):
         return (
             False,
-            f"archive SHA-256 mismatch for {archive_file}: "
-            f"expected {expected_sha}, got {actual_archive_sha}",
+            f"unpinned extracted_sha256 ({expected_tree_sha}); pin exact 64-hex SHA-256",
         )
+
+    actual_archive_sha = expected_sha
+    if keep_archive:
+        archive_file = cached_archive_path(output_root, suite_id, asset)
+        if not archive_file.is_file():
+            return False, f"missing cached verified archive {archive_file}"
+        actual_archive_sha = sha256_file(archive_file)
+        if not hmac.compare_digest(actual_archive_sha, expected_sha):
+            return (
+                False,
+                f"archive SHA-256 mismatch for {archive_file}: "
+                f"expected {expected_sha}, got {actual_archive_sha}",
+            )
 
     if not dest_path.is_dir():
         return False, f"missing extracted directory {dest_path}"
@@ -473,11 +513,34 @@ def verify_asset_on_disk(
                 f"extracted file tampered ({member_path}): expected {file_sha}, got {actual_file_sha}",
             )
 
+    if expected_tree_sha is not None:
+        disk_files: dict[str, str] = {}
+        for item in dest_path.rglob("*"):
+            if item.is_symlink():
+                return False, f"unexpected symlink in extracted directory: {item}"
+            if item.is_file():
+                rel_posix = PurePosixPath(*item.relative_to(dest_path).parts).as_posix()
+                if rel_posix == ARCHIVE_STAMP_FILENAME:
+                    continue
+                disk_files[rel_posix] = sha256_file(item)
+        actual_tree_sha = compute_extracted_tree_sha256(disk_files)
+        if not hmac.compare_digest(actual_tree_sha, expected_tree_sha):
+            return (
+                False,
+                f"extracted tree SHA-256 mismatch for {dest_path}: "
+                f"expected {expected_tree_sha}, got {actual_tree_sha}",
+            )
+
     for expected_rel in asset.get("expected_files", []):
         if expected_rel not in files_map:
             return False, f"expected file {expected_rel!r} missing from verified extraction"
 
-    return True, f"verified archive {rel_dest} ({len(files_map)} files, {actual_archive_sha[:12]}...)"
+    digest_label = (
+        f"tree={expected_tree_sha[:12]}..."
+        if not keep_archive and expected_tree_sha is not None
+        else f"{actual_archive_sha[:12]}..."
+    )
+    return True, f"verified archive {rel_dest} ({len(files_map)} files, {digest_label})"
 
 
 def download_to_path(
@@ -548,6 +611,7 @@ def _normalize_archive_member(
     *,
     strip_components: int,
     extract_prefixes: list[str],
+    archive_prefixes: list[str] | None = None,
 ) -> PurePosixPath | None:
     cleaned = raw_name.replace("\\", "/")
     if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
@@ -555,6 +619,16 @@ def _normalize_archive_member(
     parts = [p for p in cleaned.split("/") if p not in ("", ".")]
     if any(p == ".." for p in parts):
         raise FetchError(f"Path traversal detected in archive member: {raw_name!r}")
+    if archive_prefixes:
+        raw_posix = PurePosixPath(*parts).as_posix() if parts else ""
+        matched_raw = False
+        for prefix in archive_prefixes:
+            norm_prefix = prefix.rstrip("/")
+            if raw_posix == norm_prefix or raw_posix.startswith(norm_prefix + "/"):
+                matched_raw = True
+                break
+        if not matched_raw:
+            return None
     if len(parts) <= strip_components:
         return None
     stripped = PurePosixPath(*parts[strip_components:])
@@ -579,6 +653,7 @@ def safe_extract_archive(
     strip_components: int,
     extract_prefixes: list[str],
     expected_files: list[str],
+    archive_prefixes: list[str] | None = None,
 ) -> dict[str, str]:
     extracted_hashes: dict[str, str] = {}
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -603,6 +678,7 @@ def safe_extract_archive(
                     member.name,
                     strip_components=strip_components,
                     extract_prefixes=extract_prefixes,
+                    archive_prefixes=archive_prefixes,
                 )
                 if rel is None:
                     continue
@@ -640,6 +716,7 @@ def safe_extract_archive(
                     info.filename,
                     strip_components=strip_components,
                     extract_prefixes=extract_prefixes,
+                    archive_prefixes=archive_prefixes,
                 )
                 if rel is None:
                     continue
@@ -661,7 +738,7 @@ def safe_extract_archive(
     if not extracted_hashes:
         raise FetchError(
             f"Archive {archive_path.name} yielded zero extracted files "
-            f"(extract_prefixes={extract_prefixes!r})"
+            f"(archive_prefixes={archive_prefixes!r}, extract_prefixes={extract_prefixes!r})"
         )
 
     for expected_rel in expected_files:
@@ -752,6 +829,12 @@ def fetch_and_verify_asset(
             )
 
         # kind == "archive"
+        expected_tree_sha = asset.get("extracted_sha256")
+        if expected_tree_sha is not None and not is_valid_sha256(expected_tree_sha):
+            raise FetchError(
+                f"Asset {suite_id}/{asset_id} does not have a pinned 64-hex extracted_sha256 "
+                f"(current value: {expected_tree_sha!r})."
+            )
         extract_stage = tmp_dir / "extracted"
         extracted_hashes = safe_extract_archive(
             download_tmp,
@@ -760,12 +843,24 @@ def fetch_and_verify_asset(
             strip_components=asset.get("strip_components", 0),
             extract_prefixes=asset.get("extract_prefixes", []),
             expected_files=asset.get("expected_files", []),
+            archive_prefixes=asset.get("archive_prefixes", []),
         )
+        actual_tree_sha = compute_extracted_tree_sha256(extracted_hashes)
+        if expected_tree_sha is not None and not hmac.compare_digest(
+            actual_tree_sha, expected_tree_sha
+        ):
+            raise FetchError(
+                f"extracted_sha256 mismatch for {suite_id}/{asset_id}:\n"
+                f"  expected: {expected_tree_sha}\n"
+                f"  actual:   {actual_tree_sha}\n"
+                f"Staged extraction was discarded without modifying {dest_path}."
+            )
         stamp_payload = {
             "schema_version": 1,
             "suite": suite_id,
             "asset": asset_id,
             "archive_sha256": actual_sha,
+            "extracted_sha256": actual_tree_sha,
             "files": dict(sorted(extracted_hashes.items())),
         }
         (extract_stage / ARCHIVE_STAMP_FILENAME).write_text(
@@ -774,8 +869,11 @@ def fetch_and_verify_asset(
         )
 
         archive_cache = cached_archive_path(output_root, suite_id, asset)
-        archive_cache.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(download_tmp, archive_cache)
+        if asset.get("keep_archive", True):
+            archive_cache.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(download_tmp, archive_cache)
+        elif archive_cache.exists():
+            archive_cache.unlink()
         atomic_swap_directory(extract_stage, dest_path)
         return (
             f"[extracted] {suite_id}/{asset_id} -> {rel_dest} "

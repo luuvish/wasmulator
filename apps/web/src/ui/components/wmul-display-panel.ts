@@ -4,8 +4,12 @@
 // NES overscan crop, user .pal upload, and Auto-Frameskip controls.
 
 import {
+  DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_SNES_VIDEO_OPTIONS,
   type DisplayDescriptor,
+  type GbDmgPalettePreset,
+  type GbHardwareProfile,
+  type GbRuntimeConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
   type Psp3dScale,
@@ -14,7 +18,14 @@ import {
   type SnesVideoOptions,
   type SystemSlug,
 } from "../../abi/types.js";
-import type { CalibrationConfig, ParMode } from "../../renderer/calibration.js";
+import {
+  cloneGbDmgPalette,
+  gbRgbTripleToHex,
+  parseHexToGbRgbTriple,
+  resolveGbDmgPalette,
+  type CalibrationConfig,
+  type ParMode,
+} from "../../renderer/calibration.js";
 import { BUILT_IN_SHADERS, getBuiltInShaderMeta } from "../../renderer/post-shaders.js";
 import type { BuiltInShaderId } from "../../renderer/types.js";
 import { resolveSecondaryDisplayUiPolicy } from "../shell-policy.js";
@@ -28,6 +39,7 @@ export interface DisplayPanelState {
   calibration: CalibrationConfig;
   snesRegion: SnesRegion;
   snesVideoOptions: SnesVideoOptions;
+  gbConfig: GbRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -49,6 +61,10 @@ export class WmulDisplayPanelElement extends HTMLElement {
     },
     snesRegion: "ntsc",
     snesVideoOptions: { ...DEFAULT_SNES_VIDEO_OPTIONS },
+    gbConfig: {
+      ...DEFAULT_GB_RUNTIME_CONFIG,
+      customDmgPalette: cloneGbDmgPalette(DEFAULT_GB_RUNTIME_CONFIG.customDmgPalette),
+    },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -70,6 +86,12 @@ export class WmulDisplayPanelElement extends HTMLElement {
       snesVideoOptions: patch.snesVideoOptions
         ? { ...patch.snesVideoOptions }
         : this.state.snesVideoOptions,
+      gbConfig: patch.gbConfig
+        ? {
+            ...patch.gbConfig,
+            customDmgPalette: cloneGbDmgPalette(patch.gbConfig.customDmgPalette),
+          }
+        : this.state.gbConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -183,6 +205,53 @@ export class WmulDisplayPanelElement extends HTMLElement {
           <p class="wmul-hint">Renders GE display lists on WebGPU/WebGL2 with 8 Virtual EDRAM RTT targets &amp; zero CPU readback stalls.</p>
         </div>
 
+        <div class="wmul-port-card" data-el="gb-video-card" hidden>
+          <h4>GB / GBC Display (160×144 · 10:9)</h4>
+          <div class="wmul-field">
+            <label for="wmul-gb-profile">Hardware Profile</label>
+            <select id="wmul-gb-profile" class="wmul-select" data-el="gb-profile">
+              <option value="auto">Auto (Header $0143 Detection)</option>
+              <option value="dmg">DMG (Monochrome 4-Shade)</option>
+              <option value="cgb">CGB (Color + Double-Speed)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-gb-dmg-palette">DMG 4-Shade Palette</label>
+            <select id="wmul-gb-dmg-palette" class="wmul-select" data-el="gb-dmg-palette">
+              <option value="classic-olive">Classic Olive</option>
+              <option value="pocket-gray">Pocket Gray</option>
+              <option value="custom">Custom (4-Color RGB)</option>
+            </select>
+          </div>
+          <div class="wmul-gb-palette-grid" data-el="gb-custom-palette-grid">
+            <label class="wmul-gb-swatch">
+              <span>Shade 0</span>
+              <input type="color" data-gb-shade="0" value="#e0f8d0" aria-label="DMG Shade 0 (Lightest)" />
+            </label>
+            <label class="wmul-gb-swatch">
+              <span>Shade 1</span>
+              <input type="color" data-gb-shade="1" value="#88c070" aria-label="DMG Shade 1 (Light)" />
+            </label>
+            <label class="wmul-gb-swatch">
+              <span>Shade 2</span>
+              <input type="color" data-gb-shade="2" value="#346856" aria-label="DMG Shade 2 (Dark)" />
+            </label>
+            <label class="wmul-gb-swatch">
+              <span>Shade 3</span>
+              <input type="color" data-gb-shade="3" value="#081820" aria-label="DMG Shade 3 (Darkest)" />
+            </label>
+          </div>
+          <label class="wmul-check wmul-mt">
+            <input type="checkbox" data-el="gb-cgb-color-correction" />
+            <span>CGB LCD Color-Correction Matrix</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="gb-lcd-dot-grid" />
+            <span>LCD Dot-Grid Post Shader (MIT)</span>
+          </label>
+          <p class="wmul-hint">160×144 native 1:1 PAR (10:9) at 59.7275 Hz. Pick any swatch to customize the 4-color DMG palette.</p>
+        </div>
+
         <label class="wmul-check" data-el="overscan-wrap">
           <input type="checkbox" data-el="overscan" />
           <span>NES Overscan Crop (8px top &amp; bottom)</span>
@@ -193,7 +262,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
           <span>Integer Scaling Lock</span>
         </label>
 
-        <label class="wmul-check">
+        <label class="wmul-check" data-el="lcd-gamma-wrap">
           <input type="checkbox" data-el="lcd-gamma" />
           <span>LCD Color / Gamma Correction</span>
         </label>
@@ -293,6 +362,58 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="gb-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as GbHardwareProfile;
+      this.state.gbConfig = { ...this.state.gbConfig, hardwareProfile: profile };
+      this.emit("wmul:gb-profile-change", { profile });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="gb-dmg-palette"]')?.addEventListener("change", (ev) => {
+      const preset = (ev.target as HTMLSelectElement).value as GbDmgPalettePreset;
+      this.state.gbConfig = { ...this.state.gbConfig, dmgPalettePreset: preset };
+      this.emit("wmul:gb-dmg-palette-change", {
+        preset,
+        customColors: cloneGbDmgPalette(this.state.gbConfig.customDmgPalette),
+      });
+      this.sync();
+    });
+
+    this.querySelectorAll<HTMLInputElement>("[data-gb-shade]").forEach((input) => {
+      input.addEventListener("input", () => {
+        const idx = Number(input.dataset.gbShade);
+        if (idx < 0 || idx > 3) return;
+        const base = resolveGbDmgPalette(
+          this.state.gbConfig.dmgPalettePreset,
+          this.state.gbConfig.customDmgPalette,
+        );
+        base[idx] = parseHexToGbRgbTriple(input.value, base[idx]);
+        this.state.gbConfig = {
+          ...this.state.gbConfig,
+          dmgPalettePreset: "custom",
+          customDmgPalette: cloneGbDmgPalette(base),
+        };
+        this.emit("wmul:gb-dmg-palette-change", {
+          preset: "custom" satisfies GbDmgPalettePreset,
+          customColors: cloneGbDmgPalette(base),
+        });
+        const palSel = this.querySelector<HTMLSelectElement>('[data-el="gb-dmg-palette"]');
+        if (palSel) palSel.value = "custom";
+      });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="gb-cgb-color-correction"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.state.gbConfig = { ...this.state.gbConfig, cgbLcdColorCorrection: enabled };
+      this.state.calibration.lcdColorCorrection = enabled;
+      this.emit("wmul:gb-color-correction-change", { enabled });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="gb-lcd-dot-grid"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.state.gbConfig = { ...this.state.gbConfig, lcdDotGridShader: enabled };
+      this.emit("wmul:gb-lcd-dot-grid-change", { enabled });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -347,6 +468,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isNes = this.state.systemSlug === "nes";
     const isNds = this.state.systemSlug === "nds";
     const isPsp = this.state.systemSlug === "psp";
+    const isGb = this.state.systemSlug === "gb";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
 
@@ -380,6 +502,38 @@ export class WmulDisplayPanelElement extends HTMLElement {
 
     const pspCard = this.querySelector<HTMLElement>('[data-el="psp-video-card"]');
     if (pspCard) pspCard.hidden = !isPsp;
+
+    const gbCard = this.querySelector<HTMLElement>('[data-el="gb-video-card"]');
+    if (gbCard) gbCard.hidden = !isGb;
+
+    if (isGb) {
+      const gbProfSel = this.querySelector<HTMLSelectElement>('[data-el="gb-profile"]');
+      if (gbProfSel) gbProfSel.value = this.state.gbConfig.hardwareProfile;
+
+      const gbPalSel = this.querySelector<HTMLSelectElement>('[data-el="gb-dmg-palette"]');
+      if (gbPalSel) gbPalSel.value = this.state.gbConfig.dmgPalettePreset;
+
+      const activeDmgPal = resolveGbDmgPalette(
+        this.state.gbConfig.dmgPalettePreset,
+        this.state.gbConfig.customDmgPalette,
+      );
+      for (let i = 0; i < 4; i++) {
+        const swatch = this.querySelector<HTMLInputElement>(`[data-gb-shade="${i}"]`);
+        if (swatch) swatch.value = gbRgbTripleToHex(activeDmgPal[i]!);
+      }
+
+      const gbCgbCorr = this.querySelector<HTMLInputElement>('[data-el="gb-cgb-color-correction"]');
+      if (gbCgbCorr) gbCgbCorr.checked = this.state.gbConfig.cgbLcdColorCorrection;
+
+      const gbDotGrid = this.querySelector<HTMLInputElement>('[data-el="gb-lcd-dot-grid"]');
+      if (gbDotGrid) {
+        gbDotGrid.checked =
+          this.state.gbConfig.lcdDotGridShader || this.state.shaderId === "lcd-dot-grid";
+      }
+    }
+
+    const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
+    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb;
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);

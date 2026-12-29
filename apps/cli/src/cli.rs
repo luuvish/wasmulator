@@ -554,7 +554,7 @@ pub struct TuiArgs {
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gb)"
         ))
     })
 }
@@ -1213,5 +1213,13 @@ mod tests {
         assert_eq!(nds_bench.system.as_deref(), Some("nds"));
         assert_eq!(nds_bench.nds_3d_scale, Some(2));
         assert!(nds_bench.nds_lcd_correction);
+    }
+
+    #[test]
+    fn parses_gb_system_id_and_rejects_reserved_slugs() {
+        assert_eq!(parse_system_id("gb").unwrap(), SystemId::Gb);
+        assert_eq!(parse_system_id("GB").unwrap(), SystemId::Gb);
+        let err = parse_system_id("gba").unwrap_err().to_string();
+        assert!(err.contains("gb"), "error should list gb: {err}");
     }
 }

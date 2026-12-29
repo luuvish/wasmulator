@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: MIT
 // Built-in clean-room interactive test-pattern mock core adapter (used until per-system .wasm is placed in public/wasm/).
 
-import { generateNtscYiqPalette } from "../renderer/calibration.js";
+import {
+  applyCgbLcdColorCorrectionRgb,
+  cloneGbDmgPalette,
+  generateNtscYiqPalette,
+  resolveGbDmgPalette,
+} from "../renderer/calibration.js";
+import {
+  createDefaultGbMbc3Rtc,
+  inspectGbCartridgeHeader,
+  packGbBatteryAndRtc,
+  unpackGbBatteryAndRtc,
+  validateGbBootRomBytes,
+} from "../storage/opfs-store.js";
 import {
   CAPTURE_RTT_FLAG,
   createDefaultNds3dSlot0,
@@ -39,6 +51,14 @@ import {
   createZeroRumbleState,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_SNES_VIDEO_OPTIONS,
+  GB_BOOT_ROM_SIZE_BYTES,
+  GB_DISPLAY_HEIGHT,
+  GB_DISPLAY_WIDTH,
+  GB_DMG_PALETTE_CLASSIC_OLIVE,
+  GB_FPS,
+  GB_MBC3_RTC_BYTES,
+  GB_MEDIA_SLOT,
+  GBC_BOOT_ROM_SIZE_BYTES,
   MSX_MEDIA_SLOT,
   NDS_FPS,
   NDS_MEDIA_SLOT,
@@ -53,6 +73,11 @@ import {
   type CheatEntry,
   type CoreInstance,
   type FrameStats,
+  type GbCartridgeHeaderInfo,
+  type GbDmgPaletteColors,
+  type GbDmgPalettePreset,
+  type GbHardwareProfile,
+  type GbMbc3RtcState,
   type InterlaceField,
   type MsxExpansionAudioConfig,
   type MsxMachineProfile,
@@ -670,6 +695,79 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 8,
       };
+    case "gb":
+      return {
+        id: SystemId.Gb,
+        slug: "gb",
+        displayName: "GB / GBC",
+        nativeFpsNum: GB_FPS.num,
+        nativeFpsDen: GB_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "LCD",
+            maxWidth: GB_DISPLAY_WIDTH,
+            maxHeight: GB_DISPLAY_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 10,
+            aspectDen: 9,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Handheld Pad",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "B", "A", "SELECT", "START"],
+              axes: [],
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: GB_MEDIA_SLOT.CARTRIDGE,
+            label: "Cartridge",
+            extensions: [".gb", ".gbc"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: GB_MEDIA_SLOT.SAVE_RAM,
+            label: "Battery RAM / RTC Save",
+            extensions: [".sav", ".rtc"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "gb-boot",
+            label: "DMG Boot ROM (Optional BYO · 256 B)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: GB_BOOT_ROM_SIZE_BYTES,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "gbc-boot",
+            label: "CGB Boot ROM (Optional BYO · 2304 B)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: GBC_BOOT_ROM_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
   }
 }
 
@@ -741,6 +839,13 @@ export class MockCore implements CoreInstance {
   private snesRegion: SnesRegion = "ntsc";
   private snesVideoOptions: SnesVideoOptions = { ...DEFAULT_SNES_VIDEO_OPTIONS };
   private snesMousePort: SnesMousePort = -1;
+  private gbProfile: GbHardwareProfile = "auto";
+  private gbDmgPalettePreset: GbDmgPalettePreset = "classic-olive";
+  private gbCustomDmgPalette: GbDmgPaletteColors = cloneGbDmgPalette(GB_DMG_PALETTE_CLASSIC_OLIVE);
+  private gbColorCorrection = true;
+  private gbCartHeader: GbCartridgeHeaderInfo | null = null;
+  private gbRtcState: GbMbc3RtcState | null = null;
+  private gbMbc5RumbleActive = false;
   private cassetteBlocks: number[] = [];
   private cassetteBlockIndex = 0;
   private cassetteMotorOn = false;
@@ -798,6 +903,7 @@ export class MockCore implements CoreInstance {
   reset(kind: ResetKind): void {
     this.frameIndex = 0;
     this.rumbleState = createZeroRumbleState();
+    this.gbMbc5RumbleActive = false;
     this.p1X = Math.floor(this.width * 0.35);
     this.p1Y = Math.floor(this.height * 0.5);
     this.p2X = Math.floor(this.width * 0.65);
@@ -847,6 +953,31 @@ export class MockCore implements CoreInstance {
       return;
     }
 
+    if (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) {
+      const expectedSramLen =
+        copy.byteLength === GB_MBC3_RTC_BYTES
+          ? 0
+          : this.gbCartHeader && this.gbCartHeader.ramSizeBytes > 0
+            ? Math.min(this.batteryRam.length, this.gbCartHeader.ramSizeBytes)
+            : this.batteryRam.length;
+      const unpacked = unpackGbBatteryAndRtc(copy, expectedSramLen);
+      if (unpacked.sram.byteLength > 0) {
+        this.batteryRam.fill(0);
+        this.batteryRam.set(unpacked.sram.subarray(0, this.batteryRam.length));
+      }
+      if (unpacked.rtc) {
+        this.gbRtcState = unpacked.rtc;
+      }
+      this.batteryDirty = false;
+      return;
+    }
+
+    if (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) {
+      this.gbCartHeader = inspectGbCartridgeHeader(copy);
+      this.gbRtcState = this.gbCartHeader.hasRtc ? createDefaultGbMbc3Rtc() : null;
+      this.gbMbc5RumbleActive = false;
+    }
+
     if (slotId === 0 || !isHotSwappable) {
       // Compute lightweight deterministic fingerprint from filename & header bytes
       this.mediaFingerprint.fill(0);
@@ -874,11 +1005,20 @@ export class MockCore implements CoreInstance {
     }
     if (
       (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
-      (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP)
+      (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
+      (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM)
     ) {
       this.batteryRam.fill(0);
+      if (this.descriptor.slug === "gb") {
+        this.gbRtcState = this.gbCartHeader?.hasRtc ? createDefaultGbMbc3Rtc() : null;
+      }
       this.batteryDirty = false;
       return;
+    }
+    if (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) {
+      this.gbCartHeader = null;
+      this.gbRtcState = null;
+      this.gbMbc5RumbleActive = false;
     }
     if (slotId === 0 || !slotDesc?.hotSwappable) {
       this.mediaFingerprint.fill(0);
@@ -888,6 +1028,12 @@ export class MockCore implements CoreInstance {
   }
 
   mountFirmware(slotKey: string, bytes: Uint8Array): void {
+    if (this.descriptor.slug === "gb") {
+      const check = validateGbBootRomBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid GB firmware '${slotKey}'`);
+      }
+    }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
     if (slotKey === "opl4_wavebank") {
       this.msxExpansionAudio = {
@@ -1004,6 +1150,63 @@ export class MockCore implements CoreInstance {
     return this.lastPspUtilityResponse;
   }
 
+  readonly handlesNativeGbColorCorrection = true;
+
+  setGbProfile(profile: GbHardwareProfile): void {
+    this.gbProfile = profile === "dmg" || profile === "cgb" ? profile : "auto";
+  }
+
+  getGbProfile(): GbHardwareProfile {
+    return this.gbProfile;
+  }
+
+  getEffectiveGbHardwareMode(): "dmg" | "cgb" {
+    if (this.gbProfile === "dmg") return "dmg";
+    if (this.gbProfile === "cgb") return "cgb";
+    return this.gbCartHeader?.cgbSupported ? "cgb" : "dmg";
+  }
+
+  setGbDmgPalette(preset: GbDmgPalettePreset, customColors?: GbDmgPaletteColors): void {
+    this.gbDmgPalettePreset =
+      preset === "pocket-gray" || preset === "custom" ? preset : "classic-olive";
+    if (customColors) {
+      this.gbCustomDmgPalette = cloneGbDmgPalette(customColors);
+    }
+  }
+
+  getGbDmgPalette(): { readonly preset: GbDmgPalettePreset; readonly colors: GbDmgPaletteColors } {
+    return {
+      preset: this.gbDmgPalettePreset,
+      colors: resolveGbDmgPalette(this.gbDmgPalettePreset, this.gbCustomDmgPalette),
+    };
+  }
+
+  setGbColorCorrection(enabled: boolean): void {
+    this.gbColorCorrection = Boolean(enabled);
+  }
+
+  getGbColorCorrection(): boolean {
+    return this.gbColorCorrection;
+  }
+
+  getGbCartridgeHeader(): GbCartridgeHeaderInfo | null {
+    return this.gbCartHeader;
+  }
+
+  getGbRtcState(): GbMbc3RtcState | null {
+    return this.gbRtcState ? { ...this.gbRtcState } : null;
+  }
+
+  setGbRtcState(rtc: GbMbc3RtcState | null): void {
+    this.gbRtcState = rtc ? { ...rtc } : null;
+    this.batteryDirty = true;
+  }
+
+  setGbMbc5RumbleMotor(active: boolean): void {
+    this.gbMbc5RumbleActive = Boolean(active);
+    this.rumbleState[0] = this.gbMbc5RumbleActive ? [200, 160] : [0, 0];
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -1041,6 +1244,9 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP)
     ) {
       return new Uint8Array(this.batteryRam);
+    }
+    if (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) {
+      return this.getBatteryRam();
     }
     return null;
   }
@@ -1152,11 +1358,29 @@ export class MockCore implements CoreInstance {
       if (saveSlot) {
         return new Uint8Array(saveSlot.bytes);
       }
+    } else if (this.descriptor.slug === "gb") {
+      return packGbBatteryAndRtc(this.batteryRam, this.gbRtcState);
     }
     return new Uint8Array(this.batteryRam);
   }
 
   loadBatteryRam(bytes: Uint8Array): void {
+    if (this.descriptor.slug === "gb") {
+      const unpacked = unpackGbBatteryAndRtc(bytes, this.batteryRam.length);
+      this.batteryRam.fill(0);
+      this.batteryRam.set(unpacked.sram.subarray(0, this.batteryRam.length));
+      if (unpacked.rtc) {
+        this.gbRtcState = unpacked.rtc;
+      }
+      this.mediaSlots.set(GB_MEDIA_SLOT.SAVE_RAM, {
+        name: "battery.sav",
+        bytes: packGbBatteryAndRtc(this.batteryRam, this.gbRtcState),
+        writable: true,
+        dirty: false,
+      });
+      this.batteryDirty = false;
+      return;
+    }
     this.batteryRam.fill(0);
     this.batteryRam.set(bytes.subarray(0, this.batteryRam.length));
     if (this.descriptor.slug === "snes") {
@@ -1204,11 +1428,14 @@ export class MockCore implements CoreInstance {
     const t0 = performance.now();
     unpackInputFrame(inputBytes, 0, this.decodedInput);
 
-    // Apply RAM cheats before frame update (zero hot-loop cost pattern; supports 1/2/4-byte Raw/ARDS/CWCheat)
+    // Apply RAM cheats before frame update (zero hot-loop cost pattern; supports 1/2/4-byte Raw/ARDS/CWCheat/GB GameShark)
     const applyRamCheats = (): void => {
       for (const cheat of this.activeCheats) {
         if (!cheat.enabled || cheat.kind !== "ram-write") continue;
-        const base = cheat.addr;
+        let base = cheat.addr;
+        if (this.descriptor.slug === "gb" && base >= 0xc000 && base <= 0xdfff) {
+          base = (base - 0xc000) % this.wram.length;
+        }
         if (base < this.wram.length) {
           if (cheat.size === 4 && base + 3 < this.wram.length) {
             this.wram[base] = cheat.value & 0xff;
@@ -1296,6 +1523,23 @@ export class MockCore implements CoreInstance {
           saveSlot.bytes[0] = this.batteryRam[0]!;
           saveSlot.dirty = true;
         }
+      } else if (this.descriptor.slug === "gb") {
+        if (this.gbRtcState) {
+          const nextSec = (this.gbRtcState.seconds + 1) % 60;
+          const carryMin = nextSec === 0 ? 1 : 0;
+          const nextMin = (this.gbRtcState.minutes + carryMin) % 60;
+          this.gbRtcState = {
+            ...this.gbRtcState,
+            seconds: nextSec,
+            minutes: nextMin,
+            timestampUnixSec: this.gbRtcState.timestampUnixSec + 1,
+          };
+        }
+        const saveSlot = this.mediaSlots.get(GB_MEDIA_SLOT.SAVE_RAM);
+        if (saveSlot && saveSlot.writable) {
+          saveSlot.bytes = packGbBatteryAndRtc(this.batteryRam, this.gbRtcState);
+          saveSlot.dirty = true;
+        }
       }
     }
 
@@ -1319,13 +1563,17 @@ export class MockCore implements CoreInstance {
     this.syncStateFromWram();
 
     if (!skipVideo) {
-      this.renderTestPattern(p1, p2);
-      if (this.descriptor.slug === "nds") {
-        this.renderNdsSecondaryScreen(p1);
-        this.emitNds3dCommands();
-      } else if (this.descriptor.slug === "psp") {
-        this.renderPspHudOverlay(p1);
-        this.emitPspGuCommands();
+      if (this.descriptor.slug === "gb") {
+        this.renderGbScreen(p1);
+      } else {
+        this.renderTestPattern(p1, p2);
+        if (this.descriptor.slug === "nds") {
+          this.renderNdsSecondaryScreen(p1);
+          this.emitNds3dCommands();
+        } else if (this.descriptor.slug === "psp") {
+          this.renderPspHudOverlay(p1);
+          this.emitPspGuCommands();
+        }
       }
     }
 
@@ -1605,6 +1853,132 @@ export class MockCore implements CoreInstance {
       if (this.mouseButtons !== 0 || (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0) {
         const cursorPal = (this.mouseButtons & 1) !== 0 ? 0x28 : (this.mouseButtons & 2) !== 0 ? 0x16 : 0x30;
         this.drawSquare(this.mouseX - 3, this.mouseY - 3, 7, cursorPal, 0x2c);
+      }
+    }
+  }
+
+  private setPixelRgb(x: number, y: number, r: number, g: number, b: number): void {
+    if (x < 0 || x >= this.width || y < 0 || y >= this.height) return;
+    const off = (y * this.width + x) * 4;
+    this.rgba[off] = r & 0xff;
+    this.rgba[off + 1] = g & 0xff;
+    this.rgba[off + 2] = b & 0xff;
+    this.rgba[off + 3] = 255;
+  }
+
+  /**
+   * Renders a clean-room 160x144 GB / GBC calibration & interactive test screen:
+   * - DMG mode strictly uses the selected 4-shade palette (Classic Olive / Pocket Gray / Custom RGB)
+   * - CGB mode renders RGB555 color bands and applies the CGB LCD color-correction matrix when enabled
+   * - Displays 8-button live pad indicators (D-Pad, B, A, Select, Start) and MBC5 rumble indicator.
+   */
+  private renderGbScreen(p1Buttons: number): void {
+    const w = this.width;
+    const h = this.height;
+    const mode = this.getEffectiveGbHardwareMode();
+    const dmgPal = resolveGbDmgPalette(this.gbDmgPalettePreset, this.gbCustomDmgPalette);
+
+    const putCgb = (x: number, y: number, r: number, g: number, b: number): void => {
+      if (this.gbColorCorrection) {
+        const [cr, cg, cb] = applyCgbLcdColorCorrectionRgb(r, g, b);
+        this.setPixelRgb(x, y, cr, cg, cb);
+      } else {
+        this.setPixelRgb(x, y, r, g, b);
+      }
+    };
+
+    const putDmg = (x: number, y: number, shadeIdx: number): void => {
+      const c = dmgPal[shadeIdx & 3]!;
+      this.setPixelRgb(x, y, c[0], c[1], c[2]);
+    };
+
+    const scroll = (this.frameIndex >> 1) & 15;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (mode === "dmg") {
+          if (y >= 8 && y < 28) {
+            const shade = Math.min(3, Math.floor((x * 4) / w));
+            putDmg(x, y, shade);
+          } else if (y === 31 || y === h - 16) {
+            putDmg(x, y, 3);
+          } else {
+            const isGrid = ((x + scroll) & 15) === 0 || (y & 15) === 0;
+            putDmg(x, y, isGrid ? 1 : 0);
+          }
+        } else {
+          if (y >= 8 && y < 28) {
+            // 8 CGB reference color bars
+            const bar = Math.min(7, Math.floor((x * 8) / w));
+            const bars: ReadonlyArray<readonly [number, number, number]> = [
+              [248, 248, 248],
+              [248, 216, 48],
+              [48, 224, 240],
+              [48, 216, 64],
+              [232, 64, 216],
+              [240, 48, 48],
+              [48, 88, 240],
+              [24, 24, 32],
+            ];
+            const [r, g, b] = bars[bar]!;
+            putCgb(x, y, r, g, b);
+          } else if (y === 31 || y === h - 16) {
+            putCgb(x, y, 220, 228, 240);
+          } else {
+            const isGrid = ((x + scroll) & 15) === 0 || (y & 15) === 0;
+            putCgb(x, y, isGrid ? 36 : 16, isGrid ? 52 : 24, isGrid ? 76 : 36);
+          }
+        }
+      }
+    }
+
+    // Controllable Player 1 10x10 sprite
+    for (let dy = -5; dy < 5; dy++) {
+      for (let dx = -5; dx < 5; dx++) {
+        const px = this.p1X + dx;
+        const py = this.p1Y + dy;
+        const isBorder = dx === -5 || dy === -5 || dx === 4 || dy === 4;
+        if (mode === "dmg") {
+          putDmg(px, py, isBorder ? 3 : (p1Buttons & PAD_BIT.A) !== 0 ? 1 : 2);
+        } else if (isBorder) {
+          putCgb(px, py, 248, 248, 248);
+        } else if ((p1Buttons & PAD_BIT.A) !== 0) {
+          putCgb(px, py, 248, 200, 48);
+        } else if ((p1Buttons & PAD_BIT.B) !== 0) {
+          putCgb(px, py, 240, 64, 72);
+        } else {
+          putCgb(px, py, 64, 208, 248);
+        }
+      }
+    }
+
+    // 8-button GB live pad strip along bottom edge
+    const gbButtons = [
+      PAD_BIT.UP,
+      PAD_BIT.DOWN,
+      PAD_BIT.LEFT,
+      PAD_BIT.RIGHT,
+      PAD_BIT.B,
+      PAD_BIT.A,
+      PAD_BIT.SELECT,
+      PAD_BIT.START,
+    ];
+    for (let i = 0; i < gbButtons.length; i++) {
+      const pressed = (p1Buttons & gbButtons[i]!) !== 0;
+      const bx = 12 + i * 16;
+      for (let dy = 0; dy < 8; dy++) {
+        for (let dx = 0; dx < 10; dx++) {
+          if (mode === "dmg") {
+            putDmg(bx + dx, h - 12 + dy, pressed ? 3 : 1);
+          } else {
+            putCgb(
+              bx + dx,
+              h - 12 + dy,
+              pressed ? 72 : 36,
+              pressed ? 232 : 48,
+              pressed ? 112 : 68,
+            );
+          }
+        }
       }
     }
   }

@@ -3,10 +3,16 @@
 // settings, local BYO firmware (`firmware/<system>/<slot_id>`), and optional "Pin to OPFS Library"
 // with quota inspection and one-click eviction.
 
-import type {
-  FirmwareSlotDescriptor,
-  FirmwareStatusKind,
-  SystemSlug,
+import {
+  GB_BOOT_ROM_SIZE_BYTES,
+  GB_MBC3_RTC_BYTES,
+  GBC_BOOT_ROM_SIZE_BYTES,
+  type FirmwareSlotDescriptor,
+  type FirmwareStatusKind,
+  type GbCartridgeHeaderInfo,
+  type GbCartridgeMbcKind,
+  type GbMbc3RtcState,
+  type SystemSlug,
 } from "../abi/types.js";
 import {
   DebouncedFlushController,
@@ -877,4 +883,288 @@ export class VirtualMemoryStickStore {
       fn();
     }
   }
+}
+
+/**
+ * Clean-room Game Boy / Game Boy Color cartridge header inspector (`$0134..$0149`).
+ * Extracts CGB compatibility (`$0143`), MBC hardware type (`$0147`: ROM Only, MBC1, MBC2,
+ * MBC3/+RTC, MBC5/+Rumble, HuC1, MMM01), and external RAM capacity (`$0149`, incl. MBC30 64 KiB).
+ */
+export function inspectGbCartridgeHeader(bytes: Uint8Array): GbCartridgeHeaderInfo {
+  if (bytes.byteLength < 0x0150) {
+    return {
+      title: "",
+      cgbFlag: 0,
+      cgbSupported: false,
+      cgbOnly: false,
+      cartridgeType: 0,
+      mbcKind: "rom-only",
+      hasBattery: false,
+      hasRtc: false,
+      hasRumble: false,
+      ramSizeBytes: 0,
+    };
+  }
+
+  const cgbFlag = bytes[0x0143]!;
+  const cgbOnly = cgbFlag === 0xc0;
+  const cgbSupported = cgbFlag === 0x80 || cgbFlag === 0xc0;
+  const titleEnd = cgbSupported ? 0x0143 : 0x0144;
+  let title = "";
+  for (let i = 0x0134; i < titleEnd; i++) {
+    const ch = bytes[i]!;
+    if (ch === 0) break;
+    if (ch >= 0x20 && ch <= 0x7e) {
+      title += String.fromCharCode(ch);
+    }
+  }
+
+  const cartridgeType = bytes[0x0147]!;
+  let mbcKind: GbCartridgeMbcKind = "unknown";
+  let hasBattery = false;
+  let hasRtc = false;
+  let hasRumble = false;
+
+  switch (cartridgeType) {
+    case 0x00:
+    case 0x08:
+      mbcKind = "rom-only";
+      break;
+    case 0x09:
+      mbcKind = "rom-only";
+      hasBattery = true;
+      break;
+    case 0x01:
+    case 0x02:
+      mbcKind = "mbc1";
+      break;
+    case 0x03:
+      mbcKind = "mbc1";
+      hasBattery = true;
+      break;
+    case 0x05:
+      mbcKind = "mbc2";
+      break;
+    case 0x06:
+      mbcKind = "mbc2";
+      hasBattery = true;
+      break;
+    case 0x0b:
+    case 0x0c:
+      mbcKind = "mmm01";
+      break;
+    case 0x0d:
+      mbcKind = "mmm01";
+      hasBattery = true;
+      break;
+    case 0x0f:
+    case 0x10:
+      mbcKind = "mbc3";
+      hasBattery = true;
+      hasRtc = true;
+      break;
+    case 0x11:
+    case 0x12:
+      mbcKind = "mbc3";
+      break;
+    case 0x13:
+      mbcKind = "mbc3";
+      hasBattery = true;
+      break;
+    case 0x19:
+    case 0x1a:
+      mbcKind = "mbc5";
+      break;
+    case 0x1b:
+      mbcKind = "mbc5";
+      hasBattery = true;
+      break;
+    case 0x1c:
+    case 0x1d:
+      mbcKind = "mbc5";
+      hasRumble = true;
+      break;
+    case 0x1e:
+      mbcKind = "mbc5";
+      hasBattery = true;
+      hasRumble = true;
+      break;
+    case 0xff:
+      mbcKind = "huc1";
+      hasBattery = true;
+      break;
+    default:
+      mbcKind = "unknown";
+      break;
+  }
+
+  const ramCode = bytes[0x0149]!;
+  let ramSizeBytes = 0;
+  if (mbcKind === "mbc2") {
+    ramSizeBytes = 512;
+  } else {
+    switch (ramCode) {
+      case 0x00:
+        ramSizeBytes = 0;
+        break;
+      case 0x01:
+        ramSizeBytes = 2048;
+        break;
+      case 0x02:
+        ramSizeBytes = 8192;
+        break;
+      case 0x03:
+        ramSizeBytes = 32768;
+        break;
+      case 0x04:
+        ramSizeBytes = 131072;
+        break;
+      case 0x05:
+        ramSizeBytes = 65536;
+        break;
+      default:
+        ramSizeBytes = 8192;
+        break;
+    }
+  }
+
+  return {
+    title: title.trim(),
+    cgbFlag,
+    cgbSupported,
+    cgbOnly,
+    cartridgeType,
+    mbcKind,
+    hasBattery,
+    hasRtc,
+    hasRumble,
+    ramSizeBytes,
+  };
+}
+
+/**
+ * Validates optional BYO GB / GBC boot ROM slot byte sizes (`gb-boot`: 256 B, `gbc-boot`: 2304 B).
+ */
+export function validateGbBootRomBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "gb-boot" && bytes.byteLength !== GB_BOOT_ROM_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid DMG boot ROM size (${bytes.byteLength} B). Expected exactly ${GB_BOOT_ROM_SIZE_BYTES} B.`,
+    };
+  }
+  if (slotKey === "gbc-boot" && bytes.byteLength !== GBC_BOOT_ROM_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid CGB boot ROM size (${bytes.byteLength} B). Expected exactly ${GBC_BOOT_ROM_SIZE_BYTES} B.`,
+    };
+  }
+  return { ok: true };
+}
+
+export function createDefaultGbMbc3Rtc(timestampUnixSec = Math.floor(Date.now() / 1000)): GbMbc3RtcState {
+  return {
+    seconds: 0,
+    minutes: 0,
+    hours: 0,
+    daysLow: 0,
+    daysHigh: 0,
+    latchedSeconds: 0,
+    latchedMinutes: 0,
+    latchedHours: 0,
+    latchedDaysLow: 0,
+    latchedDaysHigh: 0,
+    timestampUnixSec: Math.max(0, Math.floor(timestampUnixSec)),
+  };
+}
+
+/**
+ * Encodes MBC3 RTC state into the standard 48-byte little-endian binary footer layout:
+ * 5 live registers (`u32 LE` × 5) + 5 latched registers (`u32 LE` × 5) + Unix epoch seconds (`u64 LE`).
+ */
+export function encodeGbMbc3Rtc(state: GbMbc3RtcState): Uint8Array {
+  const out = new Uint8Array(GB_MBC3_RTC_BYTES);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, state.seconds & 0x3f, true);
+  view.setUint32(4, state.minutes & 0x3f, true);
+  view.setUint32(8, state.hours & 0x1f, true);
+  view.setUint32(12, state.daysLow & 0xff, true);
+  view.setUint32(16, state.daysHigh & 0xc1, true);
+  view.setUint32(20, state.latchedSeconds & 0x3f, true);
+  view.setUint32(24, state.latchedMinutes & 0x3f, true);
+  view.setUint32(28, state.latchedHours & 0x1f, true);
+  view.setUint32(32, state.latchedDaysLow & 0xff, true);
+  view.setUint32(36, state.latchedDaysHigh & 0xc1, true);
+  view.setBigUint64(40, BigInt(Math.max(0, Math.floor(state.timestampUnixSec))), true);
+  return out;
+}
+
+/**
+ * Decodes a 48-byte little-endian MBC3 RTC binary payload.
+ */
+export function decodeGbMbc3Rtc(bytes: Uint8Array): GbMbc3RtcState {
+  if (bytes.byteLength < GB_MBC3_RTC_BYTES) {
+    throw new Error(
+      `Invalid MBC3 RTC payload (${bytes.byteLength} B). Expected ${GB_MBC3_RTC_BYTES} bytes.`,
+    );
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, GB_MBC3_RTC_BYTES);
+  return {
+    seconds: view.getUint32(0, true) & 0x3f,
+    minutes: view.getUint32(4, true) & 0x3f,
+    hours: view.getUint32(8, true) & 0x1f,
+    daysLow: view.getUint32(12, true) & 0xff,
+    daysHigh: view.getUint32(16, true) & 0xc1,
+    latchedSeconds: view.getUint32(20, true) & 0x3f,
+    latchedMinutes: view.getUint32(24, true) & 0x3f,
+    latchedHours: view.getUint32(28, true) & 0x1f,
+    latchedDaysLow: view.getUint32(32, true) & 0xff,
+    latchedDaysHigh: view.getUint32(36, true) & 0xc1,
+    timestampUnixSec: Number(view.getBigUint64(40, true)),
+  };
+}
+
+/**
+ * Packs cartridge battery SRAM and optional 48-byte MBC3 RTC state into one OPFS `.sav` blob.
+ */
+export function packGbBatteryAndRtc(
+  sram: Uint8Array,
+  rtc: GbMbc3RtcState | null,
+): Uint8Array {
+  if (!rtc) {
+    return new Uint8Array(sram);
+  }
+  const rtcBytes = encodeGbMbc3Rtc(rtc);
+  const out = new Uint8Array(sram.byteLength + GB_MBC3_RTC_BYTES);
+  out.set(sram, 0);
+  out.set(rtcBytes, sram.byteLength);
+  return out;
+}
+
+/**
+ * Unpacks an OPFS `.sav` blob into battery SRAM plus optional 48-byte MBC3 RTC tail.
+ */
+export function unpackGbBatteryAndRtc(
+  bytes: Uint8Array,
+  expectedSramBytes: number,
+): { readonly sram: Uint8Array; readonly rtc: GbMbc3RtcState | null } {
+  const sramLen = Math.max(0, expectedSramBytes | 0);
+  if (bytes.byteLength === GB_MBC3_RTC_BYTES && sramLen === 0) {
+    return {
+      sram: new Uint8Array(0),
+      rtc: decodeGbMbc3Rtc(bytes),
+    };
+  }
+  if (sramLen > 0 && bytes.byteLength >= sramLen + GB_MBC3_RTC_BYTES) {
+    return {
+      sram: new Uint8Array(bytes.subarray(0, sramLen)),
+      rtc: decodeGbMbc3Rtc(bytes.subarray(sramLen, sramLen + GB_MBC3_RTC_BYTES)),
+    };
+  }
+  return {
+    sram: new Uint8Array(bytes),
+    rtc: null,
+  };
 }

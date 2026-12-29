@@ -5,6 +5,10 @@ import type {
   CassetteStatus,
   CheatEntry,
   FrameStats,
+  GbDmgPaletteColors,
+  GbDmgPalettePreset,
+  GbHardwareProfile,
+  GbRuntimeConfig,
   InterlaceField,
   MovieStats,
   MsxExpansionAudioConfig,
@@ -72,6 +76,13 @@ export type MainToWorkerMessage =
   | { type: "set-snes-mouse-port"; port: SnesMousePort }
   | { type: "set-nds-3d-scale"; scale: Nds3dScale }
   | { type: "set-psp-3d-scale"; scale: Psp3dScale }
+  | { type: "set-gb-profile"; profile: GbHardwareProfile }
+  | {
+      type: "set-gb-dmg-palette";
+      preset: GbDmgPalettePreset;
+      customColors?: GbDmgPaletteColors;
+    }
+  | { type: "set-gb-color-correction"; enabled: boolean }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -134,6 +145,8 @@ export type WorkerToMainMessage =
       snesConfig?: SnesRuntimeConfig;
       ndsConfig?: NdsRuntimeConfig;
       pspConfig?: PspRuntimeConfig;
+      gbConfig?: GbRuntimeConfig;
+      handlesNativeGbColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
     }
@@ -215,6 +228,19 @@ export type WorkerToMainMessage =
   | {
       type: "psp-3d-scale-updated";
       scale: Psp3dScale;
+    }
+  | {
+      type: "gb-profile-updated";
+      profile: GbHardwareProfile;
+    }
+  | {
+      type: "gb-dmg-palette-updated";
+      preset: GbDmgPalettePreset;
+      colors: GbDmgPaletteColors;
+    }
+  | {
+      type: "gb-color-correction-updated";
+      enabled: boolean;
     }
   | {
       type: "psp-utility-dialog";

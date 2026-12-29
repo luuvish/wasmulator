@@ -7,9 +7,10 @@ export const enum SystemId {
   Snes = 3,
   Nds = 4,
   Psp = 5,
+  Gb = 7,
 }
 
-export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp";
+export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp" | "gb";
 
 export type ResetKind = "soft" | "hard";
 
@@ -181,6 +182,107 @@ export const PSP_FPS = {
 } as const;
 
 export const PSP_FIRMWARE_KEYS = ["psp-font"] as const;
+
+export const GB_DISPLAY_WIDTH = 160;
+export const GB_DISPLAY_HEIGHT = 144;
+
+export const GB_FPS = {
+  num: 4194304,
+  den: 70224,
+} as const;
+
+export const GB_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  SAVE_RAM: 1,
+} as const;
+
+export const GB_FIRMWARE_KEYS = ["gb-boot", "gbc-boot"] as const;
+export const GB_BOOT_ROM_SIZE_BYTES = 256;
+export const GBC_BOOT_ROM_SIZE_BYTES = 2304;
+
+export type GbHardwareProfile = "auto" | "dmg" | "cgb";
+
+export type GbDmgPalettePreset = "classic-olive" | "pocket-gray" | "custom";
+
+/** Single 8-bit RGB color triple `[r, g, b]` in `0..255`. */
+export type GbRgbTriple = [number, number, number];
+
+/** Four DMG monochrome shades ordered lightest (`0`) to darkest (`3`). */
+export type GbDmgPaletteColors = [GbRgbTriple, GbRgbTriple, GbRgbTriple, GbRgbTriple];
+
+export const GB_DMG_PALETTE_CLASSIC_OLIVE: GbDmgPaletteColors = [
+  [0xe0, 0xf8, 0xd0],
+  [0x88, 0xc0, 0x70],
+  [0x34, 0x68, 0x56],
+  [0x08, 0x18, 0x20],
+];
+
+export const GB_DMG_PALETTE_POCKET_GRAY: GbDmgPaletteColors = [
+  [0xf0, 0xf4, 0xec],
+  [0xa8, 0xb0, 0xa4],
+  [0x58, 0x60, 0x58],
+  [0x14, 0x18, 0x14],
+];
+
+export interface GbRuntimeConfig {
+  readonly hardwareProfile: GbHardwareProfile;
+  readonly dmgPalettePreset: GbDmgPalettePreset;
+  readonly customDmgPalette: GbDmgPaletteColors;
+  readonly cgbLcdColorCorrection: boolean;
+  readonly lcdDotGridShader: boolean;
+}
+
+export const DEFAULT_GB_RUNTIME_CONFIG: GbRuntimeConfig = {
+  hardwareProfile: "auto",
+  dmgPalettePreset: "classic-olive",
+  customDmgPalette: [
+    [0xe0, 0xf8, 0xd0],
+    [0x88, 0xc0, 0x70],
+    [0x34, 0x68, 0x56],
+    [0x08, 0x18, 0x20],
+  ],
+  cgbLcdColorCorrection: true,
+  lcdDotGridShader: false,
+};
+
+export const GB_MBC3_RTC_BYTES = 48;
+
+export interface GbMbc3RtcState {
+  readonly seconds: number;
+  readonly minutes: number;
+  readonly hours: number;
+  readonly daysLow: number;
+  readonly daysHigh: number;
+  readonly latchedSeconds: number;
+  readonly latchedMinutes: number;
+  readonly latchedHours: number;
+  readonly latchedDaysLow: number;
+  readonly latchedDaysHigh: number;
+  readonly timestampUnixSec: number;
+}
+
+export type GbCartridgeMbcKind =
+  | "rom-only"
+  | "mbc1"
+  | "mbc2"
+  | "mbc3"
+  | "mbc5"
+  | "huc1"
+  | "mmm01"
+  | "unknown";
+
+export interface GbCartridgeHeaderInfo {
+  readonly title: string;
+  readonly cgbFlag: number;
+  readonly cgbSupported: boolean;
+  readonly cgbOnly: boolean;
+  readonly cartridgeType: number;
+  readonly mbcKind: GbCartridgeMbcKind;
+  readonly hasBattery: boolean;
+  readonly hasRtc: boolean;
+  readonly hasRumble: boolean;
+  readonly ramSizeBytes: number;
+}
 
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
@@ -416,6 +518,7 @@ export interface CheatEntry {
   readonly size: 1 | 2 | 4;
   readonly value: number;
   readonly compare?: number;
+  readonly bank?: number;
 }
 
 export type RamSearchOp =
@@ -479,6 +582,15 @@ export interface CoreInstance {
   getPsp3dScale?(): Psp3dScale;
   pollPspUtilityDialog?(): PspUtilityDialogRequest | null;
   respondPspUtilityDialog?(response: PspUtilityDialogResponse): void;
+  setGbProfile?(profile: GbHardwareProfile): void;
+  getGbProfile?(): GbHardwareProfile;
+  setGbDmgPalette?(preset: GbDmgPalettePreset, customColors?: GbDmgPaletteColors): void;
+  getGbDmgPalette?(): { readonly preset: GbDmgPalettePreset; readonly colors: GbDmgPaletteColors };
+  setGbColorCorrection?(enabled: boolean): void;
+  getGbColorCorrection?(): boolean;
+  readonly handlesNativeGbColorCorrection?: boolean;
+  getGbRtcState?(): GbMbc3RtcState | null;
+  setGbRtcState?(rtc: GbMbc3RtcState | null): void;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -513,7 +625,7 @@ export interface CoreInstance {
   dispose(): void;
 }
 
-export const SYSTEM_SLUGS: readonly SystemSlug[] = ["nes", "msx", "snes", "nds", "psp"];
+export const SYSTEM_SLUGS: readonly SystemSlug[] = ["nes", "msx", "snes", "nds", "psp", "gb"];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
   switch (id) {
@@ -527,6 +639,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "nds";
     case SystemId.Psp:
       return "psp";
+    case SystemId.Gb:
+      return "gb";
   }
 }
 
@@ -542,6 +656,8 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Nds;
     case "psp":
       return SystemId.Psp;
+    case "gb":
+      return SystemId.Gb;
   }
 }
 
@@ -575,6 +691,7 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   ) {
     return "psp";
   }
+  if (lower.endsWith(".gb") || lower.endsWith(".gbc")) return "gb";
   return null;
 }
 
@@ -616,6 +733,12 @@ export function detectMediaSlotForFilename(
   }
   if (slug === "psp") {
     return PSP_MEDIA_SLOT.UMD_DISC;
+  }
+  if (slug === "gb") {
+    if (lower.endsWith(".sav") || lower.endsWith(".rtc")) {
+      return GB_MEDIA_SLOT.SAVE_RAM;
+    }
+    return GB_MEDIA_SLOT.CARTRIDGE;
   }
   return 0;
 }

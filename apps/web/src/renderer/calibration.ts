@@ -3,14 +3,19 @@
 // MSX & SNES dynamic hi-res (512px) / interlace (424i/448i) aspect preservation + Bob/Weave UV,
 // clean-room mathematical NTSC YIQ 64-color palette, and user .pal file parser.
 
-import type {
-  DisplayDescriptor,
-  InterlaceField,
-  NdsDualScreenLayout,
-  SecondaryDisplayMeta,
-  SnesDeinterlaceMode,
-  SystemSlug,
-  VideoSurfaceView,
+import {
+  GB_DMG_PALETTE_CLASSIC_OLIVE,
+  GB_DMG_PALETTE_POCKET_GRAY,
+  type DisplayDescriptor,
+  type GbDmgPaletteColors,
+  type GbDmgPalettePreset,
+  type GbRgbTriple,
+  type InterlaceField,
+  type NdsDualScreenLayout,
+  type SecondaryDisplayMeta,
+  type SnesDeinterlaceMode,
+  type SystemSlug,
+  type VideoSurfaceView,
 } from "../abi/types.js";
 
 export type ParMode = "8:7" | "1:1" | "4:3";
@@ -148,6 +153,14 @@ export function createCalibrationForSystem(
         ...base,
         parMode: "1:1",
         overscanCrop: false,
+        ...overrides,
+      };
+    case "gb":
+      return {
+        ...base,
+        parMode: "1:1",
+        overscanCrop: false,
+        lcdColorCorrection: true,
         ...overrides,
       };
     case "nes":
@@ -535,4 +548,99 @@ export function parsePalFile(bytes: Uint8Array): Uint8Array {
     );
   }
   return new Uint8Array(bytes.subarray(0, 192));
+}
+
+/** Default parameters for the built-in MIT LCD Dot-Grid post shader when enabled for GB / GBC. */
+export const GB_LCD_DOT_GRID_PARAMS: readonly [number, number, number, number] = [0.24, 0.12, 0, 0];
+
+function clampColorChannel(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(255, Math.round(v)));
+}
+
+export function cloneGbDmgPalette(colors: GbDmgPaletteColors): GbDmgPaletteColors {
+  return [
+    [clampColorChannel(colors[0][0]), clampColorChannel(colors[0][1]), clampColorChannel(colors[0][2])],
+    [clampColorChannel(colors[1][0]), clampColorChannel(colors[1][1]), clampColorChannel(colors[1][2])],
+    [clampColorChannel(colors[2][0]), clampColorChannel(colors[2][1]), clampColorChannel(colors[2][2])],
+    [clampColorChannel(colors[3][0]), clampColorChannel(colors[3][1]), clampColorChannel(colors[3][2])],
+  ];
+}
+
+/**
+ * Resolves the active 4-shade DMG RGB palette (`Classic Olive`, `Pocket Gray`, or `Custom`).
+ */
+export function resolveGbDmgPalette(
+  preset: GbDmgPalettePreset,
+  customColors?: GbDmgPaletteColors,
+): GbDmgPaletteColors {
+  if (preset === "pocket-gray") {
+    return cloneGbDmgPalette(GB_DMG_PALETTE_POCKET_GRAY);
+  }
+  if (preset === "custom" && customColors) {
+    return cloneGbDmgPalette(customColors);
+  }
+  return cloneGbDmgPalette(GB_DMG_PALETTE_CLASSIC_OLIVE);
+}
+
+/**
+ * Packs a 4-shade DMG RGB palette into 12 contiguous RGB bytes (`[r0,g0,b0, ..., r3,g3,b3]`).
+ */
+export function packGbDmgPaletteRgb12(colors: GbDmgPaletteColors): Uint8Array {
+  const out = new Uint8Array(12);
+  for (let i = 0; i < 4; i++) {
+    const c = colors[i]!;
+    out[i * 3] = clampColorChannel(c[0]);
+    out[i * 3 + 1] = clampColorChannel(c[1]);
+    out[i * 3 + 2] = clampColorChannel(c[2]);
+  }
+  return out;
+}
+
+export function gbRgbTripleToHex(rgb: GbRgbTriple): string {
+  const r = clampColorChannel(rgb[0]).toString(16).padStart(2, "0");
+  const g = clampColorChannel(rgb[1]).toString(16).padStart(2, "0");
+  const b = clampColorChannel(rgb[2]).toString(16).padStart(2, "0");
+  return `#${r}${g}${b}`;
+}
+
+export function parseHexToGbRgbTriple(
+  hex: string,
+  fallback: GbRgbTriple = [0xe0, 0xf8, 0xd0],
+): GbRgbTriple {
+  const match = /^#?([0-9a-fA-F]{6})$/.exec(hex.trim());
+  if (!match) {
+    return [clampColorChannel(fallback[0]), clampColorChannel(fallback[1]), clampColorChannel(fallback[2])];
+  }
+  const raw = match[1]!;
+  return [
+    Number.parseInt(raw.slice(0, 2), 16),
+    Number.parseInt(raw.slice(2, 4), 16),
+    Number.parseInt(raw.slice(4, 6), 16),
+  ];
+}
+
+/**
+ * Clean-room CGB reflective TFT LCD color-correction curve & cross-channel matrix
+ * approximating authentic non-backlit CGB RGB555 color reproduction.
+ */
+export function applyCgbLcdColorCorrectionRgb(r: number, g: number, b: number): GbRgbTriple {
+  const rn = Math.max(0, Math.min(1, r / 255));
+  const gn = Math.max(0, Math.min(1, g / 255));
+  const bn = Math.max(0, Math.min(1, b / 255));
+
+  const lr = Math.pow(rn, 2.2);
+  const lg = Math.pow(gn, 2.2);
+  const lb = Math.pow(bn, 2.2);
+
+  // Clean-room reflective TFT subpixel cross-talk matrix (sum of each row <= 1.0)
+  const cr = lr * 0.855 + lg * 0.115 + lb * 0.03;
+  const cg = lr * 0.04 + lg * 0.78 + lb * 0.18;
+  const cb = lr * 0.025 + lg * 0.155 + lb * 0.82;
+
+  return [
+    clampColorChannel(Math.pow(Math.max(0, Math.min(1, cr)), 1 / 2.2) * 255),
+    clampColorChannel(Math.pow(Math.max(0, Math.min(1, cg)), 1 / 2.2) * 255),
+    clampColorChannel(Math.pow(Math.max(0, Math.min(1, cb)), 1 / 2.2) * 255),
+  ];
 }
