@@ -1864,7 +1864,6 @@ impl NdsGx3d {
     ) {
         self.ensure_scratch_buffers();
         let scale = clamp_3d_scale(internal_scale);
-        let scale_f = scale as f32;
 
         // Invalidate uploaded-texture dedup set if texture or texture-palette VRAM changed.
         if vram.tex_epoch() != self.last_vram_tex_epoch
@@ -1887,24 +1886,21 @@ impl NdsGx3d {
         sink.push_begin_pass(0, 0x03, clear_rgba_u32, clear_depth);
         sink.push_bind_pipeline(ShaderPipelineId::Nds3d, 0);
 
+        // Emit native 1× (256×192) viewport and scissor coordinates; the host renderer
+        // (`webgpu-backend.ts` / `webgl2-backend.ts`) multiplies by `internal_scale` (`1×–4×`).
         let vp = self.viewport;
         let vp_w = (vp[2].saturating_sub(vp[0]) as u16 + 1).min(NDS_SCREEN_WIDTH);
         let vp_h = (vp[3].saturating_sub(vp[1]) as u16 + 1).min(NDS_SCREEN_HEIGHT);
         let vp_y_top = NDS_SCREEN_HEIGHT.saturating_sub(vp[3] as u16 + 1);
         sink.push_set_viewport(
-            vp[0] as f32 * scale_f,
-            vp_y_top as f32 * scale_f,
-            vp_w as f32 * scale_f,
-            vp_h as f32 * scale_f,
+            vp[0] as f32,
+            vp_y_top as f32,
+            vp_w as f32,
+            vp_h as f32,
             0.0,
             1.0,
         );
-        sink.push_set_scissor(
-            vp[0] as u16 * scale as u16,
-            vp_y_top * scale as u16,
-            vp_w * scale as u16,
-            vp_h * scale as u16,
-        );
+        sink.push_set_scissor(vp[0] as u16, vp_y_top, vp_w, vp_h);
 
         let slot0 = self.encode_uniform_slot0(scale);
         let slot1 = self.encode_uniform_slot1();
@@ -1969,7 +1965,10 @@ impl NdsGx3d {
                         // Normalized UV (`u / width, v / height`), where gv.uv is 12.4 fixed point.
                         let u_norm = (gv.uv[0] as f32 / 16.0) / tex_w;
                         let v_norm = (gv.uv[1] as f32 / 16.0) / tex_h;
-                        let attr = [attr0, clip_f[3]];
+                        // `attr[1]` carries W-depth scaled by 256.0 so `SHADER_NDS_3D`
+                        // (`clamp(attr.y / 4096.0, 0.0, 1.0)`) matches `render_software_3d`'s
+                        // `(w / 16.0).clamp(0.0, 1.0)` identically.
+                        let attr = [attr0, clip_f[3] * 256.0];
 
                         push_f32(&mut self.scratch_vtx_bytes, clip_f[0]);
                         push_f32(&mut self.scratch_vtx_bytes, clip_f[1]);
@@ -2602,9 +2601,22 @@ mod tests {
             ]
         );
 
-        // Verify locked payload sizes (Slot 0 = 64B, Slot 1 = 640B, Vertices = 8 + 3*48B, Indices = 8 + 3*2B)
+        // Verify locked payload sizes & native 1× viewport/scissor + 256× W-depth scale
         for cmd in enc.iter() {
             match cmd.opcode {
+                GpuCommandOpcode::SetViewport => {
+                    let f = |i: usize| {
+                        f32::from_bits(u32::from_le_bytes(
+                            cmd.payload[i..i + 4].try_into().unwrap(),
+                        ))
+                    };
+                    // Native 1× (256×192) even when internal_scale == 2 (host scales by internal_scale)
+                    assert_eq!((f(0), f(4), f(8), f(12)), (0.0, 0.0, 256.0, 192.0));
+                }
+                GpuCommandOpcode::SetScissor => {
+                    let u = |i: usize| u16::from_le_bytes([cmd.payload[i], cmd.payload[i + 1]]);
+                    assert_eq!((u(0), u(2), u(4), u(6)), (0, 0, 256, 192));
+                }
                 GpuCommandOpcode::SetUniforms => {
                     let slot = u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap());
                     let data_len =
@@ -2621,6 +2633,10 @@ mod tests {
                     assert_eq!(stride, 48);
                     assert_eq!(count, 3);
                     assert_eq!(cmd.payload.len(), 8 + 3 * 48);
+                    // Verify vertex 0 `attr[1]` (offset 8 + 44..48) == clip.w * 256.0 == 256.0
+                    let w_depth =
+                        f32::from_bits(u32::from_le_bytes(cmd.payload[52..56].try_into().unwrap()));
+                    assert!((w_depth - 256.0).abs() < 1e-4);
                 }
                 GpuCommandOpcode::UploadIndices => {
                     let fmt = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]);
