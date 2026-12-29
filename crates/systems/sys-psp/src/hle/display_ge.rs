@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{InterlaceField, PixelFormat, VideoSink};
 use wasmulator_psp_ge::{
-    unpack_4444, unpack_5551, unpack_5650, unpack_8888, GeCallback, GeListStatus, PspGe,
-    DEFAULT_MAX_DL_STEPS,
+    unpack_4444, unpack_5551, unpack_5650, unpack_8888, GeCallback, GeListStatus, GeStepMetrics,
+    PspGe, DEFAULT_MAX_DL_STEPS,
 };
 
 use crate::bus::{PspMemory, EDRAM_BASE, EDRAM_BYTES};
@@ -292,6 +292,26 @@ impl DisplayGeState {
         0
     }
 
+    /// Estimates realistic virtual PSP CPU cycles consumed by one synchronous GE display-list
+    /// execution step so timing loops (e.g. `GEBENCH`, `GESAMPV`, `MEMBENCH`) advance simulated
+    /// time smoothly instead of executing thousands of lists in 0 simulated microseconds.
+    #[inline]
+    pub fn estimate_ge_cycles(m: GeStepMetrics) -> u64 {
+        let base = 200u64;
+        let cmd_cycles = m.commands.saturating_mul(4);
+        let vtx_cycles = m.vertices.saturating_mul(12);
+        let tri_cycles = m.triangles.saturating_mul(16);
+        // Realistic PSP EDRAM fillrate (~666 Mpix/s at 333 MHz -> 1 cycle per 2 pixels).
+        let pix_cycles = m.est_pixels / 2;
+        // Realistic PSP GE TRXKICK DMA throughput (~666 MB/s at 333 MHz -> 1 cycle per 2 bytes).
+        let trx_cycles = m.trx_bytes / 2;
+        base.saturating_add(cmd_cycles)
+            .saturating_add(vtx_cycles)
+            .saturating_add(tri_cycles)
+            .saturating_add(pix_cycles)
+            .saturating_add(trx_cycles)
+    }
+
     /// Presents the current frame (`480 × 272` RGBA8888) into `video`:
     /// - When `config.software_3d_enabled` is true and GE drew geometry this frame, rasterizes
     ///   SW3D via `ge.render_software_3d()` and composites any direct CPU EDRAM pixels.
@@ -316,10 +336,15 @@ impl DisplayGeState {
 
         if let Some(mut surf) = video.surface_mut(0, w, h, PixelFormat::Rgba8888) {
             if let Some(sw) = sw_pixels {
+                // Real PSP LCD ignores EDRAM alpha (which stores the 8-bit stencil buffer in
+                // PSM8888). Force A=255 on every presented pixel just like the 2D EDRAM path.
                 for y in 0..h {
                     let src_off = usize::from(y) * usize::from(w) * 4;
                     if let Some(row) = surf.row_mut(y) {
                         row.copy_from_slice(&sw[src_off..src_off + usize::from(w) * 4]);
+                        for px in row.chunks_exact_mut(4) {
+                            px[3] = 255;
+                        }
                     }
                 }
             } else if self.fb_top_addr == 0 {

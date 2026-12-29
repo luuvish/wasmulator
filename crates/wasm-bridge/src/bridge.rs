@@ -420,7 +420,7 @@ impl<M: Machine> WasmMachineBridge<M> {
             );
             let mut ctx = FrameContext::new(&input, &mut self.framebuffer, &mut audio_sink)
                 .with_present_video(present_video);
-            if supports_3d {
+            if supports_3d && present_video {
                 ctx.gpu_commands = Some(&mut self.gpu_cmd_buf);
             }
             let stats = self.machine.run_frame(&mut ctx)?;
@@ -548,15 +548,50 @@ impl<M: Machine> WasmMachineBridge<M> {
     }
 
     pub fn rewind_frames(&mut self, count: usize) -> Result<u64, String> {
-        let landed = self
-            .rewind
-            .rewind_frames(count, &mut self.machine, &mut self.framebuffer)
-            .map_err(|e| e.to_string())?;
+        let supports_3d = self.machine.descriptor().supports_gpu_3d;
+        let gpu_cap_before = self.gpu_cmd_buf.capacity();
+        if supports_3d {
+            self.gpu_cmd_buf.clear();
+        }
+        self.framebuffer.begin_frame();
+        let landed = {
+            let gpu_opt = if supports_3d {
+                Some(&mut self.gpu_cmd_buf)
+            } else {
+                None
+            };
+            self.rewind
+                .rewind_frames_with_gpu(count, &mut self.machine, &mut self.framebuffer, gpu_opt)
+                .map_err(|e| e.to_string())?
+        };
+        let epoch_before = self.epoch_tracker.epoch();
+        let mut epoch = self.memory_epoch();
+        if self.gpu_cmd_buf.capacity() != gpu_cap_before && epoch == epoch_before {
+            epoch = self.epoch_tracker.bump();
+        }
+        let m0 = self.framebuffer.meta(0).unwrap_or_default();
+        let m1 = self.framebuffer.meta(1).unwrap_or_default();
+        let gpu_bytes = if supports_3d && !self.gpu_cmd_buf.is_empty() {
+            self.gpu_cmd_buf.len() as u32
+        } else {
+            0
+        };
         self.last_frame.frame_number = landed;
         self.last_frame.audio_samples_written = 0;
         self.last_frame.audio_frames_produced = 0;
+        self.last_frame.gpu_command_bytes = gpu_bytes;
+        self.last_frame.video0_width = m0.width;
+        self.last_frame.video0_height = m0.height;
+        self.last_frame.video0_format = m0.format as u8;
+        self.last_frame.video0_field = m0.field as u8;
+        self.last_frame.video0_updated = m0.presented;
+        self.last_frame.video1_width = m1.width;
+        self.last_frame.video1_height = m1.height;
+        self.last_frame.video1_format = m1.format as u8;
+        self.last_frame.video1_field = m1.field as u8;
+        self.last_frame.video1_updated = m1.presented;
         self.last_frame.rumble = [[0; 2]; 4];
-        self.last_frame.memory_epoch = self.memory_epoch();
+        self.last_frame.memory_epoch = epoch;
         Ok(landed)
     }
 
@@ -1367,5 +1402,32 @@ mod tests {
         // Reset clears rumble cleanly.
         bridge.reset(true);
         assert_eq!(bridge.last_frame_rumble(0), 0);
+    }
+
+    #[test]
+    fn bridge_3d_rewind_emits_wgp1_and_fast_forward_skips_gpu_commands() {
+        let mut bridge = WasmMachineBridge::new(Dual3dMock::new(), 1);
+        // Fast-forward frame (present_video = false) must NOT populate gpu_cmd_buf.
+        bridge.run_frame(0.5, false).unwrap();
+        assert_eq!(bridge.gpu_cmd_buffer_len(), 0);
+        assert_eq!(bridge.last_frame_summary().gpu_command_bytes, 0);
+
+        // Run 12 presented frames (stride=4 -> keyframes at 1, 5, 9, 13).
+        for _ in 0..12 {
+            bridge.run_frame(0.5, true).unwrap();
+        }
+        assert!(bridge.gpu_cmd_buffer_len() > 12);
+
+        // Rewind 8 frames (13 -> 5, directly onto keyframe 5) and verify fresh WGP1 emitted!
+        let landed = bridge.rewind_frames(8).unwrap();
+        assert_eq!(landed, 5);
+        assert!(
+            bridge.gpu_cmd_buffer_len() > 12,
+            "3D rewind must emit fresh WGP1 commands"
+        );
+        assert_eq!(
+            bridge.last_frame_summary().gpu_command_bytes,
+            bridge.gpu_cmd_buffer_len()
+        );
     }
 }

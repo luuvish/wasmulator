@@ -13,8 +13,8 @@ use std::fmt;
 
 use wasmulator_core_api::savestate::{SECTION_HEADER_LEN, SECTION_TAG_LEN};
 use wasmulator_core_api::{
-    CoreError, FrameContext, InputFrame, Machine, NullAudioSink, SaveStateReader, SaveStateWriter,
-    SystemId, VideoSink,
+    CoreError, FrameContext, GpuCommandBuffer, InputFrame, Machine, NullAudioSink, SaveStateReader,
+    SaveStateWriter, SystemId, VideoSink,
 };
 
 use crate::fastmem::{DirtyPageBitset, PAGE_SIZE};
@@ -339,8 +339,8 @@ impl RewindBuffer {
             return Ok(());
         }
 
-        let need_keyframe =
-            self.keyframes.is_empty() || self.frames_since_keyframe + 1 >= self.config.stride;
+        let need_keyframe = self.keyframes.is_empty()
+            || self.frames_since_keyframe.saturating_add(1) >= self.config.stride;
 
         if !self.keyframes.is_empty() {
             self.tail_inputs.push(input);
@@ -563,40 +563,88 @@ impl RewindBuffer {
         machine: &mut dyn Machine,
         video: &mut dyn VideoSink,
     ) -> Result<u64, RewindError> {
-        let sys_id = machine.descriptor().id;
-        let schema = self.config.schema_version;
+        self.rewind_frames_with_gpu(1, machine, video, None)
+    }
 
-        // Case A: We have uncommitted tail frames after the latest keyframe (`stride > 1`).
-        if !self.tail_inputs.is_empty() {
-            self.tail_inputs.pop();
-            self.frames_since_keyframe = self.tail_inputs.len() as u8;
-            let base_frame = self
+    /// Rewinds `count` frames in a single call (returning the target frame number reached),
+    /// loading the nearest preceding keyframe ONCE and micro-replaying only `0..stride` frames.
+    pub fn rewind_frames(
+        &mut self,
+        count: usize,
+        machine: &mut dyn Machine,
+        video: &mut dyn VideoSink,
+    ) -> Result<u64, RewindError> {
+        self.rewind_frames_with_gpu(count, machine, video, None)
+    }
+
+    /// Rewinds `count` frames in a single seek, optionally populating `gpu_commands` with fresh
+    /// `WGP1` 3D commands on the final replayed frame (for NDS/PSP WebGPU/WebGL2 presentation).
+    pub fn rewind_frames_with_gpu(
+        &mut self,
+        count: usize,
+        machine: &mut dyn Machine,
+        video: &mut dyn VideoSink,
+        gpu_commands: Option<&mut GpuCommandBuffer>,
+    ) -> Result<u64, RewindError> {
+        if count == 0 {
+            let base = self
                 .keyframes
                 .back()
                 .ok_or(RewindError::Empty)?
                 .frame_number;
-            self.load_tip_into_machine(machine, sys_id, schema)?;
-            self.micro_replay(machine, video)?;
-            return Ok(base_frame + self.tail_inputs.len() as u64);
+            return Ok(base + self.tail_inputs.len() as u64);
         }
-
-        // Case B: Pop the current tip keyframe and apply its reverse delta to reconstruct the
-        // previous keyframe into `self.tip_state`.
-        if self.keyframes.len() <= 1 {
+        if count > self.stats().total_frames_rewindable {
             return Err(RewindError::Empty);
         }
-        let popped = self.keyframes.pop_back().ok_or(RewindError::Empty)?;
-        self.stored_bytes = self.stored_bytes.saturating_sub(popped.approx_bytes());
-        self.apply_reverse_delta(&popped.delta_to_prev)?;
 
-        // If the popped window spanned multiple frames (`inputs_from_prev.len() > 1`), replay
-        // `len - 1` inputs from the restored earlier keyframe to land exactly 1 frame prior!
-        let mut replay_inputs = popped.inputs_from_prev;
-        if !replay_inputs.is_empty() {
-            replay_inputs.pop();
+        let sys_id = machine.descriptor().id;
+        let schema = self.config.schema_version;
+
+        // Walk backward in memory applying reverse XOR deltas directly on `self.tip_state`
+        // without redundant `load_state` or intermediate `run_frame` calls.
+        let mut remaining = count;
+        while remaining > 0 {
+            if !self.tail_inputs.is_empty() {
+                let take = remaining.min(self.tail_inputs.len());
+                self.tail_inputs.truncate(self.tail_inputs.len() - take);
+                self.frames_since_keyframe = self.tail_inputs.len().min(u8::MAX as usize) as u8;
+                remaining -= take;
+            } else {
+                if self.keyframes.len() <= 1 {
+                    return Err(RewindError::Empty);
+                }
+                let popped = self.keyframes.pop_back().ok_or(RewindError::Empty)?;
+                self.stored_bytes = self.stored_bytes.saturating_sub(popped.approx_bytes());
+                self.apply_reverse_delta(&popped.delta_to_prev)?;
+
+                let mut replay_inputs = popped.inputs_from_prev;
+                if !replay_inputs.is_empty() {
+                    replay_inputs.pop();
+                }
+                self.tail_inputs = replay_inputs;
+                self.frames_since_keyframe = self.tail_inputs.len().min(u8::MAX as usize) as u8;
+                remaining -= 1;
+            }
         }
-        self.tail_inputs = replay_inputs;
-        self.frames_since_keyframe = self.tail_inputs.len() as u8;
+
+        // When the host requests 3D `WGP1` commands and we landed directly on a keyframe boundary
+        // (empty `tail_inputs`), step back one preceding keyframe window so the final frame runs
+        // through `machine.run_frame` and emits fresh `WGP1` + 2D pixels for the exact landed frame.
+        if gpu_commands.is_some()
+            && self.tail_inputs.is_empty()
+            && self.keyframes.len() > 1
+            && self
+                .keyframes
+                .back()
+                .is_some_and(|k| !k.inputs_from_prev.is_empty())
+        {
+            let popped = self.keyframes.pop_back().ok_or(RewindError::Empty)?;
+            self.stored_bytes = self.stored_bytes.saturating_sub(popped.approx_bytes());
+            self.apply_reverse_delta(&popped.delta_to_prev)?;
+            self.tail_inputs = popped.inputs_from_prev;
+            self.frames_since_keyframe = self.tail_inputs.len().min(u8::MAX as usize) as u8;
+        }
 
         let base_frame = self
             .keyframes
@@ -604,22 +652,8 @@ impl RewindBuffer {
             .ok_or(RewindError::Empty)?
             .frame_number;
         self.load_tip_into_machine(machine, sys_id, schema)?;
-        self.micro_replay(machine, video)?;
+        self.micro_replay(machine, video, gpu_commands)?;
         Ok(base_frame + self.tail_inputs.len() as u64)
-    }
-
-    /// Rewinds `count` frames in a single call (returning the target frame number reached).
-    pub fn rewind_frames(
-        &mut self,
-        count: usize,
-        machine: &mut dyn Machine,
-        video: &mut dyn VideoSink,
-    ) -> Result<u64, RewindError> {
-        let mut last_frame = 0u64;
-        for _ in 0..count {
-            last_frame = self.rewind_one_frame(machine, video)?;
-        }
-        Ok(last_frame)
     }
 
     /// Pops one raw keyframe state directly (primarily for unit tests and raw state inspection).
@@ -654,6 +688,7 @@ impl RewindBuffer {
         &self,
         machine: &mut dyn Machine,
         video: &mut dyn VideoSink,
+        mut gpu_commands: Option<&mut GpuCommandBuffer>,
     ) -> Result<(), RewindError> {
         if self.tail_inputs.is_empty() {
             return Ok(());
@@ -661,8 +696,15 @@ impl RewindBuffer {
         let mut null_audio = NullAudioSink::new();
         let last_idx = self.tail_inputs.len() - 1;
         for (i, input) in self.tail_inputs.iter().enumerate() {
+            let is_last = i == last_idx;
             let mut ctx =
-                FrameContext::new(input, video, &mut null_audio).with_present_video(i == last_idx);
+                FrameContext::new(input, video, &mut null_audio).with_present_video(is_last);
+            if is_last {
+                if let Some(gpu_buf) = gpu_commands.as_deref_mut() {
+                    gpu_buf.clear();
+                    ctx.gpu_commands = Some(gpu_buf);
+                }
+            }
             machine.run_frame(&mut ctx)?;
         }
         Ok(())
@@ -1742,5 +1784,118 @@ mod tests {
             assert_eq!(landed, expected as u64);
             assert_eq!(machine.snapshot(), history[expected]);
         }
+    }
+
+    #[test]
+    fn rewind_frames_seeks_once_and_emits_3d_wgp1_on_keyframe_boundary() {
+        use wasmulator_core_api::ShaderPipelineId;
+
+        struct Counting3dMachine {
+            frame: u64,
+            load_calls: usize,
+            run_calls: usize,
+        }
+
+        impl Machine for Counting3dMachine {
+            fn descriptor(&self) -> &'static SystemDescriptor {
+                &MOCK_NDS_DESC
+            }
+            fn reset(&mut self, _: ResetKind) {
+                self.frame = 0;
+            }
+            fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+                self.frame += 1;
+                self.run_calls += 1;
+                if let Some(gpu) = ctx.gpu_commands.as_deref_mut() {
+                    gpu.push_begin_pass(0, 1, self.frame as u32, 1.0);
+                    gpu.push_bind_pipeline(ShaderPipelineId::PspGu, 0);
+                    gpu.push_end_pass();
+                }
+                Ok(FrameStats {
+                    frame_number: self.frame,
+                    ..FrameStats::default()
+                })
+            }
+            fn step_cycles(
+                &mut self,
+                _: u32,
+                _: &mut FrameContext<'_>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn step_instruction(
+                &mut self,
+                _: &mut FrameContext<'_>,
+                _: Option<&mut dyn DebugProbe>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+                writer.write_section_bytes("F", 1, &self.frame.to_le_bytes())?;
+                Ok(())
+            }
+            fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+                self.load_calls += 1;
+                let (_, raw) = reader.read_section_bytes("F")?;
+                self.frame = u64::from_le_bytes(raw.try_into().unwrap());
+                Ok(())
+            }
+            fn take_dirty_pages(&mut self, out: &mut [u64]) {
+                out.fill(0);
+            }
+            fn sync_cheats(&mut self, _: &CheatTable) {}
+            fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let mut machine = Counting3dMachine {
+            frame: 0,
+            load_calls: 0,
+            run_calls: 0,
+        };
+        let mut rewind = RewindBuffer::new(RewindConfig {
+            enabled: true,
+            stride: 6,
+            max_bytes: 4 * 1024 * 1024,
+            schema_version: 1,
+        });
+        let mut fb = OwnedFramebuffer::new_single(16, 16);
+        let mut audio = NullAudioSink::new();
+        rewind
+            .record_machine_frame(&mut machine, 0, InputFrame::neutral())
+            .unwrap();
+        for f in 1..=36u64 {
+            let input = InputFrame::neutral();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            machine.run_frame(&mut ctx).unwrap();
+            rewind.record_machine_frame(&mut machine, f, input).unwrap();
+        }
+
+        machine.load_calls = 0;
+        machine.run_calls = 0;
+        let mut gpu = GpuCommandBuffer::with_capacity(1024);
+        // Rewind 30 frames (36 -> 6, landing directly on keyframe 6) WITH gpu_commands:
+        // must load_state ONCE, replay only 1 stride window (6 frames), and emit fresh WGP1!
+        let landed = rewind
+            .rewind_frames_with_gpu(30, &mut machine, &mut fb, Some(&mut gpu))
+            .unwrap();
+        assert_eq!(landed, 6);
+        assert_eq!(machine.frame, 6);
+        assert_eq!(
+            machine.load_calls, 1,
+            "rewind_frames(30) must load nearest keyframe ONCE"
+        );
+        assert_eq!(machine.run_calls, 6);
+        assert!(
+            !gpu.is_empty(),
+            "rewind_frames_with_gpu must populate WGP1 commands even on keyframe boundaries"
+        );
     }
 }

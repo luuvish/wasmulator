@@ -469,7 +469,7 @@ pub fn decode_ge_texture<M: GeMemory>(
 /// Host-only transient texture decoding & session `xxhash64` upload deduplication cache.
 ///
 /// Never serialized into guest save-states (`#[serde(skip)]` on parent struct).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TextureCache {
     decoded: HashMap<u64, DecodedTexture>,
     decode_order: Vec<u64>,
@@ -479,6 +479,12 @@ pub struct TextureCache {
     raw_scratch: Vec<u8>,
     linear_scratch: Vec<u8>,
     rgba_scratch: Vec<u8>,
+}
+
+impl Default for TextureCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TextureCache {
@@ -525,7 +531,12 @@ impl TextureCache {
         if self.uploaded_hashes.contains(&content_hash) {
             return;
         }
-        if self.uploaded_hashes.len() >= self.max_uploaded_hashes {
+        if self.max_uploaded_hashes == 0 {
+            self.max_uploaded_hashes = 512;
+        }
+        if self.uploaded_hashes.len() >= self.max_uploaded_hashes
+            && !self.uploaded_hashes.is_empty()
+        {
             self.uploaded_hashes.remove(0);
         }
         self.uploaded_hashes.push(content_hash);
@@ -559,6 +570,9 @@ impl TextureCache {
             &mut self.rgba_scratch,
         );
         if !self.decoded.contains_key(&hash) {
+            if self.max_decoded_entries == 0 {
+                self.max_decoded_entries = 256;
+            }
             if self.decoded.len() >= self.max_decoded_entries {
                 if let Some(evict) = self.decode_order.first().copied() {
                     self.decode_order.remove(0);
@@ -583,6 +597,9 @@ impl TextureCache {
     pub fn insert_decoded(&mut self, tex: DecodedTexture) {
         let hash = tex.content_hash;
         if !self.decoded.contains_key(&hash) {
+            if self.max_decoded_entries == 0 {
+                self.max_decoded_entries = 256;
+            }
             if self.decoded.len() >= self.max_decoded_entries {
                 if let Some(evict) = self.decode_order.first().copied() {
                     self.decode_order.remove(0);

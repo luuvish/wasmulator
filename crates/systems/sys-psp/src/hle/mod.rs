@@ -68,6 +68,9 @@ pub struct PspHleKernel {
     pub unknown_nids: Vec<(String, u32)>,
     pub syscalls_dispatched: u64,
     pub should_yield: bool,
+    /// Virtual CPU cycles charged by synchronous HLE ops (GE/DMAC/memcpy) since last quantum drain.
+    #[serde(skip)]
+    pub pending_hle_cycles: u64,
 }
 
 impl Default for PspHleKernel {
@@ -89,6 +92,7 @@ impl PspHleKernel {
             unknown_nids: Vec::new(),
             syscalls_dispatched: 0,
             should_yield: false,
+            pending_hle_cycles: 0,
         }
     }
 
@@ -104,6 +108,52 @@ impl PspHleKernel {
         self.unknown_nids.clear();
         self.syscalls_dispatched = 0;
         self.should_yield = false;
+        self.pending_hle_cycles = 0;
+    }
+
+    /// Charges virtual CPU cycles for synchronous HLE operations (GE lists, DMAC, kernel memcpy)
+    /// so guest timing loops advance simulated time realistically and frame budgets hold.
+    #[inline]
+    fn charge_hle_cycles(&mut self, cycles: u64) -> bool {
+        if cycles == 0 {
+            return false;
+        }
+        let cpu_mhz = self.sys_net.cpu_freq_mhz.max(1);
+        self.threads.advance_cycles(cycles, cpu_mhz);
+        self.pending_hle_cycles = self.pending_hle_cycles.saturating_add(cycles);
+        cycles >= 512
+    }
+
+    /// Delivers fresh `SceCtrlData` samples and wakes threads blocked on `sceCtrlReadBuffer*`
+    /// once a new VBlank/sampling period has begun.
+    pub fn poll_ctrl_read_waiters(&mut self, mem: &mut PspMemory) -> bool {
+        let vcount = self.display.vcount;
+        let mut woke_any = false;
+        for t in &mut self.threads.threads {
+            let ctrl_args = match t.state {
+                ThreadState::Waiting {
+                    reason:
+                        WaitReason::CtrlRead {
+                            target_vcount,
+                            dst_addr,
+                            count,
+                            positive,
+                        },
+                    ..
+                } if vcount >= target_vcount => Some((dst_addr, count as usize, positive)),
+                _ => None,
+            };
+            if let Some((dst_addr, count, positive)) = ctrl_args {
+                let written = self
+                    .ctrl
+                    .write_samples_to_mem(dst_addr, count, positive, mem);
+                t.ctx.gpr[reg::V0] = written as u32;
+                t.state = ThreadState::Ready;
+                self.ctrl.last_read_vcount = Some(vcount);
+                woke_any = true;
+            }
+        }
+        woke_any
     }
 
     /// Resolves `(library, nid)` to a 20-bit syscall code, dynamically assigning an unknown-stub
@@ -612,6 +662,59 @@ impl PspHleKernel {
                 }
                 cpu.write_gpr(reg::V0 as u8, 0);
             }
+            KernelReferSemaStatus => {
+                let ret = self.threads.refer_sema_status(a0 as i32, a1, mem);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            KernelReferEventFlagStatus => {
+                let ret = self.threads.refer_event_flag_status(a0 as i32, a1, mem);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            KernelGetThreadmanIdList => {
+                let ret = self
+                    .threads
+                    .get_threadman_id_list(a0, a1, a2 as i32, a3, mem);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            KernelPrintf => {
+                if a0 != 0 {
+                    let msg = mem.read_cstr(a0, 256);
+                    let raw = msg.as_bytes();
+                    if self.io.stdout_log.len() < 64 * 1024 {
+                        let take = raw.len().min(64 * 1024 - self.io.stdout_log.len());
+                        self.io.stdout_log.extend_from_slice(&raw[..take]);
+                    }
+                }
+                cpu.write_gpr(reg::V0 as u8, 0);
+            }
+            KernelSetCompiledSdkVersion => {
+                self.sysmem.compiled_sdk_version = a0;
+                cpu.write_gpr(reg::V0 as u8, 0);
+            }
+            KernelGetCompiledSdkVersion => {
+                cpu.write_gpr(reg::V0 as u8, self.sysmem.compiled_sdk_version);
+            }
+            KernelVolatileMemLock | KernelVolatileMemTryLock => {
+                match self
+                    .sysmem
+                    .volatile_mem_lock(a0 as i32, id == KernelVolatileMemTryLock)
+                {
+                    Ok((addr, size)) => {
+                        if a1 != 0 {
+                            mem.write32(a1, addr);
+                        }
+                        if a2 != 0 {
+                            mem.write32(a2, size);
+                        }
+                        cpu.write_gpr(reg::V0 as u8, 0);
+                    }
+                    Err(e) => cpu.write_gpr(reg::V0 as u8, e as u32),
+                }
+            }
+            KernelVolatileMemUnlock => {
+                let ret = self.sysmem.volatile_mem_unlock(a0 as i32);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
 
             // ================= SysMemUserForUser / LoadExec / Cache =================
             KernelAllocPartitionMemory => {
@@ -671,17 +774,35 @@ impl PspHleKernel {
             }
             KernelMemcpy => {
                 let len = (a2 as usize).min(64 * 1024 * 1024);
+                if wasmulator_psp_ge::is_edram_addr(a1) && ge.edram_sync_dirty {
+                    ge.flush_sw_to_edram(mem);
+                }
                 mem.copy_bytes(a0, a1, len);
+                let cycles = ((len as u64) / 2).max(32);
+                if self.charge_hle_cycles(cycles) {
+                    yield_now = true;
+                }
                 cpu.write_gpr(reg::V0 as u8, a0);
             }
             KernelMemset => {
                 let len = (a2 as usize).min(64 * 1024 * 1024);
                 mem.fill_bytes(a0, (a1 & 0xFF) as u8, len);
+                let cycles = ((len as u64) / 4).max(16);
+                if self.charge_hle_cycles(cycles) {
+                    yield_now = true;
+                }
                 cpu.write_gpr(reg::V0 as u8, a0);
             }
             DmacMemcpy => {
                 let len = (a2 as usize).min(64 * 1024 * 1024);
+                if wasmulator_psp_ge::is_edram_addr(a1) && ge.edram_sync_dirty {
+                    ge.flush_sw_to_edram(mem);
+                }
                 mem.copy_bytes(a0, a1, len);
+                let cycles = ((len as u64) / 2).max(64);
+                if self.charge_hle_cycles(cycles) {
+                    yield_now = true;
+                }
                 cpu.write_gpr(reg::V0 as u8, 0);
             }
             KernelStdin => {
@@ -789,6 +910,53 @@ impl PspHleKernel {
             IoIoctl | IoSync => {
                 cpu.write_gpr(reg::V0 as u8, 0);
             }
+            IoOpenAsync => {
+                let path = mem.read_cstr(a0, 256);
+                let fd = self.io.io_open_async(&path, a1, umd);
+                cpu.write_gpr(reg::V0 as u8, fd as u32);
+            }
+            IoReadAsync => {
+                let ret = self.io.io_read_async(a0 as i32, a1, a2, mem, umd);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            IoWriteAsync => {
+                let ret = self.io.io_write_async(a0 as i32, a1, a2, mem);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            IoCloseAsync => {
+                let ret = self.io.io_close_async(a0 as i32);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            IoLseekAsync => {
+                let off64 = (u64::from(a2) | (u64::from(a3) << 32)) as i64;
+                let ret = self.io.io_lseek_async(a0 as i32, off64, t0 as i32);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            IoLseek32Async => {
+                let ret = self
+                    .io
+                    .io_lseek_async(a0 as i32, i64::from(a1 as i32), a2 as i32);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            IoWaitAsync | IoWaitAsyncCB | IoPollAsync => {
+                if id == IoWaitAsyncCB {
+                    let (_, ran_cb) = self.threads.check_callback(cpu);
+                    if ran_cb {
+                        self.should_yield = true;
+                        return SyscallAction::Yield;
+                    }
+                }
+                let ret = self.io.io_wait_async(a0 as i32, a1, mem);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            IoChangeAsyncPriority => {
+                let ret = self.io.io_change_async_priority(a0 as i32, a1 as i32);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
+            IoSetAsyncCallback => {
+                let ret = self.io.io_set_async_callback(a0 as i32, a1 as i32, a2);
+                cpu.write_gpr(reg::V0 as u8, ret as u32);
+            }
             UmdCheckMedium => {
                 cpu.write_gpr(reg::V0 as u8, u32::from(umd.is_some()));
             }
@@ -889,6 +1057,10 @@ impl PspHleKernel {
                 let qid =
                     self.display
                         .ge_enqueue(a0, a1, a2 as i32, id == GeListEnQueueHead, mem, ge);
+                let cycles = DisplayGeState::estimate_ge_cycles(ge.last_step_metrics());
+                if self.charge_hle_cycles(cycles) {
+                    yield_now = true;
+                }
                 cpu.write_gpr(reg::V0 as u8, qid as u32);
             }
             GeListDeQueue => {
@@ -897,6 +1069,10 @@ impl PspHleKernel {
             }
             GeListUpdateStallAddr => {
                 let ret = self.display.ge_update_stall(a0 as i32, a1, mem, ge);
+                let cycles = DisplayGeState::estimate_ge_cycles(ge.last_step_metrics());
+                if self.charge_hle_cycles(cycles) {
+                    yield_now = true;
+                }
                 cpu.write_gpr(reg::V0 as u8, ret as u32);
             }
             GeListSync => {
@@ -944,26 +1120,36 @@ impl PspHleKernel {
                 self.ctrl.sampling_mode = a0 & 1;
                 cpu.write_gpr(reg::V0 as u8, prev);
             }
-            CtrlReadBufferPositive
-            | CtrlPeekBufferPositive
-            | CtrlReadBufferNegative
-            | CtrlPeekBufferNegative => {
-                let positive = matches!(id, CtrlReadBufferPositive | CtrlPeekBufferPositive);
+            CtrlReadBufferPositive | CtrlReadBufferNegative => {
+                let positive = id == CtrlReadBufferPositive;
                 let count = (a1 as usize).clamp(1, ctrl::CTRL_BUFFER_LEN);
-                let samples = self.ctrl.read_samples(count, positive);
-                if a0 != 0 {
-                    for (i, s) in samples.iter().enumerate() {
-                        let base = a0.wrapping_add((i * 16) as u32);
-                        mem.write32(base, s.timestamp);
-                        mem.write32(base.wrapping_add(4), s.buttons);
-                        mem.write8(base.wrapping_add(8), s.lx);
-                        mem.write8(base.wrapping_add(9), s.ly);
-                        for z in 10..16u32 {
-                            mem.write8(base.wrapping_add(z), 0);
-                        }
-                    }
+                // Real PSP hardware blocks `sceCtrlReadBuffer*` until the next VBlank/sampling
+                // period once the current frame's sample has already been consumed, preventing
+                // busy-polling loops (e.g. `pspdx-demo`) from spinning at 333 MHz.
+                if self.ctrl.last_read_vcount == Some(self.display.vcount) {
+                    let target_vcount = self.display.vcount.saturating_add(1);
+                    self.threads.wait_current_thread(
+                        WaitReason::CtrlRead {
+                            target_vcount,
+                            dst_addr: a0,
+                            count: count as u32,
+                            positive,
+                        },
+                        false,
+                        cpu,
+                    );
+                    yield_now = true;
+                } else {
+                    let written = self.ctrl.write_samples_to_mem(a0, count, positive, mem);
+                    self.ctrl.last_read_vcount = Some(self.display.vcount);
+                    cpu.write_gpr(reg::V0 as u8, written as u32);
                 }
-                cpu.write_gpr(reg::V0 as u8, samples.len() as u32);
+            }
+            CtrlPeekBufferPositive | CtrlPeekBufferNegative => {
+                let positive = id == CtrlPeekBufferPositive;
+                let count = (a1 as usize).clamp(1, ctrl::CTRL_BUFFER_LEN);
+                let written = self.ctrl.write_samples_to_mem(a0, count, positive, mem);
+                cpu.write_gpr(reg::V0 as u8, written as u32);
             }
             CtrlReadLatch | CtrlPeekLatch => {
                 let latch = self.ctrl.read_latch(id == CtrlReadLatch);

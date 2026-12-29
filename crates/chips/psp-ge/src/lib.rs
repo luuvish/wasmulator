@@ -16,13 +16,14 @@ use wasmulator_core_api::GpuCommandBuffer;
 
 pub use dl::{
     DisplayListProcessor, FlatGeMemory, GeCallFrame, GeCallback, GeEvent, GeListStatus, GeMemory,
-    NoopGeCallback, DEFAULT_MAX_DL_STEPS,
+    GeStepMetrics, NoopGeCallback, DEFAULT_MAX_DL_STEPS,
 };
 pub use emitter::{
     attr_bits, clamp_internal_scale, encode_uniform_slot0, gu_flags, pack_attr0_from_state,
     pack_psp_gu_attr0, pack_rgba_u32, unpack_psp_gu_attr0, BatchTexture, DecodedUniformSlot0,
     DrawBatch, GeFrame, PassClearState, PspGuVertex, VirtualRttSlot, VirtualRttTracker,
     Wgp1Emitter, CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK, INDEX_FORMAT_U16, INDEX_FORMAT_U32,
+    MAX_FRAME_BATCHES, MAX_FRAME_INDICES, MAX_FRAME_PASS_CLEARS, MAX_FRAME_VERTICES,
     SHADER_PSP_GU_UNIFORM_SLOT0_BYTES, SHADER_PSP_GU_VERTEX_STRIDE, TOPOLOGY_TRIANGLE_LIST,
 };
 pub use regs::{
@@ -42,7 +43,7 @@ pub use texture::{
 pub use vertex::{
     bspline_cubic_basis, evaluate_bbox, execute_bezier, execute_prim, execute_spline,
     fetch_raw_vertex, mul_mat4x3_point, mul_mat4x3_vec, mul_mat4x4_point,
-    transform_and_light_vertex, DecodedRawVertex, VertexFormat,
+    transform_and_light_vertex, DecodedRawVertex, GeDrawMetrics, VertexFormat,
 };
 
 /// Unified PSP GE/GU 3D engine combining guest register/CLUT/display-list state (serialized via
@@ -64,6 +65,8 @@ pub struct PspGe {
     pub emitter: Wgp1Emitter,
     #[serde(skip)]
     pub sw_raster: SwRasterizer,
+    #[serde(skip)]
+    pub edram_sync_dirty: bool,
 }
 
 impl Default for PspGe {
@@ -84,6 +87,7 @@ impl PspGe {
             tex_cache: TextureCache::new(),
             emitter: Wgp1Emitter::new(),
             sw_raster: SwRasterizer::new(),
+            edram_sync_dirty: false,
         }
     }
 
@@ -95,14 +99,17 @@ impl PspGe {
         self.frame.clear();
         self.tex_cache.clear();
         self.sw_raster.clear_primary([0, 0, 0, 255], 1.0, 0);
+        self.edram_sync_dirty = false;
     }
 
     /// Re-initializes transient host scratch buffers after loading a guest `serde` snapshot.
     pub fn post_load_restore(&mut self) {
         self.internal_scale = clamp_internal_scale(self.internal_scale);
-        self.frame.clear();
-        self.tex_cache.clear();
+        self.frame = GeFrame::with_capacity(4096, 8192);
+        self.tex_cache = TextureCache::new();
+        self.emitter = Wgp1Emitter::new();
         self.sw_raster = SwRasterizer::new();
+        self.edram_sync_dirty = false;
     }
 
     /// Configures the `1×..=4×` internal resolution scale encoded into `SHADER_PSP_GU` Uniform Slot 0.
@@ -131,6 +138,13 @@ impl PspGe {
     /// Clears the staged frame draw batches before processing a new frame's display lists.
     pub fn begin_frame(&mut self) {
         self.frame.clear();
+        self.edram_sync_dirty = false;
+    }
+
+    /// Returns work metrics recorded by the most recent display-list execution step.
+    #[inline]
+    pub const fn last_step_metrics(&self) -> GeStepMetrics {
+        self.dl.last_step_metrics()
     }
 
     /// Resets the session-wide uploaded `xxhash64` texture deduplication cache.
@@ -160,16 +174,21 @@ impl PspGe {
         max_steps: usize,
     ) -> GeListStatus {
         self.dl.start_list(list_addr, stall_addr);
-        self.dl.step_list(
+        let status = self.dl.step_list_with_sw_raster(
             mem,
             &mut self.state,
             &mut self.frame,
             &mut self.tex_cache,
             &mut self.rtt_tracker,
+            Some(&mut self.sw_raster),
             cb,
             self.internal_scale,
             max_steps,
-        )
+        );
+        if self.dl.last_step_metrics().drew_geometry {
+            self.edram_sync_dirty = true;
+        }
+        status
     }
 
     /// Updates a stalled display list's stall address and continues executing.
@@ -181,16 +200,85 @@ impl PspGe {
         max_steps: usize,
     ) -> GeListStatus {
         self.dl.update_stall_addr(new_stall_addr);
-        self.dl.step_list(
+        let status = self.dl.step_list_with_sw_raster(
             mem,
             &mut self.state,
             &mut self.frame,
             &mut self.tex_cache,
             &mut self.rtt_tracker,
+            Some(&mut self.sw_raster),
             cb,
             self.internal_scale,
             max_steps,
-        )
+        );
+        if self.dl.last_step_metrics().drew_geometry {
+            self.edram_sync_dirty = true;
+        }
+        status
+    }
+
+    /// Rasterizes pending `self.frame` geometry via `SwRasterizer` and writes color (`FBP`) and
+    /// 16-bit depth (`ZBP`) back into guest EDRAM so guest CPU readbacks (e.g. `GEBENCH`
+    /// coverage probes) observe accurate pixels deterministically.
+    pub fn flush_sw_to_edram<M: GeMemory>(&mut self, mem: &mut M) {
+        if !self.edram_sync_dirty || self.frame.is_empty() {
+            self.edram_sync_dirty = false;
+            return;
+        }
+        // Seed any non-cleared target from guest EDRAM first so CPU-written pixels are preserved.
+        if self.frame.touches_target(0) && !self.frame.has_color_clear_for(0) {
+            self.sw_raster.seed_color_from_mem(
+                mem,
+                self.rtt_tracker.primary_fbp,
+                self.state.fbw,
+                self.state.fb_psm,
+                0,
+                (PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT),
+            );
+        }
+        for slot in self.rtt_tracker.slots() {
+            if slot.active
+                && self.frame.touches_target(slot.id)
+                && !self.frame.has_color_clear_for(slot.id)
+            {
+                self.sw_raster.seed_color_from_mem(
+                    mem,
+                    slot.fbp,
+                    slot.fbw,
+                    slot.psm,
+                    slot.id,
+                    (slot.width, slot.height),
+                );
+            }
+        }
+
+        self.sw_raster
+            .render_frame(&self.frame, &self.tex_cache, &self.rtt_tracker);
+
+        if self.frame.touches_target(0) {
+            self.sw_raster.writeback_color_to_mem(
+                mem,
+                self.rtt_tracker.primary_fbp,
+                self.state.fbw,
+                self.state.fb_psm,
+                0,
+            );
+        }
+        for slot in self.rtt_tracker.slots() {
+            if slot.active && self.frame.touches_target(slot.id) {
+                self.sw_raster
+                    .writeback_color_to_mem(mem, slot.fbp, slot.fbw, slot.psm, slot.id);
+            }
+        }
+        let z_rt = self
+            .frame
+            .batches
+            .last()
+            .map(|b| b.render_target_id)
+            .unwrap_or(0);
+        self.sw_raster
+            .writeback_depth_to_mem(mem, &self.state, z_rt);
+        self.edram_sync_dirty = false;
     }
 
     /// Notifies the Virtual EDRAM RTT tracker that guest CPU code read from `edram_addr`,

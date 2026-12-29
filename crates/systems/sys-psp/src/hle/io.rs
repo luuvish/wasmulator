@@ -64,6 +64,29 @@ pub struct OpenFileDesc {
     pub flags: u32,
     pub pos: u64,
     pub kind: OpenFileKind,
+    #[serde(default)]
+    pub last_async_result: Option<i64>,
+    #[serde(default)]
+    pub async_priority: i32,
+    #[serde(default)]
+    pub async_callback: Option<(i32, u32)>,
+    #[serde(default)]
+    pub pending_close: bool,
+}
+
+impl OpenFileDesc {
+    fn new(fd: i32, flags: u32, pos: u64, kind: OpenFileKind) -> Self {
+        Self {
+            fd,
+            flags,
+            pos,
+            kind,
+            last_async_result: None,
+            async_priority: 0x20,
+            async_callback: None,
+            pending_close: false,
+        }
+    }
 }
 
 /// Metadata entry yielded by `sceIoDread`.
@@ -119,24 +142,9 @@ impl IoVfsState {
         ms0_dirs.insert(String::from("PSP/SAVEDATA"));
 
         let open_files = vec![
-            OpenFileDesc {
-                fd: 0,
-                flags: PSP_O_RDONLY,
-                pos: 0,
-                kind: OpenFileKind::StdStream,
-            },
-            OpenFileDesc {
-                fd: 1,
-                flags: PSP_O_WRONLY,
-                pos: 0,
-                kind: OpenFileKind::StdStream,
-            },
-            OpenFileDesc {
-                fd: 2,
-                flags: PSP_O_WRONLY,
-                pos: 0,
-                kind: OpenFileKind::StdStream,
-            },
+            OpenFileDesc::new(0, PSP_O_RDONLY, 0, OpenFileKind::StdStream),
+            OpenFileDesc::new(1, PSP_O_WRONLY, 0, OpenFileKind::StdStream),
+            OpenFileDesc::new(2, PSP_O_WRONLY, 0, OpenFileKind::StdStream),
         ];
 
         Self {
@@ -280,14 +288,14 @@ impl IoVfsState {
             };
             let fd = self.next_fd;
             self.next_fd = self.next_fd.saturating_add(1);
-            self.open_files.push(OpenFileDesc {
+            self.open_files.push(OpenFileDesc::new(
                 fd,
                 flags,
-                pos: 0,
-                kind: OpenFileKind::UmdRawBlock {
+                0,
+                OpenFileKind::UmdRawBlock {
                     total_sectors: disc.total_sectors(),
                 },
-            });
+            ));
             return fd;
         }
 
@@ -316,12 +324,12 @@ impl IoVfsState {
                 };
                 let fd = self.next_fd;
                 self.next_fd = self.next_fd.saturating_add(1);
-                self.open_files.push(OpenFileDesc {
+                self.open_files.push(OpenFileDesc::new(
                     fd,
                     flags,
                     pos,
-                    kind: OpenFileKind::Ms0File { rel_path: rel },
-                });
+                    OpenFileKind::Ms0File { rel_path: rel },
+                ));
                 fd
             }
             "umd0" | "disc0" => {
@@ -339,15 +347,15 @@ impl IoVfsState {
                 }
                 let fd = self.next_fd;
                 self.next_fd = self.next_fd.saturating_add(1);
-                self.open_files.push(OpenFileDesc {
+                self.open_files.push(OpenFileDesc::new(
                     fd,
                     flags,
-                    pos: 0,
-                    kind: OpenFileKind::UmdFile {
+                    0,
+                    OpenFileKind::UmdFile {
                         lba: entry.lba,
                         size: u64::from(entry.size),
                     },
-                });
+                ));
                 fd
             }
             "flash0" => {
@@ -359,12 +367,12 @@ impl IoVfsState {
                     let placeholder = b"WMLT-OPEN-FONT-FALLBACK".to_vec();
                     let fd = self.next_fd;
                     self.next_fd = self.next_fd.saturating_add(1);
-                    self.open_files.push(OpenFileDesc {
+                    self.open_files.push(OpenFileDesc::new(
                         fd,
                         flags,
-                        pos: 0,
-                        kind: OpenFileKind::Flash0Virtual { data: placeholder },
-                    });
+                        0,
+                        OpenFileKind::Flash0Virtual { data: placeholder },
+                    ));
                     fd
                 } else {
                     SCE_ERROR_ERRNO_ENOENT
@@ -794,6 +802,110 @@ impl IoVfsState {
             format!("{dev}:/{rel}/")
         };
         0
+    }
+
+    /// Implements `sceIoOpenAsync(path, flags, mode)`.
+    pub fn io_open_async(&mut self, path: &str, flags: u32, umd: Option<&mut UmdDisc>) -> i32 {
+        let fd = self.io_open(path, flags, umd);
+        if fd >= 0 {
+            if let Some(desc) = self.open_files.iter_mut().find(|f| f.fd == fd) {
+                desc.last_async_result = Some(i64::from(fd));
+            }
+        }
+        fd
+    }
+
+    /// Implements `sceIoReadAsync(fd, dst_addr, size)`.
+    pub fn io_read_async(
+        &mut self,
+        fd: i32,
+        dst_addr: u32,
+        size: u32,
+        mem: &mut PspMemory,
+        umd: Option<&mut UmdDisc>,
+    ) -> i32 {
+        if !self.open_files.iter().any(|f| f.fd == fd) {
+            return SCE_ERROR_ERRNO_EBADF;
+        }
+        let n = self.io_read(fd, dst_addr, size, mem, umd);
+        if let Some(desc) = self.open_files.iter_mut().find(|f| f.fd == fd) {
+            desc.last_async_result = Some(i64::from(n));
+        }
+        0
+    }
+
+    /// Implements `sceIoWriteAsync(fd, src_addr, size)`.
+    pub fn io_write_async(&mut self, fd: i32, src_addr: u32, size: u32, mem: &PspMemory) -> i32 {
+        if !self.open_files.iter().any(|f| f.fd == fd) {
+            return SCE_ERROR_ERRNO_EBADF;
+        }
+        let n = self.io_write(fd, src_addr, size, mem);
+        if let Some(desc) = self.open_files.iter_mut().find(|f| f.fd == fd) {
+            desc.last_async_result = Some(i64::from(n));
+        }
+        0
+    }
+
+    /// Implements `sceIoLseekAsync` / `sceIoLseek32Async`.
+    pub fn io_lseek_async(&mut self, fd: i32, offset: i64, whence: i32) -> i32 {
+        if !self.open_files.iter().any(|f| f.fd == fd) {
+            return SCE_ERROR_ERRNO_EBADF;
+        }
+        let pos = self.io_lseek(fd, offset, whence);
+        if let Some(desc) = self.open_files.iter_mut().find(|f| f.fd == fd) {
+            desc.last_async_result = Some(pos);
+        }
+        0
+    }
+
+    /// Implements `sceIoCloseAsync(fd)` (defers descriptor removal until `WaitAsync`/`PollAsync`).
+    pub fn io_close_async(&mut self, fd: i32) -> i32 {
+        let Some(desc) = self.open_files.iter_mut().find(|f| f.fd == fd) else {
+            return SCE_ERROR_ERRNO_EBADF;
+        };
+        desc.pending_close = fd >= 3;
+        desc.last_async_result = Some(0);
+        0
+    }
+
+    /// Implements `sceIoWaitAsync`, `sceIoWaitAsyncCB`, and `sceIoPollAsync`.
+    pub fn io_wait_async(&mut self, fd: i32, res_addr: u32, mem: &mut PspMemory) -> i32 {
+        let Some(pos) = self.open_files.iter().position(|f| f.fd == fd) else {
+            return SCE_ERROR_ERRNO_EBADF;
+        };
+        let result = self.open_files[pos].last_async_result.take().unwrap_or(0);
+        let should_close = self.open_files[pos].pending_close;
+        if res_addr != 0 {
+            mem.write32(res_addr, result as u32);
+            mem.write32(res_addr.wrapping_add(4), (result >> 32) as u32);
+        }
+        if should_close {
+            self.open_files.remove(pos);
+        }
+        0
+    }
+
+    /// Implements `sceIoChangeAsyncPriority(fd, priority)`.
+    pub fn io_change_async_priority(&mut self, fd: i32, priority: i32) -> i32 {
+        if fd == -1 {
+            return 0;
+        }
+        if let Some(desc) = self.open_files.iter_mut().find(|f| f.fd == fd) {
+            desc.async_priority = priority;
+            0
+        } else {
+            SCE_ERROR_ERRNO_EBADF
+        }
+    }
+
+    /// Implements `sceIoSetAsyncCallback(fd, cbid, argp)`.
+    pub fn io_set_async_callback(&mut self, fd: i32, cbid: i32, argp: u32) -> i32 {
+        if let Some(desc) = self.open_files.iter_mut().find(|f| f.fd == fd) {
+            desc.async_callback = (cbid >= 0).then_some((cbid, argp));
+            0
+        } else {
+            SCE_ERROR_ERRNO_EBADF
+        }
     }
 
     /// Returns current `sceUmdGetDriveStat` flags.

@@ -550,9 +550,13 @@ impl Machine for PspMachine {
             .hle
             .ctrl
             .update_from_input(ctx.input, now_us as u32, &self.config);
+        if self.bus.hle.poll_ctrl_read_waiters(&mut self.bus.mem) {
+            self.bus.hle.threads.reschedule(self.cpu.state_mut());
+        }
         self.bus.ge.begin_frame();
         self.bus.hle.display.drew_ge_this_frame = false;
         self.bus.hle.display.in_vblank = false;
+        self.bus.hle.pending_hle_cycles = 0;
         self.bus.mem.edram_cpu_written = false;
 
         let frame_us = self.next_frame_duration_us();
@@ -607,7 +611,10 @@ impl Machine for PspMachine {
             };
 
             let ran_u64 = u64::from(ran.max(1));
-            total_cycles = total_cycles.saturating_add(ran_u64);
+            let hle_extra = core::mem::take(&mut self.bus.hle.pending_hle_cycles);
+            total_cycles = total_cycles
+                .saturating_add(ran_u64)
+                .saturating_add(hle_extra);
             total_instrs = total_instrs.saturating_add(ran_u64);
             self.bus.hle.threads.advance_cycles(ran_u64, cpu_mhz);
 
@@ -638,15 +645,22 @@ impl Machine for PspMachine {
             self.bus.hle.threads.reschedule(self.cpu.state_mut());
         }
 
-        // Emit deterministic WGP1 `SHADER_PSP_GU` command stream when host provides a buffer.
-        if let Some(gpu_buf) = ctx.gpu_commands.as_deref_mut() {
-            self.bus.ge.emit_gpu_commands(gpu_buf);
-            self.last_gpu_cmd_count = gpu_buf.command_count();
-            self.last_gpu_cmd_bytes = if gpu_buf.is_empty() {
-                0
+        // Emit deterministic WGP1 `SHADER_PSP_GU` command stream only on presented frames so
+        // fast-forward / skipped frames never advance `TextureCache` uploaded hashes while the
+        // host renderer skips submitting the `UploadTexture` commands.
+        if ctx.present_video {
+            if let Some(gpu_buf) = ctx.gpu_commands.as_deref_mut() {
+                self.bus.ge.emit_gpu_commands(gpu_buf);
+                self.last_gpu_cmd_count = gpu_buf.command_count();
+                self.last_gpu_cmd_bytes = if gpu_buf.is_empty() {
+                    0
+                } else {
+                    gpu_buf.len() as u32
+                };
             } else {
-                gpu_buf.len() as u32
-            };
+                self.last_gpu_cmd_count = 0;
+                self.last_gpu_cmd_bytes = 0;
+            }
         } else {
             self.last_gpu_cmd_count = 0;
             self.last_gpu_cmd_bytes = 0;

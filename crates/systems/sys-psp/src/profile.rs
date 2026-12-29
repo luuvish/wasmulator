@@ -288,7 +288,7 @@ static PSP_MEDIA_SLOTS: &[MediaSlotDescriptor] = &[
         extensions: &[".iso", ".cso", ".pbp", ".elf", ".prx"],
         writable: false,
         required: false,
-        hot_swappable: true,
+        hot_swappable: false,
     },
     MediaSlotDescriptor {
         slot_id: media_slots::MEMORY_STICK,
@@ -369,6 +369,7 @@ mod tests {
         assert_eq!(PSP_DESCRIPTOR.media_slots[0].slot_id, media_slots::UMD_DISC);
         assert!(!PSP_DESCRIPTOR.media_slots[0].required);
         assert!(!PSP_DESCRIPTOR.media_slots[0].writable);
+        assert!(!PSP_DESCRIPTOR.media_slots[0].hot_swappable);
         assert_eq!(
             PSP_DESCRIPTOR.media_slots[0].extensions,
             &[".iso", ".cso", ".pbp", ".elf", ".prx"]
