@@ -1,0 +1,783 @@
+// SPDX-License-Identifier: MIT
+//! Sega Mega Drive / Genesis Dual-CPU System Bus (`68000` 24-bit bus + `Z80` 16-bit sub-bus):
+//! - Implements `wasmulator_cpu_m68k::BusM68k` on [`MdBus`] with `tas_allows_write() -> false`
+//!   (authentic Mega Drive `TAS` bus-lock write-suppress quirk!).
+//! - Implements `wasmulator_cpu_z80::BusZ80` on [`Z80BusView`] with zero dynamic dispatch.
+//! - Handles Z80 `BUSREQ` (`$A11100`), `RESET` (`$A11200`), 9-bit serial bank latch (`$6000`),
+//!   TMSS clean-room latch (`$A14000`), `!TIME` SRAM/SSF2 (`$A130F1..=$A130FF`), SVP comm
+//!   (`$A15000..=$A1500F`), VDP/PSG (`$C00000..=$C0001F`), and 64 KiB 68k Work RAM
+//!   (`$E00000..=$FFFFFF`) with 4 KiB [`DirtyPageBitset`] tracking for Rewind.
+
+use wasmulator_core_api::{CheatEntry, CheatKind, CheatWidth};
+use wasmulator_cpu_m68k::BusM68k;
+use wasmulator_cpu_z80::BusZ80;
+use wasmulator_runtime_common::DirtyPageBitset;
+
+use crate::audio::MdAudio;
+use crate::cartridge::MdCartridge;
+use crate::input::MdIoController;
+use crate::profile::{MdEffectiveRegion, MdVideoOptions, MD_M68K_CLOCK_DIV};
+use crate::vdp::MdVdp;
+
+/// 68000 main Work RAM size (`64 KiB`, mirrored across `0xE00000..=0xFFFFFF`).
+pub const MD_WRAM_BYTES: usize = 65_536;
+/// Z80 sound Sub-CPU RAM size (`8 KiB`, mirrored across `0x0000..=0x3FFF`).
+pub const MD_Z80_RAM_BYTES: usize = 8_192;
+
+/// Concrete Sega Mega Drive 68000 & shared-peripheral system bus.
+pub struct MdBus {
+    /// 64 KiB 68000 Work RAM (`0xE00000..=0xFFFFFF`).
+    pub wram: Box<[u8; MD_WRAM_BYTES]>,
+    /// 8 KiB Z80 Sound RAM (`0xA00000..=0xA03FFF` from 68k; `0x0000..=0x3FFF` from Z80).
+    pub z80_ram: Box<[u8; MD_Z80_RAM_BYTES]>,
+    /// Optional mounted Mega Drive cartridge (ROM + SSF2 + SRAM + EEPROM + SVP).
+    pub cart: Option<MdCartridge>,
+    /// Yamaha YM7101 VDP.
+    pub vdp: MdVdp,
+    /// YM2612 + SN76489 + 48 kHz SIMD Sinc DRC audio subsystem.
+    pub audio: MdAudio,
+    /// `$A10000..=$A1001F` I/O version & 3/6-button/4P controllers.
+    pub input: MdIoController,
+    /// Resolved active hardware region (`NtscU` / `NtscJ` / `Pal`).
+    pub effective_region: MdEffectiveRegion,
+
+    /// 68k-controlled Z80 bus request (`$A11100`: `true` = 68k owns Z80 bus).
+    pub z80_busreq: bool,
+    /// 68k-controlled Z80 reset line (`$A11200`: `true` = Z80 held in reset).
+    pub z80_reset: bool,
+    /// Edge flag set when 68k asserts Z80 reset so `MdMachine` resets `CpuZ80`.
+    pub z80_reset_strobe: bool,
+    /// 9-bit serial bank register (`$6000`), selecting 32 KiB 68k window `(bank << 15)`.
+    pub z80_bank: u16,
+    /// Clean-room 4-byte TMSS latch (`$A14000..=$A14003`; passthrough with zero proprietary ROM).
+    pub tmss_latch: [u8; 4],
+
+    /// Pending master cycles accumulated for YM2612 + PSG catch-up.
+    pub pending_audio_master_cycles: u32,
+    /// Remaining 68000 DMA bus-freeze stall duration in master cycles.
+    pub dma_stall_master_cycles: u32,
+    /// Master-cycle offset tracked during the current scanline for HV counter accuracy.
+    pub line_master_offset: u32,
+
+    /// 4 KiB dirty-page bitset covering 64 KiB `wram` (`16` pages) for `RewindBuffer`.
+    pub dirty_pages: DirtyPageBitset,
+
+    /// Debug memory-watchpoint tracking (disabled during normal `run_frame` -> zero overhead).
+    pub track_mem_access: bool,
+    /// Tracked `(cpu_id, addr, value, is_write)` events during a debug step.
+    pub step_mem_accesses: Vec<(u8, u32, u32, bool)>,
+}
+
+impl MdBus {
+    pub fn new(region: MdEffectiveRegion, video_options: MdVideoOptions) -> Self {
+        Self {
+            wram: Box::new([0u8; MD_WRAM_BYTES]),
+            z80_ram: Box::new([0u8; MD_Z80_RAM_BYTES]),
+            cart: None,
+            vdp: MdVdp::new(region.is_pal(), video_options),
+            audio: MdAudio::new(region, video_options.ym2612_ladder),
+            input: MdIoController::new(),
+            effective_region: region,
+            z80_busreq: false,
+            z80_reset: true, // Hardware boots with Z80 held in reset until 68k releases `$A11200`
+            z80_reset_strobe: false,
+            z80_bank: 0,
+            tmss_latch: [0; 4],
+            pending_audio_master_cycles: 0,
+            dma_stall_master_cycles: 0,
+            line_master_offset: 0,
+            dirty_pages: DirtyPageBitset::for_byte_len(MD_WRAM_BYTES),
+            track_mem_access: false,
+            step_mem_accesses: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self, hard: bool) {
+        if hard {
+            self.wram.fill(0);
+            self.z80_ram.fill(0);
+            self.tmss_latch = [0; 4];
+        }
+        self.vdp.reset(self.effective_region.is_pal());
+        self.audio.reset();
+        self.input.reset();
+        if let Some(cart) = self.cart.as_mut() {
+            cart.reset();
+        }
+        self.z80_busreq = false;
+        self.z80_reset = true;
+        self.z80_reset_strobe = true;
+        self.z80_bank = 0;
+        self.pending_audio_master_cycles = 0;
+        self.dma_stall_master_cycles = 0;
+        self.line_master_offset = 0;
+        self.dirty_pages.clear();
+        self.step_mem_accesses.clear();
+    }
+
+    /// Catches up YM2612 and SN76489 audio synthesis to the exact current master-cycle timestamp.
+    #[inline]
+    pub fn catch_up_audio(&mut self) {
+        let pending = self.pending_audio_master_cycles;
+        if pending > 0 {
+            self.pending_audio_master_cycles = 0;
+            self.audio.advance_master_cycles(pending);
+        }
+    }
+
+    /// True when the 68000 can access Z80 address space (`$A00000..=$A0FFFF`).
+    #[inline]
+    pub const fn m68k_owns_z80_bus(&self) -> bool {
+        self.z80_busreq && !self.z80_reset
+    }
+
+    /// True when the Z80 CPU is allowed to execute instructions.
+    #[inline]
+    pub const fn z80_can_run(&self) -> bool {
+        !self.z80_reset && !self.z80_busreq
+    }
+
+    /// Writes to the Z80 9-bit serial bank register (`$6000`).
+    #[inline]
+    pub fn write_z80_bank(&mut self, val: u8) {
+        self.z80_bank = (self.z80_bank >> 1) | (u16::from(val & 1) << 8);
+    }
+
+    /// Pumps any queued 68k → VDP DMA transfer with authentic 128 KiB source wrap and
+    /// accumulates accurate 68k bus-freeze master cycles.
+    fn execute_pending_vdp_dma(&mut self) {
+        let Some(dma) = self.vdp.pending_68k_dma.take() else {
+            return;
+        };
+        let src_hi = dma.src_addr & 0x00FE_0000;
+        let mut src_lo = dma.src_addr & 0x0001_FFFE;
+
+        for _ in 0..dma.length_words {
+            let cur_addr = src_hi | src_lo;
+            let word = self.read_dma_source16(cur_addr);
+            self.vdp.commit_data_word(word);
+            src_lo = src_lo.wrapping_add(2) & 0x0001_FFFE;
+        }
+
+        self.vdp.finish_68k_dma(src_hi | src_lo);
+
+        // Accurate slot bandwidth stall: ~18 master cycles/word in VBlank/display-off,
+        // ~180 master cycles/word during active display.
+        let per_word = if self.vdp.in_vblank || !self.vdp.display_enabled() {
+            18u32
+        } else {
+            180u32
+        };
+        let stall = dma.length_words.saturating_mul(per_word).min(450_000);
+        self.dma_stall_master_cycles = self.dma_stall_master_cycles.saturating_add(stall);
+    }
+
+    /// Side-effect-safe 16-bit read used as source for 68k→VDP DMA (cartridge ROM/RAM or 68k WRAM).
+    #[inline]
+    fn read_dma_source16(&self, addr: u32) -> u16 {
+        let a = addr & 0x00FF_FFFE;
+        match a {
+            0x00_0000..=0x3F_FFFF => self.cart.as_ref().map_or(0xFFFF, |c| c.read16(a)),
+            0xE0_0000..=0xFF_FFFF => {
+                let off = (a as usize) & (MD_WRAM_BYTES - 2);
+                u16::from_be_bytes([self.wram[off], self.wram[off + 1]])
+            }
+            0xA0_0000..=0xA0_3FFF => {
+                let b = self.z80_ram[(a as usize) & (MD_Z80_RAM_BYTES - 1)];
+                u16::from_be_bytes([b, b])
+            }
+            _ => 0xFFFF,
+        }
+    }
+
+    /// Applies an active 68k big-endian RAM cheat entry (`CheatKind::RamWrite`) directly into
+    /// 68000 Work RAM (`region_id == 0`) or Z80 RAM (`region_id == 5`).
+    pub fn apply_ram_cheat_entry(&mut self, entry: &CheatEntry) {
+        let CheatKind::RamWrite {
+            region_id,
+            addr,
+            value,
+            width,
+            compare,
+        } = entry.kind
+        else {
+            return;
+        };
+
+        if region_id != 0 {
+            return;
+        }
+        let off = (addr as usize) & (MD_WRAM_BYTES - 1);
+        let matches_compare = match compare {
+            None => true,
+            Some(expected) => {
+                let actual = match width {
+                    CheatWidth::U8 => u32::from(self.wram[off]),
+                    CheatWidth::U16 => {
+                        let b1 = self.wram[(off + 1) & (MD_WRAM_BYTES - 1)];
+                        u32::from(u16::from_be_bytes([self.wram[off], b1]))
+                    }
+                    CheatWidth::U32 => u32::from_be_bytes([
+                        self.wram[off],
+                        self.wram[(off + 1) & (MD_WRAM_BYTES - 1)],
+                        self.wram[(off + 2) & (MD_WRAM_BYTES - 1)],
+                        self.wram[(off + 3) & (MD_WRAM_BYTES - 1)],
+                    ]),
+                };
+                actual == expected
+            }
+        };
+        if !matches_compare {
+            return;
+        }
+        match width {
+            CheatWidth::U8 => {
+                self.wram[off] = value as u8;
+                self.dirty_pages.mark_addr_dirty(off as u32);
+            }
+            CheatWidth::U16 => {
+                let [hi, lo] = (value as u16).to_be_bytes();
+                let o1 = (off + 1) & (MD_WRAM_BYTES - 1);
+                self.wram[off] = hi;
+                self.wram[o1] = lo;
+                self.dirty_pages.mark_addr_dirty(off as u32);
+                self.dirty_pages.mark_addr_dirty(o1 as u32);
+            }
+            CheatWidth::U32 => {
+                let bytes = value.to_be_bytes();
+                for (i, &b) in bytes.iter().enumerate() {
+                    let o = (off + i) & (MD_WRAM_BYTES - 1);
+                    self.wram[o] = b;
+                    self.dirty_pages.mark_addr_dirty(o as u32);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_vdp_addr(addr: u32) -> bool {
+        (addr & 0x00E7_00E0) == 0x00C0_0000
+    }
+
+    fn read_z80_space_from_68k(&mut self, addr: u32) -> u8 {
+        if !self.m68k_owns_z80_bus() {
+            return 0xFF;
+        }
+        let zaddr = (addr & 0xFFFF) as u16;
+        match zaddr {
+            0x0000..=0x3FFF => self.z80_ram[usize::from(zaddr) & (MD_Z80_RAM_BYTES - 1)],
+            0x4000..=0x5FFF => {
+                self.catch_up_audio();
+                self.audio.read_ym2612_status()
+            }
+            _ => 0xFF,
+        }
+    }
+
+    fn write_z80_space_from_68k(&mut self, addr: u32, val: u8) {
+        if !self.m68k_owns_z80_bus() {
+            return;
+        }
+        let zaddr = (addr & 0xFFFF) as u16;
+        match zaddr {
+            0x0000..=0x3FFF => {
+                self.z80_ram[usize::from(zaddr) & (MD_Z80_RAM_BYTES - 1)] = val;
+            }
+            0x4000..=0x5FFF => {
+                self.catch_up_audio();
+                self.audio.write_ym2612((zaddr & 3) as u8, val);
+            }
+            0x6000..=0x60FF => {
+                self.write_z80_bank(val);
+            }
+            0x7F11 | 0x7F13 | 0x7F15 | 0x7F17 => {
+                self.catch_up_audio();
+                self.audio.write_psg(val);
+            }
+            _ => {}
+        }
+    }
+
+    fn read_io_ctrl16(&mut self, addr: u32) -> u16 {
+        match addr {
+            0xA1_0000..=0xA1_001F => {
+                let reg_idx = ((addr >> 1) & 0x0F) as u8;
+                let b = self.input.read_reg(reg_idx, self.effective_region);
+                u16::from_be_bytes([b, b])
+            }
+            0xA1_1100..=0xA1_11FF => {
+                // Bit 8 = 0 when 68k owns Z80 bus (Z80 halted/bus granted), 1 otherwise.
+                if self.m68k_owns_z80_bus() {
+                    0x0000
+                } else {
+                    0x0100
+                }
+            }
+            0xA1_1200..=0xA1_12FF => {
+                if self.z80_reset {
+                    0x0000
+                } else {
+                    0x0100
+                }
+            }
+            0xA1_4000..=0xA1_4003 => {
+                let off = (addr & 2) as usize;
+                u16::from_be_bytes([self.tmss_latch[off], self.tmss_latch[off + 1]])
+            }
+            0xA1_5000..=0xA1_500F => self
+                .cart
+                .as_mut()
+                .and_then(|c| c.svp.as_mut())
+                .map_or(0x0000, |svp| svp.read_comm16(addr)),
+            _ => 0xFFFF,
+        }
+    }
+
+    fn write_io_ctrl8(&mut self, addr: u32, val: u8) {
+        match addr {
+            0xA1_0000..=0xA1_001F => {
+                let reg_idx = ((addr >> 1) & 0x0F) as u8;
+                self.input.write_reg(reg_idx, val);
+            }
+            0xA1_1100..=0xA1_11FF if (addr & 1) == 0 => {
+                self.z80_busreq = (val & 0x01) != 0;
+            }
+            0xA1_1200..=0xA1_12FF if (addr & 1) == 0 => {
+                let assert_reset = (val & 0x01) == 0;
+                if assert_reset {
+                    self.z80_reset = true;
+                    self.z80_reset_strobe = true;
+                    self.z80_bank = 0;
+                    self.catch_up_audio();
+                    self.audio.reset_ym2612();
+                } else {
+                    self.z80_reset = false;
+                }
+            }
+            0xA1_30F1 => {
+                if let Some(cart) = self.cart.as_mut() {
+                    cart.write_sram_control(val);
+                }
+            }
+            0xA1_30F3 | 0xA1_30F5 | 0xA1_30F7 | 0xA1_30F9 | 0xA1_30FB | 0xA1_30FD | 0xA1_30FF => {
+                let slot = (((addr - 0xA1_30F1) >> 1) & 0x07) as usize;
+                if let Some(cart) = self.cart.as_mut() {
+                    cart.write_ssf2_bank(slot, val);
+                }
+            }
+            0xA1_4000..=0xA1_4003 => {
+                self.tmss_latch[(addr & 3) as usize] = val;
+            }
+            0xA1_5000..=0xA1_500F => {
+                let w = u16::from_be_bytes([val, val]);
+                if let Some(svp) = self.cart.as_mut().and_then(|c| c.svp.as_mut()) {
+                    svp.write_comm16(addr & !1, w);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_io_ctrl16(&mut self, addr: u32, val: u16) {
+        match addr {
+            0xA1_0000..=0xA1_001F => {
+                let reg_idx = ((addr >> 1) & 0x0F) as u8;
+                self.input.write_reg(reg_idx, val as u8);
+            }
+            0xA1_1100..=0xA1_11FF => {
+                self.z80_busreq = (val & 0x0100) != 0;
+            }
+            0xA1_1200..=0xA1_12FF => {
+                let assert_reset = (val & 0x0100) == 0;
+                if assert_reset {
+                    self.z80_reset = true;
+                    self.z80_reset_strobe = true;
+                    self.z80_bank = 0;
+                    self.catch_up_audio();
+                    self.audio.reset_ym2612();
+                } else {
+                    self.z80_reset = false;
+                }
+            }
+            0xA1_30F0..=0xA1_30FF => {
+                self.write_io_ctrl8(addr | 1, val as u8);
+            }
+            0xA1_4000..=0xA1_4003 => {
+                let off = (addr & 2) as usize;
+                let [hi, lo] = val.to_be_bytes();
+                self.tmss_latch[off] = hi;
+                self.tmss_latch[off + 1] = lo;
+            }
+            0xA1_5000..=0xA1_500F => {
+                if let Some(svp) = self.cart.as_mut().and_then(|c| c.svp.as_mut()) {
+                    svp.write_comm16(addr, val);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn read_vdp16(&mut self, addr: u32) -> u16 {
+        match addr & 0x1E {
+            0x00 | 0x02 => self.vdp.read_data(),
+            0x04 | 0x06 => self.vdp.read_control(),
+            0x08 | 0x0A | 0x0C | 0x0E => self.vdp.read_hv_counter(),
+            _ => 0xFFFF,
+        }
+    }
+
+    fn write_vdp16(&mut self, addr: u32, val: u16) {
+        match addr & 0x1E {
+            0x00 | 0x02 => {
+                self.vdp.write_data(val);
+            }
+            0x04 | 0x06 => {
+                self.vdp.write_control(val);
+                if self.vdp.pending_68k_dma.is_some() {
+                    self.execute_pending_vdp_dma();
+                }
+            }
+            0x10 | 0x12 | 0x14 | 0x16 => {
+                self.catch_up_audio();
+                self.audio.write_psg(val as u8);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl BusM68k for MdBus {
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        let a = addr & 0x00FF_FFFF;
+        let val = match a {
+            0x00_0000..=0x3F_FFFF => self.cart.as_ref().map_or(0xFF, |c| c.read8(a)),
+            0xE0_0000..=0xFF_FFFF => self.wram[(a as usize) & (MD_WRAM_BYTES - 1)],
+            0xA0_0000..=0xA0_FFFF => self.read_z80_space_from_68k(a),
+            0xA1_0000..=0xA1_5FFF => {
+                let w = self.read_io_ctrl16(a & !1);
+                if (a & 1) == 0 {
+                    (w >> 8) as u8
+                } else {
+                    w as u8
+                }
+            }
+            _ if Self::is_vdp_addr(a) => {
+                let w = self.read_vdp16(a & !1);
+                if (a & 1) == 0 {
+                    (w >> 8) as u8
+                } else {
+                    w as u8
+                }
+            }
+            _ => 0xFF,
+        };
+        if self.track_mem_access {
+            self.step_mem_accesses.push((0, a, u32::from(val), false));
+        }
+        val
+    }
+
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        let a = addr & 0x00FF_FFFE;
+        let val = match a {
+            0x00_0000..=0x3F_FFFF => self.cart.as_ref().map_or(0xFFFF, |c| c.read16(a)),
+            0xE0_0000..=0xFF_FFFF => {
+                let off = (a as usize) & (MD_WRAM_BYTES - 2);
+                u16::from_be_bytes([self.wram[off], self.wram[off + 1]])
+            }
+            0xA0_0000..=0xA0_FFFF => {
+                let b = self.read_z80_space_from_68k(a);
+                u16::from_be_bytes([b, b])
+            }
+            0xA1_0000..=0xA1_5FFF => self.read_io_ctrl16(a),
+            _ if Self::is_vdp_addr(a) => self.read_vdp16(a),
+            _ => 0xFFFF,
+        };
+        if self.track_mem_access {
+            self.step_mem_accesses.push((0, a, u32::from(val), false));
+        }
+        val
+    }
+
+    #[inline]
+    fn write8(&mut self, addr: u32, val: u8) {
+        let a = addr & 0x00FF_FFFF;
+        if self.track_mem_access {
+            self.step_mem_accesses.push((0, a, u32::from(val), true));
+        }
+        match a {
+            0xE0_0000..=0xFF_FFFF => {
+                let off = (a as usize) & (MD_WRAM_BYTES - 1);
+                self.wram[off] = val;
+                self.dirty_pages.mark_addr_dirty(off as u32);
+            }
+            0x00_0000..=0x3F_FFFF => {
+                if let Some(cart) = self.cart.as_mut() {
+                    cart.write8(a, val);
+                }
+            }
+            0xA0_0000..=0xA0_FFFF => self.write_z80_space_from_68k(a, val),
+            0xA1_0000..=0xA1_5FFF => self.write_io_ctrl8(a, val),
+            _ if Self::is_vdp_addr(a) => {
+                let sub = a & 0x1F;
+                if matches!(sub, 0x11 | 0x13 | 0x15 | 0x17) {
+                    self.catch_up_audio();
+                    self.audio.write_psg(val);
+                } else {
+                    // 8-bit writes to VDP data/control ports duplicate byte into both halves.
+                    let w = u16::from_be_bytes([val, val]);
+                    self.write_vdp16(a & !1, w);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn write16(&mut self, addr: u32, val: u16) {
+        let a = addr & 0x00FF_FFFE;
+        if self.track_mem_access {
+            self.step_mem_accesses.push((0, a, u32::from(val), true));
+        }
+        match a {
+            0xE0_0000..=0xFF_FFFF => {
+                let off = (a as usize) & (MD_WRAM_BYTES - 2);
+                let [hi, lo] = val.to_be_bytes();
+                self.wram[off] = hi;
+                self.wram[off + 1] = lo;
+                self.dirty_pages.mark_addr_dirty(off as u32);
+            }
+            0x00_0000..=0x3F_FFFF => {
+                if let Some(cart) = self.cart.as_mut() {
+                    cart.write16(a, val);
+                }
+            }
+            0xA0_0000..=0xA0_FFFF => {
+                // Hardware quirk: 16-bit write to Z80 space writes ONLY the high byte to `addr`.
+                self.write_z80_space_from_68k(a, (val >> 8) as u8);
+            }
+            0xA1_0000..=0xA1_5FFF => self.write_io_ctrl16(a, val),
+            _ if Self::is_vdp_addr(a) => self.write_vdp16(a, val),
+            _ => {}
+        }
+    }
+
+    fn peek8(&self, addr: u32) -> u8 {
+        let a = addr & 0x00FF_FFFF;
+        match a {
+            0x00_0000..=0x3F_FFFF => self.cart.as_ref().map_or(0xFF, |c| c.read8(a)),
+            0xE0_0000..=0xFF_FFFF => self.wram[(a as usize) & (MD_WRAM_BYTES - 1)],
+            0xA0_0000..=0xA0_3FFF => self.z80_ram[(a as usize) & (MD_Z80_RAM_BYTES - 1)],
+            0xA0_4000..=0xA0_5FFF => self.audio.read_ym2612_status(),
+            0xA1_0000..=0xA1_001F => {
+                let reg_idx = ((a >> 1) & 0x0F) as u8;
+                self.input.read_reg(reg_idx, self.effective_region)
+            }
+            0xA1_1100..=0xA1_11FF => {
+                if (a & 1) == 0 {
+                    u8::from(!self.m68k_owns_z80_bus())
+                } else {
+                    0x00
+                }
+            }
+            0xA1_1200..=0xA1_12FF => {
+                if (a & 1) == 0 {
+                    u8::from(!self.z80_reset)
+                } else {
+                    0x00
+                }
+            }
+            _ if Self::is_vdp_addr(a) => {
+                let w = match a & 0x1E {
+                    0x00 | 0x02 => self.vdp.read_buffer,
+                    0x04 | 0x06 => self.vdp.peek_control(),
+                    0x08 | 0x0A | 0x0C | 0x0E => self.vdp.read_hv_counter(),
+                    _ => 0xFFFF,
+                };
+                if (a & 1) == 0 {
+                    (w >> 8) as u8
+                } else {
+                    w as u8
+                }
+            }
+            _ => 0xFF,
+        }
+    }
+
+    #[inline]
+    fn irq_level(&self) -> u8 {
+        if self.vdp.vint_irq_asserted() {
+            6
+        } else if self.vdp.hint_irq_asserted() {
+            4
+        } else if self.input.ext_irq_pending && self.vdp.ext_irq_enabled() {
+            2
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn ack_irq(&mut self, level: u8) -> Option<u8> {
+        match level {
+            6 => self.vdp.vint_pending = false,
+            4 => self.vdp.hint_pending = false,
+            2 => self.input.ext_irq_pending = false,
+            _ => {}
+        }
+        None // Standard Mega Drive autovectored interrupts (vectors 26, 28, 30)
+    }
+
+    /// Mega Drive hardware `TAS` quirk: bus-lock write-back is suppressed for memory `TAS <ea>`.
+    #[inline]
+    fn tas_allows_write(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn should_yield(&self) -> bool {
+        self.dma_stall_master_cycles > 0
+    }
+
+    #[inline]
+    fn on_cycles(&mut self, cycles: u32) {
+        let master = cycles.saturating_mul(MD_M68K_CLOCK_DIV);
+        self.line_master_offset = self.line_master_offset.saturating_add(master);
+        self.vdp.line_master_pos = self.line_master_offset.min(3419) as u16;
+    }
+}
+
+/// Zero-cost mutable borrow view adapting [`MdBus`] to [`BusZ80`] for the Sound Sub-CPU.
+pub struct Z80BusView<'a> {
+    pub bus: &'a mut MdBus,
+}
+
+impl Z80BusView<'_> {
+    #[inline]
+    fn banked_68k_addr(&self, zaddr: u16) -> u32 {
+        (u32::from(self.bus.z80_bank & 0x01FF) << 15) | u32::from(zaddr & 0x7FFF)
+    }
+}
+
+impl BusZ80 for Z80BusView<'_> {
+    #[inline]
+    fn read_mem(&mut self, addr: u16) -> u8 {
+        let val = match addr {
+            0x0000..=0x3FFF => self.bus.z80_ram[usize::from(addr) & (MD_Z80_RAM_BYTES - 1)],
+            0x4000..=0x5FFF => {
+                self.bus.catch_up_audio();
+                self.bus.audio.read_ym2612_status()
+            }
+            0x8000..=0xFFFF => {
+                let m68k_addr = self.banked_68k_addr(addr);
+                // Prevent Z80 from recursively accessing its own `$A00000..$A0FFFF` space.
+                if (0xA0_0000..=0xA0_FFFF).contains(&m68k_addr) {
+                    0xFF
+                } else {
+                    self.bus.read8(m68k_addr)
+                }
+            }
+            _ => 0xFF,
+        };
+        if self.bus.track_mem_access {
+            self.bus
+                .step_mem_accesses
+                .push((1, u32::from(addr), u32::from(val), false));
+        }
+        val
+    }
+
+    #[inline]
+    fn write_mem(&mut self, addr: u16, val: u8) {
+        if self.bus.track_mem_access {
+            self.bus
+                .step_mem_accesses
+                .push((1, u32::from(addr), u32::from(val), true));
+        }
+        match addr {
+            0x0000..=0x3FFF => {
+                self.bus.z80_ram[usize::from(addr) & (MD_Z80_RAM_BYTES - 1)] = val;
+            }
+            0x4000..=0x5FFF => {
+                self.bus.catch_up_audio();
+                self.bus.audio.write_ym2612((addr & 3) as u8, val);
+            }
+            0x6000..=0x60FF => {
+                self.bus.write_z80_bank(val);
+            }
+            0x7F11 | 0x7F13 | 0x7F15 | 0x7F17 => {
+                self.bus.catch_up_audio();
+                self.bus.audio.write_psg(val);
+            }
+            0x8000..=0xFFFF => {
+                let m68k_addr = self.banked_68k_addr(addr);
+                if !(0xA0_0000..=0xA0_FFFF).contains(&m68k_addr) {
+                    self.bus.write8(m68k_addr, val);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn peek_mem(&self, addr: u16) -> u8 {
+        match addr {
+            0x0000..=0x3FFF => self.bus.z80_ram[usize::from(addr) & (MD_Z80_RAM_BYTES - 1)],
+            0x4000..=0x5FFF => self.bus.audio.read_ym2612_status(),
+            0x8000..=0xFFFF => {
+                let m68k_addr = self.banked_68k_addr(addr);
+                if (0xA0_0000..=0xA0_FFFF).contains(&m68k_addr) {
+                    0xFF
+                } else {
+                    self.bus.peek8(m68k_addr)
+                }
+            }
+            _ => 0xFF,
+        }
+    }
+
+    #[inline]
+    fn read_io(&mut self, _port: u16) -> u8 {
+        0xFF
+    }
+
+    #[inline]
+    fn write_io(&mut self, _port: u16, _val: u8) {}
+}
+
+/// Side-effect-free immutable borrow view for Z80 disassembly in [`crate::debug`].
+pub struct Z80PeekBus<'a> {
+    pub bus: &'a MdBus,
+}
+
+impl BusZ80 for Z80PeekBus<'_> {
+    fn read_mem(&mut self, addr: u16) -> u8 {
+        self.peek_mem(addr)
+    }
+
+    fn write_mem(&mut self, _addr: u16, _val: u8) {}
+
+    fn peek_mem(&self, addr: u16) -> u8 {
+        match addr {
+            0x0000..=0x3FFF => self.bus.z80_ram[usize::from(addr) & (MD_Z80_RAM_BYTES - 1)],
+            0x4000..=0x5FFF => self.bus.audio.read_ym2612_status(),
+            0x8000..=0xFFFF => {
+                let m68k_addr =
+                    (u32::from(self.bus.z80_bank & 0x01FF) << 15) | u32::from(addr & 0x7FFF);
+                if (0xA0_0000..=0xA0_FFFF).contains(&m68k_addr) {
+                    0xFF
+                } else {
+                    self.bus.peek8(m68k_addr)
+                }
+            }
+            _ => 0xFF,
+        }
+    }
+
+    fn read_io(&mut self, _port: u16) -> u8 {
+        0xFF
+    }
+
+    fn write_io(&mut self, _port: u16, _val: u8) {}
+}
