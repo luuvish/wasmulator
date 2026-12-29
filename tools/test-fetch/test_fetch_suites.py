@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -366,6 +367,124 @@ class FetchSuitesTests(unittest.TestCase):
                 any(v > 0 for v in axis_vals) and any(v < 0 for v in axis_vals),
                 f"PSX smoke movie axis {idx} must exercise both positive and negative deflections",
             )
+
+        # Cross-validate tests/suites/pc88.toml, tests/movies/pc88-smoke.wmov.jsonl,
+        # and clean-room tools/pc88-open-tests/generate_pc88_tests.py output paths.
+        pc88_gen_path = repo_root / "tools" / "pc88-open-tests" / "generate_pc88_tests.py"
+        self.assertTrue(pc88_gen_path.is_file())
+        pc88_spec = importlib.util.spec_from_file_location("generate_pc88_tests", pc88_gen_path)
+        assert pc88_spec is not None and pc88_spec.loader is not None
+        pc88_gen = importlib.util.module_from_spec(pc88_spec)
+        sys.modules[pc88_spec.name] = pc88_gen
+        pc88_spec.loader.exec_module(pc88_gen)
+
+        pc88_generated_rels = {
+            f"pc88/open-tests/{spec.filename}" for spec in pc88_gen.DISK_SPECS
+        }
+        self.assertEqual(len(pc88_generated_rels), 5)
+        pc88_expected_shas = {
+            f"pc88/open-tests/{name}": sha for name, sha in pc88_gen.EXPECTED_SHA256.items()
+        }
+        self.assertEqual(set(pc88_expected_shas.keys()), pc88_generated_rels)
+
+        pc88_suite_path = repo_root / "tests" / "suites" / "pc88.toml"
+        self.assertTrue(pc88_suite_path.is_file())
+        pc88_suite_text = pc88_suite_path.read_text(encoding="utf-8")
+        pc88_suite = fetch_suites.loads_toml(pc88_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(pc88_suite_text), pc88_suite)
+        self.assertEqual(pc88_suite["schema_version"], 1)
+        self.assertEqual(pc88_suite["system"], "pc88")
+        self.assertEqual(pc88_suite["asset_root"], "local/test-suites")
+        self.assertEqual(pc88_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_pc88_profiles = {"pc8801mk2sr", "pc8801ma"}
+        pc88_det = pc88_suite["determinism"]
+        self.assertEqual(pc88_det["profile"], "pc8801ma")
+        self.assertIn(pc88_det["smoke_rom"], pc88_generated_rels)
+        self.assertEqual(pc88_det["smoke_rom"], "pc88/open-tests/pc88-gvram-alu-palette.d88")
+        self.assertEqual(pc88_det["total_frames"], 120)
+        self.assertEqual(pc88_det["save_state_split_frame"], 60)
+        self.assertEqual(pc88_det["rewind_frames"], 30)
+
+        seen_pc88_cases: set[str] = set()
+        covered_pc88_disks: set[str] = set()
+        covered_pc88_profiles: set[str] = set()
+        for case in pc88_suite["cases"]:
+            self.assertNotIn(case["name"], seen_pc88_cases)
+            seen_pc88_cases.add(case["name"])
+            self.assertIn(case["profile"], valid_pc88_profiles)
+            covered_pc88_profiles.add(case["profile"])
+            self.assertIn(
+                case["rom"],
+                pc88_generated_rels,
+                f"PC-88 case {case['name']} references unknown disk {case['rom']}",
+            )
+            if case.get("required", True):
+                covered_pc88_disks.add(case["rom"])
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertEqual(covered_pc88_disks, pc88_generated_rels)
+        self.assertEqual(covered_pc88_profiles, valid_pc88_profiles)
+
+        pc88_movie_path = repo_root / pc88_det["smoke_movie"]
+        self.assertTrue(pc88_movie_path.is_file())
+        pc88_movie_lines = [
+            json.loads(line)
+            for line in pc88_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        pc88_hdr = pc88_movie_lines[0]
+        self.assertEqual(pc88_hdr["type"], "header")
+        self.assertEqual(pc88_hdr["version"], 2)
+        self.assertEqual(pc88_hdr["system"], "pc88")
+        self.assertEqual(pc88_hdr["total_frames"], pc88_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(pc88_hdr[fp_key]))
+        self.assertEqual(
+            pc88_hdr["media_fingerprint"],
+            pc88_expected_shas[pc88_det["smoke_rom"]],
+        )
+
+        pc88_cursor = 0
+        pc88_pad0 = 0
+        pc88_kbd_rows_hit = [0] * 12
+        pc88_mouse_dx: list[int] = []
+        pc88_mouse_dy: list[int] = []
+        pc88_mouse_btns = 0
+        for entry in pc88_movie_lines[1:]:
+            self.assertEqual(entry["frame"], pc88_cursor)
+            repeat = entry.get("repeat", 1)
+            self.assertIsInstance(repeat, int)
+            self.assertGreater(repeat, 0)
+            pc88_cursor += repeat
+            pc88_pad0 |= int(entry.get("pad0", 0))
+            if "keyboard_matrix" in entry:
+                mat = entry["keyboard_matrix"]
+                self.assertEqual(len(mat), 16)
+                for row_idx in range(12):
+                    pc88_kbd_rows_hit[row_idx] |= int(mat[row_idx])
+            if entry.get("pointer_flags", 0) & 0x03:
+                pc88_mouse_dx.append(int(entry.get("pointer_x", 0)))
+                pc88_mouse_dy.append(int(entry.get("pointer_y", 0)))
+                pc88_mouse_btns |= int(entry.get("pointer_buttons", 0))
+        self.assertEqual(pc88_cursor, pc88_hdr["total_frames"])
+        # All 12 rows (0..11) of the 12x8 PC-88 keyboard matrix exercised.
+        for row_idx, bits in enumerate(pc88_kbd_rows_hit):
+            self.assertNotEqual(
+                bits,
+                0,
+                f"PC-88 smoke movie must exercise keyboard row {row_idx}",
+            )
+        # All 6 OPN joypad buttons (UP/DOWN/LEFT/RIGHT/A/B = 0x3F) exercised.
+        self.assertEqual(
+            pc88_pad0 & 0x3F,
+            0x3F,
+            f"PC-88 smoke movie must exercise all 6 OPN joypad buttons (0x3F), got 0x{pc88_pad0:02X}",
+        )
+        # Relative bus mouse exercises +/- dx, +/- dy, and both L/R buttons.
+        self.assertTrue(any(v > 0 for v in pc88_mouse_dx) and any(v < 0 for v in pc88_mouse_dx))
+        self.assertTrue(any(v > 0 for v in pc88_mouse_dy) and any(v < 0 for v in pc88_mouse_dy))
+        self.assertEqual(pc88_mouse_btns & 0x03, 0x03)
 
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
