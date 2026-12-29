@@ -11,12 +11,92 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use wasmulator_core_api::savestate::{SECTION_HEADER_LEN, SECTION_TAG_LEN};
 use wasmulator_core_api::{
     CoreError, FrameContext, InputFrame, Machine, NullAudioSink, SaveStateReader, SaveStateWriter,
     SystemId, VideoSink,
 };
 
 use crate::fastmem::{DirtyPageBitset, PAGE_SIZE};
+
+/// TLV section tag tracked by the dirty-page Rewind fast path (e.g. NDS 4 MiB Main RAM).
+const MAIN_RAM_SECTION_TAG: &[u8] = b"MAIN_RAM";
+
+/// Zero-allocation scanner for a TLV section inside a [`SaveStateWriter`] payload.
+///
+/// Matches the `wasmulator_core_api::savestate` section layout:
+/// `[tag: 16 (zero-padded UTF-8)][version: u16 LE][flags: u16 LE][len: u32 LE][payload: len]`.
+/// Returns `Some((data_offset, data_len))` for the first matching section, or `None` if absent
+/// or if the payload is truncated before the target section.
+fn find_tlv_section(payload: &[u8], target_tag: &[u8]) -> Option<(usize, usize)> {
+    if target_tag.is_empty() || target_tag.len() > SECTION_TAG_LEN || target_tag.contains(&0) {
+        return None;
+    }
+    let mut expected_tag = [0u8; SECTION_TAG_LEN];
+    expected_tag[..target_tag.len()].copy_from_slice(target_tag);
+
+    let mut cursor = 0usize;
+    while cursor < payload.len() {
+        let data_start = cursor.checked_add(SECTION_HEADER_LEN)?;
+        if data_start > payload.len() {
+            return None;
+        }
+        let len_off = cursor + SECTION_TAG_LEN + 4;
+        let len = u32::from_le_bytes([
+            payload[len_off],
+            payload[len_off + 1],
+            payload[len_off + 2],
+            payload[len_off + 3],
+        ]) as usize;
+        let data_end = data_start.checked_add(len)?;
+        if data_end > payload.len() {
+            return None;
+        }
+        if payload[cursor..cursor + SECTION_TAG_LEN] == expected_tag {
+            return Some((data_start, len));
+        }
+        cursor = data_end;
+    }
+    None
+}
+
+#[inline]
+fn xor_slice_into(dst: &mut [u8], prev: &[u8], curr: &[u8]) {
+    debug_assert_eq!(dst.len(), prev.len());
+    debug_assert_eq!(dst.len(), curr.len());
+    for ((d, &p), &c) in dst.iter_mut().zip(prev).zip(curr) {
+        *d = p ^ c;
+    }
+}
+
+#[inline]
+fn compress_block(raw: &[u8]) -> Vec<u8> {
+    if raw.is_empty() {
+        Vec::new()
+    } else {
+        lz4_flex::block::compress(raw)
+    }
+}
+
+#[inline]
+fn decompress_block_into(
+    compressed: &[u8],
+    dst: &mut Vec<u8>,
+    expected_len: usize,
+) -> Result<(), RewindError> {
+    dst.resize(expected_len, 0);
+    if expected_len == 0 {
+        return Ok(());
+    }
+    let written = lz4_flex::block::decompress_into(compressed, dst)
+        .map_err(|e| RewindError::Decompression(e.to_string()))?;
+    if written != expected_len {
+        return Err(RewindError::Decompression(format!(
+            "decompressed length mismatch: expected {expected_len}, got {written}"
+        )));
+    }
+    Ok(())
+}
 
 /// Default Rewind ring buffer memory cap (64 MiB).
 pub const DEFAULT_REWIND_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -92,23 +172,33 @@ enum ReverseDelta {
     Base,
     /// `lz4_flex::block::compress(prev_state XOR curr_state)` when lengths match.
     XorLz4(Vec<u8>),
-    /// Sparse dirty-page reverse XOR: header/non-RAM XOR (`lz4`) + dirty 4 KiB page XORs (`lz4`).
+    /// Sparse dirty-page reverse XOR: variable-length prefix/suffix XOR (`lz4`) + dirty 4 KiB
+    /// page XORs (`lz4`). Works even when prefix or suffix byte lengths vary across keyframes, as
+    /// long as both snapshots contain the dirty-tracked region with the same `dirty_region_len`.
     SparseDirtyXorLz4 {
-        dirty_base_offset: usize,
+        /// Byte offset of the dirty-tracked region in the previous state (`prev_prefix_len`).
+        prev_dirty_base_offset: usize,
+        /// Trailing byte count after the dirty-tracked region in the previous state.
+        prev_suffix_len: usize,
+        /// Byte offset of the dirty-tracked region in the current state (`curr_prefix_len`).
+        curr_dirty_base_offset: usize,
+        /// Byte length of the dirty-tracked region (identical in previous and current states).
         dirty_region_len: usize,
-        /// Compressed XOR of bytes outside the dirty-tracked region (prefix + suffix).
+        /// Compressed reverse XOR of non-RAM bytes: `prev_prefix_delta` (`prev_dirty_base_offset`
+        /// bytes) followed by `prev_suffix_delta` (`prev_suffix_len` bytes).
         non_ram_xor_lz4: Vec<u8>,
-        non_ram_len: usize,
         /// Sorted dirty page indices inside the RAM region.
         page_indices: Vec<u32>,
-        /// Concatenated `page_indices.len() * PAGE_SIZE` XOR bytes compressed with `lz4`.
+        /// Concatenated dirty-page XOR bytes compressed with `lz4`.
         pages_xor_lz4: Vec<u8>,
         pages_raw_len: usize,
     },
-    /// Fallback when snapshot byte length changed between consecutive keyframes.
+    /// Fallback when snapshot byte length changed between consecutive keyframes without a matching
+    /// dirty-tracked region.
     PrevFullLz4 {
         prev_uncompressed_len: usize,
         compressed: Vec<u8>,
+        prev_dirty_region: Option<(usize, usize)>,
     },
 }
 
@@ -154,6 +244,8 @@ pub struct RewindBuffer {
     keyframes: VecDeque<KeyframeSlot>,
     /// Uncompressed guest state corresponding to `keyframes.back()`.
     tip_state: Vec<u8>,
+    /// `(base_offset, region_len)` of the dirty-tracked RAM region inside `tip_state`, if any.
+    tip_dirty_region: Option<(usize, usize)>,
     /// Inputs executed *after* `keyframes.back()` (when `stride > 1`, length `0..stride`).
     tail_inputs: Vec<InputFrame>,
     /// Reusable scratch buffer for XOR computation (avoids per-frame heap allocation).
@@ -174,6 +266,7 @@ impl RewindBuffer {
             config,
             keyframes: VecDeque::new(),
             tip_state: Vec::new(),
+            tip_dirty_region: None,
             tail_inputs: Vec::with_capacity(config.stride as usize),
             xor_scratch: Vec::new(),
             writer_scratch: None,
@@ -202,6 +295,7 @@ impl RewindBuffer {
     pub fn clear(&mut self) {
         self.keyframes.clear();
         self.tip_state.clear();
+        self.tip_dirty_region = None;
         self.tail_inputs.clear();
         self.stored_bytes = 0;
         self.frames_since_keyframe = 0;
@@ -261,11 +355,29 @@ impl RewindBuffer {
                 .unwrap_or_else(|| SaveStateWriter::new(sys_id, schema));
             writer.clear(sys_id, schema);
             machine.save_state(&mut writer)?;
-            // Drain machine dirty bits so hardware dirty state stays synchronized with keyframes.
+            // Clear and drain machine dirty bits so hardware dirty state stays synchronized with
+            // keyframes.
+            self.dirty_scratch.fill(0);
             machine.take_dirty_pages(&mut self.dirty_scratch);
 
+            let max_tracked_pages = self.dirty_scratch.len().saturating_mul(64);
+            let dirty_section = find_tlv_section(writer.payload(), MAIN_RAM_SECTION_TAG)
+                .filter(|&(_, len)| len > 0 && len.div_ceil(PAGE_SIZE) <= max_tracked_pages);
+
+            if dirty_section.is_some()
+                && self.tip_dirty_region.is_none()
+                && !self.keyframes.is_empty()
+            {
+                self.tip_dirty_region = find_tlv_section(&self.tip_state, MAIN_RAM_SECTION_TAG)
+                    .filter(|&(_, len)| len > 0);
+            }
+
+            let dirty_scratch = core::mem::take(&mut self.dirty_scratch);
+            let dirty_region =
+                dirty_section.map(|(base, len)| (base, len, dirty_scratch.as_slice()));
             let inputs = core::mem::take(&mut self.tail_inputs);
-            self.push_keyframe_bytes(frame_number, writer.payload(), inputs, None);
+            self.push_keyframe_bytes(frame_number, writer.payload(), inputs, dirty_region);
+            self.dirty_scratch = dirty_scratch;
             self.writer_scratch = Some(writer);
             self.frames_since_keyframe = 0;
         } else {
@@ -291,92 +403,146 @@ impl RewindBuffer {
             return;
         }
 
+        let curr_dirty = dirty_region.and_then(|(base, len, words)| {
+            if base > state_bytes.len() {
+                return None;
+            }
+            let end = base.saturating_add(len).min(state_bytes.len());
+            Some((base, end - base, words))
+        });
+
         let delta = if self.keyframes.is_empty() {
             self.tip_state.clear();
             self.tip_state.extend_from_slice(state_bytes);
+            self.tip_dirty_region = curr_dirty.map(|(base, len, _)| (base, len));
             ReverseDelta::Base
-        } else if self.tip_state.len() != state_bytes.len() {
-            let compressed = lz4_flex::block::compress(&self.tip_state);
-            let prev_len = self.tip_state.len();
-            self.tip_state.clear();
-            self.tip_state.extend_from_slice(state_bytes);
-            ReverseDelta::PrevFullLz4 {
-                prev_uncompressed_len: prev_len,
-                compressed,
-            }
-        } else if let Some((base_offset, region_len, dirty_words)) = dirty_region {
-            let end_offset = base_offset
-                .saturating_add(region_len)
-                .min(state_bytes.len());
-            let actual_region_len = end_offset.saturating_sub(base_offset);
-            let non_ram_len = base_offset + (state_bytes.len() - end_offset);
+        } else if let Some((prev_base, curr_base, actual_region_len, dirty_words)) = curr_dirty
+            .and_then(|(curr_base, actual_region_len, dirty_words)| {
+                let prev_base = match self.tip_dirty_region {
+                    Some((pb, pl))
+                        if pl == actual_region_len
+                            && pb
+                                .checked_add(pl)
+                                .is_some_and(|pe| pe <= self.tip_state.len()) =>
+                    {
+                        pb
+                    }
+                    None if self.tip_state.len() == state_bytes.len() => curr_base,
+                    _ => return None,
+                };
+                Some((prev_base, curr_base, actual_region_len, dirty_words))
+            })
+        {
+            let prev_end = prev_base + actual_region_len;
+            let curr_end = curr_base + actual_region_len;
+            let prev_suffix_len = self.tip_state.len() - prev_end;
+            let non_ram_len = prev_base + prev_suffix_len;
 
-            self.xor_scratch.clear();
-            self.xor_scratch.reserve(non_ram_len);
-            for (&prev, &curr) in self.tip_state[..base_offset]
-                .iter()
-                .zip(&state_bytes[..base_offset])
-            {
-                self.xor_scratch.push(prev ^ curr);
+            // Encode variable-length reverse XOR for prefix (`prev_base` B) and suffix
+            // (`prev_suffix_len` B): XOR common prefix/suffix bytes, then append raw `prev` tail
+            // bytes whenever `prev` is longer than `curr`.
+            self.xor_scratch.resize(non_ram_len, 0);
+            let common_prefix = prev_base.min(curr_base);
+            xor_slice_into(
+                &mut self.xor_scratch[..common_prefix],
+                &self.tip_state[..common_prefix],
+                &state_bytes[..common_prefix],
+            );
+            if prev_base > common_prefix {
+                self.xor_scratch[common_prefix..prev_base]
+                    .copy_from_slice(&self.tip_state[common_prefix..prev_base]);
             }
-            for (&prev, &curr) in self.tip_state[end_offset..]
-                .iter()
-                .zip(&state_bytes[end_offset..])
-            {
-                self.xor_scratch.push(prev ^ curr);
-            }
-            let non_ram_xor_lz4 = lz4_flex::block::compress(&self.xor_scratch);
 
+            let prev_suffix = &self.tip_state[prev_end..];
+            let curr_suffix = &state_bytes[curr_end..];
+            let common_suffix = prev_suffix_len.min(curr_suffix.len());
+            let suffix_dst = &mut self.xor_scratch[prev_base..non_ram_len];
+            xor_slice_into(
+                &mut suffix_dst[..common_suffix],
+                &prev_suffix[..common_suffix],
+                &curr_suffix[..common_suffix],
+            );
+            if prev_suffix_len > common_suffix {
+                suffix_dst[common_suffix..].copy_from_slice(&prev_suffix[common_suffix..]);
+            }
+            let non_ram_xor_lz4 = compress_block(&self.xor_scratch);
+
+            // Scan and XOR only dirty 4 KiB pages inside the tracked RAM region.
             let max_pages = actual_region_len.div_ceil(PAGE_SIZE);
             let mut page_indices = Vec::new();
-            self.xor_scratch.clear();
+            let mut pages_raw_len = 0usize;
             DirtyPageBitset::for_each_dirty_bit(dirty_words, |page_idx| {
                 if page_idx >= max_pages {
                     return;
                 }
-                let start = base_offset + page_idx * PAGE_SIZE;
-                let end = (start + PAGE_SIZE).min(end_offset);
+                let rel_start = page_idx * PAGE_SIZE;
+                let rel_end = (rel_start + PAGE_SIZE).min(actual_region_len);
                 page_indices.push(page_idx as u32);
-                for (&prev, &curr) in self.tip_state[start..end]
-                    .iter()
-                    .zip(&state_bytes[start..end])
-                {
-                    self.xor_scratch.push(prev ^ curr);
-                }
+                pages_raw_len += rel_end - rel_start;
             });
-            let pages_raw_len = self.xor_scratch.len();
-            let pages_xor_lz4 = lz4_flex::block::compress(&self.xor_scratch);
 
-            // Update tip in place: copy non-RAM slices and only dirty pages.
-            self.tip_state[..base_offset].copy_from_slice(&state_bytes[..base_offset]);
-            self.tip_state[end_offset..].copy_from_slice(&state_bytes[end_offset..]);
+            self.xor_scratch.resize(pages_raw_len, 0);
+            let mut cursor = 0usize;
             for &p in &page_indices {
-                let start = base_offset + (p as usize) * PAGE_SIZE;
-                let end = (start + PAGE_SIZE).min(end_offset);
-                self.tip_state[start..end].copy_from_slice(&state_bytes[start..end]);
+                let rel_start = (p as usize) * PAGE_SIZE;
+                let rel_end = (rel_start + PAGE_SIZE).min(actual_region_len);
+                let page_len = rel_end - rel_start;
+                xor_slice_into(
+                    &mut self.xor_scratch[cursor..cursor + page_len],
+                    &self.tip_state[prev_base + rel_start..prev_base + rel_end],
+                    &state_bytes[curr_base + rel_start..curr_base + rel_end],
+                );
+                cursor += page_len;
             }
+            let pages_xor_lz4 = compress_block(&self.xor_scratch);
+
+            // Update tip in place without copying clean RAM pages when `prev_base == curr_base`
+            // (and shift via `copy_within` only if the prefix changed length).
+            if prev_base != curr_base {
+                if curr_end > self.tip_state.len() {
+                    self.tip_state.resize(state_bytes.len(), 0);
+                }
+                self.tip_state.copy_within(prev_base..prev_end, curr_base);
+            }
+            self.tip_state.resize(state_bytes.len(), 0);
+            self.tip_state[..curr_base].copy_from_slice(&state_bytes[..curr_base]);
+            self.tip_state[curr_end..].copy_from_slice(&state_bytes[curr_end..]);
+            for &p in &page_indices {
+                let rel_start = (p as usize) * PAGE_SIZE;
+                let rel_end = (rel_start + PAGE_SIZE).min(actual_region_len);
+                self.tip_state[curr_base + rel_start..curr_base + rel_end]
+                    .copy_from_slice(&state_bytes[curr_base + rel_start..curr_base + rel_end]);
+            }
+            self.tip_dirty_region = Some((curr_base, actual_region_len));
 
             ReverseDelta::SparseDirtyXorLz4 {
-                dirty_base_offset: base_offset,
+                prev_dirty_base_offset: prev_base,
+                prev_suffix_len,
+                curr_dirty_base_offset: curr_base,
                 dirty_region_len: actual_region_len,
                 non_ram_xor_lz4,
-                non_ram_len,
                 page_indices,
                 pages_xor_lz4,
                 pages_raw_len,
             }
+        } else if self.tip_state.len() != state_bytes.len() {
+            let compressed = compress_block(&self.tip_state);
+            let prev_len = self.tip_state.len();
+            let prev_dirty_region = self.tip_dirty_region;
+            self.tip_state.clear();
+            self.tip_state.extend_from_slice(state_bytes);
+            self.tip_dirty_region = curr_dirty.map(|(base, len, _)| (base, len));
+            ReverseDelta::PrevFullLz4 {
+                prev_uncompressed_len: prev_len,
+                compressed,
+                prev_dirty_region,
+            }
         } else {
             self.xor_scratch.resize(state_bytes.len(), 0);
-            for ((dst, &prev), &curr) in self
-                .xor_scratch
-                .iter_mut()
-                .zip(self.tip_state.iter())
-                .zip(state_bytes.iter())
-            {
-                *dst = prev ^ curr;
-            }
-            let compressed = lz4_flex::block::compress(&self.xor_scratch);
+            xor_slice_into(&mut self.xor_scratch, &self.tip_state, state_bytes);
+            let compressed = compress_block(&self.xor_scratch);
             self.tip_state.copy_from_slice(state_bytes);
+            self.tip_dirty_region = curr_dirty.map(|(base, len, _)| (base, len));
             ReverseDelta::XorLz4(compressed)
         };
 
@@ -506,57 +672,128 @@ impl RewindBuffer {
         match delta {
             ReverseDelta::Base => Err(RewindError::Empty),
             ReverseDelta::XorLz4(compressed) => {
-                let raw_xor = lz4_flex::block::decompress(compressed, self.tip_state.len())
-                    .map_err(|e| RewindError::Decompression(e.to_string()))?;
-                for (dst, &x) in self.tip_state.iter_mut().zip(raw_xor.iter()) {
+                let expected_len = self.tip_state.len();
+                decompress_block_into(compressed, &mut self.xor_scratch, expected_len)?;
+                for (dst, &x) in self.tip_state.iter_mut().zip(self.xor_scratch.iter()) {
                     *dst ^= x;
                 }
+                self.tip_dirty_region = None;
                 Ok(())
             }
             ReverseDelta::SparseDirtyXorLz4 {
-                dirty_base_offset,
+                prev_dirty_base_offset,
+                prev_suffix_len,
+                curr_dirty_base_offset,
                 dirty_region_len,
                 non_ram_xor_lz4,
-                non_ram_len,
                 page_indices,
                 pages_xor_lz4,
                 pages_raw_len,
             } => {
-                let non_ram_xor = lz4_flex::block::decompress(non_ram_xor_lz4, *non_ram_len)
-                    .map_err(|e| RewindError::Decompression(e.to_string()))?;
-                let end_offset = dirty_base_offset
-                    .saturating_add(*dirty_region_len)
-                    .min(self.tip_state.len());
-                let mut cursor = 0usize;
-                for i in 0..*dirty_base_offset {
-                    self.tip_state[i] ^= non_ram_xor[cursor];
-                    cursor += 1;
+                let prev_base = *prev_dirty_base_offset;
+                let prev_suffix_len = *prev_suffix_len;
+                let curr_base = *curr_dirty_base_offset;
+                let region_len = *dirty_region_len;
+
+                let curr_end = curr_base
+                    .checked_add(region_len)
+                    .filter(|&end| end <= self.tip_state.len())
+                    .ok_or_else(|| {
+                        RewindError::Decompression(
+                            "current dirty region exceeds tip_state length".to_string(),
+                        )
+                    })?;
+                let prev_end = prev_base.checked_add(region_len).ok_or_else(|| {
+                    RewindError::Decompression("previous dirty region overflow".to_string())
+                })?;
+                let prev_total = prev_end.checked_add(prev_suffix_len).ok_or_else(|| {
+                    RewindError::Decompression("previous state length overflow".to_string())
+                })?;
+                let non_ram_len = prev_base.checked_add(prev_suffix_len).ok_or_else(|| {
+                    RewindError::Decompression("non-ram xor length overflow".to_string())
+                })?;
+
+                // Decompress non-RAM reverse XOR into `self.xor_scratch` and reconstruct exact
+                // `prev_prefix` and `prev_suffix` in place before shifting RAM.
+                decompress_block_into(non_ram_xor_lz4, &mut self.xor_scratch, non_ram_len)?;
+                let curr_suffix_len = self.tip_state.len() - curr_end;
+                let common_prefix = prev_base.min(curr_base);
+                for (dst, &c) in self.xor_scratch[..common_prefix]
+                    .iter_mut()
+                    .zip(&self.tip_state[..common_prefix])
+                {
+                    *dst ^= c;
                 }
-                for i in end_offset..self.tip_state.len() {
-                    self.tip_state[i] ^= non_ram_xor[cursor];
-                    cursor += 1;
+                let common_suffix = prev_suffix_len.min(curr_suffix_len);
+                for (dst, &c) in self.xor_scratch[prev_base..prev_base + common_suffix]
+                    .iter_mut()
+                    .zip(&self.tip_state[curr_end..curr_end + common_suffix])
+                {
+                    *dst ^= c;
                 }
 
-                let pages_xor = lz4_flex::block::decompress(pages_xor_lz4, *pages_raw_len)
-                    .map_err(|e| RewindError::Decompression(e.to_string()))?;
+                // Shift the dirty-tracked RAM region only when its base offset changed, then
+                // resize and write reconstructed prefix & suffix.
+                if prev_base != curr_base {
+                    if prev_end > self.tip_state.len() {
+                        self.tip_state.resize(prev_total, 0);
+                    }
+                    self.tip_state.copy_within(curr_base..curr_end, prev_base);
+                }
+                self.tip_state.resize(prev_total, 0);
+                self.tip_state[..prev_base].copy_from_slice(&self.xor_scratch[..prev_base]);
+                self.tip_state[prev_end..prev_total]
+                    .copy_from_slice(&self.xor_scratch[prev_base..non_ram_len]);
+
+                // Decompress dirty page XORs into `self.xor_scratch` and apply in place.
+                decompress_block_into(pages_xor_lz4, &mut self.xor_scratch, *pages_raw_len)?;
                 let mut p_cursor = 0usize;
                 for &p in page_indices {
-                    let start = dirty_base_offset + (p as usize) * PAGE_SIZE;
-                    let end = (start + PAGE_SIZE).min(end_offset);
-                    for i in start..end {
-                        self.tip_state[i] ^= pages_xor[p_cursor];
-                        p_cursor += 1;
+                    let rel_start = (p as usize).saturating_mul(PAGE_SIZE);
+                    if rel_start >= region_len {
+                        return Err(RewindError::Decompression(
+                            "dirty page index out of range".to_string(),
+                        ));
                     }
+                    let rel_end = (rel_start + PAGE_SIZE).min(region_len);
+                    let page_len = rel_end - rel_start;
+                    if p_cursor + page_len > self.xor_scratch.len() {
+                        return Err(RewindError::Decompression(
+                            "truncated dirty page xor payload".to_string(),
+                        ));
+                    }
+                    let dst = &mut self.tip_state[prev_base + rel_start..prev_base + rel_end];
+                    for (b, &x) in dst
+                        .iter_mut()
+                        .zip(&self.xor_scratch[p_cursor..p_cursor + page_len])
+                    {
+                        *b ^= x;
+                    }
+                    p_cursor += page_len;
                 }
+                self.tip_dirty_region = Some((prev_base, region_len));
                 Ok(())
             }
             ReverseDelta::PrevFullLz4 {
                 prev_uncompressed_len,
                 compressed,
+                prev_dirty_region,
             } => {
-                let restored = lz4_flex::block::decompress(compressed, *prev_uncompressed_len)
-                    .map_err(|e| RewindError::Decompression(e.to_string()))?;
+                let restored = if *prev_uncompressed_len == 0 {
+                    Vec::new()
+                } else {
+                    let out = lz4_flex::block::decompress(compressed, *prev_uncompressed_len)
+                        .map_err(|e| RewindError::Decompression(e.to_string()))?;
+                    if out.len() != *prev_uncompressed_len {
+                        return Err(RewindError::Decompression(format!(
+                            "decompressed length mismatch: expected {prev_uncompressed_len}, got {}",
+                            out.len()
+                        )));
+                    }
+                    out
+                };
                 self.tip_state = restored;
+                self.tip_dirty_region = *prev_dirty_region;
                 Ok(())
             }
         }
@@ -805,5 +1042,563 @@ mod tests {
         let (f, restored) = rewind.pop_keyframe_state().unwrap();
         assert_eq!(f, 0);
         assert_eq!(restored, s0);
+    }
+
+    #[test]
+    fn find_tlv_section_handles_valid_and_malformed_payloads() {
+        let mut writer = SaveStateWriter::new(SystemId::Nds, 1);
+        writer.write_section_bytes("ARM9", 1, &[1, 2, 3]).unwrap();
+        writer
+            .write_section_bytes("MAIN_RAM_EXTRA", 1, &[9, 9])
+            .unwrap();
+        let main_ram = vec![0xABu8; 64];
+        writer
+            .write_section_bytes("MAIN_RAM", 1, &main_ram)
+            .unwrap();
+        writer
+            .write_section_bytes("GX3D", 1, &[4, 5, 6, 7])
+            .unwrap();
+
+        let payload = writer.payload();
+        let reader = SaveStateReader::from_payload(SystemId::Nds, 1, payload.to_vec()).unwrap();
+        let expected = reader
+            .sections()
+            .iter()
+            .find(|s| s.tag == "MAIN_RAM")
+            .unwrap();
+
+        assert_eq!(
+            find_tlv_section(payload, b"MAIN_RAM"),
+            Some((expected.offset, expected.len))
+        );
+        assert_eq!(find_tlv_section(payload, b"MISSING"), None);
+        assert_eq!(find_tlv_section(&[], b"MAIN_RAM"), None);
+        assert_eq!(find_tlv_section(&payload[..10], b"MAIN_RAM"), None);
+        // Truncate inside MAIN_RAM payload so data_end > payload.len().
+        assert_eq!(
+            find_tlv_section(&payload[..expected.offset + 8], b"MAIN_RAM"),
+            None
+        );
+        // Invalid target tags.
+        assert_eq!(find_tlv_section(payload, b""), None);
+        assert_eq!(find_tlv_section(payload, b"TOO_LONG_TAG_12345"), None);
+        assert_eq!(find_tlv_section(payload, b"BAD\0TAG"), None);
+    }
+
+    #[test]
+    fn variable_length_tlv_4mib_main_ram_uses_sparse_dirty_xor_bit_exact() {
+        const MAIN_RAM_LEN: usize = 4 * 1024 * 1024;
+        const MAIN_RAM_PAGES: usize = MAIN_RAM_LEN / PAGE_SIZE;
+
+        // Deterministic incompressible pseudo-random 4 MiB RAM so PrevFullLz4 would be ~4 MiB.
+        let mut main_ram = vec![0u8; MAIN_RAM_LEN];
+        let mut lcg = 0x1234_5678_9ABC_DEF0u64;
+        for chunk in main_ram.chunks_exact_mut(8) {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            chunk.copy_from_slice(&lcg.to_le_bytes());
+        }
+        let mut tcm_wram = vec![0x3Cu8; 16 * 1024];
+        let mut vram = vec![0x5Au8; 64 * 1024];
+
+        let prefix_lens = [120usize, 145, 110, 110, 210, 64, 64, 180, 32, 128];
+        let gx3d_lens = [500usize, 4200, 150, 9000, 0, 1700, 1700, 320, 6400, 12];
+        let dirty_plan: [&[usize]; 10] = [
+            &[0],
+            &[3, 512],
+            &[],
+            &[0, 17, 1023],
+            &[42],
+            &[7, 8, 9, 500],
+            &[1023],
+            &[1, 256, 768],
+            &[],
+            &[12, 34, 56],
+        ];
+
+        let mut rewind = RewindBuffer::new(RewindConfig {
+            enabled: true,
+            stride: 6,
+            max_bytes: 64 * 1024 * 1024,
+            schema_version: 1,
+        });
+        let mut snapshots = Vec::new();
+        let mut writer = SaveStateWriter::new(SystemId::Nds, 1);
+
+        for step in 0..prefix_lens.len() {
+            let mut bs = DirtyPageBitset::new(MAIN_RAM_PAGES);
+            for &page in dirty_plan[step] {
+                let start = page * PAGE_SIZE;
+                main_ram[start] = main_ram[start].wrapping_add((step as u8).wrapping_mul(19) + 1);
+                main_ram[start + PAGE_SIZE - 1] ^= (step as u8).wrapping_mul(37) ^ 0xA5;
+                bs.mark_dirty(page);
+            }
+            tcm_wram[step * 13] ^= 0xFF;
+            vram[step * 29] = step as u8;
+
+            let arm9: Vec<u8> = (0..prefix_lens[step])
+                .map(|i| ((i * 7 + step * 13) & 0xFF) as u8)
+                .collect();
+            let gx3d: Vec<u8> = (0..gx3d_lens[step])
+                .map(|i| ((i * 11 + step * 23) & 0xFF) as u8)
+                .collect();
+
+            writer.clear(SystemId::Nds, 1);
+            writer.write_section_bytes("ARM9", 1, &arm9).unwrap();
+            writer
+                .write_section_bytes("MAIN_RAM", 1, &main_ram)
+                .unwrap();
+            writer
+                .write_section_bytes("TCM_WRAM", 1, &tcm_wram)
+                .unwrap();
+            writer.write_section_bytes("VRAM", 1, &vram).unwrap();
+            writer.write_section_bytes("GX3D", 1, &gx3d).unwrap();
+
+            let payload = writer.payload();
+            let (ram_base, ram_len) = find_tlv_section(payload, MAIN_RAM_SECTION_TAG).unwrap();
+            assert_eq!(ram_len, MAIN_RAM_LEN);
+
+            rewind.push_keyframe_bytes(
+                (step as u64) * 6,
+                payload,
+                vec![InputFrame::neutral(); 6],
+                Some((ram_base, ram_len, bs.words())),
+            );
+            assert_eq!(rewind.tip_dirty_region, Some((ram_base, MAIN_RAM_LEN)));
+            snapshots.push(payload.to_vec());
+
+            if step > 0 {
+                let slot = rewind.keyframes.back().unwrap();
+                match &slot.delta_to_prev {
+                    ReverseDelta::SparseDirtyXorLz4 {
+                        page_indices,
+                        dirty_region_len,
+                        ..
+                    } => {
+                        assert_eq!(*dirty_region_len, MAIN_RAM_LEN);
+                        let expected_pages: Vec<u32> =
+                            dirty_plan[step].iter().map(|&p| p as u32).collect();
+                        assert_eq!(
+                            page_indices, &expected_pages,
+                            "clean pages must not appear in page_indices at step {step}"
+                        );
+                        let delta_bytes = slot.delta_to_prev.heap_bytes();
+                        assert!(
+                            delta_bytes < 128 * 1024,
+                            "expected tiny sparse delta << 4 MiB at step {step}, got {delta_bytes} B"
+                        );
+                    }
+                    other => panic!("expected SparseDirtyXorLz4 at step {step}, got {other:?}"),
+                }
+            }
+        }
+
+        // Rewind every keyframe back to step 0 and verify 100% bit-exact reconstruction.
+        for expected_step in (0..prefix_lens.len() - 1).rev() {
+            let (frame, restored) = rewind.pop_keyframe_state().unwrap();
+            assert_eq!(frame, (expected_step as u64) * 6);
+            assert_eq!(
+                restored.len(),
+                snapshots[expected_step].len(),
+                "restored length mismatch at step {expected_step}"
+            );
+            assert_eq!(
+                restored, snapshots[expected_step],
+                "bit-exact mismatch at step {expected_step}"
+            );
+            assert_eq!(
+                rewind.tip_dirty_region,
+                find_tlv_section(&restored, MAIN_RAM_SECTION_TAG)
+            );
+        }
+    }
+
+    static MOCK_NDS_DESC: SystemDescriptor = SystemDescriptor {
+        id: SystemId::Nds,
+        display_name: "MOCK_NDS",
+        native_fps_num: 60,
+        native_fps_den: 1,
+        displays: &[DisplayDescriptor {
+            id: 0,
+            label: "Main",
+            max_width: 16,
+            max_height: 16,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 1,
+            aspect_den: 1,
+            touch_capable: false,
+        }],
+        input_ports: &[],
+        media_slots: &[],
+        firmware_slots: &[],
+        supports_gpu_3d: true,
+        supports_save_state: true,
+        default_rewind_stride: 6,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct MockNdsSnapshot {
+        frame: u64,
+        accum: u64,
+        arm9_extra: Vec<u8>,
+        main_ram: Vec<u8>,
+        vram: Vec<u8>,
+        gx3d: Vec<u8>,
+    }
+
+    struct MockNdsMachine {
+        frame: u64,
+        accum: u64,
+        arm9_extra: Vec<u8>,
+        main_ram: Vec<u8>,
+        vram: Vec<u8>,
+        gx3d: Vec<u8>,
+        dirty: DirtyPageBitset,
+    }
+
+    impl MockNdsMachine {
+        const MAIN_RAM_LEN: usize = 4 * 1024 * 1024;
+        const MAIN_RAM_PAGES: usize = Self::MAIN_RAM_LEN / PAGE_SIZE;
+
+        fn new() -> Self {
+            let mut main_ram = vec![0u8; Self::MAIN_RAM_LEN];
+            let mut lcg = 0xCAFE_BABE_DEAD_BEEFu64;
+            for chunk in main_ram.chunks_exact_mut(8) {
+                lcg = lcg
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                chunk.copy_from_slice(&lcg.to_le_bytes());
+            }
+            let mut dirty = DirtyPageBitset::new(Self::MAIN_RAM_PAGES);
+            dirty.mark_all_dirty();
+            Self {
+                frame: 0,
+                accum: 1,
+                arm9_extra: vec![0x11; 32],
+                main_ram,
+                vram: vec![0x42; 16 * 1024],
+                gx3d: vec![0x77; 128],
+                dirty,
+            }
+        }
+
+        fn write_main_ram_byte(&mut self, offset: usize, val: u8) {
+            let off = offset % Self::MAIN_RAM_LEN;
+            self.main_ram[off] = val;
+            self.dirty.mark_dirty(off / PAGE_SIZE);
+        }
+
+        fn snapshot(&self) -> MockNdsSnapshot {
+            MockNdsSnapshot {
+                frame: self.frame,
+                accum: self.accum,
+                arm9_extra: self.arm9_extra.clone(),
+                main_ram: self.main_ram.clone(),
+                vram: self.vram.clone(),
+                gx3d: self.gx3d.clone(),
+            }
+        }
+    }
+
+    impl Machine for MockNdsMachine {
+        fn descriptor(&self) -> &'static SystemDescriptor {
+            &MOCK_NDS_DESC
+        }
+        fn reset(&mut self, _kind: ResetKind) {
+            *self = Self::new();
+        }
+        fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+            self.frame += 1;
+            let btn_mix = if (ctx.input.pad0_buttons & button_bits::A) != 0 {
+                13u64
+            } else {
+                3u64
+            };
+            self.accum = self
+                .accum
+                .wrapping_mul(5)
+                .wrapping_add(btn_mix + self.frame);
+
+            // Vary prefix size occasionally (testing both equal & shifting MAIN_RAM offsets).
+            let arm9_len = match self.frame % 5 {
+                0 => 24,
+                1 => 48,
+                2 => 48,
+                3 => 16,
+                _ => 72,
+            };
+            self.arm9_extra.resize(arm9_len, 0);
+            for (i, b) in self.arm9_extra.iter_mut().enumerate() {
+                *b = ((self.accum as usize).wrapping_add(i * 7) & 0xFF) as u8;
+            }
+
+            // Touch 2 sparse pages in 4 MiB MAIN_RAM.
+            let p1 = ((self.frame * 7 + btn_mix) as usize) % Self::MAIN_RAM_PAGES;
+            let p2 = ((self.frame * 31 + 5) as usize) % Self::MAIN_RAM_PAGES;
+            self.write_main_ram_byte(p1 * PAGE_SIZE + 17, (self.accum & 0xFF) as u8);
+            self.write_main_ram_byte(p2 * PAGE_SIZE + 4095, ((self.accum >> 8) & 0xFF) as u8);
+
+            // Modify a few bytes of fixed-offset VRAM.
+            let v_off = ((self.frame * 23) as usize) % self.vram.len();
+            self.vram[v_off] ^= (self.accum & 0xFF) as u8;
+
+            // Vary GX3D polygon section length every frame (just like DQ4!).
+            let gx_len = 64 + (((self.frame * 137 + btn_mix * 53) as usize) % 2048);
+            self.gx3d.resize(gx_len, 0);
+            for (i, b) in self.gx3d.iter_mut().enumerate() {
+                *b = ((self.accum as usize).wrapping_add(i * 3) & 0xFF) as u8;
+            }
+
+            Ok(FrameStats {
+                frame_number: self.frame,
+                ..FrameStats::default()
+            })
+        }
+        fn step_cycles(
+            &mut self,
+            _: u32,
+            _: &mut FrameContext<'_>,
+        ) -> Result<StepStats, CoreError> {
+            Ok(StepStats::default())
+        }
+        fn step_instruction(
+            &mut self,
+            _: &mut FrameContext<'_>,
+            _: Option<&mut dyn wasmulator_core_api::DebugProbe>,
+        ) -> Result<StepStats, CoreError> {
+            Ok(StepStats::default())
+        }
+        fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+            let mut arm9 = Vec::with_capacity(16 + self.arm9_extra.len());
+            arm9.extend_from_slice(&self.frame.to_le_bytes());
+            arm9.extend_from_slice(&self.accum.to_le_bytes());
+            arm9.extend_from_slice(&self.arm9_extra);
+            writer.write_section_bytes("ARM9", 1, &arm9)?;
+            writer.write_section_bytes("ARM7", 1, &[0xA7; 16])?;
+            writer.write_section_bytes("MAIN_RAM", 1, &self.main_ram)?;
+            writer.write_section_bytes("VRAM", 1, &self.vram)?;
+            writer.write_section_bytes("GX3D", 1, &self.gx3d)?;
+            Ok(())
+        }
+        fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+            let (_, arm9) = reader.read_section_bytes("ARM9")?;
+            self.frame = u64::from_le_bytes(arm9[0..8].try_into().unwrap());
+            self.accum = u64::from_le_bytes(arm9[8..16].try_into().unwrap());
+            self.arm9_extra = arm9[16..].to_vec();
+            let (_, ram) = reader.read_section_bytes("MAIN_RAM")?;
+            self.main_ram.copy_from_slice(ram);
+            let (_, vram) = reader.read_section_bytes("VRAM")?;
+            self.vram.copy_from_slice(vram);
+            let (_, gx3d) = reader.read_section_bytes("GX3D")?;
+            self.gx3d = gx3d.to_vec();
+            // Match NdsMachine::load_state contract.
+            self.dirty.mark_all_dirty();
+            Ok(())
+        }
+        fn take_dirty_pages(&mut self, out: &mut [u64]) {
+            self.dirty.take_into(out);
+        }
+        fn sync_cheats(&mut self, _: &CheatTable) {}
+        fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn record_machine_frame_tlv_main_ram_uses_sparse_dirty_xor_stride_1_and_6() {
+        for stride in [1u8, 6u8] {
+            let mut machine = MockNdsMachine::new();
+            let mut rewind = RewindBuffer::new(RewindConfig {
+                enabled: true,
+                stride,
+                max_bytes: 64 * 1024 * 1024,
+                schema_version: 1,
+            });
+            let mut fb = OwnedFramebuffer::new_single(16, 16);
+            let mut audio = NullAudioSink::new();
+
+            rewind
+                .record_machine_frame(&mut machine, 0, InputFrame::neutral())
+                .unwrap();
+            let mut history = vec![machine.snapshot()];
+
+            let total_frames = if stride == 1 { 10u64 } else { 20u64 };
+            for f in 1..=total_frames {
+                let mut input = InputFrame::neutral();
+                if f % 3 == 0 {
+                    input.pad0_buttons = button_bits::A;
+                }
+                let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+                machine.run_frame(&mut ctx).unwrap();
+                rewind.record_machine_frame(&mut machine, f, input).unwrap();
+                history.push(machine.snapshot());
+            }
+
+            // Every non-Base keyframe must use SparseDirtyXorLz4 (never PrevFullLz4), keep delta
+            // bytes tiny, and only list pages touched during the stride window.
+            assert!(rewind.keyframes.len() >= 3);
+            for (idx, slot) in rewind.keyframes.iter().enumerate().skip(1) {
+                match &slot.delta_to_prev {
+                    ReverseDelta::SparseDirtyXorLz4 {
+                        page_indices,
+                        dirty_region_len,
+                        ..
+                    } => {
+                        assert_eq!(*dirty_region_len, MockNdsMachine::MAIN_RAM_LEN);
+                        let max_expected_pages = (stride as usize) * 2;
+                        assert!(
+                            !page_indices.is_empty() && page_indices.len() <= max_expected_pages,
+                            "stride={stride} slot={idx}: expected 1..={max_expected_pages} dirty pages, got {}",
+                            page_indices.len()
+                        );
+                        let delta_bytes = slot.delta_to_prev.heap_bytes();
+                        assert!(
+                            delta_bytes < 128 * 1024,
+                            "stride={stride} slot={idx}: delta too large ({delta_bytes} B)"
+                        );
+                    }
+                    other => {
+                        panic!(
+                            "stride={stride} slot={idx}: expected SparseDirtyXorLz4, got {other:?}"
+                        )
+                    }
+                }
+            }
+
+            // Rewind frame-by-frame all the way back to frame 0 and assert 100% bit-exact state.
+            for expected_frame in (0..total_frames as usize).rev() {
+                let landed = rewind.rewind_one_frame(&mut machine, &mut fb).unwrap();
+                assert_eq!(landed, expected_frame as u64);
+                assert_eq!(
+                    machine.snapshot(),
+                    history[expected_frame],
+                    "stride={stride} frame={expected_frame} mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn record_machine_frame_resume_after_mid_window_rewind_is_bit_exact() {
+        let mut machine = MockNdsMachine::new();
+        let mut rewind = RewindBuffer::new(RewindConfig {
+            enabled: true,
+            stride: 6,
+            max_bytes: 64 * 1024 * 1024,
+            schema_version: 1,
+        });
+        let mut fb = OwnedFramebuffer::new_single(16, 16);
+        let mut audio = NullAudioSink::new();
+
+        rewind
+            .record_machine_frame(&mut machine, 0, InputFrame::neutral())
+            .unwrap();
+        let mut history = vec![machine.snapshot()];
+
+        for f in 1..=15u64 {
+            let input = InputFrame::neutral();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            machine.run_frame(&mut ctx).unwrap();
+            rewind.record_machine_frame(&mut machine, f, input).unwrap();
+            history.push(machine.snapshot());
+        }
+
+        // Rewind 5 frames (15 -> 10, crossing keyframe boundary at 12!).
+        let landed = rewind.rewind_frames(5, &mut machine, &mut fb).unwrap();
+        assert_eq!(landed, 10);
+        assert_eq!(machine.snapshot(), history[10]);
+
+        // Branch into a new timeline with button A pressed for 14 more frames (11..=24).
+        history.truncate(11);
+        for f in 11..=24u64 {
+            let mut input = InputFrame::neutral();
+            input.pad0_buttons = button_bits::A;
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            machine.run_frame(&mut ctx).unwrap();
+            rewind.record_machine_frame(&mut machine, f, input).unwrap();
+            history.push(machine.snapshot());
+        }
+
+        // Rewind from 24 all the way back to 0 across both timelines!
+        for expected_frame in (0..24usize).rev() {
+            let landed = rewind.rewind_one_frame(&mut machine, &mut fb).unwrap();
+            assert_eq!(landed, expected_frame as u64);
+            assert_eq!(
+                machine.snapshot(),
+                history[expected_frame],
+                "branched timeline mismatch at frame {expected_frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_dirty_xor_partial_final_page_and_zero_prefix_suffix() {
+        let region_len = PAGE_SIZE * 2 + 37;
+        let num_pages = region_len.div_ceil(PAGE_SIZE);
+        let mut ram = vec![0x55u8; region_len];
+        let mut rewind = RewindBuffer::new(RewindConfig {
+            enabled: true,
+            stride: 1,
+            max_bytes: 1024 * 1024,
+            schema_version: 1,
+        });
+
+        let cases: &[(usize, usize, &[usize])] = &[
+            (0, 0, &[]),
+            (17, 29, &[2]),
+            (0, 0, &[0, 2]),
+            (53, 11, &[]),
+            (5, 64, &[1, 2]),
+            (5, 0, &[0]),
+        ];
+
+        let mut snapshots = Vec::new();
+        for (step, &(prefix_len, suffix_len, dirty_pages)) in cases.iter().enumerate() {
+            let mut bs = DirtyPageBitset::new(num_pages);
+            for &p in dirty_pages {
+                let start = p * PAGE_SIZE;
+                let end = (start + PAGE_SIZE).min(region_len);
+                ram[start] ^= (step as u8).wrapping_mul(29) + 1;
+                ram[end - 1] = ram[end - 1].wrapping_add((step as u8) + 7);
+                bs.mark_dirty(p);
+            }
+
+            let mut state = Vec::with_capacity(prefix_len + region_len + suffix_len);
+            for i in 0..prefix_len {
+                state.push(((i * 5 + step * 11) & 0xFF) as u8);
+            }
+            state.extend_from_slice(&ram);
+            for i in 0..suffix_len {
+                state.push(((i * 13 + step * 3) & 0xFF) as u8);
+            }
+
+            rewind.push_keyframe_bytes(
+                step as u64,
+                &state,
+                vec![InputFrame::neutral()],
+                Some((prefix_len, region_len, bs.words())),
+            );
+            if step > 0 {
+                assert!(matches!(
+                    rewind.keyframes.back().unwrap().delta_to_prev,
+                    ReverseDelta::SparseDirtyXorLz4 { .. }
+                ));
+            }
+            snapshots.push(state);
+        }
+
+        for expected_step in (0..cases.len() - 1).rev() {
+            let (frame, restored) = rewind.pop_keyframe_state().unwrap();
+            assert_eq!(frame, expected_step as u64);
+            assert_eq!(restored, snapshots[expected_step]);
+        }
     }
 }
