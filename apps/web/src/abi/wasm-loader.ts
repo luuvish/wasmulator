@@ -761,6 +761,9 @@ export class WasmHybridCore implements CoreInstance {
         ...this.descriptor,
         defaultRewindStride: nextStride,
       };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
     }
     if (this.bridge.rewind_memory_bytes() === 0) {
       this.rewindBufferedFrames = 0;

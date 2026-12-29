@@ -587,9 +587,9 @@ export function parseCheatCode(
   const cleaned = trimmedUpper.replace(/\s+/g, "");
 
   // Raw format: ADDR:VAL, ADDR:SIZE:VAL, REGION:ADDR:SIZE:VAL, or ROM:ADDR:VAL (optional =COMP suffix, $/0x prefix)
-  const [rawMain, rawCmp] = cleaned.includes("=")
-    ? (cleaned.split("=", 2) as [string, string])
-    : [cleaned, undefined];
+  const eqIdx = cleaned.indexOf("=");
+  const rawMain = eqIdx >= 0 ? cleaned.slice(0, eqIdx) : cleaned;
+  const rawCmp = eqIdx >= 0 ? cleaned.slice(eqIdx + 1) : undefined;
   const parts = rawMain.split(":");
   const stripHexPrefix = (tok: string): string => tok.replace(/^(?:\$|0X)/, "");
   const parseRawWidth = (tok: string): 1 | 2 | 4 | null => {

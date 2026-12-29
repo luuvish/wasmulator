@@ -626,6 +626,7 @@ test("pce-control.ts & WasmHybridCore('pce') forward set_pce_profile, set_pce_vi
   const profileCalls: string[] = [];
   const videoCalls: Array<{ colorSpace: string; spriteLimit: boolean }> = [];
   const padCalls: Array<{ mode: string; turboI: boolean; turboII: boolean }> = [];
+  const rewindConfigCalls: Array<{ enabled: boolean; maxMb: number; stride: number }> = [];
   const fwCalls: Array<{ slotId: string; len: number }> = [];
   const clearedFwCalls: string[] = [];
   let bramStore = createFormattedPceBram();
@@ -656,6 +657,9 @@ test("pce-control.ts & WasmHybridCore('pce') forward set_pce_profile, set_pce_vi
     },
     set_pce_pad_mode: (mode: string, turboI: boolean, turboII: boolean) => {
       padCalls.push({ mode, turboI, turboII });
+    },
+    set_rewind_config: (enabled: boolean, maxMb: number, stride: number) => {
+      rewindConfigCalls.push({ enabled, maxMb, stride });
     },
     mount_firmware: (slotId: string, bytes: Uint8Array) => {
       fwCalls.push({ slotId, len: bytes.byteLength });
@@ -708,7 +712,18 @@ test("pce-control.ts & WasmHybridCore('pce') forward set_pce_profile, set_pce_vi
   }
   assert.deepEqual(profileCalls, allProfiles);
   assert.equal(hybrid.descriptor.defaultRewindStride, 4);
+  assert.equal(hybrid.getRewindStats().stride, 4);
   assert.equal(hybrid.getRewindStats().bufferedFrames, 0);
+  assert.deepEqual(rewindConfigCalls, [{ enabled: true, maxMb: 64, stride: 4 }]);
+
+  // Switching back from arcade-card -> pce restores native rewind stride 1 on bridge & stats
+  dispatchPceControlMessage(hybrid, { type: "set-pce-profile", profile: "pce" });
+  assert.equal(hybrid.descriptor.defaultRewindStride, 1);
+  assert.equal(hybrid.getRewindStats().stride, 1);
+  assert.deepEqual(rewindConfigCalls, [
+    { enabled: true, maxMb: 64, stride: 4 },
+    { enabled: true, maxMb: 64, stride: 1 },
+  ]);
 
   // VCE color space & 16-sprite/scanline limit forwarding
   const vid1 = dispatchPceControlMessage(hybrid, {
@@ -1343,6 +1358,11 @@ test("PCE Raw RAM cheats, format hints/placeholders & MockCore('pce') live RAM f
   assert.equal(validateCheatCode("SXIOPO", "pce").ok, false);
   assert.equal(validateCheatCode("001-50F", "pce").ok, false);
   assert.equal(validateCheatCode("NOT-A-CODE", "pce").ok, false);
+  // Multi-'=' and empty compare suffixes must be rejected cleanly (matching Rust split_once('='))
+  assert.equal(validateCheatCode("2000:FF=01=02", "pce").ok, false);
+  assert.equal(validateCheatCode("ROM:14BC:00=03=04", "pce").ok, false);
+  assert.equal(validateCheatCode("2000:FF=", "pce").ok, false);
+  assert.throws(() => parseCheatCode("2000:FF=01=02", undefined, "pce"), /Invalid raw cheat compare/);
 
   // Format hint & placeholder for <wmul-cheat-panel>
   const hint = getCheatFormatHint("pce");

@@ -563,8 +563,19 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       if (result.clearRewind) {
         rewindBuffer.clear();
       }
-      if (result.recommendedRewindStride !== undefined && !core.handlesNativeRewind) {
-        rewindBuffer.setStride(result.recommendedRewindStride);
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
       }
       if (result.response) {
         post(result.response);
