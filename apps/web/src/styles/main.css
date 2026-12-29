@@ -646,12 +646,52 @@ body {
   gap: 12px;
 }
 
+.vpad-left-cluster {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
 .vpad-dpad,
-.vpad-actions {
+.vpad-actions,
+.vpad-stick {
   pointer-events: auto;
   flex: 0 1 144px;
   max-width: 34vw;
   height: auto;
+}
+
+.vpad-stick {
+  flex: 0 1 108px;
+  max-width: 24vw;
+  cursor: grab;
+}
+
+.vpad-stick.is-active {
+  cursor: grabbing;
+}
+
+.vpad-stick-base {
+  fill: rgba(22, 31, 46, 0.78);
+  stroke: rgba(159, 176, 197, 0.5);
+  stroke-width: 2.5;
+}
+
+.vpad-stick-axis {
+  stroke: rgba(159, 176, 197, 0.25);
+  stroke-width: 1.5;
+}
+
+.vpad-stick-knob {
+  fill: rgba(56, 139, 253, 0.55);
+  stroke: rgba(230, 237, 243, 0.85);
+  stroke-width: 2.5;
+}
+
+.vpad-stick.is-active .vpad-stick-knob {
+  fill: rgba(88, 166, 255, 0.85);
+  stroke: #ffffff;
 }
 
 .vpad-center,
@@ -773,6 +813,49 @@ body {
   font-size: 16px;
   cursor: pointer;
   padding: 0 4px;
+}
+
+/* PSP sceUtility Vanilla TS Modal Dialog */
+.wmul-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(5, 7, 11, 0.76);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.wmul-modal-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 18px;
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.6);
+}
+
+.wmul-modal-subtitle {
+  margin: 0 0 8px 0;
+  font-size: 13px;
+  color: var(--text-0);
+}
+
+.wmul-modal-body {
+  margin: 8px 0 14px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-1);
+  white-space: pre-wrap;
+}
+
+.wmul-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
 }
 
 /* Footer Disclaimer */

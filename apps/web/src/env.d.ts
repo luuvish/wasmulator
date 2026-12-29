@@ -319,3 +319,54 @@ declare var GPUMapMode:
       readonly WRITE: number;
     }
   | undefined;
+
+// Minimal W3C WebCodecs interfaces for Worker H.264 prefetch ring buffer (src/media/webcodecs-mpeg.ts)
+interface WebCodecsVideoFrameLike {
+  readonly codedWidth: number;
+  readonly codedHeight: number;
+  readonly displayWidth?: number;
+  readonly displayHeight?: number;
+  readonly timestamp: number | null;
+  allocationSize?(options?: { format?: string }): number;
+  copyTo?(destination: ArrayBufferView | ArrayBufferLike, options?: { format?: string }): Promise<unknown>;
+  close(): void;
+}
+
+interface WebCodecsEncodedVideoChunkInit {
+  type: "key" | "delta";
+  timestamp: number;
+  duration?: number;
+  data: ArrayBufferView | ArrayBufferLike;
+}
+
+interface WebCodecsVideoDecoderConfig {
+  codec: string;
+  codedWidth?: number;
+  codedHeight?: number;
+  optimizeForLatency?: boolean;
+  hardwareAcceleration?: "no-preference" | "prefer-hardware" | "prefer-software";
+}
+
+interface WebCodecsVideoDecoderLike {
+  readonly state: "unconfigured" | "configured" | "closed";
+  readonly decodeQueueSize: number;
+  configure(config: WebCodecsVideoDecoderConfig): void;
+  decode(chunk: unknown): void;
+  flush(): Promise<void>;
+  reset(): void;
+  close(): void;
+}
+
+interface WebCodecsVideoDecoderCtor {
+  new (init: {
+    output: (frame: WebCodecsVideoFrameLike) => void;
+    error: (err: unknown) => void;
+  }): WebCodecsVideoDecoderLike;
+  isConfigSupported?(
+    config: WebCodecsVideoDecoderConfig,
+  ): Promise<{ supported?: boolean }>;
+}
+
+interface WebCodecsEncodedVideoChunkCtor {
+  new (init: WebCodecsEncodedVideoChunkInit): unknown;
+}

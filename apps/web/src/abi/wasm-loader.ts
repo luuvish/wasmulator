@@ -28,6 +28,9 @@ import {
   type MsxProfileConfig,
   type MsxRegion,
   type Nds3dScale,
+  type Psp3dScale,
+  type PspUtilityDialogRequest,
+  type PspUtilityDialogResponse,
   type ResetKind,
   type RewindStats,
   type SnesMousePort,
@@ -102,6 +105,9 @@ export interface WasmBridgeMachineInstance {
   set_snes_video_options?(pseudoHiresBlend: boolean, deinterlace: string): void;
   set_snes_mouse_port?(port: number): void;
   set_nds_3d_scale?(scale: number): void;
+  set_psp_3d_scale?(scale: number): void;
+  poll_utility_dialog_json?(): string;
+  respond_utility_dialog_json?(json: string): void;
   mount_host_media?(slotId: number, handle: number, byteLen: number, writable: boolean): void;
   cassette_rewind?(): void;
   cassette_fast_forward?(): void;
@@ -329,6 +335,7 @@ export class WasmHybridCore implements CoreInstance {
   private snesVideoOptions: SnesVideoOptions = { ...DEFAULT_SNES_VIDEO_OPTIONS };
   private snesMousePort: SnesMousePort = -1;
   private nds3dScale: Nds3dScale = 1;
+  private psp3dScale: Psp3dScale = 1;
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -530,6 +537,35 @@ export class WasmHybridCore implements CoreInstance {
 
   getNds3dScale(): Nds3dScale {
     return this.nds3dScale;
+  }
+
+  setPsp3dScale(scale: Psp3dScale): void {
+    this.psp3dScale = (Math.max(1, Math.min(4, scale | 0)) as Psp3dScale);
+    this.bridge.set_psp_3d_scale?.(this.psp3dScale);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getPsp3dScale(): Psp3dScale {
+    return this.psp3dScale;
+  }
+
+  pollPspUtilityDialog(): PspUtilityDialogRequest | null {
+    if (typeof this.bridge.poll_utility_dialog_json !== "function") {
+      return null;
+    }
+    try {
+      const raw = this.bridge.poll_utility_dialog_json();
+      if (!raw) return null;
+      return JSON.parse(raw) as PspUtilityDialogRequest;
+    } catch {
+      return null;
+    }
+  }
+
+  respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
+    if (typeof this.bridge.respond_utility_dialog_json === "function") {
+      this.bridge.respond_utility_dialog_json(JSON.stringify(response));
+    }
   }
 
   mountHostMedia(

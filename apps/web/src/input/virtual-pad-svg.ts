@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Original neutral MIT SVG virtual touch controller generator derived dynamically from
-// SystemDescriptor.inputPorts. Contains ZERO hardware vendor logos, wordmarks, or
-// trademarked geometric button glyphs.
+// SystemDescriptor.inputPorts. Supports D-Pad, neutral compass face buttons (N/S/E/W) or A/B/X/Y,
+// L/R shoulders, Start/Select/Home/Hold pills, and a responsive SVG Analog Thumbstick for PSP.
+// Contains ZERO hardware vendor logos, wordmarks, or trademarked geometric button glyphs.
 
 import type { SystemDescriptor } from "../abi/types.js";
 
@@ -32,6 +33,7 @@ export interface VirtualPadButtonSpec {
 export interface VirtualPadLayout {
   readonly systemName: string;
   readonly hasShoulders: boolean;
+  readonly hasAnalogStick: boolean;
   readonly actionButtons: readonly VirtualPadButtonSpec[];
   readonly centerButtons: readonly string[];
 }
@@ -39,9 +41,11 @@ export interface VirtualPadLayout {
 export function deriveVirtualPadLayout(descriptor: SystemDescriptor): VirtualPadLayout {
   const port0 = descriptor.inputPorts.find((p) => p.device.kind === "gamepad");
   const btns = port0 && port0.device.kind === "gamepad" ? port0.device.buttons : ["A", "B", "SELECT", "START"];
+  const axes = port0 && port0.device.kind === "gamepad" ? port0.device.axes : [];
   const has = (name: string): boolean => btns.includes(name);
 
   const hasShoulders = has("L") || has("R");
+  const hasAnalogStick = axes.length >= 2;
   const actionButtons: VirtualPadButtonSpec[] = [];
 
   if (has("N") && has("S") && has("E") && has("W")) {
@@ -67,12 +71,15 @@ export function deriveVirtualPadLayout(descriptor: SystemDescriptor): VirtualPad
   }
 
   const centerButtons: string[] = [];
+  if (has("HOME")) centerButtons.push("HOME");
   if (has("SELECT")) centerButtons.push("SELECT");
   if (has("START")) centerButtons.push("START");
+  if (has("HOLD")) centerButtons.push("HOLD");
 
   return {
     systemName: descriptor.displayName,
     hasShoulders,
+    hasAnalogStick,
     actionButtons,
     centerButtons,
   };
@@ -102,10 +109,10 @@ export function renderVirtualPadSvgMarkup(descriptor: SystemDescriptor): string 
     : "";
 
   const centerHtml = layout.centerButtons
-    .map(
-      (b) =>
-        `<button type="button" class="vpad-pill" data-btn="${b}" aria-label="${b}">${b === "SELECT" ? "SEL" : b}</button>`,
-    )
+    .map((b) => {
+      const label = b === "SELECT" ? "SEL" : b === "HOME" ? "HOME" : b === "HOLD" ? "HOLD" : b;
+      return `<button type="button" class="vpad-pill" data-btn="${b}" aria-label="${b}">${label}</button>`;
+    })
     .join("");
 
   const dpadHitsSvg = DPAD_HIT_RECTS.map(
@@ -113,19 +120,32 @@ export function renderVirtualPadSvgMarkup(descriptor: SystemDescriptor): string 
       `<rect x="${r.x}" y="${r.y}" width="${r.width}" height="${r.height}" rx="8" class="vpad-hit" data-btn="${r.id}" aria-label="${r.id}" />`,
   ).join("\n        ");
 
+  const analogStickSvg = layout.hasAnalogStick
+    ? `
+        <svg class="vpad-stick" data-el="vpad-stick" viewBox="0 0 120 120" width="112" height="112" role="slider" aria-label="Analog Thumbstick">
+          <circle cx="60" cy="60" r="50" class="vpad-stick-base" />
+          <line x1="60" y1="18" x2="60" y2="102" class="vpad-stick-axis" />
+          <line x1="18" y1="60" x2="102" y2="60" class="vpad-stick-axis" />
+          <circle cx="60" cy="60" r="22" class="vpad-stick-knob" data-el="vpad-stick-knob" />
+        </svg>`
+    : "";
+
   return `
     ${shouldersHtml}
     <div class="vpad-main-row">
-      <svg class="vpad-dpad" viewBox="0 0 160 160" width="144" height="144" aria-label="Directional Pad">
-        <rect x="56" y="10" width="48" height="140" rx="10" class="vpad-cross-base" />
-        <rect x="10" y="56" width="140" height="48" rx="10" class="vpad-cross-base" />
-        <circle cx="80" cy="80" r="14" class="vpad-cross-hub" />
-        ${dpadHitsSvg}
-        <polygon points="80,22 70,38 90,38" class="vpad-arrow" />
-        <polygon points="80,138 70,122 90,122" class="vpad-arrow" />
-        <polygon points="22,80 38,70 38,90" class="vpad-arrow" />
-        <polygon points="138,80 122,70 122,90" class="vpad-arrow" />
-      </svg>
+      <div class="vpad-left-cluster">
+        <svg class="vpad-dpad" viewBox="0 0 160 160" width="144" height="144" aria-label="Directional Pad">
+          <rect x="56" y="10" width="48" height="140" rx="10" class="vpad-cross-base" />
+          <rect x="10" y="56" width="140" height="48" rx="10" class="vpad-cross-base" />
+          <circle cx="80" cy="80" r="14" class="vpad-cross-hub" />
+          ${dpadHitsSvg}
+          <polygon points="80,22 70,38 90,38" class="vpad-arrow" />
+          <polygon points="80,138 70,122 90,122" class="vpad-arrow" />
+          <polygon points="22,80 38,70 38,90" class="vpad-arrow" />
+          <polygon points="138,80 122,70 122,90" class="vpad-arrow" />
+        </svg>
+        ${analogStickSvg}
+      </div>
       <div class="vpad-center">${centerHtml}</div>
       <svg class="vpad-actions" viewBox="0 0 160 160" width="144" height="144" aria-label="Action Buttons">
         ${actionSvg}
@@ -135,15 +155,59 @@ export function renderVirtualPadSvgMarkup(descriptor: SystemDescriptor): string 
 }
 
 /**
- * Binds multi-touch PointerEvents on a rendered virtual touch pad container.
+ * Pure normalized circular-clamped analog thumbstick displacement calculation (`[-1, 1]`)
+ * shared by pointer handlers and Node tests.
+ */
+export function computeVirtualStickVector(
+  clientX: number,
+  clientY: number,
+  rect: { readonly left: number; readonly top: number; readonly width: number; readonly height: number },
+): readonly [number, number] {
+  const cx = rect.left + rect.width * 0.5;
+  const cy = rect.top + rect.height * 0.5;
+  const radius = Math.max(1, Math.min(rect.width, rect.height) * 0.4);
+  const dx = (clientX - cx) / radius;
+  const dy = (clientY - cy) / radius;
+  const mag = Math.hypot(dx, dy);
+  if (mag <= 1) {
+    return [dx, dy];
+  }
+  return [dx / mag, dy / mag];
+}
+
+/**
+ * Binds multi-touch PointerEvents on a rendered virtual touch pad container,
+ * supporting both digital buttons and the responsive SVG Analog Thumbstick simultaneously.
  */
 export function bindVirtualPadPointerEvents(
   container: HTMLElement,
   onButtonChange: (button: string, pressed: boolean) => void,
+  onAnalogChange?: (x: number, y: number) => void,
 ): () => void {
   const activePointers = new Map<number, string>();
+  let stickPointerId: number | null = null;
+  const stickEl = container.querySelector<SVGSVGElement>('[data-el="vpad-stick"]');
+  const stickKnobEl = container.querySelector<SVGCircleElement>('[data-el="vpad-stick-knob"]');
+
+  const updateStickVisual = (nx: number, ny: number): void => {
+    if (!stickKnobEl) return;
+    stickKnobEl.setAttribute("cx", String(60 + nx * 28));
+    stickKnobEl.setAttribute("cy", String(60 + ny * 28));
+    stickEl?.classList.toggle("is-active", nx !== 0 || ny !== 0);
+  };
+
+  const releaseStick = (): void => {
+    if (stickPointerId === null) return;
+    stickPointerId = null;
+    updateStickVisual(0, 0);
+    onAnalogChange?.(0, 0);
+  };
 
   const releasePointer = (pointerId: number): void => {
+    if (pointerId === stickPointerId) {
+      releaseStick();
+      return;
+    }
     const prevBtn = activePointers.get(pointerId);
     if (prevBtn) {
       activePointers.delete(pointerId);
@@ -164,7 +228,25 @@ export function bindVirtualPadPointerEvents(
     return hit?.getAttribute("data-btn") ?? null;
   };
 
+  const isInsideStick = (target: EventTarget | null): boolean => {
+    if (!stickEl || !(target instanceof Element)) return false;
+    return target.closest('[data-el="vpad-stick"]') === stickEl;
+  };
+
   const onDown = (ev: PointerEvent): void => {
+    if (isInsideStick(ev.target) && stickEl && stickPointerId === null) {
+      ev.preventDefault();
+      stickPointerId = ev.pointerId;
+      const [nx, ny] = computeVirtualStickVector(
+        ev.clientX,
+        ev.clientY,
+        stickEl.getBoundingClientRect(),
+      );
+      updateStickVisual(nx, ny);
+      onAnalogChange?.(nx, ny);
+      return;
+    }
+
     const btn = resolveBtn(ev.target);
     if (!btn) return;
     ev.preventDefault();
@@ -176,6 +258,18 @@ export function bindVirtualPadPointerEvents(
   };
 
   const onMove = (ev: PointerEvent): void => {
+    if (ev.pointerId === stickPointerId && stickEl) {
+      ev.preventDefault();
+      const [nx, ny] = computeVirtualStickVector(
+        ev.clientX,
+        ev.clientY,
+        stickEl.getBoundingClientRect(),
+      );
+      updateStickVisual(nx, ny);
+      onAnalogChange?.(nx, ny);
+      return;
+    }
+
     if (!activePointers.has(ev.pointerId)) return;
     const el = document.elementFromPoint(ev.clientX, ev.clientY);
     const btn = resolveBtn(el);
@@ -195,15 +289,16 @@ export function bindVirtualPadPointerEvents(
   };
 
   container.addEventListener("pointerdown", onDown);
-  container.addEventListener("pointermove", onMove);
+  window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
   window.addEventListener("pointercancel", onUp);
 
   return () => {
     container.removeEventListener("pointerdown", onDown);
-    container.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
     window.removeEventListener("pointercancel", onUp);
+    releaseStick();
     for (const id of Array.from(activePointers.keys())) {
       releasePointer(id);
     }

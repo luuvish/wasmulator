@@ -18,10 +18,12 @@ import type {
   CoreInstance,
   MovieStats,
   Nds3dScale,
+  Psp3dScale,
   SystemSlug,
   TransportMode,
 } from "../abi/types.js";
 import { loadSystemCore } from "../abi/wasm-loader.js";
+import { WebCodecsMpegPrefetcher } from "../media/webcodecs-mpeg.js";
 import { createHostRenderer } from "../renderer/create-renderer.js";
 import { WGP1_HEADER_BYTES } from "../renderer/gpu-command-decoder.js";
 import type { RenderBackend } from "../renderer/types.js";
@@ -34,7 +36,7 @@ import {
   type BlockBackingKind,
 } from "../storage/block-storage.js";
 import { isOpfsLockError } from "../storage/opfs-lock.js";
-import { OpfsStore } from "../storage/opfs-store.js";
+import { inspectPspMediaHeader, OpfsStore } from "../storage/opfs-store.js";
 import {
   AUDIO_RING_CAPACITY_FRAMES,
   AUDIO_TARGET_WATERMARK_FRAMES,
@@ -48,6 +50,11 @@ import {
   getNdsRuntimeConfig,
   mountLargeMediaDevice,
 } from "./nds-control.js";
+import {
+  dispatchPspControlMessage,
+  getPspRuntimeConfig,
+  pollCorePspUtilityDialog,
+} from "./psp-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 
 const workerScope = self as unknown as WorkerGlobalScopeLike;
@@ -64,6 +71,7 @@ let portAudioCapacity = AUDIO_RING_CAPACITY_FRAMES;
 let sampleRate = 48000;
 let drcRatio = 1.0;
 let activeScale3d: Nds3dScale = 1;
+let pspMpegPrefetcher: WebCodecsMpegPrefetcher | null = null;
 
 const blockStorage = new WorkerBlockStorageBridge();
 const opfsStore = new OpfsStore();
@@ -121,6 +129,16 @@ async function initSystem(slug: SystemSlug): Promise<void> {
   core.setAudioSampleRate(sampleRate);
   if (core.descriptor.slug === "nds") {
     core.setNds3dScale?.(activeScale3d);
+  } else if (core.descriptor.slug === "psp") {
+    core.setPsp3dScale?.(activeScale3d as Psp3dScale);
+    if (!pspMpegPrefetcher) {
+      pspMpegPrefetcher = new WebCodecsMpegPrefetcher();
+      void pspMpegPrefetcher.init();
+    } else {
+      pspMpegPrefetcher.reset();
+    }
+  } else {
+    pspMpegPrefetcher?.reset();
   }
   if (core.handlesNativeRewind) {
     rewindBuffer.clear();
@@ -142,6 +160,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     msxExpansionAudio: core.getMsxExpansionAudio?.(),
     snesConfig: getSnesRuntimeConfig(core),
     ndsConfig: getNdsRuntimeConfig(core),
+    pspConfig: getPspRuntimeConfig(core),
     cassetteStatus: core.getCassetteStatus?.(),
     opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
   });
@@ -352,6 +371,12 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           const strategy = selectMediaBackingStrategy(msg.file.size);
           if (strategy === "memory") {
             const bytes = new Uint8Array(await msg.file.arrayBuffer());
+            if (core.descriptor.slug === "psp") {
+              const info = inspectPspMediaHeader(msg.name, bytes.subarray(0, Math.min(4096, bytes.byteLength)));
+              if (info.encrypted && info.notice) {
+                post({ type: "notice", severity: "warn", message: info.notice });
+              }
+            }
             const dev = new MemoryBlockDevice(msg.name, bytes, isWritable);
             blockStorage.mount(msg.slotId, dev);
             activeMediaBacking = dev.kind;
@@ -359,6 +384,14 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           } else {
             // > 64 MiB: instant zero-copy Worker FileReaderSync chunk streaming (0s copy into RAM/OPFS)
             const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
+            if (core.descriptor.slug === "psp") {
+              const hdr = new Uint8Array(Math.min(4096, dev.byteLength));
+              dev.readSync(0, hdr);
+              const info = inspectPspMediaHeader(msg.name, hdr);
+              if (info.encrypted && info.notice) {
+                post({ type: "notice", severity: "warn", message: info.notice });
+              }
+            }
             const mounted = mountLargeMediaDevice(
               core,
               blockStorage,
@@ -441,6 +474,27 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       activeScale3d = (Math.max(1, Math.min(4, msg.scale | 0)) as Nds3dScale);
       if (!core) return;
       const result = dispatchNdsControlMessage(core, msg);
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "set-psp-3d-scale": {
+      activeScale3d = (Math.max(1, Math.min(4, msg.scale | 0)) as Psp3dScale);
+      if (!core) return;
+      const result = dispatchPspControlMessage(core, msg, pspMpegPrefetcher);
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "psp-utility-response":
+    case "psp-mpeg-submit":
+    case "psp-mpeg-reset": {
+      if (!core) return;
+      const result = dispatchPspControlMessage(core, msg, pspMpegPrefetcher);
       if (result.response) {
         post(result.response);
       }
@@ -592,6 +646,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
 
       const batteryDirty = core.consumeBatteryDirty();
       const dirtyMediaSlots = core.consumeDirtyMediaSlots?.() ?? [];
+      const pspUtilityDialog = pollCorePspUtilityDialog(core) ?? undefined;
       post(
         {
           type: "frame-done",
@@ -617,6 +672,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           frame1Height: presented.frame1Height,
           gpuCmdBytes: presented.gpuCmdBytes,
           nds3dScale: presented.nds3dScale,
+          psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
+          pspUtilityDialog,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
       );
@@ -705,6 +762,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "set-calibration": {
       activeScale3d = msg.calibration.scale3d;
       core?.setNds3dScale?.(activeScale3d);
+      core?.setPsp3dScale?.(activeScale3d as Psp3dScale);
       renderer?.setCalibration(msg.calibration);
       break;
     }

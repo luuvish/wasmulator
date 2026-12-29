@@ -5,14 +5,18 @@
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_NDS_RUNTIME_CONFIG,
+  DEFAULT_PSP_RUNTIME_CONFIG,
   DEFAULT_SNES_RUNTIME_CONFIG,
   MSX_MEDIA_SLOT,
   NDS_FIRMWARE_KEYS,
+  PSP_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
   type MsxExpansionAudioConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
   type NdsRuntimeConfig,
+  type Psp3dScale,
+  type PspRuntimeConfig,
   type SnesMousePort,
   type SnesRuntimeConfig,
   type SystemSlug,
@@ -23,6 +27,66 @@ export const SNES_CONFIG_STORAGE_KEY = "snes-config";
 export const SNES_HLE_DEFAULT_BADGE = "Clean-Room HLE Active (No BIOS/DSP ROM required)";
 export const NDS_CONFIG_STORAGE_KEY = "nds-config";
 export const NDS_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active";
+export const PSP_CONFIG_STORAGE_KEY = "psp-config";
+export const PSP_HLE_DEFAULT_BADGE = "Clean-Room HLE OS Kernel Active (Zero Proprietary Keys)";
+
+export interface PspFirmwareStatusSummary {
+  readonly mode: "hle" | "byo-font";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function resolvePspRuntimeConfig(
+  persisted: Partial<PspRuntimeConfig> | null | undefined,
+): PspRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_PSP_RUNTIME_CONFIG };
+  }
+  const rawScale = persisted.internal3dScale;
+  const internal3dScale: Psp3dScale =
+    rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+  const lcdColorCorrection =
+    typeof persisted.lcdColorCorrection === "boolean"
+      ? persisted.lcdColorCorrection
+      : DEFAULT_PSP_RUNTIME_CONFIG.lcdColorCorrection;
+  const analogDeadzone =
+    typeof persisted.analogDeadzone === "number" && Number.isFinite(persisted.analogDeadzone)
+      ? Math.max(0, Math.min(0.45, persisted.analogDeadzone))
+      : DEFAULT_PSP_RUNTIME_CONFIG.analogDeadzone;
+  const analogCircularityClamp =
+    typeof persisted.analogCircularityClamp === "boolean"
+      ? persisted.analogCircularityClamp
+      : DEFAULT_PSP_RUNTIME_CONFIG.analogCircularityClamp;
+  return {
+    internal3dScale,
+    lcdColorCorrection,
+    analogDeadzone,
+    analogCircularityClamp,
+  };
+}
+
+export function formatPspFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): PspFirmwareStatusSummary {
+  const loadedKeys = PSP_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo-font",
+      badgeText: "Clean-Room HLE OS Kernel + Local BYO Font Loaded",
+      noticeText:
+        "Unencrypted ELF, PRX, EBOOT.PBP, and user-decrypted UMD ISO/CSO images run via Clean-Room HLE (zero Kirk keys shipped). Local BYO font is stored strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: PSP_HLE_DEFAULT_BADGE,
+    noticeText:
+      "Clean-Room HLE OS Kernel (`sce*`) boots unencrypted homebrew ELF/PRX/PBP & user-decrypted UMD ISO/CSO with open fallback fonts (zero proprietary firmware or Kirk keys).",
+    loadedKeys,
+  };
+}
 
 export interface SnesDspFirmwareStatusSummary {
   readonly mode: "hle" | "lle-partial" | "lle-all";

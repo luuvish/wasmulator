@@ -24,9 +24,11 @@ import {
   classifyFirmwareSlotStatus,
   type OpfsQuotaInfo,
   type StoredFileMeta,
+  type VirtualMs0Snapshot,
 } from "../../storage/opfs-store.js";
 import {
   formatNdsFirmwareStatus,
+  formatPspFirmwareStatus,
   formatSnesDspFirmwareStatus,
 } from "../shell-policy.js";
 
@@ -60,6 +62,7 @@ export interface StoragePanelState {
   installedFirmwareKeys: ReadonlySet<string>;
   installedFirmwareSizes: ReadonlyMap<string, number>;
   opl4WavebankLoaded: boolean;
+  ms0Snapshot?: VirtualMs0Snapshot | null;
 }
 
 function escapeHtml(raw: string): string {
@@ -97,6 +100,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     installedFirmwareKeys: new Set(),
     installedFirmwareSizes: new Map(),
     opl4WavebankLoaded: false,
+    ms0Snapshot: null,
   };
 
   update(patch: Partial<StoragePanelState>): void {
@@ -114,11 +118,15 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isMsx = this.state.systemSlug === "msx";
     const isSnes = this.state.systemSlug === "snes";
     const isNds = this.state.systemSlug === "nds";
+    const isPsp = this.state.systemSlug === "psp";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const ndsFwStatus = isNds
       ? formatNdsFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const pspFwStatus = isPsp
+      ? formatPspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -214,6 +222,52 @@ export class WmulStoragePanelElement extends HTMLElement {
             </div>
             <p class="wmul-hint">${escapeHtml(ndsFwStatus.noticeText)}</p>
             <p class="wmul-hint">ROMs &gt;64 MiB stream instantaneously via Worker <code>FileReaderSync</code> (0s copy, 0 OPFS quota). Click <strong>Pin to OPFS Library</strong> below for offline one-click resume.</p>
+          </div>
+        `
+        : "";
+
+    const ms0 = this.state.ms0Snapshot;
+    const pspMs0FilesHtml =
+      ms0 && ms0.files.length > 0
+        ? ms0.files
+            .slice(0, 12)
+            .map(
+              (file) => `
+              <div class="wmul-slot-row">
+                <div class="wmul-slot-meta">
+                  <strong><code>ms0:/${escapeHtml(file.key)}</code></strong>
+                  <span class="wmul-hint">${fmtBytes(file.sizeBytes)}</span>
+                </div>
+                <div class="wmul-row">
+                  <button type="button" class="wmul-btn" data-ms0-export="${escapeHtml(file.key)}">Export</button>
+                  <button type="button" class="wmul-btn wmul-btn--danger" data-ms0-delete="${escapeHtml(file.key)}" ${ms0.readOnly ? "disabled" : ""}>×</button>
+                </div>
+              </div>
+            `,
+            )
+            .join("")
+        : `<p class="wmul-hint">Virtual Memory Stick <code>ms0:/</code> is ready (OPFS tree with 2s debounced auto-flush &amp; multi-tab lock guard).</p>`;
+
+    const pspConfigHtml =
+      isPsp && pspFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="psp-config-card">
+            <h4>PSP HLE Kernel, UMD Streaming &amp; <code>ms0:/</code></h4>
+            <div class="wmul-hle-badge wmul-hle-badge--${pspFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="psp-hle-badge" role="status">
+              ${escapeHtml(pspFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(pspFwStatus.noticeText)}</p>
+            <p class="wmul-hint">UMD <code>.iso</code>/<code>.cso</code> images (&gt;64 MiB up to 1.8+ GiB) stream instantaneously via Worker <code>FileReaderSync</code> (0s copy, 0 OPFS quota).</p>
+            <div class="wmul-info-card wmul-mt">
+              <div class="wmul-hud-row"><span>ms0:/ Files</span><strong>${ms0 ? ms0.files.length : 0} (${fmtBytes(ms0?.totalBytes ?? 0)})</strong></div>
+              <div class="wmul-hud-row"><span>ms0:/ Lock</span><strong>${ms0?.readOnly ? "Read-Only Conflict" : "Exclusive OPFS"}</strong></div>
+              <div class="wmul-hud-row"><span>ms0:/ Sync</span><strong>${ms0?.dirtyCount ? `${ms0.dirtyCount} dirty (2s flush)` : "Clean"}</strong></div>
+            </div>
+            <div class="wmul-row wmul-mt">
+              <button type="button" class="wmul-btn" data-el="ms0-flush" ${ms0?.readOnly ? "disabled" : ""}>Flush ms0:/</button>
+              <button type="button" class="wmul-btn" data-el="psp-demo-savedata">Test sceUtility Dialog</button>
+            </div>
+            <div class="wmul-mt" data-el="ms0-file-list">${pspMs0FilesHtml}</div>
           </div>
         `
         : "";
@@ -407,6 +461,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${msxProfileHtml}
         ${snesConfigHtml}
         ${ndsConfigHtml}
+        ${pspConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -475,6 +530,22 @@ export class WmulStoragePanelElement extends HTMLElement {
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {
       this.emit("wmul:flush-saves");
+    });
+    this.querySelector('[data-el="ms0-flush"]')?.addEventListener("click", () => {
+      this.emit("wmul:ms0-flush");
+    });
+    this.querySelector('[data-el="psp-demo-savedata"]')?.addEventListener("click", () => {
+      this.emit("wmul:psp-test-utility");
+    });
+    this.querySelectorAll<HTMLButtonElement>("[data-ms0-export]").forEach((btn) => {
+      btn.addEventListener("click", () =>
+        this.emit("wmul:ms0-export", { path: btn.dataset.ms0Export }),
+      );
+    });
+    this.querySelectorAll<HTMLButtonElement>("[data-ms0-delete]").forEach((btn) => {
+      btn.addEventListener("click", () =>
+        this.emit("wmul:ms0-delete", { path: btn.dataset.ms0Delete }),
+      );
     });
     this.querySelector('[data-el="pin-current"]')?.addEventListener("click", () => {
       this.emit("wmul:pin-media");

@@ -8,7 +8,12 @@ import type {
   FirmwareStatusKind,
   SystemSlug,
 } from "../abi/types.js";
-import { isOpfsLockError } from "./opfs-lock.js";
+import {
+  DebouncedFlushController,
+  type FlushReason,
+  type FlushStatus,
+} from "./debounced-flush.js";
+import { isOpfsLockError, OpfsLockManager, type OpfsLockState } from "./opfs-lock.js";
 
 export function classifyFirmwareSlotStatus(
   slot: FirmwareSlotDescriptor,
@@ -46,6 +51,7 @@ export type OpfsNamespace =
   | "bios"
   | "firmware"
   | "pinned"
+  | "ms0"
   | "settings";
 
 function sanitizeSegment(raw: string): string {
@@ -423,5 +429,452 @@ export class OpfsStore {
       usageBytes: memBytes,
       quotaBytes: 0,
     };
+  }
+
+  /** Writes a file into the recursive OPFS `wasmulator/ms0/<segments...>` virtual Memory Stick tree. */
+  async writeMs0File(ms0Path: string, bytes: Uint8Array): Promise<string> {
+    await this.init();
+    const norm = normalizeMs0Path(ms0Path);
+    if (!norm) {
+      throw new Error(`Invalid ms0:/ file path '${ms0Path}'`);
+    }
+    const memKey = `ms0/${norm}`;
+    if (!this.usingOpfs || !this.rootDir) {
+      this.memoryFallback.set(memKey, {
+        bytes: new Uint8Array(bytes),
+        updatedAt: Date.now(),
+      });
+      return norm;
+    }
+
+    try {
+      const segments = norm.split("/");
+      const fileName = segments.pop()!;
+      let dir = await this.rootDir.getDirectoryHandle("ms0", { create: true });
+      for (const seg of segments) {
+        dir = await dir.getDirectoryHandle(seg, { create: true });
+      }
+      const fileHandle = await dir.getFileHandle(fileName, { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(bytes as unknown as FileSystemWriteChunkType);
+      await writable.close();
+      return norm;
+    } catch (err) {
+      if (isOpfsLockError(err)) {
+        throw err;
+      }
+      this.memoryFallback.set(memKey, {
+        bytes: new Uint8Array(bytes),
+        updatedAt: Date.now(),
+      });
+      return norm;
+    }
+  }
+
+  /** Reads a file from the recursive OPFS `wasmulator/ms0/<segments...>` virtual Memory Stick tree. */
+  async readMs0File(ms0Path: string): Promise<Uint8Array | null> {
+    await this.init();
+    const norm = normalizeMs0Path(ms0Path);
+    if (!norm) return null;
+    const memKey = `ms0/${norm}`;
+    if (!this.usingOpfs || !this.rootDir) {
+      const entry = this.memoryFallback.get(memKey);
+      return entry ? new Uint8Array(entry.bytes) : null;
+    }
+
+    try {
+      const segments = norm.split("/");
+      const fileName = segments.pop()!;
+      let dir = await this.rootDir.getDirectoryHandle("ms0", { create: false });
+      for (const seg of segments) {
+        dir = await dir.getDirectoryHandle(seg, { create: false });
+      }
+      const fileHandle = await dir.getFileHandle(fileName, { create: false });
+      const file = await fileHandle.getFile();
+      return new Uint8Array(await file.arrayBuffer());
+    } catch {
+      const mem = this.memoryFallback.get(memKey);
+      return mem ? new Uint8Array(mem.bytes) : null;
+    }
+  }
+
+  /** Deletes a file from the OPFS `wasmulator/ms0/...` virtual Memory Stick tree. */
+  async deleteMs0File(ms0Path: string): Promise<void> {
+    await this.init();
+    const norm = normalizeMs0Path(ms0Path);
+    if (!norm) return;
+    this.memoryFallback.delete(`ms0/${norm}`);
+    if (!this.usingOpfs || !this.rootDir) return;
+
+    try {
+      const segments = norm.split("/");
+      const fileName = segments.pop()!;
+      let dir = await this.rootDir.getDirectoryHandle("ms0", { create: false });
+      for (const seg of segments) {
+        dir = await dir.getDirectoryHandle(seg, { create: false });
+      }
+      await dir.removeEntry(fileName);
+    } catch {
+      // Already removed
+    }
+  }
+
+  /** Lists all files recursively under `wasmulator/ms0/` (or optional `ms0DirPrefix`). */
+  async listMs0Files(ms0DirPrefix = ""): Promise<StoredFileMeta[]> {
+    await this.init();
+    const normPrefix = normalizeMs0Path(ms0DirPrefix);
+    const results: StoredFileMeta[] = [];
+
+    if (!this.usingOpfs || !this.rootDir) {
+      const base = normPrefix ? `ms0/${normPrefix}/` : "ms0/";
+      for (const [fullKey, entry] of this.memoryFallback.entries()) {
+        if (fullKey.startsWith(base) || (normPrefix && fullKey === `ms0/${normPrefix}`)) {
+          const relPath = fullKey.slice("ms0/".length);
+          results.push({
+            key: relPath,
+            name: relPath,
+            sizeBytes: entry.bytes.byteLength,
+            updatedAt: entry.updatedAt,
+          });
+        }
+      }
+      return results.sort((a, b) => a.key.localeCompare(b.key));
+    }
+
+    const walk = async (dir: FileSystemDirectoryHandle, relDir: string): Promise<void> => {
+      const iter = (dir as unknown as {
+        values?: () => AsyncIterable<FileSystemHandle>;
+      }).values;
+      if (typeof iter !== "function") return;
+      for await (const handle of iter.call(dir)) {
+        const nextRel = relDir ? `${relDir}/${handle.name}` : handle.name;
+        if (handle.kind === "file") {
+          const file = await (handle as FileSystemFileHandle).getFile();
+          results.push({
+            key: nextRel,
+            name: nextRel,
+            sizeBytes: file.size,
+            updatedAt: file.lastModified,
+          });
+        } else if (handle.kind === "directory") {
+          await walk(handle as FileSystemDirectoryHandle, nextRel);
+        }
+      }
+    };
+
+    try {
+      let dir = await this.rootDir.getDirectoryHandle("ms0", { create: false });
+      if (normPrefix) {
+        for (const seg of normPrefix.split("/")) {
+          dir = await dir.getDirectoryHandle(seg, { create: false });
+        }
+      }
+      await walk(dir, normPrefix);
+    } catch {
+      // Directory not created yet
+    }
+
+    return results.sort((a, b) => a.key.localeCompare(b.key));
+  }
+}
+
+export const PSP_MS0_LOCK_KEY = "psp-ms0";
+
+/**
+ * Normalizes a PSP Memory Stick path (`ms0:/PSP/SAVEDATA/FOO/DATA.BIN`, `ms0:PSP/...`, or
+ * relative `PSP/SAVEDATA/...`) into a safe forward-slash relative path without traversal (`..`).
+ */
+export function normalizeMs0Path(rawPath: string): string {
+  const stripped = rawPath
+    .trim()
+    .replace(/^ms0:\/*/i, "")
+    .replace(/\\/g, "/");
+  const out: string[] = [];
+  for (const part of stripped.split("/")) {
+    const seg = part.trim();
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      throw new Error(`Path traversal rejected in ms0:/ path '${rawPath}'`);
+    }
+    out.push(sanitizeSegment(seg));
+  }
+  return out.join("/");
+}
+
+export interface PspMediaHeaderInspection {
+  readonly format: "iso" | "cso" | "pbp" | "elf" | "prx" | "encrypted-psp" | "unknown";
+  readonly encrypted: boolean;
+  readonly notice?: string;
+}
+
+/**
+ * Clean-room magic header inspector for PSP media images (`.iso`, `.cso`, `.pbp`, `.elf`, `.prx`).
+ * Detects encrypted `~PSP` binaries cleanly and produces a neutral informational notice without
+ * attempting any proprietary decryption (zero Kirk keys).
+ */
+export function inspectPspMediaHeader(
+  filename: string,
+  headerBytes: Uint8Array,
+): PspMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  if (headerBytes.byteLength >= 4) {
+    const b0 = headerBytes[0]!;
+    const b1 = headerBytes[1]!;
+    const b2 = headerBytes[2]!;
+    const b3 = headerBytes[3]!;
+    // "~PSP" (0x7E 0x50 0x53 0x50) encrypted PRX/EBOOT binary
+    if (b0 === 0x7e && b1 === 0x50 && b2 === 0x53 && b3 === 0x50) {
+      return {
+        format: "encrypted-psp",
+        encrypted: true,
+        notice:
+          "Encrypted PSP executable detected (~PSP). wasmulator is clean-room and contains zero proprietary decryption keys — please supply an unencrypted homebrew ELF/PBP or user-decrypted image.",
+      };
+    }
+    // "CISO" compressed ISO
+    if (b0 === 0x43 && b1 === 0x49 && b2 === 0x53 && b3 === 0x4f) {
+      return { format: "cso", encrypted: false };
+    }
+    // "\x00PBP" EBOOT.PBP container
+    if (b0 === 0x00 && b1 === 0x50 && b2 === 0x42 && b3 === 0x50) {
+      // Check DATA.PSP offset (u32 LE at offset 0x20) for embedded encrypted ~PSP
+      if (headerBytes.byteLength >= 0x24) {
+        const view = new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
+        const dataPspOff = view.getUint32(0x20, true);
+        if (
+          dataPspOff + 4 <= headerBytes.byteLength &&
+          headerBytes[dataPspOff] === 0x7e &&
+          headerBytes[dataPspOff + 1] === 0x50 &&
+          headerBytes[dataPspOff + 2] === 0x53 &&
+          headerBytes[dataPspOff + 3] === 0x50
+        ) {
+          return {
+            format: "encrypted-psp",
+            encrypted: true,
+            notice:
+              "Encrypted EBOOT.PBP detected (~PSP payload). wasmulator contains zero proprietary decryption keys — only unencrypted homebrew or user-decrypted images are supported.",
+          };
+        }
+      }
+      return { format: "pbp", encrypted: false };
+    }
+    // "\x7fELF"
+    if (b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46) {
+      return { format: lower.endsWith(".prx") ? "prx" : "elf", encrypted: false };
+    }
+  }
+  if (lower.endsWith(".cso")) return { format: "cso", encrypted: false };
+  if (lower.endsWith(".iso")) return { format: "iso", encrypted: false };
+  if (lower.endsWith(".pbp")) return { format: "pbp", encrypted: false };
+  if (lower.endsWith(".prx")) return { format: "prx", encrypted: false };
+  if (lower.endsWith(".elf")) return { format: "elf", encrypted: false };
+  return { format: "unknown", encrypted: false };
+}
+
+export interface VirtualMs0Snapshot {
+  readonly files: readonly StoredFileMeta[];
+  readonly totalBytes: number;
+  readonly dirtyCount: number;
+  readonly readOnly: boolean;
+  readonly lockState: OpfsLockState;
+  readonly flushStatus: FlushStatus;
+}
+
+/**
+ * OPFS-backed PSP Virtual Memory Stick (`ms0:/`) directory store with:
+ * - In-memory dirty write buffer coalesced via 2-second debounced auto-flush (+ immediate flush on
+ *   pause / manual save / eject / pagehide / visibilitychange)
+ * - `BroadcastChannel("wasmulator-opfs-locks")` exclusive multi-tab lock guard +
+ *   `NoModificationAllowedError` non-destructive Read-Only fallback.
+ */
+export class VirtualMemoryStickStore {
+  private readonly opfs: OpfsStore;
+  private readonly locks: OpfsLockManager;
+  private readonly flushCtrl: DebouncedFlushController;
+  private readonly pendingWrites = new Map<string, Uint8Array>();
+  private readonly pendingDeletes = new Set<string>();
+  private readonly cache = new Map<string, Uint8Array>();
+  private readonly listeners = new Set<() => void>();
+  private lockState: OpfsLockState = { resourceKey: PSP_MS0_LOCK_KEY, status: "released" };
+  private unsubLock: (() => void) | null = null;
+  private unsubFlush: (() => void) | null = null;
+
+  constructor(opfs: OpfsStore, locks: OpfsLockManager, debounceMs = 2000) {
+    this.opfs = opfs;
+    this.locks = locks;
+    this.flushCtrl = new DebouncedFlushController((reason) => this.flushPendingToOpfs(reason), debounceMs);
+    this.unsubLock = this.locks.onChange((state) => {
+      if (state.resourceKey === PSP_MS0_LOCK_KEY) {
+        this.lockState = state;
+        this.emit();
+      }
+    });
+    this.unsubFlush = this.flushCtrl.onStatus(() => this.emit());
+  }
+
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  async acquireLock(probeTimeoutMs = 60): Promise<OpfsLockState> {
+    this.lockState = await this.locks.acquire(PSP_MS0_LOCK_KEY, probeTimeoutMs);
+    this.emit();
+    return this.lockState;
+  }
+
+  releaseLock(): void {
+    this.locks.release(PSP_MS0_LOCK_KEY);
+    this.lockState = this.locks.getState(PSP_MS0_LOCK_KEY);
+    this.emit();
+  }
+
+  isReadOnly(): boolean {
+    return this.lockState.status === "read-only-conflict" || this.locks.isReadOnly(PSP_MS0_LOCK_KEY);
+  }
+
+  getLockState(): OpfsLockState {
+    return this.lockState;
+  }
+
+  getFlushStatus(): FlushStatus {
+    return this.flushCtrl.getStatus();
+  }
+
+  /**
+   * Queues a write into `ms0:/<path>` and starts the 2-second debounced OPFS flush timer.
+   * Rejects non-destructively when in Read-Only multi-tab lock conflict mode.
+   */
+  writeFile(ms0Path: string, bytes: Uint8Array): { readonly ok: boolean; readonly path: string; readonly readOnlyBlocked?: boolean } {
+    const norm = normalizeMs0Path(ms0Path);
+    if (!norm) {
+      throw new Error(`Invalid ms0:/ path '${ms0Path}'`);
+    }
+    if (this.isReadOnly()) {
+      return { ok: false, path: norm, readOnlyBlocked: true };
+    }
+    const copy = new Uint8Array(bytes);
+    this.cache.set(norm, copy);
+    this.pendingDeletes.delete(norm);
+    this.pendingWrites.set(norm, copy);
+    this.flushCtrl.markDirty();
+    this.emit();
+    return { ok: true, path: norm };
+  }
+
+  async readFile(ms0Path: string): Promise<Uint8Array | null> {
+    const norm = normalizeMs0Path(ms0Path);
+    if (!norm || this.pendingDeletes.has(norm)) return null;
+    const cached = this.cache.get(norm);
+    if (cached) return new Uint8Array(cached);
+    const loaded = await this.opfs.readMs0File(norm);
+    if (loaded) {
+      this.cache.set(norm, new Uint8Array(loaded));
+    }
+    return loaded;
+  }
+
+  deleteFile(ms0Path: string): { readonly ok: boolean; readonly path: string; readonly readOnlyBlocked?: boolean } {
+    const norm = normalizeMs0Path(ms0Path);
+    if (!norm) return { ok: false, path: "" };
+    if (this.isReadOnly()) {
+      return { ok: false, path: norm, readOnlyBlocked: true };
+    }
+    this.cache.delete(norm);
+    this.pendingWrites.delete(norm);
+    this.pendingDeletes.add(norm);
+    this.flushCtrl.markDirty();
+    this.emit();
+    return { ok: true, path: norm };
+  }
+
+  async flushNow(reason: FlushReason): Promise<boolean> {
+    if (this.isReadOnly()) return false;
+    return this.flushCtrl.flushNow(reason);
+  }
+
+  async listFiles(dirPrefix = ""): Promise<StoredFileMeta[]> {
+    const normPrefix = dirPrefix ? normalizeMs0Path(dirPrefix) : "";
+    const persisted = await this.opfs.listMs0Files(normPrefix);
+    const byKey = new Map<string, StoredFileMeta>();
+    for (const item of persisted) {
+      if (!this.pendingDeletes.has(item.key)) {
+        byKey.set(item.key, item);
+      }
+    }
+    const now = Date.now();
+    for (const [key, bytes] of this.pendingWrites.entries()) {
+      if (!normPrefix || key.startsWith(`${normPrefix}/`) || key === normPrefix) {
+        byKey.set(key, {
+          key,
+          name: key,
+          sizeBytes: bytes.byteLength,
+          updatedAt: now,
+        });
+      }
+    }
+    return Array.from(byKey.values()).sort((a, b) => a.key.localeCompare(b.key));
+  }
+
+  async getSnapshot(): Promise<VirtualMs0Snapshot> {
+    const files = await this.listFiles();
+    let totalBytes = 0;
+    for (const f of files) totalBytes += f.sizeBytes;
+    return {
+      files,
+      totalBytes,
+      dirtyCount: this.pendingWrites.size + this.pendingDeletes.size,
+      readOnly: this.isReadOnly(),
+      lockState: this.lockState,
+      flushStatus: this.flushCtrl.getStatus(),
+    };
+  }
+
+  dispose(): void {
+    this.unsubLock?.();
+    this.unsubFlush?.();
+    this.flushCtrl.dispose();
+    this.listeners.clear();
+  }
+
+  private async flushPendingToOpfs(_reason: FlushReason): Promise<void> {
+    if (this.isReadOnly()) return;
+    const writes = Array.from(this.pendingWrites.entries());
+    const deletes = Array.from(this.pendingDeletes.values());
+    this.pendingWrites.clear();
+    this.pendingDeletes.clear();
+
+    try {
+      for (const [path, bytes] of writes) {
+        await this.opfs.writeMs0File(path, bytes);
+      }
+      for (const path of deletes) {
+        await this.opfs.deleteMs0File(path);
+      }
+    } catch (err) {
+      // Restore un-flushed entries safely
+      for (const [path, bytes] of writes) {
+        if (!this.pendingWrites.has(path)) this.pendingWrites.set(path, bytes);
+      }
+      for (const path of deletes) {
+        this.pendingDeletes.add(path);
+      }
+      if (isOpfsLockError(err)) {
+        this.lockState = this.locks.markSyncHandleConflict(
+          PSP_MS0_LOCK_KEY,
+          "ms0:/ Memory Stick OPFS lock held by another tab (NoModificationAllowedError).",
+        );
+        this.emit();
+        return;
+      }
+      throw err;
+    }
+    this.emit();
+  }
+
+  private emit(): void {
+    for (const fn of this.listeners) {
+      fn();
+    }
   }
 }

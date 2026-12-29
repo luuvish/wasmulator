@@ -155,6 +155,91 @@ export const NDS_FIRMWARE_KEYS = [
   "nds-firmware",
 ] as const;
 
+export type Psp3dScale = 1 | 2 | 3 | 4;
+
+export interface PspRuntimeConfig {
+  readonly internal3dScale: Psp3dScale;
+  readonly lcdColorCorrection: boolean;
+  readonly analogDeadzone: number;
+  readonly analogCircularityClamp: boolean;
+}
+
+export const DEFAULT_PSP_RUNTIME_CONFIG: PspRuntimeConfig = {
+  internal3dScale: 1,
+  lcdColorCorrection: true,
+  analogDeadzone: 0.15,
+  analogCircularityClamp: true,
+};
+
+export const PSP_MEDIA_SLOT = {
+  UMD_DISC: 0,
+} as const;
+
+export const PSP_FPS = {
+  num: 60000,
+  den: 1001,
+} as const;
+
+export const PSP_FIRMWARE_KEYS = ["psp-font"] as const;
+
+export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
+
+export type PspUtilitySaveDataMode =
+  | "load"
+  | "save"
+  | "list-load"
+  | "list-save"
+  | "delete";
+
+export type PspUtilityDialogRequest =
+  | {
+      readonly kind: "savedata";
+      readonly requestId: number;
+      readonly mode: PspUtilitySaveDataMode;
+      readonly title: string;
+      readonly gameTitle: string;
+      readonly saveName: string;
+      readonly detail: string;
+      readonly dataSizeBytes?: number;
+      readonly existingSlots?: readonly string[];
+    }
+  | {
+      readonly kind: "msgdialog";
+      readonly requestId: number;
+      readonly title: string;
+      readonly message: string;
+      readonly options: "ok" | "yes-no";
+      readonly defaultButton?: "ok" | "yes" | "no";
+    }
+  | {
+      readonly kind: "osk";
+      readonly requestId: number;
+      readonly title: string;
+      readonly prompt: string;
+      readonly initialText: string;
+      readonly maxLength: number;
+    };
+
+export interface PspUtilityDialogResponse {
+  readonly requestId: number;
+  readonly kind: PspUtilityDialogKind;
+  readonly status: "confirmed" | "yes" | "no" | "cancelled";
+  readonly selectedSlot?: string;
+  readonly text?: string;
+}
+
+export interface PspMpegPrefetchStats {
+  readonly mode: "webcodecs" | "fallback-silent";
+  readonly supported: boolean;
+  readonly configured: boolean;
+  readonly queuedFrames: number;
+  readonly submittedUnits: number;
+  readonly decodedFrames: number;
+  readonly heldFrames: number;
+  readonly droppedFrames: number;
+  readonly targetLeadFrames: number;
+}
+
 export interface DisplayDescriptor {
   readonly id: number;
   readonly maxWidth: number;
@@ -317,6 +402,10 @@ export interface CoreInstance {
   getSnesMousePort?(): SnesMousePort;
   setNds3dScale?(scale: Nds3dScale): void;
   getNds3dScale?(): Nds3dScale;
+  setPsp3dScale?(scale: Psp3dScale): void;
+  getPsp3dScale?(): Psp3dScale;
+  pollPspUtilityDialog?(): PspUtilityDialogRequest | null;
+  respondPspUtilityDialog?(response: PspUtilityDialogResponse): void;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -451,6 +540,9 @@ export function detectMediaSlotForFilename(
       return NDS_MEDIA_SLOT.SAVE_BACKUP;
     }
     return NDS_MEDIA_SLOT.GAME_CARD;
+  }
+  if (slug === "psp") {
+    return PSP_MEDIA_SLOT.UMD_DISC;
   }
   return 0;
 }

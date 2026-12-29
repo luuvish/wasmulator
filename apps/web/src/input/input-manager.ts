@@ -46,10 +46,19 @@ export interface PortKeyBindings {
   readonly buttons: Record<string, string>; // ButtonName -> KeyboardEvent.code
 }
 
+export interface AnalogKeyBindings {
+  up: string;
+  down: string;
+  left: string;
+  right: string;
+}
+
 export interface InputBindingsSnapshot {
   readonly systemSlug: string;
   readonly ports: PortKeyBindings[];
   readonly analogDeadzone: number;
+  readonly analogCircularityClamp?: boolean;
+  readonly analogKeys?: AnalogKeyBindings;
   readonly keyboardLayout?: KeyboardLayoutId;
 }
 
@@ -92,7 +101,15 @@ const DEFAULT_P1_KEYS: Record<string, string> = {
   E: "KeyX",
   W: "KeyA",
   HOME: "KeyH",
+  HOLD: "KeyO",
   LID: "KeyL",
+};
+
+const DEFAULT_ANALOG_KEYS: AnalogKeyBindings = {
+  up: "KeyI",
+  down: "KeyK",
+  left: "KeyJ",
+  right: "KeyL",
 };
 
 const DEFAULT_P2_KEYS: Record<string, string> = {
@@ -142,28 +159,57 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
       buttons,
     });
   }
+  const hasAxes = descriptor.inputPorts.some(
+    (p) => p.device.kind === "gamepad" && p.device.axes.length >= 2,
+  );
   return {
     systemSlug: descriptor.slug,
     ports,
     analogDeadzone: 0.15,
+    analogCircularityClamp: true,
+    ...(hasAxes ? { analogKeys: { ...DEFAULT_ANALOG_KEYS } } : {}),
   };
 }
 
+/**
+ * Applies radial deadzone and optional circularity clamping to normalized 2-axis stick input
+ * (`x, y in [-1, 1]`), returning signed 16-bit `InputFrame` axis coordinates (`[-32768, 32767]`).
+ */
 export function applyAnalogDeadzone(
   x: number,
   y: number,
   deadzone = 0.15,
+  circularityClamp = true,
 ): readonly [number, number] {
-  const mag = Math.hypot(x, y);
-  if (mag < deadzone || mag === 0) return [0, 0];
-  const clampedMag = Math.min(1, mag);
-  const scaled = (clampedMag - deadzone) / Math.max(0.001, 1 - deadzone);
-  const nx = (x / mag) * scaled;
-  const ny = (y / mag) * scaled;
+  const safeDz = Math.max(0, Math.min(0.95, Number.isFinite(deadzone) ? deadzone : 0.15));
+  const rawX = Number.isFinite(x) ? x : 0;
+  const rawY = Number.isFinite(y) ? y : 0;
+  const mag = Math.hypot(rawX, rawY);
+  if (mag < safeDz || mag === 0) return [0, 0];
+
+  let nx: number;
+  let ny: number;
+  if (circularityClamp) {
+    const clampedMag = Math.min(1, mag);
+    const scaled = (clampedMag - safeDz) / Math.max(0.001, 1 - safeDz);
+    nx = (rawX / mag) * scaled;
+    ny = (rawY / mag) * scaled;
+  } else {
+    const scaled = (mag - safeDz) / Math.max(0.001, 1 - safeDz);
+    nx = Math.max(-1, Math.min(1, (rawX / mag) * scaled));
+    ny = Math.max(-1, Math.min(1, (rawY / mag) * scaled));
+  }
+
   return [
     Math.max(-32768, Math.min(32767, Math.round(nx * 32767))),
     Math.max(-32768, Math.min(32767, Math.round(ny * 32767))),
   ];
+}
+
+/** Converts a signed 16-bit `InputFrame` axis (`-32768..32767`) to PSP 8-bit `sceCtrl` axis (`0..255`, center `128`). */
+export function analogAxisToPspU8(axisI16: number): number {
+  const clamped = Math.max(-32768, Math.min(32767, axisI16 | 0));
+  return Math.max(0, Math.min(255, Math.round(((clamped + 32768) / 65535) * 255)));
 }
 
 export interface GamepadLike {
@@ -209,9 +255,15 @@ export class InputManager {
   setDescriptor(descriptor: SystemDescriptor, savedBindings?: InputBindingsSnapshot | null): void {
     this.descriptor = descriptor;
     if (savedBindings && savedBindings.systemSlug === descriptor.slug) {
+      const defaults = buildDefaultBindings(descriptor);
       this.bindings = {
         systemSlug: descriptor.slug,
         analogDeadzone: savedBindings.analogDeadzone,
+        analogCircularityClamp:
+          savedBindings.analogCircularityClamp ?? defaults.analogCircularityClamp ?? true,
+        analogKeys: savedBindings.analogKeys
+          ? { ...savedBindings.analogKeys }
+          : defaults.analogKeys,
         keyboardLayout: savedBindings.keyboardLayout,
         ports: savedBindings.ports.map((p) => ({
           portId: p.portId,
@@ -225,6 +277,8 @@ export class InputManager {
     } else {
       this.bindings = buildDefaultBindings(descriptor);
     }
+    this.virtualAxis0X = 0;
+    this.virtualAxis0Y = 0;
     if (!this.hasKeyboardMatrix()) {
       this.keyboardCaptureEnabled = false;
       this.manualMatrix.fill(0);
@@ -275,6 +329,36 @@ export class InputManager {
 
   hasMicrophone(): boolean {
     return this.descriptor.inputPorts.some((p) => p.device.kind === "microphone");
+  }
+
+  hasAnalogStick(): boolean {
+    return this.descriptor.inputPorts.some(
+      (p) => p.device.kind === "gamepad" && p.device.axes.length >= 2,
+    );
+  }
+
+  setAnalogCircularityClamp(enabled: boolean): void {
+    this.bindings = {
+      ...this.bindings,
+      analogCircularityClamp: Boolean(enabled),
+    };
+    this.emitChange();
+  }
+
+  getAnalogCircularityClamp(): boolean {
+    return this.bindings.analogCircularityClamp ?? true;
+  }
+
+  rebindAnalogKey(direction: keyof AnalogKeyBindings, code: string): void {
+    const cur = this.bindings.analogKeys ?? { ...DEFAULT_ANALOG_KEYS };
+    this.bindings = {
+      ...this.bindings,
+      analogKeys: {
+        ...cur,
+        [direction]: code,
+      },
+    };
+    this.emitChange();
   }
 
   isLidClosed(): boolean {
@@ -434,6 +518,8 @@ export class InputManager {
       this.pressedKeys.clear();
       this.manualMatrix.fill(0);
       this.virtualPad0Mask = 0;
+      this.virtualAxis0X = 0;
+      this.virtualAxis0Y = 0;
       this.relativeDeltaX = 0;
       this.relativeDeltaY = 0;
       this.relativeMouseButtons = 0;
@@ -519,7 +605,12 @@ export class InputManager {
   }
 
   setVirtualAnalog(x: number, y: number): void {
-    const [ax, ay] = applyAnalogDeadzone(x, y, this.bindings.analogDeadzone);
+    const [ax, ay] = applyAnalogDeadzone(
+      x,
+      y,
+      this.bindings.analogDeadzone,
+      this.bindings.analogCircularityClamp ?? true,
+    );
     this.virtualAxis0X = ax;
     this.virtualAxis0Y = ay;
   }
@@ -650,6 +741,25 @@ export class InputManager {
         }
         if (port.portId === 0) pad0 |= mask;
         else if (port.portId === 1) pad1 |= mask;
+      }
+
+      // Keyboard analog stick emulation (for analog-capable systems like PSP)
+      if (this.hasAnalogStick() && this.bindings.analogKeys) {
+        const ak = this.bindings.analogKeys;
+        const kbX = (ak.right && this.pressedKeys.has(ak.right) ? 1 : 0) -
+          (ak.left && this.pressedKeys.has(ak.left) ? 1 : 0);
+        const kbY = (ak.down && this.pressedKeys.has(ak.down) ? 1 : 0) -
+          (ak.up && this.pressedKeys.has(ak.up) ? 1 : 0);
+        if (kbX !== 0 || kbY !== 0) {
+          const [kx, ky] = applyAnalogDeadzone(
+            kbX,
+            kbY,
+            0,
+            this.bindings.analogCircularityClamp ?? true,
+          );
+          axis0X = kx;
+          axis0Y = ky;
+        }
       }
     }
 
@@ -796,12 +906,20 @@ export class InputManager {
     }
     const rawX = gp.axes[0] ?? 0;
     const rawY = gp.axes[1] ?? 0;
-    const [ax, ay] = applyAnalogDeadzone(rawX, rawY, this.bindings.analogDeadzone);
-    // Also map left stick tilt cleanly to D-Pad for 8/16-bit digital pads
-    if (rawX < -0.45) mask |= padButtonBit("LEFT");
-    else if (rawX > 0.45) mask |= padButtonBit("RIGHT");
-    if (rawY < -0.45) mask |= padButtonBit("UP");
-    else if (rawY > 0.45) mask |= padButtonBit("DOWN");
+    const [ax, ay] = applyAnalogDeadzone(
+      rawX,
+      rawY,
+      this.bindings.analogDeadzone,
+      this.bindings.analogCircularityClamp ?? true,
+    );
+    // Map left stick tilt to D-Pad ONLY on digital-only systems (8/16-bit/NDS);
+    // analog-capable systems (PSP) keep left stick and D-Pad cleanly independent.
+    if (!this.hasAnalogStick()) {
+      if (rawX < -0.45) mask |= padButtonBit("LEFT");
+      else if (rawX > 0.45) mask |= padButtonBit("RIGHT");
+      if (rawY < -0.45) mask |= padButtonBit("UP");
+      else if (rawY > 0.45) mask |= padButtonBit("DOWN");
+    }
     return { mask, ax, ay };
   }
 
@@ -809,6 +927,12 @@ export class InputManager {
     for (const port of this.bindings.ports) {
       for (const bound of Object.values(port.buttons)) {
         if (bound === code) return true;
+      }
+    }
+    if (this.bindings.analogKeys) {
+      const ak = this.bindings.analogKeys;
+      if (code === ak.up || code === ak.down || code === ak.left || code === ak.right) {
+        return true;
       }
     }
     return false;
