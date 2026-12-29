@@ -29,6 +29,7 @@ import type {
 } from "../abi/types.js";
 import type { CalibrationConfig } from "../renderer/calibration.js";
 import { createHostRenderer } from "../renderer/create-renderer.js";
+import { WGP1_HEADER_BYTES } from "../renderer/gpu-command-decoder.js";
 import type {
   BuiltInShaderId,
   CustomShaderPreset,
@@ -110,6 +111,84 @@ export interface WorkerClientCallbacks {
   onNds3dScaleUpdated?(scale: Nds3dScale): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
   onFirmwareCleared?(ev: FirmwareMountedEvent): void;
+}
+
+const EMPTY_GPU_CMD_BYTES = new Uint8Array(0);
+
+export interface MainThreadFramePayload {
+  readonly frameIndex: number;
+  readonly framePixels: Uint8Array;
+  readonly frameWidth: number;
+  readonly frameHeight: number;
+  readonly frameInterlacedField?: InterlaceField;
+  readonly frame1Pixels?: Uint8Array;
+  readonly frame1Width?: number;
+  readonly frame1Height?: number;
+  readonly gpuCmdBytes?: Uint8Array;
+  readonly nds3dScale?: Nds3dScale;
+}
+
+/**
+ * Presents a transferred worker frame on the main-thread WebGPU/WebGL2 fallback backend.
+ * Executes any active `WGP1` 3D command stream, or explicitly clears stale 3D state when a
+ * 3D-capable frame emits 0 commands (e.g. 3D disabled across a screen transition).
+ */
+export function presentMainThreadFrame(
+  renderer: RenderBackend,
+  payload: MainThreadFramePayload,
+): { readonly gpuMs: number; readonly backend: RendererBackendKind } {
+  let extra3dMs = 0;
+  if (renderer.executeGpuCommands) {
+    if (payload.gpuCmdBytes && payload.gpuCmdBytes.byteLength > WGP1_HEADER_BYTES) {
+      const m3d = renderer.executeGpuCommands(
+        payload.gpuCmdBytes,
+        payload.nds3dScale ?? 1,
+        payload.frameIndex,
+      );
+      extra3dMs = m3d.gpuMs;
+    } else if (payload.nds3dScale !== undefined || payload.gpuCmdBytes !== undefined) {
+      renderer.executeGpuCommands(
+        EMPTY_GPU_CMD_BYTES,
+        payload.nds3dScale ?? 1,
+        payload.frameIndex,
+      );
+    }
+  }
+
+  const topSurface = {
+    displayId: 0,
+    width: payload.frameWidth,
+    height: payload.frameHeight,
+    strideBytes: payload.frameWidth * 4,
+    format: "rgba8888" as const,
+    pixels: payload.framePixels,
+    interlacedField: payload.frameInterlacedField ?? ("progressive" as const),
+  };
+
+  const metrics =
+    payload.frame1Pixels &&
+    payload.frame1Width &&
+    payload.frame1Height &&
+    renderer.presentDual2D
+      ? renderer.presentDual2D(
+          topSurface,
+          {
+            displayId: 1,
+            width: payload.frame1Width,
+            height: payload.frame1Height,
+            strideBytes: payload.frame1Width * 4,
+            format: "rgba8888",
+            pixels: payload.frame1Pixels,
+            interlacedField: "progressive",
+          },
+          payload.frameIndex,
+        )
+      : renderer.present2D(topSurface, payload.frameIndex);
+
+  return {
+    gpuMs: metrics.gpuMs + extra3dMs,
+    backend: metrics.backend,
+  };
 }
 
 export class EmulatorWorkerClient {
@@ -512,45 +591,20 @@ export class EmulatorWorkerClient {
             : msg.rendererBackend;
 
         if (this.mainRenderer && msg.framePixels && msg.frameWidth && msg.frameHeight) {
-          let extra3dMs = 0;
-          if (msg.gpuCmdBytes && msg.gpuCmdBytes.byteLength >= 12 && this.mainRenderer.executeGpuCommands) {
-            const m3d = this.mainRenderer.executeGpuCommands(
-              msg.gpuCmdBytes,
-              msg.nds3dScale ?? 1,
-              msg.stats.frameIndex,
-            );
-            extra3dMs = m3d.gpuMs;
-          }
-          const topSurface = {
-            displayId: 0,
-            width: msg.frameWidth,
-            height: msg.frameHeight,
-            strideBytes: msg.frameWidth * 4,
-            format: "rgba8888" as const,
-            pixels: msg.framePixels,
-            interlacedField: msg.frameInterlacedField ?? ("progressive" as const),
-          };
-          const metrics =
-            msg.frame1Pixels &&
-            msg.frame1Width &&
-            msg.frame1Height &&
-            this.mainRenderer.presentDual2D
-              ? this.mainRenderer.presentDual2D(
-                  topSurface,
-                  {
-                    displayId: 1,
-                    width: msg.frame1Width,
-                    height: msg.frame1Height,
-                    strideBytes: msg.frame1Width * 4,
-                    format: "rgba8888",
-                    pixels: msg.frame1Pixels,
-                    interlacedField: "progressive",
-                  },
-                  msg.stats.frameIndex,
-                )
-              : this.mainRenderer.present2D(topSurface, msg.stats.frameIndex);
-          gpuMs = metrics.gpuMs + extra3dMs;
-          backend = metrics.backend;
+          const presented = presentMainThreadFrame(this.mainRenderer, {
+            frameIndex: msg.stats.frameIndex,
+            framePixels: msg.framePixels,
+            frameWidth: msg.frameWidth,
+            frameHeight: msg.frameHeight,
+            frameInterlacedField: msg.frameInterlacedField,
+            frame1Pixels: msg.frame1Pixels,
+            frame1Width: msg.frame1Width,
+            frame1Height: msg.frame1Height,
+            gpuCmdBytes: msg.gpuCmdBytes,
+            nds3dScale: msg.nds3dScale,
+          });
+          gpuMs = presented.gpuMs;
+          backend = presented.backend;
         }
 
         this.callbacks.onFrame({

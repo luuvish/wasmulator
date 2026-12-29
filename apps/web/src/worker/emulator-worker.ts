@@ -23,6 +23,7 @@ import type {
 } from "../abi/types.js";
 import { loadSystemCore } from "../abi/wasm-loader.js";
 import { createHostRenderer } from "../renderer/create-renderer.js";
+import { WGP1_HEADER_BYTES } from "../renderer/gpu-command-decoder.js";
 import type { RenderBackend } from "../renderer/types.js";
 import {
   FileReaderSyncBlockDevice,
@@ -50,6 +51,7 @@ import {
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 
 const workerScope = self as unknown as WorkerGlobalScopeLike;
+const EMPTY_GPU_CMD_BYTES = new Uint8Array(0);
 
 let core: CoreInstance | null = null;
 let renderer: RenderBackend | null = null;
@@ -165,6 +167,7 @@ function presentActiveCoreFrame(frameIndex: number): {
   const isDual = c.descriptor.displays.length >= 2;
   const surface1 = isDual ? c.getVideoSurface(1) : null;
   const gpuCmds = c.descriptor.supportsGpu3d ? (c.getGpuCommandBuffer?.() ?? null) : null;
+  const hasGpuCmds = gpuCmds !== null && gpuCmds.byteLength > WGP1_HEADER_BYTES;
 
   let gpuMs = 0;
   let framePixels: Uint8Array | undefined;
@@ -177,9 +180,14 @@ function presentActiveCoreFrame(frameIndex: number): {
   const transfer: Transferable[] = [];
 
   if (renderer) {
-    if (gpuCmds && gpuCmds.byteLength >= 12 && renderer.executeGpuCommands) {
-      const m3d = renderer.executeGpuCommands(gpuCmds, activeScale3d, frameIndex);
-      gpuMs += m3d.gpuMs;
+    if (renderer.executeGpuCommands) {
+      if (hasGpuCmds) {
+        const m3d = renderer.executeGpuCommands(gpuCmds, activeScale3d, frameIndex);
+        gpuMs += m3d.gpuMs;
+      } else if (c.descriptor.supportsGpu3d) {
+        // Clear any stale 3D overlay when a 3D-capable core emits 0 GPU commands on this frame.
+        renderer.executeGpuCommands(EMPTY_GPU_CMD_BYTES, activeScale3d, frameIndex);
+      }
     }
     if (isDual && surface1 && renderer.presentDual2D) {
       const metrics = renderer.presentDual2D(surface0, surface1, frameIndex);
@@ -200,7 +208,7 @@ function presentActiveCoreFrame(frameIndex: number): {
       frame1Height = surface1.height;
       transfer.push(frame1Pixels.buffer);
     }
-    if (gpuCmds && gpuCmds.byteLength >= 12) {
+    if (hasGpuCmds) {
       gpuCmdBytes = new Uint8Array(gpuCmds);
       transfer.push(gpuCmdBytes.buffer);
     }
