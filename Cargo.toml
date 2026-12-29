@@ -18,6 +18,7 @@ members = [
     "crates/chips/snes-coproc",
     "crates/systems/sys-nes",
     "crates/systems/sys-msx",
+    "crates/systems/sys-snes",
     "apps/cli",
 ]
 
@@ -49,6 +50,7 @@ wasmulator-snes-coproc = { path = "crates/chips/snes-coproc" }
 # Internal system engines
 wasmulator-nes = { path = "crates/systems/sys-nes" }
 wasmulator-msx = { path = "crates/systems/sys-msx" }
+wasmulator-snes = { path = "crates/systems/sys-snes" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
