@@ -81,28 +81,32 @@ pub mod irq_bits {
     pub const WIFI: u32 = 1 << 24;
 }
 
-/// Clean-room ARM9 HLE BIOS exception vector table (`0xFFFF_0000..0xFFFF_006F`).
+/// Clean-room ARM9 HLE BIOS exception vector table (`0xFFFF_0000..0xFFFF_00F7`).
 ///
-/// Vector `0x18` (IRQ) reads the user IRQ handler pointer from `[dtcm_base + 0x3FFC]` via
-/// `MRC p15` and branches with ARM/Thumb interworking (`BXNE`), returning cleanly via
-/// `SUBS PC, LR, #4` even if no user handler is installed. Zero proprietary BIOS bytes.
-const HLE_BIOS9_WORDS: [u32; 28] = [
-    0xEAFF_FFFE, // 0x00: Reset -> B .
+/// - Vector `0x08` (SWI) branches to the clean-room SVC-mode `IntrWait`/`VBlankIntrWait` loop
+///   (`0xFFFF_0070`), entered only when `handle_hle_swi` defers `SWI 0x04`/`0x05` with an
+///   installed user IRQ handler. Uses only `R0..R3` (zero stack writes, preserves `R4..R12`).
+/// - Vector `0x18` (IRQ) reads the user IRQ handler pointer from `[dtcm_base + 0x3FFC]` via
+///   `MRC p15` and branches with ARM/Thumb interworking (`BXNE`), returning cleanly via
+///   `SUBS PC, LR, #4` even if no user handler is installed. Zero proprietary BIOS bytes.
+const HLE_BIOS9_WORDS: [u32; 62] = [
+    0xEAFF_FFFE, // 0x00: Reset -> B 0xFFFF_0000
     0xE25E_F000, // 0x04: Undef -> SUBS PC, LR, #0
-    0xE1B0_F00E, // 0x08: SWI   -> MOVS PC, LR
+    0xEA00_0018, // 0x08: SWI   -> B 0xFFFF_0070 (HLE SVC IntrWait)
     0xE25E_F004, // 0x0C: PAbt  -> SUBS PC, LR, #4
     0xE25E_F008, // 0x10: DAbt  -> SUBS PC, LR, #8
     0xE1A0_0000, // 0x14: Reserved -> NOP
     0xEA00_0008, // 0x18: IRQ   -> B 0xFFFF_0040
     0xE25E_F004, // 0x1C: FIQ   -> SUBS PC, LR, #4
-    0xE1A0_0000, // 0x20
-    0xE1A0_0000, // 0x24
-    0xE1A0_0000, // 0x28
-    0xE1A0_0000, // 0x2C
-    0xE1A0_0000, // 0x30
-    0xE1A0_0000, // 0x34
-    0xE1A0_0000, // 0x38
-    0xE1A0_0000, // 0x3C
+    0xE1A0_0000, // 0x20: NOP
+    0xE1A0_0000, // 0x24: NOP
+    0xE1A0_0000, // 0x28: NOP
+    0xE1A0_0000, // 0x2C: NOP
+    0xE1A0_0000, // 0x30: NOP
+    0xE1A0_0000, // 0x34: NOP
+    0xE1A0_0000, // 0x38: NOP
+    0xE1A0_0000, // 0x3C: NOP
+    // IRQ dispatcher (`0xFFFF_0040..0xFFFF_006C`):
     0xE92D_500F, // 0x40: STMFD SP!, {R0-R3, R12, LR}
     0xEE19_0F11, // 0x44: MRC p15, 0, R0, c9, c1, 0  (DTCM reg)
     0xE3C0_0C0F, // 0x48: BIC R0, R0, #0xF00
@@ -115,31 +119,72 @@ const HLE_BIOS9_WORDS: [u32; 28] = [
     0xE8BD_500F, // 0x64: LDMFD SP!, {R0-R3, R12, LR}
     0xE25E_F004, // 0x68: SUBS PC, LR, #4
     0xE1A0_0000, // 0x6C: NOP
+    // Clean-room SVC IntrWait (`0xFFFF_0070..0xFFFF_00F4`): R0 = discard_old, R1 = mask
+    0xEE19_2F11, // 0x70: MRC p15, 0, R2, c9, c1, 0  (DTCM reg)
+    0xE3C2_2C0F, // 0x74: BIC R2, R2, #0xF00
+    0xE3C2_20FF, // 0x78: BIC R2, R2, #0x0FF
+    0xE282_2901, // 0x7C: ADD R2, R2, #0x4000        (dtcm_base + 0x4000)
+    0xE242_2008, // 0x80: SUB R2, R2, #8             (R2 = dtcm_base + 0x3FF8 INTR_CHECK)
+    0xE3A0_3301, // 0x84: MOV R3, #0x0400_0000       (R3 = I/O base; IME at [R3, #0x208])
+    0xE350_0000, // 0x88: CMP R0, #0                 (discard_old == 0?)
+    0x0A00_0004, // 0x8C: BEQ 0xFFFF_00A4            (-> wait_loop)
+    0xE3A0_0000, // 0x90: MOV R0, #0
+    0xE583_0208, // 0x94: STR R0, [R3, #0x208]       (IME = 0)
+    0xE592_0000, // 0x98: LDR R0, [R2]               (INTR_CHECK)
+    0xE1C0_0001, // 0x9C: BIC R0, R0, R1             (discard old mask bits)
+    0xE582_0000, // 0xA0: STR R0, [R2]
+    // wait_loop (`0xFFFF_00A4`):
+    0xE3A0_0000, // 0xA4: MOV R0, #0
+    0xE583_0208, // 0xA8: STR R0, [R3, #0x208]       (IME = 0 — atomic check)
+    0xE592_0000, // 0xAC: LDR R0, [R2]               (INTR_CHECK)
+    0xE110_0001, // 0xB0: TST R0, R1
+    0x1A00_000A, // 0xB4: BNE 0xFFFF_00E4            (-> done)
+    0xE3A0_0001, // 0xB8: MOV R0, #1
+    0xE583_0208, // 0xBC: STR R0, [R3, #0x208]       (IME = 1)
+    0xE3A0_0000, // 0xC0: MOV R0, #0
+    0xEE07_0F90, // 0xC4: MCR p15, 0, R0, c7, c0, 4  (CP15 WFI Halt with CPSR.I == 1)
+    0xE10F_0000, // 0xC8: MRS R0, CPSR
+    0xE3C0_0080, // 0xCC: BIC R0, R0, #0x80          (unmask CPSR.I)
+    0xE121_F000, // 0xD0: MSR CPSR_c, R0             (ends block -> pending IRQ fires)
+    0xE1A0_0000, // 0xD4: NOP                        (IRQ returns here via SUBS PC, LR, #4)
+    0xE380_0080, // 0xD8: ORR R0, R0, #0x80          (re-mask CPSR.I)
+    0xE121_F000, // 0xDC: MSR CPSR_c, R0
+    0xEAFF_FFEF, // 0xE0: B 0xFFFF_00A4              (-> wait_loop)
+    // done (`0xFFFF_00E4`):
+    0xE1C0_0001, // 0xE4: BIC R0, R0, R1             (clear matched INTR_CHECK bits)
+    0xE582_0000, // 0xE8: STR R0, [R2]
+    0xE3A0_0001, // 0xEC: MOV R0, #1
+    0xE583_0208, // 0xF0: STR R0, [R3, #0x208]       (IME = 1)
+    0xE1B0_F00E, // 0xF4: MOVS PC, LR                (return to caller PC + restore SPSR_svc)
 ];
 
-/// Clean-room ARM7 HLE BIOS exception vector table (`0x0000_0000..0x0000_0063`).
+/// Clean-room ARM7 HLE BIOS exception vector table (`0x0000_0000..0x0000_00D7`).
 ///
-/// Vector `0x18` (IRQ) reads the user IRQ handler pointer from `[0x03FF_FFFC]` (`0x0380_FFFC`)
-/// and branches with ARM/Thumb interworking (`BXNE`). Zero proprietary BIOS bytes.
-const HLE_BIOS7_WORDS: [u32; 25] = [
-    0xEAFF_FFFE, // 0x00: Reset -> B .
+/// - Vector `0x08` (SWI) branches to the clean-room SVC-mode `IntrWait`/`VBlankIntrWait` loop
+///   (`0x0000_0064`), entered only when `handle_hle_swi` defers `SWI 0x04`/`0x05` with an
+///   installed user IRQ handler. Uses only `R0..R3` (zero stack writes, preserves `R4..R12`).
+/// - Vector `0x18` (IRQ) reads the user IRQ handler pointer from `[0x03FF_FFFC]` (`0x0380_FFFC`)
+///   and branches with ARM/Thumb interworking (`BXNE`). Zero proprietary BIOS bytes.
+const HLE_BIOS7_WORDS: [u32; 54] = [
+    0xEAFF_FFFE, // 0x00: Reset -> B 0x0000_0000
     0xE25E_F000, // 0x04: Undef -> SUBS PC, LR, #0
-    0xE1B0_F00E, // 0x08: SWI   -> MOVS PC, LR
+    0xEA00_0015, // 0x08: SWI   -> B 0x0000_0064 (HLE SVC IntrWait)
     0xE25E_F004, // 0x0C: PAbt  -> SUBS PC, LR, #4
     0xE25E_F008, // 0x10: DAbt  -> SUBS PC, LR, #8
     0xE1A0_0000, // 0x14: Reserved -> NOP
     0xEA00_0008, // 0x18: IRQ   -> B 0x0000_0040
     0xE25E_F004, // 0x1C: FIQ   -> SUBS PC, LR, #4
-    0xE1A0_0000, // 0x20
-    0xE1A0_0000, // 0x24
-    0xE1A0_0000, // 0x28
-    0xE1A0_0000, // 0x2C
-    0xE1A0_0000, // 0x30
-    0xE1A0_0000, // 0x34
-    0xE1A0_0000, // 0x38
-    0xE1A0_0000, // 0x3C
+    0xE1A0_0000, // 0x20: NOP
+    0xE1A0_0000, // 0x24: NOP
+    0xE1A0_0000, // 0x28: NOP
+    0xE1A0_0000, // 0x2C: NOP
+    0xE1A0_0000, // 0x30: NOP
+    0xE1A0_0000, // 0x34: NOP
+    0xE1A0_0000, // 0x38: NOP
+    0xE1A0_0000, // 0x3C: NOP
+    // IRQ dispatcher (`0x0000_0040..0x0000_0060`):
     0xE92D_500F, // 0x40: STMFD SP!, {R0-R3, R12, LR}
-    0xE3A0_0301, // 0x44: MOV R0, #0x04000000
+    0xE3A0_0301, // 0x44: MOV R0, #0x0400_0000
     0xE510_1004, // 0x48: LDR R1, [R0, #-4]          (0x03FF_FFFC == 0x0380_FFFC)
     0xE351_0000, // 0x4C: CMP R1, #0
     0x11A0_E00F, // 0x50: MOVNE LR, PC               (LR = 0x0000_0058)
@@ -147,6 +192,38 @@ const HLE_BIOS7_WORDS: [u32; 25] = [
     0xE8BD_500F, // 0x58: LDMFD SP!, {R0-R3, R12, LR}
     0xE25E_F004, // 0x5C: SUBS PC, LR, #4
     0xE1A0_0000, // 0x60: NOP
+    // Clean-room SVC IntrWait (`0x0000_0064..0x0000_00D4`): R0 = discard_old, R1 = mask
+    0xE3A0_3301, // 0x64: MOV R3, #0x0400_0000       (R3 = I/O base; IME at [R3, #0x208])
+    0xE243_2008, // 0x68: SUB R2, R3, #8             (R2 = 0x03FF_FFF8 == 0x0380_FFF8 INTR_CHECK)
+    0xE350_0000, // 0x6C: CMP R0, #0                 (discard_old == 0?)
+    0x0A00_0004, // 0x70: BEQ 0x0000_0088            (-> wait_loop)
+    0xE3A0_0000, // 0x74: MOV R0, #0
+    0xE583_0208, // 0x78: STR R0, [R3, #0x208]       (IME = 0)
+    0xE592_0000, // 0x7C: LDR R0, [R2]               (INTR_CHECK)
+    0xE1C0_0001, // 0x80: BIC R0, R0, R1             (discard old mask bits)
+    0xE582_0000, // 0x84: STR R0, [R2]
+    // wait_loop (`0x0000_0088`):
+    0xE3A0_0000, // 0x88: MOV R0, #0
+    0xE583_0208, // 0x8C: STR R0, [R3, #0x208]       (IME = 0 — atomic check)
+    0xE592_0000, // 0x90: LDR R0, [R2]               (INTR_CHECK)
+    0xE110_0001, // 0x94: TST R0, R1
+    0x1A00_0009, // 0x98: BNE 0x0000_00C4            (-> done)
+    0xE3A0_0001, // 0x9C: MOV R0, #1
+    0xE583_0208, // 0xA0: STR R0, [R3, #0x208]       (IME = 1)
+    0xEF06_0000, // 0xA4: SWI #0x060000              (HLE Halt; preserves LR_svc/SPSR_svc/R0-R3)
+    0xE10F_0000, // 0xA8: MRS R0, CPSR
+    0xE3C0_0080, // 0xAC: BIC R0, R0, #0x80          (unmask CPSR.I)
+    0xE121_F000, // 0xB0: MSR CPSR_c, R0             (ends block -> pending IRQ fires)
+    0xE1A0_0000, // 0xB4: NOP                        (IRQ returns here via SUBS PC, LR, #4)
+    0xE380_0080, // 0xB8: ORR R0, R0, #0x80          (re-mask CPSR.I)
+    0xE121_F000, // 0xBC: MSR CPSR_c, R0
+    0xEAFF_FFF0, // 0xC0: B 0x0000_0088              (-> wait_loop)
+    // done (`0x0000_00C4`):
+    0xE1C0_0001, // 0xC4: BIC R0, R0, R1             (clear matched INTR_CHECK bits)
+    0xE582_0000, // 0xC8: STR R0, [R2]
+    0xE3A0_0001, // 0xCC: MOV R0, #1
+    0xE583_0208, // 0xD0: STR R0, [R3, #0x208]       (IME = 1)
+    0xE1B0_F00E, // 0xD4: MOVS PC, LR                (return to caller PC + restore SPSR_svc)
 ];
 
 /// Fixed-capacity 16-word IPC hardware FIFO (zero heap allocations).
@@ -998,6 +1075,11 @@ pub struct NdsBus {
     pub ime7: u32,
     pub ie7: u32,
     pub if7: u32,
+    /// Last IRQ line level pushed into `Arm946Es::set_irq_line` (runtime-only, triggers
+    /// `should_yield()` immediately on `IME`/`IE`/`IF` assertion changes within a quantum).
+    pub arm9_irq_line_shadow: bool,
+    /// Last IRQ line level pushed into `Arm7Tdmi::set_irq_line` (runtime-only).
+    pub arm7_irq_line_shadow: bool,
 
     // IPC
     pub ipcsync9: u16,
@@ -1111,6 +1193,8 @@ impl NdsBus {
             ime7: 0,
             ie7: 0,
             if7: 0,
+            arm9_irq_line_shadow: false,
+            arm7_irq_line_shadow: false,
             ipcsync9: 0,
             ipcsync7: 0,
             ipcfifocnt9: 0,
@@ -1188,6 +1272,8 @@ impl NdsBus {
         self.ime7 = 0;
         self.ie7 = 0;
         self.if7 = 0;
+        self.arm9_irq_line_shadow = false;
+        self.arm7_irq_line_shadow = false;
         self.ipcsync9 = 0;
         self.ipcsync7 = 0;
         self.ipcfifocnt9 = 0;
@@ -1310,6 +1396,8 @@ impl NdsBus {
         self.arm7_intr_wait_mask = snap.arm7_intr_wait_mask;
         self.cp15_shadow = snap.cp15_shadow;
         self.ipc_sync_wakeup = false;
+        self.arm9_irq_line_shadow = false;
+        self.arm7_irq_line_shadow = false;
         self.arm9_soft_reset_req = false;
         self.arm7_soft_reset_req = false;
         self.arm7_halt_req = false;
@@ -3709,6 +3797,25 @@ impl NdsBus {
                 true
             }
             HleSwiOutcome::IntrWait { discard_old, mask } => {
+                let handler = self.read_irq_handler_ptr(is_arm7);
+                let can_use_svc_bios = is_arm7 || self.cp15_shadow.high_vectors();
+                if handler != 0 && can_use_svc_bios {
+                    // Normalize `R0`/`R1` so both `SWI 0x04` (`IntrWait`) and `SWI 0x05`
+                    // (`VBlankIntrWait`) share the clean-room SVC wait loop at `0xFFFF_0008`
+                    // (ARM9) / `0x0000_0008` (ARM7). Returning `false` lets `cpu-arm` enter
+                    // Supervisor mode with exact `LR_svc` and `SPSR_svc` (preserving caller
+                    // mode and ARM/Thumb state) so non-matching IRQs never leak guest cycles.
+                    regs[0] = u32::from(discard_old);
+                    regs[1] = mask;
+                    if is_arm7 {
+                        self.arm7_intr_wait_mask = 0;
+                    } else {
+                        self.arm9_intr_wait_mask = 0;
+                    }
+                    return false;
+                }
+
+                // Fallback for minimal synthetic unit tests without an installed IRQ handler.
                 if is_arm7 {
                     self.ime7 = 1;
                 } else {
@@ -3994,7 +4101,7 @@ impl BusArm for Arm9BusView<'_> {
 
     #[inline(always)]
     fn should_yield(&self) -> bool {
-        self.bus.ipc_sync_wakeup
+        self.bus.ipc_sync_wakeup || self.bus.arm9_irq_asserted() != self.bus.arm9_irq_line_shadow
     }
 
     #[inline(always)]
@@ -4074,6 +4181,8 @@ impl BusArm for Arm7BusView<'_> {
     #[inline(always)]
     fn should_yield(&self) -> bool {
         self.bus.ipc_sync_wakeup
+            || self.bus.arm7_halt_req
+            || self.bus.arm7_irq_asserted() != self.bus.arm7_irq_line_shadow
     }
 
     #[inline(always)]
@@ -4661,5 +4770,160 @@ mod tests {
         assert_eq!(bus.if9 & irq_bits::GXFIFO, 0);
         assert!(!bus.arm9_irq_pending());
         assert!(!bus.arm9_irq_asserted());
+    }
+
+    #[test]
+    fn hle_bios_vectors_disassemble_and_encode_exact_svc_intrwait_opcodes() {
+        use wasmulator_cpu_arm::disassemble_arm_word;
+
+        let expected_bios9: [&str; 62] = [
+            "B 0xFFFF0000",                // 0x00: Reset
+            "SUBS PC, LR, #0x0",           // 0x04: Undef
+            "B 0xFFFF0070",                // 0x08: SWI -> HLE SVC IntrWait
+            "SUBS PC, LR, #0x4",           // 0x0C: PAbt
+            "SUBS PC, LR, #0x8",           // 0x10: DAbt
+            "MOV R0, R0",                  // 0x14: Reserved (NOP)
+            "B 0xFFFF0040",                // 0x18: IRQ
+            "SUBS PC, LR, #0x4",           // 0x1C: FIQ
+            "MOV R0, R0",                  // 0x20
+            "MOV R0, R0",                  // 0x24
+            "MOV R0, R0",                  // 0x28
+            "MOV R0, R0",                  // 0x2C
+            "MOV R0, R0",                  // 0x30
+            "MOV R0, R0",                  // 0x34
+            "MOV R0, R0",                  // 0x38
+            "MOV R0, R0",                  // 0x3C
+            "STMDB SP!, {R0-R3, R12, LR}", // 0x40: IRQ wrapper
+            "MRC p15, 0, R0, c9, c1, 0",   // 0x44
+            "BIC R0, R0, #0xF00",          // 0x48
+            "BIC R0, R0, #0xFF",           // 0x4C
+            "ADD R0, R0, #0x4000",         // 0x50
+            "LDR R1, [R0, #-0x4]",         // 0x54
+            "CMP R1, #0x0",                // 0x58
+            "MOVNE LR, PC",                // 0x5C
+            "BXNE R1",                     // 0x60
+            "LDMIA SP!, {R0-R3, R12, LR}", // 0x64
+            "SUBS PC, LR, #0x4",           // 0x68
+            "MOV R0, R0",                  // 0x6C
+            "MRC p15, 0, R2, c9, c1, 0",   // 0x70: SVC IntrWait start
+            "BIC R2, R2, #0xF00",          // 0x74
+            "BIC R2, R2, #0xFF",           // 0x78
+            "ADD R2, R2, #0x4000",         // 0x7C
+            "SUB R2, R2, #0x8",            // 0x80
+            "MOV R3, #0x4000000",          // 0x84
+            "CMP R0, #0x0",                // 0x88
+            "BEQ 0xFFFF00A4",              // 0x8C: -> wait_loop
+            "MOV R0, #0x0",                // 0x90
+            "STR R0, [R3, #0x208]",        // 0x94
+            "LDR R0, [R2]",                // 0x98
+            "BIC R0, R0, R1",              // 0x9C
+            "STR R0, [R2]",                // 0xA0
+            "MOV R0, #0x0",                // 0xA4: wait_loop
+            "STR R0, [R3, #0x208]",        // 0xA8
+            "LDR R0, [R2]",                // 0xAC
+            "TST R0, R1",                  // 0xB0
+            "BNE 0xFFFF00E4",              // 0xB4: -> done
+            "MOV R0, #0x1",                // 0xB8
+            "STR R0, [R3, #0x208]",        // 0xBC
+            "MOV R0, #0x0",                // 0xC0
+            "MCR p15, 0, R0, c7, c0, 4",   // 0xC4: WFI Halt
+            "MRS R0, CPSR",                // 0xC8
+            "BIC R0, R0, #0x80",           // 0xCC
+            "MSR CPSR_c, R0",              // 0xD0
+            "MOV R0, R0",                  // 0xD4: NOP (IRQ returns here)
+            "ORR R0, R0, #0x80",           // 0xD8
+            "MSR CPSR_c, R0",              // 0xDC
+            "B 0xFFFF00A4",                // 0xE0: -> wait_loop
+            "BIC R0, R0, R1",              // 0xE4: done
+            "STR R0, [R2]",                // 0xE8
+            "MOV R0, #0x1",                // 0xEC
+            "STR R0, [R3, #0x208]",        // 0xF0
+            "MOVS PC, LR",                 // 0xF4
+        ];
+
+        assert_eq!(HLE_BIOS9_WORDS.len(), expected_bios9.len());
+        for (i, (&word, &want)) in HLE_BIOS9_WORDS
+            .iter()
+            .zip(expected_bios9.iter())
+            .enumerate()
+        {
+            let addr = 0xFFFF_0000u32 + (i as u32) * 4;
+            let got = disassemble_arm_word(addr, word, true).to_string();
+            assert_eq!(
+                got, want,
+                "HLE_BIOS9_WORDS[{i}] @ {addr:#010X} ({word:#010X})"
+            );
+        }
+
+        let expected_bios7: [&str; 54] = [
+            "B 0x00000000",                // 0x00: Reset
+            "SUBS PC, LR, #0x0",           // 0x04: Undef
+            "B 0x00000064",                // 0x08: SWI -> HLE SVC IntrWait
+            "SUBS PC, LR, #0x4",           // 0x0C: PAbt
+            "SUBS PC, LR, #0x8",           // 0x10: DAbt
+            "MOV R0, R0",                  // 0x14: Reserved (NOP)
+            "B 0x00000040",                // 0x18: IRQ
+            "SUBS PC, LR, #0x4",           // 0x1C: FIQ
+            "MOV R0, R0",                  // 0x20
+            "MOV R0, R0",                  // 0x24
+            "MOV R0, R0",                  // 0x28
+            "MOV R0, R0",                  // 0x2C
+            "MOV R0, R0",                  // 0x30
+            "MOV R0, R0",                  // 0x34
+            "MOV R0, R0",                  // 0x38
+            "MOV R0, R0",                  // 0x3C
+            "STMDB SP!, {R0-R3, R12, LR}", // 0x40: IRQ wrapper
+            "MOV R0, #0x4000000",          // 0x44
+            "LDR R1, [R0, #-0x4]",         // 0x48
+            "CMP R1, #0x0",                // 0x4C
+            "MOVNE LR, PC",                // 0x50
+            "BXNE R1",                     // 0x54
+            "LDMIA SP!, {R0-R3, R12, LR}", // 0x58
+            "SUBS PC, LR, #0x4",           // 0x5C
+            "MOV R0, R0",                  // 0x60
+            "MOV R3, #0x4000000",          // 0x64: SVC IntrWait start
+            "SUB R2, R3, #0x8",            // 0x68
+            "CMP R0, #0x0",                // 0x6C
+            "BEQ 0x00000088",              // 0x70: -> wait_loop
+            "MOV R0, #0x0",                // 0x74
+            "STR R0, [R3, #0x208]",        // 0x78
+            "LDR R0, [R2]",                // 0x7C
+            "BIC R0, R0, R1",              // 0x80
+            "STR R0, [R2]",                // 0x84
+            "MOV R0, #0x0",                // 0x88: wait_loop
+            "STR R0, [R3, #0x208]",        // 0x8C
+            "LDR R0, [R2]",                // 0x90
+            "TST R0, R1",                  // 0x94
+            "BNE 0x000000C4",              // 0x98: -> done
+            "MOV R0, #0x1",                // 0x9C
+            "STR R0, [R3, #0x208]",        // 0xA0
+            "SWI 0x60000",                 // 0xA4: HLE Halt
+            "MRS R0, CPSR",                // 0xA8
+            "BIC R0, R0, #0x80",           // 0xAC
+            "MSR CPSR_c, R0",              // 0xB0
+            "MOV R0, R0",                  // 0xB4: NOP (IRQ returns here)
+            "ORR R0, R0, #0x80",           // 0xB8
+            "MSR CPSR_c, R0",              // 0xBC
+            "B 0x00000088",                // 0xC0: -> wait_loop
+            "BIC R0, R0, R1",              // 0xC4: done
+            "STR R0, [R2]",                // 0xC8
+            "MOV R0, #0x1",                // 0xCC
+            "STR R0, [R3, #0x208]",        // 0xD0
+            "MOVS PC, LR",                 // 0xD4
+        ];
+
+        assert_eq!(HLE_BIOS7_WORDS.len(), expected_bios7.len());
+        for (i, (&word, &want)) in HLE_BIOS7_WORDS
+            .iter()
+            .zip(expected_bios7.iter())
+            .enumerate()
+        {
+            let addr = (i as u32) * 4;
+            let got = disassemble_arm_word(addr, word, false).to_string();
+            assert_eq!(
+                got, want,
+                "HLE_BIOS7_WORDS[{i}] @ {addr:#010X} ({word:#010X})"
+            );
+        }
     }
 }

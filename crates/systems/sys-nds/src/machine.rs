@@ -559,12 +559,16 @@ impl NdsMachine {
         if self.bus.arm9_irq_pending() {
             self.arm9.set_halted(false);
         }
-        self.arm9.set_irq_line(self.bus.arm9_irq_asserted());
+        let irq9 = self.bus.arm9_irq_asserted();
+        self.bus.arm9_irq_line_shadow = irq9;
+        self.arm9.set_irq_line(irq9);
 
         if self.bus.arm7_irq_pending() {
             self.arm7.set_halted(false);
         }
-        self.arm7.set_irq_line(self.bus.arm7_irq_asserted());
+        let irq7 = self.bus.arm7_irq_asserted();
+        self.bus.arm7_irq_line_shadow = irq7;
+        self.arm7.set_irq_line(irq7);
     }
 
     fn handle_soft_reset_requests(&mut self) {
@@ -644,10 +648,34 @@ impl NdsMachine {
                 } else {
                     let prev_overshoot9 = self.arm9_cycle_overshoot;
                     let run9 = budget9 - prev_overshoot9;
-                    let mut view9 = Arm9BusView { bus: &mut self.bus };
-                    let ran9 = self.arm9.step_block(&mut view9, run9);
+                    let mut ran9 = 0u32;
+                    while ran9 < run9 && !self.arm9.halted() {
+                        let irq9 = self.bus.arm9_irq_asserted();
+                        self.bus.arm9_irq_line_shadow = irq9;
+                        self.arm9.set_irq_line(irq9);
+                        let mut view9 = Arm9BusView { bus: &mut self.bus };
+                        ran9 = ran9.saturating_add(self.arm9.step_block(&mut view9, run9 - ran9));
+                        if self.bus.ipc_sync_wakeup {
+                            break;
+                        }
+                        let next_irq9 = self.bus.arm9_irq_asserted();
+                        self.bus.arm9_irq_line_shadow = next_irq9;
+                        self.arm9.set_irq_line(next_irq9);
+                        if self.arm9.halted()
+                            && self.bus.arm9_intr_wait_mask == 0
+                            && self.bus.arm9_irq_pending()
+                        {
+                            self.arm9.set_halted(false);
+                        }
+                    }
                     let arm9_yielded = self.bus.ipc_sync_wakeup;
                     self.bus.ipc_sync_wakeup = false;
+                    if !arm9_yielded && self.arm9.halted() && ran9 < run9 {
+                        let idle = run9 - ran9;
+                        self.arm9
+                            .set_cycles(self.arm9.cycles().wrapping_add(u64::from(idle)));
+                        ran9 = run9;
+                    }
                     let total9 = prev_overshoot9.saturating_add(ran9);
                     if arm9_yielded && total9 < budget9 {
                         if total9 >= 2 {
@@ -671,7 +699,9 @@ impl NdsMachine {
             if self.bus.arm7_irq_pending() {
                 self.arm7.set_halted(false);
             }
-            self.arm7.set_irq_line(self.bus.arm7_irq_asserted());
+            let irq7_pre = self.bus.arm7_irq_asserted();
+            self.bus.arm7_irq_line_shadow = irq7_pre;
+            self.arm7.set_irq_line(irq7_pre);
 
             // 2. Run ARM7 (1 × ARM7 clock)
             let mut step_arm7 = actual_slice;
@@ -682,10 +712,38 @@ impl NdsMachine {
                 } else {
                     let prev_overshoot7 = self.arm7_cycle_overshoot;
                     let run7 = actual_slice - prev_overshoot7;
-                    let mut view7 = Arm7BusView { bus: &mut self.bus };
-                    let ran7 = self.arm7.step_block(&mut view7, run7);
+                    let mut ran7 = 0u32;
+                    while ran7 < run7 && !self.arm7.halted() {
+                        let irq7 = self.bus.arm7_irq_asserted();
+                        self.bus.arm7_irq_line_shadow = irq7;
+                        self.arm7.set_irq_line(irq7);
+                        let mut view7 = Arm7BusView { bus: &mut self.bus };
+                        ran7 = ran7.saturating_add(self.arm7.step_block(&mut view7, run7 - ran7));
+                        if self.bus.arm7_halt_req {
+                            self.bus.arm7_halt_req = false;
+                            self.arm7.set_halted(true);
+                        }
+                        if self.bus.ipc_sync_wakeup {
+                            break;
+                        }
+                        let next_irq7 = self.bus.arm7_irq_asserted();
+                        self.bus.arm7_irq_line_shadow = next_irq7;
+                        self.arm7.set_irq_line(next_irq7);
+                        if self.arm7.halted()
+                            && self.bus.arm7_intr_wait_mask == 0
+                            && self.bus.arm7_irq_pending()
+                        {
+                            self.arm7.set_halted(false);
+                        }
+                    }
                     let arm7_yielded = self.bus.ipc_sync_wakeup;
                     self.bus.ipc_sync_wakeup = false;
+                    if !arm7_yielded && self.arm7.halted() && ran7 < run7 {
+                        let idle = run7 - ran7;
+                        self.arm7
+                            .set_cycles(self.arm7.cycles().wrapping_add(u64::from(idle)));
+                        ran7 = run7;
+                    }
                     let total7 = prev_overshoot7.saturating_add(ran7);
                     if arm7_yielded && total7 < actual_slice {
                         step_arm7 = total7.max(1);
@@ -694,10 +752,6 @@ impl NdsMachine {
                         self.arm7_cycle_overshoot = total7.saturating_sub(actual_slice);
                     }
                     approx_instrs += u64::from((ran7 >> 1).max(1));
-                    if self.bus.arm7_halt_req {
-                        self.bus.arm7_halt_req = false;
-                        self.arm7.set_halted(true);
-                    }
                 }
             } else {
                 self.arm7
@@ -1083,6 +1137,12 @@ impl Machine for NdsMachine {
                 self.bus.last_mem_access = None;
                 let mut a7_ran = 0u32;
                 while a7_ran < arm7_step {
+                    if self.bus.arm7_irq_pending() {
+                        self.arm7.set_halted(false);
+                    }
+                    let irq7 = self.bus.arm7_irq_asserted();
+                    self.bus.arm7_irq_line_shadow = irq7;
+                    self.arm7.set_irq_line(irq7);
                     let mut view7 = Arm7BusView { bus: &mut self.bus };
                     a7_ran += self.arm7.step(&mut view7);
                     if self.bus.arm7_halt_req {
@@ -1198,6 +1258,12 @@ impl Machine for NdsMachine {
 
         let arm7_step = (cyc9.div_ceil(2)).max(1);
         self.bus.last_mem_access = None;
+        if self.bus.arm7_irq_pending() {
+            self.arm7.set_halted(false);
+        }
+        let irq7 = self.bus.arm7_irq_asserted();
+        self.bus.arm7_irq_line_shadow = irq7;
+        self.arm7.set_irq_line(irq7);
         {
             let mut view7 = Arm7BusView { bus: &mut self.bus };
             let _ = self.arm7.step(&mut view7);
@@ -1676,4 +1742,765 @@ fn rgba8888_to_nds_rgb555(px: &[u8]) -> u16 {
     let g = u16::from(px[1] >> 3);
     let b = u16::from(px[2] >> 3);
     0x8000 | r | (g << 5) | (b << 10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmulator_core_api::{InputFrame, NullAudioSink, OwnedFramebuffer};
+    use wasmulator_cpu_arm::cpsr;
+
+    struct MiniArmAsm {
+        base: u32,
+        words: Vec<u32>,
+        literals: Vec<(usize, u32)>,
+    }
+
+    impl MiniArmAsm {
+        fn new(base: u32) -> Self {
+            Self {
+                base,
+                words: Vec::new(),
+                literals: Vec::new(),
+            }
+        }
+
+        fn pc(&self) -> u32 {
+            self.base + (self.words.len() as u32) * 4
+        }
+
+        fn emit(&mut self, w: u32) {
+            self.words.push(w);
+        }
+
+        fn mov_imm(&mut self, rd: u32, imm8: u32) {
+            self.emit(0xE3A0_0000 | (rd << 12) | (imm8 & 0xFF));
+        }
+
+        fn add_imm(&mut self, rd: u32, rn: u32, imm8: u32) {
+            self.emit(0xE280_0000 | (rn << 16) | (rd << 12) | (imm8 & 0xFF));
+        }
+
+        fn cmp_imm(&mut self, rn: u32, imm8: u32) {
+            self.emit(0xE350_0000 | (rn << 16) | (imm8 & 0xFF));
+        }
+
+        fn cmp_reg(&mut self, rn: u32, rm: u32) {
+            self.emit(0xE150_0000 | (rn << 16) | (rm & 0xF));
+        }
+
+        fn tst_imm(&mut self, rn: u32, imm8: u32) {
+            self.emit(0xE310_0000 | (rn << 16) | (imm8 & 0xFF));
+        }
+
+        fn orr_reg(&mut self, rd: u32, rn: u32, rm: u32) {
+            self.emit(0xE180_0000 | (rn << 16) | (rd << 12) | (rm & 0xF));
+        }
+
+        fn ldr32(&mut self, rd: u32, rn: u32, off: u32) {
+            self.emit(0xE590_0000 | (rn << 16) | (rd << 12) | (off & 0xFFF));
+        }
+
+        fn ldr16(&mut self, rd: u32, rn: u32, off: u32) {
+            assert!(off < 0x100, "ldr16 immediate offset overflow");
+            let hi = (off >> 4) & 0xF;
+            let lo = off & 0xF;
+            self.emit(0xE1D0_00B0 | (rn << 16) | (rd << 12) | (hi << 8) | lo);
+        }
+
+        fn str32(&mut self, rd: u32, rn: u32, off: u32) {
+            self.emit(0xE580_0000 | (rn << 16) | (rd << 12) | (off & 0xFFF));
+        }
+
+        fn str16(&mut self, rd: u32, rn: u32, off: u32) {
+            assert!(off < 0x100, "str16 immediate offset overflow");
+            let hi = (off >> 4) & 0xF;
+            let lo = off & 0xF;
+            self.emit(0xE1C0_00B0 | (rn << 16) | (rd << 12) | (hi << 8) | lo);
+        }
+
+        fn ldr_lit(&mut self, rd: u32, val: u32) {
+            let idx = self.words.len();
+            self.emit(0xE59F_0000 | (rd << 12));
+            self.literals.push((idx, val));
+        }
+
+        fn b_cond(&mut self, cond: u32, target: u32) -> usize {
+            let idx = self.words.len();
+            let diff = ((target as i64 - (self.pc() as i64 + 8)) >> 2) as i32;
+            self.emit((cond << 28) | 0x0A00_0000 | ((diff as u32) & 0x00FF_FFFF));
+            idx
+        }
+
+        fn b(&mut self, target: u32) {
+            let _ = self.b_cond(0xE, target);
+        }
+
+        fn bne(&mut self, target: u32) {
+            let _ = self.b_cond(0x1, target);
+        }
+
+        fn patch_branch(&mut self, idx: usize, target: u32) {
+            let pc = self.base + (idx as u32) * 4;
+            let diff = ((target as i64 - (pc as i64 + 8)) >> 2) as i32;
+            self.words[idx] = (self.words[idx] & 0xFF00_0000) | ((diff as u32) & 0x00FF_FFFF);
+        }
+
+        fn blx_reg(&mut self, rm: u32) {
+            self.emit(0xE12F_FF30 | (rm & 0xF));
+        }
+
+        fn bx(&mut self, rm: u32) {
+            self.emit(0xE12F_FF10 | (rm & 0xF));
+        }
+
+        fn swi(&mut self, num: u8) {
+            self.emit(0xEF00_0000 | (u32::from(num) << 16));
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            let mut pool: Vec<u32> = Vec::new();
+            let code_words = self.words.len();
+            for (idx, val) in self.literals {
+                let pool_idx = match pool.iter().position(|&v| v == val) {
+                    Some(p) => p,
+                    None => {
+                        pool.push(val);
+                        pool.len() - 1
+                    }
+                };
+                let lit_addr = self.base + ((code_words + pool_idx) as u32) * 4;
+                let pc_plus_8 = self.base + (idx as u32) * 4 + 8;
+                let off = lit_addr - pc_plus_8;
+                assert!(off < 0x1000, "literal pool offset overflow");
+                self.words[idx] |= off;
+            }
+            self.words.extend_from_slice(&pool);
+            let mut out = Vec::with_capacity(self.words.len() * 4);
+            for w in self.words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        }
+    }
+
+    fn build_test_nds_rom(
+        title: &str,
+        arm9_entry: u32,
+        arm9_code: &[u8],
+        arm7_entry: u32,
+        arm7_code: &[u8],
+    ) -> Vec<u8> {
+        let arm9_off = 0x8000u32;
+        let arm9_size = arm9_code.len() as u32;
+        let arm7_off = ((arm9_off + arm9_size + 0x1FF) & !0x1FF).max(0xA000);
+        let arm7_size = arm7_code.len() as u32;
+        let total = (((arm7_off + arm7_size + 0x1FF) & !0x1FF) as usize).max(0x10000);
+        let mut rom = vec![0u8; total];
+
+        let tb = title.as_bytes();
+        let n = tb.len().min(12);
+        rom[..n].copy_from_slice(&tb[..n]);
+        rom[0x0C..0x10].copy_from_slice(b"TEST");
+        rom[0x10..0x12].copy_from_slice(b"01");
+        rom[0x20..0x24].copy_from_slice(&arm9_off.to_le_bytes());
+        rom[0x24..0x28].copy_from_slice(&arm9_entry.to_le_bytes());
+        rom[0x28..0x2C].copy_from_slice(&arm9_entry.to_le_bytes());
+        rom[0x2C..0x30].copy_from_slice(&arm9_size.to_le_bytes());
+        rom[0x30..0x34].copy_from_slice(&arm7_off.to_le_bytes());
+        rom[0x34..0x38].copy_from_slice(&arm7_entry.to_le_bytes());
+        rom[0x38..0x3C].copy_from_slice(&arm7_entry.to_le_bytes());
+        rom[0x3C..0x40].copy_from_slice(&arm7_size.to_le_bytes());
+        rom[0x80..0x84].copy_from_slice(&(total as u32).to_le_bytes());
+        rom[0x84..0x88].copy_from_slice(&0x4000u32.to_le_bytes());
+        let crc = crate::crc16_nds(0xFFFF, &rom[0..0x15E]);
+        rom[0x15E..0x160].copy_from_slice(&crc.to_le_bytes());
+
+        rom[arm9_off as usize..arm9_off as usize + arm9_code.len()].copy_from_slice(arm9_code);
+        rom[arm7_off as usize..arm7_off as usize + arm7_code.len()].copy_from_slice(arm7_code);
+        rom
+    }
+
+    fn read_main_u32(machine: &NdsMachine, addr: u32) -> u32 {
+        let off = (addr as usize) & (MAIN_RAM_BYTES - 1);
+        u32::from_le_bytes([
+            machine.bus().main_ram[off],
+            machine.bus().main_ram[off + 1],
+            machine.bus().main_ram[off + 2],
+            machine.bus().main_ram[off + 3],
+        ])
+    }
+
+    /// Emits a clean-room IRQ handler counting VBlank, HBlank, Timer0, and spurious (`IF == 0`)
+    /// invocations, acknowledging `IF`, and OR-ing into `intr_check_addr`.
+    fn emit_irq_counter_handler(
+        base: u32,
+        intr_check_addr: u32,
+        stats_base: u32, // +0: hblank, +4: timer0, +8: vblank, +12: spurious
+    ) -> Vec<u8> {
+        let mut h = MiniArmAsm::new(base);
+        h.ldr_lit(0, 0x0400_0214); // IF
+        h.ldr32(1, 0, 0);
+        h.ldr_lit(2, stats_base);
+        // Spurious check: IF == 0?
+        h.cmp_imm(1, 0);
+        let not_spurious = h.b_cond(0x1, 0); // BNE
+        h.ldr32(3, 2, 12);
+        h.add_imm(3, 3, 1);
+        h.str32(3, 2, 12);
+        h.bx(14);
+
+        let after_spurious = h.pc();
+        h.patch_branch(not_spurious, after_spurious);
+        // Acknowledge IF
+        h.str32(1, 0, 0);
+
+        // HBlank (bit 1)
+        h.tst_imm(1, 1 << 1);
+        let skip_hb = h.b_cond(0x0, 0); // BEQ
+        h.ldr32(3, 2, 0);
+        h.add_imm(3, 3, 1);
+        h.str32(3, 2, 0);
+        let after_hb = h.pc();
+        h.patch_branch(skip_hb, after_hb);
+
+        // Timer0 (bit 3)
+        h.tst_imm(1, 1 << 3);
+        let skip_tm0 = h.b_cond(0x0, 0); // BEQ
+        h.ldr32(3, 2, 4);
+        h.add_imm(3, 3, 1);
+        h.str32(3, 2, 4);
+        let after_tm0 = h.pc();
+        h.patch_branch(skip_tm0, after_tm0);
+
+        // VBlank (bit 0)
+        h.tst_imm(1, 1 << 0);
+        let skip_vb = h.b_cond(0x0, 0); // BEQ
+        h.ldr32(3, 2, 8);
+        h.add_imm(3, 3, 1);
+        h.str32(3, 2, 8);
+        let after_vb = h.pc();
+        h.patch_branch(skip_vb, after_vb);
+
+        // INTR_CHECK |= IF
+        h.ldr_lit(0, intr_check_addr);
+        h.ldr32(3, 0, 0);
+        h.orr_reg(3, 3, 1);
+        h.str32(3, 0, 0);
+        h.bx(14);
+        h.finish()
+    }
+
+    #[test]
+    fn arm9_vblank_intrwait_arm_and_thumb_survives_hblank_and_timer0_without_early_escape() {
+        let arm9_base = 0x0200_0000u32;
+        let thumb_helper_addr = arm9_base + 0x400;
+        let irq9_addr = arm9_base + 0x500;
+        let arm7_base = 0x0238_0000u32;
+        let stats_base = 0x0210_0000u32;
+        // Layout at stats_base (`0x0210_0000`):
+        // +0x00: arm_vbl_returns
+        // +0x04: thumb_vbl_returns
+        // +0x08: sentinel_mismatches (R4..R12 check)
+        // +0x0C: non_vblank_returns (VCOUNT < 192 on return)
+        // +0x20: hblank_irq_count
+        // +0x24: timer0_irq_count
+        // +0x28: vblank_irq_count
+        // +0x2C: spurious_irq_count
+
+        let mut a9 = MiniArmAsm::new(arm9_base);
+        // Install ARM9 IRQ handler in DTCM+0x3FFC
+        a9.ldr_lit(0, 0x027C_3FFC);
+        a9.ldr_lit(1, irq9_addr);
+        a9.str32(1, 0, 0);
+
+        // Enable VBlank (bit 3) + HBlank (bit 4) in DISPSTAT
+        a9.ldr_lit(0, 0x0400_0000);
+        a9.mov_imm(1, (1 << 3) | (1 << 4));
+        a9.str16(1, 0, 0x04);
+
+        // Enable periodic Timer 0 IRQ (~512 ARM7 cycles per overflow -> ~1000+ IRQs/frame)
+        a9.ldr_lit(0, 0x0400_0100);
+        a9.ldr_lit(1, 0xFE00);
+        a9.str16(1, 0, 0x00);
+        a9.mov_imm(1, 0xC0); // Enable + IRQ, prescaler /1
+        a9.str16(1, 0, 0x02);
+
+        // Enable IE9 = VBlank | HBlank | Timer0, IME9 = 1
+        a9.ldr_lit(0, 0x0400_0208);
+        a9.mov_imm(1, (1 << 0) | (1 << 1) | (1 << 3));
+        a9.str32(1, 0, 0x08);
+        a9.mov_imm(1, 1);
+        a9.str32(1, 0, 0x00);
+
+        // Load distinctive sentinels into R4..R12
+        a9.ldr_lit(4, stats_base);
+        a9.ldr_lit(5, 0x5555_0005);
+        a9.ldr_lit(6, 0x6666_0006);
+        a9.ldr_lit(7, 0x7777_0007);
+        a9.ldr_lit(8, 0x8888_0008);
+        a9.ldr_lit(9, 0x9999_0009);
+        a9.ldr_lit(10, 0xAAAA_000A);
+        a9.ldr_lit(11, 0xBBBB_000B);
+        a9.ldr_lit(12, 0xCCCC_000C);
+
+        // Phase 1: 3 ARM-mode `SWI #0x050000` (`VBlankIntrWait`) iterations
+        let arm_loop = a9.pc();
+        a9.swi(0x05);
+        // Check VCOUNT >= 192 right after return
+        a9.ldr_lit(0, 0x0400_0006);
+        a9.ldr16(1, 0, 0);
+        a9.cmp_imm(1, 192);
+        let ok_vbl1 = a9.b_cond(0x2, 0); // BCS (unsigned >=)
+        a9.ldr32(2, 4, 0x0C);
+        a9.add_imm(2, 2, 1);
+        a9.str32(2, 4, 0x0C);
+        let after_vbl1 = a9.pc();
+        a9.patch_branch(ok_vbl1, after_vbl1);
+
+        // Verify R5..R12 sentinels survived VBlankIntrWait + all HBlank/Timer0 IRQs!
+        for (reg, expected) in [
+            (5u32, 0x5555_0005u32),
+            (6, 0x6666_0006),
+            (7, 0x7777_0007),
+            (8, 0x8888_0008),
+            (9, 0x9999_0009),
+            (10, 0xAAAA_000A),
+            (11, 0xBBBB_000B),
+            (12, 0xCCCC_000C),
+        ] {
+            a9.ldr_lit(0, expected);
+            a9.cmp_reg(reg, 0);
+            let ok_reg = a9.b_cond(0x0, 0); // BEQ
+            a9.ldr32(2, 4, 0x08);
+            a9.add_imm(2, 2, 1);
+            a9.str32(2, 4, 0x08);
+            let after_reg = a9.pc();
+            a9.patch_branch(ok_reg, after_reg);
+        }
+
+        // Increment arm_vbl_returns until 3
+        a9.ldr32(1, 4, 0x00);
+        a9.add_imm(1, 1, 1);
+        a9.str32(1, 4, 0x00);
+        a9.cmp_imm(1, 3);
+        a9.bne(arm_loop);
+
+        // Phase 2: 3 Thumb-mode `SWI #5` (`VBlankIntrWait`) iterations via `BLX`
+        // (matching Castlevania: Dawn of Sorrow's `0x020000d6: MOV R2,#0; SWI #5; BX LR`)
+        let thumb_loop = a9.pc();
+        a9.ldr_lit(0, thumb_helper_addr | 1);
+        a9.blx_reg(0);
+
+        // Verify VCOUNT >= 192 right after Thumb return
+        a9.ldr_lit(0, 0x0400_0006);
+        a9.ldr16(1, 0, 0);
+        a9.cmp_imm(1, 192);
+        let ok_vbl2 = a9.b_cond(0x2, 0); // BCS
+        a9.ldr32(2, 4, 0x0C);
+        a9.add_imm(2, 2, 1);
+        a9.str32(2, 4, 0x0C);
+        let after_vbl2 = a9.pc();
+        a9.patch_branch(ok_vbl2, after_vbl2);
+
+        // Verify R5..R12 sentinels survived Thumb VBlankIntrWait!
+        for (reg, expected) in [
+            (5u32, 0x5555_0005u32),
+            (6, 0x6666_0006),
+            (7, 0x7777_0007),
+            (8, 0x8888_0008),
+            (9, 0x9999_0009),
+            (10, 0xAAAA_000A),
+            (11, 0xBBBB_000B),
+            (12, 0xCCCC_000C),
+        ] {
+            a9.ldr_lit(0, expected);
+            a9.cmp_reg(reg, 0);
+            let ok_reg = a9.b_cond(0x0, 0);
+            a9.ldr32(2, 4, 0x08);
+            a9.add_imm(2, 2, 1);
+            a9.str32(2, 4, 0x08);
+            let after_reg = a9.pc();
+            a9.patch_branch(ok_reg, after_reg);
+        }
+
+        // Increment thumb_vbl_returns
+        a9.ldr32(1, 4, 0x04);
+        a9.add_imm(1, 1, 1);
+        a9.str32(1, 4, 0x04);
+        a9.b(thumb_loop);
+
+        let mut a9_bytes = a9.finish();
+        assert!(a9_bytes.len() <= 0x400);
+        a9_bytes.resize(0x400, 0);
+
+        // Emit Thumb helper at `thumb_helper_addr`:
+        //   0x2200: MOV R2, #0
+        //   0xDF05: SWI #5  (VBlankIntrWait)
+        //   0x4770: BX LR
+        for half in [0x2200u16, 0xDF05u16, 0x4770u16, 0x46C0u16] {
+            a9_bytes.extend_from_slice(&half.to_le_bytes());
+        }
+        assert!(a9_bytes.len() <= 0x500);
+        a9_bytes.resize(0x500, 0);
+
+        a9_bytes.extend_from_slice(&emit_irq_counter_handler(
+            irq9_addr,
+            0x027C_3FF8,
+            stats_base + 0x20,
+        ));
+
+        // ARM7 simply halts
+        let mut a7 = MiniArmAsm::new(arm7_base);
+        let halt7 = a7.pc();
+        a7.swi(0x06);
+        a7.b(halt7);
+
+        let rom = build_test_nds_rom("INTRWAIT9", arm9_base, &a9_bytes, arm7_base, &a7.finish());
+        let mut machine = NdsMachine::new();
+        machine.load_rom_bytes(rom).unwrap();
+
+        let mut fb = OwnedFramebuffer::new_dual((256, 192), (256, 192));
+        let mut audio = NullAudioSink::default();
+        let input = InputFrame::neutral();
+
+        for _ in 0..6 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            machine.run_frame(&mut ctx).unwrap();
+        }
+
+        let arm_returns = read_main_u32(&machine, stats_base);
+        let thumb_returns = read_main_u32(&machine, stats_base + 0x04);
+        let sentinel_mismatches = read_main_u32(&machine, stats_base + 0x08);
+        let non_vblank_returns = read_main_u32(&machine, stats_base + 0x0C);
+        let hblank_irqs = read_main_u32(&machine, stats_base + 0x20);
+        let timer0_irqs = read_main_u32(&machine, stats_base + 0x24);
+        let vblank_irqs = read_main_u32(&machine, stats_base + 0x28);
+        let spurious_irqs = read_main_u32(&machine, stats_base + 0x2C);
+
+        assert_eq!(
+            arm_returns, 3,
+            "ARM VBlankIntrWait must return once per frame"
+        );
+        assert_eq!(
+            thumb_returns, 3,
+            "Thumb VBlankIntrWait must return once per frame"
+        );
+        assert_eq!(sentinel_mismatches, 0, "R4..R12 must be preserved");
+        assert_eq!(
+            non_vblank_returns, 0,
+            "VBlankIntrWait must NEVER return during active scanlines on HBlank/Timer0"
+        );
+        assert!(
+            hblank_irqs >= 6 * 260,
+            "all HBlank IRQs must be serviced (got {hblank_irqs})"
+        );
+        assert!(
+            timer0_irqs > 50,
+            "periodic Timer0 IRQs must be serviced (got {timer0_irqs})"
+        );
+        assert_eq!(vblank_irqs, 6, "exact 1 VBlank IRQ per frame");
+        assert_eq!(
+            spurious_irqs, 0,
+            "zero spurious IRQ re-entries when IF is acknowledged"
+        );
+        assert_eq!(machine.bus().ime9 & 1, 1);
+    }
+
+    #[test]
+    fn arm7_intrwait_discard_old_0_and_1_survives_non_matching_irqs() {
+        let arm9_base = 0x0200_0000u32;
+        let arm7_base = 0x0238_0000u32;
+        let irq7_addr = arm7_base + 0x300;
+        let stats_base = 0x0210_0000u32;
+        // Layout at stats_base:
+        // +0x00: phase1_immediate_ok (1 if discard_old=0 returned immediately before VBlank)
+        // +0x04: phase2_discard_ok   (1 if discard_old=1 waited for real VBlank despite preset bit)
+        // +0x08: total_vbl_returns   (should equal 4 across 4 frames: phase2 + 3 loop frames)
+        // +0x0C: sentinel_mismatches (R4..R12 preserved)
+        // +0x10: non_vblank_returns  (0)
+        // +0x20: hblank_irq_count
+        // +0x24: timer0_irq_count
+        // +0x28: vblank_irq_count
+        // +0x2C: spurious_irq_count
+
+        let mut a9 = MiniArmAsm::new(arm9_base);
+        let halt9 = a9.pc();
+        a9.swi(0x06);
+        a9.b(halt9);
+
+        let mut a7 = MiniArmAsm::new(arm7_base);
+        // Install ARM7 IRQ handler at 0x0380_FFFC
+        a7.ldr_lit(0, 0x0380_FFFC);
+        a7.ldr_lit(1, irq7_addr);
+        a7.str32(1, 0, 0);
+
+        // Enable VBlank + HBlank in DISPSTAT7, Timer0 periodic IRQ, IE7, IME7
+        a7.ldr_lit(0, 0x0400_0000);
+        a7.mov_imm(1, (1 << 3) | (1 << 4));
+        a7.str16(1, 0, 0x04);
+        a7.ldr_lit(0, 0x0400_0100);
+        a7.ldr_lit(1, 0xFE00);
+        a7.str16(1, 0, 0x00);
+        a7.mov_imm(1, 0xC0);
+        a7.str16(1, 0, 0x02);
+
+        a7.ldr_lit(0, 0x0400_0208);
+        a7.mov_imm(1, (1 << 0) | (1 << 1) | (1 << 3));
+        a7.str32(1, 0, 0x08);
+        a7.mov_imm(1, 1);
+        a7.str32(1, 0, 0x00);
+
+        // Sentinels in R4..R12
+        a7.ldr_lit(4, stats_base);
+        a7.ldr_lit(5, 0x5757_0005);
+        a7.ldr_lit(6, 0x6767_0006);
+        a7.ldr_lit(7, 0x7777_0007);
+        a7.ldr_lit(8, 0x8787_0008);
+        a7.ldr_lit(9, 0x9797_0009);
+        a7.ldr_lit(10, 0xA7A7_000A);
+        a7.ldr_lit(11, 0xB7B7_000B);
+        a7.ldr_lit(12, 0xC7C7_000C);
+
+        // Phase 1: pre-set INTR_CHECK7 |= 1, call SWI 0x04 IntrWait(discard_old=0, mask=1).
+        // Must return IMMEDIATELY while VCOUNT < 192 and vblank_irq_count == 0, clearing bit 0!
+        a7.ldr_lit(0, 0x0380_FFF8);
+        a7.mov_imm(1, 1);
+        a7.str32(1, 0, 0);
+        a7.mov_imm(0, 0); // discard_old = 0
+        a7.mov_imm(1, 1); // mask = VBlank
+        a7.swi(0x04);
+
+        // Verify VCOUNT < 192 and [0x0380_FFF8] & 1 == 0
+        a7.ldr_lit(0, 0x0400_0006);
+        a7.ldr16(1, 0, 0);
+        a7.cmp_imm(1, 192);
+        let p1_fail_vc = a7.b_cond(0x2, 0); // BCS -> fail
+        a7.ldr_lit(0, 0x0380_FFF8);
+        a7.ldr32(1, 0, 0);
+        a7.tst_imm(1, 1);
+        let p1_fail_ic = a7.b_cond(0x1, 0); // BNE -> fail
+        a7.mov_imm(1, 1);
+        a7.str32(1, 4, 0x00);
+        let after_p1 = a7.pc();
+        a7.patch_branch(p1_fail_vc, after_p1);
+        a7.patch_branch(p1_fail_ic, after_p1);
+
+        // Phase 2: pre-set INTR_CHECK7 |= 1, call SWI 0x04 IntrWait(discard_old=1, mask=1).
+        // Must DISCARD bit 0, ignore all HBlank/Timer0 IRQs, and return ONLY on real VBlank!
+        a7.ldr_lit(0, 0x0380_FFF8);
+        a7.mov_imm(1, 1);
+        a7.str32(1, 0, 0);
+        a7.mov_imm(0, 1); // discard_old = 1
+        a7.mov_imm(1, 1); // mask = VBlank
+        a7.swi(0x04);
+
+        a7.ldr_lit(0, 0x0400_0006);
+        a7.ldr16(1, 0, 0);
+        a7.cmp_imm(1, 192);
+        let p2_fail = a7.b_cond(0x3, 0); // BCC -> < 192 fail
+        a7.mov_imm(1, 1);
+        a7.str32(1, 4, 0x04);
+        let after_p2 = a7.pc();
+        a7.patch_branch(p2_fail, after_p2);
+
+        // Record Phase 2 VBlank return (count = 1)
+        a7.mov_imm(1, 1);
+        a7.str32(1, 4, 0x08);
+
+        // Phase 3: loop calling SWI 0x04 IntrWait(discard_old=0, mask=1) across remaining frames
+        let vbl_loop = a7.pc();
+        a7.mov_imm(0, 0); // discard_old = 0
+        a7.mov_imm(1, 1); // mask = VBlank
+        a7.swi(0x04);
+
+        // Verify VCOUNT >= 192
+        a7.ldr_lit(0, 0x0400_0006);
+        a7.ldr16(1, 0, 0);
+        a7.cmp_imm(1, 192);
+        let ok_vc = a7.b_cond(0x2, 0); // BCS
+        a7.ldr32(2, 4, 0x10);
+        a7.add_imm(2, 2, 1);
+        a7.str32(2, 4, 0x10);
+        let after_vc = a7.pc();
+        a7.patch_branch(ok_vc, after_vc);
+
+        // Verify R5..R12 sentinels
+        for (reg, expected) in [
+            (5u32, 0x5757_0005u32),
+            (6, 0x6767_0006),
+            (7, 0x7777_0007),
+            (8, 0x8787_0008),
+            (9, 0x9797_0009),
+            (10, 0xA7A7_000A),
+            (11, 0xB7B7_000B),
+            (12, 0xC7C7_000C),
+        ] {
+            a7.ldr_lit(0, expected);
+            a7.cmp_reg(reg, 0);
+            let ok_reg = a7.b_cond(0x0, 0);
+            a7.ldr32(2, 4, 0x0C);
+            a7.add_imm(2, 2, 1);
+            a7.str32(2, 4, 0x0C);
+            let after_reg = a7.pc();
+            a7.patch_branch(ok_reg, after_reg);
+        }
+
+        a7.ldr32(1, 4, 0x08);
+        a7.add_imm(1, 1, 1);
+        a7.str32(1, 4, 0x08);
+        a7.b(vbl_loop);
+
+        let mut a7_bytes = a7.finish();
+        assert!(a7_bytes.len() <= 0x300);
+        a7_bytes.resize(0x300, 0);
+        a7_bytes.extend_from_slice(&emit_irq_counter_handler(
+            irq7_addr,
+            0x0380_FFF8,
+            stats_base + 0x20,
+        ));
+
+        let rom = build_test_nds_rom("INTRWAIT7", arm9_base, &a9.finish(), arm7_base, &a7_bytes);
+        let mut machine = NdsMachine::new();
+        machine.load_rom_bytes(rom).unwrap();
+
+        let mut fb = OwnedFramebuffer::new_dual((256, 192), (256, 192));
+        let mut audio = NullAudioSink::default();
+        let input = InputFrame::neutral();
+
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            machine.run_frame(&mut ctx).unwrap();
+        }
+
+        assert_eq!(
+            read_main_u32(&machine, stats_base),
+            1,
+            "ARM7 IntrWait(discard_old=0) must return immediately on pre-set INTR_CHECK"
+        );
+        assert_eq!(
+            read_main_u32(&machine, stats_base + 0x04),
+            1,
+            "ARM7 IntrWait(discard_old=1) must discard old flag and wait for real VBlank"
+        );
+        assert_eq!(
+            read_main_u32(&machine, stats_base + 0x08),
+            4,
+            "ARM7 IntrWait must return exactly once per VBlank across 4 frames"
+        );
+        assert_eq!(
+            read_main_u32(&machine, stats_base + 0x0C),
+            0,
+            "ARM7 R4..R12 must be preserved"
+        );
+        assert_eq!(
+            read_main_u32(&machine, stats_base + 0x10),
+            0,
+            "ARM7 IntrWait must never return early on HBlank/Timer0"
+        );
+        let hblank_irqs = read_main_u32(&machine, stats_base + 0x20);
+        let timer0_irqs = read_main_u32(&machine, stats_base + 0x24);
+        let vblank_irqs = read_main_u32(&machine, stats_base + 0x28);
+        let spurious_irqs = read_main_u32(&machine, stats_base + 0x2C);
+        assert!(
+            hblank_irqs >= 4 * 260,
+            "HBlank IRQs serviced: {hblank_irqs}"
+        );
+        assert!(timer0_irqs > 40, "Timer0 IRQs serviced: {timer0_irqs}");
+        assert_eq!(vblank_irqs, 4);
+        assert_eq!(spurious_irqs, 0);
+        assert_eq!(machine.bus().ime7 & 1, 1);
+    }
+
+    #[test]
+    fn arm9_vblank_intrwait_works_when_called_with_cpsr_i_and_ime_disabled_and_restores_cpsr() {
+        let arm9_base = 0x0200_0000u32;
+        let irq9_addr = arm9_base + 0x200;
+        let arm7_base = 0x0238_0000u32;
+        let stats_base = 0x0210_0000u32;
+
+        let mut a9 = MiniArmAsm::new(arm9_base);
+        a9.ldr_lit(0, 0x027C_3FFC);
+        a9.ldr_lit(1, irq9_addr);
+        a9.str32(1, 0, 0);
+
+        // Enable VBlank + HBlank in DISPSTAT, IE9 = VBlank | HBlank, leave IME9 = 0!
+        a9.ldr_lit(0, 0x0400_0000);
+        a9.mov_imm(1, (1 << 3) | (1 << 4));
+        a9.str16(1, 0, 0x04);
+        a9.ldr_lit(0, 0x0400_0208);
+        a9.mov_imm(1, (1 << 0) | (1 << 1));
+        a9.str32(1, 0, 0x08);
+        a9.mov_imm(1, 0);
+        a9.str32(1, 0, 0x00); // IME9 = 0
+
+        // Mask CPSR.I = 1 in System mode (`MSR CPSR_c, #0x9F`) and set Z=1, C=1 (`CMP R1, #0`)
+        a9.emit(0xE321_F09F); // MSR CPSR_c, #0x9F
+        a9.cmp_imm(1, 0); // Z=1, C=1, N=0, V=0
+        a9.swi(0x05); // VBlankIntrWait!
+
+        // Capture returned CPSR at [stats_base + 0x00] and VCOUNT at [stats_base + 0x04]
+        a9.ldr_lit(4, stats_base);
+        a9.emit(0xE10F_0000); // MRS R0, CPSR
+        a9.str32(0, 4, 0x00);
+        a9.ldr_lit(0, 0x0400_0006);
+        a9.ldr16(1, 0, 0);
+        a9.str32(1, 4, 0x04);
+        a9.mov_imm(1, 1);
+        a9.str32(1, 4, 0x08); // done marker
+        let park = a9.pc();
+        a9.swi(0x06);
+        a9.b(park);
+
+        let mut a9_bytes = a9.finish();
+        assert!(a9_bytes.len() <= 0x200);
+        a9_bytes.resize(0x200, 0);
+        a9_bytes.extend_from_slice(&emit_irq_counter_handler(
+            irq9_addr,
+            0x027C_3FF8,
+            stats_base + 0x20,
+        ));
+
+        let mut a7 = MiniArmAsm::new(arm7_base);
+        let halt7 = a7.pc();
+        a7.swi(0x06);
+        a7.b(halt7);
+
+        let rom = build_test_nds_rom("INTR_CPSR", arm9_base, &a9_bytes, arm7_base, &a7.finish());
+        let mut machine = NdsMachine::new();
+        machine.load_rom_bytes(rom).unwrap();
+
+        let mut fb = OwnedFramebuffer::new_dual((256, 192), (256, 192));
+        let mut audio = NullAudioSink::default();
+        let input = InputFrame::neutral();
+
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).unwrap();
+
+        assert_eq!(
+            read_main_u32(&machine, stats_base + 0x08),
+            1,
+            "VBlankIntrWait must complete even when called with IME=0 and CPSR.I=1"
+        );
+        let ret_cpsr = read_main_u32(&machine, stats_base);
+        let ret_vcount = read_main_u32(&machine, stats_base + 0x04);
+        assert_eq!(
+            ret_cpsr & 0xFF,
+            Mode::System.bits() | cpsr::I,
+            "MOVS PC, LR must restore caller's CPSR mode and I-bit"
+        );
+        assert_eq!(
+            ret_cpsr & cpsr::NZCV,
+            cpsr::Z | cpsr::C,
+            "MOVS PC, LR must restore caller's NZCV flags"
+        );
+        assert!(ret_vcount >= 192, "returned at VCOUNT={ret_vcount}");
+        assert_eq!(machine.bus().ime9 & 1, 1, "IntrWait must leave IME=1");
+        assert!(read_main_u32(&machine, stats_base + 0x20) >= 192);
+        assert_eq!(read_main_u32(&machine, stats_base + 0x28), 1);
+        assert_eq!(read_main_u32(&machine, stats_base + 0x2C), 0);
+    }
 }
