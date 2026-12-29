@@ -16,6 +16,7 @@ use wasmulator_core_api::{
     button_bits, DebugInspector, FrameContext, InputFrame, Machine, MemoryBlockStorage,
     OwnedFramebuffer, PixelFormat, ResetKind, SystemId, VecAudioSink,
 };
+use wasmulator_cpu_x86::X86Bus;
 use wasmulator_fdc_disk::{D88Disk, D88Image, D88MediaType};
 use wasmulator_pc98::{
     firmware_ids, firmware_sizes, media_slots, Pc98Config, Pc98Machine, Pc98Profile,
@@ -411,6 +412,116 @@ fn test_pc9821_pegc_640x480_386_pm_paging_x87_fpu_and_stage2_jit() {
         jit_stats.blocks_compiled >= 1 && jit_stats.blocks_executed >= 40,
         "Stage 2 runtime-jit must compile & execute hot 386 loop, got {jit_stats:?}"
     );
+}
+
+#[test]
+fn test_pc9821_pegc_mmio_16bit_32bit_writes_not_swallowed_by_egc() {
+    // Regression test: when EGC (`$6A=0x05`, `$6A=0x07`) AND PEGC (`$6A=0x21`) are enabled while
+    // `pegc_256_mode` is still `false`, `is_egc_active()` is `true`. 16-bit and 32-bit accesses to
+    // PEGC MMIO (`$E0000..$E0200`: `$E0004`, `$E0006`, `$E0100`, `$E0102`) must NOT be swallowed
+    // by EGC Plane 3 GVRAM!
+    let mut m = Pc98Machine::with_config(Pc98Config::for_profile(Pc98Profile::Pc9821));
+    {
+        let bus = m.bus_mut();
+        bus.io_write8(0x6A, 0x05); // EGC unlock
+        bus.io_write8(0x6A, 0x01); // Analog 16-color
+        bus.io_write8(0x6A, 0x07); // EGC enable
+        bus.io_write8(0x6A, 0x21); // PEGC enable (`pegc_256_mode` still false)
+
+        assert!(bus.video.pegc_enable);
+        assert!(!bus.video.is_pegc_256_active());
+        assert!(bus.video.is_egc_active());
+
+        // 16-bit bank/linear register writes & readbacks BEFORE `$E0100=1` (while EGC is active)
+        bus.write16(0xE0004, 2);
+        bus.write16(0xE0006, 3);
+        bus.write16(0xE0102, 1);
+        assert_eq!(bus.read16(0xE0004), 2);
+        assert_eq!(bus.read16(0xE0006), 3);
+        assert_eq!(bus.read16(0xE0102), 1);
+        assert_eq!(bus.read32(0xE0004), 0x0003_0002);
+
+        // Unaligned 16-bit access straddling `$E01FF..=$E0200` must still fall through cleanly
+        bus.write16(0xE01FF, 0x1234);
+        assert_eq!(bus.read16(0xE01FF) & 0x00FF, 0);
+
+        // Reset PEGC MMIO registers and run the exact activation sequence (`$E0100=1`, `$E0102=1`, `$E0004=2`, `$E0006=3`)
+        bus.write16(0xE0004, 0);
+        bus.write16(0xE0006, 0);
+        bus.write16(0xE0102, 0);
+        assert!(bus.video.is_egc_active());
+
+        bus.write16(0xE0100, 1);
+        bus.write16(0xE0102, 1);
+        bus.write16(0xE0004, 2);
+        bus.write16(0xE0006, 3);
+
+        assert!(bus.video.is_pegc_256_active());
+        assert!(!bus.video.is_egc_active());
+        assert!(bus.video.pegc_linear_enable);
+        assert_eq!(bus.video.pegc_bank, [2, 3]);
+        assert_eq!(bus.read16(0xE0100), 1);
+        assert_eq!(bus.read16(0xE0102), 1);
+        assert_eq!(bus.read16(0xE0004), 2);
+        assert_eq!(bus.read16(0xE0006), 3);
+        assert_eq!(bus.read32(0xE0100), 0x0001_0001);
+
+        // Verify banked `$A8000` (bank 2 -> linear `$F10000`) & `$B0000` (bank 3 -> linear `$F18000`) + linear `$F00000`
+        bus.write8(0x000A_8000, 0xA5);
+        bus.write8(0x000B_0000, 0x5A);
+        bus.write8(0x00F0_0000, 0x77);
+        bus.write8(0x00F1_0001, 0xC3);
+        bus.write8(0x00F1_8001, 0x3C);
+
+        assert_eq!(bus.read8(0x00F0_0000), 0x77);
+        assert_eq!(bus.read8(0x00F1_0000), 0xA5);
+        assert_eq!(bus.read8(0x00F1_8000), 0x5A);
+        assert_eq!(bus.read8(0x000A_8001), 0xC3);
+        assert_eq!(bus.read8(0x000B_0001), 0x3C);
+
+        // 32-bit deactivate -> reactivate round-trip while EGC remains enabled
+        bus.write32(0xE0100, 0x0000_0000);
+        assert!(!bus.video.is_pegc_256_active());
+        assert!(bus.video.is_egc_active());
+        bus.write32(0xE0100, 0x0001_0001);
+        assert!(bus.video.is_pegc_256_active());
+        assert!(bus.video.pegc_linear_enable);
+    }
+
+    // End-to-end CPU IPL execution using 16-bit `MOV WORD ES:[imm], imm16` after EGC+PEGC enable
+    #[rustfmt::skip]
+    let ipl: Vec<u8> = vec![
+        0xB0, 0x05, 0xE6, 0x6A,                         // OUT 0x6A, 0x05 (EGC unlock)
+        0xB0, 0x01, 0xE6, 0x6A,                         // OUT 0x6A, 0x01 (Analog 16)
+        0xB0, 0x07, 0xE6, 0x6A,                         // OUT 0x6A, 0x07 (EGC enable)
+        0xB0, 0x21, 0xE6, 0x6A,                         // OUT 0x6A, 0x21 (PEGC enable)
+        0xB8, 0x00, 0xE0, 0x8E, 0xC0,                   // MOV AX, 0xE000; MOV ES, AX
+        0x26, 0xC7, 0x06, 0x00, 0x01, 0x01, 0x00,       // MOV WORD ES:[0x0100], 1
+        0x26, 0xC7, 0x06, 0x02, 0x01, 0x01, 0x00,       // MOV WORD ES:[0x0102], 1
+        0x26, 0xC7, 0x06, 0x04, 0x00, 0x02, 0x00,       // MOV WORD ES:[0x0004], 2
+        0x26, 0xC7, 0x06, 0x06, 0x00, 0x03, 0x00,       // MOV WORD ES:[0x0006], 3
+        0xB8, 0x00, 0xA8, 0x8E, 0xC0,                   // MOV AX, 0xA800; MOV ES, AX
+        0x26, 0xC6, 0x06, 0x00, 0x00, 0xAB,             // MOV BYTE ES:[0x0000], 0xAB
+        0xB8, 0x00, 0xB0, 0x8E, 0xC0,                   // MOV AX, 0xB000; MOV ES, AX
+        0x26, 0xC6, 0x06, 0x00, 0x00, 0xCD,             // MOV BYTE ES:[0x0000], 0xCD
+        0xF4,                                           // HLT
+    ];
+    let fdi = build_anex86_fdi(&ipl);
+    let mut m_ipl = Pc98Machine::with_config(Pc98Config::for_profile(Pc98Profile::Pc9821));
+    m_ipl
+        .mount_media(
+            media_slots::FDD0,
+            Box::new(MemoryBlockStorage::new_writable(fdi)),
+        )
+        .unwrap();
+    m_ipl.reset(ResetKind::Hard);
+    let _ = run_frames(&mut m_ipl, 2, &InputFrame::neutral());
+
+    assert!(m_ipl.bus().video.is_pegc_256_active());
+    assert!(m_ipl.bus().video.pegc_linear_enable);
+    assert_eq!(m_ipl.bus().video.pegc_bank, [2, 3]);
+    assert_eq!(m_ipl.bus_mut().read8(0x00F1_0000), 0xAB);
+    assert_eq!(m_ipl.bus_mut().read8(0x00F1_8000), 0xCD);
 }
 
 #[test]
