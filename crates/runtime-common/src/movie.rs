@@ -937,11 +937,12 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // SystemId::Psx = 8, SystemId::Md = 11, and SystemId::Sms = 12 are active in WMOV headers.
+        // SystemId::Psx = 8, SystemId::Md = 11, SystemId::Sms = 12, and SystemId::X68k = 13 are active in WMOV headers.
         for (raw_id, expected) in [
             (8u16, SystemId::Psx),
             (11u16, SystemId::Md),
             (12u16, SystemId::Sms),
+            (13u16, SystemId::X68k),
         ] {
             let mut active_bin = bin.clone();
             active_bin[8..10].copy_from_slice(&raw_id.to_le_bytes());
@@ -951,8 +952,8 @@ mod tests {
             );
         }
 
-        // Reserved system IDs (13..=16) remain rejected in WMOV headers.
-        for reserved in [13u16, 16] {
+        // Reserved system IDs (14..=16) remain rejected in WMOV headers.
+        for reserved in [14u16, 15, 16] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1028,8 +1029,86 @@ mod tests {
         assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[2], 0);
         assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[3], 0);
 
-        // Reserved system IDs (`13..=16`) remain rejected in WMOV headers.
-        for reserved in [13u16, 14, 16] {
+        // Reserved system IDs (`14..=16`) remain rejected in WMOV headers.
+        for reserved in [14u16, 15, 16] {
+            let mut bad = bin.clone();
+            bad[8..10].copy_from_slice(&reserved.to_le_bytes());
+            assert_eq!(
+                WmovHeader::from_bytes(&bad).unwrap_err(),
+                MovieError::UnknownSystemId(reserved)
+            );
+        }
+    }
+
+    #[test]
+    fn wmov_v2_v1_and_jsonl_round_trip_for_x68k() {
+        let mut movie = WmovMovie::new(SystemId::X68k, [0x68u8; 32]);
+        movie.push_run(10, InputFrame::neutral());
+
+        // Exercise X68000 JIS keyboard matrix + 2P Atari/6-button joypads + relative Bus Mouse.
+        let mut x68k_in = InputFrame::neutral();
+        x68k_in.set_button(0, button_bits::UP | button_bits::A | button_bits::B, true);
+        x68k_in.set_button(
+            1,
+            button_bits::RIGHT | button_bits::X | button_bits::Y | button_bits::START,
+            true,
+        );
+        x68k_in.keyboard_layout = 1; // JIS
+        x68k_in.keyboard_matrix[2] = 0x18;
+        x68k_in.pointer_x = -14;
+        x68k_in.pointer_y = 22;
+        x68k_in.pointer_buttons = 0x03;
+        movie.push_run(6, x68k_in);
+
+        // WMOV v2 stores SystemId::X68k == 13 at offset 8..10.
+        let bin = movie.to_bytes().unwrap();
+        assert_eq!(u16::from_le_bytes([bin[4], bin[5]]), WMOV_FORMAT_VERSION);
+        assert_eq!(u16::from_le_bytes([bin[8], bin[9]]), 13);
+        let decoded = WmovMovie::from_bytes(&bin).unwrap();
+        assert_eq!(decoded, movie);
+        assert_eq!(decoded.header.system_id, SystemId::X68k);
+        assert_eq!(decoded.frame_at(10), Some(x68k_in));
+
+        // JSONL export/import uses canonical slug `"x68k"` and re-encodes identically.
+        let jsonl = export_jsonl(&movie).unwrap();
+        assert!(jsonl.contains(r#""system":"x68k""#));
+        let reimported = import_jsonl(&jsonl).unwrap();
+        assert_eq!(reimported, movie);
+        assert_eq!(reimported.to_bytes().unwrap(), bin);
+
+        // Legacy WMOV v1 (64B) container with SystemId::X68k = 13 upgrades cleanly to 128B.
+        let mut v1_hdr = WmovHeader::new(SystemId::X68k, [0x69u8; 32]);
+        v1_hdr.version = WMOV_FORMAT_VERSION_V1;
+        v1_hdr.total_frames = 3;
+        let mut f1 = [0u8; INPUT_FRAME_V1_BYTES];
+        f1[0..4].copy_from_slice(&(button_bits::A | button_bits::B).to_le_bytes());
+        f1[24..26].copy_from_slice(&(-8i16).to_le_bytes());
+        f1[26..28].copy_from_slice(&12i16.to_le_bytes());
+        f1[28] = 0x01;
+        f1[32 + 1] = 0x40;
+        f1[48] = 1; // JIS layout
+        let mut v1_bin = Vec::new();
+        v1_bin.extend_from_slice(&v1_hdr.to_bytes());
+        let mut mask = 0u64;
+        for (i, &b) in f1.iter().enumerate() {
+            if b != 0 {
+                mask |= 1u64 << i;
+            }
+        }
+        v1_bin.extend_from_slice(&3u32.to_le_bytes());
+        v1_bin.extend_from_slice(&mask.to_le_bytes());
+        for (i, &b) in f1.iter().enumerate() {
+            if (mask & (1u64 << i)) != 0 {
+                v1_bin.push(b);
+            }
+        }
+        let decoded_v1 = WmovMovie::from_bytes(&v1_bin).unwrap();
+        assert_eq!(decoded_v1.header.system_id, SystemId::X68k);
+        assert_eq!(decoded_v1.total_frames(), 3);
+        assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
+
+        // Reserved system IDs (`14..=16`) remain rejected in WMOV headers.
+        for reserved in [14u16, 15, 16] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(

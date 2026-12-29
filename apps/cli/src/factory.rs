@@ -1510,6 +1510,9 @@ impl MachineFactory for DefaultMachineFactory {
             SystemId::Sms => Err(CliError::UnsupportedSystem(String::from(
                 "system 'sms' is not enabled in this CLI build (recompile with `--features sys-sms` or `--features all-systems`)",
             ))),
+            SystemId::X68k => Err(CliError::UnsupportedSystem(String::from(
+                "system 'x68k' is not enabled in this CLI build (recompile with `--features sys-x68k` or `--features all-systems`)",
+            ))),
         }
     }
 }

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 //! Clean-room Floppy Disk Controller chip crate (`WD2793`, `TC8566AF`, and standalone
-//! `NEC uPD765A` / `Intel 8272A`) plus writable `.d88`/`.d77` container support for wasmulator.
+//! `NEC uPD765A` / `Intel 8272A`) plus writable `.d88`/`.d77`, `.xdf`, and `.dim` container
+//! support for wasmulator.
 //!
 //! Designed for MSX1/MSX2/MSX2+, NEC PC-8801, Sharp X68000, and NEC PC-9801 disk interfaces
 //! with `#![no_std]` (`extern crate alloc`), `#![forbid(unsafe_code)]`, zero heap allocation in
-//! hot register/byte-transfer loops, raw `.dsk`/`.xdf` and writable `.d88`/`.d77` images backed
-//! by `wasmulator_core_api::BlockStorage`, multi-drive mount/eject/hot-swap + dirty/flush
-//! persistence, and deterministic `serde` SaveStates.
+//! hot register/byte-transfer loops, raw `.dsk` and writable `.d88`/`.d77`, `.xdf`, and `.dim`
+//! images backed by `wasmulator_core_api::BlockStorage`, multi-drive mount/eject/hot-swap +
+//! dirty/flush persistence, and deterministic `serde` SaveStates.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -15,10 +16,12 @@ extern crate alloc;
 
 pub mod crc;
 pub mod d88;
+pub mod dim;
 pub mod disk;
 pub mod tc8566;
 pub mod upd765;
 pub mod wd2793;
+pub mod xdf;
 
 use alloc::boxed::Box;
 use core::fmt;
@@ -30,8 +33,12 @@ pub use d88::{
     D88_DENSITY_MFM, D88_HEADER_SIZE, D88_MAX_TRACKS, D88_SECTOR_HEADER_SIZE,
     D88_WRITE_PROTECT_FLAG,
 };
+pub use dim::{
+    DimError, DimImage, DimMediaType, DIM_HEADER_SIZE, DIM_MAX_TRACKS, DIM_SIGNATURE,
+    DIM_SIGNATURE_OFFSET,
+};
 pub use disk::{
-    DiskError, DiskGeometry, DriveSnapshot, FloppyDrive, FloppyDriveSet, MAX_DRIVES,
+    DiskError, DiskGeometry, DriveSnapshot, FloppyDisk, FloppyDrive, FloppyDriveSet, MAX_DRIVES,
     MAX_PHYSICAL_TRACK, MAX_SECTOR_SIZE, STANDARD_SECTOR_SIZE,
 };
 pub use tc8566::{Tc8566, Tc8566BusLayout, Tc8566Snapshot};
@@ -44,6 +51,13 @@ pub use wd2793::{
     MotorState, Wd2793, Wd2793BusLayout, Wd2793Snapshot, DEFAULT_CLOCK_HZ, MAX_TRACK_BYTES,
     TRACK_BYTES,
 };
+pub use xdf::{
+    XdfError, XdfImage, XDF_CYLINDERS, XDF_GEOMETRY, XDF_HEADS, XDF_IMAGE_SIZE,
+    XDF_SECTORS_PER_TRACK, XDF_SECTOR_SIZE, XDF_SECTOR_SIZE_CODE, XDF_TRACK_COUNT, XDF_TRACK_SIZE,
+};
+
+/// Convenience alias for [`Upd765`] (standalone NEC uPD765A / Intel 8272A FDC).
+pub type Upd765Fdc = Upd765;
 
 /// Errors returned when restoring a controller from a SaveState snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -13,11 +13,11 @@ use crate::storage::StorageError;
 /// Discriminants `1..=5` cover the v1 roadmap (Phases 1–5), `6 = Gba` activates Phase 6
 /// (`sys-gba`), `7 = Gb` activates Phase 7 (`sys-gb`), `8 = Psx` activates Phase 8
 /// (`sys-psx`), `9 = Pce` activates Phase 9 (`sys-pce`), `10 = Pc88` activates Phase 10
-/// (`sys-pc88`), and `11 = Md` & `12 = Sms` activate Phase 11 (`sys-md` and independent
-/// `sys-sms`). Discriminants `13..=16` remain permanently reserved in `docs/PLAN.md` for
-/// the Post-v1 Expansion Roadmap to preserve `.wstate` / `.wmov` wire compatibility and
-/// are activated as each phase opens:
-/// `13 = X68k`, `14 = Pc98`, `15 = N64`, `16 = Dc`.
+/// (`sys-pc88`), `11 = Md` & `12 = Sms` activate Phase 11 (`sys-md` and independent
+/// `sys-sms`), and `13 = X68k` activates Phase 12 (`sys-x68k`). Discriminants `14..=16`
+/// remain permanently reserved in `docs/PLAN.md` for the Post-v1 Expansion Roadmap to
+/// preserve `.wstate` / `.wmov` wire compatibility and are activated as each phase opens:
+/// `14 = Pc98`, `15 = N64`, `16 = Dc`.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SystemId {
@@ -33,6 +33,7 @@ pub enum SystemId {
     Pc88 = 10,
     Md = 11,
     Sms = 12,
+    X68k = 13,
 }
 
 impl SystemId {
@@ -52,6 +53,7 @@ impl SystemId {
             10 => Some(Self::Pc88),
             11 => Some(Self::Md),
             12 => Some(Self::Sms),
+            13 => Some(Self::X68k),
             _ => None,
         }
     }
@@ -72,10 +74,11 @@ impl SystemId {
             Self::Pc88 => "pc88",
             Self::Md => "md",
             Self::Sms => "sms",
+            Self::X68k => "x68k",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -101,6 +104,8 @@ impl SystemId {
             Some(Self::Md)
         } else if slug.eq_ignore_ascii_case("sms") {
             Some(Self::Sms)
+        } else if slug.eq_ignore_ascii_case("x68k") {
+            Some(Self::X68k)
         } else {
             None
         }
@@ -401,6 +406,9 @@ mod tests {
             (12, "sms", SystemId::Sms),
             (12, "SMS", SystemId::Sms),
             (12, "Sms", SystemId::Sms),
+            (13, "x68k", SystemId::X68k),
+            (13, "X68K", SystemId::X68k),
+            (13, "X68k", SystemId::X68k),
         ] {
             assert_eq!(SystemId::from_u16(raw), Some(expected));
             assert_eq!(expected as u16, raw);
@@ -408,13 +416,13 @@ mod tests {
             assert_eq!(expected.as_str(), slug.to_ascii_lowercase());
             assert_eq!(expected.to_string(), expected.as_str());
         }
-        // Reserved wire discriminants (`0`, `13..=16`) stay inactive until their phases open.
+        // Reserved wire discriminants (`0`, `14..=16`) stay inactive until their phases open.
         assert_eq!(SystemId::from_u16(0), None);
-        for reserved in 13..=16 {
+        for reserved in 14..=16 {
             assert_eq!(SystemId::from_u16(reserved), None);
         }
         assert_eq!(SystemId::from_u16(99), None);
-        for reserved_slug in ["x68k", "pc98", "n64", "dc", "unknown"] {
+        for reserved_slug in ["pc98", "n64", "dc", "unknown"] {
             assert_eq!(SystemId::from_slug(reserved_slug), None);
         }
 
@@ -525,6 +533,35 @@ mod tests {
         assert!((pce_desc.native_fps() - 59.8636).abs() < 0.0005);
         assert_eq!(pce_desc.displays[0].max_width, 512);
         assert_eq!(pce_desc.displays[0].max_height, 242);
+
+        const X68K_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "CRTC",
+            max_width: 1024,
+            max_height: 512,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 4,
+            aspect_den: 3,
+            touch_capable: false,
+        }];
+        let x68k_desc = SystemDescriptor {
+            id: SystemId::X68k,
+            display_name: "Sharp X68000 / X68030",
+            native_fps_num: 5545,
+            native_fps_den: 100,
+            displays: X68K_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 4,
+        };
+        assert!((x68k_desc.native_fps() - 55.45).abs() < 0.001);
+        assert_eq!(x68k_desc.displays[0].max_width, 1024);
+        assert_eq!(x68k_desc.displays[0].max_height, 512);
+        assert_eq!(x68k_desc.default_rewind_stride, 4);
     }
 
     #[test]

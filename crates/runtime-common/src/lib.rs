@@ -3,6 +3,7 @@
 
 pub mod audio_drc;
 pub mod cheat;
+pub mod cow_storage;
 pub mod fastmem;
 pub mod hash;
 pub mod movie;
@@ -21,6 +22,11 @@ pub use cheat::{
     GB_CHEAT_REGION_SRAM, MD_GAME_GENIE_ALPHABET, MD_ROM_MAX_ADDR, MD_WORK_RAM_BASE,
     MD_WORK_RAM_MASK, PSP_USER_RAM_BASE, PSX_MAIN_RAM_MASK, SMS_ROM_MAX_ADDR, SMS_WORK_RAM_END,
     SMS_WORK_RAM_MASK, SMS_WORK_RAM_START,
+};
+pub use cow_storage::{
+    CowBlockStorage, WcovHeader, DEFAULT_COW_BLOCK_SIZE, LARGE_COW_BLOCK_SIZE, MAX_COW_BLOCK_SIZE,
+    MIN_COW_BLOCK_SIZE, WCOV_FLAG_LZ4_COMPRESSED, WCOV_FORMAT_VERSION, WCOV_HEADER_LEN, WCOV_MAGIC,
+    WCOV_MAX_UNCOMPRESSED_BYTES,
 };
 pub use fastmem::{
     DirtyPageBitset, FastmemPageTable, PageEntry, PageKind, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,
