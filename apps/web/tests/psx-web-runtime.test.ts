@@ -1602,8 +1602,8 @@ test("4P DualShock input mapping (LX/LY/RX/RY + L1..R3), 4P Rumble & neutral MIT
   const packed = mgr.samplePacked([makePad(0), makePad(1), makePad(2), makePad(3)]);
   const frame = unpackInputFrame(packed);
 
-  // Port 0: E (W3C btn 0 = A), L1, L2, L3 + LX/LY/RX/RY without bleeding into D-Pad
-  assert.ok((frame.padButtons[0] & padButtonBit("E")) !== 0);
+  // Port 0: S (W3C btn 0 = South/Cross), L1, L2, L3 + LX/LY/RX/RY without bleeding into D-Pad
+  assert.ok((frame.padButtons[0] & padButtonBit("S")) !== 0);
   assert.ok((frame.padButtons[0] & padButtonBit("L1")) !== 0);
   assert.ok((frame.padButtons[0] & PAD_BIT.L2) !== 0);
   assert.ok((frame.padButtons[0] & PAD_BIT.L3) !== 0);
@@ -1617,8 +1617,9 @@ test("4P DualShock input mapping (LX/LY/RX/RY + L1..R3), 4P Rumble & neutral MIT
   assert.ok(frame.padAxes[0][2] < -22000);
   assert.ok(frame.padAxes[0][3] > 20000);
 
-  // Port 1..3 buttons & dual analog axes (W3C btn 1 = B = S)
-  assert.ok((frame.padButtons[1] & (padButtonBit("S") | padButtonBit("R1") | PAD_BIT.R2 | PAD_BIT.R3)) !== 0);
+  // Port 1..3 buttons & dual analog axes (W3C btn 1 = East/Circle = E)
+  assert.ok((frame.padButtons[1] & padButtonBit("E")) !== 0);
+  assert.ok((frame.padButtons[1] & (padButtonBit("R1") | PAD_BIT.R2 | PAD_BIT.R3)) !== 0);
   assert.ok((frame.padButtons[2] & PAD_BIT.START) !== 0);
   assert.ok((frame.padButtons[3] & PAD_BIT.SELECT) !== 0);
   assert.ok(frame.padAxes[3][2] > 18000 && frame.padAxes[3][3] < -15000);
