@@ -15,10 +15,12 @@ import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-core.js";
 import {
   createZeroRumbleState,
+  DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_SNES_VIDEO_OPTIONS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_MEDIA_SLOT,
+  GBA_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   normalizeRumbleState,
   SNES_MEDIA_SLOT,
@@ -34,6 +36,7 @@ import {
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
   type GbHardwareProfile,
+  type GbaVideoOptions,
   type InputPortDescriptor,
   type KeyboardLayoutId,
   type MediaSlotDescriptor,
@@ -127,6 +130,8 @@ export interface WasmBridgeMachineInstance {
   set_gb_profile?(profile: string): void;
   set_gb_dmg_palette?(rgb12: Uint8Array): void;
   set_gb_color_correction?(enabled: boolean): void;
+  set_video_options?(lcdColorCorrection: boolean): void;
+  video_options_json?(): string;
   poll_utility_dialog_json?(): string;
   respond_utility_dialog_json?(json: string): void;
   mount_host_media?(slotId: number, handle: number, byteLen: number, writable: boolean): void;
@@ -207,6 +212,7 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "nds-bios7" ||
     key === "nds-bios9" ||
     key === "nds-firmware" ||
+    key === "gba-bios" ||
     key === "gb-boot" ||
     key === "gbc-boot"
   ) {
@@ -397,6 +403,7 @@ export class WasmHybridCore implements CoreInstance {
   private snesMousePort: SnesMousePort = -1;
   private nds3dScale: Nds3dScale = 1;
   private psp3dScale: Psp3dScale = 1;
+  private gbaVideoOptions: GbaVideoOptions = { ...DEFAULT_GBA_VIDEO_OPTIONS };
   private gbProfile: GbHardwareProfile = "auto";
   private gbDmgPalettePreset: GbDmgPalettePreset = "classic-olive";
   private gbCustomDmgPalette: GbDmgPaletteColors = cloneGbDmgPalette(GB_DMG_PALETTE_CLASSIC_OLIVE);
@@ -414,6 +421,20 @@ export class WasmHybridCore implements CoreInstance {
     this.descriptor = normalizeRustDescriptor(slug, bridge.descriptor_json());
     this.rewindEnabled = this.descriptor.supportsSaveState;
     this.rewindStride = Math.max(1, this.descriptor.defaultRewindStride);
+    if (slug === "gba" && typeof bridge.video_options_json === "function") {
+      try {
+        const parsed = JSON.parse(bridge.video_options_json()) as {
+          lcd_color_correction?: boolean;
+          lcdColorCorrection?: boolean;
+        };
+        const rawLcd = parsed.lcd_color_correction ?? parsed.lcdColorCorrection;
+        if (typeof rawLcd === "boolean") {
+          this.gbaVideoOptions = { lcdColorCorrection: rawLcd };
+        }
+      } catch {
+        // Keep default GBA video options
+      }
+    }
     this.detectRamRegionSize();
     this.refreshLinearMemoryViews(true);
   }
@@ -618,6 +639,22 @@ export class WasmHybridCore implements CoreInstance {
 
   getPsp3dScale(): Psp3dScale {
     return this.psp3dScale;
+  }
+
+  setGbaVideoOptions(options: GbaVideoOptions): void {
+    this.gbaVideoOptions = {
+      lcdColorCorrection: Boolean(options.lcdColorCorrection),
+    };
+    this.bridge.set_video_options?.(this.gbaVideoOptions.lcdColorCorrection);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setVideoOptions(lcdColorCorrection: boolean): void {
+    this.setGbaVideoOptions({ lcdColorCorrection });
+  }
+
+  getGbaVideoOptions(): GbaVideoOptions {
+    return this.gbaVideoOptions;
   }
 
   pollPspUtilityDialog(): PspUtilityDialogRequest | null {
@@ -972,6 +1009,9 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "nds") {
       return this.getMediaBytes(NDS_MEDIA_SLOT.SAVE_BACKUP);
     }
+    if (this.descriptor.slug === "gba") {
+      return this.getMediaBytes(GBA_MEDIA_SLOT.SAVE);
+    }
     if (this.descriptor.slug === "gb") {
       return this.getMediaBytes(GB_MEDIA_SLOT.SAVE_RAM);
     }
@@ -987,6 +1027,14 @@ export class WasmHybridCore implements CoreInstance {
       this.bridge.mount_media(NDS_MEDIA_SLOT.SAVE_BACKUP, bytes, true);
       this.mountedWritableSlots.set(NDS_MEDIA_SLOT.SAVE_BACKUP, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "gba" && bytes.byteLength > 0) {
+      try {
+        this.bridge.mount_media(GBA_MEDIA_SLOT.SAVE, bytes, true);
+        this.mountedWritableSlots.set(GBA_MEDIA_SLOT.SAVE, new Uint8Array(bytes));
+        this.refreshLinearMemoryViews(false);
+      } catch {
+        // Non-fatal if core bridge does not expose writable save slot 1
+      }
     } else if (this.descriptor.slug === "gb" && bytes.byteLength > 0) {
       this.bridge.mount_media(GB_MEDIA_SLOT.SAVE_RAM, bytes, true);
       this.mountedWritableSlots.set(GB_MEDIA_SLOT.SAVE_RAM, new Uint8Array(bytes));
@@ -1039,6 +1087,7 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   snes: "WasmulatorSnes",
   nds: "WasmulatorNds",
   psp: "WasmulatorPsp",
+  gba: "WasmulatorGba",
   gb: "WasmulatorGb",
 };
 

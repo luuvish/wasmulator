@@ -7,6 +7,7 @@
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   GB_MEDIA_SLOT,
+  GBA_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
@@ -30,6 +31,7 @@ import {
 } from "../../storage/opfs-store.js";
 import {
   formatGbFirmwareStatus,
+  formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPspFirmwareStatus,
   formatSnesDspFirmwareStatus,
@@ -124,6 +126,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isSnes = this.state.systemSlug === "snes";
     const isNds = this.state.systemSlug === "nds";
     const isPsp = this.state.systemSlug === "psp";
+    const isGba = this.state.systemSlug === "gba";
     const isGb = this.state.systemSlug === "gb";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
@@ -133,6 +136,9 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const pspFwStatus = isPsp
       ? formatPspFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const gbaFwStatus = isGba
+      ? formatGbaFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const gbFwStatus = isGb
       ? formatGbFirmwareStatus(this.state.installedFirmwareKeys)
@@ -281,6 +287,20 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const gbaConfigHtml =
+      isGba && gbaFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="gba-config-card">
+            <h4>GBA BIOS &amp; Cartridge Save Persistence</h4>
+            <div class="wmul-hle-badge wmul-hle-badge--${gbaFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="gba-hle-badge" role="status">
+              ${escapeHtml(gbaFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(gbaFwStatus.noticeText)}</p>
+            <p class="wmul-hint">SRAM (32 KiB), EEPROM (512 B / 8 KiB), Flash (64 / 128 KiB), and GPIO RTC auto-detect and persist automatically to OPFS (2s debounced flush).</p>
+          </div>
+        `
+        : "";
+
     const gbProfileVal = this.state.gbProfile ?? "auto";
     const gbConfigHtml =
       isGb && gbFwStatus
@@ -320,6 +340,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                 (Boolean(mounted) ||
                   (isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)) ||
                   (isNds && slot.slotId === NDS_MEDIA_SLOT.SAVE_BACKUP && Boolean(this.state.mediaName)) ||
+                  (isGba && slot.slotId === GBA_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
                   (isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${mounted.writable ? (mounted.dirty ? " · Dirty" : " · Writable") : ""}`
@@ -327,8 +348,10 @@ export class WmulStoragePanelElement extends HTMLElement {
                   ? `Auto OPFS Battery SRAM (${slot.extensions.join(", ")})`
                   : isNds && slot.slotId === NDS_MEDIA_SLOT.SAVE_BACKUP && this.state.mediaName
                     ? `Auto OPFS SPI Save Backup (${slot.extensions.join(", ")})`
-                    : isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && this.state.mediaName
-                      ? `Auto OPFS Battery RAM + MBC3 RTC (${slot.extensions.join(", ")})`
+                    : isGba && slot.slotId === GBA_MEDIA_SLOT.SAVE && this.state.mediaName
+                      ? `Auto OPFS Cartridge Save (${slot.extensions.join(", ")})`
+                      : isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && this.state.mediaName
+                        ? `Auto OPFS Battery RAM + MBC3 RTC (${slot.extensions.join(", ")})`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -457,6 +480,16 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const gbaFwNoticeHtml =
+      isGba && gbaFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${gbaFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="gba-fw-hle-notice" role="status">
+            ${escapeHtml(gbaFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(gbaFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const gbFwNoticeHtml =
       isGb && gbFwStatus
         ? `
@@ -506,6 +539,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${snesConfigHtml}
         ${ndsConfigHtml}
         ${pspConfigHtml}
+        ${gbaConfigHtml}
         ${gbConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
@@ -540,6 +574,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${opl4NoticeHtml}
         ${snesFwNoticeHtml}
         ${ndsFwNoticeHtml}
+        ${gbaFwNoticeHtml}
         ${gbFwNoticeHtml}
         ${biosHtml}
       </section>

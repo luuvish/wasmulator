@@ -9,6 +9,8 @@ import type {
   GbDmgPalettePreset,
   GbHardwareProfile,
   GbRuntimeConfig,
+  GbaRuntimeConfig,
+  GbaVideoOptions,
   InterlaceField,
   MovieStats,
   MsxExpansionAudioConfig,
@@ -76,6 +78,7 @@ export type MainToWorkerMessage =
   | { type: "set-snes-mouse-port"; port: SnesMousePort }
   | { type: "set-nds-3d-scale"; scale: Nds3dScale }
   | { type: "set-psp-3d-scale"; scale: Psp3dScale }
+  | { type: "set-gba-video-options"; options: GbaVideoOptions }
   | { type: "set-gb-profile"; profile: GbHardwareProfile }
   | {
       type: "set-gb-dmg-palette";
@@ -145,6 +148,7 @@ export type WorkerToMainMessage =
       snesConfig?: SnesRuntimeConfig;
       ndsConfig?: NdsRuntimeConfig;
       pspConfig?: PspRuntimeConfig;
+      gbaConfig?: GbaRuntimeConfig;
       gbConfig?: GbRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -228,6 +232,10 @@ export type WorkerToMainMessage =
   | {
       type: "psp-3d-scale-updated";
       scale: Psp3dScale;
+    }
+  | {
+      type: "gba-video-options-updated";
+      options: GbaVideoOptions;
     }
   | {
       type: "gb-profile-updated";

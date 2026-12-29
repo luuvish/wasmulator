@@ -49,6 +49,7 @@ import {
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
   createZeroRumbleState,
+  DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_SNES_VIDEO_OPTIONS,
   GB_BOOT_ROM_SIZE_BYTES,
@@ -58,6 +59,8 @@ import {
   GB_FPS,
   GB_MBC3_RTC_BYTES,
   GB_MEDIA_SLOT,
+  GBA_FPS,
+  GBA_MEDIA_SLOT,
   GBC_BOOT_ROM_SIZE_BYTES,
   MSX_MEDIA_SLOT,
   NDS_FPS,
@@ -78,6 +81,7 @@ import {
   type GbDmgPalettePreset,
   type GbHardwareProfile,
   type GbMbc3RtcState,
+  type GbaVideoOptions,
   type InterlaceField,
   type MsxExpansionAudioConfig,
   type MsxMachineProfile,
@@ -695,6 +699,69 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 8,
       };
+    case "gba":
+      return {
+        id: SystemId.Gba,
+        slug: "gba",
+        displayName: "GBA",
+        nativeFpsNum: GBA_FPS.num,
+        nativeFpsDen: GBA_FPS.den,
+        displays: [
+          {
+            id: 0,
+            maxWidth: 240,
+            maxHeight: 160,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 3,
+            aspectDen: 2,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Handheld Pad",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B", "L", "R", "SELECT", "START"],
+              axes: [],
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: GBA_MEDIA_SLOT.CARTRIDGE,
+            label: "Cartridge",
+            extensions: [".gba"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: GBA_MEDIA_SLOT.SAVE,
+            label: "Save Backup (SRAM / EEPROM / Flash / RTC)",
+            extensions: [".sav", ".srm"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "gba-bios",
+            label: "GBA BIOS (Optional BYO)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 16384,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
     case "gb":
       return {
         id: SystemId.Gb,
@@ -839,6 +906,7 @@ export class MockCore implements CoreInstance {
   private snesRegion: SnesRegion = "ntsc";
   private snesVideoOptions: SnesVideoOptions = { ...DEFAULT_SNES_VIDEO_OPTIONS };
   private snesMousePort: SnesMousePort = -1;
+  private gbaVideoOptions: GbaVideoOptions = { ...DEFAULT_GBA_VIDEO_OPTIONS };
   private gbProfile: GbHardwareProfile = "auto";
   private gbDmgPalettePreset: GbDmgPalettePreset = "classic-olive";
   private gbCustomDmgPalette: GbDmgPaletteColors = cloneGbDmgPalette(GB_DMG_PALETTE_CLASSIC_OLIVE);
@@ -945,7 +1013,8 @@ export class MockCore implements CoreInstance {
 
     if (
       (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
-      (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP)
+      (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
+      (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE)
     ) {
       this.batteryRam.fill(0);
       this.batteryRam.set(copy.subarray(0, this.batteryRam.length));
@@ -1006,6 +1075,7 @@ export class MockCore implements CoreInstance {
     if (
       (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
       (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
+      (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM)
     ) {
       this.batteryRam.fill(0);
@@ -1132,6 +1202,20 @@ export class MockCore implements CoreInstance {
     return this.psp3dScale;
   }
 
+  setGbaVideoOptions(options: GbaVideoOptions): void {
+    this.gbaVideoOptions = {
+      lcdColorCorrection: Boolean(options.lcdColorCorrection),
+    };
+  }
+
+  setVideoOptions(lcdColorCorrection: boolean): void {
+    this.setGbaVideoOptions({ lcdColorCorrection });
+  }
+
+  getGbaVideoOptions(): GbaVideoOptions {
+    return this.gbaVideoOptions;
+  }
+
   requestPspUtilityDialog(request: PspUtilityDialogRequest): void {
     this.pendingPspUtilityDialog = request;
   }
@@ -1241,7 +1325,8 @@ export class MockCore implements CoreInstance {
     }
     if (
       (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
-      (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP)
+      (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
+      (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE)
     ) {
       return new Uint8Array(this.batteryRam);
     }
@@ -1358,6 +1443,11 @@ export class MockCore implements CoreInstance {
       if (saveSlot) {
         return new Uint8Array(saveSlot.bytes);
       }
+    } else if (this.descriptor.slug === "gba") {
+      const saveSlot = this.mediaSlots.get(GBA_MEDIA_SLOT.SAVE);
+      if (saveSlot) {
+        return new Uint8Array(saveSlot.bytes);
+      }
     } else if (this.descriptor.slug === "gb") {
       return packGbBatteryAndRtc(this.batteryRam, this.gbRtcState);
     }
@@ -1397,6 +1487,13 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (this.descriptor.slug === "gba") {
+      this.mediaSlots.set(GBA_MEDIA_SLOT.SAVE, {
+        name: "save-backup.sav",
+        bytes: new Uint8Array(bytes),
+        writable: true,
+        dirty: false,
+      });
     }
     this.batteryDirty = false;
   }
@@ -1428,7 +1525,7 @@ export class MockCore implements CoreInstance {
     const t0 = performance.now();
     unpackInputFrame(inputBytes, 0, this.decodedInput);
 
-    // Apply RAM cheats before frame update (zero hot-loop cost pattern; supports 1/2/4-byte Raw/ARDS/CWCheat/GB GameShark)
+    // Apply RAM cheats before frame update (zero hot-loop cost pattern; supports 1/2/4-byte Raw/ARDS/CWCheat/GBA GS/AR/GB GameShark)
     const applyRamCheats = (): void => {
       for (const cheat of this.activeCheats) {
         if (!cheat.enabled || cheat.kind !== "ram-write") continue;
@@ -1437,6 +1534,19 @@ export class MockCore implements CoreInstance {
           base = (base - 0xc000) % this.wram.length;
         }
         if (base < this.wram.length) {
+          if (cheat.compare !== undefined) {
+            const current =
+              cheat.size === 4 && base + 3 < this.wram.length
+                ? ((this.wram[base]! |
+                    (this.wram[base + 1]! << 8) |
+                    (this.wram[base + 2]! << 16) |
+                    (this.wram[base + 3]! << 24)) >>>
+                    0)
+                : cheat.size === 2 && base + 1 < this.wram.length
+                  ? (this.wram[base]! | (this.wram[base + 1]! << 8))
+                  : (this.wram[base] ?? 0);
+            if (current !== (cheat.compare >>> 0)) continue;
+          }
           if (cheat.size === 4 && base + 3 < this.wram.length) {
             this.wram[base] = cheat.value & 0xff;
             this.wram[base + 1] = (cheat.value >>> 8) & 0xff;
@@ -1519,6 +1629,12 @@ export class MockCore implements CoreInstance {
         }
       } else if (this.descriptor.slug === "nds") {
         const saveSlot = this.mediaSlots.get(NDS_MEDIA_SLOT.SAVE_BACKUP);
+        if (saveSlot && saveSlot.writable && saveSlot.bytes.byteLength > 0) {
+          saveSlot.bytes[0] = this.batteryRam[0]!;
+          saveSlot.dirty = true;
+        }
+      } else if (this.descriptor.slug === "gba") {
+        const saveSlot = this.mediaSlots.get(GBA_MEDIA_SLOT.SAVE);
         if (saveSlot && saveSlot.writable && saveSlot.bytes.byteLength > 0) {
           saveSlot.bytes[0] = this.batteryRam[0]!;
           saveSlot.dirty = true;
@@ -1853,6 +1969,45 @@ export class MockCore implements CoreInstance {
       if (this.mouseButtons !== 0 || (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0) {
         const cursorPal = (this.mouseButtons & 1) !== 0 ? 0x28 : (this.mouseButtons & 2) !== 0 ? 0x16 : 0x30;
         this.drawSquare(this.mouseX - 3, this.mouseY - 3, 7, cursorPal, 0x2c);
+      }
+    }
+
+    // 7. On GBA, render 10-button handheld indicator strip & optional reflective LCD color-correction LUT
+    if (this.descriptor.slug === "gba") {
+      const gbaButtons = [
+        PAD_BIT.UP,
+        PAD_BIT.DOWN,
+        PAD_BIT.LEFT,
+        PAD_BIT.RIGHT,
+        PAD_BIT.B,
+        PAD_BIT.A,
+        PAD_BIT.L,
+        PAD_BIT.R,
+        PAD_BIT.SELECT,
+        PAD_BIT.START,
+      ];
+      for (let i = 0; i < gbaButtons.length; i++) {
+        const pressed = (p1Buttons & gbaButtons[i]!) !== 0;
+        this.drawSquare(18 + i * 12, h - 12, 6, pressed ? 0x2a : 0x00, pressed ? 0x30 : 0x01);
+      }
+
+      if (this.gbaVideoOptions.lcdColorCorrection) {
+        const pixelCount = w * h;
+        for (let i = 0; i < pixelCount; i++) {
+          const off = i * 4;
+          const r = this.rgba[off]! / 255;
+          const g = this.rgba[off + 1]! / 255;
+          const b = this.rgba[off + 2]! / 255;
+          const lr = Math.pow(r, 2.2);
+          const lg = Math.pow(g, 2.2);
+          const lb = Math.pow(b, 2.2);
+          const cr = Math.min(1, lr * 0.86 + lg * 0.1 + lb * 0.04);
+          const cg = Math.min(1, lr * 0.06 + lg * 0.82 + lb * 0.12);
+          const cb = Math.min(1, lr * 0.03 + lg * 0.14 + lb * 0.83);
+          this.rgba[off] = Math.round(Math.pow(cr, 1 / 2.2) * 255);
+          this.rgba[off + 1] = Math.round(Math.pow(cg, 1 / 2.2) * 255);
+          this.rgba[off + 2] = Math.round(Math.pow(cb, 1 / 2.2) * 255);
+        }
       }
     }
   }

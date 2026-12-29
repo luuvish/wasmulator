@@ -11,6 +11,8 @@ import {
   type GbDmgPalettePreset,
   type GbHardwareProfile,
   type GbRuntimeConfig,
+  type GbaRuntimeConfig,
+  type GbaVideoOptions,
   type InterlaceField,
   type MovieStats,
   type MsxExpansionAudioConfig,
@@ -85,6 +87,7 @@ export interface WorkerReadyEvent {
   readonly snesConfig?: SnesRuntimeConfig;
   readonly ndsConfig?: NdsRuntimeConfig;
   readonly pspConfig?: PspRuntimeConfig;
+  readonly gbaConfig?: GbaRuntimeConfig;
   readonly gbConfig?: GbRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -127,6 +130,7 @@ export interface WorkerClientCallbacks {
   onSnesMousePortUpdated?(port: SnesMousePort): void;
   onNds3dScaleUpdated?(scale: Nds3dScale): void;
   onPsp3dScaleUpdated?(scale: Psp3dScale): void;
+  onGbaVideoOptionsUpdated?(options: GbaVideoOptions): void;
   onGbProfileUpdated?(profile: GbHardwareProfile): void;
   onGbDmgPaletteUpdated?(ev: {
     readonly preset: GbDmgPalettePreset;
@@ -417,6 +421,10 @@ export class EmulatorWorkerClient {
     this.post({ type: "set-psp-3d-scale", scale });
   }
 
+  setGbaVideoOptions(options: GbaVideoOptions): void {
+    this.post({ type: "set-gba-video-options", options });
+  }
+
   setGbProfile(profile: GbHardwareProfile): void {
     this.post({ type: "set-gb-profile", profile });
   }
@@ -690,6 +698,7 @@ export class EmulatorWorkerClient {
           snesConfig: msg.snesConfig,
           ndsConfig: msg.ndsConfig,
           pspConfig: msg.pspConfig,
+          gbaConfig: msg.gbaConfig,
           gbConfig: msg.gbConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -866,6 +875,11 @@ export class EmulatorWorkerClient {
 
       case "psp-3d-scale-updated": {
         this.callbacks.onPsp3dScaleUpdated?.(msg.scale);
+        break;
+      }
+
+      case "gba-video-options-updated": {
+        this.callbacks.onGbaVideoOptionsUpdated?.(msg.options);
         break;
       }
 

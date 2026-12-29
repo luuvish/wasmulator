@@ -5,11 +5,13 @@
 
 import {
   DEFAULT_GB_RUNTIME_CONFIG,
+  DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   type DisplayDescriptor,
   type GbDmgPalettePreset,
   type GbHardwareProfile,
   type GbRuntimeConfig,
+  type GbaVideoOptions,
   type Nds3dScale,
   type NdsDualScreenLayout,
   type Psp3dScale,
@@ -39,6 +41,7 @@ export interface DisplayPanelState {
   calibration: CalibrationConfig;
   snesRegion: SnesRegion;
   snesVideoOptions: SnesVideoOptions;
+  gbaVideoOptions: GbaVideoOptions;
   gbConfig: GbRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
@@ -61,6 +64,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     },
     snesRegion: "ntsc",
     snesVideoOptions: { ...DEFAULT_SNES_VIDEO_OPTIONS },
+    gbaVideoOptions: { ...DEFAULT_GBA_VIDEO_OPTIONS },
     gbConfig: {
       ...DEFAULT_GB_RUNTIME_CONFIG,
       customDmgPalette: cloneGbDmgPalette(DEFAULT_GB_RUNTIME_CONFIG.customDmgPalette),
@@ -86,6 +90,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
       snesVideoOptions: patch.snesVideoOptions
         ? { ...patch.snesVideoOptions }
         : this.state.snesVideoOptions,
+      gbaVideoOptions: patch.gbaVideoOptions
+        ? { ...patch.gbaVideoOptions }
+        : this.state.gbaVideoOptions,
       gbConfig: patch.gbConfig
         ? {
             ...patch.gbConfig,
@@ -203,6 +210,15 @@ export class WmulDisplayPanelElement extends HTMLElement {
             </select>
           </div>
           <p class="wmul-hint">Renders GE display lists on WebGPU/WebGL2 with 8 Virtual EDRAM RTT targets &amp; zero CPU readback stalls.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="gba-video-card" hidden>
+          <h4>GBA Display &amp; Calibration (240×160 · 3:2)</h4>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="gba-lcd-color-correction" />
+            <span>GBA LCD Color Correction (Reflective Gamma LUT)</span>
+          </label>
+          <p class="wmul-hint">Applies authentic GBA reflective LCD color correction inside the 2D PPU; disable for raw RGB555 output.</p>
         </div>
 
         <div class="wmul-port-card" data-el="gb-video-card" hidden>
@@ -362,6 +378,13 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
     });
 
+    this.querySelector<HTMLInputElement>('[data-el="gba-lcd-color-correction"]')?.addEventListener("change", (ev) => {
+      this.state.gbaVideoOptions = {
+        lcdColorCorrection: (ev.target as HTMLInputElement).checked,
+      };
+      this.emit("wmul:gba-video-options-change", { options: { ...this.state.gbaVideoOptions } });
+    });
+
     this.querySelector<HTMLSelectElement>('[data-el="gb-profile"]')?.addEventListener("change", (ev) => {
       const profile = (ev.target as HTMLSelectElement).value as GbHardwareProfile;
       this.state.gbConfig = { ...this.state.gbConfig, hardwareProfile: profile };
@@ -468,6 +491,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isNes = this.state.systemSlug === "nes";
     const isNds = this.state.systemSlug === "nds";
     const isPsp = this.state.systemSlug === "psp";
+    const isGba = this.state.systemSlug === "gba";
     const isGb = this.state.systemSlug === "gb";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
@@ -533,10 +557,16 @@ export class WmulDisplayPanelElement extends HTMLElement {
     }
 
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
-    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb;
+    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba;
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);
+
+    const gbaCard = this.querySelector<HTMLElement>('[data-el="gba-video-card"]');
+    if (gbaCard) gbaCard.hidden = !isGba;
+
+    const gbaLcdCb = this.querySelector<HTMLInputElement>('[data-el="gba-lcd-color-correction"]');
+    if (gbaLcdCb) gbaLcdCb.checked = this.state.gbaVideoOptions.lcdColorCorrection;
 
     const ndsLayoutSel = this.querySelector<HTMLSelectElement>('[data-el="nds-layout"]');
     if (ndsLayoutSel) ndsLayoutSel.value = this.state.calibration.dualScreenLayout;

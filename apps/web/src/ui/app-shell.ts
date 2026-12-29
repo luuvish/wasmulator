@@ -9,6 +9,7 @@ import {
   detectMediaSlotForFilename,
   detectSystemFromFilename,
   GB_MEDIA_SLOT,
+  GBA_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
@@ -18,6 +19,8 @@ import {
   type GbDmgPalettePreset,
   type GbHardwareProfile,
   type GbRuntimeConfig,
+  type GbaRuntimeConfig,
+  type GbaVideoOptions,
   type KeyboardLayoutId,
   type MsxExpansionAudioConfig,
   type MsxMachineProfile,
@@ -93,6 +96,7 @@ import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.j
 import type { WmulUtilityModalElement } from "./components/wmul-utility-modal.js";
 import {
   formatGbFirmwareStatus,
+  formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPspFirmwareStatus,
   formatSnesDspFirmwareStatus,
@@ -100,6 +104,9 @@ import {
   GB_FAST_BOOT_DEFAULT_BADGE,
   gbBatterySaveFilename,
   gbRtcSaveFilename,
+  gbaBatterySaveFilename,
+  GBA_CONFIG_STORAGE_KEY,
+  GBA_HLE_DEFAULT_BADGE,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
@@ -107,6 +114,7 @@ import {
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
   resolveGbRuntimeConfig,
+  resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
@@ -124,6 +132,7 @@ import { ToastManager } from "./toast.js";
 
 export {
   formatGbFirmwareStatus,
+  formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPspFirmwareStatus,
   formatSnesDspFirmwareStatus,
@@ -131,6 +140,9 @@ export {
   GB_FAST_BOOT_DEFAULT_BADGE,
   gbBatterySaveFilename,
   gbRtcSaveFilename,
+  gbaBatterySaveFilename,
+  GBA_CONFIG_STORAGE_KEY,
+  GBA_HLE_DEFAULT_BADGE,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
@@ -138,6 +150,7 @@ export {
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
   resolveGbRuntimeConfig,
+  resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
@@ -213,6 +226,7 @@ export class WasmulatorApp {
   private snesConfig: SnesRuntimeConfig = resolveSnesRuntimeConfig(null);
   private ndsConfig: NdsRuntimeConfig = resolveNdsRuntimeConfig(null);
   private pspConfig: PspRuntimeConfig = resolvePspRuntimeConfig(null);
+  private gbaConfig: GbaRuntimeConfig = resolveGbaRuntimeConfig(null);
   private gbConfig: GbRuntimeConfig = resolveGbRuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
@@ -297,6 +311,10 @@ export class WasmulatorApp {
     if (savedPspConfig) {
       this.pspConfig = resolvePspRuntimeConfig(savedPspConfig);
     }
+    const savedGbaConfig = await this.opfs.loadJson<GbaRuntimeConfig>(GBA_CONFIG_STORAGE_KEY);
+    if (savedGbaConfig) {
+      this.gbaConfig = resolveGbaRuntimeConfig(savedGbaConfig);
+    }
     const savedGbConfig = await this.opfs.loadJson<GbRuntimeConfig>(GB_CONFIG_STORAGE_KEY);
     if (savedGbConfig) {
       this.gbConfig = resolveGbRuntimeConfig(savedGbConfig);
@@ -355,6 +373,9 @@ export class WasmulatorApp {
         }
         if (ev.pspConfig && this.systemSlug !== "psp") {
           this.pspConfig = resolvePspRuntimeConfig(ev.pspConfig);
+        }
+        if (ev.gbaConfig && this.systemSlug !== "gba") {
+          this.gbaConfig = resolveGbaRuntimeConfig(ev.gbaConfig);
         }
         if (ev.gbConfig && this.systemSlug !== "gb") {
           this.gbConfig = resolveGbRuntimeConfig(ev.gbConfig);
@@ -486,6 +507,13 @@ export class WasmulatorApp {
         this.displayPanelEl.update({
           systemSlug: this.systemSlug,
           calibration: this.calibration,
+        });
+      },
+      onGbaVideoOptionsUpdated: (options) => {
+        this.gbaConfig = { videoOptions: options };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          gbaVideoOptions: this.gbaConfig.videoOptions,
         });
       },
       onGbProfileUpdated: (profile) => {
@@ -684,10 +712,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GB/GBC) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gb,.gbc" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -1085,6 +1113,20 @@ export class WasmulatorApp {
       const label = port === 0 ? "Port 1" : port === 1 ? "Port 2" : "Auto / Off";
       this.toast.show(`SNES Mouse routed to ${label}.`, "info", 2400);
     });
+    this.root.addEventListener("wmul:gba-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: GbaVideoOptions }>).detail;
+      this.gbaConfig = {
+        videoOptions: {
+          lcdColorCorrection: Boolean(options.lcdColorCorrection),
+        },
+      };
+      void this.opfs.saveJson(GBA_CONFIG_STORAGE_KEY, this.gbaConfig);
+      this.workerClient?.setGbaVideoOptions(this.gbaConfig.videoOptions);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        gbaVideoOptions: this.gbaConfig.videoOptions,
+      });
+    });
     this.root.addEventListener("wmul:auto-frameskip-change", (ev) => {
       const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail.enabled;
       this.pacer.updateConfig({ autoFrameskip: enabled });
@@ -1421,13 +1463,16 @@ export class WasmulatorApp {
     const slotInfo = this.mountedSlots.get(slotId);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     if (
       isSnesSram ||
       isNdsSave ||
+      isGbaSave ||
       isGbSave ||
       (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) ||
+      (this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE)
     ) {
       await this.flushCtrl.flushNow("eject");
@@ -1445,6 +1490,10 @@ export class WasmulatorApp {
       this.mountedSlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
       this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
     }
+    if (this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(GBA_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(GBA_MEDIA_SLOT.SAVE);
+    }
     if (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) {
       this.mountedSlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
       this.dirtyFloppySlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
@@ -1457,8 +1506,10 @@ export class WasmulatorApp {
         ? this.mountedSlots.has(SNES_MEDIA_SLOT.CARTRIDGE)
         : this.systemSlug === "nds"
           ? this.mountedSlots.has(NDS_MEDIA_SLOT.GAME_CARD)
-          : this.systemSlug === "gb"
-            ? this.mountedSlots.has(GB_MEDIA_SLOT.CARTRIDGE)
+          : this.systemSlug === "gba"
+            ? this.mountedSlots.has(GBA_MEDIA_SLOT.CARTRIDGE)
+            : this.systemSlug === "gb"
+              ? this.mountedSlots.has(GB_MEDIA_SLOT.CARTRIDGE)
             : this.mountedSlots.size > 0;
     const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
     this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? null) : null;
@@ -1473,9 +1524,10 @@ export class WasmulatorApp {
     const slotInfo = this.mountedSlots.get(slotId);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
-    if (!bytes && (isSnesSram || isNdsSave || isGbSave)) {
+    if (!bytes && (isSnesSram || isNdsSave || isGbaSave || isGbSave)) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
     if (!bytes) {
@@ -1484,21 +1536,23 @@ export class WasmulatorApp {
           ? "No battery SRAM data available to export."
           : isNdsSave
             ? "No NDS Save Backup data available to export."
-            : isGbSave
-              ? "No GB/GBC Battery RAM / RTC save data available to export."
+            : isGbaSave
+              ? "No GBA save backup data available to export."
+              : isGbSave
+                ? "No GB/GBC Battery RAM / RTC save data available to export."
               : "No disk image data available to export.",
         "warn",
       );
       return;
     }
     const baseStem = (
-      this.currentMediaName ?? (isNdsSave ? "nds-save" : isGbSave ? "gb-save" : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|gb|gbc)$/i, "");
+      this.currentMediaName ?? (isNdsSave ? "nds-save" : isGbaSave ? "gba-save" : isGbSave ? "gb-save" : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|gba|gb|gbc)$/i, "");
     const name =
       slotInfo?.name ??
       (isSnesSram
         ? `${baseStem}.srm`
-        : isNdsSave || isGbSave
+        : isNdsSave || isGbaSave || isGbSave
           ? `${baseStem}.sav`
           : `msx-slot${slotId}.dsk`);
     triggerDownload(name, bytes);
@@ -1538,20 +1592,23 @@ export class WasmulatorApp {
     const isHotSwappable = Boolean(slotDesc?.hotSwappable);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     const occupiedBefore = new Set(this.mountedSlots.keys());
     const autoBootReset = shouldHardResetOnMediaMount(this.systemSlug, slotId, occupiedBefore);
 
-    if (isSnesSram || isNdsSave || isGbSave) {
+    if (isSnesSram || isNdsSave || isGbaSave || isGbSave) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const isGbRtcFile = isGbSave && file.name.toLowerCase().endsWith(".rtc");
       const saveKey = isSnesSram
         ? snesBatterySaveFilename(this.currentMediaKey)
         : isNdsSave
           ? ndsBatterySaveFilename(this.currentMediaKey)
-          : isGbRtcFile
-            ? gbRtcSaveFilename(this.currentMediaKey)
-            : gbBatterySaveFilename(this.currentMediaKey);
+          : isGbaSave
+            ? gbaBatterySaveFilename(this.currentMediaKey)
+            : isGbRtcFile
+              ? gbRtcSaveFilename(this.currentMediaKey)
+              : gbBatterySaveFilename(this.currentMediaKey);
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (!this.readOnlyConflict) {
         await this.opfs.writeBytes("saves", saveKey, bytes);
@@ -1572,7 +1629,9 @@ export class WasmulatorApp {
           ? `Loaded SNES Battery SRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
           : isNdsSave
             ? `Loaded NDS Save Backup '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-            : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+            : isGbaSave
+              ? `Loaded GBA Save Backup '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+              : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
         "info",
       );
       await this.refreshStoragePanel();
@@ -1663,6 +1722,16 @@ export class WasmulatorApp {
             writable: true,
             dirty: false,
             opfsKey: ndsBatterySaveFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "gba") {
+          const savName = `${file.name.replace(/\.gba$/i, "")}.sav`;
+          this.mountedSlots.set(GBA_MEDIA_SLOT.SAVE, {
+            slotId: GBA_MEDIA_SLOT.SAVE,
+            name: savName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: gbaBatterySaveFilename(this.currentMediaKey),
           });
         } else if (this.systemSlug === "gb") {
           const savName = `${file.name.replace(/\.(gb|gbc)$/i, "")}.sav`;
@@ -1836,6 +1905,13 @@ export class WasmulatorApp {
             savInfo.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
+        } else if (this.systemSlug === "gba") {
+          const savInfo = this.mountedSlots.get(GBA_MEDIA_SLOT.SAVE);
+          if (savInfo) {
+            savInfo.dirty = false;
+            savInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(GBA_MEDIA_SLOT.SAVE);
         } else if (this.systemSlug === "gb") {
           const savInfo = this.mountedSlots.get(GB_MEDIA_SLOT.SAVE_RAM);
           if (savInfo) {
@@ -1864,6 +1940,7 @@ export class WasmulatorApp {
       (slotId) =>
         !(this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) &&
         !(this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) &&
+        !(this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM),
     );
     for (const slotId of slotsToFlush) {
@@ -1923,6 +2000,12 @@ export class WasmulatorApp {
       this.input.setAnalogDeadzone(this.pspConfig.analogDeadzone);
       this.input.setAnalogCircularityClamp(this.pspConfig.analogCircularityClamp);
       await this.ms0.acquireLock();
+    } else if (descriptor.slug === "gba") {
+      // GBA reflective LCD color correction executes natively inside the 2D PPU via set_video_options
+      this.calibration = {
+        ...this.calibration,
+        lcdColorCorrection: false,
+      };
     } else if (descriptor.slug === "gb") {
       this.calibration = {
         ...this.calibration,
@@ -1938,6 +2021,7 @@ export class WasmulatorApp {
       calibration: this.calibration,
       snesRegion: this.snesConfig.region,
       snesVideoOptions: this.snesConfig.videoOptions,
+      gbaVideoOptions: this.gbaConfig.videoOptions,
       gbConfig: this.gbConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
@@ -1994,6 +2078,8 @@ export class WasmulatorApp {
       this.workerClient?.setNds3dScale(this.ndsConfig.internal3dScale);
     } else if (descriptor.slug === "psp") {
       this.workerClient?.setPsp3dScale(this.pspConfig.internal3dScale);
+    } else if (descriptor.slug === "gba") {
+      this.workerClient?.setGbaVideoOptions(this.gbaConfig.videoOptions);
     } else if (descriptor.slug === "gb") {
       this.workerClient?.setGbProfile(this.gbConfig.hardwareProfile);
       this.workerClient?.setGbDmgPalette(
@@ -2118,6 +2204,7 @@ export class WasmulatorApp {
       calibration: this.calibration,
       snesRegion: this.snesConfig.region,
       snesVideoOptions: this.snesConfig.videoOptions,
+      gbaVideoOptions: this.gbaConfig.videoOptions,
       gbConfig: this.gbConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
@@ -2299,6 +2386,8 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "psp") {
           promptEl.textContent =
             "Drop an .iso / .cso / .pbp / .elf / .prx image here or click Open ROM";
+        } else if (this.systemSlug === "gba") {
+          promptEl.textContent = "Drop a .gba ROM here or click Open ROM";
         } else if (this.systemSlug === "gb") {
           promptEl.textContent = "Drop a .gb / .gbc ROM here or click Open ROM";
         } else {

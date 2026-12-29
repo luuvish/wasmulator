@@ -4,11 +4,13 @@
 
 import {
   DEFAULT_GB_RUNTIME_CONFIG,
+  DEFAULT_GBA_RUNTIME_CONFIG,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_NDS_RUNTIME_CONFIG,
   DEFAULT_PSP_RUNTIME_CONFIG,
   DEFAULT_SNES_RUNTIME_CONFIG,
   GB_FIRMWARE_KEYS,
+  GBA_FIRMWARE_KEYS,
   MSX_MEDIA_SLOT,
   NDS_FIRMWARE_KEYS,
   PSP_FIRMWARE_KEYS,
@@ -18,6 +20,7 @@ import {
   type GbDmgPalettePreset,
   type GbHardwareProfile,
   type GbRuntimeConfig,
+  type GbaRuntimeConfig,
   type MsxExpansionAudioConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
@@ -37,15 +40,67 @@ export const NDS_CONFIG_STORAGE_KEY = "nds-config";
 export const NDS_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active";
 export const PSP_CONFIG_STORAGE_KEY = "psp-config";
 export const PSP_HLE_DEFAULT_BADGE = "Clean-Room HLE OS Kernel Active (Zero Proprietary Keys)";
+export const GBA_CONFIG_STORAGE_KEY = "gba-config";
+export const GBA_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active";
 export const GB_CONFIG_STORAGE_KEY = "gb-config";
 export const GB_FAST_BOOT_DEFAULT_BADGE =
   "Clean-Room Instant Fast-Boot Active (No Boot ROM required)";
+
+export interface GbaFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
 
 export interface GbFirmwareStatusSummary {
   readonly mode: "fast-boot" | "byo-partial" | "byo-all";
   readonly badgeText: string;
   readonly noticeText: string;
   readonly loadedKeys: readonly string[];
+}
+
+export function resolveGbaRuntimeConfig(
+  persisted: Partial<GbaRuntimeConfig> | null | undefined,
+): GbaRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      videoOptions: { ...DEFAULT_GBA_RUNTIME_CONFIG.videoOptions },
+    };
+  }
+  const lcdColorCorrection =
+    typeof persisted.videoOptions?.lcdColorCorrection === "boolean"
+      ? persisted.videoOptions.lcdColorCorrection
+      : DEFAULT_GBA_RUNTIME_CONFIG.videoOptions.lcdColorCorrection;
+  return {
+    videoOptions: { lcdColorCorrection },
+  };
+}
+
+export function formatGbaFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): GbaFirmwareStatusSummary {
+  const loadedKeys = GBA_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO GBA BIOS Loaded (16 KiB)",
+      noticeText:
+        "Local BYO GBA BIOS is stored strictly in OPFS (never uploaded). Clear the slot below to return to Clean-Room HLE BIOS.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: GBA_HLE_DEFAULT_BADGE,
+    noticeText:
+      "Clean-Room HLE BIOS executes documented GBA SWIs out of the box (zero proprietary BIOS bytes). Optionally load a local 16 KiB gba-bios image into OPFS for full LLE BIOS parity.",
+    loadedKeys,
+  };
+}
+
+export function gbaBatterySaveFilename(mediaKey: string): string {
+  return `${mediaKey}.sav`;
 }
 
 function isValidRgbTriple(raw: unknown): raw is [number, number, number] {

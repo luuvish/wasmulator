@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Original neutral MIT SVG virtual touch controller generator derived dynamically from
-// SystemDescriptor.inputPorts. Supports D-Pad, neutral compass face buttons (N/S/E/W) or A/B/X/Y,
-// L/R shoulders, Start/Select/Home/Hold pills, and a responsive SVG Analog Thumbstick for PSP.
+// SystemDescriptor.inputPorts. Supports D-Pad, neutral compass face buttons (N/S/E/W) or A/B/X/Y
+// (plus angled A/B handheld layout with L/R shoulders for GBA), Start/Select/Home/Hold pills,
+// and a responsive SVG Analog Thumbstick for PSP.
 // Contains ZERO hardware vendor logos, wordmarks, or trademarked geometric button glyphs.
 
 import type { SystemDescriptor } from "../abi/types.js";
