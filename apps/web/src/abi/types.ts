@@ -349,7 +349,14 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   ) {
     return "msx";
   }
-  if (lower.endsWith(".sfc") || lower.endsWith(".smc")) return "snes";
+  if (
+    lower.endsWith(".sfc") ||
+    lower.endsWith(".smc") ||
+    lower.endsWith(".fig") ||
+    lower.endsWith(".swc")
+  ) {
+    return "snes";
+  }
   if (lower.endsWith(".nds") || lower.endsWith(".srl")) return "nds";
   if (
     lower.endsWith(".iso") ||

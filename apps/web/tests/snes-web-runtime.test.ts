@@ -178,11 +178,11 @@ test("SNES SystemDescriptor matches locked Phase 3 contract (512x448, 8:7 PAR, 2
     buttons: 2,
   });
 
-  // Media slots: Cartridge (.sfc/.smc read-only required) + Battery Save SRAM (.srm/.sav writable optional)
+  // Media slots: Cartridge (.sfc/.smc/.fig/.swc read-only required) + Battery Save SRAM (.srm/.sav writable optional)
   assert.equal(desc.mediaSlots.length, 2);
   assert.equal(desc.mediaSlots[0]!.slotId, SNES_MEDIA_SLOT.CARTRIDGE);
   assert.equal(desc.mediaSlots[0]!.label, "Cartridge");
-  assert.deepEqual(desc.mediaSlots[0]!.extensions, [".sfc", ".smc"]);
+  assert.deepEqual(desc.mediaSlots[0]!.extensions, [".sfc", ".smc", ".fig", ".swc"]);
   assert.equal(desc.mediaSlots[0]!.writable, false);
   assert.equal(desc.mediaSlots[0]!.required, true);
 
@@ -267,8 +267,16 @@ test("SNES SystemDescriptor matches locked Phase 3 contract (512x448, 8:7 PAR, 2
   // Extension detection & slot routing
   assert.equal(detectSystemFromFilename("homebrew.sfc"), "snes");
   assert.equal(detectSystemFromFilename("DEMO.SMC"), "snes");
+  assert.equal(detectSystemFromFilename("homebrew.fig"), "snes");
+  assert.equal(detectSystemFromFilename("DEMO.FIG"), "snes");
+  assert.equal(detectSystemFromFilename("homebrew.swc"), "snes");
+  assert.equal(detectSystemFromFilename("DEMO.SWC"), "snes");
   assert.equal(detectMediaSlotForFilename("snes", "game.sfc"), SNES_MEDIA_SLOT.CARTRIDGE);
   assert.equal(detectMediaSlotForFilename("snes", "game.smc"), SNES_MEDIA_SLOT.CARTRIDGE);
+  assert.equal(detectMediaSlotForFilename("snes", "game.fig"), SNES_MEDIA_SLOT.CARTRIDGE);
+  assert.equal(detectMediaSlotForFilename("snes", "GAME.FIG"), SNES_MEDIA_SLOT.CARTRIDGE);
+  assert.equal(detectMediaSlotForFilename("snes", "game.swc"), SNES_MEDIA_SLOT.CARTRIDGE);
+  assert.equal(detectMediaSlotForFilename("snes", "GAME.SWC"), SNES_MEDIA_SLOT.CARTRIDGE);
   assert.equal(detectMediaSlotForFilename("snes", "game.srm"), SNES_MEDIA_SLOT.SRAM);
   assert.equal(detectMediaSlotForFilename("snes", "game.sav"), SNES_MEDIA_SLOT.SRAM);
 
@@ -299,7 +307,7 @@ test("SNES SystemDescriptor matches locked Phase 3 contract (512x448, 8:7 PAR, 2
         },
       ],
       media_slots: [
-        { slot_id: 0, name: "Cartridge", extensions: ["sfc", "smc"], writable: false, required: true },
+        { slot_id: 0, name: "Cartridge", extensions: ["sfc", "smc", "fig", "swc"], writable: false, required: true },
         { slot_id: 1, name: "Battery Save (SRAM)", extensions: ["srm", "sav"], writable: true, required: false },
       ],
       firmware_slots: [
@@ -316,7 +324,7 @@ test("SNES SystemDescriptor matches locked Phase 3 contract (512x448, 8:7 PAR, 2
   );
   assert.equal(normalized.displays[0]!.maxWidth, 512);
   assert.equal(normalized.displays[0]!.maxHeight, 448);
-  assert.deepEqual(normalized.mediaSlots[0]!.extensions, [".sfc", ".smc"]);
+  assert.deepEqual(normalized.mediaSlots[0]!.extensions, [".sfc", ".smc", ".fig", ".swc"]);
   assert.deepEqual(normalized.mediaSlots[1]!.extensions, [".srm", ".sav"]);
   assert.equal(normalized.mediaSlots[1]!.writable, true);
   assert.equal(normalized.firmwareSlots[0]!.hleAvailable, true);
@@ -563,6 +571,8 @@ test("SNES worker protocol & control forwarding cover region, Pseudo-HiRes/Bob-W
 
   const srmKey = snesBatterySaveFilename("snes-rpg.sfc");
   assert.equal(srmKey, "snes-rpg.sfc.srm");
+  assert.equal(snesBatterySaveFilename("snes-rpg.fig"), "snes-rpg.fig.srm");
+  assert.equal(snesBatterySaveFilename("snes-rpg.swc"), "snes-rpg.swc.srm");
   const flusher = new DebouncedFlushController(async () => {
     await store.writeBytes("saves", srmKey, sramStore);
   }, 40);
