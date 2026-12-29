@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-sound-sn76489"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room TI SN76489 / Sega DCSG Programmable Sound Generator (PSG) audio core for wasmulator"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }

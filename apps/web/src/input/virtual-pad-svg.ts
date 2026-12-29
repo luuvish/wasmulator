@@ -5,10 +5,12 @@
 // (I-VI + Select/Run), Start/Select/Home/Hold pills, and a responsive SVG Analog Thumbstick for PSP.
 // Contains ZERO hardware vendor logos, wordmarks, or trademarked geometric button glyphs.
 
-import type { PcePadMode, SystemDescriptor } from "../abi/types.js";
+import type { MdPadMode, PcePadMode, SmsProfile, SystemDescriptor } from "../abi/types.js";
 
 export interface VirtualPadOptions {
   readonly pcePadMode?: PcePadMode;
+  readonly mdPadMode?: MdPadMode;
+  readonly smsProfile?: SmsProfile;
 }
 
 export interface VirtualPadHitRect {
@@ -76,6 +78,63 @@ export function deriveVirtualPadLayout(
     const centerButtons: string[] = [];
     if (has("SELECT")) centerButtons.push("SELECT");
     if (has("RUN")) centerButtons.push("RUN");
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons,
+      centerButtons,
+    };
+  }
+
+  const isMd = descriptor.slug === "md" || (has("C") && has("Z") && has("MODE"));
+  if (isMd) {
+    const mode: MdPadMode = options?.mdPadMode === "3button" ? "3button" : "6button";
+    const actionButtons: VirtualPadButtonSpec[] =
+      mode === "6button"
+        ? [
+            { id: "X", label: "X", cx: 30, cy: 52, r: 20 },
+            { id: "Y", label: "Y", cx: 80, cy: 52, r: 20 },
+            { id: "Z", label: "Z", cx: 130, cy: 52, r: 20 },
+            { id: "A", label: "A", cx: 30, cy: 108, r: 20 },
+            { id: "B", label: "B", cx: 80, cy: 108, r: 20 },
+            { id: "C", label: "C", cx: 130, cy: 108, r: 20 },
+          ]
+        : [
+            { id: "A", label: "A", cx: 32, cy: 104, r: 22 },
+            { id: "B", label: "B", cx: 80, cy: 84, r: 22 },
+            { id: "C", label: "C", cx: 128, cy: 64, r: 22 },
+          ];
+    const centerButtons: string[] = [];
+    if (mode === "6button" && has("MODE")) centerButtons.push("MODE");
+    if (has("START")) centerButtons.push("START");
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons,
+      centerButtons,
+    };
+  }
+
+  const isSms = descriptor.slug === "sms" || (has("1") && has("2"));
+  if (isSms) {
+    const actionButtons: VirtualPadButtonSpec[] = [
+      { id: "1", label: "1", cx: 52, cy: 96, r: 28 },
+      { id: "2", label: "2", cx: 118, cy: 66, r: 28 },
+    ];
+    const centerButtons: string[] = [];
+    if (has("PAUSE") || has("START")) {
+      centerButtons.push("PAUSE");
+    }
     return {
       systemName: descriptor.displayName,
       hasShoulders: false,
@@ -177,8 +236,19 @@ export function renderVirtualPadSvgMarkup(
 
   const centerHtml = layout.centerButtons
     .map((b) => {
-      const label = b === "SELECT" ? "SEL" : b === "HOME" ? "HOME" : b === "HOLD" ? "HOLD" : b;
-      return `<button type="button" class="vpad-pill" data-btn="${b}" aria-label="${b}">${label}</button>`;
+      const label =
+        b === "SELECT"
+          ? "SEL"
+          : b === "HOME"
+            ? "HOME"
+            : b === "HOLD"
+              ? "HOLD"
+              : b === "PAUSE"
+                ? options?.smsProfile === "game-gear"
+                  ? "START"
+                  : "PAUSE/START"
+                : b;
+      return `<button type="button" class="vpad-pill" data-btn="${b}" aria-label="${label}">${label}</button>`;
     })
     .join("");
 

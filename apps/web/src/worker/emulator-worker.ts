@@ -54,6 +54,7 @@ import {
   getGbRuntimeConfig,
   resolveRendererCalibration,
 } from "./gb-control.js";
+import { dispatchMdControlMessage, getMdRuntimeConfig } from "./md-control.js";
 import {
   dispatchNdsControlMessage,
   getNdsRuntimeConfig,
@@ -77,6 +78,7 @@ import {
   swapPsxDiscBytes,
   swapPsxDiscDevice,
 } from "./psx-control.js";
+import { dispatchSmsControlMessage, getSmsRuntimeConfig } from "./sms-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 
 const workerScope = self as unknown as WorkerGlobalScopeLike;
@@ -194,8 +196,12 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     psxConfig: getPsxRuntimeConfig(core),
     pceConfig: getPceRuntimeConfig(core),
     pc88Config: getPc88RuntimeConfig(core),
+    mdConfig: getMdRuntimeConfig(core),
+    smsConfig: getSmsRuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
+    handlesNativeSmsColorCorrection:
+      core.descriptor.slug === "sms" ? Boolean(core.handlesNativeSmsColorCorrection) : false,
     cassetteStatus: core.getCassetteStatus?.(),
     opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
   });
@@ -789,6 +795,33 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-md-region":
+    case "set-md-pad-mode":
+    case "set-md-video-options": {
+      if (!core) return;
+      const result = dispatchMdControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "set-sms-profile":
+    case "set-sms-video-options": {
+      if (!core) return;
+      const result = dispatchSmsControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
     case "cassette-control": {
       if (!core || !core.cassetteControl) return;
       const status = core.cassetteControl(msg.action, msg.blockIndex);
@@ -1021,6 +1054,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         core?.descriptor.slug ?? "nes",
         msg.calibration,
         Boolean(core?.handlesNativeGbColorCorrection),
+        Boolean(core?.handlesNativeSmsColorCorrection),
       );
       renderer?.setCalibration(effectiveCalibration);
       break;

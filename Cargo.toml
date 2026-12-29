@@ -15,6 +15,7 @@ members = [
     "crates/chips/cpu-spc700",
     "crates/chips/cpu-sm83",
     "crates/chips/cpu-huc6280",
+    "crates/chips/cpu-m68k",
     "crates/chips/sound-psg",
     "crates/chips/sound-opll",
     "crates/chips/sound-y8950",
@@ -22,6 +23,7 @@ members = [
     "crates/chips/sound-opn",
     "crates/chips/sound-psp",
     "crates/chips/sound-psx-spu",
+    "crates/chips/sound-sn76489",
     "crates/chips/cdrom-drive",
     "crates/chips/fdc-disk",
     "crates/chips/jis-font",
@@ -37,6 +39,8 @@ members = [
     "crates/systems/sys-psx",
     "crates/systems/sys-pce",
     "crates/systems/sys-pc88",
+    "crates/systems/sys-md",
+    "crates/systems/sys-sms",
     "apps/cli",
 ]
 
@@ -63,6 +67,7 @@ wasmulator-cpu-z80 = { path = "crates/chips/cpu-z80" }
 wasmulator-cpu-spc700 = { path = "crates/chips/cpu-spc700" }
 wasmulator-cpu-sm83 = { path = "crates/chips/cpu-sm83" }
 wasmulator-cpu-huc6280 = { path = "crates/chips/cpu-huc6280" }
+wasmulator-cpu-m68k = { path = "crates/chips/cpu-m68k" }
 wasmulator-sound-psg = { path = "crates/chips/sound-psg" }
 wasmulator-sound-opll = { path = "crates/chips/sound-opll" }
 wasmulator-sound-y8950 = { path = "crates/chips/sound-y8950" }
@@ -70,6 +75,7 @@ wasmulator-sound-opl4 = { path = "crates/chips/sound-opl4" }
 wasmulator-sound-opn = { path = "crates/chips/sound-opn" }
 wasmulator-sound-psp = { path = "crates/chips/sound-psp" }
 wasmulator-sound-psx-spu = { path = "crates/chips/sound-psx-spu" }
+wasmulator-sound-sn76489 = { path = "crates/chips/sound-sn76489" }
 wasmulator-cdrom-drive = { path = "crates/chips/cdrom-drive" }
 wasmulator-fdc-disk = { path = "crates/chips/fdc-disk" }
 wasmulator-jis-font = { path = "crates/chips/jis-font" }
@@ -87,6 +93,8 @@ wasmulator-gb = { path = "crates/systems/sys-gb" }
 wasmulator-psx = { path = "crates/systems/sys-psx" }
 wasmulator-pce = { path = "crates/systems/sys-pce" }
 wasmulator-pc88 = { path = "crates/systems/sys-pc88" }
+wasmulator-md = { path = "crates/systems/sys-md" }
+wasmulator-sms = { path = "crates/systems/sys-sms" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

@@ -6,17 +6,24 @@
 import {
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
+  DEFAULT_MD_RUNTIME_CONFIG,
+  DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_RUNTIME_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
+  DEFAULT_SMS_RUNTIME_CONFIG,
+  DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   type DisplayDescriptor,
   type GbDmgPalettePreset,
   type GbHardwareProfile,
   type GbRuntimeConfig,
   type GbaVideoOptions,
+  type MdDeinterlaceMode,
+  type MdRegion,
+  type MdRuntimeConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
   type Pc88BootMode,
@@ -30,6 +37,9 @@ import {
   type PsxDeinterlaceMode,
   type PsxRegion,
   type PsxVideoOptions,
+  type SmsFmMode,
+  type SmsProfile,
+  type SmsRuntimeConfig,
   type SnesDeinterlaceMode,
   type SnesRegion,
   type SnesVideoOptions,
@@ -62,6 +72,8 @@ export interface DisplayPanelState {
   psxVideoOptions: PsxVideoOptions;
   pceConfig: PceRuntimeConfig;
   pc88Config: Pc88RuntimeConfig;
+  mdConfig: MdRuntimeConfig;
+  smsConfig: SmsRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -96,6 +108,15 @@ export class WmulDisplayPanelElement extends HTMLElement {
       padConfig: { ...DEFAULT_PCE_PAD_CONFIG },
     },
     pc88Config: { ...DEFAULT_PC88_RUNTIME_CONFIG },
+    mdConfig: {
+      region: DEFAULT_MD_RUNTIME_CONFIG.region,
+      padMode: DEFAULT_MD_RUNTIME_CONFIG.padMode,
+      videoOptions: { ...DEFAULT_MD_VIDEO_OPTIONS },
+    },
+    smsConfig: {
+      profile: DEFAULT_SMS_RUNTIME_CONFIG.profile,
+      videoOptions: { ...DEFAULT_SMS_VIDEO_OPTIONS },
+    },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -139,6 +160,19 @@ export class WmulDisplayPanelElement extends HTMLElement {
       pc88Config: patch.pc88Config
         ? { ...patch.pc88Config }
         : this.state.pc88Config,
+      mdConfig: patch.mdConfig
+        ? {
+            region: patch.mdConfig.region,
+            padMode: patch.mdConfig.padMode,
+            videoOptions: { ...patch.mdConfig.videoOptions },
+          }
+        : this.state.mdConfig,
+      smsConfig: patch.smsConfig
+        ? {
+            profile: patch.smsConfig.profile,
+            videoOptions: { ...patch.smsConfig.videoOptions },
+          }
+        : this.state.smsConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -399,6 +433,71 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>200-Line CRT Scanlines (Interleaved Dark Lines)</span>
           </label>
           <p class="wmul-hint">640×200 (line-doubled or scanlined) &amp; native 640×400 high-res text/Kanji at 4:3 DAR with 8-of-512 analog RGB palette.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="md-video-card" hidden>
+          <h4>Mega Drive Video &amp; Audio Calibration (320×224 / 448i · 4:3)</h4>
+          <div class="wmul-field">
+            <label for="wmul-md-region">Console Region</label>
+            <select id="wmul-md-region" class="wmul-select" data-el="md-region">
+              <option value="auto">Auto (Cartridge Header)</option>
+              <option value="ntsc-u">NTSC-U (59.92 Hz · Export)</option>
+              <option value="ntsc-j">NTSC-J (59.92 Hz · Domestic)</option>
+              <option value="pal">PAL (49.70 Hz · Europe)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-md-deinterlace">Deinterlace (Mode 2 · 320×448i)</label>
+            <select id="wmul-md-deinterlace" class="wmul-select" data-el="md-deinterlace">
+              <option value="weave">Weave (Full Field Merge)</option>
+              <option value="bob">Bob (Field Line-Double)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="md-composite-blend" />
+            <span>Composite / Dither Horizontal Blend</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="md-sprite-limit" />
+            <span>20-Sprite / Scanline Limit (uncheck for No-Sprite-Limit)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="md-ym2612-ladder" />
+            <span>YM2612 Hardware DAC Ladder Effect</span>
+          </label>
+          <p class="wmul-hint">Supports H40 (320×224), H32 (256×224), and Interlace Mode 2 (320×448) at 4:3 DAR with 9-bit CRAM nonlinear DAC.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="sms-video-card" hidden>
+          <h4>SMS / Game Gear Profile, FM &amp; LCD Calibration</h4>
+          <div class="wmul-field">
+            <label for="wmul-sms-profile">Hardware Profile</label>
+            <select id="wmul-sms-profile" class="wmul-select" data-el="sms-profile">
+              <option value="auto">Auto (Extension &amp; Header)</option>
+              <option value="sms-ntsc">Master System (NTSC · 59.92 Hz)</option>
+              <option value="sms-pal">Master System (PAL · 49.70 Hz)</option>
+              <option value="sms-japan-fm">Master System Japan + FM Sound Unit</option>
+              <option value="game-gear">Game Gear (160×144 · 12-Bit Color)</option>
+              <option value="sg1000">SG-1000 (TMS9918A Compat)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-sms-fm-mode">YM2413 FM Sound Unit</label>
+            <select id="wmul-sms-fm-mode" class="wmul-select" data-el="sms-fm-mode">
+              <option value="auto">Auto (Profile Default)</option>
+              <option value="on">Force On (YM2413 + PSG)</option>
+              <option value="off">Off (PSG Only)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="sms-sprite-limit" />
+            <span>8-Sprite / Scanline Limit (uncheck for No-Sprite-Limit)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="sms-gg-lcd-cc" />
+            <span>Game Gear LCD Color Correction</span>
+          </label>
+          <p class="wmul-hint">SMS Mode 4 (256×192 / 224 / 240 · 4:3 DAR) &amp; Game Gear (160×144 · 4096 colors · stereo PSG).</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -667,6 +766,99 @@ export class WmulDisplayPanelElement extends HTMLElement {
       emitPc88Profile();
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="md-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as MdRegion;
+      this.state.mdConfig = { ...this.state.mdConfig, region };
+      this.emit("wmul:md-region-change", { region });
+    });
+
+    const emitMdVideo = (): void => {
+      this.emit("wmul:md-video-options-change", { options: { ...this.state.mdConfig.videoOptions } });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="md-deinterlace"]')?.addEventListener("change", (ev) => {
+      const deinterlace = (ev.target as HTMLSelectElement).value as MdDeinterlaceMode;
+      this.state.mdConfig = {
+        ...this.state.mdConfig,
+        videoOptions: { ...this.state.mdConfig.videoOptions, deinterlace },
+      };
+      emitMdVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="md-composite-blend"]')?.addEventListener("change", (ev) => {
+      this.state.mdConfig = {
+        ...this.state.mdConfig,
+        videoOptions: {
+          ...this.state.mdConfig.videoOptions,
+          compositeBlend: (ev.target as HTMLInputElement).checked,
+        },
+      };
+      emitMdVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="md-sprite-limit"]')?.addEventListener("change", (ev) => {
+      this.state.mdConfig = {
+        ...this.state.mdConfig,
+        videoOptions: {
+          ...this.state.mdConfig.videoOptions,
+          spriteLimit: (ev.target as HTMLInputElement).checked,
+        },
+      };
+      emitMdVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="md-ym2612-ladder"]')?.addEventListener("change", (ev) => {
+      this.state.mdConfig = {
+        ...this.state.mdConfig,
+        videoOptions: {
+          ...this.state.mdConfig.videoOptions,
+          ym2612Ladder: (ev.target as HTMLInputElement).checked,
+        },
+      };
+      emitMdVideo();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="sms-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as SmsProfile;
+      this.state.smsConfig = { ...this.state.smsConfig, profile };
+      this.emit("wmul:sms-profile-change", { profile });
+    });
+
+    const emitSmsVideo = (): void => {
+      this.emit("wmul:sms-video-options-change", { options: { ...this.state.smsConfig.videoOptions } });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="sms-fm-mode"]')?.addEventListener("change", (ev) => {
+      const fmSoundUnit = (ev.target as HTMLSelectElement).value as SmsFmMode;
+      this.state.smsConfig = {
+        ...this.state.smsConfig,
+        videoOptions: { ...this.state.smsConfig.videoOptions, fmSoundUnit },
+      };
+      emitSmsVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="sms-sprite-limit"]')?.addEventListener("change", (ev) => {
+      this.state.smsConfig = {
+        ...this.state.smsConfig,
+        videoOptions: {
+          ...this.state.smsConfig.videoOptions,
+          spriteLimit: (ev.target as HTMLInputElement).checked,
+        },
+      };
+      emitSmsVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="sms-gg-lcd-cc"]')?.addEventListener("change", (ev) => {
+      this.state.smsConfig = {
+        ...this.state.smsConfig,
+        videoOptions: {
+          ...this.state.smsConfig.videoOptions,
+          ggLcdColorCorrection: (ev.target as HTMLInputElement).checked,
+        },
+      };
+      emitSmsVideo();
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -726,6 +918,8 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isPsx = this.state.systemSlug === "psx";
     const isPce = this.state.systemSlug === "pce";
     const isPc88 = this.state.systemSlug === "pc88";
+    const isMd = this.state.systemSlug === "md";
+    const isSms = this.state.systemSlug === "sms";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
 
@@ -840,8 +1034,45 @@ export class WmulDisplayPanelElement extends HTMLElement {
       if (pceSprCb) pceSprCb.checked = this.state.pceConfig.videoOptions.spriteLimit;
     }
 
+    const mdCard = this.querySelector<HTMLElement>('[data-el="md-video-card"]');
+    if (mdCard) mdCard.hidden = !isMd;
+
+    if (isMd) {
+      const mdRegSel = this.querySelector<HTMLSelectElement>('[data-el="md-region"]');
+      if (mdRegSel) mdRegSel.value = this.state.mdConfig.region;
+
+      const mdDeintSel = this.querySelector<HTMLSelectElement>('[data-el="md-deinterlace"]');
+      if (mdDeintSel) mdDeintSel.value = this.state.mdConfig.videoOptions.deinterlace;
+
+      const mdCompCb = this.querySelector<HTMLInputElement>('[data-el="md-composite-blend"]');
+      if (mdCompCb) mdCompCb.checked = this.state.mdConfig.videoOptions.compositeBlend;
+
+      const mdSprCb = this.querySelector<HTMLInputElement>('[data-el="md-sprite-limit"]');
+      if (mdSprCb) mdSprCb.checked = this.state.mdConfig.videoOptions.spriteLimit;
+
+      const mdLadCb = this.querySelector<HTMLInputElement>('[data-el="md-ym2612-ladder"]');
+      if (mdLadCb) mdLadCb.checked = this.state.mdConfig.videoOptions.ym2612Ladder;
+    }
+
+    const smsCard = this.querySelector<HTMLElement>('[data-el="sms-video-card"]');
+    if (smsCard) smsCard.hidden = !isSms;
+
+    if (isSms) {
+      const smsProfSel = this.querySelector<HTMLSelectElement>('[data-el="sms-profile"]');
+      if (smsProfSel) smsProfSel.value = this.state.smsConfig.profile;
+
+      const smsFmSel = this.querySelector<HTMLSelectElement>('[data-el="sms-fm-mode"]');
+      if (smsFmSel) smsFmSel.value = this.state.smsConfig.videoOptions.fmSoundUnit;
+
+      const smsSprCb = this.querySelector<HTMLInputElement>('[data-el="sms-sprite-limit"]');
+      if (smsSprCb) smsSprCb.checked = this.state.smsConfig.videoOptions.spriteLimit;
+
+      const smsGgCc = this.querySelector<HTMLInputElement>('[data-el="sms-gg-lcd-cc"]');
+      if (smsGgCc) smsGgCc.checked = this.state.smsConfig.videoOptions.ggLcdColorCorrection;
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
-    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce;
+    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms;
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);

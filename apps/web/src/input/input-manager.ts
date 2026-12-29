@@ -186,6 +186,40 @@ const DEFAULT_P1_KEYS: Record<string, string> = {
   HOME: "KeyH",
   HOLD: "KeyO",
   LID: "KeyL",
+  C: "KeyC",
+  "1": "KeyZ",
+  "2": "KeyX",
+  PAUSE: "Enter",
+};
+
+const MD_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyZ",
+  B: "KeyX",
+  C: "KeyC",
+  X: "KeyA",
+  Y: "KeyS",
+  Z: "KeyD",
+  START: "Enter",
+  MODE: "ShiftRight",
+};
+
+const MD_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  A: "KeyU",
+  B: "KeyO",
+  C: "KeyP",
+  X: "Digit7",
+  Y: "Digit8",
+  Z: "Digit9",
+  START: "KeyM",
+  MODE: "KeyN",
 };
 
 const DEFAULT_ANALOG_KEYS: AnalogKeyBindings = {
@@ -223,6 +257,10 @@ const DEFAULT_P2_KEYS: Record<string, string> = {
   IV: "KeyY",
   V: "Digit7",
   VI: "Digit9",
+  C: "KeyP",
+  "1": "KeyU",
+  "2": "KeyO",
+  PAUSE: "KeyM",
 };
 
 // Standard W3C Gamepad button index mapping (https://w3c.github.io/gamepad/#remapping)
@@ -258,7 +296,17 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
   for (const port of descriptor.inputPorts) {
     if (port.device.kind !== "gamepad") continue;
     const defaults =
-      port.portId === 0 ? DEFAULT_P1_KEYS : port.portId === 1 ? DEFAULT_P2_KEYS : {};
+      descriptor.slug === "md"
+        ? port.portId === 0
+          ? MD_P1_KEYS
+          : port.portId === 1
+            ? MD_P2_KEYS
+            : {}
+        : port.portId === 0
+          ? DEFAULT_P1_KEYS
+          : port.portId === 1
+            ? DEFAULT_P2_KEYS
+            : {};
     const buttons: Record<string, string> = {};
     for (const btn of port.device.buttons) {
       buttons[btn] = defaults[btn] ?? "";
@@ -1323,6 +1371,12 @@ export class InputManager {
       }
       if (btnSet.includes("Z") && !btnSet.includes("L2") && (mask & BUTTON_BITS.L2) !== 0) {
         mask |= BUTTON_BITS.Z;
+      }
+      if (btnSet.includes("Z") && !btnSet.includes("L") && (mask & BUTTON_BITS.L) !== 0) {
+        mask |= BUTTON_BITS.Z;
+      }
+      if (btnSet.includes("MODE") && !btnSet.includes("SELECT") && (mask & BUTTON_BITS.SELECT) !== 0) {
+        mask |= BUTTON_BITS.MODE;
       }
     }
 

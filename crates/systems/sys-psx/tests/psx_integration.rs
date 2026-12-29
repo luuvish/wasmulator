@@ -1787,6 +1787,7 @@ fn dma4_spu_sync0_and_sync1_latency_and_timers_dotclock_hblank() {
 }
 
 fn discover_ps1_tests_dir() -> Option<std::path::PathBuf> {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Ok(val) = std::env::var("WASMULATOR_PSX_TESTS_DIR") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
@@ -1794,13 +1795,20 @@ fn discover_ps1_tests_dir() -> Option<std::path::PathBuf> {
             if candidate.join("dma/otc-test/otc-test.exe").is_file() {
                 return Some(candidate);
             }
+            if candidate.is_relative() {
+                for ancestor in manifest_dir.ancestors() {
+                    let resolved = ancestor.join(&candidate);
+                    if resolved.join("dma/otc-test/otc-test.exe").is_file() {
+                        return Some(resolved);
+                    }
+                }
+            }
             panic!(
                 "WASMULATOR_PSX_TESTS_DIR is set to '{}' but does not contain JaCzekanski/ps1-tests",
                 candidate.display()
             );
         }
     }
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for ancestor in manifest_dir.ancestors() {
         let local_root = ancestor.join("local/test-suites/psx/ps1-tests");
         if local_root.join("dma/otc-test/otc-test.exe").is_file() {
@@ -1889,6 +1897,13 @@ fn ps1_tests_real_hardware_dma_gte_gpu_mdec_spu_timers_suite() {
     );
     assert!(log.contains("0x80040000"), "expected MDECSTAT 0x80040000");
     assert!(log.contains("0xffffffff"), "expected EXPANSION2 0xffffffff");
+
+    // 3b. CPU COP0/1/2/3 usability, SWC/LWC, & reserved opcode traps (17/17 PASS)
+    let (m, _) = run_ps1_test_exe(&root, "cpu/cop/cop.exe", 60, true, None);
+    let log = &m.bus().hle.stdout_log;
+    assert!(log.contains("Done."), "cpu/cop did not finish: {log}");
+    assert_eq!(log.matches("pass - ").count(), 17, "cpu/cop: {log}");
+    assert_eq!(log.matches("fail - ").count(), 0, "cpu/cop: {log}");
 
     // 4. Timers (System clock, Dot clock, HBlank, SysClk/8 across all 5 resolutions)
     let (m, _) = run_ps1_test_exe(&root, "timers/timers.exe", 180, true, None);

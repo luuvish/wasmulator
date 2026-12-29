@@ -1573,6 +1573,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cpu-m68k"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "wasmulator-cpu-mips-allegrex"
 version = "0.1.0"
 dependencies = [
@@ -1649,6 +1658,23 @@ dependencies = [
 [[package]]
 name = "wasmulator-jis-font"
 version = "0.1.0"
+
+[[package]]
+name = "wasmulator-md"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-m68k",
+ "wasmulator-cpu-z80",
+ "wasmulator-runtime-common",
+ "wasmulator-sound-opn",
+ "wasmulator-sound-sn76489",
+ "wasmulator-wasm-bridge",
+]
 
 [[package]]
 name = "wasmulator-msx"
@@ -1785,6 +1811,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-sms"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-z80",
+ "wasmulator-runtime-common",
+ "wasmulator-sound-opll",
+ "wasmulator-sound-sn76489",
+ "wasmulator-wasm-bridge",
+]
+
+[[package]]
 name = "wasmulator-snes"
 version = "0.1.0"
 dependencies = [
@@ -1856,6 +1898,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "wasmulator-sound-sn76489"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

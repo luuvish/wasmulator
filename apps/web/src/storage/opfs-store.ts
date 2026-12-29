@@ -1518,3 +1518,150 @@ export function inspectPsxMediaHeader(
   if (lower.endsWith(".m3u")) return { format: "m3u", isPsx: true, isPspUmd: false };
   return { format: "unknown", isPsx: false, isPspUmd: lower.endsWith(".iso") || lower.endsWith(".cso") };
 }
+
+/**
+ * Validates optional local BYO Sega Master System / Game Gear BIOS images (`sms-bios`, `gg-bios`).
+ * Accepts standard 1 KiB–512 KiB BIOS ROMs (with optional 512-byte copier header).
+ */
+export function validateSmsFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey !== "sms-bios" && slotKey !== "gg-bios") {
+    return { ok: true };
+  }
+  const len = bytes.byteLength;
+  const effectiveLen = len > 512 && len % 1024 === 512 ? len - 512 : len;
+  if (effectiveLen < 1024 || effectiveLen > 512 * 1024 || effectiveLen % 1024 !== 0) {
+    return {
+      ok: false,
+      error: `Invalid ${slotKey} ROM size (${len} B). Expected a 1 KiB-aligned BIOS image between 1 KiB and 512 KiB.`,
+    };
+  }
+  return { ok: true };
+}
+
+export interface MdMediaHeaderInspection {
+  readonly format: "md-flat" | "smd-interleaved" | "unknown";
+  readonly hasCopierHeader: boolean;
+  readonly regionHint: "auto" | "ntsc-u" | "ntsc-j" | "pal";
+}
+
+/**
+ * Clean-room header inspector for Mega Drive cartridges (`.md`, `.gen`, `.smd`).
+ * Recognizes Super Magic Drive 512-byte copier headers and `$01F0..$01FF` region tags (`J`/`U`/`E`).
+ */
+export function inspectMdMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): MdMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const isSmdCopier =
+    bytes.byteLength >= 512 &&
+    bytes[8] === 0xaa &&
+    bytes[9] === 0xbb &&
+    bytes[10] === 0x06;
+  if (isSmdCopier || lower.endsWith(".smd")) {
+    return {
+      format: "smd-interleaved",
+      hasCopierHeader: isSmdCopier || (bytes.byteLength > 512 && bytes.byteLength % 16384 === 512),
+      regionHint: "auto",
+    };
+  }
+
+  let regionHint: "auto" | "ntsc-u" | "ntsc-j" | "pal" = "auto";
+  if (bytes.byteLength >= 0x200) {
+    let regionStr = "";
+    for (let i = 0x1f0; i < 0x200; i++) {
+      const ch = bytes[i]!;
+      if (ch >= 0x20 && ch <= 0x7e) {
+        regionStr += String.fromCharCode(ch);
+      }
+    }
+    const upper = regionStr.trim().toUpperCase();
+    if (upper.includes("U")) regionHint = "ntsc-u";
+    else if (upper.includes("J")) regionHint = "ntsc-j";
+    else if (upper.includes("E")) regionHint = "pal";
+  }
+
+  if (lower.endsWith(".md") || lower.endsWith(".gen") || bytes.byteLength >= 0x200) {
+    return { format: "md-flat", hasCopierHeader: false, regionHint };
+  }
+  return { format: "unknown", hasCopierHeader: false, regionHint: "auto" };
+}
+
+export interface SmsMediaHeaderInspection {
+  readonly format: "sms" | "gg" | "sg1000" | "unknown";
+  readonly hasTmrSegaHeader: boolean;
+  readonly hasCopierHeader: boolean;
+  readonly suggestedProfile: "sms-ntsc" | "sms-pal" | "sms-japan-fm" | "game-gear" | "sg1000";
+}
+
+/**
+ * Clean-room header inspector for Sega Master System, Game Gear & SG-1000 cartridges
+ * (`.sms`, `.gg`, `.sg`) with `"TMR SEGA"` header detection (`$7FF0` / `$3FF0` / `$1FF0`).
+ */
+export function inspectSmsMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): SmsMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const hasCopierHeader = bytes.byteLength > 512 && bytes.byteLength % 16384 === 512;
+  const baseOffset = hasCopierHeader ? 512 : 0;
+
+  const matchTmr = (off: number): boolean => {
+    const abs = baseOffset + off;
+    if (abs + 16 > bytes.byteLength) return false;
+    const sig = "TMR SEGA";
+    for (let i = 0; i < sig.length; i++) {
+      if (bytes[abs + i] !== sig.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+
+  let headerOff = -1;
+  for (const off of [0x7ff0, 0x3ff0, 0x1ff0]) {
+    if (matchTmr(off)) {
+      headerOff = baseOffset + off;
+      break;
+    }
+  }
+  const hasTmrSegaHeader = headerOff >= 0;
+
+  if (lower.endsWith(".sg")) {
+    return {
+      format: "sg1000",
+      hasTmrSegaHeader,
+      hasCopierHeader,
+      suggestedProfile: "sg1000",
+    };
+  }
+  if (lower.endsWith(".gg")) {
+    return {
+      format: "gg",
+      hasTmrSegaHeader,
+      hasCopierHeader,
+      suggestedProfile: "game-gear",
+    };
+  }
+
+  let suggestedProfile: "sms-ntsc" | "sms-pal" | "sms-japan-fm" | "game-gear" | "sg1000" =
+    "sms-ntsc";
+  let format: "sms" | "gg" | "sg1000" | "unknown" = lower.endsWith(".sms") ? "sms" : "unknown";
+
+  if (hasTmrSegaHeader) {
+    const regionNibble = (bytes[headerOff + 15]! >>> 4) & 0x0f;
+    if (regionNibble === 3) {
+      suggestedProfile = "sms-japan-fm";
+      format = "sms";
+    } else if (regionNibble === 4) {
+      suggestedProfile = "sms-ntsc";
+      format = "sms";
+    } else if (regionNibble === 5 || regionNibble === 6 || regionNibble === 7) {
+      suggestedProfile = "game-gear";
+      format = "gg";
+    }
+  }
+
+  return { format, hasTmrSegaHeader, hasCopierHeader, suggestedProfile };
+}

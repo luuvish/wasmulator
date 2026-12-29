@@ -14,11 +14,13 @@ pub mod storage;
 pub use audio_drc::{DrcConfig, DrcResampler, DrcResamplerSnapshot, SINC_PHASES, SINC_TAPS};
 pub use cheat::{
     ArdsCheatDecoder, CheatEngine, CwCheatCmp, CwCheatDecoder, CwCheatOp, CwCheatProgram,
-    GbGameGenieDecoder, GbGameSharkDecoder, GbaCheatDecoder, NesGameGenieDecoder,
-    ProActionReplayDecoder, PsxGameSharkCmp, PsxGameSharkDecoder, PsxGameSharkOp,
-    PsxGameSharkProgram, RamCandidate, RamSearcher, RawCheatDecoder, SearchFilter, SearchWidth,
-    SnesGameGenieDecoder, GB_CHEAT_REGION_RAM, GB_CHEAT_REGION_SRAM, PSP_USER_RAM_BASE,
-    PSX_MAIN_RAM_MASK,
+    GbGameGenieDecoder, GbGameSharkDecoder, GbaCheatDecoder, MdGameGenieDecoder, MdParDecoder,
+    NesGameGenieDecoder, ProActionReplayDecoder, PsxGameSharkCmp, PsxGameSharkDecoder,
+    PsxGameSharkOp, PsxGameSharkProgram, RamCandidate, RamSearcher, RawCheatDecoder, SearchFilter,
+    SearchWidth, SmsGameGenieDecoder, SmsParDecoder, SnesGameGenieDecoder, GB_CHEAT_REGION_RAM,
+    GB_CHEAT_REGION_SRAM, MD_GAME_GENIE_ALPHABET, MD_ROM_MAX_ADDR, MD_WORK_RAM_BASE,
+    MD_WORK_RAM_MASK, PSP_USER_RAM_BASE, PSX_MAIN_RAM_MASK, SMS_ROM_MAX_ADDR, SMS_WORK_RAM_END,
+    SMS_WORK_RAM_MASK, SMS_WORK_RAM_START,
 };
 pub use fastmem::{
     DirtyPageBitset, FastmemPageTable, PageEntry, PageKind, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,

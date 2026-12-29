@@ -211,12 +211,20 @@ fn resolve_v1_inside(root: &Path) -> Option<PathBuf> {
 }
 
 fn discover_sst_v1_dir() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Ok(val) = env::var("WASMULATOR_R3000_SST_DIR") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed);
             if let Some(found) = resolve_v1_inside(&candidate) {
                 return Some(found);
+            }
+            if candidate.is_relative() {
+                for ancestor in manifest_dir.ancestors() {
+                    if let Some(found) = resolve_v1_inside(&ancestor.join(&candidate)) {
+                        return Some(found);
+                    }
+                }
             }
             panic!(
                 "WASMULATOR_R3000_SST_DIR is set to '{}' but contains no *.json.bin files",
@@ -225,7 +233,6 @@ fn discover_sst_v1_dir() -> Option<PathBuf> {
         }
     }
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for ancestor in manifest_dir.ancestors() {
         let local_root = ancestor.join("local/test-suites/single-step-r3000");
         if let Some(found) = resolve_v1_inside(&local_root) {
