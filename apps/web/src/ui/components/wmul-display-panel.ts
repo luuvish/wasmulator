@@ -9,6 +9,7 @@ import {
   DEFAULT_MD_RUNTIME_CONFIG,
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_PC88_RUNTIME_CONFIG,
+  DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_RUNTIME_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
@@ -29,6 +30,9 @@ import {
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
+  type Pc98MachineProfile,
+  type Pc98RuntimeConfig,
+  type Pc98SoundBoard,
   type PceColorSpace,
   type PceHardwareProfile,
   type PceRuntimeConfig,
@@ -72,6 +76,7 @@ export interface DisplayPanelState {
   psxVideoOptions: PsxVideoOptions;
   pceConfig: PceRuntimeConfig;
   pc88Config: Pc88RuntimeConfig;
+  pc98Config: Pc98RuntimeConfig;
   mdConfig: MdRuntimeConfig;
   smsConfig: SmsRuntimeConfig;
   autoFrameskip: boolean;
@@ -108,6 +113,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
       padConfig: { ...DEFAULT_PCE_PAD_CONFIG },
     },
     pc88Config: { ...DEFAULT_PC88_RUNTIME_CONFIG },
+    pc98Config: { ...DEFAULT_PC98_RUNTIME_CONFIG },
     mdConfig: {
       region: DEFAULT_MD_RUNTIME_CONFIG.region,
       padMode: DEFAULT_MD_RUNTIME_CONFIG.padMode,
@@ -160,6 +166,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
       pc88Config: patch.pc88Config
         ? { ...patch.pc88Config }
         : this.state.pc88Config,
+      pc98Config: patch.pc98Config
+        ? { ...patch.pc98Config }
+        : this.state.pc98Config,
       mdConfig: patch.mdConfig
         ? {
             region: patch.mdConfig.region,
@@ -433,6 +442,32 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>200-Line CRT Scanlines (Interleaved Dark Lines)</span>
           </label>
           <p class="wmul-hint">640×200 (line-doubled or scanlined) &amp; native 640×400 high-res text/Kanji at 4:3 DAR with 8-of-512 analog RGB palette.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="pc98-video-card" hidden>
+          <h4>PC-9801 / PC-9821 Profile, Sound Board &amp; CRT (640×400 / 640×480 · 4:3)</h4>
+          <div class="wmul-field">
+            <label for="wmul-pc98-profile">Machine Profile</label>
+            <select id="wmul-pc98-profile" class="wmul-select" data-el="pc98-profile">
+              <option value="pc9801vm">PC-9801VM (NEC V30 · 26K OPN · GRCG)</option>
+              <option value="pc9801vx">PC-9801VX (80286 · 86 OPNA · GRCG/EGC)</option>
+              <option value="pc9821">PC-9821 (80386DX + x87 · PEGC 256-Color · JIT)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-pc98-sound">Sound Board</label>
+            <select id="wmul-pc98-sound" class="wmul-select" data-el="pc98-sound">
+              <option value="auto">Auto (Profile Default)</option>
+              <option value="26k">PC-9801-26K (YM2203 OPN)</option>
+              <option value="86">PC-9801-86 (YM2608 OPNA + PCM FIFO)</option>
+              <option value="86-cs4231">PC-9801-86 + CS4231 WSS (PC-9821)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="pc98-scanlines24k" />
+            <span>24 kHz Scanlines (24.8 kHz 400-Line CRT Effect)</span>
+          </label>
+          <p class="wmul-hint">Supports 24.8 kHz 640×400 (56.42 Hz) 16-color GDC/GRCG/EGC &amp; 31.4 kHz 640×480 (60.0 Hz) 256-color PC-9821 PEGC at 4:3 DAR.</p>
         </div>
 
         <div class="wmul-port-card" data-el="md-video-card" hidden>
@@ -766,6 +801,30 @@ export class WmulDisplayPanelElement extends HTMLElement {
       emitPc88Profile();
     });
 
+    const emitPc98Profile = (): void => {
+      this.emit("wmul:pc98-profile-change", { ...this.state.pc98Config });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="pc98-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as Pc98MachineProfile;
+      this.state.pc98Config = { ...this.state.pc98Config, profile };
+      emitPc98Profile();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="pc98-sound"]')?.addEventListener("change", (ev) => {
+      const soundBoard = (ev.target as HTMLSelectElement).value as Pc98SoundBoard;
+      this.state.pc98Config = { ...this.state.pc98Config, soundBoard };
+      emitPc98Profile();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="pc98-scanlines24k"]')?.addEventListener("change", (ev) => {
+      this.state.pc98Config = {
+        ...this.state.pc98Config,
+        scanlines24k: (ev.target as HTMLInputElement).checked,
+      };
+      emitPc98Profile();
+    });
+
     this.querySelector<HTMLSelectElement>('[data-el="md-region"]')?.addEventListener("change", (ev) => {
       const region = (ev.target as HTMLSelectElement).value as MdRegion;
       this.state.mdConfig = { ...this.state.mdConfig, region };
@@ -918,6 +977,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isPsx = this.state.systemSlug === "psx";
     const isPce = this.state.systemSlug === "pce";
     const isPc88 = this.state.systemSlug === "pc88";
+    const isPc98 = this.state.systemSlug === "pc98";
     const isMd = this.state.systemSlug === "md";
     const isSms = this.state.systemSlug === "sms";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
@@ -962,6 +1022,20 @@ export class WmulDisplayPanelElement extends HTMLElement {
 
     const pc88Card = this.querySelector<HTMLElement>('[data-el="pc88-video-card"]');
     if (pc88Card) pc88Card.hidden = !isPc88;
+
+    const pc98Card = this.querySelector<HTMLElement>('[data-el="pc98-video-card"]');
+    if (pc98Card) pc98Card.hidden = !isPc98;
+
+    if (isPc98) {
+      const pc98ProfSel = this.querySelector<HTMLSelectElement>('[data-el="pc98-profile"]');
+      if (pc98ProfSel) pc98ProfSel.value = this.state.pc98Config.profile;
+
+      const pc98SoundSel = this.querySelector<HTMLSelectElement>('[data-el="pc98-sound"]');
+      if (pc98SoundSel) pc98SoundSel.value = this.state.pc98Config.soundBoard;
+
+      const pc98Scan = this.querySelector<HTMLInputElement>('[data-el="pc98-scanlines24k"]');
+      if (pc98Scan) pc98Scan.checked = this.state.pc98Config.scanlines24k;
+    }
 
     if (isPc88) {
       const pc88ProfSel = this.querySelector<HTMLSelectElement>('[data-el="pc88-profile"]');
@@ -1072,7 +1146,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     }
 
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
-    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms;
+    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms || isPc98;
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);

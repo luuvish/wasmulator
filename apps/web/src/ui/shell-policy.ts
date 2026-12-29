@@ -10,6 +10,7 @@ import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_NDS_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
+  DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_RUNTIME_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
@@ -24,6 +25,7 @@ import {
   NDS_FIRMWARE_KEYS,
   PC88_FIRMWARE_KEYS,
   PC88_MEDIA_SLOT,
+  PC98_MEDIA_SLOT,
   PCE_FIRMWARE_KEYS,
   PSP_FIRMWARE_KEYS,
   PSX_FIRMWARE_KEYS,
@@ -45,6 +47,10 @@ import {
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
+  type Pc98CowStats,
+  type Pc98MachineProfile,
+  type Pc98RuntimeConfig,
+  type Pc98SoundBoard,
   type PceHardwareProfile,
   type PceRuntimeConfig,
   type Psp3dScale,
@@ -63,6 +69,13 @@ import {
   type SystemSlug,
 } from "../abi/types.js";
 import { cloneGbDmgPalette, describeSecondaryDisplay } from "../renderer/calibration.js";
+import {
+  formatPc98FirmwareStatus,
+  PC98_HLE_DEFAULT_BADGE,
+  type Pc98FirmwareStatusSummary,
+} from "./firmware-registry.js";
+
+export { formatPc98FirmwareStatus, PC98_HLE_DEFAULT_BADGE, type Pc98FirmwareStatusSummary };
 
 export const MSX_EXPANSION_AUDIO_STORAGE_KEY = "msx-expansion-audio";
 export const SNES_CONFIG_STORAGE_KEY = "snes-config";
@@ -84,6 +97,7 @@ export const PCE_HLE_DEFAULT_BADGE =
 export const PC88_CONFIG_STORAGE_KEY = "pc88-config";
 export const PC88_HLE_DEFAULT_BADGE =
   "Clean-Room HLE N88-BASIC & Disk BIOS Active (Embedded JIS Font)";
+export const PC98_CONFIG_STORAGE_KEY = "pc98-config";
 export const MD_CONFIG_STORAGE_KEY = "md-config";
 export const MD_DIRECT_BOOT_BADGE =
   "Direct Cartridge Boot Active (No BIOS required; TMSS handled cleanly)";
@@ -290,6 +304,42 @@ export function formatPc88SubDiskOptionLabel(diskIndex: number, rawName?: string
   return trimmed.length > 0 ? `Disk ${num}: ${trimmed}` : `Disk ${num}`;
 }
 
+export function resolvePc98RuntimeConfig(
+  persisted: Partial<Pc98RuntimeConfig> | null | undefined,
+): Pc98RuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_PC98_RUNTIME_CONFIG };
+  }
+  const profile: Pc98MachineProfile =
+    persisted.profile === "pc9801vm" || persisted.profile === "pc9801vx"
+      ? persisted.profile
+      : "pc9821";
+  const soundBoard: Pc98SoundBoard =
+    persisted.soundBoard === "26k" ||
+    persisted.soundBoard === "86" ||
+    persisted.soundBoard === "86-cs4231"
+      ? persisted.soundBoard
+      : "auto";
+  const scanlines24k =
+    typeof persisted.scanlines24k === "boolean"
+      ? persisted.scanlines24k
+      : DEFAULT_PC98_RUNTIME_CONFIG.scanlines24k;
+  return { profile, soundBoard, scanlines24k };
+}
+
+export function formatPc98SubDiskOptionLabel(diskIndex: number, rawName?: string): string {
+  return formatPc88SubDiskOptionLabel(diskIndex, rawName);
+}
+
+export function formatPc98CowStatsSummary(stats: Pc98CowStats | null | undefined): string {
+  if (!stats || !stats.mounted) {
+    return "No HDD mounted";
+  }
+  const kb = (stats.totalOverlayBytes / 1024).toFixed(1);
+  const baseMb = (stats.baseSizeBytes / (1024 * 1024)).toFixed(1);
+  return `${stats.dirtyBlocks} dirty blk · ${kb} KiB overlay (base ${baseMb} MiB)`;
+}
+
 /**
  * Returns whether the app shell should remain idle behind the empty-media overlay waiting for
  * required media before starting the emulation `rAF` loop.
@@ -315,14 +365,16 @@ export function shouldResetAfterOpfsFirmwareAutoMount(
   systemSlug: SystemSlug,
   mountedByoFirmwareCount: number,
 ): boolean {
-  return systemSlug === "pc88" && mountedByoFirmwareCount > 0;
+  return (systemSlug === "pc88" || systemSlug === "pc98") && mountedByoFirmwareCount > 0;
 }
 
 /**
  * Human-readable capture release chord hint consistent across Toolbar, Input Mapper, and toasts.
  */
 export function getKeyboardCaptureReleaseHint(systemSlug: SystemSlug): string {
-  return systemSlug === "pc88" ? "Shift+Esc or Ctrl+Shift+K" : "Esc";
+  return systemSlug === "pc88" || systemSlug === "pc98"
+    ? "Shift+Esc or Ctrl+Shift+K"
+    : "Esc";
 }
 
 /**
@@ -1013,9 +1065,9 @@ export function resolveGlobalShortcut(
     return "toggle-pause";
   }
   if (code === "F5") {
-    return systemSlug === "pc88" ? null : "quick-save";
+    return systemSlug === "pc88" || systemSlug === "pc98" ? null : "quick-save";
   }
-  if (code === "F6" && systemSlug === "pc88") {
+  if (code === "F6" && (systemSlug === "pc88" || systemSlug === "pc98")) {
     return "quick-save";
   }
   if (code === "F7") return "quick-load";
@@ -1057,6 +1109,15 @@ export function shouldHardResetOnMediaMount(
       !occupiedSlotsBeforeMount.has(PC88_MEDIA_SLOT.DRIVE_1)
     );
   }
+  if (systemSlug === "pc98") {
+    if (slotId === PC98_MEDIA_SLOT.HDD0) {
+      return true;
+    }
+    return (
+      slotId === PC98_MEDIA_SLOT.FDD0 &&
+      !occupiedSlotsBeforeMount.has(PC98_MEDIA_SLOT.FDD0)
+    );
+  }
   if (systemSlug !== "msx") return false;
   if (slotId !== MSX_MEDIA_SLOT.FLOPPY_A) return false;
   if (occupiedSlotsBeforeMount.has(MSX_MEDIA_SLOT.FLOPPY_A)) return false;
@@ -1090,8 +1151,57 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
   filename: string,
   headerBytes?: Uint8Array,
 ): boolean {
-  if (activeSlug !== "pce" || detectedSlug !== "psx") return false;
   const lower = filename.toLowerCase();
+  // When NEC PC-98 is already active, keep .d88 floppy images (default-owned by pc88)
+  // and non-PSX/non-PSP optical images (.cue/.iso/.chd) on pc98 cleanly.
+  if (activeSlug === "pc98") {
+    if (lower.endsWith(".d88") && detectedSlug === "pc88") {
+      return true;
+    }
+    if (
+      (detectedSlug === "psx" || detectedSlug === "psp") &&
+      (lower.endsWith(".cue") || lower.endsWith(".iso") || lower.endsWith(".chd"))
+    ) {
+      if (headerBytes && headerBytes.byteLength >= 8) {
+        if (
+          hasAsciiAt(headerBytes, 0, "PS-X EXE") ||
+          hasAsciiAt(headerBytes, 0, "CISO") ||
+          hasAsciiAt(headerBytes, 0, "~PSP")
+        ) {
+          return false;
+        }
+        const psxSysId = String.fromCharCode(
+          0x50,
+          0x4c,
+          0x41,
+          0x59,
+          0x53,
+          0x54,
+          0x41,
+          0x54,
+          0x49,
+          0x4f,
+          0x4e,
+        );
+        const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
+        for (const off of pvdOffsets) {
+          if (
+            off + 40 <= headerBytes.byteLength &&
+            headerBytes[off] === 0x01 &&
+            hasAsciiAt(headerBytes, off + 1, "CD001") &&
+            (hasAsciiAt(headerBytes, off + 8, psxSysId) ||
+              hasAsciiAt(headerBytes, off + 8, "PSP GAME") ||
+              hasAsciiAt(headerBytes, off + 0x400, "CD-XA001"))
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+  if (activeSlug !== "pce" || detectedSlug !== "psx") return false;
   if (!lower.endsWith(".cue") && !lower.endsWith(".bin") && !lower.endsWith(".chd")) {
     return false;
   }

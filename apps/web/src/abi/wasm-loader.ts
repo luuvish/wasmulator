@@ -13,6 +13,7 @@ import {
 import {
   validateGbBootRomBytes,
   validatePc88FirmwareBytes,
+  validatePc98FirmwareBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
   validateSmsFirmwareBytes,
@@ -23,6 +24,7 @@ import {
   MockCore,
   msxProfileDisplayName,
   pc88ProfileDisplayName,
+  pc98ProfileDisplayName,
   smsProfileDisplayName,
 } from "./mock-core.js";
 import {
@@ -31,6 +33,7 @@ import {
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_PC88_RUNTIME_CONFIG,
+  DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
@@ -48,6 +51,10 @@ import {
   PC88_FPS_15KHZ,
   PC88_FPS_24KHZ,
   PC88_MEDIA_SLOT,
+  PC98_DISPLAY_HEIGHT_31K,
+  PC98_FPS_24KHZ,
+  PC98_FPS_31KHZ,
+  PC98_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
   PSP_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
@@ -88,6 +95,13 @@ import {
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
+  type Pc98CowStats,
+  type Pc98DiskSlotInfo,
+  type Pc98HostMediaReadFn,
+  type Pc98JitStats,
+  type Pc98MachineProfile,
+  type Pc98RuntimeConfig,
+  type Pc98SoundBoard,
   type PceHardwareProfile,
   type PcePadConfig,
   type PceVideoOptions,
@@ -182,6 +196,16 @@ export interface WasmBridgeMachineInstance {
   pc88_select_disk?(slotId: number, diskIndex: number): void;
   pc88_disk_names_json?(slotId: number): string;
   pc88_media_slot_dirty?(slotId: number): boolean;
+  set_pc98_profile?(profile: string, soundBoard: string, scanlines24k: boolean): void;
+  pc98_disk_count?(slotId: number): number;
+  pc98_current_disk?(slotId: number): number;
+  pc98_select_disk?(slotId: number, diskIndex: number): void;
+  pc98_disk_names_json?(slotId: number): string;
+  pc98_media_slot_dirty?(slotId: number): boolean;
+  import_cow_overlay?(slotId: number, overlayBytes: Uint8Array): void;
+  export_cow_overlay?(slotId: number): Uint8Array;
+  pc98_cow_stats_json?(): string;
+  pc98_jit_stats_json?(): string;
   set_expansion_audio?(msxAudio: boolean, moonsound: boolean): void;
   set_snes_video_options?(pseudoHiresBlend: boolean, deinterlace: string): void;
   set_snes_mouse_port?(port: number): void;
@@ -215,6 +239,19 @@ export interface WasmBridgeMachineInstance {
   opl4_wavebank_loaded?(): boolean;
   free?(): void;
 }
+
+/**
+ * PC-9801 / PC-9821 `WasmulatorPc98` bridge variant whose `mount_host_media` accepts a
+ * direct `(offset: bigint, out: Uint8Array) => number` callback matching Rust `js_sys::Function`.
+ */
+export type WasmPc98BridgeMachineInstance = Omit<
+  WasmBridgeMachineInstance,
+  "mount_host_media"
+> & {
+  mount_host_media?(slotId: number, sizeBytes: bigint, readFn: Pc98HostMediaReadFn): void;
+};
+
+export type WasmMachineBridge = WasmBridgeMachineInstance | WasmPc98BridgeMachineInstance;
 
 interface RustSystemDescriptorJson {
   display_name?: string;
@@ -296,6 +333,9 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "pc88-n88-3" ||
     key === "pc88-n80" ||
     key === "pc88-disk" ||
+    key === "pc98-bios" ||
+    key === "pc98-sound" ||
+    key === "pc98-itf" ||
     key === "sms-bios" ||
     key === "gg-bios"
   ) {
@@ -433,7 +473,7 @@ export function decodeRumbleU16(packed: number): RumblePair {
  * prefers zero-allocation scalar `last_frame_rumble(port)` (`port 0..3`), falls back to
  * `last_frame_summary_json().rumble` if present, and safely defaults to all zeros when absent.
  */
-export function readBridgeRumble(bridge: WasmBridgeMachineInstance): RumbleState {
+export function readBridgeRumble(bridge: WasmMachineBridge): RumbleState {
   if (typeof bridge.last_frame_rumble === "function") {
     return [
       decodeRumbleU16(bridge.last_frame_rumble(0)),
@@ -465,7 +505,8 @@ export class WasmHybridCore implements CoreInstance {
   readonly handlesNativeRewind = true;
   descriptor: SystemDescriptor;
   private readonly memory: WebAssembly.Memory;
-  private readonly bridge: WasmBridgeMachineInstance;
+  private readonly bridge: WasmMachineBridge;
+  private readonly blockStorage: SyncBlockStorageHost | null;
   private cachedBuffer: ArrayBufferLike | null = null;
   private cachedEpoch = -1;
   private inputView = new Uint8Array(0);
@@ -499,6 +540,7 @@ export class WasmHybridCore implements CoreInstance {
   private pceVideoOptions: PceVideoOptions = { ...DEFAULT_PCE_VIDEO_OPTIONS };
   private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
+  private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
   private mdRegion: MdRegion = "auto";
   private mdPadMode: MdPadMode = "6button";
   private mdVideoOptions: MdVideoOptions = { ...DEFAULT_MD_VIDEO_OPTIONS };
@@ -506,14 +548,17 @@ export class WasmHybridCore implements CoreInstance {
   private smsVideoOptions: SmsVideoOptions = { ...DEFAULT_SMS_VIDEO_OPTIONS };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
+  private readonly activeWritableSlotIds = new Set<number>();
 
   constructor(
     slug: SystemSlug,
     memory: WebAssembly.Memory,
-    bridge: WasmBridgeMachineInstance,
+    bridge: WasmMachineBridge,
+    blockStorage: SyncBlockStorageHost | null = null,
   ) {
     this.memory = memory;
     this.bridge = bridge;
+    this.blockStorage = blockStorage;
     this.descriptor = normalizeRustDescriptor(slug, bridge.descriptor_json());
     this.rewindEnabled = this.descriptor.supportsSaveState;
     this.rewindStride = Math.max(1, this.descriptor.defaultRewindStride);
@@ -708,7 +753,10 @@ export class WasmHybridCore implements CoreInstance {
     const isWritable = writable ?? slotDesc?.writable ?? false;
     this.bridge.mount_media(slotId, bytes, isWritable);
     if (isWritable) {
-      this.mountedWritableSlots.set(slotId, new Uint8Array(bytes));
+      this.activeWritableSlotIds.add(slotId);
+      if (!(this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0)) {
+        this.mountedWritableSlots.set(slotId, new Uint8Array(bytes));
+      }
     }
     this.rewindBufferedFrames = 0;
     this.refreshLinearMemoryViews(true);
@@ -717,6 +765,7 @@ export class WasmHybridCore implements CoreInstance {
   ejectMedia(slotId: number): void {
     this.bridge.eject_media(slotId);
     this.mountedWritableSlots.delete(slotId);
+    this.activeWritableSlotIds.delete(slotId);
     this.rewindBufferedFrames = 0;
     this.refreshLinearMemoryViews(true);
   }
@@ -746,6 +795,11 @@ export class WasmHybridCore implements CoreInstance {
       const check = validateSmsFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid SMS/GG firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "pc98") {
+      const check = validatePc98FirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid PC-98 firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -1086,6 +1140,184 @@ export class WasmHybridCore implements CoreInstance {
     return this.getPc88DiskInfo(slotId);
   }
 
+  setPc98Profile(
+    profile: Pc98MachineProfile,
+    soundBoard: Pc98SoundBoard,
+    scanlines24k: boolean,
+  ): void {
+    const normProfile: Pc98MachineProfile =
+      profile === "pc9801vm" || profile === "pc9801vx" ? profile : "pc9821";
+    const normSound: Pc98SoundBoard =
+      soundBoard === "26k" || soundBoard === "86" || soundBoard === "86-cs4231"
+        ? soundBoard
+        : "auto";
+    const normScanlines = Boolean(scanlines24k);
+    this.pc98Config = {
+      profile: normProfile,
+      soundBoard: normSound,
+      scanlines24k: normScanlines,
+    };
+    this.rewindBufferedFrames = 0;
+    if (this.bridge.set_pc98_profile) {
+      this.bridge.set_pc98_profile(normProfile, normSound, normScanlines);
+      this.refreshLinearMemoryViews(true);
+    }
+    if (this.descriptor.slug === "pc98") {
+      const videoH = this.bridge.video_height(0);
+      const fps =
+        normProfile === "pc9821" && videoH >= PC98_DISPLAY_HEIGHT_31K
+          ? PC98_FPS_31KHZ
+          : PC98_FPS_24KHZ;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: pc98ProfileDisplayName(normProfile),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getPc98Config(): Pc98RuntimeConfig {
+    return { ...this.pc98Config };
+  }
+
+  getPc98DiskInfo(slotId: number): Pc98DiskSlotInfo | null {
+    if (this.descriptor.slug !== "pc98") return null;
+    if (slotId !== PC98_MEDIA_SLOT.FDD0 && slotId !== PC98_MEDIA_SLOT.FDD1) {
+      return null;
+    }
+    if (typeof this.bridge.pc98_disk_count !== "function") {
+      return null;
+    }
+    const rawCount = this.bridge.pc98_disk_count(slotId) >>> 0;
+    const rawCurrent =
+      typeof this.bridge.pc98_current_disk === "function"
+        ? this.bridge.pc98_current_disk(slotId) >>> 0
+        : 0;
+    let diskNames: string[] = [];
+    if (typeof this.bridge.pc98_disk_names_json === "function") {
+      try {
+        const parsed = JSON.parse(this.bridge.pc98_disk_names_json(slotId)) as unknown;
+        if (Array.isArray(parsed)) {
+          diskNames = parsed.map((entry) => (typeof entry === "string" ? entry : ""));
+        }
+      } catch {
+        diskNames = [];
+      }
+    }
+    const diskCount = Math.max(rawCount, diskNames.length);
+    if (diskCount === 0) {
+      return { slotId, diskCount: 0, currentDisk: 0, diskNames: [] };
+    }
+    while (diskNames.length < diskCount) {
+      diskNames.push("");
+    }
+    const currentDisk = Math.max(0, Math.min(diskCount - 1, rawCurrent));
+    return {
+      slotId,
+      diskCount,
+      currentDisk,
+      diskNames: diskNames.slice(0, diskCount),
+    };
+  }
+
+  selectPc98Disk(slotId: number, diskIndex: number): Pc98DiskSlotInfo | null {
+    if (this.descriptor.slug !== "pc98") return null;
+    if (slotId !== PC98_MEDIA_SLOT.FDD0 && slotId !== PC98_MEDIA_SLOT.FDD1) {
+      return null;
+    }
+    if (typeof this.bridge.pc98_select_disk === "function") {
+      this.bridge.pc98_select_disk(slotId, Math.max(0, diskIndex | 0));
+      this.refreshLinearMemoryViews(false);
+    }
+    return this.getPc98DiskInfo(slotId);
+  }
+
+  importCowOverlay(slotId: number, overlayBytes: Uint8Array): void {
+    if (typeof this.bridge.import_cow_overlay === "function") {
+      this.bridge.import_cow_overlay(slotId, overlayBytes);
+      this.refreshLinearMemoryViews(true);
+    }
+  }
+
+  exportCowOverlay(slotId: number): Uint8Array | null {
+    if (typeof this.bridge.export_cow_overlay === "function") {
+      const exported = this.bridge.export_cow_overlay(slotId);
+      return exported ? new Uint8Array(exported) : null;
+    }
+    if (typeof this.bridge.export_media === "function") {
+      const exported = this.bridge.export_media(slotId);
+      return exported && exported.byteLength > 0 ? new Uint8Array(exported) : null;
+    }
+    return null;
+  }
+
+  getPc98CowStats(): Pc98CowStats | null {
+    if (this.descriptor.slug !== "pc98") return null;
+    if (typeof this.bridge.pc98_cow_stats_json !== "function") {
+      return null;
+    }
+    try {
+      const raw = JSON.parse(this.bridge.pc98_cow_stats_json()) as Record<string, unknown>;
+      return {
+        mounted: Boolean(raw.mounted),
+        dirtyBlocks: Number(raw.dirtyBlocks ?? raw.dirty_blocks ?? 0) || 0,
+        totalOverlayBytes: Number(raw.totalOverlayBytes ?? raw.total_overlay_bytes ?? 0) || 0,
+        baseSizeBytes: Number(raw.baseSizeBytes ?? raw.base_size_bytes ?? 0) || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  getPc98JitStats(): Pc98JitStats | null {
+    if (this.descriptor.slug !== "pc98") return null;
+    if (typeof this.bridge.pc98_jit_stats_json !== "function") {
+      return null;
+    }
+    try {
+      const raw = JSON.parse(this.bridge.pc98_jit_stats_json()) as Record<string, unknown>;
+      return {
+        enabled: Boolean(raw.enabled),
+        blocksCompiled: Number(raw.blocksCompiled ?? raw.blocks_compiled ?? 0) || 0,
+        blocksExecuted: Number(raw.blocksExecuted ?? raw.blocks_executed ?? 0) || 0,
+        smcInvalidations: Number(raw.smcInvalidations ?? raw.smc_invalidations ?? 0) || 0,
+        bailouts: Number(raw.bailouts ?? 0) || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  mountPc98HostMedia(
+    slotId: number,
+    _name: string,
+    sizeBytes: number,
+    readFn: Pc98HostMediaReadFn,
+  ): boolean {
+    if (
+      slotId !== PC98_MEDIA_SLOT.HDD0 &&
+      slotId !== PC98_MEDIA_SLOT.CDROM
+    ) {
+      return false;
+    }
+    if (typeof this.bridge.mount_host_media !== "function") {
+      return false;
+    }
+    const fn = this.bridge.mount_host_media as (
+      slotId: number,
+      sizeBytes: bigint,
+      readFn: Pc98HostMediaReadFn,
+    ) => void;
+    fn.call(this.bridge, slotId, BigInt(Math.max(0, Math.floor(sizeBytes))), readFn);
+    if (slotId === PC98_MEDIA_SLOT.HDD0) {
+      this.activeWritableSlotIds.add(slotId);
+    }
+    this.rewindBufferedFrames = 0;
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
   swapPsxDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
     if (typeof this.bridge.swap_disc === "function") {
       this.bridge.swap_disc(bytes, false);
@@ -1279,7 +1511,7 @@ export class WasmHybridCore implements CoreInstance {
 
   mountHostMedia(
     slotId: number,
-    _name: string,
+    name: string,
     handle: number,
     totalSize: number,
     writable: boolean,
@@ -1287,7 +1519,19 @@ export class WasmHybridCore implements CoreInstance {
     if (typeof this.bridge.mount_host_media !== "function") {
       return false;
     }
-    this.bridge.mount_host_media(slotId, handle, totalSize, writable);
+    if (this.descriptor.slug === "pc98" && this.blockStorage) {
+      const host = this.blockStorage;
+      return this.mountPc98HostMedia(slotId, name, totalSize, (offset, out) =>
+        host.read(handle, Number(offset), out),
+      );
+    }
+    const fn = this.bridge.mount_host_media as (
+      slotId: number,
+      handle: number,
+      byteLen: number,
+      writable: boolean,
+    ) => void;
+    fn.call(this.bridge, slotId, handle, totalSize, writable);
     this.rewindBufferedFrames = 0;
     this.refreshLinearMemoryViews(true);
     return true;
@@ -1311,6 +1555,9 @@ export class WasmHybridCore implements CoreInstance {
   }
 
   getMediaBytes(slotId: number): Uint8Array | null {
+    if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+      return this.exportCowOverlay(slotId);
+    }
     if (this.bridge.export_media) {
       try {
         const exported = this.bridge.export_media(slotId);
@@ -1327,12 +1574,25 @@ export class WasmHybridCore implements CoreInstance {
   }
 
   consumeDirtyMediaSlots(): number[] {
-    if (this.mountedWritableSlots.size === 0) {
+    const slotIds =
+      this.activeWritableSlotIds.size > 0
+        ? Array.from(this.activeWritableSlotIds)
+        : Array.from(this.mountedWritableSlots.keys());
+    if (slotIds.length === 0) {
       return [];
+    }
+    if (typeof this.bridge.pc98_media_slot_dirty === "function") {
+      const dirtySlots: number[] = [];
+      for (const slotId of slotIds) {
+        if (this.bridge.pc98_media_slot_dirty(slotId)) {
+          dirtySlots.push(slotId);
+        }
+      }
+      return dirtySlots;
     }
     if (typeof this.bridge.pc88_media_slot_dirty === "function") {
       const dirtySlots: number[] = [];
-      for (const slotId of this.mountedWritableSlots.keys()) {
+      for (const slotId of slotIds) {
         if (this.bridge.pc88_media_slot_dirty(slotId)) {
           dirtySlots.push(slotId);
         }
@@ -1342,7 +1602,7 @@ export class WasmHybridCore implements CoreInstance {
     if (!this.bridge.persistent_dirty()) {
       return [];
     }
-    return Array.from(this.mountedWritableSlots.keys());
+    return slotIds;
   }
 
   cassetteControl(
@@ -1744,6 +2004,7 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   pc88: "WasmulatorPc88",
   md: "WasmulatorMd",
   sms: "WasmulatorSms",
+  pc98: "WasmulatorPc98",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {
@@ -1936,7 +2197,7 @@ export async function loadSystemCore(
     registerGlobalHostBlockCallbacks(() => wasmInit.memory, blockStorage);
     const instance = new MachineCtor();
     return {
-      core: new WasmHybridCore(slug, wasmInit.memory, instance),
+      core: new WasmHybridCore(slug, wasmInit.memory, instance, blockStorage),
       isMock: false,
       sourceUrl: wasmUrl,
     };

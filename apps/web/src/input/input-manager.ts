@@ -39,6 +39,11 @@ import {
   normalizePc88KeyboardLayout,
   writePressedCodesToPc88Matrix,
 } from "./pc88-keyboard.js";
+import {
+  isPc98MatrixKeyCode,
+  normalizePc98KeyboardLayout,
+  writePressedCodesToPc98Matrix,
+} from "./pc98-keyboard.js";
 
 export {
   getMsxLayoutDisplayName,
@@ -66,6 +71,21 @@ export {
   type Pc88KeyboardLayoutId,
   type Pc88MatrixCoord,
 } from "./pc88-keyboard.js";
+
+export {
+  getPc98LayoutDisplayName,
+  getPc98LayoutHint,
+  isPc98MatrixKeyCode,
+  mapKeyboardCodeToPc98Matrix,
+  normalizePc98KeyboardLayout,
+  PC98_KEYBOARD_COLS,
+  PC98_KEYBOARD_ROWS,
+  PC98_LAYOUT_TABLES,
+  PC98_SCAN_CODE,
+  writePressedCodesToPc98Matrix,
+  type Pc98KeyboardLayoutId,
+  type Pc98MatrixCoord,
+} from "./pc98-keyboard.js";
 
 export interface PortKeyBindings {
   readonly portId: number;
@@ -143,6 +163,46 @@ export const PC88_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
   "Home",
   "PageUp",
   "PageDown",
+  "Pause",
+  "End",
+]);
+
+/**
+ * Essential NEC PC-9801 / PC-9821 gameplay/control keys forwarded into the 16x8 scan-code
+ * keyboard matrix even when full Keyboard Capture mode is OFF (preserving F5 passthrough,
+ * Numpad 8-way controls, ROLL UP/DOWN, INS/DEL, HELP, STOP, Space, Return, and Esc without
+ * clobbering letter joypad bindings like KeyZ/KeyX).
+ */
+export const PC98_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
+  "Space",
+  "Enter",
+  "NumpadEnter",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Escape",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "Numpad0",
+  "Numpad1",
+  "Numpad2",
+  "Numpad3",
+  "Numpad4",
+  "Numpad5",
+  "Numpad6",
+  "Numpad7",
+  "Numpad8",
+  "Numpad9",
+  "Home",
+  "PageUp",
+  "PageDown",
+  "Insert",
+  "Delete",
+  "Help",
   "Pause",
   "End",
 ]);
@@ -293,18 +353,19 @@ const GAMEPAD_STANDARD_BUTTONS: ReadonlyArray<readonly [number, string]> = [
 
 export function buildDefaultBindings(descriptor: SystemDescriptor): InputBindingsSnapshot {
   const ports: PortKeyBindings[] = [];
+  let gamepadIndex = 0;
   for (const port of descriptor.inputPorts) {
     if (port.device.kind !== "gamepad") continue;
     const defaults =
       descriptor.slug === "md"
-        ? port.portId === 0
+        ? gamepadIndex === 0
           ? MD_P1_KEYS
-          : port.portId === 1
+          : gamepadIndex === 1
             ? MD_P2_KEYS
             : {}
-        : port.portId === 0
+        : gamepadIndex === 0
           ? DEFAULT_P1_KEYS
-          : port.portId === 1
+          : gamepadIndex === 1
             ? DEFAULT_P2_KEYS
             : {};
     const buttons: Record<string, string> = {};
@@ -316,6 +377,7 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
       label: port.label,
       buttons,
     });
+    gamepadIndex++;
   }
   const hasAxes = descriptor.inputPorts.some(
     (p) => p.device.kind === "gamepad" && p.device.axes.length >= 2,
@@ -583,6 +645,8 @@ export class InputManager {
       this.manualMatrix.fill(0);
     } else if (descriptor.slug === "pc88") {
       this.keyboardLayout = normalizePc88KeyboardLayout(this.keyboardLayout);
+    } else if (descriptor.slug === "pc98") {
+      this.keyboardLayout = normalizePc98KeyboardLayout(this.keyboardLayout);
     }
     if (!this.hasRelativePointer()) {
       this.mouseLocked = false;
@@ -798,8 +862,9 @@ export class InputManager {
       if (this.keyboardCaptureEnabled && this.hasKeyboardMatrix()) {
         // Release keyboard capture cleanly so the user regains host/emulator shortcuts:
         // - PC-8801: Shift+Escape releases capture (plain Escape sends unshifted PC-88 ESC!)
+        // - PC-8801 & PC-9801/PC-9821: Shift+Escape releases capture (plain Escape sends unshifted ESC!)
         // - Other matrix systems (MSX): plain Escape releases capture.
-        if (this.descriptor.slug === "pc88") {
+        if (this.descriptor.slug === "pc88" || this.descriptor.slug === "pc98") {
           if (ev.code === "Escape" && ev.shiftKey) {
             ev.preventDefault();
             this.setKeyboardCapture(false);
@@ -811,9 +876,11 @@ export class InputManager {
           return;
         }
         const isMatrixCode =
-          this.descriptor.slug === "pc88"
-            ? isPc88MatrixKeyCode(ev.code, this.keyboardLayout)
-            : isMsxMatrixKeyCode(ev.code, this.keyboardLayout);
+          this.descriptor.slug === "pc98"
+            ? isPc98MatrixKeyCode(ev.code, this.keyboardLayout)
+            : this.descriptor.slug === "pc88"
+              ? isPc88MatrixKeyCode(ev.code, this.keyboardLayout)
+              : isMsxMatrixKeyCode(ev.code, this.keyboardLayout);
         if (isMatrixCode) {
           ev.preventDefault();
         }
@@ -822,9 +889,11 @@ export class InputManager {
       }
 
       const passthroughCodes =
-        this.descriptor.slug === "pc88"
-          ? PC88_GAMEPLAY_PASSTHROUGH_CODES
-          : MSX_GAMEPLAY_PASSTHROUGH_CODES;
+        this.descriptor.slug === "pc98"
+          ? PC98_GAMEPLAY_PASSTHROUGH_CODES
+          : this.descriptor.slug === "pc88"
+            ? PC88_GAMEPLAY_PASSTHROUGH_CODES
+            : MSX_GAMEPLAY_PASSTHROUGH_CODES;
       if (
         this.isBoundCode(ev.code) ||
         (this.hasKeyboardMatrix() && passthroughCodes.has(ev.code))
@@ -1104,15 +1173,15 @@ export class InputManager {
     // When keyboard-capture mode is active for a KeyboardMatrix system (e.g. MSX),
     // physical keyboard input routes exclusively to the keyboard matrix instead of joypads.
     if (!this.isKeyboardCaptured()) {
-      for (const port of this.bindings.ports) {
-        if (port.portId < 0 || port.portId >= INPUT_PORT_COUNT) continue;
+      for (let idx = 0; idx < this.bindings.ports.length && idx < INPUT_PORT_COUNT; idx++) {
+        const port = this.bindings.ports[idx]!;
         let mask = 0;
         for (const [btn, code] of Object.entries(port.buttons)) {
           if (code && this.pressedKeys.has(code)) {
             mask |= padButtonBit(btn);
           }
         }
-        padButtons[port.portId] = (padButtons[port.portId]! | mask) >>> 0;
+        padButtons[idx] = (padButtons[idx]! | mask) >>> 0;
       }
 
       // Keyboard analog stick emulation (for analog-capable systems like PSP/N64/DC)
@@ -1214,7 +1283,25 @@ export class InputManager {
 
     // 4. Keyboard Matrix (16x8 rows packed into bytes 72..88 + layout byte 88)
     this.frameState.keyboardMatrix.set(this.manualMatrix);
-    if (this.descriptor.slug === "pc88") {
+    if (this.descriptor.slug === "pc98") {
+      if (this.isKeyboardCaptured()) {
+        writePressedCodesToPc98Matrix(
+          this.pressedKeys,
+          this.keyboardLayout,
+          this.frameState.keyboardMatrix,
+        );
+      } else if (this.hasKeyboardMatrix()) {
+        for (const code of this.pressedKeys) {
+          if (PC98_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
+            writePressedCodesToPc98Matrix(
+              [code],
+              this.keyboardLayout,
+              this.frameState.keyboardMatrix,
+            );
+          }
+        }
+      }
+    } else if (this.descriptor.slug === "pc88") {
       if (this.isKeyboardCaptured()) {
         writePressedCodesToPc88Matrix(
           this.pressedKeys,
@@ -1293,9 +1380,9 @@ export class InputManager {
     lt: number;
     rt: number;
   } {
-    const portDesc = this.descriptor.inputPorts.find(
-      (p) => p.portId === portId && p.device.kind === "gamepad",
-    );
+    const gamepadPorts = this.descriptor.inputPorts.filter((p) => p.device.kind === "gamepad");
+    const portDesc =
+      gamepadPorts.find((p) => p.portId === portId) ?? gamepadPorts[portId];
     const btnSet = portDesc && portDesc.device.kind === "gamepad" ? portDesc.device.buttons : null;
     // Systems declaring neutral compass face buttons ("S" South / "E" East, e.g. PSP) align
     // W3C Standard Gamepad buttons[0] (South) -> S (Cross) and buttons[1] (East) -> E (Circle),

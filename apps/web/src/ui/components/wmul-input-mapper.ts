@@ -19,6 +19,8 @@ import {
   getMsxLayoutHint,
   getPc88LayoutDisplayName,
   getPc88LayoutHint,
+  getPc98LayoutDisplayName,
+  getPc98LayoutHint,
   type AnalogKeyBindings,
   type InputBindingsSnapshot,
 } from "../../input/input-manager.js";
@@ -182,17 +184,27 @@ export class WmulInputMapperElement extends HTMLElement {
     );
 
     const isPc88 = this.descriptor?.slug === "pc88";
+    const isPc98 = this.descriptor?.slug === "pc98";
     const layoutDisplayName = (layout: KeyboardLayoutId): string =>
-      isPc88 ? getPc88LayoutDisplayName(layout) : getMsxLayoutDisplayName(layout);
-    const layoutHint = isPc88
-      ? getPc88LayoutHint(this.keyboardLayout)
-      : getMsxLayoutHint(this.keyboardLayout);
-    const kbdPassthroughHint = isPc88
-      ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full A–Z/0–9/JIS typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
-      : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
-    const kbdCaptureOnLabel = isPc88
-      ? "Keyboard Capture: ON (Shift+Esc or Ctrl+Shift+K to release)"
-      : "Keyboard Capture: ON (Esc to release)";
+      isPc98
+        ? getPc98LayoutDisplayName(layout)
+        : isPc88
+          ? getPc88LayoutDisplayName(layout)
+          : getMsxLayoutDisplayName(layout);
+    const layoutHint = isPc98
+      ? getPc98LayoutHint(this.keyboardLayout)
+      : isPc88
+        ? getPc88LayoutHint(this.keyboardLayout)
+        : getMsxLayoutHint(this.keyboardLayout);
+    const kbdPassthroughHint = isPc98
+      ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-98 software immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full 16×8 PC-98 typing (NFER/XFER/VF1–5/ROLL/HELP/COPY) & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+      : isPc88
+        ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full A–Z/0–9/JIS typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+        : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
+    const kbdCaptureOnLabel =
+      isPc88 || isPc98
+        ? "Keyboard Capture: ON (Shift+Esc or Ctrl+Shift+K to release)"
+        : "Keyboard Capture: ON (Esc to release)";
 
     const kbdMatrixHtml =
       kbdPort && kbdPort.device.kind === "keyboard-matrix"

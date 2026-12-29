@@ -14,6 +14,10 @@ import {
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
+  PC98_DISPLAY_HEIGHT_31K,
+  PC98_FPS_24KHZ,
+  PC98_FPS_31KHZ,
+  PC98_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
   PSP_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
@@ -42,6 +46,12 @@ import {
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
+  type Pc98CowStats,
+  type Pc98DiskSlotInfo,
+  type Pc98JitStats,
+  type Pc98MachineProfile,
+  type Pc98RuntimeConfig,
+  type Pc98SoundBoard,
   type PceHardwareProfile,
   type PcePadConfig,
   type PceRuntimeConfig,
@@ -97,7 +107,7 @@ import {
   type FlushReason,
 } from "../storage/debounced-flush.js";
 import { isOpfsLockError, OpfsLockManager } from "../storage/opfs-lock.js";
-import { OpfsStore, VirtualMemoryStickStore } from "../storage/opfs-store.js";
+import { OpfsStore, pc98CowOverlayKey, VirtualMemoryStickStore } from "../storage/opfs-store.js";
 import { createTransportBundle } from "../transport/transport.js";
 import { EmulatorWorkerClient, type TelemetryFrameEvent } from "../worker/worker-client.js";
 import "./components/wmul-cheat-panel.js";
@@ -125,6 +135,9 @@ import {
   formatNdsFirmwareStatus,
   formatPc88FirmwareStatus,
   formatPc88SubDiskOptionLabel,
+  formatPc98CowStatsSummary,
+  formatPc98FirmwareStatus,
+  formatPc98SubDiskOptionLabel,
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
@@ -148,6 +161,8 @@ import {
   NDS_HLE_DEFAULT_BADGE,
   PC88_CONFIG_STORAGE_KEY,
   PC88_HLE_DEFAULT_BADGE,
+  PC98_CONFIG_STORAGE_KEY,
+  PC98_HLE_DEFAULT_BADGE,
   PCE_CONFIG_STORAGE_KEY,
   PCE_HLE_DEFAULT_BADGE,
   pceBramSaveFilename,
@@ -164,6 +179,7 @@ import {
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
   resolvePc88RuntimeConfig,
+  resolvePc98RuntimeConfig,
   resolvePceRuntimeConfig,
   resolvePspRuntimeConfig,
   resolvePsxRuntimeConfig,
@@ -183,6 +199,7 @@ import {
   SystemInitBarrier,
   type GlobalShortcutAction,
   type Pc88FirmwareStatusSummary,
+  type Pc98FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
   type SmsFirmwareStatusSummary,
 } from "./shell-policy.js";
@@ -194,6 +211,9 @@ export {
   formatNdsFirmwareStatus,
   formatPc88FirmwareStatus,
   formatPc88SubDiskOptionLabel,
+  formatPc98CowStatsSummary,
+  formatPc98FirmwareStatus,
+  formatPc98SubDiskOptionLabel,
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
@@ -217,6 +237,8 @@ export {
   NDS_HLE_DEFAULT_BADGE,
   PC88_CONFIG_STORAGE_KEY,
   PC88_HLE_DEFAULT_BADGE,
+  PC98_CONFIG_STORAGE_KEY,
+  PC98_HLE_DEFAULT_BADGE,
   PCE_CONFIG_STORAGE_KEY,
   PCE_HLE_DEFAULT_BADGE,
   pceBramSaveFilename,
@@ -233,6 +255,7 @@ export {
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
   resolvePc88RuntimeConfig,
+  resolvePc98RuntimeConfig,
   resolvePceRuntimeConfig,
   resolvePspRuntimeConfig,
   resolvePsxRuntimeConfig,
@@ -252,6 +275,7 @@ export {
   SystemInitBarrier,
   type GlobalShortcutAction,
   type Pc88FirmwareStatusSummary,
+  type Pc98FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
   type SmsFirmwareStatusSummary,
 };
@@ -312,6 +336,7 @@ export class WasmulatorApp {
   >();
   private readonly dirtyFloppySlots = new Set<number>();
   private readonly pc88DiskInfoBySlot = new Map<number, Pc88DiskSlotInfo>();
+  private readonly pc98DiskInfoBySlot = new Map<number, Pc98DiskSlotInfo>();
   private readonly systemInitBarrier = new SystemInitBarrier();
   private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
   private msxExpansionAudio: MsxExpansionAudioConfig = { ...DEFAULT_MSX_EXPANSION_AUDIO };
@@ -324,6 +349,10 @@ export class WasmulatorApp {
   private psxConfig: PsxRuntimeConfig = resolvePsxRuntimeConfig(null);
   private pceConfig: PceRuntimeConfig = resolvePceRuntimeConfig(null);
   private pc88Config: Pc88RuntimeConfig = resolvePc88RuntimeConfig(null);
+  private pc98Config: Pc98RuntimeConfig = resolvePc98RuntimeConfig(null);
+  private pc98CowStats: Pc98CowStats | null = null;
+  private pc98JitStats: Pc98JitStats | null = null;
+  private pc98LastVideoHeight = 0;
   private mdConfig: MdRuntimeConfig = resolveMdRuntimeConfig(null);
   private smsConfig: SmsRuntimeConfig = resolveSmsRuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
@@ -429,6 +458,10 @@ export class WasmulatorApp {
     if (savedPc88Config) {
       this.pc88Config = resolvePc88RuntimeConfig(savedPc88Config);
     }
+    const savedPc98Config = await this.opfs.loadJson<Pc98RuntimeConfig>(PC98_CONFIG_STORAGE_KEY);
+    if (savedPc98Config) {
+      this.pc98Config = resolvePc98RuntimeConfig(savedPc98Config);
+    }
     const savedMdConfig = await this.opfs.loadJson<MdRuntimeConfig>(MD_CONFIG_STORAGE_KEY);
     if (savedMdConfig) {
       this.mdConfig = resolveMdRuntimeConfig(savedMdConfig);
@@ -507,6 +540,12 @@ export class WasmulatorApp {
         if (ev.pc88Config && this.systemSlug !== "pc88") {
           this.pc88Config = resolvePc88RuntimeConfig(ev.pc88Config);
         }
+        if (ev.pc98Config && this.systemSlug !== "pc98") {
+          this.pc98Config = resolvePc98RuntimeConfig(ev.pc98Config);
+        }
+        this.pc98CowStats = ev.pc98CowStats ?? null;
+        this.pc98JitStats = ev.pc98JitStats ?? null;
+        this.pc98LastVideoHeight = 0;
         if (ev.mdConfig && this.systemSlug !== "md") {
           this.mdConfig = resolveMdRuntimeConfig(ev.mdConfig);
         }
@@ -554,6 +593,7 @@ export class WasmulatorApp {
               liveMicActive: this.micCapture.isLiveMicEnabled,
               syntheticBlowActive: this.micCapture.isSyntheticBlowActive,
               lidClosed: this.input.isLidClosed(),
+              pc98Config: this.pc98Config,
             });
             await this.initializeSystemRuntimeState(ev.descriptor);
             if (readyGen !== this.systemInitBarrier.currentGeneration) return;
@@ -648,6 +688,52 @@ export class WasmulatorApp {
         } else {
           this.pc88DiskInfoBySlot.delete(info.slotId);
         }
+        void this.refreshStoragePanel();
+      },
+      onPc98ProfileUpdated: (ev) => {
+        this.pc98Config = {
+          profile: ev.profile,
+          soundBoard: ev.soundBoard,
+          scanlines24k: ev.scanlines24k,
+        };
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.toolbarEl.update({ pc98Config: this.pc98Config });
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          pc98Config: this.pc98Config,
+        });
+        void this.refreshStoragePanel();
+      },
+      onPc98DiskInfo: (info) => {
+        if (info.diskCount > 0) {
+          this.pc98DiskInfoBySlot.set(info.slotId, info);
+        } else {
+          this.pc98DiskInfoBySlot.delete(info.slotId);
+        }
+        void this.refreshStoragePanel();
+      },
+      onPc98CowStats: (stats) => {
+        this.pc98CowStats = stats;
         void this.refreshStoragePanel();
       },
       onSnesRegionUpdated: (ev) => {
@@ -1047,10 +1133,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, Mega Drive, SMS/Game Gear) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.md,.gen,.smd,.sms,.gg,.sg" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -1141,7 +1227,8 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:toggle-kbd-capture", () => {
       const next = !this.input.isKeyboardCaptured();
       this.input.setKeyboardCapture(next);
-      const targetName = this.systemSlug === "pc88" ? "PC-8801" : "MSX";
+      const targetName =
+        this.systemSlug === "pc98" ? "PC-98" : this.systemSlug === "pc88" ? "PC-8801" : "MSX";
       const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         next
@@ -1591,6 +1678,39 @@ export class WasmulatorApp {
         2400,
       );
     });
+    this.root.addEventListener("wmul:pc98-profile-change", (ev) => {
+      const { profile, soundBoard, scanlines24k } = (
+        ev as CustomEvent<{
+          profile: Pc98MachineProfile;
+          soundBoard: Pc98SoundBoard;
+          scanlines24k: boolean;
+        }>
+      ).detail;
+      this.pc98Config = resolvePc98RuntimeConfig({ profile, soundBoard, scanlines24k });
+      void this.opfs.saveJson(PC98_CONFIG_STORAGE_KEY, this.pc98Config);
+      this.workerClient?.setPc98Profile(
+        this.pc98Config.profile,
+        this.pc98Config.soundBoard,
+        this.pc98Config.scanlines24k,
+      );
+      this.toolbarEl.update({ pc98Config: this.pc98Config });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        pc98Config: this.pc98Config,
+      });
+      void this.refreshStoragePanel();
+      const label =
+        this.pc98Config.profile === "pc9801vm"
+          ? "PC-9801VM"
+          : this.pc98Config.profile === "pc9801vx"
+            ? "PC-9801VX"
+            : "PC-9821";
+      this.toast.show(
+        `${label} · Sound ${this.pc98Config.soundBoard.toUpperCase()}${this.pc98Config.scanlines24k ? " · 24 kHz scanlines ON" : ""}.`,
+        "info",
+        2400,
+      );
+    });
     this.root.addEventListener("wmul:md-region-change", (ev) => {
       const { region } = (ev as CustomEvent<{ region: MdRegion }>).detail;
       this.mdConfig = { ...this.mdConfig, region };
@@ -1749,7 +1869,8 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:kbd-capture-toggle", (ev) => {
       const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
       this.input.setKeyboardCapture(enabled);
-      const targetName = this.systemSlug === "pc88" ? "PC-8801" : "MSX";
+      const targetName =
+        this.systemSlug === "pc98" ? "PC-98" : this.systemSlug === "pc88" ? "PC-8801" : "MSX";
       const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         enabled
@@ -1844,6 +1965,31 @@ export class WasmulatorApp {
       const info = this.pc88DiskInfoBySlot.get(slotId);
       const label = formatPc88SubDiskOptionLabel(diskIndex, info?.diskNames[diskIndex]);
       this.toast.show(`Floppy Drive ${slotId + 1} switched to ${label}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:pc98-select-disk", (ev) => {
+      const { slotId, diskIndex } = (
+        ev as CustomEvent<{ slotId: number; diskIndex: number }>
+      ).detail;
+      this.workerClient?.selectPc98Disk(slotId, diskIndex);
+      const info = this.pc98DiskInfoBySlot.get(slotId);
+      const label = formatPc98SubDiskOptionLabel(diskIndex, info?.diskNames[diskIndex]);
+      this.toast.show(`Floppy Drive ${slotId + 1} (FDD${slotId}) switched to ${label}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:pc98-reset-cow-overlay", async (ev) => {
+      const { slotId } = (ev as CustomEvent<{ slotId: number }>).detail;
+      if (this.readOnlyConflict) {
+        this.toast.show("Cannot reset CoW overlay while in Read-Only Lock Conflict mode.", "warn");
+        return;
+      }
+      const hddInfo = this.mountedSlots.get(slotId);
+      if (hddInfo) {
+        await this.opfs.deleteCowOverlay(hddInfo.opfsKey);
+        hddInfo.dirty = false;
+      }
+      this.dirtyFloppySlots.delete(slotId);
+      this.workerClient?.resetPc98CowOverlay(slotId, hddInfo?.name);
+      this.toast.show("Reset PC-98 HDD0 CoW OPFS overlay back to clean base image.", "info", 2800);
+      await this.refreshStoragePanel();
     });
 
     // Storage / SaveState / OPFS events
@@ -2000,6 +2146,10 @@ export class WasmulatorApp {
     this.mountedSlots.clear();
     this.dirtyFloppySlots.clear();
     this.pc88DiskInfoBySlot.clear();
+    this.pc98DiskInfoBySlot.clear();
+    this.pc98CowStats = null;
+    this.pc98JitStats = null;
+    this.pc98LastVideoHeight = 0;
     this.cassetteStatus = null;
     this.currentFile = null;
     this.currentMediaName = null;
@@ -2050,6 +2200,10 @@ export class WasmulatorApp {
     this.mountedSlots.delete(slotId);
     this.dirtyFloppySlots.delete(slotId);
     this.pc88DiskInfoBySlot.delete(slotId);
+    this.pc98DiskInfoBySlot.delete(slotId);
+    if (this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+      this.pc98CowStats = null;
+    }
     if (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) {
       this.mountedSlots.delete(SNES_MEDIA_SLOT.SRAM);
       this.dirtyFloppySlots.delete(SNES_MEDIA_SLOT.SRAM);
@@ -2133,6 +2287,7 @@ export class WasmulatorApp {
     const isPsxMc =
       this.systemSlug === "psx" &&
       (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
+    const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
     if (
       !bytes &&
@@ -2160,12 +2315,15 @@ export class WasmulatorApp {
                         ? "No Mega Drive SRAM / EEPROM save data available to export."
                         : isSmsSave
                           ? "No SMS / Game Gear SRAM / EEPROM save data available to export."
-                          : "No disk image data available to export.",
+                          : isPc98Hdd
+                            ? "No PC-98 CoW HDD overlay data available to export."
+                            : "No disk image data available to export.",
         "warn",
       );
       return;
     }
     const baseStem = (
+      (isPc98Hdd ? slotInfo?.name : undefined) ??
       this.currentMediaName ??
       (isNdsSave
         ? "nds-save"
@@ -2181,21 +2339,26 @@ export class WasmulatorApp {
                   ? "md-save"
                   : isSmsSave
                     ? "sms-save"
-                    : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|sms|gg|sg)$/i, "");
-    const name =
-      slotInfo?.name ??
-      (isSnesSram || isMdSave
-        ? `${baseStem}.srm`
-        : isPceBram
-          ? `${baseStem}.brm`
-          : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave
-            ? `${baseStem}.sav`
-            : isPsxMc
-              ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
-              : this.systemSlug === "pc88"
-                ? `pc88-drive${slotId + 1}.d88`
-                : `msx-slot${slotId}.dsk`);
+                    : isPc98Hdd
+                      ? "pc98-hdd0"
+                      : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|sms|gg|sg|hdi|nhd|thd)$/i, "");
+    const name = isPc98Hdd
+      ? `${baseStem}.wcov`
+      : (slotInfo?.name ??
+        (isSnesSram || isMdSave
+          ? `${baseStem}.srm`
+          : isPceBram
+            ? `${baseStem}.brm`
+            : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave
+              ? `${baseStem}.sav`
+              : isPsxMc
+                ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
+                : this.systemSlug === "pc88"
+                  ? `pc88-drive${slotId + 1}.d88`
+                  : this.systemSlug === "pc98"
+                    ? `pc98-fdd${slotId}.fdi`
+                    : `msx-slot${slotId}.dsk`));
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
   }
@@ -2217,6 +2380,10 @@ export class WasmulatorApp {
     this.mountedSlots.clear();
     this.dirtyFloppySlots.clear();
     this.pc88DiskInfoBySlot.clear();
+    this.pc98DiskInfoBySlot.clear();
+    this.pc98CowStats = null;
+    this.pc98JitStats = null;
+    this.pc98LastVideoHeight = 0;
     this.cassetteStatus = null;
     this.opl4WavebankLoaded = false;
     this.currentFile = null;
@@ -2273,7 +2440,8 @@ export class WasmulatorApp {
       await this.acquireSaveLock(this.currentMediaKey);
     }
 
-    const opfsKey = `${this.systemSlug}-dsk-${name}`;
+    const isPc98Hdd = this.systemSlug === "pc98" && targetSlot === PC98_MEDIA_SLOT.HDD0;
+    const opfsKey = isPc98Hdd ? pc98CowOverlayKey(name) : `${this.systemSlug}-dsk-${name}`;
     this.mountedSlots.set(targetSlot, {
       slotId: targetSlot,
       name,
@@ -2427,9 +2595,28 @@ export class WasmulatorApp {
       this.currentFile = file;
     }
 
-    const opfsKey = `${this.systemSlug}-dsk-${file.name}`;
-    if (isWritable) {
-      // Restore previously persisted writable .dsk image from OPFS if present
+    const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
+    const opfsKey = isPc98Hdd
+      ? pc98CowOverlayKey(file.name)
+      : `${this.systemSlug}-dsk-${file.name}`;
+    if (isPc98Hdd) {
+      // Stream base HDD (>64 MiB FileReaderSync or <=64 MiB RAM) directly in Worker without
+      // duplicating the immutable base HDD into OPFS; worker auto-restores sparse WCOV overlay.
+      this.workerClient?.mountMediaFile(slotId, file, true);
+      if (autoBootReset) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: file.size,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+    } else if (isWritable) {
+      // Restore previously persisted writable .dsk/.d88/.fdi image from OPFS if present
       const persisted = await this.opfs.readFloppyImage(opfsKey);
       const bytes = persisted ?? new Uint8Array(await file.arrayBuffer());
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
@@ -2845,6 +3032,12 @@ export class WasmulatorApp {
     const bytes = await this.workerClient.flushMediaSlot(slotId, reason);
     if (!bytes) return;
     try {
+      if (this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+        await this.opfs.writeCowOverlay(info.opfsKey, bytes);
+        info.dirty = false;
+        this.dirtyFloppySlots.delete(slotId);
+        return;
+      }
       if (
         this.systemSlug === "psx" &&
         (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1)
@@ -2935,6 +3128,7 @@ export class WasmulatorApp {
       psxVideoOptions: this.psxConfig.videoOptions,
       pceConfig: this.pceConfig,
       pc88Config: this.pc88Config,
+      pc98Config: this.pc98Config,
       mdConfig: this.mdConfig,
       smsConfig: this.smsConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
@@ -3052,6 +3246,17 @@ export class WasmulatorApp {
         this.pc88Config.profile,
         this.pc88Config.mode,
         this.pc88Config.scanlines200,
+      );
+      if (shouldResetAfterOpfsFirmwareAutoMount(descriptor.slug, mountedByoCount)) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+      }
+    } else if (descriptor.slug === "pc98") {
+      this.toolbarEl.update({ pc98Config: this.pc98Config });
+      this.workerClient?.setPc98Profile(
+        this.pc98Config.profile,
+        this.pc98Config.soundBoard,
+        this.pc98Config.scanlines24k,
       );
       if (shouldResetAfterOpfsFirmwareAutoMount(descriptor.slug, mountedByoCount)) {
         this.pendingBiosHardReset = false;
@@ -3184,6 +3389,7 @@ export class WasmulatorApp {
       psxVideoOptions: this.psxConfig.videoOptions,
       pceConfig: this.pceConfig,
       pc88Config: this.pc88Config,
+      pc98Config: this.pc98Config,
       mdConfig: this.mdConfig,
       smsConfig: this.smsConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
@@ -3251,7 +3457,10 @@ export class WasmulatorApp {
 
     const mountedView = new Map<number, MountedMediaSlotInfo>();
     for (const [slotId, info] of this.mountedSlots.entries()) {
-      const diskInfo = this.pc88DiskInfoBySlot.get(slotId);
+      const diskInfo =
+        this.systemSlug === "pc98"
+          ? this.pc98DiskInfoBySlot.get(slotId)
+          : this.pc88DiskInfoBySlot.get(slotId);
       mountedView.set(slotId, {
         slotId,
         name: info.name,
@@ -3287,6 +3496,9 @@ export class WasmulatorApp {
       psxControllerMode: this.systemSlug === "psx" ? this.psxConfig.controllerMode : null,
       pceProfile: this.systemSlug === "pce" ? this.pceConfig.hardwareProfile : null,
       pc88Config: this.systemSlug === "pc88" ? this.pc88Config : null,
+      pc98Config: this.systemSlug === "pc98" ? this.pc98Config : null,
+      pc98CowStats: this.systemSlug === "pc98" ? this.pc98CowStats : null,
+      pc98JitStats: this.systemSlug === "pc98" ? this.pc98JitStats : null,
       mdRegion: this.systemSlug === "md" ? this.mdConfig.region : null,
       smsProfile: this.systemSlug === "sms" ? this.smsConfig.profile : null,
       stateSlots,
@@ -3309,6 +3521,36 @@ export class WasmulatorApp {
     }
     if (ev.cassetteStatus) {
       this.cassetteStatus = ev.cassetteStatus;
+    }
+    if (this.systemSlug === "pc98") {
+      if (ev.pc98CowStats !== undefined) {
+        this.pc98CowStats = ev.pc98CowStats;
+      }
+      if (ev.pc98JitStats !== undefined) {
+        this.pc98JitStats = ev.pc98JitStats;
+      }
+      if (
+        typeof ev.videoHeight === "number" &&
+        ev.videoHeight > 0 &&
+        ev.videoHeight !== this.pc98LastVideoHeight
+      ) {
+        this.pc98LastVideoHeight = ev.videoHeight;
+        const fps = ev.videoHeight >= PC98_DISPLAY_HEIGHT_31K ? PC98_FPS_31KHZ : PC98_FPS_24KHZ;
+        if (
+          this.descriptor.nativeFpsNum !== fps.num ||
+          this.descriptor.nativeFpsDen !== fps.den
+        ) {
+          this.descriptor = {
+            ...this.descriptor,
+            nativeFpsNum: fps.num,
+            nativeFpsDen: fps.den,
+          };
+          this.pacer.updateConfig({
+            nativeFpsNum: fps.num,
+            nativeFpsDen: fps.den,
+          });
+        }
+      }
     }
     let needsFlush = false;
     if (ev.batteryDirty && !this.readOnlyConflict) {
@@ -3396,6 +3638,9 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "pc88") {
           promptEl.textContent =
             "Drop a .d88 / .d77 / .t88 / .cmt file here or click Open ROM";
+        } else if (this.systemSlug === "pc98") {
+          promptEl.textContent =
+            "Drop a .fdi / .d88 / .hdi / .nhd / .iso image here or click Open ROM";
         } else if (this.systemSlug === "md") {
           promptEl.textContent =
             "Drop a .md / .gen / .smd Mega Drive ROM here or click Open ROM";

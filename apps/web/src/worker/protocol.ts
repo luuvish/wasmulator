@@ -27,6 +27,12 @@ import type {
   Pc88DiskSlotInfo,
   Pc88MachineProfile,
   Pc88RuntimeConfig,
+  Pc98CowStats,
+  Pc98DiskSlotInfo,
+  Pc98JitStats,
+  Pc98MachineProfile,
+  Pc98RuntimeConfig,
+  Pc98SoundBoard,
   PceHardwareProfile,
   PcePadConfig,
   PceRuntimeConfig,
@@ -100,6 +106,15 @@ export type MainToWorkerMessage =
       scanlines200: boolean;
     }
   | { type: "pc88-select-disk"; slotId: number; diskIndex: number }
+  | {
+      type: "set-pc98-profile";
+      profile: Pc98MachineProfile;
+      soundBoard: Pc98SoundBoard;
+      scanlines24k: boolean;
+    }
+  | { type: "pc98-select-disk"; slotId: number; diskIndex: number }
+  | { type: "pc98-import-cow-overlay"; slotId: number; bytes: Uint8Array }
+  | { type: "pc98-reset-cow-overlay"; slotId: number; imageName?: string }
   | { type: "set-snes-region"; region: SnesRegion }
   | { type: "set-snes-video-options"; options: SnesVideoOptions }
   | { type: "set-snes-mouse-port"; port: SnesMousePort }
@@ -198,6 +213,9 @@ export type WorkerToMainMessage =
       psxConfig?: PsxRuntimeConfig;
       pceConfig?: PceRuntimeConfig;
       pc88Config?: Pc88RuntimeConfig;
+      pc98Config?: Pc98RuntimeConfig;
+      pc98CowStats?: Pc98CowStats | null;
+      pc98JitStats?: Pc98JitStats | null;
       mdConfig?: MdRuntimeConfig;
       smsConfig?: SmsRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
@@ -234,6 +252,8 @@ export type WorkerToMainMessage =
       psp3dScale?: Psp3dScale;
       psx3dScale?: Psx3dScale;
       pspUtilityDialog?: PspUtilityDialogRequest;
+      pc98CowStats?: Pc98CowStats | null;
+      pc98JitStats?: Pc98JitStats | null;
     }
   | { type: "step-skipped"; rewindStats?: RewindStats }
   | { type: "shader-result"; result: ShaderApplyResult }
@@ -276,6 +296,24 @@ export type WorkerToMainMessage =
   | {
       type: "pc88-disk-info";
       info: Pc88DiskSlotInfo;
+    }
+  | {
+      type: "pc98-profile-updated";
+      profile: Pc98MachineProfile;
+      soundBoard: Pc98SoundBoard;
+      scanlines24k: boolean;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "pc98-disk-info";
+      info: Pc98DiskSlotInfo;
+    }
+  | {
+      type: "pc98-cow-stats";
+      stats: Pc98CowStats;
     }
   | {
       type: "snes-region-updated";

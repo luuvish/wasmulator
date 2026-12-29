@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: MIT
 // <wmul-toolbar> Web Component: system picker, ROM open, playback/FF/Rewind controls, quick states, panel drawer tabs.
 
-import { SYSTEM_SLUGS, type SystemSlug } from "../../abi/types.js";
+import {
+  DEFAULT_PC98_RUNTIME_CONFIG,
+  SYSTEM_SLUGS,
+  type Pc98MachineProfile,
+  type Pc98RuntimeConfig,
+  type Pc98SoundBoard,
+  type SystemSlug,
+} from "../../abi/types.js";
 import type { FastForwardMode, RewindMode } from "../../pacing/frame-pacer.js";
 
 export type PanelTabId = "none" | "display" | "input" | "storage" | "cheats" | "movie";
@@ -25,6 +32,7 @@ export interface ToolbarState {
   liveMicActive: boolean;
   syntheticBlowActive: boolean;
   lidClosed: boolean;
+  pc98Config?: Pc98RuntimeConfig;
 }
 
 export class WmulToolbarElement extends HTMLElement {
@@ -47,6 +55,7 @@ export class WmulToolbarElement extends HTMLElement {
     liveMicActive: false,
     syntheticBlowActive: false,
     lidClosed: false,
+    pc98Config: { ...DEFAULT_PC98_RUNTIME_CONFIG },
   };
 
   private rendered = false;
@@ -85,7 +94,9 @@ export class WmulToolbarElement extends HTMLElement {
                 ? "Mega Drive"
                 : slug === "sms"
                   ? "SMS / Game Gear"
-                  : slug.toUpperCase();
+                  : slug === "pc98"
+                    ? "PC-9801 / 9821"
+                    : slug.toUpperCase();
       return `<option value="${slug}">${label}</option>`;
     }).join("");
 
@@ -102,6 +113,20 @@ export class WmulToolbarElement extends HTMLElement {
           <span class="wmul-brand-name">wasmulator</span>
           <span class="wmul-badge" data-el="core-badge">Test Pattern</span>
           <select class="wmul-select" data-el="system" aria-label="Target System">${sysOptions}</select>
+          <div class="wmul-toolbar-group" data-el="pc98-toolbar-controls" hidden>
+            <select class="wmul-select" data-el="pc98-tb-profile" aria-label="PC-98 Machine Profile" title="PC-98 Machine Profile">
+              <option value="pc9801vm">VM (V30)</option>
+              <option value="pc9801vx">VX (286)</option>
+              <option value="pc9821">PC-9821 (386+PEGC)</option>
+            </select>
+            <select class="wmul-select" data-el="pc98-tb-sound" aria-label="PC-98 Sound Board" title="PC-98 Sound Board">
+              <option value="auto">Sound: Auto</option>
+              <option value="26k">Sound: 26K</option>
+              <option value="86">Sound: 86</option>
+              <option value="86-cs4231">Sound: 86+CS4231</option>
+            </select>
+            <button type="button" class="wmul-btn" data-el="pc98-tb-scanlines" title="Toggle 24 kHz CRT Scanlines">24kHz</button>
+          </div>
           <button type="button" class="wmul-btn wmul-btn--accent" data-action="open-rom">Open ROM</button>
         </div>
 
@@ -141,6 +166,33 @@ export class WmulToolbarElement extends HTMLElement {
     this.querySelector<HTMLSelectElement>('[data-el="system"]')?.addEventListener("change", (ev) => {
       const slug = (ev.target as HTMLSelectElement).value as SystemSlug;
       this.emit("wmul:system-change", { systemSlug: slug });
+    });
+
+    const emitPc98ToolbarConfig = (patch: Partial<Pc98RuntimeConfig>): void => {
+      const cur = this.state.pc98Config ?? DEFAULT_PC98_RUNTIME_CONFIG;
+      const next: Pc98RuntimeConfig = {
+        profile: patch.profile ?? cur.profile,
+        soundBoard: patch.soundBoard ?? cur.soundBoard,
+        scanlines24k: patch.scanlines24k ?? cur.scanlines24k,
+      };
+      this.state = { ...this.state, pc98Config: next };
+      this.emit("wmul:pc98-profile-change", next);
+      this.syncDom();
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="pc98-tb-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as Pc98MachineProfile;
+      emitPc98ToolbarConfig({ profile });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="pc98-tb-sound"]')?.addEventListener("change", (ev) => {
+      const soundBoard = (ev.target as HTMLSelectElement).value as Pc98SoundBoard;
+      emitPc98ToolbarConfig({ soundBoard });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="pc98-tb-scanlines"]')?.addEventListener("click", () => {
+      const cur = this.state.pc98Config ?? DEFAULT_PC98_RUNTIME_CONFIG;
+      emitPc98ToolbarConfig({ scanlines24k: !cur.scanlines24k });
     });
 
     this.querySelector<HTMLSelectElement>('[data-el="ff"]')?.addEventListener("change", (ev) => {
@@ -227,7 +279,27 @@ export class WmulToolbarElement extends HTMLElement {
       quickSaveBtn.title =
         this.state.systemSlug === "pc88"
           ? "Quick Save Slot 1 (F6; F5 passes through to PC-8801)"
-          : "Quick Save Slot 1 (F5)";
+          : this.state.systemSlug === "pc98"
+            ? "Quick Save Slot 1 (F6; F5 passes through to PC-98)"
+            : "Quick Save Slot 1 (F5)";
+    }
+
+    const pc98Controls = this.querySelector<HTMLElement>('[data-el="pc98-toolbar-controls"]');
+    if (pc98Controls) {
+      const isPc98 = this.state.systemSlug === "pc98";
+      pc98Controls.hidden = !isPc98;
+      if (isPc98) {
+        const cfg = this.state.pc98Config ?? DEFAULT_PC98_RUNTIME_CONFIG;
+        const profEl = this.querySelector<HTMLSelectElement>('[data-el="pc98-tb-profile"]');
+        if (profEl) profEl.value = cfg.profile;
+        const sndEl = this.querySelector<HTMLSelectElement>('[data-el="pc98-tb-sound"]');
+        if (sndEl) sndEl.value = cfg.soundBoard;
+        const scanBtn = this.querySelector<HTMLButtonElement>('[data-el="pc98-tb-scanlines"]');
+        if (scanBtn) {
+          scanBtn.classList.toggle("is-active", cfg.scanlines24k);
+          scanBtn.textContent = cfg.scanlines24k ? "24kHz ON" : "24kHz";
+        }
+      }
     }
 
     const kbdBtn = this.querySelector<HTMLButtonElement>('[data-el="kbd-btn"]');
@@ -238,7 +310,9 @@ export class WmulToolbarElement extends HTMLElement {
       kbdBtn.title =
         this.state.systemSlug === "pc88"
           ? "Capture Keyboard Matrix (Ctrl+Shift+K / Shift+Esc to release; Esc sends PC-88 ESC)"
-          : "Capture Keyboard Matrix (Ctrl+Shift+K / Esc to release)";
+          : this.state.systemSlug === "pc98"
+            ? "Capture Keyboard Matrix (Ctrl+Shift+K / Shift+Esc to release; Esc sends PC-98 ESC)"
+            : "Capture Keyboard Matrix (Ctrl+Shift+K / Esc to release)";
     }
 
     const mouseBtn = this.querySelector<HTMLButtonElement>('[data-el="mouse-btn"]');
@@ -253,7 +327,9 @@ export class WmulToolbarElement extends HTMLElement {
             ? "Lock MSX Mouse (Pointer Lock)"
             : this.state.systemSlug === "pc88"
               ? "Lock PC-8801 Bus Mouse (Pointer Lock)"
-              : "Lock Mouse (Pointer Lock)";
+              : this.state.systemSlug === "pc98"
+                ? "Lock PC-98 Bus Mouse (Pointer Lock)"
+                : "Lock Mouse (Pointer Lock)";
     }
 
     const isNds = this.state.systemSlug === "nds";
