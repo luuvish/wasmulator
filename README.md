@@ -2,7 +2,7 @@
 
 **wasmulator** is a clean-room, MIT-licensed, performance-first multi-system emulation platform written in Rust for **Web (WebAssembly)** and **CLI** environments.
 
-> **Status**: Phase 1 Complete (Core Platform, Web/CLI/TUI & NES 20+ Mappers) · Phase 2 Complete (MSX1 / MSX2 / MSX2+ Max v1, Shared Silicon, Korean 2-bulsik & Open Verification) · Phase 3 Active (SNES 65C816, Scanline PPU Modes 0–7 & Pseudo-HiRes, SPC700/S-DSP, All 9 v1 Coprocessors, Open Verification & Web/CLI Integration).
+> **Status**: Phase 1 Complete (Core Platform, Web/CLI/TUI & NES 20+ Mappers) · Phase 2 Complete (MSX1 / MSX2 / MSX2+ Max v1, Shared Silicon, Korean 2-bulsik & Open Verification) · Phase 3 Complete (SNES 65C816, Scanline PPU Modes 0–7 & Pseudo-HiRes, SPC700/S-DSP & All 9 v1 Coprocessors) · Phase 4 Active (NDS Dual-CPU ARM946E-S + ARM7TDMI, Dual-Screen 2D, `1×–4×` Hardware 3D `SHADER_NDS_3D` & `DISPCAPCNT` Virtual RTT, Touch/Mic, >64 MiB `FileReaderSync` + Pin to OPFS, Clean-Room HLE BIOS + Optional BYO BIOS/Firmware).
 
 ## Core Principles
 
@@ -56,48 +56,50 @@ Install the local compliance pre-commit hook before making any commits:
 npm --prefix apps/web run build:wasm:nes
 npm --prefix apps/web run build:wasm:msx
 npm --prefix apps/web run build:wasm:snes
+npm --prefix apps/web run build:wasm:nds
 npm --prefix apps/web run dev
 ```
 
-### Fetch Open Test Suites & Run Phase 3 SNES Verification
+### Fetch Open Test Suites & Run Phase 4 NDS Verification
 
 All open-source CPU vectors and hardware test ROMs are pinned by SHA-256 in [`tests/fetch-suites.toml`](tests/fetch-suites.toml) and downloaded on demand into git-ignored `local/test-suites/`:
 
 ```bash
-# Fetch & verify SNES open test assets (SingleStepTests/65816, SingleStepTests/spc700,
-# gilyon/snes-tests, undisbeliever/snes-test-roms)
-python3 tools/test-fetch/fetch-suites.py --system snes
-python3 tools/test-fetch/fetch-suites.py --system snes --verify-only
+# Fetch & verify NDS open test assets (SingleStepTests/ARM7TDMI, jsmolka/gba-tests,
+# Jaklyy/polyrastertest); prior systems use --system nes|msx|snes
+python3 tools/test-fetch/fetch-suites.py --system nds
+python3 tools/test-fetch/fetch-suites.py --system nds --verify-only
 
-# Tier 1: WDC 65C816 & Sony SPC700 SingleStepTests + all 9 v1 SNES coprocessors & system tests
-cargo test -p wasmulator-cpu-65816 --release
-cargo test -p wasmulator-cpu-spc700 --release
-cargo test -p wasmulator-snes-coproc --release
-cargo test -p wasmulator-snes --release
+# Tier 1: ARM7TDMI SingleStepTests + ARMv5TE CPU tests & full NDS hardware engine suite
+cargo test -p wasmulator-cpu-arm --release
+cargo test -p wasmulator-nds --release
 
-# Tier 2: Declarative SNES ROM suite + SaveState/Rewind determinism checks
-cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/snes.toml
+# Tier 2: Declarative NDS ROM suite + SaveState/Rewind determinism checks
+cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/nds.toml
 ```
 
-### SNES CLI, TUI & Benchmark Examples
+### NDS CLI, TUI & Benchmark Examples
 
 ```bash
-# Headless run with frame/audio dump or deterministic movie replay
-cargo run --release -p wasmulator-cli -- run --system snes \
-  --media local/test-suites/snes/gilyon-snes-tests/cputest/cputest-basic.sfc \
-  --frames 180 --dump-frame out/snes.png
+# Headless run with dual-screen frame/audio dump or deterministic movie replay
+cargo run --release -p wasmulator-cli -- run --system nds \
+  --media local/test-suites/nds/polyrastertest/polyrastertest.nds \
+  --frames 180 --dump-frame out/nds.png
 
-# Full Terminal TUI (auto-detected Kitty / Sixel / Half-Block + 65C816/SPC700/PPU inspector)
-cargo run --release -p wasmulator-cli -- tui --system snes \
-  --media local/test-suites/snes/gilyon-snes-tests/cputest/cputest-basic.sfc
+# Full Terminal TUI (auto-detected Kitty / Sixel / Half-Block + ARM9/ARM7/VRAM/3D inspector)
+cargo run --release -p wasmulator-cli -- tui --system nds \
+  --media local/test-suites/nds/polyrastertest/polyrastertest.nds
 
-# Native headless throughput benchmark (Phase 3 CLI budget: >= 10x realtime / >= 600 FPS)
-cargo run --release -p wasmulator-cli -- bench --system snes \
-  --media local/test-suites/snes/gilyon-snes-tests/cputest/cputest-basic.sfc \
+# Native headless throughput benchmark (Phase 4 CLI budget: >= 5.0x realtime / >= 300 FPS)
+cargo run --release -p wasmulator-cli -- bench --system nds \
+  --media local/test-suites/nds/polyrastertest/polyrastertest.nds \
   --frames 1200 --warmup 120
 ```
 
-> **Optional BYO uPD77C25 DSP LLE**: All 9 v1 SNES enhancement chips (`DSP-1/1B`, `DSP-2`, `DSP-3`, `DSP-4`, `SuperFX/GSU 1 & 2`, `SA-1`, `Cx4`, `S-DD1`, `OBC1`) run out of the box using clean-room HLE/native implementations with **zero proprietary firmware required**. Users who own local uPD77C25 DSP firmware dumps may optionally mount them for LLE execution via browser OPFS firmware slots or CLI `--bios` flags (`snes-dsp1`, `snes-dsp1b`, `snes-dsp2`, `snes-dsp3`, `snes-dsp4`), e.g. `--bios snes-dsp1=/path/to/dsp1.bin`.
+> **NDS Clean-Room HLE BIOS, Zero Blowfish Keys, Optional BYO BIOS/Firmware & >64 MiB Streaming**:
+> - **Clean-Room HLE BIOS**: Direct-boot execution and documented SWI math/decompression calls run out of the box with **zero proprietary BIOS/firmware or Blowfish keytables committed to Git**. Encrypted Secure Area ROMs require user-supplied local dumps mounted via browser OPFS firmware slots or CLI `--firmware`/`--bios` flags (`nds-bios7`, `nds-bios9`, `nds-firmware`), e.g. `--firmware nds-bios7=/path/to/bios7.bin --firmware nds-bios9=/path/to/bios9.bin --firmware nds-firmware=/path/to/firmware.bin`.
+> - **Dual-Screen, `1×–4×` Hardware 3D & Virtual RTT**: WebGPU (primary) and WebGL2 (fallback) run dedicated `SHADER_NDS_3D` pipelines (W-buffering, toon/highlight tables, edge marking, fog, shadow volumes, `1×–4×` internal scaling) and track `DISPCAPCNT` captures as GPU→GPU Virtual Render Targets with Stacked/Side-by-Side/Hybrid layouts, hinge-gap (px) & LCD gamma toggles, Display 1 absolute touch, and Microphone (Web Audio + push-to-blow fallback).
+> - **Large ROMs (>64 MiB)**: ROMs `> 64 MiB` (up to 512 MiB) stream instantaneously at 0 s startup via Worker `FileReaderSync` + 64 KiB Rust LRU cache, with optional **Pin to OPFS** (`SyncAccessHandle`) for persistent offline access. (Prior-phase optional BYO firmware slots such as SNES uPD77C25 `snes-dsp1`–`snes-dsp4` and MSX C-BIOS/BYO-BIOS remain supported identically.)
 
 ---
 
@@ -105,7 +107,7 @@ cargo run --release -p wasmulator-cli -- bench --system snes \
 
 **wasmulator**는 **MIT 라이선스**와 **엄격한 클린룸 원칙** 아래 Rust로 개발하는 **성능 우선 멀티 플랫폼 에뮬레이터(Web WASM + CLI/TUI)**입니다.
 
-- **현재 진행 현황**: **Phase 1(NES 20+ 매퍼)** 및 **Phase 2(MSX1/2/2+·한국형 2벌식·Y8950/OPL4)** 완료 후, **Phase 3(SNES)** 진행 중 — WDC 65C816, 스캔라인 PPU(Mode 0–7·Pseudo-HiRes 블렌딩·Bob/Weave 디인터레이싱), Sony SPC700/S-DSP(8채널 BRR·가우시안 보간·8-tap FIR 에코), SNES 마우스, 그리고 **v1 확장칩 9종 전체(`DSP-1~4` 클린룸 HLE 기본 + 선택적 로컬 BYO uPD77C25 LLE 슬롯, `SuperFX 1/2`, `SA-1`, `Cx4`, `S-DD1`, `OBC1`)**와 오픈 테스트 스위트(`SingleStepTests/65816·spc700`, `gilyon/snes-tests`, `undisbeliever/snes-test-roms`)를 지원합니다.
+- **현재 진행 현황**: **Phase 1(NES 20+ 매퍼)**, **Phase 2(MSX1/2/2+·한국형 2벌식·Y8950/OPL4)**, **Phase 3(SNES 65C816·SPC700·확장칩 9종 전체)** 완료 후, **Phase 4(NDS)** 진행 중 — 듀얼 CPU(`ARM946E-S` 67 MHz + `ARM7TDMI` 33.5 MHz), 듀얼 스크린 2D(Engine A/B) 및 **`1×–4×` 하드웨어 3D(`SHADER_NDS_3D`·W-버퍼링)**·GPU→GPU **`DISPCAPCNT` Virtual RTT**, 16채널 오디오, Display 1 절대좌표 터치·마이크(라이브/합성 바람), **>64 MiB `FileReaderSync` 즉시 스트리밍 + OPFS 고정(Pin)**, 로컬 루프백 Wi-Fi 스텁, Action Replay DS(ARDS) 치트, **클린룸 HLE BIOS 기본(Blowfish 암호키 0개, 선택적 로컬 BYO `nds-bios7`/`nds-bios9`/`nds-firmware`)**, 그리고 오픈 테스트 스위트(`SingleStepTests/ARM7TDMI`, `jsmolka/gba-tests`, `Jaklyy/polyrastertest`)를 지원합니다.
 - **대상 기종 (v1, Phase별 단일 엄격 게이트)**: `NES`(20+ 매퍼·MMC5 포함) → `MSX1/2/2+`(V9958·한국형 한글/2벌식·`.cas`·Y8950·OPL4 포함) → `SNES`(9종 확장칩: `DSP-1~4`·SuperFX·SA-1·Cx4·S-DD1·OBC1) → `NDS`(HLE/BYO-BIOS·WebGPU/WebGL2 1×~4× 3D·로컬 루프백 Wi-Fi 스텁) → `PSP`(2단계 CPU/WASM-JIT·HLE `sce*`·1×~4× GU 3D·UMD OPFS 스트리밍·비동기 WebCodecs).
 - **공통 플랫폼 기능 (v1)**: WebGPU 우선 + WebGL2 폴백(기종 전용 3D 셰이더, 내장 4종 + `.wshader.json` 커스텀 셰이더), SAB + Transferable 이중 모드, 16-tap+ SIMD Sinc 오디오 DRC, 전 기종 실시간 Rewind(Dirty-Page XOR 델타+`lz4`), 결정론적 입력 무비(`.wmov`), 범용 메모리 치트 엔진, 로컬 2P & 중립 SVG 가상 터치 컨트롤러, 풀 터미널 TUI(`wasmulator tui`) + GDB-stub.
 - **저작권·상표권 엄수**: 저장소에 상용 ROM, BIOS, 폰트, 암호화 키(PSP Kirk / NDS Blowfish)를 일절 포함하지 않으며, 모든 소스 파일의 `SPDX-License-Identifier: MIT` 헤더와 `cargo-deny`/npm 허용 라이선스·CycloneDX SBOM을 자동 검수합니다.

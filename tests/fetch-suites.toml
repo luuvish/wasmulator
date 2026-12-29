@@ -1994,3 +1994,225 @@ expected_files = [
   "scpu-a-dma-bug-two-regs.sfc",
 ]
 sha256 = "00945927bee494317663accaeb21d854b6cdfef674813e6c119877a8eeacb1c4"
+
+# =============================================================================
+# Phase 4 — NDS Open Test Suites (ARM7TDMI Vectors, ARM/Thumb ROMs & GX 3D)
+# =============================================================================
+#
+# Tier 1: Silicon / CPU Single-Step Instruction Test Vectors (ARM7TDMI / ARMv4T)
+# Upstream commit: SingleStepTests/ARM7TDMI @ e3097d88d428752736b949d94c094d5da50f0db6
+# Curated 20-file `.json.bin` suite (~400,000 exact ARM + Thumb instruction
+# vectors) covering ARM data processing (immediate/shifted/register-shifted),
+# MUL/MLA/MULL/MLAL, B/BL/BX, LDR/STR/LDRH/STRH/LDRSB/LDRSH, LDM/STM, MRS/MSR,
+# SWP, and Thumb data-processing, high-reg ops, load/store, PUSH/POP, LDM/STM,
+# and BL suffix.
+# =============================================================================
+
+[[suites]]
+id = "single-step-arm7tdmi"
+system = "nds"
+tier = 1
+description = "SingleStepTests/ARM7TDMI binary instruction-by-instruction vectors for ARMv4T ARM and Thumb CPU (v1)"
+upstream_repo = "https://github.com/SingleStepTests/ARM7TDMI"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/ARM7TDMI/blob/e3097d88d428752736b949d94c094d5da50f0db6/LICENSE"
+attribution = "SingleStepTests contributors"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-data-proc-immediate"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_data_proc_immediate.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_data_proc_immediate.json.bin"
+sha256 = "1cc79b425f7dd483ca5c3afaed5665922fbbaa17653200465af708564ff5086e"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-data-proc-immediate-shift"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_data_proc_immediate_shift.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_data_proc_immediate_shift.json.bin"
+sha256 = "afadd0d0f1c4a9926b1e5418e76bff5e1056706aff452c1ba5e4c1622c3f7c4b"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-data-proc-register-shift"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_data_proc_register_shift.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_data_proc_register_shift.json.bin"
+sha256 = "542b831c90f93bd739857fd48448806c0e880a8b965e19b0979b6efe26f432ac"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-mul-mla"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_mul_mla.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_mul_mla.json.bin"
+sha256 = "40fd66bd248e7a54cbe4637b8d10f36558f1a78e1b7a689ed31f568f3ee09aa7"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-mull-mlal"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_mull_mlal.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_mull_mlal.json.bin"
+sha256 = "24bbfd810f5d2f833cda25c40577154c8c603a03b0c57b466eaad4f8fe93add5"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-b-bl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_b_bl.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_b_bl.json.bin"
+sha256 = "08a34cf3cce61e88110fafa110a609ec20d1426f6779ac01c052341ffaf59e4a"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-bx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_bx.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_bx.json.bin"
+sha256 = "8b75a2f6166d0fcb4f17ecee0bff0601b59488803a3ef6c87574e36039b1084a"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-ldr-str-immediate-offset"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_ldr_str_immediate_offset.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_ldr_str_immediate_offset.json.bin"
+sha256 = "799154dc74202ef821b5fdf617b4f8057ea97c1ed216509507fbcb99b8cadab2"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-ldrh-strh"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_ldrh_strh.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_ldrh_strh.json.bin"
+sha256 = "6a8c7b909de59e0687097caa9d39fffa6d674af95c534f76fe34e55b48961ee4"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-ldrsb-ldrsh"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_ldrsb_ldrsh.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_ldrsb_ldrsh.json.bin"
+sha256 = "8cd920d3b933deecc70c9988871ee58346448201547d685379066e21c3f64eb6"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-ldm-stm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_ldm_stm.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_ldm_stm.json.bin"
+sha256 = "a8e6d88b18f37cfdbba214a034e8a89760f58fbdf1a7b7c7bf45d76e3599745f"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-mrs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_mrs.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_mrs.json.bin"
+sha256 = "8f2389f06cd794b6c7085b1b87c8df7fa0187791aeba9c5c21b8c934079a10f2"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-msr-reg"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_msr_reg.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_msr_reg.json.bin"
+sha256 = "402131447d908a2eeed5f7bf3315793b963fb3a76b343537de7343914b5ba31c"
+
+[[suites.assets]]
+id = "arm7tdmi-arm-swp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/arm_swp.json.bin"
+dest = "single-step-arm7tdmi/v1/arm_swp.json.bin"
+sha256 = "ce9dc62b94fd5f8ff893c056cc6d24b831869cd1518030395658dcd23566675c"
+
+[[suites.assets]]
+id = "arm7tdmi-thumb-data-proc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/thumb_data_proc.json.bin"
+dest = "single-step-arm7tdmi/v1/thumb_data_proc.json.bin"
+sha256 = "65b91a6abcf5e916c938f34cdeb700061ac198268d15b6564de45b7ba691c581"
+
+[[suites.assets]]
+id = "arm7tdmi-thumb-add-cmp-mov-hi"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/thumb_add_cmp_mov_hi.json.bin"
+dest = "single-step-arm7tdmi/v1/thumb_add_cmp_mov_hi.json.bin"
+sha256 = "e9fd8c961548a11a155c957140f442c5c8c559ca34ef19b1c1df1412f3157dfb"
+
+[[suites.assets]]
+id = "arm7tdmi-thumb-ldr-str-imm-offset"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/thumb_ldr_str_imm_offset.json.bin"
+dest = "single-step-arm7tdmi/v1/thumb_ldr_str_imm_offset.json.bin"
+sha256 = "fcd15247b7846586cc556d72195a92732066bf604b5c35219145ba9690d9f522"
+
+[[suites.assets]]
+id = "arm7tdmi-thumb-push-pop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/thumb_push_pop.json.bin"
+dest = "single-step-arm7tdmi/v1/thumb_push_pop.json.bin"
+sha256 = "877d3a7e6613ffa96a268d82ece29c65501ffdc3a89049f33facdcddf4bb9535"
+
+[[suites.assets]]
+id = "arm7tdmi-thumb-ldm-stm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/thumb_ldm_stm.json.bin"
+dest = "single-step-arm7tdmi/v1/thumb_ldm_stm.json.bin"
+sha256 = "b8032580bbb3c689e1f61de7811780b70d5bb1ba2fde3125c28193f9a8e617a3"
+
+[[suites.assets]]
+id = "arm7tdmi-thumb-bl-suffix"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/e3097d88d428752736b949d94c094d5da50f0db6/v1/thumb_bl_suffix.json.bin"
+dest = "single-step-arm7tdmi/v1/thumb_bl_suffix.json.bin"
+sha256 = "201f027814ee6d0a378d780c34b77a7797bf9f3e830f9da6b044930b3871c166"
+
+# =============================================================================
+# Tier 1: ARM7TDMI Functional Instruction Suite (jsmolka/gba-tests)
+# Upstream commit: jsmolka/gba-tests @ a7113b67e63f83a9b321696ddd7042ccfad6c881
+# =============================================================================
+
+[[suites]]
+id = "nds-jsmolka-arm7"
+system = "nds"
+tier = 1
+description = "jsmolka/gba-tests MIT ARM7TDMI ARM and Thumb instruction verification ROMs"
+upstream_repo = "https://github.com/jsmolka/gba-tests"
+license = "MIT"
+license_url = "https://github.com/jsmolka/gba-tests/blob/a7113b67e63f83a9b321696ddd7042ccfad6c881/LICENSE"
+attribution = "Jakub Smolka (jsmolka)"
+
+[[suites.assets]]
+id = "jsmolka-arm-arm"
+kind = "file"
+url = "https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881/arm/arm.gba"
+dest = "nds/jsmolka-arm7/arm/arm.gba"
+sha256 = "77ee88662552bdc885c1080c0172ff119d54db791bd73b21808cf1ff1fe5b40e"
+
+[[suites.assets]]
+id = "jsmolka-thumb-thumb"
+kind = "file"
+url = "https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881/thumb/thumb.gba"
+dest = "nds/jsmolka-arm7/thumb/thumb.gba"
+sha256 = "b5cb2291df4ab314b31c598acd9bff2ccfa0b38efff29daadfe97422ce369b67"
+
+# =============================================================================
+# Tier 2: Open-Source NDS Hardware & GX 3D Test ROMs (Jaklyy/polyrastertest)
+# Upstream release: Jaklyy/polyrastertest @ v1.0.2-b
+# =============================================================================
+
+[[suites]]
+id = "nds-polyrastertest"
+system = "nds"
+tier = 2
+description = "Jaklyy/polyrastertest v1.0.2-b open-source NDS GX 3D polygon rasterizer hardware test ROM"
+upstream_repo = "https://github.com/Jaklyy/polyrastertest"
+license = "MIT"
+license_url = "https://github.com/Jaklyy/polyrastertest/blob/v1.0.2-b/LICENSE"
+attribution = "Jaklyy / polyrastertest contributors"
+
+[[suites.assets]]
+id = "jaklyy-polyrastertest-v1.0.2-b"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/Jaklyy/polyrastertest/releases/download/v1.0.2-b/polyrastertestv1.0.2-b.zip"
+dest = "nds/polyrastertest"
+strip_components = 1
+extract_prefixes = [
+  "polyrastertest.nds",
+]
+expected_files = [
+  "polyrastertest.nds",
+]
+sha256 = "56f6a80d526808dd7afeb888e3cf5408f1c4e5beb03fe0d92be79a5583c6a6ba"

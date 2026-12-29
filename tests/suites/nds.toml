@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MIT
+# Declarative open-source NDS verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/nds.toml [--filter <name>]
+#
+# All open-source NDS test assets are procured on demand into git-ignored
+# `local/test-suites/` via `python3 tools/test-fetch/fetch-suites.py --system nds`.
+# Zero ROM, proprietary BIOS/firmware, or Blowfish key binaries are committed to Git.
+#
+# Note: Tier 1 CPU suites (`SingleStepTests/ARM7TDMI` 20 `.json.bin` files +
+# `nds-jsmolka-arm7` + ARMv5TE instruction tests) run via
+# `cargo test -p wasmulator-cpu-arm --release`, and full system hardware unit &
+# integration suites (ARM9+ARM7 dual-CPU, dual 2D engines, GX 3D `WGP1` command
+# buffer, `DISPCAPCNT` Virtual RTT, 16-ch audio, HLE SWI, loopback Wi-Fi,
+# >128 MiB streaming, ARDS cheats, SaveState/Rewind) run via
+# `cargo test -p wasmulator-nds --release`.
+
+schema_version = 1
+system = "nds"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated determinism invariants (docs/architecture/04-verification-and-oracle.md Section 5):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism: run(N), rewind(K), replay(K) == identical state/frame/audio
+# - Smoke movie exercises all 13 Handheld Pad buttons (incl. LID), Display 1 absolute Touch
+#   (`pointer_flags = 5`), and Microphone (`SYNTHETIC_BLOW` & `LIVE_MIC`).
+[determinism]
+smoke_rom = "nds/polyrastertest/polyrastertest.nds"
+smoke_movie = "tests/movies/nds-smoke.wmov.jsonl"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Jaklyy/polyrastertest v1.0.2-b (MIT) — NDS Dual-Screen & GX 3D Test ROM
+# =============================================================================
+
+[[cases]]
+name = "polyrastertest-boot-180f"
+suite = "nds-polyrastertest"
+category = "boot"
+rom = "nds/polyrastertest/polyrastertest.nds"
+frames = 180
+required = true
+description = "Jaklyy/polyrastertest v1.0.2-b clean-room HLE BIOS direct-boot & 180-frame dual-screen 2D/GX 3D smoke render"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "polyrastertest-gx3d-300f"
+suite = "nds-polyrastertest"
+category = "gx3d"
+rom = "nds/polyrastertest/polyrastertest.nds"
+frames = 300
+required = true
+description = "Jaklyy/polyrastertest v1.0.2-b sustained 300-frame GX 3D polygon geometry & framebuffer determinism check"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

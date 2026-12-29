@@ -71,7 +71,7 @@ jobs:
           done
 
   wasm-simd128-build:
-    name: WASM simd128 Build & Gzipped Size Budget (NES <= 300 KiB, MSX <= 400 KiB, SNES <= 450 KiB)
+    name: WASM simd128 Build & Gzipped Size Budget (NES <= 300 KiB, MSX <= 400 KiB, SNES <= 450 KiB, NDS <= 1.2 MiB)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -233,6 +233,47 @@ jobs:
         with:
           name: wasmulator-snes-wasm
           path: dist/wasm/wasmulator-snes.wasm
+
+      - name: Build wasmulator-nds.wasm (+simd128), optimize & enforce <= 1.2 MiB gzipped budget
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+          NDS_WASM_MAX_GZIP_BYTES: 1258291
+        run: |
+          if [ ! -f crates/systems/sys-nds/Cargo.toml ]; then
+            echo "crates/systems/sys-nds/Cargo.toml not present yet; skipping NDS .wasm budget gate."
+            exit 0
+          fi
+
+          PKG_NAME="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/systems/sys-nds/Cargo.toml").read_text())["package"]["name"])')"
+          LIB_STEM="${PKG_NAME//-/_}"
+
+          cargo build \
+            --manifest-path crates/systems/sys-nds/Cargo.toml \
+            --release \
+            --target wasm32-unknown-unknown
+
+          RAW_WASM="target/wasm32-unknown-unknown/release/${LIB_STEM}.wasm"
+          test -f "$RAW_WASM"
+
+          mkdir -p dist/wasm
+          OPT_WASM="dist/wasm/wasmulator-nds.wasm"
+          wasm-opt -O3 --enable-simd --strip-debug "$RAW_WASM" -o "$OPT_WASM"
+
+          RAW_BYTES="$(wc -c < "$OPT_WASM" | tr -d '[:space:]')"
+          GZIP_BYTES="$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d '[:space:]')"
+          echo "NDS WASM optimized size: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzipped (budget: ${NDS_WASM_MAX_GZIP_BYTES} bytes)"
+
+          if [ "$GZIP_BYTES" -gt "$NDS_WASM_MAX_GZIP_BYTES" ]; then
+            echo "::error::NDS gzipped .wasm size (${GZIP_BYTES} bytes) exceeds 1.2 MiB budget (${NDS_WASM_MAX_GZIP_BYTES} bytes)!"
+            exit 1
+          fi
+
+      - name: Upload optimized NDS WASM artifact
+        if: hashFiles('dist/wasm/wasmulator-nds.wasm') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasmulator-nds-wasm
+          path: dist/wasm/wasmulator-nds.wasm
 
   web-build-and-test:
     name: Web TypeScript Typecheck, Unit Tests & Vite Build
@@ -816,3 +857,182 @@ jobs:
         with:
           name: snes-bench-results
           path: bench-results/current/snes.json
+
+  open-test-suites-nds:
+    name: Cached Open Test Suites (ARM7TDMI SingleStepTests + ARMv5TE + Dual-CPU/GX3D + Headless NDS ROMs)
+    runs-on: ubuntu-latest
+    needs: [rust-check-and-test]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache git-ignored open NDS test suites
+        uses: actions/cache@v4
+        with:
+          path: local/test-suites
+          key: open-test-suites-nds-v1-${{ hashFiles('tests/fetch-suites.toml') }}
+
+      - name: Fetch and SHA-256 verify open NDS test suites
+        run: |
+          python3 tools/test-fetch/fetch-suites.py --system nds
+          python3 tools/test-fetch/fetch-suites.py --system nds --verify-only
+
+      - name: Run Tier 1 ARM7TDMI SingleStepTests & ARMv5TE CPU tests
+        if: hashFiles('crates/chips/cpu-arm/Cargo.toml') != ''
+        env:
+          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
+          WASMULATOR_ARM_TESTS_DIR: ${{ github.workspace }}/local/test-suites/single-step-arm7tdmi/v1
+          WASMULATOR_JSMOLKA_ARM7_DIR: ${{ github.workspace }}/local/test-suites/nds/jsmolka-arm7
+        run: |
+          cargo test -p wasmulator-cpu-arm --release
+
+      - name: Run NDS system engine release tests (Dual-CPU, 2D, GX 3D WGP1, DISPCAPCNT, 16-ch Audio, HLE SWI, Wi-Fi, >128 MiB Streaming, ARDS, SaveState/Rewind)
+        if: hashFiles('crates/systems/sys-nds/Cargo.toml') != ''
+        env:
+          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
+        run: |
+          cargo test -p wasmulator-nds --release
+
+      - name: Run Tier 2 headless NDS ROM suite (wasmulator test-suite)
+        if: hashFiles('apps/cli/Cargo.toml') != '' && hashFiles('tests/suites/nds.toml') != ''
+        run: |
+          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
+            test-suite --manifest tests/suites/nds.toml
+
+  bench-regression-gate-nds:
+    name: Performance Budget & >10% Regression Gate (NDS CLI >= 5x)
+    runs-on: ubuntu-latest
+    needs: [open-test-suites-nds]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check apps/cli & sys-nds presence
+        id: cli_nds_check
+        run: |
+          if [ -f apps/cli/Cargo.toml ] && [ -f crates/systems/sys-nds/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.12
+        if: steps.cli_nds_check.outputs.present == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        if: steps.cli_nds_check.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        if: steps.cli_nds_check.outputs.present == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore cached open NDS test suites
+        if: steps.cli_nds_check.outputs.present == 'true'
+        uses: actions/cache@v4
+        with:
+          path: local/test-suites
+          key: open-test-suites-nds-v1-${{ hashFiles('tests/fetch-suites.toml') }}
+
+      - name: Verify NDS benchmark workload (Jaklyy/polyrastertest)
+        if: steps.cli_nds_check.outputs.present == 'true'
+        run: |
+          python3 tools/test-fetch/fetch-suites.py --suite nds-polyrastertest
+          python3 tools/test-fetch/fetch-suites.py --suite nds-polyrastertest --verify-only
+
+      - name: Restore main NDS benchmark baseline (PR comparison)
+        if: steps.cli_nds_check.outputs.present == 'true'
+        uses: actions/cache@v4
+        with:
+          path: bench-results/baseline-nds
+          key: bench-baseline-nds-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            bench-baseline-nds-main-
+            bench-baseline-nds-
+
+      - name: Run headless NDS benchmark and enforce budget + >10% regression gate
+        if: steps.cli_nds_check.outputs.present == 'true'
+        run: |
+          mkdir -p bench-results/current bench-results/baseline-nds
+          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
+            bench \
+            --system nds \
+            --media local/test-suites/nds/polyrastertest/polyrastertest.nds \
+            --frames 1200 \
+            --warmup 120 \
+            --json-out bench-results/current/nds.json
+
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          current_path = pathlib.Path("bench-results/current/nds.json")
+          baseline_path = pathlib.Path("bench-results/baseline-nds/nds.json")
+          current = json.loads(current_path.read_text(encoding="utf-8"))
+
+          def extract_ms_and_fps(doc: dict) -> tuple[float, float]:
+              ms = doc.get("avg_frame_ms") or doc.get("frame_time_ms") or doc.get("ms_per_frame")
+              fps = doc.get("fps")
+              if ms is None and fps:
+                  ms = 1000.0 / float(fps)
+              if fps is None and ms:
+                  fps = 1000.0 / float(ms)
+              if ms is None or fps is None:
+                  raise ValueError(f"Unrecognized benchmark JSON schema: {sorted(doc.keys())}")
+              return float(ms), float(fps)
+
+          cur_ms, cur_fps = extract_ms_and_fps(current)
+          native_fps = 33513982.0 / 560190.0  # 59.8261 Hz native NDS LCD refresh
+          min_cli_fps = 300.0  # NDS CLI native budget: >= 5.0x realtime (>= 300 FPS)
+          print(f"NDS CLI benchmark: {cur_ms:.4f} ms/frame ({cur_fps:.1f} FPS, {cur_fps / native_fps:.1f}x realtime)")
+
+          if cur_fps < min_cli_fps:
+              print(f"::error::NDS CLI throughput ({cur_fps:.1f} FPS) fell below 5.0x realtime budget ({min_cli_fps:.0f} FPS)!")
+              sys.exit(1)
+
+          if baseline_path.is_file():
+              baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+              base_ms, base_fps = extract_ms_and_fps(baseline)
+              regression_pct = ((cur_ms - base_ms) / base_ms) * 100.0
+              print(
+                  f"Baseline comparison: current={cur_ms:.4f} ms ({cur_fps:.1f} FPS) vs "
+                  f"baseline={base_ms:.4f} ms ({base_fps:.1f} FPS) -> delta={regression_pct:+.2f}%"
+              )
+              if regression_pct > 10.0:
+                  print(
+                      f"::error::NDS performance regression {regression_pct:+.2f}% exceeds hard 10% CI failure gate!"
+                  )
+                  sys.exit(1)
+              elif regression_pct > 5.0:
+                  print(
+                      f"::warning::NDS performance regression {regression_pct:+.2f}% exceeds 5% warning threshold."
+                  )
+          else:
+              print("No prior NDS main baseline cached yet; skipping relative regression diff.")
+
+          if os.environ.get("GITHUB_REF_NAME") == "main":
+              baseline_path.write_text(current_path.read_text(encoding="utf-8"), encoding="utf-8")
+          PY
+
+      - name: Upload NDS benchmark JSON artifact
+        if: steps.cli_nds_check.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nds-bench-results
+          path: bench-results/current/nds.json
