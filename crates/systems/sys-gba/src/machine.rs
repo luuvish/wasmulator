@@ -327,7 +327,9 @@ impl GbaMachine {
             self.cpu.set_halted(false);
         }
 
-        self.cpu.set_irq_line(self.bus.irq_asserted());
+        let irq = self.bus.irq_asserted();
+        self.bus.irq_line_shadow = irq;
+        self.cpu.set_irq_line(irq);
     }
 
     // ---- Quantum Execution Loop & Scanline Events ----
@@ -388,8 +390,11 @@ impl GbaMachine {
             let ran = self.cpu.step_block(&mut self.bus, run_budget);
             self.handle_soft_reset_request();
 
-            let committed = if self.bus.halt_req || self.bus.pending_dma_cycles > 0 {
-                // Break cleanly right after HALTCNT or DMA trigger
+            let committed = if self.bus.halt_req
+                || self.bus.pending_dma_cycles > 0
+                || self.bus.irq_asserted() != self.bus.irq_line_shadow
+            {
+                // Break cleanly right after HALTCNT, DMA trigger, or IRQ line change
                 let used = prev_ov.saturating_add(ran);
                 if used <= slice {
                     self.cpu_cycle_overshoot = 0;
@@ -560,6 +565,7 @@ impl Machine for GbaMachine {
         self.cpu_cycle_overshoot = 0;
         self.scanline_rendered = false;
         self.init_direct_boot_cpu();
+        self.sync_interrupts_and_halt();
     }
 
     fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {

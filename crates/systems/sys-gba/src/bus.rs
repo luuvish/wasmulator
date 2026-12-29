@@ -302,6 +302,11 @@ pub struct GbaBus {
     pub halt_req: bool,
     pub soft_reset_req: bool,
     pub pending_dma_cycles: u32,
+    /// Runtime shadow of the `irq_line` last pushed into `Arm7Tdmi` (not serialized in
+    /// SaveState; synced in `sync_interrupts_and_halt()` and reset in `reset()`/`restore_state()`).
+    /// Enables `should_yield()` to exit `step_block` immediately whenever `IME`/`IE`/`IF` writes
+    /// flip `irq_asserted()`, preventing stale-IRQ re-entry inside nested-IRQ handlers.
+    pub irq_line_shadow: bool,
 
     // O(1) SMC invalidation bitsets (`64` EWRAM pages + `8` IWRAM pages)
     pub smc_ewram_mask: u64,
@@ -366,6 +371,7 @@ impl GbaBus {
             halt_req: false,
             soft_reset_req: false,
             pending_dma_cycles: 0,
+            irq_line_shadow: false,
             smc_ewram_mask: 0,
             smc_iwram_mask: 0,
             smc_full_flush: false,
@@ -415,6 +421,7 @@ impl GbaBus {
         self.halt_req = false;
         self.soft_reset_req = false;
         self.pending_dma_cycles = 0;
+        self.irq_line_shadow = false;
         self.smc_ewram_mask = 0;
         self.smc_iwram_mask = 0;
         self.smc_full_flush = true;
@@ -1667,6 +1674,7 @@ impl GbaBus {
         self.halt_req = s.halt_req;
         self.soft_reset_req = s.soft_reset_req;
         self.pending_dma_cycles = s.pending_dma_cycles;
+        self.irq_line_shadow = false;
         self.rebuild_waitstate_tables();
     }
 }
@@ -1941,7 +1949,10 @@ impl BusArm for GbaBus {
 
     #[inline]
     fn should_yield(&self) -> bool {
-        self.halt_req || self.soft_reset_req || self.pending_dma_cycles > 0
+        self.halt_req
+            || self.soft_reset_req
+            || self.pending_dma_cycles > 0
+            || self.irq_asserted() != self.irq_line_shadow
     }
 }
 
