@@ -368,8 +368,14 @@ impl Ppu2dEngine {
     /// fallback + `MASTER_BRIGHT`) for scanline `y` (`0..192`) without stepping affine latches.
     ///
     /// When `out_mask_2d_over_3d` is `Some` (Web GPU 3D path on Engine A with `BG0=3D` active),
-    /// writes a 1-bit per-pixel mask (`0xFF` = 2D beats BG0 3D or BG0 windowed out, `0x00` = BG0 3D
-    /// wins) preserved across color effects and `MASTER_BRIGHT`.
+    /// writes a continuous 8-bit per-pixel 2D-over-3D occlusion weight preserved across color
+    /// effects and `MASTER_BRIGHT`:
+    /// - `0x00`: BG0 3D beats 2D, or semi-transparent 2D blends in front of BG0 with `EVB = 16`
+    ///   (100% 3D visible).
+    /// - `0x01..=0xFE`: semi-transparent 2D (alpha-blended BG or semi-transparent OBJ) in front of
+    ///   BG0 with BG0 as a 2nd blend target, encoded as `(((16 - evb) * 255 + 8) / 16)`.
+    /// - `0xFF`: opaque 2D beats BG0, BG0 is windowed out / debug-hidden, display is off / forced
+    ///   blank / Mode 2 direct VRAM, or blended `EVB = 0` (discard 3D).
     fn render_lcd_scanline_no_step(
         &self,
         y: u16,
@@ -436,6 +442,11 @@ impl Ppu2dEngine {
         self.render_graphics_scanline_pre_bright_inner(y, vram, line_3d, out_rgb666, None);
     }
 
+    /// Inner graphics scanline renderer (`pre-MASTER_BRIGHT`).
+    ///
+    /// When `out_mask_2d_over_3d` is `Some`, populates a continuous `0..=255` 2D-over-3D occlusion
+    /// weight per pixel (`0x00` = 3D fully visible, `0x01..=0xFE` = translucent 2D blended over
+    /// BG0 3D weighted by `16 - evb`, `0xFF` = opaque 2D occludes BG0 3D or BG0 windowed/hidden).
     fn render_graphics_scanline_pre_bright_inner(
         &self,
         y: u16,
@@ -679,12 +690,29 @@ impl Ppu2dEngine {
         if let Some(mask_out) = out_mask_2d_over_3d {
             let bg0_prio = (self.bgcnt[0] & 3) as u8;
             let bg0_debug_hidden = (self.debug_hidden_mask & layer_mask::BG0) != 0;
+            let bg0_is_2nd_target = (self.bldcnt & (1u16 << (8 + layer_id::BG0))) != 0;
+            let blend_occlusion = (((16u16.saturating_sub(evb)) * 255 + 8) / 16) as u8;
             for x in 0..SCREEN_W {
                 let win_bg0_enabled = !bg0_debug_hidden && (win_mask[x] & (1 << 0)) != 0;
-                let twod_beats_bg0 = !win_bg0_enabled
-                    || top_prio[x] < bg0_prio
+                if !win_bg0_enabled {
+                    mask_out[x] = 0xFF;
+                    continue;
+                }
+                let twod_beats_bg0 = top_prio[x] < bg0_prio
                     || (top_prio[x] == bg0_prio && top_id[x] == layer_id::OBJ);
-                mask_out[x] = if twod_beats_bg0 { 0xFF } else { 0x00 };
+                if !twod_beats_bg0 {
+                    mask_out[x] = 0x00;
+                    continue;
+                }
+                let fx_enabled = (win_mask[x] & (1 << 5)) != 0;
+                let top_target = (self.bldcnt & (1u16 << top_id[x])) != 0;
+                let blends_with_bg0 = bg0_is_2nd_target
+                    && (top_semi[x] || (fx_enabled && bld_mode == 1 && top_target));
+                mask_out[x] = if blends_with_bg0 {
+                    blend_occlusion
+                } else {
+                    0xFF
+                };
             }
         }
     }
@@ -2120,5 +2148,159 @@ mod tests {
         ppu.render_scanline(0, &mut vram, &cfg, None, None);
         let fb_m2 = ppu.engine_a_framebuffer();
         assert!(fb_m2[..SCREEN_W * 4].chunks_exact(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn engine_a_web_3d_continuous_blend_occlusion_mask() {
+        let mut vram = NdsVram::new();
+        let mut ppu = NdsPpu2d::new();
+        let cfg = NdsConfig::default();
+
+        vram.write_vramcnt(bank::A, 0x80 | 0x01); // Engine A BG
+        vram.write_vramcnt(bank::B, 0x80 | 0x02); // Engine A OBJ
+
+        // Palette: backdrop=black, BG color 1=white (overlay), BG color 2=blue, OBJ color 1=red
+        vram.write_palette_u16(0x000, 0x0000);
+        vram.write_palette_u16(0x002, 0x7FFF);
+        vram.write_palette_u16(0x004, 0x7C00);
+        vram.write_palette_u16(0x202, 0x001F);
+
+        // Tile 1 = solid color 1, Tile 2 = solid color 2 (4bpp)
+        for row in 0..8u32 {
+            vram.arm9_write32(0x0600_0000 + 32 + row * 4, 0x1111_1111);
+            vram.arm9_write32(0x0600_0000 + 64 + row * 4, 0x2222_2222);
+            vram.arm9_write32(0x0640_0000 + 32 + row * 4, 0x1111_1111);
+        }
+
+        // BG2 (screen block 2 = `0x1000`, prio 1 < BG0 prio 2): tiles at cols 0..4 (x=0..32)
+        for col in 0..4u32 {
+            vram.arm9_write16(0x0600_1000 + col * 2, 1);
+        }
+        // BG3 (screen block 3 = `0x1800`, prio 3 > BG0 prio 2): tile at col 0..8 (x=0..64)
+        for col in 0..8u32 {
+            vram.arm9_write16(0x0600_1800 + col * 2, 2);
+        }
+
+        // Semi-transparent OBJ 0 at x=32..40 (prio 2 == BG0 prio 2 -> OBJ beats BG0 on tie)
+        vram.write_oam_u16(0, 1 << 10); // y=0, obj_mode=1 (semi-transparent), 4bpp square
+        vram.write_oam_u16(2, 32); // x=32, 8x8
+        vram.write_oam_u16(4, (2 << 10) | 1); // prio=2, tile=1
+
+        // Semi-transparent OBJ 1 at x=40..48 (prio 1 < BG0 prio 2), inside WIN0 (BG0 off)
+        vram.write_oam_u16(8, 1 << 10);
+        vram.write_oam_u16(10, 40);
+        vram.write_oam_u16(12, (1 << 10) | 1);
+
+        // Engine A Mode 0, Display Mode 1, BG0(3D)+BG2+BG3+OBJ + WIN0 + WIN1
+        let dispcnt_base = (1 << 16)
+            | (1 << 14) // WIN1
+            | (1 << 13) // WIN0
+            | (1 << 12) // OBJ
+            | (1 << 11) // BG3
+            | (1 << 10) // BG2
+            | (1 << 8) // BG0
+            | (1 << 3); // BG0 = 3D
+        ppu.engine_a.write_reg32(0x00, dispcnt_base);
+        ppu.engine_a.write_reg16(0x08, 2); // BG0 (3D) prio = 2
+        ppu.engine_a.write_reg16(0x0C, (2 << 8) | 1); // BG2 prio = 1 (< BG0)
+        ppu.engine_a.write_reg16(0x0E, (3 << 8) | 3); // BG3 prio = 3 (> BG0)
+        ppu.engine_b.write_reg32(0x00, 1 << 16);
+
+        // WIN0: x=[16..24) and x=[40..48) tested via bounds; set WIN0 = [16..24) (BG0 OFF, FX ON),
+        // WIN1 = [24..40) (BG0 ON, BG2/BG3/OBJ ON, ColorFX OFF -> fx_enabled == false!).
+        ppu.engine_a.write_reg16(0x40, (16 << 8) | 24);
+        ppu.engine_a.write_reg16(0x44, 8);
+        ppu.engine_a.write_reg16(0x42, (24 << 8) | 40);
+        ppu.engine_a.write_reg16(0x46, 8);
+        // WININ: WIN0 = 0x3E (BG0 OFF, BG1..3/OBJ/FX ON), WIN1 = 0x1F (BG0..3/OBJ ON, FX OFF)
+        ppu.engine_a.write_reg16(0x48, (0x1F << 8) | 0x3E);
+        // WINOUT: ALL ON (0x3F)
+        ppu.engine_a.write_reg16(0x4A, 0x3F);
+
+        // 1. Opaque 2D over BG0 (DQ4 Save Menu cases):
+        //    (a) BLD_MODE = 0 (even with 1st=BG2, 2nd=BG0, EVA=4, EVB=16) -> 0xFF
+        ppu.engine_a.write_reg16(0x50, (1 << 8) | (1 << 2)); // mode=0, 1st=BG2, 2nd=BG0
+        ppu.engine_a.write_reg16(0x52, 0x1F04); // EVA=4, EVB=min(16, 31)=16
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[2 * 4 + 3], 0xFF);
+        //    (b) BLD_MODE = 1, 1st=BG2, 2nd=BG3 (BG0 NOT 2nd target) -> 0xFF
+        ppu.engine_a
+            .write_reg16(0x50, (1 << 11) | (1 << 6) | (1 << 2));
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[2 * 4 + 3], 0xFF);
+        //    Also semi-transparent OBJ at x=34 without BG0 in 2nd target -> 0xFF
+        assert_eq!(ppu.engine_a_framebuffer()[34 * 4 + 3], 0xFF);
+        //    (c) BLD_MODE = 2 (brightness increase), 1st=BG2, 2nd=BG0 -> 0xFF
+        ppu.engine_a
+            .write_reg16(0x50, (1 << 8) | (2 << 6) | (1 << 2));
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[2 * 4 + 3], 0xFF);
+
+        // 2. GS1/GS3 case: BLDCNT = 0x0946 (BLD_MODE=1, 1st=BG1|BG2, 2nd=BG0|BG3),
+        //    BLDALPHA = 0x1F04 (EVA=4, EVB=min(16, 31)=16) -> 0x00 on BG2-over-BG0!
+        ppu.engine_a.write_reg16(0x50, 0x0946);
+        ppu.engine_a.write_reg16(0x52, 0x1F04);
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        let fb = ppu.engine_a_framebuffer();
+        // x=2 (outside WIN0/WIN1): BG2 blends with BG0 at EVB=16 -> 0x00 (100% 3D visible!)
+        assert_eq!(fb[2 * 4 + 3], 0x00);
+        // x=50 (BG3 prio 3 behind BG0 prio 2): BG0 wins -> 0x00
+        assert_eq!(fb[50 * 4 + 3], 0x00);
+        // x=26 (inside WIN1 where ColorFX bit 5 is OFF): normal BG2 does NOT blend -> 0xFF!
+        assert_eq!(fb[26 * 4 + 3], 0xFF);
+
+        // 3. Intermediate & full-opaque EVB values on semi-transparent BG2 over BG0:
+        //    EVA=8, EVB=8 -> 128; EVA=16, EVB=0 -> 255
+        ppu.engine_a.write_reg16(0x52, (8 << 8) | 8);
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[2 * 4 + 3], 128);
+
+        ppu.engine_a.write_reg16(0x52, 16); // EVA=16, EVB=0
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[2 * 4 + 3], 255);
+
+        // 4. Semi-transparent OBJ (`top_semi == true`) over BG0 with 2nd=BG0 respects EVB
+        //    EVEN when BLD_MODE=0, OBJ is not in 1st target, and `fx_enabled == false` (WIN1)!
+        ppu.engine_a.write_reg16(0x50, 1 << 8); // mode=0, 1st=none, 2nd=BG0 only
+        ppu.engine_a.write_reg16(0x52, (16 << 8) | 4); // EVA=4, EVB=16
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[34 * 4 + 3], 0x00);
+
+        ppu.engine_a.write_reg16(0x52, (8 << 8) | 8); // EVA=8, EVB=8
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[34 * 4 + 3], 128);
+
+        ppu.engine_a.write_reg16(0x52, 16); // EVA=16, EVB=0
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[34 * 4 + 3], 255);
+
+        // 5. Window masking out BG0 (`!win_bg0_enabled`) STILL outputs 0xFF even when
+        //    `blends_with_bg0` would otherwise hold (both BG2 and semi-transparent OBJ)!
+        ppu.engine_a.write_reg16(0x50, 0x0946);
+        ppu.engine_a.write_reg16(0x52, 0x1F04); // EVA=4, EVB=16
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        // x=18: BG2 inside WIN0 (BG0 disabled, FX enabled) -> MUST be 0xFF!
+        assert_eq!(ppu.engine_a_framebuffer()[18 * 4 + 3], 0xFF);
+        // Move WIN0 to [40..48) covering semi-transparent OBJ 1 -> MUST also be 0xFF!
+        ppu.engine_a.write_reg16(0x40, (40 << 8) | 48);
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[42 * 4 + 3], 0xFF);
+        // Debug-hiding BG0 also forces 0xFF even where BG2 blends at EVB=16!
+        ppu.engine_a
+            .set_debug_layer_mask(layer_mask::ALL & !layer_mask::BG0);
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        assert_eq!(ppu.engine_a_framebuffer()[2 * 4 + 3], 0xFF);
     }
 }
