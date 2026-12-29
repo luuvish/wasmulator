@@ -256,6 +256,16 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isGb = this.descriptor?.slug === "gb";
+    const gbControlsHtml = isGb
+      ? `
+          <div class="wmul-port-card" data-el="gb-controls-card">
+            <h4>GB / GBC Handheld &amp; MBC5 Rumble</h4>
+            <p class="wmul-hint">1P Handheld Pad (D-Pad, A, B, Start, Select) with neutral MIT SVG touch overlay. MBC5 Rumble cartridges drive connected Web Gamepad haptic motors automatically via <code>vibrationActuator</code>.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -311,6 +321,7 @@ export class WmulInputMapperElement extends HTMLElement {
         ${kbdMatrixHtml}
         ${mouseHtml}
         ${ndsControlsHtml}
+        ${gbControlsHtml}
         ${portsHtml}
       </section>
     `;

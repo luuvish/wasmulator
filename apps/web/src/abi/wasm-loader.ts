@@ -5,12 +5,20 @@
 // - Sync BlockStorage host callbacks (`host_block_read` / `host_block_write` / `host_block_flush`)
 // - Graceful fallback to built-in interactive MockCore when /wasm/wasmulator-<system>.wasm is absent.
 
+import {
+  cloneGbDmgPalette,
+  packGbDmgPaletteRgb12,
+  resolveGbDmgPalette,
+} from "../renderer/calibration.js";
+import { validateGbBootRomBytes } from "../storage/opfs-store.js";
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-core.js";
 import {
   createZeroRumbleState,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_SNES_VIDEO_OPTIONS,
+  GB_DMG_PALETTE_CLASSIC_OLIVE,
+  GB_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   normalizeRumbleState,
   SNES_MEDIA_SLOT,
@@ -23,6 +31,9 @@ import {
   type FirmwareSlotDescriptor,
   type FrameRunSummary,
   type FrameStats,
+  type GbDmgPaletteColors,
+  type GbDmgPalettePreset,
+  type GbHardwareProfile,
   type InputPortDescriptor,
   type KeyboardLayoutId,
   type MediaSlotDescriptor,
@@ -113,6 +124,9 @@ export interface WasmBridgeMachineInstance {
   set_snes_mouse_port?(port: number): void;
   set_nds_3d_scale?(scale: number): void;
   set_psp_3d_scale?(scale: number): void;
+  set_gb_profile?(profile: string): void;
+  set_gb_dmg_palette?(rgb12: Uint8Array): void;
+  set_gb_color_correction?(enabled: boolean): void;
   poll_utility_dialog_json?(): string;
   respond_utility_dialog_json?(json: string): void;
   mount_host_media?(slotId: number, handle: number, byteLen: number, writable: boolean): void;
@@ -192,7 +206,9 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "disk" ||
     key === "nds-bios7" ||
     key === "nds-bios9" ||
-    key === "nds-firmware"
+    key === "nds-firmware" ||
+    key === "gb-boot" ||
+    key === "gbc-boot"
   ) {
     return "bios";
   }
@@ -381,6 +397,10 @@ export class WasmHybridCore implements CoreInstance {
   private snesMousePort: SnesMousePort = -1;
   private nds3dScale: Nds3dScale = 1;
   private psp3dScale: Psp3dScale = 1;
+  private gbProfile: GbHardwareProfile = "auto";
+  private gbDmgPalettePreset: GbDmgPalettePreset = "classic-olive";
+  private gbCustomDmgPalette: GbDmgPaletteColors = cloneGbDmgPalette(GB_DMG_PALETTE_CLASSIC_OLIVE);
+  private gbColorCorrection = true;
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -475,6 +495,12 @@ export class WasmHybridCore implements CoreInstance {
   }
 
   mountFirmware(slotKey: string, bytes: Uint8Array): void {
+    if (this.descriptor.slug === "gb") {
+      const check = validateGbBootRomBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid GB firmware '${slotKey}'`);
+      }
+    }
     this.bridge.mount_firmware(slotKey, bytes);
     this.loadedFirmwareKeys.add(slotKey);
     if (slotKey === "opl4_wavebank") {
@@ -611,6 +637,50 @@ export class WasmHybridCore implements CoreInstance {
     if (typeof this.bridge.respond_utility_dialog_json === "function") {
       this.bridge.respond_utility_dialog_json(JSON.stringify(response));
     }
+  }
+
+  get handlesNativeGbColorCorrection(): boolean {
+    return typeof this.bridge.set_gb_color_correction === "function";
+  }
+
+  setGbProfile(profile: GbHardwareProfile): void {
+    this.gbProfile = profile === "dmg" || profile === "cgb" ? profile : "auto";
+    this.bridge.set_gb_profile?.(this.gbProfile);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getGbProfile(): GbHardwareProfile {
+    return this.gbProfile;
+  }
+
+  setGbDmgPalette(preset: GbDmgPalettePreset, customColors?: GbDmgPaletteColors): void {
+    this.gbDmgPalettePreset =
+      preset === "pocket-gray" || preset === "custom" ? preset : "classic-olive";
+    if (customColors) {
+      this.gbCustomDmgPalette = cloneGbDmgPalette(customColors);
+    }
+    const resolved = resolveGbDmgPalette(this.gbDmgPalettePreset, this.gbCustomDmgPalette);
+    if (this.bridge.set_gb_dmg_palette) {
+      this.bridge.set_gb_dmg_palette(packGbDmgPaletteRgb12(resolved));
+      this.refreshLinearMemoryViews(false);
+    }
+  }
+
+  getGbDmgPalette(): { readonly preset: GbDmgPalettePreset; readonly colors: GbDmgPaletteColors } {
+    return {
+      preset: this.gbDmgPalettePreset,
+      colors: resolveGbDmgPalette(this.gbDmgPalettePreset, this.gbCustomDmgPalette),
+    };
+  }
+
+  setGbColorCorrection(enabled: boolean): void {
+    this.gbColorCorrection = Boolean(enabled);
+    this.bridge.set_gb_color_correction?.(this.gbColorCorrection);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getGbColorCorrection(): boolean {
+    return this.gbColorCorrection;
   }
 
   mountHostMedia(
@@ -902,6 +972,9 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "nds") {
       return this.getMediaBytes(NDS_MEDIA_SLOT.SAVE_BACKUP);
     }
+    if (this.descriptor.slug === "gb") {
+      return this.getMediaBytes(GB_MEDIA_SLOT.SAVE_RAM);
+    }
     return null;
   }
 
@@ -913,6 +986,10 @@ export class WasmHybridCore implements CoreInstance {
     } else if (this.descriptor.slug === "nds" && bytes.byteLength > 0) {
       this.bridge.mount_media(NDS_MEDIA_SLOT.SAVE_BACKUP, bytes, true);
       this.mountedWritableSlots.set(NDS_MEDIA_SLOT.SAVE_BACKUP, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "gb" && bytes.byteLength > 0) {
+      this.bridge.mount_media(GB_MEDIA_SLOT.SAVE_RAM, bytes, true);
+      this.mountedWritableSlots.set(GB_MEDIA_SLOT.SAVE_RAM, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
     }
   }
@@ -962,6 +1039,7 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   snes: "WasmulatorSnes",
   nds: "WasmulatorNds",
   psp: "WasmulatorPsp",
+  gb: "WasmulatorGb",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

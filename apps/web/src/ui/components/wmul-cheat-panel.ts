@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: MIT
-// <wmul-cheat-panel> Web Component: Cheat code list (Raw / Game Genie / PAR) + interactive RAM search.
+// <wmul-cheat-panel> Web Component: Cheat code list (Raw / Game Genie / GameShark / PAR / ARDS / CWCheat) + interactive RAM search.
 
-import type { CheatEntry, RamSearchHit, RamSearchOp } from "../../abi/types.js";
+import { getCheatFormatHint, getCheatPlaceholder } from "../../abi/cheats.js";
+import type { CheatEntry, RamSearchHit, RamSearchOp, SystemSlug } from "../../abi/types.js";
 
 export class WmulCheatPanelElement extends HTMLElement {
+  private systemSlug: SystemSlug = "nes";
   private cheats: CheatEntry[] = [];
   private hits: RamSearchHit[] = [];
   private candidateCount = 0;
 
   connectedCallback(): void {
+    this.render();
+  }
+
+  setSystemSlug(systemSlug: SystemSlug): void {
+    if (this.systemSlug === systemSlug) return;
+    this.systemSlug = systemSlug;
     this.render();
   }
 
@@ -28,9 +36,11 @@ export class WmulCheatPanelElement extends HTMLElement {
   }
 
   private render(): void {
+    const formatHint = getCheatFormatHint(this.systemSlug);
+    const codePlaceholder = getCheatPlaceholder(this.systemSlug);
     const cheatListHtml =
       this.cheats.length === 0
-        ? `<p class="wmul-hint">No active cheats. Supports Raw (<code>0000:FF</code>), PSP CWCheat (<code>_L 0x0AAAAAAA 0x000000VV</code>), ARDS, Pro Action Replay, and NES Game Genie.</p>`
+        ? `<p class="wmul-hint" data-el="cheat-format-hint">No active cheats. ${formatHint}</p>`
         : this.cheats
             .map(
               (c) => `
@@ -68,10 +78,11 @@ export class WmulCheatPanelElement extends HTMLElement {
       <section class="wmul-panel">
         <h3 class="wmul-panel-title">Universal Cheat Engine</h3>
         <form class="wmul-cheat-form" data-el="add-form">
-          <input type="text" class="wmul-input" placeholder="Code (e.g. 0000:80, _L 0x00000000 0x000000FF, SXIOPO)" data-el="code" required />
+          <input type="text" class="wmul-input" placeholder="${codePlaceholder}" data-el="code" required />
           <input type="text" class="wmul-input" placeholder="Label (optional)" data-el="name" />
           <button type="submit" class="wmul-btn wmul-btn--accent">Add</button>
         </form>
+        ${this.cheats.length > 0 ? `<p class="wmul-hint wmul-mt" data-el="cheat-format-hint">${formatHint}</p>` : ""}
         <div class="wmul-mt">${cheatListHtml}</div>
 
         <hr class="wmul-sep" />

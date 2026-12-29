@@ -7,6 +7,10 @@ import {
   type CassetteStatus,
   type CheatEntry,
   type FrameStats,
+  type GbDmgPaletteColors,
+  type GbDmgPalettePreset,
+  type GbHardwareProfile,
+  type GbRuntimeConfig,
   type InterlaceField,
   type MovieStats,
   type MsxExpansionAudioConfig,
@@ -80,6 +84,7 @@ export interface WorkerReadyEvent {
   readonly snesConfig?: SnesRuntimeConfig;
   readonly ndsConfig?: NdsRuntimeConfig;
   readonly pspConfig?: PspRuntimeConfig;
+  readonly gbConfig?: GbRuntimeConfig;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
 }
@@ -120,6 +125,12 @@ export interface WorkerClientCallbacks {
   onSnesMousePortUpdated?(port: SnesMousePort): void;
   onNds3dScaleUpdated?(scale: Nds3dScale): void;
   onPsp3dScaleUpdated?(scale: Psp3dScale): void;
+  onGbProfileUpdated?(profile: GbHardwareProfile): void;
+  onGbDmgPaletteUpdated?(ev: {
+    readonly preset: GbDmgPalettePreset;
+    readonly colors: GbDmgPaletteColors;
+  }): void;
+  onGbColorCorrectionUpdated?(enabled: boolean): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -378,6 +389,18 @@ export class EmulatorWorkerClient {
     this.post({ type: "set-psp-3d-scale", scale });
   }
 
+  setGbProfile(profile: GbHardwareProfile): void {
+    this.post({ type: "set-gb-profile", profile });
+  }
+
+  setGbDmgPalette(preset: GbDmgPalettePreset, customColors?: GbDmgPaletteColors): void {
+    this.post({ type: "set-gb-dmg-palette", preset, customColors });
+  }
+
+  setGbColorCorrection(enabled: boolean): void {
+    this.post({ type: "set-gb-color-correction", enabled });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -621,6 +644,7 @@ export class EmulatorWorkerClient {
           snesConfig: msg.snesConfig,
           ndsConfig: msg.ndsConfig,
           pspConfig: msg.pspConfig,
+          gbConfig: msg.gbConfig,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
         });
@@ -795,6 +819,24 @@ export class EmulatorWorkerClient {
 
       case "psp-3d-scale-updated": {
         this.callbacks.onPsp3dScaleUpdated?.(msg.scale);
+        break;
+      }
+
+      case "gb-profile-updated": {
+        this.callbacks.onGbProfileUpdated?.(msg.profile);
+        break;
+      }
+
+      case "gb-dmg-palette-updated": {
+        this.callbacks.onGbDmgPaletteUpdated?.({
+          preset: msg.preset,
+          colors: msg.colors,
+        });
+        break;
+      }
+
+      case "gb-color-correction-updated": {
+        this.callbacks.onGbColorCorrectionUpdated?.(msg.enabled);
         break;
       }
 

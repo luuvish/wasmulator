@@ -46,6 +46,7 @@ import {
 } from "../transport/sab-ring-buffer.js";
 import { computeDrcRatioFromFill } from "../transport/transport.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
+import { dispatchGbControlMessage, getGbRuntimeConfig } from "./gb-control.js";
 import {
   dispatchNdsControlMessage,
   getNdsRuntimeConfig,
@@ -162,6 +163,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     snesConfig: getSnesRuntimeConfig(core),
     ndsConfig: getNdsRuntimeConfig(core),
     pspConfig: getPspRuntimeConfig(core),
+    gbConfig: getGbRuntimeConfig(core),
     cassetteStatus: core.getCassetteStatus?.(),
     opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
   });
@@ -514,6 +516,20 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-gb-profile":
+    case "set-gb-dmg-palette":
+    case "set-gb-color-correction": {
+      if (!core) return;
+      const result = dispatchGbControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
     case "set-msx-profile": {
       if (!core) return;
       core.setMsxProfile?.(msg.profile, msg.region);
@@ -782,7 +798,11 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       activeScale3d = msg.calibration.scale3d;
       core?.setNds3dScale?.(activeScale3d);
       core?.setPsp3dScale?.(activeScale3d as Psp3dScale);
-      renderer?.setCalibration(msg.calibration);
+      const effectiveCalibration =
+        core?.descriptor.slug === "gb" && core.handlesNativeGbColorCorrection
+          ? { ...msg.calibration, lcdColorCorrection: false }
+          : msg.calibration;
+      renderer?.setCalibration(effectiveCalibration);
       break;
     }
 

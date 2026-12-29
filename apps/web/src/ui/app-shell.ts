@@ -8,11 +8,16 @@ import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   detectMediaSlotForFilename,
   detectSystemFromFilename,
+  GB_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
   type CheatEntry,
+  type GbDmgPaletteColors,
+  type GbDmgPalettePreset,
+  type GbHardwareProfile,
+  type GbRuntimeConfig,
   type KeyboardLayoutId,
   type MsxExpansionAudioConfig,
   type MsxMachineProfile,
@@ -49,8 +54,10 @@ import {
   type RewindMode,
 } from "../pacing/frame-pacer.js";
 import {
+  cloneGbDmgPalette,
   createCalibrationForSystem,
   createDefaultCalibration,
+  GB_LCD_DOT_GRID_PARAMS,
   parsePalFile,
   type CalibrationConfig,
 } from "../renderer/calibration.js";
@@ -85,15 +92,21 @@ import type {
 import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
 import type { WmulUtilityModalElement } from "./components/wmul-utility-modal.js";
 import {
+  formatGbFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPspFirmwareStatus,
   formatSnesDspFirmwareStatus,
+  GB_CONFIG_STORAGE_KEY,
+  GB_FAST_BOOT_DEFAULT_BADGE,
+  gbBatterySaveFilename,
+  gbRtcSaveFilename,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
+  resolveGbRuntimeConfig,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
@@ -110,15 +123,21 @@ import {
 import { ToastManager } from "./toast.js";
 
 export {
+  formatGbFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPspFirmwareStatus,
   formatSnesDspFirmwareStatus,
+  GB_CONFIG_STORAGE_KEY,
+  GB_FAST_BOOT_DEFAULT_BADGE,
+  gbBatterySaveFilename,
+  gbRtcSaveFilename,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
+  resolveGbRuntimeConfig,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
@@ -194,6 +213,7 @@ export class WasmulatorApp {
   private snesConfig: SnesRuntimeConfig = resolveSnesRuntimeConfig(null);
   private ndsConfig: NdsRuntimeConfig = resolveNdsRuntimeConfig(null);
   private pspConfig: PspRuntimeConfig = resolvePspRuntimeConfig(null);
+  private gbConfig: GbRuntimeConfig = resolveGbRuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -277,6 +297,10 @@ export class WasmulatorApp {
     if (savedPspConfig) {
       this.pspConfig = resolvePspRuntimeConfig(savedPspConfig);
     }
+    const savedGbConfig = await this.opfs.loadJson<GbRuntimeConfig>(GB_CONFIG_STORAGE_KEY);
+    if (savedGbConfig) {
+      this.gbConfig = resolveGbRuntimeConfig(savedGbConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -331,6 +355,9 @@ export class WasmulatorApp {
         }
         if (ev.pspConfig && this.systemSlug !== "psp") {
           this.pspConfig = resolvePspRuntimeConfig(ev.pspConfig);
+        }
+        if (ev.gbConfig && this.systemSlug !== "gb") {
+          this.gbConfig = resolveGbRuntimeConfig(ev.gbConfig);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -461,6 +488,34 @@ export class WasmulatorApp {
           calibration: this.calibration,
         });
       },
+      onGbProfileUpdated: (profile) => {
+        this.gbConfig = { ...this.gbConfig, hardwareProfile: profile };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          gbConfig: this.gbConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onGbDmgPaletteUpdated: (ev) => {
+        this.gbConfig = {
+          ...this.gbConfig,
+          dmgPalettePreset: ev.preset,
+          ...(ev.preset === "custom" ? { customDmgPalette: cloneGbDmgPalette(ev.colors) } : {}),
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          gbConfig: this.gbConfig,
+        });
+      },
+      onGbColorCorrectionUpdated: (enabled) => {
+        this.gbConfig = { ...this.gbConfig, cgbLcdColorCorrection: enabled };
+        this.calibration = { ...this.calibration, lcdColorCorrection: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          gbConfig: this.gbConfig,
+        });
+      },
       onPspUtilityDialog: (request) => {
         this.utilityModalEl.openRequest(request);
       },
@@ -517,7 +572,9 @@ export class WasmulatorApp {
             this.toast.show(
               this.systemSlug === "snes"
                 ? `BYO DSP firmware '${uploadedFilename}' stored — click Reset to reboot with LLE DSP.`
-                : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
+                : this.systemSlug === "gb"
+                  ? `BYO Boot ROM '${uploadedFilename}' stored — click Reset to reboot with Boot ROM.`
+                  : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
               "info",
               4500,
             );
@@ -627,10 +684,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GB/GBC) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gb,.gbc" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -879,7 +936,75 @@ export class WasmulatorApp {
         ev as CustomEvent<{ shaderId: BuiltInShaderId; params: [number, number, number, number] }>
       ).detail;
       this.activeShaderId = shaderId;
+      if (this.systemSlug === "gb") {
+        this.gbConfig = { ...this.gbConfig, lcdDotGridShader: shaderId === "lcd-dot-grid" };
+        void this.opfs.saveJson(GB_CONFIG_STORAGE_KEY, this.gbConfig);
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          shaderId,
+          gbConfig: this.gbConfig,
+        });
+      }
       void this.workerClient?.setBuiltInShader(shaderId, params);
+    });
+    this.root.addEventListener("wmul:gb-profile-change", (ev) => {
+      const { profile } = (ev as CustomEvent<{ profile: GbHardwareProfile }>).detail;
+      this.gbConfig = { ...this.gbConfig, hardwareProfile: profile };
+      void this.opfs.saveJson(GB_CONFIG_STORAGE_KEY, this.gbConfig);
+      this.workerClient?.setGbProfile(profile);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        gbConfig: this.gbConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`GB / GBC hardware profile set to ${profile.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:gb-dmg-palette-change", (ev) => {
+      const { preset, customColors } = (
+        ev as CustomEvent<{ preset: GbDmgPalettePreset; customColors?: GbDmgPaletteColors }>
+      ).detail;
+      this.gbConfig = {
+        ...this.gbConfig,
+        dmgPalettePreset: preset,
+        ...(customColors ? { customDmgPalette: cloneGbDmgPalette(customColors) } : {}),
+      };
+      void this.opfs.saveJson(GB_CONFIG_STORAGE_KEY, this.gbConfig);
+      this.workerClient?.setGbDmgPalette(preset, this.gbConfig.customDmgPalette);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        gbConfig: this.gbConfig,
+      });
+    });
+    this.root.addEventListener("wmul:gb-color-correction-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.gbConfig = { ...this.gbConfig, cgbLcdColorCorrection: enabled };
+      this.calibration = { ...this.calibration, lcdColorCorrection: enabled };
+      void this.opfs.saveJson(GB_CONFIG_STORAGE_KEY, this.gbConfig);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setGbColorCorrection(enabled);
+      this.workerClient?.setCalibration(this.calibration);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        calibration: this.calibration,
+        gbConfig: this.gbConfig,
+      });
+    });
+    this.root.addEventListener("wmul:gb-lcd-dot-grid-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.gbConfig = { ...this.gbConfig, lcdDotGridShader: enabled };
+      void this.opfs.saveJson(GB_CONFIG_STORAGE_KEY, this.gbConfig);
+      const nextShader: BuiltInShaderId = enabled ? "lcd-dot-grid" : "nearest-integer";
+      const nextParams: [number, number, number, number] = enabled
+        ? [...GB_LCD_DOT_GRID_PARAMS]
+        : [0, 0, 0, 0];
+      this.activeShaderId = nextShader;
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        shaderId: nextShader,
+        params: nextParams,
+        gbConfig: this.gbConfig,
+      });
+      void this.workerClient?.setBuiltInShader(nextShader, nextParams);
     });
     this.root.addEventListener("wmul:custom-shader-upload", (ev) => {
       const { filename, jsonText } = (
@@ -1205,7 +1330,7 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:cheat-add", (ev) => {
       const { code, name } = (ev as CustomEvent<{ code: string; name: string }>).detail;
       try {
-        const entry = parseCheatCode(code, name);
+        const entry = parseCheatCode(code, name, this.systemSlug);
         this.cheats = [...this.cheats, entry];
         this.workerClient?.syncCheats(this.cheats);
         this.cheatPanelEl.updateCheats(this.cheats);
@@ -1296,11 +1421,14 @@ export class WasmulatorApp {
     const slotInfo = this.mountedSlots.get(slotId);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     if (
       isSnesSram ||
       isNdsSave ||
+      isGbSave ||
       (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
-      (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD)
+      (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) ||
+      (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE)
     ) {
       await this.flushCtrl.flushNow("eject");
     } else if (slotInfo?.writable && slotInfo.dirty) {
@@ -1317,6 +1445,10 @@ export class WasmulatorApp {
       this.mountedSlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
       this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
     }
+    if (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
+      this.dirtyFloppySlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
+    }
     if (slotId === MSX_MEDIA_SLOT.CASSETTE) {
       this.cassetteStatus = null;
     }
@@ -1325,7 +1457,9 @@ export class WasmulatorApp {
         ? this.mountedSlots.has(SNES_MEDIA_SLOT.CARTRIDGE)
         : this.systemSlug === "nds"
           ? this.mountedSlots.has(NDS_MEDIA_SLOT.GAME_CARD)
-          : this.mountedSlots.size > 0;
+          : this.systemSlug === "gb"
+            ? this.mountedSlots.has(GB_MEDIA_SLOT.CARTRIDGE)
+            : this.mountedSlots.size > 0;
     const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
     this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? null) : null;
     this.toolbarEl.update({ mediaName: this.currentMediaName });
@@ -1339,8 +1473,9 @@ export class WasmulatorApp {
     const slotInfo = this.mountedSlots.get(slotId);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
-    if (!bytes && (isSnesSram || isNdsSave)) {
+    if (!bytes && (isSnesSram || isNdsSave || isGbSave)) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
     if (!bytes) {
@@ -1349,18 +1484,23 @@ export class WasmulatorApp {
           ? "No battery SRAM data available to export."
           : isNdsSave
             ? "No NDS Save Backup data available to export."
-            : "No disk image data available to export.",
+            : isGbSave
+              ? "No GB/GBC Battery RAM / RTC save data available to export."
+              : "No disk image data available to export.",
         "warn",
       );
       return;
     }
-    const baseStem = (this.currentMediaName ?? (isNdsSave ? "nds-save" : "snes-save")).replace(
-      /\.(sfc|smc|fig|swc|nds|srl|ids)$/i,
-      "",
-    );
+    const baseStem = (
+      this.currentMediaName ?? (isNdsSave ? "nds-save" : isGbSave ? "gb-save" : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|gb|gbc)$/i, "");
     const name =
       slotInfo?.name ??
-      (isSnesSram ? `${baseStem}.srm` : isNdsSave ? `${baseStem}.sav` : `msx-slot${slotId}.dsk`);
+      (isSnesSram
+        ? `${baseStem}.srm`
+        : isNdsSave || isGbSave
+          ? `${baseStem}.sav`
+          : `msx-slot${slotId}.dsk`);
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
   }
@@ -1398,17 +1538,26 @@ export class WasmulatorApp {
     const isHotSwappable = Boolean(slotDesc?.hotSwappable);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     const occupiedBefore = new Set(this.mountedSlots.keys());
     const autoBootReset = shouldHardResetOnMediaMount(this.systemSlug, slotId, occupiedBefore);
 
-    if (isSnesSram || isNdsSave) {
+    if (isSnesSram || isNdsSave || isGbSave) {
       const bytes = new Uint8Array(await file.arrayBuffer());
+      const isGbRtcFile = isGbSave && file.name.toLowerCase().endsWith(".rtc");
       const saveKey = isSnesSram
         ? snesBatterySaveFilename(this.currentMediaKey)
-        : ndsBatterySaveFilename(this.currentMediaKey);
+        : isNdsSave
+          ? ndsBatterySaveFilename(this.currentMediaKey)
+          : isGbRtcFile
+            ? gbRtcSaveFilename(this.currentMediaKey)
+            : gbBatterySaveFilename(this.currentMediaKey);
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (!this.readOnlyConflict) {
         await this.opfs.writeBytes("saves", saveKey, bytes);
+        if (isGbRtcFile) {
+          this.flushCtrl.markDirty();
+        }
       }
       this.mountedSlots.set(slotId, {
         slotId,
@@ -1421,7 +1570,9 @@ export class WasmulatorApp {
       this.toast.show(
         isSnesSram
           ? `Loaded SNES Battery SRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-          : `Loaded NDS Save Backup '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+          : isNdsSave
+            ? `Loaded NDS Save Backup '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+            : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
         "info",
       );
       await this.refreshStoragePanel();
@@ -1512,6 +1663,16 @@ export class WasmulatorApp {
             writable: true,
             dirty: false,
             opfsKey: ndsBatterySaveFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "gb") {
+          const savName = `${file.name.replace(/\.(gb|gbc)$/i, "")}.sav`;
+          this.mountedSlots.set(GB_MEDIA_SLOT.SAVE_RAM, {
+            slotId: GB_MEDIA_SLOT.SAVE_RAM,
+            name: savName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: gbBatterySaveFilename(this.currentMediaKey),
           });
         }
       }
@@ -1656,7 +1817,9 @@ export class WasmulatorApp {
       const saveKey =
         this.systemSlug === "snes"
           ? snesBatterySaveFilename(this.currentMediaKey)
-          : `${this.currentMediaKey}.sav`;
+          : this.systemSlug === "gb"
+            ? gbBatterySaveFilename(this.currentMediaKey)
+            : `${this.currentMediaKey}.sav`;
       try {
         await this.opfs.writeBytes("saves", saveKey, bytes);
         if (this.systemSlug === "snes") {
@@ -1673,6 +1836,13 @@ export class WasmulatorApp {
             savInfo.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
+        } else if (this.systemSlug === "gb") {
+          const savInfo = this.mountedSlots.get(GB_MEDIA_SLOT.SAVE_RAM);
+          if (savInfo) {
+            savInfo.dirty = false;
+            savInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
         }
       } catch (err) {
         if (isOpfsLockError(err)) {
@@ -1693,7 +1863,8 @@ export class WasmulatorApp {
     ).filter(
       (slotId) =>
         !(this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) &&
-        !(this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP),
+        !(this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) &&
+        !(this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM),
     );
     for (const slotId of slotsToFlush) {
       await this.flushSingleFloppySlot(slotId, reason);
@@ -1752,6 +1923,11 @@ export class WasmulatorApp {
       this.input.setAnalogDeadzone(this.pspConfig.analogDeadzone);
       this.input.setAnalogCircularityClamp(this.pspConfig.analogCircularityClamp);
       await this.ms0.acquireLock();
+    } else if (descriptor.slug === "gb") {
+      this.calibration = {
+        ...this.calibration,
+        lcdColorCorrection: this.gbConfig.cgbLcdColorCorrection,
+      };
     }
     this.workerClient?.setCalibration(this.calibration);
     this.displayPanelEl.update({
@@ -1762,6 +1938,7 @@ export class WasmulatorApp {
       calibration: this.calibration,
       snesRegion: this.snesConfig.region,
       snesVideoOptions: this.snesConfig.videoOptions,
+      gbConfig: this.gbConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -1817,6 +1994,29 @@ export class WasmulatorApp {
       this.workerClient?.setNds3dScale(this.ndsConfig.internal3dScale);
     } else if (descriptor.slug === "psp") {
       this.workerClient?.setPsp3dScale(this.pspConfig.internal3dScale);
+    } else if (descriptor.slug === "gb") {
+      this.workerClient?.setGbProfile(this.gbConfig.hardwareProfile);
+      this.workerClient?.setGbDmgPalette(
+        this.gbConfig.dmgPalettePreset,
+        this.gbConfig.customDmgPalette,
+      );
+      this.workerClient?.setGbColorCorrection(this.gbConfig.cgbLcdColorCorrection);
+      const targetShader: BuiltInShaderId = this.gbConfig.lcdDotGridShader
+        ? "lcd-dot-grid"
+        : "nearest-integer";
+      if (this.activeShaderId !== targetShader) {
+        const params: [number, number, number, number] = this.gbConfig.lcdDotGridShader
+          ? [...GB_LCD_DOT_GRID_PARAMS]
+          : [0, 0, 0, 0];
+        this.activeShaderId = targetShader;
+        this.displayPanelEl.update({
+          systemSlug: descriptor.slug,
+          shaderId: targetShader,
+          params,
+          gbConfig: this.gbConfig,
+        });
+        void this.workerClient?.setBuiltInShader(targetShader, params);
+      }
     }
 
     await this.refreshStoragePanel();
@@ -1918,8 +2118,10 @@ export class WasmulatorApp {
       calibration: this.calibration,
       snesRegion: this.snesConfig.region,
       snesVideoOptions: this.snesConfig.videoOptions,
+      gbConfig: this.gbConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
+    this.cheatPanelEl.setSystemSlug(descriptor.slug);
     this.refreshInputPanel();
   }
 
@@ -2002,6 +2204,7 @@ export class WasmulatorApp {
       msxProfile: this.systemSlug === "msx" ? this.msxProfile : null,
       msxExpansionAudio: this.msxExpansionAudio,
       snesRegion: this.systemSlug === "snes" ? this.snesConfig.region : null,
+      gbProfile: this.systemSlug === "gb" ? this.gbConfig.hardwareProfile : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -2096,6 +2299,8 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "psp") {
           promptEl.textContent =
             "Drop an .iso / .cso / .pbp / .elf / .prx image here or click Open ROM";
+        } else if (this.systemSlug === "gb") {
+          promptEl.textContent = "Drop a .gb / .gbc ROM here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;

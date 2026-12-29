@@ -3,15 +3,21 @@
 // kept free of browser/Vite-only imports so Node unit tests exercise them directly.
 
 import {
+  DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_NDS_RUNTIME_CONFIG,
   DEFAULT_PSP_RUNTIME_CONFIG,
   DEFAULT_SNES_RUNTIME_CONFIG,
+  GB_FIRMWARE_KEYS,
   MSX_MEDIA_SLOT,
   NDS_FIRMWARE_KEYS,
   PSP_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
   type DisplayDescriptor,
+  type GbDmgPaletteColors,
+  type GbDmgPalettePreset,
+  type GbHardwareProfile,
+  type GbRuntimeConfig,
   type MsxExpansionAudioConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
@@ -22,7 +28,7 @@ import {
   type SnesRuntimeConfig,
   type SystemSlug,
 } from "../abi/types.js";
-import { describeSecondaryDisplay } from "../renderer/calibration.js";
+import { cloneGbDmgPalette, describeSecondaryDisplay } from "../renderer/calibration.js";
 
 export const MSX_EXPANSION_AUDIO_STORAGE_KEY = "msx-expansion-audio";
 export const SNES_CONFIG_STORAGE_KEY = "snes-config";
@@ -31,6 +37,117 @@ export const NDS_CONFIG_STORAGE_KEY = "nds-config";
 export const NDS_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active";
 export const PSP_CONFIG_STORAGE_KEY = "psp-config";
 export const PSP_HLE_DEFAULT_BADGE = "Clean-Room HLE OS Kernel Active (Zero Proprietary Keys)";
+export const GB_CONFIG_STORAGE_KEY = "gb-config";
+export const GB_FAST_BOOT_DEFAULT_BADGE =
+  "Clean-Room Instant Fast-Boot Active (No Boot ROM required)";
+
+export interface GbFirmwareStatusSummary {
+  readonly mode: "fast-boot" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+function isValidRgbTriple(raw: unknown): raw is [number, number, number] {
+  return (
+    Array.isArray(raw) &&
+    raw.length === 3 &&
+    raw.every((v) => typeof v === "number" && Number.isFinite(v))
+  );
+}
+
+/**
+ * Resolves persisted GB / GBC runtime configuration (Auto/DMG/CGB hardware profile,
+ * DMG 4-shade palette preset & custom 4-color RGB, CGB LCD color-correction toggle,
+ * and optional LCD dot-grid post shader) safely with clean defaults.
+ */
+export function resolveGbRuntimeConfig(
+  persisted: Partial<GbRuntimeConfig> | null | undefined,
+): GbRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      ...DEFAULT_GB_RUNTIME_CONFIG,
+      customDmgPalette: cloneGbDmgPalette(DEFAULT_GB_RUNTIME_CONFIG.customDmgPalette),
+    };
+  }
+  const hardwareProfile: GbHardwareProfile =
+    persisted.hardwareProfile === "dmg" || persisted.hardwareProfile === "cgb"
+      ? persisted.hardwareProfile
+      : "auto";
+  const dmgPalettePreset: GbDmgPalettePreset =
+    persisted.dmgPalettePreset === "pocket-gray" || persisted.dmgPalettePreset === "custom"
+      ? persisted.dmgPalettePreset
+      : "classic-olive";
+  let customDmgPalette: GbDmgPaletteColors = cloneGbDmgPalette(
+    DEFAULT_GB_RUNTIME_CONFIG.customDmgPalette,
+  );
+  if (
+    Array.isArray(persisted.customDmgPalette) &&
+    persisted.customDmgPalette.length === 4 &&
+    persisted.customDmgPalette.every(isValidRgbTriple)
+  ) {
+    customDmgPalette = cloneGbDmgPalette(persisted.customDmgPalette as GbDmgPaletteColors);
+  }
+  const cgbLcdColorCorrection =
+    typeof persisted.cgbLcdColorCorrection === "boolean"
+      ? persisted.cgbLcdColorCorrection
+      : DEFAULT_GB_RUNTIME_CONFIG.cgbLcdColorCorrection;
+  const lcdDotGridShader =
+    typeof persisted.lcdDotGridShader === "boolean"
+      ? persisted.lcdDotGridShader
+      : DEFAULT_GB_RUNTIME_CONFIG.lcdDotGridShader;
+
+  return {
+    hardwareProfile,
+    dmgPalettePreset,
+    customDmgPalette,
+    cgbLcdColorCorrection,
+    lcdDotGridShader,
+  };
+}
+
+/**
+ * Formats the GB / GBC Boot ROM status badge from locally installed OPFS firmware keys.
+ */
+export function formatGbFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): GbFirmwareStatusSummary {
+  const loadedKeys = GB_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "fast-boot",
+      badgeText: GB_FAST_BOOT_DEFAULT_BADGE,
+      noticeText:
+        "Clean-Room Instant Fast-Boot initializes exact post-boot DMG/CGB register, HRAM, and VRAM state out of the box (zero proprietary boot ROMs shipped). Optional local BYO gb-boot (256 B) and gbc-boot (2304 B) stay strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === GB_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: "BYO DMG & CGB Boot ROMs Loaded (2/2)",
+      noticeText:
+        "Local BYO DMG (256 B) & CGB (2304 B) boot ROMs are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room Instant Fast-Boot.",
+      loadedKeys,
+    };
+  }
+  const activeLabel = loadedKeys[0] === "gb-boot" ? "DMG Boot ROM (256 B)" : "CGB Boot ROM (2304 B)";
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO ${activeLabel} Loaded (1/2) · Instant Fast-Boot Active for remaining model`,
+    noticeText:
+      "Optional local BYO boot ROMs stay strictly in OPFS. Unpopulated slots use Clean-Room Instant Fast-Boot automatically.",
+    loadedKeys,
+  };
+}
+
+export function gbBatterySaveFilename(mediaKey: string): string {
+  return `${mediaKey}.sav`;
+}
+
+export function gbRtcSaveFilename(mediaKey: string): string {
+  return `${mediaKey}.rtc`;
+}
 
 export interface PspFirmwareStatusSummary {
   readonly mode: "hle" | "byo-font";
