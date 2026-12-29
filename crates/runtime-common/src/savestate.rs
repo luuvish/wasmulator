@@ -402,9 +402,99 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (8..=16) remain rejected as UnknownSystemId.
+        // Reserved discriminants (8, 10..=16) remain rejected as UnknownSystemId.
         for reserved in [8u16, 12, 16] {
             let mut raw = encoded.clone();
+            raw[8..10].copy_from_slice(&reserved.to_le_bytes());
+            assert_eq!(
+                WmltHeader::from_bytes(&raw).unwrap_err(),
+                SaveStateError::UnknownSystemId(reserved)
+            );
+        }
+    }
+
+    #[test]
+    fn wmlt_round_trip_for_pce_and_rejects_reserved_system_ids() {
+        let mut writer = SaveStateWriter::new(SystemId::Pce, 1);
+        let wram = vec![0x5Au8; 8 * 1024];
+        let arcade_ram = vec![0xC3u8; 2 * 1024 * 1024];
+        writer
+            .write_section_bytes("CPU_HUC6280", 1, &[0xE0, 0x00, 0xFF, 0xF8])
+            .unwrap();
+        writer
+            .write_section_bytes("VDC_VCE", 1, &[0x01, 0x55, 0xAA, 0x02])
+            .unwrap();
+        writer.write_section_bytes("WRAM", 1, &wram).unwrap();
+        writer
+            .write_section_bytes("MAIN_RAM", 1, &arcade_ram)
+            .unwrap();
+
+        let fp = [0x99u8; 32];
+        let compressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: true,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        let uncompressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: false,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        assert!(compressed.len() < uncompressed.len());
+        // Wire discriminant 9 (LE) stored at header offset 8..10.
+        assert_eq!(u16::from_le_bytes([compressed[8], compressed[9]]), 9);
+
+        let (hdr, reader) = decode_wmlt(
+            &compressed,
+            Some(SystemId::Pce),
+            Some((1, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(hdr.is_compressed());
+        assert_eq!(hdr.system_id, SystemId::Pce);
+        assert_eq!(
+            reader.read_section_bytes("CPU_HUC6280").unwrap().1,
+            &[0xE0, 0x00, 0xFF, 0xF8]
+        );
+        assert_eq!(reader.read_section_bytes("WRAM").unwrap().1, &wram[..]);
+        assert_eq!(
+            reader.read_section_bytes("MAIN_RAM").unwrap().1,
+            &arcade_ram[..]
+        );
+
+        let (hdr_raw, reader_raw) = decode_wmlt(
+            &uncompressed,
+            Some(SystemId::Pce),
+            Some((1, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(!hdr_raw.is_compressed());
+        assert_eq!(hdr_raw.system_id, SystemId::Pce);
+        assert_eq!(
+            reader_raw.read_section_bytes("VDC_VCE").unwrap().1,
+            &[0x01, 0x55, 0xAA, 0x02]
+        );
+
+        // Cross-system mismatch rejected cleanly.
+        assert_eq!(
+            decode_wmlt(&compressed, Some(SystemId::Gb), None, None).unwrap_err(),
+            SaveStateError::SystemMismatch {
+                expected: SystemId::Gb,
+                actual: SystemId::Pce,
+            }
+        );
+
+        // Reserved discriminants (`8`, `10..=16`) remain rejected as UnknownSystemId.
+        for reserved in [8u16, 10, 16] {
+            let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
                 WmltHeader::from_bytes(&raw).unwrap_err(),

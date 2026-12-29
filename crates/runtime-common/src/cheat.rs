@@ -2253,6 +2253,16 @@ impl CheatEngine {
                     Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
                 }
             }
+            SystemId::Pce => {
+                if !trimmed.contains('-')
+                    && stripped.len() == 8
+                    && stripped.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    ProActionReplayDecoder.decode(trimmed)
+                } else {
+                    Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
+                }
+            }
         }
     }
 
@@ -4026,5 +4036,231 @@ mod tests {
                 compare: None,
             }
         );
+    }
+
+    #[test]
+    fn cheat_engine_pce_routes_raw_ram_rom_logical_and_21bit_physical() {
+        let mut engine = CheatEngine::new();
+        assert_eq!(engine.active_table_hash(), [0u8; 32]);
+
+        // 16-bit logical / 8 KiB Work RAM (`$2000..=$3FFF` or 0-based `$0000..=$1FFF`)
+        let id_log8 = engine
+            .parse_and_add(SystemId::Pce, "Logical8", "2010:63")
+            .unwrap();
+        let id_log16 = engine
+            .parse_and_add(SystemId::Pce, "Logical16Cmp", "0x2012:16:03E7=0005")
+            .unwrap();
+        // 21-bit physical HuC6280 addresses:
+        // - Bank $F8..$FB (0x1F_0000..=0x1F_7FFF): 8 KiB PCE / 32 KiB SuperGrafx Work RAM
+        // - Bank $F7 (0x1E_E000..=0x1E_FFFF): 2 KiB BRAM
+        // - Bank $68..$7F (0x0D_0000..=0x0F_FFFF): 192 KiB Super CD-ROM^2 RAM
+        // - Bank $80..$87 (0x10_0000..=0x10_FFFF): 64 KiB CD-ROM^2 RAM
+        let id_phys_wram = engine
+            .parse_and_add(SystemId::Pce, "PhysWram", "1F0020:8:7F=11")
+            .unwrap();
+        let id_phys_scd = engine
+            .parse_and_add(SystemId::Pce, "SuperCdRam", "0D0400:32:DEADBEEF")
+            .unwrap();
+        let id_phys_cd = engine
+            .parse_and_add(SystemId::Pce, "CdRam", "100200:8:AA")
+            .unwrap();
+        // Explicit region + 21-bit Arcade Card 2 MiB DRAM (`region_id = 2`, 0x00_0000..=0x1F_FFFF)
+        let id_arcade = engine
+            .parse_and_add(SystemId::Pce, "ArcadeDram", "02:180000:16:CAFE=0001")
+            .unwrap();
+        // 8-hex 24-bit raw/PAR shorthand (`AAAAAAVV`, e.g. physical 0x1F_0030 <- 0x42)
+        let id_par = engine
+            .parse_and_add(SystemId::Pce, "RawPar21", "1F003042")
+            .unwrap();
+        // Raw CoW ROM compare-and-replace patches: 16-bit logical and 21-bit physical / 2.5 MiB HuCard
+        let id_rom_log = engine
+            .parse_and_add(SystemId::Pce, "RomLog", "ROM:8123:EA")
+            .unwrap();
+        let id_rom_phys = engine
+            .parse_and_add(SystemId::Pce, "RomPhys21", "ROM:028123:EA=A9")
+            .unwrap();
+        let id_rom_sf2 = engine
+            .parse_and_add(SystemId::Pce, "RomSf2", "ROM:200100:00=01")
+            .unwrap();
+
+        assert_eq!(
+            [
+                id_log8,
+                id_log16,
+                id_phys_wram,
+                id_phys_scd,
+                id_phys_cd,
+                id_arcade,
+                id_par,
+                id_rom_log,
+                id_rom_phys,
+                id_rom_sf2,
+            ],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        );
+        assert_ne!(engine.active_table_hash(), [0u8; 32]);
+        assert_eq!(engine.table().active_ram_cheats().count(), 7);
+        assert_eq!(engine.table().active_rom_cheats().count(), 3);
+
+        // Verify exact decoded payloads for logical, 21-bit physical, Arcade Card, and ROM cheats.
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Pce, "2010:63").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0000_2010,
+                value: 0x63,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Pce, "02:180000:16:CAFE=0001").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 2,
+                addr: 0x0018_0000,
+                value: 0xCAFE,
+                width: CheatWidth::U16,
+                compare: Some(1),
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Pce, "ROM:028123:EA=A9").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x0002_8123,
+                value: 0xEA,
+                compare: Some(0xA9),
+            }
+        );
+
+        // Reject empty, unsupported non-PCE formats, and invalid Raw bounds cleanly.
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Pce, "   "),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        for unsupported in ["GOSSIP", "004-BCE", "004-BCE-E66", "3C6D-4DDD", "12345"] {
+            assert!(
+                matches!(
+                    CheatEngine::decode_for_system(SystemId::Pce, unsupported),
+                    Err(CheatDecodeError::UnsupportedFormat(_))
+                ),
+                "expected UnsupportedFormat on PCE for '{unsupported}'"
+            );
+        }
+        assert!(matches!(
+            CheatEngine::decode_for_system(SystemId::Pce, "ROM:8123:100"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            CheatEngine::decode_for_system(SystemId::Pce, "ROM:8123:00=100"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+
+        // Apply all 7 PCE RAM cheats against a mock PCE + Super CD-ROM^2 + 2 MiB Arcade Card bus.
+        struct MockPceMem {
+            wram: [u8; 0x2000], // 8 KiB Work RAM ($2000..$3FFF logical / $1F0000..$1F1FFF phys)
+            cd_ram: Vec<u8>,    // 256 KiB Super CD-ROM^2 RAM ($0D0000..$10FFFF)
+            arcade_dram: Vec<u8>, // 2 MiB Arcade Card DRAM (region_id = 2)
+        }
+        let mut mem = MockPceMem {
+            wram: [0u8; 0x2000],
+            cd_ram: vec![0u8; 0x4_0000],
+            arcade_dram: vec![0u8; 0x20_0000],
+        };
+        // Seed compare guards so matching writes fire cleanly.
+        mem.wram[0x0012..0x0014].copy_from_slice(&5u16.to_le_bytes());
+        mem.wram[0x0020] = 0x11;
+        mem.arcade_dram[0x18_0000..0x18_0002].copy_from_slice(&1u16.to_le_bytes());
+
+        fn resolve_slice(m: &MockPceMem, region: u8, addr: u32, len: usize) -> Option<&[u8]> {
+            if region == 2 {
+                let off = addr as usize;
+                return m.arcade_dram.get(off..off + len);
+            }
+            if (0x2000..0x4000).contains(&addr) {
+                let off = (addr - 0x2000) as usize;
+                m.wram.get(off..off + len)
+            } else if (0x1F_0000..0x1F_2000).contains(&addr) {
+                let off = (addr - 0x1F_0000) as usize;
+                m.wram.get(off..off + len)
+            } else if (0x0D_0000..0x11_0000).contains(&addr) {
+                let off = (addr - 0x0D_0000) as usize;
+                m.cd_ram.get(off..off + len)
+            } else {
+                None
+            }
+        }
+
+        let applied = engine.apply_frame_ram_cheats(
+            &mut mem,
+            |m, region, addr, width| {
+                let n = width.byte_len();
+                let s = resolve_slice(m, region, addr, n)?;
+                let mut buf = [0u8; 4];
+                buf[..n].copy_from_slice(s);
+                Some(u32::from_le_bytes(buf))
+            },
+            |m, region, addr, val, width| {
+                let n = width.byte_len();
+                let bytes = val.to_le_bytes();
+                let dst = if region == 2 {
+                    let off = addr as usize;
+                    m.arcade_dram.get_mut(off..off + n)
+                } else if (0x2000..0x4000).contains(&addr) {
+                    let off = (addr - 0x2000) as usize;
+                    m.wram.get_mut(off..off + n)
+                } else if (0x1F_0000..0x1F_2000).contains(&addr) {
+                    let off = (addr - 0x1F_0000) as usize;
+                    m.wram.get_mut(off..off + n)
+                } else if (0x0D_0000..0x11_0000).contains(&addr) {
+                    let off = (addr - 0x0D_0000) as usize;
+                    m.cd_ram.get_mut(off..off + n)
+                } else {
+                    None
+                };
+                if let Some(slot) = dst {
+                    slot.copy_from_slice(&bytes[..n]);
+                }
+            },
+        );
+        assert_eq!(applied, 7);
+        assert_eq!(mem.wram[0x0010], 0x63);
+        assert_eq!(
+            u16::from_le_bytes([mem.wram[0x0012], mem.wram[0x0013]]),
+            0x03E7
+        );
+        assert_eq!(mem.wram[0x0020], 0x7F);
+        assert_eq!(mem.wram[0x0030], 0x42);
+        assert_eq!(
+            u32::from_le_bytes(mem.cd_ram[0x0400..0x0404].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+        assert_eq!(mem.cd_ram[0x3_0200], 0xAA);
+        assert_eq!(
+            u16::from_le_bytes([mem.arcade_dram[0x18_0000], mem.arcade_dram[0x18_0001]]),
+            0xCAFE
+        );
+
+        // Verify CoW ROM patching on both 16-bit logical and 21-bit physical Fastmem tables.
+        let mut rom = vec![0x33u8; 0x3_0000];
+        rom[0x02_8123] = 0xA9;
+        let mut pt_logical = FastmemPageTable::new(16, 2);
+        pt_logical.map_rom_page(0x8, 0);
+        let mut engine_log = CheatEngine::new();
+        engine_log
+            .parse_and_add(SystemId::Pce, "RomLog", "ROM:8123:EA")
+            .unwrap();
+        assert_eq!(engine_log.sync_rom_cheats(&mut pt_logical, &rom), 1);
+        assert_eq!(pt_logical.read_u8(0x8123, &[], &rom), Some(0xEA));
+        assert_eq!(engine_log.sync_rom_cheats(&mut pt_logical, &rom), 0);
+
+        let mut pt_phys = FastmemPageTable::new(512, 8);
+        pt_phys.map_rom_page(0x28, 0x02_8000);
+        let mut engine_phys = CheatEngine::new();
+        engine_phys
+            .parse_and_add(SystemId::Pce, "RomPhys", "ROM:028123:EA=A9")
+            .unwrap();
+        assert_eq!(engine_phys.sync_rom_cheats(&mut pt_phys, &rom), 1);
+        assert_eq!(pt_phys.read_u8(0x02_8123, &[], &rom), Some(0xEA));
+        assert_eq!(rom[0x02_8123], 0xA9); // underlying ROM untouched (CoW)
     }
 }

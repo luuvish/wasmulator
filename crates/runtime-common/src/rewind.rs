@@ -1743,4 +1743,246 @@ mod tests {
             assert_eq!(machine.snapshot(), history[expected]);
         }
     }
+
+    #[test]
+    fn pce_hucard_stride_1_and_arcade_card_2mib_stride_4_dirty_page_rewind() {
+        static PCE_DESC: SystemDescriptor = SystemDescriptor {
+            id: SystemId::Pce,
+            display_name: "MOCK-PCE",
+            native_fps_num: 21_477_272,
+            native_fps_den: 358_770,
+            displays: &[],
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+
+        struct MockPceMachine {
+            frame: u64,
+            wram: Vec<u8>,
+            main_ram: Vec<u8>,
+            dirty: DirtyPageBitset,
+        }
+
+        impl MockPceMachine {
+            fn new(ram_bytes: usize) -> Self {
+                let mut main_ram = vec![0u8; ram_bytes];
+                // Seed incompressible pseudo-random bytes so full copies would blow up budget.
+                let mut lcg = 0x5043_4539_1234_5678u64;
+                for chunk in main_ram.chunks_exact_mut(8) {
+                    lcg = lcg
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    chunk.copy_from_slice(&lcg.to_le_bytes());
+                }
+                let pages = ram_bytes.div_ceil(PAGE_SIZE);
+                Self {
+                    frame: 0,
+                    wram: vec![0u8; 8 * 1024],
+                    main_ram,
+                    dirty: DirtyPageBitset::new(pages),
+                }
+            }
+
+            fn snapshot(&self) -> (u64, Vec<u8>, Vec<u8>) {
+                (self.frame, self.wram.clone(), self.main_ram.clone())
+            }
+        }
+
+        impl Machine for MockPceMachine {
+            fn descriptor(&self) -> &'static SystemDescriptor {
+                &PCE_DESC
+            }
+            fn reset(&mut self, _: ResetKind) {
+                self.frame = 0;
+                self.wram.fill(0);
+                self.main_ram.fill(0);
+                self.dirty.mark_all_dirty();
+            }
+            fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+                self.frame += 1;
+                let mix = (ctx.input.pad_buttons[0]
+                    ^ ctx.input.pad_buttons[1].rotate_left(3)
+                    ^ ctx.input.pad_buttons[2].rotate_left(5)
+                    ^ ctx.input.pad_buttons[3].rotate_left(7)) as u64;
+                let wram_idx = ((self.frame * 29 + mix) as usize) % self.wram.len();
+                self.wram[wram_idx] =
+                    self.wram[wram_idx].wrapping_add(((self.frame ^ mix) | 1) as u8);
+
+                let num_pages = self.main_ram.len() / PAGE_SIZE;
+                for salt in [7u64, 31u64] {
+                    let page =
+                        ((self.frame.wrapping_mul(salt).wrapping_add(mix)) as usize) % num_pages;
+                    let off = page * PAGE_SIZE + ((self.frame as usize * 13) % PAGE_SIZE);
+                    self.main_ram[off] = self.main_ram[off].wrapping_add(((salt ^ mix) | 1) as u8);
+                    self.dirty.mark_dirty(page);
+                }
+                Ok(FrameStats {
+                    frame_number: self.frame,
+                    ..FrameStats::default()
+                })
+            }
+            fn step_cycles(
+                &mut self,
+                _: u32,
+                _: &mut FrameContext<'_>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn step_instruction(
+                &mut self,
+                _: &mut FrameContext<'_>,
+                _: Option<&mut dyn DebugProbe>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+                writer.write_section_bytes("META", 1, &self.frame.to_le_bytes())?;
+                writer.write_section_bytes("WRAM", 1, &self.wram)?;
+                writer.write_section_bytes("MAIN_RAM", 1, &self.main_ram)?;
+                Ok(())
+            }
+            fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+                reader.expect_system(SystemId::Pce, 1)?;
+                let (_, meta) = reader.read_section_bytes("META")?;
+                self.frame = u64::from_le_bytes(meta.try_into().unwrap());
+                let (_, wram) = reader.read_section_bytes("WRAM")?;
+                self.wram.copy_from_slice(wram);
+                let (_, main_ram) = reader.read_section_bytes("MAIN_RAM")?;
+                self.main_ram.copy_from_slice(main_ram);
+                self.dirty.clear();
+                Ok(())
+            }
+            fn take_dirty_pages(&mut self, out: &mut [u64]) {
+                self.dirty.take_into(out);
+            }
+            fn sync_cheats(&mut self, _: &CheatTable) {}
+            fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let mut fb = OwnedFramebuffer::new_single(512, 242);
+        let mut audio = NullAudioSink::new();
+
+        // Part 1: HuCard / SuperGrafx 1-frame stride (32 KiB RAM, 8 x 4 KiB pages).
+        let mut hucard = MockPceMachine::new(32 * 1024);
+        let mut rewind_hc = RewindBuffer::new(RewindConfig {
+            enabled: true,
+            stride: 1,
+            max_bytes: 4 * 1024 * 1024,
+            schema_version: 1,
+        });
+        rewind_hc
+            .record_machine_frame(&mut hucard, 0, InputFrame::neutral())
+            .unwrap();
+        let mut hc_history = vec![hucard.snapshot()];
+        for f in 1..=12u64 {
+            let mut input = InputFrame::neutral();
+            if f.is_multiple_of(2) {
+                input.set_button(0, button_bits::A | button_bits::START, true);
+                input.set_button(3, button_bits::B, true);
+            }
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            hucard.run_frame(&mut ctx).unwrap();
+            rewind_hc
+                .record_machine_frame(&mut hucard, f, input)
+                .unwrap();
+            hc_history.push(hucard.snapshot());
+        }
+        assert_eq!(rewind_hc.stats().stride, 1);
+        for expected in (0..12usize).rev() {
+            let landed = rewind_hc.rewind_one_frame(&mut hucard, &mut fb).unwrap();
+            assert_eq!(landed, expected as u64);
+            assert_eq!(hucard.snapshot(), hc_history[expected]);
+        }
+
+        // Part 2: 2 MiB Arcade Card adaptive 4-frame stride (512 x 4 KiB dirty-tracked pages).
+        const ARCADE_RAM_BYTES: usize = 2 * 1024 * 1024;
+        let mut arcade = MockPceMachine::new(ARCADE_RAM_BYTES);
+        let mut rewind_ac = RewindBuffer::new(RewindConfig {
+            enabled: true,
+            stride: 4,
+            max_bytes: DEFAULT_REWIND_MAX_BYTES,
+            schema_version: 1,
+        });
+        rewind_ac
+            .record_machine_frame(&mut arcade, 0, InputFrame::neutral())
+            .unwrap();
+        let mut ac_history = vec![arcade.snapshot()];
+        for f in 1..=18u64 {
+            let mut input = InputFrame::neutral();
+            if f.is_multiple_of(3) {
+                input.set_button(0, button_bits::A | button_bits::X, true);
+            }
+            if f.is_multiple_of(5) {
+                input.set_button(2, button_bits::RIGHT | button_bits::Y, true);
+            }
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            arcade.run_frame(&mut ctx).unwrap();
+            rewind_ac
+                .record_machine_frame(&mut arcade, f, input)
+                .unwrap();
+            ac_history.push(arcade.snapshot());
+        }
+
+        // Every non-base keyframe must use SparseDirtyXorLz4 on the 2 MiB MAIN_RAM region.
+        assert_eq!(rewind_ac.stats().stride, 4);
+        assert_eq!(rewind_ac.stats().keyframes_stored, 5); // frames 0, 4, 8, 12, 16
+        for slot in rewind_ac.keyframes.iter().skip(1) {
+            match &slot.delta_to_prev {
+                ReverseDelta::SparseDirtyXorLz4 {
+                    dirty_region_len,
+                    page_indices,
+                    ..
+                } => {
+                    assert_eq!(*dirty_region_len, ARCADE_RAM_BYTES);
+                    assert!(
+                        !page_indices.is_empty() && page_indices.len() <= 8,
+                        "expected <= 8 dirty pages per 4-frame window, got {}",
+                        page_indices.len()
+                    );
+                }
+                other => panic!("expected SparseDirtyXorLz4 for 2 MiB Arcade Card, got {other:?}"),
+            }
+        }
+        // Total memory stays near a single 2 MiB tip + tiny sparse deltas (well below 4 MiB).
+        assert!(
+            rewind_ac.memory_usage_bytes() < 3 * 1024 * 1024,
+            "sparse 2 MiB Arcade Card rewind used {} bytes",
+            rewind_ac.memory_usage_bytes()
+        );
+
+        // Rewind to frame 11 (mid-stride), resume forward for 3 frames, then rewind all the way to 0.
+        for expected in (11..18usize).rev() {
+            let landed = rewind_ac.rewind_one_frame(&mut arcade, &mut fb).unwrap();
+            assert_eq!(landed, expected as u64);
+            assert_eq!(arcade.snapshot(), ac_history[expected]);
+        }
+        let mut branch_history = ac_history[..=11].to_vec();
+        for f in 12..=14u64 {
+            let mut input = InputFrame::neutral();
+            input.set_button(1, button_bits::B | button_bits::START, true);
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            arcade.run_frame(&mut ctx).unwrap();
+            rewind_ac
+                .record_machine_frame(&mut arcade, f, input)
+                .unwrap();
+            branch_history.push(arcade.snapshot());
+        }
+        for expected in (0..14usize).rev() {
+            let landed = rewind_ac.rewind_one_frame(&mut arcade, &mut fb).unwrap();
+            assert_eq!(landed, expected as u64);
+            assert_eq!(arcade.snapshot(), branch_history[expected]);
+        }
+    }
 }

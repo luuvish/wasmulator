@@ -725,7 +725,7 @@ pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) 
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, pce)"
         ))
     })
 }
@@ -1597,9 +1597,13 @@ mod tests {
         assert_eq!(parse_system_id("GBA").unwrap(), SystemId::Gba);
         assert_eq!(parse_system_id("gb").unwrap(), SystemId::Gb);
         assert_eq!(parse_system_id("GB").unwrap(), SystemId::Gb);
+        assert_eq!(parse_system_id("pce").unwrap(), SystemId::Pce);
+        assert_eq!(parse_system_id("PCE").unwrap(), SystemId::Pce);
         let err = parse_system_id("psx").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
+        assert!(err.contains("pce"), "error should list pce: {err}");
+        assert!(parse_system_id("pc88").is_err());
     }
 
     #[test]
