@@ -926,7 +926,35 @@ impl SnesBus {
 
     /// Advances the SNES scanline/dot scheduler by `dt` master cycles (including DRAM refresh,
     /// HDMA init/steps, visible scanline rendering, VBlank NMI, Auto-Joypad Read, and H/V-IRQ).
+    #[inline(always)]
     pub fn advance_master_cycles(&mut self, dt: u32) {
+        let prev = self.line_cycle;
+        let next = prev.saturating_add(dt);
+        if next < SNES_SHORT_SCANLINE_MASTER_CYCLES {
+            let no_hirq = (self.nmitimen & 0x10) == 0 || {
+                let target = u32::from(self.htime) << 2;
+                next < target || prev >= target
+            };
+            if no_hirq {
+                let no_hdma_init = self.scanline != 0 || self.hdma_init_done || next < 24;
+                let quiet = no_hdma_init
+                    && (next < 538
+                        || (self.dram_refreshed
+                            && (next < 1096
+                                || (self.line_rendered && self.hdma_step_done)
+                                || self.scanline > self.ppu.visible_scanlines())));
+                if quiet {
+                    self.line_cycle = next;
+                    self.add_clock_cycles(dt);
+                    return;
+                }
+            }
+        }
+        self.advance_master_cycles_slow(dt);
+    }
+
+    #[inline(never)]
+    fn advance_master_cycles_slow(&mut self, dt: u32) {
         let mut remaining = dt;
         self.add_clock_cycles(dt);
 
@@ -1066,7 +1094,7 @@ impl SnesBus {
 
     fn run_general_dma(&mut self, mask: u8) -> u32 {
         let mut dma = core::mem::take(&mut self.dma);
-        let master_now = self.master_cycles + u64::from(self.step_master_cycles);
+        let master_now = self.master_cycles;
         let mut adapter = SnesDmaAdapter {
             bus: self,
             sdd1_stream_base: None,
@@ -1104,8 +1132,7 @@ impl SnesBus {
 
     #[inline]
     fn current_h_dot(&self) -> u16 {
-        let line_len = self.current_scanline_cycles();
-        (((self.line_cycle + self.step_master_cycles) % line_len) >> 2) as u16
+        (self.line_cycle >> 2) as u16
     }
 
     fn read_b_bus(&mut self, b_addr: u8) -> u8 {
@@ -1517,6 +1544,7 @@ impl SnesBus {
                     if val != 0 {
                         let dma_cyc = self.run_general_dma(val);
                         self.step_master_cycles = self.step_master_cycles.saturating_add(dma_cyc);
+                        self.advance_master_cycles(dma_cyc);
                     }
                 }
                 0x420C => self.dma.write_hdma_enable(val),
@@ -1570,6 +1598,29 @@ impl SnesBus {
         self.open_bus = val;
         if !self.fastmem.write_u8(addr, val, &mut self.wram) {
             self.write_slow(addr, val);
+        }
+    }
+
+    /// Writes a byte directly to WRAM, cartridge SRAM, or coprocessor RAM (`$40..=$43` SA-1
+    /// BW-RAM / `$70..=$71` SuperFX RAM) without advancing bus/scheduler clocks or triggering
+    /// hardware MMIO side effects (used by cheat application and `DebugInspector`).
+    pub(crate) fn write_bus_ram_no_clock(&mut self, addr: u32, val: u8) {
+        let a = addr & 0x00FF_FFFF;
+        if self.fastmem.write_u8(a, val, &mut self.wram) {
+            return;
+        }
+        let bank = ((a >> 16) & 0xFF) as u8;
+        let off = (a & 0xFFFF) as u16;
+        match self.fastmem.entry((a as usize) >> 12).kind {
+            wasmulator_runtime_common::PageKind::Mmio {
+                handler_id: MMIO_SRAM,
+            } => self.write_sram_at(bank, off, val),
+            wasmulator_runtime_common::PageKind::Mmio {
+                handler_id: MMIO_COPROC,
+            } if (0x40..=0x43).contains(&bank) || bank == 0x70 || bank == 0x71 => {
+                self.write_coproc_space(bank, off, val);
+            }
+            _ => {}
         }
     }
 
@@ -1690,9 +1741,9 @@ impl Bus65816 for SnesBus {
     #[inline(always)]
     fn read(&mut self, addr: u32) -> u8 {
         let a = addr & 0x00FF_FFFF;
-        self.step_master_cycles = self
-            .step_master_cycles
-            .saturating_add(self.access_master_cycles(a));
+        let cyc = self.access_master_cycles(a);
+        self.step_master_cycles = self.step_master_cycles.saturating_add(cyc);
+        self.advance_master_cycles(cyc);
         let rom = self.cart.as_ref().map_or(&[][..], Cartridge::rom);
         let val = if let Some(b) = self.fastmem.read_u8(a, &self.wram, rom) {
             b
@@ -1709,9 +1760,9 @@ impl Bus65816 for SnesBus {
     #[inline(always)]
     fn write(&mut self, addr: u32, val: u8) {
         let a = addr & 0x00FF_FFFF;
-        self.step_master_cycles = self
-            .step_master_cycles
-            .saturating_add(self.access_master_cycles(a));
+        let cyc = self.access_master_cycles(a);
+        self.step_master_cycles = self.step_master_cycles.saturating_add(cyc);
+        self.advance_master_cycles(cyc);
         self.open_bus = val;
         if !self.fastmem.write_u8(a, val, &mut self.wram) {
             self.write_slow(a, val);
@@ -1729,21 +1780,32 @@ impl Bus65816 for SnesBus {
     #[inline(always)]
     fn idle(&mut self) {
         self.step_master_cycles = self.step_master_cycles.saturating_add(6);
+        self.advance_master_cycles(6);
     }
 
     #[inline]
     fn read_vector(&mut self, addr: u32) -> u8 {
         let a = addr & 0x00FF_FFFF;
+        let cyc = self.access_master_cycles(a);
+        self.step_master_cycles = self.step_master_cycles.saturating_add(cyc);
+        self.advance_master_cycles(cyc);
         if let ActiveCoprocessor::Sa1(sa1) = &self.coproc {
             if let Some(v) = sa1.snes_vector_override(a as u16) {
-                self.step_master_cycles = self
-                    .step_master_cycles
-                    .saturating_add(self.access_master_cycles(a));
                 self.open_bus = v;
                 return v;
             }
         }
-        self.read(a)
+        let rom = self.cart.as_ref().map_or(&[][..], Cartridge::rom);
+        let val = if let Some(b) = self.fastmem.read_u8(a, &self.wram, rom) {
+            b
+        } else {
+            self.read_slow(a)
+        };
+        self.open_bus = val;
+        if self.track_mem_access {
+            self.last_mem_access = Some((a, val, false));
+        }
+        val
     }
 }
 

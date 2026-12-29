@@ -433,7 +433,7 @@ impl DebugInspector for SnesMachine {
                 let n = data.len().min(0x0100_0000 - off);
                 for (i, &b) in data.iter().take(n).enumerate() {
                     let addr = (off + i) as u32;
-                    let _ = self.bus.fastmem.write_u8(addr, b, &mut self.bus.wram);
+                    self.bus.write_bus_ram_no_clock(addr, b);
                 }
                 n
             }

@@ -352,7 +352,7 @@ static SNES_MEDIA_SLOTS: &[MediaSlotDescriptor] = &[
     MediaSlotDescriptor {
         slot_id: media_slots::CARTRIDGE,
         name: "Cartridge",
-        extensions: &[".sfc", ".smc"],
+        extensions: &[".sfc", ".smc", ".fig", ".swc"],
         writable: false,
         required: true,
         hot_swappable: true,
@@ -477,7 +477,10 @@ mod tests {
 
         assert_eq!(SNES_DESCRIPTOR.media_slots.len(), 2);
         assert_eq!(SNES_DESCRIPTOR.media_slots[0].name, "Cartridge");
-        assert_eq!(SNES_DESCRIPTOR.media_slots[0].extensions, &[".sfc", ".smc"]);
+        assert_eq!(
+            SNES_DESCRIPTOR.media_slots[0].extensions,
+            &[".sfc", ".smc", ".fig", ".swc"]
+        );
         assert!(!SNES_DESCRIPTOR.media_slots[0].writable);
         assert!(SNES_DESCRIPTOR.media_slots[0].required);
         assert_eq!(SNES_DESCRIPTOR.media_slots[1].name, "Battery Save (SRAM)");

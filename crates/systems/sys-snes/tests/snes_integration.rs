@@ -1399,3 +1399,174 @@ fn snes_native_performance_budget_smoke() {
         "SNES native release throughput {fps:.1} FPS is below 600 FPS (10x realtime) target"
     );
 }
+
+// =============================================================================
+// 8. Real-World Hardware Timing & DMA Bit-Layout Regressions
+// =============================================================================
+
+#[test]
+fn snes_rdnmi_poll_loop_with_nmi_enabled_exits_without_deadlock() {
+    // Verifies per-bus-cycle timing of RDNMI ($4210) vs NMI delivery:
+    // An NMI-enabled (NMITIMEN = $81) `LDA $4210; BPL` polling loop whose NMI handler also
+    // reads $4210 (clearing RDNMI) must observe bit 7 = 1 when V=225 occurs mid-instruction
+    // and break out within <= 3 frames across all initial loop phase alignments.
+    for pad_nops in 0..=6usize {
+        let mut rb = RomBuilder::new_lorom(0x10000, "RDNMI NMI RACE", 0x30, 0x00, 0x00);
+
+        // Boot at $00:8000 -> enable FastROM and JML $80:8010
+        #[rustfmt::skip]
+        let boot: &[u8] = &[
+            0x78, 0x18, 0xFB, 0xE2, 0x30, // SEI; CLC; XCE; SEP #$30
+            0xA9, 0x01, 0x8D, 0x0D, 0x42, // MEMSEL = 1 (FastROM)
+            0x5C, 0x10, 0x80, 0x80,       // JML $80:8010
+        ];
+        rb.write_at(0x00_8000, boot);
+
+        // FastROM polling routine at $80:8010 (bank $80 mirrors ROM offset $0000)
+        let mut fast_code = Vec::new();
+        fast_code.extend_from_slice(&[
+            0xAD, 0x10, 0x42, // LDA $4210 (clear any stale RDNMI)
+            0xA9, 0x81, 0x8D, 0x00, 0x42, // NMITIMEN = $81 (NMI + AutoJoy)
+        ]);
+        fast_code.resize(fast_code.len() + pad_nops, 0xEA); // phase-shifting NOPs
+        fast_code.extend_from_slice(&[
+            0xA9, 0x01, 0x85, 0x01, // WRAM[$01] = 1 (entered poll loop)
+            // poll:
+            0xAD, 0x10, 0x42, // LDA $4210 (4 FastROM/IO cycles = 24 mc)
+            0x10, 0xFB, // BPL poll  (3 cycles = 18 mc; 42 mc/iter)
+            0xA9, 0xAA, 0x85, 0x02, // WRAM[$02] = $AA (broke out of poll loop!)
+            0x80, 0xFE, // BRA * (spin)
+        ]);
+        rb.write_at(0x00_8010, &fast_code);
+
+        // NMI handler at $00:8100: clears RDNMI via `LDA $4210`, increments WRAM[$00], RTI
+        #[rustfmt::skip]
+        let nmi: &[u8] = &[
+            0x48,             // PHA
+            0xAD, 0x10, 0x42, // LDA $4210 (clears RDNMI!)
+            0xE6, 0x00,       // INC $00
+            0x68,             // PLA
+            0x40,             // RTI
+        ];
+        rb.write_at(0x00_8100, nmi);
+        rb.set_vectors(0x8000, 0x8100, 0x8120);
+
+        let mut m = SnesMachine::new();
+        m.load_rom_bytes(&rb.finish()).unwrap();
+
+        // Confirm frame-0 reset leaves all bus clocks and accumulators clean at zero.
+        assert_eq!(m.bus().master_cycles, 0);
+        assert_eq!(m.bus().line_cycle, 0);
+        assert!(!m.bus().hdma_init_done);
+        assert_eq!(m.bus().apu_cycle_accum, 0);
+        assert_eq!(m.bus().coproc_cycle_accum, 0);
+        assert_eq!(m.bus().step_master_cycles, 0);
+
+        let mut fb = OwnedFramebuffer::new_single(512, 448);
+        let mut audio = NullAudioSink::default();
+        let neutral = InputFrame::neutral();
+        let mut exited_frame = None;
+        for frame in 1..=3 {
+            let mut ctx = FrameContext::new(&neutral, &mut fb, &mut audio);
+            m.run_frame(&mut ctx).unwrap();
+            if m.bus().wram[0x02] == 0xAA {
+                exited_frame = Some(frame);
+                break;
+            }
+        }
+        assert_eq!(
+            m.bus().wram[0x01],
+            0x01,
+            "pad_nops={pad_nops}: never reached poll loop"
+        );
+        assert!(
+            exited_frame.is_some(),
+            "pad_nops={pad_nops}: LDA $4210 / BPL deadlocked past 3 frames (NMI count={})",
+            m.bus().wram[0x00]
+        );
+        assert!(
+            m.bus().wram[0x00] >= 1,
+            "pad_nops={pad_nops}: expected NMI handler to have executed"
+        );
+    }
+}
+
+#[test]
+fn snes_general_dma_dmap_08_wram_and_09_vram_fixed_zero_fill_end_to_end() {
+    // Verifies DMAP bit 3 (0x08) = fixed A-bus end-to-end inside SnesMachine:
+    // - DMAP = $08 (mode 0, fixed) zero-filling WRAM via $2180 from $00:0000 = 0x00
+    // - DMAP = $09 (mode 1, fixed) zero-filling VRAM via $2118/$2119 from $00:0000 = 0x00
+    // Ensures A1T stays fixed at $0000 and never decrements through $00:FFFF (ROM vectors).
+    let mut rb = RomBuilder::new_lorom(0x10000, "DMAP FIXED FILL", 0x20, 0x02, 0x03);
+
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0x78, 0x18, 0xFB, 0xE2, 0x30, // SEI; CLC; XCE; SEP #$30
+        0xA9, 0x80, 0x8D, 0x00, 0x21, // INIDISP = forced blank
+        0x64, 0x00,                   // STZ $00 (zero byte source at $00:0000)
+
+        // Pre-fill WRAM $0200..$0240 with $CC so zero-fill is observable
+        0xA2, 0x00,
+        0xA9, 0xCC,
+        0x9D, 0x00, 0x02, // STA $0200,X
+        0xE8, 0xE0, 0x40, 0xD0, 0xF8,
+
+        // Pre-fill VRAM words $0000..$001F (64 bytes) with $55/$AA
+        0xA9, 0x80, 0x8D, 0x15, 0x21, // VMAIN = $80
+        0x9C, 0x16, 0x21, 0x9C, 0x17, 0x21, // VMADD = $0000
+        0xA2, 0x20,
+        0xA9, 0x55, 0x8D, 0x18, 0x21,
+        0xA9, 0xAA, 0x8D, 0x19, 0x21,
+        0xCA, 0xD0, 0xF3,
+
+        // 1. DMAP = $08 (fixed bit 3, mode 0 -> $2180 WMDATA): clear WRAM $0200..$0240 from $00:0000
+        0x9C, 0x81, 0x21,             // WMADDL = $00
+        0xA9, 0x02, 0x8D, 0x82, 0x21, // WMADDM = $02
+        0x9C, 0x83, 0x21,             // WMADDH = $00
+        0xA9, 0x08, 0x8D, 0x00, 0x43, // DMAP0 = $08 (fixed, mode 0)
+        0xA9, 0x80, 0x8D, 0x01, 0x43, // BBAD0 = $80 ($2180 WMDATA)
+        0x9C, 0x02, 0x43, 0x9C, 0x03, 0x43, 0x9C, 0x04, 0x43, // A1T0/A1B0 = $00:0000
+        0xA9, 0x40, 0x8D, 0x05, 0x43, 0x9C, 0x06, 0x43,       // DAS0 = 64
+        0xA9, 0x01, 0x8D, 0x0B, 0x42, // MDMAEN = ch0
+
+        // 2. DMAP = $09 (fixed bit 3, mode 1 -> $2118/$2119): clear VRAM $0000..$001F from $00:0000
+        0xA9, 0x80, 0x8D, 0x15, 0x21, // VMAIN = $80
+        0x9C, 0x16, 0x21, 0x9C, 0x17, 0x21, // VMADD = $0000
+        0xA9, 0x09, 0x8D, 0x10, 0x43, // DMAP1 = $09 (fixed, mode 1)
+        0xA9, 0x18, 0x8D, 0x11, 0x43, // BBAD1 = $18 ($2118/$2119)
+        0x9C, 0x12, 0x43, 0x9C, 0x13, 0x43, 0x9C, 0x14, 0x43, // A1T1/A1B1 = $00:0000
+        0xA9, 0x40, 0x8D, 0x15, 0x43, 0x9C, 0x16, 0x43,       // DAS1 = 64
+        0xA9, 0x02, 0x8D, 0x0B, 0x42, // MDMAEN = ch1
+
+        0xA9, 0x5A, 0x85, 0x01, // WRAM[$01] = $5A (done marker)
+        0x80, 0xFE,             // BRA *
+    ];
+    rb.write_at(0x00_8000, code);
+
+    let mut m = SnesMachine::new();
+    m.load_rom_bytes(&rb.finish()).unwrap();
+
+    // Also verify PAR SRAM cheat writes never advance master_cycles or line_cycle.
+    let mut cheats = CheatEngine::new();
+    cheats
+        .parse_and_add(SystemId::Snes, "ParSram", "700005AB")
+        .unwrap();
+    let mc_before = m.bus().master_cycles;
+    let lc_before = m.bus().line_cycle;
+    m.sync_cheats(cheats.table());
+    assert_eq!(m.bus().master_cycles, mc_before);
+    assert_eq!(m.bus().line_cycle, lc_before);
+    assert_eq!(m.bus().peek_24(0x70_0005), 0xAB);
+
+    let mut fb = OwnedFramebuffer::new_single(512, 448);
+    let mut audio = NullAudioSink::default();
+    let neutral = InputFrame::neutral();
+    let mut ctx = FrameContext::new(&neutral, &mut fb, &mut audio);
+    m.run_frame(&mut ctx).unwrap();
+
+    assert_eq!(m.bus().wram[0x01], 0x5A);
+    assert_eq!(&m.bus().wram[0x0200..0x0240], &[0u8; 64]);
+    assert_eq!(m.bus().dma.channels[0].a1t, 0x0000);
+    assert_eq!(&m.bus().ppu.vram_bytes()[0..64], &[0u8; 64]);
+    assert_eq!(m.bus().dma.channels[1].a1t, 0x0000);
+}

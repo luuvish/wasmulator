@@ -44,7 +44,7 @@ const TRANSFER_PATTERNS: [&[u8]; 8] = [
 /// State for a single SNES DMA/HDMA channel (`0..8`, registers `$43x0..=$43xB`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DmaChannel {
-    /// `$43x0` `DMAPx`: control byte (dir, indirect, unused, fixed, dec, mode[2:0]).
+    /// `$43x0` `DMAPx`: control byte (dir, indirect, unused, dec, fixed, mode[2:0]).
     pub dmap: u8,
     /// `$43x1` `BBADx`: B-bus destination/source base register (`$2100 + bbad`).
     pub bbad: u8,
@@ -109,16 +109,16 @@ impl DmaChannel {
         (self.dmap & 0x40) != 0
     }
 
-    /// Returns `true` when General DMA holds `A1T` fixed (`DMAP` bit 4 = 1).
+    /// Returns `true` when General DMA holds `A1T` fixed (`DMAP` bit 3 = 1).
     #[inline]
     pub const fn fixed_a(&self) -> bool {
-        (self.dmap & 0x10) != 0
+        (self.dmap & 0x08) != 0
     }
 
-    /// Returns `true` when General DMA decrements `A1T` (`DMAP` bit 3 = 1).
+    /// Returns `true` when General DMA decrements `A1T` (`DMAP` bit 4 = 1).
     #[inline]
     pub const fn decrement_a(&self) -> bool {
-        (self.dmap & 0x08) != 0
+        (self.dmap & 0x10) != 0
     }
 
     /// Returns the 3-bit transfer mode (`0..=7`).
@@ -524,7 +524,7 @@ mod tests {
 
         // Mode 4 (p, p+1, p+2, p+3), fixed A-bus
         bus.b_log.clear();
-        dma.write_register(0x4310, 0x14); // fixed=1, mode=4
+        dma.write_register(0x4310, 0x0C); // fixed=1 (bit 3), mode=4
         dma.write_register(0x4311, 0x26);
         dma.write_register(0x4312, 0x02);
         dma.write_register(0x4313, 0x10);
@@ -540,7 +540,7 @@ mod tests {
 
         // B->A transfer with decrement
         bus.b_regs[0x80] = 0xAB;
-        dma.write_register(0x4320, 0x88); // B->A, decrement, mode 0
+        dma.write_register(0x4320, 0x90); // B->A (bit 7), decrement (bit 4), mode 0
         dma.write_register(0x4321, 0x80);
         dma.write_register(0x4322, 0x05);
         dma.write_register(0x4323, 0x20);
@@ -560,7 +560,7 @@ mod tests {
         let mut bus = MockDmaBus::new();
         bus.ram[0x0000] = 0x77;
 
-        dma.write_register(0x4300, 0x10); // fixed A->B mode 0
+        dma.write_register(0x4300, 0x08); // fixed (bit 3) A->B mode 0
         dma.write_register(0x4301, 0x80);
         dma.write_register(0x4302, 0x00);
         dma.write_register(0x4303, 0x00);
@@ -571,7 +571,87 @@ mod tests {
         let cyc = dma.execute_general_dma(&mut bus, 0x01);
         assert_eq!(cyc, 8 + 8 + 65_536 * 8);
         assert_eq!(bus.b_log.len(), 65_536);
+        assert!(bus.b_log.iter().all(|&(_, v)| v == 0x77));
+        assert_eq!(dma.channels[0].a1t, 0x0000);
         assert_eq!(dma.channels[0].das, 0);
+    }
+
+    #[test]
+    fn general_dma_dmap_08_wram_and_09_vram_fixed_zero_fill() {
+        let mut dma = DmaController::new();
+        let mut bus = MockDmaBus::new();
+
+        // Source zero byte at $00:0000; place non-zero sentinels at $00:FFFC..=$00:FFFF to
+        // catch any erroneous A1T decrement wrap-around into $FFFF (e.g. ROM reset vectors).
+        bus.ram[0x0000] = 0x00;
+        bus.ram[0xFFFC] = 0xDE;
+        bus.ram[0xFFFD] = 0xAD;
+        bus.ram[0xFFFE] = 0xBE;
+        bus.ram[0xFFFF] = 0xEF;
+
+        // 1. DMAP = $08 (fixed bit 3, mode 0 -> $2180 WMDATA WRAM zero-fill)
+        dma.write_register(0x4300, 0x08);
+        dma.write_register(0x4301, 0x80);
+        dma.write_register(0x4302, 0x00);
+        dma.write_register(0x4303, 0x00);
+        dma.write_register(0x4304, 0x00);
+        dma.write_register(0x4305, 0x08);
+        dma.write_register(0x4306, 0x00);
+        let _ = dma.execute_general_dma(&mut bus, 0x01);
+        assert_eq!(bus.b_log, vec![(0x80, 0x00); 8]);
+        assert_eq!(dma.channels[0].a1t, 0x0000);
+        assert_eq!(dma.channels[0].das, 0);
+
+        // 2. DMAP = $09 (fixed bit 3, mode 1 -> $2118/$2119 VMDATA VRAM 16-bit zero-fill)
+        bus.b_log.clear();
+        dma.write_register(0x4300, 0x09);
+        dma.write_register(0x4301, 0x18);
+        dma.write_register(0x4302, 0x00);
+        dma.write_register(0x4303, 0x00);
+        dma.write_register(0x4304, 0x00);
+        dma.write_register(0x4305, 0x06);
+        dma.write_register(0x4306, 0x00);
+        let _ = dma.execute_general_dma(&mut bus, 0x01);
+        assert_eq!(
+            bus.b_log,
+            vec![
+                (0x18, 0x00),
+                (0x19, 0x00),
+                (0x18, 0x00),
+                (0x19, 0x00),
+                (0x18, 0x00),
+                (0x19, 0x00),
+            ]
+        );
+        assert_eq!(dma.channels[0].a1t, 0x0000);
+        assert_eq!(dma.channels[0].das, 0);
+
+        // 3. DMAP = $18 (both fixed bit 3 and dec bit 4 set): fixed takes precedence on hardware
+        bus.b_log.clear();
+        bus.ram[0x0000] = 0x5A;
+        dma.write_register(0x4300, 0x18);
+        dma.write_register(0x4301, 0x80);
+        dma.write_register(0x4302, 0x00);
+        dma.write_register(0x4303, 0x00);
+        dma.write_register(0x4304, 0x00);
+        dma.write_register(0x4305, 0x04);
+        dma.write_register(0x4306, 0x00);
+        let _ = dma.execute_general_dma(&mut bus, 0x01);
+        assert_eq!(bus.b_log, vec![(0x80, 0x5A); 4]);
+        assert_eq!(dma.channels[0].a1t, 0x0000);
+
+        // 4. DMAP = $10 (decrement bit 4 only): A1T decrements cleanly from $0000 -> $FFFF -> $FFFE
+        bus.b_log.clear();
+        dma.write_register(0x4300, 0x10);
+        dma.write_register(0x4301, 0x80);
+        dma.write_register(0x4302, 0x00);
+        dma.write_register(0x4303, 0x00);
+        dma.write_register(0x4304, 0x00);
+        dma.write_register(0x4305, 0x03);
+        dma.write_register(0x4306, 0x00);
+        let _ = dma.execute_general_dma(&mut bus, 0x01);
+        assert_eq!(bus.b_log, vec![(0x80, 0x5A), (0x80, 0xEF), (0x80, 0xBE)]);
+        assert_eq!(dma.channels[0].a1t, 0xFFFD);
     }
 
     #[test]

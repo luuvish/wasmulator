@@ -176,7 +176,7 @@ impl SnesMachine {
         self.bus.ppu.debug_layer_mask()
     }
 
-    /// Convenience helper to load raw `.sfc`/`.smc` cartridge ROM bytes directly.
+    /// Convenience helper to load raw `.sfc`/`.smc`/`.fig`/`.swc` cartridge ROM bytes directly.
     pub fn load_rom_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         let cart = Cartridge::from_bytes(bytes)?;
         let coproc = ActiveCoprocessor::from_cartridge(&cart)?;
@@ -332,13 +332,18 @@ impl SnesMachine {
 
     // ---- Internal Hot-Loop Execution & Audio/Video Flush ----
 
-    /// Steps one 5A22 65C816 instruction and advances scanline/DMA/HDMA/IRQ/NMI timing.
+    /// Steps one 5A22 65C816 instruction (bus cycles advance master timing inline inside
+    /// `SnesBus`) and latches any resulting VBlank NMI / IRQ lines on the instruction boundary.
     #[inline(always)]
     fn step_one_cpu_instruction(&mut self) -> u32 {
         self.bus.step_master_cycles = 0;
         let _cpu_cyc = self.cpu.step(&mut self.bus);
-        let dt = self.bus.step_master_cycles.max(6);
-        self.bus.advance_master_cycles(dt);
+        let dt = if self.bus.step_master_cycles == 0 {
+            self.bus.advance_master_cycles(6);
+            6
+        } else {
+            self.bus.step_master_cycles
+        };
         if self.bus.take_pending_nmi() {
             self.cpu.nmi();
         }
@@ -424,7 +429,13 @@ impl Machine for SnesMachine {
         } else {
             self.cpu.reset(&mut self.bus);
         }
-        // Reset step_master_cycles consumed by the reset vector fetch itself.
+        // Reset scheduler/clock accumulators advanced by the reset vector fetch itself so
+        // frame-0 reset and SaveState determinism invariants remain clean.
+        self.bus.master_cycles = 0;
+        self.bus.line_cycle = 0;
+        self.bus.hdma_init_done = false;
+        self.bus.apu_cycle_accum = 0;
+        self.bus.coproc_cycle_accum = 0;
         self.bus.step_master_cycles = 0;
         self.cpu.set_irq_line(false);
     }
@@ -889,9 +900,7 @@ impl Machine for SnesMachine {
                                             continue;
                                         }
                                     }
-                                    use wasmulator_cpu_65816::Bus65816;
-                                    self.bus.write(target, val_bytes[i]);
-                                    self.bus.step_master_cycles = 0;
+                                    self.bus.write_bus_ram_no_clock(target, val_bytes[i]);
                                 }
                             }
                         }
