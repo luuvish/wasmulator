@@ -1980,3 +1980,155 @@ fn virtual_rtt_deferred_readback_empty_trailing_and_rerender_unbind() {
         CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK
     );
 }
+
+#[test]
+fn double_buffer_backbuffer_swap_and_waitvblank_promote_to_primary() {
+    let mut mem = FlatGeMemory::new(128 * 1024);
+    let mut ge = PspGe::new();
+    let front_fbp = PSP_EDRAM_BASE;
+    let back_fbp = PSP_EDRAM_BASE + 0x0008_8000;
+    ge.set_primary_fbp(front_fbp);
+
+    // Clear sprite covering 480x272 (color8888 + f32 pos, Through mode)
+    let clear_blue_vaddr = RAM_BASE + 0x1000;
+    mem.write_u32(clear_blue_vaddr, 0xFF80_4020); // R=0x20, G=0x40, B=0x80, A=0xFF
+    mem.write_f32_slice(clear_blue_vaddr + 4, &[0.0, 0.0, 0.0]);
+    mem.write_u32(clear_blue_vaddr + 16, 0xFF80_4020);
+    mem.write_f32_slice(clear_blue_vaddr + 20, &[480.0, 272.0, 1.0]);
+
+    // Bright green triangle in the middle of the screen
+    let tri_green_vaddr = RAM_BASE + 0x1200;
+    for (i, &(x, y)) in [(240.0f32, 60.0f32), (340.0, 210.0), (140.0, 210.0)]
+        .iter()
+        .enumerate()
+    {
+        let off = tri_green_vaddr + (i as u32) * 16;
+        mem.write_u32(off, 0xFF10_F020); // R=0x20, G=0xF0, B=0x10, A=0xFF
+        mem.write_f32_slice(off + 4, &[x, y, 0.5]);
+    }
+
+    // Bright red quad for front-buffer displacement test
+    let quad_red_vaddr = RAM_BASE + 0x1400;
+    mem.write_u32(quad_red_vaddr, 0xFF00_00EE); // R=0xEE, G=0x00, B=0x00, A=0xFF
+    mem.write_f32_slice(quad_red_vaddr + 4, &[0.0, 0.0, 0.0]);
+    mem.write_u32(quad_red_vaddr + 16, 0xFF00_00EE);
+    mem.write_f32_slice(quad_red_vaddr + 20, &[480.0, 272.0, 0.0]);
+
+    // 1. Pattern 1: Draw clear + triangle to back_fbp (!= primary_fbp), then call set_primary_fbp(back_fbp)
+    let mut dl1 = Vec::new();
+    push_fbp(&mut dl1, back_fbp, 512);
+    push_full_viewport_scissor(&mut dl1, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    dl1.push(pack_ge_cmd(cmd::TME, 0));
+    dl1.push(pack_ge_cmd(cmd::VTYPE, (1 << 23) | (7 << 2) | (3 << 7)));
+    // Full-screen clear
+    dl1.push(pack_ge_cmd(cmd::CLEAR, 1 | (1 << 8) | (1 << 10)));
+    push_vaddr(&mut dl1, clear_blue_vaddr);
+    dl1.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+    dl1.push(pack_ge_cmd(cmd::CLEAR, 0));
+    // Draw green triangle
+    push_vaddr(&mut dl1, tri_green_vaddr);
+    dl1.push(pack_ge_cmd(cmd::PRIM, (3 << 16) | 3));
+    dl1.push(pack_ge_cmd(cmd::END, 0));
+    mem.write_cmd_list(RAM_BASE, &dl1);
+
+    ge.begin_frame();
+    assert_eq!(
+        ge.execute_list(&mut mem, RAM_BASE, 0),
+        GeListStatus::Finished
+    );
+    // Before swap, recorded clears/batches targeted Virtual RTT slot 1
+    assert!(!ge.frame.has_primary_pass());
+
+    // Swap back_fbp to primary (0) -> must remap clears & batches 1 -> 0!
+    ge.set_primary_fbp(back_fbp);
+    assert!(ge.frame.has_primary_pass());
+
+    let mut wgp1 = GpuCommandBuffer::with_capacity(4096);
+    ge.emit_gpu_commands(&mut wgp1);
+    let begin_passes: Vec<u32> = wgp1
+        .iter()
+        .filter(|c| c.opcode == GpuCommandOpcode::BeginPass)
+        .map(|c| u32::from_le_bytes(c.payload[0..4].try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        begin_passes,
+        vec![0],
+        "swapped backbuffer must emit BeginPass(0, ...)"
+    );
+    assert!(
+        !wgp1
+            .iter()
+            .any(|c| c.opcode == GpuCommandOpcode::CaptureVirtualRtt),
+        "swapped primary buffer must not emit redundant CaptureVirtualRtt"
+    );
+
+    ge.sw_raster.clear_primary([0, 0, 0, 255], 1.0, 0);
+    ge.render_software_3d();
+    assert_eq!(ge.sw_raster.pixel(10, 10), [0x20, 0x40, 0x80, 255]);
+    assert_eq!(ge.sw_raster.pixel(240, 150), [0x20, 0xF0, 0x10, 255]);
+
+    let mut wgp1_sw = SwRasterizer::new();
+    wgp1_sw.clear_primary([0, 0, 0, 255], 1.0, 0);
+    wgp1_sw.render_wgp1(&wgp1);
+    assert_eq!(wgp1_sw.color_rgba8888(), ge.sw_raster.color_rgba8888());
+
+    // 2. Collision avoidance: draw to old primary (back_fbp -> rt 0), THEN draw to front_fbp (-> rt 1),
+    //    THEN swap front_fbp to primary (0). Earlier rt 0 draws must be displaced so primary 0 has ONLY front_fbp!
+    let mut dl2 = Vec::new();
+    push_fbp(&mut dl2, back_fbp, 512);
+    push_full_viewport_scissor(&mut dl2, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    dl2.push(pack_ge_cmd(cmd::TME, 0));
+    dl2.push(pack_ge_cmd(cmd::VTYPE, (1 << 23) | (7 << 2) | (3 << 7)));
+    push_vaddr(&mut dl2, quad_red_vaddr);
+    dl2.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+    // Now draw blue clear + green triangle to front_fbp
+    push_fbp(&mut dl2, front_fbp, 512);
+    dl2.push(pack_ge_cmd(cmd::CLEAR, 1 | (1 << 8) | (1 << 10)));
+    push_vaddr(&mut dl2, clear_blue_vaddr);
+    dl2.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+    dl2.push(pack_ge_cmd(cmd::CLEAR, 0));
+    push_vaddr(&mut dl2, tri_green_vaddr);
+    dl2.push(pack_ge_cmd(cmd::PRIM, (3 << 16) | 3));
+    dl2.push(pack_ge_cmd(cmd::END, 0));
+    mem.write_cmd_list(RAM_BASE + 0x2000, &dl2);
+
+    ge.begin_frame();
+    assert_eq!(
+        ge.execute_list(&mut mem, RAM_BASE + 0x2000, 0),
+        GeListStatus::Finished
+    );
+    ge.set_primary_fbp(front_fbp);
+    ge.sw_raster.clear_primary([0, 0, 0, 255], 1.0, 0);
+    ge.render_software_3d();
+    assert_eq!(
+        ge.sw_raster.pixel(10, 10),
+        [0x20, 0x40, 0x80, 255],
+        "displaced old front buffer red draw must not overwrite swapped primary 0"
+    );
+    assert_eq!(ge.sw_raster.pixel(240, 150), [0x20, 0xF0, 0x10, 255]);
+
+    // 3. Pattern 2 (PSPSDK WaitVblankStart before sceGuSwapBuffers):
+    //    Now primary is front_fbp and back_fbp is a known swapchain display buffer.
+    //    Draw to back_fbp and finalize frame WITHOUT calling set_primary_fbp first!
+    ge.begin_frame();
+    assert_eq!(
+        ge.execute_list(&mut mem, RAM_BASE, 0),
+        GeListStatus::Finished
+    );
+    let mut wgp2 = GpuCommandBuffer::with_capacity(4096);
+    ge.emit_gpu_commands(&mut wgp2);
+    let passes2: Vec<u32> = wgp2
+        .iter()
+        .filter(|c| c.opcode == GpuCommandOpcode::BeginPass)
+        .map(|c| u32::from_le_bytes(c.payload[0..4].try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        passes2,
+        vec![0],
+        "WaitVblank-before-SwapBuffers must promote known swapchain backbuffer to BeginPass(0)"
+    );
+    ge.sw_raster.clear_primary([0, 0, 0, 255], 1.0, 0);
+    ge.render_software_3d();
+    assert_eq!(ge.sw_raster.pixel(10, 10), [0x20, 0x40, 0x80, 255]);
+    assert_eq!(ge.sw_raster.pixel(240, 150), [0x20, 0xF0, 0x10, 255]);
+}

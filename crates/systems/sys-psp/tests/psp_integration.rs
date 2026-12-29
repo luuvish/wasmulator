@@ -1602,3 +1602,195 @@ fn hle_atrac3plus_mp3_display_formats_ctrl_latch_rtc_and_lwmutex() {
         assert_eq!(bus.hle.threads.cancel_alarm(alarm), 0);
     }
 }
+
+#[test]
+fn hle_real_rom_nids_ge_get_cmd_kernel_lib_power_int_and_dmac() {
+    use wasmulator_cpu_mips_allegrex::reg;
+    use wasmulator_psp::hle::{resolve_nid, SyscallId};
+
+    // 1. Verify exact NID resolution for all real-ROM PSPBench / PSPSDK imports
+    assert_eq!(
+        resolve_nid("sceGe_user", 0xDC93_CFEF),
+        Some(SyscallId::GeGetCmd)
+    );
+    assert_eq!(
+        resolve_nid("Kernel_Library", 0x0929_68F4),
+        Some(SyscallId::KernelCpuSuspendIntr)
+    );
+    assert_eq!(
+        resolve_nid("Kernel_Library", 0x5F10_D406),
+        Some(SyscallId::KernelCpuResumeIntr)
+    );
+    assert_eq!(
+        resolve_nid("Kernel_Library", 0x1839_852A),
+        Some(SyscallId::KernelMemcpy)
+    );
+    assert_eq!(
+        resolve_nid("Kernel_Library", 0xA089_ECA4),
+        Some(SyscallId::KernelMemset)
+    );
+    assert_eq!(
+        resolve_nid("scePower", 0xFDB5_BFE9),
+        Some(SyscallId::PowerGetCpuClockFrequencyInt)
+    );
+    assert_eq!(
+        resolve_nid("scePower", 0xBD68_1969),
+        Some(SyscallId::PowerGetBusClockFrequencyInt)
+    );
+    assert_eq!(
+        resolve_nid("sceDmac", 0x617F_3FE6),
+        Some(SyscallId::DmacMemcpy)
+    );
+    assert_eq!(
+        resolve_nid("UtilsForUser", 0xBFA9_8062),
+        Some(SyscallId::KernelDcacheInvalidateRange)
+    );
+    assert_eq!(
+        resolve_nid("StdioForUser", 0x172D_316E),
+        Some(SyscallId::KernelStdin)
+    );
+    assert_eq!(
+        resolve_nid("StdioForUser", 0xA6BA_B2E9),
+        Some(SyscallId::KernelStdout)
+    );
+    assert_eq!(
+        resolve_nid("StdioForUser", 0xF78B_A90A),
+        Some(SyscallId::KernelStderr)
+    );
+    assert_eq!(
+        resolve_nid("ModuleMgrForUser", 0xD675_EBB8),
+        Some(SyscallId::KernelSelfStopUnloadModule)
+    );
+
+    let mut m = PspMachine::new();
+    let call_sys = |m: &mut PspMachine, id: SyscallId, a0: u32, a1: u32, a2: u32| -> u32 {
+        let mut cpu = m.cpu().state().clone();
+        cpu.write_gpr(reg::A0 as u8, a0);
+        cpu.write_gpr(reg::A1 as u8, a1);
+        cpu.write_gpr(reg::A2 as u8, a2);
+        let bus = m.bus_mut();
+        let cfg = bus.config;
+        let has_font = bus.font_firmware.is_some();
+        bus.hle.dispatch_syscall(
+            id as u32,
+            &mut cpu,
+            &mut bus.mem,
+            &mut bus.ge,
+            &mut bus.audio,
+            &mut bus.sas,
+            bus.umd.as_mut(),
+            has_font,
+            &cfg,
+        );
+        cpu.read_gpr(reg::V0 as u8)
+    };
+
+    // 2. sceGeGetCmd returns ((cmd << 24) | arg24) for 0..=255 and invalid-index error >= 256
+    m.bus_mut()
+        .ge
+        .state
+        .apply_register_cmd(cmd::FBP, 0x08_8000, 0);
+    m.bus_mut().ge.state.apply_register_cmd(cmd::PSM, 3, 0);
+    assert_eq!(
+        call_sys(&mut m, SyscallId::GeGetCmd, u32::from(cmd::FBP), 0, 0),
+        (u32::from(cmd::FBP) << 24) | 0x08_8000
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::GeGetCmd, u32::from(cmd::PSM), 0, 0),
+        (u32::from(cmd::PSM) << 24) | 3
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::GeGetCmd, 300, 0, 0),
+        0x8000_0107
+    );
+
+    // 3. sceKernelCpuSuspendIntr / sceKernelCpuResumeIntr
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelCpuSuspendIntr, 0, 0, 0),
+        1
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelCpuSuspendIntr, 0, 0, 0),
+        0
+    );
+    assert_eq!(call_sys(&mut m, SyscallId::KernelCpuResumeIntr, 1, 0, 0), 0);
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelCpuSuspendIntr, 0, 0, 0),
+        1
+    );
+    assert_eq!(call_sys(&mut m, SyscallId::KernelCpuResumeIntr, 1, 0, 0), 0);
+
+    // 4. scePowerGetCpuClockFrequencyInt / scePowerGetBusClockFrequencyInt
+    assert_eq!(
+        call_sys(&mut m, SyscallId::PowerGetCpuClockFrequencyInt, 0, 0, 0),
+        222
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::PowerGetBusClockFrequencyInt, 0, 0, 0),
+        111
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::PowerSetClockFrequency, 333, 333, 166),
+        0
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::PowerGetCpuClockFrequencyInt, 0, 0, 0),
+        333
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::PowerGetBusClockFrequencyInt, 0, 0, 0),
+        166
+    );
+
+    // 5. sceKernelMemset, sceKernelMemcpy, and sceDmacMemcpy (RAM <-> RAM & RAM <-> EDRAM)
+    let ram_src = 0x08B9_0000u32;
+    let ram_dst = 0x08B9_1000u32;
+    let vram_buf = 0x0410_0000u32;
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelMemset, ram_src, 0xAB, 256),
+        ram_src
+    );
+    assert_eq!(m.bus().mem.peek8(ram_src), 0xAB);
+    assert_eq!(m.bus().mem.peek8(ram_src + 255), 0xAB);
+
+    // RAM -> EDRAM via sceDmacMemcpy (returns 0)
+    assert_eq!(
+        call_sys(&mut m, SyscallId::DmacMemcpy, vram_buf, ram_src, 256),
+        0
+    );
+    assert_eq!(m.bus().mem.peek8(vram_buf), 0xAB);
+    assert_eq!(m.bus().mem.peek8(vram_buf + 255), 0xAB);
+
+    // EDRAM -> RAM via sceKernelMemcpy (returns dst)
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelMemcpy, ram_dst, vram_buf, 256),
+        ram_dst
+    );
+    assert_eq!(m.bus().mem.peek8(ram_dst), 0xAB);
+    assert_eq!(m.bus().mem.peek8(ram_dst + 255), 0xAB);
+
+    // Overlapping RAM -> RAM copy
+    m.bus_mut().mem.write_bytes(ram_src, b"ABCDEFGH");
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelMemcpy, ram_src + 2, ram_src, 6),
+        ram_src + 2
+    );
+    let mut overlap = [0u8; 8];
+    m.bus().mem.read_bytes(ram_src, &mut overlap);
+    assert_eq!(&overlap, b"ABABCDEF");
+
+    // 6. StdioForUser & UtilsForUser cache invalidate
+    assert_eq!(call_sys(&mut m, SyscallId::KernelStdin, 0, 0, 0), 0);
+    assert_eq!(call_sys(&mut m, SyscallId::KernelStdout, 0, 0, 0), 1);
+    assert_eq!(call_sys(&mut m, SyscallId::KernelStderr, 0, 0, 0), 2);
+    assert_eq!(
+        call_sys(
+            &mut m,
+            SyscallId::KernelDcacheInvalidateRange,
+            ram_src,
+            256,
+            0
+        ),
+        0
+    );
+}

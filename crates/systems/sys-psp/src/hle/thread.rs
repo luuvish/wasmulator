@@ -260,6 +260,7 @@ pub struct ThreadManState {
     pub next_uid: i32,
     pub system_time_us: u64,
     pub cycle_us_rem: u64,
+    pub cpu_intr_enabled: bool,
 }
 
 impl Default for ThreadManState {
@@ -282,6 +283,7 @@ impl ThreadManState {
             next_uid: 0x1000,
             system_time_us: 0,
             cycle_us_rem: 0,
+            cpu_intr_enabled: true,
         }
     }
 

@@ -110,9 +110,22 @@ impl PspGe {
         self.internal_scale = clamp_internal_scale(scale);
     }
 
-    /// Updates the primary display framebuffer EDRAM address (`render_target_id = 0`).
+    /// Updates the primary display framebuffer EDRAM address (`render_target_id = 0`),
+    /// remapping any current-frame clears and draw batches already recorded for `fbp` from
+    /// their Virtual RTT slot (`1..=8`) to `0` while displacing any earlier `0` draws cleanly.
     pub fn set_primary_fbp(&mut self, fbp: u32) {
-        self.rtt_tracker.set_primary_fbp(fbp);
+        self.rtt_tracker.swap_primary_fbp_and_remap(
+            fbp,
+            &mut self.frame,
+            self.state.fbw,
+            self.state.fb_psm,
+        );
+    }
+
+    /// Finalizes double/triple-buffered back-buffer promotion before WGP1 emission or SW3D render.
+    pub fn finalize_frame_targets(&mut self) {
+        self.rtt_tracker
+            .promote_swapchain_backbuffer(&mut self.frame);
     }
 
     /// Clears the staged frame draw batches before processing a new frame's display lists.
@@ -189,6 +202,7 @@ impl PspGe {
     /// Emits the deterministic `WGP1` v1 `SHADER_PSP_GU` (`ShaderPipelineId::PspGu = 2`) stream
     /// for the current frame into `out`.
     pub fn emit_gpu_commands(&mut self, out: &mut GpuCommandBuffer) {
+        self.finalize_frame_targets();
         self.emitter.emit_gpu_commands(
             out,
             &self.frame,
@@ -200,6 +214,7 @@ impl PspGe {
 
     /// Renders the current frame into the internal `480 × 272` RGBA8888 software reference buffer.
     pub fn render_software_3d(&mut self) -> &[u8] {
+        self.finalize_frame_targets();
         self.sw_raster
             .render_frame(&self.frame, &self.tex_cache, &self.rtt_tracker);
         self.sw_raster.color_rgba8888()
