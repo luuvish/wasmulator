@@ -1540,6 +1540,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cpu-arm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "wasmulator-cpu-spc700"
 version = "0.1.0"
 dependencies = [
@@ -1579,6 +1587,18 @@ dependencies = [
  "wasmulator-sound-opll",
  "wasmulator-sound-psg",
  "wasmulator-sound-y8950",
+ "wasmulator-wasm-bridge",
+]
+
+[[package]]
+name = "wasmulator-nds"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-runtime-common",
  "wasmulator-wasm-bridge",
 ]
 
