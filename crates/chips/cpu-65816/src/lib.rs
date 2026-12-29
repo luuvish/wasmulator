@@ -429,9 +429,15 @@ impl Cpu65816 {
     }
 
     /// Write Emulation mode flag (`E`).
+    ///
+    /// Entering emulation mode (`val == true`) enforces WDC 65C816 hardware
+    /// invariants (`P |= M | X`, `XH = 0`, `YH = 0`, `SH = 0x01`).
     #[inline]
     pub fn set_emulation(&mut self, val: bool) {
         self.emulation = val;
+        if val {
+            self.normalize_mode_registers();
+        }
     }
 
     /// Query whether the CPU is waiting for an interrupt after executing `WAI`.
