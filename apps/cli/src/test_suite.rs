@@ -17,6 +17,8 @@ use wasmulator_core_api::{
     CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, InputFrame, Machine, NullAudioSink,
     ResetKind, SystemId, VecAudioSink,
 };
+#[cfg(feature = "sys-gb")]
+use wasmulator_gb::GbMachine;
 use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, xxhash64, RewindBuffer, RewindConfig, SchemaPolicy,
 };
@@ -24,8 +26,8 @@ use wasmulator_runtime_common::{
 use crate::cli::{parse_system_id, TestSuiteArgs};
 use crate::compare::parse_nestest_trace_line;
 use crate::error::CliError;
-use crate::factory::{mount_launch_assets, MachineFactory, MachineLaunchConfig};
-use crate::media_io::hash_framebuffer;
+use crate::factory::{mount_launch_assets, CliMachine, MachineFactory, MachineLaunchConfig};
+use crate::media_io::{framebuffer_to_rgba, hash_framebuffer, read_rgba_png};
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer, load_movie_file};
 
 /// Top-level declarative test suite manifest (`tests/suites/<system>.toml`).
@@ -67,6 +69,10 @@ pub struct DeterminismSpec {
     pub nds_lcd_correction: bool,
     #[serde(default)]
     pub gba_lcd_color_correction: bool,
+    #[serde(default)]
+    pub gb_palette: Option<String>,
+    #[serde(default)]
+    pub gb_color_correction: Option<bool>,
     #[serde(default)]
     pub smoke_rom: String,
     pub smoke_movie: String,
@@ -119,6 +125,10 @@ pub struct TestCaseSpec {
     pub nds_lcd_correction: bool,
     #[serde(default)]
     pub gba_lcd_color_correction: bool,
+    #[serde(default)]
+    pub gb_palette: Option<String>,
+    #[serde(default)]
+    pub gb_color_correction: Option<bool>,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -190,6 +200,12 @@ pub enum PassCriteria {
         expected_hash: String,
         #[serde(default)]
         nametable_contains: Option<String>,
+        #[serde(default)]
+        serial_contains: Option<String>,
+        #[serde(default)]
+        mooneye_fib: bool,
+        #[serde(default)]
+        reference_png: Option<String>,
     },
 }
 
@@ -336,9 +352,16 @@ pub fn extract_nametable_ascii(inspector: &dyn DebugInspector) -> String {
     let Some(region) = target else {
         return String::new();
     };
-    let len = (region.size as usize).min(8192);
+    // On GB/GBC, VRAM starts at $8000 (tile data $8000..$97FF, tilemaps $9800..$9FFF).
+    // Read the $9800..$9FFF tilemap window directly so Blargg VRAM console text isn't
+    // preceded by raw font tile bitplanes.
+    let (offset, len) = if region.name.eq_ignore_ascii_case("vram") && region.base_addr == 0x8000 {
+        (0x1800u32, 0x0800usize)
+    } else {
+        (0u32, (region.size as usize).min(8192))
+    };
     let mut raw = vec![0u8; len];
-    let read = inspector.read_memory(region.id, 0, &mut raw);
+    let read = inspector.read_memory(region.id, offset, &mut raw);
     let mut text = String::with_capacity(read);
     for &b in &raw[..read] {
         if (0x20..=0x7E).contains(&b) {
@@ -590,16 +613,23 @@ pub fn run_blargg_6000_case(
         }
 
         // Terminal status reached (< 0x80 or other non-running code).
-        let text = read_cpu_cstr(insp, text_addr, 2048).trim().to_string();
+        let text = read_cpu_cstr(insp, text_addr, 8192).trim().to_string();
         let text_lc = text.to_ascii_lowercase();
         let text_ok = expected_text_contains
             .map(|needle| text_lc.contains(&needle.to_ascii_lowercase()))
             .unwrap_or(true);
         let passed = status == expected_status && text_ok;
         let sanitized = text.replace('\n', " | ");
+        let char_count = sanitized.chars().count();
+        let display_text: String = if char_count > 160 {
+            let tail: String = sanitized.chars().skip(char_count - 140).collect();
+            format!("...{tail}")
+        } else {
+            sanitized
+        };
         return Ok((
             passed,
-            format!("frame {frame}: status=0x{status:02X} text=\"{sanitized}\""),
+            format!("frame {frame}: status=0x{status:02X} text=\"{display_text}\""),
         ));
     }
 
@@ -703,6 +733,214 @@ pub fn run_framebuffer_hash_case(
         true,
         format!("xxhash64={actual_hash} (smoke rendered){gpu_suffix}"),
     ))
+}
+
+/// Extended `framebuffer_hash` runner supporting GB/GBC Mooneye/SameSuite Fibonacci breakpoints
+/// (`mooneye_fib`), pixel-exact `reference_png` verification (`dmg-acid2`/`cgb-acid2`),
+/// serial-port output checks (`serial_contains`), and combined `expected_hash` + `nametable_contains`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_framebuffer_hash_case_ext(
+    machine: &mut dyn CliMachine,
+    frames: u64,
+    expected_hash: &str,
+    nametable_contains: Option<&str>,
+    serial_contains: Option<&str>,
+    mooneye_fib: bool,
+    reference_png: Option<&Path>,
+) -> Result<(bool, String), CliError> {
+    if !mooneye_fib
+        && serial_contains.is_none()
+        && reference_png.is_none()
+        && (expected_hash.trim().is_empty() || nametable_contains.is_none())
+    {
+        return run_framebuffer_hash_case(machine, frames, expected_hash, nametable_contains);
+    }
+
+    let desc = machine.descriptor();
+    let mut fb = allocate_framebuffer(desc);
+    let mut gpu_cmds = allocate_gpu_command_buffer(desc);
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+
+    if mooneye_fib {
+        #[cfg(feature = "sys-gb")]
+        {
+            let Some(gb) = machine.as_any_mut().downcast_mut::<GbMachine>() else {
+                return Ok((
+                    false,
+                    String::from("mooneye_fib is only supported on SystemId::Gb"),
+                ));
+            };
+            for frame in 1..=frames {
+                gb.bus_mut().saw_ld_b_b = false;
+                fb.begin_frame();
+                let mut ctx =
+                    FrameContext::new(&input, &mut fb, &mut audio).with_present_video(true);
+                gb.run_frame(&mut ctx)?;
+                if gb.bus().saw_ld_b_b {
+                    let c = gb.cpu();
+                    let fib_ok =
+                        c.b == 3 && c.c == 5 && c.d == 8 && c.e == 13 && c.h == 21 && c.l == 34;
+                    let ser_ok = gb.serial_output().ends_with(&[3, 5, 8, 13, 21, 34]);
+                    let mooneye_ok = fib_ok || ser_ok;
+                    let actual_hash = hash_framebuffer(&fb)
+                        .map(|h| format!("{h:016x}"))
+                        .unwrap_or_default();
+                    let hash_ok = expected_hash.trim().is_empty()
+                        || actual_hash.eq_ignore_ascii_case(expected_hash.trim());
+                    let detail = format!(
+                        "frame {frame}: mooneye_fib={} regs=[{},{},{},{},{},{}] xxhash64={actual_hash}{}",
+                        if mooneye_ok { "PASS" } else { "FAIL" },
+                        c.b,
+                        c.c,
+                        c.d,
+                        c.e,
+                        c.h,
+                        c.l,
+                        if expected_hash.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (expected {})", expected_hash.trim())
+                        }
+                    );
+                    return Ok((mooneye_ok && hash_ok, detail));
+                }
+            }
+            let c = gb.cpu();
+            return Ok((
+                false,
+                format!(
+                    "timed out after {frames} frames waiting for LD B,B (PC=${:04X}, regs=[{},{},{},{},{},{}])",
+                    c.pc, c.b, c.c, c.d, c.e, c.h, c.l
+                ),
+            ));
+        }
+        #[cfg(not(feature = "sys-gb"))]
+        {
+            return Ok((
+                false,
+                String::from("mooneye_fib requires CLI built with `--features sys-gb`"),
+            ));
+        }
+    }
+
+    for f in 0..frames {
+        fb.begin_frame();
+        if let Some(gpu) = gpu_cmds.as_mut() {
+            gpu.clear();
+        }
+        let present = f + 1 == frames;
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(present);
+        if let Some(gpu) = gpu_cmds.as_mut() {
+            ctx = ctx.with_gpu_commands(gpu);
+        }
+        machine.run_frame(&mut ctx)?;
+    }
+
+    let Some(fb_hash) = hash_framebuffer(&fb) else {
+        return Ok((
+            false,
+            String::from("no framebuffer presented on final frame"),
+        ));
+    };
+    let actual_hash = format!("{fb_hash:016x}");
+    let mut all_ok = true;
+    let mut notes = vec![format!("xxhash64={actual_hash}")];
+
+    if !expected_hash.trim().is_empty() {
+        let hash_ok = actual_hash.eq_ignore_ascii_case(expected_hash.trim());
+        all_ok &= hash_ok;
+        notes.push(format!("expected={}", expected_hash.trim()));
+    }
+
+    if let Some(png_path) = reference_png {
+        if !png_path.is_file() {
+            return Ok((
+                false,
+                format!(
+                    "missing reference PNG '{}' (run fetch-suites.py)",
+                    png_path.display()
+                ),
+            ));
+        }
+        let ref_img = read_rgba_png(png_path)?;
+        let Some(act_img) = framebuffer_to_rgba(&fb, false)? else {
+            return Ok((false, String::from("no RGBA framebuffer available")));
+        };
+        if (act_img.width, act_img.height) != (ref_img.width, ref_img.height) {
+            all_ok = false;
+            notes.push(format!(
+                "ref_png dims mismatch ({}x{} vs {}x{})",
+                act_img.width, act_img.height, ref_img.width, ref_img.height
+            ));
+        } else {
+            let mut mismatches = 0usize;
+            let mut first = None;
+            let total_px = (act_img.width * act_img.height) as usize;
+            for px in 0..total_px {
+                let a = &act_img.pixels[px * 4..px * 4 + 4];
+                let b = &ref_img.pixels[px * 4..px * 4 + 4];
+                if a != b {
+                    mismatches += 1;
+                    if first.is_none() {
+                        first = Some((px % act_img.width as usize, px / act_img.width as usize));
+                    }
+                }
+            }
+            if mismatches == 0 {
+                notes.push(String::from("ref_png=EXACT(0 diff)"));
+            } else {
+                all_ok = false;
+                notes.push(format!(
+                    "ref_png=MISMATCH({mismatches} px, first={first:?})"
+                ));
+            }
+        }
+    }
+
+    if let Some(needle) = nametable_contains {
+        let text = machine
+            .inspector()
+            .map(|insp| extract_nametable_ascii(insp))
+            .unwrap_or_default();
+        let matched = text
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase());
+        all_ok &= matched;
+        let snippet: String = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(100)
+            .collect();
+        notes.push(format!(
+            "nametable {} \"{needle}\" (\"{snippet}\")",
+            if matched { "contains" } else { "missing" }
+        ));
+    }
+
+    if let Some(needle) = serial_contains {
+        #[cfg(feature = "sys-gb")]
+        let ser_text = machine
+            .as_any()
+            .downcast_ref::<GbMachine>()
+            .map(|gb| String::from_utf8_lossy(gb.serial_output()).into_owned())
+            .unwrap_or_default();
+        #[cfg(not(feature = "sys-gb"))]
+        let ser_text = String::new();
+        let matched = ser_text
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase());
+        all_ok &= matched;
+        let snippet = ser_text.trim().replace('\n', " | ");
+        notes.push(format!(
+            "serial {} \"{needle}\" (\"{snippet}\")",
+            if matched { "contains" } else { "missing" }
+        ));
+    }
+
+    Ok((all_ok, notes.join(", ")))
 }
 
 /// Verifies BOTH automated determinism invariants from `docs/architecture/04-verification-and-oracle.md`:
@@ -1055,6 +1293,8 @@ pub fn execute_test_suite(
                     nds_3d_scale: det.nds_3d_scale,
                     nds_lcd_correction: det.nds_lcd_correction,
                     gba_lcd_color_correction: det.gba_lcd_color_correction,
+                    gb_palette: det.gb_palette.clone(),
+                    gb_color_correction: det.gb_color_correction,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1157,6 +1397,8 @@ pub fn execute_test_suite(
             nds_3d_scale: case.nds_3d_scale,
             nds_lcd_correction: case.nds_lcd_correction,
             gba_lcd_color_correction: case.gba_lcd_color_correction,
+            gb_palette: case.gb_palette.clone(),
+            gb_color_correction: case.gb_color_correction,
             writable_file_backing: false,
         };
 
@@ -1211,13 +1453,24 @@ pub fn execute_test_suite(
                 PassCriteria::FramebufferHash {
                     expected_hash,
                     nametable_contains,
+                    serial_contains,
+                    mooneye_fib,
+                    reference_png,
                     ..
-                } => run_framebuffer_hash_case(
-                    &mut *machine,
-                    case.frames,
-                    expected_hash,
-                    nametable_contains.as_deref(),
-                ),
+                } => {
+                    let ref_png_path = reference_png
+                        .as_deref()
+                        .map(|rel| resolve_asset_entry(&asset_root, rel));
+                    run_framebuffer_hash_case_ext(
+                        &mut *machine,
+                        case.frames,
+                        expected_hash,
+                        nametable_contains.as_deref(),
+                        serial_contains.as_deref(),
+                        *mooneye_fib,
+                        ref_png_path.as_deref(),
+                    )
+                }
             }
         })();
 
@@ -1393,6 +1646,20 @@ mod tests {
             assert_eq!(manifest.cases.len(), 2);
             assert_eq!(manifest.cases[0].name, "jsmolka-arm-180f");
             assert_eq!(manifest.cases[1].name, "jsmolka-thumb-180f");
+        }
+    }
+
+    #[test]
+    fn parses_real_gb_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/gb.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "gb");
+            assert!(manifest.cases.len() >= 100);
+            assert!(manifest.cases.iter().any(|c| c.name == "dmg-acid2-dmg"));
+            assert!(manifest.cases.iter().any(|c| c.name == "cgb-acid2-cgb"));
         }
     }
 

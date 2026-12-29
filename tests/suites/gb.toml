@@ -11,8 +11,8 @@
 # - Tier 1 CPU verification (`SingleStepTests/sm83`, all 500 base + CB opcode
 #   JSON files in `local/test-suites/gb/single-step-sm83/v1`) runs via
 #   `cargo test -p wasmulator-cpu-sm83 --release`.
-# - `[determinism]` (SaveState split-run & Rewind round-trip with
-#   `tests/movies/gb-smoke.wmov.jsonl`) is enabled once `sys-gb` lands in CLI.
+# - `[determinism]` verifies SaveState split-run and stride-1 Rewind round-trip
+#   determinism with `tests/movies/gb-smoke.wmov.jsonl`.
 # - Blargg `$A000` suites (`mem_timing-2`, `oam_bug`, `dmg_sound`, `cgb_sound`)
 #   use `kind = "blargg_6000"` pointed at `$A000` (`$DE $B0 $61` signature at
 #   `$A001`, status at `$A000`, zero-terminated text at `$A004`).
@@ -22,16 +22,28 @@
 #   `nametable_contains = "Passed"`.
 # - Mooneye Test Suite & SameSuite signal completion via `LD B, B` (`0x40`) with
 #   Fibonacci registers `B=3, C=5, D=8, E=13, H=21, L=34` (plus Mooneye serial
-#   bytes `[3, 5, 8, 13, 21, 34]`); golden `xxhash64` framebuffer hashes are
-#   frozen once `sys-gb` PPU output is wired.
-# - `dmg-acid2` / `cgb-acid2` reference PNGs are pinned alongside the ROMs in
-#   `local/test-suites/gb/acid2/` for `wasmulator compare --mode frame` and
-#   golden `xxhash64` freezing.
+#   bytes `[3, 5, 8, 13, 21, 34]`), verified via `mooneye_fib = true` alongside
+#   calibrated `xxhash64` framebuffer hashes.
+# - `dmg-acid2` / `cgb-acid2` are verified pixel-exact (0 pixel diffs) against
+#   the pinned upstream reference PNGs in `local/test-suites/gb/acid2/` via
+#   `reference_png` AND frozen `xxhash64` framebuffer hashes.
 
 schema_version = 1
 system = "gb"
 asset_root = "local/test-suites"
 fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated determinism invariants (docs/architecture/04-verification-and-oracle.md Section 5):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism: run(N), rewind(K), replay(K) == identical state/frame/audio
+# - Smoke movie exercises all 8 GB/GBC buttons (D-Pad, A, B, Start, Select) via WMOV v2.
+[determinism]
+profile = "auto"
+smoke_rom = "gb/acid2/cgb-acid2.gbc"
+smoke_movie = "tests/movies/gb-smoke.wmov.jsonl"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
 
 # =============================================================================
 # 1. Blargg GB CPU, Timing, Memory & Interrupt Suites (VRAM ASCII + Serial)
@@ -44,14 +56,14 @@ suite = "gb-blargg-cpu"
 category = "cpu"
 profile = "dmg"
 rom = "gb/blargg/cpu_instrs/cpu_instrs.gb"
-frames = 2400
+frames = 3600
 required = true
 description = "Blargg combined GB CPU instruction behavior suite (all 11 sub-tests)"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "b21c2f82287b27c3"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -67,7 +79,7 @@ description = "Blargg cpu_instrs 01: DAA, CPL, CCF, SCF, and special CPU instruc
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "726e4ff03ed81940"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -83,7 +95,7 @@ description = "Blargg cpu_instrs 02: EI, DI, HALT, and timer interrupt dispatch"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "2ef679ffa4150ae7"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -99,7 +111,7 @@ description = "Blargg cpu_instrs 03: ADD SP,e8 and LD HL,SP+e8 flag behavior"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "f87ccc8c87d889b5"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -115,7 +127,7 @@ description = "Blargg cpu_instrs 04: 8-bit register/immediate ALU operations"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "efd82d0c87149370"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -131,7 +143,7 @@ description = "Blargg cpu_instrs 05: 16-bit register-pair arithmetic and loads"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "df5cb40924ed0570"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -147,7 +159,7 @@ description = "Blargg cpu_instrs 06: 8-bit register-to-register loads"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "ceb0ab86cf56286d"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -163,7 +175,7 @@ description = "Blargg cpu_instrs 07: JR, JP, CALL, RET, RETI, and RST control fl
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "1923f66b3a7229a6"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -179,7 +191,7 @@ description = "Blargg cpu_instrs 08: miscellaneous loads, PUSH/POP, and LDH inst
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "e9f21ff949eebcfd"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -195,7 +207,7 @@ description = "Blargg cpu_instrs 09: register-to-register ALU instructions"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5db3fd437d5d2ee3"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -211,7 +223,7 @@ description = "Blargg cpu_instrs 10: all CB-prefixed rotate, shift, SWAP, BIT, R
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "7177d2edbcf33a42"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -220,14 +232,14 @@ suite = "gb-blargg-cpu"
 category = "cpu"
 profile = "dmg"
 rom = "gb/blargg/cpu_instrs/11-op_a_hl.gb"
-frames = 900
+frames = 1500
 required = true
 description = "Blargg cpu_instrs 11: ALU operations using (HL) memory operand"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "94f1054621f844d2"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -243,7 +255,7 @@ description = "Blargg exact M-cycle timing of all base and CB-prefixed SM83 inst
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "b78972b2ad4e8883"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -259,7 +271,7 @@ description = "Blargg memory read/write/modify cycle timing combined suite (v1)"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "8fd642878a36557a"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -275,7 +287,7 @@ description = "Blargg memory read cycle timing (v1)"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "c9de16c337231e8a"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -291,7 +303,7 @@ description = "Blargg memory write cycle timing (v1)"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "556e9b8968525079"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -307,7 +319,7 @@ description = "Blargg read-modify-write cycle timing (v1)"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "02eb300b65ecadf6"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -323,7 +335,7 @@ description = "Blargg HALT bug PC increment suppression verification"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "c7db0558257b8176"
 nametable_contains = "Passed"
 
 [[cases]]
@@ -339,7 +351,7 @@ description = "Blargg CGB single- and double-speed interrupt dispatch cycle timi
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "7c1095a63dd846af"
 nametable_contains = "Passed"
 
 # =============================================================================
@@ -464,7 +476,7 @@ suite = "gb-blargg-sound"
 category = "apu"
 profile = "dmg"
 rom = "gb/blargg/dmg_sound/dmg_sound.gb"
-frames = 2700
+frames = 3200
 required = true
 description = "Blargg combined DMG 4-channel APU hardware suite (12 sub-tests, $A000 protocol)"
 
@@ -508,7 +520,7 @@ suite = "gb-blargg-sound"
 category = "apu"
 profile = "dmg"
 rom = "gb/blargg/dmg_sound/02-len_ctr.gb"
-frames = 360
+frames = 900
 required = true
 description = "Blargg DMG APU 02: channel length counters"
 
@@ -530,7 +542,7 @@ suite = "gb-blargg-sound"
 category = "apu"
 profile = "dmg"
 rom = "gb/blargg/dmg_sound/03-trigger.gb"
-frames = 420
+frames = 2400
 required = true
 description = "Blargg DMG APU 03: channel trigger and extra length clocking"
 
@@ -750,7 +762,7 @@ suite = "gb-blargg-sound"
 category = "apu"
 profile = "cgb"
 rom = "gb/blargg/cgb_sound/cgb_sound.gb"
-frames = 2700
+frames = 3200
 required = true
 description = "Blargg combined CGB 4-channel APU hardware suite (12 sub-tests, $A000 protocol)"
 
@@ -844,14 +856,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/add_sp_e_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye ADD SP,e8 M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "1ddc40fa3ba29ecb"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ld-hl-sp-e-timing"
@@ -859,14 +872,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ld_hl_sp_e_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye LD HL,SP+e8 M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "fb799b5e0721a477"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-call-timing"
@@ -874,14 +888,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/call_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye CALL nn M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-call-timing2"
@@ -889,14 +904,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/call_timing2.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye CALL nn stack push M-cycle ordering"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "d386ee361faa86e1"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-call-cc-timing"
@@ -904,14 +920,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/call_cc_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye conditional CALL cc,nn M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-call-cc-timing2"
@@ -919,14 +936,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/call_cc_timing2.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye conditional CALL cc,nn stack push M-cycle ordering"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "37a3f5060fd7bdd8"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-jp-timing"
@@ -934,14 +952,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/jp_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye JP nn M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-jp-cc-timing"
@@ -949,14 +968,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/jp_cc_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye conditional JP cc,nn M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-push-timing"
@@ -964,14 +984,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/push_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PUSH rr M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "bc6d075f16317210"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-pop-timing"
@@ -979,14 +1000,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/pop_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye POP rr M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "56c1ea175e6df796"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ret-timing"
@@ -994,14 +1016,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ret_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye RET M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ret-cc-timing"
@@ -1009,14 +1032,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ret_cc_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye conditional RET cc M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-reti-timing"
@@ -1024,14 +1048,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/reti_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye RETI M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-reti-intr-timing"
@@ -1039,14 +1064,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/reti_intr_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye RETI immediate IME re-enable interrupt timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "0029ac15310a0b26"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-rst-timing"
@@ -1054,14 +1080,15 @@ suite = "gb-mooneye"
 category = "timing"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/rst_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye RST M-cycle timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "28c5b96c39d0e665"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-instr-daa"
@@ -1069,14 +1096,15 @@ suite = "gb-mooneye"
 category = "cpu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/instr/daa.gb"
-frames = 180
+frames = 240
 required = true
 description = "Mooneye exhaustive DAA instruction verification"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-bits-reg-f"
@@ -1084,14 +1112,15 @@ suite = "gb-mooneye"
 category = "cpu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/bits/reg_f.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye F register lower 4-bit zero mask"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5b34eb70f84c19fb"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-bits-mem-oam"
@@ -1099,14 +1128,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/bits/mem_oam.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye OAM readable/writable bit layout"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-bits-unused-hwio-dmg"
@@ -1114,14 +1144,15 @@ suite = "gb-mooneye"
 category = "acceptance"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/bits/unused_hwio-GS.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye DMG unused I/O register bits read as 1"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-boot-regs-dmg"
@@ -1129,14 +1160,15 @@ suite = "gb-mooneye"
 category = "boot"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/boot_regs-dmgABC.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye DMG-ABC post-boot CPU register state (fast-boot / boot ROM parity)"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "3059e9225fc0c955"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-boot-hwio-dmg"
@@ -1144,14 +1176,15 @@ suite = "gb-mooneye"
 category = "boot"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/boot_hwio-dmgABCmgb.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye DMG-ABC post-boot hardware I/O register state"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-boot-div-dmg"
@@ -1159,14 +1192,15 @@ suite = "gb-mooneye"
 category = "boot"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/boot_div-dmgABCmgb.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye DMG-ABC post-boot DIV phase alignment"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "b79cb9d12af2279f"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-di-timing"
@@ -1174,14 +1208,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/di_timing-GS.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye DI interrupt disable timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ei-sequence"
@@ -1189,14 +1224,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ei_sequence.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye back-to-back EI 1-instruction delay sequence"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "96eb04145071321c"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ei-timing"
@@ -1204,14 +1240,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ei_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye EI 1-instruction delay timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "a92957ee03883cf4"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-rapid-di-ei"
@@ -1219,14 +1256,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/rapid_di_ei.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye rapid DI/EI toggling"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "3b62c81092bc16b8"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-if-ie-registers"
@@ -1234,14 +1272,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/if_ie_registers.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye IF ($FF0F) and IE ($FFFF) register bit behavior"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "f63ceff2de39adfb"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-intr-timing"
@@ -1249,14 +1288,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/intr_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye 5-M-cycle interrupt dispatch timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "f48d323f1bccbaf0"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-interrupts-ie-push"
@@ -1264,14 +1304,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/interrupts/ie_push.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye mid-dispatch IE-push interrupt cancellation and redirect quirk"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-halt-ime0-ei"
@@ -1279,14 +1320,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/halt_ime0_ei.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye EI + HALT with pending interrupt (IME=0)"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-halt-ime0-nointr-timing"
@@ -1294,14 +1336,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/halt_ime0_nointr_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye HALT wake-up timing with IME=0 and no immediate pending interrupt"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "0056bd6ac12618bd"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-halt-ime1-timing"
@@ -1309,14 +1352,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/halt_ime1_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye HALT wake-up interrupt dispatch timing with IME=1"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "a4b981cc5dfa33c6"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-halt-ime1-timing2"
@@ -1324,14 +1368,15 @@ suite = "gb-mooneye"
 category = "interrupts"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/halt_ime1_timing2-GS.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye HALT wake-up timing variant 2 with IME=1"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "6b2cd9c483d11e62"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-div-timing"
@@ -1339,14 +1384,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/div_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye DIV ($FF04) counter increment timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "813b2aad5420da80"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-div-write"
@@ -1354,14 +1400,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/div_write.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye DIV write falling-edge TIMA increment"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-rapid-toggle"
@@ -1369,14 +1416,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/rapid_toggle.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye rapid TAC enable toggling glitch"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "0a52d9bcc7c2544d"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tim00"
@@ -1384,14 +1432,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tim00.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA clock rate 00 (4096 Hz) timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "66e0509ae2725ece"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tim00-div-trigger"
@@ -1399,14 +1448,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tim00_div_trigger.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA clock rate 00 DIV reset falling-edge trigger"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "66e0509ae2725ece"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tim01"
@@ -1414,14 +1464,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tim01.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA clock rate 01 (262144 Hz) timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "76a54e288e7d3e7e"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tim01-div-trigger"
@@ -1429,14 +1480,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tim01_div_trigger.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA clock rate 01 DIV reset falling-edge trigger"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "c30d3c601608ae47"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tim10"
@@ -1444,14 +1496,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tim10.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA clock rate 10 (65536 Hz) timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "66e0509ae2725ece"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tim10-div-trigger"
@@ -1459,14 +1512,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tim10_div_trigger.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA clock rate 10 DIV reset falling-edge trigger"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5d3f066ff733df54"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tim11"
@@ -1474,14 +1528,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tim11.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA clock rate 11 (16384 Hz) timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "66e0509ae2725ece"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tim11-div-trigger"
@@ -1489,14 +1544,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tim11_div_trigger.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA clock rate 11 DIV reset falling-edge trigger"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "66e0509ae2725ece"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tima-reload"
@@ -1504,14 +1560,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tima_reload.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA overflow 1-M-cycle delayed TMA reload & IRQ"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "e5684c56ab946cdb"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tima-write-reloading"
@@ -1519,14 +1576,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tima_write_reloading.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TIMA write during overflow/reload cycle"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "fe030ad92931cc70"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-timer-tma-write-reloading"
@@ -1534,14 +1592,15 @@ suite = "gb-mooneye"
 category = "timer"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/timer/tma_write_reloading.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye TMA write during TIMA reload cycle"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "82b53c5f3dd366d2"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-oam-dma-basic"
@@ -1549,14 +1608,15 @@ suite = "gb-mooneye"
 category = "dma"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/oam_dma/basic.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye OAM DMA basic transfer verification"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-oam-dma-reg-read"
@@ -1564,14 +1624,15 @@ suite = "gb-mooneye"
 category = "dma"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/oam_dma/reg_read.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye DMA ($FF46) register readback"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-oam-dma-sources"
@@ -1579,14 +1640,15 @@ suite = "gb-mooneye"
 category = "dma"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/oam_dma/sources-GS.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye OAM DMA source address mapping (incl. $E000-$FFFF echo)"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-oam-dma-start"
@@ -1594,14 +1656,15 @@ suite = "gb-mooneye"
 category = "dma"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/oam_dma_start.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye OAM DMA 2-M-cycle startup delay"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "41c966899770aee2"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-oam-dma-restart"
@@ -1609,14 +1672,15 @@ suite = "gb-mooneye"
 category = "dma"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/oam_dma_restart.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye OAM DMA restart while active"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "a824e244a0e0c275"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-oam-dma-timing"
@@ -1624,14 +1688,15 @@ suite = "gb-mooneye"
 category = "dma"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/oam_dma_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye OAM DMA exact 160-M-cycle transfer duration"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "a824e244a0e0c275"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-stat-irq-blocking"
@@ -1639,14 +1704,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/stat_irq_blocking.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU STAT IRQ line OR-gate blocking behavior"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-stat-lyc-onoff"
@@ -1654,14 +1720,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/stat_lyc_onoff.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU STAT LY=LYC flag behavior across LCD off/on"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-vblank-stat-intr-dmg"
@@ -1669,14 +1736,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/vblank_stat_intr-GS.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye DMG PPU VBlank STAT Mode 2 OAM interrupt quirk"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "8252ecffe7164a55"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-intr-1-2-timing"
@@ -1684,14 +1752,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/intr_1_2_timing-GS.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU Mode 1 to Mode 2 STAT interrupt timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "c25fa65fc6877b2f"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-intr-2-0-timing"
@@ -1699,14 +1768,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/intr_2_0_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU Mode 2 to Mode 0 STAT interrupt timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "8073e8f6b2268b82"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-intr-2-mode0-timing"
@@ -1714,14 +1784,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/intr_2_mode0_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU Mode 2 OAM scan to Mode 0 HBlank timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "02eac69da296fb71"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-intr-2-mode0-timing-sprites"
@@ -1729,14 +1800,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/intr_2_mode0_timing_sprites.gb"
-frames = 180
+frames = 240
 required = true
 description = "Mooneye PPU Mode 3 variable sprite penalty before Mode 0"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-intr-2-mode3-timing"
@@ -1744,14 +1816,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/intr_2_mode3_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU Mode 2 to Mode 3 pixel transfer timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "0a5d1358b6ced59f"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-intr-2-oam-ok-timing"
@@ -1759,14 +1832,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/intr_2_oam_ok_timing.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU OAM unlock timing after Mode 2"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "b732a8c64e8a35b9"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-hblank-ly-scx-timing"
@@ -1774,14 +1848,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/hblank_ly_scx_timing-GS.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU Mode 3 SCX fine-scroll penalty and HBlank timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-lcdon-timing"
@@ -1789,14 +1864,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/lcdon_timing-GS.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU initial scanline timing after LCDC bit 7 enable"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-ppu-lcdon-write-timing"
@@ -1804,14 +1880,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "dmg"
 rom = "gb/mooneye/acceptance/ppu/lcdon_write_timing-GS.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye PPU OAM/VRAM write lock timing after LCD enable"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc1-bits-bank1"
@@ -1819,14 +1896,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc1/bits_bank1.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye MBC1 BANK1 register bit masking and 0->1 translation"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc1-bits-bank2"
@@ -1834,14 +1912,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc1/bits_bank2.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye MBC1 BANK2 upper-bit register masking"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc1-bits-mode"
@@ -1849,14 +1928,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc1/bits_mode.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye MBC1 banking mode register masking"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc1-bits-ramg"
@@ -1864,14 +1944,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc1/bits_ramg.gb"
-frames = 120
+frames = 900
 required = true
 description = "Mooneye MBC1 RAMG ($0A) enable nibble masking"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc1-multicart-8mb"
@@ -1879,14 +1960,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc1/multicart_rom_8Mb.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye MBC1M multicart 1 MiB (8 Mbit) wiring and banking"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc1-ram-256kb"
@@ -1894,14 +1976,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc1/ram_256kb.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye MBC1 32 KiB (4-bank) external RAM banking"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc1-rom-16mb"
@@ -1909,14 +1992,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc1/rom_16Mb.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye MBC1 2 MiB (16 Mbit) full ROM bank mapping"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc2-bits-ramg"
@@ -1924,14 +2008,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc2/bits_ramg.gb"
-frames = 120
+frames = 900
 required = true
 description = "Mooneye MBC2 A8=0 RAM enable address decoding"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc2-bits-romb"
@@ -1939,14 +2024,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc2/bits_romb.gb"
-frames = 120
+frames = 900
 required = true
 description = "Mooneye MBC2 A8=1 ROM bank register decoding"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc2-ram"
@@ -1954,14 +2040,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc2/ram.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye MBC2 built-in 512x4-bit RAM and echo mirroring"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc5-rom-16mb"
@@ -1969,14 +2056,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc5/rom_16Mb.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye MBC5 2 MiB ROM bank switching (including bank 0 mapping)"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-mbc5-rom-64mb"
@@ -1984,14 +2072,15 @@ suite = "gb-mooneye"
 category = "mapper"
 profile = "dmg"
 rom = "gb/mooneye/emulator-only/mbc5/rom_64Mb.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye MBC5 8 MiB (9-bit ROM bank) switching"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5119ed17bc506875"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-cgb-boot-regs"
@@ -1999,14 +2088,15 @@ suite = "gb-mooneye"
 category = "boot"
 profile = "cgb"
 rom = "gb/mooneye/misc/boot_regs-cgb.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye CGB post-boot CPU register state"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "e88f6c31fb198ad7"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-cgb-boot-hwio"
@@ -2014,14 +2104,15 @@ suite = "gb-mooneye"
 category = "boot"
 profile = "cgb"
 rom = "gb/mooneye/misc/boot_hwio-C.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye CGB post-boot hardware I/O register state"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "0b60e7b98578dd56"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-cgb-unused-hwio"
@@ -2029,14 +2120,15 @@ suite = "gb-mooneye"
 category = "acceptance"
 profile = "cgb"
 rom = "gb/mooneye/misc/bits/unused_hwio-C.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye CGB unused I/O register bit masks"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "0b60e7b98578dd56"
+mooneye_fib = true
 
 [[cases]]
 name = "mooneye-cgb-vblank-stat-intr"
@@ -2044,14 +2136,15 @@ suite = "gb-mooneye"
 category = "ppu"
 profile = "cgb"
 rom = "gb/mooneye/misc/ppu/vblank_stat_intr-C.gb"
-frames = 120
+frames = 240
 required = true
 description = "Mooneye CGB VBlank STAT interrupt behavior"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "331a36686dab7585"
+mooneye_fib = true
 
 # =============================================================================
 # 4. SameSuite (MIT / X11 — LIJI32)
@@ -2065,14 +2158,15 @@ suite = "gb-samesuite"
 category = "interrupts"
 profile = "cgb"
 rom = "gb/samesuite/interrupt/ei_delay_halt.gb"
-frames = 120
+frames = 240
 required = true
 description = "SameSuite EI 1-instruction delay combined with HALT"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "c706b96e4f7c3051"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-dma-gbc-dma-cont"
@@ -2080,14 +2174,15 @@ suite = "gb-samesuite"
 category = "dma"
 profile = "cgb"
 rom = "gb/samesuite/dma/gbc_dma_cont.gb"
-frames = 120
+frames = 240
 required = true
 description = "SameSuite CGB GDMA continuation address persistence"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "f23ec6980fdd054f"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-dma-gdma-addr-mask"
@@ -2095,14 +2190,15 @@ suite = "gb-samesuite"
 category = "dma"
 profile = "cgb"
 rom = "gb/samesuite/dma/gdma_addr_mask.gb"
-frames = 120
+frames = 240
 required = true
 description = "SameSuite CGB GDMA source/destination alignment bit masks"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "2cab7282a944cbec"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-dma-hdma-lcd-off"
@@ -2110,14 +2206,15 @@ suite = "gb-samesuite"
 category = "dma"
 profile = "cgb"
 rom = "gb/samesuite/dma/hdma_lcd_off.gb"
-frames = 120
+frames = 240
 required = true
 description = "SameSuite CGB HDMA transfer behavior when LCD is turned off"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "6a86d781ff952d42"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-dma-hdma-mode0"
@@ -2125,14 +2222,15 @@ suite = "gb-samesuite"
 category = "dma"
 profile = "cgb"
 rom = "gb/samesuite/dma/hdma_mode0.gb"
-frames = 120
+frames = 240
 required = true
 description = "SameSuite CGB HBlank DMA transfer when started during Mode 0"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "6a86d781ff952d42"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-ppu-blocking-bgpi-increase"
@@ -2140,14 +2238,15 @@ suite = "gb-samesuite"
 category = "ppu"
 profile = "cgb"
 rom = "gb/samesuite/ppu/blocking_bgpi_increase.gb"
-frames = 120
+frames = 240
 required = true
 description = "SameSuite CGB BGPI auto-increment when BGPD write is blocked in Mode 3"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "6f1b827b26a869bc"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-div-write-trigger"
@@ -2155,14 +2254,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/div_write_trigger.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU DIV write channel trigger interaction"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "6af0ef4b52d22003"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-div-write-trigger-volume"
@@ -2170,14 +2270,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/div_write_trigger_volume.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU DIV write trigger volume envelope timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "fc818338e2a1a916"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch1-align"
@@ -2185,14 +2286,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_1/channel_1_align.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH1 sample timer phase alignment"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "8fb788aadfc3db78"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch1-duty"
@@ -2200,14 +2302,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_1/channel_1_duty.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH1 duty cycle waveform output"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "e8d379ccaff57945"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch1-sweep"
@@ -2215,14 +2318,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_1/channel_1_sweep.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH1 frequency sweep timing"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "3b318f972c479609"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch1-volume"
@@ -2230,14 +2334,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_1/channel_1_volume.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH1 volume envelope behavior"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "0ad786cca20dcdf8"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch2-align"
@@ -2245,14 +2350,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_2/channel_2_align.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH2 sample timer phase alignment"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "0644cbc5e89afc8e"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch2-duty"
@@ -2260,14 +2366,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_2/channel_2_duty.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH2 duty cycle waveform output"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "41bb12c9d4258f14"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch3-wave-ram-dac-on-rw"
@@ -2275,14 +2382,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_3/channel_3_wave_ram_dac_on_rw.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH3 Wave RAM read/write while DAC on and channel idle"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "410f7cb5f8f8479d"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch3-wave-ram-locked-write"
@@ -2290,14 +2398,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_3/channel_3_wave_ram_locked_write.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH3 Wave RAM locked write behavior"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "0d4c3cb4bfca8c57"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch4-lfsr"
@@ -2305,14 +2414,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_4/channel_4_lfsr.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH4 7-bit/15-bit LFSR noise shift behavior"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "ddb78de2702adabd"
+mooneye_fib = true
 
 [[cases]]
 name = "samesuite-apu-ch4-lfsr-7-15"
@@ -2320,14 +2430,15 @@ suite = "gb-samesuite"
 category = "apu"
 profile = "cgb"
 rom = "gb/samesuite/apu/channel_4/channel_4_lfsr_7_15.gb"
-frames = 180
+frames = 240
 required = true
 description = "SameSuite APU CH4 switching from 7-bit to 15-bit LFSR width"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "21afac90965b544a"
+mooneye_fib = true
 
 # =============================================================================
 # 5. dmg-acid2 & cgb-acid2 PPU Reference Tests (MIT — Matt Currie)
@@ -2342,6 +2453,8 @@ name = "dmg-acid2-dmg"
 suite = "gb-dmg-acid2"
 category = "ppu"
 profile = "dmg"
+gb_palette = "grayscale"
+gb_color_correction = false
 rom = "gb/acid2/dmg-acid2.gb"
 frames = 120
 required = true
@@ -2350,13 +2463,15 @@ description = "Matt Currie dmg-acid2 v1.0 DMG PPU rendering test (BG, Window, 10
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "4c9d3c07269e514a"
+reference_png = "gb/acid2/dmg-acid2-reference-dmg.png"
 
 [[cases]]
 name = "dmg-acid2-cgb-compat"
 suite = "gb-dmg-acid2"
 category = "ppu"
 profile = "cgb"
+gb_color_correction = false
 rom = "gb/acid2/dmg-acid2.gb"
 frames = 120
 required = true
@@ -2365,13 +2480,15 @@ description = "Matt Currie dmg-acid2 v1.0 CGB DMG-compatibility mode rendering t
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "eaadbb912d0bcb35"
+reference_png = "gb/acid2/dmg-acid2-reference-cgb.png"
 
 [[cases]]
 name = "cgb-acid2-cgb"
 suite = "gb-cgb-acid2"
 category = "ppu"
 profile = "cgb"
+gb_color_correction = false
 rom = "gb/acid2/cgb-acid2.gbc"
 frames = 120
 required = true
@@ -2380,4 +2497,5 @@ description = "Matt Currie cgb-acid2 v1.1 CGB PPU rendering test (VRAM banks, BG
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "6c6fd1229c95123a"
+reference_png = "gb/acid2/cgb-acid2-reference.png"

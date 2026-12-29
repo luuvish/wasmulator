@@ -18,7 +18,10 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, TuiArgs};
+use crate::cli::{
+    collect_all_media_slots, parse_firmware_specs, resolve_gb_color_correction, resolve_system_id,
+    TuiArgs,
+};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
 use crate::tui::graphics::{
@@ -91,6 +94,11 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         nds_3d_scale: args.nds_3d_scale,
         nds_lcd_correction: args.nds_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
+        gb_palette: args.gb_palette.clone(),
+        gb_color_correction: resolve_gb_color_correction(
+            args.gb_color_correction,
+            args.no_gb_color_correction,
+        ),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

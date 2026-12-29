@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
+#[cfg(feature = "sys-gb")]
+use wasmulator_gb::{
+    GbConfig, GbHardwareProfile, GbMachine, DMG_PALETTE_CLASSIC_OLIVE, DMG_PALETTE_GRAYSCALE,
+    DMG_PALETTE_POCKET_GRAY,
+};
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::{GbaConfig, GbaMachine};
 #[cfg(feature = "sys-msx")]
@@ -78,7 +83,24 @@ pub(crate) mod gba_firmware_ids {
     pub const BIOS: &str = "gba-bios";
 }
 
-#[cfg(any(feature = "sys-snes", feature = "sys-nds", feature = "sys-gba"))]
+#[allow(dead_code)]
+pub(crate) mod gb_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const SAVE_RAM: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod gb_firmware_ids {
+    pub const GB_BOOT: &str = "gb-boot";
+    pub const GBC_BOOT: &str = "gbc-boot";
+}
+
+#[cfg(any(
+    feature = "sys-snes",
+    feature = "sys-nds",
+    feature = "sys-gba",
+    feature = "sys-gb"
+))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -139,12 +161,22 @@ const _: () = {
     assert!(const_str_eq(gba_firmware_ids::BIOS, fw::BIOS));
 };
 
+#[cfg(feature = "sys-gb")]
+const _: () = {
+    use wasmulator_gb::profile::{firmware_ids as fw, media_slots as slots};
+    assert!(gb_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(gb_media_slots::SAVE_RAM == slots::SAVE_RAM);
+    assert!(const_str_eq(gb_firmware_ids::GB_BOOT, fw::GB_BOOT));
+    assert!(const_str_eq(gb_firmware_ids::GBC_BOOT, fw::GBC_BOOT));
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
     feature = "sys-snes",
     feature = "sys-nds",
-    feature = "sys-gba"
+    feature = "sys-gba",
+    feature = "sys-gb"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -593,6 +625,9 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
             {
                 return gba_media_slots::SAVE;
             }
+            SystemId::Gb if ext.eq_ignore_ascii_case("sav") || ext.eq_ignore_ascii_case("rtc") => {
+                return gb_media_slots::SAVE_RAM;
+            }
             _ => {}
         }
     }
@@ -691,6 +726,35 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Gb => match lowered.as_str() {
+            "gb-boot" | "gb_boot" | "dmg-boot" | "dmg_boot" | "dmg" => {
+                String::from(gb_firmware_ids::GB_BOOT)
+            }
+            "gbc-boot" | "gbc_boot" | "cgb-boot" | "cgb_boot" | "gbc" | "cgb" => {
+                String::from(gb_firmware_ids::GBC_BOOT)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("gbc") || fname.contains("cgb") {
+                    String::from(gb_firmware_ids::GBC_BOOT)
+                } else if fname.contains("dmg") {
+                    String::from(gb_firmware_ids::GB_BOOT)
+                } else if let Ok(meta) = fs::metadata(path) {
+                    match meta.len() {
+                        2304 => String::from(gb_firmware_ids::GBC_BOOT),
+                        256 => String::from(gb_firmware_ids::GB_BOOT),
+                        _ => String::from(gb_firmware_ids::GB_BOOT),
+                    }
+                } else {
+                    String::from(gb_firmware_ids::GB_BOOT)
+                }
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -722,8 +786,12 @@ pub struct MachineLaunchConfig {
     pub nds_lcd_correction: bool,
     /// Enable GBA reflective LCD color/gamma correction LUT (GBA only).
     pub gba_lcd_color_correction: bool,
+    /// Optional GB DMG 4-shade palette preset (`classic-olive`, `pocket-gray`, `grayscale`, or 4 `#RRGGBB` triples).
+    pub gb_palette: Option<String>,
+    /// Optional CGB reflective TFT LCD color-correction override (`None` defaults to `true`).
+    pub gb_color_correction: Option<bool>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
-    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, and GBA `.sav` flush back to disk. Set to `false` in `test-suite`
+    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, GBA `.sav`, and GB/GBC `.sav`/`.rtc` flush back to disk. Set to `false` in `test-suite`
     /// runs so shared test fixtures are never mutated on disk.
     pub writable_file_backing: bool,
 }
@@ -747,6 +815,8 @@ impl MachineLaunchConfig {
             nds_3d_scale: None,
             nds_lcd_correction: false,
             gba_lcd_color_correction: false,
+            gb_palette: None,
+            gb_color_correction: None,
             writable_file_backing: true,
         }
     }
@@ -915,6 +985,33 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Gba, "sys-gba"))
                 }
             }
+            SystemId::Gb => {
+                #[cfg(feature = "sys-gb")]
+                {
+                    let profile = match config.profile.as_deref() {
+                        Some(raw) => GbHardwareProfile::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown GB profile '{raw}' (expected one of: auto, dmg, cgb)"
+                            ))
+                        })?,
+                        None => GbHardwareProfile::Auto,
+                    };
+                    let dmg_palette = match config.gb_palette.as_deref() {
+                        Some(raw) => parse_gb_dmg_palette(raw)?,
+                        None => DMG_PALETTE_CLASSIC_OLIVE,
+                    };
+                    let color_correction = config.gb_color_correction.unwrap_or(true);
+                    Ok(Box::new(GbMachine::with_config(GbConfig {
+                        profile,
+                        dmg_palette,
+                        color_correction,
+                    })))
+                }
+                #[cfg(not(feature = "sys-gb"))]
+                {
+                    Err(disabled_system_error(SystemId::Gb, "sys-gb"))
+                }
+            }
             other => Err(CliError::UnsupportedSystem(format!(
                 "system '{other}' is scheduled for a future phase"
             ))),
@@ -1012,6 +1109,11 @@ pub fn mount_launch_assets(
             continue;
         }
         if config.system == SystemId::Gba && slot_id == gba_media_slots::SAVE {
+            let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
+        if config.system == SystemId::Gb && slot_id == gb_media_slots::SAVE_RAM {
             let storage = open_growable_save_storage(path, config.writable_file_backing)?;
             machine.mount_media(slot_id, storage)?;
             continue;
@@ -1623,6 +1725,154 @@ pub fn build_gba_bench_smoke_rom() -> Vec<u8> {
     rom
 }
 
+/// Parses a CLI `--gb-palette` preset slug (`classic-olive`, `pocket-gray`, `grayscale`)
+/// or 4 comma-separated `#RRGGBB` triples into a 4-shade DMG RGB palette.
+#[cfg(feature = "sys-gb")]
+pub fn parse_gb_dmg_palette(raw: &str) -> Result<[[u8; 3]; 4], CliError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("classic-olive")
+        || trimmed.eq_ignore_ascii_case("classic_olive")
+        || trimmed.eq_ignore_ascii_case("olive")
+    {
+        return Ok(DMG_PALETTE_CLASSIC_OLIVE);
+    }
+    if trimmed.eq_ignore_ascii_case("pocket-gray")
+        || trimmed.eq_ignore_ascii_case("pocket_gray")
+        || trimmed.eq_ignore_ascii_case("pocket")
+    {
+        return Ok(DMG_PALETTE_POCKET_GRAY);
+    }
+    if trimmed.eq_ignore_ascii_case("grayscale")
+        || trimmed.eq_ignore_ascii_case("greyscale")
+        || trimmed.eq_ignore_ascii_case("gray")
+        || trimmed.eq_ignore_ascii_case("grey")
+        || trimmed.eq_ignore_ascii_case("bw")
+    {
+        return Ok(DMG_PALETTE_GRAYSCALE);
+    }
+
+    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if parts.len() == 4 {
+        let mut out = [[0u8; 3]; 4];
+        for (i, part) in parts.iter().enumerate() {
+            let hex = part.trim_start_matches('#');
+            if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(CliError::InvalidArgument(format!(
+                    "invalid custom GB palette color '{part}' (expected #RRGGBB)"
+                )));
+            }
+            out[i] = [
+                u8::from_str_radix(&hex[0..2], 16).unwrap(),
+                u8::from_str_radix(&hex[2..4], 16).unwrap(),
+                u8::from_str_radix(&hex[4..6], 16).unwrap(),
+            ];
+        }
+        return Ok(out);
+    }
+
+    Err(CliError::InvalidArgument(format!(
+        "unknown GB DMG palette '{raw}' (expected classic-olive, pocket-gray, grayscale, or 4 comma-separated #RRGGBB colors)"
+    )))
+}
+
+/// Builds a clean-room synthetic 32 KiB SM83 `.gb`/`.gbc` smoke ROM used as a fallback by
+/// `wasmulator bench --system gb` when no external `--media` ROM path is supplied.
+///
+/// Exercises real Sharp SM83 execution, DMG/CGB BG tilemap + OAM sprite rendering,
+/// VBlank IRQ + `HALT` frame pacing, and per-frame `SCX` hardware scrolling.
+#[cfg(feature = "sys-gb")]
+pub fn build_gb_bench_smoke_rom() -> Vec<u8> {
+    let mut rom = vec![0x00u8; 0x8000];
+
+    // VBlank IRQ vector at $0040 -> RETI
+    rom[0x0040] = 0xD9;
+
+    // Entry point at $0100: NOP; JP $0150
+    rom[0x0100] = 0x00;
+    rom[0x0101] = 0xC3;
+    rom[0x0102] = 0x50;
+    rom[0x0103] = 0x01;
+
+    // Header metadata ($0134..$014F): CGB-enhanced ROM-only 32 KiB
+    rom[0x0134..0x0142].copy_from_slice(b"WMLT_GB_BENCH\0");
+    rom[0x0143] = 0x80; // CGB-compatible (runs cleanly on both DMG and CGB)
+    rom[0x0147] = 0x00; // ROM Only
+    rom[0x0148] = 0x00; // 32 KiB
+    rom[0x0149] = 0x00; // No RAM
+    let mut chk = 0u8;
+    for &b in &rom[0x0134..=0x014C] {
+        chk = chk.wrapping_sub(b).wrapping_sub(1);
+    }
+    rom[0x014D] = chk;
+
+    // CGB BG palette 0 data at $0200 (4 RGB555 colors)
+    let cgb_pal: [u8; 8] = [0xFF, 0x7F, 0xE0, 0x3F, 0x80, 0x52, 0x00, 0x20];
+    rom[0x0200..0x0208].copy_from_slice(&cgb_pal);
+
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        // Wait for VBlank (LY >= 144) before disabling LCD
+        0xF0, 0x44,       // LDH A, ($44) (LY)
+        0xFE, 0x90,       // CP 144
+        0x38, 0xFA,       // JR C, -6
+        // Turn LCD off
+        0xAF,             // XOR A
+        0xE0, 0x40,       // LDH ($40 LCDC), A
+        // DMG BGP & OBP0 palettes
+        0x3E, 0xE4,       // LD A, $E4
+        0xE0, 0x47,       // LDH ($47 BGP), A
+        0xE0, 0x48,       // LDH ($48 OBP0), A
+        // Upload 4-color CGB BG palette 0 via BCPS/BCPD
+        0x3E, 0x80,       // LD A, $80 (auto-increment)
+        0xE0, 0x68,       // LDH ($68 BCPS), A
+        0x21, 0x00, 0x02, // LD HL, $0200
+        0x06, 0x08,       // LD B, 8
+        0x2A,             // LD A, (HL+)
+        0xE0, 0x69,       // LDH ($69 BCPD), A
+        0x05,             // DEC B
+        0x20, 0xFA,       // JR NZ, -6
+        // Write 16-byte checkerboard tile #1 at VRAM $8010
+        0x21, 0x10, 0x80, // LD HL, $8010
+        0x06, 0x08,       // LD B, 8
+        0x3E, 0xF0,       // LD A, $F0
+        0x22,             // LD (HL+), A
+        0x3E, 0x0F,       // LD A, $0F
+        0x22,             // LD (HL+), A
+        0x05,             // DEC B
+        0x20, 0xF7,       // JR NZ, -9
+        // Populate 64 tilemap cells at $9800 with tile #1
+        0x21, 0x00, 0x98, // LD HL, $9800
+        0x06, 0x40,       // LD B, 64
+        0x3E, 0x01,       // LD A, 1
+        0x22,             // LD (HL+), A
+        0x05,             // DEC B
+        0x20, 0xFC,       // JR NZ, -4
+        // Write OAM sprite #0 (Y=40, X=56, Tile=1, Attr=0) at $FE00
+        0x21, 0x00, 0xFE, // LD HL, $FE00
+        0x3E, 0x28, 0x22, // Y=40
+        0x3E, 0x38, 0x22, // X=56
+        0x3E, 0x01, 0x22, // Tile=1
+        0xAF, 0x22,       // Attr=0
+        // Turn LCD on (LCD on | $8000 tiledata | OBJ on | BG on)
+        0x3E, 0x93,       // LD A, $93
+        0xE0, 0x40,       // LDH ($40 LCDC), A
+        // Enable VBlank IRQ
+        0x3E, 0x01,       // LD A, 1
+        0xE0, 0xFF,       // LDH ($FF IE), A
+        0xFB,             // EI
+        // Per-frame loop: HALT until VBlank, increment frame counter & SCX
+        0x76,             // HALT
+        0x00,             // NOP
+        0x21, 0x00, 0xC0, // LD HL, $C000
+        0x34,             // INC (HL)
+        0x7E,             // LD A, (HL)
+        0xE0, 0x43,       // LDH ($43 SCX), A
+        0x18, 0xF5,       // JR -11
+    ];
+    rom[0x0150..0x0150 + code.len()].copy_from_slice(code);
+    rom
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2120,6 +2370,83 @@ mod tests {
         assert!(smoke.bus().cart.as_ref().unwrap().header().complement_valid);
     }
 
+    #[cfg(feature = "sys-gb")]
+    #[test]
+    fn gb_factory_options_cheats_firmware_and_smoke_rom() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Gb, None);
+        cfg.profile = Some(String::from("cgb"));
+        cfg.gb_palette = Some(String::from("grayscale"));
+        cfg.gb_color_correction = Some(false);
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Gb);
+        let gb = machine.as_any().downcast_ref::<GbMachine>().unwrap();
+        assert_eq!(gb.config().profile, GbHardwareProfile::Cgb);
+        assert_eq!(gb.config().dmg_palette, DMG_PALETTE_GRAYSCALE);
+        assert!(!gb.config().color_correction);
+
+        // Custom 4-color hex palette parses cleanly
+        let custom = parse_gb_dmg_palette("#FFFFFF,#AAAAAA,#555555,#000000").unwrap();
+        assert_eq!(custom, DMG_PALETTE_GRAYSCALE);
+        assert!(parse_gb_dmg_palette("bogus-palette").is_err());
+
+        // Unknown profile rejected cleanly
+        let mut bad = MachineLaunchConfig::new(SystemId::Gb, None);
+        bad.profile = Some(String::from("sgb99"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // Firmware slot normalization
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Gb, "gb-boot", Path::new("dmg_boot.bin")),
+            gb_firmware_ids::GB_BOOT
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Gb, "gbc-boot", Path::new("cgb_boot.bin")),
+            gb_firmware_ids::GBC_BOOT
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Gb, "bios", Path::new("my_cgb_boot.bin")),
+            gb_firmware_ids::GBC_BOOT
+        );
+
+        // Media slot routing
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Gb, Path::new("game.gb")),
+            gb_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Gb, Path::new("game.gbc")),
+            gb_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Gb, Path::new("save.sav")),
+            gb_media_slots::SAVE_RAM
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Gb, Path::new("clock.rtc")),
+            gb_media_slots::SAVE_RAM
+        );
+
+        // GB Game Genie (6/9-char), GameShark (WRAM/CGB-WRAM/SRAM), and Raw cheats
+        let engine = parse_cheat_specs(
+            SystemId::Gb,
+            &[String::from(
+                "004-BCE,004-BCE-E66;016310C0,92AB20D1,819905A0,C020:8:55",
+            )],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 6);
+
+        // Synthetic bench smoke ROM loads cleanly in GbMachine
+        let mut smoke = GbMachine::new();
+        smoke.load_rom_bytes(&build_gb_bench_smoke_rom()).unwrap();
+        assert_eq!(wasmulator_gb::GB_BOOT_ROM_BYTES, 256);
+        assert_eq!(wasmulator_gb::GBC_BOOT_ROM_BYTES, 2304);
+    }
+
     #[test]
     fn factory_respects_per_system_cargo_features() {
         let factory = DefaultMachineFactory;
@@ -2129,6 +2456,7 @@ mod tests {
             (SystemId::Snes, cfg!(feature = "sys-snes"), "sys-snes"),
             (SystemId::Nds, cfg!(feature = "sys-nds"), "sys-nds"),
             (SystemId::Gba, cfg!(feature = "sys-gba"), "sys-gba"),
+            (SystemId::Gb, cfg!(feature = "sys-gb"), "sys-gb"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);

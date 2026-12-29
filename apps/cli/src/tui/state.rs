@@ -13,6 +13,8 @@ use wasmulator_core_api::{
     GpuCommandBuffer, InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc,
     OwnedFramebuffer, RegisterEntry, ResetKind, SystemId, VideoDebugSnapshot,
 };
+#[cfg(feature = "sys-gb")]
+use wasmulator_gb::{GbDmgPalettePreset, GbEffectiveMode, GbMachine, MbcKind};
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::GbaMachine;
 #[cfg(feature = "sys-msx")]
@@ -229,6 +231,17 @@ pub struct TuiApp {
     /// GBA reflective LCD color/gamma correction LUT active state (`F6` toggles).
     pub gba_lcd_color_correction: bool,
 
+    /// GB / GBC runtime CGB LCD color-correction active state (`F6` toggles).
+    pub gb_color_correction: bool,
+    /// GB DMG 4-shade palette preset index (`0`=Classic Olive, `1`=Pocket Gray, `2`=Grayscale; `F11` cycles).
+    pub gb_palette_preset: usize,
+    /// Active resolved GB/GBC hardware mode badge (`"DMG"`, `"CGB"`, `"CGB-Compat"`).
+    pub gb_effective_mode_label: String,
+    /// Active GB/GBC cartridge MBC controller summary (e.g. `"MBC3+RTC"`, `"MBC5+Rumble"`).
+    pub gb_mbc_label: String,
+    /// Whether MBC5 Rumble haptic motor was active on the most recent frame.
+    pub gb_rumble_active: bool,
+
     pub inspector_cache: InspectorCache,
     pub status_message: String,
 }
@@ -323,6 +336,14 @@ impl TuiApp {
             .unwrap_or((gba_layer_mask::ALL, false));
         #[cfg(not(feature = "sys-gba"))]
         let (gba_layer_mask, gba_lcd_color_correction) = (gba_layer_mask::ALL, false);
+        #[cfg(feature = "sys-gb")]
+        let gb_color_correction = machine
+            .as_any()
+            .downcast_ref::<GbMachine>()
+            .map(|gb| gb.config().color_correction)
+            .unwrap_or(true);
+        #[cfg(not(feature = "sys-gb"))]
+        let gb_color_correction = true;
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -381,6 +402,11 @@ impl TuiApp {
             nds_mic_blow_frames: 0,
             gba_layer_mask,
             gba_lcd_color_correction,
+            gb_color_correction,
+            gb_palette_preset: 0,
+            gb_effective_mode_label: String::new(),
+            gb_mbc_label: String::new(),
+            gb_rumble_active: false,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -446,6 +472,45 @@ impl TuiApp {
             self.gba_lcd_color_correction = gba.video_options().lcd_color_correction;
         }
 
+        #[cfg(feature = "sys-gb")]
+        if let Some(gb) = self.machine.as_any().downcast_ref::<GbMachine>() {
+            self.gb_color_correction = gb.config().color_correction;
+            self.gb_effective_mode_label = match gb.effective_mode() {
+                GbEffectiveMode::Dmg => String::from("DMG"),
+                GbEffectiveMode::Cgb => String::from("CGB"),
+                GbEffectiveMode::CgbDmgCompat => String::from("CGB-Compat"),
+            };
+            self.gb_mbc_label = gb
+                .bus()
+                .cart
+                .as_ref()
+                .map(|c| {
+                    let base = match c.header.mbc_kind {
+                        MbcKind::RomOnly => "ROM",
+                        MbcKind::Mbc1 { multicart: true } => "MBC1M",
+                        MbcKind::Mbc1 { multicart: false } => "MBC1",
+                        MbcKind::Mbc2 => "MBC2",
+                        MbcKind::Mbc3 { mbc30: true } => "MBC30",
+                        MbcKind::Mbc3 { mbc30: false } => "MBC3",
+                        MbcKind::Mbc5 => "MBC5",
+                        MbcKind::HuC1 => "HuC1",
+                        MbcKind::Mmm01 => "MMM01",
+                    };
+                    let mut tags = String::from(base);
+                    if c.header.has_rtc {
+                        tags.push_str("+RTC");
+                    }
+                    if c.header.has_rumble {
+                        tags.push_str("+Rumble");
+                    }
+                    if c.header.has_battery {
+                        tags.push_str("+Bat");
+                    }
+                    tags
+                })
+                .unwrap_or_else(|| String::from("None"));
+        }
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -488,6 +553,7 @@ impl TuiApp {
             (SystemId::Nds, 0) => String::from("ARM946E-S"),
             (SystemId::Nds, 1) => String::from("ARM7TDMI"),
             (SystemId::Gba, _) => String::from("ARM7TDMI"),
+            (SystemId::Gb, _) => String::from("SM83"),
             (SystemId::Snes, 0) => String::from("65C816"),
             (SystemId::Snes, 1) => String::from("SPC700"),
             (SystemId::Snes, 2) => coproc_name
@@ -554,7 +620,10 @@ impl TuiApp {
             if let Some(gpu) = self.gpu_commands.as_mut() {
                 ctx = ctx.with_gpu_commands(gpu);
             }
-            let _stats = self.machine.run_frame(&mut ctx)?;
+            let stats = self.machine.run_frame(&mut ctx)?;
+            if self.machine.descriptor().id == SystemId::Gb {
+                self.gb_rumble_active = stats.rumble[0][0] > 0 || stats.rumble[0][1] > 0;
+            }
             self.total_frames = self.total_frames.saturating_add(1);
 
             if let Some(mov) = self.recording_movie.as_mut() {
@@ -900,6 +969,44 @@ impl TuiApp {
             } else {
                 String::from("GBA LCD Color Correction OFF (Raw RGB555)")
             };
+        }
+    }
+
+    /// Toggles CGB reflective TFT LCD color correction live inside `GbMachine`.
+    pub fn toggle_gb_color_correction(&mut self) {
+        #[cfg(feature = "sys-gb")]
+        {
+            let Some(gb) = self.machine.as_any_mut().downcast_mut::<GbMachine>() else {
+                return;
+            };
+            let next = !gb.config().color_correction;
+            gb.set_color_correction(next);
+            self.gb_color_correction = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("GBC LCD Color Correction ON")
+            } else {
+                String::from("GBC LCD Color Correction OFF (Raw RGB555)")
+            };
+        }
+    }
+
+    /// Cycles the active DMG 4-shade palette preset (`Classic Olive -> Pocket Gray -> Grayscale`).
+    pub fn cycle_gb_dmg_palette(&mut self) {
+        #[cfg(feature = "sys-gb")]
+        {
+            let Some(gb) = self.machine.as_any_mut().downcast_mut::<GbMachine>() else {
+                return;
+            };
+            self.gb_palette_preset = (self.gb_palette_preset + 1) % 3;
+            let (preset, label) = match self.gb_palette_preset {
+                0 => (GbDmgPalettePreset::ClassicOlive, "Classic Olive"),
+                1 => (GbDmgPalettePreset::PocketGray, "Pocket Gray"),
+                _ => (GbDmgPalettePreset::Grayscale, "Grayscale"),
+            };
+            gb.set_dmg_palette_preset(preset);
+            self.refresh_inspector_cache();
+            self.status_message = format!("GB DMG Palette: {label}");
         }
     }
 
@@ -1425,10 +1532,22 @@ impl TuiApp {
         let is_snes = self.machine.descriptor().id == SystemId::Snes;
         let is_nds = self.machine.descriptor().id == SystemId::Nds;
         let is_gba = self.machine.descriptor().id == SystemId::Gba;
+        let is_gb = self.machine.descriptor().id == SystemId::Gb;
 
         if is_gba && key.code == KeyCode::F(6) {
             self.toggle_gba_lcd_color_correction();
             return Ok(());
+        }
+
+        if is_gb {
+            if key.code == KeyCode::F(6) {
+                self.toggle_gb_color_correction();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.cycle_gb_dmg_palette();
+                return Ok(());
+            }
         }
 
         // Multi-CPU view toggle (`F3`/`C`) on SNES (65C816/SPC700/Coproc) and NDS (ARM9/ARM7).
@@ -2529,5 +2648,41 @@ mod tests {
         assert_eq!(app.total_frames, frames_before - 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sys-gb")]
+    #[test]
+    fn gb_tui_hotkeys_palette_color_correction_breakpoints_and_regions() {
+        let mut gb = GbMachine::new();
+        gb.load_rom_bytes(&crate::factory::build_gb_bench_smoke_rom())
+            .unwrap();
+        let mut app = TuiApp::new(
+            Box::new(gb),
+            String::from("smoke.gb"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+
+        assert_eq!(app.inspector_cache.cpu_label, "SM83");
+        assert!(app.gb_color_correction);
+        assert_eq!(app.inspector_cache.regions.len(), 8);
+        assert_eq!(app.inspector_cache.regions[0].name, "WRAM");
+
+        // F6 toggles CGB LCD color correction; F11 cycles DMG 4-shade palette presets.
+        app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        assert!(!app.gb_color_correction);
+        app.handle_key(KeyEvent::from(KeyCode::F(11))).unwrap();
+        assert_eq!(app.gb_palette_preset, 1);
+        assert!(app.status_message.contains("Pocket Gray"));
+
+        // Step frames, toggle breakpoint, single-step SM83 instruction, and cycle memory regions.
+        app.step_frame().unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('b'))).unwrap();
+        assert_eq!(app.inspector_cache.breakpoints.len(), 1);
+        app.handle_key(KeyEvent::from(KeyCode::F(7))).unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('v'))).unwrap();
+        assert_eq!(app.selected_region_idx, 1);
     }
 }

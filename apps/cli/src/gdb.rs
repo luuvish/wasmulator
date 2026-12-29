@@ -12,7 +12,10 @@ use wasmulator_core_api::{
 };
 use wasmulator_runtime_common::CheatEngine;
 
-use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, DebugArgs};
+use crate::cli::{
+    collect_all_media_slots, parse_firmware_specs, resolve_gb_color_correction, resolve_system_id,
+    DebugArgs,
+};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
@@ -239,6 +242,21 @@ pub const ARM32_GDB_REGS: &[(&str, u8)] = &[
     ("CPSR", 32),
 ];
 
+/// Canonical GDB Remote Serial Protocol Sharp SM83 register mapping (`SystemId::Gb`):
+/// six 16-bit core registers in standard Z80/SM83 order (`AF, BC, DE, HL, SP, PC`) followed by
+/// three 8-bit interrupt control registers (`IME, IE, IF`) = 15 bytes (30 hex chars).
+pub const SM83_GDB_REGS: &[(&str, u8)] = &[
+    ("AF", 16),
+    ("BC", 16),
+    ("DE", 16),
+    ("HL", 16),
+    ("SP", 16),
+    ("PC", 16),
+    ("IME", 8),
+    ("IE", 8),
+    ("IF", 8),
+];
+
 /// Resolves the ordered `(name, bits, value)` GDB RSP register list for `system`.
 fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String, u8, u32)> {
     match system {
@@ -275,6 +293,17 @@ fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String
                 (name.to_string(), bits, value)
             })
             .collect(),
+        SystemId::Gb => SM83_GDB_REGS
+            .iter()
+            .map(|&(name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (name.to_string(), bits, value)
+            })
+            .collect(),
         _ => regs
             .iter()
             .map(|r| (r.name.to_string(), r.bits, r.value))
@@ -288,7 +317,7 @@ fn build_target_xml(system: SystemId, entries: &[(String, u8, u32)]) -> String {
         "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target version=\"1.0\">",
     );
     match system {
-        SystemId::Msx => xml.push_str("<architecture>z80</architecture>"),
+        SystemId::Msx | SystemId::Gb => xml.push_str("<architecture>z80</architecture>"),
         SystemId::Snes => xml.push_str("<architecture>w65816</architecture>"),
         SystemId::Nds | SystemId::Gba => xml.push_str("<architecture>arm</architecture>"),
         _ => {}
@@ -1180,6 +1209,11 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         nds_3d_scale: args.nds_3d_scale,
         nds_lcd_correction: args.nds_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
+        gb_palette: args.gb_palette.clone(),
+        gb_color_correction: resolve_gb_color_correction(
+            args.gb_color_correction,
+            args.no_gb_color_correction,
+        ),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -1652,5 +1686,94 @@ mod tests {
         let mut out = Vec::new();
         serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
         assert_eq!(machine.arm9().pc(), 0x0200_000C);
+    }
+
+    #[cfg(feature = "sys-gb")]
+    #[test]
+    fn gdb_session_handles_sm83_gb_registers_xml_mem_and_breakpoints() {
+        use crate::factory::build_gb_bench_smoke_rom;
+        use wasmulator_gb::GbMachine;
+
+        let mut machine = GbMachine::new();
+        machine.load_rom_bytes(&build_gb_bench_smoke_rom()).unwrap();
+
+        let mut session = GdbSession::new();
+
+        // target.xml advertises Z80/SM83 architecture and all 9 SM83 GDB registers
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,1000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>z80</architecture>"));
+        for reg in [
+            "name=\"af\" bitsize=\"16\"",
+            "name=\"bc\" bitsize=\"16\"",
+            "name=\"de\" bitsize=\"16\"",
+            "name=\"hl\" bitsize=\"16\"",
+            "name=\"sp\" bitsize=\"16\"",
+            "name=\"pc\" bitsize=\"16\"",
+            "name=\"ime\" bitsize=\"8\"",
+            "name=\"ie\" bitsize=\"8\"",
+            "name=\"if\" bitsize=\"8\"",
+        ] {
+            assert!(xml.contains(reg), "target.xml missing {reg}");
+        }
+
+        // `g` returns 6*2 + 3*1 = 15 bytes = 30 hex chars
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 30);
+
+        // `p5` reads PC (0x0100 LE = 0001), `P1=3412` writes BC = 0x1234
+        assert_eq!(
+            session.handle_command(&mut machine, "p5").unwrap(),
+            RspAction::Reply(String::from("0001"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "P1=3412").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.cpu().bc(), 0x1234);
+
+        // `m100,4` reads ROM entry bytes (00 C3 50 01) and WRAM $C010 R/W works via CPU_BUS
+        assert_eq!(
+            session.handle_command(&mut machine, "m100,4").unwrap(),
+            RspAction::Reply(String::from("00c35001"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "Mc010,2:cafe")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "mc010,2").unwrap(),
+            RspAction::Reply(String::from("cafe"))
+        );
+
+        // Single-step executes NOP at $0100 -> PC=$0101
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.cpu().pc, 0x0101);
+
+        // Execute breakpoint at $0150 + continue stops cleanly after JP $0150
+        assert_eq!(
+            session.handle_command(&mut machine, "Z0,0150,1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let mut wire = Vec::new();
+        for cmd in ["c", "p5", "z0,0150,1", "D"] {
+            wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+        let mut reader = Cursor::new(wire);
+        let mut out = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
+        assert_eq!(machine.cpu().pc, 0x0150);
     }
 }

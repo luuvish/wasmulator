@@ -1510,6 +1510,7 @@ dependencies = [
  "serde_json",
  "toml",
  "wasmulator-core-api",
+ "wasmulator-gb",
  "wasmulator-gba",
  "wasmulator-msx",
  "wasmulator-nds",

@@ -15,7 +15,10 @@ use wasmulator_runtime_common::{
     WMOV_MAGIC,
 };
 
-use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, RunArgs};
+use crate::cli::{
+    collect_all_media_slots, parse_firmware_specs, resolve_gb_color_correction, resolve_system_id,
+    RunArgs,
+};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
 use crate::media_io::{
@@ -149,6 +152,19 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[8] & 0x01,
             rec.flags & 0xFF,
         ),
+        SystemId::Gb => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"af\":\"0x{:04X}\",\"bc\":\"0x{:04X}\",\"de\":\"0x{:04X}\",\"hl\":\"0x{:04X}\",\"sp\":\"0x{:04X}\"}},\"flags\":\"0x{:02X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0xFFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFFFF,
+            rec.regs[1] & 0xFFFF,
+            rec.regs[2] & 0xFFFF,
+            rec.regs[3] & 0xFFFF,
+            rec.regs[4] & 0xFFFF,
+            rec.flags & 0xFF,
+        ),
         _ => {
             let mut regs_json = String::from("{");
             for (i, &v) in rec.regs.iter().enumerate() {
@@ -235,6 +251,11 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         nds_3d_scale: args.nds_3d_scale,
         nds_lcd_correction: args.nds_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
+        gb_palette: args.gb_palette.clone(),
+        gb_color_correction: resolve_gb_color_correction(
+            args.gb_color_correction,
+            args.no_gb_color_correction,
+        ),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

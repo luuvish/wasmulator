@@ -6,11 +6,21 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink};
-#[cfg(any(feature = "sys-snes", feature = "sys-nds", feature = "sys-gba"))]
+#[cfg(any(
+    feature = "sys-snes",
+    feature = "sys-nds",
+    feature = "sys-gba",
+    feature = "sys-gb"
+))]
 use wasmulator_core_api::{MemoryBlockStorage, SystemId};
 
-use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, BenchArgs};
+use crate::cli::{
+    collect_all_media_slots, parse_firmware_specs, resolve_gb_color_correction, resolve_system_id,
+    BenchArgs,
+};
 use crate::error::CliError;
+#[cfg(feature = "sys-gb")]
+use crate::factory::{build_gb_bench_smoke_rom, gb_media_slots};
 #[cfg(feature = "sys-gba")]
 use crate::factory::{build_gba_bench_smoke_rom, gba_media_slots};
 #[cfg(feature = "sys-nds")]
@@ -18,7 +28,12 @@ use crate::factory::{build_nds_bench_smoke_rom, nds_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{mount_launch_assets, MachineFactory, MachineLaunchConfig};
-#[cfg(any(feature = "sys-snes", feature = "sys-nds", feature = "sys-gba"))]
+#[cfg(any(
+    feature = "sys-snes",
+    feature = "sys-nds",
+    feature = "sys-gba",
+    feature = "sys-gb"
+))]
 use crate::factory::{normalize_firmware_slot_id, open_growable_save_storage};
 use crate::media_io::hash_framebuffer;
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
@@ -94,6 +109,11 @@ pub fn execute_bench(
         nds_3d_scale: args.nds_3d_scale,
         nds_lcd_correction: args.nds_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
+        gb_palette: args.gb_palette.clone(),
+        gb_color_correction: resolve_gb_color_correction(
+            args.gb_color_correction,
+            args.no_gb_color_correction,
+        ),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -129,6 +149,16 @@ pub fn execute_bench(
             .any(|&(slot, _)| slot == gba_media_slots::CARTRIDGE);
     #[cfg(not(feature = "sys-gba"))]
     let use_gba_smoke = false;
+
+    #[cfg(feature = "sys-gb")]
+    let use_gb_smoke = system == SystemId::Gb
+        && config.media_path.is_none()
+        && !config
+            .extra_media_slots
+            .iter()
+            .any(|&(slot, _)| slot == gb_media_slots::CARTRIDGE);
+    #[cfg(not(feature = "sys-gb"))]
+    let use_gb_smoke = false;
 
     let media_label = if use_snes_smoke {
         #[cfg(feature = "sys-snes")]
@@ -205,6 +235,30 @@ pub fn execute_bench(
             String::from("gba-synthetic-smoke.gba")
         }
         #[cfg(not(feature = "sys-gba"))]
+        {
+            unreachable!()
+        }
+    } else if use_gb_smoke {
+        #[cfg(feature = "sys-gb")]
+        {
+            for (raw_slot_id, path) in &config.bios_slots {
+                let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
+                let data = fs::read(path)?;
+                machine.mount_firmware(&slot_id, data)?;
+            }
+            machine.mount_media(
+                gb_media_slots::CARTRIDGE,
+                Box::new(MemoryBlockStorage::new_read_only(build_gb_bench_smoke_rom())),
+            )?;
+            for (slot_id, path) in &config.extra_media_slots {
+                if *slot_id == gb_media_slots::SAVE_RAM {
+                    let store = open_growable_save_storage(path, config.writable_file_backing)?;
+                    machine.mount_media(*slot_id, store)?;
+                }
+            }
+            String::from("gb-synthetic-smoke.gb")
+        }
+        #[cfg(not(feature = "sys-gb"))]
         {
             unreachable!()
         }
@@ -307,7 +361,12 @@ pub fn bench_machine(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(feature = "sys-snes", feature = "sys-nds", feature = "sys-gba"))]
+    #[cfg(any(
+        feature = "sys-snes",
+        feature = "sys-nds",
+        feature = "sys-gba",
+        feature = "sys-gb"
+    ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
 
@@ -398,6 +457,28 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "gba");
         assert_eq!(report.media, "gba-synthetic-smoke.gba");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-gb")]
+    #[test]
+    fn execute_bench_gb_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("gb")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "gb");
+        assert_eq!(report.media, "gb-synthetic-smoke.gb");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

@@ -219,6 +219,25 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             format!(" CPU:{}{cc_tag} ", app.inspector_cache.cpu_label),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Gb {
+        let mode = if app.gb_effective_mode_label.is_empty() {
+            "DMG"
+        } else {
+            app.gb_effective_mode_label.as_str()
+        };
+        let cc_tag = if app.gb_color_correction {
+            " LCD-CC"
+        } else {
+            ""
+        };
+        let rumble_tag = if app.gb_rumble_active { " RUMBLE" } else { "" };
+        Span::styled(
+            format!(
+                " CPU:{} [{mode}{cc_tag}{rumble_tag}] ",
+                app.inspector_cache.cpu_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -311,6 +330,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_snes = sys == SystemId::Snes;
     let is_nds = sys == SystemId::Nds;
     let is_gba = sys == SystemId::Gba;
+    let is_gb = sys == SystemId::Gb;
     let title = if cache.cpu_count > 1 {
         format!(
             " [2] CPU: {} ({}/{}) [F3=Switch] & Breakpoints ",
@@ -330,6 +350,16 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         };
         format!(
             " [2] CPU: {} ({mode_lbl}) Registers, Disassembly & Breakpoints ",
+            cache.cpu_label
+        )
+    } else if is_gb {
+        let mode = if app.gb_effective_mode_label.is_empty() {
+            "DMG"
+        } else {
+            app.gb_effective_mode_label.as_str()
+        };
+        format!(
+            " [2] CPU: {} ({mode}) Registers, Disassembly & Breakpoints ",
             cache.cpu_label
         )
     } else {
@@ -375,6 +405,30 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         if !reg_spans.is_empty() {
             lines.push(Line::from(reg_spans));
         }
+    }
+
+    // On GB/GBC, decode SM83 Z/N/H/C flags & interrupt state cleanly.
+    if is_gb && !cache.registers.is_empty() {
+        let find_u32 = |name: &str| {
+            cache
+                .registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        let f = find_u32("F");
+        let z = usize::from((f & 0x80) != 0);
+        let n = usize::from((f & 0x40) != 0);
+        let h = usize::from((f & 0x20) != 0);
+        let c = usize::from((f & 0x10) != 0);
+        let ime = find_u32("IME");
+        let ie = find_u32("IE");
+        let if_reg = find_u32("IF");
+        lines.push(Line::from(Span::styled(
+            format!("Flags: Z:{z} N:{n} H:{h} C:{c} | IME:{ime} IE:${ie:02X} IF:${if_reg:02X}"),
+            Style::default().fg(Color::LightCyan),
+        )));
     }
 
     // On SNES, always show compact SPC700 + active coprocessor status lines when inspecting 65C816.
@@ -608,6 +662,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_snes = sys == SystemId::Snes;
     let is_nds = sys == SystemId::Nds;
     let is_gba = sys == SystemId::Gba;
+    let is_gb = sys == SystemId::Gb;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -626,6 +681,11 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_gba {
         format!(
             " [4] GBA PPU / VRAM / PAL / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
+            v.scanline, v.dot
+        )
+    } else if is_gb {
+        format!(
+            " [4] GB/GBC PPU / VRAM / MBC / PAL / OAM (SL:{:03} DOT:{:03}) ",
             v.scanline, v.dot
         )
     } else {
@@ -730,6 +790,39 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
+    // GB / GBC MBC bank status, CGB LCD color-correction & DMG palette status
+    if is_gb {
+        let find_u32 = |name: &str| {
+            v.extra_registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        let mbc = if app.gb_mbc_label.is_empty() {
+            "ROM"
+        } else {
+            app.gb_mbc_label.as_str()
+        };
+        let rom0 = find_u32("ROM0");
+        let rom1 = find_u32("ROM1");
+        let vbk = find_u32("VBK");
+        let svbk = find_u32("SVBK");
+        let lcd_lbl = if app.gb_color_correction {
+            "LCD-CC:ON"
+        } else {
+            "LCD-CC:RAW"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "MBC:{mbc} ROM0:${rom0:03X} ROM1:${rom1:03X} VBK:{vbk} SVBK:{svbk} | {lcd_lbl}"
+            ),
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
     // SNES BG1..BG4/OBJ live visibility toggle status & active coprocessor badge
     if is_snes {
         let m = app.snes_layer_mask;
@@ -810,6 +903,8 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     )
                 } else if is_gba {
                     !matches!(r.name.as_ref(), "LAYER_MASK" | "LCD_CORRECTION")
+                } else if is_gb {
+                    !matches!(r.name.as_ref(), "ROM0" | "ROM1" | "VBK" | "SVBK")
                 } else {
                     true
                 }
@@ -839,14 +934,28 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             pal_label,
             Style::default().fg(Color::Cyan),
         )));
-        let max_rows = if is_snes || is_nds || is_gba { 4 } else { 2 };
+        let max_rows = if is_snes || is_nds || is_gba || is_gb {
+            4
+        } else {
+            2
+        };
         for chunk in v.palettes_rgba.chunks(16).take(max_rows) {
             let mut spans = Vec::with_capacity(chunk.len() + 1);
             spans.push(Span::raw("  "));
             for &rgba in chunk {
-                let r = ((rgba >> 24) & 0xFF) as u8;
-                let g = ((rgba >> 16) & 0xFF) as u8;
-                let b = ((rgba >> 8) & 0xFF) as u8;
+                let (r, g, b) = if is_gb {
+                    (
+                        (rgba & 0xFF) as u8,
+                        ((rgba >> 8) & 0xFF) as u8,
+                        ((rgba >> 16) & 0xFF) as u8,
+                    )
+                } else {
+                    (
+                        ((rgba >> 24) & 0xFF) as u8,
+                        ((rgba >> 16) & 0xFF) as u8,
+                        ((rgba >> 8) & 0xFF) as u8,
+                    )
+                };
                 spans.push(Span::styled("██", Style::default().fg(Color::Rgb(r, g, b))));
             }
             lines.push(Line::from(spans));
@@ -893,6 +1002,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_snes = app.machine.descriptor().id == SystemId::Snes;
     let is_nds = app.machine.descriptor().id == SystemId::Nds;
     let is_gba = app.machine.descriptor().id == SystemId::Gba;
+    let is_gb = app.machine.descriptor().id == SystemId::Gb;
     let hints = if app.has_keyboard && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [F12/Alt+H]Hangul/Code [Alt+C]Caps [Pause/Alt+X]Stop [End/Alt+S]Select [Ctrl+C]Quit"
     } else if app.has_keyboard {
@@ -905,6 +1015,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z/x/a/d/w/e]NDS-Pad [l]Lid [t]Touch [k/K]Mic [F6/L]Layout [F3]ARM9/7 [5-9]BG/OBJ [F5/F9]State [?]Help [q]Quit"
     } else if is_gba {
         " [z/x/w/e]GBA-Pad [F6]LCD-CC [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [r/R]Rewind [1-4]Panels [?]Help [q]Quit"
+    } else if is_gb {
+        " [z/x/s/Enter]GB-Pad [F6]LCD-CC [F11]DMG-Pal [Space/p]Pause [F5/F9]State [r/R]Rewind [1-4]Panels [?]Help [q]Quit"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -938,6 +1050,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
   NDS View  : F6/L(upper)=Stacked/Side-by-Side  F3/C=ARM9/ARM7\n\
               5-9=BG0..BG3/OBJ (F11=Main/Sub, Alt+1..5=Sub Engine B)\n\
   GBA Pad   : W=L  E=R  |  F6=Toggle LCD Color Correction  5-9=BG0..BG3/OBJ\n\
+  GB / GBC  : F6=Toggle CGB LCD Color Correction  F11=Cycle DMG Palette\n\
   MSX Normal: Arrows/Enter/Space -> MSX Matrix  p/F2=Play/Pause\n\
   MSX KB Cap: F6/Ctrl+K=Toggle Capture  F11=Layout (Intl/JIS/KR2B)\n\
               F12/Alt+Space/Alt+H=Hangul/Kana/Code  Alt+C=Caps\n\
@@ -1159,6 +1272,29 @@ mod tests {
             assert!(gba_screen.contains("GBA PPU / VRAM / PAL / OAM"));
             assert!(gba_screen.contains("Mask: 5:BG0[ON]"));
             assert!(gba_screen.contains("[z/x/w/e]GBA-Pad"));
+        }
+
+        #[cfg(feature = "sys-gb")]
+        {
+            let mut gb_m = wasmulator_gb::GbMachine::new();
+            gb_m.load_rom_bytes(&crate::factory::build_gb_bench_smoke_rom())
+                .unwrap();
+            let mut gb_app = TuiApp::new(
+                Box::new(gb_m),
+                String::from("smoke.gb"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            gb_app.step_frame().unwrap();
+            let gb_screen = render_screen(&gb_app);
+            assert!(gb_screen.contains("CPU: SM83"));
+            assert!(gb_screen.contains("160x144"));
+            assert!(gb_screen.contains("Flags: Z:"));
+            assert!(gb_screen.contains("GB/GBC PPU / VRAM / MBC / PAL / OAM"));
+            assert!(gb_screen.contains("MBC:ROM"));
+            assert!(gb_screen.contains("[z/x/s/Enter]GB-Pad"));
         }
     }
 }

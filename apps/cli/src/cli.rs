@@ -47,18 +47,18 @@ pub enum Command {
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.gba` -> `gba`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`).
     #[arg(long)]
     pub system: Option<String>,
 
     /// Path to ROM / disc / cartridge image (repeatable; accepts `<path>` or `<slot>=<path>`,
-    /// e.g. `--media game.sfc --media 1=game.srm`, `--media game.nds --media 1=game.sav`, or `--media game.gba --media 1=game.sav`).
+    /// e.g. `--media game.sfc --media 1=game.srm`, `--media game.nds --media 1=game.sav`, `--media game.gba --media 1=game.sav`, or `--media game.gb --media 1=game.sav`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     #[arg(long)]
     pub media: Vec<String>,
 
-    /// Optional writable Save file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, GBA `.sav` slot 1; auto-flushed on exit).
+    /// Optional writable Save file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -84,11 +84,11 @@ pub struct RunArgs {
 
     /// Optional BYO coprocessor/system firmware image (repeatable, e.g. `snes-dsp1=dsp1.bin`,
     /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`,
-    /// `gba-bios=gba_bios.bin`).
+    /// `gba-bios=gba_bios.bin`, `gb-boot=dmg_boot.bin`, `gbc-boot=cgb_boot.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; GB/GBC: `auto`, `dmg`, `cgb`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -128,6 +128,28 @@ pub struct RunArgs {
     #[arg(long, visible_alias = "gba-lcd-correction", default_value_t = false)]
     pub gba_lcd_color_correction: bool,
 
+    /// DMG 4-shade palette preset (`classic-olive`, `pocket-gray`, `grayscale`, or 4 comma-separated `#RRGGBB` triples).
+    #[arg(long, visible_alias = "dmg-palette")]
+    pub gb_palette: Option<String>,
+
+    /// Enable or disable CGB reflective TFT LCD color correction (`true`/`false`; defaults to `true`).
+    #[arg(
+        long,
+        visible_alias = "gb-lcd-correction",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub gb_color_correction: Option<bool>,
+
+    /// Disable CGB reflective TFT LCD color correction (emit raw RGB555 colors).
+    #[arg(
+        long,
+        visible_alias = "no-gb-lcd-correction",
+        default_value_t = false,
+        conflicts_with = "gb_color_correction"
+    )]
+    pub no_gb_color_correction: bool,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -156,7 +178,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub dump_gpu: Option<PathBuf>,
 
-    /// Optional cheat specification(s) (Game Genie, PAR, Action Replay DS, GBA GameShark/AR, Raw `addr:size:val`, comma-separated or `@file`).
+    /// Optional cheat specification(s) (Game Genie, PAR, Action Replay DS, GBA GameShark/AR, GB/GBC Game Genie/GameShark, Raw `addr:size:val`, comma-separated or `@file`).
     #[arg(long)]
     pub cheats: Vec<String>,
 
@@ -264,6 +286,28 @@ pub struct BenchArgs {
     #[arg(long, visible_alias = "gba-lcd-correction", default_value_t = false)]
     pub gba_lcd_color_correction: bool,
 
+    /// DMG 4-shade palette preset (`classic-olive`, `pocket-gray`, `grayscale`, or 4 comma-separated `#RRGGBB` triples).
+    #[arg(long, visible_alias = "dmg-palette")]
+    pub gb_palette: Option<String>,
+
+    /// Enable or disable CGB reflective TFT LCD color correction (`true`/`false`; defaults to `true`).
+    #[arg(
+        long,
+        visible_alias = "gb-lcd-correction",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub gb_color_correction: Option<bool>,
+
+    /// Disable CGB reflective TFT LCD color correction (emit raw RGB555 colors).
+    #[arg(
+        long,
+        visible_alias = "no-gb-lcd-correction",
+        default_value_t = false,
+        conflicts_with = "gb_color_correction"
+    )]
+    pub no_gb_color_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -303,6 +347,9 @@ impl Default for BenchArgs {
             nds_3d_scale: None,
             nds_lcd_correction: false,
             gba_lcd_color_correction: false,
+            gb_palette: None,
+            gb_color_correction: None,
+            no_gb_color_correction: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -446,6 +493,28 @@ pub struct DebugArgs {
     #[arg(long, visible_alias = "gba-lcd-correction", default_value_t = false)]
     pub gba_lcd_color_correction: bool,
 
+    /// DMG 4-shade palette preset (`classic-olive`, `pocket-gray`, `grayscale`, or 4 comma-separated `#RRGGBB` triples).
+    #[arg(long, visible_alias = "dmg-palette")]
+    pub gb_palette: Option<String>,
+
+    /// Enable or disable CGB reflective TFT LCD color correction (`true`/`false`; defaults to `true`).
+    #[arg(
+        long,
+        visible_alias = "gb-lcd-correction",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub gb_color_correction: Option<bool>,
+
+    /// Disable CGB reflective TFT LCD color correction (emit raw RGB555 colors).
+    #[arg(
+        long,
+        visible_alias = "no-gb-lcd-correction",
+        default_value_t = false,
+        conflicts_with = "gb_color_correction"
+    )]
+    pub no_gb_color_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -547,6 +616,28 @@ pub struct TuiArgs {
     #[arg(long, visible_alias = "gba-lcd-correction", default_value_t = false)]
     pub gba_lcd_color_correction: bool,
 
+    /// DMG 4-shade palette preset (`classic-olive`, `pocket-gray`, `grayscale`, or 4 comma-separated `#RRGGBB` triples).
+    #[arg(long, visible_alias = "dmg-palette")]
+    pub gb_palette: Option<String>,
+
+    /// Enable or disable CGB reflective TFT LCD color correction (`true`/`false`; defaults to `true`).
+    #[arg(
+        long,
+        visible_alias = "gb-lcd-correction",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub gb_color_correction: Option<bool>,
+
+    /// Disable CGB reflective TFT LCD color correction (emit raw RGB555 colors).
+    #[arg(
+        long,
+        visible_alias = "no-gb-lcd-correction",
+        default_value_t = false,
+        conflicts_with = "gb_color_correction"
+    )]
+    pub no_gb_color_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -568,6 +659,16 @@ pub struct TuiArgs {
     pub cheats: Vec<String>,
 }
 
+/// Resolves effective CGB LCD color-correction override from `--gb-color-correction` and
+/// `--no-gb-color-correction` flags (`None` preserves `GbConfig::default().color_correction == true`).
+pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) -> Option<bool> {
+    if disable {
+        Some(false)
+    } else {
+        explicit
+    }
+}
+
 /// Parses a `--system` CLI flag into [`SystemId`].
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
@@ -579,7 +680,7 @@ pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
 
 /// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc`/`.fig`/`.swc` -> SNES,
 /// `.nes`/`.unf`/`.fds` -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX,
-/// `.nds`/`.srl`/`.ids` -> NDS, `.gba` -> GBA).
+/// `.nds`/`.srl`/`.ids` -> NDS, `.gba` -> GBA, `.gb`/`.gbc` -> GB/GBC).
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("sfc")
@@ -606,6 +707,8 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         Some(SystemId::Nds)
     } else if ext.eq_ignore_ascii_case("gba") {
         Some(SystemId::Gba)
+    } else if ext.eq_ignore_ascii_case("gb") || ext.eq_ignore_ascii_case("gbc") {
+        Some(SystemId::Gb)
     } else {
         None
     }
@@ -644,7 +747,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|gba> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.gba)",
+        "missing --system (pass --system <nes|msx|snes|nds|gba|gb> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.gba/.gb/.gbc)",
     )))
 }
 
@@ -772,6 +875,19 @@ pub fn collect_all_media_slots(
                     || e.eq_ignore_ascii_case("eep")
                     || e.eq_ignore_ascii_case("fla")
             })
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else if system == SystemId::Gb
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sav") || e.eq_ignore_ascii_case("rtc"))
         {
             if extra.iter().any(|&(s, _)| s == 1) {
                 return Err(CliError::InvalidArgument(format!(
@@ -1314,6 +1430,92 @@ mod tests {
         };
         assert_eq!(gba_bench.system.as_deref(), Some("gba"));
         assert!(gba_bench.gba_lcd_color_correction);
+    }
+
+    #[test]
+    fn infers_gb_system_and_parses_gb_flags() {
+        for sample in [
+            "dmg-acid2.gb",
+            "DMG-ACID2.GB",
+            "cgb-acid2.gbc",
+            "CGB-ACID2.GBC",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Gb),
+                "expected SystemId::Gb for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Gb
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "game.gbc",
+            "--save",
+            "game.sav",
+            "--profile",
+            "cgb",
+            "--firmware",
+            "gbc-boot=cgb_boot.bin",
+            "--gb-palette",
+            "pocket-gray",
+            "--no-gb-color-correction",
+            "--frames",
+            "10",
+        ])
+        .unwrap();
+        let Command::Run(gb_run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(gb_run.system.is_none());
+        assert_eq!(gb_run.profile.as_deref(), Some("cgb"));
+        assert_eq!(gb_run.gb_palette.as_deref(), Some("pocket-gray"));
+        assert_eq!(
+            resolve_gb_color_correction(gb_run.gb_color_correction, gb_run.no_gb_color_correction),
+            Some(false)
+        );
+        assert_eq!(gb_run.firmware, vec![String::from("gbc-boot=cgb_boot.bin")]);
+        let (primary, extra) = collect_all_media_slots(
+            SystemId::Gb,
+            &gb_run.media,
+            gb_run.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(primary, Some(PathBuf::from("game.gbc")));
+        assert_eq!(extra, vec![(1, PathBuf::from("game.sav"))]);
+
+        // `--gb-color-correction=false` and `--dmg-palette` alias parse cleanly on bench
+        let bench_cli = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "gb",
+            "--dmg-palette",
+            "grayscale",
+            "--gb-color-correction=false",
+        ])
+        .unwrap();
+        let Command::Bench(gb_bench) = bench_cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(gb_bench.system.as_deref(), Some("gb"));
+        assert_eq!(gb_bench.gb_palette.as_deref(), Some("grayscale"));
+        assert_eq!(
+            resolve_gb_color_correction(
+                gb_bench.gb_color_correction,
+                gb_bench.no_gb_color_correction
+            ),
+            Some(false)
+        );
     }
 
     #[test]

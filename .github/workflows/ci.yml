@@ -63,7 +63,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phase 5 (`psp`) or Phases 7-15 requires adding only one entry here.
+          # Adding Phase 5 (`psp`) or Phases 8-15 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -251,6 +251,37 @@ jobs:
                   "test_env": {
                       "WASMULATOR_ARM_TESTS_DIR": "single-step-arm7tdmi/v1",
                       "WASMULATOR_GBA_TESTS_DIR": "gba/jsmolka-tests",
+                  },
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "gb",
+                  "label": "GB",
+                  "crate": "wasmulator-gb",
+                  "crate_path": "crates/systems/sys-gb",
+                  "feature": "sys-gb",
+                  "wasm_name": "wasmulator-gb.wasm",
+                  "wasm_artifact": "wasmulator-gb-wasm",
+                  "max_gzip_bytes": 307200,
+                  "suite_manifest": "tests/suites/gb.toml",
+                  "bench_media": "local/test-suites/gb/blargg/cpu_instrs/01-special.gb",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.7275,
+                  "min_realtime_x": 30,
+                  "fetch_system": "gb",
+                  "chip_crates": [
+                      "wasmulator-cpu-sm83",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-sm83",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-sm83",
+                  ],
+                  "test_env": {
+                      "WASMULATOR_SM83_TESTS_DIR": "gb/single-step-sm83/v1",
                   },
                   "pre_test_commands": [],
               },
