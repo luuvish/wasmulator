@@ -2,7 +2,13 @@
 // WMLT SaveState container checksum (CRC32C), WMOV deterministic binary movie codec,
 // and Adaptive XOR-Delta + RLE Rewind ring buffer (bounded MiB cap).
 
-import { INPUT_FRAME_BYTES } from "./input-frame.js";
+import {
+  createEmptyInputFrame,
+  INPUT_FRAME_BYTES,
+  INPUT_FRAME_V1_BYTES,
+  packInputFrame,
+  unpackInputFrameV1,
+} from "./input-frame.js";
 import type { RewindStats, SystemId } from "./types.js";
 
 // --- CRC32C (Castagnoli) ---
@@ -112,7 +118,8 @@ export function decodeWmlt(bytes: Uint8Array): WmltContainer {
 
 export const WMOV_MAGIC = [0x57, 0x4d, 0x4f, 0x56] as const; // "WMOV"
 export const WMOV_HEADER_BYTES = 120;
-export const WMOV_FORMAT_VERSION = 1;
+export const WMOV_FORMAT_VERSION_V1 = 1;
+export const WMOV_FORMAT_VERSION = 2;
 
 export interface WmovMovie {
   readonly systemId: SystemId;
@@ -121,7 +128,7 @@ export interface WmovMovie {
   readonly firmwareFingerprint: Uint8Array;
   readonly cheatHash: Uint8Array;
   readonly initialState: Uint8Array;
-  readonly frames: Uint8Array[]; // each 64-byte InputFrame
+  readonly frames: Uint8Array[]; // each 128-byte canonical InputFrame
 }
 
 function framesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -133,36 +140,53 @@ function framesEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export function encodeWmov(movie: WmovMovie): Uint8Array {
-  // Exact crates/runtime-common/src/movie.rs 64-byte delta-mask RLE wire format:
-  // [count: u32 LE][mask: u64 LE][changed byte values in ascending bit index order]
+  // Exact crates/runtime-common/src/movie.rs WMOV v2 128-byte delta-mask RLE wire format:
+  // [count: u32 LE][mask_lo: u64 LE][mask_hi: u64 LE][changed byte values in ascending index 0..127]
+  // where [mask_lo, mask_hi] is identical to u128 LE (20-byte run header).
   const runs: Array<{ count: number; frame: Uint8Array }> = [];
   for (const frame of movie.frames) {
+    if (frame.byteLength < INPUT_FRAME_BYTES) {
+      throw new RangeError(
+        `WMOV v2 frame too small (${frame.byteLength} bytes, expected ${INPUT_FRAME_BYTES})`,
+      );
+    }
+    const normalized = new Uint8Array(INPUT_FRAME_BYTES);
+    normalized.set(frame.subarray(0, INPUT_FRAME_BYTES));
     const last = runs[runs.length - 1];
-    if (last && framesEqual(last.frame, frame) && last.count < 0xffffffff) {
+    if (last && framesEqual(last.frame, normalized) && last.count < 0xffffffff) {
       last.count++;
     } else {
-      runs.push({ count: 1, frame: new Uint8Array(frame.subarray(0, INPUT_FRAME_BYTES)) });
+      runs.push({ count: 1, frame: normalized });
     }
   }
 
   const rleChunks: number[] = [];
   let prev: Uint8Array = new Uint8Array(INPUT_FRAME_BYTES);
-  const runHdr = new Uint8Array(12);
+  const runHdr = new Uint8Array(20);
   const runHdrView = new DataView(runHdr.buffer);
 
   for (const run of runs) {
-    let mask = 0n;
+    let maskLo = 0n;
+    let maskHi = 0n;
     const changed: number[] = [];
-    for (let i = 0; i < INPUT_FRAME_BYTES; i++) {
+    for (let i = 0; i < 64; i++) {
       const b = run.frame[i] ?? 0;
       if (b !== prev[i]) {
-        mask |= 1n << BigInt(i);
+        maskLo |= 1n << BigInt(i);
+        changed.push(b);
+      }
+    }
+    for (let i = 64; i < INPUT_FRAME_BYTES; i++) {
+      const b = run.frame[i] ?? 0;
+      if (b !== prev[i]) {
+        maskHi |= 1n << BigInt(i - 64);
         changed.push(b);
       }
     }
     runHdrView.setUint32(0, run.count >>> 0, true);
-    runHdrView.setBigUint64(4, mask, true);
-    for (let i = 0; i < 12; i++) rleChunks.push(runHdr[i]!);
+    runHdrView.setBigUint64(4, maskLo, true);
+    runHdrView.setBigUint64(12, maskHi, true);
+    for (let i = 0; i < 20; i++) rleChunks.push(runHdr[i]!);
     for (const b of changed) rleChunks.push(b);
     prev = run.frame;
   }
@@ -207,7 +231,7 @@ export function decodeWmov(bytes: Uint8Array): WmovMovie {
   }
   const hdr = new DataView(bytes.buffer, bytes.byteOffset, WMOV_HEADER_BYTES);
   const version = hdr.getUint16(4, true);
-  if (version !== WMOV_FORMAT_VERSION) {
+  if (version !== WMOV_FORMAT_VERSION_V1 && version !== WMOV_FORMAT_VERSION) {
     throw new Error(`Unsupported WMOV version ${version}`);
   }
   const flags = hdr.getUint16(6, true);
@@ -227,37 +251,81 @@ export function decodeWmov(bytes: Uint8Array): WmovMovie {
 
   const frames: Uint8Array[] = [];
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let prev = new Uint8Array(INPUT_FRAME_BYTES);
 
-  while (cursor < bytes.byteLength) {
-    if (cursor + 12 > bytes.byteLength) {
-      throw new Error("Truncated WMOV RLE run header");
-    }
-    const count = view.getUint32(cursor, true);
-    const mask = view.getBigUint64(cursor + 4, true);
-    cursor += 12;
-    if (count === 0) {
-      throw new Error("WMOV contains zero-length RLE run");
-    }
-    const curr = new Uint8Array(prev);
-    for (let bit = 0; bit < INPUT_FRAME_BYTES; bit++) {
-      if ((mask & (1n << BigInt(bit))) !== 0n) {
-        if (cursor >= bytes.byteLength) {
-          throw new Error("Truncated WMOV delta payload");
+  if (version === WMOV_FORMAT_VERSION_V1) {
+    let prevV1 = new Uint8Array(INPUT_FRAME_V1_BYTES);
+    const scratchFrame = createEmptyInputFrame();
+    while (cursor < bytes.byteLength) {
+      if (cursor + 12 > bytes.byteLength) {
+        throw new Error("Truncated WMOV v1 RLE run header");
+      }
+      const count = view.getUint32(cursor, true);
+      const mask = view.getBigUint64(cursor + 4, true);
+      cursor += 12;
+      if (count === 0) {
+        throw new Error("WMOV contains zero-length RLE run");
+      }
+      const currV1 = new Uint8Array(prevV1);
+      for (let bit = 0; bit < INPUT_FRAME_V1_BYTES; bit++) {
+        if ((mask & (1n << BigInt(bit))) !== 0n) {
+          if (cursor >= bytes.byteLength) {
+            throw new Error("Truncated WMOV v1 delta payload");
+          }
+          currV1[bit] = bytes[cursor++]!;
         }
-        curr[bit] = bytes[cursor++]!;
       }
-    }
-    for (let i = 0; i < count; i++) {
-      frames.push(new Uint8Array(curr));
-      if (frames.length > 10_000_000) {
-        throw new Error("WMOV frame count exceeds safety cap");
+      unpackInputFrameV1(currV1, 0, scratchFrame);
+      const upgraded = new Uint8Array(INPUT_FRAME_BYTES);
+      packInputFrame(scratchFrame, upgraded, 0);
+      for (let i = 0; i < count; i++) {
+        frames.push(new Uint8Array(upgraded));
+        if (frames.length > 10_000_000) {
+          throw new Error("WMOV frame count exceeds safety cap");
+        }
       }
+      prevV1 = currV1;
     }
-    prev = curr;
+  } else {
+    let prev = new Uint8Array(INPUT_FRAME_BYTES);
+    while (cursor < bytes.byteLength) {
+      if (cursor + 20 > bytes.byteLength) {
+        throw new Error("Truncated WMOV v2 RLE run header");
+      }
+      const count = view.getUint32(cursor, true);
+      const maskLo = view.getBigUint64(cursor + 4, true);
+      const maskHi = view.getBigUint64(cursor + 12, true);
+      cursor += 20;
+      if (count === 0) {
+        throw new Error("WMOV contains zero-length RLE run");
+      }
+      const curr = new Uint8Array(prev);
+      for (let bit = 0; bit < 64; bit++) {
+        if ((maskLo & (1n << BigInt(bit))) !== 0n) {
+          if (cursor >= bytes.byteLength) {
+            throw new Error("Truncated WMOV v2 delta payload");
+          }
+          curr[bit] = bytes[cursor++]!;
+        }
+      }
+      for (let bit = 0; bit < 64; bit++) {
+        if ((maskHi & (1n << BigInt(bit))) !== 0n) {
+          if (cursor >= bytes.byteLength) {
+            throw new Error("Truncated WMOV v2 delta payload");
+          }
+          curr[64 + bit] = bytes[cursor++]!;
+        }
+      }
+      for (let i = 0; i < count; i++) {
+        frames.push(new Uint8Array(curr));
+        if (frames.length > 10_000_000) {
+          throw new Error("WMOV frame count exceeds safety cap");
+        }
+      }
+      prev = curr;
+    }
   }
 
-  if (expectedTotalFrames > 0 && frames.length !== expectedTotalFrames) {
+  if (frames.length !== expectedTotalFrames) {
     throw new Error(
       `WMOV frame count mismatch (header=${expectedTotalFrames}, decoded=${frames.length})`,
     );

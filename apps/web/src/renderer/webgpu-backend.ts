@@ -536,10 +536,11 @@ export class WebGpuBackend implements RenderBackend {
   }
 
   /**
-   * Presents dual NDS screens (Display 0 Top + Display 1 Bottom) using the configured layout
-   * (`stacked`, `side-by-side`, or `hybrid`), physical hinge gap (px), LCD gamma/color correction,
-   * and optional GPU-composited `1x-4x` Hardware 3D output on Display 0 or Display 1
-   * (selected by `BeginPass.render_target_id`, e.g. NDS `POWCNT1` bit 15).
+   * Presents dual displays (Display 0 Primary + Display 1 Secondary — either a touch screen such
+   * as NDS `256x192` or a non-touch auxiliary LCD panel such as Dreamcast VMU `48x32`) using the
+   * configured layout (`stacked`, `side-by-side`, or `hybrid`), optional physical hinge gap (px),
+   * LCD gamma/color correction, and optional GPU-composited `1x-4x` Hardware 3D output on Display 0
+   * or Display 1 (selected by `BeginPass.render_target_id`, e.g. NDS `POWCNT1` bit 15).
    */
   presentDual2D(
     top: VideoSurfaceView,

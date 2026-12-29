@@ -23,6 +23,7 @@ import type {
   RendererBackendKind,
   ResetKind,
   RewindStats,
+  RumbleState,
   SnesMousePort,
   SnesRegion,
   SnesRuntimeConfig,
@@ -139,6 +140,7 @@ export type WorkerToMainMessage =
   | {
       type: "frame-done";
       stats: FrameStats;
+      rumble: RumbleState;
       gpuMs: number;
       rendererBackend: RendererBackendKind | "main-thread";
       audioFillPct: number;
@@ -158,6 +160,7 @@ export type WorkerToMainMessage =
       frame1Pixels?: Uint8Array;
       frame1Width?: number;
       frame1Height?: number;
+      frame1TouchCapable?: boolean;
       gpuCmdBytes?: Uint8Array;
       nds3dScale?: Nds3dScale;
       psp3dScale?: Psp3dScale;

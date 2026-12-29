@@ -2,35 +2,37 @@
 // Main-thread client bridging the Dedicated Emulator Web Worker, OffscreenCanvas (or main-thread
 // WebGPU/WebGL2 fallback), and SAB/Transferable dual-mode transport.
 
-import type {
-  CassetteStatus,
-  CheatEntry,
-  FrameStats,
-  InterlaceField,
-  MovieStats,
-  MsxExpansionAudioConfig,
-  MsxMachineProfile,
-  MsxProfileConfig,
-  MsxRegion,
-  Nds3dScale,
-  NdsRuntimeConfig,
-  Psp3dScale,
-  PspMpegPrefetchStats,
-  PspRuntimeConfig,
-  PspUtilityDialogRequest,
-  PspUtilityDialogResponse,
-  RamSearchHit,
-  RamSearchOp,
-  RendererBackendKind,
-  ResetKind,
-  RewindStats,
-  SnesMousePort,
-  SnesRegion,
-  SnesRuntimeConfig,
-  SnesVideoOptions,
-  SystemDescriptor,
-  SystemSlug,
-  TransportMode,
+import {
+  createZeroRumbleState,
+  type CassetteStatus,
+  type CheatEntry,
+  type FrameStats,
+  type InterlaceField,
+  type MovieStats,
+  type MsxExpansionAudioConfig,
+  type MsxMachineProfile,
+  type MsxProfileConfig,
+  type MsxRegion,
+  type Nds3dScale,
+  type NdsRuntimeConfig,
+  type Psp3dScale,
+  type PspMpegPrefetchStats,
+  type PspRuntimeConfig,
+  type PspUtilityDialogRequest,
+  type PspUtilityDialogResponse,
+  type RamSearchHit,
+  type RamSearchOp,
+  type RendererBackendKind,
+  type ResetKind,
+  type RewindStats,
+  type RumbleState,
+  type SnesMousePort,
+  type SnesRegion,
+  type SnesRuntimeConfig,
+  type SnesVideoOptions,
+  type SystemDescriptor,
+  type SystemSlug,
+  type TransportMode,
 } from "../abi/types.js";
 import type { CalibrationConfig } from "../renderer/calibration.js";
 import { createHostRenderer } from "../renderer/create-renderer.js";
@@ -47,6 +49,7 @@ import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
 
 export interface TelemetryFrameEvent {
   readonly stats: FrameStats;
+  readonly rumble: RumbleState;
   readonly gpuMs: number;
   readonly rendererBackend: RendererBackendKind;
   readonly audioFillPct: number;
@@ -60,6 +63,7 @@ export interface TelemetryFrameEvent {
   readonly videoWidth?: number;
   readonly videoHeight?: number;
   readonly interlacedField?: InterlaceField;
+  readonly frame1TouchCapable?: boolean;
 }
 
 export interface WorkerReadyEvent {
@@ -655,6 +659,7 @@ export class EmulatorWorkerClient {
 
         this.callbacks.onFrame({
           stats: msg.stats,
+          rumble: msg.rumble ?? msg.stats.rumble ?? createZeroRumbleState(),
           gpuMs,
           rendererBackend: backend,
           audioFillPct: msg.audioFillPct,
@@ -668,6 +673,7 @@ export class EmulatorWorkerClient {
           videoWidth: msg.videoWidth ?? msg.frameWidth,
           videoHeight: msg.videoHeight ?? msg.frameHeight,
           interlacedField: msg.frameInterlacedField,
+          frame1TouchCapable: msg.frame1TouchCapable,
         });
         break;
       }

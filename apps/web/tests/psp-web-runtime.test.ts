@@ -140,7 +140,7 @@ function makeBasePspBridge(
     hot_buffer_layout_json: () => "{}",
     memory_epoch: () => 1,
     input_buffer_ptr: () => 0,
-    input_buffer_len: () => 64,
+    input_buffer_len: () => INPUT_FRAME_BYTES,
     video_buffer_ptr: () => 16384,
     video_buffer_len: () => PSP_GU_BASE_WIDTH * PSP_GU_BASE_HEIGHT * 4,
     video_width: () => PSP_GU_BASE_WIDTH,
@@ -1218,7 +1218,7 @@ test("Analog stick radial deadzone & circularity clamping, keyboard analog, Game
   assert.equal(analogAxisToPspU8(-32768), 0);
   assert.equal(analogAxisToPspU8(32767), 255);
 
-  // 2. PSP InputManager: Gamepad left stick drives pad0Axes WITHOUT bleeding into D-Pad
+  // 2. PSP InputManager: Gamepad left stick drives padAxes[0] WITHOUT bleeding into D-Pad
   const pspDesc = createSystemDescriptor("psp");
   const mgr = new InputManager(pspDesc);
   assert.equal(mgr.hasAnalogStick(), true);
@@ -1230,10 +1230,10 @@ test("Analog stick radial deadzone & circularity clamping, keyboard analog, Game
     },
   ]);
   const gpState = unpackInputFrame(gpPacked);
-  assert.ok(gpState.pad0Axes[0] > 20000);
-  assert.ok(gpState.pad0Axes[1] < -18000);
+  assert.ok(gpState.padAxes[0][0] > 20000);
+  assert.ok(gpState.padAxes[0][1] < -18000);
   assert.equal(
-    gpState.pad0Buttons & (PAD_BIT.UP | PAD_BIT.DOWN | PAD_BIT.LEFT | PAD_BIT.RIGHT),
+    gpState.padButtons[0] & (PAD_BIT.UP | PAD_BIT.DOWN | PAD_BIT.LEFT | PAD_BIT.RIGHT),
     0,
     "PSP Gamepad left stick must NOT falsely trigger digital D-Pad bits",
   );
@@ -1243,9 +1243,9 @@ test("Analog stick radial deadzone & circularity clamping, keyboard analog, Game
   mgr.setKeyState("KeyL", true); // right
   mgr.setKeyState("KeyO", true); // HOLD
   const kbState = unpackInputFrame(mgr.samplePacked([]));
-  assert.ok(Math.abs(kbState.pad0Axes[0] - 23170) <= 2);
-  assert.ok(Math.abs(kbState.pad0Axes[1] + 23170) <= 2);
-  assert.ok((kbState.pad0Buttons & PAD_BIT.HOLD) !== 0);
+  assert.ok(Math.abs(kbState.padAxes[0][0] - 23170) <= 2);
+  assert.ok(Math.abs(kbState.padAxes[0][1] + 23170) <= 2);
+  assert.ok((kbState.padButtons[0] & PAD_BIT.HOLD) !== 0);
   assert.equal(padButtonBit("HOLD"), PAD_BIT.HOLD);
   mgr.setKeyState("KeyI", false);
   mgr.setKeyState("KeyL", false);
@@ -1257,7 +1257,7 @@ test("Analog stick radial deadzone & circularity clamping, keyboard analog, Game
   assert.ok(Math.abs(Math.hypot(sx, sy) - 1.0) < 1e-6);
   mgr.setVirtualAnalog(sx, sy);
   const vState = unpackInputFrame(mgr.samplePacked([]));
-  assert.ok(vState.pad0Axes[0] > 20000 && vState.pad0Axes[1] > 20000);
+  assert.ok(vState.padAxes[0][0] > 20000 && vState.padAxes[0][1] > 20000);
 
   // 5. Neutral PSP SVG virtual touch pad includes thumbstick, N/S/E/W, L/R, Start/Select/Home/Hold & zero vendor marks
   const layout = deriveVirtualPadLayout(pspDesc);
@@ -1618,7 +1618,7 @@ test("MockCore PSP end-to-end (480x272, SHADER_PSP_GU WGP1 scene, analog stick, 
   mock.syncCheats([cw]);
 
   const input = createEmptyInputFrame();
-  input.pad0Axes[0] = 32767;
+  input.padAxes[0][0] = 32767;
   const packed = new Uint8Array(INPUT_FRAME_BYTES);
   packInputFrame(input, packed);
 

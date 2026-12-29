@@ -8,9 +8,11 @@
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-core.js";
 import {
+  createZeroRumbleState,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_SNES_VIDEO_OPTIONS,
   NDS_MEDIA_SLOT,
+  normalizeRumbleState,
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
@@ -19,6 +21,7 @@ import {
   type CoreInstance,
   type DisplayDescriptor,
   type FirmwareSlotDescriptor,
+  type FrameRunSummary,
   type FrameStats,
   type InputPortDescriptor,
   type KeyboardLayoutId,
@@ -33,6 +36,8 @@ import {
   type PspUtilityDialogResponse,
   type ResetKind,
   type RewindStats,
+  type RumblePair,
+  type RumbleState,
   type SnesMousePort,
   type SnesRegion,
   type SnesVideoOptions,
@@ -74,6 +79,8 @@ export interface WasmBridgeMachineInstance {
   set_audio_sample_rate_hz(sampleRateHz: number): void;
   frame_number(): bigint | number;
   persistent_dirty(): boolean;
+  last_frame_rumble?(port: number): number;
+  last_frame_summary_json?(): string;
   run_frame(drcFillRatio: number, presentVideo: boolean): number;
   reset(hard: boolean): void;
   mount_media(slotId: number, bytes: Uint8Array, writable: boolean): void;
@@ -124,6 +131,7 @@ interface RustSystemDescriptorJson {
   native_fps_den?: number;
   displays?: Array<{
     id: number;
+    label?: string;
     max_width: number;
     max_height: number;
     par_num: number;
@@ -199,6 +207,7 @@ export function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): Sys
       raw.displays && raw.displays.length > 0
         ? raw.displays.map((d) => ({
             id: d.id,
+            ...(d.label ? { label: d.label } : {}),
             maxWidth: d.max_width,
             maxHeight: d.max_height,
             parNum: d.par_num,
@@ -303,6 +312,42 @@ export function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): Sys
   } catch {
     return fallback;
   }
+}
+
+/**
+ * Decodes a `wasm-bridge` packed `u16` rumble word (`low_motor | (high_motor << 8)`)
+ * into a `[lowMotor, highMotor]` tuple in `0..255`.
+ */
+export function decodeRumbleU16(packed: number): RumblePair {
+  const u16 = packed >>> 0;
+  return [u16 & 0xff, (u16 >>> 8) & 0xff];
+}
+
+/**
+ * Reads 4-player rumble intensities (`[[low, high]; 4]`) from a `wasm-bridge` instance:
+ * prefers zero-allocation scalar `last_frame_rumble(port)` (`port 0..3`), falls back to
+ * `last_frame_summary_json().rumble` if present, and safely defaults to all zeros when absent.
+ */
+export function readBridgeRumble(bridge: WasmBridgeMachineInstance): RumbleState {
+  if (typeof bridge.last_frame_rumble === "function") {
+    return [
+      decodeRumbleU16(bridge.last_frame_rumble(0)),
+      decodeRumbleU16(bridge.last_frame_rumble(1)),
+      decodeRumbleU16(bridge.last_frame_rumble(2)),
+      decodeRumbleU16(bridge.last_frame_rumble(3)),
+    ];
+  }
+  if (typeof bridge.last_frame_summary_json === "function") {
+    try {
+      const parsed = JSON.parse(bridge.last_frame_summary_json()) as Partial<FrameRunSummary>;
+      if (parsed && parsed.rumble) {
+        return normalizeRumbleState(parsed.rumble);
+      }
+    } catch {
+      // Fall through to safe default zeros
+    }
+  }
+  return createZeroRumbleState();
 }
 
 /**
@@ -709,13 +754,27 @@ export class WasmHybridCore implements CoreInstance {
       audioFramesProduced: audioFrames >>> 0,
       workerMs: performance.now() - t0,
       dirtyPagesCount: 0,
+      rumble: readBridgeRumble(this.bridge),
     };
   }
 
   getVideoSurface(displayId = 0): VideoSurfaceView {
     this.refreshLinearMemoryViews(false);
-    const width = Math.max(1, this.bridge.video_width(displayId));
-    const height = Math.max(1, this.bridge.video_height(displayId));
+    const rawW = this.bridge.video_width(displayId);
+    const rawH = this.bridge.video_height(displayId);
+    if (displayId > 0 && (rawW <= 0 || rawH <= 0 || this.bridge.video_buffer_len(displayId) <= 0)) {
+      return {
+        displayId,
+        width: 0,
+        height: 0,
+        strideBytes: 0,
+        format: "rgba8888",
+        pixels: new Uint8Array(0),
+        interlacedField: "progressive",
+      };
+    }
+    const width = Math.max(1, rawW);
+    const height = Math.max(1, rawH);
     const byteLen = width * height * 4;
     let pixels: Uint8Array;
     if (displayId === 0) {

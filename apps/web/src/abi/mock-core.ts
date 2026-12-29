@@ -36,6 +36,7 @@ import {
 } from "./input-frame.js";
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
+  createZeroRumbleState,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_SNES_VIDEO_OPTIONS,
   MSX_MEDIA_SLOT,
@@ -62,6 +63,7 @@ import {
   type PspUtilityDialogRequest,
   type PspUtilityDialogResponse,
   type ResetKind,
+  type RumbleState,
   type SnesMousePort,
   type SnesRegion,
   type SnesVideoOptions,
@@ -730,6 +732,7 @@ export class MockCore implements CoreInstance {
   private mediaColorSeed = 0;
   private activeCheats: readonly CheatEntry[] = [];
   private readonly decodedInput = createEmptyInputFrame();
+  private rumbleState: RumbleState = createZeroRumbleState();
 
   private readonly mediaSlots = new Map<number, MockMediaSlotState>();
   private readonly firmwareSlots = new Map<string, Uint8Array>();
@@ -794,6 +797,7 @@ export class MockCore implements CoreInstance {
 
   reset(kind: ResetKind): void {
     this.frameIndex = 0;
+    this.rumbleState = createZeroRumbleState();
     this.p1X = Math.floor(this.width * 0.35);
     this.p1Y = Math.floor(this.height * 0.5);
     this.p2X = Math.floor(this.width * 0.65);
@@ -1179,6 +1183,23 @@ export class MockCore implements CoreInstance {
     return wasDirty;
   }
 
+  setRumbleState(port: number, lowMotor: number, highMotor: number): void {
+    if (port < 0 || port >= 4) return;
+    this.rumbleState[port] = [
+      Math.max(0, Math.min(255, Math.round(lowMotor))),
+      Math.max(0, Math.min(255, Math.round(highMotor))),
+    ];
+  }
+
+  getRumbleState(): RumbleState {
+    return [
+      [this.rumbleState[0][0], this.rumbleState[0][1]],
+      [this.rumbleState[1][0], this.rumbleState[1][1]],
+      [this.rumbleState[2][0], this.rumbleState[2][1]],
+      [this.rumbleState[3][0], this.rumbleState[3][1]],
+    ];
+  }
+
   runFrame(inputBytes: Uint8Array, skipVideo = false): FrameStats {
     const t0 = performance.now();
     unpackInputFrame(inputBytes, 0, this.decodedInput);
@@ -1207,10 +1228,10 @@ export class MockCore implements CoreInstance {
     this.syncStateFromWram();
 
     // Update Player 1 & Player 2 sprite positions from live input
-    const p1Raw = this.decodedInput.pad0Buttons;
+    const p1Raw = this.decodedInput.padButtons[0];
     this.pspHoldActive = this.descriptor.slug === "psp" && (p1Raw & PAD_BIT.HOLD) !== 0;
     const p1 = this.pspHoldActive ? PAD_BIT.HOLD : p1Raw;
-    const p2 = this.decodedInput.pad1Buttons;
+    const p2 = this.decodedInput.padButtons[1];
     const speed = (p1 & PAD_BIT.B) !== 0 ? 3 : 2;
     if ((p1 & PAD_BIT.LEFT) !== 0) this.p1X = (this.p1X - speed + this.width) % this.width;
     if ((p1 & PAD_BIT.RIGHT) !== 0) this.p1X = (this.p1X + speed) % this.width;
@@ -1218,8 +1239,8 @@ export class MockCore implements CoreInstance {
     if ((p1 & PAD_BIT.DOWN) !== 0) this.p1Y = (this.p1Y + speed) % this.height;
 
     if (this.descriptor.slug === "psp") {
-      this.pspAnalogX = this.pspHoldActive ? 0 : (this.decodedInput.pad0Axes[0] ?? 0);
-      this.pspAnalogY = this.pspHoldActive ? 0 : (this.decodedInput.pad0Axes[1] ?? 0);
+      this.pspAnalogX = this.pspHoldActive ? 0 : (this.decodedInput.padAxes[0][0] ?? 0);
+      this.pspAnalogY = this.pspHoldActive ? 0 : (this.decodedInput.padAxes[0][1] ?? 0);
       const axStep = Math.round((this.pspAnalogX / 32767) * 3);
       const ayStep = Math.round((this.pspAnalogY / 32767) * 3);
       if (axStep !== 0) this.p1X = (this.p1X + axStep + this.width) % this.width;
@@ -1231,7 +1252,8 @@ export class MockCore implements CoreInstance {
     if ((p2 & PAD_BIT.UP) !== 0) this.p2Y = (this.p2Y - 2 + this.height) % this.height;
     if ((p2 & PAD_BIT.DOWN) !== 0) this.p2Y = (this.p2Y + 2) % this.height;
 
-    // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (NDS Display 1)
+    // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (touch-capable Display 1)
+    const secondaryDisplay = this.descriptor.displays.find((d) => d.id === 1);
     if (
       (this.decodedInput.pointerFlags & (POINTER_FLAG.ACTIVE | POINTER_FLAG.RELATIVE)) ===
       (POINTER_FLAG.ACTIVE | POINTER_FLAG.RELATIVE)
@@ -1240,14 +1262,16 @@ export class MockCore implements CoreInstance {
       this.mouseY = Math.max(0, Math.min(this.height - 1, this.mouseY + this.decodedInput.pointerY));
       this.mouseButtons = this.decodedInput.pointerButtons;
     } else if (
-      this.descriptor.slug === "nds" &&
+      secondaryDisplay?.touchCapable &&
+      this.secondaryWidth > 0 &&
+      this.secondaryHeight > 0 &&
       (this.decodedInput.pointerFlags & POINTER_FLAG.ACTIVE) !== 0 &&
       (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) === 0 &&
       ((this.decodedInput.pointerFlags & POINTER_FLAG.DISPLAY_ID_MASK) >>> POINTER_FLAG.DISPLAY_ID_SHIFT) === 1
     ) {
       this.touchActive = true;
-      this.touchX = Math.max(0, Math.min(255, this.decodedInput.pointerX | 0));
-      this.touchY = Math.max(0, Math.min(191, this.decodedInput.pointerY | 0));
+      this.touchX = Math.max(0, Math.min(this.secondaryWidth - 1, this.decodedInput.pointerX | 0));
+      this.touchY = Math.max(0, Math.min(this.secondaryHeight - 1, this.decodedInput.pointerY | 0));
     } else {
       this.touchActive = false;
     }
@@ -1334,6 +1358,7 @@ export class MockCore implements CoreInstance {
       audioFramesProduced: framesToGen,
       workerMs: performance.now() - t0,
       dirtyPagesCount: 1,
+      rumble: this.getRumbleState(),
     };
   }
 

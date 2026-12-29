@@ -9,6 +9,8 @@ import {
   AUDIO_TARGET_WATERMARK_FRAMES,
   createAudioRingSab,
   createInputSlotSab,
+  INPUT_SLOT_HEADER_BYTES,
+  INPUT_SLOT_SAB_BYTES,
   SabAudioRingBuffer,
   SabInputSlot,
 } from "../src/transport/sab-ring-buffer.js";
@@ -246,15 +248,31 @@ test("AudioWorkletProcessor primes to watermark with zero underruns (SAB & Messa
   assert.equal(portProc.portUnderruns, 0);
 });
 
-test("SabInputSlot writes and reads tear-free 64-byte InputFrames", () => {
-  const slot = new SabInputSlot(createInputSlotSab());
+test("SabInputSlot writes and reads tear-free 128-byte InputFrames aligned with Phase 4.5 ABI", () => {
+  assert.equal(INPUT_FRAME_BYTES, 128);
+  assert.equal(INPUT_SLOT_HEADER_BYTES, 4);
+  assert.equal(INPUT_SLOT_SAB_BYTES, 132);
+
+  const sab = createInputSlotSab();
+  assert.equal(sab.byteLength, 132);
+  const slot = new SabInputSlot(sab);
   const payload = new Uint8Array(INPUT_FRAME_BYTES);
-  for (let i = 0; i < INPUT_FRAME_BYTES; i++) payload[i] = (i * 7) & 0xff;
+  for (let i = 0; i < INPUT_FRAME_BYTES; i++) payload[i] = (i * 7 + 3) & 0xff;
 
   slot.write(payload);
   const out = new Uint8Array(INPUT_FRAME_BYTES);
   slot.read(out);
   assert.deepEqual(out, payload);
+
+  // Verify seqlock counter sits at [0..4) and payload occupies [4..132)
+  const seq = Atomics.load(new Int32Array(sab, 0, 1), 0);
+  assert.equal(seq, 2);
+  assert.deepEqual(new Uint8Array(sab, 4, 128), payload);
+
+  // Undersized SAB or read/write buffers throw RangeError cleanly
+  assert.throws(() => new SabInputSlot(new SharedArrayBuffer(68)), /too small/);
+  assert.throws(() => slot.write(new Uint8Array(64)), /too small/);
+  assert.throws(() => slot.read(new Uint8Array(64)), /too small/);
 });
 
 test("detectTransportCapabilities selects SAB only when crossOriginIsolated && SharedArrayBuffer", () => {

@@ -117,7 +117,7 @@ function makeBaseNdsBridge(
     hot_buffer_layout_json: () => "{}",
     memory_epoch: () => 1,
     input_buffer_ptr: () => 0,
-    input_buffer_len: () => 64,
+    input_buffer_len: () => INPUT_FRAME_BYTES,
     video_buffer_ptr: (id: number) => (id === 0 ? 16384 : 16384 + 256 * 192 * 4),
     video_buffer_len: () => 256 * 192 * 4,
     video_width: () => 256,
@@ -2120,15 +2120,15 @@ test("Dual-Screen Stacked / Side-by-Side / Hybrid + hinge-gap Display 1 Touch co
   });
   const packed = mgr.samplePacked([]);
   const view = new DataView(packed.buffer, packed.byteOffset, INPUT_FRAME_BYTES);
-  assert.ok(Math.abs(view.getInt16(24, true) - 128) <= 1);
-  assert.ok(Math.abs(view.getInt16(26, true) - 96) <= 1);
-  assert.equal(view.getUint8(28), 1);
+  assert.ok(Math.abs(view.getInt16(64, true) - 128) <= 1);
+  assert.ok(Math.abs(view.getInt16(66, true) - 96) <= 1);
+  assert.equal(view.getUint8(68), 1);
   assert.equal(
-    view.getUint8(29),
+    view.getUint8(69),
     POINTER_FLAG.ACTIVE | (1 << POINTER_FLAG.DISPLAY_ID_SHIFT),
     "pointer_flags must be ACTIVE | (1 << DISPLAY_ID_SHIFT) with RELATIVE = 0",
   );
-  assert.equal(view.getUint8(29) & POINTER_FLAG.RELATIVE, 0);
+  assert.equal(view.getUint8(69) & POINTER_FLAG.RELATIVE, 0);
 
   // Pointerup clears active touch
   fire(winListeners, "pointerup", { pointerId: 7 });
@@ -2164,9 +2164,9 @@ test("Microphone live Web Audio & push-to-talk Synthetic Blow InputFrame packing
   mgr.setLidClosed(true);
   const packedBlow = mgr.samplePacked([]);
   const viewBlow = new DataView(packedBlow.buffer, packedBlow.byteOffset, INPUT_FRAME_BYTES);
-  assert.equal(viewBlow.getUint8(30), blowSample.level);
-  assert.equal(viewBlow.getUint8(31), MIC_FLAG.SYNTHETIC_BLOW);
-  assert.ok((viewBlow.getUint32(0, true) & PAD_BIT.LID) !== 0, "LID bit packed into pad0_buttons");
+  assert.equal(viewBlow.getUint8(70), blowSample.level);
+  assert.equal(viewBlow.getUint8(71), MIC_FLAG.SYNTHETIC_BLOW);
+  assert.ok((viewBlow.getUint32(0, true) & PAD_BIT.LID) !== 0, "LID bit packed into pad_buttons[0]");
 
   // Live Web Audio AnalyserNode capture -> MIC_FLAG.LIVE_MIC
   mic.setSyntheticBlow(false);
@@ -2190,7 +2190,7 @@ test("Microphone live Web Audio & push-to-talk Synthetic Blow InputFrame packing
   const unpackedLive = unpackInputFrame(mgr.samplePacked([]));
   assert.equal(unpackedLive.micLevel, liveSample.level);
   assert.equal(unpackedLive.micFlags, MIC_FLAG.LIVE_MIC);
-  assert.equal(unpackedLive.pad0Buttons & PAD_BIT.LID, 0);
+  assert.equal(unpackedLive.padButtons[0] & PAD_BIT.LID, 0);
 
   mic.dispose();
   assert.equal(tracksStopped, 1);

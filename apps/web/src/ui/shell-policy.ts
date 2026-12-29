@@ -11,6 +11,7 @@ import {
   NDS_FIRMWARE_KEYS,
   PSP_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
+  type DisplayDescriptor,
   type MsxExpansionAudioConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
@@ -21,6 +22,7 @@ import {
   type SnesRuntimeConfig,
   type SystemSlug,
 } from "../abi/types.js";
+import { describeSecondaryDisplay } from "../renderer/calibration.js";
 
 export const MSX_EXPANSION_AUDIO_STORAGE_KEY = "msx-expansion-audio";
 export const SNES_CONFIG_STORAGE_KEY = "snes-config";
@@ -160,6 +162,74 @@ export function formatNdsFirmwareStatus(
     noticeText:
       "Provide nds-bios7 (16 KiB), nds-bios9 (4 KiB), and nds-firmware (256 KiB) for encrypted Secure Area ROMs; missing slots fall back to Clean-Room HLE.",
     loadedKeys,
+  };
+}
+
+export interface SecondaryDisplayUiPolicy {
+  readonly hasSecondaryDisplay: boolean;
+  readonly displayId: number;
+  readonly width: number;
+  readonly height: number;
+  readonly touchCapable: boolean;
+  readonly role: "none" | "touch-screen" | "auxiliary-lcd";
+  readonly showDualLayoutControls: boolean;
+  readonly showHingeGapControl: boolean;
+  readonly enableTouchProjection: boolean;
+  readonly sectionTitle: string;
+  readonly hintText: string;
+}
+
+/**
+ * Derives UI presentation controls for a secondary display (`display_id = 1`) strictly from
+ * `SystemDescriptor.displays`, supporting both touch-capable dual screens (NDS `256x192`) and
+ * non-touch auxiliary LCD panels (e.g. Dreamcast VMU `48x32` with `touchCapable === false`).
+ */
+export function resolveSecondaryDisplayUiPolicy(
+  displays: readonly DisplayDescriptor[],
+): SecondaryDisplayUiPolicy {
+  const meta = describeSecondaryDisplay(displays);
+  if (!meta) {
+    return {
+      hasSecondaryDisplay: false,
+      displayId: 1,
+      width: 0,
+      height: 0,
+      touchCapable: false,
+      role: "none",
+      showDualLayoutControls: false,
+      showHingeGapControl: false,
+      enableTouchProjection: false,
+      sectionTitle: "",
+      hintText: "",
+    };
+  }
+  if (meta.touchCapable) {
+    return {
+      hasSecondaryDisplay: true,
+      displayId: meta.displayId,
+      width: meta.width,
+      height: meta.height,
+      touchCapable: true,
+      role: "touch-screen",
+      showDualLayoutControls: true,
+      showHingeGapControl: true,
+      enableTouchProjection: true,
+      sectionTitle: `Dual-Screen Touch Display (${meta.width}×${meta.height})`,
+      hintText: `Touch clicks/drags map accurately onto Display ${meta.displayId} (${meta.width}×${meta.height}) across all layouts & hinge gaps.`,
+    };
+  }
+  return {
+    hasSecondaryDisplay: true,
+    displayId: meta.displayId,
+    width: meta.width,
+    height: meta.height,
+    touchCapable: false,
+    role: "auxiliary-lcd",
+    showDualLayoutControls: true,
+    showHingeGapControl: false,
+    enableTouchProjection: false,
+    sectionTitle: `Secondary Auxiliary LCD (${meta.width}×${meta.height})`,
+    hintText: `Non-touch auxiliary LCD panel (Display ${meta.displayId} · ${meta.width}×${meta.height}); rendered cleanly alongside Display 0 without touch capture.`,
   };
 }
 

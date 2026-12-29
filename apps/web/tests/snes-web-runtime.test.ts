@@ -70,7 +70,7 @@ function makeBaseSnesBridge(
     hot_buffer_layout_json: () => "{}",
     memory_epoch: () => 1,
     input_buffer_ptr: () => 0,
-    input_buffer_len: () => 64,
+    input_buffer_len: () => INPUT_FRAME_BYTES,
     video_buffer_ptr: () => 16384,
     video_buffer_len: () => 512 * 448 * 4,
     video_width: () => 256,
@@ -610,7 +610,7 @@ test("Relative SNES Mouse InputFrame packing (ACTIVE | RELATIVE, signed deltas, 
   mgr.setKeyState("KeyE", true); // R
   let frame = unpackInputFrame(mgr.samplePacked([]));
   assert.equal(
-    frame.pad0Buttons & (PAD_BIT.X | PAD_BIT.Y | PAD_BIT.L | PAD_BIT.R),
+    frame.padButtons[0] & (PAD_BIT.X | PAD_BIT.Y | PAD_BIT.L | PAD_BIT.R),
     PAD_BIT.X | PAD_BIT.Y | PAD_BIT.L | PAD_BIT.R,
   );
   mgr.setKeyState("KeyS", false);
@@ -664,12 +664,12 @@ test("Relative SNES Mouse InputFrame packing (ACTIVE | RELATIVE, signed deltas, 
   const packed = mgr.samplePacked([]);
   assert.equal(packed.byteLength, INPUT_FRAME_BYTES);
   const view = new DataView(packed.buffer, packed.byteOffset, INPUT_FRAME_BYTES);
-  // Check raw binary wire layout matching crates/core-api/src/input.rs
-  assert.equal(view.getInt16(24, true), -20, "pointer_x signed i16 LE");
-  assert.equal(view.getInt16(26, true), 20, "pointer_y signed i16 LE");
-  assert.equal(view.getUint8(28), 0x03, "pointer_buttons L|R");
+  // Check raw binary wire layout matching crates/core-api/src/input.rs (128B Phase 4.5 layout)
+  assert.equal(view.getInt16(64, true), -20, "pointer_x signed i16 LE");
+  assert.equal(view.getInt16(66, true), 20, "pointer_y signed i16 LE");
+  assert.equal(view.getUint8(68), 0x03, "pointer_buttons L|R");
   assert.equal(
-    view.getUint8(29),
+    view.getUint8(69),
     POINTER_FLAG.ACTIVE | POINTER_FLAG.RELATIVE,
     "pointer_flags ACTIVE | RELATIVE | display 0",
   );

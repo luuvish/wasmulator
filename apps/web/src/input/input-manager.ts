@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT
-// Device-descriptor-driven dynamic input mapper supporting local 2P (2 Web Gamepads or split keyboard),
-// virtual touch pad state, analog deadzone clamping, and zero-alloc 64-byte InputFrame packing.
+// Device-descriptor-driven dynamic input mapper supporting local 4P (up to 4 Web Gamepads with
+// 6 axes [LX, LY, RX, RY, LT, RT], extended buttons L2/R2/L3/R3/C-buttons/Z/Mode, and dual-rumble
+// vibrationActuator haptics, plus split keyboard), virtual touch pad state, analog deadzone
+// clamping, and zero-alloc 128-byte InputFrame packing.
 
 import {
+  AXIS_INDEX,
+  BUTTON_BITS,
   createEmptyInputFrame,
+  INPUT_AXES_PER_PORT,
   INPUT_FRAME_BYTES,
+  INPUT_PORT_COUNT,
   keyboardLayoutToCode,
   MIC_FLAG,
   packInputFrame,
@@ -13,10 +19,12 @@ import {
   POINTER_FLAG,
   type InputFrameState,
 } from "../abi/input-frame.js";
-import type {
-  InputPortDescriptor,
-  KeyboardLayoutId,
-  SystemDescriptor,
+import {
+  createZeroRumbleState,
+  type InputPortDescriptor,
+  type KeyboardLayoutId,
+  type RumbleState,
+  type SystemDescriptor,
 } from "../abi/types.js";
 import {
   mapClientPointToDualScreenTouch,
@@ -94,6 +102,16 @@ const DEFAULT_P1_KEYS: Record<string, string> = {
   X: "KeyS",
   L: "KeyQ",
   R: "KeyE",
+  L2: "Digit1",
+  R2: "Digit3",
+  L3: "Digit2",
+  R3: "Digit4",
+  C_UP: "KeyT",
+  C_DOWN: "KeyG",
+  C_LEFT: "KeyF",
+  C_RIGHT: "KeyH",
+  Z: "KeyC",
+  MODE: "KeyV",
   SELECT: "ShiftRight",
   START: "Enter",
   N: "KeyS",
@@ -123,11 +141,18 @@ const DEFAULT_P2_KEYS: Record<string, string> = {
   X: "KeyP",
   L: "Digit7",
   R: "Digit9",
+  L2: "Digit6",
+  R2: "Digit0",
+  L3: "Digit8",
+  R3: "Minus",
+  Z: "BracketLeft",
+  MODE: "BracketRight",
   SELECT: "KeyN",
   START: "KeyM",
 };
 
 // Standard W3C Gamepad button index mapping (https://w3c.github.io/gamepad/#remapping)
+// plus extended slots 17..22 for Mode / Z / C-buttons when exposed by controllers.
 const GAMEPAD_STANDARD_BUTTONS: ReadonlyArray<readonly [number, string]> = [
   [0, "A"],
   [1, "B"],
@@ -135,20 +160,31 @@ const GAMEPAD_STANDARD_BUTTONS: ReadonlyArray<readonly [number, string]> = [
   [3, "Y"],
   [4, "L"],
   [5, "R"],
+  [6, "L2"],
+  [7, "R2"],
   [8, "SELECT"],
   [9, "START"],
+  [10, "L3"],
+  [11, "R3"],
   [12, "UP"],
   [13, "DOWN"],
   [14, "LEFT"],
   [15, "RIGHT"],
   [16, "HOME"],
+  [17, "MODE"],
+  [18, "Z"],
+  [19, "C_UP"],
+  [20, "C_DOWN"],
+  [21, "C_LEFT"],
+  [22, "C_RIGHT"],
 ];
 
 export function buildDefaultBindings(descriptor: SystemDescriptor): InputBindingsSnapshot {
   const ports: PortKeyBindings[] = [];
   for (const port of descriptor.inputPorts) {
     if (port.device.kind !== "gamepad") continue;
-    const defaults = port.portId === 0 ? DEFAULT_P1_KEYS : DEFAULT_P2_KEYS;
+    const defaults =
+      port.portId === 0 ? DEFAULT_P1_KEYS : port.portId === 1 ? DEFAULT_P2_KEYS : {};
     const buttons: Record<string, string> = {};
     for (const btn of port.device.buttons) {
       buttons[btn] = defaults[btn] ?? "";
@@ -206,15 +242,151 @@ export function applyAnalogDeadzone(
   ];
 }
 
+/** Converts a normalized analog trigger value (`[0, 1]`) into signed 16-bit `InputFrame` axis (`0..32767`). */
+export function analogTriggerToI16(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (value >= 1) return 32767;
+  return Math.round(value * 32767);
+}
+
 /** Converts a signed 16-bit `InputFrame` axis (`-32768..32767`) to PSP 8-bit `sceCtrl` axis (`0..255`, center `128`). */
 export function analogAxisToPspU8(axisI16: number): number {
   const clamped = Math.max(-32768, Math.min(32767, axisI16 | 0));
   return Math.max(0, Math.min(255, Math.round(((clamped + 32768) / 65535) * 255)));
 }
 
+export interface DualRumbleEffectParams {
+  readonly startDelay: number;
+  readonly duration: number;
+  readonly strongMagnitude: number;
+  readonly weakMagnitude: number;
+}
+
+export interface GamepadHapticActuatorLike {
+  readonly type?: string;
+  playEffect?(type: "dual-rumble", params: DualRumbleEffectParams): Promise<unknown> | unknown;
+  reset?(): Promise<unknown> | unknown;
+}
+
 export interface GamepadLike {
   readonly buttons: ReadonlyArray<{ readonly pressed: boolean; readonly value: number }>;
   readonly axes: ReadonlyArray<number>;
+  readonly vibrationActuator?: GamepadHapticActuatorLike | null;
+}
+
+function getHostGamepads(
+  gamepadsOverride?: ReadonlyArray<GamepadLike | null>,
+): GamepadLike[] {
+  const raw =
+    gamepadsOverride ??
+    (typeof navigator !== "undefined" && typeof navigator.getGamepads === "function"
+      ? (navigator.getGamepads() as ReadonlyArray<GamepadLike | null>)
+      : []);
+  const connected: GamepadLike[] = [];
+  for (let i = 0; i < raw.length && connected.length < INPUT_PORT_COUNT; i++) {
+    const gp = raw[i];
+    if (gp) connected.push(gp);
+  }
+  return connected;
+}
+
+/**
+ * Safe Web Gamepad dual-rumble haptic actuator dispatcher for up to 4 local ports.
+ * Invokes `gamepad.vibrationActuator.playEffect("dual-rumble", ...)` only when non-zero rumble
+ * changes (or needs sustained refresh), and silently no-ops in browsers/Node environments
+ * without `vibrationActuator`.
+ */
+export class GamepadRumbleController {
+  private readonly lastRumble: RumbleState = createZeroRumbleState();
+  private readonly lastDispatchedMs: [number, number, number, number] = [0, 0, 0, 0];
+  private readonly durationMs: number;
+  private readonly refreshIntervalMs: number;
+
+  constructor(durationMs = 200, refreshIntervalMs = 150) {
+    this.durationMs = Math.max(16, durationMs | 0);
+    this.refreshIntervalMs = Math.max(16, Math.min(this.durationMs, refreshIntervalMs | 0));
+  }
+
+  applyRumble(
+    rumble: RumbleState,
+    gamepadsOverride?: ReadonlyArray<GamepadLike | null>,
+    nowMs = typeof performance !== "undefined" ? performance.now() : Date.now(),
+  ): number {
+    const connected = getHostGamepads(gamepadsOverride);
+    let dispatched = 0;
+
+    for (let port = 0; port < INPUT_PORT_COUNT; port++) {
+      const pair = rumble[port];
+      const low = Math.max(0, Math.min(255, Math.round(pair?.[0] ?? 0)));
+      const high = Math.max(0, Math.min(255, Math.round(pair?.[1] ?? 0)));
+      const prev = this.lastRumble[port]!;
+      const changed = prev[0] !== low || prev[1] !== high;
+      const isNonZero = low > 0 || high > 0;
+      const needsRefresh =
+        isNonZero &&
+        !changed &&
+        nowMs - this.lastDispatchedMs[port]! >= this.refreshIntervalMs;
+
+      if (!changed && !needsRefresh) {
+        continue;
+      }
+
+      prev[0] = low;
+      prev[1] = high;
+
+      const actuator = connected[port]?.vibrationActuator;
+      if (!actuator) {
+        continue;
+      }
+
+      if (isNonZero) {
+        if (typeof actuator.playEffect !== "function") continue;
+        this.lastDispatchedMs[port] = nowMs;
+        try {
+          const result = actuator.playEffect("dual-rumble", {
+            startDelay: 0,
+            duration: this.durationMs,
+            strongMagnitude: low / 255,
+            weakMagnitude: high / 255,
+          });
+          if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+            void Promise.resolve(result).catch(() => {});
+          }
+          dispatched++;
+        } catch {
+          // Guard against unsupported browser haptic implementations
+        }
+      } else {
+        this.lastDispatchedMs[port] = 0;
+        try {
+          let result: unknown;
+          if (typeof actuator.reset === "function") {
+            result = actuator.reset();
+            dispatched++;
+          } else if (typeof actuator.playEffect === "function") {
+            result = actuator.playEffect("dual-rumble", {
+              startDelay: 0,
+              duration: 0,
+              strongMagnitude: 0,
+              weakMagnitude: 0,
+            });
+            dispatched++;
+          }
+          if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+            void Promise.resolve(result).catch(() => {});
+          }
+        } catch {
+          // Guard against unsupported browser haptic implementations
+        }
+      }
+    }
+
+    return dispatched;
+  }
+
+  stopAll(gamepadsOverride?: ReadonlyArray<GamepadLike | null>): number {
+    return this.applyRumble(createZeroRumbleState(), gamepadsOverride);
+  }
 }
 
 export class InputManager {
@@ -242,6 +414,7 @@ export class InputManager {
 
   private readonly frameState: InputFrameState = createEmptyInputFrame();
   private readonly packedBuffer = new Uint8Array(INPUT_FRAME_BYTES);
+  private readonly rumbleController = new GamepadRumbleController();
   private readonly listeners = new Set<() => void>();
   private keyDownBound: ((ev: KeyboardEvent) => void) | null = null;
   private keyUpBound: ((ev: KeyboardEvent) => void) | null = null;
@@ -322,9 +495,14 @@ export class InputManager {
   }
 
   hasAbsoluteTouch(): boolean {
-    return this.descriptor.inputPorts.some(
+    const absPort = this.descriptor.inputPorts.find(
       (p) => p.device.kind === "pointer" && !p.device.relative,
     );
+    if (!absPort || absPort.device.kind !== "pointer") return false;
+    const targetDisplayId = absPort.device.displayId;
+    const display = this.descriptor.displays.find((d) => d.id === targetDisplayId);
+    if (display && !display.touchCapable) return false;
+    return true;
   }
 
   hasMicrophone(): boolean {
@@ -625,12 +803,20 @@ export class InputManager {
   }
 
   /**
-   * Sets absolute NDS Display 1 touch coordinates clamped strictly to `0..255, 0..191`
-   * (`relative = false`, `pointer_flags = ACTIVE | (displayId << DISPLAY_ID_SHIFT)`).
+   * Sets absolute touch coordinates clamped strictly to the target touch-capable display bounds
+   * (e.g. `0..255, 0..191` on NDS Display 1). Silently rejects touch activation when the target
+   * display declares `touchCapable === false` (e.g. Dreamcast VMU `48x32` auxiliary LCD).
    */
   setAbsoluteTouch(x: number, y: number, active: boolean, displayId = 1): void {
-    this.pointerX = Math.max(0, Math.min(255, Math.round(x)));
-    this.pointerY = Math.max(0, Math.min(191, Math.round(y)));
+    const targetDisplay = this.descriptor.displays.find((d) => d.id === displayId);
+    if (targetDisplay && !targetDisplay.touchCapable) {
+      this.pointerButtons = 0;
+      return;
+    }
+    const maxX = Math.max(0, (targetDisplay?.maxWidth ?? 256) - 1);
+    const maxY = Math.max(0, (targetDisplay?.maxHeight ?? 192) - 1);
+    this.pointerX = Math.max(0, Math.min(maxX, Math.round(x)));
+    this.pointerY = Math.max(0, Math.min(maxY, Math.round(y)));
     this.pointerButtons = active ? 1 : 0;
     this.pointerDisplayId = displayId & 0b11;
   }
@@ -638,7 +824,8 @@ export class InputManager {
   /**
    * Attaches pointer/touch event listeners to the emulator canvas to project coordinates through
    * the active dual-screen layout (`stacked` / `side-by-side` / `hybrid`) + hinge gap strictly
-   * onto Display 1 (`0..255, 0..191`).
+   * onto a touch-capable Display 1. Non-touch auxiliary LCDs (`touchCapable === false`) never
+   * capture touch events.
    */
   attachAbsoluteTouch(
     canvas: HTMLCanvasElement,
@@ -654,6 +841,8 @@ export class InputManager {
         width: Math.max(1, canvas.width || Math.round(rect.width)),
         height: Math.max(1, canvas.height || Math.round(rect.height)),
       };
+      const primaryDisplay = this.descriptor.displays.find((d) => d.id === 0);
+      const secondaryDisplay = this.descriptor.displays.find((d) => d.id === 1);
       return mapClientPointToDualScreenTouch(
         ev.clientX,
         ev.clientY,
@@ -662,6 +851,8 @@ export class InputManager {
         pixelSize.height,
         getCalibration(),
         dragActive,
+        secondaryDisplay,
+        primaryDisplay,
       );
     };
 
@@ -717,33 +908,55 @@ export class InputManager {
   }
 
   /**
-   * Samples keyboard + up to 2 local Web Gamepads + virtual touch controls
-   * and returns the packed 64-byte InputFrame buffer (zero allocations).
+   * Dispatches 4-player dual-rumble haptic feedback to connected Web Gamepads safely.
+   */
+  applyRumble(
+    rumble: RumbleState,
+    gamepadsOverride?: ReadonlyArray<GamepadLike | null>,
+    nowMs?: number,
+  ): number {
+    return this.rumbleController.applyRumble(rumble, gamepadsOverride, nowMs);
+  }
+
+  /**
+   * Stops any active haptic feedback across all 4 gamepad ports (e.g. pause / system switch).
+   */
+  stopAllRumble(gamepadsOverride?: ReadonlyArray<GamepadLike | null>): number {
+    return this.rumbleController.stopAll(gamepadsOverride);
+  }
+
+  /**
+   * Samples keyboard + up to 4 local Web Gamepads (6 axes + extended buttons) + virtual touch
+   * controls and returns the packed 128-byte InputFrame buffer (zero allocations).
    */
   samplePacked(gamepadsOverride?: ReadonlyArray<GamepadLike | null>): Uint8Array {
-    let pad0 = this.virtualPad0Mask;
-    let pad1 = 0;
-    let axis0X = this.virtualAxis0X;
-    let axis0Y = this.virtualAxis0Y;
-    let axis1X = 0;
-    let axis1Y = 0;
+    const padButtons: [number, number, number, number] = [this.virtualPad0Mask, 0, 0, 0];
+    const padAxes = this.frameState.padAxes;
+    for (let p = 0; p < INPUT_PORT_COUNT; p++) {
+      const axes = padAxes[p]!;
+      for (let a = 0; a < INPUT_AXES_PER_PORT; a++) {
+        axes[a] = 0;
+      }
+    }
+    padAxes[0][AXIS_INDEX.LX] = this.virtualAxis0X;
+    padAxes[0][AXIS_INDEX.LY] = this.virtualAxis0Y;
 
-    // 1. Keyboard bindings (Port 0 & Port 1 local split keyboard)
+    // 1. Keyboard bindings (Ports 0..3 local split keyboard)
     // When keyboard-capture mode is active for a KeyboardMatrix system (e.g. MSX),
     // physical keyboard input routes exclusively to the keyboard matrix instead of joypads.
     if (!this.isKeyboardCaptured()) {
       for (const port of this.bindings.ports) {
+        if (port.portId < 0 || port.portId >= INPUT_PORT_COUNT) continue;
         let mask = 0;
         for (const [btn, code] of Object.entries(port.buttons)) {
           if (code && this.pressedKeys.has(code)) {
             mask |= padButtonBit(btn);
           }
         }
-        if (port.portId === 0) pad0 |= mask;
-        else if (port.portId === 1) pad1 |= mask;
+        padButtons[port.portId] = (padButtons[port.portId]! | mask) >>> 0;
       }
 
-      // Keyboard analog stick emulation (for analog-capable systems like PSP)
+      // Keyboard analog stick emulation (for analog-capable systems like PSP/N64/DC)
       if (this.hasAnalogStick() && this.bindings.analogKeys) {
         const ak = this.bindings.analogKeys;
         const kbX = (ak.right && this.pressedKeys.has(ak.right) ? 1 : 0) -
@@ -757,55 +970,41 @@ export class InputManager {
             0,
             this.bindings.analogCircularityClamp ?? true,
           );
-          axis0X = kx;
-          axis0Y = ky;
+          padAxes[0][AXIS_INDEX.LX] = kx;
+          padAxes[0][AXIS_INDEX.LY] = ky;
         }
       }
     }
 
-    // 2. Local 2P Web Gamepads (Gamepad 0 -> Port 0, Gamepad 1 -> Port 1)
-    const pads =
-      gamepadsOverride ??
-      (typeof navigator !== "undefined" && typeof navigator.getGamepads === "function"
-        ? navigator.getGamepads()
-        : []);
-
-    const connected: GamepadLike[] = [];
-    for (let i = 0; i < pads.length && connected.length < 2; i++) {
-      const gp = pads[i];
-      if (gp) connected.push(gp);
-    }
-
-    if (connected[0]) {
-      const r = this.sampleGamepad(connected[0]);
-      pad0 |= r.mask;
-      if (r.ax !== 0 || r.ay !== 0) {
-        axis0X = r.ax;
-        axis0Y = r.ay;
+    // 2. Local 4P Web Gamepads (Gamepad 0..3 -> Ports 0..3)
+    const connected = getHostGamepads(gamepadsOverride);
+    for (let port = 0; port < connected.length && port < INPUT_PORT_COUNT; port++) {
+      const r = this.sampleGamepad(connected[port]!, port);
+      padButtons[port] = (padButtons[port]! | r.mask) >>> 0;
+      const axes = padAxes[port]!;
+      if (port === 0) {
+        if (r.lx !== 0 || r.ly !== 0) {
+          axes[AXIS_INDEX.LX] = r.lx;
+          axes[AXIS_INDEX.LY] = r.ly;
+        }
+      } else {
+        axes[AXIS_INDEX.LX] = r.lx;
+        axes[AXIS_INDEX.LY] = r.ly;
       }
-    }
-    if (connected[1]) {
-      const r = this.sampleGamepad(connected[1]);
-      pad1 |= r.mask;
-      axis1X = r.ax;
-      axis1Y = r.ay;
+      axes[AXIS_INDEX.RX] = r.rx;
+      axes[AXIS_INDEX.RY] = r.ry;
+      axes[AXIS_INDEX.LT] = r.lt;
+      axes[AXIS_INDEX.RT] = r.rt;
     }
 
     if (this.lidClosed) {
-      pad0 |= PAD_BIT.LID;
+      padButtons[0] = (padButtons[0] | PAD_BIT.LID) >>> 0;
     }
 
-    this.frameState.pad0Buttons = pad0 >>> 0;
-    this.frameState.pad1Buttons = pad1 >>> 0;
-    this.frameState.pad0Axes[0] = axis0X;
-    this.frameState.pad0Axes[1] = axis0Y;
-    this.frameState.pad0Axes[2] = 0;
-    this.frameState.pad0Axes[3] = 0;
-    this.frameState.pad1Axes[0] = axis1X;
-    this.frameState.pad1Axes[1] = axis1Y;
-    this.frameState.pad1Axes[2] = 0;
-    this.frameState.pad1Axes[3] = 0;
-    // 3. Pointer / Relative Mouse (MSX Pointer Lock) or Absolute Touch (NDS)
+    for (let p = 0; p < INPUT_PORT_COUNT; p++) {
+      this.frameState.padButtons[p] = padButtons[p]! >>> 0;
+    }
+    // 3. Pointer / Relative Mouse (MSX Pointer Lock) or Absolute Touch (touch-capable Display 1)
     const relativePort = this.descriptor.inputPorts.find(
       (p) => p.device.kind === "pointer" && p.device.relative,
     );
@@ -850,7 +1049,7 @@ export class InputManager {
           : 0;
     }
 
-    // 4. Keyboard Matrix (11x8 MSX rows 0..10 packed into bytes 32..48 + layout byte 48)
+    // 4. Keyboard Matrix (16x8 rows packed into bytes 72..88 + layout byte 88)
     this.frameState.keyboardMatrix.set(this.manualMatrix);
     if (this.isKeyboardCaptured()) {
       writePressedCodesToMsxMatrix(
@@ -872,7 +1071,7 @@ export class InputManager {
       }
     }
     this.frameState.keyboardLayout = keyboardLayoutToCode(this.keyboardLayout);
-
+    this.frameState.reserved0 = 0;
     this.frameState.micLevel = this.micLevel;
     this.frameState.micFlags = this.micFlags;
     this.frameState.systemFlags = 0;
@@ -888,7 +1087,9 @@ export class InputManager {
     }
     const names: string[] = [];
     for (const gp of navigator.getGamepads()) {
-      if (gp) names.push(gp.id || `Gamepad ${gp.index + 1}`);
+      if (gp && names.length < INPUT_PORT_COUNT) {
+        names.push(gp.id || `Gamepad ${gp.index + 1}`);
+      }
     }
     return names;
   }
@@ -897,30 +1098,88 @@ export class InputManager {
     return this.descriptor.inputPorts;
   }
 
-  private sampleGamepad(gp: GamepadLike): { mask: number; ax: number; ay: number } {
+  private sampleGamepad(
+    gp: GamepadLike,
+    portId: number,
+  ): {
+    mask: number;
+    lx: number;
+    ly: number;
+    rx: number;
+    ry: number;
+    lt: number;
+    rt: number;
+  } {
     let mask = 0;
     for (const [idx, btnName] of GAMEPAD_STANDARD_BUTTONS) {
-      if (gp.buttons[idx]?.pressed) {
+      const btn = gp.buttons[idx];
+      if (!btn) continue;
+      if (btn.pressed || ((idx === 6 || idx === 7) && btn.value >= 0.5)) {
         mask |= padButtonBit(btnName);
       }
     }
-    const rawX = gp.axes[0] ?? 0;
-    const rawY = gp.axes[1] ?? 0;
-    const [ax, ay] = applyAnalogDeadzone(
-      rawX,
-      rawY,
-      this.bindings.analogDeadzone,
-      this.bindings.analogCircularityClamp ?? true,
-    );
+
+    const deadzone = this.bindings.analogDeadzone;
+    const circularity = this.bindings.analogCircularityClamp ?? true;
+
+    const rawLX = gp.axes[0] ?? 0;
+    const rawLY = gp.axes[1] ?? 0;
+    const [lx, ly] = applyAnalogDeadzone(rawLX, rawLY, deadzone, circularity);
+
+    const rawRX = gp.axes[2] ?? 0;
+    const rawRY = gp.axes[3] ?? 0;
+    const [rx, ry] = applyAnalogDeadzone(rawRX, rawRY, deadzone, circularity);
+
+    // Analog triggers LT/RT: standard W3C Gamepad buttons[6].value / buttons[7].value
+    // with clean fallback to axes[4] / axes[5] only when buttons[6..7] are absent.
+    const rawLT =
+      gp.buttons[6] !== undefined
+        ? gp.buttons[6].value
+        : gp.axes.length > 4
+          ? (gp.axes[4] ?? 0)
+          : 0;
+    const rawRT =
+      gp.buttons[7] !== undefined
+        ? gp.buttons[7].value
+        : gp.axes.length > 5
+          ? (gp.axes[5] ?? 0)
+          : 0;
+    const lt = analogTriggerToI16(rawLT);
+    const rt = analogTriggerToI16(rawRT);
+
     // Map left stick tilt to D-Pad ONLY on digital-only systems (8/16-bit/NDS);
-    // analog-capable systems (PSP) keep left stick and D-Pad cleanly independent.
+    // analog-capable systems (PSP/PS1/N64/DC) keep left stick and D-Pad cleanly independent.
     if (!this.hasAnalogStick()) {
-      if (rawX < -0.45) mask |= padButtonBit("LEFT");
-      else if (rawX > 0.45) mask |= padButtonBit("RIGHT");
-      if (rawY < -0.45) mask |= padButtonBit("UP");
-      else if (rawY > 0.45) mask |= padButtonBit("DOWN");
+      if (rawLX < -0.45) mask |= BUTTON_BITS.LEFT;
+      else if (rawLX > 0.45) mask |= BUTTON_BITS.RIGHT;
+      if (rawLY < -0.45) mask |= BUTTON_BITS.UP;
+      else if (rawLY > 0.45) mask |= BUTTON_BITS.DOWN;
     }
-    return { mask, ax, ay };
+
+    // For systems declaring C-buttons or Z (e.g. N64), map right stick deflection -> C-buttons
+    // and L2 trigger -> Z automatically when Z is declared without L2.
+    const portDesc = this.descriptor.inputPorts.find(
+      (p) => p.portId === portId && p.device.kind === "gamepad",
+    );
+    if (portDesc && portDesc.device.kind === "gamepad") {
+      const btnSet = portDesc.device.buttons;
+      if (
+        btnSet.includes("C_UP") ||
+        btnSet.includes("C_DOWN") ||
+        btnSet.includes("C_LEFT") ||
+        btnSet.includes("C_RIGHT")
+      ) {
+        if (rawRX < -0.45) mask |= BUTTON_BITS.C_LEFT;
+        else if (rawRX > 0.45) mask |= BUTTON_BITS.C_RIGHT;
+        if (rawRY < -0.45) mask |= BUTTON_BITS.C_UP;
+        else if (rawRY > 0.45) mask |= BUTTON_BITS.C_DOWN;
+      }
+      if (btnSet.includes("Z") && !btnSet.includes("L2") && (mask & BUTTON_BITS.L2) !== 0) {
+        mask |= BUTTON_BITS.Z;
+      }
+    }
+
+    return { mask: mask >>> 0, lx, ly, rx, ry, lt, rt };
   }
 
   private isBoundCode(code: string): boolean {

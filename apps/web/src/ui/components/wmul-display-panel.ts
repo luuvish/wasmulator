@@ -5,6 +5,7 @@
 
 import {
   DEFAULT_SNES_VIDEO_OPTIONS,
+  type DisplayDescriptor,
   type Nds3dScale,
   type NdsDualScreenLayout,
   type Psp3dScale,
@@ -16,9 +17,11 @@ import {
 import type { CalibrationConfig, ParMode } from "../../renderer/calibration.js";
 import { BUILT_IN_SHADERS, getBuiltInShaderMeta } from "../../renderer/post-shaders.js";
 import type { BuiltInShaderId } from "../../renderer/types.js";
+import { resolveSecondaryDisplayUiPolicy } from "../shell-policy.js";
 
 export interface DisplayPanelState {
   systemSlug: SystemSlug;
+  displays?: readonly DisplayDescriptor[];
   shaderId: BuiltInShaderId;
   activeShaderName: string;
   params: [number, number, number, number];
@@ -141,20 +144,20 @@ export class WmulDisplayPanelElement extends HTMLElement {
         </div>
 
         <div class="wmul-port-card" data-el="nds-video-card" hidden>
-          <h4>NDS Dual-Screen &amp; Hardware 3D</h4>
+          <h4 data-el="dual-display-title">NDS Dual-Screen &amp; Hardware 3D</h4>
           <div class="wmul-field">
             <label for="wmul-nds-layout">Dual-Screen Layout</label>
             <select id="wmul-nds-layout" class="wmul-select" data-el="nds-layout">
-              <option value="stacked">Stacked (Top / Bottom)</option>
+              <option value="stacked">Stacked (Primary / Secondary)</option>
               <option value="side-by-side">Side-by-Side (Left / Right)</option>
-              <option value="hybrid">Hybrid (Large Top + Touch Side)</option>
+              <option value="hybrid">Hybrid (Large Primary + Secondary Side)</option>
             </select>
           </div>
-          <label class="wmul-slider-row">
+          <label class="wmul-slider-row" data-el="nds-hinge-wrap">
             <span>Physical Hinge Gap: <strong data-el="nds-hinge-val">0 px</strong></span>
             <input type="range" min="0" max="96" step="2" value="0" data-el="nds-hinge-gap" />
           </label>
-          <div class="wmul-field wmul-mt">
+          <div class="wmul-field wmul-mt" data-el="nds-3d-scale-wrap">
             <label for="wmul-nds-3d-scale">3D Internal Resolution (SHADER_NDS_3D)</label>
             <select id="wmul-nds-3d-scale" class="wmul-select" data-el="nds-3d-scale">
               <option value="1">1× Native (256×192)</option>
@@ -163,7 +166,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
               <option value="4">4× Ultra (1024×768)</option>
             </select>
           </div>
-          <p class="wmul-hint">Touch clicks/drags map accurately onto Display 1 across all layouts &amp; hinge gaps.</p>
+          <p class="wmul-hint" data-el="dual-display-hint">Touch clicks/drags map accurately onto Display 1 across all layouts &amp; hinge gaps.</p>
         </div>
 
         <div class="wmul-port-card" data-el="psp-video-card" hidden>
@@ -344,11 +347,36 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isNes = this.state.systemSlug === "nes";
     const isNds = this.state.systemSlug === "nds";
     const isPsp = this.state.systemSlug === "psp";
+    const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
+    const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
+
     const snesCard = this.querySelector<HTMLElement>('[data-el="snes-video-card"]');
     if (snesCard) snesCard.hidden = !isSnes;
 
     const ndsCard = this.querySelector<HTMLElement>('[data-el="nds-video-card"]');
-    if (ndsCard) ndsCard.hidden = !isNds;
+    if (ndsCard) ndsCard.hidden = !showSecondaryCard;
+
+    const dualTitle = this.querySelector<HTMLElement>('[data-el="dual-display-title"]');
+    if (dualTitle) {
+      dualTitle.textContent = isNds
+        ? "NDS Dual-Screen & Hardware 3D"
+        : secondaryPolicy.sectionTitle || "Secondary Display";
+    }
+
+    const dualHint = this.querySelector<HTMLElement>('[data-el="dual-display-hint"]');
+    if (dualHint && secondaryPolicy.hasSecondaryDisplay) {
+      dualHint.textContent = secondaryPolicy.hintText;
+    }
+
+    const ndsHingeWrap = this.querySelector<HTMLElement>('[data-el="nds-hinge-wrap"]');
+    if (ndsHingeWrap) {
+      ndsHingeWrap.hidden = secondaryPolicy.hasSecondaryDisplay
+        ? !secondaryPolicy.showHingeGapControl
+        : !isNds;
+    }
+
+    const nds3dScaleWrap = this.querySelector<HTMLElement>('[data-el="nds-3d-scale-wrap"]');
+    if (nds3dScaleWrap) nds3dScaleWrap.hidden = !isNds;
 
     const pspCard = this.querySelector<HTMLElement>('[data-el="psp-video-card"]');
     if (pspCard) pspCard.hidden = !isPsp;

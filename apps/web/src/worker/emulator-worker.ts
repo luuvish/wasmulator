@@ -14,13 +14,14 @@ import {
   RewindBuffer,
   type WmovMovie,
 } from "../abi/rewind-and-containers.js";
-import type {
-  CoreInstance,
-  MovieStats,
-  Nds3dScale,
-  Psp3dScale,
-  SystemSlug,
-  TransportMode,
+import {
+  createZeroRumbleState,
+  type CoreInstance,
+  type MovieStats,
+  type Nds3dScale,
+  type Psp3dScale,
+  type SystemSlug,
+  type TransportMode,
 } from "../abi/types.js";
 import { loadSystemCore } from "../abi/wasm-loader.js";
 import { WebCodecsMpegPrefetcher } from "../media/webcodecs-mpeg.js";
@@ -177,14 +178,24 @@ function presentActiveCoreFrame(frameIndex: number): {
   frame1Pixels?: Uint8Array;
   frame1Width?: number;
   frame1Height?: number;
+  frame1TouchCapable?: boolean;
   gpuCmdBytes?: Uint8Array;
   nds3dScale?: Nds3dScale;
   transfer: Transferable[];
 } {
   const c = core!;
   const surface0 = c.getVideoSurface(0);
-  const isDual = c.descriptor.displays.length >= 2;
-  const surface1 = isDual ? c.getVideoSurface(1) : null;
+  const display1Desc =
+    c.descriptor.displays.find((d) => d.id === 1) ?? c.descriptor.displays[1] ?? null;
+  const rawSurface1 = display1Desc ? c.getVideoSurface(display1Desc.id) : null;
+  const surface1 =
+    rawSurface1 &&
+    rawSurface1.width > 0 &&
+    rawSurface1.height > 0 &&
+    rawSurface1.pixels.byteLength >= rawSurface1.width * rawSurface1.height * 4
+      ? rawSurface1
+      : null;
+  const isDual = surface1 !== null;
   const gpuCmds = c.descriptor.supportsGpu3d ? (c.getGpuCommandBuffer?.() ?? null) : null;
   const hasGpuCmds = gpuCmds !== null && gpuCmds.byteLength > WGP1_HEADER_BYTES;
 
@@ -195,6 +206,7 @@ function presentActiveCoreFrame(frameIndex: number): {
   let frame1Pixels: Uint8Array | undefined;
   let frame1Width: number | undefined;
   let frame1Height: number | undefined;
+  const frame1TouchCapable = display1Desc ? Boolean(display1Desc.touchCapable) : undefined;
   let gpuCmdBytes: Uint8Array | undefined;
   const transfer: Transferable[] = [];
 
@@ -244,6 +256,7 @@ function presentActiveCoreFrame(frameIndex: number): {
     frame1Pixels,
     frame1Width,
     frame1Height,
+    frame1TouchCapable,
     gpuCmdBytes,
     nds3dScale: c.descriptor.supportsGpu3d ? activeScale3d : undefined,
     transfer,
@@ -651,6 +664,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         {
           type: "frame-done",
           stats: lastStats,
+          rumble: lastStats.rumble,
           gpuMs: presented.gpuMs,
           rendererBackend: renderer ? renderer.kind : "main-thread",
           audioFillPct,
@@ -670,6 +684,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           frame1Pixels: presented.frame1Pixels,
           frame1Width: presented.frame1Width,
           frame1Height: presented.frame1Height,
+          frame1TouchCapable: presented.frame1TouchCapable,
           gpuCmdBytes: presented.gpuCmdBytes,
           nds3dScale: presented.nds3dScale,
           psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
@@ -725,6 +740,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       // Render the restored frame immediately (audio muted)
       const presented = presentActiveCoreFrame(landedFrame);
 
+      const zeroRumble = createZeroRumbleState();
       post(
         {
           type: "frame-done",
@@ -734,7 +750,9 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             audioFramesProduced: 0,
             workerMs: 0.1,
             dirtyPagesCount: 0,
+            rumble: zeroRumble,
           },
+          rumble: zeroRumble,
           gpuMs: presented.gpuMs,
           rendererBackend: renderer ? renderer.kind : "main-thread",
           audioFillPct: 0,
@@ -751,6 +769,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           frame1Pixels: presented.frame1Pixels,
           frame1Width: presented.frame1Width,
           frame1Height: presented.frame1Height,
+          frame1TouchCapable: presented.frame1TouchCapable,
           gpuCmdBytes: presented.gpuCmdBytes,
           nds3dScale: presented.nds3dScale,
         },
