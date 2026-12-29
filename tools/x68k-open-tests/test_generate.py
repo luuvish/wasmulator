@@ -198,6 +198,9 @@ class GenerateX68kTestsUnitTests(unittest.TestCase):
         ):
             self.assertTrue(_contains_u32(boot, addr), f"Missing audio MMIO/vector {addr:#010x}")
         self.assertTrue(_contains_words(boot, 0x4E73))  # RTE
+        # Verify YM2151 OPM Ch1 KC=E5 (0x29, 0x54) and M1+C1 Key-On (0x08, 0x19)
+        self.assertIn(bytes([0x29, 0x54]), boot)
+        self.assertIn(bytes([0x08, 0x78, 0x08, 0x19]), boot)
 
     def test_images4_5_6_hle_iocs_trap15_kanji_and_disk_io(self) -> None:
         images = gen.generate_all_images()

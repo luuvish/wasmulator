@@ -247,7 +247,7 @@ IMAGE_SPECS: tuple[ImageSpec, ...] = (
 EXPECTED_SHA256: dict[str, str] = {
     "x68k-video-crtc-cynthia-vicon.xdf": "788467c7cfe8a21c3762461502181134e211cbb16c5ea623b50b760d9446c001",
     "x68030-isa-pmmu-fpu.xdf": "44dd1855a968dd17a7b726afe01dda313162edee8dcd135c2f414bc4eed8afe3",
-    "x68k-audio-opm-mfp-dmac-adpcm.xdf": "17dde4eea1121e0ce05d791fd8dd847edcf40965ebb5d41a89aaf68455eb2d94",
+    "x68k-audio-opm-mfp-dmac-adpcm.xdf": "11f2e9cb27a91e42f4eda30fb8e81206f2c514fe6caeb5a28d1f19662b1d86ee",
     "x68k-hle-iocs-kanji-fdd.xdf": "f9d8ac1314874f27203f9f810914652bead3bd4f92a20194f596321486a3a8a9",
     "x68k-hle-iocs-kanji-fdd.dim": "2278528745e9774bcfae364e325f440021ef7ad041bfb1f614fa505093b21407",
     "x68k-hle-iocs-cow-hdd.hdf": "109418c0407e125df0e43b8e8579036b9d6f98ab600b840a4990efb73ad4e4c8",
@@ -1547,7 +1547,7 @@ def _build_image3_audio_opm_mfp_dmac_adpcm() -> bytes:
         (0xF8, 0x2F),  # C2 D1L/RR
         # Ch1: Stereo L+R, Alg=7 (4 additive carriers), KC = E5
         (0x21, 0xC7),
-        (0x29, 0x52),  # KC = E5
+        (0x29, 0x54),  # KC = E5 (oct 5, note 4 = E)
         (0x31, 0x00),
         (0x41, 0x01),
         (0x51, 0x02),
@@ -1557,9 +1557,9 @@ def _build_image3_audio_opm_mfp_dmac_adpcm() -> bytes:
         (0x91, 0x1F),
         (0xE1, 0x2F),
         (0xF1, 0x2F),
-        # Key-On Ch0 (all 4 ops = 0x78) and Ch1 (ops 1+3 = 0x29)
+        # Key-On Ch0 (all 4 ops = 0x78) and Ch1 (M1+C1 = bits 3+4 = 0x19)
         (0x08, 0x78),
-        (0x08, 0x29),
+        (0x08, 0x19),
     ]
     for reg, val in opm_pairs:
         a.emit_u8(reg)
