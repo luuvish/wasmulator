@@ -823,6 +823,134 @@ impl Ppu {
         self.load_oam_bytes(oam_data)?;
         Ok(())
     }
+
+    /// Side-effect-free peek of a PPU register (`$2100..=$213F`) for debuggers/disassemblers.
+    pub fn peek_register(&self, addr: u16, open_bus: u8) -> u8 {
+        let reg = (addr & 0x3F) as u8;
+        match reg {
+            0x34 => (self.regs.mpy_result & 0xFF) as u8,
+            0x35 => ((self.regs.mpy_result >> 8) & 0xFF) as u8,
+            0x36 => ((self.regs.mpy_result >> 16) & 0xFF) as u8,
+            0x38 => {
+                let a = usize::from(self.regs.oam_addr & 0x03FF);
+                if a < 512 {
+                    self.oam[a]
+                } else {
+                    self.oam[512 + (a & 0x1F)]
+                }
+            }
+            0x39 => (self.regs.vram_prefetch & 0xFF) as u8,
+            0x3A => ((self.regs.vram_prefetch >> 8) & 0xFF) as u8,
+            0x3B => {
+                let a = usize::from(self.regs.cgram_addr & 0x01FF);
+                let entry = self.cgram[a >> 1];
+                if (a & 1) == 0 {
+                    (entry & 0xFF) as u8
+                } else {
+                    ((entry >> 8) as u8 & 0x7F) | (self.regs.ppu2_mdr & 0x80)
+                }
+            }
+            0x3C => {
+                if !self.regs.ophct_high {
+                    (self.regs.h_latch & 0xFF) as u8
+                } else {
+                    (self.regs.ppu2_mdr & 0xFE) | (((self.regs.h_latch >> 8) & 1) as u8)
+                }
+            }
+            0x3D => {
+                if !self.regs.opvct_high {
+                    (self.regs.v_latch & 0xFF) as u8
+                } else {
+                    (self.regs.ppu2_mdr & 0xFE) | (((self.regs.v_latch >> 8) & 1) as u8)
+                }
+            }
+            0x3E => {
+                (u8::from(self.regs.obj_time_over) << 7)
+                    | (u8::from(self.regs.obj_range_over) << 6)
+                    | (self.regs.ppu1_mdr & 0x10)
+                    | 0x01
+            }
+            0x3F => {
+                (u8::from(self.regs.interlace_odd_field) << 7)
+                    | (u8::from(self.regs.hv_latched) << 6)
+                    | (self.regs.ppu2_mdr & 0x20)
+                    | self.regs.region.stat78_pal_bit()
+                    | 0x03
+            }
+            0x04..=0x06 | 0x08..=0x0A | 0x14..=0x16 | 0x18..=0x1A | 0x24..=0x26 | 0x28..=0x2A => {
+                self.regs.ppu1_mdr
+            }
+            _ => open_bus,
+        }
+    }
+
+    /// Writes bytes directly into VRAM for `DebugInspector::write_memory` and invalidates dirty tiles.
+    pub fn write_vram_debug(&mut self, offset: usize, data: &[u8]) -> usize {
+        if offset >= VRAM_BYTES {
+            return 0;
+        }
+        let n = data.len().min(VRAM_BYTES - offset);
+        self.vram[offset..offset + n].copy_from_slice(&data[..n]);
+        for byte_idx in offset..offset + n {
+            self.tile_cache.mark_dirty_word((byte_idx >> 1) as u16);
+        }
+        n
+    }
+
+    /// Writes bytes directly into little-endian CGRAM for `DebugInspector::write_memory`.
+    pub fn write_cgram_debug(&mut self, offset: usize, data: &[u8]) -> usize {
+        if offset >= CGRAM_BYTES {
+            return 0;
+        }
+        let mut raw = self.cgram_bytes();
+        let n = data.len().min(CGRAM_BYTES - offset);
+        raw[offset..offset + n].copy_from_slice(&data[..n]);
+        for i in 0..256 {
+            self.cgram[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]) & 0x7FFF;
+        }
+        n
+    }
+
+    /// Writes bytes directly into OAM for `DebugInspector::write_memory`.
+    pub fn write_oam_debug(&mut self, offset: usize, data: &[u8]) -> usize {
+        if offset >= OAM_BYTES {
+            return 0;
+        }
+        let n = data.len().min(OAM_BYTES - offset);
+        self.oam[offset..offset + n].copy_from_slice(&data[..n]);
+        n
+    }
+
+    /// Renders a `128 × 128` RGBA8888 atlas of 256 4bpp VRAM tiles starting at BG1's character
+    /// base word address for [`wasmulator_core_api::VideoDebugSnapshot`].
+    pub fn render_tile_atlas_rgba(&self) -> Vec<u8> {
+        let mut rgba = vec![0u8; 128 * 128 * 4];
+        let chr_base_byte = (usize::from(self.regs.bg_chr_base_word(0)) * 2) & (VRAM_BYTES - 1);
+        let bright = self.regs.brightness().max(15);
+        for tile_idx in 0..256usize {
+            let tx = (tile_idx & 15) * 8;
+            let ty = (tile_idx >> 4) * 8;
+            let tile_base = (chr_base_byte + tile_idx * 32) & (VRAM_BYTES - 1);
+            for row in 0..8usize {
+                let p0 = self.vram[(tile_base + row * 2) & (VRAM_BYTES - 1)];
+                let p1 = self.vram[(tile_base + row * 2 + 1) & (VRAM_BYTES - 1)];
+                let p2 = self.vram[(tile_base + 16 + row * 2) & (VRAM_BYTES - 1)];
+                let p3 = self.vram[(tile_base + 16 + row * 2 + 1) & (VRAM_BYTES - 1)];
+                let dst_y = ty + row;
+                for col in 0..8usize {
+                    let shift = 7 - col;
+                    let c = ((p0 >> shift) & 1)
+                        | (((p1 >> shift) & 1) << 1)
+                        | (((p2 >> shift) & 1) << 2)
+                        | (((p3 >> shift) & 1) << 3);
+                    let px = tile_cache::bgr555_to_rgba(self.cgram[usize::from(c)], bright);
+                    let off = (dst_y * 128 + tx + col) * 4;
+                    rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        rgba
+    }
 }
 
 #[cfg(test)]

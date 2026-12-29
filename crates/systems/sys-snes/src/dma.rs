@@ -17,6 +17,16 @@ pub trait DmaBus {
     fn read_b(&mut self, b_addr: u8) -> u8;
     /// Writes a byte to the 8-bit B-bus (`$2100 + b_addr`).
     fn write_b(&mut self, b_addr: u8, val: u8);
+
+    /// Notification fired right before General DMA channel `ch` (`0..8`) begins transferring.
+    /// Used by coprocessors such as S-DD1 to arm stream decompression at the channel's base
+    /// 24-bit source address across incrementing transfers.
+    #[inline]
+    fn begin_dma_channel(&mut self, _ch: u8, _bank: u8, _start_addr: u16, _b_to_a: bool) {}
+
+    /// Notification fired immediately after General DMA channel `ch` (`0..8`) completes.
+    #[inline]
+    fn end_dma_channel(&mut self, _ch: u8) {}
 }
 
 /// B-bus register offset patterns for SNES DMA/HDMA transfer modes `0..=7`.
@@ -230,6 +240,7 @@ impl DmaController {
             let dec = ch.decrement_a();
             let bank = ch.a1b;
             let bbad = ch.bbad;
+            let start_addr = ch.a1t;
 
             // Byte count of 0 means 65,536 bytes.
             let total_bytes: usize = if ch.das == 0 {
@@ -237,6 +248,8 @@ impl DmaController {
             } else {
                 usize::from(ch.das)
             };
+
+            bus.begin_dma_channel(ch_idx as u8, bank, start_addr, b_to_a);
 
             let mut pat_idx = 0usize;
             for _ in 0..total_bytes {
@@ -264,6 +277,8 @@ impl DmaController {
                 ch.das = ch.das.wrapping_sub(1);
                 master_cycles = master_cycles.saturating_add(8);
             }
+
+            bus.end_dma_channel(ch_idx as u8);
         }
 
         master_cycles
