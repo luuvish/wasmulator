@@ -10,13 +10,14 @@ import {
   packGbDmgPaletteRgb12,
   resolveGbDmgPalette,
 } from "../renderer/calibration.js";
-import { validateGbBootRomBytes } from "../storage/opfs-store.js";
+import { validateGbBootRomBytes, validatePsxBiosBytes } from "../storage/opfs-store.js";
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-core.js";
 import {
   createZeroRumbleState,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_PSX_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_MEDIA_SLOT,
@@ -24,6 +25,9 @@ import {
   NDS_MEDIA_SLOT,
   normalizeRumbleState,
   PSP_MEDIA_SLOT,
+  PSX_MEDIA_SLOT,
+  PSX_NTSC_FPS,
+  PSX_PAL_FPS,
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
@@ -49,6 +53,9 @@ import {
   type Psp3dScale,
   type PspUtilityDialogRequest,
   type PspUtilityDialogResponse,
+  type PsxControllerMode,
+  type PsxRegion,
+  type PsxVideoOptions,
   type ResetKind,
   type RewindStats,
   type RumblePair,
@@ -131,8 +138,17 @@ export interface WasmBridgeMachineInstance {
   set_gb_profile?(profile: string): void;
   set_gb_dmg_palette?(rgb12: Uint8Array): void;
   set_gb_color_correction?(enabled: boolean): void;
-  set_video_options?(lcdColorCorrection: boolean): void;
+  set_video_options?(
+    arg0: boolean | number,
+    pgxpEnabled?: boolean,
+    dithering?: boolean,
+    trueColor24?: boolean,
+    deinterlaceBob?: boolean,
+  ): void;
   video_options_json?(): string;
+  set_controller_mode?(mode: string): void;
+  swap_disc?(bytes: Uint8Array, writable?: boolean): void;
+  swap_host_disc?(handle: number, byteLen: number): void;
   poll_utility_dialog_json?(): string;
   respond_utility_dialog_json?(json: string): void;
   mount_host_media?(slotId: number, handle: number, byteLen: number, writable: boolean): void;
@@ -215,7 +231,8 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "nds-firmware" ||
     key === "gba-bios" ||
     key === "gb-boot" ||
-    key === "gbc-boot"
+    key === "gbc-boot" ||
+    key === "psx-bios"
   ) {
     return "bios";
   }
@@ -410,6 +427,9 @@ export class WasmHybridCore implements CoreInstance {
   private gbDmgPalettePreset: GbDmgPalettePreset = "classic-olive";
   private gbCustomDmgPalette: GbDmgPaletteColors = cloneGbDmgPalette(GB_DMG_PALETTE_CLASSIC_OLIVE);
   private gbColorCorrection = true;
+  private psxRegion: PsxRegion = "auto";
+  private psxVideoOptions: PsxVideoOptions = { ...DEFAULT_PSX_VIDEO_OPTIONS };
+  private psxControllerMode: PsxControllerMode = "dualshock";
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -435,6 +455,46 @@ export class WasmHybridCore implements CoreInstance {
         }
       } catch {
         // Keep default GBA video options
+      }
+    } else if (slug === "psx" && typeof bridge.video_options_json === "function") {
+      try {
+        const parsed = JSON.parse(bridge.video_options_json()) as {
+          resolution_scale?: number;
+          resolutionScale?: number;
+          pgxp_enabled?: boolean;
+          pgxpEnabled?: boolean;
+          dithering?: boolean;
+          true_color_24?: boolean;
+          trueColor24?: boolean;
+          deinterlace_bob?: boolean;
+          deinterlace?: string;
+        };
+        const rawScale = parsed.resolution_scale ?? parsed.resolutionScale;
+        const resolutionScale: 1 | 2 | 3 | 4 =
+          rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+        const pgxpEnabled =
+          typeof (parsed.pgxp_enabled ?? parsed.pgxpEnabled) === "boolean"
+            ? Boolean(parsed.pgxp_enabled ?? parsed.pgxpEnabled)
+            : DEFAULT_PSX_VIDEO_OPTIONS.pgxpEnabled;
+        const dithering =
+          typeof parsed.dithering === "boolean"
+            ? parsed.dithering
+            : DEFAULT_PSX_VIDEO_OPTIONS.dithering;
+        const trueColor24 =
+          typeof (parsed.true_color_24 ?? parsed.trueColor24) === "boolean"
+            ? Boolean(parsed.true_color_24 ?? parsed.trueColor24)
+            : DEFAULT_PSX_VIDEO_OPTIONS.trueColor24;
+        const deinterlace =
+          parsed.deinterlace === "bob" || parsed.deinterlace_bob === true ? "bob" : "weave";
+        this.psxVideoOptions = {
+          resolutionScale,
+          pgxpEnabled,
+          dithering,
+          trueColor24,
+          deinterlace,
+        };
+      } catch {
+        // Keep default PSX video options
       }
     }
     this.detectRamRegionSize();
@@ -522,6 +582,11 @@ export class WasmHybridCore implements CoreInstance {
       const check = validateGbBootRomBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid GB firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "psx") {
+      const check = validatePsxBiosBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid PSX firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -685,7 +750,10 @@ export class WasmHybridCore implements CoreInstance {
   setGbProfile(profile: GbHardwareProfile): void {
     this.gbProfile = profile === "dmg" || profile === "cgb" ? profile : "auto";
     this.bridge.set_gb_profile?.(this.gbProfile);
-    this.refreshLinearMemoryViews(false);
+    if (this.bridge.rewind_memory_bytes() === 0) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.refreshLinearMemoryViews(true);
   }
 
   getGbProfile(): GbHardwareProfile {
@@ -720,6 +788,79 @@ export class WasmHybridCore implements CoreInstance {
 
   getGbColorCorrection(): boolean {
     return this.gbColorCorrection;
+  }
+
+  setPsxRegion(region: PsxRegion): void {
+    this.psxRegion = region === "ntsc" || region === "pal" ? region : "auto";
+    if (this.bridge.set_region) {
+      this.bridge.set_region(this.psxRegion);
+      this.refreshLinearMemoryViews(false);
+    }
+    if (this.descriptor.slug === "psx") {
+      const fps = this.psxRegion === "pal" ? PSX_PAL_FPS : PSX_NTSC_FPS;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getPsxRegion(): PsxRegion {
+    return this.psxRegion;
+  }
+
+  setPsxVideoOptions(options: PsxVideoOptions): void {
+    const rawScale = options.resolutionScale;
+    const resolutionScale: 1 | 2 | 3 | 4 =
+      rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+    this.psxVideoOptions = {
+      resolutionScale,
+      pgxpEnabled: Boolean(options.pgxpEnabled),
+      dithering: Boolean(options.dithering),
+      trueColor24: Boolean(options.trueColor24),
+      deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+    };
+    this.bridge.set_video_options?.(
+      this.psxVideoOptions.resolutionScale,
+      this.psxVideoOptions.pgxpEnabled,
+      this.psxVideoOptions.dithering,
+      this.psxVideoOptions.trueColor24,
+      this.psxVideoOptions.deinterlace === "bob",
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getPsxVideoOptions(): PsxVideoOptions {
+    return { ...this.psxVideoOptions };
+  }
+
+  setPsxControllerMode(mode: PsxControllerMode): void {
+    this.psxControllerMode = mode === "digital" ? "digital" : "dualshock";
+    this.bridge.set_controller_mode?.(this.psxControllerMode);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getPsxControllerMode(): PsxControllerMode {
+    return this.psxControllerMode;
+  }
+
+  swapPsxDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
+    if (typeof this.bridge.swap_disc === "function") {
+      this.bridge.swap_disc(bytes, false);
+    } else {
+      this.bridge.mount_media(PSX_MEDIA_SLOT.DISC, bytes, false);
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  swapPsxHostDisc(name: string, handle: number, totalSize: number): boolean {
+    if (typeof this.bridge.swap_host_disc === "function") {
+      this.bridge.swap_host_disc(handle, totalSize);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.mountHostMedia(PSX_MEDIA_SLOT.DISC, name, handle, totalSize, false);
   }
 
   mountHostMedia(
@@ -1020,6 +1161,9 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "gb") {
       return this.getMediaBytes(GB_MEDIA_SLOT.SAVE_RAM);
     }
+    if (this.descriptor.slug === "psx") {
+      return this.getMediaBytes(PSX_MEDIA_SLOT.MC0);
+    }
     return null;
   }
 
@@ -1051,6 +1195,10 @@ export class WasmHybridCore implements CoreInstance {
     } else if (this.descriptor.slug === "gb" && bytes.byteLength > 0) {
       this.bridge.mount_media(GB_MEDIA_SLOT.SAVE_RAM, bytes, true);
       this.mountedWritableSlots.set(GB_MEDIA_SLOT.SAVE_RAM, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "psx" && bytes.byteLength > 0) {
+      this.bridge.mount_media(PSX_MEDIA_SLOT.MC0, bytes, true);
+      this.mountedWritableSlots.set(PSX_MEDIA_SLOT.MC0, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
     }
   }
@@ -1117,6 +1265,7 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   psp: "WasmulatorPsp",
   gba: "WasmulatorGba",
   gb: "WasmulatorGb",
+  psx: "WasmulatorPsx",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

@@ -725,7 +725,7 @@ pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) 
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx)"
         ))
     })
 }
@@ -1592,14 +1592,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_gba_and_gb_system_ids_and_rejects_reserved_slugs() {
+    fn parses_gba_gb_and_psx_system_ids_and_rejects_reserved_slugs() {
         assert_eq!(parse_system_id("gba").unwrap(), SystemId::Gba);
         assert_eq!(parse_system_id("GBA").unwrap(), SystemId::Gba);
         assert_eq!(parse_system_id("gb").unwrap(), SystemId::Gb);
         assert_eq!(parse_system_id("GB").unwrap(), SystemId::Gb);
-        let err = parse_system_id("psx").unwrap_err().to_string();
+        assert_eq!(parse_system_id("psx").unwrap(), SystemId::Psx);
+        assert_eq!(parse_system_id("PSX").unwrap(), SystemId::Psx);
+        let err = parse_system_id("pce").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
+        assert!(err.contains("psx"), "error should list psx: {err}");
     }
 
     #[test]

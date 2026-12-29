@@ -20,9 +20,22 @@ export const PSP_GU_BASE_HEIGHT = 272;
 export const PSP_GU_VERTEX_STRIDE_BYTES = 64; // 16 x f32 LE
 export const PSP_GU_UNIFORM_SLOT0_BYTES = 128;
 
+export const PSX_3D_BASE_WIDTH = 320;
+export const PSX_3D_BASE_HEIGHT = 240;
+export const PSX_3D_MIN_WIDTH = 256;
+export const PSX_3D_MIN_HEIGHT = 240;
+export const PSX_3D_MAX_WIDTH = 640;
+export const PSX_3D_MAX_HEIGHT = 480;
+export const PSX_VRAM_WIDTH = 1024;
+export const PSX_VRAM_HEIGHT = 512;
+export const PSX_VRAM_BYTES = PSX_VRAM_WIDTH * PSX_VRAM_HEIGHT * 2; // 1 MiB VRAM
+export const PSX_3D_VERTEX_STRIDE_BYTES = 48; // 12 x f32 LE
+export const PSX_3D_UNIFORM_SLOT0_BYTES = 64;
+
 export const NDS_VIRTUAL_RTT_POOL_SIZE = 4; // rtt_id 0..3 (NDS VRAM Banks A..D)
 export const PSP_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSP Virtual EDRAM RTTs)
-export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP Virtual EDRAM RTTs)
+export const PSX_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSX 1 MiB VRAM Virtual RTTs)
+export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP EDRAM & PSX VRAM RTTs)
 
 /** Exact wire opcodes matching `crates/core-api/src/video.rs::GpuCommandOpcode`. */
 export const enum GpuCommandOpcode {
@@ -160,6 +173,80 @@ export const PSP_GU_FLAG_BIT = {
   STENCIL_TEST: 1 << 7,
   CLEAR_MODE: 1 << 8,
 } as const;
+
+/** PSX GPU semi-transparency pipeline blend modes (BindPipeline.flags bits 0..2 & Uniform Slot 0 `blend_mode`). */
+export const PSX_BLEND_MODE = {
+  OPAQUE: 0,
+  HALF_ADD: 1, // Mode 0: 0.5*B + 0.5*F
+  ADD: 2, // Mode 1: B + F
+  SUBTRACT: 3, // Mode 2: B - F
+  ADD_QUARTER: 4, // Mode 3: B + 0.25*F
+} as const;
+
+/** PSX GPU `BindPipeline(ShaderPipelineId.Psx3d, flags)` bit definitions. */
+export const PSX_PIPELINE_FLAG = {
+  BLEND_MODE_MASK: 0x0007,
+  MASK_CHECK: 1 << 3, // GP0(E6) bit 1: preserve pixels with mask bit = 1
+  FORCE_MASK: 1 << 4, // GP0(E6) bit 0: set mask bit = 1 on drawn pixels
+  OPAQUE_ONLY: 1 << 5, // Mode 2 pass 1: draw STP=0 texels only
+  SEMI_ONLY: 1 << 6, // Mode 2 pass 2: draw STP=1 texels only
+  DEPTH_TEST: 1 << 7, // Optional PGXP Z-buffer depth test (default 0 = painter's order)
+} as const;
+
+/** PSX texture source depth tags packed in vertex `attr.x` bits 9..=10. */
+export const PSX_TEX_DEPTH = {
+  CLUT4: 0,
+  CLUT8: 1,
+  DIRECT15: 2,
+  VIRTUAL_RTT: 3,
+} as const;
+
+/** Texture sampling flags inside `UploadTexture.flags` for SHADER_PSX_3D. */
+export const PSX_TEX_FLAG = {
+  REPEAT_U: 1 << 0,
+  REPEAT_V: 1 << 1,
+  LINEAR: 1 << 2,
+} as const;
+
+/**
+ * Packed integer primitive flags stored in SHADER_PSX_3D vertex `attr.x` (exact integer f32 <= 2^16).
+ * Shared bit-for-bit with Wave 2 `crates/systems/sys-psx`.
+ */
+export const PSX_3D_ATTR_BIT = {
+  TEXTURED: 1 << 0,
+  RAW_TEXTURE: 1 << 1,
+  SEMI_TRANSPARENT: 1 << 2,
+  SEMI_MODE_SHIFT: 3,
+  SEMI_MODE_MASK: 0b11 << 3,
+  DITHER: 1 << 5,
+  GOURAUD: 1 << 6,
+  CHECK_MASK: 1 << 7,
+  SET_MASK: 1 << 8,
+  TEX_DEPTH_SHIFT: 9,
+  TEX_DEPTH_MASK: 0b11 << 9,
+  ALPHA_TEST_DISCARD: 1 << 11,
+} as const;
+
+/** PSX GPU global control bits packed in Uniform Slot 0 `psx_flags` (offset 0..4). */
+export const PSX_3D_FLAG_BIT = {
+  PGXP_ENABLED: 1 << 0,
+  DITHER_ENABLED: 1 << 1,
+  TRUE_COLOR_24: 1 << 2,
+  MASK_CHECK: 1 << 3,
+  FORCE_MASK: 1 << 4,
+  TEXTURE_DISABLE: 1 << 5,
+  INTERLACED_BOB: 1 << 6,
+  OPAQUE_PASS_ONLY: 1 << 7,
+  SEMI_PASS_ONLY: 1 << 8,
+} as const;
+
+/** Exact PS1 4x4 hardware Bayer dither offset matrix (row-major, signed offsets in [-4, +3]). */
+export const PSX_BAYER_4X4_TABLE: readonly number[] = [
+  -4, 0, -3, 1,
+  2, -2, 3, -1,
+  -3, 1, -4, 0,
+  3, -1, 2, -2,
+];
 
 /**
  * CaptureVirtualRtt flags:
@@ -2529,6 +2616,696 @@ export function executePspGuCpuReference(
     pixels: primaryPixels,
     rttPool,
     rttDims,
+    slot0,
+    viewport,
+    scissor,
+    metrics: {
+      backend: "webgpu",
+      internalScale: scale,
+      targetWidth: width,
+      targetHeight: height,
+      commandCount,
+      passCount,
+      drawCalls,
+      trianglesSubmitted,
+      texturesUploaded,
+      textureCacheHits,
+      textureCacheSize: texCache.size,
+      rttCaptures,
+      rttBinds,
+      gpuMs: performance.now() - t0,
+    },
+  };
+}
+
+export interface Psx3dVertexAttrOptions {
+  textured?: boolean;
+  rawTexture?: boolean;
+  semiTransparent?: boolean;
+  semiMode?: 0 | 1 | 2 | 3;
+  dither?: boolean;
+  gouraud?: boolean;
+  checkMask?: boolean;
+  setMask?: boolean;
+  texDepth?: 0 | 1 | 2 | 3;
+  alphaTestDiscard?: boolean;
+}
+
+export interface PsxTexWindow {
+  readonly maskX: number; // 0..31 (steps of 8 texels)
+  readonly maskY: number; // 0..31 (steps of 8 texels)
+  readonly offsetX: number; // 0..31 (steps of 8 texels)
+  readonly offsetY: number; // 0..31 (steps of 8 texels)
+}
+
+export interface Psx3dUniformSlot0Data {
+  psxFlags: number;
+  texWindow: number; // GP0(E2) bits 0..19
+  internalScale: number; // 1..4
+  blendMode: number; // PSX_BLEND_MODE (0..4)
+  drawArea: [number, number, number, number]; // [x, y, w, h]
+  displayArea: [number, number, number, number]; // [x, y, dispW, dispH]
+  clearColor: [number, number, number, number];
+}
+
+export function packPsx3dVertexAttr(opts: Psx3dVertexAttrOptions): number {
+  let bits = 0;
+  if (opts.textured) bits |= PSX_3D_ATTR_BIT.TEXTURED;
+  if (opts.rawTexture) bits |= PSX_3D_ATTR_BIT.RAW_TEXTURE;
+  if (opts.semiTransparent) bits |= PSX_3D_ATTR_BIT.SEMI_TRANSPARENT;
+  bits |= ((opts.semiMode ?? 0) & 3) << PSX_3D_ATTR_BIT.SEMI_MODE_SHIFT;
+  if (opts.dither) bits |= PSX_3D_ATTR_BIT.DITHER;
+  if (opts.gouraud) bits |= PSX_3D_ATTR_BIT.GOURAUD;
+  if (opts.checkMask) bits |= PSX_3D_ATTR_BIT.CHECK_MASK;
+  if (opts.setMask) bits |= PSX_3D_ATTR_BIT.SET_MASK;
+  bits |= ((opts.texDepth ?? PSX_TEX_DEPTH.DIRECT15) & 3) << PSX_3D_ATTR_BIT.TEX_DEPTH_SHIFT;
+  if (opts.alphaTestDiscard ?? Boolean(opts.textured)) {
+    bits |= PSX_3D_ATTR_BIT.ALPHA_TEST_DISCARD;
+  }
+  return bits;
+}
+
+export function unpackPsx3dVertexAttr(rawAttrX: number): Required<Psx3dVertexAttrOptions> {
+  const bits = Math.max(0, Math.floor(rawAttrX + 0.5)) >>> 0;
+  return {
+    textured: (bits & PSX_3D_ATTR_BIT.TEXTURED) !== 0,
+    rawTexture: (bits & PSX_3D_ATTR_BIT.RAW_TEXTURE) !== 0,
+    semiTransparent: (bits & PSX_3D_ATTR_BIT.SEMI_TRANSPARENT) !== 0,
+    semiMode: (((bits >>> PSX_3D_ATTR_BIT.SEMI_MODE_SHIFT) & 3) as 0 | 1 | 2 | 3),
+    dither: (bits & PSX_3D_ATTR_BIT.DITHER) !== 0,
+    gouraud: (bits & PSX_3D_ATTR_BIT.GOURAUD) !== 0,
+    checkMask: (bits & PSX_3D_ATTR_BIT.CHECK_MASK) !== 0,
+    setMask: (bits & PSX_3D_ATTR_BIT.SET_MASK) !== 0,
+    texDepth: (((bits >>> PSX_3D_ATTR_BIT.TEX_DEPTH_SHIFT) & 3) as 0 | 1 | 2 | 3),
+    alphaTestDiscard: (bits & PSX_3D_ATTR_BIT.ALPHA_TEST_DISCARD) !== 0,
+  };
+}
+
+/** Packs GP0(E2) texture window parameters into bits 0..19 of `u0.tex_window`. */
+export function packPsxTexWindow(win: PsxTexWindow): number {
+  return (
+    ((win.maskX & 31) |
+      ((win.maskY & 31) << 5) |
+      ((win.offsetX & 31) << 10) |
+      ((win.offsetY & 31) << 15)) >>>
+    0
+  );
+}
+
+/** Unpacks bits 0..19 of `u0.tex_window` back into GP0(E2) mask/offset steps. */
+export function unpackPsxTexWindow(packed: number): PsxTexWindow {
+  const u = packed >>> 0;
+  return {
+    maskX: u & 31,
+    maskY: (u >>> 5) & 31,
+    offsetX: (u >>> 10) & 31,
+    offsetY: (u >>> 15) & 31,
+  };
+}
+
+/**
+ * Encodes a 16-bit PSX ABGR1555 texel into SHADER_PSX_3D RGBA8888 format:
+ * - `0x0000`: transparent black -> `[0, 0, 0, 0]` (discarded by alpha-test)
+ * - non-zero with bit 15 (`STP`) = 0: opaque texel -> `[r8, g8, b8, 128]`
+ * - any texel with bit 15 (`STP`) = 1 (incl. `0x8000`): STP-enabled -> `[r8, g8, b8, 255]`
+ */
+export function encodePsxTexel15ToRgba8(texel15: number): [number, number, number, number] {
+  const v = texel15 & 0xffff;
+  if (v === 0) {
+    return [0, 0, 0, 0];
+  }
+  const r5 = v & 31;
+  const g5 = (v >>> 5) & 31;
+  const b5 = (v >>> 10) & 31;
+  const stp = (v & 0x8000) !== 0;
+  const expand = (c5: number): number => (c5 << 3) | (c5 >>> 2);
+  return [expand(r5), expand(g5), expand(b5), stp ? 255 : 128];
+}
+
+export function createDefaultPsx3dSlot0(
+  internalScale: 1 | 2 | 3 | 4 = 1,
+  dispWidth = PSX_3D_BASE_WIDTH,
+  dispHeight = PSX_3D_BASE_HEIGHT,
+): Psx3dUniformSlot0Data {
+  const w = Math.max(PSX_3D_MIN_WIDTH, Math.min(PSX_3D_MAX_WIDTH, dispWidth | 0));
+  const h = Math.max(PSX_3D_MIN_HEIGHT, Math.min(PSX_3D_MAX_HEIGHT, dispHeight | 0));
+  return {
+    psxFlags: PSX_3D_FLAG_BIT.PGXP_ENABLED | PSX_3D_FLAG_BIT.DITHER_ENABLED,
+    texWindow: 0,
+    internalScale,
+    blendMode: PSX_BLEND_MODE.OPAQUE,
+    drawArea: [0, 0, w, h],
+    displayArea: [0, 0, w, h],
+    clearColor: [0, 0, 0, 1],
+  };
+}
+
+export function packPsx3dUniformSlot0(
+  slot0: Psx3dUniformSlot0Data,
+  out = new Uint8Array(PSX_3D_UNIFORM_SLOT0_BYTES),
+): Uint8Array {
+  const view = new DataView(out.buffer, out.byteOffset, PSX_3D_UNIFORM_SLOT0_BYTES);
+  view.setUint32(0, slot0.psxFlags >>> 0, true);
+  view.setUint32(4, slot0.texWindow & 0x000fffff, true);
+  view.setUint32(8, Math.max(1, Math.min(4, slot0.internalScale | 0)) >>> 0, true);
+  view.setUint32(12, Math.max(0, Math.min(4, slot0.blendMode | 0)) >>> 0, true);
+  const writeVec4 = (offset: number, v: readonly [number, number, number, number]): void => {
+    view.setFloat32(offset, v[0], true);
+    view.setFloat32(offset + 4, v[1], true);
+    view.setFloat32(offset + 8, v[2], true);
+    view.setFloat32(offset + 12, v[3], true);
+  };
+  writeVec4(16, slot0.drawArea);
+  writeVec4(32, slot0.displayArea);
+  writeVec4(48, slot0.clearColor);
+  return out;
+}
+
+export function unpackPsx3dUniformSlot0(bytes: Uint8Array): Psx3dUniformSlot0Data {
+  if (bytes.byteLength < PSX_3D_UNIFORM_SLOT0_BYTES) {
+    return createDefaultPsx3dSlot0(1);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, PSX_3D_UNIFORM_SLOT0_BYTES);
+  const readVec4 = (offset: number): [number, number, number, number] => [
+    view.getFloat32(offset, true),
+    view.getFloat32(offset + 4, true),
+    view.getFloat32(offset + 8, true),
+    view.getFloat32(offset + 12, true),
+  ];
+  const rawScale = view.getUint32(8, true);
+  return {
+    psxFlags: view.getUint32(0, true),
+    texWindow: view.getUint32(4, true) & 0x000fffff,
+    internalScale: Math.max(1, Math.min(4, rawScale || 1)),
+    blendMode: Math.max(0, Math.min(4, view.getUint32(12, true))),
+    drawArea: readVec4(16),
+    displayArea: readVec4(32),
+    clearColor: readVec4(48),
+  };
+}
+
+/** Maps PSX Virtual VRAM `render_target_id` (`1..=8`) cleanly into 0-based pool index (`0..=7`). */
+export function resolvePsxRttSlotIndex(rttId: number): number {
+  if (rttId >= 1 && rttId <= PSX_VIRTUAL_RTT_POOL_SIZE) {
+    return rttId - 1;
+  }
+  return Math.max(0, rttId % PSX_VIRTUAL_RTT_POOL_SIZE);
+}
+
+/**
+ * Probes a `WGP1` `SHADER_PSX_3D` stream for its active 1x `displayArea` (`256..640` × `240..480`),
+ * defaulting cleanly to `320×240` when no Slot 0 uniform precedes the pass.
+ */
+export function detectPsxDisplayDimensions(
+  bytes: Uint8Array,
+): { readonly width: number; readonly height: number } {
+  for (const cmd of iterateGpuCommands(bytes)) {
+    if (cmd.opcode === GpuCommandOpcode.SetUniforms && cmd.slot === 0) {
+      if (cmd.data.byteLength >= PSX_3D_UNIFORM_SLOT0_BYTES) {
+        const s0 = unpackPsx3dUniformSlot0(cmd.data);
+        const w = Math.round(s0.displayArea[2]);
+        const h = Math.round(s0.displayArea[3]);
+        if (w >= PSX_3D_MIN_WIDTH && w <= PSX_3D_MAX_WIDTH && h >= PSX_3D_MIN_HEIGHT && h <= PSX_3D_MAX_HEIGHT) {
+          return { width: w, height: h };
+        }
+      }
+    }
+  }
+  return { width: PSX_3D_BASE_WIDTH, height: PSX_3D_BASE_HEIGHT };
+}
+
+export interface CpuReferencePsx3dResult {
+  readonly width: number;
+  readonly height: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
+  readonly internalScale: 1 | 2 | 3 | 4;
+  readonly pixels: Uint8Array;
+  readonly maskBuffer: Uint8Array;
+  readonly rttPool: ReadonlyArray<Uint8Array | null>;
+  readonly slot0: Psx3dUniformSlot0Data;
+  readonly viewport: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  readonly scissor: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  readonly metrics: Gpu3dExecutionMetrics;
+}
+
+function samplePsxCpuTex(
+  tex: CpuRefTexture,
+  uIn: number,
+  vIn: number,
+  texWindow: number,
+): [number, number, number, number] {
+  const maskX = texWindow & 31;
+  const maskY = (texWindow >>> 5) & 31;
+  const offX = (texWindow >>> 10) & 31;
+  const offY = (texWindow >>> 15) & 31;
+
+  let sampleU = uIn;
+  let sampleV = vIn;
+  if (maskX !== 0 || maskY !== 0) {
+    const uPx = Math.floor(uIn * tex.width) & 255;
+    const vPx = Math.floor(vIn * tex.height) & 255;
+    const uWin = (uPx & (~(maskX * 8) & 255)) | ((offX & maskX) * 8);
+    const vWin = (vPx & (~(maskY * 8) & 255)) | ((offY & maskY) * 8);
+    sampleU = (uWin + 0.5) / Math.max(1, tex.width);
+    sampleV = (vWin + 0.5) / Math.max(1, tex.height);
+  }
+
+  const wrap = (c: number, repeat: boolean): number => {
+    if (repeat) return c - Math.floor(c);
+    return Math.max(0, Math.min(0.999999, c));
+  };
+  const u = wrap(sampleU, (tex.texFlags & PSX_TEX_FLAG.REPEAT_U) !== 0);
+  const v = wrap(sampleV, (tex.texFlags & PSX_TEX_FLAG.REPEAT_V) !== 0);
+  const tx = Math.max(0, Math.min(tex.width - 1, Math.floor(u * tex.width)));
+  const ty = Math.max(0, Math.min(tex.height - 1, Math.floor(v * tex.height)));
+  const off = (ty * tex.width + tx) * 4;
+  return [
+    (tex.rgba[off] ?? 255) / 255,
+    (tex.rgba[off + 1] ?? 255) / 255,
+    (tex.rgba[off + 2] ?? 255) / 255,
+    (tex.rgba[off + 3] ?? 255) / 255,
+  ];
+}
+
+/**
+ * Deterministic CPU reference implementation of the locked `WGP1` `SHADER_PSX_3D` pipeline
+ * (`ShaderPipelineId.Psx3d = 3`, 48-byte vertex stride, 64-byte Uniform Slot 0, dynamic
+ * `256x240`..`640x480` scaled `1x-4x`, PGXP perspective vs affine interpolation, flat/Gouraud,
+ * texture window mask/offset, `tex * color * 2.0` modulation, 4 PSX semi-transparency blend modes,
+ * transparent black `0x0000` discard, mask bit check/set, 4x4 PSX Bayer dithering, and 1 MiB VRAM
+ * Virtual RTT pool). Mirrors `psx_3d.wgsl` and `psx_3d.glsl` identically for PSNR parity testing.
+ */
+export function executePsx3dCpuReference(
+  cmdBytes: Uint8Array,
+  internalScale: 1 | 2 | 3 | 4 = 1,
+): CpuReferencePsx3dResult {
+  const t0 = performance.now();
+  const scale = (Math.max(1, Math.min(4, internalScale | 0)) as 1 | 2 | 3 | 4);
+  const disp = detectPsxDisplayDimensions(cmdBytes);
+  const width = disp.width * scale;
+  const height = disp.height * scale;
+  const primaryPixels = new Uint8Array(width * height * 4);
+  const depthBuf = new Float32Array(width * height).fill(1.0);
+  const maskBuffer = new Uint8Array(width * height);
+  const rttPool: Array<Uint8Array | null> = Array.from(
+    { length: PSX_VIRTUAL_RTT_POOL_SIZE },
+    () => null,
+  );
+  const texCache = new TextureHashCache<CpuRefTexture>(256);
+
+  let slot0 = createDefaultPsx3dSlot0(scale, disp.width, disp.height);
+  let viewport = { x: 0, y: 0, width, height };
+  let scissor = { x: 0, y: 0, width, height };
+  let activeTex: CpuRefTexture | null = null;
+  let activeTargetPixels: Uint8Array = primaryPixels;
+  let activeRenderTargetId = 0;
+  let activePipelineFlags = 0;
+  let verticesF32: Float32Array = new Float32Array(0);
+  let vertexStrideFloats = 12;
+  let indicesU16: Uint16Array | null = null;
+  let indicesU32: Uint32Array | null = null;
+
+  let commandCount = 0;
+  let passCount = 0;
+  let drawCalls = 0;
+  let trianglesSubmitted = 0;
+  let texturesUploaded = 0;
+  let textureCacheHits = 0;
+  let rttCaptures = 0;
+  let rttBinds = 0;
+
+  const ensureRttBuffer = (rttIdx: number): Uint8Array => {
+    let buf = rttPool[rttIdx];
+    if (!buf) {
+      buf = new Uint8Array(width * height * 4);
+      rttPool[rttIdx] = buf;
+    }
+    return buf;
+  };
+
+  const rasterizeTri = (i0: number, i1: number, i2: number): void => {
+    const pgxpOn = (slot0.psxFlags & PSX_3D_FLAG_BIT.PGXP_ENABLED) !== 0;
+    const readV = (idx: number) => {
+      const base = idx * vertexStrideFloats;
+      if (base + 11 >= verticesF32.length) return null;
+      const cx = verticesF32[base]!;
+      const cy = verticesF32[base + 1]!;
+      const cz = verticesF32[base + 2]!;
+      const rawW = verticesF32[base + 3]!;
+      const safeW = Math.abs(rawW) < 1e-5 ? 1.0 : rawW;
+      const ndcX = cx / safeW;
+      const ndcY = cy / safeW;
+      const ndcZ = (cz / safeW + 1.0) * 0.5;
+      const invW = pgxpOn ? 1.0 / safeW : 1.0;
+      return {
+        sx: viewport.x + (ndcX * 0.5 + 0.5) * viewport.width,
+        sy: viewport.y + (0.5 - ndcY * 0.5) * viewport.height,
+        z: ndcZ,
+        invW,
+        r: verticesF32[base + 4]!,
+        g: verticesF32[base + 5]!,
+        b: verticesF32[base + 6]!,
+        a: verticesF32[base + 7]!,
+        u: verticesF32[base + 8]!,
+        v: verticesF32[base + 9]!,
+        flags: Math.max(0, Math.floor(verticesF32[base + 10]! + 0.5)) >>> 0,
+      };
+    };
+
+    const v0 = readV(i0);
+    const v1 = readV(i1);
+    const v2 = readV(i2);
+    if (!v0 || !v1 || !v2) return;
+
+    const area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+    if (Math.abs(area) < 1e-5) return;
+    const invArea = 1 / area;
+
+    const minX = Math.max(scissor.x, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
+    const maxX = Math.min(scissor.x + scissor.width - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
+    const minY = Math.max(scissor.y, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
+    const maxY = Math.min(scissor.y + scissor.height - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+
+    const flags = v0.flags;
+    const vTextured = (flags & PSX_3D_ATTR_BIT.TEXTURED) !== 0;
+    const rawTex = (flags & PSX_3D_ATTR_BIT.RAW_TEXTURE) !== 0;
+    const vSemi = (flags & PSX_3D_ATTR_BIT.SEMI_TRANSPARENT) !== 0;
+    const vDither = (flags & PSX_3D_ATTR_BIT.DITHER) !== 0;
+    const alphaTestDiscard = (flags & PSX_3D_ATTR_BIT.ALPHA_TEST_DISCARD) !== 0;
+    const texEnabled = vTextured && (slot0.psxFlags & PSX_3D_FLAG_BIT.TEXTURE_DISABLE) === 0;
+    const trueColor24 = (slot0.psxFlags & PSX_3D_FLAG_BIT.TRUE_COLOR_24) !== 0;
+    const ditherOn = !trueColor24 && (slot0.psxFlags & PSX_3D_FLAG_BIT.DITHER_ENABLED) !== 0 && vDither;
+    const maskCheck =
+      (activePipelineFlags & PSX_PIPELINE_FLAG.MASK_CHECK) !== 0 ||
+      (slot0.psxFlags & PSX_3D_FLAG_BIT.MASK_CHECK) !== 0 ||
+      (flags & PSX_3D_ATTR_BIT.CHECK_MASK) !== 0;
+    const forceMask =
+      (activePipelineFlags & PSX_PIPELINE_FLAG.FORCE_MASK) !== 0 ||
+      (slot0.psxFlags & PSX_3D_FLAG_BIT.FORCE_MASK) !== 0 ||
+      (flags & PSX_3D_ATTR_BIT.SET_MASK) !== 0;
+    const depthTestOn = (activePipelineFlags & PSX_PIPELINE_FLAG.DEPTH_TEST) !== 0;
+    const opaquePassOnly =
+      (activePipelineFlags & PSX_PIPELINE_FLAG.OPAQUE_ONLY) !== 0 ||
+      (slot0.psxFlags & PSX_3D_FLAG_BIT.OPAQUE_PASS_ONLY) !== 0;
+    const semiPassOnly =
+      (activePipelineFlags & PSX_PIPELINE_FLAG.SEMI_ONLY) !== 0 ||
+      (slot0.psxFlags & PSX_3D_FLAG_BIT.SEMI_PASS_ONLY) !== 0;
+    const activeBlend =
+      (activePipelineFlags & PSX_PIPELINE_FLAG.BLEND_MODE_MASK) !== 0
+        ? (activePipelineFlags & PSX_PIPELINE_FLAG.BLEND_MODE_MASK)
+        : slot0.blendMode;
+
+    for (let py = minY; py <= maxY; py++) {
+      if (py < 0 || py >= height) continue;
+      for (let px = minX; px <= maxX; px++) {
+        if (px < 0 || px >= width) continue;
+        const cx = px + 0.5;
+        const cy = py + 0.5;
+        const b0 = ((v1.sx - cx) * (v2.sy - cy) - (v2.sx - cx) * (v1.sy - cy)) * invArea;
+        const b1 = ((v2.sx - cx) * (v0.sy - cy) - (v0.sx - cx) * (v2.sy - cy)) * invArea;
+        const b2 = 1 - b0 - b1;
+        if (b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4) continue;
+
+        const pidx = py * width + px;
+        if (maskCheck && maskBuffer[pidx] !== 0) continue;
+
+        const z = b0 * v0.z + b1 * v1.z + b2 * v2.z;
+        if (depthTestOn && z > depthBuf[pidx]!) continue;
+
+        // Perspective-correct (PGXP) vs affine (authentic PS1) attribute interpolation
+        let w0 = b0;
+        let w1 = b1;
+        let w2 = b2;
+        if (pgxpOn) {
+          const p0 = b0 * v0.invW;
+          const p1 = b1 * v1.invW;
+          const p2 = b2 * v2.invW;
+          const invSum = 1.0 / Math.max(1e-7, p0 + p1 + p2);
+          w0 = p0 * invSum;
+          w1 = p1 * invSum;
+          w2 = p2 * invSum;
+        }
+
+        const cr = Math.max(0, Math.min(1, w0 * v0.r + w1 * v1.r + w2 * v2.r));
+        const cg = Math.max(0, Math.min(1, w0 * v0.g + w1 * v1.g + w2 * v2.g));
+        const cb = Math.max(0, Math.min(1, w0 * v0.b + w1 * v1.b + w2 * v2.b));
+        const u = w0 * v0.u + w1 * v1.u + w2 * v2.u;
+        const v = w0 * v0.v + w1 * v1.v + w2 * v2.v;
+
+        let r = cr;
+        let g = cg;
+        let b = cb;
+        let isStp = true;
+
+        if (texEnabled) {
+          const tex = activeTex ? samplePsxCpuTex(activeTex, u, v, slot0.texWindow) : [1, 1, 1, 1];
+          if (alphaTestDiscard && tex[3]! < 0.05) continue;
+          isStp = tex[3]! >= 0.75;
+          if (rawTex) {
+            r = tex[0]!;
+            g = tex[1]!;
+            b = tex[2]!;
+          } else {
+            r = Math.max(0, Math.min(1, tex[0]! * cr * 2.0));
+            g = Math.max(0, Math.min(1, tex[1]! * cg * 2.0));
+            b = Math.max(0, Math.min(1, tex[2]! * cb * 2.0));
+          }
+        }
+
+        if (!trueColor24) {
+          if (ditherOn) {
+            const dx = Math.floor(px / scale) & 3;
+            const dy = Math.floor(py / scale) & 3;
+            const ditherOff = PSX_BAYER_4X4_TABLE[(dy << 2) | dx]!;
+            const applyDither = (ch: number): number => {
+              const c8 = Math.max(0, Math.min(255, Math.floor(ch * 255.0 + 0.5) + ditherOff));
+              return Math.floor(c8 / 8.0) / 31.0;
+            };
+            r = applyDither(r);
+            g = applyDither(g);
+            b = applyDither(b);
+          } else {
+            r = Math.floor(Math.max(0, Math.min(1, r)) * 31.0 + 0.5) / 31.0;
+            g = Math.floor(Math.max(0, Math.min(1, g)) * 31.0 + 0.5) / 31.0;
+            b = Math.floor(Math.max(0, Math.min(1, b)) * 31.0 + 0.5) / 31.0;
+          }
+        }
+
+        const pixelSemi = vSemi && isStp;
+        if (opaquePassOnly && pixelSemi) continue;
+        if (semiPassOnly && !pixelSemi) continue;
+
+        if (depthTestOn) {
+          depthBuf[pidx] = z;
+        }
+        if (forceMask) {
+          maskBuffer[pidx] = 1;
+        }
+
+        const off = pidx * 4;
+        const dr = (activeTargetPixels[off] ?? 0) / 255;
+        const dg = (activeTargetPixels[off + 1] ?? 0) / 255;
+        const db = (activeTargetPixels[off + 2] ?? 0) / 255;
+        let outR = r;
+        let outG = g;
+        let outB = b;
+
+        if (pixelSemi && activeBlend !== PSX_BLEND_MODE.OPAQUE) {
+          if (activeBlend === PSX_BLEND_MODE.HALF_ADD) {
+            outR = 0.5 * dr + 0.5 * r;
+            outG = 0.5 * dg + 0.5 * g;
+            outB = 0.5 * db + 0.5 * b;
+          } else if (activeBlend === PSX_BLEND_MODE.ADD) {
+            outR = dr + r;
+            outG = dg + g;
+            outB = db + b;
+          } else if (activeBlend === PSX_BLEND_MODE.SUBTRACT) {
+            outR = dr - r;
+            outG = dg - g;
+            outB = db - b;
+          } else {
+            outR = dr + 0.25 * r;
+            outG = dg + 0.25 * g;
+            outB = db + 0.25 * b;
+          }
+        }
+
+        activeTargetPixels[off] = Math.round(Math.max(0, Math.min(1, outR)) * 255);
+        activeTargetPixels[off + 1] = Math.round(Math.max(0, Math.min(1, outG)) * 255);
+        activeTargetPixels[off + 2] = Math.round(Math.max(0, Math.min(1, outB)) * 255);
+        activeTargetPixels[off + 3] = 255;
+      }
+    }
+  };
+
+  for (const cmd of iterateGpuCommands(cmdBytes)) {
+    commandCount++;
+    switch (cmd.opcode) {
+      case GpuCommandOpcode.BeginPass: {
+        passCount++;
+        activeRenderTargetId = cmd.renderTargetId;
+        if (cmd.renderTargetId >= 1 && cmd.renderTargetId <= PSX_VIRTUAL_RTT_POOL_SIZE) {
+          activeTargetPixels = ensureRttBuffer(cmd.renderTargetId - 1);
+        } else {
+          activeTargetPixels = primaryPixels;
+        }
+        if ((cmd.clearFlags & 1) !== 0) {
+          const r = cmd.clearRgba & 0xff;
+          const g = (cmd.clearRgba >>> 8) & 0xff;
+          const b = (cmd.clearRgba >>> 16) & 0xff;
+          const a = (cmd.clearRgba >>> 24) & 0xff;
+          for (let i = 0; i < activeTargetPixels.length; i += 4) {
+            activeTargetPixels[i] = r;
+            activeTargetPixels[i + 1] = g;
+            activeTargetPixels[i + 2] = b;
+            activeTargetPixels[i + 3] = a;
+          }
+        }
+        if ((cmd.clearFlags & 2) !== 0) {
+          depthBuf.fill(cmd.clearDepth);
+          maskBuffer.fill(0);
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindPipeline: {
+        activePipelineFlags = cmd.flags;
+        slot0.blendMode = cmd.flags & PSX_PIPELINE_FLAG.BLEND_MODE_MASK;
+        break;
+      }
+      case GpuCommandOpcode.SetViewport:
+        viewport = {
+          x: Math.round(cmd.x * scale),
+          y: Math.round(cmd.y * scale),
+          width: Math.max(1, Math.round(cmd.width * scale)),
+          height: Math.max(1, Math.round(cmd.height * scale)),
+        };
+        break;
+      case GpuCommandOpcode.SetScissor:
+        scissor = {
+          x: cmd.x * scale,
+          y: cmd.y * scale,
+          width: cmd.width * scale,
+          height: cmd.height * scale,
+        };
+        break;
+      case GpuCommandOpcode.UploadTexture: {
+        const existing = texCache.get(cmd.contentHash);
+        if (existing) {
+          textureCacheHits++;
+        } else {
+          texturesUploaded++;
+          texCache.set(cmd.contentHash, {
+            width: Math.max(1, cmd.width),
+            height: Math.max(1, cmd.height),
+            texFlags: cmd.texFlags,
+            rgba: new Uint8Array(cmd.data),
+          });
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindTexture:
+        activeTex = texCache.get(cmd.contentHash) ?? null;
+        break;
+      case GpuCommandOpcode.SetUniforms:
+        if (cmd.slot === 0) {
+          slot0 = unpackPsx3dUniformSlot0(cmd.data);
+          slot0.internalScale = scale;
+        }
+        break;
+      case GpuCommandOpcode.UploadVertices: {
+        vertexStrideFloats = Math.max(12, Math.floor(cmd.strideBytes / 4));
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        verticesF32 = new Float32Array(aligned.buffer, 0, Math.floor(aligned.byteLength / 4));
+        break;
+      }
+      case GpuCommandOpcode.UploadIndices: {
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        if (cmd.indexFormat === GpuIndexFormat.Uint32) {
+          indicesU32 = new Uint32Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU16 = null;
+        } else {
+          indicesU16 = new Uint16Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU32 = null;
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawArrays: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i += 3) {
+            rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i++) {
+            rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawIndexed: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
+        const getIdx = (pos: number): number =>
+          (indicesU32 ? (indicesU32[pos] ?? 0) : (indicesU16?.[pos] ?? 0)) + cmd.baseVertex;
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.indexCount; i += 3) {
+            rasterizeTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.indexCount; i++) {
+            rasterizeTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.CaptureVirtualRtt: {
+        rttCaptures++;
+        const rttIdx = resolvePsxRttSlotIndex(cmd.rttId);
+        const srcBuf =
+          activeRenderTargetId >= 1 && activeRenderTargetId <= PSX_VIRTUAL_RTT_POOL_SIZE
+            ? ensureRttBuffer(activeRenderTargetId - 1)
+            : primaryPixels;
+        const dstBuf = ensureRttBuffer(rttIdx);
+        if (dstBuf !== srcBuf) {
+          dstBuf.set(srcBuf);
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindVirtualRtt: {
+        rttBinds++;
+        const rttIdx = resolvePsxRttSlotIndex(cmd.rttId);
+        const captured = rttPool[rttIdx];
+        if (captured) {
+          activeTex = { width, height, texFlags: 0, rgba: captured };
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return {
+    width,
+    height,
+    displayWidth: disp.width,
+    displayHeight: disp.height,
+    internalScale: scale,
+    pixels: primaryPixels,
+    maskBuffer,
+    rttPool,
     slot0,
     viewport,
     scissor,

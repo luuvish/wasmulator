@@ -218,12 +218,14 @@ interface GPUBlendComponent {
   dstFactor?: string;
 }
 
+interface GPUBlendState {
+  color: GPUBlendComponent;
+  alpha: GPUBlendComponent;
+}
+
 interface GPUColorTargetState {
   format: GPUTextureFormat;
-  blend?: {
-    color: GPUBlendComponent;
-    alpha: GPUBlendComponent;
-  };
+  blend?: GPUBlendState;
   writeMask?: number;
 }
 
@@ -328,6 +330,7 @@ interface GPURenderPassEncoder {
   setIndexBuffer?(buffer: GPUBuffer, indexFormat: "uint16" | "uint32", offset?: number, size?: number): void;
   setViewport(x: number, y: number, width: number, height: number, minDepth: number, maxDepth: number): void;
   setScissorRect?(x: number, y: number, width: number, height: number): void;
+  setStencilReference?(reference: number): void;
   draw(vertexCount: number, instanceCount?: number, firstVertex?: number, firstInstance?: number): void;
   drawIndexed?(
     indexCount: number,

@@ -20,6 +20,7 @@ import {
   type MovieStats,
   type Nds3dScale,
   type Psp3dScale,
+  type Psx3dScale,
   type SystemSlug,
   type TransportMode,
 } from "../abi/types.js";
@@ -62,6 +63,12 @@ import {
   getPspRuntimeConfig,
   pollCorePspUtilityDialog,
 } from "./psp-control.js";
+import {
+  dispatchPsxControlMessage,
+  getPsxRuntimeConfig,
+  swapPsxDiscBytes,
+  swapPsxDiscDevice,
+} from "./psx-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 
 const workerScope = self as unknown as WorkerGlobalScopeLike;
@@ -144,6 +151,12 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     } else {
       pspMpegPrefetcher.reset();
     }
+  } else if (core.descriptor.slug === "psx") {
+    const curOpts = core.getPsxVideoOptions?.();
+    if (curOpts) {
+      activeScale3d = curOpts.resolutionScale;
+    }
+    pspMpegPrefetcher?.reset();
   } else {
     pspMpegPrefetcher?.reset();
   }
@@ -170,6 +183,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     pspConfig: getPspRuntimeConfig(core),
     gbaConfig: getGbaRuntimeConfig(core),
     gbConfig: getGbRuntimeConfig(core),
+    psxConfig: getPsxRuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     cassetteStatus: core.getCassetteStatus?.(),
@@ -547,6 +561,91 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-psx-region":
+    case "set-psx-video-options":
+    case "set-psx-controller-mode": {
+      if (msg.type === "set-psx-video-options") {
+        activeScale3d = (Math.max(1, Math.min(4, msg.options.resolutionScale | 0)) as Psx3dScale);
+      }
+      if (!core) return;
+      const result = dispatchPsxControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "psx-swap-disc": {
+      if (!core) return;
+      try {
+        if (msg.pinnedKey) {
+          const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
+          if (syncHandle) {
+            const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, false);
+            const swapped = swapPsxDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "psx-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+            break;
+          }
+        }
+        if (msg.file) {
+          const strategy = selectMediaBackingStrategy(msg.file.size);
+          if (strategy === "memory") {
+            const bytes = new Uint8Array(await msg.file.arrayBuffer());
+            const swapped = swapPsxDiscBytes(core, blockStorage, msg.name, bytes);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "psx-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          } else {
+            const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
+            const swapped = swapPsxDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "psx-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          }
+        } else if (msg.bytes) {
+          const swapped = swapPsxDiscBytes(core, blockStorage, msg.name, msg.bytes);
+          activeMediaBacking = swapped.backing;
+          post({
+            type: "psx-disc-swapped",
+            name: swapped.name,
+            backing: swapped.backing,
+            byteLength: swapped.byteLength,
+          });
+        }
+      } catch (err) {
+        if (isOpfsLockError(err)) {
+          post({
+            type: "opfs-lock-error",
+            resourceKey: `pinned/${msg.pinnedKey ?? msg.name}`,
+            reason: "OPFS SyncAccessHandle locked by another tab (NoModificationAllowedError).",
+          });
+          return;
+        }
+        post({
+          type: "error",
+          message: `Failed to hot-swap disc '${msg.name}': ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      break;
+    }
+
     case "set-msx-profile": {
       if (!core) return;
       core.setMsxProfile?.(msg.profile, msg.region);
@@ -721,6 +820,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           gpuCmdBytes: presented.gpuCmdBytes,
           nds3dScale: presented.nds3dScale,
           psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
+          psx3dScale: core.descriptor.slug === "psx" ? (activeScale3d as Psx3dScale) : undefined,
           pspUtilityDialog,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
@@ -816,6 +916,12 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       activeScale3d = msg.calibration.scale3d;
       core?.setNds3dScale?.(activeScale3d);
       core?.setPsp3dScale?.(activeScale3d as Psp3dScale);
+      if (core?.descriptor.slug === "psx" && core.getPsxVideoOptions && core.setPsxVideoOptions) {
+        const cur = core.getPsxVideoOptions();
+        if (cur.resolutionScale !== activeScale3d) {
+          core.setPsxVideoOptions({ ...cur, resolutionScale: activeScale3d as Psx3dScale });
+        }
+      }
       const effectiveCalibration = resolveRendererCalibration(
         core?.descriptor.slug ?? "nes",
         msg.calibration,

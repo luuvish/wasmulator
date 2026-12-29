@@ -10,6 +10,7 @@ import {
   GBA_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
+  PSX_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
   type FirmwareSlotDescriptor,
@@ -19,6 +20,8 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type PsxControllerMode,
+  type PsxRegion,
   type SnesRegion,
   type SystemSlug,
 } from "../../abi/types.js";
@@ -34,6 +37,7 @@ import {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPspFirmwareStatus,
+  formatPsxFirmwareStatus,
   formatSnesDspFirmwareStatus,
 } from "../shell-policy.js";
 
@@ -62,6 +66,8 @@ export interface StoragePanelState {
   msxExpansionAudio: MsxExpansionAudioConfig;
   snesRegion: SnesRegion | null;
   gbProfile?: GbHardwareProfile | null;
+  psxRegion?: PsxRegion | null;
+  psxControllerMode?: PsxControllerMode | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -101,6 +107,8 @@ export class WmulStoragePanelElement extends HTMLElement {
     msxExpansionAudio: { ...DEFAULT_MSX_EXPANSION_AUDIO },
     snesRegion: null,
     gbProfile: null,
+    psxRegion: null,
+    psxControllerMode: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -128,6 +136,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isPsp = this.state.systemSlug === "psp";
     const isGba = this.state.systemSlug === "gba";
     const isGb = this.state.systemSlug === "gb";
+    const isPsx = this.state.systemSlug === "psx";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -142,6 +151,9 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const gbFwStatus = isGb
       ? formatGbFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const psxFwStatus = isPsx
+      ? formatPsxFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -324,6 +336,43 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const psxRegionVal = this.state.psxRegion ?? "auto";
+    const psxCtrlVal = this.state.psxControllerMode ?? "dualshock";
+    const psxConfigHtml =
+      isPsx && psxFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="psx-config-card">
+            <h4>PSX Disc Swap, Memory Cards &amp; BIOS</h4>
+            <div class="wmul-field">
+              <label for="wmul-psx-storage-region">Video Region</label>
+              <select id="wmul-psx-storage-region" class="wmul-select" data-el="psx-storage-region">
+                <option value="auto" ${psxRegionVal === "auto" ? "selected" : ""}>Auto (Disc Header)</option>
+                <option value="ntsc" ${psxRegionVal === "ntsc" ? "selected" : ""}>NTSC (59.94 Hz)</option>
+                <option value="pal" ${psxRegionVal === "pal" ? "selected" : ""}>PAL (50.00 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-psx-controller-mode">Controller Mode</label>
+              <select id="wmul-psx-controller-mode" class="wmul-select" data-el="psx-controller-mode">
+                <option value="dualshock" ${psxCtrlVal === "dualshock" ? "selected" : ""}>DualShock (Dual Analog + Rumble)</option>
+                <option value="digital" ${psxCtrlVal === "digital" ? "selected" : ""}>Digital Pad (Classic)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${psxFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="psx-hle-badge" role="status">
+              ${escapeHtml(psxFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(psxFwStatus.noticeText)}</p>
+            <div class="wmul-row wmul-mt">
+              <label class="wmul-btn wmul-btn--accent" data-el="psx-swap-disc-btn">
+                Hot-Swap Disc (.cue/.chd/.iso/.bin)
+                <input type="file" hidden accept=".cue,.chd,.iso,.bin,.psexe,.psx,.m3u" data-el="psx-disc-swap-input" />
+              </label>
+            </div>
+            <p class="wmul-hint wmul-mt">Discs &gt;64 MiB stream instantaneously via Worker <code>FileReaderSync</code> (0s copy, optional Pin to OPFS). Dual <code>128 KiB</code> Memory Cards (<code>mc0</code> / <code>mc1</code>) auto-flush to OPFS.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -341,7 +390,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)) ||
                   (isNds && slot.slotId === NDS_MEDIA_SLOT.SAVE_BACKUP && Boolean(this.state.mediaName)) ||
                   (isGba && slot.slotId === GBA_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
-                  (isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && Boolean(this.state.mediaName)));
+                  (isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && Boolean(this.state.mediaName)) ||
+                  (isPsx && (slot.slotId === PSX_MEDIA_SLOT.MC0 || slot.slotId === PSX_MEDIA_SLOT.MC1)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${mounted.writable ? (mounted.dirty ? " · Dirty" : " · Writable") : ""}`
                 : isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && this.state.mediaName
@@ -352,6 +402,10 @@ export class WmulStoragePanelElement extends HTMLElement {
                       ? `Auto OPFS Cartridge Save (${slot.extensions.join(", ")})`
                       : isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && this.state.mediaName
                         ? `Auto OPFS Battery RAM + MBC3 RTC (${slot.extensions.join(", ")})`
+                        : isPsx && slot.slotId === PSX_MEDIA_SLOT.MC0
+                          ? `Auto OPFS 128 KiB Memory Card 1 (mc0 · .mcr)`
+                          : isPsx && slot.slotId === PSX_MEDIA_SLOT.MC1
+                            ? `Auto OPFS 128 KiB Memory Card 2 (mc1 · .mcr)`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -499,6 +553,16 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const psxFwNoticeHtml =
+      isPsx && psxFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${psxFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="psx-fw-hle-notice" role="status">
+            ${escapeHtml(psxFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(psxFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -541,6 +605,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${pspConfigHtml}
         ${gbaConfigHtml}
         ${gbConfigHtml}
+        ${psxConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -576,6 +641,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${ndsFwNoticeHtml}
         ${gbaFwNoticeHtml}
         ${gbFwNoticeHtml}
+        ${psxFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -612,6 +678,24 @@ export class WmulStoragePanelElement extends HTMLElement {
     this.querySelector<HTMLSelectElement>('[data-el="gb-storage-profile"]')?.addEventListener("change", (ev) => {
       const profile = (ev.target as HTMLSelectElement).value as GbHardwareProfile;
       this.emit("wmul:gb-profile-change", { profile });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="psx-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as PsxRegion;
+      this.emit("wmul:psx-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="psx-controller-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as PsxControllerMode;
+      this.emit("wmul:psx-controller-mode-change", { mode });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="psx-disc-swap-input"]')?.addEventListener("change", (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const file = input.files?.[0];
+      if (!file) return;
+      this.emit("wmul:psx-disc-swap", { file });
+      input.value = "";
     });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {

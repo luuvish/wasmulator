@@ -7,12 +7,13 @@ import { createSystemDescriptor } from "../abi/mock-core.js";
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   detectMediaSlotForFilename,
-  detectSystemFromFilename,
+  detectSystemFromMedia,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   PSP_MEDIA_SLOT,
+  PSX_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
   type CheatEntry,
@@ -32,6 +33,10 @@ import {
   type Psp3dScale,
   type PspRuntimeConfig,
   type PspUtilityDialogResponse,
+  type PsxControllerMode,
+  type PsxRegion,
+  type PsxRuntimeConfig,
+  type PsxVideoOptions,
   type RendererBackendKind,
   type SnesMousePort,
   type SnesRegion,
@@ -100,6 +105,7 @@ import {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPspFirmwareStatus,
+  formatPsxFirmwareStatus,
   formatSnesDspFirmwareStatus,
   GB_CONFIG_STORAGE_KEY,
   GB_FAST_BOOT_DEFAULT_BADGE,
@@ -115,12 +121,16 @@ import {
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
   pspBatterySaveFilename,
+  PSX_CONFIG_STORAGE_KEY,
+  PSX_HLE_DEFAULT_BADGE,
+  psxMemoryCardFilename,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
   resolvePspRuntimeConfig,
+  resolvePsxRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
@@ -138,6 +148,7 @@ export {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPspFirmwareStatus,
+  formatPsxFirmwareStatus,
   formatSnesDspFirmwareStatus,
   GB_CONFIG_STORAGE_KEY,
   GB_FAST_BOOT_DEFAULT_BADGE,
@@ -153,12 +164,16 @@ export {
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
   pspBatterySaveFilename,
+  PSX_CONFIG_STORAGE_KEY,
+  PSX_HLE_DEFAULT_BADGE,
+  psxMemoryCardFilename,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
   resolvePspRuntimeConfig,
+  resolvePsxRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
@@ -233,6 +248,7 @@ export class WasmulatorApp {
   private pspConfig: PspRuntimeConfig = resolvePspRuntimeConfig(null);
   private gbaConfig: GbaRuntimeConfig = resolveGbaRuntimeConfig(null);
   private gbConfig: GbRuntimeConfig = resolveGbRuntimeConfig(null);
+  private psxConfig: PsxRuntimeConfig = resolvePsxRuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -324,6 +340,10 @@ export class WasmulatorApp {
     if (savedGbConfig) {
       this.gbConfig = resolveGbRuntimeConfig(savedGbConfig);
     }
+    const savedPsxConfig = await this.opfs.loadJson<PsxRuntimeConfig>(PSX_CONFIG_STORAGE_KEY);
+    if (savedPsxConfig) {
+      this.psxConfig = resolvePsxRuntimeConfig(savedPsxConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -384,6 +404,9 @@ export class WasmulatorApp {
         }
         if (ev.gbConfig && this.systemSlug !== "gb") {
           this.gbConfig = resolveGbRuntimeConfig(ev.gbConfig);
+        }
+        if (ev.psxConfig && this.systemSlug !== "psx") {
+          this.psxConfig = resolvePsxRuntimeConfig(ev.psxConfig);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -548,6 +571,64 @@ export class WasmulatorApp {
           calibration: this.calibration,
           gbConfig: this.gbConfig,
         });
+      },
+      onPsxRegionUpdated: (ev) => {
+        this.psxConfig = { ...this.psxConfig, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          psxRegion: this.psxConfig.region,
+          psxVideoOptions: this.psxConfig.videoOptions,
+        });
+        void this.refreshStoragePanel();
+      },
+      onPsxVideoOptionsUpdated: (options) => {
+        this.psxConfig = { ...this.psxConfig, videoOptions: options };
+        this.calibration = {
+          ...this.calibration,
+          scale3d: options.resolutionScale,
+          deinterlace: options.deinterlace,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          psxRegion: this.psxConfig.region,
+          psxVideoOptions: this.psxConfig.videoOptions,
+        });
+      },
+      onPsxControllerModeUpdated: (mode) => {
+        this.psxConfig = { ...this.psxConfig, controllerMode: mode };
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onPsxDiscSwapped: (ev) => {
+        this.currentMediaName = ev.name;
+        this.currentMediaBacking = ev.backing;
+        this.hasMountedMedia = true;
+        this.mountedSlots.set(PSX_MEDIA_SLOT.DISC, {
+          slotId: PSX_MEDIA_SLOT.DISC,
+          name: ev.name,
+          sizeBytes: ev.byteLength,
+          writable: false,
+          dirty: false,
+          opfsKey: `psx-disc-${ev.name}`,
+        });
+        this.toolbarEl.update({ mediaName: ev.name });
+        this.toast.show(
+          `Hot-swapped PSX disc '${ev.name}' (${(ev.byteLength / (1024 * 1024)).toFixed(1)} MiB · ${ev.backing}).`,
+          "info",
+          3000,
+        );
+        void this.refreshStoragePanel();
       },
       onPspUtilityDialog: (request) => {
         this.utilityModalEl.openRequest(request);
@@ -717,10 +798,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -1132,6 +1213,58 @@ export class WasmulatorApp {
         gbaVideoOptions: this.gbaConfig.videoOptions,
       });
     });
+    this.root.addEventListener("wmul:psx-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: PsxRegion }>).detail;
+      this.psxConfig = { ...this.psxConfig, region };
+      void this.opfs.saveJson(PSX_CONFIG_STORAGE_KEY, this.psxConfig);
+      this.workerClient?.setPsxRegion(region);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        psxRegion: this.psxConfig.region,
+        psxVideoOptions: this.psxConfig.videoOptions,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`PSX region set to ${region.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:psx-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: PsxVideoOptions }>).detail;
+      this.psxConfig = { ...this.psxConfig, videoOptions: { ...options } };
+      this.calibration = {
+        ...this.calibration,
+        scale3d: options.resolutionScale,
+        deinterlace: options.deinterlace,
+      };
+      void this.opfs.saveJson(PSX_CONFIG_STORAGE_KEY, this.psxConfig);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setPsxVideoOptions(this.psxConfig.videoOptions);
+      this.workerClient?.setCalibration(this.calibration);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        calibration: this.calibration,
+        psxRegion: this.psxConfig.region,
+        psxVideoOptions: this.psxConfig.videoOptions,
+      });
+    });
+    this.root.addEventListener("wmul:psx-controller-mode-change", (ev) => {
+      const { mode } = (ev as CustomEvent<{ mode: PsxControllerMode }>).detail;
+      this.psxConfig = { ...this.psxConfig, controllerMode: mode };
+      void this.opfs.saveJson(PSX_CONFIG_STORAGE_KEY, this.psxConfig);
+      this.workerClient?.setPsxControllerMode(mode);
+      this.refreshInputPanel();
+      void this.refreshStoragePanel();
+      this.toast.show(
+        mode === "dualshock"
+          ? "PSX controller mode: DualShock (Dual Analog + Rumble)."
+          : "PSX controller mode: Digital Pad.",
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:psx-disc-swap", (ev) => {
+      const { file } = (ev as CustomEvent<{ file: File }>).detail;
+      this.currentFile = file;
+      this.workerClient?.swapPsxDiscFile(file);
+    });
     this.root.addEventListener("wmul:auto-frameskip-change", (ev) => {
       const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail.enabled;
       this.pacer.updateConfig({ autoFrameskip: enabled });
@@ -1541,6 +1674,9 @@ export class WasmulatorApp {
     const isPspMs = this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK;
     const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
+    const isPsxMc =
+      this.systemSlug === "psx" &&
+      (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
     if (!bytes && (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave)) {
       bytes = await this.workerClient.flushBattery("manual-save");
@@ -1557,7 +1693,9 @@ export class WasmulatorApp {
                 ? "No GBA save backup data available to export."
                 : isGbSave
                   ? "No GB/GBC Battery RAM / RTC save data available to export."
-                  : "No disk image data available to export.",
+                  : isPsxMc
+                    ? `No PSX Memory Card (${slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1"}) data available to export.`
+                    : "No disk image data available to export.",
         "warn",
       );
       return;
@@ -1580,6 +1718,8 @@ export class WasmulatorApp {
         ? `${baseStem}.srm`
         : isNdsSave || isPspMs || isGbaSave || isGbSave
           ? `${baseStem}.sav`
+          : isPsxMc
+            ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
           : `msx-slot${slotId}.dsk`);
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
@@ -1622,8 +1762,45 @@ export class WasmulatorApp {
     const isPspMs = this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK;
     const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
+    const isPsxMc =
+      this.systemSlug === "psx" &&
+      (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
+    const isPsxDiscHotSwap =
+      this.systemSlug === "psx" &&
+      slotId === PSX_MEDIA_SLOT.DISC &&
+      this.mountedSlots.has(PSX_MEDIA_SLOT.DISC);
     const occupiedBefore = new Set(this.mountedSlots.keys());
     const autoBootReset = shouldHardResetOnMediaMount(this.systemSlug, slotId, occupiedBefore);
+
+    if (isPsxDiscHotSwap) {
+      this.currentFile = file;
+      this.workerClient?.swapPsxDiscFile(file);
+      return;
+    }
+
+    if (isPsxMc) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const mcTag = slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1";
+      const opfsKey = psxMemoryCardFilename(mcTag);
+      this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
+      if (!this.readOnlyConflict) {
+        await this.opfs.writeBytes("saves", opfsKey, bytes);
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: bytes.byteLength,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+      this.toast.show(
+        `Loaded PSX Memory Card (${mcTag}) '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+        "info",
+      );
+      await this.refreshStoragePanel();
+      return;
+    }
 
     if (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave) {
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -1822,7 +1999,24 @@ export class WasmulatorApp {
       return;
     }
 
-    const detected = detectSystemFromFilename(file.name);
+    let headerSample: Uint8Array | undefined;
+    if (
+      lower.endsWith(".iso") ||
+      lower.endsWith(".bin") ||
+      lower.endsWith(".img") ||
+      lower.endsWith(".exe") ||
+      lower.endsWith(".psexe") ||
+      lower.endsWith(".psx") ||
+      lower.endsWith(".chd")
+    ) {
+      try {
+        const sliceLen = Math.min(file.size, 40960);
+        headerSample = new Uint8Array(await file.slice(0, sliceLen).arrayBuffer());
+      } catch {
+        headerSample = undefined;
+      }
+    }
+    const detected = detectSystemFromMedia(file.name, headerSample);
     if (detected && detected !== this.systemSlug) {
       await this.switchSystem(detected);
     }
@@ -2005,7 +2199,14 @@ export class WasmulatorApp {
     const bytes = await this.workerClient.flushMediaSlot(slotId, reason);
     if (!bytes) return;
     try {
-      await this.opfs.writeFloppyImage(info.opfsKey, bytes);
+      if (
+        this.systemSlug === "psx" &&
+        (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1)
+      ) {
+        await this.opfs.writeBytes("saves", info.opfsKey, bytes);
+      } else {
+        await this.opfs.writeFloppyImage(info.opfsKey, bytes);
+      }
       info.dirty = false;
       info.sizeBytes = bytes.byteLength;
       this.dirtyFloppySlots.delete(slotId);
@@ -2061,6 +2262,12 @@ export class WasmulatorApp {
         ...this.calibration,
         lcdColorCorrection: this.gbConfig.cgbLcdColorCorrection,
       };
+    } else if (descriptor.slug === "psx") {
+      this.calibration = {
+        ...this.calibration,
+        scale3d: this.psxConfig.videoOptions.resolutionScale,
+        deinterlace: this.psxConfig.videoOptions.deinterlace,
+      };
     }
     this.workerClient?.setCalibration(this.calibration);
     this.displayPanelEl.update({
@@ -2073,6 +2280,8 @@ export class WasmulatorApp {
       snesVideoOptions: this.snesConfig.videoOptions,
       gbaVideoOptions: this.gbaConfig.videoOptions,
       gbConfig: this.gbConfig,
+      psxRegion: this.psxConfig.region,
+      psxVideoOptions: this.psxConfig.videoOptions,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -2152,6 +2361,29 @@ export class WasmulatorApp {
           gbConfig: this.gbConfig,
         });
         void this.workerClient?.setBuiltInShader(targetShader, params);
+      }
+    } else if (descriptor.slug === "psx") {
+      this.workerClient?.setPsxRegion(this.psxConfig.region);
+      this.workerClient?.setPsxVideoOptions(this.psxConfig.videoOptions);
+      this.workerClient?.setPsxControllerMode(this.psxConfig.controllerMode);
+      // Auto-restore dual 128 KiB Memory Cards (mc0 & mc1) from OPFS
+      for (const [slotId, mcTag] of [
+        [PSX_MEDIA_SLOT.MC0, "mc0"],
+        [PSX_MEDIA_SLOT.MC1, "mc1"],
+      ] as const) {
+        const opfsKey = psxMemoryCardFilename(mcTag);
+        const savedCard = await this.opfs.readBytes("saves", opfsKey);
+        if (savedCard) {
+          this.workerClient?.mountMediaBytes(slotId, opfsKey, savedCard, true);
+          this.mountedSlots.set(slotId, {
+            slotId,
+            name: opfsKey,
+            sizeBytes: savedCard.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey,
+          });
+        }
       }
     }
 
@@ -2244,6 +2476,9 @@ export class WasmulatorApp {
       (nx, ny) => {
         this.input.setVirtualAnalog(nx, ny);
       },
+      (rx, ry) => {
+        this.input.setVirtualRightAnalog(rx, ry);
+      },
     );
 
     this.displayPanelEl.update({
@@ -2256,6 +2491,8 @@ export class WasmulatorApp {
       snesVideoOptions: this.snesConfig.videoOptions,
       gbaVideoOptions: this.gbaConfig.videoOptions,
       gbConfig: this.gbConfig,
+      psxRegion: this.psxConfig.region,
+      psxVideoOptions: this.psxConfig.videoOptions,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.cheatPanelEl.setSystemSlug(descriptor.slug);
@@ -2273,6 +2510,7 @@ export class WasmulatorApp {
         keyboardCaptured: this.input.isKeyboardCaptured(),
         pointerLocked: this.input.isPointerLockActive(),
         snesMousePort: this.snesConfig.mousePort,
+        psxControllerMode: this.psxConfig.controllerMode,
         liveMicActive: this.micCapture.isLiveMicEnabled,
         syntheticBlowActive: this.micCapture.isSyntheticBlowActive,
         lidClosed: this.input.isLidClosed(),
@@ -2342,6 +2580,8 @@ export class WasmulatorApp {
       msxExpansionAudio: this.msxExpansionAudio,
       snesRegion: this.systemSlug === "snes" ? this.snesConfig.region : null,
       gbProfile: this.systemSlug === "gb" ? this.gbConfig.hardwareProfile : null,
+      psxRegion: this.systemSlug === "psx" ? this.psxConfig.region : null,
+      psxControllerMode: this.systemSlug === "psx" ? this.psxConfig.controllerMode : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -2440,6 +2680,9 @@ export class WasmulatorApp {
           promptEl.textContent = "Drop a .gba ROM here or click Open ROM";
         } else if (this.systemSlug === "gb") {
           promptEl.textContent = "Drop a .gb / .gbc ROM here or click Open ROM";
+        } else if (this.systemSlug === "psx") {
+          promptEl.textContent =
+            "Drop a .cue / .chd / .iso / .bin / .psexe disc image here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
