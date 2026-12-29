@@ -352,32 +352,6 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == psx_media_slots::DISC)
         {
             String::from("psx-synthetic-smoke.psexe")
-        } else if use_pce_smoke {
-            #[cfg(feature = "sys-pce")]
-            {
-                for (raw_slot_id, path) in &config.bios_slots {
-                    let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
-                    let data = fs::read(path)?;
-                    machine.mount_firmware(&slot_id, data)?;
-                }
-                machine.mount_media(
-                    pce_media_slots::HUCARD,
-                    Box::new(MemoryBlockStorage::new_read_only(
-                        build_pce_bench_smoke_rom(),
-                    )),
-                )?;
-                for (slot_id, path) in &config.extra_media_slots {
-                    if *slot_id == pce_media_slots::BRAM {
-                        let store = open_growable_save_storage(path, config.writable_file_backing)?;
-                        machine.mount_media(*slot_id, store)?;
-                    }
-                }
-                String::from("pce-synthetic-smoke.pce")
-            }
-            #[cfg(not(feature = "sys-pce"))]
-            {
-                unreachable!()
-            }
         } else {
             config.media_display_label()
         }
