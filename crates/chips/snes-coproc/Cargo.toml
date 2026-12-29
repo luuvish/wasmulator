@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-snes-coproc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room SNES enhancement chip crate (uPD77C25, DSP-1/1B, DSP-2, DSP-3, DSP-4, SuperFX/GSU-1/2, Cx4, S-DD1, OBC1) for wasmulator"
+
+[features]
+default = []
+serde = []
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+serde_json = { workspace = true }
