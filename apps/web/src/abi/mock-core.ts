@@ -3,7 +3,22 @@
 
 import { generateNtscYiqPalette } from "../renderer/calibration.js";
 import {
+  createDefaultNds3dSlot0,
+  createDefaultNds3dSlot1,
+  GpuCommandStreamBuilder,
+  GpuIndexFormat,
+  GpuPrimitiveTopology,
+  NDS_3D_VERTEX_STRIDE_BYTES,
+  NDS_DISP3DCNT_BIT,
+  NDS_TEX_FLAG,
+  packNds3dUniformSlot0,
+  packNds3dUniformSlot1,
+  packNds3dVertexAttr,
+} from "../renderer/gpu-command-decoder.js";
+import { ShaderPipelineId } from "../renderer/types.js";
+import {
   createEmptyInputFrame,
+  MIC_FLAG,
   PAD_BIT,
   POINTER_FLAG,
   unpackInputFrame,
@@ -13,6 +28,8 @@ import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_SNES_VIDEO_OPTIONS,
   MSX_MEDIA_SLOT,
+  NDS_FPS,
+  NDS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
@@ -27,6 +44,7 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type Nds3dScale,
   type ResetKind,
   type SnesMousePort,
   type SnesRegion,
@@ -459,11 +477,29 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         id: SystemId.Nds,
         slug: "nds",
         displayName: "NDS",
-        nativeFpsNum: 33513982,
-        nativeFpsDen: 560190,
+        nativeFpsNum: NDS_FPS.num,
+        nativeFpsDen: NDS_FPS.den,
         displays: [
-          { id: 0, maxWidth: 256, maxHeight: 192, parNum: 1, parDen: 1, aspectNum: 4, aspectDen: 3, touchCapable: false },
-          { id: 1, maxWidth: 256, maxHeight: 192, parNum: 1, parDen: 1, aspectNum: 4, aspectDen: 3, touchCapable: true },
+          {
+            id: 0,
+            maxWidth: 256,
+            maxHeight: 192,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+          {
+            id: 1,
+            maxWidth: 256,
+            maxHeight: 192,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: true,
+          },
         ],
         inputPorts: [
           {
@@ -471,7 +507,21 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
             label: "Handheld Pad",
             device: {
               kind: "gamepad",
-              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "B", "A", "Y", "X", "L", "R", "SELECT", "START", "LID"],
+              buttons: [
+                "UP",
+                "DOWN",
+                "LEFT",
+                "RIGHT",
+                "B",
+                "A",
+                "Y",
+                "X",
+                "L",
+                "R",
+                "SELECT",
+                "START",
+                "LID",
+              ],
               axes: [],
             },
           },
@@ -483,12 +533,51 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
           { portId: 2, label: "Microphone", device: { kind: "microphone" } },
         ],
         mediaSlots: [
-          { slotId: 0, label: "Game Card", extensions: [".nds", ".srl"], writable: false, required: true },
+          {
+            slotId: NDS_MEDIA_SLOT.GAME_CARD,
+            label: "Game Card",
+            extensions: [".nds", ".srl", ".ids"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: NDS_MEDIA_SLOT.SAVE_BACKUP,
+            label: "Save Backup",
+            extensions: [".sav", ".dsv"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
         ],
         firmwareSlots: [
-          { slotId: 0, key: "nds-bios7", label: "Optional BYO ARM7 BIOS", required: false },
-          { slotId: 1, key: "nds-bios9", label: "Optional BYO ARM9 BIOS", required: false },
-          { slotId: 2, key: "nds-firmware", label: "Optional BYO Firmware", required: false },
+          {
+            slotId: 0,
+            key: "nds-bios7",
+            label: "ARM7 BIOS (Optional BYO)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 16384,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "nds-bios9",
+            label: "ARM9 BIOS (Optional BYO)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 4096,
+            category: "bios",
+          },
+          {
+            slotId: 2,
+            key: "nds-firmware",
+            label: "NDS Firmware (Optional BYO)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 262144,
+            category: "bios",
+          },
         ],
         supportsGpu3d: true,
         supportsSaveState: true,
@@ -547,6 +636,18 @@ export class MockCore implements CoreInstance {
   private height: number;
   private interlacedField: InterlaceField = "progressive";
   private readonly rgba: Uint8Array;
+  private readonly secondaryWidth: number;
+  private readonly secondaryHeight: number;
+  private readonly rgbaSecondary: Uint8Array | null;
+  private readonly gpuCmdBuilder: GpuCommandStreamBuilder | null;
+  private readonly ndsTex16x16: Uint8Array;
+  private nds3dScale: Nds3dScale = 1;
+  private touchX = 128;
+  private touchY = 96;
+  private touchActive = false;
+  private lastMicLevel = 0;
+  private lastMicFlags = 0;
+  private lidClosed = false;
   private readonly wram = new Uint8Array(MOCK_WRAM_SIZE);
   private readonly batteryRam = new Uint8Array(MOCK_BATTERY_RAM_SIZE);
   private batteryDirty = false;
@@ -599,6 +700,25 @@ export class MockCore implements CoreInstance {
       this.height = primary.maxHeight;
     }
     this.rgba = new Uint8Array(this.maxWidth * this.maxHeight * 4);
+    const secondary = this.descriptor.displays[1];
+    this.secondaryWidth = secondary?.maxWidth ?? 0;
+    this.secondaryHeight = secondary?.maxHeight ?? 0;
+    this.rgbaSecondary =
+      secondary && this.secondaryWidth > 0 && this.secondaryHeight > 0
+        ? new Uint8Array(this.secondaryWidth * this.secondaryHeight * 4)
+        : null;
+    this.gpuCmdBuilder = this.descriptor.supportsGpu3d ? new GpuCommandStreamBuilder(4096) : null;
+    this.ndsTex16x16 = new Uint8Array(16 * 16 * 4);
+    for (let ty = 0; ty < 16; ty++) {
+      for (let tx = 0; tx < 16; tx++) {
+        const off = (ty * 16 + tx) * 4;
+        const checker = ((tx >> 2) + (ty >> 2)) & 1;
+        this.ndsTex16x16[off] = checker ? 235 : 52;
+        this.ndsTex16x16[off + 1] = checker ? 245 : 158;
+        this.ndsTex16x16[off + 2] = checker ? 255 : 240;
+        this.ndsTex16x16[off + 3] = 255;
+      }
+    }
     this.reset("hard");
   }
 
@@ -653,7 +773,10 @@ export class MockCore implements CoreInstance {
       this.cassetteMotorOn = false;
     }
 
-    if (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) {
+    if (
+      (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
+      (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP)
+    ) {
       this.batteryRam.fill(0);
       this.batteryRam.set(copy.subarray(0, this.batteryRam.length));
       this.batteryDirty = false;
@@ -685,7 +808,10 @@ export class MockCore implements CoreInstance {
       this.cassetteBlockIndex = 0;
       this.cassetteMotorOn = false;
     }
-    if (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) {
+    if (
+      (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
+      (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP)
+    ) {
       this.batteryRam.fill(0);
       this.batteryDirty = false;
       return;
@@ -780,12 +906,50 @@ export class MockCore implements CoreInstance {
     return this.snesMousePort;
   }
 
+  setNds3dScale(scale: Nds3dScale): void {
+    this.nds3dScale = (Math.max(1, Math.min(4, scale | 0)) as Nds3dScale);
+  }
+
+  getNds3dScale(): Nds3dScale {
+    return this.nds3dScale;
+  }
+
+  mountHostMedia(
+    slotId: number,
+    name: string,
+    _handle: number,
+    totalSize: number,
+    writable: boolean,
+  ): boolean {
+    this.mediaSlots.set(slotId, {
+      name,
+      bytes: new Uint8Array(0),
+      writable,
+      dirty: false,
+    });
+    if (slotId === 0) {
+      this.mediaColorSeed = (totalSize >>> 16) & 0x3f;
+      this.reset("hard");
+    }
+    return true;
+  }
+
+  getGpuCommandBuffer(): Uint8Array | null {
+    if (!this.gpuCmdBuilder || this.gpuCmdBuilder.commandCount === 0) {
+      return null;
+    }
+    return this.gpuCmdBuilder.asBytes();
+  }
+
   getMediaBytes(slotId: number): Uint8Array | null {
     const slot = this.mediaSlots.get(slotId);
     if (slot) {
       return new Uint8Array(slot.bytes);
     }
-    if (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) {
+    if (
+      (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
+      (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP)
+    ) {
       return new Uint8Array(this.batteryRam);
     }
     return null;
@@ -893,6 +1057,11 @@ export class MockCore implements CoreInstance {
       if (sramSlot) {
         return new Uint8Array(sramSlot.bytes);
       }
+    } else if (this.descriptor.slug === "nds") {
+      const saveSlot = this.mediaSlots.get(NDS_MEDIA_SLOT.SAVE_BACKUP);
+      if (saveSlot) {
+        return new Uint8Array(saveSlot.bytes);
+      }
     }
     return new Uint8Array(this.batteryRam);
   }
@@ -903,6 +1072,13 @@ export class MockCore implements CoreInstance {
     if (this.descriptor.slug === "snes") {
       this.mediaSlots.set(SNES_MEDIA_SLOT.SRAM, {
         name: "battery.srm",
+        bytes: new Uint8Array(bytes),
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "nds") {
+      this.mediaSlots.set(NDS_MEDIA_SLOT.SAVE_BACKUP, {
+        name: "save-backup.sav",
         bytes: new Uint8Array(bytes),
         writable: true,
         dirty: false,
@@ -944,7 +1120,7 @@ export class MockCore implements CoreInstance {
     if ((p2 & PAD_BIT.UP) !== 0) this.p2Y = (this.p2Y - 2 + this.height) % this.height;
     if ((p2 & PAD_BIT.DOWN) !== 0) this.p2Y = (this.p2Y + 2) % this.height;
 
-    // Update relative MSX Mouse cursor if active
+    // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (NDS Display 1)
     if (
       (this.decodedInput.pointerFlags & (POINTER_FLAG.ACTIVE | POINTER_FLAG.RELATIVE)) ===
       (POINTER_FLAG.ACTIVE | POINTER_FLAG.RELATIVE)
@@ -952,7 +1128,22 @@ export class MockCore implements CoreInstance {
       this.mouseX = Math.max(0, Math.min(this.width - 1, this.mouseX + this.decodedInput.pointerX));
       this.mouseY = Math.max(0, Math.min(this.height - 1, this.mouseY + this.decodedInput.pointerY));
       this.mouseButtons = this.decodedInput.pointerButtons;
+    } else if (
+      this.descriptor.slug === "nds" &&
+      (this.decodedInput.pointerFlags & POINTER_FLAG.ACTIVE) !== 0 &&
+      (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) === 0 &&
+      ((this.decodedInput.pointerFlags & POINTER_FLAG.DISPLAY_ID_MASK) >>> POINTER_FLAG.DISPLAY_ID_SHIFT) === 1
+    ) {
+      this.touchActive = true;
+      this.touchX = Math.max(0, Math.min(255, this.decodedInput.pointerX | 0));
+      this.touchY = Math.max(0, Math.min(191, this.decodedInput.pointerY | 0));
+    } else {
+      this.touchActive = false;
     }
+
+    this.lastMicLevel = this.decodedInput.micLevel & 0xff;
+    this.lastMicFlags = this.decodedInput.micFlags & 0xff;
+    this.lidClosed = (p1 & PAD_BIT.LID) !== 0;
 
     // Persist score-like counter to battery RAM when Start is pressed so OPFS debounced flush can be observed
     if ((p1 & PAD_BIT.START) !== 0) {
@@ -963,6 +1154,12 @@ export class MockCore implements CoreInstance {
         if (sramSlot && sramSlot.writable && sramSlot.bytes.byteLength > 0) {
           sramSlot.bytes[0] = this.batteryRam[0]!;
           sramSlot.dirty = true;
+        }
+      } else if (this.descriptor.slug === "nds") {
+        const saveSlot = this.mediaSlots.get(NDS_MEDIA_SLOT.SAVE_BACKUP);
+        if (saveSlot && saveSlot.writable && saveSlot.bytes.byteLength > 0) {
+          saveSlot.bytes[0] = this.batteryRam[0]!;
+          saveSlot.dirty = true;
         }
       }
     }
@@ -993,6 +1190,10 @@ export class MockCore implements CoreInstance {
 
     if (!skipVideo) {
       this.renderTestPattern(p1, p2);
+      if (this.descriptor.slug === "nds") {
+        this.renderNdsSecondaryScreen(p1);
+        this.emitNds3dCommands();
+      }
     }
 
     // Generate clean 48 kHz (or host sampleRate) stereo audio
@@ -1027,7 +1228,19 @@ export class MockCore implements CoreInstance {
     };
   }
 
-  getVideoSurface(_displayId = 0): VideoSurfaceView {
+  getVideoSurface(displayId = 0): VideoSurfaceView {
+    if (displayId === 1 && this.rgbaSecondary) {
+      const byteLen = this.secondaryWidth * this.secondaryHeight * 4;
+      return {
+        displayId: 1,
+        width: this.secondaryWidth,
+        height: this.secondaryHeight,
+        strideBytes: this.secondaryWidth * 4,
+        format: "rgba8888",
+        pixels: this.rgbaSecondary.subarray(0, byteLen),
+        interlacedField: "progressive",
+      };
+    }
     const byteLen = this.width * this.height * 4;
     return {
       displayId: 0,
@@ -1269,5 +1482,210 @@ export class MockCore implements CoreInstance {
         this.setPixelPal(x0 + dx, y0 + dy, isBorder ? borderPal : fillPal);
       }
     }
+  }
+
+  private renderNdsSecondaryScreen(p1Buttons: number): void {
+    if (!this.rgbaSecondary) return;
+    const w = this.secondaryWidth;
+    const h = this.secondaryHeight;
+    const dim = this.lidClosed ? 0.25 : 1.0;
+
+    // Bottom Touch Screen background grid + calibration quadrants
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const off = (y * w + x) * 4;
+        const isGrid = (x & 15) === 0 || (y & 15) === 0;
+        const isBorder = x < 2 || y < 2 || x >= w - 2 || y >= h - 2;
+        const baseR = isBorder ? 72 : isGrid ? 24 : 12;
+        const baseG = isBorder ? 132 : isGrid ? 38 : 18;
+        const baseB = isBorder ? 210 : isGrid ? 58 : 30;
+        this.rgbaSecondary[off] = Math.round(baseR * dim);
+        this.rgbaSecondary[off + 1] = Math.round(baseG * dim);
+        this.rgbaSecondary[off + 2] = Math.round(baseB * dim);
+        this.rgbaSecondary[off + 3] = 255;
+      }
+    }
+
+    // Dim top screen when Lid is closed
+    if (this.lidClosed) {
+      for (let i = 0; i < this.rgba.length; i += 4) {
+        this.rgba[i] = (this.rgba[i]! >> 2) & 0xff;
+        this.rgba[i + 1] = (this.rgba[i + 1]! >> 2) & 0xff;
+        this.rgba[i + 2] = (this.rgba[i + 2]! >> 2) & 0xff;
+      }
+    }
+
+    // Microphone live/synthetic blow level bar along bottom edge of Display 1
+    const micBarW = Math.round((this.lastMicLevel / 255) * (w - 24));
+    const isBlow = (this.lastMicFlags & MIC_FLAG.SYNTHETIC_BLOW) !== 0;
+    const isLive = (this.lastMicFlags & MIC_FLAG.LIVE_MIC) !== 0;
+    for (let y = h - 14; y < h - 6; y++) {
+      for (let x = 12; x < 12 + micBarW; x++) {
+        const off = (y * w + x) * 4;
+        this.rgbaSecondary[off] = isBlow ? 245 : isLive ? 64 : 100;
+        this.rgbaSecondary[off + 1] = isBlow ? 180 : isLive ? 220 : 140;
+        this.rgbaSecondary[off + 2] = isBlow ? 60 : isLive ? 110 : 210;
+        this.rgbaSecondary[off + 3] = 255;
+      }
+    }
+
+    // 13-button NDS indicator strip near top of Display 1
+    const ndsButtons = [
+      PAD_BIT.UP,
+      PAD_BIT.DOWN,
+      PAD_BIT.LEFT,
+      PAD_BIT.RIGHT,
+      PAD_BIT.B,
+      PAD_BIT.A,
+      PAD_BIT.Y,
+      PAD_BIT.X,
+      PAD_BIT.L,
+      PAD_BIT.R,
+      PAD_BIT.SELECT,
+      PAD_BIT.START,
+      PAD_BIT.LID,
+    ];
+    for (let i = 0; i < ndsButtons.length; i++) {
+      const pressed = (p1Buttons & ndsButtons[i]!) !== 0;
+      const bx = 12 + i * 14;
+      for (let dy = 0; dy < 8; dy++) {
+        for (let dx = 0; dx < 8; dx++) {
+          const off = ((8 + dy) * w + (bx + dx)) * 4;
+          this.rgbaSecondary[off] = pressed ? 88 : 34;
+          this.rgbaSecondary[off + 1] = pressed ? 220 : 48;
+          this.rgbaSecondary[off + 2] = pressed ? 120 : 68;
+          this.rgbaSecondary[off + 3] = 255;
+        }
+      }
+    }
+
+    // Stylus crosshair at current absolute Display 1 touch coordinates
+    const tx = this.touchX;
+    const ty = this.touchY;
+    const r = this.touchActive ? 8 : 4;
+    for (let d = -r; d <= r; d++) {
+      const px = tx + d;
+      if (px >= 0 && px < w && ty >= 0 && ty < h) {
+        const off = (ty * w + px) * 4;
+        this.rgbaSecondary[off] = this.touchActive ? 255 : 140;
+        this.rgbaSecondary[off + 1] = this.touchActive ? 230 : 190;
+        this.rgbaSecondary[off + 2] = this.touchActive ? 72 : 255;
+        this.rgbaSecondary[off + 3] = 255;
+      }
+      const py = ty + d;
+      if (tx >= 0 && tx < w && py >= 0 && py < h) {
+        const off = (py * w + tx) * 4;
+        this.rgbaSecondary[off] = this.touchActive ? 255 : 140;
+        this.rgbaSecondary[off + 1] = this.touchActive ? 230 : 190;
+        this.rgbaSecondary[off + 2] = this.touchActive ? 72 : 255;
+        this.rgbaSecondary[off + 3] = 255;
+      }
+    }
+  }
+
+  /**
+   * Emits a real deterministic locked `WGP1` `SHADER_NDS_3D` command buffer (48-byte vertices,
+   * 64B Slot 0 + 640B Slot 1 uniforms, 16x16 hashed texture, indexed rotating 3D geometry, and
+   * Virtual RTT capture) so 3D rendering and 1x-4x scaling operate even before wasmulator-nds.wasm
+   * is deployed.
+   */
+  private emitNds3dCommands(): void {
+    const cmd = this.gpuCmdBuilder;
+    if (!cmd) return;
+    cmd.clear();
+
+    const angle = (this.frameIndex * 0.04) + ((this.p1X - 128) * 0.01);
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const tilt = 0.25 + (this.touchActive ? (this.touchY - 96) * 0.004 : 0);
+    const cosT = Math.cos(tilt);
+    const sinT = Math.sin(tilt);
+
+    const texHash = 0x4e44533344544558n; // "NDS3DTEX"
+    const slot0 = createDefaultNds3dSlot0(this.nds3dScale);
+    slot0.disp3dcnt =
+      NDS_DISP3DCNT_BIT.TEXTURE_MAPPING |
+      NDS_DISP3DCNT_BIT.ALPHA_TEST |
+      NDS_DISP3DCNT_BIT.ALPHA_BLENDING |
+      NDS_DISP3DCNT_BIT.EDGE_MARKING;
+    slot0.alphaTestRef = 0;
+    slot0.wBuffer = 1;
+    slot0.edgeEnable = 1;
+    slot0.clearColor = [0, 0, 0, 0];
+
+    const slot1 = createDefaultNds3dSlot1();
+    slot1.edgeColors[0] = [0.08, 0.14, 0.24, 1.0];
+
+    // 5-vertex textured pyramid (apex + 4 base corners -> 4 triangular faces = 12 indices)
+    const rawPts: ReadonlyArray<readonly [number, number, number, number, number, number, number, number]> = [
+      // [x, y, z, r, g, b, u, v]
+      [0.0, 0.58, 0.0, 1.0, 0.92, 0.35, 0.5, 0.0],
+      [-0.45, -0.38, 0.45, 0.28, 0.78, 1.0, 0.0, 1.0],
+      [0.45, -0.38, 0.45, 0.32, 0.95, 0.55, 1.0, 1.0],
+      [0.45, -0.38, -0.45, 0.98, 0.42, 0.52, 0.0, 1.0],
+      [-0.45, -0.38, -0.45, 0.78, 0.48, 1.0, 1.0, 1.0],
+    ];
+
+    const vertexBytes = new Uint8Array(rawPts.length * NDS_3D_VERTEX_STRIDE_BYTES);
+    const vf32 = new Float32Array(vertexBytes.buffer);
+    const attrFlags = packNds3dVertexAttr({
+      textured: true,
+      polyMode: 0,
+      fogEnable: false,
+      alphaTest: true,
+      translucent: false,
+      polyId: 1,
+    });
+
+    for (let i = 0; i < rawPts.length; i++) {
+      const [lx, ly, lz, cr, cg, cb, u, v] = rawPts[i]!;
+      const rx = lx * cosA - lz * sinA;
+      const rz0 = lx * sinA + lz * cosA;
+      const ry = ly * cosT - rz0 * sinT;
+      const rz = ly * sinT + rz0 * cosT;
+      const wClip = 2.4 + rz;
+      const base = i * 12;
+      vf32[base] = rx * 1.45;
+      vf32[base + 1] = ry * 1.45;
+      vf32[base + 2] = rz * 0.5;
+      vf32[base + 3] = wClip;
+      vf32[base + 4] = cr;
+      vf32[base + 5] = cg;
+      vf32[base + 6] = cb;
+      vf32[base + 7] = this.lidClosed ? 0.35 : 0.95;
+      vf32[base + 8] = u;
+      vf32[base + 9] = v;
+      vf32[base + 10] = attrFlags;
+      vf32[base + 11] = wClip * 256.0;
+    }
+
+    const indices = new Uint16Array([
+      0, 1, 2,
+      0, 2, 3,
+      0, 3, 4,
+      0, 4, 1,
+    ]);
+    const indexBytes = new Uint8Array(indices.buffer);
+
+    cmd.pushBeginPass(0, 3, 0x00000000, 1.0);
+    cmd.pushBindPipeline(ShaderPipelineId.Nds3D, 0);
+    cmd.pushSetViewport(0, 0, 256, 192, 0, 1);
+    cmd.pushSetScissor(0, 0, 256, 192);
+    cmd.pushUploadTexture(
+      texHash,
+      16,
+      16,
+      0,
+      NDS_TEX_FLAG.REPEAT_S | NDS_TEX_FLAG.REPEAT_T,
+      this.ndsTex16x16,
+    );
+    cmd.pushBindTexture(0, texHash);
+    cmd.pushSetUniforms(0, packNds3dUniformSlot0(slot0));
+    cmd.pushSetUniforms(1, packNds3dUniformSlot1(slot1));
+    cmd.pushUploadVertices(NDS_3D_VERTEX_STRIDE_BYTES, rawPts.length, vertexBytes);
+    cmd.pushUploadIndices(GpuIndexFormat.Uint16, indices.length, indexBytes);
+    cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
+    cmd.pushCaptureVirtualRtt(0, 0, 0, 256, 192);
+    cmd.pushEndPass();
   }
 }

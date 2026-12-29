@@ -5,6 +5,8 @@
 
 import {
   DEFAULT_SNES_VIDEO_OPTIONS,
+  type Nds3dScale,
+  type NdsDualScreenLayout,
   type SnesDeinterlaceMode,
   type SnesRegion,
   type SnesVideoOptions,
@@ -137,6 +139,32 @@ export class WmulDisplayPanelElement extends HTMLElement {
           <p class="wmul-hint">Dynamically scales 256×224, 256×239, 512×224 &amp; 512×448 without aspect jump.</p>
         </div>
 
+        <div class="wmul-port-card" data-el="nds-video-card" hidden>
+          <h4>NDS Dual-Screen &amp; Hardware 3D</h4>
+          <div class="wmul-field">
+            <label for="wmul-nds-layout">Dual-Screen Layout</label>
+            <select id="wmul-nds-layout" class="wmul-select" data-el="nds-layout">
+              <option value="stacked">Stacked (Top / Bottom)</option>
+              <option value="side-by-side">Side-by-Side (Left / Right)</option>
+              <option value="hybrid">Hybrid (Large Top + Touch Side)</option>
+            </select>
+          </div>
+          <label class="wmul-slider-row">
+            <span>Physical Hinge Gap: <strong data-el="nds-hinge-val">0 px</strong></span>
+            <input type="range" min="0" max="96" step="2" value="0" data-el="nds-hinge-gap" />
+          </label>
+          <div class="wmul-field wmul-mt">
+            <label for="wmul-nds-3d-scale">3D Internal Resolution (SHADER_NDS_3D)</label>
+            <select id="wmul-nds-3d-scale" class="wmul-select" data-el="nds-3d-scale">
+              <option value="1">1× Native (256×192)</option>
+              <option value="2">2× HD (512×384)</option>
+              <option value="3">3× (768×576)</option>
+              <option value="4">4× Ultra (1024×768)</option>
+            </select>
+          </div>
+          <p class="wmul-hint">Touch clicks/drags map accurately onto Display 1 across all layouts &amp; hinge gaps.</p>
+        </div>
+
         <label class="wmul-check" data-el="overscan-wrap">
           <input type="checkbox" data-el="overscan" />
           <span>NES Overscan Crop (8px top &amp; bottom)</span>
@@ -218,6 +246,27 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:snes-video-options-change", { options: { ...this.state.snesVideoOptions } });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="nds-layout"]')?.addEventListener("change", (ev) => {
+      this.state.calibration.dualScreenLayout = (ev.target as HTMLSelectElement).value as NdsDualScreenLayout;
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="nds-hinge-gap"]')?.addEventListener("input", (ev) => {
+      const gap = Math.max(0, Math.min(96, Number((ev.target as HTMLInputElement).value) || 0));
+      this.state.calibration.hingeGapPx = gap;
+      const valEl = this.querySelector<HTMLElement>('[data-el="nds-hinge-val"]');
+      if (valEl) valEl.textContent = `${gap} px`;
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="nds-3d-scale"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const scale: Nds3dScale = raw === 2 || raw === 3 || raw === 4 ? raw : 1;
+      this.state.calibration.scale3d = scale;
+      this.emit("wmul:nds-3d-scale-change", { scale });
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -270,8 +319,24 @@ export class WmulDisplayPanelElement extends HTMLElement {
 
     const isSnes = this.state.systemSlug === "snes";
     const isNes = this.state.systemSlug === "nes";
+    const isNds = this.state.systemSlug === "nds";
     const snesCard = this.querySelector<HTMLElement>('[data-el="snes-video-card"]');
     if (snesCard) snesCard.hidden = !isSnes;
+
+    const ndsCard = this.querySelector<HTMLElement>('[data-el="nds-video-card"]');
+    if (ndsCard) ndsCard.hidden = !isNds;
+
+    const ndsLayoutSel = this.querySelector<HTMLSelectElement>('[data-el="nds-layout"]');
+    if (ndsLayoutSel) ndsLayoutSel.value = this.state.calibration.dualScreenLayout;
+
+    const ndsHingeInput = this.querySelector<HTMLInputElement>('[data-el="nds-hinge-gap"]');
+    if (ndsHingeInput) ndsHingeInput.value = String(this.state.calibration.hingeGapPx);
+
+    const ndsHingeVal = this.querySelector<HTMLElement>('[data-el="nds-hinge-val"]');
+    if (ndsHingeVal) ndsHingeVal.textContent = `${this.state.calibration.hingeGapPx} px`;
+
+    const ndsScaleSel = this.querySelector<HTMLSelectElement>('[data-el="nds-3d-scale"]');
+    if (ndsScaleSel) ndsScaleSel.value = String(this.state.calibration.scale3d);
 
     const snesRegionSel = this.querySelector<HTMLSelectElement>('[data-el="snes-region"]');
     if (snesRegionSel) snesRegionSel.value = this.state.snesRegion;

@@ -12,6 +12,8 @@ import type {
   MsxMachineProfile,
   MsxProfileConfig,
   MsxRegion,
+  Nds3dScale,
+  NdsRuntimeConfig,
   RamSearchHit,
   RamSearchOp,
   RendererBackendKind,
@@ -66,6 +68,7 @@ export interface WorkerReadyEvent {
   readonly msxProfile?: MsxProfileConfig;
   readonly msxExpansionAudio?: MsxExpansionAudioConfig;
   readonly snesConfig?: SnesRuntimeConfig;
+  readonly ndsConfig?: NdsRuntimeConfig;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
 }
@@ -104,6 +107,7 @@ export interface WorkerClientCallbacks {
   onSnesRegionUpdated?(ev: SnesRegionUpdatedEvent): void;
   onSnesVideoOptionsUpdated?(options: SnesVideoOptions): void;
   onSnesMousePortUpdated?(port: SnesMousePort): void;
+  onNds3dScaleUpdated?(scale: Nds3dScale): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
   onFirmwareCleared?(ev: FirmwareMountedEvent): void;
 }
@@ -266,6 +270,10 @@ export class EmulatorWorkerClient {
 
   setSnesMousePort(port: SnesMousePort): void {
     this.post({ type: "set-snes-mouse-port", port });
+  }
+
+  setNds3dScale(scale: Nds3dScale): void {
+    this.post({ type: "set-nds-3d-scale", scale });
   }
 
   cassetteControl(action: "rewind" | "fast-forward" | "seek", blockIndex?: number): void {
@@ -488,6 +496,7 @@ export class EmulatorWorkerClient {
           msxProfile: msg.msxProfile,
           msxExpansionAudio: msg.msxExpansionAudio,
           snesConfig: msg.snesConfig,
+          ndsConfig: msg.ndsConfig,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
         });
@@ -503,19 +512,44 @@ export class EmulatorWorkerClient {
             : msg.rendererBackend;
 
         if (this.mainRenderer && msg.framePixels && msg.frameWidth && msg.frameHeight) {
-          const metrics = this.mainRenderer.present2D(
-            {
-              displayId: 0,
-              width: msg.frameWidth,
-              height: msg.frameHeight,
-              strideBytes: msg.frameWidth * 4,
-              format: "rgba8888",
-              pixels: msg.framePixels,
-              interlacedField: msg.frameInterlacedField ?? "progressive",
-            },
-            msg.stats.frameIndex,
-          );
-          gpuMs = metrics.gpuMs;
+          let extra3dMs = 0;
+          if (msg.gpuCmdBytes && msg.gpuCmdBytes.byteLength >= 12 && this.mainRenderer.executeGpuCommands) {
+            const m3d = this.mainRenderer.executeGpuCommands(
+              msg.gpuCmdBytes,
+              msg.nds3dScale ?? 1,
+              msg.stats.frameIndex,
+            );
+            extra3dMs = m3d.gpuMs;
+          }
+          const topSurface = {
+            displayId: 0,
+            width: msg.frameWidth,
+            height: msg.frameHeight,
+            strideBytes: msg.frameWidth * 4,
+            format: "rgba8888" as const,
+            pixels: msg.framePixels,
+            interlacedField: msg.frameInterlacedField ?? ("progressive" as const),
+          };
+          const metrics =
+            msg.frame1Pixels &&
+            msg.frame1Width &&
+            msg.frame1Height &&
+            this.mainRenderer.presentDual2D
+              ? this.mainRenderer.presentDual2D(
+                  topSurface,
+                  {
+                    displayId: 1,
+                    width: msg.frame1Width,
+                    height: msg.frame1Height,
+                    strideBytes: msg.frame1Width * 4,
+                    format: "rgba8888",
+                    pixels: msg.frame1Pixels,
+                    interlacedField: "progressive",
+                  },
+                  msg.stats.frameIndex,
+                )
+              : this.mainRenderer.present2D(topSurface, msg.stats.frameIndex);
+          gpuMs = metrics.gpuMs + extra3dMs;
           backend = metrics.backend;
         }
 
@@ -645,6 +679,11 @@ export class EmulatorWorkerClient {
 
       case "snes-mouse-port-updated": {
         this.callbacks.onSnesMousePortUpdated?.(msg.port);
+        break;
+      }
+
+      case "nds-3d-scale-updated": {
+        this.callbacks.onNds3dScaleUpdated?.(msg.scale);
         break;
       }
 

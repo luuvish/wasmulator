@@ -21,6 +21,10 @@ export interface ToolbarState {
   keyboardCaptured: boolean;
   hasRelativePointer: boolean;
   pointerLocked: boolean;
+  hasMicrophone: boolean;
+  liveMicActive: boolean;
+  syntheticBlowActive: boolean;
+  lidClosed: boolean;
 }
 
 export class WmulToolbarElement extends HTMLElement {
@@ -39,6 +43,10 @@ export class WmulToolbarElement extends HTMLElement {
     keyboardCaptured: false,
     hasRelativePointer: false,
     pointerLocked: false,
+    hasMicrophone: false,
+    liveMicActive: false,
+    syntheticBlowActive: false,
+    lidClosed: false,
   };
 
   private rendered = false;
@@ -108,6 +116,9 @@ export class WmulToolbarElement extends HTMLElement {
           <button type="button" class="wmul-tab" data-panel="movie">Movie</button>
           <button type="button" class="wmul-btn" data-action="toggle-kbd-capture" data-el="kbd-btn" hidden title="Capture Keyboard Matrix (Ctrl+Shift+K / Esc to release)">KBD</button>
           <button type="button" class="wmul-btn" data-action="toggle-mouse-lock" data-el="mouse-btn" hidden title="Lock Mouse (Pointer Lock)">Mouse</button>
+          <button type="button" class="wmul-btn" data-el="mic-blow-btn" hidden title="Hold for Synthetic Microphone Blow">Blow Mic</button>
+          <button type="button" class="wmul-btn" data-action="toggle-live-mic" data-el="live-mic-btn" hidden title="Toggle Live Web Audio Microphone">Live Mic</button>
+          <button type="button" class="wmul-btn" data-action="toggle-lid" data-el="lid-btn" hidden title="Toggle Handheld Lid Close">Lid Open</button>
           <button type="button" class="wmul-btn" data-action="toggle-vpad" data-el="vpad-btn" title="Virtual Touch Pad">Pad</button>
           <button type="button" class="wmul-btn" data-action="toggle-hud" data-el="hud-btn" title="Telemetry HUD">HUD</button>
           <button type="button" class="wmul-btn" data-action="fullscreen" title="Fullscreen (F11)">Full</button>
@@ -139,6 +150,25 @@ export class WmulToolbarElement extends HTMLElement {
         this.emit(`wmul:${action}`);
       }
     });
+
+    const blowBtn = this.querySelector<HTMLButtonElement>('[data-el="mic-blow-btn"]');
+    if (blowBtn) {
+      const startBlow = (ev: Event): void => {
+        ev.preventDefault();
+        this.emit("wmul:mic-blow-set", { active: true });
+      };
+      const stopBlow = (): void => {
+        this.emit("wmul:mic-blow-set", { active: false });
+      };
+      blowBtn.addEventListener("pointerdown", startBlow);
+      blowBtn.addEventListener("pointerup", stopBlow);
+      blowBtn.addEventListener("pointercancel", stopBlow);
+      blowBtn.addEventListener("pointerleave", stopBlow);
+      blowBtn.addEventListener("keydown", (ev) => {
+        if (ev.code === "Space" || ev.code === "Enter") startBlow(ev);
+      });
+      blowBtn.addEventListener("keyup", stopBlow);
+    }
 
     this.syncDom();
   }
@@ -198,6 +228,28 @@ export class WmulToolbarElement extends HTMLElement {
           : this.state.systemSlug === "msx"
             ? "Lock MSX Mouse (Pointer Lock)"
             : "Lock Mouse (Pointer Lock)";
+    }
+
+    const isNds = this.state.systemSlug === "nds";
+    const blowBtn = this.querySelector<HTMLButtonElement>('[data-el="mic-blow-btn"]');
+    if (blowBtn) {
+      blowBtn.hidden = !this.state.hasMicrophone;
+      blowBtn.classList.toggle("is-active", this.state.syntheticBlowActive);
+      blowBtn.textContent = this.state.syntheticBlowActive ? "Blowing..." : "Blow Mic";
+    }
+
+    const liveMicBtn = this.querySelector<HTMLButtonElement>('[data-el="live-mic-btn"]');
+    if (liveMicBtn) {
+      liveMicBtn.hidden = !this.state.hasMicrophone;
+      liveMicBtn.classList.toggle("is-active", this.state.liveMicActive);
+      liveMicBtn.textContent = this.state.liveMicActive ? "Mic ON" : "Live Mic";
+    }
+
+    const lidBtn = this.querySelector<HTMLButtonElement>('[data-el="lid-btn"]');
+    if (lidBtn) {
+      lidBtn.hidden = !isNds;
+      lidBtn.classList.toggle("is-active", this.state.lidClosed);
+      lidBtn.textContent = this.state.lidClosed ? "Lid Closed" : "Lid Open";
     }
 
     const vpad = this.querySelector<HTMLButtonElement>('[data-el="vpad-btn"]');

@@ -5,6 +5,7 @@
 
 import type {
   InterlaceField,
+  NdsDualScreenLayout,
   SnesDeinterlaceMode,
   SystemSlug,
   VideoSurfaceView,
@@ -17,11 +18,33 @@ export interface CalibrationConfig {
   overscanCrop: boolean; // NES 8px top & bottom crop (256x240 -> 256x224)
   integerScale: boolean;
   lcdColorCorrection: boolean; // NDS/handheld gamma curve
-  dualScreenLayout: "stacked" | "side-by-side" | "hybrid";
+  dualScreenLayout: NdsDualScreenLayout;
   hingeGapPx: number;
   scale3d: 1 | 2 | 3 | 4;
   pseudoHiresBlend?: boolean;
   deinterlace?: SnesDeinterlaceMode;
+}
+
+export interface HingeGapRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface DualScreenViewportLayout {
+  readonly layout: NdsDualScreenLayout;
+  readonly hingeGapPx: number;
+  readonly top: ViewportRect;
+  readonly bottom: ViewportRect;
+  readonly hingeRect: HingeGapRect | null;
+}
+
+export interface TouchProjectionResult {
+  readonly insideDisplay1: boolean;
+  readonly x: number; // clamped 0..255
+  readonly y: number; // clamped 0..191
+  readonly displayId: 1;
 }
 
 export interface FramePresentationMeta {
@@ -234,6 +257,155 @@ export function computeDisplayViewport(
     uvMinY,
     uvMaxX: 1,
     uvMaxY,
+  };
+}
+
+/**
+ * Computes exact Display 0 (Top) and Display 1 (Bottom Touch) viewports plus physical hinge gap
+ * rect for NDS dual-screen presentation (`stacked`, `side-by-side`, or `hybrid`).
+ */
+export function computeDualScreenLayout(
+  canvasWidth: number,
+  canvasHeight: number,
+  config: Pick<CalibrationConfig, "dualScreenLayout" | "hingeGapPx" | "integerScale">,
+  topWidth = 256,
+  topHeight = 192,
+  bottomWidth = 256,
+  bottomHeight = 192,
+): DualScreenViewportLayout {
+  const cw = Math.max(2, canvasWidth | 0);
+  const ch = Math.max(2, canvasHeight | 0);
+  const tw = Math.max(1, topWidth | 0);
+  const th = Math.max(1, topHeight | 0);
+  const bw = Math.max(1, bottomWidth | 0);
+  const bh = Math.max(1, bottomHeight | 0);
+  const layout: NdsDualScreenLayout =
+    config.dualScreenLayout === "side-by-side" || config.dualScreenLayout === "hybrid"
+      ? config.dualScreenLayout
+      : "stacked";
+  const clampedGap = Math.max(0, Math.min(96, Math.round(config.hingeGapPx || 0)));
+
+  if (layout === "side-by-side") {
+    const gap = Math.min(clampedGap, Math.max(0, Math.floor(cw * 0.4)));
+    const availW = Math.max(2, cw - gap);
+    const totalLogicalW = tw + bw;
+    const maxLogicalH = Math.max(th, bh);
+    let scale = Math.min(availW / totalLogicalW, ch / maxLogicalH);
+    if (config.integerScale && scale >= 1) {
+      scale = Math.floor(scale);
+    }
+    const w0 = Math.max(1, Math.round(tw * scale));
+    const h0 = Math.max(1, Math.round(th * scale));
+    const w1 = Math.max(1, Math.round(bw * scale));
+    const h1 = Math.max(1, Math.round(bh * scale));
+    const totalW = w0 + gap + w1;
+    const maxH = Math.max(h0, h1);
+    const ox = Math.floor((cw - totalW) / 2);
+    const oy = Math.floor((ch - maxH) / 2);
+
+    return {
+      layout,
+      hingeGapPx: gap,
+      top: { x: ox, y: oy + Math.floor((maxH - h0) / 2), width: w0, height: h0, uvMinX: 0, uvMinY: 0, uvMaxX: 1, uvMaxY: 1 },
+      bottom: { x: ox + w0 + gap, y: oy + Math.floor((maxH - h1) / 2), width: w1, height: h1, uvMinX: 0, uvMinY: 0, uvMaxX: 1, uvMaxY: 1 },
+      hingeRect: gap > 0 ? { x: ox + w0, y: oy, width: gap, height: maxH } : null,
+    };
+  }
+
+  if (layout === "hybrid") {
+    // Large primary Display 0 (2x relative size) on the left + Display 1 touch screen on the right
+    const gap = Math.min(clampedGap, Math.max(0, Math.floor(cw * 0.4)));
+    const availW = Math.max(3, cw - gap);
+    const logicalTopW = tw * 2;
+    const logicalTopH = th * 2;
+    const totalLogicalW = logicalTopW + bw;
+    let unitScale = Math.min(availW / totalLogicalW, ch / logicalTopH);
+    if (config.integerScale && unitScale >= 1) {
+      unitScale = Math.floor(unitScale);
+    }
+    const w0 = Math.max(1, Math.round(logicalTopW * unitScale));
+    const h0 = Math.max(1, Math.round(logicalTopH * unitScale));
+    const w1 = Math.max(1, Math.round(bw * unitScale));
+    const h1 = Math.max(1, Math.round(bh * unitScale));
+    const totalW = w0 + gap + w1;
+    const ox = Math.floor((cw - totalW) / 2);
+    const oy = Math.floor((ch - h0) / 2);
+    const bottomY = oy + h0 - h1;
+
+    return {
+      layout,
+      hingeGapPx: gap,
+      top: { x: ox, y: oy, width: w0, height: h0, uvMinX: 0, uvMinY: 0, uvMaxX: 1, uvMaxY: 1 },
+      bottom: { x: ox + w0 + gap, y: bottomY, width: w1, height: h1, uvMinX: 0, uvMinY: 0, uvMaxX: 1, uvMaxY: 1 },
+      hingeRect: gap > 0 ? { x: ox + w0, y: bottomY, width: gap, height: h1 } : null,
+    };
+  }
+
+  // Stacked (default): Display 0 on top, hinge gap in middle, Display 1 touch screen below
+  const gap = Math.min(clampedGap, Math.max(0, Math.floor(ch * 0.4)));
+  const availH = Math.max(2, ch - gap);
+  const totalLogicalH = th + bh;
+  const maxLogicalW = Math.max(tw, bw);
+  let scale = Math.min(cw / maxLogicalW, availH / totalLogicalH);
+  if (config.integerScale && scale >= 1) {
+    scale = Math.floor(scale);
+  }
+  const w0 = Math.max(1, Math.round(tw * scale));
+  const h0 = Math.max(1, Math.round(th * scale));
+  const w1 = Math.max(1, Math.round(bw * scale));
+  const h1 = Math.max(1, Math.round(bh * scale));
+  const totalH = h0 + gap + h1;
+  const maxW = Math.max(w0, w1);
+  const ox = Math.floor((cw - maxW) / 2);
+  const oy = Math.floor((ch - totalH) / 2);
+
+  return {
+    layout,
+    hingeGapPx: gap,
+    top: { x: ox + Math.floor((maxW - w0) / 2), y: oy, width: w0, height: h0, uvMinX: 0, uvMinY: 0, uvMaxX: 1, uvMaxY: 1 },
+    bottom: { x: ox + Math.floor((maxW - w1) / 2), y: oy + h0 + gap, width: w1, height: h1, uvMinX: 0, uvMinY: 0, uvMaxX: 1, uvMaxY: 1 },
+    hingeRect: gap > 0 ? { x: ox, y: oy + h0, width: maxW, height: gap } : null,
+  };
+}
+
+/**
+ * Projects browser pointer/touch client coordinates through the exact active NDS dual-screen
+ * layout (`stacked`, `side-by-side`, or `hybrid`) and hinge gap strictly onto Display 1
+ * (`0..255, 0..191`). Points landing on Display 0, the hinge gap, or letterbox borders return
+ * `insideDisplay1: false` (unless `clampIfDragActive` is used during an active stylus drag).
+ */
+export function mapClientPointToDualScreenTouch(
+  clientX: number,
+  clientY: number,
+  canvasRect: { readonly left: number; readonly top: number; readonly width: number; readonly height: number },
+  canvasPixelWidth: number,
+  canvasPixelHeight: number,
+  config: Pick<CalibrationConfig, "dualScreenLayout" | "hingeGapPx" | "integerScale">,
+  clampIfDragActive = false,
+): TouchProjectionResult {
+  const rectW = Math.max(1, canvasRect.width);
+  const rectH = Math.max(1, canvasRect.height);
+  const px = ((clientX - canvasRect.left) / rectW) * Math.max(1, canvasPixelWidth);
+  const py = ((clientY - canvasRect.top) / rectH) * Math.max(1, canvasPixelHeight);
+
+  const dual = computeDualScreenLayout(canvasPixelWidth, canvasPixelHeight, config);
+  const b = dual.bottom;
+  const inside =
+    px >= b.x &&
+    px < b.x + b.width &&
+    py >= b.y &&
+    py < b.y + b.height;
+
+  const nx = (px - b.x) / Math.max(1, b.width);
+  const ny = (py - b.y) / Math.max(1, b.height);
+  const x = Math.max(0, Math.min(255, Math.floor(nx * 256)));
+  const y = Math.max(0, Math.min(191, Math.floor(ny * 192)));
+
+  return {
+    insideDisplay1: inside || clampIfDragActive,
+    x,
+    y,
+    displayId: 1,
   };
 }
 

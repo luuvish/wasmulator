@@ -9,6 +9,7 @@ import {
   detectMediaSlotForFilename,
   detectSystemFromFilename,
   MSX_MEDIA_SLOT,
+  NDS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
   type CheatEntry,
@@ -17,6 +18,8 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type Nds3dScale,
+  type NdsRuntimeConfig,
   type RendererBackendKind,
   type SnesMousePort,
   type SnesRegion,
@@ -28,6 +31,7 @@ import {
 } from "../abi/types.js";
 import { AudioEngine } from "../audio/audio-engine.js";
 import { InputManager, type InputBindingsSnapshot } from "../input/input-manager.js";
+import { MicCaptureController } from "../input/mic-capture.js";
 import {
   bindVirtualPadPointerEvents,
   renderVirtualPadSvgMarkup,
@@ -72,10 +76,15 @@ import type {
 } from "./components/wmul-storage-panel.js";
 import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
 import {
+  formatNdsFirmwareStatus,
   formatSnesDspFirmwareStatus,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
+  ndsBatterySaveFilename,
+  NDS_CONFIG_STORAGE_KEY,
+  NDS_HLE_DEFAULT_BADGE,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
+  resolveNdsRuntimeConfig,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   snesBatterySaveFilename,
@@ -86,10 +95,15 @@ import {
 import { ToastManager } from "./toast.js";
 
 export {
+  formatNdsFirmwareStatus,
   formatSnesDspFirmwareStatus,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
+  ndsBatterySaveFilename,
+  NDS_CONFIG_STORAGE_KEY,
+  NDS_HLE_DEFAULT_BADGE,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
+  resolveNdsRuntimeConfig,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   snesBatterySaveFilename,
@@ -118,6 +132,7 @@ export class WasmulatorApp {
   private readonly audio = new AudioEngine();
   private readonly pacer = new FramePacer();
   private readonly input: InputManager;
+  private readonly micCapture = new MicCaptureController();
   private readonly flushCtrl: DebouncedFlushController;
   private workerClient: EmulatorWorkerClient | null = null;
 
@@ -155,6 +170,7 @@ export class WasmulatorApp {
   private msxExpansionAudio: MsxExpansionAudioConfig = { ...DEFAULT_MSX_EXPANSION_AUDIO };
   private hasSavedMsxExpansionAudio = false;
   private snesConfig: SnesRuntimeConfig = resolveSnesRuntimeConfig(null);
+  private ndsConfig: NdsRuntimeConfig = resolveNdsRuntimeConfig(null);
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
   private pendingBiosHardReset = false;
@@ -164,9 +180,12 @@ export class WasmulatorApp {
   private cheats: CheatEntry[] = [];
   private rewindMaxMiB = 64;
   private rafId = 0;
+  private canvasPixelWidth = 640;
+  private canvasPixelHeight = 480;
   private unbindVpad: (() => void) | null = null;
   private unbindLifecycle: (() => void) | null = null;
   private unbindPointerLock: (() => void) | null = null;
+  private unbindAbsoluteTouch: (() => void) | null = null;
   private lastHudUpdate = 0;
 
   // DOM Elements
@@ -224,6 +243,10 @@ export class WasmulatorApp {
     if (savedSnesConfig) {
       this.snesConfig = resolveSnesRuntimeConfig(savedSnesConfig);
     }
+    const savedNdsConfig = await this.opfs.loadJson<NdsRuntimeConfig>(NDS_CONFIG_STORAGE_KEY);
+    if (savedNdsConfig) {
+      this.ndsConfig = resolveNdsRuntimeConfig(savedNdsConfig);
+    }
 
     // Acquire exclusive OPFS lock for initial save namespace
     this.locks.onChange((state) => {
@@ -268,6 +291,9 @@ export class WasmulatorApp {
         if (ev.snesConfig && this.systemSlug !== "snes") {
           this.snesConfig = resolveSnesRuntimeConfig(ev.snesConfig);
         }
+        if (ev.ndsConfig && this.systemSlug !== "nds") {
+          this.ndsConfig = resolveNdsRuntimeConfig(ev.ndsConfig);
+        }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
           nativeFpsDen: ev.descriptor.nativeFpsDen,
@@ -282,6 +308,10 @@ export class WasmulatorApp {
           keyboardCaptured: this.input.isKeyboardCaptured(),
           hasRelativePointer: this.input.hasRelativePointer(),
           pointerLocked: this.input.isPointerLockActive(),
+          hasMicrophone: this.input.hasMicrophone(),
+          liveMicActive: this.micCapture.isLiveMicEnabled,
+          syntheticBlowActive: this.micCapture.isSyntheticBlowActive,
+          lidClosed: this.input.isLidClosed(),
         });
         this.hudEl.update({
           transportMode: ev.transportMode,
@@ -377,6 +407,14 @@ export class WasmulatorApp {
         this.snesConfig = { ...this.snesConfig, mousePort: port };
         this.refreshInputPanel();
       },
+      onNds3dScaleUpdated: (scale) => {
+        this.ndsConfig = { ...this.ndsConfig, internal3dScale: scale };
+        this.calibration = { ...this.calibration, scale3d: scale };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+        });
+      },
       onFirmwareMounted: (ev) => {
         if (ev.opl4WavebankLoaded !== undefined) {
           this.opl4WavebankLoaded = ev.opl4WavebankLoaded;
@@ -456,9 +494,15 @@ export class WasmulatorApp {
       sampleRate: actualSampleRate,
     });
 
-    // Attach keyboard, pointer lock, resize observer, drag-and-drop, and lifecycle flush hooks
+    // Attach keyboard, pointer lock, absolute touch (NDS Display 1), resize observer, drag-and-drop, and lifecycle flush hooks
     this.input.attachKeyboard(window);
     this.unbindPointerLock = this.input.attachPointerLock(this.canvasEl, document, window);
+    this.unbindAbsoluteTouch = this.input.attachAbsoluteTouch(
+      this.canvasEl,
+      () => this.calibration,
+      () => ({ width: this.canvasPixelWidth, height: this.canvasPixelHeight }),
+      window,
+    );
     this.input.onChange(() => {
       this.syncInputBadges();
       this.refreshInputPanel();
@@ -535,7 +579,7 @@ export class WasmulatorApp {
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
         <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP) belong to their respective owners.</span>
       </footer>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.iso,.cso,.pbp,.elf,.prx" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -632,6 +676,58 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:toggle-mouse-lock", () => {
       this.toggleMousePointerLock(!this.input.isPointerLockActive());
     });
+    this.root.addEventListener("wmul:mic-blow-set", (ev) => {
+      const { active } = (ev as CustomEvent<{ active: boolean }>).detail;
+      this.micCapture.setSyntheticBlow(active);
+      this.syncInputBadges();
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:toggle-live-mic", async () => {
+      if (this.micCapture.isLiveMicEnabled) {
+        this.micCapture.disableLiveMic();
+        this.toast.show("Live Web Audio microphone disabled.", "info", 2200);
+      } else {
+        const res = await this.micCapture.enableLiveMic();
+        if (res.ok) {
+          this.toast.show("Live Web Audio microphone enabled.", "info", 2400);
+        } else {
+          this.toast.show(
+            res.error ?? "Live microphone unavailable; hold Blow Mic for Synthetic Blow.",
+            "warn",
+            4500,
+          );
+        }
+      }
+      this.syncInputBadges();
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:toggle-lid", () => {
+      const next = !this.input.isLidClosed();
+      this.input.setLidClosed(next);
+      this.ndsConfig = { ...this.ndsConfig, lidClosed: next };
+      void this.opfs.saveJson(NDS_CONFIG_STORAGE_KEY, this.ndsConfig);
+      this.toast.show(next ? "NDS Lid Closed (Sleep Switch ON)." : "NDS Lid Opened.", "info", 2000);
+    });
+    this.root.addEventListener("wmul:lid-set", (ev) => {
+      const { closed } = (ev as CustomEvent<{ closed: boolean }>).detail;
+      this.input.setLidClosed(closed);
+      this.ndsConfig = { ...this.ndsConfig, lidClosed: closed };
+      void this.opfs.saveJson(NDS_CONFIG_STORAGE_KEY, this.ndsConfig);
+    });
+    this.root.addEventListener("wmul:nds-3d-scale-change", (ev) => {
+      const { scale } = (ev as CustomEvent<{ scale: Nds3dScale }>).detail;
+      this.ndsConfig = { ...this.ndsConfig, internal3dScale: scale };
+      this.calibration = { ...this.calibration, scale3d: scale };
+      void this.opfs.saveJson(NDS_CONFIG_STORAGE_KEY, this.ndsConfig);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setNds3dScale(scale);
+      this.workerClient?.setCalibration(this.calibration);
+      this.toast.show(
+        `NDS 3D internal resolution set to ${scale}× (${256 * scale}×${192 * scale}).`,
+        "info",
+        2400,
+      );
+    });
     this.root.addEventListener("wmul:toggle-hud", () => {
       this.hudVisible = !this.hudVisible;
       this.hudEl.update({ visible: this.hudVisible });
@@ -667,6 +763,16 @@ export class WasmulatorApp {
       this.calibration = (ev as CustomEvent<{ calibration: CalibrationConfig }>).detail.calibration;
       this.workerClient?.setCalibration(this.calibration);
       void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      if (this.systemSlug === "nds") {
+        this.ndsConfig = {
+          ...this.ndsConfig,
+          dualScreenLayout: this.calibration.dualScreenLayout,
+          hingeGapPx: this.calibration.hingeGapPx,
+          lcdColorCorrection: this.calibration.lcdColorCorrection,
+          internal3dScale: this.calibration.scale3d,
+        };
+        void this.opfs.saveJson(NDS_CONFIG_STORAGE_KEY, this.ndsConfig);
+      }
     });
     this.root.addEventListener("wmul:snes-region-change", (ev) => {
       const { region } = (ev as CustomEvent<{ region: SnesRegion }>).detail;
@@ -1032,7 +1138,13 @@ export class WasmulatorApp {
   private async ejectMediaSlot(slotId: number): Promise<void> {
     const slotInfo = this.mountedSlots.get(slotId);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
-    if (isSnesSram || (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE)) {
+    const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    if (
+      isSnesSram ||
+      isNdsSave ||
+      (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
+      (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD)
+    ) {
       await this.flushCtrl.flushNow("eject");
     } else if (slotInfo?.writable && slotInfo.dirty) {
       await this.flushSingleFloppySlot(slotId, "eject");
@@ -1044,13 +1156,19 @@ export class WasmulatorApp {
       this.mountedSlots.delete(SNES_MEDIA_SLOT.SRAM);
       this.dirtyFloppySlots.delete(SNES_MEDIA_SLOT.SRAM);
     }
+    if (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) {
+      this.mountedSlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
+      this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
+    }
     if (slotId === MSX_MEDIA_SLOT.CASSETTE) {
       this.cassetteStatus = null;
     }
     this.hasMountedMedia =
       this.systemSlug === "snes"
         ? this.mountedSlots.has(SNES_MEDIA_SLOT.CARTRIDGE)
-        : this.mountedSlots.size > 0;
+        : this.systemSlug === "nds"
+          ? this.mountedSlots.has(NDS_MEDIA_SLOT.GAME_CARD)
+          : this.mountedSlots.size > 0;
     const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
     this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? null) : null;
     this.toolbarEl.update({ mediaName: this.currentMediaName });
@@ -1063,23 +1181,29 @@ export class WasmulatorApp {
     if (!this.workerClient) return;
     const slotInfo = this.mountedSlots.get(slotId);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
+    const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
-    if (!bytes && isSnesSram) {
+    if (!bytes && (isSnesSram || isNdsSave)) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
     if (!bytes) {
       this.toast.show(
         isSnesSram
           ? "No battery SRAM data available to export."
-          : "No disk image data available to export.",
+          : isNdsSave
+            ? "No NDS Save Backup data available to export."
+            : "No disk image data available to export.",
         "warn",
       );
       return;
     }
-    const baseStem = (this.currentMediaName ?? "snes-save").replace(/\.(sfc|smc|fig|swc)$/i, "");
+    const baseStem = (this.currentMediaName ?? (isNdsSave ? "nds-save" : "snes-save")).replace(
+      /\.(sfc|smc|fig|swc|nds|srl|ids)$/i,
+      "",
+    );
     const name =
       slotInfo?.name ??
-      (isSnesSram ? `${baseStem}.srm` : `msx-slot${slotId}.dsk`);
+      (isSnesSram ? `${baseStem}.srm` : isNdsSave ? `${baseStem}.sav` : `msx-slot${slotId}.dsk`);
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
   }
@@ -1112,14 +1236,18 @@ export class WasmulatorApp {
     const isWritable = Boolean(slotDesc?.writable);
     const isHotSwappable = Boolean(slotDesc?.hotSwappable);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
+    const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
     const occupiedBefore = new Set(this.mountedSlots.keys());
     const autoBootReset = shouldHardResetOnMediaMount(this.systemSlug, slotId, occupiedBefore);
 
-    if (isSnesSram) {
+    if (isSnesSram || isNdsSave) {
       const bytes = new Uint8Array(await file.arrayBuffer());
+      const saveKey = isSnesSram
+        ? snesBatterySaveFilename(this.currentMediaKey)
+        : ndsBatterySaveFilename(this.currentMediaKey);
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (!this.readOnlyConflict) {
-        await this.opfs.writeBytes("saves", snesBatterySaveFilename(this.currentMediaKey), bytes);
+        await this.opfs.writeBytes("saves", saveKey, bytes);
       }
       this.mountedSlots.set(slotId, {
         slotId,
@@ -1127,9 +1255,14 @@ export class WasmulatorApp {
         sizeBytes: bytes.byteLength,
         writable: true,
         dirty: false,
-        opfsKey: snesBatterySaveFilename(this.currentMediaKey),
+        opfsKey: saveKey,
       });
-      this.toast.show(`Loaded SNES Battery SRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
+      this.toast.show(
+        isSnesSram
+          ? `Loaded SNES Battery SRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+          : `Loaded NDS Save Backup '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+        "info",
+      );
       await this.refreshStoragePanel();
       return;
     }
@@ -1208,6 +1341,16 @@ export class WasmulatorApp {
             writable: true,
             dirty: false,
             opfsKey: snesBatterySaveFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "nds") {
+          const savName = `${file.name.replace(/\.(nds|srl|ids)$/i, "")}.sav`;
+          this.mountedSlots.set(NDS_MEDIA_SLOT.SAVE_BACKUP, {
+            slotId: NDS_MEDIA_SLOT.SAVE_BACKUP,
+            name: savName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: ndsBatterySaveFilename(this.currentMediaKey),
           });
         }
       }
@@ -1362,6 +1505,13 @@ export class WasmulatorApp {
             sramInfo.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(SNES_MEDIA_SLOT.SRAM);
+        } else if (this.systemSlug === "nds") {
+          const savInfo = this.mountedSlots.get(NDS_MEDIA_SLOT.SAVE_BACKUP);
+          if (savInfo) {
+            savInfo.dirty = false;
+            savInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
         }
       } catch (err) {
         if (isOpfsLockError(err)) {
@@ -1379,7 +1529,11 @@ export class WasmulatorApp {
             .filter((s) => s.writable)
             .map((s) => s.slotId)
         : Array.from(this.dirtyFloppySlots)
-    ).filter((slotId) => !(this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM));
+    ).filter(
+      (slotId) =>
+        !(this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) &&
+        !(this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP),
+    );
     for (const slotId of slotsToFlush) {
       await this.flushSingleFloppySlot(slotId, reason);
     }
@@ -1419,6 +1573,15 @@ export class WasmulatorApp {
         pseudoHiresBlend: this.snesConfig.videoOptions.pseudoHiresBlend,
         deinterlace: this.snesConfig.videoOptions.deinterlace,
       };
+    } else if (descriptor.slug === "nds") {
+      this.calibration = {
+        ...this.calibration,
+        dualScreenLayout: this.ndsConfig.dualScreenLayout,
+        hingeGapPx: this.ndsConfig.hingeGapPx,
+        lcdColorCorrection: this.ndsConfig.lcdColorCorrection,
+        scale3d: this.ndsConfig.internal3dScale,
+      };
+      this.input.setLidClosed(this.ndsConfig.lidClosed);
     }
     this.workerClient?.setCalibration(this.calibration);
     this.displayPanelEl.update({
@@ -1479,6 +1642,8 @@ export class WasmulatorApp {
       this.workerClient?.setSnesRegion(this.snesConfig.region);
       this.workerClient?.setSnesVideoOptions(this.snesConfig.videoOptions);
       this.workerClient?.setSnesMousePort(this.snesConfig.mousePort);
+    } else if (descriptor.slug === "nds") {
+      this.workerClient?.setNds3dScale(this.ndsConfig.internal3dScale);
     }
 
     await this.refreshStoragePanel();
@@ -1505,6 +1670,10 @@ export class WasmulatorApp {
       keyboardCaptured: this.input.isKeyboardCaptured(),
       hasRelativePointer: this.input.hasRelativePointer(),
       pointerLocked: this.input.isPointerLockActive(),
+      hasMicrophone: this.input.hasMicrophone(),
+      liveMicActive: this.micCapture.isLiveMicEnabled,
+      syntheticBlowActive: this.micCapture.isSyntheticBlowActive,
+      lidClosed: this.input.isLidClosed(),
     });
   }
 
@@ -1580,6 +1749,9 @@ export class WasmulatorApp {
         keyboardCaptured: this.input.isKeyboardCaptured(),
         pointerLocked: this.input.isPointerLockActive(),
         snesMousePort: this.snesConfig.mousePort,
+        liveMicActive: this.micCapture.isLiveMicEnabled,
+        syntheticBlowActive: this.micCapture.isSyntheticBlowActive,
+        lidClosed: this.input.isLidClosed(),
       },
     );
   }
@@ -1730,6 +1902,8 @@ export class WasmulatorApp {
           promptEl.textContent = "Drop a .rom / .dsk / .cas file here or click Open ROM";
         } else if (this.systemSlug === "snes") {
           promptEl.textContent = "Drop a .sfc / .smc / .fig / .swc ROM here or click Open ROM";
+        } else if (this.systemSlug === "nds") {
+          promptEl.textContent = "Drop a .nds / .srl / .ids ROM here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
@@ -1758,6 +1932,10 @@ export class WasmulatorApp {
       if (plan.action === "rewind") {
         this.workerClient.rewindStep(plan.steps);
       } else {
+        if (this.input.hasMicrophone()) {
+          const mic = this.micCapture.sample();
+          this.input.setMicState(mic.level, mic.flags);
+        }
         const packed = this.input.samplePacked();
         this.workerClient.step(plan.steps, plan.skipVideoSteps, plan.muteAudio, packed);
       }
@@ -1849,6 +2027,8 @@ export class WasmulatorApp {
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const w = Math.max(256, Math.floor(rect.width * dpr));
       const h = Math.max(240, Math.floor(rect.height * dpr));
+      this.canvasPixelWidth = w;
+      this.canvasPixelHeight = h;
       this.workerClient?.resize(w, h);
     };
     if (typeof ResizeObserver !== "undefined") {
@@ -1865,6 +2045,8 @@ export class WasmulatorApp {
     this.unbindVpad?.();
     this.unbindLifecycle?.();
     this.unbindPointerLock?.();
+    this.unbindAbsoluteTouch?.();
+    this.micCapture.dispose();
     this.flushCtrl.dispose();
     this.locks.dispose();
     this.audio.dispose();

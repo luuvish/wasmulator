@@ -6,7 +6,9 @@ import {
   createEmptyInputFrame,
   INPUT_FRAME_BYTES,
   keyboardLayoutToCode,
+  MIC_FLAG,
   packInputFrame,
+  PAD_BIT,
   padButtonBit,
   POINTER_FLAG,
   type InputFrameState,
@@ -16,6 +18,10 @@ import type {
   KeyboardLayoutId,
   SystemDescriptor,
 } from "../abi/types.js";
+import {
+  mapClientPointToDualScreenTouch,
+  type CalibrationConfig,
+} from "../renderer/calibration.js";
 import {
   isMsxMatrixKeyCode,
   writePressedCodesToMsxMatrix,
@@ -175,6 +181,7 @@ export class InputManager {
   private pointerX = 0;
   private pointerY = 0;
   private pointerButtons = 0;
+  private pointerDisplayId = 1;
   private mouseLocked = false;
   private relativeDeltaX = 0;
   private relativeDeltaY = 0;
@@ -183,6 +190,8 @@ export class InputManager {
   private keyboardCaptureEnabled = false;
   private readonly manualMatrix = new Uint8Array(16);
   private micLevel = 0;
+  private micFlags = 0;
+  private lidClosed = false;
   private frameSeq = 0;
 
   private readonly frameState: InputFrameState = createEmptyInputFrame();
@@ -226,6 +235,14 @@ export class InputManager {
       this.relativeDeltaY = 0;
       this.relativeMouseButtons = 0;
     }
+    if (!this.hasAbsoluteTouch()) {
+      this.pointerButtons = 0;
+    }
+    if (!this.hasMicrophone()) {
+      this.micLevel = 0;
+      this.micFlags = 0;
+    }
+    this.lidClosed = false;
     this.emitChange();
   }
 
@@ -248,6 +265,27 @@ export class InputManager {
     return this.descriptor.inputPorts.some(
       (p) => p.device.kind === "pointer" && p.device.relative,
     );
+  }
+
+  hasAbsoluteTouch(): boolean {
+    return this.descriptor.inputPorts.some(
+      (p) => p.device.kind === "pointer" && !p.device.relative,
+    );
+  }
+
+  hasMicrophone(): boolean {
+    return this.descriptor.inputPorts.some((p) => p.device.kind === "microphone");
+  }
+
+  isLidClosed(): boolean {
+    return this.lidClosed;
+  }
+
+  setLidClosed(closed: boolean): void {
+    const next = Boolean(closed);
+    if (this.lidClosed === next) return;
+    this.lidClosed = next;
+    this.emitChange();
   }
 
   getKeyboardLayout(): KeyboardLayoutId {
@@ -486,14 +524,105 @@ export class InputManager {
     this.virtualAxis0Y = ay;
   }
 
-  setPointer(x: number, y: number, buttons: number): void {
+  setPointer(x: number, y: number, buttons: number, displayId?: number): void {
     this.pointerX = x | 0;
     this.pointerY = y | 0;
     this.pointerButtons = buttons & 0xff;
+    if (displayId !== undefined) {
+      this.pointerDisplayId = displayId & 0b11;
+    }
+  }
+
+  /**
+   * Sets absolute NDS Display 1 touch coordinates clamped strictly to `0..255, 0..191`
+   * (`relative = false`, `pointer_flags = ACTIVE | (displayId << DISPLAY_ID_SHIFT)`).
+   */
+  setAbsoluteTouch(x: number, y: number, active: boolean, displayId = 1): void {
+    this.pointerX = Math.max(0, Math.min(255, Math.round(x)));
+    this.pointerY = Math.max(0, Math.min(191, Math.round(y)));
+    this.pointerButtons = active ? 1 : 0;
+    this.pointerDisplayId = displayId & 0b11;
+  }
+
+  /**
+   * Attaches pointer/touch event listeners to the emulator canvas to project coordinates through
+   * the active dual-screen layout (`stacked` / `side-by-side` / `hybrid`) + hinge gap strictly
+   * onto Display 1 (`0..255, 0..191`).
+   */
+  attachAbsoluteTouch(
+    canvas: HTMLCanvasElement,
+    getCalibration: () => Pick<CalibrationConfig, "dualScreenLayout" | "hingeGapPx" | "integerScale">,
+    getCanvasPixelSize?: () => { readonly width: number; readonly height: number },
+    win: Window = window,
+  ): () => void {
+    let activePointerId: number | null = null;
+
+    const project = (ev: PointerEvent, dragActive: boolean) => {
+      const rect = canvas.getBoundingClientRect();
+      const pixelSize = getCanvasPixelSize?.() ?? {
+        width: Math.max(1, canvas.width || Math.round(rect.width)),
+        height: Math.max(1, canvas.height || Math.round(rect.height)),
+      };
+      return mapClientPointToDualScreenTouch(
+        ev.clientX,
+        ev.clientY,
+        rect,
+        pixelSize.width,
+        pixelSize.height,
+        getCalibration(),
+        dragActive,
+      );
+    };
+
+    const onPointerDown = (ev: PointerEvent): void => {
+      if (!this.hasAbsoluteTouch()) return;
+      if (ev.pointerType === "mouse" && ev.button !== 0) return;
+      const hit = project(ev, false);
+      if (!hit.insideDisplay1) return;
+      ev.preventDefault();
+      activePointerId = ev.pointerId;
+      canvas.setPointerCapture?.(ev.pointerId);
+      this.setAbsoluteTouch(hit.x, hit.y, true, hit.displayId);
+    };
+
+    const onPointerMove = (ev: PointerEvent): void => {
+      if (activePointerId === null || ev.pointerId !== activePointerId) return;
+      if (!this.hasAbsoluteTouch()) return;
+      const hit = project(ev, true);
+      this.setAbsoluteTouch(hit.x, hit.y, true, hit.displayId);
+    };
+
+    const onPointerEnd = (ev: PointerEvent): void => {
+      if (activePointerId === null || ev.pointerId !== activePointerId) return;
+      activePointerId = null;
+      this.setAbsoluteTouch(this.pointerX, this.pointerY, false, 1);
+    };
+
+    canvas.addEventListener("pointerdown", onPointerDown);
+    win.addEventListener("pointermove", onPointerMove);
+    win.addEventListener("pointerup", onPointerEnd);
+    win.addEventListener("pointercancel", onPointerEnd);
+
+    return () => {
+      canvas.removeEventListener("pointerdown", onPointerDown);
+      win.removeEventListener("pointermove", onPointerMove);
+      win.removeEventListener("pointerup", onPointerEnd);
+      win.removeEventListener("pointercancel", onPointerEnd);
+      if (activePointerId !== null) {
+        activePointerId = null;
+        this.setAbsoluteTouch(this.pointerX, this.pointerY, false, 1);
+      }
+    };
   }
 
   setMicLevel(level: number): void {
     this.micLevel = Math.max(0, Math.min(255, level | 0));
+    this.micFlags = this.micLevel > 0 ? MIC_FLAG.SYNTHETIC_BLOW : 0;
+  }
+
+  setMicState(level: number, flags: number): void {
+    this.micLevel = Math.max(0, Math.min(255, level | 0));
+    this.micFlags = flags & 0xff;
   }
 
   /**
@@ -552,6 +681,10 @@ export class InputManager {
       axis1Y = r.ay;
     }
 
+    if (this.lidClosed) {
+      pad0 |= PAD_BIT.LID;
+    }
+
     this.frameState.pad0Buttons = pad0 >>> 0;
     this.frameState.pad1Buttons = pad1 >>> 0;
     this.frameState.pad0Axes[0] = axis0X;
@@ -594,7 +727,10 @@ export class InputManager {
       const absPort = this.descriptor.inputPorts.find(
         (p) => p.device.kind === "pointer" && !p.device.relative,
       );
-      const displayId = absPort && absPort.device.kind === "pointer" ? absPort.device.displayId & 0b11 : 0;
+      const displayId =
+        absPort && absPort.device.kind === "pointer"
+          ? absPort.device.displayId & 0b11
+          : this.pointerDisplayId & 0b11;
       this.frameState.pointerX = this.pointerX;
       this.frameState.pointerY = this.pointerY;
       this.frameState.pointerButtons = this.pointerButtons;
@@ -628,7 +764,7 @@ export class InputManager {
     this.frameState.keyboardLayout = keyboardLayoutToCode(this.keyboardLayout);
 
     this.frameState.micLevel = this.micLevel;
-    this.frameState.micFlags = this.micLevel > 0 ? 1 : 0;
+    this.frameState.micFlags = this.micFlags;
     this.frameState.systemFlags = 0;
     void (++this.frameSeq);
 
