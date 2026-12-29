@@ -13,6 +13,8 @@ import type {
 import {
   getMsxLayoutDisplayName,
   getMsxLayoutHint,
+  getPc88LayoutDisplayName,
+  getPc88LayoutHint,
   type AnalogKeyBindings,
   type InputBindingsSnapshot,
 } from "../../input/input-manager.js";
@@ -169,6 +171,16 @@ export class WmulInputMapperElement extends HTMLElement {
       (p) => p.device.kind === "pointer" && p.device.relative,
     );
 
+    const isPc88 = this.descriptor?.slug === "pc88";
+    const layoutDisplayName = (layout: KeyboardLayoutId): string =>
+      isPc88 ? getPc88LayoutDisplayName(layout) : getMsxLayoutDisplayName(layout);
+    const layoutHint = isPc88
+      ? getPc88LayoutHint(this.keyboardLayout)
+      : getMsxLayoutHint(this.keyboardLayout);
+    const kbdPassthroughHint = isPc88
+      ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/JIS typing into PC-8801."
+      : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
+
     const kbdMatrixHtml =
       kbdPort && kbdPort.device.kind === "keyboard-matrix"
         ? `
@@ -180,7 +192,7 @@ export class WmulInputMapperElement extends HTMLElement {
                 ${kbdPort.device.layouts
                   .map(
                     (layout) =>
-                      `<option value="${layout}" ${layout === this.keyboardLayout ? "selected" : ""}>${getMsxLayoutDisplayName(layout)}</option>`,
+                      `<option value="${layout}" ${layout === this.keyboardLayout ? "selected" : ""}>${layoutDisplayName(layout)}</option>`,
                   )
                   .join("")}
               </select>
@@ -194,8 +206,8 @@ export class WmulInputMapperElement extends HTMLElement {
                 ${this.keyboardCaptured ? "Keyboard Capture: ON (Esc to release)" : "Enable Keyboard Capture (Ctrl+Shift+K)"}
               </button>
             </div>
-            <p class="wmul-hint">${getMsxLayoutHint(this.keyboardLayout)}</p>
-            <p class="wmul-hint">Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.</p>
+            <p class="wmul-hint">${layoutHint}</p>
+            <p class="wmul-hint">${kbdPassthroughHint}</p>
           </div>
         `
         : "";

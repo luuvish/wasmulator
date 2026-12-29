@@ -180,6 +180,14 @@ export function createCalibrationForSystem(
         deinterlace: "weave",
         ...overrides,
       };
+    case "pc88":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
     case "nes":
     default:
       return { ...base, ...overrides };

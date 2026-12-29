@@ -67,6 +67,7 @@ import {
   createZeroRumbleState,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PSX_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   GB_BOOT_ROM_SIZE_BYTES,
@@ -82,6 +83,11 @@ import {
   MSX_MEDIA_SLOT,
   NDS_FPS,
   NDS_MEDIA_SLOT,
+  PC88_DISPLAY_HEIGHT,
+  PC88_DISPLAY_WIDTH,
+  PC88_FPS_15KHZ,
+  PC88_FPS_24KHZ,
+  PC88_MEDIA_SLOT,
   PSP_FPS,
   PSP_MEDIA_SLOT,
   PSX_BIOS_SIZE_BYTES,
@@ -109,6 +115,9 @@ import {
   type MsxProfileConfig,
   type MsxRegion,
   type Nds3dScale,
+  type Pc88BootMode,
+  type Pc88MachineProfile,
+  type Pc88RuntimeConfig,
   type Psp3dScale,
   type PspUtilityDialogRequest,
   type PspUtilityDialogResponse,
@@ -171,6 +180,66 @@ export function msxProfileDisplayName(profile: MsxMachineProfile): string {
     case "korean-msx2plus":
       return "MSX2+ (Korean)";
   }
+}
+
+export function pc88ProfileDisplayName(profile: Pc88MachineProfile): string {
+  return profile === "ma" ? "PC-8801MA" : "PC-8801mkII SR";
+}
+
+/** Standard 24-byte ASCII signature for PC-8801 `.t88` tape container images. */
+export const PC88_T88_HEADER_PREFIX = "PC-8801 Tape Image(T88)";
+
+/**
+ * Clean-room PC-8801 `.t88` / `.cmt` tape block indexer:
+ * - `.t88`: validates 24-byte header and records every `0x0101` Data chunk offset
+ * - `.cmt`: locates standard 10-byte `0xD3` BASIC header blocks (or splits raw byte streams cleanly)
+ */
+export function parsePc88TapeBlockOffsets(bytes: Uint8Array): number[] {
+  if (bytes.byteLength === 0) return [];
+  let isT88 = bytes.byteLength >= 24;
+  if (isT88) {
+    for (let i = 0; i < PC88_T88_HEADER_PREFIX.length; i++) {
+      if (bytes[i] !== PC88_T88_HEADER_PREFIX.charCodeAt(i)) {
+        isT88 = false;
+        break;
+      }
+    }
+  }
+  if (isT88) {
+    const offsets: number[] = [];
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let pos = 24;
+    while (pos + 4 <= bytes.byteLength) {
+      const tag = view.getUint16(pos, true);
+      const len = view.getUint16(pos + 2, true);
+      if (tag === 0x0000) break;
+      if (tag === 0x0101) {
+        offsets.push(pos);
+      }
+      pos += 4 + len;
+    }
+    return offsets.length > 0 ? offsets : [0];
+  }
+
+  // Raw .cmt tape stream: look for 10x 0xD3 BASIC header markers
+  const cmtOffsets: number[] = [];
+  for (let i = 0; i + 10 <= bytes.byteLength; i++) {
+    let allD3 = true;
+    for (let j = 0; j < 10; j++) {
+      if (bytes[i + j] !== 0xd3) {
+        allD3 = false;
+        break;
+      }
+    }
+    if (allD3) {
+      cmtOffsets.push(i);
+      i += 9;
+    }
+  }
+  if (cmtOffsets.length > 0) {
+    return cmtOffsets;
+  }
+  return [0];
 }
 
 export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
@@ -946,6 +1015,152 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 6,
       };
+    case "pc88":
+      return {
+        id: SystemId.Pc88,
+        slug: "pc88",
+        displayName: "PC-8801mkII SR",
+        nativeFpsNum: PC88_FPS_24KHZ.num,
+        nativeFpsDen: PC88_FPS_24KHZ.den,
+        displays: [
+          {
+            id: 0,
+            label: "CRT Display",
+            maxWidth: PC88_DISPLAY_WIDTH,
+            maxHeight: PC88_DISPLAY_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "OPN Joypad",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"],
+              axes: [],
+            },
+          },
+          {
+            portId: 1,
+            label: "PC-8801 Keyboard",
+            device: {
+              kind: "keyboard-matrix",
+              rows: 12,
+              cols: 8,
+              layouts: ["intl", "jis"],
+            },
+          },
+          {
+            portId: 2,
+            label: "PC-8801 Bus Mouse",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: PC88_MEDIA_SLOT.DRIVE_1,
+            label: "Floppy Drive 1",
+            extensions: [".d88", ".d77", ".dsk"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: PC88_MEDIA_SLOT.DRIVE_2,
+            label: "Floppy Drive 2",
+            extensions: [".d88", ".d77", ".dsk"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: PC88_MEDIA_SLOT.CASSETTE,
+            label: "Cassette Tape",
+            extensions: [".t88", ".cmt"],
+            writable: false,
+            required: false,
+            hotSwappable: true,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "pc88-n88",
+            label: "N88-BASIC Main ROM (32 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 32768,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "pc88-n88-0",
+            label: "N88-BASIC Ext ROM 0 (8 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 8192,
+            category: "bios",
+          },
+          {
+            slotId: 2,
+            key: "pc88-n88-1",
+            label: "N88-BASIC Ext ROM 1 (8 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 8192,
+            category: "bios",
+          },
+          {
+            slotId: 3,
+            key: "pc88-n88-2",
+            label: "N88-BASIC Ext ROM 2 (8 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 8192,
+            category: "bios",
+          },
+          {
+            slotId: 4,
+            key: "pc88-n88-3",
+            label: "N88-BASIC Ext ROM 3 (8 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 8192,
+            category: "bios",
+          },
+          {
+            slotId: 5,
+            key: "pc88-disk",
+            label: "Sub-CPU Disk BIOS ROM",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 2048,
+            category: "bios",
+          },
+          {
+            slotId: 6,
+            key: "pc88-kanji",
+            label: "Kanji ROM Lv1+Lv2",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 262144,
+            category: "extension",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
   }
 }
 
@@ -1028,6 +1243,7 @@ export class MockCore implements CoreInstance {
   private psxRegion: PsxRegion = "auto";
   private psxVideoOptions: PsxVideoOptions = { ...DEFAULT_PSX_VIDEO_OPTIONS };
   private psxControllerMode: PsxControllerMode = "dualshock";
+  private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private psxDiscSwapCount = 0;
   private psxLeftAnalogX = 0;
   private psxLeftAnalogY = 0;
@@ -1143,6 +1359,10 @@ export class MockCore implements CoreInstance {
       this.cassetteBlocks = parseCasBlockOffsets(copy);
       this.cassetteBlockIndex = 0;
       this.cassetteMotorOn = false;
+    } else if (this.descriptor.slug === "pc88" && slotId === PC88_MEDIA_SLOT.CASSETTE) {
+      this.cassetteBlocks = parsePc88TapeBlockOffsets(copy);
+      this.cassetteBlockIndex = 0;
+      this.cassetteMotorOn = false;
     }
 
     if (
@@ -1207,14 +1427,19 @@ export class MockCore implements CoreInstance {
         this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ copy[i]!) & 0xff;
       }
       this.mediaColorSeed = hash & 0x3f;
-      this.reset("hard");
+      if (this.descriptor.slug !== "pc88") {
+        this.reset("hard");
+      }
     }
   }
 
   ejectMedia(slotId: number): void {
     const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
     this.mediaSlots.delete(slotId);
-    if (this.descriptor.slug === "msx" && slotId === MSX_MEDIA_SLOT.CASSETTE) {
+    if (
+      (this.descriptor.slug === "msx" && slotId === MSX_MEDIA_SLOT.CASSETTE) ||
+      (this.descriptor.slug === "pc88" && slotId === PC88_MEDIA_SLOT.CASSETTE)
+    ) {
       this.cassetteBlocks = [];
       this.cassetteBlockIndex = 0;
       this.cassetteMotorOn = false;
@@ -1237,7 +1462,7 @@ export class MockCore implements CoreInstance {
       this.gbRtcState = null;
       this.gbMbc5RumbleActive = false;
     }
-    if (slotId === 0 || !slotDesc?.hotSwappable) {
+    if ((slotId === 0 && this.descriptor.slug !== "pc88") || !slotDesc?.hotSwappable) {
       this.mediaFingerprint.fill(0);
       this.mediaColorSeed = 0;
       this.reset("hard");
@@ -1484,6 +1709,30 @@ export class MockCore implements CoreInstance {
     return this.psxControllerMode;
   }
 
+  setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
+    const normProfile: Pc88MachineProfile = profile === "ma" ? "ma" : "mk2sr";
+    const normMode: Pc88BootMode =
+      mode === "v1h" || mode === "v1s" || mode === "n" ? mode : "v2";
+    this.pc88Config = {
+      profile: normProfile,
+      mode: normMode,
+      scanlines200: Boolean(scanlines200),
+    };
+    if (this.descriptor.slug === "pc88") {
+      const fps = normMode === "n" ? PC88_FPS_15KHZ : PC88_FPS_24KHZ;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: pc88ProfileDisplayName(normProfile),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getPc88Config(): Pc88RuntimeConfig {
+    return { ...this.pc88Config };
+  }
+
   swapPsxDisc(name: string, bytes: Uint8Array, totalSize?: number): void {
     this.psxDiscSwapCount++;
     const copy = new Uint8Array(bytes);
@@ -1594,7 +1843,9 @@ export class MockCore implements CoreInstance {
   }
 
   getCassetteStatus(): CassetteStatus {
-    const cas = this.mediaSlots.get(MSX_MEDIA_SLOT.CASSETTE);
+    const casSlotId =
+      this.descriptor.slug === "pc88" ? PC88_MEDIA_SLOT.CASSETTE : MSX_MEDIA_SLOT.CASSETTE;
+    const cas = this.mediaSlots.get(casSlotId);
     if (!cas) {
       return {
         loaded: false,
@@ -1949,6 +2200,8 @@ export class MockCore implements CoreInstance {
     if (!skipVideo) {
       if (this.descriptor.slug === "gb") {
         this.renderGbScreen(p1);
+      } else if (this.descriptor.slug === "pc88") {
+        this.renderPc88Screen(p1);
       } else {
         this.renderTestPattern(p1, p2);
         if (this.descriptor.slug === "nds") {
@@ -2416,6 +2669,201 @@ export class MockCore implements CoreInstance {
         this.setPixelPal(x0 + dx, y0 + dy, isBorder ? borderPal : fillPal);
       }
     }
+  }
+
+  private drawRectRgb(
+    x0: number,
+    y0: number,
+    rw: number,
+    rh: number,
+    fill: readonly [number, number, number],
+    border?: readonly [number, number, number],
+  ): void {
+    for (let dy = 0; dy < rh; dy++) {
+      for (let dx = 0; dx < rw; dx++) {
+        const isBorder =
+          border !== undefined && (dx === 0 || dy === 0 || dx === rw - 1 || dy === rh - 1);
+        const c = isBorder ? border : fill;
+        this.setPixelRgb(x0 + dx, y0 + dy, c[0], c[1], c[2]);
+      }
+    }
+  }
+
+  /**
+   * Renders a crisp clean-room 640x400 PC-8801mkII SR / MA interactive demo:
+   * - Top bar: 8-of-512 analog RGB333 palette strip (V2 analog 512-color vs V1/N digital RGB)
+   * - Center 200-line graphics viewport (y = 56..339): scrolling GVRAM grid, OPN Joypad & Bus Mouse
+   *   reticle, and authentic interleaved odd-line dark CRT scanlines when `scanlines200` is enabled
+   * - Bottom status strip: live 12x8 PC-88 keyboard matrix indicators, 6-button OPN Joypad strip,
+   *   Drive 1 / Drive 2 / Cassette mount & block telemetry bars.
+   */
+  private renderPc88Screen(p1Buttons: number): void {
+    const w = this.width;
+    const h = this.height;
+    const dac3 = (v3: number): number => Math.round(((v3 & 7) * 255) / 7);
+
+    // 8-of-512 analog RGB333 palette entries (distinct subtle hue accents for mk2sr vs ma and V2 vs digital modes)
+    const isAnalogV2 = this.pc88Config.mode === "v2";
+    const isMa = this.pc88Config.profile === "ma";
+    const palette8: ReadonlyArray<readonly [number, number, number]> = isAnalogV2
+      ? [
+          [dac3(0), dac3(0), dac3(isMa ? 2 : 1)], // 0: Deep CRT indigo/navy
+          [dac3(1), dac3(3), dac3(7)], // 1: Analog sky blue
+          [dac3(7), dac3(2), dac3(2)], // 2: Analog crimson
+          [dac3(6), dac3(2), dac3(7)], // 3: Analog magenta
+          [dac3(1), dac3(6), dac3(3)], // 4: Analog emerald
+          [dac3(2), dac3(7), dac3(7)], // 5: Analog cyan
+          [dac3(7), dac3(isMa ? 6 : 5), dac3(1)], // 6: Analog amber/gold
+          [dac3(7), dac3(7), dac3(6)], // 7: Warm phosphor cream
+        ]
+      : [
+          [0, 0, 0], // 0: Digital black
+          [0, 0, 255], // 1: Digital blue
+          [255, 0, 0], // 2: Digital red
+          [255, 0, 255], // 3: Digital magenta
+          [0, 255, 0], // 4: Digital green
+          [0, 255, 255], // 5: Digital cyan
+          [255, 255, 0], // 6: Digital yellow
+          [255, 255, 255], // 7: Digital white
+        ];
+
+    const bg = palette8[0]!;
+    const gridColor: readonly [number, number, number] = isAnalogV2
+      ? [dac3(1), dac3(2), dac3(isMa ? 4 : 3)]
+      : [0, 36, 73];
+    const scroll = (this.frameIndex * 2) & 31;
+
+    for (let y = 0; y < h; y++) {
+      const in200LineViewport = y >= 56 && y < 340;
+      const isScanlineBlank = in200LineViewport && this.pc88Config.scanlines200 && (y & 1) === 1;
+      for (let x = 0; x < w; x++) {
+        if (isScanlineBlank) {
+          this.setPixelRgb(x, y, 0, 0, 0);
+          continue;
+        }
+        if (y >= 12 && y < 44) {
+          // 8-of-512 analog RGB palette swatch bar (8 x 80px blocks)
+          const idx = Math.min(7, Math.floor((x * 8) / w));
+          const c = palette8[idx]!;
+          this.setPixelRgb(x, y, c[0], c[1], c[2]);
+        } else if (y === 48 || y === 344) {
+          const rule = palette8[7]!;
+          this.setPixelRgb(x, y, rule[0], rule[1], rule[2]);
+        } else if (in200LineViewport) {
+          const gx = (x + scroll) & 31;
+          const gy = (y >> 1) & 15;
+          const c = gx === 0 || gy === 0 ? gridColor : bg;
+          this.setPixelRgb(x, y, c[0], c[1], c[2]);
+        } else {
+          this.setPixelRgb(x, y, bg[0], bg[1], bg[2]);
+        }
+      }
+    }
+
+    // Controllable Player 1 sprite (driven by OPN Joypad / keyboard arrows) inside 200-line viewport
+    const spriteY = Math.max(68, Math.min(324, 56 + (this.p1Y % 268)));
+    const spriteX = Math.max(16, Math.min(w - 16, this.p1X * 2));
+    const spriteColor =
+      (p1Buttons & PAD_BIT.A) !== 0
+        ? palette8[6]!
+        : (p1Buttons & PAD_BIT.B) !== 0
+          ? palette8[2]!
+          : palette8[5]!;
+    this.drawRectRgb(spriteX - 8, spriteY - 8, 16, 16, spriteColor, palette8[7]!);
+
+    // Re-apply 200-line odd scanline blanking over the viewport sprites when scanlines200 is ON
+    if (this.pc88Config.scanlines200) {
+      for (let y = 57; y < 340; y += 2) {
+        const rowOff = y * w * 4;
+        for (let x = 0; x < w; x++) {
+          const off = rowOff + x * 4;
+          this.rgba[off] = 0;
+          this.rgba[off + 1] = 0;
+          this.rgba[off + 2] = 0;
+          this.rgba[off + 3] = 255;
+        }
+      }
+    }
+
+    // Relative Bus Mouse reticle when active
+    if (
+      this.mouseButtons !== 0 ||
+      (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0
+    ) {
+      const mc =
+        (this.mouseButtons & 1) !== 0
+          ? palette8[6]!
+          : (this.mouseButtons & 2) !== 0
+            ? palette8[2]!
+            : palette8[7]!;
+      this.drawRectRgb(this.mouseX - 4, this.mouseY - 4, 9, 9, mc, palette8[5]!);
+    }
+
+    // Live 12x8 PC-8801 keyboard matrix activity grid along bottom-left (rows 0..11 x cols 0..7)
+    for (let row = 0; row < 12; row++) {
+      const bits = this.decodedInput.keyboardMatrix[row] ?? 0;
+      for (let col = 0; col < 8; col++) {
+        const pressed = (bits & (1 << col)) !== 0;
+        this.drawRectRgb(
+          16 + row * 14,
+          352 + col * 5,
+          10,
+          4,
+          pressed ? palette8[4]! : [28, 36, 52],
+          pressed ? palette8[7]! : undefined,
+        );
+      }
+    }
+
+    // OPN Joypad 6-button indicators
+    const joyBtns = [
+      PAD_BIT.UP,
+      PAD_BIT.DOWN,
+      PAD_BIT.LEFT,
+      PAD_BIT.RIGHT,
+      PAD_BIT.A,
+      PAD_BIT.B,
+    ];
+    for (let i = 0; i < joyBtns.length; i++) {
+      const pressed = (p1Buttons & joyBtns[i]!) !== 0;
+      this.drawRectRgb(
+        212 + i * 18,
+        360,
+        12,
+        12,
+        pressed ? palette8[6]! : [28, 36, 52],
+        palette8[7]!,
+      );
+    }
+
+    // Drive 1, Drive 2, and Cassette slot status indicators on bottom-right
+    const drv1 = this.mediaSlots.get(PC88_MEDIA_SLOT.DRIVE_1);
+    const drv2 = this.mediaSlots.get(PC88_MEDIA_SLOT.DRIVE_2);
+    const cas = this.mediaSlots.get(PC88_MEDIA_SLOT.CASSETTE);
+    this.drawRectRgb(
+      w - 156,
+      358,
+      40,
+      16,
+      drv1 ? (drv1.dirty ? palette8[2]! : palette8[4]!) : [28, 36, 52],
+      palette8[7]!,
+    );
+    this.drawRectRgb(
+      w - 108,
+      358,
+      40,
+      16,
+      drv2 ? (drv2.dirty ? palette8[2]! : palette8[4]!) : [28, 36, 52],
+      palette8[7]!,
+    );
+    this.drawRectRgb(
+      w - 60,
+      358,
+      44,
+      16,
+      cas ? palette8[5]! : [28, 36, 52],
+      palette8[7]!,
+    );
   }
 
   private renderNdsSecondaryScreen(p1Buttons: number): void {

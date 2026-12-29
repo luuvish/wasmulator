@@ -19,6 +19,9 @@ import type {
   MsxRegion,
   Nds3dScale,
   NdsRuntimeConfig,
+  Pc88BootMode,
+  Pc88MachineProfile,
+  Pc88RuntimeConfig,
   Psp3dScale,
   PspMpegPrefetchStats,
   PspRuntimeConfig,
@@ -78,6 +81,12 @@ export type MainToWorkerMessage =
   | { type: "clear-firmware"; slotKey: string }
   | { type: "set-msx-profile"; profile: MsxMachineProfile; region: MsxRegion }
   | { type: "set-msx-expansion-audio"; msxAudio: boolean; moonsound: boolean }
+  | {
+      type: "set-pc88-profile";
+      profile: Pc88MachineProfile;
+      mode: Pc88BootMode;
+      scanlines200: boolean;
+    }
   | { type: "set-snes-region"; region: SnesRegion }
   | { type: "set-snes-video-options"; options: SnesVideoOptions }
   | { type: "set-snes-mouse-port"; port: SnesMousePort }
@@ -166,6 +175,7 @@ export type WorkerToMainMessage =
       gbaConfig?: GbaRuntimeConfig;
       gbConfig?: GbRuntimeConfig;
       psxConfig?: PsxRuntimeConfig;
+      pc88Config?: Pc88RuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
@@ -227,6 +237,15 @@ export type WorkerToMainMessage =
       type: "msx-expansion-audio-updated";
       msxAudio: boolean;
       moonsound: boolean;
+    }
+  | {
+      type: "pc88-profile-updated";
+      profile: Pc88MachineProfile;
+      mode: Pc88BootMode;
+      scanlines200: boolean;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
     }
   | {
       type: "snes-region-updated";

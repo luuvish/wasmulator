@@ -34,6 +34,11 @@ import {
   isMsxMatrixKeyCode,
   writePressedCodesToMsxMatrix,
 } from "./msx-keyboard.js";
+import {
+  isPc88MatrixKeyCode,
+  normalizePc88KeyboardLayout,
+  writePressedCodesToPc88Matrix,
+} from "./pc88-keyboard.js";
 
 export {
   getMsxLayoutDisplayName,
@@ -47,6 +52,20 @@ export {
   writePressedCodesToMsxMatrix,
   type MsxMatrixCoord,
 } from "./msx-keyboard.js";
+
+export {
+  getPc88LayoutDisplayName,
+  getPc88LayoutHint,
+  isPc88MatrixKeyCode,
+  mapKeyboardCodeToPc88Matrix,
+  normalizePc88KeyboardLayout,
+  PC88_KEYBOARD_COLS,
+  PC88_KEYBOARD_ROWS,
+  PC88_LAYOUT_TABLES,
+  writePressedCodesToPc88Matrix,
+  type Pc88KeyboardLayoutId,
+  type Pc88MatrixCoord,
+} from "./pc88-keyboard.js";
 
 export interface PortKeyBindings {
   readonly portId: number;
@@ -89,6 +108,43 @@ export const MSX_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
   "F3",
   "F4",
   "Escape",
+]);
+
+/**
+ * Essential PC-8801 gameplay/control keys forwarded into the PC-8801 12x8 keyboard matrix
+ * even when full Keyboard Capture mode is OFF (so Space, Return/Enter, arrows, Numpad
+ * movement keys, Esc, and F1..F5 work out of the box without interfering with letter joypad
+ * bindings).
+ */
+export const PC88_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
+  "Space",
+  "Enter",
+  "NumpadEnter",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Escape",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "Numpad0",
+  "Numpad1",
+  "Numpad2",
+  "Numpad3",
+  "Numpad4",
+  "Numpad5",
+  "Numpad6",
+  "Numpad7",
+  "Numpad8",
+  "Numpad9",
+  "Home",
+  "PageUp",
+  "PageDown",
+  "Pause",
+  "End",
 ]);
 
 const DEFAULT_P1_KEYS: Record<string, string> = {
@@ -463,6 +519,8 @@ export class InputManager {
     if (!this.hasKeyboardMatrix()) {
       this.keyboardCaptureEnabled = false;
       this.manualMatrix.fill(0);
+    } else if (descriptor.slug === "pc88") {
+      this.keyboardLayout = normalizePc88KeyboardLayout(this.keyboardLayout);
     }
     if (!this.hasRelativePointer()) {
       this.mouseLocked = false;
@@ -682,16 +740,24 @@ export class InputManager {
           this.setKeyboardCapture(false);
           return;
         }
-        if (isMsxMatrixKeyCode(ev.code, this.keyboardLayout)) {
+        const isMatrixCode =
+          this.descriptor.slug === "pc88"
+            ? isPc88MatrixKeyCode(ev.code, this.keyboardLayout)
+            : isMsxMatrixKeyCode(ev.code, this.keyboardLayout);
+        if (isMatrixCode) {
           ev.preventDefault();
         }
         this.pressedKeys.add(ev.code);
         return;
       }
 
+      const passthroughCodes =
+        this.descriptor.slug === "pc88"
+          ? PC88_GAMEPLAY_PASSTHROUGH_CODES
+          : MSX_GAMEPLAY_PASSTHROUGH_CODES;
       if (
         this.isBoundCode(ev.code) ||
-        (this.hasKeyboardMatrix() && MSX_GAMEPLAY_PASSTHROUGH_CODES.has(ev.code))
+        (this.hasKeyboardMatrix() && passthroughCodes.has(ev.code))
       ) {
         ev.preventDefault();
       }
@@ -1078,7 +1144,27 @@ export class InputManager {
 
     // 4. Keyboard Matrix (16x8 rows packed into bytes 72..88 + layout byte 88)
     this.frameState.keyboardMatrix.set(this.manualMatrix);
-    if (this.isKeyboardCaptured()) {
+    if (this.descriptor.slug === "pc88") {
+      if (this.isKeyboardCaptured()) {
+        writePressedCodesToPc88Matrix(
+          this.pressedKeys,
+          this.keyboardLayout,
+          this.frameState.keyboardMatrix,
+        );
+      } else if (this.hasKeyboardMatrix()) {
+        // Pass essential PC-8801 gameplay keys (Space, Return/Enter, Arrows, Numpad, Esc, F1..F5)
+        // through to the keyboard matrix even when full Keyboard Capture is OFF.
+        for (const code of this.pressedKeys) {
+          if (PC88_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
+            writePressedCodesToPc88Matrix(
+              [code],
+              this.keyboardLayout,
+              this.frameState.keyboardMatrix,
+            );
+          }
+        }
+      }
+    } else if (this.isKeyboardCaptured()) {
       writePressedCodesToMsxMatrix(
         this.pressedKeys,
         this.keyboardLayout,

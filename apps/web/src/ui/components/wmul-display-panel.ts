@@ -6,6 +6,7 @@
 import {
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
+  DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PSX_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   type DisplayDescriptor,
@@ -15,6 +16,9 @@ import {
   type GbaVideoOptions,
   type Nds3dScale,
   type NdsDualScreenLayout,
+  type Pc88BootMode,
+  type Pc88MachineProfile,
+  type Pc88RuntimeConfig,
   type Psp3dScale,
   type Psx3dScale,
   type PsxDeinterlaceMode,
@@ -50,6 +54,7 @@ export interface DisplayPanelState {
   gbConfig: GbRuntimeConfig;
   psxRegion: PsxRegion;
   psxVideoOptions: PsxVideoOptions;
+  pc88Config: Pc88RuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -78,6 +83,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     },
     psxRegion: "auto",
     psxVideoOptions: { ...DEFAULT_PSX_VIDEO_OPTIONS },
+    pc88Config: { ...DEFAULT_PC88_RUNTIME_CONFIG },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -111,6 +117,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
       psxVideoOptions: patch.psxVideoOptions
         ? { ...patch.psxVideoOptions }
         : this.state.psxVideoOptions,
+      pc88Config: patch.pc88Config
+        ? { ...patch.pc88Config }
+        : this.state.pc88Config,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -319,6 +328,31 @@ export class WmulDisplayPanelElement extends HTMLElement {
             </select>
           </div>
           <p class="wmul-hint">Unified WebGPU + WebGL2 SHADER_PSX_3D with 1 MiB VRAM Virtual RTT and 4 semi-transparency blend modes.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="pc88-video-card" hidden>
+          <h4>PC-8801 Hardware Profile &amp; CRT Display (640×400 · 4:3)</h4>
+          <div class="wmul-field">
+            <label for="wmul-pc88-profile">Machine Profile</label>
+            <select id="wmul-pc88-profile" class="wmul-select" data-el="pc88-profile">
+              <option value="mk2sr">PC-8801mkII SR (4 MHz · YM2203 OPN)</option>
+              <option value="ma">PC-8801MA (8 MHz · YM2608 OPNA Sound Board II)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-pc88-mode">Boot Mode (DIP Switch)</label>
+            <select id="wmul-pc88-mode" class="wmul-select" data-el="pc88-mode">
+              <option value="v2">V2 (SR Analog 512-Color · 55.42 Hz)</option>
+              <option value="v1h">V1H (High-Speed 8801 · 55.42 Hz)</option>
+              <option value="v1s">V1S (Standard 4 MHz Compat · 55.42 Hz)</option>
+              <option value="n">N (N-BASIC · 15 kHz 200-Line · 60.05 Hz)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="pc88-scanlines200" />
+            <span>200-Line CRT Scanlines (Interleaved Dark Lines)</span>
+          </label>
+          <p class="wmul-hint">640×200 (line-doubled or scanlined) &amp; native 640×400 high-res text/Kanji at 4:3 DAR with 8-of-512 analog RGB palette.</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -539,6 +573,30 @@ export class WmulDisplayPanelElement extends HTMLElement {
       emitPsxVideo();
     });
 
+    const emitPc88Profile = (): void => {
+      this.emit("wmul:pc88-profile-change", { ...this.state.pc88Config });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="pc88-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as Pc88MachineProfile;
+      this.state.pc88Config = { ...this.state.pc88Config, profile };
+      emitPc88Profile();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="pc88-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as Pc88BootMode;
+      this.state.pc88Config = { ...this.state.pc88Config, mode };
+      emitPc88Profile();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="pc88-scanlines200"]')?.addEventListener("change", (ev) => {
+      this.state.pc88Config = {
+        ...this.state.pc88Config,
+        scanlines200: (ev.target as HTMLInputElement).checked,
+      };
+      emitPc88Profile();
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -596,6 +654,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isGba = this.state.systemSlug === "gba";
     const isGb = this.state.systemSlug === "gb";
     const isPsx = this.state.systemSlug === "psx";
+    const isPc88 = this.state.systemSlug === "pc88";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
 
@@ -635,6 +694,20 @@ export class WmulDisplayPanelElement extends HTMLElement {
 
     const psxCard = this.querySelector<HTMLElement>('[data-el="psx-video-card"]');
     if (psxCard) psxCard.hidden = !isPsx;
+
+    const pc88Card = this.querySelector<HTMLElement>('[data-el="pc88-video-card"]');
+    if (pc88Card) pc88Card.hidden = !isPc88;
+
+    if (isPc88) {
+      const pc88ProfSel = this.querySelector<HTMLSelectElement>('[data-el="pc88-profile"]');
+      if (pc88ProfSel) pc88ProfSel.value = this.state.pc88Config.profile;
+
+      const pc88ModeSel = this.querySelector<HTMLSelectElement>('[data-el="pc88-mode"]');
+      if (pc88ModeSel) pc88ModeSel.value = this.state.pc88Config.mode;
+
+      const pc88Scan = this.querySelector<HTMLInputElement>('[data-el="pc88-scanlines200"]');
+      if (pc88Scan) pc88Scan.checked = this.state.pc88Config.scanlines200;
+    }
 
     if (isPsx) {
       const psxRegSel = this.querySelector<HTMLSelectElement>('[data-el="psx-region"]');

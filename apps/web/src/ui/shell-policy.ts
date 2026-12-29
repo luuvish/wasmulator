@@ -7,6 +7,7 @@ import {
   DEFAULT_GBA_RUNTIME_CONFIG,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_NDS_RUNTIME_CONFIG,
+  DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PSP_RUNTIME_CONFIG,
   DEFAULT_PSX_RUNTIME_CONFIG,
   DEFAULT_SNES_RUNTIME_CONFIG,
@@ -14,6 +15,8 @@ import {
   GBA_FIRMWARE_KEYS,
   MSX_MEDIA_SLOT,
   NDS_FIRMWARE_KEYS,
+  PC88_FIRMWARE_KEYS,
+  PC88_MEDIA_SLOT,
   PSP_FIRMWARE_KEYS,
   PSX_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
@@ -27,6 +30,9 @@ import {
   type Nds3dScale,
   type NdsDualScreenLayout,
   type NdsRuntimeConfig,
+  type Pc88BootMode,
+  type Pc88MachineProfile,
+  type Pc88RuntimeConfig,
   type Psp3dScale,
   type PspRuntimeConfig,
   type Psx3dScale,
@@ -54,6 +60,65 @@ export const GB_FAST_BOOT_DEFAULT_BADGE =
   "Clean-Room Instant Fast-Boot Active (No Boot ROM required)";
 export const PSX_CONFIG_STORAGE_KEY = "psx-config";
 export const PSX_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active (Zero Proprietary BIOS)";
+export const PC88_CONFIG_STORAGE_KEY = "pc88-config";
+export const PC88_HLE_DEFAULT_BADGE =
+  "Clean-Room HLE N88-BASIC & Disk BIOS Active (Embedded JIS Font)";
+
+export interface Pc88FirmwareStatusSummary {
+  readonly mode: "hle" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function resolvePc88RuntimeConfig(
+  persisted: Partial<Pc88RuntimeConfig> | null | undefined,
+): Pc88RuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_PC88_RUNTIME_CONFIG };
+  }
+  const profile: Pc88MachineProfile = persisted.profile === "ma" ? "ma" : "mk2sr";
+  const mode: Pc88BootMode =
+    persisted.mode === "v1h" || persisted.mode === "v1s" || persisted.mode === "n"
+      ? persisted.mode
+      : "v2";
+  const scanlines200 =
+    typeof persisted.scanlines200 === "boolean"
+      ? persisted.scanlines200
+      : DEFAULT_PC88_RUNTIME_CONFIG.scanlines200;
+  return { profile, mode, scanlines200 };
+}
+
+export function formatPc88FirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): Pc88FirmwareStatusSummary {
+  const loadedKeys = PC88_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "hle",
+      badgeText: PC88_HLE_DEFAULT_BADGE,
+      noticeText:
+        "Clean-Room HLE N88-BASIC / Disk IPL / Sub-CPU Disk BIOS + embedded permissive JIS Kanji font run out of the box (zero proprietary ROMs shipped). Optional local BYO ROMs stay strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === PC88_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: `BYO PC-8801 ROMs Loaded (${loadedKeys.length}/${PC88_FIRMWARE_KEYS.length})`,
+      noticeText:
+        "Local BYO PC-8801 N88-BASIC, Disk BIOS, and Kanji ROMs are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO PC-8801 ROMs Loaded (${loadedKeys.length}/${PC88_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for remaining slots`,
+    noticeText:
+      "Optional local BYO PC-8801 ROMs override HLE cleanly per slot while unpopulated slots stay on Clean-Room HLE + embedded JIS font.",
+    loadedKeys,
+  };
+}
 
 export interface PsxFirmwareStatusSummary {
   readonly mode: "hle" | "byo";
@@ -648,6 +713,12 @@ export function shouldHardResetOnMediaMount(
   slotId: number,
   occupiedSlotsBeforeMount: ReadonlySet<number>,
 ): boolean {
+  if (systemSlug === "pc88") {
+    return (
+      slotId === PC88_MEDIA_SLOT.DRIVE_1 &&
+      !occupiedSlotsBeforeMount.has(PC88_MEDIA_SLOT.DRIVE_1)
+    );
+  }
   if (systemSlug !== "msx") return false;
   if (slotId !== MSX_MEDIA_SLOT.FLOPPY_A) return false;
   if (occupiedSlotsBeforeMount.has(MSX_MEDIA_SLOT.FLOPPY_A)) return false;
