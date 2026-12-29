@@ -16,6 +16,22 @@ Target baseline hardware: mid-range modern desktop/laptop (e.g., Apple M-series 
 | **NDS** | **≤ 10.0 ms** | 14.0 ms | ≥ 5× realtime (≥ 300 FPS) | ≤ 1.2 MiB |
 | **PSP** | **≤ 14.0 ms** | 16.0 ms | ≥ 3× realtime (≥ 180 FPS) | ≤ 1.5 MiB |
 
+### Post-v1 Expansion Budgets (Phase 6 – Phase 15)
+
+| Phase | System | Worker Frame Budget (Target) | Hard Ceiling (60fps) | CLI Native Headless Target | Max Gzipped `.wasm` Budget |
+| :---: | --- | ---: | ---: | ---: | ---: |
+| 6 | **GBA** | **≤ 3.0 ms** | 6.0 ms | ≥ 15× realtime (≥ 900 FPS) | ≤ 400 KiB |
+| 7 | **GB / GBC** | **≤ 2.0 ms** | 5.0 ms | ≥ 30× realtime (≥ 1800 FPS) | ≤ 300 KiB |
+| 8 | **PS1 / PSX** | **≤ 10.0 ms** | 14.0 ms | ≥ 5× realtime (≥ 300 FPS) | ≤ 1.2 MiB |
+| 9 | **PC Engine / CD-ROM²** | **≤ 4.0 ms** | 8.0 ms | ≥ 15× realtime (≥ 900 FPS) | ≤ 450 KiB |
+| 10 | **NEC PC-8801** *(incl. embedded JIS font)* | **≤ 4.0 ms** | 8.0 ms | ≥ 15× realtime (≥ 900 FPS) | ≤ 700 KiB |
+| 11 | **Sega Mega Drive** | **≤ 4.0 ms** | 8.0 ms | ≥ 15× realtime (≥ 900 FPS) | ≤ 450 KiB |
+| 11 | **Master System / Game Gear** (`sys-sms`) | **≤ 2.0 ms** | 5.0 ms | ≥ 25× realtime (≥ 1500 FPS) | ≤ 300 KiB |
+| 12 | **Sharp X68000 / X68030** *(MMU/FPU + JIS font)* | **≤ 10.0 ms** | 14.0 ms | ≥ 8× realtime (≥ 480 FPS) | ≤ 1.2 MiB |
+| 13 | **NEC PC-9801 / PC-9821** *(386/PEGC + JIS font)* | **≤ 14.0 ms** | 16.0 ms | ≥ 5× realtime (≥ 300 FPS) | ≤ 1.7 MiB |
+| 14 | **Nintendo 64** *(LLE Compute + HLE)* | **≤ 14.0 ms** | 16.0 ms | ≥ 3× realtime (≥ 180 FPS) | ≤ 1.5 MiB |
+| 15 | **Sega Dreamcast** *(SH-4 + PVR2 OIT)* | **≤ 14.0 ms** | 16.0 ms | ≥ 3× realtime (≥ 180 FPS) | ≤ 1.8 MiB |
+
 ### Subsystem Overhead Budgets
 - **16-Tap+ Windowed-Sinc SIMD DRC Audio Resampler**: **< 0.05 ms/frame** (4-wide `f32x4` SIMD dot product over ~800 stereo frames/frame = ~3,200 SIMD ops/frame).
 - **Rewind Snapshot (Dirty-Page XOR + `lz4`)**: **< 0.15 ms/frame** on 8/16-bit (1-frame stride); **< 0.8 ms/keyframe** amortized (`< 0.15 ms/frame` average) on NDS/PSP (4–10 frame stride over Dirty-Page bitset only).
@@ -44,18 +60,20 @@ Target baseline hardware: mid-range modern desktop/laptop (e.g., Apple M-series 
 - 2D PPUs/VDPs (NES, MSX TMS9918A/V9938/V9958, SNES Modes 0–7, NDS 2D) render whole scanlines with tile/palette dirty caching and mid-scanline catch-up sync only on register mutations.
 - Single release target **`wasm32-unknown-unknown + simd128`** allows unconditional use of `core::arch::wasm32` SIMD for 16-tap+ Sinc audio resampling, pixel blending/YJK-to-RGBA conversion, MSX FM/OPL4 mixing, and PSP VFPU 4×4 matrix math.
 
-### D. Hardware 3D Offloading & Virtual RTTs (NDS / PSP)
-- CPU cores emit compact binary `GpuCommandBuffer` batches and deduplicate textures via 64-bit hashes; all rasterization, depth/W-buffering, `1×–4×` upscaling, and shader execution run on the host GPU (WebGPU primary / WebGL2 fallback) using dedicated `SHADER_NDS_3D` / `SHADER_PSP_GU` pipelines.
-- NDS `DISPCAPCNT` and PSP EDRAM RTTs stay GPU-resident as virtual render targets (zero synchronous GPU→CPU stalls).
+### D. Hardware 3D Offloading, Compute LLE & Virtual RTTs (NDS / PSP / PS1 / N64 / Dreamcast)
+- CPU cores emit compact binary `GpuCommandBuffer` batches and deduplicate textures via 64-bit hashes; all rasterization, depth/W-buffering, `1×–4×` upscaling, and shader execution run on the host GPU using dedicated per-system shader pipelines (`SHADER_NDS_3D`, `SHADER_PSP_GU`, `SHADER_PSX_3D`, `SHADER_N64_RDP`, `SHADER_DC_PVR2`).
+- **WebGPU / WebGL2 Tiering**: NDS, PSP, and PS1 maintain full WebGPU + WebGL2 parity; N64 runs **WebGPU Compute parallel LLE RDP** alongside HLE (with WebGL2 falling back to HLE), and Dreamcast runs full WebGPU per-pixel OIT (with approximate WebGL2 translucency fallback).
+- NDS `DISPCAPCNT`, PSP EDRAM, PS1 VRAM, N64 RDRAM, and Dreamcast PVR2 VRAM RTTs stay GPU-resident as virtual render targets (zero synchronous GPU→CPU stalls).
 
-### E. Two-Stage High-Clock CPU Execution Strategy (NDS & PSP)
-WASM enforces W^X (no raw native machine-code JIT), so `cpu-mips-allegrex` (and `cpu-arm`) isolate execution behind a `BlockExecutor` trait:
+### E. Two-Stage High-Clock CPU Execution Strategy (`BlockExecutor` + Shared `crates/runtime-jit`)
+WASM enforces W^X (no raw native machine-code JIT), so high-clock CPU crates (`cpu-arm`, `cpu-mips-allegrex`, `cpu-x86` [386], `cpu-mips-vr4300i`, `cpu-sh4`) isolate execution behind a `BlockExecutor` trait:
 
-1. **Stage 1 — Decoded IR Superblock Interpreter + `wasm32 simd128`**:
-   - Decodes hot basic blocks once into compact pre-decoded micro-op arrays, eliminates bitfield decoding inside inner loops, fuses idle/halt spin-loops, and accelerates PSP VFPU via `simd128`.
-2. **Stage 2 — Dynamic WASM-JIT (Escalation Path for PSP / Heavy NDS)**:
-   - Engaged automatically if Stage 1 exceeds the **14.0 ms** PSP frame budget on target 3D workloads.
-   - A pure-Rust WASM bytecode emitter compiles hot MIPS basic blocks into small dynamic `.wasm` modules instantiated via `WebAssembly.Module` inside the Worker, sharing linear `WebAssembly.Memory` directly — requiring zero changes to HLE, bus, or GU subsystems.
+1. **Stage 1 — Decoded IR Superblock Interpreter + `wasm32 simd128` (Measured First; CLI Always Stage 1)**:
+   - Decodes hot basic blocks once into compact pre-decoded micro-op arrays, eliminates bitfield decoding inside inner loops, fuses idle/halt spin-loops, and accelerates vector/matrix math (PSP VFPU, PS1 GTE, N64 RSP, Dreamcast SH-4 FPU) via `simd128`.
+   - Native CLI builds always run Stage 1 IR+SIMD (avoiding native-JIT dependency bloat and guaranteeing deterministic cross-platform builds).
+2. **Stage 2 — Shared ISA-Agnostic Dynamic WASM-JIT (`crates/runtime-jit`)**:
+   - Introduced on demand if Phase 5 PSP Stage 1 profiling exceeds the **14.0 ms** Web Worker budget on target 3D workloads, and then reused uniformly by PC-98 386 (Phase 13), N64 VR4300i (Phase 14), and Dreamcast SH-4 (Phase 15).
+   - A pure-Rust ISA-agnostic IR → WASM bytecode emitter compiles hot basic blocks into small dynamic `.wasm` modules instantiated via `WebAssembly.Module` inside the Worker, sharing linear `WebAssembly.Memory` directly — requiring zero changes to HLE, bus, or GPU subsystems.
 
 ---
 

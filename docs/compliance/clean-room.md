@@ -24,12 +24,16 @@ The following actions are **strictly forbidden**:
    - Even if a developer keeps local reference packages inside git-ignored `local/reference/` for black-box oracle comparison, **third-party emulator source archives inside `local/reference/` must never be opened, read, or referenced during implementation**.
 2. **No Proprietary SDKs or Leaked Materials**:
    - Do **not** inspect, cite, or derive constants/headers/algorithms from leaked manufacturer SDKs, confidential technical manuals, or disassembled proprietary BIOS/firmware/OS binaries.
-3. **Zero Proprietary Cryptographic Keys**:
-   - Never embed or derive manufacturer decryption keys (including **PSP Kirk AES/ECDSA keys** and **NDS ARM7 BIOS Blowfish keytables**).
-   - NDS encrypted Secure Area booting is supported only when the user supplies their own local BYO-BIOS at runtime; decrypted ROMs and homebrew boot directly via Clean-Room HLE BIOS.
-   - PSP supports unencrypted ELF/PRX/homebrew and user-decrypted images only; encrypted images are rejected cleanly with a neutral informational message.
-4. **No Disassembly of Proprietary Firmware**:
-   - Clean-room HLE implementations (NDS BIOS HLE, SNES DSP-1~4/Cx4 HLE, PSP `sce*` HLE kernel) must be engineered exclusively from documented mathematical/ABI contracts and black-box behavior with homebrew test programs.
+3. **Zero Proprietary Cryptographic Keys (Neither in Git nor BYO)**:
+   - Never embed, derive, or accept runtime BYO mounts for manufacturer decryption keys (including **PSP Kirk AES/ECDSA keys** and **NDS ARM7 BIOS Blowfish keytables**).
+   - Only BIOS/firmware ROMs (not standalone decryption key files) are supported via optional local BYO slots (e.g., NDS BIOS/firmware, GBA/PS1/PCE/PC-88/X68k/PC-98/Dreamcast BIOS). Encrypted commercial images that cannot boot via legitimate BYO BIOS execution (such as encrypted PSP `EBOOT.BIN`/`PRX`) are rejected cleanly with a neutral informational message requiring user pre-decrypted or homebrew media.
+4. **No Disassembly of Proprietary Firmware & Clean-Room Retro-PC HLE + Permissive Fonts**:
+   - Clean-room HLE implementations (NDS/GBA/PS1/Dreamcast BIOS HLE, SNES DSP-1~4/Cx4 HLE, PSP `sce*` HLE kernel, and PC-8801/X68000/PC-9801 full HLE BIOS layers) must be engineered exclusively from documented mathematical/ABI/interrupt contracts and black-box behavior with test programs.
+   - Embedded Japanese 16×16 JIS Kanji bitmap fonts (`crates/chips/jis-font`) must originate strictly from verified permissive licenses (**Public Domain, CC0, MIT, or BSD**) with explicit attribution — never extracted from proprietary PC-88/X68k/PC-98 ROMs or copyleft fonts.
+5. **100% MIT / Apache-2.0 Pure-Rust Media Codecs**:
+   - Optical container decoders (`.cso`, `.chd` LZMA/Zlib/Zstd/FLAC/Huffman) and guest audio decoders (`sceAtrac3plus`, `sceMp3`, ADPCM/CD-DA) must use only `deny.toml`-approved permissive pure-Rust crates or original clean-room Rust implementations (zero GPL/LGPL FFmpeg or proprietary binary blobs).
+6. **Zero Commercial Titles or ROM Hashes in Repository Documentation**:
+   - Functional-category local real-game QA checklists in `docs/systems/*.md` describe only neutral hardware/feature scenarios (never commercial game titles, publisher names, dump tags, or commercial ROM hashes).
 
 ## 3. Clean-Room Workflow (Spec → Implement → Verify)
 

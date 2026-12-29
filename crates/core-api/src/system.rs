@@ -9,6 +9,12 @@ use crate::savestate::SaveStateError;
 use crate::storage::StorageError;
 
 /// Stable numeric identifier for each emulated hardware family.
+///
+/// Discriminants `1..=5` cover the v1 roadmap (Phases 1–5). Discriminants `6..=16` are
+/// permanently reserved in `docs/PLAN.md` for the Post-v1 Expansion Roadmap (Phases 6–15)
+/// to preserve `.wstate` / `.wmov` wire compatibility and are activated as each phase opens:
+/// `6 = Gba`, `7 = Gb`, `8 = Psx`, `9 = Pce`, `10 = Pc88`, `11 = Md`, `12 = Sms`,
+/// `13 = X68k`, `14 = Pc98`, `15 = N64`, `16 = Dc`.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SystemId {

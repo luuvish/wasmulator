@@ -7,24 +7,26 @@
 ## 1. Three-Tier Verification Pyramid
 
 ### Tier 1: Silicon / CPU Single-Step Unit Tests (CI Mandatory)
-- Every CPU crate (`cpu-6502`, `cpu-z80`, `cpu-65816`, `cpu-spc700`, `cpu-arm`, `cpu-mips-allegrex`) is verified in isolation against open-source instruction vector suites (e.g., `SingleStepTests`, ZEXDOC/ZEXALL, ARM/MIPS/VFPU suites) covering official instructions plus required stable undocumented opcodes (6502/Z80).
+- Every CPU crate (`cpu-6502`, `cpu-z80`, `cpu-65816`, `cpu-spc700`, `cpu-arm`, `cpu-mips-allegrex`, and Post-v1 `cpu-sm83`, `cpu-mips-r3000a`, `cpu-huc6280`, `cpu-m68k` [68000+68030/FPU], `cpu-x86` [8086/V30/286/386/x87], `cpu-mips-vr4300i`, `cpu-sh4`) is verified in isolation against open-source instruction vector suites (e.g., `SingleStepTests`, `raxoft/z80test`, ARM/MIPS/VFPU/m68k/x86/SH-4 suites) covering official instructions plus required stable undocumented opcodes.
 - Exact instruction-level cycle counts, flags, registers, and memory reads/writes are validated before wiring into a system bus.
 
 ### Tier 2: Headless Open-Source Test ROM Regression Suite (CI Mandatory)
 - `apps/cli` runs curated, permissively licensed open-source hardware test ROMs/homebrews headlessly:
-  - **NES**: `nestest`, Blargg CPU/PPU/APU suites, open mapper test ROMs (20+ v1 mappers)
-  - **MSX**: C-BIOS boot checks, Z80/V9938/V9958/PSG/OPLL/Y8950/OPL4 open test ROMs, writable `.dsk` & `.cas` round-trip tests
-  - **SNES**: Open 65816, PPU Modes 0–7, HDMA, SPC700/S-DSP, and 9 coprocessor math/vector suites
-  - **NDS**: Open ARM7/ARM9/2D/GX 3D/IPC/HLE BIOS homebrew suites
-  - **PSP**: Open MIPS/VFPU/GU/`sce*` HLE kernel syscall suites
+  - **v1 (Phases 1–5)**: NES (`nestest`, Blargg, 20+ mappers), MSX (C-BIOS, VDP/audio/FDC/CAS), SNES (65816/PPU/HDMA/APU/9 coprocessors), NDS (ARM/2D/GX 3D/IPC/HLE), PSP (MIPS/VFPU/GU/`sce*` HLE).
+  - **Post-v1 (Phases 6–15)**: GBA (`jsmolka/gba-tests`, open PPU/DMA/APU), GB/GBC (Blargg/Mooneye/SameSuite/acid2), PS1 (open CPU/GTE/GPU/SPU/CD-ROM), PC Engine (HuC6280/VDC/PSG/CD-ROM²), PC-8801 (Z80/OPN/FDC/HLE BIOS), Mega Drive & SMS/GG (68k/VDP/YM2612/PSG), X68000/X68030 (68030/FPU/OPM/CRTC/CoW-HDD/HLE), PC-9801/PC-9821 (x86/GDC/PEGC/OPN/CoW-HDD/HLE), N64 (`n64-systemtest`/RSP/RDP LLE+HLE), Dreamcast (SH-4/KallistiOS/PVR2/AICA/GD-ROM).
 - **Manifest-Driven Test Asset Procurement (`tests/fetch-suites.toml`)**:
   - Zero ROM/BIOS/archive binaries are committed to Git.
   - `tests/fetch-suites.toml` lists each open-source suite's upstream URL, explicit permissive license (`MIT`, `BSD`, `Zlib`, `CC0`, `Public Domain`), and **pinned SHA-256 checksum**.
   - A fetcher downloads and verifies checksums into git-ignored `local/test-suites/` and is cached across GitHub Actions runs.
 
-### Tier 3: Local Black-Box Reference Oracle Comparison (`wasmulator compare`)
+### Tier 3: Local Black-Box Reference Oracle Comparison & Functional-Category QA Checklist
 - Existing mature emulators (run strictly locally by developers) serve **exclusively as black-box behavioral oracles** — never by reading or porting their source code.
 - `wasmulator compare` compares external oracle outputs (trace logs, PNG frames, WAV audio) against `wasmulator` outputs to pinpoint the exact divergent instruction, frame, or audio channel.
+- **Phase Closure Local QA Gate**: Every phase closes only after passing its Official CI Exit Gate **plus 3–5 functional-category local real-game QA scenarios** defined in `docs/systems/<system>.md` (e.g., 2D+3D alpha blending, >64 MiB streaming, CoW HDD persistence, HLE BIOS boot). To honor strict clean-room & trademark hygiene, `docs/` records only neutral functional categories — **never commercial titles, dump tags, or commercial ROM hashes**. Individual per-title bugs discovered after phase closure are tracked on a maintenance track without blocking subsequent phases.
+
+### CI & CLI Scaling Architecture (Phase 4.5+)
+- **Declarative Matrix + Path-Filtered CI (`.github/workflows/ci.yml`)**: PRs run compliance + shared core/web checks + only the affected system matrix slices (`crates/systems/sys-<id>`, its chip dependencies, and its `tests/suites/<id>.toml` + `.wasm` budget + benchmark). Pushes to `main` and scheduled nightly workflows execute the complete multi-system matrix.
+- **Per-System `apps/cli` Cargo Features**: `apps/cli/Cargo.toml` exposes opt-in per-system features (`sys-nes`, `sys-msx`, ..., `sys-dc`) with `default = ["all-systems"]` so full native builds include every implemented engine while single-system dev/CI builds compile rapidly via `--no-default-features --features sys-<id>`.
 
 ---
 

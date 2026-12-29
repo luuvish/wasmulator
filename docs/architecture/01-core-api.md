@@ -14,11 +14,16 @@ Every system crate exports static metadata so both Web UI and CLI/TUI configure 
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SystemId {
+    // v1 Roadmap (Phase 1–5) — active
     Nes = 1,
     Msx = 2,
     Snes = 3,
     Nds = 4,
     Psp = 5,
+    // Post-v1 Expansion Roadmap (Phase 6–15) — reserved wire discriminants,
+    // activated per phase under the Strict Single Phase Gate:
+    // Gba = 6,   Gb = 7,    Psx = 8,  Pce = 9,  Pc88 = 10,
+    // Md = 11,   Sms = 12,  X68k = 13, Pc98 = 14, N64 = 15, Dc = 16
 }
 
 pub struct SystemDescriptor {
@@ -36,7 +41,7 @@ pub struct SystemDescriptor {
 }
 
 pub struct DisplayDescriptor {
-    pub id: u8,                           // 0 = primary, 1 = secondary (NDS bottom screen)
+    pub id: u8,                           // 0 = primary, 1 = secondary (NDS bottom screen or Dreamcast VMU 48x32 LCD)
     pub max_width: u16,
     pub max_height: u16,
     pub par_num: u16,                     // Pixel Aspect Ratio numerator (e.g. 8 for NTSC 8:7)
@@ -125,7 +130,7 @@ Every system's `.wasm` module (`wasmulator-<sys>.wasm`) exposes a standardized t
 
 ### Video Surfaces & 3D Command Stream
 - **2D Surface**: `VideoSurface { display_id, width, height, stride_bytes, format: Rgba8888 | Rgb565, pixels, interlaced_field }`.
-- **3D Command Buffer**: Compact, little-endian binary stream carrying a `ShaderPipelineId` (`SHADER_NDS_3D` or `SHADER_PSP_GU`), virtual render-target IDs (for GPU→GPU `DISPCAPCNT` / EDRAM reuse), 64-bit texture content hashes, uniform blocks, and indexed/array draw calls.
+- **3D Command Buffer**: Compact, little-endian binary stream carrying a `ShaderPipelineId` (`0 = Present2D`, `1 = SHADER_NDS_3D`, `2 = SHADER_PSP_GU`; reserved for Post-v1 Expansion: `3 = SHADER_PSX_3D`, `4 = SHADER_N64_RDP`, `5 = SHADER_DC_PVR2`), virtual render-target IDs (for GPU→GPU `DISPCAPCNT` / EDRAM / VRAM reuse), 64-bit texture content hashes, uniform blocks, and indexed/array draw calls.
 
 ### Audio Contract
 - Canonical host output: **48,000 Hz stereo `f32` interleaved** (automatically adapted if host `AudioContext` runs at 44.1 kHz).
@@ -134,15 +139,34 @@ Every system's `.wasm` module (`wasmulator-<sys>.wasm`) exposes a standardized t
 
 ---
 
-## 6. Device-Descriptor-Driven Dynamic Input Contract
+## 6. Device-Descriptor-Driven Dynamic Input Contract (128B `InputFrame` & Rumble)
 
 Cores declare all supported ports and controls via `InputPortDescriptor`:
-- `Gamepad { buttons, axes }` — supports local 2P (NES/SNES/MSX) and analog sticks with deadzone (PSP).
-- `KeyboardMatrix { rows, cols, layouts: &[Intl, Jis, Korean2Bulsik] }` — MSX keyboard matrix.
-- `Pointer { display_id, relative, buttons }` — relative Mouse (MSX/SNES) or absolute Touch Screen (NDS Display 1).
+- `Gamepad { buttons, axes }` — supports up to **4 local players** (from Phase 4.5 onward: 2P on NES/SNES/MSX/PCE/MD, up to **4P** on PS1/MD/PCE/N64/Dreamcast) with **32 digital buttons** and **6 analog axes per player** (`LX`, `LY`, `RX`, `RY`, analog `LT`, analog `RT`) with configurable deadzone.
+- `KeyboardMatrix { rows, cols, layouts: &[Intl, Jis, Korean2Bulsik] }` — up to 16×8 = 128 matrix keys (covering MSX, PC-8801, X68000, PC-9801).
+- `Pointer { display_id, relative, buttons }` — relative Mouse (MSX/SNES/PC-88/X68k/PC-98) or absolute Touch Screen (NDS Display 1).
 - `Microphone` — NDS mic PCM / synthetic blow-noise trigger.
 
-`apps/web` reads `SystemDescriptor::input_ports` at core load time to auto-generate keyboard/gamepad remapping UIs and responsive **neutral MIT SVG virtual touch overlays**. Per-frame state is packed into a fixed-size binary `InputFrame` struct shared directly with WASM linear memory (and reused verbatim by `.wmov` movie files).
+### Canonical 128-Byte `InputFrame` Wire Layout (Phase 4.5 / `WMOV` v2)
+
+```text
+Offset  Size  Field
+0       16    pad_buttons: [u32; 4]        (4P × 32 digital buttons, LE)
+16      48    pad_axes: [[i16; 6]; 4]      (4P × [LX, LY, RX, RY, LT, RT], LE)
+64      4     pointer_x: i16, pointer_y: i16 (LE)
+68      2     pointer_buttons: u8, pointer_flags: u8
+70      2     mic_level: u8, mic_flags: u8
+72      16    keyboard_matrix: [u8; 16]    (16 rows × 8 cols = 128 keys)
+88      4     keyboard_layout: u8, reserved0: u8, system_flags: u16 (LE)
+92      36    reserved: [u8; 36]           (zeroed for future expansion)
+Total: 128 bytes (exact 2× cache-line aligned, zero #[repr(C)] padding)
+```
+
+### Rumble (Haptic) & Secondary Display Output Contracts
+- **4P Rumble Metadata**: `FrameStats` (and the zero-copy WASM summary block) exposes per-port low/high rumble motor intensities (`rumble: [(u8, u8); 4]`, `0..=255`) so `apps/web` drives Web Gamepad `vibrationActuator` on PS1 DualShock, N64 Rumble Pak, and Dreamcast Jump Pack with zero extra WASM calls.
+- **Secondary Display (`display_id = 1`)**: Reused uniformly by both NDS bottom touchscreen (`256×192`, `touch_capable: true`) and Dreamcast VMU LCD (`48×32`, `touch_capable: false`).
+
+`apps/web` reads `SystemDescriptor::input_ports` at core load time to auto-generate keyboard/gamepad remapping UIs and responsive **neutral MIT SVG virtual touch overlays**. Per-frame state is packed into the 128-byte binary `InputFrame` struct shared directly with WASM linear memory (and reused verbatim by `.wmov` v2 movie files).
 
 ---
 

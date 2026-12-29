@@ -6,13 +6,10 @@
 
 ## 1. Per-System Single-Target WASM Modules (`wasm32 + simd128`)
 
-Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — 5 `.wasm` files total (no dual scalar/SIMD build matrix):
+Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — 5 v1 modules (Phases 1–5) plus 11 independent Post-v1 modules (Phases 6–15) = **16 `.wasm` modules total** (no dual scalar/SIMD build matrix):
 
-- `wasmulator-nes.wasm`
-- `wasmulator-msx.wasm`
-- `wasmulator-snes.wasm`
-- `wasmulator-nds.wasm`
-- `wasmulator-psp.wasm`
+- **v1 (Phases 1–5)**: `wasmulator-nes.wasm`, `wasmulator-msx.wasm`, `wasmulator-snes.wasm`, `wasmulator-nds.wasm`, `wasmulator-psp.wasm`
+- **Post-v1 Expansion (Phases 6–15)**: `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, `wasmulator-pce.wasm`, `wasmulator-pc88.wasm`, `wasmulator-md.wasm`, `wasmulator-sms.wasm`, `wasmulator-x68k.wasm`, `wasmulator-pc98.wasm`, `wasmulator-n64.wasm`, `wasmulator-dc.wasm`
 
 ### Dynamic Loading Lifecycle
 1. Main UI loads the minimal Vanilla TS shell (~25–45 KiB gzipped).
@@ -68,15 +65,20 @@ apps/web/src/renderer/
   - Fixed standard uniforms exposed to custom shaders: `u_resolution (vec2)`, `u_source_size (vec2)`, `u_frame (u32)`, `u_params (vec4)`.
   - Validation & safety: Shader compilation errors, missing backend source, or GPU device validation errors are caught cleanly and **automatically fall back to `Nearest Integer`** with a non-blocking toast message. (Multipass / external-LUT shader graphs are deferred to v2.)
 
-### B. Hardware 3D Architecture (NDS GX & PSP GU)
-- **Unified Binary `GpuCommandBuffer` + Per-System Shader Pipelines**:
-  - One shared binary command decoder and one shared **64-bit content-hash Texture Cache** serve both NDS and PSP.
-  - Each pass binds its system-specific shader pipeline (`SHADER_NDS_3D` or `SHADER_PSP_GU`) so hardware-specific math (NDS toon table, W-buffering, shadow volumes vs PSP 8-bone skinning, stencil ops, color keying) executes natively without uber-shader branching overhead.
-- **Official `1×–4×` Internal 3D Resolution Scaling (v1)**:
-  - Users can select `1×`, `2×`, `3×`, or `4×` 3D render target resolution on NDS and PSP.
+### B. Hardware 3D Architecture (NDS, PSP, PS1, N64, Dreamcast)
+- **Unified Binary `GpuCommandBuffer` (`WGP1`) + Per-System Shader Pipelines**:
+  - One shared binary command decoder and one shared **64-bit content-hash Texture Cache** serve all 3D systems.
+  - Each pass binds its system-specific shader pipeline (`SHADER_NDS_3D`, `SHADER_PSP_GU`, `SHADER_PSX_3D`, `SHADER_N64_RDP`, `SHADER_DC_PVR2`) so hardware-specific math executes natively without uber-shader branching overhead.
+- **Tiered WebGPU / WebGL2 Parity Policy**:
+  - **Full WebGPU + WebGL2 Parity (NDS, PSP, PS1)**: Both backends implement full feature parity and must pass automated PSNR cross-backend verification at `1×` and `2×/4×`.
+  - **WebGPU First-Class + Approximate WebGL2 Fallback (N64, Dreamcast)**:
+    - **N64**: WebGPU runs **Compute Shader parallel LLE RDP** (pixel-exact RDRAM effects + `1×–4×` scaling) alongside HLE `SHADER_N64_RDP`; WebGL2 falls back cleanly to HLE `SHADER_N64_RDP` vertex/fragment rendering.
+    - **Dreamcast**: WebGPU runs full per-pixel **Order-Independent Transparency (OIT)** translucent sorting & modifier volumes in `SHADER_DC_PVR2`; WebGL2 falls back cleanly to approximate depth-peel / alpha-sort rendering.
+- **Official `1×–4×` Internal 3D Resolution Scaling**:
+  - Users can select `1×`, `2×`, `3×`, or `4×` 3D render target resolution on all 3D systems.
   - 2D UI/HUD layers upscale cleanly with integer scaling and composite with high-resolution 3D output on the GPU.
 - **GPU→GPU Virtual Render-Target Tracking & Async Readback Cache**:
-  - NDS `DISPCAPCNT` captures and PSP EDRAM render-targets (`FBP`/`ZBP`) are tracked as **virtual GPU textures** at matching internal scale — allowing dual-screen 3D, reflections, and post-effects to remain 100% on the GPU with **zero CPU readback stalls**.
+  - NDS `DISPCAPCNT` captures, PSP EDRAM render-targets (`FBP`/`ZBP`), PS1 VRAM, N64 RDRAM buffers, and Dreamcast PVR2 VRAM are tracked as **virtual GPU textures** at matching internal scale — keeping render-to-texture effects 100% on the GPU with **zero CPU readback stalls**.
   - For the rare case where guest CPU code directly reads captured 3D pixels from VRAM/EDRAM, the host maintains an **async 1-frame-delayed readback cache** (via `mapAsync` in WebGPU / PBO in WebGL2, downsampling to `1×` if needed) or lightweight fallback without blocking synchronous `run_frame()`.
 
 ---
@@ -111,7 +113,8 @@ apps/web/src/renderer/
 ## 6. Pure Vanilla TypeScript UI & Accessibility
 
 - **Zero Framework Dependencies**: Native DOM, CSS custom properties, and lightweight Web Components (`<wmul-toolbar>`, `<wmul-input-mapper>`, `<wmul-storage-panel>`, `<wmul-cheat-panel>`, `<wmul-hud>`).
-- **Local 2P + Responsive Virtual Touch Controls (v1)**:
-  - Supports 2 local Web Gamepads or split keyboard layouts (NES/SNES/MSX 2P).
+- **Local 4P + Rumble + Secondary LCD + Responsive Virtual Touch Controls**:
+  - Supports up to **4 local Web Gamepads** (Phase 4.5+ 128B `InputFrame` with 6 axes/player including analog triggers) plus `vibrationActuator` **Rumble** feedback and split keyboard layouts.
+  - Supports secondary display rendering (`display_id = 1`) for NDS dual screens and **Dreamcast VMU `48×32` LCD** panel.
   - Auto-generated responsive touch controller overlays rendered with **original neutral MIT SVGs** (zero vendor logos or trademarked button glyphs).
 - **Live Telemetry HUD**: Worker frame time (ms), GPU time (ms), audio buffer fill %, active transport mode (SAB vs Transferable), active GPU backend (WebGPU vs WebGL2), and Rewind buffer usage (MiB).

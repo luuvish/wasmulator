@@ -8,8 +8,9 @@ Emulator cores execute synchronously inside `Machine::run_frame()`. All storage 
 | --- | --- | --- | --- | --- |
 | **Small Read-Only** | ≤ 64 MiB | NES, MSX ROM/CAS, SNES, small NDS | In-memory `Vec<u8>` | `Vec<u8>` / `memmap` |
 | **Small Read-Write** | ≤ 16 MiB | Battery SRAM/Flash/EEPROM/FRAM, MSX Floppy `.dsk` | Dirty-tracked RAM buffer + debounced flush to OPFS `FileSystemSyncAccessHandle` | Local save / disk file |
-| **Large Read-Only** | > 64 MiB (up to 1.8 GiB) | Large NDS ROMs, PSP UMD `.iso` / `.cso` | **Default: Worker `FileReaderSync` (instant drop-in, 0s copy, saves quota)**; optional user **"Pin to OPFS Library"** (`FileSystemSyncAccessHandle`) + **64 KiB Rust LRU Cache** | `std::fs::File` + 64 KiB LRU Cache |
-| **Virtual Filesystem** | Dynamic | PSP Memory Stick (`ms0:/`) | OPFS directory tree via Worker `FileSystemSyncAccessHandle` | Local sandbox directory |
+| **Large Read-Only** | > 64 MiB (up to 1.8 GiB) | Large NDS ROMs, PSP UMD `.iso`/`.cso`, PS1/PCE-CD/Dreamcast `.cue/.bin`/`.gdi`/`.chd` | **Default: Worker `FileReaderSync` (instant drop-in, 0s copy, saves quota)**; optional user **"Pin to OPFS Library"** (`FileSystemSyncAccessHandle`) + **64 KiB Rust LRU Cache** | `std::fs::File` + 64 KiB LRU Cache |
+| **Large Read-Write (CoW Overlay)** | > 64 MiB (up to 2 GiB) | Sharp X68000/X68030 SASI/SCSI HDD (`.hdf`/`.hds`), NEC PC-9801/PC-9821 IDE/SASI HDD (`.hdi`/`.nhd`) | **Immutable original image (`FileReaderSync` or pinned OPFS) + sparse Copy-on-Write OPFS block overlay** persisting only modified 4 KiB / 64 KiB blocks (debounced flush, zero full-image duplication) | Read-only base file + sidecar CoW overlay file (or opt-in direct R/W) |
+| **Virtual Filesystem** | Dynamic | PSP Memory Stick (`ms0:/`), PS1 Memory Cards, Dreamcast VMU | OPFS directory tree via Worker `FileSystemSyncAccessHandle` | Local sandbox directory |
 
 ### Default Web Media UX & OPFS Persistence Rules
 1. **Zero-Wait Play**: Dropping a 1.5 GB PSP ISO starts immediately via Worker `FileReaderSync` without copying 1.5 GB into browser storage.
@@ -23,10 +24,15 @@ Emulator cores execute synchronously inside `Machine::run_frame()`. All storage 
   - Tabs coordinate active OPFS handles over a **`BroadcastChannel("wasmulator-opfs-locks")`** lease protocol (plus catching `NoModificationAllowedError` as a hard fallback).
   - If a lock conflict occurs, the secondary tab displays a clear non-destructive **Read-Only / Lock Conflict Banner** (never silently overwriting or discarding saves) and offers a button to claim the lock once the other tab closes.
 
-### Rust LRU Block Cache & CSO Layer (`runtime-common`)
+### Rust LRU Block Cache, CSO/CHD Optical Layer & CoW HDD Overlay (`runtime-common` / `cdrom-drive`)
 - **Block Size**: `64 KiB` (32 × 2048-byte ISO9660 sectors).
 - **Default Cache Size**: `16 MiB` (256 blocks) in WASM; configurable up to `64 MiB` in CLI.
-- **CSO Support**: `CsoBlockStorage<S: BlockStorage>` wraps any `BlockStorage`, parses the CSO header/index once, decompresses requested blocks using MIT/Apache-2.0 `miniz_oxide`/`flate2`, and populates the shared LRU cache transparently.
+- **CSO & CHD Support (100% MIT / Apache-2.0 Pure Rust)**:
+  - `CsoBlockStorage<S: BlockStorage>` wraps any `BlockStorage`, parses the CSO header/index once, decompresses requested blocks using MIT/Apache-2.0 `miniz_oxide`, and populates the shared LRU cache transparently.
+  - `cdrom-drive` (Phase 8+) adds pure-Rust MIT/Apache-2.0 **`.chd`** (MAME Compressed Hunks of Data — LZMA/Zlib/Zstd/FLAC/Huffman hunks) and `.cue/.bin`/`.gdi` track/CD-DA/XA streaming over the same synchronous `BlockStorage` + LRU pipeline.
+- **Copy-on-Write HDD Overlay (`CowBlockStorage<B, O>`)** (Phase 12+):
+  - Wraps an immutable base `BlockStorage` (`FileReaderSync` or pinned OPFS base HDD image) with a sparse persistent OPFS overlay (`O`) indexed by 4 KiB / 64 KiB block ID.
+  - Reads consult the overlay table first and fall through to the base image; writes update only the sparse overlay with the standard 2s debounced auto-flush + `BroadcastChannel` multi-tab lock guard, enabling instant 0-copy boot and durable writes on multi-hundred-MiB X68000/PC-9801 HDDs without duplicating the entire image into OPFS quota.
 
 ---
 
@@ -39,7 +45,7 @@ Offset  Size   Field
 0       4      Magic bytes: b"WMLT" (0x57, 0x4D, 0x4C, 0x54)
 4       2      Container format version (u16 LE, currently 1)
 6       2      Flags (u16 LE: bit 0 = LZ4 compressed payload)
-8       2      SystemId (u16 LE: 1=NES, 2=MSX, 3=SNES, 4=NDS, 5=PSP)
+8       2      SystemId (u16 LE: 1..=5 v1, 6..=16 reserved Post-v1)
 10      2      System schema version (u16 LE)
 12      4      Uncompressed payload length (u32 LE)
 16      4      Payload CRC32C checksum (u32 LE, verified before load)
@@ -51,8 +57,8 @@ Offset  Size   Field
 - **Pure Guest State Only**: SaveStates serialize strictly deterministic emulated hardware/HLE state. Host-side GPU texture caches, virtual RTT allocations, and CPU decoded IR / WASM-JIT block caches are **never serialized** and are rebuilt transparently on load.
 - **Latency Target**: **≤ 50 ms** for both `save_state()` and `load_state()` even on 32–64 MiB PSP states (using `lz4_flex` MIT).
 - **Schema Versioning Policy**:
-  - **Pre-v1.0 (`v0.x` development)**: Schema version mismatches are **rejected cleanly** with an explicit user message (no migration maintenance burden during rapid core development).
-  - **Post-v1.0 (frozen per system)**: Once a system reaches v1.0, backward-compatible section migrations (`SectionTag` + `SectionVersion`) are guaranteed across minor releases.
+  - **Pre-v1.0 (`v0.x` development through Phase 5)**: Schema version mismatches are **rejected cleanly** with an explicit user message (no migration maintenance burden during rapid core development).
+  - **Per-System Independent v1.0 Freeze (starting upon Phase 5 completion)**: Once Phase 5 (v1) completes, each system freezes its `WMLT` schema independently when promoted to v1.0; from that point onward, backward-compatible section migrations (`SectionTag` + `SectionVersion`) are guaranteed per system without blocking newer Post-v1 systems still in `v0.x`.
 
 ---
 
@@ -77,7 +83,7 @@ Deterministic input movies are a **mandatory v1 feature** powering reproducible 
 ```text
 Offset  Size   Field
 0       4      Magic bytes: b"WMOV" (0x57, 0x4D, 0x4F, 0x56)
-4       2      Format version (u16 LE, currently 1)
+4       2      Format version (u16 LE: 1 = legacy 64B InputFrame, 2 = canonical 128B 4P InputFrame from Phase 4.5+)
 6       2      Flags (u16 LE: bit 0 = embeds initial .wstate, bit 1 = active cheats present)
 8       2      SystemId (u16 LE)
 10      2      Reserved (0)
@@ -88,6 +94,8 @@ Offset  Size   Field
 116     4      Optional initial .wstate byte length (0 = cold reset from power-on)
 120     ...    [Initial .wstate bytes] + [RLE-compressed InputFrame delta stream]
 ```
+
+- **`WMOV` v1 → v2 Backward Compatibility**: Readers decode both `version == 1` (64B 2P `InputFrame`, automatically zero-extending Ports 2–3 and analog triggers LT/RT into 128B frames) and `version == 2` (native 128B 4P `InputFrame`). Writers emit `version == 2` from Phase 4.5 onward. Existing `.wmov.jsonl` fixtures remain automatically compatible.
 
 ### Human-Editable JSONL Interop (CLI)
 - `wasmulator movie export <in.wmov> <out.wmov.jsonl>` converts binary `.wmov` into human-readable frame-indexed JSON Lines (usable as committed open-source test inputs under `tests/`).

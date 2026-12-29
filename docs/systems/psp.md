@@ -19,9 +19,9 @@ The PSP Allegrex CPU (MIPS32 R2 subset + Allegrex custom ops + FPU + **128-regis
    - Accelerates VFPU vector/matrix instructions (`vmmul`, `vtfm4`, `vdot`, `vcrs`, etc.) via `core::arch::wasm32` `f32x4` SIMD intrinsics.
    - 4 KiB Fastmem page table over 32/64 MiB Main RAM + 2 MiB EDRAM VRAM + 16 KiB Scratchpad, with Dirty-Page write-watch bits driving both icache invalidation and Rewind XOR deltas.
    - HLE traps for thread-yield / idle / `sceKernelDelayThread` loops.
-2. **Stage 2 — Dynamic WASM-JIT (Performance Escalation Backend)**:
-   - Engaged when Stage 1 profiling exceeds the **14.0 ms** desktop Web Worker budget on target 3D workloads.
-   - Pure-Rust WASM bytecode emitter compiles hot MIPS basic blocks into dynamic `.wasm` modules instantiated via `WebAssembly.Module` inside the Worker, sharing linear `WebAssembly.Memory` directly — zero changes to HLE, bus, or GU code.
+2. **Stage 2 — Shared ISA-Agnostic Dynamic WASM-JIT (`crates/runtime-jit`)**:
+   - Engaged when Stage 1 profiling exceeds the **14.0 ms** desktop Web Worker budget on target 3D workloads (and subsequently reused by PC-98 386, N64 VR4300i, and Dreamcast SH-4; native CLI always stays on Stage 1 IR+SIMD).
+   - Pure-Rust ISA-agnostic IR → WASM bytecode emitter compiles hot basic blocks into dynamic `.wasm` modules instantiated via `WebAssembly.Module` inside the Worker, sharing linear `WebAssembly.Memory` directly — zero changes to HLE, bus, or GU code.
 
 ---
 
@@ -31,7 +31,7 @@ Implemented strictly from public ABI/NID specifications and black-box homebrew t
 
 - **Executable Loader & Zero-Key Compliance**:
   - Supports **unencrypted static ELF, relocatable PRX, `EBOOT.PBP`, and unencrypted/user-decrypted UMD ISO/CSO** images.
-  - **Zero proprietary Kirk keys committed**: encrypted commercial `EBOOT.BIN`/`PRX` images are detected cleanly and report a neutral informational notice without attempting proprietary decryption.
+  - **Zero proprietary Kirk keys (neither in Git nor BYO)**: encrypted commercial `EBOOT.BIN`/`PRX` images are detected cleanly and report a neutral informational notice without attempting proprietary decryption (requires user pre-decrypted or homebrew images).
 - **Core v1 HLE Modules**:
   - **Threading & Sync**: `ThreadManForUser` (preemptive/cooperative threads, priorities, semaphores, event flags, mutexes, lightweight mutexes, alarms, callbacks, delays).
   - **Memory**: `SysMemUserForUser` (user/kernel partitions, heap block allocation).
@@ -83,4 +83,10 @@ Implemented strictly from public ABI/NID specifications and black-box homebrew t
 1. **Tier 1 (CPU/VFPU)**: 100% pass on MIPS32, Allegrex extensions, and VFPU unit test suites (bit-identical across Stage 1 IR and Stage 2 WASM-JIT if engaged).
 2. **Tier 2 (Manifest-Fetched Open Homebrew & Syscall Suites)**: Open PSP homebrew & `sce*` kernel/GU/audio/loopback-net test suites pass in CLI CI.
 3. **Tier 3 (Dual Determinism & Black-Box Oracle)**: `GpuCommandBuffer` + audio + SaveState bit-exact across CLI & WASM; WebGPU vs WebGL2 PSNR parity verified at `1×` and `2×/4×`; `wasmulator compare` passes local oracle checks.
-4. **Performance**: 1.5+ GiB UMD ISO/CSO boots instantaneously via `FileReaderSync` without OOM; Web Worker **≤ 14.0 ms** (engaging Stage 2 WASM-JIT if required), CLI **≥ 3× realtime**, SaveState ≤ 50 ms, Dirty-Page Rewind + `.wmov` + Cheats + TUI + compliance gates green.
+4. **Performance**: 1.5+ GiB UMD ISO/CSO boots instantaneously via `FileReaderSync` without OOM; Web Worker **≤ 14.0 ms** (engaging shared `runtime-jit` if required), CLI **≥ 3× realtime**, SaveState ≤ 50 ms, Dirty-Page Rewind + `.wmov` + Cheats + TUI + compliance gates green.
+5. **Functional-Category Local QA Checklist** *(local developer verification; zero commercial titles/hashes committed)*:
+   - **High-Throughput 3D GU Action/Racing**: Sustained 60fps within ≤ 14.0 ms at `1×` and `2×/4×` with bone skinning, lighting, and analog stick input.
+   - **EDRAM Render-to-Texture & Post-Processing**: Virtual RTT `FBP`/`ZBP` chaining without synchronous readback stalls across WebGPU and WebGL2.
+   - **Large UMD ISO/CSO Streaming & `ms0:/` SaveData**: Instant 0-copy `FileReaderSync` startup, `sceUtility` SaveData modal persistence to OPFS, and multi-tab lock handling.
+   - **Multi-Thread HLE + Audio/Video**: `ThreadMan` scheduling, `sceSas` / pure-Rust MIT/Apache-2.0 audio decoding, and non-blocking `WebCodecs` H.264 / fallback progression.
+6. **Platform Milestone**: Passing Phase 5 opens **per-system independent `WMLT` v1.0 SaveState schema freezing**.

@@ -66,3 +66,8 @@
 2. **Tier 2 (Manifest-Fetched Open Test Suites)**: Open NDS homebrew & hardware test suites (2D, GX 3D, `DISPCAPCNT`, DMA, IPC, timers, HLE SWI, audio, loopback Wi-Fi init) pass in CLI CI.
 3. **Tier 3 (Dual Determinism & Black-Box Oracle)**: `GpuCommandBuffer` + audio + SaveState bit-exact across CLI & WASM; WebGPU vs WebGL2 PSNR parity verified at `1×` and `2×/4×`; `wasmulator compare` passes local oracle checks.
 4. **Performance**: Web Worker **≤ 10.0 ms**, CLI **≥ 5× realtime**, >128 MiB ROM instant `FileReaderSync` boot without OOM, SaveState ≤ 50 ms, Dirty-Page Rewind + `.wmov` + Cheats + TUI + compliance gates green.
+5. **Functional-Category Local QA Checklist** *(local developer verification; zero commercial titles/hashes committed)*:
+   - **2D+3D Alpha Occlusion & Priority**: Mixed 2D UI menus / translucent scanline overlays composited over 3D BG0 (both empty-3D and active-3D frames) with stable audio pacing and Rewind enabled.
+   - **Large-ROM (>64 MiB) 3D RPG Streaming**: Instant `FileReaderSync` boot, FMV/intro-to-gameplay progression, GXFIFO DMA/IRQ stability, and SPI save round-trip.
+   - **Touchscreen, Mic & Scanline Text Adventure**: Display 1 absolute touch precision, microphone trigger, and continuous 8-bit 2D-over-3D blend correctness.
+   - **Dual-Screen 3D & `DISPCAPCNT` Capture**: GPU→GPU Mode 2 2D+3D capture across both screens at `1×` and `2×/4×` without stall or stale frames.

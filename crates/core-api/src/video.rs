@@ -284,6 +284,9 @@ pub const GPU_COMMAND_STREAM_MAGIC: [u8; 4] = *b"WGP1";
 pub const GPU_COMMAND_STREAM_VERSION: u16 = 1;
 
 /// Per-system 3D shader pipeline identifier bound inside a [`GpuCommandBuffer`].
+///
+/// Discriminants `3..=5` are permanently reserved in `docs/PLAN.md` for Post-v1 3D systems
+/// (`3 = Psx3d`, `4 = N64Rdp`, `5 = DcPvr2`) and activated as their respective phases open.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShaderPipelineId {
