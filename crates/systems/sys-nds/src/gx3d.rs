@@ -803,7 +803,7 @@ impl NdsGx3d {
         self.uploaded_tex_hashes.clear();
     }
 
-    /// Returns `GXSTAT` (`$0400_0600`): FIFO empty & ready, stack levels, box test result, IRQ mode.
+    /// Returns `GXSTAT` (`$0400_0600`): FIFO empty & ready, busy status, stack levels, box test result, IRQ mode.
     pub fn read_gxstat(&self) -> u32 {
         let mut s = 0u32;
         if self.box_test_inside {
@@ -816,6 +816,10 @@ impl NdsGx3d {
         }
         // FIFO empty (bit 26) & less than half full (bit 25)
         s |= (1 << 25) | (1 << 26);
+        if self.swap_pending {
+            // Geometry Engine busy (bit 27) while awaiting VBlank SWAP_BUFFERS commit
+            s |= 1 << 27;
+        }
         s |= ((self.gxstat_irq_mode & 3) as u32) << 30;
         s
     }
@@ -1684,9 +1688,13 @@ impl NdsGx3d {
         if self.staging_tris.len() >= MAX_NDS_POLYGONS * 2 {
             return;
         }
-        let v0 = self.staging_verts[i0 as usize];
-        let v1 = self.staging_verts[i1 as usize];
-        let v2 = self.staging_verts[i2 as usize];
+        let (Some(&v0), Some(&v1), Some(&v2)) = (
+            self.staging_verts.get(i0 as usize),
+            self.staging_verts.get(i1 as usize),
+            self.staging_verts.get(i2 as usize),
+        ) else {
+            return;
+        };
 
         // Face culling check using homogeneous 2D determinant (honors POLYGON_ATTR bits 6 & 7)
         let show_back = (self.cur_poly_attr & (1 << 6)) != 0;
@@ -1728,6 +1736,9 @@ impl NdsGx3d {
         core::mem::swap(&mut self.active_tris, &mut self.staging_tris);
         self.staging_verts.clear();
         self.staging_tris.clear();
+        self.in_prim = false;
+        self.prim_vtx_count = 0;
+        self.prim_strip_parity = false;
     }
 
     #[inline]
@@ -2937,5 +2948,137 @@ mod tests {
             saw_blue > 100,
             "expected clipped thin diagonal blue triangle, got {saw_blue}"
         );
+    }
+
+    #[test]
+    fn commit_swap_buffers_mid_primitive_resets_state_without_panic() {
+        let mut gx = NdsGx3d::new();
+        // Front + back visible, opaque
+        gx.submit_cmd(0x29, &[(31 << 16) | (3 << 6)]);
+
+        let emit_vtx = |gx: &mut NdsGx3d, x: i16, y: i16| {
+            let xy = (x as u16 as u32) | ((y as u16 as u32) << 16);
+            gx.submit_cmd(0x23, &[xy, 0]);
+        };
+
+        // 1. Mid-quad swap: emit 1 full quad + 3 vertices of a second quad (leaving in_prim=true,
+        //    prim_vtx_count=3, and stale indices [4, 5, 6] > 0), then SWAP_BUFFERS + commit.
+        gx.submit_cmd(0x40, &[1]); // BEGIN_VTXS Separate Quads
+        for i in 0..7i16 {
+            emit_vtx(&mut gx, i * 64, (i & 1) * 64);
+        }
+        assert!(gx.in_prim);
+        assert_eq!(gx.prim_vtx_count, 3);
+        assert_eq!(gx.staging_vertex_count(), 7);
+        assert_eq!(gx.staging_triangle_count(), 2);
+
+        gx.submit_cmd(0x50, &[0]); // SWAP_BUFFERS mid-quad
+        gx.commit_swap_buffers();
+
+        assert!(!gx.in_prim);
+        assert_eq!(gx.prim_vtx_count, 0);
+        assert!(!gx.prim_strip_parity);
+        assert_eq!(gx.staging_vertex_count(), 0);
+        assert_eq!(gx.staging_triangle_count(), 0);
+        assert_eq!(gx.active_vertex_count(), 7);
+        assert_eq!(gx.active_triangle_count(), 2);
+
+        // Submitting a vertex right after swap (without BEGIN_VTXS) must NOT panic or index stale verts.
+        emit_vtx(&mut gx, 128, 128);
+        assert_eq!(gx.staging_vertex_count(), 0);
+        assert_eq!(gx.staging_triangle_count(), 0);
+
+        // 2. Mid-triangle-strip swap: emit 3 vertices so prim_strip_parity == true, then swap.
+        gx.submit_cmd(0x40, &[2]); // BEGIN_VTXS Triangle Strip
+        emit_vtx(&mut gx, -1024, -1024);
+        emit_vtx(&mut gx, 1024, -1024);
+        emit_vtx(&mut gx, 0, 1024);
+        assert!(gx.in_prim);
+        assert_eq!(gx.prim_vtx_count, 3);
+        assert!(gx.prim_strip_parity);
+        assert_eq!(gx.staging_triangle_count(), 1);
+
+        gx.submit_cmd(0x50, &[0]); // SWAP_BUFFERS mid-strip
+        gx.commit_swap_buffers();
+
+        assert!(!gx.in_prim);
+        assert_eq!(gx.prim_vtx_count, 0);
+        assert!(!gx.prim_strip_parity);
+        assert_eq!(gx.staging_vertex_count(), 0);
+        assert_eq!(gx.staging_triangle_count(), 0);
+
+        // Post-swap stray vertex + fresh strip must both succeed cleanly without panic.
+        emit_vtx(&mut gx, 512, 512);
+        assert_eq!(gx.staging_vertex_count(), 0);
+
+        gx.submit_cmd(0x40, &[2]); // New Triangle Strip
+        emit_vtx(&mut gx, -512, -512);
+        emit_vtx(&mut gx, 512, -512);
+        emit_vtx(&mut gx, 0, 512);
+        assert_eq!(gx.staging_vertex_count(), 3);
+        assert_eq!(gx.staging_triangle_count(), 1);
+    }
+
+    #[test]
+    fn push_triangle_ignores_out_of_bounds_vertex_indices() {
+        let mut gx = NdsGx3d::new();
+        gx.cur_poly_attr = (31 << 16) | (3 << 6);
+
+        // Empty staging_verts: must ignore silently without panicking.
+        gx.push_triangle(0, 1, 2);
+        gx.push_triangle(260, 261, 262);
+        assert_eq!(gx.staging_triangle_count(), 0);
+
+        // Single staging vertex (reproducing `len is 1 but index is 260`): every OOB position is safe.
+        gx.staging_verts.push(GxVertex {
+            clip: [0, 0, 0, 4096],
+            color: [31, 31, 31],
+            uv: [0, 0],
+        });
+        gx.push_triangle(260, 0, 0);
+        gx.push_triangle(0, 260, 0);
+        gx.push_triangle(0, 0, 260);
+        gx.push_triangle(u16::MAX, 0, 0);
+        assert_eq!(gx.staging_triangle_count(), 0);
+
+        // Valid in-bounds indices push normally.
+        gx.staging_verts.push(GxVertex {
+            clip: [2048, 0, 0, 4096],
+            color: [31, 31, 31],
+            uv: [0, 0],
+        });
+        gx.staging_verts.push(GxVertex {
+            clip: [0, 2048, 0, 4096],
+            color: [31, 31, 31],
+            uv: [0, 0],
+        });
+        gx.push_triangle(0, 1, 2);
+        assert_eq!(gx.staging_triangle_count(), 1);
+    }
+
+    #[test]
+    fn gxstat_bit27_busy_tracks_swap_pending_lifecycle() {
+        const GXSTAT_BUSY_BIT: u32 = 1 << 27;
+
+        let mut gx = NdsGx3d::new();
+        assert!(!gx.swap_pending);
+        assert_eq!(gx.read_gxstat() & GXSTAT_BUSY_BIT, 0);
+        assert_eq!(gx.read_mmio32(0x600) & GXSTAT_BUSY_BIT, 0);
+
+        // SWAP_BUFFERS (0x50) sets swap_pending and exposes GXSTAT bit 27 = 1.
+        gx.submit_cmd(0x50, &[0]);
+        assert!(gx.swap_pending);
+        assert_eq!(gx.read_gxstat() & GXSTAT_BUSY_BIT, GXSTAT_BUSY_BIT);
+        assert_eq!(gx.read_mmio32(0x600) & GXSTAT_BUSY_BIT, GXSTAT_BUSY_BIT);
+
+        // VBlank commit_swap_buffers() clears swap_pending and GXSTAT bit 27 back to 0.
+        gx.commit_swap_buffers();
+        assert!(!gx.swap_pending);
+        assert_eq!(gx.read_gxstat() & GXSTAT_BUSY_BIT, 0);
+        assert_eq!(gx.read_mmio32(0x600) & GXSTAT_BUSY_BIT, 0);
+
+        // Redundant commit when no swap is pending keeps bit 27 cleared.
+        gx.commit_swap_buffers();
+        assert_eq!(gx.read_gxstat() & GXSTAT_BUSY_BIT, 0);
     }
 }
