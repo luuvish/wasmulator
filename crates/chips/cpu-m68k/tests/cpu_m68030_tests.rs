@@ -9,10 +9,12 @@ use std::collections::BTreeMap;
 
 use wasmulator_cpu_m68k::fpu::{fpcr, fpsr, ExtFloat};
 use wasmulator_cpu_m68k::mmu::mmusr;
+#[cfg(feature = "serde")]
+use wasmulator_cpu_m68k::M68kSaveState;
 use wasmulator_cpu_m68k::{
     cacr, decode_opcode, decode_opcode_68030, disassemble, disassemble_at, disassemble_at_68030,
-    disassemble_at_model, sr, vectors, BusM68k, CpuM68k, CpuM68kCore, M68kModel, M68kSaveState,
-    Mc68030, OpKind, OPCODE_TABLE, OPCODE_TABLE_68030,
+    disassemble_at_model, sr, vectors, BusM68k, CpuM68k, CpuM68kCore, M68kModel, Mc68030, OpKind,
+    PmmuState, OPCODE_TABLE, OPCODE_TABLE_68030,
 };
 
 /// Sparse 32-bit address space bus supporting full 4 GiB addressing, FC tagging,
@@ -155,8 +157,11 @@ fn opcode_table_68030_consistency_and_68000_backward_compat() {
     assert_eq!(OPCODE_TABLE_68030[0xF000], OpKind::Pmmu);
     assert_eq!(OPCODE_TABLE[0xF200], OpKind::LineF);
     assert_eq!(OPCODE_TABLE_68030[0xF200], OpKind::Fpu);
-    assert_eq!(OPCODE_TABLE[0xF300], OpKind::LineF);
-    assert_eq!(OPCODE_TABLE_68030[0xF300], OpKind::Fpu);
+    assert_eq!(OPCODE_TABLE[0xF327], OpKind::LineF);
+    assert_eq!(OPCODE_TABLE_68030[0xF327], OpKind::Fpu); // FSAVE -(A7)
+    assert_eq!(OPCODE_TABLE_68030[0xF35F], OpKind::Fpu); // FRESTORE (A7)+
+    assert_eq!(OPCODE_TABLE_68030[0xF300], OpKind::LineF); // FSAVE D0 invalid EA!
+    assert_eq!(OPCODE_TABLE_68030[0xF340], OpKind::LineF); // FRESTORE D0 invalid EA!
     assert_eq!(OPCODE_TABLE_68030[0x06C0], OpKind::Rtm);
     assert_eq!(OPCODE_TABLE_68030[0x06D0], OpKind::Callm);
     assert_eq!(OPCODE_TABLE_68030[0x4848], OpKind::Bkpt);
@@ -1434,4 +1439,108 @@ fn optional_external_x68030_xdf_boot_sector_execution() {
     );
     assert_eq!(bus.read_u32(0x0001_0000), 0x6803_0001);
     assert_eq!(bus.read_u32(0x0001_0004), 0x0000_01FF);
+}
+
+#[test]
+fn mc68030_verifier_regression_tests() {
+    // 1. User-mode IRQ with SR.M == 1 must push Format $0 onto MSP + Format $1 throwaway onto ISP,
+    //    and RTE must restore USP, S=0, M=1, and PC cleanly!
+    let (mut cpu, mut bus) = setup_030(0x1000, &[0x4E71, 0x4E71]);
+    cpu.set_usp(0x0000_7000);
+    cpu.set_msp(0x0000_B000);
+    cpu.set_sr(sr::M); // User mode (S=0) with Master bit M=1, IPM=0!
+    assert_eq!(cpu.a[7], 0x0000_7000);
+    bus.set_vector(0, vectors::AUTOVECTOR_BASE + 2, 0x2000);
+    bus.load_words(0x2000, &[0x4E73]); // RTE
+
+    bus.irq = 2;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x2000);
+    assert!(cpu.in_supervisor());
+    assert_eq!(cpu.sr & sr::M, 0); // Switched to ISP!
+    assert_eq!(cpu.a[7], 0x0000_FE00 - 8); // Throwaway Format $1 frame on ISP
+    assert_eq!(bus.read_u16(cpu.a[7] + 6) >> 12, 0x1);
+    assert_eq!(cpu.msp(), 0x0000_B000 - 8); // Primary Format $0 frame on MSP
+    assert_eq!(bus.read_u16(cpu.msp()), sr::M); // Saved user SR (S=0, M=1)
+    assert_eq!(cpu.usp(), 0x0000_7000);
+
+    bus.irq = 0;
+    cpu.step(&mut bus); // RTE unwinds Format $1 on ISP -> Format $0 on MSP -> back to User USP!
+    assert_eq!(cpu.pc, 0x1000);
+    assert!(!cpu.in_supervisor());
+    assert_ne!(cpu.sr & sr::M, 0);
+    assert_eq!(cpu.a[7], 0x0000_7000);
+    assert_eq!(cpu.msp(), 0x0000_B000);
+    assert_eq!(cpu.isp(), 0x0000_FE00);
+
+    // 2. PMMU instruction-fetch Bus Error (JMP to unmapped target code page) must stack target PC!
+    let (mut cpu, mut bus) = setup_030(0x1000, &[0x4EF9, 0x0001_u16, 0x3000]); // JMP ($00013000).L
+    bus.set_vector(0, vectors::BUS_ERROR, 0x2000);
+    bus.load_words(0x2000, &[0x4E73]); // RTE
+                                       // Build 2-level short table (IS=8, TIA=4, TIB=8, PS=12): pages 0..16 identity, page 0x13 invalid!
+    bus.write_u32(0x8000, 0x0000_8102);
+    for p in 0..16u32 {
+        bus.write_u32(0x8100 + p * 4, (p << 12) | 1);
+    }
+    bus.write_u32(0x8100 + 0x13 * 4, 0x0000_0000); // Unmapped!
+    cpu.mmu.crp = 0x7FFF_0002_0000_8000;
+    cpu.mmu.tc = 0x80C8_4800;
+    cpu.mmu.flush_all();
+
+    cpu.step(&mut bus); // JMP ($13000).L faults in refill_prefetch!
+    assert_eq!(cpu.pc, 0x2000);
+    assert_eq!(bus.read_u32(cpu.a[7] + 2), 0x0001_3000); // Saved PC is target 0x13000, NOT 0x1000!
+    assert_eq!(bus.read_u32(cpu.a[7] + 16), 0x0001_3000); // Fault address = 0x13000
+
+    // Demand-page map 0x13000 -> phys 0x13000 and RTE resumes at 0x13000 cleanly!
+    bus.write_u32(0x8100 + 0x13 * 4, 0x0001_3001);
+    bus.load_words(0x13000, &[0x702A, 0x4E71]); // MOVEQ #42, D0
+    cpu.mmu.flush_all();
+    cpu.step(&mut bus); // RTE
+    assert_eq!(cpu.pc, 0x0001_3000);
+    cpu.step(&mut bus); // MOVEQ #42, D0
+    assert_eq!(cpu.d[0], 42);
+
+    // 3. PMOVE #imm64, CRP & TC FCL=1 with TIA=0 validation + disassembler!
+    assert!(PmmuState::is_valid_tc(0x81C0_0000)); // E=1, FCL=1, PS=12, TIA=0 -> valid!
+    assert!(!PmmuState::is_valid_tc(0x80C0_0000)); // E=1, FCL=0, PS=12, TIA=0 -> invalid!
+    let pmove_imm = [
+        // PMOVE #$7FFF000200008000, CRP (0xF03C, 0x4C00, hi_w0, hi_w1, lo_w0, lo_w1)
+        0xF03C, 0x4C00, 0x7FFF, 0x0002, 0x0000, 0x8000, // MOVEQ #7, D0
+        0x7007, 0x4E71,
+    ];
+    let (mut cpu, mut bus) = setup_030(0x1000, &pmove_imm);
+    let d_pmove = disassemble_at_68030(&bus, 0x1000);
+    assert_eq!(d_pmove.len, 12);
+    assert_eq!(d_pmove.format_text(), "PMOVE #$7FFF000200008000,CRP");
+    cpu.step(&mut bus);
+    assert_eq!(cpu.mmu.crp, 0x7FFF_0002_0000_8000);
+    assert_eq!(cpu.pc, 0x100C);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[0], 7);
+
+    // 4. FMOVE.L FP0, D0 with FPCR.OPERR enabled clears prior EXC, sets FPIAR, and traps Vector 52!
+    let (mut cpu, mut bus) = setup_030(0x1000, &[0xF200, 0x6000, 0x4E71]); // FMOVE.L FP0, D0
+    bus.set_vector(0, vectors::FPU_OPERAND_ERROR, 0x3000);
+    bus.load_words(0x3000, &[0x4E71]);
+    cpu.fpu.fp[0] = ExtFloat::POS_INF;
+    cpu.fpu.fpcr = fpcr::OPERR;
+    cpu.fpu.fpsr = fpsr::EXC_DZ; // Stale exception status must be cleared!
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x3000); // Trapped to Vector 52!
+    assert_eq!(cpu.fpu.fpiar, 0x1000);
+    assert_eq!(cpu.fpu.fpsr & fpsr::EXC_DZ, 0);
+    assert_ne!(cpu.fpu.fpsr & fpsr::EXC_OPERR, 0);
+
+    // 5. FSAVE D0 (0xF300) and FRESTORE D0 (0xF340) trap Line-F without clobbering address 0!
+    let (mut cpu, mut bus) = setup_030(0x1000, &[0xF300, 0xF340]);
+    bus.set_vector(0, vectors::LINE_F, 0x4000);
+    bus.load_words(0x4000, &[0x4E71]);
+    let saved_vec0 = bus.read_u32(0x0000_0000);
+    cpu.step(&mut bus); // FSAVE D0 -> Line-F!
+    assert_eq!(cpu.pc, 0x4000);
+    assert_eq!(bus.read_u32(0x0000_0000), saved_vec0); // Address 0 untouched!
+    cpu.set_pc_and_prefetch(&mut bus, 0x1002).unwrap();
+    cpu.step(&mut bus); // FRESTORE D0 -> Line-F!
+    assert_eq!(cpu.pc, 0x4000);
 }

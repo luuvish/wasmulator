@@ -234,16 +234,20 @@ impl PmmuState {
         let tic = (val >> 4) & 0xF;
         let tid = val & 0xF;
 
-        if ps < 8 || tia == 0 {
+        let fcl = (val & tc::FCL) != 0;
+        if ps < 8 || (!fcl && tia == 0) {
             return false;
         }
-        let mut ti_sum = tia;
-        if tib != 0 {
-            ti_sum += tib;
-            if tic != 0 {
-                ti_sum += tic;
-                if tid != 0 {
-                    ti_sum += tid;
+        let mut ti_sum = 0;
+        if tia != 0 {
+            ti_sum += tia;
+            if tib != 0 {
+                ti_sum += tib;
+                if tic != 0 {
+                    ti_sum += tic;
+                    if tid != 0 {
+                        ti_sum += tid;
+                    }
                 }
             }
         }

@@ -948,7 +948,10 @@ impl<A: M68kArch> CpuM68k<A> {
     ) -> u32 {
         let old_sr = self.sr;
         let is_interrupt = new_ipm.is_some();
-        let was_master = (old_sr & (sr::S | sr::M)) == (sr::S | sr::M);
+        // Per MC68030 UM §8.1.5, any interrupt taken while SR.M == 1 (whether from User
+        // or Supervisor mode) stacks Format $0 on MSP, clears M (switching to ISP), and
+        // pushes a Format $1 throwaway frame on ISP.
+        let was_master = (old_sr & sr::M) != 0;
 
         let mut next_sr = (old_sr | sr::S) & !sr::TRACE_MASK;
         if let Some(level) = new_ipm {
@@ -1238,6 +1241,11 @@ impl<A: M68kArch> CpuM68k<A> {
                     (c, true, false)
                 }
                 Err(CpuFault::Bus(err)) => {
+                    let fault_pc = if err.is_program {
+                        err.saved_pc
+                    } else {
+                        inst_pc
+                    };
                     let c = self.take_fault_68030(
                         bus,
                         vectors::BUS_ERROR,
@@ -1246,7 +1254,7 @@ impl<A: M68kArch> CpuM68k<A> {
                         err.fc,
                         err.is_read,
                         err.is_program,
-                        inst_pc,
+                        fault_pc,
                     );
                     (c, true, false)
                 }

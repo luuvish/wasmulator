@@ -1099,7 +1099,11 @@ pub const fn decode_opcode_68030(op: u16) -> OpKind {
                 // On-chip MC68030 PMMU (CpID = 0, 0xF000..0xF0FF)
                 0 if cp_type <= 3 => OpKind::Pmmu,
                 // MC68881 / MC68882 FPU (CpID = 1, 0xF200..0xF37F)
-                1 if cp_type <= 5 => OpKind::Fpu,
+                1 if cp_type <= 3 => OpKind::Fpu,
+                // FSAVE: control alterable or -(An)
+                1 if cp_type == 4 && is_movem_to_mem_ea(mode, reg) => OpKind::Fpu,
+                // FRESTORE: control or (An)+
+                1 if cp_type == 5 && is_movem_to_reg_ea(mode, reg) => OpKind::Fpu,
                 _ => OpKind::LineF,
             }
         }

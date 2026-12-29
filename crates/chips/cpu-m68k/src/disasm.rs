@@ -369,6 +369,16 @@ fn measure_extension_words<B: BusM68k>(c: &mut WordCursor<'_, B>, kind: OpKind, 
                     let sub = (cmd >> 10) & 7;
                     if opclass == 1 && (sub == 1 || sub == 4) {
                         // PFLUSHA / PFLUSH fc,#mask have no EA words.
+                    } else if opclass == 2
+                        && (sub == 2 || sub == 3)
+                        && (cmd & 0x0200) == 0
+                        && mode == 7
+                        && reg == 4
+                    {
+                        // PMOVE #imm64, SRP/CRP consumes 4 extension words.
+                        for _ in 0..4 {
+                            let _ = c.next_word();
+                        }
                     } else if opclass == 3 {
                         c.consume_ea(mode, reg, Size::Word);
                     } else {
@@ -1455,7 +1465,8 @@ impl DisassembledInstruction {
                         _ => write!(f, "PMMU ${:04X},${:04X}", op, cmd),
                     },
                     2 => {
-                        let rname = match (cmd >> 10) & 7 {
+                        let preg = (cmd >> 10) & 7;
+                        let rname = match preg {
                             0 => "TC",
                             2 => "SRP",
                             3 => "CRP",
@@ -1465,6 +1476,10 @@ impl DisassembledInstruction {
                         if to_mem {
                             write!(f, "PMOVE {},", rname)?;
                             c.fmt_ea(f, mode, reg, Size::Long)
+                        } else if (preg == 2 || preg == 3) && mode == 7 && reg == 4 {
+                            let hi = c.next_long();
+                            let lo = c.next_long();
+                            write!(f, "PMOVE #${:08X}{:08X},{}", hi, lo, rname)
                         } else {
                             f.write_str("PMOVE ")?;
                             c.fmt_ea(f, mode, reg, Size::Long)?;

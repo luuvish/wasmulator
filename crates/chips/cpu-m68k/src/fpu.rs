@@ -1526,7 +1526,7 @@ impl FpuState {
     }
 
     /// Check whether any newly raised exception bit in `FPSR` is enabled in `FPCR`.
-    fn check_enabled_trap(&self) -> Option<u8> {
+    pub(crate) fn check_enabled_trap(&self) -> Option<u8> {
         let enabled = self.fpsr & self.fpcr & fpcr::EXC_MASK;
         if enabled == 0 {
             return None;

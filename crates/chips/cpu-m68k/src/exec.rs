@@ -1924,8 +1924,18 @@ impl<A: M68kArch> CpuM68k<A> {
                             }
                             2 | 3 => {
                                 // SRP (2) or CRP (3): 64-bit (2 big-endian longs).
-                                let addr = self.resolve_mem_ea_bytes(bus, mode, reg, 8)?;
+                                if mode <= 1 || (to_mem && mode == 7 && reg == 4) {
+                                    let c = self.take_exception(
+                                        bus,
+                                        vectors::LINE_F,
+                                        inst_pc,
+                                        None,
+                                        34,
+                                    );
+                                    return Ok((c, true, false));
+                                }
                                 if to_mem {
+                                    let addr = self.resolve_mem_ea_bytes(bus, mode, reg, 8)?;
                                     let val = if preg == 2 {
                                         self.mmu.srp
                                     } else {
@@ -1935,8 +1945,22 @@ impl<A: M68kArch> CpuM68k<A> {
                                     self.write_data32(bus, addr.wrapping_add(4), val as u32)?;
                                     self.advance_prefetch(bus)?;
                                 } else {
-                                    let hi = self.read_data32(bus, addr)?;
-                                    let lo = self.read_data32(bus, addr.wrapping_add(4))?;
+                                    let (hi, lo) = if mode == 7 && reg == 4 {
+                                        let w0 = self.fetch_ext_word(bus)?;
+                                        let w1 = self.fetch_ext_word(bus)?;
+                                        let w2 = self.fetch_ext_word(bus)?;
+                                        let w3 = self.fetch_ext_word(bus)?;
+                                        (
+                                            (u32::from(w0) << 16) | u32::from(w1),
+                                            (u32::from(w2) << 16) | u32::from(w3),
+                                        )
+                                    } else {
+                                        let addr = self.resolve_mem_ea_bytes(bus, mode, reg, 8)?;
+                                        (
+                                            self.read_data32(bus, addr)?,
+                                            self.read_data32(bus, addr.wrapping_add(4))?,
+                                        )
+                                    };
                                     let val = (u64::from(hi) << 32) | u64::from(lo);
                                     if (hi & 3) == 0 {
                                         let c = self.take_format2_exception(
@@ -2318,8 +2342,18 @@ impl<A: M68kArch> CpuM68k<A> {
                         let dst_fmt = (cmd >> 10) & 7;
                         let src_idx = ((cmd >> 7) & 7) as usize;
                         self.fpu.null_state = false;
+                        self.fpu.fpiar = inst_pc;
+                        self.fpu.fpsr &= !crate::fpu::fpsr::EXC_MASK;
                         let val = self.fpu.fp[src_idx];
+                        if val.is_snan() {
+                            self.fpu.raise_exc(crate::fpu::fpsr::EXC_SNAN);
+                        }
                         self.write_fpu_dst(bus, mode, reg, dst_fmt, cmd, val)?;
+                        if let Some(vec) = self.fpu.check_enabled_trap() {
+                            let c =
+                                self.take_exception(bus, vec, self.pc.wrapping_add(2), None, 40);
+                            return Ok((c, true, false));
+                        }
                         self.advance_prefetch(bus)?;
                         Ok((24, false, false))
                     }
@@ -2576,8 +2610,14 @@ impl<A: M68kArch> CpuM68k<A> {
                     Ok((14, false, false))
                 }
             }
-            // FSAVE <ea> (0xF300..0xF33F, privileged)
+            // FSAVE <ea> (0xF300..0xF33F, privileged; control alterable or -(An))
             4 => {
+                let valid_ea =
+                    mode == 2 || mode == 4 || mode == 5 || mode == 6 || (mode == 7 && reg <= 1);
+                if !valid_ea {
+                    let c = self.take_exception(bus, vectors::LINE_F, inst_pc, None, 34);
+                    return Ok((c, true, false));
+                }
                 if !self.in_supervisor() {
                     let c =
                         self.take_exception(bus, vectors::PRIVILEGE_VIOLATION, inst_pc, None, 34);
@@ -2597,8 +2637,14 @@ impl<A: M68kArch> CpuM68k<A> {
                 self.advance_prefetch(bus)?;
                 Ok((28, false, false))
             }
-            // FRESTORE <ea> (0xF340..0xF37F, privileged)
+            // FRESTORE <ea> (0xF340..0xF37F, privileged; control or (An)+)
             5 => {
+                let valid_ea =
+                    mode == 2 || mode == 3 || mode == 5 || mode == 6 || (mode == 7 && reg <= 3);
+                if !valid_ea {
+                    let c = self.take_exception(bus, vectors::LINE_F, inst_pc, None, 34);
+                    return Ok((c, true, false));
+                }
                 if !self.in_supervisor() {
                     let c =
                         self.take_exception(bus, vectors::PRIVILEGE_VIOLATION, inst_pc, None, 34);
