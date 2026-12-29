@@ -30,6 +30,11 @@ import {
   type PspRuntimeConfig,
   type PspUtilityDialogRequest,
   type PspUtilityDialogResponse,
+  type Psx3dScale,
+  type PsxControllerMode,
+  type PsxRegion,
+  type PsxRuntimeConfig,
+  type PsxVideoOptions,
   type RamSearchHit,
   type RamSearchOp,
   type RendererBackendKind,
@@ -93,6 +98,7 @@ export interface WorkerReadyEvent {
   readonly pspConfig?: PspRuntimeConfig;
   readonly gbaConfig?: GbaRuntimeConfig;
   readonly gbConfig?: GbRuntimeConfig;
+  readonly psxConfig?: PsxRuntimeConfig;
   readonly pceConfig?: PceRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -111,6 +117,18 @@ export interface SnesRegionUpdatedEvent {
   readonly region: SnesRegion;
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
+}
+
+export interface PsxRegionUpdatedEvent {
+  readonly region: PsxRegion;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface PsxDiscSwappedEvent {
+  readonly name: string;
+  readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+  readonly byteLength: number;
 }
 
 export interface FirmwareMountedEvent {
@@ -142,6 +160,10 @@ export interface WorkerClientCallbacks {
     readonly colors: GbDmgPaletteColors;
   }): void;
   onGbColorCorrectionUpdated?(enabled: boolean): void;
+  onPsxRegionUpdated?(ev: PsxRegionUpdatedEvent): void;
+  onPsxVideoOptionsUpdated?(options: PsxVideoOptions): void;
+  onPsxControllerModeUpdated?(mode: PsxControllerMode): void;
+  onPsxDiscSwapped?(ev: PsxDiscSwappedEvent): void;
   onPceProfileUpdated?(ev: {
     readonly profile: PceHardwareProfile;
     readonly recommendedRewindStride: number;
@@ -168,6 +190,7 @@ export interface MainThreadFramePayload {
   readonly gpuCmdBytes?: Uint8Array;
   readonly nds3dScale?: Nds3dScale;
   readonly psp3dScale?: Psp3dScale;
+  readonly psx3dScale?: Psx3dScale;
 }
 
 /**
@@ -180,7 +203,7 @@ export function presentMainThreadFrame(
   payload: MainThreadFramePayload,
 ): { readonly gpuMs: number; readonly backend: RendererBackendKind } {
   let extra3dMs = 0;
-  const activeScale = payload.psp3dScale ?? payload.nds3dScale ?? 1;
+  const activeScale = payload.psx3dScale ?? payload.psp3dScale ?? payload.nds3dScale ?? 1;
   if (renderer.executeGpuCommands) {
     if (payload.gpuCmdBytes && payload.gpuCmdBytes.byteLength > WGP1_HEADER_BYTES) {
       const m3d = renderer.executeGpuCommands(
@@ -190,6 +213,7 @@ export function presentMainThreadFrame(
       );
       extra3dMs = m3d.gpuMs;
     } else if (
+      payload.psx3dScale !== undefined ||
       payload.psp3dScale !== undefined ||
       payload.nds3dScale !== undefined ||
       payload.gpuCmdBytes !== undefined
@@ -446,6 +470,34 @@ export class EmulatorWorkerClient {
 
   setGbColorCorrection(enabled: boolean): void {
     this.post({ type: "set-gb-color-correction", enabled });
+  }
+
+  setPsxRegion(region: PsxRegion): void {
+    this.post({ type: "set-psx-region", region });
+  }
+
+  setPsxVideoOptions(options: PsxVideoOptions): void {
+    this.post({ type: "set-psx-video-options", options });
+  }
+
+  setPsxControllerMode(mode: PsxControllerMode): void {
+    this.post({ type: "set-psx-controller-mode", mode });
+  }
+
+  swapPsxDiscFile(file: File): void {
+    this.post({ type: "psx-swap-disc", name: file.name, file });
+  }
+
+  swapPsxDiscBytes(name: string, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "psx-swap-disc", name, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  swapPsxPinnedDisc(name: string, pinnedKey: string): void {
+    this.post({ type: "psx-swap-disc", name, pinnedKey });
   }
 
   setPceProfile(profile: PceHardwareProfile): void {
@@ -723,6 +775,7 @@ export class EmulatorWorkerClient {
           pspConfig: msg.pspConfig,
           gbaConfig: msg.gbaConfig,
           gbConfig: msg.gbConfig,
+          psxConfig: msg.psxConfig,
           pceConfig: msg.pceConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -752,6 +805,7 @@ export class EmulatorWorkerClient {
             gpuCmdBytes: msg.gpuCmdBytes,
             nds3dScale: msg.nds3dScale,
             psp3dScale: msg.psp3dScale,
+            psx3dScale: msg.psx3dScale,
           });
           gpuMs = presented.gpuMs;
           backend = presented.backend;
@@ -922,6 +976,34 @@ export class EmulatorWorkerClient {
 
       case "gb-color-correction-updated": {
         this.callbacks.onGbColorCorrectionUpdated?.(msg.enabled);
+        break;
+      }
+
+      case "psx-region-updated": {
+        this.callbacks.onPsxRegionUpdated?.({
+          region: msg.region,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "psx-video-options-updated": {
+        this.callbacks.onPsxVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "psx-controller-mode-updated": {
+        this.callbacks.onPsxControllerModeUpdated?.(msg.mode);
+        break;
+      }
+
+      case "psx-disc-swapped": {
+        this.callbacks.onPsxDiscSwapped?.({
+          name: msg.name,
+          backing: msg.backing,
+          byteLength: msg.byteLength,
+        });
         break;
       }
 

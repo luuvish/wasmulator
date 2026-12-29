@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Clean-room Universal Cheat Engine: NES/SNES/GB Game Genie, GB/GBC GameShark, Pro Action Replay,
 //! Action Replay DS (`ArdsCheatDecoder`), GBA GameShark / Action Replay v1/v3 (`GbaCheatDecoder`),
-//! PSP CWCheat (`CwCheatDecoder`), Raw RAM/ROM memory cheats, CoW Fastmem ROM patch coordinator,
-//! per-frame RAM applicator, and interactive RAM Searcher.
+//! PS1 GameShark / Action Replay (`PsxGameSharkDecoder`), PSP CWCheat (`CwCheatDecoder`),
+//! Raw RAM/ROM memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM applicator, and
+//! interactive RAM Searcher.
 
 use wasmulator_core_api::{
     CheatCodeDecoder, CheatDecodeError, CheatEntry, CheatKind, CheatTable, CheatWidth,
@@ -1129,6 +1130,13 @@ const CWCHEAT_MAX_MULTI_WRITE: usize = 4096;
 /// [`CwCheatProgram`] (pointer writes, cross-address/inequality conditionals, inc/dec).
 const DYNAMIC_CWCHEAT_REGION_ID: u8 = u8::MAX;
 
+/// PS1 / PSX 2 MiB Main RAM address mask (`0x0000_0000..=0x001F_FFFF`, physical / KUSEG offset).
+pub const PSX_MAIN_RAM_MASK: u32 = 0x001F_FFFF;
+
+/// Sentinel `region_id` stored on `CheatTable` placeholder entries backed by a dynamic
+/// [`PsxGameSharkProgram`] (inc/dec `10`/`11`/`20`/`21`, general `D0..D3`/`E0..E3` conditionals).
+const DYNAMIC_PSX_GS_REGION_ID: u8 = u8::MAX - 1;
+
 /// Comparison predicate used by CWCheat `0xD` / `0xE` conditional opcodes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CwCheatCmp {
@@ -2006,6 +2014,591 @@ impl CheatCodeDecoder for CwCheatDecoder {
     }
 }
 
+/// Comparison predicate used by PS1 GameShark / Action Replay `D0..D3` and `E0..E3` opcodes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PsxGameSharkCmp {
+    Equal,
+    NotEqual,
+    LessThan,
+    GreaterThan,
+}
+
+impl PsxGameSharkCmp {
+    #[inline]
+    fn from_low_nibble(n: u32) -> Option<Self> {
+        match n {
+            0 => Some(Self::Equal),
+            1 => Some(Self::NotEqual),
+            2 => Some(Self::LessThan),
+            3 => Some(Self::GreaterThan),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn eval(self, actual: u32, expected: u32) -> bool {
+        match self {
+            Self::Equal => actual == expected,
+            Self::NotEqual => actual != expected,
+            Self::LessThan => actual < expected,
+            Self::GreaterThan => actual > expected,
+        }
+    }
+}
+
+/// Compiled operation inside a [`PsxGameSharkProgram`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PsxGameSharkOp {
+    /// Constant 8-bit (`30`) or 16-bit (`80`) RAM write.
+    Write {
+        addr: u32,
+        value: u32,
+        width: CheatWidth,
+    },
+    /// Wrapping 16-bit (`10`/`11`) or 8-bit (`20`/`21`) RAM increment/decrement.
+    AddSub {
+        addr: u32,
+        delta: u32,
+        width: CheatWidth,
+        subtract: bool,
+    },
+    /// Multi-write slide / serial repeater (`5000NNSS VVVV` + `80`/`30` base line).
+    SlideWrite {
+        addr: u32,
+        count: u8,
+        addr_step: u32,
+        value: u32,
+        value_step: u32,
+        width: CheatWidth,
+    },
+    /// 16-bit (`D0..D3`) or 8-bit (`E0..E3`) unsigned comparison guarding the next logical op.
+    /// When false, execution jumps directly to `skip_to_op`.
+    Conditional {
+        addr: u32,
+        width: CheatWidth,
+        cmp: PsxGameSharkCmp,
+        expected: u32,
+        skip_to_op: usize,
+    },
+}
+
+/// Compiled PS1 GameShark / Action Replay script evaluated once per frame with zero allocations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PsxGameSharkProgram {
+    ops: Vec<PsxGameSharkOp>,
+}
+
+impl PsxGameSharkProgram {
+    /// Inspect compiled PS1 GameShark operations.
+    #[inline]
+    pub fn ops(&self) -> &[PsxGameSharkOp] {
+        &self.ops
+    }
+
+    /// Lowers this program into static [`CheatKind::RamWrite`] entries when lossless:
+    /// constant writes (`30`/`80`), slide writes (`50` + `80`/`30`), and single same-address
+    /// equality conditionals (`D0` + `80` / `E0` + `30`). Returns `None` when dynamic evaluation
+    /// is required (`10`/`11`/`20`/`21` inc/dec or general/chained `D0..D3`/`E0..E3` conditionals).
+    pub fn to_static_ram_writes(&self) -> Option<Vec<CheatKind>> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.ops.len() {
+            match &self.ops[i] {
+                PsxGameSharkOp::Write { addr, value, width } => {
+                    out.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr: *addr,
+                        value: *value,
+                        width: *width,
+                        compare: None,
+                    });
+                    i += 1;
+                }
+                PsxGameSharkOp::SlideWrite {
+                    addr,
+                    count,
+                    addr_step,
+                    value,
+                    value_step,
+                    width,
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    for step in 0..u32::from(*count) {
+                        out.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: addr.wrapping_add(step.wrapping_mul(*addr_step))
+                                & PSX_MAIN_RAM_MASK,
+                            value: value.wrapping_add(step.wrapping_mul(*value_step)) & mask,
+                            width: *width,
+                            compare: None,
+                        });
+                    }
+                    i += 1;
+                }
+                PsxGameSharkOp::Conditional {
+                    addr,
+                    width,
+                    cmp: PsxGameSharkCmp::Equal,
+                    expected,
+                    skip_to_op,
+                } if *skip_to_op == i + 2 => {
+                    if let Some(PsxGameSharkOp::Write {
+                        addr: w_addr,
+                        value: w_val,
+                        width: w_width,
+                    }) = self.ops.get(i + 1)
+                    {
+                        if w_addr == addr && w_width == width {
+                            out.push(CheatKind::RamWrite {
+                                region_id: 0,
+                                addr: *w_addr,
+                                value: *w_val,
+                                width: *w_width,
+                                compare: Some(*expected),
+                            });
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Executes this compiled PS1 GameShark program once per frame against `target` via `(read, write)`
+    /// callbacks with zero heap allocations. Returns the number of memory writes performed.
+    pub fn apply<T: ?Sized, R, W>(&self, target: &mut T, mut read: R, mut write: W) -> usize
+    where
+        R: FnMut(&T, u8, u32, CheatWidth) -> Option<u32>,
+        W: FnMut(&mut T, u8, u32, u32, CheatWidth),
+    {
+        let mut applied = 0usize;
+        let mut idx = 0usize;
+        while idx < self.ops.len() {
+            match &self.ops[idx] {
+                PsxGameSharkOp::Write { addr, value, width } => {
+                    write(target, 0, *addr, *value, *width);
+                    applied += 1;
+                    idx += 1;
+                }
+                PsxGameSharkOp::AddSub {
+                    addr,
+                    delta,
+                    width,
+                    subtract,
+                } => {
+                    if let Some(cur) = read(target, 0, *addr, *width) {
+                        let mask = match width {
+                            CheatWidth::U8 => 0xFF,
+                            CheatWidth::U16 => 0xFFFF,
+                            CheatWidth::U32 => u32::MAX,
+                        };
+                        let next = if *subtract {
+                            cur.wrapping_sub(*delta) & mask
+                        } else {
+                            cur.wrapping_add(*delta) & mask
+                        };
+                        write(target, 0, *addr, next, *width);
+                        applied += 1;
+                    }
+                    idx += 1;
+                }
+                PsxGameSharkOp::SlideWrite {
+                    addr,
+                    count,
+                    addr_step,
+                    value,
+                    value_step,
+                    width,
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    for step in 0..u32::from(*count) {
+                        let a =
+                            addr.wrapping_add(step.wrapping_mul(*addr_step)) & PSX_MAIN_RAM_MASK;
+                        let v = value.wrapping_add(step.wrapping_mul(*value_step)) & mask;
+                        write(target, 0, a, v, *width);
+                        applied += 1;
+                    }
+                    idx += 1;
+                }
+                PsxGameSharkOp::Conditional {
+                    addr,
+                    width,
+                    cmp,
+                    expected,
+                    skip_to_op,
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    let passed = read(target, 0, *addr, *width)
+                        .is_some_and(|actual| cmp.eval(actual & mask, *expected));
+                    if passed {
+                        idx += 1;
+                    } else {
+                        idx = (*skip_to_op).max(idx + 1);
+                    }
+                }
+            }
+        }
+        applied
+    }
+
+    fn primary_addr(&self) -> u32 {
+        match self.ops.first() {
+            Some(
+                PsxGameSharkOp::Write { addr, .. }
+                | PsxGameSharkOp::AddSub { addr, .. }
+                | PsxGameSharkOp::SlideWrite { addr, .. }
+                | PsxGameSharkOp::Conditional { addr, .. },
+            ) => *addr,
+            None => 0,
+        }
+    }
+}
+
+/// Clean-room PlayStation 1 (PSX) GameShark / Action Replay cheat decoder supporting standard
+/// 12-hex lines (`TTAAAAAA VVVV`, `TTAAAAAA-VVVV`, or contiguous `TTAAAAAAVVVV`, single-line or
+/// multi-line separated by newlines, `;`, or whitespace).
+///
+/// Target addresses are masked with [`PSX_MAIN_RAM_MASK`] (`0x001F_FFFF`, 2 MiB Main RAM
+/// physical / KUSEG offset) with `region_id = 0` and no silent bit-0 alignment mutation.
+///
+/// Supported opcodes:
+/// - `30`: 8-bit constant RAM write (`30AAAAAA 00VV`)
+/// - `80`: 16-bit constant RAM write (`80AAAAAA VVVV`)
+/// - `10` / `11`: 16-bit wrapping RAM increment / decrement
+/// - `20` / `21`: 8-bit wrapping RAM increment / decrement
+/// - `D0`/`D1`/`D2`/`D3`: 16-bit unsigned conditional (`==`, `!=`, `<`, `>`) guarding the next op
+///   (consecutive conditionals AND together)
+/// - `E0`/`E1`/`E2`/`E3`: 8-bit unsigned conditional (`==`, `!=`, `<`, `>`) guarding the next op
+/// - `50`: multi-write slide (`5000NNSS VVVV` + `80`/`30` base line; `NN` in `1..=255`, byte step
+///   `SS`, value increment `VVVV`, requiring byte 2 == `0x00`)
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PsxGameSharkDecoder;
+
+impl PsxGameSharkDecoder {
+    fn strip_hex_prefix(tok: &str) -> &str {
+        tok.strip_prefix("0x")
+            .or_else(|| tok.strip_prefix("0X"))
+            .unwrap_or(tok)
+    }
+
+    fn validate_hex(hex: &str) -> Result<(), CheatDecodeError> {
+        if let Some(bad) = hex.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(CheatDecodeError::InvalidCharacter(bad));
+        }
+        Ok(())
+    }
+
+    fn parse_word_u32(tok: &str) -> Result<u32, CheatDecodeError> {
+        let hex = Self::strip_hex_prefix(tok);
+        Self::validate_hex(hex)?;
+        if hex.len() != 8 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "8 hex digits for PS1 GameShark command+address word",
+                actual: hex.len(),
+            });
+        }
+        u32::from_str_radix(hex, 16).map_err(|_| {
+            CheatDecodeError::InvalidSyntax(format!("invalid PS1 GameShark hex '{tok}'"))
+        })
+    }
+
+    fn parse_word_u16(tok: &str) -> Result<u16, CheatDecodeError> {
+        let hex = Self::strip_hex_prefix(tok);
+        Self::validate_hex(hex)?;
+        if hex.len() != 4 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "4 hex digits for PS1 GameShark value word",
+                actual: hex.len(),
+            });
+        }
+        u16::from_str_radix(hex, 16).map_err(|_| {
+            CheatDecodeError::InvalidSyntax(format!("invalid PS1 GameShark hex '{tok}'"))
+        })
+    }
+
+    fn parse_lines(code: &str) -> Result<Vec<(u32, u16)>, CheatDecodeError> {
+        let mut lines = Vec::new();
+        for segment in code.split(['\n', ';']) {
+            let no_comment = segment
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if no_comment.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = no_comment.split_whitespace().collect();
+            let mut i = 0usize;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if let Some((lhs, rhs)) = tok.split_once('-') {
+                    if rhs.contains('-') {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "unexpected multiple '-' in PS1 GameShark code '{tok}'"
+                        )));
+                    }
+                    let w0 = Self::parse_word_u32(lhs)?;
+                    let w1 = Self::parse_word_u16(rhs)?;
+                    lines.push((w0, w1));
+                    i += 1;
+                    continue;
+                }
+
+                let hex = Self::strip_hex_prefix(tok);
+                Self::validate_hex(hex)?;
+                if hex.len() == 12 {
+                    let w0 = u32::from_str_radix(&hex[0..8], 16).map_err(|_| {
+                        CheatDecodeError::InvalidSyntax(format!(
+                            "invalid PS1 GameShark hex '{tok}'"
+                        ))
+                    })?;
+                    let w1 = u16::from_str_radix(&hex[8..12], 16).map_err(|_| {
+                        CheatDecodeError::InvalidSyntax(format!(
+                            "invalid PS1 GameShark hex '{tok}'"
+                        ))
+                    })?;
+                    lines.push((w0, w1));
+                    i += 1;
+                } else if hex.len() == 8 {
+                    let Some(&tok1) = tokens.get(i + 1) else {
+                        return Err(CheatDecodeError::InvalidLength {
+                            expected: "4 hex digits for PS1 GameShark value word",
+                            actual: 0,
+                        });
+                    };
+                    let w0 = u32::from_str_radix(hex, 16).map_err(|_| {
+                        CheatDecodeError::InvalidSyntax(format!(
+                            "invalid PS1 GameShark hex '{tok}'"
+                        ))
+                    })?;
+                    let w1 = Self::parse_word_u16(tok1)?;
+                    lines.push((w0, w1));
+                    i += 2;
+                } else {
+                    return Err(CheatDecodeError::InvalidLength {
+                        expected: "8-hex + 4-hex or 12-hex PS1 GameShark code",
+                        actual: hex.len(),
+                    });
+                }
+            }
+        }
+
+        if lines.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        Ok(lines)
+    }
+
+    /// Parses a single-line or multi-line PS1 GameShark / Action Replay script into an
+    /// executable [`PsxGameSharkProgram`].
+    pub fn parse_program(code: &str) -> Result<PsxGameSharkProgram, CheatDecodeError> {
+        let lines = Self::parse_lines(code)?;
+        let mut ops: Vec<PsxGameSharkOp> = Vec::with_capacity(lines.len());
+        let mut pending_conds: Vec<usize> = Vec::new();
+
+        let mut idx = 0usize;
+        while idx < lines.len() {
+            let (w0, w1) = lines[idx];
+            idx += 1;
+
+            let op = (w0 >> 24) & 0xFF;
+            let addr = w0 & PSX_MAIN_RAM_MASK;
+
+            match op {
+                0x30 => {
+                    let action_idx = ops.len();
+                    ops.push(PsxGameSharkOp::Write {
+                        addr,
+                        value: u32::from(w1 & 0xFF),
+                        width: CheatWidth::U8,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let PsxGameSharkOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x80 => {
+                    let action_idx = ops.len();
+                    ops.push(PsxGameSharkOp::Write {
+                        addr,
+                        value: u32::from(w1),
+                        width: CheatWidth::U16,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let PsxGameSharkOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x10 | 0x11 => {
+                    let action_idx = ops.len();
+                    ops.push(PsxGameSharkOp::AddSub {
+                        addr,
+                        delta: u32::from(w1),
+                        width: CheatWidth::U16,
+                        subtract: op == 0x11,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let PsxGameSharkOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x20 | 0x21 => {
+                    let action_idx = ops.len();
+                    ops.push(PsxGameSharkOp::AddSub {
+                        addr,
+                        delta: u32::from(w1 & 0xFF),
+                        width: CheatWidth::U8,
+                        subtract: op == 0x21,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let PsxGameSharkOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0xD0..=0xD3 => {
+                    let cmp = PsxGameSharkCmp::from_low_nibble(op & 0x0F).unwrap();
+                    let cond_idx = ops.len();
+                    ops.push(PsxGameSharkOp::Conditional {
+                        addr,
+                        width: CheatWidth::U16,
+                        cmp,
+                        expected: u32::from(w1),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0xE0..=0xE3 => {
+                    let cmp = PsxGameSharkCmp::from_low_nibble(op & 0x0F).unwrap();
+                    let cond_idx = ops.len();
+                    ops.push(PsxGameSharkOp::Conditional {
+                        addr,
+                        width: CheatWidth::U8,
+                        cmp,
+                        expected: u32::from(w1 & 0xFF),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0x50 => {
+                    if ((w0 >> 16) & 0xFF) != 0 {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "PS1 GameShark 0x50 slide code '{w0:08X} {w1:04X}' requires header 5000NNSS"
+                        )));
+                    }
+                    let count = ((w0 >> 8) & 0xFF) as u8;
+                    if count == 0 {
+                        return Err(CheatDecodeError::InvalidSyntax(String::from(
+                            "PS1 GameShark 0x50 slide repeat count NN must be in 1..=255",
+                        )));
+                    }
+                    let addr_step = w0 & 0xFF;
+                    if idx >= lines.len() {
+                        return Err(CheatDecodeError::InvalidSyntax(String::from(
+                            "truncated PS1 GameShark 0x50 slide code (missing 80/30 base line)",
+                        )));
+                    }
+                    let (b0, b1) = lines[idx];
+                    idx += 1;
+                    let base_op = (b0 >> 24) & 0xFF;
+                    let base_addr = b0 & PSX_MAIN_RAM_MASK;
+                    let (width, value, value_step) = match base_op {
+                        0x80 => (CheatWidth::U16, u32::from(b1), u32::from(w1)),
+                        0x30 => (CheatWidth::U8, u32::from(b1 & 0xFF), u32::from(w1 & 0xFF)),
+                        other => {
+                            return Err(CheatDecodeError::InvalidSyntax(format!(
+                                "PS1 GameShark 0x50 slide base opcode must be 0x80 or 0x30 (got 0x{other:02X})"
+                            )));
+                        }
+                    };
+                    let action_idx = ops.len();
+                    ops.push(PsxGameSharkOp::SlideWrite {
+                        addr: base_addr,
+                        count,
+                        addr_step,
+                        value,
+                        value_step,
+                        width,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let PsxGameSharkOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                other => {
+                    return Err(CheatDecodeError::UnsupportedFormat(format!(
+                        "unsupported PS1 GameShark opcode 0x{other:02X} in '{w0:08X} {w1:04X}'"
+                    )));
+                }
+            }
+        }
+
+        if !pending_conds.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "PS1 GameShark conditional code (D0..D3 / E0..E3) has no following code to guard",
+            )));
+        }
+
+        Ok(PsxGameSharkProgram { ops })
+    }
+
+    /// Parses a PS1 GameShark script into static [`CheatKind::RamWrite`] entries when lossless.
+    ///
+    /// For dynamic scripts (`10`/`11`/`20`/`21` inc/dec or general/chained `D0..D3`/`E0..E3`
+    /// conditionals), use [`Self::parse_program`] or [`CheatEngine::parse_and_add`].
+    pub fn decode_script(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        let program = Self::parse_program(code)?;
+        program.to_static_ram_writes().ok_or_else(|| {
+            CheatDecodeError::UnsupportedFormat(String::from(
+                "PS1 GameShark script requires dynamic evaluation; use PsxGameSharkDecoder::parse_program or CheatEngine::parse_and_add",
+            ))
+        })
+    }
+}
+
+impl CheatCodeDecoder for PsxGameSharkDecoder {
+    fn format_name(&self) -> &'static str {
+        "PS1 GameShark/AR"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let writes = Self::decode_script(code)?;
+        match writes.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(CheatDecodeError::InvalidSyntax(String::from(
+                "PS1 GameShark script produced no RAM write operations",
+            ))),
+            many => Err(CheatDecodeError::InvalidSyntax(format!(
+                "PS1 GameShark script produced {} writes; use PsxGameSharkDecoder::decode_script",
+                many.len()
+            ))),
+        }
+    }
+}
+
 /// Platform-wide Cheat Engine coordinating decoding, per-frame RAM application, and CoW ROM
 /// patching with zero hot-loop cost.
 #[derive(Clone, Debug, Default)]
@@ -2015,6 +2608,9 @@ pub struct CheatEngine {
     /// Compiled dynamic CWCheat programs (`0x6` pointer writes, complex `0xD`/`0xE` conditionals,
     /// `0x3` inc/dec) keyed by [`CheatEntry::id`], evaluated once per frame.
     cwcheat_programs: Vec<(u32, CwCheatProgram)>,
+    /// Compiled dynamic PS1 GameShark programs (`10`/`11`/`20`/`21` inc/dec, general/chained
+    /// `D0..D3`/`E0..E3` conditionals) keyed by [`CheatEntry::id`], evaluated once per frame.
+    psx_programs: Vec<(u32, PsxGameSharkProgram)>,
 }
 
 impl CheatEngine {
@@ -2023,6 +2619,7 @@ impl CheatEngine {
             table: CheatTable::new(),
             last_rom_sync_revision: u64::MAX,
             cwcheat_programs: Vec::new(),
+            psx_programs: Vec::new(),
         }
     }
 
@@ -2037,18 +2634,29 @@ impl CheatEngine {
     }
 
     /// Replaces the entire cheat table (e.g. from Web UI or CLI config), re-compiling any
-    /// dynamic CWCheat entries preserved inside the table.
+    /// dynamic CWCheat or PS1 GameShark entries preserved inside the table.
     pub fn replace_table(&mut self, table: CheatTable) {
         self.cwcheat_programs.clear();
+        self.psx_programs.clear();
         for entry in table.entries() {
-            if let CheatKind::RamWrite {
-                region_id: DYNAMIC_CWCHEAT_REGION_ID,
-                ..
-            } = entry.kind
-            {
-                if let Ok(program) = CwCheatDecoder::parse_program(&entry.raw_code) {
-                    self.cwcheat_programs.push((entry.id, program));
+            match entry.kind {
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_CWCHEAT_REGION_ID,
+                    ..
+                } => {
+                    if let Ok(program) = CwCheatDecoder::parse_program(&entry.raw_code) {
+                        self.cwcheat_programs.push((entry.id, program));
+                    }
                 }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_PSX_GS_REGION_ID,
+                    ..
+                } => {
+                    if let Ok(program) = PsxGameSharkDecoder::parse_program(&entry.raw_code) {
+                        self.psx_programs.push((entry.id, program));
+                    }
+                }
+                _ => {}
             }
         }
         self.table = table;
@@ -2168,6 +2776,47 @@ impl CheatEngine {
                 return Ok(first_id);
             }
         }
+        if system == SystemId::Psx && !trimmed.contains(':') {
+            let program = PsxGameSharkDecoder::parse_program(trimmed)?;
+            let label = name.into();
+            if let Some(kinds) = program.to_static_ram_writes() {
+                if kinds.is_empty() {
+                    return Err(CheatDecodeError::InvalidSyntax(String::from(
+                        "PS1 GameShark script produced no RAM write operations",
+                    )));
+                }
+                let mut first_id = 0u32;
+                for (i, kind) in kinds.into_iter().enumerate() {
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label.clone(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind,
+                    });
+                    if i == 0 {
+                        first_id = id;
+                    }
+                }
+                return Ok(first_id);
+            }
+            let primary_addr = program.primary_addr();
+            let id = self.table.add(CheatEntry {
+                id: 0,
+                name: label,
+                raw_code: trimmed.to_string(),
+                enabled: true,
+                kind: CheatKind::RamWrite {
+                    region_id: DYNAMIC_PSX_GS_REGION_ID,
+                    addr: primary_addr,
+                    value: 0,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+            });
+            self.psx_programs.push((id, program));
+            return Ok(id);
+        }
         let kind = Self::decode_for_system(system, code)?;
         let id = self.table.add(CheatEntry {
             id: 0,
@@ -2253,6 +2902,7 @@ impl CheatEngine {
                     Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
                 }
             }
+            SystemId::Psx => PsxGameSharkDecoder.decode(trimmed),
         }
     }
 
@@ -2297,6 +2947,14 @@ impl CheatEngine {
                     }
                     continue;
                 }
+                if region_id == DYNAMIC_PSX_GS_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.psx_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(target, &mut read, &mut write);
+                    }
+                    continue;
+                }
                 if let Some(expected) = compare {
                     if read(target, region_id, addr, width) != Some(expected) {
                         continue;
@@ -2325,6 +2983,30 @@ impl CheatEngine {
                 if region_id == DYNAMIC_CWCHEAT_REGION_ID {
                     if let Some((_, prog)) =
                         self.cwcheat_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(
+                            inspector,
+                            |insp, reg, a, w| {
+                                let n = w.byte_len();
+                                let mut buf = [0u8; 4];
+                                if insp.read_memory(reg, a, &mut buf[..n]) == n {
+                                    Some(u32::from_le_bytes(buf))
+                                } else {
+                                    None
+                                }
+                            },
+                            |insp, reg, a, val, w| {
+                                let n = w.byte_len();
+                                let bytes = val.to_le_bytes();
+                                let _ = insp.write_memory(reg, a, &bytes[..n]);
+                            },
+                        );
+                    }
+                    continue;
+                }
+                if region_id == DYNAMIC_PSX_GS_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.psx_programs.iter().find(|(id, _)| *id == entry.id)
                     {
                         applied += prog.apply(
                             inspector,
@@ -2391,6 +3073,15 @@ impl CheatEngine {
                     ..
                 } => {
                     hasher.update(&[3]);
+                    let raw = entry.raw_code.as_bytes();
+                    hasher.update(&(raw.len() as u32).to_le_bytes());
+                    hasher.update(raw);
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_PSX_GS_REGION_ID,
+                    ..
+                } => {
+                    hasher.update(&[4]);
                     let raw = entry.raw_code.as_bytes();
                     hasher.update(&(raw.len() as u32).to_le_bytes());
                     hasher.update(raw);
@@ -4026,5 +4717,372 @@ mod tests {
                 compare: None,
             }
         );
+    }
+
+    fn psx_ram_read(ram: &[u8], _region: u8, addr: u32, width: CheatWidth) -> Option<u32> {
+        let off = (addr & PSX_MAIN_RAM_MASK) as usize;
+        let n = width.byte_len();
+        let slice = ram.get(off..off + n)?;
+        let mut buf = [0u8; 4];
+        buf[..n].copy_from_slice(slice);
+        Some(u32::from_le_bytes(buf))
+    }
+
+    fn psx_ram_write(ram: &mut [u8], _region: u8, addr: u32, val: u32, width: CheatWidth) {
+        let off = (addr & PSX_MAIN_RAM_MASK) as usize;
+        let n = width.byte_len();
+        if let Some(dst) = ram.get_mut(off..off + n) {
+            dst.copy_from_slice(&val.to_le_bytes()[..n]);
+        }
+    }
+
+    #[test]
+    fn psx_gameshark_decodes_static_writes_slide_and_same_addr_conditionals() {
+        assert_eq!(PsxGameSharkDecoder.format_name(), "PS1 GameShark/AR");
+
+        // 30: 8-bit RAM write (masks high value byte & 2 MiB Main RAM mirror)
+        assert_eq!(
+            PsxGameSharkDecoder.decode("30012345 AB63").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0001_2345,
+                value: 0x63,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        // Contiguous 12-hex, hyphenated, and 0x-prefixed forms + RAM mirroring (& 0x1FFFFF)
+        assert_eq!(
+            PsxGameSharkDecoder.decode("80212344-03E7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0001_2344,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            PsxGameSharkDecoder.decode("8001234403E7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0001_2344,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            PsxGameSharkDecoder
+                .decode("0x80012344 0x03E7 # inline comment")
+                .unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0001_2344,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+
+        // 50 slide + 80 (16-bit) base: 3 entries, +2 byte step, +5 value step
+        let slide16 = PsxGameSharkDecoder::decode_script("50000302 0005\n80010000 0010").unwrap();
+        assert_eq!(
+            slide16,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x010000,
+                    value: 0x0010,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x010002,
+                    value: 0x0015,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x010004,
+                    value: 0x001A,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+            ]
+        );
+
+        // 50 slide + 30 (8-bit) base: wraps value mod 256 and addr mod 2 MiB
+        let slide8 = PsxGameSharkDecoder::decode_script("50000301 0010; 301FFFFF 00F8").unwrap();
+        assert_eq!(
+            slide8,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x1FFFFF,
+                    value: 0xF8,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x000000,
+                    value: 0x08,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x000001,
+                    value: 0x18,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+            ]
+        );
+
+        // Same-address D0+80 and E0+30 lower directly to RamWrite { compare: Some(...) }
+        assert_eq!(
+            PsxGameSharkDecoder
+                .decode("D0010020 0005\n80010020 03E7")
+                .unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x010020,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: Some(5),
+            }
+        );
+        assert_eq!(
+            PsxGameSharkDecoder
+                .decode("E0010030 000A\n30010030 00FF")
+                .unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x010030,
+                value: 0xFF,
+                width: CheatWidth::U8,
+                compare: Some(0x0A),
+            }
+        );
+
+        // CheatEngine::decode_for_system routes both PSX GameShark and Raw syntax
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Psx, "80010040 1234").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x010040,
+                value: 0x1234,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Psx, "010040:16:1234=0001").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x010040,
+                value: 0x1234,
+                width: CheatWidth::U16,
+                compare: Some(1),
+            }
+        );
+    }
+
+    #[test]
+    fn psx_gameshark_engine_evaluates_inc_dec_all_conditionals_and_chained_guards() {
+        let mut engine = CheatEngine::new();
+        let mut ram = vec![0u8; 0x2000];
+
+        // 10/11 16-bit inc/dec and 20/21 8-bit inc/dec
+        let id_inc16 = engine
+            .parse_and_add(SystemId::Psx, "Inc16", "10000100 0010")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Psx, "Dec16", "11000102 0005")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Psx, "Inc8", "20000104 0003")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Psx, "Dec8", "21000105 0002")
+            .unwrap();
+
+        // D0/D1/D2/D3 16-bit conditionals (==, !=, <, >)
+        engine
+            .parse_and_add(
+                SystemId::Psx,
+                "Cond16",
+                "\
+                D0000200 0005\n80000300 0011\n\
+                D1000202 0005\n80000302 0022\n\
+                D2000204 0010\n80000304 0033\n\
+                D3000206 0010\n80000306 0044",
+            )
+            .unwrap();
+
+        // E0/E1/E2/E3 8-bit conditionals (==, !=, <, >)
+        engine
+            .parse_and_add(
+                SystemId::Psx,
+                "Cond8",
+                "\
+                E0000210 000A\n30000310 00A1\n\
+                E1000211 000A\n30000311 00B2\n\
+                E2000212 0020\n30000312 00C3\n\
+                E3000213 0020\n30000313 00D4",
+            )
+            .unwrap();
+
+        // Chained conditionals (AND) guarding a 50 slide code
+        engine
+            .parse_and_add(
+                SystemId::Psx,
+                "ChainedSlide",
+                "D0000220 0001\nE1000222 0000\n50000202 0001\n80000320 0050",
+            )
+            .unwrap();
+
+        assert_ne!(engine.active_table_hash(), [0u8; 32]);
+
+        // Set initial RAM values:
+        // 0x100 = 0xFFF8 -> +0x10 wraps to 0x0008
+        // 0x102 = 0x0002 -> -0x05 wraps to 0xFFFD
+        // 0x104 = 0xFE -> +0x03 wraps to 0x01
+        // 0x105 = 0x01 -> -0x02 wraps to 0xFF
+        psx_ram_write(&mut ram, 0, 0x100, 0xFFF8, CheatWidth::U16);
+        psx_ram_write(&mut ram, 0, 0x102, 0x0002, CheatWidth::U16);
+        ram[0x104] = 0xFE;
+        ram[0x105] = 0x01;
+
+        // Conditions:
+        // D0(0x200 == 5): true; D1(0x202 != 5): false (set to 5);
+        // D2(0x204 < 0x10): true (set to 0x0F); D3(0x206 > 0x10): true (set to 0x8000 unsigned!)
+        psx_ram_write(&mut ram, 0, 0x200, 0x0005, CheatWidth::U16);
+        psx_ram_write(&mut ram, 0, 0x202, 0x0005, CheatWidth::U16);
+        psx_ram_write(&mut ram, 0, 0x204, 0x000F, CheatWidth::U16);
+        psx_ram_write(&mut ram, 0, 0x206, 0x8000, CheatWidth::U16);
+
+        // E0(0x210 == 0x0A): true; E1(0x211 != 0x0A): true (0x0B);
+        // E2(0x212 < 0x20): false (0x20); E3(0x213 > 0x20): true (0xF0 unsigned!)
+        ram[0x210] = 0x0A;
+        ram[0x211] = 0x0B;
+        ram[0x212] = 0x20;
+        ram[0x213] = 0xF0;
+
+        // Chained guard: first true (0x220 == 1), second false (0x222 == 0) -> slide must NOT run
+        psx_ram_write(&mut ram, 0, 0x220, 0x0001, CheatWidth::U16);
+        ram[0x222] = 0x00;
+
+        engine.apply_frame_ram_cheats(
+            &mut ram,
+            |r, reg, a, w| psx_ram_read(r, reg, a, w),
+            |r, reg, a, v, w| psx_ram_write(r, reg, a, v, w),
+        );
+
+        assert_eq!(psx_ram_read(&ram, 0, 0x100, CheatWidth::U16), Some(0x0008));
+        assert_eq!(psx_ram_read(&ram, 0, 0x102, CheatWidth::U16), Some(0xFFFD));
+        assert_eq!(ram[0x104], 0x01);
+        assert_eq!(ram[0x105], 0xFF);
+
+        assert_eq!(psx_ram_read(&ram, 0, 0x300, CheatWidth::U16), Some(0x0011));
+        assert_eq!(psx_ram_read(&ram, 0, 0x302, CheatWidth::U16), Some(0x0000));
+        assert_eq!(psx_ram_read(&ram, 0, 0x304, CheatWidth::U16), Some(0x0033));
+        assert_eq!(psx_ram_read(&ram, 0, 0x306, CheatWidth::U16), Some(0x0044));
+
+        assert_eq!(ram[0x310], 0xA1);
+        assert_eq!(ram[0x311], 0xB2);
+        assert_eq!(ram[0x312], 0x00);
+        assert_eq!(ram[0x313], 0xD4);
+
+        assert_eq!(psx_ram_read(&ram, 0, 0x320, CheatWidth::U16), Some(0x0000));
+        assert_eq!(psx_ram_read(&ram, 0, 0x322, CheatWidth::U16), Some(0x0000));
+
+        // Now satisfy second chained cond and verify replace_table preserves dynamic programs
+        ram[0x222] = 0x01;
+        assert!(engine.table_mut().set_enabled(id_inc16, false));
+        let mut engine2 = CheatEngine::new();
+        engine2.replace_table(engine.table().clone());
+        engine2.apply_frame_ram_cheats(
+            &mut ram,
+            |r, reg, a, w| psx_ram_read(r, reg, a, w),
+            |r, reg, a, v, w| psx_ram_write(r, reg, a, v, w),
+        );
+        // id_inc16 disabled -> stays 0x0008; chained slide now executes!
+        assert_eq!(psx_ram_read(&ram, 0, 0x100, CheatWidth::U16), Some(0x0008));
+        assert_eq!(psx_ram_read(&ram, 0, 0x320, CheatWidth::U16), Some(0x0050));
+        assert_eq!(psx_ram_read(&ram, 0, 0x322, CheatWidth::U16), Some(0x0051));
+    }
+
+    #[test]
+    fn psx_gameshark_rejects_invalid_codes() {
+        assert_eq!(
+            PsxGameSharkDecoder::parse_program("  // empty\n# comment "),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        assert_eq!(
+            PsxGameSharkDecoder::parse_program("8001234G 0001"),
+            Err(CheatDecodeError::InvalidCharacter('G'))
+        );
+        assert_eq!(
+            PsxGameSharkDecoder::parse_program("80012344 00Z1"),
+            Err(CheatDecodeError::InvalidCharacter('Z'))
+        );
+        // Wrong lengths / missing value word
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("80012344"),
+            Err(CheatDecodeError::InvalidLength { .. })
+        ));
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("8001234 0001"),
+            Err(CheatDecodeError::InvalidLength { .. })
+        ));
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("80012344 001"),
+            Err(CheatDecodeError::InvalidLength { .. })
+        ));
+        // Unsupported opcode
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("90012344 0001"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("D4012344 0001\n80012344 0002"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
+        // 50 slide validation errors: non-zero byte2, NN == 0, truncated, non-80/30 base
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("50010202 0001\n80010000 0010"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("50000002 0001\n80010000 0010"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("50000202 0001"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("50000202 0001\n10010000 0010"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        // Trailing conditional with no following code to guard
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("D0010000 0001"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            PsxGameSharkDecoder::parse_program("E2010000 0005"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        // Dynamic-only code rejected by static decode_script
+        assert!(matches!(
+            PsxGameSharkDecoder::decode_script("10010000 0001"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
     }
 }

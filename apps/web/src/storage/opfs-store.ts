@@ -8,6 +8,8 @@ import {
   GB_MBC3_RTC_BYTES,
   GBC_BOOT_ROM_SIZE_BYTES,
   PCE_BRAM_SIZE_BYTES,
+  PSX_BIOS_SIZE_BYTES,
+  PSX_MEMORY_CARD_SIZE_BYTES,
   type FirmwareSlotDescriptor,
   type FirmwareStatusKind,
   type GbCartridgeHeaderInfo,
@@ -1228,6 +1230,22 @@ export function validatePceSysCardBytes(
   return { ok: true };
 }
 
+/**
+ * Validates optional BYO PSX BIOS slot byte size (`psx-bios`: 512 KiB = 524,288 bytes).
+ */
+export function validatePsxBiosBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "psx-bios" && bytes.byteLength !== PSX_BIOS_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid PSX BIOS size (${bytes.byteLength} B). Expected exactly ${PSX_BIOS_SIZE_BYTES} B (512 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
 export interface PceMediaHeaderInspection {
   readonly format: "hucard" | "supergrafx" | "chd" | "cue" | "bin" | "unknown";
   readonly hasCopierHeader: boolean;
@@ -1275,4 +1293,130 @@ export function inspectPceMediaHeader(
     return { format: "hucard", hasCopierHeader, isOptical: false };
   }
   return { format: "unknown", hasCopierHeader: false, isOptical: false };
+}
+
+/**
+ * Formats a clean-room blank 128 KiB PSX Memory Card image (1024 frames × 128 bytes):
+ * - Frame 0: `"MC"` header (`0x4D, 0x43`) with zero-filled body and XOR checksum at byte 127
+ * - Frames 1..15: free directory entries (`0xA0` status + `0xFFFF` next-block link + XOR checksum)
+ * - Frames 16..35: broken sector list initialized to `0xFFFFFFFF` + XOR checksum
+ */
+export function createBlankPsxMemoryCard(): Uint8Array {
+  const card = new Uint8Array(PSX_MEMORY_CARD_SIZE_BYTES);
+  // Frame 0: Header frame ("MC" + zeros + XOR checksum)
+  card[0] = 0x4d;
+  card[1] = 0x43;
+  card[127] = 0x4d ^ 0x43;
+
+  // Frames 1..15: 15 free directory slot entries
+  for (let slot = 1; slot <= 15; slot++) {
+    const base = slot * 128;
+    card[base] = 0xa0; // Free block state
+    card[base + 8] = 0xff; // Next block pointer = 0xFFFF (none)
+    card[base + 9] = 0xff;
+    let xor = 0;
+    for (let i = 0; i < 127; i++) xor ^= card[base + i]!;
+    card[base + 127] = xor & 0xff;
+  }
+
+  // Frames 16..35: Empty broken-sector list
+  for (let idx = 16; idx <= 35; idx++) {
+    const base = idx * 128;
+    card[base] = 0xff;
+    card[base + 1] = 0xff;
+    card[base + 2] = 0xff;
+    card[base + 3] = 0xff;
+    card[base + 8] = 0xff;
+    card[base + 9] = 0xff;
+    let xor = 0;
+    for (let i = 0; i < 127; i++) xor ^= card[base + i]!;
+    card[base + 127] = xor & 0xff;
+  }
+
+  return card;
+}
+
+export interface PsxMediaHeaderInspection {
+  readonly format: "psexe" | "chd" | "cue" | "cd-bin-2352" | "cd-iso-2048" | "m3u" | "unknown";
+  readonly isPsx: boolean;
+  readonly isPspUmd: boolean;
+}
+
+/**
+ * Clean-room header inspector for PSX discs and homebrew executables (`PS-X EXE`, CHD v4/v5
+ * `MComprHD`, `.cue`, raw 2352B CD-ROM sync, and ISO9660 PVD) ensuring zero collision with
+ * PSP UMD `.iso`/`.cso` images.
+ */
+export function inspectPsxMediaHeader(
+  filename: string,
+  headerBytes: Uint8Array,
+): PsxMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const matchAscii = (offset: number, text: string): boolean => {
+    if (offset < 0 || offset + text.length > headerBytes.byteLength) return false;
+    for (let i = 0; i < text.length; i++) {
+      if (headerBytes[offset + i] !== text.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+
+  if (matchAscii(0, "PS-X EXE")) {
+    return { format: "psexe", isPsx: true, isPspUmd: false };
+  }
+  if (matchAscii(0, "MComprHD")) {
+    return { format: "chd", isPsx: true, isPspUmd: false };
+  }
+  if (matchAscii(0, "CISO") || matchAscii(0, "~PSP")) {
+    return { format: "unknown", isPsx: false, isPspUmd: true };
+  }
+
+  let hasRawSync = headerBytes.byteLength >= 12 && headerBytes[0] === 0x00 && headerBytes[11] === 0x00;
+  if (hasRawSync) {
+    for (let i = 1; i <= 10; i++) {
+      if (headerBytes[i] !== 0xff) {
+        hasRawSync = false;
+        break;
+      }
+    }
+  }
+  if (hasRawSync) {
+    return { format: "cd-bin-2352", isPsx: true, isPspUmd: false };
+  }
+
+  const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
+  const psxSysId = String.fromCharCode(
+    0x50,
+    0x4c,
+    0x41,
+    0x59,
+    0x53,
+    0x54,
+    0x41,
+    0x54,
+    0x49,
+    0x4f,
+    0x4e,
+  );
+  for (const off of pvdOffsets) {
+    if (off + 40 <= headerBytes.byteLength && headerBytes[off] === 0x01 && matchAscii(off + 1, "CD001")) {
+      if (matchAscii(off + 8, "PSP GAME")) {
+        return { format: "unknown", isPsx: false, isPspUmd: true };
+      }
+      if (matchAscii(off + 8, psxSysId) || matchAscii(off + 0x400, "CD-XA001")) {
+        return {
+          format: off === 0x8000 ? "cd-iso-2048" : "cd-bin-2352",
+          isPsx: true,
+          isPspUmd: false,
+        };
+      }
+    }
+  }
+
+  if (lower.endsWith(".cue")) return { format: "cue", isPsx: true, isPspUmd: false };
+  if (lower.endsWith(".chd")) return { format: "chd", isPsx: true, isPspUmd: false };
+  if (lower.endsWith(".psexe") || lower.endsWith(".psx")) {
+    return { format: "psexe", isPsx: true, isPspUmd: false };
+  }
+  if (lower.endsWith(".m3u")) return { format: "m3u", isPsx: true, isPspUmd: false };
+  return { format: "unknown", isPsx: false, isPspUmd: lower.endsWith(".iso") || lower.endsWith(".cso") };
 }

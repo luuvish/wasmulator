@@ -11,6 +11,7 @@ import {
   DEFAULT_PCE_RUNTIME_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSP_RUNTIME_CONFIG,
+  DEFAULT_PSX_RUNTIME_CONFIG,
   DEFAULT_SNES_RUNTIME_CONFIG,
   GB_FIRMWARE_KEYS,
   GBA_FIRMWARE_KEYS,
@@ -18,6 +19,7 @@ import {
   NDS_FIRMWARE_KEYS,
   PCE_FIRMWARE_KEYS,
   PSP_FIRMWARE_KEYS,
+  PSX_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
   type DisplayDescriptor,
   type GbDmgPaletteColors,
@@ -33,6 +35,11 @@ import {
   type PceRuntimeConfig,
   type Psp3dScale,
   type PspRuntimeConfig,
+  type Psx3dScale,
+  type PsxControllerMode,
+  type PsxDeinterlaceMode,
+  type PsxRegion,
+  type PsxRuntimeConfig,
   type SnesMousePort,
   type SnesRuntimeConfig,
   type SystemSlug,
@@ -51,15 +58,94 @@ export const GBA_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active";
 export const GB_CONFIG_STORAGE_KEY = "gb-config";
 export const GB_FAST_BOOT_DEFAULT_BADGE =
   "Clean-Room Instant Fast-Boot Active (No Boot ROM required)";
+export const PSX_CONFIG_STORAGE_KEY = "psx-config";
+export const PSX_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active (Zero Proprietary BIOS)";
 export const PCE_CONFIG_STORAGE_KEY = "pce-config";
 export const PCE_HLE_DEFAULT_BADGE =
   "Clean-Room HLE CD Boot Stub Active (No System Card ROM required)";
+
+export interface PsxFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
 
 export interface PceFirmwareStatusSummary {
   readonly mode: "hle" | "byo";
   readonly badgeText: string;
   readonly noticeText: string;
   readonly loadedKeys: readonly string[];
+}
+
+export function resolvePsxRuntimeConfig(
+  persisted: Partial<PsxRuntimeConfig> | null | undefined,
+): PsxRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      region: DEFAULT_PSX_RUNTIME_CONFIG.region,
+      videoOptions: { ...DEFAULT_PSX_RUNTIME_CONFIG.videoOptions },
+      controllerMode: DEFAULT_PSX_RUNTIME_CONFIG.controllerMode,
+    };
+  }
+  const region: PsxRegion =
+    persisted.region === "ntsc" || persisted.region === "pal" ? persisted.region : "auto";
+  const rawScale = persisted.videoOptions?.resolutionScale;
+  const resolutionScale: Psx3dScale =
+    rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+  const pgxpEnabled =
+    typeof persisted.videoOptions?.pgxpEnabled === "boolean"
+      ? persisted.videoOptions.pgxpEnabled
+      : DEFAULT_PSX_RUNTIME_CONFIG.videoOptions.pgxpEnabled;
+  const dithering =
+    typeof persisted.videoOptions?.dithering === "boolean"
+      ? persisted.videoOptions.dithering
+      : DEFAULT_PSX_RUNTIME_CONFIG.videoOptions.dithering;
+  const trueColor24 =
+    typeof persisted.videoOptions?.trueColor24 === "boolean"
+      ? persisted.videoOptions.trueColor24
+      : DEFAULT_PSX_RUNTIME_CONFIG.videoOptions.trueColor24;
+  const deinterlace: PsxDeinterlaceMode =
+    persisted.videoOptions?.deinterlace === "bob" ? "bob" : "weave";
+  const controllerMode: PsxControllerMode =
+    persisted.controllerMode === "digital" ? "digital" : "dualshock";
+  return {
+    region,
+    videoOptions: {
+      resolutionScale,
+      pgxpEnabled,
+      dithering,
+      trueColor24,
+      deinterlace,
+    },
+    controllerMode,
+  };
+}
+
+export function formatPsxFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): PsxFirmwareStatusSummary {
+  const loadedKeys = PSX_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO PSX BIOS Loaded (512 KiB)",
+      noticeText:
+        "Local BYO PSX BIOS (512 KiB) is stored strictly in OPFS (never uploaded). Clear psx-bios below to return to Clean-Room HLE BIOS.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: PSX_HLE_DEFAULT_BADGE,
+    noticeText:
+      "Clean-Room HLE BIOS implements A0/B0/C0 kernel syscalls, cdrom:, memory card, and PS-X EXE / SYSTEM.CNF boot out of the box (zero proprietary BIOS shipped). Optionally load a local 512 KiB psx-bios image into OPFS.",
+    loadedKeys,
+  };
+}
+
+export function psxMemoryCardFilename(slot: "mc0" | "mc1"): string {
+  return `psx-${slot}.mcr`;
 }
 
 export interface GbaFirmwareStatusSummary {
@@ -641,6 +727,64 @@ export function shouldHardResetOnMediaMount(
     occupiedSlotsBeforeMount.has(MSX_MEDIA_SLOT.CART_B)
   ) {
     return false;
+  }
+  return true;
+}
+
+function hasAsciiAt(bytes: Uint8Array, offset: number, ascii: string): boolean {
+  if (offset < 0 || offset + ascii.length > bytes.byteLength) return false;
+  for (let i = 0; i < ascii.length; i++) {
+    if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/**
+ * Determines whether a dropped/selected optical image (`.cue`, `.bin`, `.chd`) should stay on
+ * the currently selected system rather than auto-switching to `"psx"`.
+ *
+ * When `"pce"` is active, shared CD-ROM² optical extensions stay on `"pce"` unless header bytes
+ * explicitly identify a PSX-only image (`PS-X EXE` executable or PSX ISO9660 PVD / `CD-XA001`).
+ */
+export function shouldKeepActiveSystemForSharedOpticalMedia(
+  activeSlug: SystemSlug,
+  detectedSlug: SystemSlug | null,
+  filename: string,
+  headerBytes?: Uint8Array,
+): boolean {
+  if (activeSlug !== "pce" || detectedSlug !== "psx") return false;
+  const lower = filename.toLowerCase();
+  if (!lower.endsWith(".cue") && !lower.endsWith(".bin") && !lower.endsWith(".chd")) {
+    return false;
+  }
+  if (headerBytes && headerBytes.byteLength >= 8) {
+    if (hasAsciiAt(headerBytes, 0, "PS-X EXE")) {
+      return false;
+    }
+    const psxSysId = String.fromCharCode(
+      0x50,
+      0x4c,
+      0x41,
+      0x59,
+      0x53,
+      0x54,
+      0x41,
+      0x54,
+      0x49,
+      0x4f,
+      0x4e,
+    );
+    const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
+    for (const off of pvdOffsets) {
+      if (
+        off + 40 <= headerBytes.byteLength &&
+        headerBytes[off] === 0x01 &&
+        hasAsciiAt(headerBytes, off + 1, "CD001") &&
+        (hasAsciiAt(headerBytes, off + 8, psxSysId) || hasAsciiAt(headerBytes, off + 0x400, "CD-XA001"))
+      ) {
+        return false;
+      }
+    }
   }
   return true;
 }

@@ -102,6 +102,8 @@ const DEFAULT_P1_KEYS: Record<string, string> = {
   X: "KeyS",
   L: "KeyQ",
   R: "KeyE",
+  L1: "KeyQ",
+  R1: "KeyE",
   L2: "Digit1",
   R2: "Digit3",
   L3: "Digit2",
@@ -148,6 +150,8 @@ const DEFAULT_P2_KEYS: Record<string, string> = {
   X: "KeyP",
   L: "Digit7",
   R: "Digit9",
+  L1: "Digit7",
+  R1: "Digit9",
   L2: "Digit6",
   R2: "Digit0",
   L3: "Digit8",
@@ -410,6 +414,8 @@ export class InputManager {
   private virtualPad0Mask = 0;
   private virtualAxis0X = 0;
   private virtualAxis0Y = 0;
+  private virtualAxis0RX = 0;
+  private virtualAxis0RY = 0;
   private pointerX = 0;
   private pointerY = 0;
   private pointerButtons = 0;
@@ -466,6 +472,8 @@ export class InputManager {
     }
     this.virtualAxis0X = 0;
     this.virtualAxis0Y = 0;
+    this.virtualAxis0RX = 0;
+    this.virtualAxis0RY = 0;
     if (!this.hasKeyboardMatrix()) {
       this.keyboardCaptureEnabled = false;
       this.manualMatrix.fill(0);
@@ -712,6 +720,8 @@ export class InputManager {
       this.virtualPad0Mask = 0;
       this.virtualAxis0X = 0;
       this.virtualAxis0Y = 0;
+      this.virtualAxis0RX = 0;
+      this.virtualAxis0RY = 0;
       this.relativeDeltaX = 0;
       this.relativeDeltaY = 0;
       this.relativeMouseButtons = 0;
@@ -805,6 +815,17 @@ export class InputManager {
     );
     this.virtualAxis0X = ax;
     this.virtualAxis0Y = ay;
+  }
+
+  setVirtualRightAnalog(x: number, y: number): void {
+    const [ax, ay] = applyAnalogDeadzone(
+      x,
+      y,
+      this.bindings.analogDeadzone,
+      this.bindings.analogCircularityClamp ?? true,
+    );
+    this.virtualAxis0RX = ax;
+    this.virtualAxis0RY = ay;
   }
 
   setPointer(x: number, y: number, buttons: number, displayId?: number): void {
@@ -954,6 +975,8 @@ export class InputManager {
     }
     padAxes[0][AXIS_INDEX.LX] = this.virtualAxis0X;
     padAxes[0][AXIS_INDEX.LY] = this.virtualAxis0Y;
+    padAxes[0][AXIS_INDEX.RX] = this.virtualAxis0RX;
+    padAxes[0][AXIS_INDEX.RY] = this.virtualAxis0RY;
 
     // 1. Keyboard bindings (Ports 0..3 local split keyboard)
     // When keyboard-capture mode is active for a KeyboardMatrix system (e.g. MSX),
@@ -1001,12 +1024,16 @@ export class InputManager {
           axes[AXIS_INDEX.LX] = r.lx;
           axes[AXIS_INDEX.LY] = r.ly;
         }
+        if (r.rx !== 0 || r.ry !== 0) {
+          axes[AXIS_INDEX.RX] = r.rx;
+          axes[AXIS_INDEX.RY] = r.ry;
+        }
       } else {
         axes[AXIS_INDEX.LX] = r.lx;
         axes[AXIS_INDEX.LY] = r.ly;
+        axes[AXIS_INDEX.RX] = r.rx;
+        axes[AXIS_INDEX.RY] = r.ry;
       }
-      axes[AXIS_INDEX.RX] = r.rx;
-      axes[AXIS_INDEX.RY] = r.ry;
       axes[AXIS_INDEX.LT] = r.lt;
       axes[AXIS_INDEX.RT] = r.rt;
     }

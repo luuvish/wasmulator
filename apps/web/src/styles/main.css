@@ -638,6 +638,12 @@ body {
   pointer-events: none;
 }
 
+.vpad-shoulder-pair {
+  display: flex;
+  gap: 6px;
+  pointer-events: none;
+}
+
 .vpad-main-row {
   display: flex;
   align-items: flex-end;
@@ -646,7 +652,8 @@ body {
   gap: 12px;
 }
 
-.vpad-left-cluster {
+.vpad-left-cluster,
+.vpad-right-cluster {
   display: flex;
   align-items: flex-end;
   gap: 8px;

@@ -113,6 +113,7 @@ import {
   PCE_HLE_DEFAULT_BADGE,
   pceBramSaveFilename,
   resolvePceRuntimeConfig,
+  shouldKeepActiveSystemForSharedOpticalMedia,
 } from "../src/ui/shell-policy.js";
 import { mountLargeMediaDevice } from "../src/worker/nds-control.js";
 import {
@@ -1405,4 +1406,16 @@ test("apps/web/package.json preserves zero runtime dependencies and defines buil
   const readmePath = resolve(process.cwd(), "public/wasm/README.md");
   const readme = readFileSync(readmePath, "utf8");
   assert.ok(readme.includes("wasmulator-pce.wasm"), "public/wasm/README.md must document wasmulator-pce.wasm");
+  assert.ok(readme.includes("wasmulator-psx.wasm"), "public/wasm/README.md must document wasmulator-psx.wasm");
+  assert.ok(typeof pkg.scripts?.["build:wasm:psx"] === "string", "package.json must preserve build:wasm:psx alongside build:wasm:pce");
+
+  // Shared optical media routing preserves active PCE for CD-ROM² .cue/.bin/.chd while allowing explicit PSX headers/extensions
+  assert.equal(shouldKeepActiveSystemForSharedOpticalMedia("pce", "psx", "rondo.cue"), true);
+  assert.equal(shouldKeepActiveSystemForSharedOpticalMedia("pce", "psx", "rondo.chd"), true);
+  assert.equal(shouldKeepActiveSystemForSharedOpticalMedia("pce", "psx", "track01.bin"), true);
+  assert.equal(shouldKeepActiveSystemForSharedOpticalMedia("pce", "psx", "homebrew.psexe"), false);
+  assert.equal(shouldKeepActiveSystemForSharedOpticalMedia("nes", "psx", "game.cue"), false);
+  const psxExeHdr = new Uint8Array(64);
+  psxExeHdr.set(new TextEncoder().encode("PS-X EXE"), 0);
+  assert.equal(shouldKeepActiveSystemForSharedOpticalMedia("pce", "psx", "demo.bin", psxExeHdr), false);
 });

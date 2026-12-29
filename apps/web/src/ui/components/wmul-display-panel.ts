@@ -9,6 +9,7 @@ import {
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_RUNTIME_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
+  DEFAULT_PSX_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   type DisplayDescriptor,
   type GbDmgPalettePreset,
@@ -21,6 +22,10 @@ import {
   type PceHardwareProfile,
   type PceRuntimeConfig,
   type Psp3dScale,
+  type Psx3dScale,
+  type PsxDeinterlaceMode,
+  type PsxRegion,
+  type PsxVideoOptions,
   type SnesDeinterlaceMode,
   type SnesRegion,
   type SnesVideoOptions,
@@ -49,6 +54,8 @@ export interface DisplayPanelState {
   snesVideoOptions: SnesVideoOptions;
   gbaVideoOptions: GbaVideoOptions;
   gbConfig: GbRuntimeConfig;
+  psxRegion: PsxRegion;
+  psxVideoOptions: PsxVideoOptions;
   pceConfig: PceRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
@@ -76,6 +83,8 @@ export class WmulDisplayPanelElement extends HTMLElement {
       ...DEFAULT_GB_RUNTIME_CONFIG,
       customDmgPalette: cloneGbDmgPalette(DEFAULT_GB_RUNTIME_CONFIG.customDmgPalette),
     },
+    psxRegion: "auto",
+    psxVideoOptions: { ...DEFAULT_PSX_VIDEO_OPTIONS },
     pceConfig: {
       hardwareProfile: DEFAULT_PCE_RUNTIME_CONFIG.hardwareProfile,
       videoOptions: { ...DEFAULT_PCE_VIDEO_OPTIONS },
@@ -111,6 +120,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
             customDmgPalette: cloneGbDmgPalette(patch.gbConfig.customDmgPalette),
           }
         : this.state.gbConfig,
+      psxVideoOptions: patch.psxVideoOptions
+        ? { ...patch.psxVideoOptions }
+        : this.state.psxVideoOptions,
       pceConfig: patch.pceConfig
         ? {
             hardwareProfile: patch.pceConfig.hardwareProfile,
@@ -285,6 +297,47 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>LCD Dot-Grid Post Shader (MIT)</span>
           </label>
           <p class="wmul-hint">160×144 native 1:1 PAR (10:9) at 59.7275 Hz. Pick any swatch to customize the 4-color DMG palette.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="psx-video-card" hidden>
+          <h4>PSX Hardware 3D (SHADER_PSX_3D · 4:3)</h4>
+          <div class="wmul-field">
+            <label for="wmul-psx-region">Video Region</label>
+            <select id="wmul-psx-region" class="wmul-select" data-el="psx-region">
+              <option value="auto">Auto (Disc Header)</option>
+              <option value="ntsc">NTSC (59.94 Hz)</option>
+              <option value="pal">PAL (50.00 Hz)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-psx-3d-scale">3D Internal Resolution (SHADER_PSX_3D)</label>
+            <select id="wmul-psx-3d-scale" class="wmul-select" data-el="psx-3d-scale">
+              <option value="1">1× Native (256×240 – 640×480)</option>
+              <option value="2">2× HD (up to 1280×960)</option>
+              <option value="3">3× (up to 1920×1440)</option>
+              <option value="4">4× Ultra (up to 2560×1920)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="psx-pgxp" />
+            <span>PGXP Perspective Correction (Anti-Warp / Sub-Pixel)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="psx-dithering" />
+            <span>4×4 PSX Bayer Dithering (15-bit RGB555)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="psx-true-color-24" />
+            <span>24-bit True Color Output (Bypass 15-bit Quantization)</span>
+          </label>
+          <div class="wmul-field wmul-mt">
+            <label for="wmul-psx-deinterlace">Deinterlace (480i Interlaced)</label>
+            <select id="wmul-psx-deinterlace" class="wmul-select" data-el="psx-deinterlace">
+              <option value="weave">Weave (Full Field Merge)</option>
+              <option value="bob">Bob (Field Line-Double)</option>
+            </select>
+          </div>
+          <p class="wmul-hint">Unified WebGPU + WebGL2 SHADER_PSX_3D with 1 MiB VRAM Virtual RTT and 4 semi-transparency blend modes.</p>
         </div>
 
         <div class="wmul-port-card" data-el="pce-video-card" hidden>
@@ -483,6 +536,55 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:gb-lcd-dot-grid-change", { enabled });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="psx-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as PsxRegion;
+      this.state.psxRegion = region;
+      this.emit("wmul:psx-region-change", { region });
+    });
+
+    const emitPsxVideo = (): void => {
+      this.emit("wmul:psx-video-options-change", { options: { ...this.state.psxVideoOptions } });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="psx-3d-scale"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const resolutionScale: Psx3dScale = raw === 2 || raw === 3 || raw === 4 ? raw : 1;
+      this.state.psxVideoOptions = { ...this.state.psxVideoOptions, resolutionScale };
+      this.state.calibration.scale3d = resolutionScale;
+      emitPsxVideo();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="psx-pgxp"]')?.addEventListener("change", (ev) => {
+      this.state.psxVideoOptions = {
+        ...this.state.psxVideoOptions,
+        pgxpEnabled: (ev.target as HTMLInputElement).checked,
+      };
+      emitPsxVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="psx-dithering"]')?.addEventListener("change", (ev) => {
+      this.state.psxVideoOptions = {
+        ...this.state.psxVideoOptions,
+        dithering: (ev.target as HTMLInputElement).checked,
+      };
+      emitPsxVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="psx-true-color-24"]')?.addEventListener("change", (ev) => {
+      this.state.psxVideoOptions = {
+        ...this.state.psxVideoOptions,
+        trueColor24: (ev.target as HTMLInputElement).checked,
+      };
+      emitPsxVideo();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="psx-deinterlace"]')?.addEventListener("change", (ev) => {
+      const deinterlace = (ev.target as HTMLSelectElement).value as PsxDeinterlaceMode;
+      this.state.psxVideoOptions = { ...this.state.psxVideoOptions, deinterlace };
+      emitPsxVideo();
+    });
+
     this.querySelector<HTMLSelectElement>('[data-el="pce-profile"]')?.addEventListener("change", (ev) => {
       const profile = (ev.target as HTMLSelectElement).value as PceHardwareProfile;
       this.state.pceConfig = { ...this.state.pceConfig, hardwareProfile: profile };
@@ -563,6 +665,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isPsp = this.state.systemSlug === "psp";
     const isGba = this.state.systemSlug === "gba";
     const isGb = this.state.systemSlug === "gb";
+    const isPsx = this.state.systemSlug === "psx";
     const isPce = this.state.systemSlug === "pce";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
@@ -600,6 +703,29 @@ export class WmulDisplayPanelElement extends HTMLElement {
 
     const gbCard = this.querySelector<HTMLElement>('[data-el="gb-video-card"]');
     if (gbCard) gbCard.hidden = !isGb;
+
+    const psxCard = this.querySelector<HTMLElement>('[data-el="psx-video-card"]');
+    if (psxCard) psxCard.hidden = !isPsx;
+
+    if (isPsx) {
+      const psxRegSel = this.querySelector<HTMLSelectElement>('[data-el="psx-region"]');
+      if (psxRegSel) psxRegSel.value = this.state.psxRegion;
+
+      const psxScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psx-3d-scale"]');
+      if (psxScaleSel) psxScaleSel.value = String(this.state.psxVideoOptions.resolutionScale);
+
+      const psxPgxp = this.querySelector<HTMLInputElement>('[data-el="psx-pgxp"]');
+      if (psxPgxp) psxPgxp.checked = this.state.psxVideoOptions.pgxpEnabled;
+
+      const psxDither = this.querySelector<HTMLInputElement>('[data-el="psx-dithering"]');
+      if (psxDither) psxDither.checked = this.state.psxVideoOptions.dithering;
+
+      const psxTc24 = this.querySelector<HTMLInputElement>('[data-el="psx-true-color-24"]');
+      if (psxTc24) psxTc24.checked = this.state.psxVideoOptions.trueColor24;
+
+      const psxDeint = this.querySelector<HTMLSelectElement>('[data-el="psx-deinterlace"]');
+      if (psxDeint) psxDeint.value = this.state.psxVideoOptions.deinterlace;
+    }
 
     if (isGb) {
       const gbProfSel = this.querySelector<HTMLSelectElement>('[data-el="gb-profile"]');
@@ -642,7 +768,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     }
 
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
-    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPce;
+    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce;
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);
