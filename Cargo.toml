@@ -8,6 +8,7 @@ members = [
     "crates/wasm-bridge",
     "crates/chips/cpu-6502",
     "crates/chips/cpu-65816",
+    "crates/chips/cpu-arm",
     "crates/chips/cpu-z80",
     "crates/chips/cpu-spc700",
     "crates/chips/sound-psg",
@@ -39,6 +40,7 @@ wasmulator-wasm-bridge = { path = "crates/wasm-bridge" }
 # Internal reusable silicon/chip crates
 wasmulator-cpu-6502 = { path = "crates/chips/cpu-6502" }
 wasmulator-cpu-65816 = { path = "crates/chips/cpu-65816" }
+wasmulator-cpu-arm = { path = "crates/chips/cpu-arm" }
 wasmulator-cpu-z80 = { path = "crates/chips/cpu-z80" }
 wasmulator-cpu-spc700 = { path = "crates/chips/cpu-spc700" }
 wasmulator-sound-psg = { path = "crates/chips/sound-psg" }

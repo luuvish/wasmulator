@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "wasmulator-cpu-arm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room dual-architecture ARMv4T (ARM7TDMI) and ARMv5TE (ARM946E-S) CPU core for wasmulator"
+
+[features]
+default = ["alloc"]
+alloc = []
+std = ["alloc"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1.0", default-features = false, features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
