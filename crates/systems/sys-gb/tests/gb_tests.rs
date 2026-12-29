@@ -687,6 +687,50 @@ fn wasm_bridge_and_debug_inspector_contracts() {
 }
 
 #[test]
+fn wasm_set_gb_profile_clears_rewind_on_mode_change() {
+    let mut w = WasmulatorGb::new();
+    let dmg_rom = make_synthetic_rom(0x00, 0x00, 0x00, 0x00, &[0x00, 0x18, 0xFD]);
+    w.mount_media(0, &dmg_rom, false).unwrap();
+    assert_eq!(w.bridge().machine().effective_mode(), GbEffectiveMode::Dmg);
+
+    // Run 5 frames in DMG mode so native rewind history is populated.
+    for _ in 0..5 {
+        w.run_frame(0.5, false).unwrap();
+    }
+    assert_eq!(w.frame_number(), 5);
+    let rewind_bytes_before = w.rewind_memory_bytes();
+    assert!(rewind_bytes_before > 0);
+
+    // Auto -> DMG on a monochrome ROM keeps effective_mode == Dmg (no hard reset, rewind preserved).
+    w.set_gb_profile("dmg");
+    assert_eq!(w.bridge().machine().effective_mode(), GbEffectiveMode::Dmg);
+    assert_eq!(w.frame_number(), 5);
+    assert_eq!(w.rewind_memory_bytes(), rewind_bytes_before);
+
+    // DMG -> CGB switches effective_mode to CgbDmgCompat (hard reset MUST clear native rewind).
+    w.set_gb_profile("cgb");
+    assert_eq!(
+        w.bridge().machine().effective_mode(),
+        GbEffectiveMode::CgbDmgCompat
+    );
+    assert_eq!(w.frame_number(), 0);
+    assert_eq!(w.rewind_memory_bytes(), 0);
+    assert!(w.rewind_frames(1).is_err());
+
+    // Run 3 CGB-compat frames and verify rewinding cannot cross back into stale DMG snapshots.
+    for _ in 0..3 {
+        w.run_frame(0.5, false).unwrap();
+    }
+    assert_eq!(w.frame_number(), 3);
+    assert_eq!(w.rewind_frames(2).unwrap(), 1);
+    assert_eq!(
+        w.bridge().machine().effective_mode(),
+        GbEffectiveMode::CgbDmgCompat
+    );
+    assert!(w.rewind_frames(5).is_err());
+}
+
+#[test]
 fn mbc30_huc1_mmm01_and_sgb_hook_contracts() {
     // 1. MBC30 (64 KiB SRAM across 8 × 8 KiB banks, cart type $13, RAM size $05)
     let mut mbc30_rom = vec![0u8; 64 * 1024];

@@ -683,7 +683,10 @@ export class WasmHybridCore implements CoreInstance {
   setGbProfile(profile: GbHardwareProfile): void {
     this.gbProfile = profile === "dmg" || profile === "cgb" ? profile : "auto";
     this.bridge.set_gb_profile?.(this.gbProfile);
-    this.refreshLinearMemoryViews(false);
+    if (this.bridge.rewind_memory_bytes() === 0) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.refreshLinearMemoryViews(true);
   }
 
   getGbProfile(): GbHardwareProfile {

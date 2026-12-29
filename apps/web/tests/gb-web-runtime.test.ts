@@ -608,9 +608,25 @@ test("WasmHybridCore('gb') and gb-control.ts forward profile, DMG palette, CGB c
   const fwCalls: Array<{ slotId: string; len: number }> = [];
   const clearedFwCalls: string[] = [];
   let savedSram = new Uint8Array(8192 + GB_MBC3_RTC_BYTES);
+  let mockRewindBytes = 0;
+  let mockFrameNum = 0;
 
   const bridge = makeBaseGbBridge({
-    set_gb_profile: (profile: string) => profileCalls.push(profile),
+    run_frame: () => {
+      mockFrameNum += 1;
+      mockRewindBytes += 2048;
+      return 803;
+    },
+    frame_number: () => BigInt(mockFrameNum),
+    rewind_memory_bytes: () => mockRewindBytes,
+    set_gb_profile: (profile: string) => {
+      profileCalls.push(profile);
+      if (profile === "cgb") {
+        // Simulate hardware mode switch clearing native Rust rewind ring buffer
+        mockRewindBytes = 0;
+        mockFrameNum = 0;
+      }
+    },
     set_gb_dmg_palette: (rgb12: Uint8Array) => paletteCalls.push(new Uint8Array(rgb12)),
     set_gb_color_correction: (enabled: boolean) => colorCorrCalls.push(enabled),
     mount_firmware: (slotId: string, bytes: Uint8Array) => {
@@ -637,12 +653,26 @@ test("WasmHybridCore('gb') and gb-control.ts forward profile, DMG palette, CGB c
   assert.equal(hybrid.handlesNativeGbColorCorrection, true);
   assert.equal(getGbRuntimeConfig(hybrid)?.hardwareProfile, "auto");
 
+  // Run 3 frames so native rewind history is populated, then test profile switches:
+  // Auto -> DMG (same mode) preserves rewindBufferedFrames; DMG -> CGB (mode change) resets to 0.
+  const neutral = new Uint8Array(INPUT_FRAME_BYTES);
+  hybrid.runFrame(neutral);
+  hybrid.runFrame(neutral);
+  hybrid.runFrame(neutral);
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 3);
+
   // Profile forwarding (Auto -> DMG -> CGB)
   const dmgReply = dispatchGbControlMessage(hybrid, { type: "set-gb-profile", profile: "dmg" });
   assert.equal(dmgReply.clearRewind, true);
   assert.deepEqual(dmgReply.response, { type: "gb-profile-updated", profile: "dmg" });
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 3);
   const cgbReply = dispatchGbControlMessage(hybrid, { type: "set-gb-profile", profile: "cgb" });
   assert.deepEqual(cgbReply.response, { type: "gb-profile-updated", profile: "cgb" });
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 0);
+  assert.equal(hybrid.getRewindStats().usedBytes, 0);
+  // Next frame after mode switch counts cleanly from 1 (not 4)
+  hybrid.runFrame(neutral);
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 1);
   assert.deepEqual(profileCalls, ["dmg", "cgb"]);
 
   // DMG 4-shade palette forwarding (Pocket Gray & Custom 4-color RGB -> 12-byte RGB12)
