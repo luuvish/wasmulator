@@ -19,6 +19,8 @@ use wasmulator_core_api::{
 };
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::GbMachine;
+#[cfg(feature = "sys-pce")]
+use wasmulator_pce::PceMachine;
 use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, xxhash64, RewindBuffer, RewindConfig, SchemaPolicy,
 };
@@ -88,6 +90,16 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub psx_controller: Option<String>,
     #[serde(default)]
+    pub pce_color_space: Option<String>,
+    #[serde(default)]
+    pub pce_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub pce_pad_mode: Option<String>,
+    #[serde(default)]
+    pub pce_turbo_i: bool,
+    #[serde(default)]
+    pub pce_turbo_ii: bool,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -97,6 +109,8 @@ pub struct DeterminismSpec {
     pub firmware: BTreeMap<String, String>,
     #[serde(default)]
     pub save: Option<String>,
+    #[serde(default)]
+    pub cdrom: Option<String>,
     #[serde(default)]
     pub mc0: Option<String>,
     #[serde(default)]
@@ -163,11 +177,23 @@ pub struct TestCaseSpec {
     #[serde(default)]
     pub psx_controller: Option<String>,
     #[serde(default)]
+    pub pce_color_space: Option<String>,
+    #[serde(default)]
+    pub pce_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub pce_pad_mode: Option<String>,
+    #[serde(default)]
+    pub pce_turbo_i: bool,
+    #[serde(default)]
+    pub pce_turbo_ii: bool,
+    #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
     pub firmware: BTreeMap<String, String>,
     #[serde(default)]
     pub save: Option<String>,
+    #[serde(default)]
+    pub cdrom: Option<String>,
     #[serde(default)]
     pub mc0: Option<String>,
     #[serde(default)]
@@ -1119,7 +1145,16 @@ pub fn run_determinism_checks(
     let t1 = Instant::now();
     let mut m_rw = factory.create(launch)?;
     mount_launch_assets(&mut *m_rw, launch)?;
-    let stride = m_rw.descriptor().default_rewind_stride.max(1);
+    #[cfg(feature = "sys-pce")]
+    let pce_stride = m_rw
+        .as_any()
+        .downcast_ref::<PceMachine>()
+        .map(|pce| pce.effective_mode().recommended_rewind_stride());
+    #[cfg(not(feature = "sys-pce"))]
+    let pce_stride: Option<u8> = None;
+    let stride = pce_stride
+        .unwrap_or_else(|| m_rw.descriptor().default_rewind_stride)
+        .max(1);
     let mut fb_rw = allocate_framebuffer(m_rw.descriptor());
     let mut gpu_rw = allocate_gpu_command_buffer(m_rw.descriptor());
     let mut gpu_ref_hashes = Vec::new();
@@ -1256,8 +1291,10 @@ fn resolve_bios_and_firmware_map(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_extra_media_map(
+    system: SystemId,
     asset_root: &Path,
     save: Option<&str>,
+    cdrom: Option<&str>,
     mc0: Option<&str>,
     mc1: Option<&str>,
     cart_b: Option<&str>,
@@ -1267,6 +1304,10 @@ fn resolve_extra_media_map(
 ) -> Vec<(u8, PathBuf)> {
     let mut out = Vec::new();
     if let Some(rel) = save.map(str::trim).filter(|s| !s.is_empty()) {
+        let save_slot = if system == SystemId::Pce { 2 } else { 1 };
+        out.push((save_slot, resolve_asset_entry(asset_root, rel)));
+    }
+    if let Some(rel) = cdrom.map(str::trim).filter(|s| !s.is_empty()) {
         out.push((1, resolve_asset_entry(asset_root, rel)));
     }
     if let Some(rel) = mc0.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1318,8 +1359,10 @@ pub fn execute_test_suite(
                 let bios_slots =
                     resolve_bios_and_firmware_map(&asset_root, &det.bios, &det.firmware);
                 let extra_media_slots = resolve_extra_media_map(
+                    system_id,
                     &asset_root,
                     det.save.as_deref(),
+                    det.cdrom.as_deref(),
                     det.mc0.as_deref(),
                     det.mc1.as_deref(),
                     det.cart_b.as_deref(),
@@ -1362,6 +1405,11 @@ pub fn execute_test_suite(
                     psx_pgxp: det.psx_pgxp,
                     psx_dither: det.psx_dither,
                     psx_controller: det.psx_controller.clone(),
+                    pce_color_space: det.pce_color_space.clone(),
+                    pce_sprite_limit: det.pce_sprite_limit,
+                    pce_pad_mode: det.pce_pad_mode.clone(),
+                    pce_turbo_i: det.pce_turbo_i,
+                    pce_turbo_ii: det.pce_turbo_ii,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1427,8 +1475,10 @@ pub fn execute_test_suite(
         }
 
         let extra_media_slots = resolve_extra_media_map(
+            system_id,
             &asset_root,
             case.save.as_deref(),
+            case.cdrom.as_deref(),
             case.mc0.as_deref(),
             case.mc1.as_deref(),
             case.cart_b.as_deref(),
@@ -1475,6 +1525,11 @@ pub fn execute_test_suite(
             psx_pgxp: case.psx_pgxp,
             psx_dither: case.psx_dither,
             psx_controller: case.psx_controller.clone(),
+            pce_color_space: case.pce_color_space.clone(),
+            pce_sprite_limit: case.pce_sprite_limit,
+            pce_pad_mode: case.pce_pad_mode.clone(),
+            pce_turbo_i: case.pce_turbo_i,
+            pce_turbo_ii: case.pce_turbo_ii,
             writable_file_backing: false,
         };
 
@@ -1761,6 +1816,36 @@ mod tests {
             assert!(manifest.cases.len() >= 100);
             assert!(manifest.cases.iter().any(|c| c.name == "dmg-acid2-dmg"));
             assert!(manifest.cases.iter().any(|c| c.name == "cgb-acid2-cgb"));
+        }
+    }
+
+    #[test]
+    fn parses_real_pce_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/pce.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "pce");
+            let det = manifest.determinism.as_ref().expect("determinism section");
+            assert_eq!(det.smoke_rom, "pce/vdc-tests/pce_test.pce");
+            assert_eq!(det.smoke_movie, "tests/movies/pce-smoke.wmov.jsonl");
+            assert_eq!(det.total_frames, 120);
+            assert_eq!(det.save_state_split_frame, 60);
+            assert_eq!(det.rewind_frames, 30);
+            assert_eq!(manifest.cases.len(), 15);
+            assert!(manifest
+                .cases
+                .iter()
+                .any(|c| c.name == "yhzmr-pce-test-vdc-dma"));
+            assert!(manifest
+                .cases
+                .iter()
+                .any(|c| c.name == "pce-mouse-test-cdrom2"));
+            assert!(manifest
+                .cases
+                .iter()
+                .any(|c| c.name == "pce-cd-seek-cdrom2"));
         }
     }
 

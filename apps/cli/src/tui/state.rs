@@ -23,6 +23,10 @@ use wasmulator_msx::ppi::MsxKey;
 use wasmulator_msx::MsxMachine;
 #[cfg(feature = "sys-nds")]
 use wasmulator_nds::NdsMachine;
+#[cfg(feature = "sys-pce")]
+use wasmulator_pce::{
+    CddaState, PceColorSpace, PceEffectiveMode, PceMachine, PcePadMode, ScsiPhase, VceDotClock,
+};
 #[cfg(feature = "sys-psp")]
 use wasmulator_psp::PspMachine;
 #[cfg(feature = "sys-psx")]
@@ -145,6 +149,9 @@ pub struct InspectorCache {
     pub psx_spu_summary: Option<String>,
     pub psx_cdrom_summary: Option<String>,
     pub psx_sio_summary: Option<String>,
+    pub pce_vdc_summary: Option<String>,
+    pub pce_psg_summary: Option<String>,
+    pub pce_cdrom_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -280,6 +287,12 @@ pub struct TuiApp {
     pub psx_digital_mode: bool,
     pub psx_rumble_active: bool,
 
+    /// PCE / SuperGrafx / CD-ROM² runtime display & controller toggles (`F6`/`F11`/`F12`).
+    pub pce_mode_label: String,
+    pub pce_composite_color: bool,
+    pub pce_sprite_limit: bool,
+    pub pce_six_button: bool,
+
     pub inspector_cache: InspectorCache,
     pub status_message: String,
 }
@@ -308,7 +321,14 @@ impl TuiApp {
         // deterministic software 3D into `framebuffer` for terminal display (Kitty/Sixel/HalfBlock).
         let gpu_commands = None;
         let (audio, audio_msg) = TuiAudioOutput::new(enable_audio);
-        let stride = desc.default_rewind_stride.max(1);
+        #[cfg(feature = "sys-pce")]
+        let pce_stride = machine
+            .as_any()
+            .downcast_ref::<PceMachine>()
+            .map(|pce| pce.effective_mode().recommended_rewind_stride());
+        #[cfg(not(feature = "sys-pce"))]
+        let pce_stride: Option<u8> = None;
+        let stride = pce_stride.unwrap_or(desc.default_rewind_stride).max(1);
         let mut rewind = RewindBuffer::new(RewindConfig {
             enabled: true,
             stride,
@@ -399,6 +419,21 @@ impl TuiApp {
         #[cfg(not(feature = "sys-psx"))]
         let (psx_pgxp_enabled, psx_dithering, psx_resolution_scale, psx_digital_mode) =
             (true, true, 1, false);
+        #[cfg(feature = "sys-pce")]
+        let (pce_composite_color, pce_sprite_limit, pce_six_button) = machine
+            .as_any()
+            .downcast_ref::<PceMachine>()
+            .map(|pce| {
+                let c = pce.config();
+                (
+                    c.video.color_space == PceColorSpace::Composite,
+                    c.video.sprite_limit,
+                    c.pad.mode == PcePadMode::SixButton,
+                )
+            })
+            .unwrap_or((false, true, false));
+        #[cfg(not(feature = "sys-pce"))]
+        let (pce_composite_color, pce_sprite_limit, pce_six_button) = (false, true, false);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -480,6 +515,10 @@ impl TuiApp {
             psx_resolution_scale,
             psx_digital_mode,
             psx_rumble_active: false,
+            pce_mode_label: String::new(),
+            pce_composite_color,
+            pce_sprite_limit,
+            pce_six_button,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -742,6 +781,64 @@ impl TuiApp {
         }
     }
 
+    /// Toggles PC Engine HuC6260 VCE color space between RGB and NTSC Composite (`F6`).
+    pub fn toggle_pce_color_space(&mut self) {
+        #[cfg(feature = "sys-pce")]
+        {
+            let Some(pce) = self.machine.as_any_mut().downcast_mut::<PceMachine>() else {
+                return;
+            };
+            let mut opts = pce.config().video;
+            opts.color_space = match opts.color_space {
+                PceColorSpace::Rgb => PceColorSpace::Composite,
+                PceColorSpace::Composite => PceColorSpace::Rgb,
+            };
+            pce.set_video_options(opts);
+            self.pce_composite_color = opts.color_space == PceColorSpace::Composite;
+            self.refresh_inspector_cache();
+            self.status_message = format!("PCE VCE Color Space: {}", opts.color_space.slug());
+        }
+    }
+
+    /// Toggles authentic 16-sprite/scanline HuC6270 hardware limit live (`F11`).
+    pub fn toggle_pce_sprite_limit(&mut self) {
+        #[cfg(feature = "sys-pce")]
+        {
+            let Some(pce) = self.machine.as_any_mut().downcast_mut::<PceMachine>() else {
+                return;
+            };
+            let mut opts = pce.config().video;
+            opts.sprite_limit = !opts.sprite_limit;
+            pce.set_video_options(opts);
+            self.pce_sprite_limit = opts.sprite_limit;
+            self.refresh_inspector_cache();
+            self.status_message = if opts.sprite_limit {
+                String::from("PCE 16-Sprite/Line Hardware Limit ON")
+            } else {
+                String::from("PCE 16-Sprite/Line Hardware Limit OFF (No Flicker)")
+            };
+        }
+    }
+
+    /// Toggles PC Engine controller pad mode between 2-Button and 6-Button Avenue Pad 6 (`F12`).
+    pub fn toggle_pce_pad_mode(&mut self) {
+        #[cfg(feature = "sys-pce")]
+        {
+            let Some(pce) = self.machine.as_any_mut().downcast_mut::<PceMachine>() else {
+                return;
+            };
+            let mut pad = pce.config().pad;
+            pad.mode = match pad.mode {
+                PcePadMode::TwoButton => PcePadMode::SixButton,
+                PcePadMode::SixButton => PcePadMode::TwoButton,
+            };
+            pce.set_pad_config(pad);
+            self.pce_six_button = pad.mode == PcePadMode::SixButton;
+            self.refresh_inspector_cache();
+            self.status_message = format!("PCE Controller Pad Mode: {}", pad.mode.slug());
+        }
+    }
+
     /// Computes rolling average frame execution time in milliseconds.
     pub fn avg_frame_ms(&self) -> f64 {
         if self.frame_times_ms.is_empty() {
@@ -950,6 +1047,119 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None, None);
 
+        #[cfg(feature = "sys-pce")]
+        let (pce_vdc_summary, pce_psg_summary, pce_cdrom_summary) =
+            self.machine
+                .as_any()
+                .downcast_ref::<PceMachine>()
+                .map(|pce| {
+                    let cfg = pce.config();
+                    self.pce_composite_color = cfg.video.color_space == PceColorSpace::Composite;
+                    self.pce_sprite_limit = cfg.video.sprite_limit;
+                    self.pce_six_button = cfg.pad.mode == PcePadMode::SixButton;
+                    let mode = pce.effective_mode();
+                    let mode_str = match mode {
+                        PceEffectiveMode::Pce => "PCE",
+                        PceEffectiveMode::SuperGrafx => "SuperGrafx",
+                        PceEffectiveMode::CdRom2 => "CD-ROM2",
+                        PceEffectiveMode::SuperCdRom2 => "SuperCD2",
+                        PceEffectiveMode::ArcadeCard => "ArcadeCard",
+                    };
+                    self.pce_mode_label = String::from(mode_str);
+                    let bus = pce.bus();
+                    let clk_lbl = match bus.vce.dot_clock() {
+                        VceDotClock::Mhz5_37 => "5.37MHz",
+                        VceDotClock::Mhz7_16 => "7.16MHz",
+                        VceDotClock::Mhz10_74 => "10.74MHz",
+                    };
+                    let sgx_extra = if mode.is_supergrafx() {
+                        format!(
+                            " VDC2:${:04X} VPC:${:02X}/{:02X}",
+                            bus.vdc2.regs[0x05], bus.vpc.priority[0], bus.vpc.priority[1]
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let vdc_sum = format!(
+                        "VCE:{}x{} ({clk_lbl}) {} SprLim:{}{sgx_extra}",
+                        pce.active_width(),
+                        pce.active_height(),
+                        if self.pce_composite_color {
+                            "Comp"
+                        } else {
+                            "RGB"
+                        },
+                        if self.pce_sprite_limit { "16" } else { "OFF" },
+                    );
+                    let active_ch = bus
+                        .psg
+                        .channels
+                        .iter()
+                        .filter(|c| c.is_enabled() && c.volume() > 0)
+                        .count();
+                    let ch_mask: String = bus
+                        .psg
+                        .channels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            if c.is_dda() {
+                                'D'
+                            } else if c.is_enabled() && c.volume() > 0 {
+                                char::from(b'0' + (i as u8))
+                            } else {
+                                '.'
+                            }
+                        })
+                        .collect();
+                    let psg_sum = format!(
+                        "PSG:{active_ch}/6 [{ch_mask}] Bal:${:02X} LFO:${:02X}/${:02X} Pad:{}",
+                        bus.psg.main_balance,
+                        bus.psg.lfo_freq,
+                        bus.psg.lfo_ctrl,
+                        if self.pce_six_button { "6B" } else { "2B" },
+                    );
+                    let scsi_lbl = match bus.cdrom.scsi_phase {
+                        ScsiPhase::BusFree => "Free",
+                        ScsiPhase::Command => "Cmd",
+                        ScsiPhase::DataIn => "DataIn",
+                        ScsiPhase::Status => "Status",
+                        ScsiPhase::MessageIn => "MsgIn",
+                    };
+                    let cdda_lbl = match bus.cdrom.cdda_state {
+                        CddaState::Stopped => "Stop",
+                        CddaState::Playing => "Play",
+                        CddaState::Paused => "Pause",
+                    };
+                    let bios_lbl = if bus.syscard_rom.is_some() {
+                        "BYO"
+                    } else if bus.hle_bios_active() {
+                        "HLE"
+                    } else {
+                        "HuCard"
+                    };
+                    let bram_lbl = if bus.cdrom.bram_dirty {
+                        "Dirty"
+                    } else if bus.cdrom.bram_unlocked {
+                        "Unlock"
+                    } else {
+                        "OK"
+                    };
+                    let cd_sum = format!(
+                    "CD:{} ({bios_lbl}) SCSI:{scsi_lbl} CDDA:{cdda_lbl} ADPCM:{} BRAM:{bram_lbl}",
+                    if bus.cdrom.has_disc() { "Disc" } else { "None" },
+                    if bus.cdrom.adpcm.playing { "Play" } else { "Idle" },
+                );
+                    (Some(vdc_sum), Some(psg_sum), Some(cd_sum))
+                })
+                .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-pce"))]
+        let (pce_vdc_summary, pce_psg_summary, pce_cdrom_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -1002,6 +1212,7 @@ impl TuiApp {
                 .unwrap_or_else(|| String::from("Coproc")),
             (SystemId::Msx, _) => String::from("Z80"),
             (SystemId::Nes, _) => String::from("6502"),
+            (SystemId::Pce, _) => String::from("HuC6280"),
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -1043,6 +1254,9 @@ impl TuiApp {
             psx_spu_summary,
             psx_cdrom_summary,
             psx_sio_summary,
+            pce_vdc_summary,
+            pce_psg_summary,
+            pce_cdrom_summary,
         };
     }
 
@@ -2018,6 +2232,22 @@ impl TuiApp {
         let is_gba = self.machine.descriptor().id == SystemId::Gba;
         let is_gb = self.machine.descriptor().id == SystemId::Gb;
         let is_psx = self.machine.descriptor().id == SystemId::Psx;
+        let is_pce = self.machine.descriptor().id == SystemId::Pce;
+
+        if is_pce {
+            if key.code == KeyCode::F(6) {
+                self.toggle_pce_color_space();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.toggle_pce_sprite_limit();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.toggle_pce_pad_mode();
+                return Ok(());
+            }
+        }
 
         if is_psx {
             if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
@@ -2514,16 +2744,16 @@ impl TuiApp {
                     self.press_gamepad_bit(button_bits::B.trailing_zeros() as usize);
                 }
             }
-            KeyCode::Char('a') if is_snes || is_nds || is_psp || is_psx => {
+            KeyCode::Char('a') if is_snes || is_nds || is_psp || is_psx || is_pce => {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
-            KeyCode::Char('d') if is_snes || is_nds || is_psp || is_psx => {
+            KeyCode::Char('d') if is_snes || is_nds || is_psp || is_psx || is_pce => {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
-            KeyCode::Char('w') if is_snes || is_nds || is_psp || is_gba || is_psx => {
+            KeyCode::Char('w') if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce => {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
-            KeyCode::Char('e') if is_snes || is_nds || is_psp || is_gba || is_psx => {
+            KeyCode::Char('e') if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce => {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
             KeyCode::Char('h') if is_psp => {

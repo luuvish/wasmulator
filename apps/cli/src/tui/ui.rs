@@ -265,6 +265,23 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Pce {
+        let mode = if app.pce_mode_label.is_empty() {
+            "PCE"
+        } else {
+            app.pce_mode_label.as_str()
+        };
+        let cs = if app.pce_composite_color {
+            "Comp"
+        } else {
+            "RGB"
+        };
+        let pad = if app.pce_six_button { "6B" } else { "2B" };
+        let lim = if app.pce_sprite_limit { "" } else { "|NoLim" };
+        Span::styled(
+            format!(" CPU:HuC6280 [{mode}|{cs}|{pad}{lim}] "),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -364,6 +381,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_gba = sys == SystemId::Gba;
     let is_gb = sys == SystemId::Gb;
     let is_psx = sys == SystemId::Psx;
+    let is_pce = sys == SystemId::Pce;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -405,6 +423,16 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         };
         format!(
             " [2] CPU: {} ({mode}) Registers, Disassembly & Breakpoints ",
+            cache.cpu_label
+        )
+    } else if is_pce {
+        let mode = if app.pce_mode_label.is_empty() {
+            "PCE"
+        } else {
+            app.pce_mode_label.as_str()
+        };
+        format!(
+            " [2] CPU: {} ({mode}) Registers, MPR0-7 & Breakpoints ",
             cache.cpu_label
         )
     } else {
@@ -488,6 +516,12 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     .filter(|r| r.name == "PC" || r.name.starts_with("GTE_"))
                     .collect(),
             }
+        } else if is_pce {
+            cache
+                .registers
+                .iter()
+                .filter(|r| !r.name.starts_with("MPR") && r.name != "CYC")
+                .collect()
         } else {
             cache.registers.iter().collect()
         };
@@ -535,6 +569,52 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         lines.push(Line::from(Span::styled(
             format!("Flags: Z:{z} N:{n} H:{h} C:{c} | IME:{ime} IE:${ie:02X} IF:${if_reg:02X}"),
             Style::default().fg(Color::LightCyan),
+        )));
+    }
+
+    // On PCE / SuperGrafx, decode HuC6280 N/V/T/B/D/I/Z/C flags, clock speed, and MPR0..MPR7.
+    if is_pce && !cache.registers.is_empty() {
+        let find_u32 = |name: &str| {
+            cache
+                .registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        let p = find_u32("P");
+        let clk = if find_u32("SPD") != 0 {
+            "7.16MHz"
+        } else {
+            "1.79MHz"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Flags: N:{} V:{} T:{} B:{} D:{} I:{} Z:{} C:{} | CLK:{clk}",
+                usize::from((p & 0x80) != 0),
+                usize::from((p & 0x40) != 0),
+                usize::from((p & 0x20) != 0),
+                usize::from((p & 0x10) != 0),
+                usize::from((p & 0x08) != 0),
+                usize::from((p & 0x04) != 0),
+                usize::from((p & 0x02) != 0),
+                usize::from((p & 0x01) != 0),
+            ),
+            Style::default().fg(Color::LightCyan),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "MPR: 0:{:02X} 1:{:02X} 2:{:02X} 3:{:02X} 4:{:02X} 5:{:02X} 6:{:02X} 7:{:02X}",
+                find_u32("MPR0") & 0xFF,
+                find_u32("MPR1") & 0xFF,
+                find_u32("MPR2") & 0xFF,
+                find_u32("MPR3") & 0xFF,
+                find_u32("MPR4") & 0xFF,
+                find_u32("MPR5") & 0xFF,
+                find_u32("MPR6") & 0xFF,
+                find_u32("MPR7") & 0xFF,
+            ),
+            Style::default().fg(Color::LightGreen),
         )));
     }
 
@@ -827,6 +907,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_gba = sys == SystemId::Gba;
     let is_gb = sys == SystemId::Gb;
     let is_psx = sys == SystemId::Psx;
+    let is_pce = sys == SystemId::Pce;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -862,6 +943,13 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             " [4] GB/GBC PPU / VRAM / MBC / PAL / OAM (SL:{:03} DOT:{:03}) ",
             v.scanline, v.dot
         )
+    } else if is_pce {
+        let prefix = if app.pce_mode_label == "SuperGrafx" {
+            "SGX VDC1+VDC2 / VPC / VCE / PSG / BRAM"
+        } else {
+            "PCE VDC / VCE / PSG / BRAM / CD-ROM2"
+        };
+        format!(" [4] {prefix} (SL:{:03}) ", v.scanline)
     } else {
         format!(
             " [4] PPU / VRAM / Palette / OAM (SL:{:03} DOT:{:03}) ",
@@ -905,6 +993,32 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             lines.push(Line::from(Span::styled(
                 format!("SIO0: {sio}"),
                 Style::default().fg(Color::Cyan),
+            )));
+        }
+    }
+
+    // PCE / SuperGrafx VDC/VPC/VCE, 6-ch PSG, BRAM, and CD-ROM² SCSI telemetry
+    if is_pce {
+        if let Some(vdc) = &app.inspector_cache.pce_vdc_summary {
+            lines.push(Line::from(Span::styled(
+                vdc.clone(),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(psg) = &app.inspector_cache.pce_psg_summary {
+            lines.push(Line::from(Span::styled(
+                psg.clone(),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(cd) = &app.inspector_cache.pce_cdrom_summary {
+            lines.push(Line::from(Span::styled(
+                cd.clone(),
+                Style::default().fg(Color::Yellow),
             )));
         }
     }
@@ -1179,10 +1293,12 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
-    // Palette / CGRAM color swatches (2 rows on NES/MSX; up to 4 rows on SNES/NDS)
+    // Palette / CGRAM color swatches (2 rows on NES/MSX; up to 4 rows on SNES/NDS/GBA/GB/PCE)
     if !v.palettes_rgba.is_empty() {
         let pal_label = if is_snes {
             format!("CGRAM ({} colors):", v.palettes_rgba.len())
+        } else if is_pce {
+            format!("VCE CRAM ({} colors):", v.palettes_rgba.len())
         } else {
             format!("Palettes ({}):", v.palettes_rgba.len())
         };
@@ -1190,7 +1306,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             pal_label,
             Style::default().fg(Color::Cyan),
         )));
-        let max_rows = if is_snes || is_nds || is_gba || is_gb {
+        let max_rows = if is_snes || is_nds || is_gba || is_gb || is_pce {
             4
         } else {
             2
@@ -1199,7 +1315,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let mut spans = Vec::with_capacity(chunk.len() + 1);
             spans.push(Span::raw("  "));
             for &rgba in chunk {
-                let (r, g, b) = if is_gb {
+                let (r, g, b) = if is_gb || is_pce {
                     (
                         (rgba & 0xFF) as u8,
                         ((rgba >> 8) & 0xFF) as u8,
@@ -1237,9 +1353,11 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         lines.push(Line::from(format!("Layers: {layer_str}")));
     }
 
-    // OAM entries (or HLE Threads on PSP)
+    // OAM entries (or HLE Threads on PSP, SATB on PCE)
     let list_label = if is_psp {
         format!("HLE Threads ({}):", v.oam_summary.len())
+    } else if is_pce {
+        format!("SATB ({}):", v.oam_summary.len())
     } else {
         format!("OAM ({}):", v.oam_summary.len())
     };
@@ -1275,6 +1393,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_gba = app.machine.descriptor().id == SystemId::Gba;
     let is_gb = app.machine.descriptor().id == SystemId::Gb;
     let is_psx = app.machine.descriptor().id == SystemId::Psx;
+    let is_pce = app.machine.descriptor().id == SystemId::Pce;
     let hints = if app.has_keyboard && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [F12/Alt+H]Hangul/Code [Alt+C]Caps [Pause/Alt+X]Stop [End/Alt+S]Select [Ctrl+C]Quit"
     } else if app.has_keyboard {
@@ -1293,6 +1412,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z/x/w/e]GBA-Pad [F6]LCD-CC [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [r/R]Rewind [1-4]Panels [?]Help [q]Quit"
     } else if is_gb {
         " [z/x/s/Enter]GB-Pad [F6]LCD-CC [F11]DMG-Pal [Space/p]Pause [F5/F9]State [r/R]Rewind [1-4]Panels [?]Help [q]Quit"
+    } else if is_pce {
+        " [z=I x=II d=III a=IV w=V e=VI s=Sel Ret=Run] [F6]RGB/Comp [F11]16Spr [F12]2B/6B [F5/F9]State [r/R]Rewind [?]Help"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -1333,6 +1454,8 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
   PSX Debug : F3/C=R3000A/COP0/GTE  F6=PGXP  F11=Dither  F12=Scale(1x-4x)\n\
   GBA Pad   : W=L  E=R  |  F6=Toggle LCD Color Correction  5-9=BG0..BG3/OBJ\n\
   GB / GBC  : F6=Toggle CGB LCD Color Correction  F11=Cycle DMG Palette\n\
+  PCE / SGX : Z=I  X=II  D=III  A=IV  W=V  E=VI  S=Select  Enter=Run\n\
+              F6=RGB/Composite  F11=16-Sprite Limit  F12=2-Button/6-Button Pad\n\
   MSX Normal: Arrows/Enter/Space -> MSX Matrix  p/F2=Play/Pause\n\
   MSX KB Cap: F6/Ctrl+K=Toggle Capture  F11=Layout (Intl/JIS/KR2B)\n\
               F12/Alt+Space/Alt+H=Hangul/Kana/Code  Alt+C=Caps\n\
@@ -1621,6 +1744,32 @@ mod tests {
             assert!(psx_screen.contains("SPU : Voices:"));
             assert!(psx_screen.contains("CD  : Tray:"));
             assert!(psx_screen.contains("SIO0: Pad:"));
+        }
+
+        #[cfg(feature = "sys-pce")]
+        {
+            let mut pce_m = wasmulator_pce::PceMachine::new();
+            pce_m
+                .load_hucard_bytes(&crate::factory::build_pce_bench_smoke_rom())
+                .unwrap();
+            let mut pce_app = TuiApp::new(
+                Box::new(pce_m),
+                String::from("smoke.pce"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            pce_app.step_frame().unwrap();
+            let pce_screen = render_screen(&pce_app);
+            assert!(pce_screen.contains("CPU: HuC6280 (PCE)"));
+            assert!(pce_screen.contains("Flags: N:"));
+            assert!(pce_screen.contains("MPR: 0:"));
+            assert!(pce_screen.contains("PCE VDC / VCE / PSG / BRAM / CD-ROM2"));
+            assert!(pce_screen.contains("VCE:256x"));
+            assert!(pce_screen.contains("PSG:"));
+            assert!(pce_screen.contains("SCSI:"));
+            assert!(pce_screen.contains("[F6]RGB/Comp"));
         }
     }
 }

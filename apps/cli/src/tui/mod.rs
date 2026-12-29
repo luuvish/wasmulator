@@ -124,6 +124,11 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
         psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
         psx_controller: args.psx_controller.clone(),
+        pce_color_space: args.pce_color_space.clone(),
+        pce_sprite_limit: resolve_bool_override(args.pce_sprite_limit, args.no_pce_sprite_limit),
+        pce_pad_mode: args.pce_pad_mode.clone(),
+        pce_turbo_i: args.pce_turbo_i,
+        pce_turbo_ii: args.pce_turbo_ii,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

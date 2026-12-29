@@ -2,12 +2,12 @@
 
 **wasmulator** is a clean-room, MIT-licensed, performance-first multi-system emulation platform written in Rust for **Web (WebAssembly)** and **CLI** environments.
 
-> **Status**: Phase 1 Complete (Core Platform, Web/CLI/TUI & NES 20+ Mappers) · Phase 2 Complete (MSX1 / MSX2 / MSX2+ Max v1, Shared Silicon, Korean 2-bulsik & Open Verification) · Phase 3 Complete (SNES 65C816, Scanline PPU Modes 0–7 & Pseudo-HiRes, SPC700/S-DSP & All 9 v1 Coprocessors) · Phase 4 & 4.5 Complete (NDS Dual-CPU ARM946E-S + ARM7TDMI, Dual-Screen 2D, `1×–4×` Hardware 3D `SHADER_NDS_3D` & `DISPCAPCNT` Virtual RTT, 128B 4P `InputFrame`/`WMOV` v2, Declarative CI Matrix) · Phase 5 Complete (PSP Allegrex MIPS32/FPU/VFPU IR+`simd128` & Stage 2 WASM-JIT, Clean-Room HLE `sce*` Kernel + Loopback Net Stub, `1×–4×` Hardware GU 3D `SHADER_PSP_GU` & Virtual EDRAM RTT, UMD ISO/CSO `FileReaderSync` + `ms0:/` OPFS, Async WebCodecs H.264 Prefetch, `sceUtility` Modal, CWCheat, Zero Kirk Keys) · Phase 6 Complete (GBA ARM7TDMI @ 16.78 MHz Reusing `cpu-arm`, Scanline PPU Modes 0–5 `240×160` + LCD Gamma, 4-ch PSG + Dual Direct Sound FIFO, SRAM/EEPROM/Flash/RTC Auto-Detect, Clean-Room HLE BIOS Default + Optional BYO `gba-bios`) · Phase 7 Complete (GB / GBC Sharp SM83 `cpu-sm83`, Scanline/Mid-Line Catch-Up `160×144` DMG/CGB PPU, 4-ch APU + 48 kHz Sinc DRC, MBC1/MBC1M/MBC2/MBC3/MBC30+RTC/MBC5+Rumble/HuC1/MMM01, Game Genie/GameShark Cheats, Clean-Room Instant Fast-Boot Default + Optional BYO `gb-boot`/`gbc-boot`) · Phase 8 Complete (PS1 / PSX MIPS I R3000A + COP2 GTE + PGXP `cpu-mips-r3000a`, Shared `cdrom-drive` `.cue/.bin/.iso/.chd/.m3u` Streaming + Multi-Disc Hot-Swap + XA-ADPCM/CD-DA, 24-ch SPU + Reverb `sound-psx-spu`, `1×–4×` `SHADER_PSX_3D` + PGXP + Bayer Dithering + Virtual VRAM RTT, MDEC, 4P Multitap DualShock + Rumble + Dual `128 KiB` Memory Cards, Clean-Room HLE BIOS Default + Optional `512 KiB` BYO `psx-bios`).
+> **Status**: Phase 1 Complete (Core Platform, Web/CLI/TUI & NES 20+ Mappers) · Phase 2 Complete (MSX1 / MSX2 / MSX2+ Max v1, Shared Silicon, Korean 2-bulsik & Open Verification) · Phase 3 Complete (SNES 65C816, Scanline PPU Modes 0–7 & Pseudo-HiRes, SPC700/S-DSP & All 9 v1 Coprocessors) · Phase 4 & 4.5 Complete (NDS Dual-CPU ARM946E-S + ARM7TDMI, Dual-Screen 2D, `1×–4×` Hardware 3D `SHADER_NDS_3D` & `DISPCAPCNT` Virtual RTT, 128B 4P `InputFrame`/`WMOV` v2, Declarative CI Matrix) · Phase 5 Complete (PSP Allegrex MIPS32/FPU/VFPU IR+`simd128` & Stage 2 WASM-JIT, Clean-Room HLE `sce*` Kernel + Loopback Net Stub, `1×–4×` Hardware GU 3D `SHADER_PSP_GU` & Virtual EDRAM RTT, UMD ISO/CSO `FileReaderSync` + `ms0:/` OPFS, Async WebCodecs H.264 Prefetch, `sceUtility` Modal, CWCheat, Zero Kirk Keys) · Phase 6 Complete (GBA ARM7TDMI @ 16.78 MHz Reusing `cpu-arm`, Scanline PPU Modes 0–5 `240×160` + LCD Gamma, 4-ch PSG + Dual Direct Sound FIFO, SRAM/EEPROM/Flash/RTC Auto-Detect, Clean-Room HLE BIOS Default + Optional BYO `gba-bios`) · Phase 7 Complete (GB / GBC Sharp SM83 `cpu-sm83`, Scanline/Mid-Line Catch-Up `160×144` DMG/CGB PPU, 4-ch APU + 48 kHz Sinc DRC, MBC1/MBC1M/MBC2/MBC3/MBC30+RTC/MBC5+Rumble/HuC1/MMM01, Game Genie/GameShark Cheats, Clean-Room Instant Fast-Boot Default + Optional BYO `gb-boot`/`gbc-boot`) · Phase 8 Complete (PS1 / PSX MIPS I R3000A + COP2 GTE + PGXP `cpu-mips-r3000a`, Shared `cdrom-drive` `.cue/.bin/.iso/.chd/.m3u` Streaming + Multi-Disc Hot-Swap + XA-ADPCM/CD-DA, 24-ch SPU + Reverb `sound-psx-spu`, `1×–4×` `SHADER_PSX_3D` + PGXP + Bayer Dithering + Virtual VRAM RTT, MDEC, 4P Multitap DualShock + Rumble + Dual `128 KiB` Memory Cards, Clean-Room HLE BIOS Default + Optional `512 KiB` BYO `psx-bios`) · Phase 9 Complete (PC Engine / TurboGrafx-16 / SuperGrafx & CD-ROM² / Super CD-ROM² / Arcade Card HuC6280 `cpu-huc6280` 21-bit MMU + 6-ch Stereo Wavetable PSG/DDA/LFO, HuC6270 VDC + SuperGrafx Dual-VDC/HuC6202 VPC + HuC6260 VCE `256/341/512` px RGB/Composite, Shared `cdrom-drive` `.cue/.bin/.iso/.chd` SCSI + OKI MSM5205 ADPCM + Red Book CD-DA + `2 KiB` `HUBM` BRAM + `2 MiB` Arcade Card DRAM, 4P Multitap + 6-Button Avenue Pad 6, Clean-Room HLE System Card CD Boot Default + Optional BYO `pce-syscard`).
 
 ## Core Principles
 
 1. **Modular Common Resources**: Shared platform contracts for Display (2D + hardware 3D GPU command streams + dual-screen + built-in & custom `.wshader.json` post shaders), Audio (48 kHz high-order 16-tap+ SIMD windowed-Sinc DRC), Input (device-descriptor driven gamepad, analog, keyboard matrix, mouse, touch, mic, responsive neutral virtual controls), Storage (sync in-memory & `FileReaderSync`/OPFS chunk streaming), Firmware slots, SaveStates (`.wstate`), Real-Time Rewind, Deterministic Movies (`.wmov`), Universal Cheat Engine, and `DebugInspector` / TUI.
-2. **Independent System Engines**: Each target system compiles to a single modern `wasm32 + simd128` module loaded dynamically (`wasmulator-nes.wasm`, `wasmulator-msx.wasm`, `wasmulator-snes.wasm`, `wasmulator-nds.wasm`, `wasmulator-psp.wasm`, `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, plus Post-v1 Phases 9–15).
+2. **Independent System Engines**: Each target system compiles to a single modern `wasm32 + simd128` module loaded dynamically (`wasmulator-nes.wasm`, `wasmulator-msx.wasm`, `wasmulator-snes.wasm`, `wasmulator-nds.wasm`, `wasmulator-psp.wasm`, `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, `wasmulator-pce.wasm`, plus Post-v1 Phases 10–15).
 3. **Performance First, Then Accuracy**: Event-driven scheduling, static dispatch in hot loops, Fastmem page tables, WebGPU-first (with WebGL2 fallback) per-system 3D shaders (`1×–4×` scaling), `wasm32 simd128` everywhere, and tiered CPU acceleration (IR block cache → hot-block WASM-JIT for high-clock targets).
 4. **Spec-First & Black-Box Verified**: Dual determinism (pixel bit-exact for 2D; state/audio/`GpuCommandBuffer` bit-exact + PSNR for 3D), single-step CPU test vectors, manifest-fetched open test ROMs (`tests/fetch-suites.toml`), black-box oracle diff (`wasmulator compare`), and a full Terminal TUI (`wasmulator tui`) with optional GDB-stub.
 5. **Strict Copyright & Trademark Hygiene**: MIT license, mandatory `SPDX-License-Identifier: MIT` headers, strict clean-room rules, **zero proprietary cryptographic keys or BIOS/ROMs in Git**, automated pre-commit/CI guards, `cargo-deny`/npm license allowlists, and CycloneDX release SBOMs.
@@ -27,6 +27,7 @@ Every phase must pass 100% of its full v1 scope and performance budget before ad
 | Phase 6 *(Post-v1)* | **GBA** | ARM7TDMI @ 16.78 MHz (reuses `cpu-arm`), scanline PPU Modes 0–5 (`240×160`, affine/windows/blend + LCD gamma), 4-ch PSG + dual Direct Sound FIFO, SRAM/EEPROM/Flash/RTC auto-detect, **clean-room HLE BIOS default + optional BYO `gba-bios`** | ≤ 3.0 ms |
 | Phase 7 *(Post-v1)* | **GB / GBC** | Sharp SM83 (`cpu-sm83`, exact M-cycle timing + CGB double-speed), scanline/mid-line catch-up PPU (`160×144`, DMG palettes + CGB LCD color-correction + HDMA), 4-ch APU, MBC1/MBC1M/MBC2/MBC3/MBC30+RTC/MBC5+Rumble/HuC1/MMM01, **clean-room instant fast-boot default + optional BYO `gb-boot`/`gbc-boot`** | ≤ 2.0 ms |
 | Phase 8 *(Post-v1)* | **PS1 / PSX** | MIPS I R3000A + COP2 GTE + PGXP (`cpu-mips-r3000a`), shared `cdrom-drive` (`.cue`/`.bin`/`.iso`/`.chd` v4–v5 + `.m3u` multi-disc hot-swap + XA-ADPCM/CD-DA), 24-ch SPU + Reverb (`sound-psx-spu`), **`1×–4×` `SHADER_PSX_3D` + PGXP + Bayer dithering + Virtual VRAM RTT**, MDEC, 4P Multitap DualShock + Rumble + dual `128 KiB` Memory Cards, **clean-room HLE BIOS default + optional `512 KiB` BYO `psx-bios`** | ≤ 10.0 ms |
+| Phase 9 *(Post-v1)* | **PC Engine / SuperGrafx / CD-ROM²** | HuC6280 (`cpu-huc6280`, 21-bit MMU + 6-ch stereo wavetable PSG/DDA/LFO), HuC6270 VDC + **SuperGrafx dual-VDC / HuC6202 VPC** + HuC6260 VCE (`256`/`341`/`512` px RGB/Composite), shared `cdrom-drive` (`.cue`/`.bin`/`.iso`/`.chd` SCSI + OKI MSM5205 ADPCM + Red Book CD-DA + `2 KiB` `HUBM` BRAM + `2 MiB` Arcade Card DRAM), 4P Multitap + 6-button Avenue Pad 6, **clean-room HLE System Card CD boot default + optional BYO `pce-syscard`** | ≤ 3.5 ms |
 
 See [`docs/PLAN.md`](docs/PLAN.md) and [`docs/systems/README.md`](docs/systems/README.md) for the full Post-v1 Phase 6–15 expansion roadmap (`gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`, `dc`).
 
@@ -40,7 +41,7 @@ See [`docs/PLAN.md`](docs/PLAN.md) and [`docs/systems/README.md`](docs/systems/R
   - [`docs/architecture/03-storage-and-savestate.md`](docs/architecture/03-storage-and-savestate.md)
   - [`docs/architecture/04-verification-and-oracle.md`](docs/architecture/04-verification-and-oracle.md)
   - [`docs/architecture/05-performance-budget.md`](docs/architecture/05-performance-budget.md)
-- **System Specifications**: [`docs/systems/README.md`](docs/systems/README.md) (`nes.md`, `msx.md`, `snes.md`, `nds.md`, `psp.md`, `gba.md`, `gb.md`, `psx.md`, plus Post-v1 Phases 9–15)
+- **System Specifications**: [`docs/systems/README.md`](docs/systems/README.md) (`nes.md`, `msx.md`, `snes.md`, `nds.md`, `psp.md`, `gba.md`, `gb.md`, `psx.md`, `pce.md`, plus Post-v1 Phases 10–15)
 - **Compliance & Legal Governance**:
   - [`docs/compliance/clean-room.md`](docs/compliance/clean-room.md)
   - [`docs/compliance/license-and-sbom.md`](docs/compliance/license-and-sbom.md)
@@ -66,17 +67,19 @@ npm --prefix apps/web run build:wasm:psp
 npm --prefix apps/web run build:wasm:gba
 npm --prefix apps/web run build:wasm:gb
 npm --prefix apps/web run build:wasm:psx
+npm --prefix apps/web run build:wasm:pce
 npm --prefix apps/web run dev
 ```
 
-### Fetch Open Test Suites & Run Phase 5 PSP / Phase 6 GBA / Phase 7 GB / Phase 8 PSX Verification
+### Fetch Open Test Suites & Run Phase 5 PSP / Phase 6 GBA / Phase 7 GB / Phase 8 PSX / Phase 9 PCE Verification
 
 All open-source CPU vectors and hardware test ROMs/homebrew releases are pinned by SHA-256 in [`tests/fetch-suites.toml`](tests/fetch-suites.toml) and downloaded on demand into git-ignored `local/test-suites/`:
 
 ```bash
 # Fetch & verify PSP (chriopter/psp-graphicsdemo, SandstoneDev/PSPBench, chriopter/pspdx-demo —
-# all unencrypted PSPSDK EBOOT.PBP, zero Kirk keys), GBA (jsmolka/gba-tests), and GB/GBC
-# (SingleStepTests/sm83, Blargg, Mooneye, SameSuite, dmg-acid2, cgb-acid2);
+# all unencrypted PSPSDK EBOOT.PBP, zero Kirk keys), GBA (jsmolka/gba-tests), GB/GBC
+# (SingleStepTests/sm83, Blargg, Mooneye, SameSuite, dmg-acid2, cgb-acid2), and PCE/SuperGrafx/CD-ROM²
+# (SingleStepTests/huc6280 & wdc65c02, yhzmr442 VDC/SGX, David Shadoff Sound/Mouse/Keyboard/CD-Seek, joypad-tester);
 # prior systems use --system nes|msx|snes|nds
 python3 tools/test-fetch/fetch-suites.py --system psp
 python3 tools/test-fetch/fetch-suites.py --system psp --verify-only
@@ -84,8 +87,10 @@ python3 tools/test-fetch/fetch-suites.py --system gb
 python3 tools/test-fetch/fetch-suites.py --system gb --verify-only
 python3 tools/test-fetch/fetch-suites.py --system gba
 python3 tools/test-fetch/fetch-suites.py --system gba --verify-only
+python3 tools/test-fetch/fetch-suites.py --system pce
+python3 tools/test-fetch/fetch-suites.py --system pce --verify-only
 
-# Tier 1: PSP Allegrex/Audio/GE, Shared ARM7TDMI, and SM83 SingleStepTests + engine suites
+# Tier 1: PSP Allegrex/Audio/GE, Shared ARM7TDMI, SM83, PSX R3000A/SPU & PCE HuC6280 SingleStepTests + engine suites
 cargo test -p wasmulator-cpu-mips-allegrex --release
 cargo test -p wasmulator-sound-psp --release
 cargo test -p wasmulator-psp-ge --release
@@ -99,17 +104,45 @@ cargo test -p wasmulator-cpu-mips-r3000a --release
 cargo test -p wasmulator-cdrom-drive --release
 cargo test -p wasmulator-sound-psx-spu --release
 cargo test -p wasmulator-psx --release
+WASMULATOR_HUC6280_TESTS_DIR=local/test-suites/pce/single-step-huc6280/v1 \
+  WASMULATOR_WDC65C02_TESTS_DIR=local/test-suites/pce/single-step-wdc65c02/v1 \
+  cargo test -p wasmulator-cpu-huc6280 --release
+cargo test -p wasmulator-pce --release
 
-# Tier 2: Declarative PSP, GBA, GB/GBC & PSX suites + SaveState/Rewind determinism checks
+# Tier 2: Declarative PSP, GBA, GB/GBC, PSX & PCE suites + SaveState/Rewind determinism checks
 cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/psp.toml
 cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/gb.toml
 cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/gba.toml
 cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/psx.toml
+cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/pce.toml
 ```
 
-### PS1 / PSX, PSP, GBA & GB / GBC CLI, TUI & Benchmark Examples
+### PC Engine / SuperGrafx / CD-ROM², PS1 / PSX, PSP, GBA & GB / GBC CLI, TUI & Benchmark Examples
 
 ```bash
+# Headless PCE / SuperGrafx / CD-ROM² run (Clean-Room HLE System Card CD boot default;
+# optional BYO System Card via --firmware pce-syscard=...; persists 2 KiB HUBM BRAM via --save)
+cargo run --release -p wasmulator-cli -- run --system pce --profile supergrafx \
+  --media local/test-suites/pce/sgx-tests/sg_test.pce \
+  --pce-color-space rgb --pce-pad-mode 6-button --save saves/bram.brm \
+  --frames 180 --dump-frame out/pce-sgx.png --dump-audio out/pce-sgx.wav
+
+# CD-ROM² homebrew boot via clean-room HLE System Card stub (zero proprietary BIOS in Git)
+cargo run --release -p wasmulator-cli -- run --system pce --profile cdrom2 \
+  --media local/test-suites/pce/mouse-test/cd/pce_mouse.cue \
+  --frames 240 --dump-frame out/pce-cd.png
+
+# Full Terminal TUI for PCE / SuperGrafx (auto-detected Kitty / Sixel / Half-Block + HuC6280/MPR0-7/VDC/VCE/PSG/SCSI inspector)
+cargo run --release -p wasmulator-cli -- tui --media local/test-suites/pce/vdc-tests/pce_test.pce
+
+# HuC6280 GDB Remote Serial Protocol server for PCE / SuperGrafx
+cargo run --release -p wasmulator-cli -- debug --media local/test-suites/pce/vdc-tests/pce_test.pce --gdb 127.0.0.1:2345
+
+# Native headless PCE & SuperGrafx throughput benchmarks (Phase 9 CLI budget: >= 15.0x realtime / >= 900 FPS)
+cargo run --release -p wasmulator-cli -- bench --system pce \
+  --media local/test-suites/pce/vdc-tests/pce_test.pce --frames 1200 --warmup 120
+cargo run --release -p wasmulator-cli -- bench --system pce --profile supergrafx \
+  --media local/test-suites/pce/sgx-tests/sg_test.pce --frames 1200 --warmup 120
 # Headless PSX run (Clean-Room HLE BIOS default; optional 512 KiB BYO BIOS via --firmware psx-bios=...;
 # streams .cue/.bin/.iso/.chd/.m3u >64 MiB via FileBlockStorage & persists dual 128 KiB Memory Cards)
 cargo run --release -p wasmulator-cli -- run --system psx \
@@ -169,6 +202,11 @@ cargo run --release -p wasmulator-cli -- bench --system gba \
   --frames 1200 --warmup 120
 ```
 
+> **PC Engine / SuperGrafx / CD-ROM² Clean-Room HLE System Card Default & Optional BYO `pce-syscard`**:
+> - **HuCard, SuperGrafx & Clean-Room HLE CD-ROM² Boot**: Runs `.pce`/`.sgx` HuCards (including 512 B copier strip, 384/768 KiB mirroring, Street Fighter II 2.5 MiB bankswitch, Populous RAM, Ten no Koe Bank) and SuperGrafx dual-VDC + HuC6202 VPC out of the box, plus boots open-source CD-ROM² homebrew discs (`.cue`/`.bin`/`.iso`/`.chd`) via clean-room `$E000..=$E0FF` HLE System Card vectors with **zero proprietary System Card ROM bytes in Git**.
+> - **Optional BYO System Card (`pce-syscard`)**: User-supplied local System Card ROMs (v1.0–v3.0 / Arcade Card, `64–256 KiB`) can optionally be mounted via the browser OPFS firmware manager or CLI (`--firmware pce-syscard=/path/to/syscard3.pce`) for authentic native System Card boot, with instant clean revert to HLE on clear.
+> - **Audio, Storage & Input**: Mixes HuC6280 6-ch stereo wavetable PSG/DDA/LFO + OKI MSM5205 ADPCM + Red Book CD-DA into 48 kHz Sinc DRC, streams `> 64 MiB` optical discs synchronously via `FileBlockStorage` (CLI) / `FileReaderSync` (Web), persists `2 KiB` `HUBM` Backup RAM (Slot 2 / `--save`), and supports 4P Multitap, 2-button & 6-button Avenue Pad 6, Turbo I/II, VCE RGB/Composite color spaces, and authentic 16-sprite/line hardware toggle.
+
 > **PS1 / PSX Clean-Room HLE BIOS Default, Optional BYO `psx-bios` (`512 KiB`) & `.cue`/`.bin`/`.iso`/`.chd` Streaming**:
 > - **Clean-Room HLE BIOS Default & Zero Proprietary BIOS/Keys**: Boots `PS-X EXE` homebrew and ISO9660 `SYSTEM.CNF` discs (`NTSC 59.94 Hz` / `PAL 50.00 Hz` auto-detected) via clean-room `A0`/`B0`/`C0` HLE kernel services with **zero proprietary BIOS dumps or keys in Git**.
 > - **Optional BYO BIOS (`psx-bios`, `512 KiB`)**: User-supplied local `512 KiB` PSX BIOS images can optionally be mounted via the browser OPFS firmware manager or CLI (`--firmware psx-bios=/path/to/psx_bios.bin` / `--bios psx-bios=...`) for full native BIOS execution from `0xBFC0_0000`, with instant clean revert to HLE BIOS on clear.
@@ -195,14 +233,14 @@ cargo run --release -p wasmulator-cli -- bench --system gba \
 
 **wasmulator**는 **MIT 라이선스**와 **엄격한 클린룸 원칙** 아래 Rust로 개발하는 **성능 우선 멀티 플랫폼 에뮬레이터(Web WASM + CLI/TUI)**입니다.
 
-- **현재 진행 현황**: **v1 5개 전 기종(Phase 1~5) 및 Post-v1 Phase 6~8 완료** — **Phase 1(NES 20+ 매퍼)**, **Phase 2(MSX1/2/2+·한국형 2벌식·Y8950/OPL4)**, **Phase 3(SNES 65C816·SPC700·확장칩 9종 전체)**, **Phase 4 & 4.5(NDS 듀얼 CPU·`1×–4×` `SHADER_NDS_3D`·`DISPCAPCNT` Virtual RTT·128B 4P `InputFrame`/`WMOV` v2·선언형 CI 매트릭스)**, **Phase 5(PSP Allegrex MIPS32/FPU/VFPU IR+`simd128` & Stage 2 WASM-JIT·클린룸 HLE `sce*`·`1×–4×` GU 3D `SHADER_PSP_GU`·Virtual EDRAM RTT·UMD ISO/CSO 스트리밍·비동기 WebCodecs·`sceUtility`·CWCheat·Kirk 암호키 0개)**, **Phase 6(GBA ARM7TDMI·Modes 0–5·Direct Sound FIFO·SRAM/EEPROM/Flash/RTC·클린룸 HLE BIOS)**, **Phase 7(GB/GBC Sharp SM83 `cpu-sm83`·`160×144` DMG/CGB 스캔라인/미드라인 PPU·4채널 APU·MBC1/1M/2/3/30+RTC/5+Rumble/HuC1/MMM01·Game Genie/GameShark 치트·클린룸 즉시 부팅 + 선택적 BYO `gb-boot`/`gbc-boot`)**, 그리고 **Phase 8(PS1/PSX MIPS I R3000A + COP2 GTE + PGXP `cpu-mips-r3000a`·공용 광학 드라이브 `cdrom-drive` `.cue/.bin/.iso/.chd/.m3u` 스트리밍 및 멀티디스크 핫스왑·XA-ADPCM/CD-DA·24채널 SPU + 리버브 `sound-psx-spu`·`1×–4×` `SHADER_PSX_3D` + PGXP + Bayer 디더링 + Virtual VRAM RTT·MDEC·4P 멀티탭 DualShock + 진동 + 듀얼 `128 KiB` 메모리카드·클린룸 HLE BIOS 기본 + 선택적 `512 KiB` BYO `psx-bios`)** 완료.
-- **대상 기종 (v1 및 Post-v1 확장, Phase별 단일 엄격 게이트)**: `NES` → `MSX1/2/2+` → `SNES` → `NDS` → **`PSP`(Phase 5 완료)** → **`GBA`(Phase 6 완료)** → **`GB/GBC`(Phase 7 완료)** → **`PS1/PSX`(Phase 8 완료)** → `PC Engine` · `PC-8801` · `Mega Drive`/`SMS` · `X68000` · `PC-9801` · `N64` · `Dreamcast`.
+- **현재 진행 현황**: **v1 5개 전 기종(Phase 1~5) 및 Post-v1 Phase 6~9 완료** — **Phase 1(NES 20+ 매퍼)**, **Phase 2(MSX1/2/2+·한국형 2벌식·Y8950/OPL4)**, **Phase 3(SNES 65C816·SPC700·확장칩 9종 전체)**, **Phase 4 & 4.5(NDS 듀얼 CPU·`1×–4×` `SHADER_NDS_3D`·`DISPCAPCNT` Virtual RTT·128B 4P `InputFrame`/`WMOV` v2·선언형 CI 매트릭스)**, **Phase 5(PSP Allegrex MIPS32/FPU/VFPU IR+`simd128` & Stage 2 WASM-JIT·클린룸 HLE `sce*`·`1×–4×` GU 3D `SHADER_PSP_GU`·Virtual EDRAM RTT·UMD ISO/CSO 스트리밍·비동기 WebCodecs·`sceUtility`·CWCheat·Kirk 암호키 0개)**, **Phase 6(GBA ARM7TDMI·Modes 0–5·Direct Sound FIFO·SRAM/EEPROM/Flash/RTC·클린룸 HLE BIOS)**, **Phase 7(GB/GBC Sharp SM83 `cpu-sm83`·`160×144` DMG/CGB 스캔라인/미드라인 PPU·4채널 APU·MBC1/1M/2/3/30+RTC/5+Rumble/HuC1/MMM01·Game Genie/GameShark 치트·클린룸 즉시 부팅 + 선택적 BYO `gb-boot`/`gbc-boot`)**, **Phase 8(PS1/PSX MIPS I R3000A + COP2 GTE + PGXP `cpu-mips-r3000a`·공용 광학 드라이브 `cdrom-drive` `.cue/.bin/.iso/.chd/.m3u` 스트리밍 및 멀티디스크 핫스왑·XA-ADPCM/CD-DA·24채널 SPU + 리버브 `sound-psx-spu`·`1×–4×` `SHADER_PSX_3D` + PGXP + Bayer 디더링 + Virtual VRAM RTT·MDEC·4P 멀티탭 DualShock + 진동 + 듀얼 `128 KiB` 메모리카드·클린룸 HLE BIOS 기본 + 선택적 `512 KiB` BYO `psx-bios`)**, 그리고 **Phase 9(PC Engine/SuperGrafx/CD-ROM²/Super CD-ROM²/Arcade Card HuC6280 `cpu-huc6280` 21비트 MMU + 6채널 웨이브테이블 PSG/DDA/LFO·HuC6270 VDC + SuperGrafx 듀얼 VDC/HuC6202 VPC + HuC6260 VCE `256/341/512` px RGB/Composite·공용 `cdrom-drive` SCSI + OKI MSM5205 ADPCM + Red Book CD-DA + `2 KiB` `HUBM` BRAM + `2 MiB` Arcade Card DRAM·4P 멀티탭 + 6버튼 Avenue Pad 6·클린룸 HLE System Card CD 부팅 + 선택적 BYO `pce-syscard`)** 완료.
+- **대상 기종 (v1 및 Post-v1 확장, Phase별 단일 엄격 게이트)**: `NES` → `MSX1/2/2+` → `SNES` → `NDS` → **`PSP`(Phase 5 완료)** → **`GBA`(Phase 6 완료)** → **`GB/GBC`(Phase 7 완료)** → **`PS1/PSX`(Phase 8 완료)** → **`PC Engine / SuperGrafx / CD-ROM²`(Phase 9 완료)** → `PC-8801` · `Mega Drive`/`SMS` · `X68000` · `PC-9801` · `N64` · `Dreamcast`.
 - **공통 플랫폼 기능 (v1)**: WebGPU 우선 + WebGL2 폴백(기종 전용 3D 셰이더, 내장 4종 + `.wshader.json` 커스텀 셰이더), SAB + Transferable 이중 모드, 16-tap+ SIMD Sinc 오디오 DRC, 전 기종 실시간 Rewind(Dirty-Page XOR 델타+`lz4`), 결정론적 입력 무비(`.wmov`), 범용 메모리 치트 엔진, 로컬 2P & 중립 SVG 가상 터치 컨트롤러, 풀 터미널 TUI(`wasmulator tui`) + GDB-stub.
 - **저작권·상표권 엄수**: 저장소에 상용 ROM, BIOS, 폰트, 암호화 키(PSP Kirk / NDS Blowfish)를 일절 포함하지 않으며, 모든 소스 파일의 `SPDX-License-Identifier: MIT` 헤더와 `cargo-deny`/npm 허용 라이선스·CycloneDX SBOM을 자동 검수합니다.
 
 ## Legal Disclaimer
 
-**wasmulator** is an independent, clean-room software project and is not affiliated with, endorsed by, or sponsored by any hardware manufacturer or game publisher. All system names (such as NES, SNES, MSX, NDS, PSP, GBA, GB/GBC, and PS1/PSX) are used solely for descriptive compatibility identification and remain the trademarks of their respective owners. This repository contains **no commercial game ROMs, disc images, proprietary BIOS/firmware files, cryptographic keys, or copyrighted third-party assets**.
+**wasmulator** is an independent, clean-room software project and is not affiliated with, endorsed by, or sponsored by any hardware manufacturer or game publisher. All system names (such as NES, SNES, MSX, NDS, PSP, GBA, GB/GBC, PS1/PSX, and PC Engine / TurboGrafx-16 / SuperGrafx) are used solely for descriptive compatibility identification and remain the trademarks of their respective owners. This repository contains **no commercial game ROMs, disc images, proprietary BIOS/firmware files, cryptographic keys, or copyrighted third-party assets**.
 
 ## License
 

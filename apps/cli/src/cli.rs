@@ -46,21 +46,22 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`).
     #[arg(long)]
     pub system: Option<String>,
 
     /// Path to ROM / disc / cartridge image (repeatable; accepts `<path>` or `<slot>=<path>`,
     /// e.g. `--media game.sfc --media 1=game.srm`, `--media game.nds --media 1=game.sav`,
     /// `--media game.iso --media 1=ms0.img`, `--media game.gba --media 1=game.sav`,
-    /// `--media game.gb --media 1=game.sav`, or `--media game.chd --media 1=mc0.mcr --media 2=mc1.mcr`).
+    /// `--media game.gb --media 1=game.sav`, `--media game.chd --media 1=mc0.mcr --media 2=mc1.mcr`,
+    /// or `--media game.pce --media 2=bram.brm`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     #[arg(long)]
     pub media: Vec<String>,
 
-    /// Optional writable Save / Memory Stick / PSX Memory Card 1 file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1; auto-flushed on exit).
+    /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -95,11 +96,11 @@ pub struct RunArgs {
     /// Optional BYO coprocessor/system firmware image (repeatable, e.g. `snes-dsp1=dsp1.bin`,
     /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`,
     /// `psp-font=font.pgf`, `gba-bios=gba_bios.bin`, `gb-boot=dmg_boot.bin`, `gbc-boot=cgb_boot.bin`,
-    /// `psx-bios=psx_bios.bin`).
+    /// `psx-bios=psx_bios.bin`, `pce-syscard=syscard3.pce`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; GB/GBC: `auto`, `dmg`, `cgb`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; GB/GBC: `auto`, `dmg`, `cgb`; PCE: `auto`, `pce`, `supergrafx`, `cdrom2`, `super-cdrom2`, `arcade-card`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -196,6 +197,30 @@ pub struct RunArgs {
     /// PSX SIO0 controller mode (`digital` or `dualshock`; defaults to `dualshock`).
     #[arg(long)]
     pub psx_controller: Option<String>,
+
+    /// PC Engine HuC6260 VCE color space (`rgb` or `composite`; defaults to `rgb`).
+    #[arg(long)]
+    pub pce_color_space: Option<String>,
+
+    /// Enable or disable authentic 16-sprite/scanline HuC6270 hardware limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub pce_sprite_limit: Option<bool>,
+
+    /// Disable authentic 16-sprite/scanline HuC6270 limit (reduces sprite flicker).
+    #[arg(long, default_value_t = false, conflicts_with = "pce_sprite_limit")]
+    pub no_pce_sprite_limit: bool,
+
+    /// PC Engine controller pad mode (`2-button` or `6-button`; defaults to `2-button`).
+    #[arg(long)]
+    pub pce_pad_mode: Option<String>,
+
+    /// Enable Turbo rapid-fire switch for PC Engine Button I.
+    #[arg(long, default_value_t = false)]
+    pub pce_turbo_i: bool,
+
+    /// Enable Turbo rapid-fire switch for PC Engine Button II.
+    #[arg(long, default_value_t = false)]
+    pub pce_turbo_ii: bool,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -399,6 +424,30 @@ pub struct BenchArgs {
     #[arg(long)]
     pub psx_controller: Option<String>,
 
+    /// PC Engine HuC6260 VCE color space (`rgb` or `composite`; defaults to `rgb`).
+    #[arg(long)]
+    pub pce_color_space: Option<String>,
+
+    /// Enable or disable authentic 16-sprite/scanline HuC6270 hardware limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub pce_sprite_limit: Option<bool>,
+
+    /// Disable authentic 16-sprite/scanline HuC6270 limit (reduces sprite flicker).
+    #[arg(long, default_value_t = false, conflicts_with = "pce_sprite_limit")]
+    pub no_pce_sprite_limit: bool,
+
+    /// PC Engine controller pad mode (`2-button` or `6-button`; defaults to `2-button`).
+    #[arg(long)]
+    pub pce_pad_mode: Option<String>,
+
+    /// Enable Turbo rapid-fire switch for PC Engine Button I.
+    #[arg(long, default_value_t = false)]
+    pub pce_turbo_i: bool,
+
+    /// Enable Turbo rapid-fire switch for PC Engine Button II.
+    #[arg(long, default_value_t = false)]
+    pub pce_turbo_ii: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -452,6 +501,12 @@ impl Default for BenchArgs {
             psx_dither: None,
             no_psx_dither: false,
             psx_controller: None,
+            pce_color_space: None,
+            pce_sprite_limit: None,
+            no_pce_sprite_limit: false,
+            pce_pad_mode: None,
+            pce_turbo_i: false,
+            pce_turbo_ii: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -661,6 +716,30 @@ pub struct DebugArgs {
     #[arg(long)]
     pub psx_controller: Option<String>,
 
+    /// PC Engine HuC6260 VCE color space (`rgb` or `composite`; defaults to `rgb`).
+    #[arg(long)]
+    pub pce_color_space: Option<String>,
+
+    /// Enable or disable authentic 16-sprite/scanline HuC6270 hardware limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub pce_sprite_limit: Option<bool>,
+
+    /// Disable authentic 16-sprite/scanline HuC6270 limit (reduces sprite flicker).
+    #[arg(long, default_value_t = false, conflicts_with = "pce_sprite_limit")]
+    pub no_pce_sprite_limit: bool,
+
+    /// PC Engine controller pad mode (`2-button` or `6-button`; defaults to `2-button`).
+    #[arg(long)]
+    pub pce_pad_mode: Option<String>,
+
+    /// Enable Turbo rapid-fire switch for PC Engine Button I.
+    #[arg(long, default_value_t = false)]
+    pub pce_turbo_i: bool,
+
+    /// Enable Turbo rapid-fire switch for PC Engine Button II.
+    #[arg(long, default_value_t = false)]
+    pub pce_turbo_ii: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -828,6 +907,30 @@ pub struct TuiArgs {
     #[arg(long)]
     pub psx_controller: Option<String>,
 
+    /// PC Engine HuC6260 VCE color space (`rgb` or `composite`; defaults to `rgb`).
+    #[arg(long)]
+    pub pce_color_space: Option<String>,
+
+    /// Enable or disable authentic 16-sprite/scanline HuC6270 hardware limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub pce_sprite_limit: Option<bool>,
+
+    /// Disable authentic 16-sprite/scanline HuC6270 limit (reduces sprite flicker).
+    #[arg(long, default_value_t = false, conflicts_with = "pce_sprite_limit")]
+    pub no_pce_sprite_limit: bool,
+
+    /// PC Engine controller pad mode (`2-button` or `6-button`; defaults to `2-button`).
+    #[arg(long)]
+    pub pce_pad_mode: Option<String>,
+
+    /// Enable Turbo rapid-fire switch for PC Engine Button I.
+    #[arg(long, default_value_t = false)]
+    pub pce_turbo_i: bool,
+
+    /// Enable Turbo rapid-fire switch for PC Engine Button II.
+    #[arg(long, default_value_t = false)]
+    pub pce_turbo_ii: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -963,6 +1066,8 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         Some(SystemId::Gba)
     } else if ext.eq_ignore_ascii_case("gb") || ext.eq_ignore_ascii_case("gbc") {
         Some(SystemId::Gb)
+    } else if ext.eq_ignore_ascii_case("pce") || ext.eq_ignore_ascii_case("sgx") {
+        Some(SystemId::Pce)
     } else {
         None
     }
@@ -1001,7 +1106,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx)",
     )))
 }
 
@@ -1190,6 +1295,47 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((slot_id, path));
+        } else if system == SystemId::Pce
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("cue")
+                    || e.eq_ignore_ascii_case("bin")
+                    || e.eq_ignore_ascii_case("iso")
+                    || e.eq_ignore_ascii_case("chd")
+            })
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else if system == SystemId::Pce
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("brm") || e.eq_ignore_ascii_case("sav"))
+        {
+            if extra.iter().any(|&(s, _)| s == 2) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 2 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((2, path));
+        } else if system == SystemId::Pce
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pce") || e.eq_ignore_ascii_case("sgx"))
+        {
+            if extra.iter().any(|&(s, _)| s == 0) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 0 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((0, path));
         } else {
             return Err(CliError::InvalidArgument(format!(
                 "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
@@ -1199,13 +1345,14 @@ pub fn collect_all_media_slots(
     }
 
     if let Some(save_path) = save {
-        if extra.iter().any(|&(s, _)| s == 1) {
+        let save_slot = if system == SystemId::Pce { 2 } else { 1 };
+        if extra.iter().any(|&(s, _)| s == save_slot) {
             return Err(CliError::InvalidArgument(format!(
-                "media slot 1 specified multiple times (conflict with --save '{}')",
+                "media slot {save_slot} specified multiple times (conflict with --save '{}')",
                 save_path.display()
             )));
         }
-        extra.push((1, save_path.clone()));
+        extra.push((save_slot, save_path.clone()));
     }
 
     for (slot_id, path) in collect_extra_media_slots(cart_b, floppy_a, floppy_b, cassette) {
@@ -1822,11 +1969,127 @@ mod tests {
         assert_eq!(parse_system_id("PSX").unwrap(), SystemId::Psx);
         assert_eq!(parse_system_id("pce").unwrap(), SystemId::Pce);
         assert_eq!(parse_system_id("PCE").unwrap(), SystemId::Pce);
-        let err = parse_system_id("pc88").unwrap_err().to_string();
+        let err = parse_system_id("md").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
         assert!(err.contains("pce"), "error should list pce: {err}");
+    }
+
+    #[test]
+    fn infers_pce_system_and_parses_pce_flags() {
+        for sample in ["game.pce", "GAME.PCE", "sg_demo.sgx", "SG_DEMO.SGX"] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Pce),
+                "expected SystemId::Pce for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Pce
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "game.pce",
+            "--save",
+            "bram.brm",
+            "--profile",
+            "supergrafx",
+            "--firmware",
+            "pce-syscard=syscard3.pce",
+            "--pce-color-space",
+            "composite",
+            "--no-pce-sprite-limit",
+            "--pce-pad-mode",
+            "6-button",
+            "--pce-turbo-i",
+            "--pce-turbo-ii",
+            "--frames",
+            "10",
+        ])
+        .unwrap();
+        let Command::Run(pce_run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(pce_run.system.is_none());
+        assert_eq!(pce_run.profile.as_deref(), Some("supergrafx"));
+        assert_eq!(pce_run.pce_color_space.as_deref(), Some("composite"));
+        assert_eq!(
+            resolve_bool_override(pce_run.pce_sprite_limit, pce_run.no_pce_sprite_limit),
+            Some(false)
+        );
+        assert_eq!(pce_run.pce_pad_mode.as_deref(), Some("6-button"));
+        assert!(pce_run.pce_turbo_i);
+        assert!(pce_run.pce_turbo_ii);
+        assert_eq!(
+            pce_run.firmware,
+            vec![String::from("pce-syscard=syscard3.pce")]
+        );
+        let (primary, extra) = collect_all_media_slots(
+            SystemId::Pce,
+            &pce_run.media,
+            pce_run.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(primary, Some(PathBuf::from("game.pce")));
+        // PCE BRAM `--save` routes to Slot 2!
+        assert_eq!(extra, vec![(2, PathBuf::from("bram.brm"))]);
+
+        // HuCard + CD-ROM² disc + BRAM multi-slot routing
+        let (p2, e2) = collect_all_media_slots(
+            SystemId::Pce,
+            &[
+                String::from("hucard.pce"),
+                String::from("disc.cue"),
+                String::from("save.brm"),
+            ],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p2, Some(PathBuf::from("hucard.pce")));
+        assert_eq!(
+            e2,
+            vec![
+                (1, PathBuf::from("disc.cue")),
+                (2, PathBuf::from("save.brm"))
+            ]
+        );
+
+        // PCE bench, debug, and tui parse flags cleanly
+        let bench_cli = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "pce",
+            "--profile",
+            "arcade-card",
+            "--pce-color-space",
+            "rgb",
+            "--pce-sprite-limit=false",
+            "--pce-pad-mode",
+            "6-button",
+        ])
+        .unwrap();
+        let Command::Bench(pce_bench) = bench_cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(pce_bench.system.as_deref(), Some("pce"));
+        assert_eq!(pce_bench.profile.as_deref(), Some("arcade-card"));
+        assert_eq!(pce_bench.pce_color_space.as_deref(), Some("rgb"));
+        assert_eq!(pce_bench.pce_sprite_limit, Some(false));
+        assert_eq!(pce_bench.pce_pad_mode.as_deref(), Some("6-button"));
     }
 
     #[test]

@@ -945,8 +945,8 @@ mod tests {
             SystemId::Psx
         );
 
-        // Reserved system IDs (10..=16) remain rejected in WMOV headers.
-        for reserved in [10u16, 16] {
+        // Reserved system IDs (11..=16) remain rejected in WMOV headers.
+        for reserved in [11u16, 16] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1022,8 +1022,8 @@ mod tests {
         assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[2], 0);
         assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[3], 0);
 
-        // Reserved system IDs (`10..=16`) remain rejected in WMOV headers.
-        for reserved in [10u16, 12, 16] {
+        // Reserved system IDs (`11..=16`) remain rejected in WMOV headers.
+        for reserved in [11u16, 12, 16] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(

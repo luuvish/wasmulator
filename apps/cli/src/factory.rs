@@ -6,8 +6,10 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(feature = "sys-psx", feature = "sys-pce"))]
+use wasmulator_cdrom_drive::parse_cue;
 #[cfg(feature = "sys-psx")]
-use wasmulator_cdrom_drive::{parse_cue, parse_m3u, OpenedDisc};
+use wasmulator_cdrom_drive::{parse_m3u, OpenedDisc};
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
@@ -26,6 +28,11 @@ use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
 use wasmulator_nds::{crc16_nds, NdsConfig, NdsMachine, NDS_HEADER_BYTES};
 #[cfg(feature = "sys-nes")]
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
+#[cfg(feature = "sys-pce")]
+use wasmulator_pce::{
+    PceColorSpace, PceConfig, PceHardwareProfile, PceMachine, PcePadConfig, PcePadMode,
+    PceVideoOptions,
+};
 #[cfg(feature = "sys-psp")]
 use wasmulator_psp::{PspConfig, PspMachine};
 #[cfg(feature = "sys-psx")]
@@ -124,13 +131,26 @@ pub(crate) mod psx_firmware_ids {
     pub const BIOS: &str = "psx-bios";
 }
 
+#[allow(dead_code)]
+pub(crate) mod pce_media_slots {
+    pub const HUCARD: u8 = 0;
+    pub const CDROM_DISC: u8 = 1;
+    pub const BRAM: u8 = 2;
+}
+
+#[allow(dead_code)]
+pub(crate) mod pce_firmware_ids {
+    pub const PCE_SYSCARD: &str = "pce-syscard";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
     feature = "sys-psp",
     feature = "sys-gba",
     feature = "sys-gb",
-    feature = "sys-psx"
+    feature = "sys-psx",
+    feature = "sys-pce"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -218,6 +238,15 @@ const _: () = {
     assert!(const_str_eq(psx_firmware_ids::BIOS, fw::BIOS));
 };
 
+#[cfg(feature = "sys-pce")]
+const _: () = {
+    use wasmulator_pce::profile::{firmware_ids as fw, media_slots as slots};
+    assert!(pce_media_slots::HUCARD == slots::HUCARD);
+    assert!(pce_media_slots::CDROM_DISC == slots::CDROM_DISC);
+    assert!(pce_media_slots::BRAM == slots::BRAM);
+    assert!(const_str_eq(pce_firmware_ids::PCE_SYSCARD, fw::PCE_SYSCARD));
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -226,7 +255,8 @@ const _: () = {
     feature = "sys-psp",
     feature = "sys-gba",
     feature = "sys-gb",
-    feature = "sys-psx"
+    feature = "sys-psx",
+    feature = "sys-pce"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -696,6 +726,17 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
             SystemId::Psx if ext.eq_ignore_ascii_case("mc1") => {
                 return psx_media_slots::MC1;
             }
+            SystemId::Pce
+                if ext.eq_ignore_ascii_case("cue")
+                    || ext.eq_ignore_ascii_case("bin")
+                    || ext.eq_ignore_ascii_case("iso")
+                    || ext.eq_ignore_ascii_case("chd") =>
+            {
+                return pce_media_slots::CDROM_DISC;
+            }
+            SystemId::Pce if ext.eq_ignore_ascii_case("brm") || ext.eq_ignore_ascii_case("sav") => {
+                return pce_media_slots::BRAM;
+            }
             _ => {}
         }
     }
@@ -839,6 +880,14 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Pce => match lowered.as_str() {
+            "pce-syscard" | "pce_syscard" | "syscard" | "sys-card" | "sys_card" | "pce-bios"
+            | "pce_bios" | "bios" => String::from(pce_firmware_ids::PCE_SYSCARD),
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(pce_firmware_ids::PCE_SYSCARD)
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -888,10 +937,20 @@ pub struct MachineLaunchConfig {
     pub psx_dither: Option<bool>,
     /// Optional PSX SIO0 controller mode (`digital` or `dualshock`; defaults to `dualshock`).
     pub psx_controller: Option<String>,
+    /// Optional PCE HuC6260 VCE color space (`rgb` or `composite`; defaults to `rgb`).
+    pub pce_color_space: Option<String>,
+    /// Optional PCE authentic 16-sprite/scanline HuC6270 limit override (`None` defaults to `true`).
+    pub pce_sprite_limit: Option<bool>,
+    /// Optional PCE pad mode (`2-button` or `6-button`; defaults to `2-button`).
+    pub pce_pad_mode: Option<String>,
+    /// Enable PCE Button I Turbo rapid-fire switch.
+    pub pce_turbo_i: bool,
+    /// Enable PCE Button II Turbo rapid-fire switch.
+    pub pce_turbo_ii: bool,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
-    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`, and
-    /// PSX `mc0`/`mc1` `.mcr` flush back to disk. Set to `false` in `test-suite` runs so shared
-    /// test fixtures are never mutated on disk.
+    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
+    /// PSX `mc0`/`mc1` `.mcr`, and PCE 2 KiB BRAM `.brm` flush back to disk. Set to `false` in
+    /// `test-suite` runs so shared test fixtures are never mutated on disk.
     pub writable_file_backing: bool,
 }
 
@@ -923,6 +982,11 @@ impl MachineLaunchConfig {
             psx_pgxp: None,
             psx_dither: None,
             psx_controller: None,
+            pce_color_space: None,
+            pce_sprite_limit: None,
+            pce_pad_mode: None,
+            pce_turbo_i: false,
+            pce_turbo_ii: false,
             writable_file_backing: true,
         }
     }
@@ -1203,21 +1267,72 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Psx, "sys-psx"))
                 }
             }
+            SystemId::Pce => {
+                #[cfg(feature = "sys-pce")]
+                {
+                    let profile = match config.profile.as_deref() {
+                        None => PceHardwareProfile::Auto,
+                        Some(raw) => PceHardwareProfile::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown PCE profile '{raw}' (expected one of: auto, pce, supergrafx, cdrom2, super-cdrom2, arcade-card)"
+                            ))
+                        })?,
+                    };
+                    let color_space = match config.pce_color_space.as_deref() {
+                        None => PceColorSpace::Rgb,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "rgb" => PceColorSpace::Rgb,
+                            "composite" | "ntsc" => PceColorSpace::Composite,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown PCE color space '{raw}' (expected one of: rgb, composite)"
+                                )));
+                            }
+                        },
+                    };
+                    let pad_mode = match config.pce_pad_mode.as_deref() {
+                        None => PcePadMode::TwoButton,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "2-button" | "2btn" | "2" | "standard" => PcePadMode::TwoButton,
+                            "6-button" | "6btn" | "avenue6" | "6" => PcePadMode::SixButton,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown PCE pad mode '{raw}' (expected one of: 2-button, 6-button)"
+                                )));
+                            }
+                        },
+                    };
+                    let pce_cfg = PceConfig {
+                        profile,
+                        video: PceVideoOptions {
+                            color_space,
+                            sprite_limit: config.pce_sprite_limit.unwrap_or(true),
+                        },
+                        pad: PcePadConfig {
+                            mode: pad_mode,
+                            turbo_i: config.pce_turbo_i,
+                            turbo_ii: config.pce_turbo_ii,
+                        },
+                    };
+                    Ok(Box::new(PceMachine::with_config(pce_cfg)))
+                }
+                #[cfg(not(feature = "sys-pce"))]
+                {
+                    Err(disabled_system_error(SystemId::Pce, "sys-pce"))
+                }
+            }
             SystemId::Pc88 => Err(CliError::UnsupportedSystem(String::from(
                 "system 'pc88' is not wired into wasmulator-cli yet",
-            ))),
-            SystemId::Pce => Err(CliError::UnsupportedSystem(String::from(
-                "system 'pce' is scheduled for Phase 9 Wave 2 CLI integration",
             ))),
         }
     }
 }
 
-/// Opens a read-only streaming [`BlockStorage`] for PSX optical discs / executables:
+/// Opens a read-only streaming [`BlockStorage`] for optical discs / executables:
 /// always streams via [`FileBlockStorage`] (wrapping in a 64 KiB `LruBlockCache` when
 /// `> 64 MiB`) so 700 MiB+ CD-ROM images mount instantaneously with zero full-file RAM copy.
-#[cfg(feature = "sys-psx")]
-fn open_psx_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliError> {
+#[cfg(any(feature = "sys-psx", feature = "sys-pce"))]
+fn open_optical_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliError> {
     let fbs = FileBlockStorage::open_read_only(path)?;
     if fbs.len() > SMALL_MEDIA_RAM_THRESHOLD {
         Ok(Box::new(LruBlockCache::new(
@@ -1227,6 +1342,65 @@ fn open_psx_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliErro
     } else {
         Ok(Box::new(fbs))
     }
+}
+
+/// Resolves a `.cue` `FILE "<name>"` path against `base_dir` with case-insensitive fallback
+/// so `.cue` sheets referencing e.g. `Seektest2.iso` vs `seektest2.iso` work on Linux & macOS.
+#[cfg(any(feature = "sys-psx", feature = "sys-pce"))]
+fn resolve_cue_track_path(base_dir: &Path, filename: &str) -> PathBuf {
+    let exact = base_dir.join(filename);
+    if exact.is_file() {
+        return exact;
+    }
+    let leaf = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    if let Ok(entries) = fs::read_dir(base_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.eq_ignore_ascii_case(leaf) {
+                    return entry.path();
+                }
+            }
+        }
+    }
+    exact
+}
+
+/// Mounts a PCE CD-ROM² disc path (`.cue`, `.chd`, `.iso`, `.bin`) via streaming [`FileBlockStorage`].
+#[cfg(feature = "sys-pce")]
+fn mount_pce_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cue" {
+        let cue_text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&cue_text).map_err(|e| {
+            CliError::InvalidArgument(format!("invalid .cue sheet '{}': {e}", path.display()))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+        for cue_file in &sheet.files {
+            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
+            files.push(open_optical_stream_storage(&file_path)?);
+        }
+        let pce = machine
+            .as_any_mut()
+            .downcast_mut::<PceMachine>()
+            .ok_or_else(|| {
+                CliError::InvalidArgument(String::from(
+                    ".cue mounting requires a PceMachine instance",
+                ))
+            })?;
+        pce.mount_cue_disc(&cue_text, files)?;
+        return Ok(());
+    }
+    let storage = open_optical_stream_storage(path)?;
+    machine.mount_media(pce_media_slots::CDROM_DISC, storage)?;
+    Ok(())
 }
 
 /// Opens a single PSX disc entry (`.cue`, `.chd`, `.iso`, `.bin`) as a boxed [`OpenedDisc`].
@@ -1247,15 +1421,15 @@ fn open_psx_optical_entry(
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
         for cue_file in &sheet.files {
-            let file_path = base_dir.join(&cue_file.filename);
-            files.push(open_psx_stream_storage(&file_path)?);
+            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
+            files.push(open_optical_stream_storage(&file_path)?);
         }
         let opened = OpenedDisc::open_cue(&cue_text, files).map_err(|e| {
             CliError::InvalidArgument(format!("failed to open .cue '{}': {e}", path.display()))
         })?;
         Ok(Box::new(opened))
     } else {
-        let storage = open_psx_stream_storage(path)?;
+        let storage = open_optical_stream_storage(path)?;
         let opened = OpenedDisc::open_auto(storage).map_err(|e| {
             CliError::InvalidArgument(format!("failed to open disc '{}': {e}", path.display()))
         })?;
@@ -1280,8 +1454,8 @@ fn mount_psx_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), 
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
         for cue_file in &sheet.files {
-            let file_path = base_dir.join(&cue_file.filename);
-            files.push(open_psx_stream_storage(&file_path)?);
+            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
+            files.push(open_optical_stream_storage(&file_path)?);
         }
         let psx = machine
             .as_any_mut()
@@ -1313,7 +1487,7 @@ fn mount_psx_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), 
         }
         return Ok(());
     }
-    let storage = open_psx_stream_storage(path)?;
+    let storage = open_optical_stream_storage(path)?;
     machine.mount_media(psx_media_slots::DISC, storage)?;
     Ok(())
 }
@@ -1444,6 +1618,22 @@ pub fn mount_launch_assets(
         if config.system == SystemId::Psx
             && (slot_id == psx_media_slots::MC0 || slot_id == psx_media_slots::MC1)
         {
+            let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
+        if config.system == SystemId::Pce && slot_id == pce_media_slots::CDROM_DISC {
+            #[cfg(feature = "sys-pce")]
+            {
+                mount_pce_disc_path(machine, path)?;
+                continue;
+            }
+            #[cfg(not(feature = "sys-pce"))]
+            {
+                return Err(disabled_system_error(SystemId::Pce, "sys-pce"));
+            }
+        }
+        if config.system == SystemId::Pce && slot_id == pce_media_slots::BRAM {
             let storage = open_growable_save_storage(path, config.writable_file_backing)?;
             machine.mount_media(slot_id, storage)?;
             continue;
@@ -2263,6 +2453,99 @@ pub fn build_gb_bench_smoke_rom() -> Vec<u8> {
     rom
 }
 
+/// Builds a clean-room synthetic 32 KiB HuC6280 `.pce` HuCard smoke ROM used as a fallback by
+/// `wasmulator bench --system pce` when no external `--media` HuCard or CD disc is supplied.
+///
+/// Exercises HuC6280 7.16 MHz (`CSH`), MPR mapping, HuC6260 VCE 9-bit palette upload,
+/// HuC6270 VDC BG tile + tilemap + VBlank IRQ scrolling (`BXR`), and HuC6280 6-ch PSG tone.
+#[cfg(feature = "sys-pce")]
+pub fn build_pce_bench_smoke_rom() -> Vec<u8> {
+    let mut rom = vec![0xEAu8; 0x8000]; // 4 × 8 KiB banks (bank 0 mapped at $E000..$FFFF)
+                                        // Reset vector at $FFFE -> $E000, IRQ1 (VDC VBlank) at $FFF8 -> $E200
+    rom[0x1FFE..0x2000].copy_from_slice(&0xE000u16.to_le_bytes());
+    rom[0x1FF8..0x1FFA].copy_from_slice(&0xE200u16.to_le_bytes());
+    // Default RTI for IRQ2/TIQ/NMI at $E240
+    for vec_off in [0x1FF6, 0x1FFA, 0x1FFC] {
+        rom[vec_off..vec_off + 2].copy_from_slice(&0xE240u16.to_le_bytes());
+    }
+    rom[0x0240] = 0x40; // RTI
+
+    #[rustfmt::skip]
+    let reset_code: &[u8] = &[
+        0x78,                   // SEI
+        0xD4,                   // CSH (7.16 MHz high-speed mode)
+        0xA9, 0xFF, 0x53, 0x01, // TAM #$01 (MPR0 = $FF hardware I/O)
+        0xA9, 0xF8, 0x53, 0x02, // TAM #$02 (MPR1 = $F8 8 KiB Work RAM at $2000)
+        0xA2, 0xFF, 0x9A,       // LDX #$FF; TXS
+        // VCE: 5.37 MHz (256px), upload 4 colors to CRAM index 0..3
+        0x03, 0x00,             // ST0 #0 (VDC MAWR)
+        0x9C, 0x00, 0x04,       // STZ VCE CR ($0400)
+        0x9C, 0x02, 0x04,       // STZ VCE CTA lo
+        0x9C, 0x03, 0x04,       // STZ VCE CTA hi
+        // Color 0: dark blue (GRB 0,0,3 -> 0x0003)
+        0xA9, 0x03, 0x8D, 0x04, 0x04, 0x9C, 0x05, 0x04,
+        // Color 1: bright green (GRB 7,0,0 -> 0x01C0)
+        0xA9, 0xC0, 0x8D, 0x04, 0x04, 0xA9, 0x01, 0x8D, 0x05, 0x04,
+        // Color 2: orange/gold (GRB 5,7,1 -> 0x0179)
+        0xA9, 0x79, 0x8D, 0x04, 0x04, 0xA9, 0x01, 0x8D, 0x05, 0x04,
+        // Color 3: white (GRB 7,7,7 -> 0x01FF)
+        0xA9, 0xFF, 0x8D, 0x04, 0x04, 0xA9, 0x01, 0x8D, 0x05, 0x04,
+        // VDC MWR = 32x32 tilemap ($0000), MAWR = $1000 (tile #256 at $1000..$100F)
+        0x03, 0x09, 0x13, 0x00, 0x23, 0x00, // ST0 #9; ST1 #0; ST2 #0
+        0x03, 0x00, 0x13, 0x00, 0x23, 0x10, // ST0 #0; ST1 #$00; ST2 #$10 (MAWR=$1000)
+        0x03, 0x02,                         // ST0 #2 (VWR)
+        // Write 16-word (32-byte) 4bpp checkerboard tile at VRAM $1000
+        0xA2, 0x08,                         // LDX #8
+        0x13, 0xF0, 0x23, 0x0F,             // plane 0/1 row
+        0xCA, 0xD0, 0xFA,                   // DEX; BNE -6
+        0xA2, 0x08,                         // LDX #8
+        0x13, 0xAA, 0x23, 0x55,             // plane 2/3 row
+        0xCA, 0xD0, 0xFA,                   // DEX; BNE -6
+        // Fill first 256 BAT entries at VRAM $0000 with tile #$0100 (palette 0)
+        0x03, 0x00, 0x13, 0x00, 0x23, 0x00, // MAWR = $0000
+        0x03, 0x02,                         // VWR
+        0xA2, 0x00,                         // LDX #0 (256 iterations)
+        0x13, 0x00, 0x23, 0x01,             // BAT word = $0100
+        0xCA, 0xD0, 0xFA,                   // DEX; BNE -6
+        // Configure HuC6280 PSG channel 0 subtle wavetable tone
+        0x9C, 0x00, 0x08,                   // PSG select ch 0
+        0xA9, 0xFF, 0x8D, 0x01, 0x08,       // PSG main balance = max L/R
+        0xA9, 0x70, 0x8D, 0x02, 0x08,       // freq lo
+        0xA9, 0x01, 0x8D, 0x03, 0x08,       // freq hi
+        0xA9, 0xFF, 0x8D, 0x05, 0x08,       // ch balance
+        0xA2, 0x10,                         // 16 high + 16 low square samples
+        0xA9, 0x18, 0x8D, 0x06, 0x08, 0xCA, 0xD0, 0xF8,
+        0xA2, 0x10,
+        0xA9, 0x08, 0x8D, 0x06, 0x08, 0xCA, 0xD0, 0xF8,
+        0xA9, 0x90, 0x8D, 0x04, 0x08,       // ch0 on, vol = 16
+        // Enable VDC BG + VBlank IRQ (CR = $0088) and unmask IRQ1 ($1402 = $00)
+        0x03, 0x05, 0x13, 0x88, 0x23, 0x00, // VDC CR = BG_ENABLE | VBLANK_IRQ
+        0x9C, 0x02, 0x14,                   // IRQ disable mask = 0
+        0x9C, 0x10, 0x20,                   // STZ $2010 (frame counter)
+        0x58,                               // CLI
+        // Idle wait loop
+        0xEA,                               // NOP
+        0x80, 0xFD,                         // BRA -3
+    ];
+    rom[0x0000..reset_code.len()].copy_from_slice(reset_code);
+
+    // IRQ1 (VDC VBlank) handler at $E200: ack VDC status, bump $2010, scroll BXR
+    #[rustfmt::skip]
+    let irq1_code: &[u8] = &[
+        0x48,                   // PHA
+        0xAD, 0x00, 0x00,       // LDA $0000 (ack VDC status)
+        0xEE, 0x10, 0x20,       // INC $2010
+        0x03, 0x07,             // ST0 #7 (BXR)
+        0xAD, 0x10, 0x20,       // LDA $2010
+        0x8D, 0x02, 0x00,       // STA VDC data lo
+        0x9C, 0x03, 0x00,       // STZ VDC data hi
+        0x68,                   // PLA
+        0x40,                   // RTI
+    ];
+    rom[0x0200..0x0200 + irq1_code.len()].copy_from_slice(irq1_code);
+    rom
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3014,6 +3297,7 @@ mod tests {
             (SystemId::Gba, cfg!(feature = "sys-gba"), "sys-gba"),
             (SystemId::Gb, cfg!(feature = "sys-gb"), "sys-gb"),
             (SystemId::Psx, cfg!(feature = "sys-psx"), "sys-psx"),
+            (SystemId::Pce, cfg!(feature = "sys-pce"), "sys-pce"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);
@@ -3037,16 +3321,94 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sys-pce")]
     #[test]
-    fn factory_handles_pce_stub_and_raw_cheats_cleanly() {
+    fn pce_factory_options_cheats_firmware_and_smoke_rom() {
         let factory = DefaultMachineFactory;
-        let cfg = MachineLaunchConfig::new(SystemId::Pce, None);
-        let err = factory
-            .create(&cfg)
-            .err()
-            .expect("PCE CLI wiring belongs to Phase 9 Wave 2");
-        assert!(matches!(err, CliError::UnsupportedSystem(_)));
+        let mut cfg = MachineLaunchConfig::new(SystemId::Pce, None);
+        cfg.profile = Some(String::from("supergrafx"));
+        cfg.pce_color_space = Some(String::from("composite"));
+        cfg.pce_sprite_limit = Some(false);
+        cfg.pce_pad_mode = Some(String::from("6-button"));
+        cfg.pce_turbo_i = true;
+        cfg.pce_turbo_ii = true;
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Pce);
+        let pce = machine.as_any().downcast_ref::<PceMachine>().unwrap();
+        assert_eq!(pce.config().profile, PceHardwareProfile::SuperGrafx);
+        assert_eq!(pce.config().video.color_space, PceColorSpace::Composite);
+        assert!(!pce.config().video.sprite_limit);
+        assert_eq!(pce.config().pad.mode, PcePadMode::SixButton);
+        assert!(pce.config().pad.turbo_i);
+        assert!(pce.config().pad.turbo_ii);
 
+        // Invalid profile, color space, and pad mode rejected cleanly
+        let mut bad = MachineLaunchConfig::new(SystemId::Pce, None);
+        bad.profile = Some(String::from("pce99"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+        bad.profile = None;
+        bad.pce_color_space = Some(String::from("yuv"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+        bad.pce_color_space = None;
+        bad.pce_pad_mode = Some(String::from("12-button"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // Firmware slot normalization
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pce, "pce-syscard", Path::new("syscard3.pce")),
+            pce_firmware_ids::PCE_SYSCARD
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pce, "syscard", Path::new("syscard3.pce")),
+            pce_firmware_ids::PCE_SYSCARD
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pce, "bios", Path::new("syscard3.pce")),
+            pce_firmware_ids::PCE_SYSCARD
+        );
+
+        // Media slot routing
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Pce, Path::new("game.pce")),
+            pce_media_slots::HUCARD
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Pce, Path::new("game.sgx")),
+            pce_media_slots::HUCARD
+        );
+        for disc in ["disc.cue", "disc.chd", "disc.iso", "disc.bin"] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::Pce, Path::new(disc)),
+                pce_media_slots::CDROM_DISC
+            );
+        }
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Pce, Path::new("bram.brm")),
+            pce_media_slots::BRAM
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Pce, Path::new("bram.sav")),
+            pce_media_slots::BRAM
+        );
+
+        // Synthetic bench smoke ROM loads cleanly in PceMachine
+        let mut smoke = PceMachine::new();
+        smoke
+            .load_hucard_bytes(&build_pce_bench_smoke_rom())
+            .unwrap();
+    }
+
+    #[test]
+    fn parse_cheat_specs_supports_pce_raw_and_rom_cheats() {
         let engine = parse_cheat_specs(
             SystemId::Pce,
             &[String::from(

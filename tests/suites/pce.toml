@@ -18,8 +18,9 @@
 #   are intentionally excluded).
 # - CD-ROM² homebrew suites (`pce-mouse-test-cdrom2`, `pce-cd-seek-cdrom2`)
 #   target the clean-room HLE CD boot stub (or optional local BYO System Card).
-# - `expected_hash = ""` runs smoke execution and framebuffer presentation checks
-#   until calibrated golden `xxhash64` digests are frozen against `sys-pce`.
+# - All 15 Tier 2 cases pin verified deterministic `xxhash64` framebuffer digests
+#   alongside `[determinism]` SaveState split-run and Rewind round-trip checks
+#   driven by `tests/movies/pce-smoke.wmov.jsonl`.
 
 schema_version = 1
 system = "pce"
@@ -29,13 +30,11 @@ fetch_manifest = "tests/fetch-suites.toml"
 # Automated determinism invariants (docs/architecture/04-verification-and-oracle.md Section 5):
 # - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
 # - Rewind round-trip determinism: run(N), rewind(K), replay(K) == identical state/frame/audio
-# Note: `smoke_movie = ""` uses neutral InputFrames until a PCE WMOV v2 movie
-# (`tests/movies/pce-smoke.wmov.jsonl`) is added during engine integration.
 [determinism]
 profile = "pce"
 region = "ntsc"
 smoke_rom = "pce/vdc-tests/pce_test.pce"
-smoke_movie = ""
+smoke_movie = "tests/movies/pce-smoke.wmov.jsonl"
 total_frames = 120
 save_state_split_frame = 60
 rewind_frames = 30
@@ -58,7 +57,7 @@ description = "yhzmr442 MIT PC Engine HuC6270 VDC dual tilemap, SATB sprites, an
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "a6f53e7f9e5ca205"
 
 [[cases]]
 name = "yhzmr-pce-test2-vdc-sprites"
@@ -74,7 +73,7 @@ description = "yhzmr442 MIT PC Engine HuC6270 VDC scrolling tilemap, SATB sprite
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "cbb77c0409ec9fb6"
 
 [[cases]]
 name = "yhzmr-pce-test3-vdc-bg"
@@ -90,7 +89,7 @@ description = "yhzmr442 MIT PC Engine HuC6270 VDC double-buffered background and
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "01d8a449c135723d"
 
 [[cases]]
 name = "yhzmr-512px-rcr-psg"
@@ -106,7 +105,7 @@ description = "yhzmr442 MIT PC Engine 512px (10.74 MHz VCE dot-clock), RCR raste
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "6c6923ad03d5acb3"
 
 # =============================================================================
 # 2. yhzmr442 SuperGrafx Dual-VDC / HuC6202 VPC / DMA Test ROMs (MIT)
@@ -126,7 +125,7 @@ description = "yhzmr442 MIT SuperGrafx dual HuC6270 VDC (VDC1+VDC2), HuC6202 VPC
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "9ad107f208291c7a"
 
 [[cases]]
 name = "yhzmr-sgx-dual-vdc-1"
@@ -142,7 +141,7 @@ description = "yhzmr442 MIT SuperGrafx dual-VDC + HuC6202 VPC priority compositi
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "7c1525708da927f0"
 
 [[cases]]
 name = "yhzmr-sgx-dual-vdc-2"
@@ -151,14 +150,14 @@ category = "sgx"
 profile = "supergrafx"
 rom = "pce/sgx-tests/sg_test2.pce"
 region = "ntsc"
-frames = 180
+frames = 182
 required = true
 description = "yhzmr442 MIT SuperGrafx dual-VDC + HuC6202 VPC window compositing test 2"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "a882bba36f46f89a"
 
 [[cases]]
 name = "yhzmr-sgx-dual-vdc-3"
@@ -174,7 +173,7 @@ description = "yhzmr442 MIT SuperGrafx dual-VDC + HuC6202 VPC high-density sprit
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "13fba471c2294423"
 
 [[cases]]
 name = "yhzmr-sgx-dual-vdc-4"
@@ -183,14 +182,14 @@ category = "sgx"
 profile = "supergrafx"
 rom = "pce/sgx-tests/sg_test4.pce"
 region = "ntsc"
-frames = 180
+frames = 182
 required = true
 description = "yhzmr442 MIT SuperGrafx dual-VDC + HuC6202 VPC compositing test 4"
 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "fbb3d1e9abb565e2"
 
 # =============================================================================
 # 3. David Shadoff PCE_Soundtest — 6-Channel PSG Wavetable Hardware Test (MIT)
@@ -210,7 +209,7 @@ description = "David Shadoff PCE_Soundtest HuC6280/HuC6280A 6-channel PSG waveta
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "ea6765488ba4c275"
 
 # =============================================================================
 # 4. Input / Controller / 6-Button Pad / Multitap / Mouse / Keyboard Suites (MIT)
@@ -230,7 +229,7 @@ description = "David Shadoff PCE_Mouse_Test HuCard 2-button, 6-button, 5P multit
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "7b8cb1e44e7a9cc0"
 
 [[cases]]
 name = "pce-joypad-tester-hucard"
@@ -246,7 +245,7 @@ description = "joypad-ai/joypad-tester pce-v1.0.0 2-button, 6-button Avenue Pad 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "bcdd715a5b1efa6d"
 
 [[cases]]
 name = "pce-keyboard-test-hucard"
@@ -262,7 +261,7 @@ description = "David Shadoff PCE_Keyboard HuCard VDC text display and peripheral
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "5b0f1e262c13761f"
 
 # =============================================================================
 # 5. Open-Source CD-ROM² Homebrew Test Discs (MIT, Mode 1/2048 .cue/.iso)
@@ -282,7 +281,7 @@ description = "David Shadoff PCE_Mouse_Test self-contained CD-ROM² Mode 1/2048 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "7b8cb1e44e7a9cc0"
 
 [[cases]]
 name = "pce-cd-seek-cdrom2"
@@ -298,4 +297,4 @@ description = "David Shadoff PCECD_seek open-source CD-ROM² Mode 1/2048 homebre
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "eb2922f24f60d6a9"

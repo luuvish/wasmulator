@@ -403,6 +403,31 @@ pub const MIPS_R3000A_GDB_REGS: &[(&str, &str, u8)] = &[
     ("pc", "PC", 32),
 ];
 
+/// Canonical GDB Remote Serial Protocol HuC6280 little-endian register mapping (`SystemId::Pce`):
+/// 16-bit `PC`, five 8-bit 65C02 core registers (`A, X, Y, SP, P`), eight 8-bit MMU bank registers
+/// (`MPR0..MPR7`), and five 8-bit speed/timer/IRQ registers = 20 bytes (40 hex chars).
+pub const HUC6280_GDB_REGS: &[(&str, u8)] = &[
+    ("PC", 16),
+    ("A", 8),
+    ("X", 8),
+    ("Y", 8),
+    ("SP", 8),
+    ("P", 8),
+    ("MPR0", 8),
+    ("MPR1", 8),
+    ("MPR2", 8),
+    ("MPR3", 8),
+    ("MPR4", 8),
+    ("MPR5", 8),
+    ("MPR6", 8),
+    ("MPR7", 8),
+    ("SPD", 8),
+    ("TMR_CNT", 8),
+    ("TMR_RLD", 8),
+    ("IRQ_DIS", 8),
+    ("IRQ_REQ", 8),
+];
+
 /// Resolves the ordered `(gdb_name, inspector_name, bits, value)` GDB RSP register list for `system`.
 fn gdb_register_entries(
     system: SystemId,
@@ -475,6 +500,17 @@ fn gdb_register_entries(
                 (name.to_string(), name.to_string(), bits, value)
             })
             .collect(),
+        SystemId::Pce => HUC6280_GDB_REGS
+            .iter()
+            .map(|&(name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (name.to_string(), name.to_string(), bits, value)
+            })
+            .collect(),
         _ => regs
             .iter()
             .map(|r| (r.name.to_string(), r.name.to_string(), r.bits, r.value))
@@ -534,6 +570,7 @@ fn build_target_xml(system: SystemId, entries: &[(String, String, u8, u32)]) -> 
         SystemId::Msx | SystemId::Gb => xml.push_str("<architecture>z80</architecture>"),
         SystemId::Snes => xml.push_str("<architecture>w65816</architecture>"),
         SystemId::Nds | SystemId::Gba => xml.push_str("<architecture>arm</architecture>"),
+        SystemId::Pce => xml.push_str("<architecture>huc6280</architecture>"),
         _ => {}
     }
     let feature_name = if matches!(system, SystemId::Nds | SystemId::Gba) {
@@ -1462,6 +1499,11 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
         psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
         psx_controller: args.psx_controller.clone(),
+        pce_color_space: args.pce_color_space.clone(),
+        pce_sprite_limit: resolve_bool_override(args.pce_sprite_limit, args.no_pce_sprite_limit),
+        pce_pad_mode: args.pce_pad_mode.clone(),
+        pce_turbo_i: args.pce_turbo_i,
+        pce_turbo_ii: args.pce_turbo_ii,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -2238,5 +2280,98 @@ mod tests {
         let mut out = Vec::new();
         serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
         assert_eq!(machine.cpu().pc(), 0x8001_0010);
+    }
+
+    #[cfg(feature = "sys-pce")]
+    #[test]
+    fn gdb_session_handles_huc6280_pce_registers_xml_mem_and_breakpoints() {
+        use wasmulator_pce::PceMachine;
+
+        let mut machine = PceMachine::new();
+        machine
+            .load_hucard_bytes(&crate::factory::build_pce_bench_smoke_rom())
+            .unwrap();
+        let mut session = GdbSession::new();
+
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1"))
+        );
+
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,2000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>huc6280</architecture>"));
+        for reg in [
+            "name=\"pc\" bitsize=\"16\" regnum=\"0\" type=\"code_ptr\"",
+            "name=\"a\" bitsize=\"8\" regnum=\"1\"",
+            "name=\"sp\" bitsize=\"8\" regnum=\"4\" type=\"data_ptr\"",
+            "name=\"mpr0\" bitsize=\"8\" regnum=\"6\"",
+            "name=\"mpr7\" bitsize=\"8\" regnum=\"13\"",
+        ] {
+            assert!(xml.contains(reg), "PCE target.xml missing {reg}");
+        }
+
+        // `g` returns 2 + 18 = 20 bytes = 40 hex chars
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 40);
+
+        // Initial smoke HuCard entry PC = 0xE000 LE = 00e0
+        assert_eq!(
+            session.handle_command(&mut machine, "p0").unwrap(),
+            RspAction::Reply(String::from("00e0"))
+        );
+        // Write A = 0x5A (reg #1) and MPR1 = 0xF8 (reg #7)
+        assert_eq!(
+            session.handle_command(&mut machine, "P1=5a").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.cpu().a, 0x5A);
+        assert_eq!(
+            session.handle_command(&mut machine, "P7=f8").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.cpu().mpr[1], 0xF8);
+
+        // Logical CPU_BUS write & read to Work RAM at $2040
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M2040,4:deadbeef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m2040,4").unwrap(),
+            RspAction::Reply(String::from("deadbeef"))
+        );
+
+        // Single-step advances HuC6280 PC from $E000 (SEI = 1B) -> $E001 (CSH)
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.cpu().pc, 0xE001);
+
+        // Execute breakpoint at $E006 (TAM #$01 -> next instr) + continue hits cleanly
+        assert_eq!(
+            session.handle_command(&mut machine, "Z0,e006,1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let mut wire = Vec::new();
+        for cmd in ["c", "p0", "z0,e006,1", "D"] {
+            wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+        let mut reader = Cursor::new(wire);
+        let mut out = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
+        assert_eq!(machine.cpu().pc, 0xE006);
     }
 }

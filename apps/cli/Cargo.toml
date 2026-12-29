@@ -22,7 +22,8 @@ sys-psp = ["dep:wasmulator-psp"]
 sys-gba = ["dep:wasmulator-gba"]
 sys-gb = ["dep:wasmulator-gb"]
 sys-psx = ["dep:wasmulator-psx", "dep:wasmulator-cdrom-drive"]
-all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx"]
+sys-pce = ["dep:wasmulator-pce", "dep:wasmulator-cdrom-drive"]
+all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce"]
 # Opt-in live native audio playback for `wasmulator tui`. Disabled by default so
 # headless CI builds carry zero OS audio library dependencies.
 tui-audio = ["dep:cpal"]
@@ -38,6 +39,7 @@ wasmulator-psp = { workspace = true, optional = true }
 wasmulator-gba = { workspace = true, optional = true }
 wasmulator-gb = { workspace = true, optional = true }
 wasmulator-psx = { workspace = true, optional = true }
+wasmulator-pce = { workspace = true, optional = true }
 wasmulator-cdrom-drive = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }

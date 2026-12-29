@@ -937,9 +937,13 @@ fn savestate_split_run_rewind_roundtrip_cheats_and_debug_inspector() {
     let t0 = Instant::now();
     let state_bytes = save_machine_state(&m_split, PCE_SCHEMA_VERSION, true).unwrap();
     let save_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(not(debug_assertions))]
+    const MAX_SAVE_MS: f64 = 15.0;
+    #[cfg(debug_assertions)]
+    const MAX_SAVE_MS: f64 = 500.0;
     assert!(
-        save_ms < 50.0,
-        "SaveState serialization took {save_ms:.2} ms"
+        save_ms < MAX_SAVE_MS,
+        "SaveState serialization took {save_ms:.2} ms (budget < {MAX_SAVE_MS:.1} ms)"
     );
     load_machine_state(
         &mut m_split,

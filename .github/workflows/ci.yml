@@ -357,6 +357,40 @@ jobs:
                   "test_env": {},
                   "pre_test_commands": [],
               },
+              {
+                  "id": "pce",
+                  "label": "PCE",
+                  "crate": "wasmulator-pce",
+                  "crate_path": "crates/systems/sys-pce",
+                  "feature": "sys-pce",
+                  "wasm_name": "wasmulator-pce.wasm",
+                  "wasm_artifact": "wasmulator-pce-wasm",
+                  "max_gzip_bytes": 460800,
+                  "suite_manifest": "tests/suites/pce.toml",
+                  "bench_media": "local/test-suites/pce/vdc-tests/pce_test.pce",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.8636,
+                  "min_realtime_x": 15,
+                  "fetch_system": "pce",
+                  "chip_crates": [
+                      "wasmulator-cpu-huc6280",
+                      "wasmulator-cdrom-drive",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-huc6280",
+                      "crates/chips/cdrom-drive",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-huc6280",
+                  ],
+                  "test_env": {
+                      "WASMULATOR_HUC6280_TESTS_DIR": "pce/single-step-huc6280/v1",
+                      "WASMULATOR_WDC65C02_TESTS_DIR": "pce/single-step-wdc65c02/v1",
+                  },
+                  "pre_test_commands": [],
+              },
           ]
 
           SHARED_EXACT = {

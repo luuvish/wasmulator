@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
     feature = "sys-snes",
     feature = "sys-nds",
     feature = "sys-gba",
-    feature = "sys-gb"
+    feature = "sys-gb",
+    feature = "sys-pce"
 ))]
 use wasmulator_core_api::MemoryBlockStorage;
 use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink, SystemId};
@@ -25,6 +26,8 @@ use crate::factory::{build_gb_bench_smoke_rom, gb_media_slots};
 use crate::factory::{build_gba_bench_smoke_rom, gba_media_slots};
 #[cfg(feature = "sys-nds")]
 use crate::factory::{build_nds_bench_smoke_rom, nds_media_slots};
+#[cfg(feature = "sys-pce")]
+use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{
@@ -34,7 +37,8 @@ use crate::factory::{
     feature = "sys-snes",
     feature = "sys-nds",
     feature = "sys-gba",
-    feature = "sys-gb"
+    feature = "sys-gb",
+    feature = "sys-pce"
 ))]
 use crate::factory::{normalize_firmware_slot_id, open_growable_save_storage};
 use crate::media_io::hash_framebuffer;
@@ -141,6 +145,11 @@ pub fn execute_bench(
         psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
         psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
         psx_controller: args.psx_controller.clone(),
+        pce_color_space: args.pce_color_space.clone(),
+        pce_sprite_limit: resolve_bool_override(args.pce_sprite_limit, args.no_pce_sprite_limit),
+        pce_pad_mode: args.pce_pad_mode.clone(),
+        pce_turbo_i: args.pce_turbo_i,
+        pce_turbo_ii: args.pce_turbo_ii,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -186,6 +195,16 @@ pub fn execute_bench(
             .any(|&(slot, _)| slot == gb_media_slots::CARTRIDGE);
     #[cfg(not(feature = "sys-gb"))]
     let use_gb_smoke = false;
+
+    #[cfg(feature = "sys-pce")]
+    let use_pce_smoke = system == SystemId::Pce
+        && config.media_path.is_none()
+        && config.bios_slots.is_empty()
+        && !config.extra_media_slots.iter().any(|&(slot, _)| {
+            slot == pce_media_slots::HUCARD || slot == pce_media_slots::CDROM_DISC
+        });
+    #[cfg(not(feature = "sys-pce"))]
+    let use_pce_smoke = false;
 
     let media_label = if use_snes_smoke {
         #[cfg(feature = "sys-snes")]
@@ -289,6 +308,32 @@ pub fn execute_bench(
         {
             unreachable!()
         }
+    } else if use_pce_smoke {
+        #[cfg(feature = "sys-pce")]
+        {
+            for (raw_slot_id, path) in &config.bios_slots {
+                let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
+                let data = fs::read(path)?;
+                machine.mount_firmware(&slot_id, data)?;
+            }
+            machine.mount_media(
+                pce_media_slots::HUCARD,
+                Box::new(MemoryBlockStorage::new_read_only(
+                    build_pce_bench_smoke_rom(),
+                )),
+            )?;
+            for (slot_id, path) in &config.extra_media_slots {
+                if *slot_id == pce_media_slots::BRAM {
+                    let store = open_growable_save_storage(path, config.writable_file_backing)?;
+                    machine.mount_media(*slot_id, store)?;
+                }
+            }
+            String::from("pce-synthetic-smoke.pce")
+        }
+        #[cfg(not(feature = "sys-pce"))]
+        {
+            unreachable!()
+        }
     } else {
         mount_launch_assets(&mut *machine, &config)?;
         if system == SystemId::Psp
@@ -307,6 +352,32 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == psx_media_slots::DISC)
         {
             String::from("psx-synthetic-smoke.psexe")
+        } else if use_pce_smoke {
+            #[cfg(feature = "sys-pce")]
+            {
+                for (raw_slot_id, path) in &config.bios_slots {
+                    let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
+                    let data = fs::read(path)?;
+                    machine.mount_firmware(&slot_id, data)?;
+                }
+                machine.mount_media(
+                    pce_media_slots::HUCARD,
+                    Box::new(MemoryBlockStorage::new_read_only(
+                        build_pce_bench_smoke_rom(),
+                    )),
+                )?;
+                for (slot_id, path) in &config.extra_media_slots {
+                    if *slot_id == pce_media_slots::BRAM {
+                        let store = open_growable_save_storage(path, config.writable_file_backing)?;
+                        machine.mount_media(*slot_id, store)?;
+                    }
+                }
+                String::from("pce-synthetic-smoke.pce")
+            }
+            #[cfg(not(feature = "sys-pce"))]
+            {
+                unreachable!()
+            }
         } else {
             config.media_display_label()
         }
@@ -412,7 +483,8 @@ mod tests {
         feature = "sys-psp",
         feature = "sys-gba",
         feature = "sys-gb",
-        feature = "sys-psx"
+        feature = "sys-psx",
+        feature = "sys-pce"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -570,6 +642,28 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "psx");
         assert_eq!(report.media, "psx-synthetic-smoke.psexe");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-pce")]
+    #[test]
+    fn execute_bench_pce_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("pce")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "pce");
+        assert_eq!(report.media, "pce-synthetic-smoke.pce");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

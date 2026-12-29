@@ -165,6 +165,26 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[4] & 0xFFFF,
             rec.flags & 0xFF,
         ),
+        SystemId::Pce => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"a\":\"0x{:02X}\",\"x\":\"0x{:02X}\",\"y\":\"0x{:02X}\",\"sp\":\"0x{:02X}\",\"mpr0\":\"0x{:02X}\",\"mpr1\":\"0x{:02X}\",\"mpr2\":\"0x{:02X}\",\"mpr3\":\"0x{:02X}\",\"mpr4\":\"0x{:02X}\",\"mpr5\":\"0x{:02X}\",\"mpr6\":\"0x{:02X}\",\"mpr7\":\"0x{:02X}\"}},\"flags\":\"0x{:02X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0xFFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFF,
+            rec.regs[1] & 0xFF,
+            rec.regs[2] & 0xFF,
+            rec.regs[3] & 0xFF,
+            rec.regs[4] & 0xFF,
+            rec.regs[5] & 0xFF,
+            rec.regs[6] & 0xFF,
+            rec.regs[7] & 0xFF,
+            rec.regs[8] & 0xFF,
+            rec.regs[9] & 0xFF,
+            rec.regs[10] & 0xFF,
+            rec.regs[11] & 0xFF,
+            rec.flags & 0xFF,
+        ),
         _ => {
             let mut regs_json = String::from("{");
             for (i, &v) in rec.regs.iter().enumerate() {
@@ -292,6 +312,11 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
         psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
         psx_controller: args.psx_controller.clone(),
+        pce_color_space: args.pce_color_space.clone(),
+        pce_sprite_limit: resolve_bool_override(args.pce_sprite_limit, args.no_pce_sprite_limit),
+        pce_pad_mode: args.pce_pad_mode.clone(),
+        pce_turbo_i: args.pce_turbo_i,
+        pce_turbo_ii: args.pce_turbo_ii,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -432,9 +457,11 @@ pub fn run_machine(
             const MAX_INSTR_PER_FRAME: u32 = 2_000_000;
             const MAX_PSP_TRACE_STEPS_PER_FRAME: u32 = 16_384;
             const MAX_PSX_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_PCE_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
+                SystemId::Pce => MAX_PCE_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -485,9 +512,9 @@ pub fn run_machine(
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
             }
-            // PSP and PSX `step_instruction` do not trigger VBlank/audio/video presentation;
+            // PSP, PSX, and PCE `step_instruction` do not trigger VBlank/audio/video presentation;
             // finish the frame via `run_frame` after instruction tracing completes.
-            if matches!(system, SystemId::Psp | SystemId::Psx) && !completed {
+            if matches!(system, SystemId::Psp | SystemId::Psx | SystemId::Pce) && !completed {
                 let stats = if capture_audio {
                     run_frame_with_context(
                         machine,
