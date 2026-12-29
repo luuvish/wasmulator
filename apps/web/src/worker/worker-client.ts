@@ -49,6 +49,7 @@ import type {
 } from "../renderer/types.js";
 import { SabInputSlot } from "../transport/sab-ring-buffer.js";
 import type { TransportBundle } from "../transport/transport.js";
+import { resolveRendererCalibration } from "./gb-control.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
 
 export interface TelemetryFrameEvent {
@@ -85,6 +86,7 @@ export interface WorkerReadyEvent {
   readonly ndsConfig?: NdsRuntimeConfig;
   readonly pspConfig?: PspRuntimeConfig;
   readonly gbConfig?: GbRuntimeConfig;
+  readonly handlesNativeGbColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
 }
@@ -221,12 +223,34 @@ export function presentMainThreadFrame(
   };
 }
 
+/**
+ * Applies host calibration onto the main-thread fallback renderer while enforcing the native
+ * GB/GBC color-correction guard so CGB LCD color correction is never applied twice.
+ */
+export function applyMainThreadCalibration(
+  renderer: RenderBackend,
+  systemSlug: SystemSlug,
+  calibration: CalibrationConfig,
+  handlesNativeGbColorCorrection: boolean,
+): CalibrationConfig {
+  const effective = resolveRendererCalibration(
+    systemSlug,
+    calibration,
+    handlesNativeGbColorCorrection,
+  );
+  renderer.setCalibration(effective);
+  return effective;
+}
+
 export class EmulatorWorkerClient {
   private readonly worker: Worker;
   private readonly callbacks: WorkerClientCallbacks;
   private transportMode: TransportMode = "transferable";
   private sabInput: SabInputSlot | null = null;
   private mainRenderer: RenderBackend | null = null;
+  private activeSystemSlug: SystemSlug = "nes";
+  private handlesNativeGbColorCorrection = false;
+  private lastCalibration: CalibrationConfig | null = null;
   private usingOffscreen = false;
   private busy = false;
   private nextReqId = 1;
@@ -270,6 +294,8 @@ export class EmulatorWorkerClient {
     transport: TransportBundle;
     sampleRate: number;
   }): Promise<void> {
+    this.activeSystemSlug = params.systemSlug;
+    this.handlesNativeGbColorCorrection = false;
     this.transportMode = params.transport.mode;
     const width = Math.max(1, params.canvas.width || 640);
     const height = Math.max(1, params.canvas.height || 480);
@@ -319,6 +345,8 @@ export class EmulatorWorkerClient {
   }
 
   loadSystem(systemSlug: SystemSlug): void {
+    this.activeSystemSlug = systemSlug;
+    this.handlesNativeGbColorCorrection = false;
     this.busy = false;
     this.post({ type: "load-system", systemSlug });
   }
@@ -487,7 +515,15 @@ export class EmulatorWorkerClient {
   }
 
   setCalibration(calibration: CalibrationConfig): void {
-    this.mainRenderer?.setCalibration(calibration);
+    this.lastCalibration = { ...calibration };
+    if (this.mainRenderer) {
+      applyMainThreadCalibration(
+        this.mainRenderer,
+        this.activeSystemSlug,
+        calibration,
+        this.handlesNativeGbColorCorrection,
+      );
+    }
     this.post({ type: "set-calibration", calibration });
   }
 
@@ -626,6 +662,16 @@ export class EmulatorWorkerClient {
     switch (msg.type) {
       case "ready": {
         this.busy = false;
+        this.activeSystemSlug = msg.descriptor.slug;
+        this.handlesNativeGbColorCorrection = Boolean(msg.handlesNativeGbColorCorrection);
+        if (this.mainRenderer && this.lastCalibration) {
+          applyMainThreadCalibration(
+            this.mainRenderer,
+            this.activeSystemSlug,
+            this.lastCalibration,
+            this.handlesNativeGbColorCorrection,
+          );
+        }
         const backend: RendererBackendKind =
           msg.rendererBackend === "main-thread"
             ? (this.mainRenderer?.kind ?? "webgl2")
@@ -645,6 +691,7 @@ export class EmulatorWorkerClient {
           ndsConfig: msg.ndsConfig,
           pspConfig: msg.pspConfig,
           gbConfig: msg.gbConfig,
+          handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
         });

@@ -5,9 +5,30 @@ import {
   DEFAULT_GB_RUNTIME_CONFIG,
   type CoreInstance,
   type GbRuntimeConfig,
+  type SystemSlug,
 } from "../abi/types.js";
-import { cloneGbDmgPalette, resolveGbDmgPalette } from "../renderer/calibration.js";
+import {
+  cloneGbDmgPalette,
+  resolveGbDmgPalette,
+  type CalibrationConfig,
+} from "../renderer/calibration.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
+
+/**
+ * Resolves the effective host GPU renderer calibration, masking `lcdColorCorrection` to `false`
+ * when a GB / GBC core already applies the CGB LCD color-correction matrix natively (preventing
+ * double color correction on both OffscreenCanvas worker and main-thread fallback renderers).
+ */
+export function resolveRendererCalibration(
+  systemSlug: SystemSlug,
+  calibration: CalibrationConfig,
+  handlesNativeGbColorCorrection: boolean,
+): CalibrationConfig {
+  if (systemSlug === "gb" && handlesNativeGbColorCorrection && calibration.lcdColorCorrection) {
+    return { ...calibration, lcdColorCorrection: false };
+  }
+  return calibration;
+}
 
 export type GbControlMessage = Extract<
   MainToWorkerMessage,

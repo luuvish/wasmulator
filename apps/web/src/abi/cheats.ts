@@ -94,11 +94,13 @@ export function parseGbGameGenieCode(rawCode: string, name?: string): CheatEntry
 }
 
 /**
- * Clean-room GB / GBC GameShark decoder (`TTVVLLLL`, standard `01XXYYYY`):
- * - `TT`: `01` (standard RAM write), `00` (bank 0 RAM write), `90..97` (CGB WRAM bank 0..7),
- *   or `80..8F` (Cartridge SRAM bank 0..15)
- * - `XX` (`VV`): 8-bit value to write
- * - `YYYY` (`LLLL`): 16-bit target RAM address in little-endian byte order (`(hi << 8) | lo`, `$8000..$FFFF`)
+ * Clean-room GB / GBC GameShark decoder (`BBVVLLHH`, standard `01XXYYYY`) matching
+ * `crates/runtime-common/src/cheat.rs::GbGameSharkDecoder`:
+ * - `BB`: `01` (standard RAM write), `90..97` (CGB WRAM bank; SVBK maps `0 -> 1` in
+ *   `$D000-$DFFF` and Echo `$F000-$FDFF`), or `80..8F` (Cartridge SRAM bank `0..15`,
+ *   strictly requiring `$A000-$BFFF`)
+ * - `VV`: 8-bit value to write
+ * - `LLHH`: 16-bit target RAM address in little-endian byte order (`(HH << 8) | LL`, `$8000..$FFFF`)
  */
 export function parseGbGameSharkCode(rawCode: string, name?: string): CheatEntry {
   const trimmed = rawCode.trim().toUpperCase();
@@ -113,33 +115,86 @@ export function parseGbGameSharkCode(rawCode: string, name?: string): CheatEntry
   }
 
   const typeByte = Number.parseInt(hex.slice(0, 2), 16);
-  const isStandard = typeByte === 0x01 || typeByte === 0x00;
+  const isStandard = typeByte === 0x01;
   const isCgbWramBank = typeByte >= 0x90 && typeByte <= 0x97;
   const isSramBank = typeByte >= 0x80 && typeByte <= 0x8f;
   if (!isStandard && !isCgbWramBank && !isSramBank) {
     throw new Error(
-      `Unsupported GB/GBC GameShark type prefix '0x${hex.slice(0, 2)}' (expected 01, 00, 80-8F, or 90-97).`,
+      `Unsupported GB/GBC GameShark bank/type prefix '0x${hex.slice(0, 2)}' (expected 01, 80-8F, or 90-97).`,
     );
   }
 
   const value = Number.parseInt(hex.slice(2, 4), 16) & 0xff;
   const addrLo = Number.parseInt(hex.slice(4, 6), 16) & 0xff;
   const addrHi = Number.parseInt(hex.slice(6, 8), 16) & 0xff;
-  const addr = ((addrHi << 8) | addrLo) & 0xffff;
+  const addr16 = ((addrHi << 8) | addrLo) & 0xffff;
 
-  if (addr < 0x8000) {
+  if (addr16 < 0x8000) {
     throw new Error(
-      `Invalid GB/GBC GameShark RAM address $${addr.toString(16).toUpperCase().padStart(4, "0")} (must target writable RAM $8000-$FFFF).`,
+      `Invalid GB/GBC GameShark RAM address $${addr16.toString(16).toUpperCase().padStart(4, "0")} (must target writable RAM $8000-$FFFF).`,
     );
   }
 
-  const bank = isCgbWramBank
-    ? typeByte & 0x07
-    : isSramBank
-      ? typeByte & 0x0f
-      : typeByte === 0x01
-        ? 1
-        : 0;
+  if (isSramBank) {
+    if (addr16 < 0xa000 || addr16 > 0xbfff) {
+      throw new Error(
+        `Invalid GB/GBC GameShark SRAM bank code 0x${hex.slice(0, 2)}: address $${addr16.toString(16).toUpperCase().padStart(4, "0")} must be in $A000-$BFFF.`,
+      );
+    }
+    return {
+      id: makeCheatId(),
+      name: name?.trim() || `GameShark ${hex}`,
+      code: hex,
+      kind: "ram-write",
+      enabled: true,
+      addr: addr16,
+      size: 1,
+      value,
+      bank: typeByte & 0x0f,
+    };
+  }
+
+  if (isCgbWramBank) {
+    // CGB SVBK hardware maps bank 0 -> bank 1 inside the switchable $D000-$DFFF window
+    // (and its Echo mirror $F000-$FDFF). Non-banked windows ($C000-$CFFF, etc.) ignore SVBK.
+    const wramBank = (typeByte & 0x07) === 0 ? 1 : typeByte & 0x07;
+    if (addr16 >= 0xd000 && addr16 <= 0xdfff) {
+      return {
+        id: makeCheatId(),
+        name: name?.trim() || `GameShark ${hex}`,
+        code: hex,
+        kind: "ram-write",
+        enabled: true,
+        addr: addr16,
+        size: 1,
+        value,
+        bank: wramBank,
+      };
+    }
+    if (addr16 >= 0xf000 && addr16 <= 0xfdff) {
+      return {
+        id: makeCheatId(),
+        name: name?.trim() || `GameShark ${hex}`,
+        code: hex,
+        kind: "ram-write",
+        enabled: true,
+        addr: (addr16 - 0x2000) & 0xffff,
+        size: 1,
+        value,
+        bank: wramBank,
+      };
+    }
+    return {
+      id: makeCheatId(),
+      name: name?.trim() || `GameShark ${hex}`,
+      code: hex,
+      kind: "ram-write",
+      enabled: true,
+      addr: addr16,
+      size: 1,
+      value,
+    };
+  }
 
   return {
     id: makeCheatId(),
@@ -147,10 +202,9 @@ export function parseGbGameSharkCode(rawCode: string, name?: string): CheatEntry
     code: hex,
     kind: "ram-write",
     enabled: true,
-    addr,
+    addr: addr16,
     size: 1,
     value,
-    bank,
   };
 }
 
@@ -190,7 +244,7 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
  * Parses a user cheat code into a structured CheatEntry:
  * - Raw RAM: `ADDR:VAL` (1-byte) or `ADDR:SIZE:VAL` (hex addr, size 1|2|4, hex val)
  * - GB / GBC Game Genie: `XXX-XXX` (6 hex) or `XXX-XXX-XXX` (9 hex) ROM compare-and-replace
- * - GB / GBC GameShark: `01XXYYYY` (and `00`, `80-8F`, `90-97` bank prefixes, little-endian RAM addr)
+ * - GB / GBC GameShark: `01XXYYYY` (and `80-8F` SRAM `$A000-$BFFF`, `90-97` CGB WRAM bank prefixes, little-endian RAM addr)
  * - PSP CWCheat: `_L 0x0AAAAAAA 0x000000VV` (8-bit), `_L 0x1AAAAAAA 0x0000VVVV` (16-bit), `_L 0x2AAAAAAA 0xVVVVVVVV` (32-bit)
  * - Action Replay DS (ARDS): `XXXXXXXX YYYYYYYY` (16 hex digits)
  * - NES Game Genie: 6 or 8 letters from `APZLGITYEOXUKSVN` (ROM compare-and-replace)

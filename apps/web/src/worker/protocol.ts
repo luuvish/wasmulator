@@ -146,6 +146,7 @@ export type WorkerToMainMessage =
       ndsConfig?: NdsRuntimeConfig;
       pspConfig?: PspRuntimeConfig;
       gbConfig?: GbRuntimeConfig;
+      handlesNativeGbColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
     }

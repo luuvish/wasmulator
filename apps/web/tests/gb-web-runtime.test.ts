@@ -114,8 +114,12 @@ import {
 import {
   dispatchGbControlMessage,
   getGbRuntimeConfig,
+  resolveRendererCalibration,
 } from "../src/worker/gb-control.js";
 import { dispatchSnesControlMessage } from "../src/worker/snes-control.js";
+import { applyMainThreadCalibration } from "../src/worker/worker-client.js";
+import type { CalibrationConfig } from "../src/renderer/calibration.js";
+import type { RenderBackend } from "../src/renderer/types.js";
 
 function makeSyntheticGbRom(opts: {
   title?: string;
@@ -745,6 +749,33 @@ test("WasmHybridCore('gb') and gb-control.ts forward profile, DMG palette, CGB c
   assert.equal(minimalHybrid.getGbProfile(), "dmg");
   assert.equal(minimalHybrid.getGbDmgPalette().preset, "pocket-gray");
   assert.equal(minimalHybrid.getGbColorCorrection(), false);
+
+  // Main-thread fallback & worker renderer calibration guard prevents double CGB LCD color correction
+  const gbCal = createCalibrationForSystem("gb", { lcdColorCorrection: true });
+  assert.equal(
+    resolveRendererCalibration("gb", gbCal, true).lcdColorCorrection,
+    false,
+    "Native GB color-correcting core must mask GPU lcdColorCorrection to prevent double-apply",
+  );
+  assert.equal(
+    resolveRendererCalibration("gb", gbCal, false).lcdColorCorrection,
+    true,
+    "GB core without native color correction preserves GPU lcdColorCorrection",
+  );
+  assert.equal(
+    resolveRendererCalibration("nds", gbCal, true).lcdColorCorrection,
+    true,
+    "Non-GB systems are unaffected by native GB color-correction guard",
+  );
+
+  const receivedCals: CalibrationConfig[] = [];
+  const fakeMainRenderer = {
+    setCalibration: (cal: CalibrationConfig) => receivedCals.push({ ...cal }),
+  } as unknown as RenderBackend;
+  applyMainThreadCalibration(fakeMainRenderer, "gb", gbCal, true);
+  applyMainThreadCalibration(fakeMainRenderer, "gb", gbCal, false);
+  assert.equal(receivedCals[0]!.lcdColorCorrection, false);
+  assert.equal(receivedCals[1]!.lcdColorCorrection, true);
 });
 
 test("MockCore('gb') renders 160x144 DMG/CGB frames, switches palettes & color correction, and round-trips WMLT & WMOV with SystemId.Gb=7", () => {
@@ -1187,7 +1218,7 @@ test("GB / GBC Cheats: Game Genie (XXX-XXX, XXX-XXX-XXX), GameShark (01XXYYYY & 
   assert.equal(gs1.value, 0xff);
   assert.equal(gs1.addr, 0xc050);
   assert.equal(gs1.size, 1);
-  assert.equal(gs1.bank, 1);
+  assert.equal(gs1.bank, undefined);
 
   const gs2 = parseCheatCode("019938D3", "Lives", "gb");
   assert.equal(gs2.kind, "ram-write");
@@ -1199,20 +1230,41 @@ test("GB / GBC Cheats: Game Genie (XXX-XXX, XXX-XXX-XXX), GameShark (01XXYYYY & 
   assert.equal(gsGeneric.addr, 0xff80);
   assert.equal(gsGeneric.value, 0x7f);
 
-  // CGB WRAM bank (90..97) & Cartridge SRAM bank (80..8F)
+  // CGB WRAM bank (90..97): SVBK maps bank 0 (0x90) -> bank 1 in $D000-$DFFF and Echo $F000-$FDFF
+  const gsWramBank0Alias = parseCheatCode("905500D0", "WRAM SVBK 0->1", "gb");
+  assert.equal(gsWramBank0Alias.addr, 0xd000);
+  assert.equal(gsWramBank0Alias.value, 0x55);
+  assert.equal(gsWramBank0Alias.bank, 1);
+
+  const gsWramEcho = parseCheatCode("906612F1", "WRAM Echo SVBK 0->1", "gb");
+  assert.equal(gsWramEcho.addr, 0xd112);
+  assert.equal(gsWramEcho.value, 0x66);
+  assert.equal(gsWramEcho.bank, 1);
+
   const gsWramBank = parseCheatCode("92AA00D0", "WRAM Bank 2", "gb");
   assert.equal(gsWramBank.addr, 0xd000);
   assert.equal(gsWramBank.value, 0xaa);
   assert.equal(gsWramBank.bank, 2);
 
+  // Fixed WRAM0 ($C000-$CFFF) ignores SVBK bank selection
+  const gsWramFixed0 = parseCheatCode("937705C0", "WRAM Fixed 0", "gb");
+  assert.equal(gsWramFixed0.addr, 0xc005);
+  assert.equal(gsWramFixed0.bank, undefined);
+
+  // Cartridge SRAM bank (80..8F) strictly enforces $A000-$BFFF
   const gsSramBank = parseCheatCode("83CC10A0", "SRAM Bank 3", "gb");
   assert.equal(gsSramBank.addr, 0xa010);
   assert.equal(gsSramBank.value, 0xcc);
   assert.equal(gsSramBank.bank, 3);
 
-  // Rejects invalid GameShark prefixes and ROM addresses (< $8000)
+  // Rejects disabled 00 prefix, unsupported prefixes, ROM addresses (< $8000), and out-of-range 8X SRAM codes
+  assert.throws(() => parseGbGameSharkCode("00FF50C0"), /Unsupported GB\/GBC GameShark/);
+  assert.throws(() => parseCheatCode("00FF50C0", undefined, "gb"), /Unsupported GB\/GBC GameShark/);
   assert.throws(() => parseGbGameSharkCode("02FF50C0"), /Unsupported GB\/GBC GameShark/);
   assert.throws(() => parseGbGameSharkCode("01FF5001"), /\$8000-\$FFFF/);
+  assert.throws(() => parseGbGameSharkCode("80FF00C0"), /\$A000-\$BFFF/);
+  assert.throws(() => parseGbGameSharkCode("8FFF0080"), /\$A000-\$BFFF/);
+  assert.throws(() => parseCheatCode("82AA00D0", undefined, "gb"), /\$A000-\$BFFF/);
 
   // 4. Raw RAM cheats on GB
   const rawGb = parseCheatCode("C010:42", "Raw WRAM", "gb");
