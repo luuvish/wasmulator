@@ -16,6 +16,7 @@ import {
 } from "../abi/rewind-and-containers.js";
 import {
   createZeroRumbleState,
+  PCE_MEDIA_SLOT,
   type CoreInstance,
   type MovieStats,
   type Nds3dScale,
@@ -64,6 +65,7 @@ import {
   getPspRuntimeConfig,
   pollCorePspUtilityDialog,
 } from "./psp-control.js";
+import { dispatchPceControlMessage, getPceRuntimeConfig } from "./pce-control.js";
 import {
   dispatchPsxControlMessage,
   getPsxRuntimeConfig,
@@ -185,6 +187,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     gbaConfig: getGbaRuntimeConfig(core),
     gbConfig: getGbRuntimeConfig(core),
     psxConfig: getPsxRuntimeConfig(core),
+    pceConfig: getPceRuntimeConfig(core),
     pc88Config: getPc88RuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
@@ -479,8 +482,13 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "eject-media": {
       const slotDesc = core?.descriptor.mediaSlots.find((s) => s.slotId === msg.slotId);
       blockStorage.eject(msg.slotId);
-      if (msg.slotId === 0) {
-        activeMediaBacking = undefined;
+      if (
+        msg.slotId === 0 ||
+        (core?.descriptor.slug === "pce" && msg.slotId === PCE_MEDIA_SLOT.CDROM_DISC)
+      ) {
+        activeMediaBacking =
+          blockStorage.get(0)?.kind ??
+          (core?.descriptor.slug === "pce" ? blockStorage.get(PCE_MEDIA_SLOT.CDROM_DISC)?.kind : undefined);
       }
       core?.ejectMedia(msg.slotId);
       if (!slotDesc?.hotSwappable) {
@@ -648,6 +656,33 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-pce-profile":
+    case "set-pce-video-options":
+    case "set-pce-pad-mode": {
+      if (!core) return;
+      const result = dispatchPceControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
     case "set-msx-profile": {
       if (!core) return;
       core.setMsxProfile?.(msg.profile, msg.region);

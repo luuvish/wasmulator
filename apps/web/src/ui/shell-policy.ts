@@ -8,6 +8,9 @@ import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_NDS_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
+  DEFAULT_PCE_PAD_CONFIG,
+  DEFAULT_PCE_RUNTIME_CONFIG,
+  DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSP_RUNTIME_CONFIG,
   DEFAULT_PSX_RUNTIME_CONFIG,
   DEFAULT_SNES_RUNTIME_CONFIG,
@@ -17,6 +20,7 @@ import {
   NDS_FIRMWARE_KEYS,
   PC88_FIRMWARE_KEYS,
   PC88_MEDIA_SLOT,
+  PCE_FIRMWARE_KEYS,
   PSP_FIRMWARE_KEYS,
   PSX_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
@@ -33,6 +37,8 @@ import {
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
+  type PceHardwareProfile,
+  type PceRuntimeConfig,
   type Psp3dScale,
   type PspRuntimeConfig,
   type Psx3dScale,
@@ -60,6 +66,9 @@ export const GB_FAST_BOOT_DEFAULT_BADGE =
   "Clean-Room Instant Fast-Boot Active (No Boot ROM required)";
 export const PSX_CONFIG_STORAGE_KEY = "psx-config";
 export const PSX_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active (Zero Proprietary BIOS)";
+export const PCE_CONFIG_STORAGE_KEY = "pce-config";
+export const PCE_HLE_DEFAULT_BADGE =
+  "Clean-Room HLE CD Boot Stub Active (No System Card ROM required)";
 export const PC88_CONFIG_STORAGE_KEY = "pc88-config";
 export const PC88_HLE_DEFAULT_BADGE =
   "Clean-Room HLE N88-BASIC & Disk BIOS Active (Embedded JIS Font)";
@@ -121,6 +130,13 @@ export function formatPc88FirmwareStatus(
 }
 
 export interface PsxFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export interface PceFirmwareStatusSummary {
   readonly mode: "hle" | "byo";
   readonly badgeText: string;
   readonly noticeText: string;
@@ -353,6 +369,80 @@ export function gbBatterySaveFilename(mediaKey: string): string {
 
 export function gbRtcSaveFilename(mediaKey: string): string {
   return `${mediaKey}.rtc`;
+}
+
+/**
+ * Resolves persisted PC Engine / SuperGrafx / CD-ROM² runtime configuration safely with clean defaults.
+ */
+export function resolvePceRuntimeConfig(
+  persisted: Partial<PceRuntimeConfig> | null | undefined,
+): PceRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      hardwareProfile: DEFAULT_PCE_RUNTIME_CONFIG.hardwareProfile,
+      videoOptions: { ...DEFAULT_PCE_VIDEO_OPTIONS },
+      padConfig: { ...DEFAULT_PCE_PAD_CONFIG },
+    };
+  }
+  const rawProf = persisted.hardwareProfile;
+  const hardwareProfile: PceHardwareProfile =
+    rawProf === "pce" ||
+    rawProf === "supergrafx" ||
+    rawProf === "cdrom2" ||
+    rawProf === "super-cdrom2" ||
+    rawProf === "arcade-card"
+      ? rawProf
+      : "auto";
+  const colorSpace =
+    persisted.videoOptions?.colorSpace === "composite" ? "composite" : "rgb";
+  const spriteLimit =
+    typeof persisted.videoOptions?.spriteLimit === "boolean"
+      ? persisted.videoOptions.spriteLimit
+      : DEFAULT_PCE_VIDEO_OPTIONS.spriteLimit;
+  const padMode =
+    persisted.padConfig?.mode === "6-button" ? "6-button" : "2-button";
+  const turboI =
+    typeof persisted.padConfig?.turboI === "boolean"
+      ? persisted.padConfig.turboI
+      : DEFAULT_PCE_PAD_CONFIG.turboI;
+  const turboII =
+    typeof persisted.padConfig?.turboII === "boolean"
+      ? persisted.padConfig.turboII
+      : DEFAULT_PCE_PAD_CONFIG.turboII;
+  return {
+    hardwareProfile,
+    videoOptions: { colorSpace, spriteLimit },
+    padConfig: { mode: padMode, turboI, turboII },
+  };
+}
+
+/**
+ * Formats the PCE CD-ROM² System Card status badge from locally installed OPFS firmware keys.
+ */
+export function formatPceFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): PceFirmwareStatusSummary {
+  const loadedKeys = PCE_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO System Card Loaded (pce-syscard)",
+      noticeText:
+        "Local BYO System Card ROM is stored strictly in OPFS (never uploaded). Clear the slot below to return to the Clean-Room HLE CD boot stub.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: PCE_HLE_DEFAULT_BADGE,
+    noticeText:
+      "HuCards boot directly with zero BIOS. CD-ROM² homebrew boots via Clean-Room HLE CD boot stub (zero proprietary ROMs shipped). Optionally load a local BYO System Card (pce-syscard) into OPFS for full CD-ROM² / Super CD-ROM² / Arcade Card support.",
+    loadedKeys,
+  };
+}
+
+export function pceBramSaveFilename(mediaKey: string): string {
+  return `${mediaKey}.brm`;
 }
 
 export interface PspFirmwareStatusSummary {
@@ -727,6 +817,64 @@ export function shouldHardResetOnMediaMount(
     occupiedSlotsBeforeMount.has(MSX_MEDIA_SLOT.CART_B)
   ) {
     return false;
+  }
+  return true;
+}
+
+function hasAsciiAt(bytes: Uint8Array, offset: number, ascii: string): boolean {
+  if (offset < 0 || offset + ascii.length > bytes.byteLength) return false;
+  for (let i = 0; i < ascii.length; i++) {
+    if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/**
+ * Determines whether a dropped/selected optical image (`.cue`, `.bin`, `.chd`) should stay on
+ * the currently selected system rather than auto-switching to `"psx"`.
+ *
+ * When `"pce"` is active, shared CD-ROM² optical extensions stay on `"pce"` unless header bytes
+ * explicitly identify a PSX-only image (`PS-X EXE` executable or PSX ISO9660 PVD / `CD-XA001`).
+ */
+export function shouldKeepActiveSystemForSharedOpticalMedia(
+  activeSlug: SystemSlug,
+  detectedSlug: SystemSlug | null,
+  filename: string,
+  headerBytes?: Uint8Array,
+): boolean {
+  if (activeSlug !== "pce" || detectedSlug !== "psx") return false;
+  const lower = filename.toLowerCase();
+  if (!lower.endsWith(".cue") && !lower.endsWith(".bin") && !lower.endsWith(".chd")) {
+    return false;
+  }
+  if (headerBytes && headerBytes.byteLength >= 8) {
+    if (hasAsciiAt(headerBytes, 0, "PS-X EXE")) {
+      return false;
+    }
+    const psxSysId = String.fromCharCode(
+      0x50,
+      0x4c,
+      0x41,
+      0x59,
+      0x53,
+      0x54,
+      0x41,
+      0x54,
+      0x49,
+      0x4f,
+      0x4e,
+    );
+    const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
+    for (const off of pvdOffsets) {
+      if (
+        off + 40 <= headerBytes.byteLength &&
+        headerBytes[off] === 0x01 &&
+        hasAsciiAt(headerBytes, off + 1, "CD001") &&
+        (hasAsciiAt(headerBytes, off + 8, psxSysId) || hasAsciiAt(headerBytes, off + 0x400, "CD-XA001"))
+      ) {
+        return false;
+      }
+    }
   }
   return true;
 }

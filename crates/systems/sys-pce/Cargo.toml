@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-pce"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room PC Engine / TurboGrafx-16, SuperGrafx & CD-ROM² / Super CD-ROM² / Arcade Card system engine (HuC6280, single/dual HuC6270 VDC, HuC6202 VPC, HuC6260 VCE, 6-ch PSG, OKI MSM5205 ADPCM, SCSI/CD-DA, 2 KiB HUBM BRAM, Clean-Room HLE System Card, WasmulatorPce) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-cpu-huc6280 = { workspace = true, features = ["serde", "std"] }
+wasmulator-cdrom-drive = { workspace = true }
+wasmulator-runtime-common = { workspace = true }
+wasmulator-wasm-bridge = { workspace = true, features = ["host-block-imports"] }
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+miniz_oxide = { workspace = true }

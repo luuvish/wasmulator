@@ -4,11 +4,14 @@
 // deadzone slider, virtual pad toggle, MSX KeyboardMatrix layout selector (Intl / JIS /
 // Korean 2-bulsik) + keyboard-capture toggle, and relative Mouse Pointer Lock controls.
 
-import type {
-  KeyboardLayoutId,
-  PsxControllerMode,
-  SnesMousePort,
-  SystemDescriptor,
+import {
+  DEFAULT_PCE_PAD_CONFIG,
+  type KeyboardLayoutId,
+  type PcePadConfig,
+  type PcePadMode,
+  type PsxControllerMode,
+  type SnesMousePort,
+  type SystemDescriptor,
 } from "../../abi/types.js";
 import {
   getMsxLayoutDisplayName,
@@ -29,6 +32,7 @@ export interface InputMapperExtraState {
   readonly liveMicActive?: boolean;
   readonly syntheticBlowActive?: boolean;
   readonly lidClosed?: boolean;
+  readonly pcePadConfig?: PcePadConfig;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -44,6 +48,7 @@ export class WmulInputMapperElement extends HTMLElement {
   private liveMicActive = false;
   private syntheticBlowActive = false;
   private lidClosed = false;
+  private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -67,6 +72,7 @@ export class WmulInputMapperElement extends HTMLElement {
       if (extra.liveMicActive !== undefined) this.liveMicActive = extra.liveMicActive;
       if (extra.syntheticBlowActive !== undefined) this.syntheticBlowActive = extra.syntheticBlowActive;
       if (extra.lidClosed !== undefined) this.lidClosed = extra.lidClosed;
+      if (extra.pcePadConfig !== undefined) this.pcePadConfig = { ...extra.pcePadConfig };
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
     }
@@ -303,6 +309,31 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isPce = this.descriptor?.slug === "pce";
+    const pceControlsHtml = isPce
+      ? `
+          <div class="wmul-port-card" data-el="pce-controls-card">
+            <h4>PCE 4P Multitap, Avenue Pad 6 &amp; Turbo</h4>
+            <div class="wmul-field">
+              <label for="wmul-pce-pad-mode">Controller Mode</label>
+              <select id="wmul-pce-pad-mode" class="wmul-select" data-el="pce-pad-mode">
+                <option value="2-button" ${this.pcePadConfig.mode === "2-button" ? "selected" : ""}>2-Button Pad (I, II, Select, Run)</option>
+                <option value="6-button" ${this.pcePadConfig.mode === "6-button" ? "selected" : ""}>6-Button Avenue Pad 6 (I–VI, Select, Run)</option>
+              </select>
+            </div>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="pce-turbo-i" ${this.pcePadConfig.turboI ? "checked" : ""} />
+              <span>Turbo I (Rapid-Fire Button I)</span>
+            </label>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="pce-turbo-ii" ${this.pcePadConfig.turboII ? "checked" : ""} />
+              <span>Turbo II (Rapid-Fire Button II)</span>
+            </label>
+            <p class="wmul-hint">Supports up to 4P local Multitap over 128B InputFrame (D-Pad, I–VI, Run, Select). Switching 2-Button / 6-Button updates the neutral MIT SVG touch pad immediately.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -360,6 +391,7 @@ export class WmulInputMapperElement extends HTMLElement {
         ${ndsControlsHtml}
         ${gbControlsHtml}
         ${psxControlsHtml}
+        ${pceControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -410,6 +442,22 @@ export class WmulInputMapperElement extends HTMLElement {
     this.querySelector<HTMLInputElement>('[data-el="nds-lid-close"]')?.addEventListener("change", (ev) => {
       this.emit("wmul:lid-set", { closed: (ev.target as HTMLInputElement).checked });
     });
+
+    const pceModeSel = this.querySelector<HTMLSelectElement>('[data-el="pce-pad-mode"]');
+    const pceTurboI = this.querySelector<HTMLInputElement>('[data-el="pce-turbo-i"]');
+    const pceTurboII = this.querySelector<HTMLInputElement>('[data-el="pce-turbo-ii"]');
+    const emitPcePad = (): void => {
+      if (!pceModeSel || !pceTurboI || !pceTurboII) return;
+      this.pcePadConfig = {
+        mode: pceModeSel.value as PcePadMode,
+        turboI: pceTurboI.checked,
+        turboII: pceTurboII.checked,
+      };
+      this.emit("wmul:pce-pad-mode-change", { config: { ...this.pcePadConfig } });
+    };
+    pceModeSel?.addEventListener("change", emitPcePad);
+    pceTurboI?.addEventListener("change", emitPcePad);
+    pceTurboII?.addEventListener("change", emitPcePad);
 
     this.querySelector<HTMLButtonElement>('[data-el="reset-keys"]')?.addEventListener("click", () => {
       this.cancelCapture();

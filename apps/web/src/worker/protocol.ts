@@ -22,6 +22,10 @@ import type {
   Pc88BootMode,
   Pc88MachineProfile,
   Pc88RuntimeConfig,
+  PceHardwareProfile,
+  PcePadConfig,
+  PceRuntimeConfig,
+  PceVideoOptions,
   Psp3dScale,
   PspMpegPrefetchStats,
   PspRuntimeConfig,
@@ -110,6 +114,9 @@ export type MainToWorkerMessage =
       bytes?: Uint8Array;
       pinnedKey?: string;
     }
+  | { type: "set-pce-profile"; profile: PceHardwareProfile }
+  | { type: "set-pce-video-options"; options: PceVideoOptions }
+  | { type: "set-pce-pad-mode"; config: PcePadConfig }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -175,6 +182,7 @@ export type WorkerToMainMessage =
       gbaConfig?: GbaRuntimeConfig;
       gbConfig?: GbRuntimeConfig;
       psxConfig?: PsxRuntimeConfig;
+      pceConfig?: PceRuntimeConfig;
       pc88Config?: Pc88RuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -305,6 +313,19 @@ export type WorkerToMainMessage =
       name: string;
       backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
       byteLength: number;
+    }
+  | {
+      type: "pce-profile-updated";
+      profile: PceHardwareProfile;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "pce-video-options-updated";
+      options: PceVideoOptions;
+    }
+  | {
+      type: "pce-pad-mode-updated";
+      config: PcePadConfig;
     }
   | {
       type: "psp-utility-dialog";

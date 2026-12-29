@@ -14,6 +14,7 @@ members = [
     "crates/chips/cpu-z80",
     "crates/chips/cpu-spc700",
     "crates/chips/cpu-sm83",
+    "crates/chips/cpu-huc6280",
     "crates/chips/sound-psg",
     "crates/chips/sound-opll",
     "crates/chips/sound-y8950",
@@ -32,6 +33,7 @@ members = [
     "crates/systems/sys-gba",
     "crates/systems/sys-gb",
     "crates/systems/sys-psx",
+    "crates/systems/sys-pce",
     "apps/cli",
 ]
 
@@ -57,6 +59,7 @@ wasmulator-cpu-mips-r3000a = { path = "crates/chips/cpu-mips-r3000a" }
 wasmulator-cpu-z80 = { path = "crates/chips/cpu-z80" }
 wasmulator-cpu-spc700 = { path = "crates/chips/cpu-spc700" }
 wasmulator-cpu-sm83 = { path = "crates/chips/cpu-sm83" }
+wasmulator-cpu-huc6280 = { path = "crates/chips/cpu-huc6280" }
 wasmulator-sound-psg = { path = "crates/chips/sound-psg" }
 wasmulator-sound-opll = { path = "crates/chips/sound-opll" }
 wasmulator-sound-y8950 = { path = "crates/chips/sound-y8950" }
@@ -77,6 +80,7 @@ wasmulator-psp = { path = "crates/systems/sys-psp" }
 wasmulator-gba = { path = "crates/systems/sys-gba" }
 wasmulator-gb = { path = "crates/systems/sys-gb" }
 wasmulator-psx = { path = "crates/systems/sys-psx" }
+wasmulator-pce = { path = "crates/systems/sys-pce" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

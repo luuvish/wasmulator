@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Original neutral MIT SVG virtual touch controller generator derived dynamically from
-// SystemDescriptor.inputPorts. Supports D-Pad, neutral compass face buttons (N/S/E/W) or A/B/X/Y
-// (plus angled A/B handheld layout with L/R shoulders for GBA), Start/Select/Home/Hold pills,
-// and a responsive SVG Analog Thumbstick for PSP.
+// SystemDescriptor.inputPorts. Supports D-Pad, neutral compass face buttons (N/S/E/W), A/B/X/Y
+// (plus angled A/B handheld layout with L/R shoulders for GBA), PCE 2-button & 6-button layouts
+// (I-VI + Select/Run), Start/Select/Home/Hold pills, and a responsive SVG Analog Thumbstick for PSP.
 // Contains ZERO hardware vendor logos, wordmarks, or trademarked geometric button glyphs.
 
-import type { SystemDescriptor } from "../abi/types.js";
+import type { PcePadMode, SystemDescriptor } from "../abi/types.js";
+
+export interface VirtualPadOptions {
+  readonly pcePadMode?: PcePadMode;
+}
 
 export interface VirtualPadHitRect {
   readonly id: string;
@@ -43,11 +47,47 @@ export interface VirtualPadLayout {
   readonly centerButtons: readonly string[];
 }
 
-export function deriveVirtualPadLayout(descriptor: SystemDescriptor): VirtualPadLayout {
+export function deriveVirtualPadLayout(
+  descriptor: SystemDescriptor,
+  options?: VirtualPadOptions,
+): VirtualPadLayout {
   const port0 = descriptor.inputPorts.find((p) => p.device.kind === "gamepad");
   const btns = port0 && port0.device.kind === "gamepad" ? port0.device.buttons : ["A", "B", "SELECT", "START"];
   const axes = port0 && port0.device.kind === "gamepad" ? port0.device.axes : [];
   const has = (name: string): boolean => btns.includes(name);
+
+  const isPce = descriptor.slug === "pce" || (has("I") && has("II") && has("RUN"));
+  if (isPce) {
+    const mode: PcePadMode = options?.pcePadMode === "6-button" ? "6-button" : "2-button";
+    const actionButtons: VirtualPadButtonSpec[] =
+      mode === "6-button"
+        ? [
+            { id: "IV", label: "IV", cx: 30, cy: 52, r: 20 },
+            { id: "V", label: "V", cx: 80, cy: 52, r: 20 },
+            { id: "VI", label: "VI", cx: 130, cy: 52, r: 20 },
+            { id: "III", label: "III", cx: 30, cy: 108, r: 20 },
+            { id: "II", label: "II", cx: 80, cy: 108, r: 20 },
+            { id: "I", label: "I", cx: 130, cy: 108, r: 20 },
+          ]
+        : [
+            { id: "II", label: "II", cx: 52, cy: 96, r: 28 },
+            { id: "I", label: "I", cx: 118, cy: 66, r: 28 },
+          ];
+    const centerButtons: string[] = [];
+    if (has("SELECT")) centerButtons.push("SELECT");
+    if (has("RUN")) centerButtons.push("RUN");
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons,
+      centerButtons,
+    };
+  }
 
   const hasShoulders = has("L") || has("R") || has("L1") || has("R1");
   const hasL2R2 = has("L2") || has("R2");
@@ -101,15 +141,18 @@ export function deriveVirtualPadLayout(descriptor: SystemDescriptor): VirtualPad
 /**
  * Generates clean, original, neutral MIT SVG markup for the virtual touch controller.
  */
-export function renderVirtualPadSvgMarkup(descriptor: SystemDescriptor): string {
-  const layout = deriveVirtualPadLayout(descriptor);
+export function renderVirtualPadSvgMarkup(
+  descriptor: SystemDescriptor,
+  options?: VirtualPadOptions,
+): string {
+  const layout = deriveVirtualPadLayout(descriptor, options);
 
   const actionSvg = layout.actionButtons
     .map(
       (b) => `
       <g class="vpad-btn" data-btn="${b.id}" role="button" aria-label="${b.label}">
         <circle cx="${b.cx}" cy="${b.cy}" r="${b.r}" class="vpad-btn-bg" />
-        <text x="${b.cx}" y="${b.cy + 5}" text-anchor="middle" class="vpad-btn-label">${b.label}</text>
+        <text x="${b.cx}" y="${b.cy + 5}" text-anchor="middle" class="vpad-btn-label${b.r <= 20 ? " vpad-btn-label--sm" : ""}">${b.label}</text>
       </g>`,
     )
     .join("");

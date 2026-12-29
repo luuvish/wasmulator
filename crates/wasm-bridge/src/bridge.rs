@@ -1449,4 +1449,314 @@ mod tests {
             bridge.gpu_cmd_buffer_len()
         );
     }
+
+    #[test]
+    fn wasm_bridge_pce_dynamic_width_4p_multitap_raw_cheats_wmlt_wmov_and_adaptive_rewind() {
+        use wasmulator_core_api::button_bits;
+
+        static PCE_DESC: SystemDescriptor = SystemDescriptor {
+            id: SystemId::Pce,
+            display_name: "PC Engine",
+            native_fps_num: 21_477_272,
+            native_fps_den: 358_770,
+            displays: &[DisplayDescriptor {
+                id: 0,
+                label: "VCE",
+                max_width: 512,
+                max_height: 242,
+                par_num: 1,
+                par_den: 1,
+                aspect_num: 4,
+                aspect_den: 3,
+                touch_capable: false,
+            }],
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+
+        static PCE_REGIONS: &[MemoryRegionDesc] = &[
+            MemoryRegionDesc {
+                id: 0,
+                name: "WRAM",
+                base_addr: 0x2000,
+                size: 0x2000,
+                writable: true,
+            },
+            MemoryRegionDesc {
+                id: 2,
+                name: "ARCADE_DRAM",
+                base_addr: 0,
+                size: 0x20_0000,
+                writable: true,
+            },
+        ];
+
+        struct MockPceBridgeMachine {
+            frame: u64,
+            active_width: u16,
+            active_height: u16,
+            wram: [u8; 0x2000],
+            arcade_dram: Vec<u8>,
+            last_multitap_buttons: [u32; 4],
+            last_cheat_count: usize,
+        }
+
+        impl DebugInspector for MockPceBridgeMachine {
+            fn cpu_count(&self) -> u8 {
+                1
+            }
+            fn read_registers(&self, _cpu_id: u8) -> Vec<RegisterEntry> {
+                vec![RegisterEntry::new("PC", 0xE000, 16)]
+            }
+            fn disassemble(&self, _: u8, addr: u32, count: usize) -> Vec<DisasmLine> {
+                (0..count)
+                    .map(|i| DisasmLine {
+                        addr: addr + i as u32,
+                        bytes: [0xEA, 0, 0, 0, 0, 0, 0, 0],
+                        byte_len: 1,
+                        text: String::from("NOP"),
+                    })
+                    .collect()
+            }
+            fn memory_regions(&self) -> &'static [MemoryRegionDesc] {
+                PCE_REGIONS
+            }
+            fn read_memory(&self, region_id: u8, offset: u32, out: &mut [u8]) -> usize {
+                let slice = if region_id == 2 {
+                    self.arcade_dram
+                        .get(offset as usize..(offset as usize).saturating_add(out.len()))
+                } else if (0x2000..0x4000).contains(&offset) {
+                    let off = (offset - 0x2000) as usize;
+                    self.wram.get(off..off.saturating_add(out.len()))
+                } else if (0x1F_0000..0x1F_2000).contains(&offset) {
+                    let off = (offset - 0x1F_0000) as usize;
+                    self.wram.get(off..off.saturating_add(out.len()))
+                } else {
+                    None
+                };
+                if let Some(src) = slice {
+                    out.copy_from_slice(src);
+                    out.len()
+                } else {
+                    0
+                }
+            }
+            fn write_memory(&mut self, region_id: u8, offset: u32, data: &[u8]) -> usize {
+                let dst = if region_id == 2 {
+                    self.arcade_dram
+                        .get_mut(offset as usize..(offset as usize).saturating_add(data.len()))
+                } else if (0x2000..0x4000).contains(&offset) {
+                    let off = (offset - 0x2000) as usize;
+                    self.wram.get_mut(off..off.saturating_add(data.len()))
+                } else if (0x1F_0000..0x1F_2000).contains(&offset) {
+                    let off = (offset - 0x1F_0000) as usize;
+                    self.wram.get_mut(off..off.saturating_add(data.len()))
+                } else {
+                    None
+                };
+                if let Some(slot) = dst {
+                    slot.copy_from_slice(data);
+                    data.len()
+                } else {
+                    0
+                }
+            }
+            fn inspect_video_state(&self) -> VideoDebugSnapshot {
+                VideoDebugSnapshot::default()
+            }
+            fn set_breakpoint(&mut self, _: u8, _: u32, _: BreakpointKind) -> u32 {
+                0
+            }
+            fn clear_breakpoint(&mut self, _: u32) {}
+        }
+
+        impl Machine for MockPceBridgeMachine {
+            fn descriptor(&self) -> &'static SystemDescriptor {
+                &PCE_DESC
+            }
+            fn reset(&mut self, _: ResetKind) {
+                self.frame = 0;
+                self.active_width = 256;
+                self.active_height = 224;
+                self.wram.fill(0);
+                self.arcade_dram.fill(0);
+                self.last_multitap_buttons = [0; 4];
+            }
+            fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+                self.frame += 1;
+                self.last_multitap_buttons = ctx.input.pad_buttons;
+                // Cycle through PCE VCE dot-clock widths (256 / 341 / 512) and heights (224..242).
+                let (w, h) = match self.frame % 3 {
+                    1 => (256u16, 224u16),
+                    2 => (341u16, 240u16),
+                    _ => (512u16, 242u16),
+                };
+                self.active_width = w;
+                self.active_height = h;
+                if ctx.present_video {
+                    if let Some(mut surf) = ctx.video.surface_mut(0, w, h, PixelFormat::Rgba8888) {
+                        surf.put_pixel_rgba8888(0, 0, [0x22, 0x99, 0xEE, 0xFF]);
+                    }
+                    ctx.video
+                        .present(0, w, h, PixelFormat::Rgba8888, InterlaceField::Progressive);
+                }
+                let samples = [0.0f32; 1604];
+                ctx.audio.push_stereo_f32(&samples);
+                Ok(FrameStats {
+                    cycles_executed: 119_590,
+                    instructions_executed: 30_000,
+                    frame_number: self.frame,
+                    audio_frames_produced: 802,
+                    gpu_command_bytes: 0,
+                    video_updated: ctx.present_video,
+                    persistent_dirty: false,
+                    rumble: [[0; 2]; 4],
+                })
+            }
+            fn step_cycles(
+                &mut self,
+                _: u32,
+                _: &mut FrameContext<'_>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn step_instruction(
+                &mut self,
+                _: &mut FrameContext<'_>,
+                _: Option<&mut dyn DebugProbe>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+                let mut meta = [0u8; 28];
+                meta[0..8].copy_from_slice(&self.frame.to_le_bytes());
+                meta[8..10].copy_from_slice(&self.active_width.to_le_bytes());
+                meta[10..12].copy_from_slice(&self.active_height.to_le_bytes());
+                for (i, b) in self.last_multitap_buttons.iter().enumerate() {
+                    let off = 12 + i * 4;
+                    meta[off..off + 4].copy_from_slice(&b.to_le_bytes());
+                }
+                writer.write_section_bytes("PCE_META", 1, &meta)?;
+                writer.write_section_bytes("WRAM", 1, &self.wram)?;
+                Ok(())
+            }
+            fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+                reader.expect_system(SystemId::Pce, 1)?;
+                let (_, meta) = reader.read_section_bytes("PCE_META")?;
+                self.frame = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+                self.active_width = u16::from_le_bytes([meta[8], meta[9]]);
+                self.active_height = u16::from_le_bytes([meta[10], meta[11]]);
+                for i in 0..4 {
+                    let off = 12 + i * 4;
+                    self.last_multitap_buttons[i] =
+                        u32::from_le_bytes(meta[off..off + 4].try_into().unwrap());
+                }
+                let (_, wram) = reader.read_section_bytes("WRAM")?;
+                self.wram.copy_from_slice(wram);
+                Ok(())
+            }
+            fn take_dirty_pages(&mut self, out: &mut [u64]) {
+                out.fill(0);
+            }
+            fn sync_cheats(&mut self, cheats: &CheatTable) {
+                self.last_cheat_count = cheats.entries().len();
+            }
+            fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn inspector(&mut self) -> Option<&mut dyn DebugInspector> {
+                Some(self)
+            }
+        }
+
+        let mut bridge = WasmMachineBridge::new(
+            MockPceBridgeMachine {
+                frame: 0,
+                active_width: 256,
+                active_height: 224,
+                wram: [0u8; 0x2000],
+                arcade_dram: vec![0u8; 0x20_0000],
+                last_multitap_buttons: [0; 4],
+                last_cheat_count: 0,
+            },
+            1,
+        );
+        assert_eq!(bridge.descriptor().id, SystemId::Pce);
+        assert!(bridge.descriptor_json().contains("\"Pce\""));
+        assert_eq!(bridge.video_buffer_len(0), 512 * 242 * 4);
+        assert_eq!(bridge.video_buffer_len(1), 0);
+
+        let initial_epoch = bridge.memory_epoch();
+
+        // Drive 4P Multitap + 6-button inputs across dynamic 256 / 341 / 512 horizontal modes.
+        let mut inp = InputFrame::neutral();
+        inp.set_button(0, button_bits::A | button_bits::START, true);
+        inp.set_button(1, button_bits::X | button_bits::Y, true);
+        inp.set_button(2, button_bits::L | button_bits::R, true);
+        inp.set_button(3, button_bits::B | button_bits::SELECT, true);
+        bridge.input_buffer_mut().copy_from_slice(&inp.to_bytes());
+
+        for (expected_w, expected_h) in [(256, 224), (341, 240), (512, 242)] {
+            bridge.run_frame(0.5, true).unwrap();
+            assert_eq!(bridge.video_width(0), expected_w);
+            assert_eq!(bridge.video_height(0), expected_h);
+        }
+        assert_eq!(bridge.memory_epoch(), initial_epoch); // zero video buffer reallocation
+        assert_eq!(bridge.machine().last_multitap_buttons, inp.pad_buttons);
+
+        // WMLT save/load + WMOV v2 record/replay store SystemId::Pce == 9 at offset 8..10.
+        let state = bridge.save_state_wmlt(true).unwrap();
+        assert_eq!(u16::from_le_bytes([state[8], state[9]]), 9);
+
+        bridge.start_movie_recording(true).unwrap();
+        bridge.run_frame(0.5, true).unwrap();
+        let movie = bridge.stop_movie_recording().unwrap();
+        assert_eq!(u16::from_le_bytes([movie[8], movie[9]]), 9);
+
+        // Stride-1 HuCard rewind steps back 1 frame cleanly.
+        assert_eq!(bridge.rewind_frames(1).unwrap(), 3);
+        assert_eq!(bridge.machine().frame, 3);
+
+        // Adaptive 4-frame stride (for 2 MiB Arcade Card) records & micro-replays accurately.
+        bridge.clear_rewind();
+        bridge.set_rewind_config(true, 64, 4);
+        for _ in 0..6 {
+            bridge.run_frame(0.5, true).unwrap();
+        }
+        assert_eq!(bridge.rewind_stats().stride, 4);
+        assert_eq!(bridge.rewind_frames(2).unwrap(), 7);
+        assert_eq!(bridge.machine().frame, 7);
+
+        // Restore WMLT + replay WMOV v2 with neutral live input.
+        bridge.load_state_wmlt(&state, true).unwrap();
+        assert_eq!(bridge.machine().frame, 3);
+        assert_eq!(bridge.load_movie_bytes(&movie).unwrap(), 1);
+        bridge.input_buffer_mut().fill(0);
+        bridge.run_frame(0.5, true).unwrap();
+        assert_eq!(bridge.machine().last_multitap_buttons, inp.pad_buttons);
+
+        // PCE Raw RAM (16-bit logical, 21-bit physical, Arcade Card region) and Raw ROM cheats.
+        bridge.add_cheat("Logical", "2010:63").unwrap();
+        bridge.add_cheat("Phys21", "1F0020:16:03E7").unwrap();
+        bridge.add_cheat("Arcade", "02:180000:8:7F").unwrap();
+        bridge.add_cheat("RomPatch", "ROM:028123:EA=A9").unwrap();
+        assert_eq!(bridge.machine().last_cheat_count, 4);
+        bridge.run_frame(0.5, false).unwrap();
+        assert_eq!(bridge.machine().wram[0x0010], 0x63);
+        assert_eq!(
+            u16::from_le_bytes([bridge.machine().wram[0x0020], bridge.machine().wram[0x0021]]),
+            0x03E7
+        );
+        assert_eq!(bridge.machine().arcade_dram[0x18_0000], 0x7F);
+    }
 }

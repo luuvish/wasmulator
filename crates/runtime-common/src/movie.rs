@@ -945,8 +945,85 @@ mod tests {
             SystemId::Psx
         );
 
-        // Reserved system IDs (9..=16) remain rejected in WMOV headers.
-        for reserved in [9u16, 16] {
+        // Reserved system IDs (10..=16) remain rejected in WMOV headers.
+        for reserved in [10u16, 16] {
+            let mut bad = bin.clone();
+            bad[8..10].copy_from_slice(&reserved.to_le_bytes());
+            assert_eq!(
+                WmovHeader::from_bytes(&bad).unwrap_err(),
+                MovieError::UnknownSystemId(reserved)
+            );
+        }
+    }
+
+    #[test]
+    fn wmov_v2_v1_and_jsonl_round_trip_for_pce() {
+        let mut movie = WmovMovie::new(SystemId::Pce, [0x9Au8; 32]);
+        movie.push_run(12, InputFrame::neutral());
+
+        // 4P Multitap + 6-button Avenue Pad 6 inputs across all 4 ports.
+        let mut multitap = InputFrame::neutral();
+        multitap.set_button(
+            0,
+            button_bits::UP | button_bits::A | button_bits::B | button_bits::START,
+            true,
+        );
+        multitap.set_button(
+            1,
+            button_bits::RIGHT | button_bits::X | button_bits::Y | button_bits::L | button_bits::R,
+            true,
+        );
+        multitap.set_button(2, button_bits::LEFT | button_bits::SELECT, true);
+        multitap.set_button(3, button_bits::DOWN | button_bits::A, true);
+        movie.push_run(8, multitap);
+
+        // WMOV v2 binary wire format stores SystemId::Pce == 9 at offset 8..10.
+        let bin = movie.to_bytes().unwrap();
+        assert_eq!(u16::from_le_bytes([bin[4], bin[5]]), WMOV_FORMAT_VERSION);
+        assert_eq!(u16::from_le_bytes([bin[8], bin[9]]), 9);
+        let decoded = WmovMovie::from_bytes(&bin).unwrap();
+        assert_eq!(decoded, movie);
+        assert_eq!(decoded.header.system_id, SystemId::Pce);
+        assert_eq!(decoded.frame_at(12), Some(multitap));
+
+        // JSONL export/import uses canonical slug `"pce"` and re-encodes identically.
+        let jsonl = export_jsonl(&movie).unwrap();
+        assert!(jsonl.contains(r#""system":"pce""#));
+        let reimported = import_jsonl(&jsonl).unwrap();
+        assert_eq!(reimported, movie);
+        assert_eq!(reimported.to_bytes().unwrap(), bin);
+
+        // Legacy WMOV v1 (64B) container with SystemId::Pce = 9 upgrades cleanly to 128B.
+        let mut v1_hdr = WmovHeader::new(SystemId::Pce, [0x9Bu8; 32]);
+        v1_hdr.version = WMOV_FORMAT_VERSION_V1;
+        v1_hdr.total_frames = 4;
+        let mut f1 = [0u8; INPUT_FRAME_V1_BYTES];
+        f1[0..4].copy_from_slice(&(button_bits::A | button_bits::START).to_le_bytes());
+        f1[4..8].copy_from_slice(&(button_bits::B | button_bits::SELECT).to_le_bytes());
+        let mut v1_bin = Vec::new();
+        v1_bin.extend_from_slice(&v1_hdr.to_bytes());
+        let mut mask = 0u64;
+        for (i, &b) in f1.iter().enumerate() {
+            if b != 0 {
+                mask |= 1u64 << i;
+            }
+        }
+        v1_bin.extend_from_slice(&4u32.to_le_bytes());
+        v1_bin.extend_from_slice(&mask.to_le_bytes());
+        for (i, &b) in f1.iter().enumerate() {
+            if (mask & (1u64 << i)) != 0 {
+                v1_bin.push(b);
+            }
+        }
+        let decoded_v1 = WmovMovie::from_bytes(&v1_bin).unwrap();
+        assert_eq!(decoded_v1.header.system_id, SystemId::Pce);
+        assert_eq!(decoded_v1.total_frames(), 4);
+        assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
+        assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[2], 0);
+        assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[3], 0);
+
+        // Reserved system IDs (`10..=16`) remain rejected in WMOV headers.
+        for reserved in [10u16, 12, 16] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(

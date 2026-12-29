@@ -11,6 +11,7 @@ import {
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
+  PCE_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
@@ -24,6 +25,7 @@ import {
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
+  type PceHardwareProfile,
   type PsxControllerMode,
   type PsxRegion,
   type SnesRegion,
@@ -41,6 +43,7 @@ import {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPc88FirmwareStatus,
+  formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
   formatSnesDspFirmwareStatus,
@@ -73,6 +76,7 @@ export interface StoragePanelState {
   gbProfile?: GbHardwareProfile | null;
   psxRegion?: PsxRegion | null;
   psxControllerMode?: PsxControllerMode | null;
+  pceProfile?: PceHardwareProfile | null;
   pc88Config?: Pc88RuntimeConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
@@ -115,6 +119,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     gbProfile: null,
     psxRegion: null,
     psxControllerMode: null,
+    pceProfile: null,
     pc88Config: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
@@ -144,6 +149,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isGba = this.state.systemSlug === "gba";
     const isGb = this.state.systemSlug === "gb";
     const isPsx = this.state.systemSlug === "psx";
+    const isPce = this.state.systemSlug === "pce";
     const isPc88 = this.state.systemSlug === "pc88";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
@@ -162,6 +168,9 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const psxFwStatus = isPsx
       ? formatPsxFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const pceFwStatus = isPce
+      ? formatPceFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const pc88FwStatus = isPc88
       ? formatPc88FirmwareStatus(this.state.installedFirmwareKeys)
@@ -384,6 +393,32 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const pceProfileVal = this.state.pceProfile ?? "auto";
+    const pceConfigHtml =
+      isPce && pceFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="pce-config-card">
+            <h4>PCE / SuperGrafx / CD-ROM² &amp; System Card</h4>
+            <div class="wmul-field">
+              <label for="wmul-pce-storage-profile">Hardware Profile</label>
+              <select id="wmul-pce-storage-profile" class="wmul-select" data-el="pce-storage-profile">
+                <option value="auto" ${pceProfileVal === "auto" ? "selected" : ""}>Auto (HuCard / SGX / CD-ROM²)</option>
+                <option value="pce" ${pceProfileVal === "pce" ? "selected" : ""}>PC Engine / TG-16</option>
+                <option value="supergrafx" ${pceProfileVal === "supergrafx" ? "selected" : ""}>SuperGrafx (Dual VDC + VPC)</option>
+                <option value="cdrom2" ${pceProfileVal === "cdrom2" ? "selected" : ""}>CD-ROM² (64 KiB CD RAM)</option>
+                <option value="super-cdrom2" ${pceProfileVal === "super-cdrom2" ? "selected" : ""}>Super CD-ROM² (256 KiB CD RAM)</option>
+                <option value="arcade-card" ${pceProfileVal === "arcade-card" ? "selected" : ""}>Arcade Card (2 MiB DRAM)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${pceFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="pce-hle-badge" role="status">
+              ${escapeHtml(pceFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(pceFwStatus.noticeText)}</p>
+            <p class="wmul-hint">CD-ROM² <code>.cue</code>/<code>.bin</code>/<code>.chd</code> images (&gt;64 MiB) stream instantaneously via Worker <code>FileReaderSync</code> + 64 KiB LRU (optional Pin to OPFS). 2 KiB BRAM persists to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
+          </div>
+        `
+        : "";
+
     const pc88ProfileVal = this.state.pc88Config?.profile ?? "mk2sr";
     const pc88ModeVal = this.state.pc88Config?.mode ?? "v2";
     const pc88ConfigHtml =
@@ -434,7 +469,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isNds && slot.slotId === NDS_MEDIA_SLOT.SAVE_BACKUP && Boolean(this.state.mediaName)) ||
                   (isGba && slot.slotId === GBA_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
                   (isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && Boolean(this.state.mediaName)) ||
-                  (isPsx && (slot.slotId === PSX_MEDIA_SLOT.MC0 || slot.slotId === PSX_MEDIA_SLOT.MC1)));
+                  (isPsx && (slot.slotId === PSX_MEDIA_SLOT.MC0 || slot.slotId === PSX_MEDIA_SLOT.MC1)) ||
+                  (isPce && slot.slotId === PCE_MEDIA_SLOT.BRAM && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${mounted.writable ? (mounted.dirty ? " · Dirty" : " · Writable") : ""}`
                 : isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && this.state.mediaName
@@ -449,6 +485,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                           ? `Auto OPFS 128 KiB Memory Card 1 (mc0 · .mcr)`
                           : isPsx && slot.slotId === PSX_MEDIA_SLOT.MC1
                             ? `Auto OPFS 128 KiB Memory Card 2 (mc1 · .mcr)`
+                            : isPce && slot.slotId === PCE_MEDIA_SLOT.BRAM && this.state.mediaName
+                              ? `Auto OPFS 2 KiB Backup RAM (${slot.extensions.join(", ")})`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -609,6 +647,15 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const pceFwNoticeHtml =
+      isPce && pceFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${pceFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="pce-fw-hle-notice" role="status">
+            ${escapeHtml(pceFwStatus.badgeText)}
+          </div>
+        `
+        : "";
+
     const pc88FwNoticeHtml =
       isPc88 && pc88FwStatus
         ? `
@@ -662,6 +709,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${gbaConfigHtml}
         ${gbConfigHtml}
         ${psxConfigHtml}
+        ${pceConfigHtml}
         ${pc88ConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
@@ -699,6 +747,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${gbaFwNoticeHtml}
         ${gbFwNoticeHtml}
         ${psxFwNoticeHtml}
+        ${pceFwNoticeHtml}
         ${pc88FwNoticeHtml}
         ${biosHtml}
       </section>
@@ -754,6 +803,11 @@ export class WmulStoragePanelElement extends HTMLElement {
       if (!file) return;
       this.emit("wmul:psx-disc-swap", { file });
       input.value = "";
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="pce-storage-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as PceHardwareProfile;
+      this.emit("wmul:pce-profile-change", { profile });
     });
 
     const pc88ProfSel = this.querySelector<HTMLSelectElement>('[data-el="pc88-storage-profile"]');

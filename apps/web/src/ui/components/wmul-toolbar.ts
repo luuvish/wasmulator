@@ -74,7 +74,14 @@ export class WmulToolbarElement extends HTMLElement {
 
   private render(): void {
     const sysOptions = SYSTEM_SLUGS.map((slug) => {
-      const label = slug === "gb" ? "GB / GBC" : slug === "pc88" ? "PC-8801" : slug.toUpperCase();
+      const label =
+        slug === "gb"
+          ? "GB / GBC"
+          : slug === "pce"
+            ? "PCE / TG-16"
+            : slug === "pc88"
+              ? "PC-8801"
+              : slug.toUpperCase();
       return `<option value="${slug}">${label}</option>`;
     }).join("");
 
