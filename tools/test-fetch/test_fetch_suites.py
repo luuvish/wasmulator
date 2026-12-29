@@ -64,7 +64,7 @@ class FetchSuitesTests(unittest.TestCase):
                     for rel in asset.get("expected_files", []):
                         all_dests.add(f"{prefix}/{rel}")
 
-        # Verify expected Phase 1 NES and Phase 2 MSX suites are declared.
+        # Verify expected Phase 1 NES, Phase 2 MSX, and Phase 7 GB/GBC suites are declared.
         for required_suite in (
             "single-step-65x02-nes",
             "nes-nestest",
@@ -73,6 +73,13 @@ class FetchSuitesTests(unittest.TestCase):
             "msx-cbios",
             "msx-diagnostics-v2",
             "msx-vdpcmd",
+            "single-step-sm83",
+            "gb-blargg-cpu",
+            "gb-blargg-sound",
+            "gb-mooneye",
+            "gb-samesuite",
+            "gb-dmg-acid2",
+            "gb-cgb-acid2",
         ):
             self.assertIn(required_suite, suite_ids)
 
@@ -160,6 +167,38 @@ class FetchSuitesTests(unittest.TestCase):
         self.assertTrue(any(r.get("pad0", 0) or r.get("pad1", 0) for r in runs))
         self.assertTrue(any(r.get("keyboard_matrix") for r in runs))
         self.assertTrue(any(r.get("pointer_x", 0) or r.get("pointer_y", 0) for r in runs))
+
+        # Cross-validate tests/suites/gb.toml against tests/fetch-suites.toml.
+        gb_suite_path = repo_root / "tests" / "suites" / "gb.toml"
+        gb_suite = fetch_suites.loads_toml(gb_suite_path.read_text(encoding="utf-8"))
+        self.assertEqual(gb_suite["schema_version"], 1)
+        self.assertEqual(gb_suite["system"], "gb")
+        self.assertEqual(gb_suite["asset_root"], "local/test-suites")
+        valid_gb_profiles = {"auto", "dmg", "cgb"}
+        valid_pass_kinds = {"nestest_log", "blargg_6000", "framebuffer_hash"}
+        gb_suites_covered: set[str] = set()
+        seen_gb_case_names: set[str] = set()
+        for case in gb_suite["cases"]:
+            self.assertNotIn(case["name"], seen_gb_case_names)
+            seen_gb_case_names.add(case["name"])
+            gb_suites_covered.add(case["suite"])
+            if "profile" in case:
+                self.assertIn(case["profile"], valid_gb_profiles)
+            self.assertIn(
+                case["rom"],
+                all_dests,
+                f"GB test case {case['name']} references unprocured ROM {case['rom']}",
+            )
+            self.assertIn(case["pass"]["kind"], valid_pass_kinds)
+        for expected_suite in (
+            "gb-blargg-cpu",
+            "gb-blargg-sound",
+            "gb-mooneye",
+            "gb-samesuite",
+            "gb-dmg-acid2",
+            "gb-cgb-acid2",
+        ):
+            self.assertIn(expected_suite, gb_suites_covered)
 
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -543,6 +582,163 @@ sha256 = "{zip_sha}"
                     ]
                 ),
                 0,
+            )
+
+    def test_archive_prefixes_and_keep_archive_false_extracted_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            serve_dir = tmp / "upstream"
+            serve_dir.mkdir()
+            out_dir = tmp / "local" / "test-suites"
+
+            bundle_zip = serve_dir / "multi-bundle.zip"
+            rom_a = b"GB_TEST_A" + (b"\x00" * 24)
+            rom_b = b"GB_TEST_B" + (b"\x01" * 24)
+            with zipfile.ZipFile(bundle_zip, "w") as zf:
+                zf.writestr("same-suite/dma/hdma.gb", rom_a)
+                zf.writestr("same-suite/ppu/bgpi.gb", rom_b)
+                zf.writestr("same-suite/extra.md", b"skip me")
+                zf.writestr("other-suite/dma/hdma.gb", b"excluded third party")
+            zip_sha = _sha256_bytes(bundle_zip.read_bytes())
+            tree_sha = fetch_suites.compute_extracted_tree_sha256(
+                {
+                    "dma/hdma.gb": _sha256_bytes(rom_a),
+                    "ppu/bgpi.gb": _sha256_bytes(rom_b),
+                }
+            )
+
+            # keep_archive = false without extracted_sha256 must fail manifest validation.
+            bad_manifest = tmp / "missing-tree-sha.toml"
+            bad_manifest.write_text(
+                f"""# SPDX-License-Identifier: MIT
+schema_version = 1
+output_dir = "local/test-suites"
+allowed_licenses = ["MIT"]
+
+[[suites]]
+id = "gb-samesuite"
+system = "gb"
+tier = 2
+license = "MIT"
+
+[[suites.assets]]
+id = "bundle"
+kind = "archive"
+archive_format = "zip"
+url = "{bundle_zip.as_uri()}"
+dest = "gb/samesuite"
+archive_prefixes = ["same-suite/"]
+strip_components = 1
+extract_prefixes = ["dma/", "ppu/"]
+keep_archive = false
+sha256 = "{zip_sha}"
+""",
+                encoding="utf-8",
+            )
+            with self.assertRaises(fetch_suites.ManifestError):
+                fetch_suites.load_and_validate_manifest(
+                    bad_manifest, repo_root=tmp, allow_local_urls=True
+                )
+
+            manifest_path = tmp / "fetch-samesuite.toml"
+            manifest_path.write_text(
+                f"""# SPDX-License-Identifier: MIT
+schema_version = 1
+output_dir = "local/test-suites"
+allowed_licenses = ["MIT"]
+
+[[suites]]
+id = "gb-samesuite"
+system = "gb"
+tier = 2
+license = "MIT"
+
+[[suites.assets]]
+id = "bundle"
+kind = "archive"
+archive_format = "zip"
+url = "{bundle_zip.as_uri()}"
+dest = "gb/samesuite"
+archive_prefixes = ["same-suite/"]
+strip_components = 1
+extract_prefixes = ["dma/", "ppu/"]
+expected_files = ["dma/hdma.gb", "ppu/bgpi.gb"]
+keep_archive = false
+sha256 = "{zip_sha}"
+extracted_sha256 = "{tree_sha}"
+""",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                fetch_suites.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--output-dir",
+                        str(out_dir),
+                        "--allow-local-urls",
+                    ]
+                ),
+                0,
+            )
+            # Only the allowed subtree exists; source archive is not kept on disk.
+            self.assertEqual((out_dir / "gb" / "samesuite" / "dma" / "hdma.gb").read_bytes(), rom_a)
+            self.assertEqual((out_dir / "gb" / "samesuite" / "ppu" / "bgpi.gb").read_bytes(), rom_b)
+            self.assertFalse((out_dir / "gb" / "samesuite" / "extra.md").exists())
+            self.assertFalse((out_dir / ".archives" / "gb-samesuite" / "bundle.zip").exists())
+
+            self.assertEqual(
+                fetch_suites.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--output-dir",
+                        str(out_dir),
+                        "--allow-local-urls",
+                        "--verify-only",
+                    ]
+                ),
+                0,
+            )
+
+            # Injecting an unexpected extra file must fail extracted_sha256 verification.
+            rogue = out_dir / "gb" / "samesuite" / "rogue.gb"
+            rogue.write_bytes(b"rogue")
+            self.assertEqual(
+                fetch_suites.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--output-dir",
+                        str(out_dir),
+                        "--allow-local-urls",
+                        "--verify-only",
+                    ]
+                ),
+                1,
+            )
+            rogue.unlink()
+
+            # Tampering with both a file and the stamp must still fail extracted_sha256 verification.
+            tampered = b"TAMPERED"
+            (out_dir / "gb" / "samesuite" / "dma" / "hdma.gb").write_bytes(tampered)
+            stamp_path = out_dir / "gb" / "samesuite" / fetch_suites.ARCHIVE_STAMP_FILENAME
+            stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+            stamp["files"]["dma/hdma.gb"] = _sha256_bytes(tampered)
+            stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
+            self.assertEqual(
+                fetch_suites.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--output-dir",
+                        str(out_dir),
+                        "--allow-local-urls",
+                        "--verify-only",
+                    ]
+                ),
+                1,
             )
 
 
