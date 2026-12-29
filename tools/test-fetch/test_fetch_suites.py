@@ -64,7 +64,7 @@ class FetchSuitesTests(unittest.TestCase):
                     for rel in asset.get("expected_files", []):
                         all_dests.add(f"{prefix}/{rel}")
 
-        # Verify expected Phase 1 NES, Phase 2 MSX, and Phase 7 GB/GBC suites are declared.
+        # Verify expected Phase 1 NES, Phase 2 MSX, Phase 5 PSP, Phase 6 GBA, and Phase 7 GB/GBC suites are declared.
         for required_suite in (
             "single-step-65x02-nes",
             "nes-nestest",
@@ -73,6 +73,10 @@ class FetchSuitesTests(unittest.TestCase):
             "msx-cbios",
             "msx-diagnostics-v2",
             "msx-vdpcmd",
+            "psp-graphicsdemo",
+            "psp-pspbench",
+            "psp-pspdx-demo",
+            "gba-jsmolka-tests",
             "single-step-sm83",
             "gb-blargg-cpu",
             "gb-blargg-sound",
@@ -82,6 +86,13 @@ class FetchSuitesTests(unittest.TestCase):
             "gb-cgb-acid2",
         ):
             self.assertIn(required_suite, suite_ids)
+
+        suites_by_id = {suite["id"]: suite for suite in manifest["suites"]}
+        for psp_suite_id in ("psp-graphicsdemo", "psp-pspbench", "psp-pspdx-demo"):
+            psp_entry = suites_by_id[psp_suite_id]
+            self.assertEqual(psp_entry["system"], "psp")
+            self.assertEqual(psp_entry["tier"], 2)
+            self.assertIn(psp_entry["license"], fetch_suites.ALLOWED_LICENSES)
 
         # Cross-validate tests/suites/nes.toml against tests/fetch-suites.toml and smoke movie.
         nes_suite_path = repo_root / "tests" / "suites" / "nes.toml"
@@ -167,6 +178,91 @@ class FetchSuitesTests(unittest.TestCase):
         self.assertTrue(any(r.get("pad0", 0) or r.get("pad1", 0) for r in runs))
         self.assertTrue(any(r.get("keyboard_matrix") for r in runs))
         self.assertTrue(any(r.get("pointer_x", 0) or r.get("pointer_y", 0) for r in runs))
+
+        # Cross-validate tests/suites/psp.toml against tests/fetch-suites.toml and smoke movie.
+        psp_suite_path = repo_root / "tests" / "suites" / "psp.toml"
+        self.assertTrue(psp_suite_path.is_file())
+        psp_suite_text = psp_suite_path.read_text(encoding="utf-8")
+        psp_suite = fetch_suites.loads_toml(psp_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(psp_suite_text), psp_suite)
+        self.assertEqual(psp_suite["schema_version"], 1)
+        self.assertEqual(psp_suite["system"], "psp")
+
+        psp_det = psp_suite["determinism"]
+        self.assertEqual(psp_det["total_frames"], 120)
+        self.assertEqual(psp_det["save_state_split_frame"], 60)
+        self.assertEqual(psp_det["rewind_frames"], 30)
+        self.assertIn(
+            psp_det["smoke_rom"],
+            all_dests,
+            f"PSP determinism smoke_rom references unprocured asset {psp_det['smoke_rom']}",
+        )
+
+        psp_case_suites: set[str] = set()
+        for case in psp_suite["cases"]:
+            self.assertIn(case["suite"], suite_ids)
+            self.assertIn(
+                case["rom"],
+                all_dests,
+                f"PSP test case {case['name']} references unprocured ROM {case['rom']}",
+            )
+            if case.get("required", True):
+                psp_case_suites.add(case["suite"])
+        self.assertTrue(
+            {"psp-pspdx-demo", "psp-graphicsdemo", "psp-pspbench"}.issubset(psp_case_suites),
+            f"Expected required PSP cases for all 3 suites, got {sorted(psp_case_suites)}",
+        )
+
+        psp_movie_path = repo_root / psp_det["smoke_movie"]
+        self.assertTrue(psp_movie_path.is_file())
+        psp_movie_lines = [
+            json.loads(line)
+            for line in psp_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        psp_hdr = psp_movie_lines[0]
+        self.assertEqual(psp_hdr["type"], "header")
+        self.assertIn(psp_hdr["version"], (1, 2))
+        self.assertEqual(psp_hdr["system"], "psp")
+        self.assertEqual(psp_hdr["total_frames"], psp_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(
+                fetch_suites.is_valid_sha256(psp_hdr[fp_key]),
+                f"PSP smoke movie header {fp_key} must be 64 lowercase hex chars",
+            )
+
+        psp_runs = psp_movie_lines[1:]
+        cursor = 0
+        union_pad0 = 0
+        lx_values: list[int] = []
+        ly_values: list[int] = []
+        for entry in psp_runs:
+            self.assertEqual(entry["frame"], cursor)
+            repeat = entry.get("repeat", 1)
+            self.assertIsInstance(repeat, int)
+            self.assertGreater(repeat, 0)
+            cursor += repeat
+            union_pad0 |= int(entry.get("pad0", 0))
+            if "pad0_axes" in entry:
+                axes = entry["pad0_axes"]
+                self.assertIsInstance(axes, list)
+                self.assertIn(len(axes), (4, 6))
+                for val in axes:
+                    self.assertIsInstance(val, int)
+                    self.assertGreaterEqual(val, -32768)
+                    self.assertLessEqual(val, 32767)
+                lx_values.append(axes[0])
+                ly_values.append(axes[1])
+        self.assertEqual(cursor, psp_hdr["total_frames"])
+        # All 13 PSP neutral digital buttons (up/down/left/right/e/s/w/n/l/r/select/start/home)
+        self.assertEqual(
+            union_pad0 & 0x1FFF,
+            0x1FFF,
+            f"PSP smoke movie must exercise all 13 digital buttons (0x1FFF), got 0x{union_pad0:04X}",
+        )
+        # 2-axis analog stick exercises both positive and negative deflections on LX and LY.
+        self.assertTrue(any(v > 0 for v in lx_values) and any(v < 0 for v in lx_values))
+        self.assertTrue(any(v > 0 for v in ly_values) and any(v < 0 for v in ly_values))
 
         # Cross-validate tests/suites/gb.toml against tests/fetch-suites.toml.
         gb_suite_path = repo_root / "tests" / "suites" / "gb.toml"
