@@ -19,6 +19,10 @@ import type {
   MsxRegion,
   Nds3dScale,
   NdsRuntimeConfig,
+  PceHardwareProfile,
+  PcePadConfig,
+  PceRuntimeConfig,
+  PceVideoOptions,
   Psp3dScale,
   PspMpegPrefetchStats,
   PspRuntimeConfig,
@@ -86,6 +90,9 @@ export type MainToWorkerMessage =
       customColors?: GbDmgPaletteColors;
     }
   | { type: "set-gb-color-correction"; enabled: boolean }
+  | { type: "set-pce-profile"; profile: PceHardwareProfile }
+  | { type: "set-pce-video-options"; options: PceVideoOptions }
+  | { type: "set-pce-pad-mode"; config: PcePadConfig }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -150,6 +157,7 @@ export type WorkerToMainMessage =
       pspConfig?: PspRuntimeConfig;
       gbaConfig?: GbaRuntimeConfig;
       gbConfig?: GbRuntimeConfig;
+      pceConfig?: PceRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
@@ -249,6 +257,19 @@ export type WorkerToMainMessage =
   | {
       type: "gb-color-correction-updated";
       enabled: boolean;
+    }
+  | {
+      type: "pce-profile-updated";
+      profile: PceHardwareProfile;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "pce-video-options-updated";
+      options: PceVideoOptions;
+    }
+  | {
+      type: "pce-pad-mode-updated";
+      config: PcePadConfig;
     }
   | {
       type: "psp-utility-dialog";

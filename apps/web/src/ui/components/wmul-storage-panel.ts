@@ -10,6 +10,7 @@ import {
   GBA_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
+  PCE_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
   type FirmwareSlotDescriptor,
@@ -19,6 +20,7 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type PceHardwareProfile,
   type SnesRegion,
   type SystemSlug,
 } from "../../abi/types.js";
@@ -33,6 +35,7 @@ import {
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
+  formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatSnesDspFirmwareStatus,
 } from "../shell-policy.js";
@@ -62,6 +65,7 @@ export interface StoragePanelState {
   msxExpansionAudio: MsxExpansionAudioConfig;
   snesRegion: SnesRegion | null;
   gbProfile?: GbHardwareProfile | null;
+  pceProfile?: PceHardwareProfile | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -101,6 +105,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     msxExpansionAudio: { ...DEFAULT_MSX_EXPANSION_AUDIO },
     snesRegion: null,
     gbProfile: null,
+    pceProfile: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -128,6 +133,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isPsp = this.state.systemSlug === "psp";
     const isGba = this.state.systemSlug === "gba";
     const isGb = this.state.systemSlug === "gb";
+    const isPce = this.state.systemSlug === "pce";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -142,6 +148,9 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const gbFwStatus = isGb
       ? formatGbFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const pceFwStatus = isPce
+      ? formatPceFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -324,6 +333,32 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const pceProfileVal = this.state.pceProfile ?? "auto";
+    const pceConfigHtml =
+      isPce && pceFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="pce-config-card">
+            <h4>PCE / SuperGrafx / CD-ROM² &amp; System Card</h4>
+            <div class="wmul-field">
+              <label for="wmul-pce-storage-profile">Hardware Profile</label>
+              <select id="wmul-pce-storage-profile" class="wmul-select" data-el="pce-storage-profile">
+                <option value="auto" ${pceProfileVal === "auto" ? "selected" : ""}>Auto (HuCard / SGX / CD-ROM²)</option>
+                <option value="pce" ${pceProfileVal === "pce" ? "selected" : ""}>PC Engine / TG-16</option>
+                <option value="supergrafx" ${pceProfileVal === "supergrafx" ? "selected" : ""}>SuperGrafx (Dual VDC + VPC)</option>
+                <option value="cdrom2" ${pceProfileVal === "cdrom2" ? "selected" : ""}>CD-ROM² (64 KiB CD RAM)</option>
+                <option value="super-cdrom2" ${pceProfileVal === "super-cdrom2" ? "selected" : ""}>Super CD-ROM² (256 KiB CD RAM)</option>
+                <option value="arcade-card" ${pceProfileVal === "arcade-card" ? "selected" : ""}>Arcade Card (2 MiB DRAM)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${pceFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="pce-hle-badge" role="status">
+              ${escapeHtml(pceFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(pceFwStatus.noticeText)}</p>
+            <p class="wmul-hint">CD-ROM² <code>.cue</code>/<code>.bin</code>/<code>.chd</code> images (&gt;64 MiB) stream instantaneously via Worker <code>FileReaderSync</code> + 64 KiB LRU (optional Pin to OPFS). 2 KiB BRAM persists to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -341,7 +376,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)) ||
                   (isNds && slot.slotId === NDS_MEDIA_SLOT.SAVE_BACKUP && Boolean(this.state.mediaName)) ||
                   (isGba && slot.slotId === GBA_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
-                  (isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && Boolean(this.state.mediaName)));
+                  (isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && Boolean(this.state.mediaName)) ||
+                  (isPce && slot.slotId === PCE_MEDIA_SLOT.BRAM && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${mounted.writable ? (mounted.dirty ? " · Dirty" : " · Writable") : ""}`
                 : isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && this.state.mediaName
@@ -352,6 +388,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                       ? `Auto OPFS Cartridge Save (${slot.extensions.join(", ")})`
                       : isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && this.state.mediaName
                         ? `Auto OPFS Battery RAM + MBC3 RTC (${slot.extensions.join(", ")})`
+                        : isPce && slot.slotId === PCE_MEDIA_SLOT.BRAM && this.state.mediaName
+                          ? `Auto OPFS 2 KiB Backup RAM (${slot.extensions.join(", ")})`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -499,6 +537,15 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const pceFwNoticeHtml =
+      isPce && pceFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${pceFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="pce-fw-hle-notice" role="status">
+            ${escapeHtml(pceFwStatus.badgeText)}
+          </div>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -541,6 +588,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${pspConfigHtml}
         ${gbaConfigHtml}
         ${gbConfigHtml}
+        ${pceConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -576,6 +624,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${ndsFwNoticeHtml}
         ${gbaFwNoticeHtml}
         ${gbFwNoticeHtml}
+        ${pceFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -612,6 +661,11 @@ export class WmulStoragePanelElement extends HTMLElement {
     this.querySelector<HTMLSelectElement>('[data-el="gb-storage-profile"]')?.addEventListener("change", (ev) => {
       const profile = (ev.target as HTMLSelectElement).value as GbHardwareProfile;
       this.emit("wmul:gb-profile-change", { profile });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="pce-storage-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as PceHardwareProfile;
+      this.emit("wmul:pce-profile-change", { profile });
     });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {

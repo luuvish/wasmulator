@@ -9,9 +9,10 @@ export const enum SystemId {
   Psp = 5,
   Gba = 6,
   Gb = 7,
+  Pce = 9,
 }
 
-export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp" | "gba" | "gb";
+export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp" | "gba" | "gb" | "pce";
 
 export type ResetKind = "soft" | "hard";
 
@@ -312,6 +313,73 @@ export interface GbCartridgeHeaderInfo {
   readonly hasRumble: boolean;
   readonly ramSizeBytes: number;
 }
+
+export const PCE_FPS = {
+  num: 21477272,
+  den: 358770,
+} as const;
+
+export const PCE_DISPLAY_MAX_WIDTH = 512;
+export const PCE_DISPLAY_MAX_HEIGHT = 242;
+export const PCE_HORIZONTAL_MODES = [256, 341, 512] as const;
+export type PceHorizontalMode = (typeof PCE_HORIZONTAL_MODES)[number];
+
+export const PCE_BRAM_SIZE_BYTES = 2048;
+
+export const PCE_MEDIA_SLOT = {
+  HUCARD: 0,
+  CDROM_DISC: 1,
+  BRAM: 2,
+} as const;
+
+export const PCE_FIRMWARE_KEYS = ["pce-syscard"] as const;
+export const PCE_SYSCARD_EXPECTED_SIZE_BYTES = 262144;
+
+export type PceHardwareProfile =
+  | "auto"
+  | "pce"
+  | "supergrafx"
+  | "cdrom2"
+  | "super-cdrom2"
+  | "arcade-card";
+
+export type PceColorSpace = "rgb" | "composite";
+
+export interface PceVideoOptions {
+  readonly colorSpace: PceColorSpace;
+  readonly spriteLimit: boolean;
+}
+
+export const DEFAULT_PCE_VIDEO_OPTIONS: PceVideoOptions = {
+  colorSpace: "rgb",
+  spriteLimit: true,
+};
+
+export type PcePadMode = "2-button" | "6-button";
+
+export interface PcePadConfig {
+  readonly mode: PcePadMode;
+  readonly turboI: boolean;
+  readonly turboII: boolean;
+}
+
+export const DEFAULT_PCE_PAD_CONFIG: PcePadConfig = {
+  mode: "2-button",
+  turboI: false,
+  turboII: false,
+};
+
+export interface PceRuntimeConfig {
+  readonly hardwareProfile: PceHardwareProfile;
+  readonly videoOptions: PceVideoOptions;
+  readonly padConfig: PcePadConfig;
+}
+
+export const DEFAULT_PCE_RUNTIME_CONFIG: PceRuntimeConfig = {
+  hardwareProfile: "auto",
+  videoOptions: { ...DEFAULT_PCE_VIDEO_OPTIONS },
+  padConfig: { ...DEFAULT_PCE_PAD_CONFIG },
+};
 
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
@@ -622,6 +690,12 @@ export interface CoreInstance {
   readonly handlesNativeGbColorCorrection?: boolean;
   getGbRtcState?(): GbMbc3RtcState | null;
   setGbRtcState?(rtc: GbMbc3RtcState | null): void;
+  setPceProfile?(profile: PceHardwareProfile): void;
+  getPceProfile?(): PceHardwareProfile;
+  setPceVideoOptions?(options: PceVideoOptions): void;
+  getPceVideoOptions?(): PceVideoOptions;
+  setPcePadConfig?(config: PcePadConfig): void;
+  getPcePadConfig?(): PcePadConfig;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -656,7 +730,7 @@ export interface CoreInstance {
   dispose(): void;
 }
 
-export const SYSTEM_SLUGS: readonly SystemSlug[] = ["nes", "msx", "snes", "nds", "psp", "gba", "gb"];
+export const SYSTEM_SLUGS: readonly SystemSlug[] = ["nes", "msx", "snes", "nds", "psp", "gba", "gb", "pce"];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
   switch (id) {
@@ -674,6 +748,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "gba";
     case SystemId.Gb:
       return "gb";
+    case SystemId.Pce:
+      return "pce";
   }
 }
 
@@ -693,6 +769,8 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Gba;
     case "gb":
       return SystemId.Gb;
+    case "pce":
+      return SystemId.Pce;
   }
 }
 
@@ -728,6 +806,7 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   }
   if (lower.endsWith(".gba")) return "gba";
   if (lower.endsWith(".gb") || lower.endsWith(".gbc")) return "gb";
+  if (lower.endsWith(".pce") || lower.endsWith(".sgx")) return "pce";
   return null;
 }
 
@@ -786,6 +865,15 @@ export function detectMediaSlotForFilename(
       return GB_MEDIA_SLOT.SAVE_RAM;
     }
     return GB_MEDIA_SLOT.CARTRIDGE;
+  }
+  if (slug === "pce") {
+    if (lower.endsWith(".brm") || lower.endsWith(".sav")) {
+      return PCE_MEDIA_SLOT.BRAM;
+    }
+    if (lower.endsWith(".cue") || lower.endsWith(".bin") || lower.endsWith(".chd")) {
+      return PCE_MEDIA_SLOT.CDROM_DISC;
+    }
+    return PCE_MEDIA_SLOT.HUCARD;
   }
   return 0;
 }

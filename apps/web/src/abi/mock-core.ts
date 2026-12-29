@@ -3,16 +3,21 @@
 
 import {
   applyCgbLcdColorCorrectionRgb,
+  applyPceCompositeColorSpaceRgb,
   cloneGbDmgPalette,
   generateNtscYiqPalette,
+  pceVceGrb333ToRgb888,
   resolveGbDmgPalette,
 } from "../renderer/calibration.js";
 import {
   createDefaultGbMbc3Rtc,
+  createFormattedPceBram,
   inspectGbCartridgeHeader,
+  normalizePceBramBytes,
   packGbBatteryAndRtc,
   unpackGbBatteryAndRtc,
   validateGbBootRomBytes,
+  validatePceSysCardBytes,
 } from "../storage/opfs-store.js";
 import {
   CAPTURE_RTT_FLAG,
@@ -51,6 +56,8 @@ import {
   createZeroRumbleState,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_PCE_PAD_CONFIG,
+  DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   GB_BOOT_ROM_SIZE_BYTES,
   GB_DISPLAY_HEIGHT,
@@ -65,6 +72,11 @@ import {
   MSX_MEDIA_SLOT,
   NDS_FPS,
   NDS_MEDIA_SLOT,
+  PCE_DISPLAY_MAX_HEIGHT,
+  PCE_DISPLAY_MAX_WIDTH,
+  PCE_FPS,
+  PCE_MEDIA_SLOT,
+  PCE_SYSCARD_EXPECTED_SIZE_BYTES,
   PSP_FPS,
   PSP_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
@@ -88,6 +100,9 @@ import {
   type MsxProfileConfig,
   type MsxRegion,
   type Nds3dScale,
+  type PceHardwareProfile,
+  type PcePadConfig,
+  type PceVideoOptions,
   type Psp3dScale,
   type PspUtilityDialogRequest,
   type PspUtilityDialogResponse,
@@ -835,6 +850,104 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 1,
       };
+    case "pce": {
+      const pceButtons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "II",
+        "I",
+        "III",
+        "IV",
+        "V",
+        "VI",
+        "SELECT",
+        "RUN",
+      ];
+      return {
+        id: SystemId.Pce,
+        slug: "pce",
+        displayName: "PCE / TG-16",
+        nativeFpsNum: PCE_FPS.num,
+        nativeFpsDen: PCE_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "VCE Output",
+            maxWidth: PCE_DISPLAY_MAX_WIDTH,
+            maxHeight: PCE_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Player 1 Pad",
+            device: { kind: "gamepad", buttons: pceButtons, axes: [] },
+          },
+          {
+            portId: 1,
+            label: "Player 2 Pad",
+            device: { kind: "gamepad", buttons: pceButtons, axes: [] },
+          },
+          {
+            portId: 2,
+            label: "Player 3 Pad (Multitap)",
+            device: { kind: "gamepad", buttons: pceButtons, axes: [] },
+          },
+          {
+            portId: 3,
+            label: "Player 4 Pad (Multitap)",
+            device: { kind: "gamepad", buttons: pceButtons, axes: [] },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: PCE_MEDIA_SLOT.HUCARD,
+            label: "HuCard",
+            extensions: [".pce", ".sgx"],
+            writable: false,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: PCE_MEDIA_SLOT.CDROM_DISC,
+            label: "CD-ROM² Disc",
+            extensions: [".cue", ".bin", ".chd"],
+            writable: false,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: PCE_MEDIA_SLOT.BRAM,
+            label: "Backup RAM (BRAM · 2 KiB)",
+            extensions: [".brm", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "pce-syscard",
+            label: "System Card ROM (Optional BYO · CD-ROM²)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: PCE_SYSCARD_EXPECTED_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
   }
 }
 
@@ -877,6 +990,7 @@ export class MockCore implements CoreInstance {
   private lidClosed = false;
   private readonly wram = new Uint8Array(MOCK_WRAM_SIZE);
   private readonly batteryRam = new Uint8Array(MOCK_BATTERY_RAM_SIZE);
+  private pceBram = createFormattedPceBram();
   private batteryDirty = false;
   private paletteRgb: Uint8Array = generateNtscYiqPalette();
   private sampleRate = 48000;
@@ -890,6 +1004,10 @@ export class MockCore implements CoreInstance {
   private p1Y = 120;
   private p2X = 160;
   private p2Y = 120;
+  private p3X = 64;
+  private p3Y = 160;
+  private p4X = 192;
+  private p4Y = 160;
   private mouseX = 128;
   private mouseY = 106;
   private mouseButtons = 0;
@@ -914,6 +1032,10 @@ export class MockCore implements CoreInstance {
   private gbCartHeader: GbCartridgeHeaderInfo | null = null;
   private gbRtcState: GbMbc3RtcState | null = null;
   private gbMbc5RumbleActive = false;
+  private pceProfile: PceHardwareProfile = "auto";
+  private pceVideoOptions: PceVideoOptions = { ...DEFAULT_PCE_VIDEO_OPTIONS };
+  private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
+  private pceLastEffectiveButtons: [number, number, number, number] = [0, 0, 0, 0];
   private cassetteBlocks: number[] = [];
   private cassetteBlockIndex = 0;
   private cassetteMotorOn = false;
@@ -931,6 +1053,9 @@ export class MockCore implements CoreInstance {
     } else if (slug === "snes") {
       this.width = 256;
       this.height = 224;
+    } else if (slug === "pce") {
+      this.width = 256;
+      this.height = 240;
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -976,6 +1101,10 @@ export class MockCore implements CoreInstance {
     this.p1Y = Math.floor(this.height * 0.5);
     this.p2X = Math.floor(this.width * 0.65);
     this.p2Y = Math.floor(this.height * 0.5);
+    this.p3X = Math.floor(this.width * 0.25);
+    this.p3Y = Math.floor(this.height * 0.7);
+    this.p4X = Math.floor(this.width * 0.75);
+    this.p4Y = Math.floor(this.height * 0.7);
     this.mouseX = Math.floor(this.width * 0.5);
     this.mouseY = Math.floor(this.height * 0.5);
     this.mouseButtons = 0;
@@ -1018,6 +1147,18 @@ export class MockCore implements CoreInstance {
     ) {
       this.batteryRam.fill(0);
       this.batteryRam.set(copy.subarray(0, this.batteryRam.length));
+      this.batteryDirty = false;
+      return;
+    }
+
+    if (this.descriptor.slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) {
+      this.pceBram = normalizePceBramBytes(copy);
+      this.mediaSlots.set(slotId, {
+        name,
+        bytes: new Uint8Array(this.pceBram),
+        writable: true,
+        dirty: false,
+      });
       this.batteryDirty = false;
       return;
     }
@@ -1072,6 +1213,11 @@ export class MockCore implements CoreInstance {
       this.cassetteBlockIndex = 0;
       this.cassetteMotorOn = false;
     }
+    if (this.descriptor.slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) {
+      this.pceBram = createFormattedPceBram();
+      this.batteryDirty = false;
+      return;
+    }
     if (
       (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
       (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
@@ -1102,6 +1248,11 @@ export class MockCore implements CoreInstance {
       const check = validateGbBootRomBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid GB firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "pce") {
+      const check = validatePceSysCardBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid PCE firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -1291,6 +1442,74 @@ export class MockCore implements CoreInstance {
     this.rumbleState[0] = this.gbMbc5RumbleActive ? [200, 160] : [0, 0];
   }
 
+  setPceProfile(profile: PceHardwareProfile): void {
+    const valid: PceHardwareProfile =
+      profile === "pce" ||
+      profile === "supergrafx" ||
+      profile === "cdrom2" ||
+      profile === "super-cdrom2" ||
+      profile === "arcade-card"
+        ? profile
+        : "auto";
+    this.pceProfile = valid;
+    if (this.descriptor.slug === "pce") {
+      this.descriptor = {
+        ...this.descriptor,
+        defaultRewindStride: valid === "arcade-card" ? 4 : 1,
+      };
+    }
+  }
+
+  getPceProfile(): PceHardwareProfile {
+    return this.pceProfile;
+  }
+
+  getEffectivePceHardwareProfile(): Exclude<PceHardwareProfile, "auto"> {
+    if (this.pceProfile !== "auto") {
+      return this.pceProfile;
+    }
+    const hucard = this.mediaSlots.get(PCE_MEDIA_SLOT.HUCARD);
+    if (hucard && hucard.name.toLowerCase().endsWith(".sgx")) {
+      return "supergrafx";
+    }
+    if (this.mediaSlots.has(PCE_MEDIA_SLOT.CDROM_DISC)) {
+      return "super-cdrom2";
+    }
+    return "pce";
+  }
+
+  setPceVideoOptions(options: PceVideoOptions): void {
+    this.pceVideoOptions = {
+      colorSpace: options.colorSpace === "composite" ? "composite" : "rgb",
+      spriteLimit: Boolean(options.spriteLimit),
+    };
+  }
+
+  getPceVideoOptions(): PceVideoOptions {
+    return this.pceVideoOptions;
+  }
+
+  setPcePadConfig(config: PcePadConfig): void {
+    this.pcePadConfig = {
+      mode: config.mode === "6-button" ? "6-button" : "2-button",
+      turboI: Boolean(config.turboI),
+      turboII: Boolean(config.turboII),
+    };
+  }
+
+  getPcePadConfig(): PcePadConfig {
+    return this.pcePadConfig;
+  }
+
+  getPceLastEffectiveButtons(): readonly [number, number, number, number] {
+    return [
+      this.pceLastEffectiveButtons[0],
+      this.pceLastEffectiveButtons[1],
+      this.pceLastEffectiveButtons[2],
+      this.pceLastEffectiveButtons[3],
+    ];
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -1331,6 +1550,9 @@ export class MockCore implements CoreInstance {
       return new Uint8Array(this.batteryRam);
     }
     if (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) {
+      return this.getBatteryRam();
+    }
+    if (this.descriptor.slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) {
       return this.getBatteryRam();
     }
     return null;
@@ -1450,11 +1672,24 @@ export class MockCore implements CoreInstance {
       }
     } else if (this.descriptor.slug === "gb") {
       return packGbBatteryAndRtc(this.batteryRam, this.gbRtcState);
+    } else if (this.descriptor.slug === "pce") {
+      return new Uint8Array(this.pceBram);
     }
     return new Uint8Array(this.batteryRam);
   }
 
   loadBatteryRam(bytes: Uint8Array): void {
+    if (this.descriptor.slug === "pce") {
+      this.pceBram = normalizePceBramBytes(bytes);
+      this.mediaSlots.set(PCE_MEDIA_SLOT.BRAM, {
+        name: "bram.brm",
+        bytes: new Uint8Array(this.pceBram),
+        writable: true,
+        dirty: false,
+      });
+      this.batteryDirty = false;
+      return;
+    }
     if (this.descriptor.slug === "gb") {
       const unpacked = unpackGbBatteryAndRtc(bytes, this.batteryRam.length);
       this.batteryRam.fill(0);
@@ -1532,6 +1767,8 @@ export class MockCore implements CoreInstance {
         let base = cheat.addr;
         if (this.descriptor.slug === "gb" && base >= 0xc000 && base <= 0xdfff) {
           base = (base - 0xc000) % this.wram.length;
+        } else if (this.descriptor.slug === "pce" && base >= 0x2000 && base <= 0x9fff) {
+          base = (base - 0x2000) % this.wram.length;
         }
         if (base < this.wram.length) {
           if (cheat.compare !== undefined) {
@@ -1588,6 +1825,41 @@ export class MockCore implements CoreInstance {
     if ((p2 & PAD_BIT.RIGHT) !== 0) this.p2X = (this.p2X + 2) % this.width;
     if ((p2 & PAD_BIT.UP) !== 0) this.p2Y = (this.p2Y - 2 + this.height) % this.height;
     if ((p2 & PAD_BIT.DOWN) !== 0) this.p2Y = (this.p2Y + 2) % this.height;
+
+    const p3 = this.decodedInput.padButtons[2];
+    const p4 = this.decodedInput.padButtons[3];
+    if (this.descriptor.slug === "pce") {
+      if ((p3 & PAD_BIT.LEFT) !== 0) this.p3X = (this.p3X - 2 + this.width) % this.width;
+      if ((p3 & PAD_BIT.RIGHT) !== 0) this.p3X = (this.p3X + 2) % this.width;
+      if ((p3 & PAD_BIT.UP) !== 0) this.p3Y = (this.p3Y - 2 + this.height) % this.height;
+      if ((p3 & PAD_BIT.DOWN) !== 0) this.p3Y = (this.p3Y + 2) % this.height;
+
+      if ((p4 & PAD_BIT.LEFT) !== 0) this.p4X = (this.p4X - 2 + this.width) % this.width;
+      if ((p4 & PAD_BIT.RIGHT) !== 0) this.p4X = (this.p4X + 2) % this.width;
+      if ((p4 & PAD_BIT.UP) !== 0) this.p4Y = (this.p4Y - 2 + this.height) % this.height;
+      if ((p4 & PAD_BIT.DOWN) !== 0) this.p4Y = (this.p4Y + 2) % this.height;
+
+      const turboPhaseOn = (this.frameIndex & 2) === 0;
+      const maskPcePad = (raw: number): number => {
+        let m = raw;
+        if (this.pcePadConfig.mode === "2-button") {
+          m &= ~(PAD_BIT.X | PAD_BIT.Y | PAD_BIT.L | PAD_BIT.R);
+        }
+        if (this.pcePadConfig.turboI && (m & PAD_BIT.A) !== 0 && !turboPhaseOn) {
+          m &= ~PAD_BIT.A;
+        }
+        if (this.pcePadConfig.turboII && (m & PAD_BIT.B) !== 0 && !turboPhaseOn) {
+          m &= ~PAD_BIT.B;
+        }
+        return m >>> 0;
+      };
+      this.pceLastEffectiveButtons = [
+        maskPcePad(p1),
+        maskPcePad(p2),
+        maskPcePad(p3),
+        maskPcePad(p4),
+      ];
+    }
 
     // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (touch-capable Display 1)
     const secondaryDisplay = this.descriptor.displays.find((d) => d.id === 1);
@@ -1656,6 +1928,14 @@ export class MockCore implements CoreInstance {
           saveSlot.bytes = packGbBatteryAndRtc(this.batteryRam, this.gbRtcState);
           saveSlot.dirty = true;
         }
+      } else if (this.descriptor.slug === "pce") {
+        // Preserve 16-byte HUBM header; increment entry counter at byte 16
+        this.pceBram[16] = ((this.pceBram[16] ?? 0) + 1) & 0xff;
+        const bramSlot = this.mediaSlots.get(PCE_MEDIA_SLOT.BRAM);
+        if (bramSlot && bramSlot.writable) {
+          bramSlot.bytes = new Uint8Array(this.pceBram);
+          bramSlot.dirty = true;
+        }
       }
     }
 
@@ -1681,6 +1961,13 @@ export class MockCore implements CoreInstance {
     if (!skipVideo) {
       if (this.descriptor.slug === "gb") {
         this.renderGbScreen(p1);
+      } else if (this.descriptor.slug === "pce") {
+        this.renderPceScreen(
+          this.pceLastEffectiveButtons[0],
+          this.pceLastEffectiveButtons[1],
+          this.pceLastEffectiveButtons[2],
+          this.pceLastEffectiveButtons[3],
+        );
       } else {
         this.renderTestPattern(p1, p2);
         if (this.descriptor.slug === "nds") {
@@ -2143,6 +2430,117 @@ export class MockCore implements CoreInstance {
       for (let dx = 0; dx < size; dx++) {
         const isBorder = dx === 0 || dy === 0 || dx === size - 1 || dy === size - 1;
         this.setPixelPal(x0 + dx, y0 + dy, isBorder ? borderPal : fillPal);
+      }
+    }
+  }
+
+  /**
+   * Renders a clean-room dynamic 256 / 341 / 512 x 224-242 PC Engine / SuperGrafx test pattern:
+   * - Overscan border markers when height > 224 (verifies top/bottom overscan crop toggle)
+   * - HuC6260 VCE 9-bit GRB (512-color) palette ramp with optional Composite color-space transform
+   * - 20-sprite scanline calibration row (clips at 16 sprites when spriteLimit=true vs all 20)
+   * - 4P Multitap sprites + 2-button / 6-button Avenue Pad 6 live indicator strip.
+   */
+  private renderPceScreen(p1: number, p2: number, p3: number, p4: number): void {
+    const w = this.width;
+    const h = this.height;
+    const overscanY = h > 224 && h <= 242 ? Math.floor((h - 224) / 2) : 0;
+    const isComposite = this.pceVideoOptions.colorSpace === "composite";
+
+    const putVceColor = (x: number, y: number, color9: number): void => {
+      const [r, g, b] = pceVceGrb333ToRgb888(color9);
+      if (isComposite) {
+        const [cr, cg, cb] = applyPceCompositeColorSpaceRgb(r, g, b);
+        this.setPixelRgb(x, y, cr, cg, cb);
+      } else {
+        this.setPixelRgb(x, y, r, g, b);
+      }
+    };
+
+    const scroll = (this.frameIndex >> 1) & 15;
+    for (let y = 0; y < h; y++) {
+      const inOverscan = overscanY > 0 && (y < overscanY || y >= h - overscanY);
+      for (let x = 0; x < w; x++) {
+        if (inOverscan) {
+          const checker = (((x >> 3) + (y >> 2)) & 1) === 0;
+          putVceColor(x, y, checker ? 0o161 : 0o011);
+        } else if (y >= 16 && y < 48) {
+          // 9-bit VCE GRB palette ramp across 512 colors (16 cols x 4 rows sampled)
+          const row = Math.floor((y - 16) / 8) & 3;
+          const col = Math.floor((x * 16) / w) & 15;
+          const color9 = (row * 128 + col * 8 + (this.mediaColorSeed & 7)) & 0x1ff;
+          putVceColor(x, y, color9);
+        } else if (y === 52 || y === h - 18) {
+          putVceColor(x, y, 0o777);
+        } else {
+          const isGrid = ((x + scroll) & 15) === 0 || (y & 15) === 0;
+          putVceColor(x, y, isGrid ? 0o123 : 0o001);
+        }
+      }
+    }
+
+    // Sprite-limit calibration band (row 60..68): 20 sprites spaced across width;
+    // clips strictly to 16 sprites/scanline when spriteLimit=true, draws all 20 when false.
+    const maxSprites = this.pceVideoOptions.spriteLimit ? 16 : 20;
+    const spriteSpan = Math.max(10, Math.floor((w - 16) / 20));
+    for (let s = 0; s < maxSprites; s++) {
+      const sx0 = 8 + s * spriteSpan;
+      const color9 = s >= 16 ? 0o770 : 0o374;
+      for (let dy = 0; dy < 8; dy++) {
+        for (let dx = 0; dx < Math.min(8, spriteSpan - 2); dx++) {
+          putVceColor(sx0 + dx, 60 + dy, color9);
+        }
+      }
+    }
+
+    // 4P Multitap controllable sprites
+    const drawPceMarker = (cx: number, cy: number, color9: number): void => {
+      for (let dy = -5; dy < 5; dy++) {
+        for (let dx = -5; dx < 5; dx++) {
+          const isBorder = dx === -5 || dy === -5 || dx === 4 || dy === 4;
+          putVceColor(cx + dx, cy + dy, isBorder ? 0o777 : color9);
+        }
+      }
+    };
+    drawPceMarker(this.p1X, this.p1Y, (p1 & PAD_BIT.A) !== 0 ? 0o760 : 0o527);
+    drawPceMarker(this.p2X, this.p2Y, (p2 & PAD_BIT.A) !== 0 ? 0o734 : 0o372);
+    drawPceMarker(this.p3X, this.p3Y, (p3 & PAD_BIT.A) !== 0 ? 0o770 : 0o267);
+    drawPceMarker(this.p4X, this.p4Y, (p4 & PAD_BIT.A) !== 0 ? 0o752 : 0o627);
+
+    // Active PCE button strip (2-button or 6-button Avenue Pad 6) along bottom edge
+    const buttons =
+      this.pcePadConfig.mode === "6-button"
+        ? [
+            PAD_BIT.UP,
+            PAD_BIT.DOWN,
+            PAD_BIT.LEFT,
+            PAD_BIT.RIGHT,
+            PAD_BIT.B,
+            PAD_BIT.A,
+            PAD_BIT.X,
+            PAD_BIT.Y,
+            PAD_BIT.L,
+            PAD_BIT.R,
+            PAD_BIT.SELECT,
+            PAD_BIT.START,
+          ]
+        : [
+            PAD_BIT.UP,
+            PAD_BIT.DOWN,
+            PAD_BIT.LEFT,
+            PAD_BIT.RIGHT,
+            PAD_BIT.B,
+            PAD_BIT.A,
+            PAD_BIT.SELECT,
+            PAD_BIT.START,
+          ];
+    for (let i = 0; i < buttons.length; i++) {
+      const pressed = (p1 & buttons[i]!) !== 0;
+      const bx = 12 + i * 16;
+      for (let dy = 0; dy < 8; dy++) {
+        for (let dx = 0; dx < 10; dx++) {
+          putVceColor(bx + dx, h - 14 + dy, pressed ? 0o672 : 0o112);
+        }
       }
     }
   }

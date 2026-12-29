@@ -6,6 +6,9 @@
 import {
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
+  DEFAULT_PCE_PAD_CONFIG,
+  DEFAULT_PCE_RUNTIME_CONFIG,
+  DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   type DisplayDescriptor,
   type GbDmgPalettePreset,
@@ -14,6 +17,9 @@ import {
   type GbaVideoOptions,
   type Nds3dScale,
   type NdsDualScreenLayout,
+  type PceColorSpace,
+  type PceHardwareProfile,
+  type PceRuntimeConfig,
   type Psp3dScale,
   type SnesDeinterlaceMode,
   type SnesRegion,
@@ -43,6 +49,7 @@ export interface DisplayPanelState {
   snesVideoOptions: SnesVideoOptions;
   gbaVideoOptions: GbaVideoOptions;
   gbConfig: GbRuntimeConfig;
+  pceConfig: PceRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -68,6 +75,11 @@ export class WmulDisplayPanelElement extends HTMLElement {
     gbConfig: {
       ...DEFAULT_GB_RUNTIME_CONFIG,
       customDmgPalette: cloneGbDmgPalette(DEFAULT_GB_RUNTIME_CONFIG.customDmgPalette),
+    },
+    pceConfig: {
+      hardwareProfile: DEFAULT_PCE_RUNTIME_CONFIG.hardwareProfile,
+      videoOptions: { ...DEFAULT_PCE_VIDEO_OPTIONS },
+      padConfig: { ...DEFAULT_PCE_PAD_CONFIG },
     },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
@@ -99,6 +111,13 @@ export class WmulDisplayPanelElement extends HTMLElement {
             customDmgPalette: cloneGbDmgPalette(patch.gbConfig.customDmgPalette),
           }
         : this.state.gbConfig,
+      pceConfig: patch.pceConfig
+        ? {
+            hardwareProfile: patch.pceConfig.hardwareProfile,
+            videoOptions: { ...patch.pceConfig.videoOptions },
+            padConfig: { ...patch.pceConfig.padConfig },
+          }
+        : this.state.pceConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -268,9 +287,36 @@ export class WmulDisplayPanelElement extends HTMLElement {
           <p class="wmul-hint">160×144 native 1:1 PAR (10:9) at 59.7275 Hz. Pick any swatch to customize the 4-color DMG palette.</p>
         </div>
 
+        <div class="wmul-port-card" data-el="pce-video-card" hidden>
+          <h4>PCE / SuperGrafx Video &amp; Hardware</h4>
+          <div class="wmul-field">
+            <label for="wmul-pce-profile">Hardware Profile</label>
+            <select id="wmul-pce-profile" class="wmul-select" data-el="pce-profile">
+              <option value="auto">Auto (HuCard / SGX / CD-ROM²)</option>
+              <option value="pce">PC Engine / TG-16 (8 KiB RAM)</option>
+              <option value="supergrafx">SuperGrafx (Dual VDC + VPC · 32 KiB)</option>
+              <option value="cdrom2">CD-ROM² (64 KiB CD RAM + ADPCM)</option>
+              <option value="super-cdrom2">Super CD-ROM² (256 KiB CD RAM)</option>
+              <option value="arcade-card">Arcade Card (2 MiB DRAM · 4f Rewind)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-pce-color-space">VCE Color Space (9-bit 512 Colors)</label>
+            <select id="wmul-pce-color-space" class="wmul-select" data-el="pce-color-space">
+              <option value="rgb">RGB (Linear 9-bit VCE Output)</option>
+              <option value="composite">Composite (NTSC Composite Color Matrix)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="pce-sprite-limit" />
+            <span>16-Sprite / Scanline Limit (uncheck for No-Sprite-Limit)</span>
+          </label>
+          <p class="wmul-hint">Dynamic 256 / 341 / 512 px × 224–242 px @ 59.86 Hz. Defaults to 4:3 DAR with optional 1:1 PAR and overscan crop.</p>
+        </div>
+
         <label class="wmul-check" data-el="overscan-wrap">
           <input type="checkbox" data-el="overscan" />
-          <span>NES Overscan Crop (8px top &amp; bottom)</span>
+          <span data-el="overscan-label">NES Overscan Crop (8px top &amp; bottom)</span>
         </label>
 
         <label class="wmul-check">
@@ -437,6 +483,30 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:gb-lcd-dot-grid-change", { enabled });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="pce-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as PceHardwareProfile;
+      this.state.pceConfig = { ...this.state.pceConfig, hardwareProfile: profile };
+      this.emit("wmul:pce-profile-change", { profile });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="pce-color-space"]')?.addEventListener("change", (ev) => {
+      const colorSpace = (ev.target as HTMLSelectElement).value as PceColorSpace;
+      this.state.pceConfig = {
+        ...this.state.pceConfig,
+        videoOptions: { ...this.state.pceConfig.videoOptions, colorSpace },
+      };
+      this.emit("wmul:pce-video-options-change", { options: { ...this.state.pceConfig.videoOptions } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="pce-sprite-limit"]')?.addEventListener("change", (ev) => {
+      const spriteLimit = (ev.target as HTMLInputElement).checked;
+      this.state.pceConfig = {
+        ...this.state.pceConfig,
+        videoOptions: { ...this.state.pceConfig.videoOptions, spriteLimit },
+      };
+      this.emit("wmul:pce-video-options-change", { options: { ...this.state.pceConfig.videoOptions } });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -493,6 +563,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isPsp = this.state.systemSlug === "psp";
     const isGba = this.state.systemSlug === "gba";
     const isGb = this.state.systemSlug === "gb";
+    const isPce = this.state.systemSlug === "pce";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
 
@@ -556,8 +627,22 @@ export class WmulDisplayPanelElement extends HTMLElement {
       }
     }
 
+    const pceCard = this.querySelector<HTMLElement>('[data-el="pce-video-card"]');
+    if (pceCard) pceCard.hidden = !isPce;
+
+    if (isPce) {
+      const pceProfSel = this.querySelector<HTMLSelectElement>('[data-el="pce-profile"]');
+      if (pceProfSel) pceProfSel.value = this.state.pceConfig.hardwareProfile;
+
+      const pceCsSel = this.querySelector<HTMLSelectElement>('[data-el="pce-color-space"]');
+      if (pceCsSel) pceCsSel.value = this.state.pceConfig.videoOptions.colorSpace;
+
+      const pceSprCb = this.querySelector<HTMLInputElement>('[data-el="pce-sprite-limit"]');
+      if (pceSprCb) pceSprCb.checked = this.state.pceConfig.videoOptions.spriteLimit;
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
-    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba;
+    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPce;
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);
@@ -590,7 +675,14 @@ export class WmulDisplayPanelElement extends HTMLElement {
     if (snesDeint) snesDeint.value = this.state.snesVideoOptions.deinterlace;
 
     const overscanWrap = this.querySelector<HTMLElement>('[data-el="overscan-wrap"]');
-    if (overscanWrap) overscanWrap.hidden = !isNes;
+    if (overscanWrap) overscanWrap.hidden = !(isNes || isPce);
+
+    const overscanLabel = this.querySelector<HTMLElement>('[data-el="overscan-label"]');
+    if (overscanLabel) {
+      overscanLabel.textContent = isPce
+        ? "Overscan Crop (trim 240–242p to 224 visible lines)"
+        : "NES Overscan Crop (8px top & bottom)";
+    }
 
     const nesPalWrap = this.querySelector<HTMLElement>('[data-el="nes-palette-wrap"]');
     if (nesPalWrap) nesPalWrap.hidden = !isNes;

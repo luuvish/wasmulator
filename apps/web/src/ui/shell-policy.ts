@@ -7,12 +7,16 @@ import {
   DEFAULT_GBA_RUNTIME_CONFIG,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_NDS_RUNTIME_CONFIG,
+  DEFAULT_PCE_PAD_CONFIG,
+  DEFAULT_PCE_RUNTIME_CONFIG,
+  DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSP_RUNTIME_CONFIG,
   DEFAULT_SNES_RUNTIME_CONFIG,
   GB_FIRMWARE_KEYS,
   GBA_FIRMWARE_KEYS,
   MSX_MEDIA_SLOT,
   NDS_FIRMWARE_KEYS,
+  PCE_FIRMWARE_KEYS,
   PSP_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
   type DisplayDescriptor,
@@ -25,6 +29,8 @@ import {
   type Nds3dScale,
   type NdsDualScreenLayout,
   type NdsRuntimeConfig,
+  type PceHardwareProfile,
+  type PceRuntimeConfig,
   type Psp3dScale,
   type PspRuntimeConfig,
   type SnesMousePort,
@@ -45,6 +51,16 @@ export const GBA_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active";
 export const GB_CONFIG_STORAGE_KEY = "gb-config";
 export const GB_FAST_BOOT_DEFAULT_BADGE =
   "Clean-Room Instant Fast-Boot Active (No Boot ROM required)";
+export const PCE_CONFIG_STORAGE_KEY = "pce-config";
+export const PCE_HLE_DEFAULT_BADGE =
+  "Clean-Room HLE CD Boot Stub Active (No System Card ROM required)";
+
+export interface PceFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
 
 export interface GbaFirmwareStatusSummary {
   readonly mode: "hle" | "byo";
@@ -202,6 +218,80 @@ export function gbBatterySaveFilename(mediaKey: string): string {
 
 export function gbRtcSaveFilename(mediaKey: string): string {
   return `${mediaKey}.rtc`;
+}
+
+/**
+ * Resolves persisted PC Engine / SuperGrafx / CD-ROM² runtime configuration safely with clean defaults.
+ */
+export function resolvePceRuntimeConfig(
+  persisted: Partial<PceRuntimeConfig> | null | undefined,
+): PceRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      hardwareProfile: DEFAULT_PCE_RUNTIME_CONFIG.hardwareProfile,
+      videoOptions: { ...DEFAULT_PCE_VIDEO_OPTIONS },
+      padConfig: { ...DEFAULT_PCE_PAD_CONFIG },
+    };
+  }
+  const rawProf = persisted.hardwareProfile;
+  const hardwareProfile: PceHardwareProfile =
+    rawProf === "pce" ||
+    rawProf === "supergrafx" ||
+    rawProf === "cdrom2" ||
+    rawProf === "super-cdrom2" ||
+    rawProf === "arcade-card"
+      ? rawProf
+      : "auto";
+  const colorSpace =
+    persisted.videoOptions?.colorSpace === "composite" ? "composite" : "rgb";
+  const spriteLimit =
+    typeof persisted.videoOptions?.spriteLimit === "boolean"
+      ? persisted.videoOptions.spriteLimit
+      : DEFAULT_PCE_VIDEO_OPTIONS.spriteLimit;
+  const padMode =
+    persisted.padConfig?.mode === "6-button" ? "6-button" : "2-button";
+  const turboI =
+    typeof persisted.padConfig?.turboI === "boolean"
+      ? persisted.padConfig.turboI
+      : DEFAULT_PCE_PAD_CONFIG.turboI;
+  const turboII =
+    typeof persisted.padConfig?.turboII === "boolean"
+      ? persisted.padConfig.turboII
+      : DEFAULT_PCE_PAD_CONFIG.turboII;
+  return {
+    hardwareProfile,
+    videoOptions: { colorSpace, spriteLimit },
+    padConfig: { mode: padMode, turboI, turboII },
+  };
+}
+
+/**
+ * Formats the PCE CD-ROM² System Card status badge from locally installed OPFS firmware keys.
+ */
+export function formatPceFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): PceFirmwareStatusSummary {
+  const loadedKeys = PCE_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO System Card Loaded (pce-syscard)",
+      noticeText:
+        "Local BYO System Card ROM is stored strictly in OPFS (never uploaded). Clear the slot below to return to the Clean-Room HLE CD boot stub.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: PCE_HLE_DEFAULT_BADGE,
+    noticeText:
+      "HuCards boot directly with zero BIOS. CD-ROM² homebrew boots via Clean-Room HLE CD boot stub (zero proprietary ROMs shipped). Optionally load a local BYO System Card (pce-syscard) into OPFS for full CD-ROM² / Super CD-ROM² / Arcade Card support.",
+    loadedKeys,
+  };
+}
+
+export function pceBramSaveFilename(mediaKey: string): string {
+  return `${mediaKey}.brm`;
 }
 
 export interface PspFirmwareStatusSummary {
