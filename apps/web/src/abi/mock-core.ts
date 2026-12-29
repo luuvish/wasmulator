@@ -3,8 +3,10 @@
 
 import { generateNtscYiqPalette } from "../renderer/calibration.js";
 import {
+  CAPTURE_RTT_FLAG,
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
+  createDefaultPspGuSlot0,
   GpuCommandStreamBuilder,
   GpuIndexFormat,
   GpuPrimitiveTopology,
@@ -14,6 +16,15 @@ import {
   packNds3dUniformSlot0,
   packNds3dUniformSlot1,
   packNds3dVertexAttr,
+  packPspGuUniformSlot0,
+  packPspGuVertexAttr,
+  PSP_ALPHA_FUNC,
+  PSP_GU_BASE_HEIGHT,
+  PSP_GU_BASE_WIDTH,
+  PSP_GU_FLAG_BIT,
+  PSP_GU_VERTEX_STRIDE_BYTES,
+  PSP_TEX_FLAG,
+  PSP_TEX_FUNC,
 } from "../renderer/gpu-command-decoder.js";
 import { ShaderPipelineId } from "../renderer/types.js";
 import {
@@ -30,6 +41,8 @@ import {
   MSX_MEDIA_SLOT,
   NDS_FPS,
   NDS_MEDIA_SLOT,
+  PSP_FPS,
+  PSP_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
@@ -45,6 +58,9 @@ import {
   type MsxProfileConfig,
   type MsxRegion,
   type Nds3dScale,
+  type Psp3dScale,
+  type PspUtilityDialogRequest,
+  type PspUtilityDialogResponse,
   type ResetKind,
   type SnesMousePort,
   type SnesRegion,
@@ -588,10 +604,19 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         id: SystemId.Psp,
         slug: "psp",
         displayName: "PSP",
-        nativeFpsNum: 60000,
-        nativeFpsDen: 1001,
+        nativeFpsNum: PSP_FPS.num,
+        nativeFpsDen: PSP_FPS.den,
         displays: [
-          { id: 0, maxWidth: 480, maxHeight: 272, parNum: 1, parDen: 1, aspectNum: 16, aspectDen: 9, touchCapable: false },
+          {
+            id: 0,
+            maxWidth: PSP_GU_BASE_WIDTH,
+            maxHeight: PSP_GU_BASE_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 16,
+            aspectDen: 9,
+            touchCapable: false,
+          },
         ],
         inputPorts: [
           {
@@ -599,16 +624,45 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
             label: "Handheld Controls",
             device: {
               kind: "gamepad",
-              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "N", "S", "E", "W", "L", "R", "SELECT", "START", "HOME"],
+              buttons: [
+                "UP",
+                "DOWN",
+                "LEFT",
+                "RIGHT",
+                "N",
+                "S",
+                "E",
+                "W",
+                "L",
+                "R",
+                "SELECT",
+                "START",
+                "HOME",
+                "HOLD",
+              ],
               axes: ["ANALOG_X", "ANALOG_Y"],
             },
           },
         ],
         mediaSlots: [
-          { slotId: 0, label: "Disc / Homebrew", extensions: [".iso", ".cso", ".pbp", ".elf", ".prx"], writable: false, required: true },
+          {
+            slotId: PSP_MEDIA_SLOT.UMD_DISC,
+            label: "UMD Disc / Homebrew",
+            extensions: [".iso", ".cso", ".pbp", ".elf", ".prx"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
         ],
         firmwareSlots: [
-          { slotId: 0, key: "psp-font", label: "Optional BYO Font", required: false },
+          {
+            slotId: 0,
+            key: "psp-font",
+            label: "Optional BYO Font (Open Fallback Active)",
+            required: false,
+            hleAvailable: true,
+            category: "extension",
+          },
         ],
         supportsGpu3d: true,
         supportsSaveState: true,
@@ -642,6 +696,12 @@ export class MockCore implements CoreInstance {
   private readonly gpuCmdBuilder: GpuCommandStreamBuilder | null;
   private readonly ndsTex16x16: Uint8Array;
   private nds3dScale: Nds3dScale = 1;
+  private psp3dScale: Psp3dScale = 1;
+  private pspAnalogX = 0;
+  private pspAnalogY = 0;
+  private pspHoldActive = false;
+  private pendingPspUtilityDialog: PspUtilityDialogRequest | null = null;
+  private lastPspUtilityResponse: PspUtilityDialogResponse | null = null;
   private touchX = 128;
   private touchY = 96;
   private touchActive = false;
@@ -914,6 +974,32 @@ export class MockCore implements CoreInstance {
     return this.nds3dScale;
   }
 
+  setPsp3dScale(scale: Psp3dScale): void {
+    this.psp3dScale = (Math.max(1, Math.min(4, scale | 0)) as Psp3dScale);
+  }
+
+  getPsp3dScale(): Psp3dScale {
+    return this.psp3dScale;
+  }
+
+  requestPspUtilityDialog(request: PspUtilityDialogRequest): void {
+    this.pendingPspUtilityDialog = request;
+  }
+
+  pollPspUtilityDialog(): PspUtilityDialogRequest | null {
+    const req = this.pendingPspUtilityDialog;
+    this.pendingPspUtilityDialog = null;
+    return req;
+  }
+
+  respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
+    this.lastPspUtilityResponse = response;
+  }
+
+  getLastPspUtilityResponse(): PspUtilityDialogResponse | null {
+    return this.lastPspUtilityResponse;
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -1097,23 +1183,48 @@ export class MockCore implements CoreInstance {
     const t0 = performance.now();
     unpackInputFrame(inputBytes, 0, this.decodedInput);
 
-    // Apply RAM cheats before frame update (zero hot-loop cost pattern)
-    for (const cheat of this.activeCheats) {
-      if (!cheat.enabled || cheat.kind !== "ram-write") continue;
-      if (cheat.addr < this.wram.length) {
-        this.wram[cheat.addr] = cheat.value & 0xff;
+    // Apply RAM cheats before frame update (zero hot-loop cost pattern; supports 1/2/4-byte Raw/ARDS/CWCheat)
+    const applyRamCheats = (): void => {
+      for (const cheat of this.activeCheats) {
+        if (!cheat.enabled || cheat.kind !== "ram-write") continue;
+        const base = cheat.addr;
+        if (base < this.wram.length) {
+          if (cheat.size === 4 && base + 3 < this.wram.length) {
+            this.wram[base] = cheat.value & 0xff;
+            this.wram[base + 1] = (cheat.value >>> 8) & 0xff;
+            this.wram[base + 2] = (cheat.value >>> 16) & 0xff;
+            this.wram[base + 3] = (cheat.value >>> 24) & 0xff;
+          } else if (cheat.size === 2 && base + 1 < this.wram.length) {
+            this.wram[base] = cheat.value & 0xff;
+            this.wram[base + 1] = (cheat.value >>> 8) & 0xff;
+          } else {
+            this.wram[base] = cheat.value & 0xff;
+          }
+        }
       }
-    }
+    };
+    applyRamCheats();
     this.syncStateFromWram();
 
     // Update Player 1 & Player 2 sprite positions from live input
-    const p1 = this.decodedInput.pad0Buttons;
+    const p1Raw = this.decodedInput.pad0Buttons;
+    this.pspHoldActive = this.descriptor.slug === "psp" && (p1Raw & PAD_BIT.HOLD) !== 0;
+    const p1 = this.pspHoldActive ? PAD_BIT.HOLD : p1Raw;
     const p2 = this.decodedInput.pad1Buttons;
     const speed = (p1 & PAD_BIT.B) !== 0 ? 3 : 2;
     if ((p1 & PAD_BIT.LEFT) !== 0) this.p1X = (this.p1X - speed + this.width) % this.width;
     if ((p1 & PAD_BIT.RIGHT) !== 0) this.p1X = (this.p1X + speed) % this.width;
     if ((p1 & PAD_BIT.UP) !== 0) this.p1Y = (this.p1Y - speed + this.height) % this.height;
     if ((p1 & PAD_BIT.DOWN) !== 0) this.p1Y = (this.p1Y + speed) % this.height;
+
+    if (this.descriptor.slug === "psp") {
+      this.pspAnalogX = this.pspHoldActive ? 0 : (this.decodedInput.pad0Axes[0] ?? 0);
+      this.pspAnalogY = this.pspHoldActive ? 0 : (this.decodedInput.pad0Axes[1] ?? 0);
+      const axStep = Math.round((this.pspAnalogX / 32767) * 3);
+      const ayStep = Math.round((this.pspAnalogY / 32767) * 3);
+      if (axStep !== 0) this.p1X = (this.p1X + axStep + this.width) % this.width;
+      if (ayStep !== 0) this.p1Y = (this.p1Y + ayStep + this.height) % this.height;
+    }
 
     if ((p2 & PAD_BIT.LEFT) !== 0) this.p2X = (this.p2X - 2 + this.width) % this.width;
     if ((p2 & PAD_BIT.RIGHT) !== 0) this.p2X = (this.p2X + 2) % this.width;
@@ -1180,12 +1291,7 @@ export class MockCore implements CoreInstance {
     this.syncWramFromState();
 
     // Re-apply RAM freezes after update
-    for (const cheat of this.activeCheats) {
-      if (!cheat.enabled || cheat.kind !== "ram-write") continue;
-      if (cheat.addr < this.wram.length) {
-        this.wram[cheat.addr] = cheat.value & 0xff;
-      }
-    }
+    applyRamCheats();
     this.syncStateFromWram();
 
     if (!skipVideo) {
@@ -1193,6 +1299,9 @@ export class MockCore implements CoreInstance {
       if (this.descriptor.slug === "nds") {
         this.renderNdsSecondaryScreen(p1);
         this.emitNds3dCommands();
+      } else if (this.descriptor.slug === "psp") {
+        this.renderPspHudOverlay(p1);
+        this.emitPspGuCommands();
       }
     }
 
@@ -1687,5 +1796,172 @@ export class MockCore implements CoreInstance {
     cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
     cmd.pushCaptureVirtualRtt(0, 0, 0, 256, 192);
     cmd.pushEndPass();
+  }
+
+  /**
+   * Paints a crisp 480x272 (16:9) PSP 2D HUD overlay showing neutral button indicators
+   * (D-Pad, N/S/E/W, L/R, Select/Start/Home/Hold) and live 2-axis analog stick telemetry.
+   */
+  private renderPspHudOverlay(p1Buttons: number): void {
+    const w = this.width;
+    const h = this.height;
+    const pspButtons = [
+      PAD_BIT.UP,
+      PAD_BIT.DOWN,
+      PAD_BIT.LEFT,
+      PAD_BIT.RIGHT,
+      PAD_BIT.Y, // N
+      PAD_BIT.B, // S
+      PAD_BIT.A, // E
+      PAD_BIT.X, // W
+      PAD_BIT.L,
+      PAD_BIT.R,
+      PAD_BIT.SELECT,
+      PAD_BIT.START,
+      PAD_BIT.HOME,
+      PAD_BIT.HOLD,
+    ];
+    for (let i = 0; i < pspButtons.length; i++) {
+      const pressed = (p1Buttons & pspButtons[i]!) !== 0;
+      this.drawSquare(18 + i * 12, h - 14, 8, pressed ? 0x2a : 0x00, pressed ? 0x30 : 0x01);
+    }
+
+    // Analog stick crosshair indicator in bottom-right corner
+    const cx = w - 38;
+    const cy = h - 38;
+    const radius = 20;
+    this.drawSquare(cx - radius, cy - radius, radius * 2, 0x0f, 0x2c);
+    const kx = cx + Math.round((this.pspAnalogX / 32767) * (radius - 4));
+    const ky = cy + Math.round((this.pspAnalogY / 32767) * (radius - 4));
+    this.drawSquare(kx - 3, ky - 3, 7, this.pspHoldActive ? 0x16 : 0x28, 0x30);
+  }
+
+  /**
+   * Emits a real deterministic locked `WGP1` `SHADER_PSP_GU` (`ShaderPipelineId.PspGu = 2`)
+   * command stream at 480x272 (`1x-4x`):
+   * - 64-byte vertex stride (16 x f32 LE) + 128-byte Uniform Slot 0
+   * - Virtual EDRAM RTT pass (`render_target_id = 1`) + `CaptureVirtualRtt` + `BindVirtualRtt`
+   * - Main 3D rotating textured prism responding live to the 2-axis analog stick.
+   */
+  private emitPspGuCommands(): void {
+    const cmd = this.gpuCmdBuilder;
+    if (!cmd) return;
+    cmd.clear();
+
+    const angle = this.frameIndex * 0.035 + (this.pspAnalogX / 32767) * 0.85;
+    const tilt = 0.28 + (this.pspAnalogY / 32767) * 0.55;
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const cosT = Math.cos(tilt);
+    const sinT = Math.sin(tilt);
+
+    const texHash = 0x5053504755544558n; // "PSPGUTEX"
+    const slot0 = createDefaultPspGuSlot0(this.psp3dScale);
+    slot0.guFlags =
+      PSP_GU_FLAG_BIT.TEX |
+      PSP_GU_FLAG_BIT.DEPTH_TEST |
+      PSP_GU_FLAG_BIT.ALPHA_BLEND |
+      PSP_GU_FLAG_BIT.ALPHA_TEST |
+      PSP_GU_FLAG_BIT.FOG;
+    slot0.alphaRef = 4;
+    slot0.alphaMask = 0xff;
+    slot0.alphaFunc = PSP_ALPHA_FUNC.GEQUAL;
+    slot0.fogColor = [0.06, 0.1, 0.18, 1.0];
+    slot0.fogParams = [6.0, 0.18, 1.0, 0.0];
+    slot0.clearColor = [0, 0, 0, 0];
+
+    const slot0Bytes = packPspGuUniformSlot0(slot0);
+
+    // 5-vertex textured pyramid (64 bytes per vertex = 16 floats)
+    const rawPts: ReadonlyArray<readonly [number, number, number, number, number, number, number, number]> = [
+      [0.0, 0.62, 0.0, 1.0, 0.94, 0.42, 0.5, 0.0],
+      [-0.5, -0.4, 0.5, 0.24, 0.82, 1.0, 0.0, 1.0],
+      [0.5, -0.4, 0.5, 0.34, 0.95, 0.58, 1.0, 1.0],
+      [0.5, -0.4, -0.5, 0.98, 0.44, 0.54, 0.0, 1.0],
+      [-0.5, -0.4, -0.5, 0.78, 0.52, 1.0, 1.0, 1.0],
+    ];
+
+    const vertexBytes = new Uint8Array(rawPts.length * PSP_GU_VERTEX_STRIDE_BYTES);
+    const vf32 = new Float32Array(vertexBytes.buffer);
+    const attrFlags = packPspGuVertexAttr({
+      textured: true,
+      texFunc: PSP_TEX_FUNC.MODULATE,
+      texAlpha: true,
+      fogEnable: true,
+      alphaTestEnable: true,
+      alphaFunc: PSP_ALPHA_FUNC.GEQUAL,
+      separateSpecular: true,
+    });
+
+    for (let i = 0; i < rawPts.length; i++) {
+      const [lx, ly, lz, cr, cg, cb, u, v] = rawPts[i]!;
+      const rx = lx * cosA - lz * sinA;
+      const rz0 = lx * sinA + lz * cosA;
+      const ry = ly * cosT - rz0 * sinT;
+      const rz = ly * sinT + rz0 * cosT;
+      const wClip = 2.4 + rz;
+      const base = i * 16;
+      // 0..16: clip_pos
+      vf32[base] = rx * 1.15;
+      vf32[base + 1] = ry * 1.45;
+      vf32[base + 2] = rz * 0.5;
+      vf32[base + 3] = wClip;
+      // 16..32: color
+      vf32[base + 4] = cr;
+      vf32[base + 5] = cg;
+      vf32[base + 6] = cb;
+      vf32[base + 7] = this.pspHoldActive ? 0.45 : 0.96;
+      // 32..48: specular (rgb) + fog_z (w)
+      vf32[base + 8] = 0.08;
+      vf32[base + 9] = 0.1;
+      vf32[base + 10] = 0.14;
+      vf32[base + 11] = wClip;
+      // 48..56: uv
+      vf32[base + 12] = u;
+      vf32[base + 13] = v;
+      // 56..64: attr
+      vf32[base + 14] = attrFlags;
+      vf32[base + 15] = 0.0;
+    }
+
+    const indices = new Uint16Array([
+      0, 1, 2,
+      0, 2, 3,
+      0, 3, 4,
+      0, 4, 1,
+    ]);
+    const indexBytes = new Uint8Array(indices.buffer);
+
+    // Pass 1: Virtual EDRAM RTT target 1
+    cmd.pushBeginPass(1, 3, 0xff161020, 1.0);
+    cmd.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+    cmd.pushSetViewport(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT, 0, 1);
+    cmd.pushSetScissor(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT);
+    cmd.pushUploadTexture(
+      texHash,
+      16,
+      16,
+      0,
+      PSP_TEX_FLAG.NEAREST,
+      this.ndsTex16x16,
+    );
+    cmd.pushBindTexture(0, texHash);
+    cmd.pushSetUniforms(0, slot0Bytes);
+    cmd.pushUploadVertices(PSP_GU_VERTEX_STRIDE_BYTES, rawPts.length, vertexBytes);
+    cmd.pushUploadIndices(GpuIndexFormat.Uint16, indices.length, indexBytes);
+    cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
+    cmd.pushCaptureVirtualRtt(1, 0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT);
+    cmd.pushEndPass();
+
+    // Pass 2: Primary 480x272 display pass sampling Virtual EDRAM RTT 1 + drawing main 3D prism
+    cmd.pushBeginPass(0, 3, 0x00000000, 1.0);
+    cmd.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+    cmd.pushSetViewport(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT, 0, 1);
+    cmd.pushSetScissor(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT);
+    cmd.pushSetUniforms(0, slot0Bytes);
+    cmd.pushBindVirtualRtt(0, 1);
+    cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
+    cmd.pushEndPass();
+    void CAPTURE_RTT_FLAG;
   }
 }

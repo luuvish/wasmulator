@@ -8,6 +8,7 @@ import type { KeyboardLayoutId, SnesMousePort, SystemDescriptor } from "../../ab
 import {
   getMsxLayoutDisplayName,
   getMsxLayoutHint,
+  type AnalogKeyBindings,
   type InputBindingsSnapshot,
 } from "../../input/input-manager.js";
 
@@ -35,6 +36,7 @@ export class WmulInputMapperElement extends HTMLElement {
   private syntheticBlowActive = false;
   private lidClosed = false;
   private capturing: { portId: number; button: string } | null = null;
+  private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
 
   update(
@@ -75,6 +77,27 @@ export class WmulInputMapperElement extends HTMLElement {
       this.keyCaptureHandler = null;
     }
     this.capturing = null;
+    this.capturingAnalogDir = null;
+  }
+
+  private startAnalogCapture(dir: keyof AnalogKeyBindings): void {
+    this.cancelCapture();
+    this.capturingAnalogDir = dir;
+    this.render();
+
+    this.keyCaptureHandler = (ev: KeyboardEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const code = ev.code === "Escape" ? "" : ev.code;
+      const targetDir = this.capturingAnalogDir;
+      this.cancelCapture();
+      if (targetDir && code) {
+        this.emit("wmul:rebind-analog-key", { direction: targetDir, code });
+      } else {
+        this.render();
+      }
+    };
+    window.addEventListener("keydown", this.keyCaptureHandler, true);
   }
 
   private startCapture(portId: number, button: string): void {
@@ -233,6 +256,38 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const hasAnalog = Boolean(this.bindings.analogKeys);
+    const circularityOn = this.bindings.analogCircularityClamp ?? true;
+    const analogCardHtml =
+      hasAnalog && this.bindings.analogKeys
+        ? `
+          <div class="wmul-port-card" data-el="analog-stick-card">
+            <h4>2-Axis Analog Stick (Keyboard + Gamepad + Touch)</h4>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="circularity-clamp" ${circularityOn ? "checked" : ""} />
+              <span>Circularity Clamping (unit-circle gate)</span>
+            </label>
+            <div class="wmul-bind-list wmul-mt">
+              ${(["up", "down", "left", "right"] as const)
+                .map((dir) => {
+                  const isCap = this.capturingAnalogDir === dir;
+                  const code = this.bindings!.analogKeys![dir];
+                  return `
+                    <div class="wmul-bind-row">
+                      <span class="wmul-bind-name">STICK_${dir.toUpperCase()}</span>
+                      <button type="button" class="wmul-btn wmul-bind-btn ${isCap ? "is-active" : ""}" data-analog-dir="${dir}">
+                        ${isCap ? "Press key..." : code || "Unbound"}
+                      </button>
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>
+            <p class="wmul-hint">Gamepad left stick &amp; virtual SVG thumbstick drive analog axes independently from the D-Pad.</p>
+          </div>
+        `
+        : "";
+
     this.innerHTML = `
       <section class="wmul-panel">
         <div class="wmul-panel-head">
@@ -252,6 +307,7 @@ export class WmulInputMapperElement extends HTMLElement {
           <input type="range" min="0" max="0.45" step="0.01" value="${this.bindings.analogDeadzone}" data-el="deadzone" />
         </label>
 
+        ${analogCardHtml}
         ${kbdMatrixHtml}
         ${mouseHtml}
         ${ndsControlsHtml}
@@ -314,7 +370,19 @@ export class WmulInputMapperElement extends HTMLElement {
       this.emit("wmul:deadzone-change", { deadzone });
     });
 
-    this.querySelectorAll<HTMLButtonElement>(".wmul-bind-btn").forEach((btn) => {
+    this.querySelector<HTMLInputElement>('[data-el="circularity-clamp"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:circularity-clamp-change", { enabled });
+    });
+
+    this.querySelectorAll<HTMLButtonElement>("[data-analog-dir]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dir = btn.dataset.analogDir as keyof AnalogKeyBindings | undefined;
+        if (dir) this.startAnalogCapture(dir);
+      });
+    });
+
+    this.querySelectorAll<HTMLButtonElement>(".wmul-bind-btn[data-port]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const portId = Number(btn.dataset.port ?? 0);
         const button = btn.dataset.btn ?? "";

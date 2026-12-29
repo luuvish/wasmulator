@@ -20,6 +20,9 @@ import {
   type MsxRegion,
   type Nds3dScale,
   type NdsRuntimeConfig,
+  type Psp3dScale,
+  type PspRuntimeConfig,
+  type PspUtilityDialogResponse,
   type RendererBackendKind,
   type SnesMousePort,
   type SnesRegion,
@@ -30,7 +33,11 @@ import {
   type TransportMode,
 } from "../abi/types.js";
 import { AudioEngine } from "../audio/audio-engine.js";
-import { InputManager, type InputBindingsSnapshot } from "../input/input-manager.js";
+import {
+  InputManager,
+  type AnalogKeyBindings,
+  type InputBindingsSnapshot,
+} from "../input/input-manager.js";
 import { MicCaptureController } from "../input/mic-capture.js";
 import {
   bindVirtualPadPointerEvents,
@@ -55,7 +62,7 @@ import {
   type FlushReason,
 } from "../storage/debounced-flush.js";
 import { isOpfsLockError, OpfsLockManager } from "../storage/opfs-lock.js";
-import { OpfsStore } from "../storage/opfs-store.js";
+import { OpfsStore, VirtualMemoryStickStore } from "../storage/opfs-store.js";
 import { createTransportBundle } from "../transport/transport.js";
 import { EmulatorWorkerClient, type TelemetryFrameEvent } from "../worker/worker-client.js";
 import "./components/wmul-cheat-panel.js";
@@ -65,6 +72,7 @@ import "./components/wmul-input-mapper.js";
 import "./components/wmul-movie-panel.js";
 import "./components/wmul-storage-panel.js";
 import "./components/wmul-toolbar.js";
+import "./components/wmul-utility-modal.js";
 import type { WmulCheatPanelElement } from "./components/wmul-cheat-panel.js";
 import type { WmulDisplayPanelElement } from "./components/wmul-display-panel.js";
 import type { WmulHudElement } from "./components/wmul-hud.js";
@@ -75,16 +83,21 @@ import type {
   WmulStoragePanelElement,
 } from "./components/wmul-storage-panel.js";
 import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
+import type { WmulUtilityModalElement } from "./components/wmul-utility-modal.js";
 import {
   formatNdsFirmwareStatus,
+  formatPspFirmwareStatus,
   formatSnesDspFirmwareStatus,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
+  PSP_CONFIG_STORAGE_KEY,
+  PSP_HLE_DEFAULT_BADGE,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
+  resolvePspRuntimeConfig,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   snesBatterySaveFilename,
@@ -96,14 +109,18 @@ import { ToastManager } from "./toast.js";
 
 export {
   formatNdsFirmwareStatus,
+  formatPspFirmwareStatus,
   formatSnesDspFirmwareStatus,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
+  PSP_CONFIG_STORAGE_KEY,
+  PSP_HLE_DEFAULT_BADGE,
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
+  resolvePspRuntimeConfig,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   snesBatterySaveFilename,
@@ -129,6 +146,7 @@ export class WasmulatorApp {
   private readonly toast: ToastManager;
   private readonly opfs = new OpfsStore();
   private readonly locks = new OpfsLockManager();
+  private readonly ms0: VirtualMemoryStickStore;
   private readonly audio = new AudioEngine();
   private readonly pacer = new FramePacer();
   private readonly input: InputManager;
@@ -171,6 +189,8 @@ export class WasmulatorApp {
   private hasSavedMsxExpansionAudio = false;
   private snesConfig: SnesRuntimeConfig = resolveSnesRuntimeConfig(null);
   private ndsConfig: NdsRuntimeConfig = resolveNdsRuntimeConfig(null);
+  private pspConfig: PspRuntimeConfig = resolvePspRuntimeConfig(null);
+  private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
   private pendingBiosHardReset = false;
@@ -196,6 +216,7 @@ export class WasmulatorApp {
   private storagePanelEl!: WmulStoragePanelElement;
   private cheatPanelEl!: WmulCheatPanelElement;
   private moviePanelEl!: WmulMoviePanelElement;
+  private utilityModalEl!: WmulUtilityModalElement;
   private canvasEl!: HTMLCanvasElement;
   private stageEl!: HTMLElement;
   private viewportEl!: HTMLElement;
@@ -211,6 +232,7 @@ export class WasmulatorApp {
     this.root = root;
     this.toast = new ToastManager(root);
     this.input = new InputManager(this.descriptor);
+    this.ms0 = new VirtualMemoryStickStore(this.opfs, this.locks, 2000);
     this.flushCtrl = new DebouncedFlushController(
       (reason) => this.performBatteryFlush(reason),
       2000,
@@ -247,6 +269,15 @@ export class WasmulatorApp {
     if (savedNdsConfig) {
       this.ndsConfig = resolveNdsRuntimeConfig(savedNdsConfig);
     }
+    const savedPspConfig = await this.opfs.loadJson<PspRuntimeConfig>(PSP_CONFIG_STORAGE_KEY);
+    if (savedPspConfig) {
+      this.pspConfig = resolvePspRuntimeConfig(savedPspConfig);
+    }
+    this.ms0.onChange(() => {
+      if (this.systemSlug === "psp") {
+        void this.refreshStoragePanel();
+      }
+    });
 
     // Acquire exclusive OPFS lock for initial save namespace
     this.locks.onChange((state) => {
@@ -293,6 +324,9 @@ export class WasmulatorApp {
         }
         if (ev.ndsConfig && this.systemSlug !== "nds") {
           this.ndsConfig = resolveNdsRuntimeConfig(ev.ndsConfig);
+        }
+        if (ev.pspConfig && this.systemSlug !== "psp") {
+          this.pspConfig = resolvePspRuntimeConfig(ev.pspConfig);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -415,6 +449,17 @@ export class WasmulatorApp {
           calibration: this.calibration,
         });
       },
+      onPsp3dScaleUpdated: (scale) => {
+        this.pspConfig = { ...this.pspConfig, internal3dScale: scale };
+        this.calibration = { ...this.calibration, scale3d: scale };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+        });
+      },
+      onPspUtilityDialog: (request) => {
+        this.utilityModalEl.openRequest(request);
+      },
       onFirmwareMounted: (ev) => {
         if (ev.opl4WavebankLoaded !== undefined) {
           this.opl4WavebankLoaded = ev.opl4WavebankLoaded;
@@ -517,6 +562,7 @@ export class WasmulatorApp {
 
     this.unbindLifecycle = attachLifecycleFlushHooks((reason) => {
       void this.flushCtrl.flushNow(reason);
+      void this.ms0.flushNow(reason);
       if (reason === "visibility-hidden") {
         void this.audio.suspend();
       }
@@ -579,6 +625,7 @@ export class WasmulatorApp {
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
         <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP) belong to their respective owners.</span>
       </footer>
+      <wmul-utility-modal hidden></wmul-utility-modal>
       <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx" />
     `;
 
@@ -589,6 +636,7 @@ export class WasmulatorApp {
     this.storagePanelEl = this.root.querySelector("wmul-storage-panel") as WmulStoragePanelElement;
     this.cheatPanelEl = this.root.querySelector("wmul-cheat-panel") as WmulCheatPanelElement;
     this.moviePanelEl = this.root.querySelector("wmul-movie-panel") as WmulMoviePanelElement;
+    this.utilityModalEl = this.root.querySelector("wmul-utility-modal") as WmulUtilityModalElement;
     this.canvasEl = this.root.querySelector('[data-el="canvas"]') as HTMLCanvasElement;
     this.stageEl = this.root.querySelector('[data-el="stage"]') as HTMLElement;
     this.viewportEl = this.root.querySelector('[data-el="viewport"]') as HTMLElement;
@@ -732,6 +780,78 @@ export class WasmulatorApp {
         2400,
       );
     });
+    this.root.addEventListener("wmul:psp-3d-scale-change", (ev) => {
+      const { scale } = (ev as CustomEvent<{ scale: Psp3dScale }>).detail;
+      this.pspConfig = { ...this.pspConfig, internal3dScale: scale };
+      this.calibration = { ...this.calibration, scale3d: scale };
+      void this.opfs.saveJson(PSP_CONFIG_STORAGE_KEY, this.pspConfig);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setPsp3dScale(scale);
+      this.workerClient?.setCalibration(this.calibration);
+      this.toast.show(
+        `PSP GU 3D internal resolution set to ${scale}× (${480 * scale}×${272 * scale}).`,
+        "info",
+        2400,
+      );
+    });
+    this.root.addEventListener("wmul:psp-utility-response", (ev) => {
+      const response = (ev as CustomEvent<PspUtilityDialogResponse>).detail;
+      this.workerClient?.respondPspUtilityDialog(response);
+      if (
+        response.kind === "savedata" &&
+        response.status === "confirmed" &&
+        response.selectedSlot &&
+        !this.ms0.isReadOnly()
+      ) {
+        const sample = new TextEncoder().encode(
+          JSON.stringify({ slot: response.selectedSlot, savedAt: Date.now() }),
+        );
+        this.ms0.writeFile(`PSP/SAVEDATA/${response.selectedSlot}/PARAM.JSON`, sample);
+      }
+      this.toast.show(`sceUtility (${response.kind}): ${response.status}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:psp-test-utility", () => {
+      const reqId = this.nextDemoUtilityReqId++;
+      this.utilityModalEl.openRequest({
+        kind: "savedata",
+        requestId: reqId,
+        mode: "save",
+        title: "Memory Stick SaveData",
+        gameTitle: this.currentMediaName ?? "PSP Homebrew Session",
+        saveName: "WMUL00001_DATA0",
+        detail: "Write save data to virtual Memory Stick (ms0:/PSP/SAVEDATA/) backed by OPFS.",
+        dataSizeBytes: 16384,
+      });
+    });
+    this.root.addEventListener("wmul:ms0-flush", async () => {
+      const flushed = await this.ms0.flushNow("manual-save");
+      this.toast.show(
+        flushed ? "Flushed ms0:/ Memory Stick to OPFS." : "ms0:/ Memory Stick is clean or Read-Only.",
+        "info",
+        2200,
+      );
+      await this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:ms0-export", async (ev) => {
+      const { path } = (ev as CustomEvent<{ path: string }>).detail;
+      const bytes = await this.ms0.readFile(path);
+      if (!bytes) {
+        this.toast.show(`File ms0:/${path} not found.`, "warn");
+        return;
+      }
+      const filename = path.split("/").pop() || "ms0-file.bin";
+      triggerDownload(filename, bytes);
+    });
+    this.root.addEventListener("wmul:ms0-delete", async (ev) => {
+      const { path } = (ev as CustomEvent<{ path: string }>).detail;
+      const res = this.ms0.deleteFile(path);
+      if (res.readOnlyBlocked) {
+        this.toast.show("ms0:/ is locked by another tab (Read-Only mode).", "warn");
+        return;
+      }
+      await this.ms0.flushNow("manual-save");
+      await this.refreshStoragePanel();
+    });
     this.root.addEventListener("wmul:toggle-hud", () => {
       this.hudVisible = !this.hudVisible;
       this.hudEl.update({ visible: this.hudVisible });
@@ -776,6 +896,13 @@ export class WasmulatorApp {
           internal3dScale: this.calibration.scale3d,
         };
         void this.opfs.saveJson(NDS_CONFIG_STORAGE_KEY, this.ndsConfig);
+      } else if (this.systemSlug === "psp") {
+        this.pspConfig = {
+          ...this.pspConfig,
+          lcdColorCorrection: this.calibration.lcdColorCorrection,
+          internal3dScale: this.calibration.scale3d,
+        };
+        void this.opfs.saveJson(PSP_CONFIG_STORAGE_KEY, this.pspConfig);
       }
     });
     this.root.addEventListener("wmul:snes-region-change", (ev) => {
@@ -867,6 +994,28 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:deadzone-change", (ev) => {
       const deadzone = (ev as CustomEvent<{ deadzone: number }>).detail.deadzone;
       this.input.setAnalogDeadzone(deadzone);
+      void this.opfs.saveJson(`keys-${this.systemSlug}`, this.input.getBindings());
+      if (this.systemSlug === "psp") {
+        this.pspConfig = { ...this.pspConfig, analogDeadzone: deadzone };
+        void this.opfs.saveJson(PSP_CONFIG_STORAGE_KEY, this.pspConfig);
+      }
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:circularity-clamp-change", (ev) => {
+      const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail.enabled;
+      this.input.setAnalogCircularityClamp(enabled);
+      void this.opfs.saveJson(`keys-${this.systemSlug}`, this.input.getBindings());
+      if (this.systemSlug === "psp") {
+        this.pspConfig = { ...this.pspConfig, analogCircularityClamp: enabled };
+        void this.opfs.saveJson(PSP_CONFIG_STORAGE_KEY, this.pspConfig);
+      }
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:rebind-analog-key", (ev) => {
+      const { direction, code } = (
+        ev as CustomEvent<{ direction: keyof AnalogKeyBindings; code: string }>
+      ).detail;
+      this.input.rebindAnalogKey(direction, code);
       void this.opfs.saveJson(`keys-${this.systemSlug}`, this.input.getBindings());
       this.refreshInputPanel();
     });
@@ -1214,6 +1363,9 @@ export class WasmulatorApp {
 
   private async switchSystem(slug: SystemSlug): Promise<void> {
     await this.flushCtrl.flushNow("eject");
+    await this.ms0.flushNow("eject");
+    this.ms0.releaseLock();
+    this.utilityModalEl.clear();
     this.locks.release(this.currentMediaKey);
     this.input.setKeyboardCapture(false);
     if (document.pointerLockElement === this.canvasEl) {
@@ -1586,6 +1738,15 @@ export class WasmulatorApp {
         scale3d: this.ndsConfig.internal3dScale,
       };
       this.input.setLidClosed(this.ndsConfig.lidClosed);
+    } else if (descriptor.slug === "psp") {
+      this.calibration = {
+        ...this.calibration,
+        lcdColorCorrection: this.pspConfig.lcdColorCorrection,
+        scale3d: this.pspConfig.internal3dScale,
+      };
+      this.input.setAnalogDeadzone(this.pspConfig.analogDeadzone);
+      this.input.setAnalogCircularityClamp(this.pspConfig.analogCircularityClamp);
+      await this.ms0.acquireLock();
     }
     this.workerClient?.setCalibration(this.calibration);
     this.displayPanelEl.update({
@@ -1648,6 +1809,8 @@ export class WasmulatorApp {
       this.workerClient?.setSnesMousePort(this.snesConfig.mousePort);
     } else if (descriptor.slug === "nds") {
       this.workerClient?.setNds3dScale(this.ndsConfig.internal3dScale);
+    } else if (descriptor.slug === "psp") {
+      this.workerClient?.setPsp3dScale(this.pspConfig.internal3dScale);
     }
 
     await this.refreshStoragePanel();
@@ -1690,6 +1853,7 @@ export class WasmulatorApp {
     } else {
       void this.audio.suspend();
       void this.flushCtrl.flushNow("pause");
+      void this.ms0.flushNow("pause");
     }
   }
 
@@ -1729,9 +1893,15 @@ export class WasmulatorApp {
     // Rebuild neutral MIT SVG virtual touch pad for active SystemDescriptor
     this.unbindVpad?.();
     this.vpadEl.innerHTML = renderVirtualPadSvgMarkup(descriptor);
-    this.unbindVpad = bindVirtualPadPointerEvents(this.vpadEl, (btn, pressed) => {
-      this.input.setVirtualButton(btn, pressed);
-    });
+    this.unbindVpad = bindVirtualPadPointerEvents(
+      this.vpadEl,
+      (btn, pressed) => {
+        this.input.setVirtualButton(btn, pressed);
+      },
+      (nx, ny) => {
+        this.input.setVirtualAnalog(nx, ny);
+      },
+    );
 
     this.displayPanelEl.update({
       systemSlug: descriptor.slug,
@@ -1764,13 +1934,15 @@ export class WasmulatorApp {
   }
 
   private async refreshStoragePanel(): Promise<void> {
-    const [quota, pinnedFiles, stateEntries, fwEntries, legacyBiosEntries] = await Promise.all([
-      this.opfs.getQuotaInfo(),
-      this.opfs.listEntries("pinned"),
-      this.opfs.listEntries("states"),
-      this.opfs.listFirmware(this.systemSlug),
-      this.opfs.listEntries("bios"),
-    ]);
+    const [quota, pinnedFiles, stateEntries, fwEntries, legacyBiosEntries, ms0Snapshot] =
+      await Promise.all([
+        this.opfs.getQuotaInfo(),
+        this.opfs.listEntries("pinned"),
+        this.opfs.listEntries("states"),
+        this.opfs.listFirmware(this.systemSlug),
+        this.opfs.listEntries("bios"),
+        this.systemSlug === "psp" ? this.ms0.getSnapshot() : Promise.resolve(null),
+      ]);
 
     const stateMap = new Map(stateEntries.map((e) => [e.key, e]));
     const stateSlots = [1, 2, 3, 4].map((slot) => {
@@ -1828,6 +2000,7 @@ export class WasmulatorApp {
       installedFirmwareKeys: installedKeys,
       installedFirmwareSizes: installedSizes,
       opl4WavebankLoaded: this.opl4WavebankLoaded,
+      ms0Snapshot,
     });
   }
 
@@ -1911,6 +2084,9 @@ export class WasmulatorApp {
           promptEl.textContent = "Drop a .sfc / .smc / .fig / .swc ROM here or click Open ROM";
         } else if (this.systemSlug === "nds") {
           promptEl.textContent = "Drop a .nds / .srl / .ids ROM here or click Open ROM";
+        } else if (this.systemSlug === "psp") {
+          promptEl.textContent =
+            "Drop an .iso / .cso / .pbp / .elf / .prx image here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
@@ -2058,6 +2234,7 @@ export class WasmulatorApp {
     this.unbindPointerLock?.();
     this.unbindAbsoluteTouch?.();
     this.micCapture.dispose();
+    this.ms0.dispose();
     this.flushCtrl.dispose();
     this.locks.dispose();
     this.audio.dispose();

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Clean-room Universal Cheat Engine: NES/SNES Game Genie, Pro Action Replay, Action Replay DS
-//! (`ArdsCheatDecoder`), Raw memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM
-//! applicator, and interactive RAM Searcher.
+//! (`ArdsCheatDecoder`), PSP CWCheat (`CwCheatDecoder`), Raw memory cheats, CoW Fastmem ROM patch
+//! coordinator, per-frame RAM applicator, and interactive RAM Searcher.
 
 use wasmulator_core_api::{
     CheatCodeDecoder, CheatDecodeError, CheatEntry, CheatKind, CheatTable, CheatWidth,
@@ -546,12 +546,902 @@ impl CheatCodeDecoder for ArdsCheatDecoder {
     }
 }
 
+/// PSP user-space main RAM base address (`0x0880_0000`) added to 28-bit CWCheat address offsets.
+pub const PSP_USER_RAM_BASE: u32 = 0x0880_0000;
+
+/// Maximum serial expansion count allowed for CWCheat `0x4` / `0x8` multi-write codes.
+const CWCHEAT_MAX_MULTI_WRITE: usize = 4096;
+
+/// Sentinel `region_id` stored on `CheatTable` placeholder entries backed by a dynamic
+/// [`CwCheatProgram`] (pointer writes, cross-address/inequality conditionals, inc/dec).
+const DYNAMIC_CWCHEAT_REGION_ID: u8 = u8::MAX;
+
+/// Comparison predicate used by CWCheat `0xD` / `0xE` conditional opcodes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CwCheatCmp {
+    Equal,
+    NotEqual,
+    LessThan,
+    GreaterThan,
+}
+
+impl CwCheatCmp {
+    #[inline]
+    fn from_nibble(n: u32) -> Option<Self> {
+        match n {
+            0 => Some(Self::Equal),
+            1 => Some(Self::NotEqual),
+            2 => Some(Self::LessThan),
+            3 => Some(Self::GreaterThan),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn eval(self, actual: u32, expected: u32) -> bool {
+        match self {
+            Self::Equal => actual == expected,
+            Self::NotEqual => actual != expected,
+            Self::LessThan => actual < expected,
+            Self::GreaterThan => actual > expected,
+        }
+    }
+}
+
+/// Compiled operation inside a [`CwCheatProgram`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CwCheatOp {
+    /// Constant 8/16/32-bit RAM write (`0x0`, `0x1`, `0x2`).
+    Write {
+        addr: u32,
+        value: u32,
+        width: CheatWidth,
+    },
+    /// Increment or decrement RAM value (`0x3`).
+    AddSub {
+        addr: u32,
+        delta: u32,
+        width: CheatWidth,
+        subtract: bool,
+    },
+    /// Multi-write / serial slide write (`0x4` 32-bit, `0x8` 8/16-bit).
+    MultiWrite {
+        addr: u32,
+        count: u16,
+        addr_step: u32,
+        value: u32,
+        value_step: u32,
+        width: CheatWidth,
+    },
+    /// Single- or multi-level pointer dereference write (`0x6`).
+    PointerWrite {
+        base_ptr_addr: u32,
+        value: u32,
+        width: CheatWidth,
+        final_offset: u32,
+        final_negative: bool,
+        chain_offsets: Vec<(u32, bool)>,
+    },
+    /// Address comparison conditional (`0xD` single-line or `0xE` multi-line).
+    /// When the comparison fails, execution jumps directly to `skip_to_op`.
+    Conditional {
+        addr: u32,
+        width: CheatWidth,
+        cmp: CwCheatCmp,
+        expected: u32,
+        skip_to_op: usize,
+    },
+    /// Controller/joker button conditional (`0xD00000NN 0x1000XXXX` / `0x3000XXXX`).
+    ButtonCond {
+        mask: u16,
+        invert: bool,
+        skip_to_op: usize,
+    },
+    /// End-if / NOP terminator (`0xD0000000 0x00000000`).
+    Nop,
+}
+
+/// Compiled CWCheat script evaluated once per frame with zero allocations during execution.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CwCheatProgram {
+    ops: Vec<CwCheatOp>,
+}
+
+impl CwCheatProgram {
+    /// Inspect compiled CWCheat operations.
+    #[inline]
+    pub fn ops(&self) -> &[CwCheatOp] {
+        &self.ops
+    }
+
+    /// Lower this program into static [`CheatKind::RamWrite`] entries when lossless (constant
+    /// writes, `0x4`/`0x8` multi-writes, NOPs, and same-address equality `0xD`/`0xE` guards).
+    /// Returns `None` if runtime dynamic evaluation is required (e.g. `0x6` pointer writes,
+    /// cross-address/multi-line/inequality conditionals, `0x3` inc/dec, or button jokers).
+    pub fn to_static_ram_writes(&self) -> Option<Vec<CheatKind>> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.ops.len() {
+            match &self.ops[i] {
+                CwCheatOp::Write { addr, value, width } => {
+                    out.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr: *addr,
+                        value: *value,
+                        width: *width,
+                        compare: None,
+                    });
+                    i += 1;
+                }
+                CwCheatOp::MultiWrite {
+                    addr,
+                    count,
+                    addr_step,
+                    value,
+                    value_step,
+                    width,
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    for step in 0..u32::from(*count) {
+                        out.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: addr.wrapping_add(step.wrapping_mul(*addr_step)),
+                            value: value.wrapping_add(step.wrapping_mul(*value_step)) & mask,
+                            width: *width,
+                            compare: None,
+                        });
+                    }
+                    i += 1;
+                }
+                CwCheatOp::Conditional {
+                    addr,
+                    width,
+                    cmp: CwCheatCmp::Equal,
+                    expected,
+                    skip_to_op,
+                } if *skip_to_op == i + 2 => {
+                    if let Some(CwCheatOp::Write {
+                        addr: w_addr,
+                        value: w_val,
+                        width: w_width,
+                    }) = self.ops.get(i + 1)
+                    {
+                        if w_addr == addr && w_width == width {
+                            out.push(CheatKind::RamWrite {
+                                region_id: 0,
+                                addr: *w_addr,
+                                value: *w_val,
+                                width: *w_width,
+                                compare: Some(*expected),
+                            });
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                CwCheatOp::Nop => {
+                    i += 1;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Execute this compiled CWCheat program once per frame against `target` via `(read, write)`
+    /// callbacks (with `buttons = 0`). Returns the number of memory writes performed.
+    pub fn apply<T: ?Sized, R, W>(&self, target: &mut T, read: R, write: W) -> usize
+    where
+        R: FnMut(&T, u8, u32, CheatWidth) -> Option<u32>,
+        W: FnMut(&mut T, u8, u32, u32, CheatWidth),
+    {
+        self.apply_with_buttons(0, target, read, write)
+    }
+
+    /// Execute this compiled CWCheat program once per frame with active PSP controller `buttons`
+    /// bitmask for joker (`0xD00000NN 0x1000XXXX`) conditionals. Zero heap allocations.
+    pub fn apply_with_buttons<T: ?Sized, R, W>(
+        &self,
+        buttons: u32,
+        target: &mut T,
+        mut read: R,
+        mut write: W,
+    ) -> usize
+    where
+        R: FnMut(&T, u8, u32, CheatWidth) -> Option<u32>,
+        W: FnMut(&mut T, u8, u32, u32, CheatWidth),
+    {
+        let mut applied = 0usize;
+        let mut idx = 0usize;
+        while idx < self.ops.len() {
+            match &self.ops[idx] {
+                CwCheatOp::Write { addr, value, width } => {
+                    write(target, 0, *addr, *value, *width);
+                    applied += 1;
+                    idx += 1;
+                }
+                CwCheatOp::AddSub {
+                    addr,
+                    delta,
+                    width,
+                    subtract,
+                } => {
+                    if let Some(cur) = read(target, 0, *addr, *width) {
+                        let mask = match width {
+                            CheatWidth::U8 => 0xFF,
+                            CheatWidth::U16 => 0xFFFF,
+                            CheatWidth::U32 => u32::MAX,
+                        };
+                        let next = if *subtract {
+                            cur.wrapping_sub(*delta) & mask
+                        } else {
+                            cur.wrapping_add(*delta) & mask
+                        };
+                        write(target, 0, *addr, next, *width);
+                        applied += 1;
+                    }
+                    idx += 1;
+                }
+                CwCheatOp::MultiWrite {
+                    addr,
+                    count,
+                    addr_step,
+                    value,
+                    value_step,
+                    width,
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    for step in 0..u32::from(*count) {
+                        let a = addr.wrapping_add(step.wrapping_mul(*addr_step));
+                        let v = value.wrapping_add(step.wrapping_mul(*value_step)) & mask;
+                        write(target, 0, a, v, *width);
+                        applied += 1;
+                    }
+                    idx += 1;
+                }
+                CwCheatOp::PointerWrite {
+                    base_ptr_addr,
+                    value,
+                    width,
+                    final_offset,
+                    final_negative,
+                    chain_offsets,
+                } => {
+                    if let Some(mut ptr) = read(target, 0, *base_ptr_addr, CheatWidth::U32) {
+                        let mut valid = ptr != 0;
+                        for &(off, neg) in chain_offsets {
+                            if !valid {
+                                break;
+                            }
+                            let next_ptr_addr = if neg {
+                                ptr.wrapping_sub(off)
+                            } else {
+                                ptr.wrapping_add(off)
+                            };
+                            match read(target, 0, next_ptr_addr, CheatWidth::U32) {
+                                Some(next) if next != 0 => ptr = next,
+                                _ => valid = false,
+                            }
+                        }
+                        if valid {
+                            let final_addr = if *final_negative {
+                                ptr.wrapping_sub(*final_offset)
+                            } else {
+                                ptr.wrapping_add(*final_offset)
+                            };
+                            write(target, 0, final_addr, *value, *width);
+                            applied += 1;
+                        }
+                    }
+                    idx += 1;
+                }
+                CwCheatOp::Conditional {
+                    addr,
+                    width,
+                    cmp,
+                    expected,
+                    skip_to_op,
+                } => {
+                    let passed = read(target, 0, *addr, *width)
+                        .is_some_and(|actual| cmp.eval(actual, *expected));
+                    if passed {
+                        idx += 1;
+                    } else {
+                        idx = (*skip_to_op).max(idx + 1);
+                    }
+                }
+                CwCheatOp::ButtonCond {
+                    mask,
+                    invert,
+                    skip_to_op,
+                } => {
+                    let matched = ((buttons as u16) & *mask) == *mask;
+                    let passed = if *invert { !matched } else { matched };
+                    if passed {
+                        idx += 1;
+                    } else {
+                        idx = (*skip_to_op).max(idx + 1);
+                    }
+                }
+                CwCheatOp::Nop => {
+                    idx += 1;
+                }
+            }
+        }
+        applied
+    }
+
+    /// Representative base address for diagnostics/tracking entries.
+    fn primary_addr(&self) -> u32 {
+        for op in &self.ops {
+            match *op {
+                CwCheatOp::Write { addr, .. }
+                | CwCheatOp::AddSub { addr, .. }
+                | CwCheatOp::MultiWrite { addr, .. }
+                | CwCheatOp::Conditional { addr, .. } => return addr,
+                CwCheatOp::PointerWrite { base_ptr_addr, .. } => return base_ptr_addr,
+                CwCheatOp::ButtonCond { .. } | CwCheatOp::Nop => {}
+            }
+        }
+        PSP_USER_RAM_BASE
+    }
+}
+
+/// Clean-room Sony PSP CWCheat decoder supporting standard `_L 0xXXXXXXXX 0xYYYYYYYY` (and bare
+/// hex pair) scripts relative to PSP user RAM base [`PSP_USER_RAM_BASE`] (`0x0880_0000`).
+///
+/// Supported opcodes:
+/// - `0x0`: 8-bit constant RAM write (`_L 0x0AAAAAAA 0x000000VV`)
+/// - `0x1`: 16-bit constant RAM write (`_L 0x1AAAAAAA 0x0000VVVV`)
+/// - `0x2`: 32-bit constant RAM write (`_L 0x2AAAAAAA 0xVVVVVVVV`)
+/// - `0x3`: 8/16/32-bit increment / decrement
+/// - `0x4`: 32-bit multi-write / serial slide write
+/// - `0x6`: single- and multi-level pointer dereference write (8/16/32-bit, +/- offsets)
+/// - `0x8`: 8-bit and 16-bit multi-write / serial slide write
+/// - `0xD`: `0xD0000000 0x00000000` end-if/NOP, `0xD00000NN 0x1000XXXX`/`0x3000XXXX` button joker,
+///   and `0xDAAAAAAA 0x00SOVVVV` 16/8-bit address conditional
+/// - `0xE`: `0xE0NNVVVV 0xTAAAAAAA` / `0xE1NN00VV 0xTAAAAAAA` multi-line 16/8-bit conditional
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CwCheatDecoder;
+
+impl CwCheatDecoder {
+    /// Returns `true` if `code` looks like CWCheat syntax rather than colon-delimited Raw syntax.
+    pub(crate) fn looks_like_cwcheat(code: &str) -> bool {
+        let trimmed = code.trim();
+        for raw_line in trimmed.split(['\n', ';']) {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            if bytes.len() >= 2
+                && bytes[0] == b'_'
+                && matches!(
+                    bytes[1],
+                    b'L' | b'l' | b'C' | b'c' | b'S' | b's' | b'G' | b'g' | b'N' | b'n'
+                )
+            {
+                return true;
+            }
+            let mut parts = line.split_whitespace();
+            if let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) {
+                if !a.contains(':') && !b.contains(':') {
+                    let a_hex = a
+                        .strip_prefix("0x")
+                        .or_else(|| a.strip_prefix("0X"))
+                        .unwrap_or(a);
+                    let b_hex = b
+                        .strip_prefix("0x")
+                        .or_else(|| b.strip_prefix("0X"))
+                        .unwrap_or(b);
+                    if a_hex.len() == 8
+                        && !b_hex.is_empty()
+                        && b_hex.len() <= 8
+                        && a_hex.chars().all(|c| c.is_ascii_hexdigit())
+                        && b_hex.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn parse_word(tok: &str, require_8_digits: bool) -> Result<u32, CheatDecodeError> {
+        let (has_prefix, hex) =
+            if let Some(rest) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+                (true, rest)
+            } else {
+                (false, tok)
+            };
+        if hex.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(format!(
+                "empty CWCheat hex token '{tok}'"
+            )));
+        }
+        if let Some(bad) = hex.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(CheatDecodeError::InvalidCharacter(bad));
+        }
+        if require_8_digits || !has_prefix {
+            if hex.len() != 8 {
+                return Err(CheatDecodeError::InvalidLength {
+                    expected: "8 hex digits per CWCheat word",
+                    actual: hex.len(),
+                });
+            }
+        } else if hex.len() > 8 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "1..=8 hex digits per CWCheat value",
+                actual: hex.len(),
+            });
+        }
+        u32::from_str_radix(hex, 16)
+            .map_err(|_| CheatDecodeError::InvalidSyntax(format!("invalid CWCheat hex '{tok}'")))
+    }
+
+    fn parse_lines(code: &str) -> Result<Vec<(u32, u32)>, CheatDecodeError> {
+        let mut lines = Vec::new();
+        for segment in code.split(['\n', ';']) {
+            // Strip inline `#` or `//` comments.
+            let no_comment = segment
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if no_comment.is_empty() {
+                continue;
+            }
+            // Ignore standard CWCheat file metadata header lines (_S, _G, _C0/_C1, _N).
+            let bytes = no_comment.as_bytes();
+            if bytes.len() >= 2
+                && bytes[0] == b'_'
+                && matches!(
+                    bytes[1],
+                    b'S' | b's' | b'G' | b'g' | b'C' | b'c' | b'N' | b'n'
+                )
+            {
+                continue;
+            }
+
+            let tokens: Vec<&str> = no_comment.split_whitespace().collect();
+            let pair_tokens: &[&str] = match tokens.first().copied() {
+                Some("_L" | "_l") => &tokens[1..],
+                _ => &tokens[..],
+            };
+            if pair_tokens.len() != 2 {
+                return Err(CheatDecodeError::InvalidLength {
+                    expected: "2 hex words per CWCheat line (_L 0xXXXXXXXX 0xYYYYYYYY)",
+                    actual: pair_tokens.len(),
+                });
+            }
+            let w0 = Self::parse_word(pair_tokens[0], true)?;
+            let w1 = Self::parse_word(pair_tokens[1], false)?;
+            lines.push((w0, w1));
+        }
+
+        if lines.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        Ok(lines)
+    }
+
+    /// Parse a single- or multi-line CWCheat script into an executable [`CwCheatProgram`].
+    pub fn parse_program(code: &str) -> Result<CwCheatProgram, CheatDecodeError> {
+        let lines = Self::parse_lines(code)?;
+        let mut compiled: Vec<(usize, CwCheatOp)> = Vec::with_capacity(lines.len());
+        // Record `(op_index, target_end_line_inclusive)` for conditionals so skip targets resolve
+        // accurately across multi-line opcodes (`0x4`, `0x6`, `0x8`).
+        let mut pending_skips: Vec<(usize, usize)> = Vec::new();
+
+        let mut idx = 0usize;
+        while idx < lines.len() {
+            let line_idx = idx;
+            let (w0, w1) = lines[idx];
+            idx += 1;
+
+            let op = (w0 >> 28) & 0xF;
+            let offset_28 = w0 & 0x0FFF_FFFF;
+            let addr = PSP_USER_RAM_BASE.wrapping_add(offset_28);
+
+            match op {
+                0x0 => compiled.push((
+                    line_idx,
+                    CwCheatOp::Write {
+                        addr,
+                        value: w1 & 0xFF,
+                        width: CheatWidth::U8,
+                    },
+                )),
+                0x1 => compiled.push((
+                    line_idx,
+                    CwCheatOp::Write {
+                        addr,
+                        value: w1 & 0xFFFF,
+                        width: CheatWidth::U16,
+                    },
+                )),
+                0x2 => compiled.push((
+                    line_idx,
+                    CwCheatOp::Write {
+                        addr,
+                        value: w1,
+                        width: CheatWidth::U32,
+                    },
+                )),
+                0x3 => {
+                    let sub = (w0 >> 20) & 0xFF;
+                    let target_addr = PSP_USER_RAM_BASE.wrapping_add(w1 & 0x0FFF_FFFF);
+                    match sub {
+                        0x01 => compiled.push((
+                            line_idx,
+                            CwCheatOp::AddSub {
+                                addr: target_addr,
+                                delta: w0 & 0xFF,
+                                width: CheatWidth::U8,
+                                subtract: false,
+                            },
+                        )),
+                        0x02 => compiled.push((
+                            line_idx,
+                            CwCheatOp::AddSub {
+                                addr: target_addr,
+                                delta: w0 & 0xFF,
+                                width: CheatWidth::U8,
+                                subtract: true,
+                            },
+                        )),
+                        0x03 => compiled.push((
+                            line_idx,
+                            CwCheatOp::AddSub {
+                                addr: target_addr,
+                                delta: w0 & 0xFFFF,
+                                width: CheatWidth::U16,
+                                subtract: false,
+                            },
+                        )),
+                        0x04 => compiled.push((
+                            line_idx,
+                            CwCheatOp::AddSub {
+                                addr: target_addr,
+                                delta: w0 & 0xFFFF,
+                                width: CheatWidth::U16,
+                                subtract: true,
+                            },
+                        )),
+                        0x05 | 0x06 => {
+                            if idx >= lines.len() {
+                                return Err(CheatDecodeError::InvalidSyntax(String::from(
+                                    "truncated CWCheat 0x3 32-bit inc/dec code",
+                                )));
+                            }
+                            let (delta, _) = lines[idx];
+                            idx += 1;
+                            compiled.push((
+                                line_idx,
+                                CwCheatOp::AddSub {
+                                    addr: target_addr,
+                                    delta,
+                                    width: CheatWidth::U32,
+                                    subtract: sub == 0x06,
+                                },
+                            ));
+                        }
+                        _ => {
+                            return Err(CheatDecodeError::UnsupportedFormat(format!(
+                                "unsupported CWCheat 0x3 sub-opcode 0x{sub:02X}"
+                            )));
+                        }
+                    }
+                }
+                0x4 => {
+                    if idx >= lines.len() {
+                        return Err(CheatDecodeError::InvalidSyntax(String::from(
+                            "truncated CWCheat 0x4 32-bit multi-write code",
+                        )));
+                    }
+                    let (val, val_step) = lines[idx];
+                    idx += 1;
+                    let count = ((w1 >> 16) & 0xFFFF) as u16;
+                    if usize::from(count) > CWCHEAT_MAX_MULTI_WRITE {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "CWCheat 0x4 multi-write count {count} exceeds limit {CWCHEAT_MAX_MULTI_WRITE}"
+                        )));
+                    }
+                    let addr_step = (w1 & 0xFFFF).wrapping_mul(4);
+                    compiled.push((
+                        line_idx,
+                        CwCheatOp::MultiWrite {
+                            addr,
+                            count,
+                            addr_step,
+                            value: val,
+                            value_step: val_step,
+                            width: CheatWidth::U32,
+                        },
+                    ));
+                }
+                0x6 => {
+                    if idx >= lines.len() {
+                        return Err(CheatDecodeError::InvalidSyntax(String::from(
+                            "truncated CWCheat 0x6 pointer-write code",
+                        )));
+                    }
+                    let (w2, w3) = lines[idx];
+                    idx += 1;
+                    let data_type = (w2 >> 16) & 0x0F;
+                    let (width, final_negative) = match data_type {
+                        0 => (CheatWidth::U8, false),
+                        1 => (CheatWidth::U16, false),
+                        2 => (CheatWidth::U32, false),
+                        3 => (CheatWidth::U8, true),
+                        4 => (CheatWidth::U16, true),
+                        5 => (CheatWidth::U32, true),
+                        _ => {
+                            return Err(CheatDecodeError::UnsupportedFormat(format!(
+                                "unsupported CWCheat 0x6 pointer data type {data_type}"
+                            )));
+                        }
+                    };
+                    let chain_levels = (w2 & 0xFFFF) as usize;
+                    if chain_levels == 0 || chain_levels > 16 {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "invalid CWCheat 0x6 pointer chain depth {chain_levels}"
+                        )));
+                    }
+                    let extra_steps = chain_levels - 1;
+                    let extra_lines = extra_steps.div_ceil(2);
+                    if idx + extra_lines > lines.len() {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "truncated CWCheat 0x6 multi-level pointer chain: needs {extra_lines} extra line(s)"
+                        )));
+                    }
+                    let mut chain_offsets = Vec::with_capacity(extra_steps);
+                    for step_line in &lines[idx..idx + extra_lines] {
+                        let words = [step_line.0, step_line.1];
+                        for &ew in &words {
+                            if chain_offsets.len() == extra_steps {
+                                break;
+                            }
+                            let tag = (ew >> 28) & 0xF;
+                            let neg = tag == 0x3;
+                            chain_offsets.push((ew & 0x0FFF_FFFF, neg));
+                        }
+                    }
+                    idx += extra_lines;
+                    let masked_val = match width {
+                        CheatWidth::U8 => w1 & 0xFF,
+                        CheatWidth::U16 => w1 & 0xFFFF,
+                        CheatWidth::U32 => w1,
+                    };
+                    compiled.push((
+                        line_idx,
+                        CwCheatOp::PointerWrite {
+                            base_ptr_addr: addr,
+                            value: masked_val,
+                            width,
+                            final_offset: w3,
+                            final_negative,
+                            chain_offsets,
+                        },
+                    ));
+                }
+                0x8 => {
+                    if idx >= lines.len() {
+                        return Err(CheatDecodeError::InvalidSyntax(String::from(
+                            "truncated CWCheat 0x8 multi-write code",
+                        )));
+                    }
+                    let (w2, w3) = lines[idx];
+                    idx += 1;
+                    let count = ((w1 >> 16) & 0xFFFF) as u16;
+                    if usize::from(count) > CWCHEAT_MAX_MULTI_WRITE {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "CWCheat 0x8 multi-write count {count} exceeds limit {CWCHEAT_MAX_MULTI_WRITE}"
+                        )));
+                    }
+                    let step_units = w1 & 0xFFFF;
+                    let kind_nibble = (w2 >> 28) & 0xF;
+                    let (width, addr_step, value, value_step) = match kind_nibble {
+                        0 => (CheatWidth::U8, step_units, w2 & 0xFF, w3 & 0xFF),
+                        1 => (
+                            CheatWidth::U16,
+                            step_units.wrapping_mul(2),
+                            w2 & 0xFFFF,
+                            w3 & 0xFFFF,
+                        ),
+                        _ => {
+                            return Err(CheatDecodeError::UnsupportedFormat(format!(
+                                "unsupported CWCheat 0x8 width selector 0x{kind_nibble:X}"
+                            )));
+                        }
+                    };
+                    compiled.push((
+                        line_idx,
+                        CwCheatOp::MultiWrite {
+                            addr,
+                            count,
+                            addr_step,
+                            value,
+                            value_step,
+                            width,
+                        },
+                    ));
+                }
+                0xD => {
+                    if w0 == 0xD000_0000 && w1 == 0 {
+                        compiled.push((line_idx, CwCheatOp::Nop));
+                    } else if (w0 & 0x0FFF_FF00) == 0 && matches!(w1 >> 24, 0x10 | 0x30) {
+                        // Controller/joker button conditional (`0xD00000NN 0x1000XXXX` / `0x3000XXXX`).
+                        let lines_to_guard = (w0 & 0xFF) as usize + 1;
+                        let op_idx = compiled.len();
+                        compiled.push((
+                            line_idx,
+                            CwCheatOp::ButtonCond {
+                                mask: (w1 & 0xFFFF) as u16,
+                                invert: (w1 >> 24) == 0x30,
+                                skip_to_op: 0,
+                            },
+                        ));
+                        pending_skips.push((op_idx, line_idx + lines_to_guard));
+                    } else if (w1 >> 24) == 0 {
+                        let size_nibble = (w1 >> 16) & 0xF;
+                        let cmp_nibble = (w1 >> 20) & 0xF;
+                        let width = match size_nibble {
+                            0 => CheatWidth::U16,
+                            1 => CheatWidth::U8,
+                            _ => {
+                                return Err(CheatDecodeError::UnsupportedFormat(format!(
+                                    "unsupported CWCheat 0xD size selector 0x{size_nibble:X}"
+                                )));
+                            }
+                        };
+                        let cmp = CwCheatCmp::from_nibble(cmp_nibble).ok_or_else(|| {
+                            CheatDecodeError::UnsupportedFormat(format!(
+                                "unsupported CWCheat 0xD comparison 0x{cmp_nibble:X}"
+                            ))
+                        })?;
+                        let expected = if width == CheatWidth::U8 {
+                            w1 & 0xFF
+                        } else {
+                            w1 & 0xFFFF
+                        };
+                        let op_idx = compiled.len();
+                        compiled.push((
+                            line_idx,
+                            CwCheatOp::Conditional {
+                                addr,
+                                width,
+                                cmp,
+                                expected,
+                                skip_to_op: 0,
+                            },
+                        ));
+                        pending_skips.push((op_idx, line_idx + 1));
+                    } else {
+                        return Err(CheatDecodeError::UnsupportedFormat(format!(
+                            "unsupported CWCheat 0xD code {w0:08X} {w1:08X}"
+                        )));
+                    }
+                }
+                0xE => {
+                    let size_nibble = (w0 >> 24) & 0xF;
+                    let width = match size_nibble {
+                        0 => CheatWidth::U16,
+                        1 => CheatWidth::U8,
+                        _ => {
+                            return Err(CheatDecodeError::UnsupportedFormat(format!(
+                                "unsupported CWCheat 0xE size selector 0x{size_nibble:X}"
+                            )));
+                        }
+                    };
+                    let lines_to_guard = ((w0 >> 16) & 0xFF) as usize;
+                    let expected = if width == CheatWidth::U8 {
+                        w0 & 0xFF
+                    } else {
+                        w0 & 0xFFFF
+                    };
+                    let cmp_nibble = (w1 >> 28) & 0xF;
+                    let cmp = CwCheatCmp::from_nibble(cmp_nibble).ok_or_else(|| {
+                        CheatDecodeError::UnsupportedFormat(format!(
+                            "unsupported CWCheat 0xE comparison 0x{cmp_nibble:X}"
+                        ))
+                    })?;
+                    let check_addr = PSP_USER_RAM_BASE.wrapping_add(w1 & 0x0FFF_FFFF);
+                    let op_idx = compiled.len();
+                    compiled.push((
+                        line_idx,
+                        CwCheatOp::Conditional {
+                            addr: check_addr,
+                            width,
+                            cmp,
+                            expected,
+                            skip_to_op: 0,
+                        },
+                    ));
+                    pending_skips.push((op_idx, line_idx + lines_to_guard));
+                }
+                _ => {
+                    return Err(CheatDecodeError::UnsupportedFormat(format!(
+                        "unsupported CWCheat opcode 0x{op:X} in '{w0:08X} {w1:08X}'"
+                    )));
+                }
+            }
+        }
+
+        // Resolve conditional skip targets by source line index.
+        for (op_idx, last_skipped_line) in pending_skips {
+            let target_op = compiled
+                .iter()
+                .position(|(src_line, _)| *src_line > last_skipped_line)
+                .unwrap_or(compiled.len());
+            match &mut compiled[op_idx].1 {
+                CwCheatOp::Conditional { skip_to_op, .. }
+                | CwCheatOp::ButtonCond { skip_to_op, .. } => *skip_to_op = target_op,
+                _ => {}
+            }
+        }
+
+        Ok(CwCheatProgram {
+            ops: compiled.into_iter().map(|(_, op)| op).collect(),
+        })
+    }
+
+    /// Parses a CWCheat script into static [`CheatKind::RamWrite`] entries when possible.
+    ///
+    /// For dynamic scripts (`0x6` pointer writes, cross-address/inequality conditionals, `0x3`
+    /// inc/dec), use [`Self::parse_program`] or [`CheatEngine::parse_and_add`].
+    pub fn decode_script(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        let program = Self::parse_program(code)?;
+        program.to_static_ram_writes().ok_or_else(|| {
+            CheatDecodeError::UnsupportedFormat(String::from(
+                "CWCheat script requires dynamic evaluation; use CwCheatDecoder::parse_program or CheatEngine::parse_and_add",
+            ))
+        })
+    }
+}
+
+impl CheatCodeDecoder for CwCheatDecoder {
+    fn format_name(&self) -> &'static str {
+        "CWCheat"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let writes = Self::decode_script(code)?;
+        match writes.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(CheatDecodeError::InvalidSyntax(String::from(
+                "CWCheat script produced no RAM write operations",
+            ))),
+            many => Err(CheatDecodeError::InvalidSyntax(format!(
+                "CWCheat script produced {} writes; use CwCheatDecoder::decode_script",
+                many.len()
+            ))),
+        }
+    }
+}
+
 /// Platform-wide Cheat Engine coordinating decoding, per-frame RAM application, and CoW ROM
 /// patching with zero hot-loop cost.
 #[derive(Clone, Debug, Default)]
 pub struct CheatEngine {
     table: CheatTable,
     last_rom_sync_revision: u64,
+    /// Compiled dynamic CWCheat programs (`0x6` pointer writes, complex `0xD`/`0xE` conditionals,
+    /// `0x3` inc/dec) keyed by [`CheatEntry::id`], evaluated once per frame.
+    cwcheat_programs: Vec<(u32, CwCheatProgram)>,
 }
 
 impl CheatEngine {
@@ -559,6 +1449,7 @@ impl CheatEngine {
         Self {
             table: CheatTable::new(),
             last_rom_sync_revision: u64::MAX,
+            cwcheat_programs: Vec::new(),
         }
     }
 
@@ -572,15 +1463,28 @@ impl CheatEngine {
         &mut self.table
     }
 
-    /// Replaces the entire cheat table (e.g. from Web UI or CLI config).
+    /// Replaces the entire cheat table (e.g. from Web UI or CLI config), re-compiling any
+    /// dynamic CWCheat entries preserved inside the table.
     pub fn replace_table(&mut self, table: CheatTable) {
+        self.cwcheat_programs.clear();
+        for entry in table.entries() {
+            if let CheatKind::RamWrite {
+                region_id: DYNAMIC_CWCHEAT_REGION_ID,
+                ..
+            } = entry.kind
+            {
+                if let Ok(program) = CwCheatDecoder::parse_program(&entry.raw_code) {
+                    self.cwcheat_programs.push((entry.id, program));
+                }
+            }
+        }
         self.table = table;
         self.last_rom_sync_revision = u64::MAX;
     }
 
     /// Auto-detects format (`Raw`, `NES Game Genie`, `SNES Game Genie`, `Pro Action Replay`,
-    /// `Action Replay DS`) for `system`, decodes `code`, and adds enabled entry/entries to the
-    /// table (returning the first added entry ID).
+    /// `Action Replay DS`, `CWCheat`) for `system`, decodes `code`, and adds enabled entry/entries
+    /// to the table (returning the first added entry ID).
     pub fn parse_and_add(
         &mut self,
         system: SystemId,
@@ -590,6 +1494,47 @@ impl CheatEngine {
         let trimmed = code.trim();
         if trimmed.is_empty() {
             return Err(CheatDecodeError::EmptyCode);
+        }
+        if system == SystemId::Psp && CwCheatDecoder::looks_like_cwcheat(trimmed) {
+            let program = CwCheatDecoder::parse_program(trimmed)?;
+            let label = name.into();
+            if let Some(kinds) = program.to_static_ram_writes() {
+                if kinds.is_empty() {
+                    return Err(CheatDecodeError::InvalidSyntax(String::from(
+                        "CWCheat script produced no RAM write operations",
+                    )));
+                }
+                let mut first_id = 0u32;
+                for (i, kind) in kinds.into_iter().enumerate() {
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label.clone(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind,
+                    });
+                    if i == 0 {
+                        first_id = id;
+                    }
+                }
+                return Ok(first_id);
+            }
+            let primary_addr = program.primary_addr();
+            let id = self.table.add(CheatEntry {
+                id: 0,
+                name: label,
+                raw_code: trimmed.to_string(),
+                enabled: true,
+                kind: CheatKind::RamWrite {
+                    region_id: DYNAMIC_CWCHEAT_REGION_ID,
+                    addr: primary_addr,
+                    value: 0,
+                    width: CheatWidth::U32,
+                    compare: None,
+                },
+            });
+            self.cwcheat_programs.push((id, program));
+            return Ok(id);
         }
         if system == SystemId::Nds && !trimmed.contains(':') {
             let stripped: String = trimmed
@@ -638,6 +1583,10 @@ impl CheatEngine {
             return Err(CheatDecodeError::EmptyCode);
         }
 
+        if system == SystemId::Psp && CwCheatDecoder::looks_like_cwcheat(trimmed) {
+            return CwCheatDecoder.decode(trimmed);
+        }
+
         // Raw syntax always contains ':' (with 2..4 segments or '=' compare).
         if trimmed.contains(':') {
             // Distinguish `AAAAAA:VV` (6-hex + 2-hex PAR) from Raw `ADDR:VAL`? Both map cleanly to
@@ -677,7 +1626,8 @@ impl CheatEngine {
                     ArdsCheatDecoder.decode(trimmed)
                 }
             }
-            SystemId::Msx | SystemId::Psp => {
+            SystemId::Psp => CwCheatDecoder.decode(trimmed),
+            SystemId::Msx => {
                 if stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
                     ProActionReplayDecoder.decode(trimmed)
                 } else {
@@ -687,10 +1637,21 @@ impl CheatEngine {
         }
     }
 
-    /// Applies all enabled `CheatKind::RamWrite` entries once per frame against `target` via
-    /// caller-supplied `(read, write)` callbacks (single `&mut T` avoids split-borrow conflicts).
-    pub fn apply_frame_ram_cheats<T, R, W>(
+    /// Applies all enabled RAM cheats (including dynamic CWCheat scripts) once per frame against
+    /// `target` via caller-supplied `(read, write)` callbacks.
+    pub fn apply_frame_ram_cheats<T, R, W>(&self, target: &mut T, read: R, write: W) -> usize
+    where
+        R: FnMut(&T, u8, u32, CheatWidth) -> Option<u32>,
+        W: FnMut(&mut T, u8, u32, u32, CheatWidth),
+    {
+        self.apply_frame_ram_cheats_with_buttons(0, target, read, write)
+    }
+
+    /// Applies all enabled RAM cheats once per frame with active controller `buttons` bitmask
+    /// (for CWCheat `0xD00000NN 0x1000XXXX` joker codes).
+    pub fn apply_frame_ram_cheats_with_buttons<T, R, W>(
         &self,
+        buttons: u32,
         target: &mut T,
         mut read: R,
         mut write: W,
@@ -709,6 +1670,14 @@ impl CheatEngine {
                 compare,
             } = entry.kind
             {
+                if region_id == DYNAMIC_CWCHEAT_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.cwcheat_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply_with_buttons(buttons, target, &mut read, &mut write);
+                    }
+                    continue;
+                }
                 if let Some(expected) = compare {
                     if read(target, region_id, addr, width) != Some(expected) {
                         continue;
@@ -721,7 +1690,8 @@ impl CheatEngine {
         applied
     }
 
-    /// Applies all enabled `CheatKind::RamWrite` entries through a core's [`DebugInspector`].
+    /// Applies all enabled RAM cheats (including dynamic CWCheat scripts) through a core's
+    /// [`DebugInspector`].
     pub fn apply_frame_to_inspector(&self, inspector: &mut dyn DebugInspector) -> usize {
         let mut applied = 0usize;
         for entry in self.table.active_ram_cheats() {
@@ -733,6 +1703,30 @@ impl CheatEngine {
                 compare,
             } = entry.kind
             {
+                if region_id == DYNAMIC_CWCHEAT_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.cwcheat_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(
+                            inspector,
+                            |insp, reg, a, w| {
+                                let n = w.byte_len();
+                                let mut buf = [0u8; 4];
+                                if insp.read_memory(reg, a, &mut buf[..n]) == n {
+                                    Some(u32::from_le_bytes(buf))
+                                } else {
+                                    None
+                                }
+                            },
+                            |insp, reg, a, val, w| {
+                                let n = w.byte_len();
+                                let bytes = val.to_le_bytes();
+                                let _ = insp.write_memory(reg, a, &bytes[..n]);
+                            },
+                        );
+                    }
+                    continue;
+                }
                 let n = width.byte_len();
                 if let Some(expected) = compare {
                     let mut cur = [0u8; 4];
@@ -773,6 +1767,15 @@ impl CheatEngine {
         let mut hasher = Sha256::new();
         for entry in self.table.active_entries() {
             match entry.kind {
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_CWCHEAT_REGION_ID,
+                    ..
+                } => {
+                    hasher.update(&[3]);
+                    let raw = entry.raw_code.as_bytes();
+                    hasher.update(&(raw.len() as u32).to_le_bytes());
+                    hasher.update(raw);
+                }
                 CheatKind::RamWrite {
                     region_id,
                     addr,
@@ -1333,5 +2336,483 @@ mod tests {
             ArdsCheatDecoder.decode("02000000 00000001\n02000004 00000002"),
             Err(CheatDecodeError::InvalidSyntax(_))
         ));
+    }
+
+    fn psp_ram_read(ram: &[u8], _region: u8, addr: u32, width: CheatWidth) -> Option<u32> {
+        let off = addr.checked_sub(PSP_USER_RAM_BASE)? as usize;
+        let n = width.byte_len();
+        let slice = ram.get(off..off + n)?;
+        let mut buf = [0u8; 4];
+        buf[..n].copy_from_slice(slice);
+        Some(u32::from_le_bytes(buf))
+    }
+
+    fn psp_ram_write(ram: &mut [u8], _region: u8, addr: u32, val: u32, width: CheatWidth) {
+        let Some(off) = addr.checked_sub(PSP_USER_RAM_BASE).map(|v| v as usize) else {
+            return;
+        };
+        let n = width.byte_len();
+        if let Some(dst) = ram.get_mut(off..off + n) {
+            dst.copy_from_slice(&val.to_le_bytes()[..n]);
+        }
+    }
+
+    #[test]
+    fn cwcheat_decodes_8_16_32_bit_writes_and_headers() {
+        assert_eq!(CwCheatDecoder.format_name(), "CWCheat");
+
+        let w8 = CwCheatDecoder.decode("_L 0x00123456 0x00000063").unwrap();
+        assert_eq!(
+            w8,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: PSP_USER_RAM_BASE + 0x0012_3456,
+                value: 0x63,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        let w16 = CwCheatDecoder.decode("_L 0x10001000 0xABCD03E7").unwrap();
+        assert_eq!(
+            w16,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: PSP_USER_RAM_BASE + 0x1000,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+
+        let w32 = CwCheatDecoder
+            .decode("_S ULUS-10000\n_G Demo: PSP\n_C1 Max Gil: 999999\n_L 0x20002000 0x000F423F # comment")
+            .unwrap();
+        assert_eq!(
+            w32,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: PSP_USER_RAM_BASE + 0x2000,
+                value: 999_999,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+
+        // SystemId::Psp routes both CWCheat and Raw codes seamlessly.
+        let psp_cw =
+            CheatEngine::decode_for_system(SystemId::Psp, "_L 0x20010000 0xDEADBEEF").unwrap();
+        assert_eq!(
+            psp_cw,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0881_0000,
+                value: 0xDEAD_BEEF,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+        let psp_cw_header_with_colon = CheatEngine::decode_for_system(
+            SystemId::Psp,
+            "_C0 Health: Full\n_L 0x10010004 0x000003E7",
+        )
+        .unwrap();
+        assert_eq!(
+            psp_cw_header_with_colon,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0881_0004,
+                value: 999,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        let psp_raw =
+            CheatEngine::decode_for_system(SystemId::Psp, "08900000:32:12345678").unwrap();
+        assert_eq!(
+            psp_raw,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0890_0000,
+                value: 0x1234_5678,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+    }
+
+    #[test]
+    fn cwcheat_decodes_multi_write_0x8_and_0x4_and_same_addr_conditionals() {
+        // 0x8 8-bit multi-write: 3 writes at offset 0x100, step +2 bytes, value 0x10 step +5.
+        let mw8 = "\
+            _L 0x80000100 0x00030002\n\
+            _L 0x00000010 0x00000005";
+        let writes8 = CwCheatDecoder::decode_script(mw8).unwrap();
+        assert_eq!(
+            writes8,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: PSP_USER_RAM_BASE + 0x100,
+                    value: 0x10,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: PSP_USER_RAM_BASE + 0x102,
+                    value: 0x15,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: PSP_USER_RAM_BASE + 0x104,
+                    value: 0x1A,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+            ]
+        );
+
+        // 0x8 16-bit multi-write: 2 writes at offset 0x200, step 2 halfwords (+4 bytes), val 0x100 +0x10.
+        let mw16 = "\
+            _L 0x80000200 0x00020002\n\
+            _L 0x10000100 0x00000010";
+        let writes16 = CwCheatDecoder::decode_script(mw16).unwrap();
+        assert_eq!(
+            writes16,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: PSP_USER_RAM_BASE + 0x200,
+                    value: 0x0100,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: PSP_USER_RAM_BASE + 0x204,
+                    value: 0x0110,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+            ]
+        );
+
+        // 0x4 32-bit multi-write.
+        let mw32 = "\
+            _L 0x40000300 0x00020001\n\
+            _L 0x00001000 0x00000100";
+        let writes32 = CwCheatDecoder::decode_script(mw32).unwrap();
+        assert_eq!(
+            writes32,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: PSP_USER_RAM_BASE + 0x300,
+                    value: 0x1000,
+                    width: CheatWidth::U32,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: PSP_USER_RAM_BASE + 0x304,
+                    value: 0x1100,
+                    width: CheatWidth::U32,
+                    compare: None,
+                },
+            ]
+        );
+
+        // Same-address 0xD equality conditional lowers directly to RamWrite { compare: Some(...) }.
+        let cond_d = "\
+            _L 0xD0000400 0x00000005\n\
+            _L 0x10000400 0x000003E7\n\
+            _L 0xD0000000 0x00000000";
+        assert_eq!(
+            CwCheatDecoder.decode(cond_d).unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: PSP_USER_RAM_BASE + 0x400,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: Some(5),
+            }
+        );
+
+        // Same-address 0xE 8-bit 1-line equality conditional also lowers to RamWrite { compare }.
+        let cond_e = "\
+            _L 0xE101000A 0x00000410\n\
+            _L 0x00000410 0x000000FF";
+        assert_eq!(
+            CwCheatDecoder.decode(cond_e).unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: PSP_USER_RAM_BASE + 0x410,
+                value: 0xFF,
+                width: CheatWidth::U8,
+                compare: Some(0x0A),
+            }
+        );
+    }
+
+    #[test]
+    fn cwcheat_engine_evaluates_pointer_writes_conditionals_jokers_and_inc_dec() {
+        let mut engine = CheatEngine::new();
+        let mut ram = vec![0u8; 0x4000];
+
+        // 1. Single-level 0x6 32-bit pointer write: *[0x0880_0100] + 0x20 = 0x11223344
+        let ptr_single = "\
+            _L 0x60000100 0x11223344\n\
+            _L 0x00020001 0x00000020";
+        let id_ptr = engine
+            .parse_and_add(SystemId::Psp, "Single Pointer", ptr_single)
+            .unwrap();
+
+        // 2. Multi-level 0x6 16-bit negative-offset pointer write:
+        //    ptr1 = *[0x0880_0110], ptr2 = *[ptr1 + 0x10], *[ptr2 - 0x04] = 0x03E7
+        let ptr_multi = "\
+            _L 0x60000110 0x000003E7\n\
+            _L 0x00040002 0x00000004\n\
+            _L 0x20000010 0x00000000";
+        engine
+            .parse_and_add(SystemId::Psp, "Multi Pointer", ptr_multi)
+            .unwrap();
+
+        // 3. 0xE multi-line cross-address conditional: if u16[0x0880_0200] == 0x0001, execute 2 writes.
+        let cond_multi = "\
+            _L 0xE0020001 0x00000200\n\
+            _L 0x00000210 0x000000AA\n\
+            _L 0x00000211 0x000000BB\n\
+            _L 0x00000212 0x000000CC";
+        engine
+            .parse_and_add(SystemId::Psp, "Cond Multi", cond_multi)
+            .unwrap();
+
+        // 4. Joker button conditional (0xD0000000 0x10000100 -> L trigger 0x0100).
+        let joker_code = "\
+            _L 0xD0000000 0x10000100\n\
+            _L 0x00000220 0x00000077";
+        engine
+            .parse_and_add(SystemId::Psp, "Joker L", joker_code)
+            .unwrap();
+
+        // 5. 0x3 16-bit increment at 0x0880_0230 by +5.
+        engine
+            .parse_and_add(SystemId::Psp, "Inc16", "_L 0x30300005 0x00000230")
+            .unwrap();
+
+        assert_ne!(engine.active_table_hash(), [0u8; 32]);
+
+        // Frame 1: pointers are null (0) and condition flag is 0 -> pointers skipped safely,
+        // cond lines 1..2 skipped while unguarded line 3 (0x212 = 0xCC) runs, joker skipped, inc runs!
+        engine.apply_frame_ram_cheats_with_buttons(
+            0,
+            &mut ram,
+            |r, reg, a, w| psp_ram_read(r, reg, a, w),
+            |r, reg, a, v, w| psp_ram_write(r, reg, a, v, w),
+        );
+        assert_eq!(ram[0x210], 0);
+        assert_eq!(ram[0x211], 0);
+        assert_eq!(ram[0x212], 0xCC);
+        assert_eq!(ram[0x220], 0);
+        assert_eq!(u16::from_le_bytes([ram[0x230], ram[0x231]]), 5);
+
+        // Populate pointers & condition flag, press L button (0x0100).
+        psp_ram_write(
+            &mut ram,
+            0,
+            PSP_USER_RAM_BASE + 0x100,
+            PSP_USER_RAM_BASE + 0x500,
+            CheatWidth::U32,
+        );
+        psp_ram_write(
+            &mut ram,
+            0,
+            PSP_USER_RAM_BASE + 0x110,
+            PSP_USER_RAM_BASE + 0x600,
+            CheatWidth::U32,
+        );
+        psp_ram_write(
+            &mut ram,
+            0,
+            PSP_USER_RAM_BASE + 0x610,
+            PSP_USER_RAM_BASE + 0x700,
+            CheatWidth::U32,
+        );
+        psp_ram_write(&mut ram, 0, PSP_USER_RAM_BASE + 0x200, 1, CheatWidth::U16);
+
+        engine.apply_frame_ram_cheats_with_buttons(
+            0x0100,
+            &mut ram,
+            |r, reg, a, w| psp_ram_read(r, reg, a, w),
+            |r, reg, a, v, w| psp_ram_write(r, reg, a, v, w),
+        );
+        assert_eq!(
+            psp_ram_read(&ram, 0, PSP_USER_RAM_BASE + 0x520, CheatWidth::U32),
+            Some(0x1122_3344)
+        );
+        assert_eq!(
+            psp_ram_read(&ram, 0, PSP_USER_RAM_BASE + 0x6FC, CheatWidth::U16),
+            Some(0x03E7)
+        );
+        assert_eq!(ram[0x210], 0xAA);
+        assert_eq!(ram[0x211], 0xBB);
+        assert_eq!(ram[0x220], 0x77);
+        assert_eq!(u16::from_le_bytes([ram[0x230], ram[0x231]]), 10);
+
+        // Disabling entry `id_ptr` stops writing through that pointer; replacing table preserves programs.
+        assert!(engine.table_mut().set_enabled(id_ptr, false));
+        psp_ram_write(&mut ram, 0, PSP_USER_RAM_BASE + 0x520, 0, CheatWidth::U32);
+        let cloned_table = engine.table().clone();
+        let mut engine2 = CheatEngine::new();
+        engine2.replace_table(cloned_table);
+        engine2.apply_frame_ram_cheats(
+            &mut ram,
+            |r, reg, a, w| psp_ram_read(r, reg, a, w),
+            |r, reg, a, v, w| psp_ram_write(r, reg, a, v, w),
+        );
+        assert_eq!(
+            psp_ram_read(&ram, 0, PSP_USER_RAM_BASE + 0x520, CheatWidth::U32),
+            Some(0)
+        );
+        // Re-enabling on engine2 resumes pointer writes!
+        assert!(engine2.table_mut().set_enabled(id_ptr, true));
+        engine2.apply_frame_ram_cheats(
+            &mut ram,
+            |r, reg, a, w| psp_ram_read(r, reg, a, w),
+            |r, reg, a, v, w| psp_ram_write(r, reg, a, v, w),
+        );
+        assert_eq!(
+            psp_ram_read(&ram, 0, PSP_USER_RAM_BASE + 0x520, CheatWidth::U32),
+            Some(0x1122_3344)
+        );
+    }
+
+    #[test]
+    fn cwcheat_rejects_invalid_and_truncated_codes() {
+        assert_eq!(
+            CwCheatDecoder::parse_program("  _C0 Only Header\n# comment "),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        assert_eq!(
+            CwCheatDecoder::parse_program("_L 0x2000100G 0x00000001"),
+            Err(CheatDecodeError::InvalidCharacter('G'))
+        );
+        assert!(matches!(
+            CwCheatDecoder::parse_program("_L 0x20001000"),
+            Err(CheatDecodeError::InvalidLength { .. })
+        ));
+        assert!(matches!(
+            CwCheatDecoder::parse_program("_L 0x60000100 0x12345678"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            CwCheatDecoder::parse_program("_L 0x80000100 0xFFFF0001\n_L 0x00000001 0x00000000"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            CwCheatDecoder::parse_program("_L 0xF0000000 0x00000000"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
+        // Dynamic 0x6 code rejected by static-only decode_script, accepted by parse_program.
+        assert!(matches!(
+            CwCheatDecoder::decode_script("_L 0x60000100 0x11223344\n_L 0x00020001 0x00000020"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
+    }
+
+    #[test]
+    fn cwcheat_apply_frame_to_inspector_handles_static_and_dynamic_cheats() {
+        use wasmulator_core_api::{
+            BreakpointKind, DisasmLine, MemoryRegionDesc, RegisterEntry, VideoDebugSnapshot,
+        };
+
+        struct MockPspInspector {
+            ram: Vec<u8>,
+        }
+        impl DebugInspector for MockPspInspector {
+            fn cpu_count(&self) -> u8 {
+                1
+            }
+            fn read_registers(&self, _cpu_id: u8) -> Vec<RegisterEntry> {
+                Vec::new()
+            }
+            fn disassemble(&self, _cpu_id: u8, _addr: u32, _count: usize) -> Vec<DisasmLine> {
+                Vec::new()
+            }
+            fn memory_regions(&self) -> &'static [MemoryRegionDesc] {
+                &[]
+            }
+            fn read_memory(&self, region_id: u8, offset: u32, out: &mut [u8]) -> usize {
+                if region_id != 0 {
+                    return 0;
+                }
+                let Some(rel) = offset.checked_sub(PSP_USER_RAM_BASE).map(|v| v as usize) else {
+                    return 0;
+                };
+                if rel + out.len() > self.ram.len() {
+                    return 0;
+                }
+                out.copy_from_slice(&self.ram[rel..rel + out.len()]);
+                out.len()
+            }
+            fn write_memory(&mut self, region_id: u8, offset: u32, data: &[u8]) -> usize {
+                if region_id != 0 {
+                    return 0;
+                }
+                let Some(rel) = offset.checked_sub(PSP_USER_RAM_BASE).map(|v| v as usize) else {
+                    return 0;
+                };
+                if rel + data.len() > self.ram.len() {
+                    return 0;
+                }
+                self.ram[rel..rel + data.len()].copy_from_slice(data);
+                data.len()
+            }
+            fn inspect_video_state(&self) -> VideoDebugSnapshot {
+                VideoDebugSnapshot::default()
+            }
+            fn set_breakpoint(&mut self, _cpu_id: u8, _addr: u32, _kind: BreakpointKind) -> u32 {
+                0
+            }
+            fn clear_breakpoint(&mut self, _id: u32) {}
+        }
+
+        let mut insp = MockPspInspector {
+            ram: vec![0u8; 0x2000],
+        };
+        // Write pointer at 0x0880_0040 -> 0x0880_0800.
+        let ptr_bytes = (PSP_USER_RAM_BASE + 0x0800).to_le_bytes();
+        insp.ram[0x40..0x44].copy_from_slice(&ptr_bytes);
+
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::Psp, "Static", "_L 0x20000010 0xCAFEBABE")
+            .unwrap();
+        engine
+            .parse_and_add(
+                SystemId::Psp,
+                "DynamicPtr",
+                "_L 0x60000040 0x00001234\n_L 0x00010001 0x00000008",
+            )
+            .unwrap();
+
+        let applied = engine.apply_frame_to_inspector(&mut insp);
+        assert_eq!(applied, 2);
+        assert_eq!(
+            u32::from_le_bytes([
+                insp.ram[0x10],
+                insp.ram[0x11],
+                insp.ram[0x12],
+                insp.ram[0x13]
+            ]),
+            0xCAFE_BABE
+        );
+        assert_eq!(
+            u16::from_le_bytes([insp.ram[0x808], insp.ram[0x809]]),
+            0x1234
+        );
     }
 }

@@ -13,6 +13,11 @@ import type {
   MsxRegion,
   Nds3dScale,
   NdsRuntimeConfig,
+  Psp3dScale,
+  PspMpegPrefetchStats,
+  PspRuntimeConfig,
+  PspUtilityDialogRequest,
+  PspUtilityDialogResponse,
   RamSearchHit,
   RamSearchOp,
   RendererBackendKind,
@@ -65,6 +70,15 @@ export type MainToWorkerMessage =
   | { type: "set-snes-video-options"; options: SnesVideoOptions }
   | { type: "set-snes-mouse-port"; port: SnesMousePort }
   | { type: "set-nds-3d-scale"; scale: Nds3dScale }
+  | { type: "set-psp-3d-scale"; scale: Psp3dScale }
+  | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
+  | {
+      type: "psp-mpeg-submit";
+      nalBytes: Uint8Array;
+      timestampUs: number;
+      isKeyFrame: boolean;
+    }
+  | { type: "psp-mpeg-reset" }
   | {
       type: "cassette-control";
       action: "rewind" | "fast-forward" | "seek";
@@ -118,6 +132,7 @@ export type WorkerToMainMessage =
       msxExpansionAudio?: MsxExpansionAudioConfig;
       snesConfig?: SnesRuntimeConfig;
       ndsConfig?: NdsRuntimeConfig;
+      pspConfig?: PspRuntimeConfig;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
     }
@@ -145,6 +160,8 @@ export type WorkerToMainMessage =
       frame1Height?: number;
       gpuCmdBytes?: Uint8Array;
       nds3dScale?: Nds3dScale;
+      psp3dScale?: Psp3dScale;
+      pspUtilityDialog?: PspUtilityDialogRequest;
     }
   | { type: "step-skipped"; rewindStats?: RewindStats }
   | { type: "shader-result"; result: ShaderApplyResult }
@@ -191,6 +208,24 @@ export type WorkerToMainMessage =
   | {
       type: "nds-3d-scale-updated";
       scale: Nds3dScale;
+    }
+  | {
+      type: "psp-3d-scale-updated";
+      scale: Psp3dScale;
+    }
+  | {
+      type: "psp-utility-dialog";
+      request: PspUtilityDialogRequest;
+    }
+  | {
+      type: "psp-utility-ack";
+      requestId: number;
+      status: PspUtilityDialogResponse["status"];
+    }
+  | {
+      type: "psp-mpeg-status";
+      queued: boolean;
+      stats: PspMpegPrefetchStats;
     }
   | {
       type: "firmware-mounted";

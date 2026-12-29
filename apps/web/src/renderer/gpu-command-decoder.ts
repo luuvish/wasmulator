@@ -14,7 +14,15 @@ export const NDS_3D_BASE_HEIGHT = 192;
 export const NDS_3D_VERTEX_STRIDE_BYTES = 48; // 12 x f32 LE
 export const NDS_3D_UNIFORM_SLOT0_BYTES = 64;
 export const NDS_3D_UNIFORM_SLOT1_BYTES = 640;
-export const VIRTUAL_RTT_POOL_SIZE = 4; // rtt_id 0..3 (VRAM Banks A..D)
+
+export const PSP_GU_BASE_WIDTH = 480;
+export const PSP_GU_BASE_HEIGHT = 272;
+export const PSP_GU_VERTEX_STRIDE_BYTES = 64; // 16 x f32 LE
+export const PSP_GU_UNIFORM_SLOT0_BYTES = 128;
+
+export const NDS_VIRTUAL_RTT_POOL_SIZE = 4; // rtt_id 0..3 (NDS VRAM Banks A..D)
+export const PSP_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSP Virtual EDRAM RTTs)
+export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP Virtual EDRAM RTTs)
 
 /** Exact wire opcodes matching `crates/core-api/src/video.rs::GpuCommandOpcode`. */
 export const enum GpuCommandOpcode {
@@ -72,12 +80,85 @@ export const NDS_DISP3DCNT_BIT = {
   FOG_ENABLE: 1 << 7,
 } as const;
 
-/** Texture sampling flags inside `UploadTexture.flags`. */
+/** Texture sampling flags inside `UploadTexture.flags` for SHADER_NDS_3D. */
 export const NDS_TEX_FLAG = {
   REPEAT_S: 1 << 0,
   REPEAT_T: 1 << 1,
   FLIP_S: 1 << 2,
   FLIP_T: 1 << 3,
+} as const;
+
+/** Texture sampling flags inside `UploadTexture.flags` for SHADER_PSP_GU. */
+export const PSP_TEX_FLAG = {
+  CLAMP_U: 1 << 0,
+  CLAMP_V: 1 << 1,
+  NEAREST: 1 << 2,
+} as const;
+
+/** PSP GE Texture Function (`TFX`) modes packed in `attr.x` bits 1..=3. */
+export const PSP_TEX_FUNC = {
+  MODULATE: 0,
+  DECAL: 1,
+  BLEND: 2,
+  REPLACE: 3,
+  ADD: 4,
+} as const;
+
+/** PSP GE Alpha Test comparison functions (`0..=7`). */
+export const PSP_ALPHA_FUNC = {
+  NEVER: 0,
+  ALWAYS: 1,
+  EQUAL: 2,
+  NOTEQUAL: 3,
+  LESS: 4,
+  LEQUAL: 5,
+  GREATER: 6,
+  GEQUAL: 7,
+} as const;
+
+/** PSP GE Color Test comparison functions (`0..=3`). */
+export const PSP_COLOR_FUNC = {
+  NEVER: 0,
+  ALWAYS: 1,
+  EQUAL: 2,
+  NOTEQUAL: 3,
+} as const;
+
+/**
+ * Packed integer flags stored in SHADER_PSP_GU vertex `attr.x` (exact integer-valued f32 <= 2^22).
+ * Shared byte-for-byte with `crates/chips/psp-ge/`.
+ */
+export const PSP_GU_ATTR_BIT = {
+  TEXTURED: 1 << 0,
+  TEX_FUNC_SHIFT: 1,
+  TEX_FUNC_MASK: 0b111 << 1,
+  TEX_ALPHA: 1 << 4,
+  TEX_COLOR_DOUBLE: 1 << 5,
+  FOG_ENABLE: 1 << 6,
+  ALPHA_TEST_ENABLE: 1 << 7,
+  ALPHA_FUNC_SHIFT: 8,
+  ALPHA_FUNC_MASK: 0b111 << 8,
+  COLOR_TEST_ENABLE: 1 << 11,
+  COLOR_FUNC_SHIFT: 12,
+  COLOR_FUNC_MASK: 0b11 << 12,
+  THROUGH_MODE: 1 << 14,
+  SEPARATE_SPECULAR: 1 << 15,
+  CLAMP_U: 1 << 16,
+  CLAMP_V: 1 << 17,
+  NEAREST_FILTER: 1 << 18,
+} as const;
+
+/** PSP GE global render-state bits packed in Uniform Slot 0 `gu_flags` (offset 0..4). */
+export const PSP_GU_FLAG_BIT = {
+  TEX: 1 << 0,
+  LIGHT: 1 << 1,
+  FOG: 1 << 2,
+  ALPHA_TEST: 1 << 3,
+  ALPHA_BLEND: 1 << 4,
+  DEPTH_TEST: 1 << 5,
+  COLOR_TEST: 1 << 6,
+  STENCIL_TEST: 1 << 7,
+  CLEAR_MODE: 1 << 8,
 } as const;
 
 /**
@@ -215,6 +296,182 @@ export interface Nds3dUniformSlot0Data {
 export interface Nds3dUniformSlot1Data {
   toonTable: Array<[number, number, number, number]>; // 32 entries
   edgeColors: Array<[number, number, number, number]>; // 8 entries
+}
+
+export interface PspGuVertexAttrOptions {
+  textured?: boolean;
+  texFunc?: 0 | 1 | 2 | 3 | 4;
+  texAlpha?: boolean;
+  texColorDouble?: boolean;
+  fogEnable?: boolean;
+  alphaTestEnable?: boolean;
+  alphaFunc?: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+  colorTestEnable?: boolean;
+  colorFunc?: 0 | 1 | 2 | 3;
+  throughMode?: boolean;
+  separateSpecular?: boolean;
+  clampU?: boolean;
+  clampV?: boolean;
+  nearestFilter?: boolean;
+}
+
+export interface PspGuUniformSlot0Data {
+  guFlags: number;
+  alphaRef: number; // 0..255
+  alphaMask: number; // 0..255
+  alphaFunc: number; // 0..7
+  internalScale: number; // 1..4
+  colorTestRef: number; // 0x00BBGGRR
+  colorTestMask: number; // 0x00BBGGRR
+  texEnvColor: [number, number, number, number];
+  fogColor: [number, number, number, number];
+  fogParams: [number, number, number, number]; // [fog_end, fog_dist, fog_enable, 0.0]
+  ambientColor: [number, number, number, number];
+  clearColor: [number, number, number, number];
+  blendFixA: [number, number, number, number];
+  blendFixB: [number, number, number, number];
+}
+
+export function packPspGuVertexAttr(opts: PspGuVertexAttrOptions): number {
+  let bits = 0;
+  if (opts.textured) bits |= PSP_GU_ATTR_BIT.TEXTURED;
+  bits |= ((opts.texFunc ?? 0) & 7) << PSP_GU_ATTR_BIT.TEX_FUNC_SHIFT;
+  if (opts.texAlpha) bits |= PSP_GU_ATTR_BIT.TEX_ALPHA;
+  if (opts.texColorDouble) bits |= PSP_GU_ATTR_BIT.TEX_COLOR_DOUBLE;
+  if (opts.fogEnable) bits |= PSP_GU_ATTR_BIT.FOG_ENABLE;
+  if (opts.alphaTestEnable) bits |= PSP_GU_ATTR_BIT.ALPHA_TEST_ENABLE;
+  bits |= ((opts.alphaFunc ?? PSP_ALPHA_FUNC.ALWAYS) & 7) << PSP_GU_ATTR_BIT.ALPHA_FUNC_SHIFT;
+  if (opts.colorTestEnable) bits |= PSP_GU_ATTR_BIT.COLOR_TEST_ENABLE;
+  bits |= ((opts.colorFunc ?? PSP_COLOR_FUNC.ALWAYS) & 3) << PSP_GU_ATTR_BIT.COLOR_FUNC_SHIFT;
+  if (opts.throughMode) bits |= PSP_GU_ATTR_BIT.THROUGH_MODE;
+  if (opts.separateSpecular) bits |= PSP_GU_ATTR_BIT.SEPARATE_SPECULAR;
+  if (opts.clampU) bits |= PSP_GU_ATTR_BIT.CLAMP_U;
+  if (opts.clampV) bits |= PSP_GU_ATTR_BIT.CLAMP_V;
+  if (opts.nearestFilter) bits |= PSP_GU_ATTR_BIT.NEAREST_FILTER;
+  return bits;
+}
+
+export function unpackPspGuVertexAttr(rawAttrX: number): Required<PspGuVertexAttrOptions> {
+  const bits = Math.max(0, Math.floor(rawAttrX + 0.5)) >>> 0;
+  return {
+    textured: (bits & PSP_GU_ATTR_BIT.TEXTURED) !== 0,
+    texFunc: (((bits >>> PSP_GU_ATTR_BIT.TEX_FUNC_SHIFT) & 7) as 0 | 1 | 2 | 3 | 4),
+    texAlpha: (bits & PSP_GU_ATTR_BIT.TEX_ALPHA) !== 0,
+    texColorDouble: (bits & PSP_GU_ATTR_BIT.TEX_COLOR_DOUBLE) !== 0,
+    fogEnable: (bits & PSP_GU_ATTR_BIT.FOG_ENABLE) !== 0,
+    alphaTestEnable: (bits & PSP_GU_ATTR_BIT.ALPHA_TEST_ENABLE) !== 0,
+    alphaFunc: (((bits >>> PSP_GU_ATTR_BIT.ALPHA_FUNC_SHIFT) & 7) as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7),
+    colorTestEnable: (bits & PSP_GU_ATTR_BIT.COLOR_TEST_ENABLE) !== 0,
+    colorFunc: (((bits >>> PSP_GU_ATTR_BIT.COLOR_FUNC_SHIFT) & 3) as 0 | 1 | 2 | 3),
+    throughMode: (bits & PSP_GU_ATTR_BIT.THROUGH_MODE) !== 0,
+    separateSpecular: (bits & PSP_GU_ATTR_BIT.SEPARATE_SPECULAR) !== 0,
+    clampU: (bits & PSP_GU_ATTR_BIT.CLAMP_U) !== 0,
+    clampV: (bits & PSP_GU_ATTR_BIT.CLAMP_V) !== 0,
+    nearestFilter: (bits & PSP_GU_ATTR_BIT.NEAREST_FILTER) !== 0,
+  };
+}
+
+export function createDefaultPspGuSlot0(internalScale: 1 | 2 | 3 | 4 = 1): PspGuUniformSlot0Data {
+  return {
+    guFlags: PSP_GU_FLAG_BIT.TEX | PSP_GU_FLAG_BIT.DEPTH_TEST | PSP_GU_FLAG_BIT.ALPHA_BLEND,
+    alphaRef: 0,
+    alphaMask: 0xff,
+    alphaFunc: PSP_ALPHA_FUNC.ALWAYS,
+    internalScale,
+    colorTestRef: 0,
+    colorTestMask: 0x00ffffff,
+    texEnvColor: [1, 1, 1, 1],
+    fogColor: [0, 0, 0, 1],
+    fogParams: [1.0, 0.0, 0.0, 0.0],
+    ambientColor: [1, 1, 1, 1],
+    clearColor: [0, 0, 0, 0],
+    blendFixA: [0, 0, 0, 0],
+    blendFixB: [0, 0, 0, 0],
+  };
+}
+
+export function packPspGuUniformSlot0(
+  slot0: PspGuUniformSlot0Data,
+  out = new Uint8Array(PSP_GU_UNIFORM_SLOT0_BYTES),
+): Uint8Array {
+  const view = new DataView(out.buffer, out.byteOffset, PSP_GU_UNIFORM_SLOT0_BYTES);
+  const alphaParams =
+    ((slot0.alphaRef & 0xff) |
+      ((slot0.alphaMask & 0xff) << 8) |
+      ((slot0.alphaFunc & 0x7) << 16) |
+      ((Math.max(1, Math.min(4, slot0.internalScale | 0)) & 0xff) << 24)) >>>
+    0;
+  view.setUint32(0, slot0.guFlags >>> 0, true);
+  view.setUint32(4, alphaParams, true);
+  view.setUint32(8, slot0.colorTestRef & 0x00ffffff, true);
+  view.setUint32(12, slot0.colorTestMask & 0x00ffffff, true);
+  const writeVec4 = (offset: number, v: readonly [number, number, number, number]): void => {
+    view.setFloat32(offset, v[0], true);
+    view.setFloat32(offset + 4, v[1], true);
+    view.setFloat32(offset + 8, v[2], true);
+    view.setFloat32(offset + 12, v[3], true);
+  };
+  writeVec4(16, slot0.texEnvColor);
+  writeVec4(32, slot0.fogColor);
+  writeVec4(48, slot0.fogParams);
+  writeVec4(64, slot0.ambientColor);
+  writeVec4(80, slot0.clearColor);
+  writeVec4(96, slot0.blendFixA);
+  writeVec4(112, slot0.blendFixB);
+  return out;
+}
+
+export function unpackPspGuUniformSlot0(bytes: Uint8Array): PspGuUniformSlot0Data {
+  if (bytes.byteLength < PSP_GU_UNIFORM_SLOT0_BYTES) {
+    return createDefaultPspGuSlot0(1);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, PSP_GU_UNIFORM_SLOT0_BYTES);
+  const alphaParams = view.getUint32(4, true);
+  const readVec4 = (offset: number): [number, number, number, number] => [
+    view.getFloat32(offset, true),
+    view.getFloat32(offset + 4, true),
+    view.getFloat32(offset + 8, true),
+    view.getFloat32(offset + 12, true),
+  ];
+  const rawScale = (alphaParams >>> 24) & 0xff;
+  return {
+    guFlags: view.getUint32(0, true),
+    alphaRef: alphaParams & 0xff,
+    alphaMask: (alphaParams >>> 8) & 0xff,
+    alphaFunc: (alphaParams >>> 16) & 0x7,
+    internalScale: Math.max(1, Math.min(4, rawScale || 1)),
+    colorTestRef: view.getUint32(8, true) & 0x00ffffff,
+    colorTestMask: view.getUint32(12, true) & 0x00ffffff,
+    texEnvColor: readVec4(16),
+    fogColor: readVec4(32),
+    fogParams: readVec4(48),
+    ambientColor: readVec4(64),
+    clearColor: readVec4(80),
+    blendFixA: readVec4(96),
+    blendFixB: readVec4(112),
+  };
+}
+
+/**
+ * Fast zero-allocation probe scanning a WGP1 stream for its first `BindPipeline` command.
+ * Returns `ShaderPipelineId.PspGu` for PSP GE streams, defaulting to `ShaderPipelineId.Nds3D`
+ * when no explicit `BindPipeline` appears.
+ */
+export function detectGpuStreamPipeline(bytes: Uint8Array): ShaderPipelineId {
+  for (const cmd of iterateGpuCommands(bytes)) {
+    if (cmd.opcode === GpuCommandOpcode.BindPipeline) {
+      return cmd.pipelineId;
+    }
+  }
+  return ShaderPipelineId.Nds3D;
+}
+
+/** Maps PSP Virtual EDRAM `render_target_id` (`1..=8`) cleanly into 0-based pool index (`0..=7`). */
+export function resolvePspRttSlotIndex(rttId: number): number {
+  if (rttId >= 1 && rttId <= PSP_VIRTUAL_RTT_POOL_SIZE) {
+    return rttId - 1;
+  }
+  return Math.max(0, rttId % PSP_VIRTUAL_RTT_POOL_SIZE);
 }
 
 export function packNds3dVertexAttr(opts: {
@@ -923,7 +1180,7 @@ export interface AsyncReadbackSlotState {
 }
 
 /**
- * Non-blocking 1-frame-delayed asynchronous Virtual RTT readback cache (`rtt_id 0..3`).
+ * Non-blocking 1-frame-delayed asynchronous Virtual RTT readback cache (`rtt_id 0..8`).
  * Never blocks synchronous `run_frame()` (no sync `gl.readPixels` / `await mapAsync` stalls):
  * callers invoke `scheduleReadback(...)` which returns the latest completed 1-frame-delayed
  * `1x` RGBA8888 snapshot immediately while updating the cache asynchronously in the background.
@@ -931,7 +1188,7 @@ export interface AsyncReadbackSlotState {
 export class AsyncVirtualRttReadbackCache {
   private readonly slots: AsyncReadbackSlotState[];
 
-  constructor(poolSize = VIRTUAL_RTT_POOL_SIZE) {
+  constructor(poolSize = VIRTUAL_RTT_POOL_SIZE + 1) {
     this.slots = Array.from({ length: Math.max(1, poolSize) }, (_, rttId) => ({
       rttId,
       inFlight: false,
@@ -1469,5 +1726,517 @@ export function verifyWebGpuWebGl2Parity(
     psnrDb,
     passesPsnrThreshold,
     mismatchReasons,
+  };
+}
+
+export interface CpuReferencePspGuResult {
+  readonly width: number;
+  readonly height: number;
+  readonly internalScale: 1 | 2 | 3 | 4;
+  readonly pixels: Uint8Array;
+  readonly rttPool: ReadonlyArray<Uint8Array | null>; // indices 0..7 correspond to render_target_id 1..8
+  readonly slot0: PspGuUniformSlot0Data;
+  readonly viewport: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  readonly scissor: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  readonly metrics: Gpu3dExecutionMetrics;
+}
+
+function pspAlphaTestPass(func: number, val: number, refVal: number): boolean {
+  switch (func & 7) {
+    case PSP_ALPHA_FUNC.NEVER:
+      return false;
+    case PSP_ALPHA_FUNC.ALWAYS:
+      return true;
+    case PSP_ALPHA_FUNC.EQUAL:
+      return val === refVal;
+    case PSP_ALPHA_FUNC.NOTEQUAL:
+      return val !== refVal;
+    case PSP_ALPHA_FUNC.LESS:
+      return val < refVal;
+    case PSP_ALPHA_FUNC.LEQUAL:
+      return val <= refVal;
+    case PSP_ALPHA_FUNC.GREATER:
+      return val > refVal;
+    case PSP_ALPHA_FUNC.GEQUAL:
+    default:
+      return val >= refVal;
+  }
+}
+
+function pspColorTestPass(func: number, val: number, refVal: number): boolean {
+  switch (func & 3) {
+    case PSP_COLOR_FUNC.NEVER:
+      return false;
+    case PSP_COLOR_FUNC.ALWAYS:
+      return true;
+    case PSP_COLOR_FUNC.EQUAL:
+      return val === refVal;
+    case PSP_COLOR_FUNC.NOTEQUAL:
+    default:
+      return val !== refVal;
+  }
+}
+
+function samplePspCpuTex(
+  tex: CpuRefTexture,
+  uIn: number,
+  vIn: number,
+  clampU: boolean,
+  clampV: boolean,
+): [number, number, number, number] {
+  const wrapCoord = (c: number, clamp: boolean): number => {
+    if (clamp) return Math.max(0, Math.min(0.999999, c));
+    return c - Math.floor(c);
+  };
+  const u = wrapCoord(uIn, clampU);
+  const v = wrapCoord(vIn, clampV);
+  const tx = Math.max(0, Math.min(tex.width - 1, Math.floor(u * tex.width)));
+  const ty = Math.max(0, Math.min(tex.height - 1, Math.floor(v * tex.height)));
+  const off = (ty * tex.width + tx) * 4;
+  return [
+    (tex.rgba[off] ?? 255) / 255,
+    (tex.rgba[off + 1] ?? 255) / 255,
+    (tex.rgba[off + 2] ?? 255) / 255,
+    (tex.rgba[off + 3] ?? 255) / 255,
+  ];
+}
+
+/**
+ * Deterministic CPU reference implementation of the locked `WGP1` `SHADER_PSP_GU` pipeline
+ * (`480x272`, `1x-4x`, 64-byte vertex stride, 128-byte Uniform Slot 0, 8 Virtual EDRAM RTTs).
+ * Mirrors `psp_gu.wgsl` and `psp_gu.glsl` fragment math identically for PSNR & parity testing.
+ */
+export function executePspGuCpuReference(
+  cmdBytes: Uint8Array,
+  internalScale: 1 | 2 | 3 | 4 = 1,
+): CpuReferencePspGuResult {
+  const t0 = performance.now();
+  const scale = (Math.max(1, Math.min(4, internalScale | 0)) as 1 | 2 | 3 | 4);
+  const width = PSP_GU_BASE_WIDTH * scale;
+  const height = PSP_GU_BASE_HEIGHT * scale;
+  const primaryPixels = new Uint8Array(width * height * 4);
+  const depthBuf = new Float32Array(width * height).fill(1.0);
+  const rttPool: Array<Uint8Array | null> = Array.from(
+    { length: PSP_VIRTUAL_RTT_POOL_SIZE },
+    () => null,
+  );
+  const texCache = new TextureHashCache<CpuRefTexture>(256);
+
+  let slot0 = createDefaultPspGuSlot0(scale);
+  let viewport = { x: 0, y: 0, width, height };
+  let scissor = { x: 0, y: 0, width, height };
+  let activeTex: CpuRefTexture | null = null;
+  let activeTargetPixels: Uint8Array = primaryPixels;
+  let activeRenderTargetId = 0;
+  let verticesF32: Float32Array = new Float32Array(0);
+  let vertexStrideFloats = 16;
+  let indicesU16: Uint16Array | null = null;
+  let indicesU32: Uint32Array | null = null;
+
+  let commandCount = 0;
+  let passCount = 0;
+  let drawCalls = 0;
+  let trianglesSubmitted = 0;
+  let texturesUploaded = 0;
+  let textureCacheHits = 0;
+  let rttCaptures = 0;
+  let rttBinds = 0;
+
+  const ensureRttBuffer = (rttIdx: number): Uint8Array => {
+    let buf = rttPool[rttIdx];
+    if (!buf) {
+      buf = new Uint8Array(width * height * 4);
+      rttPool[rttIdx] = buf;
+    }
+    return buf;
+  };
+
+  const rasterizeTri = (i0: number, i1: number, i2: number): void => {
+    const readV = (idx: number) => {
+      const base = idx * vertexStrideFloats;
+      if (base + 15 >= verticesF32.length) return null;
+      const cx = verticesF32[base]!;
+      const cy = verticesF32[base + 1]!;
+      const cz = verticesF32[base + 2]!;
+      const cw = Math.abs(verticesF32[base + 3]!) < 1e-5 ? 1.0 : verticesF32[base + 3]!;
+      const ndcX = cx / cw;
+      const ndcY = cy / cw;
+      const ndcZ = (cz / cw + 1.0) * 0.5;
+      return {
+        sx: viewport.x + (ndcX * 0.5 + 0.5) * viewport.width,
+        sy: viewport.y + (0.5 - ndcY * 0.5) * viewport.height,
+        z: ndcZ,
+        r: verticesF32[base + 4]!,
+        g: verticesF32[base + 5]!,
+        b: verticesF32[base + 6]!,
+        a: verticesF32[base + 7]!,
+        sr: verticesF32[base + 8]!,
+        sg: verticesF32[base + 9]!,
+        sb: verticesF32[base + 10]!,
+        fogZ: verticesF32[base + 11]!,
+        u: verticesF32[base + 12]!,
+        v: verticesF32[base + 13]!,
+        flags: Math.max(0, Math.floor(verticesF32[base + 14]! + 0.5)) >>> 0,
+      };
+    };
+
+    const v0 = readV(i0);
+    const v1 = readV(i1);
+    const v2 = readV(i2);
+    if (!v0 || !v1 || !v2) return;
+
+    const area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+    if (Math.abs(area) < 1e-5) return;
+    const invArea = 1 / area;
+
+    const minX = Math.max(scissor.x, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
+    const maxX = Math.min(scissor.x + scissor.width - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
+    const minY = Math.max(scissor.y, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
+    const maxY = Math.min(scissor.y + scissor.height - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+
+    const flags = v0.flags;
+    const vTextured = (flags & PSP_GU_ATTR_BIT.TEXTURED) !== 0;
+    const texFunc = (flags >>> PSP_GU_ATTR_BIT.TEX_FUNC_SHIFT) & 7;
+    const texAlpha = (flags & PSP_GU_ATTR_BIT.TEX_ALPHA) !== 0;
+    const texDouble = (flags & PSP_GU_ATTR_BIT.TEX_COLOR_DOUBLE) !== 0;
+    const vFog = (flags & PSP_GU_ATTR_BIT.FOG_ENABLE) !== 0;
+    const vAlphaTest = (flags & PSP_GU_ATTR_BIT.ALPHA_TEST_ENABLE) !== 0;
+    const vAlphaFunc = (flags >>> PSP_GU_ATTR_BIT.ALPHA_FUNC_SHIFT) & 7;
+    const vColorTest = (flags & PSP_GU_ATTR_BIT.COLOR_TEST_ENABLE) !== 0;
+    const vColorFunc = (flags >>> PSP_GU_ATTR_BIT.COLOR_FUNC_SHIFT) & 3;
+    const throughMode = (flags & PSP_GU_ATTR_BIT.THROUGH_MODE) !== 0;
+    const sepSpec = (flags & PSP_GU_ATTR_BIT.SEPARATE_SPECULAR) !== 0;
+    const clampU =
+      (flags & PSP_GU_ATTR_BIT.CLAMP_U) !== 0 ||
+      ((activeTex?.texFlags ?? 0) & PSP_TEX_FLAG.CLAMP_U) !== 0;
+    const clampV =
+      (flags & PSP_GU_ATTR_BIT.CLAMP_V) !== 0 ||
+      ((activeTex?.texFlags ?? 0) & PSP_TEX_FLAG.CLAMP_V) !== 0;
+
+    const clearMode = (slot0.guFlags & PSP_GU_FLAG_BIT.CLEAR_MODE) !== 0;
+    const depthTestOn = !clearMode && (slot0.guFlags & PSP_GU_FLAG_BIT.DEPTH_TEST) !== 0;
+    const alphaBlendOn = !clearMode && (slot0.guFlags & PSP_GU_FLAG_BIT.ALPHA_BLEND) !== 0;
+    const texEnabled = !clearMode && vTextured && (slot0.guFlags & PSP_GU_FLAG_BIT.TEX) !== 0;
+
+    for (let py = minY; py <= maxY; py++) {
+      if (py < 0 || py >= height) continue;
+      for (let px = minX; px <= maxX; px++) {
+        if (px < 0 || px >= width) continue;
+        const cx = px + 0.5;
+        const cy = py + 0.5;
+        const w0 = ((v1.sx - cx) * (v2.sy - cy) - (v2.sx - cx) * (v1.sy - cy)) * invArea;
+        const w1 = ((v2.sx - cx) * (v0.sy - cy) - (v0.sx - cx) * (v2.sy - cy)) * invArea;
+        const w2 = 1 - w0 - w1;
+        if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+
+        const z = w0 * v0.z + w1 * v1.z + w2 * v2.z;
+        const pidx = py * width + px;
+        if (depthTestOn && z > depthBuf[pidx]!) continue;
+
+        let r = w0 * v0.r + w1 * v1.r + w2 * v2.r;
+        let g = w0 * v0.g + w1 * v1.g + w2 * v2.g;
+        let b = w0 * v0.b + w1 * v1.b + w2 * v2.b;
+        let a = w0 * v0.a + w1 * v1.a + w2 * v2.a;
+        const sr = w0 * v0.sr + w1 * v1.sr + w2 * v2.sr;
+        const sg = w0 * v0.sg + w1 * v1.sg + w2 * v2.sg;
+        const sb = w0 * v0.sb + w1 * v1.sb + w2 * v2.sb;
+        const fogZ = w0 * v0.fogZ + w1 * v1.fogZ + w2 * v2.fogZ;
+        const u = w0 * v0.u + w1 * v1.u + w2 * v2.u;
+        const v = w0 * v0.v + w1 * v1.v + w2 * v2.v;
+
+        if (!clearMode) {
+          if (texEnabled) {
+            const tex = activeTex ? samplePspCpuTex(activeTex, u, v, clampU, clampV) : [1, 1, 1, 1];
+            const scaleC = texDouble ? 2.0 : 1.0;
+            if (texFunc === PSP_TEX_FUNC.MODULATE) {
+              r = r * tex[0]! * scaleC;
+              g = g * tex[1]! * scaleC;
+              b = b * tex[2]! * scaleC;
+              a = texAlpha ? a * tex[3]! : a;
+            } else if (texFunc === PSP_TEX_FUNC.DECAL) {
+              if (texAlpha) {
+                const ta = tex[3]!;
+                r = (r * (1 - ta) + tex[0]! * ta) * scaleC;
+                g = (g * (1 - ta) + tex[1]! * ta) * scaleC;
+                b = (b * (1 - ta) + tex[2]! * ta) * scaleC;
+              } else {
+                r = tex[0]! * scaleC;
+                g = tex[1]! * scaleC;
+                b = tex[2]! * scaleC;
+              }
+            } else if (texFunc === PSP_TEX_FUNC.BLEND) {
+              r = (r * (1 - tex[0]!) + slot0.texEnvColor[0] * tex[0]!) * scaleC;
+              g = (g * (1 - tex[1]!) + slot0.texEnvColor[1] * tex[1]!) * scaleC;
+              b = (b * (1 - tex[2]!) + slot0.texEnvColor[2] * tex[2]!) * scaleC;
+              a = texAlpha ? a * tex[3]! : a;
+            } else if (texFunc === PSP_TEX_FUNC.REPLACE) {
+              r = tex[0]! * scaleC;
+              g = tex[1]! * scaleC;
+              b = tex[2]! * scaleC;
+              a = texAlpha ? tex[3]! : a;
+            } else {
+              // ADD
+              r = (r + tex[0]!) * scaleC;
+              g = (g + tex[1]!) * scaleC;
+              b = (b + tex[2]!) * scaleC;
+              a = texAlpha ? a * tex[3]! : a;
+            }
+            r = Math.max(0, Math.min(1, r));
+            g = Math.max(0, Math.min(1, g));
+            b = Math.max(0, Math.min(1, b));
+            a = Math.max(0, Math.min(1, a));
+          }
+
+          if (sepSpec) {
+            r = Math.max(0, Math.min(1, r + sr));
+            g = Math.max(0, Math.min(1, g + sg));
+            b = Math.max(0, Math.min(1, b + sb));
+          }
+
+          if (
+            !throughMode &&
+            vFog &&
+            (slot0.guFlags & PSP_GU_FLAG_BIT.FOG) !== 0 &&
+            slot0.fogParams[2] > 0.5
+          ) {
+            const fogCoef = Math.max(
+              0,
+              Math.min(1, (slot0.fogParams[0] - fogZ) * slot0.fogParams[1]),
+            );
+            r = slot0.fogColor[0] * (1 - fogCoef) + r * fogCoef;
+            g = slot0.fogColor[1] * (1 - fogCoef) + g * fogCoef;
+            b = slot0.fogColor[2] * (1 - fogCoef) + b * fogCoef;
+          }
+
+          const alphaTestOn = vAlphaTest || (slot0.guFlags & PSP_GU_FLAG_BIT.ALPHA_TEST) !== 0;
+          if (alphaTestOn) {
+            const alphaFunc = vAlphaTest ? vAlphaFunc : slot0.alphaFunc;
+            const mask = slot0.alphaMask & 0xff;
+            const a8 = Math.floor(Math.max(0, Math.min(1, a)) * 255 + 0.5) & mask;
+            if (!pspAlphaTestPass(alphaFunc, a8, slot0.alphaRef & mask)) {
+              continue;
+            }
+          }
+
+          const colorTestOn = vColorTest || (slot0.guFlags & PSP_GU_FLAG_BIT.COLOR_TEST) !== 0;
+          if (colorTestOn) {
+            const colorFunc = vColorTest ? vColorFunc : PSP_COLOR_FUNC.ALWAYS;
+            const r8 = Math.floor(Math.max(0, Math.min(1, r)) * 255 + 0.5) & 0xff;
+            const g8 = Math.floor(Math.max(0, Math.min(1, g)) * 255 + 0.5) & 0xff;
+            const b8 = Math.floor(Math.max(0, Math.min(1, b)) * 255 + 0.5) & 0xff;
+            const maskBgr = slot0.colorTestMask & 0x00ffffff;
+            const valBgr = (r8 | (g8 << 8) | (b8 << 16)) & maskBgr;
+            const refBgr = slot0.colorTestRef & maskBgr;
+            if (!pspColorTestPass(colorFunc, valBgr, refBgr)) {
+              continue;
+            }
+          }
+        }
+
+        r = Math.max(0, Math.min(1, r));
+        g = Math.max(0, Math.min(1, g));
+        b = Math.max(0, Math.min(1, b));
+        a = Math.max(0, Math.min(1, a));
+
+        if (depthTestOn || clearMode) {
+          depthBuf[pidx] = z;
+        }
+        const off = pidx * 4;
+        const dstA = (activeTargetPixels[off + 3] ?? 0) / 255;
+        if (alphaBlendOn && a < 0.999 && dstA > 0) {
+          const dr = (activeTargetPixels[off] ?? 0) / 255;
+          const dg = (activeTargetPixels[off + 1] ?? 0) / 255;
+          const db = (activeTargetPixels[off + 2] ?? 0) / 255;
+          activeTargetPixels[off] = Math.round(Math.max(0, Math.min(1, r * a + dr * (1 - a))) * 255);
+          activeTargetPixels[off + 1] = Math.round(Math.max(0, Math.min(1, g * a + dg * (1 - a))) * 255);
+          activeTargetPixels[off + 2] = Math.round(Math.max(0, Math.min(1, b * a + db * (1 - a))) * 255);
+          activeTargetPixels[off + 3] = Math.round(Math.max(0, Math.min(1, a + dstA * (1 - a))) * 255);
+        } else {
+          activeTargetPixels[off] = Math.round(r * 255);
+          activeTargetPixels[off + 1] = Math.round(g * 255);
+          activeTargetPixels[off + 2] = Math.round(b * 255);
+          activeTargetPixels[off + 3] = Math.round(a * 255);
+        }
+      }
+    }
+  };
+
+  for (const cmd of iterateGpuCommands(cmdBytes)) {
+    commandCount++;
+    switch (cmd.opcode) {
+      case GpuCommandOpcode.BeginPass: {
+        passCount++;
+        activeRenderTargetId = cmd.renderTargetId;
+        if (cmd.renderTargetId >= 1 && cmd.renderTargetId <= PSP_VIRTUAL_RTT_POOL_SIZE) {
+          activeTargetPixels = ensureRttBuffer(cmd.renderTargetId - 1);
+        } else {
+          activeTargetPixels = primaryPixels;
+        }
+        if ((cmd.clearFlags & 1) !== 0) {
+          const r = cmd.clearRgba & 0xff;
+          const g = (cmd.clearRgba >>> 8) & 0xff;
+          const b = (cmd.clearRgba >>> 16) & 0xff;
+          const a = (cmd.clearRgba >>> 24) & 0xff;
+          for (let i = 0; i < activeTargetPixels.length; i += 4) {
+            activeTargetPixels[i] = r;
+            activeTargetPixels[i + 1] = g;
+            activeTargetPixels[i + 2] = b;
+            activeTargetPixels[i + 3] = a;
+          }
+        }
+        if ((cmd.clearFlags & 2) !== 0) {
+          depthBuf.fill(cmd.clearDepth);
+        }
+        break;
+      }
+      case GpuCommandOpcode.SetViewport:
+        viewport = {
+          x: Math.round(cmd.x * scale),
+          y: Math.round(cmd.y * scale),
+          width: Math.max(1, Math.round(cmd.width * scale)),
+          height: Math.max(1, Math.round(cmd.height * scale)),
+        };
+        break;
+      case GpuCommandOpcode.SetScissor:
+        scissor = {
+          x: cmd.x * scale,
+          y: cmd.y * scale,
+          width: cmd.width * scale,
+          height: cmd.height * scale,
+        };
+        break;
+      case GpuCommandOpcode.UploadTexture: {
+        const existing = texCache.get(cmd.contentHash);
+        if (existing) {
+          textureCacheHits++;
+        } else {
+          texturesUploaded++;
+          texCache.set(cmd.contentHash, {
+            width: Math.max(1, cmd.width),
+            height: Math.max(1, cmd.height),
+            texFlags: cmd.texFlags,
+            rgba: new Uint8Array(cmd.data),
+          });
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindTexture:
+        activeTex = texCache.get(cmd.contentHash) ?? null;
+        break;
+      case GpuCommandOpcode.SetUniforms:
+        if (cmd.slot === 0) {
+          slot0 = unpackPspGuUniformSlot0(cmd.data);
+          slot0.internalScale = scale;
+        }
+        break;
+      case GpuCommandOpcode.UploadVertices: {
+        vertexStrideFloats = Math.max(16, Math.floor(cmd.strideBytes / 4));
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        verticesF32 = new Float32Array(aligned.buffer, 0, Math.floor(aligned.byteLength / 4));
+        break;
+      }
+      case GpuCommandOpcode.UploadIndices: {
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        if (cmd.indexFormat === GpuIndexFormat.Uint32) {
+          indicesU32 = new Uint32Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU16 = null;
+        } else {
+          indicesU16 = new Uint16Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU32 = null;
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawArrays: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i += 3) {
+            rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i++) {
+            rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawIndexed: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
+        const getIdx = (pos: number): number =>
+          (indicesU32 ? (indicesU32[pos] ?? 0) : (indicesU16?.[pos] ?? 0)) + cmd.baseVertex;
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.indexCount; i += 3) {
+            rasterizeTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.indexCount; i++) {
+            rasterizeTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.CaptureVirtualRtt: {
+        rttCaptures++;
+        const rttIdx = resolvePspRttSlotIndex(cmd.rttId);
+        const srcBuf =
+          activeRenderTargetId >= 1 && activeRenderTargetId <= PSP_VIRTUAL_RTT_POOL_SIZE
+            ? ensureRttBuffer(activeRenderTargetId - 1)
+            : primaryPixels;
+        const dstBuf = ensureRttBuffer(rttIdx);
+        if (dstBuf !== srcBuf) {
+          dstBuf.set(srcBuf);
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindVirtualRtt: {
+        rttBinds++;
+        const rttIdx = resolvePspRttSlotIndex(cmd.rttId);
+        const captured = rttPool[rttIdx];
+        if (captured) {
+          activeTex = { width, height, texFlags: 0, rgba: captured };
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return {
+    width,
+    height,
+    internalScale: scale,
+    pixels: primaryPixels,
+    rttPool,
+    slot0,
+    viewport,
+    scissor,
+    metrics: {
+      backend: "webgpu",
+      internalScale: scale,
+      targetWidth: width,
+      targetHeight: height,
+      commandCount,
+      passCount,
+      drawCalls,
+      trianglesSubmitted,
+      texturesUploaded,
+      textureCacheHits,
+      textureCacheSize: texCache.size,
+      rttCaptures,
+      rttBinds,
+      gpuMs: performance.now() - t0,
+    },
   };
 }

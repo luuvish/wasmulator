@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-psp-ge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["wasmulator contributors"]
+description = "Clean-room PSP GE/GU 3D command processor, WGP1 SHADER_PSP_GU emitter, Virtual EDRAM RTT tracker, and software reference rasterizer for wasmulator"
+
+[dependencies]
+wasmulator-core-api = { path = "../../core-api" }
+wasmulator-runtime-common = { path = "../../runtime-common" }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+serde_json = "1.0"
+
+[workspace]

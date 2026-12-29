@@ -14,6 +14,11 @@ import type {
   MsxRegion,
   Nds3dScale,
   NdsRuntimeConfig,
+  Psp3dScale,
+  PspMpegPrefetchStats,
+  PspRuntimeConfig,
+  PspUtilityDialogRequest,
+  PspUtilityDialogResponse,
   RamSearchHit,
   RamSearchOp,
   RendererBackendKind,
@@ -70,6 +75,7 @@ export interface WorkerReadyEvent {
   readonly msxExpansionAudio?: MsxExpansionAudioConfig;
   readonly snesConfig?: SnesRuntimeConfig;
   readonly ndsConfig?: NdsRuntimeConfig;
+  readonly pspConfig?: PspRuntimeConfig;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
 }
@@ -109,6 +115,9 @@ export interface WorkerClientCallbacks {
   onSnesVideoOptionsUpdated?(options: SnesVideoOptions): void;
   onSnesMousePortUpdated?(port: SnesMousePort): void;
   onNds3dScaleUpdated?(scale: Nds3dScale): void;
+  onPsp3dScaleUpdated?(scale: Psp3dScale): void;
+  onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
+  onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
   onFirmwareCleared?(ev: FirmwareMountedEvent): void;
 }
@@ -126,6 +135,7 @@ export interface MainThreadFramePayload {
   readonly frame1Height?: number;
   readonly gpuCmdBytes?: Uint8Array;
   readonly nds3dScale?: Nds3dScale;
+  readonly psp3dScale?: Psp3dScale;
 }
 
 /**
@@ -138,18 +148,23 @@ export function presentMainThreadFrame(
   payload: MainThreadFramePayload,
 ): { readonly gpuMs: number; readonly backend: RendererBackendKind } {
   let extra3dMs = 0;
+  const activeScale = payload.psp3dScale ?? payload.nds3dScale ?? 1;
   if (renderer.executeGpuCommands) {
     if (payload.gpuCmdBytes && payload.gpuCmdBytes.byteLength > WGP1_HEADER_BYTES) {
       const m3d = renderer.executeGpuCommands(
         payload.gpuCmdBytes,
-        payload.nds3dScale ?? 1,
+        activeScale,
         payload.frameIndex,
       );
       extra3dMs = m3d.gpuMs;
-    } else if (payload.nds3dScale !== undefined || payload.gpuCmdBytes !== undefined) {
+    } else if (
+      payload.psp3dScale !== undefined ||
+      payload.nds3dScale !== undefined ||
+      payload.gpuCmdBytes !== undefined
+    ) {
       renderer.executeGpuCommands(
         EMPTY_GPU_CMD_BYTES,
-        payload.nds3dScale ?? 1,
+        activeScale,
         payload.frameIndex,
       );
     }
@@ -353,6 +368,31 @@ export class EmulatorWorkerClient {
 
   setNds3dScale(scale: Nds3dScale): void {
     this.post({ type: "set-nds-3d-scale", scale });
+  }
+
+  setPsp3dScale(scale: Psp3dScale): void {
+    this.post({ type: "set-psp-3d-scale", scale });
+  }
+
+  respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
+    this.post({ type: "psp-utility-response", response });
+  }
+
+  submitPspMpegAccessUnit(nalBytes: Uint8Array, timestampUs: number, isKeyFrame: boolean): void {
+    const copy = new Uint8Array(nalBytes);
+    this.worker.postMessage(
+      {
+        type: "psp-mpeg-submit",
+        nalBytes: copy,
+        timestampUs,
+        isKeyFrame,
+      } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  resetPspMpeg(): void {
+    this.post({ type: "psp-mpeg-reset" });
   }
 
   cassetteControl(action: "rewind" | "fast-forward" | "seek", blockIndex?: number): void {
@@ -576,6 +616,7 @@ export class EmulatorWorkerClient {
           msxExpansionAudio: msg.msxExpansionAudio,
           snesConfig: msg.snesConfig,
           ndsConfig: msg.ndsConfig,
+          pspConfig: msg.pspConfig,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
         });
@@ -602,9 +643,14 @@ export class EmulatorWorkerClient {
             frame1Height: msg.frame1Height,
             gpuCmdBytes: msg.gpuCmdBytes,
             nds3dScale: msg.nds3dScale,
+            psp3dScale: msg.psp3dScale,
           });
           gpuMs = presented.gpuMs;
           backend = presented.backend;
+        }
+
+        if (msg.pspUtilityDialog) {
+          this.callbacks.onPspUtilityDialog?.(msg.pspUtilityDialog);
         }
 
         this.callbacks.onFrame({
@@ -738,6 +784,25 @@ export class EmulatorWorkerClient {
 
       case "nds-3d-scale-updated": {
         this.callbacks.onNds3dScaleUpdated?.(msg.scale);
+        break;
+      }
+
+      case "psp-3d-scale-updated": {
+        this.callbacks.onPsp3dScaleUpdated?.(msg.scale);
+        break;
+      }
+
+      case "psp-utility-dialog": {
+        this.callbacks.onPspUtilityDialog?.(msg.request);
+        break;
+      }
+
+      case "psp-utility-ack": {
+        break;
+      }
+
+      case "psp-mpeg-status": {
+        this.callbacks.onPspMpegStatus?.(msg.stats);
         break;
       }
 

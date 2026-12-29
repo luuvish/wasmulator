@@ -7,6 +7,7 @@ import {
   DEFAULT_SNES_VIDEO_OPTIONS,
   type Nds3dScale,
   type NdsDualScreenLayout,
+  type Psp3dScale,
   type SnesDeinterlaceMode,
   type SnesRegion,
   type SnesVideoOptions,
@@ -165,6 +166,20 @@ export class WmulDisplayPanelElement extends HTMLElement {
           <p class="wmul-hint">Touch clicks/drags map accurately onto Display 1 across all layouts &amp; hinge gaps.</p>
         </div>
 
+        <div class="wmul-port-card" data-el="psp-video-card" hidden>
+          <h4>PSP Widescreen (16:9) &amp; Hardware GU 3D</h4>
+          <div class="wmul-field">
+            <label for="wmul-psp-3d-scale">GU 3D Internal Resolution (SHADER_PSP_GU)</label>
+            <select id="wmul-psp-3d-scale" class="wmul-select" data-el="psp-3d-scale">
+              <option value="1">1× Native (480×272 · 16:9)</option>
+              <option value="2">2× HD (960×544 · 16:9)</option>
+              <option value="3">3× FHD (1440×816 · 16:9)</option>
+              <option value="4">4× Ultra (1920×1088 · 16:9)</option>
+            </select>
+          </div>
+          <p class="wmul-hint">Renders GE display lists on WebGPU/WebGL2 with 8 Virtual EDRAM RTT targets &amp; zero CPU readback stalls.</p>
+        </div>
+
         <label class="wmul-check" data-el="overscan-wrap">
           <input type="checkbox" data-el="overscan" />
           <span>NES Overscan Crop (8px top &amp; bottom)</span>
@@ -267,6 +282,14 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const scale: Psp3dScale = raw === 2 || raw === 3 || raw === 4 ? raw : 1;
+      this.state.calibration.scale3d = scale;
+      this.emit("wmul:psp-3d-scale-change", { scale });
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -320,11 +343,18 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isSnes = this.state.systemSlug === "snes";
     const isNes = this.state.systemSlug === "nes";
     const isNds = this.state.systemSlug === "nds";
+    const isPsp = this.state.systemSlug === "psp";
     const snesCard = this.querySelector<HTMLElement>('[data-el="snes-video-card"]');
     if (snesCard) snesCard.hidden = !isSnes;
 
     const ndsCard = this.querySelector<HTMLElement>('[data-el="nds-video-card"]');
     if (ndsCard) ndsCard.hidden = !isNds;
+
+    const pspCard = this.querySelector<HTMLElement>('[data-el="psp-video-card"]');
+    if (pspCard) pspCard.hidden = !isPsp;
+
+    const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
+    if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);
 
     const ndsLayoutSel = this.querySelector<HTMLSelectElement>('[data-el="nds-layout"]');
     if (ndsLayoutSel) ndsLayoutSel.value = this.state.calibration.dualScreenLayout;

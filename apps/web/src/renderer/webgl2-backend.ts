@@ -15,9 +15,12 @@ import {
 } from "./calibration.js";
 import {
   AsyncVirtualRttReadbackCache,
+  CAPTURE_RTT_FLAG,
   countSubmittedTriangles,
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
+  createDefaultPspGuSlot0,
+  detectGpuStreamPipeline,
   GpuCommandOpcode,
   GpuIndexFormat,
   GpuPrimitiveTopology,
@@ -29,8 +32,17 @@ import {
   NDS_3D_UNIFORM_SLOT1_BYTES,
   NDS_3D_VERTEX_STRIDE_BYTES,
   NDS_TEX_FLAG,
+  NDS_VIRTUAL_RTT_POOL_SIZE,
   packNds3dUniformSlot0,
   packNds3dUniformSlot1,
+  packPspGuUniformSlot0,
+  PSP_GU_BASE_HEIGHT,
+  PSP_GU_BASE_WIDTH,
+  PSP_GU_UNIFORM_SLOT0_BYTES,
+  PSP_GU_VERTEX_STRIDE_BYTES,
+  PSP_TEX_FLAG,
+  PSP_VIRTUAL_RTT_POOL_SIZE,
+  resolvePspRttSlotIndex,
   unpackRgba32ToFloat4,
   VIRTUAL_RTT_POOL_SIZE,
   WGP1_HEADER_BYTES,
@@ -41,12 +53,18 @@ import {
   NDS_3D_COMPOSITE_GLSL_FRAG,
 } from "./nds-3d-shaders.js";
 import {
+  buildPspGuGlslFragmentSource,
+  buildPspGuGlslVertexSource,
+  PSP_GU_COMPOSITE_GLSL_FRAG,
+} from "./psp-gu-shaders.js";
+import {
   buildCustomGlslFragSource,
   getBuiltInShaderMeta,
   PRESENT_2D_GLSL_FRAG,
   PRESENT_2D_GLSL_VERT,
 } from "./post-shaders.js";
 import {
+  ShaderPipelineId,
   TextureHashCache,
   type BuiltInShaderId,
   type CustomShaderPreset,
@@ -107,6 +125,25 @@ interface Gl3dResources {
   rttTextures: WebGLTexture[];
 }
 
+interface PspGl3dResources {
+  readonly program: WebGLProgram;
+  readonly uTex: WebGLUniformLocation | null;
+  readonly compositeProg: ProgramUniforms;
+  readonly vao: WebGLVertexArrayObject;
+  readonly vbo: WebGLBuffer;
+  readonly ibo: WebGLBuffer;
+  readonly uboSlot0: WebGLBuffer;
+  readonly defaultWhiteTex: WebGLTexture;
+  scale: 1 | 2 | 3 | 4;
+  targetWidth: number;
+  targetHeight: number;
+  mainFbo: WebGLFramebuffer;
+  colorTex: WebGLTexture;
+  depthRb: WebGLRenderbuffer;
+  rttFbos: WebGLFramebuffer[];
+  rttTextures: WebGLTexture[];
+}
+
 export class WebGl2Backend implements RenderBackend {
   readonly kind = "webgl2" as const;
 
@@ -125,12 +162,16 @@ export class WebGl2Backend implements RenderBackend {
   private calibration: CalibrationConfig = createDefaultCalibration();
   private activeFilter: number;
 
-  // Lazy-initialized Hardware 3D SHADER_NDS_3D pipeline & Virtual RTT state
+  // Lazy-initialized Hardware 3D SHADER_NDS_3D & SHADER_PSP_GU pipelines + Virtual RTT state
   private gl3d: Gl3dResources | null = null;
+  private pspGl3d: PspGl3dResources | null = null;
   private readonly tex3dCache: TextureHashCache<CachedGl3dTexture>;
-  private readonly rttReadback = new AsyncVirtualRttReadbackCache(VIRTUAL_RTT_POOL_SIZE);
+  private readonly pspTex3dCache: TextureHashCache<CachedGl3dTexture>;
+  private readonly rttReadback = new AsyncVirtualRttReadbackCache(VIRTUAL_RTT_POOL_SIZE + 1);
   private readonly slot0Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT0_BYTES);
   private readonly slot1Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT1_BYTES);
+  private readonly pspSlot0Scratch = new Uint8Array(PSP_GU_UNIFORM_SLOT0_BYTES);
+  private active3dPipeline: ShaderPipelineId = ShaderPipelineId.Nds3D;
   private target3dDisplayId: 0 | 1 = 0;
   private hasActive3dFrame = false;
   private last3dMetrics: Gpu3dExecutionMetrics | null = null;
@@ -142,6 +183,9 @@ export class WebGl2Backend implements RenderBackend {
     this.canvas = canvas;
     this.gl = gl;
     this.tex3dCache = new TextureHashCache<CachedGl3dTexture>(512, (entry) => {
+      this.gl.deleteTexture(entry.texture);
+    });
+    this.pspTex3dCache = new TextureHashCache<CachedGl3dTexture>(512, (entry) => {
       this.gl.deleteTexture(entry.texture);
     });
 
@@ -291,6 +335,23 @@ export class WebGl2Backend implements RenderBackend {
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     this.drawPresentQuad(entry.texture, vp, width, height, frameIndex);
+
+    // Composite 1x-4x SHADER_PSP_GU 3D FBO texture onto the 480x272 (16:9) display viewport
+    if (
+      this.hasActive3dFrame &&
+      this.active3dPipeline === ShaderPipelineId.PspGu &&
+      this.pspGl3d
+    ) {
+      gl.enable?.(gl.BLEND);
+      gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawPspComposite3dQuad(this.pspGl3d.compositeProg, this.pspGl3d.colorTex, {
+        ...vp,
+        uvMinY: 1,
+        uvMaxY: 0,
+      });
+      gl.disable?.(gl.BLEND);
+    }
+
     this.hasActive3dFrame = false;
 
     return {
@@ -415,7 +476,7 @@ export class WebGl2Backend implements RenderBackend {
   executeGpuCommands(
     cmdBytes: Uint8Array,
     internalScale: 1 | 2 | 3 | 4 = 1,
-    _frameIndex = 0,
+    frameIndex = 0,
   ): Gpu3dExecutionMetrics {
     const t0 = performance.now();
     const gl = this.gl;
@@ -427,18 +488,19 @@ export class WebGl2Backend implements RenderBackend {
       !isValidWgp1Header(cmdBytes) ||
       new DataView(cmdBytes.buffer, cmdBytes.byteOffset, WGP1_HEADER_BYTES).getUint32(8, true) === 0
     ) {
+      const isPsp = this.active3dPipeline === ShaderPipelineId.PspGu;
       const metrics: Gpu3dExecutionMetrics = {
         backend: "webgl2",
         internalScale: scale,
-        targetWidth: NDS_3D_BASE_WIDTH * scale,
-        targetHeight: NDS_3D_BASE_HEIGHT * scale,
+        targetWidth: (isPsp ? PSP_GU_BASE_WIDTH : NDS_3D_BASE_WIDTH) * scale,
+        targetHeight: (isPsp ? PSP_GU_BASE_HEIGHT : NDS_3D_BASE_HEIGHT) * scale,
         commandCount: 0,
         passCount: 0,
         drawCalls: 0,
         trianglesSubmitted: 0,
         texturesUploaded: 0,
         textureCacheHits: 0,
-        textureCacheSize: this.tex3dCache.size,
+        textureCacheSize: isPsp ? this.pspTex3dCache.size : this.tex3dCache.size,
         rttCaptures: 0,
         rttBinds: 0,
         gpuMs: performance.now() - t0,
@@ -447,6 +509,12 @@ export class WebGl2Backend implements RenderBackend {
       return metrics;
     }
 
+    const detectedPipeline = detectGpuStreamPipeline(cmdBytes);
+    if (detectedPipeline === ShaderPipelineId.PspGu) {
+      return this.executePspGuCommands(cmdBytes, scale, frameIndex, t0);
+    }
+
+    this.active3dPipeline = ShaderPipelineId.Nds3D;
     const res = this.ensure3dResources(scale);
 
     let commandCount = 0;
@@ -703,7 +771,7 @@ export class WebGl2Backend implements RenderBackend {
   }
 
   getVirtualRttReadback(rttId: number): Uint8Array | null {
-    return this.rttReadback.getCachedPixels(rttId & 3);
+    return this.rttReadback.getCachedPixels(rttId);
   }
 
   getLastGpu3dMetrics(): Gpu3dExecutionMetrics | null {
@@ -729,7 +797,9 @@ export class WebGl2Backend implements RenderBackend {
     this.hasActive3dFrame = false;
     this.target3dDisplayId = 0;
     this.dispose3dResources();
+    this.disposePsp3dResources();
     this.tex3dCache.clear();
+    this.pspTex3dCache.clear();
     this.rttReadback.clear();
     gl.deleteVertexArray(this.vao);
   }
@@ -852,6 +922,24 @@ export class WebGl2Backend implements RenderBackend {
     gl.bindSampler?.(1, null);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE0);
+  }
+
+  private drawPspComposite3dQuad(
+    p: ProgramUniforms,
+    tex: WebGLTexture,
+    vp: ViewportRect,
+  ): void {
+    const gl = this.gl;
+    const glY = this.canvas.height - vp.y - vp.height;
+    gl.viewport(vp.x, glY, vp.width, vp.height);
+    gl.useProgram(p.program);
+    gl.bindVertexArray(this.vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (p.uTex) gl.uniform1i(p.uTex, 0);
+    if (p.uUvRect) gl.uniform4f(p.uUvRect, vp.uvMinX, vp.uvMinY, vp.uvMaxX, vp.uvMaxY);
+    if (p.uLcdGamma) gl.uniform1ui(p.uLcdGamma, this.calibration.lcdColorCorrection ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   private configureTextureParams(tex: WebGLTexture, filter: number): void {
@@ -1032,7 +1120,7 @@ export class WebGl2Backend implements RenderBackend {
 
     const rttFbos: WebGLFramebuffer[] = [];
     const rttTextures: WebGLTexture[] = [];
-    for (let i = 0; i < VIRTUAL_RTT_POOL_SIZE; i++) {
+    for (let i = 0; i < NDS_VIRTUAL_RTT_POOL_SIZE; i++) {
       const fbo = gl.createFramebuffer?.();
       const tex = gl.createTexture();
       if (fbo && tex) {
@@ -1138,6 +1226,493 @@ export class WebGl2Backend implements RenderBackend {
       gl.deleteFramebuffer?.(fbo);
     }
     this.gl3d = null;
+  }
+
+  private executePspGuCommands(
+    cmdBytes: Uint8Array,
+    scale: 1 | 2 | 3 | 4,
+    frameIndex: number,
+    t0: number,
+  ): Gpu3dExecutionMetrics {
+    const gl = this.gl;
+    this.active3dPipeline = ShaderPipelineId.PspGu;
+    const res = this.ensurePsp3dResources(scale);
+
+    let commandCount = 0;
+    let passCount = 0;
+    let drawCalls = 0;
+    let trianglesSubmitted = 0;
+    let texturesUploaded = 0;
+    let textureCacheHits = 0;
+    let rttCaptures = 0;
+    let rttBinds = 0;
+
+    let activeTex: WebGLTexture = res.defaultWhiteTex;
+    let activeIndexType: number = gl.UNSIGNED_SHORT;
+    let activeIndexBytes = 2;
+    let activeRenderTargetId = 0;
+    let activeFbo: WebGLFramebuffer = res.mainFbo;
+
+    gl.bindFramebuffer?.(gl.FRAMEBUFFER, res.mainFbo);
+    gl.useProgram(res.program);
+    gl.bindVertexArray(res.vao);
+    gl.enable?.(gl.DEPTH_TEST);
+    gl.depthFunc?.(gl.LEQUAL);
+    gl.enable?.(gl.BLEND);
+    gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.viewport(0, 0, res.targetWidth, res.targetHeight);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, activeTex);
+    if (res.uTex) gl.uniform1i(res.uTex, 0);
+
+    const resolveGlTopology = (topology: GpuPrimitiveTopology): number => {
+      switch (topology) {
+        case GpuPrimitiveTopology.PointList:
+          return gl.POINTS ?? 0;
+        case GpuPrimitiveTopology.LineList:
+          return gl.LINES ?? 1;
+        case GpuPrimitiveTopology.LineStrip:
+          return gl.LINE_STRIP ?? 3;
+        case GpuPrimitiveTopology.TriangleStrip:
+          return gl.TRIANGLE_STRIP ?? 5;
+        case GpuPrimitiveTopology.TriangleList:
+        default:
+          return gl.TRIANGLES;
+      }
+    };
+
+    for (const cmd of iterateGpuCommands(cmdBytes)) {
+      commandCount++;
+      switch (cmd.opcode) {
+        case GpuCommandOpcode.BeginPass: {
+          passCount++;
+          activeRenderTargetId = cmd.renderTargetId;
+          if (cmd.renderTargetId >= 1 && cmd.renderTargetId <= PSP_VIRTUAL_RTT_POOL_SIZE) {
+            activeFbo = res.rttFbos[cmd.renderTargetId - 1] ?? res.mainFbo;
+          } else {
+            activeFbo = res.mainFbo;
+            this.hasActive3dFrame = true;
+          }
+          gl.bindFramebuffer?.(gl.FRAMEBUFFER, activeFbo);
+          gl.disable?.(gl.SCISSOR_TEST);
+          let clearMask = 0;
+          if ((cmd.clearFlags & 1) !== 0) {
+            const [r, g, b, a] = unpackRgba32ToFloat4(cmd.clearRgba);
+            gl.clearColor(r, g, b, a);
+            clearMask |= gl.COLOR_BUFFER_BIT;
+          }
+          if ((cmd.clearFlags & 2) !== 0) {
+            gl.clearDepth?.(cmd.clearDepth);
+            clearMask |= gl.DEPTH_BUFFER_BIT ?? 0x0100;
+          }
+          if (clearMask !== 0) {
+            gl.clear(clearMask);
+          }
+          break;
+        }
+        case GpuCommandOpcode.EndPass: {
+          gl.disable?.(gl.SCISSOR_TEST);
+          break;
+        }
+        case GpuCommandOpcode.BindPipeline: {
+          gl.useProgram(res.program);
+          gl.bindVertexArray(res.vao);
+          break;
+        }
+        case GpuCommandOpcode.SetViewport: {
+          const vx = Math.round(cmd.x * scale);
+          const vw = Math.max(1, Math.round(cmd.width * scale));
+          const vh = Math.max(1, Math.round(cmd.height * scale));
+          const vy = res.targetHeight - Math.round(cmd.y * scale) - vh;
+          gl.viewport(vx, vy, vw, vh);
+          gl.depthRange?.(cmd.minDepth, cmd.maxDepth);
+          break;
+        }
+        case GpuCommandOpcode.SetScissor: {
+          gl.enable?.(gl.SCISSOR_TEST);
+          const sx = cmd.x * scale;
+          const sw = cmd.width * scale;
+          const sh = cmd.height * scale;
+          const sy = res.targetHeight - cmd.y * scale - sh;
+          gl.scissor?.(sx, sy, sw, sh);
+          break;
+        }
+        case GpuCommandOpcode.UploadTexture: {
+          const cached = this.pspTex3dCache.get(cmd.contentHash);
+          if (cached) {
+            textureCacheHits++;
+          } else {
+            texturesUploaded++;
+            const tw = Math.max(1, cmd.width);
+            const th = Math.max(1, cmd.height);
+            const tex = gl.createTexture();
+            if (tex) {
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              const wrapS =
+                (cmd.texFlags & PSP_TEX_FLAG.CLAMP_U) !== 0 ? gl.CLAMP_TO_EDGE : gl.REPEAT;
+              const wrapT =
+                (cmd.texFlags & PSP_TEX_FLAG.CLAMP_V) !== 0 ? gl.CLAMP_TO_EDGE : gl.REPEAT;
+              const filter =
+                (cmd.texFlags & PSP_TEX_FLAG.NEAREST) !== 0 ? gl.NEAREST : gl.LINEAR;
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapS);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapT);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+              gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+              gl.texImage2D(
+                gl.TEXTURE_2D,
+                0,
+                gl.RGBA8,
+                tw,
+                th,
+                0,
+                gl.RGBA,
+                gl.UNSIGNED_BYTE,
+                cmd.data,
+              );
+              this.pspTex3dCache.set(cmd.contentHash, {
+                width: tw,
+                height: th,
+                texFlags: cmd.texFlags,
+                texture: tex,
+              });
+            }
+          }
+          break;
+        }
+        case GpuCommandOpcode.BindTexture: {
+          const entry = this.pspTex3dCache.get(cmd.contentHash);
+          activeTex = entry ? entry.texture : res.defaultWhiteTex;
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, activeTex);
+          break;
+        }
+        case GpuCommandOpcode.SetUniforms: {
+          if (cmd.slot === 0 && cmd.data.byteLength >= PSP_GU_UNIFORM_SLOT0_BYTES) {
+            this.pspSlot0Scratch.set(cmd.data.subarray(0, PSP_GU_UNIFORM_SLOT0_BYTES));
+            const view = new DataView(this.pspSlot0Scratch.buffer);
+            const alphaParams = view.getUint32(4, true);
+            view.setUint32(4, ((alphaParams & 0x00ffffff) | ((scale & 0xff) << 24)) >>> 0, true);
+            gl.bindBuffer?.(gl.UNIFORM_BUFFER, res.uboSlot0);
+            gl.bufferSubData?.(gl.UNIFORM_BUFFER, 0, this.pspSlot0Scratch);
+          }
+          break;
+        }
+        case GpuCommandOpcode.UploadVertices: {
+          gl.bindBuffer?.(gl.ARRAY_BUFFER, res.vbo);
+          gl.bufferData?.(gl.ARRAY_BUFFER, cmd.data, gl.DYNAMIC_DRAW);
+          break;
+        }
+        case GpuCommandOpcode.UploadIndices: {
+          activeIndexType =
+            cmd.indexFormat === GpuIndexFormat.Uint32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
+          activeIndexBytes = cmd.indexFormat === GpuIndexFormat.Uint32 ? 4 : 2;
+          gl.bindBuffer?.(gl.ELEMENT_ARRAY_BUFFER, res.ibo);
+          gl.bufferData?.(gl.ELEMENT_ARRAY_BUFFER, cmd.data, gl.DYNAMIC_DRAW);
+          break;
+        }
+        case GpuCommandOpcode.DrawArrays: {
+          gl.drawArrays(resolveGlTopology(cmd.topology), cmd.firstVertex, cmd.vertexCount);
+          drawCalls++;
+          trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
+          break;
+        }
+        case GpuCommandOpcode.DrawIndexed: {
+          gl.drawElements?.(
+            resolveGlTopology(cmd.topology),
+            cmd.indexCount,
+            activeIndexType,
+            cmd.firstIndex * activeIndexBytes,
+          );
+          drawCalls++;
+          trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
+          break;
+        }
+        case GpuCommandOpcode.BindVirtualRtt: {
+          const rttIdx = resolvePspRttSlotIndex(cmd.rttId);
+          rttBinds++;
+          activeTex = res.rttTextures[rttIdx] ?? res.defaultWhiteTex;
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, activeTex);
+          break;
+        }
+        case GpuCommandOpcode.CaptureVirtualRtt: {
+          const rttIdx = resolvePspRttSlotIndex(cmd.rttId);
+          rttCaptures++;
+          const srcFbo =
+            activeRenderTargetId >= 1 && activeRenderTargetId <= PSP_VIRTUAL_RTT_POOL_SIZE
+              ? (res.rttFbos[activeRenderTargetId - 1] ?? res.mainFbo)
+              : res.mainFbo;
+          const dstFbo = res.rttFbos[rttIdx];
+          if (dstFbo) {
+            if (srcFbo !== dstFbo) {
+              gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, srcFbo);
+              gl.bindFramebuffer?.(gl.DRAW_FRAMEBUFFER, dstFbo);
+              gl.blitFramebuffer?.(
+                0,
+                0,
+                res.targetWidth,
+                res.targetHeight,
+                0,
+                0,
+                res.targetWidth,
+                res.targetHeight,
+                gl.COLOR_BUFFER_BIT,
+                gl.NEAREST,
+              );
+              gl.bindFramebuffer?.(gl.FRAMEBUFFER, activeFbo);
+            }
+            if ((cmd.flags & CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK) !== 0) {
+              const targetW = res.targetWidth;
+              const targetH = res.targetHeight;
+              this.rttReadback.scheduleReadback(
+                cmd.rttId,
+                frameIndex,
+                scale,
+                targetW,
+                targetH,
+                async () => {
+                  if (typeof gl.readPixels !== "function") return null;
+                  const buf = new Uint8Array(targetW * targetH * 4);
+                  gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, dstFbo);
+                  gl.readPixels(0, 0, targetW, targetH, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+                  gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, null);
+                  return buf;
+                },
+              );
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    gl.bindFramebuffer?.(gl.FRAMEBUFFER, null);
+    gl.disable?.(gl.SCISSOR_TEST);
+    gl.disable?.(gl.DEPTH_TEST);
+    gl.disable?.(gl.BLEND);
+
+    const metrics: Gpu3dExecutionMetrics = {
+      backend: "webgl2",
+      internalScale: scale,
+      targetWidth: res.targetWidth,
+      targetHeight: res.targetHeight,
+      commandCount,
+      passCount,
+      drawCalls,
+      trianglesSubmitted,
+      texturesUploaded,
+      textureCacheHits,
+      textureCacheSize: this.pspTex3dCache.size,
+      rttCaptures,
+      rttBinds,
+      gpuMs: performance.now() - t0,
+    };
+    this.last3dMetrics = metrics;
+    return metrics;
+  }
+
+  private ensurePsp3dResources(scale: 1 | 2 | 3 | 4): PspGl3dResources {
+    const targetWidth = PSP_GU_BASE_WIDTH * scale;
+    const targetHeight = PSP_GU_BASE_HEIGHT * scale;
+
+    if (this.pspGl3d && this.pspGl3d.scale === scale) {
+      return this.pspGl3d;
+    }
+
+    if (this.pspGl3d) {
+      this.resizePsp3dTargets(this.pspGl3d, scale, targetWidth, targetHeight);
+      return this.pspGl3d;
+    }
+
+    const gl = this.gl;
+    const compiled = this.compileProgram(
+      buildPspGuGlslVertexSource(),
+      buildPspGuGlslFragmentSource(),
+    );
+    if (!compiled.ok || !compiled.program) {
+      throw new Error(`SHADER_PSP_GU GLSL compile failed: ${compiled.error ?? "unknown"}`);
+    }
+    const program = compiled.program.program;
+
+    const compiledComposite = this.compileProgram(
+      PRESENT_2D_GLSL_VERT,
+      PSP_GU_COMPOSITE_GLSL_FRAG,
+    );
+    if (!compiledComposite.ok || !compiledComposite.program) {
+      gl.deleteProgram(program);
+      throw new Error(
+        `SHADER_PSP_GU composite GLSL compile failed: ${compiledComposite.error ?? "unknown"}`,
+      );
+    }
+
+    const block0Idx = gl.getUniformBlockIndex?.(program, "PspGuUniformSlot0");
+    if (block0Idx !== undefined && block0Idx !== 0xffffffff) {
+      gl.uniformBlockBinding?.(program, block0Idx, 0);
+    }
+
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer?.();
+    const ibo = gl.createBuffer?.();
+    const uboSlot0 = gl.createBuffer?.();
+    const defaultWhiteTex = gl.createTexture();
+    const mainFbo = gl.createFramebuffer?.();
+    const colorTex = gl.createTexture();
+    const depthRb = gl.createRenderbuffer?.();
+
+    if (
+      !vao ||
+      !vbo ||
+      !ibo ||
+      !uboSlot0 ||
+      !defaultWhiteTex ||
+      !mainFbo ||
+      !colorTex ||
+      !depthRb
+    ) {
+      throw new Error("Failed to allocate WebGL2 SHADER_PSP_GU resources");
+    }
+
+    // Configure locked 64-byte vertex layout on VAO
+    gl.bindVertexArray(vao);
+    gl.bindBuffer?.(gl.ARRAY_BUFFER, vbo);
+    gl.bindBuffer?.(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.enableVertexAttribArray?.(0);
+    gl.vertexAttribPointer?.(0, 4, gl.FLOAT, false, PSP_GU_VERTEX_STRIDE_BYTES, 0);
+    gl.enableVertexAttribArray?.(1);
+    gl.vertexAttribPointer?.(1, 4, gl.FLOAT, false, PSP_GU_VERTEX_STRIDE_BYTES, 16);
+    gl.enableVertexAttribArray?.(2);
+    gl.vertexAttribPointer?.(2, 4, gl.FLOAT, false, PSP_GU_VERTEX_STRIDE_BYTES, 32);
+    gl.enableVertexAttribArray?.(3);
+    gl.vertexAttribPointer?.(3, 2, gl.FLOAT, false, PSP_GU_VERTEX_STRIDE_BYTES, 48);
+    gl.enableVertexAttribArray?.(4);
+    gl.vertexAttribPointer?.(4, 2, gl.FLOAT, false, PSP_GU_VERTEX_STRIDE_BYTES, 56);
+    gl.bindVertexArray(null);
+
+    // Initialize Slot 0 (128 B) UBO
+    gl.bindBuffer?.(gl.UNIFORM_BUFFER, uboSlot0);
+    gl.bufferData?.(
+      gl.UNIFORM_BUFFER,
+      packPspGuUniformSlot0(createDefaultPspGuSlot0(scale), this.pspSlot0Scratch),
+      gl.DYNAMIC_DRAW,
+    );
+    gl.bindBufferBase?.(gl.UNIFORM_BUFFER, 0, uboSlot0);
+
+    // 1x1 white default texture
+    this.configureTextureParams(defaultWhiteTex, gl.LINEAR);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([255, 255, 255, 255]),
+    );
+
+    const rttFbos: WebGLFramebuffer[] = [];
+    const rttTextures: WebGLTexture[] = [];
+    for (let i = 0; i < PSP_VIRTUAL_RTT_POOL_SIZE; i++) {
+      const fbo = gl.createFramebuffer?.();
+      const tex = gl.createTexture();
+      if (fbo && tex) {
+        rttFbos.push(fbo);
+        rttTextures.push(tex);
+      }
+    }
+
+    const res: PspGl3dResources = {
+      program,
+      uTex: gl.getUniformLocation(program, "u_tex"),
+      compositeProg: compiledComposite.program,
+      vao,
+      vbo,
+      ibo,
+      uboSlot0,
+      defaultWhiteTex,
+      scale,
+      targetWidth,
+      targetHeight,
+      mainFbo,
+      colorTex,
+      depthRb,
+      rttFbos,
+      rttTextures,
+    };
+
+    this.resizePsp3dTargets(res, scale, targetWidth, targetHeight);
+    this.pspGl3d = res;
+    return res;
+  }
+
+  private resizePsp3dTargets(
+    res: PspGl3dResources,
+    scale: 1 | 2 | 3 | 4,
+    width: number,
+    height: number,
+  ): void {
+    const gl = this.gl;
+    res.scale = scale;
+    res.targetWidth = width;
+    res.targetHeight = height;
+
+    this.configureTextureParams(res.colorTex, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+    gl.bindRenderbuffer?.(gl.RENDERBUFFER, res.depthRb);
+    gl.renderbufferStorage?.(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+
+    gl.bindFramebuffer?.(gl.FRAMEBUFFER, res.mainFbo);
+    gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, res.colorTex, 0);
+    gl.framebufferRenderbuffer?.(
+      gl.FRAMEBUFFER,
+      gl.DEPTH_ATTACHMENT,
+      gl.RENDERBUFFER,
+      res.depthRb,
+    );
+
+    for (let i = 0; i < res.rttTextures.length; i++) {
+      const tex = res.rttTextures[i]!;
+      const fbo = res.rttFbos[i]!;
+      this.configureTextureParams(tex, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer?.(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.framebufferRenderbuffer?.(
+        gl.FRAMEBUFFER,
+        gl.DEPTH_ATTACHMENT,
+        gl.RENDERBUFFER,
+        res.depthRb,
+      );
+    }
+
+    gl.bindFramebuffer?.(gl.FRAMEBUFFER, null);
+  }
+
+  private disposePsp3dResources(): void {
+    if (!this.pspGl3d) return;
+    const gl = this.gl;
+    gl.deleteProgram(this.pspGl3d.program);
+    gl.deleteProgram(this.pspGl3d.compositeProg.program);
+    gl.deleteVertexArray(this.pspGl3d.vao);
+    gl.deleteBuffer?.(this.pspGl3d.vbo);
+    gl.deleteBuffer?.(this.pspGl3d.ibo);
+    gl.deleteBuffer?.(this.pspGl3d.uboSlot0);
+    gl.deleteTexture(this.pspGl3d.defaultWhiteTex);
+    gl.deleteTexture(this.pspGl3d.colorTex);
+    gl.deleteRenderbuffer?.(this.pspGl3d.depthRb);
+    gl.deleteFramebuffer?.(this.pspGl3d.mainFbo);
+    for (const tex of this.pspGl3d.rttTextures) {
+      gl.deleteTexture(tex);
+    }
+    for (const fbo of this.pspGl3d.rttFbos) {
+      gl.deleteFramebuffer?.(fbo);
+    }
+    this.pspGl3d = null;
   }
 
   private compileProgram(

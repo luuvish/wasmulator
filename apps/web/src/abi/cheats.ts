@@ -16,14 +16,42 @@ function decodeGameGenieNibble(ch: string): number {
 /**
  * Parses a user cheat code into a structured CheatEntry:
  * - Raw RAM: `ADDR:VAL` (1-byte) or `ADDR:SIZE:VAL` (hex addr, size 1|2|4, hex val)
+ * - PSP CWCheat: `_L 0x0AAAAAAA 0x000000VV` (8-bit), `_L 0x1AAAAAAA 0x0000VVVV` (16-bit), `_L 0x2AAAAAAA 0xVVVVVVVV` (32-bit)
+ * - Action Replay DS (ARDS): `XXXXXXXX YYYYYYYY` (16 hex digits)
  * - NES Game Genie: 6 or 8 letters from `APZLGITYEOXUKSVN` (ROM compare-and-replace)
  * - Pro Action Replay: 8 hex digits `AAAAAAVV` or `AAAAAA:VV`
  */
 export function parseCheatCode(rawCode: string, name?: string): CheatEntry {
-  const cleaned = rawCode.trim().replace(/\s+/g, "").toUpperCase();
-  if (!cleaned) {
+  const trimmedUpper = rawCode.trim().toUpperCase();
+  if (!trimmedUpper) {
     throw new Error("Cheat code cannot be empty");
   }
+
+  // PSP CWCheat format: `_L 0x0AAAAAAA 0x000000VV` (type 0=8-bit, 1=16-bit, 2=32-bit RAM write)
+  const cwMatch = /^(?:_L\s+)?0X([0-9A-F]{8})\s+0X([0-9A-F]{8})$/.exec(trimmedUpper);
+  if (cwMatch) {
+    const cmdWord = Number.parseInt(cwMatch[1]!, 16) >>> 0;
+    const valWord = Number.parseInt(cwMatch[2]!, 16) >>> 0;
+    const op = (cmdWord >>> 28) & 0xf;
+    const addr = cmdWord & 0x0fffffff;
+    if (op === 0 || op === 1 || op === 2) {
+      const size: 1 | 2 | 4 = op === 0 ? 1 : op === 1 ? 2 : 4;
+      const mask = size === 4 ? 0xffffffff : size === 2 ? 0xffff : 0xff;
+      const normalized = `_L 0x${cwMatch[1]!} 0x${cwMatch[2]!}`;
+      return {
+        id: `cheat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: name?.trim() || `CWCheat 0x${addr.toString(16).toUpperCase().padStart(7, "0")}`,
+        code: normalized,
+        kind: "ram-write",
+        enabled: true,
+        addr: addr >>> 0,
+        size,
+        value: (valWord & mask) >>> 0,
+      };
+    }
+  }
+
+  const cleaned = trimmedUpper.replace(/\s+/g, "");
 
   // Raw format: ADDR:SIZE:VAL or ADDR:VAL
   const parts = cleaned.split(":");
@@ -146,7 +174,7 @@ export function parseCheatCode(rawCode: string, name?: string): CheatEntry {
   }
 
   throw new Error(
-    `Unrecognized cheat code '${rawCode}'. Use ADDR:VAL, ADDR:SIZE:VAL, 8-hex PAR, or 6/8-char NES Game Genie.`,
+    `Unrecognized cheat code '${rawCode}'. Use ADDR:VAL, ADDR:SIZE:VAL, PSP CWCheat (_L 0x0AAAAAAA 0x000000VV), 16-hex ARDS, 8-hex PAR, or 6/8-char NES Game Genie.`,
   );
 }
 
