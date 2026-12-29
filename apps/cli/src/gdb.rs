@@ -15,7 +15,7 @@ use wasmulator_runtime_common::CheatEngine;
 use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, DebugArgs};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
-use crate::run::allocate_framebuffer;
+use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
 use crate::test_suite::read_cpu_memory;
 
 /// Computes the 8-bit modulo-256 GDB RSP checksum over packet payload bytes.
@@ -118,18 +118,48 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, CliError> {
     Ok(out)
 }
 
-fn write_cpu_memory(
+fn read_cpu_memory_for_cpu(
+    inspector: &dyn wasmulator_core_api::DebugInspector,
+    cpu_id: u8,
+    addr: u32,
+    out: &mut [u8],
+) -> usize {
+    if cpu_id == 1 {
+        let regions = inspector.memory_regions();
+        if let Some(r) = regions.iter().find(|r| {
+            r.name.eq_ignore_ascii_case("arm7_bus")
+                && addr >= r.base_addr
+                && addr < r.base_addr.saturating_add(r.size)
+        }) {
+            return inspector.read_memory(r.id, addr - r.base_addr, out);
+        }
+    }
+    read_cpu_memory(inspector, addr, out)
+}
+
+fn write_cpu_memory_for_cpu(
     inspector: &mut dyn wasmulator_core_api::DebugInspector,
+    cpu_id: u8,
     addr: u32,
     data: &[u8],
 ) -> usize {
     let regions = inspector.memory_regions();
+    if cpu_id == 1 {
+        if let Some(r) = regions.iter().find(|r| {
+            r.name.eq_ignore_ascii_case("arm7_bus")
+                && addr >= r.base_addr
+                && addr < r.base_addr.saturating_add(r.size)
+        }) {
+            return inspector.write_memory(r.id, addr - r.base_addr, data);
+        }
+    }
     if let Some(r) = regions.iter().find(|r| {
         let n = r.name.to_ascii_lowercase();
         (n == "cpu"
             || n == "cpu_bus"
             || n == "bus"
             || n == "bus24"
+            || n == "arm9_bus"
             || n == "system"
             || n == "slots")
             && addr >= r.base_addr
@@ -186,6 +216,28 @@ pub const W65816_GDB_REGS: &[(&str, u8)] = &[
     ("E", 8),
 ];
 
+/// Canonical GDB Remote Serial Protocol ARM32 register mapping (`SystemId::Nds`, ARM946E-S & ARM7TDMI):
+/// `R0..R12`, `SP` (`R13`), `LR` (`R14`), `PC` (`R15`), and `CPSR` = 17 × 32-bit = 68 bytes (136 hex chars).
+pub const ARM32_GDB_REGS: &[(&str, u8)] = &[
+    ("R0", 32),
+    ("R1", 32),
+    ("R2", 32),
+    ("R3", 32),
+    ("R4", 32),
+    ("R5", 32),
+    ("R6", 32),
+    ("R7", 32),
+    ("R8", 32),
+    ("R9", 32),
+    ("R10", 32),
+    ("R11", 32),
+    ("R12", 32),
+    ("SP", 32),
+    ("LR", 32),
+    ("PC", 32),
+    ("CPSR", 32),
+];
+
 /// Resolves the ordered `(name, bits, value)` GDB RSP register list for `system`.
 fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String, u8, u32)> {
     match system {
@@ -211,6 +263,17 @@ fn gdb_register_entries(system: SystemId, regs: &[RegisterEntry]) -> Vec<(String
                 (name.to_string(), bits, value)
             })
             .collect(),
+        SystemId::Nds => ARM32_GDB_REGS
+            .iter()
+            .map(|&(name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (name.to_string(), bits, value)
+            })
+            .collect(),
         _ => regs
             .iter()
             .map(|r| (r.name.to_string(), r.bits, r.value))
@@ -226,9 +289,15 @@ fn build_target_xml(system: SystemId, entries: &[(String, u8, u32)]) -> String {
     match system {
         SystemId::Msx => xml.push_str("<architecture>z80</architecture>"),
         SystemId::Snes => xml.push_str("<architecture>w65816</architecture>"),
+        SystemId::Nds => xml.push_str("<architecture>arm</architecture>"),
         _ => {}
     }
-    xml.push_str("<feature name=\"org.wasmulator.cpu\">");
+    let feature_name = if system == SystemId::Nds {
+        "org.gnu.gdb.arm.core"
+    } else {
+        "org.wasmulator.cpu"
+    };
+    xml.push_str(&format!("<feature name=\"{feature_name}\">"));
     for (idx, (name, bits, _)) in entries.iter().enumerate() {
         let lower = name.to_ascii_lowercase().replace('\'', "_alt");
         let type_attr = if lower == "pc" {
@@ -257,8 +326,10 @@ pub enum RspAction {
 
 /// Stateful clean-room GDB RSP session backed by any [`Machine`] implementing [`DebugInspector`].
 pub struct GdbSession {
-    /// Maps `(BreakpointKind, addr)` -> inspector breakpoint ID so `z0..z4` clears cleanly.
-    breakpoints: HashMap<(u8, u32), u32>,
+    /// Active target CPU index (`0` = primary CPU / ARM9, `1` = secondary CPU / ARM7).
+    selected_cpu: u8,
+    /// Maps `(cpu_id, BreakpointKind code, addr)` -> inspector breakpoint ID so `z0..z4` clears cleanly.
+    breakpoints: HashMap<(u8, u8, u32), u32>,
 }
 
 impl Default for GdbSession {
@@ -270,8 +341,14 @@ impl Default for GdbSession {
 impl GdbSession {
     pub fn new() -> Self {
         Self {
+            selected_cpu: 0,
             breakpoints: HashMap::new(),
         }
+    }
+
+    /// Returns the currently selected GDB thread's target CPU index (`0` = primary/ARM9, `1` = ARM7).
+    pub const fn selected_cpu(&self) -> u8 {
+        self.selected_cpu
     }
 
     /// Processes a single unframed RSP command payload and returns the reply / control action.
@@ -302,7 +379,7 @@ impl GdbSession {
             ) else {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
-            let entries = gdb_register_entries(system, &insp.read_registers(0));
+            let entries = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
             let xml = build_target_xml(system, &entries);
             let bytes = xml.as_bytes();
             if offset >= bytes.len() {
@@ -317,16 +394,48 @@ impl GdbSession {
             return Ok(RspAction::Reply(String::from("1")));
         }
         if cmd == "qC" {
-            return Ok(RspAction::Reply(String::from("QC1")));
+            return Ok(RspAction::Reply(format!("QC{:x}", self.selected_cpu + 1)));
         }
         if cmd == "qfThreadInfo" {
-            return Ok(RspAction::Reply(String::from("m1")));
+            let count = machine
+                .inspector()
+                .map(|i| i.cpu_count().max(1))
+                .unwrap_or(1);
+            let ids: Vec<String> = (1..=count).map(|id| format!("{id:x}")).collect();
+            return Ok(RspAction::Reply(format!("m{}", ids.join(","))));
         }
         if cmd == "qsThreadInfo" {
             return Ok(RspAction::Reply(String::from("l")));
         }
-        if cmd.starts_with("Hg") || cmd.starts_with("Hc") {
-            return Ok(RspAction::Reply(String::from("OK")));
+        if let Some(tid_str) = cmd.strip_prefix('T') {
+            let count = machine
+                .inspector()
+                .map(|i| i.cpu_count().max(1))
+                .unwrap_or(1);
+            if let Ok(tid) = u8::from_str_radix(tid_str.trim(), 16) {
+                if tid >= 1 && tid <= count {
+                    return Ok(RspAction::Reply(String::from("OK")));
+                }
+            }
+            return Ok(RspAction::Reply(String::from("E01")));
+        }
+        if let Some(tid_str) = cmd.strip_prefix("Hg").or_else(|| cmd.strip_prefix("Hc")) {
+            let trimmed = tid_str.trim();
+            if trimmed == "-1" || trimmed == "0" {
+                self.selected_cpu = 0;
+                return Ok(RspAction::Reply(String::from("OK")));
+            }
+            let count = machine
+                .inspector()
+                .map(|i| i.cpu_count().max(1))
+                .unwrap_or(1);
+            if let Ok(tid) = u8::from_str_radix(trimmed, 16) {
+                if tid >= 1 && tid <= count {
+                    self.selected_cpu = tid - 1;
+                    return Ok(RspAction::Reply(String::from("OK")));
+                }
+            }
+            return Ok(RspAction::Reply(String::from("E01")));
         }
         if cmd == "D" {
             return Ok(RspAction::Detach(String::from("OK")));
@@ -341,7 +450,7 @@ impl GdbSession {
             let Some(insp) = machine.inspector() else {
                 return Ok(RspAction::Reply(String::from("E01")));
             };
-            let regs = gdb_register_entries(system, &insp.read_registers(0));
+            let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
             let mut hex = String::new();
             for (_name, bits, value) in regs {
                 let nbytes = ((bits as usize).max(8)).div_ceil(8).min(4);
@@ -361,7 +470,7 @@ impl GdbSession {
                 Ok(b) => b,
                 Err(_) => return Ok(RspAction::Reply(String::from("E02"))),
             };
-            let regs = gdb_register_entries(system, &insp.read_registers(0));
+            let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
             let mut offset = 0usize;
             for (name, bits, _) in regs {
                 let nbytes = ((bits as usize).max(8)).div_ceil(8).min(4);
@@ -371,7 +480,7 @@ impl GdbSession {
                 let mut val_bytes = [0u8; 4];
                 val_bytes[..nbytes].copy_from_slice(&bytes[offset..offset + nbytes]);
                 let val = u32::from_le_bytes(val_bytes);
-                insp.write_register(0, &name, val);
+                insp.write_register(self.selected_cpu, &name, val);
                 offset += nbytes;
             }
             return Ok(RspAction::Reply(String::from("OK")));
@@ -386,7 +495,7 @@ impl GdbSession {
             let Ok(idx) = usize::from_str_radix(idx_hex, 16) else {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
-            let regs = gdb_register_entries(system, &insp.read_registers(0));
+            let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
             if let Some((_, bits, value)) = regs.get(idx) {
                 let nbytes = ((*bits as usize).max(8)).div_ceil(8).min(4);
                 let le = value.to_le_bytes();
@@ -410,13 +519,13 @@ impl GdbSession {
             let Ok(bytes) = hex_to_bytes(val_hex) else {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
-            let regs = gdb_register_entries(system, &insp.read_registers(0));
+            let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
             if let Some((name, _, _)) = regs.get(idx) {
                 let mut le = [0u8; 4];
                 let n = bytes.len().min(4);
                 le[..n].copy_from_slice(&bytes[..n]);
                 let val = u32::from_le_bytes(le);
-                if insp.write_register(0, name, val) {
+                if insp.write_register(self.selected_cpu, name, val) {
                     return Ok(RspAction::Reply(String::from("OK")));
                 }
             }
@@ -439,7 +548,7 @@ impl GdbSession {
             };
             let capped = len.min(2048);
             let mut buf = vec![0u8; capped];
-            let read = read_cpu_memory(insp, addr, &mut buf);
+            let read = read_cpu_memory_for_cpu(insp, self.selected_cpu, addr, &mut buf);
             return Ok(RspAction::Reply(bytes_to_hex_lower(&buf[..read])));
         }
 
@@ -460,7 +569,7 @@ impl GdbSession {
             let Ok(data) = hex_to_bytes(hex_data) else {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
-            let written = write_cpu_memory(insp, addr, &data);
+            let written = write_cpu_memory_for_cpu(insp, self.selected_cpu, addr, &data);
             if written == data.len() {
                 return Ok(RspAction::Reply(String::from("OK")));
             }
@@ -469,22 +578,31 @@ impl GdbSession {
 
         // Single step (`s` or `s<addr>`)
         if cmd == "s" || cmd.starts_with('s') {
-            let system = machine.descriptor().id;
+            let desc = machine.descriptor();
+            let system = desc.id;
             if cmd.len() > 1 {
                 let raw_addr = &cmd[1..];
                 if let Ok(addr) = u32::from_str_radix(raw_addr, 16) {
                     if let Some(insp) = machine.inspector() {
-                        if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
-                            insp.write_register(0, "PBR", (addr >> 16) & 0xFF);
+                        if system == SystemId::Nds || system == SystemId::Psp {
+                            insp.write_register(self.selected_cpu, "PC", addr);
+                        } else {
+                            if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
+                                insp.write_register(self.selected_cpu, "PBR", (addr >> 16) & 0xFF);
+                            }
+                            insp.write_register(self.selected_cpu, "PC", addr & 0xFFFF);
                         }
-                        insp.write_register(0, "PC", addr & 0xFFFF);
                     }
                 }
             }
-            let mut fb = allocate_framebuffer(machine.descriptor());
+            let mut fb = allocate_framebuffer(desc);
+            let mut gpu_cmds = allocate_gpu_command_buffer(desc);
             let mut audio = NullAudioSink::new();
             let input = InputFrame::neutral();
             let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+            if let Some(gpu) = gpu_cmds.as_mut() {
+                ctx = ctx.with_gpu_commands(gpu);
+            }
             machine.step_instruction(&mut ctx, None)?;
             return Ok(RspAction::Reply(String::from("S05")));
         }
@@ -496,10 +614,14 @@ impl GdbSession {
                 let raw_addr = &cmd[1..];
                 if let Ok(addr) = u32::from_str_radix(raw_addr, 16) {
                     if let Some(insp) = machine.inspector() {
-                        if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
-                            insp.write_register(0, "PBR", (addr >> 16) & 0xFF);
+                        if system == SystemId::Nds || system == SystemId::Psp {
+                            insp.write_register(self.selected_cpu, "PC", addr);
+                        } else {
+                            if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
+                                insp.write_register(self.selected_cpu, "PBR", (addr >> 16) & 0xFF);
+                            }
+                            insp.write_register(self.selected_cpu, "PC", addr & 0xFFFF);
                         }
-                        insp.write_register(0, "PC", addr & 0xFFFF);
                     }
                 }
             }
@@ -521,8 +643,8 @@ impl GdbSession {
                         _ => return Ok(RspAction::Reply(String::new())),
                     };
                     if let Some(insp) = machine.inspector() {
-                        let id = insp.set_breakpoint(0, addr, kind);
-                        self.breakpoints.insert((tp, addr), id);
+                        let id = insp.set_breakpoint(self.selected_cpu, addr, kind);
+                        self.breakpoints.insert((self.selected_cpu, tp, addr), id);
                         return Ok(RspAction::Reply(String::from("OK")));
                     }
                     return Ok(RspAction::Reply(String::from("E01")));
@@ -538,7 +660,7 @@ impl GdbSession {
                 if let (Ok(tp), Ok(addr)) =
                     (parts[0].parse::<u8>(), u32::from_str_radix(parts[1], 16))
                 {
-                    if let Some(id) = self.breakpoints.remove(&(tp, addr)) {
+                    if let Some(id) = self.breakpoints.remove(&(self.selected_cpu, tp, addr)) {
                         if let Some(insp) = machine.inspector() {
                             insp.clear_breakpoint(id);
                         }
@@ -660,7 +782,9 @@ where
     F: FnMut(&mut R) -> bool,
 {
     let mut session = GdbSession::new();
-    let mut fb = allocate_framebuffer(machine.descriptor());
+    let desc = machine.descriptor();
+    let mut fb = allocate_framebuffer(desc);
+    let mut gpu_cmds = allocate_gpu_command_buffer(desc);
     let mut audio = NullAudioSink::new();
     let input = InputFrame::neutral();
 
@@ -680,6 +804,9 @@ where
                     for _ in 0..256 {
                         let mut ctx = FrameContext::new(&input, &mut fb, &mut audio)
                             .with_present_video(false);
+                        if let Some(gpu) = gpu_cmds.as_mut() {
+                            ctx = ctx.with_gpu_commands(gpu);
+                        }
                         let st = machine.step_instruction(&mut ctx, None)?;
                         if st.hit_breakpoint.is_some() {
                             hit = true;
@@ -716,14 +843,17 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<(), CliError> {
-    let mut fb = allocate_framebuffer(machine.descriptor());
+    let desc = machine.descriptor();
+    let mut fb = allocate_framebuffer(desc);
+    let mut gpu_cmds = allocate_gpu_command_buffer(desc);
     let mut audio = NullAudioSink::new();
     let input = InputFrame::neutral();
+    let mut selected_cpu = 0u8;
 
     writeln!(
         writer,
         "wasmulator interactive debugger ({}). Type 'help' for commands.",
-        machine.descriptor().display_name
+        desc.display_name
     )?;
 
     let mut line = String::new();
@@ -739,12 +869,43 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
             continue;
         };
 
+        let sys_id = machine.descriptor().id;
+        let default_addr_w = |addr: u32| -> usize {
+            if sys_id == SystemId::Nds || sys_id == SystemId::Psp || addr > 0x00FF_FFFF {
+                8
+            } else if sys_id == SystemId::Snes || addr > 0xFFFF {
+                6
+            } else {
+                4
+            }
+        };
+
         match cmd {
             "h" | "help" => {
                 writeln!(
                     writer,
-                    "Commands:\n  s|step [N]           Step N instructions (default 1)\n  f|frame [N]          Run N video frames (default 1)\n  c|cont [max_steps]   Continue until breakpoint (default 100000)\n  r|regs               Print CPU registers\n  d|disasm [addr] [N]  Disassemble N instructions\n  x|mem <addr> [len]   Hex dump CPU memory\n  b|break <addr>       Add execute breakpoint (hex)\n  del <id>             Clear breakpoint by ID\n  bp                   List active breakpoints\n  video                Show VideoDebugSnapshot summary\n  reset                Soft reset machine\n  q|quit               Exit debugger"
+                    "Commands:\n  s|step [N]           Step N instructions (default 1)\n  f|frame [N]          Run N video frames (default 1)\n  c|cont [max_steps]   Continue until breakpoint (default 100000)\n  cpu [id]             Select or print active CPU (e.g. 0=ARM9, 1=ARM7 on NDS)\n  r|regs               Print CPU registers\n  d|disasm [addr] [N]  Disassemble N instructions\n  x|mem <addr> [len]   Hex dump CPU memory\n  b|break <addr>       Add execute breakpoint (hex)\n  del <id>             Clear breakpoint by ID\n  bp                   List active breakpoints\n  video                Show VideoDebugSnapshot summary\n  reset                Soft reset machine\n  q|quit               Exit debugger"
                 )?;
+            }
+            "cpu" => {
+                let count = machine
+                    .inspector()
+                    .map(|i| i.cpu_count().max(1))
+                    .unwrap_or(1);
+                if let Some(arg) = tokens.get(1) {
+                    if let Ok(cid) = arg.parse::<u8>() {
+                        if cid < count {
+                            selected_cpu = cid;
+                            writeln!(writer, "Selected CPU #{selected_cpu} (of {count})")?;
+                        } else {
+                            writeln!(writer, "Invalid CPU id {cid} (available: 0..{count})")?;
+                        }
+                    } else {
+                        writeln!(writer, "Usage: cpu [0..{}]", count.saturating_sub(1))?;
+                    }
+                } else {
+                    writeln!(writer, "Active CPU: #{selected_cpu} (of {count})")?;
+                }
             }
             "s" | "step" => {
                 let n = tokens
@@ -756,6 +917,9 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                 for _ in 0..n {
                     let mut ctx =
                         FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+                    if let Some(gpu) = gpu_cmds.as_mut() {
+                        ctx = ctx.with_gpu_commands(gpu);
+                    }
                     let st = machine.step_instruction(&mut ctx, None)?;
                     total_cyc += st.cycles_executed as u64;
                     if st.hit_breakpoint.is_some() {
@@ -776,7 +940,13 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                 let mut last_frame = 0u64;
                 for _ in 0..n {
                     fb.begin_frame();
+                    if let Some(gpu) = gpu_cmds.as_mut() {
+                        gpu.clear();
+                    }
                     let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+                    if let Some(gpu) = gpu_cmds.as_mut() {
+                        ctx = ctx.with_gpu_commands(gpu);
+                    }
                     let st = machine.run_frame(&mut ctx)?;
                     last_frame = st.frame_number;
                 }
@@ -792,6 +962,9 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                 for _ in 0..limit {
                     let mut ctx =
                         FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+                    if let Some(gpu) = gpu_cmds.as_mut() {
+                        ctx = ctx.with_gpu_commands(gpu);
+                    }
                     let st = machine.step_instruction(&mut ctx, None)?;
                     ran += 1;
                     if st.hit_breakpoint.is_some() {
@@ -804,7 +977,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
             "r" | "regs" => {
                 if let Some(insp) = machine.inspector() {
                     let parts: Vec<String> = insp
-                        .read_registers(0)
+                        .read_registers(selected_cpu)
                         .into_iter()
                         .map(|r| {
                             let width = ((r.bits as usize).max(4)).div_ceil(4);
@@ -817,10 +990,10 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                 }
             }
             "d" | "disasm" => {
-                let is_24bit = machine.descriptor().id == SystemId::Snes;
+                let is_24bit = sys_id == SystemId::Snes;
                 if let Some(insp) = machine.inspector() {
-                    let regs = insp.read_registers(0);
-                    let pc16 = regs
+                    let regs = insp.read_registers(selected_cpu);
+                    let pc_raw = regs
                         .iter()
                         .find(|r| r.name.eq_ignore_ascii_case("PC"))
                         .map(|r| r.value)
@@ -830,7 +1003,11 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         .find(|r| r.name.eq_ignore_ascii_case("PBR"))
                         .map(|r| r.value & 0xFF)
                         .unwrap_or(0);
-                    let default_pc = if is_24bit { (pbr << 16) | pc16 } else { pc16 };
+                    let default_pc = if is_24bit {
+                        (pbr << 16) | pc_raw
+                    } else {
+                        pc_raw
+                    };
                     let addr = tokens
                         .get(1)
                         .and_then(|t| parse_hex_addr(t))
@@ -839,8 +1016,8 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         .get(2)
                         .and_then(|t| t.parse::<usize>().ok())
                         .unwrap_or(8);
-                    let addr_w = if is_24bit || addr > 0xFFFF { 6 } else { 4 };
-                    for dl in insp.disassemble(0, addr, count) {
+                    let addr_w = default_addr_w(addr);
+                    for dl in insp.disassemble(selected_cpu, addr, count) {
                         let bytes: Vec<String> = dl.bytes[..dl.byte_len as usize]
                             .iter()
                             .map(|b| format!("{b:02X}"))
@@ -856,7 +1033,6 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                 }
             }
             "x" | "mem" => {
-                let is_24bit = machine.descriptor().id == SystemId::Snes;
                 if let (Some(insp), Some(addr)) = (
                     machine.inspector(),
                     tokens.get(1).and_then(|t| parse_hex_addr(t)),
@@ -867,8 +1043,8 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         .unwrap_or(64)
                         .min(512);
                     let mut buf = vec![0u8; len];
-                    let n = read_cpu_memory(insp, addr, &mut buf);
-                    let addr_w = if is_24bit || addr > 0xFFFF { 6 } else { 4 };
+                    let n = read_cpu_memory_for_cpu(insp, selected_cpu, addr, &mut buf);
+                    let addr_w = default_addr_w(addr);
                     for (row_idx, chunk) in buf[..n].chunks(16).enumerate() {
                         let row_addr = addr + (row_idx * 16) as u32;
                         let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
@@ -893,13 +1069,12 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                 }
             }
             "b" | "break" => {
-                let is_24bit = machine.descriptor().id == SystemId::Snes;
                 if let (Some(insp), Some(addr)) = (
                     machine.inspector(),
                     tokens.get(1).and_then(|t| parse_hex_addr(t)),
                 ) {
-                    let id = insp.set_breakpoint(0, addr, BreakpointKind::Execute);
-                    let addr_w = if is_24bit || addr > 0xFFFF { 6 } else { 4 };
+                    let id = insp.set_breakpoint(selected_cpu, addr, BreakpointKind::Execute);
+                    let addr_w = default_addr_w(addr);
                     writeln!(writer, "Breakpoint #{id} set at ${addr:0addr_w$X}")?;
                 } else {
                     writeln!(writer, "Usage: break <hex_addr>")?;
@@ -921,9 +1096,10 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         writeln!(writer, "(no breakpoints)")?;
                     } else {
                         for bp in bps {
+                            let addr_w = default_addr_w(bp.addr);
                             writeln!(
                                 writer,
-                                "  #{} cpu={} ${:04X} {:?} enabled={}",
+                                "  #{} cpu={} ${:0addr_w$X} {:?} enabled={}",
                                 bp.id, bp.cpu_id, bp.addr, bp.kind, bp.enabled
                             )?;
                         }
@@ -999,6 +1175,8 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         snes_pseudo_hires: args.snes_pseudo_hires,
         snes_deinterlace: args.snes_deinterlace.clone(),
         snes_mouse_port: args.snes_mouse_port,
+        nds_3d_scale: args.nds_3d_scale,
+        nds_lcd_correction: args.nds_lcd_correction,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -1350,5 +1528,123 @@ mod tests {
         let mut out = Vec::new();
         serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
         assert_eq!(machine.cpu().pc24(), 0x00_8003);
+    }
+
+    #[test]
+    fn gdb_session_handles_arm32_nds_dual_cpu_xml_32bit_mem_and_breakpoints() {
+        use crate::factory::build_nds_bench_smoke_rom;
+        use wasmulator_nds::NdsMachine;
+
+        let mut machine = NdsMachine::new();
+        machine.load_rom_bytes(build_nds_bench_smoke_rom()).unwrap();
+
+        let mut session = GdbSession::new();
+
+        // qfThreadInfo advertises both ARM9 (thread 1) and ARM7 (thread 2)
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1,2"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "qC").unwrap(),
+            RspAction::Reply(String::from("QC1"))
+        );
+
+        // target.xml advertises ARM32 architecture and all 17 ARM core registers (`r0..r12, sp, lr, pc, cpsr`)
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,1000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>arm</architecture>"));
+        for reg in [
+            "name=\"r0\" bitsize=\"32\" regnum=\"0\"",
+            "name=\"r12\" bitsize=\"32\" regnum=\"12\"",
+            "name=\"sp\" bitsize=\"32\" regnum=\"13\"",
+            "name=\"lr\" bitsize=\"32\" regnum=\"14\"",
+            "name=\"pc\" bitsize=\"32\" regnum=\"15\"",
+            "name=\"cpsr\" bitsize=\"32\" regnum=\"16\"",
+        ] {
+            assert!(xml.contains(reg), "target.xml missing {reg}");
+        }
+
+        // `g` returns 17 * 4 = 68 bytes = 136 hex chars
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 136);
+
+        // Read ARM9 PC (`pf` -> 0x0200_0000 LE = 00000002), write ARM9 R0 (`P0=...`)
+        assert_eq!(
+            session.handle_command(&mut machine, "pf").unwrap(),
+            RspAction::Reply(String::from("00000002"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "P0=78563412").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.arm9().reg(0), 0x1234_5678);
+
+        // Switch thread to ARM7 (`Hg2`): read ARM7 PC (`pf` -> 0x0238_0000 LE = 00003802) & write R1
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg2").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "qC").unwrap(),
+            RspAction::Reply(String::from("QC2"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "pf").unwrap(),
+            RspAction::Reply(String::from("00003802"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "P1=efbeadde").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.arm7().reg(1), 0xDEAD_BEEF);
+
+        // Switch back to ARM9 (`Hg1`) and test 32-bit MAIN_RAM / ARM9_BUS R/W
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M02100100,4:cafebabe")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m02100100,4").unwrap(),
+            RspAction::Reply(String::from("cafebabe"))
+        );
+
+        // Single-step advances ARM9 PC from 0x0200_0000 -> 0x0200_0004
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.arm9().pc(), 0x0200_0004);
+
+        // 32-bit execute breakpoint at 0x0200_000C + continue hits cleanly
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "Z0,0200000c,4")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let mut wire = Vec::new();
+        for cmd in ["c", "pf", "z0,0200000c,4", "D"] {
+            wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+        let mut reader = Cursor::new(wire);
+        let mut out = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
+        assert_eq!(machine.arm9().pc(), 0x0200_000C);
     }
 }

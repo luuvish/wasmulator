@@ -29,8 +29,17 @@ pub fn dispatch(cli: Cli, factory: &dyn MachineFactory) -> Result<(), CliError> 
                 .final_frame_hash
                 .map(|h| format!("{h:016x}"))
                 .unwrap_or_else(|| String::from("none"));
+            let gpu_suffix = report
+                .final_gpu_hash
+                .map(|h| {
+                    format!(
+                        " gpu_xxhash64={h:016x} gpu_bytes={}",
+                        report.gpu_command_bytes
+                    )
+                })
+                .unwrap_or_default();
             println!(
-                "RUN [{}]: frames={} cycles={} instrs={} frame_xxhash64={} audio_frames={} trace_lines={}",
+                "RUN [{}]: frames={} cycles={} instrs={} frame_xxhash64={}{gpu_suffix} audio_frames={} trace_lines={}",
                 report.system,
                 report.frames_executed,
                 report.total_cycles,

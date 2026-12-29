@@ -8,16 +8,17 @@ use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
     FrameContext, InputFrame, Machine, MemoryBlockStorage, NullAudioSink, SystemId,
 };
-use wasmulator_runtime_common::xxhash64;
+use wasmulator_nds::profile::media_slots as nds_media_slots;
 use wasmulator_snes::profile::media_slots as snes_media_slots;
 
 use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, BenchArgs};
 use crate::error::CliError;
 use crate::factory::{
-    build_snes_bench_smoke_rom, mount_launch_assets, normalize_firmware_slot_id,
-    open_growable_save_storage, MachineFactory, MachineLaunchConfig,
+    build_nds_bench_smoke_rom, build_snes_bench_smoke_rom, mount_launch_assets,
+    normalize_firmware_slot_id, open_growable_save_storage, MachineFactory, MachineLaunchConfig,
 };
-use crate::run::allocate_framebuffer;
+use crate::media_io::hash_framebuffer;
+use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
 
 /// Structured benchmark output schema compatible with `.github/workflows/ci.yml`'s
 /// realtime throughput and regression gates.
@@ -87,18 +88,26 @@ pub fn execute_bench(
         snes_pseudo_hires: args.snes_pseudo_hires,
         snes_deinterlace: args.snes_deinterlace.clone(),
         snes_mouse_port: args.snes_mouse_port,
+        nds_3d_scale: args.nds_3d_scale,
+        nds_lcd_correction: args.nds_lcd_correction,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
 
-    // Support `wasmulator bench --system snes` without requiring an external ROM path by
-    // mounting a clean-room synthetic LoROM smoke ROM exercising 65816 + GDMA + PPU + NMI.
+    // Support `wasmulator bench --system snes` and `wasmulator bench --system nds` without
+    // requiring an external ROM path by mounting clean-room synthetic homebrew smoke ROMs.
     let use_snes_smoke = system == SystemId::Snes
         && config.media_path.is_none()
         && !config
             .extra_media_slots
             .iter()
             .any(|&(slot, _)| slot == snes_media_slots::CARTRIDGE);
+    let use_nds_smoke = system == SystemId::Nds
+        && config.media_path.is_none()
+        && !config
+            .extra_media_slots
+            .iter()
+            .any(|&(slot, _)| slot == nds_media_slots::GAME_CARD);
 
     let media_label = if use_snes_smoke {
         for (raw_slot_id, path) in &config.bios_slots {
@@ -119,6 +128,25 @@ pub fn execute_bench(
             }
         }
         String::from("snes-synthetic-smoke.sfc")
+    } else if use_nds_smoke {
+        for (raw_slot_id, path) in &config.bios_slots {
+            let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
+            let data = fs::read(path)?;
+            machine.mount_firmware(&slot_id, data)?;
+        }
+        machine.mount_media(
+            nds_media_slots::GAME_CARD,
+            Box::new(MemoryBlockStorage::new_read_only(
+                build_nds_bench_smoke_rom(),
+            )),
+        )?;
+        for (slot_id, path) in &config.extra_media_slots {
+            if *slot_id == nds_media_slots::SAVE_BACKUP {
+                let store = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(*slot_id, store)?;
+            }
+        }
+        String::from("nds-synthetic-smoke.nds")
     } else {
         mount_launch_assets(&mut *machine, &config)?;
         config.media_display_label()
@@ -154,12 +182,19 @@ pub fn bench_machine(
     }
     let desc = machine.descriptor();
     let mut fb = allocate_framebuffer(desc);
+    let mut gpu_cmds = allocate_gpu_command_buffer(desc);
     let mut audio = NullAudioSink::new();
     let input = InputFrame::neutral();
 
     for _ in 0..warmup {
         fb.begin_frame();
+        if let Some(gpu) = gpu_cmds.as_mut() {
+            gpu.clear();
+        }
         let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(true);
+        if let Some(gpu) = gpu_cmds.as_mut() {
+            ctx = ctx.with_gpu_commands(gpu);
+        }
         machine.run_frame(&mut ctx)?;
     }
 
@@ -168,7 +203,13 @@ pub fn bench_machine(
     for _ in 0..frames {
         let t0 = Instant::now();
         fb.begin_frame();
+        if let Some(gpu) = gpu_cmds.as_mut() {
+            gpu.clear();
+        }
         let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(true);
+        if let Some(gpu) = gpu_cmds.as_mut() {
+            ctx = ctx.with_gpu_commands(gpu);
+        }
         machine.run_frame(&mut ctx)?;
         samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -181,10 +222,7 @@ pub fn bench_machine(
     let fps = (frames as f64) / total_secs;
     let native_fps = desc.native_fps();
     let realtime_multiplier = fps / native_fps;
-    let final_hash = fb
-        .presented_pixels(0)
-        .map(|px| xxhash64(px, 0))
-        .unwrap_or(0);
+    let final_hash = hash_framebuffer(&fb).unwrap_or(0);
 
     Ok(BenchReport {
         system: desc.id.as_str().to_string(),
@@ -253,6 +291,27 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "snes");
         assert_eq!(report.media, "snes-synthetic-smoke.sfc");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[test]
+    fn execute_bench_nds_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("nds")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "nds");
+        assert_eq!(report.media, "nds-synthetic-smoke.nds");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

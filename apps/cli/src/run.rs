@@ -6,8 +6,9 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use wasmulator_core_api::{
-    CpuTraceRecord, DebugProbe, FrameContext, InputFrame, Machine, NullAudioSink, OwnedFramebuffer,
-    SystemDescriptor, SystemId, VecAudioSink, CANONICAL_SAMPLE_RATE_HZ,
+    AudioSink, CpuTraceRecord, DebugProbe, FrameContext, FrameStats, GpuCommandBuffer, InputFrame,
+    Machine, NullAudioSink, OwnedFramebuffer, StepStats, SystemDescriptor, SystemId, VecAudioSink,
+    CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_runtime_common::{
     decode_wmlt, export_jsonl, import_jsonl, xxhash64, CheatEngine, WmovMovie, WmovPlayer,
@@ -17,7 +18,9 @@ use wasmulator_runtime_common::{
 use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, RunArgs};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
-use crate::media_io::{surface_to_rgba, write_rgba_png, write_wav_stereo_pcm16};
+use crate::media_io::{
+    framebuffer_to_rgba, hash_framebuffer, write_rgba_png, write_wav_stereo_pcm16,
+};
 
 /// Summary metrics returned by [`run_machine`].
 #[derive(Clone, Debug)]
@@ -27,6 +30,8 @@ pub struct RunReport {
     pub total_cycles: u64,
     pub total_instructions: u64,
     pub final_frame_hash: Option<u64>,
+    pub final_gpu_hash: Option<u64>,
+    pub gpu_command_bytes: u32,
     pub audio_frames_captured: usize,
     pub trace_records_written: u64,
 }
@@ -40,6 +45,15 @@ pub fn allocate_framebuffer(desc: &SystemDescriptor) -> OwnedFramebuffer {
             (d0.max_width.max(1), d0.max_height.max(1)),
             (d1.max_width.max(1), d1.max_height.max(1)),
         ),
+    }
+}
+
+/// Allocates a reusable [`GpuCommandBuffer`] when `desc.supports_gpu_3d` is `true`.
+pub fn allocate_gpu_command_buffer(desc: &SystemDescriptor) -> Option<GpuCommandBuffer> {
+    if desc.supports_gpu_3d {
+        Some(GpuCommandBuffer::with_capacity(65_536))
+    } else {
+        None
     }
 }
 
@@ -218,12 +232,45 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         snes_pseudo_hires: args.snes_pseudo_hires,
         snes_deinterlace: args.snes_deinterlace.clone(),
         snes_mouse_port: args.snes_mouse_port,
+        nds_3d_scale: args.nds_3d_scale,
+        nds_lcd_correction: args.nds_lcd_correction,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
     mount_launch_assets(&mut *machine, &config)?;
     let cheats = parse_cheat_specs(system, &args.cheats)?;
     run_machine(&mut *machine, args, &cheats)
+}
+
+fn run_frame_with_context(
+    machine: &mut dyn Machine,
+    input: &InputFrame,
+    fb: &mut OwnedFramebuffer,
+    audio: &mut dyn AudioSink,
+    gpu_cmds: Option<&mut GpuCommandBuffer>,
+    present_video: bool,
+) -> Result<FrameStats, CliError> {
+    let mut ctx = FrameContext::new(input, fb, audio).with_present_video(present_video);
+    if let Some(gpu) = gpu_cmds {
+        ctx = ctx.with_gpu_commands(gpu);
+    }
+    Ok(machine.run_frame(&mut ctx)?)
+}
+
+fn step_instruction_with_context(
+    machine: &mut dyn Machine,
+    input: &InputFrame,
+    fb: &mut OwnedFramebuffer,
+    audio: &mut dyn AudioSink,
+    gpu_cmds: Option<&mut GpuCommandBuffer>,
+    present_video: bool,
+    probe: Option<&mut dyn DebugProbe>,
+) -> Result<StepStats, CliError> {
+    let mut ctx = FrameContext::new(input, fb, audio).with_present_video(present_video);
+    if let Some(gpu) = gpu_cmds {
+        ctx = ctx.with_gpu_commands(gpu);
+    }
+    Ok(machine.step_instruction(&mut ctx, probe)?)
 }
 
 /// Runs an already-initialized [`Machine`] according to [`RunArgs`] and [`CheatEngine`].
@@ -235,6 +282,7 @@ pub fn run_machine(
     let desc = machine.descriptor();
     let system = desc.id;
     let mut fb = allocate_framebuffer(desc);
+    let mut gpu_cmds = allocate_gpu_command_buffer(desc);
 
     let mut player = if let Some(movie_path) = &args.movie {
         let movie = load_movie_file(movie_path)?;
@@ -305,6 +353,9 @@ pub fn run_machine(
         let is_last_frame = frame_idx + 1 == target_frames;
         let present_video = args.dump_frame.is_some() || is_last_frame;
         fb.begin_frame();
+        if let Some(gpu) = gpu_cmds.as_mut() {
+            gpu.clear();
+        }
 
         if let Some(probe) = trace_probe.as_mut() {
             // Instruction-level stepping until one video frame completes.
@@ -312,13 +363,25 @@ pub fn run_machine(
             let mut steps = 0u32;
             loop {
                 let st = if capture_audio {
-                    let mut ctx = FrameContext::new(&input, &mut fb, &mut vec_audio)
-                        .with_present_video(present_video);
-                    machine.step_instruction(&mut ctx, Some(probe))?
+                    step_instruction_with_context(
+                        machine,
+                        &input,
+                        &mut fb,
+                        &mut vec_audio,
+                        gpu_cmds.as_mut(),
+                        present_video,
+                        Some(probe),
+                    )?
                 } else {
-                    let mut ctx = FrameContext::new(&input, &mut fb, &mut null_audio)
-                        .with_present_video(present_video);
-                    machine.step_instruction(&mut ctx, Some(probe))?
+                    step_instruction_with_context(
+                        machine,
+                        &input,
+                        &mut fb,
+                        &mut null_audio,
+                        gpu_cmds.as_mut(),
+                        present_video,
+                        Some(probe),
+                    )?
                 };
                 total_cycles = total_cycles.saturating_add(st.cycles_executed as u64);
                 total_instructions =
@@ -333,13 +396,23 @@ pub fn run_machine(
             }
         } else {
             let stats = if capture_audio {
-                let mut ctx = FrameContext::new(&input, &mut fb, &mut vec_audio)
-                    .with_present_video(present_video);
-                machine.run_frame(&mut ctx)?
+                run_frame_with_context(
+                    machine,
+                    &input,
+                    &mut fb,
+                    &mut vec_audio,
+                    gpu_cmds.as_mut(),
+                    present_video,
+                )?
             } else {
-                let mut ctx = FrameContext::new(&input, &mut fb, &mut null_audio)
-                    .with_present_video(present_video);
-                machine.run_frame(&mut ctx)?
+                run_frame_with_context(
+                    machine,
+                    &input,
+                    &mut fb,
+                    &mut null_audio,
+                    gpu_cmds.as_mut(),
+                    present_video,
+                )?
             };
             total_cycles = total_cycles.saturating_add(stats.cycles_executed);
             total_instructions = total_instructions.saturating_add(stats.instructions_executed);
@@ -355,19 +428,31 @@ pub fn run_machine(
         0
     };
 
-    let final_frame_hash = fb.presented_pixels(0).map(|px| xxhash64(px, 0));
+    let final_frame_hash = hash_framebuffer(&fb);
+    let final_gpu_hash = gpu_cmds.as_ref().map(|g| xxhash64(g.as_bytes(), 0));
+    let gpu_command_bytes = gpu_cmds.as_ref().map_or(0, |g| g.len() as u32);
 
     if let Some(png_path) = &args.dump_frame {
-        let meta = fb.meta(0).ok_or_else(|| {
-            CliError::MediaCodec(String::from("no primary display metadata available"))
-        })?;
-        let raw = fb.presented_pixels(0).ok_or_else(|| {
+        let img = framebuffer_to_rgba(&fb, false)?.ok_or_else(|| {
             CliError::MediaCodec(String::from(
                 "machine did not present a video frame to dump",
             ))
         })?;
-        let img = surface_to_rgba(raw, meta.width, meta.height, meta.stride_bytes, meta.format)?;
         write_rgba_png(png_path, img.width, img.height, &img.pixels)?;
+    }
+
+    if let Some(gpu_path) = &args.dump_gpu {
+        let gpu = gpu_cmds.as_ref().ok_or_else(|| {
+            CliError::InvalidArgument(format!(
+                "--dump-gpu is only supported on 3D-capable systems (system '{system}' has supports_gpu_3d=false)"
+            ))
+        })?;
+        if let Some(parent) = gpu_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(gpu_path, gpu.as_bytes())?;
     }
 
     if let Some(wav_path) = &args.dump_audio {
@@ -386,6 +471,8 @@ pub fn run_machine(
         total_cycles,
         total_instructions,
         final_frame_hash,
+        final_gpu_hash,
+        gpu_command_bytes,
         audio_frames_captured: vec_audio.frames(),
         trace_records_written,
     })

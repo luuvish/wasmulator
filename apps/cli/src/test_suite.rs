@@ -25,7 +25,8 @@ use crate::cli::{parse_system_id, TestSuiteArgs};
 use crate::compare::parse_nestest_trace_line;
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, MachineFactory, MachineLaunchConfig};
-use crate::run::{allocate_framebuffer, load_movie_file};
+use crate::media_io::hash_framebuffer;
+use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer, load_movie_file};
 
 /// Top-level declarative test suite manifest (`tests/suites/<system>.toml`).
 #[derive(Clone, Debug, Deserialize)]
@@ -60,6 +61,10 @@ pub struct DeterminismSpec {
     pub snes_deinterlace: Option<String>,
     #[serde(default)]
     pub snes_mouse_port: Option<i8>,
+    #[serde(default)]
+    pub nds_3d_scale: Option<u8>,
+    #[serde(default)]
+    pub nds_lcd_correction: bool,
     #[serde(default)]
     pub smoke_rom: String,
     pub smoke_movie: String,
@@ -106,6 +111,10 @@ pub struct TestCaseSpec {
     pub snes_deinterlace: Option<String>,
     #[serde(default)]
     pub snes_mouse_port: Option<i8>,
+    #[serde(default)]
+    pub nds_3d_scale: Option<u8>,
+    #[serde(default)]
+    pub nds_lcd_correction: bool,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -263,6 +272,7 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
             || n == "cpu_bus"
             || n == "bus"
             || n == "bus24"
+            || n == "arm9_bus"
             || n == "system"
             || n == "slots")
             && addr >= r.base_addr
@@ -612,30 +622,52 @@ pub fn run_framebuffer_hash_case(
     expected_hash: &str,
     nametable_contains: Option<&str>,
 ) -> Result<(bool, String), CliError> {
-    let mut fb = allocate_framebuffer(machine.descriptor());
+    let desc = machine.descriptor();
+    let mut fb = allocate_framebuffer(desc);
+    let mut gpu_cmds = allocate_gpu_command_buffer(desc);
     let mut audio = NullAudioSink::new();
     let input = InputFrame::neutral();
 
     for f in 0..frames {
         fb.begin_frame();
+        if let Some(gpu) = gpu_cmds.as_mut() {
+            gpu.clear();
+        }
         let present = f + 1 == frames;
         let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(present);
+        if let Some(gpu) = gpu_cmds.as_mut() {
+            ctx = ctx.with_gpu_commands(gpu);
+        }
         machine.run_frame(&mut ctx)?;
     }
 
-    let Some(pixels) = fb.presented_pixels(0) else {
+    let Some(fb_hash) = hash_framebuffer(&fb) else {
         return Ok((
             false,
             String::from("no framebuffer presented on final frame"),
         ));
     };
-    let actual_hash = format!("{:016x}", xxhash64(pixels, 0));
+    let actual_hash = format!("{fb_hash:016x}");
+    let gpu_suffix = gpu_cmds
+        .as_ref()
+        .map(|g| {
+            format!(
+                " gpu_xxhash64={:016x} ({} cmds, {} B)",
+                xxhash64(g.as_bytes(), 0),
+                g.command_count(),
+                g.len()
+            )
+        })
+        .unwrap_or_default();
 
     if !expected_hash.trim().is_empty() {
         let matched = actual_hash.eq_ignore_ascii_case(expected_hash.trim());
         return Ok((
             matched,
-            format!("xxhash64={actual_hash} (expected {})", expected_hash.trim()),
+            format!(
+                "xxhash64={actual_hash} (expected {}){gpu_suffix}",
+                expected_hash.trim()
+            ),
         ));
     }
 
@@ -657,18 +689,24 @@ pub fn run_framebuffer_hash_case(
         return Ok((
             matched,
             format!(
-                "xxhash64={actual_hash}, nametable {} \"{needle}\" (text=\"{snippet}\")",
+                "xxhash64={actual_hash}, nametable {} \"{needle}\" (text=\"{snippet}\"){gpu_suffix}",
                 if matched { "contains" } else { "missing" }
             ),
         ));
     }
 
-    Ok((true, format!("xxhash64={actual_hash} (smoke rendered)")))
+    Ok((
+        true,
+        format!("xxhash64={actual_hash} (smoke rendered){gpu_suffix}"),
+    ))
 }
 
 /// Verifies BOTH automated determinism invariants from `docs/architecture/04-verification-and-oracle.md`:
 /// 1. SaveState split-run determinism: `hash(run(N)) == hash(load(save(N/2)) + run(N/2))`
 /// 2. Rewind round-trip determinism: `run(N)` == `run(N) -> rewind(K) -> replay(K)`
+///
+/// For dual-screen and 3D-capable systems (e.g. NDS), hashes BOTH Display 0 and Display 1 plus
+/// every post-split / post-rewind `GpuCommandBuffer` (`WGP1`) stream alongside audio & SaveState.
 pub fn run_determinism_checks(
     factory: &dyn MachineFactory,
     launch: &MachineLaunchConfig,
@@ -689,7 +727,11 @@ pub fn run_determinism_checks(
     let t0 = Instant::now();
     let mut m_full = factory.create(launch)?;
     mount_launch_assets(&mut *m_full, launch)?;
-    let mut fb_full = allocate_framebuffer(m_full.descriptor());
+    let desc = m_full.descriptor();
+    let supports_gpu_3d = desc.supports_gpu_3d;
+    let mut fb_full = allocate_framebuffer(desc);
+    let mut gpu_full = allocate_gpu_command_buffer(desc);
+    let mut gpu_full_hashes = Vec::new();
     let mut audio_full_post = VecAudioSink::with_capacity_frames(65_536);
     let mut null_audio = NullAudioSink::new();
 
@@ -697,18 +739,25 @@ pub fn run_determinism_checks(
         let inp = frame_input(f);
         fb_full.begin_frame();
         if f >= split_frame {
+            if let Some(g) = gpu_full.as_mut() {
+                g.clear();
+            }
             let mut ctx = FrameContext::new(&inp, &mut fb_full, &mut audio_full_post);
+            if let Some(g) = gpu_full.as_mut() {
+                ctx = ctx.with_gpu_commands(g);
+            }
             m_full.run_frame(&mut ctx)?;
+            if let Some(g) = gpu_full.as_ref() {
+                gpu_full_hashes.push(xxhash64(g.as_bytes(), 0));
+            }
         } else {
             let mut ctx =
                 FrameContext::new(&inp, &mut fb_full, &mut null_audio).with_present_video(false);
             m_full.run_frame(&mut ctx)?;
         }
     }
-    let full_video_hash = fb_full
-        .presented_pixels(0)
-        .map(|px| xxhash64(px, 0))
-        .unwrap_or(0);
+    let full_video_hash = hash_framebuffer(&fb_full).unwrap_or(0);
+    let full_gpu_hash = hash_u64_slice(&gpu_full_hashes);
     let full_audio_hash = hash_f32_slice(audio_full_post.samples());
     let full_state = save_machine_state(&*m_full, 1, false)?;
     let full_state_hash = xxhash64(&full_state, 0);
@@ -736,31 +785,46 @@ pub fn run_determinism_checks(
         true,
     )?;
 
+    let mut gpu_split = allocate_gpu_command_buffer(m_resumed.descriptor());
+    let mut gpu_split_hashes = Vec::new();
     let mut audio_split_post = VecAudioSink::with_capacity_frames(65_536);
     for f in split_frame..total_frames {
         let inp = frame_input(f);
         fb_split.begin_frame();
+        if let Some(g) = gpu_split.as_mut() {
+            g.clear();
+        }
         let mut ctx = FrameContext::new(&inp, &mut fb_split, &mut audio_split_post);
+        if let Some(g) = gpu_split.as_mut() {
+            ctx = ctx.with_gpu_commands(g);
+        }
         m_resumed.run_frame(&mut ctx)?;
+        if let Some(g) = gpu_split.as_ref() {
+            gpu_split_hashes.push(xxhash64(g.as_bytes(), 0));
+        }
     }
-    let split_video_hash = fb_split
-        .presented_pixels(0)
-        .map(|px| xxhash64(px, 0))
-        .unwrap_or(0);
+    let split_video_hash = hash_framebuffer(&fb_split).unwrap_or(0);
+    let split_gpu_hash = hash_u64_slice(&gpu_split_hashes);
     let split_audio_hash = hash_f32_slice(audio_split_post.samples());
     let split_final_state = save_machine_state(&*m_resumed, 1, false)?;
     let split_state_hash = xxhash64(&split_final_state, 0);
 
     let ss_pass = full_video_hash == split_video_hash
+        && full_gpu_hash == split_gpu_hash
         && full_audio_hash == split_audio_hash
         && full_state_hash == split_state_hash;
+    let ss_gpu_detail = if supports_gpu_3d {
+        format!(" gpu={full_gpu_hash:016x}/{split_gpu_hash:016x}")
+    } else {
+        String::new()
+    };
     outcomes.push(CaseOutcome {
         name: String::from("determinism-savestate-split-run"),
         required: true,
         passed: ss_pass,
         duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
         detail: format!(
-            "split={split_frame}/{total_frames}: video={full_video_hash:016x}/{split_video_hash:016x} audio={full_audio_hash:016x}/{split_audio_hash:016x} state={full_state_hash:016x}/{split_state_hash:016x}"
+            "split={split_frame}/{total_frames}: video={full_video_hash:016x}/{split_video_hash:016x}{ss_gpu_detail} audio={full_audio_hash:016x}/{split_audio_hash:016x} state={full_state_hash:016x}/{split_state_hash:016x}"
         ),
     });
 
@@ -770,6 +834,8 @@ pub fn run_determinism_checks(
     mount_launch_assets(&mut *m_rw, launch)?;
     let stride = m_rw.descriptor().default_rewind_stride.max(1);
     let mut fb_rw = allocate_framebuffer(m_rw.descriptor());
+    let mut gpu_rw = allocate_gpu_command_buffer(m_rw.descriptor());
+    let mut gpu_ref_hashes = Vec::new();
     let mut rewind = RewindBuffer::new(RewindConfig {
         enabled: true,
         stride,
@@ -786,8 +852,17 @@ pub fn run_determinism_checks(
         let inp = frame_input(f);
         fb_rw.begin_frame();
         if f >= tail_start {
+            if let Some(g) = gpu_rw.as_mut() {
+                g.clear();
+            }
             let mut ctx = FrameContext::new(&inp, &mut fb_rw, &mut audio_ref_tail);
+            if let Some(g) = gpu_rw.as_mut() {
+                ctx = ctx.with_gpu_commands(g);
+            }
             m_rw.run_frame(&mut ctx)?;
+            if let Some(g) = gpu_rw.as_ref() {
+                gpu_ref_hashes.push(xxhash64(g.as_bytes(), 0));
+            }
         } else {
             let mut ctx =
                 FrameContext::new(&inp, &mut fb_rw, &mut null_audio).with_present_video(false);
@@ -795,44 +870,67 @@ pub fn run_determinism_checks(
         }
         rewind.record_machine_frame(&mut *m_rw, f + 1, inp)?;
     }
-    let ref_rw_video = fb_rw
-        .presented_pixels(0)
-        .map(|px| xxhash64(px, 0))
-        .unwrap_or(0);
+    let ref_rw_video = hash_framebuffer(&fb_rw).unwrap_or(0);
+    let ref_rw_gpu = hash_u64_slice(&gpu_ref_hashes);
     let ref_rw_audio = hash_f32_slice(audio_ref_tail.samples());
     let ref_rw_state = xxhash64(&save_machine_state(&*m_rw, 1, false)?, 0);
 
     // Rewind `rewind_frames` frames and replay identically.
     let landed = rewind.rewind_frames(rewind_frames as usize, &mut *m_rw, &mut fb_rw)?;
     let mut audio_replay_tail = VecAudioSink::with_capacity_frames(32_768);
+    let mut gpu_rep_hashes = Vec::new();
     for f in tail_start..total_frames {
         let inp = frame_input(f);
         fb_rw.begin_frame();
+        if let Some(g) = gpu_rw.as_mut() {
+            g.clear();
+        }
         let mut ctx = FrameContext::new(&inp, &mut fb_rw, &mut audio_replay_tail);
+        if let Some(g) = gpu_rw.as_mut() {
+            ctx = ctx.with_gpu_commands(g);
+        }
         m_rw.run_frame(&mut ctx)?;
+        if let Some(g) = gpu_rw.as_ref() {
+            gpu_rep_hashes.push(xxhash64(g.as_bytes(), 0));
+        }
     }
-    let rep_rw_video = fb_rw
-        .presented_pixels(0)
-        .map(|px| xxhash64(px, 0))
-        .unwrap_or(0);
+    let rep_rw_video = hash_framebuffer(&fb_rw).unwrap_or(0);
+    let rep_rw_gpu = hash_u64_slice(&gpu_rep_hashes);
     let rep_rw_audio = hash_f32_slice(audio_replay_tail.samples());
     let rep_rw_state = xxhash64(&save_machine_state(&*m_rw, 1, false)?, 0);
 
     let rw_pass = landed == tail_start
         && ref_rw_video == rep_rw_video
+        && ref_rw_gpu == rep_rw_gpu
         && ref_rw_audio == rep_rw_audio
         && ref_rw_state == rep_rw_state;
+    let rw_gpu_detail = if supports_gpu_3d {
+        format!(" gpu={ref_rw_gpu:016x}/{rep_rw_gpu:016x}")
+    } else {
+        String::new()
+    };
     outcomes.push(CaseOutcome {
         name: String::from("determinism-rewind-round-trip"),
         required: true,
         passed: rw_pass,
         duration_ms: t1.elapsed().as_secs_f64() * 1000.0,
         detail: format!(
-            "rewind={rewind_frames} (landed={landed}, stride={stride}): video={ref_rw_video:016x}/{rep_rw_video:016x} audio={ref_rw_audio:016x}/{rep_rw_audio:016x} state={ref_rw_state:016x}/{rep_rw_state:016x}"
+            "rewind={rewind_frames} (landed={landed}, stride={stride}): video={ref_rw_video:016x}/{rep_rw_video:016x}{rw_gpu_detail} audio={ref_rw_audio:016x}/{rep_rw_audio:016x} state={ref_rw_state:016x}/{rep_rw_state:016x}"
         ),
     });
 
     Ok(outcomes)
+}
+
+fn hash_u64_slice(values: &[u64]) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut bytes = Vec::with_capacity(values.len() * 8);
+    for &v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    xxhash64(&bytes, 0)
 }
 
 fn hash_f32_slice(samples: &[f32]) -> u64 {
@@ -950,6 +1048,8 @@ pub fn execute_test_suite(
                     snes_pseudo_hires: det.snes_pseudo_hires,
                     snes_deinterlace: det.snes_deinterlace.clone(),
                     snes_mouse_port: det.snes_mouse_port,
+                    nds_3d_scale: det.nds_3d_scale,
+                    nds_lcd_correction: det.nds_lcd_correction,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1049,6 +1149,8 @@ pub fn execute_test_suite(
             snes_pseudo_hires: case.snes_pseudo_hires,
             snes_deinterlace: case.snes_deinterlace.clone(),
             snes_mouse_port: case.snes_mouse_port,
+            nds_3d_scale: case.nds_3d_scale,
+            nds_lcd_correction: case.nds_lcd_correction,
             writable_file_backing: false,
         };
 
@@ -1246,6 +1348,25 @@ mod tests {
             assert_eq!(manifest.cases.len(), 14);
             assert_eq!(manifest.cases[0].name, "gilyon-cputest-basic-ntsc");
             assert_eq!(manifest.cases[1].region.as_deref(), Some("pal"));
+        }
+    }
+
+    #[test]
+    fn parses_real_nds_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/nds.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "nds");
+            let det = manifest.determinism.as_ref().expect("determinism section");
+            assert_eq!(det.total_frames, 120);
+            assert_eq!(det.save_state_split_frame, 60);
+            assert_eq!(det.rewind_frames, 30);
+            assert_eq!(det.smoke_movie, "tests/movies/nds-smoke.wmov.jsonl");
+            assert_eq!(manifest.cases.len(), 2);
+            assert_eq!(manifest.cases[0].name, "polyrastertest-boot-180f");
+            assert_eq!(manifest.cases[1].name, "polyrastertest-gx3d-300f");
         }
     }
 

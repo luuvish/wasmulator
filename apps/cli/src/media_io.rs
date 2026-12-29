@@ -5,7 +5,8 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
 
-use wasmulator_core_api::PixelFormat;
+use wasmulator_core_api::{OwnedFramebuffer, PixelFormat};
+use wasmulator_runtime_common::xxhash64;
 
 use crate::error::CliError;
 
@@ -91,6 +92,100 @@ pub fn surface_to_rgba(
         height: height as u32,
         pixels: out,
     })
+}
+
+/// Composites two RGBA8888 surfaces (Display 0 + Display 1, e.g. NDS Top & Bottom `256×192`)
+/// into a single image either vertically stacked (`256×384`) or side-by-side (`512×192`).
+pub fn composite_dual_rgba(top: &RgbaImage, bottom: &RgbaImage, side_by_side: bool) -> RgbaImage {
+    if side_by_side {
+        let width = top.width.saturating_add(bottom.width);
+        let height = top.height.max(bottom.height);
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let top_row_bytes = top.width as usize * 4;
+        let bot_row_bytes = bottom.width as usize * 4;
+        let dst_stride = width as usize * 4;
+
+        for y in 0..top.height as usize {
+            let src = &top.pixels[y * top_row_bytes..(y + 1) * top_row_bytes];
+            let dst = &mut pixels[y * dst_stride..y * dst_stride + top_row_bytes];
+            dst.copy_from_slice(src);
+        }
+        for y in 0..bottom.height as usize {
+            let src = &bottom.pixels[y * bot_row_bytes..(y + 1) * bot_row_bytes];
+            let dst_off = y * dst_stride + top_row_bytes;
+            pixels[dst_off..dst_off + bot_row_bytes].copy_from_slice(src);
+        }
+        RgbaImage {
+            width,
+            height,
+            pixels,
+        }
+    } else {
+        let width = top.width.max(bottom.width);
+        let height = top.height.saturating_add(bottom.height);
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let top_row_bytes = top.width as usize * 4;
+        let bot_row_bytes = bottom.width as usize * 4;
+        let dst_stride = width as usize * 4;
+        let top_x_off = ((width - top.width) / 2) as usize * 4;
+        let bot_x_off = ((width - bottom.width) / 2) as usize * 4;
+
+        for y in 0..top.height as usize {
+            let src = &top.pixels[y * top_row_bytes..(y + 1) * top_row_bytes];
+            let dst_off = y * dst_stride + top_x_off;
+            pixels[dst_off..dst_off + top_row_bytes].copy_from_slice(src);
+        }
+        for y in 0..bottom.height as usize {
+            let src = &bottom.pixels[y * bot_row_bytes..(y + 1) * bot_row_bytes];
+            let dst_off = (top.height as usize + y) * dst_stride + bot_x_off;
+            pixels[dst_off..dst_off + bot_row_bytes].copy_from_slice(src);
+        }
+        RgbaImage {
+            width,
+            height,
+            pixels,
+        }
+    }
+}
+
+/// Converts all presented display surfaces in `fb` to a single RGBA8888 image.
+///
+/// Single-screen systems return Display 0 directly; dual-screen systems (e.g. NDS) composite
+/// Display 0 + Display 1 according to `side_by_side` (`false` = stacked `256×384`, `true` = `512×192`).
+pub fn framebuffer_to_rgba(
+    fb: &OwnedFramebuffer,
+    side_by_side: bool,
+) -> Result<Option<RgbaImage>, CliError> {
+    let (Some(m0), Some(px0)) = (fb.meta(0), fb.presented_pixels(0)) else {
+        return Ok(None);
+    };
+    let img0 = surface_to_rgba(px0, m0.width, m0.height, m0.stride_bytes, m0.format)?;
+    if let (Some(m1), Some(px1)) = (fb.meta(1), fb.presented_pixels(1)) {
+        if m1.width > 0 && m1.height > 0 && !px1.is_empty() {
+            let img1 = surface_to_rgba(px1, m1.width, m1.height, m1.stride_bytes, m1.format)?;
+            return Ok(Some(composite_dual_rgba(&img0, &img1, side_by_side)));
+        }
+    }
+    Ok(Some(img0))
+}
+
+/// Computes a deterministic `xxHash64` over all presented displays in `fb`.
+///
+/// For single-screen systems (`display 1` absent), returns `xxhash64(display0, 0)` directly
+/// to preserve 100% hash parity with existing NES/MSX/SNES golden hashes.
+/// For dual-screen systems (Display 0 + Display 1), deterministically combines both displays.
+pub fn hash_framebuffer(fb: &OwnedFramebuffer) -> Option<u64> {
+    let px0 = fb.presented_pixels(0)?;
+    let h0 = xxhash64(px0, 0);
+    if let Some(px1) = fb.presented_pixels(1).filter(|p| !p.is_empty()) {
+        let h1 = xxhash64(px1, 0);
+        let mut combined = [0u8; 16];
+        combined[0..8].copy_from_slice(&h0.to_le_bytes());
+        combined[8..16].copy_from_slice(&h1.to_le_bytes());
+        Some(xxhash64(&combined, 0))
+    } else {
+        Some(h0)
+    }
 }
 
 /// Encodes tightly packed RGBA8888 pixels into an in-memory PNG byte buffer.
@@ -454,5 +549,43 @@ mod tests {
         for (a, b) in input.iter().zip(decoded.samples.iter()) {
             assert!((a - b).abs() < 1e-3, "expected ~{a}, got {b}");
         }
+    }
+
+    #[test]
+    fn composite_dual_rgba_and_hash_framebuffer_handle_single_and_dual() {
+        use wasmulator_core_api::{InterlaceField, VideoSink};
+
+        let top = RgbaImage::new(2, 2, [255, 0, 0, 255].repeat(4)).unwrap();
+        let bot = RgbaImage::new(2, 2, [0, 255, 0, 255].repeat(4)).unwrap();
+
+        let stacked = composite_dual_rgba(&top, &bot, false);
+        assert_eq!((stacked.width, stacked.height), (2, 4));
+        assert_eq!(&stacked.pixels[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&stacked.pixels[16..20], &[0, 255, 0, 255]);
+
+        let sbs = composite_dual_rgba(&top, &bot, true);
+        assert_eq!((sbs.width, sbs.height), (4, 2));
+        assert_eq!(&sbs.pixels[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&sbs.pixels[8..12], &[0, 255, 0, 255]);
+
+        // Dual OwnedFramebuffer hashes both displays and changes when display 1 changes.
+        let mut fb = OwnedFramebuffer::new_dual((2, 2), (2, 2));
+        fb.begin_frame();
+        if let Some(s0) = fb.surface_mut(0, 2, 2, PixelFormat::Rgba8888) {
+            s0.pixels.copy_from_slice(&top.pixels);
+        }
+        fb.present(0, 2, 2, PixelFormat::Rgba8888, InterlaceField::Progressive);
+        let h_single = hash_framebuffer(&fb).unwrap();
+        assert_eq!(h_single, xxhash64(&top.pixels, 0));
+
+        if let Some(s1) = fb.surface_mut(1, 2, 2, PixelFormat::Rgba8888) {
+            s1.pixels.copy_from_slice(&bot.pixels);
+        }
+        fb.present(1, 2, 2, PixelFormat::Rgba8888, InterlaceField::Progressive);
+        let h_dual = hash_framebuffer(&fb).unwrap();
+        assert_ne!(h_dual, h_single);
+
+        let comp = framebuffer_to_rgba(&fb, false).unwrap().unwrap();
+        assert_eq!(comp, stacked);
     }
 }

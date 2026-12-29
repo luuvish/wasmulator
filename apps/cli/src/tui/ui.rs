@@ -7,9 +7,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use wasmulator_core_api::{KeyboardLayout, SystemId};
+use wasmulator_nds::layer_mask as nds_layer_mask;
 use wasmulator_snes::layer_mask as snes_layer_mask;
 
-use crate::media_io::surface_to_rgba;
 use crate::tui::graphics::{GraphicsProtocol, HalfBlockViewport};
 use crate::tui::state::TuiApp;
 
@@ -188,6 +188,29 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 Style::default().fg(Color::LightCyan),
             )
         }
+    } else if desc.id == SystemId::Nds {
+        let layout_lbl = if app.nds_side_by_side {
+            "Side"
+        } else {
+            "Stack"
+        };
+        let mut flags = String::new();
+        if app.nds_lid_closed {
+            flags.push_str(" LID");
+        }
+        if app.nds_touch_active {
+            flags.push_str(" TOUCH");
+        }
+        if app.nds_mic_active() {
+            flags.push_str(" MIC");
+        }
+        Span::styled(
+            format!(
+                " CPU:{} [{layout_lbl}{flags}] ",
+                app.inspector_cache.cpu_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -224,12 +247,20 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
 /// Panel 1: Live Display Viewport + FPS / frame-time bar.
 fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Option<Rect> {
-    let dims = app
-        .framebuffer
-        .meta(0)
-        .filter(|m| m.width > 0 && m.height > 0)
-        .map(|m| format!(" {}x{}", m.width, m.height))
-        .unwrap_or_default();
+    let is_nds = app.machine.descriptor().id == SystemId::Nds;
+    let dims = if is_nds {
+        if app.nds_side_by_side {
+            String::from(" 512x192 Side-by-Side [F6]")
+        } else {
+            String::from(" 256x384 Stacked [F6]")
+        }
+    } else {
+        app.framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| format!(" {}x{}", m.width, m.height))
+            .unwrap_or_default()
+    };
     let title = format!(
         " [1] Display Viewport ({}{dims}) — Frame #{} | {:.2} ms/f ",
         app.protocol.label(),
@@ -248,17 +279,11 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
     }
 
     if app.protocol == GraphicsProtocol::HalfBlock {
-        if let (Some(meta), Some(raw)) =
-            (app.framebuffer.meta(0), app.framebuffer.presented_pixels(0))
-        {
-            if let Ok(img) =
-                surface_to_rgba(raw, meta.width, meta.height, meta.stride_bytes, meta.format)
-            {
-                frame.render_widget(
-                    HalfBlockViewport::new(&img.pixels, img.width, img.height),
-                    inner,
-                );
-            }
+        if let Ok(Some(img)) = app.composite_viewport_rgba() {
+            frame.render_widget(
+                HalfBlockViewport::new(&img.pixels, img.width, img.height),
+                inner,
+            );
         } else {
             frame.render_widget(
                 Paragraph::new("Waiting for video frame...")
@@ -274,7 +299,9 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
 /// Panel 2: CPU Registers, Disassembly & Breakpoints (`DebugInspector`).
 fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let cache = &app.inspector_cache;
-    let is_snes = app.machine.descriptor().id == SystemId::Snes;
+    let sys = app.machine.descriptor().id;
+    let is_snes = sys == SystemId::Snes;
+    let is_nds = sys == SystemId::Nds;
     let title = if cache.cpu_count > 1 {
         format!(
             " [2] CPU: {} ({}/{}) [F3=Switch] & Breakpoints ",
@@ -363,7 +390,31 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
-    let addr_w = if is_snes && cache.selected_cpu_id != 1 {
+    if is_nds && cache.selected_cpu_id == 0 && !cache.arm7_registers.is_empty() {
+        let find_a7 = |name: &str| {
+            cache
+                .arm7_registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "ARM7TDMI: PC:{:08X} SP:{:08X} LR:{:08X} CPSR:{:08X} R0:{:08X}",
+                find_a7("PC"),
+                find_a7("SP"),
+                find_a7("LR"),
+                find_a7("CPSR"),
+                find_a7("R0")
+            ),
+            Style::default().fg(Color::LightCyan),
+        )));
+    }
+
+    let addr_w = if is_nds {
+        8
+    } else if is_snes && cache.selected_cpu_id != 1 {
         6
     } else {
         4
@@ -457,11 +508,14 @@ fn render_memory_cheat_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let base_addr = selected_region
         .map(|r| r.base_addr.saturating_add(app.mem_scroll_offset))
         .unwrap_or(0);
-    let addr_w = if selected_region.is_some_and(|r| r.base_addr > 0xFFFF || r.size > 0x10000) {
-        6
-    } else {
-        4
-    };
+    let addr_w =
+        if selected_region.is_some_and(|r| r.base_addr > 0x00FF_FFFF || r.size > 0x0100_0000) {
+            8
+        } else if selected_region.is_some_and(|r| r.base_addr > 0xFFFF || r.size > 0x10000) {
+            6
+        } else {
+            4
+        };
     let mut hex_lines = Vec::new();
     for (row_idx, chunk) in app.inspector_cache.memory_slice.chunks(16).enumerate() {
         let addr = base_addr.saturating_add((row_idx * 16) as u32);
@@ -529,6 +583,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let sys = app.machine.descriptor().id;
     let is_msx = sys == SystemId::Msx;
     let is_snes = sys == SystemId::Snes;
+    let is_nds = sys == SystemId::Nds;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -537,6 +592,11 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_snes {
         format!(
             " [4] S-PPU / VRAM / CGRAM / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
+            v.scanline, v.dot
+        )
+    } else if is_nds {
+        format!(
+            " [4] NDS 2D/3D GX / VRAM / PAL / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
             v.scanline, v.dot
         )
     } else {
@@ -553,6 +613,64 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     frame.render_widget(block, area);
 
     let mut lines = Vec::new();
+
+    // NDS 3D GX telemetry (polygons/vertices/WGP1 command bytes) & Main/Sub BG/OBJ layer toggles
+    if is_nds {
+        let find_u32 = |name: &str| {
+            v.extra_registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        let active_tris = find_u32("GX_ACTIVE_TRIS");
+        let active_verts = find_u32("GX_ACTIVE_VERTS");
+        let stg_tris = find_u32("GX_STAGING_TRIS");
+        let stg_verts = find_u32("GX_STAGING_VERTS");
+        let wgp1_cmds = find_u32("GX_WGP1_CMDS");
+        let wgp1_bytes = find_u32("GX_WGP1_BYTES");
+        let scale_3d = find_u32("GX_3D_SCALE").max(1);
+        let depth_mode = if find_u32("GX_W_BUFFER") != 0 {
+            "W-Buf"
+        } else {
+            "Z-Buf"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "GX3D: Poly:{active_tris} Vert:{active_verts} (Stg:{stg_tris}/{stg_verts}) | WGP1:{wgp1_cmds} cmds ({wgp1_bytes} B) | {scale_3d}x {depth_mode}"
+            ),
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+
+        let ma = app.nds_layer_mask_a;
+        let mb = app.nds_layer_mask_b;
+        let on = |mask: u8, bit: u8| if (mask & bit) != 0 { "ON" } else { "OFF" };
+        let tgt = if app.nds_layer_target_sub {
+            "Sub"
+        } else {
+            "Main"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Layers[5-9={tgt}]: A(BG0:{} 1:{} 2:{} 3:{} OBJ:{}) B(BG0:{} 1:{} 2:{} 3:{} OBJ:{})",
+                on(ma, nds_layer_mask::BG0),
+                on(ma, nds_layer_mask::BG1),
+                on(ma, nds_layer_mask::BG2),
+                on(ma, nds_layer_mask::BG3),
+                on(ma, nds_layer_mask::OBJ),
+                on(mb, nds_layer_mask::BG0),
+                on(mb, nds_layer_mask::BG1),
+                on(mb, nds_layer_mask::BG2),
+                on(mb, nds_layer_mask::BG3),
+                on(mb, nds_layer_mask::OBJ),
+            ),
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
 
     // SNES BG1..BG4/OBJ live visibility toggle status & active coprocessor badge
     if is_snes {
@@ -613,13 +731,33 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             .extra_registers
             .iter()
             .filter(|r| {
-                !is_msx
-                    || !matches!(
+                if is_msx {
+                    !matches!(
                         r.name.as_ref(),
                         "PRI_SLOT" | "MAP_FC" | "MAP_FD" | "MAP_FE" | "MAP_FF"
                     )
+                } else if is_nds {
+                    !matches!(
+                        r.name.as_ref(),
+                        "GX_ACTIVE_TRIS"
+                            | "GX_ACTIVE_VERTS"
+                            | "GX_STAGING_TRIS"
+                            | "GX_STAGING_VERTS"
+                            | "GX_WGP1_CMDS"
+                            | "GX_WGP1_BYTES"
+                            | "GX_3D_SCALE"
+                            | "GX_W_BUFFER"
+                            | "LAYER_MASK_A"
+                            | "LAYER_MASK_B"
+                    )
+                } else {
+                    true
+                }
             })
-            .map(|r| format!("{}=${:02X}", r.name, r.value))
+            .map(|r| {
+                let w = ((r.bits as usize).max(8)).div_ceil(4);
+                format!("{}=${:0w$X}", r.name, r.value)
+            })
             .collect::<Vec<_>>()
             .join("  ");
         if !reg_line.is_empty() {
@@ -630,7 +768,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
-    // Palette / CGRAM color swatches (2 rows on NES/MSX; up to 4 rows on SNES 256-color CGRAM)
+    // Palette / CGRAM color swatches (2 rows on NES/MSX; up to 4 rows on SNES/NDS)
     if !v.palettes_rgba.is_empty() {
         let pal_label = if is_snes {
             format!("CGRAM ({} colors):", v.palettes_rgba.len())
@@ -641,7 +779,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             pal_label,
             Style::default().fg(Color::Cyan),
         )));
-        let max_rows = if is_snes { 4 } else { 2 };
+        let max_rows = if is_snes || is_nds { 4 } else { 2 };
         for chunk in v.palettes_rgba.chunks(16).take(max_rows) {
             let mut spans = Vec::with_capacity(chunk.len() + 1);
             spans.push(Span::raw("  "));
@@ -693,6 +831,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         app.status_message.clone()
     };
     let is_snes = app.machine.descriptor().id == SystemId::Snes;
+    let is_nds = app.machine.descriptor().id == SystemId::Nds;
     let hints = if app.has_keyboard && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [F12/Alt+H]Hangul/Code [Alt+C]Caps [Pause/Alt+X]Stop [End/Alt+S]Select [Ctrl+C]Quit"
     } else if app.has_keyboard {
@@ -701,6 +840,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [Arrows/z/x]SNES-Mouse [F6/M]Pad [F11]Port [F3]CPU [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [?]Help [q]Quit"
     } else if is_snes {
         " [z/x/a/d/w/e]SNES-Pad [F6/M]Mouse [F3]CPU [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [r/R]Rewind [?]Help [q]Quit"
+    } else if is_nds {
+        " [z/x/a/d/w/e]NDS-Pad [l]Lid [t]Touch [k/K]Mic [F6/L]Layout [F3]ARM9/7 [5-9]BG/OBJ [F5/F9]State [?]Help [q]Quit"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -716,8 +857,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
-    let w = area.width.min(78);
-    let h = area.height.min(27);
+    let w = area.width.min(82);
+    let h = area.height.min(30);
     let modal = Rect::new(
         area.x + area.width.saturating_sub(w) / 2,
         area.y + area.height.saturating_sub(h) / 2,
@@ -729,18 +870,21 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
   Gamepad P1: Arrows=D-Pad  Z=A  X=B  Enter=Start  S=Select\n\
   SNES Pad  : A=Y  D=X  W=L  E=R  |  F6/M=Mouse Mode  F11=Mouse Port\n\
   SNES Debug: F3/C=Switch CPU (65816/SPC700/Coproc)  5-9=BG1..BG4/OBJ\n\
+  NDS Pad/IO: A=Y  D=X  W=L  E=R  L(lower)=Lid Close\n\
+              t=Touch Down/Up (Shift+Arrows/Mouse=Move)  k/F12=Mic Blow  K=Latch\n\
+  NDS View  : F6/L(upper)=Stacked/Side-by-Side  F3/C=ARM9/ARM7\n\
+              5-9=BG0..BG3/OBJ (F11=Main/Sub, Alt+1..5=Sub Engine B)\n\
   MSX Normal: Arrows/Enter/Space -> MSX Matrix  p/F2=Play/Pause\n\
   MSX KB Cap: F6/Ctrl+K=Toggle Capture  F11=Layout (Intl/JIS/KR2B)\n\
               F12/Alt+Space/Alt+H=Hangul/Kana/Code  Alt+C=Caps\n\
               Pause/Alt+X=Stop  End/Alt+S=Select\n\
   MSX Media : F8=Swap/Eject Floppy A  Shift+F8/Alt+8=Swap/Eject Floppy B\n\
               Ctrl+R=Cassette Rewind  Ctrl+F=Cassette Fast-Forward\n\
-  Execution : Space/p/F2=Play/Pause (NES)  p/F2=Play/Pause (MSX)\n\
-              F7/n=Step Instr  F8/.=Step Frame (NES)  .=Step Frame (MSX)\n\
+  Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
   Rewind/Mov: r=Rewind 1f  R=Rewind 10f  F10=Toggle .wmov Recording\n\
-  Panels    : 1=Viewport  2=CPU/Disasm  3=Memory/Cheats  4=PPU/VDP/Slots\n\
+  Panels    : 1=Viewport  2=CPU/Disasm  3=Memory/Cheats  4=PPU/VDP/GX3D\n\
   Debugger  : b=Toggle Breakpoint at PC  v=Cycle Memory Region\n\
               PgUp/PgDn=Scroll Hex  g=Goto Hex Address\n\
   RAM Search: 0=Snapshot  ==Exact  +=Inc  -=Dec  !=Changed  c=Add Cheat\n\
@@ -899,5 +1043,26 @@ mod tests {
         let snes_mouse_screen = render_screen(&snes_app);
         assert!(snes_mouse_screen.contains("MOUSE:P1"));
         assert!(snes_mouse_screen.contains("[Arrows/z/x]SNES-Mouse"));
+
+        let mut nds_m = wasmulator_nds::NdsMachine::new();
+        nds_m
+            .load_rom_bytes(crate::factory::build_nds_bench_smoke_rom())
+            .unwrap();
+        let mut nds_app = TuiApp::new(
+            Box::new(nds_m),
+            String::from("smoke.nds"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        nds_app.step_frame().unwrap();
+        let nds_screen = render_screen(&nds_app);
+        assert!(nds_screen.contains("CPU: ARM946E-S (1/2)"));
+        assert!(nds_screen.contains("256x384 Stacked"));
+        assert!(nds_screen.contains("GX3D:"));
+        assert!(nds_screen.contains("WGP1:"));
+        assert!(nds_screen.contains("[z/x/a/d/w/e]NDS-Pad"));
+        assert!(nds_screen.contains("[l]Lid [t]Touch [k/K]Mic"));
     }
 }

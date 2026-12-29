@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use wasmulator_core_api::{GpuCommandIter, GPU_COMMAND_STREAM_MAGIC, GPU_COMMAND_STREAM_VERSION};
 use wasmulator_runtime_common::xxhash64;
 
 use crate::cli::{CompareArgs, CompareMode};
@@ -1144,6 +1145,96 @@ pub fn compare_audio(
     })
 }
 
+// =============================================================================
+// 4. GPU Mode (Exact WGP1 GpuCommandBuffer Stream Comparison)
+// =============================================================================
+
+/// Structured result of `--mode gpu` comparing two binary `WGP1` [`GpuCommandBuffer`] streams.
+#[derive(Clone, Debug, Serialize)]
+pub struct GpuCompareReport {
+    pub passed: bool,
+    pub exact_match: bool,
+    pub actual_xxhash64: String,
+    pub oracle_xxhash64: String,
+    pub actual_bytes: usize,
+    pub oracle_bytes: usize,
+    pub actual_commands: usize,
+    pub oracle_commands: usize,
+    pub first_divergence_command: Option<usize>,
+    pub summary: String,
+}
+
+fn validate_wgp1_header(label: &str, bytes: &[u8]) -> Result<(), CliError> {
+    if bytes.len() < 12 || bytes[0..4] != GPU_COMMAND_STREAM_MAGIC {
+        return Err(CliError::ComparisonFailed(format!(
+            "{label} is not a valid WGP1 GpuCommandBuffer stream (len={})",
+            bytes.len()
+        )));
+    }
+    let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if ver != GPU_COMMAND_STREAM_VERSION {
+        return Err(CliError::ComparisonFailed(format!(
+            "{label} has unsupported WGP1 version {ver} (expected {GPU_COMMAND_STREAM_VERSION})"
+        )));
+    }
+    Ok(())
+}
+
+/// Compares two binary `WGP1` 3D `GpuCommandBuffer` byte streams for bit-exact determinism.
+pub fn compare_gpu_commands(actual: &[u8], oracle: &[u8]) -> Result<GpuCompareReport, CliError> {
+    validate_wgp1_header("actual", actual)?;
+    validate_wgp1_header("oracle", oracle)?;
+
+    let actual_hash = xxhash64(actual, 0);
+    let oracle_hash = xxhash64(oracle, 0);
+    let actual_cmds: Vec<_> = GpuCommandIter::new(actual).collect();
+    let oracle_cmds: Vec<_> = GpuCommandIter::new(oracle).collect();
+    let exact_match = actual == oracle;
+
+    let mut first_div = None;
+    if !exact_match {
+        let min_len = actual_cmds.len().min(oracle_cmds.len());
+        for i in 0..min_len {
+            if actual_cmds[i] != oracle_cmds[i] {
+                first_div = Some(i);
+                break;
+            }
+        }
+        if first_div.is_none() && actual_cmds.len() != oracle_cmds.len() {
+            first_div = Some(min_len);
+        }
+    }
+
+    let summary = if exact_match {
+        format!(
+            "GPU PASS (wgp1-exact): xxhash64={actual_hash:016x}, commands={}, bytes={}",
+            actual_cmds.len(),
+            actual.len()
+        )
+    } else {
+        format!(
+            "GPU FAIL (wgp1-exact): actual={actual_hash:016x} ({} cmds, {} B) != oracle={oracle_hash:016x} ({} cmds, {} B), first_div_cmd={first_div:?}",
+            actual_cmds.len(),
+            actual.len(),
+            oracle_cmds.len(),
+            oracle.len()
+        )
+    };
+
+    Ok(GpuCompareReport {
+        passed: exact_match,
+        exact_match,
+        actual_xxhash64: format!("{actual_hash:016x}"),
+        oracle_xxhash64: format!("{oracle_hash:016x}"),
+        actual_bytes: actual.len(),
+        oracle_bytes: oracle.len(),
+        actual_commands: actual_cmds.len(),
+        oracle_commands: oracle_cmds.len(),
+        first_divergence_command: first_div,
+        summary,
+    })
+}
+
 /// Top-level dispatcher for `wasmulator compare`.
 pub fn execute_compare(args: &CompareArgs) -> Result<String, CliError> {
     let tol = ToleranceMap::parse(args.tolerance.as_deref())?;
@@ -1188,6 +1279,21 @@ pub fn execute_compare(args: &CompareArgs) -> Result<String, CliError> {
             let actual = read_wav(&args.actual)?;
             let oracle = read_wav(&args.oracle)?;
             let report = compare_audio(&actual, &oracle, &cfg)?;
+            let output = if args.json {
+                serde_json::to_string_pretty(&report)?
+            } else {
+                report.summary.clone()
+            };
+            if report.passed {
+                Ok(output)
+            } else {
+                Err(CliError::ComparisonFailed(output))
+            }
+        }
+        CompareMode::Gpu => {
+            let actual = fs::read(&args.actual)?;
+            let oracle = fs::read(&args.oracle)?;
+            let report = compare_gpu_commands(&actual, &oracle)?;
             let output = if args.json {
                 serde_json::to_string_pretty(&report)?
             } else {
@@ -1408,5 +1514,29 @@ mod tests {
         let hm = read_rgba_png(&tmp).unwrap();
         assert_eq!((hm.width, hm.height), (4, 4));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn gpu_command_stream_compare_detects_exact_match_and_divergence() {
+        use wasmulator_core_api::{GpuCommandBuffer, ShaderPipelineId};
+
+        let mut a = GpuCommandBuffer::with_capacity(256);
+        a.push_begin_pass(0, 3, 0xFF00_0000, 1.0);
+        a.push_bind_pipeline(ShaderPipelineId::Nds3d, 0);
+        a.push_end_pass();
+
+        let b = a.clone();
+        let ok = compare_gpu_commands(a.as_bytes(), b.as_bytes()).unwrap();
+        assert!(ok.passed && ok.exact_match);
+        assert_eq!(ok.actual_commands, 3);
+        assert_eq!(ok.first_divergence_command, None);
+
+        let mut c = GpuCommandBuffer::with_capacity(256);
+        c.push_begin_pass(0, 3, 0xFF00_0000, 1.0);
+        c.push_bind_pipeline(ShaderPipelineId::Nds3d, 1);
+        c.push_end_pass();
+        let diff = compare_gpu_commands(a.as_bytes(), c.as_bytes()).unwrap();
+        assert!(!diff.passed);
+        assert_eq!(diff.first_divergence_command, Some(1));
     }
 }

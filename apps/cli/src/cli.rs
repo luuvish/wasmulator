@@ -47,18 +47,18 @@ pub enum Command {
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`).
     #[arg(long)]
     pub system: Option<String>,
 
     /// Path to ROM / disc / cartridge image (repeatable; accepts `<path>` or `<slot>=<path>`,
-    /// e.g. `--media game.sfc --media 1=game.srm`).
+    /// e.g. `--media game.sfc --media 1=game.srm` or `--media game.nds --media 1=game.sav`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     #[arg(long)]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM save file (`.srm`/`.sav`, SNES slot 1; auto-flushed on exit).
+    /// Optional writable Save file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -83,7 +83,7 @@ pub struct RunArgs {
     pub bios: Vec<String>,
 
     /// Optional BYO coprocessor/system firmware image (repeatable, e.g. `snes-dsp1=dsp1.bin`,
-    /// `snes-dsp1b=...`, `snes-dsp2=...`, `snes-dsp3=...`, `snes-dsp4=...`, `snes-dsp-lle=...`).
+    /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -115,6 +115,14 @@ pub struct RunArgs {
     #[arg(long, visible_alias = "mouse-port", allow_hyphen_values = true)]
     pub snes_mouse_port: Option<i8>,
 
+    /// Internal NDS hardware 3D resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub nds_3d_scale: Option<u8>,
+
+    /// Enable NDS LCD color/gamma correction LUT.
+    #[arg(long, default_value_t = false)]
+    pub nds_lcd_correction: bool,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -127,7 +135,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub record_movie: Option<PathBuf>,
 
-    /// Optional output PNG path for the final rendered framebuffer.
+    /// Optional output PNG path for the final rendered framebuffer (stacked `256×384` on NDS).
     #[arg(long)]
     pub dump_frame: Option<PathBuf>,
 
@@ -139,7 +147,11 @@ pub struct RunArgs {
     #[arg(long)]
     pub dump_trace: Option<PathBuf>,
 
-    /// Optional cheat specification(s) (Game Genie, PAR, Raw `addr:size:val`, comma-separated or `@file`).
+    /// Optional output binary path for the final frame's `WGP1` 3D `GpuCommandBuffer` stream.
+    #[arg(long)]
+    pub dump_gpu: Option<PathBuf>,
+
+    /// Optional cheat specification(s) (Game Genie, PAR, Action Replay DS, Raw `addr:size:val`, comma-separated or `@file`).
     #[arg(long)]
     pub cheats: Vec<String>,
 
@@ -174,7 +186,7 @@ pub struct BenchArgs {
     #[arg(long)]
     pub system: Option<String>,
 
-    /// Path to benchmark ROM / media image (optional for MSX BIOS-only or SNES synthetic smoke ROM).
+    /// Path to benchmark ROM / media image (optional for MSX BIOS-only, SNES, or NDS synthetic smoke ROM).
     /// Repeatable; accepts `<path>` or `<slot>=<path>`.
     #[arg(long)]
     pub media: Vec<String>,
@@ -235,6 +247,14 @@ pub struct BenchArgs {
     #[arg(long, visible_alias = "mouse-port", allow_hyphen_values = true)]
     pub snes_mouse_port: Option<i8>,
 
+    /// Internal NDS hardware 3D resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub nds_3d_scale: Option<u8>,
+
+    /// Enable NDS LCD color/gamma correction LUT.
+    #[arg(long, default_value_t = false)]
+    pub nds_lcd_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -271,6 +291,8 @@ impl Default for BenchArgs {
             snes_pseudo_hires: false,
             snes_deinterlace: None,
             snes_mouse_port: None,
+            nds_3d_scale: None,
+            nds_lcd_correction: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -284,11 +306,12 @@ pub enum CompareMode {
     Trace,
     Frame,
     Audio,
+    Gpu,
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct CompareArgs {
-    /// Comparison mode (`trace`, `frame`, `audio`).
+    /// Comparison mode (`trace`, `frame`, `audio`, `gpu`).
     #[arg(long, value_enum)]
     pub mode: CompareMode,
 
@@ -401,6 +424,14 @@ pub struct DebugArgs {
     #[arg(long, visible_alias = "mouse-port", allow_hyphen_values = true)]
     pub snes_mouse_port: Option<i8>,
 
+    /// Internal NDS hardware 3D resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub nds_3d_scale: Option<u8>,
+
+    /// Enable NDS LCD color/gamma correction LUT.
+    #[arg(long, default_value_t = false)]
+    pub nds_lcd_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -490,6 +521,14 @@ pub struct TuiArgs {
     #[arg(long, visible_alias = "mouse-port", allow_hyphen_values = true)]
     pub snes_mouse_port: Option<i8>,
 
+    /// Internal NDS hardware 3D resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub nds_3d_scale: Option<u8>,
+
+    /// Enable NDS LCD color/gamma correction LUT.
+    #[arg(long, default_value_t = false)]
+    pub nds_lcd_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -521,7 +560,8 @@ pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
 }
 
 /// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc`/`.fig`/`.swc` -> SNES,
-/// `.nes`/`.unf`/`.fds` -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX).
+/// `.nes`/`.unf`/`.fds` -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX,
+/// `.nds`/`.srl`/`.ids` -> NDS).
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("sfc")
@@ -541,6 +581,11 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("cas")
     {
         Some(SystemId::Msx)
+    } else if ext.eq_ignore_ascii_case("nds")
+        || ext.eq_ignore_ascii_case("srl")
+        || ext.eq_ignore_ascii_case("ids")
+    {
+        Some(SystemId::Nds)
     } else {
         None
     }
@@ -579,7 +624,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes)",
+        "missing --system (pass --system <nes|msx|snes|nds> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids)",
     )))
 }
 
@@ -679,6 +724,19 @@ pub fn collect_all_media_slots(
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("srm") || e.eq_ignore_ascii_case("sav"))
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else if system == SystemId::Nds
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sav") || e.eq_ignore_ascii_case("dsv"))
         {
             if extra.iter().any(|&(s, _)| s == 1) {
                 return Err(CliError::InvalidArgument(format!(
@@ -1053,5 +1111,107 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains(".fig"), "error should mention .fig: {msg}");
         assert!(msg.contains(".swc"), "error should mention .swc: {msg}");
+    }
+
+    #[test]
+    fn infers_nds_system_and_parses_nds_flags() {
+        for sample in [
+            "game.nds",
+            "GAME.NDS",
+            "homebrew.srl",
+            "HOMEBREW.SRL",
+            "demo.ids",
+            "DEMO.IDS",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Nds),
+                "expected SystemId::Nds for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Nds
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.nds",
+            "--save",
+            "demo.sav",
+            "--firmware",
+            "nds-bios7=bios7.bin",
+            "--firmware",
+            "nds-bios9=bios9.bin",
+            "--firmware",
+            "nds-firmware=firmware.bin",
+            "--nds-3d-scale",
+            "4",
+            "--nds-lcd-correction",
+            "--dump-gpu",
+            "frame.wgp1",
+            "--frames",
+            "10",
+        ])
+        .unwrap();
+        let Command::Run(nds_run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(nds_run.system.is_none());
+        assert_eq!(nds_run.nds_3d_scale, Some(4));
+        assert!(nds_run.nds_lcd_correction);
+        assert_eq!(nds_run.dump_gpu, Some(PathBuf::from("frame.wgp1")));
+        let (primary, extra) = collect_all_media_slots(
+            SystemId::Nds,
+            &nds_run.media,
+            nds_run.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(primary, Some(PathBuf::from("demo.nds")));
+        assert_eq!(extra, vec![(1, PathBuf::from("demo.sav"))]);
+
+        // Out-of-range --nds-3d-scale rejected cleanly by clap
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.nds",
+            "--nds-3d-scale",
+            "0",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.nds",
+            "--nds-3d-scale",
+            "5",
+        ])
+        .is_err());
+
+        // NDS bench without --media parses cleanly
+        let bench_cli = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "nds",
+            "--nds-3d-scale",
+            "2",
+            "--nds-lcd-correction",
+        ])
+        .unwrap();
+        let Command::Bench(nds_bench) = bench_cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(nds_bench.system.as_deref(), Some("nds"));
+        assert_eq!(nds_bench.nds_3d_scale, Some(2));
+        assert!(nds_bench.nds_lcd_correction);
     }
 }

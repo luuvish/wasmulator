@@ -24,6 +24,7 @@ wasmulator-runtime-common = { workspace = true }
 wasmulator-nes = { workspace = true }
 wasmulator-msx = { workspace = true }
 wasmulator-snes = { workspace = true }
+wasmulator-nds = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 miniz_oxide = { workspace = true }

@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use wasmulator_core_api::{
-    button_bits, pointer_flags, Breakpoint, BreakpointKind, DisasmLine, FrameContext,
-    InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc, OwnedFramebuffer, RegisterEntry,
-    ResetKind, SystemId, VideoDebugSnapshot,
+    button_bits, mic_flags, pointer_flags, Breakpoint, BreakpointKind, DisasmLine, FrameContext,
+    GpuCommandBuffer, InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc,
+    OwnedFramebuffer, RegisterEntry, ResetKind, SystemId, VideoDebugSnapshot,
 };
 use wasmulator_msx::ppi::{MsxKey, MSX_KB_COLS, MSX_KB_ROWS};
 use wasmulator_msx::profile::media_slots as msx_media_slots;
 use wasmulator_msx::MsxMachine;
+use wasmulator_nds::{layer_mask as nds_layer_mask, NdsMachine};
 use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
@@ -23,9 +25,10 @@ use wasmulator_snes::{layer_mask as snes_layer_mask, SnesMachine};
 
 use crate::error::CliError;
 use crate::factory::{add_cli_cheat, open_media_storage_for_slot, CliMachine};
-use crate::run::{allocate_framebuffer, save_movie_file};
+use crate::media_io::{framebuffer_to_rgba, RgbaImage};
+use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer, save_movie_file};
 use crate::tui::audio::TuiAudioOutput;
-use crate::tui::graphics::GraphicsProtocol;
+use crate::tui::graphics::{fit_halfblock_rect, GraphicsProtocol};
 
 /// Interactive TUI panel identifiers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -44,6 +47,7 @@ pub struct InspectorCache {
     pub cpu_label: String,
     pub registers: Vec<RegisterEntry>,
     pub spc_registers: Vec<RegisterEntry>,
+    pub arm7_registers: Vec<RegisterEntry>,
     pub coproc_name: Option<String>,
     pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
@@ -58,9 +62,11 @@ pub struct InspectorCache {
 pub struct TuiApp {
     pub machine: Box<dyn CliMachine>,
     pub framebuffer: OwnedFramebuffer,
+    pub gpu_commands: Option<GpuCommandBuffer>,
     pub audio: TuiAudioOutput,
     pub protocol: GraphicsProtocol,
     pub media_name: String,
+    pub last_viewport_rect: Option<Rect>,
 
     pub running: bool,
     pub fast_forward: bool,
@@ -124,6 +130,23 @@ pub struct TuiApp {
     mouse_button_hold: [u8; 2],
     last_mouse_pos: Option<(u16, u16)>,
 
+    /// NDS dual-screen layout (`false` = Stacked `256×384`, `true` = Side-by-Side `512×192`).
+    pub nds_side_by_side: bool,
+    /// NDS Main (Engine A) & Sub (Engine B) debug BG0..BG3/OBJ layer visibility masks.
+    pub nds_layer_mask_a: u8,
+    pub nds_layer_mask_b: u8,
+    /// When `true`, keys `5..9` toggle Sub Engine B layers instead of Main Engine A (`F11`).
+    pub nds_layer_target_sub: bool,
+    /// NDS Lid Close latch (`l` toggles; sets `button_bits::LID`).
+    pub nds_lid_closed: bool,
+    /// NDS synthetic Touch Screen state on Display 1 (`t` toggles; `Shift+Arrows` / mouse moves).
+    pub nds_touch_active: bool,
+    pub nds_touch_x: i16,
+    pub nds_touch_y: i16,
+    /// NDS synthetic Mic Blow pulse counter (`k`/`F12` pulses; `K` latches).
+    pub nds_mic_blow_latched: bool,
+    nds_mic_blow_frames: u8,
+
     pub inspector_cache: InspectorCache,
     pub status_message: String,
 }
@@ -148,6 +171,7 @@ impl TuiApp {
     ) -> Result<Self, CliError> {
         let desc = machine.descriptor();
         let framebuffer = allocate_framebuffer(desc);
+        let gpu_commands = allocate_gpu_command_buffer(desc);
         let (audio, audio_msg) = TuiAudioOutput::new(enable_audio);
         let stride = desc.default_rewind_stride.max(1);
         let mut rewind = RewindBuffer::new(RewindConfig {
@@ -188,15 +212,22 @@ impl TuiApp {
                 )
             })
             .unwrap_or((false, 0, snes_layer_mask::ALL));
+        let (nds_layer_mask_a, nds_layer_mask_b) = machine
+            .as_any()
+            .downcast_ref::<NdsMachine>()
+            .map(|nds| (nds.ppu_layer_mask(false), nds.ppu_layer_mask(true)))
+            .unwrap_or((nds_layer_mask::ALL, nds_layer_mask::ALL));
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
         let mut app = Self {
             machine,
             framebuffer,
+            gpu_commands,
             audio,
             protocol,
             media_name,
+            last_viewport_rect: None,
             running: true,
             fast_forward: false,
             show_help: false,
@@ -232,11 +263,34 @@ impl TuiApp {
             mouse_delta_y: 0,
             mouse_button_hold: [0; 2],
             last_mouse_pos: None,
+            nds_side_by_side: false,
+            nds_layer_mask_a,
+            nds_layer_mask_b,
+            nds_layer_target_sub: false,
+            nds_lid_closed: false,
+            nds_touch_active: false,
+            nds_touch_x: 128,
+            nds_touch_y: 96,
+            nds_mic_blow_latched: false,
+            nds_mic_blow_frames: 0,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
         app.refresh_inspector_cache();
         Ok(app)
+    }
+
+    /// Composites the active display(s) into a single RGBA8888 viewport image
+    /// (Display 0 alone on single-screen systems, or Stacked `256×384` / Side-by-Side `512×192`
+    /// on dual-screen NDS).
+    pub fn composite_viewport_rgba(&self) -> Result<Option<RgbaImage>, CliError> {
+        framebuffer_to_rgba(&self.framebuffer, self.nds_side_by_side)
+    }
+
+    /// Returns whether synthetic NDS Microphone Blow is currently active.
+    #[inline]
+    pub const fn nds_mic_active(&self) -> bool {
+        self.nds_mic_blow_latched || self.nds_mic_blow_frames > 0
     }
 
     /// Computes rolling average frame execution time in milliseconds.
@@ -269,6 +323,11 @@ impl TuiApp {
                 }
             });
 
+        if let Some(nds) = self.machine.as_any().downcast_ref::<NdsMachine>() {
+            self.nds_layer_mask_a = nds.ppu_layer_mask(false);
+            self.nds_layer_mask_b = nds.ppu_layer_mask(true);
+        }
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -296,6 +355,11 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        let arm7_registers = if system == SystemId::Nds && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
         let coproc_registers = if system == SystemId::Snes && cpu_count >= 3 {
             insp.read_registers(2)
         } else {
@@ -303,6 +367,8 @@ impl TuiApp {
         };
 
         let cpu_label = match (system, self.selected_cpu_id) {
+            (SystemId::Nds, 0) => String::from("ARM946E-S"),
+            (SystemId::Nds, 1) => String::from("ARM7TDMI"),
             (SystemId::Snes, 0) => String::from("65C816"),
             (SystemId::Snes, 1) => String::from("SPC700"),
             (SystemId::Snes, 2) => coproc_name
@@ -336,6 +402,7 @@ impl TuiApp {
             cpu_label,
             registers: regs,
             spc_registers,
+            arm7_registers,
             coproc_name,
             coproc_registers,
             pc,
@@ -360,8 +427,14 @@ impl TuiApp {
 
             let present = i + 1 == frames_to_run;
             self.framebuffer.begin_frame();
+            if let Some(gpu) = self.gpu_commands.as_mut() {
+                gpu.clear();
+            }
             let mut ctx = FrameContext::new(&input, &mut self.framebuffer, &mut self.audio)
                 .with_present_video(present);
+            if let Some(gpu) = self.gpu_commands.as_mut() {
+                ctx = ctx.with_gpu_commands(gpu);
+            }
             let _stats = self.machine.run_frame(&mut ctx)?;
             self.total_frames = self.total_frames.saturating_add(1);
 
@@ -389,10 +462,15 @@ impl TuiApp {
         let input = self.current_input;
         let mut ctx = FrameContext::new(&input, &mut self.framebuffer, &mut self.audio)
             .with_present_video(true);
+        if let Some(gpu) = self.gpu_commands.as_mut() {
+            ctx = ctx.with_gpu_commands(gpu);
+        }
         let st = self.machine.step_instruction(&mut ctx, None)?;
         self.refresh_inspector_cache();
-        let addr_w = if self.machine.descriptor().id == SystemId::Snes && self.selected_cpu_id != 1
-        {
+        let sys = self.machine.descriptor().id;
+        let addr_w = if sys == SystemId::Nds || sys == SystemId::Psp {
+            8
+        } else if sys == SystemId::Snes && self.selected_cpu_id != 1 {
             6
         } else {
             4
@@ -500,7 +578,10 @@ impl TuiApp {
     pub fn toggle_breakpoint_at_pc(&mut self) {
         let cpu_id = self.selected_cpu_id;
         let pc = self.inspector_cache.pc;
-        let addr_w = if self.machine.descriptor().id == SystemId::Snes && cpu_id != 1 {
+        let sys = self.machine.descriptor().id;
+        let addr_w = if sys == SystemId::Nds || sys == SystemId::Psp {
+            8
+        } else if sys == SystemId::Snes && cpu_id != 1 {
             6
         } else {
             4
@@ -604,8 +685,121 @@ impl TuiApp {
         self.status_message = format!("SNES Mouse Port -> Port {}", self.snes_mouse_port + 1);
     }
 
-    /// Translates terminal mouse motion and L/R button events into SNES Mouse deltas/buttons.
+    /// Toggles an individual NDS 2D Engine A (Main) or Engine B (Sub) BG0..BG3/OBJ debug layer.
+    pub fn toggle_nds_layer(&mut self, engine_b: bool, bit: u8) {
+        let Some(nds) = self.machine.as_any_mut().downcast_mut::<NdsMachine>() else {
+            self.status_message =
+                String::from("NDS BG/OBJ layer toggles are only available on NDS");
+            return;
+        };
+        let next = nds.ppu_layer_mask(engine_b) ^ bit;
+        nds.set_ppu_layer_mask(engine_b, next);
+        if engine_b {
+            self.nds_layer_mask_b = next;
+        } else {
+            self.nds_layer_mask_a = next;
+        }
+        let eng = if engine_b { "Sub" } else { "Main" };
+        let label = match bit {
+            nds_layer_mask::BG0 => "BG0",
+            nds_layer_mask::BG1 => "BG1",
+            nds_layer_mask::BG2 => "BG2",
+            nds_layer_mask::BG3 => "BG3",
+            nds_layer_mask::OBJ => "OBJ",
+            _ => "Layer",
+        };
+        let state = if (next & bit) != 0 { "ON" } else { "OFF" };
+        self.refresh_inspector_cache();
+        self.status_message = format!("NDS {eng} {label} {state} (mask=0x{next:02X})");
+    }
+
+    /// Toggles NDS dual-screen compositing between Stacked (`256×384`) and Side-by-Side (`512×192`).
+    pub fn toggle_nds_screen_layout(&mut self) {
+        if self.machine.descriptor().id != SystemId::Nds {
+            return;
+        }
+        self.nds_side_by_side = !self.nds_side_by_side;
+        self.status_message = if self.nds_side_by_side {
+            String::from("NDS Layout: Side-by-Side (512x192)")
+        } else {
+            String::from("NDS Layout: Stacked (256x384)")
+        };
+    }
+
+    /// Toggles NDS Lid Close (`button_bits::LID`); opening the lid triggers hardware Hinge Wake IRQ.
+    pub fn toggle_nds_lid(&mut self) {
+        if self.machine.descriptor().id != SystemId::Nds {
+            return;
+        }
+        self.nds_lid_closed = !self.nds_lid_closed;
+        self.status_message = if self.nds_lid_closed {
+            String::from("NDS Lid CLOSED (press 'l' again to open)")
+        } else {
+            String::from("NDS Lid OPEN")
+        };
+    }
+
+    /// Toggles synthetic NDS Bottom Screen (Display 1) stylus touch at `(nds_touch_x, nds_touch_y)`.
+    pub fn toggle_nds_touch(&mut self) {
+        if self.machine.descriptor().id != SystemId::Nds {
+            return;
+        }
+        self.nds_touch_active = !self.nds_touch_active;
+        self.status_message = if self.nds_touch_active {
+            format!(
+                "NDS Touch DOWN at ({}, {}) [Shift+Arrows=Move, t=Release]",
+                self.nds_touch_x, self.nds_touch_y
+            )
+        } else {
+            String::from("NDS Touch UP")
+        };
+    }
+
+    /// Pulses synthetic NDS Microphone Blow (`mic_flags::SYNTHETIC_BLOW`, level 200) for 12 frames.
+    pub fn pulse_nds_mic_blow(&mut self) {
+        if self.machine.descriptor().id != SystemId::Nds {
+            return;
+        }
+        self.nds_mic_blow_frames = 12;
+        self.status_message = String::from("NDS Mic: Synthetic Blow (12f pulse; K=latch)");
+    }
+
+    /// Toggles continuous latched synthetic NDS Microphone Blow.
+    pub fn toggle_nds_mic_blow_latch(&mut self) {
+        if self.machine.descriptor().id != SystemId::Nds {
+            return;
+        }
+        self.nds_mic_blow_latched = !self.nds_mic_blow_latched;
+        if !self.nds_mic_blow_latched {
+            self.nds_mic_blow_frames = 0;
+        }
+        self.status_message = if self.nds_mic_blow_latched {
+            String::from("NDS Mic: Synthetic Blow LATCHED ON")
+        } else {
+            String::from("NDS Mic: Synthetic Blow OFF")
+        };
+    }
+
+    /// Translates terminal mouse motion and L/R button events into SNES Mouse or NDS Touch Screen.
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        if self.machine.descriptor().id == SystemId::Nds {
+            match ev.kind {
+                MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some((tx, ty)) = self.map_terminal_to_nds_touch(ev.column, ev.row) {
+                        self.nds_touch_x = tx;
+                        self.nds_touch_y = ty;
+                        self.nds_touch_active = true;
+                        self.status_message = format!("NDS Touch ({tx}, {ty})");
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.nds_touch_active = false;
+                }
+                _ => {}
+            }
+            return;
+        }
         if !self.has_snes_mouse || !self.snes_mouse_mode {
             return;
         }
@@ -638,6 +832,46 @@ impl TuiApp {
                 self.mouse_button_hold[1] = 0;
             }
             _ => {}
+        }
+    }
+
+    fn map_terminal_to_nds_touch(&self, col: u16, row: u16) -> Option<(i16, i16)> {
+        let vp = self.last_viewport_rect?;
+        let (comp_w, comp_h) = if self.nds_side_by_side {
+            (512u32, 192u32)
+        } else {
+            (256u32, 384u32)
+        };
+        let target = if self.protocol == GraphicsProtocol::HalfBlock {
+            fit_halfblock_rect(vp, comp_w, comp_h)
+        } else {
+            vp
+        };
+        if col < target.x
+            || row < target.y
+            || col >= target.x.saturating_add(target.width)
+            || row >= target.y.saturating_add(target.height)
+            || target.width == 0
+            || target.height == 0
+        {
+            return None;
+        }
+        let rel_x = (col - target.x) as f64 / target.width as f64;
+        let rel_y = (row - target.y) as f64 / target.height as f64;
+        if self.nds_side_by_side {
+            if rel_x < 0.5 {
+                return None; // Top screen (left half) is not touch-capable
+            }
+            let tx = (((rel_x - 0.5) * 2.0) * 255.0).round().clamp(0.0, 255.0) as i16;
+            let ty = (rel_y * 191.0).round().clamp(0.0, 191.0) as i16;
+            Some((tx, ty))
+        } else {
+            if rel_y < 0.5 {
+                return None; // Top screen (upper half) is not touch-capable
+            }
+            let tx = (rel_x * 255.0).round().clamp(0.0, 255.0) as i16;
+            let ty = (((rel_y - 0.5) * 2.0) * 191.0).round().clamp(0.0, 191.0) as i16;
+            Some((tx, ty))
         }
     }
 
@@ -829,6 +1063,9 @@ impl TuiApp {
                 mask |= 1u32 << bit;
             }
         }
+        if self.machine.descriptor().id == SystemId::Nds && self.nds_lid_closed {
+            mask |= button_bits::LID;
+        }
         self.current_input.pad0_buttons = mask;
         self.current_input.keyboard_layout = self.keyboard_layout as u8;
         self.current_input.keyboard_matrix = [0u8; 16];
@@ -849,11 +1086,24 @@ impl TuiApp {
                 | (u8::from(self.mouse_button_hold[1] > 0) << 1);
             self.mouse_delta_x = 0;
             self.mouse_delta_y = 0;
+        } else if self.machine.descriptor().id == SystemId::Nds && self.nds_touch_active {
+            self.current_input.pointer_flags =
+                pointer_flags::ACTIVE | (1 << pointer_flags::DISPLAY_ID_SHIFT);
+            self.current_input.pointer_x = self.nds_touch_x.clamp(0, 255);
+            self.current_input.pointer_y = self.nds_touch_y.clamp(0, 191);
+            self.current_input.pointer_buttons = 1;
         } else {
             self.current_input.pointer_flags = 0;
             self.current_input.pointer_x = 0;
             self.current_input.pointer_y = 0;
             self.current_input.pointer_buttons = 0;
+        }
+        if self.machine.descriptor().id == SystemId::Nds && self.nds_mic_active() {
+            self.current_input.mic_flags = mic_flags::SYNTHETIC_BLOW;
+            self.current_input.mic_level = 200;
+        } else {
+            self.current_input.mic_flags = 0;
+            self.current_input.mic_level = 0;
         }
         self.current_input
     }
@@ -865,6 +1115,7 @@ impl TuiApp {
         for rem in &mut self.mouse_button_hold {
             *rem = rem.saturating_sub(1);
         }
+        self.nds_mic_blow_frames = self.nds_mic_blow_frames.saturating_sub(1);
         for cols in &mut self.key_hold_frames {
             for rem in cols.iter_mut() {
                 *rem = rem.saturating_sub(1);
@@ -956,14 +1207,102 @@ impl TuiApp {
 
         let is_msx = self.machine.descriptor().id == SystemId::Msx;
         let is_snes = self.machine.descriptor().id == SystemId::Snes;
+        let is_nds = self.machine.descriptor().id == SystemId::Nds;
 
-        // SNES-specific modifier / function shortcuts: CPU view (`F3`), Mouse mode (`F6`/`M`),
-        // Mouse port (`F11`), and BG1..BG4/OBJ layer toggles (`5..9` or `Alt+1..Alt+5`).
-        if is_snes {
-            if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
-                self.cycle_cpu_view();
+        // Multi-CPU view toggle (`F3`/`C`) on SNES (65C816/SPC700/Coproc) and NDS (ARM9/ARM7).
+        if (is_snes || is_nds) && (key.code == KeyCode::F(3) || key.code == KeyCode::Char('C')) {
+            self.cycle_cpu_view();
+            return Ok(());
+        }
+
+        // NDS-specific hotkeys: Dual-Screen Layout (`F6`/`L`), Layer engine target (`F11`),
+        // Sub-engine layers (`Alt+1..Alt+5`), Synthetic Mic Blow (`F12`/`k`/`K`),
+        // Synthetic Touch (`t` + `Shift+Arrows`), and Lid Close (`l`).
+        if is_nds {
+            if key.code == KeyCode::F(6) || key.code == KeyCode::Char('L') {
+                self.toggle_nds_screen_layout();
                 return Ok(());
             }
+            if key.code == KeyCode::F(11) {
+                self.nds_layer_target_sub = !self.nds_layer_target_sub;
+                self.status_message = if self.nds_layer_target_sub {
+                    String::from("NDS Layer Keys [5-9] -> Sub Engine B (BG0..BG3/OBJ)")
+                } else {
+                    String::from("NDS Layer Keys [5-9] -> Main Engine A (BG0..BG3/OBJ)")
+                };
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.pulse_nds_mic_blow();
+                return Ok(());
+            }
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                match key.code {
+                    KeyCode::Char('1') => {
+                        self.toggle_nds_layer(true, nds_layer_mask::BG0);
+                        return Ok(());
+                    }
+                    KeyCode::Char('2') => {
+                        self.toggle_nds_layer(true, nds_layer_mask::BG1);
+                        return Ok(());
+                    }
+                    KeyCode::Char('3') => {
+                        self.toggle_nds_layer(true, nds_layer_mask::BG2);
+                        return Ok(());
+                    }
+                    KeyCode::Char('4') => {
+                        self.toggle_nds_layer(true, nds_layer_mask::BG3);
+                        return Ok(());
+                    }
+                    KeyCode::Char('5') => {
+                        self.toggle_nds_layer(true, nds_layer_mask::OBJ);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                match key.code {
+                    KeyCode::Up => {
+                        self.nds_touch_y = (self.nds_touch_y - 8).clamp(0, 191);
+                        self.status_message = format!(
+                            "NDS Touch cursor: ({}, {})",
+                            self.nds_touch_x, self.nds_touch_y
+                        );
+                        return Ok(());
+                    }
+                    KeyCode::Down => {
+                        self.nds_touch_y = (self.nds_touch_y + 8).clamp(0, 191);
+                        self.status_message = format!(
+                            "NDS Touch cursor: ({}, {})",
+                            self.nds_touch_x, self.nds_touch_y
+                        );
+                        return Ok(());
+                    }
+                    KeyCode::Left => {
+                        self.nds_touch_x = (self.nds_touch_x - 8).clamp(0, 255);
+                        self.status_message = format!(
+                            "NDS Touch cursor: ({}, {})",
+                            self.nds_touch_x, self.nds_touch_y
+                        );
+                        return Ok(());
+                    }
+                    KeyCode::Right => {
+                        self.nds_touch_x = (self.nds_touch_x + 8).clamp(0, 255);
+                        self.status_message = format!(
+                            "NDS Touch cursor: ({}, {})",
+                            self.nds_touch_x, self.nds_touch_y
+                        );
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // SNES-specific modifier / function shortcuts: Mouse mode (`F6`/`M`),
+        // Mouse port (`F11`), and BG1..BG4/OBJ layer toggles (`5..9` or `Alt+1..Alt+5`).
+        if is_snes {
             if key.code == KeyCode::F(6) || key.code == KeyCode::Char('M') {
                 self.toggle_snes_mouse_mode();
                 return Ok(());
@@ -1044,6 +1383,21 @@ impl TuiApp {
             KeyCode::Char('7') if is_snes => self.toggle_snes_layer(snes_layer_mask::BG3),
             KeyCode::Char('8') if is_snes => self.toggle_snes_layer(snes_layer_mask::BG4),
             KeyCode::Char('9') if is_snes => self.toggle_snes_layer(snes_layer_mask::OBJ),
+            KeyCode::Char('5') if is_nds => {
+                self.toggle_nds_layer(self.nds_layer_target_sub, nds_layer_mask::BG0)
+            }
+            KeyCode::Char('6') if is_nds => {
+                self.toggle_nds_layer(self.nds_layer_target_sub, nds_layer_mask::BG1)
+            }
+            KeyCode::Char('7') if is_nds => {
+                self.toggle_nds_layer(self.nds_layer_target_sub, nds_layer_mask::BG2)
+            }
+            KeyCode::Char('8') if is_nds => {
+                self.toggle_nds_layer(self.nds_layer_target_sub, nds_layer_mask::BG3)
+            }
+            KeyCode::Char('9') if is_nds => {
+                self.toggle_nds_layer(self.nds_layer_target_sub, nds_layer_mask::OBJ)
+            }
             // Execution controls: Space passes through to MSX Space on MSX, pauses on NES; `p`/F2 pause everywhere.
             KeyCode::Char(' ') => {
                 if is_msx {
@@ -1242,18 +1596,22 @@ impl TuiApp {
                     self.press_gamepad_bit(button_bits::B.trailing_zeros() as usize);
                 }
             }
-            KeyCode::Char('a') if is_snes => {
+            KeyCode::Char('a') if is_snes || is_nds => {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
-            KeyCode::Char('d') if is_snes => {
+            KeyCode::Char('d') if is_snes || is_nds => {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
-            KeyCode::Char('w') if is_snes => {
+            KeyCode::Char('w') if is_snes || is_nds => {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
-            KeyCode::Char('e') if is_snes => {
+            KeyCode::Char('e') if is_snes || is_nds => {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
+            KeyCode::Char('l') if is_nds => self.toggle_nds_lid(),
+            KeyCode::Char('t') if is_nds => self.toggle_nds_touch(),
+            KeyCode::Char('k') if is_nds => self.pulse_nds_mic_blow(),
+            KeyCode::Char('K') if is_nds => self.toggle_nds_mic_blow_latch(),
             KeyCode::Enter => {
                 self.press_gamepad_bit(button_bits::START.trailing_zeros() as usize);
                 if is_msx {

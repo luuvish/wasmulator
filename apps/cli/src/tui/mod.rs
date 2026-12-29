@@ -21,7 +21,6 @@ use ratatui::Terminal;
 use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, TuiArgs};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
-use crate::media_io::surface_to_rgba;
 use crate::tui::graphics::{
     detect_protocol, encode_kitty_rgba, encode_sixel_rgba, kitty_clear_sequence,
     resize_rgba_nearest, GraphicsProtocol,
@@ -89,6 +88,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         snes_pseudo_hires: args.snes_pseudo_hires,
         snes_deinterlace: args.snes_deinterlace.clone(),
         snes_mouse_port: args.snes_mouse_port,
+        nds_3d_scale: args.nds_3d_scale,
+        nds_lcd_correction: args.nds_lcd_correction,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -163,6 +164,7 @@ pub fn run_tui_loop(app: &mut TuiApp) -> Result<(), CliError> {
         terminal.draw(|frame| {
             layout_meta = draw_tui(frame, app);
         })?;
+        app.last_viewport_rect = layout_meta.viewport_inner;
 
         // Flush Tier 1 (Kitty) or Tier 2 (Sixel) direct pixel output into viewport area.
         if app.protocol != GraphicsProtocol::HalfBlock {
@@ -200,11 +202,9 @@ pub fn run_tui_loop(app: &mut TuiApp) -> Result<(), CliError> {
 }
 
 fn flush_pixel_protocol(app: &TuiApp, vp: ratatui::layout::Rect) -> Result<(), CliError> {
-    let (Some(meta), Some(raw)) = (app.framebuffer.meta(0), app.framebuffer.presented_pixels(0))
-    else {
+    let Some(img) = app.composite_viewport_rgba()? else {
         return Ok(());
     };
-    let img = surface_to_rgba(raw, meta.width, meta.height, meta.stride_bytes, meta.format)?;
     let mut stdout = io::stdout();
     execute!(stdout, MoveTo(vp.x, vp.y))?;
 

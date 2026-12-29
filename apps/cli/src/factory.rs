@@ -12,6 +12,8 @@ use wasmulator_core_api::{
 use wasmulator_msx::megarom::MapperKind;
 use wasmulator_msx::profile::media_slots as msx_media_slots;
 use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
+use wasmulator_nds::profile::{firmware_ids as nds_firmware_ids, media_slots as nds_media_slots};
+use wasmulator_nds::{crc16_nds, NdsConfig, NdsMachine, NDS_HEADER_BYTES};
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
 use wasmulator_runtime_common::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
 use wasmulator_snes::profile::{
@@ -436,6 +438,7 @@ pub fn open_growable_save_storage(
 ///
 /// - On MSX: `.dsk` -> Floppy A (slot 2), `.cas` -> Cassette (slot 4), else Cartridge A (slot 0).
 /// - On SNES: `.srm`/`.sav` -> Battery SRAM (slot 1), else Cartridge (slot 0).
+/// - On NDS: `.sav`/`.dsv` -> Save Backup (slot 1), else Game Card (slot 0).
 pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         match system {
@@ -452,13 +455,16 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
             {
                 return snes_media_slots::BATTERY_SRAM;
             }
+            SystemId::Nds if ext.eq_ignore_ascii_case("sav") || ext.eq_ignore_ascii_case("dsv") => {
+                return nds_media_slots::SAVE_BACKUP;
+            }
             _ => {}
         }
     }
     0
 }
 
-/// Normalizes firmware slot names for `system` (MSX BIOS aliases and SNES uPD77C25 DSP aliases).
+/// Normalizes firmware slot names for `system` (MSX BIOS, SNES uPD77C25 DSP, and NDS BYO BIOS/Firmware aliases).
 pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path) -> String {
     let lowered = raw_slot.trim().to_ascii_lowercase();
     match system {
@@ -506,6 +512,41 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Nds => match lowered.as_str() {
+            "bios7" | "nds-bios7" | "nds_bios7" | "arm7-bios" | "arm7_bios" => {
+                String::from(nds_firmware_ids::BIOS7)
+            }
+            "bios9" | "nds-bios9" | "nds_bios9" | "arm9-bios" | "arm9_bios" => {
+                String::from(nds_firmware_ids::BIOS9)
+            }
+            "firmware" | "nds-firmware" | "nds_firmware" | "fw" => {
+                String::from(nds_firmware_ids::FIRMWARE)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("bios7") || fname.contains("arm7") {
+                    String::from(nds_firmware_ids::BIOS7)
+                } else if fname.contains("bios9") || fname.contains("arm9") {
+                    String::from(nds_firmware_ids::BIOS9)
+                } else if fname.contains("firmware") || fname.contains("fw") {
+                    String::from(nds_firmware_ids::FIRMWARE)
+                } else if let Ok(meta) = fs::metadata(path) {
+                    match meta.len() {
+                        16_384 => String::from(nds_firmware_ids::BIOS7),
+                        4_096 => String::from(nds_firmware_ids::BIOS9),
+                        262_144 => String::from(nds_firmware_ids::FIRMWARE),
+                        _ => lowered,
+                    }
+                } else {
+                    lowered
+                }
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -531,9 +572,13 @@ pub struct MachineLaunchConfig {
     pub snes_deinterlace: Option<String>,
     /// SNES Mouse port (`-1` = auto, `0` = Port 1, `1` = Port 2).
     pub snes_mouse_port: Option<i8>,
+    /// NDS internal hardware 3D resolution scale factor (`1..=4`, default `1`).
+    pub nds_3d_scale: Option<u8>,
+    /// Enable NDS LCD color/gamma correction LUT (NDS only).
+    pub nds_lcd_correction: bool,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
-    /// MSX `.dsk` and SNES `.srm` flush back to disk. Set to `false` in `test-suite` runs so
-    /// shared test fixtures are never mutated on disk.
+    /// MSX `.dsk`, SNES `.srm`, and NDS `.sav` flush back to disk. Set to `false` in `test-suite`
+    /// runs so shared test fixtures are never mutated on disk.
     pub writable_file_backing: bool,
 }
 
@@ -553,6 +598,8 @@ impl MachineLaunchConfig {
             snes_pseudo_hires: false,
             snes_deinterlace: None,
             snes_mouse_port: None,
+            nds_3d_scale: None,
+            nds_lcd_correction: false,
             writable_file_backing: true,
         }
     }
@@ -577,7 +624,7 @@ pub trait MachineFactory {
     fn create(&self, config: &MachineLaunchConfig) -> Result<Box<dyn CliMachine>, CliError>;
 }
 
-/// Default production machine factory wiring implemented Phase 1–3 engines (NES, MSX, SNES).
+/// Default production machine factory wiring implemented Phase 1–4 engines (NES, MSX, SNES, NDS).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DefaultMachineFactory;
 
@@ -666,6 +713,21 @@ impl MachineFactory for DefaultMachineFactory {
                 snes_cfg = snes_cfg.with_mouse_port(mouse_port);
                 Ok(Box::new(SnesMachine::with_config(snes_cfg)))
             }
+            SystemId::Nds => {
+                let scale = match config.nds_3d_scale {
+                    None => 1,
+                    Some(s @ 1..=4) => s,
+                    Some(other) => {
+                        return Err(CliError::InvalidArgument(format!(
+                            "invalid NDS 3D scale '{other}' (expected 1..=4)"
+                        )));
+                    }
+                };
+                let nds_cfg = NdsConfig::default()
+                    .with_internal_3d_scale(scale)
+                    .with_lcd_color_correction(config.nds_lcd_correction);
+                Ok(Box::new(NdsMachine::with_config(nds_cfg)))
+            }
             other => Err(CliError::UnsupportedSystem(format!(
                 "system '{other}' is scheduled for a future phase"
             ))),
@@ -739,6 +801,18 @@ pub fn mount_launch_assets(
             machine.mount_media(slot_id, storage)?;
             continue;
         }
+        if config.system == SystemId::Nds && slot_id == nds_media_slots::GAME_CARD {
+            // Stream Game Card ROM synchronously via `FileBlockStorage` directly into `sys-nds`'s
+            // built-in 64 KiB `LruBlockCache` so >64 MiB / 512 MiB ROMs never copy into RAM.
+            let storage = FileBlockStorage::open_read_only(path)?;
+            machine.mount_media(slot_id, Box::new(storage))?;
+            continue;
+        }
+        if config.system == SystemId::Nds && slot_id == nds_media_slots::SAVE_BACKUP {
+            let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -803,8 +877,8 @@ pub fn add_cli_cheat(
     Ok(engine.parse_and_add(system, name, trimmed)?)
 }
 
-/// Parses `--cheats` arguments (comma/semicolon-separated specs, or `@path` cheat files)
-/// into a populated [`CheatEngine`].
+/// Parses `--cheats` arguments (comma/semicolon-separated specs, Action Replay DS scripts,
+/// or `@path` cheat files) into a populated [`CheatEngine`].
 pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngine, CliError> {
     let mut engine = CheatEngine::new();
     let mut idx = 1usize;
@@ -814,10 +888,69 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
         let trimmed = spec.trim();
         if let Some(file_path) = trimmed.strip_prefix('@') {
             let content = fs::read_to_string(file_path)?;
-            for line in content.lines() {
-                let line = line.split('#').next().unwrap_or("").trim();
-                if !line.is_empty() {
-                    raw_entries.push(line.to_string());
+            if system == SystemId::Nds {
+                // Keep contiguous multi-line Action Replay DS blocks intact so offset/conditional
+                // opcodes (`D3`/`DC`/`5x`/`9x`/`Ex`/`D2`) decode together; flush on blank lines
+                // or Raw `:` entries.
+                let mut ards_block = Vec::new();
+                for line in content.lines() {
+                    let line = line.split('#').next().unwrap_or("").trim();
+                    if line.is_empty() {
+                        if !ards_block.is_empty() {
+                            raw_entries.push(ards_block.join("\n"));
+                            ards_block.clear();
+                        }
+                    } else if line.contains(':') {
+                        if !ards_block.is_empty() {
+                            raw_entries.push(ards_block.join("\n"));
+                            ards_block.clear();
+                        }
+                        raw_entries.push(line.to_string());
+                    } else {
+                        ards_block.push(line.to_string());
+                    }
+                }
+                if !ards_block.is_empty() {
+                    raw_entries.push(ards_block.join("\n"));
+                }
+            } else {
+                for line in content.lines() {
+                    let line = line.split('#').next().unwrap_or("").trim();
+                    if !line.is_empty() {
+                        raw_entries.push(line.to_string());
+                    }
+                }
+            }
+        } else if system == SystemId::Nds {
+            for comma_part in trimmed.split(',') {
+                let comma_part = comma_part.trim();
+                if comma_part.is_empty() {
+                    continue;
+                }
+                if !comma_part.contains(':') {
+                    // Preserve `;` and newlines inside Action Replay DS scripts.
+                    raw_entries.push(comma_part.to_string());
+                } else {
+                    // Mixed or Raw `;`-separated entries: group consecutive non-Raw ARDS lines.
+                    let mut ards_group = Vec::new();
+                    for semi_part in comma_part.split(';') {
+                        let semi_part = semi_part.trim();
+                        if semi_part.is_empty() {
+                            continue;
+                        }
+                        if semi_part.contains(':') {
+                            if !ards_group.is_empty() {
+                                raw_entries.push(ards_group.join("; "));
+                                ards_group.clear();
+                            }
+                            raw_entries.push(semi_part.to_string());
+                        } else {
+                            ards_group.push(semi_part.to_string());
+                        }
+                    }
+                    if !ards_group.is_empty() {
+                        raw_entries.push(ards_group.join("; "));
+                    }
                 }
             }
         } else {
@@ -945,6 +1078,244 @@ pub fn build_snes_bench_smoke_rom() -> Vec<u8> {
     let comp = !sum;
     rom[hdr + 0x1C..hdr + 0x1E].copy_from_slice(&comp.to_le_bytes());
     rom[hdr + 0x1E..hdr + 0x20].copy_from_slice(&sum.to_le_bytes());
+    rom
+}
+
+/// Minimal clean-room ARMv4T/ARMv5TE machine-code emitter for the synthetic NDS bench smoke ROM.
+struct MiniArmAsm {
+    base: u32,
+    words: Vec<u32>,
+    lit_patches: Vec<(usize, u32)>,
+}
+
+impl MiniArmAsm {
+    fn new(base: u32) -> Self {
+        Self {
+            base,
+            words: Vec::new(),
+            lit_patches: Vec::new(),
+        }
+    }
+
+    fn pc(&self) -> u32 {
+        self.base + (self.words.len() as u32) * 4
+    }
+
+    fn emit(&mut self, w: u32) {
+        self.words.push(w);
+    }
+
+    fn mov_imm(&mut self, rd: u32, imm8: u8) {
+        self.emit(0xE3A0_0000 | (rd << 12) | u32::from(imm8));
+    }
+
+    fn ldr_lit(&mut self, rd: u32, val: u32) {
+        let idx = self.words.len();
+        self.lit_patches.push((idx, val));
+        self.emit(0xE59F_0000 | (rd << 12));
+    }
+
+    fn add_imm(&mut self, rd: u32, rn: u32, imm8: u8) {
+        self.emit(0xE280_0000 | (rn << 16) | (rd << 12) | u32::from(imm8));
+    }
+
+    fn and_imm(&mut self, rd: u32, rn: u32, imm8: u8) {
+        self.emit(0xE200_0000 | (rn << 16) | (rd << 12) | u32::from(imm8));
+    }
+
+    fn str32(&mut self, rd: u32, rn: u32, off12: u16) {
+        self.emit(0xE580_0000 | (rn << 16) | (rd << 12) | u32::from(off12 & 0xFFF));
+    }
+
+    fn ldr32(&mut self, rd: u32, rn: u32, off12: u16) {
+        self.emit(0xE590_0000 | (rn << 16) | (rd << 12) | u32::from(off12 & 0xFFF));
+    }
+
+    fn str16(&mut self, rd: u32, rn: u32, off8: u8) {
+        let hi = u32::from(off8 >> 4);
+        let lo = u32::from(off8 & 0xF);
+        self.emit(0xE1C0_00B0 | (rn << 16) | (rd << 12) | (hi << 8) | lo);
+    }
+
+    fn swi(&mut self, num: u8) {
+        self.emit(0xEF00_0000 | (u32::from(num) << 16));
+    }
+
+    fn b_cond(&mut self, cond: u32, target: u32) {
+        let cur_pc = self.pc();
+        let diff = (target as i64 - (cur_pc as i64 + 8)) >> 2;
+        self.emit(((cond & 0xF) << 28) | 0x0A00_0000 | ((diff as u32) & 0x00FF_FFFF));
+    }
+
+    fn b(&mut self, target: u32) {
+        self.b_cond(0xE, target);
+    }
+
+    fn bne(&mut self, target: u32) {
+        self.b_cond(0x1, target);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let patches = std::mem::take(&mut self.lit_patches);
+        for (ins_idx, val) in patches {
+            let lit_idx = self.words.len();
+            self.words.push(val);
+            let ins_pc = self.base + (ins_idx as u32) * 4 + 8;
+            let lit_addr = self.base + (lit_idx as u32) * 4;
+            let off = lit_addr - ins_pc;
+            debug_assert!(off < 4096);
+            self.words[ins_idx] |= off;
+        }
+        let mut bytes = Vec::with_capacity(self.words.len() * 4);
+        for w in self.words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+/// Builds a clean-room synthetic dual-CPU ARM9+ARM7 `.nds` homebrew ROM used as a fallback by
+/// `wasmulator bench --system nds` when no external `--media` ROM path is supplied.
+///
+/// Exercises real ARM946E-S & ARM7TDMI execution, dual-screen Engine A & Engine B 2D palettes,
+/// GX 3D triangle submission (`WGP1` `SHADER_NDS_3D`), and `SWI 0x05` (`VBlankIntrWait`) pacing.
+pub fn build_nds_bench_smoke_rom() -> Vec<u8> {
+    let arm9_base = 0x0200_0000u32;
+    let arm7_base = 0x0238_0000u32;
+
+    // ---- ARM946E-S program ----
+    let mut a9 = MiniArmAsm::new(arm9_base);
+    // Engine A backdrop = dark blue (0x5000), Engine B backdrop = emerald green (0x0320)
+    a9.ldr_lit(0, 0x0500_0000);
+    a9.ldr_lit(1, 0x5000);
+    a9.str16(1, 0, 0);
+    a9.ldr_lit(0, 0x0500_0400);
+    a9.ldr_lit(1, 0x0320);
+    a9.str16(1, 0, 0);
+
+    // Engine A DISPCNT = Mode 0 | BG0 | BG0_3D (`0x0001_0108`), Engine B = Mode 0 (`0x0001_0000`)
+    a9.ldr_lit(0, 0x0400_0000);
+    a9.ldr_lit(1, 0x0001_0108);
+    a9.str32(1, 0, 0);
+    a9.mov_imm(1, 1 << 3);
+    a9.str16(1, 0, 4); // DISPSTAT9 VBlank IRQ enable
+    a9.ldr_lit(0, 0x0400_1000);
+    a9.ldr_lit(1, 0x0001_0000);
+    a9.str32(1, 0, 0);
+
+    // Enable VBlank IRQ bit in IE9 (`$0400_0210`)
+    a9.ldr_lit(0, 0x0400_0210);
+    a9.mov_imm(1, 1);
+    a9.str32(1, 0, 0);
+
+    // Configure GX 3D identity matrices & 256×192 viewport
+    a9.ldr_lit(4, 0x0400_0400);
+    a9.mov_imm(2, 0);
+    a9.str32(2, 4, 0x10 << 2); // MTX_MODE = Projection
+    a9.str32(2, 4, 0x15 << 2); // MTX_IDENTITY
+    a9.mov_imm(1, 2);
+    a9.str32(1, 4, 0x10 << 2); // MTX_MODE = Pos+Vec
+    a9.str32(2, 4, 0x15 << 2); // MTX_IDENTITY
+    a9.ldr_lit(1, (191 << 24) | (255 << 16));
+    a9.str32(1, 4, 0x60 << 2); // VIEWPORT 0,0..255,191
+
+    // Per-frame ARM9 loop: small ALU workload + animated GX 3D triangle + SWAP_BUFFERS + VBlankIntrWait
+    let loop9 = a9.pc();
+    a9.ldr_lit(6, 0x0210_0000);
+    a9.ldr32(5, 6, 0);
+    a9.add_imm(5, 5, 1);
+    a9.str32(5, 6, 0);
+
+    a9.mov_imm(7, 160);
+    let work9 = a9.pc();
+    a9.add_imm(8, 8, 1);
+    a9.emit(0xE257_7001); // SUBS R7, R7, #1
+    a9.bne(work9);
+
+    // Vary Engine B backdrop subtly each frame so dual-screen hash evolves deterministically
+    a9.ldr_lit(0, 0x0500_0400);
+    a9.and_imm(1, 5, 0x1F);
+    a9.ldr_lit(3, 0x0320);
+    a9.emit(0xE181_1003); // ORR R1, R1, R3
+    a9.str16(1, 0, 0);
+
+    // Submit 1 untextured GX triangle + SWAP_BUFFERS
+    a9.str32(2, 4, 0x40 << 2); // BEGIN_VTXS (Triangles)
+    a9.and_imm(3, 5, 0x1F);
+    a9.str32(3, 4, 0x20 << 2); // COLOR
+    a9.ldr_lit(3, (31 << 16) | (3 << 6)); // POLYGON_ATTR: alpha=31, front+back
+    a9.str32(3, 4, 0x29 << 2);
+    a9.ldr_lit(
+        3,
+        ((-1536i16 as u16) as u32) | (((-1536i16 as u16) as u32) << 16),
+    );
+    a9.str32(3, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.ldr_lit(
+        3,
+        ((1536i16 as u16) as u32) | (((-1536i16 as u16) as u32) << 16),
+    );
+    a9.str32(3, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.ldr_lit(3, ((1536i16 as u16) as u32) << 16);
+    a9.str32(3, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x41 << 2); // END_VTXS
+    a9.str32(2, 4, 0x50 << 2); // SWAP_BUFFERS
+    a9.swi(0x05); // VBlankIntrWait
+    a9.b(loop9);
+    let arm9_code = a9.finish();
+
+    // ---- ARM7TDMI program ----
+    let mut a7 = MiniArmAsm::new(arm7_base);
+    a7.ldr_lit(0, 0x0400_0004);
+    a7.mov_imm(1, 1 << 3);
+    a7.str16(1, 0, 0); // DISPSTAT7 VBlank IRQ enable
+    a7.ldr_lit(0, 0x0400_0210);
+    a7.mov_imm(1, 1);
+    a7.str32(1, 0, 0); // IE7 = VBlank
+
+    let loop7 = a7.pc();
+    a7.ldr_lit(6, 0x0210_0004);
+    a7.ldr32(1, 6, 0);
+    a7.add_imm(1, 1, 1);
+    a7.str32(1, 6, 0);
+    a7.mov_imm(7, 48);
+    let work7 = a7.pc();
+    a7.emit(0xE257_7001); // SUBS R7, R7, #1
+    a7.bne(work7);
+    a7.swi(0x05); // VBlankIntrWait
+    a7.b(loop7);
+    let arm7_code = a7.finish();
+
+    // Assemble clean-room 64 KiB homebrew `.nds` ROM (ARM9 @ 0x8000, ARM7 @ 0xA000)
+    let arm9_off: usize = 0x8000;
+    let arm7_off: usize = 0xA000;
+    let total_len: usize = 0x10000;
+    let mut rom = vec![0u8; total_len];
+    rom[0x000..0x00C].copy_from_slice(b"WMLT_BENCH97");
+    rom[0x00C..0x010].copy_from_slice(b"WMLT");
+    rom[0x010..0x012].copy_from_slice(b"00");
+    rom[0x014] = 1; // 256 KiB nominal chip
+
+    rom[0x020..0x024].copy_from_slice(&(arm9_off as u32).to_le_bytes());
+    rom[0x024..0x028].copy_from_slice(&arm9_base.to_le_bytes());
+    rom[0x028..0x02C].copy_from_slice(&arm9_base.to_le_bytes());
+    rom[0x02C..0x030].copy_from_slice(&(arm9_code.len() as u32).to_le_bytes());
+
+    rom[0x030..0x034].copy_from_slice(&(arm7_off as u32).to_le_bytes());
+    rom[0x034..0x038].copy_from_slice(&arm7_base.to_le_bytes());
+    rom[0x038..0x03C].copy_from_slice(&arm7_base.to_le_bytes());
+    rom[0x03C..0x040].copy_from_slice(&(arm7_code.len() as u32).to_le_bytes());
+
+    rom[0x080..0x084].copy_from_slice(&(total_len as u32).to_le_bytes());
+    rom[0x084..0x088].copy_from_slice(&(NDS_HEADER_BYTES as u32).to_le_bytes());
+
+    let crc = crc16_nds(0xFFFF, &rom[0x000..0x15E]);
+    rom[0x15E..0x160].copy_from_slice(&crc.to_le_bytes());
+
+    rom[arm9_off..arm9_off + arm9_code.len()].copy_from_slice(&arm9_code);
+    rom[arm7_off..arm7_off + arm7_code.len()].copy_from_slice(&arm7_code);
     rom
 }
 
@@ -1297,5 +1668,100 @@ mod tests {
         ));
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn nds_factory_options_cheats_firmware_and_smoke_rom() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Nds, None);
+        cfg.nds_3d_scale = Some(3);
+        cfg.nds_lcd_correction = true;
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Nds);
+        let nds = machine.as_any().downcast_ref::<NdsMachine>().unwrap();
+        assert_eq!(nds.config().clamped_3d_scale(), 3);
+        assert!(nds.config().lcd_color_correction);
+
+        // Invalid 3D scale rejected cleanly
+        let mut bad = MachineLaunchConfig::new(SystemId::Nds, None);
+        bad.nds_3d_scale = Some(5);
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // Firmware slot normalization
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Nds, "bios7", Path::new("bios7.bin")),
+            nds_firmware_ids::BIOS7
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Nds, "bios", Path::new("my_arm9.bin")),
+            nds_firmware_ids::BIOS9
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Nds, "firmware", Path::new("fw.bin")),
+            nds_firmware_ids::FIRMWARE
+        );
+
+        // Media slot routing
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Nds, Path::new("game.nds")),
+            nds_media_slots::GAME_CARD
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Nds, Path::new("game.srl")),
+            nds_media_slots::GAME_CARD
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Nds, Path::new("game.ids")),
+            nds_media_slots::GAME_CARD
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Nds, Path::new("game.sav")),
+            nds_media_slots::SAVE_BACKUP
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Nds, Path::new("game.dsv")),
+            nds_media_slots::SAVE_BACKUP
+        );
+
+        // ARDS (single + multi-line with offset/conditional) + Raw cheats
+        let engine = parse_cheat_specs(
+            SystemId::Nds,
+            &[String::from(
+                "02100300 1337C0DE, D3000000 02000000; 10100304 0000BEEF; D2000000 00000000, 00100308:8:5A",
+            )],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 3);
+        assert!(matches!(
+            engine.table().entries()[0].kind,
+            CheatKind::RamWrite {
+                addr: 0x0210_0300,
+                value: 0x1337_C0DE,
+                ..
+            }
+        ));
+        assert!(matches!(
+            engine.table().entries()[1].kind,
+            CheatKind::RamWrite {
+                addr: 0x0210_0304,
+                value: 0xBEEF,
+                ..
+            }
+        ));
+        assert!(matches!(
+            engine.table().entries()[2].kind,
+            CheatKind::RamWrite {
+                addr: 0x0010_0308,
+                value: 0x5A,
+                ..
+            }
+        ));
+
+        // Synthetic bench smoke ROM boots cleanly in NdsMachine
+        let mut smoke = NdsMachine::new();
+        smoke.load_rom_bytes(build_nds_bench_smoke_rom()).unwrap();
     }
 }
