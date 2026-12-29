@@ -17,6 +17,7 @@ import {
 import {
   createZeroRumbleState,
   PCE_MEDIA_SLOT,
+  X68K_MEDIA_SLOT,
   type CoreInstance,
   type MovieStats,
   type Nds3dScale,
@@ -80,6 +81,11 @@ import {
 } from "./psx-control.js";
 import { dispatchSmsControlMessage, getSmsRuntimeConfig } from "./sms-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
+import {
+  dispatchX68kControlMessage,
+  getX68kCowStats,
+  getX68kRuntimeConfig,
+} from "./x68k-control.js";
 
 const workerScope = self as unknown as WorkerGlobalScopeLike;
 const EMPTY_GPU_CMD_BYTES = new Uint8Array(0);
@@ -198,6 +204,8 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     pc88Config: getPc88RuntimeConfig(core),
     mdConfig: getMdRuntimeConfig(core),
     smsConfig: getSmsRuntimeConfig(core),
+    x68kConfig: getX68kRuntimeConfig(core),
+    x68kCowStats: getX68kCowStats(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -389,7 +397,14 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           try {
             const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
             if (syncHandle) {
-              const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, isWritable);
+              const isX68kCowHdd =
+                core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0;
+              // Keep pinned X68000 HDD base read-only so all writes stay inside the sparse WCOV overlay
+              const dev = new OpfsSyncHandleBlockDevice(
+                msg.name,
+                syncHandle,
+                isX68kCowHdd ? false : isWritable,
+              );
               const mounted = mountLargeMediaDevice(
                 core,
                 blockStorage,
@@ -413,7 +428,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               post({
                 type: "notice",
                 severity: "info",
-                message: `Mounted pinned OPFS image '${msg.name}' (${(dev.byteLength / (1024 * 1024)).toFixed(1)} MiB · ${mounted.hostStreamed ? "OPFS SyncAccessHandle stream" : mounted.fullBytesLoaded ? "OPFS full image" : "header + block cache"}).`,
+                message: `Mounted pinned OPFS image '${msg.name}' (${(dev.byteLength / (1024 * 1024)).toFixed(1)} MiB · ${isX68kCowHdd ? "Pinned OPFS Base + CoW Overlay" : mounted.hostStreamed ? "OPFS SyncAccessHandle stream" : mounted.fullBytesLoaded ? "OPFS full image" : "header + block cache"}).`,
               });
               break;
             }
@@ -491,7 +506,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               msg.slotId,
               msg.name,
               dev,
-              false,
+              isWritable,
             );
             activeMediaBacking = mounted.backing;
           }
@@ -507,10 +522,12 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             post({ type: "pc88-disk-info", info: diskInfo });
           }
           const slotLabel = slotDesc?.label ?? `Slot ${msg.slotId}`;
+          const isX68kHdd =
+            core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0;
           post({
             type: "notice",
             severity: "info",
-            message: `Mounted '${msg.name}' in ${slotLabel} (${activeMediaBacking === "memory" ? (isWritable ? "Writable RAM/OPFS" : "RAM ≤64 MiB") : "FileReaderSync stream >64 MiB"}).`,
+            message: `Mounted '${msg.name}' in ${slotLabel} (${activeMediaBacking === "memory" ? (isX68kHdd ? "CoW Overlay (RAM base ≤64 MiB)" : isWritable ? "Writable RAM/OPFS" : "RAM ≤64 MiB") : isX68kHdd ? "FileReaderSync >64 MiB + CoW OPFS Overlay" : "FileReaderSync stream >64 MiB"}).`,
           });
         } else if (msg.bytes) {
           const dev = new MemoryBlockDevice(msg.name, msg.bytes, isWritable);
@@ -543,11 +560,16 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       blockStorage.eject(msg.slotId);
       if (
         msg.slotId === 0 ||
-        (core?.descriptor.slug === "pce" && msg.slotId === PCE_MEDIA_SLOT.CDROM_DISC)
+        (core?.descriptor.slug === "pce" && msg.slotId === PCE_MEDIA_SLOT.CDROM_DISC) ||
+        (core?.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0)
       ) {
         activeMediaBacking =
           blockStorage.get(0)?.kind ??
-          (core?.descriptor.slug === "pce" ? blockStorage.get(PCE_MEDIA_SLOT.CDROM_DISC)?.kind : undefined);
+          (core?.descriptor.slug === "pce"
+            ? blockStorage.get(PCE_MEDIA_SLOT.CDROM_DISC)?.kind
+            : core?.descriptor.slug === "x68k"
+              ? blockStorage.get(X68K_MEDIA_SLOT.HDD0)?.kind
+              : undefined);
       }
       core?.ejectMedia(msg.slotId);
       if (!slotDesc?.hotSwappable) {
@@ -822,6 +844,37 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-x68k-profile":
+    case "set-x68k-ram-mb":
+    case "set-x68k-video-options":
+    case "x68k-import-cow-overlay":
+    case "x68k-export-cow-overlay":
+    case "x68k-reset-cow-overlay": {
+      if (!core) return;
+      const result = dispatchX68kControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response, result.transfer);
+      }
+      break;
+    }
+
     case "cassette-control": {
       if (!core || !core.cassetteControl) return;
       const status = core.cassetteControl(msg.action, msg.blockIndex);
@@ -953,6 +1006,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           movieStats: getMovieStats(),
           batteryDirty,
           dirtyMediaSlots: dirtyMediaSlots.length > 0 ? dirtyMediaSlots : undefined,
+          x68kCowStats: getX68kCowStats(core),
           cassetteStatus: core.getCassetteStatus?.(),
           mediaBacking: activeMediaBacking,
           videoWidth: presented.videoWidth,

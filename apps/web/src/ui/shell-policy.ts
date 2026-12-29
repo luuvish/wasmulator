@@ -18,6 +18,8 @@ import {
   DEFAULT_SMS_RUNTIME_CONFIG,
   DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_RUNTIME_CONFIG,
+  DEFAULT_X68K_RUNTIME_CONFIG,
+  DEFAULT_X68K_VIDEO_OPTIONS,
   GB_FIRMWARE_KEYS,
   GBA_FIRMWARE_KEYS,
   MSX_MEDIA_SLOT,
@@ -29,6 +31,10 @@ import {
   PSX_FIRMWARE_KEYS,
   SMS_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
+  X68K_FIRMWARE_KEYS,
+  X68K_MEDIA_SLOT,
+  X68K_RAM_MAX_MB,
+  X68K_RAM_MIN_MB,
   type DisplayDescriptor,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
@@ -61,6 +67,9 @@ import {
   type SnesRuntimeConfig,
   type SystemDescriptor,
   type SystemSlug,
+  type X68kJoypadMode,
+  type X68kMachineProfile,
+  type X68kRuntimeConfig,
 } from "../abi/types.js";
 import { cloneGbDmgPalette, describeSecondaryDisplay } from "../renderer/calibration.js";
 
@@ -90,9 +99,19 @@ export const MD_DIRECT_BOOT_BADGE =
 export const SMS_CONFIG_STORAGE_KEY = "sms-config";
 export const SMS_DIRECT_BOOT_DEFAULT_BADGE =
   "Direct Cartridge Boot Active (No BIOS required; optional BYO sms-bios / gg-bios)";
+export const X68K_CONFIG_STORAGE_KEY = "x68k-config";
+export const X68K_HLE_DEFAULT_BADGE =
+  "Clean-Room HLE IPL/IOCS + Embedded JIS Font Active (Zero Proprietary ROMs)";
 
 export interface SmsFirmwareStatusSummary {
   readonly mode: "direct-boot" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export interface X68kFirmwareStatusSummary {
+  readonly mode: "hle" | "byo-partial" | "byo-all";
   readonly badgeText: string;
   readonly noticeText: string;
   readonly loadedKeys: readonly string[];
@@ -214,6 +233,96 @@ export function formatSmsFirmwareStatus(
 
 export function smsBatterySaveFilename(mediaKey: string): string {
   return `${mediaKey}.sav`;
+}
+
+export function resolveX68kRuntimeConfig(
+  persisted: Partial<X68kRuntimeConfig> | null | undefined,
+): X68kRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      ...DEFAULT_X68K_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_X68K_VIDEO_OPTIONS },
+    };
+  }
+  const profile: X68kMachineProfile =
+    persisted.profile === "x68000-ace" || persisted.profile === "x68030"
+      ? persisted.profile
+      : "x68000-xvi";
+  const rawRam = Number(persisted.ramMb);
+  const ramMb = Number.isFinite(rawRam)
+    ? Math.max(X68K_RAM_MIN_MB, Math.min(X68K_RAM_MAX_MB, Math.round(rawRam)))
+    : DEFAULT_X68K_RUNTIME_CONFIG.ramMb;
+  const scanlines =
+    typeof persisted.scanlines === "boolean"
+      ? persisted.scanlines
+      : DEFAULT_X68K_RUNTIME_CONFIG.scanlines;
+  const rawJoypad = persisted.joypadMode;
+  const joypadMode: X68kJoypadMode =
+    rawJoypad === "atari-2btn" || rawJoypad === "cyberstick" ? rawJoypad : "6-button";
+  const vo = persisted.videoOptions;
+  return {
+    profile,
+    ramMb,
+    scanlines,
+    joypadMode,
+    videoOptions: {
+      textEnabled:
+        typeof vo?.textEnabled === "boolean"
+          ? vo.textEnabled
+          : DEFAULT_X68K_VIDEO_OPTIONS.textEnabled,
+      gvramEnabled:
+        typeof vo?.gvramEnabled === "boolean"
+          ? vo.gvramEnabled
+          : DEFAULT_X68K_VIDEO_OPTIONS.gvramEnabled,
+      spritesEnabled:
+        typeof vo?.spritesEnabled === "boolean"
+          ? vo.spritesEnabled
+          : DEFAULT_X68K_VIDEO_OPTIONS.spritesEnabled,
+      bgEnabled:
+        typeof vo?.bgEnabled === "boolean"
+          ? vo.bgEnabled
+          : DEFAULT_X68K_VIDEO_OPTIONS.bgEnabled,
+      extendedSpriteLimit:
+        typeof vo?.extendedSpriteLimit === "boolean"
+          ? vo.extendedSpriteLimit
+          : DEFAULT_X68K_VIDEO_OPTIONS.extendedSpriteLimit,
+    },
+  };
+}
+
+export function formatX68kFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): X68kFirmwareStatusSummary {
+  const loadedKeys = X68K_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "hle",
+      badgeText: X68K_HLE_DEFAULT_BADGE,
+      noticeText:
+        "Clean-Room HLE IPL ($FF0000+) / TRAP #15 IOCS + embedded permissive JIS Kanji font run out of the box (zero proprietary ROMs shipped). Optional local BYO x68k-ipl (128 KiB), x68k-cgrom (768 KiB), and x68k-scsi (8 KiB) stay strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === X68K_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: `BYO X68000 ROMs Loaded (${loadedKeys.length}/${X68K_FIRMWARE_KEYS.length})`,
+      noticeText:
+        "Local BYO X68000 IPL (128 KiB), CGROM (768 KiB), and SCSI Boot ROM (8 KiB) are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE IPL/IOCS + Embedded JIS Font.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO X68000 ROMs Loaded (${loadedKeys.length}/${X68K_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for remaining slots`,
+    noticeText:
+      "Optional local BYO X68000 ROMs override HLE cleanly per slot while unpopulated slots stay on Clean-Room HLE IPL/IOCS + Embedded JIS Font.",
+    loadedKeys,
+  };
+}
+
+export function x68kCowOverlayKey(hddFilename: string): string {
+  return `x68k-hdd-${hddFilename}.wcov`;
 }
 
 export interface Pc88FirmwareStatusSummary {
@@ -1055,6 +1164,16 @@ export function shouldHardResetOnMediaMount(
     return (
       slotId === PC88_MEDIA_SLOT.DRIVE_1 &&
       !occupiedSlotsBeforeMount.has(PC88_MEDIA_SLOT.DRIVE_1)
+    );
+  }
+  if (systemSlug === "x68k") {
+    if (slotId === X68K_MEDIA_SLOT.HDD0) {
+      return true;
+    }
+    return (
+      slotId === X68K_MEDIA_SLOT.FDD0 &&
+      !occupiedSlotsBeforeMount.has(X68K_MEDIA_SLOT.FDD0) &&
+      !occupiedSlotsBeforeMount.has(X68K_MEDIA_SLOT.HDD0)
     );
   }
   if (systemSlug !== "msx") return false;

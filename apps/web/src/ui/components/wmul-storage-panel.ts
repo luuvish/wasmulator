@@ -16,6 +16,8 @@ import {
   PSX_MEDIA_SLOT,
   SMS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
+  X68K_MEDIA_SLOT,
+  X68K_RAM_SIZES_MB,
   type CassetteStatus,
   type FirmwareSlotDescriptor,
   type GbHardwareProfile,
@@ -34,6 +36,9 @@ import {
   type SmsProfile,
   type SnesRegion,
   type SystemSlug,
+  type X68kCowOverlayStats,
+  type X68kMachineProfile,
+  type X68kRuntimeConfig,
 } from "../../abi/types.js";
 import type { FlushStatus } from "../../storage/debounced-flush.js";
 import {
@@ -54,6 +59,7 @@ import {
   formatPsxFirmwareStatus,
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
+  formatX68kFirmwareStatus,
   MD_DIRECT_BOOT_BADGE,
 } from "../shell-policy.js";
 
@@ -91,6 +97,9 @@ export interface StoragePanelState {
   pc88Config?: Pc88RuntimeConfig | null;
   mdRegion?: MdRegion | null;
   smsProfile?: SmsProfile | null;
+  x68kConfig?: X68kRuntimeConfig | null;
+  x68kCowStats?: X68kCowOverlayStats | null;
+  x68kCowReadOnly?: boolean;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -136,6 +145,9 @@ export class WmulStoragePanelElement extends HTMLElement {
     pc88Config: null,
     mdRegion: null,
     smsProfile: null,
+    x68kConfig: null,
+    x68kCowStats: null,
+    x68kCowReadOnly: false,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -168,6 +180,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isPc88 = this.state.systemSlug === "pc88";
     const isMd = this.state.systemSlug === "md";
     const isSms = this.state.systemSlug === "sms";
+    const isX68k = this.state.systemSlug === "x68k";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -197,6 +210,9 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const smsFwStatus = isSms
       ? formatSmsFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const x68kFwStatus = isX68k
+      ? formatX68kFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -494,7 +510,7 @@ export class WmulStoragePanelElement extends HTMLElement {
             <p class="wmul-hint">Cartridge SRAM/FRAM and serial EEPROM (24Cxx) saves persist automatically to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
           </div>
         `
-        : "";
+      : "";
 
     const smsProfileVal = this.state.smsProfile ?? "auto";
     const smsConfigHtml =
@@ -522,6 +538,55 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const x68kProfileVal = this.state.x68kConfig?.profile ?? "x68000-xvi";
+    const x68kRamVal = this.state.x68kConfig?.ramMb ?? 4;
+    const x68kCow = this.state.x68kCowStats;
+    const x68kCowRo = Boolean(this.state.x68kCowReadOnly || x68kCow?.readOnlyLockConflict || this.state.readOnlyConflict);
+    const x68kCowSyncLabel = x68kCowRo
+      ? "Read-Only Lock Conflict"
+      : !x68kCow?.mounted
+        ? "No HDD Mounted"
+        : x68kCow.dirty
+          ? "Dirty (2s debounced OPFS flush)"
+          : "Synced (OPFS WCOV)";
+    const x68kConfigHtml =
+      isX68k && x68kFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="x68k-config-card">
+            <h4>X68000 / X68030 Profile, CoW OPFS HDD &amp; HLE IPL/IOCS</h4>
+            <div class="wmul-field">
+              <label for="wmul-x68k-storage-profile">Hardware Model</label>
+              <select id="wmul-x68k-storage-profile" class="wmul-select" data-el="x68k-storage-profile">
+                <option value="x68000-ace" ${x68kProfileVal === "x68000-ace" ? "selected" : ""}>X68000 Ace (10 MHz MC68000)</option>
+                <option value="x68000-xvi" ${x68kProfileVal === "x68000-xvi" ? "selected" : ""}>X68000 XVI (16 MHz MC68000)</option>
+                <option value="x68030" ${x68kProfileVal === "x68030" ? "selected" : ""}>X68030 (25 MHz MC68030 + PMMU + FPU)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-x68k-storage-ram">Main RAM (2–12 MiB)</label>
+              <select id="wmul-x68k-storage-ram" class="wmul-select" data-el="x68k-storage-ram">
+                ${X68K_RAM_SIZES_MB.map((mb) => `<option value="${mb}" ${x68kRamVal === mb ? "selected" : ""}>${mb} MiB Main RAM</option>`).join("")}
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${x68kFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="x68k-hle-badge" role="status">
+              ${escapeHtml(x68kFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(x68kFwStatus.noticeText)}</p>
+            <div class="wmul-info-card wmul-mt" data-el="x68k-cow-telemetry">
+              <div class="wmul-hud-row"><span>SASI/SCSI HDD</span><strong>${x68kCow?.mounted && x68kCow.hddName ? `${escapeHtml(x68kCow.hddName)} (${fmtBytes(x68kCow.baseByteLength)})` : "None (.hdf / .hds)"}</strong></div>
+              <div class="wmul-hud-row"><span>CoW Dirty Blocks</span><strong data-el="x68k-cow-dirty-blocks">${x68kCow?.dirtyBlockCount ?? 0} × ${fmtBytes(x68kCow?.blockSizeBytes ?? 4096)}</strong></div>
+              <div class="wmul-hud-row"><span>CoW Overlay Size</span><strong data-el="x68k-cow-overlay-bytes">${fmtBytes(x68kCow?.overlayBytes ?? 0)}</strong></div>
+              <div class="wmul-hud-row"><span>CoW OPFS Sync</span><strong>${x68kCowSyncLabel}</strong></div>
+            </div>
+            <div class="wmul-row wmul-mt">
+              <button type="button" class="wmul-btn" data-el="x68k-cow-flush" ${!x68kCow?.mounted || x68kCowRo ? "disabled" : ""}>Flush CoW Now</button>
+              <button type="button" class="wmul-btn wmul-btn--danger" data-el="x68k-cow-reset" ${!x68kCow?.mounted || x68kCowRo ? "disabled" : ""}>Reset CoW Overlay</button>
+            </div>
+            <p class="wmul-hint wmul-mt">Dual 5.25&quot; FDD0/FDD1 (<code>.xdf</code> / <code>.dim</code>) support live hot-swap &amp; debounced OPFS saves. SASI/SCSI HDDs (&gt;64 MiB <code>.hdf</code> / <code>.hds</code>) boot 0-copy via <code>FileReaderSync</code> (optional Pin to OPFS) with sparse <code>WCOV</code> OPFS overlay persistence.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -533,8 +598,10 @@ export class WmulStoragePanelElement extends HTMLElement {
               const accept = slot.extensions.join(",");
               const exportExt = slot.extensions[0] ?? ".bin";
               const loadLabel = mounted ? (slot.hotSwappable ? "Swap" : "Replace") : "Load";
+              const isX68kHddSlot = isX68k && slot.slotId === X68K_MEDIA_SLOT.HDD0;
               const canExportSlot =
                 slot.writable &&
+                !isX68kHddSlot &&
                 (Boolean(mounted) ||
                   (isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)) ||
                   (isNds && slot.slotId === NDS_MEDIA_SLOT.SAVE_BACKUP && Boolean(this.state.mediaName)) ||
@@ -545,7 +612,15 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isMd && slot.slotId === MD_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
                   (isSms && slot.slotId === SMS_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)));
               const metaText = mounted
-                ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${mounted.writable ? (mounted.dirty ? " · Dirty" : " · Writable") : ""}`
+                ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${
+                    isX68kHddSlot
+                      ? ` · CoW Overlay (${x68kCow?.dirtyBlockCount ?? 0} blk · ${fmtBytes(x68kCow?.overlayBytes ?? 0)})`
+                      : mounted.writable
+                        ? mounted.dirty
+                          ? " · Dirty"
+                          : " · Writable"
+                        : ""
+                  }`
                 : isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && this.state.mediaName
                   ? `Auto OPFS Battery SRAM (${slot.extensions.join(", ")})`
                   : isNds && slot.slotId === NDS_MEDIA_SLOT.SAVE_BACKUP && this.state.mediaName
@@ -780,6 +855,16 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const x68kFwNoticeHtml =
+      isX68k && x68kFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${x68kFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="x68k-fw-hle-notice" role="status">
+            ${escapeHtml(x68kFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(x68kFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -830,6 +915,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${pc88ConfigHtml}
         ${mdConfigHtml}
         ${smsConfigHtml}
+        ${x68kConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -869,6 +955,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${pceFwNoticeHtml}
         ${pc88FwNoticeHtml}
         ${smsFwNoticeHtml}
+        ${x68kFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -951,6 +1038,28 @@ export class WmulStoragePanelElement extends HTMLElement {
     this.querySelector<HTMLSelectElement>('[data-el="sms-storage-profile"]')?.addEventListener("change", (ev) => {
       const profile = (ev.target as HTMLSelectElement).value as SmsProfile;
       this.emit("wmul:sms-profile-change", { profile });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="x68k-storage-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as X68kMachineProfile;
+      this.emit("wmul:x68k-profile-change", {
+        profile,
+        ramMb: this.state.x68kConfig?.ramMb ?? 4,
+      });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="x68k-storage-ram"]')?.addEventListener("change", (ev) => {
+      const ramMb = Number((ev.target as HTMLSelectElement).value);
+      if (!Number.isFinite(ramMb)) return;
+      this.emit("wmul:x68k-ram-change", { ramMb });
+    });
+
+    this.querySelector('[data-el="x68k-cow-flush"]')?.addEventListener("click", () => {
+      this.emit("wmul:x68k-cow-flush");
+    });
+
+    this.querySelector('[data-el="x68k-cow-reset"]')?.addEventListener("click", () => {
+      this.emit("wmul:x68k-cow-reset");
     });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {

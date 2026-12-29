@@ -39,6 +39,11 @@ import {
   normalizePc88KeyboardLayout,
   writePressedCodesToPc88Matrix,
 } from "./pc88-keyboard.js";
+import {
+  isX68kMatrixKeyCode,
+  normalizeX68kKeyboardLayout,
+  writePressedCodesToX68kMatrix,
+} from "./x68k-keyboard.js";
 
 export {
   getMsxLayoutDisplayName,
@@ -66,6 +71,22 @@ export {
   type Pc88KeyboardLayoutId,
   type Pc88MatrixCoord,
 } from "./pc88-keyboard.js";
+
+export {
+  getX68kLayoutDisplayName,
+  getX68kLayoutHint,
+  isX68kMatrixKeyCode,
+  mapKeyboardCodeToX68kMatrix,
+  normalizeX68kKeyboardLayout,
+  writePressedCodesToX68kMatrix,
+  X68K_KEYBOARD_COLS,
+  X68K_KEYBOARD_ROWS,
+  X68K_LAYOUT_TABLES,
+  x68kMatrixToScanCode,
+  x68kScanCodeToMatrix,
+  type X68kKeyboardLayoutId,
+  type X68kMatrixCoord,
+} from "./x68k-keyboard.js";
 
 export interface PortKeyBindings {
   readonly portId: number;
@@ -145,6 +166,48 @@ export const PC88_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
   "PageDown",
   "Pause",
   "End",
+]);
+
+/**
+ * Essential Sharp X68000 / X68030 gameplay & boot keys forwarded into the X68000 scan-code
+ * matrix even when full Keyboard Capture mode is OFF (Space, Return/Enter, arrows, Numpad,
+ * Esc, OPT.1/OPT.2 via AltLeft/AltRight, Home, Roll Up/Down, Undo, Break, and F1..F4/F6/F8..F10
+ * while keeping F5/F7 available for quick-save/load until Capture is enabled).
+ */
+export const X68K_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
+  "Space",
+  "Enter",
+  "NumpadEnter",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Escape",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F6",
+  "F8",
+  "F9",
+  "F10",
+  "Numpad0",
+  "Numpad1",
+  "Numpad2",
+  "Numpad3",
+  "Numpad4",
+  "Numpad5",
+  "Numpad6",
+  "Numpad7",
+  "Numpad8",
+  "Numpad9",
+  "Home",
+  "PageUp",
+  "PageDown",
+  "Pause",
+  "End",
+  "AltLeft",
+  "AltRight",
 ]);
 
 const DEFAULT_P1_KEYS: Record<string, string> = {
@@ -583,6 +646,8 @@ export class InputManager {
       this.manualMatrix.fill(0);
     } else if (descriptor.slug === "pc88") {
       this.keyboardLayout = normalizePc88KeyboardLayout(this.keyboardLayout);
+    } else if (descriptor.slug === "x68k") {
+      this.keyboardLayout = normalizeX68kKeyboardLayout(this.keyboardLayout);
     }
     if (!this.hasRelativePointer()) {
       this.mouseLocked = false;
@@ -813,7 +878,9 @@ export class InputManager {
         const isMatrixCode =
           this.descriptor.slug === "pc88"
             ? isPc88MatrixKeyCode(ev.code, this.keyboardLayout)
-            : isMsxMatrixKeyCode(ev.code, this.keyboardLayout);
+            : this.descriptor.slug === "x68k"
+              ? isX68kMatrixKeyCode(ev.code, this.keyboardLayout)
+              : isMsxMatrixKeyCode(ev.code, this.keyboardLayout);
         if (isMatrixCode) {
           ev.preventDefault();
         }
@@ -824,7 +891,9 @@ export class InputManager {
       const passthroughCodes =
         this.descriptor.slug === "pc88"
           ? PC88_GAMEPLAY_PASSTHROUGH_CODES
-          : MSX_GAMEPLAY_PASSTHROUGH_CODES;
+          : this.descriptor.slug === "x68k"
+            ? X68K_GAMEPLAY_PASSTHROUGH_CODES
+            : MSX_GAMEPLAY_PASSTHROUGH_CODES;
       if (
         this.isBoundCode(ev.code) ||
         (this.hasKeyboardMatrix() && passthroughCodes.has(ev.code))
@@ -1227,6 +1296,26 @@ export class InputManager {
         for (const code of this.pressedKeys) {
           if (PC88_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
             writePressedCodesToPc88Matrix(
+              [code],
+              this.keyboardLayout,
+              this.frameState.keyboardMatrix,
+            );
+          }
+        }
+      }
+    } else if (this.descriptor.slug === "x68k") {
+      if (this.isKeyboardCaptured()) {
+        writePressedCodesToX68kMatrix(
+          this.pressedKeys,
+          this.keyboardLayout,
+          this.frameState.keyboardMatrix,
+        );
+      } else if (this.hasKeyboardMatrix()) {
+        // Pass essential X68000 gameplay & boot keys (Space, Enter, Arrows, Numpad, Esc, OPT.1/2)
+        // through to the scan-code matrix even when full Keyboard Capture is OFF.
+        for (const code of this.pressedKeys) {
+          if (X68K_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
+            writePressedCodesToX68kMatrix(
               [code],
               this.keyboardLayout,
               this.frameState.keyboardMatrix,

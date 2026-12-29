@@ -16,6 +16,9 @@ import {
   DEFAULT_SMS_RUNTIME_CONFIG,
   DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
+  DEFAULT_X68K_RUNTIME_CONFIG,
+  DEFAULT_X68K_VIDEO_OPTIONS,
+  X68K_RAM_SIZES_MB,
   type DisplayDescriptor,
   type GbDmgPalettePreset,
   type GbHardwareProfile,
@@ -44,6 +47,9 @@ import {
   type SnesRegion,
   type SnesVideoOptions,
   type SystemSlug,
+  type X68kMachineProfile,
+  type X68kRuntimeConfig,
+  type X68kVideoOptions,
 } from "../../abi/types.js";
 import {
   cloneGbDmgPalette,
@@ -74,6 +80,7 @@ export interface DisplayPanelState {
   pc88Config: Pc88RuntimeConfig;
   mdConfig: MdRuntimeConfig;
   smsConfig: SmsRuntimeConfig;
+  x68kConfig: X68kRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -116,6 +123,10 @@ export class WmulDisplayPanelElement extends HTMLElement {
     smsConfig: {
       profile: DEFAULT_SMS_RUNTIME_CONFIG.profile,
       videoOptions: { ...DEFAULT_SMS_VIDEO_OPTIONS },
+    },
+    x68kConfig: {
+      ...DEFAULT_X68K_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_X68K_VIDEO_OPTIONS },
     },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
@@ -173,6 +184,12 @@ export class WmulDisplayPanelElement extends HTMLElement {
             videoOptions: { ...patch.smsConfig.videoOptions },
           }
         : this.state.smsConfig,
+      x68kConfig: patch.x68kConfig
+        ? {
+            ...patch.x68kConfig,
+            videoOptions: { ...patch.x68kConfig.videoOptions },
+          }
+        : this.state.x68kConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -498,6 +515,49 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>Game Gear LCD Color Correction</span>
           </label>
           <p class="wmul-hint">SMS Mode 4 (256×192 / 224 / 240 · 4:3 DAR) &amp; Game Gear (160×144 · 4096 colors · stereo PSG).</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="x68k-video-card" hidden>
+          <h4>X68000 / X68030 Hardware &amp; CRTC Layers (4:3 DAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-x68k-profile">Machine Profile</label>
+            <select id="wmul-x68k-profile" class="wmul-select" data-el="x68k-profile">
+              <option value="x68000-ace">X68000 Ace (10 MHz MC68000)</option>
+              <option value="x68000-xvi">X68000 XVI (16 MHz MC68000)</option>
+              <option value="x68030">X68030 (25 MHz MC68030 + PMMU + 68881/68882 FPU)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-x68k-ram">Main RAM Size (2–12 MiB)</label>
+            <select id="wmul-x68k-ram" class="wmul-select" data-el="x68k-ram">
+              ${X68K_RAM_SIZES_MB.map((mb) => `<option value="${mb}">${mb} MiB Main RAM</option>`).join("")}
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="x68k-scanlines" />
+            <span>CRT Scanlines (MIT Lightweight CRT)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="x68k-layer-text" />
+            <span>Text Plane (1024×1024 TVRAM)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="x68k-layer-gvram" />
+            <span>Graphics Plane (GVRAM 16 / 256 / 65536 Colors)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="x68k-layer-sprites" />
+            <span>Cynthia Sprites (128 × 16×16)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="x68k-layer-bg" />
+            <span>Cynthia Tile BG0 / BG1</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="x68k-extended-sprites" />
+            <span>Extended Sprite Limit (Bypass 16/Scanline Cap)</span>
+          </label>
+          <p class="wmul-hint">Dynamic CRTC resolutions (256×256 @ 61.46 Hz, 512×512 / 768×512 / 1024×512 @ 55.45 Hz, progressive &amp; interlaced). Defaults to 4:3 DAR with 1:1 PAR toggle above.</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -859,6 +919,55 @@ export class WmulDisplayPanelElement extends HTMLElement {
       emitSmsVideo();
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="x68k-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as X68kMachineProfile;
+      this.state.x68kConfig = { ...this.state.x68kConfig, profile };
+      this.emit("wmul:x68k-profile-change", {
+        profile,
+        ramMb: this.state.x68kConfig.ramMb,
+      });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="x68k-ram"]')?.addEventListener("change", (ev) => {
+      const ramMb = Number((ev.target as HTMLSelectElement).value);
+      if (!Number.isFinite(ramMb)) return;
+      this.state.x68kConfig = { ...this.state.x68kConfig, ramMb };
+      this.emit("wmul:x68k-ram-change", { ramMb });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="x68k-scanlines"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.state.x68kConfig = { ...this.state.x68kConfig, scanlines: enabled };
+      this.emit("wmul:x68k-scanlines-change", { enabled });
+    });
+
+    const emitX68kVideoOptions = (): void => {
+      this.emit("wmul:x68k-video-options-change", {
+        options: { ...this.state.x68kConfig.videoOptions } satisfies X68kVideoOptions,
+      });
+    };
+
+    const bindX68kLayerCheckbox = (
+      selector: string,
+      field: keyof X68kVideoOptions,
+    ): void => {
+      this.querySelector<HTMLInputElement>(selector)?.addEventListener("change", (ev) => {
+        this.state.x68kConfig = {
+          ...this.state.x68kConfig,
+          videoOptions: {
+            ...this.state.x68kConfig.videoOptions,
+            [field]: (ev.target as HTMLInputElement).checked,
+          },
+        };
+        emitX68kVideoOptions();
+      });
+    };
+    bindX68kLayerCheckbox('[data-el="x68k-layer-text"]', "textEnabled");
+    bindX68kLayerCheckbox('[data-el="x68k-layer-gvram"]', "gvramEnabled");
+    bindX68kLayerCheckbox('[data-el="x68k-layer-sprites"]', "spritesEnabled");
+    bindX68kLayerCheckbox('[data-el="x68k-layer-bg"]', "bgEnabled");
+    bindX68kLayerCheckbox('[data-el="x68k-extended-sprites"]', "extendedSpriteLimit");
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -920,6 +1029,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isPc88 = this.state.systemSlug === "pc88";
     const isMd = this.state.systemSlug === "md";
     const isSms = this.state.systemSlug === "sms";
+    const isX68k = this.state.systemSlug === "x68k";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
 
@@ -962,6 +1072,34 @@ export class WmulDisplayPanelElement extends HTMLElement {
 
     const pc88Card = this.querySelector<HTMLElement>('[data-el="pc88-video-card"]');
     if (pc88Card) pc88Card.hidden = !isPc88;
+
+    const x68kCard = this.querySelector<HTMLElement>('[data-el="x68k-video-card"]');
+    if (x68kCard) x68kCard.hidden = !isX68k;
+
+    if (isX68k) {
+      const x68kProfSel = this.querySelector<HTMLSelectElement>('[data-el="x68k-profile"]');
+      if (x68kProfSel) x68kProfSel.value = this.state.x68kConfig.profile;
+
+      const x68kRamSel = this.querySelector<HTMLSelectElement>('[data-el="x68k-ram"]');
+      if (x68kRamSel) x68kRamSel.value = String(this.state.x68kConfig.ramMb);
+
+      const x68kScan = this.querySelector<HTMLInputElement>('[data-el="x68k-scanlines"]');
+      if (x68kScan) {
+        x68kScan.checked =
+          this.state.x68kConfig.scanlines || this.state.shaderId === "lightweight-crt";
+      }
+
+      const vo = this.state.x68kConfig.videoOptions;
+      const setCb = (sel: string, val: boolean): void => {
+        const el = this.querySelector<HTMLInputElement>(sel);
+        if (el) el.checked = val;
+      };
+      setCb('[data-el="x68k-layer-text"]', vo.textEnabled);
+      setCb('[data-el="x68k-layer-gvram"]', vo.gvramEnabled);
+      setCb('[data-el="x68k-layer-sprites"]', vo.spritesEnabled);
+      setCb('[data-el="x68k-layer-bg"]', vo.bgEnabled);
+      setCb('[data-el="x68k-extended-sprites"]', vo.extendedSpriteLimit);
+    }
 
     if (isPc88) {
       const pc88ProfSel = this.querySelector<HTMLSelectElement>('[data-el="pc88-profile"]');
@@ -1072,7 +1210,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     }
 
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
-    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms;
+    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms || isX68k;
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);
