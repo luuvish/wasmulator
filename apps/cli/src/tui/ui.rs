@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use wasmulator_core_api::{KeyboardLayout, SystemId};
+use wasmulator_snes::layer_mask as snes_layer_mask;
 
 use crate::media_io::surface_to_rgba;
 use crate::tui::graphics::{GraphicsProtocol, HalfBlockViewport};
@@ -172,6 +173,25 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         Span::raw("")
     };
 
+    let snes_badge = if desc.id == SystemId::Snes {
+        if app.snes_mouse_mode {
+            Span::styled(
+                format!(" MOUSE:P{} ", app.snes_mouse_port + 1),
+                Style::default()
+                    .bg(Color::Blue)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                format!(" CPU:{} ", app.inspector_cache.cpu_label),
+                Style::default().fg(Color::LightCyan),
+            )
+        }
+    } else {
+        Span::raw("")
+    };
+
     let line = Line::from(vec![
         Span::styled(
             format!(" wasmulator [{}] ", desc.display_name),
@@ -183,6 +203,7 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         Span::raw(" "),
         rec_badge,
         kb_badge,
+        snes_badge,
         Span::raw(format!(
             " {} | GFX:{} | FPS:{:5.1} | {:.2}ms | Slot:{} | Rew:{}f | Aud:{} ",
             app.media_name,
@@ -252,17 +273,28 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
 
 /// Panel 2: CPU Registers, Disassembly & Breakpoints (`DebugInspector`).
 fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let cache = &app.inspector_cache;
+    let is_snes = app.machine.descriptor().id == SystemId::Snes;
+    let title = if cache.cpu_count > 1 {
+        format!(
+            " [2] CPU: {} ({}/{}) [F3=Switch] & Breakpoints ",
+            cache.cpu_label,
+            cache.selected_cpu_id + 1,
+            cache.cpu_count
+        )
+    } else {
+        String::from(" [2] CPU Registers, Disassembly & Breakpoints ")
+    };
     let block = Block::default()
-        .title(" [2] CPU Registers, Disassembly & Breakpoints ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::LightBlue));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let cache = &app.inspector_cache;
     let mut lines = Vec::new();
 
-    // Register header line(s), wrapped cleanly to `inner.width` so all Z80/6502 registers stay visible.
+    // Register header line(s), wrapped cleanly to `inner.width` so all 65816/SPC700/Z80/6502 registers stay visible.
     if cache.registers.is_empty() {
         lines.push(Line::from(Span::styled(
             "DebugInspector not exposed by active core",
@@ -295,6 +327,47 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    // On SNES, always show compact SPC700 + active coprocessor status lines when inspecting 65C816.
+    if is_snes && cache.selected_cpu_id == 0 && !cache.spc_registers.is_empty() {
+        let spc_summary: String = cache
+            .spc_registers
+            .iter()
+            .take(6)
+            .map(|r| {
+                let w = ((r.bits as usize).max(4)).div_ceil(4);
+                format!("{}:{:0w$X}", r.name, r.value)
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(Line::from(Span::styled(
+            format!("SPC700: {spc_summary}"),
+            Style::default().fg(Color::LightCyan),
+        )));
+    }
+    if is_snes && cache.selected_cpu_id != 2 {
+        if let Some(name) = &cache.coproc_name {
+            let coproc_summary: String = cache
+                .coproc_registers
+                .iter()
+                .take(5)
+                .map(|r| {
+                    let w = ((r.bits as usize).max(4)).div_ceil(4);
+                    format!("{}:{:0w$X}", r.name, r.value)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(Line::from(Span::styled(
+                format!("Coproc [{name}]: {coproc_summary}"),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    let addr_w = if is_snes && cache.selected_cpu_id != 1 {
+        6
+    } else {
+        4
+    };
     lines.push(Line::from(Span::styled(
         format!(
             "Breakpoints ({}) [b=toggle at PC]:",
@@ -307,7 +380,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             .breakpoints
             .iter()
             .take(6)
-            .map(|bp| format!("#{}:${:04X}", bp.id, bp.addr))
+            .map(|bp| format!("#{}:${:0addr_w$X}", bp.id, bp.addr))
             .collect();
         lines.push(Line::from(Span::styled(
             format!("  {}", bp_list.join("  ")),
@@ -318,7 +391,10 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     // Disassembly lines
     for dl in &cache.disassembly {
         let is_pc = dl.addr == cache.pc;
-        let has_bp = cache.breakpoints.iter().any(|bp| bp.addr == dl.addr);
+        let has_bp = cache
+            .breakpoints
+            .iter()
+            .any(|bp| bp.cpu_id == cache.selected_cpu_id && bp.addr == dl.addr);
         let prefix = match (is_pc, has_bp) {
             (true, true) => "*>",
             (true, false) => "->",
@@ -341,7 +417,10 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Style::default().fg(Color::Gray)
         };
         lines.push(Line::from(Span::styled(
-            format!("{prefix}${:04X}  {:<11} {}", dl.addr, bytes_str, dl.text),
+            format!(
+                "{prefix}${:0addr_w$X}  {:<11} {}",
+                dl.addr, bytes_str, dl.text
+            ),
             style,
         )));
     }
@@ -374,12 +453,15 @@ fn render_memory_cheat_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .split(inner);
 
     // Left: Hex + ASCII rows
-    let base_addr = app
-        .inspector_cache
-        .regions
-        .get(app.selected_region_idx)
+    let selected_region = app.inspector_cache.regions.get(app.selected_region_idx);
+    let base_addr = selected_region
         .map(|r| r.base_addr.saturating_add(app.mem_scroll_offset))
         .unwrap_or(0);
+    let addr_w = if selected_region.is_some_and(|r| r.base_addr > 0xFFFF || r.size > 0x10000) {
+        6
+    } else {
+        4
+    };
     let mut hex_lines = Vec::new();
     for (row_idx, chunk) in app.inspector_cache.memory_slice.chunks(16).enumerate() {
         let addr = base_addr.saturating_add((row_idx * 16) as u32);
@@ -399,7 +481,10 @@ fn render_memory_cheat_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             })
             .collect();
         hex_lines.push(Line::from(vec![
-            Span::styled(format!("{addr:04X}: "), Style::default().fg(Color::Yellow)),
+            Span::styled(
+                format!("{addr:0addr_w$X}: "),
+                Style::default().fg(Color::Yellow),
+            ),
             Span::raw(format!("{hex:<47} ")),
             Span::styled(ascii, Style::default().fg(Color::DarkGray)),
         ]));
@@ -441,10 +526,17 @@ fn render_memory_cheat_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 /// Panel 4: PPU / VDP / VRAM / Slots / Palette / OAM Viewer (`VideoDebugSnapshot`).
 fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let v = &app.inspector_cache.video;
-    let is_msx = app.machine.descriptor().id == SystemId::Msx;
+    let sys = app.machine.descriptor().id;
+    let is_msx = sys == SystemId::Msx;
+    let is_snes = sys == SystemId::Snes;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
+            v.scanline, v.dot
+        )
+    } else if is_snes {
+        format!(
+            " [4] S-PPU / VRAM / CGRAM / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
             v.scanline, v.dot
         )
     } else {
@@ -461,6 +553,31 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     frame.render_widget(block, area);
 
     let mut lines = Vec::new();
+
+    // SNES BG1..BG4/OBJ live visibility toggle status & active coprocessor badge
+    if is_snes {
+        let m = app.snes_layer_mask;
+        let flag = |bit: u8| if (m & bit) != 0 { "ON" } else { "OFF" };
+        let coproc_tag = app
+            .inspector_cache
+            .coproc_name
+            .as_deref()
+            .map(|c| format!(" | Coproc:{c}"))
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Mask: 5:BG1[{}] 6:BG2[{}] 7:BG3[{}] 8:BG4[{}] 9:OBJ[{}]{coproc_tag}",
+                flag(snes_layer_mask::BG1),
+                flag(snes_layer_mask::BG2),
+                flag(snes_layer_mask::BG3),
+                flag(snes_layer_mask::BG4),
+                flag(snes_layer_mask::OBJ),
+            ),
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
 
     // Decoded MSX Slot/Page Map & Memory Mapper summary when exposed by MsxMachine
     if is_msx {
@@ -513,13 +630,19 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
-    // Palette color swatches (up to 32 entries, 16 per row)
+    // Palette / CGRAM color swatches (2 rows on NES/MSX; up to 4 rows on SNES 256-color CGRAM)
     if !v.palettes_rgba.is_empty() {
+        let pal_label = if is_snes {
+            format!("CGRAM ({} colors):", v.palettes_rgba.len())
+        } else {
+            format!("Palettes ({}):", v.palettes_rgba.len())
+        };
         lines.push(Line::from(Span::styled(
-            format!("Palettes ({}):", v.palettes_rgba.len()),
+            pal_label,
             Style::default().fg(Color::Cyan),
         )));
-        for chunk in v.palettes_rgba.chunks(16).take(2) {
+        let max_rows = if is_snes { 4 } else { 2 };
+        for chunk in v.palettes_rgba.chunks(16).take(max_rows) {
             let mut spans = Vec::with_capacity(chunk.len() + 1);
             spans.push(Span::raw("  "));
             for &rgba in chunk {
@@ -569,10 +692,15 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else {
         app.status_message.clone()
     };
+    let is_snes = app.machine.descriptor().id == SystemId::Snes;
     let hints = if app.has_keyboard && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [F12/Alt+H]Hangul/Code [Alt+C]Caps [Pause/Alt+X]Stop [End/Alt+S]Select [Ctrl+C]Quit"
     } else if app.has_keyboard {
         " [Space]MSX-Space [p/F2]Pause [F6]KB-Cap [F11]Layout [F8/S+F8]DiskA/B [Ctrl+R/F]Tape [F5/F9]State [?]Help [q]Quit"
+    } else if is_snes && app.snes_mouse_mode {
+        " [Arrows/z/x]SNES-Mouse [F6/M]Pad [F11]Port [F3]CPU [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [?]Help [q]Quit"
+    } else if is_snes {
+        " [z/x/a/d/w/e]SNES-Pad [F6/M]Mouse [F3]CPU [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [r/R]Rewind [?]Help [q]Quit"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -589,7 +717,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
     let w = area.width.min(78);
-    let h = area.height.min(24);
+    let h = area.height.min(27);
     let modal = Rect::new(
         area.x + area.width.saturating_sub(w) / 2,
         area.y + area.height.saturating_sub(h) / 2,
@@ -599,6 +727,8 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Clear, modal);
     let text = "\
   Gamepad P1: Arrows=D-Pad  Z=A  X=B  Enter=Start  S=Select\n\
+  SNES Pad  : A=Y  D=X  W=L  E=R  |  F6/M=Mouse Mode  F11=Mouse Port\n\
+  SNES Debug: F3/C=Switch CPU (65816/SPC700/Coproc)  5-9=BG1..BG4/OBJ\n\
   MSX Normal: Arrows/Enter/Space -> MSX Matrix  p/F2=Play/Pause\n\
   MSX KB Cap: F6/Ctrl+K=Toggle Capture  F11=Layout (Intl/JIS/KR2B)\n\
               F12/Alt+Space/Alt+H=Hangul/Kana/Code  Alt+C=Caps\n\
@@ -747,5 +877,27 @@ mod tests {
         assert!(msx_cap.contains("[Alt+C]Caps"));
         assert!(msx_cap.contains("[Pause/Alt+X]Stop"));
         assert!(msx_cap.contains("[End/Alt+S]Select"));
+
+        let mut snes_m = wasmulator_snes::SnesMachine::new();
+        snes_m
+            .load_rom_bytes(&crate::factory::build_snes_bench_smoke_rom())
+            .unwrap();
+        let mut snes_app = TuiApp::new(
+            Box::new(snes_m),
+            String::from("smoke.sfc"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        let snes_pad_screen = render_screen(&snes_app);
+        assert!(snes_pad_screen.contains("CPU: 65C816"));
+        assert!(snes_pad_screen.contains("[z/x/a/d/w/e]SNES-Pad"));
+        assert!(snes_pad_screen.contains("[5-9]BG/OBJ"));
+
+        snes_app.toggle_snes_mouse_mode();
+        let snes_mouse_screen = render_screen(&snes_app);
+        assert!(snes_mouse_screen.contains("MOUSE:P1"));
+        assert!(snes_mouse_screen.contains("[Arrows/z/x]SNES-Mouse"));
     }
 }

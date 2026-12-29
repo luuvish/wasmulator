@@ -18,7 +18,7 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use crate::cli::{collect_extra_media_slots, parse_bios_specs, parse_system_id, TuiArgs};
+use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, TuiArgs};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
 use crate::media_io::surface_to_rgba;
@@ -57,22 +57,38 @@ impl Drop for TerminalGuard {
 
 /// Top-level entry point for `wasmulator tui`.
 pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), CliError> {
-    let system = parse_system_id(&args.system)?;
-    let config = MachineLaunchConfig {
-        system,
-        media_path: args.media.clone(),
-        extra_media_slots: collect_extra_media_slots(
+    let system = resolve_system_id(
+        args.system.as_deref(),
+        &args.media,
+        &[
             args.cart_b.as_ref(),
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
             args.cassette.as_ref(),
-        ),
-        bios_slots: parse_bios_specs(&args.bios),
+        ],
+    )?;
+    let (media_path, extra_media_slots) = collect_all_media_slots(
+        system,
+        &args.media,
+        args.save.as_ref(),
+        args.cart_b.as_ref(),
+        args.floppy_a.as_ref(),
+        args.floppy_b.as_ref(),
+        args.cassette.as_ref(),
+    )?;
+    let config = MachineLaunchConfig {
+        system,
+        media_path,
+        extra_media_slots,
+        bios_slots: parse_firmware_specs(&args.bios, &args.firmware),
         profile: args.profile.clone(),
         region: args.region.clone(),
         mapper: args.mapper.clone(),
         msx_audio: args.msx_audio,
         moonsound: args.moonsound,
+        snes_pseudo_hires: args.snes_pseudo_hires,
+        snes_deinterlace: args.snes_deinterlace.clone(),
+        snes_mouse_port: args.snes_mouse_port,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -81,12 +97,10 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
 
     let protocol = detect_protocol(args.graphics);
     let enable_audio = args.audio && !args.mute;
-    let media_name = args
-        .media
+    let media_name = config
+        .media_path
         .as_ref()
-        .or(args.floppy_a.as_ref())
-        .or(args.cassette.as_ref())
-        .or(args.cart_b.as_ref())
+        .or_else(|| config.extra_media_slots.first().map(|(_, p)| p))
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or(system.as_str())
@@ -113,13 +127,19 @@ pub fn run_tui_loop(app: &mut TuiApp) -> Result<(), CliError> {
     let mut kitty_placement_active = false;
 
     while !app.should_quit {
-        // Drain pending keyboard input events without blocking frame pacing.
+        // Drain pending keyboard & mouse input events without blocking frame pacing.
         while event::poll(Duration::from_millis(0))? {
-            if let Event::Key(key_ev) = event::read()? {
-                app.handle_key(key_ev)?;
-                if app.should_quit {
-                    break;
+            match event::read()? {
+                Event::Key(key_ev) => {
+                    app.handle_key(key_ev)?;
+                    if app.should_quit {
+                        break;
+                    }
                 }
+                Event::Mouse(mouse_ev) => {
+                    app.handle_mouse(mouse_ev);
+                }
+                _ => {}
             }
         }
         if app.should_quit {

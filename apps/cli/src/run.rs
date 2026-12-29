@@ -14,7 +14,7 @@ use wasmulator_runtime_common::{
     WMOV_MAGIC,
 };
 
-use crate::cli::{collect_extra_media_slots, parse_bios_specs, parse_system_id, RunArgs};
+use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, RunArgs};
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
 use crate::media_io::{surface_to_rgba, write_rgba_png, write_wav_stereo_pcm16};
@@ -118,6 +118,23 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[15] & 0xFF,
             rec.flags & 0xFF,
         ),
+        SystemId::Snes => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:06X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"a\":\"0x{:04X}\",\"x\":\"0x{:04X}\",\"y\":\"0x{:04X}\",\"s\":\"0x{:04X}\",\"d\":\"0x{:04X}\",\"pbr\":\"0x{:02X}\",\"dbr\":\"0x{:02X}\",\"p\":\"0x{:02X}\",\"e\":\"0x{:02X}\"}},\"flags\":\"0x{:02X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0x00FF_FFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFFFF,
+            rec.regs[1] & 0xFFFF,
+            rec.regs[2] & 0xFFFF,
+            rec.regs[3] & 0xFFFF,
+            rec.regs[4] & 0xFFFF,
+            rec.regs[5] & 0xFF,
+            rec.regs[6] & 0xFF,
+            rec.regs[7] & 0xFF,
+            rec.regs[8] & 0x01,
+            rec.flags & 0xFF,
+        ),
         _ => {
             let mut regs_json = String::from("{");
             for (i, &v) in rec.regs.iter().enumerate() {
@@ -169,22 +186,38 @@ impl<W: Write> DebugProbe for JsonlTraceProbe<W> {
 
 /// Executes `wasmulator run` using the given [`MachineFactory`].
 pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunReport, CliError> {
-    let system = parse_system_id(&args.system)?;
-    let config = MachineLaunchConfig {
-        system,
-        media_path: args.media.clone(),
-        extra_media_slots: collect_extra_media_slots(
+    let system = resolve_system_id(
+        args.system.as_deref(),
+        &args.media,
+        &[
             args.cart_b.as_ref(),
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
             args.cassette.as_ref(),
-        ),
-        bios_slots: parse_bios_specs(&args.bios),
+        ],
+    )?;
+    let (media_path, extra_media_slots) = collect_all_media_slots(
+        system,
+        &args.media,
+        args.save.as_ref(),
+        args.cart_b.as_ref(),
+        args.floppy_a.as_ref(),
+        args.floppy_b.as_ref(),
+        args.cassette.as_ref(),
+    )?;
+    let config = MachineLaunchConfig {
+        system,
+        media_path,
+        extra_media_slots,
+        bios_slots: parse_firmware_specs(&args.bios, &args.firmware),
         profile: args.profile.clone(),
         region: args.region.clone(),
         mapper: args.mapper.clone(),
         msx_audio: args.msx_audio,
         moonsound: args.moonsound,
+        snes_pseudo_hires: args.snes_pseudo_hires,
+        snes_deinterlace: args.snes_deinterlace.clone(),
+        snes_mouse_port: args.snes_mouse_port,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -266,9 +299,7 @@ pub fn run_machine(
         }
 
         if cheats.table().has_active_cheats() {
-            if let Some(insp) = machine.inspector() {
-                cheats.apply_frame_to_inspector(insp);
-            }
+            machine.sync_cheats(cheats.table());
         }
 
         let is_last_frame = frame_idx + 1 == target_frames;
@@ -377,25 +408,14 @@ mod tests {
 
         let mut machine = MockMachine::new();
         let args = RunArgs {
-            system: String::from("nes"),
-            media: Some(tmp.join("dummy.nes")),
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
-            bios: vec![],
-            profile: None,
-            mapper: None,
-            msx_audio: false,
-            moonsound: false,
+            system: Some(String::from("nes")),
+            media: vec![tmp.join("dummy.nes").display().to_string()],
             frames: Some(5),
-            movie: None,
             record_movie: Some(movie_path.clone()),
             dump_frame: Some(png_path.clone()),
             dump_audio: Some(wav_path.clone()),
-            dump_trace: None,
             cheats: vec![String::from("0010:8:AB")],
-            region: None,
+            ..Default::default()
         };
         let cheats = parse_cheat_specs(SystemId::Nes, &args.cheats).unwrap();
         let report = run_machine(&mut machine, &args, &cheats).unwrap();

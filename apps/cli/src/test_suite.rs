@@ -55,10 +55,20 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub moonsound: bool,
     #[serde(default)]
+    pub snes_pseudo_hires: bool,
+    #[serde(default)]
+    pub snes_deinterlace: Option<String>,
+    #[serde(default)]
+    pub snes_mouse_port: Option<i8>,
+    #[serde(default)]
     pub smoke_rom: String,
     pub smoke_movie: String,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
+    #[serde(default)]
+    pub firmware: BTreeMap<String, String>,
+    #[serde(default)]
+    pub save: Option<String>,
     #[serde(default)]
     pub cart_b: Option<String>,
     #[serde(default)]
@@ -91,7 +101,17 @@ pub struct TestCaseSpec {
     #[serde(default)]
     pub moonsound: bool,
     #[serde(default)]
+    pub snes_pseudo_hires: bool,
+    #[serde(default)]
+    pub snes_deinterlace: Option<String>,
+    #[serde(default)]
+    pub snes_mouse_port: Option<i8>,
+    #[serde(default)]
     pub bios: BTreeMap<String, String>,
+    #[serde(default)]
+    pub firmware: BTreeMap<String, String>,
+    #[serde(default)]
+    pub save: Option<String>,
     #[serde(default)]
     pub cart_b: Option<String>,
     #[serde(default)]
@@ -239,7 +259,12 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
     // 1. Prefer an explicit full CPU bus region covering `addr`.
     if let Some(r) = regions.iter().find(|r| {
         let n = r.name.to_ascii_lowercase();
-        (n == "cpu" || n == "cpu_bus" || n == "bus" || n == "system" || n == "slots")
+        (n == "cpu"
+            || n == "cpu_bus"
+            || n == "bus"
+            || n == "bus24"
+            || n == "system"
+            || n == "slots")
             && addr >= r.base_addr
             && addr < r.base_addr.saturating_add(r.size)
     }) {
@@ -829,20 +854,33 @@ fn resolve_asset_entry(asset_root: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn resolve_bios_map(asset_root: &Path, bios: &BTreeMap<String, String>) -> Vec<(String, PathBuf)> {
-    bios.iter()
+fn resolve_bios_and_firmware_map(
+    asset_root: &Path,
+    bios: &BTreeMap<String, String>,
+    firmware: &BTreeMap<String, String>,
+) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = bios
+        .iter()
         .map(|(slot, rel)| (slot.clone(), resolve_asset_entry(asset_root, rel)))
-        .collect()
+        .collect();
+    for (slot, rel) in firmware {
+        out.push((slot.clone(), resolve_asset_entry(asset_root, rel)));
+    }
+    out
 }
 
 fn resolve_extra_media_map(
     asset_root: &Path,
+    save: Option<&str>,
     cart_b: Option<&str>,
     floppy_a: Option<&str>,
     floppy_b: Option<&str>,
     cassette: Option<&str>,
 ) -> Vec<(u8, PathBuf)> {
     let mut out = Vec::new();
+    if let Some(rel) = save.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push((1, resolve_asset_entry(asset_root, rel)));
+    }
     if let Some(rel) = cart_b.map(str::trim).filter(|s| !s.is_empty()) {
         out.push((1, resolve_asset_entry(asset_root, rel)));
     }
@@ -883,9 +921,11 @@ pub fn execute_test_suite(
                 } else {
                     Some(resolve_asset_entry(&asset_root, &det.smoke_rom))
                 };
-                let bios_slots = resolve_bios_map(&asset_root, &det.bios);
+                let bios_slots =
+                    resolve_bios_and_firmware_map(&asset_root, &det.bios, &det.firmware);
                 let extra_media_slots = resolve_extra_media_map(
                     &asset_root,
+                    det.save.as_deref(),
                     det.cart_b.as_deref(),
                     det.floppy_a.as_deref(),
                     det.floppy_b.as_deref(),
@@ -907,6 +947,9 @@ pub fn execute_test_suite(
                     mapper: det.mapper.clone(),
                     msx_audio: det.msx_audio,
                     moonsound: det.moonsound,
+                    snes_pseudo_hires: det.snes_pseudo_hires,
+                    snes_deinterlace: det.snes_deinterlace.clone(),
+                    snes_mouse_port: det.snes_mouse_port,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -956,7 +999,7 @@ pub fn execute_test_suite(
             }
         }
 
-        let bios_slots = resolve_bios_map(&asset_root, &case.bios);
+        let bios_slots = resolve_bios_and_firmware_map(&asset_root, &case.bios, &case.firmware);
         if let Some((slot, missing_bios)) = bios_slots.iter().find(|(_, p)| !p.is_file()) {
             outcomes.push(CaseOutcome {
                 name: case.name.clone(),
@@ -973,6 +1016,7 @@ pub fn execute_test_suite(
 
         let extra_media_slots = resolve_extra_media_map(
             &asset_root,
+            case.save.as_deref(),
             case.cart_b.as_deref(),
             case.floppy_a.as_deref(),
             case.floppy_b.as_deref(),
@@ -1002,6 +1046,9 @@ pub fn execute_test_suite(
             mapper: case.mapper.clone(),
             msx_audio: case.msx_audio,
             moonsound: case.moonsound,
+            snes_pseudo_hires: case.snes_pseudo_hires,
+            snes_deinterlace: case.snes_deinterlace.clone(),
+            snes_mouse_port: case.snes_mouse_port,
             writable_file_backing: false,
         };
 
@@ -1179,6 +1226,26 @@ mod tests {
                 manifest.cases[5].profile.as_deref(),
                 Some("korean-msx2plus")
             );
+        }
+    }
+
+    #[test]
+    fn parses_real_snes_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/snes.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "snes");
+            let det = manifest.determinism.as_ref().expect("determinism section");
+            assert_eq!(det.region.as_deref(), Some("ntsc"));
+            assert_eq!(det.total_frames, 120);
+            assert_eq!(det.save_state_split_frame, 60);
+            assert_eq!(det.rewind_frames, 30);
+            assert_eq!(det.smoke_movie, "tests/movies/snes-smoke.wmov.jsonl");
+            assert_eq!(manifest.cases.len(), 14);
+            assert_eq!(manifest.cases[0].name, "gilyon-cputest-basic-ntsc");
+            assert_eq!(manifest.cases[1].region.as_deref(), Some("pal"));
         }
     }
 
