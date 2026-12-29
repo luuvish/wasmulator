@@ -937,16 +937,23 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // SystemId::Psx = 8 is now active in WMOV headers.
-        let mut psx_bin = bin.clone();
-        psx_bin[8..10].copy_from_slice(&8u16.to_le_bytes());
-        assert_eq!(
-            WmovHeader::from_bytes(&psx_bin).unwrap().system_id,
-            SystemId::Psx
-        );
+        // SystemId::Psx = 8, SystemId::Md = 11, SystemId::Sms = 12, and SystemId::X68k = 13 are active in WMOV headers.
+        for (raw_id, expected) in [
+            (8u16, SystemId::Psx),
+            (11u16, SystemId::Md),
+            (12u16, SystemId::Sms),
+            (13u16, SystemId::X68k),
+        ] {
+            let mut active_bin = bin.clone();
+            active_bin[8..10].copy_from_slice(&raw_id.to_le_bytes());
+            assert_eq!(
+                WmovHeader::from_bytes(&active_bin).unwrap().system_id,
+                expected
+            );
+        }
 
-        // Reserved system IDs (11..=16) remain rejected in WMOV headers.
-        for reserved in [11u16, 16] {
+        // Reserved system IDs (14..=16) remain rejected in WMOV headers.
+        for reserved in [14u16, 15, 16] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1022,8 +1029,8 @@ mod tests {
         assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[2], 0);
         assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[3], 0);
 
-        // Reserved system IDs (`11`, `12`, `14..=16`) remain rejected in WMOV headers.
-        for reserved in [11u16, 12, 16] {
+        // Reserved system IDs (`14..=16`) remain rejected in WMOV headers.
+        for reserved in [14u16, 15, 16] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1100,8 +1107,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`11`, `12`, `14..=16`) remain rejected in WMOV headers.
-        for reserved in [11u16, 12, 14, 15, 16] {
+        // Reserved system IDs (`14..=16`) remain rejected in WMOV headers.
+        for reserved in [14u16, 15, 16] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(

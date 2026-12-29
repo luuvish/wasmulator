@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Clean-room Universal Cheat Engine: NES/SNES/GB Game Genie, GB/GBC GameShark, Pro Action Replay,
+//! Clean-room Universal Cheat Engine: NES/SNES/GB/MD/SMS Game Genie, GB/GBC GameShark,
+//! Pro Action Replay (Generic, Mega Drive `MdParDecoder`, SMS/GG `SmsParDecoder`),
 //! Action Replay DS (`ArdsCheatDecoder`), GBA GameShark / Action Replay v1/v3 (`GbaCheatDecoder`),
 //! PS1 GameShark / Action Replay (`PsxGameSharkDecoder`), PSP CWCheat (`CwCheatDecoder`),
 //! Raw RAM/ROM memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM applicator, and
@@ -2612,6 +2613,435 @@ impl CheatCodeDecoder for PsxGameSharkDecoder {
     }
 }
 
+/// Canonical 32-character Sega Mega Drive / Genesis Game Genie alphabet (`0..=31`, 5 bits/char).
+///
+/// Omits `I`, `O`, `Q`, and `U` to prevent visual ambiguity.
+pub const MD_GAME_GENIE_ALPHABET: &str = "ABCDEFGHJKLMNPRSTVWXYZ0123456789";
+
+/// Upper inclusive bound of standard 4 MiB Mega Drive cartridge ROM space (`0x000000..=0x3FFFFF`)
+/// accepted for ROM patches by [`MdParDecoder`].
+pub const MD_ROM_MAX_ADDR: u32 = 0x003F_FFFF;
+
+/// Base 24-bit 68000 bus address of Sega Mega Drive 64 KiB Work RAM (`0xFF0000..=0xFFFFFF`).
+pub const MD_WORK_RAM_BASE: u32 = 0x00FF_0000;
+
+/// Mask converting Mega Drive 68000 Work RAM addresses (`0xFF0000..=0xFFFFFF`) into 64 KiB offsets.
+pub const MD_WORK_RAM_MASK: u32 = 0x0000_FFFF;
+
+/// Upper inclusive bound of SMS / Game Gear cartridge ROM slots 0..=2 (`0x0000..=0xBFFF`).
+pub const SMS_ROM_MAX_ADDR: u16 = 0xBFFF;
+
+/// Inclusive start of SMS / Game Gear 8 KiB Z80 Work RAM (`0xC000..=0xDFFF`).
+pub const SMS_WORK_RAM_START: u16 = 0xC000;
+
+/// Inclusive end of SMS / Game Gear 8 KiB Z80 Work RAM (`0xC000..=0xDFFF`).
+pub const SMS_WORK_RAM_END: u16 = 0xDFFF;
+
+/// Mask converting SMS / Game Gear Work RAM addresses (`0xC000..=0xDFFF`) into 8 KiB offsets.
+pub const SMS_WORK_RAM_MASK: u16 = 0x1FFF;
+
+/// Clean-room 8-character Sega Mega Drive / Genesis Game Genie decoder (`XXXX-XXXX`, 5-bit
+/// alphabet [`MD_GAME_GENIE_ALPHABET`]).
+///
+/// Bit-unscrambling maps the 40-bit encrypted stream (`b0 b1 b2 b3 b4` MSB-first, where
+/// `b0 = ijklmnop`, `b1 = IJKLMNOP`, `b2 = ABCDEFGH`, `b3 = defghabc`, `b4 = QRSTUVWX`) into:
+/// - 24-bit ROM address: `(b2 << 16) | (b1 << 8) | b4`
+/// - 16-bit big-endian 68000 replacement word: `(b3.rotate_right(3) << 8) | b0`
+///
+/// For CoW ROM Fastmem patching, [`MdGameGenieDecoder::decode_patches`] emits the two 68000
+/// big-endian [`CheatKind::RomCompareReplace`] bytes (`hi` at `addr`, `lo` at `(addr + 1) & 0xFFFFFF`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct MdGameGenieDecoder;
+
+impl MdGameGenieDecoder {
+    fn decode_char(c: char) -> Result<u64, CheatDecodeError> {
+        let up = c.to_ascii_uppercase();
+        MD_GAME_GENIE_ALPHABET
+            .as_bytes()
+            .iter()
+            .position(|&b| b as char == up)
+            .map(|idx| idx as u64)
+            .ok_or(CheatDecodeError::InvalidCharacter(c))
+    }
+
+    /// Decodes an 8-character Mega Drive Game Genie code (`XXXX-XXXX` or `XXXXXXXX`) into its
+    /// exact 24-bit ROM address and 16-bit big-endian replacement word.
+    pub fn decode_word(code: &str) -> Result<(u32, u16), CheatDecodeError> {
+        let chars: Vec<char> = code
+            .trim()
+            .chars()
+            .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+            .collect();
+        if chars.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if chars.len() != 8 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "8",
+                actual: chars.len(),
+            });
+        }
+
+        let mut enc = 0u64;
+        for ch in chars {
+            let v = Self::decode_char(ch)?;
+            enc = (enc << 5) | v;
+        }
+
+        let b0 = ((enc >> 32) & 0xFF) as u8;
+        let b1 = ((enc >> 24) & 0xFF) as u8;
+        let b2 = ((enc >> 16) & 0xFF) as u8;
+        let b3 = ((enc >> 8) & 0xFF) as u8;
+        let b4 = (enc & 0xFF) as u8;
+
+        let addr = (u32::from(b2) << 16) | (u32::from(b1) << 8) | u32::from(b4);
+        let value = (u16::from(b3.rotate_right(3)) << 8) | u16::from(b0);
+        Ok((addr, value))
+    }
+
+    /// Encodes a 24-bit ROM address and 16-bit replacement word into canonical `XXXX-XXXX`
+    /// Mega Drive Game Genie syntax (exact mathematical inverse of [`Self::decode_word`]).
+    pub fn encode_word(addr: u32, value: u16) -> String {
+        let b0 = (value & 0xFF) as u8;
+        let b1 = ((addr >> 8) & 0xFF) as u8;
+        let b2 = ((addr >> 16) & 0xFF) as u8;
+        let b3 = ((value >> 8) as u8).rotate_left(3);
+        let b4 = (addr & 0xFF) as u8;
+
+        let enc = (u64::from(b0) << 32)
+            | (u64::from(b1) << 24)
+            | (u64::from(b2) << 16)
+            | (u64::from(b3) << 8)
+            | u64::from(b4);
+
+        let alphabet = MD_GAME_GENIE_ALPHABET.as_bytes();
+        let mut out = String::with_capacity(9);
+        for i in 0..8 {
+            if i == 4 {
+                out.push('-');
+            }
+            let idx = ((enc >> (35 - i * 5)) & 0x1F) as usize;
+            out.push(alphabet[idx] as char);
+        }
+        out
+    }
+
+    /// Decodes a Mega Drive Game Genie code into two 68000 big-endian Copy-on-Write ROM byte
+    /// patches (`[high_byte @ addr, low_byte @ (addr + 1) & 0x00FF_FFFF]`).
+    pub fn decode_patches(code: &str) -> Result<[CheatKind; 2], CheatDecodeError> {
+        let (addr, value) = Self::decode_word(code)?;
+        Ok([
+            CheatKind::RomCompareReplace {
+                addr,
+                value: (value >> 8) as u8,
+                compare: None,
+            },
+            CheatKind::RomCompareReplace {
+                addr: addr.wrapping_add(1) & 0x00FF_FFFF,
+                value: (value & 0xFF) as u8,
+                compare: None,
+            },
+        ])
+    }
+
+    /// Decodes a Mega Drive Game Genie code into a 2-element [`Vec<CheatKind>`] of big-endian
+    /// CoW ROM byte patches.
+    pub fn decode_script(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        Ok(Self::decode_patches(code)?.to_vec())
+    }
+}
+
+impl CheatCodeDecoder for MdGameGenieDecoder {
+    fn format_name(&self) -> &'static str {
+        "MD Game Genie"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let _ = Self::decode_word(code)?;
+        Err(CheatDecodeError::InvalidSyntax(String::from(
+            "MD Game Genie decodes a 16-bit big-endian ROM word (2 bytes); use MdGameGenieDecoder::decode_word, MdGameGenieDecoder::decode_patches, or CheatEngine::parse_and_add",
+        )))
+    }
+}
+
+/// Clean-room Sega Mega Drive / Genesis Pro Action Replay decoder (`AAAAAA:VVVV` / `AAAAAA:VV`,
+/// also accepting `-` separator at index 6).
+///
+/// Address routing:
+/// - `0xFF0000..=0xFFFFFF` -> 64 KiB 68k Work RAM [`CheatKind::RamWrite`] (`region_id = 0`,
+///   `addr = raw_addr & 0xFFFF`, width `U8` for 2-hex value or `U16` for 4-hex value).
+/// - `0x000000..=0x3FFFFF` (`< 0x400000`) -> Copy-on-Write ROM patch (`U8`: 1 byte; `U16`: 2
+///   68000 big-endian [`CheatKind::RomCompareReplace`] bytes via [`MdParDecoder::decode_entries`]).
+/// - `0x400000..=0xFEFFFF` -> rejected as out of range.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct MdParDecoder;
+
+impl MdParDecoder {
+    /// Returns `true` when `code` matches strict Mega Drive PAR syntax:
+    /// 6 hex digits + `:` (or `-`) + 2 or 4 hex digits (no `=` compare suffix).
+    pub(crate) fn looks_like_md_par(code: &str) -> bool {
+        let trimmed = code.trim();
+        if trimmed.contains('=') {
+            return false;
+        }
+        let split = trimmed.split_once(':').or_else(|| trimmed.split_once('-'));
+        let Some((lhs, rhs)) = split else {
+            return false;
+        };
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        lhs.len() == 6
+            && (rhs.len() == 2 || rhs.len() == 4)
+            && lhs.chars().all(|c| c.is_ascii_hexdigit())
+            && rhs.chars().all(|c| c.is_ascii_hexdigit())
+    }
+
+    /// Parses `code` into `(raw_24bit_addr, value, width)` after validating syntax and range.
+    pub fn decode_raw(code: &str) -> Result<(u32, u16, CheatWidth), CheatDecodeError> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        let (lhs, rhs) = trimmed
+            .split_once(':')
+            .or_else(|| trimmed.split_once('-'))
+            .ok_or_else(|| {
+                CheatDecodeError::InvalidSyntax(format!(
+                    "invalid MD Pro Action Replay code '{code}' (expected AAAAAA:VVVV or AAAAAA:VV)"
+                ))
+            })?;
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+
+        if let Some(bad) = lhs.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(CheatDecodeError::InvalidCharacter(bad));
+        }
+        if let Some(bad) = rhs.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(CheatDecodeError::InvalidCharacter(bad));
+        }
+        if lhs.len() != 6 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "6 hex address digits",
+                actual: lhs.len(),
+            });
+        }
+        if rhs.len() != 2 && rhs.len() != 4 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "2 or 4 hex value digits",
+                actual: rhs.len(),
+            });
+        }
+
+        let addr = u32::from_str_radix(lhs, 16).map_err(|_| {
+            CheatDecodeError::InvalidSyntax(format!("invalid MD PAR address '{lhs}'"))
+        })?;
+        let value = u16::from_str_radix(rhs, 16).map_err(|_| {
+            CheatDecodeError::InvalidSyntax(format!("invalid MD PAR value '{rhs}'"))
+        })?;
+        let width = if rhs.len() == 4 {
+            CheatWidth::U16
+        } else {
+            CheatWidth::U8
+        };
+
+        if addr > MD_ROM_MAX_ADDR && addr < MD_WORK_RAM_BASE {
+            return Err(CheatDecodeError::InvalidSyntax(format!(
+                "MD Pro Action Replay address 0x{addr:06X} out of ROM (0x000000..=0x3FFFFF) and 68k Work RAM (0xFF0000..=0xFFFFFF) ranges"
+            )));
+        }
+
+        Ok((addr, value, width))
+    }
+
+    /// Decodes a Mega Drive Pro Action Replay code into one or two [`CheatKind`] entries
+    /// (1 entry for 8/16-bit Work RAM writes and 8-bit ROM patches; 2 big-endian
+    /// [`CheatKind::RomCompareReplace`] bytes for 16-bit ROM patches).
+    pub fn decode_entries(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        let (addr, value, width) = Self::decode_raw(code)?;
+        if addr >= MD_WORK_RAM_BASE {
+            Ok(vec![CheatKind::RamWrite {
+                region_id: 0,
+                addr: addr & MD_WORK_RAM_MASK,
+                value: u32::from(value),
+                width,
+                compare: None,
+            }])
+        } else if width == CheatWidth::U16 {
+            Ok(vec![
+                CheatKind::RomCompareReplace {
+                    addr,
+                    value: (value >> 8) as u8,
+                    compare: None,
+                },
+                CheatKind::RomCompareReplace {
+                    addr: addr.wrapping_add(1) & 0x00FF_FFFF,
+                    value: (value & 0xFF) as u8,
+                    compare: None,
+                },
+            ])
+        } else {
+            Ok(vec![CheatKind::RomCompareReplace {
+                addr,
+                value: (value & 0xFF) as u8,
+                compare: None,
+            }])
+        }
+    }
+}
+
+impl CheatCodeDecoder for MdParDecoder {
+    fn format_name(&self) -> &'static str {
+        "MD Pro Action Replay"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let entries = Self::decode_entries(code)?;
+        match entries.as_slice() {
+            [single] => Ok(*single),
+            many => Err(CheatDecodeError::InvalidSyntax(format!(
+                "MD Pro Action Replay 16-bit ROM patch produced {} bytes; use MdParDecoder::decode_entries or CheatEngine::parse_and_add",
+                many.len()
+            ))),
+        }
+    }
+}
+
+/// Clean-room 6-character (`XXX-XXX`) and 9-character (`XXX-XXX-XXX`) Sega Master System /
+/// Game Gear Game Genie decoder producing Copy-on-Write ROM compare-and-replace entries.
+///
+/// Wire layout (hex nibbles `n[0..6]` or `n[0..9]`):
+/// - `value = (n[0] << 4) | n[1]`
+/// - `addr = (((n[5] ^ 0xF) << 12) | (n[2] << 8) | (n[3] << 4) | n[4])` (must be `0x0000..=0xBFFF`,
+///   covering all three 16 KiB SMS/GG cartridge ROM slots 0..=2)
+/// - For 9-char codes: `raw_cmp = (n[6] << 4) | n[8]`; `compare = raw_cmp.rotate_right(2) ^ 0xBA`
+///   (`n[7]` is validated as hex and ignored).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SmsGameGenieDecoder;
+
+impl SmsGameGenieDecoder {
+    fn decode_hex_nibble(c: char) -> Result<u8, CheatDecodeError> {
+        match c {
+            '0'..='9' => Ok((c as u8) - b'0'),
+            'a'..='f' => Ok((c as u8) - b'a' + 10),
+            'A'..='F' => Ok((c as u8) - b'A' + 10),
+            other => Err(CheatDecodeError::InvalidCharacter(other)),
+        }
+    }
+}
+
+impl CheatCodeDecoder for SmsGameGenieDecoder {
+    fn format_name(&self) -> &'static str {
+        "SMS/GG Game Genie"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let chars: Vec<char> = code
+            .trim()
+            .chars()
+            .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+            .collect();
+        if chars.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if chars.len() != 6 && chars.len() != 9 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "6 or 9",
+                actual: chars.len(),
+            });
+        }
+
+        let mut n = [0u8; 9];
+        for (i, &ch) in chars.iter().enumerate() {
+            n[i] = Self::decode_hex_nibble(ch)?;
+        }
+
+        let value = (n[0] << 4) | n[1];
+        let raw_addr =
+            ((n[5] as u16) << 12) | ((n[2] as u16) << 8) | ((n[3] as u16) << 4) | (n[4] as u16);
+        let addr = raw_addr ^ 0xF000;
+        if addr > SMS_ROM_MAX_ADDR {
+            return Err(CheatDecodeError::InvalidSyntax(format!(
+                "SMS/GG Game Genie ROM address 0x{addr:04X} out of cartridge ROM range (0x0000..=0xBFFF)"
+            )));
+        }
+
+        let compare = if chars.len() == 9 {
+            let raw_cmp = (n[6] << 4) | n[8];
+            Some(raw_cmp.rotate_right(2) ^ 0xBA)
+        } else {
+            None
+        };
+
+        Ok(CheatKind::RomCompareReplace {
+            addr: u32::from(addr),
+            value,
+            compare,
+        })
+    }
+}
+
+/// Clean-room 8-hex-digit Sega Master System / Game Gear Pro Action Replay decoder
+/// (`00AAAA-VV` / `00AAAAVV`).
+///
+/// Format:
+/// - Prefix byte MUST be `0x00`
+/// - `AAAA`: 16-bit Z80 Work RAM address (`0xC000..=0xDFFF`), masked to 8 KiB offset `addr & 0x1FFF`
+/// - `VV`: 8-bit value to write (`CheatKind::RamWrite`, `region_id = 0`, `CheatWidth::U8`)
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SmsParDecoder;
+
+impl CheatCodeDecoder for SmsParDecoder {
+    fn format_name(&self) -> &'static str {
+        "SMS/GG Pro Action Replay"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let hex: String = code
+            .trim()
+            .chars()
+            .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+            .collect();
+        if hex.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if let Some(bad) = hex.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(CheatDecodeError::InvalidCharacter(bad));
+        }
+        if hex.len() != 8 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "8 hex digits",
+                actual: hex.len(),
+            });
+        }
+
+        let raw = u32::from_str_radix(&hex, 16).map_err(|_| {
+            CheatDecodeError::InvalidSyntax(format!("invalid SMS/GG PAR hex '{code}'"))
+        })?;
+        let prefix = ((raw >> 24) & 0xFF) as u8;
+        if prefix != 0x00 {
+            return Err(CheatDecodeError::InvalidSyntax(format!(
+                "SMS/GG Pro Action Replay prefix must be 0x00 (got 0x{prefix:02X})"
+            )));
+        }
+
+        let addr16 = ((raw >> 8) & 0xFFFF) as u16;
+        if !(SMS_WORK_RAM_START..=SMS_WORK_RAM_END).contains(&addr16) {
+            return Err(CheatDecodeError::InvalidSyntax(format!(
+                "SMS/GG Pro Action Replay address 0x{addr16:04X} out of Work RAM range (0xC000..=0xDFFF)"
+            )));
+        }
+
+        let value = raw & 0xFF;
+        Ok(CheatKind::RamWrite {
+            region_id: 0,
+            addr: u32::from(addr16 & SMS_WORK_RAM_MASK),
+            value,
+            width: CheatWidth::U8,
+            compare: None,
+        })
+    }
+}
+
 /// Platform-wide Cheat Engine coordinating decoding, per-frame RAM application, and CoW ROM
 /// patching with zero hot-loop cost.
 #[derive(Clone, Debug, Default)]
@@ -2830,6 +3260,50 @@ impl CheatEngine {
             self.psx_programs.push((id, program));
             return Ok(id);
         }
+        if system == SystemId::Md {
+            if MdParDecoder::looks_like_md_par(trimmed) {
+                let kinds = MdParDecoder::decode_entries(trimmed)?;
+                let label = name.into();
+                let mut first_id = 0u32;
+                for (i, kind) in kinds.into_iter().enumerate() {
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label.clone(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind,
+                    });
+                    if i == 0 {
+                        first_id = id;
+                    }
+                }
+                return Ok(first_id);
+            }
+            if !trimmed.contains(':') {
+                let stripped: String = trimmed
+                    .chars()
+                    .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+                    .collect();
+                if stripped.len() == 8 {
+                    let patches = MdGameGenieDecoder::decode_patches(trimmed)?;
+                    let label = name.into();
+                    let mut first_id = 0u32;
+                    for (i, kind) in patches.into_iter().enumerate() {
+                        let id = self.table.add(CheatEntry {
+                            id: 0,
+                            name: label.clone(),
+                            raw_code: trimmed.to_string(),
+                            enabled: true,
+                            kind,
+                        });
+                        if i == 0 {
+                            first_id = id;
+                        }
+                    }
+                    return Ok(first_id);
+                }
+            }
+        }
         let kind = Self::decode_for_system(system, code)?;
         let id = self.table.add(CheatEntry {
             id: 0,
@@ -2850,6 +3324,10 @@ impl CheatEngine {
 
         if system == SystemId::Psp && CwCheatDecoder::looks_like_cwcheat(trimmed) {
             return CwCheatDecoder.decode(trimmed);
+        }
+
+        if system == SystemId::Md && MdParDecoder::looks_like_md_par(trimmed) {
+            return MdParDecoder.decode(trimmed);
         }
 
         // Raw syntax always contains ':' (with 2..4 segments or '=' compare).
@@ -2922,6 +3400,24 @@ impl CheatEngine {
                     && stripped.chars().all(|c| c.is_ascii_hexdigit())
                 {
                     ProActionReplayDecoder.decode(trimmed)
+                } else {
+                    Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
+                }
+            }
+            SystemId::Md => {
+                if MdParDecoder::looks_like_md_par(trimmed) {
+                    MdParDecoder.decode(trimmed)
+                } else if stripped.len() == 8 {
+                    MdGameGenieDecoder.decode(trimmed)
+                } else {
+                    Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
+                }
+            }
+            SystemId::Sms => {
+                if stripped.len() == 6 || stripped.len() == 9 {
+                    SmsGameGenieDecoder.decode(trimmed)
+                } else if stripped.len() == 8 {
+                    SmsParDecoder.decode(trimmed)
                 } else {
                     Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
                 }
@@ -5474,5 +5970,344 @@ mod tests {
         assert_eq!(rom_engine.sync_rom_cheats(&mut pt, &rom), 1);
         assert_eq!(pt.read_u8(0x0100, &[], &rom), Some(0x4E));
         assert_eq!(rom[0x0100], 0x66); // underlying ROM untouched (CoW)
+    }
+
+    #[test]
+    fn md_game_genie_bit_unscrambling_and_round_trip() {
+        assert_eq!(MdGameGenieDecoder.format_name(), "MD Game Genie");
+        assert_eq!(MD_GAME_GENIE_ALPHABET.len(), 32);
+
+        // Verified 40-bit vectors (case-insensitive, optional hyphen/whitespace):
+        for (code, expected_addr, expected_val) in [
+            ("AAAA-AAAA", 0x000000u32, 0x0000u16),
+            ("ajdv-4a4l", 0x1D074A, 0x6002),
+            ("ATBT-AA32", 0x000338, 0x6004),
+            ("REBT-A6XJ", 0x000368, 0x4E71),
+            ("REBT A6XJ", 0x000368, 0x4E71),
+            ("9999-9999", 0xFFFFFF, 0xFFFF),
+        ] {
+            let (addr, val) = MdGameGenieDecoder::decode_word(code).unwrap();
+            assert_eq!(addr, expected_addr, "addr mismatch for '{code}'");
+            assert_eq!(val, expected_val, "val mismatch for '{code}'");
+            let reencoded = MdGameGenieDecoder::encode_word(addr, val);
+            assert_eq!(
+                MdGameGenieDecoder::decode_word(&reencoded).unwrap(),
+                (addr, val)
+            );
+        }
+
+        // Big-endian 68000 CoW ROM byte patch expansion:
+        let patches = MdGameGenieDecoder::decode_patches("REBT-A6XJ").unwrap();
+        assert_eq!(
+            patches,
+            [
+                CheatKind::RomCompareReplace {
+                    addr: 0x000368,
+                    value: 0x4E,
+                    compare: None,
+                },
+                CheatKind::RomCompareReplace {
+                    addr: 0x000369,
+                    value: 0x71,
+                    compare: None,
+                },
+            ]
+        );
+
+        // Single-entry CheatCodeDecoder::decode directs multi-byte callers to decode_patches.
+        assert!(matches!(
+            MdGameGenieDecoder.decode("REBT-A6XJ"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+
+        // Reject invalid characters (excluded I, O, Q, U), wrong lengths, and empty input.
+        assert_eq!(
+            MdGameGenieDecoder::decode_word("   "),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        for bad_ch in ['I', 'O', 'Q', 'U', '$'] {
+            let code = format!("AAA{bad_ch}-AAAA");
+            assert_eq!(
+                MdGameGenieDecoder::decode_word(&code),
+                Err(CheatDecodeError::InvalidCharacter(bad_ch))
+            );
+        }
+        assert!(matches!(
+            MdGameGenieDecoder::decode_word("AAAA-AAA"),
+            Err(CheatDecodeError::InvalidLength { .. })
+        ));
+        assert!(matches!(
+            MdGameGenieDecoder::decode_word("AAAA-AAAAA"),
+            Err(CheatDecodeError::InvalidLength { .. })
+        ));
+    }
+
+    #[test]
+    fn md_par_ram_rom_routing_and_cheat_engine_cow_apply() {
+        assert_eq!(MdParDecoder.format_name(), "MD Pro Action Replay");
+
+        // 68k 64 KiB Work RAM (`0xFF0000..=0xFFFFFF` -> `addr & 0xFFFF`)
+        assert_eq!(
+            MdParDecoder.decode("FF1234:09").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x1234,
+                value: 0x09,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            MdParDecoder.decode("fffe00:03e7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0xFE00,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        // Dash separator at index 6 also accepted
+        assert_eq!(
+            MdParDecoder.decode("FF0010-1234").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0010,
+                value: 0x1234,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+
+        // Cartridge ROM (`< 0x400000`): 8-bit single patch & 16-bit big-endian pair
+        assert_eq!(
+            MdParDecoder.decode("000368:4E").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x000368,
+                value: 0x4E,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            MdParDecoder::decode_entries("000368:4E71").unwrap(),
+            vec![
+                CheatKind::RomCompareReplace {
+                    addr: 0x000368,
+                    value: 0x4E,
+                    compare: None,
+                },
+                CheatKind::RomCompareReplace {
+                    addr: 0x000369,
+                    value: 0x71,
+                    compare: None,
+                },
+            ]
+        );
+        assert!(matches!(
+            MdParDecoder.decode("000368:4E71"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+
+        // Reject addresses in `0x400000..=0xFEFFFF` (neither cartridge ROM nor 68k WRAM).
+        for bad_addr in ["400000:00", "A00000:1234", "FEFFFF:FF"] {
+            assert!(
+                matches!(
+                    MdParDecoder::decode_entries(bad_addr),
+                    Err(CheatDecodeError::InvalidSyntax(_))
+                ),
+                "expected out-of-range error for '{bad_addr}'"
+            );
+        }
+
+        // End-to-end CheatEngine wiring on SystemId::Md: GG + PAR RAM + PAR ROM + Raw fallback.
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::Md, "NopGG", "REBT-A6XJ")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Md, "ParRom16", "000400:6006")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Md, "ParRam16", "FF0020:03E7")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Md, "ParRam8", "FF0024:63")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Md, "RawFallback", "0030:8:55")
+            .unwrap();
+
+        // 2 GG ROM bytes + 2 PAR ROM bytes = 4 active ROM patches; 3 RAM writes.
+        assert_eq!(engine.table().active_rom_cheats().count(), 4);
+        assert_eq!(engine.table().active_ram_cheats().count(), 3);
+
+        let mut wram = vec![0u8; 0x1_0000];
+        let applied = engine.apply_frame_ram_cheats(
+            &mut wram,
+            |ram, _, addr, width| {
+                let n = width.byte_len();
+                let s = ram.get(addr as usize..addr as usize + n)?;
+                let mut buf = [0u8; 4];
+                buf[..n].copy_from_slice(s);
+                Some(u32::from_le_bytes(buf))
+            },
+            |ram, _, addr, val, width| match width {
+                CheatWidth::U8 => {
+                    if let Some(b) = ram.get_mut(addr as usize) {
+                        *b = val as u8;
+                    }
+                }
+                CheatWidth::U16 => {
+                    let off = addr as usize;
+                    if off + 1 < ram.len() {
+                        ram[off] = (val >> 8) as u8;
+                        ram[off + 1] = (val & 0xFF) as u8;
+                    }
+                }
+                CheatWidth::U32 => {
+                    let off = addr as usize;
+                    if off + 3 < ram.len() {
+                        ram[off..off + 4].copy_from_slice(&val.to_be_bytes());
+                    }
+                }
+            },
+        );
+        assert_eq!(applied, 3);
+        assert_eq!(&wram[0x0020..0x0022], &[0x03, 0xE7]);
+        assert_eq!(wram[0x0024], 0x63);
+        assert_eq!(wram[0x0030], 0x55);
+
+        // CoW Fastmem ROM patching verifies 68000 big-endian words without mutating ROM.
+        let rom = vec![0xAAu8; PAGE_SIZE * 4];
+        let mut pt = FastmemPageTable::new(4, 1);
+        pt.map_rom_page(0, 0);
+        assert_eq!(engine.sync_rom_cheats(&mut pt, &rom), 4);
+        assert_eq!(pt.read_u8(0x0368, &wram, &rom), Some(0x4E));
+        assert_eq!(pt.read_u8(0x0369, &wram, &rom), Some(0x71));
+        assert_eq!(pt.read_u8(0x0400, &wram, &rom), Some(0x60));
+        assert_eq!(pt.read_u8(0x0401, &wram, &rom), Some(0x06));
+        assert_eq!(rom[0x0368], 0xAA);
+    }
+
+    #[test]
+    fn sms_game_genie_and_par_decoders_and_cheat_engine_routing() {
+        assert_eq!(SmsGameGenieDecoder.format_name(), "SMS/GG Game Genie");
+        assert_eq!(SmsParDecoder.format_name(), "SMS/GG Pro Action Replay");
+
+        // 6-char SMS/GG Game Genie: value = 0x3E, addr = ((0xF ^ 0xF) << 12) | 0x123 = 0x0123
+        assert_eq!(
+            SmsGameGenieDecoder.decode("3E1-23F").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x0123,
+                value: 0x3E,
+                compare: None,
+            }
+        );
+
+        // Slot 2 ROM address (`0x8000..=0xBFFF`, valid on SMS/GG!):
+        // n[5] = 4 -> (4 ^ 0xF) = 0xB -> addr = 0xB456; compare: raw_cmp = 0xA8 -> ror2(0xA8) ^ 0xBA
+        // ror2(0b1010_1000) = 0b0010_1010 = 0x2A; 0x2A ^ 0xBA = 0x90
+        assert_eq!(
+            SmsGameGenieDecoder.decode("FF4-564-AF8").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0xB456,
+                value: 0xFF,
+                compare: Some(0x90),
+            }
+        );
+
+        // Reject addresses >= 0xC000 (Work RAM range; n[5] in 0..=3 -> high nibble C..=F)
+        for bad_gg in ["000-003", "000-000", "000-002-123"] {
+            assert!(
+                matches!(
+                    SmsGameGenieDecoder.decode(bad_gg),
+                    Err(CheatDecodeError::InvalidSyntax(_))
+                ),
+                "expected RAM-range rejection for SMS GG '{bad_gg}'"
+            );
+        }
+        assert_eq!(
+            SmsGameGenieDecoder.decode("00G-00F"),
+            Err(CheatDecodeError::InvalidCharacter('G'))
+        );
+
+        // SMS/GG Pro Action Replay: 00AAAA-VV / 00AAAAVV -> addr & 0x1FFF in 0xC000..=0xDFFF
+        assert_eq!(
+            SmsParDecoder.decode("00C123-63").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0123,
+                value: 0x63,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            SmsParDecoder.decode("00DFFF05").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x1FFF,
+                value: 0x05,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        // Reject non-00 prefix and addresses outside 0xC000..=0xDFFF.
+        for bad_par in ["01C123-63", "00BFFF-63", "00E000-63", "000010-FF"] {
+            assert!(
+                matches!(
+                    SmsParDecoder.decode(bad_par),
+                    Err(CheatDecodeError::InvalidSyntax(_))
+                ),
+                "expected rejection for SMS PAR '{bad_par}'"
+            );
+        }
+        assert_eq!(
+            SmsParDecoder.decode("00C12Z-63"),
+            Err(CheatDecodeError::InvalidCharacter('Z'))
+        );
+
+        // End-to-end CheatEngine wiring on SystemId::Sms: GG6 + GG9 + PAR + Raw
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::Sms, "GG6", "3E1-23F")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Sms, "GG9", "FF4-564-AF8")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Sms, "ParLives", "00C123-09")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Sms, "RawWram", "0200:8:42")
+            .unwrap();
+
+        assert_eq!(engine.table().active_rom_cheats().count(), 2);
+        assert_eq!(engine.table().active_ram_cheats().count(), 2);
+
+        let mut wram = vec![0u8; 0x2000];
+        let applied = engine.apply_frame_ram_cheats(
+            &mut wram,
+            |ram, _, addr, _| ram.get(addr as usize).map(|&b| u32::from(b)),
+            |ram, _, addr, val, _| {
+                if let Some(slot) = ram.get_mut(addr as usize) {
+                    *slot = val as u8;
+                }
+            },
+        );
+        assert_eq!(applied, 2);
+        assert_eq!(wram[0x0123], 0x09);
+        assert_eq!(wram[0x0200], 0x42);
+
+        let mut rom = vec![0x11u8; PAGE_SIZE * 12];
+        rom[0xB456] = 0x90; // matches GG9 compare byte
+        let mut pt = FastmemPageTable::new(16, 2);
+        pt.map_rom_page(0x0, 0);
+        pt.map_rom_page(0xB, PAGE_SIZE * 0xB);
+        assert_eq!(engine.sync_rom_cheats(&mut pt, &rom), 2);
+        assert_eq!(pt.read_u8(0x0123, &wram, &rom), Some(0x3E));
+        assert_eq!(pt.read_u8(0xB456, &wram, &rom), Some(0xFF));
+        assert_eq!(rom[0xB456], 0x90);
     }
 }

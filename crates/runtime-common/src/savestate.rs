@@ -402,16 +402,24 @@ mod tests {
             }
         );
 
-        // SystemId::Psx = 8, SystemId::Pce = 9, and SystemId::Pc88 = 10 are now active in WMLT headers.
-        let mut psx_raw = encoded.clone();
-        psx_raw[8..10].copy_from_slice(&8u16.to_le_bytes());
-        assert_eq!(
-            WmltHeader::from_bytes(&psx_raw).unwrap().system_id,
-            SystemId::Psx
-        );
+        // SystemId::Psx = 8, SystemId::Pce = 9, SystemId::Pc88 = 10, SystemId::Md = 11,
+        // SystemId::Sms = 12, and SystemId::X68k = 13 are now active in WMLT headers.
+        for (raw_id, expected) in [
+            (8u16, SystemId::Psx),
+            (11u16, SystemId::Md),
+            (12u16, SystemId::Sms),
+            (13u16, SystemId::X68k),
+        ] {
+            let mut active_raw = encoded.clone();
+            active_raw[8..10].copy_from_slice(&raw_id.to_le_bytes());
+            assert_eq!(
+                WmltHeader::from_bytes(&active_raw).unwrap().system_id,
+                expected
+            );
+        }
 
-        // Reserved discriminants (11..=16) remain rejected as UnknownSystemId.
-        for reserved in [11u16, 12, 16] {
+        // Reserved discriminants (14..=16) remain rejected as UnknownSystemId.
+        for reserved in [14u16, 15, 16] {
             let mut raw = encoded.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -500,8 +508,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`11`, `12`, `14..=16`) remain rejected as UnknownSystemId.
-        for reserved in [11u16, 12, 16] {
+        // Reserved discriminants (`14..=16`) remain rejected as UnknownSystemId.
+        for reserved in [14u16, 15, 16] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -576,8 +584,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`11`, `12`, `14..=16`) remain rejected as UnknownSystemId.
-        for reserved in [11u16, 12, 14, 15, 16] {
+        // Reserved discriminants (`14..=16`) remain rejected as UnknownSystemId.
+        for reserved in [14u16, 15, 16] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(

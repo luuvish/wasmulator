@@ -7,6 +7,7 @@
 import {
   DEFAULT_PCE_PAD_CONFIG,
   type KeyboardLayoutId,
+  type MdPadMode,
   type PcePadConfig,
   type PcePadMode,
   type PsxControllerMode,
@@ -33,6 +34,7 @@ export interface InputMapperExtraState {
   readonly syntheticBlowActive?: boolean;
   readonly lidClosed?: boolean;
   readonly pcePadConfig?: PcePadConfig;
+  readonly mdPadMode?: MdPadMode;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -49,6 +51,7 @@ export class WmulInputMapperElement extends HTMLElement {
   private syntheticBlowActive = false;
   private lidClosed = false;
   private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
+  private mdPadMode: MdPadMode = "6button";
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -73,6 +76,7 @@ export class WmulInputMapperElement extends HTMLElement {
       if (extra.syntheticBlowActive !== undefined) this.syntheticBlowActive = extra.syntheticBlowActive;
       if (extra.lidClosed !== undefined) this.lidClosed = extra.lidClosed;
       if (extra.pcePadConfig !== undefined) this.pcePadConfig = { ...extra.pcePadConfig };
+      if (extra.mdPadMode !== undefined) this.mdPadMode = extra.mdPadMode;
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
     }
@@ -334,6 +338,33 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isMd = this.descriptor?.slug === "md";
+    const mdControlsHtml = isMd
+      ? `
+          <div class="wmul-port-card" data-el="md-controls-card">
+            <h4>Mega Drive 4P Multitap &amp; 3/6-Button Pad</h4>
+            <div class="wmul-field">
+              <label for="wmul-md-pad-mode">Controller Mode</label>
+              <select id="wmul-md-pad-mode" class="wmul-select" data-el="md-pad-mode">
+                <option value="6button" ${this.mdPadMode === "6button" ? "selected" : ""}>6-Button Pad (A/B/C/X/Y/Z, Start, Mode)</option>
+                <option value="3button" ${this.mdPadMode === "3button" ? "selected" : ""}>3-Button Pad (A/B/C, Start)</option>
+              </select>
+            </div>
+            <p class="wmul-hint">Supports up to 4P local Team Player / 4-Way Play over 128B InputFrame. Switching 3/6-Button updates the neutral MIT SVG touch pad immediately.</p>
+          </div>
+        `
+      : "";
+
+    const isSms = this.descriptor?.slug === "sms";
+    const smsControlsHtml = isSms
+      ? `
+          <div class="wmul-port-card" data-el="sms-controls-card">
+            <h4>SMS / Game Gear 2P Pad</h4>
+            <p class="wmul-hint">2P Gamepad on Master System (D-Pad, 1, 2, Pause NMI) and 1P on Game Gear (D-Pad, 1, 2, Start) with neutral MIT SVG touch overlay.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -392,6 +423,8 @@ export class WmulInputMapperElement extends HTMLElement {
         ${gbControlsHtml}
         ${psxControlsHtml}
         ${pceControlsHtml}
+        ${mdControlsHtml}
+        ${smsControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -458,6 +491,12 @@ export class WmulInputMapperElement extends HTMLElement {
     pceModeSel?.addEventListener("change", emitPcePad);
     pceTurboI?.addEventListener("change", emitPcePad);
     pceTurboII?.addEventListener("change", emitPcePad);
+
+    this.querySelector<HTMLSelectElement>('[data-el="md-pad-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as MdPadMode;
+      this.mdPadMode = mode;
+      this.emit("wmul:md-pad-mode-change", { mode });
+    });
 
     this.querySelector<HTMLButtonElement>('[data-el="reset-keys"]')?.addEventListener("click", () => {
       this.cancelCapture();
