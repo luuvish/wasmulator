@@ -1383,6 +1383,18 @@ impl NdsPpu2d {
         hw_a_top ^ cfg.swap_screens
     }
 
+    /// Returns `true` when Engine A is actively displaying 3D output on BG0
+    /// (normal display mode 1, not forced blank, BG0 enabled, and BG0-3D bit 3 enabled).
+    #[inline]
+    pub const fn engine_a_bg0_3d_active(&self) -> bool {
+        let dispcnt = self.engine_a.dispcnt;
+        let disp_mode = (dispcnt >> 16) & 3;
+        let forced_blank = (dispcnt & (1 << 7)) != 0;
+        let bg0_enabled = (dispcnt & (1 << 8)) != 0;
+        let bg0_is_3d = (dispcnt & (1 << 3)) != 0;
+        disp_mode == 1 && !forced_blank && bg0_enabled && bg0_is_3d
+    }
+
     /// Decodes `DISPCAPCNT` (`$0400_0064`) into a [`DispCapRequest`].
     pub const fn decode_dispcapcnt(raw: u32) -> DispCapRequest {
         let (width, height) = match (raw >> 20) & 3 {

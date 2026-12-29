@@ -416,7 +416,18 @@ enum SpiState {
     PageEraseAddr,
     SectorEraseAddr,
     DeepPowerDown,
+    /// Deferred CS-framed auto-detection for `0x03` READ while `chip_type == SaveBackupType::Auto`.
+    AutoDetectRead {
+        bytes_after_opcode: u32,
+    },
+    /// Deferred CS-framed auto-detection for `0x02`/`0x0A` WRITE while `chip_type == SaveBackupType::Auto`.
+    AutoDetectWrite {
+        opcode: u8,
+    },
 }
+
+/// Maximum buffered bytes during a single deferred `AutoDetectWrite` CS frame (64 KiB + 4B addr).
+const MAX_AUTO_WRITE_BUF_BYTES: usize = 64 * 1024 + 4;
 
 /// Auto-detected NDS cartridge SPI Save Backup controller.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +441,13 @@ pub struct SpiBackup {
     addr_bytes_remaining: u8,
     id_index: u8,
     dirty: bool,
+    /// `true` when `chip_type` was inferred from `SaveBackupType::Auto`, enabling Flash capacity
+    /// auto-growth (`512K -> 1M -> 8M`) and 32K FRAM continuous-write refinement.
+    auto_detected: bool,
+    /// Buffered command bytes after opcode during `SpiState::AutoDetectWrite`.
+    auto_write_buf: Vec<u8>,
+    /// Number of payload bytes written within the active `WriteData` CS frame.
+    write_bytes_in_cmd: u32,
 }
 
 impl Default for SpiBackup {
@@ -452,6 +470,9 @@ impl SpiBackup {
             addr_bytes_remaining: 0,
             id_index: 0,
             dirty: false,
+            auto_detected: false,
+            auto_write_buf: Vec::new(),
+            write_bytes_in_cmd: 0,
         }
     }
 
@@ -481,9 +502,92 @@ impl SpiBackup {
     /// Explicitly sets or resizes the save backup chip type, preserving existing bytes.
     pub fn set_chip_type(&mut self, chip_type: SaveBackupType) {
         self.chip_type = chip_type;
+        self.auto_detected = false;
+        self.auto_write_buf.clear();
         let target = chip_type.size_bytes();
         if self.data.len() != target {
             self.data.resize(target, 0xFF);
+        }
+    }
+
+    fn lock_auto_chip(&mut self, chip_type: SaveBackupType) {
+        self.chip_type = chip_type;
+        self.auto_detected = true;
+        let target = chip_type.size_bytes();
+        if self.data.len() != target {
+            self.data.resize(target, 0xFF);
+        }
+    }
+
+    /// Auto-grows an auto-detected Flash chip (`Flash512K -> Flash1M -> Flash8M`) if an accessed
+    /// address exceeds the currently allocated capacity.
+    fn maybe_grow_auto_flash(&mut self, addr: u32) {
+        if !self.auto_detected || !self.chip_type.is_flash() {
+            return;
+        }
+        let addr_usize = addr as usize;
+        if addr_usize < self.data.len() {
+            return;
+        }
+        let next = if addr_usize < SaveBackupType::Flash1M.size_bytes() {
+            SaveBackupType::Flash1M
+        } else if addr_usize < SaveBackupType::Flash8M.size_bytes() {
+            SaveBackupType::Flash8M
+        } else {
+            return;
+        };
+        let target = next.size_bytes();
+        if target > self.data.len() {
+            self.chip_type = next;
+            self.data.resize(target, 0xFF);
+        }
+    }
+
+    /// Infers chip type from the total byte count following a `0x03` READ opcode in `Auto` mode.
+    fn infer_from_read_len(bytes_after_opcode: u32) -> Option<SaveBackupType> {
+        match bytes_after_opcode {
+            0 | 1 => None,
+            // 1-byte addr + 1-byte data is the only valid 2-byte READ sequence.
+            2 => Some(SaveBackupType::Eeprom512),
+            // 3 bytes cannot be Flash (3B addr + 0 data); 2-byte addr + 1-byte data is EEPROM/FRAM.
+            3 => Some(SaveBackupType::Eeprom64K),
+            n => match n % 4 {
+                1 => Some(SaveBackupType::Eeprom512),
+                2 => Some(SaveBackupType::Eeprom64K),
+                3 => Some(SaveBackupType::Flash512K),
+                _ => None,
+            },
+        }
+    }
+
+    /// Infers chip type from buffered bytes following a `0x02`/`0x0A` WRITE opcode in `Auto` mode.
+    fn infer_from_write(opcode: u8, payload: &[u8]) -> Option<SaveBackupType> {
+        let n = payload.len();
+        if n <= 1 {
+            return None;
+        }
+        if opcode == 0x0A {
+            // `0x0A` is either EEPROM512 high-half write (1B addr + 1..=16B data -> len 2..=17)
+            // or Flash `PW` Page Write (3B addr + 1..=256B data -> len 4..=259).
+            if n > 17 || n % 4 == 3 || n == 4 {
+                Some(SaveBackupType::Flash512K)
+            } else {
+                Some(SaveBackupType::Eeprom512)
+            }
+        } else {
+            // `0x02`: WRITE (EEPROM/FRAM) or `PP` Page Program (Flash).
+            match n {
+                2 => Some(SaveBackupType::Eeprom512),
+                3 => Some(SaveBackupType::Eeprom64K),
+                4 => Some(SaveBackupType::Flash512K),
+                _ => match n % 4 {
+                    1 if n <= 17 => Some(SaveBackupType::Eeprom512),
+                    2 if n > 130 && n <= 32 * 1024 + 2 => Some(SaveBackupType::Fram32K),
+                    2 => Some(SaveBackupType::Eeprom64K),
+                    3 => Some(SaveBackupType::Flash512K),
+                    _ => Some(SaveBackupType::Flash512K),
+                },
+            }
         }
     }
 
@@ -511,6 +615,32 @@ impl SpiBackup {
     /// Deasserts chip-select (called when `AUXSPICNT` bit 6 = Hold CS is 0 after a byte transfer).
     pub fn release_cs(&mut self) {
         match self.state {
+            SpiState::AutoDetectRead { bytes_after_opcode } => {
+                self.state = SpiState::Idle;
+                if self.chip_type == SaveBackupType::Auto {
+                    if let Some(inferred) = Self::infer_from_read_len(bytes_after_opcode) {
+                        self.lock_auto_chip(inferred);
+                    }
+                }
+            }
+            SpiState::AutoDetectWrite { opcode } => {
+                let buf = core::mem::take(&mut self.auto_write_buf);
+                self.state = SpiState::Idle;
+                if self.chip_type == SaveBackupType::Auto {
+                    if let Some(inferred) = Self::infer_from_write(opcode, &buf) {
+                        self.lock_auto_chip(inferred);
+                        // Replay buffered CS-framed write through the concrete chip state machine.
+                        self.status_reg |= 0x02;
+                        let _ = self.transfer_byte(opcode, true);
+                        for (idx, &byte) in buf.iter().enumerate() {
+                            let hold = idx + 1 < buf.len();
+                            let _ = self.transfer_byte(byte, hold);
+                        }
+                        return;
+                    }
+                }
+                self.status_reg &= !0x02;
+            }
             SpiState::WriteStatus
             | SpiState::WriteAddr { .. }
             | SpiState::WriteData { .. }
@@ -518,6 +648,7 @@ impl SpiBackup {
             | SpiState::SectorEraseAddr => {
                 // Hardware clears WEL (bit 1) after write/erase cycle finishes.
                 self.status_reg &= !0x02;
+                self.write_bytes_in_cmd = 0;
                 self.state = SpiState::Idle;
             }
             SpiState::DeepPowerDown => {
@@ -527,18 +658,6 @@ impl SpiBackup {
                 self.state = SpiState::Idle;
             }
         }
-    }
-
-    fn ensure_detected_for_opcode(&mut self, opcode: u8) {
-        if self.chip_type != SaveBackupType::Auto {
-            return;
-        }
-        let inferred = match opcode {
-            0x9F | 0x0A | 0xDB | 0xD8 | 0xC7 => SaveBackupType::Flash512K,
-            0x0B => SaveBackupType::Eeprom512,
-            _ => SaveBackupType::Flash512K,
-        };
-        self.set_chip_type(inferred);
     }
 
     /// Transfers one SPI byte (`MOSI -> MISO`). Call [`Self::release_cs`] afterwards if `hold_cs == false`.
@@ -558,6 +677,7 @@ impl SpiBackup {
                 self.cmd_opcode = tx;
                 self.addr_accum = 0;
                 self.id_index = 0;
+                self.write_bytes_in_cmd = 0;
                 match tx {
                     // WREN: Write Enable
                     0x06 => {
@@ -579,21 +699,35 @@ impl SpiBackup {
                         self.state = SpiState::WriteStatus;
                         0xFF
                     }
-                    // RDID: JEDEC ID (Flash)
+                    // RDID: JEDEC ID (Flash-only)
                     0x9F => {
-                        self.ensure_detected_for_opcode(tx);
+                        if self.chip_type == SaveBackupType::Auto {
+                            self.lock_auto_chip(SaveBackupType::Flash512K);
+                        }
                         self.state = SpiState::ReadId;
                         0xFF
                     }
                     // READ (0x03) or EEPROM512 high-half READ (0x0B)
                     0x03 | 0x0B => {
-                        self.ensure_detected_for_opcode(tx);
-                        if tx == 0x0B && self.chip_type != SaveBackupType::Eeprom512 {
+                        if tx == 0x0B {
+                            if self.chip_type == SaveBackupType::Auto {
+                                self.lock_auto_chip(SaveBackupType::Eeprom512);
+                            }
+                            if self.chip_type != SaveBackupType::Eeprom512 {
+                                0xFF
+                            } else {
+                                self.addr_accum = 0x100;
+                                self.addr_bytes_remaining = self.chip_type.address_bytes();
+                                self.state = SpiState::ReadAddr;
+                                0xFF
+                            }
+                        } else if self.chip_type == SaveBackupType::Auto {
+                            // Blank Auto memory always reads as 0xFF; defer chip detection until CS release.
+                            self.state = SpiState::AutoDetectRead {
+                                bytes_after_opcode: 0,
+                            };
                             0xFF
                         } else {
-                            if self.chip_type == SaveBackupType::Eeprom512 && (tx & 0x08) != 0 {
-                                self.addr_accum = 0x100;
-                            }
                             self.addr_bytes_remaining = self.chip_type.address_bytes();
                             self.state = SpiState::ReadAddr;
                             0xFF
@@ -601,9 +735,13 @@ impl SpiBackup {
                     }
                     // PP/WRITE (0x02) or PW/EEPROM512 high-half WRITE (0x0A)
                     0x02 | 0x0A => {
-                        self.ensure_detected_for_opcode(tx);
                         if (self.status_reg & 0x02) == 0 {
                             // WEL must be set to write.
+                            0xFF
+                        } else if self.chip_type == SaveBackupType::Auto {
+                            // Buffer command bytes until CS release, then infer width and replay.
+                            self.auto_write_buf.clear();
+                            self.state = SpiState::AutoDetectWrite { opcode: tx };
                             0xFF
                         } else {
                             let is_eeprom512 = self.chip_type == SaveBackupType::Eeprom512;
@@ -616,27 +754,33 @@ impl SpiBackup {
                             0xFF
                         }
                     }
-                    // PE: Page Erase (256 B, Flash)
+                    // PE: Page Erase (256 B, Flash-only)
                     0xDB => {
-                        self.ensure_detected_for_opcode(tx);
+                        if self.chip_type == SaveBackupType::Auto {
+                            self.lock_auto_chip(SaveBackupType::Flash512K);
+                        }
                         if self.chip_type.is_flash() && (self.status_reg & 0x02) != 0 {
                             self.addr_bytes_remaining = self.chip_type.address_bytes();
                             self.state = SpiState::PageEraseAddr;
                         }
                         0xFF
                     }
-                    // SE: Sector Erase (64 KiB, Flash)
+                    // SE: Sector Erase (64 KiB, Flash-only)
                     0xD8 => {
-                        self.ensure_detected_for_opcode(tx);
+                        if self.chip_type == SaveBackupType::Auto {
+                            self.lock_auto_chip(SaveBackupType::Flash512K);
+                        }
                         if self.chip_type.is_flash() && (self.status_reg & 0x02) != 0 {
                             self.addr_bytes_remaining = self.chip_type.address_bytes();
                             self.state = SpiState::SectorEraseAddr;
                         }
                         0xFF
                     }
-                    // BE: Bulk/Chip Erase (Flash)
+                    // BE: Bulk/Chip Erase (Flash-only)
                     0xC7 => {
-                        self.ensure_detected_for_opcode(tx);
+                        if self.chip_type == SaveBackupType::Auto {
+                            self.lock_auto_chip(SaveBackupType::Flash512K);
+                        }
                         if self.chip_type.is_flash() && (self.status_reg & 0x02) != 0 {
                             self.data.fill(0xFF);
                             self.dirty = true;
@@ -654,9 +798,20 @@ impl SpiBackup {
                     _ => 0xFF,
                 }
             }
+            SpiState::AutoDetectRead { bytes_after_opcode } => {
+                self.state = SpiState::AutoDetectRead {
+                    bytes_after_opcode: bytes_after_opcode.saturating_add(1),
+                };
+                0xFF
+            }
+            SpiState::AutoDetectWrite { .. } => {
+                if self.auto_write_buf.len() < MAX_AUTO_WRITE_BUF_BYTES {
+                    self.auto_write_buf.push(tx);
+                }
+                0xFF
+            }
             SpiState::ReadStatus => {
                 // Bit 0 (WIP) is always 0 (instant completion); bit 1 = WEL; bits 2..3,7 writable.
-                // EEPROM512 returns bits 7..4 = 0b1111 on some revisions; keeping standard mask.
                 self.status_reg & 0x8E
             }
             SpiState::WriteStatus => {
@@ -681,11 +836,13 @@ impl SpiBackup {
             SpiState::ReadAddr => {
                 self.push_address_byte(tx);
                 if self.addr_bytes_remaining == 0 {
+                    self.maybe_grow_auto_flash(self.addr_accum);
                     self.state = SpiState::ReadData;
                 }
                 0xFF
             }
             SpiState::ReadData => {
+                self.maybe_grow_auto_flash(self.addr_accum);
                 if self.data.is_empty() {
                     0xFF
                 } else {
@@ -699,49 +856,80 @@ impl SpiBackup {
             SpiState::WriteAddr { and_program } => {
                 self.push_address_byte(tx);
                 if self.addr_bytes_remaining == 0 {
+                    self.maybe_grow_auto_flash(self.addr_accum);
+                    self.write_bytes_in_cmd = 0;
                     self.state = SpiState::WriteData { and_program };
                 }
                 0xFF
             }
             SpiState::WriteData { and_program } => {
+                if self.write_bytes_in_cmd > 0 {
+                    if self.auto_detected && self.chip_type == SaveBackupType::Eeprom64K {
+                        // Crossing a 128-byte page boundary in a single `0x02` CS frame is invalid
+                        // on real 64K EEPROM and indicates a 32K FRAM continuous write.
+                        if (self.addr_accum & 0x7F) == 0x7F
+                            && (self.addr_accum as usize) + 1 < SaveBackupType::Fram32K.size_bytes()
+                            && self.data[SaveBackupType::Fram32K.size_bytes()..]
+                                .iter()
+                                .all(|&b| b == 0xFF)
+                        {
+                            self.chip_type = SaveBackupType::Fram32K;
+                            self.data.resize(SaveBackupType::Fram32K.size_bytes(), 0xFF);
+                            self.addr_accum = self.addr_accum.wrapping_add(1);
+                        } else {
+                            let page_size = self.chip_type.page_size();
+                            let page_mask = page_size - 1;
+                            let page_base = (self.addr_accum as usize) & !page_mask;
+                            let in_page = ((self.addr_accum as usize) + 1) & page_mask;
+                            self.addr_accum = (page_base | in_page) as u32;
+                        }
+                    } else {
+                        let page_size = self.chip_type.page_size();
+                        let page_mask = page_size - 1;
+                        let page_base = (self.addr_accum as usize) & !page_mask;
+                        let in_page = ((self.addr_accum as usize) + 1) & page_mask;
+                        self.addr_accum = (page_base | in_page) as u32;
+                    }
+                }
                 if !self.data.is_empty() {
                     let total_mask = self.data.len() - 1;
-                    let page_size = self.chip_type.page_size();
-                    let page_mask = page_size - 1;
                     let idx = (self.addr_accum as usize) & total_mask;
                     let new_val = if and_program { self.data[idx] & tx } else { tx };
                     if self.data[idx] != new_val {
                         self.data[idx] = new_val;
                         self.dirty = true;
                     }
-                    // Advance within current page (hardware wraps inside page boundary).
-                    let page_base = (self.addr_accum as usize) & !page_mask;
-                    let in_page = ((self.addr_accum as usize) + 1) & page_mask;
-                    self.addr_accum = (page_base | in_page) as u32;
+                    self.write_bytes_in_cmd = self.write_bytes_in_cmd.saturating_add(1);
                 }
                 0xFF
             }
             SpiState::PageEraseAddr => {
                 self.push_address_byte(tx);
-                if self.addr_bytes_remaining == 0 && !self.data.is_empty() {
-                    let base = ((self.addr_accum as usize) & !0xFF) % self.data.len();
-                    let end = (base + 256).min(self.data.len());
-                    self.data[base..end].fill(0xFF);
-                    self.dirty = true;
-                    self.status_reg &= !0x02;
-                    self.state = SpiState::Idle;
+                if self.addr_bytes_remaining == 0 {
+                    self.maybe_grow_auto_flash(self.addr_accum);
+                    if !self.data.is_empty() {
+                        let base = ((self.addr_accum as usize) & !0xFF) % self.data.len();
+                        let end = (base + 256).min(self.data.len());
+                        self.data[base..end].fill(0xFF);
+                        self.dirty = true;
+                        self.status_reg &= !0x02;
+                        self.state = SpiState::Idle;
+                    }
                 }
                 0xFF
             }
             SpiState::SectorEraseAddr => {
                 self.push_address_byte(tx);
-                if self.addr_bytes_remaining == 0 && !self.data.is_empty() {
-                    let base = ((self.addr_accum as usize) & !0xFFFF) % self.data.len();
-                    let end = (base + 0x10000).min(self.data.len());
-                    self.data[base..end].fill(0xFF);
-                    self.dirty = true;
-                    self.status_reg &= !0x02;
-                    self.state = SpiState::Idle;
+                if self.addr_bytes_remaining == 0 {
+                    self.maybe_grow_auto_flash(self.addr_accum);
+                    if !self.data.is_empty() {
+                        let base = ((self.addr_accum as usize) & !0xFFFF) % self.data.len();
+                        let end = (base + 0x10000).min(self.data.len());
+                        self.data[base..end].fill(0xFF);
+                        self.dirty = true;
+                        self.status_reg &= !0x02;
+                        self.state = SpiState::Idle;
+                    }
                 }
                 0xFF
             }
@@ -1170,6 +1358,12 @@ impl NdsCartridge {
     pub const fn data_ready(&self) -> bool {
         (self.state.romctrl & (1 << 23)) != 0
     }
+
+    /// Returns the current byte cursor within the active Gamecard transfer buffer.
+    #[inline]
+    pub const fn transfer_pos(&self) -> usize {
+        self.state.transfer_pos
+    }
 }
 
 fn read_rom_from_cache(
@@ -1451,5 +1645,146 @@ mod tests {
         let encoded = postcard::to_allocvec(&fram).unwrap();
         let decoded: SpiBackup = postcard::from_bytes(&encoded).unwrap();
         assert_eq!(decoded, fram);
+    }
+
+    fn spi_tx_frame(spi: &mut SpiBackup, bytes: &[u8]) -> Vec<u8> {
+        let mut rx = Vec::with_capacity(bytes.len());
+        for (i, &b) in bytes.iter().enumerate() {
+            let hold = i + 1 < bytes.len();
+            rx.push(spi.transfer_byte(b, hold));
+        }
+        rx
+    }
+
+    #[test]
+    fn spi_backup_auto_deferred_cs_detection_and_write_verify_roundtrips() {
+        // 1. Auto READ (0x03) detects Eeprom512 (1B addr: % 4 == 1), Eeprom64K (2B addr: % 4 == 2),
+        //    and Flash512K (3B addr: % 4 == 3), returning 0xFF while blank and deferring on % 4 == 0.
+        let mut e512_r = SpiBackup::default();
+        assert_eq!(e512_r.chip_type(), SaveBackupType::Auto);
+        let rx = spi_tx_frame(&mut e512_r, &[0x03, 0x10, 0, 0, 0, 0]); // 1B addr + 4B data -> 5
+        assert_eq!(&rx[2..], &[0xFF; 4]);
+        assert_eq!(e512_r.chip_type(), SaveBackupType::Eeprom512);
+
+        let mut e64k_r = SpiBackup::default();
+        // Ambiguous 4-byte READ (e.g. 2B+2B or 3B+1B): returns 0xFF and stays Auto until unambiguous.
+        let rx_amb = spi_tx_frame(&mut e64k_r, &[0x03, 0x00, 0x10, 0, 0]);
+        assert_eq!(&rx_amb[3..], &[0xFF; 2]);
+        assert_eq!(e64k_r.chip_type(), SaveBackupType::Auto);
+        // 2B addr + 16B data (18 % 4 == 2) locks Eeprom64K (covers 8K EEPROM, 32K FRAM, 64K EEPROM).
+        let mut read_16 = vec![0x03, 0xF7, 0x30];
+        read_16.extend_from_slice(&[0u8; 16]);
+        let rx_e64 = spi_tx_frame(&mut e64k_r, &read_16);
+        assert!(rx_e64[3..].iter().all(|&b| b == 0xFF));
+        assert_eq!(e64k_r.chip_type(), SaveBackupType::Eeprom64K);
+
+        // EEPROM 0x02 overwrites directly (turning 0 bits back to 1 without AND-masking!).
+        spi_tx_frame(&mut e64k_r, &[0x06]);
+        spi_tx_frame(&mut e64k_r, &[0x02, 0xF7, 0x30, 0x12, 0x34, 0x56, 0x78]);
+        spi_tx_frame(&mut e64k_r, &[0x06]);
+        spi_tx_frame(&mut e64k_r, &[0x02, 0xF7, 0x30, 0xFE, 0xDC, 0xBA, 0x98]);
+        let ver = spi_tx_frame(&mut e64k_r, &[0x03, 0xF7, 0x30, 0, 0, 0, 0]);
+        assert_eq!(&ver[3..], &[0xFE, 0xDC, 0xBA, 0x98]);
+
+        let mut fl_r = SpiBackup::default();
+        let rx_fl = spi_tx_frame(&mut fl_r, &[0x03, 0x00, 0x10, 0x00, 0, 0, 0, 0]); // 3B + 4B -> 7
+        assert_eq!(&rx_fl[4..], &[0xFF; 4]);
+        assert_eq!(fl_r.chip_type(), SaveBackupType::Flash512K);
+
+        // 2. Auto WRITE (0x02 / 0x0A) buffers until release_cs(), infers width, resizes, and replays!
+        // 2a. Eeprom512 via 0x0A high-half write (1B addr + 4B payload -> len 5 <= 17, % 4 == 1)
+        let mut e512_w = SpiBackup::default();
+        spi_tx_frame(&mut e512_w, &[0x06]);
+        spi_tx_frame(&mut e512_w, &[0x0A, 0x20, 0xA1, 0xB2, 0xC3, 0xD4]);
+        assert_eq!(e512_w.chip_type(), SaveBackupType::Eeprom512);
+        let ver512 = spi_tx_frame(&mut e512_w, &[0x0B, 0x20, 0, 0, 0, 0]);
+        assert_eq!(&ver512[2..], &[0xA1, 0xB2, 0xC3, 0xD4]);
+
+        // 2b. Eeprom64K via 0x02 CARD_WriteAndVerifyBackup (2B addr 0xF700 + 128B full page -> len 130)
+        //     followed by NitroSDK page-split write across 128B boundary at 0xF730 (80B + 48B).
+        let mut e64k_w = SpiBackup::default();
+        spi_tx_frame(&mut e64k_w, &[0x06]);
+        let mut write_128 = vec![0x02, 0xF7, 0x00];
+        let payload_128: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(3) ^ 0x5A).collect();
+        write_128.extend_from_slice(&payload_128);
+        spi_tx_frame(&mut e64k_w, &write_128);
+        assert_eq!(e64k_w.chip_type(), SaveBackupType::Eeprom64K);
+        let mut read_128 = vec![0x03, 0xF7, 0x00];
+        read_128.extend_from_slice(&[0u8; 128]);
+        let ver64 = spi_tx_frame(&mut e64k_w, &read_128);
+        assert_eq!(&ver64[3..], payload_128.as_slice());
+
+        // Cross-page NitroSDK write at 0xF730 (80B to 0xF730..0xF77F + 48B to 0xF780..0xF7AF)
+        let split_payload: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(7) ^ 0xA5).collect();
+        spi_tx_frame(&mut e64k_w, &[0x06]);
+        let mut part1 = vec![0x02, 0xF7, 0x30];
+        part1.extend_from_slice(&split_payload[..80]);
+        spi_tx_frame(&mut e64k_w, &part1);
+        spi_tx_frame(&mut e64k_w, &[0x06]);
+        let mut part2 = vec![0x02, 0xF7, 0x80];
+        part2.extend_from_slice(&split_payload[80..]);
+        spi_tx_frame(&mut e64k_w, &part2);
+        let mut read_split = vec![0x03, 0xF7, 0x30];
+        read_split.extend_from_slice(&[0u8; 128]);
+        let ver_split = spi_tx_frame(&mut e64k_w, &read_split);
+        assert_eq!(&ver_split[3..], split_payload.as_slice());
+
+        // 2c. Short 1-byte WRITEs: 1B+1B -> Eeprom512, 2B+1B -> Eeprom64K, 3B+1B -> Flash512K
+        let mut w1 = SpiBackup::default();
+        spi_tx_frame(&mut w1, &[0x06]);
+        spi_tx_frame(&mut w1, &[0x02, 0x07, 0x42]);
+        assert_eq!(w1.chip_type(), SaveBackupType::Eeprom512);
+        assert_eq!(w1.data()[0x07], 0x42);
+
+        let mut w2 = SpiBackup::default();
+        spi_tx_frame(&mut w2, &[0x06]);
+        spi_tx_frame(&mut w2, &[0x02, 0x01, 0x23, 0x77]);
+        assert_eq!(w2.chip_type(), SaveBackupType::Eeprom64K);
+        assert_eq!(w2.data()[0x0123], 0x77);
+
+        // 2d. FRAM 32K: auto-detected via >128B continuous write after initial READ
+        let mut fram_auto = SpiBackup::default();
+        spi_tx_frame(&mut fram_auto, &[0x03, 0x00, 0x00, 0, 0, 0, 0]);
+        assert_eq!(fram_auto.chip_type(), SaveBackupType::Eeprom64K);
+        spi_tx_frame(&mut fram_auto, &[0x06]);
+        let mut fram_wr = vec![0x02, 0x00, 0x00];
+        let payload_256: Vec<u8> = (0..=255u8).collect();
+        fram_wr.extend_from_slice(&payload_256);
+        spi_tx_frame(&mut fram_auto, &fram_wr);
+        assert_eq!(fram_auto.chip_type(), SaveBackupType::Fram32K);
+        assert_eq!(&fram_auto.data()[..256], payload_256.as_slice());
+
+        // 2e. Flash512K via 0x0A PW (3B addr + 32B payload -> len 35 > 17) & 0x02 PP AND-masking
+        let mut fl_w = SpiBackup::default();
+        spi_tx_frame(&mut fl_w, &[0x06]);
+        let mut fl_pw = vec![0x0A, 0x01, 0x23, 0x00];
+        fl_pw.extend_from_slice(&[0xF0u8; 32]);
+        spi_tx_frame(&mut fl_w, &fl_pw);
+        assert_eq!(fl_w.chip_type(), SaveBackupType::Flash512K);
+        assert_eq!(&fl_w.data()[0x012300..0x012320], &[0xF0u8; 32]);
+        // Flash 0x02 PP clears bits (`0xF0 & 0x3C == 0x30`), while Flash 0x0A PW overwrites directly.
+        spi_tx_frame(&mut fl_w, &[0x06]);
+        spi_tx_frame(&mut fl_w, &[0x02, 0x01, 0x23, 0x00, 0x3C]);
+        assert_eq!(fl_w.data()[0x012300], 0x30);
+        spi_tx_frame(&mut fl_w, &[0x06]);
+        spi_tx_frame(&mut fl_w, &[0x0A, 0x01, 0x23, 0x00, 0xAA]);
+        assert_eq!(fl_w.data()[0x012300], 0xAA);
+
+        // 3. Flash-only opcodes + auto-growth (Flash512K -> Flash1M -> Flash8M)
+        let mut fl_grow = SpiBackup::default();
+        let id = spi_tx_frame(&mut fl_grow, &[0x9F, 0, 0, 0]);
+        assert_eq!(&id[1..], &[0x20, 0x40, 0x13]);
+        assert_eq!(fl_grow.chip_type(), SaveBackupType::Flash512K);
+
+        spi_tx_frame(&mut fl_grow, &[0x06]);
+        spi_tx_frame(&mut fl_grow, &[0x0A, 0x09, 0x00, 0x10, 0x55]); // 576 KiB -> Flash1M
+        assert_eq!(fl_grow.chip_type(), SaveBackupType::Flash1M);
+        assert_eq!(fl_grow.data()[0x090010], 0x55);
+
+        spi_tx_frame(&mut fl_grow, &[0x06]);
+        spi_tx_frame(&mut fl_grow, &[0x0A, 0x20, 0x00, 0x20, 0x99]); // 2 MiB -> Flash8M
+        assert_eq!(fl_grow.chip_type(), SaveBackupType::Flash8M);
+        assert_eq!(fl_grow.data()[0x090010], 0x55);
+        assert_eq!(fl_grow.data()[0x200020], 0x99);
     }
 }

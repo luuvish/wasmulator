@@ -1024,12 +1024,16 @@ pub struct NdsBus {
     pub firmware_spi: FirmwareSpi,
     pub rtc: NdsRtc,
 
-    // HLE IntrWait / SoftReset / Halt coordination
+    // HLE IntrWait / SoftReset / Halt / WaitByLoop coordination
     pub arm9_intr_wait_mask: u32,
     pub arm7_intr_wait_mask: u32,
     pub arm9_soft_reset_req: bool,
     pub arm7_soft_reset_req: bool,
     pub arm7_halt_req: bool,
+    /// Extra CPU cycles requested by the most recent ARM9 HLE `SWI` (e.g. `SWI 0x03 WaitByLoop`).
+    pub arm9_swi_extra_cycles: u32,
+    /// Extra CPU cycles requested by the most recent ARM7 HLE `SWI` (e.g. `SWI 0x03 WaitByLoop`).
+    pub arm7_swi_extra_cycles: u32,
 
     // Live per-frame input latches (deterministic, serialized in SCHEDULER)
     pub keyinput: u16,
@@ -1130,6 +1134,8 @@ impl NdsBus {
             arm9_soft_reset_req: false,
             arm7_soft_reset_req: false,
             arm7_halt_req: false,
+            arm9_swi_extra_cycles: 0,
+            arm7_swi_extra_cycles: 0,
             keyinput: 0x03FF,
             extkeyin: 0x007F,
             pen_down: false,
@@ -1207,6 +1213,8 @@ impl NdsBus {
         self.arm9_soft_reset_req = false;
         self.arm7_soft_reset_req = false;
         self.arm7_halt_req = false;
+        self.arm9_swi_extra_cycles = 0;
+        self.arm7_swi_extra_cycles = 0;
         self.scanline = 0;
         self.line_arm7_cycle = 0;
         self.in_hblank = false;
@@ -1305,6 +1313,8 @@ impl NdsBus {
         self.arm9_soft_reset_req = false;
         self.arm7_soft_reset_req = false;
         self.arm7_halt_req = false;
+        self.arm9_swi_extra_cycles = 0;
+        self.arm7_swi_extra_cycles = 0;
     }
 
     // ---- Input Latches ----
@@ -2355,6 +2365,15 @@ impl NdsBus {
             }
             return;
         }
+        if (0x0400_00E0..0x0400_00F0).contains(&a) {
+            let ch = ((a - 0x0400_00E0) >> 2) as usize;
+            if (a & 2) == 0 {
+                self.dma9[ch].fill = (self.dma9[ch].fill & 0xFFFF_0000) | u32::from(val);
+            } else {
+                self.dma9[ch].fill = (self.dma9[ch].fill & 0x0000_FFFF) | (u32::from(val) << 16);
+            }
+            return;
+        }
         if (0x0400_0100..=0x0400_010E).contains(&a) {
             let ch = ((a - 0x0400_0100) >> 2) as usize;
             if (a & 2) == 0 {
@@ -3112,6 +3131,102 @@ impl NdsBus {
 
     // ---- ARM9 & ARM7 DMA Execution ----
 
+    /// External AHB-only 16-bit read for ARM9 DMA (bypasses private ITCM/DTCM).
+    #[inline]
+    fn arm9_dma_read16(&mut self, addr: u32) -> u16 {
+        let a = addr & !1;
+        match a >> 24 {
+            0x02 => {
+                let off = (a as usize) & (MAIN_RAM_BYTES - 1);
+                u16::from_le_bytes([self.main_ram[off], self.main_ram[off + 1]])
+            }
+            0x03 => self.map_arm9_sh_wram(a).map_or(0, |off| {
+                u16::from_le_bytes([self.sh_wram[off], self.sh_wram[off + 1]])
+            }),
+            0x04 => self.arm9_read_io16(a),
+            0x05 => self.vram.read_palette_u16(a as usize),
+            0x06 => self.vram.arm9_read16(a),
+            0x07 => self.vram.read_oam_u16(a as usize),
+            0x08..=0x0A => 0xFFFF,
+            _ => 0,
+        }
+    }
+
+    /// External AHB-only 32-bit read for ARM9 DMA (bypasses private ITCM/DTCM).
+    #[inline]
+    fn arm9_dma_read32(&mut self, addr: u32) -> u32 {
+        let a = addr & !3;
+        match a >> 24 {
+            0x02 => self.read_main_ram_u32(a as usize),
+            0x03 => self.map_arm9_sh_wram(a).map_or(0, |off| {
+                u32::from_le_bytes([
+                    self.sh_wram[off],
+                    self.sh_wram[off + 1],
+                    self.sh_wram[off + 2],
+                    self.sh_wram[off + 3],
+                ])
+            }),
+            0x04 => self.arm9_read_io32(a),
+            0x05 => self.vram.read_palette_u32(a as usize),
+            0x06 => self.vram.arm9_read32(a),
+            0x07 => self.vram.read_oam_u32(a as usize),
+            0x08..=0x0A => 0xFFFF_FFFF,
+            _ => 0,
+        }
+    }
+
+    /// External AHB-only 16-bit write for ARM9 DMA (bypasses private ITCM/DTCM; writes to
+    /// `0x0000_0000` and other unmapped regions are ignored on the external AHB bus).
+    #[inline]
+    fn arm9_dma_write16(&mut self, addr: u32, val: u16) {
+        let a = addr & !1;
+        match a >> 24 {
+            0x02 => {
+                let off = (a as usize) & (MAIN_RAM_BYTES - 1);
+                let le = val.to_le_bytes();
+                self.main_ram[off] = le[0];
+                self.main_ram[off + 1] = le[1];
+                self.mark_main_ram_dirty(off >> PAGE_SHIFT, true, true);
+            }
+            0x03 => {
+                if let Some(off) = self.map_arm9_sh_wram(a) {
+                    let le = val.to_le_bytes();
+                    self.sh_wram[off] = le[0];
+                    self.sh_wram[off + 1] = le[1];
+                }
+            }
+            0x04 => self.arm9_write_io16(a, val),
+            0x05 => self.vram.write_palette_u16(a as usize, val),
+            0x06 => self.vram.arm9_write16(a, val),
+            0x07 => self.vram.write_oam_u16(a as usize, val),
+            _ => {}
+        }
+    }
+
+    /// External AHB-only 32-bit write for ARM9 DMA (bypasses private ITCM/DTCM; writes to
+    /// `0x0000_0000` and other unmapped regions are ignored on the external AHB bus).
+    #[inline]
+    fn arm9_dma_write32(&mut self, addr: u32, val: u32) {
+        let a = addr & !3;
+        match a >> 24 {
+            0x02 => {
+                let off = (a as usize) & (MAIN_RAM_BYTES - 1);
+                self.main_ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                self.mark_main_ram_dirty(off >> PAGE_SHIFT, true, true);
+            }
+            0x03 => {
+                if let Some(off) = self.map_arm9_sh_wram(a) {
+                    self.sh_wram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                }
+            }
+            0x04 => self.arm9_write_io32(a, val),
+            0x05 => self.vram.write_palette_u32(a as usize, val),
+            0x06 => self.vram.arm9_write32(a, val),
+            0x07 => self.vram.write_oam_u32(a as usize, val),
+            _ => {}
+        }
+    }
+
     fn write_arm9_dmacnt(&mut self, ch: usize, val: u32) {
         let was_on = self.dma9[ch].enabled();
         self.dma9[ch].cnt = val;
@@ -3146,51 +3261,68 @@ impl NdsBus {
         let timing = dma.arm9_timing();
         let word32 = dma.word32() || timing == 5 || timing == 7;
         let step: u32 = if word32 { 4 } else { 2 };
+        let align_mask = if word32 { !3 } else { !1 };
         let src_ctrl = dma.src_ctrl();
         let dst_ctrl = dma.dst_ctrl();
-        let mut src = dma.cur_src & if word32 { !3 } else { !1 };
-        let mut dst = dma.cur_dst & if word32 { !3 } else { !1 };
-        let count = dma.cur_len;
+        let mut src = dma.cur_src & align_mask;
+        let mut dst = dma.cur_dst & align_mask;
+        let mut count = dma.cur_len;
+        let raw_len = dma.cnt & 0x001F_FFFF;
+        let reload_len = if raw_len == 0 { 0x0020_0000 } else { raw_len };
+        let repeat_cart = timing == 5 && dma.repeat() && !self.arm7_owns_gamecard();
 
         // Avoid recursive track_mem_access overhead during DMA bursts
         let prev_track = self.track_mem_access;
         self.track_mem_access = false;
 
-        for _ in 0..count {
-            if timing == 5 && !self.cart.as_ref().is_some_and(NdsCartridge::data_ready) {
+        loop {
+            let cart_pos_before = if repeat_cart {
+                self.cart.as_ref().map_or(0, NdsCartridge::transfer_pos)
+            } else {
+                0
+            };
+
+            for _ in 0..count {
+                if timing == 5 && !self.cart.as_ref().is_some_and(NdsCartridge::data_ready) {
+                    break;
+                }
+                if word32 {
+                    let v = self.arm9_dma_read32(src);
+                    self.arm9_dma_write32(dst, v);
+                } else {
+                    let v = self.arm9_dma_read16(src);
+                    self.arm9_dma_write16(dst, v);
+                }
+                match src_ctrl {
+                    0 => src = src.wrapping_add(step),
+                    1 => src = src.wrapping_sub(step),
+                    _ => {}
+                }
+                match dst_ctrl {
+                    0 | 3 => dst = dst.wrapping_add(step),
+                    1 => dst = dst.wrapping_sub(step),
+                    _ => {}
+                }
+            }
+
+            if dst_ctrl == 3 {
+                dst = dma.dad & align_mask;
+            }
+
+            if !repeat_cart {
                 break;
             }
-            if word32 {
-                let (v, _) = self.arm9_read32(src);
-                self.arm9_write32(dst, v);
-                if (dst >> 24) == 0x02 {
-                    self.mark_main_ram_dirty(
-                        ((dst as usize) & (MAIN_RAM_BYTES - 1)) >> PAGE_SHIFT,
-                        true,
-                        true,
-                    );
-                }
-            } else {
-                let (v, _) = self.arm9_read16(src);
-                self.arm9_write16(dst, v);
-                if (dst >> 24) == 0x02 {
-                    self.mark_main_ram_dirty(
-                        ((dst as usize) & (MAIN_RAM_BYTES - 1)) >> PAGE_SHIFT,
-                        true,
-                        true,
-                    );
-                }
+            // DS Cartridge DMA with `repeat = 1` (e.g. NitroSDK `CARD_ReadRomAsync` `count = 1`):
+            // loop bursts while DRQ stays asserted AND `transfer_pos` advances (guarding against
+            // non-`0x0410_0010` source addresses causing an infinite loop).
+            if !self.cart.as_ref().is_some_and(NdsCartridge::data_ready) {
+                break;
             }
-            match src_ctrl {
-                0 => src = src.wrapping_add(step),
-                1 => src = src.wrapping_sub(step),
-                _ => {}
+            let cart_pos_after = self.cart.as_ref().map_or(0, NdsCartridge::transfer_pos);
+            if cart_pos_after == cart_pos_before {
+                break;
             }
-            match dst_ctrl {
-                0 | 3 => dst = dst.wrapping_add(step),
-                1 => dst = dst.wrapping_sub(step),
-                _ => {}
-            }
+            count = reload_len;
         }
 
         self.track_mem_access = prev_track;
@@ -3202,8 +3334,7 @@ impl NdsBus {
         }
 
         if dma.repeat() && timing != 0 && timing != 7 {
-            let raw_len = dma.cnt & 0x001F_FFFF;
-            self.dma9[ch].cur_len = if raw_len == 0 { 0x0020_0000 } else { raw_len };
+            self.dma9[ch].cur_len = reload_len;
         } else {
             self.dma9[ch].cnt &= !(1 << 31);
         }
@@ -3246,50 +3377,79 @@ impl NdsBus {
         let timing = dma.arm7_timing();
         let word32 = dma.word32() || timing == 2;
         let step: u32 = if word32 { 4 } else { 2 };
+        let align_mask = if word32 { !3 } else { !1 };
         let src_ctrl = dma.src_ctrl();
         let dst_ctrl = dma.dst_ctrl();
-        let mut src = dma.cur_src & if word32 { !3 } else { !1 };
-        let mut dst = dma.cur_dst & if word32 { !3 } else { !1 };
-        let count = dma.cur_len;
+        let mut src = dma.cur_src & align_mask;
+        let mut dst = dma.cur_dst & align_mask;
+        let mut count = dma.cur_len;
+        let mask = if ch == 3 { 0xFFFF } else { 0x3FFF };
+        let raw_len = dma.cnt & mask;
+        let reload_len = if raw_len == 0 { mask + 1 } else { raw_len };
+        let repeat_cart = timing == 2 && dma.repeat() && self.arm7_owns_gamecard();
 
         let prev_track = self.track_mem_access;
         self.track_mem_access = false;
 
-        for _ in 0..count {
-            if timing == 2 && !self.cart.as_ref().is_some_and(NdsCartridge::data_ready) {
+        loop {
+            let cart_pos_before = if repeat_cart {
+                self.cart.as_ref().map_or(0, NdsCartridge::transfer_pos)
+            } else {
+                0
+            };
+
+            for _ in 0..count {
+                if timing == 2 && !self.cart.as_ref().is_some_and(NdsCartridge::data_ready) {
+                    break;
+                }
+                if word32 {
+                    let (v, _) = self.arm7_read32(src);
+                    self.arm7_write32(dst, v);
+                    if (dst >> 24) == 0x02 {
+                        self.mark_main_ram_dirty(
+                            ((dst as usize) & (MAIN_RAM_BYTES - 1)) >> PAGE_SHIFT,
+                            true,
+                            true,
+                        );
+                    }
+                } else {
+                    let (v, _) = self.arm7_read16(src);
+                    self.arm7_write16(dst, v);
+                    if (dst >> 24) == 0x02 {
+                        self.mark_main_ram_dirty(
+                            ((dst as usize) & (MAIN_RAM_BYTES - 1)) >> PAGE_SHIFT,
+                            true,
+                            true,
+                        );
+                    }
+                }
+                match src_ctrl {
+                    0 => src = src.wrapping_add(step),
+                    1 => src = src.wrapping_sub(step),
+                    _ => {}
+                }
+                match dst_ctrl {
+                    0 | 3 => dst = dst.wrapping_add(step),
+                    1 => dst = dst.wrapping_sub(step),
+                    _ => {}
+                }
+            }
+
+            if dst_ctrl == 3 {
+                dst = dma.dad & align_mask;
+            }
+
+            if !repeat_cart {
                 break;
             }
-            if word32 {
-                let (v, _) = self.arm7_read32(src);
-                self.arm7_write32(dst, v);
-                if (dst >> 24) == 0x02 {
-                    self.mark_main_ram_dirty(
-                        ((dst as usize) & (MAIN_RAM_BYTES - 1)) >> PAGE_SHIFT,
-                        true,
-                        true,
-                    );
-                }
-            } else {
-                let (v, _) = self.arm7_read16(src);
-                self.arm7_write16(dst, v);
-                if (dst >> 24) == 0x02 {
-                    self.mark_main_ram_dirty(
-                        ((dst as usize) & (MAIN_RAM_BYTES - 1)) >> PAGE_SHIFT,
-                        true,
-                        true,
-                    );
-                }
+            if !self.cart.as_ref().is_some_and(NdsCartridge::data_ready) {
+                break;
             }
-            match src_ctrl {
-                0 => src = src.wrapping_add(step),
-                1 => src = src.wrapping_sub(step),
-                _ => {}
+            let cart_pos_after = self.cart.as_ref().map_or(0, NdsCartridge::transfer_pos);
+            if cart_pos_after == cart_pos_before {
+                break;
             }
-            match dst_ctrl {
-                0 | 3 => dst = dst.wrapping_add(step),
-                1 => dst = dst.wrapping_sub(step),
-                _ => {}
-            }
+            count = reload_len;
         }
 
         self.track_mem_access = prev_track;
@@ -3301,9 +3461,7 @@ impl NdsBus {
         }
 
         if dma.repeat() && timing != 0 {
-            let mask = if ch == 3 { 0xFFFF } else { 0x3FFF };
-            let raw_len = dma.cnt & mask;
-            self.dma7[ch].cur_len = if raw_len == 0 { mask + 1 } else { raw_len };
+            self.dma7[ch].cur_len = reload_len;
         } else {
             self.dma7[ch].cnt &= !(1 << 31);
         }
@@ -3452,6 +3610,12 @@ impl NdsBus {
             HleCpuKind::Arm9
         };
 
+        if is_arm7 {
+            self.arm7_swi_extra_cycles = 0;
+        } else {
+            self.arm9_swi_extra_cycles = 0;
+        }
+
         let outcome = {
             let mut mem = HleBusMemView { bus: self, is_arm7 };
             execute_hle_swi(cpu_kind, swi_num, &mut swi_regs, &mut mem)
@@ -3460,7 +3624,15 @@ impl NdsBus {
         regs[0..4].copy_from_slice(&swi_regs.r);
 
         match outcome {
-            HleSwiOutcome::Completed | HleSwiOutcome::WaitCycles(_) => true,
+            HleSwiOutcome::Completed => true,
+            HleSwiOutcome::WaitCycles(cycles) => {
+                if is_arm7 {
+                    self.arm7_swi_extra_cycles = cycles;
+                } else {
+                    self.arm9_swi_extra_cycles = cycles;
+                }
+                true
+            }
             HleSwiOutcome::SoftReset => {
                 if is_arm7 {
                     self.arm7_soft_reset_req = true;
@@ -3753,6 +3925,16 @@ impl BusArm for Arm9BusView<'_> {
             .handle_hle_swi(false, comment, regs, cpsr_val, halted)
     }
 
+    #[inline(always)]
+    fn should_yield(&self) -> bool {
+        self.bus.ipc_sync_wakeup
+    }
+
+    #[inline(always)]
+    fn take_swi_extra_cycles(&mut self) -> u32 {
+        core::mem::take(&mut self.bus.arm9_swi_extra_cycles)
+    }
+
     #[inline]
     fn on_cp15_write(&mut self, crn: u8, crm: u8, opc2: u8, val: u32) -> bool {
         let _ = self.bus.cp15_shadow.write(crn, crm, opc2, val);
@@ -3820,6 +4002,16 @@ impl BusArm for Arm7BusView<'_> {
     ) -> bool {
         self.bus
             .handle_hle_swi(true, comment, regs, cpsr_val, halted)
+    }
+
+    #[inline(always)]
+    fn should_yield(&self) -> bool {
+        self.bus.ipc_sync_wakeup
+    }
+
+    #[inline(always)]
+    fn take_swi_extra_cycles(&mut self) -> u32 {
+        core::mem::take(&mut self.bus.arm7_swi_extra_cycles)
     }
 }
 
@@ -3988,5 +4180,201 @@ mod tests {
         let dt1 = bus.rtc.datetime_bcd();
         assert_eq!(dt0[6], 0x00);
         assert_eq!(dt1[6], 0x01);
+    }
+
+    fn make_pattern_cart(size: usize) -> NdsCartridge {
+        let mut rom = vec![0u8; size];
+        rom[0x000..0x008].copy_from_slice(b"DMATEST!");
+        rom[0x020..0x024].copy_from_slice(&0x8000u32.to_le_bytes());
+        rom[0x024..0x028].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+        rom[0x028..0x02C].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+        rom[0x02C..0x030].copy_from_slice(&0x0400u32.to_le_bytes());
+        rom[0x030..0x034].copy_from_slice(&0x9000u32.to_le_bytes());
+        rom[0x034..0x038].copy_from_slice(&0x0238_0000u32.to_le_bytes());
+        rom[0x038..0x03C].copy_from_slice(&0x0238_0000u32.to_le_bytes());
+        rom[0x03C..0x040].copy_from_slice(&0x0400u32.to_le_bytes());
+        let crc = crate::cartridge::crc16_nds(0xFFFF, &rom[0x000..0x15E]);
+        rom[0x15E..0x160].copy_from_slice(&crc.to_le_bytes());
+        // Deterministic unique 32-bit words at 0x0000_A000..0x0000_AC00 (3 × 512 B)
+        for i in 0..(0xC00 / 4) {
+            let off = 0xA000 + i * 4;
+            let word = 0x5A00_0000u32 | (i as u32);
+            rom[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        NdsCartridge::from_bytes(rom).unwrap()
+    }
+
+    #[test]
+    fn ds_cart_dma_multi_burst_drains_512b_for_arm9_and_arm7_and_guards_non_cart_src() {
+        let mut bus = NdsBus::new();
+        bus.cart = Some(make_pattern_cart(0x10000));
+
+        // --- ARM9 DS Cart DMA (timing = 5, repeat = 1, count = 1, src fixed = 0x0410_0010) ---
+        bus.arm9_write_io16(0x0400_0204, 0x0000); // EXMEMCNT bit 11 = 0 -> ARM9 owns Gamecard
+        bus.arm9_write_io16(0x0400_01A0, (1 << 15) | (1 << 14)); // AUXSPICNT: Slot + IRQ enable
+
+        // Configure ARM9 DMA2: SAD=0x0410_0010, DAD=0x0210_0000, timing=5, 32bit, repeat=1, src fixed, dst inc, len=1
+        bus.arm9_write_io32(0x0400_00C8, 0x0410_0010);
+        bus.arm9_write_io32(0x0400_00CC, 0x0210_0000);
+        let dma9_cnt = (1 << 31) | (5 << 27) | (1 << 26) | (1 << 25) | (2 << 23) | 1;
+        bus.arm9_write_io32(0x0400_00D0, dma9_cnt);
+
+        // Issue 0xB7 read of 512 B at ROM offset 0x0000_A000
+        bus.arm9_write_io32(0x0400_01A8, u32::from_le_bytes([0xB7, 0x00, 0x00, 0xA0]));
+        bus.arm9_write_io32(0x0400_01AC, u32::from_le_bytes([0x00, 0x00, 0x00, 0x00]));
+        bus.arm9_write_io32(0x0400_01A4, (1 << 31) | (1 << 24)); // 512 B transfer
+
+        // All 128 words (512 B) must be drained and GAMECARD_DONE IRQ bit 19 must fire!
+        assert!(!bus.cart.as_ref().unwrap().data_ready());
+        assert_eq!(bus.cart.as_ref().unwrap().read_romctrl() & (1 << 31), 0);
+        assert_ne!(bus.if9 & irq_bits::GAMECARD_DONE, 0);
+        assert!(bus.dma9[2].enabled());
+        assert_eq!(bus.dma9[2].cur_dst, 0x0210_0200);
+        assert_eq!(bus.dma9[2].cur_len, 1);
+        for i in 0..128u32 {
+            assert_eq!(
+                bus.read_main_ram_u32(0x0010_0000 + (i as usize) * 4),
+                0x5A00_0000 | i
+            );
+        }
+
+        // Second consecutive 512 B block without reconfiguring DMA2 continues at 0x0210_0200!
+        bus.if9 = 0;
+        bus.arm9_write_io32(0x0400_01A8, u32::from_le_bytes([0xB7, 0x00, 0x00, 0xA2]));
+        bus.arm9_write_io32(0x0400_01AC, 0);
+        bus.arm9_write_io32(0x0400_01A4, (1 << 31) | (1 << 24));
+        assert!(!bus.cart.as_ref().unwrap().data_ready());
+        assert_ne!(bus.if9 & irq_bits::GAMECARD_DONE, 0);
+        assert_eq!(bus.dma9[2].cur_dst, 0x0210_0400);
+        for i in 0..128u32 {
+            assert_eq!(
+                bus.read_main_ram_u32(0x0010_0200 + (i as usize) * 4),
+                0x5A00_0000 | (128 + i)
+            );
+        }
+
+        // Guard against non-0x0410_0010 infinite loop when repeat = 1 & timing = 5
+        bus.arm9_write_io32(0x0400_00D0, 0); // disable DMA2
+
+        // Also verify `dst_ctrl == 3` (Increment/Reload) reloads `dad` on each burst!
+        bus.if9 = 0;
+        bus.arm9_write_io32(0x0400_00C8, 0x0410_0010);
+        bus.arm9_write_io32(0x0400_00CC, 0x0210_0800);
+        let dma9_reload_cnt =
+            (1 << 31) | (5 << 27) | (1 << 26) | (1 << 25) | (2 << 23) | (3 << 21) | 1;
+        bus.arm9_write_io32(0x0400_00D0, dma9_reload_cnt);
+        bus.arm9_write_io32(0x0400_01A8, u32::from_le_bytes([0xB7, 0x00, 0x00, 0xA0]));
+        bus.arm9_write_io32(0x0400_01AC, 0);
+        bus.arm9_write_io32(0x0400_01A4, (1 << 31) | (1 << 24));
+        assert!(!bus.cart.as_ref().unwrap().data_ready());
+        assert_ne!(bus.if9 & irq_bits::GAMECARD_DONE, 0);
+        assert_eq!(bus.dma9[2].cur_dst, 0x0210_0800);
+        // Every burst wrote to `dad`, leaving the final (127th) word at `0x0210_0800`!
+        assert_eq!(bus.read_main_ram_u32(0x0010_0800), 0x5A00_007F);
+        bus.arm9_write_io32(0x0400_00D0, 0);
+
+        bus.arm9_write_io32(0x0400_00C8, 0x0210_0000); // non-GAMECARD_DATA source
+        bus.arm9_write_io32(0x0400_00CC, 0x0210_1000);
+        bus.arm9_write_io32(0x0400_00D0, dma9_cnt);
+        bus.arm9_write_io32(0x0400_01A8, u32::from_le_bytes([0xB7, 0x00, 0x00, 0xA0]));
+        bus.arm9_write_io32(0x0400_01AC, 0);
+        bus.arm9_write_io32(0x0400_01A4, (1 << 31) | (1 << 24));
+        // Must have stopped after 1 burst instead of looping infinitely!
+        assert!(bus.cart.as_ref().unwrap().data_ready());
+        assert_eq!(bus.cart.as_ref().unwrap().transfer_pos(), 0);
+        assert_eq!(bus.read_main_ram_u32(0x0010_1000), 0x5A00_0000);
+        bus.arm9_write_io32(0x0400_00D0, 0);
+
+        // --- ARM7 DS Cart DMA (timing = 2, repeat = 1, count = 1) ---
+        bus.cart = Some(make_pattern_cart(0x10000));
+        bus.arm9_write_io16(0x0400_0204, 1 << 11); // EXMEMCNT bit 11 = 1 -> ARM7 owns Gamecard
+        bus.arm7_write_io16(0x0400_01A0, (1 << 15) | (1 << 14));
+        bus.arm7_write_io32(0x0400_00BC, 0x0410_0010); // DMA1SAD
+        bus.arm7_write_io32(0x0400_00C0, 0x0212_0000); // DMA1DAD
+        let dma7_cnt = (1 << 31) | (2 << 28) | (1 << 26) | (1 << 25) | (2 << 23) | 1;
+        bus.arm7_write_io32(0x0400_00C4, dma7_cnt);
+
+        bus.arm7_write_io32(0x0400_01A8, u32::from_le_bytes([0xB7, 0x00, 0x00, 0xA0]));
+        bus.arm7_write_io32(0x0400_01AC, 0);
+        bus.arm7_write_io32(0x0400_01A4, (1 << 31) | (1 << 24));
+
+        assert!(!bus.cart.as_ref().unwrap().data_ready());
+        assert_ne!(bus.if7 & irq_bits::GAMECARD_DONE, 0);
+        assert_eq!(bus.dma7[1].cur_dst, 0x0212_0200);
+        for i in 0..128u32 {
+            assert_eq!(
+                bus.read_main_ram_u32(0x0012_0000 + (i as usize) * 4),
+                0x5A00_0000 | i
+            );
+        }
+    }
+
+    #[test]
+    fn arm9_dma_bypasses_itcm_dtcm_and_16bit_dmafill_works() {
+        let mut bus = NdsBus::new();
+        // Enable ITCM (base 0x0000_0000, 32 MiB mirror region) & DTCM (base 0x027C_0000, 16 KiB)
+        bus.cp15_shadow.write(1, 0, 0, (1 << 18) | (1 << 16));
+        bus.cp15_shadow.write(9, 1, 1, 0x0000_0020); // ITCM 32 MiB
+        bus.cp15_shadow.write(9, 1, 0, 0x027C_000A); // DTCM 16 KiB at 0x027C_0000
+        assert!(bus.cp15_shadow.contains_itcm(0x0000_0000));
+        assert!(bus.cp15_shadow.contains_itcm(0x01FF_8000));
+        assert!(bus.cp15_shadow.contains_dtcm(0x027C_0000));
+
+        // Seed ITCM and DTCM with sentinel words via CPU writes, and Main RAM source with 0x7FFF_7FFF
+        for i in 0..16u32 {
+            bus.arm9_write32(i * 4, 0xE1A0_0000 | i);
+            bus.arm9_write32(0x027C_0000 + i * 4, 0xCAFE_0000 | i);
+            bus.arm9_write32(0x0220_0000 + i * 4, 0x7FFF_7FFF);
+        }
+
+        // 1. DMA3 write to 0x0000_0000 (Wish Room / Hotel Dusk case) must NOT touch ITCM!
+        bus.arm9_write_io32(0x0400_00D4, 0x0220_0000);
+        bus.arm9_write_io32(0x0400_00D8, 0x0000_0000);
+        bus.arm9_write_io32(0x0400_00DC, (1 << 31) | (1 << 26) | 16);
+        for i in 0..16u32 {
+            assert_eq!(bus.arm9_read32(i * 4).0, 0xE1A0_0000 | i);
+        }
+
+        // 2. DMA3 write to ITCM mirror 0x01FF_8000 must also NOT touch ITCM!
+        bus.arm9_write_io32(0x0400_00D4, 0x0220_0000);
+        bus.arm9_write_io32(0x0400_00D8, 0x01FF_8000);
+        bus.arm9_write_io32(0x0400_00DC, (1 << 31) | (1 << 26) | 16);
+        for i in 0..16u32 {
+            assert_eq!(bus.arm9_read32(i * 4).0, 0xE1A0_0000 | i);
+        }
+
+        // 3. DMA3 write to DTCM base 0x027C_0000 must NOT touch DTCM, and hits AHB Main RAM mirror!
+        bus.arm9_write_io32(0x0400_00D4, 0x0220_0000);
+        bus.arm9_write_io32(0x0400_00D8, 0x027C_0000);
+        bus.arm9_write_io32(0x0400_00DC, (1 << 31) | (1 << 26) | 16);
+        for i in 0..16u32 {
+            assert_eq!(bus.arm9_read32(0x027C_0000 + i * 4).0, 0xCAFE_0000 | i);
+            assert_eq!(
+                bus.read_main_ram_u32(0x003C_0000 + (i as usize) * 4),
+                0x7FFF_7FFF
+            );
+        }
+
+        // 4. DMA3 read from ITCM 0x0000_0000 bypasses ITCM and returns 0 on external AHB
+        bus.arm9_write32(0x0221_0000, 0xDEAD_BEEF);
+        bus.arm9_write_io32(0x0400_00D4, 0x0000_0000);
+        bus.arm9_write_io32(0x0400_00D8, 0x0221_0000);
+        bus.arm9_write_io32(0x0400_00DC, (1 << 31) | (1 << 26) | 1);
+        assert_eq!(bus.read_main_ram_u32(0x0021_0000), 0);
+
+        // 5. 16-bit writes to DMAxFILL (`0x0400_00E0..=0x0400_00EE`) & DMA fill copy
+        bus.arm9_write_io16(0x0400_00EC, 0x1234); // DMA3FILL low halfword
+        bus.arm9_write_io16(0x0400_00EE, 0xABCD); // DMA3FILL high halfword
+        assert_eq!(bus.arm9_read_io32(0x0400_00EC), 0xABCD_1234);
+        assert_eq!(bus.arm9_read_io16(0x0400_00EC), 0x1234);
+        assert_eq!(bus.arm9_read_io16(0x0400_00EE), 0xABCD);
+
+        // Use DMA3 with SAD = DMA3FILL (fixed) to fill Main RAM (both 16-bit & 32-bit)
+        bus.arm9_write_io32(0x0400_00D4, 0x0400_00EC);
+        bus.arm9_write_io32(0x0400_00D8, 0x0222_0000);
+        bus.arm9_write_io32(0x0400_00DC, (1 << 31) | (1 << 26) | (2 << 23) | 4);
+        for i in 0..4usize {
+            assert_eq!(bus.read_main_ram_u32(0x0022_0000 + i * 4), 0xABCD_1234);
+        }
     }
 }
