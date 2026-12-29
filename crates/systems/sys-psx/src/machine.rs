@@ -376,18 +376,22 @@ impl PsxMachine {
         Ok(())
     }
 
+    #[inline]
     fn flush_dma_icache_invalidations(&mut self) {
-        for word_idx in 0..self.bus.dma_invalidated_pages.len() {
-            let mut bits = self.bus.dma_invalidated_pages[word_idx];
-            if bits == 0 {
-                continue;
-            }
-            self.bus.dma_invalidated_pages[word_idx] = 0;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                let page = (word_idx << 6) | tz;
-                self.cpu.invalidate_page((page as u32) << PAGE_SHIFT);
-                bits &= bits - 1;
+        if self.bus.dma_invalidated_any {
+            self.bus.dma_invalidated_any = false;
+            for word_idx in 0..self.bus.dma_invalidated_pages.len() {
+                let mut bits = self.bus.dma_invalidated_pages[word_idx];
+                if bits == 0 {
+                    continue;
+                }
+                self.bus.dma_invalidated_pages[word_idx] = 0;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    let page = (word_idx << 6) | tz;
+                    self.cpu.invalidate_page((page as u32) << PAGE_SHIFT);
+                    bits &= bits - 1;
+                }
             }
         }
         if self.bus.hle.flush_icache_requested {
@@ -423,8 +427,11 @@ impl PsxMachine {
         }
     }
 
+    #[inline]
     fn sync_post_cpu_chunk(&mut self) {
-        if self.config.video.pgxp_enabled {
+        if self.config.video.pgxp_enabled
+            && (self.cpu.gte().pgxp_sxy[2].valid || self.cpu.gte().pgxp_sxy[0].valid)
+        {
             self.bus.gpu.record_pgxp_from_gte(self.cpu.gte());
         }
         if self.bus.dma.pending_channels != 0 {
@@ -529,7 +536,13 @@ impl Machine for PsxMachine {
 
             let mut line_rem = cycles_per_line;
             while line_rem > 0 {
-                let quantum = line_rem.min(CPU_QUANTUM_CYCLES);
+                // Run full scanline chunks by default (DMA/PGXP/CACHE_CTRL yield immediately),
+                // dropping to fine granularity only while an SIO0 serial ACK timer is active.
+                let quantum = if self.bus.sio.ack_cycles > 0 {
+                    line_rem.min(self.bus.sio.ack_cycles.min(CPU_QUANTUM_CYCLES))
+                } else {
+                    line_rem
+                };
                 self.bus.yield_requested = false;
                 let ran = self.cpu.step_block(&mut self.bus, quantum).max(1);
                 self.sync_post_cpu_chunk();

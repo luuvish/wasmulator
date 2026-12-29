@@ -9,7 +9,7 @@
 //! - Full hardware ADSR envelope generator (`Attack`, `Decay`, `Sustain`, `Release`, `Off`).
 
 use crate::adpcm::{AdpcmDecoder, AdpcmFlags, ADPCM_BLOCK_BYTES, ADPCM_BLOCK_SAMPLES};
-use crate::envelope::{AdsrEnvelope, VolumeSweep};
+use crate::envelope::{AdsrEnvelope, AdsrPhase, VolumeSweep};
 use crate::gaussian::gaussian_interpolate;
 use crate::SPU_RAM_BYTES;
 
@@ -187,6 +187,20 @@ impl SpuVoice {
     where
         F: FnMut(u32),
     {
+        // Bit-exact idle voice fast path: fixed volume, ADSR Off at level 0, pitch == 0,
+        // and active block already loaded -> output is guaranteed 0 with zero state transitions.
+        if self.block_loaded
+            && self.pitch == 0
+            && self.adsr.phase == AdsrPhase::Off
+            && self.adsr.level == 0
+            && !self.vol_l.is_sweep()
+            && !self.vol_r.is_sweep()
+            && self.pitch_counter < 0x1000
+        {
+            self.last_out = 0;
+            return (0, false);
+        }
+
         // Step L/R volume sweeps every 44.1 kHz tick.
         self.vol_l.tick();
         self.vol_r.tick();

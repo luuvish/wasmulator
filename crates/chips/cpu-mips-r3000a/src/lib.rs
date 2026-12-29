@@ -152,6 +152,17 @@ pub trait BusR3000a {
     #[inline]
     fn idle_cycles(&mut self, _cycles: u32) {}
 
+    /// Fast page-level hint indicating whether [`BusR3000a::on_pc_hook_with_state`] can
+    /// intercept any PC residing on the 4 KiB virtual page `page_vaddr`.
+    ///
+    /// Defaults to `true` (always check); system buses whose HLE BIOS hooks only live on
+    /// specific pages (such as PS1 low RAM page 0) can override this to eliminate per-op
+    /// hook checks in hot basic blocks with zero accuracy loss.
+    #[inline(always)]
+    fn has_pc_hook_in_page(&self, _page_vaddr: u32) -> bool {
+        true
+    }
+
     /// Fast HLE BIOS PC hook invoked before executing an instruction at `pc`
     /// (for trapping PS1 `0xA0`/`0xB0`/`0xC0` BIOS vectors without executing guest BIOS code).
     ///
