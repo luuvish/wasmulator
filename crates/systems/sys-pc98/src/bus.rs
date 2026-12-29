@@ -399,7 +399,9 @@ impl X86Bus for Pc98Bus {
             if (0xB8000..0xC0000).contains(&phys_addr) {
                 return self.video.read_gvram16(2, (phys_addr - 0xB8000) as usize);
             }
-            if (0xE0000..0xE8000).contains(&phys_addr) {
+            if (0xE0000..0xE8000).contains(&phys_addr)
+                && !(self.video.pegc_enable && phys_addr < 0xE0200)
+            {
                 return self.video.read_gvram16(3, (phys_addr - 0xE0000) as usize);
             }
         }
@@ -503,7 +505,9 @@ impl X86Bus for Pc98Bus {
                 self.mark_phys_page_dirty(phys_addr);
                 return;
             }
-            if (0xE0000..0xE8000).contains(&phys_addr) {
+            if (0xE0000..0xE8000).contains(&phys_addr)
+                && !(self.video.pegc_enable && phys_addr < 0xE0200)
+            {
                 self.video
                     .write_gvram16(3, (phys_addr - 0xE0000) as usize, val);
                 self.mark_phys_page_dirty(phys_addr);
