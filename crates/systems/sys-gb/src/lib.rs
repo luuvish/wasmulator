@@ -55,10 +55,19 @@ wasmulator_wasm_bridge::export_wasm_machine!(
 #[wasm_bindgen]
 impl WasmulatorGb {
     /// Selects the active GB/GBC hardware profile (`"auto"`, `"dmg"`, or `"cgb"`).
+    ///
+    /// When the resolved hardware mode changes (`Dmg` <-> `Cgb`/`CgbDmgCompat`), the inner
+    /// machine performs a hard reset and native rewind history is cleared so rewinding can
+    /// never jump back across a hardware-mode boundary into stale frames.
     pub fn set_gb_profile(&mut self, profile: &str) {
         let p = GbHardwareProfile::from_slug(profile).unwrap_or(GbHardwareProfile::Auto);
+        let prev_mode = self.bridge().machine().effective_mode();
         self.bridge_mut().machine_mut().set_profile(p);
-        let _ = self.bridge_mut().memory_epoch();
+        if self.bridge().machine().effective_mode() != prev_mode {
+            self.bridge_mut().clear_rewind();
+        } else {
+            let _ = self.bridge_mut().memory_epoch();
+        }
     }
 
     /// Sets the active 4-shade DMG palette from 12 contiguous RGB bytes (`[r0,g0,b0, ..., r3,g3,b3]`).

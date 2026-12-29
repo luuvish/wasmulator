@@ -306,6 +306,12 @@ impl<M: Machine> WasmMachineBridge<M> {
         } else {
             ResetKind::Soft
         });
+        self.clear_rewind();
+    }
+
+    /// Clears native rewind history and resets stale per-frame counters after an internal
+    /// machine hard reset (for example, switching GB/GBC hardware mode via `set_gb_profile`).
+    pub fn clear_rewind(&mut self) {
         self.rewind.clear();
         self.last_frame.frame_number = 0;
         self.last_frame.rumble = [[0; 2]; 4];
@@ -1367,5 +1373,18 @@ mod tests {
         // Reset clears rumble cleanly.
         bridge.reset(true);
         assert_eq!(bridge.last_frame_rumble(0), 0);
+
+        // clear_rewind clears native rewind buffer, frame_number, and stale rumble after internal mode reset.
+        bridge.input_buffer_mut().copy_from_slice(&inp.to_bytes());
+        bridge.run_frame(0.5, true).unwrap();
+        bridge.run_frame(0.5, true).unwrap();
+        assert!(bridge.rewind_memory_bytes() > 0);
+        assert_eq!(bridge.last_frame_summary().frame_number, 2);
+        assert_eq!(bridge.last_frame_rumble(0), 0xFFE0);
+        bridge.clear_rewind();
+        assert_eq!(bridge.rewind_memory_bytes(), 0);
+        assert_eq!(bridge.last_frame_summary().frame_number, 0);
+        assert_eq!(bridge.last_frame_rumble(0), 0);
+        assert!(bridge.rewind_frames(1).is_err());
     }
 }
