@@ -4,9 +4,9 @@
 
 use crate::ir::{DecodedOp, ExecResult, OpKind, StoreSpan, AUX_ENDS_BLOCK};
 use crate::shifter::{
-    adc_with_flags, add_with_flags, cond_passed, decode_rot_imm, mul_booth_cycles_signed,
-    mul_booth_cycles_unsigned, sat_add32, sat_double32, sat_sub32, sbc_with_flags, shift_imm,
-    shift_reg, sub_with_flags,
+    adc_with_flags, add_with_flags, cond_passed, decode_rot_imm, mul_arm9e_cycles_signed,
+    mul_arm9e_cycles_unsigned, mul_booth_cycles_signed, mul_booth_cycles_unsigned, sat_add32,
+    sat_double32, sat_sub32, sbc_with_flags, shift_imm, shift_reg, sub_with_flags,
 };
 use crate::{cpsr, ArmArch, BusArm, CpuCore, Exception, Mode};
 
@@ -807,10 +807,16 @@ fn exec_mul<A: ArmArch, B: BusArm>(
     let rm_val = core.read_reg_arm(op.rm, 12);
     let rs_val = core.read_reg_arm(op.rs_shift, 12);
     let mut res = rm_val.wrapping_mul(rs_val);
-    let mut idle = mul_booth_cycles_signed(rs_val);
+    let mut idle = if A::IS_V5 {
+        mul_arm9e_cycles_signed(rs_val)
+    } else {
+        mul_booth_cycles_signed(rs_val)
+    };
     if acc {
         res = res.wrapping_add(core.read_reg_arm(op.rn, 12));
-        idle += 1;
+        if !A::IS_V5 {
+            idle += 1;
+        }
     }
     bus.idle_cycles(idle);
     if s {
@@ -843,7 +849,13 @@ fn exec_mul_long<A: ArmArch, B: BusArm>(
         u64::from(rm_val).wrapping_mul(u64::from(rs_val))
     };
 
-    let mut idle = 1 + if signed {
+    let mut idle = 1 + if A::IS_V5 {
+        if signed {
+            mul_arm9e_cycles_signed(rs_val)
+        } else {
+            mul_arm9e_cycles_unsigned(rs_val)
+        }
+    } else if signed {
         mul_booth_cycles_signed(rs_val)
     } else {
         mul_booth_cycles_unsigned(rs_val)
@@ -853,7 +865,9 @@ fn exec_mul_long<A: ArmArch, B: BusArm>(
         let lo = u64::from(core.read_reg_arm(op.rn, 12));
         let hi = u64::from(core.read_reg_arm(op.rd, 12));
         prod = prod.wrapping_add((hi << 32) | lo);
-        idle += 1;
+        if !A::IS_V5 {
+            idle += 1;
+        }
     }
 
     bus.idle_cycles(idle);
@@ -1149,8 +1163,12 @@ fn exec_single<A: ArmArch, B: BusArm>(
         if do_writeback && op.rn != op.rd {
             core.regs[usize::from(op.rn)] = updated_base;
         }
-        bus.idle_cycles(1);
-        let mut cyc = fetch_cycles + mem_cyc + 1;
+        let mut cyc = if A::IS_V5 {
+            fetch_cycles.max(mem_cyc)
+        } else {
+            bus.idle_cycles(1);
+            fetch_cycles + mem_cyc + 1
+        };
         if op.rd == 15 {
             if !b {
                 core.load_pc_interwork(val);
@@ -1177,10 +1195,12 @@ fn exec_single<A: ArmArch, B: BusArm>(
             core.regs[usize::from(op.rn)] = updated_base;
         }
         core.regs[15] = core.regs[15].wrapping_add(4);
-        ExecResult::new(
-            fetch_cycles + mem_cyc,
-            Some(StoreSpan::single(written_addr)),
-        )
+        let cyc = if A::IS_V5 {
+            fetch_cycles.max(mem_cyc)
+        } else {
+            fetch_cycles + mem_cyc
+        };
+        ExecResult::new(cyc, Some(StoreSpan::single(written_addr)))
     }
 }
 
@@ -1221,7 +1241,12 @@ fn exec_halfword<A: ArmArch, B: BusArm>(
                 core.regs[usize::from(op.rn)] = updated_base;
             }
             core.regs[15] = core.regs[15].wrapping_add(4);
-            ExecResult::new(fetch_cycles + mem_cyc, Some(StoreSpan::single(aligned)))
+            let cyc = if A::IS_V5 {
+                fetch_cycles.max(mem_cyc)
+            } else {
+                fetch_cycles + mem_cyc
+            };
+            ExecResult::new(cyc, Some(StoreSpan::single(aligned)))
         }
         // LDRD (ARMv5TE)
         (false, 2) => {
@@ -1234,11 +1259,22 @@ fn exec_halfword<A: ArmArch, B: BusArm>(
             let rd = usize::from(op.rd);
             core.regs[rd] = lo;
             core.regs[rd + 1] = hi;
-            bus.idle_cycles(1);
-            if !(do_writeback && op.rn == 15) {
+            let pc_affected = do_writeback && op.rn == 15;
+            if !pc_affected {
                 core.regs[15] = core.regs[15].wrapping_add(4);
             }
-            ExecResult::new(fetch_cycles + c1 + c2 + 1, None)
+            let cyc = if A::IS_V5 {
+                if pc_affected {
+                    bus.idle_cycles(2);
+                    fetch_cycles.max(c1 + c2) + 2
+                } else {
+                    fetch_cycles.max(c1 + c2)
+                }
+            } else {
+                bus.idle_cycles(1);
+                fetch_cycles + c1 + c2 + 1
+            };
+            ExecResult::new(cyc, None)
         }
         // STRD (ARMv5TE)
         (false, 3) => {
@@ -1252,13 +1288,21 @@ fn exec_halfword<A: ArmArch, B: BusArm>(
             if do_writeback {
                 core.regs[usize::from(op.rn)] = updated_base;
             }
-            if !(do_writeback && op.rn == 15) {
+            let pc_affected = do_writeback && op.rn == 15;
+            if !pc_affected {
                 core.regs[15] = core.regs[15].wrapping_add(4);
             }
-            ExecResult::new(
-                fetch_cycles + c1 + c2,
-                Some(StoreSpan::range(aligned, addr_hi)),
-            )
+            let cyc = if A::IS_V5 {
+                if pc_affected {
+                    bus.idle_cycles(2);
+                    fetch_cycles.max(c1 + c2) + 2
+                } else {
+                    fetch_cycles.max(c1 + c2)
+                }
+            } else {
+                fetch_cycles + c1 + c2
+            };
+            ExecResult::new(cyc, Some(StoreSpan::range(aligned, addr_hi)))
         }
         // LDRH
         (true, 1) => {
@@ -1277,7 +1321,8 @@ fn exec_halfword<A: ArmArch, B: BusArm>(
                 do_writeback,
                 updated_base,
                 val,
-                fetch_cycles + mem_cyc,
+                fetch_cycles,
+                mem_cyc,
             )
         }
         // LDRSB
@@ -1292,7 +1337,8 @@ fn exec_halfword<A: ArmArch, B: BusArm>(
                 do_writeback,
                 updated_base,
                 val,
-                fetch_cycles + mem_cyc,
+                fetch_cycles,
+                mem_cyc,
             )
         }
         // LDRSH
@@ -1312,7 +1358,8 @@ fn exec_halfword<A: ArmArch, B: BusArm>(
                 do_writeback,
                 updated_base,
                 val,
-                fetch_cycles + mem_cyc,
+                fetch_cycles,
+                mem_cyc,
             )
         }
         _ => {
@@ -1332,13 +1379,18 @@ fn finish_load<A: ArmArch, B: BusArm>(
     do_writeback: bool,
     updated_base: u32,
     val: u32,
-    base_cyc: u32,
+    fetch_cycles: u32,
+    mem_cyc: u32,
 ) -> ExecResult {
     if do_writeback && rn != rd {
         core.regs[usize::from(rn)] = updated_base;
     }
-    bus.idle_cycles(1);
-    let mut cyc = base_cyc + 1;
+    let mut cyc = if A::IS_V5 {
+        fetch_cycles.max(mem_cyc)
+    } else {
+        bus.idle_cycles(1);
+        fetch_cycles + mem_cyc + 1
+    };
     if rd == 15 {
         core.set_pc_aligned(val);
         bus.idle_cycles(2);
@@ -1478,8 +1530,14 @@ fn exec_block_transfer<A: ArmArch, B: BusArm>(
             } else {
                 core.load_pc_interwork(pc_val);
             }
-            bus.idle_cycles(3);
-            ExecResult::new(fetch_cycles + mem_cyc + 3, None)
+            let cyc = if A::IS_V5 {
+                bus.idle_cycles(2);
+                fetch_cycles.max(mem_cyc) + 2
+            } else {
+                bus.idle_cycles(3);
+                fetch_cycles + mem_cyc + 3
+            };
+            ExecResult::new(cyc, None)
         } else {
             if do_writeback {
                 if use_user_bank {
@@ -1488,11 +1546,16 @@ fn exec_block_transfer<A: ArmArch, B: BusArm>(
                     core.regs[rn] = final_base;
                 }
             }
-            bus.idle_cycles(1);
             if !(do_writeback && rn == 15) {
                 core.regs[15] = core.regs[15].wrapping_add(4);
             }
-            ExecResult::new(fetch_cycles + mem_cyc + 1, None)
+            let cyc = if A::IS_V5 {
+                fetch_cycles.max(mem_cyc)
+            } else {
+                bus.idle_cycles(1);
+                fetch_cycles + mem_cyc + 1
+            };
+            ExecResult::new(cyc, None)
         }
     } else {
         // STM
@@ -1532,10 +1595,12 @@ fn exec_block_transfer<A: ArmArch, B: BusArm>(
         if !(w && rn == 15) {
             core.regs[15] = core.regs[15].wrapping_add(4);
         }
-        ExecResult::new(
-            fetch_cycles + mem_cyc,
-            Some(StoreSpan::range(start_addr, last_addr)),
-        )
+        let cyc = if A::IS_V5 {
+            fetch_cycles.max(mem_cyc)
+        } else {
+            fetch_cycles + mem_cyc
+        };
+        ExecResult::new(cyc, Some(StoreSpan::range(start_addr, last_addr)))
     }
 }
 
