@@ -60,7 +60,8 @@ pub enum HleSwiOutcome {
 /// Supports both ARM9 and ARM7 standard BIOS functions purely from public mathematical/ABI specs:
 /// `SoftReset`, `WaitByLoop`, `IntrWait`, `VBlankIntrWait`, `Halt`, `Div`, `CpuSet`, `CpuFastSet`,
 /// `Sqrt`, `GetCRC16`, `IsDebugger`, `BitUnPack`, `LZ77UnCompWram`/`Vram`, `HuffUnComp`,
-/// `RLUnCompWram`/`Vram`, `Diff8bitUnFilterWram`/`Vram`, `Diff16bitUnFilter`, and `GetSineTable`.
+/// `RLUnCompWram`/`Vram`, `Diff8bitUnFilterWram`/`Vram`, `Diff16bitUnFilter`, `GetSineTable`,
+/// `GetPitchTable`, and `GetVolumeTable`.
 pub fn execute_hle_swi<M: HleMemory>(
     cpu: HleCpuKind,
     swi_num: u8,
@@ -209,9 +210,21 @@ pub fn execute_hle_swi<M: HleMemory>(
             HleSwiOutcome::Completed
         }
 
-        // 0x1A: GetSineTable (ARM7) — clean-room mathematical sine table lookup
-        0x1A => {
-            regs.r[0] = get_sine_table(regs.r[0]) as u32;
+        // 0x1A: GetSineTable (ARM7) — clean-room Q15 quarter-wave sine lookup (`0..=0x3F`)
+        0x1A if cpu == HleCpuKind::Arm7 => {
+            regs.r[0] = get_sine_table(regs.r[0]);
+            HleSwiOutcome::Completed
+        }
+
+        // 0x1B: GetPitchTable (ARM7) — clean-room exponential pitch table (`0..=0x2FF`)
+        0x1B if cpu == HleCpuKind::Arm7 => {
+            regs.r[0] = get_pitch_table(regs.r[0]);
+            HleSwiOutcome::Completed
+        }
+
+        // 0x1C: GetVolumeTable (ARM7) — clean-room 4-tier VOL_DIV-compensated dB table (`0..=0x2D3`)
+        0x1C if cpu == HleCpuKind::Arm7 => {
+            regs.r[0] = get_volume_table(regs.r[0]);
             HleSwiOutcome::Completed
         }
 
@@ -240,13 +253,47 @@ pub const fn isqrt_u32(x: u32) -> u32 {
     root
 }
 
-/// Clean-room ARM7 `SWI 0x1A GetSineTable(index)` returning signed 8-bit sine in `[-127..=127]`.
+/// Clean-room ARM7 `SWI 0x1A GetSineTable(index)` returning Q15 quarter-wave sine
+/// (`0x0000..=0x7FF5` for `index & 0x3F` covering `0..88.59375°`).
 #[inline]
-pub fn get_sine_table(index: u32) -> i32 {
-    let idx = (index & 0x3F) as f64;
-    let angle = idx * (core::f64::consts::TAU / 64.0);
-    let val = (angle.sin() * 127.0).round() as i32;
-    val.clamp(-127, 127)
+pub fn get_sine_table(index: u32) -> u32 {
+    let i = index & 0x3F;
+    let angle = f64::from(i) * (core::f64::consts::PI / 128.0);
+    (32_767.0 * angle.sin()).round().clamp(0.0, 32_767.0) as u32
+}
+
+/// Clean-room ARM7 `SWI 0x1B GetPitchTable(index)` returning 16-bit fractional octave pitch
+/// multiplier (`0x0000..=0xFF8A` for `0..=0x2FF`, 1/64-semitone steps across one octave).
+#[inline]
+pub fn get_pitch_table(index: u32) -> u32 {
+    let i = (index & 0xFFFF).min(0x2FF);
+    let val = (65_536.0 * (2.0_f64.powf(f64::from(i) / 768.0) - 1.0)).round();
+    (val.clamp(0.0, 65_535.0)) as u32
+}
+
+/// Clean-room ARM7 `SWI 0x1C GetVolumeTable(index)` returning 7-bit `SOUNDxCNT` volume
+/// (`0..=127`) pre-compensated for NitroSDK's 4-tier `VOL_DIV` (`/16`, `/4`, `/2`, `/1`) over
+/// `-72.3 dB .. 0.0 dB` in `0.1 dB` steps (`index = 0..=0x2D3`).
+#[inline]
+pub fn get_volume_table(index: u32) -> u32 {
+    let raw = index & 0xFFFF;
+    if raw == 0 {
+        return 0;
+    }
+    let i = raw.min(0x2D3);
+    let db = f64::from(i) - 723.0;
+    let mult = if db < -240.0 {
+        16.0
+    } else if db < -120.0 {
+        4.0
+    } else if db < -60.0 {
+        2.0
+    } else {
+        1.0
+    };
+    (127.0 * mult * 10.0_f64.powf(db / 200.0))
+        .round()
+        .clamp(0.0, 127.0) as u32
 }
 
 fn swi_cpu_set<M: HleMemory>(src: u32, dst: u32, mode: u32, mem: &mut M) {
@@ -917,16 +964,19 @@ mod tests {
         execute_hle_swi(HleCpuKind::Arm9, 0x15, &mut regs, &mut mem);
         assert_eq!(&mem.0[0x360..0x367], b"HI!!!!!");
 
-        // GetSineTable: sin(0)=0, sin(pi/2)=127, sin(pi)=0, sin(3pi/2)=-127
+        // GetSineTable (SWI 0x1A): NDS7 Q15 quarter-wave sine (`0..88.6 deg`)
         regs.r[0] = 0;
+        assert_eq!(
+            execute_hle_swi(HleCpuKind::Arm7, 0x1A, &mut regs, &mut mem),
+            HleSwiOutcome::Completed
+        );
+        assert_eq!(regs.r[0], 0x0000);
+        regs.r[0] = 0x20; // 45 deg
         execute_hle_swi(HleCpuKind::Arm7, 0x1A, &mut regs, &mut mem);
-        assert_eq!(regs.r[0] as i32, 0);
-        regs.r[0] = 16;
+        assert_eq!(regs.r[0], 0x5A82);
+        regs.r[0] = 0x3F; // 63/64 of pi/2
         execute_hle_swi(HleCpuKind::Arm7, 0x1A, &mut regs, &mut mem);
-        assert_eq!(regs.r[0] as i32, 127);
-        regs.r[0] = 48;
-        execute_hle_swi(HleCpuKind::Arm7, 0x1A, &mut regs, &mut mem);
-        assert_eq!(regs.r[0] as i32, -127);
+        assert_eq!(regs.r[0], 0x7FF5);
 
         // Control SWIs
         assert_eq!(
@@ -980,5 +1030,99 @@ mod tests {
             spi.transfer_byte(0, false),
         ];
         assert_eq!(&magic, b"WMLT");
+    }
+
+    #[test]
+    fn arm7_sound_swis_0x1a_0x1b_0x1c_clean_room_formulas() {
+        let mut mem = TestMem(vec![0u8; 64]);
+        let mut regs = HleSwiRegs::default();
+
+        // SWI 0x1A GetSineTable (Q15 quarter-wave, index masked to 0..=0x3F)
+        for (idx, expected) in [
+            (0x00u32, 0x0000u32),
+            (0x01, 0x0324),
+            (0x20, 0x5A82),
+            (0x3F, 0x7FF5),
+            (0x7F, 0x7FF5), // wraps via & 0x3F
+        ] {
+            regs.r[0] = idx;
+            assert_eq!(
+                execute_hle_swi(HleCpuKind::Arm7, 0x1A, &mut regs, &mut mem),
+                HleSwiOutcome::Completed
+            );
+            assert_eq!(regs.r[0], expected, "SWI 0x1A idx=0x{idx:X}");
+        }
+        // Strictly monotonic across 0..=0x3F
+        let mut prev_sin = 0u32;
+        for i in 1..=0x3Fu32 {
+            let v = get_sine_table(i);
+            assert!(v > prev_sin && v <= 0x7FFF, "sine non-monotonic at i={i}");
+            prev_sin = v;
+        }
+
+        // SWI 0x1B GetPitchTable (0..=0x2FF -> 0x0000..=0xFF8A)
+        for (idx, expected) in [
+            (0x000u32, 0x0000u32),
+            (0x040, 0x0F39), // +1 semitone: 65536*(2^(1/12)-1)
+            (0x180, 0x6A0A), // +6 semitones: 65536*(sqrt(2)-1)
+            (0x2FF, 0xFF8A), // max table entry
+            (0x500, 0xFF8A), // clamped above 0x2FF
+        ] {
+            regs.r[0] = idx;
+            assert_eq!(
+                execute_hle_swi(HleCpuKind::Arm7, 0x1B, &mut regs, &mut mem),
+                HleSwiOutcome::Completed
+            );
+            assert_eq!(regs.r[0], expected, "SWI 0x1B idx=0x{idx:X}");
+        }
+        let mut prev_pitch = 0u32;
+        for i in 1..=0x2FFu32 {
+            let v = get_pitch_table(i);
+            assert!(
+                v > prev_pitch && v <= 0xFFFF,
+                "pitch non-monotonic at i={i}"
+            );
+            prev_pitch = v;
+        }
+
+        // SWI 0x1C GetVolumeTable (0..=0x2D3 -> 4-tier VOL_DIV-compensated dB table)
+        for (idx, expected) in [
+            (0u32, 0u32),
+            (482, 127), // -24.1 dB (VOL_DIV=/16 top)
+            (483, 32),  // -24.0 dB (VOL_DIV=/4 bottom)
+            (602, 126), // -12.1 dB (VOL_DIV=/4 top)
+            (603, 64),  // -12.0 dB (VOL_DIV=/2 bottom)
+            (662, 126), //  -6.1 dB (VOL_DIV=/2 top)
+            (663, 64),  //  -6.0 dB (VOL_DIV=/1 bottom)
+            (723, 127), //   0.0 dB (VOL_DIV=/1 top)
+            (900, 127), // clamped above 0x2D3
+        ] {
+            regs.r[0] = idx;
+            assert_eq!(
+                execute_hle_swi(HleCpuKind::Arm7, 0x1C, &mut regs, &mut mem),
+                HleSwiOutcome::Completed
+            );
+            assert_eq!(regs.r[0], expected, "SWI 0x1C idx={idx}");
+        }
+        // Monotonic non-decreasing within each VOL_DIV band
+        for band in [1u32..=482, 483..=602, 603..=662, 663..=723] {
+            let mut prev_vol = 0u32;
+            for i in band {
+                let v = get_volume_table(i);
+                assert!(
+                    v >= prev_vol && v <= 127,
+                    "volume non-monotonic at i={i}: {v} < {prev_vol}"
+                );
+                prev_vol = v;
+            }
+        }
+
+        // ARM9 does not expose ARM7 sound table SWIs 0x1A..=0x1C
+        for swi in [0x1Au8, 0x1B, 0x1C] {
+            assert_eq!(
+                execute_hle_swi(HleCpuKind::Arm9, swi, &mut regs, &mut mem),
+                HleSwiOutcome::Unhandled(swi)
+            );
+        }
     }
 }

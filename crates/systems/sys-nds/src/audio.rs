@@ -283,6 +283,7 @@ impl SoundChannel {
                     self.stop();
                     return;
                 }
+                let loop_save_pos = loop_start_bytes.max(4);
                 if !self.adpcm_header_loaded {
                     let hdr = bus.read_u32(self.sad);
                     self.adpcm_pcm = (hdr & 0xFFFF) as i16;
@@ -291,10 +292,15 @@ impl SoundChannel {
                     self.byte_pos = 4;
                     self.adpcm_high_nibble = false;
                     self.current_sample = self.adpcm_pcm;
+                    return;
                 }
                 if self.byte_pos >= total_bytes {
                     if repeat_mode == 1 {
-                        self.byte_pos = loop_start_bytes.max(4);
+                        if total_bytes <= 4 {
+                            self.current_sample = self.adpcm_pcm;
+                            return;
+                        }
+                        self.byte_pos = loop_save_pos;
                         self.adpcm_high_nibble = false;
                         if self.adpcm_loop_saved {
                             self.adpcm_pcm = self.adpcm_loop_pcm;
@@ -306,7 +312,7 @@ impl SoundChannel {
                     }
                 }
                 if !self.adpcm_loop_saved
-                    && self.byte_pos == loop_start_bytes
+                    && self.byte_pos == loop_save_pos
                     && !self.adpcm_high_nibble
                 {
                     self.adpcm_loop_pcm = self.adpcm_pcm;
@@ -347,7 +353,7 @@ impl SoundChannel {
                 self.current_sample = self.adpcm_pcm;
 
                 if self.byte_pos >= total_bytes && !self.adpcm_high_nibble && repeat_mode == 1 {
-                    self.byte_pos = loop_start_bytes.max(4);
+                    self.byte_pos = loop_save_pos;
                     if self.adpcm_loop_saved {
                         self.adpcm_pcm = self.adpcm_loop_pcm;
                         self.adpcm_index = self.adpcm_loop_index;
@@ -357,8 +363,9 @@ impl SoundChannel {
             SoundFormat::PsgOrNoise => {
                 if (8..=13).contains(&channel_idx) {
                     let duty = ((self.cnt >> 24) & 7) as u8;
-                    let high_start = 7 - duty;
-                    self.current_sample = if self.psg_phase >= high_start {
+                    self.current_sample = if duty == 7 {
+                        -0x7FFF
+                    } else if self.psg_phase >= (7 - duty) {
                         0x7FFF
                     } else {
                         -0x7FFF
@@ -802,11 +809,13 @@ mod tests {
         assert!(s3[1].abs() < 1e-6);
         assert!(!audio.channels[1].active);
 
-        // Ch2: IMA-ADPCM
+        // Ch2: IMA-ADPCM (tick 1 emits header pcm=0, tick 2 decodes nibble 0 = 0x7 > 0)
         audio.write_reg32(0x424, 0x200);
         audio.write_reg32(0x428, 0xFE00);
         audio.write_reg32(0x42C, 2); // 8 bytes total (4B hdr + 4B data)
         audio.write_reg32(0x420, (1 << 31) | (2 << 29) | (1 << 27) | (64 << 16) | 127);
+        let s_adpcm_hdr = audio.step_sample(&mut ram);
+        assert!(s_adpcm_hdr[0].abs() < 1e-6 && s_adpcm_hdr[1].abs() < 1e-6);
         let s_adpcm = audio.step_sample(&mut ram);
         assert!(s_adpcm[0] > 0.0 && s_adpcm[1] > 0.0);
         audio.write_reg32(0x420, 0);
@@ -854,5 +863,64 @@ mod tests {
         let encoded = postcard::to_allocvec(&audio).unwrap();
         let decoded: NdsAudio = postcard::from_bytes(&encoded).unwrap();
         assert_eq!(decoded, audio);
+    }
+
+    #[test]
+    fn adpcm_initial_header_tick_pnt_zero_loop_and_psg_duty7() {
+        let mut ram = FlatAudioRam(vec![0u8; 1024]);
+        // IMA-ADPCM at 0x100: initial pcm = 4096, index = 20; 4 bytes of data (8 nibbles)
+        ram.0[0x100..0x102].copy_from_slice(&4096i16.to_le_bytes());
+        ram.0[0x102] = 20;
+        ram.0[0x103] = 0;
+        ram.0[0x104..0x108].copy_from_slice(&[0x77, 0x77, 0x77, 0x77]);
+
+        let mut audio = NdsAudio::new();
+        audio.write_reg16(0x500, (1 << 15) | 127);
+
+        // Ch0: IMA-ADPCM, loop mode (repeat=1), pnt=0, len=2 (total=8B: 4B hdr + 4B data)
+        audio.write_reg32(0x404, 0x100);
+        audio.write_reg32(0x408, 0xFE00); // tmr=0xFE00 (1 tick per sample), pnt=0
+        audio.write_reg32(0x40C, 2);
+        audio.write_reg32(0x400, (1 << 31) | (2 << 29) | (1 << 27) | (64 << 16) | 127);
+
+        // Tick 1 MUST emit header adpcm_pcm (4096) BEFORE decoding nibble 0
+        let _ = audio.step_sample(&mut ram);
+        assert_eq!(audio.channels[0].current_sample, 4096);
+        assert_eq!(audio.channels[0].adpcm_index, 20);
+        assert_eq!(audio.channels[0].byte_pos, 4);
+        assert!(!audio.channels[0].adpcm_high_nibble);
+
+        // Ticks 2..=9 decode the 8 nibbles of the first loop pass
+        let mut first_pass = [0i16; 8];
+        for slot in &mut first_pass {
+            let _ = audio.step_sample(&mut ram);
+            *slot = audio.channels[0].current_sample;
+        }
+        assert!(audio.channels[0].adpcm_loop_saved);
+        assert_eq!(audio.channels[0].adpcm_loop_pcm, 4096);
+        assert_eq!(audio.channels[0].adpcm_loop_index, 20);
+        assert!(first_pass[0] > 4096);
+        assert!(first_pass[7] > first_pass[0]);
+
+        // Ticks 10..=17 must restore (4096, 20) at byte 4 and reproduce first_pass identically!
+        let mut second_pass = [0i16; 8];
+        for slot in &mut second_pass {
+            let _ = audio.step_sample(&mut ram);
+            *slot = audio.channels[0].current_sample;
+        }
+        assert_eq!(second_pass, first_pass);
+        audio.write_reg32(0x400, 0);
+
+        // PSG Ch8 duty == 7 must output 0% high (-0x7FFF for all 8 phase steps)
+        audio.write_reg32(0x488, 0xFE00);
+        audio.write_reg32(0x480, (1 << 31) | (3 << 29) | (7 << 24) | (64 << 16) | 127);
+        for step in 0..16 {
+            let [l, r] = audio.step_sample(&mut ram);
+            assert_eq!(
+                audio.channels[8].current_sample, -0x7FFF,
+                "PSG duty=7 step {step} must be -0x7FFF"
+            );
+            assert!(l < -0.4 && r < -0.4);
+        }
     }
 }

@@ -37,6 +37,9 @@ pub const NDS_ARM9_CYCLES_PER_SCANLINE: u32 = 4_260;
 pub const NDS_AUDIO_SAMPLE_RATE_HZ: u32 = 32_768;
 /// Exact ARM7 clock cycles per native mixer sample (`1024` ARM7 cycles).
 pub const NDS_ARM7_CYCLES_PER_SAMPLE: u32 = 1_024;
+/// Exact ARM7 hardware mixer output sample rate (`33_513_982.0 / 1024.0 = 32_728.498046875 Hz`).
+pub const NDS_AUDIO_SAMPLE_RATE_HZ_EXACT: f64 =
+    NDS_ARM7_CLOCK_HZ as f64 / NDS_ARM7_CYCLES_PER_SAMPLE as f64;
 
 /// Minimum allowed hardware 3D internal resolution scale factor.
 pub const NDS_MIN_3D_SCALE: u8 = 1;

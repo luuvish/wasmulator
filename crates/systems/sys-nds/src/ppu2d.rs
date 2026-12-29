@@ -360,23 +360,31 @@ impl Ppu2dEngine {
         if y >= NDS_SCREEN_HEIGHT {
             return;
         }
-        self.render_lcd_scanline_no_step(y, vram, line_3d, out_rgb666);
+        self.render_lcd_scanline_no_step(y, vram, line_3d, out_rgb666, None);
         self.step_affine_refs();
     }
 
     /// Renders LCD output (Display Mode 0 Off / Mode 1 Graphics / Mode 2 Direct VRAM / Mode 3
     /// fallback + `MASTER_BRIGHT`) for scanline `y` (`0..192`) without stepping affine latches.
+    ///
+    /// When `out_mask_2d_over_3d` is `Some` (Web GPU 3D path on Engine A with `BG0=3D` active),
+    /// writes a 1-bit per-pixel mask (`0xFF` = 2D beats BG0 3D or BG0 windowed out, `0x00` = BG0 3D
+    /// wins) preserved across color effects and `MASTER_BRIGHT`.
     fn render_lcd_scanline_no_step(
         &self,
         y: u16,
         vram: &NdsVram,
         line_3d: Option<&[[u8; 4]; SCREEN_W]>,
         out_rgb666: &mut [[u8; 3]; SCREEN_W],
+        out_mask_2d_over_3d: Option<&mut [u8; SCREEN_W]>,
     ) {
         // Forced blank (bit 7) or Display Mode 0 (Off) -> pure white
         let disp_mode = (self.dispcnt >> 16) & 3;
         if (self.dispcnt & (1 << 7)) != 0 || disp_mode == 0 {
             out_rgb666.fill([63, 63, 63]);
+            if let Some(mask) = out_mask_2d_over_3d {
+                mask.fill(0xFF);
+            }
             return;
         }
 
@@ -395,11 +403,20 @@ impl Ppu2dEngine {
             } else {
                 out_rgb666.fill(self.apply_master_bright([0, 0, 0]));
             }
+            if let Some(mask) = out_mask_2d_over_3d {
+                mask.fill(0xFF);
+            }
             return;
         }
 
         // Normal Graphics Display (Mode 1; Mode 3 FIFO falls back gracefully to Mode 1/backdrop)
-        self.render_graphics_scanline_pre_bright(y, vram, line_3d, out_rgb666);
+        self.render_graphics_scanline_pre_bright_inner(
+            y,
+            vram,
+            line_3d,
+            out_rgb666,
+            out_mask_2d_over_3d,
+        );
         self.apply_master_bright_in_place(out_rgb666);
     }
 
@@ -415,6 +432,17 @@ impl Ppu2dEngine {
         vram: &NdsVram,
         line_3d: Option<&[[u8; 4]; SCREEN_W]>,
         out_rgb666: &mut [[u8; 3]; SCREEN_W],
+    ) {
+        self.render_graphics_scanline_pre_bright_inner(y, vram, line_3d, out_rgb666, None);
+    }
+
+    fn render_graphics_scanline_pre_bright_inner(
+        &self,
+        y: u16,
+        vram: &NdsVram,
+        line_3d: Option<&[[u8; 4]; SCREEN_W]>,
+        out_rgb666: &mut [[u8; 3]; SCREEN_W],
+        out_mask_2d_over_3d: Option<&mut [u8; SCREEN_W]>,
     ) {
         if y >= NDS_SCREEN_HEIGHT {
             return;
@@ -646,6 +674,18 @@ impl Ppu2dEngine {
             }
 
             out_rgb666[x] = rgb;
+        }
+
+        if let Some(mask_out) = out_mask_2d_over_3d {
+            let bg0_prio = (self.bgcnt[0] & 3) as u8;
+            let bg0_debug_hidden = (self.debug_hidden_mask & layer_mask::BG0) != 0;
+            for x in 0..SCREEN_W {
+                let win_bg0_enabled = !bg0_debug_hidden && (win_mask[x] & (1 << 0)) != 0;
+                let twod_beats_bg0 = !win_bg0_enabled
+                    || top_prio[x] < bg0_prio
+                    || (top_prio[x] == bg0_prio && top_id[x] == layer_id::OBJ);
+                mask_out[x] = if twod_beats_bg0 { 0xFF } else { 0x00 };
+            }
         }
     }
 
@@ -1504,13 +1544,25 @@ impl NdsPpu2d {
 
         let mut line_a = [[0u8; 3]; SCREEN_W];
         let mut line_b = [[0u8; 3]; SCREEN_W];
+        let encode_3d_mask = line_3d_display.is_none() && self.engine_a_bg0_3d_active();
+        let mut mask_a = [0xFFu8; SCREEN_W];
         let do_capture = self.active_capture.active
             && y < self.active_capture.height
             && vram.is_bank_lcdc(self.active_capture.bank as usize);
 
         if !do_capture {
-            self.engine_a
-                .render_scanline(y, vram, line_3d_display, &mut line_a);
+            self.engine_a.render_lcd_scanline_no_step(
+                y,
+                vram,
+                line_3d_display,
+                &mut line_a,
+                if encode_3d_mask {
+                    Some(&mut mask_a)
+                } else {
+                    None
+                },
+            );
+            self.engine_a.step_affine_refs();
             self.engine_b.render_scanline(y, vram, None, &mut line_b);
         } else {
             let disp_mode = (self.engine_a.dispcnt >> 16) & 3;
@@ -1531,23 +1583,38 @@ impl NdsPpu2d {
             //    same pre-step affine coordinates (stepping affine latches exactly once!).
             let mut cap_line_a = [[0u8; 3]; SCREEN_W];
             if a_lcd_is_graphics && capture_needs_gfx_a && same_3d {
-                self.engine_a.render_graphics_scanline_pre_bright(
+                self.engine_a.render_graphics_scanline_pre_bright_inner(
                     y,
                     vram,
                     line_3d_display,
                     &mut cap_line_a,
+                    if encode_3d_mask {
+                        Some(&mut mask_a)
+                    } else {
+                        None
+                    },
                 );
                 self.engine_a
                     .apply_master_bright_line(&cap_line_a, &mut line_a);
             } else {
-                self.engine_a
-                    .render_lcd_scanline_no_step(y, vram, line_3d_display, &mut line_a);
+                self.engine_a.render_lcd_scanline_no_step(
+                    y,
+                    vram,
+                    line_3d_display,
+                    &mut line_a,
+                    if encode_3d_mask {
+                        Some(&mut mask_a)
+                    } else {
+                        None
+                    },
+                );
                 if capture_needs_gfx_a {
-                    self.engine_a.render_graphics_scanline_pre_bright(
+                    self.engine_a.render_graphics_scanline_pre_bright_inner(
                         y,
                         vram,
                         line_3d_capture,
                         &mut cap_line_a,
+                        None,
                     );
                 }
             }
@@ -1562,7 +1629,8 @@ impl NdsPpu2d {
         let row_off = (y as usize) * SCREEN_W * 4;
         let corr = cfg.lcd_color_correction;
         for x in 0..SCREEN_W {
-            let pa = rgb666_to_rgba8888(line_a[x][0], line_a[x][1], line_a[x][2], corr);
+            let mut pa = rgb666_to_rgba8888(line_a[x][0], line_a[x][1], line_a[x][2], corr);
+            pa[3] = mask_a[x];
             let pb = rgb666_to_rgba8888(line_b[x][0], line_b[x][1], line_b[x][2], corr);
             let off = row_off + x * 4;
             self.fb_a[off..off + 4].copy_from_slice(&pa);
@@ -1945,5 +2013,112 @@ mod tests {
         assert_eq!(u16::from_le_bytes([bank_d[20], bank_d[21]]), 0x801F);
         assert_eq!(ppu.engine_a.affine[0].ref_x, 0x0040);
         assert_eq!(ppu.engine_a.affine[0].ref_y, 0x0120);
+    }
+
+    #[test]
+    fn engine_a_web_3d_alpha_mask_priority_windows_master_bright_and_fallbacks() {
+        let mut vram = NdsVram::new();
+        let mut ppu = NdsPpu2d::new();
+        let cfg = NdsConfig::default();
+
+        vram.write_vramcnt(bank::A, 0x80 | 0x01); // Engine A BG
+        vram.write_vramcnt(bank::B, 0x80 | 0x02); // Engine A OBJ
+        vram.write_vramcnt(bank::D, 0x80); // LCDC for Mode 2 check
+
+        // Palette: backdrop=blue, BG color 1=red, BG color 2=green, OBJ color 1=white
+        vram.write_palette_u16(0x000, 0x7C00);
+        vram.write_palette_u16(0x002, 0x001F);
+        vram.write_palette_u16(0x004, 0x03E0);
+        vram.write_palette_u16(0x202, 0x7FFF);
+
+        // Tile 1 = solid color 1, Tile 2 = solid color 2 (4bpp)
+        for row in 0..8u32 {
+            vram.arm9_write32(0x0600_0000 + 32 + row * 4, 0x1111_1111);
+            vram.arm9_write32(0x0600_0000 + 64 + row * 4, 0x2222_2222);
+            vram.arm9_write32(0x0640_0000 + 32 + row * 4, 0x1111_1111);
+        }
+
+        // BG1 screen block 1 (`0x0800`): tile 1 at x=0..8 (col 0) -> prio 1 (beats BG0 prio 2)
+        vram.arm9_write16(0x0600_0800, 1);
+        // BG2 screen block 2 (`0x1000`): tile 2 at x=8..16 (col 1) -> prio 2 (ties BG0 prio 2 -> BG0 wins!)
+        vram.arm9_write16(0x0600_1002, 2);
+        // BG3 screen block 3 (`0x1800`): tile 2 at x=16..24 (col 2) -> prio 3 (loses to BG0 prio 2)
+        vram.arm9_write16(0x0600_1804, 2);
+
+        // OBJ 0 at x=24..32 with prio 2 (ties BG0 prio 2 -> OBJ beats BG0!)
+        vram.write_oam_u16(0, 0); // y=0, 4bpp square
+        vram.write_oam_u16(2, 24); // x=24, 8x8
+        vram.write_oam_u16(4, (2 << 10) | 1); // prio=2, tile=1
+                                              // OBJ 1 at x=32..40 with prio 3 (behind BG0 prio 2 -> BG0 wins!)
+        vram.write_oam_u16(8, 0);
+        vram.write_oam_u16(10, 32);
+        vram.write_oam_u16(12, (3 << 10) | 1);
+
+        // Engine A Mode 0, Display Mode 1, BG0(3D)+BG1+BG2+BG3+OBJ + WIN0, MASTER_BRIGHT darken 50%
+        ppu.engine_a.write_reg32(
+            0x00,
+            (1 << 16)
+                | (1 << 13)
+                | (1 << 12)
+                | (1 << 11)
+                | (1 << 10)
+                | (1 << 9)
+                | (1 << 8)
+                | (1 << 3),
+        );
+        ppu.engine_a.write_reg16(0x08, 2); // BG0 (3D) prio = 2
+        ppu.engine_a.write_reg16(0x0A, (1 << 8) | 1); // BG1 prio = 1 (< BG0)
+        ppu.engine_a.write_reg16(0x0C, (2 << 8) | 2); // BG2 prio = 2 (== BG0)
+        ppu.engine_a.write_reg16(0x0E, (3 << 8) | 3); // BG3 prio = 3 (> BG0)
+                                                      // WIN0 covers x=[48..56), y=[0..8): disables BG0 (bit 0 = 0), keeps backdrop/colorFX
+        ppu.engine_a.write_reg16(0x40, (48 << 8) | 56);
+        ppu.engine_a.write_reg16(0x44, 8);
+        ppu.engine_a.write_reg16(0x48, 0x3E); // WIN0: BG0 OFF, BG1..3/OBJ/FX ON
+        ppu.engine_a.write_reg16(0x4A, 0x3F); // WINOUT: ALL ON
+                                              // MASTER_BRIGHT darken 50% — MUST preserve 0/255 alpha mask!
+        ppu.engine_a.write_reg16(0x6C, (2 << 14) | 8);
+        ppu.engine_b.write_reg32(0x00, 1 << 16);
+
+        assert!(ppu.engine_a_bg0_3d_active());
+
+        // 1. Web GPU 3D path (`line_3d_display = None`)
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        let fb_a = ppu.engine_a_framebuffer();
+        let fb_b = ppu.engine_b_framebuffer();
+
+        // x=2: BG1 (prio 1 < BG0 prio 2) -> alpha=255 (2D on top), RGB darkened red
+        assert_eq!(fb_a[2 * 4 + 3], 255);
+        assert!(fb_a[2 * 4] > 100 && fb_a[2 * 4] < 145);
+        // x=10: BG2 (prio 2 == BG0 prio 2) -> BG0 beats BG2 -> alpha=0
+        assert_eq!(fb_a[10 * 4 + 3], 0);
+        // x=18: BG3 (prio 3 > BG0 prio 2) -> BG0 beats BG3 -> alpha=0
+        assert_eq!(fb_a[18 * 4 + 3], 0);
+        // x=26: OBJ0 (prio 2 == BG0 prio 2) -> OBJ beats BG0 -> alpha=255
+        assert_eq!(fb_a[26 * 4 + 3], 255);
+        // x=34: OBJ1 (prio 3 > BG0 prio 2) -> BG0 beats OBJ -> alpha=0
+        assert_eq!(fb_a[34 * 4 + 3], 0);
+        // x=42: Backdrop (outside WIN0) -> BG0 beats backdrop -> alpha=0
+        assert_eq!(fb_a[42 * 4 + 3], 0);
+        // x=50: Backdrop inside WIN0 where BG0 is windowed out -> alpha=255!
+        assert_eq!(fb_a[50 * 4 + 3], 255);
+        // Engine B always keeps alpha=255 on every pixel
+        assert!(fb_b[..SCREEN_W * 4].chunks_exact(4).all(|p| p[3] == 255));
+
+        // 2. CLI / software 3D path (`line_3d_display = Some`): alpha=255 everywhere!
+        let line3d = [[0u8; 4]; SCREEN_W];
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, Some(&line3d), Some(&line3d));
+        let fb_cli = ppu.engine_a_framebuffer();
+        assert!(fb_cli[..SCREEN_W * 4].chunks_exact(4).all(|p| p[3] == 255));
+
+        // 3. Display Mode 2 (Direct VRAM, `!engine_a_bg0_3d_active()`): alpha=255 everywhere!
+        ppu.engine_a
+            .write_reg32(0x00, (3 << 18) | (2 << 16) | (1 << 8) | (1 << 3));
+        assert!(!ppu.engine_a_bg0_3d_active());
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        let fb_m2 = ppu.engine_a_framebuffer();
+        assert!(fb_m2[..SCREEN_W * 4].chunks_exact(4).all(|p| p[3] == 255));
     }
 }
