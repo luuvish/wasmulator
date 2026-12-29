@@ -59,6 +59,7 @@ import {
 interface ProgramUniforms {
   program: WebGLProgram;
   uTex: WebGLUniformLocation | null;
+  uMask2dTex: WebGLUniformLocation | null;
   uResolution: WebGLUniformLocation | null;
   uSourceSize: WebGLUniformLocation | null;
   uParams: WebGLUniformLocation | null;
@@ -89,6 +90,7 @@ interface Gl3dResources {
   readonly program: WebGLProgram;
   readonly uTex: WebGLUniformLocation | null;
   readonly compositeProg: ProgramUniforms;
+  readonly mask2dSampler: WebGLSampler | null;
   readonly vao: WebGLVertexArrayObject;
   readonly vbo: WebGLBuffer;
   readonly ibo: WebGLBuffer;
@@ -351,11 +353,17 @@ export class WebGl2Backend implements RenderBackend {
     if (this.hasActive3dFrame && this.gl3d && this.target3dDisplayId === 0) {
       gl.enable?.(gl.BLEND);
       gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      this.drawComposite3dQuad(this.gl3d.compositeProg, this.gl3d.colorTex, {
-        ...dual.top,
-        uvMinY: 1,
-        uvMaxY: 0,
-      });
+      this.drawComposite3dQuad(
+        this.gl3d.compositeProg,
+        this.gl3d.colorTex,
+        topEntry.texture,
+        this.gl3d.mask2dSampler,
+        {
+          ...dual.top,
+          uvMinY: 1,
+          uvMaxY: 0,
+        },
+      );
       gl.disable?.(gl.BLEND);
     }
 
@@ -367,11 +375,17 @@ export class WebGl2Backend implements RenderBackend {
     if (this.hasActive3dFrame && this.gl3d && this.target3dDisplayId === 1) {
       gl.enable?.(gl.BLEND);
       gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      this.drawComposite3dQuad(this.gl3d.compositeProg, this.gl3d.colorTex, {
-        ...dual.bottom,
-        uvMinY: 1,
-        uvMaxY: 0,
-      });
+      this.drawComposite3dQuad(
+        this.gl3d.compositeProg,
+        this.gl3d.colorTex,
+        botEntry.texture,
+        this.gl3d.mask2dSampler,
+        {
+          ...dual.bottom,
+          uvMinY: 1,
+          uvMaxY: 0,
+        },
+      );
       gl.disable?.(gl.BLEND);
     }
 
@@ -807,6 +821,8 @@ export class WebGl2Backend implements RenderBackend {
   private drawComposite3dQuad(
     p: ProgramUniforms,
     tex: WebGLTexture,
+    mask2dTex: WebGLTexture,
+    mask2dSampler: WebGLSampler | null,
     vp: ViewportRect,
   ): void {
     const gl = this.gl;
@@ -814,12 +830,28 @@ export class WebGl2Backend implements RenderBackend {
     gl.viewport(vp.x, glY, vp.width, vp.height);
     gl.useProgram(p.program);
     gl.bindVertexArray(this.vao);
+
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     if (p.uTex) gl.uniform1i(p.uTex, 0);
+
+    // Bind target display's 2D texture to texture unit 1 with dedicated GL_NEAREST sampler
+    // so the 1-bit 2D-over-3D alpha mask never inherits GL_LINEAR from CRT/smoothing shaders.
+    gl.activeTexture(gl.TEXTURE1 ?? gl.TEXTURE0 + 1);
+    gl.bindTexture(gl.TEXTURE_2D, mask2dTex);
+    if (mask2dSampler) {
+      gl.bindSampler?.(1, mask2dSampler);
+    }
+    if (p.uMask2dTex) gl.uniform1i(p.uMask2dTex, 1);
+
     if (p.uUvRect) gl.uniform4f(p.uUvRect, vp.uvMinX, vp.uvMinY, vp.uvMaxX, vp.uvMaxY);
     if (p.uLcdGamma) gl.uniform1ui(p.uLcdGamma, this.calibration.lcdColorCorrection ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Cleanly unbind sampler & texture on unit 1 and restore active texture unit 0.
+    gl.bindSampler?.(1, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
   }
 
   private configureTextureParams(tex: WebGLTexture, filter: number): void {
@@ -1009,10 +1041,20 @@ export class WebGl2Backend implements RenderBackend {
       }
     }
 
+    // Dedicated GL_NEAREST sampler for the 2D-over-3D alpha mask texture unit 1
+    const mask2dSampler = gl.createSampler?.() ?? null;
+    if (mask2dSampler) {
+      gl.samplerParameteri?.(mask2dSampler, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.samplerParameteri?.(mask2dSampler, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.samplerParameteri?.(mask2dSampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.samplerParameteri?.(mask2dSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+
     const res: Gl3dResources = {
       program,
       uTex: gl.getUniformLocation(program, "u_tex"),
       compositeProg: compiledComposite.program,
+      mask2dSampler,
       vao,
       vbo,
       ibo,
@@ -1077,6 +1119,9 @@ export class WebGl2Backend implements RenderBackend {
     const gl = this.gl;
     gl.deleteProgram(this.gl3d.program);
     gl.deleteProgram(this.gl3d.compositeProg.program);
+    if (this.gl3d.mask2dSampler) {
+      gl.deleteSampler?.(this.gl3d.mask2dSampler);
+    }
     gl.deleteVertexArray(this.gl3d.vao);
     gl.deleteBuffer?.(this.gl3d.vbo);
     gl.deleteBuffer?.(this.gl3d.ibo);
@@ -1150,6 +1195,7 @@ export class WebGl2Backend implements RenderBackend {
       program: {
         program: prog,
         uTex: gl.getUniformLocation(prog, "u_tex"),
+        uMask2dTex: gl.getUniformLocation(prog, "u_mask2d_tex"),
         uResolution: gl.getUniformLocation(prog, "u_resolution"),
         uSourceSize: gl.getUniformLocation(prog, "u_source_size"),
         uParams: gl.getUniformLocation(prog, "u_params"),

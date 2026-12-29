@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 import { FramePacer } from "../src/pacing/frame-pacer.js";
 
@@ -70,4 +72,54 @@ test("FramePacer supports Fast-Forward (2x/4x/uncapped) and Rewind (1x/2x) with 
   assert.equal(rw2.action, "rewind");
   assert.equal(rw2.steps, 2);
   assert.equal(rw2.muteAudio, true);
+});
+
+test("AppShell startLoop guards workerClient.isBusy before pacer.tick so transient worker stalls never drop frames", () => {
+  // 1. Verify AppShell.startLoop checks workerClient.isBusy strictly BEFORE pacer.tick(nowMs)
+  const appShellSrc = readFileSync(resolve(process.cwd(), "src/ui/app-shell.ts"), "utf8");
+  const loopStart = appShellSrc.indexOf("private startLoop()");
+  assert.ok(loopStart >= 0, "startLoop() not found in app-shell.ts");
+  const loopBody = appShellSrc.slice(loopStart, loopStart + 1000);
+  const busyIdx = loopBody.indexOf("this.workerClient.isBusy");
+  const tickIdx = loopBody.indexOf("this.pacer.tick(nowMs)");
+  assert.ok(busyIdx > 0 && tickIdx > 0, "startLoop() must check workerClient.isBusy and call pacer.tick(nowMs)");
+  assert.ok(busyIdx < tickIdx, "workerClient.isBusy guard must run BEFORE pacer.tick(nowMs)");
+
+  // 2. Simulate 2 seconds of NDS (59.8261 Hz) on 60 Hz & 120 Hz rAF with periodic 19 ms worker spikes
+  for (const refreshHz of [60, 120]) {
+    const pacer = new FramePacer({
+      nativeFpsNum: 33513982,
+      nativeFpsDen: 560190,
+      maxFramesPerTick: 2,
+    });
+    const tickDt = 1000 / refreshHz;
+    let workerBusyUntilMs = -1;
+    let dispatchedFrames = 0;
+    let skippedBusyTicks = 0;
+    let dispatchCount = 0;
+
+    for (let i = 0; i < refreshHz * 2; i++) {
+      const nowMs = i * tickDt;
+      const isBusy = nowMs < workerBusyUntilMs;
+      if (isBusy) {
+        // Guard: skip pacer.tick(nowMs) so elapsed time is retained for the next rAF
+        skippedBusyTicks++;
+        continue;
+      }
+      const plan = pacer.tick(nowMs);
+      if (plan.action === "idle" || plan.steps <= 0) continue;
+      dispatchedFrames += plan.steps;
+      dispatchCount++;
+      // Every 6th dispatch takes 19 ms (exceeding one 16.67 ms 60 Hz rAF tick)
+      const workerDurationMs = dispatchCount % 6 === 0 ? 19.0 : 3.5;
+      workerBusyUntilMs = nowMs + workerDurationMs;
+    }
+
+    assert.ok(skippedBusyTicks > 0, `refresh ${refreshHz}Hz should encounter busy ticks`);
+    // Native NDS runs ~119.65 frames in 2 seconds; busy guard must preserve full speed without drops
+    assert.ok(
+      dispatchedFrames >= 118 && dispatchedFrames <= 122,
+      `refresh ${refreshHz}Hz with busy guard dispatched ${dispatchedFrames} frames in 2s (expected ~120)`,
+    );
+  }
 });

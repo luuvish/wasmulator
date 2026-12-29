@@ -5,11 +5,14 @@
 const HDR_WRITE = 0;
 const HDR_READ = 1;
 const HDR_CAPACITY = 2;
+const HDR_WATERMARK = 3;
 const HDR_UNDERRUNS = 4;
 const HDR_OVERRUNS = 5;
 const HDR_MUTED = 6;
 const HEADER_BYTES = 32;
 const CHANNELS = 2;
+const DEFAULT_CAPACITY_FRAMES = 8192;
+const DEFAULT_WATERMARK_FRAMES = 2048;
 
 class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -17,16 +20,19 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
     this.mode = "idle";
     this.muted = false;
     this.gain = 1.0;
+    this.primed = false;
 
     // Mode A (SAB)
     this.sabHdr = null;
     this.sabSamples = null;
-    this.sabCapacity = 4096;
+    this.sabCapacity = DEFAULT_CAPACITY_FRAMES;
+    this.sabWatermark = DEFAULT_WATERMARK_FRAMES;
 
     // Mode B (MessagePort ring buffer)
     this.audioPort = null;
-    this.portCapacity = 4096;
-    this.portRing = new Float32Array(4096 * CHANNELS);
+    this.portCapacity = DEFAULT_CAPACITY_FRAMES;
+    this.portWatermark = DEFAULT_WATERMARK_FRAMES;
+    this.portRing = new Float32Array(DEFAULT_CAPACITY_FRAMES * CHANNELS);
     this.portWrite = 0;
     this.portRead = 0;
     this.portUnderruns = 0;
@@ -40,12 +46,16 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "init-sab" && msg.audioSab) {
       this.mode = "sab";
+      this.primed = false;
       this.sabHdr = new Int32Array(msg.audioSab, 0, 8);
-      this.sabCapacity = Atomics.load(this.sabHdr, HDR_CAPACITY) || 4096;
+      this.sabCapacity = Atomics.load(this.sabHdr, HDR_CAPACITY) || DEFAULT_CAPACITY_FRAMES;
+      this.sabWatermark = Atomics.load(this.sabHdr, HDR_WATERMARK) || DEFAULT_WATERMARK_FRAMES;
       this.sabSamples = new Float32Array(msg.audioSab, HEADER_BYTES, this.sabCapacity * CHANNELS);
     } else if (msg.type === "init-port" && msg.port) {
       this.mode = "port";
-      this.portCapacity = msg.capacityFrames || 4096;
+      this.primed = false;
+      this.portCapacity = msg.capacityFrames || DEFAULT_CAPACITY_FRAMES;
+      this.portWatermark = msg.watermarkFrames || DEFAULT_WATERMARK_FRAMES;
       this.portRing = new Float32Array(this.portCapacity * CHANNELS);
       this.portWrite = 0;
       this.portRead = 0;
@@ -56,6 +66,7 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
     } else if (msg.type === "mute") {
       this.muted = Boolean(msg.muted);
     } else if (msg.type === "clear") {
+      this.primed = false;
       this.portRead = this.portWrite;
       if (this.sabHdr) {
         const w = Atomics.load(this.sabHdr, HDR_WRITE);
@@ -67,6 +78,7 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
   handlePortAudioChunk(msg) {
     if (!msg) return;
     if (msg.type === "clear") {
+      this.primed = false;
       this.portRead = this.portWrite;
       return;
     }
@@ -101,9 +113,22 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
 
     if (this.mode === "sab" && this.sabHdr && this.sabSamples) {
       const cap = this.sabCapacity;
+      const watermark = Math.min(cap, this.sabWatermark);
       const w = Atomics.load(this.sabHdr, HDR_WRITE);
       const r = Atomics.load(this.sabHdr, HDR_READ);
       const avail = Math.max(0, (w - r) | 0);
+
+      // Startup / post-clear priming: wait until buffered audio reaches the target
+      // watermark once before draining so initial playback starts glitch-free with 0 underruns.
+      if (!this.primed) {
+        if (avail < watermark) {
+          outL.fill(0);
+          if (outR !== outL) outR.fill(0);
+          return true;
+        }
+        this.primed = true;
+      }
+
       const toRead = Math.min(frameCount, avail);
 
       for (let i = 0; i < toRead; i++) {
@@ -127,25 +152,33 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
       }
     } else if (this.mode === "port") {
       const cap = this.portCapacity;
+      const watermark = Math.min(cap, this.portWatermark);
       const avail = Math.max(0, this.portWrite - this.portRead);
-      const toRead = Math.min(frameCount, avail);
 
-      for (let i = 0; i < toRead; i++) {
-        this.gain += (targetGain - this.gain) * 0.08;
-        const slot = ((this.portRead + i) % cap) * CHANNELS;
-        outL[i] = this.portRing[slot] * this.gain;
-        outR[i] = this.portRing[slot + 1] * this.gain;
-      }
-      if (toRead < frameCount) {
-        for (let i = toRead; i < frameCount; i++) {
-          outL[i] = 0;
-          outR[i] = 0;
+      if (!this.primed && avail < watermark) {
+        outL.fill(0);
+        if (outR !== outL) outR.fill(0);
+      } else {
+        this.primed = true;
+        const toRead = Math.min(frameCount, avail);
+
+        for (let i = 0; i < toRead; i++) {
+          this.gain += (targetGain - this.gain) * 0.08;
+          const slot = ((this.portRead + i) % cap) * CHANNELS;
+          outL[i] = this.portRing[slot] * this.gain;
+          outR[i] = this.portRing[slot + 1] * this.gain;
         }
-        if (targetGain > 0) {
-          this.portUnderruns++;
+        if (toRead < frameCount) {
+          for (let i = toRead; i < frameCount; i++) {
+            outL[i] = 0;
+            outR[i] = 0;
+          }
+          if (targetGain > 0) {
+            this.portUnderruns++;
+          }
         }
+        this.portRead += toRead;
       }
-      this.portRead += toRead;
 
       // Report DRC fill watermark back to Worker every 4 quanta (~10.7 ms at 48 kHz)
       this.quantaCounter++;
