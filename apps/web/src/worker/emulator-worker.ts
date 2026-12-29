@@ -41,6 +41,7 @@ import {
 } from "../transport/sab-ring-buffer.js";
 import { computeDrcRatioFromFill } from "../transport/transport.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
+import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 
 const workerScope = self as unknown as WorkerGlobalScopeLike;
 
@@ -127,6 +128,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     movieStats: getMovieStats(),
     msxProfile: core.getMsxProfile?.(),
     msxExpansionAudio: core.getMsxExpansionAudio?.(),
+    snesConfig: getSnesRuntimeConfig(core),
     cassetteStatus: core.getCassetteStatus?.(),
     opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
   });
@@ -312,46 +314,18 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
-    case "mount-firmware": {
+    case "mount-firmware":
+    case "clear-firmware":
+    case "set-snes-region":
+    case "set-snes-video-options":
+    case "set-snes-mouse-port": {
       if (!core) return;
-      try {
-        core.mountFirmware?.(msg.slotKey, msg.bytes);
-        post({
-          type: "firmware-mounted",
-          slotKey: msg.slotKey,
-          ok: true,
-          opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
-          msxExpansionAudio: core.getMsxExpansionAudio?.(),
-        });
-      } catch (err) {
-        post({
-          type: "firmware-mounted",
-          slotKey: msg.slotKey,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      const result = dispatchSnesControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
       }
-      break;
-    }
-
-    case "clear-firmware": {
-      if (!core) return;
-      try {
-        core.clearFirmware?.(msg.slotKey);
-        post({
-          type: "firmware-cleared",
-          slotKey: msg.slotKey,
-          ok: true,
-          opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
-          msxExpansionAudio: core.getMsxExpansionAudio?.(),
-        });
-      } catch (err) {
-        post({
-          type: "firmware-cleared",
-          slotKey: msg.slotKey,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      if (result.response) {
+        post(result.response, result.transfer);
       }
       break;
     }
@@ -526,6 +500,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           dirtyMediaSlots: dirtyMediaSlots.length > 0 ? dirtyMediaSlots : undefined,
           cassetteStatus: core.getCassetteStatus?.(),
           mediaBacking: activeMediaBacking,
+          videoWidth: surface.width,
+          videoHeight: surface.height,
           framePixels,
           frameWidth,
           frameHeight,
@@ -613,9 +589,12 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           rewindStats: getRewindStats(),
           movieStats: getMovieStats(),
           batteryDirty: false,
+          videoWidth: surface.width,
+          videoHeight: surface.height,
           framePixels,
           frameWidth,
           frameHeight,
+          frameInterlacedField: surface.interlacedField,
         },
         transfer,
       );
@@ -833,17 +812,20 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     }
 
     case "load-battery": {
-      core?.loadBatteryRam(msg.bytes);
+      if (!core) return;
+      dispatchSnesControlMessage(core, msg);
       break;
     }
 
     case "flush-battery": {
       blockStorage.flushAll();
-      const bytes = core ? core.getBatteryRam() : null;
-      if (bytes) {
-        post({ type: "battery-data", reqId: msg.reqId, reason: msg.reason, bytes }, [bytes.buffer]);
-      } else {
+      if (!core) {
         post({ type: "battery-data", reqId: msg.reqId, reason: msg.reason, bytes: null });
+        return;
+      }
+      const result = dispatchSnesControlMessage(core, msg);
+      if (result.response) {
+        post(result.response, result.transfer);
       }
       break;
     }

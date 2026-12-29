@@ -5,6 +5,22 @@
 
 import type { SystemDescriptor } from "../abi/types.js";
 
+export interface VirtualPadHitRect {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** Non-overlapping D-pad touch hit boxes inside the 160x160 SVG coordinate space. */
+export const DPAD_HIT_RECTS: readonly VirtualPadHitRect[] = [
+  { id: "UP", x: 56, y: 10, width: 48, height: 46 },
+  { id: "DOWN", x: 56, y: 104, width: 48, height: 46 },
+  { id: "LEFT", x: 10, y: 56, width: 46, height: 48 },
+  { id: "RIGHT", x: 104, y: 56, width: 46, height: 48 },
+];
+
 export interface VirtualPadButtonSpec {
   readonly id: string;
   readonly label: string;
@@ -92,6 +108,11 @@ export function renderVirtualPadSvgMarkup(descriptor: SystemDescriptor): string 
     )
     .join("");
 
+  const dpadHitsSvg = DPAD_HIT_RECTS.map(
+    (r) =>
+      `<rect x="${r.x}" y="${r.y}" width="${r.width}" height="${r.height}" rx="8" class="vpad-hit" data-btn="${r.id}" aria-label="${r.id}" />`,
+  ).join("\n        ");
+
   return `
     ${shouldersHtml}
     <div class="vpad-main-row">
@@ -99,10 +120,7 @@ export function renderVirtualPadSvgMarkup(descriptor: SystemDescriptor): string 
         <rect x="56" y="10" width="48" height="140" rx="10" class="vpad-cross-base" />
         <rect x="10" y="56" width="140" height="48" rx="10" class="vpad-cross-base" />
         <circle cx="80" cy="80" r="14" class="vpad-cross-hub" />
-        <rect x="56" y="10" width="48" height="52" rx="8" class="vpad-hit" data-btn="UP" />
-        <rect x="56" y="98" width="48" height="52" rx="8" class="vpad-hit" data-btn="DOWN" />
-        <rect x="10" y="56" width="52" height="48" rx="8" class="vpad-hit" data-btn="LEFT" />
-        <rect x="98" y="56" width="52" height="48" rx="8" class="vpad-hit" data-btn="RIGHT" />
+        ${dpadHitsSvg}
         <polygon points="80,22 70,38 90,38" class="vpad-arrow" />
         <polygon points="80,138 70,122 90,122" class="vpad-arrow" />
         <polygon points="22,80 38,70 38,90" class="vpad-arrow" />

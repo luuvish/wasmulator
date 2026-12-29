@@ -2,7 +2,11 @@
 // Shared renderer interfaces, built-in post-shader IDs, custom .wshader.json types,
 // and forward-compatible 3D GpuCommandBuffer & 64-bit TextureCache scaffolds.
 
-import type { RendererBackendKind, VideoSurfaceView } from "../abi/types.js";
+import type {
+  InterlaceField,
+  RendererBackendKind,
+  VideoSurfaceView,
+} from "../abi/types.js";
 import type { CalibrationConfig } from "./calibration.js";
 
 export type BuiltInShaderId =
@@ -40,6 +44,9 @@ export interface RenderFrameMetrics {
   readonly backend: RendererBackendKind;
   readonly viewportWidth: number;
   readonly viewportHeight: number;
+  readonly sourceWidth?: number;
+  readonly sourceHeight?: number;
+  readonly interlacedField?: InterlaceField;
 }
 
 export interface RenderBackend {

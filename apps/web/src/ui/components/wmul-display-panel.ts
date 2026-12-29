@@ -1,22 +1,34 @@
 // SPDX-License-Identifier: MIT
 // <wmul-display-panel> Web Component: 4 built-in MIT shaders, custom .wshader.json upload,
-// PAR (8:7 / 1:1 / 4:3), NES overscan crop, user .pal upload, and Auto-Frameskip controls.
+// PAR (8:7 / 1:1 / 4:3), SNES NTSC/PAL + Pseudo-HiRes blending + Bob/Weave deinterlacing,
+// NES overscan crop, user .pal upload, and Auto-Frameskip controls.
 
+import {
+  DEFAULT_SNES_VIDEO_OPTIONS,
+  type SnesDeinterlaceMode,
+  type SnesRegion,
+  type SnesVideoOptions,
+  type SystemSlug,
+} from "../../abi/types.js";
 import type { CalibrationConfig, ParMode } from "../../renderer/calibration.js";
 import { BUILT_IN_SHADERS, getBuiltInShaderMeta } from "../../renderer/post-shaders.js";
 import type { BuiltInShaderId } from "../../renderer/types.js";
 
 export interface DisplayPanelState {
+  systemSlug: SystemSlug;
   shaderId: BuiltInShaderId;
   activeShaderName: string;
   params: [number, number, number, number];
   calibration: CalibrationConfig;
+  snesRegion: SnesRegion;
+  snesVideoOptions: SnesVideoOptions;
   autoFrameskip: boolean;
   paletteName: string;
 }
 
 export class WmulDisplayPanelElement extends HTMLElement {
   private state: DisplayPanelState = {
+    systemSlug: "nes",
     shaderId: "nearest-integer",
     activeShaderName: "Nearest Integer",
     params: [0, 0, 0, 0],
@@ -29,6 +41,8 @@ export class WmulDisplayPanelElement extends HTMLElement {
       hingeGapPx: 0,
       scale3d: 1,
     },
+    snesRegion: "ntsc",
+    snesVideoOptions: { ...DEFAULT_SNES_VIDEO_OPTIONS },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -47,6 +61,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
       ...this.state,
       ...patch,
       calibration: patch.calibration ? { ...patch.calibration } : this.state.calibration,
+      snesVideoOptions: patch.snesVideoOptions
+        ? { ...patch.snesVideoOptions }
+        : this.state.snesVideoOptions,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -97,7 +114,30 @@ export class WmulDisplayPanelElement extends HTMLElement {
           </select>
         </div>
 
-        <label class="wmul-check">
+        <div class="wmul-port-card" data-el="snes-video-card" hidden>
+          <h4>SNES Video &amp; Calibration</h4>
+          <div class="wmul-field">
+            <label for="wmul-snes-region">Video Region</label>
+            <select id="wmul-snes-region" class="wmul-select" data-el="snes-region">
+              <option value="ntsc">NTSC (60.10 Hz · 224p)</option>
+              <option value="pal">PAL (50.01 Hz · 239p)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="snes-pseudo-hires" />
+            <span>Pseudo-HiRes Horizontal Blending</span>
+          </label>
+          <div class="wmul-field wmul-mt">
+            <label for="wmul-snes-deinterlace">Deinterlace (448i Hi-Res)</label>
+            <select id="wmul-snes-deinterlace" class="wmul-select" data-el="snes-deinterlace">
+              <option value="weave">Weave (Full Field Merge)</option>
+              <option value="bob">Bob (Field Line-Double)</option>
+            </select>
+          </div>
+          <p class="wmul-hint">Dynamically scales 256×224, 256×239, 512×224 &amp; 512×448 without aspect jump.</p>
+        </div>
+
+        <label class="wmul-check" data-el="overscan-wrap">
           <input type="checkbox" data-el="overscan" />
           <span>NES Overscan Crop (8px top &amp; bottom)</span>
         </label>
@@ -117,15 +157,17 @@ export class WmulDisplayPanelElement extends HTMLElement {
           <span>Auto-Frameskip (optional catch-up skip)</span>
         </label>
 
-        <hr class="wmul-sep" />
+        <div data-el="nes-palette-wrap">
+          <hr class="wmul-sep" />
 
-        <div class="wmul-field">
-          <label>NES Palette (<code>.pal</code> 192B / 1536B)</label>
-          <div class="wmul-row">
-            <input type="file" accept=".pal" data-el="pal-file" class="wmul-file-input" />
-            <button type="button" class="wmul-btn" data-el="pal-reset">Reset YIQ</button>
+          <div class="wmul-field">
+            <label>NES Palette (<code>.pal</code> 192B / 1536B)</label>
+            <div class="wmul-row">
+              <input type="file" accept=".pal" data-el="pal-file" class="wmul-file-input" />
+              <button type="button" class="wmul-btn" data-el="pal-reset">Reset YIQ</button>
+            </div>
+            <p class="wmul-hint">Current: <strong data-el="pal-name">Built-in NTSC YIQ</strong></p>
           </div>
-          <p class="wmul-hint">Current: <strong data-el="pal-name">Built-in NTSC YIQ</strong></p>
         </div>
       </section>
     `;
@@ -151,6 +193,29 @@ export class WmulDisplayPanelElement extends HTMLElement {
     this.querySelector<HTMLSelectElement>('[data-el="par"]')?.addEventListener("change", (ev) => {
       this.state.calibration.parMode = (ev.target as HTMLSelectElement).value as ParMode;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="snes-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as SnesRegion;
+      this.state.snesRegion = region;
+      this.emit("wmul:snes-region-change", { region });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="snes-pseudo-hires"]')?.addEventListener("change", (ev) => {
+      this.state.snesVideoOptions = {
+        ...this.state.snesVideoOptions,
+        pseudoHiresBlend: (ev.target as HTMLInputElement).checked,
+      };
+      this.emit("wmul:snes-video-options-change", { options: { ...this.state.snesVideoOptions } });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="snes-deinterlace"]')?.addEventListener("change", (ev) => {
+      const deinterlace = (ev.target as HTMLSelectElement).value as SnesDeinterlaceMode;
+      this.state.snesVideoOptions = {
+        ...this.state.snesVideoOptions,
+        deinterlace,
+      };
+      this.emit("wmul:snes-video-options-change", { options: { ...this.state.snesVideoOptions } });
     });
 
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
@@ -202,6 +267,26 @@ export class WmulDisplayPanelElement extends HTMLElement {
 
     const par = this.querySelector<HTMLSelectElement>('[data-el="par"]');
     if (par) par.value = this.state.calibration.parMode;
+
+    const isSnes = this.state.systemSlug === "snes";
+    const isNes = this.state.systemSlug === "nes";
+    const snesCard = this.querySelector<HTMLElement>('[data-el="snes-video-card"]');
+    if (snesCard) snesCard.hidden = !isSnes;
+
+    const snesRegionSel = this.querySelector<HTMLSelectElement>('[data-el="snes-region"]');
+    if (snesRegionSel) snesRegionSel.value = this.state.snesRegion;
+
+    const snesPseudo = this.querySelector<HTMLInputElement>('[data-el="snes-pseudo-hires"]');
+    if (snesPseudo) snesPseudo.checked = this.state.snesVideoOptions.pseudoHiresBlend;
+
+    const snesDeint = this.querySelector<HTMLSelectElement>('[data-el="snes-deinterlace"]');
+    if (snesDeint) snesDeint.value = this.state.snesVideoOptions.deinterlace;
+
+    const overscanWrap = this.querySelector<HTMLElement>('[data-el="overscan-wrap"]');
+    if (overscanWrap) overscanWrap.hidden = !isNes;
+
+    const nesPalWrap = this.querySelector<HTMLElement>('[data-el="nes-palette-wrap"]');
+    if (nesPalWrap) nesPalWrap.hidden = !isNes;
 
     const ov = this.querySelector<HTMLInputElement>('[data-el="overscan"]');
     if (ov) ov.checked = this.state.calibration.overscanCrop;

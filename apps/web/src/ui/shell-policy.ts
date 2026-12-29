@@ -4,12 +4,90 @@
 
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_SNES_RUNTIME_CONFIG,
   MSX_MEDIA_SLOT,
+  SNES_DSP_FIRMWARE_KEYS,
   type MsxExpansionAudioConfig,
+  type SnesMousePort,
+  type SnesRuntimeConfig,
   type SystemSlug,
 } from "../abi/types.js";
 
 export const MSX_EXPANSION_AUDIO_STORAGE_KEY = "msx-expansion-audio";
+export const SNES_CONFIG_STORAGE_KEY = "snes-config";
+export const SNES_HLE_DEFAULT_BADGE = "Clean-Room HLE Active (No BIOS/DSP ROM required)";
+
+export interface SnesDspFirmwareStatusSummary {
+  readonly mode: "hle" | "lle-partial" | "lle-all";
+  readonly badgeText: string;
+  readonly loadedDspKeys: readonly string[];
+}
+
+/**
+ * Resolves persisted SNES runtime configuration (region, Pseudo-HiRes/Bob-Weave video options,
+ * and SNES Mouse port routing) safely with clean defaults.
+ */
+export function resolveSnesRuntimeConfig(
+  persisted: Partial<SnesRuntimeConfig> | null | undefined,
+): SnesRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      region: DEFAULT_SNES_RUNTIME_CONFIG.region,
+      videoOptions: { ...DEFAULT_SNES_RUNTIME_CONFIG.videoOptions },
+      mousePort: DEFAULT_SNES_RUNTIME_CONFIG.mousePort,
+    };
+  }
+  const region = persisted.region === "pal" ? "pal" : "ntsc";
+  const pseudoHiresBlend =
+    typeof persisted.videoOptions?.pseudoHiresBlend === "boolean"
+      ? persisted.videoOptions.pseudoHiresBlend
+      : DEFAULT_SNES_RUNTIME_CONFIG.videoOptions.pseudoHiresBlend;
+  const deinterlace =
+    persisted.videoOptions?.deinterlace === "bob"
+      ? "bob"
+      : persisted.videoOptions?.deinterlace === "weave"
+        ? "weave"
+        : DEFAULT_SNES_RUNTIME_CONFIG.videoOptions.deinterlace;
+  const rawPort = persisted.mousePort;
+  const mousePort: SnesMousePort = rawPort === 0 || rawPort === 1 ? rawPort : -1;
+  return {
+    region,
+    videoOptions: { pseudoHiresBlend, deinterlace },
+    mousePort,
+  };
+}
+
+/**
+ * Computes the SNES DSP firmware status badge text from the set of locally installed OPFS firmware keys.
+ */
+export function formatSnesDspFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): SnesDspFirmwareStatusSummary {
+  const loadedDspKeys = SNES_DSP_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedDspKeys.length === 0) {
+    return {
+      mode: "hle",
+      badgeText: SNES_HLE_DEFAULT_BADGE,
+      loadedDspKeys,
+    };
+  }
+  if (loadedDspKeys.length === SNES_DSP_FIRMWARE_KEYS.length) {
+    return {
+      mode: "lle-all",
+      badgeText: `BYO DSP LLE Active (${loadedDspKeys.length}/5 uPD77C25 ROMs loaded)`,
+      loadedDspKeys,
+    };
+  }
+  return {
+    mode: "lle-partial",
+    badgeText: `BYO LLE Loaded (${loadedDspKeys.length}/5) · Clean-Room HLE active for remaining DSPs`,
+    loadedDspKeys,
+  };
+}
+
+export function snesBatterySaveFilename(mediaKey: string): string {
+  return `${mediaKey}.srm`;
+}
 
 /**
  * Resolves the effective MSX expansion audio configuration from persisted OPFS settings

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
-// <wmul-storage-panel> Web Component: MSX Machine Profile selector, Multi-slot media manager
-// (Cart A/B, writable Floppy A/B with OPFS persistence/export/hot-swap, Cassette .cas deck controls),
-// OPFS quota, SaveState slots, battery debounced auto-flush, Pin to OPFS Library / eviction,
-// and local BYO Firmware / BIOS / Hangul / OPL4 wavebank slot management.
+// <wmul-storage-panel> Web Component: MSX Machine Profile & SNES Console/HLE status, Multi-slot
+// media manager (Cart A/B, writable Floppy A/B, SNES Cartridge + Battery SRAM with OPFS persistence
+// & export, Cassette .cas deck controls), OPFS quota, SaveState slots, battery debounced auto-flush,
+// Pin to OPFS Library / eviction, and local BYO Firmware / BIOS / DSP / OPL4 wavebank management.
 
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   MSX_MEDIA_SLOT,
+  SNES_MEDIA_SLOT,
   type CassetteStatus,
   type FirmwareSlotDescriptor,
   type MediaSlotDescriptor,
@@ -14,6 +15,7 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type SnesRegion,
   type SystemSlug,
 } from "../../abi/types.js";
 import type { FlushStatus } from "../../storage/debounced-flush.js";
@@ -22,6 +24,7 @@ import {
   type OpfsQuotaInfo,
   type StoredFileMeta,
 } from "../../storage/opfs-store.js";
+import { formatSnesDspFirmwareStatus } from "../shell-policy.js";
 
 export { classifyFirmwareSlotStatus };
 
@@ -46,6 +49,7 @@ export interface StoragePanelState {
   cassetteStatus: CassetteStatus | null;
   msxProfile: MsxProfileConfig | null;
   msxExpansionAudio: MsxExpansionAudioConfig;
+  snesRegion: SnesRegion | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -82,6 +86,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     cassetteStatus: null,
     msxProfile: null,
     msxExpansionAudio: { ...DEFAULT_MSX_EXPANSION_AUDIO },
+    snesRegion: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -103,6 +108,10 @@ export class WmulStoragePanelElement extends HTMLElement {
     const q = this.state.quota;
     const f = this.state.flushStatus;
     const isMsx = this.state.systemSlug === "msx";
+    const isSnes = this.state.systemSlug === "snes";
+    const snesDspStatus = isSnes
+      ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
       : f.flushing
@@ -167,6 +176,26 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const snesConfigHtml =
+      isSnes && this.state.snesRegion
+        ? `
+          <div class="wmul-port-card" data-el="snes-config-card">
+            <h4>SNES Console &amp; Coprocessors</h4>
+            <div class="wmul-field">
+              <label for="wmul-snes-storage-region">Video Region</label>
+              <select id="wmul-snes-storage-region" class="wmul-select" data-el="snes-storage-region">
+                <option value="ntsc" ${this.state.snesRegion === "ntsc" ? "selected" : ""}>NTSC (60.10 Hz)</option>
+                <option value="pal" ${this.state.snesRegion === "pal" ? "selected" : ""}>PAL (50.01 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${snesDspStatus?.mode ?? "hle"}" data-el="snes-hle-badge" role="status">
+              ${escapeHtml(snesDspStatus?.badgeText ?? "Clean-Room HLE Active (No BIOS/DSP ROM required)")}
+            </div>
+            <p class="wmul-hint">Base console requires zero BIOS. DSP-1~4, Cx4, SuperFX, SA-1, S-DD1 &amp; OBC1 run clean-room by default; optional BYO 8 KiB uPD77C25 DSP ROMs enable LLE.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -176,10 +205,17 @@ export class WmulStoragePanelElement extends HTMLElement {
             .map((slot) => {
               const mounted = this.state.mountedMediaBySlot.get(slot.slotId);
               const accept = slot.extensions.join(",");
+              const exportExt = slot.extensions[0] ?? ".bin";
               const loadLabel = mounted ? (slot.hotSwappable ? "Swap" : "Replace") : "Load";
+              const canExportSlot =
+                slot.writable &&
+                (Boolean(mounted) ||
+                  (isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${mounted.writable ? (mounted.dirty ? " · Dirty" : " · Writable") : ""}`
-                : `Empty (${slot.extensions.join(", ")})`;
+                : isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && this.state.mediaName
+                  ? `Auto OPFS Battery SRAM (${slot.extensions.join(", ")})`
+                  : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
               const casBlockSelect =
@@ -221,8 +257,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                         <input type="file" hidden accept="${accept}" data-slot-upload="${slot.slotId}" />
                       </label>
                       ${
-                        mounted && slot.writable
-                          ? `<button type="button" class="wmul-btn" data-slot-export="${slot.slotId}" title="Download updated .dsk image">.dsk</button>`
+                        canExportSlot
+                          ? `<button type="button" class="wmul-btn" data-slot-export="${slot.slotId}" title="Download updated ${escapeHtml(exportExt)} image">${escapeHtml(exportExt)}</button>`
                           : ""
                       }
                       ${
@@ -288,6 +324,15 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const snesFwNoticeHtml =
+      isSnes && snesDspStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${snesDspStatus.mode}" data-el="snes-fw-hle-notice" role="status">
+            ${escapeHtml(snesDspStatus.badgeText)}
+          </div>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -325,6 +370,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         <h3 class="wmul-panel-title">Storage, Media &amp; Firmware</h3>
 
         ${msxProfileHtml}
+        ${snesConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -356,6 +402,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         <hr class="wmul-sep" />
         <h4>Local BYO Firmware / BIOS / Wavebanks (Never Uploaded)</h4>
         ${opl4NoticeHtml}
+        ${snesFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -383,6 +430,11 @@ export class WmulStoragePanelElement extends HTMLElement {
     };
     msxAudioToggle?.addEventListener("change", emitExpansionAudio);
     moonsoundToggle?.addEventListener("change", emitExpansionAudio);
+
+    this.querySelector<HTMLSelectElement>('[data-el="snes-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as SnesRegion;
+      this.emit("wmul:snes-region-change", { region });
+    });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {
       this.emit("wmul:flush-saves");

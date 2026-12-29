@@ -23,7 +23,7 @@ import type {
 } from "./types.js";
 
 const UNIFORM_BUFFER_BYTES = 64;
-const MAX_CACHED_SURFACES = 4;
+const MAX_CACHED_SURFACES = 6;
 
 interface CachedGpuSurface {
   readonly key: string;
@@ -305,6 +305,7 @@ export class WebGpuBackend implements RenderBackend {
       width,
       height,
       this.calibration,
+      surface.interlacedField,
     );
 
     // Upload RGBA8 pixels directly without extra copy; safely guard strideBytes
@@ -362,6 +363,9 @@ export class WebGpuBackend implements RenderBackend {
       backend: "webgpu",
       viewportWidth: vp.width,
       viewportHeight: vp.height,
+      sourceWidth: width,
+      sourceHeight: height,
+      interlacedField: surface.interlacedField,
     };
   }
 

@@ -9,6 +9,10 @@ import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-core.js";
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_SNES_VIDEO_OPTIONS,
+  SNES_MEDIA_SLOT,
+  SNES_NTSC_FPS,
+  SNES_PAL_FPS,
   type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
@@ -24,6 +28,9 @@ import {
   type MsxRegion,
   type ResetKind,
   type RewindStats,
+  type SnesMousePort,
+  type SnesRegion,
+  type SnesVideoOptions,
   type SystemDescriptor,
   type SystemSlug,
   type VideoSurfaceView,
@@ -87,8 +94,11 @@ export interface WasmBridgeMachineInstance {
   debug_read_memory(regionId: number, offset: number, len: number): Uint8Array;
   debug_write_memory(regionId: number, offset: number, data: Uint8Array): number;
   set_palette?(rgb192: Uint8Array): void;
+  set_region?(region: string): void;
   set_msx_profile?(profile: string, region: string): void;
   set_expansion_audio?(msxAudio: boolean, moonsound: boolean): void;
+  set_snes_video_options?(pseudoHiresBlend: boolean, deinterlace: string): void;
+  set_snes_mouse_port?(port: number): void;
   cassette_rewind?(): void;
   cassette_fast_forward?(): void;
   cassette_seek?(blockIndex: number): void;
@@ -300,6 +310,9 @@ export class WasmHybridCore implements CoreInstance {
   private rewindBufferedFrames = 0;
   private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
   private msxExpansionAudio: MsxExpansionAudioConfig = { ...DEFAULT_MSX_EXPANSION_AUDIO };
+  private snesRegion: SnesRegion = "ntsc";
+  private snesVideoOptions: SnesVideoOptions = { ...DEFAULT_SNES_VIDEO_OPTIONS };
+  private snesMousePort: SnesMousePort = -1;
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -433,6 +446,52 @@ export class WasmHybridCore implements CoreInstance {
     return this.msxExpansionAudio;
   }
 
+  setSnesRegion(region: SnesRegion): void {
+    this.snesRegion = region === "pal" ? "pal" : "ntsc";
+    if (this.bridge.set_region) {
+      this.bridge.set_region(this.snesRegion);
+      this.refreshLinearMemoryViews(false);
+    }
+    if (this.descriptor.slug === "snes") {
+      const fps = this.snesRegion === "pal" ? SNES_PAL_FPS : SNES_NTSC_FPS;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getSnesRegion(): SnesRegion {
+    return this.snesRegion;
+  }
+
+  setSnesVideoOptions(options: SnesVideoOptions): void {
+    this.snesVideoOptions = {
+      pseudoHiresBlend: Boolean(options.pseudoHiresBlend),
+      deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+    };
+    this.bridge.set_snes_video_options?.(
+      this.snesVideoOptions.pseudoHiresBlend,
+      this.snesVideoOptions.deinterlace,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getSnesVideoOptions(): SnesVideoOptions {
+    return this.snesVideoOptions;
+  }
+
+  setSnesMousePort(port: SnesMousePort): void {
+    this.snesMousePort = port === 0 || port === 1 ? port : -1;
+    this.bridge.set_snes_mouse_port?.(this.snesMousePort);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getSnesMousePort(): SnesMousePort {
+    return this.snesMousePort;
+  }
+
   getMediaBytes(slotId: number): Uint8Array | null {
     if (this.bridge.export_media) {
       try {
@@ -549,10 +608,18 @@ export class WasmHybridCore implements CoreInstance {
     const width = Math.max(1, this.bridge.video_width(displayId));
     const height = Math.max(1, this.bridge.video_height(displayId));
     const byteLen = width * height * 4;
-    const pixels =
-      displayId === 0 && this.videoView.byteLength >= byteLen
-        ? this.videoView.subarray(0, byteLen)
-        : new Uint8Array(this.memory.buffer, this.bridge.video_buffer_ptr(displayId), byteLen);
+    let pixels: Uint8Array;
+    if (displayId === 0) {
+      const videoPtr = this.bridge.video_buffer_ptr(0);
+      if (this.videoView.byteOffset !== videoPtr || this.videoView.byteLength < byteLen) {
+        const videoLen = Math.max(byteLen, this.bridge.video_buffer_len(0));
+        this.videoView =
+          videoLen > 0 ? new Uint8Array(this.memory.buffer, videoPtr, videoLen) : new Uint8Array(0);
+      }
+      pixels = this.videoView.subarray(0, byteLen);
+    } else {
+      pixels = new Uint8Array(this.memory.buffer, this.bridge.video_buffer_ptr(displayId), byteLen);
+    }
     return {
       displayId,
       width,
@@ -653,11 +720,18 @@ export class WasmHybridCore implements CoreInstance {
   }
 
   getBatteryRam(): Uint8Array | null {
+    if (this.descriptor.slug === "snes") {
+      return this.getMediaBytes(SNES_MEDIA_SLOT.SRAM);
+    }
     return null;
   }
 
-  loadBatteryRam(_bytes: Uint8Array): void {
-    // Wired once system exposes battery save import/export region
+  loadBatteryRam(bytes: Uint8Array): void {
+    if (this.descriptor.slug === "snes" && bytes.byteLength > 0) {
+      this.bridge.mount_media(SNES_MEDIA_SLOT.SRAM, bytes, true);
+      this.mountedWritableSlots.set(SNES_MEDIA_SLOT.SRAM, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    }
   }
 
   consumeBatteryDirty(): boolean {

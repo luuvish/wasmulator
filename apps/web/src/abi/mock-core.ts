@@ -11,7 +11,11 @@ import {
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_SNES_VIDEO_OPTIONS,
   MSX_MEDIA_SLOT,
+  SNES_MEDIA_SLOT,
+  SNES_NTSC_FPS,
+  SNES_PAL_FPS,
   SystemId,
   systemIdFromSlug,
   type CassetteStatus,
@@ -24,6 +28,9 @@ import {
   type MsxProfileConfig,
   type MsxRegion,
   type ResetKind,
+  type SnesMousePort,
+  type SnesRegion,
+  type SnesVideoOptions,
   type SystemDescriptor,
   type SystemSlug,
   type VideoSurfaceView,
@@ -334,13 +341,13 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         id: SystemId.Snes,
         slug: "snes",
         displayName: "SNES",
-        nativeFpsNum: 39375000,
-        nativeFpsDen: 655171,
+        nativeFpsNum: SNES_NTSC_FPS.num,
+        nativeFpsDen: SNES_NTSC_FPS.den,
         displays: [
           {
             id: 0,
-            maxWidth: 256,
-            maxHeight: 224,
+            maxWidth: 512,
+            maxHeight: 448,
             parNum: 8,
             parDen: 7,
             aspectNum: 4,
@@ -367,12 +374,81 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
               axes: [],
             },
           },
+          {
+            portId: 2,
+            label: "SNES Mouse",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
+          },
         ],
         mediaSlots: [
-          { slotId: 0, label: "Cartridge", extensions: [".sfc", ".smc"], writable: false, required: true },
+          {
+            slotId: SNES_MEDIA_SLOT.CARTRIDGE,
+            label: "Cartridge",
+            extensions: [".sfc", ".smc"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: SNES_MEDIA_SLOT.SRAM,
+            label: "Battery Save (SRAM)",
+            extensions: [".srm", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
         ],
         firmwareSlots: [
-          { slotId: 0, key: "snes-dsp-lle", label: "Optional BYO DSP uPD77C25", required: false },
+          {
+            slotId: 0,
+            key: "snes-dsp1",
+            label: "DSP-1 uPD77C25 (Optional BYO LLE)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 8192,
+            category: "extension",
+          },
+          {
+            slotId: 1,
+            key: "snes-dsp1b",
+            label: "DSP-1B uPD77C25 (Optional BYO LLE)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 8192,
+            category: "extension",
+          },
+          {
+            slotId: 2,
+            key: "snes-dsp2",
+            label: "DSP-2 uPD77C25 (Optional BYO LLE)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 8192,
+            category: "extension",
+          },
+          {
+            slotId: 3,
+            key: "snes-dsp3",
+            label: "DSP-3 uPD77C25 (Optional BYO LLE)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 8192,
+            category: "extension",
+          },
+          {
+            slotId: 4,
+            key: "snes-dsp4",
+            label: "DSP-4 uPD77C25 (Optional BYO LLE)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 8192,
+            category: "extension",
+          },
         ],
         supportsGpu3d: false,
         supportsSaveState: true,
@@ -498,6 +574,9 @@ export class MockCore implements CoreInstance {
   private readonly firmwareSlots = new Map<string, Uint8Array>();
   private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
   private msxExpansionAudio: MsxExpansionAudioConfig = { ...DEFAULT_MSX_EXPANSION_AUDIO };
+  private snesRegion: SnesRegion = "ntsc";
+  private snesVideoOptions: SnesVideoOptions = { ...DEFAULT_SNES_VIDEO_OPTIONS };
+  private snesMousePort: SnesMousePort = -1;
   private cassetteBlocks: number[] = [];
   private cassetteBlockIndex = 0;
   private cassetteMotorOn = false;
@@ -507,9 +586,18 @@ export class MockCore implements CoreInstance {
     const primary = this.descriptor.displays[0]!;
     this.maxWidth = primary.maxWidth;
     this.maxHeight = primary.maxHeight;
-    // MSX starts in standard 256x212 (Screen 1-5/8/12) and dynamically switches to 512x212 / 512x424
-    this.width = slug === "msx" ? 256 : primary.maxWidth;
-    this.height = slug === "msx" ? 212 : primary.maxHeight;
+    // MSX starts in standard 256x212 and SNES starts in standard NTSC 256x224;
+    // both dynamically switch up to their max hi-res/interlace dimensions with zero reallocs.
+    if (slug === "msx") {
+      this.width = 256;
+      this.height = 212;
+    } else if (slug === "snes") {
+      this.width = 256;
+      this.height = 224;
+    } else {
+      this.width = primary.maxWidth;
+      this.height = primary.maxHeight;
+    }
     this.rgba = new Uint8Array(this.maxWidth * this.maxHeight * 4);
     this.reset("hard");
   }
@@ -565,6 +653,13 @@ export class MockCore implements CoreInstance {
       this.cassetteMotorOn = false;
     }
 
+    if (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) {
+      this.batteryRam.fill(0);
+      this.batteryRam.set(copy.subarray(0, this.batteryRam.length));
+      this.batteryDirty = false;
+      return;
+    }
+
     if (slotId === 0 || !isHotSwappable) {
       // Compute lightweight deterministic fingerprint from filename & header bytes
       this.mediaFingerprint.fill(0);
@@ -589,6 +684,11 @@ export class MockCore implements CoreInstance {
       this.cassetteBlocks = [];
       this.cassetteBlockIndex = 0;
       this.cassetteMotorOn = false;
+    }
+    if (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) {
+      this.batteryRam.fill(0);
+      this.batteryDirty = false;
+      return;
     }
     if (slotId === 0 || !slotDesc?.hotSwappable) {
       this.mediaFingerprint.fill(0);
@@ -642,9 +742,53 @@ export class MockCore implements CoreInstance {
     return this.msxExpansionAudio;
   }
 
+  setSnesRegion(region: SnesRegion): void {
+    this.snesRegion = region === "pal" ? "pal" : "ntsc";
+    if (this.descriptor.slug === "snes") {
+      const fps = this.snesRegion === "pal" ? SNES_PAL_FPS : SNES_NTSC_FPS;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+      if (this.height === 224 || this.height === 239) {
+        this.height = this.snesRegion === "pal" ? 239 : 224;
+      }
+    }
+  }
+
+  getSnesRegion(): SnesRegion {
+    return this.snesRegion;
+  }
+
+  setSnesVideoOptions(options: SnesVideoOptions): void {
+    this.snesVideoOptions = {
+      pseudoHiresBlend: Boolean(options.pseudoHiresBlend),
+      deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+    };
+  }
+
+  getSnesVideoOptions(): SnesVideoOptions {
+    return this.snesVideoOptions;
+  }
+
+  setSnesMousePort(port: SnesMousePort): void {
+    this.snesMousePort = port === 0 || port === 1 ? port : -1;
+  }
+
+  getSnesMousePort(): SnesMousePort {
+    return this.snesMousePort;
+  }
+
   getMediaBytes(slotId: number): Uint8Array | null {
     const slot = this.mediaSlots.get(slotId);
-    return slot ? new Uint8Array(slot.bytes) : null;
+    if (slot) {
+      return new Uint8Array(slot.bytes);
+    }
+    if (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) {
+      return new Uint8Array(this.batteryRam);
+    }
+    return null;
   }
 
   writeMediaSectorByte(slotId: number, offset: number, value: number): boolean {
@@ -744,12 +888,26 @@ export class MockCore implements CoreInstance {
   }
 
   getBatteryRam(): Uint8Array | null {
+    if (this.descriptor.slug === "snes") {
+      const sramSlot = this.mediaSlots.get(SNES_MEDIA_SLOT.SRAM);
+      if (sramSlot) {
+        return new Uint8Array(sramSlot.bytes);
+      }
+    }
     return new Uint8Array(this.batteryRam);
   }
 
   loadBatteryRam(bytes: Uint8Array): void {
     this.batteryRam.fill(0);
     this.batteryRam.set(bytes.subarray(0, this.batteryRam.length));
+    if (this.descriptor.slug === "snes") {
+      this.mediaSlots.set(SNES_MEDIA_SLOT.SRAM, {
+        name: "battery.srm",
+        bytes: new Uint8Array(bytes),
+        writable: true,
+        dirty: false,
+      });
+    }
     this.batteryDirty = false;
   }
 
@@ -800,6 +958,13 @@ export class MockCore implements CoreInstance {
     if ((p1 & PAD_BIT.START) !== 0) {
       this.batteryRam[0] = ((this.batteryRam[0] ?? 0) + 1) & 0xff;
       this.batteryDirty = true;
+      if (this.descriptor.slug === "snes") {
+        const sramSlot = this.mediaSlots.get(SNES_MEDIA_SLOT.SRAM);
+        if (sramSlot && sramSlot.writable && sramSlot.bytes.byteLength > 0) {
+          sramSlot.bytes[0] = this.batteryRam[0]!;
+          sramSlot.dirty = true;
+        }
+      }
     }
 
     // On MSX with mounted writable floppy, pressing F5 (Row 7 Col 1) marks floppy sector dirty for OPFS testability
@@ -1020,6 +1185,76 @@ export class MockCore implements CoreInstance {
           );
         }
       }
+      if (this.mouseButtons !== 0 || (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0) {
+        const cursorPal = (this.mouseButtons & 1) !== 0 ? 0x28 : (this.mouseButtons & 2) !== 0 ? 0x16 : 0x30;
+        this.drawSquare(this.mouseX - 3, this.mouseY - 3, 7, cursorPal, 0x2c);
+      }
+    }
+
+    // 6. On SNES, render Pseudo-HiRes calibration swatch, 12-button strip, interlace field handling & SNES Mouse reticle
+    if (this.descriptor.slug === "snes") {
+      if (h >= 400) {
+        this.interlacedField = (this.frameIndex & 1) === 0 ? "even" : "odd";
+      }
+
+      // Alternating sub/main column swatch band for verifying Pseudo-HiRes horizontal blending
+      const bandTop = Math.min(h - 24, 58);
+      const bandBottom = Math.min(h - 16, bandTop + 12);
+      for (let y = bandTop; y < bandBottom; y++) {
+        for (let x = 16; x < w - 16; x++) {
+          const isEvenCol = (x & 1) === 0;
+          this.setPixelPal(x, y, isEvenCol ? 0x16 : 0x2c);
+        }
+        if (this.snesVideoOptions.pseudoHiresBlend) {
+          for (let x = 16; x + 1 < w - 16; x += 2) {
+            const o0 = (y * w + x) * 4;
+            const o1 = o0 + 4;
+            const r = (this.rgba[o0]! + this.rgba[o1]!) >> 1;
+            const g = (this.rgba[o0 + 1]! + this.rgba[o1 + 1]!) >> 1;
+            const b = (this.rgba[o0 + 2]! + this.rgba[o1 + 2]!) >> 1;
+            this.rgba[o0] = r;
+            this.rgba[o0 + 1] = g;
+            this.rgba[o0 + 2] = b;
+            this.rgba[o1] = r;
+            this.rgba[o1 + 1] = g;
+            this.rgba[o1 + 2] = b;
+          }
+        }
+      }
+
+      // In Bob deinterlace mode on 448i surfaces, duplicate active field lines cleanly
+      if (h >= 400 && this.snesVideoOptions.deinterlace === "bob") {
+        const fieldOffset = this.interlacedField === "odd" ? 1 : 0;
+        for (let y = fieldOffset; y + 1 < h; y += 2) {
+          const srcStart = y * w * 4;
+          const dstY = fieldOffset === 0 ? y + 1 : y - 1;
+          if (dstY >= 0 && dstY < h) {
+            this.rgba.copyWithin(dstY * w * 4, srcStart, srcStart + w * 4);
+          }
+        }
+      }
+
+      // 12-button live status indicators along the bottom band
+      const snesButtons = [
+        PAD_BIT.UP,
+        PAD_BIT.DOWN,
+        PAD_BIT.LEFT,
+        PAD_BIT.RIGHT,
+        PAD_BIT.B,
+        PAD_BIT.A,
+        PAD_BIT.Y,
+        PAD_BIT.X,
+        PAD_BIT.L,
+        PAD_BIT.R,
+        PAD_BIT.SELECT,
+        PAD_BIT.START,
+      ];
+      for (let i = 0; i < snesButtons.length; i++) {
+        const pressed = (p1Buttons & snesButtons[i]!) !== 0;
+        this.drawSquare(18 + i * 10, h - 12, 6, pressed ? 0x2a : 0x00, pressed ? 0x30 : 0x01);
+      }
+
+      // SNES Mouse relative reticle
       if (this.mouseButtons !== 0 || (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0) {
         const cursorPal = (this.mouseButtons & 1) !== 0 ? 0x28 : (this.mouseButtons & 2) !== 0 ? 0x16 : 0x30;
         this.drawSquare(this.mouseX - 3, this.mouseY - 3, 7, cursorPal, 0x2c);

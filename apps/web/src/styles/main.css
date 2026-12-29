@@ -514,6 +514,25 @@ body {
   line-height: 1.45;
 }
 
+.wmul-hle-badge {
+  padding: 6px 9px;
+  margin: 6px 0 8px 0;
+  border-radius: 6px;
+  border: 1px solid rgba(63, 185, 80, 0.45);
+  background: rgba(63, 185, 80, 0.12);
+  color: #7ee787;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.wmul-hle-badge--lle-partial,
+.wmul-hle-badge--lle-all {
+  border-color: rgba(88, 166, 255, 0.5);
+  background: rgba(56, 139, 253, 0.14);
+  color: #79c0ff;
+}
+
 .wmul-port-card {
   background: var(--bg-2);
   border: 1px solid var(--border);
@@ -616,19 +635,27 @@ body {
   display: flex;
   justify-content: space-between;
   margin-bottom: 6px;
+  pointer-events: none;
 }
 
 .vpad-main-row {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
+  flex-wrap: nowrap;
   gap: 12px;
 }
 
 .vpad-dpad,
-.vpad-actions,
+.vpad-actions {
+  pointer-events: auto;
+  flex: 0 1 144px;
+  max-width: 34vw;
+  height: auto;
+}
+
 .vpad-center,
-.vpad-shoulders {
+.vpad-shoulders .vpad-pill {
   pointer-events: auto;
 }
 

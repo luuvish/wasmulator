@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Display calibration utilities: PAR (8:7 / 1:1 / 4:3), NES overscan crop,
-// MSX dynamic 256/512px & 212/424px 4:3 aspect preservation,
+// MSX & SNES dynamic hi-res (512px) / interlace (424i/448i) aspect preservation + Bob/Weave UV,
 // clean-room mathematical NTSC YIQ 64-color palette, and user .pal file parser.
 
-import type { SystemSlug } from "../abi/types.js";
+import type {
+  InterlaceField,
+  SnesDeinterlaceMode,
+  SystemSlug,
+  VideoSurfaceView,
+} from "../abi/types.js";
 
 export type ParMode = "8:7" | "1:1" | "4:3";
 
@@ -15,6 +20,20 @@ export interface CalibrationConfig {
   dualScreenLayout: "stacked" | "side-by-side" | "hybrid";
   hingeGapPx: number;
   scale3d: 1 | 2 | 3 | 4;
+  pseudoHiresBlend?: boolean;
+  deinterlace?: SnesDeinterlaceMode;
+}
+
+export interface FramePresentationMeta {
+  readonly width: number;
+  readonly height: number;
+  readonly logicalWidth: number;
+  readonly logicalHeight: number;
+  readonly isHiRes: boolean;
+  readonly isInterlaced: boolean;
+  readonly interlacedField: InterlaceField;
+  readonly aspectRatio8x7: number;
+  readonly aspectRatio1x1: number;
 }
 
 export interface ViewportRect {
@@ -58,6 +77,8 @@ export function createCalibrationForSystem(
         ...base,
         parMode: "8:7",
         overscanCrop: false,
+        pseudoHiresBlend: true,
+        deinterlace: "weave",
         ...overrides,
       };
     case "nds":
@@ -81,12 +102,57 @@ export function createCalibrationForSystem(
   }
 }
 
+/**
+ * Computes logical display dimensions for 15 kHz retro modes where 512px hi-res horizontal dots
+ * and 424i/448i/478i interlaced fields occupy the exact same CRT screen geometry as 256px / 224p.
+ */
+export function resolveLogicalDisplaySize(
+  sourceWidth: number,
+  sourceHeight: number,
+): { readonly logicalWidth: number; readonly logicalHeight: number; readonly isHiRes: boolean; readonly isInterlacedHeight: boolean } {
+  const sw = Math.max(1, sourceWidth | 0);
+  const sh = Math.max(1, sourceHeight | 0);
+  const isHiRes = sw === 512;
+  const isInterlacedHeight = sh >= 400 && (sw === 256 || sw === 512);
+  return {
+    logicalWidth: isHiRes ? 256 : sw,
+    logicalHeight: isInterlacedHeight ? Math.round(sh / 2) : sh,
+    isHiRes,
+    isInterlacedHeight,
+  };
+}
+
+/**
+ * Extracts structured dynamic hi-res / interlace frame presentation metadata from a VideoSurfaceView.
+ */
+export function describeFramePresentation(surface: VideoSurfaceView): FramePresentationMeta {
+  const width = Math.max(1, surface.width | 0);
+  const height = Math.max(1, surface.height | 0);
+  const { logicalWidth, logicalHeight, isHiRes, isInterlacedHeight } = resolveLogicalDisplaySize(
+    width,
+    height,
+  );
+  const isInterlaced = isInterlacedHeight || surface.interlacedField !== "progressive";
+  return {
+    width,
+    height,
+    logicalWidth,
+    logicalHeight,
+    isHiRes,
+    isInterlaced,
+    interlacedField: surface.interlacedField,
+    aspectRatio8x7: (logicalWidth * (8 / 7)) / logicalHeight,
+    aspectRatio1x1: logicalWidth / logicalHeight,
+  };
+}
+
 export function computeDisplayViewport(
   canvasWidth: number,
   canvasHeight: number,
   sourceWidth: number,
   sourceHeight: number,
   config: CalibrationConfig,
+  interlacedField: InterlaceField = "progressive",
 ): ViewportRect {
   const cw = Math.max(1, canvasWidth | 0);
   const ch = Math.max(1, canvasHeight | 0);
@@ -96,16 +162,29 @@ export function computeDisplayViewport(
   // NES overscan crop removes 8px from top and 8px from bottom when source is 240px tall
   const cropY = config.overscanCrop && sh === 240 ? 8 : 0;
   const visibleHeight = Math.max(1, sh - cropY * 2);
-  const uvMinY = cropY / sh;
-  const uvMaxY = (sh - cropY) / sh;
+  let uvMinY = cropY / sh;
+  let uvMaxY = (sh - cropY) / sh;
+
+  // Apply half-scanline Bob vertical field offset when a core emits single-field interlaced frames
+  if (
+    config.deinterlace === "bob" &&
+    sh < 400 &&
+    (interlacedField === "even" || interlacedField === "odd")
+  ) {
+    const fieldShift = (interlacedField === "odd" ? 0.25 : -0.25) / sh;
+    uvMinY = Math.max(0, Math.min(1, uvMinY + fieldShift));
+    uvMaxY = Math.max(0, Math.min(1, uvMaxY + fieldShift));
+  }
+
+  const { logicalWidth, logicalHeight } = resolveLogicalDisplaySize(sw, visibleHeight);
 
   let targetAspect: number;
   switch (config.parMode) {
     case "8:7":
-      targetAspect = (sw * (8 / 7)) / visibleHeight;
+      targetAspect = (logicalWidth * (8 / 7)) / logicalHeight;
       break;
     case "1:1":
-      targetAspect = sw / visibleHeight;
+      targetAspect = logicalWidth / logicalHeight;
       break;
     case "4:3":
       targetAspect = 4 / 3;
@@ -116,16 +195,21 @@ export function computeDisplayViewport(
   let height: number;
 
   if (config.integerScale) {
-    const scaleY = Math.max(1, Math.floor(ch / visibleHeight));
-    const parScaleX = config.parMode === "8:7" ? 8 / 7 : config.parMode === "4:3" ? (4 / 3) * (visibleHeight / sw) : 1;
-    const rawW = Math.round(sw * scaleY * parScaleX);
+    const scaleY = Math.max(1, Math.floor(ch / logicalHeight));
+    const parScaleX =
+      config.parMode === "8:7"
+        ? 8 / 7
+        : config.parMode === "4:3"
+          ? (4 / 3) * (logicalHeight / logicalWidth)
+          : 1;
+    const rawW = Math.round(logicalWidth * scaleY * parScaleX);
     if (rawW <= cw) {
       width = rawW;
-      height = visibleHeight * scaleY;
+      height = logicalHeight * scaleY;
     } else {
-      const fitScale = Math.max(1, Math.floor(cw / Math.max(1, Math.round(sw * parScaleX))));
-      width = Math.min(cw, Math.round(sw * fitScale * parScaleX));
-      height = Math.min(ch, visibleHeight * fitScale);
+      const fitScale = Math.max(1, Math.floor(cw / Math.max(1, Math.round(logicalWidth * parScaleX))));
+      width = Math.min(cw, Math.round(logicalWidth * fitScale * parScaleX));
+      height = Math.min(ch, logicalHeight * fitScale);
     }
   } else {
     const canvasAspect = cw / ch;

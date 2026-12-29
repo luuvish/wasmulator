@@ -2,9 +2,9 @@
 // <wmul-input-mapper> Web Component: auto-built dynamically from SystemDescriptor.inputPorts,
 // supporting local 2P split keyboard rebinding, 2 Web Gamepads, deadzone slider, virtual pad toggle,
 // MSX KeyboardMatrix layout selector (Intl / JIS / Korean 2-bulsik) + keyboard-capture toggle,
-// and MSX relative Mouse Pointer Lock controls.
+// and MSX / SNES relative Mouse Pointer Lock + port routing controls.
 
-import type { KeyboardLayoutId, SystemDescriptor } from "../../abi/types.js";
+import type { KeyboardLayoutId, SnesMousePort, SystemDescriptor } from "../../abi/types.js";
 import {
   getMsxLayoutDisplayName,
   getMsxLayoutHint,
@@ -16,6 +16,7 @@ export interface InputMapperExtraState {
   readonly keyboardLayout?: KeyboardLayoutId;
   readonly keyboardCaptured?: boolean;
   readonly pointerLocked?: boolean;
+  readonly snesMousePort?: SnesMousePort;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -26,6 +27,7 @@ export class WmulInputMapperElement extends HTMLElement {
   private keyboardLayout: KeyboardLayoutId = "intl";
   private keyboardCaptured = false;
   private pointerLocked = false;
+  private snesMousePort: SnesMousePort = -1;
   private capturing: { portId: number; button: string } | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
 
@@ -43,6 +45,7 @@ export class WmulInputMapperElement extends HTMLElement {
       if (extra.keyboardLayout !== undefined) this.keyboardLayout = extra.keyboardLayout;
       if (extra.keyboardCaptured !== undefined) this.keyboardCaptured = extra.keyboardCaptured;
       if (extra.pointerLocked !== undefined) this.pointerLocked = extra.pointerLocked;
+      if (extra.snesMousePort !== undefined) this.snesMousePort = extra.snesMousePort;
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
     }
@@ -157,11 +160,26 @@ export class WmulInputMapperElement extends HTMLElement {
         `
         : "";
 
+    const isSnes = this.descriptor?.slug === "snes";
+    const snesMousePortSelectHtml = isSnes
+      ? `
+            <div class="wmul-field">
+              <label for="wmul-snes-mouse-port">SNES Mouse Port</label>
+              <select id="wmul-snes-mouse-port" class="wmul-select" data-el="snes-mouse-port">
+                <option value="-1" ${this.snesMousePort === -1 ? "selected" : ""}>Auto / Off (attach on Pointer Lock)</option>
+                <option value="0" ${this.snesMousePort === 0 ? "selected" : ""}>Port 1 (Player 1)</option>
+                <option value="1" ${this.snesMousePort === 1 ? "selected" : ""}>Port 2 (Player 2)</option>
+              </select>
+            </div>
+      `
+      : "";
+
     const mouseHtml =
       relMousePort && relMousePort.device.kind === "pointer"
         ? `
           <div class="wmul-port-card" data-el="mouse-lock-card">
             <h4>${relMousePort.label} (${relMousePort.device.buttons}-Button Relative)</h4>
+            ${snesMousePortSelectHtml}
             <div class="wmul-row">
               <button
                 type="button"
@@ -171,7 +189,7 @@ export class WmulInputMapperElement extends HTMLElement {
                 ${this.pointerLocked ? "Mouse Locked (Press Esc to release)" : "Lock Mouse to Display (Pointer Lock)"}
               </button>
             </div>
-            <p class="wmul-hint">Streams relative movement deltas and Left/Right buttons via browser Pointer Lock.</p>
+            <p class="wmul-hint">Streams relative X/Y movement deltas and Left/Right buttons via browser Pointer Lock.</p>
           </div>
         `
         : "";
@@ -209,6 +227,13 @@ export class WmulInputMapperElement extends HTMLElement {
 
     this.querySelector<HTMLButtonElement>('[data-el="kbd-capture-toggle"]')?.addEventListener("click", () => {
       this.emit("wmul:kbd-capture-toggle", { enabled: !this.keyboardCaptured });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="snes-mouse-port"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const port: SnesMousePort = raw === 0 || raw === 1 ? raw : -1;
+      this.snesMousePort = port;
+      this.emit("wmul:snes-mouse-port-change", { port });
     });
 
     this.querySelector<HTMLButtonElement>('[data-el="mouse-lock-btn"]')?.addEventListener("click", () => {

@@ -6,6 +6,7 @@ import type {
   CassetteStatus,
   CheatEntry,
   FrameStats,
+  InterlaceField,
   MovieStats,
   MsxExpansionAudioConfig,
   MsxMachineProfile,
@@ -16,6 +17,10 @@ import type {
   RendererBackendKind,
   ResetKind,
   RewindStats,
+  SnesMousePort,
+  SnesRegion,
+  SnesRuntimeConfig,
+  SnesVideoOptions,
   SystemDescriptor,
   SystemSlug,
   TransportMode,
@@ -44,6 +49,9 @@ export interface TelemetryFrameEvent {
   readonly dirtyMediaSlots?: readonly number[];
   readonly cassetteStatus?: CassetteStatus;
   readonly mediaBacking?: "memory" | "file-reader-sync" | "opfs-sync-handle";
+  readonly videoWidth?: number;
+  readonly videoHeight?: number;
+  readonly interlacedField?: InterlaceField;
 }
 
 export interface WorkerReadyEvent {
@@ -57,6 +65,7 @@ export interface WorkerReadyEvent {
   readonly movieStats: MovieStats;
   readonly msxProfile?: MsxProfileConfig;
   readonly msxExpansionAudio?: MsxExpansionAudioConfig;
+  readonly snesConfig?: SnesRuntimeConfig;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
 }
@@ -65,6 +74,12 @@ export interface MsxProfileUpdatedEvent {
   readonly profile: MsxMachineProfile;
   readonly region: MsxRegion;
   readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface SnesRegionUpdatedEvent {
+  readonly region: SnesRegion;
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
 }
@@ -86,6 +101,9 @@ export interface WorkerClientCallbacks {
   onCassetteStatus?(status: CassetteStatus): void;
   onMsxProfileUpdated?(ev: MsxProfileUpdatedEvent): void;
   onMsxExpansionAudioUpdated?(config: MsxExpansionAudioConfig): void;
+  onSnesRegionUpdated?(ev: SnesRegionUpdatedEvent): void;
+  onSnesVideoOptionsUpdated?(options: SnesVideoOptions): void;
+  onSnesMousePortUpdated?(port: SnesMousePort): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
   onFirmwareCleared?(ev: FirmwareMountedEvent): void;
 }
@@ -236,6 +254,18 @@ export class EmulatorWorkerClient {
 
   setMsxExpansionAudio(msxAudio: boolean, moonsound: boolean): void {
     this.post({ type: "set-msx-expansion-audio", msxAudio, moonsound });
+  }
+
+  setSnesRegion(region: SnesRegion): void {
+    this.post({ type: "set-snes-region", region });
+  }
+
+  setSnesVideoOptions(options: SnesVideoOptions): void {
+    this.post({ type: "set-snes-video-options", options });
+  }
+
+  setSnesMousePort(port: SnesMousePort): void {
+    this.post({ type: "set-snes-mouse-port", port });
   }
 
   cassetteControl(action: "rewind" | "fast-forward" | "seek", blockIndex?: number): void {
@@ -457,6 +487,7 @@ export class EmulatorWorkerClient {
           movieStats: msg.movieStats,
           msxProfile: msg.msxProfile,
           msxExpansionAudio: msg.msxExpansionAudio,
+          snesConfig: msg.snesConfig,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
         });
@@ -500,6 +531,9 @@ export class EmulatorWorkerClient {
           dirtyMediaSlots: msg.dirtyMediaSlots,
           cassetteStatus: msg.cassetteStatus,
           mediaBacking: msg.mediaBacking,
+          videoWidth: msg.videoWidth ?? msg.frameWidth,
+          videoHeight: msg.videoHeight ?? msg.frameHeight,
+          interlacedField: msg.frameInterlacedField,
         });
         break;
       }
@@ -592,6 +626,25 @@ export class EmulatorWorkerClient {
           msxAudio: msg.msxAudio,
           moonsound: msg.moonsound,
         });
+        break;
+      }
+
+      case "snes-region-updated": {
+        this.callbacks.onSnesRegionUpdated?.({
+          region: msg.region,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "snes-video-options-updated": {
+        this.callbacks.onSnesVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "snes-mouse-port-updated": {
+        this.callbacks.onSnesMousePortUpdated?.(msg.port);
         break;
       }
 

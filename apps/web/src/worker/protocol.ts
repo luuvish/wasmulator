@@ -16,6 +16,10 @@ import type {
   RendererBackendKind,
   ResetKind,
   RewindStats,
+  SnesMousePort,
+  SnesRegion,
+  SnesRuntimeConfig,
+  SnesVideoOptions,
   SystemDescriptor,
   SystemSlug,
   TransportMode,
@@ -55,6 +59,9 @@ export type MainToWorkerMessage =
   | { type: "clear-firmware"; slotKey: string }
   | { type: "set-msx-profile"; profile: MsxMachineProfile; region: MsxRegion }
   | { type: "set-msx-expansion-audio"; msxAudio: boolean; moonsound: boolean }
+  | { type: "set-snes-region"; region: SnesRegion }
+  | { type: "set-snes-video-options"; options: SnesVideoOptions }
+  | { type: "set-snes-mouse-port"; port: SnesMousePort }
   | {
       type: "cassette-control";
       action: "rewind" | "fast-forward" | "seek";
@@ -106,6 +113,7 @@ export type WorkerToMainMessage =
       movieStats: MovieStats;
       msxProfile?: MsxProfileConfig;
       msxExpansionAudio?: MsxExpansionAudioConfig;
+      snesConfig?: SnesRuntimeConfig;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
     }
@@ -122,6 +130,8 @@ export type WorkerToMainMessage =
       dirtyMediaSlots?: number[];
       cassetteStatus?: CassetteStatus;
       mediaBacking?: "memory" | "file-reader-sync" | "opfs-sync-handle";
+      videoWidth?: number;
+      videoHeight?: number;
       framePixels?: Uint8Array;
       frameWidth?: number;
       frameHeight?: number;
@@ -154,6 +164,20 @@ export type WorkerToMainMessage =
       type: "msx-expansion-audio-updated";
       msxAudio: boolean;
       moonsound: boolean;
+    }
+  | {
+      type: "snes-region-updated";
+      region: SnesRegion;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "snes-video-options-updated";
+      options: SnesVideoOptions;
+    }
+  | {
+      type: "snes-mouse-port-updated";
+      port: SnesMousePort;
     }
   | {
       type: "firmware-mounted";

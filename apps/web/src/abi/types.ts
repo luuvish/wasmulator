@@ -67,6 +67,58 @@ export const MSX_MEDIA_SLOT = {
   CASSETTE: 4,
 } as const;
 
+export type SnesRegion = "ntsc" | "pal";
+
+export type SnesDeinterlaceMode = "weave" | "bob";
+
+/** SNES Mouse port routing: `-1` auto/off, `0` Port 1, `1` Port 2. */
+export type SnesMousePort = -1 | 0 | 1;
+
+export interface SnesVideoOptions {
+  readonly pseudoHiresBlend: boolean;
+  readonly deinterlace: SnesDeinterlaceMode;
+}
+
+export const DEFAULT_SNES_VIDEO_OPTIONS: SnesVideoOptions = {
+  pseudoHiresBlend: true,
+  deinterlace: "weave",
+};
+
+export interface SnesRuntimeConfig {
+  readonly region: SnesRegion;
+  readonly videoOptions: SnesVideoOptions;
+  readonly mousePort: SnesMousePort;
+}
+
+export const DEFAULT_SNES_RUNTIME_CONFIG: SnesRuntimeConfig = {
+  region: "ntsc",
+  videoOptions: { ...DEFAULT_SNES_VIDEO_OPTIONS },
+  mousePort: -1,
+};
+
+export const SNES_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  SRAM: 1,
+} as const;
+
+export const SNES_NTSC_FPS = {
+  num: 39375000,
+  den: 655171,
+} as const;
+
+export const SNES_PAL_FPS = {
+  num: 21281370,
+  den: 425568,
+} as const;
+
+export const SNES_DSP_FIRMWARE_KEYS = [
+  "snes-dsp1",
+  "snes-dsp1b",
+  "snes-dsp2",
+  "snes-dsp3",
+  "snes-dsp4",
+] as const;
+
 export interface DisplayDescriptor {
   readonly id: number;
   readonly maxWidth: number;
@@ -221,6 +273,12 @@ export interface CoreInstance {
   getMsxProfile?(): MsxProfileConfig;
   setMsxExpansionAudio?(msxAudio: boolean, moonsound: boolean): void;
   getMsxExpansionAudio?(): MsxExpansionAudioConfig;
+  setSnesRegion?(region: SnesRegion): void;
+  getSnesRegion?(): SnesRegion;
+  setSnesVideoOptions?(options: SnesVideoOptions): void;
+  getSnesVideoOptions?(): SnesVideoOptions;
+  setSnesMousePort?(port: SnesMousePort): void;
+  getSnesMousePort?(): SnesMousePort;
   getMediaBytes?(slotId: number): Uint8Array | null;
   consumeDirtyMediaSlots?(): number[];
   cassetteControl?(action: "rewind" | "fast-forward" | "seek", blockIndex?: number): CassetteStatus;
@@ -328,6 +386,12 @@ export function detectMediaSlotForFilename(
       return MSX_MEDIA_SLOT.CART_A;
     }
     return MSX_MEDIA_SLOT.CART_A;
+  }
+  if (slug === "snes") {
+    if (lower.endsWith(".srm") || lower.endsWith(".sav")) {
+      return SNES_MEDIA_SLOT.SRAM;
+    }
+    return SNES_MEDIA_SLOT.CARTRIDGE;
   }
   return 0;
 }

@@ -107,7 +107,7 @@ export class WmulToolbarElement extends HTMLElement {
           <button type="button" class="wmul-tab" data-panel="cheats">Cheats</button>
           <button type="button" class="wmul-tab" data-panel="movie">Movie</button>
           <button type="button" class="wmul-btn" data-action="toggle-kbd-capture" data-el="kbd-btn" hidden title="Capture Keyboard Matrix (Ctrl+Shift+K / Esc to release)">KBD</button>
-          <button type="button" class="wmul-btn" data-action="toggle-mouse-lock" data-el="mouse-btn" hidden title="Lock MSX Mouse (Pointer Lock)">Mouse</button>
+          <button type="button" class="wmul-btn" data-action="toggle-mouse-lock" data-el="mouse-btn" hidden title="Lock Mouse (Pointer Lock)">Mouse</button>
           <button type="button" class="wmul-btn" data-action="toggle-vpad" data-el="vpad-btn" title="Virtual Touch Pad">Pad</button>
           <button type="button" class="wmul-btn" data-action="toggle-hud" data-el="hud-btn" title="Telemetry HUD">HUD</button>
           <button type="button" class="wmul-btn" data-action="fullscreen" title="Fullscreen (F11)">Full</button>
@@ -192,6 +192,12 @@ export class WmulToolbarElement extends HTMLElement {
       mouseBtn.hidden = !this.state.hasRelativePointer;
       mouseBtn.classList.toggle("is-active", this.state.pointerLocked);
       mouseBtn.textContent = this.state.pointerLocked ? "Mouse ON" : "Mouse";
+      mouseBtn.title =
+        this.state.systemSlug === "snes"
+          ? "Lock SNES Mouse (Pointer Lock)"
+          : this.state.systemSlug === "msx"
+            ? "Lock MSX Mouse (Pointer Lock)"
+            : "Lock Mouse (Pointer Lock)";
     }
 
     const vpad = this.querySelector<HTMLButtonElement>('[data-el="vpad-btn"]');

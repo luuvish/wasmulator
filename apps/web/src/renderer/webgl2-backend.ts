@@ -35,7 +35,7 @@ interface ProgramUniforms {
   uLcdGamma: WebGLUniformLocation | null;
 }
 
-const MAX_CACHED_GL_TEXTURES = 4;
+const MAX_CACHED_GL_TEXTURES = 6;
 
 interface CachedGlTexture {
   readonly key: string;
@@ -201,6 +201,7 @@ export class WebGl2Backend implements RenderBackend {
       width,
       height,
       this.calibration,
+      surface.interlacedField,
     );
 
     const entry = this.acquireTexture(width, height);
@@ -280,6 +281,9 @@ export class WebGl2Backend implements RenderBackend {
       backend: "webgl2",
       viewportWidth: vp.width,
       viewportHeight: vp.height,
+      sourceWidth: width,
+      sourceHeight: height,
+      interlacedField: surface.interlacedField,
     };
   }
 
