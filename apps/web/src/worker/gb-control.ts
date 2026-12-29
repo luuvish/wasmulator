@@ -23,8 +23,13 @@ export function resolveRendererCalibration(
   systemSlug: SystemSlug,
   calibration: CalibrationConfig,
   handlesNativeGbColorCorrection: boolean,
+  handlesNativeSmsColorCorrection = false,
 ): CalibrationConfig {
-  if (systemSlug === "gb" && handlesNativeGbColorCorrection && calibration.lcdColorCorrection) {
+  if (
+    ((systemSlug === "gb" && handlesNativeGbColorCorrection) ||
+      (systemSlug === "sms" && handlesNativeSmsColorCorrection)) &&
+    calibration.lcdColorCorrection
+  ) {
     return { ...calibration, lcdColorCorrection: false };
   }
   return calibration;

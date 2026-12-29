@@ -8,15 +8,18 @@ import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
+  MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
+  SMS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
   type FirmwareSlotDescriptor,
   type GbHardwareProfile,
+  type MdRegion,
   type MediaSlotDescriptor,
   type MsxExpansionAudioConfig,
   type MsxMachineProfile,
@@ -28,6 +31,7 @@ import {
   type PceHardwareProfile,
   type PsxControllerMode,
   type PsxRegion,
+  type SmsProfile,
   type SnesRegion,
   type SystemSlug,
 } from "../../abi/types.js";
@@ -46,7 +50,9 @@ import {
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
+  formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
+  MD_DIRECT_BOOT_BADGE,
 } from "../shell-policy.js";
 
 export { classifyFirmwareSlotStatus };
@@ -78,6 +84,8 @@ export interface StoragePanelState {
   psxControllerMode?: PsxControllerMode | null;
   pceProfile?: PceHardwareProfile | null;
   pc88Config?: Pc88RuntimeConfig | null;
+  mdRegion?: MdRegion | null;
+  smsProfile?: SmsProfile | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -121,6 +129,8 @@ export class WmulStoragePanelElement extends HTMLElement {
     psxControllerMode: null,
     pceProfile: null,
     pc88Config: null,
+    mdRegion: null,
+    smsProfile: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -151,6 +161,8 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isPsx = this.state.systemSlug === "psx";
     const isPce = this.state.systemSlug === "pce";
     const isPc88 = this.state.systemSlug === "pc88";
+    const isMd = this.state.systemSlug === "md";
+    const isSms = this.state.systemSlug === "sms";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -174,6 +186,9 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const pc88FwStatus = isPc88
       ? formatPc88FirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const smsFwStatus = isSms
+      ? formatSmsFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -451,6 +466,54 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const mdRegionVal = this.state.mdRegion ?? "auto";
+    const mdConfigHtml = isMd
+      ? `
+          <div class="wmul-port-card" data-el="md-config-card">
+            <h4>Mega Drive Region &amp; Cartridge Saves</h4>
+            <div class="wmul-field">
+              <label for="wmul-md-storage-region">Console Region</label>
+              <select id="wmul-md-storage-region" class="wmul-select" data-el="md-storage-region">
+                <option value="auto" ${mdRegionVal === "auto" ? "selected" : ""}>Auto (Cartridge Header)</option>
+                <option value="ntsc-u" ${mdRegionVal === "ntsc-u" ? "selected" : ""}>NTSC-U (59.92 Hz)</option>
+                <option value="ntsc-j" ${mdRegionVal === "ntsc-j" ? "selected" : ""}>NTSC-J (59.92 Hz)</option>
+                <option value="pal" ${mdRegionVal === "pal" ? "selected" : ""}>PAL (49.70 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--hle" data-el="md-direct-boot-badge" role="status">
+              ${escapeHtml(MD_DIRECT_BOOT_BADGE)}
+            </div>
+            <p class="wmul-hint">Cartridge SRAM/FRAM and serial EEPROM (24Cxx) saves persist automatically to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
+          </div>
+        `
+        : "";
+
+    const smsProfileVal = this.state.smsProfile ?? "auto";
+    const smsConfigHtml =
+      isSms && smsFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="sms-config-card">
+            <h4>SMS / Game Gear Profile, Saves &amp; Optional BIOS</h4>
+            <div class="wmul-field">
+              <label for="wmul-sms-storage-profile">Hardware Profile</label>
+              <select id="wmul-sms-storage-profile" class="wmul-select" data-el="sms-storage-profile">
+                <option value="auto" ${smsProfileVal === "auto" ? "selected" : ""}>Auto (Extension &amp; Header)</option>
+                <option value="sms-ntsc" ${smsProfileVal === "sms-ntsc" ? "selected" : ""}>SMS NTSC (59.92 Hz)</option>
+                <option value="sms-pal" ${smsProfileVal === "sms-pal" ? "selected" : ""}>SMS PAL (49.70 Hz)</option>
+                <option value="sms-japan-fm" ${smsProfileVal === "sms-japan-fm" ? "selected" : ""}>SMS Japan + YM2413 FM</option>
+                <option value="game-gear" ${smsProfileVal === "game-gear" ? "selected" : ""}>Game Gear (160×144)</option>
+                <option value="sg1000" ${smsProfileVal === "sg1000" ? "selected" : ""}>SG-1000 (TMS9918A)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${smsFwStatus.mode === "direct-boot" ? "hle" : "lle-partial"}" data-el="sms-fw-badge" role="status">
+              ${escapeHtml(smsFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(smsFwStatus.noticeText)}</p>
+            <p class="wmul-hint">Battery SRAM (up to 32 KiB) and Game Gear 93C46 EEPROM persist automatically to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -470,7 +533,9 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isGba && slot.slotId === GBA_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
                   (isGb && slot.slotId === GB_MEDIA_SLOT.SAVE_RAM && Boolean(this.state.mediaName)) ||
                   (isPsx && (slot.slotId === PSX_MEDIA_SLOT.MC0 || slot.slotId === PSX_MEDIA_SLOT.MC1)) ||
-                  (isPce && slot.slotId === PCE_MEDIA_SLOT.BRAM && Boolean(this.state.mediaName)));
+                  (isPce && slot.slotId === PCE_MEDIA_SLOT.BRAM && Boolean(this.state.mediaName)) ||
+                  (isMd && slot.slotId === MD_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
+                  (isSms && slot.slotId === SMS_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${mounted.writable ? (mounted.dirty ? " · Dirty" : " · Writable") : ""}`
                 : isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && this.state.mediaName
@@ -487,6 +552,10 @@ export class WmulStoragePanelElement extends HTMLElement {
                             ? `Auto OPFS 128 KiB Memory Card 2 (mc1 · .mcr)`
                             : isPce && slot.slotId === PCE_MEDIA_SLOT.BRAM && this.state.mediaName
                               ? `Auto OPFS 2 KiB Backup RAM (${slot.extensions.join(", ")})`
+                              : isMd && slot.slotId === MD_MEDIA_SLOT.SAVE && this.state.mediaName
+                                ? `Auto OPFS Battery SRAM / EEPROM (${slot.extensions.join(", ")})`
+                                : isSms && slot.slotId === SMS_MEDIA_SLOT.SAVE && this.state.mediaName
+                                  ? `Auto OPFS Battery SRAM / EEPROM (${slot.extensions.join(", ")})`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -666,6 +735,15 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const smsFwNoticeHtml =
+      isSms && smsFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${smsFwStatus.mode === "direct-boot" ? "hle" : "lle-partial"}" data-el="sms-fw-direct-notice" role="status">
+            ${escapeHtml(smsFwStatus.badgeText)}
+          </div>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -711,6 +789,8 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${psxConfigHtml}
         ${pceConfigHtml}
         ${pc88ConfigHtml}
+        ${mdConfigHtml}
+        ${smsConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -749,6 +829,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${psxFwNoticeHtml}
         ${pceFwNoticeHtml}
         ${pc88FwNoticeHtml}
+        ${smsFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -822,6 +903,16 @@ export class WmulStoragePanelElement extends HTMLElement {
     };
     pc88ProfSel?.addEventListener("change", emitPc88StorageProfile);
     pc88ModeSel?.addEventListener("change", emitPc88StorageProfile);
+
+    this.querySelector<HTMLSelectElement>('[data-el="md-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as MdRegion;
+      this.emit("wmul:md-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="sms-storage-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as SmsProfile;
+      this.emit("wmul:sms-profile-change", { profile });
+    });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {
       this.emit("wmul:flush-saves");
