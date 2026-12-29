@@ -299,6 +299,30 @@ pub enum OpKind {
     // Group E: Shifts & Rotates
     ShiftReg,
     ShiftMem,
+
+    // MC68010 / MC68020 / MC68030 ISA Extensions
+    MoveFromCcr,
+    Movec,
+    Moves,
+    Rtd,
+    Bkpt,
+    LinkLong,
+    Extb,
+    MulLong,
+    DivLong,
+    Chk2Cmp2,
+    Cas,
+    Cas2,
+    Callm,
+    Rtm,
+    Pack,
+    Unpk,
+    Trapcc,
+    Bitfield,
+
+    // MC68030 On-Chip PMMU (Line-F CpID 0, 0xF0xx) & MC68881/68882 FPU (CpID 1, 0xF2xx..0xF37F)
+    Pmmu,
+    Fpu,
 }
 
 #[inline]
@@ -329,6 +353,11 @@ const fn is_memory_alterable_ea(mode: u16, reg: u16) -> bool {
 #[inline]
 const fn is_control_ea(mode: u16, reg: u16) -> bool {
     mode == 2 || mode == 5 || mode == 6 || (mode == 7 && reg <= 3)
+}
+
+#[inline]
+const fn is_control_alterable_ea(mode: u16, reg: u16) -> bool {
+    mode == 2 || mode == 5 || mode == 6 || (mode == 7 && reg <= 1)
 }
 
 #[inline]
@@ -897,3 +926,200 @@ const fn build_opcode_table() -> [OpKind; 65_536] {
 
 /// Complete 65,536-entry compile-time Motorola 68000 opcode dispatch table.
 pub static OPCODE_TABLE: [OpKind; 65_536] = build_opcode_table();
+
+/// Pure compile-time decoder for a single 16-bit Motorola MC68030 (+ PMMU + MC68881/68882 FPU) opcode word.
+pub const fn decode_opcode_68030(op: u16) -> OpKind {
+    let group = (op >> 12) & 0xF;
+    let mode = (op >> 3) & 7;
+    let reg = op & 7;
+
+    match group {
+        0x0 => {
+            if (op & 0x0100) == 0 {
+                let sub = (op >> 9) & 7;
+                let size = (op >> 6) & 3;
+                match (sub, size) {
+                    (0..=2, 3) => {
+                        return if is_control_ea(mode, reg) {
+                            OpKind::Chk2Cmp2
+                        } else {
+                            OpKind::Illegal
+                        };
+                    }
+                    (3, 3) => {
+                        return if mode <= 1 {
+                            OpKind::Rtm
+                        } else if is_control_ea(mode, reg) {
+                            OpKind::Callm
+                        } else {
+                            OpKind::Illegal
+                        };
+                    }
+                    (5..=7, 3) => {
+                        return if op == 0x0CFC || op == 0x0EFC {
+                            OpKind::Cas2
+                        } else if is_memory_alterable_ea(mode, reg) {
+                            OpKind::Cas
+                        } else {
+                            OpKind::Illegal
+                        };
+                    }
+                    (6, 0..=2) => {
+                        // CMPI on 68020+ also allows PC-relative EA (modes 7/2, 7/3).
+                        return if is_btst_static_ea(mode, reg) {
+                            OpKind::Cmpi
+                        } else {
+                            OpKind::Illegal
+                        };
+                    }
+                    (7, 0..=2) => {
+                        return if is_memory_alterable_ea(mode, reg) {
+                            OpKind::Moves
+                        } else {
+                            OpKind::Illegal
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            decode_opcode(op)
+        }
+        0x4 => {
+            // EXTB.L Dn (0x49C0..0x49C7)
+            if (op & 0xFFF8) == 0x49C0 {
+                return OpKind::Extb;
+            }
+            if (op & 0x0100) != 0 {
+                // CHK.L <ea>, Dn (opmode = 4)
+                if ((op >> 6) & 7) == 4 {
+                    return if is_data_ea(mode, reg) {
+                        OpKind::Chk
+                    } else {
+                        OpKind::Illegal
+                    };
+                }
+                return decode_opcode(op);
+            }
+            let sub = (op >> 9) & 7;
+            let size = (op >> 6) & 3;
+            match (sub, size) {
+                // MOVE CCR, <ea> (0x42C0..0x42FF)
+                (1, 3) => {
+                    if is_data_alterable_ea(mode, reg) {
+                        OpKind::MoveFromCcr
+                    } else {
+                        OpKind::Illegal
+                    }
+                }
+                // LINK.L An, #disp32 (0x4808..0x480F)
+                (4, 0) if mode == 1 => OpKind::LinkLong,
+                // BKPT #vector (0x4848..0x484F)
+                (4, 1) if mode == 1 => OpKind::Bkpt,
+                // TST on 68020+ allows PC-rel & immediate (and An for .W/.L)
+                (5, 0) => {
+                    if is_data_ea(mode, reg) {
+                        OpKind::Tst
+                    } else {
+                        OpKind::Illegal
+                    }
+                }
+                (5, 1 | 2) => {
+                    if is_valid_ea(mode, reg) {
+                        OpKind::Tst
+                    } else {
+                        OpKind::Illegal
+                    }
+                }
+                // MULU.L / MULS.L (0x4C00..0x4C3F)
+                (6, 0) => {
+                    if is_data_ea(mode, reg) {
+                        OpKind::MulLong
+                    } else {
+                        OpKind::Illegal
+                    }
+                }
+                // DIVU.L / DIVS.L / DIVUL.L / DIVSL.L (0x4C40..0x4C7F)
+                (6, 1) => {
+                    if is_data_ea(mode, reg) {
+                        OpKind::DivLong
+                    } else {
+                        OpKind::Illegal
+                    }
+                }
+                // RTD (0x4E74) & MOVEC (0x4E7A / 0x4E7B)
+                (7, 1) => match op {
+                    0x4E74 => OpKind::Rtd,
+                    0x4E7A | 0x4E7B => OpKind::Movec,
+                    _ => decode_opcode(op),
+                },
+                _ => decode_opcode(op),
+            }
+        }
+        0x5 => {
+            let size = (op >> 6) & 3;
+            if size == 3 && mode == 7 && (reg == 2 || reg == 3 || reg == 4) {
+                OpKind::Trapcc
+            } else {
+                decode_opcode(op)
+            }
+        }
+        0x8 => {
+            let opmode = (op >> 6) & 7;
+            if opmode == 5 && mode <= 1 {
+                OpKind::Pack
+            } else if opmode == 6 && mode <= 1 {
+                OpKind::Unpk
+            } else {
+                decode_opcode(op)
+            }
+        }
+        0xE => {
+            let size = (op >> 6) & 3;
+            if size == 3 && (op & 0x0800) != 0 {
+                let bf_op = (op >> 8) & 7;
+                let ea_ok = match bf_op {
+                    // BFTST (0), BFEXTU (1), BFEXTS (3), BFFFO (5): Dn or control EA
+                    0 | 1 | 3 | 5 => mode == 0 || is_control_ea(mode, reg),
+                    // BFCHG (2), BFCLR (4), BFSET (6), BFINS (7): Dn or control alterable EA
+                    _ => mode == 0 || is_control_alterable_ea(mode, reg),
+                };
+                if ea_ok {
+                    OpKind::Bitfield
+                } else {
+                    OpKind::Illegal
+                }
+            } else {
+                decode_opcode(op)
+            }
+        }
+        0xF => {
+            let cp_id = (op >> 9) & 7;
+            let cp_type = (op >> 6) & 7;
+            match cp_id {
+                // On-chip MC68030 PMMU (CpID = 0, 0xF000..0xF0FF)
+                0 if cp_type <= 3 => OpKind::Pmmu,
+                // MC68881 / MC68882 FPU (CpID = 1, 0xF200..0xF37F)
+                1 if cp_type <= 3 => OpKind::Fpu,
+                // FSAVE: control alterable or -(An)
+                1 if cp_type == 4 && is_movem_to_mem_ea(mode, reg) => OpKind::Fpu,
+                // FRESTORE: control or (An)+
+                1 if cp_type == 5 && is_movem_to_reg_ea(mode, reg) => OpKind::Fpu,
+                _ => OpKind::LineF,
+            }
+        }
+        _ => decode_opcode(op),
+    }
+}
+
+const fn build_opcode_table_68030() -> [OpKind; 65_536] {
+    let mut table = [OpKind::Illegal; 65_536];
+    let mut op: usize = 0;
+    while op < 65_536 {
+        table[op] = decode_opcode_68030(op as u16);
+        op += 1;
+    }
+    table
+}
+
+/// Complete 65,536-entry compile-time Motorola MC68030 (+ PMMU + MC68881/68882 FPU) opcode table.
+pub static OPCODE_TABLE_68030: [OpKind; 65_536] = build_opcode_table_68030();
