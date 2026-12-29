@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+
+# Standalone workspace for Wave 1 verification; Wave 2 removes this when registering in root Cargo.toml.
+[workspace]
+
+[package]
+name = "wasmulator-cpu-huc6280"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["wasmulator contributors"]
+description = "Clean-room Hudson HuC6280 (PC Engine / TurboGrafx-16 / SuperGrafx) CPU core for wasmulator"
+
+[features]
+default = ["alloc"]
+alloc = []
+std = ["alloc", "serde?/std"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1.0", default-features = false, features = ["derive"], optional = true }
