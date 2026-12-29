@@ -1371,6 +1371,7 @@ test("WasmHybridCore('psx'), >64 MiB disc streaming, hot-swap without reset, psx
   const controllerModeCalls: string[] = [];
   const regionCalls: string[] = [];
   const swapDiscCalls: number[] = [];
+  const swapHostDiscCalls: Array<{ handle: number; byteLen: number }> = [];
   const hostMountCalls: Array<{ slotId: number; byteLen: number }> = [];
   const mc0Data = createBlankPsxMemoryCard();
   mc0Data[128] = 0x51; // simulate save slot write
@@ -1401,6 +1402,9 @@ test("WasmHybridCore('psx'), >64 MiB disc streaming, hot-swap without reset, psx
       },
       swap_disc: (bytes: Uint8Array) => {
         swapDiscCalls.push(bytes.byteLength);
+      },
+      swap_host_disc: (handle: number, byteLen: number) => {
+        swapHostDiscCalls.push({ handle, byteLen });
       },
       mount_host_media: (slotId: number, _h: number, byteLen: number) => {
         hostMountCalls.push({ slotId, byteLen });
@@ -1507,11 +1511,27 @@ test("WasmHybridCore('psx'), >64 MiB disc streaming, hot-swap without reset, psx
   assert.equal(n1, 16);
   assert.equal(new Uint8Array(memory.buffer, 2048, 16)[0], ((highOff * 7 + 11) & 0xff));
 
-  // Hot-swap Disc 2 via swapPsxDiscDevice -> seamlessly streams Disc 2 bytes at 650 MiB
+  // Hot-swap Disc 2 via swapPsxDiscDevice -> calls dedicated swap_host_disc (NOT mount_host_media) & streams Disc 2 at 650 MiB
   const swapped = swapPsxDiscDevice(hybrid, blockBridge, "disc2.bin", disc2);
   assert.equal(swapped.hostStreamed, true);
   assert.equal(swapped.backing, "file-reader-sync");
-  assert.equal(hostMountCalls.length, 2);
+  assert.deepEqual(swapHostDiscCalls, [{ handle: PSX_MEDIA_SLOT.DISC, byteLen: cdSize }]);
+  assert.equal(hostMountCalls.length, 1, "swap_host_disc must be called instead of initial mount_host_media");
+
+  // Also verify graceful fallback to mount_host_media when bridge omits swap_host_disc
+  const fallbackMounts: Array<{ slotId: number; byteLen: number }> = [];
+  const fallbackHybrid = new WasmHybridCore(
+    "psx",
+    memory,
+    makeBasePsxBridge({
+      mount_host_media: (slotId: number, _h: number, byteLen: number) => {
+        fallbackMounts.push({ slotId, byteLen });
+      },
+    }),
+  );
+  const fallbackSwap = swapPsxDiscDevice(fallbackHybrid, blockBridge, "disc2.bin", disc2);
+  assert.equal(fallbackSwap.hostStreamed, true);
+  assert.deepEqual(fallbackMounts, [{ slotId: PSX_MEDIA_SLOT.DISC, byteLen: cdSize }]);
 
   const n2 = hostBindings.__wasmulator_host_block_read!(
     PSX_MEDIA_SLOT.DISC,
@@ -1743,11 +1763,30 @@ test("PsxGameSharkDecoder matches Rust 100% (30/80/10/11/20/21/D0..D3/E0..E3/50,
 
   // 4. 50 slide (`5000NNSS VVVV` + 80/30 base, address & value wrap, plus conditional guarding entire slide)
   const pSlide16 = PsxGameSharkDecoder.decodeProgram("50000302 0010\n80000100 0005");
-  assert.equal(pSlide16.steps.length, 3);
+  assert.equal(pSlide16.steps.length, 1, "50 slide stays a single atomic step in PsxGameSharkProgram");
+  assert.equal(PsxGameSharkDecoder.decodeLines("50000302 0010\n80000100 0005").length, 3);
   PsxGameSharkDecoder.applyProgram(ram, pSlide16);
   assert.equal(ram[0x0100]! | (ram[0x0101]! << 8), 0x0005);
   assert.equal(ram[0x0102]! | (ram[0x0103]! << 8), 0x0015);
   assert.equal(ram[0x0104]! | (ram[0x0105]! << 8), 0x0025);
+
+  // Self-overwriting D0 + 50 slide: condition evaluates ONCE for the entire SlideWrite (100% Rust parity)
+  ram[0x010000] = 0x01;
+  ram[0x010001] = 0x00;
+  ram[0x010002] = 0x00;
+  ram[0x010003] = 0x00;
+  ram[0x010004] = 0x00;
+  ram[0x010005] = 0x00;
+  const pSelfOverwriteSlide = PsxGameSharkDecoder.decodeProgram(`
+    D0010000 0001
+    50000302 0001
+    80010000 0002
+  `);
+  assert.equal(pSelfOverwriteSlide.steps.length, 1);
+  assert.equal(PsxGameSharkDecoder.applyProgram(ram, pSelfOverwriteSlide), 3);
+  assert.equal(ram[0x010000]! | (ram[0x010001]! << 8), 0x0002);
+  assert.equal(ram[0x010002]! | (ram[0x010003]! << 8), 0x0003);
+  assert.equal(ram[0x010004]! | (ram[0x010005]! << 8), 0x0004);
 
   const pSlide8Guarded = PsxGameSharkDecoder.decodeProgram(`
     E0000022 0040

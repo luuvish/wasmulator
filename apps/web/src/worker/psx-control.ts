@@ -130,13 +130,15 @@ export function swapPsxDiscDevice(
 ): PsxDiscSwapResult {
   blockStorage.mount(PSX_MEDIA_SLOT.DISC, device);
   const hostStreamed = Boolean(
-    core.mountHostMedia?.(
-      PSX_MEDIA_SLOT.DISC,
-      name,
-      PSX_MEDIA_SLOT.DISC,
-      device.byteLength,
-      false,
-    ),
+    core.swapPsxHostDisc
+      ? core.swapPsxHostDisc(name, PSX_MEDIA_SLOT.DISC, device.byteLength)
+      : core.mountHostMedia?.(
+          PSX_MEDIA_SLOT.DISC,
+          name,
+          PSX_MEDIA_SLOT.DISC,
+          device.byteLength,
+          false,
+        ),
   );
   if (!hostStreamed) {
     const headerSample = new Uint8Array(Math.min(65536, device.byteLength));

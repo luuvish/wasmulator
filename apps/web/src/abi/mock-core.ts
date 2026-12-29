@@ -1501,6 +1501,11 @@ export class MockCore implements CoreInstance {
     this.mediaColorSeed = ((hash ^ (totalSize ?? copy.byteLength)) >>> 0) & 0x3f;
   }
 
+  swapPsxHostDisc(name: string, _handle: number, totalSize: number): boolean {
+    this.swapPsxDisc(name, new Uint8Array(0), totalSize);
+    return true;
+  }
+
   getPsxDiscSwapCount(): number {
     return this.psxDiscSwapCount;
   }

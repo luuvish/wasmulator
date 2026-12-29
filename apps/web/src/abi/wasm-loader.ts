@@ -849,6 +849,15 @@ export class WasmHybridCore implements CoreInstance {
     this.refreshLinearMemoryViews(true);
   }
 
+  swapPsxHostDisc(name: string, handle: number, totalSize: number): boolean {
+    if (typeof this.bridge.swap_host_disc === "function") {
+      this.bridge.swap_host_disc(handle, totalSize);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.mountHostMedia(PSX_MEDIA_SLOT.DISC, name, handle, totalSize, false);
+  }
+
   mountHostMedia(
     slotId: number,
     _name: string,

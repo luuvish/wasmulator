@@ -686,6 +686,7 @@ export interface CoreInstance {
   setPsxControllerMode?(mode: PsxControllerMode): void;
   getPsxControllerMode?(): PsxControllerMode;
   swapPsxDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
+  swapPsxHostDisc?(name: string, handle: number, totalSize: number): boolean;
   mountHostMedia?(
     slotId: number,
     name: string,

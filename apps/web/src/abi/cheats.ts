@@ -507,7 +507,16 @@ export interface PsxGameSharkCondition {
 export type PsxGameSharkAction =
   | { readonly kind: "write"; readonly addr: number; readonly size: 1 | 2; readonly value: number }
   | { readonly kind: "inc"; readonly addr: number; readonly size: 1 | 2; readonly delta: number }
-  | { readonly kind: "dec"; readonly addr: number; readonly size: 1 | 2; readonly delta: number };
+  | { readonly kind: "dec"; readonly addr: number; readonly size: 1 | 2; readonly delta: number }
+  | {
+      readonly kind: "slide";
+      readonly addr: number;
+      readonly size: 1 | 2;
+      readonly baseValue: number;
+      readonly count: number;
+      readonly addrStep: number;
+      readonly valueStep: number;
+    };
 
 export interface PsxGameSharkStep {
   readonly conditions: readonly PsxGameSharkCondition[];
@@ -766,17 +775,21 @@ export class PsxGameSharkDecoder {
           const conds = flushConds();
           if (conds.length > 0) hasDynamicOps = true;
 
-          for (let stepIdx = 0; stepIdx < count; stepIdx++) {
-            steps.push({
-              conditions: conds,
-              action: {
-                kind: "write",
-                addr: ((baseAddr + stepIdx * addrStep) & PSX_MAIN_RAM_MASK) >>> 0,
-                size,
-                value: (baseVal + stepIdx * val16) & mask,
-              },
-            });
-          }
+          // Keep the 50 slide as a single atomic step so any guarding conditional(s)
+          // evaluate ONCE for the entire slide (matching Rust `SlideWrite` 100% even
+          // when an early write overwrites the tested address).
+          steps.push({
+            conditions: conds,
+            action: {
+              kind: "slide",
+              addr: baseAddr,
+              size,
+              baseValue: baseVal,
+              count,
+              addrStep,
+              valueStep: val16,
+            },
+          });
           break;
         }
         default:
@@ -801,30 +814,57 @@ export class PsxGameSharkDecoder {
 
   static decodeLines(rawCode: string, name?: string): CheatEntry[] {
     const program = PsxGameSharkDecoder.decodeProgram(rawCode);
-    return program.steps.map((step, idx) => {
+    const expanded: Array<{
+      readonly addr: number;
+      readonly size: 1 | 2;
+      readonly value: number;
+      readonly compare?: number;
+    }> = [];
+
+    for (const step of program.steps) {
+      const act = step.action;
+      if (act.kind === "slide") {
+        const mask = act.size === 2 ? 0xffff : 0xff;
+        for (let i = 0; i < act.count; i++) {
+          expanded.push({
+            addr: ((act.addr + i * act.addrStep) & PSX_MAIN_RAM_MASK) >>> 0,
+            size: act.size,
+            value: (act.baseValue + i * act.valueStep) & mask,
+          });
+        }
+      } else {
+        const cond0 = step.conditions.length === 1 ? step.conditions[0] : undefined;
+        const compare =
+          act.kind === "write" &&
+          cond0 &&
+          cond0.op === "eq" &&
+          cond0.addr === act.addr &&
+          cond0.size === act.size
+            ? cond0.value
+            : undefined;
+        expanded.push({
+          addr: act.addr,
+          size: act.size,
+          value: act.kind === "write" ? act.value : act.delta,
+          ...(compare !== undefined ? { compare } : {}),
+        });
+      }
+    }
+
+    return expanded.map((item, idx) => {
       const baseName =
-        name?.trim() ||
-        `PSX GS ${step.action.addr.toString(16).toUpperCase().padStart(6, "0")}`;
-      const label = program.steps.length === 1 ? baseName : `${baseName} #${idx + 1}`;
-      const cond0 = step.conditions.length === 1 ? step.conditions[0] : undefined;
-      const compare =
-        step.action.kind === "write" &&
-        cond0 &&
-        cond0.op === "eq" &&
-        cond0.addr === step.action.addr &&
-        cond0.size === step.action.size
-          ? cond0.value
-          : undefined;
+        name?.trim() || `PSX GS ${item.addr.toString(16).toUpperCase().padStart(6, "0")}`;
+      const label = expanded.length === 1 ? baseName : `${baseName} #${idx + 1}`;
       return {
         id: makeCheatId(),
         name: label,
         code: program.normalizedCode,
         kind: "ram-write",
         enabled: true,
-        addr: step.action.addr,
-        size: step.action.size,
-        value: step.action.kind === "write" ? step.action.value : step.action.delta,
-        ...(compare !== undefined ? { compare } : {}),
+        addr: item.addr,
+        size: item.size,
+        value: item.value,
+        ...(item.compare !== undefined ? { compare: item.compare } : {}),
       };
     });
   }
@@ -879,6 +919,13 @@ export class PsxGameSharkDecoder {
       const act = step.action;
       if (act.kind === "write") {
         if (writeVal(act.addr, act.size, act.value)) applied++;
+      } else if (act.kind === "slide") {
+        const mask = act.size === 2 ? 0xffff : 0xff;
+        for (let i = 0; i < act.count; i++) {
+          const slideAddr = ((act.addr + i * act.addrStep) & PSX_MAIN_RAM_MASK) >>> 0;
+          const slideVal = (act.baseValue + i * act.valueStep) & mask;
+          if (writeVal(slideAddr, act.size, slideVal)) applied++;
+        }
       } else {
         const cur = readVal(act.addr, act.size);
         if (cur === null) continue;
