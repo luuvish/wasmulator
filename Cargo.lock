@@ -1497,6 +1497,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cdrom-drive"
+version = "0.1.0"
+dependencies = [
+ "lz4_flex",
+ "miniz_oxide 0.8.9",
+ "serde",
+ "wasmulator-core-api",
+]
+
+[[package]]
 name = "wasmulator-cli"
 version = "0.1.0"
 dependencies = [
@@ -1549,6 +1559,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "wasmulator-cpu-huc6280"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -1659,6 +1676,22 @@ dependencies = [
  "wasmulator-runtime-common",
  "wasmulator-sound-opll",
  "wasmulator-sound-psg",
+ "wasmulator-wasm-bridge",
+]
+
+[[package]]
+name = "wasmulator-pce"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-cdrom-drive",
+ "wasmulator-core-api",
+ "wasmulator-cpu-huc6280",
+ "wasmulator-runtime-common",
  "wasmulator-wasm-bridge",
 ]
 
