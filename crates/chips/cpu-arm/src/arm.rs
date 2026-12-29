@@ -238,16 +238,6 @@ fn decode_arm_000<A: ArmArch>(op: u32, cond: u8) -> DecodedOp {
                 ..DecodedOp::empty()
             };
         }
-        // Register offset form requires bits[11:8] == 0.
-        if i == 0 && ((op >> 8) & 0xF) != 0 {
-            return DecodedOp {
-                kind: OpKind::ArmUndef,
-                cond,
-                aux: AUX_ENDS_BLOCK,
-                imm: op,
-                ..DecodedOp::empty()
-            };
-        }
 
         let writes_pc = (l == 1 && rd == 15) || ((p == 0 || w == 1) && rn == 15);
         let aux = if writes_pc { AUX_ENDS_BLOCK } else { 0 };
@@ -684,9 +674,10 @@ fn exec_dp_reg_shift<A: ArmArch, B: BusArm>(
     let s = (op.flags & 1) != 0;
     let shift_type = op.rs_shift >> 4;
     let rs = op.rs_shift & 0xF;
-    // Register-specified shift takes 1 internal cycle, during which R15 advances to PC + 12.
+    // Register-specified shift reads Rs first (R15 = PC + 8), then takes 1 internal
+    // cycle during which R15 advances so Rn and Rm observe PC + 12.
+    let amount = (core.read_reg_arm(rs, 8) & 0xFF) as u8;
     bus.idle_cycles(1);
-    let amount = (core.read_reg_arm(rs, 12) & 0xFF) as u8;
     let lhs = core.read_reg_arm(op.rn, 12);
     let rm_val = core.read_reg_arm(op.rm, 12);
     let (rhs, shift_carry) = shift_reg(rm_val, shift_type, amount, core.flag_c());
@@ -772,7 +763,13 @@ fn exec_alu_core<A: ArmArch, B: BusArm>(
 
     if rd == 15 {
         if s {
-            core.restore_cpsr_from_spsr();
+            if let Some(saved) = core.spsr() {
+                core.write_cpsr(saved);
+            } else if is_arith {
+                core.set_nzcv(result, new_c, new_v);
+            } else {
+                core.set_nzc(result, new_c);
+            }
         }
         if write_rd {
             core.set_pc_aligned(result);
@@ -807,12 +804,12 @@ fn exec_mul<A: ArmArch, B: BusArm>(
 ) -> ExecResult {
     let s = (op.flags & 1) != 0;
     let acc = (op.flags & 2) != 0;
-    let rm_val = core.read_reg_arm(op.rm, 8);
-    let rs_val = core.read_reg_arm(op.rs_shift, 8);
+    let rm_val = core.read_reg_arm(op.rm, 12);
+    let rs_val = core.read_reg_arm(op.rs_shift, 12);
     let mut res = rm_val.wrapping_mul(rs_val);
     let mut idle = mul_booth_cycles_signed(rs_val);
     if acc {
-        res = res.wrapping_add(core.read_reg_arm(op.rn, 8));
+        res = res.wrapping_add(core.read_reg_arm(op.rn, 12));
         idle += 1;
     }
     bus.idle_cycles(idle);
@@ -837,8 +834,8 @@ fn exec_mul_long<A: ArmArch, B: BusArm>(
     let s = (op.flags & 1) != 0;
     let acc = (op.flags & 2) != 0;
     let signed = (op.flags & 4) != 0;
-    let rm_val = core.read_reg_arm(op.rm, 8);
-    let rs_val = core.read_reg_arm(op.rs_shift, 8);
+    let rm_val = core.read_reg_arm(op.rm, 12);
+    let rs_val = core.read_reg_arm(op.rs_shift, 12);
 
     let mut prod: u64 = if signed {
         (i64::from(rm_val as i32)).wrapping_mul(i64::from(rs_val as i32)) as u64
@@ -853,8 +850,8 @@ fn exec_mul_long<A: ArmArch, B: BusArm>(
     };
 
     if acc {
-        let lo = u64::from(core.read_reg_arm(op.rn, 8));
-        let hi = u64::from(core.read_reg_arm(op.rd, 8));
+        let lo = u64::from(core.read_reg_arm(op.rn, 12));
+        let hi = u64::from(core.read_reg_arm(op.rd, 12));
         prod = prod.wrapping_add((hi << 32) | lo);
         idle += 1;
     }
@@ -1081,8 +1078,8 @@ fn exec_swp<A: ArmArch, B: BusArm>(
     fetch_cycles: u32,
 ) -> ExecResult {
     let byte = (op.flags & 1) != 0;
-    let addr = core.read_reg_arm(op.rn, 8);
-    let store_val = core.read_reg_arm(op.rm, 8);
+    let addr = core.read_reg_arm(op.rn, 12);
+    let store_val = core.read_reg_arm(op.rm, 12);
 
     let (old_val, mem_cyc, written_addr) = if byte {
         let (v, c1) = bus.read8(addr);
@@ -1164,9 +1161,7 @@ fn exec_single<A: ArmArch, B: BusArm>(
             cyc += 2;
         } else {
             core.regs[usize::from(op.rd)] = val;
-            if !(do_writeback && op.rn == 15) {
-                core.regs[15] = core.regs[15].wrapping_add(4);
-            }
+            core.regs[15] = core.regs[15].wrapping_add(4);
         }
         ExecResult::new(cyc, None)
     } else {
@@ -1181,9 +1176,7 @@ fn exec_single<A: ArmArch, B: BusArm>(
         if do_writeback {
             core.regs[usize::from(op.rn)] = updated_base;
         }
-        if !(do_writeback && op.rn == 15) {
-            core.regs[15] = core.regs[15].wrapping_add(4);
-        }
+        core.regs[15] = core.regs[15].wrapping_add(4);
         ExecResult::new(
             fetch_cycles + mem_cyc,
             Some(StoreSpan::single(written_addr)),
@@ -1227,9 +1220,7 @@ fn exec_halfword<A: ArmArch, B: BusArm>(
             if do_writeback {
                 core.regs[usize::from(op.rn)] = updated_base;
             }
-            if !(do_writeback && op.rn == 15) {
-                core.regs[15] = core.regs[15].wrapping_add(4);
-            }
+            core.regs[15] = core.regs[15].wrapping_add(4);
             ExecResult::new(fetch_cycles + mem_cyc, Some(StoreSpan::single(aligned)))
         }
         // LDRD (ARMv5TE)
@@ -1306,13 +1297,12 @@ fn exec_halfword<A: ArmArch, B: BusArm>(
         }
         // LDRSH
         (true, 3) => {
-            let (val, mem_cyc) = if !A::IS_V5 && (ea & 1) != 0 {
-                // ARMv4T odd-aligned LDRSH behaves like LDRSB at the odd byte address.
-                let (b, c) = bus.read8(ea);
-                ((b as i8 as i32) as u32, c)
+            let (raw, mem_cyc) = bus.read16(ea & !1);
+            let val = if !A::IS_V5 && (ea & 1) != 0 {
+                // ARMv4T odd-aligned LDRSH still performs a 16-bit read and sign-extends the high byte.
+                ((raw >> 8) as i8 as i32) as u32
             } else {
-                let (raw, c) = bus.read16(ea & !1);
-                ((raw as i16 as i32) as u32, c)
+                (raw as i16 as i32) as u32
             };
             finish_load(
                 core,
@@ -1355,9 +1345,7 @@ fn finish_load<A: ArmArch, B: BusArm>(
         cyc += 2;
     } else {
         core.regs[usize::from(rd)] = val;
-        if !(do_writeback && rn == 15) {
-            core.regs[15] = core.regs[15].wrapping_add(4);
-        }
+        core.regs[15] = core.regs[15].wrapping_add(4);
     }
     ExecResult::new(cyc, None)
 }
@@ -1494,7 +1482,11 @@ fn exec_block_transfer<A: ArmArch, B: BusArm>(
             ExecResult::new(fetch_cycles + mem_cyc + 3, None)
         } else {
             if do_writeback {
-                core.regs[rn] = final_base;
+                if use_user_bank {
+                    core.write_user_reg(rn, final_base);
+                } else {
+                    core.regs[rn] = final_base;
+                }
             }
             bus.idle_cycles(1);
             if !(do_writeback && rn == 15) {
@@ -1510,17 +1502,15 @@ fn exec_block_transfer<A: ArmArch, B: BusArm>(
 
         for r in 0..16usize {
             if (rlist & (1u16 << r)) != 0 {
-                let val = if r == 15 {
+                let val = if r == rn && w && !A::IS_V5 && !rn_is_first {
+                    // ARMv4T STM base-in-rlist (not first): writeback has already updated
+                    // the target register bank (including R15 and S=1 User bank).
+                    final_base
+                } else if r == 15 {
                     core.regs[15].wrapping_add(12)
                 } else if r == rn && w && (!use_user_bank || core.user_reg_aliases_active(r)) {
-                    // Exact ARMv4T vs ARMv5TE STM base-in-rlist rule:
-                    // - ARMv4T: OLD base if Rn is first in rlist, NEW base otherwise.
-                    // - ARMv5TE: ALWAYS OLD base.
-                    if !A::IS_V5 && !rn_is_first {
-                        final_base
-                    } else {
-                        old_base
-                    }
+                    // ARMv4T (when Rn is first) & ARMv5TE (always): store OLD base.
+                    old_base
                 } else if use_user_bank {
                     core.read_user_reg(r)
                 } else {
@@ -1533,7 +1523,11 @@ fn exec_block_transfer<A: ArmArch, B: BusArm>(
         }
 
         if w {
-            core.regs[rn] = final_base;
+            if use_user_bank {
+                core.write_user_reg(rn, final_base);
+            } else {
+                core.regs[rn] = final_base;
+            }
         }
         if !(w && rn == 15) {
             core.regs[15] = core.regs[15].wrapping_add(4);
@@ -1553,7 +1547,9 @@ fn exec_mrs<A: ArmArch>(core: &mut CpuCore<A>, op: DecodedOp, fetch_cycles: u32)
         core.cpsr
     };
     if op.rd == 15 {
-        core.set_pc_aligned(val);
+        // MRS R15 writes the PSR into pipelined R15 without flushing the pipeline,
+        // so R15 advances by +4 (resulting in pipelined PC = val + 4).
+        core.regs[15] = val.wrapping_sub(4);
     } else {
         core.regs[usize::from(op.rd)] = val;
         core.regs[15] = core.regs[15].wrapping_add(4);
@@ -1570,6 +1566,7 @@ fn exec_msr<A: ArmArch>(
     let use_spsr = (flags & 0x10) != 0;
     let field_mask = flags & 0xF;
     let privileged = core.mode() != Mode::User;
+    let was_thumb = core.thumb();
 
     let mut byte_mask = 0u32;
     if (field_mask & 1) != 0 && (use_spsr || privileged) {
@@ -1594,11 +1591,19 @@ fn exec_msr<A: ArmArch>(
             core.set_spsr(next);
         }
     } else {
-        let next = (core.cpsr & !effective_mask) | (val & effective_mask);
+        // Bit 4 (M[4]) is hardwired to 1 in CPSR on 32-bit ARMv4T/ARMv5TE cores.
+        let next = ((core.cpsr & !effective_mask) | (val & effective_mask)) | 0x10;
         core.write_cpsr(next);
     }
 
-    core.regs[15] = core.regs[15].wrapping_add(4);
+    // MSR does not flush the pipeline; if an ARM MSR sets CPSR.T = 1, pipelined R15
+    // still advances by +4 from PC+8 to PC+12 (which is regs[15] + 4 in Thumb view).
+    let step = if !use_spsr && !was_thumb && core.thumb() {
+        8
+    } else {
+        4
+    };
+    core.regs[15] = core.regs[15].wrapping_add(step);
     ExecResult::new(fetch_cycles, None)
 }
 

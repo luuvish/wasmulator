@@ -353,7 +353,8 @@ impl BlockExecutor for DecodedBlockCache {
                     break;
                 }
                 let op = self.entries[idx].ops[op_idx];
-                let fetch_cyc = bus.fetch_cycles(core.regs[15], thumb);
+                let fetch_pc = core.regs[15] & if thumb { !1 } else { !3 };
+                let fetch_cyc = bus.fetch_cycles(fetch_pc, thumb);
                 let res = execute_op(core, bus, op, fetch_cyc);
                 elapsed += res.cycles;
 
