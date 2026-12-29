@@ -24,6 +24,11 @@ import type {
   PspRuntimeConfig,
   PspUtilityDialogRequest,
   PspUtilityDialogResponse,
+  Psx3dScale,
+  PsxControllerMode,
+  PsxRegion,
+  PsxRuntimeConfig,
+  PsxVideoOptions,
   RamSearchHit,
   RamSearchOp,
   RendererBackendKind,
@@ -86,6 +91,16 @@ export type MainToWorkerMessage =
       customColors?: GbDmgPaletteColors;
     }
   | { type: "set-gb-color-correction"; enabled: boolean }
+  | { type: "set-psx-region"; region: PsxRegion }
+  | { type: "set-psx-video-options"; options: PsxVideoOptions }
+  | { type: "set-psx-controller-mode"; mode: PsxControllerMode }
+  | {
+      type: "psx-swap-disc";
+      name: string;
+      file?: File;
+      bytes?: Uint8Array;
+      pinnedKey?: string;
+    }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -150,6 +165,7 @@ export type WorkerToMainMessage =
       pspConfig?: PspRuntimeConfig;
       gbaConfig?: GbaRuntimeConfig;
       gbConfig?: GbRuntimeConfig;
+      psxConfig?: PsxRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
@@ -181,6 +197,7 @@ export type WorkerToMainMessage =
       gpuCmdBytes?: Uint8Array;
       nds3dScale?: Nds3dScale;
       psp3dScale?: Psp3dScale;
+      psx3dScale?: Psx3dScale;
       pspUtilityDialog?: PspUtilityDialogRequest;
     }
   | { type: "step-skipped"; rewindStats?: RewindStats }
@@ -249,6 +266,26 @@ export type WorkerToMainMessage =
   | {
       type: "gb-color-correction-updated";
       enabled: boolean;
+    }
+  | {
+      type: "psx-region-updated";
+      region: PsxRegion;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "psx-video-options-updated";
+      options: PsxVideoOptions;
+    }
+  | {
+      type: "psx-controller-mode-updated";
+      mode: PsxControllerMode;
+    }
+  | {
+      type: "psx-disc-swapped";
+      name: string;
+      backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+      byteLength: number;
     }
   | {
       type: "psp-utility-dialog";
