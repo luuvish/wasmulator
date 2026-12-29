@@ -59,6 +59,7 @@ import {
   type SmsRuntimeConfig,
   type SnesMousePort,
   type SnesRuntimeConfig,
+  type SystemDescriptor,
   type SystemSlug,
 } from "../abi/types.js";
 import { cloneGbDmgPalette, describeSecondaryDisplay } from "../renderer/calibration.js";
@@ -242,14 +243,23 @@ export function resolvePc88RuntimeConfig(
 
 export function formatPc88FirmwareStatus(
   installedFirmwareKeys: ReadonlySet<string>,
+  installedFirmwareSizes?: ReadonlyMap<string, number>,
 ): Pc88FirmwareStatusSummary {
   const loadedKeys = PC88_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  const hasSplitKanji1Only =
+    installedFirmwareKeys.has("pc88-kanji") &&
+    !installedFirmwareKeys.has("pc88-kanji2") &&
+    installedFirmwareSizes?.get("pc88-kanji") === 131072;
+  const kanjiHint = hasSplitKanji1Only
+    ? " 128 KiB Kanji Lv1 loaded; Kanji Lv2 uses the embedded JIS font unless you also load a 128 KiB Lv2 ROM into pc88-kanji2 (or a combined 256 KiB Lv1+Lv2 ROM into pc88-kanji)."
+    : "";
+
   if (loadedKeys.length === 0) {
     return {
       mode: "hle",
       badgeText: PC88_HLE_DEFAULT_BADGE,
       noticeText:
-        "Clean-Room HLE N88-BASIC / Disk IPL / Sub-CPU Disk BIOS + embedded permissive JIS Kanji font run out of the box (zero proprietary ROMs shipped). Optional local BYO ROMs stay strictly in OPFS.",
+        "Clean-Room HLE N88-BASIC / Disk IPL / Sub-CPU Disk BIOS + embedded permissive JIS Kanji font run out of the box (zero proprietary ROMs shipped). Optional local BYO ROMs stay strictly in OPFS (supports split 128 KiB Kanji Lv1 + 128 KiB Lv2 or combined 256 KiB Lv1+Lv2, plus 32 KiB N-mode ROM).",
       loadedKeys,
     };
   }
@@ -258,17 +268,106 @@ export function formatPc88FirmwareStatus(
       mode: "byo-all",
       badgeText: `BYO PC-8801 ROMs Loaded (${loadedKeys.length}/${PC88_FIRMWARE_KEYS.length})`,
       noticeText:
-        "Local BYO PC-8801 N88-BASIC, Disk BIOS, and Kanji ROMs are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE.",
+        "Local BYO PC-8801 N88-BASIC, N-BASIC, Disk BIOS, and Kanji ROMs are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE.",
       loadedKeys,
     };
   }
   return {
     mode: "byo-partial",
     badgeText: `BYO PC-8801 ROMs Loaded (${loadedKeys.length}/${PC88_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for remaining slots`,
-    noticeText:
-      "Optional local BYO PC-8801 ROMs override HLE cleanly per slot while unpopulated slots stay on Clean-Room HLE + embedded JIS font.",
+    noticeText: `Optional local BYO PC-8801 ROMs override HLE cleanly per slot while unpopulated slots stay on Clean-Room HLE + embedded JIS font.${kanjiHint}`,
     loadedKeys,
   };
+}
+
+/**
+ * Formats a compact PC-8801 multi-disk `.d88` selector option label
+ * (e.g. `Disk 1: A DISK`, or `Disk 1` when the header name is empty).
+ */
+export function formatPc88SubDiskOptionLabel(diskIndex: number, rawName?: string): string {
+  const num = Math.max(1, (diskIndex | 0) + 1);
+  const trimmed = (rawName ?? "").trim();
+  return trimmed.length > 0 ? `Disk ${num}: ${trimmed}` : `Disk ${num}`;
+}
+
+/**
+ * Returns whether the app shell should remain idle behind the empty-media overlay waiting for
+ * required media before starting the emulation `rAF` loop.
+ *
+ * Systems whose media slots are all optional (`required: false`, such as PC-8801 and MSX)
+ * boot immediately without media so diskless Clean-Room HLE N88-BASIC / BYO BASIC screens run
+ * right away in-browser.
+ */
+export function isIdleWaitingForMedia(
+  coreIsMock: boolean,
+  hasMountedMedia: boolean,
+  descriptor: Pick<SystemDescriptor, "mediaSlots"> | null | undefined,
+): boolean {
+  if (coreIsMock || hasMountedMedia) return false;
+  return descriptor?.mediaSlots.some((s) => s.required) ?? false;
+}
+
+/**
+ * Returns whether auto-mounting saved OPFS BYO firmware during system initialization should
+ * issue a clean hard reset so BYO ROMs take effect immediately (both diskless and drag-drop).
+ */
+export function shouldResetAfterOpfsFirmwareAutoMount(
+  systemSlug: SystemSlug,
+  mountedByoFirmwareCount: number,
+): boolean {
+  return systemSlug === "pc88" && mountedByoFirmwareCount > 0;
+}
+
+/**
+ * Human-readable capture release chord hint consistent across Toolbar, Input Mapper, and toasts.
+ */
+export function getKeyboardCaptureReleaseHint(systemSlug: SystemSlug): string {
+  return systemSlug === "pc88" ? "Shift+Esc or Ctrl+Shift+K" : "Esc";
+}
+
+/**
+ * Tracks a single-flight system-switch + runtime-init barrier so drag-and-drop media auto-switch
+ * always waits for `onReady -> initializeSystemRuntimeState` (including OPFS BYO firmware mount)
+ * before mounting media and issuing any initial hard reset.
+ */
+export class SystemInitBarrier {
+  private generation = 0;
+  private pendingPromise: Promise<void> = Promise.resolve();
+  private resolvePending: (() => void) | null = null;
+
+  get currentGeneration(): number {
+    return this.generation;
+  }
+
+  get promise(): Promise<void> {
+    return this.pendingPromise;
+  }
+
+  begin(): number {
+    this.resolvePending?.();
+    this.resolvePending = null;
+    this.generation++;
+    this.pendingPromise = new Promise<void>((resolve) => {
+      this.resolvePending = resolve;
+    });
+    return this.generation;
+  }
+
+  complete(generation: number): boolean {
+    if (generation !== this.generation) {
+      return false;
+    }
+    this.resolvePending?.();
+    this.resolvePending = null;
+    return true;
+  }
+
+  cancelAll(): void {
+    this.generation++;
+    this.resolvePending?.();
+    this.resolvePending = null;
+    this.pendingPromise = Promise.resolve();
+  }
 }
 
 export interface PsxFirmwareStatusSummary {
@@ -896,14 +995,16 @@ export type GlobalShortcutAction =
 /**
  * Resolves a host global emulator shortcut key (`keydown`).
  *
- * On systems with a KeyboardMatrix (e.g. MSX), `Space` is NEVER hijacked for Pause because
- * Space is the primary MSX action/start key; `KeyP` pauses/resumes instead while Keyboard
- * Capture is OFF.
+ * - On systems with a KeyboardMatrix (e.g. MSX / PC-8801), `Space` is NEVER hijacked for Pause
+ *   because Space is a primary action/start key; `KeyP` pauses/resumes while Capture is OFF.
+ * - On PC-8801 (`systemSlug === "pc88"`), `F5` is a gameplay passthrough key (`PC-88 F5`) and
+ *   NEVER triggers Quick-Save Slot 1 simultaneously; `F6` triggers Quick-Save Slot 1 instead.
  */
 export function resolveGlobalShortcut(
   code: string,
   hasKeyboardMatrix: boolean,
   keyboardCaptured: boolean,
+  systemSlug?: SystemSlug,
 ): GlobalShortcutAction | null {
   if (keyboardCaptured) return null;
   if (hasKeyboardMatrix) {
@@ -911,7 +1012,12 @@ export function resolveGlobalShortcut(
   } else if (code === "Space") {
     return "toggle-pause";
   }
-  if (code === "F5") return "quick-save";
+  if (code === "F5") {
+    return systemSlug === "pc88" ? null : "quick-save";
+  }
+  if (code === "F6" && systemSlug === "pc88") {
+    return "quick-save";
+  }
   if (code === "F7") return "quick-load";
   if (code === "Backspace") return "rewind";
   if (code === "Tab") return "fast-forward";

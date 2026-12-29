@@ -24,8 +24,11 @@ export interface NdsControlDispatchResult {
   readonly response?: WorkerToMainMessage;
 }
 
+export const FULL_MEDIA_READ_LIMIT_BYTES = 64 * 1024 * 1024; // 64 MiB
+
 export interface LargeMediaMountResult {
   readonly hostStreamed: boolean;
+  readonly fullBytesLoaded: boolean;
   readonly backing: BlockBackingKind;
   readonly byteLength: number;
 }
@@ -58,12 +61,26 @@ export function dispatchNdsControlMessage(
   }
 }
 
+function readDeviceRangeSync(device: SyncBlockDevice, length: number): Uint8Array {
+  const out = new Uint8Array(length);
+  let offset = 0;
+  while (offset < length) {
+    const read = device.readSync(offset, out.subarray(offset));
+    if (read <= 0) break;
+    offset += read;
+  }
+  return offset === length ? out : out.subarray(0, offset);
+}
+
 /**
- * Mounts a large (>64 MiB) synchronous block device (`FileReaderSyncBlockDevice` or OPFS
- * `OpfsSyncHandleBlockDevice`) into the Worker host block storage bridge without copying the
- * ROM into RAM. Prefers native `core.mountHostMedia(...)` (`WasmMachineBridge::mount_host_media`)
- * and falls back cleanly to a 64 KiB header sample + total byte length for cores without host
- * block imports.
+ * Mounts a synchronous block device (`FileReaderSyncBlockDevice` or OPFS
+ * `OpfsSyncHandleBlockDevice`) into the Worker host block storage bridge.
+ * - Prefers native `core.mountHostMedia(...)` (`WasmMachineBridge::mount_host_media`) for
+ *   streaming optical / >64 MiB cores without copying into RAM.
+ * - When the active core lacks `mount_host_media` (e.g. PC-8801 `.d88`/`.dsk`/`.t88`/`.cmt`
+ *   or cartridge/floppy cores <= 64 MiB), reads the FULL file bytes from the block device so
+ *   pinned OPFS images never truncate to a 64 KiB header sample.
+ * - Only falls back to a 64 KiB header sample for >64 MiB images on non-streaming mock cores.
  */
 export function mountLargeMediaDevice(
   core: CoreInstance,
@@ -77,15 +94,19 @@ export function mountLargeMediaDevice(
   const hostStreamed = Boolean(
     core.mountHostMedia?.(slotId, name, slotId, device.byteLength, writable),
   );
+  let fullBytesLoaded = false;
   if (!hostStreamed) {
-    const headerSample = new Uint8Array(Math.min(65536, device.byteLength));
-    if (headerSample.byteLength > 0) {
-      device.readSync(0, headerSample);
-    }
-    core.mountMedia(slotId, name, headerSample, device.byteLength, writable);
+    const readLen =
+      device.byteLength <= FULL_MEDIA_READ_LIMIT_BYTES
+        ? device.byteLength
+        : Math.min(65536, device.byteLength);
+    const bytes = readLen > 0 ? readDeviceRangeSync(device, readLen) : new Uint8Array(0);
+    fullBytesLoaded = bytes.byteLength === device.byteLength;
+    core.mountMedia(slotId, name, bytes, device.byteLength, writable);
   }
   return {
     hostStreamed,
+    fullBytesLoaded,
     backing: device.kind,
     byteLength: device.byteLength,
   };

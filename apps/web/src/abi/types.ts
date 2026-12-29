@@ -481,9 +481,18 @@ export const PC88_FIRMWARE_KEYS = [
   "pc88-n88-1",
   "pc88-n88-2",
   "pc88-n88-3",
+  "pc88-n80",
   "pc88-disk",
   "pc88-kanji",
+  "pc88-kanji2",
 ] as const;
+
+export interface Pc88DiskSlotInfo {
+  readonly slotId: number;
+  readonly diskCount: number;
+  readonly currentDisk: number;
+  readonly diskNames: readonly string[];
+}
 
 export type Pc88MachineProfile = "mk2sr" | "ma";
 
@@ -996,6 +1005,8 @@ export interface CoreInstance {
   getPsxControllerMode?(): PsxControllerMode;
   setPc88Profile?(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void;
   getPc88Config?(): Pc88RuntimeConfig;
+  getPc88DiskInfo?(slotId: number): Pc88DiskSlotInfo | null;
+  selectPc88Disk?(slotId: number, diskIndex: number): Pc88DiskSlotInfo | null;
   setMdRegion?(region: MdRegion): void;
   getMdRegion?(): MdRegion;
   setMdPadMode?(mode: MdPadMode): void;

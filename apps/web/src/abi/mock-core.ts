@@ -24,6 +24,7 @@ import {
   packGbBatteryAndRtc,
   unpackGbBatteryAndRtc,
   validateGbBootRomBytes,
+  validatePc88FirmwareBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
   validateSmsFirmwareBytes,
@@ -156,6 +157,7 @@ import {
   type MsxRegion,
   type Nds3dScale,
   type Pc88BootMode,
+  type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
   type PceHardwareProfile,
@@ -251,6 +253,42 @@ export function smsProfileDisplayName(profile: SmsProfile): string {
 
 /** Standard 24-byte ASCII signature for PC-8801 `.t88` tape container images. */
 export const PC88_T88_HEADER_PREFIX = "PC-8801 Tape Image(T88)";
+
+/**
+ * Clean-room parser for single or concatenated multi-disk `.d88` / `.d77` container headers:
+ * extracts each sub-disk's 17-byte NUL-terminated ASCII name by walking `disk_size` (`u32 LE` at
+ * offset `0x1C`) through the archive. Falls back to `[""]` for non-D88 raw `.dsk` images.
+ */
+export function parsePc88D88DiskNames(bytes: Uint8Array): string[] {
+  if (bytes.byteLength === 0) return [];
+  if (bytes.byteLength < 0x20) return [""];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const names: string[] = [];
+  let offset = 0;
+
+  while (offset + 0x20 <= bytes.byteLength) {
+    const diskSize = view.getUint32(offset + 0x1c, true);
+    if (diskSize < 0x20 || offset + diskSize > bytes.byteLength) {
+      break;
+    }
+    let name = "";
+    for (let i = 0; i < 17; i++) {
+      const ch = bytes[offset + i]!;
+      if (ch === 0) break;
+      if (ch >= 0x20 && ch <= 0x7e) {
+        name += String.fromCharCode(ch);
+      }
+    }
+    names.push(name.trim());
+    offset += diskSize;
+    if (names.length >= 64) break;
+  }
+
+  if (names.length > 0 && offset === bytes.byteLength) {
+    return names;
+  }
+  return [""];
+}
 
 /**
  * Clean-room PC-8801 `.t88` / `.cmt` tape block indexer:
@@ -1189,8 +1227,8 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
             label: "CRT Display",
             maxWidth: PC88_DISPLAY_WIDTH,
             maxHeight: PC88_DISPLAY_HEIGHT,
-            parNum: 1,
-            parDen: 1,
+            parNum: 5,
+            parDen: 6,
             aspectNum: 4,
             aspectDen: 3,
             touchCapable: false,
@@ -1301,20 +1339,38 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
           },
           {
             slotId: 5,
+            key: "pc88-n80",
+            label: "N-BASIC ROM (32 KiB · N-Mode)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 32768,
+            category: "bios",
+          },
+          {
+            slotId: 6,
             key: "pc88-disk",
-            label: "Sub-CPU Disk BIOS ROM",
+            label: "Sub-CPU Disk BIOS ROM (2 KiB or 8 KiB)",
             required: false,
             hleAvailable: true,
             expectedSizeBytes: 2048,
             category: "bios",
           },
           {
-            slotId: 6,
+            slotId: 7,
             key: "pc88-kanji",
-            label: "Kanji ROM Lv1+Lv2",
+            label: "Kanji ROM Lv1 (128 KiB) or Combined Lv1+Lv2 (256 KiB)",
             required: false,
             hleAvailable: true,
-            expectedSizeBytes: 262144,
+            expectedSizeBytes: 131072,
+            category: "extension",
+          },
+          {
+            slotId: 8,
+            key: "pc88-kanji2",
+            label: "Kanji ROM Lv2 (128 KiB · Split from Lv1)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: 131072,
             category: "extension",
           },
         ],
@@ -1570,6 +1626,7 @@ export class MockCore implements CoreInstance {
   private psxVideoOptions: PsxVideoOptions = { ...DEFAULT_PSX_VIDEO_OPTIONS };
   private psxControllerMode: PsxControllerMode = "dualshock";
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
+  private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
   private psxDiscSwapCount = 0;
   private psxLeftAnalogX = 0;
   private psxLeftAnalogY = 0;
@@ -1714,6 +1771,12 @@ export class MockCore implements CoreInstance {
       this.cassetteBlocks = parsePc88TapeBlockOffsets(copy);
       this.cassetteBlockIndex = 0;
       this.cassetteMotorOn = false;
+    } else if (
+      this.descriptor.slug === "pc88" &&
+      (slotId === PC88_MEDIA_SLOT.DRIVE_1 || slotId === PC88_MEDIA_SLOT.DRIVE_2)
+    ) {
+      const diskNames = parsePc88D88DiskNames(copy);
+      this.pc88DiskSlots.set(slotId, { diskNames, currentDisk: 0 });
     }
 
     if (
@@ -1828,6 +1891,12 @@ export class MockCore implements CoreInstance {
       this.cassetteBlockIndex = 0;
       this.cassetteMotorOn = false;
     }
+    if (
+      this.descriptor.slug === "pc88" &&
+      (slotId === PC88_MEDIA_SLOT.DRIVE_1 || slotId === PC88_MEDIA_SLOT.DRIVE_2)
+    ) {
+      this.pc88DiskSlots.delete(slotId);
+    }
     if (this.descriptor.slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) {
       this.pceBram = createFormattedPceBram();
       this.batteryDirty = false;
@@ -1875,6 +1944,11 @@ export class MockCore implements CoreInstance {
       const check = validatePceSysCardBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid PCE firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "pc88") {
+      const check = validatePc88FirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid PC-8801 firmware '${slotKey}'`);
       }
     } else if (this.descriptor.slug === "sms") {
       const check = validateSmsFirmwareBytes(slotKey, bytes);
@@ -2132,6 +2206,41 @@ export class MockCore implements CoreInstance {
 
   getPc88Config(): Pc88RuntimeConfig {
     return { ...this.pc88Config };
+  }
+
+  getPc88DiskInfo(slotId: number): Pc88DiskSlotInfo | null {
+    if (this.descriptor.slug !== "pc88") return null;
+    if (slotId !== PC88_MEDIA_SLOT.DRIVE_1 && slotId !== PC88_MEDIA_SLOT.DRIVE_2) {
+      return null;
+    }
+    const entry = this.pc88DiskSlots.get(slotId);
+    if (!entry || entry.diskNames.length === 0) {
+      return { slotId, diskCount: 0, currentDisk: 0, diskNames: [] };
+    }
+    return {
+      slotId,
+      diskCount: entry.diskNames.length,
+      currentDisk: entry.currentDisk,
+      diskNames: [...entry.diskNames],
+    };
+  }
+
+  selectPc88Disk(slotId: number, diskIndex: number): Pc88DiskSlotInfo | null {
+    if (this.descriptor.slug !== "pc88") return null;
+    if (slotId !== PC88_MEDIA_SLOT.DRIVE_1 && slotId !== PC88_MEDIA_SLOT.DRIVE_2) {
+      return null;
+    }
+    const entry = this.pc88DiskSlots.get(slotId);
+    if (!entry || entry.diskNames.length === 0) {
+      return { slotId, diskCount: 0, currentDisk: 0, diskNames: [] };
+    }
+    entry.currentDisk = Math.max(0, Math.min(entry.diskNames.length - 1, diskIndex | 0));
+    return {
+      slotId,
+      diskCount: entry.diskNames.length,
+      currentDisk: entry.currentDisk,
+      diskNames: [...entry.diskNames],
+    };
   }
 
   swapPsxDisc(name: string, bytes: Uint8Array, totalSize?: number): void {
@@ -3041,6 +3150,43 @@ export class MockCore implements CoreInstance {
     this.p2X = view.getUint16(8, true) % this.width;
     this.p2Y = view.getUint16(10, true) % this.height;
     this.wram.set(container.payload.subarray(12, 12 + this.wram.length));
+    this.renderCurrentSurface(0, 0);
+  }
+
+  private renderCurrentSurface(p1: number, p2: number): void {
+    if (this.descriptor.slug === "gb") {
+      this.renderGbScreen(p1);
+    } else if (this.descriptor.slug === "pce") {
+      this.renderPceScreen(
+        this.pceLastEffectiveButtons[0],
+        this.pceLastEffectiveButtons[1],
+        this.pceLastEffectiveButtons[2],
+        this.pceLastEffectiveButtons[3],
+      );
+    } else if (this.descriptor.slug === "pc88") {
+      this.renderPc88Screen(p1);
+    } else if (this.descriptor.slug === "md") {
+      this.renderMdScreen(
+        this.mdLastEffectiveButtons[0],
+        this.mdLastEffectiveButtons[1],
+        this.mdLastEffectiveButtons[2],
+        this.mdLastEffectiveButtons[3],
+      );
+    } else if (this.descriptor.slug === "sms") {
+      this.renderSmsScreen(p1, p2);
+    } else {
+      this.renderTestPattern(p1, p2);
+      if (this.descriptor.slug === "nds") {
+        this.renderNdsSecondaryScreen(p1);
+        this.emitNds3dCommands();
+      } else if (this.descriptor.slug === "psp") {
+        this.renderPspHudOverlay(p1);
+        this.emitPspGuCommands();
+      } else if (this.descriptor.slug === "psx") {
+        this.renderPsxHudOverlay(p1);
+        this.emitPsx3dCommands();
+      }
+    }
   }
 
   dispose(): void {

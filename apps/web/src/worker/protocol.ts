@@ -24,6 +24,7 @@ import type {
   Nds3dScale,
   NdsRuntimeConfig,
   Pc88BootMode,
+  Pc88DiskSlotInfo,
   Pc88MachineProfile,
   Pc88RuntimeConfig,
   PceHardwareProfile,
@@ -98,6 +99,7 @@ export type MainToWorkerMessage =
       mode: Pc88BootMode;
       scanlines200: boolean;
     }
+  | { type: "pc88-select-disk"; slotId: number; diskIndex: number }
   | { type: "set-snes-region"; region: SnesRegion }
   | { type: "set-snes-video-options"; options: SnesVideoOptions }
   | { type: "set-snes-mouse-port"; port: SnesMousePort }
@@ -269,6 +271,11 @@ export type WorkerToMainMessage =
       displayName: string;
       nativeFpsNum: number;
       nativeFpsDen: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "pc88-disk-info";
+      info: Pc88DiskSlotInfo;
     }
   | {
       type: "snes-region-updated";

@@ -38,6 +38,7 @@ import {
 import type { FlushStatus } from "../../storage/debounced-flush.js";
 import {
   classifyFirmwareSlotStatus,
+  getPc88FirmwareSlotHint,
   type OpfsQuotaInfo,
   type StoredFileMeta,
   type VirtualMs0Snapshot,
@@ -47,6 +48,7 @@ import {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPc88FirmwareStatus,
+  formatPc88SubDiskOptionLabel,
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
@@ -63,6 +65,9 @@ export interface MountedMediaSlotInfo {
   readonly sizeBytes: number;
   readonly writable: boolean;
   readonly dirty: boolean;
+  readonly diskCount?: number;
+  readonly currentDisk?: number;
+  readonly diskNames?: readonly string[];
 }
 
 export interface StoragePanelState {
@@ -185,7 +190,10 @@ export class WmulStoragePanelElement extends HTMLElement {
       ? formatPceFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const pc88FwStatus = isPc88
-      ? formatPc88FirmwareStatus(this.state.installedFirmwareKeys)
+      ? formatPc88FirmwareStatus(
+          this.state.installedFirmwareKeys,
+          this.state.installedFirmwareSizes,
+        )
       : null;
     const smsFwStatus = isSms
       ? formatSmsFirmwareStatus(this.state.installedFirmwareKeys)
@@ -588,6 +596,33 @@ export class WmulStoragePanelElement extends HTMLElement {
                   `
                   : "";
 
+              const isPc88FloppySlot =
+                isPc88 &&
+                (slot.slotId === PC88_MEDIA_SLOT.DRIVE_1 || slot.slotId === PC88_MEDIA_SLOT.DRIVE_2);
+              const diskCount = mounted?.diskCount ?? 0;
+              const currentDisk = mounted?.currentDisk ?? 0;
+              const diskNames = mounted?.diskNames ?? [];
+              const pc88DiskSelector =
+                isPc88FloppySlot && mounted && diskCount > 1
+                  ? `
+                    <div class="wmul-cas-bar" data-el="pc88-disk-selector" data-pc88-disk-slot="${slot.slotId}">
+                      <span class="wmul-hint">
+                        Multi-Disk Archive <strong>${currentDisk + 1} / ${diskCount}</strong>
+                      </span>
+                      <select
+                        class="wmul-select"
+                        data-pc88-select-disk="${slot.slotId}"
+                        aria-label="${escapeHtml(slot.label)} Sub-Disk"
+                      >
+                        ${Array.from({ length: diskCount }, (_, idx) => {
+                          const label = formatPc88SubDiskOptionLabel(idx, diskNames[idx]);
+                          return `<option value="${idx}" ${idx === currentDisk ? "selected" : ""}>${escapeHtml(label)}</option>`;
+                        }).join("")}
+                      </select>
+                    </div>
+                  `
+                  : "";
+
               return `
                 <div class="wmul-slot-card" data-media-slot="${slot.slotId}">
                   <div class="wmul-slot-row wmul-slot-row--bare">
@@ -612,6 +647,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                       }
                     </div>
                   </div>
+                  ${pc88DiskSelector}
                   ${casControls}
                 </div>
               `;
@@ -647,7 +683,7 @@ export class WmulStoragePanelElement extends HTMLElement {
               <div class="wmul-slot-row">
                 <div><strong>${escapeHtml(p.name)}</strong> <span class="wmul-hint">${fmtBytes(p.sizeBytes)}</span></div>
                 <div class="wmul-row">
-                  <button type="button" class="wmul-btn" data-pin-mount="${escapeHtml(p.key)}" data-pin-name="${escapeHtml(p.name)}">Boot</button>
+                  <button type="button" class="wmul-btn" data-pin-mount="${escapeHtml(p.key)}" data-pin-name="${escapeHtml(p.name)}" data-pin-size="${p.sizeBytes}">Boot</button>
                   <button type="button" class="wmul-btn wmul-btn--danger" data-pin-evict="${escapeHtml(p.key)}">Evict</button>
                 </div>
               </div>
@@ -752,9 +788,12 @@ export class WmulStoragePanelElement extends HTMLElement {
               const installed = this.state.installedFirmwareKeys.has(fw.key);
               const size = this.state.installedFirmwareSizes.get(fw.key);
               const status = classifyFirmwareSlotStatus(fw, installed);
-              const expectedHint = fw.expectedSizeBytes
-                ? ` · ${fmtBytes(fw.expectedSizeBytes)}`
-                : "";
+              const pc88Hint = isPc88 ? getPc88FirmwareSlotHint(fw.key) : undefined;
+              const expectedHint = pc88Hint
+                ? ` · ${pc88Hint}`
+                : fw.expectedSizeBytes
+                  ? ` · ${fmtBytes(fw.expectedSizeBytes)}`
+                  : "";
               return `
                 <div class="wmul-slot-row" data-fw-slot="${escapeHtml(fw.key)}">
                   <div class="wmul-slot-meta">
@@ -962,6 +1001,16 @@ export class WmulStoragePanelElement extends HTMLElement {
       );
     });
 
+    this.querySelectorAll<HTMLSelectElement>("[data-pc88-select-disk]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const slotId = Number(sel.dataset.pc88SelectDisk);
+        const diskIndex = Number(sel.value);
+        if (!Number.isNaN(slotId) && !Number.isNaN(diskIndex)) {
+          this.emit("wmul:pc88-select-disk", { slotId, diskIndex });
+        }
+      });
+    });
+
     this.querySelectorAll<HTMLButtonElement>("[data-cas-action]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const action = btn.dataset.casAction as "rewind" | "fast-forward";
@@ -1006,6 +1055,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         this.emit("wmul:pin-mount", {
           key: btn.dataset.pinMount,
           name: btn.dataset.pinName,
+          sizeBytes: Number(btn.dataset.pinSize ?? 0) || 0,
         }),
       );
     });

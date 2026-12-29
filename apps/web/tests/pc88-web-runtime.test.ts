@@ -28,6 +28,7 @@ import {
 import {
   createSystemDescriptor,
   MockCore,
+  parsePc88D88DiskNames,
   parsePc88TapeBlockOffsets,
   PC88_T88_HEADER_PREFIX,
 } from "../src/abi/mock-core.js";
@@ -74,20 +75,37 @@ import {
   computeDisplayViewport,
   createCalibrationForSystem,
 } from "../src/renderer/calibration.js";
+import {
+  OpfsSyncHandleBlockDevice,
+  WorkerBlockStorageBridge,
+} from "../src/storage/block-storage.js";
 import { DebouncedFlushController } from "../src/storage/debounced-flush.js";
-import { classifyFirmwareSlotStatus, OpfsStore } from "../src/storage/opfs-store.js";
+import {
+  classifyFirmwareSlotStatus,
+  getPc88FirmwareSlotHint,
+  OpfsStore,
+  validatePc88FirmwareBytes,
+} from "../src/storage/opfs-store.js";
 import {
   formatPc88FirmwareStatus,
+  formatPc88SubDiskOptionLabel,
+  getKeyboardCaptureReleaseHint,
+  isIdleWaitingForMedia,
   PC88_CONFIG_STORAGE_KEY,
   PC88_HLE_DEFAULT_BADGE,
   resolveGlobalShortcut,
   resolvePc88RuntimeConfig,
   shouldHardResetOnMediaMount,
+  shouldResetAfterOpfsFirmwareAutoMount,
+  SystemInitBarrier,
 } from "../src/ui/shell-policy.js";
+import { mountLargeMediaDevice } from "../src/worker/nds-control.js";
 import {
   dispatchPc88ControlMessage,
+  executeCoreRewindStep,
   getPc88RuntimeConfig,
   normalizePc88RuntimeConfig,
+  queryPc88DiskInfo,
 } from "../src/worker/pc88-control.js";
 
 function makeBasePc88Bridge(
@@ -183,7 +201,7 @@ function makeSyntheticT88(dataChunkLengths: readonly number[]): Uint8Array {
   return out;
 }
 
-test("PC-8801 SystemId (= 10), Descriptor (640x400 4:3, 55.42 Hz, 3 media + 7 firmware slots) & package.json invariants", () => {
+test("PC-8801 SystemId (= 10), Descriptor (640x400 4:3, 5:6 PAR, 55.42 Hz, 3 media + 9 firmware slots) & package.json invariants", () => {
   assert.equal(SystemId.Pc88, 10);
   assert.equal(systemSlugFromId(SystemId.Pc88), "pc88");
   assert.equal(systemIdFromSlug("pc88"), SystemId.Pc88);
@@ -200,19 +218,20 @@ test("PC-8801 SystemId (= 10), Descriptor (640x400 4:3, 55.42 Hz, 3 media + 7 fi
   assert.equal(desc.supportsSaveState, true);
   assert.equal(desc.defaultRewindStride, 1);
 
-  // Single 640x400 display (4:3 DAR, 1:1 PAR, non-touch)
+  // Single 640x400 display (4:3 DAR, 5:6 PAR, non-touch)
   assert.equal(desc.displays.length, 1);
   assert.deepEqual(desc.displays[0], {
     id: 0,
     label: "CRT Display",
     maxWidth: 640,
     maxHeight: 400,
-    parNum: 1,
-    parDen: 1,
+    parNum: 5,
+    parDen: 6,
     aspectNum: 4,
     aspectDen: 3,
     touchCapable: false,
   });
+  assert.ok(Math.abs((640 * (5 / 6)) / 400 - 4 / 3) < 1e-9);
 
   // Input ports: OPN Joypad + 12x8 PC-8801 Keyboard (intl/jis) + 2-button Bus Mouse
   assert.equal(desc.inputPorts.length, 3);
@@ -269,15 +288,17 @@ test("PC-8801 SystemId (= 10), Descriptor (640x400 4:3, 55.42 Hz, 3 media + 7 fi
     ],
   );
 
-  // Exact locked 7 optional Firmware Slots (all hleAvailable: true, required: false)
+  // Exact locked 9 optional Firmware Slots (all hleAvailable: true, required: false)
   assert.deepEqual(PC88_FIRMWARE_KEYS, [
     "pc88-n88",
     "pc88-n88-0",
     "pc88-n88-1",
     "pc88-n88-2",
     "pc88-n88-3",
+    "pc88-n80",
     "pc88-disk",
     "pc88-kanji",
+    "pc88-kanji2",
   ]);
   assert.deepEqual(
     desc.firmwareSlots.map((f) => ({
@@ -337,19 +358,37 @@ test("PC-8801 SystemId (= 10), Descriptor (640x400 4:3, 55.42 Hz, 3 media + 7 fi
       },
       {
         slotId: 5,
+        key: "pc88-n80",
+        label: "N-BASIC ROM (32 KiB · N-Mode)",
+        category: "bios",
+        expectedSizeBytes: 32768,
+        hleAvailable: true,
+        required: false,
+      },
+      {
+        slotId: 6,
         key: "pc88-disk",
-        label: "Sub-CPU Disk BIOS ROM",
+        label: "Sub-CPU Disk BIOS ROM (2 KiB or 8 KiB)",
         category: "bios",
         expectedSizeBytes: 2048,
         hleAvailable: true,
         required: false,
       },
       {
-        slotId: 6,
+        slotId: 7,
         key: "pc88-kanji",
-        label: "Kanji ROM Lv1+Lv2",
+        label: "Kanji ROM Lv1 (128 KiB) or Combined Lv1+Lv2 (256 KiB)",
         category: "extension",
-        expectedSizeBytes: 262144,
+        expectedSizeBytes: 131072,
+        hleAvailable: true,
+        required: false,
+      },
+      {
+        slotId: 8,
+        key: "pc88-kanji2",
+        label: "Kanji ROM Lv2 (128 KiB · Split from Lv1)",
+        category: "extension",
+        expectedSizeBytes: 131072,
         hleAvailable: true,
         required: false,
       },
@@ -618,7 +657,8 @@ test("InputManager integrates PC-8801 passthrough, Capture mode, JIS layout, and
   msxMgr.setDescriptor(createSystemDescriptor("pc88"));
   assert.equal(msxMgr.getKeyboardLayout(), "intl");
 
-  // attachKeyboard toggles capture on Ctrl+Shift+K, releases on Escape, and prevents default on PC-88 passthrough/matrix keys
+  // attachKeyboard toggles capture on Ctrl+Shift+K, sends unshifted PC-88 ESC on plain Escape
+  // during Capture, and releases capture cleanly on Shift+Escape (P1-2)
   const listeners = new Map<string, Array<(ev: unknown) => void>>();
   const fakeWindow = {
     addEventListener(type: string, fn: (ev: unknown) => void) {
@@ -650,8 +690,20 @@ test("InputManager integrates PC-8801 passthrough, Capture mode, JIS layout, and
   assert.equal(attachMgr.isKeyboardCaptured(), true);
   assert.equal(fireKeyDown({ code: "PageUp" }), true, "PC-88 matrix ROLL UP prevents default when Capture ON");
   assert.equal(isMatrixKeyPressedInFrame(unpackInputFrame(attachMgr.samplePacked([])), 11, 0), true);
-  assert.equal(fireKeyDown({ code: "Escape" }), true);
-  assert.equal(attachMgr.isKeyboardCaptured(), false);
+
+  // Plain Escape during PC-88 Capture sends unshifted PC-88 ESC (Row 9 Col 7, SHIFT bit = 0)
+  assert.equal(fireKeyDown({ code: "Escape", shiftKey: false }), true);
+  assert.equal(attachMgr.isKeyboardCaptured(), true, "Plain Escape must not exit PC-88 Keyboard Capture");
+  const escFrame = unpackInputFrame(attachMgr.samplePacked([]));
+  assert.equal(isMatrixKeyPressedInFrame(escFrame, 9, 7), true, "Unshifted PC-88 ESC (Row 9 Col 7) asserted");
+  assert.equal(isMatrixKeyPressedInFrame(escFrame, 8, 6), false, "SHIFT bit must NOT be asserted with plain Escape");
+
+  // Shift+Escape releases Keyboard Capture cleanly and clears pressed keys
+  assert.equal(fireKeyDown({ code: "Escape", shiftKey: true }), true);
+  assert.equal(attachMgr.isKeyboardCaptured(), false, "Shift+Escape releases PC-88 Keyboard Capture");
+  const clearedFrame = unpackInputFrame(attachMgr.samplePacked([]));
+  assert.equal(isMatrixKeyPressedInFrame(clearedFrame, 9, 7), false);
+  assert.equal(isMatrixKeyPressedInFrame(clearedFrame, 8, 6), false);
   unbind();
 });
 
@@ -864,14 +916,27 @@ test("WasmHybridCore('pc88') forwards set_pc88_profile, cassette transport, .d88
   assert.equal(hybrid.cassetteControl("rewind").blockIndex, 0);
   assert.deepEqual(casActions, ["ff", "seek:3", "rewind"]);
 
-  // BYO firmware mount & clear forwarding
+  // BYO firmware mount (exact validated sizes across all 9 slots) & clear forwarding
+  const validSizeByKey: Record<string, number> = {
+    "pc88-n88": 32768,
+    "pc88-n88-0": 8192,
+    "pc88-n88-1": 8192,
+    "pc88-n88-2": 8192,
+    "pc88-n88-3": 8192,
+    "pc88-n80": 32768,
+    "pc88-disk": 2048,
+    "pc88-kanji": 131072,
+    "pc88-kanji2": 131072,
+  };
   for (const key of PC88_FIRMWARE_KEYS) {
-    hybrid.mountFirmware(key, new Uint8Array(64));
+    hybrid.mountFirmware(key, new Uint8Array(validSizeByKey[key]!));
   }
   hybrid.clearFirmware("pc88-n88");
+  hybrid.clearFirmware("pc88-n80");
   hybrid.clearFirmware("pc88-kanji");
+  hybrid.clearFirmware("pc88-kanji2");
   assert.deepEqual(mountedFw, [...PC88_FIRMWARE_KEYS]);
-  assert.deepEqual(clearedFw, ["pc88-n88", "pc88-kanji"]);
+  assert.deepEqual(clearedFw, ["pc88-n88", "pc88-n80", "pc88-kanji", "pc88-kanji2"]);
 });
 
 test("MockCore('pc88') renders 640x400 analog palette + 200-line scanlines, SaveState/Rewind/WMOV, .d88 dirty flush & .t88/.cmt cassette", async () => {
@@ -1038,4 +1103,548 @@ test("MockCore('pc88') renders 640x400 analog palette + 200-line scanlines, Save
   const vp200 = computeDisplayViewport(1280, 720, 640, 200, pc88Cal);
   assert.deepEqual(vp400, vp200);
   assert.ok(Math.abs(vp400.width / vp400.height - 4 / 3) < 0.01);
+});
+
+function makeSyntheticMultiDiskD88(diskNames: readonly string[], diskSize = 688): Uint8Array {
+  const total = diskNames.length * diskSize;
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  for (let idx = 0; idx < diskNames.length; idx++) {
+    const base = idx * diskSize;
+    const name = diskNames[idx] ?? "";
+    for (let i = 0; i < Math.min(16, name.length); i++) {
+      out[base + i] = name.charCodeAt(i) & 0x7f;
+    }
+    out[base + 0x1b] = 0x00; // 2D floppy media type
+    view.setUint32(base + 0x1c, diskSize, true);
+  }
+  return out;
+}
+
+test("P0-1 regression: stride-1 2D rewind immediately refreshes framebuffer on both WasmHybridCore and MockCore", () => {
+  // 1. Native-rewind WasmHybridCore when Rust bridge updates video0 directly during rewind_frames()
+  const memory = new WebAssembly.Memory({ initial: 32, maximum: 40 });
+  const videoPtr = 16384;
+  const frameLen = PC88_DISPLAY_WIDTH * PC88_DISPLAY_HEIGHT * 4;
+  let currentFrame = 0;
+  let rewindMemBytes = 0;
+  let video0Updated = true;
+  const writeFramePixelTag = (tag: number): void => {
+    const view = new Uint8Array(memory.buffer, videoPtr, frameLen);
+    view[0] = tag & 0xff;
+    view[1] = (tag * 3) & 0xff;
+    view[2] = 0x80;
+    view[3] = 0xff;
+  };
+
+  const bridgeNative = makeBasePc88Bridge({
+    video_buffer_ptr: () => videoPtr,
+    video_buffer_len: () => frameLen,
+    frame_number: () => BigInt(currentFrame),
+    rewind_memory_bytes: () => rewindMemBytes,
+    last_frame_summary_json: () => JSON.stringify({ video0_updated: video0Updated }),
+    run_frame: (_drc, present) => {
+      currentFrame++;
+      rewindMemBytes = currentFrame * 512;
+      if (present) writeFramePixelTag(currentFrame);
+      return 867;
+    },
+    rewind_frames: (count) => {
+      currentFrame = Math.max(0, currentFrame - count);
+      video0Updated = true;
+      writeFramePixelTag(currentFrame);
+      return BigInt(currentFrame);
+    },
+  });
+
+  const hybridNative = new WasmHybridCore("pc88", memory, bridgeNative);
+  const neutral = new Uint8Array(INPUT_FRAME_BYTES);
+  const hostRewind = new RewindBuffer(4, 1);
+
+  for (let i = 0; i < 10; i++) {
+    hybridNative.runFrame(neutral);
+  }
+  assert.equal(hybridNative.getVideoSurface(0).pixels[0], 10);
+
+  const step1 = executeCoreRewindStep(hybridNative, hostRewind, 3);
+  assert.equal(step1.ok, true);
+  assert.equal(step1.landedFrame, 7);
+  assert.equal(step1.surface?.pixels[0], 7, "Refreshed framebuffer must show frame 7 immediately");
+
+  // 2. Defensive stride-1 fallback when bridge rewind_frames() leaves video0_updated === false
+  let staleFrame = 0;
+  let staleRewindBytes = 0;
+  let staleVideoUpdated = true;
+  let runFrameCallsAfterRewind = 0;
+  const bridgeStale = makeBasePc88Bridge({
+    video_buffer_ptr: () => videoPtr,
+    video_buffer_len: () => frameLen,
+    frame_number: () => BigInt(staleFrame),
+    rewind_memory_bytes: () => staleRewindBytes,
+    last_frame_summary_json: () => JSON.stringify({ video0_updated: staleVideoUpdated }),
+    run_frame: (_drc, present) => {
+      staleFrame++;
+      staleRewindBytes = staleFrame * 512;
+      staleVideoUpdated = present;
+      if (present) writeFramePixelTag(staleFrame);
+      if (runFrameCallsAfterRewind >= 0) runFrameCallsAfterRewind++;
+      return 867;
+    },
+    rewind_frames: (count) => {
+      staleFrame = Math.max(0, staleFrame - count);
+      staleVideoUpdated = false; // Simulate stale stride-1 framebuffer
+      return BigInt(staleFrame);
+    },
+  });
+
+  const hybridStale = new WasmHybridCore("pc88", memory, bridgeStale);
+  for (let i = 0; i < 10; i++) {
+    hybridStale.runFrame(neutral);
+  }
+  runFrameCallsAfterRewind = 0;
+  assert.equal(hybridStale.getVideoSurface(0).pixels[0], 10);
+
+  const stepFallback = executeCoreRewindStep(hybridStale, hostRewind, 4);
+  assert.equal(stepFallback.ok, true);
+  assert.equal(stepFallback.landedFrame, 6, "Fallback must land back on exact target frame 6");
+  assert.equal(runFrameCallsAfterRewind, 1, "Fallback replays exactly 1 presented frame");
+  assert.equal(
+    stepFallback.surface?.pixels[0],
+    6,
+    "Fallback refreshes video_buffer_ptr(0) instead of freezing on frame 10",
+  );
+
+  // 3. MockCore rewind via RewindBuffer + loadState immediately re-renders restored frame surface
+  const mock = new MockCore("pc88");
+  const mockRw = new RewindBuffer(8, 1);
+
+  const snapshots: Uint8Array[] = [];
+  for (let i = 0; i < 6; i++) {
+    mock.runFrame(neutral);
+    snapshots.push(new Uint8Array(mock.getVideoSurface(0).pixels));
+    mockRw.push(mock.saveState());
+  }
+  const latestPixels = new Uint8Array(mock.getVideoSurface(0).pixels);
+  const mockStep = executeCoreRewindStep(mock, mockRw, 3);
+  assert.equal(mockStep.ok, true);
+  assert.ok(mockStep.surface);
+  assert.ok(
+    mockStep.surface.pixels.some((b, i) => b !== latestPixels[i]),
+    "MockCore rewind surface must refresh away from forward frame",
+  );
+  assert.deepEqual(
+    mockStep.surface.pixels,
+    snapshots[2],
+    "MockCore rewind surface must match restored frame pixels immediately",
+  );
+});
+
+test("P0-2 regression: isIdleWaitingForMedia allows diskless PC-8801 & MSX boot with live WASM", () => {
+  const pc88Desc = createSystemDescriptor("pc88");
+  const msxDesc = createSystemDescriptor("msx");
+  const nesDesc = createSystemDescriptor("nes");
+  const snesDesc = createSystemDescriptor("snes");
+  const gbDesc = createSystemDescriptor("gb");
+  const gbaDesc = createSystemDescriptor("gba");
+  const ndsDesc = createSystemDescriptor("nds");
+  const pspDesc = createSystemDescriptor("psp");
+  const psxDesc = createSystemDescriptor("psx");
+
+  // Live WASM + no mounted media: PC-8801 & MSX boot diskless immediately (NOT blocked)
+  assert.equal(isIdleWaitingForMedia(false, false, pc88Desc), false);
+  assert.equal(isIdleWaitingForMedia(false, false, msxDesc), false);
+
+  // Live WASM + no mounted media: systems with required: true slots wait for media
+  for (const desc of [nesDesc, snesDesc, gbDesc, gbaDesc, ndsDesc, pspDesc, psxDesc]) {
+    assert.equal(
+      isIdleWaitingForMedia(false, false, desc),
+      true,
+      `${desc.slug} should wait behind empty-media overlay until required media is mounted`,
+    );
+    assert.equal(isIdleWaitingForMedia(false, true, desc), false);
+    assert.equal(isIdleWaitingForMedia(true, false, desc), false);
+  }
+});
+
+test("P0-3 regression: pinned OPFS .d88/.dsk/.t88/.cmt loads full bytes on non-streaming cores & wmul:pin-mount records slot + auto-reset", () => {
+  // Build a realistic 348,832-byte 2D .d88 floppy image (> 64 KiB!)
+  const fullSize = 348832;
+  const fullD88 = new Uint8Array(fullSize);
+  const view = new DataView(fullD88.buffer);
+  view.setUint32(0x1c, fullSize, true);
+  fullD88[0x1b] = 0x00;
+  fullD88[fullSize - 1] = 0xa7;
+  fullD88[70000] = 0x5d;
+
+  const fakeSyncHandle = {
+    getSize: () => fullD88.byteLength,
+    read: (buf: ArrayBufferView, opts?: { at?: number }) => {
+      const at = opts?.at ?? 0;
+      const dst = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      // Simulate chunked sync handle reads (max 32 KiB per call) to exercise full read loop
+      const count = Math.min(32768, dst.byteLength, Math.max(0, fullD88.byteLength - at));
+      dst.set(fullD88.subarray(at, at + count), 0);
+      return count;
+    },
+    write: () => 0,
+    flush: () => {},
+    close: () => {},
+  } as unknown as FileSystemSyncAccessHandle;
+
+  const memory = new WebAssembly.Memory({ initial: 32, maximum: 40 });
+  const receivedBytes: Array<{ slotId: number; bytes: Uint8Array; writable: boolean }> = [];
+  // WasmulatorPc88 bridge intentionally omits mount_host_media
+  const pc88Hybrid = new WasmHybridCore(
+    "pc88",
+    memory,
+    makeBasePc88Bridge({
+      mount_media: (slotId, bytes, writable) => {
+        receivedBytes.push({ slotId, bytes: new Uint8Array(bytes), writable });
+      },
+    }),
+  );
+
+  const blockBridge = new WorkerBlockStorageBridge();
+  const pinnedDev = new OpfsSyncHandleBlockDevice("boot-disk.d88", fakeSyncHandle, true);
+  const mounted = mountLargeMediaDevice(
+    pc88Hybrid,
+    blockBridge,
+    PC88_MEDIA_SLOT.DRIVE_1,
+    "boot-disk.d88",
+    pinnedDev,
+    true,
+  );
+
+  assert.equal(mounted.hostStreamed, false);
+  assert.equal(mounted.fullBytesLoaded, true);
+  assert.equal(mounted.backing, "opfs-sync-handle");
+  assert.equal(mounted.byteLength, fullSize);
+  assert.equal(receivedBytes.length, 1);
+  assert.equal(
+    receivedBytes[0]!.bytes.byteLength,
+    fullSize,
+    "Pinned .d88 MUST NOT truncate to 65,536 bytes when mount_host_media is absent",
+  );
+  assert.equal(receivedBytes[0]!.bytes[70000], 0x5d);
+  assert.equal(receivedBytes[0]!.bytes[fullSize - 1], 0xa7);
+  assert.equal(receivedBytes[0]!.writable, true);
+  blockBridge.dispose();
+
+  // Verify app-shell.ts wires wmul:pin-mount -> mountPinnedMediaEntry with mountedSlots.set + Drive 1 auto-reset
+  const appShellSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/ui/app-shell.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  assert.ok(appShellSrc.includes("mountPinnedMediaEntry("));
+  assert.ok(appShellSrc.includes("shouldHardResetOnMediaMount("));
+  assert.ok(appShellSrc.includes("this.mountedSlots.set(targetSlot,"));
+});
+
+test("P1-1 regression: WasmHybridCore.setPc88Profile resets rewindBufferedFrames to 0", () => {
+  const memory = new WebAssembly.Memory({ initial: 32, maximum: 40 });
+  let rewindMemBytes = 0;
+  let clearedInRust = false;
+  const bridge = makeBasePc88Bridge({
+    run_frame: () => {
+      rewindMemBytes += 2048;
+      return 867;
+    },
+    rewind_memory_bytes: () => rewindMemBytes,
+    set_pc88_profile: () => {
+      clearedInRust = true;
+      rewindMemBytes = 0;
+    },
+  });
+
+  const hybrid = new WasmHybridCore("pc88", memory, bridge);
+  const neutral = new Uint8Array(INPUT_FRAME_BYTES);
+  for (let i = 0; i < 12; i++) {
+    hybrid.runFrame(neutral);
+  }
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 12);
+  assert.ok(hybrid.getRewindStats().usedBytes > 0);
+
+  hybrid.setPc88Profile("ma", "n", true);
+  assert.equal(clearedInRust, true);
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 0);
+  assert.equal(hybrid.getRewindStats().usedBytes, 0);
+
+  // Even if an older bridge kept rewind_memory_bytes() > 0, bufferedFrames must still be reset to 0
+  const staleMemBridge = makeBasePc88Bridge({
+    run_frame: () => 867,
+    rewind_memory_bytes: () => 4096,
+    set_pc88_profile: () => {},
+  });
+  const staleHybrid = new WasmHybridCore("pc88", memory, staleMemBridge);
+  for (let i = 0; i < 5; i++) {
+    staleHybrid.runFrame(neutral);
+  }
+  assert.equal(staleHybrid.getRewindStats().bufferedFrames, 5);
+  staleHybrid.setPc88Profile("ma", "v2", false);
+  assert.equal(staleHybrid.getRewindStats().bufferedFrames, 0);
+});
+
+test("P1-2 regression: F5 never collides with Quick-Save on PC-8801 & Escape capture hints are consistent", () => {
+  // PC-8801: F5 is gameplay passthrough -> MUST NOT trigger Quick-Save
+  assert.equal(resolveGlobalShortcut("F5", true, false, "pc88"), null);
+  assert.equal(resolveGlobalShortcut("F5", true, true, "pc88"), null);
+  // PC-8801 Quick-Save moves cleanly to F6 when Capture is OFF, suppressed when Capture is ON
+  assert.equal(resolveGlobalShortcut("F6", true, false, "pc88"), "quick-save");
+  assert.equal(resolveGlobalShortcut("F6", true, true, "pc88"), null);
+  assert.equal(resolveGlobalShortcut("F7", true, false, "pc88"), "quick-load");
+  assert.equal(resolveGlobalShortcut("KeyP", true, false, "pc88"), "toggle-pause");
+  assert.equal(resolveGlobalShortcut("Space", true, false, "pc88"), null);
+
+  // MSX & non-PC88 systems retain F5 Quick-Save with zero regression
+  assert.equal(resolveGlobalShortcut("F5", true, false, "msx"), "quick-save");
+  assert.equal(resolveGlobalShortcut("F5", false, false, "nes"), "quick-save");
+  assert.equal(resolveGlobalShortcut("F5", true, false), "quick-save");
+
+  // Capture release hint matches across shell-policy, input-mapper, and toolbar
+  assert.equal(getKeyboardCaptureReleaseHint("pc88"), "Shift+Esc or Ctrl+Shift+K");
+  assert.equal(getKeyboardCaptureReleaseHint("msx"), "Esc");
+
+  const mapperSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/ui/components/wmul-input-mapper.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  const toolbarSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/ui/components/wmul-toolbar.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  assert.ok(mapperSrc.includes("Shift+Esc or Ctrl+Shift+K"));
+  assert.ok(mapperSrc.includes("F6 to Quick-Save"));
+  assert.ok(toolbarSrc.includes("Shift+Esc to release"));
+  assert.ok(toolbarSrc.includes("Quick Save Slot 1 (F6"));
+});
+
+test("P1-3 regression: SystemInitBarrier ensures OPFS BYO firmware mounts & resets BEFORE dropped .d88 mount/reset", async () => {
+  const events: string[] = [];
+  const barrier = new SystemInitBarrier();
+
+  // Simulate default pc88Config (mk2sr/v2/false) with 2 BYO ROMs saved in OPFS
+  assert.equal(shouldResetAfterOpfsFirmwareAutoMount("pc88", 0), false);
+  assert.equal(shouldResetAfterOpfsFirmwareAutoMount("pc88", 2), true);
+  assert.equal(shouldResetAfterOpfsFirmwareAutoMount("nes", 1), false);
+
+  // Simulate dropping a .d88 while NES is active:
+  // 1) switchSystem("pc88") begins barrier and posts load-system("pc88")
+  const gen = barrier.begin();
+  events.push("load-system:pc88");
+
+  // 2) Async worker onReady -> initializeSystemRuntimeState mounts saved OPFS BYO ROMs + resets
+  setTimeout(() => {
+    events.push("mount-firmware:pc88-n88");
+    events.push("mount-firmware:pc88-disk");
+    events.push("set-pc88-profile:mk2sr/v2");
+    if (shouldResetAfterOpfsFirmwareAutoMount("pc88", 2)) {
+      events.push("reset:hard:post-byo");
+    }
+    barrier.complete(gen);
+  }, 15);
+
+  // 3) Drag-and-drop waits on switchSystem -> barrier.promise before mounting .d88 & Drive 1 reset
+  await barrier.promise;
+  events.push("mount-media:drive1:disk.d88");
+  events.push("reset:hard:drive1-boot");
+
+  assert.deepEqual(events, [
+    "load-system:pc88",
+    "mount-firmware:pc88-n88",
+    "mount-firmware:pc88-disk",
+    "set-pc88-profile:mk2sr/v2",
+    "reset:hard:post-byo",
+    "mount-media:drive1:disk.d88",
+    "reset:hard:drive1-boot",
+  ]);
+  assert.ok(
+    events.indexOf("mount-firmware:pc88-n88") < events.indexOf("reset:hard:drive1-boot"),
+    "Saved OPFS BYO firmware MUST be mounted before initial Drive 1 hard reset",
+  );
+});
+
+test("P1-4 regression: multi-disk .d88 archive discovery, sub-disk selection RPC & Storage Panel UI", () => {
+  // 1. Clean-room D88 archive header parser & MockCore multi-disk selection
+  const multiD88 = makeSyntheticMultiDiskD88(["A DISK", "B DISK", ""]);
+  assert.deepEqual(parsePc88D88DiskNames(multiD88), ["A DISK", "B DISK", ""]);
+
+  const mock = new MockCore("pc88");
+  mock.mountMedia(PC88_MEDIA_SLOT.DRIVE_1, "multi.d88", multiD88, multiD88.byteLength, true);
+  assert.deepEqual(queryPc88DiskInfo(mock, PC88_MEDIA_SLOT.DRIVE_1), {
+    slotId: 0,
+    diskCount: 3,
+    currentDisk: 0,
+    diskNames: ["A DISK", "B DISK", ""],
+  });
+  const selMock = dispatchPc88ControlMessage(mock, {
+    type: "pc88-select-disk",
+    slotId: PC88_MEDIA_SLOT.DRIVE_1,
+    diskIndex: 1,
+  });
+  assert.equal(selMock.clearRewind, false, "Selecting sub-disk is a hot-swap and preserves rewind");
+  assert.deepEqual(selMock.response, {
+    type: "pc88-disk-info",
+    info: {
+      slotId: 0,
+      diskCount: 3,
+      currentDisk: 1,
+      diskNames: ["A DISK", "B DISK", ""],
+    },
+  });
+
+  // 2. WasmHybridCore queries pc88_disk_count / pc88_current_disk / pc88_disk_names_json & calls pc88_select_disk
+  const memory = new WebAssembly.Memory({ initial: 32, maximum: 40 });
+  const selectedBySlot = new Map<number, number>([
+    [0, 0],
+    [1, 0],
+  ]);
+  const selectCalls: Array<{ slotId: number; diskIndex: number }> = [];
+  const hybrid = new WasmHybridCore(
+    "pc88",
+    memory,
+    makeBasePc88Bridge({
+      pc88_disk_count: (slotId) => (slotId === 0 ? 2 : 1),
+      pc88_current_disk: (slotId) => selectedBySlot.get(slotId) ?? 0,
+      pc88_disk_names_json: (slotId) =>
+        slotId === 0 ? JSON.stringify(["A DISK", "B DISK"]) : JSON.stringify(["SAVE DISK"]),
+      pc88_select_disk: (slotId, diskIndex) => {
+        selectCalls.push({ slotId, diskIndex });
+        selectedBySlot.set(slotId, diskIndex);
+      },
+    }),
+  );
+
+  assert.deepEqual(queryPc88DiskInfo(hybrid, 0), {
+    slotId: 0,
+    diskCount: 2,
+    currentDisk: 0,
+    diskNames: ["A DISK", "B DISK"],
+  });
+  assert.equal(queryPc88DiskInfo(hybrid, PC88_MEDIA_SLOT.CASSETTE), null);
+
+  const selWasm = dispatchPc88ControlMessage(hybrid, {
+    type: "pc88-select-disk",
+    slotId: 0,
+    diskIndex: 1,
+  });
+  assert.deepEqual(selectCalls, [{ slotId: 0, diskIndex: 1 }]);
+  assert.deepEqual(selWasm.response, {
+    type: "pc88-disk-info",
+    info: {
+      slotId: 0,
+      diskCount: 2,
+      currentDisk: 1,
+      diskNames: ["A DISK", "B DISK"],
+    },
+  });
+
+  // 3. Option formatting & Storage Panel compact selector wiring
+  assert.equal(formatPc88SubDiskOptionLabel(0, "A DISK"), "Disk 1: A DISK");
+  assert.equal(formatPc88SubDiskOptionLabel(1, "B DISK"), "Disk 2: B DISK");
+  assert.equal(formatPc88SubDiskOptionLabel(2, ""), "Disk 3");
+
+  const storagePanelSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/ui/components/wmul-storage-panel.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  assert.ok(storagePanelSrc.includes("data-pc88-select-disk"));
+  assert.ok(storagePanelSrc.includes("wmul:pc88-select-disk"));
+  assert.ok(storagePanelSrc.includes("diskCount > 1"));
+});
+
+test("P2-1 & P2-2 regression: pc88-n80 + pc88-kanji2 validation/hints, per-drive dirty slot filter & 5:6 PAR", () => {
+  // 1. All 9 firmware slot size validations & clear split-Kanji vs combined-256 KiB hints
+  assert.equal(validatePc88FirmwareBytes("pc88-n88", new Uint8Array(32768)).ok, true);
+  assert.equal(validatePc88FirmwareBytes("pc88-n88", new Uint8Array(16384)).ok, false);
+  assert.equal(validatePc88FirmwareBytes("pc88-n88-0", new Uint8Array(8192)).ok, true);
+  assert.equal(validatePc88FirmwareBytes("pc88-n88-3", new Uint8Array(4096)).ok, false);
+  assert.equal(validatePc88FirmwareBytes("pc88-n80", new Uint8Array(32768)).ok, true);
+  assert.equal(validatePc88FirmwareBytes("pc88-n80", new Uint8Array(8192)).ok, false);
+  assert.equal(validatePc88FirmwareBytes("pc88-disk", new Uint8Array(2048)).ok, true);
+  assert.equal(validatePc88FirmwareBytes("pc88-disk", new Uint8Array(8192)).ok, true);
+  assert.equal(validatePc88FirmwareBytes("pc88-disk", new Uint8Array(4096)).ok, false);
+  assert.equal(validatePc88FirmwareBytes("pc88-kanji", new Uint8Array(131072)).ok, true);
+  assert.equal(validatePc88FirmwareBytes("pc88-kanji", new Uint8Array(262144)).ok, true);
+  assert.equal(validatePc88FirmwareBytes("pc88-kanji", new Uint8Array(65536)).ok, false);
+  assert.equal(validatePc88FirmwareBytes("pc88-kanji2", new Uint8Array(131072)).ok, true);
+  assert.equal(validatePc88FirmwareBytes("pc88-kanji2", new Uint8Array(262144)).ok, false);
+
+  assert.ok(getPc88FirmwareSlotHint("pc88-kanji")?.includes("128 KiB"));
+  assert.ok(getPc88FirmwareSlotHint("pc88-kanji")?.includes("256 KiB"));
+  assert.ok(getPc88FirmwareSlotHint("pc88-kanji2")?.includes("128 KiB"));
+  assert.ok(getPc88FirmwareSlotHint("pc88-n80")?.includes("32 KiB"));
+  assert.ok(getPc88FirmwareSlotHint("pc88-disk")?.includes("2 KiB or 8 KiB"));
+
+  // Split 128 KiB Lv1 without pc88-kanji2 emits explicit Lv2 guidance
+  const splitHintSummary = formatPc88FirmwareStatus(
+    new Set(["pc88-kanji"]),
+    new Map([["pc88-kanji", 131072]]),
+  );
+  assert.equal(splitHintSummary.mode, "byo-partial");
+  assert.ok(splitHintSummary.noticeText.includes("pc88-kanji2"));
+  assert.ok(splitHintSummary.noticeText.includes("256 KiB"));
+
+  // MockCore rejects invalid sizes cleanly
+  const mock = new MockCore("pc88");
+  assert.throws(() => mock.mountFirmware("pc88-n80", new Uint8Array(1024)), /32768 B/);
+  assert.throws(() => mock.mountFirmware("pc88-kanji2", new Uint8Array(262144)), /131072 B/);
+  mock.mountFirmware("pc88-n80", new Uint8Array(32768));
+  mock.mountFirmware("pc88-kanji2", new Uint8Array(131072));
+
+  // normalizeRustDescriptor classifies pc88-n80 as "bios" and pc88-kanji2 as "extension"
+  const norm = normalizeRustDescriptor(
+    "pc88",
+    JSON.stringify({
+      firmware_slots: [
+        { slot_id: 5, id: "pc88-n80", display_name: "N-BASIC ROM", required: false, hle_available: true, expected_size: 32768 },
+        { slot_id: 8, id: "pc88-kanji2", display_name: "Kanji ROM Lv2", required: false, hle_available: true, expected_size: 131072 },
+      ],
+    }),
+  );
+  assert.equal(norm.firmwareSlots[0]!.category, "bios");
+  assert.equal(norm.firmwareSlots[1]!.category, "extension");
+
+  // 2. Per-drive pc88_media_slot_dirty filter flushes ONLY actually-modified floppy drives
+  const memory = new WebAssembly.Memory({ initial: 32, maximum: 40 });
+  const dirtyBySlot = new Map<number, boolean>([
+    [0, false],
+    [1, true],
+  ]);
+  const hybrid = new WasmHybridCore(
+    "pc88",
+    memory,
+    makeBasePc88Bridge({
+      persistent_dirty: () => true,
+      pc88_media_slot_dirty: (slotId) => dirtyBySlot.get(slotId) === true,
+    }),
+  );
+  hybrid.mountMedia(PC88_MEDIA_SLOT.DRIVE_1, "disk1.d88", new Uint8Array(688), 688, true);
+  hybrid.mountMedia(PC88_MEDIA_SLOT.DRIVE_2, "disk2.d88", new Uint8Array(688), 688, true);
+
+  assert.deepEqual(
+    hybrid.consumeDirtyMediaSlots(),
+    [PC88_MEDIA_SLOT.DRIVE_2],
+    "Only modified Drive 2 must be reported dirty (Drive 1 must NOT be unnecessarily flushed)",
+  );
+
+  dirtyBySlot.set(0, true);
+  dirtyBySlot.set(1, false);
+  assert.deepEqual(hybrid.consumeDirtyMediaSlots(), [PC88_MEDIA_SLOT.DRIVE_1]);
+
+  dirtyBySlot.set(0, false);
+  dirtyBySlot.set(1, false);
+  assert.deepEqual(hybrid.consumeDirtyMediaSlots(), []);
+
+  // Verify emulator-worker.ts checks consumeDirtyMediaSlots() BEFORE consumeBatteryDirty()
+  const workerSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/worker/emulator-worker.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  const dirtySlotsIdx = workerSrc.indexOf("core.consumeDirtyMediaSlots?.()");
+  const batteryDirtyIdx = workerSrc.indexOf("core.consumeBatteryDirty()");
+  assert.ok(dirtySlotsIdx > 0 && batteryDirtyIdx > 0);
+  assert.ok(
+    dirtySlotsIdx < batteryDirtyIdx,
+    "consumeDirtyMediaSlots() must execute before consumeBatteryDirty() calls flush_persistent_storage()",
+  );
 });

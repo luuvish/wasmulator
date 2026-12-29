@@ -222,11 +222,23 @@ export class WmulToolbarElement extends HTMLElement {
       mute.classList.toggle("is-active", this.state.muted);
     }
 
+    const quickSaveBtn = this.querySelector<HTMLButtonElement>('[data-action="quick-save"]');
+    if (quickSaveBtn) {
+      quickSaveBtn.title =
+        this.state.systemSlug === "pc88"
+          ? "Quick Save Slot 1 (F6; F5 passes through to PC-8801)"
+          : "Quick Save Slot 1 (F5)";
+    }
+
     const kbdBtn = this.querySelector<HTMLButtonElement>('[data-el="kbd-btn"]');
     if (kbdBtn) {
       kbdBtn.hidden = !this.state.hasKeyboardMatrix;
       kbdBtn.classList.toggle("is-active", this.state.keyboardCaptured);
       kbdBtn.textContent = this.state.keyboardCaptured ? "KBD ON" : "KBD";
+      kbdBtn.title =
+        this.state.systemSlug === "pc88"
+          ? "Capture Keyboard Matrix (Ctrl+Shift+K / Shift+Esc to release; Esc sends PC-88 ESC)"
+          : "Capture Keyboard Matrix (Ctrl+Shift+K / Esc to release)";
     }
 
     const mouseBtn = this.querySelector<HTMLButtonElement>('[data-el="mouse-btn"]');

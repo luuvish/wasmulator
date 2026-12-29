@@ -796,8 +796,16 @@ export class InputManager {
       }
 
       if (this.keyboardCaptureEnabled && this.hasKeyboardMatrix()) {
-        // Escape releases keyboard capture cleanly so user regains host/emulator shortcuts
-        if (ev.code === "Escape" && !ev.shiftKey) {
+        // Release keyboard capture cleanly so the user regains host/emulator shortcuts:
+        // - PC-8801: Shift+Escape releases capture (plain Escape sends unshifted PC-88 ESC!)
+        // - Other matrix systems (MSX): plain Escape releases capture.
+        if (this.descriptor.slug === "pc88") {
+          if (ev.code === "Escape" && ev.shiftKey) {
+            ev.preventDefault();
+            this.setKeyboardCapture(false);
+            return;
+          }
+        } else if (ev.code === "Escape" && !ev.shiftKey) {
           ev.preventDefault();
           this.setKeyboardCapture(false);
           return;

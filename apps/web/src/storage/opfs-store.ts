@@ -1246,6 +1246,104 @@ export function validatePsxBiosBytes(
   return { ok: true };
 }
 
+/**
+ * Returns a concise clean-room size hint for PC-8801 optional BYO firmware slots so users
+ * clearly see split 128 KiB Kanji Lv1 + 128 KiB Kanji Lv2 vs combined 256 KiB Lv1+Lv2,
+ * 2 KiB / 8 KiB Disk BIOS, and 32 KiB N-BASIC ROM requirements.
+ */
+export function getPc88FirmwareSlotHint(slotKey: string): string | undefined {
+  switch (slotKey) {
+    case "pc88-n88":
+      return "32 KiB";
+    case "pc88-n88-0":
+    case "pc88-n88-1":
+    case "pc88-n88-2":
+    case "pc88-n88-3":
+      return "8 KiB";
+    case "pc88-n80":
+      return "32 KiB (BYO N-mode)";
+    case "pc88-disk":
+      return "2 KiB or 8 KiB";
+    case "pc88-kanji":
+      return "128 KiB (Lv1) or 256 KiB (combined Lv1+Lv2)";
+    case "pc88-kanji2":
+      return "128 KiB (Lv2 when split from Lv1)";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Validates optional local BYO PC-8801 ROM image sizes across all 9 locked firmware slots:
+ * - `pc88-n88`: 32 KiB (32,768 B)
+ * - `pc88-n88-0..3`: 8 KiB (8,192 B) each
+ * - `pc88-n80`: 32 KiB (32,768 B)
+ * - `pc88-disk`: 2 KiB (2,048 B) or 8 KiB (8,192 B)
+ * - `pc88-kanji`: 128 KiB (131,072 B, Lv1) or 256 KiB (262,144 B, combined Lv1+Lv2)
+ * - `pc88-kanji2`: 128 KiB (131,072 B, Lv2 split from Lv1)
+ */
+export function validatePc88FirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  const len = bytes.byteLength;
+  switch (slotKey) {
+    case "pc88-n88":
+      if (len !== 32768) {
+        return {
+          ok: false,
+          error: `Invalid PC-8801 N88-BASIC Main ROM size (${len} B). Expected exactly 32768 B (32 KiB).`,
+        };
+      }
+      return { ok: true };
+    case "pc88-n88-0":
+    case "pc88-n88-1":
+    case "pc88-n88-2":
+    case "pc88-n88-3":
+      if (len !== 8192) {
+        return {
+          ok: false,
+          error: `Invalid PC-8801 Ext ROM '${slotKey}' size (${len} B). Expected exactly 8192 B (8 KiB).`,
+        };
+      }
+      return { ok: true };
+    case "pc88-n80":
+      if (len !== 32768) {
+        return {
+          ok: false,
+          error: `Invalid PC-8801 N-BASIC ROM size (${len} B). Expected exactly 32768 B (32 KiB).`,
+        };
+      }
+      return { ok: true };
+    case "pc88-disk":
+      if (len !== 2048 && len !== 8192) {
+        return {
+          ok: false,
+          error: `Invalid PC-8801 Sub-CPU Disk BIOS size (${len} B). Expected 2048 B (2 KiB) or 8192 B (8 KiB).`,
+        };
+      }
+      return { ok: true };
+    case "pc88-kanji":
+      if (len !== 131072 && len !== 262144) {
+        return {
+          ok: false,
+          error: `Invalid PC-8801 Kanji ROM size (${len} B). Expected 131072 B (128 KiB Lv1) or 262144 B (256 KiB combined Lv1+Lv2).`,
+        };
+      }
+      return { ok: true };
+    case "pc88-kanji2":
+      if (len !== 131072) {
+        return {
+          ok: false,
+          error: `Invalid PC-8801 Kanji Lv2 ROM size (${len} B). Expected exactly 131072 B (128 KiB).`,
+        };
+      }
+      return { ok: true };
+    default:
+      return { ok: true };
+  }
+}
+
 export interface PceMediaHeaderInspection {
   readonly format: "hucard" | "supergrafx" | "chd" | "cue" | "bin" | "unknown";
   readonly hasCopierHeader: boolean;
