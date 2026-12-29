@@ -7,9 +7,9 @@ Emulator cores execute synchronously inside `Machine::run_frame()`. All storage 
 | Media Class | Size Threshold | Examples | Web Worker Backing | CLI Backing |
 | --- | --- | --- | --- | --- |
 | **Small Read-Only** | ≤ 64 MiB | NES, MSX ROM/CAS, SNES, small NDS | In-memory `Vec<u8>` | `Vec<u8>` / `memmap` |
-| **Small Read-Write** | ≤ 16 MiB | Battery SRAM/Flash/EEPROM/FRAM, MSX Floppy `.dsk` | Dirty-tracked RAM buffer + debounced flush to OPFS `FileSystemSyncAccessHandle` | Local save / disk file |
-| **Large Read-Only** | > 64 MiB (up to 1.8 GiB) | Large NDS ROMs, PSP UMD `.iso`/`.cso`, PS1/PCE-CD/Dreamcast `.cue/.bin`/`.gdi`/`.chd` | **Default: Worker `FileReaderSync` (instant drop-in, 0s copy, saves quota)**; optional user **"Pin to OPFS Library"** (`FileSystemSyncAccessHandle`) + **64 KiB Rust LRU Cache** | `std::fs::File` + 64 KiB LRU Cache |
-| **Large Read-Write (CoW Overlay)** | > 64 MiB (up to 2 GiB) | Sharp X68000/X68030 SASI/SCSI HDD (`.hdf`/`.hds`), NEC PC-9801/PC-9821 IDE/SASI HDD (`.hdi`/`.nhd`) | **Immutable original image (`FileReaderSync` or pinned OPFS) + sparse Copy-on-Write OPFS block overlay** persisting only modified 4 KiB / 64 KiB blocks (debounced flush, zero full-image duplication) | Read-only base file + sidecar CoW overlay file (or opt-in direct R/W) |
+| **Small Read-Write** | ≤ 16 MiB | Battery SRAM/Flash/EEPROM/FRAM/NVRAM, Floppies (`.dsk`, `.d88`, `.xdf`, `.fdi`, `.img`/`.ima`, `.d64`/`.g64`, `.adf`) | Dirty-tracked RAM buffer + debounced flush to OPFS `FileSystemSyncAccessHandle` | Local save / disk file |
+| **Large Read-Only** | > 64 MiB (up to 1.8 GiB) | Large NDS & Neo Geo ROMs, PSP UMD `.iso`/`.cso`, PS1/PCE-CD/Dreamcast/Saturn/DOS/FM Towns `.cue/.bin`/`.gdi`/`.chd` | **Default: Worker `FileReaderSync` (instant drop-in, 0s copy, saves quota)**; optional user **"Pin to OPFS Library"** (`FileSystemSyncAccessHandle`) + **64 KiB Rust LRU Cache** | `std::fs::File` + 64 KiB LRU Cache |
+| **Large Read-Write (CoW Overlay)** | > 64 MiB (up to 2 GiB) | Sharp X68000/X68030 SASI/SCSI HDD (`.hdf`/`.hds`), NEC PC-9801/PC-9821 IDE/SASI HDD (`.hdi`/`.nhd`), IBM PC/MS-DOS IDE HDD (`.img`/`.vhd`), Fujitsu FM Towns SCSI HDD (`.hdi`/`.hd0`), Commodore Amiga IDE/SCSI HDD (`.hdf`) | **Immutable original image (`FileReaderSync` or pinned OPFS) + sparse Copy-on-Write OPFS block overlay** persisting only modified 4 KiB / 64 KiB blocks (debounced flush, zero full-image duplication) | Read-only base file + sidecar CoW overlay file (or opt-in direct R/W) |
 | **Virtual Filesystem** | Dynamic | PSP Memory Stick (`ms0:/`), PS1 Memory Cards, Dreamcast VMU | OPFS directory tree via Worker `FileSystemSyncAccessHandle` | Local sandbox directory |
 
 ### Default Web Media UX & OPFS Persistence Rules
@@ -32,7 +32,7 @@ Emulator cores execute synchronously inside `Machine::run_frame()`. All storage 
   - `cdrom-drive` (Phase 8+) adds pure-Rust MIT/Apache-2.0 **`.chd`** (MAME Compressed Hunks of Data — LZMA/Zlib/Zstd/FLAC/Huffman hunks) and `.cue/.bin`/`.gdi` track/CD-DA/XA streaming over the same synchronous `BlockStorage` + LRU pipeline.
 - **Copy-on-Write HDD Overlay (`CowBlockStorage<B, O>`)** (Phase 12+):
   - Wraps an immutable base `BlockStorage` (`FileReaderSync` or pinned OPFS base HDD image) with a sparse persistent OPFS overlay (`O`) indexed by 4 KiB / 64 KiB block ID.
-  - Reads consult the overlay table first and fall through to the base image; writes update only the sparse overlay with the standard 2s debounced auto-flush + `BroadcastChannel` multi-tab lock guard, enabling instant 0-copy boot and durable writes on multi-hundred-MiB X68000/PC-9801 HDDs without duplicating the entire image into OPFS quota.
+  - Reads consult the overlay table first and fall through to the base image; writes update only the sparse overlay with the standard 2s debounced auto-flush + `BroadcastChannel` multi-tab lock guard, enabling instant 0-copy boot and durable writes on multi-hundred-MiB X68000/PC-9801 (Phase 12–13), IBM PC/MS-DOS (Phase 19), Fujitsu FM Towns (Phase 19), and Commodore Amiga (Phase 20) HDDs without duplicating the entire image into OPFS quota.
 
 ---
 
@@ -45,7 +45,7 @@ Offset  Size   Field
 0       4      Magic bytes: b"WMLT" (0x57, 0x4D, 0x4C, 0x54)
 4       2      Container format version (u16 LE, currently 1)
 6       2      Flags (u16 LE: bit 0 = LZ4 compressed payload)
-8       2      SystemId (u16 LE: 1..=5 v1, 6..=16 reserved Post-v1)
+8       2      SystemId (u16 LE: 1..=5 v1, 6..=29 reserved Post-v1)
 10      2      System schema version (u16 LE)
 12      4      Uncompressed payload length (u32 LE)
 16      4      Payload CRC32C checksum (u32 LE, verified before load)
@@ -85,7 +85,7 @@ Offset  Size   Field
 0       4      Magic bytes: b"WMOV" (0x57, 0x4D, 0x4F, 0x56)
 4       2      Format version (u16 LE: 1 = legacy 64B InputFrame, 2 = canonical 128B 4P InputFrame from Phase 4.5+)
 6       2      Flags (u16 LE: bit 0 = embeds initial .wstate, bit 1 = active cheats present)
-8       2      SystemId (u16 LE)
+8       2      SystemId (u16 LE: 1..=5 v1, 6..=29 reserved Post-v1)
 10      2      Reserved (0)
 12      32     Media fingerprint (SHA-256)
 44      32     Firmware fingerprint (SHA-256, all zeros if HLE/none)

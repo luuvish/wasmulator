@@ -1,6 +1,6 @@
 # Target System Specifications
 
-This directory holds the clean-room hardware specifications, **Strict Single Phase Gate** v1 scopes, shared chip mappings, display calibration, and verification criteria for all five target systems supported by **wasmulator**.
+This directory holds the clean-room hardware specifications, **Strict Single Phase Gate** scopes, shared chip mappings, display calibration, and verification criteria for all **29 independent `.wasm` target systems** supported across the **wasmulator** v1 (Phase 1–5) and Post-v1 Expansion (Phase 6–21) roadmaps.
 
 ## System Comparison Matrix (Finalized v1 Scope)
 
@@ -19,9 +19,13 @@ This directory holds the clean-room hardware specifications, **Strict Single Pha
 
 ---
 
-## Post-v1 Expansion Roadmap Matrix (Phase 6 – Phase 15 — Drafted Specs)
+## Post-v1 Expansion Roadmap Matrix (Phase 6 – Phase 21 — Drafted Specs)
 
-Every Post-v1 system has an upfront clean-room draft specification below, finalized under the **Strict Single Phase Gate** (see [`docs/PLAN.md`](../PLAN.md)) after Phase 4.5 and Phase 5 (PSP).
+Every Post-v1 system has an upfront clean-room draft specification below, finalized under the **Strict Single Phase Gate** (see [`docs/PLAN.md`](../PLAN.md)) after Phase 4.5 and Phase 5 (PSP). Wave 1 covers Phases 6–15 (`SystemId` `6..=16`, 11 systems) and Wave 2 covers Phases 16–21 (`SystemId` `17..=29`, 13 systems).
+
+> **Note on Sega SG-1000 & Clean-Room Policy**: Sega SG-1000 is already included inside Phase 11 [`sys-sms`](sms.md) (`Sg1000` profile sharing `cpu-z80`, TMS9918A, and `sound-sn76489`), so it does not require a duplicate `.wasm` crate. Across all 29 systems, **zero proprietary BIOS/ROM dumps** and **zero proprietary encryption keys** (including Kirk, Blowfish, CPS-2/Kabuki XOR, and Neo Geo keys) are ever committed to Git.
+
+### Wave 1: Phase 6 – Phase 15 (11 Independent `.wasm` Systems)
 
 | Phase | System | Reserved `SystemId` | Primary CPU(s) | Video / 3D Pipeline | Audio & Media Highlights | BIOS / Clean-Room Policy | Web Budget | WASM Module (`simd128`) |
 | :---: | --- | :---: | --- | --- | --- | --- | ---: | --- |
@@ -31,8 +35,26 @@ Every Post-v1 system has an upfront clean-room draft specification below, finali
 | **9** | [**PC Engine / SuperGrafx / CD-ROM²**](pce.md) | `9` (`pce`) | `cpu-huc6280` @ 7.16 MHz | HuC6270 (dual VDC SGX) + HuC6260 | 6-ch wavetable PSG + ADPCM/CD-DA; HuCard + `cdrom-drive` | HLE homebrew boot + BYO System Card | ≤ 4.0 ms | `wasmulator-pce.wasm` *(≤ 450 KiB)* |
 | **10** | [**NEC PC-8801**](pc88.md) *(mkII SR / MA)* | `10` (`pc88`) | Dual `cpu-z80` (Main 4/8 MHz + FDD Sub) | 640×200 / 640×400 + ALU | `sound-opn` (YM2203/YM2608); μPD765A (`.d88`), `.cas`, KB/Mouse | Full clean-room HLE BIOS + embedded `jis-font` + opt. BYO | ≤ 4.0 ms | `wasmulator-pc88.wasm` *(≤ 700 KiB)* |
 | **11** | [**Sega Mega Drive / Genesis**](md.md) | `11` (`md`) | `cpu-m68k` @ 7.67 MHz + `cpu-z80` | Scanline VDP (320×224, S/H, DMA) | `sound-opn` (YM2612) + `sound-sn76489`; 4P 3/6-button | No BIOS required | ≤ 4.0 ms | `wasmulator-md.wasm` *(≤ 450 KiB)* |
-| **11** | [**Master System / Game Gear**](sms.md) | `12` (`sms`) | `cpu-z80` @ 3.58 MHz | Mode 4 VDP (SMS 256×192 / GG 160×144) | `sound-sn76489` + `sound-opll` (FM Sound Unit) | Direct boot + optional BYO BIOS | ≤ 2.0 ms | `wasmulator-sms.wasm` *(≤ 300 KiB)* |
+| **11** | [**Master System / Game Gear / SG-1000**](sms.md) | `12` (`sms`) | `cpu-z80` @ 3.58 MHz | Mode 4 + TMS9918A VDP (SMS/SG-1000 256×192 / GG 160×144) | `sound-sn76489` + `sound-opll` (FM Sound Unit) | Direct boot + optional BYO BIOS *(includes `Sg1000` profile)* | ≤ 2.0 ms | `wasmulator-sms.wasm` *(≤ 300 KiB)* |
 | **12** | [**Sharp X68000 / X68030**](x68k.md) | `13` (`x68k`) | `cpu-m68k` (68000 + **MC68030 MMU & 68881/68882 FPU**) | CRTC + Text/4-layer GFX + 128 Sprites | `sound-opm` (YM2151) + MSM6258; μPD765A (`.xdf/.dim`) + CoW OPFS HDD | Full clean-room HLE IPL/IOCS + embedded `jis-font` + opt. BYO | ≤ 10.0 ms | `wasmulator-x68k.wasm` *(≤ 1.2 MiB)* |
 | **13** | [**NEC PC-9801 / PC-9821**](pc98.md) | `14` (`pc98`) | `cpu-x86` (V30/286/**Win95-class 386+x87**, `runtime-jit`) | Dual μPD7220 GDC + EGC/GRCG + PEGC | `sound-opn` (26K/86 + CS4231); μPD765A + CoW OPFS HDD (`.hdi/.nhd`) | Full clean-room HLE BIOS + embedded `jis-font` + opt. BYO | ≤ 14.0 ms | `wasmulator-pc98.wasm` *(≤ 1.7 MiB)* |
 | **14** | [**Nintendo 64**](n64.md) | `15` (`n64`) | `cpu-mips-vr4300i` @ 93.75 MHz (`runtime-jit`) | **Full LLE RSP/RDP (WebGPU Compute)** + HLE (`SHADER_N64_RDP`, WebGL2 HLE fallback) | AI/RSP Audio; `.z64/.n64/.v64`, 4P Analog/Rumble, OPFS saves | Clean-room HLE PIF (zero proprietary CIC/PIF) | ≤ 14.0 ms | `wasmulator-n64.wasm` *(≤ 1.5 MiB)* |
 | **15** | [**Sega Dreamcast**](dc.md) | `16` (`dc`) | `cpu-sh4` @ 200 MHz (`runtime-jit`) + `cpu-arm` AICA | PowerVR2 `SHADER_DC_PVR2` (**WebGPU OIT**, WebGL2 approx. fallback) | AICA 64-ch DSP; `cdrom-drive` (`.gdi/.chd`), 4P Analog/Triggers/Rumble + VMU (`display_id=1`) | HLE BIOS default + optional BYO BIOS/Flash | ≤ 14.0 ms | `wasmulator-dc.wasm` *(≤ 1.8 MiB)* |
+
+### Wave 2: Phase 16 – Phase 21 (13 Independent `.wasm` Systems)
+
+| Phase | System | Reserved `SystemId` | Primary CPU(s) | Video / 3D Pipeline | Audio & Media Highlights | BIOS / Clean-Room Policy | Web Budget | WASM Module (`simd128`) |
+| :---: | --- | :---: | --- | --- | --- | --- | ---: | --- |
+| **16** | [**Sega Saturn**](saturn.md) | `17` (`saturn`) | Dual `cpu-sh2` @ 28.63 MHz (`runtime-jit`) + `cpu-m68k` SCSP | **`SHADER_SATURN_VDP1`** (`1×–4×`, WebGPU+WebGL2 parity) + VDP2 (NBG0–3/RBG0–1) | SCSP 32-ch FM/PCM; `cdrom-drive` (`.cue/.bin/.chd`), RAM cart + 3D Control Pad | HLE BIOS default + optional BYO BIOS (`saturn-bios`) | ≤ 14.0 ms | `wasmulator-saturn.wasm` *(≤ 1.6 MiB)* |
+| **17** | [**Neo Geo (AES/MVS)**](neogeo.md) | `18` (`neogeo`) | `cpu-m68k` @ 12 MHz + `cpu-z80` @ 4 MHz | LSPC2 Sprite Engine (320×224 / 304×224, 380 sprites, shrink tables) | `sound-opn` YM2610 (FM+SSG+ADPCM-A/B); `>64 MiB` LRU streaming, Memory Card/NVRAM | HLE BIOS stub + optional BYO BIOS (`neogeo-bios`); unencrypted sets only (zero keys) | ≤ 4.0 ms | `wasmulator-neogeo.wasm` *(≤ 500 KiB)* |
+| **17** | [**Capcom CPS-1 / CPS-2**](cps.md) | `19` (`cps`) | `cpu-m68k` @ 10/12/16 MHz + `cpu-z80` | CPS-A/B & CPS-2 PPU (384×224, Scroll 1–3 + rowscroll, **90°/270° TATE**) | `sound-opm` (YM2151) + `sound-okim6295` + HLE QSound; 2P/4P arcade, EEPROM/NVRAM | Unencrypted/decrypted sets only (**zero CPS-2/Kabuki XOR keys** or QSound DSP ROMs) | ≤ 4.0 ms | `wasmulator-cps.wasm` *(≤ 500 KiB)* |
+| **18** | [**WonderSwan / Color**](ws.md) | `20` (`ws`) | `cpu-x86` V30MZ @ 3.072 MHz | Scanline PPU (224×144 @ 75.47 Hz, 4096-color WSC, **dynamic 90° TATE**) | 4-ch wavetable + Hyper Voice DMA; `.ws/.wsc`, SRAM/EEPROM/RTC, dual D-pad | Clean-room direct boot + optional BYO boot ROM (`ws-boot`) | ≤ 2.0 ms | `wasmulator-ws.wasm` *(≤ 350 KiB)* |
+| **18** | [**Neo Geo Pocket / Color**](ngp.md) | `21` (`ngp`) | `cpu-tlcs900h` @ 6.144 MHz + `cpu-z80` @ 3.072 MHz | K1GE / K2GE PPU (160×152, 4096 colors, 2 scroll planes, 64 sprites) | `sound-sn76489` (T6W28 stereo PSG) + dual DACs; `.ngp/.ngc`, OPFS Flash saves | HLE BIOS default + optional BYO BIOS (`ngp-bios`) | ≤ 3.0 ms | `wasmulator-ngp.wasm` *(≤ 400 KiB)* |
+| **18** | [**Nintendo Virtual Boy**](vb.md) | `22` (`vb`) | `cpu-v810` @ 20 MHz (32-bit RISC) | VIP Dual-Eye (384×224 @ 50.27 Hz; **2D Mono / Anaglyph 3D / Side-by-Side 3D**) | VSU 6-ch stereo wavetable/sweep/mod/noise; `.vb`, SRAM, dual D-pad | No BIOS required | ≤ 3.0 ms | `wasmulator-vb.wasm` *(≤ 400 KiB)* |
+| **19** | [**IBM PC / MS-DOS**](dos.md) | `23` (`dos`) | `cpu-x86` (8086–386DX + x87, `runtime-jit`) | CGA / EGA / VGA (Mode 13h/X) + **SVGA VESA VBE 2.0** + CP437 text | `sound-opl4` (OPL2/OPL3) + SB16 DSP + PC Speaker; μPD765A, CoW OPFS HDD, `cdrom-drive` | Full clean-room HLE BIOS & DOS Kernel (`INT 21h`/EMS/XMS/DPMI) + opt. BYO | ≤ 12.0 ms | `wasmulator-dos.wasm` *(≤ 1.4 MiB)* |
+| **19** | [**Fujitsu FM Towns**](fmtowns.md) | `24` (`fmtowns`) | `cpu-x86` 386DX @ 16–33 MHz + x87 (`runtime-jit`) | Dual-layer CRTC (640×480, 16/256/32768 colors) + 1024-sprite engine | `sound-opn` (YM2612) + **`sound-rf5c68`** (8-ch PCM); `cdrom-drive`, μPD765A, CoW OPFS HDD | Full clean-room HLE Towns BIOS/OS stub + embedded `jis-font` + opt. BYO | ≤ 14.0 ms | `wasmulator-fmtowns.wasm` *(≤ 1.7 MiB)* |
+| **20** | [**Commodore 64**](c64.md) | `25` (`c64`) | `cpu-6502` MOS 6510 @ 0.985 / 1.023 MHz | VIC-II scanline/badline PPU (320×200 / 160×200, 8 sprites, border open) | **`sound-sid`** (MOS 6581/8580 analog filter) + dual CIA 6526; `.d64/.g64/.t64/.tap/.prg/.crt` | Clean-room HLE Kernal/BASIC + optional BYO ROMs (`c64-kernal/basic/chargen/1541`) | ≤ 3.0 ms | `wasmulator-c64.wasm` *(≤ 400 KiB)* |
+| **20** | [**Commodore Amiga (500/1200)**](amiga.md) | `26` (`amiga`) | `cpu-m68k` (MC68000 A500 OCS/ECS + **MC68020 A1200 AGA**) | Agnus/Alice Copper+Blitter + Denise/Lisa (6/8 bitplanes, HAM6/8, EHB, AGA) | Paula 4-ch 8-bit DMA stereo + dual CIA 8520; `.adf` (4 drives) + CoW OPFS `.hdf` HDD | Clean-room HLE Kickstart boot stub + optional BYO Kickstart (`amiga-kickstart`) | ≤ 6.0 ms *(≤ 10.0 ms AGA)* | `wasmulator-amiga.wasm` *(≤ 750 KiB)* |
+| **21** | [**ColecoVision**](coleco.md) | `27` (`coleco`) | `cpu-z80` @ 3.58 MHz | TMS9918A VDP (256×192, Phase 2/11 lineage) | `sound-sn76489` + opt. Super Game Module (`sound-psg` + 32 KiB RAM); `.col`, 12-key pad | Clean-room HLE BIOS default + optional BYO BIOS (`coleco-bios`) | ≤ 2.0 ms | `wasmulator-coleco.wasm` *(≤ 300 KiB)* |
+| **21** | [**Atari 2600 / 7800**](atari.md) | `28` (`atari`) | `cpu-6502` (6507 @ 1.19 MHz / 6502C SALLY @ 1.79 MHz) | 2600 color-clock TIA + 7800 MARIA display-list renderer (160/320 modes) | TIA 2-ch audio + RIOT 6532 + cart POKEY; `.a26/.bin/.a78`, High Score Cart OPFS | No BIOS required + optional BYO `a7800-bios` | ≤ 3.0 ms | `wasmulator-atari.wasm` *(≤ 350 KiB)* |
+| **21** | [**Atari Lynx**](lynx.md) | `29` (`lynx`) | `cpu-6502` 65SC02 Mikey @ 4 MHz | Suzy sprite/math engine + Mikey 160×102 12-bit LCD (**Normal / ±90° TATE**) | 4-ch Mikey LFSR/PCM stereo (Lynx II panning); `.lnx/.o`, EEPROM OPFS saves | Clean-room HLE boot default + optional BYO Boot ROM (`lynx-boot`) | ≤ 3.0 ms | `wasmulator-lynx.wasm` *(≤ 350 KiB)* |
