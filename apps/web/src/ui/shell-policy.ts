@@ -4,10 +4,15 @@
 
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_NDS_RUNTIME_CONFIG,
   DEFAULT_SNES_RUNTIME_CONFIG,
   MSX_MEDIA_SLOT,
+  NDS_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
   type MsxExpansionAudioConfig,
+  type Nds3dScale,
+  type NdsDualScreenLayout,
+  type NdsRuntimeConfig,
   type SnesMousePort,
   type SnesRuntimeConfig,
   type SystemSlug,
@@ -16,11 +21,86 @@ import {
 export const MSX_EXPANSION_AUDIO_STORAGE_KEY = "msx-expansion-audio";
 export const SNES_CONFIG_STORAGE_KEY = "snes-config";
 export const SNES_HLE_DEFAULT_BADGE = "Clean-Room HLE Active (No BIOS/DSP ROM required)";
+export const NDS_CONFIG_STORAGE_KEY = "nds-config";
+export const NDS_HLE_DEFAULT_BADGE = "Clean-Room HLE BIOS Active";
 
 export interface SnesDspFirmwareStatusSummary {
   readonly mode: "hle" | "lle-partial" | "lle-all";
   readonly badgeText: string;
   readonly loadedDspKeys: readonly string[];
+}
+
+export interface NdsFirmwareStatusSummary {
+  readonly mode: "hle" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function resolveNdsRuntimeConfig(
+  persisted: Partial<NdsRuntimeConfig> | null | undefined,
+): NdsRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_NDS_RUNTIME_CONFIG };
+  }
+  const rawScale = persisted.internal3dScale;
+  const internal3dScale: Nds3dScale =
+    rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+  const dualScreenLayout: NdsDualScreenLayout =
+    persisted.dualScreenLayout === "side-by-side" || persisted.dualScreenLayout === "hybrid"
+      ? persisted.dualScreenLayout
+      : "stacked";
+  const hingeGapPx =
+    typeof persisted.hingeGapPx === "number" && Number.isFinite(persisted.hingeGapPx)
+      ? Math.max(0, Math.min(96, Math.round(persisted.hingeGapPx)))
+      : DEFAULT_NDS_RUNTIME_CONFIG.hingeGapPx;
+  const lcdColorCorrection =
+    typeof persisted.lcdColorCorrection === "boolean"
+      ? persisted.lcdColorCorrection
+      : DEFAULT_NDS_RUNTIME_CONFIG.lcdColorCorrection;
+  const lidClosed = Boolean(persisted.lidClosed);
+  return {
+    internal3dScale,
+    dualScreenLayout,
+    hingeGapPx,
+    lcdColorCorrection,
+    lidClosed,
+  };
+}
+
+export function formatNdsFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): NdsFirmwareStatusSummary {
+  const loadedKeys = NDS_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "hle",
+      badgeText: NDS_HLE_DEFAULT_BADGE,
+      noticeText:
+        "Clean-Room HLE BIOS runs homebrew & decrypted ROMs out of the box (zero proprietary Blowfish keys shipped). Encrypted Secure Area ROMs require local BYO ARM7/ARM9 BIOS & Firmware.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === NDS_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: "BYO ARM7/ARM9 BIOS & Firmware Loaded (3/3)",
+      noticeText:
+        "Local BYO BIOS & Firmware are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE BIOS.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO Firmware Partial (${loadedKeys.length}/3) · Clean-Room HLE BIOS Active for remaining slots`,
+    noticeText:
+      "Provide nds-bios7 (16 KiB), nds-bios9 (4 KiB), and nds-firmware (256 KiB) for encrypted Secure Area ROMs; missing slots fall back to Clean-Room HLE.",
+    loadedKeys,
+  };
+}
+
+export function ndsBatterySaveFilename(mediaKey: string): string {
+  return `${mediaKey}.sav`;
 }
 
 /**

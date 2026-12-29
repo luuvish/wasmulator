@@ -119,6 +119,42 @@ export const SNES_DSP_FIRMWARE_KEYS = [
   "snes-dsp4",
 ] as const;
 
+export type NdsDualScreenLayout = "stacked" | "side-by-side" | "hybrid";
+
+export type Nds3dScale = 1 | 2 | 3 | 4;
+
+export interface NdsRuntimeConfig {
+  readonly internal3dScale: Nds3dScale;
+  readonly dualScreenLayout: NdsDualScreenLayout;
+  readonly hingeGapPx: number;
+  readonly lcdColorCorrection: boolean;
+  readonly lidClosed: boolean;
+}
+
+export const DEFAULT_NDS_RUNTIME_CONFIG: NdsRuntimeConfig = {
+  internal3dScale: 1,
+  dualScreenLayout: "stacked",
+  hingeGapPx: 0,
+  lcdColorCorrection: true,
+  lidClosed: false,
+};
+
+export const NDS_MEDIA_SLOT = {
+  GAME_CARD: 0,
+  SAVE_BACKUP: 1,
+} as const;
+
+export const NDS_FPS = {
+  num: 33513982,
+  den: 560190,
+} as const;
+
+export const NDS_FIRMWARE_KEYS = [
+  "nds-bios7",
+  "nds-bios9",
+  "nds-firmware",
+] as const;
+
 export interface DisplayDescriptor {
   readonly id: number;
   readonly maxWidth: number;
@@ -279,6 +315,16 @@ export interface CoreInstance {
   getSnesVideoOptions?(): SnesVideoOptions;
   setSnesMousePort?(port: SnesMousePort): void;
   getSnesMousePort?(): SnesMousePort;
+  setNds3dScale?(scale: Nds3dScale): void;
+  getNds3dScale?(): Nds3dScale;
+  mountHostMedia?(
+    slotId: number,
+    name: string,
+    handle: number,
+    totalSize: number,
+    writable: boolean,
+  ): boolean;
+  getGpuCommandBuffer?(): Uint8Array | null;
   getMediaBytes?(slotId: number): Uint8Array | null;
   consumeDirtyMediaSlots?(): number[];
   cassetteControl?(action: "rewind" | "fast-forward" | "seek", blockIndex?: number): CassetteStatus;
@@ -357,7 +403,7 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   ) {
     return "snes";
   }
-  if (lower.endsWith(".nds") || lower.endsWith(".srl")) return "nds";
+  if (lower.endsWith(".nds") || lower.endsWith(".srl") || lower.endsWith(".ids")) return "nds";
   if (
     lower.endsWith(".iso") ||
     lower.endsWith(".cso") ||
@@ -399,6 +445,12 @@ export function detectMediaSlotForFilename(
       return SNES_MEDIA_SLOT.SRAM;
     }
     return SNES_MEDIA_SLOT.CARTRIDGE;
+  }
+  if (slug === "nds") {
+    if (lower.endsWith(".sav") || lower.endsWith(".dsv")) {
+      return NDS_MEDIA_SLOT.SAVE_BACKUP;
+    }
+    return NDS_MEDIA_SLOT.GAME_CARD;
   }
   return 0;
 }

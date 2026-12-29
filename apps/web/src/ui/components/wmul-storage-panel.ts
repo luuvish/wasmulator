@@ -7,6 +7,7 @@
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   MSX_MEDIA_SLOT,
+  NDS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
   type FirmwareSlotDescriptor,
@@ -24,7 +25,10 @@ import {
   type OpfsQuotaInfo,
   type StoredFileMeta,
 } from "../../storage/opfs-store.js";
-import { formatSnesDspFirmwareStatus } from "../shell-policy.js";
+import {
+  formatNdsFirmwareStatus,
+  formatSnesDspFirmwareStatus,
+} from "../shell-policy.js";
 
 export { classifyFirmwareSlotStatus };
 
@@ -109,8 +113,12 @@ export class WmulStoragePanelElement extends HTMLElement {
     const f = this.state.flushStatus;
     const isMsx = this.state.systemSlug === "msx";
     const isSnes = this.state.systemSlug === "snes";
+    const isNds = this.state.systemSlug === "nds";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const ndsFwStatus = isNds
+      ? formatNdsFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -196,6 +204,20 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const ndsConfigHtml =
+      isNds && ndsFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="nds-config-card">
+            <h4>NDS BIOS &amp; Large-ROM Streaming</h4>
+            <div class="wmul-hle-badge wmul-hle-badge--${ndsFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="nds-hle-badge" role="status">
+              ${escapeHtml(ndsFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(ndsFwStatus.noticeText)}</p>
+            <p class="wmul-hint">ROMs &gt;64 MiB stream instantaneously via Worker <code>FileReaderSync</code> (0s copy, 0 OPFS quota). Click <strong>Pin to OPFS Library</strong> below for offline one-click resume.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -210,12 +232,15 @@ export class WmulStoragePanelElement extends HTMLElement {
               const canExportSlot =
                 slot.writable &&
                 (Boolean(mounted) ||
-                  (isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)));
+                  (isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)) ||
+                  (isNds && slot.slotId === NDS_MEDIA_SLOT.SAVE_BACKUP && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${mounted.writable ? (mounted.dirty ? " · Dirty" : " · Writable") : ""}`
                 : isSnes && slot.slotId === SNES_MEDIA_SLOT.SRAM && this.state.mediaName
                   ? `Auto OPFS Battery SRAM (${slot.extensions.join(", ")})`
-                  : `Empty (${slot.extensions.join(", ")})`;
+                  : isNds && slot.slotId === NDS_MEDIA_SLOT.SAVE_BACKUP && this.state.mediaName
+                    ? `Auto OPFS SPI Save Backup (${slot.extensions.join(", ")})`
+                    : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
               const casBlockSelect =
@@ -333,6 +358,16 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const ndsFwNoticeHtml =
+      isNds && ndsFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${ndsFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="nds-fw-hle-notice" role="status">
+            ${escapeHtml(ndsFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(ndsFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -371,6 +406,7 @@ export class WmulStoragePanelElement extends HTMLElement {
 
         ${msxProfileHtml}
         ${snesConfigHtml}
+        ${ndsConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -381,7 +417,7 @@ export class WmulStoragePanelElement extends HTMLElement {
 
         <div class="wmul-row wmul-mt">
           <button type="button" class="wmul-btn" data-el="flush-now" ${this.state.readOnlyConflict ? "disabled" : ""}>Flush Saves Now</button>
-          <button type="button" class="wmul-btn" data-el="pin-current" ${this.state.canPinCurrentMedia ? "" : "disabled"}>Pin Media to OPFS</button>
+          <button type="button" class="wmul-btn" data-el="pin-current" ${this.state.canPinCurrentMedia ? "" : "disabled"}>Pin to OPFS Library</button>
           ${this.state.mediaName ? `<button type="button" class="wmul-btn wmul-btn--danger" data-el="eject-media">Eject</button>` : ""}
         </div>
 
@@ -403,6 +439,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         <h4>Local BYO Firmware / BIOS / Wavebanks (Never Uploaded)</h4>
         ${opl4NoticeHtml}
         ${snesFwNoticeHtml}
+        ${ndsFwNoticeHtml}
         ${biosHtml}
       </section>
     `;

@@ -61,6 +61,28 @@ export function parseCheatCode(rawCode: string, name?: string): CheatEntry {
     };
   }
 
+  // 16-hex Action Replay DS (ARDS): XXXXXXXX YYYYYYYY (types 0=32-bit, 1=16-bit, 2=8-bit RAM write)
+  if (/^[0-9A-F]{16}$/.test(cleaned)) {
+    const cmdWord = Number.parseInt(cleaned.slice(0, 8), 16) >>> 0;
+    const valWord = Number.parseInt(cleaned.slice(8, 16), 16) >>> 0;
+    const op = (cmdWord >>> 28) & 0xf;
+    const addr = cmdWord & 0x0fffffff;
+    if (op === 0 || op === 1 || op === 2) {
+      const size: 1 | 2 | 4 = op === 0 ? 4 : op === 1 ? 2 : 1;
+      const mask = size === 4 ? 0xffffffff : size === 2 ? 0xffff : 0xff;
+      return {
+        id: `cheat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: name?.trim() || `ARDS ${cleaned.slice(0, 8)} ${cleaned.slice(8, 16)}`,
+        code: `${cleaned.slice(0, 8)} ${cleaned.slice(8, 16)}`,
+        kind: "ram-write",
+        enabled: true,
+        addr: addr >>> 0,
+        size,
+        value: (valWord & mask) >>> 0,
+      };
+    }
+  }
+
   // 8-hex Pro Action Replay: AAAAAAVV
   if (/^[0-9A-F]{8}$/.test(cleaned)) {
     const addr = Number.parseInt(cleaned.slice(0, 6), 16);

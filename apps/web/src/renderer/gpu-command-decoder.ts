@@ -1,0 +1,1473 @@
+// SPDX-License-Identifier: MIT
+// Zero-copy binary decoder & encoder for the locked WGP1 v1 GpuCommandBuffer stream,
+// SHADER_NDS_3D vertex/uniform layout helpers, non-blocking async 1-frame-delayed Virtual RTT
+// readback cache, and deterministic CPU reference rasterizer + WebGPU/WebGL2 PSNR parity helper.
+
+import { ShaderPipelineId, TextureHashCache, type Gpu3dExecutionMetrics } from "./types.js";
+
+export const WGP1_MAGIC = [0x57, 0x47, 0x50, 0x31] as const; // "WGP1"
+export const WGP1_VERSION = 1;
+export const WGP1_HEADER_BYTES = 12;
+
+export const NDS_3D_BASE_WIDTH = 256;
+export const NDS_3D_BASE_HEIGHT = 192;
+export const NDS_3D_VERTEX_STRIDE_BYTES = 48; // 12 x f32 LE
+export const NDS_3D_UNIFORM_SLOT0_BYTES = 64;
+export const NDS_3D_UNIFORM_SLOT1_BYTES = 640;
+export const VIRTUAL_RTT_POOL_SIZE = 4; // rtt_id 0..3 (VRAM Banks A..D)
+
+/** Exact wire opcodes matching `crates/core-api/src/video.rs::GpuCommandOpcode`. */
+export const enum GpuCommandOpcode {
+  Nop = 0x0000,
+  BeginPass = 0x0001,
+  EndPass = 0x0002,
+  BindPipeline = 0x0003,
+  SetViewport = 0x0004,
+  SetScissor = 0x0005,
+  UploadTexture = 0x0006,
+  BindTexture = 0x0007,
+  SetUniforms = 0x0008,
+  UploadVertices = 0x0009,
+  UploadIndices = 0x000a,
+  DrawArrays = 0x000b,
+  DrawIndexed = 0x000c,
+  BindVirtualRtt = 0x000d,
+  CaptureVirtualRtt = 0x000e,
+}
+
+export const enum GpuPrimitiveTopology {
+  PointList = 0,
+  LineList = 1,
+  LineStrip = 2,
+  TriangleList = 3,
+  TriangleStrip = 4,
+}
+
+export const enum GpuIndexFormat {
+  Uint16 = 0,
+  Uint32 = 1,
+}
+
+/** Packed integer flags stored in vertex `attr.x` (exact integer-valued f32 <= 2^17). */
+export const NDS_3D_ATTR_BIT = {
+  TEXTURED: 1 << 0,
+  POLY_MODE_SHIFT: 1,
+  POLY_MODE_MASK: 0b11 << 1,
+  FOG_ENABLE: 1 << 3,
+  ALPHA_TEST: 1 << 4,
+  TRANSLUCENT: 1 << 5,
+  POLY_ID_SHIFT: 6,
+  POLY_ID_MASK: 0x3f << 6,
+} as const;
+
+/** NDS DISP3DCNT control bits matching Uniform Slot 0 `disp3dcnt`. */
+export const NDS_DISP3DCNT_BIT = {
+  TEXTURE_MAPPING: 1 << 0,
+  SHADING_HIGHLIGHT: 1 << 1,
+  ALPHA_TEST: 1 << 2,
+  ALPHA_BLENDING: 1 << 3,
+  ANTIALIASING: 1 << 4,
+  EDGE_MARKING: 1 << 5,
+  FOG_ALPHA_ONLY: 1 << 6,
+  FOG_ENABLE: 1 << 7,
+} as const;
+
+/** Texture sampling flags inside `UploadTexture.flags`. */
+export const NDS_TEX_FLAG = {
+  REPEAT_S: 1 << 0,
+  REPEAT_T: 1 << 1,
+  FLIP_S: 1 << 2,
+  FLIP_T: 1 << 3,
+} as const;
+
+/**
+ * CaptureVirtualRtt flags:
+ * - Bits 0..=2 carry NDS DISPCAPCNT hardware metadata (`bit0 = source_a_3d_only`, `bits1..2 = capture_mode`).
+ * - Bit 8 (`0x0100`) opts into non-blocking 1-frame-delayed async CPU readback for direct guest VRAM reads.
+ */
+export const CAPTURE_RTT_FLAG = {
+  SOURCE_A_3D_ONLY: 1 << 0,
+  CAPTURE_MODE_MASK: 0b11 << 1,
+  ASYNC_CPU_READBACK: 1 << 8,
+} as const;
+
+export type DecodedGpuCommand =
+  | { readonly opcode: GpuCommandOpcode.Nop; readonly flags: number }
+  | {
+      readonly opcode: GpuCommandOpcode.BeginPass;
+      readonly flags: number;
+      readonly renderTargetId: number;
+      readonly clearFlags: number;
+      readonly clearRgba: number;
+      readonly clearDepth: number;
+    }
+  | { readonly opcode: GpuCommandOpcode.EndPass; readonly flags: number }
+  | {
+      readonly opcode: GpuCommandOpcode.BindPipeline;
+      readonly flags: number;
+      readonly pipelineId: ShaderPipelineId;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.SetViewport;
+      readonly flags: number;
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+      readonly minDepth: number;
+      readonly maxDepth: number;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.SetScissor;
+      readonly flags: number;
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.UploadTexture;
+      readonly flags: number;
+      readonly contentHash: bigint;
+      readonly width: number;
+      readonly height: number;
+      readonly format: number;
+      readonly texFlags: number;
+      readonly data: Uint8Array;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.BindTexture;
+      readonly flags: number;
+      readonly slot: number;
+      readonly contentHash: bigint;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.SetUniforms;
+      readonly flags: number;
+      readonly slot: number;
+      readonly data: Uint8Array;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.UploadVertices;
+      readonly flags: number;
+      readonly strideBytes: number;
+      readonly vertexCount: number;
+      readonly data: Uint8Array;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.UploadIndices;
+      readonly flags: number;
+      readonly indexFormat: GpuIndexFormat;
+      readonly indexCount: number;
+      readonly data: Uint8Array;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.DrawArrays;
+      readonly flags: number;
+      readonly topology: GpuPrimitiveTopology;
+      readonly firstVertex: number;
+      readonly vertexCount: number;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.DrawIndexed;
+      readonly flags: number;
+      readonly topology: GpuPrimitiveTopology;
+      readonly indexCount: number;
+      readonly firstIndex: number;
+      readonly baseVertex: number;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.BindVirtualRtt;
+      readonly flags: number;
+      readonly slot: number;
+      readonly rttId: number;
+    }
+  | {
+      readonly opcode: GpuCommandOpcode.CaptureVirtualRtt;
+      readonly flags: number;
+      readonly rttId: number;
+      readonly sourceDisplayId: number;
+      readonly width: number;
+      readonly height: number;
+    };
+
+export interface DecodedGpuStreamSummary {
+  readonly valid: boolean;
+  readonly version: number;
+  readonly declaredCommands: number;
+  readonly decodedCommands: number;
+  readonly bytesConsumed: number;
+}
+
+export interface Nds3dUniformSlot0Data {
+  disp3dcnt: number;
+  alphaTestRef: number;
+  wBuffer: number;
+  internalScale: number;
+  fogColor: [number, number, number, number];
+  fogOffset: number;
+  fogShift: number;
+  fogEnable: number;
+  edgeEnable: number;
+  clearColor: [number, number, number, number];
+}
+
+export interface Nds3dUniformSlot1Data {
+  toonTable: Array<[number, number, number, number]>; // 32 entries
+  edgeColors: Array<[number, number, number, number]>; // 8 entries
+}
+
+export function packNds3dVertexAttr(opts: {
+  textured?: boolean;
+  polyMode?: 0 | 1 | 2 | 3;
+  fogEnable?: boolean;
+  alphaTest?: boolean;
+  translucent?: boolean;
+  polyId?: number;
+}): number {
+  let bits = 0;
+  if (opts.textured) bits |= NDS_3D_ATTR_BIT.TEXTURED;
+  bits |= ((opts.polyMode ?? 0) & 3) << NDS_3D_ATTR_BIT.POLY_MODE_SHIFT;
+  if (opts.fogEnable) bits |= NDS_3D_ATTR_BIT.FOG_ENABLE;
+  if (opts.alphaTest) bits |= NDS_3D_ATTR_BIT.ALPHA_TEST;
+  if (opts.translucent) bits |= NDS_3D_ATTR_BIT.TRANSLUCENT;
+  bits |= ((opts.polyId ?? 0) & 0x3f) << NDS_3D_ATTR_BIT.POLY_ID_SHIFT;
+  return bits;
+}
+
+export function createDefaultNds3dSlot0(internalScale: 1 | 2 | 3 | 4 = 1): Nds3dUniformSlot0Data {
+  return {
+    disp3dcnt: NDS_DISP3DCNT_BIT.TEXTURE_MAPPING | NDS_DISP3DCNT_BIT.ALPHA_BLENDING,
+    alphaTestRef: 0,
+    wBuffer: 1,
+    internalScale,
+    fogColor: [0, 0, 0, 0],
+    fogOffset: 0.5,
+    fogShift: 2,
+    fogEnable: 0,
+    edgeEnable: 0,
+    clearColor: [0, 0, 0, 0],
+  };
+}
+
+export function packNds3dUniformSlot0(
+  slot0: Nds3dUniformSlot0Data,
+  out = new Uint8Array(NDS_3D_UNIFORM_SLOT0_BYTES),
+): Uint8Array {
+  const view = new DataView(out.buffer, out.byteOffset, NDS_3D_UNIFORM_SLOT0_BYTES);
+  view.setUint32(0, slot0.disp3dcnt >>> 0, true);
+  view.setUint32(4, slot0.alphaTestRef >>> 0, true);
+  view.setUint32(8, slot0.wBuffer >>> 0, true);
+  view.setUint32(12, slot0.internalScale >>> 0, true);
+  view.setFloat32(16, slot0.fogColor[0], true);
+  view.setFloat32(20, slot0.fogColor[1], true);
+  view.setFloat32(24, slot0.fogColor[2], true);
+  view.setFloat32(28, slot0.fogColor[3], true);
+  view.setFloat32(32, slot0.fogOffset, true);
+  view.setFloat32(36, slot0.fogShift, true);
+  view.setFloat32(40, slot0.fogEnable, true);
+  view.setFloat32(44, slot0.edgeEnable, true);
+  view.setFloat32(48, slot0.clearColor[0], true);
+  view.setFloat32(52, slot0.clearColor[1], true);
+  view.setFloat32(56, slot0.clearColor[2], true);
+  view.setFloat32(60, slot0.clearColor[3], true);
+  return out;
+}
+
+export function unpackNds3dUniformSlot0(bytes: Uint8Array): Nds3dUniformSlot0Data {
+  if (bytes.byteLength < NDS_3D_UNIFORM_SLOT0_BYTES) {
+    return createDefaultNds3dSlot0(1);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, NDS_3D_UNIFORM_SLOT0_BYTES);
+  return {
+    disp3dcnt: view.getUint32(0, true),
+    alphaTestRef: view.getUint32(4, true),
+    wBuffer: view.getUint32(8, true),
+    internalScale: view.getUint32(12, true),
+    fogColor: [
+      view.getFloat32(16, true),
+      view.getFloat32(20, true),
+      view.getFloat32(24, true),
+      view.getFloat32(28, true),
+    ],
+    fogOffset: view.getFloat32(32, true),
+    fogShift: view.getFloat32(36, true),
+    fogEnable: view.getFloat32(40, true),
+    edgeEnable: view.getFloat32(44, true),
+    clearColor: [
+      view.getFloat32(48, true),
+      view.getFloat32(52, true),
+      view.getFloat32(56, true),
+      view.getFloat32(60, true),
+    ],
+  };
+}
+
+export function createDefaultNds3dSlot1(): Nds3dUniformSlot1Data {
+  const toonTable: Array<[number, number, number, number]> = [];
+  for (let i = 0; i < 32; i++) {
+    const shade = i / 31;
+    toonTable.push([shade, shade, shade, 1]);
+  }
+  const edgeColors: Array<[number, number, number, number]> = [];
+  for (let i = 0; i < 8; i++) {
+    edgeColors.push([0, 0, 0, 1]);
+  }
+  return { toonTable, edgeColors };
+}
+
+export function packNds3dUniformSlot1(
+  slot1: Nds3dUniformSlot1Data,
+  out = new Uint8Array(NDS_3D_UNIFORM_SLOT1_BYTES),
+): Uint8Array {
+  const view = new DataView(out.buffer, out.byteOffset, NDS_3D_UNIFORM_SLOT1_BYTES);
+  for (let i = 0; i < 32; i++) {
+    const c = slot1.toonTable[i] ?? [1, 1, 1, 1];
+    const base = i * 16;
+    view.setFloat32(base, c[0], true);
+    view.setFloat32(base + 4, c[1], true);
+    view.setFloat32(base + 8, c[2], true);
+    view.setFloat32(base + 12, c[3], true);
+  }
+  for (let i = 0; i < 8; i++) {
+    const c = slot1.edgeColors[i] ?? [0, 0, 0, 1];
+    const base = 512 + i * 16;
+    view.setFloat32(base, c[0], true);
+    view.setFloat32(base + 4, c[1], true);
+    view.setFloat32(base + 8, c[2], true);
+    view.setFloat32(base + 12, c[3], true);
+  }
+  return out;
+}
+
+export function unpackNds3dUniformSlot1(bytes: Uint8Array): Nds3dUniformSlot1Data {
+  if (bytes.byteLength < NDS_3D_UNIFORM_SLOT1_BYTES) {
+    return createDefaultNds3dSlot1();
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, NDS_3D_UNIFORM_SLOT1_BYTES);
+  const toonTable: Array<[number, number, number, number]> = [];
+  for (let i = 0; i < 32; i++) {
+    const base = i * 16;
+    toonTable.push([
+      view.getFloat32(base, true),
+      view.getFloat32(base + 4, true),
+      view.getFloat32(base + 8, true),
+      view.getFloat32(base + 12, true),
+    ]);
+  }
+  const edgeColors: Array<[number, number, number, number]> = [];
+  for (let i = 0; i < 8; i++) {
+    const base = 512 + i * 16;
+    edgeColors.push([
+      view.getFloat32(base, true),
+      view.getFloat32(base + 4, true),
+      view.getFloat32(base + 8, true),
+      view.getFloat32(base + 12, true),
+    ]);
+  }
+  return { toonTable, edgeColors };
+}
+
+export function isValidWgp1Header(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < WGP1_HEADER_BYTES) return false;
+  if (
+    bytes[0] !== WGP1_MAGIC[0] ||
+    bytes[1] !== WGP1_MAGIC[1] ||
+    bytes[2] !== WGP1_MAGIC[2] ||
+    bytes[3] !== WGP1_MAGIC[3]
+  ) {
+    return false;
+  }
+  const version = bytes[4]! | (bytes[5]! << 8);
+  return version === WGP1_VERSION;
+}
+
+/**
+ * Zero-copy generator decoding every command inside a locked `WGP1` v1 stream.
+ * All variable-length payload buffers (`data`) are direct `Uint8Array.subarray(...)` views
+ * backed by `bytes.buffer` (zero allocations / zero copies).
+ */
+export function* iterateGpuCommands(bytes: Uint8Array): IterableIterator<DecodedGpuCommand> {
+  if (!isValidWgp1Header(bytes)) return;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const commandCount = view.getUint32(8, true);
+  let offset = WGP1_HEADER_BYTES;
+
+  for (let i = 0; i < commandCount; i++) {
+    if (offset + 8 > bytes.byteLength) break;
+    const rawOp = view.getUint16(offset, true);
+    const flags = view.getUint16(offset + 2, true);
+    const payloadLen = view.getUint32(offset + 4, true);
+    const payloadStart = offset + 8;
+    const payloadEnd = payloadStart + payloadLen;
+    if (payloadEnd > bytes.byteLength) break;
+    const paddedLen = (payloadLen + 3) & ~3;
+    const nextOffset = payloadStart + paddedLen;
+    if (nextOffset > bytes.byteLength) break;
+
+    switch (rawOp) {
+      case GpuCommandOpcode.Nop:
+        yield { opcode: GpuCommandOpcode.Nop, flags };
+        break;
+
+      case GpuCommandOpcode.BeginPass:
+        if (payloadLen >= 16) {
+          yield {
+            opcode: GpuCommandOpcode.BeginPass,
+            flags,
+            renderTargetId: view.getUint32(payloadStart, true),
+            clearFlags: view.getUint32(payloadStart + 4, true),
+            clearRgba: view.getUint32(payloadStart + 8, true),
+            clearDepth: view.getFloat32(payloadStart + 12, true),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.EndPass:
+        yield { opcode: GpuCommandOpcode.EndPass, flags };
+        break;
+
+      case GpuCommandOpcode.BindPipeline:
+        if (payloadLen >= 4) {
+          yield {
+            opcode: GpuCommandOpcode.BindPipeline,
+            flags: view.getUint16(payloadStart + 2, true),
+            pipelineId: view.getUint16(payloadStart, true) as ShaderPipelineId,
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.SetViewport:
+        if (payloadLen >= 24) {
+          yield {
+            opcode: GpuCommandOpcode.SetViewport,
+            flags,
+            x: view.getFloat32(payloadStart, true),
+            y: view.getFloat32(payloadStart + 4, true),
+            width: view.getFloat32(payloadStart + 8, true),
+            height: view.getFloat32(payloadStart + 12, true),
+            minDepth: view.getFloat32(payloadStart + 16, true),
+            maxDepth: view.getFloat32(payloadStart + 20, true),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.SetScissor:
+        if (payloadLen >= 8) {
+          yield {
+            opcode: GpuCommandOpcode.SetScissor,
+            flags,
+            x: view.getUint16(payloadStart, true),
+            y: view.getUint16(payloadStart + 2, true),
+            width: view.getUint16(payloadStart + 4, true),
+            height: view.getUint16(payloadStart + 6, true),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.UploadTexture:
+        if (payloadLen >= 20) {
+          const contentHash = view.getBigUint64(payloadStart, true);
+          const width = view.getUint16(payloadStart + 8, true);
+          const height = view.getUint16(payloadStart + 10, true);
+          const format = view.getUint16(payloadStart + 12, true);
+          const texFlags = view.getUint16(payloadStart + 14, true);
+          const dataLen = view.getUint32(payloadStart + 16, true);
+          const dataEnd = Math.min(payloadEnd, payloadStart + 20 + dataLen);
+          yield {
+            opcode: GpuCommandOpcode.UploadTexture,
+            flags,
+            contentHash,
+            width,
+            height,
+            format,
+            texFlags,
+            data: bytes.subarray(payloadStart + 20, dataEnd),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.BindTexture:
+        if (payloadLen >= 12) {
+          yield {
+            opcode: GpuCommandOpcode.BindTexture,
+            flags,
+            slot: view.getUint32(payloadStart, true),
+            contentHash: view.getBigUint64(payloadStart + 4, true),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.SetUniforms:
+        if (payloadLen >= 8) {
+          const slot = view.getUint32(payloadStart, true);
+          const dataLen = view.getUint32(payloadStart + 4, true);
+          const dataEnd = Math.min(payloadEnd, payloadStart + 8 + dataLen);
+          yield {
+            opcode: GpuCommandOpcode.SetUniforms,
+            flags,
+            slot,
+            data: bytes.subarray(payloadStart + 8, dataEnd),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.UploadVertices:
+        if (payloadLen >= 8) {
+          const strideBytes = view.getUint16(payloadStart, true);
+          // payloadStart + 2..4 reserved
+          const vertexCount = view.getUint32(payloadStart + 4, true);
+          yield {
+            opcode: GpuCommandOpcode.UploadVertices,
+            flags,
+            strideBytes,
+            vertexCount,
+            data: bytes.subarray(payloadStart + 8, payloadEnd),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.UploadIndices:
+        if (payloadLen >= 8) {
+          const indexFormat = view.getUint16(payloadStart, true) as GpuIndexFormat;
+          // payloadStart + 2..4 reserved
+          const indexCount = view.getUint32(payloadStart + 4, true);
+          yield {
+            opcode: GpuCommandOpcode.UploadIndices,
+            flags,
+            indexFormat,
+            indexCount,
+            data: bytes.subarray(payloadStart + 8, payloadEnd),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.DrawArrays:
+        if (payloadLen >= 12) {
+          yield {
+            opcode: GpuCommandOpcode.DrawArrays,
+            flags,
+            topology: view.getUint32(payloadStart, true) as GpuPrimitiveTopology,
+            firstVertex: view.getUint32(payloadStart + 4, true),
+            vertexCount: view.getUint32(payloadStart + 8, true),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.DrawIndexed:
+        if (payloadLen >= 16) {
+          yield {
+            opcode: GpuCommandOpcode.DrawIndexed,
+            flags,
+            topology: view.getUint32(payloadStart, true) as GpuPrimitiveTopology,
+            indexCount: view.getUint32(payloadStart + 4, true),
+            firstIndex: view.getUint32(payloadStart + 8, true),
+            baseVertex: view.getInt32(payloadStart + 12, true),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.BindVirtualRtt:
+        if (payloadLen >= 8) {
+          yield {
+            opcode: GpuCommandOpcode.BindVirtualRtt,
+            flags,
+            slot: view.getUint32(payloadStart, true),
+            rttId: view.getUint32(payloadStart + 4, true),
+          };
+        }
+        break;
+
+      case GpuCommandOpcode.CaptureVirtualRtt:
+        if (payloadLen >= 12) {
+          yield {
+            opcode: GpuCommandOpcode.CaptureVirtualRtt,
+            flags: view.getUint16(payloadStart + 6, true),
+            rttId: view.getUint32(payloadStart, true),
+            sourceDisplayId: view.getUint16(payloadStart + 4, true),
+            width: view.getUint16(payloadStart + 8, true),
+            height: view.getUint16(payloadStart + 10, true),
+          };
+        }
+        break;
+
+      default:
+        // Unknown opcode: stop cleanly on corrupted stream
+        return;
+    }
+
+    offset = nextOffset;
+  }
+}
+
+export function decodeGpuCommandStream(
+  bytes: Uint8Array,
+  onCommand?: (cmd: DecodedGpuCommand) => void,
+): DecodedGpuStreamSummary {
+  if (!isValidWgp1Header(bytes)) {
+    return {
+      valid: false,
+      version: bytes.byteLength >= 6 ? bytes[4]! | (bytes[5]! << 8) : 0,
+      declaredCommands: 0,
+      decodedCommands: 0,
+      bytesConsumed: 0,
+    };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const declaredCommands = view.getUint32(8, true);
+  let decodedCommands = 0;
+  for (const cmd of iterateGpuCommands(bytes)) {
+    decodedCommands++;
+    onCommand?.(cmd);
+  }
+  return {
+    valid: true,
+    version: WGP1_VERSION,
+    declaredCommands,
+    decodedCommands,
+    bytesConsumed: bytes.byteLength,
+  };
+}
+
+/**
+ * Clean-room TypeScript encoder mirroring `crates/core-api/src/video.rs::GpuCommandBuffer`
+ * byte-for-byte. Used by MockCore NDS and unit tests to emit real `WGP1` 3D command streams.
+ */
+export class GpuCommandStreamBuilder {
+  private buf: Uint8Array;
+  private view: DataView;
+  private len = 0;
+  private count = 0;
+
+  constructor(initialCapacity = 4096) {
+    this.buf = new Uint8Array(Math.max(64, initialCapacity));
+    this.view = new DataView(this.buf.buffer);
+    this.clear();
+  }
+
+  clear(): void {
+    this.len = WGP1_HEADER_BYTES;
+    this.count = 0;
+    this.buf[0] = WGP1_MAGIC[0];
+    this.buf[1] = WGP1_MAGIC[1];
+    this.buf[2] = WGP1_MAGIC[2];
+    this.buf[3] = WGP1_MAGIC[3];
+    this.view.setUint16(4, WGP1_VERSION, true);
+    this.view.setUint16(6, 0, true);
+    this.view.setUint32(8, 0, true);
+  }
+
+  get commandCount(): number {
+    return this.count;
+  }
+
+  get byteLength(): number {
+    return this.len;
+  }
+
+  asBytes(): Uint8Array {
+    return this.buf.subarray(0, this.len);
+  }
+
+  toOwnedBytes(): Uint8Array {
+    return new Uint8Array(this.buf.subarray(0, this.len));
+  }
+
+  pushBeginPass(
+    renderTargetId: number,
+    clearFlags: number,
+    clearRgba: number,
+    clearDepth: number,
+  ): void {
+    const start = this.beginCommand(GpuCommandOpcode.BeginPass, 0, 16);
+    this.view.setUint32(start, renderTargetId >>> 0, true);
+    this.view.setUint32(start + 4, clearFlags >>> 0, true);
+    this.view.setUint32(start + 8, clearRgba >>> 0, true);
+    this.view.setFloat32(start + 12, clearDepth, true);
+  }
+
+  pushEndPass(): void {
+    this.beginCommand(GpuCommandOpcode.EndPass, 0, 0);
+  }
+
+  pushBindPipeline(pipelineId: ShaderPipelineId, flags = 0): void {
+    const start = this.beginCommand(GpuCommandOpcode.BindPipeline, flags, 4);
+    this.view.setUint16(start, pipelineId & 0xffff, true);
+    this.view.setUint16(start + 2, flags & 0xffff, true);
+  }
+
+  pushSetViewport(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    minDepth = 0,
+    maxDepth = 1,
+  ): void {
+    const start = this.beginCommand(GpuCommandOpcode.SetViewport, 0, 24);
+    this.view.setFloat32(start, x, true);
+    this.view.setFloat32(start + 4, y, true);
+    this.view.setFloat32(start + 8, width, true);
+    this.view.setFloat32(start + 12, height, true);
+    this.view.setFloat32(start + 16, minDepth, true);
+    this.view.setFloat32(start + 20, maxDepth, true);
+  }
+
+  pushSetScissor(x: number, y: number, width: number, height: number): void {
+    const start = this.beginCommand(GpuCommandOpcode.SetScissor, 0, 8);
+    this.view.setUint16(start, x & 0xffff, true);
+    this.view.setUint16(start + 2, y & 0xffff, true);
+    this.view.setUint16(start + 4, width & 0xffff, true);
+    this.view.setUint16(start + 6, height & 0xffff, true);
+  }
+
+  pushUploadTexture(
+    contentHash: bigint,
+    width: number,
+    height: number,
+    format: number,
+    flags: number,
+    texels: Uint8Array,
+  ): void {
+    const total = 20 + texels.byteLength;
+    const start = this.beginCommand(GpuCommandOpcode.UploadTexture, flags, total);
+    this.view.setBigUint64(start, contentHash, true);
+    this.view.setUint16(start + 8, width & 0xffff, true);
+    this.view.setUint16(start + 10, height & 0xffff, true);
+    this.view.setUint16(start + 12, format & 0xffff, true);
+    this.view.setUint16(start + 14, flags & 0xffff, true);
+    this.view.setUint32(start + 16, texels.byteLength >>> 0, true);
+    this.buf.set(texels, start + 20);
+  }
+
+  pushBindTexture(slot: number, contentHash: bigint): void {
+    const start = this.beginCommand(GpuCommandOpcode.BindTexture, 0, 12);
+    this.view.setUint32(start, slot >>> 0, true);
+    this.view.setBigUint64(start + 4, contentHash, true);
+  }
+
+  pushSetUniforms(slot: number, data: Uint8Array): void {
+    const total = 8 + data.byteLength;
+    const start = this.beginCommand(GpuCommandOpcode.SetUniforms, 0, total);
+    this.view.setUint32(start, slot >>> 0, true);
+    this.view.setUint32(start + 4, data.byteLength >>> 0, true);
+    this.buf.set(data, start + 8);
+  }
+
+  pushUploadVertices(strideBytes: number, vertexCount: number, data: Uint8Array): void {
+    const total = 8 + data.byteLength;
+    const start = this.beginCommand(GpuCommandOpcode.UploadVertices, 0, total);
+    this.view.setUint16(start, strideBytes & 0xffff, true);
+    this.view.setUint16(start + 2, 0, true);
+    this.view.setUint32(start + 4, vertexCount >>> 0, true);
+    this.buf.set(data, start + 8);
+  }
+
+  pushUploadIndices(indexFormat: GpuIndexFormat, indexCount: number, data: Uint8Array): void {
+    const total = 8 + data.byteLength;
+    const start = this.beginCommand(GpuCommandOpcode.UploadIndices, 0, total);
+    this.view.setUint16(start, indexFormat & 0xffff, true);
+    this.view.setUint16(start + 2, 0, true);
+    this.view.setUint32(start + 4, indexCount >>> 0, true);
+    this.buf.set(data, start + 8);
+  }
+
+  pushDrawArrays(topology: GpuPrimitiveTopology, firstVertex: number, vertexCount: number): void {
+    const start = this.beginCommand(GpuCommandOpcode.DrawArrays, 0, 12);
+    this.view.setUint32(start, topology >>> 0, true);
+    this.view.setUint32(start + 4, firstVertex >>> 0, true);
+    this.view.setUint32(start + 8, vertexCount >>> 0, true);
+  }
+
+  pushDrawIndexed(
+    topology: GpuPrimitiveTopology,
+    indexCount: number,
+    firstIndex: number,
+    baseVertex = 0,
+  ): void {
+    const start = this.beginCommand(GpuCommandOpcode.DrawIndexed, 0, 16);
+    this.view.setUint32(start, topology >>> 0, true);
+    this.view.setUint32(start + 4, indexCount >>> 0, true);
+    this.view.setUint32(start + 8, firstIndex >>> 0, true);
+    this.view.setInt32(start + 12, baseVertex | 0, true);
+  }
+
+  pushBindVirtualRtt(slot: number, rttId: number): void {
+    const start = this.beginCommand(GpuCommandOpcode.BindVirtualRtt, 0, 8);
+    this.view.setUint32(start, slot >>> 0, true);
+    this.view.setUint32(start + 4, rttId >>> 0, true);
+  }
+
+  pushCaptureVirtualRtt(
+    rttId: number,
+    sourceDisplayId: number,
+    flags: number,
+    width: number,
+    height: number,
+  ): void {
+    const start = this.beginCommand(GpuCommandOpcode.CaptureVirtualRtt, flags, 12);
+    this.view.setUint32(start, rttId >>> 0, true);
+    this.view.setUint16(start + 4, sourceDisplayId & 0xffff, true);
+    this.view.setUint16(start + 6, flags & 0xffff, true);
+    this.view.setUint16(start + 8, width & 0xffff, true);
+    this.view.setUint16(start + 10, height & 0xffff, true);
+  }
+
+  private beginCommand(opcode: GpuCommandOpcode, flags: number, payloadLen: number): number {
+    const padded = (payloadLen + 3) & ~3;
+    const needed = this.len + 8 + padded;
+    this.ensureCapacity(needed);
+    const hdr = this.len;
+    this.view.setUint16(hdr, opcode & 0xffff, true);
+    this.view.setUint16(hdr + 2, flags & 0xffff, true);
+    this.view.setUint32(hdr + 4, payloadLen >>> 0, true);
+    const payloadStart = hdr + 8;
+    // Zero trailing pad bytes for strict determinism
+    for (let i = payloadLen; i < padded; i++) {
+      this.buf[payloadStart + i] = 0;
+    }
+    this.len = payloadStart + padded;
+    this.count = (this.count + 1) >>> 0;
+    this.view.setUint32(8, this.count, true);
+    return payloadStart;
+  }
+
+  private ensureCapacity(minBytes: number): void {
+    if (minBytes <= this.buf.byteLength) return;
+    let next = this.buf.byteLength;
+    while (next < minBytes) next *= 2;
+    const grown = new Uint8Array(next);
+    grown.set(this.buf.subarray(0, this.len), 0);
+    this.buf = grown;
+    this.view = new DataView(this.buf.buffer);
+  }
+}
+
+export function countSubmittedTriangles(
+  topology: GpuPrimitiveTopology,
+  elementCount: number,
+): number {
+  if (elementCount <= 0) return 0;
+  switch (topology) {
+    case GpuPrimitiveTopology.TriangleList:
+      return Math.floor(elementCount / 3);
+    case GpuPrimitiveTopology.TriangleStrip:
+      return elementCount >= 3 ? elementCount - 2 : 0;
+    default:
+      return 0;
+  }
+}
+
+export function unpackRgba32ToFloat4(rgba: number): [number, number, number, number] {
+  const r = (rgba & 0xff) / 255;
+  const g = ((rgba >>> 8) & 0xff) / 255;
+  const b = ((rgba >>> 16) & 0xff) / 255;
+  const a = ((rgba >>> 24) & 0xff) / 255;
+  return [r, g, b, a];
+}
+
+/**
+ * Box-filter downsamples a high-res (`1x-4x`) RGBA8888 capture buffer back to `1x` (256x192)
+ * for rare guest CPU VRAM reads of `DISPCAPCNT` captures.
+ */
+export function downsampleRgbaTo1x(
+  src: Uint8Array,
+  srcWidth: number,
+  srcHeight: number,
+  scale: 1 | 2 | 3 | 4,
+): Uint8Array {
+  if (scale <= 1) {
+    return new Uint8Array(src.subarray(0, srcWidth * srcHeight * 4));
+  }
+  const dstW = Math.max(1, Math.floor(srcWidth / scale));
+  const dstH = Math.max(1, Math.floor(srcHeight / scale));
+  const out = new Uint8Array(dstW * dstH * 4);
+  const invSamples = 1 / (scale * scale);
+  for (let dy = 0; dy < dstH; dy++) {
+    for (let dx = 0; dx < dstW; dx++) {
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      const sy0 = dy * scale;
+      const sx0 = dx * scale;
+      for (let ky = 0; ky < scale; ky++) {
+        const rowOff = (sy0 + ky) * srcWidth;
+        for (let kx = 0; kx < scale; kx++) {
+          const off = (rowOff + sx0 + kx) * 4;
+          r += src[off] ?? 0;
+          g += src[off + 1] ?? 0;
+          b += src[off + 2] ?? 0;
+          a += src[off + 3] ?? 0;
+        }
+      }
+      const dstOff = (dy * dstW + dx) * 4;
+      out[dstOff] = Math.round(r * invSamples);
+      out[dstOff + 1] = Math.round(g * invSamples);
+      out[dstOff + 2] = Math.round(b * invSamples);
+      out[dstOff + 3] = Math.round(a * invSamples);
+    }
+  }
+  return out;
+}
+
+export interface AsyncReadbackSlotState {
+  readonly rttId: number;
+  inFlight: boolean;
+  readyFrameIndex: number;
+  lastRequestedFrame: number;
+  completedReads: number;
+  droppedBusyRequests: number;
+  pixels1x: Uint8Array | null;
+}
+
+/**
+ * Non-blocking 1-frame-delayed asynchronous Virtual RTT readback cache (`rtt_id 0..3`).
+ * Never blocks synchronous `run_frame()` (no sync `gl.readPixels` / `await mapAsync` stalls):
+ * callers invoke `scheduleReadback(...)` which returns the latest completed 1-frame-delayed
+ * `1x` RGBA8888 snapshot immediately while updating the cache asynchronously in the background.
+ */
+export class AsyncVirtualRttReadbackCache {
+  private readonly slots: AsyncReadbackSlotState[];
+
+  constructor(poolSize = VIRTUAL_RTT_POOL_SIZE) {
+    this.slots = Array.from({ length: Math.max(1, poolSize) }, (_, rttId) => ({
+      rttId,
+      inFlight: false,
+      readyFrameIndex: -1,
+      lastRequestedFrame: -1,
+      completedReads: 0,
+      droppedBusyRequests: 0,
+      pixels1x: null,
+    }));
+  }
+
+  /**
+   * Kicks off an asynchronous readback if the slot is idle and immediately returns
+   * the most recently completed (typically 1-frame-delayed) `1x` RGBA8888 buffer.
+   */
+  scheduleReadback(
+    rttId: number,
+    frameIndex: number,
+    scale: 1 | 2 | 3 | 4,
+    srcWidth: number,
+    srcHeight: number,
+    startAsyncRead: () => Promise<Uint8Array | null>,
+  ): Uint8Array | null {
+    const slot = this.slots[rttId];
+    if (!slot) return null;
+    slot.lastRequestedFrame = frameIndex;
+
+    if (slot.inFlight) {
+      slot.droppedBusyRequests++;
+      return slot.pixels1x;
+    }
+
+    slot.inFlight = true;
+    void Promise.resolve()
+      .then(() => startAsyncRead())
+      .then((raw) => {
+        if (raw && raw.byteLength >= srcWidth * srcHeight * 4) {
+          slot.pixels1x = downsampleRgbaTo1x(raw, srcWidth, srcHeight, scale);
+          slot.readyFrameIndex = frameIndex;
+          slot.completedReads++;
+        }
+      })
+      .catch(() => {
+        // Non-fatal: keep last cached readback intact
+      })
+      .finally(() => {
+        slot.inFlight = false;
+      });
+
+    return slot.pixels1x;
+  }
+
+  getCachedPixels(rttId: number): Uint8Array | null {
+    return this.slots[rttId]?.pixels1x ?? null;
+  }
+
+  getSlotStats(rttId: number): Readonly<AsyncReadbackSlotState> | null {
+    return this.slots[rttId] ?? null;
+  }
+
+  clear(): void {
+    for (const s of this.slots) {
+      s.inFlight = false;
+      s.readyFrameIndex = -1;
+      s.lastRequestedFrame = -1;
+      s.pixels1x = null;
+    }
+  }
+}
+
+interface CpuRefTexture {
+  readonly width: number;
+  readonly height: number;
+  readonly texFlags: number;
+  readonly rgba: Uint8Array;
+}
+
+export interface CpuReference3dResult {
+  readonly width: number;
+  readonly height: number;
+  readonly internalScale: 1 | 2 | 3 | 4;
+  readonly pixels: Uint8Array;
+  readonly rttPool: ReadonlyArray<Uint8Array | null>;
+  readonly slot0: Nds3dUniformSlot0Data;
+  readonly slot1: Nds3dUniformSlot1Data;
+  readonly viewport: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  readonly scissor: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  readonly metrics: Gpu3dExecutionMetrics;
+}
+
+function sampleCpuTex(tex: CpuRefTexture, uIn: number, vIn: number): [number, number, number, number] {
+  const wrapCoord = (c: number, repeat: boolean, flip: boolean): number => {
+    if (!repeat) return Math.max(0, Math.min(0.999999, c));
+    const floored = Math.floor(c);
+    const frac = c - floored;
+    if (flip && (floored & 1) !== 0) {
+      return 1 - frac;
+    }
+    return frac;
+  };
+  const u = wrapCoord(uIn, (tex.texFlags & NDS_TEX_FLAG.REPEAT_S) !== 0, (tex.texFlags & NDS_TEX_FLAG.FLIP_S) !== 0);
+  const v = wrapCoord(vIn, (tex.texFlags & NDS_TEX_FLAG.REPEAT_T) !== 0, (tex.texFlags & NDS_TEX_FLAG.FLIP_T) !== 0);
+  const tx = Math.max(0, Math.min(tex.width - 1, Math.floor(u * tex.width)));
+  const ty = Math.max(0, Math.min(tex.height - 1, Math.floor(v * tex.height)));
+  const off = (ty * tex.width + tx) * 4;
+  return [
+    (tex.rgba[off] ?? 255) / 255,
+    (tex.rgba[off + 1] ?? 255) / 255,
+    (tex.rgba[off + 2] ?? 255) / 255,
+    (tex.rgba[off + 3] ?? 255) / 255,
+  ];
+}
+
+/**
+ * Deterministic CPU reference implementation of the `WGP1` `SHADER_NDS_3D` pipeline.
+ * Produces identical decoded draw state and reference RGBA8888 pixels at `1x-4x` scale for
+ * unit-testing WebGPU vs WebGL2 draw-state & PSNR parity without requiring hardware GPU drivers.
+ */
+export function executeNds3dCpuReference(
+  cmdBytes: Uint8Array,
+  internalScale: 1 | 2 | 3 | 4 = 1,
+): CpuReference3dResult {
+  const t0 = performance.now();
+  const scale = (Math.max(1, Math.min(4, internalScale | 0)) as 1 | 2 | 3 | 4);
+  const width = NDS_3D_BASE_WIDTH * scale;
+  const height = NDS_3D_BASE_HEIGHT * scale;
+  const pixels = new Uint8Array(width * height * 4);
+  const depthBuf = new Float32Array(width * height).fill(1.0);
+  const rttPool: Array<Uint8Array | null> = Array.from({ length: VIRTUAL_RTT_POOL_SIZE }, () => null);
+  const texCache = new TextureHashCache<CpuRefTexture>(256);
+
+  let slot0 = createDefaultNds3dSlot0(scale);
+  let slot1 = createDefaultNds3dSlot1();
+  let viewport = { x: 0, y: 0, width, height };
+  let scissor = { x: 0, y: 0, width, height };
+  let activeTex: CpuRefTexture | null = null;
+  let verticesF32: Float32Array = new Float32Array(0);
+  let vertexStrideFloats = 12;
+  let indicesU16: Uint16Array | null = null;
+  let indicesU32: Uint32Array | null = null;
+
+  let commandCount = 0;
+  let passCount = 0;
+  let drawCalls = 0;
+  let trianglesSubmitted = 0;
+  let texturesUploaded = 0;
+  let textureCacheHits = 0;
+  let rttCaptures = 0;
+  let rttBinds = 0;
+
+  const rasterizeTri = (i0: number, i1: number, i2: number): void => {
+    const readV = (idx: number) => {
+      const base = idx * vertexStrideFloats;
+      if (base + 11 >= verticesF32.length) return null;
+      const cx = verticesF32[base]!;
+      const cy = verticesF32[base + 1]!;
+      const cz = verticesF32[base + 2]!;
+      const cw = Math.abs(verticesF32[base + 3]!) < 1e-5 ? 1.0 : verticesF32[base + 3]!;
+      const ndcX = cx / cw;
+      const ndcY = cy / cw;
+      const ndcZ = slot0.wBuffer !== 0
+        ? Math.max(0, Math.min(1, verticesF32[base + 11]! / 4096.0))
+        : (cz / cw + 1.0) * 0.5;
+      return {
+        sx: viewport.x + (ndcX * 0.5 + 0.5) * viewport.width,
+        sy: viewport.y + (0.5 - ndcY * 0.5) * viewport.height,
+        z: ndcZ,
+        r: verticesF32[base + 4]!,
+        g: verticesF32[base + 5]!,
+        b: verticesF32[base + 6]!,
+        a: verticesF32[base + 7]!,
+        u: verticesF32[base + 8]!,
+        v: verticesF32[base + 9]!,
+        flags: Math.max(0, Math.floor(verticesF32[base + 10]! + 0.5)) >>> 0,
+        wDepth: verticesF32[base + 11]!,
+      };
+    };
+
+    const v0 = readV(i0);
+    const v1 = readV(i1);
+    const v2 = readV(i2);
+    if (!v0 || !v1 || !v2) return;
+
+    const area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+    if (Math.abs(area) < 1e-5) return;
+    const invArea = 1 / area;
+
+    const minX = Math.max(scissor.x, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
+    const maxX = Math.min(scissor.x + scissor.width - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
+    const minY = Math.max(scissor.y, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
+    const maxY = Math.min(scissor.y + scissor.height - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+
+    const flags = v0.flags;
+    const polyTextured = (flags & 1) !== 0 && (slot0.disp3dcnt & 1) !== 0;
+    const polyMode = (flags >>> 1) & 3;
+    const polyFog = (flags & 8) !== 0;
+    const polyAlphaTest = (flags & 16) !== 0;
+    const alphaTestEnabled = (slot0.disp3dcnt & 4) !== 0 || polyAlphaTest;
+
+    for (let py = minY; py <= maxY; py++) {
+      if (py < 0 || py >= height) continue;
+      for (let px = minX; px <= maxX; px++) {
+        if (px < 0 || px >= width) continue;
+        const cx = px + 0.5;
+        const cy = py + 0.5;
+        const w0 = ((v1.sx - cx) * (v2.sy - cy) - (v2.sx - cx) * (v1.sy - cy)) * invArea;
+        const w1 = ((v2.sx - cx) * (v0.sy - cy) - (v0.sx - cx) * (v2.sy - cy)) * invArea;
+        const w2 = 1 - w0 - w1;
+        if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+
+        const z = w0 * v0.z + w1 * v1.z + w2 * v2.z;
+        const pidx = py * width + px;
+        if (z > depthBuf[pidx]!) continue;
+
+        const cr = w0 * v0.r + w1 * v1.r + w2 * v2.r;
+        const cg = w0 * v0.g + w1 * v1.g + w2 * v2.g;
+        const cb = w0 * v0.b + w1 * v1.b + w2 * v2.b;
+        const ca = w0 * v0.a + w1 * v1.a + w2 * v2.a;
+        const u = w0 * v0.u + w1 * v1.u + w2 * v2.u;
+        const v = w0 * v0.v + w1 * v1.v + w2 * v2.v;
+        const wDepth = w0 * v0.wDepth + w1 * v1.wDepth + w2 * v2.wDepth;
+
+        const tex = polyTextured && activeTex ? sampleCpuTex(activeTex, u, v) : [1, 1, 1, 1];
+        let r = cr;
+        let g = cg;
+        let b = cb;
+        let a = ca;
+
+        if (polyMode === 0) {
+          r = tex[0]! * cr;
+          g = tex[1]! * cg;
+          b = tex[2]! * cb;
+          a = tex[3]! * ca;
+        } else if (polyMode === 1) {
+          r = cr * (1 - tex[3]!) + tex[0]! * tex[3]!;
+          g = cg * (1 - tex[3]!) + tex[1]! * tex[3]!;
+          b = cb * (1 - tex[3]!) + tex[2]! * tex[3]!;
+          a = ca;
+        } else if (polyMode === 2) {
+          const toonIdx = Math.max(0, Math.min(31, Math.floor(Math.max(0, Math.min(1, cr)) * 31 + 0.5)));
+          const tc = slot1.toonTable[toonIdx] ?? [1, 1, 1, 1];
+          if ((slot0.disp3dcnt & 2) === 0) {
+            r = tex[0]! * tc[0];
+            g = tex[1]! * tc[1];
+            b = tex[2]! * tc[2];
+          } else {
+            r = Math.min(1, tex[0]! * cr + tc[0]);
+            g = Math.min(1, tex[1]! * cg + tc[1]);
+            b = Math.min(1, tex[2]! * cb + tc[2]);
+          }
+          a = tex[3]! * ca;
+        } else {
+          r = tex[0]! * cr * 0.5;
+          g = tex[1]! * cg * 0.5;
+          b = tex[2]! * cb * 0.5;
+          a = tex[3]! * ca;
+        }
+
+        if (a < 1 / 62) continue;
+        if (alphaTestEnabled) {
+          const a5 = Math.floor(Math.max(0, Math.min(1, a)) * 31 + 0.5);
+          if (a5 <= (slot0.alphaTestRef & 31)) continue;
+        }
+
+        if (slot0.fogEnable > 0.5 && (slot0.disp3dcnt & 128) !== 0 && polyFog) {
+          const depthNorm = Math.max(0, Math.min(1, wDepth / 4096));
+          const fogSpan = Math.max(0.0001, Math.pow(2, -Math.max(0, Math.min(10, slot0.fogShift))));
+          const fogFactor = Math.max(0, Math.min(1, (depthNorm - slot0.fogOffset) / fogSpan)) * slot0.fogColor[3];
+          if ((slot0.disp3dcnt & 64) !== 0) {
+            a = a * (1 - fogFactor) + slot0.fogColor[3] * fogFactor;
+          } else {
+            r = r * (1 - fogFactor) + slot0.fogColor[0] * fogFactor;
+            g = g * (1 - fogFactor) + slot0.fogColor[1] * fogFactor;
+            b = b * (1 - fogFactor) + slot0.fogColor[2] * fogFactor;
+            a = a * (1 - fogFactor) + slot0.fogColor[3] * fogFactor;
+          }
+        }
+
+        depthBuf[pidx] = z;
+        const off = pidx * 4;
+        const dstA = (pixels[off + 3] ?? 0) / 255;
+        if ((slot0.disp3dcnt & 8) !== 0 && a < 0.999 && dstA > 0) {
+          const dr = (pixels[off] ?? 0) / 255;
+          const dg = (pixels[off + 1] ?? 0) / 255;
+          const db = (pixels[off + 2] ?? 0) / 255;
+          pixels[off] = Math.round(Math.max(0, Math.min(1, r * a + dr * (1 - a))) * 255);
+          pixels[off + 1] = Math.round(Math.max(0, Math.min(1, g * a + dg * (1 - a))) * 255);
+          pixels[off + 2] = Math.round(Math.max(0, Math.min(1, b * a + db * (1 - a))) * 255);
+          pixels[off + 3] = Math.round(Math.max(0, Math.min(1, a + dstA * (1 - a))) * 255);
+        } else {
+          pixels[off] = Math.round(Math.max(0, Math.min(1, r)) * 255);
+          pixels[off + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
+          pixels[off + 2] = Math.round(Math.max(0, Math.min(1, b)) * 255);
+          pixels[off + 3] = Math.round(Math.max(0, Math.min(1, a)) * 255);
+        }
+      }
+    }
+  };
+
+  for (const cmd of iterateGpuCommands(cmdBytes)) {
+    commandCount++;
+    switch (cmd.opcode) {
+      case GpuCommandOpcode.BeginPass: {
+        passCount++;
+        if ((cmd.clearFlags & 1) !== 0) {
+          const r = cmd.clearRgba & 0xff;
+          const g = (cmd.clearRgba >>> 8) & 0xff;
+          const b = (cmd.clearRgba >>> 16) & 0xff;
+          const a = (cmd.clearRgba >>> 24) & 0xff;
+          for (let i = 0; i < pixels.length; i += 4) {
+            pixels[i] = r;
+            pixels[i + 1] = g;
+            pixels[i + 2] = b;
+            pixels[i + 3] = a;
+          }
+        }
+        if ((cmd.clearFlags & 2) !== 0) {
+          depthBuf.fill(cmd.clearDepth);
+        }
+        break;
+      }
+      case GpuCommandOpcode.SetViewport:
+        viewport = {
+          x: Math.round(cmd.x * scale),
+          y: Math.round(cmd.y * scale),
+          width: Math.max(1, Math.round(cmd.width * scale)),
+          height: Math.max(1, Math.round(cmd.height * scale)),
+        };
+        break;
+      case GpuCommandOpcode.SetScissor:
+        scissor = {
+          x: cmd.x * scale,
+          y: cmd.y * scale,
+          width: cmd.width * scale,
+          height: cmd.height * scale,
+        };
+        break;
+      case GpuCommandOpcode.UploadTexture: {
+        const existing = texCache.get(cmd.contentHash);
+        if (existing) {
+          textureCacheHits++;
+        } else {
+          texturesUploaded++;
+          texCache.set(cmd.contentHash, {
+            width: Math.max(1, cmd.width),
+            height: Math.max(1, cmd.height),
+            texFlags: cmd.texFlags,
+            rgba: new Uint8Array(cmd.data),
+          });
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindTexture:
+        activeTex = texCache.get(cmd.contentHash) ?? null;
+        break;
+      case GpuCommandOpcode.SetUniforms:
+        if (cmd.slot === 0) {
+          slot0 = unpackNds3dUniformSlot0(cmd.data);
+          slot0.internalScale = scale;
+        } else if (cmd.slot === 1) {
+          slot1 = unpackNds3dUniformSlot1(cmd.data);
+        }
+        break;
+      case GpuCommandOpcode.UploadVertices: {
+        vertexStrideFloats = Math.max(12, Math.floor(cmd.strideBytes / 4));
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        verticesF32 = new Float32Array(aligned.buffer, 0, Math.floor(aligned.byteLength / 4));
+        break;
+      }
+      case GpuCommandOpcode.UploadIndices: {
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        if (cmd.indexFormat === GpuIndexFormat.Uint32) {
+          indicesU32 = new Uint32Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU16 = null;
+        } else {
+          indicesU16 = new Uint16Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU32 = null;
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawArrays: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i += 3) {
+            rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i++) {
+            rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawIndexed: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
+        const getIdx = (pos: number): number =>
+          (indicesU32 ? (indicesU32[pos] ?? 0) : (indicesU16?.[pos] ?? 0)) + cmd.baseVertex;
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.indexCount; i += 3) {
+            rasterizeTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.indexCount; i++) {
+            rasterizeTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.CaptureVirtualRtt: {
+        rttCaptures++;
+        const id = cmd.rttId & 3;
+        rttPool[id] = new Uint8Array(pixels);
+        break;
+      }
+      case GpuCommandOpcode.BindVirtualRtt: {
+        rttBinds++;
+        const id = cmd.rttId & 3;
+        const captured = rttPool[id];
+        if (captured) {
+          activeTex = { width, height, texFlags: 0, rgba: captured };
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return {
+    width,
+    height,
+    internalScale: scale,
+    pixels,
+    rttPool,
+    slot0,
+    slot1,
+    viewport,
+    scissor,
+    metrics: {
+      backend: "webgpu",
+      internalScale: scale,
+      targetWidth: width,
+      targetHeight: height,
+      commandCount,
+      passCount,
+      drawCalls,
+      trianglesSubmitted,
+      texturesUploaded,
+      textureCacheHits,
+      textureCacheSize: texCache.size,
+      rttCaptures,
+      rttBinds,
+      gpuMs: performance.now() - t0,
+    },
+  };
+}
+
+/**
+ * Computes Peak Signal-to-Noise Ratio (PSNR in dB) between two RGBA8888 buffers.
+ * Returns `Infinity` for bit-exact identical frames; `>= 40 dB` indicates tight perceptual parity.
+ */
+export function computePsnrDb(a: Uint8Array, b: Uint8Array): number {
+  const len = Math.min(a.byteLength, b.byteLength);
+  if (len === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < len; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    sumSq += diff * diff;
+  }
+  if (sumSq === 0) return Number.POSITIVE_INFINITY;
+  const mse = sumSq / len;
+  return 10 * Math.log10((255 * 255) / mse);
+}
+
+export interface BackendParityReport {
+  readonly drawStateExactMatch: boolean;
+  readonly psnrDb: number;
+  readonly passesPsnrThreshold: boolean;
+  readonly mismatchReasons: readonly string[];
+}
+
+/**
+ * Compares decoded draw-state telemetry between WebGPU and WebGL2 executions (and optional
+ * RGBA8888 framebuffer captures via PSNR) at `1x`, `2x`, `3x`, or `4x` internal resolution.
+ */
+export function verifyWebGpuWebGl2Parity(
+  webgpuMetrics: Gpu3dExecutionMetrics,
+  webgl2Metrics: Gpu3dExecutionMetrics,
+  webgpuPixels?: Uint8Array,
+  webgl2Pixels?: Uint8Array,
+  minPsnrDb = 40.0,
+): BackendParityReport {
+  const mismatchReasons: string[] = [];
+  const compareFields: ReadonlyArray<keyof Gpu3dExecutionMetrics> = [
+    "internalScale",
+    "targetWidth",
+    "targetHeight",
+    "commandCount",
+    "passCount",
+    "drawCalls",
+    "trianglesSubmitted",
+    "texturesUploaded",
+    "textureCacheHits",
+    "textureCacheSize",
+    "rttCaptures",
+    "rttBinds",
+  ];
+  for (const field of compareFields) {
+    if (webgpuMetrics[field] !== webgl2Metrics[field]) {
+      mismatchReasons.push(
+        `${field}: webgpu=${String(webgpuMetrics[field])} vs webgl2=${String(webgl2Metrics[field])}`,
+      );
+    }
+  }
+  const psnrDb =
+    webgpuPixels && webgl2Pixels ? computePsnrDb(webgpuPixels, webgl2Pixels) : Number.POSITIVE_INFINITY;
+  const passesPsnrThreshold = psnrDb >= minPsnrDb;
+  if (!passesPsnrThreshold) {
+    mismatchReasons.push(`PSNR ${psnrDb.toFixed(2)} dB < ${minPsnrDb} dB`);
+  }
+  return {
+    drawStateExactMatch: mismatchReasons.length === 0,
+    psnrDb,
+    passesPsnrThreshold,
+    mismatchReasons,
+  };
+}

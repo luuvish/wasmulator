@@ -10,6 +10,7 @@ import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-
 import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_SNES_VIDEO_OPTIONS,
+  NDS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
@@ -26,6 +27,7 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type Nds3dScale,
   type ResetKind,
   type RewindStats,
   type SnesMousePort,
@@ -99,6 +101,8 @@ export interface WasmBridgeMachineInstance {
   set_expansion_audio?(msxAudio: boolean, moonsound: boolean): void;
   set_snes_video_options?(pseudoHiresBlend: boolean, deinterlace: string): void;
   set_snes_mouse_port?(port: number): void;
+  set_nds_3d_scale?(scale: number): void;
+  mount_host_media?(slotId: number, handle: number, byteLen: number, writable: boolean): void;
   cassette_rewind?(): void;
   cassette_fast_forward?(): void;
   cassette_seek?(blockIndex: number): void;
@@ -168,7 +172,16 @@ function normalizeExtension(ext: string): string {
 function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] {
   if (key.startsWith("cbios_")) return "cbios";
   if (key.includes("wavebank")) return "wavebank";
-  if (key === "main" || key === "sub" || key === "disk") return "bios";
+  if (
+    key === "main" ||
+    key === "sub" ||
+    key === "disk" ||
+    key === "nds-bios7" ||
+    key === "nds-bios9" ||
+    key === "nds-firmware"
+  ) {
+    return "bios";
+  }
   return "extension";
 }
 
@@ -301,6 +314,8 @@ export class WasmHybridCore implements CoreInstance {
   private cachedEpoch = -1;
   private inputView = new Uint8Array(0);
   private videoView = new Uint8Array(0);
+  private videoView1 = new Uint8Array(0);
+  private gpuCmdView = new Uint8Array(0);
   private audioCapacityView = new Float32Array(0);
   private drcFillRatio = 0.5;
   private ramRegionSize = 2048;
@@ -313,6 +328,7 @@ export class WasmHybridCore implements CoreInstance {
   private snesRegion: SnesRegion = "ntsc";
   private snesVideoOptions: SnesVideoOptions = { ...DEFAULT_SNES_VIDEO_OPTIONS };
   private snesMousePort: SnesMousePort = -1;
+  private nds3dScale: Nds3dScale = 1;
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -354,6 +370,20 @@ export class WasmHybridCore implements CoreInstance {
     const videoPtr = this.bridge.video_buffer_ptr(0);
     const videoLen = this.bridge.video_buffer_len(0);
     this.videoView = videoLen > 0 ? new Uint8Array(buf, videoPtr, videoLen) : new Uint8Array(0);
+
+    const video1Ptr = this.bridge.video_buffer_ptr(1);
+    const video1Len = this.bridge.video_buffer_len(1);
+    this.videoView1 =
+      video1Len > 0 && video1Ptr + video1Len <= buf.byteLength
+        ? new Uint8Array(buf, video1Ptr, video1Len)
+        : new Uint8Array(0);
+
+    const gpuPtr = this.bridge.gpu_cmd_buffer_ptr();
+    const gpuLen = this.bridge.gpu_cmd_buffer_len();
+    this.gpuCmdView =
+      gpuLen > 0 && gpuPtr + gpuLen <= buf.byteLength
+        ? new Uint8Array(buf, gpuPtr, gpuLen)
+        : new Uint8Array(0);
 
     const audioPtr = this.bridge.audio_buffer_ptr();
     const audioCap = this.bridge.audio_buffer_capacity_samples();
@@ -492,6 +522,49 @@ export class WasmHybridCore implements CoreInstance {
     return this.snesMousePort;
   }
 
+  setNds3dScale(scale: Nds3dScale): void {
+    this.nds3dScale = (Math.max(1, Math.min(4, scale | 0)) as Nds3dScale);
+    this.bridge.set_nds_3d_scale?.(this.nds3dScale);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getNds3dScale(): Nds3dScale {
+    return this.nds3dScale;
+  }
+
+  mountHostMedia(
+    slotId: number,
+    _name: string,
+    handle: number,
+    totalSize: number,
+    writable: boolean,
+  ): boolean {
+    if (typeof this.bridge.mount_host_media !== "function") {
+      return false;
+    }
+    this.bridge.mount_host_media(slotId, handle, totalSize, writable);
+    this.rewindBufferedFrames = 0;
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
+  getGpuCommandBuffer(): Uint8Array | null {
+    this.refreshLinearMemoryViews(false);
+    const len = this.bridge.gpu_cmd_buffer_len() >>> 0;
+    if (len < 12) return null;
+    const ptr = this.bridge.gpu_cmd_buffer_ptr() >>> 0;
+    const buf = this.memory.buffer;
+    if (ptr + len > buf.byteLength) return null;
+    if (
+      this.gpuCmdView.buffer !== buf ||
+      this.gpuCmdView.byteOffset !== ptr ||
+      this.gpuCmdView.byteLength < len
+    ) {
+      this.gpuCmdView = new Uint8Array(buf, ptr, len);
+    }
+    return this.gpuCmdView.subarray(0, len);
+  }
+
   getMediaBytes(slotId: number): Uint8Array | null {
     if (this.bridge.export_media) {
       try {
@@ -617,6 +690,14 @@ export class WasmHybridCore implements CoreInstance {
           videoLen > 0 ? new Uint8Array(this.memory.buffer, videoPtr, videoLen) : new Uint8Array(0);
       }
       pixels = this.videoView.subarray(0, byteLen);
+    } else if (displayId === 1) {
+      const videoPtr = this.bridge.video_buffer_ptr(1);
+      if (this.videoView1.byteOffset !== videoPtr || this.videoView1.byteLength < byteLen) {
+        const videoLen = Math.max(byteLen, this.bridge.video_buffer_len(1));
+        this.videoView1 =
+          videoLen > 0 ? new Uint8Array(this.memory.buffer, videoPtr, videoLen) : new Uint8Array(0);
+      }
+      pixels = this.videoView1.subarray(0, byteLen);
     } else {
       pixels = new Uint8Array(this.memory.buffer, this.bridge.video_buffer_ptr(displayId), byteLen);
     }
@@ -723,6 +804,9 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "snes") {
       return this.getMediaBytes(SNES_MEDIA_SLOT.SRAM);
     }
+    if (this.descriptor.slug === "nds") {
+      return this.getMediaBytes(NDS_MEDIA_SLOT.SAVE_BACKUP);
+    }
     return null;
   }
 
@@ -730,6 +814,10 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "snes" && bytes.byteLength > 0) {
       this.bridge.mount_media(SNES_MEDIA_SLOT.SRAM, bytes, true);
       this.mountedWritableSlots.set(SNES_MEDIA_SLOT.SRAM, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "nds" && bytes.byteLength > 0) {
+      this.bridge.mount_media(NDS_MEDIA_SLOT.SAVE_BACKUP, bytes, true);
+      this.mountedWritableSlots.set(NDS_MEDIA_SLOT.SAVE_BACKUP, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
     }
   }
@@ -807,9 +895,91 @@ export function resolveAssetUrl(path: string, baseHref?: string): string {
  * Gracefully falls back to the built-in interactive MockCore if the compiled artifact
  * has not been placed in `apps/web/public/wasm/` yet.
  */
+export interface GlobalHostBlockBindings {
+  __wasmulator_host_block_read?: (
+    handle: number,
+    offsetLo: number,
+    offsetHi: number,
+    dstPtr: number,
+    len: number,
+  ) => number;
+  __wasmulator_host_block_write?: (
+    handle: number,
+    offsetLo: number,
+    offsetHi: number,
+    srcPtr: number,
+    len: number,
+  ) => number;
+  __wasmulator_host_block_flush?: (handle: number) => number;
+}
+
+/**
+ * Registers `#[wasm_bindgen(js_namespace = globalThis)]` synchronous host BlockStorage
+ * callbacks (`__wasmulator_host_block_read/write/flush`) used by >64 MiB WASM cores
+ * (`FileReaderSync` / OPFS `SyncAccessHandle`) without bare `'env'` ESM specifiers.
+ */
+export function registerGlobalHostBlockCallbacks(
+  getMemory: () => WebAssembly.Memory | null,
+  blockStorage: SyncBlockStorageHost,
+  target: GlobalHostBlockBindings = globalThis as unknown as GlobalHostBlockBindings,
+): () => void {
+  const prevRead = target.__wasmulator_host_block_read;
+  const prevWrite = target.__wasmulator_host_block_write;
+  const prevFlush = target.__wasmulator_host_block_flush;
+
+  target.__wasmulator_host_block_read = (
+    handle: number,
+    offsetLo: number,
+    offsetHi: number,
+    dstPtr: number,
+    len: number,
+  ): number => {
+    const mem = getMemory();
+    if (!mem || len < 0) return -1;
+    const ptr = dstPtr >>> 0;
+    const byteLen = len >>> 0;
+    const buf = mem.buffer;
+    if (ptr + byteLen > buf.byteLength) return -1;
+    const offset = (offsetLo >>> 0) + (offsetHi >>> 0) * 0x100000000;
+    const dst = new Uint8Array(buf, ptr, byteLen);
+    return blockStorage.read(handle >>> 0, offset, dst);
+  };
+
+  target.__wasmulator_host_block_write = (
+    handle: number,
+    offsetLo: number,
+    offsetHi: number,
+    srcPtr: number,
+    len: number,
+  ): number => {
+    const mem = getMemory();
+    if (!mem || len < 0) return -1;
+    const ptr = srcPtr >>> 0;
+    const byteLen = len >>> 0;
+    const buf = mem.buffer;
+    if (ptr + byteLen > buf.byteLength) return -1;
+    const offset = (offsetLo >>> 0) + (offsetHi >>> 0) * 0x100000000;
+    const src = new Uint8Array(buf, ptr, byteLen);
+    return blockStorage.write(handle >>> 0, offset, src);
+  };
+
+  target.__wasmulator_host_block_flush = (handle: number): number => {
+    if (typeof blockStorage.flush === "function") {
+      return blockStorage.flush(handle >>> 0);
+    }
+    return 0;
+  };
+
+  return () => {
+    target.__wasmulator_host_block_read = prevRead;
+    target.__wasmulator_host_block_write = prevWrite;
+    target.__wasmulator_host_block_flush = prevFlush;
+  };
+}
+
 export async function loadSystemCore(
   slug: SystemSlug,
-  _blockStorage: SyncBlockStorageHost,
+  blockStorage: SyncBlockStorageHost,
   basePath = "/wasm",
 ): Promise<CoreLoadResult> {
   const cleanBase = basePath.replace(/\/$/, "");
@@ -886,6 +1056,7 @@ export async function loadSystemCore(
       };
     }
 
+    registerGlobalHostBlockCallbacks(() => wasmInit.memory, blockStorage);
     const instance = new MachineCtor();
     return {
       core: new WasmHybridCore(slug, wasmInit.memory, instance),

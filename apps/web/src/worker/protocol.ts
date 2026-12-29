@@ -11,6 +11,8 @@ import type {
   MsxMachineProfile,
   MsxProfileConfig,
   MsxRegion,
+  Nds3dScale,
+  NdsRuntimeConfig,
   RamSearchHit,
   RamSearchOp,
   RendererBackendKind,
@@ -62,6 +64,7 @@ export type MainToWorkerMessage =
   | { type: "set-snes-region"; region: SnesRegion }
   | { type: "set-snes-video-options"; options: SnesVideoOptions }
   | { type: "set-snes-mouse-port"; port: SnesMousePort }
+  | { type: "set-nds-3d-scale"; scale: Nds3dScale }
   | {
       type: "cassette-control";
       action: "rewind" | "fast-forward" | "seek";
@@ -114,6 +117,7 @@ export type WorkerToMainMessage =
       msxProfile?: MsxProfileConfig;
       msxExpansionAudio?: MsxExpansionAudioConfig;
       snesConfig?: SnesRuntimeConfig;
+      ndsConfig?: NdsRuntimeConfig;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
     }
@@ -136,6 +140,11 @@ export type WorkerToMainMessage =
       frameWidth?: number;
       frameHeight?: number;
       frameInterlacedField?: InterlaceField;
+      frame1Pixels?: Uint8Array;
+      frame1Width?: number;
+      frame1Height?: number;
+      gpuCmdBytes?: Uint8Array;
+      nds3dScale?: Nds3dScale;
     }
   | { type: "step-skipped"; rewindStats?: RewindStats }
   | { type: "shader-result"; result: ShaderApplyResult }
@@ -178,6 +187,10 @@ export type WorkerToMainMessage =
   | {
       type: "snes-mouse-port-updated";
       port: SnesMousePort;
+    }
+  | {
+      type: "nds-3d-scale-updated";
+      scale: Nds3dScale;
     }
   | {
       type: "firmware-mounted";

@@ -49,6 +49,23 @@ export interface RenderFrameMetrics {
   readonly interlacedField?: InterlaceField;
 }
 
+export interface Gpu3dExecutionMetrics {
+  readonly backend: RendererBackendKind;
+  readonly internalScale: 1 | 2 | 3 | 4;
+  readonly targetWidth: number;
+  readonly targetHeight: number;
+  readonly commandCount: number;
+  readonly passCount: number;
+  readonly drawCalls: number;
+  readonly trianglesSubmitted: number;
+  readonly texturesUploaded: number;
+  readonly textureCacheHits: number;
+  readonly textureCacheSize: number;
+  readonly rttCaptures: number;
+  readonly rttBinds: number;
+  readonly gpuMs: number;
+}
+
 export interface RenderBackend {
   readonly kind: RendererBackendKind;
   readonly activeShaderName: string;
@@ -60,6 +77,18 @@ export interface RenderBackend {
   ): Promise<ShaderApplyResult>;
   setCustomShader(preset: CustomShaderPreset): Promise<ShaderApplyResult>;
   present2D(surface: VideoSurfaceView, frameIndex: number): RenderFrameMetrics;
+  presentDual2D?(
+    top: VideoSurfaceView,
+    bottom: VideoSurfaceView,
+    frameIndex: number,
+  ): RenderFrameMetrics;
+  executeGpuCommands?(
+    cmdBytes: Uint8Array,
+    internalScale: 1 | 2 | 3 | 4,
+    frameIndex?: number,
+  ): Gpu3dExecutionMetrics;
+  getVirtualRttReadback?(rttId: number): Uint8Array | null;
+  getLastGpu3dMetrics?(): Gpu3dExecutionMetrics | null;
   dispose(): void;
 }
 

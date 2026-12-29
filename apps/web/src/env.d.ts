@@ -129,8 +129,8 @@ interface GPUDevice {
     label?: string;
     magFilter?: "nearest" | "linear";
     minFilter?: "nearest" | "linear";
-    addressModeU?: "clamp-to-edge" | "repeat";
-    addressModeV?: "clamp-to-edge" | "repeat";
+    addressModeU?: "clamp-to-edge" | "repeat" | "mirror-repeat";
+    addressModeV?: "clamp-to-edge" | "repeat" | "mirror-repeat";
   }): GPUSampler;
   createBindGroupLayout(descriptor: {
     label?: string;
@@ -167,6 +167,9 @@ interface GPUQueue {
 }
 
 interface GPUBuffer {
+  mapAsync?(mode: number, offset?: number, size?: number): Promise<void>;
+  getMappedRange?(offset?: number, size?: number): ArrayBuffer;
+  unmap?(): void;
   destroy(): void;
 }
 
@@ -190,21 +193,57 @@ type GPUBindingResource =
   | GPUTextureView
   | { buffer: GPUBuffer; offset?: number; size?: number };
 
+interface GPUVertexAttribute {
+  format: string;
+  offset: number;
+  shaderLocation: number;
+}
+
+interface GPUVertexBufferLayout {
+  arrayStride: number;
+  stepMode?: "vertex" | "instance";
+  attributes: GPUVertexAttribute[];
+}
+
+interface GPUBlendComponent {
+  operation?: "add" | "subtract" | "reverse-subtract" | "min" | "max";
+  srcFactor?: string;
+  dstFactor?: string;
+}
+
+interface GPUColorTargetState {
+  format: GPUTextureFormat;
+  blend?: {
+    color: GPUBlendComponent;
+    alpha: GPUBlendComponent;
+  };
+  writeMask?: number;
+}
+
+interface GPUDepthStencilState {
+  format: GPUTextureFormat;
+  depthWriteEnabled: boolean;
+  depthCompare: "never" | "less" | "equal" | "less-equal" | "greater" | "not-equal" | "greater-equal" | "always";
+}
+
 interface GPURenderPipelineDescriptor {
   label?: string;
   layout: "auto" | GPUPipelineLayout;
   vertex: {
     module: GPUShaderModule;
     entryPoint: string;
+    buffers?: GPUVertexBufferLayout[];
   };
   fragment: {
     module: GPUShaderModule;
     entryPoint: string;
-    targets: Array<{ format: GPUTextureFormat }>;
+    targets: GPUColorTargetState[];
   };
   primitive?: {
-    topology?: "triangle-list" | "triangle-strip";
+    topology?: "point-list" | "line-list" | "line-strip" | "triangle-list" | "triangle-strip";
+    cullMode?: "none" | "front" | "back";
   };
+  depthStencil?: GPUDepthStencilState;
 }
 
 interface GPUCommandEncoder {
@@ -215,24 +254,55 @@ interface GPUCommandEncoder {
       loadOp: "clear" | "load";
       storeOp: "store" | "discard";
     }>;
+    depthStencilAttachment?: {
+      view: GPUTextureView;
+      depthClearValue?: number;
+      depthLoadOp?: "clear" | "load";
+      depthStoreOp?: "store" | "discard";
+    };
   }): GPURenderPassEncoder;
+  copyTextureToTexture?(
+    source: { texture: GPUTexture; mipLevel?: number; origin?: { x?: number; y?: number; z?: number } },
+    destination: { texture: GPUTexture; mipLevel?: number; origin?: { x?: number; y?: number; z?: number } },
+    copySize: [number, number] | { width: number; height: number; depthOrArrayLayers?: number },
+  ): void;
+  copyTextureToBuffer?(
+    source: { texture: GPUTexture; mipLevel?: number; origin?: { x?: number; y?: number; z?: number } },
+    destination: { buffer: GPUBuffer; offset?: number; bytesPerRow: number; rowsPerImage?: number },
+    copySize: [number, number] | { width: number; height: number; depthOrArrayLayers?: number },
+  ): void;
   finish(): GPUCommandBuffer;
 }
 
 interface GPURenderPassEncoder {
   setPipeline(pipeline: GPURenderPipeline): void;
   setBindGroup(index: number, bindGroup: GPUBindGroup): void;
+  setVertexBuffer?(slot: number, buffer: GPUBuffer, offset?: number, size?: number): void;
+  setIndexBuffer?(buffer: GPUBuffer, indexFormat: "uint16" | "uint32", offset?: number, size?: number): void;
   setViewport(x: number, y: number, width: number, height: number, minDepth: number, maxDepth: number): void;
+  setScissorRect?(x: number, y: number, width: number, height: number): void;
   draw(vertexCount: number, instanceCount?: number, firstVertex?: number, firstInstance?: number): void;
+  drawIndexed?(
+    indexCount: number,
+    instanceCount?: number,
+    firstIndex?: number,
+    baseVertex?: number,
+    firstInstance?: number,
+  ): void;
   end(): void;
 }
 
 declare var GPUBufferUsage: {
+  readonly MAP_READ?: number;
+  readonly COPY_SRC?: number;
   readonly COPY_DST: number;
+  readonly INDEX?: number;
+  readonly VERTEX?: number;
   readonly UNIFORM: number;
 };
 
 declare var GPUTextureUsage: {
+  readonly COPY_SRC?: number;
   readonly COPY_DST: number;
   readonly TEXTURE_BINDING: number;
   readonly RENDER_ATTACHMENT: number;
@@ -242,3 +312,10 @@ declare var GPUShaderStage: {
   readonly VERTEX: number;
   readonly FRAGMENT: number;
 };
+
+declare var GPUMapMode:
+  | {
+      readonly READ: number;
+      readonly WRITE: number;
+    }
+  | undefined;

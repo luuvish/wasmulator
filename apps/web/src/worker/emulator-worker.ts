@@ -17,6 +17,7 @@ import {
 import type {
   CoreInstance,
   MovieStats,
+  Nds3dScale,
   SystemSlug,
   TransportMode,
 } from "../abi/types.js";
@@ -41,6 +42,11 @@ import {
 } from "../transport/sab-ring-buffer.js";
 import { computeDrcRatioFromFill } from "../transport/transport.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
+import {
+  dispatchNdsControlMessage,
+  getNdsRuntimeConfig,
+  mountLargeMediaDevice,
+} from "./nds-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 
 const workerScope = self as unknown as WorkerGlobalScopeLike;
@@ -55,6 +61,7 @@ let portAudioFillFrames = AUDIO_TARGET_WATERMARK_FRAMES;
 let portAudioCapacity = AUDIO_RING_CAPACITY_FRAMES;
 let sampleRate = 48000;
 let drcRatio = 1.0;
+let activeScale3d: Nds3dScale = 1;
 
 const blockStorage = new WorkerBlockStorageBridge();
 const opfsStore = new OpfsStore();
@@ -110,6 +117,9 @@ async function initSystem(slug: SystemSlug): Promise<void> {
   const loaded = await loadSystemCore(slug, blockStorage);
   core = loaded.core;
   core.setAudioSampleRate(sampleRate);
+  if (core.descriptor.slug === "nds") {
+    core.setNds3dScale?.(activeScale3d);
+  }
   if (core.handlesNativeRewind) {
     rewindBuffer.clear();
   } else {
@@ -129,9 +139,88 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     msxProfile: core.getMsxProfile?.(),
     msxExpansionAudio: core.getMsxExpansionAudio?.(),
     snesConfig: getSnesRuntimeConfig(core),
+    ndsConfig: getNdsRuntimeConfig(core),
     cassetteStatus: core.getCassetteStatus?.(),
     opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
   });
+}
+
+function presentActiveCoreFrame(frameIndex: number): {
+  gpuMs: number;
+  videoWidth: number;
+  videoHeight: number;
+  framePixels?: Uint8Array;
+  frameWidth?: number;
+  frameHeight?: number;
+  frameInterlacedField: "progressive" | "even" | "odd";
+  frame1Pixels?: Uint8Array;
+  frame1Width?: number;
+  frame1Height?: number;
+  gpuCmdBytes?: Uint8Array;
+  nds3dScale?: Nds3dScale;
+  transfer: Transferable[];
+} {
+  const c = core!;
+  const surface0 = c.getVideoSurface(0);
+  const isDual = c.descriptor.displays.length >= 2;
+  const surface1 = isDual ? c.getVideoSurface(1) : null;
+  const gpuCmds = c.descriptor.supportsGpu3d ? (c.getGpuCommandBuffer?.() ?? null) : null;
+
+  let gpuMs = 0;
+  let framePixels: Uint8Array | undefined;
+  let frameWidth: number | undefined;
+  let frameHeight: number | undefined;
+  let frame1Pixels: Uint8Array | undefined;
+  let frame1Width: number | undefined;
+  let frame1Height: number | undefined;
+  let gpuCmdBytes: Uint8Array | undefined;
+  const transfer: Transferable[] = [];
+
+  if (renderer) {
+    if (gpuCmds && gpuCmds.byteLength >= 12 && renderer.executeGpuCommands) {
+      const m3d = renderer.executeGpuCommands(gpuCmds, activeScale3d, frameIndex);
+      gpuMs += m3d.gpuMs;
+    }
+    if (isDual && surface1 && renderer.presentDual2D) {
+      const metrics = renderer.presentDual2D(surface0, surface1, frameIndex);
+      gpuMs += metrics.gpuMs;
+    } else {
+      const metrics = renderer.present2D(surface0, frameIndex);
+      gpuMs += metrics.gpuMs;
+    }
+  } else {
+    // Main-thread renderer fallback: transfer copies of RGBA frame(s) and optional WGP1 stream
+    framePixels = new Uint8Array(surface0.pixels);
+    frameWidth = surface0.width;
+    frameHeight = surface0.height;
+    transfer.push(framePixels.buffer);
+    if (isDual && surface1) {
+      frame1Pixels = new Uint8Array(surface1.pixels);
+      frame1Width = surface1.width;
+      frame1Height = surface1.height;
+      transfer.push(frame1Pixels.buffer);
+    }
+    if (gpuCmds && gpuCmds.byteLength >= 12) {
+      gpuCmdBytes = new Uint8Array(gpuCmds);
+      transfer.push(gpuCmdBytes.buffer);
+    }
+  }
+
+  return {
+    gpuMs,
+    videoWidth: surface0.width,
+    videoHeight: surface0.height,
+    framePixels,
+    frameWidth,
+    frameHeight,
+    frameInterlacedField: surface0.interlacedField,
+    frame1Pixels,
+    frame1Width,
+    frame1Height,
+    gpuCmdBytes,
+    nds3dScale: c.descriptor.supportsGpu3d ? activeScale3d : undefined,
+    transfer,
+  };
 }
 
 function pushAudioToTransport(samples: Float32Array, muteAudio: boolean): number {
@@ -219,16 +308,20 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
             if (syncHandle) {
               const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, isWritable);
-              blockStorage.mount(msg.slotId, dev);
-              activeMediaBacking = dev.kind;
-              const headerSample = new Uint8Array(Math.min(65536, dev.byteLength));
-              dev.readSync(0, headerSample);
-              core.mountMedia(msg.slotId, msg.name, headerSample, dev.byteLength, isWritable);
+              const mounted = mountLargeMediaDevice(
+                core,
+                blockStorage,
+                msg.slotId,
+                msg.name,
+                dev,
+                isWritable,
+              );
+              activeMediaBacking = mounted.backing;
               rewindBuffer.clear();
               post({
                 type: "notice",
                 severity: "info",
-                message: `Mounted pinned OPFS image '${msg.name}' (${(dev.byteLength / (1024 * 1024)).toFixed(1)} MiB).`,
+                message: `Mounted pinned OPFS image '${msg.name}' (${(dev.byteLength / (1024 * 1024)).toFixed(1)} MiB · ${mounted.hostStreamed ? "OPFS SyncAccessHandle stream" : "header + block cache"}).`,
               });
               break;
             }
@@ -254,13 +347,17 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             activeMediaBacking = dev.kind;
             core.mountMedia(msg.slotId, msg.name, bytes, bytes.byteLength, isWritable);
           } else {
-            // > 64 MiB: instant zero-copy Worker FileReaderSync streaming
+            // > 64 MiB: instant zero-copy Worker FileReaderSync chunk streaming (0s copy into RAM/OPFS)
             const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
-            blockStorage.mount(msg.slotId, dev);
-            activeMediaBacking = dev.kind;
-            const headerSample = new Uint8Array(Math.min(65536, dev.byteLength));
-            dev.readSync(0, headerSample);
-            core.mountMedia(msg.slotId, msg.name, headerSample, dev.byteLength, false);
+            const mounted = mountLargeMediaDevice(
+              core,
+              blockStorage,
+              msg.slotId,
+              msg.name,
+              dev,
+              false,
+            );
+            activeMediaBacking = mounted.backing;
           }
           if (!slotDesc?.hotSwappable) {
             rewindBuffer.clear();
@@ -326,6 +423,16 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       }
       if (result.response) {
         post(result.response, result.transfer);
+      }
+      break;
+    }
+
+    case "set-nds-3d-scale": {
+      activeScale3d = (Math.max(1, Math.min(4, msg.scale | 0)) as Nds3dScale);
+      if (!core) return;
+      const result = dispatchNdsControlMessage(core, msg);
+      if (result.response) {
+        post(result.response);
       }
       break;
     }
@@ -466,23 +573,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         return;
       }
 
-      const surface = core.getVideoSurface(0);
-      let gpuMs = 0;
-      let framePixels: Uint8Array | undefined;
-      let frameWidth: number | undefined;
-      let frameHeight: number | undefined;
-      let transfer: Transferable[] | undefined;
-
-      if (renderer) {
-        const metrics = renderer.present2D(surface, lastStats.frameIndex);
-        gpuMs = metrics.gpuMs;
-      } else {
-        // Main-thread renderer fallback: transfer copy of RGBA frame
-        framePixels = new Uint8Array(surface.pixels);
-        frameWidth = surface.width;
-        frameHeight = surface.height;
-        transfer = [framePixels.buffer];
-      }
+      const presented = presentActiveCoreFrame(lastStats.frameIndex);
 
       const batteryDirty = core.consumeBatteryDirty();
       const dirtyMediaSlots = core.consumeDirtyMediaSlots?.() ?? [];
@@ -490,7 +581,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         {
           type: "frame-done",
           stats: lastStats,
-          gpuMs,
+          gpuMs: presented.gpuMs,
           rendererBackend: renderer ? renderer.kind : "main-thread",
           audioFillPct,
           drcRatio,
@@ -500,14 +591,19 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           dirtyMediaSlots: dirtyMediaSlots.length > 0 ? dirtyMediaSlots : undefined,
           cassetteStatus: core.getCassetteStatus?.(),
           mediaBacking: activeMediaBacking,
-          videoWidth: surface.width,
-          videoHeight: surface.height,
-          framePixels,
-          frameWidth,
-          frameHeight,
-          frameInterlacedField: surface.interlacedField,
+          videoWidth: presented.videoWidth,
+          videoHeight: presented.videoHeight,
+          framePixels: presented.framePixels,
+          frameWidth: presented.frameWidth,
+          frameHeight: presented.frameHeight,
+          frameInterlacedField: presented.frameInterlacedField,
+          frame1Pixels: presented.frame1Pixels,
+          frame1Width: presented.frame1Width,
+          frame1Height: presented.frame1Height,
+          gpuCmdBytes: presented.gpuCmdBytes,
+          nds3dScale: presented.nds3dScale,
         },
-        transfer,
+        presented.transfer.length > 0 ? presented.transfer : undefined,
       );
       break;
     }
@@ -555,22 +651,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       }
 
       // Render the restored frame immediately (audio muted)
-      const surface = core.getVideoSurface(0);
-      let gpuMs = 0;
-      let framePixels: Uint8Array | undefined;
-      let frameWidth: number | undefined;
-      let frameHeight: number | undefined;
-      let transfer: Transferable[] | undefined;
-
-      if (renderer) {
-        const metrics = renderer.present2D(surface, landedFrame);
-        gpuMs = metrics.gpuMs;
-      } else {
-        framePixels = new Uint8Array(surface.pixels);
-        frameWidth = surface.width;
-        frameHeight = surface.height;
-        transfer = [framePixels.buffer];
-      }
+      const presented = presentActiveCoreFrame(landedFrame);
 
       post(
         {
@@ -582,26 +663,33 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             workerMs: 0.1,
             dirtyPagesCount: 0,
           },
-          gpuMs,
+          gpuMs: presented.gpuMs,
           rendererBackend: renderer ? renderer.kind : "main-thread",
           audioFillPct: 0,
           drcRatio: 1.0,
           rewindStats: getRewindStats(),
           movieStats: getMovieStats(),
           batteryDirty: false,
-          videoWidth: surface.width,
-          videoHeight: surface.height,
-          framePixels,
-          frameWidth,
-          frameHeight,
-          frameInterlacedField: surface.interlacedField,
+          videoWidth: presented.videoWidth,
+          videoHeight: presented.videoHeight,
+          framePixels: presented.framePixels,
+          frameWidth: presented.frameWidth,
+          frameHeight: presented.frameHeight,
+          frameInterlacedField: presented.frameInterlacedField,
+          frame1Pixels: presented.frame1Pixels,
+          frame1Width: presented.frame1Width,
+          frame1Height: presented.frame1Height,
+          gpuCmdBytes: presented.gpuCmdBytes,
+          nds3dScale: presented.nds3dScale,
         },
-        transfer,
+        presented.transfer.length > 0 ? presented.transfer : undefined,
       );
       break;
     }
 
     case "set-calibration": {
+      activeScale3d = msg.calibration.scale3d;
+      core?.setNds3dScale?.(activeScale3d);
       renderer?.setCalibration(msg.calibration);
       break;
     }

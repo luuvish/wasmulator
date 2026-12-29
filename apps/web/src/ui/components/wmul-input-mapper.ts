@@ -17,6 +17,9 @@ export interface InputMapperExtraState {
   readonly keyboardCaptured?: boolean;
   readonly pointerLocked?: boolean;
   readonly snesMousePort?: SnesMousePort;
+  readonly liveMicActive?: boolean;
+  readonly syntheticBlowActive?: boolean;
+  readonly lidClosed?: boolean;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -28,6 +31,9 @@ export class WmulInputMapperElement extends HTMLElement {
   private keyboardCaptured = false;
   private pointerLocked = false;
   private snesMousePort: SnesMousePort = -1;
+  private liveMicActive = false;
+  private syntheticBlowActive = false;
+  private lidClosed = false;
   private capturing: { portId: number; button: string } | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
 
@@ -46,6 +52,9 @@ export class WmulInputMapperElement extends HTMLElement {
       if (extra.keyboardCaptured !== undefined) this.keyboardCaptured = extra.keyboardCaptured;
       if (extra.pointerLocked !== undefined) this.pointerLocked = extra.pointerLocked;
       if (extra.snesMousePort !== undefined) this.snesMousePort = extra.snesMousePort;
+      if (extra.liveMicActive !== undefined) this.liveMicActive = extra.liveMicActive;
+      if (extra.syntheticBlowActive !== undefined) this.syntheticBlowActive = extra.syntheticBlowActive;
+      if (extra.lidClosed !== undefined) this.lidClosed = extra.lidClosed;
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
     }
@@ -194,6 +203,36 @@ export class WmulInputMapperElement extends HTMLElement {
         `
         : "";
 
+    const isNds = this.descriptor?.slug === "nds";
+    const ndsControlsHtml = isNds
+      ? `
+          <div class="wmul-port-card" data-el="nds-controls-card">
+            <h4>NDS Touch, Microphone &amp; Lid</h4>
+            <p class="wmul-hint">Click or touch directly on the Bottom Screen (Display 1) for absolute 256×192 stylus input.</p>
+            <div class="wmul-row wmul-mt">
+              <button
+                type="button"
+                class="wmul-btn ${this.syntheticBlowActive ? "wmul-btn--accent is-active" : ""}"
+                data-el="nds-mic-blow"
+              >
+                ${this.syntheticBlowActive ? "Blowing (Hold)" : "Synthetic Blow (Hold)"}
+              </button>
+              <button
+                type="button"
+                class="wmul-btn ${this.liveMicActive ? "wmul-btn--accent is-active" : ""}"
+                data-el="nds-live-mic"
+              >
+                ${this.liveMicActive ? "Live Mic: ON" : "Enable Live Mic"}
+              </button>
+            </div>
+            <label class="wmul-check wmul-mt">
+              <input type="checkbox" data-el="nds-lid-close" ${this.lidClosed ? "checked" : ""} />
+              <span>Lid Closed (Handheld Sleep Switch)</span>
+            </label>
+          </div>
+        `
+      : "";
+
     this.innerHTML = `
       <section class="wmul-panel">
         <div class="wmul-panel-head">
@@ -215,6 +254,7 @@ export class WmulInputMapperElement extends HTMLElement {
 
         ${kbdMatrixHtml}
         ${mouseHtml}
+        ${ndsControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -238,6 +278,26 @@ export class WmulInputMapperElement extends HTMLElement {
 
     this.querySelector<HTMLButtonElement>('[data-el="mouse-lock-btn"]')?.addEventListener("click", () => {
       this.emit("wmul:mouse-lock-toggle", { lock: !this.pointerLocked });
+    });
+
+    const ndsBlow = this.querySelector<HTMLButtonElement>('[data-el="nds-mic-blow"]');
+    if (ndsBlow) {
+      ndsBlow.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        this.emit("wmul:mic-blow-set", { active: true });
+      });
+      const stop = (): void => this.emit("wmul:mic-blow-set", { active: false });
+      ndsBlow.addEventListener("pointerup", stop);
+      ndsBlow.addEventListener("pointercancel", stop);
+      ndsBlow.addEventListener("pointerleave", stop);
+    }
+
+    this.querySelector<HTMLButtonElement>('[data-el="nds-live-mic"]')?.addEventListener("click", () => {
+      this.emit("wmul:toggle-live-mic");
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="nds-lid-close"]')?.addEventListener("change", (ev) => {
+      this.emit("wmul:lid-set", { closed: (ev.target as HTMLInputElement).checked });
     });
 
     this.querySelector<HTMLButtonElement>('[data-el="reset-keys"]')?.addEventListener("click", () => {

@@ -244,6 +244,13 @@ export class WorkerBlockStorageBridge implements SyncBlockStorageHost {
     return this.slots.get(slotId)?.byteLength ?? 0;
   }
 
+  flush(slotId: number): number {
+    const dev = this.slots.get(slotId);
+    if (!dev) return -1;
+    dev.flushSync();
+    return 0;
+  }
+
   flushAll(): void {
     for (const dev of this.slots.values()) {
       dev.flushSync();
