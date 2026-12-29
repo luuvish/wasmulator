@@ -16,8 +16,8 @@ use wasmulator_runtime_common::{
 };
 
 use crate::cli::{
-    collect_all_media_slots, parse_firmware_specs, resolve_gb_color_correction, resolve_system_id,
-    RunArgs,
+    collect_all_media_slots, parse_firmware_specs, resolve_bool_override,
+    resolve_gb_color_correction, resolve_system_id, RunArgs,
 };
 use crate::error::CliError;
 use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
@@ -237,7 +237,7 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
             args.cassette.as_ref(),
         ],
     )?;
-    let (media_path, extra_media_slots) = collect_all_media_slots(
+    let (media_path, mut extra_media_slots) = collect_all_media_slots(
         system,
         &args.media,
         args.save.as_ref(),
@@ -246,6 +246,24 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         args.floppy_b.as_ref(),
         args.cassette.as_ref(),
     )?;
+    if let Some(mc0) = args.mc0.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 1) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 1 specified multiple times (conflict with --mc0 '{}')",
+                mc0.display()
+            )));
+        }
+        extra_media_slots.push((1, mc0.clone()));
+    }
+    if let Some(mc1) = args.mc1.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --mc1 '{}')",
+                mc1.display()
+            )));
+        }
+        extra_media_slots.push((2, mc1.clone()));
+    }
     let config = MachineLaunchConfig {
         system,
         media_path,
@@ -270,6 +288,10 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
             args.gb_color_correction,
             args.no_gb_color_correction,
         ),
+        psx_scale: args.psx_scale,
+        psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
+        psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
+        psx_controller: args.psx_controller.clone(),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -409,10 +431,11 @@ pub fn run_machine(
             // Instruction-level stepping until one video frame completes.
             const MAX_INSTR_PER_FRAME: u32 = 2_000_000;
             const MAX_PSP_TRACE_STEPS_PER_FRAME: u32 = 16_384;
-            let max_steps = if system == SystemId::Psp {
-                MAX_PSP_TRACE_STEPS_PER_FRAME
-            } else {
-                MAX_INSTR_PER_FRAME
+            const MAX_PSX_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            let max_steps = match system {
+                SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
+                SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
+                _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
             let mut completed = false;
@@ -462,9 +485,9 @@ pub fn run_machine(
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
             }
-            // PSP `step_instruction` does not trigger HLE VBlank/audio/video presentation;
-            // finish the frame via `run_frame` once tracing hits a HLE yield/VBlank wait.
-            if system == SystemId::Psp && !completed {
+            // PSP and PSX `step_instruction` do not trigger VBlank/audio/video presentation;
+            // finish the frame via `run_frame` after instruction tracing completes.
+            if matches!(system, SystemId::Psp | SystemId::Psx) && !completed {
                 let stats = if capture_audio {
                     run_frame_with_context(
                         machine,

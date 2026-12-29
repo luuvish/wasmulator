@@ -321,6 +321,42 @@ jobs:
                   },
                   "pre_test_commands": [],
               },
+              {
+                  "id": "psx",
+                  "label": "PSX",
+                  "crate": "wasmulator-psx",
+                  "crate_path": "crates/systems/sys-psx",
+                  "feature": "sys-psx",
+                  "wasm_name": "wasmulator-psx.wasm",
+                  "wasm_artifact": "wasmulator-psx-wasm",
+                  "max_gzip_bytes": 1258291,
+                  "suite_manifest": "tests/suites/psx.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.94,
+                  "min_realtime_x": 5,
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-mips-r3000a",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-sound-psx-spu",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-mips-r3000a",
+                      "crates/chips/cdrom-drive",
+                      "crates/chips/sound-psx-spu",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-mips-r3000a",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-sound-psx-spu",
+                      "wasmulator-psx",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
           ]
 
           SHARED_EXACT = {
@@ -680,8 +716,12 @@ jobs:
         env:
           FETCH_SYSTEM: ${{ matrix.system.fetch_system }}
         run: |
-          python3 tools/test-fetch/fetch-suites.py --system "$FETCH_SYSTEM"
-          python3 tools/test-fetch/fetch-suites.py --system "$FETCH_SYSTEM" --verify-only
+          if [ -n "$FETCH_SYSTEM" ]; then
+            python3 tools/test-fetch/fetch-suites.py --system "$FETCH_SYSTEM"
+            python3 tools/test-fetch/fetch-suites.py --system "$FETCH_SYSTEM" --verify-only
+          else
+            echo "No external fetch-suites assets configured; using built-in clean-room suite."
+          fi
 
       - name: Run ${{ matrix.system.label }} pre-test asset generators
         env:
@@ -791,9 +831,9 @@ jobs:
               "bench",
               "--system",
               sys_id,
-              "--media",
-              bench_media,
           ]
+          if bench_media:
+              cmd.extend(["--media", bench_media])
           for bios_arg in bench_bios_args:
               cmd.extend(["--bios", bios_arg])
           cmd.extend([
