@@ -382,9 +382,11 @@ export function buildPspGuGlslFragmentSource(): string {
 }
 
 /**
- * Alpha-preserving 1x-4x PSP GU 3D composite shader for WebGPU `present2D`:
- * composites the high-resolution `480x272 * scale` GU color target cleanly onto the 16:9 display
+ * Opaque 1x-4x PSP GU 3D composite shader for WebGPU `present2D`:
+ * presents the high-resolution `480x272 * scale` GU color target cleanly onto the 16:9 display
  * viewport while preserving optional handheld LCD gamma/color correction.
+ * On PSP LCD hardware, EDRAM alpha stores stencil bits (not screen transparency), so alpha=0
+ * clear backgrounds and opaque meshes with vertex alpha=0 must output opaque RGB (`alpha = 1.0`).
  */
 export const PSP_GU_COMPOSITE_WGSL = `// SPDX-License-Identifier: MIT
 struct WmulUniforms {
@@ -435,19 +437,17 @@ fn apply_psp_lcd_gamma(color: vec3<f32>) -> vec3<f32> {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let uv = mix(u.u_uv_rect.xy, u.u_uv_rect.zw, in.uv);
   let texel = textureSample(u_tex, u_sampler, uv);
-  if (texel.a < 0.004) {
-    discard;
-  }
   var color = texel.rgb;
   if (u.u_lcd_gamma != 0u) {
     color = apply_psp_lcd_gamma(color);
   }
-  return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), texel.a);
+  return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 `;
 
 /**
- * Alpha-preserving 1x-4x PSP GU 3D composite fragment shader for WebGL2 `present2D`.
+ * Opaque 1x-4x PSP GU 3D composite fragment shader for WebGL2 `present2D`.
+ * On PSP LCD hardware, EDRAM alpha stores stencil bits (not screen transparency), so output alpha is 1.0.
  */
 export const PSP_GU_COMPOSITE_GLSL_FRAG = `#version 300 es
 // SPDX-License-Identifier: MIT
@@ -473,13 +473,10 @@ vec3 applyPspLcdGamma(vec3 color) {
 void main() {
   vec2 uv = mix(u_uv_rect.xy, u_uv_rect.zw, v_uv);
   vec4 texel = texture(u_tex, uv);
-  if (texel.a < 0.004) {
-    discard;
-  }
   vec3 color = texel.rgb;
   if (u_lcd_gamma != 0u) {
     color = applyPspLcdGamma(color);
   }
-  fragColor = vec4(clamp(color, vec3(0.0), vec3(1.0)), texel.a);
+  fragColor = vec4(clamp(color, vec3(0.0), vec3(1.0)), 1.0);
 }
 `;

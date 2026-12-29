@@ -175,6 +175,7 @@ export const DEFAULT_PSP_RUNTIME_CONFIG: PspRuntimeConfig = {
 
 export const PSP_MEDIA_SLOT = {
   UMD_DISC: 0,
+  MEMORY_STICK: 1,
 } as const;
 
 export const PSP_FPS = {
@@ -768,6 +769,9 @@ export function detectMediaSlotForFilename(
     return NDS_MEDIA_SLOT.GAME_CARD;
   }
   if (slug === "psp") {
+    if (lower.endsWith(".sav") || lower.endsWith(".img") || lower.endsWith(".ms0")) {
+      return PSP_MEDIA_SLOT.MEMORY_STICK;
+    }
     return PSP_MEDIA_SLOT.UMD_DISC;
   }
   if (slug === "gba") {

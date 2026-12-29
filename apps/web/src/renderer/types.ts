@@ -149,6 +149,10 @@ export class TextureHashCache<T> {
     return this.entries.size;
   }
 
+  values(): IterableIterator<T> {
+    return this.entries.values();
+  }
+
   clear(): void {
     if (this.onEvict) {
       for (const val of this.entries.values()) {

@@ -805,6 +805,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           frame1TouchCapable: presented.frame1TouchCapable,
           gpuCmdBytes: presented.gpuCmdBytes,
           nds3dScale: presented.nds3dScale,
+          psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
       );

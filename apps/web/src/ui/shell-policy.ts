@@ -240,6 +240,10 @@ export function resolvePspRuntimeConfig(
   };
 }
 
+export function pspBatterySaveFilename(mediaKey: string): string {
+  return `${mediaKey}.sav`;
+}
+
 export function formatPspFirmwareStatus(
   installedFirmwareKeys: ReadonlySet<string>,
 ): PspFirmwareStatusSummary {
@@ -538,6 +542,21 @@ export function resolveGlobalShortcut(
  * floppy boot and triggers a hard reset so the `.dsk` boots immediately. Replacing an already
  * mounted floppy (`Swap`) or mounting Floppy B stays a pure hot-swap with NO reset.
  */
+/**
+ * Determines whether mounting media into `slotId` establishes the active primary media session
+ * (`currentFile`, `currentMediaKey` for Pin-to-OPFS, SaveState slots, and per-game OPFS Locks).
+ *
+ * Slot 0 is always the primary media slot even if a system descriptor marks it hot-swappable
+ * (e.g. PSP UMD / optical disc swap), whereas hot-swappable auxiliary slots (e.g. MSX Floppy
+ * A/B, Cassette) leave the primary media key untouched.
+ */
+export function shouldUpdatePrimaryMediaSession(
+  slotId: number,
+  isHotSwappable: boolean,
+): boolean {
+  return slotId === 0 || !isHotSwappable;
+}
+
 export function shouldHardResetOnMediaMount(
   systemSlug: SystemSlug,
   slotId: number,

@@ -23,6 +23,7 @@ import {
   GBA_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   normalizeRumbleState,
+  PSP_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
@@ -391,6 +392,7 @@ export class WasmHybridCore implements CoreInstance {
   private gpuCmdView = new Uint8Array(0);
   private audioCapacityView = new Float32Array(0);
   private drcFillRatio = 0.5;
+  private ramRegionId = 0;
   private ramRegionSize = 2048;
   private rewindEnabled: boolean;
   private rewindMaxMiB = 64;
@@ -991,11 +993,11 @@ export class WasmHybridCore implements CoreInstance {
   }
 
   readRam(offset: number, length: number): Uint8Array {
-    return this.bridge.debug_read_memory(0, offset >>> 0, length >>> 0);
+    return this.bridge.debug_read_memory(this.ramRegionId, offset >>> 0, length >>> 0);
   }
 
   writeRam(offset: number, data: Uint8Array): void {
-    this.bridge.debug_write_memory(0, offset >>> 0, data);
+    this.bridge.debug_write_memory(this.ramRegionId, offset >>> 0, data);
   }
 
   getRamSize(): number {
@@ -1008,6 +1010,9 @@ export class WasmHybridCore implements CoreInstance {
     }
     if (this.descriptor.slug === "nds") {
       return this.getMediaBytes(NDS_MEDIA_SLOT.SAVE_BACKUP);
+    }
+    if (this.descriptor.slug === "psp") {
+      return this.getMediaBytes(PSP_MEDIA_SLOT.MEMORY_STICK);
     }
     if (this.descriptor.slug === "gba") {
       return this.getMediaBytes(GBA_MEDIA_SLOT.SAVE);
@@ -1027,6 +1032,14 @@ export class WasmHybridCore implements CoreInstance {
       this.bridge.mount_media(NDS_MEDIA_SLOT.SAVE_BACKUP, bytes, true);
       this.mountedWritableSlots.set(NDS_MEDIA_SLOT.SAVE_BACKUP, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "psp" && bytes.byteLength > 0) {
+      try {
+        this.bridge.mount_media(PSP_MEDIA_SLOT.MEMORY_STICK, bytes, true);
+        this.mountedWritableSlots.set(PSP_MEDIA_SLOT.MEMORY_STICK, new Uint8Array(bytes));
+        this.refreshLinearMemoryViews(false);
+      } catch {
+        // Non-fatal if core bridge does not expose writable Memory Stick slot 1
+      }
     } else if (this.descriptor.slug === "gba" && bytes.byteLength > 0) {
       try {
         this.bridge.mount_media(GBA_MEDIA_SLOT.SAVE, bytes, true);
@@ -1063,12 +1076,27 @@ export class WasmHybridCore implements CoreInstance {
     try {
       const regions = JSON.parse(this.bridge.debug_memory_regions_json()) as Array<{
         id: number;
+        name?: string;
         size: number;
       }>;
+      if (this.descriptor.slug === "psp") {
+        // Prefer USER_RAM (Region 1, 0x0880_0000+) instead of Region 0 (empty 8 MiB Kernel RAM)
+        const userRam =
+          regions.find(
+            (r) => typeof r.name === "string" && r.name.toUpperCase() === "USER_RAM" && r.size > 0,
+          ) ?? regions.find((r) => r.id === 1 && r.size > 0);
+        if (userRam) {
+          this.ramRegionId = userRam.id;
+          this.ramRegionSize = Math.min(userRam.size, 4 * 1024 * 1024);
+          return;
+        }
+      }
       if (regions[0] && regions[0].size > 0) {
+        this.ramRegionId = regions[0].id ?? 0;
         this.ramRegionSize = Math.min(regions[0].size, 1024 * 1024);
       }
     } catch {
+      this.ramRegionId = 0;
       this.ramRegionSize = 2048;
     }
   }

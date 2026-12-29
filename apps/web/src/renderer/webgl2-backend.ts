@@ -20,6 +20,8 @@ import {
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
   createDefaultPspGuSlot0,
+  decodePspBlendState,
+  decodePspStencilState,
   detectGpuStreamPipeline,
   GpuCommandOpcode,
   GpuIndexFormat,
@@ -36,8 +38,13 @@ import {
   packNds3dUniformSlot0,
   packNds3dUniformSlot1,
   packPspGuUniformSlot0,
+  PSP_ALPHA_FUNC,
+  PSP_BLEND_FACTOR,
+  PSP_BLEND_OP,
+  PSP_DEFAULT_BLEND_PACKED,
   PSP_GU_BASE_HEIGHT,
   PSP_GU_BASE_WIDTH,
+  PSP_GU_FLAG_BIT,
   PSP_GU_UNIFORM_SLOT0_BYTES,
   PSP_GU_VERTEX_STRIDE_BYTES,
   PSP_TEX_FLAG,
@@ -142,6 +149,10 @@ interface PspGl3dResources {
   depthRb: WebGLRenderbuffer;
   rttFbos: WebGLFramebuffer[];
   rttTextures: WebGLTexture[];
+  rttSampleFbos: WebGLFramebuffer[];
+  rttSampleTextures: WebGLTexture[];
+  rttSampleDims: Array<{ width: number; height: number }>;
+  rttCaptured: boolean[];
 }
 
 export class WebGl2Backend implements RenderBackend {
@@ -171,6 +182,15 @@ export class WebGl2Backend implements RenderBackend {
   private readonly slot0Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT0_BYTES);
   private readonly slot1Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT1_BYTES);
   private readonly pspSlot0Scratch = new Uint8Array(PSP_GU_UNIFORM_SLOT0_BYTES);
+  private pspCurrentGuFlags =
+    PSP_GU_FLAG_BIT.TEX | PSP_GU_FLAG_BIT.DEPTH_TEST | PSP_GU_FLAG_BIT.ALPHA_BLEND;
+  private pspCurrentBlendFixA: [number, number, number, number] = [
+    0,
+    0,
+    0,
+    PSP_DEFAULT_BLEND_PACKED,
+  ];
+  private pspCurrentBlendFixB: [number, number, number, number] = [0, 0, 0, 0];
   private active3dPipeline: ShaderPipelineId = ShaderPipelineId.Nds3D;
   private target3dDisplayId: 0 | 1 = 0;
   private hasActive3dFrame = false;
@@ -336,20 +356,19 @@ export class WebGl2Backend implements RenderBackend {
 
     this.drawPresentQuad(entry.texture, vp, width, height, frameIndex);
 
-    // Composite 1x-4x SHADER_PSP_GU 3D FBO texture onto the 480x272 (16:9) display viewport
+    // Present 1x-4x SHADER_PSP_GU 3D FBO texture opaquely onto the 480x272 (16:9) display viewport.
+    // On PSP LCD hardware, EDRAM alpha stores stencil (not screen transparency), so blending stays OFF.
     if (
       this.hasActive3dFrame &&
       this.active3dPipeline === ShaderPipelineId.PspGu &&
       this.pspGl3d
     ) {
-      gl.enable?.(gl.BLEND);
-      gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.disable?.(gl.BLEND);
       this.drawPspComposite3dQuad(this.pspGl3d.compositeProg, this.pspGl3d.colorTex, {
         ...vp,
         uvMinY: 1,
         uvMaxY: 0,
       });
-      gl.disable?.(gl.BLEND);
     }
 
     this.hasActive3dFrame = false;
@@ -1229,6 +1248,169 @@ export class WebGl2Backend implements RenderBackend {
     this.gl3d = null;
   }
 
+  private applyPspGlDrawState(): void {
+    const gl = this.gl;
+    const clearMode = (this.pspCurrentGuFlags & PSP_GU_FLAG_BIT.CLEAR_MODE) !== 0;
+    const alphaBlend = !clearMode && (this.pspCurrentGuFlags & PSP_GU_FLAG_BIT.ALPHA_BLEND) !== 0;
+    const depthTest = !clearMode && (this.pspCurrentGuFlags & PSP_GU_FLAG_BIT.DEPTH_TEST) !== 0;
+    const stencilTest = !clearMode && (this.pspCurrentGuFlags & PSP_GU_FLAG_BIT.STENCIL_TEST) !== 0;
+
+    if (depthTest) {
+      gl.enable?.(gl.DEPTH_TEST);
+      gl.depthFunc?.(gl.LEQUAL);
+      gl.depthMask?.(true);
+    } else if (clearMode) {
+      gl.disable?.(gl.DEPTH_TEST);
+      gl.depthMask?.(true);
+    } else {
+      gl.disable?.(gl.DEPTH_TEST);
+      gl.depthMask?.(false);
+    }
+
+    if (alphaBlend) {
+      gl.enable?.(gl.BLEND);
+      const b = decodePspBlendState(this.pspCurrentBlendFixA, this.pspCurrentBlendFixB);
+      let eq: number = gl.FUNC_ADD;
+      switch (b.op) {
+        case PSP_BLEND_OP.SUBTRACT:
+        case PSP_BLEND_OP.ABS:
+          eq = gl.FUNC_SUBTRACT ?? gl.FUNC_ADD;
+          break;
+        case PSP_BLEND_OP.REVERSE_SUBTRACT:
+          eq = gl.FUNC_REVERSE_SUBTRACT ?? gl.FUNC_ADD;
+          break;
+        case PSP_BLEND_OP.MIN:
+          eq = gl.MIN ?? gl.FUNC_ADD;
+          break;
+        case PSP_BLEND_OP.MAX:
+          eq = gl.MAX ?? gl.FUNC_ADD;
+          break;
+        case PSP_BLEND_OP.ADD:
+        default:
+          eq = gl.FUNC_ADD;
+          break;
+      }
+      if (eq !== undefined) {
+        gl.blendEquation?.(eq);
+      }
+
+      const isZeroFix = (c: readonly [number, number, number]): boolean =>
+        c[0] <= 0.002 && c[1] <= 0.002 && c[2] <= 0.002;
+      const isOneFix = (c: readonly [number, number, number]): boolean =>
+        c[0] >= 0.998 && c[1] >= 0.998 && c[2] >= 0.998;
+      const isComplementFix = (
+        a: readonly [number, number, number],
+        c: readonly [number, number, number],
+      ): boolean =>
+        Math.abs(a[0] + c[0] - 1) <= 0.02 &&
+        Math.abs(a[1] + c[1] - 1) <= 0.02 &&
+        Math.abs(a[2] + c[2] - 1) <= 0.02;
+
+      let blendColorSet = false;
+      const mapGlFactor = (
+        factor: number,
+        isSrc: boolean,
+        fix: readonly [number, number, number],
+        otherFixUsed: readonly [number, number, number] | null,
+      ): number => {
+        switch (factor & 0x0f) {
+          case PSP_BLEND_FACTOR.COLOR:
+            return isSrc
+              ? (gl.DST_COLOR ?? gl.SRC_ALPHA)
+              : (gl.SRC_COLOR ?? gl.ONE_MINUS_SRC_ALPHA);
+          case PSP_BLEND_FACTOR.ONE_MINUS_COLOR:
+            return isSrc
+              ? (gl.ONE_MINUS_DST_COLOR ?? gl.SRC_ALPHA)
+              : (gl.ONE_MINUS_SRC_COLOR ?? gl.ONE_MINUS_SRC_ALPHA);
+          case PSP_BLEND_FACTOR.SRC_ALPHA:
+          case PSP_BLEND_FACTOR.DOUBLE_SRC_ALPHA:
+            return gl.SRC_ALPHA;
+          case PSP_BLEND_FACTOR.ONE_MINUS_SRC_ALPHA:
+          case PSP_BLEND_FACTOR.ONE_MINUS_DOUBLE_SRC_ALPHA:
+            return gl.ONE_MINUS_SRC_ALPHA;
+          case PSP_BLEND_FACTOR.DST_ALPHA:
+          case PSP_BLEND_FACTOR.DOUBLE_DST_ALPHA:
+            return gl.DST_ALPHA ?? gl.SRC_ALPHA;
+          case PSP_BLEND_FACTOR.ONE_MINUS_DST_ALPHA:
+          case PSP_BLEND_FACTOR.ONE_MINUS_DOUBLE_DST_ALPHA:
+            return gl.ONE_MINUS_DST_ALPHA ?? gl.ONE_MINUS_SRC_ALPHA;
+          case PSP_BLEND_FACTOR.FIX:
+            if (isZeroFix(fix)) return gl.ZERO ?? 0;
+            if (isOneFix(fix)) return gl.ONE ?? 1;
+            if (otherFixUsed && isComplementFix(otherFixUsed, fix)) {
+              return gl.ONE_MINUS_CONSTANT_COLOR ?? gl.ONE_MINUS_SRC_ALPHA;
+            }
+            if (!blendColorSet) {
+              blendColorSet = true;
+              gl.blendColor?.(fix[0], fix[1], fix[2], 1.0);
+            }
+            return gl.CONSTANT_COLOR ?? (isSrc ? gl.SRC_ALPHA : gl.ONE_MINUS_SRC_ALPHA);
+          default:
+            return gl.ONE ?? 1;
+        }
+      };
+
+      const srcFac = mapGlFactor(b.srcFactor, true, b.fixA, null);
+      const srcUsedConstant =
+        gl.CONSTANT_COLOR !== undefined && srcFac === gl.CONSTANT_COLOR ? b.fixA : null;
+      const dstFac = mapGlFactor(b.dstFactor, false, b.fixB, srcUsedConstant);
+
+      if (
+        typeof gl.blendFuncSeparate === "function" &&
+        gl.ZERO !== undefined &&
+        gl.ONE !== undefined
+      ) {
+        gl.blendFuncSeparate(srcFac, dstFac, gl.ZERO, gl.ONE);
+      } else {
+        gl.blendFunc?.(srcFac, dstFac);
+      }
+    } else {
+      gl.disable?.(gl.BLEND);
+    }
+
+    if (gl.STENCIL_TEST !== undefined) {
+      if (stencilTest) {
+        const st = decodePspStencilState(this.pspCurrentBlendFixB);
+        let stFunc: number = gl.ALWAYS;
+        switch (st.func & 7) {
+          case PSP_ALPHA_FUNC.NEVER:
+            stFunc = gl.NEVER;
+            break;
+          case PSP_ALPHA_FUNC.EQUAL:
+            stFunc = gl.EQUAL;
+            break;
+          case PSP_ALPHA_FUNC.NOTEQUAL:
+            stFunc = gl.NOTEQUAL;
+            break;
+          case PSP_ALPHA_FUNC.LESS:
+            stFunc = gl.LESS;
+            break;
+          case PSP_ALPHA_FUNC.LEQUAL:
+            stFunc = gl.LEQUAL;
+            break;
+          case PSP_ALPHA_FUNC.GREATER:
+            stFunc = gl.GREATER;
+            break;
+          case PSP_ALPHA_FUNC.GEQUAL:
+            stFunc = gl.GEQUAL;
+            break;
+          case PSP_ALPHA_FUNC.ALWAYS:
+          default:
+            stFunc = gl.ALWAYS;
+            break;
+        }
+        gl.enable?.(gl.STENCIL_TEST);
+        gl.stencilFunc?.(stFunc, st.ref, st.mask);
+        if (gl.KEEP !== undefined && gl.REPLACE !== undefined) {
+          gl.stencilOp?.(gl.KEEP, gl.KEEP, gl.REPLACE);
+        }
+        gl.stencilMask?.(0xff);
+      } else {
+        gl.disable?.(gl.STENCIL_TEST);
+      }
+    }
+  }
+
   private executePspGuCommands(
     cmdBytes: Uint8Array,
     scale: 1 | 2 | 3 | 4,
@@ -1257,10 +1439,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.bindFramebuffer?.(gl.FRAMEBUFFER, res.mainFbo);
     gl.useProgram(res.program);
     gl.bindVertexArray(res.vao);
-    gl.enable?.(gl.DEPTH_TEST);
-    gl.depthFunc?.(gl.LEQUAL);
-    gl.enable?.(gl.BLEND);
-    gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    this.applyPspGlDrawState();
     gl.viewport(0, 0, res.targetWidth, res.targetHeight);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, activeTex);
@@ -1303,8 +1482,15 @@ export class WebGl2Backend implements RenderBackend {
             clearMask |= gl.COLOR_BUFFER_BIT;
           }
           if ((cmd.clearFlags & 2) !== 0) {
+            // Ensure depth writes are unmasked before gl.clear(DEPTH_BUFFER_BIT)
+            gl.depthMask?.(true);
             gl.clearDepth?.(cmd.clearDepth);
             clearMask |= gl.DEPTH_BUFFER_BIT ?? 0x0100;
+          }
+          if ((cmd.clearFlags & 4) !== 0) {
+            gl.stencilMask?.(0xff);
+            gl.clearStencil?.((cmd.clearRgba >>> 24) & 0xff);
+            clearMask |= gl.STENCIL_BUFFER_BIT ?? 0x0400;
           }
           if (clearMask !== 0) {
             gl.clear(clearMask);
@@ -1394,8 +1580,22 @@ export class WebGl2Backend implements RenderBackend {
             const view = new DataView(this.pspSlot0Scratch.buffer);
             const alphaParams = view.getUint32(4, true);
             view.setUint32(4, ((alphaParams & 0x00ffffff) | ((scale & 0xff) << 24)) >>> 0, true);
+            this.pspCurrentGuFlags = view.getUint32(0, true);
+            this.pspCurrentBlendFixA = [
+              view.getFloat32(96, true),
+              view.getFloat32(100, true),
+              view.getFloat32(104, true),
+              view.getFloat32(108, true),
+            ];
+            this.pspCurrentBlendFixB = [
+              view.getFloat32(112, true),
+              view.getFloat32(116, true),
+              view.getFloat32(120, true),
+              view.getFloat32(124, true),
+            ];
             gl.bindBuffer?.(gl.UNIFORM_BUFFER, res.uboSlot0);
             gl.bufferSubData?.(gl.UNIFORM_BUFFER, 0, this.pspSlot0Scratch);
+            this.applyPspGlDrawState();
           }
           break;
         }
@@ -1413,12 +1613,14 @@ export class WebGl2Backend implements RenderBackend {
           break;
         }
         case GpuCommandOpcode.DrawArrays: {
+          this.applyPspGlDrawState();
           gl.drawArrays(resolveGlTopology(cmd.topology), cmd.firstVertex, cmd.vertexCount);
           drawCalls++;
           trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
           break;
         }
         case GpuCommandOpcode.DrawIndexed: {
+          this.applyPspGlDrawState();
           gl.drawElements?.(
             resolveGlTopology(cmd.topology),
             cmd.indexCount,
@@ -1432,7 +1634,9 @@ export class WebGl2Backend implements RenderBackend {
         case GpuCommandOpcode.BindVirtualRtt: {
           const rttIdx = resolvePspRttSlotIndex(cmd.rttId);
           rttBinds++;
-          activeTex = res.rttTextures[rttIdx] ?? res.defaultWhiteTex;
+          activeTex =
+            (res.rttCaptured[rttIdx] ? res.rttSampleTextures[rttIdx] : res.rttTextures[rttIdx]) ??
+            res.defaultWhiteTex;
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, activeTex);
           break;
@@ -1444,28 +1648,52 @@ export class WebGl2Backend implements RenderBackend {
             activeRenderTargetId >= 1 && activeRenderTargetId <= PSP_VIRTUAL_RTT_POOL_SIZE
               ? (res.rttFbos[activeRenderTargetId - 1] ?? res.mainFbo)
               : res.mainFbo;
-          const dstFbo = res.rttFbos[rttIdx];
-          if (dstFbo) {
-            if (srcFbo !== dstFbo) {
-              gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, srcFbo);
-              gl.bindFramebuffer?.(gl.DRAW_FRAMEBUFFER, dstFbo);
-              gl.blitFramebuffer?.(
+          const sampleTex = res.rttSampleTextures[rttIdx];
+          const sampleFbo = res.rttSampleFbos[rttIdx];
+          const capW =
+            Math.max(1, Math.min(PSP_GU_BASE_WIDTH, cmd.width || PSP_GU_BASE_WIDTH)) * scale;
+          const capH =
+            Math.max(1, Math.min(PSP_GU_BASE_HEIGHT, cmd.height || PSP_GU_BASE_HEIGHT)) * scale;
+          if (sampleTex && sampleFbo) {
+            const curDims = res.rttSampleDims[rttIdx];
+            if (!curDims || curDims.width !== capW || curDims.height !== capH) {
+              this.configureTextureParams(sampleTex, gl.LINEAR);
+              gl.texImage2D(
+                gl.TEXTURE_2D,
                 0,
+                gl.RGBA8,
+                capW,
+                capH,
                 0,
-                res.targetWidth,
-                res.targetHeight,
-                0,
-                0,
-                res.targetWidth,
-                res.targetHeight,
-                gl.COLOR_BUFFER_BIT,
-                gl.NEAREST,
+                gl.RGBA,
+                gl.UNSIGNED_BYTE,
+                null,
               );
-              gl.bindFramebuffer?.(gl.FRAMEBUFFER, activeFbo);
+              res.rttSampleDims[rttIdx] = { width: capW, height: capH };
+              gl.bindTexture(gl.TEXTURE_2D, activeTex);
             }
+            // Crop top-left [0..capW, 0..capH] from bottom-left WebGL FBO AND flip vertically so
+            // row 0 (sampled at v=0.0) matches top-left PSP/WebGPU/CPU texture convention.
+            gl.disable?.(gl.SCISSOR_TEST);
+            gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, srcFbo);
+            gl.bindFramebuffer?.(gl.DRAW_FRAMEBUFFER, sampleFbo);
+            gl.blitFramebuffer?.(
+              0,
+              res.targetHeight,
+              capW,
+              res.targetHeight - capH,
+              0,
+              0,
+              capW,
+              capH,
+              gl.COLOR_BUFFER_BIT,
+              gl.NEAREST,
+            );
+            gl.bindFramebuffer?.(gl.FRAMEBUFFER, activeFbo);
+            res.rttCaptured[rttIdx] = true;
             if ((cmd.flags & CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK) !== 0) {
-              const targetW = res.targetWidth;
-              const targetH = res.targetHeight;
+              const targetW = capW;
+              const targetH = capH;
               this.rttReadback.scheduleReadback(
                 cmd.rttId,
                 frameIndex,
@@ -1475,7 +1703,7 @@ export class WebGl2Backend implements RenderBackend {
                 async () => {
                   if (typeof gl.readPixels !== "function") return null;
                   const buf = new Uint8Array(targetW * targetH * 4);
-                  gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, dstFbo);
+                  gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, sampleFbo);
                   gl.readPixels(0, 0, targetW, targetH, gl.RGBA, gl.UNSIGNED_BYTE, buf);
                   gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, null);
                   return buf;
@@ -1491,6 +1719,10 @@ export class WebGl2Backend implements RenderBackend {
     }
 
     gl.bindFramebuffer?.(gl.FRAMEBUFFER, null);
+    gl.depthMask?.(true);
+    if (gl.STENCIL_TEST !== undefined) {
+      gl.disable?.(gl.STENCIL_TEST);
+    }
     gl.disable?.(gl.SCISSOR_TEST);
     gl.disable?.(gl.DEPTH_TEST);
     gl.disable?.(gl.BLEND);
@@ -1593,10 +1825,14 @@ export class WebGl2Backend implements RenderBackend {
     gl.bindVertexArray(null);
 
     // Initialize Slot 0 (128 B) UBO
+    const defaultSlot0 = createDefaultPspGuSlot0(scale);
+    this.pspCurrentGuFlags = defaultSlot0.guFlags;
+    this.pspCurrentBlendFixA = [...defaultSlot0.blendFixA];
+    this.pspCurrentBlendFixB = [...defaultSlot0.blendFixB];
     gl.bindBuffer?.(gl.UNIFORM_BUFFER, uboSlot0);
     gl.bufferData?.(
       gl.UNIFORM_BUFFER,
-      packPspGuUniformSlot0(createDefaultPspGuSlot0(scale), this.pspSlot0Scratch),
+      packPspGuUniformSlot0(defaultSlot0, this.pspSlot0Scratch),
       gl.DYNAMIC_DRAW,
     );
     gl.bindBufferBase?.(gl.UNIFORM_BUFFER, 0, uboSlot0);
@@ -1617,12 +1853,22 @@ export class WebGl2Backend implements RenderBackend {
 
     const rttFbos: WebGLFramebuffer[] = [];
     const rttTextures: WebGLTexture[] = [];
+    const rttSampleFbos: WebGLFramebuffer[] = [];
+    const rttSampleTextures: WebGLTexture[] = [];
+    const rttSampleDims: Array<{ width: number; height: number }> = [];
+    const rttCaptured: boolean[] = [];
     for (let i = 0; i < PSP_VIRTUAL_RTT_POOL_SIZE; i++) {
       const fbo = gl.createFramebuffer?.();
       const tex = gl.createTexture();
-      if (fbo && tex) {
+      const sampleFbo = gl.createFramebuffer?.();
+      const sampleTex = gl.createTexture();
+      if (fbo && tex && sampleFbo && sampleTex) {
         rttFbos.push(fbo);
         rttTextures.push(tex);
+        rttSampleFbos.push(sampleFbo);
+        rttSampleTextures.push(sampleTex);
+        rttSampleDims.push({ width: targetWidth, height: targetHeight });
+        rttCaptured.push(false);
       }
     }
 
@@ -1643,6 +1889,10 @@ export class WebGl2Backend implements RenderBackend {
       depthRb,
       rttFbos,
       rttTextures,
+      rttSampleFbos,
+      rttSampleTextures,
+      rttSampleDims,
+      rttCaptured,
     };
 
     this.resizePsp3dTargets(res, scale, targetWidth, targetHeight);
@@ -1664,14 +1914,16 @@ export class WebGl2Backend implements RenderBackend {
     this.configureTextureParams(res.colorTex, gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
 
+    const depthStencilFormat = gl.DEPTH24_STENCIL8 ?? gl.DEPTH_COMPONENT24;
+    const depthStencilAttachment = gl.DEPTH_STENCIL_ATTACHMENT ?? gl.DEPTH_ATTACHMENT;
     gl.bindRenderbuffer?.(gl.RENDERBUFFER, res.depthRb);
-    gl.renderbufferStorage?.(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+    gl.renderbufferStorage?.(gl.RENDERBUFFER, depthStencilFormat, width, height);
 
     gl.bindFramebuffer?.(gl.FRAMEBUFFER, res.mainFbo);
     gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, res.colorTex, 0);
     gl.framebufferRenderbuffer?.(
       gl.FRAMEBUFFER,
-      gl.DEPTH_ATTACHMENT,
+      depthStencilAttachment,
       gl.RENDERBUFFER,
       res.depthRb,
     );
@@ -1685,10 +1937,37 @@ export class WebGl2Backend implements RenderBackend {
       gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       gl.framebufferRenderbuffer?.(
         gl.FRAMEBUFFER,
-        gl.DEPTH_ATTACHMENT,
+        depthStencilAttachment,
         gl.RENDERBUFFER,
         res.depthRb,
       );
+
+      const sampleTex = res.rttSampleTextures[i];
+      const sampleFbo = res.rttSampleFbos[i];
+      if (sampleTex && sampleFbo) {
+        this.configureTextureParams(sampleTex, gl.LINEAR);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA8,
+          width,
+          height,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          null,
+        );
+        gl.bindFramebuffer?.(gl.FRAMEBUFFER, sampleFbo);
+        gl.framebufferTexture2D?.(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_2D,
+          sampleTex,
+          0,
+        );
+        res.rttSampleDims[i] = { width, height };
+        res.rttCaptured[i] = false;
+      }
     }
 
     gl.bindFramebuffer?.(gl.FRAMEBUFFER, null);
@@ -1711,6 +1990,12 @@ export class WebGl2Backend implements RenderBackend {
       gl.deleteTexture(tex);
     }
     for (const fbo of this.pspGl3d.rttFbos) {
+      gl.deleteFramebuffer?.(fbo);
+    }
+    for (const tex of this.pspGl3d.rttSampleTextures) {
+      gl.deleteTexture(tex);
+    }
+    for (const fbo of this.pspGl3d.rttSampleFbos) {
       gl.deleteFramebuffer?.(fbo);
     }
     this.pspGl3d = null;

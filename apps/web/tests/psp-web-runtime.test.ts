@@ -73,7 +73,10 @@ import {
   packPspGuUniformSlot0,
   packPspGuVertexAttr,
   PSP_ALPHA_FUNC,
+  PSP_BLEND_FACTOR,
+  PSP_BLEND_OP,
   PSP_COLOR_FUNC,
+  PSP_DEFAULT_BLEND_PACKED,
   PSP_GU_ATTR_BIT,
   PSP_GU_BASE_HEIGHT,
   PSP_GU_BASE_WIDTH,
@@ -123,6 +126,7 @@ import {
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
   resolvePspRuntimeConfig,
+  shouldUpdatePrimaryMediaSession,
 } from "../src/ui/shell-policy.js";
 import { mountLargeMediaDevice } from "../src/worker/nds-control.js";
 import {
@@ -676,9 +680,19 @@ test("SHADER_PSP_GU WGSL & GLSL ES 3.00 files have SPDX headers, byte-exact sync
     assert.ok(glslDisk.includes(token), `psp_gu.glsl missing locked token: ${token}`);
   }
 
-  // Composite shaders have SPDX headers & alpha discard
+  // Composite shaders have SPDX headers, NO alpha discard, and opaque alpha=1.0 output
   assert.ok(PSP_GU_COMPOSITE_WGSL.includes("SPDX-License-Identifier: MIT"));
   assert.ok(PSP_GU_COMPOSITE_GLSL_FRAG.includes("SPDX-License-Identifier: MIT"));
+  assert.ok(
+    !PSP_GU_COMPOSITE_WGSL.includes("discard;"),
+    "PSP_GU_COMPOSITE_WGSL must not discard alpha=0 clear backgrounds",
+  );
+  assert.ok(
+    !PSP_GU_COMPOSITE_GLSL_FRAG.includes("discard;"),
+    "PSP_GU_COMPOSITE_GLSL_FRAG must not discard alpha=0 clear backgrounds",
+  );
+  assert.ok(PSP_GU_COMPOSITE_WGSL.includes(", 1.0);"));
+  assert.ok(PSP_GU_COMPOSITE_GLSL_FRAG.includes(", 1.0);"));
 });
 
 test("SHADER_PSP_GU CPU reference rasterizer validates TFX modes, specular, fog vs Through-mode, alpha test, color test & clear mode", () => {
@@ -1661,4 +1675,912 @@ test("MockCore PSP end-to-end (480x272, SHADER_PSP_GU WGP1 scene, analog stick, 
   assert.ok(pspScript.includes("--target wasm32-unknown-unknown"));
   assert.ok(pspScript.includes("--out-name wasmulator-psp"));
   assert.ok(pspScript.includes("wasmulator-psp.wasm"));
+});
+
+test("Phase 5 QA Regression: opaque color.a=0 meshes (ALPHA_BLEND=0), DEPTH_TEST=0 HUD over 3D, alpha=0 clear preservation & blend fix", () => {
+  const centerIdx =
+    (Math.floor(PSP_GU_BASE_HEIGHT / 2) * PSP_GU_BASE_WIDTH + Math.floor(PSP_GU_BASE_WIDTH / 2)) * 4;
+
+  // 1. Opaque 3D mesh with vertex.color.a = 0.0 and ALPHA_BLEND = 0 (graphicsdemo Scenes 02/04/05/06/07/08/10)
+  //    followed by a 2D HUD quad with DEPTH_TEST = 0 at ndcZ = 1.0 over the closer 3D mesh (ndcZ = -0.2),
+  //    plus a clear background with alpha = 0x00 (Scenes 09/10/12/13).
+  const b = new GpuCommandStreamBuilder(4096);
+  // Clear with RGB=(0x10, 0x20, 0x40), A=0x00 (EDRAM stencil=0)
+  b.pushBeginPass(0, 7, 0x00402010, 1.0);
+  b.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+  b.pushSetViewport(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT, 0, 1);
+  b.pushSetScissor(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT);
+
+  // Batch 1: Opaque 3D quad covering left half, color=(200, 50, 25, a=0.0), z=-0.2 (depth=0.4), ALPHA_BLEND=0, DEPTH_TEST=1
+  const slotOpaque = createDefaultPspGuSlot0(1);
+  slotOpaque.guFlags = PSP_GU_FLAG_BIT.DEPTH_TEST; // ALPHA_BLEND OFF!
+  b.pushSetUniforms(0, packPspGuUniformSlot0(slotOpaque));
+
+  const vMesh = makeFullscreenPspQuadVertices({
+    color: [200 / 255, 50 / 255, 25 / 255, 0.0], // alpha = 0.0!
+    attrFlags: packPspGuVertexAttr({ textured: false }),
+    z: -0.2,
+  });
+  // Shrink vMesh X to [-0.8, 0.8], Y to [-0.8, 0.8] so outer border shows alpha=0 clear color
+  const vfMesh = new Float32Array(vMesh.buffer);
+  for (let i = 0; i < 6; i++) {
+    vfMesh[i * 16] = vfMesh[i * 16]! * 0.8;
+    vfMesh[i * 16 + 1] = vfMesh[i * 16 + 1]! * 0.8;
+  }
+
+  // Batch 2: 2D Through HUD quad at center [-0.25, 0.25] x [-0.25, 0.25] with ndcZ=1.0 (far!) & DEPTH_TEST=0
+  const vHud = makeFullscreenPspQuadVertices({
+    color: [20 / 255, 220 / 255, 40 / 255, 1.0],
+    attrFlags: packPspGuVertexAttr({ textured: false, throughMode: true }),
+    z: 1.0, // ndcZ = 1.0 -> depth = 1.0 (farther than mesh depth 0.4!)
+  });
+  const vfHud = new Float32Array(vHud.buffer);
+  for (let i = 0; i < 6; i++) {
+    vfHud[i * 16] = vfHud[i * 16]! * 0.25;
+    vfHud[i * 16 + 1] = vfHud[i * 16 + 1]! * 0.25;
+  }
+
+  // Batch 3: Behind-mesh 3D quad at center with z=0.2 (depth=0.6 > mesh depth 0.4) & DEPTH_TEST=1;
+  // proves Batch 2 (DEPTH_TEST=0) did NOT overwrite depth buffer with 1.0!
+  const vBehind = makeFullscreenPspQuadVertices({
+    color: [0.0, 0.0, 1.0, 1.0],
+    attrFlags: packPspGuVertexAttr({ textured: false }),
+    z: 0.2,
+  });
+  const vfBehind = new Float32Array(vBehind.buffer);
+  for (let i = 0; i < 6; i++) {
+    vfBehind[i * 16] = vfBehind[i * 16]! * 0.25;
+    vfBehind[i * 16 + 1] = vfBehind[i * 16 + 1]! * 0.25;
+  }
+
+  const combined = new Uint8Array(vMesh.byteLength + vHud.byteLength + vBehind.byteLength);
+  combined.set(vMesh, 0);
+  combined.set(vHud, vMesh.byteLength);
+  combined.set(vBehind, vMesh.byteLength + vHud.byteLength);
+  b.pushUploadVertices(PSP_GU_VERTEX_STRIDE_BYTES, 18, combined);
+
+  // Draw Batch 1 (opaque color.a=0 mesh)
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+  // Draw Batch 2 (DEPTH_TEST=0 HUD at ndcZ=1.0 over mesh)
+  const slotHud = createDefaultPspGuSlot0(1);
+  slotHud.guFlags = PSP_GU_FLAG_BIT.ALPHA_BLEND; // DEPTH_TEST OFF!
+  b.pushSetUniforms(0, packPspGuUniformSlot0(slotHud));
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 6, 6);
+
+  // Draw Batch 3 (DEPTH_TEST=1 farther quad must still be rejected by mesh's depth=0.4!)
+  const slotBehind = createDefaultPspGuSlot0(1);
+  slotBehind.guFlags = PSP_GU_FLAG_BIT.DEPTH_TEST;
+  b.pushSetUniforms(0, packPspGuUniformSlot0(slotBehind));
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 12, 6);
+  b.pushEndPass();
+
+  const ref = executePspGuCpuReference(b.toOwnedBytes(), 1);
+  // Corner (2, 2): preserved alpha=0 clear background RGB=(0x10, 0x20, 0x40), A=0
+  const cornerIdx = (2 * PSP_GU_BASE_WIDTH + 2) * 4;
+  assert.deepEqual(Array.from(ref.pixels.subarray(cornerIdx, cornerIdx + 4)), [0x10, 0x20, 0x40, 0]);
+  // Outer mesh pixel (60% right, 50% down -> inside [-0.8, 0.8] but outside [-0.25, 0.25]): opaque RGB=(200, 50, 25) despite vertex a=0!
+  const meshIdx = (Math.floor(PSP_GU_BASE_HEIGHT * 0.5) * PSP_GU_BASE_WIDTH + Math.floor(PSP_GU_BASE_WIDTH * 0.7)) * 4;
+  assert.deepEqual(Array.from(ref.pixels.subarray(meshIdx, meshIdx + 4)), [200, 50, 25, 0]);
+  // Center pixel: DEPTH_TEST=0 HUD green=(20, 220, 40) drew over closer mesh AND Batch 3 blue was depth-rejected!
+  assert.deepEqual(Array.from(ref.pixels.subarray(centerIdx, centerIdx + 3)), [20, 220, 40]);
+
+  // 2. PSP Blend Fix (`FIX` factor + `blend_fix_a` / `blend_fix_b`) over alpha=0 clear background
+  const bf = new GpuCommandStreamBuilder(2048);
+  bf.pushBeginPass(0, 7, 0x00646464, 1.0); // dst RGB = (100, 100, 100), A = 0!
+  bf.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+  bf.pushSetViewport(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT, 0, 1);
+  bf.pushSetScissor(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT);
+  const slotFix = createDefaultPspGuSlot0(1);
+  slotFix.guFlags = PSP_GU_FLAG_BIT.ALPHA_BLEND;
+  const fixPacked =
+    PSP_BLEND_FACTOR.FIX | (PSP_BLEND_FACTOR.FIX << 4) | (PSP_BLEND_OP.ADD << 8);
+  slotFix.blendFixA = [0.5, 0.5, 0.5, fixPacked];
+  slotFix.blendFixB = [0.5, 0.5, 0.5, 0];
+  bf.pushSetUniforms(0, packPspGuUniformSlot0(slotFix));
+  bf.pushUploadVertices(
+    PSP_GU_VERTEX_STRIDE_BYTES,
+    6,
+    makeFullscreenPspQuadVertices({
+      color: [200 / 255, 0, 100 / 255, 0.0],
+      attrFlags: packPspGuVertexAttr({ textured: false }),
+    }),
+  );
+  bf.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+  bf.pushEndPass();
+  const refFix = executePspGuCpuReference(bf.toOwnedBytes(), 1);
+  // 0.5 * (200, 0, 100) + 0.5 * (100, 100, 100) = (150, 50, 100), preserving dst A = 0!
+  assert.ok(Math.abs(refFix.pixels[centerIdx]! - 150) <= 1);
+  assert.ok(Math.abs(refFix.pixels[centerIdx + 1]! - 50) <= 1);
+  assert.ok(Math.abs(refFix.pixels[centerIdx + 2]! - 100) <= 1);
+  assert.equal(refFix.pixels[centerIdx + 3], 0);
+});
+
+test("Phase 5 QA Regression: WebGPU 4-variant pipeline cache, dynamic 256B Uniform Slot 0 ring, depth24plus-stencil8, opaque composite & 128x128 RTT", async () => {
+  // Build a multi-batch PSP stream exercising:
+  // - Pass 1 (RTT #1): 128x128 viewport + CaptureVirtualRtt(width=128, height=128)
+  // - Pass 2 (Primary): 3 distinct SetUniforms(slot=0) batches with different (alphaBlend, depthTest) states + BindVirtualRtt(1)
+  const b = new GpuCommandStreamBuilder(4096);
+  b.pushBeginPass(1, 7, 0x00102030, 1.0);
+  b.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+  b.pushSetViewport(0, 0, 128, 128, 0, 1);
+  b.pushSetScissor(0, 0, 128, 128);
+  const sRtt = createDefaultPspGuSlot0(1);
+  sRtt.guFlags = PSP_GU_FLAG_BIT.DEPTH_TEST; // b0-d1
+  b.pushSetUniforms(0, packPspGuUniformSlot0(sRtt));
+  b.pushUploadVertices(
+    PSP_GU_VERTEX_STRIDE_BYTES,
+    6,
+    makeFullscreenPspQuadVertices({
+      color: [1, 0, 0, 0],
+      attrFlags: packPspGuVertexAttr({ textured: false }),
+    }),
+  );
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+  b.pushEndPass();
+  b.pushCaptureVirtualRtt(1, 0, 0, 128, 128);
+
+  b.pushBeginPass(0, 7, 0x00000000, 1.0);
+  b.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+  b.pushSetViewport(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT, 0, 1);
+  b.pushSetScissor(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT);
+  b.pushBindVirtualRtt(0, 1);
+
+  // Batch 1: opaque + depth test (b0-d1)
+  const s1 = createDefaultPspGuSlot0(1);
+  s1.guFlags = PSP_GU_FLAG_BIT.TEX | PSP_GU_FLAG_BIT.DEPTH_TEST;
+  b.pushSetUniforms(0, packPspGuUniformSlot0(s1));
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+  // Batch 2: alpha blend + no depth test HUD (b1-d0)
+  const s2 = createDefaultPspGuSlot0(1);
+  s2.guFlags = PSP_GU_FLAG_BIT.ALPHA_BLEND;
+  b.pushSetUniforms(0, packPspGuUniformSlot0(s2));
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+  // Batch 3: opaque + no depth test (b0-d0)
+  const s3 = createDefaultPspGuSlot0(1);
+  s3.guFlags = 0;
+  b.pushSetUniforms(0, packPspGuUniformSlot0(s3));
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+  // Batch 4: custom FIX blend + stencil test
+  const s4 = createDefaultPspGuSlot0(1);
+  s4.guFlags = PSP_GU_FLAG_BIT.ALPHA_BLEND | PSP_GU_FLAG_BIT.DEPTH_TEST | PSP_GU_FLAG_BIT.STENCIL_TEST;
+  s4.blendFixA = [
+    0.4,
+    0.5,
+    0.6,
+    PSP_BLEND_FACTOR.FIX | (PSP_BLEND_FACTOR.FIX << 4) | (PSP_BLEND_OP.ADD << 8),
+  ];
+  s4.blendFixB = [0.6, 0.5, 0.4, 0x05 | (0xff << 8) | (PSP_ALPHA_FUNC.EQUAL << 16)];
+  b.pushSetUniforms(0, packPspGuUniformSlot0(s4));
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+  b.pushEndPass();
+  const stream = b.toOwnedBytes();
+
+  // Spy WebGPU device recording pipeline descriptors, uniform buffer writes, dynamic offsets & RTT copies
+  const createdPipelines = new Map<string, GPURenderPipelineDescriptor>();
+  const createdTextures: Array<{ label: string; size: unknown; format: string }> = [];
+  const bglEntries: Array<{ label: string; entries: unknown[] }> = [];
+  const slot0Writes: Array<{ offset: number; size: number; guFlags: number }> = [];
+  const drawRecords: Array<{
+    pipeline: string;
+    dynamicOffsets: number[];
+    blendConstant: unknown;
+    stencilRef: number | null;
+  }> = [];
+  const rttCopies: Array<{ src: string; dst: string; size: unknown }> = [];
+  const passDepthAttachments: Array<{ stencilLoadOp?: string; stencilClearValue?: number }> = [];
+
+  const fakeDevice = {
+    limits: { minUniformBufferOffsetAlignment: 256 },
+    queue: {
+      writeBuffer: (
+        buf: { label?: string },
+        bufferOffset: number,
+        data: BufferSource,
+        _dOff?: number,
+        size?: number,
+      ) => {
+        const bytes = size ?? data.byteLength;
+        assert.equal(bytes & 3, 0);
+        if (buf.label?.startsWith("wmul-psp-gu-slot0")) {
+          const u8 =
+            data instanceof Uint8Array
+              ? data
+              : new Uint8Array(data as ArrayBuffer);
+          const guFlags = new DataView(u8.buffer, u8.byteOffset, 4).getUint32(0, true);
+          slot0Writes.push({ offset: bufferOffset, size: bytes, guFlags });
+        }
+      },
+      writeTexture: () => {},
+      submit: () => {},
+    },
+    lost: new Promise(() => {}),
+    createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+    createBuffer: (desc?: { label?: string; size?: number }) => ({
+      label: desc?.label ?? "buf",
+      size: desc?.size ?? 0,
+      destroy: () => {},
+    }),
+    createTexture: (desc?: { label?: string; size?: unknown; format?: string }) => {
+      createdTextures.push({
+        label: desc?.label ?? "tex",
+        size: desc?.size,
+        format: desc?.format ?? "",
+      });
+      return {
+        label: desc?.label ?? "tex",
+        createView: () => ({ label: desc?.label ?? "view" }),
+        destroy: () => {},
+      };
+    },
+    createSampler: () => ({}),
+    createBindGroupLayout: (desc?: { label?: string; entries?: unknown[] }) => {
+      bglEntries.push({ label: desc?.label ?? "", entries: desc?.entries ?? [] });
+      return {};
+    },
+    createPipelineLayout: () => ({}),
+    createBindGroup: (desc?: { label?: string }) => ({ label: desc?.label ?? "bg" }),
+    createRenderPipeline: (desc: GPURenderPipelineDescriptor) => {
+      const label = desc.label ?? "pl";
+      createdPipelines.set(label, desc);
+      return { label, getBindGroupLayout: () => ({}) };
+    },
+    createCommandEncoder: (encDesc?: { label?: string }) => ({
+      beginRenderPass: (rpDesc?: {
+        depthStencilAttachment?: { stencilLoadOp?: string; stencilClearValue?: number };
+      }) => {
+        if (encDesc?.label === "wmul-psp-gu" && rpDesc?.depthStencilAttachment) {
+          passDepthAttachments.push({
+            stencilLoadOp: rpDesc.depthStencilAttachment.stencilLoadOp,
+            stencilClearValue: rpDesc.depthStencilAttachment.stencilClearValue,
+          });
+        }
+        let curPl = "";
+        let curDyn: number[] = [];
+        let curBlendConst: unknown = null;
+        let curStencilRef: number | null = null;
+        return {
+          setPipeline: (pl: { label?: string }) => {
+            curPl = pl.label ?? "";
+          },
+          setBindGroup: (_idx: number, _bg: unknown, dyn?: Iterable<number>) => {
+            curDyn = dyn ? Array.from(dyn) : [];
+          },
+          setBlendConstant: (c: unknown) => {
+            curBlendConst = c;
+          },
+          setStencilReference: (r: number) => {
+            curStencilRef = r;
+          },
+          setVertexBuffer: () => {},
+          setIndexBuffer: () => {},
+          setViewport: () => {},
+          setScissorRect: () => {},
+          draw: () => {
+            if (encDesc?.label === "wmul-psp-gu") {
+              drawRecords.push({
+                pipeline: curPl,
+                dynamicOffsets: [...curDyn],
+                blendConstant: curBlendConst,
+                stencilRef: curStencilRef,
+              });
+            }
+          },
+          drawIndexed: () => {},
+          end: () => {},
+        };
+      },
+      copyTextureToTexture: (
+        src: { texture: { label?: string } },
+        dst: { texture: { label?: string } },
+        size: unknown,
+      ) => {
+        rttCopies.push({
+          src: src.texture.label ?? "",
+          dst: dst.texture.label ?? "",
+          size,
+        });
+      },
+      copyTextureToBuffer: () => {},
+      finish: () => ({}),
+    }),
+    pushErrorScope: () => {},
+    popErrorScope: async () => null,
+    destroy: () => {},
+  };
+
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const prevBuf = g.GPUBufferUsage;
+  const prevTex = g.GPUTextureUsage;
+  const prevStage = g.GPUShaderStage;
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      gpu: {
+        requestAdapter: async () => ({ requestDevice: async () => fakeDevice }),
+        getPreferredCanvasFormat: () => "bgra8unorm",
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+  g.GPUBufferUsage = { MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64 };
+  g.GPUTextureUsage = { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 };
+  g.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 };
+
+  try {
+    const gpuBackend = await WebGpuBackend.create({
+      width: 960,
+      height: 544,
+      getContext: (kind: string) =>
+        kind === "webgpu"
+          ? { configure: () => {}, getCurrentTexture: () => ({ createView: () => ({}) }) }
+          : null,
+    } as unknown as HTMLCanvasElement);
+    assert.ok(gpuBackend !== null);
+
+    // Clear initial constructor write so we inspect only executeGpuCommands writes cleanly
+    gpuBackend.executeGpuCommands(stream, 1, 1);
+
+    // 1. Dynamic Uniform Slot 0 BGL entry has `hasDynamicOffset: true`
+    const pspBgl = bglEntries.find((e) => e.label === "wmul-psp-gu-bgl");
+    assert.ok(pspBgl !== undefined);
+    const binding0 = pspBgl.entries[0] as { buffer?: { hasDynamicOffset?: boolean } };
+    assert.equal(binding0.buffer?.hasDynamicOffset, true);
+
+    // 2. Depth attachment uses depth24plus-stencil8 + stencil loadOp "clear"
+    const depthTex = createdTextures.find((t) => t.label.startsWith("wmul-psp-gu-depth-stencil"));
+    assert.ok(depthTex !== undefined);
+    assert.equal(depthTex.format, "depth24plus-stencil8");
+    assert.equal(passDepthAttachments[0]?.stencilLoadOp, "clear");
+
+    // 3. Opaque PSP_GU_COMPOSITE overlay pipeline has NO alpha blending
+    const overlayDesc = createdPipelines.get("wmul-psp-gu-overlay-pl");
+    assert.ok(overlayDesc !== undefined);
+    assert.equal(overlayDesc.fragment.targets[0]?.blend, undefined);
+
+    // 4. All 4 base pipeline variants exist with exact blend & depth-stencil settings
+    const b0d0 = createdPipelines.get("wmul-psp-gu-trilist-b0-d0")!;
+    const b1d0 = createdPipelines.get("wmul-psp-gu-trilist-b1-d0")!;
+    const b0d1 = createdPipelines.get("wmul-psp-gu-trilist-b0-d1")!;
+    const b1d1 = createdPipelines.get("wmul-psp-gu-trilist-b1-d1")!;
+    assert.equal(b0d0.fragment.targets[0]?.blend, undefined);
+    assert.equal(b0d0.depthStencil?.depthCompare, "always");
+    assert.equal(b0d0.depthStencil?.depthWriteEnabled, false);
+    assert.equal(b0d0.depthStencil?.format, "depth24plus-stencil8");
+    assert.ok(b1d0.fragment.targets[0]?.blend !== undefined);
+    assert.equal(b1d0.depthStencil?.depthCompare, "always");
+    assert.equal(b1d0.depthStencil?.depthWriteEnabled, false);
+    assert.equal(b0d1.fragment.targets[0]?.blend, undefined);
+    assert.equal(b0d1.depthStencil?.depthCompare, "less-equal");
+    assert.equal(b0d1.depthStencil?.depthWriteEnabled, true);
+    assert.ok(b1d1.fragment.targets[0]?.blend !== undefined);
+    assert.equal(b1d1.depthStencil?.depthCompare, "less-equal");
+    assert.equal(b1d1.depthStencil?.depthWriteEnabled, true);
+
+    // 5. All 5 SetUniforms(slot=0) wrote to DISTINCT 256-byte aligned offsets (0, 256, 512, 768, 1024)
+    //    (plus 1 initial write at 0 in ensurePsp3dResources -> slice last 5)
+    const frameWrites = slot0Writes.slice(-5);
+    assert.deepEqual(
+      frameWrites.map((w) => w.offset),
+      [0, 256, 512, 768, 1024],
+    );
+    assert.deepEqual(
+      drawRecords.map((d) => d.dynamicOffsets),
+      [[0], [256], [512], [768], [1024]],
+    );
+    assert.equal(drawRecords[0]?.pipeline, "wmul-psp-gu-trilist-b0-d1");
+    assert.equal(drawRecords[1]?.pipeline, "wmul-psp-gu-trilist-b0-d1");
+    assert.equal(drawRecords[2]?.pipeline, "wmul-psp-gu-trilist-b1-d0");
+    assert.equal(drawRecords[3]?.pipeline, "wmul-psp-gu-trilist-b0-d0");
+    assert.deepEqual(drawRecords[4]?.blendConstant, {
+      r: Math.fround(0.4),
+      g: 0.5,
+      b: Math.fround(0.6),
+      a: 1.0,
+    });
+    assert.equal(drawRecords[4]?.stencilRef, 5);
+
+    // 6. CaptureVirtualRtt copied exact [128, 128] region into dedicated 128x128 sample texture
+    assert.equal(rttCopies.length, 1);
+    assert.deepEqual(rttCopies[0]?.size, [128, 128]);
+    assert.ok(rttCopies[0]?.dst.includes("128x128"));
+
+    // 7. Dynamic Uniform Slot 0 ring buffer grows seamlessly past 256 batches in a single frame
+    const big = new GpuCommandStreamBuilder(65536);
+    big.pushBeginPass(0, 3, 0xff000000, 1.0);
+    big.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+    big.pushUploadVertices(
+      PSP_GU_VERTEX_STRIDE_BYTES,
+      6,
+      makeFullscreenPspQuadVertices({
+        color: [1, 1, 1, 1],
+        attrFlags: packPspGuVertexAttr({ textured: false }),
+      }),
+    );
+    const sGrow = createDefaultPspGuSlot0(1);
+    const packedGrow = packPspGuUniformSlot0(sGrow);
+    for (let i = 0; i < 270; i++) {
+      big.pushSetUniforms(0, packedGrow);
+      big.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    }
+    big.pushEndPass();
+    drawRecords.length = 0;
+    slot0Writes.length = 0;
+    gpuBackend.executeGpuCommands(big.toOwnedBytes(), 1, 2);
+    assert.equal(slot0Writes.length, 270);
+    assert.equal(slot0Writes[269]?.offset, 269 * 256);
+    assert.deepEqual(drawRecords[269]?.dynamicOffsets, [269 * 256]);
+
+    gpuBackend.dispose();
+  } finally {
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, "navigator", prevNavDesc);
+    }
+    g.GPUBufferUsage = prevBuf;
+    g.GPUTextureUsage = prevTex;
+    g.GPUShaderStage = prevStage;
+  }
+});
+
+test("Phase 5 QA Regression: WebGL2 dynamic BLEND/DEPTH_TEST/depthMask, DEPTH24_STENCIL8, opaque composite & 128x128 Y-flipped RTT blit", () => {
+  const b = new GpuCommandStreamBuilder(4096);
+  b.pushBeginPass(1, 7, 0x05102030, 1.0);
+  b.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+  b.pushSetViewport(0, 0, 128, 128, 0, 1);
+  b.pushSetScissor(0, 0, 128, 128);
+  const sOpaque = createDefaultPspGuSlot0(1);
+  sOpaque.guFlags = PSP_GU_FLAG_BIT.DEPTH_TEST; // ALPHA_BLEND OFF, DEPTH_TEST ON
+  b.pushSetUniforms(0, packPspGuUniformSlot0(sOpaque));
+  b.pushUploadVertices(
+    PSP_GU_VERTEX_STRIDE_BYTES,
+    6,
+    makeFullscreenPspQuadVertices({
+      color: [1, 0, 0, 0],
+      attrFlags: packPspGuVertexAttr({ textured: false }),
+    }),
+  );
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+  b.pushEndPass();
+  b.pushCaptureVirtualRtt(1, 0, 0, 128, 128);
+
+  b.pushBeginPass(0, 7, 0x00112233, 1.0);
+  b.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+  b.pushSetViewport(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT, 0, 1);
+  b.pushSetScissor(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT);
+  b.pushBindVirtualRtt(0, 1);
+  b.pushSetUniforms(0, packPspGuUniformSlot0(sOpaque));
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+  const sHud = createDefaultPspGuSlot0(1);
+  sHud.guFlags = PSP_GU_FLAG_BIT.ALPHA_BLEND; // ALPHA_BLEND ON, DEPTH_TEST OFF
+  b.pushSetUniforms(0, packPspGuUniformSlot0(sHud));
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+  b.pushEndPass();
+
+  const glState = {
+    blend: false,
+    depthTest: false,
+    depthMask: true,
+    stencilTest: false,
+  };
+  const drawStates: Array<typeof glState> = [];
+  const presentBlendStates: boolean[] = [];
+  const blits: Array<readonly number[]> = [];
+  const rbFormats: number[] = [];
+  let activeFbo: object | null = null;
+  let clearStencilVal = -1;
+
+  const fakeGl = {
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    CLAMP_TO_EDGE: 0x812f,
+    REPEAT: 0x2901,
+    NEAREST: 0x2600,
+    LINEAR: 0x2601,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    UNPACK_ROW_LENGTH: 0x0cf2,
+    RGBA8: 0x8058,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_SHORT: 0x1403,
+    UNSIGNED_INT: 0x1405,
+    FLOAT: 0x1406,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    STENCIL_BUFFER_BIT: 0x0400,
+    TRIANGLES: 0x0004,
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
+    RENDERBUFFER: 0x8d41,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_ATTACHMENT: 0x8d00,
+    DEPTH_STENCIL_ATTACHMENT: 0x821a,
+    DEPTH_COMPONENT24: 0x81a6,
+    DEPTH24_STENCIL8: 0x88f0,
+    DEPTH_TEST: 0x0b71,
+    STENCIL_TEST: 0x0b90,
+    SCISSOR_TEST: 0x0c11,
+    BLEND: 0x0be2,
+    ZERO: 0,
+    ONE: 1,
+    FUNC_ADD: 0x8006,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    LEQUAL: 0x0203,
+    ALWAYS: 0x0207,
+    KEEP: 0x1e00,
+    REPLACE: 0x1e01,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    UNIFORM_BUFFER: 0x8a11,
+    DYNAMIC_DRAW: 0x88e8,
+    createVertexArray: () => ({}),
+    createTexture: () => ({}),
+    createBuffer: () => ({}),
+    createFramebuffer: () => ({}),
+    createRenderbuffer: () => ({}),
+    bindTexture: () => {},
+    bindBuffer: () => {},
+    bindBufferBase: () => {},
+    bindFramebuffer: (_target: number, fbo: object | null) => {
+      activeFbo = fbo;
+    },
+    bindRenderbuffer: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    renderbufferStorage: (_t: number, fmt: number) => {
+      rbFormats.push(fmt);
+    },
+    framebufferTexture2D: () => {},
+    framebufferRenderbuffer: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    getUniformBlockIndex: () => 0,
+    uniformBlockBinding: () => {},
+    texParameteri: () => {},
+    pixelStorei: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    viewport: () => {},
+    scissor: () => {},
+    depthRange: () => {},
+    depthFunc: () => {},
+    depthMask: (flag: boolean) => {
+      glState.depthMask = flag;
+    },
+    stencilMask: () => {},
+    clearStencil: (s: number) => {
+      clearStencilVal = s;
+    },
+    stencilFunc: () => {},
+    stencilOp: () => {},
+    blendEquation: () => {},
+    blendColor: () => {},
+    blendFunc: () => {},
+    blendFuncSeparate: () => {},
+    enable: (cap: number) => {
+      if (cap === 0x0be2) glState.blend = true;
+      if (cap === 0x0b71) glState.depthTest = true;
+      if (cap === 0x0b90) glState.stencilTest = true;
+    },
+    disable: (cap: number) => {
+      if (cap === 0x0be2) glState.blend = false;
+      if (cap === 0x0b71) glState.depthTest = false;
+      if (cap === 0x0b90) glState.stencilTest = false;
+    },
+    clearColor: () => {},
+    clearDepth: () => {},
+    clear: () => {},
+    useProgram: () => {},
+    bindVertexArray: () => {},
+    activeTexture: () => {},
+    uniform1i: () => {},
+    uniform2f: () => {},
+    uniform4f: () => {},
+    uniform1ui: () => {},
+    drawArrays: () => {
+      if (activeFbo === null) {
+        presentBlendStates.push(glState.blend);
+      } else {
+        drawStates.push({ ...glState });
+      }
+    },
+    drawElements: () => {},
+    blitFramebuffer: (
+      sx0: number,
+      sy0: number,
+      sx1: number,
+      sy1: number,
+      dx0: number,
+      dy0: number,
+      dx1: number,
+      dy1: number,
+    ) => {
+      blits.push([sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1]);
+    },
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => "",
+    deleteShader: () => {},
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => "",
+    deleteProgram: () => {},
+    getUniformLocation: () => ({}),
+    deleteTexture: () => {},
+    deleteBuffer: () => {},
+    deleteFramebuffer: () => {},
+    deleteRenderbuffer: () => {},
+    deleteVertexArray: () => {},
+  };
+
+  const glBackend = WebGl2Backend.create({
+    width: 960,
+    height: 544,
+    getContext: (k: string) => (k === "webgl2" ? fakeGl : null),
+  } as unknown as HTMLCanvasElement);
+  assert.ok(glBackend !== null);
+
+  glBackend.executeGpuCommands(b.toOwnedBytes(), 2, 1);
+
+  // 1. Renderbuffer uses DEPTH24_STENCIL8 (0x88f0), not DEPTH_COMPONENT24
+  assert.ok(rbFormats.includes(0x88f0));
+  assert.equal(clearStencilVal, 0);
+
+  // 2. Draw 0 & 1 (ALPHA_BLEND=0, DEPTH_TEST=1): BLEND OFF, DEPTH_TEST ON, depthMask true
+  //    Draw 2 (ALPHA_BLEND=1, DEPTH_TEST=0): BLEND ON, DEPTH_TEST OFF, depthMask false
+  assert.equal(drawStates.length, 3);
+  assert.deepEqual(drawStates[0], {
+    blend: false,
+    depthTest: true,
+    depthMask: true,
+    stencilTest: false,
+  });
+  assert.deepEqual(drawStates[1], {
+    blend: false,
+    depthTest: true,
+    depthMask: true,
+    stencilTest: false,
+  });
+  assert.deepEqual(drawStates[2], {
+    blend: true,
+    depthTest: false,
+    depthMask: false,
+    stencilTest: false,
+  });
+
+  // 3. 128x128 RTT @ 2x scale = 256x256 cropped from top of 544px FBO with Y-flip (sy0=544, sy1=288 -> dy0=0, dy1=256)
+  assert.equal(blits.length, 1);
+  assert.deepEqual(blits[0], [0, 544, 256, 288, 0, 0, 256, 256]);
+
+  // 4. present2D keeps BLEND OFF on opaque PSP 3D composite pass
+  glBackend.present2D(
+    {
+      displayId: 0,
+      width: 480,
+      height: 272,
+      strideBytes: 480 * 4,
+      format: "rgba8888",
+      pixels: new Uint8Array(480 * 272 * 4),
+      interlacedField: "progressive",
+    },
+    1,
+  );
+  assert.deepEqual(presentBlendStates, [false, false]);
+  glBackend.dispose();
+});
+
+test("Phase 5 QA Regression: 128x128 Virtual EDRAM RTT crop fills full [0,1]x[0,1] UV space (PSNR >= 40 dB)", () => {
+  // Build a textured fullscreen quad referencing a 128x128 checkerboard directly vs rendered into a 128x128 Virtual RTT
+  const makeRttSceneStream = (useVirtualRtt: boolean): Uint8Array => {
+    const b = new GpuCommandStreamBuilder(4096);
+    const slotOpaque = createDefaultPspGuSlot0(1);
+    slotOpaque.guFlags = PSP_GU_FLAG_BIT.TEX;
+    const slotUntex = createDefaultPspGuSlot0(1);
+    slotUntex.guFlags = 0;
+
+    // 4 colored quadrants rendered into [0..128, 0..128]: TL=Red, TR=Green, BL=Blue, BR=Yellow
+    const quadColors: ReadonlyArray<readonly [number, number, number, number, number, number, number]> = [
+      [-1, 0, 0, 1, 1, 0, 0], // TL (-1..0, 0..1) Red
+      [0, 1, 0, 1, 0, 1, 0], // TR (0..1, 0..1) Green
+      [-1, 0, -1, 0, 0, 0, 1], // BL (-1..0, -1..0) Blue
+      [0, 1, -1, 0, 1, 1, 0], // BR (0..1, -1..0) Yellow
+    ];
+    const quadVerts = new Uint8Array(24 * PSP_GU_VERTEX_STRIDE_BYTES);
+    const qf = new Float32Array(quadVerts.buffer);
+    const untexAttr = packPspGuVertexAttr({ textured: false });
+    let vi = 0;
+    for (const [x0, x1, y0, y1, r, g, bl] of quadColors) {
+      const tris: ReadonlyArray<readonly [number, number]> = [
+        [x0, y1],
+        [x0, y0],
+        [x1, y0],
+        [x0, y1],
+        [x1, y0],
+        [x1, y1],
+      ];
+      for (const [px, py] of tris) {
+        const o = vi * 16;
+        qf[o] = px;
+        qf[o + 1] = py;
+        qf[o + 2] = 0;
+        qf[o + 3] = 1;
+        qf[o + 4] = r;
+        qf[o + 5] = g;
+        qf[o + 6] = bl;
+        qf[o + 7] = 1;
+        qf[o + 14] = untexAttr;
+        vi++;
+      }
+    }
+
+    if (useVirtualRtt) {
+      // Pass 1: render 4 quadrants into 128x128 viewport of Virtual RTT #1 and capture 128x128
+      b.pushBeginPass(1, 3, 0xff000000, 1.0);
+      b.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+      b.pushSetViewport(0, 0, 128, 128, 0, 1);
+      b.pushSetScissor(0, 0, 128, 128);
+      b.pushSetUniforms(0, packPspGuUniformSlot0(slotUntex));
+      b.pushUploadVertices(PSP_GU_VERTEX_STRIDE_BYTES, 24, quadVerts);
+      b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 24);
+      b.pushEndPass();
+      b.pushCaptureVirtualRtt(1, 0, 0, 128, 128);
+
+      // Pass 2: sample Virtual RTT #1 across fullscreen [0,1]x[0,1] UVs
+      b.pushBeginPass(0, 3, 0xff000000, 1.0);
+      b.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+      b.pushSetViewport(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT, 0, 1);
+      b.pushSetScissor(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT);
+      b.pushBindVirtualRtt(0, 1);
+      b.pushSetUniforms(0, packPspGuUniformSlot0(slotOpaque));
+      const fsVerts = new Uint8Array(6 * PSP_GU_VERTEX_STRIDE_BYTES);
+      const fsf = new Float32Array(fsVerts.buffer);
+      const texAttr = packPspGuVertexAttr({
+        textured: true,
+        texFunc: PSP_TEX_FUNC.REPLACE,
+        clampU: true,
+        clampV: true,
+        nearestFilter: true,
+      });
+      const fsPts: ReadonlyArray<readonly [number, number, number, number]> = [
+        [-1, 1, 0, 0],
+        [-1, -1, 0, 1],
+        [1, -1, 1, 1],
+        [-1, 1, 0, 0],
+        [1, -1, 1, 1],
+        [1, 1, 1, 0],
+      ];
+      for (let i = 0; i < 6; i++) {
+        const o = i * 16;
+        fsf[o] = fsPts[i]![0];
+        fsf[o + 1] = fsPts[i]![1];
+        fsf[o + 2] = 0;
+        fsf[o + 3] = 1;
+        fsf[o + 4] = 1;
+        fsf[o + 5] = 1;
+        fsf[o + 6] = 1;
+        fsf[o + 7] = 1;
+        fsf[o + 12] = fsPts[i]![2];
+        fsf[o + 13] = fsPts[i]![3];
+        fsf[o + 14] = texAttr;
+      }
+      b.pushUploadVertices(PSP_GU_VERTEX_STRIDE_BYTES, 6, fsVerts);
+      b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+      b.pushEndPass();
+    } else {
+      // Direct ground-truth fullscreen rendering of the exact same 4 quadrants
+      b.pushBeginPass(0, 3, 0xff000000, 1.0);
+      b.pushBindPipeline(ShaderPipelineId.PspGu, 0);
+      b.pushSetViewport(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT, 0, 1);
+      b.pushSetScissor(0, 0, PSP_GU_BASE_WIDTH, PSP_GU_BASE_HEIGHT);
+      b.pushSetUniforms(0, packPspGuUniformSlot0(slotUntex));
+      b.pushUploadVertices(PSP_GU_VERTEX_STRIDE_BYTES, 24, quadVerts);
+      b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 24);
+      b.pushEndPass();
+    }
+    return b.toOwnedBytes();
+  };
+
+  const rttRef = executePspGuCpuReference(makeRttSceneStream(true), 1);
+  const directRef = executePspGuCpuReference(makeRttSceneStream(false), 1);
+
+  assert.deepEqual(rttRef.rttDims[0], { width: 128, height: 128 });
+  assert.equal(rttRef.rttPool[0]?.byteLength, 128 * 128 * 4);
+  const psnr = computePsnrDb(rttRef.pixels, directRef.pixels);
+  assert.ok(psnr >= 40.0, `128x128 Virtual RTT full-UV crop PSNR must be >= 40 dB, got ${psnr.toFixed(2)} dB`);
+});
+
+test("Phase 5 QA Regression: PSP save slot routing (.sav/.img/.ms0 -> Slot 1), USER_RAM search region, Standard Gamepad S/E alignment & Slot 0 Pin-to-OPFS isolation", () => {
+  // 1. detectMediaSlotForFilename("psp", ...) routes Memory Stick save files to Slot 1
+  assert.equal(PSP_MEDIA_SLOT.UMD_DISC, 0);
+  assert.equal(PSP_MEDIA_SLOT.MEMORY_STICK, 1);
+  assert.equal(detectMediaSlotForFilename("psp", "game.sav"), PSP_MEDIA_SLOT.MEMORY_STICK);
+  assert.equal(detectMediaSlotForFilename("psp", "ms0_backup.img"), PSP_MEDIA_SLOT.MEMORY_STICK);
+  assert.equal(detectMediaSlotForFilename("psp", "card.MS0"), PSP_MEDIA_SLOT.MEMORY_STICK);
+  assert.equal(detectMediaSlotForFilename("psp", "graphicsdemo.pbp"), PSP_MEDIA_SLOT.UMD_DISC);
+  assert.equal(detectMediaSlotForFilename("psp", "homebrew.iso"), PSP_MEDIA_SLOT.UMD_DISC);
+
+  // 2. WasmHybridCore("psp") prefers USER_RAM (Region 1) over empty Kernel RAM (Region 0)
+  const readRegions: number[] = [];
+  const writeRegions: number[] = [];
+  const memory = new WebAssembly.Memory({ initial: 16, maximum: 24 });
+  const pspHybrid = new WasmHybridCore(
+    "psp",
+    memory,
+    makeBasePspBridge({
+      debug_memory_regions_json: () =>
+        JSON.stringify([
+          { id: 0, name: "MAIN_RAM", base_addr: 0x08000000, size: 32 * 1024 * 1024, writable: true },
+          { id: 1, name: "USER_RAM", base_addr: 0x08800000, size: 24 * 1024 * 1024, writable: true },
+          { id: 2, name: "EDRAM", base_addr: 0x04000000, size: 2 * 1024 * 1024, writable: true },
+        ]),
+      debug_read_memory: (regionId: number, _off: number, len: number) => {
+        readRegions.push(regionId);
+        return new Uint8Array(len);
+      },
+      debug_write_memory: (regionId: number, _off: number, data: Uint8Array) => {
+        writeRegions.push(regionId);
+        return data.byteLength;
+      },
+    }),
+  );
+  assert.equal(pspHybrid.getRamSize(), 4 * 1024 * 1024);
+  pspHybrid.readRam(0x4000, 16);
+  pspHybrid.writeRam(0x4000, new Uint8Array([0xaa]));
+  assert.deepEqual(readRegions, [1]);
+  assert.deepEqual(writeRegions, [1]);
+
+  // 3. PSP Standard Gamepad maps buttons[0] (South) -> S (PAD_BIT.B / Cross) and buttons[1] (East) -> E (PAD_BIT.A / Circle)
+  const pspMgr = new InputManager(createSystemDescriptor("psp"));
+  const mkPad = (pressed: number[]) => ({
+    buttons: Array.from({ length: 17 }, (_, i) => ({
+      pressed: pressed.includes(i),
+      value: pressed.includes(i) ? 1 : 0,
+    })),
+    axes: [0, 0, 0, 0],
+  });
+  const southFrame = unpackInputFrame(pspMgr.samplePacked([mkPad([0])]));
+  assert.equal(southFrame.padButtons[0], padButtonBit("S"), "PSP buttons[0] (South) maps to neutral S (Cross)");
+  assert.equal(southFrame.padButtons[0], PAD_BIT.B);
+
+  const eastFrame = unpackInputFrame(pspMgr.samplePacked([mkPad([1])]));
+  assert.equal(eastFrame.padButtons[0], padButtonBit("E"), "PSP buttons[1] (East) maps to neutral E (Circle)");
+  assert.equal(eastFrame.padButtons[0], PAD_BIT.A);
+
+  const westNorthFrame = unpackInputFrame(pspMgr.samplePacked([mkPad([2, 3])]));
+  assert.equal(westNorthFrame.padButtons[0], padButtonBit("W") | padButtonBit("N"));
+
+  // Verify NES/SNES/NDS/GBA/GB keep standard buttons[0] -> A, buttons[1] -> B unchanged
+  for (const slug of ["nes", "snes", "nds", "gba", "gb"] as const) {
+    const mgr = new InputManager(createSystemDescriptor(slug));
+    const f0 = unpackInputFrame(mgr.samplePacked([mkPad([0])]));
+    const f1 = unpackInputFrame(mgr.samplePacked([mkPad([1])]));
+    assert.equal(f0.padButtons[0], PAD_BIT.A, `${slug} buttons[0] stays A`);
+    assert.equal(f1.padButtons[0], PAD_BIT.B, `${slug} buttons[1] stays B`);
+  }
+
+  // 4. Slot 0 media ALWAYS updates primary media session (Pin-to-OPFS & per-game SaveState/Lock isolation)
+  //    even when a Rust SystemDescriptor marks Slot 0 `hot_swappable: true` (as in real WasmulatorPsp).
+  assert.equal(shouldUpdatePrimaryMediaSession(0, true), true);
+  assert.equal(shouldUpdatePrimaryMediaSession(0, false), true);
+  assert.equal(shouldUpdatePrimaryMediaSession(2, true), false);
+  assert.equal(shouldUpdatePrimaryMediaSession(1, false), true);
+  assert.equal(PSP_DEFAULT_BLEND_PACKED, 0x32);
 });

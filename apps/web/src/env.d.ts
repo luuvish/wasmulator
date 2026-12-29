@@ -117,6 +117,9 @@ interface GPUError {
 interface GPUDevice {
   readonly queue: GPUQueue;
   readonly lost: Promise<{ reason?: string; message: string }>;
+  readonly limits?: {
+    readonly minUniformBufferOffsetAlignment?: number;
+  };
   createShaderModule(descriptor: { label?: string; code: string }): GPUShaderModule;
   createBuffer(descriptor: { label?: string; size: number; usage: number; mappedAtCreation?: boolean }): GPUBuffer;
   createTexture(descriptor: {
@@ -137,7 +140,11 @@ interface GPUDevice {
     entries: Array<{
       binding: number;
       visibility: number;
-      buffer?: { type?: "uniform" | "storage" | "read-only-storage" };
+      buffer?: {
+        type?: "uniform" | "storage" | "read-only-storage";
+        hasDynamicOffset?: boolean;
+        minBindingSize?: number;
+      };
       sampler?: { type?: "filtering" | "non-filtering" | "comparison" };
       texture?: { sampleType?: "float" | "unfilterable-float" | "uint" | "sint" };
     }>;
@@ -220,10 +227,41 @@ interface GPUColorTargetState {
   writeMask?: number;
 }
 
+type GPUCompareFunction =
+  | "never"
+  | "less"
+  | "equal"
+  | "less-equal"
+  | "greater"
+  | "not-equal"
+  | "greater-equal"
+  | "always";
+
+type GPUStencilOperation =
+  | "keep"
+  | "zero"
+  | "replace"
+  | "invert"
+  | "increment-clamp"
+  | "decrement-clamp"
+  | "increment-wrap"
+  | "decrement-wrap";
+
+interface GPUStencilFaceState {
+  compare?: GPUCompareFunction;
+  failOp?: GPUStencilOperation;
+  depthFailOp?: GPUStencilOperation;
+  passOp?: GPUStencilOperation;
+}
+
 interface GPUDepthStencilState {
   format: GPUTextureFormat;
   depthWriteEnabled: boolean;
-  depthCompare: "never" | "less" | "equal" | "less-equal" | "greater" | "not-equal" | "greater-equal" | "always";
+  depthCompare: GPUCompareFunction;
+  stencilFront?: GPUStencilFaceState;
+  stencilBack?: GPUStencilFaceState;
+  stencilReadMask?: number;
+  stencilWriteMask?: number;
 }
 
 interface GPURenderPipelineDescriptor {
@@ -259,6 +297,9 @@ interface GPUCommandEncoder {
       depthClearValue?: number;
       depthLoadOp?: "clear" | "load";
       depthStoreOp?: "store" | "discard";
+      stencilClearValue?: number;
+      stencilLoadOp?: "clear" | "load";
+      stencilStoreOp?: "store" | "discard";
     };
   }): GPURenderPassEncoder;
   copyTextureToTexture?(
@@ -276,7 +317,13 @@ interface GPUCommandEncoder {
 
 interface GPURenderPassEncoder {
   setPipeline(pipeline: GPURenderPipeline): void;
-  setBindGroup(index: number, bindGroup: GPUBindGroup): void;
+  setBindGroup(
+    index: number,
+    bindGroup: GPUBindGroup,
+    dynamicOffsets?: Iterable<number> | Uint32Array,
+  ): void;
+  setBlendConstant?(color: { r: number; g: number; b: number; a: number }): void;
+  setStencilReference?(reference: number): void;
   setVertexBuffer?(slot: number, buffer: GPUBuffer, offset?: number, size?: number): void;
   setIndexBuffer?(buffer: GPUBuffer, indexFormat: "uint16" | "uint32", offset?: number, size?: number): void;
   setViewport(x: number, y: number, width: number, height: number, minDepth: number, maxDepth: number): void;

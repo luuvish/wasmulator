@@ -20,6 +20,8 @@ import {
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
   createDefaultPspGuSlot0,
+  decodePspBlendState,
+  decodePspStencilState,
   detectGpuStreamPipeline,
   GpuCommandOpcode,
   GpuIndexFormat,
@@ -36,8 +38,13 @@ import {
   packNds3dUniformSlot0,
   packNds3dUniformSlot1,
   packPspGuUniformSlot0,
+  PSP_ALPHA_FUNC,
+  PSP_BLEND_FACTOR,
+  PSP_BLEND_OP,
+  PSP_DEFAULT_BLEND_PACKED,
   PSP_GU_BASE_HEIGHT,
   PSP_GU_BASE_WIDTH,
+  PSP_GU_FLAG_BIT,
   PSP_GU_UNIFORM_SLOT0_BYTES,
   PSP_GU_VERTEX_STRIDE_BYTES,
   PSP_TEX_FLAG,
@@ -84,7 +91,7 @@ interface CachedGpu3dTexture {
   readonly texFlags: number;
   readonly texture: GPUTexture;
   readonly view: GPUTextureView;
-  readonly bindGroup: GPUBindGroup;
+  bindGroup: GPUBindGroup;
 }
 
 interface Gpu3dResources {
@@ -121,19 +128,29 @@ interface Gpu3dResources {
   stagingReadbackInFlight: boolean;
 }
 
+const PSP_SLOT0_INITIAL_SLOTS = 256;
+
 interface PspGpu3dResources {
   readonly bindGroupLayout: GPUBindGroupLayout;
   readonly pipelineLayout: GPUPipelineLayout;
-  readonly pipelineTriList: GPURenderPipeline;
-  readonly pipelineTriStrip: GPURenderPipeline;
-  readonly pipelineLineList: GPURenderPipeline;
-  readonly pipelineLineStrip: GPURenderPipeline;
-  readonly pipelinePointList: GPURenderPipeline;
-  readonly slot0Buffer: GPUBuffer;
+  readonly shaderModule: GPUShaderModule;
+  readonly vertexBuffers: GPUVertexBufferLayout[];
+  /** Pre-built 4-variant triangle-list cache keyed by `(alphaBlend ? 1 : 0) | (depthTest ? 2 : 0)`. */
+  readonly pipelineTriListVariants: readonly [
+    GPURenderPipeline,
+    GPURenderPipeline,
+    GPURenderPipeline,
+    GPURenderPipeline,
+  ];
+  readonly pipelineCache: Map<string, GPURenderPipeline>;
+  slot0Buffer: GPUBuffer;
+  readonly slot0Stride: number;
+  slot0CapacitySlots: number;
   readonly samplerDefault: GPUSampler;
   readonly samplerByFlags: Map<number, GPUSampler>;
   readonly defaultWhiteTex: GPUTexture;
-  readonly defaultWhiteBg: GPUBindGroup;
+  readonly defaultWhiteView: GPUTextureView;
+  defaultWhiteBg: GPUBindGroup;
   readonly overlayBindGroupLayout: GPUBindGroupLayout;
   readonly overlayPipelineLayout: GPUPipelineLayout;
   readonly overlayPipeline: GPURenderPipeline;
@@ -153,6 +170,11 @@ interface PspGpu3dResources {
   rttTextures: GPUTexture[];
   rttViews: GPUTextureView[];
   rttBindGroups: GPUBindGroup[];
+  rttSampleTextures: GPUTexture[];
+  rttSampleViews: GPUTextureView[];
+  rttSampleBindGroups: GPUBindGroup[];
+  rttSampleDims: Array<{ width: number; height: number }>;
+  rttCaptured: boolean[];
   stagingReadbackBuf: GPUBuffer | null;
   stagingReadbackBytesPerRow: number;
   stagingReadbackInFlight: boolean;
@@ -205,6 +227,15 @@ export class WebGpuBackend implements RenderBackend {
   private readonly slot0Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT0_BYTES);
   private readonly slot1Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT1_BYTES);
   private readonly pspSlot0Scratch = new Uint8Array(PSP_GU_UNIFORM_SLOT0_BYTES);
+  private pspCurrentGuFlags =
+    PSP_GU_FLAG_BIT.TEX | PSP_GU_FLAG_BIT.DEPTH_TEST | PSP_GU_FLAG_BIT.ALPHA_BLEND;
+  private pspCurrentBlendFixA: [number, number, number, number] = [
+    0,
+    0,
+    0,
+    PSP_DEFAULT_BLEND_PACKED,
+  ];
+  private pspCurrentBlendFixB: [number, number, number, number] = [0, 0, 0, 0];
   private uploadPadScratch = new Uint8Array(256);
   private active3dPipeline: ShaderPipelineId = ShaderPipelineId.Nds3D;
   private target3dDisplayId: 0 | 1 = 0;
@@ -1632,6 +1663,16 @@ export class WebGpuBackend implements RenderBackend {
     this.active3dPipeline = ShaderPipelineId.PspGu;
     const res = this.ensurePsp3dResources(scale);
 
+    // Pre-scan Uniform Slot 0 updates so the dynamic uniform ring buffer can grow BEFORE
+    // encoding any render pass (preventing dangling GPUBuffer references mid-command-buffer).
+    let setUniform0Count = 0;
+    for (const cmd of iterateGpuCommands(cmdBytes)) {
+      if (cmd.opcode === GpuCommandOpcode.SetUniforms && cmd.slot === 0) {
+        setUniform0Count++;
+      }
+    }
+    this.ensurePspSlot0Capacity(res, Math.max(1, setUniform0Count + 1));
+
     let commandCount = 0;
     let passCount = 0;
     let drawCalls = 0;
@@ -1644,6 +1685,10 @@ export class WebGpuBackend implements RenderBackend {
     let activeBindGroup: GPUBindGroup = res.defaultWhiteBg;
     let activeIndexFormat: "uint16" | "uint32" = "uint16";
     let activeRenderTargetId = 0;
+    let nextSlot0Index = 0;
+    let activeSlot0Offset = 0;
+    let wroteSlot0ThisFrame = false;
+    const deferredDestroyTextures: GPUTexture[] = [];
     let pendingReadback: {
       rttId: number;
       staging: GPUBuffer;
@@ -1654,20 +1699,12 @@ export class WebGpuBackend implements RenderBackend {
     const passRef: { current: GPURenderPassEncoder | null } = { current: null };
     const encoder = this.device.createCommandEncoder({ label: "wmul-psp-gu" });
 
-    const resolvePipeline = (topology: GpuPrimitiveTopology): GPURenderPipeline => {
-      switch (topology) {
-        case GpuPrimitiveTopology.TriangleStrip:
-          return res.pipelineTriStrip;
-        case GpuPrimitiveTopology.LineList:
-          return res.pipelineLineList;
-        case GpuPrimitiveTopology.LineStrip:
-          return res.pipelineLineStrip;
-        case GpuPrimitiveTopology.PointList:
-          return res.pipelinePointList;
-        case GpuPrimitiveTopology.TriangleList:
-        default:
-          return res.pipelineTriList;
-      }
+    const ensureSlot0WrittenForDraw = (): void => {
+      if (wroteSlot0ThisFrame) return;
+      activeSlot0Offset = 0;
+      nextSlot0Index = 1;
+      wroteSlot0ThisFrame = true;
+      this.device.queue.writeBuffer(res.slot0Buffer, 0, this.pspSlot0Scratch);
     };
 
     const closePassIfOpen = (): void => {
@@ -1703,10 +1740,20 @@ export class WebGpuBackend implements RenderBackend {
           depthClearValue: clearDepth,
           depthLoadOp: (clearFlags & 2) !== 0 ? "clear" : "load",
           depthStoreOp: "store",
+          stencilClearValue: (clearRgba >>> 24) & 0xff,
+          stencilLoadOp: (clearFlags & 4) !== 0 ? "clear" : "load",
+          stencilStoreOp: "store",
         },
       });
-      pass.setPipeline(res.pipelineTriList);
-      pass.setBindGroup(0, activeBindGroup);
+      const resolved = this.resolvePspPipeline(
+        res,
+        GpuPrimitiveTopology.TriangleList,
+        this.pspCurrentGuFlags,
+        this.pspCurrentBlendFixA,
+        this.pspCurrentBlendFixB,
+      );
+      pass.setPipeline(resolved.pipeline);
+      pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
       pass.setVertexBuffer?.(0, res.vertexBuffer);
       pass.setViewport(0, 0, res.targetWidth, res.targetHeight, 0, 1);
       passRef.current = pass;
@@ -1732,7 +1779,14 @@ export class WebGpuBackend implements RenderBackend {
         }
         case GpuCommandOpcode.BindPipeline: {
           if (passRef.current) {
-            passRef.current.setPipeline(res.pipelineTriList);
+            const resolved = this.resolvePspPipeline(
+              res,
+              GpuPrimitiveTopology.TriangleList,
+              this.pspCurrentGuFlags,
+              this.pspCurrentBlendFixA,
+              this.pspCurrentBlendFixB,
+            );
+            passRef.current.setPipeline(resolved.pipeline);
           }
           break;
         }
@@ -1779,15 +1833,7 @@ export class WebGpuBackend implements RenderBackend {
             );
             const view = texture.createView();
             const sampler = this.getPsp3dSampler(res, cmd.texFlags);
-            const bindGroup = this.device.createBindGroup({
-              label: "wmul-psp-gu-tex-bg",
-              layout: res.bindGroupLayout,
-              entries: [
-                { binding: 0, resource: { buffer: res.slot0Buffer } },
-                { binding: 1, resource: sampler },
-                { binding: 2, resource: view },
-              ],
-            });
+            const bindGroup = this.createPspTextureBindGroup(res, sampler, view, "wmul-psp-gu-tex-bg");
             this.pspTex3dCache.set(cmd.contentHash, {
               width: tw,
               height: th,
@@ -1803,7 +1849,7 @@ export class WebGpuBackend implements RenderBackend {
           const entry = this.pspTex3dCache.get(cmd.contentHash);
           activeBindGroup = entry ? entry.bindGroup : res.defaultWhiteBg;
           if (passRef.current) {
-            passRef.current.setBindGroup(0, activeBindGroup);
+            passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
           }
           break;
         }
@@ -1813,7 +1859,26 @@ export class WebGpuBackend implements RenderBackend {
             const view = new DataView(this.pspSlot0Scratch.buffer);
             const alphaParams = view.getUint32(4, true);
             view.setUint32(4, ((alphaParams & 0x00ffffff) | ((scale & 0xff) << 24)) >>> 0, true);
-            this.device.queue.writeBuffer(res.slot0Buffer, 0, this.pspSlot0Scratch);
+            this.pspCurrentGuFlags = view.getUint32(0, true);
+            this.pspCurrentBlendFixA = [
+              view.getFloat32(96, true),
+              view.getFloat32(100, true),
+              view.getFloat32(104, true),
+              view.getFloat32(108, true),
+            ];
+            this.pspCurrentBlendFixB = [
+              view.getFloat32(112, true),
+              view.getFloat32(116, true),
+              view.getFloat32(120, true),
+              view.getFloat32(124, true),
+            ];
+            const slotIdx = nextSlot0Index++;
+            activeSlot0Offset = slotIdx * res.slot0Stride;
+            wroteSlot0ThisFrame = true;
+            this.device.queue.writeBuffer(res.slot0Buffer, activeSlot0Offset, this.pspSlot0Scratch);
+            if (passRef.current) {
+              passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+            }
           }
           break;
         }
@@ -1857,9 +1922,23 @@ export class WebGpuBackend implements RenderBackend {
           break;
         }
         case GpuCommandOpcode.DrawArrays: {
+          ensureSlot0WrittenForDraw();
           const pass = ensurePassOpen();
-          pass.setPipeline(resolvePipeline(cmd.topology));
-          pass.setBindGroup(0, activeBindGroup);
+          const resolved = this.resolvePspPipeline(
+            res,
+            cmd.topology,
+            this.pspCurrentGuFlags,
+            this.pspCurrentBlendFixA,
+            this.pspCurrentBlendFixB,
+          );
+          pass.setPipeline(resolved.pipeline);
+          if (resolved.blendConstant) {
+            pass.setBlendConstant?.(resolved.blendConstant);
+          }
+          if (resolved.stencilRef !== null) {
+            pass.setStencilReference?.(resolved.stencilRef);
+          }
+          pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
           pass.setVertexBuffer?.(0, res.vertexBuffer);
           pass.draw(cmd.vertexCount, 1, cmd.firstVertex, 0);
           drawCalls++;
@@ -1867,9 +1946,23 @@ export class WebGpuBackend implements RenderBackend {
           break;
         }
         case GpuCommandOpcode.DrawIndexed: {
+          ensureSlot0WrittenForDraw();
           const pass = ensurePassOpen();
-          pass.setPipeline(resolvePipeline(cmd.topology));
-          pass.setBindGroup(0, activeBindGroup);
+          const resolved = this.resolvePspPipeline(
+            res,
+            cmd.topology,
+            this.pspCurrentGuFlags,
+            this.pspCurrentBlendFixA,
+            this.pspCurrentBlendFixB,
+          );
+          pass.setPipeline(resolved.pipeline);
+          if (resolved.blendConstant) {
+            pass.setBlendConstant?.(resolved.blendConstant);
+          }
+          if (resolved.stencilRef !== null) {
+            pass.setStencilReference?.(resolved.stencilRef);
+          }
+          pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
           pass.setVertexBuffer?.(0, res.vertexBuffer);
           pass.setIndexBuffer?.(res.indexBuffer, activeIndexFormat);
           pass.drawIndexed?.(cmd.indexCount, 1, cmd.firstIndex, cmd.baseVertex, 0);
@@ -1880,9 +1973,12 @@ export class WebGpuBackend implements RenderBackend {
         case GpuCommandOpcode.BindVirtualRtt: {
           const rttIdx = resolvePspRttSlotIndex(cmd.rttId);
           rttBinds++;
-          activeBindGroup = res.rttBindGroups[rttIdx] ?? res.defaultWhiteBg;
+          activeBindGroup =
+            (res.rttCaptured[rttIdx]
+              ? res.rttSampleBindGroups[rttIdx]
+              : res.rttBindGroups[rttIdx]) ?? res.defaultWhiteBg;
           if (passRef.current) {
-            passRef.current.setBindGroup(0, activeBindGroup);
+            passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
           }
           break;
         }
@@ -1894,15 +1990,24 @@ export class WebGpuBackend implements RenderBackend {
             activeRenderTargetId >= 1 && activeRenderTargetId <= PSP_VIRTUAL_RTT_POOL_SIZE
               ? (res.rttTextures[activeRenderTargetId - 1] ?? res.colorTarget)
               : res.colorTarget;
-          const dstTex = res.rttTextures[rttIdx];
-          if (dstTex) {
-            if (srcTex !== dstTex) {
-              encoder.copyTextureToTexture?.(
-                { texture: srcTex },
-                { texture: dstTex },
-                [res.targetWidth, res.targetHeight],
-              );
-            }
+          const capW =
+            Math.max(1, Math.min(PSP_GU_BASE_WIDTH, cmd.width || PSP_GU_BASE_WIDTH)) * scale;
+          const capH =
+            Math.max(1, Math.min(PSP_GU_BASE_HEIGHT, cmd.height || PSP_GU_BASE_HEIGHT)) * scale;
+          const sampleTex = this.ensurePspRttSampleTexture(
+            res,
+            rttIdx,
+            capW,
+            capH,
+            deferredDestroyTextures,
+          );
+          if (sampleTex) {
+            encoder.copyTextureToTexture?.(
+              { texture: srcTex, origin: { x: 0, y: 0, z: 0 } },
+              { texture: sampleTex, origin: { x: 0, y: 0, z: 0 } },
+              [capW, capH],
+            );
+            res.rttCaptured[rttIdx] = true;
             if (
               (cmd.flags & CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK) !== 0 &&
               !res.stagingReadbackInFlight &&
@@ -1911,18 +2016,18 @@ export class WebGpuBackend implements RenderBackend {
             ) {
               res.stagingReadbackInFlight = true;
               const staging = res.stagingReadbackBuf;
-              const bpr = res.stagingReadbackBytesPerRow;
+              const bpr = Math.ceil((capW * 4) / 256) * 256;
               encoder.copyTextureToBuffer(
-                { texture: dstTex },
-                { buffer: staging, bytesPerRow: bpr, rowsPerImage: res.targetHeight },
-                [res.targetWidth, res.targetHeight],
+                { texture: sampleTex, origin: { x: 0, y: 0, z: 0 } },
+                { buffer: staging, bytesPerRow: bpr, rowsPerImage: capH },
+                [capW, capH],
               );
               pendingReadback = {
                 rttId: cmd.rttId,
                 staging,
                 bpr,
-                w: res.targetWidth,
-                h: res.targetHeight,
+                w: capW,
+                h: capH,
               };
             }
           }
@@ -1935,6 +2040,9 @@ export class WebGpuBackend implements RenderBackend {
 
     closePassIfOpen();
     this.device.queue.submit([encoder.finish()]);
+    for (const oldTex of deferredDestroyTextures) {
+      oldTex.destroy();
+    }
     if (pendingReadback) {
       const rb = pendingReadback;
       this.rttReadback.scheduleReadback(rb.rttId, frameIndex, scale, rb.w, rb.h, async () => {
@@ -1991,6 +2099,375 @@ export class WebGpuBackend implements RenderBackend {
     return metrics;
   }
 
+  private createPspTextureBindGroup(
+    res: Pick<PspGpu3dResources, "bindGroupLayout" | "slot0Buffer">,
+    sampler: GPUSampler,
+    view: GPUTextureView,
+    label: string,
+  ): GPUBindGroup {
+    return this.device.createBindGroup({
+      label,
+      layout: res.bindGroupLayout,
+      entries: [
+        {
+          binding: 0,
+          resource: {
+            buffer: res.slot0Buffer,
+            offset: 0,
+            size: PSP_GU_UNIFORM_SLOT0_BYTES,
+          },
+        },
+        { binding: 1, resource: sampler },
+        { binding: 2, resource: view },
+      ],
+    });
+  }
+
+  private ensurePspSlot0Capacity(res: PspGpu3dResources, neededSlots: number): void {
+    if (neededSlots <= res.slot0CapacitySlots) return;
+    let nextSlots = Math.max(PSP_SLOT0_INITIAL_SLOTS, res.slot0CapacitySlots);
+    while (nextSlots < neededSlots) {
+      nextSlots *= 2;
+    }
+    res.slot0Buffer.destroy();
+    res.slot0CapacitySlots = nextSlots;
+    res.slot0Buffer = this.device.createBuffer({
+      label: `wmul-psp-gu-slot0-ring-${nextSlots}`,
+      size: nextSlots * res.slot0Stride,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    res.defaultWhiteBg = this.createPspTextureBindGroup(
+      res,
+      res.samplerDefault,
+      res.defaultWhiteView,
+      "wmul-psp-gu-white-bg",
+    );
+    for (let i = 0; i < res.rttViews.length; i++) {
+      res.rttBindGroups[i] = this.createPspTextureBindGroup(
+        res,
+        this.linearSampler,
+        res.rttViews[i]!,
+        `wmul-psp-rtt-bg-${i + 1}-${res.scale}x`,
+      );
+      if (res.rttSampleViews[i]) {
+        res.rttSampleBindGroups[i] = this.createPspTextureBindGroup(
+          res,
+          this.linearSampler,
+          res.rttSampleViews[i]!,
+          `wmul-psp-rtt-sample-bg-${i + 1}-${res.scale}x`,
+        );
+      }
+    }
+    for (const entry of this.pspTex3dCache.values()) {
+      const sampler = this.getPsp3dSampler(res, entry.texFlags);
+      entry.bindGroup = this.createPspTextureBindGroup(
+        res,
+        sampler,
+        entry.view,
+        "wmul-psp-gu-tex-bg",
+      );
+    }
+  }
+
+  private ensurePspRttSampleTexture(
+    res: PspGpu3dResources,
+    rttIdx: number,
+    width: number,
+    height: number,
+    deferredDestroyTextures: GPUTexture[],
+  ): GPUTexture | null {
+    if (rttIdx < 0 || rttIdx >= PSP_VIRTUAL_RTT_POOL_SIZE) return null;
+    const curDims = res.rttSampleDims[rttIdx];
+    const curTex = res.rttSampleTextures[rttIdx];
+    if (curTex && curDims && curDims.width === width && curDims.height === height) {
+      return curTex;
+    }
+    if (curTex) {
+      deferredDestroyTextures.push(curTex);
+    }
+    const sampleTex = this.device.createTexture({
+      label: `wmul-psp-rtt-sample-${rttIdx + 1}-${width}x${height}`,
+      size: [width, height],
+      format: "rgba8unorm",
+      usage:
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        (GPUTextureUsage.COPY_SRC ?? 1),
+    });
+    const sampleView = sampleTex.createView();
+    res.rttSampleTextures[rttIdx] = sampleTex;
+    res.rttSampleViews[rttIdx] = sampleView;
+    res.rttSampleBindGroups[rttIdx] = this.createPspTextureBindGroup(
+      res,
+      this.linearSampler,
+      sampleView,
+      `wmul-psp-rtt-sample-bg-${rttIdx + 1}-${width}x${height}`,
+    );
+    res.rttSampleDims[rttIdx] = { width, height };
+    return sampleTex;
+  }
+
+  private mapPspCompareToWebGpu(func: number): GPUCompareFunction {
+    switch (func & 7) {
+      case PSP_ALPHA_FUNC.NEVER:
+        return "never";
+      case PSP_ALPHA_FUNC.EQUAL:
+        return "equal";
+      case PSP_ALPHA_FUNC.NOTEQUAL:
+        return "not-equal";
+      case PSP_ALPHA_FUNC.LESS:
+        return "less";
+      case PSP_ALPHA_FUNC.LEQUAL:
+        return "less-equal";
+      case PSP_ALPHA_FUNC.GREATER:
+        return "greater";
+      case PSP_ALPHA_FUNC.GEQUAL:
+        return "greater-equal";
+      case PSP_ALPHA_FUNC.ALWAYS:
+      default:
+        return "always";
+    }
+  }
+
+  private resolvePspBlendForWebGpu(
+    blendFixA: readonly [number, number, number, number],
+    blendFixB: readonly [number, number, number, number],
+  ): {
+    readonly key: string;
+    readonly colorBlend: GPUBlendComponent;
+    readonly blendConstant: { r: number; g: number; b: number; a: number } | null;
+  } {
+    const b = decodePspBlendState(blendFixA, blendFixB);
+    let operation: GPUBlendComponent["operation"] = "add";
+    switch (b.op) {
+      case PSP_BLEND_OP.SUBTRACT:
+      case PSP_BLEND_OP.ABS:
+        operation = "subtract";
+        break;
+      case PSP_BLEND_OP.REVERSE_SUBTRACT:
+        operation = "reverse-subtract";
+        break;
+      case PSP_BLEND_OP.MIN:
+        operation = "min";
+        break;
+      case PSP_BLEND_OP.MAX:
+        operation = "max";
+        break;
+      case PSP_BLEND_OP.ADD:
+      default:
+        operation = "add";
+        break;
+    }
+
+    if (operation === "min" || operation === "max") {
+      return {
+        key: `${operation}:one:one`,
+        colorBlend: { operation, srcFactor: "one", dstFactor: "one" },
+        blendConstant: null,
+      };
+    }
+
+    const isZeroFix = (c: readonly [number, number, number]): boolean =>
+      c[0] <= 0.002 && c[1] <= 0.002 && c[2] <= 0.002;
+    const isOneFix = (c: readonly [number, number, number]): boolean =>
+      c[0] >= 0.998 && c[1] >= 0.998 && c[2] >= 0.998;
+    const isComplementFix = (
+      a: readonly [number, number, number],
+      c: readonly [number, number, number],
+    ): boolean =>
+      Math.abs(a[0] + c[0] - 1) <= 0.02 &&
+      Math.abs(a[1] + c[1] - 1) <= 0.02 &&
+      Math.abs(a[2] + c[2] - 1) <= 0.02;
+
+    let blendConstant: { r: number; g: number; b: number; a: number } | null = null;
+    const mapFactor = (
+      factor: number,
+      isSrc: boolean,
+      fix: readonly [number, number, number],
+      otherFixUsed: readonly [number, number, number] | null,
+    ): string => {
+      switch (factor & 0x0f) {
+        case PSP_BLEND_FACTOR.COLOR:
+          return isSrc ? "dst" : "src";
+        case PSP_BLEND_FACTOR.ONE_MINUS_COLOR:
+          return isSrc ? "one-minus-dst" : "one-minus-src";
+        case PSP_BLEND_FACTOR.SRC_ALPHA:
+        case PSP_BLEND_FACTOR.DOUBLE_SRC_ALPHA:
+          return "src-alpha";
+        case PSP_BLEND_FACTOR.ONE_MINUS_SRC_ALPHA:
+        case PSP_BLEND_FACTOR.ONE_MINUS_DOUBLE_SRC_ALPHA:
+          return "one-minus-src-alpha";
+        case PSP_BLEND_FACTOR.DST_ALPHA:
+        case PSP_BLEND_FACTOR.DOUBLE_DST_ALPHA:
+          return "dst-alpha";
+        case PSP_BLEND_FACTOR.ONE_MINUS_DST_ALPHA:
+        case PSP_BLEND_FACTOR.ONE_MINUS_DOUBLE_DST_ALPHA:
+          return "one-minus-dst-alpha";
+        case PSP_BLEND_FACTOR.FIX:
+          if (isZeroFix(fix)) return "zero";
+          if (isOneFix(fix)) return "one";
+          if (otherFixUsed && isComplementFix(otherFixUsed, fix)) {
+            return "one-minus-constant";
+          }
+          if (!blendConstant) {
+            blendConstant = { r: fix[0], g: fix[1], b: fix[2], a: 1.0 };
+          }
+          return "constant";
+        default:
+          return "one";
+      }
+    };
+
+    const srcFactor = mapFactor(b.srcFactor, true, b.fixA, null);
+    const srcUsedConstant = srcFactor === "constant" ? b.fixA : null;
+    const dstFactor = mapFactor(b.dstFactor, false, b.fixB, srcUsedConstant);
+
+    return {
+      key: `${operation}:${srcFactor}:${dstFactor}`,
+      colorBlend: { operation, srcFactor, dstFactor },
+      blendConstant,
+    };
+  }
+
+  private createPspGuPipeline(
+    res: Pick<PspGpu3dResources, "pipelineLayout" | "shaderModule" | "vertexBuffers">,
+    label: string,
+    topology: "triangle-list" | "triangle-strip" | "line-list" | "line-strip" | "point-list",
+    colorBlend: GPUBlendComponent | null,
+    depthTest: boolean,
+    stencil: { compare: GPUCompareFunction; mask: number } | null,
+    depthWriteOverride?: boolean,
+  ): GPURenderPipeline {
+    const colorTarget: GPUColorTargetState = colorBlend
+      ? {
+          format: "rgba8unorm",
+          blend: {
+            color: colorBlend,
+            alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+          },
+        }
+      : { format: "rgba8unorm" };
+
+    const depthStencil: GPUDepthStencilState = {
+      format: "depth24plus-stencil8",
+      depthWriteEnabled: depthWriteOverride ?? depthTest,
+      depthCompare: depthTest ? "less-equal" : "always",
+      ...(stencil
+        ? {
+            stencilReadMask: stencil.mask & 0xff,
+            stencilWriteMask: 0xff,
+            stencilFront: {
+              compare: stencil.compare,
+              failOp: "keep",
+              depthFailOp: "keep",
+              passOp: "replace",
+            },
+            stencilBack: {
+              compare: stencil.compare,
+              failOp: "keep",
+              depthFailOp: "keep",
+              passOp: "replace",
+            },
+          }
+        : {}),
+    };
+
+    return this.device.createRenderPipeline({
+      label,
+      layout: res.pipelineLayout,
+      vertex: { module: res.shaderModule, entryPoint: "vs_psp_gu", buffers: res.vertexBuffers },
+      fragment: { module: res.shaderModule, entryPoint: "fs_psp_gu", targets: [colorTarget] },
+      primitive: { topology, cullMode: "none" },
+      depthStencil,
+    });
+  }
+
+  private resolvePspPipeline(
+    res: PspGpu3dResources,
+    topology: GpuPrimitiveTopology,
+    guFlags: number,
+    blendFixA: readonly [number, number, number, number],
+    blendFixB: readonly [number, number, number, number],
+  ): {
+    readonly pipeline: GPURenderPipeline;
+    readonly blendConstant: { r: number; g: number; b: number; a: number } | null;
+    readonly stencilRef: number | null;
+  } {
+    const clearMode = (guFlags & PSP_GU_FLAG_BIT.CLEAR_MODE) !== 0;
+    const alphaBlend = !clearMode && (guFlags & PSP_GU_FLAG_BIT.ALPHA_BLEND) !== 0;
+    const depthTest = !clearMode && (guFlags & PSP_GU_FLAG_BIT.DEPTH_TEST) !== 0;
+    const stencilTest = !clearMode && (guFlags & PSP_GU_FLAG_BIT.STENCIL_TEST) !== 0;
+    const blendPacked = Math.floor(Math.max(0, blendFixA[3]) + 0.5) >>> 0;
+
+    // Fast path: 4 pre-built triangle-list variants keyed by (alphaBlend, depthTest)
+    if (
+      !clearMode &&
+      topology === GpuPrimitiveTopology.TriangleList &&
+      !stencilTest &&
+      (!alphaBlend || blendPacked === PSP_DEFAULT_BLEND_PACKED)
+    ) {
+      const idx = (alphaBlend ? 1 : 0) | (depthTest ? 2 : 0);
+      return {
+        pipeline: res.pipelineTriListVariants[idx]!,
+        blendConstant: null,
+        stencilRef: null,
+      };
+    }
+
+    let topoStr: "triangle-list" | "triangle-strip" | "line-list" | "line-strip" | "point-list";
+    switch (topology) {
+      case GpuPrimitiveTopology.TriangleStrip:
+        topoStr = "triangle-strip";
+        break;
+      case GpuPrimitiveTopology.LineList:
+        topoStr = "line-list";
+        break;
+      case GpuPrimitiveTopology.LineStrip:
+        topoStr = "line-strip";
+        break;
+      case GpuPrimitiveTopology.PointList:
+        topoStr = "point-list";
+        break;
+      case GpuPrimitiveTopology.TriangleList:
+      default:
+        topoStr = "triangle-list";
+        break;
+    }
+
+    const blendResolved = alphaBlend ? this.resolvePspBlendForWebGpu(blendFixA, blendFixB) : null;
+    const stencilDecoded = stencilTest ? decodePspStencilState(blendFixB) : null;
+    const stencilCfg = stencilDecoded
+      ? {
+          compare: this.mapPspCompareToWebGpu(stencilDecoded.func),
+          mask: stencilDecoded.mask,
+        }
+      : null;
+
+    const depthWrite = depthTest || clearMode;
+    const key = `${topoStr}|${blendResolved ? blendResolved.key : "opaque"}|d${depthTest ? 1 : 0}${
+      clearMode ? "c" : ""
+    }|${stencilCfg ? `s:${stencilCfg.compare}:${stencilCfg.mask}` : "s0"}`;
+    let pipeline = res.pipelineCache.get(key);
+    if (!pipeline) {
+      pipeline = this.createPspGuPipeline(
+        res,
+        `wmul-psp-gu-${key}`,
+        topoStr,
+        blendResolved ? blendResolved.colorBlend : null,
+        depthTest,
+        stencilCfg,
+        depthWrite,
+      );
+      res.pipelineCache.set(key, pipeline);
+    }
+
+    return {
+      pipeline,
+      blendConstant: blendResolved ? blendResolved.blendConstant : null,
+      stencilRef: stencilDecoded ? stencilDecoded.ref : null,
+    };
+  }
+
   private ensurePsp3dResources(scale: 1 | 2 | 3 | 4): PspGpu3dResources {
     const targetWidth = PSP_GU_BASE_WIDTH * scale;
     const targetHeight = PSP_GU_BASE_HEIGHT * scale;
@@ -2010,7 +2487,11 @@ export class WebGpuBackend implements RenderBackend {
         {
           binding: 0,
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: "uniform" },
+          buffer: {
+            type: "uniform",
+            hasDynamicOffset: true,
+            minBindingSize: PSP_GU_UNIFORM_SLOT0_BYTES,
+          },
         },
         {
           binding: 1,
@@ -2030,7 +2511,7 @@ export class WebGpuBackend implements RenderBackend {
       bindGroupLayouts: [bindGroupLayout],
     });
 
-    const module = this.device.createShaderModule({
+    const shaderModule = this.device.createShaderModule({
       label: "wmul-shader-psp-gu",
       code: PSP_GU_WGSL,
     });
@@ -2049,38 +2530,57 @@ export class WebGpuBackend implements RenderBackend {
       },
     ];
 
-    const alphaBlendTarget: GPUColorTargetState = {
-      format: "rgba8unorm",
-      blend: {
-        color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-      },
+    const defaultBlend: GPUBlendComponent = {
+      srcFactor: "src-alpha",
+      dstFactor: "one-minus-src-alpha",
+      operation: "add",
     };
-
-    const depthStencil: GPUDepthStencilState = {
-      format: "depth24plus",
-      depthWriteEnabled: true,
-      depthCompare: "less-equal",
-    };
-
-    const makeGuPipeline = (
-      label: string,
-      topology: "triangle-list" | "triangle-strip" | "line-list" | "line-strip" | "point-list",
-    ): GPURenderPipeline =>
-      this.device.createRenderPipeline({
-        label,
-        layout: pipelineLayout,
-        vertex: { module, entryPoint: "vs_psp_gu", buffers: vertexBuffers },
-        fragment: { module, entryPoint: "fs_psp_gu", targets: [alphaBlendTarget] },
-        primitive: { topology, cullMode: "none" },
-        depthStencil,
-      });
-
-    const pipelineTriList = makeGuPipeline("wmul-psp-gu-trilist", "triangle-list");
-    const pipelineTriStrip = makeGuPipeline("wmul-psp-gu-tristrip", "triangle-strip");
-    const pipelineLineList = makeGuPipeline("wmul-psp-gu-linelist", "line-list");
-    const pipelineLineStrip = makeGuPipeline("wmul-psp-gu-linestrip", "line-strip");
-    const pipelinePointList = makeGuPipeline("wmul-psp-gu-pointlist", "point-list");
+    const plContext = { pipelineLayout, shaderModule, vertexBuffers };
+    // Pre-build the 4 base SHADER_PSP_GU triangle-list variants keyed by (alphaBlend, depthTest)
+    const plB0D0 = this.createPspGuPipeline(
+      plContext,
+      "wmul-psp-gu-trilist-b0-d0",
+      "triangle-list",
+      null,
+      false,
+      null,
+    );
+    const plB1D0 = this.createPspGuPipeline(
+      plContext,
+      "wmul-psp-gu-trilist-b1-d0",
+      "triangle-list",
+      defaultBlend,
+      false,
+      null,
+    );
+    const plB0D1 = this.createPspGuPipeline(
+      plContext,
+      "wmul-psp-gu-trilist-b0-d1",
+      "triangle-list",
+      null,
+      true,
+      null,
+    );
+    const plB1D1 = this.createPspGuPipeline(
+      plContext,
+      "wmul-psp-gu-trilist-b1-d1",
+      "triangle-list",
+      defaultBlend,
+      true,
+      null,
+    );
+    const pipelineTriListVariants: readonly [
+      GPURenderPipeline,
+      GPURenderPipeline,
+      GPURenderPipeline,
+      GPURenderPipeline,
+    ] = [plB0D0, plB1D0, plB0D1, plB1D1];
+    const pipelineCache = new Map<string, GPURenderPipeline>([
+      ["triangle-list|opaque|d0|s0", plB0D0],
+      ["triangle-list|add:src-alpha:one-minus-src-alpha|d0|s0", plB1D0],
+      ["triangle-list|opaque|d1|s0", plB0D1],
+      ["triangle-list|add:src-alpha:one-minus-src-alpha|d1|s0", plB1D1],
+    ]);
 
     const overlayBindGroupLayout = this.device.createBindGroupLayout({
       label: "wmul-psp-gu-overlay-bgl",
@@ -2110,6 +2610,7 @@ export class WebGpuBackend implements RenderBackend {
       label: "wmul-psp-gu-overlay",
       code: PSP_GU_COMPOSITE_WGSL,
     });
+    // Opaque PSP 3D composite: PSP EDRAM alpha stores stencil (not screen transparency).
     const overlayPipeline = this.device.createRenderPipeline({
       label: "wmul-psp-gu-overlay-pl",
       layout: overlayPipelineLayout,
@@ -2117,25 +2618,23 @@ export class WebGpuBackend implements RenderBackend {
       fragment: {
         module: compositeMod,
         entryPoint: "fs_main",
-        targets: [
-          {
-            format: this.format,
-            blend: {
-              color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-              alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-            },
-          },
-        ],
+        targets: [{ format: this.format }],
       },
       primitive: { topology: "triangle-list" },
     });
 
+    const slot0Stride = Math.max(256, this.device.limits?.minUniformBufferOffsetAlignment ?? 256);
+    const slot0CapacitySlots = PSP_SLOT0_INITIAL_SLOTS;
     const slot0Buffer = this.device.createBuffer({
-      label: "wmul-psp-gu-slot0",
-      size: PSP_GU_UNIFORM_SLOT0_BYTES,
+      label: `wmul-psp-gu-slot0-ring-${slot0CapacitySlots}`,
+      size: slot0CapacitySlots * slot0Stride,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    packPspGuUniformSlot0(createDefaultPspGuSlot0(scale), this.pspSlot0Scratch);
+    const defaultSlot0 = createDefaultPspGuSlot0(scale);
+    this.pspCurrentGuFlags = defaultSlot0.guFlags;
+    this.pspCurrentBlendFixA = [...defaultSlot0.blendFixA];
+    this.pspCurrentBlendFixB = [...defaultSlot0.blendFixB];
+    packPspGuUniformSlot0(defaultSlot0, this.pspSlot0Scratch);
     this.device.queue.writeBuffer(slot0Buffer, 0, this.pspSlot0Scratch);
 
     const samplerDefault = this.device.createSampler({
@@ -2159,15 +2658,13 @@ export class WebGpuBackend implements RenderBackend {
       { bytesPerRow: 4, rowsPerImage: 1 },
       [1, 1],
     );
-    const defaultWhiteBg = this.device.createBindGroup({
-      label: "wmul-psp-gu-white-bg",
-      layout: bindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: slot0Buffer } },
-        { binding: 1, resource: samplerDefault },
-        { binding: 2, resource: defaultWhiteTex.createView() },
-      ],
-    });
+    const defaultWhiteView = defaultWhiteTex.createView();
+    const defaultWhiteBg = this.createPspTextureBindGroup(
+      { bindGroupLayout, slot0Buffer },
+      samplerDefault,
+      defaultWhiteView,
+      "wmul-psp-gu-white-bg",
+    );
 
     const initialVboBytes = 128 * 1024;
     const initialIboBytes = 32 * 1024;
@@ -2191,15 +2688,17 @@ export class WebGpuBackend implements RenderBackend {
     const res: PspGpu3dResources = {
       bindGroupLayout,
       pipelineLayout,
-      pipelineTriList,
-      pipelineTriStrip,
-      pipelineLineList,
-      pipelineLineStrip,
-      pipelinePointList,
+      shaderModule,
+      vertexBuffers,
+      pipelineTriListVariants,
+      pipelineCache,
       slot0Buffer,
+      slot0Stride,
+      slot0CapacitySlots,
       samplerDefault,
       samplerByFlags,
       defaultWhiteTex,
+      defaultWhiteView,
       defaultWhiteBg,
       overlayBindGroupLayout,
       overlayPipelineLayout,
@@ -2213,13 +2712,18 @@ export class WebGpuBackend implements RenderBackend {
       targetWidth,
       targetHeight,
       colorTarget: defaultWhiteTex,
-      colorTargetView: defaultWhiteTex.createView(),
+      colorTargetView: defaultWhiteView,
       overlayBg: defaultWhiteBg,
       depthTarget: defaultWhiteTex,
-      depthTargetView: defaultWhiteTex.createView(),
+      depthTargetView: defaultWhiteView,
       rttTextures: [],
       rttViews: [],
       rttBindGroups: [],
+      rttSampleTextures: [],
+      rttSampleViews: [],
+      rttSampleBindGroups: [],
+      rttSampleDims: [],
+      rttCaptured: [],
       stagingReadbackBuf: null,
       stagingReadbackBytesPerRow: 0,
       stagingReadbackInFlight: false,
@@ -2285,9 +2789,9 @@ export class WebGpuBackend implements RenderBackend {
     });
 
     res.depthTarget = this.device.createTexture({
-      label: `wmul-psp-gu-depth-${scale}x`,
+      label: `wmul-psp-gu-depth-stencil-${scale}x`,
       size: [width, height],
-      format: "depth24plus",
+      format: "depth24plus-stencil8",
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
     res.depthTargetView = res.depthTarget.createView();
@@ -2295,6 +2799,11 @@ export class WebGpuBackend implements RenderBackend {
     res.rttTextures = [];
     res.rttViews = [];
     res.rttBindGroups = [];
+    res.rttSampleTextures = [];
+    res.rttSampleViews = [];
+    res.rttSampleBindGroups = [];
+    res.rttSampleDims = [];
+    res.rttCaptured = [];
     for (let i = 0; i < PSP_VIRTUAL_RTT_POOL_SIZE; i++) {
       const rtt = this.device.createTexture({
         label: `wmul-psp-rtt-${i + 1}-${scale}x`,
@@ -2303,18 +2812,36 @@ export class WebGpuBackend implements RenderBackend {
         usage: texUsage,
       });
       const rttView = rtt.createView();
-      const bg = this.device.createBindGroup({
-        label: `wmul-psp-rtt-bg-${i + 1}-${scale}x`,
-        layout: res.bindGroupLayout,
-        entries: [
-          { binding: 0, resource: { buffer: res.slot0Buffer } },
-          { binding: 1, resource: this.linearSampler },
-          { binding: 2, resource: rttView },
-        ],
+      const bg = this.createPspTextureBindGroup(
+        res,
+        this.linearSampler,
+        rttView,
+        `wmul-psp-rtt-bg-${i + 1}-${scale}x`,
+      );
+      const sampleTex = this.device.createTexture({
+        label: `wmul-psp-rtt-sample-${i + 1}-${width}x${height}`,
+        size: [width, height],
+        format: "rgba8unorm",
+        usage:
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_DST |
+          (GPUTextureUsage.COPY_SRC ?? 1),
       });
+      const sampleView = sampleTex.createView();
+      const sampleBg = this.createPspTextureBindGroup(
+        res,
+        this.linearSampler,
+        sampleView,
+        `wmul-psp-rtt-sample-bg-${i + 1}-${scale}x`,
+      );
       res.rttTextures.push(rtt);
       res.rttViews.push(rttView);
       res.rttBindGroups.push(bg);
+      res.rttSampleTextures.push(sampleTex);
+      res.rttSampleViews.push(sampleView);
+      res.rttSampleBindGroups.push(sampleBg);
+      res.rttSampleDims.push({ width, height });
+      res.rttCaptured.push(false);
     }
 
     const bpr = Math.ceil((width * 4) / 256) * 256;
@@ -2338,6 +2865,9 @@ export class WebGpuBackend implements RenderBackend {
     for (const rtt of res.rttTextures) {
       rtt.destroy();
     }
+    for (const sampleTex of res.rttSampleTextures) {
+      sampleTex.destroy();
+    }
     res.stagingReadbackBuf?.destroy();
     this.createPsp3dTargets(res, scale, width, height);
   }
@@ -2348,6 +2878,9 @@ export class WebGpuBackend implements RenderBackend {
     this.psp3d.depthTarget.destroy();
     for (const rtt of this.psp3d.rttTextures) {
       rtt.destroy();
+    }
+    for (const sampleTex of this.psp3d.rttSampleTextures) {
+      sampleTex.destroy();
     }
     this.psp3d.stagingReadbackBuf?.destroy();
     this.psp3d.defaultWhiteTex.destroy();

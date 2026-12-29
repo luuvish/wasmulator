@@ -1110,11 +1110,27 @@ export class InputManager {
     lt: number;
     rt: number;
   } {
+    const portDesc = this.descriptor.inputPorts.find(
+      (p) => p.portId === portId && p.device.kind === "gamepad",
+    );
+    const btnSet = portDesc && portDesc.device.kind === "gamepad" ? portDesc.device.buttons : null;
+    // Systems declaring neutral compass face buttons ("S" South / "E" East, e.g. PSP) align
+    // W3C Standard Gamepad buttons[0] (South) -> S (Cross) and buttons[1] (East) -> E (Circle),
+    // while keeping A/B/X/Y systems (NES/MSX/SNES/NDS/GBA/GB) untouched.
+    const usesCompassFaceButtons = Boolean(btnSet && btnSet.includes("S") && btnSet.includes("E"));
+
     let mask = 0;
-    for (const [idx, btnName] of GAMEPAD_STANDARD_BUTTONS) {
+    for (const [idx, defaultBtnName] of GAMEPAD_STANDARD_BUTTONS) {
       const btn = gp.buttons[idx];
       if (!btn) continue;
       if (btn.pressed || ((idx === 6 || idx === 7) && btn.value >= 0.5)) {
+        let btnName = defaultBtnName;
+        if (usesCompassFaceButtons) {
+          if (idx === 0) btnName = "S";
+          else if (idx === 1) btnName = "E";
+          else if (idx === 2) btnName = "W";
+          else if (idx === 3) btnName = "N";
+        }
         mask |= padButtonBit(btnName);
       }
     }
@@ -1158,11 +1174,7 @@ export class InputManager {
 
     // For systems declaring C-buttons or Z (e.g. N64), map right stick deflection -> C-buttons
     // and L2 trigger -> Z automatically when Z is declared without L2.
-    const portDesc = this.descriptor.inputPorts.find(
-      (p) => p.portId === portId && p.device.kind === "gamepad",
-    );
-    if (portDesc && portDesc.device.kind === "gamepad") {
-      const btnSet = portDesc.device.buttons;
+    if (btnSet) {
       if (
         btnSet.includes("C_UP") ||
         btnSet.includes("C_DOWN") ||

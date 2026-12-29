@@ -12,6 +12,7 @@ import {
   GBA_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
+  PSP_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
   type CheatEntry,
@@ -113,6 +114,7 @@ import {
   NDS_HLE_DEFAULT_BADGE,
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
+  pspBatterySaveFilename,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
@@ -122,6 +124,7 @@ import {
   resolveSecondaryDisplayUiPolicy,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
+  shouldUpdatePrimaryMediaSession,
   snesBatterySaveFilename,
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
@@ -149,6 +152,7 @@ export {
   NDS_HLE_DEFAULT_BADGE,
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
+  pspBatterySaveFilename,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
@@ -158,6 +162,7 @@ export {
   resolveSecondaryDisplayUiPolicy,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
+  shouldUpdatePrimaryMediaSession,
   snesBatterySaveFilename,
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
@@ -1463,15 +1468,18 @@ export class WasmulatorApp {
     const slotInfo = this.mountedSlots.get(slotId);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    const isPspMs = this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK;
     const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     if (
       isSnesSram ||
       isNdsSave ||
+      isPspMs ||
       isGbaSave ||
       isGbSave ||
       (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) ||
+      (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) ||
       (this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE)
     ) {
@@ -1490,6 +1498,10 @@ export class WasmulatorApp {
       this.mountedSlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
       this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
     }
+    if (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) {
+      this.mountedSlots.delete(PSP_MEDIA_SLOT.MEMORY_STICK);
+      this.dirtyFloppySlots.delete(PSP_MEDIA_SLOT.MEMORY_STICK);
+    }
     if (this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.CARTRIDGE) {
       this.mountedSlots.delete(GBA_MEDIA_SLOT.SAVE);
       this.dirtyFloppySlots.delete(GBA_MEDIA_SLOT.SAVE);
@@ -1506,11 +1518,13 @@ export class WasmulatorApp {
         ? this.mountedSlots.has(SNES_MEDIA_SLOT.CARTRIDGE)
         : this.systemSlug === "nds"
           ? this.mountedSlots.has(NDS_MEDIA_SLOT.GAME_CARD)
-          : this.systemSlug === "gba"
-            ? this.mountedSlots.has(GBA_MEDIA_SLOT.CARTRIDGE)
-            : this.systemSlug === "gb"
-              ? this.mountedSlots.has(GB_MEDIA_SLOT.CARTRIDGE)
-            : this.mountedSlots.size > 0;
+          : this.systemSlug === "psp"
+            ? this.mountedSlots.has(PSP_MEDIA_SLOT.UMD_DISC)
+            : this.systemSlug === "gba"
+              ? this.mountedSlots.has(GBA_MEDIA_SLOT.CARTRIDGE)
+              : this.systemSlug === "gb"
+                ? this.mountedSlots.has(GB_MEDIA_SLOT.CARTRIDGE)
+                : this.mountedSlots.size > 0;
     const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
     this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? null) : null;
     this.toolbarEl.update({ mediaName: this.currentMediaName });
@@ -1524,10 +1538,11 @@ export class WasmulatorApp {
     const slotInfo = this.mountedSlots.get(slotId);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    const isPspMs = this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK;
     const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
-    if (!bytes && (isSnesSram || isNdsSave || isGbaSave || isGbSave)) {
+    if (!bytes && (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave)) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
     if (!bytes) {
@@ -1536,23 +1551,34 @@ export class WasmulatorApp {
           ? "No battery SRAM data available to export."
           : isNdsSave
             ? "No NDS Save Backup data available to export."
-            : isGbaSave
-              ? "No GBA save backup data available to export."
-              : isGbSave
-                ? "No GB/GBC Battery RAM / RTC save data available to export."
-              : "No disk image data available to export.",
+            : isPspMs
+              ? "No PSP Memory Stick data available to export."
+              : isGbaSave
+                ? "No GBA save backup data available to export."
+                : isGbSave
+                  ? "No GB/GBC Battery RAM / RTC save data available to export."
+                  : "No disk image data available to export.",
         "warn",
       );
       return;
     }
     const baseStem = (
-      this.currentMediaName ?? (isNdsSave ? "nds-save" : isGbaSave ? "gba-save" : isGbSave ? "gb-save" : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|gba|gb|gbc)$/i, "");
+      this.currentMediaName ??
+      (isNdsSave
+        ? "nds-save"
+        : isPspMs
+          ? "psp-ms0"
+          : isGbaSave
+            ? "gba-save"
+            : isGbSave
+              ? "gb-save"
+              : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc)$/i, "");
     const name =
       slotInfo?.name ??
       (isSnesSram
         ? `${baseStem}.srm`
-        : isNdsSave || isGbaSave || isGbSave
+        : isNdsSave || isPspMs || isGbaSave || isGbSave
           ? `${baseStem}.sav`
           : `msx-slot${slotId}.dsk`);
     triggerDownload(name, bytes);
@@ -1590,25 +1616,29 @@ export class WasmulatorApp {
     const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
     const isWritable = Boolean(slotDesc?.writable);
     const isHotSwappable = Boolean(slotDesc?.hotSwappable);
+    const updatesPrimarySession = shouldUpdatePrimaryMediaSession(slotId, isHotSwappable);
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
+    const isPspMs = this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK;
     const isGbaSave = this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE;
     const isGbSave = this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM;
     const occupiedBefore = new Set(this.mountedSlots.keys());
     const autoBootReset = shouldHardResetOnMediaMount(this.systemSlug, slotId, occupiedBefore);
 
-    if (isSnesSram || isNdsSave || isGbaSave || isGbSave) {
+    if (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const isGbRtcFile = isGbSave && file.name.toLowerCase().endsWith(".rtc");
       const saveKey = isSnesSram
         ? snesBatterySaveFilename(this.currentMediaKey)
         : isNdsSave
           ? ndsBatterySaveFilename(this.currentMediaKey)
-          : isGbaSave
-            ? gbaBatterySaveFilename(this.currentMediaKey)
-            : isGbRtcFile
-              ? gbRtcSaveFilename(this.currentMediaKey)
-              : gbBatterySaveFilename(this.currentMediaKey);
+          : isPspMs
+            ? pspBatterySaveFilename(this.currentMediaKey)
+            : isGbaSave
+              ? gbaBatterySaveFilename(this.currentMediaKey)
+              : isGbRtcFile
+                ? gbRtcSaveFilename(this.currentMediaKey)
+                : gbBatterySaveFilename(this.currentMediaKey);
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (!this.readOnlyConflict) {
         await this.opfs.writeBytes("saves", saveKey, bytes);
@@ -1629,9 +1659,11 @@ export class WasmulatorApp {
           ? `Loaded SNES Battery SRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
           : isNdsSave
             ? `Loaded NDS Save Backup '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-            : isGbaSave
-              ? `Loaded GBA Save Backup '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-              : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+            : isPspMs
+              ? `Loaded PSP Memory Stick image '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+              : isGbaSave
+                ? `Loaded GBA Save Backup '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
         "info",
       );
       await this.refreshStoragePanel();
@@ -1644,7 +1676,7 @@ export class WasmulatorApp {
       await this.flushSingleFloppySlot(slotId, "eject");
     }
 
-    if (!isHotSwappable) {
+    if (updatesPrimarySession) {
       await this.flushCtrl.flushNow("eject");
       this.locks.release(this.currentMediaKey);
       this.currentFile = file;
@@ -1695,7 +1727,7 @@ export class WasmulatorApp {
     }
     this.toolbarEl.update({ mediaName: this.currentMediaName });
 
-    if (!isHotSwappable) {
+    if (updatesPrimarySession) {
       const savedBattery =
         this.systemSlug === "snes"
           ? ((await this.opfs.readBytes("saves", snesBatterySaveFilename(this.currentMediaKey))) ??
@@ -1722,6 +1754,16 @@ export class WasmulatorApp {
             writable: true,
             dirty: false,
             opfsKey: ndsBatterySaveFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "psp") {
+          const savName = `${file.name.replace(/\.(iso|cso|pbp|elf|prx)$/i, "")}.sav`;
+          this.mountedSlots.set(PSP_MEDIA_SLOT.MEMORY_STICK, {
+            slotId: PSP_MEDIA_SLOT.MEMORY_STICK,
+            name: savName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: pspBatterySaveFilename(this.currentMediaKey),
           });
         } else if (this.systemSlug === "gba") {
           const savName = `${file.name.replace(/\.gba$/i, "")}.sav`;
@@ -1905,6 +1947,13 @@ export class WasmulatorApp {
             savInfo.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
+        } else if (this.systemSlug === "psp") {
+          const savInfo = this.mountedSlots.get(PSP_MEDIA_SLOT.MEMORY_STICK);
+          if (savInfo) {
+            savInfo.dirty = false;
+            savInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(PSP_MEDIA_SLOT.MEMORY_STICK);
         } else if (this.systemSlug === "gba") {
           const savInfo = this.mountedSlots.get(GBA_MEDIA_SLOT.SAVE);
           if (savInfo) {
@@ -1940,6 +1989,7 @@ export class WasmulatorApp {
       (slotId) =>
         !(this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) &&
         !(this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) &&
+        !(this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK) &&
         !(this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM),
     );
