@@ -432,6 +432,7 @@ fn nds_e2e_autodetect_run_compare_movie_savestate_and_spi_save() {
     assert_eq!(rep_srl.final_frame_hash, rep_a.final_frame_hash);
     assert_eq!(rep_srl.final_gpu_hash, rep_a.final_gpu_hash);
 
+    let gpu_ids = tmp.join("frame_ids.wgp1");
     let rep_ids = execute_run(
         &RunArgs {
             system: None,
@@ -439,6 +440,7 @@ fn nds_e2e_autodetect_run_compare_movie_savestate_and_spi_save() {
             nds_3d_scale: Some(2),
             nds_lcd_correction: true,
             frames: Some(6),
+            dump_gpu: Some(gpu_ids),
             ..Default::default()
         },
         &factory,
@@ -1027,6 +1029,18 @@ fn nds_e2e_tui_dual_screen_arm9_arm7_3d_telemetry_layers_and_inputs() {
     // 1. Stacked (`256×384`) & Side-by-Side (`512×192`) dual-screen compositing across Kitty/Sixel/HalfBlock
     let stacked = app.composite_viewport_rgba().unwrap().unwrap();
     assert_eq!((stacked.width, stacked.height), (256, 384));
+    // Verify TUI viewport composites deterministic software 3D on Engine A (Display 0):
+    // corner (0, 0) stays blue 2D backdrop while center (128, 96) contains the red 3D triangle!
+    let tui_top_corner = &stacked.pixels[0..4];
+    let tui_top_center = &stacked.pixels[(96 * 256 + 128) * 4..(96 * 256 + 128) * 4 + 4];
+    assert!(
+        tui_top_corner[2] > 240 && tui_top_corner[0] == 0 && tui_top_corner[1] == 0,
+        "expected Engine A blue 2D backdrop at corner, got {tui_top_corner:?}"
+    );
+    assert!(
+        tui_top_center[0] > 0 && tui_top_center[1] == 0 && tui_top_center[2] == 0,
+        "expected software 3D triangle red pixel at TUI center, got {tui_top_center:?}"
+    );
     let kitty_s = encode_kitty_rgba(&stacked.pixels, stacked.width, stacked.height, 64, 24, true);
     assert!(kitty_s.contains("s=256,v=384"));
     let sixel_s = encode_sixel_rgba(&stacked.pixels, stacked.width, stacked.height);
@@ -1037,7 +1051,7 @@ fn nds_e2e_tui_dual_screen_arm9_arm7_3d_telemetry_layers_and_inputs() {
     assert!(screen_stacked.contains("CPU: ARM946E-S (1/2)"));
     assert!(screen_stacked.contains("ARM7TDMI: PC:"));
     assert!(screen_stacked.contains("GX3D: Poly:1 Vert:3"));
-    assert!(screen_stacked.contains("WGP1:"));
+    assert!(screen_stacked.contains("SW-3D"));
     assert!(screen_stacked.contains('▀'));
 
     // Toggle Side-by-Side via `F6`
@@ -1294,6 +1308,225 @@ fn nds_e2e_large_rom_over_64mib_chunked_file_streaming_without_oom() {
         "96 MiB ROM must only page in touched 64 KiB blocks (got {} resident blocks)",
         cart.cache_stats().resident_blocks
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Builds a minimal NDS ROM that sets `POWCNT1` (`0x0400_0304`), paints Engine A blue (`0x7C00`)
+/// and Engine B green (`0x03E0`), and submits a bright red (`0x001F`) opaque GX 3D triangle
+/// covering the center `(128, 96)` of Engine A's target display.
+fn build_3d_target_display_rom(powcnt1: u16) -> Vec<u8> {
+    let arm9_base = 0x0200_0000u32;
+    let arm7_base = 0x0238_0000u32;
+
+    let mut a9 = ArmAsm::new(arm9_base);
+
+    // 1. POWCNT1 (bit 15 = 1 -> Engine A + 3D on Display 0 Top; bit 15 = 0 -> Display 1 Bottom)
+    a9.ldr_lit(0, 0x0400_0304);
+    a9.ldr_lit(1, u32::from(powcnt1));
+    a9.str16(1, 0, 0);
+
+    // 2. Engine A backdrop = blue (0x7C00), Engine B backdrop = green (0x03E0)
+    a9.ldr_lit(0, 0x0500_0000);
+    a9.ldr_lit(1, 0x7C00);
+    a9.str16(1, 0, 0);
+    a9.ldr_lit(0, 0x0500_0400);
+    a9.ldr_lit(1, 0x03E0);
+    a9.str16(1, 0, 0);
+
+    // 3. DISPCNT_A = Mode 1 | BG0 | BG0_3D (0x0001_0108), DISPCNT_B = Mode 1 (0x0001_0000)
+    a9.ldr_lit(0, 0x0400_0000);
+    a9.ldr_lit(1, 0x0001_0108);
+    a9.str32(1, 0, 0);
+    a9.mov_imm(1, 1 << 3);
+    a9.str16(1, 0, 4); // DISPSTAT9 VBlank IRQ
+    a9.ldr_lit(0, 0x0400_1000);
+    a9.ldr_lit(1, 0x0001_0000);
+    a9.str32(1, 0, 0);
+    a9.ldr_lit(0, 0x0400_0210);
+    a9.mov_imm(1, 1);
+    a9.str32(1, 0, 0); // IE9 = VBlank
+
+    // 4. GX 3D identity matrices + full 256×192 viewport
+    a9.ldr_lit(4, 0x0400_0400);
+    a9.mov_imm(2, 0);
+    a9.str32(2, 4, 0x10 << 2); // MTX_MODE = Projection
+    a9.str32(2, 4, 0x15 << 2); // MTX_IDENTITY
+    a9.mov_imm(1, 2);
+    a9.str32(1, 4, 0x10 << 2); // MTX_MODE = Position+Vector
+    a9.str32(2, 4, 0x15 << 2); // MTX_IDENTITY
+    a9.ldr_lit(1, (191 << 24) | (255 << 16));
+    a9.str32(1, 4, 0x60 << 2); // VIEWPORT (0, 0, 255, 191)
+
+    // 5. Per-frame bright red opaque triangle covering center (128, 96)
+    let loop9 = a9.pc();
+    a9.str32(2, 4, 0x40 << 2); // BEGIN_VTXS
+    a9.mov_imm(3, 0x1F);
+    a9.str32(3, 4, 0x20 << 2); // COLOR = bright red (RGB555 0x001F)
+    a9.ldr_lit(3, (31 << 16) | (3 << 6)); // POLYGON_ATTR: alpha=31, front+back faces
+    a9.str32(3, 4, 0x29 << 2);
+    a9.ldr_lit(
+        3,
+        ((-2048i16 as u16) as u32) | (((-2048i16 as u16) as u32) << 16),
+    );
+    a9.str32(3, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.ldr_lit(
+        3,
+        ((2048i16 as u16) as u32) | (((-2048i16 as u16) as u32) << 16),
+    );
+    a9.str32(3, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.ldr_lit(3, ((2048i16 as u16) as u32) << 16);
+    a9.str32(3, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x41 << 2); // END_VTXS
+    a9.str32(2, 4, 0x50 << 2); // SWAP_BUFFERS
+    a9.swi(0x05); // VBlankIntrWait
+    a9.b(loop9);
+
+    let mut a7 = ArmAsm::new(arm7_base);
+    let h7 = a7.pc();
+    a7.swi(0x06);
+    a7.b(h7);
+
+    build_nds_rom(
+        "CLI_NDS_3D",
+        arm9_base,
+        &a9.finish(),
+        arm7_base,
+        &a7.finish(),
+    )
+}
+
+#[test]
+fn nds_e2e_run_dump_frame_renders_software_3d_and_dump_gpu_writes_wgp1() {
+    let tmp = temp_test_dir("sw3d-and-wgp1");
+    let rom_top_path = tmp.join("3d_top.nds");
+    let rom_bot_path = tmp.join("3d_bottom.nds");
+    fs::write(&rom_top_path, build_3d_target_display_rom(0x820F)).unwrap();
+    fs::write(&rom_bot_path, build_3d_target_display_rom(0x020F)).unwrap();
+
+    let factory = DefaultMachineFactory;
+    let png_top = tmp.join("top_sw3d.png");
+    let png_bot = tmp.join("bottom_sw3d.png");
+    let gpu_a = tmp.join("stream_a.wgp1");
+    let gpu_b = tmp.join("stream_b.wgp1");
+
+    // 1. `--dump-frame` WITHOUT `--dump-gpu` renders software 3D on Display 0 (POWCNT1 bit 15 = 1)
+    let rep_top = execute_run(
+        &RunArgs {
+            system: None,
+            media: vec![rom_top_path.display().to_string()],
+            frames: Some(4),
+            dump_frame: Some(png_top.clone()),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+    assert_eq!(rep_top.system, SystemId::Nds);
+    assert!(rep_top.final_gpu_hash.is_none());
+    assert_eq!(rep_top.gpu_command_bytes, 0);
+
+    let img_top = read_rgba_png(&png_top).unwrap();
+    assert_eq!((img_top.width, img_top.height), (256, 384));
+    let px = |img: &wasmulator_cli::media_io::RgbaImage, x: usize, y: usize| -> [u8; 4] {
+        let off = (y * (img.width as usize) + x) * 4;
+        [
+            img.pixels[off],
+            img.pixels[off + 1],
+            img.pixels[off + 2],
+            img.pixels[off + 3],
+        ]
+    };
+    let top_corner = px(&img_top, 0, 0);
+    let top_center = px(&img_top, 128, 96);
+    let bot_center = px(&img_top, 128, 192 + 96);
+    assert!(
+        top_corner[0] == 0 && top_corner[1] == 0 && top_corner[2] > 240,
+        "expected Engine A blue 2D backdrop at top corner, got {top_corner:?}"
+    );
+    assert!(
+        top_center[0] > 240 && top_center[1] == 0 && top_center[2] == 0,
+        "expected bright red software-3D triangle at top center, got {top_center:?}"
+    );
+    assert!(
+        bot_center[0] == 0 && bot_center[1] > 240 && bot_center[2] == 0,
+        "expected Engine B green 2D backdrop at bottom center, got {bot_center:?}"
+    );
+
+    // 2. `--dump-frame` WITHOUT `--dump-gpu` honors POWCNT1 bit 15 = 0 (3D on Display 1 Bottom)
+    let rep_bot = execute_run(
+        &RunArgs {
+            system: None,
+            media: vec![rom_bot_path.display().to_string()],
+            frames: Some(4),
+            dump_frame: Some(png_bot.clone()),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+    assert_eq!(rep_bot.system, SystemId::Nds);
+    assert!(rep_bot.final_gpu_hash.is_none());
+    assert_eq!(rep_bot.gpu_command_bytes, 0);
+
+    let img_bot = read_rgba_png(&png_bot).unwrap();
+    assert_eq!((img_bot.width, img_bot.height), (256, 384));
+    let swapped_top_center = px(&img_bot, 128, 96);
+    let swapped_bot_corner = px(&img_bot, 0, 192);
+    let swapped_bot_center = px(&img_bot, 128, 192 + 96);
+    assert!(
+        swapped_top_center[0] == 0 && swapped_top_center[1] > 240 && swapped_top_center[2] == 0,
+        "expected Engine B green 2D backdrop on top screen when POWCNT1 bit 15 = 0, got {swapped_top_center:?}"
+    );
+    assert!(
+        swapped_bot_corner[0] == 0 && swapped_bot_corner[1] == 0 && swapped_bot_corner[2] > 240,
+        "expected Engine A blue 2D backdrop at bottom corner when POWCNT1 bit 15 = 0, got {swapped_bot_corner:?}"
+    );
+    assert!(
+        swapped_bot_center[0] > 240 && swapped_bot_center[1] == 0 && swapped_bot_center[2] == 0,
+        "expected bright red software-3D triangle on bottom screen when POWCNT1 bit 15 = 0, got {swapped_bot_center:?}"
+    );
+
+    // 3. `--dump-gpu` continues emitting the deterministic, bit-exact `WGP1` binary stream
+    let rep_gpu_a = execute_run(
+        &RunArgs {
+            system: None,
+            media: vec![rom_top_path.display().to_string()],
+            frames: Some(4),
+            dump_gpu: Some(gpu_a.clone()),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+    let rep_gpu_b = execute_run(
+        &RunArgs {
+            system: None,
+            media: vec![rom_top_path.display().to_string()],
+            frames: Some(4),
+            dump_gpu: Some(gpu_b.clone()),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+    assert!(rep_gpu_a.final_gpu_hash.is_some());
+    assert!(rep_gpu_a.gpu_command_bytes > 0);
+    assert_eq!(rep_gpu_a.final_gpu_hash, rep_gpu_b.final_gpu_hash);
+    assert_ne!(
+        rep_top.final_frame_hash, rep_gpu_a.final_frame_hash,
+        "software 3D frame hash without --dump-gpu must differ from 2D-only --dump-gpu capture"
+    );
+
+    let bytes_a = fs::read(&gpu_a).unwrap();
+    let bytes_b = fs::read(&gpu_b).unwrap();
+    assert!(bytes_a.starts_with(b"WGP1"));
+    let cmp = compare_gpu_commands(&bytes_a, &bytes_b).unwrap();
+    assert!(cmp.passed && cmp.exact_match, "{}", cmp.summary);
+    assert!(cmp.actual_commands >= 10);
 
     let _ = fs::remove_dir_all(&tmp);
 }

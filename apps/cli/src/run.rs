@@ -282,7 +282,14 @@ pub fn run_machine(
     let desc = machine.descriptor();
     let system = desc.id;
     let mut fb = allocate_framebuffer(desc);
-    let mut gpu_cmds = allocate_gpu_command_buffer(desc);
+    // Only capture a `WGP1` GPU command stream when explicitly requested via `--dump-gpu`.
+    // Leaving `gpu_cmds` as `None` lets 3D-capable cores (e.g. NDS) run their deterministic
+    // software 3D rasterizer so headless `--dump-frame` PNGs include full 2D + 3D output.
+    let mut gpu_cmds = if args.dump_gpu.is_some() {
+        allocate_gpu_command_buffer(desc)
+    } else {
+        None
+    };
 
     let mut player = if let Some(movie_path) = &args.movie {
         let movie = load_movie_file(movie_path)?;

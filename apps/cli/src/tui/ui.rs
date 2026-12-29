@@ -635,9 +635,14 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         } else {
             "Z-Buf"
         };
+        let backend_3d = if app.gpu_commands.is_some() || wgp1_cmds > 0 || wgp1_bytes > 0 {
+            format!("WGP1:{wgp1_cmds} cmds ({wgp1_bytes} B)")
+        } else {
+            String::from("SW-3D")
+        };
         lines.push(Line::from(Span::styled(
             format!(
-                "GX3D: Poly:{active_tris} Vert:{active_verts} (Stg:{stg_tris}/{stg_verts}) | WGP1:{wgp1_cmds} cmds ({wgp1_bytes} B) | {scale_3d}x {depth_mode}"
+                "GX3D: Poly:{active_tris} Vert:{active_verts} (Stg:{stg_tris}/{stg_verts}) | {backend_3d} | {scale_3d}x {depth_mode}"
             ),
             Style::default()
                 .fg(Color::LightCyan)
@@ -1061,7 +1066,7 @@ mod tests {
         assert!(nds_screen.contains("CPU: ARM946E-S (1/2)"));
         assert!(nds_screen.contains("256x384 Stacked"));
         assert!(nds_screen.contains("GX3D:"));
-        assert!(nds_screen.contains("WGP1:"));
+        assert!(nds_screen.contains("SW-3D"));
         assert!(nds_screen.contains("[z/x/a/d/w/e]NDS-Pad"));
         assert!(nds_screen.contains("[l]Lid [t]Touch [k/K]Mic"));
     }
