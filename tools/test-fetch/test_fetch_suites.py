@@ -546,6 +546,50 @@ class FetchSuitesTests(unittest.TestCase):
         self.assertTrue(any(v > 0 for v in pc88_mouse_dy) and any(v < 0 for v in pc88_mouse_dy))
         self.assertEqual(pc88_mouse_btns & 0x03, 0x03)
 
+        # Phase 11 Mega Drive & Independent SMS/GG declarative manifests & WMOV v2 smoke movies.
+        for sys_id, min_cases, required_pad0 in (
+            ("md", 4, 0x0180_0AFF),  # UP|DOWN|LEFT|RIGHT|A|B|X|Y|C(R)|START|Z|MODE
+            ("sms", 6, 0x083F),      # UP|DOWN|LEFT|RIGHT|1(A)|2(B)|PAUSE(START)
+        ):
+            suite_path = repo_root / "tests" / "suites" / f"{sys_id}.toml"
+            self.assertTrue(suite_path.is_file(), f"missing {suite_path}")
+            suite_text = suite_path.read_text(encoding="utf-8")
+            suite_doc = fetch_suites.loads_toml(suite_text)
+            self.assertEqual(fetch_suites._loads_toml_fallback(suite_text), suite_doc)
+            self.assertEqual(suite_doc["schema_version"], 1)
+            self.assertEqual(suite_doc["system"], sys_id)
+            self.assertGreaterEqual(len(suite_doc["cases"]), min_cases)
+            det = suite_doc["determinism"]
+            self.assertEqual(det["total_frames"], 120)
+            self.assertEqual(det["save_state_split_frame"], 60)
+            self.assertEqual(det["rewind_frames"], 30)
+            movie_path = repo_root / det["smoke_movie"]
+            self.assertTrue(movie_path.is_file(), f"missing {movie_path}")
+            movie_lines = [
+                json.loads(line)
+                for line in movie_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            hdr = movie_lines[0]
+            self.assertEqual(hdr["type"], "header")
+            self.assertEqual(hdr["version"], 2)
+            self.assertEqual(hdr["system"], sys_id)
+            self.assertEqual(hdr["total_frames"], det["total_frames"])
+            cursor = 0
+            pad0_bits = 0
+            for entry in movie_lines[1:]:
+                self.assertEqual(entry["frame"], cursor)
+                rep = int(entry.get("repeat", 1))
+                self.assertGreater(rep, 0)
+                cursor += rep
+                pad0_bits |= int(entry.get("pad0", 0))
+            self.assertEqual(cursor, hdr["total_frames"])
+            self.assertEqual(
+                pad0_bits & required_pad0,
+                required_pad0,
+                f"{sys_id} smoke movie must exercise buttons 0x{required_pad0:08X}, got 0x{pad0_bits:08X}",
+            )
+
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

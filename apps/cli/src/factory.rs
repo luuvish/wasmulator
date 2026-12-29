@@ -20,6 +20,8 @@ use wasmulator_gb::{
 };
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::{GbaConfig, GbaMachine};
+#[cfg(feature = "sys-md")]
+use wasmulator_md::{MdConfig, MdMachine, MdPadMode, MdRegionSetting, MdVideoOptions};
 #[cfg(feature = "sys-msx")]
 use wasmulator_msx::megarom::MapperKind;
 #[cfg(feature = "sys-msx")]
@@ -40,6 +42,8 @@ use wasmulator_psp::{PspConfig, PspMachine};
 #[cfg(feature = "sys-psx")]
 use wasmulator_psx::{PsxConfig, PsxControllerMode, PsxMachine, PsxRegion, PsxVideoOptions};
 use wasmulator_runtime_common::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
+#[cfg(feature = "sys-sms")]
+use wasmulator_sms::{SmsConfig, SmsFmMode, SmsMachine, SmsProfile, SmsVideoOptions};
 #[cfg(feature = "sys-snes")]
 use wasmulator_snes::{
     compute_snes_checksum, SnesConfig, SnesDeinterlaceMode, SnesMachine, SnesRegion,
@@ -165,6 +169,24 @@ pub(crate) mod pc88_firmware_ids {
     pub const KANJI2: &str = "pc88-kanji2";
 }
 
+#[allow(dead_code)]
+pub(crate) mod md_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const SAVE: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod sms_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const SAVE: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod sms_firmware_ids {
+    pub const SMS_BIOS: &str = "sms-bios";
+    pub const GG_BIOS: &str = "gg-bios";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -173,7 +195,8 @@ pub(crate) mod pc88_firmware_ids {
     feature = "sys-gb",
     feature = "sys-psx",
     feature = "sys-pce",
-    feature = "sys-pc88"
+    feature = "sys-pc88",
+    feature = "sys-sms"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -285,6 +308,22 @@ const _: () = {
     assert!(const_str_eq(pc88_firmware_ids::KANJI, fw::KANJI));
 };
 
+#[cfg(feature = "sys-md")]
+const _: () = {
+    use wasmulator_md::profile::media_slots as slots;
+    assert!(md_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(md_media_slots::SAVE == slots::SAVE);
+};
+
+#[cfg(feature = "sys-sms")]
+const _: () = {
+    use wasmulator_sms::profile::{firmware_ids as fw, media_slots as slots};
+    assert!(sms_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(sms_media_slots::SAVE == slots::SAVE);
+    assert!(const_str_eq(sms_firmware_ids::SMS_BIOS, fw::SMS_BIOS));
+    assert!(const_str_eq(sms_firmware_ids::GG_BIOS, fw::GG_BIOS));
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -295,7 +334,9 @@ const _: () = {
     feature = "sys-gb",
     feature = "sys-psx",
     feature = "sys-pce",
-    feature = "sys-pc88"
+    feature = "sys-pc88",
+    feature = "sys-md",
+    feature = "sys-sms"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -807,6 +848,20 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
             {
                 return pc88_media_slots::DRIVE_1;
             }
+            SystemId::Md
+                if ext.eq_ignore_ascii_case("srm")
+                    || ext.eq_ignore_ascii_case("sav")
+                    || ext.eq_ignore_ascii_case("eep") =>
+            {
+                return md_media_slots::SAVE;
+            }
+            SystemId::Sms
+                if ext.eq_ignore_ascii_case("sav")
+                    || ext.eq_ignore_ascii_case("srm")
+                    || ext.eq_ignore_ascii_case("eep") =>
+            {
+                return sms_media_slots::SAVE;
+            }
             _ => {}
         }
     }
@@ -1029,6 +1084,26 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Sms => match lowered.as_str() {
+            "sms-bios" | "sms_bios" | "smsbios" | "sms" => String::from(sms_firmware_ids::SMS_BIOS),
+            "gg-bios" | "gg_bios" | "ggbios" | "gg" | "game-gear" | "gamegear" => {
+                String::from(sms_firmware_ids::GG_BIOS)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("gg") || fname.contains("gamegear") || fname.contains("game-gear")
+                {
+                    String::from(sms_firmware_ids::GG_BIOS)
+                } else {
+                    String::from(sms_firmware_ids::SMS_BIOS)
+                }
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -1096,6 +1171,22 @@ pub struct MachineLaunchConfig {
     pub pc88_disk_index: Option<usize>,
     /// Optional 0-based sub-disk index for a multi-disk `.d88` mounted on PC-8801 Drive 2.
     pub pc88_disk2_index: Option<usize>,
+    /// Optional Mega Drive controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    pub md_pad_mode: Option<String>,
+    /// Optional Mega Drive Interlace Mode 2 deinterlacer (`weave` [default] or `bob`).
+    pub md_deinterlace: Option<String>,
+    /// Enable Mega Drive horizontal composite/dither pseudo-transparency blending.
+    pub md_composite_blend: bool,
+    /// Optional Mega Drive YM7101 per-scanline sprite limit override (`None` defaults to `true`).
+    pub md_sprite_limit: Option<bool>,
+    /// Optional Mega Drive YM2612 9-bit DAC crossover ladder override (`None` defaults to `true`).
+    pub md_ym2612_ladder: Option<bool>,
+    /// Optional SMS YM2413 FM Sound Unit mode (`auto` [default], `on`, `off`).
+    pub sms_fm_mode: Option<String>,
+    /// Optional SMS/GG VDP sprite-per-line hardware limit override (`None` defaults to `true`).
+    pub sms_sprite_limit: Option<bool>,
+    /// Optional Game Gear backlit TFT LCD color correction override (`None` defaults to `true`).
+    pub sms_gg_lcd_cc: Option<bool>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1141,6 +1232,14 @@ impl MachineLaunchConfig {
             pc88_scanlines: false,
             pc88_disk_index: None,
             pc88_disk2_index: None,
+            md_pad_mode: None,
+            md_deinterlace: None,
+            md_composite_blend: false,
+            md_sprite_limit: None,
+            md_ym2612_ladder: None,
+            sms_fm_mode: None,
+            sms_sprite_limit: None,
+            sms_gg_lcd_cc: None,
             writable_file_backing: true,
         }
     }
@@ -1504,12 +1603,120 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Pc88, "sys-pc88"))
                 }
             }
-            SystemId::Md => Err(CliError::UnsupportedSystem(String::from(
-                "system 'md' is not enabled in this CLI build (recompile with `--features sys-md` or `--features all-systems`)",
-            ))),
-            SystemId::Sms => Err(CliError::UnsupportedSystem(String::from(
-                "system 'sms' is not enabled in this CLI build (recompile with `--features sys-sms` or `--features all-systems`)",
-            ))),
+            SystemId::Md => {
+                #[cfg(feature = "sys-md")]
+                {
+                    let region = match config.region.as_deref() {
+                        None => MdRegionSetting::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => MdRegionSetting::Auto,
+                            "ntsc" | "ntsc-u" | "ntsc_u" | "usa" | "us" | "u" => {
+                                MdRegionSetting::NtscU
+                            }
+                            "ntsc-j" | "ntsc_j" | "jpn" | "jp" | "japan" | "j" => {
+                                MdRegionSetting::NtscJ
+                            }
+                            "pal" | "eur" | "eu" | "europe" | "e" => MdRegionSetting::Pal,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Mega Drive region '{raw}' (expected one of: auto, ntsc-u, ntsc-j, pal)"
+                                )));
+                            }
+                        },
+                    };
+                    let pad_mode = match config.md_pad_mode.as_deref() {
+                        None => MdPadMode::SixButton,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "6-button" | "6button" | "6btn" | "6" => MdPadMode::SixButton,
+                            "3-button" | "3button" | "3btn" | "3" => MdPadMode::ThreeButton,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Mega Drive pad mode '{raw}' (expected one of: 3-button, 6-button)"
+                                )));
+                            }
+                        },
+                    };
+                    let deinterlace_bob = match config.md_deinterlace.as_deref() {
+                        None => false,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "weave" => false,
+                            "bob" => true,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Mega Drive deinterlace mode '{raw}' (expected one of: weave, bob)"
+                                )));
+                            }
+                        },
+                    };
+                    let md_cfg = MdConfig {
+                        region,
+                        pad_mode,
+                        video_options: MdVideoOptions {
+                            deinterlace_bob,
+                            composite_blend: config.md_composite_blend,
+                            sprite_limit: config.md_sprite_limit.unwrap_or(true),
+                            ym2612_ladder: config.md_ym2612_ladder.unwrap_or(true),
+                        },
+                    };
+                    Ok(Box::new(MdMachine::with_config(md_cfg)))
+                }
+                #[cfg(not(feature = "sys-md"))]
+                {
+                    Err(disabled_system_error(SystemId::Md, "sys-md"))
+                }
+            }
+            SystemId::Sms => {
+                #[cfg(feature = "sys-sms")]
+                {
+                    let profile = match config.profile.as_deref() {
+                        Some(raw) => SmsProfile::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown SMS profile '{raw}' (expected one of: auto, sms-ntsc, sms-pal, sms-japan-fm, game-gear, sg1000)"
+                            ))
+                        })?,
+                        None => match config.region.as_deref() {
+                            None => SmsProfile::Auto,
+                            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                                "auto" => SmsProfile::Auto,
+                                "ntsc" | "ntsc-u" | "us" => SmsProfile::SmsNtsc,
+                                "pal" | "eu" => SmsProfile::SmsPal,
+                                "ntsc-j" | "jp" | "jpn" | "japan" => SmsProfile::SmsJapanFm,
+                                _ => {
+                                    return Err(CliError::InvalidArgument(format!(
+                                        "unknown SMS region '{raw}' (expected one of: auto, ntsc, pal, ntsc-j)"
+                                    )));
+                                }
+                            },
+                        },
+                    };
+                    let fm_mode = match config.sms_fm_mode.as_deref() {
+                        None => SmsFmMode::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => SmsFmMode::Auto,
+                            "on" | "enable" | "enabled" | "true" => SmsFmMode::On,
+                            "off" | "disable" | "disabled" | "false" => SmsFmMode::Off,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown SMS FM mode '{raw}' (expected one of: auto, on, off)"
+                                )));
+                            }
+                        },
+                    };
+                    let sms_cfg = SmsConfig {
+                        profile,
+                        video_options: SmsVideoOptions {
+                            fm_mode,
+                            sprite_limit: config.sms_sprite_limit.unwrap_or(true),
+                            gg_lcd_cc: config.sms_gg_lcd_cc.unwrap_or(true),
+                        },
+                    };
+                    Ok(Box::new(SmsMachine::with_config(sms_cfg)))
+                }
+                #[cfg(not(feature = "sys-sms"))]
+                {
+                    Err(disabled_system_error(SystemId::Sms, "sys-sms"))
+                }
+            }
         }
     }
 }
@@ -1730,6 +1937,43 @@ pub fn mount_launch_assets(
     // Mount lower slot IDs first so Cartridge (slot 0) initializes before Battery SRAM (slot 1).
     media_bindings.sort_by_key(|&(slot_id, _)| slot_id);
 
+    // 2b. When Mega Drive or SMS/GG is launched without an explicit Cartridge in slot 0
+    //     (e.g. `bench`, `test-suite`, or smoke `run`/`debug`/`tui`), mount the clean-room
+    //     synthetic smoke ROM first so any secondary slot 1 save media attaches cleanly.
+    #[cfg(feature = "sys-md")]
+    if config.system == SystemId::Md
+        && !media_bindings
+            .iter()
+            .any(|&(s, _)| s == md_media_slots::CARTRIDGE)
+    {
+        machine.mount_media(
+            md_media_slots::CARTRIDGE,
+            Box::new(MemoryBlockStorage::new_read_only(
+                wasmulator_md::build_synthetic_smoke_rom(),
+            )),
+        )?;
+    }
+    #[cfg(feature = "sys-sms")]
+    if config.system == SystemId::Sms
+        && !media_bindings
+            .iter()
+            .any(|&(s, _)| s == sms_media_slots::CARTRIDGE)
+    {
+        let is_gg = config
+            .profile
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("game-gear") || p.eq_ignore_ascii_case("gg"));
+        let smoke_rom = if is_gg {
+            wasmulator_sms::build_synthetic_gg_smoke_rom()
+        } else {
+            wasmulator_sms::build_synthetic_sms_smoke_rom()
+        };
+        machine.mount_media(
+            sms_media_slots::CARTRIDGE,
+            Box::new(MemoryBlockStorage::new_read_only(smoke_rom)),
+        )?;
+    }
+
     // 3. Mount each media slot with read-only or writable backing per SystemDescriptor,
     //    applying MSX `--mapper` override to Cartridge Slot A when specified.
     let desc = machine.descriptor();
@@ -1831,6 +2075,16 @@ pub fn mount_launch_assets(
             machine.mount_media(slot_id, storage)?;
             continue;
         }
+        if config.system == SystemId::Md && slot_id == md_media_slots::SAVE {
+            let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
+        if config.system == SystemId::Sms && slot_id == sms_media_slots::SAVE {
+            let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -1860,7 +2114,10 @@ pub fn mount_launch_assets(
     //    PSX ships a built-in clean-room synthetic smoke `PS-X EXE` (and can boot BYO `psx-bios`
     //    without a disc), so allow omitting slot 0 on PSX just like PSP.
     for slot in desc.media_slots {
-        if config.system == SystemId::Psx && slot.slot_id == psx_media_slots::DISC {
+        if (config.system == SystemId::Psx && slot.slot_id == psx_media_slots::DISC)
+            || (config.system == SystemId::Md && slot.slot_id == md_media_slots::CARTRIDGE)
+            || (config.system == SystemId::Sms && slot.slot_id == sms_media_slots::CARTRIDGE)
+        {
             continue;
         }
         if slot.required && !media_bindings.iter().any(|&(s, _)| s == slot.slot_id) {
@@ -3617,6 +3874,8 @@ mod tests {
             (SystemId::Psx, cfg!(feature = "sys-psx"), "sys-psx"),
             (SystemId::Pce, cfg!(feature = "sys-pce"), "sys-pce"),
             (SystemId::Pc88, cfg!(feature = "sys-pc88"), "sys-pc88"),
+            (SystemId::Md, cfg!(feature = "sys-md"), "sys-md"),
+            (SystemId::Sms, cfg!(feature = "sys-sms"), "sys-sms"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);
@@ -3733,6 +3992,132 @@ mod tests {
             &[String::from(
                 "2010:63,1F0020:16:03E7;02:180000:8:7F,ROM:028123:EA=A9",
             )],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 4);
+    }
+
+    #[cfg(feature = "sys-md")]
+    #[test]
+    fn md_factory_options_cheats_and_routing() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Md, None);
+        cfg.region = Some(String::from("pal"));
+        cfg.md_pad_mode = Some(String::from("3-button"));
+        cfg.md_deinterlace = Some(String::from("bob"));
+        cfg.md_composite_blend = true;
+        cfg.md_sprite_limit = Some(false);
+        cfg.md_ym2612_ladder = Some(false);
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Md);
+        let md = machine.as_any().downcast_ref::<MdMachine>().unwrap();
+        assert_eq!(md.config().region, MdRegionSetting::Pal);
+        assert_eq!(md.config().pad_mode, MdPadMode::ThreeButton);
+        assert!(md.config().video_options.deinterlace_bob);
+        assert!(md.config().video_options.composite_blend);
+        assert!(!md.config().video_options.sprite_limit);
+        assert!(!md.config().video_options.ym2612_ladder);
+
+        // Invalid region / pad mode / deinterlace rejected cleanly
+        let mut bad = MachineLaunchConfig::new(SystemId::Md, None);
+        bad.region = Some(String::from("secam"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+        bad.region = None;
+        bad.md_pad_mode = Some(String::from("12-button"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+        bad.md_pad_mode = None;
+        bad.md_deinterlace = Some(String::from("linear"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Md, Path::new("game.md")),
+            md_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Md, Path::new("save.srm")),
+            md_media_slots::SAVE
+        );
+
+        // MD Game Genie (2 bytes) + PAR ROM (2 bytes) + PAR RAM (2 entries) + Raw (1 entry) = 7
+        let engine = parse_cheat_specs(
+            SystemId::Md,
+            &[String::from(
+                "REBT-A6XJ,000400:6006;FF0020:03E7,FF0024:63,0030:8:55",
+            )],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 7);
+        assert_eq!(engine.table().active_rom_cheats().count(), 4);
+        assert_eq!(engine.table().active_ram_cheats().count(), 3);
+    }
+
+    #[cfg(feature = "sys-sms")]
+    #[test]
+    fn sms_factory_options_cheats_firmware_and_routing() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Sms, None);
+        cfg.profile = Some(String::from("game-gear"));
+        cfg.sms_fm_mode = Some(String::from("off"));
+        cfg.sms_sprite_limit = Some(false);
+        cfg.sms_gg_lcd_cc = Some(false);
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Sms);
+        let sms = machine.as_any().downcast_ref::<SmsMachine>().unwrap();
+        assert_eq!(sms.profile(), SmsProfile::GameGear);
+        assert_eq!(sms.video_options().fm_mode, SmsFmMode::Off);
+        assert!(!sms.video_options().sprite_limit);
+        assert!(!sms.video_options().gg_lcd_cc);
+
+        // Invalid profile & FM mode rejected cleanly
+        let mut bad = MachineLaunchConfig::new(SystemId::Sms, None);
+        bad.profile = Some(String::from("mark99"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+        bad.profile = None;
+        bad.sms_fm_mode = Some(String::from("always"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // Firmware slot normalization
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Sms, "sms-bios", Path::new("bios.sms")),
+            sms_firmware_ids::SMS_BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Sms, "gg-bios", Path::new("bios.gg")),
+            sms_firmware_ids::GG_BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Sms, "bios", Path::new("my_gg_bios.bin")),
+            sms_firmware_ids::GG_BIOS
+        );
+
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Sms, Path::new("game.sms")),
+            sms_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Sms, Path::new("save.sav")),
+            sms_media_slots::SAVE
+        );
+
+        // SMS Game Genie (6/9-char) + PAR + Raw cheats parse cleanly
+        let engine = parse_cheat_specs(
+            SystemId::Sms,
+            &[String::from("3E1-23F,FF4-564-AF8;00C123-09,0200:8:42")],
         )
         .unwrap();
         assert_eq!(engine.table().entries().len(), 4);

@@ -24,7 +24,9 @@ sys-gb = ["dep:wasmulator-gb"]
 sys-psx = ["dep:wasmulator-psx", "dep:wasmulator-cdrom-drive"]
 sys-pce = ["dep:wasmulator-pce", "dep:wasmulator-cdrom-drive"]
 sys-pc88 = ["dep:wasmulator-pc88"]
-all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce", "sys-pc88"]
+sys-md = ["dep:wasmulator-md"]
+sys-sms = ["dep:wasmulator-sms"]
+all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce", "sys-pc88", "sys-md", "sys-sms"]
 # Opt-in live native audio playback for `wasmulator tui`. Disabled by default so
 # headless CI builds carry zero OS audio library dependencies.
 tui-audio = ["dep:cpal"]
@@ -42,6 +44,8 @@ wasmulator-gb = { workspace = true, optional = true }
 wasmulator-psx = { workspace = true, optional = true }
 wasmulator-pce = { workspace = true, optional = true }
 wasmulator-pc88 = { workspace = true, optional = true }
+wasmulator-md = { workspace = true, optional = true }
+wasmulator-sms = { workspace = true, optional = true }
 wasmulator-cdrom-drive = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }

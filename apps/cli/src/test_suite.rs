@@ -104,6 +104,22 @@ pub struct DeterminismSpec {
     #[serde(default, alias = "pc88_scanlines")]
     pub scanlines_200: bool,
     #[serde(default)]
+    pub md_pad_mode: Option<String>,
+    #[serde(default)]
+    pub md_deinterlace: Option<String>,
+    #[serde(default)]
+    pub md_composite_blend: bool,
+    #[serde(default)]
+    pub md_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub md_ym2612_ladder: Option<bool>,
+    #[serde(default)]
+    pub sms_fm_mode: Option<String>,
+    #[serde(default)]
+    pub sms_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub sms_gg_lcd_cc: Option<bool>,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -194,6 +210,22 @@ pub struct TestCaseSpec {
     pub pc88_mode: Option<String>,
     #[serde(default, alias = "pc88_scanlines")]
     pub scanlines_200: bool,
+    #[serde(default)]
+    pub md_pad_mode: Option<String>,
+    #[serde(default)]
+    pub md_deinterlace: Option<String>,
+    #[serde(default)]
+    pub md_composite_blend: bool,
+    #[serde(default)]
+    pub md_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub md_ym2612_ladder: Option<bool>,
+    #[serde(default)]
+    pub sms_fm_mode: Option<String>,
+    #[serde(default)]
+    pub sms_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub sms_gg_lcd_cc: Option<bool>,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -372,6 +404,7 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
             || n == "bus"
             || n == "bus24"
             || n == "bus_main"
+            || n == "bus_68k"
             || n == "arm9_bus"
             || n == "system"
             || n == "slots")
@@ -1440,6 +1473,14 @@ pub fn execute_test_suite(
                     pc88_scanlines: det.scanlines_200,
                     pc88_disk_index: None,
                     pc88_disk2_index: None,
+                    md_pad_mode: det.md_pad_mode.clone(),
+                    md_deinterlace: det.md_deinterlace.clone(),
+                    md_composite_blend: det.md_composite_blend,
+                    md_sprite_limit: det.md_sprite_limit,
+                    md_ym2612_ladder: det.md_ym2612_ladder,
+                    sms_fm_mode: det.sms_fm_mode.clone(),
+                    sms_sprite_limit: det.sms_sprite_limit,
+                    sms_gg_lcd_cc: det.sms_gg_lcd_cc,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1564,6 +1605,14 @@ pub fn execute_test_suite(
             pc88_scanlines: case.scanlines_200,
             pc88_disk_index: None,
             pc88_disk2_index: None,
+            md_pad_mode: case.md_pad_mode.clone(),
+            md_deinterlace: case.md_deinterlace.clone(),
+            md_composite_blend: case.md_composite_blend,
+            md_sprite_limit: case.md_sprite_limit,
+            md_ym2612_ladder: case.md_ym2612_ladder,
+            sms_fm_mode: case.sms_fm_mode.clone(),
+            sms_sprite_limit: case.sms_sprite_limit,
+            sms_gg_lcd_cc: case.sms_gg_lcd_cc,
             writable_file_backing: false,
         };
 
@@ -1892,6 +1941,34 @@ mod tests {
             assert_eq!(manifest.schema_version, 1);
             assert_eq!(manifest.system, "pc88");
             assert!(manifest.determinism.is_some());
+            assert!(!manifest.cases.is_empty());
+        }
+    }
+
+    #[test]
+    fn parses_real_md_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/md.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "md");
+            let det = manifest.determinism.as_ref().expect("determinism section");
+            assert_eq!(det.smoke_movie, "tests/movies/md-smoke.wmov.jsonl");
+            assert!(!manifest.cases.is_empty());
+        }
+    }
+
+    #[test]
+    fn parses_real_sms_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/sms.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "sms");
+            let det = manifest.determinism.as_ref().expect("determinism section");
+            assert_eq!(det.smoke_movie, "tests/movies/sms-smoke.wmov.jsonl");
             assert!(!manifest.cases.is_empty());
         }
     }

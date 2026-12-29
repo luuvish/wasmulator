@@ -1,0 +1,12 @@
+{"type":"header","version":2,"system":"sms","media_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","firmware_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","cheat_table_hash":"0000000000000000000000000000000000000000000000000000000000000000","total_frames":120}
+{"frame":0,"repeat":12}
+{"frame":12,"repeat":12,"pad0":8}
+{"frame":24,"repeat":12,"pad0":24,"pad1":16}
+{"frame":36,"repeat":12,"pad0":34,"pad1":32}
+{"frame":48,"repeat":6,"pad0":2048}
+{"frame":54,"repeat":12,"pad0":4}
+{"frame":66,"repeat":12,"pad0":17,"pad1":1}
+{"frame":78,"repeat":12,"pad0":38,"pad1":2}
+{"frame":90,"repeat":6,"pad0":2048}
+{"frame":96,"repeat":12,"pad0":48}
+{"frame":108,"repeat":12}

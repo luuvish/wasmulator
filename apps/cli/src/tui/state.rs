@@ -17,6 +17,8 @@ use wasmulator_core_api::{
 use wasmulator_gb::{GbDmgPalettePreset, GbEffectiveMode, GbMachine, MbcKind};
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::GbaMachine;
+#[cfg(feature = "sys-md")]
+use wasmulator_md::{MdEffectiveRegion, MdMachine, MdPadMode};
 #[cfg(feature = "sys-msx")]
 use wasmulator_msx::ppi::MsxKey;
 #[cfg(feature = "sys-msx")]
@@ -37,6 +39,8 @@ use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
 };
+#[cfg(feature = "sys-sms")]
+use wasmulator_sms::{SmsEffectiveProfile, SmsFmMode, SmsMachine, VdpMode};
 #[cfg(feature = "sys-snes")]
 use wasmulator_snes::SnesMachine;
 
@@ -145,6 +149,7 @@ pub struct InspectorCache {
     pub spc_registers: Vec<RegisterEntry>,
     pub arm7_registers: Vec<RegisterEntry>,
     pub sub_z80_registers: Vec<RegisterEntry>,
+    pub md_z80_registers: Vec<RegisterEntry>,
     pub coproc_name: Option<String>,
     pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
@@ -165,6 +170,10 @@ pub struct InspectorCache {
     pub pc88_video_summary: Option<String>,
     pub pc88_audio_summary: Option<String>,
     pub pc88_storage_summary: Option<String>,
+    pub md_vdp_summary: Option<String>,
+    pub md_audio_summary: Option<String>,
+    pub sms_vdp_summary: Option<String>,
+    pub sms_audio_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -310,6 +319,18 @@ pub struct TuiApp {
     pub pc88_profile_label: String,
     pub pc88_mode_label: String,
     pub pc88_scanlines_200: bool,
+
+    /// Mega Drive active region badge, pad mode, sprite limit, and composite blend toggles (`F6`/`F11`/`F12`).
+    pub md_region_label: String,
+    pub md_six_button: bool,
+    pub md_sprite_limit: bool,
+    pub md_composite_blend: bool,
+
+    /// SMS / Game Gear active profile badge, FM mode, sprite limit, and GG LCD CC toggles (`F6`/`F11`/`F12`).
+    pub sms_profile_label: String,
+    pub sms_fm_mode_label: String,
+    pub sms_sprite_limit: bool,
+    pub sms_gg_lcd_cc: bool,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -464,6 +485,32 @@ impl TuiApp {
         #[cfg(not(feature = "sys-pc88"))]
         let (pc88_profile_label, pc88_mode_label, pc88_scanlines_200) =
             (String::new(), String::new(), false);
+        #[cfg(feature = "sys-md")]
+        let (md_six_button, md_sprite_limit, md_composite_blend) = machine
+            .as_any()
+            .downcast_ref::<MdMachine>()
+            .map(|md| {
+                let c = md.config();
+                (
+                    c.pad_mode.is_six_button(),
+                    c.video_options.sprite_limit,
+                    c.video_options.composite_blend,
+                )
+            })
+            .unwrap_or((true, true, false));
+        #[cfg(not(feature = "sys-md"))]
+        let (md_six_button, md_sprite_limit, md_composite_blend) = (true, true, false);
+        #[cfg(feature = "sys-sms")]
+        let (sms_sprite_limit, sms_gg_lcd_cc) = machine
+            .as_any()
+            .downcast_ref::<SmsMachine>()
+            .map(|sms| {
+                let v = sms.video_options();
+                (v.sprite_limit, v.gg_lcd_cc)
+            })
+            .unwrap_or((true, true));
+        #[cfg(not(feature = "sys-sms"))]
+        let (sms_sprite_limit, sms_gg_lcd_cc) = (true, true);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -552,6 +599,14 @@ impl TuiApp {
             pc88_profile_label,
             pc88_mode_label,
             pc88_scanlines_200,
+            md_region_label: String::new(),
+            md_six_button,
+            md_sprite_limit,
+            md_composite_blend,
+            sms_profile_label: String::new(),
+            sms_fm_mode_label: String::new(),
+            sms_sprite_limit,
+            sms_gg_lcd_cc,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -869,6 +924,129 @@ impl TuiApp {
             self.pce_six_button = pad.mode == PcePadMode::SixButton;
             self.refresh_inspector_cache();
             self.status_message = format!("PCE Controller Pad Mode: {}", pad.mode.slug());
+        }
+    }
+
+    /// Toggles Mega Drive controller pad protocol between 6-Button and 3-Button (`F6`).
+    pub fn toggle_md_pad_mode(&mut self) {
+        #[cfg(feature = "sys-md")]
+        {
+            let Some(md) = self.machine.as_any_mut().downcast_mut::<MdMachine>() else {
+                return;
+            };
+            let next = !md.config().pad_mode.is_six_button();
+            md.set_pad_mode(next);
+            self.md_six_button = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("MD Pad Mode: 6-Button")
+            } else {
+                String::from("MD Pad Mode: 3-Button")
+            };
+        }
+    }
+
+    /// Toggles Mega Drive YM7101 per-scanline sprite limit (`F11`).
+    pub fn toggle_md_sprite_limit(&mut self) {
+        #[cfg(feature = "sys-md")]
+        {
+            let Some(md) = self.machine.as_any_mut().downcast_mut::<MdMachine>() else {
+                return;
+            };
+            let mut opts = md.config().video_options;
+            opts.sprite_limit = !opts.sprite_limit;
+            md.set_video_options(opts);
+            self.md_sprite_limit = opts.sprite_limit;
+            self.refresh_inspector_cache();
+            self.status_message = if opts.sprite_limit {
+                String::from("MD YM7101 Sprite Limit ON")
+            } else {
+                String::from("MD YM7101 Sprite Limit OFF")
+            };
+        }
+    }
+
+    /// Toggles Mega Drive horizontal composite/dither blend pass (`F12`).
+    pub fn toggle_md_composite_blend(&mut self) {
+        #[cfg(feature = "sys-md")]
+        {
+            let Some(md) = self.machine.as_any_mut().downcast_mut::<MdMachine>() else {
+                return;
+            };
+            let mut opts = md.config().video_options;
+            opts.composite_blend = !opts.composite_blend;
+            md.set_video_options(opts);
+            self.md_composite_blend = opts.composite_blend;
+            self.refresh_inspector_cache();
+            self.status_message = if opts.composite_blend {
+                String::from("MD Composite Blend ON")
+            } else {
+                String::from("MD Composite Blend OFF")
+            };
+        }
+    }
+
+    /// Cycles SMS YM2413 FM Sound Unit mode (`Auto -> On -> Off -> Auto`, `F6`).
+    pub fn cycle_sms_fm_mode(&mut self) {
+        #[cfg(feature = "sys-sms")]
+        {
+            let Some(sms) = self.machine.as_any_mut().downcast_mut::<SmsMachine>() else {
+                return;
+            };
+            let cur = sms.video_options();
+            let next_fm = match cur.fm_mode {
+                SmsFmMode::Auto => SmsFmMode::On,
+                SmsFmMode::On => SmsFmMode::Off,
+                SmsFmMode::Off => SmsFmMode::Auto,
+            };
+            sms.set_video_options(next_fm, cur.sprite_limit, cur.gg_lcd_cc);
+            self.refresh_inspector_cache();
+            let lbl = match next_fm {
+                SmsFmMode::Auto => "Auto",
+                SmsFmMode::On => "On",
+                SmsFmMode::Off => "Off",
+            };
+            self.status_message = format!("SMS YM2413 FM Mode: {lbl}");
+        }
+    }
+
+    /// Toggles SMS / Game Gear VDP hardware sprite-per-line limit (`F11`).
+    pub fn toggle_sms_sprite_limit(&mut self) {
+        #[cfg(feature = "sys-sms")]
+        {
+            let Some(sms) = self.machine.as_any_mut().downcast_mut::<SmsMachine>() else {
+                return;
+            };
+            let cur = sms.video_options();
+            let next = !cur.sprite_limit;
+            sms.set_video_options(cur.fm_mode, next, cur.gg_lcd_cc);
+            self.sms_sprite_limit = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("SMS/GG Sprite Limit ON")
+            } else {
+                String::from("SMS/GG Sprite Limit OFF")
+            };
+        }
+    }
+
+    /// Toggles Game Gear backlit TFT LCD color correction (`F12`).
+    pub fn toggle_sms_gg_lcd_cc(&mut self) {
+        #[cfg(feature = "sys-sms")]
+        {
+            let Some(sms) = self.machine.as_any_mut().downcast_mut::<SmsMachine>() else {
+                return;
+            };
+            let cur = sms.video_options();
+            let next = !cur.gg_lcd_cc;
+            sms.set_video_options(cur.fm_mode, cur.sprite_limit, next);
+            self.sms_gg_lcd_cc = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("Game Gear LCD Color Correction ON")
+            } else {
+                String::from("Game Gear LCD Color Correction OFF (Raw)")
+            };
         }
     }
 
@@ -1289,6 +1467,127 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None);
 
+        #[cfg(feature = "sys-md")]
+        let (md_vdp_summary, md_audio_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<MdMachine>()
+            .map(|md| {
+                let c = md.config();
+                let reg_lbl = match md.effective_region() {
+                    MdEffectiveRegion::NtscU => "NTSC-U",
+                    MdEffectiveRegion::NtscJ => "NTSC-J",
+                    MdEffectiveRegion::Pal => "PAL",
+                };
+                self.md_region_label = String::from(reg_lbl);
+                self.md_six_button = c.pad_mode == MdPadMode::SixButton;
+                self.md_sprite_limit = c.video_options.sprite_limit;
+                self.md_composite_blend = c.video_options.composite_blend;
+
+                let bus = md.bus();
+                let vdp = &bus.vdp;
+                let h_lbl = if vdp.is_h40() { "H40" } else { "H32" };
+                let v_lbl = if vdp.is_v30() { "V30" } else { "V28" };
+                let sh_tag = if vdp.is_shadow_highlight() { " S/H" } else { "" };
+                let svp_tag = if bus.cart.as_ref().is_some_and(|c| c.svp.is_some()) {
+                    " SVP"
+                } else {
+                    ""
+                };
+                let vdp_sum = format!(
+                    "VDP:{}x{} ({reg_lbl} {h_lbl}/{v_lbl}{sh_tag}{svp_tag}) SprLim:{} Comp:{} Pad:{}",
+                    vdp.active_width(),
+                    vdp.active_height(),
+                    if c.video_options.sprite_limit { "ON" } else { "OFF" },
+                    if c.video_options.composite_blend { "ON" } else { "OFF" },
+                    if self.md_six_button { "6B" } else { "3B" },
+                );
+                let z80_state = if bus.z80_reset {
+                    "RST"
+                } else if bus.z80_busreq {
+                    "BUSREQ"
+                } else {
+                    "RUN"
+                };
+                let audio_sum = format!(
+                    "YM2612:ST:${:02X} Lad:{} | PSG:T0:${:03X} V0:{:X} | Z80:{z80_state} Bank:${:03X}",
+                    bus.audio.read_ym2612_status(),
+                    if bus.audio.ym2612_ladder() { "ON" } else { "OFF" },
+                    bus.audio.psg.tone_period(0),
+                    bus.audio.psg.volume(0),
+                    bus.z80_bank,
+                );
+                (Some(vdp_sum), Some(audio_sum))
+            })
+            .unwrap_or((None, None));
+        #[cfg(not(feature = "sys-md"))]
+        let (md_vdp_summary, md_audio_summary): (Option<String>, Option<String>) = (None, None);
+
+        #[cfg(feature = "sys-sms")]
+        let (sms_vdp_summary, sms_audio_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<SmsMachine>()
+            .map(|sms| {
+                let eff = sms.effective_profile();
+                let prof_lbl = match eff {
+                    SmsEffectiveProfile::SmsNtsc => "SMS-NTSC",
+                    SmsEffectiveProfile::SmsPal => "SMS-PAL",
+                    SmsEffectiveProfile::SmsJapanFm => "SMS-JP-FM",
+                    SmsEffectiveProfile::GameGear => "GameGear",
+                    SmsEffectiveProfile::Sg1000 => "SG-1000",
+                };
+                let vopts = sms.video_options();
+                let fm_lbl = match vopts.fm_mode {
+                    SmsFmMode::Auto => "Auto",
+                    SmsFmMode::On => "On",
+                    SmsFmMode::Off => "Off",
+                };
+                self.sms_profile_label = String::from(prof_lbl);
+                self.sms_fm_mode_label = String::from(fm_lbl);
+                self.sms_sprite_limit = vopts.sprite_limit;
+                self.sms_gg_lcd_cc = vopts.gg_lcd_cc;
+
+                let bus = sms.bus();
+                let (out_w, out_h) = bus.vdp.output_dimensions();
+                let mode_lbl = match bus.vdp.mode() {
+                    VdpMode::Mode4_192 => "Mode4-192",
+                    VdpMode::Mode4_224 => "Mode4-224",
+                    VdpMode::Mode4_240 => "Mode4-240",
+                    VdpMode::TmsMode0Text => "TMS-M0",
+                    VdpMode::TmsMode1Graphics1 => "TMS-M1",
+                    VdpMode::TmsMode2Graphics2 => "TMS-M2",
+                    VdpMode::TmsMode3Multicolor => "TMS-M3",
+                };
+                let bios_lbl = if bus.has_bios_for(eff) { "BYO" } else { "Direct" };
+                let mapper_lbl = bus
+                    .cart
+                    .as_ref()
+                    .map(|c| format!("{:?}", c.mapper))
+                    .unwrap_or_else(|| String::from("None"));
+                let vdp_sum = format!(
+                    "{prof_lbl} {mode_lbl} ({out_w}x{out_h}) SprLim:{} GG-CC:{} Map:{mapper_lbl} BIOS:{bios_lbl}",
+                    if vopts.sprite_limit { "ON" } else { "OFF" },
+                    if vopts.gg_lcd_cc { "ON" } else { "OFF" },
+                );
+                let fm_hw = if bus.audio.opll_active {
+                    "Active"
+                } else if bus.audio.fm_hardware_present() {
+                    "Ready"
+                } else {
+                    "Off"
+                };
+                let audio_sum = format!(
+                    "SN76489 PSG Stereo:${:02X} | YM2413 FM:{fm_lbl}({fm_hw}) Ctrl:${:02X}",
+                    bus.audio.psg.stereo(),
+                    bus.audio.read_fm_ctrl(),
+                );
+                (Some(vdp_sum), Some(audio_sum))
+            })
+            .unwrap_or((None, None));
+        #[cfg(not(feature = "sys-sms"))]
+        let (sms_vdp_summary, sms_audio_summary): (Option<String>, Option<String>) = (None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -1326,6 +1625,11 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        let md_z80_registers = if system == SystemId::Md && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
         let coproc_registers = if system == SystemId::Snes && cpu_count >= 3 {
             insp.read_registers(2)
         } else {
@@ -1335,6 +1639,9 @@ impl TuiApp {
         let cpu_label = match (system, self.selected_cpu_id) {
             (SystemId::Pc88, 0) => String::from("Main Z80"),
             (SystemId::Pc88, 1) => String::from("Sub Z80 (FDD)"),
+            (SystemId::Md, 0) => String::from("M68000"),
+            (SystemId::Md, 1) => String::from("Z80 (Sound)"),
+            (SystemId::Sms, _) => String::from("Z80"),
             (SystemId::Psx, _) => String::from("MIPS R3000A"),
             (SystemId::Psp, _) => String::from("Allegrex MIPS32"),
             (SystemId::Nds, 0) => String::from("ARM946E-S"),
@@ -1377,6 +1684,7 @@ impl TuiApp {
             spc_registers,
             arm7_registers,
             sub_z80_registers,
+            md_z80_registers,
             coproc_name,
             coproc_registers,
             pc,
@@ -1397,6 +1705,10 @@ impl TuiApp {
             pc88_video_summary,
             pc88_audio_summary,
             pc88_storage_summary,
+            md_vdp_summary,
+            md_audio_summary,
+            sms_vdp_summary,
+            sms_audio_summary,
         };
     }
 
@@ -1470,7 +1782,7 @@ impl TuiApp {
             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
         ) {
             8
-        } else if sys == SystemId::Snes && self.selected_cpu_id != 1 {
+        } else if matches!(sys, SystemId::Snes | SystemId::Md) && self.selected_cpu_id != 1 {
             6
         } else {
             4
@@ -1584,7 +1896,7 @@ impl TuiApp {
             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
         ) {
             8
-        } else if sys == SystemId::Snes && cpu_id != 1 {
+        } else if matches!(sys, SystemId::Snes | SystemId::Md) && cpu_id != 1 {
             6
         } else {
             4
@@ -2487,6 +2799,38 @@ impl TuiApp {
         let is_gb = self.machine.descriptor().id == SystemId::Gb;
         let is_psx = self.machine.descriptor().id == SystemId::Psx;
         let is_pce = self.machine.descriptor().id == SystemId::Pce;
+        let is_md = self.machine.descriptor().id == SystemId::Md;
+        let is_sms = self.machine.descriptor().id == SystemId::Sms;
+
+        if is_md {
+            if key.code == KeyCode::F(6) {
+                self.toggle_md_pad_mode();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.toggle_md_sprite_limit();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.toggle_md_composite_blend();
+                return Ok(());
+            }
+        }
+
+        if is_sms {
+            if key.code == KeyCode::F(6) {
+                self.cycle_sms_fm_mode();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.toggle_sms_sprite_limit();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.toggle_sms_gg_lcd_cc();
+                return Ok(());
+            }
+        }
 
         if is_pce {
             if key.code == KeyCode::F(6) {
@@ -2564,8 +2908,8 @@ impl TuiApp {
         }
 
         // Multi-CPU view toggle (`F3`/`C`) on SNES (65C816/SPC700/Coproc), NDS (ARM9/ARM7),
-        // and PC-8801 (Main Z80 / Sub Z80), or MIPS32/FPU/VFPU register bank cycle on PSP.
-        if (is_snes || is_nds || is_pc88)
+        // PC-8801 (Main Z80 / Sub Z80), and Mega Drive (M68000 / Z80), or MIPS32/FPU/VFPU register bank cycle on PSP.
+        if (is_snes || is_nds || is_pc88 || is_md)
             && (key.code == KeyCode::F(3) || key.code == KeyCode::Char('C'))
         {
             self.cycle_cpu_view();
@@ -3031,16 +3375,21 @@ impl TuiApp {
                     self.press_gamepad_bit(button_bits::B.trailing_zeros() as usize);
                 }
             }
-            KeyCode::Char('a') if is_snes || is_nds || is_psp || is_psx || is_pce => {
+            KeyCode::Char('a') if is_snes || is_nds || is_psp || is_psx || is_pce || is_md => {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
-            KeyCode::Char('d') if is_snes || is_nds || is_psp || is_psx || is_pce => {
+            KeyCode::Char('d') if is_snes || is_nds || is_psp || is_psx || is_pce || is_md => {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
+            }
+            KeyCode::Char('w') if is_md => {
+                self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize);
             }
             KeyCode::Char('w') if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce => {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
-            KeyCode::Char('e') if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce => {
+            KeyCode::Char('e')
+                if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce || is_md =>
+            {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
             KeyCode::Char('h') if is_psp => {
@@ -3074,7 +3423,11 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('s') => {
-                self.press_gamepad_bit(button_bits::SELECT.trailing_zeros() as usize)
+                if is_md {
+                    self.press_gamepad_bit(button_bits::MODE.trailing_zeros() as usize)
+                } else {
+                    self.press_gamepad_bit(button_bits::SELECT.trailing_zeros() as usize)
+                }
             }
             _ => {}
         }

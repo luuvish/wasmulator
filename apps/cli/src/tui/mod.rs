@@ -133,6 +133,14 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         pc88_scanlines: args.pc88_scanlines,
         pc88_disk_index: args.pc88_disk_index,
         pc88_disk2_index: args.pc88_disk2_index,
+        md_pad_mode: args.md_pad_mode.clone(),
+        md_deinterlace: args.md_deinterlace.clone(),
+        md_composite_blend: args.md_composite_blend,
+        md_sprite_limit: resolve_bool_override(args.md_sprite_limit, args.no_md_sprite_limit),
+        md_ym2612_ladder: resolve_bool_override(args.md_ym2612_ladder, args.no_md_ym2612_ladder),
+        sms_fm_mode: args.sms_fm_mode.clone(),
+        sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
+        sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -155,6 +163,10 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("psx-synthetic-smoke.psexe")
             } else if system == wasmulator_core_api::SystemId::Pc88 {
                 String::from("pc88-synthetic-smoke.d88")
+            } else if system == wasmulator_core_api::SystemId::Md {
+                String::from("md-synthetic-smoke.md")
+            } else if system == wasmulator_core_api::SystemId::Sms {
+                String::from("sms-synthetic-smoke.sms")
             } else {
                 system.as_str().to_string()
             }

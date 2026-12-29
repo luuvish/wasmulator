@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room Sega Mega Drive / Genesis verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/md.toml [--filter <name>]
+#
+# All cases in this manifest execute against wasmulator-md's built-in clean-room
+# synthetic 68000+Z80 Mega Drive ROM (`build_synthetic_smoke_rom()`) with ZERO
+# proprietary ROMs, BIOS dumps, or unverified external assets committed to Git.
+#
+# Full Tier 1 shared silicon & engine suites (Motorola 68000 `cpu-m68k`, Zilog Z80
+# `cpu-z80`, Yamaha YM2612 `sound-opn`, SN76489 `sound-sn76489`, YM7101 VDP, DMA,
+# Shadow/Highlight, Interlace 2, SSF2, SRAM/EEPROM, SVP DSP, 3/6-button/4P multitap,
+# Game Genie/PAR, SaveState/Rewind) run via:
+#   cargo test --release -p wasmulator-cpu-m68k -p wasmulator-cpu-z80 \
+#     -p wasmulator-sound-opn -p wasmulator-sound-sn76489 -p wasmulator-md
+
+schema_version = 1
+system = "md"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying 68000+Z80+VDP+YM2612+PSG framebuffer, 48 kHz audio, and guest-only WMLT state
+# - Rewind round-trip determinism (stride=1 4 KiB Dirty-Page XOR+LZ4):
+#   run(N), rewind(K), replay(K) == bit-exact state/frame/audio
+# - Smoke movie (`tests/movies/md-smoke.wmov.jsonl`, WMOV v2) exercises D-Pad + 6-button
+#   (A/B/C/X/Y/Z/Start/Mode) inputs across all 4 controller ports.
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/md-smoke.wmov.jsonl"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+md_deinterlace = "weave"
+md_composite_blend = false
+md_sprite_limit = true
+md_ym2612_ladder = true
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# Clean-Room Mega Drive / Genesis Region, Pad & VDP/YM2612 Mode Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "md-smoke-ntsc-u-6button-120f"
+suite = "md-clean-room"
+category = "boot"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+md_deinterlace = "weave"
+md_composite_blend = false
+md_sprite_limit = true
+md_ym2612_ladder = true
+frames = 120
+required = true
+description = "Mega Drive NTSC-U (59.92 Hz) 68k+Z80+YM7101 H40/HINT/VINT+YM2612+PSG 6-button smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "md-smoke-ntsc-j-3button-120f"
+suite = "md-clean-room"
+category = "region"
+region = "ntsc-j"
+md_pad_mode = "3-button"
+md_deinterlace = "weave"
+md_composite_blend = false
+md_sprite_limit = true
+md_ym2612_ladder = true
+frames = 120
+required = true
+description = "Mega Drive Japan NTSC-J ($A10001 overseas=0) 3-button pad compatibility smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "md-smoke-pal-50hz-120f"
+suite = "md-clean-room"
+category = "timing"
+region = "pal"
+md_pad_mode = "6-button"
+md_deinterlace = "weave"
+md_composite_blend = false
+md_sprite_limit = true
+md_ym2612_ladder = true
+frames = 120
+required = true
+description = "Mega Drive PAL (49.70 Hz, 313 lines, $A10001 VMOD=1) timing & DRC audio smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "md-smoke-composite-bob-nolimit-120f"
+suite = "md-clean-room"
+category = "vdp"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+md_deinterlace = "bob"
+md_composite_blend = true
+md_sprite_limit = false
+md_ym2612_ladder = false
+frames = 120
+required = true
+description = "Mega Drive VDP composite blend, bob deinterlace, no sprite limit & clean YM2612 DAC smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

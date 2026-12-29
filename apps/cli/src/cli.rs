@@ -46,8 +46,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -240,6 +240,64 @@ pub struct RunArgs {
     /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-8801 Drive 2.
     #[arg(long)]
     pub pc88_disk2_index: Option<usize>,
+
+    /// Mega Drive controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    #[arg(long)]
+    pub md_pad_mode: Option<String>,
+
+    /// Mega Drive Interlace Mode 2 deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub md_deinterlace: Option<String>,
+
+    /// Enable Mega Drive horizontal composite/dither pseudo-transparency blending.
+    #[arg(long, default_value_t = false)]
+    pub md_composite_blend: bool,
+
+    /// Enable or disable authentic YM7101 per-scanline sprite limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub md_sprite_limit: Option<bool>,
+
+    /// Disable authentic YM7101 per-scanline sprite limit.
+    #[arg(long, default_value_t = false, conflicts_with = "md_sprite_limit")]
+    pub no_md_sprite_limit: bool,
+
+    /// Enable or disable YM2612 9-bit DAC crossover ladder quantization (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub md_ym2612_ladder: Option<bool>,
+
+    /// Disable YM2612 9-bit DAC crossover ladder quantization.
+    #[arg(long, default_value_t = false, conflicts_with = "md_ym2612_ladder")]
+    pub no_md_ym2612_ladder: bool,
+
+    /// SMS YM2413 FM Sound Unit mode (`auto` [default], `on`, `off`).
+    #[arg(long)]
+    pub sms_fm_mode: Option<String>,
+
+    /// Enable or disable SMS/GG VDP hardware sprite-per-line limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub sms_sprite_limit: Option<bool>,
+
+    /// Disable SMS/GG VDP hardware sprite-per-line limit.
+    #[arg(long, default_value_t = false, conflicts_with = "sms_sprite_limit")]
+    pub no_sms_sprite_limit: bool,
+
+    /// Enable or disable Game Gear backlit TFT LCD color correction (`true`/`false`; defaults to `true`).
+    #[arg(
+        long,
+        visible_alias = "gg-lcd-correction",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub sms_gg_lcd_cc: Option<bool>,
+
+    /// Disable Game Gear backlit TFT LCD color correction (emit raw 12-bit CRAM colors).
+    #[arg(
+        long,
+        visible_alias = "no-gg-lcd-correction",
+        default_value_t = false,
+        conflicts_with = "sms_gg_lcd_cc"
+    )]
+    pub no_sms_gg_lcd_cc: bool,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -483,6 +541,64 @@ pub struct BenchArgs {
     #[arg(long)]
     pub pc88_disk2_index: Option<usize>,
 
+    /// Mega Drive controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    #[arg(long)]
+    pub md_pad_mode: Option<String>,
+
+    /// Mega Drive Interlace Mode 2 deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub md_deinterlace: Option<String>,
+
+    /// Enable Mega Drive horizontal composite/dither pseudo-transparency blending.
+    #[arg(long, default_value_t = false)]
+    pub md_composite_blend: bool,
+
+    /// Enable or disable authentic YM7101 per-scanline sprite limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub md_sprite_limit: Option<bool>,
+
+    /// Disable authentic YM7101 per-scanline sprite limit.
+    #[arg(long, default_value_t = false, conflicts_with = "md_sprite_limit")]
+    pub no_md_sprite_limit: bool,
+
+    /// Enable or disable YM2612 9-bit DAC crossover ladder quantization (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub md_ym2612_ladder: Option<bool>,
+
+    /// Disable YM2612 9-bit DAC crossover ladder quantization.
+    #[arg(long, default_value_t = false, conflicts_with = "md_ym2612_ladder")]
+    pub no_md_ym2612_ladder: bool,
+
+    /// SMS YM2413 FM Sound Unit mode (`auto` [default], `on`, `off`).
+    #[arg(long)]
+    pub sms_fm_mode: Option<String>,
+
+    /// Enable or disable SMS/GG VDP hardware sprite-per-line limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub sms_sprite_limit: Option<bool>,
+
+    /// Disable SMS/GG VDP hardware sprite-per-line limit.
+    #[arg(long, default_value_t = false, conflicts_with = "sms_sprite_limit")]
+    pub no_sms_sprite_limit: bool,
+
+    /// Enable or disable Game Gear backlit TFT LCD color correction (`true`/`false`; defaults to `true`).
+    #[arg(
+        long,
+        visible_alias = "gg-lcd-correction",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub sms_gg_lcd_cc: Option<bool>,
+
+    /// Disable Game Gear backlit TFT LCD color correction (emit raw 12-bit CRAM colors).
+    #[arg(
+        long,
+        visible_alias = "no-gg-lcd-correction",
+        default_value_t = false,
+        conflicts_with = "sms_gg_lcd_cc"
+    )]
+    pub no_sms_gg_lcd_cc: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -546,6 +662,18 @@ impl Default for BenchArgs {
             pc88_scanlines: false,
             pc88_disk_index: None,
             pc88_disk2_index: None,
+            md_pad_mode: None,
+            md_deinterlace: None,
+            md_composite_blend: false,
+            md_sprite_limit: None,
+            no_md_sprite_limit: false,
+            md_ym2612_ladder: None,
+            no_md_ym2612_ladder: false,
+            sms_fm_mode: None,
+            sms_sprite_limit: None,
+            no_sms_sprite_limit: false,
+            sms_gg_lcd_cc: None,
+            no_sms_gg_lcd_cc: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -795,6 +923,64 @@ pub struct DebugArgs {
     #[arg(long)]
     pub pc88_disk2_index: Option<usize>,
 
+    /// Mega Drive controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    #[arg(long)]
+    pub md_pad_mode: Option<String>,
+
+    /// Mega Drive Interlace Mode 2 deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub md_deinterlace: Option<String>,
+
+    /// Enable Mega Drive horizontal composite/dither pseudo-transparency blending.
+    #[arg(long, default_value_t = false)]
+    pub md_composite_blend: bool,
+
+    /// Enable or disable authentic YM7101 per-scanline sprite limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub md_sprite_limit: Option<bool>,
+
+    /// Disable authentic YM7101 per-scanline sprite limit.
+    #[arg(long, default_value_t = false, conflicts_with = "md_sprite_limit")]
+    pub no_md_sprite_limit: bool,
+
+    /// Enable or disable YM2612 9-bit DAC crossover ladder quantization (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub md_ym2612_ladder: Option<bool>,
+
+    /// Disable YM2612 9-bit DAC crossover ladder quantization.
+    #[arg(long, default_value_t = false, conflicts_with = "md_ym2612_ladder")]
+    pub no_md_ym2612_ladder: bool,
+
+    /// SMS YM2413 FM Sound Unit mode (`auto` [default], `on`, `off`).
+    #[arg(long)]
+    pub sms_fm_mode: Option<String>,
+
+    /// Enable or disable SMS/GG VDP hardware sprite-per-line limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub sms_sprite_limit: Option<bool>,
+
+    /// Disable SMS/GG VDP hardware sprite-per-line limit.
+    #[arg(long, default_value_t = false, conflicts_with = "sms_sprite_limit")]
+    pub no_sms_sprite_limit: bool,
+
+    /// Enable or disable Game Gear backlit TFT LCD color correction (`true`/`false`; defaults to `true`).
+    #[arg(
+        long,
+        visible_alias = "gg-lcd-correction",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub sms_gg_lcd_cc: Option<bool>,
+
+    /// Disable Game Gear backlit TFT LCD color correction (emit raw 12-bit CRAM colors).
+    #[arg(
+        long,
+        visible_alias = "no-gg-lcd-correction",
+        default_value_t = false,
+        conflicts_with = "sms_gg_lcd_cc"
+    )]
+    pub no_sms_gg_lcd_cc: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -1002,6 +1188,64 @@ pub struct TuiArgs {
     #[arg(long)]
     pub pc88_disk2_index: Option<usize>,
 
+    /// Mega Drive controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    #[arg(long)]
+    pub md_pad_mode: Option<String>,
+
+    /// Mega Drive Interlace Mode 2 deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub md_deinterlace: Option<String>,
+
+    /// Enable Mega Drive horizontal composite/dither pseudo-transparency blending.
+    #[arg(long, default_value_t = false)]
+    pub md_composite_blend: bool,
+
+    /// Enable or disable authentic YM7101 per-scanline sprite limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub md_sprite_limit: Option<bool>,
+
+    /// Disable authentic YM7101 per-scanline sprite limit.
+    #[arg(long, default_value_t = false, conflicts_with = "md_sprite_limit")]
+    pub no_md_sprite_limit: bool,
+
+    /// Enable or disable YM2612 9-bit DAC crossover ladder quantization (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub md_ym2612_ladder: Option<bool>,
+
+    /// Disable YM2612 9-bit DAC crossover ladder quantization.
+    #[arg(long, default_value_t = false, conflicts_with = "md_ym2612_ladder")]
+    pub no_md_ym2612_ladder: bool,
+
+    /// SMS YM2413 FM Sound Unit mode (`auto` [default], `on`, `off`).
+    #[arg(long)]
+    pub sms_fm_mode: Option<String>,
+
+    /// Enable or disable SMS/GG VDP hardware sprite-per-line limit (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub sms_sprite_limit: Option<bool>,
+
+    /// Disable SMS/GG VDP hardware sprite-per-line limit.
+    #[arg(long, default_value_t = false, conflicts_with = "sms_sprite_limit")]
+    pub no_sms_sprite_limit: bool,
+
+    /// Enable or disable Game Gear backlit TFT LCD color correction (`true`/`false`; defaults to `true`).
+    #[arg(
+        long,
+        visible_alias = "gg-lcd-correction",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub sms_gg_lcd_cc: Option<bool>,
+
+    /// Disable Game Gear backlit TFT LCD color correction (emit raw 12-bit CRAM colors).
+    #[arg(
+        long,
+        visible_alias = "no-gg-lcd-correction",
+        default_value_t = false,
+        conflicts_with = "sms_gg_lcd_cc"
+    )]
+    pub no_sms_gg_lcd_cc: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -1146,6 +1390,16 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         Some(SystemId::Gb)
     } else if ext.eq_ignore_ascii_case("pce") || ext.eq_ignore_ascii_case("sgx") {
         Some(SystemId::Pce)
+    } else if ext.eq_ignore_ascii_case("md")
+        || ext.eq_ignore_ascii_case("gen")
+        || ext.eq_ignore_ascii_case("smd")
+    {
+        Some(SystemId::Md)
+    } else if ext.eq_ignore_ascii_case("sms")
+        || ext.eq_ignore_ascii_case("gg")
+        || ext.eq_ignore_ascii_case("sg")
+    {
+        Some(SystemId::Sms)
     } else {
         None
     }
@@ -1184,7 +1438,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg)",
     )))
 }
 
@@ -1486,6 +1740,20 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((slot_id, path));
+        } else if matches!(system, SystemId::Md | SystemId::Sms)
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("srm")
+                    || e.eq_ignore_ascii_case("sav")
+                    || e.eq_ignore_ascii_case("eep")
+            })
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
         } else {
             return Err(CliError::InvalidArgument(format!(
                 "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
@@ -2713,5 +2981,140 @@ mod tests {
         assert_eq!(pc88_tui.profile.as_deref(), Some("pc8801mk2sr"));
         assert_eq!(pc88_tui.pc88_mode.as_deref(), Some("v1s"));
         assert!(pc88_tui.pc88_scanlines);
+    }
+
+    #[test]
+    fn infers_md_and_sms_systems_and_parses_flags() {
+        for sample in [
+            "sonic.md",
+            "SONIC.MD",
+            "genesis.gen",
+            "GENESIS.GEN",
+            "copier.smd",
+            "COPIER.SMD",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Md),
+                "expected SystemId::Md for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Md
+            );
+        }
+
+        for sample in [
+            "alex.sms",
+            "ALEX.SMS",
+            "portable.gg",
+            "PORTABLE.GG",
+            "classic.sg",
+            "CLASSIC.SG",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Sms),
+                "expected SystemId::Sms for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Sms
+            );
+        }
+
+        let md_cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "game.md",
+            "--save",
+            "game.srm",
+            "--region",
+            "pal",
+            "--md-pad-mode",
+            "3-button",
+            "--md-deinterlace",
+            "bob",
+            "--md-composite-blend",
+            "--no-md-sprite-limit",
+            "--no-md-ym2612-ladder",
+            "--frames",
+            "10",
+        ])
+        .unwrap();
+        let Command::Run(md_run) = md_cli.command else {
+            panic!("expected Run");
+        };
+        assert!(md_run.system.is_none());
+        assert_eq!(md_run.md_pad_mode.as_deref(), Some("3-button"));
+        assert_eq!(md_run.md_deinterlace.as_deref(), Some("bob"));
+        assert!(md_run.md_composite_blend);
+        assert_eq!(
+            resolve_bool_override(md_run.md_sprite_limit, md_run.no_md_sprite_limit),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_override(md_run.md_ym2612_ladder, md_run.no_md_ym2612_ladder),
+            Some(false)
+        );
+        let (p_md, e_md) = collect_all_media_slots(
+            SystemId::Md,
+            &md_run.media,
+            md_run.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_md, Some(PathBuf::from("game.md")));
+        assert_eq!(e_md, vec![(1, PathBuf::from("game.srm"))]);
+
+        let sms_cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.gg",
+            "--media",
+            "save.eep",
+            "--profile",
+            "game-gear",
+            "--firmware",
+            "gg-bios=gg.bin",
+            "--sms-fm-mode",
+            "on",
+            "--no-sms-sprite-limit",
+            "--no-gg-lcd-correction",
+            "--frames",
+            "10",
+        ])
+        .unwrap();
+        let Command::Run(sms_run) = sms_cli.command else {
+            panic!("expected Run");
+        };
+        assert!(sms_run.system.is_none());
+        assert_eq!(sms_run.profile.as_deref(), Some("game-gear"));
+        assert_eq!(sms_run.sms_fm_mode.as_deref(), Some("on"));
+        assert_eq!(
+            resolve_bool_override(sms_run.sms_sprite_limit, sms_run.no_sms_sprite_limit),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_override(sms_run.sms_gg_lcd_cc, sms_run.no_sms_gg_lcd_cc),
+            Some(false)
+        );
+        let (p_sms, e_sms) = collect_all_media_slots(
+            SystemId::Sms,
+            &sms_run.media,
+            sms_run.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_sms, Some(PathBuf::from("demo.gg")));
+        assert_eq!(e_sms, vec![(1, PathBuf::from("save.eep"))]);
     }
 }

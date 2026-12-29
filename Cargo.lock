@@ -1523,6 +1523,7 @@ dependencies = [
  "wasmulator-core-api",
  "wasmulator-gb",
  "wasmulator-gba",
+ "wasmulator-md",
  "wasmulator-msx",
  "wasmulator-nds",
  "wasmulator-nes",
@@ -1531,6 +1532,7 @@ dependencies = [
  "wasmulator-psp",
  "wasmulator-psx",
  "wasmulator-runtime-common",
+ "wasmulator-sms",
  "wasmulator-snes",
 ]
 

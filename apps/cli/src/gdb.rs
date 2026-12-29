@@ -130,7 +130,9 @@ fn read_cpu_memory_for_cpu(
     if cpu_id == 1 {
         let regions = inspector.memory_regions();
         if let Some(r) = regions.iter().find(|r| {
-            (r.name.eq_ignore_ascii_case("arm7_bus") || r.name.eq_ignore_ascii_case("sub_ram"))
+            (r.name.eq_ignore_ascii_case("arm7_bus")
+                || r.name.eq_ignore_ascii_case("sub_ram")
+                || r.name.eq_ignore_ascii_case("z80_ram"))
                 && addr >= r.base_addr
                 && addr < r.base_addr.saturating_add(r.size)
         }) {
@@ -172,7 +174,9 @@ fn write_cpu_memory_for_cpu(
     }
     if cpu_id == 1 {
         if let Some(r) = regions.iter().find(|r| {
-            (r.name.eq_ignore_ascii_case("arm7_bus") || r.name.eq_ignore_ascii_case("sub_ram"))
+            (r.name.eq_ignore_ascii_case("arm7_bus")
+                || r.name.eq_ignore_ascii_case("sub_ram")
+                || r.name.eq_ignore_ascii_case("z80_ram"))
                 && addr >= r.base_addr
                 && addr < r.base_addr.saturating_add(r.size)
         }) {
@@ -186,6 +190,7 @@ fn write_cpu_memory_for_cpu(
             || n == "bus"
             || n == "bus24"
             || n == "bus_main"
+            || n == "bus_68k"
             || n == "arm9_bus"
             || n == "system"
             || n == "slots")
@@ -429,46 +434,44 @@ pub const HUC6280_GDB_REGS: &[(&str, u8)] = &[
     ("IRQ_REQ", 8),
 ];
 
+/// Canonical GDB Remote Serial Protocol Motorola 68000 32-bit big-endian register mapping (`SystemId::Md`, cpu 0):
+/// `d0..d7, a0..a7, sr, pc` = 18 × 32-bit = 72 bytes (144 hex chars).
+/// Tuple layout: `(gdb_name, inspector_name, bits)`.
+pub const M68K_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("d0", "D0", 32),
+    ("d1", "D1", 32),
+    ("d2", "D2", 32),
+    ("d3", "D3", 32),
+    ("d4", "D4", 32),
+    ("d5", "D5", 32),
+    ("d6", "D6", 32),
+    ("d7", "D7", 32),
+    ("a0", "A0", 32),
+    ("a1", "A1", 32),
+    ("a2", "A2", 32),
+    ("a3", "A3", 32),
+    ("a4", "A4", 32),
+    ("a5", "A5", 32),
+    ("a6", "A6", 32),
+    ("a7", "A7", 32),
+    ("sr", "SR", 32),
+    ("pc", "PC", 32),
+];
+
+/// Returns `true` when the active GDB target CPU encodes register packets in big-endian byte order.
+#[inline]
+const fn gdb_is_big_endian(system: SystemId, selected_cpu: u8) -> bool {
+    matches!(system, SystemId::Md) && selected_cpu == 0
+}
+
 /// Resolves the ordered `(gdb_name, inspector_name, bits, value)` GDB RSP register list for `system`.
 fn gdb_register_entries(
     system: SystemId,
+    selected_cpu: u8,
     regs: &[RegisterEntry],
 ) -> Vec<(String, String, u8, u32)> {
-    match system {
-        SystemId::Msx | SystemId::Pc88 => Z80_GDB_REGS
-            .iter()
-            .map(|&(name, bits)| {
-                let value = regs
-                    .iter()
-                    .find(|r| r.name.eq_ignore_ascii_case(name))
-                    .map(|r| r.value)
-                    .unwrap_or(0);
-                (name.to_string(), name.to_string(), bits, value)
-            })
-            .collect(),
-        SystemId::Snes => W65816_GDB_REGS
-            .iter()
-            .map(|&(name, bits)| {
-                let value = regs
-                    .iter()
-                    .find(|r| r.name.eq_ignore_ascii_case(name))
-                    .map(|r| r.value)
-                    .unwrap_or(0);
-                (name.to_string(), name.to_string(), bits, value)
-            })
-            .collect(),
-        SystemId::Nds | SystemId::Gba => ARM32_GDB_REGS
-            .iter()
-            .map(|&(name, bits)| {
-                let value = regs
-                    .iter()
-                    .find(|r| r.name.eq_ignore_ascii_case(name))
-                    .map(|r| r.value)
-                    .unwrap_or(0);
-                (name.to_string(), name.to_string(), bits, value)
-            })
-            .collect(),
-        SystemId::Psp => MIPS32_GDB_REGS
+    match (system, selected_cpu) {
+        (SystemId::Md, 0) => M68K_GDB_REGS
             .iter()
             .map(|&(gdb_name, insp_name, bits)| {
                 let value = regs
@@ -479,18 +482,7 @@ fn gdb_register_entries(
                 (gdb_name.to_string(), insp_name.to_string(), bits, value)
             })
             .collect(),
-        SystemId::Psx => MIPS_R3000A_GDB_REGS
-            .iter()
-            .map(|&(gdb_name, insp_name, bits)| {
-                let value = regs
-                    .iter()
-                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
-                    .map(|r| r.value)
-                    .unwrap_or(0);
-                (gdb_name.to_string(), insp_name.to_string(), bits, value)
-            })
-            .collect(),
-        SystemId::Gb => SM83_GDB_REGS
+        (SystemId::Msx | SystemId::Pc88 | SystemId::Sms, _) | (SystemId::Md, 1) => Z80_GDB_REGS
             .iter()
             .map(|&(name, bits)| {
                 let value = regs
@@ -501,7 +493,62 @@ fn gdb_register_entries(
                 (name.to_string(), name.to_string(), bits, value)
             })
             .collect(),
-        SystemId::Pce => HUC6280_GDB_REGS
+        (SystemId::Snes, _) => W65816_GDB_REGS
+            .iter()
+            .map(|&(name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (name.to_string(), name.to_string(), bits, value)
+            })
+            .collect(),
+        (SystemId::Nds | SystemId::Gba, _) => ARM32_GDB_REGS
+            .iter()
+            .map(|&(name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (name.to_string(), name.to_string(), bits, value)
+            })
+            .collect(),
+        (SystemId::Psp, _) => MIPS32_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
+        (SystemId::Psx, _) => MIPS_R3000A_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
+        (SystemId::Gb, _) => SM83_GDB_REGS
+            .iter()
+            .map(|&(name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (name.to_string(), name.to_string(), bits, value)
+            })
+            .collect(),
+        (SystemId::Pce, _) => HUC6280_GDB_REGS
             .iter()
             .map(|&(name, bits)| {
                 let value = regs
@@ -520,7 +567,11 @@ fn gdb_register_entries(
 }
 
 /// Generates a clean-room GDB `target.xml` register description matching `gdb_register_entries`.
-fn build_target_xml(system: SystemId, entries: &[(String, String, u8, u32)]) -> String {
+fn build_target_xml(
+    system: SystemId,
+    selected_cpu: u8,
+    entries: &[(String, String, u8, u32)],
+) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target version=\"1.0\">",
     );
@@ -567,17 +618,20 @@ fn build_target_xml(system: SystemId, entries: &[(String, String, u8, u32)]) -> 
         xml.push_str("</feature></target>");
         return xml;
     }
-    match system {
-        SystemId::Msx | SystemId::Gb | SystemId::Pc88 => {
+    match (system, selected_cpu) {
+        (SystemId::Md, 0) => xml.push_str("<architecture>m68k</architecture>"),
+        (SystemId::Msx | SystemId::Gb | SystemId::Pc88 | SystemId::Sms, _) | (SystemId::Md, 1) => {
             xml.push_str("<architecture>z80</architecture>")
         }
-        SystemId::Snes => xml.push_str("<architecture>w65816</architecture>"),
-        SystemId::Nds | SystemId::Gba => xml.push_str("<architecture>arm</architecture>"),
-        SystemId::Pce => xml.push_str("<architecture>huc6280</architecture>"),
+        (SystemId::Snes, _) => xml.push_str("<architecture>w65816</architecture>"),
+        (SystemId::Nds | SystemId::Gba, _) => xml.push_str("<architecture>arm</architecture>"),
+        (SystemId::Pce, _) => xml.push_str("<architecture>huc6280</architecture>"),
         _ => {}
     }
     let feature_name = if matches!(system, SystemId::Nds | SystemId::Gba) {
         "org.gnu.gdb.arm.core"
+    } else if system == SystemId::Md && selected_cpu == 0 {
+        "org.gnu.gdb.m68k.core"
     } else {
         "org.wasmulator.cpu"
     };
@@ -586,7 +640,7 @@ fn build_target_xml(system: SystemId, entries: &[(String, String, u8, u32)]) -> 
         let lower = name.to_ascii_lowercase().replace('\'', "_alt");
         let type_attr = if lower == "pc" {
             " type=\"code_ptr\""
-        } else if lower == "sp" || lower == "s" {
+        } else if lower == "sp" || lower == "s" || lower == "a7" {
             " type=\"data_ptr\""
         } else {
             ""
@@ -663,8 +717,12 @@ impl GdbSession {
             ) else {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
-            let entries = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
-            let xml = build_target_xml(system, &entries);
+            let entries = gdb_register_entries(
+                system,
+                self.selected_cpu,
+                &insp.read_registers(self.selected_cpu),
+            );
+            let xml = build_target_xml(system, self.selected_cpu, &entries);
             let bytes = xml.as_bytes();
             if offset >= bytes.len() {
                 return Ok(RspAction::Reply(String::from("l")));
@@ -734,12 +792,22 @@ impl GdbSession {
             let Some(insp) = machine.inspector() else {
                 return Ok(RspAction::Reply(String::from("E01")));
             };
-            let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
+            let is_be = gdb_is_big_endian(system, self.selected_cpu);
+            let regs = gdb_register_entries(
+                system,
+                self.selected_cpu,
+                &insp.read_registers(self.selected_cpu),
+            );
             let mut hex = String::new();
             for (_gdb_name, _insp_name, bits, value) in regs {
                 let nbytes = ((bits as usize).max(8)).div_ceil(8).min(4);
-                let le = value.to_le_bytes();
-                hex.push_str(&bytes_to_hex_lower(&le[..nbytes]));
+                if is_be {
+                    let be = value.to_be_bytes();
+                    hex.push_str(&bytes_to_hex_lower(&be[4 - nbytes..]));
+                } else {
+                    let le = value.to_le_bytes();
+                    hex.push_str(&bytes_to_hex_lower(&le[..nbytes]));
+                }
             }
             return Ok(RspAction::Reply(hex));
         }
@@ -754,16 +822,27 @@ impl GdbSession {
                 Ok(b) => b,
                 Err(_) => return Ok(RspAction::Reply(String::from("E02"))),
             };
-            let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
+            let is_be = gdb_is_big_endian(system, self.selected_cpu);
+            let regs = gdb_register_entries(
+                system,
+                self.selected_cpu,
+                &insp.read_registers(self.selected_cpu),
+            );
             let mut offset = 0usize;
             for (_gdb_name, insp_name, bits, _) in regs {
                 let nbytes = ((bits as usize).max(8)).div_ceil(8).min(4);
                 if offset + nbytes > bytes.len() {
                     break;
                 }
-                let mut val_bytes = [0u8; 4];
-                val_bytes[..nbytes].copy_from_slice(&bytes[offset..offset + nbytes]);
-                let val = u32::from_le_bytes(val_bytes);
+                let val = if is_be {
+                    let mut val_bytes = [0u8; 4];
+                    val_bytes[4 - nbytes..].copy_from_slice(&bytes[offset..offset + nbytes]);
+                    u32::from_be_bytes(val_bytes)
+                } else {
+                    let mut val_bytes = [0u8; 4];
+                    val_bytes[..nbytes].copy_from_slice(&bytes[offset..offset + nbytes]);
+                    u32::from_le_bytes(val_bytes)
+                };
                 insp.write_register(self.selected_cpu, &insp_name, val);
                 offset += nbytes;
             }
@@ -779,9 +858,18 @@ impl GdbSession {
             let Ok(idx) = usize::from_str_radix(idx_hex, 16) else {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
-            let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
+            let is_be = gdb_is_big_endian(system, self.selected_cpu);
+            let regs = gdb_register_entries(
+                system,
+                self.selected_cpu,
+                &insp.read_registers(self.selected_cpu),
+            );
             if let Some((_, _, bits, value)) = regs.get(idx) {
                 let nbytes = ((*bits as usize).max(8)).div_ceil(8).min(4);
+                if is_be {
+                    let be = value.to_be_bytes();
+                    return Ok(RspAction::Reply(bytes_to_hex_lower(&be[4 - nbytes..])));
+                }
                 let le = value.to_le_bytes();
                 return Ok(RspAction::Reply(bytes_to_hex_lower(&le[..nbytes])));
             }
@@ -803,12 +891,23 @@ impl GdbSession {
             let Ok(bytes) = hex_to_bytes(val_hex) else {
                 return Ok(RspAction::Reply(String::from("E02")));
             };
-            let regs = gdb_register_entries(system, &insp.read_registers(self.selected_cpu));
+            let is_be = gdb_is_big_endian(system, self.selected_cpu);
+            let regs = gdb_register_entries(
+                system,
+                self.selected_cpu,
+                &insp.read_registers(self.selected_cpu),
+            );
             if let Some((_, insp_name, _, _)) = regs.get(idx) {
-                let mut le = [0u8; 4];
                 let n = bytes.len().min(4);
-                le[..n].copy_from_slice(&bytes[..n]);
-                let val = u32::from_le_bytes(le);
+                let val = if is_be {
+                    let mut be = [0u8; 4];
+                    be[4 - n..].copy_from_slice(&bytes[bytes.len() - n..]);
+                    u32::from_be_bytes(be)
+                } else {
+                    let mut le = [0u8; 4];
+                    le[..n].copy_from_slice(&bytes[..n]);
+                    u32::from_le_bytes(le)
+                };
                 if insp.write_register(self.selected_cpu, insp_name, val) {
                     return Ok(RspAction::Reply(String::from("OK")));
                 }
@@ -871,7 +970,8 @@ impl GdbSession {
                         if matches!(
                             system,
                             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
-                        ) {
+                        ) || (system == SystemId::Md && self.selected_cpu == 0)
+                        {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
                             if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
@@ -904,7 +1004,8 @@ impl GdbSession {
                         if matches!(
                             system,
                             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
-                        ) {
+                        ) || (system == SystemId::Md && self.selected_cpu == 0)
+                        {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
                             if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
@@ -1167,7 +1268,10 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
             ) || addr > 0x00FF_FFFF
             {
                 8
-            } else if sys_id == SystemId::Snes || addr > 0xFFFF {
+            } else if sys_id == SystemId::Snes
+                || (sys_id == SystemId::Md && selected_cpu == 0)
+                || addr > 0xFFFF
+            {
                 6
             } else {
                 4
@@ -1190,6 +1294,9 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                     match (sys_id, cid) {
                         (SystemId::Pc88, 0) => "Main Z80",
                         (SystemId::Pc88, 1) => "Sub Z80 (FDD)",
+                        (SystemId::Md, 0) => "M68000",
+                        (SystemId::Md, 1) => "Z80 (Sound)",
+                        (SystemId::Sms, _) => "Z80",
                         (SystemId::Nds, 0) => "ARM946E-S",
                         (SystemId::Nds, 1) => "ARM7TDMI",
                         (SystemId::Snes, 0) => "65C816",
@@ -1198,9 +1305,13 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                     }
                 };
                 if let Some(arg) = tokens.get(1) {
-                    let parsed = if sys_id == SystemId::Pc88 && arg.eq_ignore_ascii_case("main") {
+                    let parsed = if matches!(sys_id, SystemId::Pc88 | SystemId::Md)
+                        && (arg.eq_ignore_ascii_case("main") || arg.eq_ignore_ascii_case("m68k"))
+                    {
                         Ok(0u8)
-                    } else if sys_id == SystemId::Pc88 && arg.eq_ignore_ascii_case("sub") {
+                    } else if matches!(sys_id, SystemId::Pc88 | SystemId::Md)
+                        && (arg.eq_ignore_ascii_case("sub") || arg.eq_ignore_ascii_case("z80"))
+                    {
                         Ok(1u8)
                     } else {
                         arg.parse::<u8>()
@@ -1552,6 +1663,14 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         pc88_scanlines: args.pc88_scanlines,
         pc88_disk_index: args.pc88_disk_index,
         pc88_disk2_index: args.pc88_disk2_index,
+        md_pad_mode: args.md_pad_mode.clone(),
+        md_deinterlace: args.md_deinterlace.clone(),
+        md_composite_blend: args.md_composite_blend,
+        md_sprite_limit: resolve_bool_override(args.md_sprite_limit, args.no_md_sprite_limit),
+        md_ym2612_ladder: resolve_bool_override(args.md_ym2612_ladder, args.no_md_ym2612_ladder),
+        sms_fm_mode: args.sms_fm_mode.clone(),
+        sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
+        sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -2545,5 +2664,216 @@ mod tests {
         let mut out = Vec::new();
         serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
         assert_eq!(machine.main_cpu().pc, 0xC000);
+    }
+
+    #[cfg(feature = "sys-md")]
+    #[test]
+    fn gdb_session_handles_m68k_big_endian_md_registers_xml_mem_and_breakpoints() {
+        use wasmulator_md::{build_synthetic_smoke_rom, MdMachine};
+
+        let mut machine = MdMachine::new();
+        machine
+            .load_cartridge_bytes(&build_synthetic_smoke_rom())
+            .unwrap();
+        let mut session = GdbSession::new();
+
+        // qfThreadInfo advertises both M68000 (thread 1) and Z80 Sound Sub-CPU (thread 2)
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1,2"))
+        );
+
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,2000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>m68k</architecture>"));
+        assert!(xml.contains("org.gnu.gdb.m68k.core"));
+        for reg in [
+            "name=\"d0\" bitsize=\"32\" regnum=\"0\"",
+            "name=\"d7\" bitsize=\"32\" regnum=\"7\"",
+            "name=\"a0\" bitsize=\"32\" regnum=\"8\"",
+            "name=\"a7\" bitsize=\"32\" regnum=\"15\" type=\"data_ptr\"",
+            "name=\"sr\" bitsize=\"32\" regnum=\"16\"",
+            "name=\"pc\" bitsize=\"32\" regnum=\"17\" type=\"code_ptr\"",
+        ] {
+            assert!(xml.contains(reg), "MD target.xml missing {reg}");
+        }
+
+        // `g` returns 18 * 4 = 72 bytes = 144 hex chars (32-bit big-endian!)
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 144);
+        // Entry PC = 0x0000_0200 big-endian -> "00000200"
+        assert_eq!(
+            session.handle_command(&mut machine, "p11").unwrap(),
+            RspAction::Reply(String::from("00000200"))
+        );
+        // Initial SSP (A7, reg 15 = 0xf) = 0x00FF_FE00 big-endian -> "00fffe00"
+        assert_eq!(
+            session.handle_command(&mut machine, "pf").unwrap(),
+            RspAction::Reply(String::from("00fffe00"))
+        );
+
+        // Big-endian write/read of D0 (`P0=12345678`) and SR (`P10=00002700`)
+        assert_eq!(
+            session.handle_command(&mut machine, "P0=12345678").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.m68k().d[0], 0x1234_5678);
+        assert_eq!(
+            session.handle_command(&mut machine, "p0").unwrap(),
+            RspAction::Reply(String::from("12345678"))
+        );
+
+        // 24-bit BUS_68K read of ROM vector ($000000..$000007 = SSP + PC) and WRAM R/W at $FF0080
+        assert_eq!(
+            session.handle_command(&mut machine, "m0,8").unwrap(),
+            RspAction::Reply(String::from("00fffe0000000200"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "Mff0080,4:cafebabe")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "mff0080,4").unwrap(),
+            RspAction::Reply(String::from("cafebabe"))
+        );
+
+        // Switch to Z80 Sound Sub-CPU (`Hg2`): advertises Z80 target.xml and Z80 RAM R/W
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg2").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let RspAction::Reply(z_xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,2000")
+            .unwrap()
+        else {
+            panic!("expected Z80 target.xml reply");
+        };
+        assert!(z_xml.contains("<architecture>z80</architecture>"));
+        assert_eq!(
+            session.handle_command(&mut machine, "M10,2:beef").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m10,2").unwrap(),
+            RspAction::Reply(String::from("beef"))
+        );
+
+        // Switch back to M68000 (`Hg1`), step 1 instruction (10-byte MOVE.L -> PC = 0x00020A), hit BP
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.m68k().pc, 0x0000_020A);
+
+        assert_eq!(
+            session.handle_command(&mut machine, "Z0,000210,2").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let mut wire = Vec::new();
+        for cmd in ["c", "p11", "z0,000210,2", "D"] {
+            wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+        let mut reader = Cursor::new(wire);
+        let mut out = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
+        assert_eq!(machine.m68k().pc, 0x0000_0210);
+    }
+
+    #[cfg(feature = "sys-sms")]
+    #[test]
+    fn gdb_session_handles_z80_sms_registers_xml_mem_and_breakpoints() {
+        use wasmulator_sms::{build_synthetic_sms_smoke_rom, SmsMachine};
+
+        let mut machine = SmsMachine::new();
+        machine
+            .load_rom_bytes(&build_synthetic_sms_smoke_rom())
+            .unwrap();
+        let mut session = GdbSession::new();
+
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1"))
+        );
+
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,1000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>z80</architecture>"));
+        assert!(xml.contains("name=\"af\" bitsize=\"16\""));
+        assert!(xml.contains("name=\"pc\" bitsize=\"16\""));
+
+        // `g` returns 31 bytes = 62 hex chars (matching MSX/PC-88 Z80 RSP layout)
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 62);
+
+        // PC = $0000 LE; write IX = 0x1234 (`P6=3412`) and read back
+        assert_eq!(
+            session.handle_command(&mut machine, "p5").unwrap(),
+            RspAction::Reply(String::from("0000"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "P6=3412").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(machine.cpu().ix, 0x1234);
+
+        // CPU_BUS read of reset vector ($0000: DI = F3, IM 1 = ED 56) & WRAM R/W at $C040
+        assert_eq!(
+            session.handle_command(&mut machine, "m0,3").unwrap(),
+            RspAction::Reply(String::from("f3ed56"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "Mc040,2:beef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "mc040,2").unwrap(),
+            RspAction::Reply(String::from("beef"))
+        );
+
+        // Single-step DI ($0000 -> $0001) then continue to execute breakpoint at $0100
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.cpu().pc, 0x0001);
+
+        assert_eq!(
+            session.handle_command(&mut machine, "Z0,0100,1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let mut wire = Vec::new();
+        for cmd in ["c", "p5", "z0,0100,1", "D"] {
+            wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+        let mut reader = Cursor::new(wire);
+        let mut out = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
+        assert_eq!(machine.cpu().pc, 0x0100);
     }
 }

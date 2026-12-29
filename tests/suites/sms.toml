@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room Sega Master System / Game Gear / SG-1000 verification suite manifest:
+#   wasmulator test-suite --manifest tests/suites/sms.toml [--filter <name>]
+#
+# All cases in this manifest execute against wasmulator-sms's built-in clean-room
+# synthetic Z80 SMS & Game Gear smoke ROMs (`build_synthetic_sms_smoke_rom()` and
+# `build_synthetic_gg_smoke_rom()`) with ZERO proprietary ROMs, BIOS dumps, or
+# unverified external assets committed to Git.
+#
+# Full Tier 1 shared silicon & engine suites (Zilog Z80 `cpu-z80`, SN76489 PSG
+# `sound-sn76489`, YM2413 FM `sound-opll`, Mode 4 + TMS9918A VDP, Sega/Codemasters/
+# Korean/4Pak/SG-1000 mappers, SRAM/93C46 EEPROM, BYO sms-bios/gg-bios, Game Genie/PAR,
+# SaveState/Rewind) run via:
+#   cargo test --release -p wasmulator-cpu-z80 -p wasmulator-sound-sn76489 \
+#     -p wasmulator-sound-opll -p wasmulator-sms
+
+schema_version = 1
+system = "sms"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying Z80+VDP+PSG+YM2413 framebuffer, 48 kHz audio, and guest-only WMLT state
+# - Rewind round-trip determinism (stride=1 4 KiB Dirty-Page XOR+LZ4):
+#   run(N), rewind(K), replay(K) == bit-exact state/frame/audio
+# - Smoke movie (`tests/movies/sms-smoke.wmov.jsonl`, WMOV v2) exercises 2P D-Pad,
+#   Button 1/2, and SMS Pause NMI / Game Gear Start pulses.
+[determinism]
+profile = "sms-ntsc"
+smoke_rom = ""
+smoke_movie = "tests/movies/sms-smoke.wmov.jsonl"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+sms_gg_lcd_cc = true
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# Clean-Room SMS / Game Gear / SG-1000 Profile, FM & Display Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "sms-smoke-ntsc-mode4-120f"
+suite = "sms-clean-room"
+category = "boot"
+profile = "sms-ntsc"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+frames = 120
+required = true
+description = "SMS Export NTSC (59.92 Hz) Mode 4 256x192 VINT/HINT parallax + PSG + SRAM smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "sms-smoke-pal-50hz-120f"
+suite = "sms-clean-room"
+category = "timing"
+profile = "sms-pal"
+sms_fm_mode = "off"
+sms_sprite_limit = true
+frames = 120
+required = true
+description = "SMS Export PAL (49.70 Hz, 313 lines) Mode 4 + PSG-only DRC timing smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "sms-smoke-japan-ym2413-fm-120f"
+suite = "sms-clean-room"
+category = "audio"
+profile = "sms-japan-fm"
+sms_fm_mode = "on"
+sms_sprite_limit = false
+frames = 120
+required = true
+description = "SMS Japan / Mark III + YM2413 FM Sound Unit ($F0-$F2) + sprite-limit-off smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "gg-smoke-160x144-lcd-cc-120f"
+suite = "sms-clean-room"
+category = "game-gear"
+profile = "game-gear"
+sms_fm_mode = "off"
+sms_sprite_limit = true
+sms_gg_lcd_cc = true
+frames = 120
+required = true
+description = "Game Gear 160x144 centered viewport, 12-bit CRAM LCD color correction & $06 stereo PSG smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "gg-smoke-160x144-raw-120f"
+suite = "sms-clean-room"
+category = "game-gear"
+profile = "game-gear"
+sms_fm_mode = "off"
+sms_sprite_limit = true
+sms_gg_lcd_cc = false
+frames = 120
+required = true
+description = "Game Gear 160x144 raw 12-bit CRAM (color correction disabled) smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "sg1000-smoke-tms9918a-120f"
+suite = "sms-clean-room"
+category = "sg1000"
+profile = "sg1000"
+sms_fm_mode = "off"
+sms_sprite_limit = true
+frames = 120
+required = true
+description = "SG-1000 legacy TMS9918A + 1 KiB mirrored WRAM + TI SN76489 profile smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

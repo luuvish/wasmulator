@@ -185,6 +185,47 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[11] & 0xFF,
             rec.flags & 0xFF,
         ),
+        SystemId::Md => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:06X}\",\"op\":\"0x{:04X}\",\"regs\":{{\"d0\":\"0x{:08X}\",\"d1\":\"0x{:08X}\",\"d2\":\"0x{:08X}\",\"d3\":\"0x{:08X}\",\"d4\":\"0x{:08X}\",\"d5\":\"0x{:08X}\",\"d6\":\"0x{:08X}\",\"d7\":\"0x{:08X}\",\"a0\":\"0x{:08X}\",\"a1\":\"0x{:08X}\",\"a2\":\"0x{:08X}\",\"a3\":\"0x{:08X}\",\"a4\":\"0x{:08X}\",\"a5\":\"0x{:08X}\",\"a6\":\"0x{:08X}\",\"a7\":\"0x{:08X}\"}},\"flags\":\"0x{:04X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0x00FF_FFFF,
+            rec.opcode & 0xFFFF,
+            rec.regs[0],
+            rec.regs[1],
+            rec.regs[2],
+            rec.regs[3],
+            rec.regs[4],
+            rec.regs[5],
+            rec.regs[6],
+            rec.regs[7],
+            rec.regs[8],
+            rec.regs[9],
+            rec.regs[10],
+            rec.regs[11],
+            rec.regs[12],
+            rec.regs[13],
+            rec.regs[14],
+            rec.regs[15],
+            rec.flags & 0xFFFF,
+        ),
+        SystemId::Sms => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"af\":\"0x{:04X}\",\"bc\":\"0x{:04X}\",\"de\":\"0x{:04X}\",\"hl\":\"0x{:04X}\",\"ix\":\"0x{:04X}\",\"iy\":\"0x{:04X}\",\"sp\":\"0x{:04X}\",\"i\":\"0x{:02X}\",\"r\":\"0x{:02X}\"}},\"flags\":\"0x{:02X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0xFFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFFFF,
+            rec.regs[1] & 0xFFFF,
+            rec.regs[2] & 0xFFFF,
+            rec.regs[3] & 0xFFFF,
+            rec.regs[4] & 0xFFFF,
+            rec.regs[5] & 0xFFFF,
+            rec.regs[6] & 0xFFFF,
+            rec.regs[7] & 0xFF,
+            rec.regs[8] & 0xFF,
+            rec.flags & 0xFF,
+        ),
         _ => {
             let mut regs_json = String::from("{");
             for (i, &v) in rec.regs.iter().enumerate() {
@@ -321,6 +362,14 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         pc88_scanlines: args.pc88_scanlines,
         pc88_disk_index: args.pc88_disk_index,
         pc88_disk2_index: args.pc88_disk2_index,
+        md_pad_mode: args.md_pad_mode.clone(),
+        md_deinterlace: args.md_deinterlace.clone(),
+        md_composite_blend: args.md_composite_blend,
+        md_sprite_limit: resolve_bool_override(args.md_sprite_limit, args.no_md_sprite_limit),
+        md_ym2612_ladder: resolve_bool_override(args.md_ym2612_ladder, args.no_md_ym2612_ladder),
+        sms_fm_mode: args.sms_fm_mode.clone(),
+        sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
+        sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -462,10 +511,12 @@ pub fn run_machine(
             const MAX_PSP_TRACE_STEPS_PER_FRAME: u32 = 16_384;
             const MAX_PSX_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_PCE_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_MD_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
                 SystemId::Pce => MAX_PCE_TRACE_STEPS_PER_FRAME,
+                SystemId::Md => MAX_MD_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -516,9 +567,13 @@ pub fn run_machine(
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
             }
-            // PSP, PSX, and PCE `step_instruction` do not trigger VBlank/audio/video presentation;
+            // PSP, PSX, PCE, and MD `step_instruction` do not trigger VBlank/audio/video presentation;
             // finish the frame via `run_frame` after instruction tracing completes.
-            if matches!(system, SystemId::Psp | SystemId::Psx | SystemId::Pce) && !completed {
+            if matches!(
+                system,
+                SystemId::Psp | SystemId::Psx | SystemId::Pce | SystemId::Md
+            ) && !completed
+            {
                 let stats = if capture_audio {
                     run_frame_with_context(
                         machine,

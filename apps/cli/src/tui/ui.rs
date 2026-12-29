@@ -301,6 +301,38 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Md {
+        let reg = if app.md_region_label.is_empty() {
+            "NTSC-U"
+        } else {
+            app.md_region_label.as_str()
+        };
+        let pad = if app.md_six_button { "6B" } else { "3B" };
+        let comp = if app.md_composite_blend { "|Comp" } else { "" };
+        let lim = if app.md_sprite_limit { "" } else { "|NoLim" };
+        Span::styled(
+            format!(
+                " CPU:{} [{reg}|{pad}{comp}{lim}] ",
+                app.inspector_cache.cpu_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::Sms {
+        let prof = if app.sms_profile_label.is_empty() {
+            "SMS-NTSC"
+        } else {
+            app.sms_profile_label.as_str()
+        };
+        let fm = if app.sms_fm_mode_label.is_empty() {
+            "Auto"
+        } else {
+            app.sms_fm_mode_label.as_str()
+        };
+        let lim = if app.sms_sprite_limit { "" } else { "|NoLim" };
+        Span::styled(
+            format!(" CPU:Z80 [{prof}|FM:{fm}{lim}] "),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -403,6 +435,8 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_gb = sys == SystemId::Gb;
     let is_psx = sys == SystemId::Psx;
     let is_pce = sys == SystemId::Pce;
+    let is_md = sys == SystemId::Md;
+    let is_sms = sys == SystemId::Sms;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -775,9 +809,76 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
+    if is_md && cache.selected_cpu_id == 0 && !cache.registers.is_empty() {
+        let sr = cache
+            .registers
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("SR"))
+            .map(|r| r.value)
+            .unwrap_or(0);
+        lines.push(Line::from(Span::styled(
+            format!(
+                "68k SR: T:{} S:{} IPL:{} X:{} N:{} Z:{} V:{} C:{}",
+                usize::from((sr & 0x8000) != 0),
+                usize::from((sr & 0x2000) != 0),
+                (sr >> 8) & 7,
+                usize::from((sr & 0x0010) != 0),
+                usize::from((sr & 0x0008) != 0),
+                usize::from((sr & 0x0004) != 0),
+                usize::from((sr & 0x0002) != 0),
+                usize::from((sr & 0x0001) != 0),
+            ),
+            Style::default().fg(Color::LightGreen),
+        )));
+        if !cache.md_z80_registers.is_empty() {
+            let find_z = |name: &str| {
+                cache
+                    .md_z80_registers
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Z80: PC:{:04X} SP:{:04X} AF:{:04X} BC:{:04X} DE:{:04X} HL:{:04X}",
+                    find_z("PC") & 0xFFFF,
+                    find_z("SP") & 0xFFFF,
+                    find_z("AF") & 0xFFFF,
+                    find_z("BC") & 0xFFFF,
+                    find_z("DE") & 0xFFFF,
+                    find_z("HL") & 0xFFFF,
+                ),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+    }
+
+    if is_sms && !cache.registers.is_empty() {
+        let af = cache
+            .registers
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("AF"))
+            .map(|r| r.value)
+            .unwrap_or(0);
+        let f = af & 0xFF;
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Z80 Flags: S:{} Z:{} H:{} P/V:{} N:{} C:{}",
+                usize::from((f & 0x80) != 0),
+                usize::from((f & 0x40) != 0),
+                usize::from((f & 0x10) != 0),
+                usize::from((f & 0x04) != 0),
+                usize::from((f & 0x02) != 0),
+                usize::from((f & 0x01) != 0),
+            ),
+            Style::default().fg(Color::LightCyan),
+        )));
+    }
+
     let addr_w = if is_nds || is_psp || is_gba || is_psx {
         8
-    } else if is_snes && cache.selected_cpu_id != 1 {
+    } else if (is_snes || is_md) && cache.selected_cpu_id != 1 {
         6
     } else {
         4
@@ -953,9 +1054,21 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_psx = sys == SystemId::Psx;
     let is_pce = sys == SystemId::Pce;
     let is_pc88 = sys == SystemId::Pc88;
+    let is_md = sys == SystemId::Md;
+    let is_sms = sys == SystemId::Sms;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
+            v.scanline, v.dot
+        )
+    } else if is_md {
+        format!(
+            " [4] MD VDP / CRAM / YM2612 / PSG (SL:{:03} DOT:{:03}) ",
+            v.scanline, v.dot
+        )
+    } else if is_sms {
+        format!(
+            " [4] SMS/GG VDP / CRAM / PSG / YM2413 (SL:{:03} DOT:{:03}) ",
             v.scanline, v.dot
         )
     } else if is_pc88 {
@@ -1095,6 +1208,46 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             lines.push(Line::from(Span::styled(
                 format!("FDD : {sto}"),
                 Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
+    // Mega Drive YM7101 VDP, YM2612 FM, SN76489 PSG, and Z80 Sound Bus telemetry
+    if is_md {
+        if let Some(vdp) = &app.inspector_cache.md_vdp_summary {
+            lines.push(Line::from(Span::styled(
+                vdp.clone(),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.md_audio_summary {
+            lines.push(Line::from(Span::styled(
+                aud.clone(),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
+
+    // SMS / Game Gear Mode 4 / TMS9918A VDP, SN76489 PSG, and YM2413 FM Sound Unit telemetry
+    if is_sms {
+        if let Some(vdp) = &app.inspector_cache.sms_vdp_summary {
+            lines.push(Line::from(Span::styled(
+                vdp.clone(),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.sms_audio_summary {
+            lines.push(Line::from(Span::styled(
+                aud.clone(),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
             )));
         }
     }
@@ -1369,12 +1522,14 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
-    // Palette / CGRAM color swatches (2 rows on NES/MSX; up to 4 rows on SNES/NDS/GBA/GB/PCE)
+    // Palette / CGRAM / CRAM color swatches
     if !v.palettes_rgba.is_empty() {
         let pal_label = if is_snes {
             format!("CGRAM ({} colors):", v.palettes_rgba.len())
         } else if is_pce {
             format!("VCE CRAM ({} colors):", v.palettes_rgba.len())
+        } else if is_md || is_sms {
+            format!("CRAM ({} colors):", v.palettes_rgba.len())
         } else {
             format!("Palettes ({}):", v.palettes_rgba.len())
         };
@@ -1382,7 +1537,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             pal_label,
             Style::default().fg(Color::Cyan),
         )));
-        let max_rows = if is_snes || is_nds || is_gba || is_gb || is_pce {
+        let max_rows = if is_snes || is_nds || is_gba || is_gb || is_pce || is_md {
             4
         } else {
             2
@@ -1391,7 +1546,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let mut spans = Vec::with_capacity(chunk.len() + 1);
             spans.push(Span::raw("  "));
             for &rgba in chunk {
-                let (r, g, b) = if is_gb || is_pce {
+                let (r, g, b) = if is_gb || is_pce || is_sms {
                     (
                         (rgba & 0xFF) as u8,
                         ((rgba >> 8) & 0xFF) as u8,
@@ -1471,6 +1626,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_psx = app.machine.descriptor().id == SystemId::Psx;
     let is_pce = app.machine.descriptor().id == SystemId::Pce;
     let is_pc88 = app.machine.descriptor().id == SystemId::Pc88;
+    let is_md = app.machine.descriptor().id == SystemId::Md;
+    let is_sms = app.machine.descriptor().id == SystemId::Sms;
     let hints = if is_pc88 && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [Alt+H]Kana [Alt+C]Caps [Pause/Alt+X]Stop [F12]Copy [Ctrl+C]Quit"
     } else if is_pc88 {
@@ -1495,6 +1652,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z/x/s/Enter]GB-Pad [F6]LCD-CC [F11]DMG-Pal [Space/p]Pause [F5/F9]State [r/R]Rewind [1-4]Panels [?]Help [q]Quit"
     } else if is_pce {
         " [z=I x=II d=III a=IV w=V e=VI s=Sel Ret=Run] [F6]RGB/Comp [F11]16Spr [F12]2B/6B [F5/F9]State [r/R]Rewind [?]Help"
+    } else if is_md {
+        " [z=A x=B e=C d=X a=Y w=Z s=Mode Ret=Start] [F3]68k/Z80 [F6]3B/6B [F11]SprLim [F12]Comp [F5/F9]State [?]Help [q]Quit"
+    } else if is_sms {
+        " [z=Btn1 x=Btn2 Ret=Pause/Start] [F6]FM-Mode [F11]SprLim [F12]GG-CC [Space/p]Pause [F5/F9]State [r/R]Rewind [?]Help"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -1546,6 +1707,10 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
   PC-8801   : Space/Arrows/Enter -> Matrix+Joypad  p/F2=Pause  F3/C=Main/Sub Z80\n\
               F6/Ctrl+K=12x8 KB Capture  F11=Intl/JIS  F12=200-line Scanlines\n\
               F8=Swap/Eject Drive 1  Shift+F8/Alt+8=Drive 2  Ctrl+R/F=Tape\n\
+  Mega Drive: Z=A  X=B  E=C  D=X  A=Y  W=Z  S=Mode  Enter=Start  F3/C=68k/Z80\n\
+              F6=3-Button/6-Button  F11=VDP Sprite Limit  F12=Composite Blend\n\
+  SMS / GG  : Z=Button 1  X=Button 2  Enter=Pause/Start\n\
+              F6=YM2413 FM (Auto/On/Off)  F11=Sprite Limit  F12=GG LCD Correction\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\

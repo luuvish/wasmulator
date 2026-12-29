@@ -31,7 +31,8 @@ use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{
-    mount_launch_assets, psp_media_slots, psx_media_slots, MachineFactory, MachineLaunchConfig,
+    md_media_slots, mount_launch_assets, psp_media_slots, psx_media_slots, sms_media_slots,
+    MachineFactory, MachineLaunchConfig,
 };
 #[cfg(any(
     feature = "sys-snes",
@@ -154,6 +155,14 @@ pub fn execute_bench(
         pc88_scanlines: args.pc88_scanlines,
         pc88_disk_index: args.pc88_disk_index,
         pc88_disk2_index: args.pc88_disk2_index,
+        md_pad_mode: args.md_pad_mode.clone(),
+        md_deinterlace: args.md_deinterlace.clone(),
+        md_composite_blend: args.md_composite_blend,
+        md_sprite_limit: resolve_bool_override(args.md_sprite_limit, args.no_md_sprite_limit),
+        md_ym2612_ladder: resolve_bool_override(args.md_ym2612_ladder, args.no_md_ym2612_ladder),
+        sms_fm_mode: args.sms_fm_mode.clone(),
+        sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
+        sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -389,6 +398,29 @@ pub fn execute_bench(
             && config.extra_media_slots.is_empty()
         {
             String::from("pc88-synthetic-smoke.d88")
+        } else if system == SystemId::Md
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == md_media_slots::CARTRIDGE)
+        {
+            String::from("md-synthetic-smoke.md")
+        } else if system == SystemId::Sms
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == sms_media_slots::CARTRIDGE)
+        {
+            let is_gg = config.profile.as_deref().is_some_and(|p| {
+                p.eq_ignore_ascii_case("game-gear") || p.eq_ignore_ascii_case("gg")
+            });
+            if is_gg {
+                String::from("gg-synthetic-smoke.gg")
+            } else {
+                String::from("sms-synthetic-smoke.sms")
+            }
         } else {
             config.media_display_label()
         }
@@ -496,7 +528,9 @@ mod tests {
         feature = "sys-gb",
         feature = "sys-psx",
         feature = "sys-pce",
-        feature = "sys-pc88"
+        feature = "sys-pc88",
+        feature = "sys-md",
+        feature = "sys-sms"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -698,6 +732,50 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "pc88");
         assert_eq!(report.media, "pc88-synthetic-smoke.d88");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-md")]
+    #[test]
+    fn execute_bench_md_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("md")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "md");
+        assert_eq!(report.media, "md-synthetic-smoke.md");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-sms")]
+    #[test]
+    fn execute_bench_sms_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("sms")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "sms");
+        assert_eq!(report.media, "sms-synthetic-smoke.sms");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);
