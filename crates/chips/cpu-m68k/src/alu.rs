@@ -578,3 +578,164 @@ pub const fn shift_rotate(
     }
     AluResult { value: v, ccr }
 }
+
+// ============================================================================
+// MC68020 / MC68030 32-Bit Integer Extensions
+// ============================================================================
+
+/// Result of MC68020/MC68030 32/64-bit `DIVU.L` / `DIVS.L` / `DIVUL.L` / `DIVSL.L`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DivLongResult {
+    /// Normal completion: 32-bit quotient, 32-bit remainder, updated CCR.
+    Ok { quot: u32, rem: u32, ccr: u16 },
+    /// Quotient overflow: registers unchanged, `V=1, C=0` (`X` unchanged).
+    Overflow { ccr: u16 },
+    /// Division by zero: triggers Vector 5 trap.
+    ZeroDivide { ccr: u16 },
+}
+
+/// MC68020/MC68030 `MULU.L` (32×32→32 or 32×32→64): returns `(hi, lo, ccr)`.
+#[inline]
+pub const fn mulu_l(dst: u32, src: u32, is_64: bool, old_ccr: u16) -> (u32, u32, u16) {
+    let prod = (dst as u64) * (src as u64);
+    let hi = (prod >> 32) as u32;
+    let lo = prod as u32;
+    let mut ccr = old_ccr & sr::X;
+    if is_64 {
+        if (hi & 0x8000_0000) != 0 {
+            ccr |= sr::N;
+        }
+        if prod == 0 {
+            ccr |= sr::Z;
+        }
+    } else {
+        if (lo & 0x8000_0000) != 0 {
+            ccr |= sr::N;
+        }
+        if lo == 0 {
+            ccr |= sr::Z;
+        }
+        if hi != 0 {
+            ccr |= sr::V;
+        }
+    }
+    (hi, lo, ccr)
+}
+
+/// MC68020/MC68030 `MULS.L` (32×32→32 or 32×32→64): returns `(hi, lo, ccr)`.
+#[inline]
+pub const fn muls_l(dst: u32, src: u32, is_64: bool, old_ccr: u16) -> (u32, u32, u16) {
+    let prod = ((dst as i32) as i64) * ((src as i32) as i64);
+    let bits = prod as u64;
+    let hi = (bits >> 32) as u32;
+    let lo = bits as u32;
+    let mut ccr = old_ccr & sr::X;
+    if is_64 {
+        if prod < 0 {
+            ccr |= sr::N;
+        }
+        if prod == 0 {
+            ccr |= sr::Z;
+        }
+    } else {
+        if (lo as i32) < 0 {
+            ccr |= sr::N;
+        }
+        if lo == 0 {
+            ccr |= sr::Z;
+        }
+        if prod < (i32::MIN as i64) || prod > (i32::MAX as i64) {
+            ccr |= sr::V;
+        }
+    }
+    (hi, lo, ccr)
+}
+
+/// MC68020/MC68030 `DIVU.L` / `DIVUL.L` (32÷32 or 64÷32 unsigned divide).
+#[inline]
+pub const fn divu_l(dividend: u64, divisor: u32, old_ccr: u16) -> DivLongResult {
+    let x = old_ccr & sr::X;
+    if divisor == 0 {
+        return DivLongResult::ZeroDivide { ccr: x };
+    }
+    let dvs = divisor as u64;
+    let quot = dividend / dvs;
+    let rem = dividend % dvs;
+    if quot > (u32::MAX as u64) {
+        return DivLongResult::Overflow { ccr: x | sr::V };
+    }
+    let q32 = quot as u32;
+    let ccr = nz_flags(q32, Size::Long, old_ccr);
+    DivLongResult::Ok {
+        quot: q32,
+        rem: rem as u32,
+        ccr,
+    }
+}
+
+/// MC68020/MC68030 `DIVS.L` / `DIVSL.L` (32÷32 or 64÷32 signed divide).
+#[inline]
+pub const fn divs_l(dividend: i64, divisor: i32, old_ccr: u16) -> DivLongResult {
+    let x = old_ccr & sr::X;
+    if divisor == 0 {
+        return DivLongResult::ZeroDivide { ccr: x };
+    }
+    let dvs = divisor as i64;
+    if dividend == i64::MIN && dvs == -1 {
+        return DivLongResult::Overflow { ccr: x | sr::V };
+    }
+    let quot = dividend / dvs;
+    let rem = dividend % dvs;
+    if quot < (i32::MIN as i64) || quot > (i32::MAX as i64) {
+        return DivLongResult::Overflow { ccr: x | sr::V };
+    }
+    let q32 = (quot as i32) as u32;
+    let ccr = nz_flags(q32, Size::Long, old_ccr);
+    DivLongResult::Ok {
+        quot: q32,
+        rem: (rem as i32) as u32,
+        ccr,
+    }
+}
+
+/// MC68020/MC68030 `CMP2` / `CHK2` simultaneous signed/unsigned cyclic interval check.
+///
+/// Returns `(out_of_bounds, updated_ccr)`.
+#[inline]
+pub const fn cmp2_bounds(
+    val: u32,
+    lower: u32,
+    upper: u32,
+    size: Size,
+    old_ccr: u16,
+) -> (bool, u16) {
+    let mask = size.mask();
+    let v = val & mask;
+    let lo = lower & mask;
+    let hi = upper & mask;
+    let on_bound = v == lo || v == hi;
+    let out_of_bounds = (v.wrapping_sub(lo) & mask) > (hi.wrapping_sub(lo) & mask);
+
+    let mut ccr = old_ccr & sr::X;
+    if on_bound {
+        ccr |= sr::Z;
+    }
+    if out_of_bounds {
+        ccr |= sr::C;
+    }
+    (out_of_bounds, ccr)
+}
+
+/// MC68020/MC68030 `PACK`: pack 16-bit unpacked BCD + adjustment into 8-bit packed BCD.
+#[inline]
+pub const fn pack_bcd(src: u16, adj: u16) -> u8 {
+    let sum = src.wrapping_add(adj);
+    (((sum >> 4) & 0x00F0) | (sum & 0x000F)) as u8
+}
+
+/// MC68020/MC68030 `UNPK`: unpack 8-bit packed BCD + adjustment into 16-bit unpacked BCD.
+#[inline]
+pub const fn unpk_bcd(src: u8, adj: u16) -> u16 {
+    let unpacked = (((src & 0xF0) as u16) << 4) | ((src & 0x0F) as u16);
+    unpacked.wrapping_add(adj)
+}
