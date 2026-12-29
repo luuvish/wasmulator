@@ -1083,10 +1083,13 @@ fn open_mit_pce_supergrafx_psg_io_and_cdrom2_test_suites_if_present() {
             120,
             None,
         ),
+        // `sg_test2.pce` and `sg_test4.pce` alternate displaying VDC1 vs VDC2 across software 3D
+        // buffer swaps without writing VPC `$0008/$0009`; under real HuC6202 silicon power-on
+        // (`[0x11, 0x11]` = VDC1 only), sample on a VDC1-displayed swap frame (125 / 119).
         (
             "sgx-tests/sg_test2.pce",
             PceHardwareProfile::SuperGrafx,
-            120,
+            125,
             None,
         ),
         (
@@ -1098,7 +1101,7 @@ fn open_mit_pce_supergrafx_psg_io_and_cdrom2_test_suites_if_present() {
         (
             "sgx-tests/sg_test4.pce",
             PceHardwareProfile::SuperGrafx,
-            120,
+            119,
             None,
         ),
         ("soundtest/beep.pce", PceHardwareProfile::Pce, 90, None),
@@ -1322,5 +1325,226 @@ fn open_mit_pce_supergrafx_psg_io_and_cdrom2_test_suites_if_present() {
         "MIT PCE suite failures ({}):\n{}",
         suite_failures.len(),
         suite_failures.join("\n")
+    );
+}
+
+// ============================================================================
+// 10. Verifier Audit Regressions: VDC VRR Read, HLE Dirty Pages/TIQ/Idle/IRQ, VPC Reset
+// ============================================================================
+
+#[test]
+fn verifier_regressions_vdc_vrr_hle_dirty_tiq_idle_irq_and_vpc_reset() {
+    use wasmulator_core_api::ResetKind;
+    use wasmulator_cpu_huc6280::flags;
+    use wasmulator_pce::hle_bios::{bios_ram, HLE_IDLE_ADDR, HLE_RESET_ADDR};
+    use wasmulator_pce::{Vdc, Vpc};
+
+    // Regression #1: HuC6270 VDC MARR (R01) + VRR (R02) sequential multi-word reads must NOT
+    // double-increment / skip word 1, for both +1 (`CR[12:11]=0`) and +32 (`CR[12:11]=1`) steps.
+    let mut vdc = Vdc::new();
+    for &(cr_inc_bits, step) in &[(0x0000u16, 1usize), (0x0800u16, 32usize)] {
+        vdc.reset();
+        vdc.regs[0x05] = cr_inc_bits;
+        let expected = [0x1122u16, 0x3344, 0x5566, 0x7788];
+        let base = 0x0200usize;
+        for (i, &w) in expected.iter().enumerate() {
+            vdc.vram[base + i * step] = w;
+        }
+        // Write MARR (R01) = base -> prefetches w0 and advances MARR to base + step.
+        vdc.write(0, 0x01);
+        vdc.write(2, (base & 0xFF) as u8);
+        vdc.write(3, (base >> 8) as u8);
+        // Select VRR (R02) and read 4 consecutive words.
+        vdc.write(0, 0x02);
+        let mut got = [0u16; 4];
+        for slot in &mut got {
+            let lo = vdc.read(2);
+            let hi = vdc.read(3);
+            *slot = u16::from_le_bytes([lo, hi]);
+        }
+        assert_eq!(
+            got, expected,
+            "MARR+VRR multi-word read failed for step +{step}"
+        );
+    }
+
+    // Regression #4: Real HuC6202 VPC power-on / reset defaults `$0008/$0009` to `[0x11, 0x11]`
+    // (VDC1 enabled only in all 4 zones for PC Engine backwards compatibility; VDC2 masked).
+    let mut vpc = Vpc::new();
+    assert_eq!(vpc.priority, [0x11, 0x11]);
+    vpc.write(0, 0x33);
+    vpc.write(1, 0x33);
+    vpc.reset();
+    assert_eq!(vpc.priority, [0x11, 0x11]);
+
+    // Regression #2 + #3b: CdRom2 HLE mode with NO disc mounted:
+    // - Reset executes boot_cd_ipl immediately (marking WRAM page 0 dirty) and parks at
+    //   non-trapped HLE_IDLE_ADDR ($E102) so subsequent steps idle cleanly without re-running
+    //   boot_cd_ipl or wiping WRAM!
+    let mut m = PceMachine::with_config(PceConfig {
+        profile: PceHardwareProfile::CdRom2,
+        ..PceConfig::default()
+    });
+    assert_eq!(
+        m.cpu().pc,
+        HLE_IDLE_ADDR,
+        "No-disc HLE reset must park at non-trapped HLE_IDLE_ADDR"
+    );
+    let inp = InputFrame::neutral();
+    let mut fb = OwnedFramebuffer::new_single(512, 242);
+    let mut audio = NullAudioSink::new();
+    let mut dirty_bits = [0u64; 8];
+    m.take_dirty_pages(&mut dirty_bits);
+    assert_ne!(
+        dirty_bits[0] & 1,
+        0,
+        "boot_cd_ipl WRAM clear must mark page 0 dirty"
+    );
+
+    // Jumping directly to HLE_RESET_ADDR ($E100) also transitions cleanly to HLE_IDLE_ADDR ($E102).
+    m.cpu_mut().pc = HLE_RESET_ADDR;
+    {
+        let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+        m.step_instruction(&mut ctx, None).unwrap();
+    }
+    assert_eq!(
+        m.cpu().pc,
+        HLE_IDLE_ADDR,
+        "HLE_RESET_ADDR with no disc must park at non-trapped HLE_IDLE_ADDR"
+    );
+
+    // Place sentinel in WRAM, step 16 times -> must stay on HLE_IDLE_ADDR
+    // and NOT re-trigger boot_cd_ipl (sentinel preserved!).
+    m.bus_mut().wram[0x0050] = 0xA5;
+    for _ in 0..16 {
+        let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+        m.step_instruction(&mut ctx, None).unwrap();
+    }
+    assert_eq!(m.cpu().pc, HLE_IDLE_ADDR);
+    assert_eq!(
+        m.bus().wram[0x0050],
+        0xA5,
+        "No-disc idle loop must not repeatedly re-run boot_cd_ipl"
+    );
+
+    // Regression #2: HLE vector (`MA_MUL8U` at `$E0C6`) writing WRAM via `write_wram_u8` MUST
+    // mark WRAM page 0 dirty for `SparseDirtyXorLz4` Rewind!
+    dirty_bits.fill(0);
+    m.take_dirty_pages(&mut dirty_bits);
+    m.bus_mut().wram[(bios_ram::ZP_AL & 0x1FFF) as usize] = 7;
+    m.bus_mut().wram[(bios_ram::ZP_BL & 0x1FFF) as usize] = 6;
+    // Push return address $E101 (so RTS lands at $E102 = HLE_IDLE_ADDR).
+    let sp = m.cpu().sp;
+    m.bus_mut().wram[0x0100 | usize::from(sp)] = 0xE1;
+    m.bus_mut().wram[0x0100 | usize::from(sp.wrapping_sub(1))] = 0x01;
+    m.cpu_mut().sp = sp.wrapping_sub(2);
+    m.cpu_mut().pc = 0xE0C6; // MA_MUL8U
+    m.cpu_mut().set_flag(flags::I, true);
+    {
+        let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+        m.step_instruction(&mut ctx, None).unwrap();
+    }
+    assert_eq!(m.bus().wram[(bios_ram::ZP_CL & 0x1FFF) as usize], 42);
+    dirty_bits.fill(0);
+    m.take_dirty_pages(&mut dirty_bits);
+    assert_ne!(
+        dirty_bits[0] & 1,
+        0,
+        "HLE write_wram_u8 must mark WRAM page 0 dirty for SparseDirtyXorLz4 rewind"
+    );
+
+    // Also verify CdRom2 HLE RewindBuffer round-trip with SparseDirtyXorLz4!
+    let mut rewind_cd = RewindBuffer::new(RewindConfig {
+        enabled: true,
+        stride: 1,
+        max_bytes: 8 * 1024 * 1024,
+        schema_version: PCE_SCHEMA_VERSION,
+    });
+    rewind_cd.record_machine_frame(&mut m, 0, inp).unwrap();
+    for f in 1..=6u64 {
+        let mut press = InputFrame::neutral();
+        press.set_button(
+            0,
+            if f % 2 == 0 {
+                button_bits::A
+            } else {
+                button_bits::B
+            },
+            true,
+        );
+        let mut ctx = FrameContext::new(&press, &mut fb, &mut audio);
+        m.run_frame(&mut ctx).unwrap();
+        rewind_cd.record_machine_frame(&mut m, f, press).unwrap();
+    }
+    let cd_before_rewind = save_machine_state(&m, PCE_SCHEMA_VERSION, true).unwrap();
+    let landed = rewind_cd.rewind_frames(3, &mut m, &mut fb).unwrap();
+    assert_eq!(landed, 3);
+    for f in 4..=6u64 {
+        let mut press = InputFrame::neutral();
+        press.set_button(
+            0,
+            if f % 2 == 0 {
+                button_bits::A
+            } else {
+                button_bits::B
+            },
+            true,
+        );
+        let mut ctx = FrameContext::new(&press, &mut fb, &mut audio);
+        m.run_frame(&mut ctx).unwrap();
+    }
+    let cd_after_replay = save_machine_state(&m, PCE_SCHEMA_VERSION, true).unwrap();
+    assert_eq!(
+        cd_before_rewind, cd_after_replay,
+        "CdRom2 HLE SparseDirtyXorLz4 rewind round-trip must be bit-exact"
+    );
+
+    // Regression #3a: HLE trap cycle advance must assert `TIQ` on countdown timer underflow!
+    m.reset(ResetKind::Hard);
+    {
+        let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+        m.step_instruction(&mut ctx, None).unwrap(); // boot_cd_ipl -> parks at HLE_IDLE_ADDR
+    }
+    m.cpu_mut().timer.reload = 0;
+    m.cpu_mut().timer.counter = 0;
+    m.cpu_mut().timer.prescaler = 8; // underflows during 16-cycle HLE trap!
+    m.cpu_mut().timer.enabled = true;
+    m.cpu_mut().acknowledge_tiq();
+    let sp = m.cpu().sp;
+    m.bus_mut().wram[0x0100 | usize::from(sp)] = 0xE1;
+    m.bus_mut().wram[0x0100 | usize::from(sp.wrapping_sub(1))] = 0x01;
+    m.cpu_mut().sp = sp.wrapping_sub(2);
+    m.cpu_mut().pc = 0xE05A; // EX_GETVER (16 CPU cycles >= 8 prescaler ticks -> TIQ!)
+    m.cpu_mut().set_flag(flags::I, true);
+    {
+        let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+        m.step_instruction(&mut ctx, None).unwrap();
+    }
+    assert!(
+        m.cpu().tiq_pending(),
+        "HLE trap tick must assert TIQ when timer underflows"
+    );
+
+    // Regression #3c: Pending unmasked hardware interrupt (`TIQ` with `I=0, T=0`) MUST be
+    // serviced BEFORE intercepting an HLE `$E000..=$E0FC` vector!
+    m.cpu_mut().pc = 0xE05A; // EX_GETVER
+    m.cpu_mut().a = 0x77;
+    m.cpu_mut().x = 0x77;
+    m.cpu_mut().set_flag(flags::I, false);
+    m.cpu_mut().set_flag(flags::T, false);
+    m.cpu_mut().set_irq_disable(0x00);
+    {
+        let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+        m.step_instruction(&mut ctx, None).unwrap();
+    }
+    assert_eq!(
+        m.cpu().pc,
+        wasmulator_pce::hle_bios::HLE_TIQ_ADDR,
+        "Pending unmasked TIQ must preempt HLE vector trap"
+    );
+    assert_eq!(
+        m.cpu().x,
+        0x77,
+        "EX_GETVER must not have executed before pending TIQ was serviced"
     );
 }

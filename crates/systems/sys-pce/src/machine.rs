@@ -115,6 +115,11 @@ impl PceMachine {
     }
 
     #[inline]
+    pub fn cpu_mut(&mut self) -> &mut CpuHuC6280 {
+        &mut self.cpu
+    }
+
+    #[inline]
     pub fn bus(&self) -> &PceBus {
         &self.bus
     }
@@ -222,24 +227,21 @@ impl PceMachine {
     #[inline]
     fn step_cpu_once(&mut self) -> (u32, u32) {
         self.bus.pending_dma_master_cycles = 0;
-        let (cpu_cyc, master_cyc) = if is_hle_trap_pc(&self.cpu, &self.bus) {
-            let cyc = handle_hle_trap(&mut self.cpu, &mut self.bus);
-            let mult = u32::from(self.cpu.master_cycles_per_cpu_cycle());
-            let m = cyc.saturating_mul(mult);
-            self.cpu.cycles = self.cpu.cycles.wrapping_add(u64::from(cyc));
-            self.cpu.master_cycles = self.cpu.master_cycles.wrapping_add(u64::from(m));
-            // Advance internal HuC6280 timer during HLE calls as well.
-            let hs = cyc.saturating_mul(u32::from(self.cpu.high_speed_cycles_per_cpu_cycle()));
-            let _ = self.cpu.timer.tick(hs);
-            (cyc, m)
-        } else {
-            let before_cpu = self.cpu.cycles;
-            let before_m = self.cpu.master_cycles;
-            let _ = self.cpu.step(&mut self.bus);
-            let c = self.cpu.cycles.wrapping_sub(before_cpu) as u32;
-            let m = self.cpu.master_cycles.wrapping_sub(before_m) as u32;
-            (c, m)
-        };
+        // Let pending hardware interrupts (`NMI`/`TIQ`/`IRQ1`/`IRQ2` when `!I && !T`) service
+        // via normal CPU dispatch before intercepting an HLE `$E000..=$E0FC` / `$E100` trap!
+        let (cpu_cyc, master_cyc) =
+            if !self.cpu.has_pending_interrupt(&self.bus) && is_hle_trap_pc(&self.cpu, &self.bus) {
+                let cyc = handle_hle_trap(&mut self.cpu, &mut self.bus);
+                let m = self.cpu.advance_external_cycles(&mut self.bus, cyc);
+                (cyc, m)
+            } else {
+                let before_cpu = self.cpu.cycles;
+                let before_m = self.cpu.master_cycles;
+                let _ = self.cpu.step(&mut self.bus);
+                let c = self.cpu.cycles.wrapping_sub(before_cpu) as u32;
+                let m = self.cpu.master_cycles.wrapping_sub(before_m) as u32;
+                (c, m)
+            };
 
         // Advance active VDC VRAM/SATB DMAs cleanly.
         self.bus.vdc1.tick_dma(master_cyc);

@@ -21,6 +21,8 @@ pub const HLE_BIOS_ROM_BYTES: usize = 8192;
 
 /// Entry point address of clean-room HLE boot trap (`RESET` vector target).
 pub const HLE_RESET_ADDR: u16 = 0xE100;
+/// Non-trapped idle loop address parked when no CD-ROM² disc is inserted (`BRA $E102`).
+pub const HLE_IDLE_ADDR: u16 = 0xE102;
 /// Entry point of clean-room HLE IRQ2 handler.
 pub const HLE_IRQ2_ADDR: u16 = 0xE110;
 /// Entry point of clean-room HLE IRQ1 (VDC VSync/HSync) handler.
@@ -97,8 +99,9 @@ pub fn build_hle_bios_rom() -> [u8; HLE_BIOS_ROM_BYTES] {
         rom[off..off + code.len()].copy_from_slice(code);
     };
 
-    // 2. `$E100` RESET stub: intercepted by HLE trap; fallback loops cleanly (`BRA $E100`).
-    emit(HLE_RESET_ADDR, &[0x80, 0xFE]);
+    // 2. `$E100` RESET stub (intercepted once by HLE trap) & `$E102` non-trapped no-disc idle loop.
+    emit(HLE_RESET_ADDR, &[0x80, 0xFE]); // BRA $E100
+    emit(HLE_IDLE_ADDR, &[0x80, 0xFE]); // BRA $E102
 
     // 3. `$E110` IRQ2 stub: if ($F5 & $01) != 0 -> JMP ($2200), else RTI.
     emit(
@@ -653,8 +656,9 @@ pub fn boot_cd_ipl(cpu: &mut CpuHuC6280, bus: &mut PceBus) {
     cpu.set_flag(flags::I, true);
     cpu.set_irq_disable(0x00);
 
-    // Clear BIOS work RAM (`$2000..=$22FF`).
+    // Clear BIOS work RAM (`$2000..=$22FF`) and mark page 0 dirty for SparseDirtyXorLz4 rewind.
     bus.wram[..0x0300].fill(0);
+    bus.mark_wram_dirty(0);
 
     // Initialize VDC & VCE to clean System Card 256x224 defaults.
     bus.vce.cr = 0x00; // 5.37 MHz (256px)
@@ -670,8 +674,8 @@ pub fn boot_cd_ipl(cpu: &mut CpuHuC6280, bus: &mut PceBus) {
     write_wram_u8(bus, bios_ram::JOYENA, 0x1F);
 
     if !bus.cdrom.has_disc() {
-        // No disc inserted: park safely in HLE wait loop.
-        cpu.pc = HLE_RESET_ADDR;
+        // No disc inserted: park safely in the non-trapped `$E102` `BRA $E102` idle loop.
+        cpu.pc = HLE_IDLE_ADDR;
         cpu.set_flag(flags::I, false);
         return;
     }
@@ -712,7 +716,7 @@ pub fn boot_cd_ipl(cpu: &mut CpuHuC6280, bus: &mut PceBus) {
             .read_sector_data(data_track_start.saturating_add(1), &mut ipl_sec)
             .is_err()
         {
-            cpu.pc = HLE_RESET_ADDR;
+            cpu.pc = HLE_IDLE_ADDR;
             return;
         }
     }
@@ -958,6 +962,7 @@ fn read_wram_u8(bus: &PceBus, logical_addr: u16) -> u8 {
 fn write_wram_u8(bus: &mut PceBus, logical_addr: u16, val: u8) {
     let off = (logical_addr & 0x1FFF) as usize;
     bus.wram[off] = val;
+    bus.mark_wram_dirty(off);
 }
 
 #[inline]

@@ -624,6 +624,35 @@ impl CpuHuC6280 {
         self.tiq_pending = false;
     }
 
+    /// Advance CPU cycle counters and the internal countdown timer for an externally handled
+    /// trap (such as a clean-room HLE System Card vector), asserting `TIQ` on timer underflow
+    /// identically to [`CpuHuC6280::step`]. Returns the elapsed 21.477272 MHz master cycles.
+    #[inline]
+    pub fn advance_external_cycles<B: BusHuC6280>(&mut self, bus: &mut B, cpu_cycles: u32) -> u32 {
+        let before_master = self.master_cycles;
+        self.advance_cycles(bus, cpu_cycles);
+        self.master_cycles.wrapping_sub(before_master) as u32
+    }
+
+    /// Side-effect-free query returning `true` if a hardware interrupt (`NMI`, `TIQ`, `IRQ1`,
+    /// or `IRQ2`) would be serviced before executing the next opcode at `self.pc`.
+    #[inline]
+    pub fn has_pending_interrupt<B: BusHuC6280>(&self, bus: &B) -> bool {
+        if self.get_flag(flags::T) {
+            return false;
+        }
+        if self.nmi_pending {
+            return true;
+        }
+        let effective_i = self
+            .delayed_irq_i
+            .unwrap_or_else(|| self.get_flag(flags::I));
+        if effective_i {
+            return false;
+        }
+        (self.irq_pending_status(bus) & !self.irq_disable & irq::ALL) != 0
+    }
+
     /// Query the raw 3-bit interrupt pending mask (`$1403` bits 2..0: `TIQ | IRQ1 | IRQ2`).
     #[inline]
     pub fn irq_pending_status<B: BusHuC6280>(&self, bus: &B) -> u8 {

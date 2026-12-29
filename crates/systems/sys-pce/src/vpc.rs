@@ -43,7 +43,7 @@ impl Default for Vpc {
 impl Vpc {
     pub const fn new() -> Self {
         Self {
-            priority: [0x33, 0x33],
+            priority: [0x11, 0x11],
             window1: 0,
             window2: 0,
             st_select: 0,
@@ -51,7 +51,7 @@ impl Vpc {
     }
 
     pub fn reset(&mut self) {
-        self.priority = [0x33, 0x33];
+        self.priority = [0x11, 0x11];
         self.window1 = 0;
         self.window2 = 0;
         self.st_select = 0;

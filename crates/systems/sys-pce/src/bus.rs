@@ -330,7 +330,7 @@ impl PceBus {
 
     /// Marks the dirty page corresponding to a WRAM write (active in non-Arcade mode).
     #[inline(always)]
-    fn mark_wram_dirty(&mut self, wram_offset: usize) {
+    pub(crate) fn mark_wram_dirty(&mut self, wram_offset: usize) {
         if !self.mode.has_arcade_card() {
             self.dirty_pages.mark_dirty(wram_offset >> PAGE_SHIFT);
         }

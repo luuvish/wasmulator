@@ -310,10 +310,13 @@ impl Vdc {
             _ => {
                 let hi = (self.read_latch >> 8) as u8;
                 if self.ar == 0x02 {
+                    // `MARR` (`R01`) already points to the next VRAM word after the initial
+                    // prefetch on `MARR` high-byte write (or prior `VRR` high-byte read).
+                    // Fetch `VRAM[MARR]` into `read_latch` first, then advance `MARR += inc`.
+                    let next_addr = (self.regs[0x01] & 0x7FFF) as usize;
+                    self.read_latch = self.vram[next_addr];
                     let inc = self.vram_increment();
-                    let next_addr = self.regs[0x01].wrapping_add(inc);
-                    self.regs[0x01] = next_addr;
-                    self.read_latch = self.vram[(next_addr & 0x7FFF) as usize];
+                    self.regs[0x01] = self.regs[0x01].wrapping_add(inc);
                 }
                 hi
             }
