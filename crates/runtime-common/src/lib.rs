@@ -15,8 +15,10 @@ pub use audio_drc::{DrcConfig, DrcResampler, DrcResamplerSnapshot, SINC_PHASES, 
 pub use cheat::{
     ArdsCheatDecoder, CheatEngine, CwCheatCmp, CwCheatDecoder, CwCheatOp, CwCheatProgram,
     GbGameGenieDecoder, GbGameSharkDecoder, GbaCheatDecoder, NesGameGenieDecoder,
-    ProActionReplayDecoder, RamCandidate, RamSearcher, RawCheatDecoder, SearchFilter, SearchWidth,
+    ProActionReplayDecoder, PsxGameSharkCmp, PsxGameSharkDecoder, PsxGameSharkOp,
+    PsxGameSharkProgram, RamCandidate, RamSearcher, RawCheatDecoder, SearchFilter, SearchWidth,
     SnesGameGenieDecoder, GB_CHEAT_REGION_RAM, GB_CHEAT_REGION_SRAM, PSP_USER_RAM_BASE,
+    PSX_MAIN_RAM_MASK,
 };
 pub use fastmem::{
     DirtyPageBitset, FastmemPageTable, PageEntry, PageKind, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,
