@@ -402,8 +402,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (6 = Gba, 8..=16) remain rejected as UnknownSystemId.
-        for reserved in [6u16, 8, 12, 16] {
+        // Reserved discriminants (8..=16) remain rejected as UnknownSystemId.
+        for reserved in [8u16, 12, 16] {
             let mut raw = encoded.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(

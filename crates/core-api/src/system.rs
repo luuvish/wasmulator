@@ -10,11 +10,11 @@ use crate::storage::StorageError;
 
 /// Stable numeric identifier for each emulated hardware family.
 ///
-/// Discriminants `1..=5` cover the v1 roadmap (Phases 1–5) and `7 = Gb` activates Phase 7
-/// (`sys-gb`). Discriminants `6` (`Gba`) and `8..=16` remain permanently reserved in
-/// `docs/PLAN.md` for the Post-v1 Expansion Roadmap to preserve `.wstate` / `.wmov` wire
-/// compatibility and are activated as each phase opens:
-/// `6 = Gba`, `8 = Psx`, `9 = Pce`, `10 = Pc88`, `11 = Md`, `12 = Sms`,
+/// Discriminants `1..=5` cover the v1 roadmap (Phases 1–5), `6 = Gba` activates Phase 6
+/// (`sys-gba`), and `7 = Gb` activates Phase 7 (`sys-gb`). Discriminants `8..=16` remain
+/// permanently reserved in `docs/PLAN.md` for the Post-v1 Expansion Roadmap to preserve
+/// `.wstate` / `.wmov` wire compatibility and are activated as each phase opens:
+/// `8 = Psx`, `9 = Pce`, `10 = Pc88`, `11 = Md`, `12 = Sms`,
 /// `13 = X68k`, `14 = Pc98`, `15 = N64`, `16 = Dc`.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -24,6 +24,7 @@ pub enum SystemId {
     Snes = 3,
     Nds = 4,
     Psp = 5,
+    Gba = 6,
     Gb = 7,
 }
 
@@ -37,6 +38,7 @@ impl SystemId {
             3 => Some(Self::Snes),
             4 => Some(Self::Nds),
             5 => Some(Self::Psp),
+            6 => Some(Self::Gba),
             7 => Some(Self::Gb),
             _ => None,
         }
@@ -51,11 +53,12 @@ impl SystemId {
             Self::Snes => "snes",
             Self::Nds => "nds",
             Self::Psp => "psp",
+            Self::Gba => "gba",
             Self::Gb => "gb",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gb"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -67,6 +70,8 @@ impl SystemId {
             Some(Self::Nds)
         } else if slug.eq_ignore_ascii_case("psp") {
             Some(Self::Psp)
+        } else if slug.eq_ignore_ascii_case("gba") {
+            Some(Self::Gba)
         } else if slug.eq_ignore_ascii_case("gb") {
             Some(Self::Gb)
         } else {
@@ -349,6 +354,8 @@ mod tests {
             (3, "snes", SystemId::Snes),
             (4, "Nds", SystemId::Nds),
             (5, "psp", SystemId::Psp),
+            (6, "gba", SystemId::Gba),
+            (6, "GBA", SystemId::Gba),
             (7, "gb", SystemId::Gb),
             (7, "GB", SystemId::Gb),
             (7, "Gb", SystemId::Gb),
@@ -359,15 +366,14 @@ mod tests {
             assert_eq!(expected.as_str(), slug.to_ascii_lowercase());
             assert_eq!(expected.to_string(), expected.as_str());
         }
-        // Reserved wire discriminants (`0`, `6 = Gba`, `8..=16`) stay inactive until their phases open.
+        // Reserved wire discriminants (`0`, `8..=16`) stay inactive until their phases open.
         assert_eq!(SystemId::from_u16(0), None);
-        assert_eq!(SystemId::from_u16(6), None);
         for reserved in 8..=16 {
             assert_eq!(SystemId::from_u16(reserved), None);
         }
         assert_eq!(SystemId::from_u16(99), None);
         for reserved_slug in [
-            "gba", "psx", "pce", "pc88", "md", "sms", "x68k", "pc98", "n64", "dc", "unknown",
+            "psx", "pce", "pc88", "md", "sms", "x68k", "pc98", "n64", "dc", "unknown",
         ] {
             assert_eq!(SystemId::from_slug(reserved_slug), None);
         }

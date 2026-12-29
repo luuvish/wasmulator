@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-gba"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room GBA system engine (ARM7TDMI @ 16.78 MHz via cpu-arm, 4 KiB Fastmem + Dirty-Page Rewind, scanline 2D PPU Modes 0-5 + LCD gamma LUT, DMG PSG + Direct Sound FIFO A/B -> 48 kHz SIMD Sinc DRC, SRAM/EEPROM/Flash64K/Flash128K + Seiko S-3511A RTC, clean-room HLE BIOS + optional BYO gba-bios, WMLT SaveState, DebugInspector, WasmulatorGba) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-cpu-arm = { workspace = true, features = ["serde"] }
+wasmulator-runtime-common = { workspace = true }
+wasmulator-wasm-bridge = { workspace = true }
+serde = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+postcard = { workspace = true }

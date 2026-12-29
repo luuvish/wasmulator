@@ -25,6 +25,7 @@ members = [
     "crates/systems/sys-snes",
     "crates/systems/sys-nds",
     "crates/systems/sys-psp",
+    "crates/systems/sys-gba",
     "apps/cli",
 ]
 
@@ -63,6 +64,7 @@ wasmulator-msx = { path = "crates/systems/sys-msx" }
 wasmulator-snes = { path = "crates/systems/sys-snes" }
 wasmulator-nds = { path = "crates/systems/sys-nds" }
 wasmulator-psp = { path = "crates/systems/sys-psp" }
+wasmulator-gba = { path = "crates/systems/sys-gba" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

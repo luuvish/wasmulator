@@ -937,8 +937,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (6, 8) remain rejected in WMOV headers.
-        for reserved in [6u16, 8] {
+        // Reserved system IDs (8..=16) remain rejected in WMOV headers.
+        for reserved in [8u16, 9] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
