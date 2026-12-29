@@ -341,7 +341,11 @@ impl SwRasterizer {
                 GpuCommandOpcode::BindTexture if p.len() >= 12 => {
                     let hash =
                         u64::from_le_bytes([p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]]);
-                    cur_tex = BatchTexture::TextureHash(hash);
+                    cur_tex = if hash == 0 {
+                        BatchTexture::None
+                    } else {
+                        BatchTexture::TextureHash(hash)
+                    };
                 }
                 GpuCommandOpcode::BindVirtualRtt if p.len() >= 8 => {
                     let rtt_id = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);

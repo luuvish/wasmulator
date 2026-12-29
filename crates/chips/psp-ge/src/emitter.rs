@@ -760,15 +760,7 @@ impl Wgp1Emitter {
 
         if frame.is_empty() {
             // Still honor explicit deferred CPU readback requests if any active RTT has one.
-            for rtt_id in 1..=(MAX_VIRTUAL_RTTS as u32) {
-                if let Some(slot) = rtt_tracker.slot(rtt_id) {
-                    if slot.active && slot.readback_requested {
-                        if let Some((flags, w, h)) = rtt_tracker.take_capture_params(rtt_id) {
-                            out.push_capture_virtual_rtt(rtt_id, 0, flags, w, h);
-                        }
-                    }
-                }
-            }
+            Self::flush_deferred_rtt_readbacks(out, rtt_tracker);
             return;
         }
 
@@ -814,6 +806,7 @@ impl Wgp1Emitter {
                     }
                 }
             }
+            Self::flush_deferred_rtt_readbacks(out, rtt_tracker);
             return;
         }
 
@@ -898,6 +891,7 @@ impl Wgp1Emitter {
             let mut cur_scissor: Option<[u16; 4]> = None;
             let mut cur_uniform0: Option<[u8; SHADER_PSP_GU_UNIFORM_SLOT0_BYTES]> = None;
             let mut cur_tex: Option<BatchTexture> = None;
+            let mut bound_virtual_rtt = false;
 
             for batch in &frame.batches[batch_idx..pass_end] {
                 if cur_viewport != Some(batch.viewport)
@@ -948,9 +942,11 @@ impl Wgp1Emitter {
                                 tex_cache.mark_uploaded(hash);
                             }
                             out.push_bind_texture(0, hash);
+                            bound_virtual_rtt = false;
                         }
                         BatchTexture::VirtualRtt(rtt_id) => {
                             out.push_bind_virtual_rtt(0, rtt_id);
+                            bound_virtual_rtt = true;
                         }
                     }
                     cur_tex = Some(batch.texture);
@@ -964,6 +960,12 @@ impl Wgp1Emitter {
                         0,
                     );
                 }
+            }
+
+            // Unbind any sampled Virtual RTT before ending the pass so a subsequent pass
+            // targeting that RTT cannot trip WebGPU simultaneous sample+render attachment hazards.
+            if bound_virtual_rtt {
+                out.push_bind_texture(0, 0);
             }
 
             out.push_end_pass();
@@ -998,10 +1000,22 @@ impl Wgp1Emitter {
         }
 
         // Flush any remaining requested async CPU readbacks on other active RTT slots.
+        Self::flush_deferred_rtt_readbacks(out, rtt_tracker);
+    }
+
+    /// Emits a load-only `SHADER_PSP_GU` pass + `CaptureVirtualRtt` for any active Virtual RTT
+    /// slot that has a pending deferred guest CPU readback request (`flags |= 0x0100`).
+    fn flush_deferred_rtt_readbacks(
+        out: &mut GpuCommandBuffer,
+        rtt_tracker: &mut VirtualRttTracker,
+    ) {
         for rtt_id in 1..=(MAX_VIRTUAL_RTTS as u32) {
             if let Some(slot) = rtt_tracker.slot(rtt_id) {
                 if slot.active && slot.readback_requested {
                     if let Some((flags, w, h)) = rtt_tracker.take_capture_params(rtt_id) {
+                        out.push_begin_pass(rtt_id, 0, 0, 1.0);
+                        out.push_bind_pipeline(ShaderPipelineId::PspGu, 0);
+                        out.push_end_pass();
                         out.push_capture_virtual_rtt(rtt_id, 0, flags, w, h);
                     }
                 }

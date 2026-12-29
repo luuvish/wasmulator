@@ -1810,3 +1810,173 @@ fn texture_clut_t16_t32_shift_mask_start_and_origin_signal_call() {
         &[0, 255, 0, 255]
     );
 }
+
+#[test]
+fn virtual_rtt_deferred_readback_empty_trailing_and_rerender_unbind() {
+    let mut mem = FlatGeMemory::new(128 * 1024);
+    let mut ge = PspGe::new();
+    let primary_fbp = PSP_EDRAM_BASE;
+    let rtt_fbp = PSP_EDRAM_BASE + 0x0010_0000;
+    ge.set_primary_fbp(primary_fbp);
+
+    // Untextured quad vertex pair (color8888 + f32 pos)
+    let v_untex = RAM_BASE + 0x1000;
+    mem.write_u32(v_untex, 0xFF00_00FF); // red
+    mem.write_f32_slice(v_untex + 4, &[0.0, 0.0, 0.0]);
+    mem.write_u32(v_untex + 16, 0xFF00_00FF);
+    mem.write_f32_slice(v_untex + 20, &[64.0, 64.0, 0.0]);
+
+    // Textured quad vertex pair sampling RTT onto primary display
+    let v_tex = RAM_BASE + 0x1200;
+    mem.write_f32_slice(v_tex, &[0.0, 0.0]);
+    mem.write_u32(v_tex + 8, 0xFFFF_FFFF);
+    mem.write_f32_slice(v_tex + 12, &[0.0, 0.0, 0.0]);
+    mem.write_f32_slice(v_tex + 24, &[64.0, 64.0]);
+    mem.write_u32(v_tex + 32, 0xFFFF_FFFF);
+    mem.write_f32_slice(v_tex + 36, &[64.0, 64.0, 0.0]);
+
+    // Frame 1: Pass 1 renders RTT 1 -> Pass 2 binds RTT 1 on Display 0 -> Pass 3 re-renders untextured RTT 1!
+    let mut dl1 = Vec::new();
+    push_fbp(&mut dl1, rtt_fbp, 64);
+    push_full_viewport_scissor(&mut dl1, 64, 64);
+    dl1.push(pack_ge_cmd(cmd::TME, 0));
+    dl1.push(pack_ge_cmd(cmd::VTYPE, (1 << 23) | (7 << 2) | (3 << 7)));
+    push_vaddr(&mut dl1, v_untex);
+    dl1.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+
+    // Pass 2: Display 0 binds Virtual RTT 1 as texture
+    push_fbp(&mut dl1, primary_fbp, 512);
+    push_full_viewport_scissor(&mut dl1, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    dl1.push(pack_ge_cmd(cmd::TME, 1));
+    push_tbp0(&mut dl1, rtt_fbp, 64);
+    dl1.push(pack_ge_cmd(cmd::TSIZE0, 6 | (6 << 8))); // 64×64
+    dl1.push(pack_ge_cmd(cmd::VTYPE, (1 << 23) | 3 | (7 << 2) | (3 << 7)));
+    push_vaddr(&mut dl1, v_tex);
+    dl1.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+
+    // Pass 3: Re-render untextured geometry directly back into RTT 1
+    push_fbp(&mut dl1, rtt_fbp, 64);
+    push_full_viewport_scissor(&mut dl1, 64, 64);
+    dl1.push(pack_ge_cmd(cmd::TME, 0));
+    dl1.push(pack_ge_cmd(cmd::VTYPE, (1 << 23) | (7 << 2) | (3 << 7)));
+    push_vaddr(&mut dl1, v_untex);
+    dl1.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+    dl1.push(pack_ge_cmd(cmd::END, 0));
+
+    mem.write_cmd_list(RAM_BASE, &dl1);
+    assert_eq!(
+        ge.execute_list(&mut mem, RAM_BASE, 0),
+        GeListStatus::Finished
+    );
+
+    let mut buf1 = GpuCommandBuffer::with_capacity(4096);
+    ge.emit_gpu_commands(&mut buf1);
+
+    // Verify Pass 2 (which called BindVirtualRtt) emits BindTexture(0, 0) BEFORE EndPass
+    // so Pass 3 opening BeginPass(1, ...) has zero WebGPU sample+attachment binding hazard!
+    let cmds1: Vec<_> = buf1.iter().collect();
+    let bind_rtt_pos = cmds1
+        .iter()
+        .position(|c| c.opcode == GpuCommandOpcode::BindVirtualRtt)
+        .expect("BindVirtualRtt in Pass 2");
+    let end_pass2_pos = cmds1[bind_rtt_pos..]
+        .iter()
+        .position(|c| c.opcode == GpuCommandOpcode::EndPass)
+        .map(|off| bind_rtt_pos + off)
+        .expect("EndPass after BindVirtualRtt");
+    let unbind_cmd = cmds1[end_pass2_pos - 1];
+    assert_eq!(unbind_cmd.opcode, GpuCommandOpcode::BindTexture);
+    assert_eq!(
+        u32::from_le_bytes(unbind_cmd.payload[0..4].try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        u64::from_le_bytes(unbind_cmd.payload[4..12].try_into().unwrap()),
+        0,
+        "must reset slot 0 texture binding to hash 0 before EndPass after BindVirtualRtt"
+    );
+
+    // Frame 2 (EMPTY frame): request deferred CPU readback on existing active RTT 1.
+    // Must emit load-only BeginPass(1, clear_flags=0) -> BindPipeline(PspGu) -> EndPass -> CaptureVirtualRtt(1, 0x0100)!
+    ge.begin_frame();
+    assert_eq!(ge.request_edram_cpu_readback(rtt_fbp), Some(1));
+    let mut buf_empty = GpuCommandBuffer::with_capacity(1024);
+    ge.emit_gpu_commands(&mut buf_empty);
+
+    let cmds_empty: Vec<_> = buf_empty.iter().collect();
+    assert_eq!(cmds_empty.len(), 4);
+    assert_eq!(cmds_empty[0].opcode, GpuCommandOpcode::BeginPass);
+    assert_eq!(
+        u32::from_le_bytes(cmds_empty[0].payload[0..4].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        u32::from_le_bytes(cmds_empty[0].payload[4..8].try_into().unwrap()),
+        0,
+        "deferred readback pass must be load-only (clear_flags == 0)"
+    );
+    assert_eq!(cmds_empty[1].opcode, GpuCommandOpcode::BindPipeline);
+    assert_eq!(
+        u16::from_le_bytes([cmds_empty[1].payload[0], cmds_empty[1].payload[1]]),
+        ShaderPipelineId::PspGu as u16
+    );
+    assert_eq!(cmds_empty[2].opcode, GpuCommandOpcode::EndPass);
+    assert_eq!(cmds_empty[3].opcode, GpuCommandOpcode::CaptureVirtualRtt);
+    assert_eq!(
+        u32::from_le_bytes(cmds_empty[3].payload[0..4].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        u16::from_le_bytes([cmds_empty[3].payload[6], cmds_empty[3].payload[7]])
+            & CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK,
+        CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK
+    );
+
+    // Frame 3 (NON-EMPTY primary display pass + trailing deferred readback on untouched RTT 1):
+    // Trailing flush must also wrap CaptureVirtualRtt(1) in load-only BeginPass(1, 0) + BindPipeline(PspGu) + EndPass!
+    ge.begin_frame();
+    let mut dl3 = Vec::new();
+    push_fbp(&mut dl3, primary_fbp, 512);
+    push_full_viewport_scissor(&mut dl3, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    dl3.push(pack_ge_cmd(cmd::TME, 0));
+    dl3.push(pack_ge_cmd(cmd::VTYPE, (1 << 23) | (7 << 2) | (3 << 7)));
+    push_vaddr(&mut dl3, v_untex);
+    dl3.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+    dl3.push(pack_ge_cmd(cmd::END, 0));
+    mem.write_cmd_list(RAM_BASE + 0x2000, &dl3);
+    assert_eq!(
+        ge.execute_list(&mut mem, RAM_BASE + 0x2000, 0),
+        GeListStatus::Finished
+    );
+    assert_eq!(ge.request_edram_cpu_readback(rtt_fbp), Some(1));
+
+    let mut buf_trailing = GpuCommandBuffer::with_capacity(2048);
+    ge.emit_gpu_commands(&mut buf_trailing);
+    let cmds_tr: Vec<_> = buf_trailing.iter().collect();
+    let tail = &cmds_tr[cmds_tr.len() - 4..];
+    assert_eq!(tail[0].opcode, GpuCommandOpcode::BeginPass);
+    assert_eq!(
+        u32::from_le_bytes(tail[0].payload[0..4].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        u32::from_le_bytes(tail[0].payload[4..8].try_into().unwrap()),
+        0
+    );
+    assert_eq!(tail[1].opcode, GpuCommandOpcode::BindPipeline);
+    assert_eq!(
+        u16::from_le_bytes([tail[1].payload[0], tail[1].payload[1]]),
+        ShaderPipelineId::PspGu as u16
+    );
+    assert_eq!(tail[2].opcode, GpuCommandOpcode::EndPass);
+    assert_eq!(tail[3].opcode, GpuCommandOpcode::CaptureVirtualRtt);
+    assert_eq!(
+        u32::from_le_bytes(tail[3].payload[0..4].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        u16::from_le_bytes([tail[3].payload[6], tail[3].payload[7]])
+            & CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK,
+        CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK
+    );
+}
