@@ -10,9 +10,10 @@ export const enum SystemId {
   Gba = 6,
   Gb = 7,
   Psx = 8,
+  Pce = 9,
 }
 
-export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp" | "gba" | "gb" | "psx";
+export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp" | "gba" | "gb" | "psx" | "pce";
 
 export type ResetKind = "soft" | "hard";
 
@@ -371,6 +372,73 @@ export const PSX_PAL_FPS = {
   den: 1,
 } as const;
 
+export const PCE_FPS = {
+  num: 21477272,
+  den: 358770,
+} as const;
+
+export const PCE_DISPLAY_MAX_WIDTH = 512;
+export const PCE_DISPLAY_MAX_HEIGHT = 242;
+export const PCE_HORIZONTAL_MODES = [256, 341, 512] as const;
+export type PceHorizontalMode = (typeof PCE_HORIZONTAL_MODES)[number];
+
+export const PCE_BRAM_SIZE_BYTES = 2048;
+
+export const PCE_MEDIA_SLOT = {
+  HUCARD: 0,
+  CDROM_DISC: 1,
+  BRAM: 2,
+} as const;
+
+export const PCE_FIRMWARE_KEYS = ["pce-syscard"] as const;
+export const PCE_SYSCARD_EXPECTED_SIZE_BYTES = 262144;
+
+export type PceHardwareProfile =
+  | "auto"
+  | "pce"
+  | "supergrafx"
+  | "cdrom2"
+  | "super-cdrom2"
+  | "arcade-card";
+
+export type PceColorSpace = "rgb" | "composite";
+
+export interface PceVideoOptions {
+  readonly colorSpace: PceColorSpace;
+  readonly spriteLimit: boolean;
+}
+
+export const DEFAULT_PCE_VIDEO_OPTIONS: PceVideoOptions = {
+  colorSpace: "rgb",
+  spriteLimit: true,
+};
+
+export type PcePadMode = "2-button" | "6-button";
+
+export interface PcePadConfig {
+  readonly mode: PcePadMode;
+  readonly turboI: boolean;
+  readonly turboII: boolean;
+}
+
+export const DEFAULT_PCE_PAD_CONFIG: PcePadConfig = {
+  mode: "2-button",
+  turboI: false,
+  turboII: false,
+};
+
+export interface PceRuntimeConfig {
+  readonly hardwareProfile: PceHardwareProfile;
+  readonly videoOptions: PceVideoOptions;
+  readonly padConfig: PcePadConfig;
+}
+
+export const DEFAULT_PCE_RUNTIME_CONFIG: PceRuntimeConfig = {
+  hardwareProfile: "auto",
+  videoOptions: { ...DEFAULT_PCE_VIDEO_OPTIONS },
+  padConfig: { ...DEFAULT_PCE_PAD_CONFIG },
+};
+
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -688,6 +756,12 @@ export interface CoreInstance {
   getPsxControllerMode?(): PsxControllerMode;
   swapPsxDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
   swapPsxHostDisc?(name: string, handle: number, totalSize: number): boolean;
+  setPceProfile?(profile: PceHardwareProfile): void;
+  getPceProfile?(): PceHardwareProfile;
+  setPceVideoOptions?(options: PceVideoOptions): void;
+  getPceVideoOptions?(): PceVideoOptions;
+  setPcePadConfig?(config: PcePadConfig): void;
+  getPcePadConfig?(): PcePadConfig;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -731,6 +805,7 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "gba",
   "gb",
   "psx",
+  "pce",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -751,6 +826,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "gb";
     case SystemId.Psx:
       return "psx";
+    case SystemId.Pce:
+      return "pce";
   }
 }
 
@@ -772,6 +849,8 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Gb;
     case "psx":
       return SystemId.Psx;
+    case "pce":
+      return SystemId.Pce;
   }
 }
 
@@ -909,6 +988,7 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   }
   if (lower.endsWith(".gba")) return "gba";
   if (lower.endsWith(".gb") || lower.endsWith(".gbc")) return "gb";
+  if (lower.endsWith(".pce") || lower.endsWith(".sgx")) return "pce";
   return null;
 }
 
@@ -991,6 +1071,15 @@ export function detectMediaSlotForFilename(
       return PSX_MEDIA_SLOT.MC0;
     }
     return PSX_MEDIA_SLOT.DISC;
+  }
+  if (slug === "pce") {
+    if (lower.endsWith(".brm") || lower.endsWith(".sav")) {
+      return PCE_MEDIA_SLOT.BRAM;
+    }
+    if (lower.endsWith(".cue") || lower.endsWith(".bin") || lower.endsWith(".chd")) {
+      return PCE_MEDIA_SLOT.CDROM_DISC;
+    }
+    return PCE_MEDIA_SLOT.HUCARD;
   }
   return 0;
 }

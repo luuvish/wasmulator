@@ -116,6 +116,13 @@ const DEFAULT_P1_KEYS: Record<string, string> = {
   MODE: "KeyV",
   SELECT: "ShiftRight",
   START: "Enter",
+  RUN: "Enter",
+  I: "KeyX",
+  II: "KeyZ",
+  III: "KeyS",
+  IV: "KeyA",
+  V: "KeyQ",
+  VI: "KeyE",
   N: "KeyS",
   S: "KeyZ",
   E: "KeyX",
@@ -153,6 +160,13 @@ const DEFAULT_P2_KEYS: Record<string, string> = {
   MODE: "BracketRight",
   SELECT: "KeyN",
   START: "KeyM",
+  RUN: "KeyM",
+  I: "KeyO",
+  II: "KeyU",
+  III: "KeyP",
+  IV: "KeyY",
+  V: "Digit7",
+  VI: "Digit9",
 };
 
 // Standard W3C Gamepad button index mapping (https://w3c.github.io/gamepad/#remapping)

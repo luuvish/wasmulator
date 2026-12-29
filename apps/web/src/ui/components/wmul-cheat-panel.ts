@@ -55,9 +55,14 @@ export class WmulCheatPanelElement extends HTMLElement {
             )
             .join("");
 
+    const ramSearchEmptyHint =
+      this.systemSlug === "pce"
+        ? "Run a search to inspect live PCE / SuperGrafx work RAM ($2000–$3FFF / 0x0000–0x1FFF; mock core stores P1 X/Y at $0000/$0001)."
+        : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+
     const hitsHtml =
       this.hits.length === 0
-        ? `<p class="wmul-hint">Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).</p>`
+        ? `<p class="wmul-hint">${ramSearchEmptyHint}</p>`
         : `<div class="wmul-ram-table">
             ${this.hits
               .slice(0, 20)

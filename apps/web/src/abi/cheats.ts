@@ -944,6 +944,8 @@ export class PsxGameSharkDecoder {
  */
 export function getCheatFormatHint(systemSlug?: SystemSlug): string {
   switch (systemSlug) {
+    case "pce":
+      return "Supports PCE Raw RAM/ROM cheats (2000:FF, 2000:2:03E7, 2000:1:FF=01, ROM:14BC:00=03) and 8-hex AAAAAAVV.";
     case "gb":
       return "Supports GB/GBC Game Genie (XXX-XXX or XXX-XXX-XXX), GameShark (01XXYYYY), and Raw RAM (C000:FF or C000:1:FF).";
     case "gba":
@@ -964,6 +966,8 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
  */
 export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
   switch (systemSlug) {
+    case "pce":
+      return "Code (e.g. 2000:FF, 2000:2:03E7, 0010:99)";
     case "gb":
       return "Code (e.g. C000:FF, 001-50F, 001-50F-E6A, 01FF50C0)";
     case "gba":
@@ -1032,40 +1036,158 @@ export function parseCheatCode(
 
   const cleaned = trimmedUpper.replace(/\s+/g, "");
 
-  // Raw format: ADDR:SIZE:VAL or ADDR:VAL
-  const parts = cleaned.split(":");
-  if (parts.length === 3) {
-    const addr = Number.parseInt(parts[0]!, 16);
-    const sizeNum = Number.parseInt(parts[1]!, 10);
-    const value = Number.parseInt(parts[2]!, 16);
-    if (!Number.isFinite(addr) || !Number.isFinite(value) || (sizeNum !== 1 && sizeNum !== 2 && sizeNum !== 4)) {
-      throw new Error("Invalid raw cheat syntax. Expected HEX_ADDR:SIZE(1|2|4):HEX_VAL");
+  // Raw format: ADDR:VAL, ADDR:SIZE:VAL, REGION:ADDR:SIZE:VAL, or ROM:ADDR:VAL (optional =COMP suffix, $/0x prefix)
+  const eqIdx = cleaned.indexOf("=");
+  const rawMain = eqIdx >= 0 ? cleaned.slice(0, eqIdx) : cleaned;
+  const rawCmp = eqIdx >= 0 ? cleaned.slice(eqIdx + 1) : undefined;
+  const parts = rawMain.split(":");
+  const stripHexPrefix = (tok: string): string => tok.replace(/^(?:\$|0X)/, "");
+  const parseRawWidth = (tok: string): 1 | 2 | 4 | null => {
+    if (tok === "1" || tok === "8" || tok === "U8") return 1;
+    if (tok === "2" || tok === "16" || tok === "U16") return 2;
+    if (tok === "4" || tok === "32" || tok === "U32") return 4;
+    return null;
+  };
+  let compareVal: number | undefined;
+  if (rawCmp !== undefined) {
+    const cmpHex = stripHexPrefix(rawCmp);
+    if (!/^[0-9A-F]{1,8}$/.test(cmpHex)) {
+      throw new Error(`Invalid raw cheat compare value '${rawCmp}'.`);
+    }
+    compareVal = Number.parseInt(cmpHex, 16) >>> 0;
+  }
+
+  if (parts.length === 3 && parts[0] === "ROM") {
+    const addrHex = stripHexPrefix(parts[1]!);
+    const valHex = stripHexPrefix(parts[2]!);
+    if (!/^[0-9A-F]{1,8}$/.test(addrHex) || !/^[0-9A-F]{1,2}$/.test(valHex)) {
+      throw new Error("Invalid raw ROM cheat syntax. Expected ROM:HEX_ADDR:HEX_BYTE[=CMP]");
+    }
+    const addr = Number.parseInt(addrHex, 16) >>> 0;
+    const value = Number.parseInt(valHex, 16) & 0xff;
+    if (compareVal !== undefined && compareVal > 0xff) {
+      throw new Error("Raw ROM cheat compare value must fit in 8 bits (00..FF)");
     }
     return {
       id: makeCheatId(),
+      name: name?.trim() || `ROM $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
+      code:
+        compareVal !== undefined
+          ? `ROM:${addrHex}:${valHex}=${stripHexPrefix(rawCmp!)}`
+          : `ROM:${addrHex}:${valHex}`,
+      kind: "rom-compare-replace",
+      enabled: true,
+      addr,
+      size: 1,
+      value,
+      ...(compareVal !== undefined ? { compare: compareVal & 0xff } : {}),
+    };
+  }
+
+  if (parts.length === 4) {
+    const regHex = stripHexPrefix(parts[0]!);
+    const addrHex = stripHexPrefix(parts[1]!);
+    const sizeNum = parseRawWidth(parts[2]!);
+    const valHex = stripHexPrefix(parts[3]!);
+    if (
+      !/^[0-9A-F]{1,2}$/.test(regHex) ||
+      !/^[0-9A-F]{1,8}$/.test(addrHex) ||
+      !/^[0-9A-F]{1,8}$/.test(valHex) ||
+      sizeNum === null
+    ) {
+      throw new Error("Invalid raw cheat syntax. Expected REGION:HEX_ADDR:SIZE(1|2|4|8|16|32):HEX_VAL");
+    }
+    const regionId = Number.parseInt(regHex, 16) & 0xff;
+    const addr = Number.parseInt(addrHex, 16) >>> 0;
+    const value = Number.parseInt(valHex, 16) >>> 0;
+    return {
+      id: makeCheatId(),
+      name: name?.trim() || `RAM[${regionId}] $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
+      code:
+        compareVal !== undefined
+          ? `${regHex}:${addrHex}:${parts[2]!}:${valHex}=${stripHexPrefix(rawCmp!)}`
+          : `${regHex}:${addrHex}:${parts[2]!}:${valHex}`,
+      kind: "ram-write",
+      enabled: true,
+      addr,
+      size: sizeNum,
+      value,
+      bank: regionId,
+      ...(compareVal !== undefined ? { compare: compareVal } : {}),
+    };
+  }
+
+  if (parts.length === 3) {
+    const addrHex = stripHexPrefix(parts[0]!);
+    const valHex = stripHexPrefix(parts[2]!);
+    const sizeNum = parseRawWidth(parts[1]!);
+    if (
+      !/^[0-9A-F]{1,8}$/.test(addrHex) ||
+      !/^[0-9A-F]{1,8}$/.test(valHex) ||
+      sizeNum === null
+    ) {
+      throw new Error("Invalid raw cheat syntax. Expected HEX_ADDR:SIZE(1|2|4|8|16|32):HEX_VAL");
+    }
+    const addr = Number.parseInt(addrHex, 16);
+    const value = Number.parseInt(valHex, 16);
+    return {
+      id: makeCheatId(),
       name: name?.trim() || `RAM $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
-      code: cleaned,
+      code:
+        compareVal !== undefined
+          ? `${addrHex}:${parts[1]!}:${valHex}=${stripHexPrefix(rawCmp!)}`
+          : `${addrHex}:${parts[1]!}:${valHex}`,
       kind: "ram-write",
       enabled: true,
       addr: addr >>> 0,
       size: sizeNum,
       value: value >>> 0,
+      ...(compareVal !== undefined ? { compare: compareVal } : {}),
     };
   }
 
-  if (parts.length === 2 && /^[0-9A-F]{1,8}$/.test(parts[0]!) && /^[0-9A-F]{1,8}$/.test(parts[1]!)) {
-    const addr = Number.parseInt(parts[0]!, 16);
-    const value = Number.parseInt(parts[1]!, 16);
-    return {
-      id: makeCheatId(),
-      name: name?.trim() || `RAM $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
-      code: cleaned,
-      kind: "ram-write",
-      enabled: true,
-      addr: addr >>> 0,
-      size: value > 0xffff ? 4 : value > 0xff ? 2 : 1,
-      value: value >>> 0,
-    };
+  if (parts.length === 2) {
+    const addrHex = stripHexPrefix(parts[0]!);
+    const valHex = stripHexPrefix(parts[1]!);
+    if (/^[0-9A-F]{1,8}$/.test(addrHex) && /^[0-9A-F]{1,8}$/.test(valHex)) {
+      const addr = Number.parseInt(addrHex, 16);
+      const value = Number.parseInt(valHex, 16);
+      return {
+        id: makeCheatId(),
+        name: name?.trim() || `RAM $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
+        code:
+          compareVal !== undefined
+            ? `${addrHex}:${valHex}=${stripHexPrefix(rawCmp!)}`
+            : `${addrHex}:${valHex}`,
+        kind: "ram-write",
+        enabled: true,
+        addr: addr >>> 0,
+        size: value > 0xffff ? 4 : value > 0xff ? 2 : 1,
+        value: value >>> 0,
+        ...(compareVal !== undefined ? { compare: compareVal } : {}),
+      };
+    }
+  }
+
+  // PCE explicit mode: Raw RAM/ROM colon syntax (above) + 8-hex non-hyphenated AAAAAAVV (matching Rust runtime-common)
+  if (systemSlug === "pce") {
+    if (rawCmp === undefined && /^[0-9A-F]{8}$/.test(cleaned)) {
+      const addr = Number.parseInt(cleaned.slice(0, 6), 16) >>> 0;
+      const value = Number.parseInt(cleaned.slice(6, 8), 16) & 0xff;
+      return {
+        id: makeCheatId(),
+        name: name?.trim() || `PCE $${addr.toString(16).toUpperCase().padStart(6, "0")}`,
+        code: cleaned,
+        kind: "ram-write",
+        enabled: true,
+        addr,
+        size: 1,
+        value,
+      };
+    }
+    throw new Error(
+      `Unrecognized PCE cheat '${rawCode}'. Use Raw RAM/ROM format (2000:FF, 2000:2:03E7, ROM:14BC:00=03) or 8-hex AAAAAAVV.`,
+    );
   }
 
   // GB / GBC explicit mode: prioritize GB Game Genie (6/9 hex) and GB/GBC GameShark (8 hex)

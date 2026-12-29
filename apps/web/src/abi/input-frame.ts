@@ -413,6 +413,20 @@ export function padButtonBit(name: string): number {
       return BUTTON_BITS.C_LEFT;
     case "CRIGHT":
       return BUTTON_BITS.C_RIGHT;
+    case "I":
+      return BUTTON_BITS.A;
+    case "II":
+      return BUTTON_BITS.B;
+    case "III":
+      return BUTTON_BITS.X;
+    case "IV":
+      return BUTTON_BITS.Y;
+    case "V":
+      return BUTTON_BITS.L;
+    case "VI":
+      return BUTTON_BITS.R;
+    case "RUN":
+      return BUTTON_BITS.START;
     default:
       return 0;
   }

@@ -180,6 +180,14 @@ export function createCalibrationForSystem(
         deinterlace: "weave",
         ...overrides,
       };
+    case "pce":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
     case "nes":
     default:
       return { ...base, ...overrides };
@@ -243,8 +251,12 @@ export function computeDisplayViewport(
   const sw = Math.max(1, sourceWidth | 0);
   const sh = Math.max(1, sourceHeight | 0);
 
-  // NES overscan crop removes 8px from top and 8px from bottom when source is 240px tall
-  const cropY = config.overscanCrop && sh === 240 ? 8 : 0;
+  // Overscan crop trims top/bottom overscan toward 224 visible scanlines
+  // (NES/PCE 240p -> 8px top & bottom; PCE 242p -> 9px top & bottom -> 224 visible lines).
+  const cropY =
+    config.overscanCrop && sh > 224 && sh <= 242
+      ? Math.floor((sh - 224) / 2)
+      : 0;
   const visibleHeight = Math.max(1, sh - cropY * 2);
   let uvMinY = cropY / sh;
   let uvMaxY = (sh - cropY) / sh;
@@ -659,5 +671,75 @@ export function applyCgbLcdColorCorrectionRgb(r: number, g: number, b: number): 
     clampColorChannel(Math.pow(Math.max(0, Math.min(1, cr)), 1 / 2.2) * 255),
     clampColorChannel(Math.pow(Math.max(0, Math.min(1, cg)), 1 / 2.2) * 255),
     clampColorChannel(Math.pow(Math.max(0, Math.min(1, cb)), 1 / 2.2) * 255),
+  ];
+}
+
+export interface PceDotClockInfo {
+  readonly horizontalMode: 256 | 341 | 512;
+  readonly dotClockMhz: number;
+  readonly label: string;
+}
+
+/**
+ * Classifies a HuC6260 VCE horizontal output width into its corresponding PCE dot-clock mode:
+ * - `256` px -> `5.37 MHz` (standard)
+ * - `341` px -> `7.16 MHz` (mid-res)
+ * - `512` px -> `10.74 MHz` (hi-res)
+ */
+export function describePceDotClockMode(width: number): PceDotClockInfo {
+  const w = Math.max(1, width | 0);
+  if (w >= 426) {
+    return { horizontalMode: 512, dotClockMhz: 10.74, label: "512 px (10.74 MHz Hi-Res)" };
+  }
+  if (w >= 298) {
+    return { horizontalMode: 341, dotClockMhz: 7.16, label: "341 px (7.16 MHz Mid-Res)" };
+  }
+  return { horizontalMode: 256, dotClockMhz: 5.37, label: "256 px (5.37 MHz Standard)" };
+}
+
+/**
+ * Expands a HuC6260 VCE 9-bit GRB (`GGG_RRR_BBB`, 512 colors) entry to linear 8-bit RGB.
+ */
+export function pceVceGrb333ToRgb888(color9: number): GbRgbTriple {
+  const g3 = (color9 >>> 6) & 0x07;
+  const r3 = (color9 >>> 3) & 0x07;
+  const b3 = color9 & 0x07;
+  return [
+    Math.round((r3 * 255) / 7),
+    Math.round((g3 * 255) / 7),
+    Math.round((b3 * 255) / 7),
+  ];
+}
+
+/**
+ * Clean-room HuC6260 VCE NTSC composite color-space transform modeling the VCE's internal
+ * YUV/YIQ composite encoder chroma phase/saturation curve vs direct 9-bit RGB output.
+ */
+export function applyPceCompositeColorSpaceRgb(r: number, g: number, b: number): GbRgbTriple {
+  const rn = Math.max(0, Math.min(1, r / 255));
+  const gn = Math.max(0, Math.min(1, g / 255));
+  const bn = Math.max(0, Math.min(1, b / 255));
+
+  // Convert to YIQ, apply subtle VCE composite warmth/chroma phase rotation (+4.5 deg) & gain
+  const y = 0.299 * rn + 0.587 * gn + 0.114 * bn;
+  const i = 0.5959 * rn - 0.2746 * gn - 0.3213 * bn;
+  const q = 0.2115 * rn - 0.5227 * gn + 0.3112 * bn;
+
+  const phaseRad = (4.5 * Math.PI) / 180;
+  const cosP = Math.cos(phaseRad);
+  const sinP = Math.sin(phaseRad);
+  const sat = 1.06;
+  const ir = (i * cosP - q * sinP) * sat;
+  const qr = (i * sinP + q * cosP) * sat;
+  const yc = Math.pow(y, 1.05);
+
+  const cr = yc + 0.956 * ir + 0.621 * qr;
+  const cg = yc - 0.272 * ir - 0.647 * qr;
+  const cb = yc - 1.106 * ir + 1.703 * qr;
+
+  return [
+    clampColorChannel(cr * 255),
+    clampColorChannel(cg * 255),
+    clampColorChannel(cb * 255),
   ];
 }

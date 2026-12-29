@@ -7,6 +7,7 @@ import {
   GB_BOOT_ROM_SIZE_BYTES,
   GB_MBC3_RTC_BYTES,
   GBC_BOOT_ROM_SIZE_BYTES,
+  PCE_BRAM_SIZE_BYTES,
   PSX_BIOS_SIZE_BYTES,
   PSX_MEMORY_CARD_SIZE_BYTES,
   type FirmwareSlotDescriptor,
@@ -1171,6 +1172,64 @@ export function unpackGbBatteryAndRtc(
   };
 }
 
+/** Standard 8-byte formatted PC Engine 2 KiB BRAM header (`"HUBM"` + end `$8800` + free `$8010`). */
+export const PCE_BRAM_HUBM_HEADER = new Uint8Array([
+  0x48, 0x55, 0x42, 0x4d, 0x00, 0x88, 0x10, 0x80,
+]);
+
+/**
+ * Creates a clean-room formatted 2 KiB (`2048`-byte) PC Engine Backup RAM (BRAM) image
+ * initialized with the standard `HUBM` header.
+ */
+export function createFormattedPceBram(): Uint8Array {
+  const bram = new Uint8Array(PCE_BRAM_SIZE_BYTES);
+  bram.set(PCE_BRAM_HUBM_HEADER, 0);
+  return bram;
+}
+
+export function hasPceBramHubmHeader(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x48 &&
+    bytes[1] === 0x55 &&
+    bytes[2] === 0x42 &&
+    bytes[3] === 0x4d
+  );
+}
+
+/**
+ * Normalizes a BRAM byte array to exact 2 KiB (`2048` bytes), zero-padding shorter buffers
+ * or clamping longer buffers without modifying valid `HUBM` data.
+ */
+export function normalizePceBramBytes(bytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(PCE_BRAM_SIZE_BYTES);
+  out.set(bytes.subarray(0, PCE_BRAM_SIZE_BYTES), 0);
+  return out;
+}
+
+/**
+ * Validates an optional local BYO PCE System Card ROM image (`pce-syscard`):
+ * accepts standard System Card v1/v2 (128 KiB), Super System Card v3 / Arcade Card (256 KiB),
+ * and open homebrew stubs (8 KiB–1 MiB, with optional 512-byte copier header).
+ */
+export function validatePceSysCardBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey !== "pce-syscard") {
+    return { ok: true };
+  }
+  const len = bytes.byteLength;
+  const effectiveLen = len % 8192 === 512 ? len - 512 : len;
+  if (effectiveLen < 8192 || effectiveLen > 1024 * 1024 || effectiveLen % 8192 !== 0) {
+    return {
+      ok: false,
+      error: `Invalid PCE System Card size (${len} B). Expected an 8 KiB-aligned ROM between 8 KiB and 1 MiB (e.g. 128 KiB / 256 KiB, optional 512 B header).`,
+    };
+  }
+  return { ok: true };
+}
+
 /**
  * Validates optional BYO PSX BIOS slot byte size (`psx-bios`: 512 KiB = 524,288 bytes).
  */
@@ -1185,6 +1244,55 @@ export function validatePsxBiosBytes(
     };
   }
   return { ok: true };
+}
+
+export interface PceMediaHeaderInspection {
+  readonly format: "hucard" | "supergrafx" | "chd" | "cue" | "bin" | "unknown";
+  readonly hasCopierHeader: boolean;
+  readonly isOptical: boolean;
+}
+
+/**
+ * Clean-room media inspector for PC Engine / SuperGrafx HuCards (`.pce`, `.sgx`) and
+ * CD-ROM² optical disc images (`.cue`, `.bin`, `.chd` MComprHD magic).
+ */
+export function inspectPceMediaHeader(
+  filename: string,
+  headerBytes: Uint8Array,
+  totalSize = headerBytes.byteLength,
+): PceMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  // CHD magic "MComprHD" (4D 43 6F 6D 70 72 48 44)
+  if (
+    headerBytes.byteLength >= 8 &&
+    headerBytes[0] === 0x4d &&
+    headerBytes[1] === 0x43 &&
+    headerBytes[2] === 0x6f &&
+    headerBytes[3] === 0x6d &&
+    headerBytes[4] === 0x70 &&
+    headerBytes[5] === 0x72 &&
+    headerBytes[6] === 0x48 &&
+    headerBytes[7] === 0x44
+  ) {
+    return { format: "chd", hasCopierHeader: false, isOptical: true };
+  }
+  if (lower.endsWith(".chd")) {
+    return { format: "chd", hasCopierHeader: false, isOptical: true };
+  }
+  if (lower.endsWith(".cue")) {
+    return { format: "cue", hasCopierHeader: false, isOptical: true };
+  }
+  if (lower.endsWith(".bin")) {
+    return { format: "bin", hasCopierHeader: false, isOptical: true };
+  }
+  const hasCopierHeader = totalSize > 512 && totalSize % 8192 === 512;
+  if (lower.endsWith(".sgx")) {
+    return { format: "supergrafx", hasCopierHeader, isOptical: false };
+  }
+  if (lower.endsWith(".pce")) {
+    return { format: "hucard", hasCopierHeader, isOptical: false };
+  }
+  return { format: "unknown", hasCopierHeader: false, isOptical: false };
 }
 
 /**

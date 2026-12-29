@@ -10,13 +10,19 @@ import {
   packGbDmgPaletteRgb12,
   resolveGbDmgPalette,
 } from "../renderer/calibration.js";
-import { validateGbBootRomBytes, validatePsxBiosBytes } from "../storage/opfs-store.js";
+import {
+  validateGbBootRomBytes,
+  validatePceSysCardBytes,
+  validatePsxBiosBytes,
+} from "../storage/opfs-store.js";
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-core.js";
 import {
   createZeroRumbleState,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_PCE_PAD_CONFIG,
+  DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
@@ -24,6 +30,7 @@ import {
   GBA_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   normalizeRumbleState,
+  PCE_MEDIA_SLOT,
   PSP_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
   PSX_NTSC_FPS,
@@ -50,6 +57,9 @@ import {
   type MsxProfileConfig,
   type MsxRegion,
   type Nds3dScale,
+  type PceHardwareProfile,
+  type PcePadConfig,
+  type PceVideoOptions,
   type Psp3dScale,
   type PspUtilityDialogRequest,
   type PspUtilityDialogResponse,
@@ -138,6 +148,9 @@ export interface WasmBridgeMachineInstance {
   set_gb_profile?(profile: string): void;
   set_gb_dmg_palette?(rgb12: Uint8Array): void;
   set_gb_color_correction?(enabled: boolean): void;
+  set_pce_profile?(profile: string): void;
+  set_pce_video_options?(colorSpace: string, spriteLimit: boolean): void;
+  set_pce_pad_mode?(mode: string, turboI: boolean, turboII: boolean): void;
   set_video_options?(
     arg0: boolean | number,
     pgxpEnabled?: boolean,
@@ -232,7 +245,8 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "gba-bios" ||
     key === "gb-boot" ||
     key === "gbc-boot" ||
-    key === "psx-bios"
+    key === "psx-bios" ||
+    key === "pce-syscard"
   ) {
     return "bios";
   }
@@ -430,6 +444,9 @@ export class WasmHybridCore implements CoreInstance {
   private psxRegion: PsxRegion = "auto";
   private psxVideoOptions: PsxVideoOptions = { ...DEFAULT_PSX_VIDEO_OPTIONS };
   private psxControllerMode: PsxControllerMode = "dualshock";
+  private pceProfile: PceHardwareProfile = "auto";
+  private pceVideoOptions: PceVideoOptions = { ...DEFAULT_PCE_VIDEO_OPTIONS };
+  private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -587,6 +604,11 @@ export class WasmHybridCore implements CoreInstance {
       const check = validatePsxBiosBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid PSX firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "pce") {
+      const check = validatePceSysCardBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid PCE firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -861,6 +883,71 @@ export class WasmHybridCore implements CoreInstance {
       return true;
     }
     return this.mountHostMedia(PSX_MEDIA_SLOT.DISC, name, handle, totalSize, false);
+  }
+
+  setPceProfile(profile: PceHardwareProfile): void {
+    const valid: PceHardwareProfile =
+      profile === "pce" ||
+      profile === "supergrafx" ||
+      profile === "cdrom2" ||
+      profile === "super-cdrom2" ||
+      profile === "arcade-card"
+        ? profile
+        : "auto";
+    this.pceProfile = valid;
+    this.bridge.set_pce_profile?.(this.pceProfile);
+    if (this.descriptor.slug === "pce") {
+      const nextStride = this.pceProfile === "arcade-card" ? 4 : 1;
+      this.descriptor = {
+        ...this.descriptor,
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    if (this.bridge.rewind_memory_bytes() === 0) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  getPceProfile(): PceHardwareProfile {
+    return this.pceProfile;
+  }
+
+  setPceVideoOptions(options: PceVideoOptions): void {
+    this.pceVideoOptions = {
+      colorSpace: options.colorSpace === "composite" ? "composite" : "rgb",
+      spriteLimit: Boolean(options.spriteLimit),
+    };
+    this.bridge.set_pce_video_options?.(
+      this.pceVideoOptions.colorSpace,
+      this.pceVideoOptions.spriteLimit,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getPceVideoOptions(): PceVideoOptions {
+    return this.pceVideoOptions;
+  }
+
+  setPcePadConfig(config: PcePadConfig): void {
+    this.pcePadConfig = {
+      mode: config.mode === "6-button" ? "6-button" : "2-button",
+      turboI: Boolean(config.turboI),
+      turboII: Boolean(config.turboII),
+    };
+    this.bridge.set_pce_pad_mode?.(
+      this.pcePadConfig.mode,
+      this.pcePadConfig.turboI,
+      this.pcePadConfig.turboII,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getPcePadConfig(): PcePadConfig {
+    return this.pcePadConfig;
   }
 
   mountHostMedia(
@@ -1164,6 +1251,9 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "psx") {
       return this.getMediaBytes(PSX_MEDIA_SLOT.MC0);
     }
+    if (this.descriptor.slug === "pce") {
+      return this.getMediaBytes(PCE_MEDIA_SLOT.BRAM);
+    }
     return null;
   }
 
@@ -1199,6 +1289,10 @@ export class WasmHybridCore implements CoreInstance {
     } else if (this.descriptor.slug === "psx" && bytes.byteLength > 0) {
       this.bridge.mount_media(PSX_MEDIA_SLOT.MC0, bytes, true);
       this.mountedWritableSlots.set(PSX_MEDIA_SLOT.MC0, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "pce" && bytes.byteLength > 0) {
+      this.bridge.mount_media(PCE_MEDIA_SLOT.BRAM, bytes, true);
+      this.mountedWritableSlots.set(PCE_MEDIA_SLOT.BRAM, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
     }
   }
@@ -1266,6 +1360,7 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   gba: "WasmulatorGba",
   gb: "WasmulatorGb",
   psx: "WasmulatorPsx",
+  pce: "WasmulatorPce",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

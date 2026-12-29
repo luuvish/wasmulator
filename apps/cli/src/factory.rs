@@ -1093,6 +1093,9 @@ impl MachineFactory for DefaultMachineFactory {
             SystemId::Psx => Err(CliError::UnsupportedSystem(String::from(
                 "system 'psx' is not wired into wasmulator-cli yet",
             ))),
+            SystemId::Pce => Err(CliError::UnsupportedSystem(String::from(
+                "system 'pce' is scheduled for Phase 9 Wave 2 CLI integration",
+            ))),
         }
     }
 }
@@ -2702,5 +2705,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn factory_handles_pce_stub_and_raw_cheats_cleanly() {
+        let factory = DefaultMachineFactory;
+        let cfg = MachineLaunchConfig::new(SystemId::Pce, None);
+        let err = factory
+            .create(&cfg)
+            .err()
+            .expect("PCE CLI wiring belongs to Phase 9 Wave 2");
+        assert!(matches!(err, CliError::UnsupportedSystem(_)));
+
+        let engine = parse_cheat_specs(
+            SystemId::Pce,
+            &[String::from(
+                "2010:63,1F0020:16:03E7;02:180000:8:7F,ROM:028123:EA=A9",
+            )],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 4);
     }
 }

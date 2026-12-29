@@ -3026,3 +3026,997 @@ expected_files = [
   "EBOOT.PBP",
 ]
 sha256 = "cb5737fbf5aae1fcbcfcdbc7dcc85d761559d4c21a83b8366d39c227598273e4"
+
+# =============================================================================
+# Phase 9 — PC Engine / TurboGrafx-16, SuperGrafx & CD-ROM² Open Test Suites
+# =============================================================================
+#
+# Strict license policy:
+# - Every pinned PCE suite below uses a verified MIT license audited directly
+#   against its upstream LICENSE file and source headers.
+# - Copyleft suites (e.g. 240p Test Suite), unlicensed ROM collections without
+#   explicit permissive license grants (e.g. Chris Covell CPU_Test,
+#   rgalland/PCEngine_TestRoms), suites bundling third-party all-rights-reserved
+#   assets (e.g. sg_test5.pce), commercial ROMs, and proprietary System Card
+#   BIOS images are intentionally EXCLUDED.
+#
+# Tier 1: Silicon / CPU Single-Step Instruction Test Vectors (WDC 65C02)
+# Upstream commit: SingleStepTests/65x02 @ 2f6980a2d95757486c7bee24355c360e40e2a224
+# Curated 48-opcode suite (480,000 exact bus-cycle vectors) covering every WDC
+# 65C02 addressing mode, CMOS extensions (BRA, STZ, PHX/PLX, PHY/PLY, TSB/TRB,
+# INC/DEC A, BIT #imm/abs,X, (zp) indirect, JMP (abs) page-wrap fix,
+# JMP (abs,X)), CMOS BCD decimal ADC/SBC flags, BRK D-flag clear, RMW, and
+# Rockwell bit instructions (RMB/SMB/BBR/BBS) shared with the HuC6280.
+# =============================================================================
+
+[[suites]]
+id = "single-step-65x02-wdc65c02"
+system = "pce"
+tier = 1
+description = "SingleStepTests/65x02 JSON instruction-by-instruction vectors for WDC 65C02 (wdc65c02/v1, curated 48 opcodes)"
+upstream_repo = "https://github.com/SingleStepTests/65x02"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/65x02/blob/2f6980a2d95757486c7bee24355c360e40e2a224/LICENSE"
+attribution = "Thomas Harte / SingleStepTests contributors"
+
+[[suites.assets]]
+id = "wdc65c02-00-brk"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/00.json"
+dest = "pce/single-step-wdc65c02/v1/00.json"
+sha256 = "92b3c344f09f29dac2c93df216b61e4aeaa4ebceeeef6b4e1a9a3ba4ffade128"
+
+[[suites.assets]]
+id = "wdc65c02-04-tsb-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/04.json"
+dest = "pce/single-step-wdc65c02/v1/04.json"
+sha256 = "94ecf72eb9519dccd268deaed266c1e43f32a21531284c1a67429da28bcff27a"
+
+[[suites.assets]]
+id = "wdc65c02-07-rmb0-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/07.json"
+dest = "pce/single-step-wdc65c02/v1/07.json"
+sha256 = "4477e951b23fec39ec44f53fe91e77315e64430da6af7eb0bbc9b70bc571b41b"
+
+[[suites.assets]]
+id = "wdc65c02-0f-bbr0-zp-rel"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/0f.json"
+dest = "pce/single-step-wdc65c02/v1/0f.json"
+sha256 = "d197d3eb47d853c3f613d7d4144f4b81406e3775501ac63bf0a8022089fd594c"
+
+[[suites.assets]]
+id = "wdc65c02-14-trb-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/14.json"
+dest = "pce/single-step-wdc65c02/v1/14.json"
+sha256 = "a48eaa7121934f06d58245485e345fd5d6af3ba07e3c4f2b54ea534f5dd83347"
+
+[[suites.assets]]
+id = "wdc65c02-1a-inc-a"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/1a.json"
+dest = "pce/single-step-wdc65c02/v1/1a.json"
+sha256 = "caf4bd9c84cc9678c50b998a0785c73b4586bd94b627fec421cf4ac875ad726d"
+
+[[suites.assets]]
+id = "wdc65c02-20-jsr-abs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/20.json"
+dest = "pce/single-step-wdc65c02/v1/20.json"
+sha256 = "81cdc9d3b455fe470521bd90a7317dd15e532e655bf73868c8bed2bf02bad8d7"
+
+[[suites.assets]]
+id = "wdc65c02-24-bit-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/24.json"
+dest = "pce/single-step-wdc65c02/v1/24.json"
+sha256 = "4f085b7b75d478195829941576bd479715cce4bcf8abbe3d21f213c7ac1b1c03"
+
+[[suites.assets]]
+id = "wdc65c02-28-plp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/28.json"
+dest = "pce/single-step-wdc65c02/v1/28.json"
+sha256 = "0db662c3a10734ccadea88f7966657b5757414d2d8c71869c7d74902e6720c89"
+
+[[suites.assets]]
+id = "wdc65c02-2e-rol-abs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/2e.json"
+dest = "pce/single-step-wdc65c02/v1/2e.json"
+sha256 = "5ecbb930253922e21ed3df0ccbf18faef1ff54408648cfd989d70599e6159eba"
+
+[[suites.assets]]
+id = "wdc65c02-3a-dec-a"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/3a.json"
+dest = "pce/single-step-wdc65c02/v1/3a.json"
+sha256 = "f02f6cc4b8c776750aeb2c79c7e5164f49ae30e40e4d924dd76e338464729082"
+
+[[suites.assets]]
+id = "wdc65c02-3c-bit-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/3c.json"
+dest = "pce/single-step-wdc65c02/v1/3c.json"
+sha256 = "e5ba1b5d450dcc11e66d3e952e679a9525cb9acb61210aaa12fcf868675ff7a1"
+
+[[suites.assets]]
+id = "wdc65c02-40-rti"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/40.json"
+dest = "pce/single-step-wdc65c02/v1/40.json"
+sha256 = "75b36181b65365c3022bd10dec3461ee71ca9e2f1b075c147dc40564c6edf286"
+
+[[suites.assets]]
+id = "wdc65c02-48-pha"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/48.json"
+dest = "pce/single-step-wdc65c02/v1/48.json"
+sha256 = "9eebb3060d1eda886d8a1952ac371bd7ec8471b01a63b8f3e08e0abe907ad81f"
+
+[[suites.assets]]
+id = "wdc65c02-4c-jmp-abs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/4c.json"
+dest = "pce/single-step-wdc65c02/v1/4c.json"
+sha256 = "4ba0159ca936de58a4c9a37b775ba84087c6f3d41fdc8dd203774958dc9a9637"
+
+[[suites.assets]]
+id = "wdc65c02-5a-phy"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/5a.json"
+dest = "pce/single-step-wdc65c02/v1/5a.json"
+sha256 = "d5a29e8c572215b144d80f8b00d822a9075044384a3055c8293d24478ab8ab75"
+
+[[suites.assets]]
+id = "wdc65c02-60-rts"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/60.json"
+dest = "pce/single-step-wdc65c02/v1/60.json"
+sha256 = "88f4070172527844189ef0cb7274577384662d8075f4f9e9fb3e274b2f209401"
+
+[[suites.assets]]
+id = "wdc65c02-64-stz-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/64.json"
+dest = "pce/single-step-wdc65c02/v1/64.json"
+sha256 = "dcfc93218d41f366a308feadbe17a8092ac2736272c002b425891f0b4518a632"
+
+[[suites.assets]]
+id = "wdc65c02-66-ror-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/66.json"
+dest = "pce/single-step-wdc65c02/v1/66.json"
+sha256 = "189d3afea36c8cdce2a55c1518f78f265b946dfbb694fa75457a10c68861ff5c"
+
+[[suites.assets]]
+id = "wdc65c02-69-adc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/69.json"
+dest = "pce/single-step-wdc65c02/v1/69.json"
+sha256 = "52d3563e122489cb113c07c21ed1590c4ee9c9971f306e05e5dd0c32f78e71be"
+
+[[suites.assets]]
+id = "wdc65c02-6c-jmp-ind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/6c.json"
+dest = "pce/single-step-wdc65c02/v1/6c.json"
+sha256 = "38bb87fb9ecc127c6c0e94cdbe748d70e3dc2fe25086d5a07b4a67dce0a2cf7b"
+
+[[suites.assets]]
+id = "wdc65c02-72-adc-zpind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/72.json"
+dest = "pce/single-step-wdc65c02/v1/72.json"
+sha256 = "48a7d1aca48badf4a0d063da279cf926cf66eafcea750703d3742f5e490eb567"
+
+[[suites.assets]]
+id = "wdc65c02-77-rmb7-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/77.json"
+dest = "pce/single-step-wdc65c02/v1/77.json"
+sha256 = "b76d5bc2a3bb84cf4a36775ab5fe6ef0dbc2ed8f706ce77127e4f824073480b3"
+
+[[suites.assets]]
+id = "wdc65c02-7a-ply"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/7a.json"
+dest = "pce/single-step-wdc65c02/v1/7a.json"
+sha256 = "6acef7db4d1fbe5bf5988c3cd0aa58a21ff4c8be98bc5076e6bb066697a409bc"
+
+[[suites.assets]]
+id = "wdc65c02-7c-jmp-absxind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/7c.json"
+dest = "pce/single-step-wdc65c02/v1/7c.json"
+sha256 = "60c8026ea45bf08d742c68b5df90ee6b40a5452eda5f7cf504328fd58b727847"
+
+[[suites.assets]]
+id = "wdc65c02-80-bra-rel"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/80.json"
+dest = "pce/single-step-wdc65c02/v1/80.json"
+sha256 = "96cbbddd5e01a04df02c958ce6326b096ac7b5044e54dc27e3260186fed278f9"
+
+[[suites.assets]]
+id = "wdc65c02-87-smb0-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/87.json"
+dest = "pce/single-step-wdc65c02/v1/87.json"
+sha256 = "0f99b6fb71c5cb07efd004ef3e8575cf42ed9b9266c2a50df14e784f9cb0ad03"
+
+[[suites.assets]]
+id = "wdc65c02-89-bit-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/89.json"
+dest = "pce/single-step-wdc65c02/v1/89.json"
+sha256 = "2de520c1f25a4179612e2fee72bed6bcb32d8389f8b8c12d6ece0dab87d248d9"
+
+[[suites.assets]]
+id = "wdc65c02-92-sta-zpind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/92.json"
+dest = "pce/single-step-wdc65c02/v1/92.json"
+sha256 = "1b8c271828a7deb3a1ba2233f2aaebbc70c682fd51ee03a5fa87946c8ff33eaa"
+
+[[suites.assets]]
+id = "wdc65c02-9d-sta-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/9d.json"
+dest = "pce/single-step-wdc65c02/v1/9d.json"
+sha256 = "d96e74497f1a0c0f9a0e44189802a31cb3fbaf566cf8ff7a36bd6baab62a77ea"
+
+[[suites.assets]]
+id = "wdc65c02-9e-stz-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/9e.json"
+dest = "pce/single-step-wdc65c02/v1/9e.json"
+sha256 = "be6050adec51121561c44605b18b89316ef622ace6712434cee44496ac671f01"
+
+[[suites.assets]]
+id = "wdc65c02-a1-lda-indx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/a1.json"
+dest = "pce/single-step-wdc65c02/v1/a1.json"
+sha256 = "3c8a449f0a1e917d325c9540527171e5e7d8e1792e6584d10ca5c874d243ad7c"
+
+[[suites.assets]]
+id = "wdc65c02-a9-lda-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/a9.json"
+dest = "pce/single-step-wdc65c02/v1/a9.json"
+sha256 = "09fbe34f626eda86516f1fd0f270827e9bf7d174a4fe2ab5c33aae3f5c3aa5cd"
+
+[[suites.assets]]
+id = "wdc65c02-b1-lda-indy"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/b1.json"
+dest = "pce/single-step-wdc65c02/v1/b1.json"
+sha256 = "5e906eb1f0900493cc34e80d7d1d9af7f543086398fc8b03a7fefeca6a171522"
+
+[[suites.assets]]
+id = "wdc65c02-b2-lda-zpind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/b2.json"
+dest = "pce/single-step-wdc65c02/v1/b2.json"
+sha256 = "e92bc4654f5c7f214de2a6a9b91bfc0fe5c7566526cc10087cfff876931d11e2"
+
+[[suites.assets]]
+id = "wdc65c02-b5-lda-zpx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/b5.json"
+dest = "pce/single-step-wdc65c02/v1/b5.json"
+sha256 = "c178b8de51e35bd5900dd27629542957a8145cb25d4ff27736855ab963803f45"
+
+[[suites.assets]]
+id = "wdc65c02-bd-lda-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/bd.json"
+dest = "pce/single-step-wdc65c02/v1/bd.json"
+sha256 = "113b89cbf187136fcc3f3a0f9f2cbf8f8d926cdafd7b34004d7eb0ef010f9396"
+
+[[suites.assets]]
+id = "wdc65c02-c9-cmp-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/c9.json"
+dest = "pce/single-step-wdc65c02/v1/c9.json"
+sha256 = "abdba374717b8d82c32d3987718574e8eaa756d7b92e8df699dbe3a3890d2457"
+
+[[suites.assets]]
+id = "wdc65c02-d0-bne-rel"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/d0.json"
+dest = "pce/single-step-wdc65c02/v1/d0.json"
+sha256 = "e581fc81ea56b0a811b64b5d3afc0702aed149c97339b551493b6e161fd21244"
+
+[[suites.assets]]
+id = "wdc65c02-da-phx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/da.json"
+dest = "pce/single-step-wdc65c02/v1/da.json"
+sha256 = "a0815f5d6761a0bf1b14163bde06917fc6dc62903da448da38a4779d93129d46"
+
+[[suites.assets]]
+id = "wdc65c02-e6-inc-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/e6.json"
+dest = "pce/single-step-wdc65c02/v1/e6.json"
+sha256 = "41bef697ca241f90f2371d30ae380ee72e71d33d67c6981b7ef6a3787d4042f0"
+
+[[suites.assets]]
+id = "wdc65c02-e9-sbc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/e9.json"
+dest = "pce/single-step-wdc65c02/v1/e9.json"
+sha256 = "d91b1426ead6adbbdfb56bd64feafe8640c9eac981796a47bb0ddbd1891f5689"
+
+[[suites.assets]]
+id = "wdc65c02-ea-nop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/ea.json"
+dest = "pce/single-step-wdc65c02/v1/ea.json"
+sha256 = "28090c731deddb76a25fc5819681b8484791e8051a3b35957e71d47f62259c33"
+
+[[suites.assets]]
+id = "wdc65c02-f2-sbc-zpind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/f2.json"
+dest = "pce/single-step-wdc65c02/v1/f2.json"
+sha256 = "8df864e5e7cf09fb65581dbab2f8c6cb3bdb328c2ec81855ea672956719e611e"
+
+[[suites.assets]]
+id = "wdc65c02-f7-smb7-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/f7.json"
+dest = "pce/single-step-wdc65c02/v1/f7.json"
+sha256 = "d9a728624f066b0aeb8ec64110be882c9e838d9b1fbdf49bf061cf09d520405b"
+
+[[suites.assets]]
+id = "wdc65c02-fa-plx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/fa.json"
+dest = "pce/single-step-wdc65c02/v1/fa.json"
+sha256 = "2865b35871d6c7cbe0ab7fa863cf64e8467524c9c75ae26fcb5a98b02b696cfc"
+
+[[suites.assets]]
+id = "wdc65c02-fe-inc-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/fe.json"
+dest = "pce/single-step-wdc65c02/v1/fe.json"
+sha256 = "8af732bc7fe2f13ca55e6e6ab9aaa56fc4364da458140521ad0b299a1971f2b1"
+
+[[suites.assets]]
+id = "wdc65c02-ff-bbs7-zp-rel"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/65x02/2f6980a2d95757486c7bee24355c360e40e2a224/wdc65c02/v1/ff.json"
+dest = "pce/single-step-wdc65c02/v1/ff.json"
+sha256 = "ea5dbe27430abc53f2a70b0b028bffd5914d2844be907f010f4b9eaa959c6e78"
+
+# =============================================================================
+# Tier 1: Silicon / CPU Single-Step Instruction Test Vectors (Hudson HuC6280)
+# Upstream commit: SingleStepTests/huc6280 @ 4ce378e04e243437e6f74dfe76c3cb7c70e45bf1
+# Curated 52-opcode binary vector suite (+ MIT transcode_json.py decoder)
+# covering all HuC6280 extensions: MMU (TAM/TMA), hardware block transfers
+# (TII/TDD/TIN/TIA/TAI), direct VDC I/O (ST0/ST1/ST2), TST, SET (T-flag ALU
+# mode with ORA/AND/EOR/ADC), SXY/SAX/SAY/CLA/CLX/CLY, BSR, CSH/CSL, Rockwell
+# bit ops (RMB/SMB/BBR/BBS), and core CMOS 65C02 ops with MPR translation.
+# =============================================================================
+
+[[suites]]
+id = "single-step-huc6280"
+system = "pce"
+tier = 1
+description = "SingleStepTests/huc6280 binary instruction-by-instruction vectors for Hudson HuC6280 (v1, curated 52 opcodes + decoder)"
+upstream_repo = "https://github.com/SingleStepTests/huc6280"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/huc6280/blob/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/LICENSE"
+attribution = "SingleStepTests contributors"
+
+[[suites.assets]]
+id = "huc6280-transcode-json"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/transcode_json.py"
+dest = "pce/single-step-huc6280/transcode_json.py"
+sha256 = "692d3d8b927f9062dd57f063a559478051322cf95cafb7a80510f447856bf0b9"
+
+[[suites.assets]]
+id = "huc6280-00-brk"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/00.json.bin"
+dest = "pce/single-step-huc6280/v1/00.json.bin"
+sha256 = "ccbd5bcb14dc76a789e14c49c95f53231c8a0313456e3dcedbae18f4c3ab330f"
+
+[[suites.assets]]
+id = "huc6280-02-sxy"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/02.json.bin"
+dest = "pce/single-step-huc6280/v1/02.json.bin"
+sha256 = "b0a38cb4b03ae9dc96ea5b37aac76faaca9dbdf9a2588660687ae9ea223d5c63"
+
+[[suites.assets]]
+id = "huc6280-03-st0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/03.json.bin"
+dest = "pce/single-step-huc6280/v1/03.json.bin"
+sha256 = "6cda52cd0c3625758c70dc64e07c36e87ef672723e3e9a5681bc4d1df8301f6d"
+
+[[suites.assets]]
+id = "huc6280-04-tsb-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/04.json.bin"
+dest = "pce/single-step-huc6280/v1/04.json.bin"
+sha256 = "cfd5c2b53a7a427920dac21e43c7310ecdb713afab1dd496620e8064c415395e"
+
+[[suites.assets]]
+id = "huc6280-05-ora-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/05.json.bin"
+dest = "pce/single-step-huc6280/v1/05.json.bin"
+sha256 = "dd2fa3332bdb2f358e8d1e5e706437d9d2279711ad1a2a13d799d56087d8f242"
+
+[[suites.assets]]
+id = "huc6280-07-rmb0-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/07.json.bin"
+dest = "pce/single-step-huc6280/v1/07.json.bin"
+sha256 = "ca097806981dc3680d4589a0fe09932c875a61590c1355cfd3d3ee1252f7de08"
+
+[[suites.assets]]
+id = "huc6280-09-ora-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/09.json.bin"
+dest = "pce/single-step-huc6280/v1/09.json.bin"
+sha256 = "6ad4c74fb164a25c86e260d9d2053ddf9718c044946d44f6578f3be48bc19b67"
+
+[[suites.assets]]
+id = "huc6280-0f-bbr0-zp-rel"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/0f.json.bin"
+dest = "pce/single-step-huc6280/v1/0f.json.bin"
+sha256 = "7c14b7c796cafd688d671cea32bd433ae115f435435057befae2fba591057dcb"
+
+[[suites.assets]]
+id = "huc6280-13-st1"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/13.json.bin"
+dest = "pce/single-step-huc6280/v1/13.json.bin"
+sha256 = "570420604f1d0f694b789787c264e31544f019f20c0f7dd54afe04a001b9f002"
+
+[[suites.assets]]
+id = "huc6280-14-trb-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/14.json.bin"
+dest = "pce/single-step-huc6280/v1/14.json.bin"
+sha256 = "ad095e6dcb0986a3e78bd97f873492de18fe5984bf4e91cdb7bae384a841985d"
+
+[[suites.assets]]
+id = "huc6280-1a-inc-a"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/1a.json.bin"
+dest = "pce/single-step-huc6280/v1/1a.json.bin"
+sha256 = "d9329ba1d30e7c8083afa362d56fcb8d048b99974240e42f22def65e6dd5a5df"
+
+[[suites.assets]]
+id = "huc6280-20-jsr-abs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/20.json.bin"
+dest = "pce/single-step-huc6280/v1/20.json.bin"
+sha256 = "c14cdb61c1f618f7538d0c937cb7540cc6b0692b3d9a9774780eab6348e251b7"
+
+[[suites.assets]]
+id = "huc6280-22-sax"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/22.json.bin"
+dest = "pce/single-step-huc6280/v1/22.json.bin"
+sha256 = "ac628510d0c1c0e7165f207de51d14fd0747e9c1fc81511c37e2edd573b1c600"
+
+[[suites.assets]]
+id = "huc6280-23-st2"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/23.json.bin"
+dest = "pce/single-step-huc6280/v1/23.json.bin"
+sha256 = "148b452cb4e6ba6a7094010d0a128a4c83417977062ad1ef976700ef884191f1"
+
+[[suites.assets]]
+id = "huc6280-25-and-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/25.json.bin"
+dest = "pce/single-step-huc6280/v1/25.json.bin"
+sha256 = "3a1c62b5f545b74d7e4fbeeb5a14e4f2e00f14877a913a55ba86b962963d9fc2"
+
+[[suites.assets]]
+id = "huc6280-29-and-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/29.json.bin"
+dest = "pce/single-step-huc6280/v1/29.json.bin"
+sha256 = "f3586acf2d3544348229b1f280fddfe0e4d7fa6fd21ae45718249f6b1f0c68ee"
+
+[[suites.assets]]
+id = "huc6280-3a-dec-a"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/3a.json.bin"
+dest = "pce/single-step-huc6280/v1/3a.json.bin"
+sha256 = "b9493a9a1f65610f5430035660617ae0f68c1cd01617de645e95d6ed42277319"
+
+[[suites.assets]]
+id = "huc6280-40-rti"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/40.json.bin"
+dest = "pce/single-step-huc6280/v1/40.json.bin"
+sha256 = "77815d3731d1e0644b49bfb0949665cd599bfc68de044b696b7f2088f8489ddf"
+
+[[suites.assets]]
+id = "huc6280-42-say"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/42.json.bin"
+dest = "pce/single-step-huc6280/v1/42.json.bin"
+sha256 = "f1aae94186cfb646ac9f5382a179ce30d87c762f098152fcac7db54180f34173"
+
+[[suites.assets]]
+id = "huc6280-43-tma"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/43.json.bin"
+dest = "pce/single-step-huc6280/v1/43.json.bin"
+sha256 = "9a8983a69eabee119b82a2a45c6d3da6841bd16f1848f5666fd4461e3f3a7717"
+
+[[suites.assets]]
+id = "huc6280-44-bsr-rel"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/44.json.bin"
+dest = "pce/single-step-huc6280/v1/44.json.bin"
+sha256 = "c9ad3afd4697ca7ee4a31dc1d86afc1bb330a4ceb029360fd39e695478003ccc"
+
+[[suites.assets]]
+id = "huc6280-45-eor-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/45.json.bin"
+dest = "pce/single-step-huc6280/v1/45.json.bin"
+sha256 = "79594a969b5983aff967d09255cae101f9fffd9843cf3166f6f8e96b2064a06d"
+
+[[suites.assets]]
+id = "huc6280-49-eor-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/49.json.bin"
+dest = "pce/single-step-huc6280/v1/49.json.bin"
+sha256 = "bdba2490aac3ccea5bb780031a12ac59277c9eafdb017ffd7c0f338c4ae8a230"
+
+[[suites.assets]]
+id = "huc6280-53-tam"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/53.json.bin"
+dest = "pce/single-step-huc6280/v1/53.json.bin"
+sha256 = "5597e22d0e3d5289b6bdfcc6c12806ea484323a48fbffe1eb667682e2fa225b8"
+
+[[suites.assets]]
+id = "huc6280-54-csl"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/54.json.bin"
+dest = "pce/single-step-huc6280/v1/54.json.bin"
+sha256 = "378ecada90d994828bd7a2807cc53d3531fc549ace08987deb1798a08660ca8b"
+
+[[suites.assets]]
+id = "huc6280-60-rts"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/60.json.bin"
+dest = "pce/single-step-huc6280/v1/60.json.bin"
+sha256 = "ff2386c308f385802c37560ba04222bacd3b1d59edd3f3848079e2b0c0f67a3c"
+
+[[suites.assets]]
+id = "huc6280-62-cla"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/62.json.bin"
+dest = "pce/single-step-huc6280/v1/62.json.bin"
+sha256 = "c078826880d39633729627eb55f413e2c7a07a010ef8dd3bf858978a67409ddc"
+
+[[suites.assets]]
+id = "huc6280-64-stz-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/64.json.bin"
+dest = "pce/single-step-huc6280/v1/64.json.bin"
+sha256 = "1d309254d082336e435fb24cf944753343182d238a94068275645a28b1434377"
+
+[[suites.assets]]
+id = "huc6280-69-adc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/69.json.bin"
+dest = "pce/single-step-huc6280/v1/69.json.bin"
+sha256 = "8f8b461c83786a22fed835c623497b96a9acac7a321e9729f2582f07f6b6d002"
+
+[[suites.assets]]
+id = "huc6280-6c-jmp-ind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/6c.json.bin"
+dest = "pce/single-step-huc6280/v1/6c.json.bin"
+sha256 = "39dd8066dfdbcdceabf9d88545502badca7e4e64233fa7d2403daf2511cc447a"
+
+[[suites.assets]]
+id = "huc6280-72-adc-zpind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/72.json.bin"
+dest = "pce/single-step-huc6280/v1/72.json.bin"
+sha256 = "27fd3bafe3e5de7a3538d07519168f230a79ffd92f42473847f8397b2b3b3a3f"
+
+[[suites.assets]]
+id = "huc6280-73-tii"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/73.json.bin"
+dest = "pce/single-step-huc6280/v1/73.json.bin"
+sha256 = "fe94b5eda9ec50491bbde537e37bb73492f0f243637c30c1bb6d355fb0538067"
+
+[[suites.assets]]
+id = "huc6280-7c-jmp-absxind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/7c.json.bin"
+dest = "pce/single-step-huc6280/v1/7c.json.bin"
+sha256 = "061c2794f8aea9b9c0888deafe5cc6e081f19a764680c970761a712a02d5d0d5"
+
+[[suites.assets]]
+id = "huc6280-80-bra-rel"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/80.json.bin"
+dest = "pce/single-step-huc6280/v1/80.json.bin"
+sha256 = "e954cfb2754c723ee60768bc8541a3cdbe8b700bce95e45e6bdf096f12cf1da1"
+
+[[suites.assets]]
+id = "huc6280-82-clx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/82.json.bin"
+dest = "pce/single-step-huc6280/v1/82.json.bin"
+sha256 = "b1834e3d5703d97455f11e93df44b643d1b56b5e68501cbf17bb0bfbab324159"
+
+[[suites.assets]]
+id = "huc6280-83-tst-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/83.json.bin"
+dest = "pce/single-step-huc6280/v1/83.json.bin"
+sha256 = "8555a1b81b15573034a891a46e748fae7b0a59d2b61a96ddad5c7672a3e117ff"
+
+[[suites.assets]]
+id = "huc6280-87-smb0-zp"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/87.json.bin"
+dest = "pce/single-step-huc6280/v1/87.json.bin"
+sha256 = "831a31f2d37289ba2cdddbb6e672c2f4d74ba6fe2dbabc01b6a51063dea1fc69"
+
+[[suites.assets]]
+id = "huc6280-89-bit-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/89.json.bin"
+dest = "pce/single-step-huc6280/v1/89.json.bin"
+sha256 = "82c6fd6056235c8b3cfed7a0f779ddebad4c040e5d4ea6c4c4b375d252293f63"
+
+[[suites.assets]]
+id = "huc6280-93-tst-abs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/93.json.bin"
+dest = "pce/single-step-huc6280/v1/93.json.bin"
+sha256 = "95c15e5b6867a74e33e9d555298f4cf61a0164031a8e40da946cb9a6835af41b"
+
+[[suites.assets]]
+id = "huc6280-9e-stz-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/9e.json.bin"
+dest = "pce/single-step-huc6280/v1/9e.json.bin"
+sha256 = "e5e0228f667f5d74d68514fca40b07037ca3468603c69713ae8f86b25606d691"
+
+[[suites.assets]]
+id = "huc6280-a3-tst-zpx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/a3.json.bin"
+dest = "pce/single-step-huc6280/v1/a3.json.bin"
+sha256 = "49173c6ebd5177fae1a7b407dcadba6ad17694d0923cd15622d3abaa6a347fdc"
+
+[[suites.assets]]
+id = "huc6280-b3-tst-absx"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/b3.json.bin"
+dest = "pce/single-step-huc6280/v1/b3.json.bin"
+sha256 = "cad100b6f9d17e9cf4aa6af92a4cfbc8204863450c23cebb9887e2eae2de6762"
+
+[[suites.assets]]
+id = "huc6280-c2-cly"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/c2.json.bin"
+dest = "pce/single-step-huc6280/v1/c2.json.bin"
+sha256 = "6a9e4450ae0c66ea71a375368f721a9d356a62f88d1131e31385732a7e9b2f32"
+
+[[suites.assets]]
+id = "huc6280-c3-tdd"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/c3.json.bin"
+dest = "pce/single-step-huc6280/v1/c3.json.bin"
+sha256 = "f1dde9a003a524e0ae5dc879bcfdd6df2301ae577c454851863d6bfd9c1cb708"
+
+[[suites.assets]]
+id = "huc6280-d3-tin"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/d3.json.bin"
+dest = "pce/single-step-huc6280/v1/d3.json.bin"
+sha256 = "afda6c6848f86067fa288e03e125da42439ddb90cb075013d5ddc1308e1bb5f9"
+
+[[suites.assets]]
+id = "huc6280-d4-csh"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/d4.json.bin"
+dest = "pce/single-step-huc6280/v1/d4.json.bin"
+sha256 = "39085da8f441323a01631b7feb17c09dd3c400a9ba72f396cb3399966817a897"
+
+[[suites.assets]]
+id = "huc6280-e3-tia"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/e3.json.bin"
+dest = "pce/single-step-huc6280/v1/e3.json.bin"
+sha256 = "74c14c03f92df1dd4f0843130554ce25b41c57c2b9d465dff313c2a3f0c735d4"
+
+[[suites.assets]]
+id = "huc6280-e9-sbc-imm"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/e9.json.bin"
+dest = "pce/single-step-huc6280/v1/e9.json.bin"
+sha256 = "6279adaf49d9c93dbd1f24eef3f2fb89b271196798dd147fc297328b52b3d8fd"
+
+[[suites.assets]]
+id = "huc6280-f2-sbc-zpind"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/f2.json.bin"
+dest = "pce/single-step-huc6280/v1/f2.json.bin"
+sha256 = "a9fd72d043ccc2ee2cb2e67fbe4fe5bc94476c1acc2f5d2b37b4dd1deba7ea2f"
+
+[[suites.assets]]
+id = "huc6280-f3-tai"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/f3.json.bin"
+dest = "pce/single-step-huc6280/v1/f3.json.bin"
+sha256 = "48cd79e7edfb021ab97bb6719f1d9ea261eea429c2684f49e4453b89517bb92b"
+
+[[suites.assets]]
+id = "huc6280-f4-set"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/f4.json.bin"
+dest = "pce/single-step-huc6280/v1/f4.json.bin"
+sha256 = "b31b67505ec484a1dbd86f6447bbcaae5d7318c907355c544dc7ada9f8d73484"
+
+[[suites.assets]]
+id = "huc6280-ff-bbs7-zp-rel"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/huc6280/4ce378e04e243437e6f74dfe76c3cb7c70e45bf1/v1/ff.json.bin"
+dest = "pce/single-step-huc6280/v1/ff.json.bin"
+sha256 = "aa34699c04facea579cb7440c4feb0b5132d87fdbde4e221a1ec015fdb32b05d"
+
+# =============================================================================
+# Tier 2: Open-Source PC Engine VDC / RCR / DMA / 512px VCE Test ROMs (MIT)
+# Upstream commit: yhzmr442/jspce @ d4339bae5fb2253b8b3d110e256405d928a3afc4
+# Audited original MIT HuC6280 assembly test ROMs in `asm_src/` covering HuC6270
+# VDC tilemaps, SATB sprites, VRAM DMA, RCR raster line compare, 512px
+# (10.74 MHz VCE dot-clock) mode, and PSG wavetable/DDA playback.
+# =============================================================================
+
+[[suites]]
+id = "pce-vdc-tests"
+system = "pce"
+tier = 2
+description = "yhzmr442 MIT PC Engine HuC6270 VDC, SATB sprite, VRAM DMA, RCR split, and 512px VCE mode test ROMs"
+upstream_repo = "https://github.com/yhzmr442/jspce"
+license = "MIT"
+license_url = "https://github.com/yhzmr442/jspce/blob/d4339bae5fb2253b8b3d110e256405d928a3afc4/LICENSE"
+attribution = "yhzmr442"
+
+[[suites.assets]]
+id = "yhzmr-pce-test"
+kind = "file"
+url = "https://raw.githubusercontent.com/yhzmr442/jspce/d4339bae5fb2253b8b3d110e256405d928a3afc4/pce_test.pce"
+dest = "pce/vdc-tests/pce_test.pce"
+sha256 = "dc0d9469bdcc4d5fdaa88341de1d454b9db8c6b2e7b7c14be5ab76cc16817419"
+
+[[suites.assets]]
+id = "yhzmr-pce-test2"
+kind = "file"
+url = "https://raw.githubusercontent.com/yhzmr442/jspce/d4339bae5fb2253b8b3d110e256405d928a3afc4/pce_test2.pce"
+dest = "pce/vdc-tests/pce_test2.pce"
+sha256 = "743e3db1fb1d959780dd5d61689ac21460e2ac1da2bc418c34894b07e01e2c2c"
+
+[[suites.assets]]
+id = "yhzmr-pce-test3"
+kind = "file"
+url = "https://raw.githubusercontent.com/yhzmr442/jspce/d4339bae5fb2253b8b3d110e256405d928a3afc4/pce_test3.pce"
+dest = "pce/vdc-tests/pce_test3.pce"
+sha256 = "acf25e82b7138aa5cb474f64d9358c54311fe8bfc8de92784dde50135f66e338"
+
+[[suites.assets]]
+id = "yhzmr-512-resolution-test3"
+kind = "file"
+url = "https://raw.githubusercontent.com/yhzmr442/jspce/d4339bae5fb2253b8b3d110e256405d928a3afc4/512_resolution_test3.pce"
+dest = "pce/vdc-tests/512_resolution_test3.pce"
+sha256 = "cd61f5ee5e1b4bfcae4ccc53f3fe6f3b523d08f7992d3b34dd4f42a9804f7c6d"
+
+# =============================================================================
+# Tier 2: Open-Source SuperGrafx Dual-VDC / HuC6202 VPC / DMA Test ROMs (MIT)
+# Upstream commit: yhzmr442/jspce @ d4339bae5fb2253b8b3d110e256405d928a3afc4
+# Audited original MIT SuperGrafx assembly test ROMs exercising dual HuC6270
+# VDCs (VDC1 + VDC2), HuC6202 VPC priority/window registers, VRAM DMA, and
+# expanded 32 KiB RAM. (`sg_test5.pce` is intentionally excluded because its
+# assembly source references third-party all-rights-reserved sound effects.)
+# =============================================================================
+
+[[suites]]
+id = "pce-sgx-tests"
+system = "pce"
+tier = 2
+description = "yhzmr442 MIT SuperGrafx dual-VDC (VDC1+VDC2), HuC6202 VPC compositing, and VRAM DMA test ROMs"
+upstream_repo = "https://github.com/yhzmr442/jspce"
+license = "MIT"
+license_url = "https://github.com/yhzmr442/jspce/blob/d4339bae5fb2253b8b3d110e256405d928a3afc4/LICENSE"
+attribution = "yhzmr442"
+
+[[suites.assets]]
+id = "yhzmr-sg-dma-test"
+kind = "file"
+url = "https://raw.githubusercontent.com/yhzmr442/jspce/d4339bae5fb2253b8b3d110e256405d928a3afc4/asm_src/sg_dma_test/sg_dma_test.pce"
+dest = "pce/sgx-tests/sg_dma_test.pce"
+sha256 = "07ddfd61ef6bdc31b261dbd2da6459227b3a86232d2499033fc19546e2a33991"
+
+[[suites.assets]]
+id = "yhzmr-sg-test"
+kind = "file"
+url = "https://raw.githubusercontent.com/yhzmr442/jspce/d4339bae5fb2253b8b3d110e256405d928a3afc4/sg_test.pce"
+dest = "pce/sgx-tests/sg_test.pce"
+sha256 = "b8b7e1a20c5cdac1c1c114ef6e4a067ca8d2260ac022e7b76314b798b6e31a30"
+
+[[suites.assets]]
+id = "yhzmr-sg-test2"
+kind = "file"
+url = "https://raw.githubusercontent.com/yhzmr442/jspce/d4339bae5fb2253b8b3d110e256405d928a3afc4/sg_test2.pce"
+dest = "pce/sgx-tests/sg_test2.pce"
+sha256 = "6efc6dcaa209298714053437e1b7c5f22df6e6bab08913ed6224047a5de5cff3"
+
+[[suites.assets]]
+id = "yhzmr-sg-test3"
+kind = "file"
+url = "https://raw.githubusercontent.com/yhzmr442/jspce/d4339bae5fb2253b8b3d110e256405d928a3afc4/sg_test3.pce"
+dest = "pce/sgx-tests/sg_test3.pce"
+sha256 = "4f387f445f1c8d9bfb2bb44264a99ef544a37279f556688c8d80904151876eff"
+
+[[suites.assets]]
+id = "yhzmr-sg-test4"
+kind = "file"
+url = "https://raw.githubusercontent.com/yhzmr442/jspce/d4339bae5fb2253b8b3d110e256405d928a3afc4/sg_test4.pce"
+dest = "pce/sgx-tests/sg_test4.pce"
+sha256 = "f98c6fa6d5961d9e71da36064c1f79fde8c1ff77c164f10e40c3abc98439def8"
+
+# =============================================================================
+# Tier 2: Open-Source PC Engine PSG Wavetable Hardware Test ROM (MIT)
+# Upstream commit: pce-devel/PCE_Soundtest @ a3c987d6caefe90d7abbd082002a823d22946af4
+# =============================================================================
+
+[[suites]]
+id = "pce-soundtest"
+system = "pce"
+tier = 2
+description = "David Shadoff PCE_Soundtest HuC6280/HuC6280A 6-channel PSG wavetable, balance, volume, and DC-offset test ROM"
+upstream_repo = "https://github.com/pce-devel/PCE_Soundtest"
+license = "MIT"
+license_url = "https://github.com/pce-devel/PCE_Soundtest/blob/a3c987d6caefe90d7abbd082002a823d22946af4/LICENSE"
+attribution = "David Shadoff (dshadoff)"
+
+[[suites.assets]]
+id = "pce-soundtest-beep"
+kind = "file"
+url = "https://raw.githubusercontent.com/pce-devel/PCE_Soundtest/a3c987d6caefe90d7abbd082002a823d22946af4/beep.pce"
+dest = "pce/soundtest/beep.pce"
+sha256 = "f0e993c987eaf13d6511c8b1273c6a11cfbddb7d04d54a0561021de81d7b33cb"
+
+# =============================================================================
+# Tier 2: Open-Source PC Engine Controller / Multitap / Mouse & CD-ROM² Test (MIT)
+# Upstream commit: dshadoff/PCE_Mouse_Test @ b9098ebc408dad90d5ee995d1a40086140cc20fb
+# Provides both a HuCard test ROM (`pce_mouse.pce`) and a self-contained Mode 1
+# CD-ROM² homebrew test disc (`pce_mouse.cue` + `pce_mouse.iso`).
+# =============================================================================
+
+[[suites]]
+id = "pce-mouse-test"
+system = "pce"
+tier = 2
+description = "David Shadoff PCE_Mouse_Test HuCard and self-contained CD-ROM² homebrew test ROM (2/6-button pad, multitap, mouse)"
+upstream_repo = "https://github.com/dshadoff/PCE_Mouse_Test"
+license = "MIT"
+license_url = "https://github.com/dshadoff/PCE_Mouse_Test/blob/b9098ebc408dad90d5ee995d1a40086140cc20fb/LICENSE"
+attribution = "David Shadoff (dshadoff)"
+
+[[suites.assets]]
+id = "pce-mouse-hucard"
+kind = "file"
+url = "https://raw.githubusercontent.com/dshadoff/PCE_Mouse_Test/b9098ebc408dad90d5ee995d1a40086140cc20fb/src/pce_mouse.pce"
+dest = "pce/mouse-test/pce_mouse.pce"
+sha256 = "8696ca8f62f10de204336c78deb82780809baaef5c7cc79199e2a2a744a3f167"
+
+[[suites.assets]]
+id = "pce-mouse-cd-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/dshadoff/PCE_Mouse_Test/b9098ebc408dad90d5ee995d1a40086140cc20fb/src/cd_build/pce_mouse.cue"
+dest = "pce/mouse-test/cd/pce_mouse.cue"
+sha256 = "b6c0b5ed2e85a810e85d6bcd6f623bb3476d8032fc682ff1d9126e622d01e915"
+
+[[suites.assets]]
+id = "pce-mouse-cd-iso"
+kind = "file"
+url = "https://raw.githubusercontent.com/dshadoff/PCE_Mouse_Test/b9098ebc408dad90d5ee995d1a40086140cc20fb/src/cd_build/pce_mouse.iso"
+dest = "pce/mouse-test/cd/pce_mouse.iso"
+sha256 = "99e952b7968589afe6b3333bfc9a1d69bd0e3fdeb97401a58adb127fe76f9b67"
+
+# =============================================================================
+# Tier 2: Open-Source PC Engine 2/6-Button & 5P Multitap Joypad Tester (MIT)
+# Upstream release: joypad-ai/joypad-tester @ pce-v1.0.0 (673eaba411c159bbffd95ae499f319255663f58d)
+# =============================================================================
+
+[[suites]]
+id = "pce-joypad-tester"
+system = "pce"
+tier = 2
+description = "joypad-ai/joypad-tester pce-v1.0.0 open-source PC Engine 2-button, 6-button Avenue Pad 6, 5P multitap, and mouse test ROM"
+upstream_repo = "https://github.com/joypad-ai/joypad-tester"
+license = "MIT"
+license_url = "https://github.com/joypad-ai/joypad-tester/blob/673eaba411c159bbffd95ae499f319255663f58d/pce/LICENSE.md"
+attribution = "Robert Dale Smith and David Shadoff (joypad-ai/joypad-tester)"
+
+[[suites.assets]]
+id = "joypad-tester-pce-v1.0.0"
+kind = "file"
+url = "https://github.com/joypad-ai/joypad-tester/releases/download/pce-v1.0.0/joypad_tester_v1.0.0.pce"
+dest = "pce/joypad-tester/joypad_tester_v1.0.0.pce"
+sha256 = "b1f85af989e00c887b2aec44fc9dc787d5055b9400132f5f6e12346302d74fe8"
+
+# =============================================================================
+# Tier 2: Open-Source PC Engine CD-ROM² Seek Timing Homebrew Disc (MIT)
+# Upstream commit: pce-devel/PCECD_seek @ 7b9a70702d2f5422b924ee3cf7d42ff3ae5436ad
+# Self-contained Mode 1/2048 CD-ROM² homebrew disc (`Seektest2.cue` +
+# `seektest2.iso` sourced from `seektest2_huc/seek2.iso`).
+# =============================================================================
+
+[[suites]]
+id = "pce-cd-seek"
+system = "pce"
+tier = 2
+description = "David Shadoff PCECD_seek open-source CD-ROM² Mode 1/2048 homebrew seek-timing test disc"
+upstream_repo = "https://github.com/pce-devel/PCECD_seek"
+license = "MIT"
+license_url = "https://github.com/pce-devel/PCECD_seek/blob/7b9a70702d2f5422b924ee3cf7d42ff3ae5436ad/LICENSE"
+attribution = "David Shadoff (dshadoff)"
+
+[[suites.assets]]
+id = "pcecd-seektest2-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/pce-devel/PCECD_seek/7b9a70702d2f5422b924ee3cf7d42ff3ae5436ad/seektest2_huc/Seektest2.cue"
+dest = "pce/cd-seek/Seektest2.cue"
+sha256 = "3f2f426162da023ecee52d9080f6a9472ba4c1bc3a8825caa4b91f6ce9e6b9ee"
+
+[[suites.assets]]
+id = "pcecd-seektest2-iso"
+kind = "file"
+url = "https://raw.githubusercontent.com/pce-devel/PCECD_seek/7b9a70702d2f5422b924ee3cf7d42ff3ae5436ad/seektest2_huc/seek2.iso"
+dest = "pce/cd-seek/seektest2.iso"
+sha256 = "0ab7c454531821edb930762af1ee9c967da397296660117add18e203fd0e1ee3"
+
+# =============================================================================
+# Tier 2: Open-Source PC Engine VDC Text & Peripheral Keyboard Test ROM (MIT)
+# Upstream commit: pce-devel/PCE_Keyboard @ 1367d75ca0bc8d344d5d2a33535be91ba8e42207
+# =============================================================================
+
+[[suites]]
+id = "pce-keyboard-test"
+system = "pce"
+tier = 2
+description = "David Shadoff PCE_Keyboard open-source PC Engine VDC text display and peripheral keyboard probe ROM"
+upstream_repo = "https://github.com/pce-devel/PCE_Keyboard"
+license = "MIT"
+license_url = "https://github.com/pce-devel/PCE_Keyboard/blob/1367d75ca0bc8d344d5d2a33535be91ba8e42207/LICENSE"
+attribution = "David Shadoff (dshadoff)"
+
+[[suites.assets]]
+id = "pce-keyboard-testkb"
+kind = "file"
+url = "https://raw.githubusercontent.com/pce-devel/PCE_Keyboard/1367d75ca0bc8d344d5d2a33535be91ba8e42207/Software/TEST_ROM/RELEASE/testkb.pce"
+dest = "pce/keyboard-test/testkb.pce"
+sha256 = "da34d05a1792da19ec653bf8c4b36f42a7351268b93a9b91f50b728e28efc24f"

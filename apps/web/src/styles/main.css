@@ -750,6 +750,10 @@ body {
   pointer-events: none;
 }
 
+.vpad-btn-label--sm {
+  font-size: 13px;
+}
+
 .vpad-center {
   display: flex;
   gap: 8px;

@@ -21,6 +21,10 @@ import {
   type MsxRegion,
   type Nds3dScale,
   type NdsRuntimeConfig,
+  type PceHardwareProfile,
+  type PcePadConfig,
+  type PceRuntimeConfig,
+  type PceVideoOptions,
   type Psp3dScale,
   type PspMpegPrefetchStats,
   type PspRuntimeConfig,
@@ -95,6 +99,7 @@ export interface WorkerReadyEvent {
   readonly gbaConfig?: GbaRuntimeConfig;
   readonly gbConfig?: GbRuntimeConfig;
   readonly psxConfig?: PsxRuntimeConfig;
+  readonly pceConfig?: PceRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
@@ -159,6 +164,12 @@ export interface WorkerClientCallbacks {
   onPsxVideoOptionsUpdated?(options: PsxVideoOptions): void;
   onPsxControllerModeUpdated?(mode: PsxControllerMode): void;
   onPsxDiscSwapped?(ev: PsxDiscSwappedEvent): void;
+  onPceProfileUpdated?(ev: {
+    readonly profile: PceHardwareProfile;
+    readonly recommendedRewindStride: number;
+  }): void;
+  onPceVideoOptionsUpdated?(options: PceVideoOptions): void;
+  onPcePadModeUpdated?(config: PcePadConfig): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -489,6 +500,18 @@ export class EmulatorWorkerClient {
     this.post({ type: "psx-swap-disc", name, pinnedKey });
   }
 
+  setPceProfile(profile: PceHardwareProfile): void {
+    this.post({ type: "set-pce-profile", profile });
+  }
+
+  setPceVideoOptions(options: PceVideoOptions): void {
+    this.post({ type: "set-pce-video-options", options });
+  }
+
+  setPcePadConfig(config: PcePadConfig): void {
+    this.post({ type: "set-pce-pad-mode", config });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -753,6 +776,7 @@ export class EmulatorWorkerClient {
           gbaConfig: msg.gbaConfig,
           gbConfig: msg.gbConfig,
           psxConfig: msg.psxConfig,
+          pceConfig: msg.pceConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
@@ -980,6 +1004,24 @@ export class EmulatorWorkerClient {
           backing: msg.backing,
           byteLength: msg.byteLength,
         });
+        break;
+      }
+
+      case "pce-profile-updated": {
+        this.callbacks.onPceProfileUpdated?.({
+          profile: msg.profile,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "pce-video-options-updated": {
+        this.callbacks.onPceVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "pce-pad-mode-updated": {
+        this.callbacks.onPcePadModeUpdated?.(msg.config);
         break;
       }
 
