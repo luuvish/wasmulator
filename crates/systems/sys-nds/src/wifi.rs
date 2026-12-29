@@ -53,12 +53,34 @@ pub struct NdsWifiStub {
     pub w_rxbuf_count: u16,
     pub w_rxbuf_gap: u16,
     pub w_rxbuf_gapdisp: u16,
+    #[serde(default)]
+    pub w_txbuf_wr_addr: u16,
+    #[serde(default)]
+    pub w_txbuf_count: u16,
+    #[serde(default)]
+    pub w_txbuf_gap: u16,
+    #[serde(default)]
+    pub w_txbuf_cmd: u16,
+    #[serde(default)]
+    pub w_txbuf_loc: [u16; 3],
     pub w_txreq: u16,
     pub w_txstat: u16,
     pub w_us_countcnt: u16,
     pub w_us_comparecnt: u16,
     pub w_us_count: u64,
     pub w_us_compare: u64,
+    #[serde(default)]
+    pub w_config_122: u16,
+    #[serde(default)]
+    pub w_config_124: u16,
+    #[serde(default)]
+    pub w_config_128: u16,
+    #[serde(default)]
+    pub w_config_130: u16,
+    #[serde(default)]
+    pub w_config_132: u16,
+    #[serde(default)]
+    pub w_post_beacon: u16,
     pub w_bb_write: u16,
     pub w_bb_read: u16,
     pub w_rf_cnt: u16,
@@ -113,12 +135,23 @@ impl NdsWifiStub {
             w_rxbuf_count: 0,
             w_rxbuf_gap: 0,
             w_rxbuf_gapdisp: 0,
+            w_txbuf_wr_addr: 0,
+            w_txbuf_count: 0,
+            w_txbuf_gap: 0,
+            w_txbuf_cmd: 0,
+            w_txbuf_loc: [0; 3],
             w_txreq: 0,
             w_txstat: 0,
             w_us_countcnt: 0,
             w_us_comparecnt: 0,
             w_us_count: 0,
             w_us_compare: 0,
+            w_config_122: 0,
+            w_config_124: 0,
+            w_config_128: 0,
+            w_config_130: 0,
+            w_config_132: 0,
+            w_post_beacon: 0,
             w_bb_write: 0,
             w_bb_read: 0,
             w_rf_cnt: 0,
@@ -168,21 +201,50 @@ impl NdsWifiStub {
         r
     }
 
+    /// Completes any TX slot that is both enabled in `W_TXREQ` and armed (bit 15 set)
+    /// in its corresponding `W_TXBUF_*` register.
+    ///
+    /// Hardware keeps `W_TXREQ_READ` bits latched until explicitly cleared via
+    /// `W_TXREQ_RESET` (`0x0AC`), so this only clears bit 15 on each completed buffer
+    /// register and never clears `w_txreq` or raises a spurious `TX_COMPLETE` IRQ for
+    /// unarmed slots.
+    fn try_complete_armed_tx(&mut self) {
+        let txreq = self.w_txreq;
+        let [loc1, loc2, loc3] = &mut self.w_txbuf_loc;
+        let slots: [(u16, &mut u16); 4] = [
+            (0x0001, loc1),                  // LOC1 (0x0A0)
+            (0x0002, &mut self.w_txbuf_cmd), // CMD  (0x090)
+            (0x0004, loc2),                  // LOC2 (0x0A4)
+            (0x0008, loc3),                  // LOC3 (0x0A8)
+        ];
+        let mut completed = false;
+        for (slot_bit, buf_reg) in slots {
+            if (txreq & slot_bit) != 0 && (*buf_reg & 0x8000) != 0 {
+                *buf_reg &= !0x8000;
+                completed = true;
+            }
+        }
+        if completed {
+            self.w_txstat = 0x0001;
+            self.w_if |= wifi_irq::TX_COMPLETE;
+        }
+    }
+
     /// Reads a 16-bit register or Wi-Fi RAM word at offset `addr & 0xFFFF` (`$0480_0000..$0480_FFFF`).
     pub fn read16(&mut self, offset: u32) -> u16 {
-        let off = (offset & 0xFFFE) as usize;
-        // 8 KiB Wi-Fi RAM (`0x4000..0x5FFF`, mirrored at `0x6000..0x7FFF`)
+        // Mirror `$0480_8000..$0480_FFFF` -> `$0480_0000..$0480_7FFF`
+        let off = (offset & 0x7FFE) as usize;
+        // 8 KiB Wi-Fi RAM (`0x4000..0x5FFF`, mirrored at `0x6000..0x7FFF` / `0xC000..0xFFFF`)
         if (0x4000..0x8000).contains(&off) {
             let ram_off = off & (WIFI_RAM_BYTES - 1);
             return u16::from_le_bytes([self.wifi_ram[ram_off], self.wifi_ram[ram_off + 1]]);
         }
 
-        // Mirror `0x8000..0x8FFF` -> `0x0000..0x0FFF` (NDS Wi-Fi I/O mirror)
         let reg = off & 0x0FFF;
         match reg {
             0x000 => WIFI_HARDWARE_ID,
             0x004 => self.w_mode_rst,
-            0x006 => self.w_mode_wep,
+            0x006 => self.w_mode_wep & 0x003F,
             0x010 => self.w_if,
             0x012 => self.w_ie,
             0x018 => self.w_macaddr[0],
@@ -191,12 +253,12 @@ impl NdsWifiStub {
             0x020 => self.w_bssid[0],
             0x022 => self.w_bssid[1],
             0x024 => self.w_bssid[2],
-            0x028 => self.w_aid_low,
-            0x02A => self.w_aid_full,
+            0x028 => self.w_aid_low & 0x000F,
+            0x02A => self.w_aid_full & 0x07FF,
             0x02C => self.w_tx_retrylimit,
             0x030 => self.w_rxcnt,
             0x032 => self.w_wepcnt,
-            0x034 => self.w_rxbuf_wr_addr,
+            0x034 => self.w_rxbuf_wr_addr & 0x0FFE,
             0x036 => self.w_power_us,
             0x038 => self.w_power_tx,
             0x03C => self.w_powerstate,
@@ -205,15 +267,22 @@ impl NdsWifiStub {
             0x050 => self.w_rxbuf_begin,
             0x052 => self.w_rxbuf_end,
             0x054 => self.w_rxbuf_wrcsr,
-            0x056 => self.w_rxbuf_wr_addr,
-            0x058 => self.w_rxbuf_rd_addr,
-            0x05A => self.w_rxbuf_readcsr,
-            0x05C => self.w_rxbuf_count,
-            0x060 => self.w_rxbuf_rd_addr, // W_RXBUF_RD_DATA stub
-            0x062 => self.w_rxbuf_gap,
-            0x064 => self.w_rxbuf_gapdisp,
-            0x0A8 => self.w_txreq,
-            0x0B0 => 0x0000, // W_TXBUSY: loopback TX completes immediately
+            0x056 => self.w_rxbuf_wr_addr & 0x0FFE,
+            0x058 => self.w_rxbuf_rd_addr & 0x1FFE,
+            0x05A => self.w_rxbuf_readcsr & 0x0FFE,
+            0x05C => self.w_rxbuf_count & 0x0FFF,
+            0x060 => self.w_rxbuf_rd_addr & 0x1FFE, // W_RXBUF_RD_DATA stub
+            0x062 => self.w_rxbuf_gap & 0x1FFE,
+            0x064 => self.w_rxbuf_gapdisp & 0x0FFF,
+            0x068 => self.w_txbuf_wr_addr & 0x1FFE,
+            0x06C => self.w_txbuf_count & 0x0FFF,
+            0x074 => self.w_txbuf_gap & 0x1FFE,
+            0x090 => self.w_txbuf_cmd,
+            0x0A0 => self.w_txbuf_loc[0],
+            0x0A4 => self.w_txbuf_loc[1],
+            0x0A8 => self.w_txbuf_loc[2],
+            0x0B0 => (self.w_txreq & 0x000F) | 0x0010, // W_TXREQ_READ (bit 4 always 1)
+            0x0B6 => 0x0000, // W_TXBUSY: loopback TX completes immediately
             0x0B8 => self.w_txstat,
             0x0E8 => self.w_us_countcnt,
             0x0EA => self.w_us_comparecnt,
@@ -221,6 +290,12 @@ impl NdsWifiStub {
             0x0FA => ((self.w_us_count >> 16) & 0xFFFF) as u16,
             0x0FC => ((self.w_us_count >> 32) & 0xFFFF) as u16,
             0x0FE => ((self.w_us_count >> 48) & 0xFFFF) as u16,
+            0x122 => self.w_config_122,
+            0x124 => self.w_config_124,
+            0x128 => self.w_config_128,
+            0x130 => self.w_config_130 & 0x0FFF,
+            0x132 => self.w_config_132 & 0x8FFF,
+            0x134 => self.w_post_beacon,
             0x140..=0x156 => {
                 let idx = (reg - 0x140) >> 1;
                 self.w_config.get(idx).copied().unwrap_or(0)
@@ -239,7 +314,8 @@ impl NdsWifiStub {
 
     /// Writes a 16-bit register or Wi-Fi RAM word at offset `addr & 0xFFFF`.
     pub fn write16(&mut self, offset: u32, val: u16) {
-        let off = (offset & 0xFFFE) as usize;
+        // Mirror `$0480_8000..$0480_FFFF` -> `$0480_0000..$0480_7FFF`
+        let off = (offset & 0x7FFE) as usize;
         if (0x4000..0x8000).contains(&off) {
             let ram_off = off & (WIFI_RAM_BYTES - 1);
             let le = val.to_le_bytes();
@@ -251,7 +327,7 @@ impl NdsWifiStub {
         let reg = off & 0x0FFF;
         match reg {
             0x004 => self.w_mode_rst = val,
-            0x006 => self.w_mode_wep = val,
+            0x006 => self.w_mode_wep = val & 0x003F,
             // W_IF: write 1 bits to acknowledge/clear flags
             0x010 => self.w_if &= !val,
             0x012 => self.w_ie = val,
@@ -289,21 +365,35 @@ impl NdsWifiStub {
             }
             0x050 => self.w_rxbuf_begin = val,
             0x052 => self.w_rxbuf_end = val,
-            0x056 => self.w_rxbuf_wr_addr = val,
-            0x058 => self.w_rxbuf_rd_addr = val,
-            0x05A => self.w_rxbuf_readcsr = val,
-            0x05C => self.w_rxbuf_count = val,
-            0x062 => self.w_rxbuf_gap = val,
-            0x064 => self.w_rxbuf_gapdisp = val,
-            0x0AC => self.w_txreq &= !val,
+            0x056 => self.w_rxbuf_wr_addr = val & 0x0FFE,
+            0x058 => self.w_rxbuf_rd_addr = val & 0x1FFE,
+            0x05A => self.w_rxbuf_readcsr = val & 0x0FFE,
+            0x05C => self.w_rxbuf_count = val & 0x0FFF,
+            0x062 => self.w_rxbuf_gap = val & 0x1FFE,
+            0x064 => self.w_rxbuf_gapdisp = val & 0x0FFF,
+            0x068 => self.w_txbuf_wr_addr = val & 0x1FFE,
+            0x06C => self.w_txbuf_count = val & 0x0FFF,
+            0x074 => self.w_txbuf_gap = val & 0x1FFE,
+            0x090 => {
+                self.w_txbuf_cmd = val;
+                self.try_complete_armed_tx();
+            }
+            0x0A0 => {
+                self.w_txbuf_loc[0] = val;
+                self.try_complete_armed_tx();
+            }
+            0x0A4 => {
+                self.w_txbuf_loc[1] = val;
+                self.try_complete_armed_tx();
+            }
+            0x0A8 => {
+                self.w_txbuf_loc[2] = val;
+                self.try_complete_armed_tx();
+            }
+            0x0AC => self.w_txreq &= !(val & 0x000F),
             0x0AE => {
-                // Loopback TX request completes cleanly and raises TX_COMPLETE IRQ
-                self.w_txreq |= val;
-                if val != 0 {
-                    self.w_txstat = 0x0001;
-                    self.w_if |= wifi_irq::TX_COMPLETE;
-                    self.w_txreq &= !val;
-                }
+                self.w_txreq |= val & 0x000F;
+                self.try_complete_armed_tx();
             }
             0x0E8 => self.w_us_countcnt = val,
             0x0EA => self.w_us_comparecnt = val,
@@ -317,6 +407,12 @@ impl NdsWifiStub {
             0x0F6 => {
                 self.w_us_compare = (self.w_us_compare & !(0xFFFFu64 << 48)) | ((val as u64) << 48)
             }
+            0x122 => self.w_config_122 = val,
+            0x124 => self.w_config_124 = val,
+            0x128 => self.w_config_128 = val,
+            0x130 => self.w_config_130 = val & 0x0FFF,
+            0x132 => self.w_config_132 = val & 0x8FFF,
+            0x134 => self.w_post_beacon = val,
             0x140..=0x156 => {
                 let idx = (reg - 0x140) >> 1;
                 if let Some(slot) = self.w_config.get_mut(idx) {
@@ -401,15 +497,28 @@ mod tests {
         wifi.write16(0x010, wifi_irq::WAKEUP); // Ack
         assert!(!wifi.pending_irq());
 
-        wifi.write16(0x0AE, 0x0001); // TX request
+        // Enabling TXREQ without an armed buffer must NOT raise TX_COMPLETE
+        wifi.write16(0x0AE, 0x0001); // Enable LOC1 slot
+        assert!(!wifi.pending_irq());
+        assert_eq!(wifi.read16(0x0B0), 0x0011); // W_TXREQ_READ latches bit 0 + always-1 bit 4
+        assert_eq!(wifi.read16(0x0B6), 0x0000); // W_TXBUSY: ready
+
+        // Arming W_TXBUF_LOC1 completes TX, clears bit 15, raises TX_COMPLETE, keeps TXREQ latched
+        wifi.write16(0x0A0, 0x8000 | 0x0100);
         assert!(wifi.pending_irq());
-        assert_eq!(wifi.read16(0x0B0), 0); // TX not stuck busy
+        assert_eq!(wifi.read16(0x0A0), 0x0100);
+        assert_eq!(wifi.read16(0x0B0), 0x0011);
+        assert_eq!(wifi.read16(0x0B6), 0x0000);
+        assert_eq!(wifi.read16(0x0B8), 0x0001);
         wifi.write16(0x010, wifi_irq::TX_COMPLETE);
         assert!(!wifi.pending_irq());
+        wifi.write16(0x0AC, 0x0001); // Clear LOC1 TXREQ bit
+        assert_eq!(wifi.read16(0x0B0), 0x0010);
 
-        // Wi-Fi RAM read/write & microsecond scan timer
+        // Wi-Fi RAM read/write (including 0x8000 mirror -> 0xC000) & microsecond scan timer
         wifi.write32(0x4010, 0x1234_5678);
         assert_eq!(wifi.read32(0x4010), 0x1234_5678);
+        assert_eq!(wifi.read32(0xC010), 0x1234_5678);
         wifi.write16(0x0E8, 1);
         wifi.write16(0x0EA, 1);
         wifi.write16(0x0F0, 100);
@@ -417,9 +526,176 @@ mod tests {
         wifi.tick_us(150);
         assert!(wifi.pending_irq());
 
+        // Populate newly added MAC registers before SaveState round-trip
+        wifi.write16(0x068, 0x1FFE);
+        wifi.write16(0x06C, 0x0ABC);
+        wifi.write16(0x074, 0x1234);
+        wifi.write16(0x122, 0xCAFE);
+        wifi.write16(0x124, 0xBEEF);
+        wifi.write16(0x128, 0xDEAD);
+        wifi.write16(0x130, 0x0555);
+        wifi.write16(0x132, 0x8AAA);
+        wifi.write16(0x134, 0x4321);
+
         // Serde SaveState round-trip
         let encoded = postcard::to_allocvec(&wifi).unwrap();
         let decoded: NdsWifiStub = postcard::from_bytes(&encoded).unwrap();
         assert_eq!(decoded, wifi);
+    }
+
+    #[test]
+    fn wifi_stub_nitro_sdk_wl_init_27_reg_mac_self_test() {
+        /// Exact 27-register table verified by NITRO-SDK `WL_Init` MAC self-test.
+        const WL_INIT_MAC_REGS: [(u32, u16); 27] = [
+            (0x0006, 0x003F), // W_MODE_WEP
+            (0x0018, 0xFFFF), // W_MACADDR[0]
+            (0x001A, 0xFFFF), // W_MACADDR[1]
+            (0x001C, 0xFFFF), // W_MACADDR[2]
+            (0x0020, 0xFFFF), // W_BSSID[0]
+            (0x0022, 0xFFFF), // W_BSSID[1]
+            (0x0024, 0xFFFF), // W_BSSID[2]
+            (0x002A, 0x07FF), // W_AID_FULL
+            (0x0050, 0xFFFF), // W_RXBUF_BEGIN
+            (0x0052, 0xFFFF), // W_RXBUF_END
+            (0x0056, 0x0FFE), // W_RXBUF_WR_ADDR
+            (0x0058, 0x1FFE), // W_RXBUF_RD_ADDR
+            (0x005A, 0x0FFE), // W_RXBUF_READCSR
+            (0x005C, 0x0FFF), // W_RXBUF_COUNT
+            (0x0062, 0x1FFE), // W_RXBUF_GAP
+            (0x0064, 0x0FFF), // W_RXBUF_GAPDISP
+            (0x0068, 0x1FFE), // W_TXBUF_WR_ADDR
+            (0x006C, 0x0FFF), // W_TXBUF_COUNT
+            (0x0074, 0x1FFE), // W_TXBUF_GAP
+            (0x0122, 0xFFFF), // W_CONFIG_122
+            (0x0124, 0xFFFF), // W_CONFIG_124
+            (0x0128, 0xFFFF), // W_CONFIG_128
+            (0x0130, 0x0FFF), // W_CONFIG_130
+            (0x0132, 0x8FFF), // W_CONFIG_132
+            (0x0134, 0xFFFF), // W_POST_BEACON
+            (0x0140, 0xFFFF), // W_CONFIG[0]
+            (0x0142, 0xFFFF), // W_CONFIG[1]
+        ];
+
+        let mut wifi = NdsWifiStub::new();
+
+        // Uniform pattern passes: 0xFFFF, 0x5A5A, 0xA5A5, 0x0000 via 0x0480_8000 mirror
+        for &pattern in &[0xFFFFu16, 0x5A5A, 0xA5A5, 0x0000] {
+            for &(reg, _) in &WL_INIT_MAC_REGS {
+                wifi.write16(0x8000 | reg, pattern);
+            }
+            for &(reg, mask) in &WL_INIT_MAC_REGS {
+                let expected = pattern & mask;
+                assert_eq!(
+                    wifi.read16(0x8000 | reg),
+                    expected,
+                    "mirror readback mismatch at reg 0x{reg:04X} for pattern 0x{pattern:04X}"
+                );
+                assert_eq!(
+                    wifi.read16(reg),
+                    expected,
+                    "base readback mismatch at reg 0x{reg:04X} for pattern 0x{pattern:04X}"
+                );
+            }
+        }
+
+        // Distinct per-register pass (`0x1234 + i * 0x1234`) verifies zero aliasing across all 27 regs
+        for (i, &(reg, _)) in WL_INIT_MAC_REGS.iter().enumerate() {
+            let pattern = 0x1234u16.wrapping_add((i as u16).wrapping_mul(0x1234));
+            wifi.write16(0x8000 | reg, pattern);
+        }
+        for (i, &(reg, mask)) in WL_INIT_MAC_REGS.iter().enumerate() {
+            let pattern = 0x1234u16.wrapping_add((i as u16).wrapping_mul(0x1234));
+            assert_eq!(
+                wifi.read16(0x8000 | reg),
+                pattern & mask,
+                "distinct pattern mismatch at reg 0x{reg:04X} (index {i})"
+            );
+        }
+
+        // Final zeroing pass
+        for &(reg, _) in &WL_INIT_MAC_REGS {
+            wifi.write16(0x8000 | reg, 0x0000);
+        }
+        for &(reg, _) in &WL_INIT_MAC_REGS {
+            assert_eq!(wifi.read16(0x8000 | reg), 0x0000);
+        }
+    }
+
+    #[test]
+    fn wifi_stub_txreq_arming_and_no_spurious_tx_complete_irq() {
+        let mut wifi = NdsWifiStub::new();
+        wifi.write16(0x012, wifi_irq::TX_COMPLETE);
+
+        // Initial W_TXREQ_READ always has bit 4 set (`0x0010`), W_TXBUSY is 0
+        assert_eq!(wifi.read16(0x0B0), 0x0010);
+        assert_eq!(wifi.read16(0x0B6), 0x0000);
+
+        // Order of Ecclesia ISR scenario: setting W_TXREQ_SET = 0x0002 with no armed buffer
+        // latches W_TXREQ_READ = 0x0012 and must NOT raise TX_COMPLETE.
+        wifi.write16(0x0AE, 0x0002);
+        assert_eq!(wifi.read16(0x0B0), 0x0012);
+        assert_eq!(wifi.read16(0x0B6), 0x0000);
+        assert!(!wifi.pending_irq());
+        assert_eq!(wifi.read16(0x010) & wifi_irq::TX_COMPLETE, 0);
+
+        // Arming W_TXBUF_CMD (`0x090`) completes TX, clears bit 15, sets TX_COMPLETE & TXSTAT,
+        // and preserves W_TXREQ_READ == 0x0012.
+        wifi.write16(0x090, 0x8000 | 0x0240);
+        assert!(wifi.pending_irq());
+        assert_eq!(
+            wifi.read16(0x010) & wifi_irq::TX_COMPLETE,
+            wifi_irq::TX_COMPLETE
+        );
+        assert_eq!(wifi.read16(0x090), 0x0240);
+        assert_eq!(wifi.read16(0x0B8), 0x0001);
+        assert_eq!(wifi.read16(0x0B0), 0x0012);
+        assert_eq!(wifi.read16(0x0B6), 0x0000);
+
+        // After acking W_IF, writing W_TXREQ_SET = 0x0002 again must NOT re-trigger TX_COMPLETE
+        wifi.write16(0x010, wifi_irq::TX_COMPLETE);
+        assert!(!wifi.pending_irq());
+        wifi.write16(0x0AE, 0x0002);
+        assert!(!wifi.pending_irq());
+        assert_eq!(wifi.read16(0x0B0), 0x0012);
+
+        // Clearing bit 1 via W_TXREQ_RESET restores 0x0010 (bit 4 stays 1)
+        wifi.write16(0x0AC, 0x0002);
+        assert_eq!(wifi.read16(0x0B0), 0x0010);
+
+        // Verify all 4 TX slots when armed BEFORE W_TXREQ_SET, including 0x0A8 == W_TXBUF_LOC3
+        const TX_SLOTS: [(u16, u32, u16); 4] = [
+            (0x0001, 0x0A0, 0x0110), // LOC1
+            (0x0002, 0x090, 0x0220), // CMD
+            (0x0004, 0x0A4, 0x0330), // LOC2
+            (0x0008, 0x0A8, 0x0440), // LOC3 (must not alias W_TXREQ)
+        ];
+        for &(slot_bit, buf_reg, addr) in &TX_SLOTS {
+            // Arming buffer while W_TXREQ bit is clear leaves bit 15 armed and raises no IRQ
+            wifi.write16(buf_reg, 0x8000 | addr);
+            assert!(!wifi.pending_irq());
+            assert_eq!(wifi.read16(buf_reg), 0x8000 | addr);
+            assert_eq!(wifi.read16(0x0B0), 0x0010);
+
+            // Setting W_TXREQ_SET completes the armed slot
+            wifi.write16(0x0AE, slot_bit);
+            assert!(wifi.pending_irq());
+            assert_eq!(wifi.read16(buf_reg), addr);
+            assert_eq!(wifi.read16(0x0B0), 0x0010 | slot_bit);
+            assert_eq!(wifi.read16(0x0B6), 0x0000);
+            assert_eq!(wifi.read16(0x0B8), 0x0001);
+
+            // Ack and reset slot
+            wifi.write16(0x010, wifi_irq::TX_COMPLETE);
+            assert!(!wifi.pending_irq());
+            wifi.write16(0x0AC, slot_bit);
+            assert_eq!(wifi.read16(0x0B0), 0x0010);
+        }
+
+        // Upper bits of W_TXREQ_SET / W_TXREQ_RESET are masked to 0x000F
+        wifi.write16(0x0AE, 0xFFF0);
+        assert_eq!(wifi.read16(0x0B0), 0x0010);
+        assert!(!wifi.pending_irq());
+        wifi.write16(0x0AC, 0x0010);
+        assert_eq!(wifi.read16(0x0B0), 0x0010);
     }
 }
