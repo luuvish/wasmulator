@@ -7,9 +7,10 @@ export const enum SystemId {
   Snes = 3,
   Nds = 4,
   Psp = 5,
+  Gba = 6,
 }
 
-export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp";
+export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp" | "gba";
 
 export type ResetKind = "soft" | "hard";
 
@@ -181,6 +182,34 @@ export const PSP_FPS = {
 } as const;
 
 export const PSP_FIRMWARE_KEYS = ["psp-font"] as const;
+
+export interface GbaVideoOptions {
+  readonly lcdColorCorrection: boolean;
+}
+
+export const DEFAULT_GBA_VIDEO_OPTIONS: GbaVideoOptions = {
+  lcdColorCorrection: true,
+};
+
+export interface GbaRuntimeConfig {
+  readonly videoOptions: GbaVideoOptions;
+}
+
+export const DEFAULT_GBA_RUNTIME_CONFIG: GbaRuntimeConfig = {
+  videoOptions: { ...DEFAULT_GBA_VIDEO_OPTIONS },
+};
+
+export const GBA_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  SAVE: 1,
+} as const;
+
+export const GBA_FPS = {
+  num: 16777216,
+  den: 280896,
+} as const;
+
+export const GBA_FIRMWARE_KEYS = ["gba-bios"] as const;
 
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
@@ -477,6 +506,8 @@ export interface CoreInstance {
   getNds3dScale?(): Nds3dScale;
   setPsp3dScale?(scale: Psp3dScale): void;
   getPsp3dScale?(): Psp3dScale;
+  setGbaVideoOptions?(options: GbaVideoOptions): void;
+  getGbaVideoOptions?(): GbaVideoOptions;
   pollPspUtilityDialog?(): PspUtilityDialogRequest | null;
   respondPspUtilityDialog?(response: PspUtilityDialogResponse): void;
   mountHostMedia?(
@@ -513,7 +544,7 @@ export interface CoreInstance {
   dispose(): void;
 }
 
-export const SYSTEM_SLUGS: readonly SystemSlug[] = ["nes", "msx", "snes", "nds", "psp"];
+export const SYSTEM_SLUGS: readonly SystemSlug[] = ["nes", "msx", "snes", "nds", "psp", "gba"];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
   switch (id) {
@@ -527,6 +558,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "nds";
     case SystemId.Psp:
       return "psp";
+    case SystemId.Gba:
+      return "gba";
   }
 }
 
@@ -542,6 +575,8 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Nds;
     case "psp":
       return SystemId.Psp;
+    case "gba":
+      return SystemId.Gba;
   }
 }
 
@@ -575,6 +610,7 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   ) {
     return "psp";
   }
+  if (lower.endsWith(".gba")) return "gba";
   return null;
 }
 
@@ -616,6 +652,17 @@ export function detectMediaSlotForFilename(
   }
   if (slug === "psp") {
     return PSP_MEDIA_SLOT.UMD_DISC;
+  }
+  if (slug === "gba") {
+    if (
+      lower.endsWith(".sav") ||
+      lower.endsWith(".srm") ||
+      lower.endsWith(".eep") ||
+      lower.endsWith(".fla")
+    ) {
+      return GBA_MEDIA_SLOT.SAVE;
+    }
+    return GBA_MEDIA_SLOT.CARTRIDGE;
   }
   return 0;
 }

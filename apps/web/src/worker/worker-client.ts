@@ -7,6 +7,8 @@ import {
   type CassetteStatus,
   type CheatEntry,
   type FrameStats,
+  type GbaRuntimeConfig,
+  type GbaVideoOptions,
   type InterlaceField,
   type MovieStats,
   type MsxExpansionAudioConfig,
@@ -80,6 +82,7 @@ export interface WorkerReadyEvent {
   readonly snesConfig?: SnesRuntimeConfig;
   readonly ndsConfig?: NdsRuntimeConfig;
   readonly pspConfig?: PspRuntimeConfig;
+  readonly gbaConfig?: GbaRuntimeConfig;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
 }
@@ -120,6 +123,7 @@ export interface WorkerClientCallbacks {
   onSnesMousePortUpdated?(port: SnesMousePort): void;
   onNds3dScaleUpdated?(scale: Nds3dScale): void;
   onPsp3dScaleUpdated?(scale: Psp3dScale): void;
+  onGbaVideoOptionsUpdated?(options: GbaVideoOptions): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -378,6 +382,10 @@ export class EmulatorWorkerClient {
     this.post({ type: "set-psp-3d-scale", scale });
   }
 
+  setGbaVideoOptions(options: GbaVideoOptions): void {
+    this.post({ type: "set-gba-video-options", options });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -621,6 +629,7 @@ export class EmulatorWorkerClient {
           snesConfig: msg.snesConfig,
           ndsConfig: msg.ndsConfig,
           pspConfig: msg.pspConfig,
+          gbaConfig: msg.gbaConfig,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
         });
@@ -795,6 +804,11 @@ export class EmulatorWorkerClient {
 
       case "psp-3d-scale-updated": {
         this.callbacks.onPsp3dScaleUpdated?.(msg.scale);
+        break;
+      }
+
+      case "gba-video-options-updated": {
+        this.callbacks.onGbaVideoOptionsUpdated?.(msg.options);
         break;
       }
 

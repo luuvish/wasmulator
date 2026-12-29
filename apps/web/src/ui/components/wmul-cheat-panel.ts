@@ -30,7 +30,7 @@ export class WmulCheatPanelElement extends HTMLElement {
   private render(): void {
     const cheatListHtml =
       this.cheats.length === 0
-        ? `<p class="wmul-hint">No active cheats. Supports Raw (<code>0000:FF</code>), PSP CWCheat (<code>_L 0x0AAAAAAA 0x000000VV</code>), ARDS, Pro Action Replay, and NES Game Genie.</p>`
+        ? `<p class="wmul-hint">No active cheats. Supports Raw (<code>0000:FF</code>), GBA GameShark/AR (<code>02001234 000000FF</code>), PSP CWCheat (<code>_L 0x0AAAAAAA 0x000000VV</code>), ARDS, Pro Action Replay, and NES Game Genie.</p>`
         : this.cheats
             .map(
               (c) => `
@@ -68,7 +68,7 @@ export class WmulCheatPanelElement extends HTMLElement {
       <section class="wmul-panel">
         <h3 class="wmul-panel-title">Universal Cheat Engine</h3>
         <form class="wmul-cheat-form" data-el="add-form">
-          <input type="text" class="wmul-input" placeholder="Code (e.g. 0000:80, _L 0x00000000 0x000000FF, SXIOPO)" data-el="code" required />
+          <input type="text" class="wmul-input" placeholder="Code (e.g. 0000:80, 02001234 000000FF, _L 0x00000000 0x000000FF, SXIOPO)" data-el="code" required />
           <input type="text" class="wmul-input" placeholder="Label (optional)" data-el="name" />
           <button type="submit" class="wmul-btn wmul-btn--accent">Add</button>
         </form>

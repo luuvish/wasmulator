@@ -4,8 +4,10 @@
 // NES overscan crop, user .pal upload, and Auto-Frameskip controls.
 
 import {
+  DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   type DisplayDescriptor,
+  type GbaVideoOptions,
   type Nds3dScale,
   type NdsDualScreenLayout,
   type Psp3dScale,
@@ -28,6 +30,7 @@ export interface DisplayPanelState {
   calibration: CalibrationConfig;
   snesRegion: SnesRegion;
   snesVideoOptions: SnesVideoOptions;
+  gbaVideoOptions: GbaVideoOptions;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -49,6 +52,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     },
     snesRegion: "ntsc",
     snesVideoOptions: { ...DEFAULT_SNES_VIDEO_OPTIONS },
+    gbaVideoOptions: { ...DEFAULT_GBA_VIDEO_OPTIONS },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -70,6 +74,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
       snesVideoOptions: patch.snesVideoOptions
         ? { ...patch.snesVideoOptions }
         : this.state.snesVideoOptions,
+      gbaVideoOptions: patch.gbaVideoOptions
+        ? { ...patch.gbaVideoOptions }
+        : this.state.gbaVideoOptions,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -183,6 +190,15 @@ export class WmulDisplayPanelElement extends HTMLElement {
           <p class="wmul-hint">Renders GE display lists on WebGPU/WebGL2 with 8 Virtual EDRAM RTT targets &amp; zero CPU readback stalls.</p>
         </div>
 
+        <div class="wmul-port-card" data-el="gba-video-card" hidden>
+          <h4>GBA Display &amp; Calibration (240×160 · 3:2)</h4>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="gba-lcd-color-correction" />
+            <span>GBA LCD Color Correction (Reflective Gamma LUT)</span>
+          </label>
+          <p class="wmul-hint">Applies authentic GBA reflective LCD color correction inside the 2D PPU; disable for raw RGB555 output.</p>
+        </div>
+
         <label class="wmul-check" data-el="overscan-wrap">
           <input type="checkbox" data-el="overscan" />
           <span>NES Overscan Crop (8px top &amp; bottom)</span>
@@ -193,7 +209,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
           <span>Integer Scaling Lock</span>
         </label>
 
-        <label class="wmul-check">
+        <label class="wmul-check" data-el="lcd-gamma-wrap">
           <input type="checkbox" data-el="lcd-gamma" />
           <span>LCD Color / Gamma Correction</span>
         </label>
@@ -293,6 +309,13 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
     });
 
+    this.querySelector<HTMLInputElement>('[data-el="gba-lcd-color-correction"]')?.addEventListener("change", (ev) => {
+      this.state.gbaVideoOptions = {
+        lcdColorCorrection: (ev.target as HTMLInputElement).checked,
+      };
+      this.emit("wmul:gba-video-options-change", { options: { ...this.state.gbaVideoOptions } });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -347,6 +370,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isNes = this.state.systemSlug === "nes";
     const isNds = this.state.systemSlug === "nds";
     const isPsp = this.state.systemSlug === "psp";
+    const isGba = this.state.systemSlug === "gba";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
 
@@ -384,6 +408,12 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);
 
+    const gbaCard = this.querySelector<HTMLElement>('[data-el="gba-video-card"]');
+    if (gbaCard) gbaCard.hidden = !isGba;
+
+    const gbaLcdCb = this.querySelector<HTMLInputElement>('[data-el="gba-lcd-color-correction"]');
+    if (gbaLcdCb) gbaLcdCb.checked = this.state.gbaVideoOptions.lcdColorCorrection;
+
     const ndsLayoutSel = this.querySelector<HTMLSelectElement>('[data-el="nds-layout"]');
     if (ndsLayoutSel) ndsLayoutSel.value = this.state.calibration.dualScreenLayout;
 
@@ -416,6 +446,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
 
     const intS = this.querySelector<HTMLInputElement>('[data-el="integer-scale"]');
     if (intS) intS.checked = this.state.calibration.integerScale;
+
+    const lcdWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
+    if (lcdWrap) lcdWrap.hidden = isGba;
 
     const lcd = this.querySelector<HTMLInputElement>('[data-el="lcd-gamma"]');
     if (lcd) lcd.checked = this.state.calibration.lcdColorCorrection;

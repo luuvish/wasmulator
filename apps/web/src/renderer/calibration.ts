@@ -150,6 +150,14 @@ export function createCalibrationForSystem(
         overscanCrop: false,
         ...overrides,
       };
+    case "gba":
+      return {
+        ...base,
+        parMode: "1:1",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
     case "nes":
     default:
       return { ...base, ...overrides };

@@ -46,6 +46,7 @@ import {
 } from "../transport/sab-ring-buffer.js";
 import { computeDrcRatioFromFill } from "../transport/transport.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
+import { dispatchGbaControlMessage, getGbaRuntimeConfig } from "./gba-control.js";
 import {
   dispatchNdsControlMessage,
   getNdsRuntimeConfig,
@@ -162,6 +163,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     snesConfig: getSnesRuntimeConfig(core),
     ndsConfig: getNdsRuntimeConfig(core),
     pspConfig: getPspRuntimeConfig(core),
+    gbaConfig: getGbaRuntimeConfig(core),
     cassetteStatus: core.getCassetteStatus?.(),
     opl4WavebankLoaded: core.getOpl4WavebankLoaded?.(),
   });
@@ -497,6 +499,15 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       activeScale3d = (Math.max(1, Math.min(4, msg.scale | 0)) as Psp3dScale);
       if (!core) return;
       const result = dispatchPspControlMessage(core, msg, pspMpegPrefetcher);
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "set-gba-video-options": {
+      if (!core) return;
+      const result = dispatchGbaControlMessage(core, msg);
       if (result.response) {
         post(result.response);
       }
