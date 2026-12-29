@@ -631,23 +631,37 @@ impl NdsMachine {
             let slice = self
                 .bus
                 .next_idle_skip_arm7_cycles(remaining.min(QUANTUM_ARM7_CYCLES));
-            self.bus.ipc_sync_wakeup = false;
+            let mut actual_slice = slice;
 
             // 1. Run ARM9 (2 × ARM7 clock)
             let budget9 = slice.saturating_mul(2);
-            if !self.arm9.halted() {
+            let arm9_was_halted = self.arm9.halted();
+            self.bus.ipc_sync_wakeup = false;
+            if !arm9_was_halted {
                 if self.arm9_cycle_overshoot >= budget9 {
                     self.arm9_cycle_overshoot -= budget9;
                 } else {
-                    let run9 = budget9 - self.arm9_cycle_overshoot;
+                    let prev_overshoot9 = self.arm9_cycle_overshoot;
+                    let run9 = budget9 - prev_overshoot9;
                     let mut view9 = Arm9BusView { bus: &mut self.bus };
                     let ran9 = self.arm9.step_block(&mut view9, run9);
-                    self.arm9_cycle_overshoot = ran9.saturating_sub(run9);
+                    let arm9_yielded = self.bus.ipc_sync_wakeup;
+                    self.bus.ipc_sync_wakeup = false;
+                    let total9 = prev_overshoot9.saturating_add(ran9);
+                    if arm9_yielded && total9 < budget9 {
+                        if total9 >= 2 {
+                            actual_slice = (total9 / 2).min(slice);
+                            self.arm9_cycle_overshoot = total9 - actual_slice * 2;
+                        } else {
+                            actual_slice = 1;
+                            self.arm9_cycle_overshoot = 0;
+                        }
+                    } else {
+                        self.arm9_cycle_overshoot = total9.saturating_sub(budget9);
+                    }
                     approx_instrs += u64::from((ran9 >> 1).max(1));
                 }
             } else {
-                self.arm9
-                    .set_cycles(self.arm9.cycles().wrapping_add(u64::from(budget9)));
                 self.arm9_cycle_overshoot = 0;
             }
 
@@ -659,14 +673,25 @@ impl NdsMachine {
             self.arm7.set_irq_line(self.bus.arm7_irq_asserted());
 
             // 2. Run ARM7 (1 × ARM7 clock)
+            let mut step_arm7 = actual_slice;
+            self.bus.ipc_sync_wakeup = false;
             if !self.arm7.halted() {
-                if self.arm7_cycle_overshoot >= slice {
-                    self.arm7_cycle_overshoot -= slice;
+                if self.arm7_cycle_overshoot >= actual_slice {
+                    self.arm7_cycle_overshoot -= actual_slice;
                 } else {
-                    let run7 = slice - self.arm7_cycle_overshoot;
+                    let prev_overshoot7 = self.arm7_cycle_overshoot;
+                    let run7 = actual_slice - prev_overshoot7;
                     let mut view7 = Arm7BusView { bus: &mut self.bus };
                     let ran7 = self.arm7.step_block(&mut view7, run7);
-                    self.arm7_cycle_overshoot = ran7.saturating_sub(run7);
+                    let arm7_yielded = self.bus.ipc_sync_wakeup;
+                    self.bus.ipc_sync_wakeup = false;
+                    let total7 = prev_overshoot7.saturating_add(ran7);
+                    if arm7_yielded && total7 < actual_slice {
+                        step_arm7 = total7.max(1);
+                        self.arm7_cycle_overshoot = 0;
+                    } else {
+                        self.arm7_cycle_overshoot = total7.saturating_sub(actual_slice);
+                    }
                     approx_instrs += u64::from((ran7 >> 1).max(1));
                     if self.bus.arm7_halt_req {
                         self.bus.arm7_halt_req = false;
@@ -675,27 +700,42 @@ impl NdsMachine {
                 }
             } else {
                 self.arm7
-                    .set_cycles(self.arm7.cycles().wrapping_add(u64::from(slice)));
+                    .set_cycles(self.arm7.cycles().wrapping_add(u64::from(actual_slice)));
                 self.arm7_cycle_overshoot = 0;
+            }
+
+            // Reconcile ARM9 clock with `step_arm7`: halted ARM9 advances by exact committed
+            // `step_arm7 * 2`; active ARM9 that already ran `actual_slice` ahead of an early
+            // ARM7 IPC yield banks the unused ARM9 cycles into `arm9_cycle_overshoot`.
+            if arm9_was_halted {
+                self.arm9
+                    .set_cycles(self.arm9.cycles().wrapping_add(u64::from(step_arm7) * 2));
+            } else if step_arm7 < actual_slice {
+                self.arm9_cycle_overshoot = self
+                    .arm9_cycle_overshoot
+                    .saturating_add((actual_slice - step_arm7).saturating_mul(2));
             }
 
             self.handle_soft_reset_requests();
 
             // 3. Advance Timers (33.51 MHz) & 16-channel ARM7 Audio
-            let irq9 = tick_timers(&mut self.bus.timers9, slice);
+            let irq9 = tick_timers(&mut self.bus.timers9, step_arm7);
             if irq9 != 0 {
                 self.bus.if9 |= irq9;
             }
-            let irq7 = tick_timers(&mut self.bus.timers7, slice);
+            let irq7 = tick_timers(&mut self.bus.timers7, step_arm7);
             if irq7 != 0 {
                 self.bus.if7 |= irq7;
             }
-            self.bus.step_audio(slice);
+            self.bus.step_audio(step_arm7);
 
-            self.bus.arm7_total_cycles = self.bus.arm7_total_cycles.wrapping_add(u64::from(slice));
-            self.bus.line_arm7_cycle = self.bus.line_arm7_cycle.saturating_add(slice);
-            executed_arm7 += u64::from(slice);
-            remaining -= slice;
+            self.bus.arm7_total_cycles = self
+                .bus
+                .arm7_total_cycles
+                .wrapping_add(u64::from(step_arm7));
+            self.bus.line_arm7_cycle = self.bus.line_arm7_cycle.saturating_add(step_arm7);
+            executed_arm7 += u64::from(step_arm7);
+            remaining -= step_arm7;
         }
 
         (executed_arm7, approx_instrs)
@@ -773,19 +813,31 @@ impl NdsMachine {
             self.bus.gx3d.commit_swap_buffers();
 
             if let Some(gpu_buf) = gpu_commands {
-                let dispcap = if self.bus.ppu2d.last_capture.active {
-                    Some(self.bus.ppu2d.last_capture)
+                if self.bus.ppu2d.engine_a_bg0_3d_active() {
+                    let dispcap = if self.bus.ppu2d.last_capture.active {
+                        Some(self.bus.ppu2d.last_capture)
+                    } else {
+                        None
+                    };
+                    let target_display_id = if self.bus.ppu2d.engine_a_is_top(&self.config) {
+                        0
+                    } else {
+                        1
+                    };
+                    self.bus.gx3d.emit_gpu_commands(
+                        gpu_buf,
+                        &self.bus.vram,
+                        self.config.clamped_3d_scale(),
+                        dispcap,
+                        target_display_id,
+                    );
+                    self.last_gpu_cmd_count = gpu_buf.command_count();
+                    self.last_gpu_cmd_bytes = gpu_buf.len() as u32;
                 } else {
-                    None
-                };
-                self.bus.gx3d.emit_gpu_commands(
-                    gpu_buf,
-                    &self.bus.vram,
-                    self.config.clamped_3d_scale(),
-                    dispcap,
-                );
-                self.last_gpu_cmd_count = gpu_buf.command_count();
-                self.last_gpu_cmd_bytes = gpu_buf.len() as u32;
+                    gpu_buf.clear();
+                    self.last_gpu_cmd_count = 0;
+                    self.last_gpu_cmd_bytes = 0;
+                }
             } else {
                 self.last_gpu_cmd_count = 0;
                 self.last_gpu_cmd_bytes = 0;
@@ -943,7 +995,10 @@ impl Machine for NdsMachine {
         }
 
         let audio_frames = self.finalize_frame(ctx);
-        let gpu_command_bytes = ctx.gpu_commands.as_ref().map_or(0, |b| b.len() as u32);
+        let gpu_command_bytes =
+            ctx.gpu_commands
+                .as_ref()
+                .map_or(0, |b| if b.is_empty() { 0 } else { b.len() as u32 });
 
         Ok(FrameStats {
             cycles_executed: total_arm7_cycles * 2, // ARM9 master cycles

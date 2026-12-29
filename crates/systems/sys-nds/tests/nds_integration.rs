@@ -1528,3 +1528,360 @@ fn native_performance_exceeds_5x_realtime() {
         );
     }
 }
+
+// ---- Test 8: Phase 4 Real-World QA Regression Suite (All 5 Root Causes) ----
+
+#[test]
+fn regression_pxi_init_lockstep_ipcsync_waitbyloop_completes_without_deadlock() {
+    let arm9_base = 0x0200_0000;
+    let arm7_base = 0x0238_0000;
+
+    // Exact NitroSDK `PXI_Init` lockstep protocol:
+    // - ARM7 counts R5 = 8 down to 0: writes `IPCSYNC7 = R5 << 8`, calls `SWI 0x03 WaitByLoop(250)`
+    //   (~1000 cycles), checks ARM9 echo `(IPCSYNC7 & 0xF) == R5`, resets `R5 = 8` on mismatch!
+    // - ARM9 polls `R0 = IPCSYNC9 & 0xF`, echoes `IPCSYNC9 = R0 << 8`, exits once `R0 == 0`
+    //   after having observed `8`.
+    let mut a9 = ArmAsm::new(arm9_base);
+    a9.ldr_lit(4, 0x0400_0180); // IPCSYNC9
+    a9.mov_imm(5, 0); // saw_eight flag
+    let wait_8 = a9.pc();
+    a9.ldr16(0, 4, 0);
+    a9.and_imm(0, 0, 0x0F);
+    a9.lsl_imm(1, 0, 8);
+    a9.str16(1, 4, 0); // echo R0 << 8
+    a9.emit(0xE350_0008); // CMP R0, #8
+    a9.bne(wait_8);
+    a9.mov_imm(5, 1);
+
+    let loop9 = a9.pc();
+    a9.ldr16(0, 4, 0);
+    a9.and_imm(0, 0, 0x0F);
+    a9.lsl_imm(1, 0, 8);
+    a9.str16(1, 4, 0); // echo R0 << 8
+    a9.emit(0xE350_0000); // CMP R0, #0
+    a9.bne(loop9);
+
+    // Record ARM9 PXI_Init completion sentinel at 0x0210_0000
+    a9.ldr_lit(6, 0x0210_0000);
+    a9.ldr_lit(1, 0x5058_4939); // "PXI9"
+    a9.str32(1, 6, 0);
+    a9.str32(5, 6, 4);
+    let h9 = a9.pc();
+    a9.swi(0x06);
+    a9.b(h9);
+
+    let mut a7 = ArmAsm::new(arm7_base);
+    a7.ldr_lit(8, 0x0400_0180); // IPCSYNC7
+    a7.mov_imm(6, 8); // reset value = 8
+    a7.mov_imm(5, 8); // R5 = 8..0 countdown
+    let loop7 = a7.pc();
+    a7.lsl_imm(1, 5, 8);
+    a7.str16(1, 8, 0); // write R5 << 8 to IPCSYNC7 -> triggers ipc_sync_wakeup yield!
+    a7.mov_imm(0, 250); // R0 = 250 -> WaitByLoop(250) = 1000 cycles
+    a7.swi(0x03);
+    a7.ldr16(2, 8, 0);
+    a7.and_imm(2, 2, 0x0F);
+    a7.emit(0xE152_0005); // CMP R2, R5
+    let match_ok = a7.pc() + 12;
+    a7.b_cond(0x0, match_ok); // BEQ match_ok
+    a7.emit(0xE1A0_5006); // MOV R5, R6 (mismatch -> reset R5 = 8!)
+    a7.b(loop7);
+    // match_ok:
+    a7.emit(0xE255_5001); // SUBS R5, R5, #1
+    a7.b_cond(0xA, loop7); // BGE loop7 (while R5 >= 0)
+
+    // Record ARM7 PXI_Init completion sentinel at 0x0210_0008
+    a7.ldr_lit(6, 0x0210_0008);
+    a7.ldr_lit(1, 0x5058_4937); // "PXI7"
+    a7.str32(1, 6, 0);
+    let h7 = a7.pc();
+    a7.swi(0x06);
+    a7.b(h7);
+
+    let rom = build_nds_rom("PXI_SYNC", arm9_base, &a9.finish(), arm7_base, &a7.finish());
+    let mut machine = NdsMachine::new();
+    machine.load_rom_bytes(rom).unwrap();
+
+    let mut fb = OwnedFramebuffer::new_dual((256, 192), (256, 192));
+    let mut audio = NullAudioSink::default();
+    let input = InputFrame::neutral();
+
+    let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+    machine.run_frame(&mut ctx).unwrap();
+
+    assert_eq!(
+        read_main_u32(&machine, 0x0210_0000),
+        0x5058_4939,
+        "ARM9 PXI_Init lockstep must complete cleanly in frame 1"
+    );
+    assert_eq!(read_main_u32(&machine, 0x0210_0004), 1);
+    assert_eq!(
+        read_main_u32(&machine, 0x0210_0008),
+        0x5058_4937,
+        "ARM7 PXI_Init lockstep must complete cleanly in frame 1"
+    );
+    // Verify WaitByLoop(250) accounted >= 9 * 1000 = 9000 ARM7 cycles before halting.
+    assert!(machine.arm7().cycles() >= 9_000);
+}
+
+#[test]
+fn regression_cart_dma_ahb_itcm_protection_spi_auto_and_powcnt1_3d_target() {
+    let arm9_base = 0x0200_0000;
+    let arm7_base = 0x0238_0000;
+
+    let mut a9 = ArmAsm::new(arm9_base);
+
+    // 1. Copy a small ARM function into ITCM at 0x0000_0000 (`LDR R0, =0x1357_2468; BX LR` via
+    //    `MOV R0, #0x42; ADD R0, R0, #0x10; BX LR`), then DMA-write 0x7FFF_7FFF to dst=0x0000_0000
+    //    (Wish Room / Hotel Dusk pattern) and invoke the ITCM function via `BLX` / `MOV LR, PC; BX`!
+    a9.ldr_lit(4, 0x0000_0000);
+    a9.ldr_lit(1, 0xE3A0_0042); // MOV R0, #0x42
+    a9.str32(1, 4, 0);
+    a9.ldr_lit(1, 0xE280_0010); // ADD R0, R0, #0x10
+    a9.str32(1, 4, 4);
+    a9.ldr_lit(1, 0xE12F_FF1E); // BX LR
+    a9.str32(1, 4, 8);
+
+    // Prepare white palette source at 0x0211_0000 & DMA3-copy 64 words to dst=0x0000_0000
+    a9.ldr_lit(5, 0x0211_0000);
+    a9.ldr_lit(1, 0x7FFF_7FFF);
+    a9.str32(1, 5, 0);
+    a9.str32(1, 5, 4);
+    a9.str32(1, 5, 8);
+    a9.ldr_lit(6, 0x0400_00D4); // DMA3SAD
+    a9.str32(5, 6, 0);
+    a9.mov_imm(1, 0);
+    a9.str32(1, 6, 4); // DMA3DAD = 0x0000_0000 (ITCM!)
+    a9.ldr_lit(1, (1 << 31) | (1 << 26) | 4);
+    a9.str32(1, 6, 8); // DMA3CNT = immediate 32-bit
+
+    // Call ITCM function at 0x0000_0000 -> R0 must equal 0x52 (proving ITCM survived DMA!)
+    a9.mov_imm(3, 0);
+    a9.emit(0xE1A0_E00F); // MOV LR, PC
+    a9.bx(3);
+    a9.ldr_lit(7, 0x0210_0000);
+    a9.str32(0, 7, 0); // [0x0210_0000] = 0x52
+
+    // 2. 16-bit STRH writes to DMA3FILL (`0x0400_00EC` / `0x0400_00EE`) + DMA3 fixed-src fill
+    a9.ldr_lit(6, 0x0400_00EC);
+    a9.ldr_lit(1, 0x55AA);
+    a9.str16(1, 6, 0);
+    a9.ldr_lit(1, 0xBEEF);
+    a9.str16(1, 6, 2);
+    a9.ldr_lit(5, 0x0400_00D4);
+    a9.str32(6, 5, 0); // DMA3SAD = DMA3FILL
+    a9.ldr_lit(1, 0x0210_0010);
+    a9.str32(1, 5, 4); // DMA3DAD
+    a9.ldr_lit(1, (1 << 31) | (1 << 26) | (2 << 23) | 2);
+    a9.str32(1, 5, 8); // DMA3CNT
+
+    // 3. DS Cartridge DMA2 (timing=5, repeat=1, count=1) draining full 512 B + GAMECARD_DONE IRQ bit 19
+    a9.ldr_lit(4, 0x0400_01A0);
+    a9.ldr_lit(1, (1 << 15) | (1 << 14)); // Slot enable + IRQ enable
+    a9.str16(1, 4, 0);
+    a9.ldr_lit(5, 0x0400_00C8); // DMA2SAD
+    a9.ldr_lit(1, 0x0410_0010);
+    a9.str32(1, 5, 0);
+    a9.ldr_lit(1, 0x0212_0000);
+    a9.str32(1, 5, 4);
+    a9.ldr_lit(
+        1,
+        (1 << 31) | (5 << 27) | (1 << 26) | (1 << 25) | (2 << 23) | 1,
+    );
+    a9.str32(1, 5, 8);
+    // 0xB7 read 512 B from ROM offset 0x0000_C000
+    a9.ldr_lit(1, u32::from_le_bytes([0xB7, 0x00, 0x00, 0xC0]));
+    a9.str32(1, 4, 0x08);
+    a9.mov_imm(1, 0);
+    a9.str32(1, 4, 0x0C);
+    a9.ldr_lit(1, (1 << 31) | (1 << 24));
+    a9.str32(1, 4, 0x04); // ROMCTRL -> triggers multi-burst DMA2!
+                          // Latch IF9 into [0x0210_0020] to prove GAMECARD_DONE (bit 19) fired!
+    a9.ldr_lit(5, 0x0400_0214);
+    a9.ldr32(1, 5, 0);
+    a9.str32(1, 7, 0x20);
+
+    // 4. SpiBackup Auto deferred detection (no .sav mounted!) — 64K EEPROM 2B-addr write + verify!
+    // WREN (0x06)
+    a9.ldr_lit(1, (1 << 15) | (1 << 13));
+    a9.str16(1, 4, 0);
+    a9.mov_imm(2, 0x06);
+    a9.str8(2, 4, 2);
+    // WRITE (0x02) addr 0xF730 + 4 bytes [0xDE, 0xAD, 0xBE, 0xEF] (len after op = 6 -> Eeprom64K!)
+    a9.ldr_lit(1, (1 << 15) | (1 << 13) | (1 << 6)); // hold CS
+    a9.str16(1, 4, 0);
+    a9.mov_imm(2, 0x02);
+    a9.str8(2, 4, 2);
+    a9.mov_imm(2, 0xF7);
+    a9.str8(2, 4, 2);
+    a9.mov_imm(2, 0x30);
+    a9.str8(2, 4, 2);
+    a9.mov_imm(2, 0xDE);
+    a9.str8(2, 4, 2);
+    a9.mov_imm(2, 0xAD);
+    a9.str8(2, 4, 2);
+    a9.mov_imm(2, 0xBE);
+    a9.str8(2, 4, 2);
+    a9.ldr_lit(1, (1 << 15) | (1 << 13)); // release CS on last byte
+    a9.str16(1, 4, 0);
+    a9.mov_imm(2, 0xEF);
+    a9.str8(2, 4, 2);
+    // READ (0x03) addr 0xF730 + 4 dummy bytes and store packed word at [0x0210_0024]
+    a9.ldr_lit(1, (1 << 15) | (1 << 13) | (1 << 6));
+    a9.str16(1, 4, 0);
+    a9.mov_imm(2, 0x03);
+    a9.str8(2, 4, 2);
+    a9.mov_imm(2, 0xF7);
+    a9.str8(2, 4, 2);
+    a9.mov_imm(2, 0x30);
+    a9.str8(2, 4, 2);
+    a9.mov_imm(2, 0);
+    a9.str8(2, 4, 2);
+    a9.ldr8(8, 4, 2); // b0 = 0xDE
+    a9.str8(2, 4, 2);
+    a9.ldr8(9, 4, 2); // b1 = 0xAD
+    a9.lsl_imm(9, 9, 8);
+    a9.orr_reg(8, 8, 9);
+    a9.str8(2, 4, 2);
+    a9.ldr8(9, 4, 2); // b2 = 0xBE
+    a9.lsl_imm(9, 9, 16);
+    a9.orr_reg(8, 8, 9);
+    a9.ldr_lit(1, (1 << 15) | (1 << 13)); // release CS on last dummy byte
+    a9.str16(1, 4, 0);
+    a9.str8(2, 4, 2);
+    a9.ldr8(9, 4, 2); // b3 = 0xEF
+    a9.lsl_imm(9, 9, 24);
+    a9.orr_reg(8, 8, 9);
+    a9.str32(8, 7, 0x24);
+
+    // 5. Set up 3D triangle + Engine A BG0-3D enabled, with POWCNT1 bit 15 = 0 (Bottom Screen!)
+    a9.ldr_lit(0, 0x0400_0000);
+    a9.ldr_lit(1, 0x0001_0108); // Display Mode 1 | BG0 | BG0_3D
+    a9.str32(1, 0, 0);
+    a9.ldr_lit(0, 0x0400_0304); // POWCNT1
+    a9.ldr_lit(1, 0x020F); // bit 15 = 0 -> Engine A (and 3D!) on Display 1 (Bottom Screen)
+    a9.str16(1, 0, 0);
+    a9.ldr_lit(4, 0x0400_0400);
+    a9.mov_imm(2, 0);
+    a9.str32(2, 4, 0x40 << 2); // BEGIN_VTXS
+    a9.ldr_lit(3, (31 << 16) | (3 << 6));
+    a9.str32(3, 4, 0x29 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.ldr_lit(3, 0x0800);
+    a9.str32(3, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.ldr_lit(3, 0x0800_0000);
+    a9.str32(3, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x41 << 2); // END_VTXS
+    a9.str32(2, 4, 0x50 << 2); // SWAP_BUFFERS
+
+    let h9 = a9.pc();
+    a9.swi(0x06);
+    a9.b(h9);
+
+    let mut a7 = ArmAsm::new(arm7_base);
+    let h7 = a7.pc();
+    a7.swi(0x06);
+    a7.b(h7);
+
+    let mut rom = build_nds_rom("QA_REGR5", arm9_base, &a9.finish(), arm7_base, &a7.finish());
+    // Fill ROM offset 0x0000_C000..0x0000_C200 (512 B) with unique deterministic words
+    for i in 0..128u32 {
+        let off = 0xC000 + (i as usize) * 4;
+        rom[off..off + 4].copy_from_slice(&(0xC0DE_0000 | i).to_le_bytes());
+    }
+
+    let mut machine = NdsMachine::new();
+    machine.load_rom_bytes(rom).unwrap();
+
+    let mut fb = OwnedFramebuffer::new_dual((256, 192), (256, 192));
+    let mut audio = NullAudioSink::default();
+    let mut gpu = GpuCommandBuffer::with_capacity(8192);
+    let input = InputFrame::neutral();
+
+    let stats1 = {
+        fb.begin_frame();
+        gpu.clear();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_gpu_commands(&mut gpu);
+        machine.run_frame(&mut ctx).unwrap()
+    };
+
+    // Assert #4: ITCM code survived DMA write to 0x0000_0000 & 16-bit DMA3FILL worked!
+    assert_eq!(read_main_u32(&machine, 0x0210_0000), 0x52);
+    assert_eq!(read_main_u32(&machine, 0x0210_0010), 0xBEEF_55AA);
+    assert_eq!(read_main_u32(&machine, 0x0210_0014), 0xBEEF_55AA);
+
+    // Assert #1: DS Cart DMA2 drained ALL 512 B (128 words) and fired GAMECARD_DONE IRQ bit 19!
+    assert_ne!(read_main_u32(&machine, 0x0210_0020) & (1 << 19), 0);
+    for i in 0..128u32 {
+        assert_eq!(
+            read_main_u32(&machine, 0x0212_0000 + i * 4),
+            0xC0DE_0000 | i
+        );
+    }
+
+    // Assert #3: SpiBackup Auto detected Eeprom64K with no .sav and verified exact round-trip!
+    assert_eq!(
+        machine
+            .bus()
+            .cart
+            .as_ref()
+            .unwrap()
+            .spi_backup()
+            .chip_type(),
+        wasmulator_nds::SaveBackupType::Eeprom64K
+    );
+    assert_eq!(read_main_u32(&machine, 0x0210_0024), 0xEFBE_ADDE);
+
+    // Assert #5a: POWCNT1 bit 15 = 0 emits BeginPass(render_target_id = 1) (Bottom Screen!)
+    assert!(stats1.gpu_command_bytes > 12);
+    let begin1 = gpu
+        .iter()
+        .find(|c| c.opcode == GpuCommandOpcode::BeginPass)
+        .expect("expected BeginPass when Engine A BG0-3D is active");
+    let target_id_1 = u32::from_le_bytes(begin1.payload[0..4].try_into().unwrap());
+    assert_eq!(target_id_1, 1, "POWCNT1 bit 15 = 0 must target Display 1");
+
+    // Assert #5b: POWCNT1 bit 15 = 1 emits BeginPass(render_target_id = 0) (Top Screen!)
+    machine.bus_mut().ppu2d.powcnt1 = 0x820F;
+    let stats2 = {
+        fb.begin_frame();
+        gpu.clear();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_gpu_commands(&mut gpu);
+        machine.run_frame(&mut ctx).unwrap()
+    };
+    assert!(stats2.gpu_command_bytes > 12);
+    let begin2 = gpu
+        .iter()
+        .find(|c| c.opcode == GpuCommandOpcode::BeginPass)
+        .expect("expected BeginPass with POWCNT1 bit 15 = 1");
+    let target_id_2 = u32::from_le_bytes(begin2.payload[0..4].try_into().unwrap());
+    assert_eq!(target_id_2, 0, "POWCNT1 bit 15 = 1 must target Display 0");
+
+    // Assert #5c: Disabling Engine A BG0-3D (bit 3), BG0 (bit 8), forced blank (bit 7), or
+    // display mode != 1 emits an EMPTY GpuCommandBuffer so Web clears any stale 3D overlay!
+    for dispcnt_off in [
+        0x0001_0100u32, // BG0 enabled, BG0-3D bit 3 OFF
+        0x0001_0008u32, // BG0-3D bit 3 ON, BG0 bit 8 OFF
+        0x0001_0188u32, // Forced blank bit 7 ON
+        0x0000_0108u32, // Display mode 0 (Off)
+        0x0002_0108u32, // Display mode 2 (Direct VRAM)
+    ] {
+        machine.bus_mut().ppu2d.engine_a.dispcnt = dispcnt_off;
+        let stats_off = {
+            fb.begin_frame();
+            gpu.clear();
+            let mut ctx =
+                FrameContext::new(&input, &mut fb, &mut audio).with_gpu_commands(&mut gpu);
+            machine.run_frame(&mut ctx).unwrap()
+        };
+        assert!(
+            gpu.is_empty(),
+            "expected empty GpuCommandBuffer for DISPCNT_A=0x{dispcnt_off:08X}"
+        );
+        assert_eq!(gpu.command_count(), 0);
+        assert_eq!(stats_off.gpu_command_bytes, 0);
+    }
+}

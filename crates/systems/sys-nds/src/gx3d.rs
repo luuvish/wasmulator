@@ -1797,12 +1797,16 @@ impl NdsGx3d {
 
     /// Emits a deterministic `WGP1` v1 `SHADER_NDS_3D` command stream into any static-dispatch
     /// [`Wgp1Sink`] (zero `dyn`, zero per-frame allocations after initial warmup).
+    ///
+    /// `target_display_id` selects the NDS display receiving Engine A's 3D overlay (`0` = Top
+    /// Screen, `1` = Bottom Touch Screen per `POWCNT1` bit 15 and `NdsConfig::swap_screens`).
     pub fn emit_gpu_commands<S: Wgp1Sink>(
         &mut self,
         sink: &mut S,
         vram: &NdsVram,
         internal_scale: u8,
         dispcap: Option<DispCapRequest>,
+        target_display_id: u32,
     ) {
         self.ensure_scratch_buffers();
         let scale = clamp_3d_scale(internal_scale);
@@ -1825,7 +1829,7 @@ impl NdsGx3d {
             | (((clear_rgba_f[3] * 255.0).round() as u32) << 24);
         let clear_depth = (self.clear_depth & 0x7FFF) as f32 / 32767.0;
 
-        sink.push_begin_pass(0, 0x03, clear_rgba_u32, clear_depth);
+        sink.push_begin_pass(target_display_id & 1, 0x03, clear_rgba_u32, clear_depth);
         sink.push_bind_pipeline(ShaderPipelineId::Nds3d, 0);
 
         // Emit native 1× (256×192) viewport and scissor coordinates; the host renderer
@@ -2522,7 +2526,7 @@ mod tests {
             height: 192,
             ..DispCapRequest::default()
         };
-        gx.emit_gpu_commands(&mut enc, &vram, 2, Some(cap));
+        gx.emit_gpu_commands(&mut enc, &vram, 2, Some(cap), 0);
 
         let ops: Vec<GpuCommandOpcode> = enc.iter().map(|c| c.opcode).collect();
         assert_eq!(
@@ -2593,7 +2597,7 @@ mod tests {
         }
 
         // Second emit without VRAM changes skips UploadTexture (64-bit hash dedup!)
-        gx.emit_gpu_commands(&mut enc, &vram, 2, None);
+        gx.emit_gpu_commands(&mut enc, &vram, 2, None, 0);
         assert!(!enc
             .iter()
             .any(|c| c.opcode == GpuCommandOpcode::UploadTexture));
@@ -2604,13 +2608,25 @@ mod tests {
         // Verify GpuCommandBuffer directly produces deterministic WGP1 bytes
         let mut direct_buf = GpuCommandBuffer::with_capacity(4096);
         gx.reset_host_texture_cache();
-        gx.emit_gpu_commands(&mut direct_buf, &vram, 2, None);
+        gx.emit_gpu_commands(&mut direct_buf, &vram, 2, None, 0);
         assert!(direct_buf
             .iter()
             .any(|c| c.opcode == GpuCommandOpcode::UploadVertices));
         assert!(direct_buf
             .iter()
             .any(|c| c.opcode == GpuCommandOpcode::UploadIndices));
+
+        // Passing target_display_id = 1 routes BeginPass.render_target_id to Display 1 (Bottom).
+        gx.reset_host_texture_cache();
+        gx.emit_gpu_commands(&mut direct_buf, &vram, 2, None, 1);
+        let begin_bot = direct_buf
+            .iter()
+            .find(|c| c.opcode == GpuCommandOpcode::BeginPass)
+            .expect("missing BeginPass");
+        assert_eq!(
+            u32::from_le_bytes(begin_bot.payload[0..4].try_into().unwrap()),
+            1
+        );
 
         // Software 3D rasterizer renders visible green pixels inside the triangle!
         gx.render_software_3d(&vram);

@@ -425,6 +425,7 @@ fn gx3d_packed_fifo_all_textures_virtual_rtt_and_software_modes() {
             height: 192,
             ..DispCapRequest::default()
         }),
+        0,
     );
     assert!(gx.virtual_rtt_valid[1]);
 
@@ -437,7 +438,7 @@ fn gx3d_packed_fifo_all_textures_virtual_rtt_and_software_modes() {
     gx.submit_cmd(0x41, &[]);
     gx.submit_cmd(0x50, &[0]);
     gx.commit_swap_buffers();
-    gx.emit_gpu_commands(&mut enc, &vram, 4, None);
+    gx.emit_gpu_commands(&mut enc, &vram, 4, None, 0);
     assert!(enc
         .iter()
         .any(|c| c.opcode == GpuCommandOpcode::BindVirtualRtt));
