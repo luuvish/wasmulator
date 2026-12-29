@@ -26,7 +26,7 @@ use wasmulator_snes::{layer_mask as snes_layer_mask, SnesMachine};
 use crate::error::CliError;
 use crate::factory::{add_cli_cheat, open_media_storage_for_slot, CliMachine};
 use crate::media_io::{framebuffer_to_rgba, RgbaImage};
-use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer, save_movie_file};
+use crate::run::{allocate_framebuffer, save_movie_file};
 use crate::tui::audio::TuiAudioOutput;
 use crate::tui::graphics::{fit_halfblock_rect, GraphicsProtocol};
 
@@ -171,7 +171,9 @@ impl TuiApp {
     ) -> Result<Self, CliError> {
         let desc = machine.descriptor();
         let framebuffer = allocate_framebuffer(desc);
-        let gpu_commands = allocate_gpu_command_buffer(desc);
+        // Leave `gpu_commands` unset by default so 3D-capable cores (e.g. NDS) composite via
+        // deterministic software 3D into `framebuffer` for terminal display (Kitty/Sixel/HalfBlock).
+        let gpu_commands = None;
         let (audio, audio_msg) = TuiAudioOutput::new(enable_audio);
         let stride = desc.default_rewind_stride.max(1);
         let mut rewind = RewindBuffer::new(RewindConfig {
