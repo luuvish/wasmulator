@@ -2718,3 +2718,544 @@ fn single_step_tests_arm946es_if_present() {
         println!("SingleStepTests/ARM946E-S: passed {total_cases} vectors");
     }
 }
+
+// ============================================================================
+// 11. HLE SWI Extra Cycles (`take_swi_extra_cycles`) & Mid-Quantum Yield (`should_yield`)
+// ============================================================================
+
+#[derive(Clone)]
+struct WaitByLoopBus {
+    inner: TestBus,
+    pending_swi_extra: u32,
+}
+
+impl WaitByLoopBus {
+    fn new() -> Self {
+        Self {
+            inner: TestBus::new(),
+            pending_swi_extra: 0,
+        }
+    }
+}
+
+impl BusArm for WaitByLoopBus {
+    fn read8(&mut self, addr: u32) -> (u8, u32) {
+        self.inner.read8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> (u16, u32) {
+        self.inner.read16(addr)
+    }
+    fn read32(&mut self, addr: u32) -> (u32, u32) {
+        self.inner.read32(addr)
+    }
+    fn write8(&mut self, addr: u32, val: u8) -> u32 {
+        self.inner.write8(addr, val)
+    }
+    fn write16(&mut self, addr: u32, val: u16) -> u32 {
+        self.inner.write16(addr, val)
+    }
+    fn write32(&mut self, addr: u32, val: u32) -> u32 {
+        self.inner.write32(addr, val)
+    }
+    fn peek32(&self, addr: u32) -> u32 {
+        self.inner.peek32(addr)
+    }
+    fn idle_cycles(&mut self, cycles: u32) {
+        self.inner.idle_cycles(cycles);
+    }
+    fn on_swi_with_state(
+        &mut self,
+        comment: u32,
+        regs: &mut [u32; 16],
+        cpsr_val: &mut u32,
+        _halted: &mut bool,
+    ) -> bool {
+        let swi_num = if (*cpsr_val & cpsr::T) != 0 {
+            (comment & 0xFF) as u8
+        } else if (comment >> 16) != 0 {
+            ((comment >> 16) & 0xFF) as u8
+        } else {
+            (comment & 0xFF) as u8
+        };
+        match swi_num {
+            // HLE SWI 0x03 WaitByLoop(r0 = count) -> 4 * count cycles (min 4)
+            0x03 => {
+                let count = regs[0] as i32;
+                let extra = if count > 0 {
+                    (count as u32).saturating_mul(4)
+                } else {
+                    4
+                };
+                regs[0] = 0;
+                self.pending_swi_extra = extra;
+                true
+            }
+            // No-op HLE SWI (0 extra cycles)
+            0x08 => true,
+            // Unhandled -> take hardware SWI exception
+            _ => false,
+        }
+    }
+    fn take_swi_extra_cycles(&mut self) -> u32 {
+        core::mem::take(&mut self.pending_swi_extra)
+    }
+}
+
+#[derive(Clone)]
+struct YieldingBus {
+    inner: TestBus,
+    yield_addr: u32,
+    yield_pending: bool,
+    yield_writes: u32,
+}
+
+impl YieldingBus {
+    fn new(yield_addr: u32) -> Self {
+        Self {
+            inner: TestBus::new(),
+            yield_addr,
+            yield_pending: false,
+            yield_writes: 0,
+        }
+    }
+}
+
+impl BusArm for YieldingBus {
+    fn read8(&mut self, addr: u32) -> (u8, u32) {
+        self.inner.read8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> (u16, u32) {
+        self.inner.read16(addr)
+    }
+    fn read32(&mut self, addr: u32) -> (u32, u32) {
+        self.inner.read32(addr)
+    }
+    fn write8(&mut self, addr: u32, val: u8) -> u32 {
+        if addr == self.yield_addr {
+            self.yield_pending = true;
+            self.yield_writes += 1;
+        }
+        self.inner.write8(addr, val)
+    }
+    fn write16(&mut self, addr: u32, val: u16) -> u32 {
+        if addr == self.yield_addr {
+            self.yield_pending = true;
+            self.yield_writes += 1;
+        }
+        self.inner.write16(addr, val)
+    }
+    fn write32(&mut self, addr: u32, val: u32) -> u32 {
+        if addr == self.yield_addr {
+            self.yield_pending = true;
+            self.yield_writes += 1;
+        }
+        self.inner.write32(addr, val)
+    }
+    fn peek32(&self, addr: u32) -> u32 {
+        self.inner.peek32(addr)
+    }
+    fn idle_cycles(&mut self, cycles: u32) {
+        self.inner.idle_cycles(cycles);
+    }
+    fn should_yield(&self) -> bool {
+        self.yield_pending
+    }
+}
+
+#[test]
+fn hle_swi_wait_by_loop_extra_cycles_and_step_block_break() {
+    // 1. ARM mode: single-step + step_block (both InterpreterExecutor and DecodedBlockCache)
+    //    on ARM7TDMI (ARMv4T) and ARM946E-S (ARMv5TE).
+    {
+        let mut bus_template = WaitByLoopBus::new();
+        bus_template.inner.load_arm(
+            0x1000,
+            &[
+                enc::dp_imm(0xE, 0xD, false, 0, 0, 0, 250), // 0x1000: MOV R0, #250
+                enc::swi(0x03_0000), // 0x1004: SWI 0x03 (WaitByLoop -> +1000)
+                enc::dp_imm(0xE, 0x4, false, 1, 1, 0, 1), // 0x1008: ADD R1, R1, #1 (after break)
+                enc::swi(0x08_0000), // 0x100C: SWI 0x08 (0 extra cycles)
+                enc::dp_imm(0xE, 0x4, false, 1, 1, 0, 1), // 0x1010: ADD R1, R1, #1
+            ],
+        );
+
+        // Single-step verification
+        let mut sbus = bus_template.clone();
+        let mut scpu = Arm7Tdmi::new();
+        scpu.set_pc(0x1000);
+        assert_eq!(scpu.step(&mut sbus), 1); // MOV R0, #250
+        assert_eq!(scpu.step(&mut sbus), 1001); // fetch(1) + WaitByLoop(1000)
+        assert_eq!(scpu.cycles(), 1002);
+        assert_eq!(scpu.reg(0), 0);
+        assert_eq!(scpu.pc(), 0x1008);
+        assert_eq!(sbus.inner.idle_count, 1000);
+        assert_eq!(sbus.pending_swi_extra, 0);
+
+        // step_block(64) parity: InterpreterExecutor vs DecodedBlockCache (ARM7TDMI)
+        let mut bus_i = bus_template.clone();
+        let mut bus_c = bus_template.clone();
+        let mut cpu_i: CpuArm<ArmV4T, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut cpu_c: CpuArm<ArmV4T, DecodedBlockCache> = CpuArm::new();
+        cpu_i.set_pc(0x1000);
+        cpu_c.set_pc(0x1000);
+
+        let ci = cpu_i.step_block(&mut bus_i, 64);
+        let cc = cpu_c.step_block(&mut bus_c, 64);
+        assert_eq!(ci, 1002);
+        assert_eq!(cc, 1002);
+        assert_eq!(cpu_i.cycles(), 1002);
+        assert_eq!(cpu_c.cycles(), 1002);
+        // Must break immediately after SWI without executing ADD R1, R1, #1 at 0x1008!
+        assert_eq!(cpu_i.reg(1), 0);
+        assert_eq!(cpu_c.reg(1), 0);
+        assert_eq!(cpu_i.pc(), 0x1008);
+        assert_eq!(cpu_c.pc(), 0x1008);
+        assert_cpu_parity(
+            &cpu_i,
+            &cpu_c,
+            &bus_i.inner,
+            &bus_c.inner,
+            "ARM7 WaitByLoop",
+        );
+
+        // Next small slice executes ADD + SWI 0x08 (0 extra) + ADD cleanly
+        let ci2 = cpu_i.step_block(&mut bus_i, 3);
+        let cc2 = cpu_c.step_block(&mut bus_c, 3);
+        assert_eq!(ci2, 3);
+        assert_eq!(cc2, 3);
+        assert_eq!(cpu_i.reg(1), 2);
+        assert_eq!(cpu_c.reg(1), 2);
+        assert_cpu_parity(
+            &cpu_i,
+            &cpu_c,
+            &bus_i.inner,
+            &bus_c.inner,
+            "ARM7 post-WaitByLoop",
+        );
+
+        // Also verify ARM946E-S (ARMv5TE) parity + small WaitByLoop that stays within max_cycles
+        let mut bus9_template = WaitByLoopBus::new();
+        bus9_template.inner.load_arm(
+            0x1000,
+            &[
+                enc::dp_imm(0xE, 0xD, false, 0, 0, 0, 2), // MOV R0, #2 (WaitByLoop -> +8 cycles)
+                enc::swi(0x03_0000),                      // SWI 0x03 (1 + 8 = 9 cycles)
+                enc::dp_imm(0xE, 0x4, false, 1, 1, 0, 7), // ADD R1, R1, #7 (1 cycle -> total 11)
+            ],
+        );
+        let mut bus9_i = bus9_template.clone();
+        let mut bus9_c = bus9_template;
+        let mut cpu9_i: CpuArm<ArmV5TE, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut cpu9_c: CpuArm<ArmV5TE, DecodedBlockCache> = CpuArm::new();
+        cpu9_i.set_pc(0x1000);
+        cpu9_c.set_pc(0x1000);
+        let c9_i = cpu9_i.step_block(&mut bus9_i, 11);
+        let c9_c = cpu9_c.step_block(&mut bus9_c, 11);
+        assert_eq!(c9_i, 11);
+        assert_eq!(c9_c, 11);
+        assert_eq!(cpu9_i.reg(1), 7);
+        assert_eq!(cpu9_c.reg(1), 7);
+        assert_cpu_parity(
+            &cpu9_i,
+            &cpu9_c,
+            &bus9_i.inner,
+            &bus9_c.inner,
+            "ARM9 short WaitByLoop",
+        );
+    }
+
+    // 2. Thumb mode: SWI #0x03 WaitByLoop(250) adds 1000 extra cycles & breaks step_block(64)
+    {
+        let mut bus_template = WaitByLoopBus::new();
+        bus_template.inner.load_thumb(
+            0x2000,
+            &[
+                0x20FA, // 0x2000: MOV R0, #250
+                0xDF03, // 0x2002: SWI #0x03 (WaitByLoop -> +1000 cycles)
+                0x3101, // 0x2004: ADD R1, #1 (must NOT execute in first quantum!)
+            ],
+        );
+
+        let mut bus_i = bus_template.clone();
+        let mut bus_c = bus_template;
+        let mut cpu_i: CpuArm<ArmV4T, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut cpu_c: CpuArm<ArmV4T, DecodedBlockCache> = CpuArm::new();
+        cpu_i.set_thumb(true);
+        cpu_i.set_pc(0x2000);
+        cpu_c.set_thumb(true);
+        cpu_c.set_pc(0x2000);
+
+        let ci = cpu_i.step_block(&mut bus_i, 64);
+        let cc = cpu_c.step_block(&mut bus_c, 64);
+        assert_eq!(ci, 1002);
+        assert_eq!(cc, 1002);
+        assert_eq!(cpu_i.cycles(), 1002);
+        assert_eq!(cpu_c.cycles(), 1002);
+        assert_eq!(cpu_i.reg(0), 0);
+        assert_eq!(cpu_i.reg(1), 0);
+        assert_eq!(cpu_i.pc(), 0x2004);
+        assert_cpu_parity(
+            &cpu_i,
+            &cpu_c,
+            &bus_i.inner,
+            &bus_c.inner,
+            "Thumb WaitByLoop",
+        );
+    }
+
+    // 3. Saturation safety: huge WaitByLoop count (extra == u32::MAX) never panics on overflow
+    {
+        let mut bus_template = WaitByLoopBus::new();
+        bus_template.inner.load_arm(
+            0x3000,
+            &[
+                enc::dp_imm(0xE, 0x4, false, 1, 1, 0, 1), // ADD R1, R1, #1 (1 cycle)
+                enc::swi(0x03_0000),                      // SWI 0x03 with R0 = i32::MAX
+            ],
+        );
+        let mut bus_i = bus_template.clone();
+        let mut bus_c = bus_template;
+        let mut cpu_i: CpuArm<ArmV4T, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut cpu_c: CpuArm<ArmV4T, DecodedBlockCache> = CpuArm::new();
+        cpu_i.set_pc(0x3000);
+        cpu_i.set_reg(0, i32::MAX as u32);
+        cpu_c.set_pc(0x3000);
+        cpu_c.set_reg(0, i32::MAX as u32);
+
+        let ci = cpu_i.step_block(&mut bus_i, 64);
+        let cc = cpu_c.step_block(&mut bus_c, 64);
+        assert_eq!(ci, u32::MAX);
+        assert_eq!(cc, u32::MAX);
+        assert_cpu_parity(
+            &cpu_i,
+            &cpu_c,
+            &bus_i.inner,
+            &bus_c.inner,
+            "WaitByLoop saturation",
+        );
+    }
+}
+
+#[test]
+fn bus_should_yield_breaks_mid_block_and_mid_quantum() {
+    const IPCSYNC_ADDR: u32 = 0x0400_0180;
+
+    // 1. ARM straight-line block with mid-block IPCSYNC write + loop back (tests both
+    //    cache-miss mid-block yield AND cache-hit mid-block + mid-quantum yield!).
+    {
+        let mut bus_template = YieldingBus::new(IPCSYNC_ADDR);
+        bus_template.inner.load_arm(
+            0x2000,
+            &[
+                enc::dp_imm(0xE, 0x4, false, 0, 0, 0, 1), // 0x2000: ADD R0, R0, #1 (1 cyc)
+                enc::halfword_imm(true, true, false, false, 1, 8, 0, 0), // 0x2004: STRH R0, [R8] (2 cyc -> yields!)
+                enc::dp_imm(0xE, 0x4, false, 1, 1, 0, 1), // 0x2008: ADD R1, R1, #1 (1 cyc)
+                enc::dp_imm(0xE, 0x4, false, 2, 2, 0, 1), // 0x200C: ADD R2, R2, #1 (1 cyc)
+                enc::branch(0xE, false, -24),             // 0x2010: B 0x2000 (3 cyc)
+            ],
+        );
+
+        let mut bus_i = bus_template.clone();
+        let mut bus_c = bus_template;
+        let mut cpu_i: CpuArm<ArmV4T, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut cpu_c: CpuArm<ArmV4T, DecodedBlockCache> = CpuArm::new();
+        cpu_i.set_pc(0x2000);
+        cpu_i.set_reg(8, IPCSYNC_ADDR);
+        cpu_c.set_pc(0x2000);
+        cpu_c.set_reg(8, IPCSYNC_ADDR);
+
+        // Quantum 1 (cache miss): must stop immediately after STRH at 0x2004 (3 cycles < 64)!
+        let ci1 = cpu_i.step_block(&mut bus_i, 64);
+        let cc1 = cpu_c.step_block(&mut bus_c, 64);
+        assert_eq!(ci1, 3);
+        assert_eq!(cc1, 3);
+        assert_eq!(cpu_i.pc(), 0x2008);
+        assert_eq!(cpu_c.pc(), 0x2008);
+        assert_eq!(cpu_i.reg(0), 1);
+        assert_eq!(cpu_i.reg(1), 0);
+        assert_eq!(cpu_i.reg(2), 0);
+        assert!(bus_i.yield_pending && bus_c.yield_pending);
+        assert_eq!(bus_c.inner.read_u16_raw(IPCSYNC_ADDR), 1);
+        assert_cpu_parity(
+            &cpu_i,
+            &cpu_c,
+            &bus_i.inner,
+            &bus_c.inner,
+            "ARM mid-block yield #1",
+        );
+
+        // Peer CPU clears wakeup flag; Quantum 2 finishes tail block (0x2008..0x2010),
+        // branches to cached block 0x2000 (cache HIT!), and yields mid-block again at 0x2004!
+        bus_i.yield_pending = false;
+        bus_c.yield_pending = false;
+        let ci2 = cpu_i.step_block(&mut bus_i, 64);
+        let cc2 = cpu_c.step_block(&mut bus_c, 64);
+        // Cycles: ADD R1(1) + ADD R2(1) + B(3) + ADD R0(1) + STRH(2) = 8 cycles (< 64)
+        assert_eq!(ci2, 8);
+        assert_eq!(cc2, 8);
+        assert_eq!(cpu_i.pc(), 0x2008);
+        assert_eq!(cpu_c.pc(), 0x2008);
+        assert_eq!(cpu_i.reg(0), 2);
+        assert_eq!(cpu_i.reg(1), 1);
+        assert_eq!(cpu_i.reg(2), 1);
+        assert!(cpu_c.executor().hits() >= 1);
+        assert!(bus_i.yield_pending && bus_c.yield_pending);
+        assert_eq!(bus_c.yield_writes, 2);
+        assert_cpu_parity(
+            &cpu_i,
+            &cpu_c,
+            &bus_i.inner,
+            &bus_c.inner,
+            "ARM mid-block yield #2 (cache hit)",
+        );
+    }
+
+    // 2. Thumb straight-line block mid-block & mid-quantum yield (ARM946E-S)
+    {
+        let mut bus_template = YieldingBus::new(IPCSYNC_ADDR);
+        bus_template.inner.load_thumb(
+            0x3000,
+            &[
+                0x3001, // 0x3000: ADD R0, #1 (1 cyc)
+                0x8018, // 0x3002: STRH R0, [R3, #0] (2 cyc -> yields!)
+                0x3101, // 0x3004: ADD R1, #1 (1 cyc)
+                0x3201, // 0x3006: ADD R2, #1 (1 cyc)
+                0xE7FA, // 0x3008: B 0x3000 (3 cyc)
+            ],
+        );
+
+        let mut bus_i = bus_template.clone();
+        let mut bus_c = bus_template;
+        let mut cpu_i: CpuArm<ArmV5TE, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut cpu_c: CpuArm<ArmV5TE, DecodedBlockCache> = CpuArm::new();
+        cpu_i.set_thumb(true);
+        cpu_i.set_pc(0x3000);
+        cpu_i.set_reg(3, IPCSYNC_ADDR);
+        cpu_c.set_thumb(true);
+        cpu_c.set_pc(0x3000);
+        cpu_c.set_reg(3, IPCSYNC_ADDR);
+
+        let ci1 = cpu_i.step_block(&mut bus_i, 64);
+        let cc1 = cpu_c.step_block(&mut bus_c, 64);
+        assert_eq!(ci1, 3);
+        assert_eq!(cc1, 3);
+        assert_eq!(cpu_i.pc(), 0x3004);
+        assert_eq!(cpu_i.reg(0), 1);
+        assert_eq!(cpu_i.reg(1), 0);
+        assert_cpu_parity(
+            &cpu_i,
+            &cpu_c,
+            &bus_i.inner,
+            &bus_c.inner,
+            "Thumb mid-block yield #1",
+        );
+
+        bus_i.yield_pending = false;
+        bus_c.yield_pending = false;
+        let ci2 = cpu_i.step_block(&mut bus_i, 64);
+        let cc2 = cpu_c.step_block(&mut bus_c, 64);
+        assert_eq!(ci2, 8);
+        assert_eq!(cc2, 8);
+        assert_eq!(cpu_i.pc(), 0x3004);
+        assert_eq!(cpu_i.reg(0), 2);
+        assert_eq!(cpu_i.reg(1), 1);
+        assert_eq!(cpu_i.reg(2), 1);
+        assert!(cpu_c.executor().hits() >= 1);
+        assert_cpu_parity(
+            &cpu_i,
+            &cpu_c,
+            &bus_i.inner,
+            &bus_c.inner,
+            "Thumb mid-block yield #2 (cache hit)",
+        );
+    }
+
+    // 3. Same-page SMC store that also triggers `should_yield()` must STILL invalidate
+    //    the cached code page before breaking out of `DecodedBlockCache::execute_block`!
+    {
+        let mut bus_template = YieldingBus::new(0x4004);
+        bus_template.inner.load_arm(
+            0x4000,
+            &[
+                enc::ldr_str_imm(true, true, false, false, false, 3, 2, 0), // 0x4000: STR R2, [R3]
+                enc::dp_imm(0xE, 0x4, false, 0, 0, 0, 1), // 0x4004: patched to ADD R0, R0, #99
+                enc::dp_imm(0xE, 0x4, false, 1, 1, 0, 1), // 0x4008: ADD R1, R1, #1
+            ],
+        );
+        let patched_op = enc::dp_imm(0xE, 0x4, false, 0, 0, 0, 99);
+
+        let mut bus_i = bus_template.clone();
+        let mut bus_c = bus_template;
+        let mut cpu_i: CpuArm<ArmV4T, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut cpu_c: CpuArm<ArmV4T, DecodedBlockCache> = CpuArm::new();
+
+        // Pre-warm the `0x4004` block in `DecodedBlockCache` with the original `ADD R0, R0, #1`.
+        cpu_i.set_pc(0x4004);
+        cpu_c.set_pc(0x4004);
+        assert_eq!(cpu_i.step_block(&mut bus_i, 2), 2);
+        assert_eq!(cpu_c.step_block(&mut bus_c, 2), 2);
+        assert_eq!(cpu_c.reg(0), 1);
+
+        // Now execute `STR R2, [0x4004]` at `0x4000`, which both overwrites `0x4004` and yields!
+        cpu_i.set_reg(0, 0);
+        cpu_i.set_reg(1, 0);
+        cpu_i.set_reg(2, patched_op);
+        cpu_i.set_reg(3, 0x4004);
+        cpu_i.set_pc(0x4000);
+        cpu_c.set_reg(0, 0);
+        cpu_c.set_reg(1, 0);
+        cpu_c.set_reg(2, patched_op);
+        cpu_c.set_reg(3, 0x4004);
+        cpu_c.set_pc(0x4000);
+
+        let ci1 = cpu_i.step_block(&mut bus_i, 64);
+        let cc1 = cpu_c.step_block(&mut bus_c, 64);
+        assert_eq!(ci1, 2);
+        assert_eq!(cc1, 2);
+        assert_eq!(cpu_i.pc(), 0x4004);
+        assert_eq!(cpu_i.reg(0), 0);
+        assert!(bus_i.yield_pending && bus_c.yield_pending);
+        assert_cpu_parity(&cpu_i, &cpu_c, &bus_i.inner, &bus_c.inner, "SMC + yield #1");
+
+        // On resume, `0x4004` must re-decode the patched `ADD R0, R0, #99`, NOT stale cache!
+        bus_i.yield_pending = false;
+        bus_c.yield_pending = false;
+        let ci2 = cpu_i.step_block(&mut bus_i, 2);
+        let cc2 = cpu_c.step_block(&mut bus_c, 2);
+        assert_eq!(ci2, 2);
+        assert_eq!(cc2, 2);
+        assert_eq!(cpu_i.reg(0), 99);
+        assert_eq!(cpu_c.reg(0), 99);
+        assert_eq!(cpu_i.reg(1), 1);
+        assert_eq!(cpu_c.reg(1), 1);
+        assert_cpu_parity(&cpu_i, &cpu_c, &bus_i.inner, &bus_c.inner, "SMC + yield #2");
+    }
+
+    // 4. `CpuArm::run_cycles` also respects `should_yield()` immediately.
+    {
+        let mut bus = YieldingBus::new(IPCSYNC_ADDR);
+        bus.inner.load_arm(
+            0x5000,
+            &[
+                enc::dp_imm(0xE, 0x4, false, 0, 0, 0, 1), // 0x5000: ADD R0, R0, #1 (1 cyc)
+                enc::halfword_imm(true, true, false, false, 1, 8, 0, 0), // 0x5004: STRH R0, [R8] (2 cyc -> yields!)
+                enc::dp_imm(0xE, 0x4, false, 1, 1, 0, 1), // 0x5008: ADD R1, R1, #1 (not reached)
+            ],
+        );
+        let mut cpu = Arm7Tdmi::new();
+        cpu.set_pc(0x5000);
+        cpu.set_reg(8, IPCSYNC_ADDR);
+        assert_eq!(cpu.run_cycles(&mut bus, 64), 3);
+        assert_eq!(cpu.pc(), 0x5008);
+        assert_eq!(cpu.reg(0), 1);
+        assert_eq!(cpu.reg(1), 0);
+        assert!(bus.yield_pending);
+    }
+}

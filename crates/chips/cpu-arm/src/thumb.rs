@@ -1092,7 +1092,11 @@ fn exec_thumb_swi<A: ArmArch, B: BusArm>(
     core.regs[15] = next_pc;
     let handled = bus.on_swi_with_state(op.imm, &mut core.regs, &mut core.cpsr, &mut core.halted);
     if handled {
-        ExecResult::new(fetch_cycles, None)
+        let extra = bus.take_swi_extra_cycles();
+        if extra > 0 {
+            bus.idle_cycles(extra);
+        }
+        ExecResult::new(fetch_cycles.saturating_add(extra), None)
     } else {
         core.regs[15] = next_pc.wrapping_sub(2);
         let cyc = fetch_cycles + core.take_exception(bus, Exception::Swi, 2);

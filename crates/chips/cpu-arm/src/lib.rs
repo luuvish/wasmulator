@@ -319,6 +319,31 @@ pub trait BusArm {
         self.on_swi(comment)
     }
 
+    /// Query whether the system bus requests an immediate early break out of
+    /// [`CpuArm::step_block`] (e.g., after an inter-processor sync/FIFO register
+    /// write so dual-CPU lockstep handshakes yield immediately to the peer CPU).
+    ///
+    /// Defaults to `false` (zero-cost constant-folded away for buses that do not
+    /// require mid-quantum yielding).
+    #[inline]
+    fn should_yield(&self) -> bool {
+        false
+    }
+
+    /// Consume any extra CPU cycles spent inside the most recent HLE BIOS `SWI`
+    /// handled by [`BusArm::on_swi_with_state`] (e.g., `SWI 0x03 WaitByLoop`).
+    ///
+    /// Called immediately after `on_swi_with_state` returns `true` and added to
+    /// the instruction's elapsed cycles (updating both `core.cycles` and
+    /// [`CpuArm::step_block`] quantum accounting).
+    ///
+    /// Defaults to `0` (zero-cost constant-folded away for buses that do not
+    /// report extra HLE SWI cycles).
+    #[inline]
+    fn take_swi_extra_cycles(&mut self) -> u32 {
+        0
+    }
+
     /// Optional CP15 `MRC` read intercept (`Some(val)` overrides embedded [`Cp15`]).
     #[inline]
     fn on_cp15_read(&mut self, _crn: u8, _crm: u8, _opc2: u8) -> Option<u32> {
@@ -1255,7 +1280,8 @@ impl<A: ArmArch, E: BlockExecutor> CpuArm<A, E> {
     }
 
     /// Execute pre-decoded basic blocks via [`BlockExecutor`] until at least
-    /// `max_cycles` have elapsed, returning exact elapsed CPU cycles.
+    /// `max_cycles` have elapsed or [`BusArm::should_yield`] returns `true`,
+    /// returning exact elapsed CPU cycles.
     ///
     /// Bit-exact parity with running [`CpuArm::step`] in a loop for `max_cycles`.
     #[inline]
@@ -1274,11 +1300,15 @@ impl<A: ArmArch, E: BlockExecutor> CpuArm<A, E> {
         executor.execute_block(&mut self.core, bus, max_cycles)
     }
 
-    /// Execute single-step instructions until at least `target_cycles` have elapsed.
+    /// Execute single-step instructions until at least `target_cycles` have elapsed
+    /// or [`BusArm::should_yield`] returns `true`.
     pub fn run_cycles<B: BusArm>(&mut self, bus: &mut B, target_cycles: u32) -> u32 {
         let mut elapsed = 0u32;
         while elapsed < target_cycles {
-            elapsed += self.step(bus);
+            elapsed = elapsed.saturating_add(self.step(bus));
+            if bus.should_yield() {
+                break;
+            }
         }
         elapsed
     }

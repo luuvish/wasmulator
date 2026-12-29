@@ -44,7 +44,8 @@ const PAGE_GEN_BUCKETS: usize = 64;
 /// changes to CPU state, bus, or system crates.
 pub trait BlockExecutor: Default {
     /// Execute basic blocks until at least `max_cycles` have elapsed (or `0` if
-    /// `max_cycles == 0`), returning exact elapsed CPU cycles.
+    /// `max_cycles == 0`), or until [`BusArm::should_yield`] returns `true`,
+    /// returning exact elapsed CPU cycles.
     fn execute_block<A: ArmArch, B: BusArm>(
         &mut self,
         core: &mut CpuCore<A>,
@@ -84,7 +85,10 @@ impl BlockExecutor for InterpreterExecutor {
                     return max_cycles;
                 }
             }
-            elapsed += core.step_one(bus).cycles;
+            elapsed = elapsed.saturating_add(core.step_one(bus).cycles);
+            if bus.should_yield() {
+                break;
+            }
         }
         elapsed
     }
@@ -286,7 +290,7 @@ impl BlockExecutor for DecodedBlockCache {
 
         let mut elapsed = 0u32;
 
-        while elapsed < max_cycles {
+        'outer: while elapsed < max_cycles {
             // 1. Handle WFI / HLE Halt state with O(1) idle-cycle skipping.
             if core.halted {
                 if core.irq_line || core.fiq_line {
@@ -301,7 +305,10 @@ impl BlockExecutor for DecodedBlockCache {
 
             // 2. Service pending unmasked FIQ / IRQ before fetching next block.
             if let Some(exc_cyc) = core.check_pending_interrupts(bus) {
-                elapsed += exc_cyc;
+                elapsed = elapsed.saturating_add(exc_cyc);
+                if bus.should_yield() {
+                    break;
+                }
                 continue;
             }
 
@@ -356,9 +363,10 @@ impl BlockExecutor for DecodedBlockCache {
                 let fetch_pc = core.regs[15] & if thumb { !1 } else { !3 };
                 let fetch_cyc = bus.fetch_cycles(fetch_pc, thumb);
                 let res = execute_op(core, bus, op, fetch_cyc);
-                elapsed += res.cycles;
+                elapsed = elapsed.saturating_add(res.cycles);
 
                 // Automatically maintain SMC coherence for all CPU store instructions.
+                let mut break_block = op.ends_block() || core.halted;
                 if let Some(span) = res.store {
                     let p0 = span.first_addr & PAGE_MASK;
                     let p1 = span.last_addr & PAGE_MASK;
@@ -367,17 +375,21 @@ impl BlockExecutor for DecodedBlockCache {
                         self.invalidate_page(p1);
                     }
                     if p0 == block_page || p1 == block_page {
-                        break;
+                        break_block = true;
                     }
-                }
-
-                if op.ends_block() || core.halted {
-                    break;
                 }
 
                 if core.cp15_cache_epoch != self.last_cp15_epoch {
                     self.last_cp15_epoch = core.cp15_cache_epoch;
                     self.invalidate_all();
+                    break_block = true;
+                }
+
+                if bus.should_yield() {
+                    break 'outer;
+                }
+
+                if break_block {
                     break;
                 }
             }
