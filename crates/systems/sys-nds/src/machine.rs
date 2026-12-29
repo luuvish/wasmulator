@@ -34,7 +34,7 @@ use crate::hle_bios::{FirmwareSpi, FIRMWARE_USER_SETTINGS_0, VIRTUAL_FIRMWARE_BY
 use crate::ppu2d::NdsPpu2d;
 use crate::profile::{
     clamp_3d_scale, firmware_ids, media_slots, NdsConfig, NDS_ARM7_CYCLES_PER_SCANLINE,
-    NDS_AUDIO_SAMPLE_RATE_HZ, NDS_DESCRIPTOR, NDS_SCANLINES_PER_FRAME, NDS_SCREEN_HEIGHT,
+    NDS_AUDIO_SAMPLE_RATE_HZ_EXACT, NDS_DESCRIPTOR, NDS_SCANLINES_PER_FRAME, NDS_SCREEN_HEIGHT,
     NDS_SCREEN_WIDTH, NDS_VISIBLE_SCANLINES,
 };
 use crate::vram::{OAM_BYTES, PALETTE_RAM_BYTES, VRAM_BANK_COUNT, VRAM_TOTAL_BYTES};
@@ -143,7 +143,7 @@ impl NdsMachine {
             arm7: Arm7Tdmi::new(),
             bus: NdsBus::new(),
             resampler: DrcResampler::new(DrcConfig::new(
-                NDS_AUDIO_SAMPLE_RATE_HZ as f64,
+                NDS_AUDIO_SAMPLE_RATE_HZ_EXACT,
                 CANONICAL_SAMPLE_RATE_HZ as f64,
             )),
             save_storage: None,
@@ -751,7 +751,8 @@ impl NdsMachine {
             let bg0_is_3d = (self.bus.ppu2d.engine_a.dispcnt & (1 << 3)) != 0;
             let cap = self.bus.ppu2d.active_capture;
             let need_display_3d = use_sw_3d && present_video && bg0_is_3d;
-            let need_capture_3d = cap.active && (bg0_is_3d || cap.source_a_3d_only);
+            let need_capture_3d =
+                cap.active && cap.capture_mode != 1 && (bg0_is_3d || cap.source_a_3d_only);
             if need_display_3d || need_capture_3d {
                 self.bus.gx3d.render_software_3d(&self.bus.vram);
             }
@@ -769,7 +770,8 @@ impl NdsMachine {
             if present_video || cap.active {
                 let bg0_is_3d = (self.bus.ppu2d.engine_a.dispcnt & (1 << 3)) != 0;
                 let need_display_3d = use_sw_3d && bg0_is_3d;
-                let need_capture_3d = cap.active && (bg0_is_3d || cap.source_a_3d_only);
+                let need_capture_3d =
+                    cap.active && cap.capture_mode != 1 && (bg0_is_3d || cap.source_a_3d_only);
                 let line_3d = if need_display_3d || need_capture_3d {
                     self.bus.gx3d.software_scanline(y)
                 } else {
@@ -855,7 +857,11 @@ impl NdsMachine {
                         target_display_id,
                     );
                     self.last_gpu_cmd_count = gpu_buf.command_count();
-                    self.last_gpu_cmd_bytes = gpu_buf.len() as u32;
+                    self.last_gpu_cmd_bytes = if gpu_buf.is_empty() {
+                        0
+                    } else {
+                        gpu_buf.len() as u32
+                    };
                 } else {
                     gpu_buf.clear();
                     self.last_gpu_cmd_count = 0;
@@ -888,7 +894,7 @@ impl NdsMachine {
             raw_rate.max(8000)
         });
         self.resampler
-            .set_rates(f64::from(NDS_AUDIO_SAMPLE_RATE_HZ), host_rate);
+            .set_rates(NDS_AUDIO_SAMPLE_RATE_HZ_EXACT, host_rate);
         self.resampler.update_drc(drc_fill_ratio);
 
         let mut counting = CountingAudioSink {

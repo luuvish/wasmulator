@@ -1822,6 +1822,16 @@ impl NdsGx3d {
 
         sink.clear();
 
+        // Skip emitting an empty no-op WGP1 pass when there are zero active triangles,
+        // transparent clear alpha (0), and no active DISPCAPCNT GPU-RTT capture.
+        // When clear_alpha > 0 (e.g. opaque black clear with 0 tris), keep emitting WGP1 so the
+        // 3D clear color fills backdrop pixels where Engine A's 2D alpha mask is 0.
+        let clear_alpha = (self.clear_color >> 16) & 0x1F;
+        let has_active_dispcap = dispcap.is_some_and(|cap| cap.active && (cap.bank as usize) < 4);
+        if self.active_tris.is_empty() && clear_alpha == 0 && !has_active_dispcap {
+            return;
+        }
+
         let clear_rgba_f = unpack_clear_or_fog_color(self.clear_color);
         let clear_rgba_u32 = ((clear_rgba_f[0] * 255.0).round() as u32)
             | (((clear_rgba_f[1] * 255.0).round() as u32) << 8)
@@ -2063,6 +2073,15 @@ impl NdsGx3d {
         let clear_d = (self.clear_depth & 0x7FFF) as f32 / 32767.0;
         self.sw_depth.fill(clear_d);
 
+        let tri_count = self.active_tris.len();
+        if tri_count == 0 {
+            return;
+        }
+
+        const INV_16: f32 = 1.0 / 16.0;
+        const INV_31: f32 = 1.0 / 31.0;
+        const SCALE_255_TO_31: f32 = 31.0 / 255.0;
+
         let tex_enabled_global = (self.disp3dcnt & 1) != 0;
         let highlight_en = (self.disp3dcnt & (1 << 1)) != 0;
         let alpha_test_en = (self.disp3dcnt & (1 << 2)) != 0;
@@ -2073,16 +2092,24 @@ impl NdsGx3d {
         let fog_g6 = (((self.fog_color >> 5) & 0x1F) as u8) << 1;
         let fog_b6 = (((self.fog_color >> 10) & 0x1F) as u8) << 1;
         let fog_offset = (self.fog_offset & 0x7FFF) as f32 / 32767.0;
+        let fog_inv_range = 1.0 / (1.0 - fog_offset).max(1e-4);
 
-        let tri_count = self.active_tris.len();
         let mut last_tex_key: Option<(u32, u16)> = None;
         let mut last_tex_meta: Option<DecodedTextureMeta> = None;
+        let mut has_translucent = false;
 
         for pass_translucent in [false, true] {
+            if pass_translucent && !has_translucent {
+                break;
+            }
             for t_idx in 0..tri_count {
                 let tri = self.active_tris[t_idx];
                 let alpha5 = ((tri.poly_attr >> 16) & 0x1F) as u8;
                 let is_translucent = alpha5 > 0 && alpha5 < 31;
+                if !pass_translucent && is_translucent {
+                    has_translucent = true;
+                    continue;
+                }
                 if is_translucent != pass_translucent {
                     continue;
                 }
@@ -2103,27 +2130,27 @@ impl NdsGx3d {
                 let vp_w = (vp_x1 - vp_x0 + 1.0).max(1.0);
                 let vp_h = (vp_y_top - vp_y_bot + 1.0).max(1.0);
 
-                let project = |gv: GxVertex| -> ([f32; 4], f32) {
-                    let w = gv.clip[3] as f32 / 4096.0;
+                let project = |gv: GxVertex| -> [f32; 4] {
+                    let w = gv.clip[3] as f32 * (1.0 / 4096.0);
                     let inv_w = 1.0 / w;
-                    let ndc_x = (gv.clip[0] as f32 / 4096.0) * inv_w;
-                    let ndc_y = (gv.clip[1] as f32 / 4096.0) * inv_w;
-                    let ndc_z = (gv.clip[2] as f32 / 4096.0) * inv_w;
+                    let ndc_x = (gv.clip[0] as f32 * (1.0 / 4096.0)) * inv_w;
+                    let ndc_y = (gv.clip[1] as f32 * (1.0 / 4096.0)) * inv_w;
+                    let ndc_z = (gv.clip[2] as f32 * (1.0 / 4096.0)) * inv_w;
                     let sx = vp_x0 + (ndc_x * 0.5 + 0.5) * vp_w;
                     // NDS viewport Y=0 is screen bottom (row 191), Y=191 is screen top (row 0)
                     let sy_nd = vp_y_bot + (ndc_y * 0.5 + 0.5) * vp_h;
                     let sy = (NDS_SCREEN_HEIGHT as f32 - 1.0) - sy_nd;
                     let depth = if self.active_w_buffer {
-                        (w / 16.0).clamp(0.0, 1.0)
+                        (w * INV_16).clamp(0.0, 1.0)
                     } else {
                         (ndc_z * 0.5 + 0.5).clamp(0.0, 1.0)
                     };
-                    ([sx, sy, depth, inv_w], w)
+                    [sx, sy, depth, inv_w]
                 };
 
-                let (p0, _) = project(v0);
-                let (p1, _) = project(v1);
-                let (p2, _) = project(v2);
+                let p0 = project(v0);
+                let p1 = project(v1);
+                let p2 = project(v2);
 
                 let area = edge_fn(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]);
                 if area.abs() < 1e-5 {
@@ -2131,18 +2158,22 @@ impl NdsGx3d {
                 }
                 let inv_area = 1.0 / area;
 
-                let min_x = p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as usize;
-                let max_x = p0[0]
-                    .max(p1[0])
-                    .max(p2[0])
-                    .ceil()
-                    .min((SCREEN_W - 1) as f32) as usize;
-                let min_y = p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as usize;
-                let max_y = p0[1]
-                    .max(p1[1])
-                    .max(p2[1])
-                    .ceil()
-                    .min((SCREEN_H - 1) as f32) as usize;
+                let tri_min_x = p0[0].min(p1[0]).min(p2[0]);
+                let tri_max_x = p0[0].max(p1[0]).max(p2[0]);
+                let tri_min_y = p0[1].min(p1[1]).min(p2[1]);
+                let tri_max_y = p0[1].max(p1[1]).max(p2[1]);
+                if tri_max_x < 0.0
+                    || tri_min_x >= SCREEN_W as f32
+                    || tri_max_y < 0.0
+                    || tri_min_y >= SCREEN_H as f32
+                {
+                    continue;
+                }
+
+                let min_x = tri_min_x.floor().max(0.0) as usize;
+                let max_x = tri_max_x.ceil().min((SCREEN_W - 1) as f32) as usize;
+                let min_y = tri_min_y.floor().max(0.0) as usize;
+                let max_y = tri_max_y.ceil().min((SCREEN_H - 1) as f32) as usize;
 
                 let tex_fmt = ((tri.tex_param >> 26) & 7) as u8;
                 let textured = tex_enabled_global && tex_fmt != 0;
@@ -2159,157 +2190,237 @@ impl NdsGx3d {
                     }
                 }
 
+                let tex_info = if textured {
+                    last_tex_meta.map(|meta| {
+                        let w = meta.width as usize;
+                        let h = meta.height as usize;
+                        (
+                            w,
+                            h as i32,
+                            (meta.flags & tex_flags::REPEAT_S) != 0,
+                            (meta.flags & tex_flags::FLIP_S) != 0,
+                            (meta.flags & tex_flags::REPEAT_T) != 0,
+                            (meta.flags & tex_flags::FLIP_T) != 0,
+                            w * h * 4,
+                        )
+                    })
+                } else {
+                    None
+                };
+
                 let poly_mode = ((tri.poly_attr >> 4) & 3) as u8;
                 let depth_equal = (tri.poly_attr & (1 << 14)) != 0;
                 let update_depth = !is_translucent || (tri.poly_attr & (1 << 11)) != 0;
                 let poly_fog = fog_en_global && (tri.poly_attr & (1 << 15)) != 0;
 
+                // Hoist linear barycentric steps and per-triangle vertex attributes out of the span loop.
+                let dw0_dx = (p2[1] - p1[1]) * inv_area;
+                let dw1_dx = (p0[1] - p2[1]) * inv_area;
+                let dw2_dx = (p1[1] - p0[1]) * inv_area;
+                let dw0_dy = (p1[0] - p2[0]) * inv_area;
+                let dw1_dy = (p2[0] - p0[0]) * inv_area;
+                let dw2_dy = (p0[0] - p1[0]) * inv_area;
+                let dd_dx = dw0_dx * p0[2] + dw1_dx * p1[2] + dw2_dx * p2[2];
+
+                let fx0 = min_x as f32 + 0.5;
+                let fy0 = min_y as f32 + 0.5;
+                let mut w0_row = edge_fn(p1[0], p1[1], p2[0], p2[1], fx0, fy0) * inv_area;
+                let mut w1_row = edge_fn(p2[0], p2[1], p0[0], p0[1], fx0, fy0) * inv_area;
+                let mut w2_row = edge_fn(p0[0], p0[1], p1[0], p1[1], fx0, fy0) * inv_area;
+
+                let span_hi_init = (max_x - min_x) as i32;
+                let flat_color = v0.color == v1.color && v1.color == v2.color;
+                let c0 = [v0.color[0] as f32, v0.color[1] as f32, v0.color[2] as f32];
+                let c1 = [v1.color[0] as f32, v1.color[1] as f32, v1.color[2] as f32];
+                let c2 = [v2.color[0] as f32, v2.color[1] as f32, v2.color[2] as f32];
+                let uv0 = [v0.uv[0] as f32 * INV_16, v0.uv[1] as f32 * INV_16];
+                let uv1 = [v1.uv[0] as f32 * INV_16, v1.uv[1] as f32 * INV_16];
+                let uv2 = [v2.uv[0] as f32 * INV_16, v2.uv[1] as f32 * INV_16];
+                let w_tol = 1e-6 * p0[3].abs().max(1.0);
+                let const_w = (p0[3] - p1[3]).abs() <= w_tol && (p0[3] - p2[3]).abs() <= w_tol;
+
+                let tex_slice = self.scratch_tex_rgba.as_slice();
+                let toon_table = &self.toon_table;
+                let alpha_test_ref = self.alpha_test_ref;
+
                 for py in min_y..=max_y {
-                    let fy = py as f32 + 0.5;
-                    for px in min_x..=max_x {
-                        let fx = px as f32 + 0.5;
-                        let w0 = edge_fn(p1[0], p1[1], p2[0], p2[1], fx, fy) * inv_area;
-                        let w1 = edge_fn(p2[0], p2[1], p0[0], p0[1], fx, fy) * inv_area;
-                        let w2 = edge_fn(p0[0], p0[1], p1[0], p1[1], fx, fy) * inv_area;
-                        if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                            continue;
-                        }
+                    let mut lo = 0i32;
+                    let mut hi = span_hi_init;
+                    let inside_row = tighten_span(w0_row, dw0_dx, &mut lo, &mut hi)
+                        && tighten_span(w1_row, dw1_dx, &mut lo, &mut hi)
+                        && tighten_span(w2_row, dw2_dx, &mut lo, &mut hi);
 
-                        let depth = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
-                        let idx = py * SCREEN_W + px;
-                        let old_d = self.sw_depth[idx];
-                        let pass_depth = if depth_equal {
-                            (depth - old_d).abs() < 0.002
-                        } else {
-                            depth < old_d
-                        };
-                        if !pass_depth {
-                            continue;
-                        }
+                    if inside_row {
+                        let dxf = lo as f32;
+                        let mut w0 = w0_row + dw0_dx * dxf;
+                        let mut w1 = w1_row + dw1_dx * dxf;
+                        let mut w2 = w2_row + dw2_dx * dxf;
+                        let mut depth = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
 
-                        let persp_denom = w0 * p0[3] + w1 * p1[3] + w2 * p2[3];
-                        if persp_denom <= 0.0 {
-                            continue;
-                        }
-                        let bw0 = (w0 * p0[3]) / persp_denom;
-                        let bw1 = (w1 * p1[3]) / persp_denom;
-                        let bw2 = (w2 * p2[3]) / persp_denom;
+                        let row_start = py * SCREEN_W;
+                        let depth_row = &mut self.sw_depth[row_start..row_start + SCREEN_W];
+                        let color_row = &mut self.sw_color_666a5[row_start..row_start + SCREEN_W];
 
-                        let mut vr = (bw0 * v0.color[0] as f32
-                            + bw1 * v1.color[0] as f32
-                            + bw2 * v2.color[0] as f32)
-                            .clamp(0.0, 31.0);
-                        let mut vg = (bw0 * v0.color[1] as f32
-                            + bw1 * v1.color[1] as f32
-                            + bw2 * v2.color[1] as f32)
-                            .clamp(0.0, 31.0);
-                        let mut vb = (bw0 * v0.color[2] as f32
-                            + bw1 * v1.color[2] as f32
-                            + bw2 * v2.color[2] as f32)
-                            .clamp(0.0, 31.0);
+                        for dx in lo..=hi {
+                            let (cw0, cw1, cw2, cdepth) = (w0, w1, w2, depth);
+                            w0 += dw0_dx;
+                            w1 += dw1_dx;
+                            w2 += dw2_dx;
+                            depth += dd_dx;
 
-                        // Toon / Highlight shading (poly_mode == 2)
-                        let mut highlight_add = [0.0f32; 3];
-                        if poly_mode == 2 {
-                            let toon_c = self.toon_table[(vr.round() as usize).min(31)];
-                            let tr = (toon_c & 0x1F) as f32;
-                            let tg = ((toon_c >> 5) & 0x1F) as f32;
-                            let tb = ((toon_c >> 10) & 0x1F) as f32;
-                            if highlight_en {
-                                highlight_add = [tr, tg, tb];
-                            } else {
-                                vr = tr;
-                                vg = tg;
-                                vb = tb;
+                            if cw0 < 0.0 || cw1 < 0.0 || cw2 < 0.0 {
+                                continue;
                             }
-                        }
 
-                        let mut out_r = vr;
-                        let mut out_g = vg;
-                        let mut out_b = vb;
-                        let mut out_a5 = poly_alpha;
+                            let px = min_x + dx as usize;
+                            let old_d = depth_row[px];
+                            let pass_depth = if depth_equal {
+                                (cdepth - old_d).abs() < 0.002
+                            } else {
+                                cdepth < old_d
+                            };
+                            if !pass_depth {
+                                continue;
+                            }
 
-                        if textured {
-                            if let Some(meta) = last_tex_meta {
-                                let u_tex = (bw0 * v0.uv[0] as f32
-                                    + bw1 * v1.uv[0] as f32
-                                    + bw2 * v2.uv[0] as f32)
-                                    / 16.0;
-                                let v_tex = (bw0 * v0.uv[1] as f32
-                                    + bw1 * v1.uv[1] as f32
-                                    + bw2 * v2.uv[1] as f32)
-                                    / 16.0;
-                                let tx = sample_coord(
-                                    u_tex.floor() as i32,
-                                    meta.width as i32,
-                                    (meta.flags & tex_flags::REPEAT_S) != 0,
-                                    (meta.flags & tex_flags::FLIP_S) != 0,
-                                );
-                                let ty = sample_coord(
-                                    v_tex.floor() as i32,
-                                    meta.height as i32,
-                                    (meta.flags & tex_flags::REPEAT_T) != 0,
-                                    (meta.flags & tex_flags::FLIP_T) != 0,
-                                );
-                                let toff = (ty * meta.width as usize + tx) * 4;
-                                let tr = self.scratch_tex_rgba[toff] as f32 / 255.0 * 31.0;
-                                let tg = self.scratch_tex_rgba[toff + 1] as f32 / 255.0 * 31.0;
-                                let tb = self.scratch_tex_rgba[toff + 2] as f32 / 255.0 * 31.0;
-                                let ta5 = (self.scratch_tex_rgba[toff + 3] as u16 * 31 / 255) as u8;
+                            let (bw0, bw1, bw2) = if const_w {
+                                (cw0, cw1, cw2)
+                            } else {
+                                let w0_p0 = cw0 * p0[3];
+                                let w1_p1 = cw1 * p1[3];
+                                let w2_p2 = cw2 * p2[3];
+                                let persp_denom = w0_p0 + w1_p1 + w2_p2;
+                                if persp_denom <= 0.0 {
+                                    continue;
+                                }
+                                let inv_persp = 1.0 / persp_denom;
+                                (w0_p0 * inv_persp, w1_p1 * inv_persp, w2_p2 * inv_persp)
+                            };
 
-                                if poly_mode == 1 {
-                                    // Decal mode
-                                    let mix = ta5 as f32 / 31.0;
-                                    out_r = tr * mix + vr * (1.0 - mix);
-                                    out_g = tg * mix + vg * (1.0 - mix);
-                                    out_b = tb * mix + vb * (1.0 - mix);
+                            let (mut vr, mut vg, mut vb) = if flat_color {
+                                (c0[0], c0[1], c0[2])
+                            } else {
+                                (
+                                    (bw0 * c0[0] + bw1 * c1[0] + bw2 * c2[0]).clamp(0.0, 31.0),
+                                    (bw0 * c0[1] + bw1 * c1[1] + bw2 * c2[1]).clamp(0.0, 31.0),
+                                    (bw0 * c0[2] + bw1 * c1[2] + bw2 * c2[2]).clamp(0.0, 31.0),
+                                )
+                            };
+
+                            // Toon / Highlight shading (poly_mode == 2)
+                            let mut highlight_add = [0.0f32; 3];
+                            if poly_mode == 2 {
+                                let toon_c = toon_table[(vr.round() as usize).min(31)];
+                                let tr = (toon_c & 0x1F) as f32;
+                                let tg = ((toon_c >> 5) & 0x1F) as f32;
+                                let tb = ((toon_c >> 10) & 0x1F) as f32;
+                                if highlight_en {
+                                    highlight_add = [tr, tg, tb];
                                 } else {
-                                    // Modulate / Toon-Highlight
-                                    out_r = (tr * vr) / 31.0 + highlight_add[0];
-                                    out_g = (tg * vg) / 31.0 + highlight_add[1];
-                                    out_b = (tb * vb) / 31.0 + highlight_add[2];
-                                    out_a5 = ((ta5 as u16 * poly_alpha as u16) / 31) as u8;
+                                    vr = tr;
+                                    vg = tg;
+                                    vb = tb;
                                 }
                             }
-                        } else if poly_mode == 2 && highlight_en {
-                            out_r += highlight_add[0];
-                            out_g += highlight_add[1];
-                            out_b += highlight_add[2];
-                        }
 
-                        if out_a5 == 0 || (alpha_test_en && out_a5 <= self.alpha_test_ref) {
-                            continue;
-                        }
+                            let mut out_r = vr;
+                            let mut out_g = vg;
+                            let mut out_b = vb;
+                            let mut out_a5 = poly_alpha;
 
-                        let mut r6 = (out_r.clamp(0.0, 31.0) * 2.0).round() as u8;
-                        let mut g6 = (out_g.clamp(0.0, 31.0) * 2.0).round() as u8;
-                        let mut b6 = (out_b.clamp(0.0, 31.0) * 2.0).round() as u8;
+                            if let Some((
+                                tex_w,
+                                tex_h_i32,
+                                repeat_s,
+                                flip_s,
+                                repeat_t,
+                                flip_t,
+                                tex_byte_len,
+                            )) = tex_info
+                            {
+                                let u_tex = bw0 * uv0[0] + bw1 * uv1[0] + bw2 * uv2[0];
+                                let v_tex = bw0 * uv0[1] + bw1 * uv1[1] + bw2 * uv2[1];
+                                let tx = sample_coord(
+                                    u_tex.floor() as i32,
+                                    tex_w as i32,
+                                    repeat_s,
+                                    flip_s,
+                                );
+                                let ty =
+                                    sample_coord(v_tex.floor() as i32, tex_h_i32, repeat_t, flip_t);
+                                let toff = (ty * tex_w + tx) * 4;
+                                if toff + 3 < tex_byte_len && toff + 3 < tex_slice.len() {
+                                    let ta5 = (tex_slice[toff + 3] as u16 * 31 / 255) as u8;
+                                    if poly_mode != 1 {
+                                        out_a5 = ((ta5 as u16 * poly_alpha as u16) / 31) as u8;
+                                        if out_a5 == 0
+                                            || (alpha_test_en && out_a5 <= alpha_test_ref)
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    let tr = tex_slice[toff] as f32 * SCALE_255_TO_31;
+                                    let tg = tex_slice[toff + 1] as f32 * SCALE_255_TO_31;
+                                    let tb = tex_slice[toff + 2] as f32 * SCALE_255_TO_31;
 
-                        if poly_fog && depth > fog_offset {
-                            let f = ((depth - fog_offset) / (1.0 - fog_offset).max(1e-4))
-                                .clamp(0.0, 1.0);
-                            if !fog_alpha_only {
-                                r6 = ((r6 as f32) * (1.0 - f) + (fog_r6 as f32) * f).round() as u8;
-                                g6 = ((g6 as f32) * (1.0 - f) + (fog_g6 as f32) * f).round() as u8;
-                                b6 = ((b6 as f32) * (1.0 - f) + (fog_b6 as f32) * f).round() as u8;
+                                    if poly_mode == 1 {
+                                        // Decal mode
+                                        let mix = ta5 as f32 * INV_31;
+                                        let inv_mix = 1.0 - mix;
+                                        out_r = tr * mix + vr * inv_mix;
+                                        out_g = tg * mix + vg * inv_mix;
+                                        out_b = tb * mix + vb * inv_mix;
+                                    } else {
+                                        // Modulate / Toon-Highlight
+                                        out_r = (tr * vr) * INV_31 + highlight_add[0];
+                                        out_g = (tg * vg) * INV_31 + highlight_add[1];
+                                        out_b = (tb * vb) * INV_31 + highlight_add[2];
+                                    }
+                                }
+                            } else if poly_mode == 2 && highlight_en {
+                                out_r += highlight_add[0];
+                                out_g += highlight_add[1];
+                                out_b += highlight_add[2];
+                            }
+
+                            if out_a5 == 0 || (alpha_test_en && out_a5 <= alpha_test_ref) {
+                                continue;
+                            }
+
+                            let mut r6 = (out_r.clamp(0.0, 31.0) * 2.0).round() as u8;
+                            let mut g6 = (out_g.clamp(0.0, 31.0) * 2.0).round() as u8;
+                            let mut b6 = (out_b.clamp(0.0, 31.0) * 2.0).round() as u8;
+
+                            if poly_fog && cdepth > fog_offset {
+                                let f = ((cdepth - fog_offset) * fog_inv_range).clamp(0.0, 1.0);
+                                if !fog_alpha_only {
+                                    let inv_f = 1.0 - f;
+                                    r6 = ((r6 as f32) * inv_f + (fog_r6 as f32) * f).round() as u8;
+                                    g6 = ((g6 as f32) * inv_f + (fog_g6 as f32) * f).round() as u8;
+                                    b6 = ((b6 as f32) * inv_f + (fog_b6 as f32) * f).round() as u8;
+                                }
+                            }
+
+                            if is_translucent && alpha_blend_en && color_row[px][3] > 0 {
+                                let dst = color_row[px];
+                                let a = (out_a5 as u16) + 1;
+                                let inv = 32 - a;
+                                r6 = (((r6 as u16 * a) + (dst[0] as u16 * inv)) >> 5).min(63) as u8;
+                                g6 = (((g6 as u16 * a) + (dst[1] as u16 * inv)) >> 5).min(63) as u8;
+                                b6 = (((b6 as u16 * a) + (dst[2] as u16 * inv)) >> 5).min(63) as u8;
+                                out_a5 = out_a5.max(dst[3]);
+                            }
+
+                            color_row[px] = [r6.min(63), g6.min(63), b6.min(63), out_a5];
+                            if update_depth {
+                                depth_row[px] = cdepth;
                             }
                         }
-
-                        if is_translucent && alpha_blend_en && self.sw_color_666a5[idx][3] > 0 {
-                            let dst = self.sw_color_666a5[idx];
-                            let a = (out_a5 as u16) + 1;
-                            let inv = 32 - a;
-                            r6 = (((r6 as u16 * a) + (dst[0] as u16 * inv)) >> 5).min(63) as u8;
-                            g6 = (((g6 as u16 * a) + (dst[1] as u16 * inv)) >> 5).min(63) as u8;
-                            b6 = (((b6 as u16 * a) + (dst[2] as u16 * inv)) >> 5).min(63) as u8;
-                            out_a5 = out_a5.max(dst[3]);
-                        }
-
-                        self.sw_color_666a5[idx] = [r6.min(63), g6.min(63), b6.min(63), out_a5];
-                        if update_depth {
-                            self.sw_depth[idx] = depth;
-                        }
                     }
+
+                    w0_row += dw0_dy;
+                    w1_row += dw1_dy;
+                    w2_row += dw2_dy;
                 }
             }
         }
@@ -2389,6 +2500,29 @@ fn push_f32(buf: &mut Vec<u8>, v: f32) {
 #[inline]
 fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+#[inline]
+fn tighten_span(w_row: f32, dw_dx: f32, lo: &mut i32, hi: &mut i32) -> bool {
+    if dw_dx > 0.0 {
+        if w_row < 0.0 {
+            let bound = (-w_row / dw_dx).floor() as i32;
+            if bound > *lo {
+                *lo = bound;
+            }
+        }
+    } else if dw_dx < 0.0 {
+        if w_row < 0.0 {
+            return false;
+        }
+        let bound = (-w_row / dw_dx).ceil() as i32;
+        if bound < *hi {
+            *hi = bound;
+        }
+    } else if w_row < 0.0 {
+        return false;
+    }
+    *lo <= *hi
 }
 
 #[inline]
@@ -2641,5 +2775,152 @@ mod tests {
         assert_eq!(decoded.active_triangle_count(), 1);
         assert_eq!(decoded.disp3dcnt, gx.disp3dcnt);
         assert!(decoded.active_w_buffer);
+    }
+
+    #[test]
+    fn emit_gpu_commands_skips_empty_transparent_but_keeps_opaque_clear_and_dispcap() {
+        let vram = NdsVram::new();
+        let mut gx = NdsGx3d::new();
+        let mut buf = GpuCommandBuffer::with_capacity(1024);
+
+        // 1. 0 active triangles + clear_alpha == 0 + no dispcap -> skip WGP1 emission!
+        gx.clear_color = 0x0000_0000; // alpha = 0
+        gx.emit_gpu_commands(&mut buf, &vram, 1, None, 1);
+        assert!(buf.is_empty());
+        assert_eq!(buf.command_count(), 0);
+
+        // 2. 0 active triangles + clear_alpha == 31 (DQ4 Save Menu pattern) -> MUST emit WGP1!
+        gx.clear_color = 0x001F_0000; // alpha = 31 (opaque black)
+        gx.emit_gpu_commands(&mut buf, &vram, 1, None, 1);
+        assert!(!buf.is_empty());
+        assert!(buf.iter().any(|c| c.opcode == GpuCommandOpcode::BeginPass));
+        assert!(buf.iter().any(|c| c.opcode == GpuCommandOpcode::EndPass));
+
+        // 3. 0 active triangles + clear_alpha == 0 + active DISPCAPCNT -> MUST emit WGP1 + CaptureVirtualRtt!
+        gx.clear_color = 0x0000_0000;
+        let cap = DispCapRequest {
+            active: true,
+            bank: 2,
+            width: 256,
+            height: 192,
+            ..DispCapRequest::default()
+        };
+        gx.emit_gpu_commands(&mut buf, &vram, 1, Some(cap), 0);
+        assert!(!buf.is_empty());
+        assert!(buf
+            .iter()
+            .any(|c| c.opcode == GpuCommandOpcode::CaptureVirtualRtt));
+    }
+
+    #[test]
+    fn software_3d_span_tightening_matches_exact_edge_coverage() {
+        let vram = NdsVram::new();
+        let mut gx = NdsGx3d::new();
+        gx.clear_color = 0x0000_0000;
+        gx.clear_depth = 0x7FFF;
+
+        // Directly populate CW, CCW, thin diagonal, and partially-offscreen perspective triangles.
+        gx.active_verts = vec![
+            // Tri 0 (CCW, flat W, red)
+            GxVertex {
+                clip: [-2048, -2048, 0, 4096],
+                color: [31, 0, 0],
+                uv: [0, 0],
+            },
+            GxVertex {
+                clip: [2048, -2048, 0, 4096],
+                color: [31, 0, 0],
+                uv: [0, 0],
+            },
+            GxVertex {
+                clip: [0, 2048, 0, 4096],
+                color: [31, 0, 0],
+                uv: [0, 0],
+            },
+            // Tri 1 (CW winding = negative screen area, varying W, green)
+            GxVertex {
+                clip: [0, 2048, -1024, 2048],
+                color: [0, 31, 0],
+                uv: [0, 0],
+            },
+            GxVertex {
+                clip: [6144, 0, 0, 6144],
+                color: [0, 31, 0],
+                uv: [0, 0],
+            },
+            GxVertex {
+                clip: [1024, -4096, 1024, 4096],
+                color: [0, 31, 0],
+                uv: [0, 0],
+            },
+            // Tri 2 (thin diagonal partially offscreen left/top, blue)
+            GxVertex {
+                clip: [-5000, 5000, 0, 4096],
+                color: [0, 0, 31],
+                uv: [0, 0],
+            },
+            GxVertex {
+                clip: [1024, -1024, 0, 4096],
+                color: [0, 0, 31],
+                uv: [0, 0],
+            },
+            GxVertex {
+                clip: [1152, -1024, 0, 4096],
+                color: [0, 0, 31],
+                uv: [0, 0],
+            },
+        ];
+        gx.active_tris = vec![
+            GxTriangle {
+                v: [0, 1, 2],
+                poly_attr: (31 << 16) | (3 << 6),
+                tex_param: 0,
+                pltt_base: 0,
+                viewport: [0, 0, 255, 191],
+            },
+            GxTriangle {
+                v: [3, 4, 5],
+                poly_attr: (31 << 16) | (3 << 6),
+                tex_param: 0,
+                pltt_base: 0,
+                viewport: [0, 0, 255, 191],
+            },
+            GxTriangle {
+                v: [6, 7, 8],
+                poly_attr: (31 << 16) | (3 << 6),
+                tex_param: 0,
+                pltt_base: 0,
+                viewport: [0, 0, 255, 191],
+            },
+        ];
+
+        gx.render_software_3d(&vram);
+
+        // Verify all 3 triangles rasterized visible pixels (red, green, and blue diagonal)!
+        let mut saw_red = 0usize;
+        let mut saw_green = 0usize;
+        let mut saw_blue = 0usize;
+        for y in 0..NDS_SCREEN_HEIGHT {
+            for &px in gx.software_scanline(y).unwrap() {
+                if px[3] == 31 {
+                    if px[0] > 50 && px[1] == 0 && px[2] == 0 {
+                        saw_red += 1;
+                    } else if px[1] > 50 && px[0] == 0 && px[2] == 0 {
+                        saw_green += 1;
+                    } else if px[2] > 50 && px[0] == 0 && px[1] == 0 {
+                        saw_blue += 1;
+                    }
+                }
+            }
+        }
+        assert!(saw_red > 2000, "expected CCW red triangle, got {saw_red}");
+        assert!(
+            saw_green > 500,
+            "expected CW perspective green triangle, got {saw_green}"
+        );
+        assert!(
+            saw_blue > 100,
+            "expected clipped thin diagonal blue triangle, got {saw_blue}"
+        );
     }
 }

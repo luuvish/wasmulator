@@ -59,9 +59,9 @@ pub use gx3d::{
     TOPOLOGY_TRIANGLE_LIST,
 };
 pub use hle_bios::{
-    execute_hle_swi, generate_virtual_firmware, get_sine_table, isqrt_u32, FirmwareSpi, HleCpuKind,
-    HleMemory, HleSwiOutcome, HleSwiRegs, FIRMWARE_USER_SETTINGS_0, FIRMWARE_USER_SETTINGS_1,
-    VIRTUAL_FIRMWARE_BYTES,
+    execute_hle_swi, generate_virtual_firmware, get_pitch_table, get_sine_table, get_volume_table,
+    isqrt_u32, FirmwareSpi, HleCpuKind, HleMemory, HleSwiOutcome, HleSwiRegs,
+    FIRMWARE_USER_SETTINGS_0, FIRMWARE_USER_SETTINGS_1, VIRTUAL_FIRMWARE_BYTES,
 };
 pub use machine::{NdsMachine, NdsSchedulerState, NDS_SCHEMA_VERSION};
 pub use ppu2d::{
@@ -71,9 +71,10 @@ pub use ppu2d::{
 pub use profile::{
     clamp_3d_scale, firmware_ids, media_slots, NdsConfig, NDS_ARM7_CLOCK_HZ,
     NDS_ARM7_CYCLES_PER_SAMPLE, NDS_ARM7_CYCLES_PER_SCANLINE, NDS_ARM9_CLOCK_HZ,
-    NDS_ARM9_CYCLES_PER_SCANLINE, NDS_AUDIO_SAMPLE_RATE_HZ, NDS_DESCRIPTOR, NDS_DOTS_PER_SCANLINE,
-    NDS_FPS_DEN, NDS_FPS_NUM, NDS_MAX_3D_SCALE, NDS_MIN_3D_SCALE, NDS_SCANLINES_PER_FRAME,
-    NDS_SCREEN_HEIGHT, NDS_SCREEN_WIDTH, NDS_VISIBLE_SCANLINES,
+    NDS_ARM9_CYCLES_PER_SCANLINE, NDS_AUDIO_SAMPLE_RATE_HZ, NDS_AUDIO_SAMPLE_RATE_HZ_EXACT,
+    NDS_DESCRIPTOR, NDS_DOTS_PER_SCANLINE, NDS_FPS_DEN, NDS_FPS_NUM, NDS_MAX_3D_SCALE,
+    NDS_MIN_3D_SCALE, NDS_SCANLINES_PER_FRAME, NDS_SCREEN_HEIGHT, NDS_SCREEN_WIDTH,
+    NDS_VISIBLE_SCANLINES,
 };
 pub use vram::{
     bank, NdsVram, VramSnapshot, BANK_OFFSETS, BANK_SIZES, OAM_BYTES, PALETTE_RAM_BYTES,

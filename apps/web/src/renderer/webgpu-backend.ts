@@ -60,6 +60,7 @@ interface CachedGpuSurface {
   readonly width: number;
   readonly height: number;
   readonly texture: GPUTexture;
+  readonly view: GPUTextureView;
   readonly bgNearest: GPUBindGroup;
   readonly bgLinear: GPUBindGroup;
 }
@@ -84,6 +85,8 @@ interface Gpu3dResources {
   readonly samplerByFlags: Map<number, GPUSampler>;
   readonly defaultWhiteTex: GPUTexture;
   readonly defaultWhiteBg: GPUBindGroup;
+  readonly overlayBindGroupLayout: GPUBindGroupLayout;
+  readonly overlayPipelineLayout: GPUPipelineLayout;
   readonly overlayPipeline: GPURenderPipeline;
   readonly overlayUniformBuffer: GPUBuffer;
   vertexBuffer: GPUBuffer;
@@ -95,7 +98,7 @@ interface Gpu3dResources {
   targetHeight: number;
   colorTarget: GPUTexture;
   colorTargetView: GPUTextureView;
-  colorTargetOverlayBg: GPUBindGroup;
+  overlayBgByMaskView: WeakMap<GPUTextureView, GPUBindGroup>;
   depthTarget: GPUTexture;
   depthTargetView: GPUTextureView;
   rttTextures: GPUTexture[];
@@ -551,7 +554,7 @@ export class WebGpuBackend implements RenderBackend {
     // Composite high-resolution 1x-4x Hardware 3D output over Display 0 when target3dDisplayId === 0
     if (this.hasActive3dFrame && this.gpu3d && this.target3dDisplayId === 0) {
       pass.setPipeline(this.gpu3d.overlayPipeline);
-      pass.setBindGroup(0, this.gpu3d.colorTargetOverlayBg);
+      pass.setBindGroup(0, this.getOverlayBindGroup(this.gpu3d, topEntry.view));
       pass.setViewport(dual.top.x, dual.top.y, dual.top.width, dual.top.height, 0, 1);
       pass.draw(3, 1, 0, 0);
     }
@@ -566,7 +569,7 @@ export class WebGpuBackend implements RenderBackend {
     // (e.g. NDS POWCNT1 bit 15 = 0 placing Engine A + 3D BG0 on the Bottom Touch Screen)
     if (this.hasActive3dFrame && this.gpu3d && this.target3dDisplayId === 1) {
       pass.setPipeline(this.gpu3d.overlayPipeline);
-      pass.setBindGroup(0, this.gpu3d.colorTargetOverlayBg);
+      pass.setBindGroup(0, this.getOverlayBindGroup(this.gpu3d, botEntry.view));
       pass.setViewport(dual.bottom.x, dual.bottom.y, dual.bottom.width, dual.bottom.height, 0, 1);
       pass.draw(3, 1, 0, 0);
     }
@@ -1085,7 +1088,7 @@ export class WebGpuBackend implements RenderBackend {
       ],
     });
 
-    const entry: CachedGpuSurface = { key, width, height, texture, bgNearest, bgLinear };
+    const entry: CachedGpuSurface = { key, width, height, texture, view, bgNearest, bgLinear };
     this.surfaceCache.set(key, entry);
 
     while (this.surfaceCache.size > MAX_CACHED_SURFACES) {
@@ -1196,13 +1199,47 @@ export class WebGpuBackend implements RenderBackend {
       depthStencil,
     });
 
+    const overlayBindGroupLayout = this.device.createBindGroupLayout({
+      label: "wmul-nds-3d-overlay-bgl",
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: "uniform" },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.FRAGMENT,
+          sampler: { type: "filtering" },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: "float" },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.FRAGMENT,
+          sampler: { type: "filtering" },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: "float" },
+        },
+      ],
+    });
+    const overlayPipelineLayout = this.device.createPipelineLayout({
+      label: "wmul-nds-3d-overlay-pl-layout",
+      bindGroupLayouts: [overlayBindGroupLayout],
+    });
     const compositeMod = this.device.createShaderModule({
       label: "wmul-nds-3d-overlay",
       code: NDS_3D_COMPOSITE_WGSL,
     });
     const overlayPipeline = this.device.createRenderPipeline({
       label: "wmul-nds-3d-overlay-pl",
-      layout: this.pipelineLayout,
+      layout: overlayPipelineLayout,
       vertex: { module: compositeMod, entryPoint: "vs_main" },
       fragment: {
         module: compositeMod,
@@ -1297,6 +1334,8 @@ export class WebGpuBackend implements RenderBackend {
       samplerByFlags,
       defaultWhiteTex,
       defaultWhiteBg,
+      overlayBindGroupLayout,
+      overlayPipelineLayout,
       overlayPipeline,
       overlayUniformBuffer,
       vertexBuffer,
@@ -1308,7 +1347,7 @@ export class WebGpuBackend implements RenderBackend {
       targetHeight,
       colorTarget: defaultWhiteTex,
       colorTargetView: defaultWhiteTex.createView(),
-      colorTargetOverlayBg: defaultWhiteBg,
+      overlayBgByMaskView: new WeakMap<GPUTextureView, GPUBindGroup>(),
       depthTarget: defaultWhiteTex,
       depthTargetView: defaultWhiteTex.createView(),
       rttTextures: [],
@@ -1321,6 +1360,25 @@ export class WebGpuBackend implements RenderBackend {
     this.create3dTargets(res, scale, targetWidth, targetHeight);
     this.gpu3d = res;
     return res;
+  }
+
+  private getOverlayBindGroup(res: Gpu3dResources, mask2dView: GPUTextureView): GPUBindGroup {
+    const cached = res.overlayBgByMaskView.get(mask2dView);
+    if (cached) return cached;
+    const bg = this.device.createBindGroup({
+      label: `wmul-nds-3d-overlay-bg-${res.scale}x`,
+      layout: res.overlayBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: res.overlayUniformBuffer } },
+        { binding: 1, resource: this.linearSampler },
+        { binding: 2, resource: res.colorTargetView },
+        // NEAREST-filtered 2D mask prevents blurred 1px halos around 2D UI boxes at 2x-4x 3D scale.
+        { binding: 3, resource: this.nearestSampler },
+        { binding: 4, resource: mask2dView },
+      ],
+    });
+    res.overlayBgByMaskView.set(mask2dView, bg);
+    return bg;
   }
 
   private get3dSampler(res: Gpu3dResources, texFlags: number): GPUSampler {
@@ -1373,15 +1431,8 @@ export class WebGpuBackend implements RenderBackend {
       usage: texUsage,
     });
     res.colorTargetView = res.colorTarget.createView();
-    res.colorTargetOverlayBg = this.device.createBindGroup({
-      label: `wmul-nds-3d-overlay-bg-${scale}x`,
-      layout: this.bindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: res.overlayUniformBuffer } },
-        { binding: 1, resource: this.linearSampler },
-        { binding: 2, resource: res.colorTargetView },
-      ],
-    });
+    // Drop cached overlay bind groups pointing to any previous colorTargetView
+    res.overlayBgByMaskView = new WeakMap<GPUTextureView, GPUBindGroup>();
 
     res.depthTarget = this.device.createTexture({
       label: `wmul-nds-3d-depth-${scale}x`,

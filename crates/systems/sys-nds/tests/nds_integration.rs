@@ -1149,11 +1149,11 @@ fn savestate_dual_determinism_rewind_debug_inspector_and_wasm_bridge() {
                        // Submit triangle whose red shade varies with frame counter
     a9.ldr_lit(4, 0x0400_0400);
     a9.mov_imm(2, 0);
+    a9.ldr_lit(3, (31 << 16) | (3 << 6));
+    a9.str32(3, 4, 0x29 << 2); // POLYGON_ATTR (latched at BEGIN_VTXS)
     a9.str32(2, 4, 0x40 << 2); // BEGIN_VTXS
     a9.and_imm(3, 1, 0x1F);
     a9.str32(3, 4, 0x20 << 2); // COLOR = counter & 31
-    a9.ldr_lit(3, (31 << 16) | (3 << 6));
-    a9.str32(3, 4, 0x29 << 2);
     a9.ldr_lit(
         3,
         ((-1024i16 as u16) as u32) | (((-1024i16 as u16) as u32) << 16),
@@ -1763,9 +1763,9 @@ fn regression_cart_dma_ahb_itcm_protection_spi_auto_and_powcnt1_3d_target() {
     a9.str16(1, 0, 0);
     a9.ldr_lit(4, 0x0400_0400);
     a9.mov_imm(2, 0);
-    a9.str32(2, 4, 0x40 << 2); // BEGIN_VTXS
     a9.ldr_lit(3, (31 << 16) | (3 << 6));
-    a9.str32(3, 4, 0x29 << 2);
+    a9.str32(3, 4, 0x29 << 2); // POLYGON_ATTR (latched at BEGIN_VTXS)
+    a9.str32(2, 4, 0x40 << 2); // BEGIN_VTXS
     a9.str32(2, 4, 0x23 << 2);
     a9.str32(2, 4, 0x23 << 2);
     a9.ldr_lit(3, 0x0800);
@@ -2077,4 +2077,270 @@ fn regression_dispcapcnt_mode2_source_a_2d_3d_cli_and_web() {
             "use_gpu={use_gpu_commands}: expected darkened captured red 3D at center, got {f2_center:?}"
         );
     }
+}
+
+#[test]
+fn regression_exact_48khz_audio_ratio_and_arm7_sound_swis() {
+    let arm9_base = 0x0200_0000;
+    let arm7_base = 0x0238_0000;
+
+    let mut a9 = ArmAsm::new(arm9_base);
+    let h9 = a9.pc();
+    a9.swi(0x06);
+    a9.b(h9);
+
+    // ARM7 executes SWI 0x1A (GetSineTable), SWI 0x1B (GetPitchTable), SWI 0x1C (GetVolumeTable)
+    // and stores results into Main RAM at 0x0210_0000..0x0210_0028.
+    let mut a7 = ArmAsm::new(arm7_base);
+    a7.ldr_lit(6, 0x0210_0000);
+
+    // SWI 0x1A(0x3F) -> 0x7FF5
+    a7.mov_imm(0, 0x3F);
+    a7.swi(0x1A);
+    a7.str32(0, 6, 0x00);
+
+    // SWI 0x1B(0x040) -> 0x0F39, SWI 0x1B(0x2FF) -> 0xFF8A
+    a7.mov_imm(0, 0x40);
+    a7.swi(0x1B);
+    a7.str32(0, 6, 0x04);
+    a7.ldr_lit(0, 0x2FF);
+    a7.swi(0x1B);
+    a7.str32(0, 6, 0x08);
+
+    // SWI 0x1C boundary transitions: 0->0, 482->127, 483->32, 602->126, 603->64, 662->126, 663->64, 723->127
+    for (slot, idx) in [
+        (0x0Cu16, 0u32),
+        (0x10, 482),
+        (0x14, 483),
+        (0x18, 602),
+        (0x1C, 603),
+        (0x20, 662),
+        (0x24, 663),
+        (0x28, 723),
+    ] {
+        a7.ldr_lit(0, idx);
+        a7.swi(0x1C);
+        a7.str32(0, 6, slot);
+    }
+
+    let h7 = a7.pc();
+    a7.swi(0x06);
+    a7.b(h7);
+
+    let rom = build_nds_rom(
+        "SND_SWI_RATE",
+        arm9_base,
+        &a9.finish(),
+        arm7_base,
+        &a7.finish(),
+    );
+    let mut machine = NdsMachine::new();
+    machine.load_rom_bytes(rom).unwrap();
+
+    let mut fb = OwnedFramebuffer::new_dual((256, 192), (256, 192));
+    let mut audio = NullAudioSink::default();
+    let input = InputFrame::neutral();
+
+    let mut total_audio_frames = 0u64;
+    for _ in 0..120 {
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+        let stats = machine.run_frame(&mut ctx).unwrap();
+        total_audio_frames += u64::from(stats.audio_frames_produced);
+    }
+
+    // Verify ARM7 SWI 0x1A / 0x1B / 0x1C live CPU dispatch results
+    assert_eq!(read_main_u32(&machine, 0x0210_0000), 0x7FF5);
+    assert_eq!(read_main_u32(&machine, 0x0210_0004), 0x0F39);
+    assert_eq!(read_main_u32(&machine, 0x0210_0008), 0xFF8A);
+    assert_eq!(read_main_u32(&machine, 0x0210_000C), 0);
+    assert_eq!(read_main_u32(&machine, 0x0210_0010), 127);
+    assert_eq!(read_main_u32(&machine, 0x0210_0014), 32);
+    assert_eq!(read_main_u32(&machine, 0x0210_0018), 126);
+    assert_eq!(read_main_u32(&machine, 0x0210_001C), 64);
+    assert_eq!(read_main_u32(&machine, 0x0210_0020), 126);
+    assert_eq!(read_main_u32(&machine, 0x0210_0024), 64);
+    assert_eq!(read_main_u32(&machine, 0x0210_0028), 127);
+
+    // Exact 48 kHz ratio over 120 NDS frames:
+    // 120 * (48_000 * 560_190 / 33_513_982) = 96_279.05 frames (~802.325 frames/vidframe).
+    // Previously with integer 32_768 Hz this drifted to ~96_163 (-116 frames / -0.12%).
+    let expected = 120.0 * 48_000.0 * (wasmulator_nds::NDS_FPS_DEN as f64)
+        / (wasmulator_nds::NDS_FPS_NUM as f64);
+    let diff = (total_audio_frames as f64 - expected).abs();
+    assert!(
+        diff <= 20.0,
+        "expected ~{expected:.1} 48kHz audio frames over 120 frames, got {total_audio_frames} (diff={diff:.1})"
+    );
+}
+
+#[test]
+fn regression_dq4_web_2d_over_3d_alpha_mask_and_empty_wgp1_skip() {
+    let arm9_base = 0x0200_0000;
+    let arm7_base = 0x0238_0000;
+
+    // Reproduce DQ4 Save Menu setup:
+    // - Engine A on Bottom Screen (POWCNT1 bit 15 = 0), Mode 1, BG0=3D (prio 3), BG1 (prio 0)
+    // - BG1 draws a red 8x8 tile at (0,0)..(7,7); rest of screen is backdrop
+    // - MASTER_BRIGHT_A = 25% darken (must preserve 0/255 alpha mask!)
+    // - 0 active 3D triangles!
+    let mut a9 = ArmAsm::new(arm9_base);
+    a9.ldr_lit(0, 0x0400_0240);
+    a9.mov_imm(1, 0x81);
+    a9.str8(1, 0, 0); // VRAMCNT_A -> Engine A BG
+    a9.ldr_lit(0, 0x0500_0000);
+    a9.ldr_lit(1, 0x7C00); // backdrop = blue
+    a9.str16(1, 0, 0);
+    a9.ldr_lit(1, 0x001F); // color 1 = red
+    a9.str16(1, 0, 2);
+    // Tile 1 = solid color 1 at 0x0600_0020..0x0600_0040
+    a9.ldr_lit(0, 0x0600_0020);
+    a9.ldr_lit(1, 0x1111_1111);
+    for off in (0..32u16).step_by(4) {
+        a9.str32(1, 0, off);
+    }
+    // Screen block 1 (`0x0600_0800`): tile 1 at (0, 0)
+    a9.ldr_lit(0, 0x0600_0800);
+    a9.mov_imm(1, 1);
+    a9.str16(1, 0, 0);
+
+    a9.ldr_lit(0, 0x0400_0000);
+    a9.ldr_lit(1, 0x0001_0308); // Mode 1 | BG0 | BG1 | BG0_3D
+    a9.str32(1, 0, 0);
+    a9.mov_imm(1, 3);
+    a9.str16(1, 0, 0x08); // BG0CNT prio 3 (behind BG1)
+    a9.ldr_lit(1, 1 << 8); // BG1CNT screen base 1, prio 0 (in front of BG0)
+    a9.str16(1, 0, 0x0A);
+    a9.ldr_lit(1, (2 << 14) | 4); // MASTER_BRIGHT_A darken 25%
+    a9.str16(1, 0, 0x6C);
+    a9.ldr_lit(0, 0x0400_0304);
+    a9.ldr_lit(1, 0x020F); // POWCNT1: Engine A on Display 1 (Bottom Screen)
+    a9.str16(1, 0, 0);
+
+    // Initially CLEAR_COLOR has alpha=0 (transparent) with 0 active triangles -> empty WGP1 skip!
+    a9.ldr_lit(0, 0x0400_0350);
+    a9.mov_imm(1, 0);
+    a9.str32(1, 0, 0);
+
+    let h9 = a9.pc();
+    a9.swi(0x06);
+    a9.b(h9);
+
+    let mut a7 = ArmAsm::new(arm7_base);
+    let h7 = a7.pc();
+    a7.swi(0x06);
+    a7.b(h7);
+
+    let rom = build_nds_rom(
+        "DQ4_MASK_WGP1",
+        arm9_base,
+        &a9.finish(),
+        arm7_base,
+        &a7.finish(),
+    );
+    let mut machine = NdsMachine::new();
+    machine.load_rom_bytes(rom).unwrap();
+
+    let mut fb = OwnedFramebuffer::new_dual((256, 192), (256, 192));
+    let mut audio = NullAudioSink::default();
+    let mut gpu = GpuCommandBuffer::with_capacity(4096);
+    let input = InputFrame::neutral();
+
+    // Frame 0: clear_alpha == 0 + 0 tris -> Web skips emitting empty WGP1 pass!
+    // Engine A is on Display 1 (Bottom Screen): BG1 tile at (2,2) gets alpha=255, backdrop at (20,2) gets alpha=0.
+    fb.begin_frame();
+    gpu.clear();
+    let stats_empty = {
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_gpu_commands(&mut gpu);
+        machine.run_frame(&mut ctx).unwrap()
+    };
+    assert!(
+        gpu.is_empty(),
+        "empty transparent 3D frame must skip WGP1 emission"
+    );
+    assert_eq!(stats_empty.gpu_command_bytes, 0);
+
+    let bot_web = fb.presented_pixels(1).unwrap();
+    let p_menu = &bot_web[(2 * 256 + 2) * 4..(2 * 256 + 2) * 4 + 4];
+    let p_backdrop = &bot_web[(2 * 256 + 20) * 4..(2 * 256 + 20) * 4 + 4];
+    assert_eq!(
+        p_menu[3], 255,
+        "BG1 prio 0 over BG0 prio 3 must set alpha=255"
+    );
+    assert!(
+        p_menu[0] > 160 && p_menu[0] < 210,
+        "MASTER_BRIGHT must darken RGB while preserving alpha=255, got {p_menu:?}"
+    );
+    assert_eq!(p_backdrop[3], 0, "backdrop behind BG0 3D must set alpha=0");
+
+    // Frame 1: DQ4 opaque black CLEAR_COLOR (alpha=31) with 0 tris -> MUST emit WGP1 so 3D clear
+    // fills backdrop pixels (mask2d.a==0) while 2D menu (mask2d.a==255) stays visible on top!
+    machine.bus_mut().gx3d.clear_color = 0x001F_0000;
+    fb.begin_frame();
+    gpu.clear();
+    let stats_opaque = {
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_gpu_commands(&mut gpu);
+        machine.run_frame(&mut ctx).unwrap()
+    };
+    assert!(
+        !gpu.is_empty() && stats_opaque.gpu_command_bytes > 12,
+        "opaque clear_alpha=31 must still emit WGP1 clear pass"
+    );
+    let begin = gpu
+        .iter()
+        .find(|c| c.opcode == GpuCommandOpcode::BeginPass)
+        .expect("missing BeginPass");
+    assert_eq!(
+        u32::from_le_bytes(begin.payload[0..4].try_into().unwrap()),
+        1,
+        "BeginPass must target Display 1 (Bottom Screen)"
+    );
+
+    // Frame 2: CLI software 3D path (`gpu_commands: None`) keeps alpha=255 on EVERY pixel!
+    fb.begin_frame();
+    {
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).unwrap();
+    }
+    let bot_cli = fb.presented_pixels(1).unwrap();
+    assert!(
+        bot_cli.chunks_exact(4).all(|px| px[3] == 255),
+        "CLI software 3D path must keep alpha=255 everywhere"
+    );
+}
+
+#[test]
+fn regression_dispcapcnt_source_b_only_skips_software_3d() {
+    let mut machine = NdsMachine::new();
+    // Map Bank C and Bank D to LCDC; fill Bank C pixel (0,0) with magenta (`0xFC1F`)
+    machine.bus_mut().vram.write_vramcnt(2, 0x80);
+    machine.bus_mut().vram.write_vramcnt(3, 0x80);
+    machine.bus_mut().vram.bank_slice_mut(2)[0..2].copy_from_slice(&0xFC1Fu16.to_le_bytes());
+
+    // Configure Engine A Mode 2 reading Bank C + BG0_3D enabled + DISPCAPCNT capture_mode=1 (Source B only) -> Bank D!
+    machine.bus_mut().ppu2d.engine_a.dispcnt = (2 << 18) | (2 << 16) | (1 << 8) | (1 << 3);
+    machine.bus_mut().ppu2d.dispcapcnt = (1 << 31) | (1 << 29) | (3 << 20) | (3 << 16);
+    // Set distinct GX3D clear color (opaque green); if render_software_3d were erroneously called,
+    // sw_color_666a5 would be overwritten with green! Instead, leave a canary in software 3D via reset.
+    machine.bus_mut().gx3d.clear_color = 0x001F_03E0; // opaque green
+
+    let mut fb = OwnedFramebuffer::new_dual((256, 192), (256, 192));
+    let mut audio = NullAudioSink::default();
+    let mut gpu = GpuCommandBuffer::with_capacity(1024);
+    let input = InputFrame::neutral();
+
+    fb.begin_frame();
+    gpu.clear();
+    {
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_gpu_commands(&mut gpu);
+        machine.run_frame(&mut ctx).unwrap();
+    }
+
+    // Bank D must have captured Source B (Bank C magenta `0xFC1F`)
+    let bank_d = machine.bus().vram.bank_slice(3);
+    assert_eq!(u16::from_le_bytes([bank_d[0], bank_d[1]]), 0xFC1F);
+    // And software 3D rasterizer must NOT have been invoked (sw_color_666a5 remains default [0,0,0,0] instead of green!)
+    assert_eq!(
+        machine.bus().gx3d.software_scanline(0).unwrap()[0],
+        [0, 0, 0, 0]
+    );
 }

@@ -634,6 +634,7 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:open-rom", () => this.romFileInput.click());
     this.root.addEventListener("wmul:toggle-play", () => this.togglePause());
     this.root.addEventListener("wmul:reset-soft", () => {
+      this.audio.clearBuffer();
       if (this.pendingBiosHardReset) {
         this.pendingBiosHardReset = false;
         this.workerClient?.reset("hard");
@@ -646,6 +647,9 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:ff-change", (ev) => {
       const mode = (ev as CustomEvent<{ mode: FastForwardMode }>).detail.mode;
       this.pacer.updateConfig({ fastForward: mode, rewind: "off" });
+      if (mode === "off") {
+        this.audio.clearBuffer();
+      }
       this.audio.setModeMuted(mode !== "off");
       this.toolbarEl.update({ fastForward: mode, rewind: "off" });
     });
@@ -1691,6 +1695,9 @@ export class WasmulatorApp {
 
   private setRewindMode(mode: RewindMode): void {
     this.pacer.updateConfig({ rewind: mode, fastForward: "off" });
+    if (mode === "off") {
+      this.audio.clearBuffer();
+    }
     this.audio.setModeMuted(mode !== "off");
     this.toolbarEl.update({ rewind: mode, fastForward: "off" });
   }
@@ -1925,6 +1932,9 @@ export class WasmulatorApp {
       if (!this.running || !this.workerReady || !this.workerClient || this.isIdleWaitingForMedia()) {
         return;
       }
+      if (this.workerClient.isBusy) {
+        return;
+      }
 
       const plan = this.pacer.tick(nowMs);
       if (plan.action === "idle" || plan.steps <= 0) return;
@@ -1986,6 +1996,7 @@ export class WasmulatorApp {
         this.setRewindMode("off");
       } else if (action === "fast-forward") {
         this.pacer.updateConfig({ fastForward: "off" });
+        this.audio.clearBuffer();
         this.audio.setModeMuted(false);
         this.toolbarEl.update({ fastForward: "off" });
       }

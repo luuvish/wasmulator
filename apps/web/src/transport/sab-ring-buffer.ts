@@ -3,8 +3,8 @@
 
 import { INPUT_FRAME_BYTES } from "../abi/input-frame.js";
 
-export const AUDIO_RING_CAPACITY_FRAMES = 4096;
-export const AUDIO_TARGET_WATERMARK_FRAMES = 1024;
+export const AUDIO_RING_CAPACITY_FRAMES = 8192;
+export const AUDIO_TARGET_WATERMARK_FRAMES = 2048;
 export const AUDIO_CHANNELS = 2;
 
 // Int32 header indices inside the audio SAB
@@ -105,7 +105,8 @@ export class SabAudioRingBuffer {
 
   /**
    * Computes smooth DRC resampling skew within +/- maxSkew (default +/- 0.5%)
-   * relative to the 1024-frame target watermark.
+   * relative to the target watermark (default 2048 frames, ~42.7 ms at 48 kHz,
+   * within an 8192-frame / ~170.7 ms ring capacity).
    */
   computeDrcRatio(maxSkew = 0.005): number {
     const fill = this.availableReadFrames();

@@ -234,22 +234,24 @@ function presentActiveCoreFrame(frameIndex: number): {
 function pushAudioToTransport(samples: Float32Array, muteAudio: boolean): number {
   const frameCount = samples.length >>> 1;
   if (transportMode === "sab" && sabAudio) {
+    // Compute DRC on the pre-write trough BEFORE writing this frame's audio so DRC
+    // regulates trough headroom to AUDIO_TARGET_WATERMARK_FRAMES (2048 frames = ~42.7 ms).
+    drcRatio = sabAudio.computeDrcRatio(0.005);
+    core?.setDrcRatio(drcRatio);
     if (!muteAudio && frameCount > 0) {
       sabAudio.writeStereoInterleaved(samples, frameCount);
     }
-    drcRatio = sabAudio.computeDrcRatio(0.005);
-    core?.setDrcRatio(drcRatio);
     return sabAudio.fillPercent();
   }
 
   if (audioPort) {
+    drcRatio = computeDrcRatioFromFill(portAudioFillFrames, AUDIO_TARGET_WATERMARK_FRAMES, 0.005);
+    core?.setDrcRatio(drcRatio);
     if (!muteAudio && frameCount > 0) {
       // Transfer a tight copy so WASM linear memory stays intact
       const copy = new Float32Array(samples);
       audioPort.postMessage({ type: "samples", samples: copy }, [copy.buffer]);
     }
-    drcRatio = computeDrcRatioFromFill(portAudioFillFrames, AUDIO_TARGET_WATERMARK_FRAMES, 0.005);
-    core?.setDrcRatio(drcRatio);
     return (portAudioFillFrames / Math.max(1, portAudioCapacity)) * 100;
   }
 
@@ -518,6 +520,11 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "reset": {
       core?.reset(msg.kind);
       rewindBuffer.clear();
+      sabAudio?.clear();
+      if (audioPort) {
+        audioPort.postMessage({ type: "clear" });
+        portAudioFillFrames = 0;
+      }
       break;
     }
 

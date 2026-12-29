@@ -78,9 +78,12 @@ import {
 import {
   buildNds3dGlslFragmentSource,
   buildNds3dGlslVertexSource,
+  NDS_3D_COMPOSITE_GLSL_FRAG,
+  NDS_3D_COMPOSITE_WGSL,
   NDS_3D_GLSL,
   NDS_3D_WGSL,
 } from "../src/renderer/nds-3d-shaders.js";
+import { PRESENT_2D_GLSL_FRAG, PRESENT_2D_WGSL } from "../src/renderer/post-shaders.js";
 import { ShaderPipelineId, TextureHashCache } from "../src/renderer/types.js";
 import { WebGl2Backend } from "../src/renderer/webgl2-backend.js";
 import { WebGpuBackend } from "../src/renderer/webgpu-backend.js";
@@ -1517,6 +1520,453 @@ test("NDS 3D BeginPass render_target_id routes 3D overlay to Display 0 (Top) or 
     g.GPUTextureUsage = prevTex;
     g.GPUShaderStage = prevStage;
   }
+});
+
+test("NDS 3D composite shaders and WebGPU/WebGL2 backends bind NEAREST 2D alpha mask matching targetDisplayId and discard when mask2d.a > 0.5", async () => {
+  // 1. Verify 2D present shaders always output opaque alpha = 1.0 (ignoring source alpha = 0 on Engine A)
+  assert.ok(PRESENT_2D_WGSL.includes("return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);"));
+  assert.ok(PRESENT_2D_GLSL_FRAG.includes("fragColor = vec4(clamp(color + _frameKeep, vec3(0.0), vec3(1.0)), 1.0);"));
+
+  // 2. Verify NDS_3D_COMPOSITE_WGSL bindings, uniform control flow, and mask2d.a > 0.5 discard
+  for (const token of [
+    "@group(0) @binding(3) var u_mask2d_sampler: sampler;",
+    "@group(0) @binding(4) var u_mask2d_tex: texture_2d<f32>;",
+    "let mask2d = textureSample(u_mask2d_tex, u_mask2d_sampler, uv);",
+    "if (mask2d.a > 0.5)",
+    "discard;",
+  ]) {
+    assert.ok(NDS_3D_COMPOSITE_WGSL.includes(token), `NDS_3D_COMPOSITE_WGSL missing token: ${token}`);
+  }
+  const wgslFsIdx = NDS_3D_COMPOSITE_WGSL.indexOf("fn fs_main");
+  const wgslMaskSampleIdx = NDS_3D_COMPOSITE_WGSL.indexOf("textureSample(u_mask2d_tex", wgslFsIdx);
+  const wgslTexSampleIdx = NDS_3D_COMPOSITE_WGSL.indexOf("textureSample(u_tex", wgslFsIdx);
+  const wgslMaskDiscardIdx = NDS_3D_COMPOSITE_WGSL.indexOf("if (mask2d.a > 0.5)", wgslFsIdx);
+  const wgslReturnIdx = NDS_3D_COMPOSITE_WGSL.indexOf("return vec4<f32>", wgslFsIdx);
+  assert.ok(wgslMaskSampleIdx > wgslFsIdx && wgslMaskSampleIdx < wgslMaskDiscardIdx);
+  assert.ok(
+    wgslTexSampleIdx > wgslFsIdx && wgslTexSampleIdx < wgslMaskDiscardIdx,
+    "Both WGSL textureSample calls must execute in uniform control flow before discard",
+  );
+  assert.ok(wgslMaskDiscardIdx < wgslReturnIdx);
+
+  // 3. Verify NDS_3D_COMPOSITE_GLSL_FRAG uniform, V-flip for CPU 2D surface vs WebGL FBO, and mask2d.a > 0.5 discard
+  for (const token of [
+    "uniform sampler2D u_mask2d_tex;",
+    "vec2 mask_uv = vec2(uv.x, 1.0 - uv.y);",
+    "vec4 mask2d = texture(u_mask2d_tex, mask_uv);",
+    "if (mask2d.a > 0.5)",
+    "discard;",
+  ]) {
+    assert.ok(NDS_3D_COMPOSITE_GLSL_FRAG.includes(token), `NDS_3D_COMPOSITE_GLSL_FRAG missing token: ${token}`);
+  }
+  const glslMaskDiscardIdx = NDS_3D_COMPOSITE_GLSL_FRAG.indexOf("if (mask2d.a > 0.5)");
+  const glslFragOutIdx = NDS_3D_COMPOSITE_GLSL_FRAG.indexOf("fragColor =");
+  assert.ok(glslMaskDiscardIdx > 0 && glslMaskDiscardIdx < glslFragOutIdx);
+
+  const buildPassStream = (renderTargetId: number): Uint8Array => {
+    const b = new GpuCommandStreamBuilder(256);
+    b.pushBeginPass(renderTargetId, 0x03, 0xff000000, 1.0);
+    b.pushEndPass();
+    return b.toOwnedBytes();
+  };
+  const topSurf = {
+    displayId: 0,
+    width: 256,
+    height: 192,
+    strideBytes: 256 * 4,
+    format: "rgba8888" as const,
+    pixels: new Uint8Array(256 * 192 * 4),
+    interlacedField: "progressive" as const,
+  };
+  const botSurf = {
+    displayId: 1,
+    width: 256,
+    height: 192,
+    strideBytes: 256 * 4,
+    format: "rgba8888" as const,
+    pixels: new Uint8Array(256 * 192 * 4),
+    interlacedField: "progressive" as const,
+  };
+
+  // 4. WebGPU backend binds nearestSampler + matching Display 0 / Display 1 2D texture view into overlay bind group
+  const samplersByLabel = new Map<string, object>();
+  const viewsByTexLabel = new Map<string, object>();
+  const overlayLayoutBindings: number[] = [];
+  const overlayBindGroupEntries = new Map<object, Array<{ binding: number; resource: unknown }>>();
+  let overlayBindGroupCreates = 0;
+  let boundOverlayBgs: object[] = [];
+
+  const fakeDevice = {
+    queue: { writeBuffer: () => {}, writeTexture: () => {}, submit: () => {} },
+    lost: new Promise(() => {}),
+    createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+    createBuffer: (desc?: { label?: string }) => ({ label: desc?.label ?? "buf", destroy: () => {} }),
+    createTexture: (desc?: { label?: string }) => {
+      const label = desc?.label ?? "tex";
+      const view = { viewOf: label };
+      viewsByTexLabel.set(label, view);
+      return { label, createView: () => view, destroy: () => {} };
+    },
+    createSampler: (desc?: { label?: string; magFilter?: string; minFilter?: string }) => {
+      const s = { label: desc?.label ?? "smp", magFilter: desc?.magFilter, minFilter: desc?.minFilter };
+      if (desc?.label) samplersByLabel.set(desc.label, s);
+      return s;
+    },
+    createBindGroupLayout: (desc: { label?: string; entries: Array<{ binding: number }> }) => {
+      if (desc.label === "wmul-nds-3d-overlay-bgl") {
+        overlayLayoutBindings.push(...desc.entries.map((e) => e.binding));
+      }
+      return { label: desc.label };
+    },
+    createPipelineLayout: () => ({}),
+    createBindGroup: (desc: { label?: string; entries: Array<{ binding: number; resource: unknown }> }) => {
+      const bg = { label: desc.label ?? "bg" };
+      if (desc.label?.startsWith("wmul-nds-3d-overlay-bg-")) {
+        overlayBindGroupCreates++;
+        overlayBindGroupEntries.set(bg, desc.entries);
+      }
+      return bg;
+    },
+    createRenderPipeline: (desc?: { label?: string }) => ({
+      label: desc?.label ?? "pl",
+      getBindGroupLayout: () => ({}),
+    }),
+    createCommandEncoder: (encDesc?: { label?: string }) => ({
+      beginRenderPass: () => {
+        let curPipeline = "";
+        let curBg: object | null = null;
+        const isDualPresent = encDesc?.label === "wmul-dual-frame";
+        return {
+          setPipeline: (pl: { label?: string }) => {
+            curPipeline = pl.label ?? "";
+          },
+          setBindGroup: (_idx: number, bg: object) => {
+            curBg = bg;
+          },
+          setVertexBuffer: () => {},
+          setIndexBuffer: () => {},
+          setViewport: () => {},
+          setScissorRect: () => {},
+          draw: () => {
+            if (isDualPresent && curPipeline === "wmul-nds-3d-overlay-pl" && curBg) {
+              boundOverlayBgs.push(curBg);
+            }
+          },
+          drawIndexed: () => {},
+          end: () => {},
+        };
+      },
+      copyTextureToTexture: () => {},
+      copyTextureToBuffer: () => {},
+      finish: () => ({}),
+    }),
+    pushErrorScope: () => {},
+    popErrorScope: async () => null,
+    destroy: () => {},
+  };
+
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const prevBuf = g.GPUBufferUsage;
+  const prevTex = g.GPUTextureUsage;
+  const prevStage = g.GPUShaderStage;
+
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      gpu: {
+        requestAdapter: async () => ({ requestDevice: async () => fakeDevice }),
+        getPreferredCanvasFormat: () => "bgra8unorm",
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+  g.GPUBufferUsage = { MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64 };
+  g.GPUTextureUsage = { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 };
+  g.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 };
+
+  try {
+    const gpuCanvas = {
+      width: 512,
+      height: 768,
+      getContext: (kind: string) =>
+        kind === "webgpu"
+          ? { configure: () => {}, getCurrentTexture: () => ({ createView: () => ({}) }) }
+          : null,
+    } as unknown as HTMLCanvasElement;
+    const gpuBackend = await WebGpuBackend.create(gpuCanvas);
+    assert.ok(gpuBackend !== null);
+    // Use linear 2D shader to prove 3D mask STILL binds nearestSampler (never linearSampler!)
+    await gpuBackend.setBuiltInShader("sharp-bilinear");
+
+    // Target Display 0 -> binding 3 = nearestSampler, binding 4 = Display 0 2D view
+    gpuBackend.executeGpuCommands(buildPassStream(0), 1, 1);
+    boundOverlayBgs = [];
+    gpuBackend.presentDual2D(topSurf, botSurf, 1);
+    assert.deepEqual(overlayLayoutBindings, [0, 1, 2, 3, 4]);
+    assert.equal(boundOverlayBgs.length, 1);
+    const d0Entries = overlayBindGroupEntries.get(boundOverlayBgs[0]!)!;
+    assert.equal(d0Entries.find((e) => e.binding === 3)?.resource, samplersByLabel.get("wmul-nearest"));
+    assert.equal(d0Entries.find((e) => e.binding === 4)?.resource, viewsByTexLabel.get("wmul-src-rgba-256x192"));
+
+    // Target Display 1 -> binding 3 = nearestSampler, binding 4 = Display 1 2D view
+    gpuBackend.executeGpuCommands(buildPassStream(1), 1, 2);
+    boundOverlayBgs = [];
+    gpuBackend.presentDual2D(topSurf, botSurf, 2);
+    assert.equal(boundOverlayBgs.length, 1);
+    const d1Entries = overlayBindGroupEntries.get(boundOverlayBgs[0]!)!;
+    assert.equal(d1Entries.find((e) => e.binding === 3)?.resource, samplersByLabel.get("wmul-nearest"));
+    assert.equal(d1Entries.find((e) => e.binding === 4)?.resource, viewsByTexLabel.get("wmul-src-rgba-d1-256x192"));
+
+    // Steady-state frame reuses cached overlay bind group (zero new allocations)
+    const countBeforeSteady = overlayBindGroupCreates;
+    gpuBackend.executeGpuCommands(buildPassStream(1), 1, 3);
+    gpuBackend.presentDual2D(topSurf, botSurf, 3);
+    assert.equal(overlayBindGroupCreates, countBeforeSteady);
+
+    // Scale change (1x -> 2x) rebuilds overlay bind group with new 2x color target view
+    gpuBackend.executeGpuCommands(buildPassStream(1), 2, 4);
+    boundOverlayBgs = [];
+    gpuBackend.presentDual2D(topSurf, botSurf, 4);
+    assert.equal(overlayBindGroupCreates, countBeforeSteady + 1);
+    const d1Entries2x = overlayBindGroupEntries.get(boundOverlayBgs[0]!)!;
+    assert.equal(d1Entries2x.find((e) => e.binding === 2)?.resource, viewsByTexLabel.get("wmul-nds-3d-color-2x"));
+    assert.equal(d1Entries2x.find((e) => e.binding === 3)?.resource, samplersByLabel.get("wmul-nearest"));
+    assert.equal(d1Entries2x.find((e) => e.binding === 4)?.resource, viewsByTexLabel.get("wmul-src-rgba-d1-256x192"));
+    gpuBackend.dispose();
+  } finally {
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, "navigator", prevNavDesc);
+    }
+    g.GPUBufferUsage = prevBuf;
+    g.GPUTextureUsage = prevTex;
+    g.GPUShaderStage = prevStage;
+  }
+
+  // 5. WebGL2 backend binds target display's 2D texture on unit 1 with dedicated GL_NEAREST WebGLSampler
+  //    (immune to GL_LINEAR from CRT/Sharp-Bilinear post-shaders) and cleanly unbinds unit 1 sampler after draw!
+  const shaderSrcMap = new WeakMap<object, string>();
+  const progTagMap = new WeakMap<object, string>();
+  const uMaskLoc = { name: "u_mask2d_tex" };
+  let activeTexUnit = 0x84c0;
+  const boundTexByUnit = new Map<number, object | null>();
+  const boundSamplerByUnit = new Map<number, object | null>();
+  const samplerParams = new Map<number, number>();
+  let createdSamplers: object[] = [];
+  let deletedSamplers: object[] = [];
+  let activeProg: object | null = null;
+  let activeFbo: object | null = null;
+  let maskUniformUnit = -1;
+  let compositeDraws: Array<{
+    unit1Tex: object | null;
+    unit1Sampler: object | null;
+    maskUniformUnit: number;
+  }> = [];
+  let display0Tex: object | null = null;
+  let display1Tex: object | null = null;
+  let presentDrawCount = 0;
+
+  const fakeGl = {
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    TEXTURE1: 0x84c1,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    CLAMP_TO_EDGE: 0x812f,
+    REPEAT: 0x2901,
+    MIRRORED_REPEAT: 0x8370,
+    NEAREST: 0x2600,
+    LINEAR: 0x2601,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    UNPACK_ROW_LENGTH: 0x0cf2,
+    RGBA8: 0x8058,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_SHORT: 0x1403,
+    UNSIGNED_INT: 0x1405,
+    FLOAT: 0x1406,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    TRIANGLES: 0x0004,
+    TRIANGLE_STRIP: 0x0005,
+    POINTS: 0x0000,
+    LINES: 0x0001,
+    LINE_STRIP: 0x0003,
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
+    RENDERBUFFER: 0x8d41,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_ATTACHMENT: 0x8d00,
+    DEPTH_COMPONENT24: 0x81a6,
+    DEPTH_TEST: 0x0b71,
+    SCISSOR_TEST: 0x0c11,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    LEQUAL: 0x0203,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    UNIFORM_BUFFER: 0x8a11,
+    DYNAMIC_DRAW: 0x88e8,
+    createVertexArray: () => ({}),
+    createTexture: () => ({ id: Math.random() }),
+    createSampler: () => {
+      const s = { kind: "mask2d-sampler" };
+      createdSamplers.push(s);
+      return s;
+    },
+    samplerParameteri: (_s: object, pname: number, param: number) => {
+      samplerParams.set(pname, param);
+    },
+    bindSampler: (unit: number, sampler: object | null) => {
+      boundSamplerByUnit.set(unit, sampler);
+    },
+    deleteSampler: (sampler: object) => {
+      deletedSamplers.push(sampler);
+    },
+    createBuffer: () => ({}),
+    createFramebuffer: () => ({}),
+    createRenderbuffer: () => ({}),
+    activeTexture: (unit: number) => {
+      activeTexUnit = unit;
+    },
+    bindTexture: (_target: number, tex: object | null) => {
+      boundTexByUnit.set(activeTexUnit, tex);
+    },
+    bindBuffer: () => {},
+    bindBufferBase: () => {},
+    bindFramebuffer: (_target: number, fbo: object | null) => {
+      activeFbo = fbo;
+    },
+    bindRenderbuffer: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    renderbufferStorage: () => {},
+    framebufferTexture2D: () => {},
+    framebufferRenderbuffer: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    getUniformBlockIndex: () => 0,
+    uniformBlockBinding: () => {},
+    texParameteri: () => {},
+    pixelStorei: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    viewport: () => {},
+    scissor: () => {},
+    depthRange: () => {},
+    depthFunc: () => {},
+    blendFunc: () => {},
+    enable: () => {},
+    disable: () => {},
+    clearColor: () => {},
+    clearDepth: () => {},
+    clear: () => {},
+    useProgram: (prog: object | null) => {
+      activeProg = prog;
+    },
+    bindVertexArray: () => {},
+    uniform1i: (loc: object | null, val: number) => {
+      if (loc === uMaskLoc) maskUniformUnit = val;
+    },
+    uniform2f: () => {},
+    uniform4f: () => {},
+    uniform1ui: () => {},
+    drawArrays: () => {
+      if (activeFbo !== null) return;
+      const tag = (activeProg && progTagMap.get(activeProg)) ?? "unknown";
+      if (tag === "present2d") {
+        presentDrawCount++;
+        if (presentDrawCount === 1) display0Tex = boundTexByUnit.get(0x84c0) ?? null;
+        if (presentDrawCount === 2) display1Tex = boundTexByUnit.get(0x84c0) ?? null;
+      } else if (tag === "composite3d") {
+        compositeDraws.push({
+          unit1Tex: boundTexByUnit.get(0x84c1) ?? null,
+          unit1Sampler: boundSamplerByUnit.get(1) ?? null,
+          maskUniformUnit,
+        });
+      }
+    },
+    drawElements: () => {},
+    blitFramebuffer: () => {},
+    createShader: () => ({}),
+    shaderSource: (shader: object, src: string) => {
+      shaderSrcMap.set(shader, src);
+    },
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => "",
+    deleteShader: () => {},
+    createProgram: () => ({}),
+    attachShader: (prog: object, shader: object) => {
+      const src = shaderSrcMap.get(shader) ?? "";
+      if (src.includes("if (texel.a < 0.004)")) {
+        progTagMap.set(prog, "composite3d");
+      } else if (src.includes("Nds3dUniformSlot0")) {
+        progTagMap.set(prog, "nds3d");
+      } else if (!progTagMap.has(prog)) {
+        progTagMap.set(prog, "present2d");
+      }
+    },
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => "",
+    deleteProgram: () => {},
+    getUniformLocation: (_prog: object, name: string) => (name === "u_mask2d_tex" ? uMaskLoc : {}),
+    deleteTexture: () => {},
+    deleteBuffer: () => {},
+    deleteFramebuffer: () => {},
+    deleteRenderbuffer: () => {},
+    deleteVertexArray: () => {},
+  };
+
+  const glCanvas = {
+    width: 512,
+    height: 768,
+    getContext: (kind: string) => (kind === "webgl2" ? fakeGl : null),
+  } as unknown as HTMLCanvasElement;
+  const glBackend = WebGl2Backend.create(glCanvas);
+  assert.ok(glBackend !== null);
+  // Enable GL_LINEAR post-shader so 2D textures use LINEAR while mask2dSampler overrides unit 1 to GL_NEAREST
+  await glBackend.setBuiltInShader("lightweight-crt");
+
+  // Target Display 0 -> unit 1 binds Display 0 texture + GL_NEAREST WebGLSampler, then cleanly unbinds
+  glBackend.executeGpuCommands(buildPassStream(0), 1, 1);
+  presentDrawCount = 0;
+  compositeDraws = [];
+  glBackend.presentDual2D(topSurf, botSurf, 1);
+
+  assert.equal(createdSamplers.length, 1);
+  assert.equal(samplerParams.get(fakeGl.TEXTURE_MIN_FILTER), fakeGl.NEAREST);
+  assert.equal(samplerParams.get(fakeGl.TEXTURE_MAG_FILTER), fakeGl.NEAREST);
+  assert.equal(samplerParams.get(fakeGl.TEXTURE_WRAP_S), fakeGl.CLAMP_TO_EDGE);
+  assert.equal(samplerParams.get(fakeGl.TEXTURE_WRAP_T), fakeGl.CLAMP_TO_EDGE);
+  assert.ok(display0Tex !== null && display1Tex !== null && display0Tex !== display1Tex);
+  assert.equal(compositeDraws.length, 1);
+  assert.equal(compositeDraws[0]!.unit1Tex, display0Tex);
+  assert.equal(compositeDraws[0]!.unit1Sampler, createdSamplers[0]);
+  assert.equal(compositeDraws[0]!.maskUniformUnit, 1);
+  assert.equal(boundSamplerByUnit.get(1), null, "WebGL2 must unbind sampler on unit 1 after composite draw");
+  assert.equal(activeTexUnit, fakeGl.TEXTURE0, "WebGL2 must restore activeTexture(TEXTURE0) after composite draw");
+
+  // Target Display 1 -> unit 1 binds Display 1 texture + GL_NEAREST WebGLSampler, then cleanly unbinds
+  glBackend.executeGpuCommands(buildPassStream(1), 1, 2);
+  compositeDraws = [];
+  glBackend.presentDual2D(topSurf, botSurf, 2);
+  assert.equal(compositeDraws.length, 1);
+  assert.equal(compositeDraws[0]!.unit1Tex, display1Tex);
+  assert.equal(compositeDraws[0]!.unit1Sampler, createdSamplers[0]);
+  assert.equal(boundSamplerByUnit.get(1), null);
+
+  glBackend.dispose();
+  assert.deepEqual(deletedSamplers, createdSamplers, "WebGL2 dispose() deletes dedicated mask2d WebGLSampler");
 });
 
 test("Dual-Screen Stacked / Side-by-Side / Hybrid + hinge-gap Display 1 Touch coordinate mapping", () => {

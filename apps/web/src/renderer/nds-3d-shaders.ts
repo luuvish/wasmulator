@@ -316,8 +316,10 @@ export function buildNds3dGlslFragmentSource(): string {
 /**
  * Alpha-preserving 1x-4x 3D composite shader for WebGPU `presentDual2D`:
  * blends transparent 3D color-target pixels cleanly over the active target display's
- * (Display 0 or Display 1) 2D layers while preserving full 1x-4x internal resolution
- * and applying optional NDS LCD gamma/color correction.
+ * (Display 0 or Display 1) 2D layers while preserving full 1x-4x internal resolution,
+ * honoring the nearest-sampled per-pixel Engine A 2D-over-3D alpha mask (`mask2d.a > 0.5`
+ * discards 3D so higher-priority 2D/OBJ/windowed pixels stay on top), and applying
+ * optional NDS LCD gamma/color correction.
  */
 export const NDS_3D_COMPOSITE_WGSL = `// SPDX-License-Identifier: MIT
 struct WmulUniforms {
@@ -334,6 +336,8 @@ struct WmulUniforms {
 @group(0) @binding(0) var<uniform> u: WmulUniforms;
 @group(0) @binding(1) var u_sampler: sampler;
 @group(0) @binding(2) var u_tex: texture_2d<f32>;
+@group(0) @binding(3) var u_mask2d_sampler: sampler;
+@group(0) @binding(4) var u_mask2d_tex: texture_2d<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -367,7 +371,12 @@ fn apply_lcd_gamma(color: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let uv = mix(u.u_uv_rect.xy, u.u_uv_rect.zw, in.uv);
+  // Sample both textures in uniform control flow before conditional discard.
+  let mask2d = textureSample(u_mask2d_tex, u_mask2d_sampler, uv);
   let texel = textureSample(u_tex, u_sampler, uv);
+  if (mask2d.a > 0.5) {
+    discard;
+  }
   if (texel.a < 0.004) {
     discard;
   }
@@ -380,13 +389,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 `;
 
 /**
- * Alpha-preserving 1x-4x 3D composite fragment shader for WebGL2 `presentDual2D`.
+ * Alpha-preserving 1x-4x 3D composite fragment shader for WebGL2 `presentDual2D`
+ * with nearest-sampled per-pixel Engine A 2D-over-3D alpha mask discard (`mask2d.a > 0.5`).
  */
 export const NDS_3D_COMPOSITE_GLSL_FRAG = `#version 300 es
 // SPDX-License-Identifier: MIT
 precision highp float;
 
 uniform sampler2D u_tex;
+uniform sampler2D u_mask2d_tex;
 uniform vec4 u_uv_rect;
 uniform uint u_lcd_gamma;
 
@@ -405,6 +416,13 @@ vec3 applyLcdGamma(vec3 color) {
 
 void main() {
   vec2 uv = mix(u_uv_rect.xy, u_uv_rect.zw, v_uv);
+  // u_tex (WebGL2 3D FBO) uses bottom-left origin (u_uv_rect flips V: 1 -> 0),
+  // whereas u_mask2d_tex (CPU-uploaded 2D surface) uses top-left origin (V: 0 -> 1).
+  vec2 mask_uv = vec2(uv.x, 1.0 - uv.y);
+  vec4 mask2d = texture(u_mask2d_tex, mask_uv);
+  if (mask2d.a > 0.5) {
+    discard;
+  }
   vec4 texel = texture(u_tex, uv);
   if (texel.a < 0.004) {
     discard;
