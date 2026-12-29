@@ -46,19 +46,19 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.gba` -> `gba`).
     #[arg(long)]
     pub system: Option<String>,
 
     /// Path to ROM / disc / cartridge image (repeatable; accepts `<path>` or `<slot>=<path>`,
-    /// e.g. `--media game.sfc --media 1=game.srm` or `--media game.nds --media 1=game.sav`).
+    /// e.g. `--media game.sfc --media 1=game.srm`, `--media game.nds --media 1=game.sav`, or `--media game.gba --media 1=game.sav`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     #[arg(long)]
     pub media: Vec<String>,
 
-    /// Optional writable Save file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1; auto-flushed on exit).
+    /// Optional writable Save file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, GBA `.sav` slot 1; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -83,7 +83,8 @@ pub struct RunArgs {
     pub bios: Vec<String>,
 
     /// Optional BYO coprocessor/system firmware image (repeatable, e.g. `snes-dsp1=dsp1.bin`,
-    /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`).
+    /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`,
+    /// `gba-bios=gba_bios.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -123,6 +124,10 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false)]
     pub nds_lcd_correction: bool,
 
+    /// Enable GBA reflective LCD color/gamma correction LUT.
+    #[arg(long, visible_alias = "gba-lcd-correction", default_value_t = false)]
+    pub gba_lcd_color_correction: bool,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -151,7 +156,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub dump_gpu: Option<PathBuf>,
 
-    /// Optional cheat specification(s) (Game Genie, PAR, Action Replay DS, Raw `addr:size:val`, comma-separated or `@file`).
+    /// Optional cheat specification(s) (Game Genie, PAR, Action Replay DS, GBA GameShark/AR, Raw `addr:size:val`, comma-separated or `@file`).
     #[arg(long)]
     pub cheats: Vec<String>,
 
@@ -255,6 +260,10 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = false)]
     pub nds_lcd_correction: bool,
 
+    /// Enable GBA reflective LCD color/gamma correction LUT.
+    #[arg(long, visible_alias = "gba-lcd-correction", default_value_t = false)]
+    pub gba_lcd_color_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -293,6 +302,7 @@ impl Default for BenchArgs {
             snes_mouse_port: None,
             nds_3d_scale: None,
             nds_lcd_correction: false,
+            gba_lcd_color_correction: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -432,6 +442,10 @@ pub struct DebugArgs {
     #[arg(long, default_value_t = false)]
     pub nds_lcd_correction: bool,
 
+    /// Enable GBA reflective LCD color/gamma correction LUT.
+    #[arg(long, visible_alias = "gba-lcd-correction", default_value_t = false)]
+    pub gba_lcd_color_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -529,6 +543,10 @@ pub struct TuiArgs {
     #[arg(long, default_value_t = false)]
     pub nds_lcd_correction: bool,
 
+    /// Enable GBA reflective LCD color/gamma correction LUT.
+    #[arg(long, visible_alias = "gba-lcd-correction", default_value_t = false)]
+    pub gba_lcd_color_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -554,14 +572,14 @@ pub struct TuiArgs {
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gb)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb)"
         ))
     })
 }
 
 /// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc`/`.fig`/`.swc` -> SNES,
 /// `.nes`/`.unf`/`.fds` -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX,
-/// `.nds`/`.srl`/`.ids` -> NDS).
+/// `.nds`/`.srl`/`.ids` -> NDS, `.gba` -> GBA).
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("sfc")
@@ -586,6 +604,8 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("ids")
     {
         Some(SystemId::Nds)
+    } else if ext.eq_ignore_ascii_case("gba") {
+        Some(SystemId::Gba)
     } else {
         None
     }
@@ -624,7 +644,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids)",
+        "missing --system (pass --system <nes|msx|snes|nds|gba> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.gba)",
     )))
 }
 
@@ -737,6 +757,21 @@ pub fn collect_all_media_slots(
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("sav") || e.eq_ignore_ascii_case("dsv"))
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else if system == SystemId::Gba
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("sav")
+                    || e.eq_ignore_ascii_case("srm")
+                    || e.eq_ignore_ascii_case("eep")
+                    || e.eq_ignore_ascii_case("fla")
+            })
         {
             if extra.iter().any(|&(s, _)| s == 1) {
                 return Err(CliError::InvalidArgument(format!(
@@ -1216,10 +1251,79 @@ mod tests {
     }
 
     #[test]
-    fn parses_gb_system_id_and_rejects_reserved_slugs() {
+    fn infers_gba_system_and_parses_gba_flags() {
+        for sample in ["game.gba", "GAME.GBA", "arm.Gba"] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Gba),
+                "expected SystemId::Gba for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Gba
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "arm.gba",
+            "--save",
+            "arm.sav",
+            "--firmware",
+            "gba-bios=gba_bios.bin",
+            "--gba-lcd-color-correction",
+            "--frames",
+            "10",
+        ])
+        .unwrap();
+        let Command::Run(gba_run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(gba_run.system.is_none());
+        assert!(gba_run.gba_lcd_color_correction);
+        assert_eq!(
+            gba_run.firmware,
+            vec![String::from("gba-bios=gba_bios.bin")]
+        );
+        let (primary, extra) = collect_all_media_slots(
+            SystemId::Gba,
+            &gba_run.media,
+            gba_run.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(primary, Some(PathBuf::from("arm.gba")));
+        assert_eq!(extra, vec![(1, PathBuf::from("arm.sav"))]);
+
+        // Visible alias `--gba-lcd-correction` also parses cleanly on bench/debug/tui.
+        let bench_cli = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "gba",
+            "--gba-lcd-correction",
+        ])
+        .unwrap();
+        let Command::Bench(gba_bench) = bench_cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(gba_bench.system.as_deref(), Some("gba"));
+        assert!(gba_bench.gba_lcd_color_correction);
+    }
+
+    #[test]
+    fn parses_gba_and_gb_system_ids_and_rejects_reserved_slugs() {
+        assert_eq!(parse_system_id("gba").unwrap(), SystemId::Gba);
+        assert_eq!(parse_system_id("GBA").unwrap(), SystemId::Gba);
         assert_eq!(parse_system_id("gb").unwrap(), SystemId::Gb);
         assert_eq!(parse_system_id("GB").unwrap(), SystemId::Gb);
-        let err = parse_system_id("gba").unwrap_err().to_string();
+        let err = parse_system_id("psx").unwrap_err().to_string();
+        assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
     }
 }

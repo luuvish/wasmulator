@@ -90,6 +90,7 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         snes_mouse_port: args.snes_mouse_port,
         nds_3d_scale: args.nds_3d_scale,
         nds_lcd_correction: args.nds_lcd_correction,
+        gba_lcd_color_correction: args.gba_lcd_color_correction,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

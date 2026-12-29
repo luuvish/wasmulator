@@ -9,7 +9,7 @@ use ratatui::Frame;
 use wasmulator_core_api::{KeyboardLayout, SystemId};
 
 use crate::tui::graphics::{GraphicsProtocol, HalfBlockViewport};
-use crate::tui::state::{nds_layer_mask, snes_layer_mask, TuiApp};
+use crate::tui::state::{gba_layer_mask, nds_layer_mask, snes_layer_mask, TuiApp};
 
 /// Layout geometry returned by [`draw_tui`] so Kitty/Sixel protocols can flush into the viewport.
 #[derive(Copy, Clone, Debug, Default)]
@@ -209,6 +209,16 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Gba {
+        let cc_tag = if app.gba_lcd_color_correction {
+            " [LCD-CC]"
+        } else {
+            ""
+        };
+        Span::styled(
+            format!(" CPU:{}{cc_tag} ", app.inspector_cache.cpu_label),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -300,12 +310,27 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let sys = app.machine.descriptor().id;
     let is_snes = sys == SystemId::Snes;
     let is_nds = sys == SystemId::Nds;
+    let is_gba = sys == SystemId::Gba;
     let title = if cache.cpu_count > 1 {
         format!(
             " [2] CPU: {} ({}/{}) [F3=Switch] & Breakpoints ",
             cache.cpu_label,
             cache.selected_cpu_id + 1,
             cache.cpu_count
+        )
+    } else if is_gba {
+        let mode_lbl = if cache
+            .registers
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case("THUMB") && r.value != 0)
+        {
+            "THUMB"
+        } else {
+            "ARM"
+        };
+        format!(
+            " [2] CPU: {} ({mode_lbl}) Registers, Disassembly & Breakpoints ",
+            cache.cpu_label
         )
     } else {
         String::from(" [2] CPU Registers, Disassembly & Breakpoints ")
@@ -410,7 +435,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
-    let addr_w = if is_nds {
+    let addr_w = if is_nds || is_gba {
         8
     } else if is_snes && cache.selected_cpu_id != 1 {
         6
@@ -582,6 +607,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_msx = sys == SystemId::Msx;
     let is_snes = sys == SystemId::Snes;
     let is_nds = sys == SystemId::Nds;
+    let is_gba = sys == SystemId::Gba;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -595,6 +621,11 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_nds {
         format!(
             " [4] NDS 2D/3D GX / VRAM / PAL / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
+            v.scanline, v.dot
+        )
+    } else if is_gba {
+        format!(
+            " [4] GBA PPU / VRAM / PAL / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
             v.scanline, v.dot
         )
     } else {
@@ -668,6 +699,30 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 on(mb, nds_layer_mask::BG2),
                 on(mb, nds_layer_mask::BG3),
                 on(mb, nds_layer_mask::OBJ),
+            ),
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    // GBA BG0..BG3/OBJ live visibility toggle status & reflective LCD correction badge
+    if is_gba {
+        let m = app.gba_layer_mask;
+        let flag = |bit: u8| if (m & bit) != 0 { "ON" } else { "OFF" };
+        let lcd_lbl = if app.gba_lcd_color_correction {
+            "LCD-CC:ON"
+        } else {
+            "LCD-CC:RAW"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Mask: 5:BG0[{}] 6:BG1[{}] 7:BG2[{}] 8:BG3[{}] 9:OBJ[{}] | {lcd_lbl}",
+                flag(gba_layer_mask::BG0),
+                flag(gba_layer_mask::BG1),
+                flag(gba_layer_mask::BG2),
+                flag(gba_layer_mask::BG3),
+                flag(gba_layer_mask::OBJ),
             ),
             Style::default()
                 .fg(Color::LightGreen)
@@ -753,6 +808,8 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                             | "LAYER_MASK_A"
                             | "LAYER_MASK_B"
                     )
+                } else if is_gba {
+                    !matches!(r.name.as_ref(), "LAYER_MASK" | "LCD_CORRECTION")
                 } else {
                     true
                 }
@@ -782,7 +839,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             pal_label,
             Style::default().fg(Color::Cyan),
         )));
-        let max_rows = if is_snes || is_nds { 4 } else { 2 };
+        let max_rows = if is_snes || is_nds || is_gba { 4 } else { 2 };
         for chunk in v.palettes_rgba.chunks(16).take(max_rows) {
             let mut spans = Vec::with_capacity(chunk.len() + 1);
             spans.push(Span::raw("  "));
@@ -835,6 +892,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
     let is_snes = app.machine.descriptor().id == SystemId::Snes;
     let is_nds = app.machine.descriptor().id == SystemId::Nds;
+    let is_gba = app.machine.descriptor().id == SystemId::Gba;
     let hints = if app.has_keyboard && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [F12/Alt+H]Hangul/Code [Alt+C]Caps [Pause/Alt+X]Stop [End/Alt+S]Select [Ctrl+C]Quit"
     } else if app.has_keyboard {
@@ -845,6 +903,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z/x/a/d/w/e]SNES-Pad [F6/M]Mouse [F3]CPU [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [r/R]Rewind [?]Help [q]Quit"
     } else if is_nds {
         " [z/x/a/d/w/e]NDS-Pad [l]Lid [t]Touch [k/K]Mic [F6/L]Layout [F3]ARM9/7 [5-9]BG/OBJ [F5/F9]State [?]Help [q]Quit"
+    } else if is_gba {
+        " [z/x/w/e]GBA-Pad [F6]LCD-CC [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [r/R]Rewind [1-4]Panels [?]Help [q]Quit"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -877,6 +937,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               t=Touch Down/Up (Shift+Arrows/Mouse=Move)  k/F12=Mic Blow  K=Latch\n\
   NDS View  : F6/L(upper)=Stacked/Side-by-Side  F3/C=ARM9/ARM7\n\
               5-9=BG0..BG3/OBJ (F11=Main/Sub, Alt+1..5=Sub Engine B)\n\
+  GBA Pad   : W=L  E=R  |  F6=Toggle LCD Color Correction  5-9=BG0..BG3/OBJ\n\
   MSX Normal: Arrows/Enter/Space -> MSX Matrix  p/F2=Play/Pause\n\
   MSX KB Cap: F6/Ctrl+K=Toggle Capture  F11=Layout (Intl/JIS/KR2B)\n\
               F12/Alt+Space/Alt+H=Hangul/Kana/Code  Alt+C=Caps\n\
@@ -1075,6 +1136,29 @@ mod tests {
             assert!(nds_screen.contains("SW-3D"));
             assert!(nds_screen.contains("[z/x/a/d/w/e]NDS-Pad"));
             assert!(nds_screen.contains("[l]Lid [t]Touch [k/K]Mic"));
+        }
+
+        #[cfg(feature = "sys-gba")]
+        {
+            let mut gba_m = wasmulator_gba::GbaMachine::new();
+            gba_m
+                .load_rom_bytes(crate::factory::build_gba_bench_smoke_rom())
+                .unwrap();
+            let mut gba_app = TuiApp::new(
+                Box::new(gba_m),
+                String::from("smoke.gba"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            gba_app.step_frame().unwrap();
+            let gba_screen = render_screen(&gba_app);
+            assert!(gba_screen.contains("CPU: ARM7TDMI"));
+            assert!(gba_screen.contains("240x160"));
+            assert!(gba_screen.contains("GBA PPU / VRAM / PAL / OAM"));
+            assert!(gba_screen.contains("Mask: 5:BG0[ON]"));
+            assert!(gba_screen.contains("[z/x/w/e]GBA-Pad"));
         }
     }
 }
