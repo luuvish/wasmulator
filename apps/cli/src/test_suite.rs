@@ -66,7 +66,14 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub nds_lcd_correction: bool,
     #[serde(default)]
+    pub psp_3d_scale: Option<u8>,
+    #[serde(default)]
+    pub psp_wasm_jit: bool,
+    #[serde(default)]
+    pub psp_lcd_correction: bool,
+    #[serde(default)]
     pub smoke_rom: String,
+    #[serde(default)]
     pub smoke_movie: String,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
@@ -115,6 +122,12 @@ pub struct TestCaseSpec {
     pub nds_3d_scale: Option<u8>,
     #[serde(default)]
     pub nds_lcd_correction: bool,
+    #[serde(default)]
+    pub psp_3d_scale: Option<u8>,
+    #[serde(default)]
+    pub psp_wasm_jit: bool,
+    #[serde(default)]
+    pub psp_lcd_correction: bool,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -264,6 +277,14 @@ pub fn resolve_repo_path(manifest_path: &Path, relative: &str) -> PathBuf {
 /// Reads bytes from a linear CPU bus address using the best matching region in [`DebugInspector`].
 pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]) -> usize {
     let regions = inspector.memory_regions();
+
+    // 0. PSP full virtual bus (`PSP_BUS`) accepts all 32-bit cached/uncached/kseg mirrors directly.
+    if let Some(r) = regions
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case("psp_bus"))
+    {
+        return inspector.read_memory(r.id, addr, out);
+    }
 
     // 1. Prefer an explicit full CPU bus region covering `addr`.
     if let Some(r) = regions.iter().find(|r| {
@@ -1029,11 +1050,15 @@ pub fn execute_test_suite(
                     det.floppy_b.as_deref(),
                     det.cassette.as_deref(),
                 );
-                let movie_path = resolve_repo_path(&args.manifest, &det.smoke_movie);
-                let movie = load_movie_file(&movie_path)?;
                 let mut inputs = Vec::with_capacity(det.total_frames as usize);
-                for i in 0..det.total_frames {
-                    inputs.push(movie.frame_at(i).unwrap_or_else(InputFrame::neutral));
+                if det.smoke_movie.trim().is_empty() {
+                    inputs.resize(det.total_frames as usize, InputFrame::neutral());
+                } else {
+                    let movie_path = resolve_repo_path(&args.manifest, &det.smoke_movie);
+                    let movie = load_movie_file(&movie_path)?;
+                    for i in 0..det.total_frames {
+                        inputs.push(movie.frame_at(i).unwrap_or_else(InputFrame::neutral));
+                    }
                 }
                 let launch = MachineLaunchConfig {
                     system: system_id,
@@ -1050,6 +1075,9 @@ pub fn execute_test_suite(
                     snes_mouse_port: det.snes_mouse_port,
                     nds_3d_scale: det.nds_3d_scale,
                     nds_lcd_correction: det.nds_lcd_correction,
+                    psp_3d_scale: det.psp_3d_scale,
+                    psp_wasm_jit: det.psp_wasm_jit,
+                    psp_lcd_correction: det.psp_lcd_correction,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1151,6 +1179,9 @@ pub fn execute_test_suite(
             snes_mouse_port: case.snes_mouse_port,
             nds_3d_scale: case.nds_3d_scale,
             nds_lcd_correction: case.nds_lcd_correction,
+            psp_3d_scale: case.psp_3d_scale,
+            psp_wasm_jit: case.psp_wasm_jit,
+            psp_lcd_correction: case.psp_lcd_correction,
             writable_file_backing: false,
         };
 
@@ -1367,6 +1398,18 @@ mod tests {
             assert_eq!(manifest.cases.len(), 2);
             assert_eq!(manifest.cases[0].name, "polyrastertest-boot-180f");
             assert_eq!(manifest.cases[1].name, "polyrastertest-gx3d-300f");
+        }
+    }
+
+    #[test]
+    fn parses_real_psp_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/psp.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "psp");
+            assert!(manifest.determinism.is_some());
         }
     }
 

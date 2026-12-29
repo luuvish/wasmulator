@@ -170,6 +170,7 @@ struct JsonlTraceProbe<W: Write> {
     system: SystemId,
     writer: W,
     count: u64,
+    last_opcode: u32,
     io_err: Option<std::io::Error>,
 }
 
@@ -179,6 +180,7 @@ impl<W: Write> JsonlTraceProbe<W> {
             system,
             writer,
             count: 0,
+            last_opcode: 0,
             io_err: None,
         }
     }
@@ -186,6 +188,7 @@ impl<W: Write> JsonlTraceProbe<W> {
 
 impl<W: Write> DebugProbe for JsonlTraceProbe<W> {
     fn on_cpu_trace(&mut self, record: &CpuTraceRecord) {
+        self.last_opcode = record.opcode;
         if self.io_err.is_some() {
             return;
         }
@@ -196,6 +199,14 @@ impl<W: Write> DebugProbe for JsonlTraceProbe<W> {
             self.count += 1;
         }
     }
+}
+
+fn is_psp_cpu_halted(machine: &mut dyn Machine) -> bool {
+    machine.inspector().is_some_and(|insp| {
+        insp.read_registers(0)
+            .iter()
+            .any(|r| r.name == "HALT" && r.value != 0)
+    })
 }
 
 /// Executes `wasmulator run` using the given [`MachineFactory`].
@@ -234,6 +245,9 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         snes_mouse_port: args.snes_mouse_port,
         nds_3d_scale: args.nds_3d_scale,
         nds_lcd_correction: args.nds_lcd_correction,
+        psp_3d_scale: args.psp_3d_scale,
+        psp_wasm_jit: args.psp_wasm_jit,
+        psp_lcd_correction: args.psp_lcd_correction,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -355,6 +369,11 @@ pub fn run_machine(
 
         if cheats.table().has_active_cheats() {
             machine.sync_cheats(cheats.table());
+            if system == SystemId::Psp {
+                if let Some(insp) = machine.inspector() {
+                    cheats.apply_frame_to_inspector(insp);
+                }
+            }
         }
 
         let is_last_frame = frame_idx + 1 == target_frames;
@@ -367,7 +386,14 @@ pub fn run_machine(
         if let Some(probe) = trace_probe.as_mut() {
             // Instruction-level stepping until one video frame completes.
             const MAX_INSTR_PER_FRAME: u32 = 2_000_000;
+            const MAX_PSP_TRACE_STEPS_PER_FRAME: u32 = 16_384;
+            let max_steps = if system == SystemId::Psp {
+                MAX_PSP_TRACE_STEPS_PER_FRAME
+            } else {
+                MAX_INSTR_PER_FRAME
+            };
             let mut steps = 0u32;
+            let mut completed = false;
             loop {
                 let st = if capture_audio {
                     step_instruction_with_context(
@@ -394,12 +420,50 @@ pub fn run_machine(
                 total_instructions =
                     total_instructions.saturating_add(st.instructions_executed as u64);
                 steps += 1;
-                if st.frame_completed || steps >= MAX_INSTR_PER_FRAME {
+                if st.frame_completed {
+                    completed = true;
+                    break;
+                }
+                if system == SystemId::Psp {
+                    let op = probe.last_opcode;
+                    let may_halt = (op & 0xFC00_003F) == 0x0000_000C
+                        || (op & 0xFE00_003F) == 0x4200_0020
+                        || steps.is_multiple_of(64);
+                    if may_halt && is_psp_cpu_halted(machine) {
+                        break;
+                    }
+                }
+                if steps >= max_steps {
                     break;
                 }
             }
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
+            }
+            // PSP `step_instruction` does not trigger HLE VBlank/audio/video presentation;
+            // finish the frame via `run_frame` once tracing hits a HLE yield/VBlank wait.
+            if system == SystemId::Psp && !completed {
+                let stats = if capture_audio {
+                    run_frame_with_context(
+                        machine,
+                        &input,
+                        &mut fb,
+                        &mut vec_audio,
+                        gpu_cmds.as_mut(),
+                        present_video,
+                    )?
+                } else {
+                    run_frame_with_context(
+                        machine,
+                        &input,
+                        &mut fb,
+                        &mut null_audio,
+                        gpu_cmds.as_mut(),
+                        present_video,
+                    )?
+                };
+                total_cycles = total_cycles.saturating_add(stats.cycles_executed);
+                total_instructions = total_instructions.saturating_add(stats.instructions_executed);
             }
         } else {
             let stats = if capture_audio {
