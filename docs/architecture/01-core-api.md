@@ -20,10 +20,15 @@ pub enum SystemId {
     Snes = 3,
     Nds = 4,
     Psp = 5,
-    // Post-v1 Expansion Roadmap (Phase 6–15) — reserved wire discriminants,
+    // Post-v1 Expansion Roadmap (Phase 6–21) — reserved wire discriminants,
     // activated per phase under the Strict Single Phase Gate:
-    // Gba = 6,   Gb = 7,    Psx = 8,  Pce = 9,  Pc88 = 10,
-    // Md = 11,   Sms = 12,  X68k = 13, Pc98 = 14, N64 = 15, Dc = 16
+    // Wave 1 (Phase 6–15):
+    // Gba = 6,     Gb = 7,       Psx = 8,    Pce = 9,     Pc88 = 10,
+    // Md = 11,     Sms = 12,     X68k = 13,  Pc98 = 14,   N64 = 15,  Dc = 16,
+    // Wave 2 (Phase 16–21):
+    // Saturn = 17, Neogeo = 18,  Cps = 19,   Ws = 20,     Ngp = 21,  Vb = 22,
+    // Dos = 23,    Fmtowns = 24, C64 = 25,   Amiga = 26,  Coleco = 27,
+    // Atari = 28,  Lynx = 29
 }
 
 pub struct SystemDescriptor {
@@ -49,6 +54,9 @@ pub struct DisplayDescriptor {
     pub aspect_num: u16,                  // Display Aspect Ratio (e.g. 4:3, 16:9)
     pub aspect_den: u16,
     pub touch_capable: bool,              // true for NDS bottom screen
+    // Presentation metadata (host-handled rotation & stereo modes, introduced as needed):
+    // - TATE / vertical screen rotation (90°/270°): supported by `cps`, `ws` (dynamic H↔V), and `lynx` (Normal/±90°)
+    // - Stereoscopic dual-eye presentation: supported by `vb` (2D Monochrome Red/Grayscale, Red/Cyan Anaglyph 3D, Side-by-Side 3D)
 }
 ```
 
@@ -107,8 +115,8 @@ pub trait Machine {
 
 Given identical media, firmware, configuration, and `InputFrame` sequence (with cheats disabled or identical cheat tables):
 
-1. **2D Systems (NES, MSX, SNES)**: `run_frame()` **must** produce **bit-identical** `VideoSurface` pixels, 48 kHz `AudioSink` samples, and `SaveState` bytes across native CLI (`x86_64` / `aarch64`) and `wasm32-unknown-unknown + simd128`.
-2. **3D Systems (NDS, PSP)**: `run_frame()` **must** produce **bit-identical** guest CPU/RAM state, 48 kHz `AudioSink` samples, `SaveState` bytes, and **`GpuCommandBuffer` binary command streams** across CLI and WASM. Because host GPU drivers (WebGPU Metal/Vulkan/D3D12 and WebGL2) differ slightly in sub-pixel rasterization tie-breaking, rendered 3D framebuffers are verified via perceptual PSNR / max-channel delta tolerances (`docs/architecture/04-verification-and-oracle.md`).
+1. **2D Systems (NES, MSX, SNES, and all Post-v1 2D systems)**: `run_frame()` **must** produce **bit-identical** `VideoSurface` pixels, 48 kHz `AudioSink` samples, and `SaveState` bytes across native CLI (`x86_64` / `aarch64`) and `wasm32-unknown-unknown + simd128`.
+2. **3D Systems (NDS, PSP, PS1, N64, Dreamcast, Sega Saturn)**: `run_frame()` **must** produce **bit-identical** guest CPU/RAM state, 48 kHz `AudioSink` samples, `SaveState` bytes, and **`GpuCommandBuffer` binary command streams** across CLI and WASM. Because host GPU drivers (WebGPU Metal/Vulkan/D3D12 and WebGL2) differ slightly in sub-pixel rasterization tie-breaking, rendered 3D framebuffers are verified via perceptual PSNR / max-channel delta tolerances (`docs/architecture/04-verification-and-oracle.md`).
 
 ---
 
@@ -130,7 +138,7 @@ Every system's `.wasm` module (`wasmulator-<sys>.wasm`) exposes a standardized t
 
 ### Video Surfaces & 3D Command Stream
 - **2D Surface**: `VideoSurface { display_id, width, height, stride_bytes, format: Rgba8888 | Rgb565, pixels, interlaced_field }`.
-- **3D Command Buffer**: Compact, little-endian binary stream carrying a `ShaderPipelineId` (`0 = Present2D`, `1 = SHADER_NDS_3D`, `2 = SHADER_PSP_GU`; reserved for Post-v1 Expansion: `3 = SHADER_PSX_3D`, `4 = SHADER_N64_RDP`, `5 = SHADER_DC_PVR2`), virtual render-target IDs (for GPU→GPU `DISPCAPCNT` / EDRAM / VRAM reuse), 64-bit texture content hashes, uniform blocks, and indexed/array draw calls.
+- **3D Command Buffer**: Compact, little-endian binary stream carrying a `ShaderPipelineId` (`0 = Present2D`, `1 = SHADER_NDS_3D`, `2 = SHADER_PSP_GU`; reserved for Post-v1 Expansion: `3 = SHADER_PSX_3D`, `4 = SHADER_N64_RDP`, `5 = SHADER_DC_PVR2`, `6 = SHADER_SATURN_VDP1`), virtual render-target IDs (for GPU→GPU `DISPCAPCNT` / EDRAM / VRAM / VDP1 reuse), 64-bit texture content hashes, uniform blocks, and indexed/array draw calls.
 
 ### Audio Contract
 - Canonical host output: **48,000 Hz stereo `f32` interleaved** (automatically adapted if host `AudioContext` runs at 44.1 kHz).
@@ -142,9 +150,9 @@ Every system's `.wasm` module (`wasmulator-<sys>.wasm`) exposes a standardized t
 ## 6. Device-Descriptor-Driven Dynamic Input Contract (128B `InputFrame` & Rumble)
 
 Cores declare all supported ports and controls via `InputPortDescriptor`:
-- `Gamepad { buttons, axes }` — supports up to **4 local players** (from Phase 4.5 onward: 2P on NES/SNES/MSX/PCE/MD, up to **4P** on PS1/MD/PCE/N64/Dreamcast) with **32 digital buttons** and **6 analog axes per player** (`LX`, `LY`, `RX`, `RY`, analog `LT`, analog `RT`) with configurable deadzone.
-- `KeyboardMatrix { rows, cols, layouts: &[Intl, Jis, Korean2Bulsik] }` — up to 16×8 = 128 matrix keys (covering MSX, PC-8801, X68000, PC-9801).
-- `Pointer { display_id, relative, buttons }` — relative Mouse (MSX/SNES/PC-88/X68k/PC-98) or absolute Touch Screen (NDS Display 1).
+- `Gamepad { buttons, axes }` — supports up to **4 local players** (from Phase 4.5 onward: 2P on NES/SNES/MSX/PCE/MD/Saturn/Neo Geo/Coleco/Atari, up to **4P** on PS1/MD/PCE/N64/Dreamcast/CPS) with **32 digital buttons** (also accommodating dual D-pads on WonderSwan & Virtual Boy and ColecoVision 12-key numeric keypads) and **6 analog axes per player** (`LX`, `LY`, `RX`, `RY`, analog `LT`, analog `RT` — covering Saturn 3D Control Pad, Dreamcast, N64, PS1, Atari paddles) with configurable deadzone.
+- `KeyboardMatrix { rows, cols, layouts: &[Intl, Jis, Korean2Bulsik] }` — up to 16×8 = 128 matrix keys (covering MSX, PC-8801, X68000, PC-9801, IBM PC/DOS, FM Towns, C64, Amiga).
+- `Pointer { display_id, relative, buttons }` — relative Mouse (MSX/SNES/PC-88/X68k/PC-98/DOS/FM Towns/C64/Amiga) or absolute Touch Screen (NDS Display 1).
 - `Microphone` — NDS mic PCM / synthetic blow-noise trigger.
 
 ### Canonical 128-Byte `InputFrame` Wire Layout (Phase 4.5 / `WMOV` v2)
@@ -212,4 +220,4 @@ pub trait DebugInspector {
 ```
 
 - `DebugProbe` and `DebugInspector` are completely bypassed during release `run_frame()` execution (zero runtime overhead in normal gameplay).
-- Both the `apps/cli` Full Terminal TUI (`wasmulator tui`) and the optional **GDB Remote Serial Protocol stub** (`wasmulator debug --gdb`) consume `DebugInspector` uniformly across all 5 systems.
+- Both the `apps/cli` Full Terminal TUI (`wasmulator tui`) and the optional **GDB Remote Serial Protocol stub** (`wasmulator debug --gdb`) consume `DebugInspector` uniformly across all v1 and Post-v1 systems.

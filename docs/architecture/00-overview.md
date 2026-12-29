@@ -16,7 +16,8 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
                                        |  wasmulator-core-api (Hybrid ABI)
 +--------------------------------------v--------------------------------------+
 | Tier 2: System Engines (crates/systems/sys-*) + Common Runtime              |
-|  - Independent per-system cores -> 5 single-target wasm32+simd128 modules   |
+|  - Independent per-system cores -> 29 single-target wasm32+simd128 modules  |
+|    (5 v1 + 24 Post-v1 across Phases 1-21)                                   |
 |  - Static-dispatch internal buses, Fastmem page tables (with Dirty-Page     |
 |    tracking) & EventScheduler (zero dyn in hot loops)                       |
 |  - runtime-common: 16-tap+ SIMD Sinc DRC, Input Mapper, BlockStorage LRU,   |
@@ -57,8 +58,8 @@ wasmulator/
 │   ├── runtime-jit/                   # Shared ISA-agnostic IR -> dynamic WASM-JIT emitter (on demand, Phase 5+)
 │   ├── wasm-bridge/                   # Hybrid ABI (wasm-bindgen + raw linear-memory exports)
 │   ├── chips/
-│   │   ├── cpu-6502/                  # NES (2A03) [Phase 1]
-│   │   ├── cpu-z80/                   # MSX, PC-8801, Mega Drive, SMS/GG [Phase 2]
+│   │   ├── cpu-6502/                  # NES (2A03) [P1], C64 (6510), Atari 2600/7800 (6507/6502C), Lynx (65SC02)
+│   │   ├── cpu-z80/                   # MSX, PC-8801, MD, SMS/GG/SG-1000, Neo Geo, CPS, NGP, ColecoVision [P2]
 │   │   ├── cpu-65816/                 # SNES Main CPU + SA-1 coprocessor [Phase 3]
 │   │   ├── cpu-spc700/                # SNES Audio CPU + S-DSP [Phase 3]
 │   │   ├── cpu-arm/                   # NDS ARM9+ARM7, GBA ARM7, DC AICA ARM7 [Phase 4]
@@ -66,24 +67,30 @@ wasmulator/
 │   │   ├── cpu-sm83/                  # GB / GBC [Phase 7]
 │   │   ├── cpu-mips-r3000a/           # PS1 R3000A + GTE [Phase 8]
 │   │   ├── cpu-huc6280/               # PC Engine / SuperGrafx [Phase 9]
-│   │   ├── cpu-m68k/                  # Mega Drive (68000) [Phase 11] + X68000/X68030 (68030 MMU+FPU) [Phase 12]
-│   │   ├── cpu-x86/                   # NEC PC-9801 / PC-9821 (V30/286/Win95-class 386+x87) [Phase 13]
+│   │   ├── cpu-m68k/                  # MD [P11], X68k/X68030 (68030+FPU) [P12], Saturn SCSP, Neo Geo, CPS, Amiga 500/1200
+│   │   ├── cpu-x86/                   # PC-9801/9821 [P13], WonderSwan (V30MZ), IBM PC/DOS & FM Towns (8086-386DX+x87)
 │   │   ├── cpu-mips-vr4300i/          # Nintendo 64 MIPS III 64-bit (+ runtime-jit) [Phase 14]
 │   │   ├── cpu-sh4/                   # Sega Dreamcast SH-4 (+ runtime-jit) [Phase 15]
-│   │   ├── sound-psg/                 # AY-3-8910 / YM2149 (MSX, NES 5B, OPN SSG)
+│   │   ├── cpu-sh2/                   # Sega Saturn Dual SH-2 (+ runtime-jit; reusable for Mega Drive 32X) [Phase 16]
+│   │   ├── cpu-tlcs900h/              # SNK Neo Geo Pocket / Color Toshiba TLCS-900H [Phase 18]
+│   │   ├── cpu-v810/                  # Nintendo Virtual Boy NEC V810 32-bit RISC [Phase 18]
+│   │   ├── sound-psg/                 # AY-3-8910 / YM2149 (MSX, NES 5B, OPN/YM2610 SSG, ColecoVision SGM)
 │   │   ├── sound-opll/                # YM2413 FM-PAC (MSX, NES VRC7, SMS FM)
 │   │   ├── sound-y8950/               # MSX-AUDIO (Y8950 FM + ADPCM)
-│   │   ├── sound-opl4/                # MoonSound (YMF278B OPL3 FM + wavetable PCM)
-│   │   ├── sound-opn/                 # YM2203/YM2608/YM2612 (PC-88, MD, PC-98) [Phase 10]
-│   │   ├── sound-sn76489/             # DCSG PSG (Mega Drive, SMS/GG) [Phase 11]
-│   │   ├── sound-opm/                 # YM2151 OPM (Sharp X68000/X68030) [Phase 12]
-│   │   ├── fdc-disk/                  # WD2793 / TC8566 (MSX) + μPD765A (PC-88/X68k/PC-98)
-│   │   ├── jis-font/                  # Compressed PD/MIT/CC0 16x16 JIS Kanji bitmap table (PC-88/X68k/PC-98) [Phase 10]
+│   │   ├── sound-opl4/                # MoonSound (YMF278B OPL3 FM + wavetable PCM; OPL2/3 reused by DOS)
+│   │   ├── sound-opn/                 # YM2203/YM2608/YM2612/YM2610 (PC-88, MD, PC-98, Neo Geo, FM Towns) [Phase 10]
+│   │   ├── sound-sn76489/             # DCSG PSG / T6W28 (MD, SMS/GG/SG-1000, NGP/NGPC, ColecoVision) [Phase 11]
+│   │   ├── sound-opm/                 # YM2151 OPM (Sharp X68000/X68030, Capcom CPS-1) [Phase 12]
+│   │   ├── sound-okim6295/            # OKI MSM6295 4-ch ADPCM (Capcom CPS-1 / CPS-2) [Phase 17]
+│   │   ├── sound-rf5c68/              # Ricoh RF5C68 8-ch PCM (FM Towns; reusable for Mega-CD) [Phase 19]
+│   │   ├── sound-sid/                 # MOS 6581 / 8580 SID analog multimode filter (Commodore 64) [Phase 20]
+│   │   ├── fdc-disk/                  # WD2793 / TC8566 (MSX) + μPD765A (PC-88, X68k, PC-98, DOS, FM Towns)
+│   │   ├── jis-font/                  # Compressed PD/MIT/CC0 16x16 JIS Kanji bitmap table (PC-88, X68k, PC-98, FM Towns) [Phase 10]
 │   │   ├── snes-coproc/               # SNES expansion chips (DSP-1..4, SuperFX, Cx4, S-DD1, OBC1)
-│   │   └── cdrom-drive/               # Pure-Rust MIT/Apache-2.0 .cue/.bin/.chd/CD-DA/XA (PS1, PCE-CD, DC) [Phase 8]
+│   │   └── cdrom-drive/               # Pure-Rust MIT/Apache-2.0 .cue/.bin/.chd/CD-DA/XA (PS1, PCE-CD, DC, Saturn, DOS, FM Towns) [Phase 8]
 │   └── systems/
 │       ├── sys-nes/ .. sys-psp/       # v1 systems (Phase 1–5) -> 5 .wasm modules
-│       └── sys-gba/ .. sys-dc/        # Post-v1 expansion (Phase 6–15) -> 11 independent .wasm modules
+│       └── sys-gba/ .. sys-lynx/      # Post-v1 expansion (Phase 6–21: Wave 1 + Wave 2) -> 24 independent .wasm modules (29 total)
 └── apps/
     ├── cli/                           # Native Rust CLI (run, test-suite, bench, compare,
     │                                  # movie, debug --gdb) + Full Terminal TUI (ratatui/
@@ -110,9 +117,9 @@ wasmulator/
 | `cpu-65816` | — | — | Main + SA-1 | — | — |
 | `cpu-arm` | — | — | — | ARM9 + ARM7 | — |
 
-### Post-v1 Expansion Silicon & Media Reuse (Phase 6 – Phase 15)
+### Post-v1 Wave 1 Silicon & Media Reuse (Phase 6 – Phase 15)
 
-| Shared Crate / Capability | GBA | GB/GBC | PS1 | PCE/CD | PC-8801 | Mega Drive | SMS/GG | X68000 | PC-9801 | N64 | Dreamcast |
+| Shared Crate / Capability | GBA | GB/GBC | PS1 | PCE/CD | PC-8801 | Mega Drive | SMS/GG/SG-1000 | X68000 | PC-9801 | N64 | Dreamcast |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `cpu-arm` (Phase 4) | ARM7 | — | — | — | — | — | — | — | — | — | AICA ARM7 |
 | `cpu-z80` (Phase 2) | — | — | — | — | Dual Z80 | Sub CPU | Main CPU | — | — | — | — |
@@ -125,6 +132,24 @@ wasmulator/
 | CoW OPFS HDD Overlay (Phase 12) | — | — | — | — | — | — | — | SASI/SCSI | IDE/SASI | — | — |
 | `WGP1` 3D Shaders (`1×–4×`) | — | — | `PSX_3D` | — | — | — | — | — | — | `N64_RDP` (Compute LLE+HLE) | `DC_PVR2` (OIT) |
 | `runtime-jit` WASM-JIT (Phase 5+) | — | — | — | — | — | — | — | — | 386/9821 | VR4300i | SH-4 |
+
+### Post-v1 Wave 2 Silicon & Media Reuse (Phase 16 – Phase 21)
+
+| Shared Crate / Capability | Saturn | Neo Geo | CPS-1/2 | WS/WSC | NGP/NGPC | Virtual Boy | DOS | FM Towns | C64 | Amiga | Coleco | Atari 2600/7800 | Lynx |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `cpu-sh2` (Phase 16) | Dual SH-2 | — | — | — | — | — | — | — | — | — | — | — | — |
+| `cpu-m68k` (Phase 11/12) | SCSP 68k | 68000 | 68000 | — | — | — | — | — | — | 68000/68020 | — | — | — |
+| `cpu-z80` (Phase 2) | — | Sound CPU | Sound CPU | — | Sound CPU | — | — | — | — | — | Main CPU | — | — |
+| `cpu-x86` (Phase 13) | — | — | — | V30MZ | — | — | 8086–386 | 386DX | — | — | — | — | — |
+| `cpu-6502` (Phase 1) | — | — | — | — | — | — | — | — | 6510 | — | — | 6507/6502C | 65SC02 |
+| `cpu-tlcs900h` / `cpu-v810` (P18) | — | — | — | — | TLCS-900H | V810 | — | — | — | — | — | — | — |
+| `sound-opn` / `sound-opm` / `sound-opl4` | — | YM2610 | YM2151 | — | — | — | OPL2/3 | YM2612 | — | — | — | — | — |
+| `sound-sn76489` / `sound-psg` | — | SSG | — | — | T6W28 | — | — | — | — | — | Both (SGM) | — | — |
+| `sound-okim6295` / `sound-rf5c68` / `sound-sid` | — | — | OKI6295 | — | — | — | — | RF5C68 | SID | — | — | — | — |
+| `fdc-disk` μPD765A / `jis-font` (P10) | — | — | — | — | — | — | `.img/.ima` | Both | — | — | — | — | — |
+| `cdrom-drive` `.chd`/CD-DA (P8) | `.cue/.chd` | — | — | — | — | — | MSCDEX | Boot CD | — | — | — | — | — |
+| CoW OPFS HDD Overlay (P12) | — | — | — | — | — | — | IDE HDD | SCSI HDD | — | `.hdf` HDD | — | — | — |
+| `WGP1` 3D / `runtime-jit` | `SATURN_VDP1` + JIT | — | — | — | — | — | 386 JIT | 386 JIT | — | — | — | — | — |
 
 ---
 
@@ -152,7 +177,8 @@ wasmulator/
                    ▼                                   ▼
    [WebGPU (primary) / WebGL2]                [AudioWorklet + DRC]
    (2D + SHADER_NDS_3D / SHADER_PSP_GU        (48 kHz pull playback)
-    + Virtual RTT + Built-in/Custom Shaders)
+    / Post-v1 3D Shaders + Virtual RTT
+    + Built-in/Custom Shaders)
 ```
 
 In **CLI / TUI mode**, the exact same `Machine` crate executes natively: `host` reads directly from `std::fs::File`, exposes `DebugInspector` to the 4-panel `ratatui` TUI (rendering live frames via Kitty/Sixel or 24-bit Half-Block ANSI with optional `cpal` audio), runs headless open test suites, exports/imports `.wmov` movies, and performs black-box oracle comparisons (`wasmulator compare`).
