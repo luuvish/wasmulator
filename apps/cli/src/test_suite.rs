@@ -80,6 +80,14 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub gb_color_correction: Option<bool>,
     #[serde(default)]
+    pub psx_scale: Option<u8>,
+    #[serde(default)]
+    pub psx_pgxp: Option<bool>,
+    #[serde(default)]
+    pub psx_dither: Option<bool>,
+    #[serde(default)]
+    pub psx_controller: Option<String>,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -89,6 +97,10 @@ pub struct DeterminismSpec {
     pub firmware: BTreeMap<String, String>,
     #[serde(default)]
     pub save: Option<String>,
+    #[serde(default)]
+    pub mc0: Option<String>,
+    #[serde(default)]
+    pub mc1: Option<String>,
     #[serde(default)]
     pub cart_b: Option<String>,
     #[serde(default)]
@@ -143,11 +155,23 @@ pub struct TestCaseSpec {
     #[serde(default)]
     pub gb_color_correction: Option<bool>,
     #[serde(default)]
+    pub psx_scale: Option<u8>,
+    #[serde(default)]
+    pub psx_pgxp: Option<bool>,
+    #[serde(default)]
+    pub psx_dither: Option<bool>,
+    #[serde(default)]
+    pub psx_controller: Option<String>,
+    #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
     pub firmware: BTreeMap<String, String>,
     #[serde(default)]
     pub save: Option<String>,
+    #[serde(default)]
+    pub mc0: Option<String>,
+    #[serde(default)]
+    pub mc1: Option<String>,
     #[serde(default)]
     pub cart_b: Option<String>,
     #[serde(default)]
@@ -298,10 +322,10 @@ pub fn resolve_repo_path(manifest_path: &Path, relative: &str) -> PathBuf {
 pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]) -> usize {
     let regions = inspector.memory_regions();
 
-    // 0. PSP full virtual bus (`PSP_BUS`) accepts all 32-bit cached/uncached/kseg mirrors directly.
+    // 0. Full virtual MIPS32 buses (`PSP_BUS`, `PSX_BUS`) accept all 32-bit cached/uncached/kseg mirrors directly.
     if let Some(r) = regions
         .iter()
-        .find(|r| r.name.eq_ignore_ascii_case("psp_bus"))
+        .find(|r| r.name.eq_ignore_ascii_case("psp_bus") || r.name.eq_ignore_ascii_case("psx_bus"))
     {
         return inspector.read_memory(r.id, addr, out);
     }
@@ -1230,9 +1254,12 @@ fn resolve_bios_and_firmware_map(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_extra_media_map(
     asset_root: &Path,
     save: Option<&str>,
+    mc0: Option<&str>,
+    mc1: Option<&str>,
     cart_b: Option<&str>,
     floppy_a: Option<&str>,
     floppy_b: Option<&str>,
@@ -1241,6 +1268,12 @@ fn resolve_extra_media_map(
     let mut out = Vec::new();
     if let Some(rel) = save.map(str::trim).filter(|s| !s.is_empty()) {
         out.push((1, resolve_asset_entry(asset_root, rel)));
+    }
+    if let Some(rel) = mc0.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push((1, resolve_asset_entry(asset_root, rel)));
+    }
+    if let Some(rel) = mc1.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push((2, resolve_asset_entry(asset_root, rel)));
     }
     if let Some(rel) = cart_b.map(str::trim).filter(|s| !s.is_empty()) {
         out.push((1, resolve_asset_entry(asset_root, rel)));
@@ -1287,6 +1320,8 @@ pub fn execute_test_suite(
                 let extra_media_slots = resolve_extra_media_map(
                     &asset_root,
                     det.save.as_deref(),
+                    det.mc0.as_deref(),
+                    det.mc1.as_deref(),
                     det.cart_b.as_deref(),
                     det.floppy_a.as_deref(),
                     det.floppy_b.as_deref(),
@@ -1323,6 +1358,10 @@ pub fn execute_test_suite(
                     gba_lcd_color_correction: det.gba_lcd_color_correction,
                     gb_palette: det.gb_palette.clone(),
                     gb_color_correction: det.gb_color_correction,
+                    psx_scale: det.psx_scale,
+                    psx_pgxp: det.psx_pgxp,
+                    psx_dither: det.psx_dither,
+                    psx_controller: det.psx_controller.clone(),
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1390,6 +1429,8 @@ pub fn execute_test_suite(
         let extra_media_slots = resolve_extra_media_map(
             &asset_root,
             case.save.as_deref(),
+            case.mc0.as_deref(),
+            case.mc1.as_deref(),
             case.cart_b.as_deref(),
             case.floppy_a.as_deref(),
             case.floppy_b.as_deref(),
@@ -1430,6 +1471,10 @@ pub fn execute_test_suite(
             gba_lcd_color_correction: case.gba_lcd_color_correction,
             gb_palette: case.gb_palette.clone(),
             gb_color_correction: case.gb_color_correction,
+            psx_scale: case.psx_scale,
+            psx_pgxp: case.psx_pgxp,
+            psx_dither: case.psx_dither,
+            psx_controller: case.psx_controller.clone(),
             writable_file_backing: false,
         };
 
@@ -1594,6 +1639,19 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    #[test]
+    fn parses_real_psx_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/psx.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "psx");
+            assert!(manifest.determinism.is_some());
+            assert!(manifest.cases.len() >= 4);
         }
     }
 

@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room PS1 / PSX verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/psx.toml [--filter <name>]
+#
+# All cases in this manifest execute against wasmulator-psx's built-in clean-room
+# HLE BIOS and deterministic synthetic PS-X EXE workload with ZERO proprietary
+# BIOS dumps, game disc images, or unverified external downloads committed to Git.
+#
+# Full Tier 1 hardware & subsystem suites (MIPS I R3000A + COP0 + 4 KiB I-Cache +
+# COP2 GTE + UNR + PGXP, optical .cue/.bin/.iso/.gdi/.m3u + CHD v4/v5 + XA-ADPCM
+# + DiscTray hot-swap, 24-ch SPU ADPCM/Gaussian/ADSR/Reverb/IRQ9, GPU GP0/GP1 +
+# WGP1 SHADER_PSX_3D + Virtual RTT, MDEC, DMA0-6, Root Timers, 4P Multitap
+# DualShock + Rumble + dual 128 KiB Memory Cards, HLE/BYO BIOS, GameShark) run via:
+#   cargo test -p wasmulator-cpu-mips-r3000a --release
+#   cargo test -p wasmulator-cdrom-drive --release
+#   cargo test -p wasmulator-sound-psx-spu --release
+#   cargo test -p wasmulator-psx --release
+
+schema_version = 1
+system = "psx"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 3D Dual Determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying framebuffer, WGP1 SHADER_PSX_3D GpuCommandBuffer, 48 kHz audio, and WMLT state
+# - Rewind round-trip determinism (stride=6 Dirty-Page XOR+LZ4):
+#   run(N), rewind(K), replay(K) == bit-exact state/frame/gpu/audio
+# - Smoke movie (`tests/movies/psx-smoke.wmov.jsonl`, WMOV v2) exercises all 16 PSX
+#   DualShock buttons (D-Pad, N/S/E/W, L1/R1/L2/R2/L3/R3, Select/Start) and all 4
+#   analog axes (LX/LY/RX/RY).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/psx-smoke.wmov.jsonl"
+region = "ntsc"
+psx_scale = 2
+psx_pgxp = true
+psx_dither = true
+psx_controller = "dualshock"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE BIOS & Synthetic PS-X EXE Boot, GPU/GTE/PGXP, SPU & Regions
+# =============================================================================
+
+[[cases]]
+name = "psx-boot-hle-ntsc-1x-120f"
+suite = "psx-clean-room"
+category = "boot"
+region = "ntsc"
+psx_scale = 1
+psx_pgxp = true
+psx_dither = true
+psx_controller = "dualshock"
+frames = 120
+required = true
+description = "Clean-room HLE BIOS + R3000A PS-X EXE NTSC 59.94 Hz 1x PGXP+Bayer GPU/SPU/WGP1 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "psx-gpu3d-pgxp-4x-120f"
+suite = "psx-clean-room"
+category = "gpu3d"
+region = "ntsc"
+psx_scale = 4
+psx_pgxp = true
+psx_dither = true
+psx_controller = "dualshock"
+frames = 120
+required = true
+description = "PSX SHADER_PSX_3D 4x internal scale + PGXP + Bayer dithering WGP1 command buffer & framebuffer check"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "psx-gpu3d-affine-nodither-digital-120f"
+suite = "psx-clean-room"
+category = "gpu3d"
+region = "ntsc"
+psx_scale = 2
+psx_pgxp = false
+psx_dither = false
+psx_controller = "digital"
+frames = 120
+required = true
+description = "PSX authentic affine mode (PGXP off, dither off) + Digital Pad (0x41) 2x scale determinism smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "psx-pal-50hz-timing-120f"
+suite = "psx-clean-room"
+category = "timing"
+region = "pal"
+psx_scale = 1
+psx_pgxp = true
+psx_dither = true
+psx_controller = "dualshock"
+frames = 120
+required = true
+description = "PSX PAL 50.00 Hz scanline/VBlank/SPU-DRC timing & framebuffer verification"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

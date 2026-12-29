@@ -117,6 +117,12 @@ pub struct DecodedBlock {
     pub(crate) has_branch_pair: bool,
     /// Whether this slot holds a valid decoded block.
     pub(crate) valid: bool,
+    /// True if all ops in this cached block were verified resident in `R3000aState::icache`.
+    pub(crate) icache_verified: bool,
+    /// `icache.misses()` snapshot when `icache_verified` was established.
+    pub(crate) icache_verified_misses: u64,
+    /// `state.icache_epoch` snapshot when `icache_verified` was established.
+    pub(crate) icache_verified_epoch: u32,
     /// Contiguous pre-decoded micro-op array.
     pub(crate) ops: [DecodedOp; MAX_BLOCK_OPS],
 }
@@ -132,6 +138,9 @@ impl DecodedBlock {
             len: 0,
             has_branch_pair: false,
             valid: false,
+            icache_verified: false,
+            icache_verified_misses: 0,
+            icache_verified_epoch: 0,
             ops: [DecodedOp::empty(); MAX_BLOCK_OPS],
         }
     }
@@ -218,6 +227,9 @@ fn decode_block_into<B: BusR3000a>(
     slot.len = count as u8;
     slot.has_branch_pair = has_branch_pair;
     slot.valid = true;
+    slot.icache_verified = false;
+    slot.icache_verified_misses = 0;
+    slot.icache_verified_epoch = 0;
 }
 
 /// Direct-mapped pre-decoded IR basic-block cache with O(1) 4 KiB page invalidation.
@@ -454,8 +466,113 @@ impl BlockExecutor for DecodedBlockCache {
             let block_page = self.entries[idx].page_addr;
             let cached_block = state.icache_enabled && is_cached_segment(start_pc);
 
+            let icache_fast = cached_block
+                && self.entries[idx].icache_verified
+                && self.entries[idx].icache_verified_misses == state.icache.misses()
+                && self.entries[idx].icache_verified_epoch == state.icache_epoch
+                && state.icache.is_hit_fast(start_pc);
+            let can_fast_path = (!cached_block || icache_fast)
+                && !bus.has_pc_hook_in_page(start_pc & PAGE_MASK)
+                && (state.cop0.dcic & crate::cpu::cop0::dcic::PC_EN) == 0;
+
+            if can_fast_path {
+                // Single unified fast loop: aligned in-page block, no PC hook on this page,
+                // no DCIC PC breakpoint, and either provably resident I-Cache hits (1 cycle
+                // each) or uncached segment. Tight self-loops repeat in-place without re-hashing.
+                state.cop0.update_irq_line(bus.irq_pending());
+                'fast_repeat: loop {
+                    let mut ops_executed = 0u64;
+                    let mut exited_early = false;
+                    let mut yielded_out = false;
+                    let mut op_idx = 0usize;
+                    while op_idx < block_len {
+                        if elapsed >= max_cycles {
+                            exited_early = true;
+                            break;
+                        }
+                        if (state.cop0.sr & crate::cpu::cop0::sr::IEC) != 0 {
+                            let irq = bus.irq_pending();
+                            let ip = (state.cop0.cause & crate::cpu::cop0::cause::IP_SW_MASK)
+                                | if irq { crate::cpu::cop0::cause::IP2 } else { 0 };
+                            if (state.cop0.sr & ip & crate::cpu::cop0::cause::IP_MASK) != 0 {
+                                if icache_fast && ops_executed != 0 {
+                                    state.icache.add_hits(ops_executed);
+                                    ops_executed = 0;
+                                }
+                                state.cop0.update_irq_line(irq);
+                                state.take_interrupt();
+                                elapsed = elapsed.saturating_add(1);
+                                yielded_out = bus.should_yield();
+                                exited_early = true;
+                                break;
+                            }
+                        }
+                        let op = self.entries[idx].ops[op_idx];
+                        let fetch_cycles = if icache_fast {
+                            ops_executed += 1;
+                            1
+                        } else {
+                            bus.fetch_cycles(state.pc)
+                        };
+                        let res = execute_op(state, bus, op, fetch_cycles);
+                        elapsed = elapsed.saturating_add(res.cycles);
+                        if let Some(span) = res.store {
+                            let p0 = canonical_phys_page(span.first_addr);
+                            let p1 = canonical_phys_page(span.last_addr);
+                            self.invalidate_page(p0);
+                            if p1 != p0 {
+                                self.invalidate_page(p1);
+                            }
+                            state.cop0.update_irq_line(bus.irq_pending());
+                            if !cached_block && (p0 == block_page || p1 == block_page) {
+                                exited_early = true;
+                            }
+                        }
+                        if state.icache_epoch != self.last_icache_epoch {
+                            self.last_icache_epoch = state.icache_epoch;
+                            self.invalidate_all();
+                            exited_early = true;
+                        }
+                        if res.broke_block {
+                            exited_early = true;
+                        }
+                        if res.yielded || bus.should_yield() {
+                            yielded_out = true;
+                            exited_early = true;
+                        }
+                        if exited_early {
+                            break;
+                        }
+                        op_idx += 1;
+                    }
+                    if icache_fast && ops_executed != 0 {
+                        state.icache.add_hits(ops_executed);
+                    }
+                    if yielded_out {
+                        break 'outer;
+                    }
+                    if !exited_early
+                        && elapsed < max_cycles
+                        && state.pc == start_pc
+                        && !state.in_delay_slot
+                        && (state.cop0.dcic & crate::cpu::cop0::dcic::PC_EN) == 0
+                        && state.icache_epoch == self.last_icache_epoch
+                    {
+                        continue 'fast_repeat;
+                    }
+                    break 'fast_repeat;
+                }
+                continue;
+            }
+
+            let start_icache_epoch = state.icache_epoch;
+            let pbucket = Self::page_bucket(start_pc);
+            let start_page_gen = self.page_gens[pbucket];
+            let mut completed_full = true;
+
             for op_idx in 0..block_len {
                 if elapsed >= max_cycles {
+                    completed_full = false;
                     break;
                 }
                 let op = self.entries[idx].ops[op_idx];
@@ -466,11 +583,24 @@ impl BlockExecutor for DecodedBlockCache {
                     break 'outer;
                 }
                 if stop {
+                    completed_full = false;
                     break;
                 }
             }
+
+            if cached_block
+                && completed_full
+                && state.icache_epoch == start_icache_epoch
+                && self.page_gens[pbucket] == start_page_gen
+            {
+                let slot = &mut self.entries[idx];
+                slot.icache_verified = true;
+                slot.icache_verified_misses = state.icache.misses();
+                slot.icache_verified_epoch = state.icache_epoch;
+            }
         }
 
+        state.cop0.update_irq_line(bus.irq_pending());
         elapsed
     }
 

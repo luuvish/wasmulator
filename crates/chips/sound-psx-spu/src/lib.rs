@@ -933,14 +933,16 @@ impl PsxSpu {
                 }
                 prev_voice_out = voice_out;
 
-                let vl = (i32::from(voice_out) * i32::from(self.voices[v].vol_l.current)) >> 15;
-                let vr = (i32::from(voice_out) * i32::from(self.voices[v].vol_r.current)) >> 15;
-                dry_l += vl;
-                dry_r += vr;
+                if voice_out != 0 {
+                    let vl = (i32::from(voice_out) * i32::from(self.voices[v].vol_l.current)) >> 15;
+                    let vr = (i32::from(voice_out) * i32::from(self.voices[v].vol_r.current)) >> 15;
+                    dry_l += vl;
+                    dry_r += vr;
 
-                if (eon & bit) != 0 {
-                    rev_in_l += vl;
-                    rev_in_r += vr;
+                    if (eon & bit) != 0 {
+                        rev_in_l += vl;
+                        rev_in_r += vr;
+                    }
                 }
             }
         }
@@ -975,15 +977,23 @@ impl PsxSpu {
 
         // 5. Step 22.05 kHz Hardware Reverb Engine (with 39-tap FIR downsample/upsample).
         let master_rev_write = (spucnt & spucnt::REVERB_MASTER_ENABLE) != 0;
-        let mut rev_irq_flag = self.irq_flag;
-        let (rev_out_l, rev_out_r) = {
-            let ram = self.ram.as_mut_slice();
-            let reverb = &mut self.reverb;
-            reverb.tick(rev_in_l_i16, rev_in_r_i16, master_rev_write, ram, |addr| {
-                Self::check_irq_at(spucnt, irq_target, &mut rev_irq_flag, addr);
-            })
-        };
-        self.irq_flag = rev_irq_flag;
+        let irq9_enabled = (spucnt & spucnt::IRQ9_ENABLE) != 0;
+        let (rev_out_l, rev_out_r) =
+            if !master_rev_write && !irq9_enabled && self.reverb.regs == ReverbRegs::default() {
+                self.reverb
+                    .tick_zero_regs(rev_in_l_i16, rev_in_r_i16, &self.ram)
+            } else {
+                let mut rev_irq_flag = self.irq_flag;
+                let out = {
+                    let ram = self.ram.as_mut_slice();
+                    let reverb = &mut self.reverb;
+                    reverb.tick(rev_in_l_i16, rev_in_r_i16, master_rev_write, ram, |addr| {
+                        Self::check_irq_at(spucnt, irq_target, &mut rev_irq_flag, addr);
+                    })
+                };
+                self.irq_flag = rev_irq_flag;
+                out
+            };
 
         // 6. Final Stereo Main Output.
         if (spucnt & spucnt::SPU_ENABLE) == 0 {

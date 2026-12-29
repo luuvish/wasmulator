@@ -15,8 +15,8 @@ use wasmulator_core_api::MemoryBlockStorage;
 use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink, SystemId};
 
 use crate::cli::{
-    collect_all_media_slots, parse_firmware_specs, resolve_gb_color_correction, resolve_system_id,
-    BenchArgs,
+    collect_all_media_slots, parse_firmware_specs, resolve_bool_override,
+    resolve_gb_color_correction, resolve_system_id, BenchArgs,
 };
 use crate::error::CliError;
 #[cfg(feature = "sys-gb")]
@@ -27,7 +27,9 @@ use crate::factory::{build_gba_bench_smoke_rom, gba_media_slots};
 use crate::factory::{build_nds_bench_smoke_rom, nds_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
-use crate::factory::{mount_launch_assets, psp_media_slots, MachineFactory, MachineLaunchConfig};
+use crate::factory::{
+    mount_launch_assets, psp_media_slots, psx_media_slots, MachineFactory, MachineLaunchConfig,
+};
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -84,7 +86,7 @@ pub fn execute_bench(
             args.cassette.as_ref(),
         ],
     )?;
-    let (media_path, extra_media_slots) = collect_all_media_slots(
+    let (media_path, mut extra_media_slots) = collect_all_media_slots(
         system,
         &args.media,
         args.save.as_ref(),
@@ -93,6 +95,24 @@ pub fn execute_bench(
         args.floppy_b.as_ref(),
         args.cassette.as_ref(),
     )?;
+    if let Some(mc0) = args.mc0.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 1) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 1 specified multiple times (conflict with --mc0 '{}')",
+                mc0.display()
+            )));
+        }
+        extra_media_slots.push((1, mc0.clone()));
+    }
+    if let Some(mc1) = args.mc1.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --mc1 '{}')",
+                mc1.display()
+            )));
+        }
+        extra_media_slots.push((2, mc1.clone()));
+    }
     let config = MachineLaunchConfig {
         system,
         media_path,
@@ -117,6 +137,10 @@ pub fn execute_bench(
             args.gb_color_correction,
             args.no_gb_color_correction,
         ),
+        psx_scale: args.psx_scale,
+        psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
+        psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
+        psx_controller: args.psx_controller.clone(),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -275,6 +299,14 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == psp_media_slots::UMD_DISC)
         {
             String::from("psp-synthetic-smoke.elf")
+        } else if system == SystemId::Psx
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == psx_media_slots::DISC)
+        {
+            String::from("psx-synthetic-smoke.psexe")
         } else {
             config.media_display_label()
         }
@@ -379,7 +411,8 @@ mod tests {
         feature = "sys-nds",
         feature = "sys-psp",
         feature = "sys-gba",
-        feature = "sys-gb"
+        feature = "sys-gb",
+        feature = "sys-psx"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -515,6 +548,28 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "gb");
         assert_eq!(report.media, "gb-synthetic-smoke.gb");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-psx")]
+    #[test]
+    fn execute_bench_psx_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("psx")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "psx");
+        assert_eq!(report.media, "psx-synthetic-smoke.psexe");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

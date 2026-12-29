@@ -959,9 +959,13 @@ impl PsxGpu {
         for dy in 0..h {
             let y = (y0 + dy) & (VRAM_HEIGHT - 1);
             let row = y * VRAM_WIDTH;
-            for dx in 0..w {
-                let x = (x0 + dx) & (VRAM_WIDTH - 1);
-                self.vram[row + x] = px15;
+            if x0 + w <= VRAM_WIDTH {
+                self.vram[row + x0..row + x0 + w].fill(px15);
+            } else {
+                let first = VRAM_WIDTH - x0;
+                self.vram[row + x0..row + VRAM_WIDTH].fill(px15);
+                let rem = (w - first).min(VRAM_WIDTH);
+                self.vram[row..row + rem].fill(px15);
             }
         }
         self.tex_page_cache.clear();
@@ -2085,6 +2089,17 @@ impl PsxGpu {
                 row[dst + 2] = b;
                 row[dst + 3] = 255;
             }
+        } else if base_x + usize::from(disp_w) <= VRAM_WIDTH {
+            let src = &self.vram[vrow + base_x..vrow + base_x + usize::from(disp_w)];
+            for (&px, dst) in src.iter().zip(row.chunks_exact_mut(4)) {
+                let r5 = (px & 0x1F) as u8;
+                let g5 = ((px >> 5) & 0x1F) as u8;
+                let b5 = ((px >> 10) & 0x1F) as u8;
+                dst[0] = (r5 << 3) | (r5 >> 2);
+                dst[1] = (g5 << 3) | (g5 >> 2);
+                dst[2] = (b5 << 3) | (b5 >> 2);
+                dst[3] = 255;
+            }
         } else {
             for x in 0..usize::from(disp_w) {
                 let vx = (base_x + x) & (VRAM_WIDTH - 1);
@@ -2254,30 +2269,93 @@ impl PsxGpu {
         }
         let inv_area = 1.0 / area;
 
-        let min_x = (v0.x.min(v1.x).min(v2.x).floor() as i32).max(i32::from(self.reg.draw_area_x1));
-        let max_x = (v0.x.max(v1.x).max(v2.x).ceil() as i32).min(i32::from(self.reg.draw_area_x2));
-        let min_y = (v0.y.min(v1.y).min(v2.y).floor() as i32).max(i32::from(self.reg.draw_area_y1));
-        let max_y = (v0.y.max(v1.y).max(v2.y).ceil() as i32).min(i32::from(self.reg.draw_area_y2));
+        let min_x = (v0.x.min(v1.x).min(v2.x).floor() as i32)
+            .max(i32::from(self.reg.draw_area_x1))
+            .max(0);
+        let max_x = (v0.x.max(v1.x).max(v2.x).ceil() as i32)
+            .min(i32::from(self.reg.draw_area_x2))
+            .min(VRAM_WIDTH as i32 - 1);
+        let min_y = (v0.y.min(v1.y).min(v2.y).floor() as i32)
+            .max(i32::from(self.reg.draw_area_y1))
+            .max(0);
+        let max_y = (v0.y.max(v1.y).max(v2.y).ceil() as i32)
+            .min(i32::from(self.reg.draw_area_y2))
+            .min(VRAM_HEIGHT as i32 - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
 
         let tex_en = textured && (self.reg.gpustat_texpage & (1 << 11)) == 0;
 
-        for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                let cx = px as f32 + 0.5;
+        // Incremental barycentric slopes: w(x+1, y) = w(x, y) + dw_dx.
+        let dw0_dx = (v1.y - v2.y) * inv_area;
+        let dw1_dx = (v2.y - v0.y) * inv_area;
+        let r0 = f32::from(v0.r);
+        let r1 = f32::from(v1.r);
+        let r2 = f32::from(v2.r);
+        let g0 = f32::from(v0.g);
+        let g1 = f32::from(v1.g);
+        let g2 = f32::from(v2.g);
+        let b0 = f32::from(v0.b);
+        let b1 = f32::from(v1.b);
+        let b2 = f32::from(v2.b);
+
+        // Fast path for opaque untextured triangles without mask checking.
+        if !tex_en && !semi && !self.reg.check_mask {
+            let dither_active = dither && self.video_options.dithering;
+            let mask = if self.reg.force_set_mask {
+                0x8000u16
+            } else {
+                0u16
+            };
+            let cx0 = min_x as f32 + 0.5;
+            for py in min_y..=max_y {
                 let cy = py as f32 + 0.5;
-                let w0 = ((v1.x - cx) * (v2.y - cy) - (v2.x - cx) * (v1.y - cy)) * inv_area;
-                let w1 = ((v2.x - cx) * (v0.y - cy) - (v0.x - cx) * (v2.y - cy)) * inv_area;
+                let mut w0 = ((v1.x - cx0) * (v2.y - cy) - (v2.x - cx0) * (v1.y - cy)) * inv_area;
+                let mut w1 = ((v2.x - cx0) * (v0.y - cy) - (v0.x - cx0) * (v2.y - cy)) * inv_area;
+                let row = &mut self.vram[(py as usize) * VRAM_WIDTH..];
+                let dither_row = ((py & 3) << 2) as usize;
+                for px in min_x..=max_x {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                        let mut r = ((w0 * r0 + w1 * r1 + w2 * r2).clamp(0.0, 255.0) + 0.5) as i32;
+                        let mut g = ((w0 * g0 + w1 * g1 + w2 * g2).clamp(0.0, 255.0) + 0.5) as i32;
+                        let mut b = ((w0 * b0 + w1 * b1 + w2 * b2).clamp(0.0, 255.0) + 0.5) as i32;
+                        if dither_active {
+                            let off = PSX_BAYER_4X4[dither_row | (px & 3) as usize];
+                            r = (r + off).clamp(0, 255);
+                            g = (g + off).clamp(0, 255);
+                            b = (b + off).clamp(0, 255);
+                        } else {
+                            r = r.min(255);
+                            g = g.min(255);
+                            b = b.min(255);
+                        }
+                        row[px as usize] = rgb888_to_rgb555(r as u8, g as u8, b as u8) | mask;
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                }
+            }
+            return;
+        }
+
+        let cx0 = min_x as f32 + 0.5;
+        for py in min_y..=max_y {
+            let cy = py as f32 + 0.5;
+            let mut w0 = ((v1.x - cx0) * (v2.y - cy) - (v2.x - cx0) * (v1.y - cy)) * inv_area;
+            let mut w1 = ((v2.x - cx0) * (v0.y - cy) - (v0.x - cx0) * (v2.y - cy)) * inv_area;
+            for px in min_x..=max_x {
                 let w2 = 1.0 - w0 - w1;
                 if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
                     continue;
                 }
 
-                let vr = (w0 * f32::from(v0.r) + w1 * f32::from(v1.r) + w2 * f32::from(v2.r))
-                    .round() as i32;
-                let vg = (w0 * f32::from(v0.g) + w1 * f32::from(v1.g) + w2 * f32::from(v2.g))
-                    .round() as i32;
-                let vb = (w0 * f32::from(v0.b) + w1 * f32::from(v1.b) + w2 * f32::from(v2.b))
-                    .round() as i32;
+                let vr = (w0 * r0 + w1 * r1 + w2 * r2).round() as i32;
+                let vg = (w0 * g0 + w1 * g1 + w2 * g2).round() as i32;
+                let vb = (w0 * b0 + w1 * b1 + w2 * b2).round() as i32;
 
                 if tex_en {
                     let u = (w0 * f32::from(v0.u) + w1 * f32::from(v1.u) + w2 * f32::from(v2.u))
@@ -2286,6 +2364,8 @@ impl PsxGpu {
                         .clamp(0.0, 255.0) as u8;
                     let tex15 = self.sample_vram_texel(u, v, tpage, clut);
                     if tex15 == 0 {
+                        w0 += dw0_dx;
+                        w1 += dw1_dx;
                         continue; // Transparent black discarded
                     }
                     let stp = (tex15 & 0x8000) != 0;
@@ -2302,6 +2382,8 @@ impl PsxGpu {
                 } else {
                     self.sw_put_pixel(px, py, vr, vg, vb, semi, semi_mode, dither, false);
                 }
+                w0 += dw0_dx;
+                w1 += dw1_dx;
             }
         }
     }

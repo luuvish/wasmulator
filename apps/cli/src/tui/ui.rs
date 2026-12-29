@@ -253,6 +253,18 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Psx {
+        let pgxp = if app.psx_pgxp_enabled { " PGXP" } else { "" };
+        let pad = if app.psx_digital_mode { "DIG" } else { "DS" };
+        let rumble_tag = if app.psx_rumble_active { " RUMBLE" } else { "" };
+        Span::styled(
+            format!(
+                " CPU:R3000A [{}|{}x{pgxp}|{pad}{rumble_tag}] ",
+                app.psx_reg_bank_label(),
+                app.psx_resolution_scale.clamp(1, 4)
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -351,11 +363,18 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_psp = sys == SystemId::Psp;
     let is_gba = sys == SystemId::Gba;
     let is_gb = sys == SystemId::Gb;
+    let is_psx = sys == SystemId::Psx;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
             cache.cpu_label,
             app.psp_reg_bank_label()
+        )
+    } else if is_psx {
+        format!(
+            " [2] CPU: {} [{}] [F3=R3000A/COP0/GTE] & Breakpoints ",
+            cache.cpu_label,
+            app.psx_reg_bank_label()
         )
     } else if cache.cpu_count > 1 {
         format!(
@@ -410,7 +429,11 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         let max_cols = usize::from(inner.width).max(32);
         let mut reg_spans = Vec::new();
         let mut col_used = 0usize;
-        let bank = app.psp_reg_bank % 3;
+        let bank = if is_psx {
+            app.psx_reg_bank % 3
+        } else {
+            app.psp_reg_bank % 3
+        };
         let filtered_regs: Vec<&wasmulator_core_api::RegisterEntry> = if is_psp {
             match bank {
                 0 => cache
@@ -437,6 +460,32 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                             || r.name.starts_with("S0")
                             || r.name.starts_with("S1")
                     })
+                    .collect(),
+            }
+        } else if is_psx {
+            match bank {
+                0 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        r.name.starts_with('$') || matches!(r.name.as_ref(), "PC" | "HI" | "LO")
+                    })
+                    .collect(),
+                1 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        r.name.starts_with("COP0_")
+                            || matches!(
+                                r.name.as_ref(),
+                                "PC" | "I_STAT" | "I_MASK" | "GPUSTAT" | "CYC"
+                            )
+                    })
+                    .collect(),
+                _ => cache
+                    .registers
+                    .iter()
+                    .filter(|r| r.name == "PC" || r.name.starts_with("GTE_"))
                     .collect(),
             }
         } else {
@@ -486,6 +535,38 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         lines.push(Line::from(Span::styled(
             format!("Flags: Z:{z} N:{n} H:{h} C:{c} | IME:{ime} IE:${ie:02X} IF:${if_reg:02X}"),
             Style::default().fg(Color::LightCyan),
+        )));
+    }
+
+    if is_psx && app.psx_reg_bank.is_multiple_of(3) {
+        let find_r = |name: &str| {
+            cache
+                .registers
+                .iter()
+                .find(|r| r.name == name)
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "COP0: SR:{:08X} CAUSE:{:08X} EPC:{:08X} IRQ:{:04X}/{:04X}",
+                find_r("COP0_SR"),
+                find_r("COP0_CAUSE"),
+                find_r("COP0_EPC"),
+                find_r("I_STAT") & 0xFFFF,
+                find_r("I_MASK") & 0xFFFF,
+            ),
+            Style::default().fg(Color::LightCyan),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "GTE: SXY2:{:08X} OTZ:{:04X} MAC0:{:08X} FLAG:{:08X}",
+                find_r("GTE_SXY2"),
+                find_r("GTE_OTZ") & 0xFFFF,
+                find_r("GTE_MAC0"),
+                find_r("GTE_FLAG"),
+            ),
+            Style::default().fg(Color::LightGreen),
         )));
     }
 
@@ -570,7 +651,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
-    let addr_w = if is_nds || is_psp || is_gba {
+    let addr_w = if is_nds || is_psp || is_gba || is_psx {
         8
     } else if is_snes && cache.selected_cpu_id != 1 {
         6
@@ -745,6 +826,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_psp = sys == SystemId::Psp;
     let is_gba = sys == SystemId::Gba;
     let is_gb = sys == SystemId::Gb;
+    let is_psx = sys == SystemId::Psx;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -768,6 +850,8 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             .map(|r| r.value)
             .unwrap_or(0);
         format!(" [4] PSP GE 3D / Display / HLE Kernel (VCNT:{vcnt}) ")
+    } else if is_psx {
+        String::from(" [4] PSX GPU VRAM / SPU / CD-ROM / SIO0 ")
     } else if is_gba {
         format!(
             " [4] GBA PPU / VRAM / PAL / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
@@ -792,6 +876,38 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     frame.render_widget(block, area);
 
     let mut lines = Vec::new();
+
+    // PSX GPU VRAM, 24-ch SPU, CD-ROM drive, and SIO0 controller / Memory Card telemetry
+    if is_psx {
+        if let Some(vram) = &app.inspector_cache.psx_vram_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VRAM: {vram}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(spu) = &app.inspector_cache.psx_spu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SPU : {spu}"),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(cd) = &app.inspector_cache.psx_cdrom_summary {
+            lines.push(Line::from(Span::styled(
+                format!("CD  : {cd}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(sio) = &app.inspector_cache.psx_sio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SIO0: {sio}"),
+                Style::default().fg(Color::Cyan),
+            )));
+        }
+    }
 
     // PSP GE 3D, Display, and HLE Kernel telemetry
     if is_psp {
@@ -1158,6 +1274,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_psp = app.machine.descriptor().id == SystemId::Psp;
     let is_gba = app.machine.descriptor().id == SystemId::Gba;
     let is_gb = app.machine.descriptor().id == SystemId::Gb;
+    let is_psx = app.machine.descriptor().id == SystemId::Psx;
     let hints = if app.has_keyboard && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [F12/Alt+H]Hangul/Code [Alt+C]Caps [Pause/Alt+X]Stop [End/Alt+S]Select [Ctrl+C]Quit"
     } else if app.has_keyboard {
@@ -1170,6 +1287,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z/x/a/d/w/e]NDS-Pad [l]Lid [t]Touch [k/K]Mic [F6/L]Layout [F3]ARM9/7 [5-9]BG/OBJ [F5/F9]State [?]Help [q]Quit"
     } else if is_psp {
         " [z=E x=S a=N d=W w=L e=R h=Home H=Hold] [i/j/k/l|S+Arr]Stick [o]Center [F3]GPR/FPU/VFPU [F5/F9]State [?]Help [q]Quit"
+    } else if is_psx {
+        " [z=E x=S a=N d=W w/e=L1/R1 5/6=L2/R2 7/8=L3/R3] [i/j/k/l]Stick [F3]R3K/COP0/GTE [F6]PGXP [F11]Dith [F12]Scale [M]Pad [?]Help"
     } else if is_gba {
         " [z/x/w/e]GBA-Pad [F6]LCD-CC [5-9]BG/OBJ [Space/p]Pause [F5/F9]State [r/R]Rewind [1-4]Panels [?]Help [q]Quit"
     } else if is_gb {
@@ -1209,6 +1328,9 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
   PSP Pad/IO: A=N  X=S  Z=E  D=W  W=L  E=R  Enter=Start  S=Select  h=Home  H=Hold\n\
               i/j/k/l=Analog Pulse  Shift+Arrows=Analog Nudge  o=Center Stick\n\
   PSP Debug : F3/C=Cycle Allegrex Bank (MIPS32 GPR / COP1 FPU / COP2 VFPU)\n\
+  PSX Pad/IO: A=N  X=S  Z=E  D=W  W=L1  E=R1  5=L2  6=R2  7=L3  8=R3  M=DS/Dig\n\
+              i/j/k/l=L-Stick Pulse  Shift+Arrows=L-Stick Nudge  o=Center\n\
+  PSX Debug : F3/C=R3000A/COP0/GTE  F6=PGXP  F11=Dither  F12=Scale(1x-4x)\n\
   GBA Pad   : W=L  E=R  |  F6=Toggle LCD Color Correction  5-9=BG0..BG3/OBJ\n\
   GB / GBC  : F6=Toggle CGB LCD Color Correction  F11=Cycle DMG Palette\n\
   MSX Normal: Arrows/Enter/Space -> MSX Matrix  p/F2=Play/Pause\n\
@@ -1475,6 +1597,30 @@ mod tests {
             assert!(gb_screen.contains("GB/GBC PPU / VRAM / MBC / PAL / OAM"));
             assert!(gb_screen.contains("MBC:ROM"));
             assert!(gb_screen.contains("[z/x/s/Enter]GB-Pad"));
+        }
+
+        #[cfg(feature = "sys-psx")]
+        {
+            let psx_m = wasmulator_psx::PsxMachine::new();
+            let mut psx_app = TuiApp::new(
+                Box::new(psx_m),
+                String::from("psx-synthetic-smoke.psexe"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            psx_app.step_frame().unwrap();
+            let psx_screen = render_screen(&psx_app);
+            assert!(psx_screen.contains("CPU: MIPS R3000A [R3000A]"));
+            assert!(psx_screen.contains("COP0: SR:"));
+            assert!(psx_screen.contains("GTE: SXY2:"));
+            assert!(psx_screen.contains("OTZ:"));
+            assert!(psx_screen.contains("PSX GPU VRAM / SPU / CD-ROM / SIO0"));
+            assert!(psx_screen.contains("VRAM: Disp:320x240"));
+            assert!(psx_screen.contains("SPU : Voices:"));
+            assert!(psx_screen.contains("CD  : Tray:"));
+            assert!(psx_screen.contains("SIO0: Pad:"));
         }
     }
 }

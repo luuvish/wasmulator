@@ -556,6 +556,23 @@ impl ICache {
         self.misses
     }
 
+    /// Record `n` verified I-Cache hits (used by [`crate::DecodedBlockCache`] when a block's
+    /// cached words are provably resident in the hardware I-Cache).
+    #[inline(always)]
+    pub(crate) fn add_hits(&mut self, n: u64) {
+        self.hits = self.hits.wrapping_add(n);
+    }
+
+    /// Fast single-word hit check for verifying a line has not been invalidated directly.
+    #[inline(always)]
+    pub(crate) const fn is_hit_fast(&self, vaddr: u32) -> bool {
+        let phys = virtual_to_physical(vaddr);
+        let tag = phys & 0xFFFF_F000;
+        let line_idx = ((phys >> 4) & 0xFF) as usize;
+        let word_idx = ((phys >> 2) & 0x3) as usize;
+        self.line(line_idx).is_hit(tag, word_idx)
+    }
+
     /// Inspect cache line `index` (`0..256`).
     #[inline]
     pub const fn line(&self, index: usize) -> &ICacheLine {
@@ -860,6 +877,24 @@ impl R3000aState {
         self.branch_taken = false;
     }
 
+    /// Enter `ExceptionCode::Interrupt` immediately, flushing any pending load-delay slot
+    /// and advancing 1 cycle.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_interrupt(&mut self) {
+        self.flush_load_delay();
+        let ctx = ExceptionContext {
+            fault_pc: self.pc,
+            in_delay_slot: self.in_delay_slot,
+            branch_taken: self.branch_taken,
+            jumpdest: self.next_pc,
+            ce: 0,
+            is_debug_break: false,
+        };
+        self.raise_exception(ExceptionCode::Interrupt, ctx);
+        self.advance_cycles(1);
+    }
+
     /// Check and service any pending unmasked software or external hardware interrupt.
     ///
     /// Synchronizes `CAUSE.IP2` with `bus.irq_pending()`. If an interrupt is taken,
@@ -871,17 +906,7 @@ impl R3000aState {
         let irq = bus.irq_pending();
         self.cop0.update_irq_line(irq);
         if self.cop0.interrupt_pending(irq) {
-            self.flush_load_delay();
-            let ctx = ExceptionContext {
-                fault_pc: self.pc,
-                in_delay_slot: self.in_delay_slot,
-                branch_taken: self.branch_taken,
-                jumpdest: self.next_pc,
-                ce: 0,
-                is_debug_break: false,
-            };
-            self.raise_exception(ExceptionCode::Interrupt, ctx);
-            self.advance_cycles(1);
+            self.take_interrupt();
             true
         } else {
             false
