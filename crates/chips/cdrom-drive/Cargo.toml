@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+
+[workspace]
+
+[package]
+name = "wasmulator-cdrom-drive"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["wasmulator contributors"]
+description = "Clean-room shared optical CD-ROM / GD-ROM / CHD v4-v5 / ISO9660 / XA-ADPCM drive crate for wasmulator"
+
+[features]
+default = ["std"]
+std = ["wasmulator-core-api/std", "serde/std"]
+
+[dependencies]
+wasmulator-core-api = { path = "../../core-api", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
