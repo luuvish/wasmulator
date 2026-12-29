@@ -820,15 +820,28 @@ impl NdsGx3d {
         s
     }
 
-    /// Writes `GXSTAT` (`$0400_0600`, bit 15 clears matrix stack error flag, bits 30..31 set IRQ mode).
-    pub fn write_gxstat(&mut self, val: u32) {
-        self.gxstat_irq_mode = ((val >> 30) & 3) as u8;
+    /// Writes `GXSTAT` low halfword (`$0400_0600`, bit 15 clears matrix stack error & pointers).
+    #[inline]
+    pub fn write_gxstat_lo(&mut self, val: u16) {
         if (val & (1 << 15)) != 0 {
             self.mtx_stack_error = false;
             self.proj_stack_ptr = 0;
             self.pos_stack_ptr = 0;
             self.tex_stack_ptr = 0;
         }
+    }
+
+    /// Writes `GXSTAT` high halfword (`$0400_0602`, bits 14..15 set FIFO IRQ mode).
+    #[inline]
+    pub fn write_gxstat_hi(&mut self, val: u16) {
+        self.gxstat_irq_mode = ((val >> 14) & 3) as u8;
+    }
+
+    /// Writes `GXSTAT` (`$0400_0600`, bit 15 clears matrix stack error flag, bits 30..31 set IRQ mode).
+    #[inline]
+    pub fn write_gxstat(&mut self, val: u32) {
+        self.write_gxstat_lo(val as u16);
+        self.write_gxstat_hi((val >> 16) as u16);
     }
 
     /// Returns `true` when `GXSTAT` FIFO IRQ condition is currently met (`1 = < half`, `2 = empty`).
@@ -905,7 +918,7 @@ impl NdsGx3d {
         }
     }
 
-    /// Writes 16-bit ARM9 GX MMIO register (`offset = addr & 0xFFF`, `0x320..=0x3BF`).
+    /// Writes 16-bit ARM9 GX MMIO register (`offset = addr & 0xFFF`, `0x320..=0x3BF`, `0x600..=0x603`).
     pub fn write_mmio16(&mut self, offset: u32, val: u16) {
         let off = offset & 0xFFE;
         match off {
@@ -936,6 +949,8 @@ impl NdsGx3d {
                 let i = ((off - 0x380) >> 1) as usize;
                 self.toon_table[i] = val & 0x7FFF;
             }
+            0x600 => self.write_gxstat_lo(val),
+            0x602 => self.write_gxstat_hi(val),
             _ => {}
         }
     }
