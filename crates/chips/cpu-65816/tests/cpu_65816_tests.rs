@@ -1465,9 +1465,19 @@ fn serde_roundtrip_cpu_and_trace() {
 // ============================================================================
 
 /// Fast flat 16 MiB RAM bus reused across all vectors in a `SingleStepTests/65816` JSON file.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FlatCycleKind {
+    Opcode,
+    Read,
+    Write,
+    Vector,
+    Idle,
+}
+
 struct Flat24Bus {
     ram: Vec<u8>,
     dirty: Vec<u32>,
+    cycles: Vec<(FlatCycleKind, u32, u8)>,
 }
 
 impl Flat24Bus {
@@ -1475,6 +1485,7 @@ impl Flat24Bus {
         Self {
             ram: vec![0u8; 1 << 24],
             dirty: Vec::with_capacity(64),
+            cycles: Vec::with_capacity(16),
         }
     }
 
@@ -1488,22 +1499,45 @@ impl Flat24Bus {
         for addr in self.dirty.drain(..) {
             self.ram[addr as usize] = 0;
         }
+        self.cycles.clear();
     }
 }
 
 impl Bus65816 for Flat24Bus {
     fn read(&mut self, addr: u32) -> u8 {
-        self.ram[(addr & 0x00FF_FFFF) as usize]
+        let a = addr & 0x00FF_FFFF;
+        let v = self.ram[a as usize];
+        self.cycles.push((FlatCycleKind::Read, a, v));
+        v
     }
 
     fn write(&mut self, addr: u32, val: u8) {
         let a = addr & 0x00FF_FFFF;
         self.ram[a as usize] = val;
         self.dirty.push(a);
+        self.cycles.push((FlatCycleKind::Write, a, val));
     }
 
     fn peek(&self, addr: u32) -> u8 {
         self.ram[(addr & 0x00FF_FFFF) as usize]
+    }
+
+    fn idle(&mut self) {
+        self.cycles.push((FlatCycleKind::Idle, 0, 0));
+    }
+
+    fn read_opcode(&mut self, addr: u32) -> u8 {
+        let a = addr & 0x00FF_FFFF;
+        let v = self.ram[a as usize];
+        self.cycles.push((FlatCycleKind::Opcode, a, v));
+        v
+    }
+
+    fn read_vector(&mut self, addr: u32) -> u8 {
+        let a = addr & 0x00FF_FFFF;
+        let v = self.ram[a as usize];
+        self.cycles.push((FlatCycleKind::Vector, a, v));
+        v
     }
 }
 
@@ -1535,11 +1569,16 @@ fn field_u32(obj: &serde_json::Value, key: &str) -> u32 {
         .unwrap_or_else(|| panic!("missing integer field `{key}`")) as u32
 }
 
-fn run_single_step_65816_json(json_text: &str, bus: &mut Flat24Bus, max_cases: usize) -> usize {
+fn run_single_step_65816_json(
+    json_text: &str,
+    bus: &mut Flat24Bus,
+    max_cases: usize,
+) -> (usize, usize) {
     let root: serde_json::Value =
         serde_json::from_str(json_text).expect("parse SingleStepTests/65816 JSON");
     let cases = root.as_array().expect("root must be JSON array");
     let mut ran = 0usize;
+    let mut verified_cycles = 0usize;
 
     for case in cases.iter().take(max_cases) {
         let name = case
@@ -1573,6 +1612,7 @@ fn run_single_step_65816_json(json_text: &str, bus: &mut Flat24Bus, max_cases: u
         let mut cpu = Cpu65816::new();
         let init_pc = field_u32(init, "pc") as u16;
         let init_pbr = field_u32(init, "pbr") as u8;
+        let init_e = field_u32(init, "e") != 0;
         cpu.set_pc(init_pc);
         cpu.set_s(field_u32(init, "s") as u16);
         cpu.set_p(field_u32(init, "p") as u8);
@@ -1582,7 +1622,11 @@ fn run_single_step_65816_json(json_text: &str, bus: &mut Flat24Bus, max_cases: u
         cpu.set_dbr(field_u32(init, "dbr") as u8);
         cpu.set_d(field_u32(init, "d") as u16);
         cpu.set_pbr(init_pbr);
-        cpu.set_emulation(field_u32(init, "e") != 0);
+        // Set `E` last so entering emulation mode enforces WDC 65C816 hardware invariants
+        // (`SH = 0x01`, `XH = YH = 0`, `P |= M | X`). Upstream `SingleStepTests/65816` `.e.json`
+        // vectors record an unmasked pre-emulation `initial.s` high byte even though the physical
+        // W65C816S executes with `SH = 0x01`.
+        cpu.set_emulation(init_e);
 
         let init_ram = init
             .get("ram")
@@ -1611,6 +1655,44 @@ fn run_single_step_65816_json(json_text: &str, bus: &mut Flat24Bus, max_cases: u
             expected_cycles.len(),
             "cycle count mismatch on {name}"
         );
+        assert_eq!(
+            bus.cycles.len(),
+            expected_cycles.len(),
+            "bus cycle log length mismatch on {name}"
+        );
+        for (i, (&actual, exp)) in bus.cycles.iter().zip(expected_cycles.iter()).enumerate() {
+            let arr = exp.as_array().expect("cycle entry must be array");
+            let pins = arr[2].as_str().expect("cycle pin string");
+            assert!(pins.len() >= 4, "short pin string `{pins}` on {name}");
+            let exp_kind = match &pins[0..4] {
+                "---r" => FlatCycleKind::Idle,
+                "dp-r" => FlatCycleKind::Opcode,
+                "d-vr" => FlatCycleKind::Vector,
+                "d--w" => FlatCycleKind::Write,
+                "-p-r" | "d--r" => FlatCycleKind::Read,
+                other => panic!("unexpected bus pin pattern `{other}` on {name} cycle {i}"),
+            };
+            assert_eq!(
+                actual.0, exp_kind,
+                "bus cycle kind mismatch on {name} cycle {i} (pins={pins})"
+            );
+            if exp_kind != FlatCycleKind::Idle {
+                let exp_addr = arr[0].as_u64().expect("non-idle cycle addr") as u32 & 0x00FF_FFFF;
+                assert_eq!(
+                    actual.1, exp_addr,
+                    "bus cycle addr mismatch on {name} cycle {i}: actual={:#08X} expected={exp_addr:#08X}",
+                    actual.1
+                );
+                if let Some(exp_val) = arr[1].as_u64() {
+                    assert_eq!(
+                        actual.2, exp_val as u8,
+                        "bus cycle data mismatch on {name} cycle {i}: actual={:#04X} expected={:#04X}",
+                        actual.2, exp_val as u8
+                    );
+                }
+            }
+        }
+        verified_cycles += total_cycles;
         assert_eq!(
             cpu.pc(),
             field_u32(fin, "pc") as u16,
@@ -1662,15 +1744,59 @@ fn run_single_step_65816_json(json_text: &str, bus: &mut Flat24Bus, max_cases: u
         ran += 1;
     }
 
-    ran
+    (ran, verified_cycles)
+}
+
+#[test]
+fn set_emulation_enforces_hardware_invariants_without_disturbing_native_setup() {
+    let mut cpu = Cpu65816::new();
+    // Native setup may set registers in any order before clearing E.
+    cpu.set_x(0x1234);
+    cpu.set_y(0x5678);
+    cpu.set_s(0x36DB);
+    cpu.set_p(0x00);
+    cpu.set_emulation(false);
+    assert!(!cpu.emulation());
+    assert_eq!(cpu.x(), 0x1234);
+    assert_eq!(cpu.y(), 0x5678);
+    assert_eq!(cpu.s(), 0x36DB);
+    assert_eq!(cpu.p(), 0x00);
+
+    // Entering emulation mode clamps SH=$01, XH=YH=$00, and forces M=1/X=1.
+    cpu.set_emulation(true);
+    assert!(cpu.emulation());
+    assert_eq!(cpu.x(), 0x0034);
+    assert_eq!(cpu.y(), 0x0078);
+    assert_eq!(cpu.s(), 0x01DB);
+    assert_eq!(cpu.p(), flags::M | flags::X);
 }
 
 #[test]
 fn single_step_65816_json_parser_self_test() {
     // Embedded clean-room synthetic vectors matching SingleStepTests/65816 JSON schema
     // across both emulation (`e: 1`) and native (`e: 0`) modes, including `null` values
-    // in `cycles` entries and a 2-byte `MVN` block move.
+    // in `cycles` entries, an unmasked emulation `initial.s` (`0x36DB` -> `0x01DB`),
+    // and a 2-byte `MVN` block move.
     let sample_json = r#"[
+      {
+        "name": "03 emulation stack-relative with unmasked initial s synthetic",
+        "initial": {
+          "pc": 12288, "s": 14043, "p": 50, "a": 4613, "x": 16, "y": 32,
+          "dbr": 2, "d": 512, "pbr": 1, "e": 1,
+          "ram": [[77824, 3], [77825, 255], [730, 160]]
+        },
+        "final": {
+          "pc": 12290, "s": 475, "p": 176, "a": 4773, "x": 16, "y": 32,
+          "dbr": 2, "d": 512, "pbr": 1, "e": 1,
+          "ram": [[77824, 3], [77825, 255], [730, 160]]
+        },
+        "cycles": [
+          [77824, 3, "dp-remx-"],
+          [77825, 255, "-p-remx-"],
+          [77825, null, "---remx-"],
+          [730, 160, "d--remx-"]
+        ]
+      },
       {
         "name": "b5 emulation dp,x wrap synthetic",
         "initial": {
@@ -1730,8 +1856,9 @@ fn single_step_65816_json_parser_self_test() {
     ]"#;
 
     let mut bus = Flat24Bus::new();
-    let count = run_single_step_65816_json(sample_json, &mut bus, 100);
-    assert_eq!(count, 3);
+    let (count, cycles) = run_single_step_65816_json(sample_json, &mut bus, 100);
+    assert_eq!(count, 4);
+    assert_eq!(cycles, 25);
 }
 
 #[test]
@@ -1760,11 +1887,16 @@ fn single_step_tests_65816_if_present() {
     let mut bus = Flat24Bus::new();
     let file_count = entries.len();
     let mut total_cases = 0usize;
+    let mut total_cycles = 0usize;
     for path in entries {
         let text = std::fs::read_to_string(&path).expect("read SingleStepTests/65816 JSON file");
-        total_cases += run_single_step_65816_json(&text, &mut bus, usize::MAX);
+        let (cases, cycles) = run_single_step_65816_json(&text, &mut bus, usize::MAX);
+        total_cases += cases;
+        total_cycles += cycles;
     }
-    println!("SingleStepTests/65816: passed {total_cases} vectors across {file_count} files");
+    println!(
+        "SingleStepTests/65816: passed {total_cases} vectors ({total_cycles} verified bus cycles) across {file_count} files"
+    );
     assert!(
         total_cases > 0,
         "SingleStepTests/65816 directory contained no test vectors"
