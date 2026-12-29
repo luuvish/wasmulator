@@ -4,13 +4,13 @@
 
 Emulator cores execute synchronously inside `Machine::run_frame()`. All storage access inside Rust cores is therefore **100% synchronous** through `BlockStorage`:
 
-| Media Class | Size Threshold | Examples | Web Worker Backing | CLI Backing |
+| Media Class | Size Threshold | Examples | Web Worker Backing | CLI / Local Native Bridge Backing |
 | --- | --- | --- | --- | --- |
-| **Small Read-Only** | ≤ 64 MiB | NES, MSX ROM/CAS, SNES, small NDS | In-memory `Vec<u8>` | `Vec<u8>` / `memmap` |
-| **Small Read-Write** | ≤ 16 MiB | Battery SRAM/Flash/EEPROM/FRAM/NVRAM, Floppies (`.dsk`, `.d88`, `.xdf`, `.fdi`, `.img`/`.ima`, `.d64`/`.g64`, `.adf`) | Dirty-tracked RAM buffer + debounced flush to OPFS `FileSystemSyncAccessHandle` | Local save / disk file |
-| **Large Read-Only** | > 64 MiB (up to 1.8 GiB) | Large NDS & Neo Geo ROMs, PSP UMD `.iso`/`.cso`, PS1/PCE-CD/Dreamcast/Saturn/DOS/FM Towns `.cue/.bin`/`.gdi`/`.chd` | **Default: Worker `FileReaderSync` (instant drop-in, 0s copy, saves quota)**; optional user **"Pin to OPFS Library"** (`FileSystemSyncAccessHandle`) + **64 KiB Rust LRU Cache** | `std::fs::File` + 64 KiB LRU Cache |
+| **Small Read-Only** | ≤ 64 MiB | NES, MSX ROM/CAS, SNES, small NDS, 32X | In-memory `Vec<u8>` | `Vec<u8>` / `memmap` |
+| **Small Read-Write** | ≤ 16 MiB | Battery SRAM/Flash/EEPROM/FRAM/NVRAM, Floppies (`.dsk`, `.d88`, `.xdf`, `.fdi`, `.img`/`.ima`, `.d64`/`.g64`, `.adf`), Mega-CD Backup RAM | Dirty-tracked RAM buffer + debounced flush to OPFS `FileSystemSyncAccessHandle` | Local save / disk file |
+| **Large Read-Only** | > 64 MiB (up to 4.7+ GiB) | Large NDS & Neo Geo ROMs, PSP UMD `.iso`/`.cso`, PS1/PCE-CD/Dreamcast/Saturn/Mega-CD/DOS/FM Towns `.cue/.bin`/`.gdi`/`.chd`, Wave 3 multi-GiB discs & cards (3DS decrypted `.3ds/.cci/.cxi/.3dsx`, GameCube `.iso/.gcm/.rvz/.ciso/.dol`, PS2 DVD/CD `.iso/.chd/.cso`, Vita decrypted `.vpk`/`.self`) | **Default: Worker `FileReaderSync` (instant drop-in, 0s copy, saves quota)**; optional user **"Pin to OPFS Library"** (`FileSystemSyncAccessHandle`) + **64 KiB Rust LRU Cache** | **0-copy `std::fs::File`** + 64 KiB LRU Cache (instant seeks on multi-GiB DVDs/images) |
 | **Large Read-Write (CoW Overlay)** | > 64 MiB (up to 2 GiB) | Sharp X68000/X68030 SASI/SCSI HDD (`.hdf`/`.hds`), NEC PC-9801/PC-9821 IDE/SASI HDD (`.hdi`/`.nhd`), IBM PC/MS-DOS IDE HDD (`.img`/`.vhd`), Fujitsu FM Towns SCSI HDD (`.hdi`/`.hd0`), Commodore Amiga IDE/SCSI HDD (`.hdf`) | **Immutable original image (`FileReaderSync` or pinned OPFS) + sparse Copy-on-Write OPFS block overlay** persisting only modified 4 KiB / 64 KiB blocks (debounced flush, zero full-image duplication) | Read-only base file + sidecar CoW overlay file (or opt-in direct R/W) |
-| **Virtual Filesystem** | Dynamic | PSP Memory Stick (`ms0:/`), PS1 Memory Cards, Dreamcast VMU | OPFS directory tree via Worker `FileSystemSyncAccessHandle` | Local sandbox directory |
+| **Virtual Filesystem** | Dynamic | PSP Memory Stick (`ms0:/`), PS1/PS2/GameCube Memory Cards, Dreamcast VMU, 3DS SDMC, PS Vita `ux0:` | OPFS directory tree via Worker `FileSystemSyncAccessHandle` | Local host sandbox / configured save directory |
 
 ### Default Web Media UX & OPFS Persistence Rules
 1. **Zero-Wait Play**: Dropping a 1.5 GB PSP ISO starts immediately via Worker `FileReaderSync` without copying 1.5 GB into browser storage.
@@ -24,9 +24,14 @@ Emulator cores execute synchronously inside `Machine::run_frame()`. All storage 
   - Tabs coordinate active OPFS handles over a **`BroadcastChannel("wasmulator-opfs-locks")`** lease protocol (plus catching `NoModificationAllowedError` as a hard fallback).
   - If a lock conflict occurs, the secondary tab displays a clear non-destructive **Read-Only / Lock Conflict Banner** (never silently overwriting or discarding saves) and offers a button to claim the lock once the other tab closes.
 
+### Dual Media Source on Local Native Bridge (Phase 5.5+)
+When `apps/web` is paired with the optional **Local Native Bridge** (`wasmulator bridge` or `@wasmulator/bridge`; see [`06-local-native-bridge.md`](06-local-native-bridge.md)), `crates/bridge-core` exposes a **Dual Media Source** behind the same synchronous `BlockStorage` contract:
+1. **0-Copy Native Host Files (`std::fs::File`)**: Media located in user-configured local ROM/disc and save directories opens directly via OS file descriptors — providing instant random-access seeking across **4.7 GiB PS2 DVDs** and **1–4 GiB 3DS / GameCube / PS Vita images**, direct host persistence for Memory Cards / SDMC / `ux0:` / SaveStates, and zero browser OPFS quota pressure.
+2. **Browser Drag-and-Drop Fallback**: Dragging a local file into the browser window continues working seamlessly — streaming requested 64 KiB blocks to the bridge over `BridgeProtocol v1` (cached in the bridge's LRU cache) or falling back cleanly to pure in-browser `wasm32` execution when no bridge is attached.
+
 ### Rust LRU Block Cache, CSO/CHD Optical Layer & CoW HDD Overlay (`runtime-common` / `cdrom-drive`)
 - **Block Size**: `64 KiB` (32 × 2048-byte ISO9660 sectors).
-- **Default Cache Size**: `16 MiB` (256 blocks) in WASM; configurable up to `64 MiB` in CLI.
+- **Default Cache Size**: `16 MiB` (256 blocks) in WASM; configurable up to `64–128 MiB` in CLI and 64-bit Local Native Bridge.
 - **CSO & CHD Support (100% MIT / Apache-2.0 Pure Rust)**:
   - `CsoBlockStorage<S: BlockStorage>` wraps any `BlockStorage`, parses the CSO header/index once, decompresses requested blocks using MIT/Apache-2.0 `miniz_oxide`, and populates the shared LRU cache transparently.
   - `cdrom-drive` (Phase 8+) adds pure-Rust MIT/Apache-2.0 **`.chd`** (MAME Compressed Hunks of Data — LZMA/Zlib/Zstd/FLAC/Huffman hunks) and `.cue/.bin`/`.gdi` track/CD-DA/XA streaming over the same synchronous `BlockStorage` + LRU pipeline.
@@ -45,7 +50,7 @@ Offset  Size   Field
 0       4      Magic bytes: b"WMLT" (0x57, 0x4D, 0x4C, 0x54)
 4       2      Container format version (u16 LE, currently 1)
 6       2      Flags (u16 LE: bit 0 = LZ4 compressed payload)
-8       2      SystemId (u16 LE: 1..=5 v1, 6..=29 reserved Post-v1)
+8       2      SystemId (u16 LE: 1..=5 v1, 6..=35 reserved Post-v1)
 10      2      System schema version (u16 LE)
 12      4      Uncompressed payload length (u32 LE)
 16      4      Payload CRC32C checksum (u32 LE, verified before load)
@@ -54,7 +59,7 @@ Offset  Size   Field
 ```
 
 ### Guest-Only Scope, Latency Target & Schema Compatibility Policy
-- **Pure Guest State Only**: SaveStates serialize strictly deterministic emulated hardware/HLE state. Host-side GPU texture caches, virtual RTT allocations, and CPU decoded IR / WASM-JIT block caches are **never serialized** and are rebuilt transparently on load.
+- **Pure Guest State Only**: SaveStates serialize strictly deterministic emulated hardware/HLE state. Host-side GPU texture caches, virtual RTT allocations, host `wgpu` shader caches, and CPU decoded IR / WASM-JIT / Cranelift native JIT block caches are **never serialized** and are rebuilt transparently on load.
 - **Latency Target**: **≤ 50 ms** for both `save_state()` and `load_state()` even on 32–64 MiB PSP states (using `lz4_flex` MIT).
 - **Schema Versioning Policy**:
   - **Pre-v1.0 (`v0.x` development through Phase 5)**: Schema version mismatches are **rejected cleanly** with an explicit user message (no migration maintenance burden during rapid core development).
@@ -70,7 +75,10 @@ Real-time Rewind is a **mandatory v1 feature for all 5 systems**, engineered to 
   - **8/16-bit Systems (NES, MSX, SNES)**: Snapshot stride = **1 frame** (full guest state is tiny, ~4–256 KiB; XOR delta against prior snapshot + `lz4` takes `< 0.15 ms`).
   - **High-RAM Systems (NDS 4 MiB / PSP 32–64 MiB)**: Snapshot stride = **4–10 frames** (configurable per system). Rather than scanning all 32–64 MiB every keyframe, `Machine::take_dirty_pages()` reads the Fastmem 4 KiB write-watch bitset so the Rewind engine XOR-deltas and `lz4`-compresses **only modified 4 KiB pages** (`< 0.8 ms` per keyframe).
   - When rewinding smoothly frame-by-frame between 4–10-frame keyframes, the engine restores the prior keyframe and micro-replays the intermediate recorded `InputFrame`s headlessly (skipping video presentation for skipped sub-frames).
-- **Bounded Memory Cap**: Fixed ring buffer defaulting to **64 MiB** (user-adjustable and toggleable On/Off in Web UI; oldest frames evict cleanly in FIFO order).
+- **Bounded Memory Cap**: Fixed ring buffer defaulting to **64 MiB** in `wasm32` (user-adjustable and toggleable On/Off in Web UI; oldest frames evict cleanly in FIFO order).
+- **Wave 3 High-RAM Rewind Policy (Phase 22–25)**:
+  - **64-bit Local Native Bridge (`crates/bridge-core`)**: Uses a configurable **256–512 MiB** ring buffer cap with Dirty-Page XOR + `lz4` keyframes (`4–10` frame stride), supporting smooth rewind on high-RAM Wave 3 targets (3DS 128–256 MiB FCRAM, GameCube 24 MiB Main + 16 MiB ARAM, PS2 32 MiB EE + 4 MiB GS, PS Vita 512 MiB Main + 128 MiB VRAM).
+  - **In-Browser `wasm32` Mode**: Strictly bounded by the 64 MiB browser cap to avoid tab OOM within 32-bit WASM address space. Rewind is **opt-in** on 3DS, GameCube, and PS2, and **default Off** (`default_rewind_stride = 0`) on high-RAM targets such as **PS Vita** (`512 MiB` Main RAM + `128 MiB` VRAM) in `wasm32` to prevent browser tab OOM crashes.
 
 ---
 
@@ -85,7 +93,7 @@ Offset  Size   Field
 0       4      Magic bytes: b"WMOV" (0x57, 0x4D, 0x4F, 0x56)
 4       2      Format version (u16 LE: 1 = legacy 64B InputFrame, 2 = canonical 128B 4P InputFrame from Phase 4.5+)
 6       2      Flags (u16 LE: bit 0 = embeds initial .wstate, bit 1 = active cheats present)
-8       2      SystemId (u16 LE: 1..=5 v1, 6..=29 reserved Post-v1)
+8       2      SystemId (u16 LE: 1..=5 v1, 6..=35 reserved Post-v1)
 10      2      Reserved (0)
 12      32     Media fingerprint (SHA-256)
 44      32     Firmware fingerprint (SHA-256, all zeros if HLE/none)

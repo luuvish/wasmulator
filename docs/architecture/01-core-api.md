@@ -1,6 +1,6 @@
 # Core Platform API Specification (`crates/core-api`)
 
-`crates/core-api` defines the narrow, stable Rust contract between every emulated system (`sys-*`) and every host (`apps/web`, `apps/cli`). It is `no_std + alloc` compatible and has zero OS, browser, or GPU crate dependencies.
+`crates/core-api` defines the narrow, stable Rust contract between every emulated system (`sys-*`) and every host (`apps/web`, `apps/cli`, `crates/bridge-core`, `apps/bridge-node`). It is `no_std + alloc` compatible and has zero OS, browser, or GPU crate dependencies.
 
 ---
 
@@ -20,15 +20,18 @@ pub enum SystemId {
     Snes = 3,
     Nds = 4,
     Psp = 5,
-    // Post-v1 Expansion Roadmap (Phase 6–21) — reserved wire discriminants,
+    // Post-v1 Expansion Roadmap (Phase 6–25) — reserved wire discriminants (6..=35),
     // activated per phase under the Strict Single Phase Gate:
     // Wave 1 (Phase 6–15):
     // Gba = 6,     Gb = 7,       Psx = 8,    Pce = 9,     Pc88 = 10,
     // Md = 11,     Sms = 12,     X68k = 13,  Pc98 = 14,   N64 = 15,  Dc = 16,
-    // Wave 2 (Phase 16–21):
+    // Wave 2 (Phase 16–21, incl. promoted 32X [P16] & Mega-CD [P19]):
     // Saturn = 17, Neogeo = 18,  Cps = 19,   Ws = 20,     Ngp = 21,  Vb = 22,
     // Dos = 23,    Fmtowns = 24, C64 = 25,   Amiga = 26,  Coleco = 27,
-    // Atari = 28,  Lynx = 29
+    // Atari = 28,  Lynx = 29,    S32x = 30 /* "32x" [P16] */, Mcd = 31 /* "mcd" [P19] */,
+    // Wave 3 Next-Gen 3D (Phase 22–25):
+    // N3ds = 32 /* "3ds" [P22] */, Gc = 33 /* "gc" [P23] */,
+    // Ps2 = 34  /* "ps2" [P24] */, Vita = 35 /* "vita" [P25] */
 }
 
 pub struct SystemDescriptor {
@@ -42,21 +45,21 @@ pub struct SystemDescriptor {
     pub firmware_slots: &'static [FirmwareSlotDescriptor],
     pub supports_gpu_3d: bool,
     pub supports_save_state: bool,
-    pub default_rewind_stride: u8,        // 1 for NES/MSX/SNES, 4..=10 for NDS/PSP
+    pub default_rewind_stride: u8,        // 1 for 8/16-bit, 4..=10 for NDS/PSP/3D, 0 = default Off in wasm32 (high-RAM Wave 3 e.g. Vita)
 }
 
 pub struct DisplayDescriptor {
-    pub id: u8,                           // 0 = primary, 1 = secondary (NDS bottom screen or Dreamcast VMU 48x32 LCD)
+    pub id: u8,                           // 0 = primary, 1 = secondary (NDS/3DS bottom screen or Dreamcast VMU 48x32 LCD)
     pub max_width: u16,
     pub max_height: u16,
     pub par_num: u16,                     // Pixel Aspect Ratio numerator (e.g. 8 for NTSC 8:7)
     pub par_den: u16,                     // Pixel Aspect Ratio denominator (e.g. 7)
     pub aspect_num: u16,                  // Display Aspect Ratio (e.g. 4:3, 16:9)
     pub aspect_den: u16,
-    pub touch_capable: bool,              // true for NDS bottom screen
+    pub touch_capable: bool,              // true for NDS/3DS bottom screen and PS Vita touch display
     // Presentation metadata (host-handled rotation & stereo modes, introduced as needed):
     // - TATE / vertical screen rotation (90°/270°): supported by `cps`, `ws` (dynamic H↔V), and `lynx` (Normal/±90°)
-    // - Stereoscopic dual-eye presentation: supported by `vb` (2D Monochrome Red/Grayscale, Red/Cyan Anaglyph 3D, Side-by-Side 3D)
+    // - Stereoscopic dual-eye presentation: supported by `vb` (2D Red/Gray, Red/Cyan Anaglyph, SBS) and optionally `3ds`
 }
 ```
 
@@ -115,8 +118,8 @@ pub trait Machine {
 
 Given identical media, firmware, configuration, and `InputFrame` sequence (with cheats disabled or identical cheat tables):
 
-1. **2D Systems (NES, MSX, SNES, and all Post-v1 2D systems)**: `run_frame()` **must** produce **bit-identical** `VideoSurface` pixels, 48 kHz `AudioSink` samples, and `SaveState` bytes across native CLI (`x86_64` / `aarch64`) and `wasm32-unknown-unknown + simd128`.
-2. **3D Systems (NDS, PSP, PS1, N64, Dreamcast, Sega Saturn)**: `run_frame()` **must** produce **bit-identical** guest CPU/RAM state, 48 kHz `AudioSink` samples, `SaveState` bytes, and **`GpuCommandBuffer` binary command streams** across CLI and WASM. Because host GPU drivers (WebGPU Metal/Vulkan/D3D12 and WebGL2) differ slightly in sub-pixel rasterization tie-breaking, rendered 3D framebuffers are verified via perceptual PSNR / max-channel delta tolerances (`docs/architecture/04-verification-and-oracle.md`).
+1. **2D Systems (NES, MSX, SNES, and all Post-v1 2D systems incl. Sega 32X & Mega-CD)**: `run_frame()` **must** produce **bit-identical** `VideoSurface` pixels, 48 kHz `AudioSink` samples, and `SaveState` bytes across native CLI / Local Native Bridge (`x86_64` / `aarch64`) and `wasm32-unknown-unknown + simd128`.
+2. **3D Systems (NDS, PSP, PS1, N64, Dreamcast, Sega Saturn, Nintendo 3DS, GameCube, PS2, PS Vita)**: `run_frame()` **must** produce **bit-identical** guest CPU/RAM state, 48 kHz `AudioSink` samples, `SaveState` bytes, and **`GpuCommandBuffer` binary command streams** across native CLI / Local Native Bridge and WASM. Because host GPU drivers (native `wgpu` Metal/Vulkan/DX12, browser WebGPU, and WebGL2) differ slightly in sub-pixel rasterization tie-breaking, rendered 3D framebuffers are verified via perceptual PSNR / max-channel delta tolerances (`docs/architecture/04-verification-and-oracle.md`).
 
 ---
 
@@ -132,13 +135,22 @@ Every system's `.wasm` module (`wasmulator-<sys>.wasm`) exposes a standardized t
 - Hot buffers are pre-allocated once inside WASM linear memory at module initialization; `run_frame()` performs **zero JS heap allocations** and **zero JSON/serde crossings**.
 - Any WASM linear memory growth (`memory.grow`) bumps a `memory_epoch` counter so JS views refresh safely without stale detached `ArrayBuffer` references.
 
+### Unified Web Host Abstraction (`CoreInstance`: `WasmHybridCore` & `LocalBridgeCore`)
+In `apps/web`, all UI components, input mappers, save/rewind/cheat panels, and canvas/audio presenters program strictly against a single TypeScript **`CoreInstance`** interface that transparently abstracts **both** execution transports:
+1. **`WasmHybridCore`**: Executes the per-system `wasmulator-<sys>.wasm` (`wasm32 + simd128`) locally inside a dedicated Web Worker using the Hybrid ABI above.
+2. **`LocalBridgeCore` (Phase 5.5+)**: Connects via **`BridgeProtocol v1`** over localhost WebSocket (`ws://127.0.0.1:<port>`) to either the pure-Rust native bridge (`wasmulator bridge`) or the Node.js `napi-rs` bridge (`@wasmulator/bridge`), both sharing `crates/bridge-core` + host `wgpu` + `runtime-native-jit`. See [`06-local-native-bridge.md`](06-local-native-bridge.md) for the full wire and security specification.
+
 ---
 
 ## 5. Video, 3D GPU & Audio Contracts
 
 ### Video Surfaces & 3D Command Stream
 - **2D Surface**: `VideoSurface { display_id, width, height, stride_bytes, format: Rgba8888 | Rgb565, pixels, interlaced_field }`.
-- **3D Command Buffer**: Compact, little-endian binary stream carrying a `ShaderPipelineId` (`0 = Present2D`, `1 = SHADER_NDS_3D`, `2 = SHADER_PSP_GU`; reserved for Post-v1 Expansion: `3 = SHADER_PSX_3D`, `4 = SHADER_N64_RDP`, `5 = SHADER_DC_PVR2`, `6 = SHADER_SATURN_VDP1`), virtual render-target IDs (for GPU→GPU `DISPCAPCNT` / EDRAM / VRAM / VDP1 reuse), 64-bit texture content hashes, uniform blocks, and indexed/array draw calls.
+- **3D Command Buffer**: Compact, little-endian binary stream carrying a `ShaderPipelineId`:
+  - **v1 (`0..=2`)**: `0 = Present2D`, `1 = SHADER_NDS_3D`, `2 = SHADER_PSP_GU`.
+  - **Post-v1 Wave 1 & Wave 2 (`3..=6`, reserved)**: `3 = SHADER_PSX_3D`, `4 = SHADER_N64_RDP`, `5 = SHADER_DC_PVR2`, `6 = SHADER_SATURN_VDP1`.
+  - **Post-v1 Wave 3 Next-Gen 3D (`7..=10`, reserved)**: `7 = SHADER_3DS_PICA200`, `8 = SHADER_GC_GX`, `9 = SHADER_PS2_GS`, `10 = SHADER_VITA_GXM`.
+  - Also carries virtual render-target IDs (for GPU→GPU `DISPCAPCNT` / EDRAM / VRAM / VDP1 / EFB / eDRAM reuse), 64-bit texture content hashes, uniform blocks, and indexed/array draw calls.
 
 ### Audio Contract
 - Canonical host output: **48,000 Hz stereo `f32` interleaved** (automatically adapted if host `AudioContext` runs at 44.1 kHz).
@@ -150,10 +162,10 @@ Every system's `.wasm` module (`wasmulator-<sys>.wasm`) exposes a standardized t
 ## 6. Device-Descriptor-Driven Dynamic Input Contract (128B `InputFrame` & Rumble)
 
 Cores declare all supported ports and controls via `InputPortDescriptor`:
-- `Gamepad { buttons, axes }` — supports up to **4 local players** (from Phase 4.5 onward: 2P on NES/SNES/MSX/PCE/MD/Saturn/Neo Geo/Coleco/Atari, up to **4P** on PS1/MD/PCE/N64/Dreamcast/CPS) with **32 digital buttons** (also accommodating dual D-pads on WonderSwan & Virtual Boy and ColecoVision 12-key numeric keypads) and **6 analog axes per player** (`LX`, `LY`, `RX`, `RY`, analog `LT`, analog `RT` — covering Saturn 3D Control Pad, Dreamcast, N64, PS1, Atari paddles) with configurable deadzone.
+- `Gamepad { buttons, axes }` — supports up to **4 local players** (from Phase 4.5 onward: 2P on NES/SNES/MSX/PCE/MD/32X/MCD/Saturn/Neo Geo/Coleco/Atari, up to **4P** on PS1/MD/PCE/N64/Dreamcast/CPS/GameCube/PS2) with **32 digital buttons** (also accommodating dual D-pads on WonderSwan & Virtual Boy and ColecoVision 12-key numeric keypads) and **6 analog axes per player** (`LX`, `LY`, `RX`, `RY`, analog `LT`, analog `RT` — covering Saturn 3D Control Pad, Dreamcast, N64, PS1, Atari paddles, New 3DS C-Stick + `ZL/ZR`, GameCube Main/C-Stick + analog L/R, PS2 DualShock 2, and PS Vita dual sticks) with configurable deadzone.
 - `KeyboardMatrix { rows, cols, layouts: &[Intl, Jis, Korean2Bulsik] }` — up to 16×8 = 128 matrix keys (covering MSX, PC-8801, X68000, PC-9801, IBM PC/DOS, FM Towns, C64, Amiga).
-- `Pointer { display_id, relative, buttons }` — relative Mouse (MSX/SNES/PC-88/X68k/PC-98/DOS/FM Towns/C64/Amiga) or absolute Touch Screen (NDS Display 1).
-- `Microphone` — NDS mic PCM / synthetic blow-noise trigger.
+- `Pointer { display_id, relative, buttons }` — relative Mouse (MSX/SNES/PC-88/X68k/PC-98/DOS/FM Towns/C64/Amiga) or absolute Touch Screen (NDS/3DS Display 1, PS Vita front/rear touch).
+- `Microphone` — NDS & 3DS mic PCM / synthetic blow-noise trigger.
 
 ### Canonical 128-Byte `InputFrame` Wire Layout (Phase 4.5 / `WMOV` v2)
 
@@ -171,8 +183,8 @@ Total: 128 bytes (exact 2× cache-line aligned, zero #[repr(C)] padding)
 ```
 
 ### Rumble (Haptic) & Secondary Display Output Contracts
-- **4P Rumble Metadata**: `FrameStats` (and the zero-copy WASM summary block) exposes per-port low/high rumble motor intensities (`rumble: [(u8, u8); 4]`, `0..=255`) so `apps/web` drives Web Gamepad `vibrationActuator` on PS1 DualShock, N64 Rumble Pak, and Dreamcast Jump Pack with zero extra WASM calls.
-- **Secondary Display (`display_id = 1`)**: Reused uniformly by both NDS bottom touchscreen (`256×192`, `touch_capable: true`) and Dreamcast VMU LCD (`48×32`, `touch_capable: false`).
+- **4P Rumble Metadata**: `FrameStats` (and the zero-copy WASM summary block) exposes per-port low/high rumble motor intensities (`rumble: [(u8, u8); 4]`, `0..=255`) so `apps/web` drives Web Gamepad `vibrationActuator` on PS1 DualShock, N64 Rumble Pak, Dreamcast Jump Pack, GameCube controllers, and PS2 DualShock 2 with zero extra WASM calls.
+- **Secondary Display (`display_id = 1`)**: Reused uniformly by NDS bottom touchscreen (`256×192`, `touch_capable: true`), 3DS bottom touchscreen (`320×240`, `touch_capable: true`), and Dreamcast VMU LCD (`48×32`, `touch_capable: false`).
 
 `apps/web` reads `SystemDescriptor::input_ports` at core load time to auto-generate keyboard/gamepad remapping UIs and responsive **neutral MIT SVG virtual touch overlays**. Per-frame state is packed into the 128-byte binary `InputFrame` struct shared directly with WASM linear memory (and reused verbatim by `.wmov` v2 movie files).
 
@@ -220,4 +232,4 @@ pub trait DebugInspector {
 ```
 
 - `DebugProbe` and `DebugInspector` are completely bypassed during release `run_frame()` execution (zero runtime overhead in normal gameplay).
-- Both the `apps/cli` Full Terminal TUI (`wasmulator tui`) and the optional **GDB Remote Serial Protocol stub** (`wasmulator debug --gdb`) consume `DebugInspector` uniformly across all v1 and Post-v1 systems.
+- The `apps/cli` Full Terminal TUI (`wasmulator tui`), the optional **GDB Remote Serial Protocol stub** (`wasmulator debug --gdb`), and the Local Native Bridge (`crates/bridge-core`) all consume `DebugInspector` uniformly across all 35 v1 and Post-v1 systems.
