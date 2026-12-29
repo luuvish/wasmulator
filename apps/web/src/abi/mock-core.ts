@@ -3,23 +3,30 @@
 
 import {
   applyCgbLcdColorCorrectionRgb,
+  applyGgLcdColorCorrectionRgb,
   applyPceCompositeColorSpaceRgb,
   cloneGbDmgPalette,
   generateNtscYiqPalette,
+  ggCram12ToRgb888,
+  mdCram9ToRgb888,
   pceVceGrb333ToRgb888,
   resolveGbDmgPalette,
+  smsCram6ToRgb888,
 } from "../renderer/calibration.js";
 import {
   createBlankPsxMemoryCard,
   createDefaultGbMbc3Rtc,
   createFormattedPceBram,
   inspectGbCartridgeHeader,
+  inspectMdMediaHeader,
+  inspectSmsMediaHeader,
   normalizePceBramBytes,
   packGbBatteryAndRtc,
   unpackGbBatteryAndRtc,
   validateGbBootRomBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
+  validateSmsFirmwareBytes,
   validateX68kFirmwareBytes,
 } from "../storage/opfs-store.js";
 import { MemoryBlockDevice } from "../storage/block-storage.js";
@@ -74,11 +81,13 @@ import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
   createZeroRumbleState,
   DEFAULT_GBA_VIDEO_OPTIONS,
+  DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
+  DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
@@ -92,6 +101,15 @@ import {
   GBA_FPS,
   GBA_MEDIA_SLOT,
   GBC_BOOT_ROM_SIZE_BYTES,
+  GG_DISPLAY_HEIGHT,
+  GG_DISPLAY_WIDTH,
+  MD_DISPLAY_HEIGHT,
+  MD_DISPLAY_MAX_HEIGHT,
+  MD_DISPLAY_MAX_WIDTH,
+  MD_DISPLAY_WIDTH,
+  MD_MEDIA_SLOT,
+  MD_NTSC_FPS,
+  MD_PAL_FPS,
   MSX_MEDIA_SLOT,
   NDS_FPS,
   NDS_MEDIA_SLOT,
@@ -111,6 +129,13 @@ import {
   PSX_MEDIA_SLOT,
   PSX_NTSC_FPS,
   PSX_PAL_FPS,
+  SMS_DISPLAY_HEIGHT,
+  SMS_DISPLAY_MAX_HEIGHT,
+  SMS_DISPLAY_MAX_WIDTH,
+  SMS_DISPLAY_WIDTH,
+  SMS_MEDIA_SLOT,
+  SMS_NTSC_FPS,
+  SMS_PAL_FPS,
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
@@ -137,6 +162,9 @@ import {
   type GbMbc3RtcState,
   type GbaVideoOptions,
   type InterlaceField,
+  type MdPadMode,
+  type MdRegion,
+  type MdVideoOptions,
   type MsxExpansionAudioConfig,
   type MsxMachineProfile,
   type MsxProfileConfig,
@@ -156,6 +184,8 @@ import {
   type PsxVideoOptions,
   type ResetKind,
   type RumbleState,
+  type SmsProfile,
+  type SmsVideoOptions,
   type SnesMousePort,
   type SnesRegion,
   type SnesVideoOptions,
@@ -218,6 +248,24 @@ export function msxProfileDisplayName(profile: MsxMachineProfile): string {
 
 export function pc88ProfileDisplayName(profile: Pc88MachineProfile): string {
   return profile === "ma" ? "PC-8801MA" : "PC-8801mkII SR";
+}
+
+export function smsProfileDisplayName(profile: SmsProfile): string {
+  switch (profile) {
+    case "sms-ntsc":
+      return "SMS (NTSC)";
+    case "sms-pal":
+      return "SMS (PAL)";
+    case "sms-japan-fm":
+      return "SMS (Japan FM)";
+    case "game-gear":
+      return "Game Gear";
+    case "sg1000":
+      return "SG-1000";
+    case "auto":
+    default:
+      return "SMS / Game Gear";
+  }
 }
 
 export function x68kProfileDisplayName(profile: X68kMachineProfile): string {
@@ -1305,6 +1353,166 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 1,
       };
+    case "md": {
+      const mdButtons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "A",
+        "B",
+        "C",
+        "X",
+        "Y",
+        "Z",
+        "START",
+        "MODE",
+      ];
+      return {
+        id: SystemId.Md,
+        slug: "md",
+        displayName: "Mega Drive",
+        nativeFpsNum: MD_NTSC_FPS.num,
+        nativeFpsDen: MD_NTSC_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "VDP Output",
+            maxWidth: MD_DISPLAY_MAX_WIDTH,
+            maxHeight: MD_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Player 1 6-Button Pad",
+            device: { kind: "gamepad", buttons: mdButtons, axes: [] },
+          },
+          {
+            portId: 1,
+            label: "Player 2 6-Button Pad",
+            device: { kind: "gamepad", buttons: mdButtons, axes: [] },
+          },
+          {
+            portId: 2,
+            label: "Player 3 6-Button Pad (Multitap)",
+            device: { kind: "gamepad", buttons: mdButtons, axes: [] },
+          },
+          {
+            portId: 3,
+            label: "Player 4 6-Button Pad (Multitap)",
+            device: { kind: "gamepad", buttons: mdButtons, axes: [] },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: MD_MEDIA_SLOT.CARTRIDGE,
+            label: "Cartridge",
+            extensions: [".md", ".gen", ".smd"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: MD_MEDIA_SLOT.SAVE,
+            label: "Battery Save (SRAM / EEPROM)",
+            extensions: [".srm", ".sav", ".eep"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
+    case "sms":
+      return {
+        id: SystemId.Sms,
+        slug: "sms",
+        displayName: "SMS / Game Gear",
+        nativeFpsNum: SMS_NTSC_FPS.num,
+        nativeFpsDen: SMS_NTSC_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "VDP Output",
+            maxWidth: SMS_DISPLAY_MAX_WIDTH,
+            maxHeight: SMS_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Player 1 Pad",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "1", "2", "PAUSE"],
+              axes: [],
+            },
+          },
+          {
+            portId: 1,
+            label: "Player 2 Pad",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "1", "2"],
+              axes: [],
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: SMS_MEDIA_SLOT.CARTRIDGE,
+            label: "Cartridge",
+            extensions: [".sms", ".gg", ".sg"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: SMS_MEDIA_SLOT.SAVE,
+            label: "Battery Save (SRAM / EEPROM)",
+            extensions: [".sav", ".srm", ".eep"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "sms-bios",
+            label: "SMS BIOS (Optional BYO)",
+            required: false,
+            hleAvailable: true,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "gg-bios",
+            label: "Game Gear BIOS (Optional BYO)",
+            required: false,
+            hleAvailable: true,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
     case "x68k":
       return {
         id: SystemId.X68k,
@@ -1556,6 +1764,14 @@ export class MockCore implements CoreInstance {
   private pceVideoOptions: PceVideoOptions = { ...DEFAULT_PCE_VIDEO_OPTIONS };
   private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
   private pceLastEffectiveButtons: [number, number, number, number] = [0, 0, 0, 0];
+  private mdRegion: MdRegion = "auto";
+  private mdPadMode: MdPadMode = "6button";
+  private mdVideoOptions: MdVideoOptions = { ...DEFAULT_MD_VIDEO_OPTIONS };
+  private mdLastEffectiveButtons: [number, number, number, number] = [0, 0, 0, 0];
+  private smsProfile: SmsProfile = "auto";
+  private smsAutoDetectedProfile: Exclude<SmsProfile, "auto"> = "sms-ntsc";
+  private smsVideoOptions: SmsVideoOptions = { ...DEFAULT_SMS_VIDEO_OPTIONS };
+  readonly handlesNativeSmsColorCorrection = true;
   private cassetteBlocks: number[] = [];
   private cassetteBlockIndex = 0;
   private cassetteMotorOn = false;
@@ -1591,6 +1807,12 @@ export class MockCore implements CoreInstance {
     } else if (slug === "pce") {
       this.width = 256;
       this.height = 240;
+    } else if (slug === "md") {
+      this.width = MD_DISPLAY_WIDTH;
+      this.height = MD_DISPLAY_HEIGHT;
+    } else if (slug === "sms") {
+      this.width = SMS_DISPLAY_WIDTH;
+      this.height = SMS_DISPLAY_HEIGHT;
     } else if (slug === "x68k") {
       this.width = 512;
       this.height = 512;
@@ -1685,7 +1907,9 @@ export class MockCore implements CoreInstance {
     if (
       (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
       (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
-      (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE)
+      (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE)
     ) {
       this.batteryRam.fill(0);
       this.batteryRam.set(copy.subarray(0, this.batteryRam.length));
@@ -1728,6 +1952,25 @@ export class MockCore implements CoreInstance {
       this.gbCartHeader = inspectGbCartridgeHeader(copy);
       this.gbRtcState = this.gbCartHeader.hasRtc ? createDefaultGbMbc3Rtc() : null;
       this.gbMbc5RumbleActive = false;
+    }
+
+    if (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.CARTRIDGE) {
+      const info = inspectMdMediaHeader(name, copy);
+      if (this.mdRegion === "auto" && info.regionHint === "pal") {
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: MD_PAL_FPS.num,
+          nativeFpsDen: MD_PAL_FPS.den,
+        };
+      }
+    }
+
+    if (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) {
+      const info = inspectSmsMediaHeader(name, copy);
+      this.smsAutoDetectedProfile = info.suggestedProfile;
+      if (this.smsProfile === "auto") {
+        this.applyEffectiveSmsGeometryAndTiming();
+      }
     }
 
     if (
@@ -1791,7 +2034,9 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
       (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
       (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) ||
-      (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM)
+      (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) ||
+      (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE)
     ) {
       this.batteryRam.fill(0);
       if (this.descriptor.slug === "gb") {
@@ -1834,6 +2079,11 @@ export class MockCore implements CoreInstance {
       const check = validatePceSysCardBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid PCE firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "sms") {
+      const check = validateSmsFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid SMS/GG firmware '${slotKey}'`);
       }
     } else if (this.descriptor.slug === "x68k") {
       const check = validateX68kFirmwareBytes(slotKey, bytes);
@@ -2306,6 +2556,108 @@ export class MockCore implements CoreInstance {
     ];
   }
 
+  setMdRegion(region: MdRegion): void {
+    this.mdRegion =
+      region === "ntsc-u" || region === "ntsc-j" || region === "pal" ? region : "auto";
+    if (this.descriptor.slug === "md") {
+      const fps = this.mdRegion === "pal" ? MD_PAL_FPS : MD_NTSC_FPS;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getMdRegion(): MdRegion {
+    return this.mdRegion;
+  }
+
+  setMdPadMode(mode: MdPadMode): void {
+    this.mdPadMode = mode === "3button" ? "3button" : "6button";
+  }
+
+  getMdPadMode(): MdPadMode {
+    return this.mdPadMode;
+  }
+
+  setMdVideoOptions(options: MdVideoOptions): void {
+    this.mdVideoOptions = {
+      deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+      compositeBlend: Boolean(options.compositeBlend),
+      spriteLimit: Boolean(options.spriteLimit),
+      ym2612Ladder: Boolean(options.ym2612Ladder),
+    };
+  }
+
+  getMdVideoOptions(): MdVideoOptions {
+    return { ...this.mdVideoOptions };
+  }
+
+  getMdLastEffectiveButtons(): readonly [number, number, number, number] {
+    return [
+      this.mdLastEffectiveButtons[0],
+      this.mdLastEffectiveButtons[1],
+      this.mdLastEffectiveButtons[2],
+      this.mdLastEffectiveButtons[3],
+    ];
+  }
+
+  setSmsProfile(profile: SmsProfile): void {
+    this.smsProfile =
+      profile === "sms-ntsc" ||
+      profile === "sms-pal" ||
+      profile === "sms-japan-fm" ||
+      profile === "game-gear" ||
+      profile === "sg1000"
+        ? profile
+        : "auto";
+    if (this.descriptor.slug === "sms") {
+      this.applyEffectiveSmsGeometryAndTiming();
+    }
+  }
+
+  getSmsProfile(): SmsProfile {
+    return this.smsProfile;
+  }
+
+  getEffectiveSmsProfile(): Exclude<SmsProfile, "auto"> {
+    return this.smsProfile === "auto" ? this.smsAutoDetectedProfile : this.smsProfile;
+  }
+
+  setSmsVideoOptions(options: SmsVideoOptions): void {
+    this.smsVideoOptions = {
+      fmSoundUnit:
+        options.fmSoundUnit === "on" || options.fmSoundUnit === "off"
+          ? options.fmSoundUnit
+          : "auto",
+      spriteLimit: Boolean(options.spriteLimit),
+      ggLcdColorCorrection: Boolean(options.ggLcdColorCorrection),
+    };
+  }
+
+  getSmsVideoOptions(): SmsVideoOptions {
+    return { ...this.smsVideoOptions };
+  }
+
+  private applyEffectiveSmsGeometryAndTiming(): void {
+    const eff = this.getEffectiveSmsProfile();
+    const fps = eff === "sms-pal" ? SMS_PAL_FPS : SMS_NTSC_FPS;
+    this.descriptor = {
+      ...this.descriptor,
+      displayName: smsProfileDisplayName(this.smsProfile),
+      nativeFpsNum: fps.num,
+      nativeFpsDen: fps.den,
+    };
+    if (eff === "game-gear") {
+      this.width = GG_DISPLAY_WIDTH;
+      this.height = GG_DISPLAY_HEIGHT;
+    } else if (this.width === GG_DISPLAY_WIDTH && this.height === GG_DISPLAY_HEIGHT) {
+      this.width = SMS_DISPLAY_WIDTH;
+      this.height = SMS_DISPLAY_HEIGHT;
+    }
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -2344,7 +2696,9 @@ export class MockCore implements CoreInstance {
     if (
       (this.descriptor.slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) ||
       (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
-      (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE)
+      (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE)
     ) {
       return new Uint8Array(this.batteryRam);
     }
@@ -2478,6 +2832,16 @@ export class MockCore implements CoreInstance {
       return packGbBatteryAndRtc(this.batteryRam, this.gbRtcState);
     } else if (this.descriptor.slug === "pce") {
       return new Uint8Array(this.pceBram);
+    } else if (this.descriptor.slug === "md") {
+      const saveSlot = this.mediaSlots.get(MD_MEDIA_SLOT.SAVE);
+      if (saveSlot) {
+        return new Uint8Array(saveSlot.bytes);
+      }
+    } else if (this.descriptor.slug === "sms") {
+      const saveSlot = this.mediaSlots.get(SMS_MEDIA_SLOT.SAVE);
+      if (saveSlot) {
+        return new Uint8Array(saveSlot.bytes);
+      }
     }
     return new Uint8Array(this.batteryRam);
   }
@@ -2533,6 +2897,20 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (this.descriptor.slug === "md") {
+      this.mediaSlots.set(MD_MEDIA_SLOT.SAVE, {
+        name: "save-backup.srm",
+        bytes: new Uint8Array(bytes),
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "sms") {
+      this.mediaSlots.set(SMS_MEDIA_SLOT.SAVE, {
+        name: "save-backup.sav",
+        bytes: new Uint8Array(bytes),
+        writable: true,
+        dirty: false,
+      });
     }
     this.batteryDirty = false;
   }
@@ -2582,6 +2960,10 @@ export class MockCore implements CoreInstance {
           base = (base - 0xc000) % this.wram.length;
         } else if (this.descriptor.slug === "pce" && base >= 0x2000 && base <= 0x9fff) {
           base = (base - 0x2000) % this.wram.length;
+        } else if (this.descriptor.slug === "md" && base >= 0xff0000 && base <= 0xffffff) {
+          base = (base & 0xffff) % this.wram.length;
+        } else if (this.descriptor.slug === "sms" && base >= 0xc000 && base <= 0xdfff) {
+          base = (base & 0x1fff) % this.wram.length;
         } else if (this.descriptor.slug === "x68k" && base >= 0x01000000 && base < 0x02000000) {
           base = (base - 0x01000000) % this.wram.length;
         }
@@ -2709,6 +3091,29 @@ export class MockCore implements CoreInstance {
         maskPcePad(p3),
         maskPcePad(p4),
       ];
+    } else if (this.descriptor.slug === "md") {
+      if ((p3 & PAD_BIT.LEFT) !== 0) this.p3X = (this.p3X - 2 + this.width) % this.width;
+      if ((p3 & PAD_BIT.RIGHT) !== 0) this.p3X = (this.p3X + 2) % this.width;
+      if ((p3 & PAD_BIT.UP) !== 0) this.p3Y = (this.p3Y - 2 + this.height) % this.height;
+      if ((p3 & PAD_BIT.DOWN) !== 0) this.p3Y = (this.p3Y + 2) % this.height;
+
+      if ((p4 & PAD_BIT.LEFT) !== 0) this.p4X = (this.p4X - 2 + this.width) % this.width;
+      if ((p4 & PAD_BIT.RIGHT) !== 0) this.p4X = (this.p4X + 2) % this.width;
+      if ((p4 & PAD_BIT.UP) !== 0) this.p4Y = (this.p4Y - 2 + this.height) % this.height;
+      if ((p4 & PAD_BIT.DOWN) !== 0) this.p4Y = (this.p4Y + 2) % this.height;
+
+      const maskMdPad = (raw: number): number => {
+        if (this.mdPadMode === "3button") {
+          return (raw & ~(PAD_BIT.X | PAD_BIT.Y | PAD_BIT.Z | PAD_BIT.MODE)) >>> 0;
+        }
+        return raw >>> 0;
+      };
+      this.mdLastEffectiveButtons = [
+        maskMdPad(p1),
+        maskMdPad(p2),
+        maskMdPad(p3),
+        maskMdPad(p4),
+      ];
     }
 
     // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (touch-capable Display 1)
@@ -2800,6 +3205,18 @@ export class MockCore implements CoreInstance {
           bramSlot.bytes = new Uint8Array(this.pceBram);
           bramSlot.dirty = true;
         }
+      } else if (this.descriptor.slug === "md") {
+        const saveSlot = this.mediaSlots.get(MD_MEDIA_SLOT.SAVE);
+        if (saveSlot && saveSlot.writable && saveSlot.bytes.byteLength > 0) {
+          saveSlot.bytes[0] = this.batteryRam[0]!;
+          saveSlot.dirty = true;
+        }
+      } else if (this.descriptor.slug === "sms") {
+        const saveSlot = this.mediaSlots.get(SMS_MEDIA_SLOT.SAVE);
+        if (saveSlot && saveSlot.writable && saveSlot.bytes.byteLength > 0) {
+          saveSlot.bytes[0] = this.batteryRam[0]!;
+          saveSlot.dirty = true;
+        }
       }
     }
 
@@ -2834,6 +3251,15 @@ export class MockCore implements CoreInstance {
         );
       } else if (this.descriptor.slug === "pc88") {
         this.renderPc88Screen(p1);
+      } else if (this.descriptor.slug === "md") {
+        this.renderMdScreen(
+          this.mdLastEffectiveButtons[0],
+          this.mdLastEffectiveButtons[1],
+          this.mdLastEffectiveButtons[2],
+          this.mdLastEffectiveButtons[3],
+        );
+      } else if (this.descriptor.slug === "sms") {
+        this.renderSmsScreen(p1, p2);
       } else if (this.descriptor.slug === "x68k") {
         this.renderX68kScreen(p1, p2);
       } else {
@@ -2867,6 +3293,10 @@ export class MockCore implements CoreInstance {
       let s = 0;
       if (toneActive) {
         s = Math.sin(this.phase) >= 0 ? 0.08 : -0.08;
+        if (this.descriptor.slug === "md" && this.mdVideoOptions.ym2612Ladder) {
+          // Subtle YM2612 DAC zero-crossing step modeling when hardware ladder effect is enabled
+          s = s >= 0 ? s + 0.004 : s - 0.004;
+        }
         this.phase += phaseStep;
         if (this.phase >= 2 * Math.PI) this.phase -= 2 * Math.PI;
       }
@@ -3606,6 +4036,254 @@ export class MockCore implements CoreInstance {
       for (let dy = 0; dy < 8; dy++) {
         for (let dx = 0; dx < 10; dx++) {
           putVceColor(bx + dx, h - 14 + dy, pressed ? 0o672 : 0o112);
+        }
+      }
+    }
+  }
+
+  /**
+   * Renders a clean-room Sega Mega Drive (YM7101 VDP) test pattern (`320x224` / `256x224` / `320x448`):
+   * - 9-bit CRAM palette ramp with 3-bit nonlinear DAC curve
+   * - Alternating column dither strip demonstrating `compositeBlend` horizontal blending
+   * - 24-sprite scanline calibration band clipping at 20 sprites when `spriteLimit=true`
+   * - Interlace Mode 2 (`448i`) Weave vs Bob field handling
+   * - 4P Multitap controllable sprites + 3-button / 6-button (`A/B/C/X/Y/Z/START/MODE`) indicator bar.
+   */
+  private renderMdScreen(p1: number, p2: number, p3: number, p4: number): void {
+    const w = this.width;
+    const h = this.height;
+    if (h >= 400) {
+      this.interlacedField = (this.frameIndex & 1) === 0 ? "even" : "odd";
+    } else {
+      this.interlacedField = "progressive";
+    }
+
+    const putCram9 = (x: number, y: number, cram9: number): void => {
+      const [r, g, b] = mdCram9ToRgb888(cram9);
+      this.setPixelRgb(x, y, r, g, b);
+    };
+
+    const scroll = (this.frameIndex >> 1) & 15;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (y >= 12 && y < 44) {
+          const row = Math.floor((y - 12) / 8) & 3;
+          const col = Math.floor((x * 16) / w) & 15;
+          const cram9 = ((row << 7) | (col << 3) | ((col + this.mediaColorSeed) & 7)) & 0x1ff;
+          putCram9(x, y, cram9);
+        } else if (y === 48 || y === h - 18) {
+          putCram9(x, y, 0x1ff);
+        } else {
+          const isGrid = ((x + scroll) & 15) === 0 || (y & 15) === 0;
+          putCram9(x, y, isGrid ? 0o210 : 0o100);
+        }
+      }
+    }
+
+    // Alternating dither calibration strip (rows 54..64) verifying compositeBlend toggle
+    for (let y = 54; y < Math.min(h - 24, 64); y++) {
+      for (let x = 16; x < w - 16; x++) {
+        putCram9(x, y, (x & 1) === 0 ? 0o007 : 0o700);
+      }
+      if (this.mdVideoOptions.compositeBlend) {
+        for (let x = 16; x + 1 < w - 16; x += 2) {
+          const o0 = (y * w + x) * 4;
+          const o1 = o0 + 4;
+          const r = (this.rgba[o0]! + this.rgba[o1]!) >> 1;
+          const g = (this.rgba[o0 + 1]! + this.rgba[o1 + 1]!) >> 1;
+          const b = (this.rgba[o0 + 2]! + this.rgba[o1 + 2]!) >> 1;
+          this.rgba[o0] = r;
+          this.rgba[o0 + 1] = g;
+          this.rgba[o0 + 2] = b;
+          this.rgba[o1] = r;
+          this.rgba[o1 + 1] = g;
+          this.rgba[o1 + 2] = b;
+        }
+      }
+    }
+
+    // 24-sprite scanline calibration band (clips at 20 sprites/scanline when spriteLimit=true)
+    const maxSprites = this.mdVideoOptions.spriteLimit ? 20 : 24;
+    const span = Math.max(10, Math.floor((w - 24) / 24));
+    for (let s = 0; s < maxSprites; s++) {
+      const sx = 12 + s * span;
+      const cram9 = s >= 20 ? 0o077 : 0o072;
+      for (let dy = 0; dy < 8; dy++) {
+        for (let dx = 0; dx < Math.min(8, span - 2); dx++) {
+          putCram9(sx + dx, 70 + dy, cram9);
+        }
+      }
+    }
+
+    // 4P controllable sprites
+    const drawMarker = (cx: number, cy: number, cram9: number): void => {
+      for (let dy = -5; dy < 5; dy++) {
+        for (let dx = -5; dx < 5; dx++) {
+          const isBorder = dx === -5 || dy === -5 || dx === 4 || dy === 4;
+          putCram9(cx + dx, cy + dy, isBorder ? 0o777 : cram9);
+        }
+      }
+    };
+    drawMarker(this.p1X, this.p1Y, (p1 & PAD_BIT.A) !== 0 ? 0o077 : 0o740);
+    drawMarker(this.p2X, this.p2Y, (p2 & PAD_BIT.A) !== 0 ? 0o067 : 0o270);
+    drawMarker(this.p3X, this.p3Y, (p3 & PAD_BIT.A) !== 0 ? 0o770 : 0o725);
+    drawMarker(this.p4X, this.p4Y, (p4 & PAD_BIT.A) !== 0 ? 0o750 : 0o527);
+
+    // 3-button or 6-button live status strip along bottom edge
+    const mdButtons =
+      this.mdPadMode === "6button"
+        ? [
+            PAD_BIT.UP,
+            PAD_BIT.DOWN,
+            PAD_BIT.LEFT,
+            PAD_BIT.RIGHT,
+            PAD_BIT.A,
+            PAD_BIT.B,
+            PAD_BIT.R, // C
+            PAD_BIT.X,
+            PAD_BIT.Y,
+            PAD_BIT.Z,
+            PAD_BIT.START,
+            PAD_BIT.MODE,
+          ]
+        : [
+            PAD_BIT.UP,
+            PAD_BIT.DOWN,
+            PAD_BIT.LEFT,
+            PAD_BIT.RIGHT,
+            PAD_BIT.A,
+            PAD_BIT.B,
+            PAD_BIT.R, // C
+            PAD_BIT.START,
+          ];
+    for (let i = 0; i < mdButtons.length; i++) {
+      const pressed = (p1 & mdButtons[i]!) !== 0;
+      const bx = 12 + i * 18;
+      for (let dy = 0; dy < 8; dy++) {
+        for (let dx = 0; dx < 12; dx++) {
+          putCram9(bx + dx, h - 14 + dy, pressed ? 0o074 : 0o211);
+        }
+      }
+    }
+
+    // In Bob deinterlace mode on 448i surfaces, line-double the active field cleanly
+    if (h >= 400 && this.mdVideoOptions.deinterlace === "bob") {
+      const fieldOffset = this.interlacedField === "odd" ? 1 : 0;
+      for (let y = fieldOffset; y + 1 < h; y += 2) {
+        const srcStart = y * w * 4;
+        const dstY = fieldOffset === 0 ? y + 1 : y - 1;
+        if (dstY >= 0 && dstY < h) {
+          this.rgba.copyWithin(dstY * w * 4, srcStart, srcStart + w * 4);
+        }
+      }
+    }
+  }
+
+  /**
+   * Renders a clean-room Sega Master System / Game Gear VDP test pattern:
+   * - SMS / SG-1000 (`256x192` / `256x224` / `256x240`): 6-bit 64-color CRAM palette ramp
+   * - Game Gear (`160x144`): 12-bit 4096-color CRAM palette ramp with optional GG LCD color correction
+   * - 12-sprite scanline calibration band clipping at 8 sprites when `spriteLimit=true`
+   * - 2P sprites + live `D-Pad / 1 / 2 / PAUSE-START` status strip.
+   */
+  private renderSmsScreen(p1: number, p2: number): void {
+    const w = this.width;
+    const h = this.height;
+    const eff = this.getEffectiveSmsProfile();
+    const isGg = eff === "game-gear";
+
+    const putPixel = (x: number, y: number, r: number, g: number, b: number): void => {
+      if (isGg && this.smsVideoOptions.ggLcdColorCorrection) {
+        const [cr, cg, cb] = applyGgLcdColorCorrectionRgb(r, g, b);
+        this.setPixelRgb(x, y, cr, cg, cb);
+      } else {
+        this.setPixelRgb(x, y, r, g, b);
+      }
+    };
+
+    const scroll = (this.frameIndex >> 1) & 15;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (y >= 8 && y < 32) {
+          if (isGg) {
+            const col = Math.floor((x * 16) / w) & 15;
+            const row = Math.floor((y - 8) / 6) & 3;
+            const cram12 = ((row << 9) | (col << 4) | ((col ^ this.mediaColorSeed) & 0xf)) & 0xfff;
+            const [r, g, b] = ggCram12ToRgb888(cram12);
+            putPixel(x, y, r, g, b);
+          } else {
+            const col = Math.floor((x * 16) / w) & 15;
+            const row = Math.floor((y - 8) / 6) & 3;
+            const cram6 = ((row << 4) | col) & 0x3f;
+            const [r, g, b] = smsCram6ToRgb888(cram6);
+            putPixel(x, y, r, g, b);
+          }
+        } else if (y === 36 || y === h - 16) {
+          putPixel(x, y, 255, 255, 255);
+        } else {
+          const isGrid = ((x + scroll) & 15) === 0 || (y & 15) === 0;
+          putPixel(x, y, isGrid ? 32 : 12, isGrid ? 58 : 20, isGrid ? 96 : 44);
+        }
+      }
+    }
+
+    // 12-sprite scanline calibration band (clips at 8 sprites/scanline when spriteLimit=true)
+    const maxSprites = this.smsVideoOptions.spriteLimit ? 8 : 12;
+    const span = Math.max(10, Math.floor((w - 16) / 12));
+    for (let s = 0; s < maxSprites; s++) {
+      const sx = 8 + s * span;
+      const r = s >= 8 ? 255 : 85;
+      const g = s >= 8 ? 255 : 255;
+      const b = s >= 8 ? 0 : 170;
+      for (let dy = 0; dy < 8; dy++) {
+        for (let dx = 0; dx < Math.min(8, span - 2); dx++) {
+          putPixel(sx + dx, 42 + dy, r, g, b);
+        }
+      }
+    }
+
+    // 2P controllable sprites (1P on GG, 2P on SMS/SG-1000)
+    const drawMarker = (cx: number, cy: number, rgb: readonly [number, number, number]): void => {
+      for (let dy = -5; dy < 5; dy++) {
+        for (let dx = -5; dx < 5; dx++) {
+          const isBorder = dx === -5 || dy === -5 || dx === 4 || dy === 4;
+          putPixel(
+            cx + dx,
+            cy + dy,
+            isBorder ? 255 : rgb[0],
+            isBorder ? 255 : rgb[1],
+            isBorder ? 255 : rgb[2],
+          );
+        }
+      }
+    };
+    drawMarker(this.p1X, this.p1Y, (p1 & PAD_BIT.A) !== 0 ? [255, 220, 48] : [64, 196, 255]);
+    if (!isGg) {
+      drawMarker(this.p2X, this.p2Y, (p2 & PAD_BIT.A) !== 0 ? [255, 112, 96] : [80, 232, 128]);
+    }
+
+    // Live D-Pad + 1 + 2 + Pause/Start indicator bar along bottom edge
+    const smsButtons = [
+      PAD_BIT.UP,
+      PAD_BIT.DOWN,
+      PAD_BIT.LEFT,
+      PAD_BIT.RIGHT,
+      PAD_BIT.A, // 1
+      PAD_BIT.B, // 2
+      PAD_BIT.START, // Pause / Start
+    ];
+    for (let i = 0; i < smsButtons.length; i++) {
+      const pressed = (p1 & smsButtons[i]!) !== 0;
+      const bx = 10 + i * 18;
+      for (let dy = 0; dy < 8; dy++) {
+        for (let dx = 0; dx < 12; dx++) {
+          putPixel(
+            bx + dx,
+            h - 12 + dy,
+            pressed ? 85 : 32,
+            pressed ? 255 : 48,
+            pressed ? 128 : 72,
+          );
         }
       }
     }

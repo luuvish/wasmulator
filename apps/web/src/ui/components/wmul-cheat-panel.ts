@@ -58,9 +58,13 @@ export class WmulCheatPanelElement extends HTMLElement {
     const ramSearchEmptyHint =
       this.systemSlug === "pce"
         ? "Run a search to inspect live PCE / SuperGrafx work RAM ($2000–$3FFF / 0x0000–0x1FFF; mock core stores P1 X/Y at $0000/$0001)."
-        : this.systemSlug === "x68k"
-          ? "Run a search to inspect live X68000 (24-bit $000000–$BFFFFF) / X68030 (32-bit $01000000+) Main RAM (mock core stores P1 X/Y at $000000/$000001)."
-          : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+        : this.systemSlug === "md"
+          ? "Run a search to inspect live Mega Drive 68k Work RAM ($FF0000–$FFFFFF / 0x0000–0xFFFF; mock core stores P1 X/Y at $0000/$0001)."
+          : this.systemSlug === "sms"
+            ? "Run a search to inspect live SMS / Game Gear 8 KiB Z80 Work RAM ($C000–$DFFF / 0x0000–0x1FFF; mock core stores P1 X/Y at $0000/$0001)."
+            : this.systemSlug === "x68k"
+              ? "Run a search to inspect live X68000 (24-bit $000000–$BFFFFF) / X68030 (32-bit $01000000+) Main RAM (mock core stores P1 X/Y at $000000/$000001)."
+              : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
     const addrPadWidth = this.systemSlug === "x68k" ? 6 : 4;
     const formatAddr = (addr: number): string =>

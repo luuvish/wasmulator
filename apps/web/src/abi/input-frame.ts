@@ -427,6 +427,17 @@ export function padButtonBit(name: string): number {
       return BUTTON_BITS.R;
     case "RUN":
       return BUTTON_BITS.START;
+    case "C":
+      return BUTTON_BITS.R;
+    case "1":
+      return BUTTON_BITS.A;
+    case "2":
+      return BUTTON_BITS.B;
+    case "PAUSE":
+    case "PAUSE/START":
+    case "PAUSE-START":
+    case "PAUSE_START":
+      return BUTTON_BITS.START;
     default:
       return 0;
   }

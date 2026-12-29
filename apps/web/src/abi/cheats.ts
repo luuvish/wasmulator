@@ -6,6 +6,7 @@
 import type { CheatEntry, RamSearchHit, RamSearchOp, SystemSlug } from "./types.js";
 
 const NES_GAME_GENIE_ALPHABET = "APZLGITYEOXUKSVN";
+const MD_GAME_GENIE_ALPHABET = "ABCDEFGHJKLMNPRSTVWXYZ0123456789";
 const GBA_MAX_SLIDE_EXPANSION = 256;
 
 function decodeNesGameGenieNibble(ch: string): number {
@@ -940,10 +941,278 @@ export class PsxGameSharkDecoder {
 }
 
 /**
+ * Clean-room Sega Mega Drive / Genesis Game Genie decoder (`XXXX-XXXX`, 8 chars from
+ * `ABCDEFGHJKLMNPRSTVWXYZ0123456789`) matching `crates/runtime-common/src/cheat.rs::MdGameGenieDecoder`
+ * bit-for-bit:
+ * - Unscrambles 40 bits (8 × 5-bit alphabet indices `n[0..7]`) into a 24-bit ROM address
+ *   (`0x000000..=0xFFFFFF`) and 16-bit big-endian replacement word (`0x0000..=0xFFFF`).
+ * - Produces a CoW ROM patch (`kind: "rom-compare-replace"`, `size: 2`, no compare byte).
+ */
+export class MdGameGenieDecoder {
+  static readonly ALPHABET = MD_GAME_GENIE_ALPHABET;
+
+  static decodeWord(rawCode: string): {
+    readonly addr: number;
+    readonly value: number;
+    readonly normalizedCode: string;
+  } {
+    const trimmed = rawCode.trim().toUpperCase();
+    if (!trimmed) {
+      throw new Error("MD Game Genie code cannot be empty.");
+    }
+    const clean = trimmed.replace(/[-\s]+/g, "");
+    if (clean.length !== 8) {
+      throw new Error(
+        `Invalid MD Game Genie code length in '${rawCode}': expected 8 characters (XXXX-XXXX), got ${clean.length}.`,
+      );
+    }
+
+    const n: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const ch = clean[i]!;
+      const idx = MD_GAME_GENIE_ALPHABET.indexOf(ch);
+      if (idx < 0) {
+        throw new Error(
+          `Invalid MD Game Genie character '${ch}' in '${rawCode}' (allowed: ${MD_GAME_GENIE_ALPHABET}).`,
+        );
+      }
+      n.push(idx);
+    }
+
+    const addr =
+      (((n[3]! & 0x0f) << 20) |
+        ((n[4]! >>> 1) << 16) |
+        ((n[1]! & 0x03) << 14) |
+        (n[2]! << 9) |
+        ((n[3]! >>> 4) << 8) |
+        ((n[6]! & 0x07) << 5) |
+        n[7]!) >>>
+      0;
+
+    const value =
+      (((n[5]! & 0x01) << 15) |
+        ((n[6]! >>> 3) << 13) |
+        ((n[4]! & 0x01) << 12) |
+        ((n[5]! >>> 1) << 8) |
+        (n[0]! << 3) |
+        (n[1]! >>> 2)) &
+      0xffff;
+
+    return {
+      addr,
+      value,
+      normalizedCode: `${clean.slice(0, 4)}-${clean.slice(4, 8)}`,
+    };
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const { addr, value, normalizedCode } = MdGameGenieDecoder.decodeWord(rawCode);
+    return {
+      id: makeCheatId(),
+      name: name?.trim() || `MD GG ${normalizedCode}`,
+      code: normalizedCode,
+      kind: "rom-compare-replace",
+      enabled: true,
+      addr,
+      size: 2,
+      value,
+    };
+  }
+}
+
+/**
+ * Clean-room Sega Mega Drive / Genesis Pro Action Replay decoder (`AAAAAA:VVVV` / `AAAAAA:VV`,
+ * also accepting `-` separator) matching `crates/runtime-common/src/cheat.rs::MdParDecoder` 100%:
+ * - `0xFF0000..=0xFFFFFF`: 64 KiB 68k Work RAM write (`kind: "ram-write"`, `addr = rawAddr & 0xFFFF`,
+ *   `size: 1` for 2-hex `VV` or `size: 2` for 4-hex `VVVV`).
+ * - `< 0x400000`: CoW Cartridge ROM patch (`kind: "rom-compare-replace"`, `addr = rawAddr`,
+ *   `size: 1` for 2-hex `VV` or `size: 2` big-endian for 4-hex `VVVV`).
+ * - `0x400000..=0xFEFFFF`: rejected with range error.
+ */
+export class MdParDecoder {
+  static readonly STRICT_RE = /^([0-9A-F]{6})[:-]([0-9A-F]{2}(?:[0-9A-F]{2})?)$/;
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim().toUpperCase();
+    if (!trimmed) {
+      throw new Error("MD Pro Action Replay code cannot be empty.");
+    }
+    const clean = trimmed.replace(/\s+/g, "");
+    const match = MdParDecoder.STRICT_RE.exec(clean);
+    if (!match) {
+      throw new Error(
+        `Invalid MD Pro Action Replay code '${rawCode}'. Expected AAAAAA:VVVV or AAAAAA:VV (6-hex address + 2/4-hex value).`,
+      );
+    }
+
+    const addrHex = match[1]!;
+    const valHex = match[2]!;
+    const rawAddr = Number.parseInt(addrHex, 16) >>> 0;
+    const size: 1 | 2 = valHex.length === 4 ? 2 : 1;
+    const value = Number.parseInt(valHex, 16) & (size === 2 ? 0xffff : 0xff);
+    const normalized = `${addrHex}:${valHex}`;
+
+    if (rawAddr >= 0xff0000 && rawAddr <= 0xffffff) {
+      return {
+        id: makeCheatId(),
+        name: name?.trim() || `MD PAR ${normalized}`,
+        code: normalized,
+        kind: "ram-write",
+        enabled: true,
+        addr: rawAddr & 0xffff,
+        size,
+        value,
+      };
+    }
+
+    if (rawAddr < 0x400000) {
+      return {
+        id: makeCheatId(),
+        name: name?.trim() || `MD PAR ${normalized}`,
+        code: normalized,
+        kind: "rom-compare-replace",
+        enabled: true,
+        addr: rawAddr,
+        size,
+        value,
+      };
+    }
+
+    throw new Error(
+      `Invalid MD Pro Action Replay address $${addrHex}: expected cartridge ROM ($000000-$3FFFFF) or 68k Work RAM ($FF0000-$FFFFFF).`,
+    );
+  }
+}
+
+/**
+ * Clean-room Sega Master System / Game Gear Game Genie decoder (`XXX-XXX` 6-hex or
+ * `XXX-XXX-XXX` 9-hex) matching `crates/runtime-common/src/cheat.rs::SmsGameGenieDecoder` 100%:
+ * - Replacement byte: `(n[0] << 4) | n[1]`
+ * - 16-bit ROM address (`$0000..=$BFFF`, all 3 16 KiB ROM slots):
+ *   `((n[5] ^ 0xF) << 12) | (n[2] << 8) | (n[3] << 4) | n[4]` (rejects `>= $C000`)
+ * - Optional 9-char compare byte (`GHI`): `ROR2((n[6] << 4) | n[8]) ^ 0xBA` (`n[7]` validated as hex).
+ */
+export class SmsGameGenieDecoder {
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim().toUpperCase();
+    if (!trimmed) {
+      throw new Error("SMS/GG Game Genie code cannot be empty.");
+    }
+    const hex = trimmed.replace(/[-\s]+/g, "");
+    if (!/^[0-9A-F]{6}$/.test(hex) && !/^[0-9A-F]{9}$/.test(hex)) {
+      throw new Error(
+        `Invalid SMS/GG Game Genie code '${rawCode}'. Expected XXX-XXX (6 hex) or XXX-XXX-XXX (9 hex).`,
+      );
+    }
+
+    const n: number[] = [];
+    for (let i = 0; i < hex.length; i++) {
+      n.push(Number.parseInt(hex[i]!, 16));
+    }
+
+    const value = ((n[0]! << 4) | n[1]!) & 0xff;
+    const addr = (((n[5]! ^ 0xf) << 12) | (n[2]! << 8) | (n[3]! << 4) | n[4]!) & 0xffff;
+    if (addr >= 0xc000) {
+      throw new Error(
+        `Invalid SMS/GG Game Genie ROM address $${addr.toString(16).toUpperCase().padStart(4, "0")} (must be $0000-$BFFF).`,
+      );
+    }
+
+    const formatted =
+      hex.length === 6
+        ? `${hex.slice(0, 3)}-${hex.slice(3, 6)}`
+        : `${hex.slice(0, 3)}-${hex.slice(3, 6)}-${hex.slice(6, 9)}`;
+
+    if (hex.length === 6) {
+      return {
+        id: makeCheatId(),
+        name: name?.trim() || `SMS GG ${formatted}`,
+        code: formatted,
+        kind: "rom-compare-replace",
+        enabled: true,
+        addr,
+        size: 1,
+        value,
+      };
+    }
+
+    const rawCmp = ((n[6]! << 4) | n[8]!) & 0xff;
+    const rotated = ((rawCmp >>> 2) | ((rawCmp << 6) & 0xff)) & 0xff;
+    const compare = (rotated ^ 0xba) & 0xff;
+
+    return {
+      id: makeCheatId(),
+      name: name?.trim() || `SMS GG ${formatted}`,
+      code: formatted,
+      kind: "rom-compare-replace",
+      enabled: true,
+      addr,
+      size: 1,
+      value,
+      compare,
+    };
+  }
+}
+
+/**
+ * Clean-room Sega Master System / Game Gear Pro Action Replay decoder (`00AAAA-VV` / `00AAAAVV`)
+ * matching `crates/runtime-common/src/cheat.rs::SmsParDecoder` 100%:
+ * - Requires 8 hex digits (after stripping `-`/whitespace) with leading byte `00`.
+ * - Requires 16-bit Work RAM address in `$C000..=$DFFF` -> normalized to `addr & 0x1FFF`
+ *   (8 KiB Z80 Work RAM offset), `size: 1`, `kind: "ram-write"`.
+ */
+export class SmsParDecoder {
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim().toUpperCase();
+    if (!trimmed) {
+      throw new Error("SMS/GG Pro Action Replay code cannot be empty.");
+    }
+    const hex = trimmed.replace(/[-\s]+/g, "");
+    if (!/^[0-9A-F]{8}$/.test(hex)) {
+      throw new Error(
+        `Invalid SMS/GG Pro Action Replay code '${rawCode}'. Expected 8 hex digits (00AAAA-VV or 00AAAAVV).`,
+      );
+    }
+
+    const prefix = Number.parseInt(hex.slice(0, 2), 16) & 0xff;
+    if (prefix !== 0x00) {
+      throw new Error(
+        `Invalid SMS/GG Pro Action Replay prefix '0x${hex.slice(0, 2)}' (expected 00).`,
+      );
+    }
+
+    const addr16 = Number.parseInt(hex.slice(2, 6), 16) & 0xffff;
+    if (addr16 < 0xc000 || addr16 > 0xdfff) {
+      throw new Error(
+        `Invalid SMS/GG Pro Action Replay RAM address $${hex.slice(2, 6)} (must target Work RAM $C000-$DFFF).`,
+      );
+    }
+
+    const value = Number.parseInt(hex.slice(6, 8), 16) & 0xff;
+    const normalized = `00${hex.slice(2, 6)}-${hex.slice(6, 8)}`;
+
+    return {
+      id: makeCheatId(),
+      name: name?.trim() || `SMS PAR ${normalized}`,
+      code: normalized,
+      kind: "ram-write",
+      enabled: true,
+      addr: addr16 & 0x1fff,
+      size: 1,
+      value,
+    };
+  }
+}
+
+/**
  * Returns a system-appropriate cheat syntax hint for `<wmul-cheat-panel>`.
  */
 export function getCheatFormatHint(systemSlug?: SystemSlug): string {
   switch (systemSlug) {
+    case "md":
+      return "Supports Mega Drive Game Genie (XXXX-XXXX), Pro Action Replay (AAAAAA:VVVV or AAAAAA:VV), and Raw RAM/ROM (ADDR:VAL / ADDR:SIZE:VAL).";
+    case "sms":
+      return "Supports SMS/GG Game Genie (XXX-XXX or XXX-XXX-XXX), Pro Action Replay (00AAAA-VV or 00AAAAVV), and Raw RAM (ADDR:VAL / ADDR:SIZE:VAL).";
     case "pce":
       return "Supports PCE Raw RAM/ROM cheats (2000:FF, 2000:2:03E7, 2000:1:FF=01, ROM:14BC:00=03) and 8-hex AAAAAAVV.";
     case "gb":
@@ -961,7 +1230,7 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
     case "x68k":
       return "Supports X68000 (24-bit $000000–$BFFFFF) & X68030 (32-bit $01000000+) Raw RAM/ROM cheats (001000:FF, 001000:2:03E7, 01000000:4:DEADBEEF, ROM:FF0000:4E=71).";
     default:
-      return "Supports Raw (0000:FF), PSX GameShark (80012345 03E7), GBA GameShark/AR (02001234 000000FF), GB/GBC Game Genie (XXX-XXX / XXX-XXX-XXX), GB GameShark (01XXYYYY), PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
+      return "Supports Raw (0000:FF), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
 }
 
@@ -970,6 +1239,10 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
  */
 export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
   switch (systemSlug) {
+    case "md":
+      return "Code (e.g. REBT-A6XJ, FF1234:0099, 001234:4E71, 0010:99)";
+    case "sms":
+      return "Code (e.g. 001-50F, 001-50F-E6A, 00C010-99, 0010:99)";
     case "pce":
       return "Code (e.g. 2000:FF, 2000:2:03E7, 0010:99)";
     case "gb":
@@ -987,7 +1260,7 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
     case "x68k":
       return "Code (e.g. 001000:FF, 001000:2:03E7, 01000000:4:12345678, ROM:FF0000:4E=71)";
     default:
-      return "Code (e.g. 0000:80, 80012340 03E7, 02001234 000000FF, _L 0x00000000 0x000000FF, SXIOPO)";
+      return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }
 }
 
@@ -1043,6 +1316,11 @@ export function parseCheatCode(
   }
 
   const cleaned = trimmedUpper.replace(/\s+/g, "");
+
+  // Mega Drive explicit PAR routing (strict 6-hex + ':'|'-' + 2|4-hex without '=' takes priority over generic ADDR:VAL)
+  if (systemSlug === "md" && !cleaned.includes("=") && MdParDecoder.STRICT_RE.test(cleaned)) {
+    return MdParDecoder.decode(rawCode, name);
+  }
 
   // Raw format: ADDR:VAL, ADDR:SIZE:VAL, REGION:ADDR:SIZE:VAL, or ROM:ADDR:VAL (optional =COMP suffix, $/0x prefix)
   const eqIdx = cleaned.indexOf("=");
@@ -1257,6 +1535,25 @@ export function parseCheatCode(
   // PSX explicit mode: route non-raw syntax to PsxGameSharkDecoder (matches Rust 100%)
   if (systemSlug === "psx") {
     return PsxGameSharkDecoder.decode(rawCode, name);
+  }
+
+  // Mega Drive explicit mode: non-raw codes route to MdGameGenieDecoder (matching Rust 100%)
+  if (systemSlug === "md") {
+    return MdGameGenieDecoder.decode(rawCode, name);
+  }
+
+  // SMS / Game Gear explicit mode: 6/9 hex -> SmsGameGenieDecoder, 8 hex -> SmsParDecoder (matching Rust 100%)
+  if (systemSlug === "sms") {
+    const smsHex = cleaned.replace(/-/g, "");
+    if (/^[0-9A-F]{6}$/.test(smsHex) || /^[0-9A-F]{9}$/.test(smsHex)) {
+      return SmsGameGenieDecoder.decode(rawCode, name);
+    }
+    if (/^[0-9A-F]{8}$/.test(smsHex)) {
+      return SmsParDecoder.decode(rawCode, name);
+    }
+    throw new Error(
+      `Unrecognized SMS/GG cheat '${rawCode}'. Use Raw (0010:99), Game Genie (XXX-XXX / XXX-XXX-XXX), or Pro Action Replay (00AAAA-VV / 00AAAAVV).`,
+    );
   }
 
   // Unambiguous GB / GBC Game Genie formats in generic mode: XXX-XXX, XXX-XXX-XXX, or 9 hex digits

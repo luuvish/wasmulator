@@ -14,6 +14,10 @@ import {
   type GbaRuntimeConfig,
   type GbaVideoOptions,
   type InterlaceField,
+  type MdPadMode,
+  type MdRegion,
+  type MdRuntimeConfig,
+  type MdVideoOptions,
   type MovieStats,
   type MsxExpansionAudioConfig,
   type MsxMachineProfile,
@@ -44,6 +48,9 @@ import {
   type ResetKind,
   type RewindStats,
   type RumbleState,
+  type SmsProfile,
+  type SmsRuntimeConfig,
+  type SmsVideoOptions,
   type SnesMousePort,
   type SnesRegion,
   type SnesRuntimeConfig,
@@ -109,9 +116,12 @@ export interface WorkerReadyEvent {
   readonly psxConfig?: PsxRuntimeConfig;
   readonly pceConfig?: PceRuntimeConfig;
   readonly pc88Config?: Pc88RuntimeConfig;
+  readonly mdConfig?: MdRuntimeConfig;
+  readonly smsConfig?: SmsRuntimeConfig;
   readonly x68kConfig?: X68kRuntimeConfig;
   readonly x68kCowStats?: X68kCowOverlayStats;
   readonly handlesNativeGbColorCorrection?: boolean;
+  readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
 }
@@ -148,6 +158,19 @@ export interface SnesRegionUpdatedEvent {
 
 export interface PsxRegionUpdatedEvent {
   readonly region: PsxRegion;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface MdRegionUpdatedEvent {
+  readonly region: MdRegion;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface SmsProfileUpdatedEvent {
+  readonly profile: SmsProfile;
+  readonly displayName: string;
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
 }
@@ -200,6 +223,11 @@ export interface WorkerClientCallbacks {
   }): void;
   onPceVideoOptionsUpdated?(options: PceVideoOptions): void;
   onPcePadModeUpdated?(config: PcePadConfig): void;
+  onMdRegionUpdated?(ev: MdRegionUpdatedEvent): void;
+  onMdPadModeUpdated?(mode: MdPadMode): void;
+  onMdVideoOptionsUpdated?(options: MdVideoOptions): void;
+  onSmsProfileUpdated?(ev: SmsProfileUpdatedEvent): void;
+  onSmsVideoOptionsUpdated?(options: SmsVideoOptions): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -301,11 +329,13 @@ export function applyMainThreadCalibration(
   systemSlug: SystemSlug,
   calibration: CalibrationConfig,
   handlesNativeGbColorCorrection: boolean,
+  handlesNativeSmsColorCorrection = false,
 ): CalibrationConfig {
   const effective = resolveRendererCalibration(
     systemSlug,
     calibration,
     handlesNativeGbColorCorrection,
+    handlesNativeSmsColorCorrection,
   );
   renderer.setCalibration(effective);
   return effective;
@@ -319,6 +349,7 @@ export class EmulatorWorkerClient {
   private mainRenderer: RenderBackend | null = null;
   private activeSystemSlug: SystemSlug = "nes";
   private handlesNativeGbColorCorrection = false;
+  private handlesNativeSmsColorCorrection = false;
   private lastCalibration: CalibrationConfig | null = null;
   private usingOffscreen = false;
   private busy = false;
@@ -374,6 +405,7 @@ export class EmulatorWorkerClient {
   }): Promise<void> {
     this.activeSystemSlug = params.systemSlug;
     this.handlesNativeGbColorCorrection = false;
+    this.handlesNativeSmsColorCorrection = false;
     this.transportMode = params.transport.mode;
     const width = Math.max(1, params.canvas.width || 640);
     const height = Math.max(1, params.canvas.height || 480);
@@ -425,6 +457,7 @@ export class EmulatorWorkerClient {
   loadSystem(systemSlug: SystemSlug): void {
     this.activeSystemSlug = systemSlug;
     this.handlesNativeGbColorCorrection = false;
+    this.handlesNativeSmsColorCorrection = false;
     this.busy = false;
     this.post({ type: "load-system", systemSlug });
   }
@@ -599,6 +632,26 @@ export class EmulatorWorkerClient {
     this.post({ type: "set-pce-pad-mode", config });
   }
 
+  setMdRegion(region: MdRegion): void {
+    this.post({ type: "set-md-region", region });
+  }
+
+  setMdPadMode(mode: MdPadMode): void {
+    this.post({ type: "set-md-pad-mode", mode });
+  }
+
+  setMdVideoOptions(options: MdVideoOptions): void {
+    this.post({ type: "set-md-video-options", options });
+  }
+
+  setSmsProfile(profile: SmsProfile): void {
+    this.post({ type: "set-sms-profile", profile });
+  }
+
+  setSmsVideoOptions(options: SmsVideoOptions): void {
+    this.post({ type: "set-sms-video-options", options });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -692,6 +745,7 @@ export class EmulatorWorkerClient {
         this.activeSystemSlug,
         calibration,
         this.handlesNativeGbColorCorrection,
+        this.handlesNativeSmsColorCorrection,
       );
     }
     this.post({ type: "set-calibration", calibration });
@@ -834,12 +888,14 @@ export class EmulatorWorkerClient {
         this.busy = false;
         this.activeSystemSlug = msg.descriptor.slug;
         this.handlesNativeGbColorCorrection = Boolean(msg.handlesNativeGbColorCorrection);
+        this.handlesNativeSmsColorCorrection = Boolean(msg.handlesNativeSmsColorCorrection);
         if (this.mainRenderer && this.lastCalibration) {
           applyMainThreadCalibration(
             this.mainRenderer,
             this.activeSystemSlug,
             this.lastCalibration,
             this.handlesNativeGbColorCorrection,
+            this.handlesNativeSmsColorCorrection,
           );
         }
         const backend: RendererBackendKind =
@@ -865,9 +921,12 @@ export class EmulatorWorkerClient {
           psxConfig: msg.psxConfig,
           pceConfig: msg.pceConfig,
           pc88Config: msg.pc88Config,
+          mdConfig: msg.mdConfig,
+          smsConfig: msg.smsConfig,
           x68kConfig: msg.x68kConfig,
           x68kCowStats: msg.x68kCowStats,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
+          handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
         });
@@ -1167,6 +1226,40 @@ export class EmulatorWorkerClient {
 
       case "pce-pad-mode-updated": {
         this.callbacks.onPcePadModeUpdated?.(msg.config);
+        break;
+      }
+
+      case "md-region-updated": {
+        this.callbacks.onMdRegionUpdated?.({
+          region: msg.region,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "md-pad-mode-updated": {
+        this.callbacks.onMdPadModeUpdated?.(msg.mode);
+        break;
+      }
+
+      case "md-video-options-updated": {
+        this.callbacks.onMdVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "sms-profile-updated": {
+        this.callbacks.onSmsProfileUpdated?.({
+          profile: msg.profile,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "sms-video-options-updated": {
+        this.callbacks.onSmsVideoOptionsUpdated?.(msg.options);
         break;
       }
 

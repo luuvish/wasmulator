@@ -12,6 +12,8 @@ export const enum SystemId {
   Psx = 8,
   Pce = 9,
   Pc88 = 10,
+  Md = 11,
+  Sms = 12,
   X68k = 13,
 }
 
@@ -26,6 +28,8 @@ export type SystemSlug =
   | "psx"
   | "pce"
   | "pc88"
+  | "md"
+  | "sms"
   | "x68k";
 
 export type ResetKind = "soft" | "hard";
@@ -499,6 +503,184 @@ export const DEFAULT_PC88_RUNTIME_CONFIG: Pc88RuntimeConfig = {
   scanlines200: false,
 };
 
+export const MD_DISPLAY_WIDTH = 320;
+export const MD_DISPLAY_HEIGHT = 224;
+export const MD_DISPLAY_MAX_WIDTH = 320;
+export const MD_DISPLAY_MAX_HEIGHT = 448;
+
+/** Mega Drive NTSC native frame rate: `53693175 / (3420 * 262) ≈ 59.9227 Hz`. */
+export const MD_NTSC_FPS = {
+  num: 53693175,
+  den: 896040,
+} as const;
+
+/** Mega Drive PAL native frame rate: `53203424 / (3420 * 313) ≈ 49.7015 Hz`. */
+export const MD_PAL_FPS = {
+  num: 53203424,
+  den: 1070460,
+} as const;
+
+export type MdRegion = "auto" | "ntsc-u" | "ntsc-j" | "pal";
+
+export const MD_REGION_CODE: Record<MdRegion, number> = {
+  auto: 0,
+  "ntsc-u": 1,
+  "ntsc-j": 2,
+  pal: 3,
+};
+
+export function mdRegionFromCode(code: number): MdRegion {
+  switch (code) {
+    case 1:
+      return "ntsc-u";
+    case 2:
+      return "ntsc-j";
+    case 3:
+      return "pal";
+    case 0:
+    default:
+      return "auto";
+  }
+}
+
+export type MdPadMode = "3button" | "6button";
+
+export type MdDeinterlaceMode = "weave" | "bob";
+
+export interface MdVideoOptions {
+  readonly deinterlace: MdDeinterlaceMode;
+  readonly compositeBlend: boolean;
+  readonly spriteLimit: boolean;
+  readonly ym2612Ladder: boolean;
+}
+
+export const DEFAULT_MD_VIDEO_OPTIONS: MdVideoOptions = {
+  deinterlace: "weave",
+  compositeBlend: false,
+  spriteLimit: true,
+  ym2612Ladder: true,
+};
+
+export interface MdRuntimeConfig {
+  readonly region: MdRegion;
+  readonly padMode: MdPadMode;
+  readonly videoOptions: MdVideoOptions;
+}
+
+export const DEFAULT_MD_RUNTIME_CONFIG: MdRuntimeConfig = {
+  region: "auto",
+  padMode: "6button",
+  videoOptions: { ...DEFAULT_MD_VIDEO_OPTIONS },
+};
+
+export const MD_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  SAVE: 1,
+} as const;
+
+export const SMS_DISPLAY_WIDTH = 256;
+export const SMS_DISPLAY_HEIGHT = 192;
+export const SMS_DISPLAY_MAX_WIDTH = 256;
+export const SMS_DISPLAY_MAX_HEIGHT = 240;
+export const GG_DISPLAY_WIDTH = 160;
+export const GG_DISPLAY_HEIGHT = 144;
+
+/** SMS / Game Gear NTSC native frame rate: `53693175 / (3420 * 262) ≈ 59.9227 Hz`. */
+export const SMS_NTSC_FPS = {
+  num: 53693175,
+  den: 896040,
+} as const;
+
+/** SMS PAL native frame rate: `53203424 / (3420 * 313) ≈ 49.7015 Hz`. */
+export const SMS_PAL_FPS = {
+  num: 53203424,
+  den: 1070460,
+} as const;
+
+export type SmsProfile =
+  | "auto"
+  | "sms-ntsc"
+  | "sms-pal"
+  | "sms-japan-fm"
+  | "game-gear"
+  | "sg1000";
+
+export const SMS_PROFILE_CODE: Record<SmsProfile, number> = {
+  auto: 0,
+  "sms-ntsc": 1,
+  "sms-pal": 2,
+  "sms-japan-fm": 3,
+  "game-gear": 4,
+  sg1000: 5,
+};
+
+export function smsProfileFromCode(code: number): SmsProfile {
+  switch (code) {
+    case 1:
+      return "sms-ntsc";
+    case 2:
+      return "sms-pal";
+    case 3:
+      return "sms-japan-fm";
+    case 4:
+      return "game-gear";
+    case 5:
+      return "sg1000";
+    case 0:
+    default:
+      return "auto";
+  }
+}
+
+export type SmsFmMode = "auto" | "on" | "off";
+
+export const SMS_FM_MODE_CODE: Record<SmsFmMode, number> = {
+  auto: 0,
+  on: 1,
+  off: 2,
+};
+
+export function smsFmModeFromCode(code: number): SmsFmMode {
+  switch (code) {
+    case 1:
+      return "on";
+    case 2:
+      return "off";
+    case 0:
+    default:
+      return "auto";
+  }
+}
+
+export interface SmsVideoOptions {
+  readonly fmSoundUnit: SmsFmMode;
+  readonly spriteLimit: boolean;
+  readonly ggLcdColorCorrection: boolean;
+}
+
+export const DEFAULT_SMS_VIDEO_OPTIONS: SmsVideoOptions = {
+  fmSoundUnit: "auto",
+  spriteLimit: true,
+  ggLcdColorCorrection: true,
+};
+
+export interface SmsRuntimeConfig {
+  readonly profile: SmsProfile;
+  readonly videoOptions: SmsVideoOptions;
+}
+
+export const DEFAULT_SMS_RUNTIME_CONFIG: SmsRuntimeConfig = {
+  profile: "auto",
+  videoOptions: { ...DEFAULT_SMS_VIDEO_OPTIONS },
+};
+
+export const SMS_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  SAVE: 1,
+} as const;
+
+export const SMS_FIRMWARE_KEYS = ["sms-bios", "gg-bios"] as const;
+
 export const X68K_DISPLAY_MAX_WIDTH = 1024;
 export const X68K_DISPLAY_MAX_HEIGHT = 512;
 
@@ -593,7 +775,6 @@ export interface X68kCowOverlayStats {
   readonly dirty: boolean;
   readonly readOnlyLockConflict?: boolean;
 }
-
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -911,6 +1092,17 @@ export interface CoreInstance {
   getPsxControllerMode?(): PsxControllerMode;
   setPc88Profile?(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void;
   getPc88Config?(): Pc88RuntimeConfig;
+  setMdRegion?(region: MdRegion): void;
+  getMdRegion?(): MdRegion;
+  setMdPadMode?(mode: MdPadMode): void;
+  getMdPadMode?(): MdPadMode;
+  setMdVideoOptions?(options: MdVideoOptions): void;
+  getMdVideoOptions?(): MdVideoOptions;
+  setSmsProfile?(profile: SmsProfile): void;
+  getSmsProfile?(): SmsProfile;
+  setSmsVideoOptions?(options: SmsVideoOptions): void;
+  getSmsVideoOptions?(): SmsVideoOptions;
+  readonly handlesNativeSmsColorCorrection?: boolean;
   setX68kProfile?(profile: X68kMachineProfile, ramMb?: number): void;
   getX68kProfile?(): X68kMachineProfile;
   setX68kRamMb?(ramMb: number): void;
@@ -975,6 +1167,8 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "psx",
   "pce",
   "pc88",
+  "md",
+  "sms",
   "x68k",
 ];
 
@@ -1000,6 +1194,10 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "pce";
     case SystemId.Pc88:
       return "pc88";
+    case SystemId.Md:
+      return "md";
+    case SystemId.Sms:
+      return "sms";
     case SystemId.X68k:
       return "x68k";
   }
@@ -1027,6 +1225,10 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Pce;
     case "pc88":
       return SystemId.Pc88;
+    case "md":
+      return SystemId.Md;
+    case "sms":
+      return SystemId.Sms;
     case "x68k":
       return SystemId.X68k;
   }
@@ -1119,6 +1321,27 @@ export function detectSystemFromMedia(
         }
       }
     }
+    // Mega Drive / Genesis ROM header at $0100 ("SEGA MEGA DRIVE" / "SEGA GENESIS")
+    // or Super Magic Drive (.smd) 512-byte copier header magic (bytes 8..9 = AA BB)
+    if (
+      asciiMatchAt(headerBytes, 0x100, "SEGA MEGA DRIVE") ||
+      asciiMatchAt(headerBytes, 0x100, "SEGA GENESIS") ||
+      asciiMatchAt(headerBytes, 0x100, "SEGA SSF") ||
+      asciiMatchAt(headerBytes, 0x100, "SEGA EVERDRIVE") ||
+      (headerBytes.byteLength >= 512 &&
+        headerBytes[8] === 0xaa &&
+        headerBytes[9] === 0xbb &&
+        headerBytes[10] === 0x06)
+    ) {
+      return "md";
+    }
+    // Master System / Game Gear "TMR SEGA" header at $7FF0 / $3FF0 / $1FF0 (+ optional 512B copier header)
+    const smsHeaderOffsets = [0x7ff0, 0x3ff0, 0x1ff0, 0x81f0, 0x41f0, 0x21f0];
+    for (const off of smsHeaderOffsets) {
+      if (asciiMatchAt(headerBytes, off, "TMR SEGA")) {
+        return "sms";
+      }
+    }
   }
 
   if (lower.endsWith(".cso")) return "psp";
@@ -1174,6 +1397,12 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
     lower.endsWith(".cmt")
   ) {
     return "pc88";
+  }
+  if (lower.endsWith(".md") || lower.endsWith(".gen") || lower.endsWith(".smd")) {
+    return "md";
+  }
+  if (lower.endsWith(".sms") || lower.endsWith(".gg") || lower.endsWith(".sg")) {
+    return "sms";
   }
   if (
     lower.endsWith(".xdf") ||
@@ -1289,6 +1518,23 @@ export function detectMediaSlotForFilename(
       return PC88_MEDIA_SLOT.DRIVE_1;
     }
     return PC88_MEDIA_SLOT.DRIVE_1;
+  }
+  if (slug === "md") {
+    if (
+      lower.endsWith(".srm") ||
+      lower.endsWith(".sav") ||
+      lower.endsWith(".eep") ||
+      lower.endsWith(".ram")
+    ) {
+      return MD_MEDIA_SLOT.SAVE;
+    }
+    return MD_MEDIA_SLOT.CARTRIDGE;
+  }
+  if (slug === "sms") {
+    if (lower.endsWith(".sav") || lower.endsWith(".srm") || lower.endsWith(".eep")) {
+      return SMS_MEDIA_SLOT.SAVE;
+    }
+    return SMS_MEDIA_SLOT.CARTRIDGE;
   }
   if (slug === "x68k") {
     if (lower.endsWith(".hdf") || lower.endsWith(".hds")) {

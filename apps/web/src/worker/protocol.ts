@@ -12,6 +12,10 @@ import type {
   GbaRuntimeConfig,
   GbaVideoOptions,
   InterlaceField,
+  MdPadMode,
+  MdRegion,
+  MdRuntimeConfig,
+  MdVideoOptions,
   MovieStats,
   MsxExpansionAudioConfig,
   MsxMachineProfile,
@@ -42,6 +46,9 @@ import type {
   ResetKind,
   RewindStats,
   RumbleState,
+  SmsProfile,
+  SmsRuntimeConfig,
+  SmsVideoOptions,
   SnesMousePort,
   SnesRegion,
   SnesRuntimeConfig,
@@ -127,6 +134,11 @@ export type MainToWorkerMessage =
   | { type: "set-pce-profile"; profile: PceHardwareProfile }
   | { type: "set-pce-video-options"; options: PceVideoOptions }
   | { type: "set-pce-pad-mode"; config: PcePadConfig }
+  | { type: "set-md-region"; region: MdRegion }
+  | { type: "set-md-pad-mode"; mode: MdPadMode }
+  | { type: "set-md-video-options"; options: MdVideoOptions }
+  | { type: "set-sms-profile"; profile: SmsProfile }
+  | { type: "set-sms-video-options"; options: SmsVideoOptions }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -194,9 +206,12 @@ export type WorkerToMainMessage =
       psxConfig?: PsxRuntimeConfig;
       pceConfig?: PceRuntimeConfig;
       pc88Config?: Pc88RuntimeConfig;
+      mdConfig?: MdRuntimeConfig;
+      smsConfig?: SmsRuntimeConfig;
       x68kConfig?: X68kRuntimeConfig;
       x68kCowStats?: X68kCowOverlayStats;
       handlesNativeGbColorCorrection?: boolean;
+      handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
     }
@@ -369,6 +384,31 @@ export type WorkerToMainMessage =
   | {
       type: "pce-pad-mode-updated";
       config: PcePadConfig;
+    }
+  | {
+      type: "md-region-updated";
+      region: MdRegion;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "md-pad-mode-updated";
+      mode: MdPadMode;
+    }
+  | {
+      type: "md-video-options-updated";
+      options: MdVideoOptions;
+    }
+  | {
+      type: "sms-profile-updated";
+      profile: SmsProfile;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "sms-video-options-updated";
+      options: SmsVideoOptions;
     }
   | {
       type: "psp-utility-dialog";
