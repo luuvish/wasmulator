@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room Sharp X68000 / X68030 verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/x68k.toml [--filter <name>]
+#
+# All 6 clean-room bootable `.xdf`, `.dim`, and `.hdf` hardware test images are
+# generated deterministically on demand into git-ignored `local/test-suites/x68k/open/` via:
+#   python3 tools/x68k-open-tests/generate.py
+#   python3 tools/x68k-open-tests/generate.py --verify
+# Upstream MIT Tier 1 (`SingleStepTests/m68000`) & Tier 2 (`buffis/x68k-testipl`
+# standalone POST IPL ROM, zero Sharp code) assets are procured on demand via:
+#   python3 tools/test-fetch/fetch-suites.py --system x68k
+# Zero binary/ROM/disk images or proprietary Sharp IPL/CGROM/Human68k files are committed to Git.
+#
+# Note: Wave 2B will calibrate pinned `xxhash64` framebuffer hashes and attach
+# `tests/movies/x68k-smoke.wmov.jsonl` once `sys-x68k` is wired into `apps/cli`.
+
+schema_version = 1
+system = "x68k"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism (Dirty-Page XOR+LZ4 adaptive stride 4-6 over 2-12 MiB RAM):
+#   run(N), rewind(K), replay(K) == bit-exact state/frame/audio
+[determinism]
+profile = "x68000-xvi"
+smoke_rom = "x68k/open/x68k-video-crtc-cynthia-vicon.xdf"
+smoke_movie = ""
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. X68000 Ace / XVI MC68000 + CRTC + GVRAM (16/256/65536c) + Text + 128 Sprites/BG + Vicon
+# =============================================================================
+
+[[cases]]
+name = "x68000-ace-video-crtc-cynthia-vicon"
+suite = "x68k-open-tests"
+category = "video"
+profile = "x68000-ace"
+rom = "x68k/open/x68k-video-crtc-cynthia-vicon.xdf"
+frames = 120
+required = true
+description = "X68000 Ace (10 MHz 68000) CRTC 512x512 + R09 raster IRQ, 16/256/65536c GVRAM, 4-plane Text, 128 Cynthia sprites & BG0/BG1, Vicon priority"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "x68000-xvi-video-crtc-cynthia-vicon"
+suite = "x68k-open-tests"
+category = "video"
+profile = "x68000-xvi"
+rom = "x68k/open/x68k-video-crtc-cynthia-vicon.xdf"
+frames = 120
+required = true
+description = "X68000 XVI (16 MHz 68000) CRTC 512x512 + R09 raster IRQ, 16/256/65536c GVRAM, 4-plane Text, 128 Cynthia sprites & BG0/BG1, Vicon priority"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. X68030 32-Bit ISA + On-Chip PMMU + MC68881/68882 FPU
+# =============================================================================
+
+[[cases]]
+name = "x68030-isa-pmmu-fpu"
+suite = "x68k-open-tests"
+category = "cpu-mmu-fpu"
+profile = "x68030"
+rom = "x68k/open/x68030-isa-pmmu-fpu.xdf"
+frames = 120
+required = true
+description = "X68030 (25 MHz MC68030+68881/68882) 32-bit ISA (MULS.L/DIVSL.L/EXTB.L/BFEXTU/BFINS/CAS.L/VBR/bd32), PMMU (CRP/TC/PFLUSHA) & Line-F FPU arithmetic"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 3. YM2151 OPM FM + MC68901 MFP Timer IRQ + HD63450 DMAC Ch3 -> OKI MSM6258 ADPCM
+# =============================================================================
+
+[[cases]]
+name = "x68000-ace-audio-opm-mfp-dmac-adpcm"
+suite = "x68k-open-tests"
+category = "audio"
+profile = "x68000-ace"
+rom = "x68k/open/x68k-audio-opm-mfp-dmac-adpcm.xdf"
+frames = 120
+required = true
+description = "X68000 Ace YM2151 OPM stereo FM + Timer A/B IRQ via MFP + HD63450 Ch3 DMAC -> OKI MSM6258 ADPCM playback"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "x68000-xvi-audio-opm-mfp-dmac-adpcm"
+suite = "x68k-open-tests"
+category = "audio"
+profile = "x68000-xvi"
+rom = "x68k/open/x68k-audio-opm-mfp-dmac-adpcm.xdf"
+frames = 120
+required = true
+description = "X68000 XVI YM2151 OPM stereo FM + Timer A/B IRQ via MFP + HD63450 Ch3 DMAC -> OKI MSM6258 ADPCM playback"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "x68030-audio-opm-mfp-dmac-adpcm"
+suite = "x68k-open-tests"
+category = "audio"
+profile = "x68030"
+rom = "x68k/open/x68k-audio-opm-mfp-dmac-adpcm.xdf"
+frames = 120
+required = true
+description = "X68030 YM2151 OPM stereo FM + Timer A/B IRQ via MFP + HD63450 Ch3 DMAC -> OKI MSM6258 ADPCM playback"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 4. Clean-Room HLE IPL/IOCS + Embedded `jis-font` CGROM + `.xdf` / `.dim` FDD & `.hdf` CoW HDD
+# =============================================================================
+
+[[cases]]
+name = "x68000-ace-hle-iocs-kanji-fdd-xdf"
+suite = "x68k-open-tests"
+category = "hle-fdd"
+profile = "x68000-ace"
+rom = "x68k/open/x68k-hle-iocs-kanji-fdd.xdf"
+frames = 120
+required = true
+description = "X68000 Ace HLE IPL/IOCS (.xdf): TRAP #15 console/JIS Kanji (_FNTGET), joypad/mouse & _B_READ/_B_WRITE FDD round-trip"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "x68000-xvi-hle-iocs-kanji-fdd-dim"
+suite = "x68k-open-tests"
+category = "hle-fdd"
+profile = "x68000-xvi"
+rom = "x68k/open/x68k-hle-iocs-kanji-fdd.dim"
+frames = 120
+required = true
+description = "X68000 XVI HLE IPL/IOCS (.dim 256 B DIFC HEADER): TRAP #15 console/JIS Kanji (_FNTGET), joypad/mouse & _B_READ/_B_WRITE FDD round-trip"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "x68000-xvi-hle-iocs-cow-hdd-hdf"
+suite = "x68k-open-tests"
+category = "hle-hdd"
+profile = "x68000-xvi"
+rom = "x68k/open/x68k-hle-iocs-cow-hdd.hdf"
+frames = 120
+required = true
+description = "X68000 XVI HLE IPL/IOCS (.hdf SASI/SCSI HDD): TRAP #15 console/JIS Kanji & multi-block _B_READ/_B_WRITE CoW HDD overlay writes"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "x68030-hle-iocs-cow-hdd-hdf"
+suite = "x68k-open-tests"
+category = "hle-hdd"
+profile = "x68030"
+rom = "x68k/open/x68k-hle-iocs-cow-hdd.hdf"
+frames = 120
+required = true
+description = "X68030 HLE IPL/IOCS (.hdf SASI/SCSI HDD): TRAP #15 console/JIS Kanji & multi-block _B_READ/_B_WRITE CoW HDD overlay writes"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 5. Upstream MIT Hardware Diagnostic IPL ROM (`buffis/x68k-testipl`)
+# =============================================================================
+
+[[cases]]
+name = "x68000-xvi-buffis-testipl-post"
+suite = "x68k-testipl"
+category = "hardware-post"
+profile = "x68000-xvi"
+rom = ""
+frames = 240
+required = true
+description = "buffis/x68k-testipl (MIT, zero Sharp code) standalone 128 KiB POST IPL testing MFP, CRTC, RTC, DMAC, OPM, PPI, FDC, SCSI, VRAM, SRAM & Main RAM"
+
+[cases.bios]
+x68k-ipl = "x68k/testipl/testipl.dat"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

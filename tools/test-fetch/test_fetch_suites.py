@@ -94,6 +94,8 @@ class FetchSuitesTests(unittest.TestCase):
             "pce-joypad-tester",
             "pce-cd-seek",
             "pce-keyboard-test",
+            "x68k-single-step-m68000",
+            "x68k-testipl",
         ):
             self.assertIn(required_suite, suite_ids)
 
@@ -545,6 +547,78 @@ class FetchSuitesTests(unittest.TestCase):
         self.assertTrue(any(v > 0 for v in pc88_mouse_dx) and any(v < 0 for v in pc88_mouse_dx))
         self.assertTrue(any(v > 0 for v in pc88_mouse_dy) and any(v < 0 for v in pc88_mouse_dy))
         self.assertEqual(pc88_mouse_btns & 0x03, 0x03)
+
+        # Cross-validate tests/suites/x68k.toml, Phase 12 fetch-suites pins, and
+        # clean-room tools/x68k-open-tests/generate.py output paths.
+        x68k_gen_path = repo_root / "tools" / "x68k-open-tests" / "generate.py"
+        self.assertTrue(x68k_gen_path.is_file())
+        x68k_spec = importlib.util.spec_from_file_location("x68k_open_tests_generate", x68k_gen_path)
+        assert x68k_spec is not None and x68k_spec.loader is not None
+        x68k_gen = importlib.util.module_from_spec(x68k_spec)
+        sys.modules[x68k_spec.name] = x68k_gen
+        x68k_spec.loader.exec_module(x68k_gen)
+
+        x68k_generated_rels = {f"x68k/open/{spec.filename}" for spec in x68k_gen.IMAGE_SPECS}
+        self.assertEqual(len(x68k_generated_rels), 6)
+        x68k_expected_shas = {
+            f"x68k/open/{name}": sha for name, sha in x68k_gen.EXPECTED_SHA256.items()
+        }
+        self.assertEqual(set(x68k_expected_shas.keys()), x68k_generated_rels)
+
+        for x68k_suite_id, expected_tier in (
+            ("x68k-single-step-m68000", 1),
+            ("x68k-testipl", 2),
+        ):
+            entry = suites_by_id[x68k_suite_id]
+            self.assertEqual(entry["system"], "x68k")
+            self.assertEqual(entry["tier"], expected_tier)
+            self.assertIn(entry["license"], fetch_suites.ALLOWED_LICENSES)
+
+        x68k_suite_path = repo_root / "tests" / "suites" / "x68k.toml"
+        self.assertTrue(x68k_suite_path.is_file())
+        x68k_suite_text = x68k_suite_path.read_text(encoding="utf-8")
+        x68k_suite = fetch_suites.loads_toml(x68k_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(x68k_suite_text), x68k_suite)
+        self.assertEqual(x68k_suite["schema_version"], 1)
+        self.assertEqual(x68k_suite["system"], "x68k")
+        self.assertEqual(x68k_suite["asset_root"], "local/test-suites")
+        self.assertEqual(x68k_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_x68k_profiles = {"x68000-ace", "x68000-xvi", "x68030"}
+        x68k_det = x68k_suite["determinism"]
+        self.assertIn(x68k_det["profile"], valid_x68k_profiles)
+        self.assertIn(x68k_det["smoke_rom"], x68k_generated_rels)
+        self.assertEqual(x68k_det["total_frames"], 120)
+        self.assertEqual(x68k_det["save_state_split_frame"], 60)
+        self.assertEqual(x68k_det["rewind_frames"], 30)
+
+        seen_x68k_cases: set[str] = set()
+        covered_x68k_images: set[str] = set()
+        covered_x68k_profiles: set[str] = set()
+        for case in x68k_suite["cases"]:
+            self.assertNotIn(case["name"], seen_x68k_cases)
+            seen_x68k_cases.add(case["name"])
+            self.assertIn(case["profile"], valid_x68k_profiles)
+            covered_x68k_profiles.add(case["profile"])
+            rom_rel = case.get("rom", "")
+            if rom_rel:
+                self.assertIn(
+                    rom_rel,
+                    x68k_generated_rels | all_dests,
+                    f"X68k case {case['name']} references unknown image {rom_rel}",
+                )
+                if rom_rel in x68k_generated_rels and case.get("required", True):
+                    covered_x68k_images.add(rom_rel)
+            for slot_id, bios_rel in case.get("bios", {}).items():
+                self.assertIn(
+                    bios_rel,
+                    all_dests,
+                    f"X68k case {case['name']} BIOS slot {slot_id} references unprocured asset {bios_rel}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertEqual(covered_x68k_images, x68k_generated_rels)
+        self.assertEqual(covered_x68k_profiles, valid_x68k_profiles)
 
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
