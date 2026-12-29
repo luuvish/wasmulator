@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: MIT
+
 [package]
 name = "wasmulator-sound-psx-spu"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-authors = ["wasmulator contributors"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "Clean-room PS1 / PSX 24-channel SPU: 512 KiB Sound RAM, Sony 4-bit ADPCM, 4-tap Gaussian interpolation, ADSR, pitch modulation, noise, capture buffers, IRQ9, and hardware reverb"
-
-# Standalone during Phase 8 Wave 1; Wave 2 registers this crate into root Cargo.toml.
-[workspace]
 
 [features]
 default = ["std", "serde"]
@@ -16,7 +14,7 @@ std = ["serde?/std"]
 serde = ["dep:serde"]
 
 [dependencies]
-serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json = "1.0"
+serde_json = { workspace = true }

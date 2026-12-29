@@ -1497,6 +1497,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cdrom-drive"
+version = "0.1.0"
+dependencies = [
+ "lz4_flex",
+ "miniz_oxide 0.8.9",
+ "serde",
+ "wasmulator-core-api",
+]
+
+[[package]]
 name = "wasmulator-cli"
 version = "0.1.0"
 dependencies = [
@@ -1553,6 +1563,14 @@ dependencies = [
 
 [[package]]
 name = "wasmulator-cpu-mips-allegrex"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wasmulator-cpu-mips-r3000a"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -1691,6 +1709,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-psx"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-cdrom-drive",
+ "wasmulator-core-api",
+ "wasmulator-cpu-mips-r3000a",
+ "wasmulator-runtime-common",
+ "wasmulator-sound-psx-spu",
+ "wasmulator-wasm-bridge",
+]
+
+[[package]]
 name = "wasmulator-runtime-common"
 version = "0.1.0"
 dependencies = [
@@ -1751,6 +1786,14 @@ dependencies = [
 
 [[package]]
 name = "wasmulator-sound-psp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wasmulator-sound-psx-spu"
 version = "0.1.0"
 dependencies = [
  "serde",

@@ -10,6 +10,7 @@ members = [
     "crates/chips/cpu-65816",
     "crates/chips/cpu-arm",
     "crates/chips/cpu-mips-allegrex",
+    "crates/chips/cpu-mips-r3000a",
     "crates/chips/cpu-z80",
     "crates/chips/cpu-spc700",
     "crates/chips/cpu-sm83",
@@ -18,6 +19,8 @@ members = [
     "crates/chips/sound-y8950",
     "crates/chips/sound-opl4",
     "crates/chips/sound-psp",
+    "crates/chips/sound-psx-spu",
+    "crates/chips/cdrom-drive",
     "crates/chips/fdc-disk",
     "crates/chips/snes-coproc",
     "crates/chips/psp-ge",
@@ -28,6 +31,7 @@ members = [
     "crates/systems/sys-psp",
     "crates/systems/sys-gba",
     "crates/systems/sys-gb",
+    "crates/systems/sys-psx",
     "apps/cli",
 ]
 
@@ -49,6 +53,7 @@ wasmulator-cpu-6502 = { path = "crates/chips/cpu-6502" }
 wasmulator-cpu-65816 = { path = "crates/chips/cpu-65816" }
 wasmulator-cpu-arm = { path = "crates/chips/cpu-arm" }
 wasmulator-cpu-mips-allegrex = { path = "crates/chips/cpu-mips-allegrex" }
+wasmulator-cpu-mips-r3000a = { path = "crates/chips/cpu-mips-r3000a" }
 wasmulator-cpu-z80 = { path = "crates/chips/cpu-z80" }
 wasmulator-cpu-spc700 = { path = "crates/chips/cpu-spc700" }
 wasmulator-cpu-sm83 = { path = "crates/chips/cpu-sm83" }
@@ -57,6 +62,8 @@ wasmulator-sound-opll = { path = "crates/chips/sound-opll" }
 wasmulator-sound-y8950 = { path = "crates/chips/sound-y8950" }
 wasmulator-sound-opl4 = { path = "crates/chips/sound-opl4" }
 wasmulator-sound-psp = { path = "crates/chips/sound-psp" }
+wasmulator-sound-psx-spu = { path = "crates/chips/sound-psx-spu" }
+wasmulator-cdrom-drive = { path = "crates/chips/cdrom-drive" }
 wasmulator-fdc-disk = { path = "crates/chips/fdc-disk" }
 wasmulator-snes-coproc = { path = "crates/chips/snes-coproc" }
 wasmulator-psp-ge = { path = "crates/chips/psp-ge" }
@@ -69,6 +76,7 @@ wasmulator-nds = { path = "crates/systems/sys-nds" }
 wasmulator-psp = { path = "crates/systems/sys-psp" }
 wasmulator-gba = { path = "crates/systems/sys-gba" }
 wasmulator-gb = { path = "crates/systems/sys-gb" }
+wasmulator-psx = { path = "crates/systems/sys-psx" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
