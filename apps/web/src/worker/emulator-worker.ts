@@ -59,7 +59,12 @@ import {
   getNdsRuntimeConfig,
   mountLargeMediaDevice,
 } from "./nds-control.js";
-import { dispatchPc88ControlMessage, getPc88RuntimeConfig } from "./pc88-control.js";
+import {
+  dispatchPc88ControlMessage,
+  executeCoreRewindStep,
+  getPc88RuntimeConfig,
+  queryPc88DiskInfo,
+} from "./pc88-control.js";
 import {
   dispatchPspControlMessage,
   getPspRuntimeConfig,
@@ -388,11 +393,51 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
                 isWritable,
               );
               activeMediaBacking = mounted.backing;
-              rewindBuffer.clear();
+              if (!slotDesc?.hotSwappable) {
+                rewindBuffer.clear();
+              }
+              const casStatus = core.getCassetteStatus?.();
+              if (casStatus) {
+                post({ type: "cassette-status", status: casStatus });
+              }
+              const diskInfo = queryPc88DiskInfo(core, msg.slotId);
+              if (diskInfo) {
+                post({ type: "pc88-disk-info", info: diskInfo });
+              }
               post({
                 type: "notice",
                 severity: "info",
-                message: `Mounted pinned OPFS image '${msg.name}' (${(dev.byteLength / (1024 * 1024)).toFixed(1)} MiB · ${mounted.hostStreamed ? "OPFS SyncAccessHandle stream" : "header + block cache"}).`,
+                message: `Mounted pinned OPFS image '${msg.name}' (${(dev.byteLength / (1024 * 1024)).toFixed(1)} MiB · ${mounted.hostStreamed ? "OPFS SyncAccessHandle stream" : mounted.fullBytesLoaded ? "OPFS full image" : "header + block cache"}).`,
+              });
+              break;
+            }
+            const fallbackBytes = await opfsStore.readBytes("pinned", msg.pinnedKey);
+            if (fallbackBytes) {
+              const dev = new MemoryBlockDevice(msg.name, fallbackBytes, isWritable);
+              blockStorage.mount(msg.slotId, dev);
+              activeMediaBacking = dev.kind;
+              core.mountMedia(
+                msg.slotId,
+                msg.name,
+                fallbackBytes,
+                fallbackBytes.byteLength,
+                isWritable,
+              );
+              if (!slotDesc?.hotSwappable) {
+                rewindBuffer.clear();
+              }
+              const casStatus = core.getCassetteStatus?.();
+              if (casStatus) {
+                post({ type: "cassette-status", status: casStatus });
+              }
+              const diskInfo = queryPc88DiskInfo(core, msg.slotId);
+              if (diskInfo) {
+                post({ type: "pc88-disk-info", info: diskInfo });
+              }
+              post({
+                type: "notice",
+                severity: "info",
+                message: `Mounted pinned OPFS image '${msg.name}' (${(fallbackBytes.byteLength / (1024 * 1024)).toFixed(1)} MiB · RAM copy).`,
               });
               break;
             }
@@ -451,6 +496,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           if (casStatus) {
             post({ type: "cassette-status", status: casStatus });
           }
+          const diskInfo = queryPc88DiskInfo(core, msg.slotId);
+          if (diskInfo) {
+            post({ type: "pc88-disk-info", info: diskInfo });
+          }
           const slotLabel = slotDesc?.label ?? `Slot ${msg.slotId}`;
           post({
             type: "notice",
@@ -468,6 +517,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           const casStatus = core.getCassetteStatus?.();
           if (casStatus) {
             post({ type: "cassette-status", status: casStatus });
+          }
+          const diskInfo = queryPc88DiskInfo(core, msg.slotId);
+          if (diskInfo) {
+            post({ type: "pc88-disk-info", info: diskInfo });
           }
         }
       } catch (err) {
@@ -497,6 +550,12 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       const casStatus = core?.getCassetteStatus?.();
       if (casStatus) {
         post({ type: "cassette-status", status: casStatus });
+      }
+      if (core) {
+        const diskInfo = queryPc88DiskInfo(core, msg.slotId);
+        if (diskInfo) {
+          post({ type: "pc88-disk-info", info: diskInfo });
+        }
       }
       break;
     }
@@ -713,14 +772,19 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
-    case "set-pc88-profile": {
+    case "set-pc88-profile":
+    case "pc88-select-disk": {
       if (!core) return;
       const result = dispatchPc88ControlMessage(core, msg);
       if (result.clearRewind) {
         rewindBuffer.clear();
       }
       if (result.response) {
-        post(result.response);
+        if (result.response.type === "pc88-profile-updated") {
+          post({ ...result.response, rewindStats: getRewindStats() });
+        } else {
+          post(result.response);
+        }
       }
       break;
     }
@@ -838,8 +902,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
 
       const presented = presentActiveCoreFrame(lastStats.frameIndex);
 
-      const batteryDirty = core.consumeBatteryDirty();
+      // Query per-slot dirty media flags BEFORE consumeBatteryDirty() calls flush_persistent_storage()
+      // so per-drive FDC dirty flags (e.g. pc88_media_slot_dirty) are not wiped before inspection.
       const dirtyMediaSlots = core.consumeDirtyMediaSlots?.() ?? [];
+      const batteryDirty = core.consumeBatteryDirty();
       const pspUtilityDialog = pollCorePspUtilityDialog(core) ?? undefined;
       post(
         {
@@ -882,44 +948,23 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         post({ type: "step-skipped" });
         return;
       }
-      let landedFrame = 0;
-      if (core.handlesNativeRewind && core.rewindFrames) {
-        try {
-          const landed = core.rewindFrames(msg.steps);
-          if (landed === null) {
-            post({ type: "step-skipped", rewindStats: getRewindStats() });
-            return;
-          }
-          landedFrame = landed;
-        } catch (err) {
-          post({ type: "step-skipped", rewindStats: getRewindStats() });
+      const outcome = executeCoreRewindStep(core, rewindBuffer, msg.steps);
+      if (!outcome.ok) {
+        post({ type: "step-skipped", rewindStats: getRewindStats() });
+        if (outcome.error) {
           post({
             type: "notice",
             severity: "warn",
-            message: `Rewind restore failed: ${err instanceof Error ? err.message : String(err)}`,
+            message: `Rewind restore failed: ${outcome.error}`,
           });
-          return;
         }
-      } else {
-        const restored = rewindBuffer.pop(msg.steps);
-        if (!restored) {
-          post({ type: "step-skipped", rewindStats: getRewindStats() });
-          return;
-        }
-        try {
-          core.loadState(restored);
-        } catch (err) {
-          post({ type: "step-skipped", rewindStats: getRewindStats() });
-          post({
-            type: "notice",
-            severity: "warn",
-            message: `Rewind restore failed: ${err instanceof Error ? err.message : String(err)}`,
-          });
-          return;
-        }
+        return;
       }
 
-      // Render the restored frame immediately (audio muted)
+      // Always present and push the refreshed framebuffer immediately to the main thread
+      // (both OffscreenCanvas GPU and main-thread Transferable fallback) so holding Rewind
+      // updates the canvas smoothly on stride-1 2D and 3D cores alike.
+      const landedFrame = outcome.landedFrame;
       const presented = presentActiveCoreFrame(landedFrame);
 
       const zeroRumble = createZeroRumbleState();
@@ -955,6 +1000,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           gpuCmdBytes: presented.gpuCmdBytes,
           nds3dScale: presented.nds3dScale,
           psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
+          psx3dScale: core.descriptor.slug === "psx" ? (activeScale3d as Psx3dScale) : undefined,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
       );

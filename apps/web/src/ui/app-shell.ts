@@ -33,6 +33,7 @@ import {
   type Nds3dScale,
   type NdsRuntimeConfig,
   type Pc88BootMode,
+  type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
   type PceHardwareProfile,
@@ -114,6 +115,7 @@ import {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPc88FirmwareStatus,
+  formatPc88SubDiskOptionLabel,
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
@@ -125,6 +127,8 @@ import {
   gbaBatterySaveFilename,
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
+  getKeyboardCaptureReleaseHint,
+  isIdleWaitingForMedia,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
@@ -153,10 +157,12 @@ import {
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
+  shouldResetAfterOpfsFirmwareAutoMount,
   shouldUpdatePrimaryMediaSession,
   snesBatterySaveFilename,
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
+  SystemInitBarrier,
   type GlobalShortcutAction,
   type Pc88FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
@@ -168,6 +174,7 @@ export {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPc88FirmwareStatus,
+  formatPc88SubDiskOptionLabel,
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
@@ -179,6 +186,8 @@ export {
   gbaBatterySaveFilename,
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
+  getKeyboardCaptureReleaseHint,
+  isIdleWaitingForMedia,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
@@ -207,10 +216,12 @@ export {
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
+  shouldResetAfterOpfsFirmwareAutoMount,
   shouldUpdatePrimaryMediaSession,
   snesBatterySaveFilename,
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
+  SystemInitBarrier,
   type GlobalShortcutAction,
   type Pc88FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
@@ -271,6 +282,8 @@ export class WasmulatorApp {
     }
   >();
   private readonly dirtyFloppySlots = new Set<number>();
+  private readonly pc88DiskInfoBySlot = new Map<number, Pc88DiskSlotInfo>();
+  private readonly systemInitBarrier = new SystemInitBarrier();
   private msxProfile: MsxProfileConfig = { profile: "msx2plus", region: "ntsc" };
   private msxExpansionAudio: MsxExpansionAudioConfig = { ...DEFAULT_MSX_EXPANSION_AUDIO };
   private hasSavedMsxExpansionAudio = false;
@@ -419,7 +432,7 @@ export class WasmulatorApp {
 
     this.workerClient = new EmulatorWorkerClient({
       onReady: (ev) => {
-        this.workerReady = true;
+        const readyGen = this.systemInitBarrier.currentGeneration;
         this.coreIsMock = ev.isMock;
         this.transportMode = ev.transportMode;
         this.rendererBackend = ev.rendererBackend;
@@ -460,20 +473,6 @@ export class WasmulatorApp {
           nativeFpsDen: ev.descriptor.nativeFpsDen,
         });
         this.pacer.resetClock();
-        void this.applyDescriptorToUi(ev.descriptor);
-        this.toolbarEl.update({
-          systemSlug: this.systemSlug,
-          isMockCore: ev.isMock,
-          mediaName: this.currentMediaName,
-          hasKeyboardMatrix: this.input.hasKeyboardMatrix(),
-          keyboardCaptured: this.input.isKeyboardCaptured(),
-          hasRelativePointer: this.input.hasRelativePointer(),
-          pointerLocked: this.input.isPointerLockActive(),
-          hasMicrophone: this.input.hasMicrophone(),
-          liveMicActive: this.micCapture.isLiveMicEnabled,
-          syntheticBlowActive: this.micCapture.isSyntheticBlowActive,
-          lidClosed: this.input.isLidClosed(),
-        });
         this.hudEl.update({
           transportMode: ev.transportMode,
           rendererBackend: ev.rendererBackend,
@@ -487,11 +486,39 @@ export class WasmulatorApp {
           movie: ev.movieStats,
           rewindMode: this.pacer.getConfig().rewind,
         });
-        void this.initializeSystemRuntimeState(ev.descriptor);
-        this.syncEmptyStateOverlay();
         if (ev.notice) {
           this.toast.show(ev.notice, "info", 5500);
         }
+
+        // Complete UI descriptor binding and OPFS BYO firmware auto-mount BEFORE releasing the
+        // system-init barrier and starting rAF so drag-and-drop media mounts and diskless boots
+        // always run with saved BYO firmware already mounted.
+        void (async () => {
+          try {
+            await this.applyDescriptorToUi(ev.descriptor);
+            if (readyGen !== this.systemInitBarrier.currentGeneration) return;
+            this.toolbarEl.update({
+              systemSlug: this.systemSlug,
+              isMockCore: ev.isMock,
+              mediaName: this.currentMediaName,
+              hasKeyboardMatrix: this.input.hasKeyboardMatrix(),
+              keyboardCaptured: this.input.isKeyboardCaptured(),
+              hasRelativePointer: this.input.hasRelativePointer(),
+              pointerLocked: this.input.isPointerLockActive(),
+              hasMicrophone: this.input.hasMicrophone(),
+              liveMicActive: this.micCapture.isLiveMicEnabled,
+              syntheticBlowActive: this.micCapture.isSyntheticBlowActive,
+              lidClosed: this.input.isLidClosed(),
+            });
+            await this.initializeSystemRuntimeState(ev.descriptor);
+            if (readyGen !== this.systemInitBarrier.currentGeneration) return;
+            this.workerReady = true;
+            this.pacer.resetClock();
+            this.syncEmptyStateOverlay();
+          } finally {
+            this.systemInitBarrier.complete(readyGen);
+          }
+        })();
       },
       onFrame: (ev) => this.handleFrameTelemetry(ev),
       onShaderResult: (res) => {
@@ -554,10 +581,28 @@ export class WasmulatorApp {
           nativeFpsDen: ev.nativeFpsDen,
         });
         this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
         this.displayPanelEl.update({
           systemSlug: this.systemSlug,
           pc88Config: this.pc88Config,
         });
+        void this.refreshStoragePanel();
+      },
+      onPc88DiskInfo: (info) => {
+        if (info.diskCount > 0) {
+          this.pc88DiskInfoBySlot.set(info.slotId, info);
+        } else {
+          this.pc88DiskInfoBySlot.delete(info.slotId);
+        }
         void this.refreshStoragePanel();
       },
       onSnesRegionUpdated: (ev) => {
@@ -803,6 +848,7 @@ export class WasmulatorApp {
       },
     });
 
+    this.systemInitBarrier.begin();
     await this.workerClient.init({
       systemSlug: this.systemSlug,
       canvas: this.canvasEl,
@@ -989,9 +1035,10 @@ export class WasmulatorApp {
       const next = !this.input.isKeyboardCaptured();
       this.input.setKeyboardCapture(next);
       const targetName = this.systemSlug === "pc88" ? "PC-8801" : "MSX";
+      const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         next
-          ? `Keyboard Capture ON — typing routed to ${targetName} matrix (press Esc to release).`
+          ? `Keyboard Capture ON — typing routed to ${targetName} matrix (press ${releaseHint} to release).`
           : "Keyboard Capture OFF.",
         "info",
         2600,
@@ -1513,9 +1560,10 @@ export class WasmulatorApp {
       const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
       this.input.setKeyboardCapture(enabled);
       const targetName = this.systemSlug === "pc88" ? "PC-8801" : "MSX";
+      const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         enabled
-          ? `Keyboard Capture ON — typing routed to ${targetName} matrix (press Esc to release).`
+          ? `Keyboard Capture ON — typing routed to ${targetName} matrix (press ${releaseHint} to release).`
           : "Keyboard Capture OFF.",
         "info",
         2600,
@@ -1598,22 +1646,25 @@ export class WasmulatorApp {
       ).detail;
       this.workerClient?.cassetteControl(action, blockIndex);
     });
+    this.root.addEventListener("wmul:pc88-select-disk", (ev) => {
+      const { slotId, diskIndex } = (
+        ev as CustomEvent<{ slotId: number; diskIndex: number }>
+      ).detail;
+      this.workerClient?.selectPc88Disk(slotId, diskIndex);
+      const info = this.pc88DiskInfoBySlot.get(slotId);
+      const label = formatPc88SubDiskOptionLabel(diskIndex, info?.diskNames[diskIndex]);
+      this.toast.show(`Floppy Drive ${slotId + 1} switched to ${label}.`, "info", 2200);
+    });
 
     // Storage / SaveState / OPFS events
     this.root.addEventListener("wmul:flush-saves", () => void this.flushCtrl.flushNow("manual-save"));
     this.root.addEventListener("wmul:pin-media", () => void this.pinCurrentMedia());
     this.root.addEventListener("wmul:eject-media", () => void this.ejectCurrentMedia());
     this.root.addEventListener("wmul:pin-mount", (ev) => {
-      const { key, name } = (ev as CustomEvent<{ key: string; name: string }>).detail;
-      const targetSlot = detectMediaSlotForFilename(this.systemSlug, name);
-      this.currentMediaName = name;
-      this.hasMountedMedia = true;
-      this.currentMediaKey = `${this.systemSlug}-${key}`;
-      this.workerClient?.mountPinnedMedia(targetSlot, name, key);
-      this.pacer.resetClock();
-      this.syncEmptyStateOverlay();
-      void this.audio.resume();
-      this.toolbarEl.update({ mediaName: name });
+      const { key, name, sizeBytes } = (
+        ev as CustomEvent<{ key: string; name: string; sizeBytes?: number }>
+      ).detail;
+      void this.mountPinnedMediaEntry(key, name, sizeBytes ?? 0);
     });
     this.root.addEventListener("wmul:pin-evict", async (ev) => {
       const { key } = (ev as CustomEvent<{ key: string }>).detail;
@@ -1758,6 +1809,7 @@ export class WasmulatorApp {
     }
     this.mountedSlots.clear();
     this.dirtyFloppySlots.clear();
+    this.pc88DiskInfoBySlot.clear();
     this.cassetteStatus = null;
     this.currentFile = null;
     this.currentMediaName = null;
@@ -1801,6 +1853,7 @@ export class WasmulatorApp {
     this.workerClient?.ejectMedia(slotId);
     this.mountedSlots.delete(slotId);
     this.dirtyFloppySlots.delete(slotId);
+    this.pc88DiskInfoBySlot.delete(slotId);
     if (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) {
       this.mountedSlots.delete(SNES_MEDIA_SLOT.SRAM);
       this.dirtyFloppySlots.delete(SNES_MEDIA_SLOT.SRAM);
@@ -1937,10 +1990,12 @@ export class WasmulatorApp {
     if (document.pointerLockElement === this.canvasEl) {
       document.exitPointerLock?.();
     }
+    this.workerReady = false;
     this.systemSlug = slug;
     this.descriptor = createSystemDescriptor(slug);
     this.mountedSlots.clear();
     this.dirtyFloppySlots.clear();
+    this.pc88DiskInfoBySlot.clear();
     this.cassetteStatus = null;
     this.opl4WavebankLoaded = false;
     this.currentFile = null;
@@ -1949,8 +2004,78 @@ export class WasmulatorApp {
     this.currentMediaBacking = undefined;
     this.currentMediaKey = `${slug}-default`;
     await this.acquireSaveLock(this.currentMediaKey);
-    this.workerClient?.loadSystem(slug);
+    if (this.workerClient) {
+      this.systemInitBarrier.begin();
+      this.workerClient.loadSystem(slug);
+      this.syncEmptyStateOverlay();
+      await this.systemInitBarrier.promise;
+    } else {
+      this.syncEmptyStateOverlay();
+    }
+  }
+
+  private async mountPinnedMediaEntry(
+    key: string,
+    name: string,
+    sizeBytes = 0,
+  ): Promise<void> {
+    const detected = detectSystemFromMedia(name);
+    if (
+      detected &&
+      detected !== this.systemSlug &&
+      !shouldKeepActiveSystemForSharedOpticalMedia(this.systemSlug, detected, name)
+    ) {
+      await this.switchSystem(detected);
+      if (this.systemSlug !== detected) {
+        return;
+      }
+    } else {
+      await this.systemInitBarrier.promise;
+    }
+
+    const occupiedBefore = new Set(this.mountedSlots.keys());
+    const targetSlot = detectMediaSlotForFilename(this.systemSlug, name, occupiedBefore);
+    const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === targetSlot);
+    const isWritable = Boolean(slotDesc?.writable);
+    const isHotSwappable = Boolean(slotDesc?.hotSwappable);
+    const updatesPrimarySession = shouldUpdatePrimaryMediaSession(targetSlot, isHotSwappable);
+    const autoBootReset = shouldHardResetOnMediaMount(
+      this.systemSlug,
+      targetSlot,
+      occupiedBefore,
+    );
+
+    if (updatesPrimarySession) {
+      await this.flushCtrl.flushNow("eject");
+      this.locks.release(this.currentMediaKey);
+      this.currentMediaKey = `${this.systemSlug}-${key}`;
+      await this.acquireSaveLock(this.currentMediaKey);
+    }
+
+    const opfsKey = `${this.systemSlug}-dsk-${name}`;
+    this.mountedSlots.set(targetSlot, {
+      slotId: targetSlot,
+      name,
+      sizeBytes,
+      writable: isWritable,
+      dirty: false,
+      opfsKey,
+    });
+    this.hasMountedMedia = true;
+    const primarySlot = this.mountedSlots.get(0) ?? this.mountedSlots.get(targetSlot);
+    this.currentMediaName = primarySlot?.name ?? name;
+    this.workerClient?.mountPinnedMedia(targetSlot, name, key, isWritable);
+    if (autoBootReset) {
+      this.pendingBiosHardReset = false;
+      this.workerClient?.reset("hard");
+    }
+    this.pacer.resetClock();
     this.syncEmptyStateOverlay();
+    if (this.running) {
+      void this.audio.resume();
+    }
+    this.toolbarEl.update({ mediaName: this.currentMediaName });
+    await this.refreshStoragePanel();
   }
 
   private async mountFileIntoSlot(slotId: number, file: File): Promise<void> {
@@ -2251,6 +2376,11 @@ export class WasmulatorApp {
       )
     ) {
       await this.switchSystem(detected);
+      if (this.systemSlug !== detected) {
+        return;
+      }
+    } else {
+      await this.systemInitBarrier.promise;
     }
 
     const targetSlot = detectMediaSlotForFilename(
@@ -2537,6 +2667,7 @@ export class WasmulatorApp {
       return aCbios - bCbios;
     });
     let hasOpl4 = false;
+    let mountedByoCount = 0;
     for (const fw of orderedFw) {
       const bytes =
         (await this.opfs.readFirmware(descriptor.slug, fw.key)) ??
@@ -2544,6 +2675,7 @@ export class WasmulatorApp {
       if (bytes) {
         this.workerClient?.mountFirmware(fw.key, bytes);
         if (fw.key === "opl4_wavebank") hasOpl4 = true;
+        if (!fw.key.startsWith("cbios_")) mountedByoCount++;
       }
     }
     this.opl4WavebankLoaded = hasOpl4;
@@ -2640,6 +2772,10 @@ export class WasmulatorApp {
         this.pc88Config.mode,
         this.pc88Config.scanlines200,
       );
+      if (shouldResetAfterOpfsFirmwareAutoMount(descriptor.slug, mountedByoCount)) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+      }
     }
 
     await this.refreshStoragePanel();
@@ -2820,12 +2956,20 @@ export class WasmulatorApp {
 
     const mountedView = new Map<number, MountedMediaSlotInfo>();
     for (const [slotId, info] of this.mountedSlots.entries()) {
+      const diskInfo = this.pc88DiskInfoBySlot.get(slotId);
       mountedView.set(slotId, {
         slotId,
         name: info.name,
         sizeBytes: info.sizeBytes,
         writable: info.writable,
         dirty: info.dirty,
+        ...(diskInfo && diskInfo.diskCount > 0
+          ? {
+              diskCount: diskInfo.diskCount,
+              currentDisk: diskInfo.currentDisk,
+              diskNames: diskInfo.diskNames,
+            }
+          : {}),
       });
     }
 
@@ -2909,7 +3053,7 @@ export class WasmulatorApp {
   }
 
   private isIdleWaitingForMedia(): boolean {
-    return !this.coreIsMock && !this.hasMountedMedia;
+    return isIdleWaitingForMedia(this.coreIsMock, this.hasMountedMedia, this.descriptor);
   }
 
   private syncEmptyStateOverlay(): void {
@@ -3007,6 +3151,7 @@ export class WasmulatorApp {
         ev.code,
         this.input.hasKeyboardMatrix(),
         this.input.isKeyboardCaptured(),
+        this.systemSlug,
       );
       if (!action) return;
 
@@ -3035,6 +3180,7 @@ export class WasmulatorApp {
         ev.code,
         this.input.hasKeyboardMatrix(),
         this.input.isKeyboardCaptured(),
+        this.systemSlug,
       );
       if (action === "rewind") {
         this.setRewindMode("off");
@@ -3097,6 +3243,7 @@ export class WasmulatorApp {
 
   dispose(): void {
     cancelAnimationFrame(this.rafId);
+    this.systemInitBarrier.cancelAll();
     this.unbindVpad?.();
     this.unbindLifecycle?.();
     this.unbindPointerLock?.();

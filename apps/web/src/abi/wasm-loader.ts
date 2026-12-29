@@ -12,6 +12,7 @@ import {
 } from "../renderer/calibration.js";
 import {
   validateGbBootRomBytes,
+  validatePc88FirmwareBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
 } from "../storage/opfs-store.js";
@@ -38,6 +39,7 @@ import {
   normalizeRumbleState,
   PC88_FPS_15KHZ,
   PC88_FPS_24KHZ,
+  PC88_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
   PSP_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
@@ -66,6 +68,7 @@ import {
   type MsxRegion,
   type Nds3dScale,
   type Pc88BootMode,
+  type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
   type PceHardwareProfile,
@@ -152,6 +155,11 @@ export interface WasmBridgeMachineInstance {
   set_region?(region: string): void;
   set_msx_profile?(profile: string, region: string): void;
   set_pc88_profile?(profile: string, mode: string, scanlines200: boolean): void;
+  pc88_disk_count?(slotId: number): number;
+  pc88_current_disk?(slotId: number): number;
+  pc88_select_disk?(slotId: number, diskIndex: number): void;
+  pc88_disk_names_json?(slotId: number): string;
+  pc88_media_slot_dirty?(slotId: number): boolean;
   set_expansion_audio?(msxAudio: boolean, moonsound: boolean): void;
   set_snes_video_options?(pseudoHiresBlend: boolean, deinterlace: string): void;
   set_snes_mouse_port?(port: number): void;
@@ -264,6 +272,7 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "pc88-n88-1" ||
     key === "pc88-n88-2" ||
     key === "pc88-n88-3" ||
+    key === "pc88-n80" ||
     key === "pc88-disk"
   ) {
     return "bios";
@@ -629,6 +638,11 @@ export class WasmHybridCore implements CoreInstance {
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid PCE firmware '${slotKey}'`);
       }
+    } else if (this.descriptor.slug === "pc88") {
+      const check = validatePc88FirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid PC-8801 firmware '${slotKey}'`);
+      }
     }
     this.bridge.mount_firmware(slotKey, bytes);
     this.loadedFirmwareKeys.add(slotKey);
@@ -896,6 +910,7 @@ export class WasmHybridCore implements CoreInstance {
       mode: normMode,
       scanlines200: normScanlines,
     };
+    this.rewindBufferedFrames = 0;
     if (this.bridge.set_pc88_profile) {
       this.bridge.set_pc88_profile(normProfile, normMode, normScanlines);
       this.refreshLinearMemoryViews(true);
@@ -913,6 +928,58 @@ export class WasmHybridCore implements CoreInstance {
 
   getPc88Config(): Pc88RuntimeConfig {
     return { ...this.pc88Config };
+  }
+
+  getPc88DiskInfo(slotId: number): Pc88DiskSlotInfo | null {
+    if (this.descriptor.slug !== "pc88") return null;
+    if (slotId !== PC88_MEDIA_SLOT.DRIVE_1 && slotId !== PC88_MEDIA_SLOT.DRIVE_2) {
+      return null;
+    }
+    if (typeof this.bridge.pc88_disk_count !== "function") {
+      return null;
+    }
+    const rawCount = this.bridge.pc88_disk_count(slotId) >>> 0;
+    const rawCurrent =
+      typeof this.bridge.pc88_current_disk === "function"
+        ? this.bridge.pc88_current_disk(slotId) >>> 0
+        : 0;
+    let diskNames: string[] = [];
+    if (typeof this.bridge.pc88_disk_names_json === "function") {
+      try {
+        const parsed = JSON.parse(this.bridge.pc88_disk_names_json(slotId)) as unknown;
+        if (Array.isArray(parsed)) {
+          diskNames = parsed.map((entry) => (typeof entry === "string" ? entry : ""));
+        }
+      } catch {
+        diskNames = [];
+      }
+    }
+    const diskCount = Math.max(rawCount, diskNames.length);
+    if (diskCount === 0) {
+      return { slotId, diskCount: 0, currentDisk: 0, diskNames: [] };
+    }
+    while (diskNames.length < diskCount) {
+      diskNames.push("");
+    }
+    const currentDisk = Math.max(0, Math.min(diskCount - 1, rawCurrent));
+    return {
+      slotId,
+      diskCount,
+      currentDisk,
+      diskNames: diskNames.slice(0, diskCount),
+    };
+  }
+
+  selectPc88Disk(slotId: number, diskIndex: number): Pc88DiskSlotInfo | null {
+    if (this.descriptor.slug !== "pc88") return null;
+    if (slotId !== PC88_MEDIA_SLOT.DRIVE_1 && slotId !== PC88_MEDIA_SLOT.DRIVE_2) {
+      return null;
+    }
+    if (typeof this.bridge.pc88_select_disk === "function") {
+      this.bridge.pc88_select_disk(slotId, Math.max(0, diskIndex | 0));
+      this.refreshLinearMemoryViews(false);
+    }
+    return this.getPc88DiskInfo(slotId);
   }
 
   swapPsxDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
@@ -1048,7 +1115,19 @@ export class WasmHybridCore implements CoreInstance {
   }
 
   consumeDirtyMediaSlots(): number[] {
-    if (this.mountedWritableSlots.size === 0 || !this.bridge.persistent_dirty()) {
+    if (this.mountedWritableSlots.size === 0) {
+      return [];
+    }
+    if (typeof this.bridge.pc88_media_slot_dirty === "function") {
+      const dirtySlots: number[] = [];
+      for (const slotId of this.mountedWritableSlots.keys()) {
+        if (this.bridge.pc88_media_slot_dirty(slotId)) {
+          dirtySlots.push(slotId);
+        }
+      }
+      return dirtySlots;
+    }
+    if (!this.bridge.persistent_dirty()) {
       return [];
     }
     return Array.from(this.mountedWritableSlots.keys());
@@ -1234,9 +1313,36 @@ export class WasmHybridCore implements CoreInstance {
     }
     const count = Math.max(1, steps | 0);
     try {
-      const landed = Number(this.bridge.rewind_frames(count));
+      let landed = Number(this.bridge.rewind_frames(count));
       this.rewindBufferedFrames = Math.max(0, this.rewindBufferedFrames - count);
-      this.refreshLinearMemoryViews(false);
+      this.refreshLinearMemoryViews(true);
+
+      // Guard for stride-1 2D cores whose rewind_frames() did not re-present video0:
+      // step back one additional keyframe and run one presented frame so video_buffer_ptr(0)
+      // always contains the refreshed framebuffer for the landed frame.
+      if (typeof this.bridge.last_frame_summary_json === "function") {
+        let videoUpdated: boolean | undefined;
+        try {
+          const parsed = JSON.parse(this.bridge.last_frame_summary_json()) as {
+            video0_updated?: boolean;
+          };
+          videoUpdated = parsed.video0_updated;
+        } catch {
+          videoUpdated = undefined;
+        }
+        if (videoUpdated === false && this.bridge.rewind_memory_bytes() > 0) {
+          try {
+            this.bridge.rewind_frames(1);
+            this.refreshLinearMemoryViews(true);
+            this.inputView.fill(0);
+            this.bridge.run_frame(this.drcFillRatio, true);
+            this.refreshLinearMemoryViews(true);
+            landed = Number(this.bridge.frame_number());
+          } catch {
+            // Already at the earliest buffered keyframe; keep restored state safely.
+          }
+        }
+      }
       return landed;
     } catch {
       // Reached start of rewind history cleanly

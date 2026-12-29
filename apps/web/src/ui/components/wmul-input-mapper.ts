@@ -184,8 +184,11 @@ export class WmulInputMapperElement extends HTMLElement {
       ? getPc88LayoutHint(this.keyboardLayout)
       : getMsxLayoutHint(this.keyboardLayout);
     const kbdPassthroughHint = isPc88
-      ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/JIS typing into PC-8801."
+      ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full A–Z/0–9/JIS typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
       : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
+    const kbdCaptureOnLabel = isPc88
+      ? "Keyboard Capture: ON (Shift+Esc or Ctrl+Shift+K to release)"
+      : "Keyboard Capture: ON (Esc to release)";
 
     const kbdMatrixHtml =
       kbdPort && kbdPort.device.kind === "keyboard-matrix"
@@ -209,7 +212,7 @@ export class WmulInputMapperElement extends HTMLElement {
                 class="wmul-btn ${this.keyboardCaptured ? "wmul-btn--accent is-active" : ""}"
                 data-el="kbd-capture-toggle"
               >
-                ${this.keyboardCaptured ? "Keyboard Capture: ON (Esc to release)" : "Enable Keyboard Capture (Ctrl+Shift+K)"}
+                ${this.keyboardCaptured ? kbdCaptureOnLabel : "Enable Keyboard Capture (Ctrl+Shift+K)"}
               </button>
             </div>
             <p class="wmul-hint">${layoutHint}</p>

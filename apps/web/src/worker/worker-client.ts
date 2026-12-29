@@ -22,6 +22,7 @@ import {
   type Nds3dScale,
   type NdsRuntimeConfig,
   type Pc88BootMode,
+  type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
   type PceHardwareProfile,
@@ -124,6 +125,7 @@ export interface Pc88ProfileUpdatedEvent {
   readonly displayName: string;
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
+  readonly rewindStats?: RewindStats;
 }
 
 export interface SnesRegionUpdatedEvent {
@@ -162,6 +164,7 @@ export interface WorkerClientCallbacks {
   onMsxProfileUpdated?(ev: MsxProfileUpdatedEvent): void;
   onMsxExpansionAudioUpdated?(config: MsxExpansionAudioConfig): void;
   onPc88ProfileUpdated?(ev: Pc88ProfileUpdatedEvent): void;
+  onPc88DiskInfo?(info: Pc88DiskSlotInfo): void;
   onSnesRegionUpdated?(ev: SnesRegionUpdatedEvent): void;
   onSnesVideoOptionsUpdated?(options: SnesVideoOptions): void;
   onSnesMousePortUpdated?(port: SnesMousePort): void;
@@ -452,6 +455,10 @@ export class EmulatorWorkerClient {
 
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
     this.post({ type: "set-pc88-profile", profile, mode, scanlines200 });
+  }
+
+  selectPc88Disk(slotId: number, diskIndex: number): void {
+    this.post({ type: "pc88-select-disk", slotId, diskIndex });
   }
 
   setSnesRegion(region: SnesRegion): void {
@@ -954,7 +961,13 @@ export class EmulatorWorkerClient {
           displayName: msg.displayName,
           nativeFpsNum: msg.nativeFpsNum,
           nativeFpsDen: msg.nativeFpsDen,
+          rewindStats: msg.rewindStats,
         });
+        break;
+      }
+
+      case "pc88-disk-info": {
+        this.callbacks.onPc88DiskInfo?.(msg.info);
         break;
       }
 
