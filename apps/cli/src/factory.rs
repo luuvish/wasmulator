@@ -937,6 +937,9 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Psp, "sys-psp"))
                 }
             }
+            other => Err(CliError::UnsupportedSystem(format!(
+                "system '{other}' is scheduled for a future phase"
+            ))),
         }
     }
 }
