@@ -110,6 +110,8 @@ import {
   CowOverlayPersistenceStore,
   decodeWcovOverlay,
   encodeWcovOverlay,
+  WCOV_ENTRY_HEADER_BYTES,
+  WCOV_FLAG_LZ4_COMPRESSED,
   WCOV_HEADER_BYTES,
   WCOV_MAGIC,
 } from "../src/storage/cow-overlay.js";
@@ -839,15 +841,38 @@ test(">64 MiB .hdf/.hds CoW OPFS overlay: FileReaderSync 0-copy base, WCOV save/
   assert.equal(verifySpan[0], ((4096 * 2 - 5) >>> 8) & 0xff);
   assert.equal(verifySpan[9], ((4096 * 2 + 4) >>> 8) & 0xff);
 
-  // WCOV binary round-trip + CRC32C / magic / version / mismatch validation
+  // WCOV v1 32-byte binary header & entry layout round-trip (exact Rust CowBlockStorage parity)
+  assert.equal(WCOV_HEADER_BYTES, 32);
+  assert.equal(WCOV_ENTRY_HEADER_BYTES, 12);
   const wcovBytes = cow.exportOverlay();
   assert.deepEqual(Array.from(wcovBytes.subarray(0, 4)), Array.from(WCOV_MAGIC));
+  const wcovHdrView = new DataView(wcovBytes.buffer, wcovBytes.byteOffset, WCOV_HEADER_BYTES);
+  assert.equal(wcovHdrView.getUint16(4, true), 1); // version
+  assert.equal(wcovHdrView.getUint16(6, true), 0); // flags (raw uncompressed)
+  assert.equal(wcovHdrView.getUint32(8, true), 4096); // block_size
+  assert.equal(Number(wcovHdrView.getBigUint64(12, true)), hddBytes); // base_len
+  assert.equal(wcovHdrView.getUint32(20, true), 2); // block_count
+  assert.equal(wcovHdrView.getUint32(24, true), 2 * (12 + 4096)); // uncompressed_payload_len
+  assert.equal(wcovBytes.byteLength, WCOV_HEADER_BYTES + 2 * (12 + 4096));
   const decoded = decodeWcovOverlay(wcovBytes);
   assert.equal(decoded.blockSizeBytes, 4096);
   assert.equal(decoded.baseByteLength, hddBytes);
+  assert.equal(decoded.uncompressedPayloadLength, 2 * (12 + 4096));
   assert.equal(decoded.blocks.size, 2);
 
-  // Corruption & version rejection
+  // Trailing partial block support when base_len is not a multiple of block_size
+  const oddBaseLen = 4096 + 512;
+  const oddCow = new CowBlockDevice("odd.hdf", null, oddBaseLen, 4096);
+  assert.equal(oddCow.writeSync(4096 + 100, new Uint8Array([0x12, 0x34])), 2);
+  assert.equal(oddCow.dirtyBlockCount, 1);
+  assert.equal(oddCow.overlayBytes, 512);
+  const oddWcov = oddCow.exportOverlay();
+  assert.equal(oddWcov.byteLength, WCOV_HEADER_BYTES + WCOV_ENTRY_HEADER_BYTES + 512);
+  const oddDecoded = decodeWcovOverlay(oddWcov);
+  assert.equal(oddDecoded.blocks.get(1)?.byteLength, 512);
+  assert.equal(oddDecoded.blocks.get(1)?.[100], 0x12);
+
+  // Corruption, version, unknown flags, LZ4 flag & non-ascending block_index rejection
   const corrupted = new Uint8Array(wcovBytes);
   const lastIdx = corrupted.length - 1;
   corrupted[lastIdx] = (corrupted[lastIdx] ?? 0) ^ 0xff;
@@ -860,6 +885,26 @@ test(">64 MiB .hdf/.hds CoW OPFS overlay: FileReaderSync 0-copy base, WCOV save/
   const badVer = new Uint8Array(wcovBytes);
   new DataView(badVer.buffer).setUint16(4, 99, true);
   assert.throws(() => decodeWcovOverlay(badVer), /version/i);
+
+  const badFlags = new Uint8Array(wcovBytes);
+  new DataView(badFlags.buffer).setUint16(6, 0x0002, true);
+  assert.throws(() => decodeWcovOverlay(badFlags), /flags/i);
+
+  const lz4Flags = new Uint8Array(wcovBytes);
+  new DataView(lz4Flags.buffer).setUint16(6, WCOV_FLAG_LZ4_COMPRESSED, true);
+  assert.throws(() => decodeWcovOverlay(lz4Flags), /LZ4/i);
+
+  // Non-ascending block_index payload (with valid CRC32C) must be rejected cleanly
+  const swappedOrder = new Uint8Array(wcovBytes);
+  const entry0Off = WCOV_HEADER_BYTES;
+  const entry1Off = WCOV_HEADER_BYTES + WCOV_ENTRY_HEADER_BYTES + 4096;
+  const dvSwap = new DataView(swappedOrder.buffer);
+  dvSwap.setBigUint64(entry0Off, 2n, true);
+  dvSwap.setBigUint64(entry1Off, 1n, true);
+  // Recompute valid CRC32C over swapped payload so ascending-index check itself triggers
+  const { crc32c } = await import("../src/abi/rewind-and-containers.js");
+  dvSwap.setUint32(28, crc32c(swappedOrder.subarray(WCOV_HEADER_BYTES)), true);
+  assert.throws(() => decodeWcovOverlay(swappedOrder), /ascending/i);
 
   // Restore into a fresh CowBlockDevice over the same 128 MiB base & verify persistence
   const cow2 = new CowBlockDevice("human68k_128m.hds", baseDev, hddBytes, 4096);
@@ -1193,13 +1238,17 @@ test("X68000 / X68030 24/32-bit Raw RAM/ROM cheats & MockCore('x68k') full lifec
   assert.equal(rom8.value, 0x4e);
   assert.equal(rom8.compare, 0x71);
 
-  const rom16 = parseCheatCode("ROM:00FF0004:2:4E71=4E75", "M68k NOP Patch", "x68k");
-  assert.equal(rom16.kind, "rom-compare-replace");
-  assert.equal(rom16.addr, 0x00ff0004);
-  assert.equal(rom16.size, 2);
-  assert.equal(rom16.value, 0x4e71);
-  assert.equal(rom16.compare, 0x4e75);
+  const rom8Explicit = parseCheatCode("ROM:00FF0004:8:4E=75", "IPL 8-bit Explicit", "x68k");
+  assert.equal(rom8Explicit.kind, "rom-compare-replace");
+  assert.equal(rom8Explicit.addr, 0x00ff0004);
+  assert.equal(rom8Explicit.size, 1);
+  assert.equal(rom8Explicit.value, 0x4e);
+  assert.equal(rom8Explicit.compare, 0x75);
 
+  // Rust CheatKind::RomCompareReplace is strictly 8-bit — 16/32-bit ROM widths must be rejected
+  assert.equal(validateCheatCode("ROM:00FF0004:2:4E71=4E75", "x68k").ok, false);
+  assert.equal(validateCheatCode("ROM:00FF0004:16:4E71=4E75", "x68k").ok, false);
+  assert.equal(validateCheatCode("ROM:00FF0004:4:12345678", "x68k").ok, false);
   assert.equal(validateCheatCode("NOT_A_VALID_CODE", "x68k").ok, false);
 
   // Shell-policy persisted config resolution

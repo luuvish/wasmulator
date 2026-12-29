@@ -16,11 +16,32 @@ import type { OpfsStore } from "./opfs-store.js";
 
 export const WCOV_MAGIC = [0x57, 0x43, 0x4f, 0x56] as const; // "WCOV"
 export const WCOV_FORMAT_VERSION = 1;
-export const WCOV_HEADER_BYTES = 28;
+export const WCOV_HEADER_BYTES = 32;
+export const WCOV_ENTRY_HEADER_BYTES = 12;
+export const WCOV_FLAG_LZ4_COMPRESSED = 1 << 0;
+export const WCOV_MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
+export const MIN_COW_BLOCK_SIZE = 512;
+export const MAX_COW_BLOCK_SIZE = 1024 * 1024;
 export const DEFAULT_COW_BLOCK_SIZE = 4096;
 
-function isPowerOfTwo(n: number): boolean {
-  return Number.isInteger(n) && n >= 512 && (n & (n - 1)) === 0;
+function isValidCowBlockSize(n: number): boolean {
+  return (
+    Number.isInteger(n) &&
+    n >= MIN_COW_BLOCK_SIZE &&
+    n <= MAX_COW_BLOCK_SIZE &&
+    (n & (n - 1)) === 0
+  );
+}
+
+function expectedCowBlockLength(
+  baseByteLength: number,
+  blockSize: number,
+  blockIdx: number,
+): number | null {
+  if (!Number.isInteger(blockIdx) || blockIdx < 0) return null;
+  const start = blockIdx * blockSize;
+  if (start >= baseByteLength) return null;
+  return Math.min(blockSize, baseByteLength - start);
 }
 
 export interface WcovDecodedOverlay {
@@ -28,19 +49,23 @@ export interface WcovDecodedOverlay {
   readonly flags: number;
   readonly blockSizeBytes: number;
   readonly baseByteLength: number;
+  readonly uncompressedPayloadLength: number;
+  readonly payloadCrc32c: number;
   readonly blocks: ReadonlyMap<number, Uint8Array>;
 }
 
 /**
- * Encodes sparse dirty CoW blocks into the canonical `WCOV` binary container:
+ * Encodes sparse dirty CoW blocks into the canonical 32-byte-header `WCOV` v1 container
+ * matching `crates/runtime-common/src/cow_storage.rs` bit-for-bit:
  * - `0..4`:   Magic `"WCOV"`
  * - `4..6`:   Format version (`u16 LE`, `1`)
- * - `6..8`:   Flags (`u16 LE`, `0` = raw blocks)
- * - `8..12`:  `block_size` (`u32 LE`, power-of-two, e.g. `4096` or `65536`)
+ * - `6..8`:   Flags (`u16 LE`, `0` = raw uncompressed, bit 0 = LZ4)
+ * - `8..12`:  `block_size` (`u32 LE`, power-of-two in `512..=1_048_576`)
  * - `12..20`: `base_len` (`u64 LE`)
- * - `20..24`: `entry_count` (`u32 LE`)
- * - `24..28`: `payload_crc32c` (`u32 LE`)
- * - `28..`:   Sorted entries `[block_index: u64 LE][block_bytes: block_size bytes]`
+ * - `20..24`: `block_count` (`u32 LE`)
+ * - `24..28`: `uncompressed_payload_len` (`u32 LE`)
+ * - `28..32`: `payload_crc32c` (`u32 LE`, CRC32C of uncompressed payload)
+ * - `32..`:   Sorted entries `[block_index: u64 LE][data_len: u32 LE][block_bytes: data_len]`
  */
 export function encodeWcovOverlay(params: {
   readonly blockSizeBytes: number;
@@ -48,47 +73,73 @@ export function encodeWcovOverlay(params: {
   readonly blocks: ReadonlyMap<number, Uint8Array>;
   readonly flags?: number;
 }): Uint8Array {
-  if (!isPowerOfTwo(params.blockSizeBytes)) {
-    throw new RangeError(`Invalid WCOV block size ${params.blockSizeBytes} (must be power of two >= 512)`);
+  if (!isValidCowBlockSize(params.blockSizeBytes)) {
+    throw new RangeError(
+      `Invalid WCOV block size ${params.blockSizeBytes} (must be power of two in ${MIN_COW_BLOCK_SIZE}..=${MAX_COW_BLOCK_SIZE})`,
+    );
+  }
+  const flags = (params.flags ?? 0) & 0xffff;
+  if (flags !== 0) {
+    throw new RangeError(
+      `Unsupported WCOV encode flags 0x${flags.toString(16).padStart(4, "0")} (TS encoder emits uncompressed flags=0)`,
+    );
   }
   const blockSize = params.blockSizeBytes >>> 0;
+  const baseLen = Math.max(0, Math.floor(params.baseByteLength));
   const sortedKeys = Array.from(params.blocks.keys()).sort((a, b) => a - b);
-  const entryStride = 8 + blockSize;
-  const payloadBytes = new Uint8Array(sortedKeys.length * entryStride);
-  const payloadView = new DataView(payloadBytes.buffer);
 
-  for (let i = 0; i < sortedKeys.length; i++) {
-    const blockIdx = sortedKeys[i]!;
+  let payloadLen = 0;
+  for (const blockIdx of sortedKeys) {
     const blockData = params.blocks.get(blockIdx)!;
-    if (blockData.byteLength !== blockSize) {
+    const expectedLen = expectedCowBlockLength(baseLen, blockSize, blockIdx);
+    if (expectedLen === null) {
       throw new RangeError(
-        `WCOV block ${blockIdx} has length ${blockData.byteLength}, expected ${blockSize}`,
+        `WCOV block index ${blockIdx} out of bounds for base_len=${baseLen}`,
       );
     }
-    const off = i * entryStride;
-    payloadView.setBigUint64(off, BigInt(blockIdx), true);
-    payloadBytes.set(blockData, off + 8);
+    if (blockData.byteLength !== expectedLen) {
+      throw new RangeError(
+        `WCOV block ${blockIdx} has length ${blockData.byteLength}, expected ${expectedLen}`,
+      );
+    }
+    payloadLen += WCOV_ENTRY_HEADER_BYTES + blockData.byteLength;
   }
 
+  const payloadBytes = new Uint8Array(payloadLen);
+  const payloadView = new DataView(payloadBytes.buffer);
+  let cursor = 0;
+
+  for (const blockIdx of sortedKeys) {
+    const blockData = params.blocks.get(blockIdx)!;
+    payloadView.setBigUint64(cursor, BigInt(blockIdx), true);
+    payloadView.setUint32(cursor + 8, blockData.byteLength >>> 0, true);
+    cursor += WCOV_ENTRY_HEADER_BYTES;
+    payloadBytes.set(blockData, cursor);
+    cursor += blockData.byteLength;
+  }
+
+  const payloadCrc = crc32c(payloadBytes);
   const out = new Uint8Array(WCOV_HEADER_BYTES + payloadBytes.byteLength);
   out.set(WCOV_MAGIC, 0);
   const hdr = new DataView(out.buffer);
   hdr.setUint16(4, WCOV_FORMAT_VERSION, true);
-  hdr.setUint16(6, (params.flags ?? 0) & 0xffff, true);
+  hdr.setUint16(6, 0, true);
   hdr.setUint32(8, blockSize, true);
-  hdr.setBigUint64(12, BigInt(Math.max(0, Math.floor(params.baseByteLength))), true);
+  hdr.setBigUint64(12, BigInt(baseLen), true);
   hdr.setUint32(20, sortedKeys.length >>> 0, true);
-  hdr.setUint32(24, crc32c(payloadBytes), true);
+  hdr.setUint32(24, payloadBytes.byteLength >>> 0, true);
+  hdr.setUint32(28, payloadCrc >>> 0, true);
   out.set(payloadBytes, WCOV_HEADER_BYTES);
   return out;
 }
 
 /**
- * Decodes and CRC32C-verifies a sparse `WCOV` overlay binary container.
+ * Decodes and CRC32C-verifies a sparse 32-byte-header `WCOV` v1 overlay container
+ * matching `crates/runtime-common/src/cow_storage.rs`.
  */
 export function decodeWcovOverlay(bytes: Uint8Array): WcovDecodedOverlay {
   if (bytes.byteLength < WCOV_HEADER_BYTES) {
-    throw new Error(`WCOV overlay truncated (${bytes.byteLength} B < ${WCOV_HEADER_BYTES} B header)`);
+    throw new Error(`WCOV header truncated (${bytes.byteLength} B < ${WCOV_HEADER_BYTES} B)`);
   }
   if (
     bytes[0] !== WCOV_MAGIC[0] ||
@@ -104,18 +155,31 @@ export function decodeWcovOverlay(bytes: Uint8Array): WcovDecodedOverlay {
     throw new Error(`Unsupported WCOV format version ${formatVersion}`);
   }
   const flags = hdr.getUint16(6, true);
+  if ((flags & ~WCOV_FLAG_LZ4_COMPRESSED) !== 0) {
+    throw new Error(`Unsupported WCOV flags 0x${flags.toString(16).toUpperCase().padStart(4, "0")}`);
+  }
+  if ((flags & WCOV_FLAG_LZ4_COMPRESSED) !== 0) {
+    throw new Error("LZ4-compressed WCOV payload must be decoded by native Rust CowBlockStorage");
+  }
   const blockSizeBytes = hdr.getUint32(8, true);
-  if (!isPowerOfTwo(blockSizeBytes)) {
+  if (!isValidCowBlockSize(blockSizeBytes)) {
     throw new Error(`Invalid WCOV block size ${blockSizeBytes}`);
   }
   const baseByteLength = Number(hdr.getBigUint64(12, true));
-  const entryCount = hdr.getUint32(20, true);
-  const expectedCrc = hdr.getUint32(24, true);
-  const payload = bytes.subarray(WCOV_HEADER_BYTES);
-  const entryStride = 8 + blockSizeBytes;
-  if (payload.byteLength !== entryCount * entryStride) {
+  const blockCount = hdr.getUint32(20, true);
+  const uncompressedPayloadLength = hdr.getUint32(24, true);
+  const expectedCrc = hdr.getUint32(28, true);
+
+  if (uncompressedPayloadLength > WCOV_MAX_UNCOMPRESSED_BYTES) {
     throw new Error(
-      `WCOV payload length mismatch (expected ${entryCount * entryStride} B, got ${payload.byteLength} B)`,
+      `WCOV payload length ${uncompressedPayloadLength} exceeds safety cap ${WCOV_MAX_UNCOMPRESSED_BYTES}`,
+    );
+  }
+
+  const payload = bytes.subarray(WCOV_HEADER_BYTES);
+  if (payload.byteLength !== uncompressedPayloadLength) {
+    throw new Error(
+      `WCOV uncompressed payload length mismatch (expected ${uncompressedPayloadLength} B, got ${payload.byteLength} B)`,
     );
   }
   const actualCrc = crc32c(payload);
@@ -127,12 +191,47 @@ export function decodeWcovOverlay(bytes: Uint8Array): WcovDecodedOverlay {
 
   const blocks = new Map<number, Uint8Array>();
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  for (let i = 0; i < entryCount; i++) {
-    const off = i * entryStride;
-    const blockIdx = Number(view.getBigUint64(off, true));
-    const blockCopy = new Uint8Array(blockSizeBytes);
-    blockCopy.set(payload.subarray(off + 8, off + 8 + blockSizeBytes));
+  let cursor = 0;
+  let prevBlockIndex: number | null = null;
+
+  for (let i = 0; i < blockCount; i++) {
+    if (cursor + WCOV_ENTRY_HEADER_BYTES > payload.byteLength) {
+      throw new Error(`WCOV entry ${i} header truncated`);
+    }
+    const blockIdx = Number(view.getBigUint64(cursor, true));
+    const dataLen = view.getUint32(cursor + 8, true);
+    cursor += WCOV_ENTRY_HEADER_BYTES;
+
+    if (prevBlockIndex !== null && blockIdx <= prevBlockIndex) {
+      throw new Error(
+        `WCOV block indices not strictly ascending: ${blockIdx} after ${prevBlockIndex}`,
+      );
+    }
+    prevBlockIndex = blockIdx;
+
+    const expectedLen = expectedCowBlockLength(baseByteLength, blockSizeBytes, blockIdx);
+    if (expectedLen === null) {
+      throw new Error(`WCOV block index ${blockIdx} out of bounds for base_len=${baseByteLength}`);
+    }
+    if (dataLen !== expectedLen) {
+      throw new Error(
+        `WCOV block ${blockIdx} length mismatch: got ${dataLen}, expected ${expectedLen}`,
+      );
+    }
+    if (cursor + dataLen > payload.byteLength) {
+      throw new Error(`WCOV block ${blockIdx} payload truncated`);
+    }
+
+    const blockCopy = new Uint8Array(dataLen);
+    blockCopy.set(payload.subarray(cursor, cursor + dataLen));
     blocks.set(blockIdx, blockCopy);
+    cursor += dataLen;
+  }
+
+  if (cursor !== payload.byteLength) {
+    throw new Error(
+      `WCOV trailing bytes after entries: consumed ${cursor} of ${payload.byteLength}`,
+    );
   }
 
   return {
@@ -140,6 +239,8 @@ export function decodeWcovOverlay(bytes: Uint8Array): WcovDecodedOverlay {
     flags,
     blockSizeBytes,
     baseByteLength,
+    uncompressedPayloadLength,
+    payloadCrc32c: actualCrc,
     blocks,
   };
 }
@@ -166,7 +267,7 @@ export class CowBlockDevice implements SyncBlockDevice {
     byteLength?: number,
     blockSizeBytes = DEFAULT_COW_BLOCK_SIZE,
   ) {
-    if (!isPowerOfTwo(blockSizeBytes)) {
+    if (!isValidCowBlockSize(blockSizeBytes)) {
       throw new RangeError(`Invalid CoW block size ${blockSizeBytes}`);
     }
     this.name = name;
@@ -216,13 +317,15 @@ export class CowBlockDevice implements SyncBlockDevice {
       const pos = offset + written;
       const blockIdx = Math.floor(pos / bs);
       const blockOff = pos - blockIdx * bs;
-      const take = Math.min(total - written, bs - blockOff);
+      const blockLen = expectedCowBlockLength(this.byteLength, bs, blockIdx);
+      if (blockLen === null) break;
+      const take = Math.min(total - written, blockLen - blockOff);
 
       let block = this.overlay.get(blockIdx);
       if (!block) {
-        block = new Uint8Array(bs);
+        block = new Uint8Array(blockLen);
         // Hydrate from base image on partial-block first write
-        if (take < bs && this.base) {
+        if (take < blockLen && this.base) {
           this.base.readSync(blockIdx * bs, block);
         }
         this.overlay.set(blockIdx, block);
@@ -250,7 +353,11 @@ export class CowBlockDevice implements SyncBlockDevice {
   }
 
   get overlayBytes(): number {
-    return this.overlay.size * this.blockSizeBytes;
+    let total = 0;
+    for (const block of this.overlay.values()) {
+      total += block.byteLength;
+    }
+    return total;
   }
 
   get isDirty(): boolean {

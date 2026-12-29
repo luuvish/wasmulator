@@ -1096,20 +1096,20 @@ export function parseCheatCode(
     const addrHex = stripHexPrefix(parts[1]!);
     const sizeNum = parseRawWidth(parts[2]!);
     const valHex = stripHexPrefix(parts[3]!);
-    if (
-      !/^[0-9A-F]{1,8}$/.test(addrHex) ||
-      !/^[0-9A-F]{1,8}$/.test(valHex) ||
-      sizeNum === null
-    ) {
+    if (sizeNum !== 1) {
       throw new Error(
-        "Invalid raw ROM cheat syntax. Expected ROM:HEX_ADDR:SIZE(1|2|4|8|16|32):HEX_VAL[=CMP]",
+        `Invalid raw ROM cheat width '${parts[2]!}': ROM compare-replace patches are strictly 8-bit (use 1, 8, or U8).`,
       );
     }
-    const maxVal = sizeNum === 4 ? 0xffffffff : sizeNum === 2 ? 0xffff : 0xff;
+    if (!/^[0-9A-F]{1,8}$/.test(addrHex) || !/^[0-9A-F]{1,2}$/.test(valHex)) {
+      throw new Error(
+        "Invalid raw ROM cheat syntax. Expected ROM:HEX_ADDR:8:HEX_BYTE[=CMP]",
+      );
+    }
     const addr = Number.parseInt(addrHex, 16) >>> 0;
-    const value = Number.parseInt(valHex, 16) >>> 0;
-    if (value > maxVal || (compareVal !== undefined && compareVal > maxVal)) {
-      throw new Error(`Raw ROM cheat value/compare exceeds ${sizeNum * 8}-bit width`);
+    const value = Number.parseInt(valHex, 16) & 0xff;
+    if (compareVal !== undefined && compareVal > 0xff) {
+      throw new Error("Raw ROM cheat compare value must fit in 8 bits (00..FF)");
     }
     return {
       id: makeCheatId(),
@@ -1121,9 +1121,9 @@ export function parseCheatCode(
       kind: "rom-compare-replace",
       enabled: true,
       addr,
-      size: sizeNum,
+      size: 1,
       value,
-      ...(compareVal !== undefined ? { compare: compareVal } : {}),
+      ...(compareVal !== undefined ? { compare: compareVal & 0xff } : {}),
     };
   }
 
