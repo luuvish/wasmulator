@@ -908,3 +908,110 @@ fn savestate_roundtrip_bit_exact_determinism_and_f32_output() {
     assert_eq!(sample_i16_to_f32(0), 0.0);
     assert_eq!(spu_a, spu_b);
 }
+
+#[test]
+fn adpcm_odd_8_byte_alignment_and_512kib_wraparound() {
+    let mut spu = PsxSpu::new();
+    enable_spu_default(&mut spu);
+
+    // 1. Odd 8-byte start address `0x1008` (`reg = 0x0201`):
+    //    Place distinct negative DC at `0x1000` and positive DC (+14000) with LOOP_START|LOOP_END|LOOP_REPEAT at `0x1008`.
+    let (mut n1, mut n2) = (0, 0);
+    let decoy_neg = make_dc_adpcm_block(-14_000, AdpcmFlags(0), &mut n1, &mut n2);
+    write_ram_bytes(&mut spu, 0x1000, &decoy_neg[0..8]);
+
+    let (mut p1, mut p2) = (0, 0);
+    let odd_blk = make_dc_adpcm_block(
+        14_000,
+        AdpcmFlags(AdpcmFlags::LOOP_START | AdpcmFlags::LOOP_END | AdpcmFlags::LOOP_REPEAT),
+        &mut p1,
+        &mut p2,
+    );
+    write_ram_bytes(&mut spu, 0x1008, &odd_blk);
+
+    spu.write_u16(
+        reg::SPUCNT,
+        spucnt::SPU_ENABLE | spucnt::UNMUTE | spucnt::IRQ9_ENABLE,
+    );
+    // Second 8-byte half of block at `0x1008` lives at `0x1010`!
+    spu.write_u16(reg::IRQ_ADDR, (0x1010 >> 3) as u16);
+
+    spu.write_u16(reg::voice_addr(0, reg::VOICE_VOL_L), 0x3FFF);
+    spu.write_u16(reg::voice_addr(0, reg::VOICE_VOL_R), 0x3FFF);
+    spu.write_u16(reg::voice_addr(0, reg::VOICE_PITCH), PITCH_UNITY);
+    spu.write_u16(
+        reg::voice_addr(0, reg::VOICE_START_ADDR),
+        (0x1008 >> 3) as u16,
+    );
+    spu.write_u16(reg::voice_addr(0, reg::VOICE_ADSR_LO), 0x000F);
+    spu.write_u16(reg::voice_addr(0, reg::VOICE_ADSR_HI), 0x1FC0);
+    spu.write_u16(reg::KON_LO, 1 << 0);
+
+    let mut last = (0i16, 0i16);
+    for _ in 0..48 {
+        last = spu.step_sample_silence();
+    }
+    assert!(
+        spu.irq_pending(),
+        "odd 8-byte block at 0x1008 must read second half at 0x1010 and trigger IRQ9"
+    );
+    assert_eq!(
+        spu.read_u16(reg::voice_addr(0, reg::VOICE_REPEAT_ADDR)),
+        (0x1008 >> 3) as u16,
+        "LOOP_START must record exact odd 8-byte address 0x1008 >> 3"
+    );
+    assert!(
+        last.0 > 9000,
+        "odd 8-byte block at 0x1008 must decode positive DC (+14000), not decoy at 0x1000: got {}",
+        last.0
+    );
+
+    // 2. 512 KiB boundary wraparound block at `0x7FFF8` (`reg = 0xFFFF`):
+    //    bytes 0..8 at `0x7FFF8..=0x7FFFF`, bytes 8..16 wrapped to `0x00000..=0x00007`.
+    spu.reset();
+    enable_spu_default(&mut spu);
+
+    // Raw filter 0, shift 0 block with zero nibbles in first half (`bytes 2..8`) and `0x77` (+28672)
+    // in wrapped second half (`bytes 8..16` at `0x00000..=0x00007`), with LOOP_START | LOOP_END.
+    let mut wrap_blk = [0u8; ADPCM_BLOCK_BYTES];
+    wrap_blk[0] = 0; // filter 0, shift 0 -> +7 << 12 = +28672
+    wrap_blk[1] = AdpcmFlags::LOOP_START | AdpcmFlags::LOOP_END;
+    wrap_blk[8..16].fill(0x77);
+
+    write_ram_bytes(&mut spu, 0x7FFF8, &wrap_blk[0..8]);
+    write_ram_bytes(&mut spu, 0x00000, &wrap_blk[8..16]);
+
+    // Trap IRQ9 at wrapped second-half address `0x00000` (voice decode happens before capture write).
+    spu.write_u16(
+        reg::SPUCNT,
+        spucnt::SPU_ENABLE | spucnt::UNMUTE | spucnt::IRQ9_ENABLE,
+    );
+    spu.write_u16(reg::IRQ_ADDR, 0x0000);
+
+    spu.write_u16(reg::voice_addr(1, reg::VOICE_VOL_L), 0x3FFF);
+    spu.write_u16(reg::voice_addr(1, reg::VOICE_VOL_R), 0x3FFF);
+    spu.write_u16(reg::voice_addr(1, reg::VOICE_PITCH), PITCH_UNITY);
+    spu.write_u16(reg::voice_addr(1, reg::VOICE_START_ADDR), 0xFFFF);
+    spu.write_u16(reg::voice_addr(1, reg::VOICE_ADSR_LO), 0x000F);
+    spu.write_u16(reg::voice_addr(1, reg::VOICE_ADSR_HI), 0x1FC0);
+    spu.write_u16(reg::KON_LO, 1 << 1);
+
+    let mut max_out = 0i16;
+    for _ in 0..24 {
+        let (l, _) = spu.step_sample_silence();
+        max_out = max_out.max(l);
+    }
+    assert!(
+        spu.irq_pending(),
+        "wrapped second half of 0x7FFF8 block at 0x00000 must trigger IRQ9"
+    );
+    assert_eq!(
+        spu.read_u16(reg::voice_addr(1, reg::VOICE_REPEAT_ADDR)),
+        0xFFFF,
+        "LOOP_START at 0x7FFF8 must record repeat_addr_reg = 0xFFFF"
+    );
+    assert!(
+        max_out > 20_000,
+        "wrapped bytes 8..16 at 0x00000..0x00007 must decode +28672 samples: got max_out={max_out}"
+    );
+}

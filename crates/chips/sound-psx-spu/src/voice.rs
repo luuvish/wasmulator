@@ -148,20 +148,24 @@ impl SpuVoice {
     where
         F: FnMut(u32),
     {
-        let base = self.current_addr & ((SPU_RAM_BYTES as u32) - 16);
-        on_block_read(base);
-        on_block_read((base + 8) & ((SPU_RAM_BYTES as u32) - 1));
+        let mask = (SPU_RAM_BYTES as u32) - 1;
+        let b0 = self.current_addr & ((SPU_RAM_BYTES as u32) - 8);
+        let b1 = (b0 + 8) & mask;
+        on_block_read(b0);
+        on_block_read(b1);
 
         let mut raw = [0u8; ADPCM_BLOCK_BYTES];
-        let b = base as usize;
-        raw.copy_from_slice(&ram[b..b + ADPCM_BLOCK_BYTES]);
+        let i0 = b0 as usize;
+        let i1 = b1 as usize;
+        raw[0..8].copy_from_slice(&ram[i0..i0 + 8]);
+        raw[8..16].copy_from_slice(&ram[i1..i1 + 8]);
         let hdr = self.adpcm.decode_block(&raw, &mut self.decoded_block);
         self.block_flags = hdr.flags;
         self.block_loaded = true;
         self.sample_idx = 0;
 
         if hdr.flags.is_loop_start() && !self.has_manual_repeat_addr {
-            self.repeat_addr_reg = (base >> 3) as u16;
+            self.repeat_addr_reg = (b0 >> 3) as u16;
         }
     }
 
