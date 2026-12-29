@@ -563,6 +563,8 @@ impl D88Disk {
             };
 
         let mut track_offsets = [0usize; D88_MAX_TRACKS];
+        let mut valid_track_count = 0usize;
+        let mut saw_trailing_oob = false;
         for (t, slot) in track_offsets.iter_mut().enumerate().take(table_entries) {
             let off_pos = 0x20 + t * 4;
             let off = u32::from_le_bytes([
@@ -572,14 +574,39 @@ impl D88Disk {
                 bytes[off_pos + 3],
             ]);
             let off_usize = off as usize;
-            if off_usize != 0 && (off_usize < header_size || off_usize >= disk_size) {
+            if off_usize == 0 {
+                *slot = 0;
+            } else if off_usize < header_size {
                 return Err(D88Error::InvalidTrackOffset {
                     track: t,
                     offset: off,
                     disk_size,
                 });
+            } else if off_usize >= disk_size {
+                // Legacy 2D `.d88` imagers sometimes left extrapolated offsets `>= disk_size`
+                // in unused trailing track slots (e.g. 80..159 on a 40-cylinder 2D disk).
+                // Treat those unused trailing slots as empty once valid tracks exist.
+                if valid_track_count > 0 {
+                    saw_trailing_oob = true;
+                    *slot = 0;
+                } else {
+                    return Err(D88Error::InvalidTrackOffset {
+                        track: t,
+                        offset: off,
+                        disk_size,
+                    });
+                }
+            } else {
+                if saw_trailing_oob {
+                    return Err(D88Error::InvalidTrackOffset {
+                        track: t,
+                        offset: off,
+                        disk_size,
+                    });
+                }
+                valid_track_count += 1;
+                *slot = off_usize;
             }
-            *slot = off_usize;
         }
 
         let disk_slice = &bytes[..disk_size];
@@ -1092,11 +1119,22 @@ impl D88Image {
                 };
 
             let mut first_track_off = None;
+            let mut saw_trailing_oob = false;
             for t in 0..entries {
                 let p = 0x20 + t * 4;
                 let off = u32::from_le_bytes([rem[p], rem[p + 1], rem[p + 2], rem[p + 3]]) as usize;
                 if off != 0 {
-                    if off < hdr_sz || off >= disk_size {
+                    if off < hdr_sz {
+                        return false;
+                    }
+                    if off >= disk_size {
+                        if first_track_off.is_some() {
+                            saw_trailing_oob = true;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if saw_trailing_oob {
                         return false;
                     }
                     if first_track_off.is_none() {

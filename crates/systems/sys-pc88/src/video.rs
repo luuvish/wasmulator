@@ -38,11 +38,12 @@ const DIGITAL_PALETTE_RGB333: [[u8; 3]; 8] = [
 /// PC-8801mkII SR / MA Hardware ALU (`$32` bit 6 enable, `$34` ALU1 ops, `$35` ALU2 compare/copy).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareAlu {
-    /// Port `$34`: 2-bit logic op per plane (`bits 1..0 = B, 3..2 = R, 5..4 = G`).
+    /// Port `$34`: nibble-split 2-bit logic op per plane `p` (`0=B, 1=R, 2=G`):
+    /// `op = (((alu1 >> (4 + p)) & 1) << 1) | ((alu1 >> p) & 1)`.
     /// `00` = Reset (`v & !d`), `01` = Set (`v | d`), `10` = XOR (`v ^ d`), `11` = NOP (`v`).
     pub alu1: u8,
     /// Port `$35`: `bits 2..0` = color compare (B/R/G), `bits 5..4` = write source (`GD`),
-    /// `bit 7` = read mode (`0` = color compare, `1` = direct plane read).
+    /// `bit 7` = `GAM` (gates ALU GVRAM mapping at `$C000..=$FFFF` when `$32` bit 6 == `1`).
     pub alu2: u8,
     /// Internal 3-plane read latch populated on every ALU GVRAM read (`[B, R, G]`).
     pub latch: [u8; 3],
@@ -59,31 +60,24 @@ impl HardwareAlu {
 
     /// Reads `$C000..=$FFFF` (`off = addr & 0x3FFF`) in Hardware ALU mode.
     ///
-    /// Always latches all 3 planes `[B, R, G]` into `self.latch`.
-    /// - When `alu2 & 0x80 != 0`: returns the selected plane byte (`bank_plane.min(2)`).
-    /// - When `alu2 & 0x80 == 0`: returns the 8-pixel color-compare bitmask where bit `k` is `1`
-    ///   iff pixel `k`'s `(B, R, G)` matches `alu2 & 0x07`.
+    /// Always latches all 3 planes `[B, R, G]` into `self.latch` and returns the 8-pixel
+    /// color-compare bitmask where bit `k` is `1` iff pixel `k`'s `(B, R, G)` matches `alu2 & 0x07`.
     #[inline]
-    pub fn read_gvram(&mut self, gvram: &[u8], off: usize, bank_plane: u8) -> u8 {
+    pub fn read_gvram(&mut self, gvram: &[u8], off: usize) -> u8 {
         let b = gvram[off];
         let r = gvram[GVRAM_PLANE_SIZE + off];
         let g = gvram[GVRAM_PLANE_SIZE * 2 + off];
         self.latch = [b, r, g];
 
-        if (self.alu2 & 0x80) != 0 {
-            let p = usize::from(bank_plane.min(2));
-            self.latch[p]
-        } else {
-            let cmp_b = if (self.alu2 & 0x01) != 0 { 0xFF } else { 0x00 };
-            let cmp_r = if (self.alu2 & 0x02) != 0 { 0xFF } else { 0x00 };
-            let cmp_g = if (self.alu2 & 0x04) != 0 { 0xFF } else { 0x00 };
-            (!(b ^ cmp_b)) & (!(r ^ cmp_r)) & (!(g ^ cmp_g))
-        }
+        let cmp_b = if (self.alu2 & 0x01) != 0 { 0xFF } else { 0x00 };
+        let cmp_r = if (self.alu2 & 0x02) != 0 { 0xFF } else { 0x00 };
+        let cmp_g = if (self.alu2 & 0x04) != 0 { 0xFF } else { 0x00 };
+        (!(b ^ cmp_b)) & (!(r ^ cmp_r)) & (!(g ^ cmp_g))
     }
 
     /// Writes `$C000..=$FFFF` (`off = addr & 0x3FFF`) in Hardware ALU mode.
     ///
-    /// - `GD == 0` (`alu2[5:4] == 00`): applies per-plane `$34` (`ALU1`) op using CPU `val`.
+    /// - `GD == 0` (`alu2[5:4] == 00`): applies per-plane nibble-split `$34` (`ALU1`) op using CPU `val`.
     /// - `GD == 1` (`alu2[5:4] == 01`): copies all 3 latched planes `latch[0..3]` to `off`
     ///   (single-write 3-plane VRAM-to-VRAM block transfer).
     /// - `GD == 2` (`alu2[5:4] == 10`): copies `latch[0]` (Blue) into Plane 1 (Red).
@@ -95,7 +89,7 @@ impl HardwareAlu {
             0 => {
                 for plane in 0..3usize {
                     let idx = plane * GVRAM_PLANE_SIZE + off;
-                    let op = (self.alu1 >> (plane * 2)) & 0x03;
+                    let op = (((self.alu1 >> (4 + plane)) & 1) << 1) | ((self.alu1 >> plane) & 1);
                     let cur = gvram[idx];
                     gvram[idx] = match op {
                         0 => cur & !val, // RESET
@@ -369,9 +363,9 @@ pub struct Pc88Video {
     pub palette_rgb333: [[u8; 3]; 8],
     /// Background / border color (`$52`).
     pub bg_color_rgb333: [u8; 3],
-    /// `$32` bit 7: `true` = Analog 512-color RGB333 palette, `false` = Digital 8-color.
+    /// `$32` bit 5: `true` = Analog 512-color RGB333 palette, `false` = Digital 8-color.
     pub analog_palette: bool,
-    /// `$32` bit 6: `true` = Hardware ALU expanded GVRAM access at `$C000..=$FFFF`.
+    /// `$32` bit 6: `true` = Hardware ALU expanded GVRAM mode (gated by `$35` bit 7 `GAM`).
     pub alu_mode: bool,
     /// Active GVRAM bank selected via `$5C..=$5F` (`0=B, 1=R, 2=G, 3=Main RAM`).
     pub gvram_bank: u8,
@@ -408,7 +402,7 @@ impl Pc88Video {
             gvram_bank: 3,
             port_30: 0x01, // 80-col color text
             port_31: 0x19, // 200-line color graphics enabled (bit0=1, bit3=1, bit4=1)
-            port_32: 0x00,
+            port_32: 0x80, // Primary OPN/OPNA INT4 masked at power-on (bit 7 = 1)
             port_53: 0x00,
             scanlines_200,
             mode_15khz,
@@ -435,7 +429,7 @@ impl Pc88Video {
         self.gvram_bank = 3;
         self.port_30 = 0x01;
         self.port_31 = 0x19;
-        self.port_32 = 0x00;
+        self.port_32 = 0x80;
         self.port_53 = 0x00;
         self.scanline = 0;
         self.line_cycles = 0;
@@ -458,11 +452,8 @@ impl Pc88Video {
             let row_off = base + row * 120;
             if row_off + 120 <= self.tvram.len() {
                 self.tvram[row_off..row_off + 80].fill(b' ');
-                // First attribute pair: column 0, color 7 (White), normal
-                self.tvram[row_off + 80] = 0x00;
-                self.tvram[row_off + 81] = 0xE8;
-                // Sentinel end-of-line column 0x80
-                for pair in 1..20usize {
+                // Authentic μPD3301 end-of-line sentinel pair: col 0x80, color 7 (White)
+                for pair in 0..20usize {
                     self.tvram[row_off + 80 + pair * 2] = 0x80;
                     self.tvram[row_off + 80 + pair * 2 + 1] = 0xE8;
                 }
@@ -478,10 +469,10 @@ impl Pc88Video {
 
     /// Writes palette entry `index` (`0..=7`, ports `$54..=$5B`).
     ///
-    /// - Analog mode (`$32` bit 7 == 1):
+    /// - Analog mode (`$32` bit 5 == 1):
     ///   - Bit 6 == `0`: sets Blue (`bits 2..0`) and Red (`bits 5..3`).
     ///   - Bit 6 == `1`: sets Green (`bits 2..0`).
-    /// - Digital mode (`$32` bit 7 == 0):
+    /// - Digital mode (`$32` bit 5 == 0):
     ///   - Bits `2..0` map directly to 8-color GRB (`B=0, R=1, G=2`).
     pub fn write_palette(&mut self, index: usize, val: u8) {
         if index >= 8 {
@@ -514,11 +505,18 @@ impl Pc88Video {
         ]
     }
 
+    /// Returns `true` when Hardware ALU GVRAM is actively mapped into `$C000..=$FFFF`
+    /// (`$32` bit 6 == `1` AND `$35` bit 7 `GAM` == `1`).
+    #[inline]
+    pub const fn is_alu_gvram_mapped(&self) -> bool {
+        self.alu_mode && (self.alu.alu2 & 0x80) != 0
+    }
+
     /// Reads GVRAM at `off = addr & 0x3FFF` (either via Hardware ALU or selected bank `0..=2`).
     #[inline]
     pub fn read_gvram(&mut self, off: usize) -> u8 {
-        if self.alu_mode {
-            self.alu.read_gvram(&self.gvram, off, self.gvram_bank)
+        if self.is_alu_gvram_mapped() {
+            self.alu.read_gvram(&self.gvram, off)
         } else {
             let plane = usize::from(self.gvram_bank.min(2));
             self.gvram[plane * GVRAM_PLANE_SIZE + off]
@@ -535,7 +533,7 @@ impl Pc88Video {
     /// Writes GVRAM at `off = addr & 0x3FFF` (either via Hardware ALU or selected bank `0..=2`).
     #[inline]
     pub fn write_gvram(&mut self, off: usize, val: u8) {
-        if self.alu_mode {
+        if self.is_alu_gvram_mapped() {
             self.alu.write_gvram(&mut self.gvram, off, val);
         } else {
             let plane = usize::from(self.gvram_bank.min(2));
@@ -708,8 +706,11 @@ impl Pc88Video {
         let row_height: usize = if rows <= 20 { 20 } else { 16 };
         let use_8x16 = !self.mode_15khz && row_height >= 16;
         let dma_base = self.dmac.text_dma_addr();
-        let use_tvram = (self.port_32 & 0x10) == 0 && dma_base >= 0xF000;
-        let color_attr_mode = (self.port_30 & 0x02) == 0 || self.crtc.color_attr_mode;
+        // In High-Speed mode, the CRTC/DMAC reads dedicated High-Speed TVRAM for `$F000..=$FFFF`
+        // regardless of `$32` bit 4 (which only controls Main CPU banking at `$F000..=$FFFF`).
+        let use_tvram = dma_base >= 0xF000;
+        // Port `$30` bit 1 (`0` = color text attributes, `1` = monochrome attributes).
+        let color_attr_mode = (self.port_30 & 0x02) == 0;
         let blink_hide = (self.blink_frame & 0x10) != 0;
 
         // Reusable per-column attribute arrays (stack-allocated, zero heap allocation).
@@ -724,49 +725,82 @@ impl Pc88Video {
             }
         };
 
+        let apply_attr_byte = |attr_byte: u8, cur_color: &mut u8, cur_attr: &mut u8| {
+            if color_attr_mode {
+                if (attr_byte & 0x08) != 0 {
+                    // Color attribute byte: bits 7..5 = GRB color, bit 4 = semigraphics
+                    *cur_color = (attr_byte >> 5) & 0x07;
+                    if (attr_byte & 0x10) != 0 {
+                        *cur_attr |= 0x80;
+                    } else {
+                        *cur_attr &= !0x80;
+                    }
+                } else {
+                    // Decoration attribute byte:
+                    // bit 0 = secret, bit 1 = blink, bit 2 = reverse, bit 4 = upperline, bit 5 = underline
+                    *cur_attr = (*cur_attr & 0x80) | (attr_byte & 0x37);
+                }
+            } else {
+                // Monochrome attribute mode: bit 7 = semigraphics, bits 5,4,2,1,0 = decorations
+                *cur_color = 7;
+                *cur_attr = attr_byte & 0xB7;
+            }
+        };
+
         for row in 0..rows {
             let row_addr = dma_base.wrapping_add((row * 120) as u16);
 
-            // Parse μPD3301 attribute pairs (20 pairs = 40 bytes after the 80 character bytes)
+            // Parse μPD3301 attribute pairs (20 pairs = 40 bytes after the 80 character bytes).
+            // On real μPD3301 hardware, each pair `(col_k, attr_k)` applies `attr_k` UP TO
+            // column `col_k` (spanning `[col_cursor .. col_k)`), with `col_k >= 0x80` terminating
+            // the row through column 80.
             let mut cur_color = 7u8;
             let mut cur_attr = 0u8;
+            let mut col_cursor = 0usize;
             let mut pair_idx = 0usize;
             let max_pairs = usize::from(self.crtc.attr_pairs_per_row.min(20));
 
-            let mut next_change_col = if max_pairs > 0 {
-                usize::from(read_text_byte(row_addr.wrapping_add(80)))
-            } else {
-                0x80
-            };
-
-            for col in 0..80usize {
-                while pair_idx < max_pairs && next_change_col == col {
-                    let attr_byte =
-                        read_text_byte(row_addr.wrapping_add((80 + pair_idx * 2 + 1) as u16));
-                    if color_attr_mode && (attr_byte & 0x08) != 0 {
-                        // Color attribute byte: bits 7..5 = GRB color, bit 4 = semigraphics
-                        cur_color = (attr_byte >> 5) & 0x07;
-                        if (attr_byte & 0x10) != 0 {
-                            cur_attr |= 0x80; // semigraphics flag
-                        } else {
-                            cur_attr &= !0x80;
-                        }
-                    } else {
-                        // Decoration attribute byte:
-                        // bit 0 = secret, bit 1 = blink, bit 2 = reverse, bit 4 = upperline, bit 5 = underline
-                        cur_attr = (cur_attr & 0x80) | (attr_byte & 0x37);
+            while col_cursor < 80 {
+                if pair_idx >= max_pairs {
+                    for c in col_cursor..80 {
+                        col_color[c] = cur_color;
+                        col_attr[c] = cur_attr;
                     }
-                    pair_idx += 1;
-                    next_change_col = if pair_idx < max_pairs {
-                        usize::from(read_text_byte(
-                            row_addr.wrapping_add((80 + pair_idx * 2) as u16),
-                        ))
-                    } else {
-                        0x80
-                    };
+                    break;
                 }
-                col_color[col] = cur_color;
-                col_attr[col] = cur_attr;
+                let raw_pos = usize::from(read_text_byte(
+                    row_addr.wrapping_add((80 + pair_idx * 2) as u16),
+                ));
+                let attr_byte =
+                    read_text_byte(row_addr.wrapping_add((80 + pair_idx * 2 + 1) as u16));
+                apply_attr_byte(attr_byte, &mut cur_color, &mut cur_attr);
+                pair_idx += 1;
+
+                // Absorb any additional pairs sharing the exact same end column (e.g. color + deco).
+                while pair_idx < max_pairs {
+                    let next_pos = usize::from(read_text_byte(
+                        row_addr.wrapping_add((80 + pair_idx * 2) as u16),
+                    ));
+                    if next_pos != raw_pos {
+                        break;
+                    }
+                    let next_attr =
+                        read_text_byte(row_addr.wrapping_add((80 + pair_idx * 2 + 1) as u16));
+                    apply_attr_byte(next_attr, &mut cur_color, &mut cur_attr);
+                    pair_idx += 1;
+                }
+
+                let end_col = if raw_pos >= 0x80 { 80 } else { raw_pos.min(80) };
+                if end_col > col_cursor {
+                    for c in col_cursor..end_col {
+                        col_color[c] = cur_color;
+                        col_attr[c] = cur_attr;
+                    }
+                    col_cursor = end_col;
+                }
+                if raw_pos >= 0x80 {
+                    break;
+                }
             }
 
             let y_top = row * row_height;
@@ -924,34 +958,39 @@ mod tests {
         let mut video = Pc88Video::new(false, false);
         video.alu_mode = true;
 
-        // ALU1: Plane B=SET(01), Plane R=RESET(00), Plane G=SET(01) -> 0b01_00_01 = 0x11
-        video.alu.alu1 = 0x11;
-        video.alu.alu2 = 0x00; // GD=0 (CPU write), compare color 0
+        // Nibble-split ALU1: Plane B=SET(01), Plane R=RESET(00), Plane G=SET(01) -> lo=0b101=5, hi=0 -> 0x05
+        video.alu.alu1 = 0x05;
+        video.alu.alu2 = 0x80; // GAM=1 (ALU GVRAM mapped), GD=0 (CPU write), compare color 0
+        assert!(video.is_alu_gvram_mapped());
         video.write_gvram(0x0000, 0xF0); // top 4 pixels -> color 5 (B=1, R=0, G=1)
         assert_eq!(video.gvram[0x0000], 0xF0);
         assert_eq!(video.gvram[GVRAM_PLANE_SIZE], 0x00);
         assert_eq!(video.gvram[GVRAM_PLANE_SIZE * 2], 0xF0);
 
-        // Color compare against color 5 (B=1, R=0, G=1 -> 0x05)
-        video.alu.alu2 = 0x05;
+        // Color compare against color 5 (GAM=1 + B=1, R=0, G=1 -> 0x85)
+        video.alu.alu2 = 0x85;
         let cmp = video.read_gvram(0x0000);
         assert_eq!(cmp, 0xF0);
         assert_eq!(video.alu.latch, [0xF0, 0x00, 0xF0]);
 
-        // VRAM-to-VRAM 3-plane copy via GD=1 ($35 = 0x10)
-        video.alu.alu2 = 0x10;
+        // VRAM-to-VRAM 3-plane copy via GAM=1 + GD=1 ($35 = 0x90)
+        video.alu.alu2 = 0x90;
         video.write_gvram(0x0010, 0x00);
         assert_eq!(video.gvram[0x0010], 0xF0);
         assert_eq!(video.gvram[GVRAM_PLANE_SIZE + 0x0010], 0x00);
         assert_eq!(video.gvram[GVRAM_PLANE_SIZE * 2 + 0x0010], 0xF0);
 
-        // XOR op on Plane R ($34: R=10 -> 0x08, B=11 NOP -> 0x03, G=11 NOP -> 0x30 => 0x3B)
-        video.alu.alu2 = 0x00;
-        video.alu.alu1 = 0x3B;
+        // XOR op on Plane R, NOP on B & G ($34: B=11, R=10, G=11 -> hi=0b111=7, lo=0b101=5 => 0x75)
+        video.alu.alu2 = 0x80;
+        video.alu.alu1 = 0x75;
         video.write_gvram(0x0010, 0xAA);
         assert_eq!(video.gvram[0x0010], 0xF0);
         assert_eq!(video.gvram[GVRAM_PLANE_SIZE + 0x0010], 0xAA);
         assert_eq!(video.gvram[GVRAM_PLANE_SIZE * 2 + 0x0010], 0xF0);
+
+        // GAM=0 ($35 = 0x00) unmaps ALU GVRAM even while $32 bit 6 == 1
+        video.alu.alu2 = 0x00;
+        assert!(!video.is_alu_gvram_mapped());
     }
 
     #[test]

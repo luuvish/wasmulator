@@ -114,11 +114,11 @@ DISK_SPECS: tuple[DiskSpec, ...] = (
 
 # Deterministic SHA-256 checksums for all 5 generated 2D `.d88` images (verified by `--verify`).
 EXPECTED_SHA256: dict[str, str] = {
-    "pc88-ipl-crtc-kanji.d88": "51bb7abdf5e924eb66d73d5ba47c141ceada5546f4c0cc6ecb2ae56008a3f679",
-    "pc88-gvram-alu-palette.d88": "cad33d09be85d0d95237efd4b8ce13a9e37d8ac0bd23b71ec70357483498b733",
-    "pc88-opn-opna-sound.d88": "99035940daba7dcbd470ad9c653ff2436a669584100da668f46d78b91f209e61",
-    "pc88-fdd-subcpu-rw.d88": "a2bcaa51870c7b7dc8c81e3158d81172d56858d87858f2a8d2f4f09195dbca1f",
-    "pc88-vrtc-input-timing.d88": "3b0ad67735f4aa61ac92dee1b1c4276337c0379fd19a958eba0f7ee2aa03af4c",
+    "pc88-ipl-crtc-kanji.d88": "c091f2f92bc2a6ab28b54bec0e6fb4319b79bca692144102674681b7d5a86d25",
+    "pc88-gvram-alu-palette.d88": "01dc6b8b73b748716362df00f8e9faccb805ca84770227c3c75dcfbb9cce7bbc",
+    "pc88-opn-opna-sound.d88": "b64c48428f7cae02678649eda8fb88f54559831385614c81ecd036450486da7a",
+    "pc88-fdd-subcpu-rw.d88": "ce5c233a5bed940622da7dc32f23dcaaf68f52e653d81c63c4c328e5d6832f41",
+    "pc88-vrtc-input-timing.d88": "c29f876617fe876da33712fd816545ab8519029e7f6b9994d1a28644367d27c8",
 }
 
 
@@ -507,25 +507,20 @@ class Z80Assembler:
         self.out_const(0x47, val)
 
     def emit_ppi_helpers(self, prefix: str = "ppi") -> None:
-        """Emit Main <-> Sub-CPU i8255 PPI (`$FC..=$FF`) send/receive routines."""
-        # send_cmd: A = command byte (ATN = 1)
+        """Emit authentic PC-8801 Main <-> Sub-CPU i8255 PPI (`$FC..=$FF`, ctrl=$91) helpers."""
+        # send_cmd: A = command byte (ATN $0F -> wait Sub.RFD=1 -> clear ATN $0E -> send via $FD)
         self.label(f"{prefix}_send_cmd")
         self.push_af()
+        self.out_const(0xFF, 0x0F)  # ATN = 1
         self.label(f"{prefix}_c_wait_rfd")
         self.in_a_n(0xFE)
         self.and_n(PPI_IN_RFD)
         self.jr_z(f"{prefix}_c_wait_rfd")
+        self.out_const(0xFF, 0x0E)  # ATN = 0 (latched across ATN=0 -> DAV=1)
         self.pop_af()
-        self.out_n_a(0xFC)
-        self.out_const(0xFE, PPI_OUT_DAV | PPI_OUT_ATN)
-        self.label(f"{prefix}_c_wait_dac")
-        self.in_a_n(0xFE)
-        self.and_n(PPI_IN_DAC)
-        self.jr_z(f"{prefix}_c_wait_dac")
-        self.out_const(0xFE, 0x00)
-        self.ret()
+        # Fall through directly into send_data
 
-        # send_data: A = parameter / payload byte (ATN = 0)
+        # send_data: A = parameter / payload byte (Port B $FD, DAV $09/$08)
         self.label(f"{prefix}_send_data")
         self.push_af()
         self.label(f"{prefix}_d_wait_rfd")
@@ -533,30 +528,35 @@ class Z80Assembler:
         self.and_n(PPI_IN_RFD)
         self.jr_z(f"{prefix}_d_wait_rfd")
         self.pop_af()
-        self.out_n_a(0xFC)
-        self.out_const(0xFE, PPI_OUT_DAV)
-        self.label(f"{prefix}_d_wait_dac")
+        self.out_n_a(0xFD)  # Port B ($FD)
+        self.out_const(0xFF, 0x09)  # DAV = 1
+        self.label(f"{prefix}_d_wait_dac1")
         self.in_a_n(0xFE)
         self.and_n(PPI_IN_DAC)
-        self.jr_z(f"{prefix}_d_wait_dac")
-        self.out_const(0xFE, 0x00)
+        self.jr_z(f"{prefix}_d_wait_dac1")
+        self.out_const(0xFF, 0x08)  # DAV = 0
+        self.label(f"{prefix}_d_wait_dac0")
+        self.in_a_n(0xFE)
+        self.and_n(PPI_IN_DAC)
+        self.jr_nz(f"{prefix}_d_wait_dac0")
         self.ret()
 
-        # recv_byte: returns Sub-CPU byte in A
+        # recv_byte: returns Sub-CPU byte in A (Port A $FC, RFD $0B/$0A, DAC $0D/$0C)
         self.label(f"{prefix}_recv_byte")
-        self.out_const(0xFE, PPI_OUT_RFD)
+        self.out_const(0xFF, 0x0B)  # RFD = 1
         self.label(f"{prefix}_r_wait_dav_hi")
         self.in_a_n(0xFE)
         self.and_n(PPI_IN_DAV)
         self.jr_z(f"{prefix}_r_wait_dav_hi")
-        self.in_a_n(0xFD)
+        self.out_const(0xFF, 0x0A)  # RFD = 0
+        self.in_a_n(0xFC)  # Port A ($FC)
         self.push_af()
-        self.out_const(0xFE, PPI_OUT_DAC)
+        self.out_const(0xFF, 0x0D)  # DAC = 1
         self.label(f"{prefix}_r_wait_dav_lo")
         self.in_a_n(0xFE)
         self.and_n(PPI_IN_DAV)
         self.jr_nz(f"{prefix}_r_wait_dav_lo")
-        self.out_const(0xFE, 0x00)
+        self.out_const(0xFF, 0x0C)  # DAC = 0
         self.pop_af()
         self.ret()
 
@@ -580,13 +580,8 @@ class Z80Assembler:
         self.ld_hl_ind_n(0x20)
         self.inc_hl()
         self.djnz(f"{label}_sp")
-        # Pair 0: col 0, white (color 7 = 0xE8)
-        self.ld_hl_ind_n(0x00)
-        self.inc_hl()
-        self.ld_hl_ind_n(0xE8)
-        self.inc_hl()
-        # Pairs 1..19: sentinel col 0x80, attr 0xE8
-        self.ld_b(19)
+        # Pairs 0..19: authentic uPD3301 end-of-line sentinel col 0x80, white (0xE8)
+        self.ld_b(20)
         self.label(f"{label}_attr")
         self.ld_hl_ind_n(0x80)
         self.inc_hl()
@@ -707,7 +702,7 @@ def build_ipl_loader(stage2_sectors: int) -> bytes:
     a = Z80Assembler(IPL_ORG)
     a.di()
     a.ld_sp(STACK_TOP)
-    a.out_const(0xFF, 0x8B)  # Mode 0: A out, B in, C_hi out, C_lo in
+    a.out_const(0xFF, 0x91)  # Authentic PC-8801 Mode 0: A in ($FC), B out ($FD), C_hi out, C_lo in
     a.jp("ipl_main")
 
     a.emit_ppi_helpers("ipl_ppi")
@@ -775,7 +770,7 @@ def _build_disk1_ipl_crtc_kanji() -> bytes:
     # Enable 80-col color text + 200-line color GVRAM + V2 analog palette; keep Text + GVRAM visible
     a.out_const(0x30, 0x01)
     a.out_const(0x31, 0x19)
-    a.out_const(0x32, 0x80)  # Analog palette ON, TVRAM mapped at $F000..$FFFF
+    a.out_const(0x32, 0xA0)  # Analog palette ON (bit 5) + Sound INT4 masked (bit 7), TVRAM at $F000..$FFFF
     a.out_const(0x5F, 0x00)  # Main RAM / TVRAM bank
     a.out_const(0x53, 0x00)  # Enable Text + B/R/G planes
 
@@ -790,13 +785,13 @@ def _build_disk1_ipl_crtc_kanji() -> bytes:
     # Initialize TVRAM rows to spaces + default white attributes
     a.call("clear_tvram")
 
-    # Copy Row 0 title text & Cyan attribute
+    # Copy Row 0 title text & Cyan attribute (authentic uPD3301: col 0x80 applies across 0..80)
     a.ld_hl("str_title")
     a.ld_de(0xF3C8 + 2)
     a.ld_bc(46)
     a.ldir()
     a.ld_hl(0xF3C8 + 80)
-    a.ld_hl_ind_n(0x00)
+    a.ld_hl_ind_n(0x80)
     a.inc_hl()
     a.ld_hl_ind_n(0xA8)  # Color 5 (Cyan) | color-attr bit 3
 
@@ -805,17 +800,10 @@ def _build_disk1_ipl_crtc_kanji() -> bytes:
     a.ld_de(0xF3C8 + 2 * 120 + 2)
     a.ld_bc(52)
     a.ldir()
-    # Program multiple uPD3301 attribute pairs on Row 2:
-    # pair 0: col 0 -> Yellow (color 6 = 0xC8)
-    # pair 1: col 17 -> Reverse (0x04)
-    # pair 2: col 25 -> Normal (0x00)
-    # pair 3: col 26 -> Underline (0x20)
-    # pair 4: col 36 -> Upperline (0x10)
-    # pair 5: col 46 -> Semigraphics Green (0x98)
-    # pair 6: col 54 -> Normal White (0xE8)
+    # Program authentic uPD3301 "up to col_k" attribute pairs on Row 2 (zero upperline leak!):
     a.ld_hl("row2_attrs")
     a.ld_de(0xF3C8 + 2 * 120 + 80)
-    a.ld_bc(14)
+    a.ld_bc(22)
     a.ldir()
 
     # Copy Row 4 Kanji section labels
@@ -825,9 +813,9 @@ def _build_disk1_ipl_crtc_kanji() -> bytes:
     a.ldir()
 
     # Blit 4 JIS Level 1 Kanji glyphs ($E8..$EB) into GVRAM using Hardware ALU (Color 5 Cyan)
-    a.out_const(0x32, 0xC0)  # Analog palette + ALU mode
-    a.out_const(0x34, 0x11)  # B=SET, R=RESET, G=SET -> Color 5 Cyan
-    a.out_const(0x35, 0x00)  # GD=0 CPU write
+    a.out_const(0x32, 0xE0)  # Analog palette (bit 5) + ALU mode (bit 6) + Sound INT4 masked (bit 7)
+    a.out_const(0x34, 0x05)  # Nibble-split ALU1: B=SET, R=RESET, G=SET -> Color 5 Cyan
+    a.out_const(0x35, 0x80)  # GAM=1 (ALU GVRAM mapped), GD=0 CPU write
     a.ld_c(0x00)  # L1 checksum accumulator
     for idx, jis in enumerate((0x467C, 0x4B5C, 0x386C, 0x3441)):  # 日 本 語 漢
         lvl2, base_addr = pc88_jis_to_rom_addr(jis)
@@ -839,7 +827,7 @@ def _build_disk1_ipl_crtc_kanji() -> bytes:
     a.ld_mem_a(0xB001)  # KANJI_L1_CHECKSUM
 
     # Blit 4 JIS Level 2 Kanji glyphs ($EC..$EF) into GVRAM using Hardware ALU (Color 6 Gold)
-    a.out_const(0x34, 0x14)  # B=RESET, R=SET, G=SET -> Color 6 Gold
+    a.out_const(0x34, 0x06)  # Nibble-split ALU1: B=RESET, R=SET, G=SET -> Color 6 Gold
     a.ld_c(0x00)  # L2 checksum accumulator
     for idx, jis in enumerate((0x5021, 0x5022, 0x6021, 0x7021)):  # 弌 丐 怺 熙
         lvl2, base_addr = pc88_jis_to_rom_addr(jis)
@@ -851,7 +839,7 @@ def _build_disk1_ipl_crtc_kanji() -> bytes:
     a.ld_mem_a(0xB002)  # KANJI_L2_CHECKSUM
 
     # Draw decorative underline rule across GVRAM row 92 (Color 7 White)
-    a.out_const(0x34, 0x15)
+    a.out_const(0x34, 0x07)
     a.ld_hl(0xC000 + 92 * 80 + 2)
     a.ld_b(76)
     a.label("rule_loop")
@@ -861,7 +849,8 @@ def _build_disk1_ipl_crtc_kanji() -> bytes:
     a.djnz("rule_loop")
 
     # Restore Main RAM + TVRAM at $C000..$FFFF
-    a.out_const(0x32, 0x80)
+    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0xA0)
     a.out_const(0x5F, 0x00)
 
     # Mark Disk 1 ready signature ($B000 = 0x81)
@@ -960,20 +949,28 @@ def _build_disk1_ipl_crtc_kanji() -> bytes:
     a.emit_bytes(
         bytes(
             [
-                0,
-                0xC8,  # Col 0: Yellow
                 18,
-                0x04,  # Col 18: Reverse
+                0xC8,  # Cols 0..18: Yellow
+                18,
+                0x00,  # Cols 0..18: Normal
                 25,
-                0x00,  # Col 25: Normal
+                0x04,  # Cols 18..25: Reverse ("REVERSE")
                 27,
-                0x20,  # Col 27: Underline
+                0x00,  # Cols 25..27: Normal
+                36,
+                0x20,  # Cols 27..36: Underline ("UNDERLINE")
                 37,
-                0x10,  # Col 37: Upperline
+                0x00,  # Col 36: Normal
+                46,
+                0x10,  # Cols 37..46: Upperline ("UPPERLINE")
                 47,
-                0x98,  # Col 47: Semigraphics Green
+                0x00,  # Col 46: Normal
                 51,
-                0xE8,  # Col 51: White (clears semigraphics)
+                0x98,  # Cols 47..51: Semigraphics Green
+                51,
+                0x00,  # Cols 47..51: Normal deco
+                0x80,
+                0xE8,  # Cols 51..80: White (clears semigraphics)
             ]
         )
     )
@@ -996,7 +993,7 @@ def _build_disk2_gvram_alu_palette() -> bytes:
     # Configure V2 640x200 8-of-512 analog RGB palette; hide text overlay for pure GVRAM test
     a.out_const(0x30, 0x01)
     a.out_const(0x31, 0x19)
-    a.out_const(0x32, 0x80)  # Analog RGB333 palette ON
+    a.out_const(0x32, 0xA0)  # Analog RGB333 palette ON (bit 5) + Sound INT4 masked (bit 7)
     a.out_const(0x53, 0x01)  # Mask text layer so GVRAM/ALU patterns render cleanly
 
     # Program custom 8-of-512 analog RGB333 palette ($54..=$5B)
@@ -1033,12 +1030,12 @@ def _build_disk2_gvram_alu_palette() -> bytes:
         a.dec_c()
         a.jr_nz(row_lbl)
 
-    # 2. Hardware ALU mode ($32 = $C0: Analog palette + ALU expanded GVRAM)
-    a.out_const(0x32, 0xC0)
+    # 2. Hardware ALU mode ($32 = $E0: Analog palette + ALU expanded GVRAM + Sound INT4 masked)
+    a.out_const(0x32, 0xE0)
 
-    # 2a. ALU SET (Color 5 Cyan: B=SET(01), R=RESET(00), G=SET(01) -> $34 = 0x11) on y = 56..72
-    a.out_const(0x34, 0x11)
-    a.out_const(0x35, 0x00)  # GD=0 CPU write
+    # 2a. ALU SET (Color 5 Cyan: nibble-split B=SET(01), R=RESET(00), G=SET(01) -> $34 = 0x05) on y = 56..72
+    a.out_const(0x34, 0x05)
+    a.out_const(0x35, 0x80)  # GAM=1 (ALU GVRAM mapped), GD=0 CPU write
     a.ld_hl(0xC000 + 56 * 80)
     a.ld_bc(16 * 80)
     a.label("alu_set_loop")
@@ -1050,19 +1047,22 @@ def _build_disk2_gvram_alu_palette() -> bytes:
     a.or_b()
     a.jr_nz("alu_set_loop")
 
-    # 2b. ALU Color-Compare readback against Color 5 ($35 = 0x05) -> latches 3 planes, returns 0xFF
-    a.out_const(0x35, 0x05)
+    # 2b. ALU Color-Compare readback against Color 5 ($35 = 0x85: GAM=1 + color 5) -> latches 3 planes, returns 0xFF
+    a.out_const(0x35, 0x85)
     a.ld_a_mem(0xC000 + 56 * 80)
     a.ld_mem_a(0xB001)  # Expected 0xFF
 
-    # 2c. ALU Direct Plane Read ($35 = 0x80) -> returns Plane 0 (Blue) byte = 0xFF
-    a.out_const(0x5C, 0x00)
-    a.out_const(0x35, 0x80)
+    # 2c. Verify GAM=0 ($35 = 0x00) unmaps ALU GVRAM cleanly back to Main RAM even while $32 bit 6 == 1
+    a.out_const(0x35, 0x00)
+    a.ld_a(0xFF)
+    a.ld_mem_a(0xC000 + 56 * 80)  # writes to Main RAM
     a.ld_a_mem(0xC000 + 56 * 80)
-    a.ld_mem_a(0xB002)  # Expected 0xFF
+    a.ld_mem_a(0xB002)  # Expected 0xFF from Main RAM (not GVRAM)
 
-    # 2d. ALU 3-Plane VRAM-to-VRAM Latch Copy (GD=1 -> $35 = 0x10) onto y = 80..96
-    a.out_const(0x35, 0x10)
+    # 2d. ALU 3-Plane VRAM-to-VRAM Latch Copy (GAM=1, GD=1 -> $35 = 0x90) onto y = 80..96
+    a.out_const(0x35, 0x85)  # Re-latch Color 5 row
+    a.ld_a_mem(0xC000 + 56 * 80)
+    a.out_const(0x35, 0x90)
     a.ld_hl(0xC000 + 80 * 80)
     a.ld_bc(16 * 80)
     a.label("alu_copy_loop")
@@ -1073,10 +1073,10 @@ def _build_disk2_gvram_alu_palette() -> bytes:
     a.or_b()
     a.jr_nz("alu_copy_loop")
 
-    # 2e. ALU XOR checkerboard ($34 = 0x2A: B=XOR, R=XOR, G=XOR) on y = 104..128
-    # First paint solid Color 2 (Red: $34 = 0x04), then XOR 0xAA / 0x55 -> Red/Cyan alternating!
-    a.out_const(0x35, 0x00)
-    a.out_const(0x34, 0x04)
+    # 2e. ALU XOR checkerboard (nibble-split $34 = 0x70: B=XOR, R=XOR, G=XOR) on y = 104..128
+    # First paint solid Color 2 (Red: nibble-split $34 = 0x02), then XOR 0xAA / 0x55 -> Red/Cyan alternating!
+    a.out_const(0x35, 0x80)
+    a.out_const(0x34, 0x02)
     a.ld_hl(0xC000 + 104 * 80)
     a.ld_bc(24 * 80)
     a.label("alu_red_fill")
@@ -1088,7 +1088,7 @@ def _build_disk2_gvram_alu_palette() -> bytes:
     a.or_b()
     a.jr_nz("alu_red_fill")
 
-    a.out_const(0x34, 0x2A)  # XOR all 3 planes
+    a.out_const(0x34, 0x70)  # Nibble-split XOR all 3 planes
     a.ld_hl(0xC000 + 104 * 80)
     a.ld_c(24)
     a.label("alu_xor_row")
@@ -1125,9 +1125,9 @@ def _build_disk2_gvram_alu_palette() -> bytes:
     a.jr_nz("alu_rst_row")
 
     # 2g. ALU GD=2 cross-plane transfer (Blue latch -> Red plane) on y = 136..152
-    a.out_const(0x35, 0x05)  # Latch Color 5 row ($C000 + 56*80) -> Blue=0xFF
+    a.out_const(0x35, 0x85)  # GAM=1: Latch Color 5 row ($C000 + 56*80) -> Blue=0xFF
     a.ld_a_mem(0xC000 + 56 * 80)
-    a.out_const(0x35, 0x20)  # GD=2: write latch[0] (Blue=0xFF) into Plane 1 (Red)
+    a.out_const(0x35, 0xA0)  # GAM=1, GD=2: write latch[0] (Blue=0xFF) into Plane 1 (Red)
     a.ld_hl(0xC000 + 136 * 80)
     a.ld_bc(16 * 80)
     a.label("alu_gd2_loop")
@@ -1139,7 +1139,8 @@ def _build_disk2_gvram_alu_palette() -> bytes:
     a.jr_nz("alu_gd2_loop")
 
     # Restore Main RAM at $C000..$FFFF
-    a.out_const(0x32, 0x80)
+    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0xA0)
     a.out_const(0x5F, 0x00)
 
     # Mark Disk 2 ready magic ($B000 = 0x82)
@@ -1191,9 +1192,9 @@ def _build_disk2_gvram_alu_palette() -> bytes:
     a.out_const(0x40, 0x00)
 
     # Plot animated + input-reactive indicator row at GVRAM y = 168 (Color 6)
-    a.out_const(0x32, 0xC0)
-    a.out_const(0x35, 0x00)
-    a.out_const(0x34, 0x14)  # Color 6 (R=SET, G=SET, B=RESET)
+    a.out_const(0x32, 0xE0)
+    a.out_const(0x35, 0x80)
+    a.out_const(0x34, 0x06)  # Color 6 (nibble-split R=SET, G=SET, B=RESET)
     a.ld_a_mem(0xB003)
     a.and_n(0x3F)  # column 0..63
     a.ld_e_a()
@@ -1210,7 +1211,8 @@ def _build_disk2_gvram_alu_palette() -> bytes:
     a.or_n(0x18)
     a.ld_hl_ind_a()
 
-    a.out_const(0x32, 0x80)
+    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0xA0)
     a.out_const(0x5F, 0x00)
     a.ei()
     a.jp("main_loop")
@@ -1249,7 +1251,7 @@ def _build_disk3_opn_opna_sound() -> bytes:
     # Setup clean video display (80x25 text + 640x200 analog GVRAM progress bars)
     a.out_const(0x30, 0x01)
     a.out_const(0x31, 0x19)
-    a.out_const(0x32, 0x80)
+    a.out_const(0x32, 0xA0)
     a.out_const(0x5F, 0x00)
     a.out_const(0x53, 0x00)
     a.set_analog_palette(0, 0, 1, 1)  # Dark teal bg
@@ -1264,15 +1266,15 @@ def _build_disk3_opn_opna_sound() -> bytes:
     a.ldir()
 
     # Draw OPN (Amber Color 6) or OPNA (Cyan Color 5) header stripe in GVRAM y = 32..48
-    a.out_const(0x32, 0xC0)
-    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0xE0)
+    a.out_const(0x35, 0x80)
     a.ld_a_mem(0xB001)
     a.cp_n(0x01)
     a.jr_z("hdr_opna")
-    a.out_const(0x34, 0x14)  # Color 6 Amber
+    a.out_const(0x34, 0x06)  # Color 6 Amber
     a.jr("hdr_draw")
     a.label("hdr_opna")
-    a.out_const(0x34, 0x11)  # Color 5 Cyan
+    a.out_const(0x34, 0x05)  # Color 5 Cyan
     a.label("hdr_draw")
     a.ld_hl(0xC000 + 32 * 80)
     a.ld_bc(16 * 80)
@@ -1284,7 +1286,8 @@ def _build_disk3_opn_opna_sound() -> bytes:
     a.ld_a_c()
     a.or_b()
     a.jr_nz("hdr_loop")
-    a.out_const(0x32, 0x80)
+    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0xA0)
     a.out_const(0x5F, 0x00)
 
     # ---- 1. YM2203 OPN Core (Port 0 $44/$45: 3 SSG + 3 FM + Timer A & Timer B) ----
@@ -1364,12 +1367,12 @@ def _build_disk3_opn_opna_sound() -> bytes:
 
     a.label("skip_opna")
 
-    # Configure OPN Timer A + Timer B overflow & unmask Sound IRQ ($AA = 0x00)
+    # Configure OPN Timer A + Timer B overflow & unmask Sound IRQ via $32 bit 7 = 0!
     a.opn0(0x24, 0xFC)  # Timer A high
     a.opn0(0x25, 0x00)  # Timer A low
     a.opn0(0x26, 0xF8)  # Timer B
     a.opn0(0x27, 0x3F)  # Reset + Enable + Load Timer A & Timer B
-    a.out_const(0xAA, 0x00)  # Unmask OPN/OPNA Sound IRQ (level 4, vector 0x08)
+    a.out_const(0x32, 0x20)  # Analog palette (bit 5) + Unmask primary OPN/OPNA INT4 (bit 7 = 0)
 
     # Mark Disk 3 ready magic ($B000 = 0x83)
     a.ld_a(0x83)
@@ -1391,9 +1394,9 @@ def _build_disk3_opn_opna_sound() -> bytes:
     a.di()
 
     # Draw VRTC frame progress column (y = 80..96, col = frame & 0x3F, Green Color 4)
-    a.out_const(0x32, 0xC0)
-    a.out_const(0x35, 0x00)
-    a.out_const(0x34, 0x10)  # G=SET -> Color 4 Green
+    a.out_const(0x32, 0x60)  # Analog palette (bit 5) + ALU (bit 6) + INT4 unmasked (bit 7 = 0)
+    a.out_const(0x35, 0x80)
+    a.out_const(0x34, 0x04)  # G=SET -> Color 4 Green
     a.ld_a_mem(0xB003)
     a.and_n(0x3F)
     a.ld_e_a()
@@ -1409,7 +1412,7 @@ def _build_disk3_opn_opna_sound() -> bytes:
     a.djnz("prog_vrtc_col")
 
     # Draw OPN Timer IRQ progress column (y = 112..128, col = opn_irq & 0x3F, White Color 7)
-    a.out_const(0x34, 0x15)  # Color 7 White
+    a.out_const(0x34, 0x07)  # Color 7 White
     a.ld_a_mem(0xB004)
     a.and_n(0x3F)
     a.ld_e_a()
@@ -1424,7 +1427,8 @@ def _build_disk3_opn_opna_sound() -> bytes:
     a.add_hl_de()
     a.djnz("prog_opn_col")
 
-    a.out_const(0x32, 0x80)
+    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0x20)
     a.out_const(0x5F, 0x00)
 
     # Every 16 frames, cycle SSG Ch A pitch through a 4-note arpeggio & retrigger OPNA BD
@@ -1492,7 +1496,7 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     a = Z80Assembler(STAGE2_ORG)
     a.di()
     a.ld_sp(STACK_TOP)
-    a.out_const(0xFF, 0x8B)  # Ensure Main i8255 PPI configured
+    a.out_const(0xFF, 0x91)  # Ensure Main i8255 PPI configured ($91)
 
     # 1. Command 0x14 (Device Status) -> store in $B001
     a.ld_a(0x14)
@@ -1500,11 +1504,9 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     a.call("ppi_recv_byte")
     a.ld_mem_a(0xB001)
 
-    # 2. Command 0x07 (Drive Status, drive 0) -> store ST3 in $B002
+    # 2. Command 0x07 (Drive Status, 0 params) -> store drive bitmask in $B002
     a.ld_a(0x07)
     a.call("ppi_send_cmd")
-    a.ld_a(0x00)
-    a.call("ppi_send_data")
     a.call("ppi_recv_byte")
     a.ld_mem_a(0xB002)
 
@@ -1520,9 +1522,10 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     a.ld_a(1)
     a.call("ppi_send_data")
 
-    a.ld_a(0x06)  # Send Result Status
+    a.ld_a(0x06)  # Send Result Status (bit 0 = error; 0xC0 = Read OK)
     a.call("ppi_send_cmd")
     a.call("ppi_recv_byte")
+    a.and_n(0x01)
     a.ld_mem_a(0xB003)
 
     a.ld_a(0x03)  # Send Data -> $A000..$A0FF
@@ -1567,9 +1570,10 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     a.inc_hl()
     a.djnz("wr_sec_loop")
 
-    a.ld_a(0x06)  # Result Status OR into $B003
+    a.ld_a(0x06)  # Result Status bit 0 OR into $B003
     a.call("ppi_send_cmd")
     a.call("ppi_recv_byte")
+    a.and_n(0x01)
     a.ld_hl(0xB003)
     a.or_a()
     a.jr_z("wr_ok")
@@ -1591,6 +1595,7 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     a.ld_a(0x06)
     a.call("ppi_send_cmd")
     a.call("ppi_recv_byte")
+    a.and_n(0x01)
     a.or_a()
     a.jr_z("rd2_ok")
     a.ld_mem_a(0xB003)
@@ -1626,7 +1631,7 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     # 8. Configure Display & draw verification bars from the actual read-back sector bytes!
     a.out_const(0x30, 0x01)
     a.out_const(0x31, 0x19)
-    a.out_const(0x32, 0x80)
+    a.out_const(0x32, 0xA0)
     a.out_const(0x5F, 0x00)
     a.out_const(0x53, 0x00)
     a.set_analog_palette(0, 0, 0, 1)  # Deep navy bg
@@ -1641,17 +1646,17 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     a.ldir()
 
     # Pass/Fail status bar at GVRAM y = 32..48 (Green if $B003==0 and $B004==0, else Red)
-    a.out_const(0x32, 0xC0)
-    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0xE0)
+    a.out_const(0x35, 0x80)
     a.ld_a_mem(0xB003)
     a.ld_c_a()
     a.ld_a_mem(0xB004)
     a.or_c()
     a.jr_z("fdd_pass_color")
-    a.out_const(0x34, 0x04)  # Color 2 Red
+    a.out_const(0x34, 0x02)  # Color 2 Red
     a.jr("fdd_bar_draw")
     a.label("fdd_pass_color")
-    a.out_const(0x34, 0x10)  # Color 4 Green
+    a.out_const(0x34, 0x04)  # Color 4 Green
     a.label("fdd_bar_draw")
     a.ld_hl(0xC000 + 32 * 80)
     a.ld_bc(16 * 80)
@@ -1665,7 +1670,7 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     a.jr_nz("fdd_status_loop")
 
     # Visualize 256 reference bytes ($A000..$A0FF) across GVRAM y = 64..96 (Cyan Color 5)
-    a.out_const(0x34, 0x11)  # Color 5 Cyan
+    a.out_const(0x34, 0x05)  # Color 5 Cyan
     a.ld_de(0xA000)
     a.ld_hl(0xC000 + 64 * 80 + 8)
     a.ld_c(4)  # 4 bands x 64 bytes = 256 bytes
@@ -1685,7 +1690,7 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     a.jr_nz("vis_ref_band")
 
     # Visualize 256 read-back written bytes ($A200..$A2FF) across GVRAM y = 112..144 (Gold Color 6)
-    a.out_const(0x34, 0x14)  # Color 6 Gold
+    a.out_const(0x34, 0x06)  # Color 6 Gold
     a.ld_de(0xA200)
     a.ld_hl(0xC000 + 112 * 80 + 8)
     a.ld_c(4)
@@ -1705,7 +1710,8 @@ def _build_disk4_fdd_subcpu_rw() -> bytes:
     a.jr_nz("vis_rb_band")
 
     # Restore Main RAM
-    a.out_const(0x32, 0x80)
+    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0xA0)
     a.out_const(0x5F, 0x00)
 
     # Mark Disk 4 ready magic ($B000 = 0x84)
@@ -1772,7 +1778,7 @@ def _build_disk5_vrtc_input_timing() -> bytes:
     # Setup display (80x25 text + 640x200 analog GVRAM visualizer)
     a.out_const(0x30, 0x01)
     a.out_const(0x31, 0x19)
-    a.out_const(0x32, 0x80)
+    a.out_const(0x32, 0xA0)
     a.out_const(0x5F, 0x00)
     a.out_const(0x53, 0x00)
     a.set_analog_palette(0, 0, 0, 2)  # Deep blue bg
@@ -1844,11 +1850,11 @@ def _build_disk5_vrtc_input_timing() -> bytes:
     a.ld_mem_a(0xB007)
 
     # Visualize 12 keyboard rows + OPN joypad + VRTC progress bar in planar GVRAM
-    a.out_const(0x32, 0xC0)  # ALU mode
-    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0xE0)  # Analog + ALU mode + Sound INT4 masked
+    a.out_const(0x35, 0x80)  # GAM=1 (ALU GVRAM mapped)
 
     # 1) VRTC frame sync progress stripe (y = 32..40, Green Color 4)
-    a.out_const(0x34, 0x10)  # Color 4 Green
+    a.out_const(0x34, 0x04)  # Color 4 Green
     a.ld_a_mem(0xB003)
     a.and_n(0x3F)
     a.ld_e_a()
@@ -1873,7 +1879,7 @@ def _build_disk5_vrtc_input_timing() -> bytes:
     a.ld_a(0x81)
     a.ld_hl_ind_a()
     a.inc_hl()
-    a.out_const(0x34, 0x14)  # Color 6 Gold live pressed key bitmask
+    a.out_const(0x34, 0x06)  # Color 6 Gold live pressed key bitmask
     a.ld_a_de_ind()
     a.cpl()
     a.ld_hl_ind_a()
@@ -1888,7 +1894,7 @@ def _build_disk5_vrtc_input_timing() -> bytes:
     a.jr_nz("vis_kbd_row")
 
     # 3) OPN Joypad Port A ($B006) & Port B ($B007) live indicators (y = 160..168, Cyan Color 5)
-    a.out_const(0x34, 0x11)  # Color 5 Cyan
+    a.out_const(0x34, 0x05)  # Color 5 Cyan
     a.ld_hl(0xC000 + 160 * 80 + 8)
     a.ld_a_mem(0xB006)
     a.cpl()
@@ -1900,7 +1906,8 @@ def _build_disk5_vrtc_input_timing() -> bytes:
     a.or_n(0x80)
     a.ld_hl_ind_a()
 
-    a.out_const(0x32, 0x80)
+    a.out_const(0x35, 0x00)
+    a.out_const(0x32, 0xA0)
     a.out_const(0x5F, 0x00)
     a.ei()
     a.jp("main_loop")

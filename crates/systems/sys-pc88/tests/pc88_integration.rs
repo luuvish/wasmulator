@@ -190,22 +190,31 @@ fn dual_drive_d88_hot_swap_write_copy_format_dirty_flush_and_export() {
         )
         .unwrap();
 
-    // Helper driving Main CPU PPI ports $FC..=$FF directly
+    // Helper driving Main CPU PPI ports $FC..=$FF using authentic PC-8801 ($91) protocol:
+    // Main sends via Port B ($FD) with ATN latch ($0F -> wait RFD -> $0E -> $FD -> DAV $09/$08)
+    // and receives via Port A ($FC) with RFD ($0B/$0A) and DAC ($0D/$0C).
     let ppi_send = |m: &mut Pc88Machine, byte: u8, atn: bool| {
-        assert_ne!(m.bus_mut().read_io(0xFE) & 0x02, 0);
-        m.bus_mut().write_io(0xFC, byte);
-        m.bus_mut()
-            .write_io(0xFE, 0x10 | if atn { 0x80 } else { 0x00 });
+        if atn {
+            m.bus_mut().write_io(0xFF, 0x0F); // ATN = 1
+            assert_ne!(m.bus_mut().read_io(0xFE) & 0x02, 0);
+            m.bus_mut().write_io(0xFF, 0x0E); // ATN = 0 (latched across ATN=0 -> DAV=1)
+        } else {
+            assert_ne!(m.bus_mut().read_io(0xFE) & 0x02, 0);
+        }
+        m.bus_mut().write_io(0xFD, byte); // Port B ($FD)
+        m.bus_mut().write_io(0xFF, 0x09); // DAV = 1
         assert_ne!(m.bus_mut().read_io(0xFE) & 0x04, 0);
-        m.bus_mut().write_io(0xFE, 0x00);
+        m.bus_mut().write_io(0xFF, 0x08); // DAV = 0
+        assert_eq!(m.bus_mut().read_io(0xFE) & 0x04, 0);
     };
     let ppi_recv = |m: &mut Pc88Machine| -> u8 {
-        m.bus_mut().write_io(0xFE, 0x20);
+        m.bus_mut().write_io(0xFF, 0x0B); // RFD = 1
         assert_ne!(m.bus_mut().read_io(0xFE) & 0x01, 0);
-        let b = m.bus_mut().read_io(0xFD);
-        m.bus_mut().write_io(0xFE, 0x40);
+        m.bus_mut().write_io(0xFF, 0x0A); // RFD = 0
+        let b = m.bus_mut().read_io(0xFC); // Port A ($FC)
+        m.bus_mut().write_io(0xFF, 0x0D); // DAC = 1
         assert_eq!(m.bus_mut().read_io(0xFE) & 0x01, 0);
-        m.bus_mut().write_io(0xFE, 0x00);
+        m.bus_mut().write_io(0xFF, 0x0C); // DAC = 0
         b
     };
 
@@ -213,10 +222,9 @@ fn dual_drive_d88_hot_swap_write_copy_format_dirty_flush_and_export() {
     ppi_send(&mut machine, 0x14, true);
     assert_eq!(ppi_recv(&mut machine), 0x03);
 
-    // 0x07 Drive Status on Drive 0 -> Ready (ST3 bit 5 = 0x20)
+    // 0x07 Drive Status (0 params) -> drives 0 & 1 connected (0x30) + mounted (0x03) = 0x33
     ppi_send(&mut machine, 0x07, true);
-    ppi_send(&mut machine, 0, false);
-    assert_ne!(ppi_recv(&mut machine) & 0x20, 0);
+    assert_eq!(ppi_recv(&mut machine), 0x33);
 
     // 0x11 Fast Write: 1 sector to Drive 0, Track 1 (Cyl 0 Head 1), Sector 3
     ppi_send(&mut machine, 0x11, true);
@@ -794,20 +802,21 @@ fn crtc_text_attributes_15khz_mode_beeper_and_opna_detection() {
     bus.video.crtc.cursor_visible = false;
     bus.video.clear_tvram_spaces();
     // Row 0: col 0 = ' ' with Reverse(0x04), col 1 = 'A' with Secret(0x01), col 2 = 0xFF with Semigraphics(0x18|0xE0)
+    // Authentic μPD3301 span semantics: each `(col_k, attr_k)` applies UP TO `col_k`.
     let r0 = 0x03C8usize;
     bus.video.tvram[r0] = b' ';
     bus.video.tvram[r0 + 1] = b'A';
     bus.video.tvram[r0 + 2] = 0xFF;
-    bus.video.tvram[r0 + 80] = 0;
-    bus.video.tvram[r0 + 81] = 0x04; // Reverse on col 0
-    bus.video.tvram[r0 + 82] = 1;
-    bus.video.tvram[r0 + 83] = 0x01; // Secret on col 1
-    bus.video.tvram[r0 + 84] = 2;
-    bus.video.tvram[r0 + 85] = 0x00; // Clear Secret decoration at col 2
-    bus.video.tvram[r0 + 86] = 2;
-    bus.video.tvram[r0 + 87] = 0xF8; // Color 7 + Semigraphics (0x10) + color-attr bit (0x08)
-    bus.video.tvram[r0 + 88] = 3;
-    bus.video.tvram[r0 + 89] = 0xE8; // Normal text color after col 2
+    bus.video.tvram[r0 + 80] = 1;
+    bus.video.tvram[r0 + 81] = 0x04; // Reverse up to col 1 (col 0)
+    bus.video.tvram[r0 + 82] = 2;
+    bus.video.tvram[r0 + 83] = 0x01; // Secret up to col 2 (col 1)
+    bus.video.tvram[r0 + 84] = 3;
+    bus.video.tvram[r0 + 85] = 0x00; // Clear Secret decoration for col 2
+    bus.video.tvram[r0 + 86] = 3;
+    bus.video.tvram[r0 + 87] = 0xF8; // Color 7 + Semigraphics (0x10) + color-attr bit (0x08) for col 2
+    bus.video.tvram[r0 + 88] = 0x80;
+    bus.video.tvram[r0 + 89] = 0xE8; // Normal White text color for cols 3..80
     bus.video.render_frame(&bus.main_ram);
 
     // Col 0 (x=0..7) reversed space -> solid white
@@ -822,5 +831,261 @@ fn crtc_text_attributes_15khz_mode_beeper_and_opna_detection() {
     assert_eq!(
         &bus.video.framebuffer[sg_off..sg_off + 4],
         &[255, 255, 255, 255]
+    );
+}
+
+#[test]
+fn real_hardware_registers_sub_cpu_commands_multidisk_and_firmware_validation() {
+    // 1. DIP switches ($30 = 0x33 for 80x25 BASIC, $31 bit 0 = 0) & unpopulated 4th ROM -> 0xFF
+    let mut m = Pc88Machine::new();
+    assert_eq!(m.bus_mut().read_io(0x30), 0x33);
+    assert_eq!(m.bus_mut().read_io(0x31) & 0x01, 0);
+    m.bus_mut().write_io(0x31, 0x19); // ROM mode
+    m.bus_mut().write_io(0x71, 0xFE); // Select 4th ROM socket 0 (unpopulated!)
+    assert_eq!(m.bus_mut().read_mem(0x6000), 0xFF);
+    m.bus_mut().write_io(0x71, 0xFF);
+
+    // 2. Port $32 bit 5 Analog Palette, bit 7 Sound INT4 mask, and $35 bit 7 GAM / $5F banking
+    m.bus_mut().write_io(0x32, 0xA0); // Analog ON (bit 5), ALU OFF, Sound INT4 masked (bit 7=1)
+    assert!(m.bus().video.analog_palette);
+    assert!(!m.bus().video.is_alu_gvram_mapped());
+    assert_eq!(m.bus().irq.sound_mask_32, 0x80);
+
+    m.bus_mut().main_ram[0xC123] = 0x5A;
+    m.bus_mut().write_io(0x32, 0x60); // Analog ON, ALU mode ON (bit 6), Sound INT4 unmasked (bit 7=0)
+    assert_eq!(m.bus().irq.sound_mask_32, 0x00);
+    // GAM=0 ($35 = 0x00) -> $C000..=$FFFF still sees Main RAM!
+    m.bus_mut().write_io(0x35, 0x00);
+    assert_eq!(m.bus_mut().read_mem(0xC123), 0x5A);
+    // GAM=1 ($35 = 0x80) -> $C000..=$FFFF sees ALU GVRAM!
+    m.bus_mut().write_io(0x34, 0x07); // Nibble-split SET all 3 planes
+    m.bus_mut().write_io(0x35, 0x80);
+    m.bus_mut().write_mem(0xC123, 0xAA);
+    assert_eq!(m.bus().video.gvram[0x0123], 0xAA);
+    assert_eq!(m.bus().video.gvram[16_384 + 0x0123], 0xAA);
+    assert_eq!(m.bus().video.gvram[32_768 + 0x0123], 0xAA);
+    // Color compare against color 7 ($35 = 0x87) returns 0xAA
+    m.bus_mut().write_io(0x35, 0x87);
+    assert_eq!(m.bus_mut().read_mem(0xC123), 0xAA);
+    // OUT ($5F) cleanly returns Main RAM!
+    m.bus_mut().write_io(0x5F, 0x00);
+    assert_eq!(m.bus_mut().read_mem(0xC123), 0x5A);
+
+    // 3. High-Speed TVRAM stays visible even when $32 bit 4 = 1, and mono attr mode ($30 bit 1 = 1) works
+    let r0 = 0x03C8usize;
+    m.bus_mut().video.clear_tvram_spaces();
+    m.bus_mut().video.port_31 = 0x11; // Graphics OFF
+    m.bus_mut().video.port_30 = 0x03; // 80-col MONO attribute mode (bit 1 = 1)
+    m.bus_mut().video.port_32 = 0x90; // TVRAM banked out of CPU ($32 bit 4 = 1)
+    m.bus_mut().video.crtc.display_enabled = true;
+    m.bus_mut().video.crtc.cursor_visible = false;
+    m.bus_mut().video.tvram[r0] = b' ';
+    m.bus_mut().video.tvram[r0 + 80] = 1;
+    m.bus_mut().video.tvram[r0 + 81] = 0x0C; // bit 3 set (would be color in color mode, reverse in mono!)
+    m.bus_mut().video.tvram[r0 + 82] = 0x80;
+    m.bus_mut().video.tvram[r0 + 83] = 0x00;
+    let bus = m.bus_mut();
+    bus.video.render_frame(&bus.main_ram);
+    assert_eq!(
+        &m.bus().video.framebuffer[0..4],
+        &[255, 255, 255, 255],
+        "mono attribute mode + $32 bit 4=1 must still render reversed cell from High-Speed TVRAM"
+    );
+
+    // 4. HLE Main ROM version byte ($79D7: '4' mk2sr, '8' ma)
+    assert_eq!(m.bus().hle_n88_rom[0x79D7], b'4');
+    m.set_pc88_profile(Pc88Profile::Ma, Pc88BootMode::V2, false);
+    assert_eq!(m.bus().hle_n88_rom[0x79D7], b'8');
+
+    // 5. Firmware size validation & 9 slots (including pc88-n80 and pc88-kanji2)
+    assert!(m.mount_firmware(firmware_ids::N88, vec![0; 1024]).is_err());
+    assert!(m
+        .mount_firmware(firmware_ids::N88_0, vec![0; 4096])
+        .is_err());
+    assert!(m.mount_firmware(firmware_ids::N80, vec![0; 1024]).is_err());
+    assert!(m.mount_firmware(firmware_ids::DISK, vec![0; 4096]).is_err());
+    assert!(m
+        .mount_firmware(firmware_ids::KANJI, vec![0; 65_536])
+        .is_err());
+    assert!(m
+        .mount_firmware(firmware_ids::KANJI2, vec![0; 262_144])
+        .is_err());
+
+    let mut n80 = vec![0x00u8; 32_768];
+    n80[0] = 0x76; // HALT
+    m.mount_firmware(firmware_ids::N80, n80).unwrap();
+    let mut k2 = vec![0x00u8; 131_072];
+    k2[0x1000 * 2] = 0xC3;
+    k2[0x1000 * 2 + 1] = 0x3C;
+    m.mount_firmware(firmware_ids::KANJI2, k2).unwrap();
+    assert_eq!(m.bus().fetch_kanji_pair(true, 0x1000), (0xC3, 0x3C));
+    m.set_pc88_profile(Pc88Profile::Mk2Sr, Pc88BootMode::N, false);
+    assert!(!m.bus().using_hle_main_rom());
+    assert_eq!(m.bus_mut().read_mem(0x0000), 0x76);
+    m.clear_firmware(firmware_ids::N80).unwrap();
+    m.clear_firmware(firmware_ids::KANJI2).unwrap();
+    assert!(m.bus().using_hle_main_rom());
+
+    // 6. Multi-disk `.d88` selection, names JSON, and per-drive dirty tracking
+    let d_a = wasmulator_fdc_disk::D88Disk::new_blank(D88MediaType::TwoD, "A DISK   ");
+    let d_b = wasmulator_fdc_disk::D88Disk::new_blank(D88MediaType::TwoD, "");
+    let multi = D88Image::from_disks(vec![d_a, d_b]).unwrap().to_bytes();
+    m.mount_media(
+        media_slots::DRIVE_1,
+        Box::new(MemoryBlockStorage::new_writable(multi)),
+    )
+    .unwrap();
+    assert_eq!(m.disk_count(media_slots::DRIVE_1), 2);
+    assert_eq!(m.current_disk(media_slots::DRIVE_1), 0);
+    assert_eq!(
+        m.disk_names_json(media_slots::DRIVE_1),
+        "[\"A DISK\",\"Disk 2\"]"
+    );
+    assert!(!m.media_slot_dirty(media_slots::DRIVE_1));
+    assert!(!m.media_slot_dirty(media_slots::DRIVE_2));
+    m.select_disk(media_slots::DRIVE_1, 1).unwrap();
+    assert_eq!(m.current_disk(media_slots::DRIVE_1), 1);
+    assert!(m.select_disk(media_slots::DRIVE_1, 2).is_err());
+
+    // 7. Sub-CPU 0x02 buffers at $5000, 0x12 double-edge Fast Send, 0x0E Read to addr, 0x0D Execute + HLE re-entry
+    let mut mixed_d88 = D88Image::new_blank(D88MediaType::TwoD, "MIXED-512B");
+    // Format Track 2 (Cyl 1 Head 0) with 9 x 512-byte sectors (N=2)
+    let ids_512: Vec<(u8, u8, u8, u8)> = (1..=9).map(|r| (1, 0, r, 2)).collect();
+    mixed_d88
+        .format_track_from_ids(2, &ids_512, 0x00, 0x00)
+        .unwrap();
+    let payload_512: Vec<u8> = (0..512).map(|i| ((i * 7) ^ 0x3C) as u8).collect();
+    mixed_d88
+        .write_sector_data(2, 1, 0, 3, 2, &payload_512, false)
+        .unwrap();
+    m.set_pc88_profile(Pc88Profile::Mk2Sr, Pc88BootMode::V2, false);
+    m.mount_media(
+        media_slots::DRIVE_1,
+        Box::new(MemoryBlockStorage::new_writable(mixed_d88.to_bytes())),
+    )
+    .unwrap();
+    m.reset(ResetKind::Hard);
+
+    let ppi_send = |m: &mut Pc88Machine, byte: u8, atn: bool| {
+        if atn {
+            m.bus_mut().write_io(0xFF, 0x0F);
+            assert_ne!(m.bus_mut().read_io(0xFE) & 0x02, 0);
+            m.bus_mut().write_io(0xFF, 0x0E);
+        } else {
+            assert_ne!(m.bus_mut().read_io(0xFE) & 0x02, 0);
+        }
+        m.bus_mut().write_io(0xFD, byte);
+        m.bus_mut().write_io(0xFF, 0x09);
+        assert_ne!(m.bus_mut().read_io(0xFE) & 0x04, 0);
+        m.bus_mut().write_io(0xFF, 0x08);
+        assert_eq!(m.bus_mut().read_io(0xFE) & 0x04, 0);
+    };
+    let ppi_fast_recv_pair = |m: &mut Pc88Machine| -> (u8, u8) {
+        m.bus_mut().write_io(0xFF, 0x0B); // RFD = 1
+        assert_ne!(m.bus_mut().read_io(0xFE) & 0x01, 0); // DAV = 1
+        let b0 = m.bus_mut().read_io(0xFC);
+        m.bus_mut().write_io(0xFF, 0x0A); // RFD = 0
+        m.bus_mut().write_io(0xFF, 0x0D); // DAC = 1
+        assert_eq!(m.bus_mut().read_io(0xFE) & 0x01, 0); // DAV = 0
+        let b1 = m.bus_mut().read_io(0xFC);
+        m.bus_mut().write_io(0xFF, 0x0C); // DAC = 0
+        (b0, b1)
+    };
+
+    let ppi_recv = |m: &mut Pc88Machine| -> u8 {
+        m.bus_mut().write_io(0xFF, 0x0B); // RFD = 1
+        assert_ne!(m.bus_mut().read_io(0xFE) & 0x01, 0); // DAV = 1
+        m.bus_mut().write_io(0xFF, 0x0A); // RFD = 0
+        let b = m.bus_mut().read_io(0xFC); // Port A ($FC)
+        m.bus_mut().write_io(0xFF, 0x0D); // DAC = 1
+        assert_eq!(m.bus_mut().read_io(0xFE) & 0x01, 0); // DAV = 0
+        m.bus_mut().write_io(0xFF, 0x0C); // DAC = 0
+        b
+    };
+    let ppi_fast_send_pair = |m: &mut Pc88Machine, b0: u8, b1: u8| {
+        assert_ne!(m.bus_mut().read_io(0xFE) & 0x02, 0); // RFD = 1
+        m.bus_mut().write_io(0xFD, b0);
+        m.bus_mut().write_io(0xFF, 0x09); // DAV = 1
+        assert_ne!(m.bus_mut().read_io(0xFE) & 0x04, 0); // DAC = 1
+        m.bus_mut().write_io(0xFD, b1);
+        m.bus_mut().write_io(0xFF, 0x08); // DAV = 0
+        assert_eq!(m.bus_mut().read_io(0xFE) & 0x04, 0); // DAC = 0
+    };
+
+    // 0x07 Drive Status (0 params) -> Drive 0 & 1 connected (0x30) + Drive 0 mounted (0x01) = 0x31
+    ppi_send(&mut m, 0x07, true);
+    assert_eq!(ppi_recv(&mut m), 0x31);
+
+    // 0x02 Read Data (1 sector on 512B Track 2, Sector 3) -> lands in Sub-RAM $5000 (sub.ram[0x1000..])!
+    ppi_send(&mut m, 0x02, true);
+    ppi_send(&mut m, 1, false);
+    ppi_send(&mut m, 0, false);
+    ppi_send(&mut m, 2, false);
+    ppi_send(&mut m, 3, false);
+    assert_eq!(&m.bus().sub.ram[0x1000..0x1200], payload_512.as_slice());
+
+    // 0x06 Send Result Status -> 0xC0 (bit 7 = done, bit 6 = read buffer ready, bit 0 = 0 OK)
+    ppi_send(&mut m, 0x06, true);
+    assert_eq!(ppi_recv(&mut m), 0xC0);
+
+    // 0x12 Fast Send Data (double-edge: 2 bytes/cycle, 256 pairs = 512 bytes)
+    ppi_send(&mut m, 0x12, true);
+    let mut fast_out = Vec::with_capacity(512);
+    for _ in 0..256 {
+        let (b0, b1) = ppi_fast_recv_pair(&mut m);
+        fast_out.push(b0);
+        fast_out.push(b1);
+    }
+    assert_eq!(fast_out, payload_512);
+
+    // 0x0C Write Memory (standard 4-param) -> writes $6200..$6203
+    ppi_send(&mut m, 0x0C, true);
+    ppi_send(&mut m, 0x62, false);
+    ppi_send(&mut m, 0x00, false);
+    ppi_send(&mut m, 0x00, false);
+    ppi_send(&mut m, 0x04, false);
+    for &b in &[0xDE, 0xAD, 0xBE, 0xEF] {
+        ppi_send(&mut m, b, false);
+    }
+    assert_eq!(&m.bus().sub.ram[0x2200..0x2204], &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    // 0x16 Fast Write Memory (double-edge: 2 bytes/cycle) -> writes $6300..$6303
+    ppi_send(&mut m, 0x16, true);
+    ppi_send(&mut m, 0x63, false);
+    ppi_send(&mut m, 0x00, false);
+    ppi_send(&mut m, 0x00, false);
+    ppi_send(&mut m, 0x04, false);
+    ppi_fast_send_pair(&mut m, 0x12, 0x34);
+    ppi_fast_send_pair(&mut m, 0x56, 0x78);
+    assert_eq!(&m.bus().sub.ram[0x2300..0x2304], &[0x12, 0x34, 0x56, 0x78]);
+
+    // 0x0A Write Memory + 0x0D Execute Sub-CPU custom routine at $6000 (writes 0x77 to $6100 then JP $00C1!)
+    let custom_sub_code: [u8; 8] = [
+        0x3E, 0x77, // LD A, $77
+        0x32, 0x00, 0x61, // LD ($6100), A
+        0xC3, 0xC1, 0x00, // JP $00C1 -> Sub-ROM command-loop entry -> clean HLE re-entry!
+    ];
+    ppi_send(&mut m, 0x0A, true);
+    ppi_send(&mut m, 0x60, false);
+    ppi_send(&mut m, 0x00, false);
+    ppi_send(&mut m, 0x00, false);
+    ppi_send(&mut m, custom_sub_code.len() as u8, false);
+    for &b in &custom_sub_code {
+        ppi_send(&mut m, b, false);
+    }
+    ppi_send(&mut m, 0x0D, true);
+    ppi_send(&mut m, 0x60, false);
+    ppi_send(&mut m, 0x00, false);
+    assert!(m.bus().sub.hle_disk.custom_sub_exec);
+
+    let _ = run_frames_capture(&mut m, 1, &InputFrame::neutral());
+    assert_eq!(
+        m.bus().sub.ram[0x2100],
+        0x77,
+        "0x0D custom Sub-CPU routine must execute on real sub_cpu Z80"
+    );
+    assert!(
+        !m.bus().sub.hle_disk.custom_sub_exec,
+        "JP $00C1 from 0x0D custom Sub-CPU code must cleanly re-enter HLE command loop"
     );
 }

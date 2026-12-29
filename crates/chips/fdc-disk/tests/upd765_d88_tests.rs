@@ -190,7 +190,8 @@ fn seek_and_sense(fdc: &mut Upd765, unit: u8, head: u8, cyl: u8) {
     wait_irq(fdc);
     send_cmd(fdc, &[0x08]);
     let res = read_result(fdc, 2);
-    assert_eq!(res, vec![st0::SE | (head << 2) | (unit & 3), cyl]);
+    // Per NEC uPD765A spec, Seek completion ST0 reports HD = 0.
+    assert_eq!(res, vec![st0::SE | (unit & 3), cyl]);
 }
 
 /// Executes a Non-DMA (`ND=1`) read transfer, verifying per-byte `EXM` and `IRQ`!
@@ -520,6 +521,54 @@ fn d88_multidisk_archive_legacy_header_and_flush_persistence() {
     assert_eq!(parsed_legacy.name_str(), "LEGACY");
     let (_, lsec) = parsed_legacy.find_sector(0, 0, 0, 1, 0).unwrap();
     assert!(lsec.data.iter().all(|&b| b == 0xAB));
+
+    // Legacy 672-byte 2D `.d88` whose unused trailing track slots 80..159 contain stale
+    // extrapolated offsets `>= disk_size` must parse cleanly and expose tracks 0..79.
+    let mut legacy_2d = D88Image::new_blank(D88MediaType::TwoD, "LEGACY-2D-OOB").to_bytes();
+    // Convert 688-byte header -> 672-byte header by dropping bytes 0x2A0..0x2B0 and shifting offsets -16.
+    let mut legacy_672 = Vec::with_capacity(legacy_2d.len() - 16);
+    legacy_672.extend_from_slice(&legacy_2d[..D88_LEGACY_HEADER_SIZE]);
+    legacy_672.extend_from_slice(&legacy_2d[D88_HEADER_SIZE..]);
+    let new_total = legacy_672.len() as u32;
+    legacy_672[0x1C..0x20].copy_from_slice(&new_total.to_le_bytes());
+    let track_bytes = 16 * (D88_SECTOR_HEADER_SIZE + 256);
+    for t in 0..80usize {
+        let off = (D88_LEGACY_HEADER_SIZE + t * track_bytes) as u32;
+        legacy_672[0x20 + t * 4..0x24 + t * 4].copy_from_slice(&off.to_le_bytes());
+    }
+    for t in 80..160usize {
+        let stale_off = (D88_LEGACY_HEADER_SIZE + t * track_bytes) as u32;
+        assert!(stale_off as usize >= legacy_672.len());
+        legacy_672[0x20 + t * 4..0x24 + t * 4].copy_from_slice(&stale_off.to_le_bytes());
+    }
+    assert!(D88Image::looks_like_d88(&legacy_672));
+    let parsed_legacy_2d = D88Image::parse(&legacy_672).unwrap();
+    assert_eq!(parsed_legacy_2d.name_str(), "LEGACY-2D-OOB");
+    assert!(parsed_legacy_2d.find_sector(0, 0, 0, 1, 1).is_some());
+    assert!(parsed_legacy_2d.find_sector(79, 39, 1, 16, 1).is_some());
+    assert!(parsed_legacy_2d.active_disk().track(80).unwrap().is_empty());
+
+    // Conversely, a corrupt mid-table out-of-range offset followed by valid tracks, or a header
+    // with ZERO valid tracks and only out-of-range offsets, must still be rejected.
+    let mut mid_oob = legacy_672.clone();
+    mid_oob[0x20 + 5 * 4..0x24 + 5 * 4].copy_from_slice(&(new_total + 1024).to_le_bytes());
+    assert!(!D88Image::looks_like_d88(&mid_oob));
+    assert!(matches!(
+        D88Image::parse(&mid_oob),
+        Err(D88Error::InvalidTrackOffset { .. })
+    ));
+
+    let mut all_oob = vec![0u8; D88_HEADER_SIZE + 256];
+    all_oob[0x1B] = D88MediaType::TwoD.to_byte();
+    let all_oob_sz = all_oob.len() as u32;
+    all_oob[0x1C..0x20].copy_from_slice(&all_oob_sz.to_le_bytes());
+    all_oob[0x20..0x24].copy_from_slice(&(all_oob_sz + 64).to_le_bytes());
+    assert!(!D88Image::looks_like_d88(&all_oob));
+    assert!(matches!(
+        D88Image::parse(&all_oob),
+        Err(D88Error::InvalidTrackOffset { track: 0, .. })
+    ));
+    let _ = &mut legacy_2d;
 
     // Malformed .d88 error cases
     assert!(matches!(

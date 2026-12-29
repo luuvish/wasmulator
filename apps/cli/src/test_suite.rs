@@ -1438,6 +1438,8 @@ pub fn execute_test_suite(
                     pce_turbo_ii: det.pce_turbo_ii,
                     pc88_mode: det.pc88_mode.clone(),
                     pc88_scanlines: det.scanlines_200,
+                    pc88_disk_index: None,
+                    pc88_disk2_index: None,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1560,6 +1562,8 @@ pub fn execute_test_suite(
             pce_turbo_ii: case.pce_turbo_ii,
             pc88_mode: case.pc88_mode.clone(),
             pc88_scanlines: case.scanlines_200,
+            pc88_disk_index: None,
+            pc88_disk2_index: None,
             writable_file_backing: false,
         };
 

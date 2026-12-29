@@ -233,6 +233,14 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false)]
     pub pc88_scanlines: bool,
 
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-8801 Drive 1.
+    #[arg(long)]
+    pub pc88_disk_index: Option<usize>,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-8801 Drive 2.
+    #[arg(long)]
+    pub pc88_disk2_index: Option<usize>,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -467,6 +475,14 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = false)]
     pub pc88_scanlines: bool,
 
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-8801 Drive 1.
+    #[arg(long)]
+    pub pc88_disk_index: Option<usize>,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-8801 Drive 2.
+    #[arg(long)]
+    pub pc88_disk2_index: Option<usize>,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -528,6 +544,8 @@ impl Default for BenchArgs {
             pce_turbo_ii: false,
             pc88_mode: None,
             pc88_scanlines: false,
+            pc88_disk_index: None,
+            pc88_disk2_index: None,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -769,6 +787,14 @@ pub struct DebugArgs {
     #[arg(long, default_value_t = false)]
     pub pc88_scanlines: bool,
 
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-8801 Drive 1.
+    #[arg(long)]
+    pub pc88_disk_index: Option<usize>,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-8801 Drive 2.
+    #[arg(long)]
+    pub pc88_disk2_index: Option<usize>,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -967,6 +993,14 @@ pub struct TuiArgs {
     /// Enable 200-line CRT scanlines in PC-8801 `640×400` output.
     #[arg(long, default_value_t = false)]
     pub pc88_scanlines: bool,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-8801 Drive 1.
+    #[arg(long)]
+    pub pc88_disk_index: Option<usize>,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-8801 Drive 2.
+    #[arg(long)]
+    pub pc88_disk2_index: Option<usize>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]

@@ -7,6 +7,7 @@ use wasmulator_fdc_disk::{D88Image, D88MediaType};
 use wasmulator_jis_font::pc88_jis_to_rom_addr;
 
 use crate::bus::Pc88Bus;
+use crate::profile::Pc88Profile;
 use crate::sub_cpu::{ppi_bits, HleSubDiskBios};
 
 /// Size of the clean-room HLE N88-BASIC Main ROM (`32 KiB`).
@@ -20,6 +21,8 @@ pub mod hle_traps {
     pub const BASIC_TICK: u16 = 0x0130;
     /// Console putchar trap (`A` = ASCII char).
     pub const CON_PUTC: u16 = 0x0018;
+    /// Standard N88-BASIC Console putchar entry point (`A` = ASCII char).
+    pub const N88_PUTC: u16 = 0x3E0D;
     /// Keyboard poll trap (returns ASCII char in `A`, or `0` if none).
     pub const KEY_POLL: u16 = 0x0020;
     /// Disk Read Sector BIOS trap (`B`=sectors, `C`=drive, `D`=track, `E`=sector, `HL`=dst).
@@ -60,20 +63,33 @@ pub mod smoke_addrs {
     pub const LOOP_COUNT: u16 = 0xB013;
 }
 
-/// Builds the 32 KiB clean-room HLE Main N88-BASIC / Disk IPL ROM image (100% original Z80 code).
-pub fn build_hle_main_rom() -> Vec<u8> {
+/// Returns the authentic N88-BASIC Main ROM version byte at `$79D7` (`'4'` for mkII SR, `'8'` for MA).
+#[inline]
+pub const fn hle_rom_version_byte(profile: Pc88Profile) -> u8 {
+    match profile {
+        Pc88Profile::Mk2Sr => b'4',
+        Pc88Profile::Ma => b'8',
+    }
+}
+
+/// Builds the 32 KiB clean-room HLE Main N88-BASIC / Disk IPL ROM image (100% original Z80 code)
+/// including standard documented N88-BASIC Disk & PPI IPC entry points (`$369A`, `$373A`,
+/// `$37C9`, `$37CC`, `$37D2`, `$3847`, `$3E0D`, `$79D7`).
+pub fn build_hle_main_rom(profile: Pc88Profile) -> Vec<u8> {
     let mut rom = vec![0xC9u8; HLE_MAIN_ROM_SIZE]; // Safe RET fill
 
-    // $0000: Reset vector -> DI; LD SP, $EFF0; IM 2; LD A, $EF; LD I, A; JP $0100
-    let reset_code: [u8; 13] = [
-        0xF3, // DI
+    // $0000: Reset vector -> DI; JP $00A0 (places $A0 at $0002 matching N88-BASIC mode checks)
+    rom[0x0000..0x0004].copy_from_slice(&[0xF3, 0xC3, 0xA0, 0x00]);
+
+    // $00A0: Reset init -> LD SP, $EFF0; IM 2; LD A, $EF; LD I, A; JP $0100
+    let reset_init: [u8; 12] = [
         0x31, 0xF0, 0xEF, // LD SP, $EFF0
         0xED, 0x5E, // IM 2
         0x3E, 0xEF, // LD A, $EF (IM2 table at $EF00)
         0xED, 0x47, // LD I, A
         0xC3, 0x00, 0x01, // JP $0100
     ];
-    rom[0x0000..reset_code.len()].copy_from_slice(&reset_code);
+    rom[0x00A0..0x00A0 + reset_init.len()].copy_from_slice(&reset_init);
 
     // $0038: Safe IM 1 fallback -> EI; RETI
     rom[0x0038..0x003B].copy_from_slice(&[0xFB, 0xED, 0x4D]);
@@ -96,10 +112,11 @@ pub fn build_hle_main_rom() -> Vec<u8> {
     ];
     rom[0x0100..0x0100 + main_loop.len()].copy_from_slice(&main_loop);
 
-    // $0120..$0130..$0200..$0230: RET stubs intercepted by HLE traps in Pc88Machine
+    // $0120..$0130..$0200..$0230..$3E0D: RET stubs intercepted by HLE traps in Pc88Machine
     rom[usize::from(hle_traps::BOOT_IPL)] = 0xC9;
     rom[usize::from(hle_traps::BASIC_TICK)] = 0xC9;
     rom[usize::from(hle_traps::CON_PUTC)] = 0xC9;
+    rom[usize::from(hle_traps::N88_PUTC)] = 0xC9;
     rom[usize::from(hle_traps::KEY_POLL)] = 0xC9;
     rom[usize::from(hle_traps::DISK_READ)] = 0xC9;
     rom[usize::from(hle_traps::DISK_WRITE)] = 0xC9;
@@ -117,6 +134,144 @@ pub fn build_hle_main_rom() -> Vec<u8> {
     ];
     rom[0x0150..0x0150 + isr_vrtc.len()].copy_from_slice(&isr_vrtc);
 
+    // Clean-room Z80 implementations of standard N88-BASIC Disk/PPI ROM routines placed at $0300..
+    // with 3-byte JP trampolines at documented entry points ($369A, $373A, $37C9, $37CC, $37D2, $3847).
+    let mut ipc = Z80Asm::new(0x0300);
+
+    // PPI Send Command (A = cmd; raises ATN $0F, waits Sub.RFD=1, clears ATN $0E, falls into Send Data)
+    let fn_send_cmd = ipc.pc();
+    ipc.push_af();
+    ipc.out_const(0xFF, 0x0F); // ATN = 1
+    let w_cmd_rfd = ipc.pc();
+    ipc.in_a_n(0xFE);
+    ipc.and_n(ppi_bits::IN_RFD);
+    ipc.jp_z(w_cmd_rfd);
+    ipc.out_const(0xFF, 0x0E); // ATN = 0
+    ipc.pop_af();
+    // Fall through directly into fn_send_data!
+
+    // PPI Send Data (A = byte; waits Sub.RFD=1, writes $FD, toggles DAV $09/$08, waits DAC)
+    let fn_send_data = ipc.pc();
+    ipc.push_af();
+    let w_dat_rfd = ipc.pc();
+    ipc.in_a_n(0xFE);
+    ipc.and_n(ppi_bits::IN_RFD);
+    ipc.jp_z(w_dat_rfd);
+    ipc.pop_af();
+    ipc.out_n_a(0xFD); // Port B = Main -> Sub data
+    ipc.push_af();
+    ipc.out_const(0xFF, 0x09); // DAV = 1
+    let w_dat_dac1 = ipc.pc();
+    ipc.in_a_n(0xFE);
+    ipc.and_n(ppi_bits::IN_DAC);
+    ipc.jp_z(w_dat_dac1);
+    ipc.out_const(0xFF, 0x08); // DAV = 0
+    let w_dat_dac0 = ipc.pc();
+    ipc.in_a_n(0xFE);
+    ipc.and_n(ppi_bits::IN_DAC);
+    ipc.jp_nz(w_dat_dac0);
+    ipc.pop_af();
+    ipc.ret();
+
+    // PPI Recv Byte (returns byte in A; raises RFD $0B, waits DAV=1, reads $FC, toggles DAC $0D/$0C)
+    let fn_recv_byte = ipc.pc();
+    ipc.out_const(0xFF, 0x0B); // RFD = 1
+    let w_rcv_dav1 = ipc.pc();
+    ipc.in_a_n(0xFE);
+    ipc.and_n(ppi_bits::IN_DAV);
+    ipc.jp_z(w_rcv_dav1);
+    ipc.out_const(0xFF, 0x0A); // RFD = 0
+    ipc.in_a_n(0xFC); // Port A = Sub -> Main data
+    ipc.push_af();
+    ipc.out_const(0xFF, 0x0D); // DAC = 1
+    let w_rcv_dav0 = ipc.pc();
+    ipc.in_a_n(0xFE);
+    ipc.and_n(ppi_bits::IN_DAV);
+    ipc.jp_nz(w_rcv_dav0);
+    ipc.out_const(0xFF, 0x0C); // DAC = 0
+    ipc.pop_af();
+    ipc.ret();
+
+    // $373A: Receive B * 256 bytes from Sub-CPU into (DE) (caller already issued 0x03 Send Data)
+    let fn_recv_sectors = ipc.pc();
+    ipc.emit(0xC5); // PUSH BC
+    let rsec_outer = ipc.pc();
+    ipc.ld_c(0x00); // 256 bytes per sector
+    let rsec_inner = ipc.pc();
+    ipc.call(fn_recv_byte);
+    ipc.emit(0x12); // LD (DE), A
+    ipc.emit(0x13); // INC DE
+    ipc.emit(0x0D); // DEC C
+    ipc.jp_nz(rsec_inner);
+    ipc.djnz_to(rsec_outer);
+    ipc.emit(0xC1); // POP BC
+    ipc.ret();
+
+    // $369A: Standard N88-BASIC Disk Read:
+    //   A = sector count, B = track, C = sector, HL = destination, drive = ($EC85) & 1.
+    //   Returns CF = 0 on OK, CF = 1 on error.
+    let fn_disk_read = ipc.pc();
+    ipc.emit(0xC5); // PUSH BC
+    ipc.emit(0xD5); // PUSH DE
+    ipc.emit(0xE5); // PUSH HL
+    ipc.push_af(); // save A = sector count
+    ipc.ld_a(0x02); // Command 0x02 Read Data
+    ipc.call(fn_send_cmd);
+    ipc.pop_af(); // A = sector count
+    ipc.push_af(); // keep sector count on stack for receive loop
+    ipc.call(fn_send_data); // param 0: sectors
+    ipc.bytes.extend_from_slice(&[0x3A, 0x85, 0xEC]); // LD A, ($EC85) (active drive)
+    ipc.and_n(0x01);
+    ipc.call(fn_send_data); // param 1: drive
+    ipc.emit(0x78); // LD A, B (track)
+    ipc.call(fn_send_data); // param 2: track
+    ipc.ld_a_c(); // LD A, C (sector)
+    ipc.call(fn_send_data); // param 3: sector
+    ipc.ld_a(0x06); // Command 0x06 Send Result Status
+    ipc.call(fn_send_cmd);
+    ipc.call(fn_recv_byte);
+    ipc.and_n(0x01);
+    let jp_err_pos = ipc.bytes.len();
+    ipc.jp_nz(0x0000); // patched below
+    ipc.ld_a(0x03); // Command 0x03 Send Data
+    ipc.call(fn_send_cmd);
+    ipc.pop_af(); // A = sector count
+    ipc.emit(0x47); // LD B, A
+    ipc.emit(0xEB); // EX DE, HL (DE = destination)
+    ipc.call(fn_recv_sectors);
+    ipc.emit(0xB7); // OR A (clear CF = OK)
+    ipc.emit(0xE1); // POP HL
+    ipc.emit(0xD1); // POP DE
+    ipc.emit(0xC1); // POP BC
+    ipc.ret();
+    let dr_err = ipc.pc();
+    ipc.bytes[jp_err_pos + 1..jp_err_pos + 3].copy_from_slice(&dr_err.to_le_bytes());
+    ipc.pop_af(); // discard saved sector count
+    ipc.emit(0x37); // SCF (set CF = error)
+    ipc.emit(0xE1); // POP HL
+    ipc.emit(0xD1); // POP DE
+    ipc.emit(0xC1); // POP BC
+    ipc.ret();
+
+    rom[0x0300..0x0300 + ipc.bytes.len()].copy_from_slice(&ipc.bytes);
+
+    // Install JP trampolines at standard documented N88-BASIC Main ROM entry points
+    for (entry, target) in [
+        (0x369Au16, fn_disk_read),
+        (0x373Au16, fn_recv_sectors),
+        (0x37C9u16, fn_send_cmd),
+        (0x37CCu16, fn_send_cmd),
+        (0x37D2u16, fn_send_data),
+        (0x3847u16, fn_recv_byte),
+    ] {
+        let off = usize::from(entry);
+        rom[off] = 0xC3;
+        rom[off + 1..off + 3].copy_from_slice(&target.to_le_bytes());
+    }
+
+    // $79D7: N88-BASIC / SR/MA hardware version byte ('4' on mkII SR, '8' on MA)
+    rom[0x79D7] = hle_rom_version_byte(profile);
+
     rom
 }
 
@@ -128,6 +283,8 @@ pub struct HleBasicState {
     pub prev_key_matrix: [u8; 12],
     pub booted_from_disk: bool,
     pub basic_screen_ready: bool,
+    /// Guards `BOOT_IPL` against runaway re-entry loops if a disk IPL returns/crashes to `$0000`.
+    pub boot_ipl_done: bool,
 }
 
 impl HleBasicState {
@@ -138,6 +295,7 @@ impl HleBasicState {
             prev_key_matrix: [0; 12],
             booted_from_disk: false,
             basic_screen_ready: false,
+            boot_ipl_done: false,
         }
     }
 
@@ -146,25 +304,34 @@ impl HleBasicState {
     }
 }
 
-/// Performs one full Main -> Sub PPI byte send using the real cross-linked `i8255` ports.
+/// Performs one full Main -> Sub PPI byte send using the authentic PC-8801 `i8255` protocol
+/// (`ctrl=$91`: send via Port B `$FD`, ATN raised via `$0F` -> wait RFD -> cleared `$0E` -> DAV `$09`).
 fn hle_ppi_send_byte(bus: &mut Pc88Bus, byte: u8, atn: bool) {
+    if atn {
+        bus.sub.ppi.main_write(3, 0x0F); // ATN = 1
+        bus.sub.service_hle_ppi();
+        bus.sub.ppi.main_write(3, 0x0E); // ATN = 0 (latched across ATN=0 -> DAV=1)
+        bus.sub.service_hle_ppi();
+    } else {
+        bus.sub.service_hle_ppi();
+    }
+    bus.sub.ppi.main_write(1, byte); // Port B ($FD)
+    bus.sub.ppi.main_write(3, 0x09); // DAV = 1
     bus.sub.service_hle_ppi();
-    bus.sub.ppi.main_write(0, byte);
-    let ctrl = ppi_bits::OUT_DAV | if atn { ppi_bits::OUT_ATN } else { 0 };
-    bus.sub.ppi.main_write(2, ctrl);
-    bus.sub.service_hle_ppi();
-    bus.sub.ppi.main_write(2, 0);
+    bus.sub.ppi.main_write(3, 0x08); // DAV = 0
     bus.sub.service_hle_ppi();
 }
 
-/// Performs one full Sub -> Main PPI byte receive using the real cross-linked `i8255` ports.
+/// Performs one full Sub -> Main PPI byte receive using the authentic PC-8801 `i8255` protocol
+/// (`ctrl=$91`: receive via Port A `$FC`).
 fn hle_ppi_recv_byte(bus: &mut Pc88Bus) -> u8 {
-    bus.sub.ppi.main_write(2, ppi_bits::OUT_RFD);
+    bus.sub.ppi.main_write(3, 0x0B); // RFD = 1
     bus.sub.service_hle_ppi();
-    let b = bus.sub.ppi.main_read(1);
-    bus.sub.ppi.main_write(2, ppi_bits::OUT_DAC);
+    let b = bus.sub.ppi.main_read(0); // Port A ($FC)
+    bus.sub.ppi.main_write(3, 0x0A); // RFD = 0
+    bus.sub.ppi.main_write(3, 0x0D); // DAC = 1
     bus.sub.service_hle_ppi();
-    bus.sub.ppi.main_write(2, 0);
+    bus.sub.ppi.main_write(3, 0x0C); // DAC = 0
     bus.sub.service_hle_ppi();
     b
 }
@@ -185,8 +352,8 @@ pub fn hle_write_tvram_text(bus: &mut Pc88Bus, row: usize, col: usize, text: &st
         }
         bus.video.tvram[row_off + c] = ch;
     }
-    // Set row color attribute at column 0
-    bus.video.tvram[row_off + 80] = 0x00;
+    // Authentic μPD3301 attribute pair: col 0x80 applies color across the entire row (0..80)
+    bus.video.tvram[row_off + 80] = 0x80;
     bus.video.tvram[row_off + 81] = ((color_grb & 0x07) << 5) | 0x08;
     bus.mark_tvram_dirty();
 }
@@ -246,7 +413,9 @@ pub fn hle_blit_kanji_to_gvram(
 ///
 /// Returns `Some(0xC000)` if a bootable `.d88`/`.dsk` IPL sector was loaded and should execute.
 pub fn handle_hle_boot(bus: &mut Pc88Bus) -> Option<u16> {
-    // Initialize IM 2 interrupt vector table at $EF00 in Main RAM pointing to $0150
+    // Initialize N88-BASIC work area defaults ($EC85 = boot drive 0) and IM 2 vector table at $EF00
+    bus.main_ram[0xEC85] = 0x00;
+    bus.mark_main_ram_dirty(0xEC85);
     for vec_slot in 0..8usize {
         let addr = 0xEF00 + vec_slot * 2;
         bus.main_ram[addr] = 0x50;
@@ -254,21 +423,24 @@ pub fn handle_hle_boot(bus: &mut Pc88Bus) -> Option<u16> {
     }
     bus.mark_main_ram_dirty(0xEF00);
 
-    // Initialize video & interrupt defaults
+    // Initialize video & interrupt defaults ($32 bit 5 = Analog Palette, bit 7 = Sound IRQ masked)
     bus.video.port_30 = 0x01; // 80-col color text
     bus.video.port_31 = 0x19; // 200-line color graphics ON
     bus.video.port_32 = if bus.config.mode == crate::profile::Pc88BootMode::V2 {
-        0x80 // Analog palette enabled in V2 mode
+        0xA0 // Analog palette (bit 5) + Sound INT4 masked (bit 7) in V2 mode
     } else {
-        0x00
+        0x80 // Digital palette + Sound INT4 masked (bit 7)
     };
-    bus.video.analog_palette = (bus.video.port_32 & 0x80) != 0;
+    bus.video.analog_palette = (bus.video.port_32 & 0x20) != 0;
+    bus.irq.write_sound_mask(bus.video.port_32);
     bus.video.gvram_bank = 3; // Main RAM mapped at $C000..=$FFFF
     bus.video.crtc.display_enabled = true;
     bus.video.dmac.mode = 0x84;
     bus.video.dmac.addr[2] = 0xF3C8;
     bus.irq.write_level(0x00); // All IRQ levels permitted
     bus.irq.write_mask(0x02); // VRTC IRQ enabled
+                              // Initialize Main i8255 PPI to authentic PC-8801 Mode 0 ($91)
+    bus.sub.ppi.main_write(3, 0x91);
 
     // Attempt auto-IPL boot from Drive 1 (Track 0, Head 0, Sector 1 -> $C000..=$C0FF)
     if bus.sub.fdc.is_disk_mounted(0) {
@@ -284,7 +456,7 @@ pub fn handle_hle_boot(bus: &mut Pc88Bus) -> Option<u16> {
             hle_ppi_send_byte(bus, 1, false); // Sector 1
             hle_ppi_send_byte(bus, 0x06, true); // Send Result Status
             let st = hle_ppi_recv_byte(bus);
-            if st == 0x00 {
+            if (st & 0x01) == 0 {
                 hle_ppi_send_byte(bus, 0x03, true); // Send Data
                 for slot in &mut ipl_buf {
                     *slot = hle_ppi_recv_byte(bus);
@@ -356,10 +528,12 @@ pub fn render_hle_basic_banner(bus: &mut Pc88Bus) {
     } else {
         "EMPTY"
     };
-    let kanji_src = if bus.byo_kanji.is_some() {
+    let kanji_src = if bus.byo_kanji.is_some() && bus.byo_kanji2.is_some() {
+        "BYO ROM (LV1+LV2)"
+    } else if bus.byo_kanji.is_some() {
         "BYO ROM"
     } else {
-        "EMBEDDED JIS-FONT (PUBLIC DOMAIN / MIT)"
+        "EMBEDDED JIS-FONT (MIT)"
     };
 
     hle_write_tvram_text(
@@ -535,6 +709,12 @@ pub fn pc88_matrix_to_ascii(row: usize, col: usize, shift: bool) -> Option<u8> {
 pub fn dispatch_hle_trap(cpu: &mut wasmulator_cpu_z80::CpuZ80, bus: &mut Pc88Bus) -> bool {
     match cpu.pc {
         hle_traps::BOOT_IPL => {
+            // Prevent runaway BOOT_IPL re-entry loops if guest code jumps/unwinds to $0000.
+            if bus.hle.boot_ipl_done {
+                z80_ret(cpu, bus);
+                return true;
+            }
+            bus.hle.boot_ipl_done = true;
             if let Some(ipl_pc) = handle_hle_boot(bus) {
                 cpu.pc = ipl_pc;
                 cpu.sp = 0xEFF0;
@@ -549,7 +729,7 @@ pub fn dispatch_hle_trap(cpu: &mut wasmulator_cpu_z80::CpuZ80, bus: &mut Pc88Bus
             z80_ret(cpu, bus);
             true
         }
-        hle_traps::CON_PUTC => {
+        hle_traps::CON_PUTC | hle_traps::N88_PUTC => {
             hle_console_putc(bus, cpu.a);
             z80_ret(cpu, bus);
             true
@@ -879,32 +1059,27 @@ pub fn build_synthetic_smoke_d88() -> Vec<u8> {
     s1.di();
     // Place stack below $C000 so PUSH/POP stays in Main RAM even when GVRAM/ALU is banked at $C000..=$FFFF
     s1.ld_sp(0xBFE0);
-    // Init Main i8255 PPI ($FF = $8B: Port A out, Port B in, C_hi out, C_lo in)
-    s1.out_const(0xFF, 0x8B);
+    // Init Main i8255 PPI ($FF = $91: Port A in $FC, Port B out $FD, C_hi out, C_lo in)
+    s1.out_const(0xFF, 0x91);
 
     // Jump over local PPI send/recv helpers (target patched once helper layout is finalized)
     let jp_target_off = s1.bytes.len() + 1;
     s1.jp(0x0000);
 
-    // Helper @ $C010: ppi_send_cmd (A = command byte, ATN=1)
+    // Helper @ $C010: ppi_send_cmd (A = command byte, authentic ATN $0F -> RFD -> $0E -> $FD -> DAV $09)
     while s1.pc() < 0xC010 {
         s1.emit(0x00);
     }
     let fn_send_cmd = s1.pc();
     s1.push_af();
+    s1.out_const(0xFF, 0x0F); // ATN = 1
     let w_rfd1 = s1.pc();
     s1.in_a_n(0xFE);
     s1.and_n(ppi_bits::IN_RFD);
     s1.jp_z(w_rfd1);
+    s1.out_const(0xFF, 0x0E); // ATN = 0
     s1.pop_af();
-    s1.out_n_a(0xFC);
-    s1.out_const(0xFE, ppi_bits::OUT_DAV | ppi_bits::OUT_ATN);
-    let w_dac1 = s1.pc();
-    s1.in_a_n(0xFE);
-    s1.and_n(ppi_bits::IN_DAC);
-    s1.jp_z(w_dac1);
-    s1.out_const(0xFE, 0x00);
-    s1.ret();
+    // Fall through into fn_send_data
 
     // Helper: ppi_send_data (A = data byte, ATN=0)
     let fn_send_data = s1.pc();
@@ -914,30 +1089,35 @@ pub fn build_synthetic_smoke_d88() -> Vec<u8> {
     s1.and_n(ppi_bits::IN_RFD);
     s1.jp_z(w_rfd2);
     s1.pop_af();
-    s1.out_n_a(0xFC);
-    s1.out_const(0xFE, ppi_bits::OUT_DAV);
+    s1.out_n_a(0xFD); // Port B ($FD)
+    s1.out_const(0xFF, 0x09); // DAV = 1
     let w_dac2 = s1.pc();
     s1.in_a_n(0xFE);
     s1.and_n(ppi_bits::IN_DAC);
     s1.jp_z(w_dac2);
-    s1.out_const(0xFE, 0x00);
+    s1.out_const(0xFF, 0x08); // DAV = 0
+    let w_dac2_lo = s1.pc();
+    s1.in_a_n(0xFE);
+    s1.and_n(ppi_bits::IN_DAC);
+    s1.jp_nz(w_dac2_lo);
     s1.ret();
 
     // Helper: ppi_recv_byte -> returns byte in A
     let fn_recv_byte = s1.pc();
-    s1.out_const(0xFE, ppi_bits::OUT_RFD);
+    s1.out_const(0xFF, 0x0B); // RFD = 1
     let w_dav = s1.pc();
     s1.in_a_n(0xFE);
     s1.and_n(ppi_bits::IN_DAV);
     s1.jp_z(w_dav);
-    s1.in_a_n(0xFD);
+    s1.out_const(0xFF, 0x0A); // RFD = 0
+    s1.in_a_n(0xFC); // Port A ($FC)
     s1.push_af();
-    s1.out_const(0xFE, ppi_bits::OUT_DAC);
+    s1.out_const(0xFF, 0x0D); // DAC = 1
     let w_dav_lo = s1.pc();
     s1.in_a_n(0xFE);
     s1.and_n(ppi_bits::IN_DAV);
     s1.jp_nz(w_dav_lo);
-    s1.out_const(0xFE, 0x00);
+    s1.out_const(0xFF, 0x0C); // DAC = 0
     s1.pop_af();
     s1.ret();
 
@@ -987,7 +1167,7 @@ pub fn build_synthetic_smoke_d88() -> Vec<u8> {
     // 1. Configure 640x200 color graphics + V2 512-color analog RGB333 palette (disable text cursor overlay)
     s2.out_const(0x30, 0x01); // 80-col color text
     s2.out_const(0x31, 0x19); // 200-line color graphics ON
-    s2.out_const(0x32, 0x80); // Analog 512-color palette ON
+    s2.out_const(0x32, 0xA0); // Analog 512-color palette ON (bit 5) + Sound INT4 masked (bit 7)
     s2.out_const(0x53, 0x01); // Text layer masked so pure GVRAM + Kanji graphics shine cleanly
 
     // Program distinct RGB333 palette entries $54..=$5B:
@@ -1011,10 +1191,10 @@ pub fn build_synthetic_smoke_d88() -> Vec<u8> {
     s2.out_const(0x5B, 0x40 | 7);
 
     // 2. Hardware ALU 3-plane graphics + color compare + VRAM-to-VRAM 3-plane latch copy
-    s2.out_const(0x32, 0xC0); // Analog palette + ALU expanded GVRAM mode ($C000..$FFFF)
-                              // ALU1 = 0x11 -> Plane B=SET(01), R=RESET(00), G=SET(01) => Color 5 (Cyan)
-    s2.out_const(0x34, 0x11);
-    s2.out_const(0x35, 0x00); // GD=0 CPU write
+    s2.out_const(0x32, 0xE0); // Analog palette (bit 5) + ALU mode (bit 6) + INT4 masked (bit 7)
+                              // Nibble-split ALU1 = 0x05 -> B=SET(01), R=RESET(00), G=SET(01) => Color 5 (Cyan)
+    s2.out_const(0x34, 0x05);
+    s2.out_const(0x35, 0x80); // GAM=1 (ALU GVRAM mapped), GD=0 CPU write
     s2.ld_hl(0xC000);
     s2.ld_b(80); // Paint top scanline (80 bytes = 640 pixels) in Color 5
     let bar1 = s2.pc();
@@ -1023,13 +1203,13 @@ pub fn build_synthetic_smoke_d88() -> Vec<u8> {
     s2.inc_hl();
     s2.djnz_to(bar1);
 
-    // ALU Color-Compare readback at $C000 against Color 5 ($35 = 0x05) -> latches 3 planes + returns 0xFF
-    s2.out_const(0x35, 0x05);
+    // ALU Color-Compare readback at $C000 against Color 5 ($35 = 0x85: GAM=1 + color 5) -> latches 3 planes + returns 0xFF
+    s2.out_const(0x35, 0x85);
     s2.ld_a_mem(0xC000);
     s2.ld_mem_a(smoke_addrs::ALU_COMPARE_OK);
 
-    // ALU VRAM-to-VRAM 3-plane latch copy ($35 = 0x10 -> GD=1) across scanline 16 ($C500..)
-    s2.out_const(0x35, 0x10);
+    // ALU VRAM-to-VRAM 3-plane latch copy ($35 = 0x90 -> GAM=1, GD=1) across scanline 16 ($C500..)
+    s2.out_const(0x35, 0x90);
     s2.ld_hl(0xC500);
     s2.ld_b(80);
     let copy_bar = s2.pc();
@@ -1037,9 +1217,9 @@ pub fn build_synthetic_smoke_d88() -> Vec<u8> {
     s2.inc_hl();
     s2.djnz_to(copy_bar);
 
-    // ALU Crimson bar (Color 2: R=SET, B/G=RESET -> $34 = 0x04) at scanline 32 ($CA00..)
-    s2.out_const(0x35, 0x00);
-    s2.out_const(0x34, 0x04);
+    // ALU Crimson bar (Color 2: R=SET, B/G=RESET -> nibble-split $34 = 0x02) at scanline 32 ($CA00..)
+    s2.out_const(0x35, 0x80);
+    s2.out_const(0x34, 0x02);
     s2.ld_hl(0xCA00);
     s2.ld_b(80);
     let bar2 = s2.pc();
@@ -1049,7 +1229,7 @@ pub fn build_synthetic_smoke_d88() -> Vec<u8> {
     s2.djnz_to(bar2);
 
     // 3. JIS Kanji ROM Level 1 ($E8..=$EB) & Level 2 ($EC..=$EF) fetch & GVRAM plot (Color 7 White)
-    s2.out_const(0x34, 0x15); // B=SET, R=SET, G=SET -> Color 7 White
+    s2.out_const(0x34, 0x07); // Nibble-split B=SET, R=SET, G=SET -> Color 7 White
     let (_, l1_base) = pc88_jis_to_rom_addr(0x467C).expect("JIS L1 日");
     s2.ld_de(l1_base);
     s2.ld_hl(0xCF00); // GVRAM row 48
@@ -1110,8 +1290,9 @@ pub fn build_synthetic_smoke_d88() -> Vec<u8> {
     s2.ld_a_c();
     s2.ld_mem_a(smoke_addrs::KANJI_L2_CHECKSUM);
 
-    // Restore Main RAM mapping at $C000..=$FFFF (disable ALU, select $5F)
-    s2.out_const(0x32, 0x80);
+    // Restore Main RAM mapping at $C000..=$FFFF (GAM=0, Analog palette ON, Sound INT4 enabled!)
+    s2.out_const(0x35, 0x00);
+    s2.out_const(0x32, 0x20); // Analog palette (bit 5) + Sound INT4 unmasked (bit 7 = 0)
     s2.out_const(0x5F, 0x00);
 
     // 4. Program YM2203 OPN / YM2608 OPNA FM + SSG + Rhythm + Timer A IRQ
@@ -1134,11 +1315,10 @@ pub fn build_synthetic_smoke_d88() -> Vec<u8> {
     s2.opn_reg0(0x11, 0x3F); // Rhythm total level max
     s2.opn_reg0(0x18, 0xDF); // BD L+R max
     s2.opn_reg0(0x10, 0x01); // Key-on BD
-                             // Timer A quick overflow + IRQ unmask
+                             // Timer A quick overflow + IRQ unmasked via $32 bit 7 == 0
     s2.opn_reg0(0x24, 0xFE);
     s2.opn_reg0(0x25, 0x00);
     s2.opn_reg0(0x27, 0x15); // Reset TA + Enable + Load TA
-    s2.out_const(0xAA, 0x00); // Unmask OPN/OPNA Sound IRQ!
 
     // 5. Write Stage 2 magic marker ($B003 = 0x88)
     s2.ld_a(0x88);

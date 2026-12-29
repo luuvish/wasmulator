@@ -116,6 +116,9 @@ impl Z80Asm {
     fn jp_z(&mut self, nn: u16) {
         self.emit(&[0xCA, nn as u8, (nn >> 8) as u8]);
     }
+    fn jp_nz(&mut self, nn: u16) {
+        self.emit(&[0xC2, nn as u8, (nn >> 8) as u8]);
+    }
     fn call(&mut self, nn: u16) {
         self.emit(&[0xCD, nn as u8, (nn >> 8) as u8]);
     }
@@ -137,29 +140,23 @@ fn build_d88_sector5_writer_disk(fill_byte: u8) -> Vec<u8> {
     let mut s1 = Z80Asm::new(0xC000);
     s1.di();
     s1.ld_sp(0xBFE0);
-    s1.out_const(0xFF, 0x8B); // i8255 Mode 0
+    s1.out_const(0xFF, 0x91); // Authentic PC-8801 i8255 Mode 0 ($91)
 
     let jp_patch = s1.code.len() + 1;
     s1.jp(0x0000);
 
-    // Helper: ppi_send_cmd (A = cmd, ATN=1)
+    // Helper: ppi_send_cmd (A = cmd, authentic ATN $0F -> RFD -> $0E -> $FD -> DAV $09/$08)
     let fn_send_cmd = s1.pc();
     s1.push_af();
+    s1.out_const(0xFF, 0x0F); // ATN = 1
     let w_rfd1 = s1.pc();
     s1.in_a_n(0xFE);
     s1.and_n(ppi_bits::IN_RFD);
     s1.jp_z(w_rfd1);
+    s1.out_const(0xFF, 0x0E); // ATN = 0
     s1.pop_af();
-    s1.out_n_a(0xFC);
-    s1.out_const(0xFE, ppi_bits::OUT_DAV | ppi_bits::OUT_ATN);
-    let w_dac1 = s1.pc();
-    s1.in_a_n(0xFE);
-    s1.and_n(ppi_bits::IN_DAC);
-    s1.jp_z(w_dac1);
-    s1.out_const(0xFE, 0x00);
-    s1.ret();
 
-    // Helper: ppi_send_data (A = byte, ATN=0)
+    // Helper: ppi_send_data (A = byte, Port B $FD, DAV $09/$08)
     let fn_send_data = s1.pc();
     s1.push_af();
     let w_rfd2 = s1.pc();
@@ -167,13 +164,17 @@ fn build_d88_sector5_writer_disk(fill_byte: u8) -> Vec<u8> {
     s1.and_n(ppi_bits::IN_RFD);
     s1.jp_z(w_rfd2);
     s1.pop_af();
-    s1.out_n_a(0xFC);
-    s1.out_const(0xFE, ppi_bits::OUT_DAV);
+    s1.out_n_a(0xFD); // Port B ($FD)
+    s1.out_const(0xFF, 0x09); // DAV = 1
     let w_dac2 = s1.pc();
     s1.in_a_n(0xFE);
     s1.and_n(ppi_bits::IN_DAC);
     s1.jp_z(w_dac2);
-    s1.out_const(0xFE, 0x00);
+    s1.out_const(0xFF, 0x08); // DAV = 0
+    let w_dac2_lo = s1.pc();
+    s1.in_a_n(0xFE);
+    s1.and_n(ppi_bits::IN_DAC);
+    s1.jp_nz(w_dac2_lo);
     s1.ret();
 
     let body = s1.pc();
@@ -231,11 +232,14 @@ fn pc88_e2e_run_png_wav_trace_compare_and_bench() {
     let trace_a = tmp.join("trace_a.jsonl");
     let trace_b = tmp.join("trace_b.jsonl");
     let bench_json = tmp.join("bench.json");
+    let smoke_path = tmp.join("smoke.d88");
+    fs::write(&smoke_path, build_synthetic_smoke_d88()).unwrap();
 
-    // 1. Two independent runs WITHOUT --media (auto-mounts clean-room synthetic smoke .d88)
+    // 1. Two independent runs with synthetic smoke `.d88`
     let make_args =
         |png: Option<PathBuf>, wav: Option<PathBuf>, trace: Option<PathBuf>, frames: u64| RunArgs {
             system: Some(String::from("pc88")),
+            media: vec![smoke_path.display().to_string()],
             profile: Some(String::from("pc8801ma")),
             pc88_mode: Some(String::from("v2")),
             frames: Some(frames),
@@ -370,8 +374,10 @@ fn pc88_e2e_movie_roundtrip_inputs_and_determinism() {
     assert_eq!(fs::read(&wmov_out).unwrap(), orig_bytes);
 
     // 3. Replay frames 0..10 (landing inside active keyboard+joypad run) and verify guest RAM
+    let smoke_path = tmp.join("smoke.d88");
+    fs::write(&smoke_path, build_synthetic_smoke_d88()).unwrap();
     let factory = DefaultMachineFactory;
-    let launch = MachineLaunchConfig::new(SystemId::Pc88, None);
+    let launch = MachineLaunchConfig::new(SystemId::Pc88, Some(smoke_path.clone()));
     let mut machine = factory.create(&launch).unwrap();
     mount_launch_assets(&mut *machine, &launch).unwrap();
 
@@ -417,7 +423,7 @@ fn pc88_e2e_movie_roundtrip_inputs_and_determinism() {
         inputs.push(movie.frame_at(i).unwrap_or_else(InputFrame::neutral));
     }
     for profile in ["pc8801mk2sr", "pc8801ma"] {
-        let mut det_launch = MachineLaunchConfig::new(SystemId::Pc88, None);
+        let mut det_launch = MachineLaunchConfig::new(SystemId::Pc88, Some(smoke_path.clone()));
         det_launch.profile = Some(profile.to_string());
         det_launch.writable_file_backing = false;
         let outcomes = run_determinism_checks(&factory, &det_launch, &inputs, 24, 12, 6).unwrap();
@@ -436,8 +442,11 @@ fn pc88_e2e_movie_roundtrip_inputs_and_determinism() {
 
 #[test]
 fn pc88_e2e_debug_dual_z80_gdb_rsp_and_repl() {
+    let tmp = temp_test_dir("gdb-repl");
+    let smoke_path = tmp.join("smoke.d88");
+    fs::write(&smoke_path, build_synthetic_smoke_d88()).unwrap();
     let factory = DefaultMachineFactory;
-    let launch = MachineLaunchConfig::new(SystemId::Pc88, None);
+    let launch = MachineLaunchConfig::new(SystemId::Pc88, Some(smoke_path));
     let mut machine = factory.create(&launch).unwrap();
     mount_launch_assets(&mut *machine, &launch).unwrap();
 
@@ -525,6 +534,7 @@ fn pc88_e2e_debug_dual_z80_gdb_rsp_and_repl() {
     assert!(repl_text.contains("Selected CPU #1 [Sub Z80 (FDD)]"));
     assert!(repl_text.contains("Selected CPU #0 [Main Z80]"));
     assert!(repl_text.contains("Video frame="));
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -675,9 +685,12 @@ fn pc88_e2e_cheats_profiles_modes_scanlines_and_byo_firmware() {
         assert_eq!(ma_ref.config().profile, Pc88Profile::Ma);
         assert_eq!(ma_ref.config().mode, Pc88BootMode::N);
 
+        let smoke_scan = tmp.join("smoke_scan.d88");
+        fs::write(&smoke_scan, build_synthetic_smoke_d88()).unwrap();
         let rep_plain = execute_run(
             &RunArgs {
                 system: Some(String::from("pc88")),
+                media: vec![smoke_scan.display().to_string()],
                 profile: Some(String::from("mk2sr")),
                 pc88_scanlines: false,
                 frames: Some(4),
@@ -689,6 +702,7 @@ fn pc88_e2e_cheats_profiles_modes_scanlines_and_byo_firmware() {
         let rep_scan = execute_run(
             &RunArgs {
                 system: Some(String::from("pc88")),
+                media: vec![smoke_scan.display().to_string()],
                 profile: Some(String::from("mk2sr")),
                 pc88_scanlines: true,
                 frames: Some(4),
@@ -701,6 +715,40 @@ fn pc88_e2e_cheats_profiles_modes_scanlines_and_byo_firmware() {
             rep_plain.final_frame_hash, rep_scan.final_frame_hash,
             "--pc88-scanlines must produce distinct 640x400 scanline output"
         );
+    }
+
+    // 2b. Diskless `run --system pc88` stays diskless (HLE N88-BASIC banner, Drive 1 empty)
+    //     and `--pc88-disk-index` selects sub-disk in a concatenated multi-disk `.d88`!
+    {
+        let diskless_rep = execute_run(
+            &RunArgs {
+                system: Some(String::from("pc88")),
+                frames: Some(3),
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(diskless_rep.system, SystemId::Pc88);
+        assert_eq!(diskless_rep.frames_executed, 3);
+
+        let mut d0 = build_synthetic_smoke_d88();
+        d0[0..17].fill(0);
+        d0[0..6].copy_from_slice(b"B DISK");
+        let mut d1 = build_synthetic_smoke_d88();
+        d1[0..17].fill(0);
+        d1[0..6].copy_from_slice(b"A DISK");
+        d0.extend_from_slice(&d1);
+        let multi_path = tmp.join("multi.d88");
+        fs::write(&multi_path, &d0).unwrap();
+        let mut multi_cfg = MachineLaunchConfig::new(SystemId::Pc88, Some(multi_path));
+        multi_cfg.pc88_disk_index = Some(1);
+        let mut multi_m = factory.create(&multi_cfg).unwrap();
+        mount_launch_assets(&mut *multi_m, &multi_cfg).unwrap();
+        let pc88 = multi_m.as_any().downcast_ref::<Pc88Machine>().unwrap();
+        assert_eq!(pc88.disk_count(0), 2);
+        assert_eq!(pc88.current_disk(0), 1);
+        assert_eq!(pc88.disk_names_json(0), "[\"B DISK\",\"A DISK\"]");
     }
 
     // 3. BYO Firmware loading across ALL 7 PC-88 slots (`pc88-n88`, `pc88-n88-0..3`, `pc88-disk`, `pc88-kanji`)

@@ -1195,13 +1195,15 @@ impl Upd765 {
                     return;
                 }
                 if ex.in_sector_gap {
+                    let hd = ex.head;
                     self.advance_sector_address(&mut ex);
-                    ex.st0 = st0::IC_NORMAL | (ex.head << 2) | ex.unit;
+                    ex.st0 = st0::IC_NORMAL | (hd << 2) | ex.unit;
                     self.enter_result_from_exec(ex);
                 } else if self.transfer_pos > 0 {
                     // Mid-sector TC: discard rest of current sector and advance address.
+                    let hd = ex.head;
                     self.advance_sector_address(&mut ex);
-                    ex.st0 = st0::IC_NORMAL | (ex.head << 2) | ex.unit;
+                    ex.st0 = st0::IC_NORMAL | (hd << 2) | ex.unit;
                     self.enter_result_from_exec(ex);
                 } else if ex.sectors_transferred > 0 {
                     // Previous sector already completed and next sector's first byte wasn't read.
@@ -1234,11 +1236,13 @@ impl Upd765 {
                     return;
                 }
                 if ex.in_sector_gap {
+                    let hd = ex.head;
                     self.advance_sector_address(&mut ex);
-                    ex.st0 = st0::IC_NORMAL | (ex.head << 2) | ex.unit;
+                    ex.st0 = st0::IC_NORMAL | (hd << 2) | ex.unit;
                     self.enter_result_from_exec(ex);
                 } else if self.transfer_pos > 0 {
                     // Per uPD765A spec: zero-pad remainder of sector, commit write, finish normal.
+                    let hd = ex.head;
                     if self.transfer_pos < self.transfer_len {
                         self.transfer_buf[self.transfer_pos..self.transfer_len].fill(0);
                     }
@@ -1248,7 +1252,7 @@ impl Upd765 {
                         st0::IC_ABNORMAL
                     } else {
                         st0::IC_NORMAL
-                    } | (ex.head << 2)
+                    } | (hd << 2)
                         | ex.unit;
                     self.enter_result_from_exec(ex);
                 } else if ex.sectors_transferred > 0 {
@@ -1572,7 +1576,8 @@ impl Upd765 {
             if self.pcn[unit] == op.target_track {
                 self.seek_ops[unit] = None;
                 self.drive_busy &= !(1 << unit);
-                let s0 = st0::IC_NORMAL | st0::SE | ((op.head & 1) << 2) | (unit as u8);
+                // Per NEC uPD765A spec, Seek Sense Interrupt Status clears HD (bit 2 = 0).
+                let s0 = st0::IC_NORMAL | st0::SE | (unit as u8);
                 self.push_interrupt(s0, self.pcn[unit]);
                 self.seek_irq = true;
                 return;
@@ -1588,7 +1593,8 @@ impl Upd765 {
             if self.pcn[unit] == op.target_track {
                 self.seek_ops[unit] = None;
                 self.drive_busy &= !(1 << unit);
-                let s0 = st0::IC_NORMAL | st0::SE | ((op.head & 1) << 2) | (unit as u8);
+                // Per NEC uPD765A spec, Seek Sense Interrupt Status clears HD (bit 2 = 0).
+                let s0 = st0::IC_NORMAL | st0::SE | (unit as u8);
                 self.push_interrupt(s0, self.pcn[unit]);
                 self.seek_irq = true;
             } else {

@@ -699,6 +699,13 @@ impl OpnChip {
             right += f32::from(ar) * (1.0 / 65_536.0);
         }
 
+        // Preserve clean digital headroom on YM2608 when 6 FM + 3 SSG + 6 Rhythm + ADPCM play
+        // simultaneously so post-resampler Sinc ringing stays strictly within [-1.0, 1.0].
+        if matches!(self.variant, OpnVariant::Ym2608) {
+            left *= 0.62;
+            right *= 0.62;
+        }
+
         (left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0))
     }
 

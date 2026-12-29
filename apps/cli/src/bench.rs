@@ -152,6 +152,8 @@ pub fn execute_bench(
         pce_turbo_ii: args.pce_turbo_ii,
         pc88_mode: args.pc88_mode.clone(),
         pc88_scanlines: args.pc88_scanlines,
+        pc88_disk_index: args.pc88_disk_index,
+        pc88_disk2_index: args.pc88_disk2_index,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -207,6 +209,13 @@ pub fn execute_bench(
         });
     #[cfg(not(feature = "sys-pce"))]
     let use_pce_smoke = false;
+
+    #[cfg(feature = "sys-pc88")]
+    let use_pc88_smoke = system == SystemId::Pc88
+        && config.media_path.is_none()
+        && config.extra_media_slots.is_empty();
+    #[cfg(not(feature = "sys-pc88"))]
+    let use_pc88_smoke = false;
 
     let media_label = if use_snes_smoke {
         #[cfg(feature = "sys-snes")]
@@ -333,6 +342,27 @@ pub fn execute_bench(
             String::from("pce-synthetic-smoke.pce")
         }
         #[cfg(not(feature = "sys-pce"))]
+        {
+            unreachable!()
+        }
+    } else if use_pc88_smoke {
+        #[cfg(feature = "sys-pc88")]
+        {
+            for (raw_slot_id, path) in &config.bios_slots {
+                let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
+                let data = fs::read(path)?;
+                machine.mount_firmware(&slot_id, data)?;
+            }
+            machine.mount_media(
+                wasmulator_pc88::media_slots::DRIVE_1,
+                Box::new(MemoryBlockStorage::new_writable(
+                    wasmulator_pc88::build_synthetic_smoke_d88(),
+                )),
+            )?;
+            machine.reset(wasmulator_core_api::ResetKind::Hard);
+            String::from("pc88-synthetic-smoke.d88")
+        }
+        #[cfg(not(feature = "sys-pc88"))]
         {
             unreachable!()
         }

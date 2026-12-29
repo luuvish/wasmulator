@@ -29,9 +29,7 @@ use wasmulator_nds::{crc16_nds, NdsConfig, NdsMachine, NDS_HEADER_BYTES};
 #[cfg(feature = "sys-nes")]
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
 #[cfg(feature = "sys-pc88")]
-use wasmulator_pc88::{
-    build_synthetic_smoke_d88, Pc88BootMode, Pc88Config, Pc88Machine, Pc88Profile,
-};
+use wasmulator_pc88::{Pc88BootMode, Pc88Config, Pc88Machine, Pc88Profile};
 #[cfg(feature = "sys-pce")]
 use wasmulator_pce::{
     PceColorSpace, PceConfig, PceHardwareProfile, PceMachine, PcePadConfig, PcePadMode,
@@ -161,8 +159,10 @@ pub(crate) mod pc88_firmware_ids {
     pub const N88_1: &str = "pc88-n88-1";
     pub const N88_2: &str = "pc88-n88-2";
     pub const N88_3: &str = "pc88-n88-3";
+    pub const N80: &str = "pc88-n80";
     pub const DISK: &str = "pc88-disk";
     pub const KANJI: &str = "pc88-kanji";
+    pub const KANJI2: &str = "pc88-kanji2";
 }
 
 #[cfg(any(
@@ -962,7 +962,7 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             "pc88-n88" | "pc88_n88" | "n88" | "n88rom" | "main" => {
                 String::from(pc88_firmware_ids::N88)
             }
-            "pc88-n88-0" | "pc88_n88_0" | "n88-0" | "n88_0" | "n880" => {
+            "pc88-n88-0" | "pc88_n88_0" | "n88-0" | "n88_0" | "n880" | "4th" => {
                 String::from(pc88_firmware_ids::N88_0)
             }
             "pc88-n88-1" | "pc88_n88_1" | "n88-1" | "n88_1" | "n881" => {
@@ -974,25 +974,32 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             "pc88-n88-3" | "pc88_n88_3" | "n88-3" | "n88_3" | "n883" => {
                 String::from(pc88_firmware_ids::N88_3)
             }
+            "pc88-n80" | "pc88_n80" | "n80" | "n80rom" => String::from(pc88_firmware_ids::N80),
             "pc88-disk" | "pc88_disk" | "disk" | "sub" | "diskrom" => {
                 String::from(pc88_firmware_ids::DISK)
             }
-            "pc88-kanji" | "pc88_kanji" | "kanji" | "kanji1" | "kanji2" => {
+            "pc88-kanji" | "pc88_kanji" | "kanji" | "kanji1" => {
                 String::from(pc88_firmware_ids::KANJI)
             }
+            "pc88-kanji2" | "pc88_kanji2" | "kanji2" => String::from(pc88_firmware_ids::KANJI2),
             s if s.starts_with("bios") || s.starts_with("firmware") => {
                 let fname = path
                     .file_name()
                     .and_then(|f| f.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if fname.contains("kanji") {
+                if fname.contains("kanji2") {
+                    String::from(pc88_firmware_ids::KANJI2)
+                } else if fname.contains("kanji") {
                     String::from(pc88_firmware_ids::KANJI)
+                } else if fname.contains("n80") {
+                    String::from(pc88_firmware_ids::N80)
                 } else if fname.contains("disk") || fname.contains("sub") {
                     String::from(pc88_firmware_ids::DISK)
                 } else if fname.contains("n88_0")
                     || fname.contains("n88-0")
                     || fname.contains("n880")
+                    || fname.contains("4th")
                 {
                     String::from(pc88_firmware_ids::N88_0)
                 } else if fname.contains("n88_1")
@@ -1013,7 +1020,7 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
                 } else if let Ok(meta) = fs::metadata(path) {
                     match meta.len() {
                         2_048 => String::from(pc88_firmware_ids::DISK),
-                        262_144 => String::from(pc88_firmware_ids::KANJI),
+                        131_072 | 262_144 => String::from(pc88_firmware_ids::KANJI),
                         _ => String::from(pc88_firmware_ids::N88),
                     }
                 } else {
@@ -1085,6 +1092,10 @@ pub struct MachineLaunchConfig {
     pub pc88_mode: Option<String>,
     /// Enable 200-line CRT scanlines in PC-8801 `640×400` output.
     pub pc88_scanlines: bool,
+    /// Optional 0-based sub-disk index for a multi-disk `.d88` mounted on PC-8801 Drive 1.
+    pub pc88_disk_index: Option<usize>,
+    /// Optional 0-based sub-disk index for a multi-disk `.d88` mounted on PC-8801 Drive 2.
+    pub pc88_disk2_index: Option<usize>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1128,6 +1139,8 @@ impl MachineLaunchConfig {
             pce_turbo_ii: false,
             pc88_mode: None,
             pc88_scanlines: false,
+            pc88_disk_index: None,
+            pc88_disk2_index: None,
             writable_file_backing: true,
         }
     }
@@ -1822,14 +1835,19 @@ pub fn mount_launch_assets(
         machine.mount_media(slot_id, storage)?;
     }
 
-    // 3b. On PC-8801, when no media slots are supplied on `run`/`bench`/`tui`/`debug`,
-    //     mount `sys-pc88`'s built-in clean-room synthetic smoke `.d88` disk into Drive 1 (slot 0).
+    // 3b. On PC-8801, apply any explicit multi-disk `.d88` sub-disk indices for Drive 1 / Drive 2.
+    //     Diskless `run` stays cleanly diskless (boots HLE N88-BASIC or BYO N88-BASIC directly;
+    //     synthetic smoke `.d88` auto-mount lives exclusively in `bench`).
     #[cfg(feature = "sys-pc88")]
-    if config.system == SystemId::Pc88 && media_bindings.is_empty() {
-        machine.mount_media(
-            pc88_media_slots::DRIVE_1,
-            Box::new(MemoryBlockStorage::new_writable(build_synthetic_smoke_d88())),
-        )?;
+    if config.system == SystemId::Pc88 {
+        if let Some(pc88) = machine.as_any_mut().downcast_mut::<Pc88Machine>() {
+            if let Some(idx) = config.pc88_disk_index {
+                pc88.select_disk(pc88_media_slots::DRIVE_1, idx)?;
+            }
+            if let Some(idx) = config.pc88_disk2_index {
+                pc88.select_disk(pc88_media_slots::DRIVE_2, idx)?;
+            }
+        }
     }
 
     // 4. Validate that every required media slot for this system was provided.
@@ -3564,12 +3582,13 @@ mod tests {
             pc88_media_slots::CASSETTE
         );
 
-        // Omitting --media mounts built-in synthetic smoke .d88 cleanly in Drive 1
+        // Diskless PC-8801 `mount_launch_assets` leaves Drive 1 unmounted so HLE / BYO N88-BASIC
+        // launches cleanly without forcing a synthetic disk (bench handles synthetic smoke separately).
         let empty_cfg = MachineLaunchConfig::new(SystemId::Pc88, None);
         let mut machine = factory.create(&empty_cfg).unwrap();
         mount_launch_assets(&mut *machine, &empty_cfg).unwrap();
         let pc88 = machine.as_any().downcast_ref::<Pc88Machine>().unwrap();
-        assert!(pc88.bus().sub.fdc.is_disk_mounted(0));
+        assert!(!pc88.bus().sub.fdc.is_disk_mounted(0));
         assert!(!pc88.bus().sub.fdc.is_disk_mounted(1));
 
         // Raw RAM cheats parse cleanly on SystemId::Pc88

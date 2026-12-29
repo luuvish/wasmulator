@@ -16,7 +16,7 @@ pub const PC88_CLOCK_8MHZ_HZ: u32 = 7_987_200;
 /// Sub-CPU (FDD Unit) Z80 clock (`3.9936 MHz`).
 pub const PC88_SUB_CLOCK_HZ: u32 = 3_993_600;
 
-/// Canonical PC-8801 display dimensions (`640 x 400`, 4:3 DAR, 1:1 PAR).
+/// Canonical PC-8801 display dimensions (`640 x 400`, 4:3 DAR, 5:6 PAR).
 pub const PC88_DISPLAY_WIDTH: u16 = 640;
 pub const PC88_DISPLAY_HEIGHT: u16 = 400;
 
@@ -305,8 +305,10 @@ pub mod firmware_ids {
     pub const N88_1: &str = "pc88-n88-1";
     pub const N88_2: &str = "pc88-n88-2";
     pub const N88_3: &str = "pc88-n88-3";
+    pub const N80: &str = "pc88-n80";
     pub const DISK: &str = "pc88-disk";
     pub const KANJI: &str = "pc88-kanji";
+    pub const KANJI2: &str = "pc88-kanji2";
 }
 
 static PC88_JOYPAD_BUTTONS: &[ButtonDescriptor] = &[
@@ -349,8 +351,8 @@ static PC88_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
     label: "CRT Display",
     max_width: PC88_DISPLAY_WIDTH,
     max_height: PC88_DISPLAY_HEIGHT,
-    par_num: 1,
-    par_den: 1,
+    par_num: 5,
+    par_den: 6,
     aspect_num: 4,
     aspect_den: 3,
     touch_capable: false,
@@ -458,19 +460,35 @@ static PC88_FIRMWARE_SLOTS: &[FirmwareSlotDescriptor] = &[
     },
     FirmwareSlotDescriptor {
         slot_id: 5,
+        id: firmware_ids::N80,
+        display_name: "N-BASIC ROM (32 KiB)",
+        required: false,
+        hle_available: true,
+        expected_size: Some(32_768),
+    },
+    FirmwareSlotDescriptor {
+        slot_id: 6,
         id: firmware_ids::DISK,
-        display_name: "Sub-CPU Disk BIOS ROM",
+        display_name: "Sub-CPU Disk BIOS ROM (2/8 KiB)",
         required: false,
         hle_available: true,
         expected_size: Some(2_048),
     },
     FirmwareSlotDescriptor {
-        slot_id: 6,
+        slot_id: 7,
         id: firmware_ids::KANJI,
-        display_name: "Kanji ROM Lv1+Lv2",
+        display_name: "Kanji ROM Lv1 (128 KiB) or Lv1+Lv2 (256 KiB)",
         required: false,
         hle_available: true,
-        expected_size: Some(262_144),
+        expected_size: Some(131_072),
+    },
+    FirmwareSlotDescriptor {
+        slot_id: 8,
+        id: firmware_ids::KANJI2,
+        display_name: "Kanji ROM Lv2 (128 KiB)",
+        required: false,
+        hle_available: true,
+        expected_size: Some(131_072),
     },
 ];
 
@@ -527,8 +545,8 @@ mod tests {
         assert_eq!(PC88_DESCRIPTOR.displays[0].max_height, 400);
         assert_eq!(PC88_DESCRIPTOR.displays[0].aspect_num, 4);
         assert_eq!(PC88_DESCRIPTOR.displays[0].aspect_den, 3);
-        assert_eq!(PC88_DESCRIPTOR.displays[0].par_num, 1);
-        assert_eq!(PC88_DESCRIPTOR.displays[0].par_den, 1);
+        assert_eq!(PC88_DESCRIPTOR.displays[0].par_num, 5);
+        assert_eq!(PC88_DESCRIPTOR.displays[0].par_den, 6);
 
         assert_eq!(PC88_DESCRIPTOR.input_ports.len(), 3);
         assert!(matches!(
@@ -553,7 +571,7 @@ mod tests {
         assert_eq!(PC88_DESCRIPTOR.media_slots[1].slot_id, 1);
         assert_eq!(PC88_DESCRIPTOR.media_slots[2].slot_id, 2);
 
-        assert_eq!(PC88_DESCRIPTOR.firmware_slots.len(), 7);
+        assert_eq!(PC88_DESCRIPTOR.firmware_slots.len(), 9);
         for (i, slot) in PC88_DESCRIPTOR.firmware_slots.iter().enumerate() {
             assert_eq!(slot.slot_id as usize, i);
             assert!(!slot.required);

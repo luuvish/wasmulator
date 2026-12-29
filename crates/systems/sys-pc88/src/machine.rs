@@ -20,7 +20,7 @@ use wasmulator_runtime_common::sha256;
 use crate::audio::Pc88AudioState;
 use crate::bus::{Pc88Bus, Pc88BusState, EXRAM_BANK_SIZE, MAIN_RAM_SIZE};
 use crate::cassette::CassetteSaveState;
-use crate::hle::{dispatch_hle_trap, hle_traps};
+use crate::hle::{dispatch_hle_trap, hle_rom_version_byte, hle_traps};
 use crate::profile::{
     firmware_ids, media_slots, Pc88BootMode, Pc88Config, Pc88Profile, PC88_DISPLAY_HEIGHT,
     PC88_DISPLAY_WIDTH,
@@ -133,14 +133,15 @@ impl Pc88Machine {
 
         if profile_changed {
             self.bus.audio.reconfigure(profile);
+            self.bus.hle_n88_rom[0x79D7] = hle_rom_version_byte(profile);
         }
         if profile_changed || mode_changed {
             self.reset(ResetKind::Hard);
         }
     }
 
-    /// Clears a previously mounted BYO firmware slot (`pc88-n88`, `pc88-n88-0..3`, `pc88-disk`,
-    /// `pc88-kanji`), restoring built-in clean-room HLE / embedded `jis-font` fallback seamlessly.
+    /// Clears a previously mounted BYO firmware slot (`pc88-n88`, `pc88-n88-0..3`, `pc88-n80`,
+    /// `pc88-disk`, `pc88-kanji`, `pc88-kanji2`), restoring clean-room HLE / embedded `jis-font`.
     pub fn clear_firmware(&mut self, slot_id: &str) -> Result<(), CoreError> {
         match slot_id {
             firmware_ids::N88 => {
@@ -163,6 +164,10 @@ impl Pc88Machine {
                 self.bus.byo_n88_ext[3] = None;
                 Ok(())
             }
+            firmware_ids::N80 => {
+                self.bus.byo_n80_rom = None;
+                Ok(())
+            }
             firmware_ids::DISK => {
                 self.bus.sub.clear_byo_disk_rom();
                 Ok(())
@@ -171,9 +176,92 @@ impl Pc88Machine {
                 self.bus.byo_kanji = None;
                 Ok(())
             }
+            firmware_ids::KANJI2 => {
+                self.bus.byo_kanji2 = None;
+                Ok(())
+            }
             other => Err(CoreError::InvalidState(format!(
                 "unknown PC-88 firmware slot '{other}'"
             ))),
+        }
+    }
+
+    // ---- Multi-Disk `.d88` Archive & Per-Slot Dirty Controls ----
+
+    /// Returns the number of sub-disks in floppy `slot_id` (`0` = Drive 1, `1` = Drive 2).
+    pub fn disk_count(&self, slot_id: u8) -> u32 {
+        match slot_id {
+            media_slots::DRIVE_1 | media_slots::DRIVE_2 => {
+                self.bus.sub.disk_count(usize::from(slot_id)) as u32
+            }
+            _ => 0,
+        }
+    }
+
+    /// Returns the currently selected sub-disk index in floppy `slot_id` (`0` = Drive 1, `1` = Drive 2).
+    pub fn current_disk(&self, slot_id: u8) -> u32 {
+        match slot_id {
+            media_slots::DRIVE_1 | media_slots::DRIVE_2 => {
+                self.bus.sub.current_disk(usize::from(slot_id)) as u32
+            }
+            _ => 0,
+        }
+    }
+
+    /// Selects active sub-disk `disk_index` inside a multi-disk `.d88` mounted on `slot_id`.
+    pub fn select_disk(&mut self, slot_id: u8, disk_index: usize) -> Result<(), CoreError> {
+        match slot_id {
+            media_slots::DRIVE_1 | media_slots::DRIVE_2 => self
+                .bus
+                .sub
+                .select_disk(usize::from(slot_id), disk_index)
+                .map_err(|e| CoreError::InvalidMedia(e.to_string())),
+            other => Err(CoreError::InvalidSlot(other)),
+        }
+    }
+
+    /// Returns a JSON array of trimmed disk titles for floppy `slot_id`
+    /// (falling back to `"Disk 1"`, `"Disk 2"`, ... when untitled).
+    pub fn disk_names_json(&self, slot_id: u8) -> String {
+        match slot_id {
+            media_slots::DRIVE_1 | media_slots::DRIVE_2 => {
+                let names = self.bus.sub.disk_names(usize::from(slot_id));
+                let mut out = String::from("[");
+                for (i, name) in names.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push('"');
+                    for ch in name.chars() {
+                        match ch {
+                            '"' => out.push_str("\\\""),
+                            '\\' => out.push_str("\\\\"),
+                            '\n' => out.push_str("\\n"),
+                            '\r' => out.push_str("\\r"),
+                            '\t' => out.push_str("\\t"),
+                            c if (c as u32) < 0x20 => {
+                                let _ =
+                                    core::fmt::write(&mut out, format_args!("\\u{:04x}", c as u32));
+                            }
+                            c => out.push(c),
+                        }
+                    }
+                    out.push('"');
+                }
+                out.push(']');
+                out
+            }
+            _ => String::from("[]"),
+        }
+    }
+
+    /// Returns `true` when floppy `slot_id` (`0` = Drive 1, `1` = Drive 2) has unflushed writes.
+    pub fn media_slot_dirty(&self, slot_id: u8) -> bool {
+        match slot_id {
+            media_slots::DRIVE_1 | media_slots::DRIVE_2 => {
+                self.bus.sub.fdc.is_drive_dirty(usize::from(slot_id))
+            }
+            _ => false,
         }
     }
 
@@ -206,40 +294,80 @@ impl Pc88Machine {
 
     // ---- Dual-Z80 Lockstep Execution ----
 
+    /// Configures the real `sub_cpu: CpuZ80` for a `0x0D` Execute Sub-CPU RAM handoff.
+    #[inline]
+    fn start_custom_sub_exec(&mut self, start_addr: u16) {
+        self.bus.sub.fdc.set_motors(0x03);
+        crate::sub_cpu::HleSubDiskBios::fdc_ensure_non_dma(&mut self.bus.sub.fdc);
+        self.sub_cpu.pc = start_addr;
+        self.sub_cpu.sp = 0x7FEE;
+        self.sub_cpu.im = wasmulator_cpu_z80::InterruptMode::Mode1;
+        self.sub_cpu.halted = false;
+        self.sub_cpu.iff1 = false;
+        self.sub_cpu.iff2 = false;
+        self.bus.sub.ram[0x3FEE] = 0x00;
+        self.bus.sub.ram[0x3FEF] = 0x00;
+        self.bus.sub.dirty_ram_pages |= 0x08;
+    }
+
     /// Catches up the 4 MHz Sub-CPU Z80 & `Upd765` FDC to match elapsed Main CPU cycles.
     #[inline]
     fn catch_up_sub_cpu(&mut self) {
+        if let Some(start_addr) = self.bus.sub.hle_disk.take_exec_start_addr() {
+            self.start_custom_sub_exec(start_addr);
+        }
+
         let mut budget = self.bus.pending_sub_cycles;
         if budget == 0 {
             if self.bus.ppi_touched {
                 self.bus.ppi_touched = false;
                 self.bus.sub.service_hle_ppi();
+                if let Some(start_addr) = self.bus.sub.hle_disk.take_exec_start_addr() {
+                    self.start_custom_sub_exec(start_addr);
+                }
             }
             return;
         }
         self.bus.pending_sub_cycles = 0;
         self.bus.ppi_touched = false;
 
-        // Advance uPD765A FDC timers and service HLE Sub-CPU PPI when active
-        self.bus.sub.fdc.step_cycles(budget);
-        if self.bus.sub.using_hle_disk_bios() {
+        if self.bus.sub.is_hle_active() {
+            // HLE Sub-CPU Disk BIOS active: advance uPD765A once and step idle Sub-CPU counters.
+            self.bus.sub.fdc.step_cycles(budget);
             self.bus.sub.service_hle_ppi();
-            // Step Sub-CPU cleanly through its idle ROM so CPU 1 cycle counters stay synchronized.
-            let mut ran = 0u32;
-            while ran < budget {
-                let st = u32::from(self.sub_cpu.step(&mut self.bus.sub));
-                ran = ran.saturating_add(st.max(1));
+            if let Some(start_addr) = self.bus.sub.hle_disk.take_exec_start_addr() {
+                self.start_custom_sub_exec(start_addr);
+            } else {
+                let mut ran = 0u32;
+                while ran < budget {
+                    let st = u32::from(self.sub_cpu.step(&mut self.bus.sub));
+                    ran = ran.saturating_add(st.max(1));
+                }
+                return;
             }
-        } else {
-            // BYO pc88-disk Sub-CPU ROM: step real Z80 + FDC IRQ line accurately
-            while budget > 0 {
-                self.sub_cpu.set_int_line(self.bus.sub.fdc.irq_pending());
-                let st = u32::from(self.sub_cpu.step(&mut self.bus.sub));
-                self.bus.sub.fdc.step_cycles(st);
-                budget = budget.saturating_sub(st.max(1));
+        }
+
+        // BYO `pc88-disk` ROM OR custom `0x0D` Sub-CPU code: step real Z80 + uPD765A FDC at 1x
+        // speed with authentic `fdc.irq_pending()` wired to Sub-CPU `/INT`.
+        let custom_hle_exec =
+            self.bus.sub.using_hle_disk_bios() && self.bus.sub.hle_disk.custom_sub_exec;
+        while budget > 0 {
+            if custom_hle_exec && (self.sub_cpu.pc == 0x0000 || self.sub_cpu.pc == 0x00C1) {
+                // Custom 0x0D routine returned to Sub-ROM command loop: cleanly resume HLE!
+                self.bus
+                    .sub
+                    .hle_disk
+                    .reenter_hle_from_custom_exec(&mut self.bus.sub.ppi);
+                self.bus.sub.fdc.step_cycles(budget);
+                self.bus.sub.service_hle_ppi();
+                break;
             }
             self.sub_cpu.set_int_line(self.bus.sub.fdc.irq_pending());
+            let st = u32::from(self.sub_cpu.step(&mut self.bus.sub));
+            self.bus.sub.fdc.step_cycles(st);
+            budget = budget.saturating_sub(st.max(1));
         }
+        self.sub_cpu.set_int_line(self.bus.sub.fdc.irq_pending());
     }
 
     /// Executes one Main Z80 instruction (or clean-room HLE BIOS trap) and advances subsystems.
@@ -252,6 +380,7 @@ impl Pc88Machine {
                 hle_traps::BOOT_IPL
                     | hle_traps::BASIC_TICK
                     | hle_traps::CON_PUTC
+                    | hle_traps::N88_PUTC
                     | hle_traps::KEY_POLL
                     | hle_traps::DISK_READ
                     | hle_traps::DISK_WRITE
@@ -589,38 +718,92 @@ impl Machine for Pc88Machine {
     }
 
     fn mount_firmware(&mut self, slot_id: &str, data: Vec<u8>) -> Result<(), CoreError> {
-        if data.is_empty() {
+        let len = data.len();
+        if len == 0 {
             return Err(CoreError::InvalidMedia(format!(
                 "firmware image for '{slot_id}' is empty"
             )));
         }
         match slot_id {
             firmware_ids::N88 => {
+                if len != 32_768 {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "invalid '{slot_id}' size {len} bytes (expected 32768 bytes)"
+                    )));
+                }
                 self.bus.byo_n88_rom = Some(data);
                 Ok(())
             }
             firmware_ids::N88_0 => {
+                if len != 8_192 {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "invalid '{slot_id}' size {len} bytes (expected 8192 bytes)"
+                    )));
+                }
                 self.bus.byo_n88_ext[0] = Some(data);
                 Ok(())
             }
             firmware_ids::N88_1 => {
+                if len != 8_192 {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "invalid '{slot_id}' size {len} bytes (expected 8192 bytes)"
+                    )));
+                }
                 self.bus.byo_n88_ext[1] = Some(data);
                 Ok(())
             }
             firmware_ids::N88_2 => {
+                if len != 8_192 {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "invalid '{slot_id}' size {len} bytes (expected 8192 bytes)"
+                    )));
+                }
                 self.bus.byo_n88_ext[2] = Some(data);
                 Ok(())
             }
             firmware_ids::N88_3 => {
+                if len != 8_192 {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "invalid '{slot_id}' size {len} bytes (expected 8192 bytes)"
+                    )));
+                }
                 self.bus.byo_n88_ext[3] = Some(data);
                 Ok(())
             }
+            firmware_ids::N80 => {
+                if len != 32_768 {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "invalid '{slot_id}' size {len} bytes (expected 32768 bytes)"
+                    )));
+                }
+                self.bus.byo_n80_rom = Some(data);
+                Ok(())
+            }
             firmware_ids::DISK => {
+                if len != 2_048 && len != 8_192 {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "invalid '{slot_id}' size {len} bytes (expected 2048 or 8192 bytes)"
+                    )));
+                }
                 self.bus.sub.mount_byo_disk_rom(data);
                 Ok(())
             }
             firmware_ids::KANJI => {
+                if len != 131_072 && len != 262_144 {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "invalid '{slot_id}' size {len} bytes (expected 131072 or 262144 bytes)"
+                    )));
+                }
                 self.bus.byo_kanji = Some(data);
+                Ok(())
+            }
+            firmware_ids::KANJI2 => {
+                if len != 131_072 {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "invalid '{slot_id}' size {len} bytes (expected 131072 bytes)"
+                    )));
+                }
+                self.bus.byo_kanji2 = Some(data);
                 Ok(())
             }
             other => Err(CoreError::InvalidState(format!(
@@ -779,8 +962,11 @@ impl Machine for Pc88Machine {
         let sched_sec: Pc88SchedulerState = reader.read_section_exact_version("SCHEDULER", 1)?;
         self.config = sched_sec.config;
         self.bus.config = sched_sec.config;
+        self.bus.hle_n88_rom[0x79D7] = hle_rom_version_byte(sched_sec.config.profile);
         self.frame_number = sched_sec.frame_number;
         self.bus.dirty_pages = [u64::MAX; 3];
+        // Immediately refresh the 640x400 video buffer to match restored VRAM/palette/CRTC state.
+        self.bus.video.render_frame(&self.bus.main_ram);
         Ok(())
     }
 

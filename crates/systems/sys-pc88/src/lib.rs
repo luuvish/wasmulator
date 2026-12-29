@@ -40,18 +40,19 @@ wasmulator_wasm_bridge::export_wasm_machine!(
 #[wasm_bindgen]
 impl WasmulatorPc88 {
     /// Selects the active NEC PC-8801 hardware profile (`"mk2sr"` / `"ma"`), boot mode
-    /// (`"v2"` / `"v1h"` / `"v1s"` / `"n"`), and 200-line CRT scanlines toggle.
+    /// (`"v2"` / `"v1h"` / `"v1s"` / `"n"`), and 200-line CRT scanlines toggle, clearing native
+    /// rewind history so stale snapshots from another hardware profile/mode are never restored.
     pub fn set_pc88_profile(&mut self, profile: &str, mode: &str, scanlines_200: bool) {
         let p = Pc88Profile::from_slug(profile).unwrap_or(Pc88Profile::Mk2Sr);
         let m = Pc88BootMode::from_slug(mode).unwrap_or(Pc88BootMode::V2);
         self.bridge_mut()
             .machine_mut()
             .set_pc88_profile(p, m, scanlines_200);
-        let _ = self.bridge_mut().memory_epoch();
+        self.bridge_mut().clear_rewind();
     }
 
-    /// Unmounts and clears an optional BYO firmware slot (`pc88-n88`, `pc88-n88-0..3`,
-    /// `pc88-disk`, `pc88-kanji`), restoring clean-room HLE / embedded `jis-font` seamlessly.
+    /// Unmounts and clears an optional BYO firmware slot (`pc88-n88`, `pc88-n88-0..3`, `pc88-n80`,
+    /// `pc88-disk`, `pc88-kanji`, `pc88-kanji2`), restoring clean-room HLE / embedded `jis-font`.
     pub fn clear_firmware(&mut self, slot_id: &str) -> Result<(), JsValue> {
         self.bridge_mut()
             .machine_mut()
@@ -59,6 +60,36 @@ impl WasmulatorPc88 {
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let _ = self.bridge_mut().memory_epoch();
         Ok(())
+    }
+
+    /// Returns the number of sub-disks inside floppy `slot_id` (`0` = Drive 1, `1` = Drive 2).
+    pub fn pc88_disk_count(&self, slot_id: u8) -> u32 {
+        self.bridge().machine().disk_count(slot_id)
+    }
+
+    /// Returns the currently selected sub-disk index in floppy `slot_id` (`0` = Drive 1, `1` = Drive 2).
+    pub fn pc88_current_disk(&self, slot_id: u8) -> u32 {
+        self.bridge().machine().current_disk(slot_id)
+    }
+
+    /// Selects sub-disk `disk_index` inside a concatenated multi-disk `.d88` on floppy `slot_id`.
+    pub fn pc88_select_disk(&mut self, slot_id: u8, disk_index: u32) -> Result<(), JsValue> {
+        self.bridge_mut()
+            .machine_mut()
+            .select_disk(slot_id, disk_index as usize)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let _ = self.bridge_mut().memory_epoch();
+        Ok(())
+    }
+
+    /// Returns a JSON array of trimmed disk titles for floppy `slot_id` (`["Disk 1", ...]`).
+    pub fn pc88_disk_names_json(&self, slot_id: u8) -> String {
+        self.bridge().machine().disk_names_json(slot_id)
+    }
+
+    /// Returns `true` when floppy `slot_id` (`0` = Drive 1, `1` = Drive 2) has unflushed writes.
+    pub fn pc88_media_slot_dirty(&self, slot_id: u8) -> bool {
+        self.bridge().machine().media_slot_dirty(slot_id)
     }
 
     /// Rewinds the mounted `.t88`/`.cmt` cassette tape back to block 0 / byte offset 0.

@@ -1723,9 +1723,19 @@ mod tests {
         let movie = bridge.stop_movie_recording().unwrap();
         assert_eq!(u16::from_le_bytes([movie[8], movie[9]]), 9);
 
-        // Stride-1 HuCard rewind steps back 1 frame cleanly.
+        // Stride-1 HuCard rewind steps back 1 frame cleanly and refreshes framebuffer dimensions!
+        assert_eq!(bridge.video_width(0), 256); // frame 4 was 256x224
         assert_eq!(bridge.rewind_frames(1).unwrap(), 3);
         assert_eq!(bridge.machine().frame, 3);
+        assert!(
+            bridge.last_frame_summary().video0_updated,
+            "stride-1 rewind must present refreshed framebuffer"
+        );
+        assert_eq!(
+            (bridge.video_width(0), bridge.video_height(0)),
+            (512, 242),
+            "video0 must reflect target rewound frame 3 (512x242), not stale forward frame 4 (256x224)"
+        );
 
         // Adaptive 4-frame stride (for 2 MiB Arcade Card) records & micro-replays accurately.
         bridge.clear_rewind();

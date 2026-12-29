@@ -1550,6 +1550,8 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         pce_turbo_ii: args.pce_turbo_ii,
         pc88_mode: args.pc88_mode.clone(),
         pc88_scanlines: args.pc88_scanlines,
+        pc88_disk_index: args.pc88_disk_index,
+        pc88_disk2_index: args.pc88_disk2_index,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -2479,10 +2481,10 @@ mod tests {
         );
         assert_eq!(machine.main_cpu().ix, 0x1234);
 
-        // Main bus read (`m0,4` reads HLE Main ROM reset vector: F3 31 F0 EF) & Main RAM R/W at $B080
+        // Main bus read (`m0,4` reads HLE Main ROM reset vector: F3 C3 A0 00) & Main RAM R/W at $B080
         assert_eq!(
             session.handle_command(&mut machine, "m0,4").unwrap(),
-            RspAction::Reply(String::from("f331f0ef"))
+            RspAction::Reply(String::from("f3c3a000"))
         );
         assert_eq!(
             session

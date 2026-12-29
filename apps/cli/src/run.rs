@@ -319,6 +319,8 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         pce_turbo_ii: args.pce_turbo_ii,
         pc88_mode: args.pc88_mode.clone(),
         pc88_scanlines: args.pc88_scanlines,
+        pc88_disk_index: args.pc88_disk_index,
+        pc88_disk2_index: args.pc88_disk2_index,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

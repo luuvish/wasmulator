@@ -247,21 +247,21 @@ impl PsgIoPorts for OpnIoBridge<'_> {
     }
 }
 
-/// NEC PC-8801 8-level priority vectored IM 2 Interrupt Controller (`$E4`, `$E6`, `$AA`).
+/// NEC PC-8801 8-level priority vectored IM 2 Interrupt Controller (`$E4`, `$E6`, `$32` bit 7).
 ///
 /// Vectors:
 /// - Level 0 (`0x00`): RXRDY (USART cassette / RS-232C)
 /// - Level 1 (`0x02`): VRTC (Vertical Retrace start)
 /// - Level 2 (`0x04`): 600 Hz Timer (`CLOCK`)
-/// - Level 4 (`0x08`): OPN / OPNA FM Timer / ADPCM IRQ (unmasked when `$AA` bit 7 == `0`)
+/// - Level 4 (`0x08`): OPN / OPNA FM Timer / ADPCM IRQ (unmasked when `$32` bit 7 == `0`)
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pc88IrqController {
     /// Port `$E4`: priority level (`bits 2..0`) + priority enable (`bit 3`: `1` = mask >= level).
     pub level_reg: u8,
     /// Port `$E6`: interrupt enable mask (`bit 0 = RXRDY, bit 1 = VRTC, bit 2 = 600 Hz`).
     pub mask_reg: u8,
-    /// Port `$AA`: sound interrupt mask (`bit 7 == 0` enables OPN/OPNA IRQ on level 4).
-    pub sound_mask_aa: u8,
+    /// Port `$32` bit 7: primary OPN/OPNA sound interrupt mask (`0` = enabled, `1` = masked).
+    pub sound_mask_32: u8,
     /// Pending latched interrupt flags (`bit 0 = RXRDY, bit 1 = VRTC, bit 2 = 600 Hz, bit 4 = OPN`).
     pub pending: u8,
     /// 600 Hz Timer cycle accumulator.
@@ -279,7 +279,7 @@ impl Pc88IrqController {
         Self {
             level_reg: 0x08, // Masked until guest configures $E4
             mask_reg: 0x00,
-            sound_mask_aa: 0x80, // Sound IRQ masked at power-on
+            sound_mask_32: 0x80, // Sound IRQ masked at power-on ($32 bit 7 = 1)
             pending: 0x00,
             timer_600hz_accum: 0,
         }
@@ -303,7 +303,7 @@ impl Pc88IrqController {
 
     #[inline]
     pub fn write_sound_mask(&mut self, val: u8) {
-        self.sound_mask_aa = val;
+        self.sound_mask_32 = val & 0x80;
         if (val & 0x80) != 0 {
             self.pending &= !(1 << 4);
         }
@@ -332,7 +332,7 @@ impl Pc88IrqController {
 
     #[inline]
     pub fn sync_opn_irq(&mut self, opn_irq_line: bool) {
-        if opn_irq_line && (self.sound_mask_aa & 0x80) == 0 {
+        if opn_irq_line && (self.sound_mask_32 & 0x80) == 0 {
             self.pending |= 1 << 4;
         } else {
             self.pending &= !(1 << 4);
@@ -429,7 +429,9 @@ pub struct Pc88Bus {
     pub hle_n88_rom: Vec<u8>,
     pub byo_n88_rom: Option<Vec<u8>>,
     pub byo_n88_ext: [Option<Vec<u8>>; 4],
+    pub byo_n80_rom: Option<Vec<u8>>,
     pub byo_kanji: Option<Vec<u8>>,
+    pub byo_kanji2: Option<Vec<u8>>,
 
     // Subsystems
     pub video: Pc88Video,
@@ -477,10 +479,12 @@ impl Pc88Bus {
             main_ram: vec![0u8; MAIN_RAM_SIZE],
             exram: vec![0u8; exram_bytes.max(EXRAM_BANK_SIZE)],
             exram_touched_mask: 0,
-            hle_n88_rom: build_hle_main_rom(),
+            hle_n88_rom: build_hle_main_rom(config.profile),
             byo_n88_rom: None,
             byo_n88_ext: [None, None, None, None],
+            byo_n80_rom: None,
             byo_kanji: None,
+            byo_kanji2: None,
             video: Pc88Video::new(config.scanlines_200, config.mode.is_15khz()),
             audio: Pc88Audio::new(config.profile),
             cassette: Pc88Cassette::new(),
@@ -521,6 +525,10 @@ impl Pc88Bus {
         }
         self.video.reset(hard, self.config.mode.is_15khz());
         self.video.scanlines_200 = self.config.scanlines_200;
+        if self.config.mode == Pc88BootMode::N {
+            // Select N-BASIC ROM (`$31` bit 2 = 1) in N-mode
+            self.video.port_31 |= 0x04;
+        }
         self.audio.reset();
         self.cassette.reset(hard);
         self.sub.reset(hard);
@@ -548,6 +556,9 @@ impl Pc88Bus {
     /// Returns `true` when using the built-in clean-room HLE N88-BASIC Main ROM.
     #[inline]
     pub const fn using_hle_main_rom(&self) -> bool {
+        if (self.video.port_31 & 0x04) != 0 && self.byo_n80_rom.is_some() {
+            return false;
+        }
         self.byo_n88_rom.is_none()
     }
 
@@ -618,14 +629,26 @@ impl Pc88Bus {
 
     // ---- Kanji ROM Level 1 ($E8..=$EB) & Level 2 ($EC..=$EF) ----
 
-    /// Looks up `(left, right)` byte pair from BYO `pc88-kanji` if mounted, else `wasmulator-jis-font`.
+    /// Looks up `(left, right)` byte pair from BYO `pc88-kanji` / `pc88-kanji2` if mounted,
+    /// else falls back to embedded `wasmulator-jis-font`.
     #[inline]
     pub fn fetch_kanji_pair(&self, level2: bool, word_addr: u16) -> (u8, u8) {
-        if let Some(byo) = self.byo_kanji.as_ref() {
-            let base = if level2 { 131_072usize } else { 0usize };
-            let off = base + usize::from(word_addr) * 2;
-            if off + 1 < byo.len() {
-                return (byo[off], byo[off + 1]);
+        let word_off = usize::from(word_addr) * 2;
+        if level2 {
+            if let Some(byo2) = self.byo_kanji2.as_ref() {
+                if word_off + 1 < byo2.len() {
+                    return (byo2[word_off], byo2[word_off + 1]);
+                }
+            }
+            if let Some(byo) = self.byo_kanji.as_ref() {
+                let off = 131_072usize + word_off;
+                if off + 1 < byo.len() {
+                    return (byo[off], byo[off + 1]);
+                }
+            }
+        } else if let Some(byo) = self.byo_kanji.as_ref() {
+            if word_off + 1 < byo.len() {
+                return (byo[word_off], byo[word_off + 1]);
             }
         }
         pc88_kanji_rom_read(level2, u32::from(word_addr))
@@ -768,9 +791,17 @@ impl Pc88Bus {
         self.catch_up_audio();
     }
 
-    /// Reads the active Main ROM byte at `$0000..=$7FFF` (honoring Ext ROM bank `$71`/`$32` and BYO overrides).
+    /// Reads the active Main ROM byte at `$0000..=$7FFF` (honoring N-BASIC `$31` bit 2,
+    /// Ext ROM bank `$71`/`$32`, open-socket `0xFF`, and BYO overrides).
     #[inline]
     fn read_main_rom(&self, addr: u16) -> u8 {
+        if (self.video.port_31 & 0x04) != 0 {
+            if let Some(n80) = self.byo_n80_rom.as_ref() {
+                if !n80.is_empty() {
+                    return n80[usize::from(addr) % n80.len()];
+                }
+            }
+        }
         if addr >= 0x6000 && (self.ext_rom_71 & 0x01) == 0 {
             let ext_idx = usize::from(self.video.port_32 & 0x03);
             if let Some(ext) = self.byo_n88_ext[ext_idx].as_ref() {
@@ -778,6 +809,8 @@ impl Pc88Bus {
                     return ext[usize::from(addr - 0x6000) % ext.len()];
                 }
             }
+            // Unpopulated 4th ROM socket reads open-bus 0xFF (never falls through to N88 Main ROM).
+            return 0xFF;
         }
         if let Some(byo) = self.byo_n88_rom.as_ref() {
             if !byo.is_empty() {
@@ -805,10 +838,16 @@ impl Pc88Bus {
         }
     }
 
-    /// Computes authentic DIP switch byte returned on `$31` read.
+    /// Computes authentic active-low DIP switch byte returned on `$31` read:
+    /// - Bit 0 = `0` (BASIC mode; `1` = Terminal mode)
+    /// - Bit 1 = `0` in N88-BASIC (`V2`/`V1H`/`V1S`), `1` in N-BASIC (`N`)
+    /// - Bits 3..2 = `11` (default RS-232C DIP SW2-3/SW2-4 OFF)
+    /// - Bit 5 = `0` when Drive 1 mounted (Disk Boot), `1` when diskless (ROM BASIC)
+    /// - Bit 6 = `1` High-Speed (`V2`, `V1H`), `0` Standard-Speed (`V1S`, `N`)
+    /// - Bit 7 = `0` V2 mode, `1` V1 / N mode
     #[inline]
     fn dip_switch_31(&self) -> u8 {
-        let mut v = 0x00u8;
+        let mut v = 0x0Cu8; // Bit 0 = 0 (BASIC mode), SW2-3/4 default OFF
         match self.config.mode {
             Pc88BootMode::V2 => {
                 // V2: bit 7 = 0 (V2), bit 6 = 1 (High-speed)
@@ -827,8 +866,6 @@ impl Pc88Bus {
                 v |= 0x82;
             }
         }
-        // Bit 2 = 80 col, Bit 3 = 25 lines; Bit 5 = 0 when Drive 1 mounted (Disk Boot)
-        v |= 0x0C;
         if !self.sub.fdc.is_disk_mounted(0) {
             v |= 0x20;
         }
@@ -840,7 +877,7 @@ impl Pc88Bus {
         match port {
             0x00..=0x0E => self.inputs.read_keyboard_port(port),
             0x21 => self.cassette.usart_read_status(),
-            0x30 => 0x3F,
+            0x30 => 0x33, // Active-low DIP SW1: bit0=1 (BASIC), bit1=1 (N88), bit2=0 (80-col), bit3=0 (25-line)
             0x31 => self.dip_switch_31(),
             0x32 => self.video.port_32,
             0x40 => {
@@ -958,7 +995,9 @@ impl BusZ80 for Pc88Bus {
             }
             0x8400..=0xBFFF => self.main_ram[usize::from(addr)],
             0xC000..=0xFFFF => {
-                if self.video.alu_mode || self.video.gvram_bank < 3 {
+                if self.video.is_alu_gvram_mapped()
+                    || (!self.video.alu_mode && self.video.gvram_bank < 3)
+                {
                     self.video.read_gvram(usize::from(addr - 0xC000))
                 } else if addr >= 0xF000 && (self.video.port_32 & 0x10) == 0 {
                     self.video.tvram[usize::from(addr - 0xF000)]
@@ -1008,13 +1047,13 @@ impl BusZ80 for Pc88Bus {
                 self.mark_main_ram_dirty(a);
             }
             0xC000..=0xFFFF => {
-                if self.video.alu_mode {
+                if self.video.is_alu_gvram_mapped() {
                     let off = usize::from(addr - 0xC000);
                     self.video.write_gvram(off, val);
                     self.mark_gvram_dirty(off);
                     self.mark_gvram_dirty(GVRAM_PLANE_SIZE + off);
                     self.mark_gvram_dirty(GVRAM_PLANE_SIZE * 2 + off);
-                } else if self.video.gvram_bank < 3 {
+                } else if !self.video.alu_mode && self.video.gvram_bank < 3 {
                     let off = usize::from(addr - 0xC000);
                     let plane = usize::from(self.video.gvram_bank);
                     self.video.write_gvram(off, val);
@@ -1057,7 +1096,9 @@ impl BusZ80 for Pc88Bus {
             }
             0x8400..=0xBFFF => self.main_ram[usize::from(addr)],
             0xC000..=0xFFFF => {
-                if self.video.alu_mode || self.video.gvram_bank < 3 {
+                if self.video.is_alu_gvram_mapped()
+                    || (!self.video.alu_mode && self.video.gvram_bank < 3)
+                {
                     self.video.peek_gvram(usize::from(addr - 0xC000))
                 } else if addr >= 0xF000 && (self.video.port_32 & 0x10) == 0 {
                     self.video.tvram[usize::from(addr - 0xF000)]
@@ -1078,7 +1119,7 @@ impl BusZ80 for Pc88Bus {
             0x20 => self.cassette.usart_read_data(),
             0x21 => self.cassette.usart_read_status(),
             // DIP switches & System Control readback
-            0x30 => 0x3F,
+            0x30 => 0x33, // Active-low DIP SW1: bit0=1 (BASIC), bit1=1 (N88), bit2=0 (80-col), bit3=0 (25-line)
             0x31 => self.dip_switch_31(),
             0x32 => self.video.port_32,
             // System Status / VRTC / CRT 15/24 kHz
@@ -1170,11 +1211,15 @@ impl BusZ80 for Pc88Bus {
             0x31 => {
                 self.video.port_31 = val;
             }
-            // System Control 3 ($32: Ext ROM sel 1..0, TVRAM bit 4, ALU bit 6, Analog Palette bit 7)
+            // System Control 3 ($32: Ext ROM sel 1..0, TVRAM bit 4, Analog Palette bit 5,
+            // ALU bit 6, Primary OPN/OPNA INT4 Sound IRQ Mask bit 7 [0=enabled, 1=masked])
             0x32 => {
+                self.catch_up_audio();
                 self.video.port_32 = val;
+                self.video.analog_palette = (val & 0x20) != 0;
                 self.video.alu_mode = (val & 0x40) != 0;
-                self.video.analog_palette = (val & 0x80) != 0;
+                self.irq.write_sound_mask(val);
+                self.irq.sync_opn_irq(self.audio.irq_pending());
             }
             // Hardware ALU Registers ($34 ALU1, $35 ALU2)
             0x34 => {
@@ -1227,19 +1272,19 @@ impl BusZ80 for Pc88Bus {
             0x5C => self.video.gvram_bank = 0,
             0x5D => self.video.gvram_bank = 1,
             0x5E => self.video.gvram_bank = 2,
-            0x5F => self.video.gvram_bank = 3,
+            0x5F => {
+                self.video.gvram_bank = 3;
+                // Ensure OUT ($5F) always returns Main RAM cleanly at $C000..=$FFFF.
+                self.video.alu.alu2 &= !0x80;
+            }
             // μPD8257 DMAC ($60..=$68)
             0x60..=0x68 => self.video.dmac.write_port(p - 0x60, val),
             // Text Window Offset ($70), Ext ROM Bank ($71), Text Window Increment ($78)
             0x70 => self.text_window_70 = val,
             0x71 => self.ext_rom_71 = val,
             0x78 => self.text_window_70 = self.text_window_70.wrapping_add(1),
-            // Sound Interrupt Mask ($AA bit 7: 0 = enabled, 1 = masked)
-            0xAA => {
-                self.catch_up_audio();
-                self.irq.write_sound_mask(val);
-                self.irq.sync_opn_irq(self.audio.irq_pending());
-            }
+            // Secondary Sound Board II Mask ($AA — primary OPN/OPNA INT4 is masked by $32 bit 7)
+            0xAA => {}
             // Expanded RAM Control ($E2) & Bank Select ($E3)
             0xE2 => self.exram_ctrl_e2 = val,
             0xE3 => self.exram_bank_e3 = val & 0x0F,

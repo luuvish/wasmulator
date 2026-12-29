@@ -628,11 +628,10 @@ impl RewindBuffer {
             }
         }
 
-        // When the host requests 3D `WGP1` commands and we landed directly on a keyframe boundary
-        // (empty `tail_inputs`), step back one preceding keyframe window so the final frame runs
-        // through `machine.run_frame` and emits fresh `WGP1` + 2D pixels for the exact landed frame.
-        if gpu_commands.is_some()
-            && self.tail_inputs.is_empty()
+        // When we landed directly on a keyframe boundary (empty `tail_inputs`), step back one
+        // preceding keyframe window so the final frame runs through `machine.run_frame` and
+        // populates `video` (and fresh `WGP1` commands for 3D systems) with the exact landed frame.
+        if self.tail_inputs.is_empty()
             && self.keyframes.len() > 1
             && self
                 .keyframes
@@ -2139,5 +2138,108 @@ mod tests {
             assert_eq!(landed, expected as u64);
             assert_eq!(arcade.snapshot(), branch_history[expected]);
         }
+    }
+
+    #[test]
+    fn stride_1_rewind_refreshes_2d_framebuffer_to_target_frame() {
+        use wasmulator_core_api::{InterlaceField, PixelFormat};
+
+        struct PixelFrameMachine {
+            frame: u64,
+        }
+
+        impl Machine for PixelFrameMachine {
+            fn descriptor(&self) -> &'static SystemDescriptor {
+                &TEST_DESC
+            }
+            fn reset(&mut self, _: ResetKind) {
+                self.frame = 0;
+            }
+            fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+                self.frame += 1;
+                if ctx.present_video {
+                    if let Some(surface) = ctx.video.surface_mut(0, 4, 4, PixelFormat::Rgba8888) {
+                        surface.pixels.fill((self.frame & 0xFF) as u8);
+                    }
+                    ctx.video
+                        .present(0, 4, 4, PixelFormat::Rgba8888, InterlaceField::Progressive);
+                }
+                Ok(FrameStats {
+                    frame_number: self.frame,
+                    video_updated: ctx.present_video,
+                    ..FrameStats::default()
+                })
+            }
+            fn step_cycles(
+                &mut self,
+                _: u32,
+                _: &mut FrameContext<'_>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn step_instruction(
+                &mut self,
+                _: &mut FrameContext<'_>,
+                _: Option<&mut dyn DebugProbe>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+                writer.write_section_bytes("F", 1, &self.frame.to_le_bytes())?;
+                Ok(())
+            }
+            fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+                let (_, raw) = reader.read_section_bytes("F")?;
+                self.frame = u64::from_le_bytes(raw.try_into().unwrap());
+                Ok(())
+            }
+            fn take_dirty_pages(&mut self, out: &mut [u64]) {
+                out.fill(0);
+            }
+            fn sync_cheats(&mut self, _: &CheatTable) {}
+            fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let mut machine = PixelFrameMachine { frame: 0 };
+        let mut rewind = RewindBuffer::new(RewindConfig {
+            enabled: true,
+            stride: 1,
+            max_bytes: 1024 * 1024,
+            schema_version: 1,
+        });
+        let mut fb = OwnedFramebuffer::new_single(4, 4);
+        let mut audio = NullAudioSink::new();
+
+        for f in 1..=20u64 {
+            let input = InputFrame::neutral();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            machine.run_frame(&mut ctx).unwrap();
+            rewind.record_machine_frame(&mut machine, f, input).unwrap();
+        }
+        assert_eq!(fb.buffer(0).unwrap()[0], 20);
+
+        // Rewind 5 frames (20 -> 15): framebuffer must refresh to frame 15, NOT stay stale on 20!
+        let landed = rewind.rewind_frames(5, &mut machine, &mut fb).unwrap();
+        assert_eq!(landed, 15);
+        assert_eq!(machine.frame, 15);
+        assert_eq!(
+            fb.buffer(0).unwrap()[0],
+            15,
+            "stride-1 rewind_frames must refresh VideoSink framebuffer to target frame 15"
+        );
+        assert!(fb.meta(0).unwrap().presented);
+
+        // Step backward 1 more frame (15 -> 14): framebuffer updates to frame 14 cleanly.
+        let landed2 = rewind.rewind_one_frame(&mut machine, &mut fb).unwrap();
+        assert_eq!(landed2, 14);
+        assert_eq!(fb.buffer(0).unwrap()[0], 14);
     }
 }

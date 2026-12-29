@@ -53,8 +53,9 @@ fn ank_ascii_katakana_and_semigraphics_coverage() {
         );
     }
 
-    // All PC-88/PC-98 box-drawing & semigraphics 0x80..=0x9F and 0xE0..=0xFF
-    for code in (0x80..=0x9F).chain(0xE0..=0xFF) {
+    // All PC-88/PC-98 box-drawing & semigraphics 0x80..=0x9F and 0xE0..=0xFE
+    // (0xFF is intentionally blank to match real PC-8801 CG-ROM line-terminator glyph)
+    for code in (0x80..=0x9F).chain(0xE0..=0xFE) {
         assert!(
             is_non_blank(&ank_8x8(code)),
             "ank_8x8 semigraphic 0x{code:02X} blank"
@@ -64,6 +65,8 @@ fn ank_ascii_katakana_and_semigraphics_coverage() {
             "ank_8x16 semigraphic 0x{code:02X} blank"
         );
     }
+    assert_eq!(ank_8x8(0xFF), [0u8; 8], "ank_8x8[0xFF] must be blank");
+    assert_eq!(ank_8x16(0xFF), [0u8; 16], "ank_8x16[0xFF] must be blank");
 
     // Row accessors match array accessors
     for code in 0u8..=255 {

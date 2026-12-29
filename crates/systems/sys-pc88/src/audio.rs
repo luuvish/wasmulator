@@ -63,7 +63,20 @@ impl AudioSink for CountingAudioSink<'_> {
         self.frames_written = self
             .frames_written
             .saturating_add((samples.len() / 2) as u32);
-        self.inner.push_stereo_f32(samples);
+        // Zero-allocation post-resampler safety clamp so windowed-Sinc overshoot never exceeds
+        // [-1.0, 1.0] or emits non-finite values.
+        let mut clamped = [0.0f32; 256];
+        for chunk in samples.chunks(clamped.len()) {
+            let n = chunk.len();
+            for (dst, &s) in clamped[..n].iter_mut().zip(chunk.iter()) {
+                *dst = if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            self.inner.push_stereo_f32(&clamped[..n]);
+        }
     }
 }
 
