@@ -10,6 +10,7 @@ import {
   GBA_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
+  PC88_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   type CassetteStatus,
@@ -20,6 +21,9 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type Pc88BootMode,
+  type Pc88MachineProfile,
+  type Pc88RuntimeConfig,
   type PsxControllerMode,
   type PsxRegion,
   type SnesRegion,
@@ -36,6 +40,7 @@ import {
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
+  formatPc88FirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
   formatSnesDspFirmwareStatus,
@@ -68,6 +73,7 @@ export interface StoragePanelState {
   gbProfile?: GbHardwareProfile | null;
   psxRegion?: PsxRegion | null;
   psxControllerMode?: PsxControllerMode | null;
+  pc88Config?: Pc88RuntimeConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -109,6 +115,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     gbProfile: null,
     psxRegion: null,
     psxControllerMode: null,
+    pc88Config: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -137,6 +144,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isGba = this.state.systemSlug === "gba";
     const isGb = this.state.systemSlug === "gb";
     const isPsx = this.state.systemSlug === "psx";
+    const isPc88 = this.state.systemSlug === "pc88";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -154,6 +162,9 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const psxFwStatus = isPsx
       ? formatPsxFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const pc88FwStatus = isPc88
+      ? formatPc88FirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -373,6 +384,38 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const pc88ProfileVal = this.state.pc88Config?.profile ?? "mk2sr";
+    const pc88ModeVal = this.state.pc88Config?.mode ?? "v2";
+    const pc88ConfigHtml =
+      isPc88 && pc88FwStatus
+        ? `
+          <div class="wmul-port-card" data-el="pc88-config-card">
+            <h4>PC-8801 Machine Profile &amp; HLE BIOS</h4>
+            <div class="wmul-field">
+              <label for="wmul-pc88-storage-profile">Hardware Model</label>
+              <select id="wmul-pc88-storage-profile" class="wmul-select" data-el="pc88-storage-profile">
+                <option value="mk2sr" ${pc88ProfileVal === "mk2sr" ? "selected" : ""}>PC-8801mkII SR (4 MHz · YM2203 OPN)</option>
+                <option value="ma" ${pc88ProfileVal === "ma" ? "selected" : ""}>PC-8801MA (8 MHz · YM2608 OPNA Sound Board II)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-pc88-storage-mode">Boot Mode</label>
+              <select id="wmul-pc88-storage-mode" class="wmul-select" data-el="pc88-storage-mode">
+                <option value="v2" ${pc88ModeVal === "v2" ? "selected" : ""}>V2 (SR Analog 512-Color · 55.42 Hz)</option>
+                <option value="v1h" ${pc88ModeVal === "v1h" ? "selected" : ""}>V1H (High-Speed 8801 · 55.42 Hz)</option>
+                <option value="v1s" ${pc88ModeVal === "v1s" ? "selected" : ""}>V1S (Standard 4 MHz · 55.42 Hz)</option>
+                <option value="n" ${pc88ModeVal === "n" ? "selected" : ""}>N (15 kHz 200-Line · 60.05 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${pc88FwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="pc88-hle-badge" role="status">
+              ${escapeHtml(pc88FwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(pc88FwStatus.noticeText)}</p>
+            <p class="wmul-hint">Dual 5.25&quot; Floppy Drives (<code>.d88</code> / <code>.d77</code> / <code>.dsk</code>) support mid-game hot-swap &amp; debounced OPFS persistence; <code>.t88</code> / <code>.cmt</code> cassette tapes load in Slot 2.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -417,8 +460,11 @@ export class WmulStoragePanelElement extends HTMLElement {
                       ).join("")}
                     </select>`
                   : "";
+              const isCassetteSlot =
+                (isMsx && slot.slotId === MSX_MEDIA_SLOT.CASSETTE) ||
+                (isPc88 && slot.slotId === PC88_MEDIA_SLOT.CASSETTE);
               const casControls =
-                isMsx && slot.slotId === MSX_MEDIA_SLOT.CASSETTE && casStatus?.loaded
+                isCassetteSlot && casStatus?.loaded
                   ? `
                     <div class="wmul-cas-bar" data-el="cassette-controls">
                       <span class="wmul-hint">
@@ -428,7 +474,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                       </span>
                       <div class="wmul-row">
                         <button type="button" class="wmul-btn" data-cas-action="rewind" title="Rewind cassette to start">Rewind</button>
-                        <button type="button" class="wmul-btn" data-cas-action="fast-forward" title="Advance to next .cas block">FF</button>
+                        <button type="button" class="wmul-btn" data-cas-action="fast-forward" title="Advance to next tape block">FF</button>
                         ${casBlockSelect}
                       </div>
                     </div>
@@ -563,6 +609,16 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const pc88FwNoticeHtml =
+      isPc88 && pc88FwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${pc88FwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="pc88-fw-hle-notice" role="status">
+            ${escapeHtml(pc88FwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(pc88FwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -606,6 +662,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${gbaConfigHtml}
         ${gbConfigHtml}
         ${psxConfigHtml}
+        ${pc88ConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -642,6 +699,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${gbaFwNoticeHtml}
         ${gbFwNoticeHtml}
         ${psxFwNoticeHtml}
+        ${pc88FwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -697,6 +755,19 @@ export class WmulStoragePanelElement extends HTMLElement {
       this.emit("wmul:psx-disc-swap", { file });
       input.value = "";
     });
+
+    const pc88ProfSel = this.querySelector<HTMLSelectElement>('[data-el="pc88-storage-profile"]');
+    const pc88ModeSel = this.querySelector<HTMLSelectElement>('[data-el="pc88-storage-mode"]');
+    const emitPc88StorageProfile = (): void => {
+      if (!pc88ProfSel || !pc88ModeSel) return;
+      this.emit("wmul:pc88-profile-change", {
+        profile: pc88ProfSel.value as Pc88MachineProfile,
+        mode: pc88ModeSel.value as Pc88BootMode,
+        scanlines200: this.state.pc88Config?.scanlines200 ?? false,
+      });
+    };
+    pc88ProfSel?.addEventListener("change", emitPc88StorageProfile);
+    pc88ModeSel?.addEventListener("change", emitPc88StorageProfile);
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {
       this.emit("wmul:flush-saves");

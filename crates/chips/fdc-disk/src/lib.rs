@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! Clean-room Floppy Disk Controller chip crate (`WD2793` and `TC8566AF`) for wasmulator.
+//! Clean-room Floppy Disk Controller chip crate (`WD2793`, `TC8566AF`, and standalone
+//! `NEC uPD765A` / `Intel 8272A`) plus writable `.d88`/`.d77` container support for wasmulator.
 //!
-//! Designed for MSX1/MSX2/MSX2+ disk interfaces with `#![no_std]` (`extern crate alloc`),
-//! `#![forbid(unsafe_code)]`, zero heap allocation in hot register/byte-transfer loops,
-//! raw `.dsk` BPB/length geometry detection backed by `wasmulator_core_api::BlockStorage`,
-//! 2-drive mount/eject/hot-swap + dirty/flush persistence, and deterministic `serde` SaveStates.
+//! Designed for MSX1/MSX2/MSX2+, NEC PC-8801, Sharp X68000, and NEC PC-9801 disk interfaces
+//! with `#![no_std]` (`extern crate alloc`), `#![forbid(unsafe_code)]`, zero heap allocation in
+//! hot register/byte-transfer loops, raw `.dsk`/`.xdf` and writable `.d88`/`.d77` images backed
+//! by `wasmulator_core_api::BlockStorage`, multi-drive mount/eject/hot-swap + dirty/flush
+//! persistence, and deterministic `serde` SaveStates.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -12,8 +14,10 @@
 extern crate alloc;
 
 pub mod crc;
+pub mod d88;
 pub mod disk;
 pub mod tc8566;
+pub mod upd765;
 pub mod wd2793;
 
 use alloc::boxed::Box;
@@ -21,11 +25,21 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::BlockStorage;
 
+pub use d88::{
+    D88Disk, D88Error, D88Image, D88MediaType, D88Sector, D88Track, D88_DENSITY_FM, D88_DENSITY_HD,
+    D88_DENSITY_MFM, D88_HEADER_SIZE, D88_MAX_TRACKS, D88_SECTOR_HEADER_SIZE,
+    D88_WRITE_PROTECT_FLAG,
+};
 pub use disk::{
     DiskError, DiskGeometry, DriveSnapshot, FloppyDrive, FloppyDriveSet, MAX_DRIVES,
     MAX_PHYSICAL_TRACK, MAX_SECTOR_SIZE, STANDARD_SECTOR_SIZE,
 };
 pub use tc8566::{Tc8566, Tc8566BusLayout, Tc8566Snapshot};
+pub use upd765::{
+    Upd765, Upd765DriveSnapshot, Upd765Error, Upd765MediaKind, Upd765Snapshot, GEOM_2HD_77X15,
+    GEOM_2HD_80X15, GEOM_PC88_2DD_640K, GEOM_PC88_2D_320K, GEOM_XDF_2HD_1250K, MAX_UPD765_DRIVES,
+    MAX_UPD765_SECTOR_SIZE, UPD765_DEFAULT_CLOCK_HZ,
+};
 pub use wd2793::{
     MotorState, Wd2793, Wd2793BusLayout, Wd2793Snapshot, DEFAULT_CLOCK_HZ, MAX_TRACK_BYTES,
     TRACK_BYTES,

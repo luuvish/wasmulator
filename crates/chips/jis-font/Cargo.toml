@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+[workspace]
+
+[package]
+name = "wasmulator-jis-font"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["wasmulator contributors"]
+description = "Clean-room embedded permissive 16x16 JIS X 0208 Kanji & 8x8/8x16 ANK bitmap font crate for wasmulator"
+
+[dependencies]

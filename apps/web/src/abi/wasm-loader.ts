@@ -12,11 +12,17 @@ import {
 } from "../renderer/calibration.js";
 import { validateGbBootRomBytes, validatePsxBiosBytes } from "../storage/opfs-store.js";
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
-import { createSystemDescriptor, MockCore, msxProfileDisplayName } from "./mock-core.js";
+import {
+  createSystemDescriptor,
+  MockCore,
+  msxProfileDisplayName,
+  pc88ProfileDisplayName,
+} from "./mock-core.js";
 import {
   createZeroRumbleState,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PSX_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
@@ -24,6 +30,8 @@ import {
   GBA_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   normalizeRumbleState,
+  PC88_FPS_15KHZ,
+  PC88_FPS_24KHZ,
   PSP_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
   PSX_NTSC_FPS,
@@ -50,6 +58,9 @@ import {
   type MsxProfileConfig,
   type MsxRegion,
   type Nds3dScale,
+  type Pc88BootMode,
+  type Pc88MachineProfile,
+  type Pc88RuntimeConfig,
   type Psp3dScale,
   type PspUtilityDialogRequest,
   type PspUtilityDialogResponse,
@@ -130,6 +141,7 @@ export interface WasmBridgeMachineInstance {
   set_palette?(rgb192: Uint8Array): void;
   set_region?(region: string): void;
   set_msx_profile?(profile: string, region: string): void;
+  set_pc88_profile?(profile: string, mode: string, scanlines200: boolean): void;
   set_expansion_audio?(msxAudio: boolean, moonsound: boolean): void;
   set_snes_video_options?(pseudoHiresBlend: boolean, deinterlace: string): void;
   set_snes_mouse_port?(port: number): void;
@@ -232,7 +244,13 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "gba-bios" ||
     key === "gb-boot" ||
     key === "gbc-boot" ||
-    key === "psx-bios"
+    key === "psx-bios" ||
+    key === "pc88-n88" ||
+    key === "pc88-n88-0" ||
+    key === "pc88-n88-1" ||
+    key === "pc88-n88-2" ||
+    key === "pc88-n88-3" ||
+    key === "pc88-disk"
   ) {
     return "bios";
   }
@@ -430,6 +448,7 @@ export class WasmHybridCore implements CoreInstance {
   private psxRegion: PsxRegion = "auto";
   private psxVideoOptions: PsxVideoOptions = { ...DEFAULT_PSX_VIDEO_OPTIONS };
   private psxControllerMode: PsxControllerMode = "dualshock";
+  private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -843,6 +862,35 @@ export class WasmHybridCore implements CoreInstance {
 
   getPsxControllerMode(): PsxControllerMode {
     return this.psxControllerMode;
+  }
+
+  setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
+    const normProfile: Pc88MachineProfile = profile === "ma" ? "ma" : "mk2sr";
+    const normMode: Pc88BootMode =
+      mode === "v1h" || mode === "v1s" || mode === "n" ? mode : "v2";
+    const normScanlines = Boolean(scanlines200);
+    this.pc88Config = {
+      profile: normProfile,
+      mode: normMode,
+      scanlines200: normScanlines,
+    };
+    if (this.bridge.set_pc88_profile) {
+      this.bridge.set_pc88_profile(normProfile, normMode, normScanlines);
+      this.refreshLinearMemoryViews(true);
+    }
+    if (this.descriptor.slug === "pc88") {
+      const fps = normMode === "n" ? PC88_FPS_15KHZ : PC88_FPS_24KHZ;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: pc88ProfileDisplayName(normProfile),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getPc88Config(): Pc88RuntimeConfig {
+    return { ...this.pc88Config };
   }
 
   swapPsxDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
@@ -1266,6 +1314,7 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   gba: "WasmulatorGba",
   gb: "WasmulatorGb",
   psx: "WasmulatorPsx",
+  pc88: "WasmulatorPc88",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

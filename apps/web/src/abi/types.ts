@@ -10,9 +10,19 @@ export const enum SystemId {
   Gba = 6,
   Gb = 7,
   Psx = 8,
+  Pc88 = 10,
 }
 
-export type SystemSlug = "nes" | "msx" | "snes" | "nds" | "psp" | "gba" | "gb" | "psx";
+export type SystemSlug =
+  | "nes"
+  | "msx"
+  | "snes"
+  | "nds"
+  | "psp"
+  | "gba"
+  | "gb"
+  | "psx"
+  | "pc88";
 
 export type ResetKind = "soft" | "hard";
 
@@ -371,6 +381,53 @@ export const PSX_PAL_FPS = {
   den: 1,
 } as const;
 
+export const PC88_DISPLAY_WIDTH = 640;
+export const PC88_DISPLAY_HEIGHT = 400;
+
+/** Native 24 kHz 400-line mode refresh rate (`55.42 Hz`). */
+export const PC88_FPS_24KHZ = {
+  num: 5542,
+  den: 100,
+} as const;
+
+/** Native 15 kHz 200-line mode refresh rate (`60.05 Hz`). */
+export const PC88_FPS_15KHZ = {
+  num: 6005,
+  den: 100,
+} as const;
+
+export const PC88_MEDIA_SLOT = {
+  DRIVE_1: 0,
+  DRIVE_2: 1,
+  CASSETTE: 2,
+} as const;
+
+export const PC88_FIRMWARE_KEYS = [
+  "pc88-n88",
+  "pc88-n88-0",
+  "pc88-n88-1",
+  "pc88-n88-2",
+  "pc88-n88-3",
+  "pc88-disk",
+  "pc88-kanji",
+] as const;
+
+export type Pc88MachineProfile = "mk2sr" | "ma";
+
+export type Pc88BootMode = "v2" | "v1h" | "v1s" | "n";
+
+export interface Pc88RuntimeConfig {
+  readonly profile: Pc88MachineProfile;
+  readonly mode: Pc88BootMode;
+  readonly scanlines200: boolean;
+}
+
+export const DEFAULT_PC88_RUNTIME_CONFIG: Pc88RuntimeConfig = {
+  profile: "mk2sr",
+  mode: "v2",
+  scanlines200: false,
+};
+
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -686,6 +743,8 @@ export interface CoreInstance {
   getPsxVideoOptions?(): PsxVideoOptions;
   setPsxControllerMode?(mode: PsxControllerMode): void;
   getPsxControllerMode?(): PsxControllerMode;
+  setPc88Profile?(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void;
+  getPc88Config?(): Pc88RuntimeConfig;
   swapPsxDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
   swapPsxHostDisc?(name: string, handle: number, totalSize: number): boolean;
   mountHostMedia?(
@@ -731,6 +790,7 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "gba",
   "gb",
   "psx",
+  "pc88",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -751,6 +811,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "gb";
     case SystemId.Psx:
       return "psx";
+    case SystemId.Pc88:
+      return "pc88";
   }
 }
 
@@ -772,6 +834,8 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Gb;
     case "psx":
       return SystemId.Psx;
+    case "pc88":
+      return SystemId.Pc88;
   }
 }
 
@@ -909,6 +973,14 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   }
   if (lower.endsWith(".gba")) return "gba";
   if (lower.endsWith(".gb") || lower.endsWith(".gbc")) return "gb";
+  if (
+    lower.endsWith(".d88") ||
+    lower.endsWith(".d77") ||
+    lower.endsWith(".t88") ||
+    lower.endsWith(".cmt")
+  ) {
+    return "pc88";
+  }
   return null;
 }
 
@@ -991,6 +1063,21 @@ export function detectMediaSlotForFilename(
       return PSX_MEDIA_SLOT.MC0;
     }
     return PSX_MEDIA_SLOT.DISC;
+  }
+  if (slug === "pc88") {
+    if (lower.endsWith(".t88") || lower.endsWith(".cmt")) {
+      return PC88_MEDIA_SLOT.CASSETTE;
+    }
+    if (lower.endsWith(".d88") || lower.endsWith(".d77") || lower.endsWith(".dsk")) {
+      if (
+        occupiedSlots?.has(PC88_MEDIA_SLOT.DRIVE_1) &&
+        !occupiedSlots.has(PC88_MEDIA_SLOT.DRIVE_2)
+      ) {
+        return PC88_MEDIA_SLOT.DRIVE_2;
+      }
+      return PC88_MEDIA_SLOT.DRIVE_1;
+    }
+    return PC88_MEDIA_SLOT.DRIVE_1;
   }
   return 0;
 }

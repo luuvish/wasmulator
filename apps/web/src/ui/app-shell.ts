@@ -12,6 +12,7 @@ import {
   GBA_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
+  PC88_MEDIA_SLOT,
   PSP_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
@@ -30,6 +31,9 @@ import {
   type MsxRegion,
   type Nds3dScale,
   type NdsRuntimeConfig,
+  type Pc88BootMode,
+  type Pc88MachineProfile,
+  type Pc88RuntimeConfig,
   type Psp3dScale,
   type PspRuntimeConfig,
   type PspUtilityDialogResponse,
@@ -104,6 +108,7 @@ import {
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
+  formatPc88FirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
   formatSnesDspFirmwareStatus,
@@ -118,6 +123,8 @@ import {
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
+  PC88_CONFIG_STORAGE_KEY,
+  PC88_HLE_DEFAULT_BADGE,
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
   pspBatterySaveFilename,
@@ -129,6 +136,7 @@ import {
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
+  resolvePc88RuntimeConfig,
   resolvePspRuntimeConfig,
   resolvePsxRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
@@ -139,6 +147,7 @@ import {
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   type GlobalShortcutAction,
+  type Pc88FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
 } from "./shell-policy.js";
 import { ToastManager } from "./toast.js";
@@ -147,6 +156,7 @@ export {
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
+  formatPc88FirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
   formatSnesDspFirmwareStatus,
@@ -161,6 +171,8 @@ export {
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
+  PC88_CONFIG_STORAGE_KEY,
+  PC88_HLE_DEFAULT_BADGE,
   PSP_CONFIG_STORAGE_KEY,
   PSP_HLE_DEFAULT_BADGE,
   pspBatterySaveFilename,
@@ -172,6 +184,7 @@ export {
   resolveGlobalShortcut,
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
+  resolvePc88RuntimeConfig,
   resolvePspRuntimeConfig,
   resolvePsxRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
@@ -182,6 +195,7 @@ export {
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   type GlobalShortcutAction,
+  type Pc88FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
 };
 
@@ -249,6 +263,7 @@ export class WasmulatorApp {
   private gbaConfig: GbaRuntimeConfig = resolveGbaRuntimeConfig(null);
   private gbConfig: GbRuntimeConfig = resolveGbRuntimeConfig(null);
   private psxConfig: PsxRuntimeConfig = resolvePsxRuntimeConfig(null);
+  private pc88Config: Pc88RuntimeConfig = resolvePc88RuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -344,6 +359,10 @@ export class WasmulatorApp {
     if (savedPsxConfig) {
       this.psxConfig = resolvePsxRuntimeConfig(savedPsxConfig);
     }
+    const savedPc88Config = await this.opfs.loadJson<Pc88RuntimeConfig>(PC88_CONFIG_STORAGE_KEY);
+    if (savedPc88Config) {
+      this.pc88Config = resolvePc88RuntimeConfig(savedPc88Config);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -407,6 +426,9 @@ export class WasmulatorApp {
         }
         if (ev.psxConfig && this.systemSlug !== "psx") {
           this.psxConfig = resolvePsxRuntimeConfig(ev.psxConfig);
+        }
+        if (ev.pc88Config && this.systemSlug !== "pc88") {
+          this.pc88Config = resolvePc88RuntimeConfig(ev.pc88Config);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -488,6 +510,29 @@ export class WasmulatorApp {
           msxAudio: Boolean(cfg.msxAudio),
           moonsound: Boolean(cfg.moonsound),
         };
+        void this.refreshStoragePanel();
+      },
+      onPc88ProfileUpdated: (ev) => {
+        this.pc88Config = {
+          profile: ev.profile,
+          mode: ev.mode,
+          scanlines200: ev.scanlines200,
+        };
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          pc88Config: this.pc88Config,
+        });
         void this.refreshStoragePanel();
       },
       onSnesRegionUpdated: (ev) => {
@@ -798,10 +843,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PC-8801) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.d88,.d77,.t88,.cmt" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -892,9 +937,10 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:toggle-kbd-capture", () => {
       const next = !this.input.isKeyboardCaptured();
       this.input.setKeyboardCapture(next);
+      const targetName = this.systemSlug === "pc88" ? "PC-8801" : "MSX";
       this.toast.show(
         next
-          ? "Keyboard Capture ON — typing routed to MSX matrix (press Esc to release)."
+          ? `Keyboard Capture ON — typing routed to ${targetName} matrix (press Esc to release).`
           : "Keyboard Capture OFF.",
         "info",
         2600,
@@ -1265,6 +1311,33 @@ export class WasmulatorApp {
       this.currentFile = file;
       this.workerClient?.swapPsxDiscFile(file);
     });
+    this.root.addEventListener("wmul:pc88-profile-change", (ev) => {
+      const { profile, mode, scanlines200 } = (
+        ev as CustomEvent<{
+          profile: Pc88MachineProfile;
+          mode: Pc88BootMode;
+          scanlines200: boolean;
+        }>
+      ).detail;
+      this.pc88Config = resolvePc88RuntimeConfig({ profile, mode, scanlines200 });
+      void this.opfs.saveJson(PC88_CONFIG_STORAGE_KEY, this.pc88Config);
+      this.workerClient?.setPc88Profile(
+        this.pc88Config.profile,
+        this.pc88Config.mode,
+        this.pc88Config.scanlines200,
+      );
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        pc88Config: this.pc88Config,
+      });
+      void this.refreshStoragePanel();
+      const label = this.pc88Config.profile === "ma" ? "PC-8801MA" : "PC-8801mkII SR";
+      this.toast.show(
+        `${label} · ${this.pc88Config.mode.toUpperCase()} mode${this.pc88Config.scanlines200 ? " · 200-line scanlines ON" : ""}.`,
+        "info",
+        2400,
+      );
+    });
     this.root.addEventListener("wmul:auto-frameskip-change", (ev) => {
       const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail.enabled;
       this.pacer.updateConfig({ autoFrameskip: enabled });
@@ -1340,9 +1413,10 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:kbd-capture-toggle", (ev) => {
       const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
       this.input.setKeyboardCapture(enabled);
+      const targetName = this.systemSlug === "pc88" ? "PC-8801" : "MSX";
       this.toast.show(
         enabled
-          ? "Keyboard Capture ON — typing routed to MSX matrix (press Esc to release)."
+          ? `Keyboard Capture ON — typing routed to ${targetName} matrix (press Esc to release).`
           : "Keyboard Capture OFF.",
         "info",
         2600,
@@ -1643,7 +1717,10 @@ export class WasmulatorApp {
       this.mountedSlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
       this.dirtyFloppySlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
     }
-    if (slotId === MSX_MEDIA_SLOT.CASSETTE) {
+    if (
+      (this.systemSlug === "msx" && slotId === MSX_MEDIA_SLOT.CASSETTE) ||
+      (this.systemSlug === "pc88" && slotId === PC88_MEDIA_SLOT.CASSETTE)
+    ) {
       this.cassetteStatus = null;
     }
     this.hasMountedMedia =
@@ -1720,6 +1797,8 @@ export class WasmulatorApp {
           ? `${baseStem}.sav`
           : isPsxMc
             ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
+          : this.systemSlug === "pc88"
+            ? `pc88-drive${slotId + 1}.d88`
           : `msx-slot${slotId}.dsk`);
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
@@ -2282,6 +2361,7 @@ export class WasmulatorApp {
       gbConfig: this.gbConfig,
       psxRegion: this.psxConfig.region,
       psxVideoOptions: this.psxConfig.videoOptions,
+      pc88Config: this.pc88Config,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -2385,6 +2465,12 @@ export class WasmulatorApp {
           });
         }
       }
+    } else if (descriptor.slug === "pc88") {
+      this.workerClient?.setPc88Profile(
+        this.pc88Config.profile,
+        this.pc88Config.mode,
+        this.pc88Config.scanlines200,
+      );
     }
 
     await this.refreshStoragePanel();
@@ -2493,6 +2579,7 @@ export class WasmulatorApp {
       gbConfig: this.gbConfig,
       psxRegion: this.psxConfig.region,
       psxVideoOptions: this.psxConfig.videoOptions,
+      pc88Config: this.pc88Config,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.cheatPanelEl.setSystemSlug(descriptor.slug);
@@ -2582,6 +2669,7 @@ export class WasmulatorApp {
       gbProfile: this.systemSlug === "gb" ? this.gbConfig.hardwareProfile : null,
       psxRegion: this.systemSlug === "psx" ? this.psxConfig.region : null,
       psxControllerMode: this.systemSlug === "psx" ? this.psxConfig.controllerMode : null,
+      pc88Config: this.systemSlug === "pc88" ? this.pc88Config : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -2683,6 +2771,9 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "psx") {
           promptEl.textContent =
             "Drop a .cue / .chd / .iso / .bin / .psexe disc image here or click Open ROM";
+        } else if (this.systemSlug === "pc88") {
+          promptEl.textContent =
+            "Drop a .d88 / .d77 / .t88 / .cmt file here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;

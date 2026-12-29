@@ -21,6 +21,9 @@ import {
   type MsxRegion,
   type Nds3dScale,
   type NdsRuntimeConfig,
+  type Pc88BootMode,
+  type Pc88MachineProfile,
+  type Pc88RuntimeConfig,
   type Psp3dScale,
   type PspMpegPrefetchStats,
   type PspRuntimeConfig,
@@ -95,6 +98,7 @@ export interface WorkerReadyEvent {
   readonly gbaConfig?: GbaRuntimeConfig;
   readonly gbConfig?: GbRuntimeConfig;
   readonly psxConfig?: PsxRuntimeConfig;
+  readonly pc88Config?: Pc88RuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
@@ -103,6 +107,15 @@ export interface WorkerReadyEvent {
 export interface MsxProfileUpdatedEvent {
   readonly profile: MsxMachineProfile;
   readonly region: MsxRegion;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface Pc88ProfileUpdatedEvent {
+  readonly profile: Pc88MachineProfile;
+  readonly mode: Pc88BootMode;
+  readonly scanlines200: boolean;
   readonly displayName: string;
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
@@ -143,6 +156,7 @@ export interface WorkerClientCallbacks {
   onCassetteStatus?(status: CassetteStatus): void;
   onMsxProfileUpdated?(ev: MsxProfileUpdatedEvent): void;
   onMsxExpansionAudioUpdated?(config: MsxExpansionAudioConfig): void;
+  onPc88ProfileUpdated?(ev: Pc88ProfileUpdatedEvent): void;
   onSnesRegionUpdated?(ev: SnesRegionUpdatedEvent): void;
   onSnesVideoOptionsUpdated?(options: SnesVideoOptions): void;
   onSnesMousePortUpdated?(port: SnesMousePort): void;
@@ -423,6 +437,10 @@ export class EmulatorWorkerClient {
 
   setMsxExpansionAudio(msxAudio: boolean, moonsound: boolean): void {
     this.post({ type: "set-msx-expansion-audio", msxAudio, moonsound });
+  }
+
+  setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
+    this.post({ type: "set-pc88-profile", profile, mode, scanlines200 });
   }
 
   setSnesRegion(region: SnesRegion): void {
@@ -753,6 +771,7 @@ export class EmulatorWorkerClient {
           gbaConfig: msg.gbaConfig,
           gbConfig: msg.gbConfig,
           psxConfig: msg.psxConfig,
+          pc88Config: msg.pc88Config,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
@@ -899,6 +918,18 @@ export class EmulatorWorkerClient {
         this.callbacks.onMsxExpansionAudioUpdated?.({
           msxAudio: msg.msxAudio,
           moonsound: msg.moonsound,
+        });
+        break;
+      }
+
+      case "pc88-profile-updated": {
+        this.callbacks.onPc88ProfileUpdated?.({
+          profile: msg.profile,
+          mode: msg.mode,
+          scanlines200: msg.scanlines200,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
         });
         break;
       }

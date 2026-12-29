@@ -954,6 +954,8 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports Action Replay DS (XXXXXXXX YYYYYYYY) and Raw RAM (ADDR:VAL / ADDR:SIZE:VAL).";
     case "psx":
       return "Supports PSX GameShark / Action Replay (80012345 03E7, 30/80/10/11/20/21/D0-D3/E0-E3/50) and Raw RAM (ADDR:VAL / ADDR:SIZE:VAL).";
+    case "pc88":
+      return "Supports Raw RAM cheats (ADDR:VAL or ADDR:SIZE:VAL, e.g. C000:FF) across PC-8801 Main RAM.";
     default:
       return "Supports Raw (0000:FF), PSX GameShark (80012345 03E7), GBA GameShark/AR (02001234 000000FF), GB/GBC Game Genie (XXX-XXX / XXX-XXX-XXX), GB GameShark (01XXYYYY), PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
@@ -974,6 +976,8 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. 02001234 000003E7, 0000:80)";
     case "psx":
       return "Code (e.g. 80012340 03E7, 30012345 0063, 0000:80)";
+    case "pc88":
+      return "Code (e.g. C000:FF, C000:2:1234)";
     default:
       return "Code (e.g. 0000:80, 80012340 03E7, 02001234 000000FF, _L 0x00000000 0x000000FF, SXIOPO)";
   }

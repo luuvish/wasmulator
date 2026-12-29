@@ -73,9 +73,10 @@ export class WmulToolbarElement extends HTMLElement {
   }
 
   private render(): void {
-    const sysOptions = SYSTEM_SLUGS.map(
-      (slug) => `<option value="${slug}">${slug === "gb" ? "GB / GBC" : slug.toUpperCase()}</option>`,
-    ).join("");
+    const sysOptions = SYSTEM_SLUGS.map((slug) => {
+      const label = slug === "gb" ? "GB / GBC" : slug === "pc88" ? "PC-8801" : slug.toUpperCase();
+      return `<option value="${slug}">${label}</option>`;
+    }).join("");
 
     this.innerHTML = `
       <header class="wmul-toolbar">
@@ -227,7 +228,9 @@ export class WmulToolbarElement extends HTMLElement {
           ? "Lock SNES Mouse (Pointer Lock)"
           : this.state.systemSlug === "msx"
             ? "Lock MSX Mouse (Pointer Lock)"
-            : "Lock Mouse (Pointer Lock)";
+            : this.state.systemSlug === "pc88"
+              ? "Lock PC-8801 Bus Mouse (Pointer Lock)"
+              : "Lock Mouse (Pointer Lock)";
     }
 
     const isNds = this.state.systemSlug === "nds";

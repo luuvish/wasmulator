@@ -58,6 +58,7 @@ import {
   getNdsRuntimeConfig,
   mountLargeMediaDevice,
 } from "./nds-control.js";
+import { dispatchPc88ControlMessage, getPc88RuntimeConfig } from "./pc88-control.js";
 import {
   dispatchPspControlMessage,
   getPspRuntimeConfig,
@@ -184,6 +185,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     gbaConfig: getGbaRuntimeConfig(core),
     gbConfig: getGbRuntimeConfig(core),
     psxConfig: getPsxRuntimeConfig(core),
+    pc88Config: getPc88RuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     cassetteStatus: core.getCassetteStatus?.(),
@@ -673,6 +675,18 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         msxAudio: updated.msxAudio,
         moonsound: updated.moonsound,
       });
+      break;
+    }
+
+    case "set-pc88-profile": {
+      if (!core) return;
+      const result = dispatchPc88ControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.response) {
+        post(result.response);
+      }
       break;
     }
 
