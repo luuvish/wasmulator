@@ -530,6 +530,7 @@ impl NdsMachine {
                 self.arm9.set_halted(false);
             } else if handler == 0 && (self.bus.if9 & mask) != 0 {
                 self.bus.if9 &= !mask;
+                self.bus.sync_gx_fifo_irq();
                 self.bus.arm9_intr_wait_mask = 0;
                 self.arm9.set_halted(false);
             } else if !self.bus.arm9_irq_asserted() {
@@ -1516,6 +1517,7 @@ impl Machine for NdsMachine {
         self.bus.gx3d = gx3d;
         self.bus.audio = audio;
         self.bus.restore_bus_ipc(bus_ipc);
+        self.bus.sync_gx_fifo_irq();
         self.bus.cp15_shadow = self.arm9.cp15().clone();
 
         if let (Some(cart), Some(snap)) = (self.bus.cart.as_mut(), cart_snap) {

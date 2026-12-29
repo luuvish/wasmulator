@@ -1436,6 +1436,14 @@ impl NdsBus {
 
     // ---- Interrupt & Dirty-Page / SMC Tracking Helpers ----
 
+    /// Keeps ARM9 `IF` bit 21 (`GXFIFO`) level-asserted while the `GXSTAT` FIFO IRQ condition holds.
+    #[inline]
+    pub fn sync_gx_fifo_irq(&mut self) {
+        if self.gx3d.gx_fifo_irq_active() {
+            self.if9 |= irq_bits::GXFIFO;
+        }
+    }
+
     #[inline]
     pub const fn arm9_irq_pending(&self) -> bool {
         (self.ie9 & self.if9) != 0
@@ -2327,6 +2335,23 @@ impl NdsBus {
             }
             return;
         }
+        if (0x0400_0214..=0x0400_0217).contains(&addr) {
+            let shift = (addr - 0x0400_0214) * 8;
+            self.if9 &= !(u32::from(val) << shift);
+            self.sync_gx_fifo_irq();
+            return;
+        }
+        if (0x0400_0600..=0x0400_0603).contains(&addr) {
+            match addr {
+                0x0400_0601 => self.gx3d.write_gxstat_lo(u16::from(val) << 8),
+                0x0400_0603 => {
+                    self.gx3d.write_gxstat_hi(u16::from(val) << 8);
+                    self.sync_gx_fifo_irq();
+                }
+                _ => {}
+            }
+            return;
+        }
         if addr == 0x0400_0340 {
             self.gx3d.alpha_test_ref = val & 0x1F;
             return;
@@ -2454,8 +2479,14 @@ impl NdsBus {
             0x0400_0208 => self.ime9 = u32::from(val & 1),
             0x0400_0210 => self.ie9 = (self.ie9 & 0xFFFF_0000) | u32::from(val),
             0x0400_0212 => self.ie9 = (self.ie9 & 0x0000_FFFF) | (u32::from(val) << 16),
-            0x0400_0214 => self.if9 &= !u32::from(val),
-            0x0400_0216 => self.if9 &= !(u32::from(val) << 16),
+            0x0400_0214 => {
+                self.if9 &= !u32::from(val);
+                self.sync_gx_fifo_irq();
+            }
+            0x0400_0216 => {
+                self.if9 &= !(u32::from(val) << 16);
+                self.sync_gx_fifo_irq();
+            }
             0x0400_0280 => {
                 self.math.divcnt = (self.math.divcnt & 0x4000) | (val & 3);
                 self.math.recompute_div();
@@ -2466,6 +2497,11 @@ impl NdsBus {
             }
             0x0400_0300 => self.postflg9 = (self.postflg9 & 1) | ((val & 3) as u8),
             0x0400_0304 => self.ppu2d.powcnt1 = val & 0x820F,
+            0x0400_0600 => self.gx3d.write_gxstat_lo(val),
+            0x0400_0602 => {
+                self.gx3d.write_gxstat_hi(val);
+                self.sync_gx_fifo_irq();
+            }
             _ => {}
         }
     }
@@ -2508,8 +2544,8 @@ impl NdsBus {
         }
         if (0x0400_0330..=0x0400_0600).contains(&a) {
             self.gx3d.write_mmio32(a - 0x0400_0000, val);
-            if a == 0x0400_0600 && self.gx3d.gx_fifo_irq_active() {
-                self.if9 |= irq_bits::GXFIFO;
+            if a == 0x0400_0600 {
+                self.sync_gx_fifo_irq();
             }
             return;
         }
@@ -2538,7 +2574,10 @@ impl NdsBus {
             }
             0x0400_0208 => self.ime9 = val & 1,
             0x0400_0210 => self.ie9 = val,
-            0x0400_0214 => self.if9 &= !val,
+            0x0400_0214 => {
+                self.if9 &= !val;
+                self.sync_gx_fifo_irq();
+            }
             0x0400_0290 => {
                 self.math.div_numer =
                     ((self.math.div_numer as u64 & 0xFFFF_FFFF_0000_0000) | u64::from(val)) as i64;
@@ -4488,5 +4527,139 @@ mod tests {
             assert_eq!(view7.fetch_cycles(addr, false), 2);
             assert_eq!(view7.fetch_cycles(addr, true), 2);
         }
+    }
+
+    #[test]
+    fn arm9_gx_fifo_irq_is_level_triggered_across_if_and_gxstat_widths() {
+        let mut bus = NdsBus::new();
+
+        // Test both active GXSTAT IRQ modes: 1 (< half full) and 2 (empty).
+        for mode in [1u32, 2u32] {
+            bus.arm9_write_io32(0x0400_0600, mode << 30);
+            assert_eq!(bus.gx3d.gxstat_irq_mode, mode as u8);
+            assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+
+            // Seed unrelated IRQ bits to verify they still clear normally alongside GXFIFO.
+            bus.if9 |= irq_bits::VBLANK | irq_bits::GAMECARD_DONE;
+
+            // 32-bit IF9 write clearing VBLANK + GAMECARD_DONE + GXFIFO must keep GXFIFO asserted.
+            bus.arm9_write_io32(
+                0x0400_0214,
+                irq_bits::VBLANK | irq_bits::GAMECARD_DONE | irq_bits::GXFIFO,
+            );
+            assert_eq!(bus.if9 & irq_bits::VBLANK, 0);
+            assert_eq!(bus.if9 & irq_bits::GAMECARD_DONE, 0);
+            assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+
+            // 16-bit IF9 write to 0x0400_0216 (bit 5 == IRQ 21) must keep GXFIFO asserted.
+            bus.arm9_write_io16(0x0400_0216, 1 << 5);
+            assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+
+            // 8-bit IF9 write to 0x0400_0216 (bit 5 == IRQ 21) must keep GXFIFO asserted.
+            bus.if9 |= irq_bits::GAMECARD_DONE;
+            bus.arm9_write_io8(0x0400_0216, 1 << 5);
+            assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+            assert_ne!(bus.if9 & irq_bits::GAMECARD_DONE, 0);
+
+            // Writing 0 to adjacent IF9 byte 0x0400_0217 must NOT accidentally clear byte 2 bits.
+            bus.arm9_write_io8(0x0400_0217, 0);
+            assert_ne!(bus.if9 & irq_bits::GAMECARD_DONE, 0);
+            assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+            bus.arm9_write_io8(0x0400_0216, 1 << 3); // clear GAMECARD_DONE (bit 19)
+            assert_eq!(bus.if9 & irq_bits::GAMECARD_DONE, 0);
+            assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+
+            // Switching GXSTAT IRQ mode back to 0 or 3 preserves latched GXFIFO bit until IF9 write.
+            let inactive_mode = if mode == 1 { 0u32 } else { 3u32 };
+            bus.arm9_write_io32(0x0400_0600, inactive_mode << 30);
+            assert_eq!(bus.gx3d.gxstat_irq_mode, inactive_mode as u8);
+            assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+
+            // Subsequent IF9 write now clears GXFIFO cleanly.
+            bus.arm9_write_io32(0x0400_0214, irq_bits::GXFIFO);
+            assert_eq!(bus.if9 & irq_bits::GXFIFO, 0);
+        }
+    }
+
+    #[test]
+    fn arm9_gxstat_16bit_and_8bit_accesses_preserve_halves() {
+        let mut bus = NdsBus::new();
+
+        // 16-bit write to 0x0400_0602 sets gxstat_irq_mode = 2 (bits 14..15) and asserts GXFIFO.
+        bus.arm9_write_io16(0x0400_0602, 2 << 14);
+        assert_eq!(bus.gx3d.gxstat_irq_mode, 2);
+        assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+
+        // Push onto projection and position stacks to verify stack pointers reset on bit 15 write.
+        bus.arm9_write_io32(0x0400_0440, 0); // MTX_MODE = Projection
+        bus.arm9_write_io32(0x0400_0444, 0); // MTX_PUSH -> proj_stack_ptr = 1
+        bus.arm9_write_io32(0x0400_0440, 1); // MTX_MODE = Position
+        bus.arm9_write_io32(0x0400_0444, 0); // MTX_PUSH -> pos_stack_ptr = 1
+
+        // Verify 16-bit reads of GXSTAT return the exact low/high halves of read_gxstat().
+        bus.gx3d.mtx_stack_error = true;
+        bus.gx3d.box_test_inside = true;
+        let full = bus.gx3d.read_gxstat();
+        assert_eq!((full >> 8) & 0x1F, 1);
+        assert_ne!(full & (1 << 13), 0);
+        assert_eq!(bus.arm9_read_io16(0x0400_0600), full as u16);
+        assert_eq!(bus.arm9_read_io16(0x0400_0602), (full >> 16) as u16);
+
+        // 8-bit write to read-only byte 0 (0x0400_0600) must NOT clear mtx_stack_error.
+        bus.arm9_write_io8(0x0400_0600, 0xFF);
+        assert!(bus.gx3d.mtx_stack_error);
+        assert_eq!(bus.gx3d.gxstat_irq_mode, 2);
+
+        // 16-bit write to 0x0400_0600 (bit 15) clears mtx_stack_error & stack pointers without clobbering mode.
+        bus.arm9_write_io16(0x0400_0600, 1 << 15);
+        assert!(!bus.gx3d.mtx_stack_error);
+        assert_eq!(bus.arm9_read_io16(0x0400_0600) & 0xBF00, 0);
+        assert_eq!(bus.gx3d.gxstat_irq_mode, 2);
+        assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+
+        // 8-bit write to byte 1 (0x0400_0601, bit 7 == bit 15) clears mtx_stack_error without clobbering mode.
+        bus.gx3d.mtx_stack_error = true;
+        bus.arm9_write_io8(0x0400_0601, 1 << 7);
+        assert!(!bus.gx3d.mtx_stack_error);
+        assert_eq!(bus.gx3d.gxstat_irq_mode, 2);
+
+        // 8-bit write to byte 3 (0x0400_0603, bits 6..7 == bits 30..31) sets mode 0 (latched) then mode 1.
+        bus.arm9_write_io8(0x0400_0603, 0);
+        assert_eq!(bus.gx3d.gxstat_irq_mode, 0);
+        assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+        bus.arm9_write_io16(0x0400_0216, 1 << 5);
+        assert_eq!(bus.if9 & irq_bits::GXFIFO, 0);
+
+        bus.arm9_write_io8(0x0400_0603, 1 << 6);
+        assert_eq!(bus.gx3d.gxstat_irq_mode, 1);
+        assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+    }
+
+    #[test]
+    fn arm9_nitro_send_gx_command_async_fast_pattern_does_not_deadlock() {
+        let mut bus = NdsBus::new();
+
+        // Simulate NitroSDK MI_SendGXCommandAsyncFast multi-chunk transfer:
+        // 1. Enable IME, set GXSTAT.30..31 = 01 (< half full), enable IE.21 (GXFIFO).
+        bus.arm9_write_io32(0x0400_0208, 1);
+        bus.arm9_write_io32(0x0400_0600, 1 << 30);
+        bus.arm9_write_io32(0x0400_0210, irq_bits::GXFIFO);
+        assert!(bus.arm9_irq_pending());
+        assert!(bus.arm9_irq_asserted());
+
+        // 2. Chunk 1 ends by calling OS_ResetRequestIrqMask(1 << 21) -> writes IF9 = GXFIFO.
+        //    Because GXSTAT mode 1 is still active and FIFO < half full, IRQ 21 MUST remain pending!
+        bus.arm9_write_io32(0x0400_0214, irq_bits::GXFIFO);
+        assert_ne!(bus.if9 & irq_bits::GXFIFO, 0);
+        assert!(bus.arm9_irq_pending());
+        assert!(bus.arm9_irq_asserted());
+
+        // 3. Final chunk completes: handler restores GXSTAT mode 0 and acknowledges IF9 = GXFIFO.
+        bus.arm9_write_io32(0x0400_0600, 0);
+        assert_ne!(bus.if9 & irq_bits::GXFIFO, 0); // latched until acknowledged
+        bus.arm9_write_io32(0x0400_0214, irq_bits::GXFIFO);
+        assert_eq!(bus.if9 & irq_bits::GXFIFO, 0);
+        assert!(!bus.arm9_irq_pending());
+        assert!(!bus.arm9_irq_asserted());
     }
 }
