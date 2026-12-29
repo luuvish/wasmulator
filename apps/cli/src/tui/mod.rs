@@ -23,7 +23,10 @@ use crate::cli::{
     resolve_gb_color_correction, resolve_system_id, TuiArgs,
 };
 use crate::error::CliError;
-use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
+use crate::factory::{
+    flush_pc98_persistent_media, mount_launch_assets, parse_cheat_specs, pc98_media_slots,
+    MachineFactory, MachineLaunchConfig,
+};
 use crate::tui::graphics::{
     detect_protocol, encode_kitty_rgba, encode_sixel_rgba, kitty_clear_sequence,
     resize_rgba_nearest, GraphicsProtocol,
@@ -67,6 +70,7 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
             args.cassette.as_ref(),
+            args.hdd.as_ref(),
         ],
     )?;
     let (media_path, mut extra_media_slots) = collect_all_media_slots(
@@ -78,6 +82,24 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         args.floppy_b.as_ref(),
         args.cassette.as_ref(),
     )?;
+    if let Some(hdd) = args.hdd.as_ref() {
+        if system != wasmulator_core_api::SystemId::Pc98 {
+            return Err(CliError::InvalidArgument(format!(
+                "--hdd '{}' is only supported for '--system pc98'",
+                hdd.display()
+            )));
+        }
+        if extra_media_slots
+            .iter()
+            .any(|&(s, _)| s == pc98_media_slots::HDD0)
+        {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --hdd '{}')",
+                hdd.display()
+            )));
+        }
+        extra_media_slots.push((pc98_media_slots::HDD0, hdd.clone()));
+    }
     if let Some(mc0) = args.mc0.as_ref() {
         if extra_media_slots.iter().any(|&(s, _)| s == 1) {
             return Err(CliError::InvalidArgument(format!(
@@ -101,7 +123,11 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         media_path,
         extra_media_slots,
         bios_slots: parse_firmware_specs(&args.bios, &args.firmware),
-        profile: args.profile.clone(),
+        profile: if system == wasmulator_core_api::SystemId::Pc98 {
+            args.pc98_profile.clone().or_else(|| args.profile.clone())
+        } else {
+            args.profile.clone()
+        },
         region: args.region.clone(),
         mapper: args.mapper.clone(),
         msx_audio: args.msx_audio,
@@ -141,6 +167,10 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         sms_fm_mode: args.sms_fm_mode.clone(),
         sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
         sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
+        pc98_sound: args.pc98_sound.clone(),
+        pc98_scanlines: args.pc98_scanlines,
+        pc98_disk_index: args.pc98_disk_index,
+        pc98_disk2_index: args.pc98_disk2_index,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -167,6 +197,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("md-synthetic-smoke.md")
             } else if system == wasmulator_core_api::SystemId::Sms {
                 String::from("sms-synthetic-smoke.sms")
+            } else if system == wasmulator_core_api::SystemId::Pc98 {
+                String::from("pc98-hle-bios")
             } else {
                 system.as_str().to_string()
             }
@@ -174,6 +206,7 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
 
     let mut app = TuiApp::new(machine, media_name, protocol, enable_audio, cheats)?;
     run_tui_loop(&mut app)?;
+    flush_pc98_persistent_media(&mut *app.machine, &config)?;
     app.machine.flush_persistent_storage()?;
     Ok(())
 }

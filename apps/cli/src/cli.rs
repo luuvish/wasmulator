@@ -46,21 +46,23 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `pc98`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.fdi`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`).
     #[arg(long)]
     pub system: Option<String>,
 
-    /// Path to ROM / disc / cartridge image (repeatable; accepts `<path>` or `<slot>=<path>`,
+    /// Path to ROM / disc / cartridge / floppy / HDD image (repeatable; accepts `<path>` or `<slot>=<path>`,
     /// e.g. `--media game.sfc --media 1=game.srm`, `--media game.nds --media 1=game.sav`,
     /// `--media game.iso --media 1=ms0.img`, `--media game.gba --media 1=game.sav`,
     /// `--media game.gb --media 1=game.sav`, `--media game.chd --media 1=mc0.mcr --media 2=mc1.mcr`,
     /// `--media game.pce --media 2=bram.brm`,
-    /// or `--media disk1.d88 --media 1=disk2.d88 --media 2=tape.t88`).
+    /// `--media disk1.d88 --media 1=disk2.d88 --media 2=tape.t88`,
+    /// or `--media boot.fdi --hdd drive.hdi`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     /// On PC-88, `.d88`/`.d77`/`.dsk` route to Drive 1 (slot 0) and `.t88`/`.cmt` route to Cassette (slot 2).
-    #[arg(long)]
+    /// On PC-98, `.fdi`/`.d88`/`.hdm`/`.nfd`/`.xdf`/`.flp` route to FDD0 (slot 0), `.hdi`/`.nhd`/`.thd` route to HDD0 (slot 2), and `.cue`/`.iso`/`.chd` route to CD-ROM (slot 3).
+    #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
     /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2; auto-flushed on exit).
@@ -91,6 +93,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub cassette: Option<PathBuf>,
 
+    /// Optional Hard Disk Drive image (PC-98 `.hdi`/`.nhd`/`.thd` slot 2; supports sparse `.wcov` CoW sidecar persistence).
+    #[arg(long)]
+    pub hdd: Option<PathBuf>,
+
     /// Optional path to user-supplied BIOS / firmware image (repeatable, `path` or `slot=path`).
     #[arg(long)]
     pub bios: Vec<String>,
@@ -99,7 +105,8 @@ pub struct RunArgs {
     /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`,
     /// `psp-font=font.pgf`, `gba-bios=gba_bios.bin`, `gb-boot=dmg_boot.bin`, `gbc-boot=cgb_boot.bin`,
     /// `psx-bios=psx_bios.bin`, `pce-syscard=syscard3.pce`,
-    /// `pc88-n88=n88.rom`, `pc88-n88-0..3=...`, `pc88-disk=disk.rom`, `pc88-kanji=kanji.rom`).
+    /// `pc88-n88=n88.rom`, `pc88-n88-0..3=...`, `pc88-disk=disk.rom`, `pc88-kanji=kanji.rom`,
+    /// `pc98-bios=bios.rom`, `pc98-font=font.rom`, `pc98-sound=sound.rom`, `pc98-itf=itf.rom`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -299,6 +306,26 @@ pub struct RunArgs {
     )]
     pub no_sms_gg_lcd_cc: bool,
 
+    /// PC-98 hardware machine profile (`pc9801vm`, `pc9801vx`, `pc9821` [default]).
+    #[arg(long)]
+    pub pc98_profile: Option<String>,
+
+    /// PC-98 sound board override (`auto` [default], `26k`, `86`, `86-cs4231`).
+    #[arg(long)]
+    pub pc98_sound: Option<String>,
+
+    /// Enable 24 kHz CRT scanlines in PC-98 `640×400` output.
+    #[arg(long, default_value_t = false)]
+    pub pc98_scanlines: bool,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-98 FDD0.
+    #[arg(long)]
+    pub pc98_disk_index: Option<usize>,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-98 FDD1.
+    #[arg(long)]
+    pub pc98_disk2_index: Option<usize>,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -364,7 +391,7 @@ pub struct BenchArgs {
 
     /// Path to benchmark ROM / media image (optional for MSX BIOS-only, SNES, or NDS synthetic smoke ROM).
     /// Repeatable; accepts `<path>` or `<slot>=<path>`.
-    #[arg(long)]
+    #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
     /// Optional writable Battery SRAM / Memory Card 1 save file (`.srm`/`.sav`/`.mcr`, slot 1).
@@ -394,6 +421,10 @@ pub struct BenchArgs {
     /// Optional Cassette Deck `.cas` image (MSX slot 4).
     #[arg(long)]
     pub cassette: Option<PathBuf>,
+
+    /// Optional Hard Disk Drive image (PC-98 `.hdi`/`.nhd`/`.thd` slot 2).
+    #[arg(long)]
+    pub hdd: Option<PathBuf>,
 
     /// Optional path to user-supplied BIOS / firmware image (repeatable, `path` or `slot=path`).
     #[arg(long)]
@@ -599,6 +630,26 @@ pub struct BenchArgs {
     )]
     pub no_sms_gg_lcd_cc: bool,
 
+    /// PC-98 hardware machine profile (`pc9801vm`, `pc9801vx`, `pc9821` [default]).
+    #[arg(long)]
+    pub pc98_profile: Option<String>,
+
+    /// PC-98 sound board override (`auto` [default], `26k`, `86`, `86-cs4231`).
+    #[arg(long)]
+    pub pc98_sound: Option<String>,
+
+    /// Enable 24 kHz CRT scanlines in PC-98 `640×400` output.
+    #[arg(long, default_value_t = false)]
+    pub pc98_scanlines: bool,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-98 FDD0.
+    #[arg(long)]
+    pub pc98_disk_index: Option<usize>,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-98 FDD1.
+    #[arg(long)]
+    pub pc98_disk2_index: Option<usize>,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -628,6 +679,7 @@ impl Default for BenchArgs {
             floppy_a: None,
             floppy_b: None,
             cassette: None,
+            hdd: None,
             bios: Vec::new(),
             firmware: Vec::new(),
             profile: None,
@@ -674,6 +726,11 @@ impl Default for BenchArgs {
             no_sms_sprite_limit: false,
             sms_gg_lcd_cc: None,
             no_sms_gg_lcd_cc: false,
+            pc98_profile: None,
+            pc98_sound: None,
+            pc98_scanlines: false,
+            pc98_disk_index: None,
+            pc98_disk2_index: None,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -746,7 +803,7 @@ pub struct DebugArgs {
     pub system: Option<String>,
 
     /// Path to ROM / media image (repeatable; accepts `<path>` or `<slot>=<path>`).
-    #[arg(long)]
+    #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
     /// Optional writable Battery SRAM / Memory Card 1 save file (`.srm`/`.sav`/`.mcr`, slot 1).
@@ -776,6 +833,10 @@ pub struct DebugArgs {
     /// Optional Cassette Deck `.cas` image (MSX slot 4).
     #[arg(long)]
     pub cassette: Option<PathBuf>,
+
+    /// Optional Hard Disk Drive image (PC-98 `.hdi`/`.nhd`/`.thd` slot 2).
+    #[arg(long)]
+    pub hdd: Option<PathBuf>,
 
     /// Optional path to user-supplied BIOS / firmware image (repeatable, `path` or `slot=path`).
     #[arg(long)]
@@ -980,6 +1041,26 @@ pub struct DebugArgs {
         conflicts_with = "sms_gg_lcd_cc"
     )]
     pub no_sms_gg_lcd_cc: bool,
+
+    /// PC-98 hardware machine profile (`pc9801vm`, `pc9801vx`, `pc9821` [default]).
+    #[arg(long)]
+    pub pc98_profile: Option<String>,
+
+    /// PC-98 sound board override (`auto` [default], `26k`, `86`, `86-cs4231`).
+    #[arg(long)]
+    pub pc98_sound: Option<String>,
+
+    /// Enable 24 kHz CRT scanlines in PC-98 `640×400` output.
+    #[arg(long, default_value_t = false)]
+    pub pc98_scanlines: bool,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-98 FDD0.
+    #[arg(long)]
+    pub pc98_disk_index: Option<usize>,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-98 FDD1.
+    #[arg(long)]
+    pub pc98_disk2_index: Option<usize>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1011,7 +1092,7 @@ pub struct TuiArgs {
     pub system: Option<String>,
 
     /// Path to ROM / media image (repeatable; accepts `<path>` or `<slot>=<path>`).
-    #[arg(long)]
+    #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
     /// Optional writable Battery SRAM / Memory Card 1 save file (`.srm`/`.sav`/`.mcr`, slot 1).
@@ -1041,6 +1122,10 @@ pub struct TuiArgs {
     /// Optional Cassette Deck `.cas` image (MSX slot 4).
     #[arg(long)]
     pub cassette: Option<PathBuf>,
+
+    /// Optional Hard Disk Drive image (PC-98 `.hdi`/`.nhd`/`.thd` slot 2).
+    #[arg(long)]
+    pub hdd: Option<PathBuf>,
 
     /// Optional path to user-supplied BIOS / firmware image (repeatable, `path` or `slot=path`).
     #[arg(long)]
@@ -1245,6 +1330,26 @@ pub struct TuiArgs {
         conflicts_with = "sms_gg_lcd_cc"
     )]
     pub no_sms_gg_lcd_cc: bool,
+
+    /// PC-98 hardware machine profile (`pc9801vm`, `pc9801vx`, `pc9821` [default]).
+    #[arg(long)]
+    pub pc98_profile: Option<String>,
+
+    /// PC-98 sound board override (`auto` [default], `26k`, `86`, `86-cs4231`).
+    #[arg(long)]
+    pub pc98_sound: Option<String>,
+
+    /// Enable 24 kHz CRT scanlines in PC-98 `640×400` output.
+    #[arg(long, default_value_t = false)]
+    pub pc98_scanlines: bool,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-98 FDD0.
+    #[arg(long)]
+    pub pc98_disk_index: Option<usize>,
+
+    /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-98 FDD1.
+    #[arg(long)]
+    pub pc98_disk2_index: Option<usize>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1286,7 +1391,7 @@ pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) 
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, pc98)"
         ))
     })
 }
@@ -1400,6 +1505,14 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("sg")
     {
         Some(SystemId::Sms)
+    } else if ext.eq_ignore_ascii_case("fdi")
+        || ext.eq_ignore_ascii_case("hdm")
+        || ext.eq_ignore_ascii_case("nfd")
+        || ext.eq_ignore_ascii_case("hdi")
+        || ext.eq_ignore_ascii_case("nhd")
+        || ext.eq_ignore_ascii_case("thd")
+    {
+        Some(SystemId::Pc98)
     } else {
         None
     }
@@ -1438,7 +1551,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms|pc98> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg/.fdi/.hdm/.nfd/.hdi/.nhd/.thd)",
     )))
 }
 
@@ -1536,6 +1649,28 @@ pub fn collect_extra_media_slots_for_system(
         }
         if let Some(p) = cassette {
             slots.push((2, p.clone()));
+        }
+        return Ok(slots);
+    }
+    if system == SystemId::Pc98 {
+        if let Some(p) = cart_b {
+            return Err(CliError::InvalidArgument(format!(
+                "--cart-b '{}' is not supported on PC-98 (use --floppy-a / --floppy-b / --hdd)",
+                p.display()
+            )));
+        }
+        if let Some(p) = cassette {
+            return Err(CliError::InvalidArgument(format!(
+                "--cassette '{}' is not supported on PC-98 (use --floppy-a / --floppy-b / --hdd)",
+                p.display()
+            )));
+        }
+        let mut slots = Vec::new();
+        if let Some(p) = floppy_a {
+            slots.push((0, p.clone()));
+        }
+        if let Some(p) = floppy_b {
+            slots.push((1, p.clone()));
         }
         return Ok(slots);
     }
@@ -1734,6 +1869,66 @@ pub fn collect_all_media_slots(
                 1
             };
             if (is_tape && primary_is_tape) || extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
+        } else if system == SystemId::Pc98
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("hdi")
+                    || e.eq_ignore_ascii_case("nhd")
+                    || e.eq_ignore_ascii_case("thd")
+            })
+        {
+            if extra.iter().any(|&(s, _)| s == 2) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 2 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((2, path));
+        } else if system == SystemId::Pc98
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("cue")
+                    || e.eq_ignore_ascii_case("iso")
+                    || e.eq_ignore_ascii_case("chd")
+            })
+        {
+            if extra.iter().any(|&(s, _)| s == 3) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 3 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((3, path));
+        } else if system == SystemId::Pc98
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("fdi")
+                    || e.eq_ignore_ascii_case("d88")
+                    || e.eq_ignore_ascii_case("hdm")
+                    || e.eq_ignore_ascii_case("nfd")
+                    || e.eq_ignore_ascii_case("xdf")
+                    || e.eq_ignore_ascii_case("flp")
+            })
+        {
+            let primary_is_fdd = primary.as_ref().is_some_and(|p| {
+                p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("fdi")
+                        || e.eq_ignore_ascii_case("d88")
+                        || e.eq_ignore_ascii_case("hdm")
+                        || e.eq_ignore_ascii_case("nfd")
+                        || e.eq_ignore_ascii_case("xdf")
+                        || e.eq_ignore_ascii_case("flp")
+                })
+            });
+            let slot_id = if !primary_is_fdd && !extra.iter().any(|&(s, _)| s == 0) {
+                0
+            } else {
+                1
+            };
+            if extra.iter().any(|&(s, _)| s == slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
                     path.display()
@@ -3116,5 +3311,133 @@ mod tests {
         .unwrap();
         assert_eq!(p_sms, Some(PathBuf::from("demo.gg")));
         assert_eq!(e_sms, vec![(1, PathBuf::from("save.eep"))]);
+    }
+
+    #[test]
+    fn infers_pc98_system_keeps_d88_on_pc88_and_parses_pc98_flags() {
+        assert_eq!(parse_system_id("pc98").unwrap(), SystemId::Pc98);
+        assert_eq!(parse_system_id("PC98").unwrap(), SystemId::Pc98);
+
+        for sample in [
+            "boot.fdi",
+            "BOOT.FDI",
+            "disk.hdm",
+            "DISK.HDM",
+            "game.nfd",
+            "GAME.NFD",
+            "drive.hdi",
+            "DRIVE.HDI",
+            "drive.nhd",
+            "DRIVE.NHD",
+            "drive.thd",
+            "DRIVE.THD",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Pc98),
+                "expected SystemId::Pc98 for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Pc98
+            );
+        }
+
+        // `.d88` stays on PC-88 unless `--system pc98` is passed explicitly!
+        assert_eq!(
+            infer_system_from_path(Path::new("disk.d88")),
+            Some(SystemId::Pc88)
+        );
+        assert_eq!(
+            resolve_system_id(None, &[String::from("disk.d88")], &[]).unwrap(),
+            SystemId::Pc88
+        );
+        assert_eq!(
+            resolve_system_id(Some("pc98"), &[String::from("disk.d88")], &[]).unwrap(),
+            SystemId::Pc98
+        );
+
+        let pc98_cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "fdd0.fdi",
+            "--floppy-b",
+            "fdd1.d88",
+            "--hdd",
+            "drive.hdi",
+            "--pc98-profile",
+            "pc9801vx",
+            "--pc98-sound",
+            "86",
+            "--pc98-scanlines",
+            "--pc98-disk-index",
+            "1",
+            "--pc98-disk2-index",
+            "2",
+            "--firmware",
+            "pc98-bios=bios.rom",
+            "--firmware",
+            "pc98-font=font.rom",
+            "--firmware",
+            "pc98-sound=sound.rom",
+            "--firmware",
+            "pc98-itf=itf.rom",
+            "--frames",
+            "30",
+        ])
+        .unwrap();
+        let Command::Run(pc98_run) = pc98_cli.command else {
+            panic!("expected Run");
+        };
+        assert!(pc98_run.system.is_none());
+        assert_eq!(pc98_run.pc98_profile.as_deref(), Some("pc9801vx"));
+        assert_eq!(pc98_run.pc98_sound.as_deref(), Some("86"));
+        assert!(pc98_run.pc98_scanlines);
+        assert_eq!(pc98_run.pc98_disk_index, Some(1));
+        assert_eq!(pc98_run.pc98_disk2_index, Some(2));
+        assert_eq!(pc98_run.hdd, Some(PathBuf::from("drive.hdi")));
+        let (p_98, e_98) = collect_all_media_slots(
+            SystemId::Pc98,
+            &pc98_run.media,
+            pc98_run.save.as_ref(),
+            pc98_run.cart_b.as_ref(),
+            pc98_run.floppy_a.as_ref(),
+            pc98_run.floppy_b.as_ref(),
+            pc98_run.cassette.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(p_98, Some(PathBuf::from("fdd0.fdi")));
+        assert_eq!(e_98, vec![(1, PathBuf::from("fdd1.d88"))]);
+
+        // Standalone `--hdd` infers PC-98 without `--system`
+        assert_eq!(
+            resolve_system_id(None, &[], &[Some(&PathBuf::from("pc98-hdd-boot.hdi"))]).unwrap(),
+            SystemId::Pc98
+        );
+
+        // `--rom` alias works on `bench`
+        let bench_cli = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "pc98",
+            "--rom",
+            "test.fdi",
+            "--pc98-profile",
+            "pc9821",
+            "--pc98-sound",
+            "86-cs4231",
+            "--frames",
+            "300",
+        ])
+        .unwrap();
+        let Command::Bench(pc98_bench) = bench_cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(pc98_bench.media, vec![String::from("test.fdi")]);
+        assert_eq!(pc98_bench.pc98_profile.as_deref(), Some("pc9821"));
+        assert_eq!(pc98_bench.pc98_sound.as_deref(), Some("86-cs4231"));
+        assert_eq!(pc98_bench.frames, 300);
     }
 }

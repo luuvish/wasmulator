@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
     feature = "sys-nds",
     feature = "sys-gba",
     feature = "sys-gb",
-    feature = "sys-pce"
+    feature = "sys-pce",
+    feature = "sys-pc88",
+    feature = "sys-pc98"
 ))]
 use wasmulator_core_api::MemoryBlockStorage;
 use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink, SystemId};
@@ -20,6 +22,26 @@ use crate::cli::{
     resolve_gb_color_correction, resolve_system_id, BenchArgs,
 };
 use crate::error::CliError;
+#[cfg(feature = "sys-pc98")]
+use crate::factory::build_pc98_bench_smoke_fdi;
+#[cfg(any(
+    feature = "sys-snes",
+    feature = "sys-nds",
+    feature = "sys-gba",
+    feature = "sys-gb",
+    feature = "sys-pce",
+    feature = "sys-pc88",
+    feature = "sys-pc98"
+))]
+use crate::factory::normalize_firmware_slot_id;
+#[cfg(any(
+    feature = "sys-snes",
+    feature = "sys-nds",
+    feature = "sys-gba",
+    feature = "sys-gb",
+    feature = "sys-pce"
+))]
+use crate::factory::open_growable_save_storage;
 #[cfg(feature = "sys-gb")]
 use crate::factory::{build_gb_bench_smoke_rom, gb_media_slots};
 #[cfg(feature = "sys-gba")]
@@ -31,17 +53,9 @@ use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{
-    md_media_slots, mount_launch_assets, psp_media_slots, psx_media_slots, sms_media_slots,
-    MachineFactory, MachineLaunchConfig,
+    md_media_slots, mount_launch_assets, pc98_media_slots, psp_media_slots, psx_media_slots,
+    sms_media_slots, MachineFactory, MachineLaunchConfig,
 };
-#[cfg(any(
-    feature = "sys-snes",
-    feature = "sys-nds",
-    feature = "sys-gba",
-    feature = "sys-gb",
-    feature = "sys-pce"
-))]
-use crate::factory::{normalize_firmware_slot_id, open_growable_save_storage};
 use crate::media_io::hash_framebuffer;
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
 
@@ -89,6 +103,7 @@ pub fn execute_bench(
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
             args.cassette.as_ref(),
+            args.hdd.as_ref(),
         ],
     )?;
     let (media_path, mut extra_media_slots) = collect_all_media_slots(
@@ -100,6 +115,24 @@ pub fn execute_bench(
         args.floppy_b.as_ref(),
         args.cassette.as_ref(),
     )?;
+    if let Some(hdd) = args.hdd.as_ref() {
+        if system != SystemId::Pc98 {
+            return Err(CliError::InvalidArgument(format!(
+                "--hdd '{}' is only supported for '--system pc98'",
+                hdd.display()
+            )));
+        }
+        if extra_media_slots
+            .iter()
+            .any(|&(s, _)| s == pc98_media_slots::HDD0)
+        {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --hdd '{}')",
+                hdd.display()
+            )));
+        }
+        extra_media_slots.push((pc98_media_slots::HDD0, hdd.clone()));
+    }
     if let Some(mc0) = args.mc0.as_ref() {
         if extra_media_slots.iter().any(|&(s, _)| s == 1) {
             return Err(CliError::InvalidArgument(format!(
@@ -123,7 +156,11 @@ pub fn execute_bench(
         media_path,
         extra_media_slots,
         bios_slots: parse_firmware_specs(&args.bios, &args.firmware),
-        profile: args.profile.clone(),
+        profile: if system == SystemId::Pc98 {
+            args.pc98_profile.clone().or_else(|| args.profile.clone())
+        } else {
+            args.profile.clone()
+        },
         region: args.region.clone(),
         mapper: args.mapper.clone(),
         msx_audio: args.msx_audio,
@@ -163,7 +200,11 @@ pub fn execute_bench(
         sms_fm_mode: args.sms_fm_mode.clone(),
         sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
         sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
-        writable_file_backing: true,
+        pc98_sound: args.pc98_sound.clone(),
+        pc98_scanlines: args.pc98_scanlines,
+        pc98_disk_index: args.pc98_disk_index,
+        pc98_disk2_index: args.pc98_disk2_index,
+        writable_file_backing: system != SystemId::Pc98,
     };
     let mut machine = factory.create(&config)?;
 
@@ -225,6 +266,13 @@ pub fn execute_bench(
         && config.extra_media_slots.is_empty();
     #[cfg(not(feature = "sys-pc88"))]
     let use_pc88_smoke = false;
+
+    #[cfg(feature = "sys-pc98")]
+    let use_pc98_smoke = system == SystemId::Pc98
+        && config.media_path.is_none()
+        && config.extra_media_slots.is_empty();
+    #[cfg(not(feature = "sys-pc98"))]
+    let use_pc98_smoke = false;
 
     let media_label = if use_snes_smoke {
         #[cfg(feature = "sys-snes")]
@@ -372,6 +420,27 @@ pub fn execute_bench(
             String::from("pc88-synthetic-smoke.d88")
         }
         #[cfg(not(feature = "sys-pc88"))]
+        {
+            unreachable!()
+        }
+    } else if use_pc98_smoke {
+        #[cfg(feature = "sys-pc98")]
+        {
+            for (raw_slot_id, path) in &config.bios_slots {
+                let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
+                let data = fs::read(path)?;
+                machine.mount_firmware(&slot_id, data)?;
+            }
+            machine.mount_media(
+                pc98_media_slots::FDD0,
+                Box::new(MemoryBlockStorage::new_writable(
+                    build_pc98_bench_smoke_fdi(),
+                )),
+            )?;
+            machine.reset(wasmulator_core_api::ResetKind::Hard);
+            String::from("pc98-synthetic-smoke.fdi")
+        }
+        #[cfg(not(feature = "sys-pc98"))]
         {
             unreachable!()
         }
@@ -530,7 +599,8 @@ mod tests {
         feature = "sys-pce",
         feature = "sys-pc88",
         feature = "sys-md",
-        feature = "sys-sms"
+        feature = "sys-sms",
+        feature = "sys-pc98"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -776,6 +846,28 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "sms");
         assert_eq!(report.media, "sms-synthetic-smoke.sms");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-pc98")]
+    #[test]
+    fn execute_bench_pc98_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("pc98")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "pc98");
+        assert_eq!(report.media, "pc98-synthetic-smoke.fdi");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

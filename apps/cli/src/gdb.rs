@@ -17,7 +17,10 @@ use crate::cli::{
     resolve_gb_color_correction, resolve_system_id, DebugArgs,
 };
 use crate::error::CliError;
-use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
+use crate::factory::{
+    flush_pc98_persistent_media, mount_launch_assets, parse_cheat_specs, pc98_media_slots,
+    MachineFactory, MachineLaunchConfig,
+};
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
 use crate::test_suite::read_cpu_memory;
 
@@ -191,6 +194,7 @@ fn write_cpu_memory_for_cpu(
             || n == "bus24"
             || n == "bus_main"
             || n == "bus_68k"
+            || n == "phys_bus"
             || n == "arm9_bus"
             || n == "system"
             || n == "slots")
@@ -458,6 +462,29 @@ pub const M68K_GDB_REGS: &[(&str, &str, u8)] = &[
     ("pc", "PC", 32),
 ];
 
+/// Canonical GDB Remote Serial Protocol x86/i386 16-register little-endian mapping (`SystemId::Pc98`):
+/// `eax, ecx, edx, ebx, esp, ebp, esi, edi, eip, eflags, cs, ss, ds, es, fs, gs` =
+/// 16 × 32-bit = 64 bytes (128 hex chars).
+/// Tuple layout: `(gdb_name, inspector_name, bits)`.
+pub const I386_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("eax", "EAX", 32),
+    ("ecx", "ECX", 32),
+    ("edx", "EDX", 32),
+    ("ebx", "EBX", 32),
+    ("esp", "ESP", 32),
+    ("ebp", "EBP", 32),
+    ("esi", "ESI", 32),
+    ("edi", "EDI", 32),
+    ("eip", "EIP", 32),
+    ("eflags", "EFLAGS", 32),
+    ("cs", "CS", 32),
+    ("ss", "SS", 32),
+    ("ds", "DS", 32),
+    ("es", "ES", 32),
+    ("fs", "FS", 32),
+    ("gs", "GS", 32),
+];
+
 /// Returns `true` when the active GDB target CPU encodes register packets in big-endian byte order.
 #[inline]
 const fn gdb_is_big_endian(system: SystemId, selected_cpu: u8) -> bool {
@@ -559,6 +586,17 @@ fn gdb_register_entries(
                 (name.to_string(), name.to_string(), bits, value)
             })
             .collect(),
+        (SystemId::Pc98, _) => I386_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
         _ => regs
             .iter()
             .map(|r| (r.name.to_string(), r.name.to_string(), r.bits, r.value))
@@ -626,21 +664,24 @@ fn build_target_xml(
         (SystemId::Snes, _) => xml.push_str("<architecture>w65816</architecture>"),
         (SystemId::Nds | SystemId::Gba, _) => xml.push_str("<architecture>arm</architecture>"),
         (SystemId::Pce, _) => xml.push_str("<architecture>huc6280</architecture>"),
+        (SystemId::Pc98, _) => xml.push_str("<architecture>i386</architecture>"),
         _ => {}
     }
     let feature_name = if matches!(system, SystemId::Nds | SystemId::Gba) {
         "org.gnu.gdb.arm.core"
     } else if system == SystemId::Md && selected_cpu == 0 {
         "org.gnu.gdb.m68k.core"
+    } else if system == SystemId::Pc98 {
+        "org.gnu.gdb.i386.core"
     } else {
         "org.wasmulator.cpu"
     };
     xml.push_str(&format!("<feature name=\"{feature_name}\">"));
     for (idx, (name, _, bits, _)) in entries.iter().enumerate() {
         let lower = name.to_ascii_lowercase().replace('\'', "_alt");
-        let type_attr = if lower == "pc" {
+        let type_attr = if lower == "pc" || lower == "eip" {
             " type=\"code_ptr\""
-        } else if lower == "sp" || lower == "s" || lower == "a7" {
+        } else if lower == "sp" || lower == "esp" || lower == "s" || lower == "a7" {
             " type=\"data_ptr\""
         } else {
             ""
@@ -967,7 +1008,9 @@ impl GdbSession {
                 let raw_addr = &cmd[1..];
                 if let Ok(addr) = u32::from_str_radix(raw_addr, 16) {
                     if let Some(insp) = machine.inspector() {
-                        if matches!(
+                        if system == SystemId::Pc98 {
+                            insp.write_register(self.selected_cpu, "EIP", addr);
+                        } else if matches!(
                             system,
                             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
                         ) || (system == SystemId::Md && self.selected_cpu == 0)
@@ -1001,7 +1044,9 @@ impl GdbSession {
                 let raw_addr = &cmd[1..];
                 if let Ok(addr) = u32::from_str_radix(raw_addr, 16) {
                     if let Some(insp) = machine.inspector() {
-                        if matches!(
+                        if system == SystemId::Pc98 {
+                            insp.write_register(self.selected_cpu, "EIP", addr);
+                        } else if matches!(
                             system,
                             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
                         ) || (system == SystemId::Md && self.selected_cpu == 0)
@@ -1264,7 +1309,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
         let default_addr_w = |addr: u32| -> usize {
             if matches!(
                 sys_id,
-                SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
+                SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx | SystemId::Pc98
             ) || addr > 0x00FF_FFFF
             {
                 8
@@ -1301,6 +1346,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         (SystemId::Nds, 1) => "ARM7TDMI",
                         (SystemId::Snes, 0) => "65C816",
                         (SystemId::Snes, 1) => "SPC700",
+                        (SystemId::Pc98, _) => "x86 (V30/286/386)",
                         _ => "CPU",
                     }
                 };
@@ -1441,7 +1487,9 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                     let regs = insp.read_registers(selected_cpu);
                     let pc_raw = regs
                         .iter()
-                        .find(|r| r.name.eq_ignore_ascii_case("PC"))
+                        .find(|r| {
+                            r.name.eq_ignore_ascii_case("PC") || r.name.eq_ignore_ascii_case("EIP")
+                        })
                         .map(|r| r.value)
                         .unwrap_or(0);
                     let pbr = regs
@@ -1597,6 +1645,7 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
             args.cassette.as_ref(),
+            args.hdd.as_ref(),
         ],
     )?;
     let (media_path, mut extra_media_slots) = collect_all_media_slots(
@@ -1608,6 +1657,24 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         args.floppy_b.as_ref(),
         args.cassette.as_ref(),
     )?;
+    if let Some(hdd) = args.hdd.as_ref() {
+        if system != SystemId::Pc98 {
+            return Err(CliError::InvalidArgument(format!(
+                "--hdd '{}' is only supported for '--system pc98'",
+                hdd.display()
+            )));
+        }
+        if extra_media_slots
+            .iter()
+            .any(|&(s, _)| s == pc98_media_slots::HDD0)
+        {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --hdd '{}')",
+                hdd.display()
+            )));
+        }
+        extra_media_slots.push((pc98_media_slots::HDD0, hdd.clone()));
+    }
     if let Some(mc0) = args.mc0.as_ref() {
         if extra_media_slots.iter().any(|&(s, _)| s == 1) {
             return Err(CliError::InvalidArgument(format!(
@@ -1631,7 +1698,11 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         media_path,
         extra_media_slots,
         bios_slots: parse_firmware_specs(&args.bios, &args.firmware),
-        profile: args.profile.clone(),
+        profile: if system == SystemId::Pc98 {
+            args.pc98_profile.clone().or_else(|| args.profile.clone())
+        } else {
+            args.profile.clone()
+        },
         region: args.region.clone(),
         mapper: args.mapper.clone(),
         msx_audio: args.msx_audio,
@@ -1671,6 +1742,10 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         sms_fm_mode: args.sms_fm_mode.clone(),
         sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
         sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
+        pc98_sound: args.pc98_sound.clone(),
+        pc98_scanlines: args.pc98_scanlines,
+        pc98_disk_index: args.pc98_disk_index,
+        pc98_disk2_index: args.pc98_disk2_index,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -1692,6 +1767,7 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         let stdout = io::stdout();
         run_interactive_repl(&mut *machine, stdin.lock(), stdout.lock())
     };
+    flush_pc98_persistent_media(&mut *machine, &config)?;
     machine.flush_persistent_storage()?;
     res
 }
@@ -2875,5 +2951,124 @@ mod tests {
         let mut out = Vec::new();
         serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
         assert_eq!(machine.cpu().pc, 0x0100);
+    }
+
+    #[cfg(feature = "sys-pc98")]
+    #[test]
+    fn gdb_session_handles_i386_pc98_registers_xml_phys_mem_and_breakpoints() {
+        use wasmulator_core_api::MemoryBlockStorage;
+        use wasmulator_pc98::Pc98Machine;
+
+        let mut machine = Pc98Machine::new();
+        machine
+            .mount_media(
+                0,
+                Box::new(MemoryBlockStorage::new_writable(
+                    crate::factory::build_pc98_bench_smoke_fdi(),
+                )),
+            )
+            .unwrap();
+        machine.reset(ResetKind::Hard);
+
+        let mut session = GdbSession::new();
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1"))
+        );
+
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,2000")
+            .unwrap()
+        else {
+            panic!("expected target.xml reply");
+        };
+        assert!(xml.starts_with('l'));
+        assert!(xml.contains("<architecture>i386</architecture>"));
+        assert!(xml.contains("org.gnu.gdb.i386.core"));
+        for reg in [
+            "name=\"eax\" bitsize=\"32\" regnum=\"0\"",
+            "name=\"esp\" bitsize=\"32\" regnum=\"4\" type=\"data_ptr\"",
+            "name=\"eip\" bitsize=\"32\" regnum=\"8\" type=\"code_ptr\"",
+            "name=\"eflags\" bitsize=\"32\" regnum=\"9\"",
+            "name=\"cs\" bitsize=\"32\" regnum=\"10\"",
+            "name=\"ss\" bitsize=\"32\" regnum=\"11\"",
+            "name=\"gs\" bitsize=\"32\" regnum=\"15\"",
+        ] {
+            assert!(xml.contains(reg), "PC-98 target.xml missing {reg}");
+        }
+
+        // `g` returns 16 * 4 = 64 bytes = 128 hex chars (32-bit LE i386 core regs)
+        let RspAction::Reply(g_hex) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(g_hex.len(), 128);
+
+        // IPL entry EIP = 0x0000_0000 (`p8`), CS = 0x1FC0 (`pa` = c01f0000)
+        assert_eq!(
+            session.handle_command(&mut machine, "p8").unwrap(),
+            RspAction::Reply(String::from("00000000"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "pa").unwrap(),
+            RspAction::Reply(String::from("c01f0000"))
+        );
+
+        // Write EAX = 0x1234_5678 (`P0=78563412`) and verify round-trip + `G` packet
+        assert_eq!(
+            session.handle_command(&mut machine, "P0=78563412").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "p0").unwrap(),
+            RspAction::Reply(String::from("78563412"))
+        );
+        let RspAction::Reply(g_snap) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g reply");
+        };
+        assert_eq!(
+            session
+                .handle_command(&mut machine, &format!("G{g_snap}"))
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+
+        // PHYS_BUS read of IPL signature at 0x1FC00 (`eb 06 90 90 49 50 4c 31`) & Conv RAM R/W
+        assert_eq!(
+            session.handle_command(&mut machine, "m1fc00,8").unwrap(),
+            RspAction::Reply(String::from("eb06909049504c31"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M2000,4:deadbeef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m2000,4").unwrap(),
+            RspAction::Reply(String::from("deadbeef"))
+        );
+
+        // Single-step executes JMP SHORT +6 at 1FC0:0000 -> EIP = 0x0008
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        assert_eq!(machine.cpu().state().eip, 0x0008);
+
+        // Software execute breakpoint at EIP=0x000A (MOV AX, 0x0A00) + continue stops cleanly
+        assert_eq!(
+            session.handle_command(&mut machine, "Z0,a,1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let mut wire = Vec::new();
+        for cmd in ["c", "p8", "z0,a,1", "D"] {
+            wire.extend_from_slice(&frame_rsp_packet(cmd.as_bytes()));
+        }
+        let mut reader = Cursor::new(wire);
+        let mut out = Vec::new();
+        serve_gdb_io(&mut machine, &mut reader, &mut out).unwrap();
+        assert_eq!(machine.cpu().state().eip, 0x000A);
     }
 }

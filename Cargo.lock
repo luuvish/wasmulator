@@ -1528,6 +1528,7 @@ dependencies = [
  "wasmulator-nds",
  "wasmulator-nes",
  "wasmulator-pc88",
+ "wasmulator-pc98",
  "wasmulator-pce",
  "wasmulator-psp",
  "wasmulator-psx",

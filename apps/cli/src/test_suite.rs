@@ -120,6 +120,16 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub sms_gg_lcd_cc: Option<bool>,
     #[serde(default)]
+    pub pc98_profile: Option<String>,
+    #[serde(default)]
+    pub pc98_sound: Option<String>,
+    #[serde(default, alias = "scanlines_24k")]
+    pub pc98_scanlines: bool,
+    #[serde(default)]
+    pub pc98_disk_index: Option<usize>,
+    #[serde(default)]
+    pub pc98_disk2_index: Option<usize>,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -143,6 +153,8 @@ pub struct DeterminismSpec {
     pub floppy_b: Option<String>,
     #[serde(default)]
     pub cassette: Option<String>,
+    #[serde(default, alias = "hdd0")]
+    pub hdd: Option<String>,
     pub total_frames: u64,
     pub save_state_split_frame: u64,
     pub rewind_frames: u64,
@@ -227,6 +239,16 @@ pub struct TestCaseSpec {
     #[serde(default)]
     pub sms_gg_lcd_cc: Option<bool>,
     #[serde(default)]
+    pub pc98_profile: Option<String>,
+    #[serde(default)]
+    pub pc98_sound: Option<String>,
+    #[serde(default, alias = "scanlines_24k")]
+    pub pc98_scanlines: bool,
+    #[serde(default)]
+    pub pc98_disk_index: Option<usize>,
+    #[serde(default)]
+    pub pc98_disk2_index: Option<usize>,
+    #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
     pub firmware: BTreeMap<String, String>,
@@ -246,6 +268,8 @@ pub struct TestCaseSpec {
     pub floppy_b: Option<String>,
     #[serde(default)]
     pub cassette: Option<String>,
+    #[serde(default, alias = "hdd0")]
+    pub hdd: Option<String>,
     pub frames: u64,
     #[serde(default = "default_true")]
     pub required: bool,
@@ -405,6 +429,7 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
             || n == "bus24"
             || n == "bus_main"
             || n == "bus_68k"
+            || n == "phys_bus"
             || n == "arm9_bus"
             || n == "system"
             || n == "slots")
@@ -480,6 +505,18 @@ pub fn extract_nametable_ascii(inspector: &dyn DebugInspector) -> String {
     };
     let mut raw = vec![0u8; len];
     let read = inspector.read_memory(region.id, offset, &mut raw);
+    // PC-98 TVRAM ($A0000) stores 16-bit LE character cells (lo=ASCII, hi=0x00 for ANK).
+    if region.name.eq_ignore_ascii_case("tvram") && region.base_addr == 0x000A_0000 {
+        let mut text = String::with_capacity(read / 2);
+        for cell in raw[..read].chunks_exact(2) {
+            if cell[1] == 0 && (0x20..=0x7E).contains(&cell[0]) {
+                text.push(cell[0] as char);
+            } else {
+                text.push(' ');
+            }
+        }
+        return text;
+    }
     let mut text = String::with_capacity(read);
     for &b in &raw[..read] {
         if (0x20..=0x7E).contains(&b) {
@@ -1348,6 +1385,7 @@ fn resolve_extra_media_map(
     floppy_a: Option<&str>,
     floppy_b: Option<&str>,
     cassette: Option<&str>,
+    hdd: Option<&str>,
 ) -> Vec<(u8, PathBuf)> {
     let mut out = Vec::new();
     if system == SystemId::Pc88 {
@@ -1359,6 +1397,21 @@ fn resolve_extra_media_map(
         }
         if let Some(rel) = cassette.map(str::trim).filter(|s| !s.is_empty()) {
             out.push((2, resolve_asset_entry(asset_root, rel)));
+        }
+        return out;
+    }
+    if system == SystemId::Pc98 {
+        if let Some(rel) = floppy_a.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((0, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = floppy_b.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((1, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = hdd.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((2, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = cdrom.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((3, resolve_asset_entry(asset_root, rel)));
         }
         return out;
     }
@@ -1428,6 +1481,7 @@ pub fn execute_test_suite(
                     det.floppy_a.as_deref(),
                     det.floppy_b.as_deref(),
                     det.cassette.as_deref(),
+                    det.hdd.as_deref(),
                 );
                 let mut inputs = Vec::with_capacity(det.total_frames as usize);
                 if det.smoke_movie.trim().is_empty() {
@@ -1444,7 +1498,11 @@ pub fn execute_test_suite(
                     media_path,
                     extra_media_slots,
                     bios_slots,
-                    profile: det.profile.clone(),
+                    profile: if system_id == SystemId::Pc98 {
+                        det.pc98_profile.clone().or_else(|| det.profile.clone())
+                    } else {
+                        det.profile.clone()
+                    },
                     region: det.region.clone().or_else(|| Some(String::from("ntsc"))),
                     mapper: det.mapper.clone(),
                     msx_audio: det.msx_audio,
@@ -1481,6 +1539,10 @@ pub fn execute_test_suite(
                     sms_fm_mode: det.sms_fm_mode.clone(),
                     sms_sprite_limit: det.sms_sprite_limit,
                     sms_gg_lcd_cc: det.sms_gg_lcd_cc,
+                    pc98_sound: det.pc98_sound.clone(),
+                    pc98_scanlines: det.pc98_scanlines,
+                    pc98_disk_index: det.pc98_disk_index,
+                    pc98_disk2_index: det.pc98_disk2_index,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1556,6 +1618,7 @@ pub fn execute_test_suite(
             case.floppy_a.as_deref(),
             case.floppy_b.as_deref(),
             case.cassette.as_deref(),
+            case.hdd.as_deref(),
         );
         if let Some((slot, missing_media)) = extra_media_slots.iter().find(|(_, p)| !p.is_file()) {
             outcomes.push(CaseOutcome {
@@ -1576,7 +1639,11 @@ pub fn execute_test_suite(
             media_path,
             extra_media_slots,
             bios_slots,
-            profile: case.profile.clone(),
+            profile: if system_id == SystemId::Pc98 {
+                case.pc98_profile.clone().or_else(|| case.profile.clone())
+            } else {
+                case.profile.clone()
+            },
             region: case.region.clone(),
             mapper: case.mapper.clone(),
             msx_audio: case.msx_audio,
@@ -1613,6 +1680,10 @@ pub fn execute_test_suite(
             sms_fm_mode: case.sms_fm_mode.clone(),
             sms_sprite_limit: case.sms_sprite_limit,
             sms_gg_lcd_cc: case.sms_gg_lcd_cc,
+            pc98_sound: case.pc98_sound.clone(),
+            pc98_scanlines: case.pc98_scanlines,
+            pc98_disk_index: case.pc98_disk_index,
+            pc98_disk2_index: case.pc98_disk2_index,
             writable_file_backing: false,
         };
 
@@ -2032,6 +2103,7 @@ mod tests {
             c.floppy_a.as_deref(),
             c.floppy_b.as_deref(),
             c.cassette.as_deref(),
+            None,
         );
         assert_eq!(
             slots,
@@ -2039,6 +2111,79 @@ mod tests {
                 (0, PathBuf::from("/assets/pc88/d1.d88")),
                 (1, PathBuf::from("/assets/pc88/d2.d88")),
                 (2, PathBuf::from("/assets/pc88/tape.t88")),
+            ]
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_pc98_manifest_options_and_hdd_routing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wasmulator-pc98-manifest-unit-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let manifest_path = tmp.join("pc98-unit.toml");
+        fs::write(
+            &manifest_path,
+            "schema_version = 1\n\
+             system = \"pc98\"\n\
+             asset_root = \"local/test-suites\"\n\n\
+             [determinism]\n\
+             profile = \"pc9821\"\n\
+             pc98_sound = \"86-cs4231\"\n\
+             pc98_scanlines = false\n\
+             smoke_rom = \"pc98/open-tests/pc98-grcg-egc-16col.fdi\"\n\
+             smoke_movie = \"tests/movies/pc98-smoke.wmov.jsonl\"\n\
+             total_frames = 120\n\
+             save_state_split_frame = 60\n\
+             rewind_frames = 30\n\n\
+             [[cases]]\n\
+             name = \"pc98-fdd-and-hdd\"\n\
+             suite = \"open\"\n\
+             category = \"storage\"\n\
+             pc98_profile = \"pc9801vx\"\n\
+             pc98_sound = \"86\"\n\
+             rom = \"pc98/open-tests/pc98-fdd-hdd-cow.fdi\"\n\
+             hdd = \"pc98/open-tests/pc98-hdd-boot.hdi\"\n\
+             frames = 60\n\
+             [cases.pass]\n\
+             kind = \"framebuffer_hash\"\n\
+             hash_algo = \"xxhash64\"\n",
+        )
+        .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "pc98");
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.profile.as_deref(), Some("pc9821"));
+        assert_eq!(det.pc98_sound.as_deref(), Some("86-cs4231"));
+        let c = &manifest.cases[0];
+        assert_eq!(c.pc98_profile.as_deref(), Some("pc9801vx"));
+        assert_eq!(c.pc98_sound.as_deref(), Some("86"));
+        assert_eq!(c.hdd.as_deref(), Some("pc98/open-tests/pc98-hdd-boot.hdi"));
+        let slots = resolve_extra_media_map(
+            SystemId::Pc98,
+            Path::new("/assets"),
+            None,
+            Some("pc98/disc.iso"),
+            None,
+            None,
+            None,
+            Some("pc98/fdd0.fdi"),
+            Some("pc98/fdd1.fdi"),
+            None,
+            c.hdd.as_deref(),
+        );
+        assert_eq!(
+            slots,
+            vec![
+                (0, PathBuf::from("/assets/pc98/fdd0.fdi")),
+                (1, PathBuf::from("/assets/pc98/fdd1.fdi")),
+                (
+                    2,
+                    PathBuf::from("/assets/pc98/open-tests/pc98-hdd-boot.hdi")
+                ),
+                (3, PathBuf::from("/assets/pc98/disc.iso")),
             ]
         );
         let _ = fs::remove_dir_all(&tmp);
