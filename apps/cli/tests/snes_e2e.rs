@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! End-to-end integration tests wiring `wasmulator-cli` against the real `wasmulator-snes` core:
-//! - Headless `run` (`.sfc`/`.smc` auto-detection, NTSC/PAL, Pseudo-HiRes, Bob/Weave, Mouse port,
+//! - Headless `run` (`.sfc`/`.smc`/`.fig`/`.swc` auto-detection, NTSC/PAL, Pseudo-HiRes, Bob/Weave, Mouse port,
 //!   PNG/WAV/65C816 trace dumps, SaveState WMLT split-run, writable Battery SRAM `.srm` persistence)
 //! - BYO uPD77C25 DSP firmware flags (`snes-dsp1`, `snes-dsp1b`, `snes-dsp2`, `snes-dsp3`,
 //!   `snes-dsp4`, `snes-dsp-lle`)
@@ -1069,6 +1069,151 @@ fn snes_e2e_tui_panels_dynamic_hires_layers_12btn_pad_and_mouse() {
     assert_eq!(app.total_frames, f_before - 1);
     app.handle_key(KeyEvent::from(KeyCode::F(9))).unwrap();
     assert!(app.status_message.contains("Loaded state"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn snes_e2e_fig_and_swc_auto_detection_and_boot() {
+    let tmp = temp_test_dir("fig-swc");
+    let rom_bytes = build_av_sram_test_rom();
+
+    // Baseline unheadered `.sfc`
+    let sfc_path = tmp.join("baseline.sfc");
+    fs::write(&sfc_path, &rom_bytes).unwrap();
+
+    // 512-byte Pro Fighter copier-headered `.fig` (with realistic non-zero copier header bytes)
+    let mut fig_headered = vec![0u8; 512];
+    fig_headered[0..6].copy_from_slice(&[0x80, 0x01, 0x00, 0x80, 0xDD, 0x82]);
+    fig_headered.extend_from_slice(&rom_bytes);
+    let fig_copier_path = tmp.join("profighter_copier.fig");
+    fs::write(&fig_copier_path, &fig_headered).unwrap();
+
+    // Unheadered uppercase `.FIG` (case-insensitive detection)
+    let fig_upper_path = tmp.join("UNHEADERED.FIG");
+    fs::write(&fig_upper_path, &rom_bytes).unwrap();
+
+    // 512-byte Super WildCard copier-headered `.swc`
+    let mut swc_headered = vec![0u8; 512];
+    swc_headered[0..4].copy_from_slice(&[0x08, 0x00, 0x00, 0xAA]);
+    swc_headered[8..10].copy_from_slice(&[0xAA, 0xBB]);
+    swc_headered.extend_from_slice(&rom_bytes);
+    let swc_copier_path = tmp.join("wildcard_copier.swc");
+    fs::write(&swc_copier_path, &swc_headered).unwrap();
+
+    // Unheadered uppercase `.SWC` (case-insensitive detection)
+    let swc_upper_path = tmp.join("UNHEADERED.SWC");
+    fs::write(&swc_upper_path, &rom_bytes).unwrap();
+
+    let factory = DefaultMachineFactory;
+    let baseline_png = tmp.join("baseline.png");
+    let baseline_wav = tmp.join("baseline.wav");
+
+    let baseline = execute_run(
+        &RunArgs {
+            system: None,
+            media: vec![sfc_path.display().to_string()],
+            frames: Some(8),
+            dump_frame: Some(baseline_png.clone()),
+            dump_audio: Some(baseline_wav.clone()),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+    assert_eq!(baseline.system, SystemId::Snes);
+    assert_eq!(baseline.frames_executed, 8);
+    assert!(baseline.final_frame_hash.is_some());
+    assert!(baseline.audio_frames_captured >= 8 * 780);
+
+    let baseline_img = read_rgba_png(&baseline_png).unwrap();
+    let baseline_aud = read_wav(&baseline_wav).unwrap();
+
+    // Run each `.fig` / `.swc` variant with `--system` OMITTED and verify deterministic boot
+    let fig_save_path = tmp.join("profighter.srm");
+    for (label, rom_path, save_opt) in [
+        ("fig-copier", &fig_copier_path, Some(fig_save_path.clone())),
+        ("fig-upper", &fig_upper_path, None),
+        ("swc-copier", &swc_copier_path, None),
+        ("swc-upper", &swc_upper_path, None),
+    ] {
+        let png_path = tmp.join(format!("{label}.png"));
+        let wav_path = tmp.join(format!("{label}.wav"));
+        let rep = execute_run(
+            &RunArgs {
+                system: None,
+                media: vec![rom_path.display().to_string()],
+                save: save_opt,
+                frames: Some(8),
+                dump_frame: Some(png_path.clone()),
+                dump_audio: Some(wav_path.clone()),
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+
+        assert_eq!(
+            rep.system,
+            SystemId::Snes,
+            "{label} must auto-detect as SystemId::Snes"
+        );
+        assert_eq!(rep.frames_executed, 8);
+        assert_eq!(
+            rep.final_frame_hash, baseline.final_frame_hash,
+            "{label} must produce identical framebuffer hash to baseline .sfc"
+        );
+        assert!(rep.audio_frames_captured >= 8 * 780);
+
+        let img = read_rgba_png(&png_path).unwrap();
+        let frame_cmp =
+            compare_frames(&baseline_img, &img, &FrameCompareConfig::default()).unwrap();
+        assert!(
+            frame_cmp.passed && frame_cmp.exact_match,
+            "{label}: {}",
+            frame_cmp.summary
+        );
+
+        let aud = read_wav(&wav_path).unwrap();
+        let aud_cmp = compare_audio(&baseline_aud, &aud, &AudioCompareConfig::default()).unwrap();
+        assert!(aud_cmp.passed, "{label}: {}", aud_cmp.summary);
+    }
+
+    // Verify Battery SRAM flushed cleanly for the 512-byte copier-headered `.fig` run
+    let fig_sram = fs::read(&fig_save_path).unwrap();
+    assert_eq!(fig_sram.len(), 8192);
+    assert_eq!(fig_sram[0], 0x5C);
+    assert_eq!(fig_sram[1], 0xA3);
+    assert!(fig_sram[2] > 0);
+
+    // Verify `bench` also auto-detects `.fig` and `.swc` with `--system` OMITTED
+    let baseline_bench = execute_bench(
+        &BenchArgs {
+            system: None,
+            media: vec![sfc_path.display().to_string()],
+            frames: 6,
+            warmup: 2,
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+    for rom_path in [&fig_copier_path, &swc_copier_path] {
+        let bench_rep = execute_bench(
+            &BenchArgs {
+                system: None,
+                media: vec![rom_path.display().to_string()],
+                frames: 6,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(bench_rep.system, "snes");
+        assert_eq!(bench_rep.frames, 6);
+        assert_eq!(bench_rep.final_frame_hash, baseline_bench.final_frame_hash);
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }

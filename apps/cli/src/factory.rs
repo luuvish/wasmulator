@@ -1192,6 +1192,26 @@ mod tests {
             snes_media_slots::CARTRIDGE
         );
         assert_eq!(
+            resolve_primary_media_slot(SystemId::Snes, Path::new("game.smc")),
+            snes_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Snes, Path::new("game.fig")),
+            snes_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Snes, Path::new("GAME.FIG")),
+            snes_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Snes, Path::new("game.swc")),
+            snes_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Snes, Path::new("GAME.SWC")),
+            snes_media_slots::CARTRIDGE
+        );
+        assert_eq!(
             resolve_primary_media_slot(SystemId::Snes, Path::new("save.srm")),
             snes_media_slots::BATTERY_SRAM
         );

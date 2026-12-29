@@ -47,7 +47,7 @@ pub enum Command {
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc` -> `snes`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -170,7 +170,7 @@ pub struct TestSuiteArgs {
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc` -> `snes`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -337,7 +337,7 @@ pub struct MovieArgs {
 #[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc` -> `snes`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -426,7 +426,7 @@ pub enum GraphicsModeArg {
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc` -> `snes`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -520,11 +520,15 @@ pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     })
 }
 
-/// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc` -> SNES, `.nes`/`.unf`/`.fds`
-/// -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX).
+/// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc`/`.fig`/`.swc` -> SNES,
+/// `.nes`/`.unf`/`.fds` -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX).
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("sfc") || ext.eq_ignore_ascii_case("smc") {
+    if ext.eq_ignore_ascii_case("sfc")
+        || ext.eq_ignore_ascii_case("smc")
+        || ext.eq_ignore_ascii_case("fig")
+        || ext.eq_ignore_ascii_case("swc")
+    {
         Some(SystemId::Snes)
     } else if ext.eq_ignore_ascii_case("nes")
         || ext.eq_ignore_ascii_case("unf")
@@ -554,7 +558,7 @@ fn split_media_slot_spec(raw: &str) -> (Option<u8>, PathBuf) {
 }
 
 /// Resolves `--system` when explicitly provided, or infers it from media file extensions
-/// (notably `.sfc`/`.smc` -> `SystemId::Snes`).
+/// (notably `.sfc`/`.smc`/`.fig`/`.swc` -> `SystemId::Snes`).
 pub fn resolve_system_id(
     raw_system: Option<&str>,
     media_specs: &[String],
@@ -575,7 +579,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes> or a media file with a recognized extension like .sfc/.smc/.nes)",
+        "missing --system (pass --system <nes|msx|snes> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes)",
     )))
 }
 
@@ -982,5 +986,72 @@ mod tests {
         assert_eq!(msx_tui.mapper.as_deref(), Some("gamemaster2"));
         assert!(msx_tui.msx_audio);
         assert!(msx_tui.moonsound);
+    }
+
+    #[test]
+    fn infers_snes_system_from_sfc_smc_fig_swc_case_insensitively() {
+        for sample in [
+            "game.sfc",
+            "GAME.SFC",
+            "game.smc",
+            "GAME.SMC",
+            "game.fig",
+            "GAME.FIG",
+            "homebrew_copier.Fig",
+            "game.swc",
+            "GAME.SWC",
+            "homebrew_demo.Swc",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Snes),
+                "expected SystemId::Snes for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Snes
+            );
+            assert_eq!(
+                resolve_system_id(None, &[format!("0={sample}")], &[]).unwrap(),
+                SystemId::Snes
+            );
+        }
+
+        // Subcommands parse without `--system` and auto-resolve `.fig` and `.swc`
+        let cli_fig = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "profighter.fig",
+            "--save",
+            "profighter.srm",
+        ])
+        .unwrap();
+        let Command::Run(fig_run) = cli_fig.command else {
+            panic!("expected Run");
+        };
+        assert!(fig_run.system.is_none());
+        assert_eq!(
+            resolve_system_id(fig_run.system.as_deref(), &fig_run.media, &[]).unwrap(),
+            SystemId::Snes
+        );
+
+        let cli_swc =
+            Cli::try_parse_from(["wasmulator", "debug", "--media", "WILDCARD.SWC"]).unwrap();
+        let Command::Debug(swc_dbg) = cli_swc.command else {
+            panic!("expected Debug");
+        };
+        assert!(swc_dbg.system.is_none());
+        assert_eq!(
+            resolve_system_id(swc_dbg.system.as_deref(), &swc_dbg.media, &[]).unwrap(),
+            SystemId::Snes
+        );
+
+        // Unrecognized extension errors cleanly and mentions `.fig`/`.swc`
+        assert_eq!(infer_system_from_path(Path::new("unknown.bin")), None);
+        let err = resolve_system_id(None, &[String::from("unknown.bin")], &[]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(".fig"), "error should mention .fig: {msg}");
+        assert!(msg.contains(".swc"), "error should mention .swc: {msg}");
     }
 }
