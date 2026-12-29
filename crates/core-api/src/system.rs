@@ -13,8 +13,8 @@ use crate::storage::StorageError;
 /// Discriminants `1..=5` cover the v1 roadmap (Phases 1–5). Discriminants `6..=16` are
 /// permanently reserved in `docs/PLAN.md` for the Post-v1 Expansion Roadmap (Phases 6–15)
 /// to preserve `.wstate` / `.wmov` wire compatibility and are activated as each phase opens:
-/// `6 = Gba`, `7 = Gb`, `8 = Psx`, `9 = Pce`, `10 = Pc88`, `11 = Md`, `12 = Sms`,
-/// `13 = X68k`, `14 = Pc98`, `15 = N64`, `16 = Dc`.
+/// `6 = Gba` (active as of Phase 6), `7 = Gb`, `8 = Psx`, `9 = Pce`, `10 = Pc88`, `11 = Md`,
+/// `12 = Sms`, `13 = X68k`, `14 = Pc98`, `15 = N64`, `16 = Dc`.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SystemId {
@@ -23,6 +23,7 @@ pub enum SystemId {
     Snes = 3,
     Nds = 4,
     Psp = 5,
+    Gba = 6,
 }
 
 impl SystemId {
@@ -35,6 +36,7 @@ impl SystemId {
             3 => Some(Self::Snes),
             4 => Some(Self::Nds),
             5 => Some(Self::Psp),
+            6 => Some(Self::Gba),
             _ => None,
         }
     }
@@ -48,10 +50,11 @@ impl SystemId {
             Self::Snes => "snes",
             Self::Nds => "nds",
             Self::Psp => "psp",
+            Self::Gba => "gba",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -63,6 +66,8 @@ impl SystemId {
             Some(Self::Nds)
         } else if slug.eq_ignore_ascii_case("psp") {
             Some(Self::Psp)
+        } else if slug.eq_ignore_ascii_case("gba") {
+            Some(Self::Gba)
         } else {
             None
         }
@@ -343,9 +348,12 @@ mod tests {
             (3, "snes", SystemId::Snes),
             (4, "Nds", SystemId::Nds),
             (5, "psp", SystemId::Psp),
+            (6, "gba", SystemId::Gba),
+            (6, "GBA", SystemId::Gba),
         ] {
             assert_eq!(SystemId::from_u16(raw), Some(expected));
             assert_eq!(SystemId::from_slug(slug), Some(expected));
+            assert_eq!(expected.as_str(), slug.to_ascii_lowercase());
         }
         assert_eq!(SystemId::from_u16(99), None);
         assert_eq!(SystemId::from_slug("unknown"), None);

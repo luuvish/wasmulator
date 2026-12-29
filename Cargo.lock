@@ -1574,6 +1574,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-gba"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-arm",
+ "wasmulator-runtime-common",
+ "wasmulator-wasm-bridge",
+]
+
+[[package]]
 name = "wasmulator-msx"
 version = "0.1.0"
 dependencies = [

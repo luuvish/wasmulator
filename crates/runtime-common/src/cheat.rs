@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Clean-room Universal Cheat Engine: NES/SNES Game Genie, Pro Action Replay, Action Replay DS
-//! (`ArdsCheatDecoder`), PSP CWCheat (`CwCheatDecoder`), Raw memory cheats, CoW Fastmem ROM patch
-//! coordinator, per-frame RAM applicator, and interactive RAM Searcher.
+//! (`ArdsCheatDecoder`), GBA GameShark / Action Replay v1/v3 (`GbaCheatDecoder`), PSP CWCheat
+//! (`CwCheatDecoder`), Raw memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM
+//! applicator, and interactive RAM Searcher.
 
 use wasmulator_core_api::{
     CheatCodeDecoder, CheatDecodeError, CheatEntry, CheatKind, CheatTable, CheatWidth,
@@ -540,6 +541,332 @@ impl CheatCodeDecoder for ArdsCheatDecoder {
             ))),
             many => Err(CheatDecodeError::InvalidSyntax(format!(
                 "ARDS script produced {} writes; use ArdsCheatDecoder::decode_script",
+                many.len()
+            ))),
+        }
+    }
+}
+
+/// Maximum serial expansion count allowed for GBA GameShark / Action Replay `0x4` slide codes.
+const GBA_CHEAT_MAX_SLIDE_COUNT: usize = 4096;
+
+/// Clean-room GBA GameShark / Action Replay v1/v3 raw decrypted cheat decoder supporting standard
+/// 8-hex + 8-hex pairs (`XXXXXXXX YYYYYYYY` — single-line or multi-line separated by whitespace,
+/// newlines, or `;`).
+///
+/// Supported raw GBA GameShark / Action Replay v1/v3 opcodes:
+/// - `0x0`: 8-bit RAM write (`0BAAAAAA 000000VV` -> `[0x0BAAAAAA] = VV`)
+/// - `0x1`: 16-bit RAM write (`1BAAAAAA 0000VVVV` -> `[0x0BAAAAAA] = VVVV`)
+/// - `0x2`: 32-bit RAM write (`2BAAAAAA VVVVVVVV` -> `[0x0BAAAAAA] = VVVVVVVV`)
+/// - `0x4`: Slide / serial write (`4BAAAAAA VVVVVVVV` + `CCCCSSSS IIIIIIII`: writes `CCCC`
+///   elements starting at `0x0BAAAAAA` with byte step `SSSS`, initial value `VVVVVVVV`, and
+///   per-step value increment `IIIIIIII`; width `U8`/`U16`/`U32` selected cleanly from step/value)
+/// - `0x6`: 16-bit ROM patch (`6BAAAAAA 0000VVVV` -> two `RomCompareReplace` bytes)
+/// - `0x7` / `0x9` / `0xD`: 16-bit equality conditional (`if u16 [0x0BAAAAAA] == VVVV`, sets
+///   `compare` on matching subsequent 16-bit RAM write; `D0000000 00000000` pops / `D2000000
+///   00000000` clears active conditionals)
+/// - `0x8`: 8-bit equality conditional (`if u8 [0x0BAAAAAA] == VV`)
+/// - `0xA`: 32-bit equality conditional (`if u32 [0x0BAAAAAA] == VVVVVVVV`)
+/// - `0xE`: Multi-byte patch block (`EBAAAAAA NNNNNNNN` followed by `ceil(N / 8)` 8-byte data
+///   lines in little-endian order)
+#[derive(Copy, Clone, Debug, Default)]
+pub struct GbaCheatDecoder;
+
+#[derive(Copy, Clone, Debug)]
+struct GbaCondition {
+    addr: u32,
+    width: CheatWidth,
+    expected: u32,
+}
+
+impl GbaCheatDecoder {
+    /// Parses a single-line or multi-line raw GBA GameShark / Action Replay v1/v3 script into
+    /// clean [`CheatKind`] entries.
+    pub fn decode_script(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        let tokens: Vec<&str> = code
+            .split(|c: char| c.is_ascii_whitespace() || c == ';')
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+
+        let mut words = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            let hex = tok
+                .strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or(tok);
+            if let Some(bad) = hex.chars().find(|c| !c.is_ascii_hexdigit()) {
+                return Err(CheatDecodeError::InvalidCharacter(bad));
+            }
+            if hex.len() != 8 {
+                return Err(CheatDecodeError::InvalidLength {
+                    expected: "8 hex digits per GBA GameShark/AR word",
+                    actual: hex.len(),
+                });
+            }
+            let val = u32::from_str_radix(hex, 16).map_err(|_| {
+                CheatDecodeError::InvalidSyntax(format!("invalid GBA cheat hex '{tok}'"))
+            })?;
+            words.push(val);
+        }
+
+        if words.len() % 2 != 0 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "pairs of 8-hex GBA GameShark/AR words (XXXXXXXX YYYYYYYY)",
+                actual: words.len(),
+            });
+        }
+
+        let lines: Vec<(u32, u32)> = words
+            .chunks_exact(2)
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
+
+        let mut out = Vec::new();
+        let mut cond_stack: Vec<GbaCondition> = Vec::new();
+        let mut idx = 0usize;
+
+        while idx < lines.len() {
+            let (w0, w1) = lines[idx];
+            idx += 1;
+            let op = (w0 >> 28) & 0xF;
+            let addr = w0 & 0x0FFF_FFFF;
+
+            match op {
+                // 0x0: 8-bit RAM write
+                0x0 => {
+                    let compare = match cond_stack.last().copied() {
+                        Some(GbaCondition {
+                            addr: ca,
+                            width: CheatWidth::U8,
+                            expected,
+                        }) if ca == addr => Some(expected),
+                        _ => None,
+                    };
+                    out.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr,
+                        value: w1 & 0xFF,
+                        width: CheatWidth::U8,
+                        compare,
+                    });
+                }
+                // 0x1: 16-bit RAM write
+                0x1 => {
+                    let compare = match cond_stack.last().copied() {
+                        Some(GbaCondition {
+                            addr: ca,
+                            width: CheatWidth::U16,
+                            expected,
+                        }) if ca == addr => Some(expected),
+                        _ => None,
+                    };
+                    out.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr,
+                        value: w1 & 0xFFFF,
+                        width: CheatWidth::U16,
+                        compare,
+                    });
+                }
+                // 0x2: 32-bit RAM write
+                0x2 => {
+                    let compare = match cond_stack.last().copied() {
+                        Some(GbaCondition {
+                            addr: ca,
+                            width: CheatWidth::U32,
+                            expected,
+                        }) if ca == addr => Some(expected),
+                        _ => None,
+                    };
+                    out.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr,
+                        value: w1,
+                        width: CheatWidth::U32,
+                        compare,
+                    });
+                }
+                // 0x4: 2-line slide / serial write (`4BAAAAAA VVVVVVVV` + `CCCCSSSS IIIIIIII`)
+                0x4 => {
+                    if idx >= lines.len() {
+                        return Err(CheatDecodeError::InvalidSyntax(String::from(
+                            "truncated GBA 0x4 slide code (expected 2nd line CCCCSSSS IIIIIIII)",
+                        )));
+                    }
+                    let (w2, val_step) = lines[idx];
+                    idx += 1;
+                    let count = ((w2 >> 16) & 0xFFFF) as usize;
+                    let addr_step = w2 & 0xFFFF;
+                    if count == 0 || count > GBA_CHEAT_MAX_SLIDE_COUNT {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "GBA 0x4 slide count {count} out of range 1..={GBA_CHEAT_MAX_SLIDE_COUNT}"
+                        )));
+                    }
+                    let width = if w1 > 0xFFFF || val_step > 0xFFFF {
+                        CheatWidth::U32
+                    } else if addr_step == 1 || (addr_step % 2) != 0 {
+                        CheatWidth::U8
+                    } else if addr_step == 4
+                        || (addr_step >= 4 && (addr_step % 4) == 0 && w1 > 0xFF)
+                    {
+                        CheatWidth::U32
+                    } else {
+                        CheatWidth::U16
+                    };
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    for step in 0..count as u32 {
+                        out.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: addr.wrapping_add(step.wrapping_mul(addr_step)),
+                            value: w1.wrapping_add(step.wrapping_mul(val_step)) & mask,
+                            width,
+                            compare: None,
+                        });
+                    }
+                }
+                // 0x6: 16-bit ROM patch (`6BAAAAAA 0000VVVV`)
+                0x6 => {
+                    let lo = (w1 & 0xFF) as u8;
+                    let hi = ((w1 >> 8) & 0xFF) as u8;
+                    out.push(CheatKind::RomCompareReplace {
+                        addr,
+                        value: lo,
+                        compare: None,
+                    });
+                    out.push(CheatKind::RomCompareReplace {
+                        addr: addr.wrapping_add(1),
+                        value: hi,
+                        compare: None,
+                    });
+                }
+                // 0x7 / 0x9: 16-bit equality conditional
+                0x7 | 0x9 => {
+                    cond_stack.push(GbaCondition {
+                        addr,
+                        width: CheatWidth::U16,
+                        expected: w1 & 0xFFFF,
+                    });
+                }
+                // 0x8: 8-bit equality conditional
+                0x8 => {
+                    cond_stack.push(GbaCondition {
+                        addr,
+                        width: CheatWidth::U8,
+                        expected: w1 & 0xFF,
+                    });
+                }
+                // 0xA: 32-bit equality conditional
+                0xA => {
+                    cond_stack.push(GbaCondition {
+                        addr,
+                        width: CheatWidth::U32,
+                        expected: w1,
+                    });
+                }
+                // 0xD: terminator (`D0000000 00000000`, `D2000000 00000000`) or 16-bit equality conditional
+                0xD => {
+                    if w0 == 0xD000_0000 && w1 == 0 {
+                        let _ = cond_stack.pop();
+                    } else if w0 == 0xD200_0000 && w1 == 0 {
+                        cond_stack.clear();
+                    } else {
+                        cond_stack.push(GbaCondition {
+                            addr,
+                            width: CheatWidth::U16,
+                            expected: w1 & 0xFFFF,
+                        });
+                    }
+                }
+                // 0xE: Multi-byte patch block (`EBAAAAAA NNNNNNNN` + ceil(N / 8) data lines)
+                0xE => {
+                    let byte_len = w1 as u64;
+                    let data_lines_u64 = byte_len.div_ceil(8);
+                    let remaining_lines = (lines.len() - idx) as u64;
+                    if data_lines_u64 > remaining_lines {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "truncated GBA 0xE patch block: needs {data_lines_u64} data lines for {byte_len} bytes, only {remaining_lines} available"
+                        )));
+                    }
+                    let data_lines = data_lines_u64 as usize;
+                    let mut patch = Vec::with_capacity(data_lines * 8);
+                    for &(d0, d1) in &lines[idx..idx + data_lines] {
+                        patch.extend_from_slice(&d0.to_le_bytes());
+                        patch.extend_from_slice(&d1.to_le_bytes());
+                    }
+                    idx += data_lines;
+                    patch.truncate(byte_len as usize);
+
+                    let mut pos = 0usize;
+                    while pos + 4 <= patch.len() {
+                        let val = u32::from_le_bytes([
+                            patch[pos],
+                            patch[pos + 1],
+                            patch[pos + 2],
+                            patch[pos + 3],
+                        ]);
+                        out.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: addr.wrapping_add(pos as u32),
+                            value: val,
+                            width: CheatWidth::U32,
+                            compare: None,
+                        });
+                        pos += 4;
+                    }
+                    if pos + 2 <= patch.len() {
+                        let val = u16::from_le_bytes([patch[pos], patch[pos + 1]]) as u32;
+                        out.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: addr.wrapping_add(pos as u32),
+                            value: val,
+                            width: CheatWidth::U16,
+                            compare: None,
+                        });
+                        pos += 2;
+                    }
+                    if pos < patch.len() {
+                        out.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: addr.wrapping_add(pos as u32),
+                            value: patch[pos] as u32,
+                            width: CheatWidth::U8,
+                            compare: None,
+                        });
+                    }
+                }
+                _ => {
+                    return Err(CheatDecodeError::UnsupportedFormat(format!(
+                        "unsupported GBA GameShark/AR opcode 0x{op:X} in '{w0:08X} {w1:08X}'"
+                    )));
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+impl CheatCodeDecoder for GbaCheatDecoder {
+    fn format_name(&self) -> &'static str {
+        "GBA GameShark/AR"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let entries = Self::decode_script(code)?;
+        match entries.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(CheatDecodeError::InvalidSyntax(String::from(
+                "GBA GameShark/AR script produced no write operations",
+            ))),
+            many => Err(CheatDecodeError::InvalidSyntax(format!(
+                "GBA GameShark/AR script produced {} operations; use GbaCheatDecoder::decode_script",
                 many.len()
             ))),
         }
@@ -1565,6 +1892,35 @@ impl CheatEngine {
                 return Ok(first_id);
             }
         }
+        if system == SystemId::Gba && !trimmed.contains(':') {
+            let stripped: String = trimmed
+                .chars()
+                .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+                .collect();
+            if !(stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit())) {
+                let kinds = GbaCheatDecoder::decode_script(trimmed)?;
+                if kinds.is_empty() {
+                    return Err(CheatDecodeError::InvalidSyntax(String::from(
+                        "GBA GameShark/AR script produced no write operations",
+                    )));
+                }
+                let label = name.into();
+                let mut first_id = 0u32;
+                for (i, kind) in kinds.into_iter().enumerate() {
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label.clone(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind,
+                    });
+                    if i == 0 {
+                        first_id = id;
+                    }
+                }
+                return Ok(first_id);
+            }
+        }
         let kind = Self::decode_for_system(system, code)?;
         let id = self.table.add(CheatEntry {
             id: 0,
@@ -1627,6 +1983,13 @@ impl CheatEngine {
                 }
             }
             SystemId::Psp => CwCheatDecoder.decode(trimmed),
+            SystemId::Gba => {
+                if stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
+                    ProActionReplayDecoder.decode(trimmed)
+                } else {
+                    GbaCheatDecoder.decode(trimmed)
+                }
+            }
             SystemId::Msx => {
                 if stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
                     ProActionReplayDecoder.decode(trimmed)
@@ -2813,6 +3176,151 @@ mod tests {
         assert_eq!(
             u16::from_le_bytes([insp.ram[0x808], insp.ram[0x809]]),
             0x1234
+        );
+    }
+
+    #[test]
+    fn gba_cheat_decoder_supports_writes_slide_patch_and_conditionals() {
+        assert_eq!(GbaCheatDecoder.format_name(), "GBA GameShark/AR");
+
+        // 8-bit, 16-bit, 32-bit direct RAM writes (EWRAM 0x02xxxxxx & IWRAM 0x03xxxxxx)
+        let w8 = GbaCheatDecoder.decode("02001234 00000063").unwrap();
+        assert_eq!(
+            w8,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0200_1234,
+                value: 0x63,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        let w16 = GbaCheatDecoder.decode("13000100 ABCD03E7").unwrap();
+        assert_eq!(
+            w16,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0300_0100,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        let w32 = GbaCheatDecoder.decode("22020000 DEADBEEF").unwrap();
+        assert_eq!(
+            w32,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0202_0000,
+                value: 0xDEAD_BEEF,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+
+        // Slide code: 3 halfwords starting at 0x0200_0400, step +2, initial 0x0010, val_inc +0x0005
+        let slide = GbaCheatDecoder::decode_script("42000400 00000010\n00030002 00000005").unwrap();
+        assert_eq!(
+            slide,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_0400,
+                    value: 0x0010,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_0402,
+                    value: 0x0015,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_0404,
+                    value: 0x001A,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+            ]
+        );
+
+        // Conditional compare codes (8/16/32-bit + D0/D2 terminators)
+        let cond_script = "\
+            82001000 00000005\n\
+            02001000 00000009\n\
+            D0000000 00000000\n\
+            D2001004 0000000A\n\
+            12001004 000000FF\n\
+            D2000000 00000000\n\
+            A2001008 11223344\n\
+            22001008 55667788\n\
+            D2000000 00000000";
+        let conds = GbaCheatDecoder::decode_script(cond_script).unwrap();
+        assert_eq!(
+            conds,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_1000,
+                    value: 0x09,
+                    width: CheatWidth::U8,
+                    compare: Some(0x05),
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_1004,
+                    value: 0xFF,
+                    width: CheatWidth::U16,
+                    compare: Some(0x0A),
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_1008,
+                    value: 0x5566_7788,
+                    width: CheatWidth::U32,
+                    compare: Some(0x1122_3344),
+                },
+            ]
+        );
+
+        // 0xE multi-byte patch block (7 bytes -> U32 + U16 + U8)
+        let patch = GbaCheatDecoder::decode_script("E2000200 00000007\n44332211 00776655").unwrap();
+        assert_eq!(patch.len(), 3);
+        assert_eq!(
+            patch[0],
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0200_0200,
+                value: 0x4433_2211,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+
+        // CheatEngine routes SystemId::Gba cleanly for both GameShark/AR and Raw syntax
+        let mut engine = CheatEngine::new();
+        let id = engine
+            .parse_and_add(
+                SystemId::Gba,
+                "GBA Slide",
+                "42000400 00000010\n00020002 00000001",
+            )
+            .unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(engine.table().entries().len(), 2);
+        let raw_kind = CheatEngine::decode_for_system(SystemId::Gba, "02000010:16:1234").unwrap();
+        assert_eq!(
+            raw_kind,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0200_0010,
+                value: 0x1234,
+                width: CheatWidth::U16,
+                compare: None,
+            }
         );
     }
 }
