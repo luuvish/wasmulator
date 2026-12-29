@@ -119,7 +119,7 @@ fn execute_op_cold<B: BusR3000a>(
     let mut cycles = fetch_cycles;
 
     macro_rules! raise {
-        ($code:expr, $ce:expr, $dbg:expr) => {
+        ($code:expr, $dbg:expr) => {
             return fault(
                 state,
                 pending_reg,
@@ -130,7 +130,7 @@ fn execute_op_cold<B: BusR3000a>(
                     in_delay_slot: cur_in_delay,
                     branch_taken: cur_branch_taken,
                     jumpdest: cur_next_pc,
-                    ce: $ce,
+                    ce: ((op.raw >> 26) & 3) as u8,
                     is_debug_break: $dbg,
                 },
                 cycles,
@@ -140,10 +140,33 @@ fn execute_op_cold<B: BusR3000a>(
 
     match op.kind {
         OpKind::Reserved => {
-            raise!(ExceptionCode::ReservedInstruction, 0, false);
+            raise!(ExceptionCode::ReservedInstruction, false);
         }
         OpKind::CopUnusable => {
-            raise!(ExceptionCode::CoprocessorUnusable, op.sub, false);
+            // Absent/non-data-port coprocessor opcodes (COP1, COP3, LWC0/1/3, SWC0/1/3):
+            // trap with CoprocessorUnusable when SR.CU[sub] == 0, else execute as NOP.
+            let cu_bit = 1u32 << (28 + (op.sub & 3));
+            if (state.cop0.sr & cu_bit) == 0 {
+                raise!(ExceptionCode::CoprocessorUnusable, false);
+            }
+            advance_normal(state, cur_next_pc);
+        }
+        OpKind::Cop0Nop => {
+            if !state.cop0.cop0_usable() {
+                raise!(ExceptionCode::CoprocessorUnusable, false);
+            }
+            advance_normal(state, cur_next_pc);
+        }
+        OpKind::CopReserved => {
+            let usable = if op.sub == 0 {
+                state.cop0.cop0_usable()
+            } else {
+                state.cop0.cop2_usable()
+            };
+            if !usable {
+                raise!(ExceptionCode::CoprocessorUnusable, false);
+            }
+            raise!(ExceptionCode::ReservedInstruction, false);
         }
         OpKind::Addi => {
             let rs = state.read_gpr(op.a) as i32;
@@ -153,7 +176,7 @@ fn execute_op_cold<B: BusR3000a>(
                     write_gpr(state, &mut pending_reg, op.b, sum as u32);
                     advance_normal(state, cur_next_pc);
                 }
-                None => raise!(ExceptionCode::Overflow, 0, false),
+                None => raise!(ExceptionCode::Overflow, false),
             }
         }
         OpKind::Add => {
@@ -164,7 +187,7 @@ fn execute_op_cold<B: BusR3000a>(
                     write_gpr(state, &mut pending_reg, op.c, sum as u32);
                     advance_normal(state, cur_next_pc);
                 }
-                None => raise!(ExceptionCode::Overflow, 0, false),
+                None => raise!(ExceptionCode::Overflow, false),
             }
         }
         OpKind::Sub => {
@@ -175,7 +198,7 @@ fn execute_op_cold<B: BusR3000a>(
                     write_gpr(state, &mut pending_reg, op.c, diff as u32);
                     advance_normal(state, cur_next_pc);
                 }
-                None => raise!(ExceptionCode::Overflow, 0, false),
+                None => raise!(ExceptionCode::Overflow, false),
             }
         }
         OpKind::Mult => {
@@ -225,27 +248,42 @@ fn execute_op_cold<B: BusR3000a>(
             let addr = state.read_gpr(op.a).wrapping_add(op.imm);
             if state.cop0.in_user_mode() && addr >= 0x8000_0000 {
                 state.cop0.bad_vaddr = addr;
-                raise!(ExceptionCode::AddressErrorLoad, 0, false);
+                raise!(ExceptionCode::AddressErrorLoad, false);
             }
             let aligned = addr & !3;
             if state.cop0.check_data_breakpoint(aligned, false) {
-                raise!(ExceptionCode::Breakpoint, 0, true);
+                raise!(ExceptionCode::Breakpoint, true);
             }
-            let mem = if load_is_isolated(state, aligned) {
-                state.icache.read_isolated(aligned, state.tag_test_mode)
-            } else {
-                bus.read32(aligned)
-            };
             let cur = if op.b != 0 && pending_reg == op.b {
                 pending_val
             } else {
                 state.read_gpr(op.b)
             };
-            let merged = match addr & 3 {
-                0 => (cur & 0x00FF_FFFF) | (mem << 24),
-                1 => (cur & 0x0000_FFFF) | (mem << 16),
-                2 => (cur & 0x0000_00FF) | (mem << 8),
-                _ => mem,
+            let merged = if load_is_isolated(state, aligned) {
+                let mem = state.icache.read_isolated(aligned, state.tag_test_mode);
+                match addr & 3 {
+                    0 => (cur & 0x00FF_FFFF) | (mem << 24),
+                    1 => (cur & 0x0000_FFFF) | (mem << 16),
+                    2 => (cur & 0x0000_00FF) | (mem << 8),
+                    _ => mem,
+                }
+            } else {
+                match addr & 3 {
+                    0 => {
+                        let b = u32::from(bus.read8(addr));
+                        (cur & 0x00FF_FFFF) | (b << 24)
+                    }
+                    1 => {
+                        let h = u32::from(bus.read16(aligned));
+                        (cur & 0x0000_FFFF) | (h << 16)
+                    }
+                    2 => {
+                        let h = u32::from(bus.read16(aligned));
+                        let b = u32::from(bus.read8(addr));
+                        (cur & 0x0000_00FF) | (h << 8) | (b << 24)
+                    }
+                    _ => bus.read32(aligned),
+                }
             };
             schedule_load(state, &mut pending_reg, op.b, merged);
             advance_normal(state, cur_next_pc);
@@ -254,27 +292,42 @@ fn execute_op_cold<B: BusR3000a>(
             let addr = state.read_gpr(op.a).wrapping_add(op.imm);
             if state.cop0.in_user_mode() && addr >= 0x8000_0000 {
                 state.cop0.bad_vaddr = addr;
-                raise!(ExceptionCode::AddressErrorLoad, 0, false);
+                raise!(ExceptionCode::AddressErrorLoad, false);
             }
             let aligned = addr & !3;
             if state.cop0.check_data_breakpoint(aligned, false) {
-                raise!(ExceptionCode::Breakpoint, 0, true);
+                raise!(ExceptionCode::Breakpoint, true);
             }
-            let mem = if load_is_isolated(state, aligned) {
-                state.icache.read_isolated(aligned, state.tag_test_mode)
-            } else {
-                bus.read32(aligned)
-            };
             let cur = if op.b != 0 && pending_reg == op.b {
                 pending_val
             } else {
                 state.read_gpr(op.b)
             };
-            let merged = match addr & 3 {
-                0 => mem,
-                1 => (cur & 0xFF00_0000) | (mem >> 8),
-                2 => (cur & 0xFFFF_0000) | (mem >> 16),
-                _ => (cur & 0xFFFF_FF00) | (mem >> 24),
+            let merged = if load_is_isolated(state, aligned) {
+                let mem = state.icache.read_isolated(aligned, state.tag_test_mode);
+                match addr & 3 {
+                    0 => mem,
+                    1 => (cur & 0xFF00_0000) | (mem >> 8),
+                    2 => (cur & 0xFFFF_0000) | (mem >> 16),
+                    _ => (cur & 0xFFFF_FF00) | (mem >> 24),
+                }
+            } else {
+                match addr & 3 {
+                    0 => bus.read32(addr),
+                    1 => {
+                        let b = u32::from(bus.read8(addr));
+                        let h = u32::from(bus.read16(addr.wrapping_add(1)));
+                        (cur & 0xFF00_0000) | b | (h << 8)
+                    }
+                    2 => {
+                        let h = u32::from(bus.read16(addr));
+                        (cur & 0xFFFF_0000) | h
+                    }
+                    _ => {
+                        let b = u32::from(bus.read8(addr));
+                        (cur & 0xFFFF_FF00) | b
+                    }
+                }
             };
             schedule_load(state, &mut pending_reg, op.b, merged);
             advance_normal(state, cur_next_pc);
@@ -283,30 +336,36 @@ fn execute_op_cold<B: BusR3000a>(
             let addr = state.read_gpr(op.a).wrapping_add(op.imm);
             if state.cop0.in_user_mode() && addr >= 0x8000_0000 {
                 state.cop0.bad_vaddr = addr;
-                raise!(ExceptionCode::AddressErrorStore, 0, false);
+                raise!(ExceptionCode::AddressErrorStore, false);
             }
             let aligned = addr & !3;
             if state.cop0.check_data_breakpoint(aligned, true) {
-                raise!(ExceptionCode::Breakpoint, 0, true);
+                raise!(ExceptionCode::Breakpoint, true);
             }
             let rt = state.read_gpr(op.b);
-            let (mask, shifted) = match addr & 3 {
-                0 => (0x0000_00FFu32, rt >> 24),
-                1 => (0x0000_FFFFu32, rt >> 16),
-                2 => (0x00FF_FFFFu32, rt >> 8),
-                _ => (0xFFFF_FFFFu32, rt),
-            };
             if load_is_isolated(state, aligned) {
+                let (mask, shifted) = match addr & 3 {
+                    0 => (0x0000_00FFu32, rt >> 24),
+                    1 => (0x0000_FFFFu32, rt >> 16),
+                    2 => (0x00FF_FFFFu32, rt >> 8),
+                    _ => (0xFFFF_FFFFu32, rt),
+                };
                 state
                     .icache
                     .write_isolated(aligned, shifted, mask, state.tag_test_mode);
                 state.icache_epoch = state.icache_epoch.wrapping_add(1);
                 broke_block = true;
             } else {
-                let mem = bus.read32(aligned);
-                let out = (mem & !mask) | shifted;
-                bus.write32(aligned, out);
-                store_span = Some(StoreSpan::range(aligned, aligned.wrapping_add(3)));
+                match addr & 3 {
+                    0 => bus.write8(addr, (rt >> 24) as u8),
+                    1 => bus.write16(aligned, (rt >> 16) as u16),
+                    2 => {
+                        bus.write16(aligned, (rt >> 8) as u16);
+                        bus.write8(addr, (rt >> 24) as u8);
+                    }
+                    _ => bus.write32(aligned, rt),
+                }
+                store_span = Some(StoreSpan::range(aligned, addr));
             }
             advance_normal(state, cur_next_pc);
         }
@@ -314,30 +373,36 @@ fn execute_op_cold<B: BusR3000a>(
             let addr = state.read_gpr(op.a).wrapping_add(op.imm);
             if state.cop0.in_user_mode() && addr >= 0x8000_0000 {
                 state.cop0.bad_vaddr = addr;
-                raise!(ExceptionCode::AddressErrorStore, 0, false);
+                raise!(ExceptionCode::AddressErrorStore, false);
             }
             let aligned = addr & !3;
             if state.cop0.check_data_breakpoint(aligned, true) {
-                raise!(ExceptionCode::Breakpoint, 0, true);
+                raise!(ExceptionCode::Breakpoint, true);
             }
             let rt = state.read_gpr(op.b);
-            let (mask, shifted) = match addr & 3 {
-                0 => (0xFFFF_FFFFu32, rt),
-                1 => (0xFFFF_FF00u32, rt << 8),
-                2 => (0xFFFF_0000u32, rt << 16),
-                _ => (0xFF00_0000u32, rt << 24),
-            };
             if load_is_isolated(state, aligned) {
+                let (mask, shifted) = match addr & 3 {
+                    0 => (0xFFFF_FFFFu32, rt),
+                    1 => (0xFFFF_FF00u32, rt << 8),
+                    2 => (0xFFFF_0000u32, rt << 16),
+                    _ => (0xFF00_0000u32, rt << 24),
+                };
                 state
                     .icache
                     .write_isolated(aligned, shifted, mask, state.tag_test_mode);
                 state.icache_epoch = state.icache_epoch.wrapping_add(1);
                 broke_block = true;
             } else {
-                let mem = bus.read32(aligned);
-                let out = (mem & !mask) | shifted;
-                bus.write32(aligned, out);
-                store_span = Some(StoreSpan::range(aligned, aligned.wrapping_add(3)));
+                match addr & 3 {
+                    0 => bus.write32(addr, rt),
+                    1 => {
+                        bus.write8(addr, rt as u8);
+                        bus.write16(addr.wrapping_add(1), (rt >> 8) as u16);
+                    }
+                    2 => bus.write16(addr, rt as u16),
+                    _ => bus.write8(addr, rt as u8),
+                }
+                store_span = Some(StoreSpan::range(addr, aligned.wrapping_add(3)));
             }
             advance_normal(state, cur_next_pc);
         }
@@ -356,7 +421,7 @@ fn execute_op_cold<B: BusR3000a>(
                     in_delay_slot: cur_in_delay,
                     branch_taken: cur_branch_taken,
                     jumpdest: cur_next_pc,
-                    ce: 0,
+                    ce: ((op.raw >> 26) & 3) as u8,
                     is_debug_break: false,
                 },
             );
@@ -365,11 +430,11 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::Break => {
             state.cop0.update_irq_line(bus.irq_pending());
-            raise!(ExceptionCode::Breakpoint, 0, false);
+            raise!(ExceptionCode::Breakpoint, false);
         }
         OpKind::Mfc0 => {
             if !state.cop0.cop0_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 0, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             if op.c == cop0::reg::CAUSE {
                 state.cop0.update_irq_line(bus.irq_pending());
@@ -380,7 +445,7 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::Mtc0 => {
             if !state.cop0.cop0_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 0, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             let val = state.read_gpr(op.b);
             state.cop0.write(op.c, val);
@@ -389,7 +454,7 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::Rfe => {
             if !state.cop0.cop0_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 0, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             state.cop0.rfe();
             advance_normal(state, cur_next_pc);
@@ -397,7 +462,7 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::Mfc2 => {
             if !state.cop0.cop2_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 2, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             let val = state.gte.read_data(op.c);
             schedule_load(state, &mut pending_reg, op.b, val);
@@ -405,7 +470,7 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::Cfc2 => {
             if !state.cop0.cop2_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 2, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             let val = state.gte.read_control(op.c);
             schedule_load(state, &mut pending_reg, op.b, val);
@@ -413,7 +478,7 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::Mtc2 => {
             if !state.cop0.cop2_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 2, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             let val = state.read_gpr(op.b);
             state.gte.write_data(op.c, val);
@@ -421,7 +486,7 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::Ctc2 => {
             if !state.cop0.cop2_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 2, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             let val = state.read_gpr(op.b);
             state.gte.write_control(op.c, val);
@@ -429,15 +494,15 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::Lwc2 => {
             if !state.cop0.cop2_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 2, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             let addr = state.read_gpr(op.a).wrapping_add(op.imm);
             if (addr & 3) != 0 || (state.cop0.in_user_mode() && addr >= 0x8000_0000) {
                 state.cop0.bad_vaddr = addr;
-                raise!(ExceptionCode::AddressErrorLoad, 0, false);
+                raise!(ExceptionCode::AddressErrorLoad, false);
             }
             if state.cop0.check_data_breakpoint(addr, false) {
-                raise!(ExceptionCode::Breakpoint, 0, true);
+                raise!(ExceptionCode::Breakpoint, true);
             }
             let word = if load_is_isolated(state, addr) {
                 state.icache.read_isolated(addr, state.tag_test_mode)
@@ -449,15 +514,15 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::Swc2 => {
             if !state.cop0.cop2_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 2, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             let addr = state.read_gpr(op.a).wrapping_add(op.imm);
             if (addr & 3) != 0 || (state.cop0.in_user_mode() && addr >= 0x8000_0000) {
                 state.cop0.bad_vaddr = addr;
-                raise!(ExceptionCode::AddressErrorStore, 0, false);
+                raise!(ExceptionCode::AddressErrorStore, false);
             }
             if state.cop0.check_data_breakpoint(addr, true) {
-                raise!(ExceptionCode::Breakpoint, 0, true);
+                raise!(ExceptionCode::Breakpoint, true);
             }
             let val = state.gte.read_data(op.b);
             if load_is_isolated(state, addr) {
@@ -474,7 +539,7 @@ fn execute_op_cold<B: BusR3000a>(
         }
         OpKind::GteCmd => {
             if !state.cop0.cop2_usable() {
-                raise!(ExceptionCode::CoprocessorUnusable, 2, false);
+                raise!(ExceptionCode::CoprocessorUnusable, false);
             }
             let gte_cycles = state.gte.execute(op.imm);
             cycles = fetch_cycles.saturating_sub(1).saturating_add(gte_cycles);
@@ -517,7 +582,7 @@ pub fn execute_op<B: BusR3000a>(
     let cycles = fetch_cycles;
 
     macro_rules! raise {
-        ($code:expr, $ce:expr, $dbg:expr) => {
+        ($code:expr, $dbg:expr) => {
             return fault(
                 state,
                 pending_reg,
@@ -528,7 +593,7 @@ pub fn execute_op<B: BusR3000a>(
                     in_delay_slot: cur_in_delay,
                     branch_taken: cur_branch_taken,
                     jumpdest: cur_next_pc,
-                    ce: $ce,
+                    ce: ((op.raw >> 26) & 3) as u8,
                     is_debug_break: $dbg,
                 },
                 cycles,
@@ -676,12 +741,12 @@ pub fn execute_op<B: BusR3000a>(
 
         // ---- Branches & Jumps ----
         OpKind::J => {
-            let target = (cur_pc.wrapping_add(4) & 0xF000_0000) | op.imm;
+            let target = (cur_next_pc & 0xF000_0000) | op.imm;
             advance_branch(state, cur_next_pc, true, target);
         }
         OpKind::Jal => {
-            let target = (cur_pc.wrapping_add(4) & 0xF000_0000) | op.imm;
-            let link = cur_pc.wrapping_add(8);
+            let target = (cur_next_pc & 0xF000_0000) | op.imm;
+            let link = cur_next_pc.wrapping_add(4);
             write_gpr(state, &mut pending_reg, 31, link);
             advance_branch(state, cur_next_pc, true, target);
         }
@@ -691,28 +756,28 @@ pub fn execute_op<B: BusR3000a>(
         }
         OpKind::Jalr => {
             let target = state.read_gpr(op.a);
-            let link = cur_pc.wrapping_add(8);
+            let link = cur_next_pc.wrapping_add(4);
             write_gpr(state, &mut pending_reg, op.c, link);
             advance_branch(state, cur_next_pc, true, target);
         }
         OpKind::Beq => {
             let taken = state.read_gpr(op.a) == state.read_gpr(op.b);
-            let target = cur_pc.wrapping_add(4).wrapping_add(op.imm);
+            let target = cur_next_pc.wrapping_add(op.imm);
             advance_branch(state, cur_next_pc, taken, target);
         }
         OpKind::Bne => {
             let taken = state.read_gpr(op.a) != state.read_gpr(op.b);
-            let target = cur_pc.wrapping_add(4).wrapping_add(op.imm);
+            let target = cur_next_pc.wrapping_add(op.imm);
             advance_branch(state, cur_next_pc, taken, target);
         }
         OpKind::Blez => {
             let taken = (state.read_gpr(op.a) as i32) <= 0;
-            let target = cur_pc.wrapping_add(4).wrapping_add(op.imm);
+            let target = cur_next_pc.wrapping_add(op.imm);
             advance_branch(state, cur_next_pc, taken, target);
         }
         OpKind::Bgtz => {
             let taken = (state.read_gpr(op.a) as i32) > 0;
-            let target = cur_pc.wrapping_add(4).wrapping_add(op.imm);
+            let target = cur_next_pc.wrapping_add(op.imm);
             advance_branch(state, cur_next_pc, taken, target);
         }
         OpKind::Bcondz => {
@@ -721,10 +786,10 @@ pub fn execute_op<B: BusR3000a>(
             let link = (op.sub & 2) != 0;
             let taken = if bgez { rs_val >= 0 } else { rs_val < 0 };
             if link {
-                let ret = cur_pc.wrapping_add(8);
+                let ret = cur_next_pc.wrapping_add(4);
                 write_gpr(state, &mut pending_reg, 31, ret);
             }
-            let target = cur_pc.wrapping_add(4).wrapping_add(op.imm);
+            let target = cur_next_pc.wrapping_add(op.imm);
             advance_branch(state, cur_next_pc, taken, target);
         }
 
@@ -736,10 +801,10 @@ pub fn execute_op<B: BusR3000a>(
             } else {
                 if state.cop0.in_user_mode() && addr >= 0x8000_0000 {
                     state.cop0.bad_vaddr = addr;
-                    raise!(ExceptionCode::AddressErrorLoad, 0, false);
+                    raise!(ExceptionCode::AddressErrorLoad, false);
                 }
                 if state.cop0.check_data_breakpoint(addr, false) {
-                    raise!(ExceptionCode::Breakpoint, 0, true);
+                    raise!(ExceptionCode::Breakpoint, true);
                 }
                 if load_is_isolated(state, addr) {
                     let w = state.icache.read_isolated(addr, state.tag_test_mode);
@@ -759,10 +824,10 @@ pub fn execute_op<B: BusR3000a>(
             } else {
                 if state.cop0.in_user_mode() && addr >= 0x8000_0000 {
                     state.cop0.bad_vaddr = addr;
-                    raise!(ExceptionCode::AddressErrorLoad, 0, false);
+                    raise!(ExceptionCode::AddressErrorLoad, false);
                 }
                 if state.cop0.check_data_breakpoint(addr, false) {
-                    raise!(ExceptionCode::Breakpoint, 0, true);
+                    raise!(ExceptionCode::Breakpoint, true);
                 }
                 if load_is_isolated(state, addr) {
                     let w = state.icache.read_isolated(addr, state.tag_test_mode);
@@ -781,10 +846,10 @@ pub fn execute_op<B: BusR3000a>(
             } else {
                 if (addr & 1) != 0 || (state.cop0.in_user_mode() && addr >= 0x8000_0000) {
                     state.cop0.bad_vaddr = addr;
-                    raise!(ExceptionCode::AddressErrorLoad, 0, false);
+                    raise!(ExceptionCode::AddressErrorLoad, false);
                 }
                 if state.cop0.check_data_breakpoint(addr, false) {
-                    raise!(ExceptionCode::Breakpoint, 0, true);
+                    raise!(ExceptionCode::Breakpoint, true);
                 }
                 if load_is_isolated(state, addr) {
                     let w = state.icache.read_isolated(addr, state.tag_test_mode);
@@ -804,10 +869,10 @@ pub fn execute_op<B: BusR3000a>(
             } else {
                 if (addr & 1) != 0 || (state.cop0.in_user_mode() && addr >= 0x8000_0000) {
                     state.cop0.bad_vaddr = addr;
-                    raise!(ExceptionCode::AddressErrorLoad, 0, false);
+                    raise!(ExceptionCode::AddressErrorLoad, false);
                 }
                 if state.cop0.check_data_breakpoint(addr, false) {
-                    raise!(ExceptionCode::Breakpoint, 0, true);
+                    raise!(ExceptionCode::Breakpoint, true);
                 }
                 if load_is_isolated(state, addr) {
                     let w = state.icache.read_isolated(addr, state.tag_test_mode);
@@ -826,10 +891,10 @@ pub fn execute_op<B: BusR3000a>(
             } else {
                 if (addr & 3) != 0 || (state.cop0.in_user_mode() && addr >= 0x8000_0000) {
                     state.cop0.bad_vaddr = addr;
-                    raise!(ExceptionCode::AddressErrorLoad, 0, false);
+                    raise!(ExceptionCode::AddressErrorLoad, false);
                 }
                 if state.cop0.check_data_breakpoint(addr, false) {
-                    raise!(ExceptionCode::Breakpoint, 0, true);
+                    raise!(ExceptionCode::Breakpoint, true);
                 }
                 if load_is_isolated(state, addr) {
                     state.icache.read_isolated(addr, state.tag_test_mode)
@@ -851,10 +916,10 @@ pub fn execute_op<B: BusR3000a>(
             } else {
                 if state.cop0.in_user_mode() && addr >= 0x8000_0000 {
                     state.cop0.bad_vaddr = addr;
-                    raise!(ExceptionCode::AddressErrorStore, 0, false);
+                    raise!(ExceptionCode::AddressErrorStore, false);
                 }
                 if state.cop0.check_data_breakpoint(addr, true) {
-                    raise!(ExceptionCode::Breakpoint, 0, true);
+                    raise!(ExceptionCode::Breakpoint, true);
                 }
                 if load_is_isolated(state, addr) {
                     let sh = (addr & 3) * 8;
@@ -882,10 +947,10 @@ pub fn execute_op<B: BusR3000a>(
             } else {
                 if (addr & 1) != 0 || (state.cop0.in_user_mode() && addr >= 0x8000_0000) {
                     state.cop0.bad_vaddr = addr;
-                    raise!(ExceptionCode::AddressErrorStore, 0, false);
+                    raise!(ExceptionCode::AddressErrorStore, false);
                 }
                 if state.cop0.check_data_breakpoint(addr, true) {
-                    raise!(ExceptionCode::Breakpoint, 0, true);
+                    raise!(ExceptionCode::Breakpoint, true);
                 }
                 if load_is_isolated(state, addr) {
                     let sh = (addr & 2) * 8;
@@ -913,10 +978,10 @@ pub fn execute_op<B: BusR3000a>(
             } else {
                 if (addr & 3) != 0 || (state.cop0.in_user_mode() && addr >= 0x8000_0000) {
                     state.cop0.bad_vaddr = addr;
-                    raise!(ExceptionCode::AddressErrorStore, 0, false);
+                    raise!(ExceptionCode::AddressErrorStore, false);
                 }
                 if state.cop0.check_data_breakpoint(addr, true) {
-                    raise!(ExceptionCode::Breakpoint, 0, true);
+                    raise!(ExceptionCode::Breakpoint, true);
                 }
                 if load_is_isolated(state, addr) {
                     state

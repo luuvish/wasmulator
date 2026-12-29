@@ -14,6 +14,10 @@ pub enum OpKind {
     Nop = 0,
     Reserved,
     CopUnusable,
+    /// `COP0` `CO=1` (`rs >= 0x10`) non-`RFE` opcodes: `CpU(0)` if unusable, else NOP on PS1 R3000A.
+    Cop0Nop,
+    /// Invalid sub-opcode on COP0 (`sub=0`) or COP2 (`sub=2`): checks usability before `ReservedInstruction`.
+    CopReserved,
 
     // ---- Integer ALU Immediate ----
     Addi,
@@ -715,7 +719,7 @@ pub const fn decode_r3000a(raw: u32) -> DecodedOp {
                     DecodedOp {
                         raw,
                         imm: 0,
-                        kind: OpKind::Reserved,
+                        kind: OpKind::Cop0Nop,
                         a: 0,
                         b: 0,
                         c: 0,
@@ -748,7 +752,7 @@ pub const fn decode_r3000a(raw: u32) -> DecodedOp {
                     _ => DecodedOp {
                         raw,
                         imm: 0,
-                        kind: OpKind::Reserved,
+                        kind: OpKind::CopReserved,
                         a: 0,
                         b: 0,
                         c: 0,
@@ -839,11 +843,11 @@ pub const fn decode_r3000a(raw: u32) -> DecodedOp {
                     _ => DecodedOp {
                         raw,
                         imm: 0,
-                        kind: OpKind::Reserved,
+                        kind: OpKind::CopReserved,
                         a: 0,
                         b: 0,
-                        c: 0,
-                        sub: 0,
+                        c: 2,
+                        sub: 2,
                         flags: FLAG_TERMINATOR,
                     },
                 }
