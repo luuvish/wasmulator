@@ -10,10 +10,11 @@ use crate::storage::StorageError;
 
 /// Stable numeric identifier for each emulated hardware family.
 ///
-/// Discriminants `1..=5` cover the v1 roadmap (Phases 1–5). Discriminants `6..=16` are
-/// permanently reserved in `docs/PLAN.md` for the Post-v1 Expansion Roadmap (Phases 6–15)
-/// to preserve `.wstate` / `.wmov` wire compatibility and are activated as each phase opens:
-/// `6 = Gba`, `7 = Gb`, `8 = Psx`, `9 = Pce`, `10 = Pc88`, `11 = Md`, `12 = Sms`,
+/// Discriminants `1..=5` cover the v1 roadmap (Phases 1–5) and `7 = Gb` activates Phase 7
+/// (`sys-gb`). Discriminants `6` (`Gba`) and `8..=16` remain permanently reserved in
+/// `docs/PLAN.md` for the Post-v1 Expansion Roadmap to preserve `.wstate` / `.wmov` wire
+/// compatibility and are activated as each phase opens:
+/// `6 = Gba`, `8 = Psx`, `9 = Pce`, `10 = Pc88`, `11 = Md`, `12 = Sms`,
 /// `13 = X68k`, `14 = Pc98`, `15 = N64`, `16 = Dc`.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -23,6 +24,7 @@ pub enum SystemId {
     Snes = 3,
     Nds = 4,
     Psp = 5,
+    Gb = 7,
 }
 
 impl SystemId {
@@ -35,6 +37,7 @@ impl SystemId {
             3 => Some(Self::Snes),
             4 => Some(Self::Nds),
             5 => Some(Self::Psp),
+            7 => Some(Self::Gb),
             _ => None,
         }
     }
@@ -48,10 +51,11 @@ impl SystemId {
             Self::Snes => "snes",
             Self::Nds => "nds",
             Self::Psp => "psp",
+            Self::Gb => "gb",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gb"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -63,6 +67,8 @@ impl SystemId {
             Some(Self::Nds)
         } else if slug.eq_ignore_ascii_case("psp") {
             Some(Self::Psp)
+        } else if slug.eq_ignore_ascii_case("gb") {
+            Some(Self::Gb)
         } else {
             None
         }
@@ -343,12 +349,28 @@ mod tests {
             (3, "snes", SystemId::Snes),
             (4, "Nds", SystemId::Nds),
             (5, "psp", SystemId::Psp),
+            (7, "gb", SystemId::Gb),
+            (7, "GB", SystemId::Gb),
+            (7, "Gb", SystemId::Gb),
         ] {
             assert_eq!(SystemId::from_u16(raw), Some(expected));
+            assert_eq!(expected as u16, raw);
             assert_eq!(SystemId::from_slug(slug), Some(expected));
+            assert_eq!(expected.as_str(), slug.to_ascii_lowercase());
+            assert_eq!(expected.to_string(), expected.as_str());
+        }
+        // Reserved wire discriminants (`0`, `6 = Gba`, `8..=16`) stay inactive until their phases open.
+        assert_eq!(SystemId::from_u16(0), None);
+        assert_eq!(SystemId::from_u16(6), None);
+        for reserved in 8..=16 {
+            assert_eq!(SystemId::from_u16(reserved), None);
         }
         assert_eq!(SystemId::from_u16(99), None);
-        assert_eq!(SystemId::from_slug("unknown"), None);
+        for reserved_slug in [
+            "gba", "psx", "pce", "pc88", "md", "sms", "x68k", "pc98", "n64", "dc", "unknown",
+        ] {
+            assert_eq!(SystemId::from_slug(reserved_slug), None);
+        }
 
         let desc = SystemDescriptor {
             id: SystemId::Nes,
@@ -401,11 +423,46 @@ mod tests {
         };
         assert!((desc.native_fps() - 60.0988).abs() < 0.001);
         assert_eq!(desc.input_ports.len(), 4);
+
+        const GB_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "LCD",
+            max_width: 160,
+            max_height: 144,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 10,
+            aspect_den: 9,
+            touch_capable: false,
+        }];
+        let gb_desc = SystemDescriptor {
+            id: SystemId::Gb,
+            display_name: "GB / GBC",
+            native_fps_num: 4_194_304,
+            native_fps_den: 70_224,
+            displays: GB_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+        assert!((gb_desc.native_fps() - 59.7275).abs() < 0.0005);
+        assert_eq!(gb_desc.displays[0].max_width, 160);
+        assert_eq!(gb_desc.displays[0].max_height, 144);
     }
 
     #[test]
-    fn frame_stats_rumble_defaults_to_zero() {
+    fn frame_stats_rumble_defaults_to_zero_and_supports_1p_mbc5() {
         let stats = FrameStats::default();
         assert_eq!(stats.rumble, [[0, 0]; 4]);
+
+        let mbc5_stats = FrameStats {
+            rumble: [[255, 192], [0, 0], [0, 0], [0, 0]],
+            ..FrameStats::default()
+        };
+        assert_eq!(mbc5_stats.rumble[0], [255, 192]);
+        assert_eq!(mbc5_stats.rumble[1..], [[0, 0]; 3]);
     }
 }

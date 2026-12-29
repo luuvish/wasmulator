@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Clean-room Universal Cheat Engine: NES/SNES Game Genie, Pro Action Replay, Action Replay DS
-//! (`ArdsCheatDecoder`), PSP CWCheat (`CwCheatDecoder`), Raw memory cheats, CoW Fastmem ROM patch
-//! coordinator, per-frame RAM applicator, and interactive RAM Searcher.
+//! Clean-room Universal Cheat Engine: NES/SNES/GB Game Genie, GB/GBC GameShark, Pro Action Replay,
+//! Action Replay DS (`ArdsCheatDecoder`), PSP CWCheat (`CwCheatDecoder`), Raw RAM/ROM memory
+//! cheats, CoW Fastmem ROM patch coordinator, per-frame RAM applicator, and interactive RAM
+//! Searcher.
 
 use wasmulator_core_api::{
     CheatCodeDecoder, CheatDecodeError, CheatEntry, CheatKind, CheatTable, CheatWidth,
@@ -12,10 +13,12 @@ use crate::fastmem::FastmemPageTable;
 use crate::hash::Sha256;
 
 /// Decodes raw memory cheat syntax:
-/// - `ADDR:VAL` (defaults to region `0`, 8-bit)
+/// - `ADDR:VAL` (defaults to region `0`, 8-bit RAM write)
 /// - `ADDR:SIZE:VAL` (`SIZE` in `8`/`1`, `16`/`2`, `32`/`4`)
 /// - `REGION:ADDR:SIZE:VAL`
-/// - Optional compare suffix `=COMP` (e.g. `075A:8:03=01` writes `03` only if current value is `01`).
+/// - `ROM:ADDR:VAL` (8-bit CoW ROM compare-and-replace patch)
+/// - Optional compare suffix `=COMP` (e.g. `075A:8:03=01` writes `03` only if current value is `01`,
+///   or `ROM:14BC:00=03` patches ROM byte at `0x14BC` from `0x03` to `0x00`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct RawCheatDecoder;
 
@@ -55,6 +58,29 @@ impl CheatCodeDecoder for RawCheatDecoder {
         };
 
         let parts: Vec<&str> = main_part.split(':').collect();
+        if let [tag, a, v] = parts.as_slice() {
+            if tag.trim().eq_ignore_ascii_case("rom") {
+                let addr = Self::parse_hex(a)?;
+                let value = u8::try_from(Self::parse_hex(v)?).map_err(|_| {
+                    CheatDecodeError::InvalidSyntax(String::from(
+                        "ROM cheat replacement value must fit in u8 (00..=FF)",
+                    ))
+                })?;
+                let compare = match compare {
+                    Some(c) => Some(u8::try_from(c).map_err(|_| {
+                        CheatDecodeError::InvalidSyntax(String::from(
+                            "ROM cheat compare value must fit in u8 (00..=FF)",
+                        ))
+                    })?),
+                    None => None,
+                };
+                return Ok(CheatKind::RomCompareReplace {
+                    addr,
+                    value,
+                    compare,
+                });
+            }
+        }
         let (region_id, addr, width, value) = match parts.as_slice() {
             [a, v] => (
                 0u8,
@@ -81,7 +107,7 @@ impl CheatCodeDecoder for RawCheatDecoder {
             }
             _ => {
                 return Err(CheatDecodeError::InvalidSyntax(String::from(
-                    "expected ADDR:VAL, ADDR:SIZE:VAL, or REGION:ADDR:SIZE:VAL",
+                    "expected ADDR:VAL, ADDR:SIZE:VAL, REGION:ADDR:SIZE:VAL, or ROM:ADDR:VAL",
                 )));
             }
         };
@@ -247,6 +273,227 @@ impl CheatCodeDecoder for SnesGameGenieDecoder {
             value,
             compare: None,
         })
+    }
+}
+
+/// Default GB/GBC RAM cheat memory region (`0`: CPU RAM / WRAM).
+///
+/// For standard `01VVLLHH` GameShark codes and Raw RAM cheats, `addr` holds the 16-bit CPU
+/// address (`0x0000_8000..=0x0000_FFFF`, upper 16 bits zero). For GBC WRAM bank-selected
+/// `90..=97` GameShark codes targeting `0xD000..=0xDFFF`, bits `16..=18` carry the target CGB
+/// WRAM bank (`1..=7`) while bits `0..=15` carry the 16-bit CPU address (`0xD000..=0xDFFF`).
+pub const GB_CHEAT_REGION_RAM: u8 = 0;
+
+/// GB/GBC Cartridge External SRAM cheat memory region (`1`: MBC SRAM at `0xA000..=0xBFFF`).
+///
+/// For `80..=8F` GameShark codes, bits `16..=19` carry the external SRAM bank (`0..=15`) while
+/// bits `0..=15` carry the 16-bit CPU address (`0xA000..=0xBFFF`).
+pub const GB_CHEAT_REGION_SRAM: u8 = 1;
+
+/// Clean-room 6-character (`XXX-XXX`) and 9-character (`XXX-XXX-XXX`) Game Boy / Game Boy Color
+/// Game Genie decoder producing Copy-on-Write ROM compare-and-replace cheat entries.
+///
+/// Wire layout (hexadecimal nibbles `n[0..6]` or `n[0..9]`):
+/// - `value = (n[0] << 4) | n[1]`
+/// - `addr = (((n[5] ^ 0xF) << 12) | (n[2] << 8) | (n[3] << 4) | n[4])` (must be `0x0000..=0x7FFF`)
+/// - For 9-char codes: `raw_cmp = (n[6] << 4) | n[8]`; `compare = raw_cmp.rotate_right(2) ^ 0xBA`
+///   (equivalently `(!raw_cmp).rotate_right(2) ^ 0x45`; `n[7]` is validated as hex and ignored).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct GbGameGenieDecoder;
+
+impl GbGameGenieDecoder {
+    fn decode_hex_nibble(c: char) -> Result<u8, CheatDecodeError> {
+        match c {
+            '0'..='9' => Ok((c as u8) - b'0'),
+            'a'..='f' => Ok((c as u8) - b'a' + 10),
+            'A'..='F' => Ok((c as u8) - b'A' + 10),
+            other => Err(CheatDecodeError::InvalidCharacter(other)),
+        }
+    }
+}
+
+impl CheatCodeDecoder for GbGameGenieDecoder {
+    fn format_name(&self) -> &'static str {
+        "GB Game Genie"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let chars: Vec<char> = code
+            .trim()
+            .chars()
+            .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+            .collect();
+        if chars.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if chars.len() != 6 && chars.len() != 9 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "6 or 9",
+                actual: chars.len(),
+            });
+        }
+
+        let mut n = [0u8; 9];
+        for (i, &ch) in chars.iter().enumerate() {
+            n[i] = Self::decode_hex_nibble(ch)?;
+        }
+
+        let value = (n[0] << 4) | n[1];
+        let raw_addr =
+            ((n[5] as u16) << 12) | ((n[2] as u16) << 8) | ((n[3] as u16) << 4) | (n[4] as u16);
+        let addr = raw_addr ^ 0xF000;
+        if addr >= 0x8000 {
+            return Err(CheatDecodeError::InvalidSyntax(format!(
+                "GB Game Genie ROM address 0x{addr:04X} out of cartridge ROM range (0x0000..=0x7FFF)"
+            )));
+        }
+
+        let compare = if chars.len() == 9 {
+            let raw_cmp = (n[6] << 4) | n[8];
+            Some(raw_cmp.rotate_right(2) ^ 0xBA)
+        } else {
+            None
+        };
+
+        Ok(CheatKind::RomCompareReplace {
+            addr: addr as u32,
+            value,
+            compare,
+        })
+    }
+}
+
+/// Clean-room 8-hex-digit Game Boy / Game Boy Color GameShark decoder (`BBVVLLHH`).
+///
+/// Format:
+/// - `BB` = bank/type byte:
+///   - `0x01`: standard DMG/GBC 8-bit RAM write (`region_id = 0`, `addr = 0x0000_HHLL`)
+///   - `0x90..=0x97`: GBC internal WRAM bank selection (`SVBK` bank `0..=7`; for switchable WRAM
+///     `0xD000..=0xDFFF` and its Echo mirror `0xF000..=0xFDFF`, `0` aliases to bank `1` per CGB
+///     hardware and is packed into `addr = (wram_bank << 16) | addr16` under `region_id = 0`)
+///   - `0x80..=0x8F`: Cartridge external SRAM bank selection (`0..=15` at `0xA000..=0xBFFF`,
+///     packed into `addr = (sram_bank << 16) | addr16` under `region_id = 1`)
+/// - `VV` = 8-bit value to write
+/// - `LLHH` = little-endian 16-bit target CPU address (`(HH << 8) | LL`, must be `>= 0x8000`)
+#[derive(Copy, Clone, Debug, Default)]
+pub struct GbGameSharkDecoder;
+
+impl GbGameSharkDecoder {
+    /// Extracts the 16-bit GB/GBC CPU address from a decoded GameShark `CheatKind::RamWrite::addr`.
+    #[inline]
+    pub const fn cpu_addr(addr: u32) -> u16 {
+        (addr & 0xFFFF) as u16
+    }
+
+    /// Extracts the explicit GBC WRAM bank (`1..=7`) from a decoded `GB_CHEAT_REGION_RAM` address,
+    /// or `None` when targeting the unbanked / currently active bank.
+    #[inline]
+    pub const fn wram_bank(addr: u32) -> Option<u8> {
+        let bank = (addr >> 16) as u8;
+        if bank == 0 {
+            None
+        } else {
+            Some(bank)
+        }
+    }
+
+    /// Extracts the external cartridge SRAM bank (`0..=15`) from a decoded `GB_CHEAT_REGION_SRAM`
+    /// address.
+    #[inline]
+    pub const fn sram_bank(addr: u32) -> u8 {
+        ((addr >> 16) & 0x0F) as u8
+    }
+}
+
+impl CheatCodeDecoder for GbGameSharkDecoder {
+    fn format_name(&self) -> &'static str {
+        "GB/GBC GameShark"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let hex: String = code
+            .trim()
+            .chars()
+            .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+            .collect();
+        if hex.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if let Some(bad) = hex.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(CheatDecodeError::InvalidCharacter(bad));
+        }
+        if hex.len() != 8 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "8 hex digits",
+                actual: hex.len(),
+            });
+        }
+
+        let raw = u32::from_str_radix(&hex, 16).map_err(|_| {
+            CheatDecodeError::InvalidSyntax(format!("invalid GB/GBC GameShark hex '{code}'"))
+        })?;
+        let bank_type = ((raw >> 24) & 0xFF) as u8;
+        let value = ((raw >> 16) & 0xFF) as u8;
+        let addr_lo = ((raw >> 8) & 0xFF) as u16;
+        let addr_hi = (raw & 0xFF) as u16;
+        let addr16 = (addr_hi << 8) | addr_lo;
+
+        if addr16 < 0x8000 {
+            return Err(CheatDecodeError::InvalidSyntax(format!(
+                "GB/GBC GameShark target 0x{addr16:04X} must address RAM (0x8000..=0xFFFF)"
+            )));
+        }
+
+        match bank_type {
+            0x01 => Ok(CheatKind::RamWrite {
+                region_id: GB_CHEAT_REGION_RAM,
+                addr: addr16 as u32,
+                value: value as u32,
+                width: CheatWidth::U8,
+                compare: None,
+            }),
+            0x90..=0x97 => {
+                // CGB SVBK hardware maps bank 0 -> bank 1 inside the switchable 0xD000..=0xDFFF
+                // window (and its Echo mirror 0xF000..=0xFDFF). Fixed WRAM0 (0xC000..=0xCFFF) and
+                // other non-banked addresses ignore SVBK.
+                let wram_bank = match bank_type & 0x07 {
+                    0 => 1u32,
+                    b => b as u32,
+                };
+                let encoded_addr = if (0xD000..=0xDFFF).contains(&addr16) {
+                    (wram_bank << 16) | (addr16 as u32)
+                } else if (0xF000..=0xFDFF).contains(&addr16) {
+                    (wram_bank << 16) | ((addr16 - 0x2000) as u32)
+                } else {
+                    addr16 as u32
+                };
+                Ok(CheatKind::RamWrite {
+                    region_id: GB_CHEAT_REGION_RAM,
+                    addr: encoded_addr,
+                    value: value as u32,
+                    width: CheatWidth::U8,
+                    compare: None,
+                })
+            }
+            0x80..=0x8F => {
+                if !(0xA000..=0xBFFF).contains(&addr16) {
+                    return Err(CheatDecodeError::InvalidSyntax(format!(
+                        "GB/GBC GameShark SRAM bank code 0x{bank_type:02X} requires address in 0xA000..=0xBFFF (got 0x{addr16:04X})"
+                    )));
+                }
+                let sram_bank = (bank_type & 0x0F) as u32;
+                Ok(CheatKind::RamWrite {
+                    region_id: GB_CHEAT_REGION_SRAM,
+                    addr: (sram_bank << 16) | (addr16 as u32),
+                    value: value as u32,
+                    width: CheatWidth::U8,
+                    compare: None,
+                })
+            }
+            other => Err(CheatDecodeError::UnsupportedFormat(format!(
+                "unsupported GB/GBC GameShark bank/type byte 0x{other:02X}"
+            ))),
+        }
     }
 }
 
@@ -1482,9 +1729,10 @@ impl CheatEngine {
         self.last_rom_sync_revision = u64::MAX;
     }
 
-    /// Auto-detects format (`Raw`, `NES Game Genie`, `SNES Game Genie`, `Pro Action Replay`,
-    /// `Action Replay DS`, `CWCheat`) for `system`, decodes `code`, and adds enabled entry/entries
-    /// to the table (returning the first added entry ID).
+    /// Auto-detects format (`Raw`, `NES Game Genie`, `SNES Game Genie`, `GB Game Genie`,
+    /// `GB/GBC GameShark`, `Pro Action Replay`, `Action Replay DS`, `CWCheat`) for `system`,
+    /// decodes `code`, and adds enabled entry/entries to the table (returning the first added
+    /// entry ID).
     pub fn parse_and_add(
         &mut self,
         system: SystemId,
@@ -1627,6 +1875,15 @@ impl CheatEngine {
                 }
             }
             SystemId::Psp => CwCheatDecoder.decode(trimmed),
+            SystemId::Gb => {
+                if stripped.len() == 6 || stripped.len() == 9 {
+                    GbGameGenieDecoder.decode(trimmed)
+                } else if stripped.len() == 8 {
+                    GbGameSharkDecoder.decode(trimmed)
+                } else {
+                    Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
+                }
+            }
             SystemId::Msx => {
                 if stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
                     ProActionReplayDecoder.decode(trimmed)
@@ -2814,5 +3071,453 @@ mod tests {
             u16::from_le_bytes([insp.ram[0x808], insp.ram[0x809]]),
             0x1234
         );
+    }
+
+    #[test]
+    fn gb_game_genie_6_and_9_char_decode_and_cow_patch() {
+        assert_eq!(GbGameGenieDecoder.format_name(), "GB Game Genie");
+
+        // 6-char codes (with hyphens, without hyphens, lowercase, and ROM bounds 0x0000 & 0x7FFF).
+        assert_eq!(
+            GbGameGenieDecoder.decode("004-BCE").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x14BC,
+                value: 0x00,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            GbGameGenieDecoder.decode("004bce").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x14BC,
+                value: 0x00,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            GbGameGenieDecoder.decode("FF0-00F").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x0000,
+                value: 0xFF,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            GbGameGenieDecoder.decode("A5F-FF8").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x7FFF,
+                value: 0xA5,
+                compare: None,
+            }
+        );
+
+        // 9-char codes: raw_cmp = (n6 << 4) | n8; compare = raw_cmp.rotate_right(2) ^ 0xBA.
+        assert_eq!(
+            GbGameGenieDecoder.decode("004-BCE-E66").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x14BC,
+                value: 0x00,
+                compare: Some(0x03),
+            }
+        );
+        assert_eq!(
+            GbGameGenieDecoder.decode("011-76F-E6A").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x0176,
+                value: 0x01,
+                compare: Some(0x00),
+            }
+        );
+        assert_eq!(
+            GbGameGenieDecoder.decode("FF2-50F-6E2").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x0250,
+                value: 0xFF,
+                compare: Some(0x22),
+            }
+        );
+        assert_eq!(
+            GbGameGenieDecoder.decode("3E4-A8A-2AA").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x54A8,
+                value: 0x3E,
+                compare: Some(0x30),
+            }
+        );
+        assert_eq!(
+            GbGameGenieDecoder.decode("  3e4a8a2aa  ").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x54A8,
+                value: 0x3E,
+                compare: Some(0x30),
+            }
+        );
+
+        // Exhaustive round-trip across all 256 compare bytes, cross-checking both mathematically
+        // equivalent formulas: `ror2(raw) ^ 0xBA == ror2(!raw) ^ 0x45`.
+        for expected_cmp in 0u8..=255u8 {
+            let encoded = (expected_cmp ^ 0xBA).rotate_left(2);
+            assert_eq!((!encoded).rotate_right(2) ^ 0x45, expected_cmp);
+            let n6 = encoded >> 4;
+            let n7 = n6 ^ 0x8;
+            let n8 = encoded & 0xF;
+            let code = format!("5A1-23B-{n6:X}{n7:X}{n8:X}");
+            assert_eq!(
+                GbGameGenieDecoder.decode(&code).unwrap(),
+                CheatKind::RomCompareReplace {
+                    addr: 0x4123,
+                    value: 0x5A,
+                    compare: Some(expected_cmp),
+                }
+            );
+        }
+
+        // Verify CoW Fastmem ROM patching applies matching compare bytes and skips mismatches.
+        let mut rom = vec![0x99u8; PAGE_SIZE * 8];
+        rom[0x14BC] = 0x03; // matches 004-BCE-E66 compare byte 0x03
+        rom[0x54A8] = 0xFF; // mismatches 3E4-A8A-2AA compare byte 0x30
+        let mut pt = FastmemPageTable::new(16, 2);
+        for p in 0..8 {
+            pt.map_rom_page(p, p * PAGE_SIZE);
+        }
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::Gb, "GG9 Match", "004-BCE-E66")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Gb, "GG9 Mismatch", "3E4-A8A-2AA")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Gb, "GG6 Uncond", "A5F-FF8")
+            .unwrap();
+        assert_eq!(engine.sync_rom_cheats(&mut pt, &rom), 2);
+        assert_eq!(pt.read_u8(0x14BC, &[], &rom), Some(0x00));
+        assert_eq!(pt.read_u8(0x54A8, &[], &rom), Some(0xFF));
+        assert_eq!(pt.read_u8(0x7FFF, &[], &rom), Some(0xA5));
+        assert_eq!(rom[0x14BC], 0x03); // original ROM remains unmodified (CoW)
+    }
+
+    #[test]
+    fn gb_game_genie_rejects_invalid_codes() {
+        assert_eq!(
+            GbGameGenieDecoder.decode(""),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        assert_eq!(
+            GbGameGenieDecoder.decode("  ---  "),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        for bad_len in ["12345", "123-4567", "01FF16D0", "123-456-7890"] {
+            assert!(
+                matches!(
+                    GbGameGenieDecoder.decode(bad_len),
+                    Err(CheatDecodeError::InvalidLength { .. })
+                ),
+                "expected InvalidLength for '{bad_len}'"
+            );
+        }
+        assert_eq!(
+            GbGameGenieDecoder.decode("004-BCG"),
+            Err(CheatDecodeError::InvalidCharacter('G'))
+        );
+        assert_eq!(
+            GbGameGenieDecoder.decode("004-BCE-E6Z"),
+            Err(CheatDecodeError::InvalidCharacter('Z'))
+        );
+        // 6th nibble in 0..=7 decodes to addr >= 0x8000 (outside GB ROM 0x0000..=0x7FFF).
+        assert!(matches!(
+            GbGameGenieDecoder.decode("120-007"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            GbGameGenieDecoder.decode("120-000-E66"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn gb_gameshark_decodes_standard_wram_banked_and_sram_banked_codes() {
+        assert_eq!(GbGameSharkDecoder.format_name(), "GB/GBC GameShark");
+
+        // 01: Standard RAM writes across WRAM0, WRAM1, SRAM, OAM, HRAM (little-endian addr).
+        let gs_wram0 = GbGameSharkDecoder.decode("016310C0").unwrap();
+        assert_eq!(
+            gs_wram0,
+            CheatKind::RamWrite {
+                region_id: GB_CHEAT_REGION_RAM,
+                addr: 0x0000_C010,
+                value: 0x63,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(GbGameSharkDecoder::cpu_addr(0x0000_C010), 0xC010);
+        assert_eq!(GbGameSharkDecoder::wram_bank(0x0000_C010), None);
+
+        let gs_wram1 = GbGameSharkDecoder.decode("01FF-16D0").unwrap();
+        assert_eq!(
+            gs_wram1,
+            CheatKind::RamWrite {
+                region_id: GB_CHEAT_REGION_RAM,
+                addr: 0x0000_D016,
+                value: 0xFF,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        let gs_hram = GbGameSharkDecoder.decode("01 42 80 ff").unwrap();
+        assert_eq!(
+            gs_hram,
+            CheatKind::RamWrite {
+                region_id: GB_CHEAT_REGION_RAM,
+                addr: 0x0000_FF80,
+                value: 0x42,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        // 90..=97: GBC WRAM bank selection for 0xD000..=0xDFFF (SVBK=0 aliases to bank 1).
+        assert_eq!(
+            GbGameSharkDecoder.decode("90EE00D0").unwrap(),
+            CheatKind::RamWrite {
+                region_id: GB_CHEAT_REGION_RAM,
+                addr: 0x0001_D000,
+                value: 0xEE,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        for bank in 1u8..=7u8 {
+            let code = format!("9{bank:X}AB34D1");
+            let expected_addr = ((bank as u32) << 16) | 0xD134;
+            assert_eq!(
+                GbGameSharkDecoder.decode(&code).unwrap(),
+                CheatKind::RamWrite {
+                    region_id: GB_CHEAT_REGION_RAM,
+                    addr: expected_addr,
+                    value: 0xAB,
+                    width: CheatWidth::U8,
+                    compare: None,
+                }
+            );
+            assert_eq!(GbGameSharkDecoder::wram_bank(expected_addr), Some(bank));
+            assert_eq!(GbGameSharkDecoder::cpu_addr(expected_addr), 0xD134);
+        }
+        // Echo RAM 0xF000..=0xFDFF under 9X mirrors banked WRAM 0xD000..=0xDDFF.
+        assert_eq!(
+            GbGameSharkDecoder.decode("935512F1").unwrap(),
+            CheatKind::RamWrite {
+                region_id: GB_CHEAT_REGION_RAM,
+                addr: 0x0003_D112,
+                value: 0x55,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        // Fixed WRAM0 (0xC000..=0xCFFF) under 9X stays unbanked (WRAM bank 0).
+        assert_eq!(
+            GbGameSharkDecoder.decode("927710C0").unwrap(),
+            CheatKind::RamWrite {
+                region_id: GB_CHEAT_REGION_RAM,
+                addr: 0x0000_C010,
+                value: 0x77,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        // 80..=8F: Cartridge External SRAM bank selection for 0xA000..=0xBFFF.
+        let gs_sram0 = GbGameSharkDecoder.decode("801100A0").unwrap();
+        assert_eq!(
+            gs_sram0,
+            CheatKind::RamWrite {
+                region_id: GB_CHEAT_REGION_SRAM,
+                addr: 0x0000_A000,
+                value: 0x11,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(GbGameSharkDecoder::sram_bank(0x0000_A000), 0);
+
+        let gs_sram15 = GbGameSharkDecoder.decode("8F99FFBF").unwrap();
+        assert_eq!(
+            gs_sram15,
+            CheatKind::RamWrite {
+                region_id: GB_CHEAT_REGION_SRAM,
+                addr: 0x000F_BFFF,
+                value: 0x99,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(GbGameSharkDecoder::sram_bank(0x000F_BFFF), 15);
+        assert_eq!(GbGameSharkDecoder::cpu_addr(0x000F_BFFF), 0xBFFF);
+    }
+
+    #[test]
+    fn gb_gameshark_rejects_invalid_codes() {
+        assert_eq!(
+            GbGameSharkDecoder.decode(""),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        assert_eq!(
+            GbGameSharkDecoder.decode("01FF16DG"),
+            Err(CheatDecodeError::InvalidCharacter('G'))
+        );
+        for bad_len in ["01FF16D", "01FF16D00", "01FF"] {
+            assert!(
+                matches!(
+                    GbGameSharkDecoder.decode(bad_len),
+                    Err(CheatDecodeError::InvalidLength { .. })
+                ),
+                "expected InvalidLength for '{bad_len}'"
+            );
+        }
+        // ROM addresses (< 0x8000) rejected.
+        assert!(matches!(
+            GbGameSharkDecoder.decode("01FF0000"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            GbGameSharkDecoder.decode("01FFFF7F"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            GbGameSharkDecoder.decode("91FF0040"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        // SRAM bank prefix 8X outside 0xA000..=0xBFFF rejected.
+        assert!(matches!(
+            GbGameSharkDecoder.decode("81FF00C0"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            GbGameSharkDecoder.decode("80FF00D0"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        // Unsupported bank/type prefix bytes rejected.
+        for bad_type in ["00FF00C0", "02FF00D0", "98FF00D0", "FFFF00C0"] {
+            assert!(
+                matches!(
+                    GbGameSharkDecoder.decode(bad_type),
+                    Err(CheatDecodeError::UnsupportedFormat(_))
+                ),
+                "expected UnsupportedFormat for '{bad_type}'"
+            );
+        }
+    }
+
+    #[test]
+    fn cheat_engine_gb_routes_game_genie_gameshark_and_raw_ram_rom() {
+        let mut engine = CheatEngine::new();
+        assert_eq!(engine.active_table_hash(), [0u8; 32]);
+
+        // Game Genie (6-char & 9-char)
+        let id_gg6 = engine
+            .parse_and_add(SystemId::Gb, "GG6", "004-BCE")
+            .unwrap();
+        let id_gg9 = engine
+            .parse_and_add(SystemId::Gb, "GG9", "004-BCE-E66")
+            .unwrap();
+        // GameShark (standard 01, GBC WRAM bank 92, SRAM bank 81)
+        let id_gs_std = engine
+            .parse_and_add(SystemId::Gb, "GS Std", "016310C0")
+            .unwrap();
+        let id_gs_wram = engine
+            .parse_and_add(SystemId::Gb, "GS GBC WRAM2", "92AB20D1")
+            .unwrap();
+        let id_gs_sram = engine
+            .parse_and_add(SystemId::Gb, "GS SRAM1", "817705A0")
+            .unwrap();
+        // Raw RAM & Raw ROM
+        let id_raw_ram = engine
+            .parse_and_add(SystemId::Gb, "Raw RAM", "C020:8:55=11")
+            .unwrap();
+        let id_raw_rom = engine
+            .parse_and_add(SystemId::Gb, "Raw ROM", "ROM:0150:EA=00")
+            .unwrap();
+
+        assert_eq!(
+            [id_gg6, id_gg9, id_gs_std, id_gs_wram, id_gs_sram, id_raw_ram, id_raw_rom],
+            [1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_ne!(engine.active_table_hash(), [0u8; 32]);
+        assert_eq!(engine.table().active_rom_cheats().count(), 3);
+        assert_eq!(engine.table().active_ram_cheats().count(), 4);
+
+        // Verify Raw ROM validation rejects > 0xFF values/compare bytes.
+        assert!(matches!(
+            CheatEngine::decode_for_system(SystemId::Gb, "ROM:0150:100"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            CheatEngine::decode_for_system(SystemId::Gb, "ROM:0150:00=100"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        // Unsupported length for GB returns UnsupportedFormat.
+        assert!(matches!(
+            CheatEngine::decode_for_system(SystemId::Gb, "12345"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
+
+        // Apply all 4 GB/GBC RAM cheats against a mock 32 KiB (8-bank) GBC WRAM + 16 KiB SRAM.
+        struct MockGbMem {
+            wram: [u8; 8 * 0x1000],
+            sram: [u8; 2 * 0x2000],
+            active_wram_bank: usize,
+        }
+        let mut mem = MockGbMem {
+            wram: [0u8; 8 * 0x1000],
+            sram: [0u8; 2 * 0x2000],
+            active_wram_bank: 1,
+        };
+        mem.wram[0x0020] = 0x11; // satisfies Raw RAM compare `C020:8:55=11`
+
+        let applied = engine.apply_frame_ram_cheats(
+            &mut mem,
+            |m, region, addr, _| {
+                let cpu = GbGameSharkDecoder::cpu_addr(addr);
+                if region == GB_CHEAT_REGION_SRAM {
+                    let bank = GbGameSharkDecoder::sram_bank(addr) as usize;
+                    let off = bank * 0x2000 + ((cpu as usize) - 0xA000);
+                    m.sram.get(off).map(|&b| b as u32)
+                } else if (0xC000..=0xCFFF).contains(&cpu) {
+                    Some(m.wram[(cpu - 0xC000) as usize] as u32)
+                } else if (0xD000..=0xDFFF).contains(&cpu) {
+                    let bank = GbGameSharkDecoder::wram_bank(addr)
+                        .map(usize::from)
+                        .unwrap_or(m.active_wram_bank);
+                    Some(m.wram[bank * 0x1000 + (cpu - 0xD000) as usize] as u32)
+                } else {
+                    None
+                }
+            },
+            |m, region, addr, val, _| {
+                let cpu = GbGameSharkDecoder::cpu_addr(addr);
+                if region == GB_CHEAT_REGION_SRAM {
+                    let bank = GbGameSharkDecoder::sram_bank(addr) as usize;
+                    let off = bank * 0x2000 + ((cpu as usize) - 0xA000);
+                    if let Some(slot) = m.sram.get_mut(off) {
+                        *slot = val as u8;
+                    }
+                } else if (0xC000..=0xCFFF).contains(&cpu) {
+                    m.wram[(cpu - 0xC000) as usize] = val as u8;
+                } else if (0xD000..=0xDFFF).contains(&cpu) {
+                    let bank = GbGameSharkDecoder::wram_bank(addr)
+                        .map(usize::from)
+                        .unwrap_or(m.active_wram_bank);
+                    m.wram[bank * 0x1000 + (cpu - 0xD000) as usize] = val as u8;
+                }
+            },
+        );
+        assert_eq!(applied, 4);
+        assert_eq!(mem.wram[0x0010], 0x63); // 016310C0 -> WRAM0[0x010]
+        assert_eq!(mem.wram[0x0020], 0x55); // C020:8:55=11 -> WRAM0[0x020]
+        assert_eq!(mem.wram[2 * 0x1000 + 0x0120], 0xAB); // 92AB20D1 -> WRAM2[0x120]
+        assert_eq!(mem.wram[0x1000 + 0x0120], 0x00); // WRAM1 untouched
+        assert_eq!(mem.sram[0x2000 + 0x0005], 0x77); // 817705A0 -> SRAM1[0x005]
     }
 }

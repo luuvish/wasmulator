@@ -357,4 +357,59 @@ mod tests {
                 | SaveStateError::TruncatedData
         ));
     }
+
+    #[test]
+    fn wmlt_round_trip_for_gb_and_rejects_reserved_system_ids() {
+        let mut writer = SaveStateWriter::new(SystemId::Gb, 1);
+        let wram = vec![0xA5u8; 8 * 4096];
+        writer
+            .write_section_bytes("CPU_SM83", 1, &[0x01, 0xB0, 0x00, 0x13])
+            .unwrap();
+        writer.write_section_bytes("WRAM", 1, &wram).unwrap();
+
+        let fp = [0x77u8; 32];
+        let encoded = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: true,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        // Wire discriminant 7 (LE) stored at header offset 8..10.
+        assert_eq!(u16::from_le_bytes([encoded[8], encoded[9]]), 7);
+
+        let (hdr, reader) = decode_wmlt(
+            &encoded,
+            Some(SystemId::Gb),
+            Some((1, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert_eq!(hdr.system_id, SystemId::Gb);
+        assert_eq!(reader.read_section_bytes("WRAM").unwrap().1, &wram[..]);
+        assert_eq!(
+            reader.read_section_bytes("CPU_SM83").unwrap().1,
+            &[0x01, 0xB0, 0x00, 0x13]
+        );
+
+        // Cross-system mismatch rejected cleanly.
+        assert_eq!(
+            decode_wmlt(&encoded, Some(SystemId::Nes), None, None).unwrap_err(),
+            SaveStateError::SystemMismatch {
+                expected: SystemId::Nes,
+                actual: SystemId::Gb,
+            }
+        );
+
+        // Reserved discriminants (6 = Gba, 8..=16) remain rejected as UnknownSystemId.
+        for reserved in [6u16, 8, 12, 16] {
+            let mut raw = encoded.clone();
+            raw[8..10].copy_from_slice(&reserved.to_le_bytes());
+            assert_eq!(
+                WmltHeader::from_bytes(&raw).unwrap_err(),
+                SaveStateError::UnknownSystemId(reserved)
+            );
+        }
+    }
 }

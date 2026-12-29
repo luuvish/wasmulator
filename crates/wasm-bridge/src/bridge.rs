@@ -1182,4 +1182,190 @@ mod tests {
         let round_tripped: FrameRunSummary = serde_json::from_str(&encoded).unwrap();
         assert_eq!(round_tripped, with_rumble);
     }
+
+    #[test]
+    fn wasm_bridge_gb_single_display_mbc5_rumble_cheats_wmlt_wmov_and_rewind() {
+        use wasmulator_core_api::button_bits;
+
+        static GB_DESC: SystemDescriptor = SystemDescriptor {
+            id: SystemId::Gb,
+            display_name: "GB / GBC",
+            native_fps_num: 4_194_304,
+            native_fps_den: 70_224,
+            displays: &[DisplayDescriptor {
+                id: 0,
+                label: "LCD",
+                max_width: 160,
+                max_height: 144,
+                par_num: 1,
+                par_den: 1,
+                aspect_num: 10,
+                aspect_den: 9,
+                touch_capable: false,
+            }],
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+
+        struct MockGbBridgeMachine {
+            frame: u64,
+            rumble_on: bool,
+            last_cheat_count: usize,
+        }
+
+        impl Machine for MockGbBridgeMachine {
+            fn descriptor(&self) -> &'static SystemDescriptor {
+                &GB_DESC
+            }
+            fn reset(&mut self, _: ResetKind) {
+                self.frame = 0;
+                self.rumble_on = false;
+            }
+            fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+                self.frame += 1;
+                self.rumble_on = ctx.input.button_pressed(0, button_bits::A);
+                if ctx.present_video {
+                    if let Some(mut surf) =
+                        ctx.video.surface_mut(0, 160, 144, PixelFormat::Rgba8888)
+                    {
+                        surf.put_pixel_rgba8888(0, 0, [0x9B, 0xBC, 0x0F, 0xFF]);
+                    }
+                    ctx.video.present(
+                        0,
+                        160,
+                        144,
+                        PixelFormat::Rgba8888,
+                        InterlaceField::Progressive,
+                    );
+                }
+                let samples = [0.0f32; 1600];
+                ctx.audio.push_stereo_f32(&samples);
+                let rumble = if self.rumble_on {
+                    [[0xE0, 0xFF], [0, 0], [0, 0], [0, 0]]
+                } else {
+                    [[0; 2]; 4]
+                };
+                Ok(FrameStats {
+                    cycles_executed: 70_224,
+                    instructions_executed: 17_556,
+                    frame_number: self.frame,
+                    audio_frames_produced: 800,
+                    gpu_command_bytes: 0,
+                    video_updated: ctx.present_video,
+                    persistent_dirty: false,
+                    rumble,
+                })
+            }
+            fn step_cycles(
+                &mut self,
+                _: u32,
+                _: &mut FrameContext<'_>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn step_instruction(
+                &mut self,
+                _: &mut FrameContext<'_>,
+                _: Option<&mut dyn DebugProbe>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+                let mut raw = [0u8; 9];
+                raw[0..8].copy_from_slice(&self.frame.to_le_bytes());
+                raw[8] = u8::from(self.rumble_on);
+                writer.write_section_bytes("GB_MOCK", 1, &raw)?;
+                Ok(())
+            }
+            fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+                reader.expect_system(SystemId::Gb, 1)?;
+                let (_, raw) = reader.read_section_bytes("GB_MOCK")?;
+                self.frame = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                self.rumble_on = raw[8] != 0;
+                Ok(())
+            }
+            fn take_dirty_pages(&mut self, out: &mut [u64]) {
+                out.fill(0);
+            }
+            fn sync_cheats(&mut self, cheats: &CheatTable) {
+                self.last_cheat_count = cheats.entries().len();
+            }
+            fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let mut bridge = WasmMachineBridge::new(
+            MockGbBridgeMachine {
+                frame: 0,
+                rumble_on: false,
+                last_cheat_count: 0,
+            },
+            1,
+        );
+        assert_eq!(bridge.descriptor().id, SystemId::Gb);
+        assert!(bridge.descriptor_json().contains("\"Gb\""));
+        assert_eq!(bridge.video_buffer_len(0), 160 * 144 * 4);
+        assert_eq!(bridge.video_buffer_len(1), 0);
+
+        // Press A on port 0 -> MBC5 rumble active on port 0, silent on ports 1..4.
+        let mut inp = InputFrame::neutral();
+        inp.set_button(0, button_bits::A, true);
+        bridge.input_buffer_mut().copy_from_slice(&inp.to_bytes());
+        bridge.run_frame(0.5, true).unwrap();
+        assert_eq!(bridge.video_width(0), 160);
+        assert_eq!(bridge.video_height(0), 144);
+        assert_eq!(bridge.last_frame_rumble(0), 0xFFE0);
+        assert_eq!(bridge.last_frame_rumble(1), 0);
+        assert_eq!(bridge.last_frame_rumble(2), 0);
+        assert_eq!(bridge.last_frame_rumble(3), 0);
+        assert_eq!(
+            bridge.last_frame_summary().rumble,
+            [[0xE0, 0xFF], [0, 0], [0, 0], [0, 0]]
+        );
+
+        // WMLT save/load + WMOV v2 record/replay + stride-1 rewind.
+        let state = bridge.save_state_wmlt(true).unwrap();
+        assert_eq!(u16::from_le_bytes([state[8], state[9]]), 7);
+
+        bridge.start_movie_recording(true).unwrap();
+        bridge.run_frame(0.5, true).unwrap();
+        let movie = bridge.stop_movie_recording().unwrap();
+        assert_eq!(u16::from_le_bytes([movie[8], movie[9]]), 7);
+
+        let landed = bridge.rewind_frames(1).unwrap();
+        assert_eq!(landed, 1);
+        assert_eq!(bridge.last_frame_rumble(0), 0); // rewind clears stale rumble output
+
+        bridge.load_state_wmlt(&state, true).unwrap();
+        assert_eq!(bridge.machine().frame, 1);
+
+        let total = bridge.load_movie_bytes(&movie).unwrap();
+        assert_eq!(total, 1);
+        bridge.input_buffer_mut().fill(0);
+        bridge.run_frame(0.5, true).unwrap();
+        assert_eq!(bridge.last_frame_rumble(0), 0xFFE0); // replayed button A triggers MBC5 rumble
+
+        // GB Game Genie (6/9-char), GB/GBC GameShark (standard & WRAM bank), and Raw cheats.
+        bridge.add_cheat("GG6", "004-BCE").unwrap();
+        bridge.add_cheat("GG9", "004-BCE-E66").unwrap();
+        bridge.add_cheat("GS Std", "01FF16D0").unwrap();
+        bridge.add_cheat("GS GBC", "92AB20D1").unwrap();
+        bridge.add_cheat("Raw", "C010:8:7F").unwrap();
+        assert_eq!(bridge.machine().last_cheat_count, 5);
+
+        // Reset clears rumble cleanly.
+        bridge.reset(true);
+        assert_eq!(bridge.last_frame_rumble(0), 0);
+    }
 }

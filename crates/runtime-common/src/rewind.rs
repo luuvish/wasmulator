@@ -824,8 +824,8 @@ impl RewindBuffer {
 mod tests {
     use super::*;
     use wasmulator_core_api::{
-        button_bits, BlockStorage, CheatTable, DisplayDescriptor, FrameStats, OwnedFramebuffer,
-        ResetKind, StepStats, SystemDescriptor,
+        button_bits, BlockStorage, CheatTable, DebugProbe, DisplayDescriptor, FrameStats,
+        OwnedFramebuffer, ResetKind, StepStats, SystemDescriptor,
     };
 
     static TEST_DESC: SystemDescriptor = SystemDescriptor {
@@ -1599,6 +1599,148 @@ mod tests {
             let (frame, restored) = rewind.pop_keyframe_state().unwrap();
             assert_eq!(frame, expected_step as u64);
             assert_eq!(restored, snapshots[expected_step]);
+        }
+    }
+
+    #[test]
+    fn gb_stride_1_dirty_page_rewind_round_trip() {
+        static GB_DESC: SystemDescriptor = SystemDescriptor {
+            id: SystemId::Gb,
+            display_name: "MOCK-GB",
+            native_fps_num: 4_194_304,
+            native_fps_den: 70_224,
+            displays: &[],
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+
+        struct MockGbMachine {
+            frame: u64,
+            wram: [u8; 8 * PAGE_SIZE], // 32 KiB CGB WRAM (8 x 4 KiB pages)
+            dirty: DirtyPageBitset,
+        }
+
+        impl MockGbMachine {
+            fn new() -> Self {
+                Self {
+                    frame: 0,
+                    wram: [0u8; 8 * PAGE_SIZE],
+                    dirty: DirtyPageBitset::new(8),
+                }
+            }
+
+            fn snapshot(&self) -> (u64, Vec<u8>) {
+                (self.frame, self.wram.to_vec())
+            }
+        }
+
+        impl Machine for MockGbMachine {
+            fn descriptor(&self) -> &'static SystemDescriptor {
+                &GB_DESC
+            }
+            fn reset(&mut self, _: ResetKind) {
+                self.frame = 0;
+                self.wram.fill(0);
+                self.dirty.mark_all_dirty();
+            }
+            fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+                self.frame += 1;
+                let bank = (self.frame as usize) % 8;
+                let off = bank * PAGE_SIZE + ((self.frame as usize * 17) % PAGE_SIZE);
+                let delta = if ctx.input.button_pressed(0, button_bits::A) {
+                    7
+                } else {
+                    1
+                };
+                self.wram[off] = self.wram[off].wrapping_add(delta);
+                self.dirty.mark_dirty(bank);
+                Ok(FrameStats {
+                    frame_number: self.frame,
+                    rumble: if ctx.input.button_pressed(0, button_bits::B) {
+                        [[200, 128], [0, 0], [0, 0], [0, 0]]
+                    } else {
+                        [[0; 2]; 4]
+                    },
+                    ..FrameStats::default()
+                })
+            }
+            fn step_cycles(
+                &mut self,
+                _: u32,
+                _: &mut FrameContext<'_>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn step_instruction(
+                &mut self,
+                _: &mut FrameContext<'_>,
+                _: Option<&mut dyn DebugProbe>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+                writer.write_section_bytes("META", 1, &self.frame.to_le_bytes())?;
+                writer.write_section_bytes("WRAM", 1, &self.wram)?;
+                Ok(())
+            }
+            fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+                reader.expect_system(SystemId::Gb, 1)?;
+                let (_, meta) = reader.read_section_bytes("META")?;
+                self.frame = u64::from_le_bytes(meta.try_into().unwrap());
+                let (_, wram) = reader.read_section_bytes("WRAM")?;
+                self.wram.copy_from_slice(wram);
+                self.dirty.clear();
+                Ok(())
+            }
+            fn take_dirty_pages(&mut self, out: &mut [u64]) {
+                self.dirty.take_into(out);
+            }
+            fn sync_cheats(&mut self, _: &CheatTable) {}
+            fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let mut machine = MockGbMachine::new();
+        let mut rewind = RewindBuffer::new(RewindConfig {
+            enabled: true,
+            stride: 1,
+            max_bytes: 1024 * 1024,
+            schema_version: 1,
+        });
+        let mut fb = OwnedFramebuffer::new_single(160, 144);
+        let mut audio = NullAudioSink::new();
+
+        rewind
+            .record_machine_frame(&mut machine, 0, InputFrame::neutral())
+            .unwrap();
+        let mut history = vec![machine.snapshot()];
+
+        for f in 1..=16u64 {
+            let mut input = InputFrame::neutral();
+            if f % 3 == 0 {
+                input.set_button(0, button_bits::A | button_bits::B, true);
+            }
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            machine.run_frame(&mut ctx).unwrap();
+            rewind.record_machine_frame(&mut machine, f, input).unwrap();
+            history.push(machine.snapshot());
+        }
+
+        for expected in (0..16usize).rev() {
+            let landed = rewind.rewind_one_frame(&mut machine, &mut fb).unwrap();
+            assert_eq!(landed, expected as u64);
+            assert_eq!(machine.snapshot(), history[expected]);
         }
     }
 }
