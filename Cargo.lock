@@ -1531,6 +1531,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cpu-65816"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "wasmulator-cpu-z80"
 version = "0.1.0"
 dependencies = [
