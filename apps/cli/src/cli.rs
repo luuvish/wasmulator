@@ -47,18 +47,19 @@ pub enum Command {
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`).
     #[arg(long)]
     pub system: Option<String>,
 
     /// Path to ROM / disc / cartridge image (repeatable; accepts `<path>` or `<slot>=<path>`,
-    /// e.g. `--media game.sfc --media 1=game.srm` or `--media game.nds --media 1=game.sav`).
+    /// e.g. `--media game.sfc --media 1=game.srm`, `--media game.nds --media 1=game.sav`, or
+    /// `--media game.iso --media 1=ms0.img`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     #[arg(long)]
     pub media: Vec<String>,
 
-    /// Optional writable Save file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1; auto-flushed on exit).
+    /// Optional writable Save / Memory Stick file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -83,7 +84,8 @@ pub struct RunArgs {
     pub bios: Vec<String>,
 
     /// Optional BYO coprocessor/system firmware image (repeatable, e.g. `snes-dsp1=dsp1.bin`,
-    /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`).
+    /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`,
+    /// `psp-font=font.pgf`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -122,6 +124,18 @@ pub struct RunArgs {
     /// Enable NDS LCD color/gamma correction LUT.
     #[arg(long, default_value_t = false)]
     pub nds_lcd_correction: bool,
+
+    /// Internal PSP GU hardware 3D resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub psp_3d_scale: Option<u8>,
+
+    /// Enable Stage 2 dynamic WASM-JIT CPU backend on PSP (defaults to Stage 1 IR+SIMD).
+    #[arg(long, default_value_t = false)]
+    pub psp_wasm_jit: bool,
+
+    /// Enable PSP LCD color/gamma correction LUT.
+    #[arg(long, default_value_t = false)]
+    pub psp_lcd_correction: bool,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -255,6 +269,18 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = false)]
     pub nds_lcd_correction: bool,
 
+    /// Internal PSP GU hardware 3D resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub psp_3d_scale: Option<u8>,
+
+    /// Enable Stage 2 dynamic WASM-JIT CPU backend on PSP (defaults to Stage 1 IR+SIMD).
+    #[arg(long, default_value_t = false)]
+    pub psp_wasm_jit: bool,
+
+    /// Enable PSP LCD color/gamma correction LUT.
+    #[arg(long, default_value_t = false)]
+    pub psp_lcd_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -293,6 +319,9 @@ impl Default for BenchArgs {
             snes_mouse_port: None,
             nds_3d_scale: None,
             nds_lcd_correction: false,
+            psp_3d_scale: None,
+            psp_wasm_jit: false,
+            psp_lcd_correction: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -432,6 +461,18 @@ pub struct DebugArgs {
     #[arg(long, default_value_t = false)]
     pub nds_lcd_correction: bool,
 
+    /// Internal PSP GU hardware 3D resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub psp_3d_scale: Option<u8>,
+
+    /// Enable Stage 2 dynamic WASM-JIT CPU backend on PSP (defaults to Stage 1 IR+SIMD).
+    #[arg(long, default_value_t = false)]
+    pub psp_wasm_jit: bool,
+
+    /// Enable PSP LCD color/gamma correction LUT.
+    #[arg(long, default_value_t = false)]
+    pub psp_lcd_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -529,6 +570,18 @@ pub struct TuiArgs {
     #[arg(long, default_value_t = false)]
     pub nds_lcd_correction: bool,
 
+    /// Internal PSP GU hardware 3D resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub psp_3d_scale: Option<u8>,
+
+    /// Enable Stage 2 dynamic WASM-JIT CPU backend on PSP (defaults to Stage 1 IR+SIMD).
+    #[arg(long, default_value_t = false)]
+    pub psp_wasm_jit: bool,
+
+    /// Enable PSP LCD color/gamma correction LUT.
+    #[arg(long, default_value_t = false)]
+    pub psp_lcd_correction: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -561,7 +614,7 @@ pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
 
 /// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc`/`.fig`/`.swc` -> SNES,
 /// `.nes`/`.unf`/`.fds` -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX,
-/// `.nds`/`.srl`/`.ids` -> NDS).
+/// `.nds`/`.srl`/`.ids` -> NDS, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> PSP).
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("sfc")
@@ -586,6 +639,13 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("ids")
     {
         Some(SystemId::Nds)
+    } else if ext.eq_ignore_ascii_case("iso")
+        || ext.eq_ignore_ascii_case("cso")
+        || ext.eq_ignore_ascii_case("pbp")
+        || ext.eq_ignore_ascii_case("elf")
+        || ext.eq_ignore_ascii_case("prx")
+    {
+        Some(SystemId::Psp)
     } else {
         None
     }
@@ -624,7 +684,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx)",
     )))
 }
 
@@ -737,6 +797,20 @@ pub fn collect_all_media_slots(
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("sav") || e.eq_ignore_ascii_case("dsv"))
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else if system == SystemId::Psp
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("sav")
+                    || e.eq_ignore_ascii_case("img")
+                    || e.eq_ignore_ascii_case("ms0")
+            })
         {
             if extra.iter().any(|&(s, _)| s == 1) {
                 return Err(CliError::InvalidArgument(format!(
@@ -1213,5 +1287,158 @@ mod tests {
         assert_eq!(nds_bench.system.as_deref(), Some("nds"));
         assert_eq!(nds_bench.nds_3d_scale, Some(2));
         assert!(nds_bench.nds_lcd_correction);
+    }
+
+    #[test]
+    fn infers_psp_system_and_parses_psp_flags() {
+        for sample in [
+            "game.iso",
+            "GAME.ISO",
+            "compressed.cso",
+            "COMPRESSED.CSO",
+            "EBOOT.PBP",
+            "homebrew.pbp",
+            "smoke.elf",
+            "SMOKE.ELF",
+            "module.prx",
+            "MODULE.PRX",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Psp),
+                "expected SystemId::Psp for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Psp
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.iso",
+            "--save",
+            "ms0.img",
+            "--firmware",
+            "psp-font=open.pgf",
+            "--psp-3d-scale",
+            "4",
+            "--psp-wasm-jit",
+            "--psp-lcd-correction",
+            "--dump-gpu",
+            "frame.wgp1",
+            "--frames",
+            "10",
+        ])
+        .unwrap();
+        let Command::Run(psp_run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(psp_run.system.is_none());
+        assert_eq!(psp_run.psp_3d_scale, Some(4));
+        assert!(psp_run.psp_wasm_jit);
+        assert!(psp_run.psp_lcd_correction);
+        assert_eq!(psp_run.dump_gpu, Some(PathBuf::from("frame.wgp1")));
+        let (primary, extra) = collect_all_media_slots(
+            SystemId::Psp,
+            &psp_run.media,
+            psp_run.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(primary, Some(PathBuf::from("demo.iso")));
+        assert_eq!(extra, vec![(1, PathBuf::from("ms0.img"))]);
+
+        // Secondary bare .ms0 / .sav / 1=<path> routes to PSP slot 1
+        let (p2, e2) = collect_all_media_slots(
+            SystemId::Psp,
+            &[String::from("demo.pbp"), String::from("stick.ms0")],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p2, Some(PathBuf::from("demo.pbp")));
+        assert_eq!(e2, vec![(1, PathBuf::from("stick.ms0"))]);
+
+        // Out-of-range --psp-3d-scale rejected cleanly by clap
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.elf",
+            "--psp-3d-scale",
+            "0",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.elf",
+            "--psp-3d-scale",
+            "5",
+        ])
+        .is_err());
+
+        // PSP bench, debug, and tui parse PSP flags cleanly without --media
+        let bench_cli = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "psp",
+            "--psp-3d-scale",
+            "2",
+            "--psp-wasm-jit",
+        ])
+        .unwrap();
+        let Command::Bench(psp_bench) = bench_cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(psp_bench.system.as_deref(), Some("psp"));
+        assert_eq!(psp_bench.psp_3d_scale, Some(2));
+        assert!(psp_bench.psp_wasm_jit);
+
+        let dbg_cli = Cli::try_parse_from([
+            "wasmulator",
+            "debug",
+            "--system",
+            "psp",
+            "--psp-3d-scale",
+            "3",
+            "--psp-wasm-jit",
+            "--gdb",
+            "127.0.0.1:2345",
+        ])
+        .unwrap();
+        let Command::Debug(psp_dbg) = dbg_cli.command else {
+            panic!("expected Debug");
+        };
+        assert_eq!(psp_dbg.psp_3d_scale, Some(3));
+        assert!(psp_dbg.psp_wasm_jit);
+
+        let tui_cli = Cli::try_parse_from([
+            "wasmulator",
+            "tui",
+            "--system",
+            "psp",
+            "--psp-3d-scale",
+            "2",
+            "--psp-wasm-jit",
+            "--mute",
+        ])
+        .unwrap();
+        let Command::Tui(psp_tui) = tui_cli.command else {
+            panic!("expected Tui");
+        };
+        assert_eq!(psp_tui.psp_3d_scale, Some(2));
+        assert!(psp_tui.psp_wasm_jit);
     }
 }

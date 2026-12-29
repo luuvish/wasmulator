@@ -90,6 +90,9 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         snes_mouse_port: args.snes_mouse_port,
         nds_3d_scale: args.nds_3d_scale,
         nds_lcd_correction: args.nds_lcd_correction,
+        psp_3d_scale: args.psp_3d_scale,
+        psp_wasm_jit: args.psp_wasm_jit,
+        psp_lcd_correction: args.psp_lcd_correction,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -104,8 +107,14 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         .or_else(|| config.extra_media_slots.first().map(|(_, p)| p))
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
-        .unwrap_or(system.as_str())
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if system == wasmulator_core_api::SystemId::Psp {
+                String::from("psp-synthetic-smoke.elf")
+            } else {
+                system.as_str().to_string()
+            }
+        });
 
     let mut app = TuiApp::new(machine, media_name, protocol, enable_audio, cheats)?;
     run_tui_loop(&mut app)?;
