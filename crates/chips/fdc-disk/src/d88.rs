@@ -20,6 +20,8 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, StorageError};
 
+use crate::disk::{DiskError, DiskGeometry, FloppyDisk};
+
 /// Standard `.d88` disk header size in bytes (17B name + 9B reserved + 1B WP + 1B media + 4B size
 /// + 164 × 4B track offset table = `0x2B0`).
 pub const D88_HEADER_SIZE: usize = 688;
@@ -1470,4 +1472,132 @@ fn write_all_at(
         done += n;
     }
     Ok(())
+}
+
+impl From<D88Error> for DiskError {
+    fn from(value: D88Error) -> Self {
+        match value {
+            D88Error::WriteProtected => DiskError::WriteProtected,
+            D88Error::SectorNotFound => DiskError::SectorNotFound {
+                cylinder: 0,
+                head: 0,
+                sector: 0,
+            },
+            D88Error::Storage(e) => DiskError::Storage(e),
+            D88Error::TruncatedHeader { actual, .. } => DiskError::InvalidImageSize(actual as u64),
+            _ => DiskError::InvalidImageSize(0),
+        }
+    }
+}
+
+impl FloppyDisk for D88Image {
+    fn geometry(&self) -> DiskGeometry {
+        let media = self.media_type();
+        let (cyls, sides, def_spt, def_n) = media.default_format_params();
+        if let Some(track0) = self.active_disk().track(0) {
+            if let Some(first) = track0.sectors.first() {
+                let spt = track0.sectors.len().clamp(1, 36) as u8;
+                let sec_size = DiskGeometry::sector_size_from_code(first.n).unwrap_or(512);
+                return DiskGeometry {
+                    tracks: cyls,
+                    sides,
+                    sectors_per_track: spt,
+                    sector_size: sec_size,
+                };
+            }
+        }
+        DiskGeometry {
+            tracks: cyls,
+            sides,
+            sectors_per_track: def_spt,
+            sector_size: DiskGeometry::sector_size_from_code(def_n).unwrap_or(512),
+        }
+    }
+
+    #[inline]
+    fn is_write_protected(&self) -> bool {
+        D88Image::is_write_protected(self)
+    }
+
+    #[inline]
+    fn set_write_protected(&mut self, protect: bool) {
+        D88Image::set_write_protected(self, protect);
+    }
+
+    #[inline]
+    fn is_dirty(&self) -> bool {
+        D88Image::is_dirty(self)
+    }
+
+    #[inline]
+    fn mark_clean(&mut self) {
+        D88Image::mark_clean(self);
+    }
+
+    fn read_sector(
+        &self,
+        cylinder: u8,
+        head: u8,
+        sector: u8,
+        out: &mut [u8],
+    ) -> Result<usize, DiskError> {
+        let tidx = D88Disk::track_index(cylinder, head);
+        let n = self.geometry().sector_size_code();
+        let (_, sec) =
+            self.find_sector(tidx, cylinder, head, sector, n)
+                .ok_or(DiskError::SectorNotFound {
+                    cylinder,
+                    head,
+                    sector,
+                })?;
+        if out.len() < sec.data.len() {
+            return Err(DiskError::InvalidSectorLength {
+                actual: out.len(),
+                expected: sec.data.len(),
+            });
+        }
+        out[..sec.data.len()].copy_from_slice(&sec.data);
+        Ok(sec.data.len())
+    }
+
+    fn write_sector(
+        &mut self,
+        cylinder: u8,
+        head: u8,
+        sector: u8,
+        data: &[u8],
+    ) -> Result<(), DiskError> {
+        let tidx = D88Disk::track_index(cylinder, head);
+        let n = self.geometry().sector_size_code();
+        self.write_sector_data(tidx, cylinder, head, sector, n, data, false)
+            .map(|_| ())
+            .map_err(|e| match e {
+                D88Error::SectorNotFound => DiskError::SectorNotFound {
+                    cylinder,
+                    head,
+                    sector,
+                },
+                other => other.into(),
+            })
+    }
+
+    fn format_track(&mut self, cylinder: u8, head: u8, filler: u8) -> Result<(), DiskError> {
+        let tidx = D88Disk::track_index(cylinder, head);
+        let geom = self.geometry();
+        let n = geom.sector_size_code();
+        let mut ids = Vec::with_capacity(usize::from(geom.sectors_per_track));
+        for r in 1..=geom.sectors_per_track {
+            ids.push((cylinder, head, r, n));
+        }
+        self.format_track_from_ids(tidx, &ids, D88_DENSITY_MFM, filler)
+            .map_err(Into::into)
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        D88Image::to_bytes(self)
+    }
+
+    fn flush_to_storage(&mut self, storage: &mut dyn BlockStorage) -> Result<(), DiskError> {
+        D88Image::flush_to_storage(self, storage).map_err(Into::into)
+    }
 }

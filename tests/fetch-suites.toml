@@ -4111,3 +4111,400 @@ expected_files = [
   "spu/stereo/stereo.exe",
 ]
 sha256 = "5de0e82854c1a511697a7ade381c2d778ec4b2fff4a7d7ac79e8098c35eb859b"
+
+# =============================================================================
+# Phase 12 — Sharp X68000 / X68030 Open Test Suites (MIT)
+# =============================================================================
+#
+# Strict Permissive License Audit (MIT / BSD / Zlib / CC0 / Public-Domain ONLY):
+# - PINNED (MIT):
+#   1. `SingleStepTests/m68000` @ 64b253116a3de04aaac4346c43680960dc9b67e5 (MIT)
+#      49 curated verified Motorola 68000 `.json.bin` instruction suites covering
+#      data movement, integer/extended/BCD arithmetic, MULU/MULS/DIVU/DIVS, logic,
+#      shifts/rotates, bit manipulation, branches/DBcc/Scc, JSR/RTS/LINK/UNLINK,
+#      CHK, privileged SR, TRAP/RTE, and Line-A/Line-F exceptions (`TAS` and
+#      `TRAPV` intentionally omitted per upstream README caveats).
+#   2. `buffis/x68k-testipl` @ df8fd1a19e1449ec2168b7bdbb64b75f038afba8 (MIT)
+#      Original clean-room 128 KiB standalone Sharp X68000 POST IPL ROM
+#      (`bin/testipl.dat`, zero Sharp code) testing MFP MC68901, CRTC, RTC RP5C15,
+#      DMAC HD63450, OPM YM2151, PPI i8255, FDC uPD72065, SCSI MB89352, Text/Graphic/
+#      Sprite VRAM, SRAM, Main RAM, and CGROM.
+# - AUDITED & EXCLUDED:
+#   - `SingleStepTests/680x0`: No LICENSE file (unlicensed; superseded by MIT m68000)
+#   - `yunkya2/xdfboot`, `erique/scsitools`, `renatus-novus-x/superimp`: No explicit license
+#   - `kg68k/run68x`, `emutos/emutos`: Copyleft GPL-2.0 (excluded)
+#   - `px68k` / `uraraworks/WebX68k`: Copyleft / redistributes proprietary Sharp IPL/Human68k
+#   - `gameblabla/x68000_playground`: MIT source playground only (no prebuilt test binary)
+#   - `hitchhikr/rundbg`: BSD-2-Clause Human68k driver requiring proprietary Sharp ROM
+#   - Sharp IPL-ROM, CGROM, SCSI ROM, Human68k OS disks: Proprietary Sharp copyright (excluded)
+# =============================================================================
+
+[[suites]]
+id = "x68k-single-step-m68000"
+system = "x68k"
+tier = 1
+description = "SingleStepTests/m68000 MIT curated 49-opcode Motorola 68000 single-step instruction vector suites (v1 .json.bin)"
+upstream_repo = "https://github.com/SingleStepTests/m68000"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/m68000/blob/64b253116a3de04aaac4346c43680960dc9b67e5/LICENSE"
+attribution = "SingleStepTests contributors"
+
+[[suites.assets]]
+id = "m68000-nop"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/NOP.json.bin"
+dest = "x68k/single-step-m68000/v1/NOP.json.bin"
+sha256 = "9cebf91f85b38304e2496c87613621cbb983d0274a083295492ca25e2331c2b2"
+
+[[suites.assets]]
+id = "m68000-move-b"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MOVE.b.json.bin"
+dest = "x68k/single-step-m68000/v1/MOVE.b.json.bin"
+sha256 = "b4400d361e6ef1f6dada70c613e95039161ad8142dfcb64b5cfa27bd5ee24959"
+
+[[suites.assets]]
+id = "m68000-move-w"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MOVE.w.json.bin"
+dest = "x68k/single-step-m68000/v1/MOVE.w.json.bin"
+sha256 = "11c25e839789cb3902d12c0901b707fc5d039008424013375a03d6216efdf653"
+
+[[suites.assets]]
+id = "m68000-move-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MOVE.l.json.bin"
+dest = "x68k/single-step-m68000/v1/MOVE.l.json.bin"
+sha256 = "5b3c5b8de96ca76bfc2b12033541f31048d12a17172f6f286f59314450e8cc15"
+
+[[suites.assets]]
+id = "m68000-move-q"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MOVE.q.json.bin"
+dest = "x68k/single-step-m68000/v1/MOVE.q.json.bin"
+sha256 = "bfbe824891e79b72b7163cf40f2c338a40ce50510926cee2981ecc55fb687c13"
+
+[[suites.assets]]
+id = "m68000-movea-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MOVEA.l.json.bin"
+dest = "x68k/single-step-m68000/v1/MOVEA.l.json.bin"
+sha256 = "3329a76915e9b78dbf8ef0db4260339ab0458c9b4bfb22aabddfcf0f534c344c"
+
+[[suites.assets]]
+id = "m68000-movem-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MOVEM.l.json.bin"
+dest = "x68k/single-step-m68000/v1/MOVEM.l.json.bin"
+sha256 = "b89ca3a4acbdd0e303a41d9fccfb67184dc7706d50cbab48c116e19a5f592bdd"
+
+[[suites.assets]]
+id = "m68000-movep-w"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MOVEP.w.json.bin"
+dest = "x68k/single-step-m68000/v1/MOVEP.w.json.bin"
+sha256 = "56e94fc662c68e7657c61d09849c8b20c986987be133b3f871aeab8956623d4c"
+
+[[suites.assets]]
+id = "m68000-lea"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/LEA.json.bin"
+dest = "x68k/single-step-m68000/v1/LEA.json.bin"
+sha256 = "4f30ade96e6cf65c0628b940858899f1e0db2b40b014207509c9881c4b72be29"
+
+[[suites.assets]]
+id = "m68000-pea"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/PEA.json.bin"
+dest = "x68k/single-step-m68000/v1/PEA.json.bin"
+sha256 = "13f7db5a0c05df2b381778ccdfd228f3751d0f36a104803e5fc4d5d0545c0d88"
+
+[[suites.assets]]
+id = "m68000-exg"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/EXG.json.bin"
+dest = "x68k/single-step-m68000/v1/EXG.json.bin"
+sha256 = "6d1990dc8615dd2e0cb7193255e537827902f863ba09414c5e6091287b41de87"
+
+[[suites.assets]]
+id = "m68000-swap"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/SWAP.json.bin"
+dest = "x68k/single-step-m68000/v1/SWAP.json.bin"
+sha256 = "c68b48eca1bbfc9c43d9fd671a5b4bff2ca85b6c4a30415271da54317608205e"
+
+[[suites.assets]]
+id = "m68000-add-b"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/ADD.b.json.bin"
+dest = "x68k/single-step-m68000/v1/ADD.b.json.bin"
+sha256 = "3d76bf7b85fc237be7ef2015445e91490677443d2bd4d6e6d84886989322cae5"
+
+[[suites.assets]]
+id = "m68000-add-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/ADD.l.json.bin"
+dest = "x68k/single-step-m68000/v1/ADD.l.json.bin"
+sha256 = "cc19a1d614a9ce4a68e3e85a108a3d88811348a748b38950372c09bd947e711e"
+
+[[suites.assets]]
+id = "m68000-addx-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/ADDX.l.json.bin"
+dest = "x68k/single-step-m68000/v1/ADDX.l.json.bin"
+sha256 = "9fcaee5fe1c5f3c601ba68e21f77f7f73cda56c304a990991448854e290aab2e"
+
+[[suites.assets]]
+id = "m68000-sub-w"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/SUB.w.json.bin"
+dest = "x68k/single-step-m68000/v1/SUB.w.json.bin"
+sha256 = "544902833ff09af419295b4a2bba70b5e55c2380b5444fe0107b89aa03fcb181"
+
+[[suites.assets]]
+id = "m68000-cmp-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/CMP.l.json.bin"
+dest = "x68k/single-step-m68000/v1/CMP.l.json.bin"
+sha256 = "fa6c930fc6ac273308a29d1a3e535dc3be4632071299a572b7da934e5cb743d8"
+
+[[suites.assets]]
+id = "m68000-neg-w"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/NEG.w.json.bin"
+dest = "x68k/single-step-m68000/v1/NEG.w.json.bin"
+sha256 = "43f173304b82e4931cabc5b37744f12b617dee9d8bced8c071876a2c4e4c413e"
+
+[[suites.assets]]
+id = "m68000-ext-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/EXT.l.json.bin"
+dest = "x68k/single-step-m68000/v1/EXT.l.json.bin"
+sha256 = "8aa149103720d7cdfd17ce1646ab381e0bf0baa41039c20e153851ff8d46b4af"
+
+[[suites.assets]]
+id = "m68000-abcd"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/ABCD.json.bin"
+dest = "x68k/single-step-m68000/v1/ABCD.json.bin"
+sha256 = "8d84455744247f93c3127efdd13ec706296dc9e85b8bd66ef04b60a2c5a14a1d"
+
+[[suites.assets]]
+id = "m68000-sbcd"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/SBCD.json.bin"
+dest = "x68k/single-step-m68000/v1/SBCD.json.bin"
+sha256 = "09954ec662dfded16bdd367792ce120b83659213a3a41ebd0b9caafdcb36fa46"
+
+[[suites.assets]]
+id = "m68000-nbcd"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/NBCD.json.bin"
+dest = "x68k/single-step-m68000/v1/NBCD.json.bin"
+sha256 = "de37b0a1706048ff0bfb5894996c60d4be2a83aadfd59a12160a3a08982139d4"
+
+[[suites.assets]]
+id = "m68000-mulu"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MULU.json.bin"
+dest = "x68k/single-step-m68000/v1/MULU.json.bin"
+sha256 = "9995eb90ff8c4293c7f6440d667ef47a2e6f34d01f2389b07d38d58740ceb7e1"
+
+[[suites.assets]]
+id = "m68000-muls"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MULS.json.bin"
+dest = "x68k/single-step-m68000/v1/MULS.json.bin"
+sha256 = "cbe138399d53590de3bdfd446d5cd13f11cd7a3753712405df2b130a62b18b2c"
+
+[[suites.assets]]
+id = "m68000-divu"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/DIVU.json.bin"
+dest = "x68k/single-step-m68000/v1/DIVU.json.bin"
+sha256 = "91358e1e9296a0d130c08416fef2db866de6fdc6b1876e342d90ac3ef0038c6f"
+
+[[suites.assets]]
+id = "m68000-divs"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/DIVS.json.bin"
+dest = "x68k/single-step-m68000/v1/DIVS.json.bin"
+sha256 = "7ed3590131098159d115b86b7be284750f7e410cea8d7e37a58f0f3f0a6b24ad"
+
+[[suites.assets]]
+id = "m68000-and-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/AND.l.json.bin"
+dest = "x68k/single-step-m68000/v1/AND.l.json.bin"
+sha256 = "bde6f203725d64dcd0e09244f5c127a0323ab16037626075cc965a3782fbcb38"
+
+[[suites.assets]]
+id = "m68000-or-w"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/OR.w.json.bin"
+dest = "x68k/single-step-m68000/v1/OR.w.json.bin"
+sha256 = "4d741c955f7edae2a2f5f12129f05fc28342a0ad5798552b2f177affa2cfd0d8"
+
+[[suites.assets]]
+id = "m68000-eor-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/EOR.l.json.bin"
+dest = "x68k/single-step-m68000/v1/EOR.l.json.bin"
+sha256 = "5de170b5c84f7a85f05936651fdb7b8653b5aa5b26360aaad525f94aed9a0373"
+
+[[suites.assets]]
+id = "m68000-asl-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/ASL.l.json.bin"
+dest = "x68k/single-step-m68000/v1/ASL.l.json.bin"
+sha256 = "e44efd7fd77315877bebab514f5ede5941966a37eb1ccb0e8816a6f00d113815"
+
+[[suites.assets]]
+id = "m68000-asr-w"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/ASR.w.json.bin"
+dest = "x68k/single-step-m68000/v1/ASR.w.json.bin"
+sha256 = "3ad48e929e93d104c7df84d67e601d7f246826cc2466d2dadfdaecddcb072bc0"
+
+[[suites.assets]]
+id = "m68000-lsr-l"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/LSR.l.json.bin"
+dest = "x68k/single-step-m68000/v1/LSR.l.json.bin"
+sha256 = "2b8f9bbed2b781fa7282bb93cb834ad4f9ee737dd24bbdea9265f5460142a1a9"
+
+[[suites.assets]]
+id = "m68000-roxr-w"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/ROXR.w.json.bin"
+dest = "x68k/single-step-m68000/v1/ROXR.w.json.bin"
+sha256 = "a21dc7cd3cb190aae08da002e4b88daa895d23cc9fd4687ad2fe40035d741629"
+
+[[suites.assets]]
+id = "m68000-btst"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/BTST.json.bin"
+dest = "x68k/single-step-m68000/v1/BTST.json.bin"
+sha256 = "085509a4341a447a3b9c83ffd73bda15402ddb409e30e875e507a290ac32b074"
+
+[[suites.assets]]
+id = "m68000-bchg"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/BCHG.json.bin"
+dest = "x68k/single-step-m68000/v1/BCHG.json.bin"
+sha256 = "a5508b0dda62f57553e7d4d7a4cb6fd2cf1f16c27d8beb883a6978853ed3a285"
+
+[[suites.assets]]
+id = "m68000-bcc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/Bcc.json.bin"
+dest = "x68k/single-step-m68000/v1/Bcc.json.bin"
+sha256 = "1f3df93507e9be800d8cced3d7f9f59d2b562e3f23b46badc23b5bb459383ed9"
+
+[[suites.assets]]
+id = "m68000-dbcc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/DBcc.json.bin"
+dest = "x68k/single-step-m68000/v1/DBcc.json.bin"
+sha256 = "69464a7cfc6bfdff0edb7ef4a0c8e49baa15d9809913c3261de29e76c263ca0a"
+
+[[suites.assets]]
+id = "m68000-scc"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/Scc.json.bin"
+dest = "x68k/single-step-m68000/v1/Scc.json.bin"
+sha256 = "5937ecdc30935cae65c9d6e2edce144eb7ea082660533d99f13df848e3648686"
+
+[[suites.assets]]
+id = "m68000-jsr"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/JSR.json.bin"
+dest = "x68k/single-step-m68000/v1/JSR.json.bin"
+sha256 = "41943a8c373c29736aa70986553f31bb03d6be5f4a70aed1ce383ec05bdd0f67"
+
+[[suites.assets]]
+id = "m68000-rts"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/RTS.json.bin"
+dest = "x68k/single-step-m68000/v1/RTS.json.bin"
+sha256 = "772f0bde0b6c82227edbcd374364f6ae07da6c5fa01ca469a368a053d57c5b63"
+
+[[suites.assets]]
+id = "m68000-link"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/LINK.json.bin"
+dest = "x68k/single-step-m68000/v1/LINK.json.bin"
+sha256 = "cb1ab4e4f812c11eef19b980e52401c0ce2ea82551be26fadb9406daa2e6d550"
+
+[[suites.assets]]
+id = "m68000-unlink"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/UNLINK.json.bin"
+dest = "x68k/single-step-m68000/v1/UNLINK.json.bin"
+sha256 = "ed9327770747232b80cec2c1b0c8fabdfef2f1067af78a6b21f7c20b407d78e4"
+
+[[suites.assets]]
+id = "m68000-chk"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/CHK.json.bin"
+dest = "x68k/single-step-m68000/v1/CHK.json.bin"
+sha256 = "7daa978c27f6463aeb520195a8ae19cfdd2cfe76fdd860493fa1a6cd9879b440"
+
+[[suites.assets]]
+id = "m68000-movetosr"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MOVEtoSR.json.bin"
+dest = "x68k/single-step-m68000/v1/MOVEtoSR.json.bin"
+sha256 = "cf7ce17aacfc6be5a9db9456bd7d7d70206c13e456691245011064e6c0a43d75"
+
+[[suites.assets]]
+id = "m68000-movefromsr"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/MOVEfromSR.json.bin"
+dest = "x68k/single-step-m68000/v1/MOVEfromSR.json.bin"
+sha256 = "c6a416d1e93c31d1901a1296f08e7cb14e99cf8dbe5c6541878b1956751fb725"
+
+[[suites.assets]]
+id = "m68000-trap"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/TRAP.json.bin"
+dest = "x68k/single-step-m68000/v1/TRAP.json.bin"
+sha256 = "fead4435111103b49ccdef17f60852c438d81f21f1fd9a5ffcac0c2548ad7a85"
+
+[[suites.assets]]
+id = "m68000-rte"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/RTE.json.bin"
+dest = "x68k/single-step-m68000/v1/RTE.json.bin"
+sha256 = "6f2de0d6abc51528ff62498af4e61b311102300f9f4d5fb825681116b3a0249c"
+
+[[suites.assets]]
+id = "m68000-illegal-linea"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/ILLEGAL_LINEA.json.bin"
+dest = "x68k/single-step-m68000/v1/ILLEGAL_LINEA.json.bin"
+sha256 = "83cff2cf6c8f39b849d17f1e4bcf4c9ad5de1349d91599b25ff19a2c08619353"
+
+[[suites.assets]]
+id = "m68000-illegal-linef"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/m68000/64b253116a3de04aaac4346c43680960dc9b67e5/v1/ILLEGAL_LINEF.json.bin"
+dest = "x68k/single-step-m68000/v1/ILLEGAL_LINEF.json.bin"
+sha256 = "315e707ae69aedd927611d8467755b7ac5c9edb1623bad477f13e3bbe4d7f153"
+
+[[suites]]
+id = "x68k-testipl"
+system = "x68k"
+tier = 2
+description = "buffis/x68k-testipl MIT standalone 128 KiB Sharp X68000 hardware POST IPL ROM (zero Sharp code)"
+upstream_repo = "https://github.com/buffis/x68k-testipl"
+license = "MIT"
+license_url = "https://github.com/buffis/x68k-testipl/blob/df8fd1a19e1449ec2168b7bdbb64b75f038afba8/LICENSE"
+attribution = "buffi (buffis/x68k-testipl)"
+
+[[suites.assets]]
+id = "x68k-testipl-standalone"
+kind = "file"
+url = "https://raw.githubusercontent.com/buffis/x68k-testipl/df8fd1a19e1449ec2168b7bdbb64b75f038afba8/bin/testipl.dat"
+dest = "x68k/testipl/testipl.dat"
+sha256 = "8b9c301fbcee142b373df6b02cd6d902806743f897d071c8ec19c76162a9bcfa"

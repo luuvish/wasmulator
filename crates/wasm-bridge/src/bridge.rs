@@ -7,9 +7,9 @@ use wasmulator_core_api::{
     SystemDescriptor, CANONICAL_SAMPLE_RATE_HZ, INPUT_FRAME_BYTES,
 };
 use wasmulator_runtime_common::{
-    load_machine_state, save_machine_state, CheatEngine, LruBlockCache, RewindBuffer, RewindConfig,
-    RewindStats, SchemaPolicy, WmltHeader, WmovMovie, WmovPlayer, DEFAULT_REWIND_MAX_BYTES,
-    DEFAULT_WASM_CACHE_BLOCKS, LRU_BLOCK_SIZE,
+    load_machine_state, save_machine_state, CheatEngine, CowBlockStorage, LruBlockCache,
+    RewindBuffer, RewindConfig, RewindStats, SchemaPolicy, WmltHeader, WmovMovie, WmovPlayer,
+    DEFAULT_COW_BLOCK_SIZE, DEFAULT_REWIND_MAX_BYTES, DEFAULT_WASM_CACHE_BLOCKS, LRU_BLOCK_SIZE,
 };
 
 use crate::host_storage::{HostBlockCallbacks, HostBlockStorage};
@@ -358,6 +358,28 @@ impl<M: Machine> WasmMachineBridge<M> {
         let storage = HostBlockStorage::new(handle, total_len, writable, callbacks);
         let cached = LruBlockCache::new(storage, DEFAULT_WASM_CACHE_BLOCKS);
         self.mount_media_storage(slot_id, Box::new(cached))
+    }
+
+    /// Mounts a large (>64 MiB) immutable host-backed HDD image wrapped inside a 64 KiB
+    /// [`LruBlockCache`] and a sparse Copy-on-Write [`CowBlockStorage`] overlay (optionally
+    /// restoring a persisted `WCOV` overlay blob) without duplicating the base HDD into RAM.
+    pub fn mount_cow_host_media<C: HostBlockCallbacks + 'static>(
+        &mut self,
+        slot_id: u8,
+        handle: u32,
+        total_len: u64,
+        block_size: Option<usize>,
+        initial_overlay: Option<&[u8]>,
+        callbacks: C,
+    ) -> Result<(), CoreError> {
+        let base = HostBlockStorage::new(handle, total_len, false, callbacks);
+        let cached = LruBlockCache::new(base, DEFAULT_WASM_CACHE_BLOCKS);
+        let bs = block_size.unwrap_or(DEFAULT_COW_BLOCK_SIZE);
+        let mut cow = CowBlockStorage::with_block_size(Box::new(cached), bs)?;
+        if let Some(overlay_bytes) = initial_overlay {
+            cow.import_overlay(overlay_bytes)?;
+        }
+        self.mount_media_storage(slot_id, Box::new(cow))
     }
 
     pub fn eject_media(&mut self, slot_id: u8) -> Result<(), CoreError> {
@@ -1768,5 +1790,353 @@ mod tests {
             0x03E7
         );
         assert_eq!(bridge.machine().arcade_dram[0x18_0000], 0x7F);
+    }
+
+    #[test]
+    fn x68k_hybrid_abi_bridge_dynamic_crtc_cow_hdd_rewind_and_cheats() {
+        use wasmulator_core_api::button_bits;
+
+        static X68K_DESC: SystemDescriptor = SystemDescriptor {
+            id: SystemId::X68k,
+            display_name: "Sharp X68000 / X68030",
+            native_fps_num: 5545,
+            native_fps_den: 100,
+            displays: &[DisplayDescriptor {
+                id: 0,
+                label: "CRTC",
+                max_width: 1024,
+                max_height: 512,
+                par_num: 1,
+                par_den: 1,
+                aspect_num: 4,
+                aspect_den: 3,
+                touch_capable: false,
+            }],
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 4,
+        };
+
+        static X68K_REGIONS: &[MemoryRegionDesc] = &[
+            MemoryRegionDesc {
+                id: 0,
+                name: "MAIN_RAM",
+                base_addr: 0x0000_0000,
+                size: 0x0020_0000,
+                writable: true,
+            },
+            MemoryRegionDesc {
+                id: 1,
+                name: "HIGH_RAM_030",
+                base_addr: 0x0200_0000,
+                size: 0x0001_0000,
+                writable: true,
+            },
+        ];
+
+        struct SyntheticHddCallbacks;
+        impl HostBlockCallbacks for SyntheticHddCallbacks {
+            fn read_at(
+                &mut self,
+                _handle: u32,
+                offset: u64,
+                out: &mut [u8],
+            ) -> Result<usize, wasmulator_core_api::StorageError> {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    let pos = offset + i as u64;
+                    *dst = ((pos.wrapping_mul(13) ^ (pos >> 9)) & 0xFF) as u8;
+                }
+                Ok(out.len())
+            }
+        }
+
+        struct MockX68kBridgeMachine {
+            frame: u64,
+            active_width: u16,
+            active_height: u16,
+            main_ram: Vec<u8>,
+            high_ram: Vec<u8>,
+            hdd: Option<Box<dyn BlockStorage>>,
+            last_input: InputFrame,
+            last_cheat_count: usize,
+        }
+
+        impl DebugInspector for MockX68kBridgeMachine {
+            fn cpu_count(&self) -> u8 {
+                1
+            }
+            fn read_registers(&self, _cpu_id: u8) -> Vec<RegisterEntry> {
+                vec![RegisterEntry::new("PC", 0x00FF_0000, 32)]
+            }
+            fn disassemble(&self, _: u8, addr: u32, count: usize) -> Vec<DisasmLine> {
+                (0..count)
+                    .map(|i| DisasmLine {
+                        addr: addr + (i as u32) * 2,
+                        bytes: [0x4E, 0x71, 0, 0, 0, 0, 0, 0],
+                        byte_len: 2,
+                        text: String::from("NOP"),
+                    })
+                    .collect()
+            }
+            fn memory_regions(&self) -> &'static [MemoryRegionDesc] {
+                X68K_REGIONS
+            }
+            fn read_memory(&self, region_id: u8, offset: u32, out: &mut [u8]) -> usize {
+                let slice = match region_id {
+                    0 => self
+                        .main_ram
+                        .get(offset as usize..(offset as usize).saturating_add(out.len())),
+                    1 => offset
+                        .checked_sub(0x0200_0000)
+                        .and_then(|o| self.high_ram.get(o as usize..o as usize + out.len())),
+                    _ => None,
+                };
+                if let Some(src) = slice {
+                    out.copy_from_slice(src);
+                    out.len()
+                } else {
+                    0
+                }
+            }
+            fn write_memory(&mut self, region_id: u8, offset: u32, data: &[u8]) -> usize {
+                let dst = match region_id {
+                    0 => self
+                        .main_ram
+                        .get_mut(offset as usize..(offset as usize).saturating_add(data.len())),
+                    1 => offset
+                        .checked_sub(0x0200_0000)
+                        .and_then(|o| self.high_ram.get_mut(o as usize..o as usize + data.len())),
+                    _ => None,
+                };
+                if let Some(slot) = dst {
+                    slot.copy_from_slice(data);
+                    data.len()
+                } else {
+                    0
+                }
+            }
+            fn inspect_video_state(&self) -> VideoDebugSnapshot {
+                VideoDebugSnapshot {
+                    frame: self.frame,
+                    ..VideoDebugSnapshot::default()
+                }
+            }
+            fn set_breakpoint(&mut self, _: u8, _: u32, _: BreakpointKind) -> u32 {
+                0
+            }
+            fn clear_breakpoint(&mut self, _: u32) {}
+        }
+
+        impl Machine for MockX68kBridgeMachine {
+            fn descriptor(&self) -> &'static SystemDescriptor {
+                &X68K_DESC
+            }
+            fn reset(&mut self, _: ResetKind) {
+                self.frame = 0;
+                self.active_width = 512;
+                self.active_height = 512;
+                self.main_ram.fill(0);
+                self.high_ram.fill(0);
+            }
+            fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+                self.frame += 1;
+                self.last_input = *ctx.input;
+                let (w, h, field) = match self.frame % 4 {
+                    1 => (256u16, 256u16, InterlaceField::Progressive),
+                    2 => (512u16, 512u16, InterlaceField::Progressive),
+                    3 => (768u16, 512u16, InterlaceField::Progressive),
+                    _ => (1024u16, 512u16, InterlaceField::Even),
+                };
+                self.active_width = w;
+                self.active_height = h;
+                if ctx.present_video {
+                    if let Some(mut surf) = ctx.video.surface_mut(0, w, h, PixelFormat::Rgba8888) {
+                        surf.put_pixel_rgba8888(0, 0, [0x68, 0x30, 0x00, 0xFF]);
+                    }
+                    ctx.video.present(0, w, h, PixelFormat::Rgba8888, field);
+                }
+                let samples = [0.0f32; 1732];
+                ctx.audio.push_stereo_f32(&samples);
+                let persistent_dirty = self.hdd.as_ref().is_some_and(|h| h.is_dirty());
+                Ok(FrameStats {
+                    cycles_executed: 180_340,
+                    instructions_executed: 40_000,
+                    frame_number: self.frame,
+                    audio_frames_produced: 866,
+                    gpu_command_bytes: 0,
+                    video_updated: ctx.present_video,
+                    persistent_dirty,
+                    rumble: [[0; 2]; 4],
+                })
+            }
+            fn step_cycles(
+                &mut self,
+                _: u32,
+                _: &mut FrameContext<'_>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn step_instruction(
+                &mut self,
+                _: &mut FrameContext<'_>,
+                _: Option<&mut dyn DebugProbe>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn mount_media(
+                &mut self,
+                slot_id: u8,
+                storage: Box<dyn BlockStorage>,
+            ) -> Result<(), CoreError> {
+                if slot_id == 2 {
+                    self.hdd = Some(storage);
+                }
+                Ok(())
+            }
+            fn eject_media(&mut self, slot_id: u8) -> Result<(), CoreError> {
+                if slot_id == 2 {
+                    self.hdd = None;
+                }
+                Ok(())
+            }
+            fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+                let mut meta = [0u8; 12];
+                meta[0..8].copy_from_slice(&self.frame.to_le_bytes());
+                meta[8..10].copy_from_slice(&self.active_width.to_le_bytes());
+                meta[10..12].copy_from_slice(&self.active_height.to_le_bytes());
+                writer.write_section_bytes("X68K_META", 1, &meta)?;
+                writer.write_section_bytes("MAIN_RAM", 1, &self.main_ram)?;
+                Ok(())
+            }
+            fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+                reader.expect_system(SystemId::X68k, 1)?;
+                let (_, meta) = reader.read_section_bytes("X68K_META")?;
+                self.frame = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+                self.active_width = u16::from_le_bytes([meta[8], meta[9]]);
+                self.active_height = u16::from_le_bytes([meta[10], meta[11]]);
+                let (_, ram) = reader.read_section_bytes("MAIN_RAM")?;
+                self.main_ram.copy_from_slice(ram);
+                Ok(())
+            }
+            fn take_dirty_pages(&mut self, out: &mut [u64]) {
+                out.fill(0);
+            }
+            fn sync_cheats(&mut self, cheats: &CheatTable) {
+                self.last_cheat_count = cheats.entries().len();
+            }
+            fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+                if let Some(hdd) = self.hdd.as_mut() {
+                    hdd.flush()?;
+                }
+                Ok(())
+            }
+            fn inspector(&mut self) -> Option<&mut dyn DebugInspector> {
+                Some(self)
+            }
+        }
+
+        let mut bridge = WasmMachineBridge::new(
+            MockX68kBridgeMachine {
+                frame: 0,
+                active_width: 512,
+                active_height: 512,
+                main_ram: vec![0u8; 0x20_0000],
+                high_ram: vec![0u8; 0x1_0000],
+                hdd: None,
+                last_input: InputFrame::neutral(),
+                last_cheat_count: 0,
+            },
+            1,
+        );
+        assert_eq!(bridge.descriptor().id, SystemId::X68k);
+        assert!(bridge.descriptor_json().contains("\"X68k\""));
+        assert_eq!(bridge.video_buffer_len(0), 1024 * 512 * 4);
+        assert_eq!(bridge.rewind_stats().stride, 4);
+
+        // Mount a 128 MiB >64 MiB SASI/SCSI HDD via CowBlockStorage over HostBlockStorage + LRU!
+        const HDD_128M: u64 = 128 * 1024 * 1024;
+        bridge
+            .mount_cow_host_media(2, 42, HDD_128M, None, None, SyntheticHddCallbacks)
+            .unwrap();
+        {
+            let hdd = bridge.machine_mut().hdd.as_mut().unwrap();
+            assert_eq!(hdd.len(), HDD_128M);
+            assert!(hdd.is_writable());
+            assert!(!hdd.is_dirty());
+            hdd.write_at(96 * 1024 * 1024 + 512, b"X68K-COW-HDD")
+                .unwrap();
+            assert!(hdd.is_dirty());
+            let mut verify = [0u8; 12];
+            hdd.read_exact_at(96 * 1024 * 1024 + 512, &mut verify)
+                .unwrap();
+            assert_eq!(&verify, b"X68K-COW-HDD");
+        }
+
+        let epoch_after_mount = bridge.memory_epoch();
+
+        // Exercise dynamic CRTC resolutions (256x256, 512x512, 768x512, 1024x512 interlaced) + JIS + mouse.
+        let mut inp = InputFrame::neutral();
+        inp.set_button(0, button_bits::A | button_bits::B, true);
+        inp.keyboard_layout = 1;
+        inp.keyboard_matrix[1] = 0x24;
+        inp.pointer_x = -6;
+        inp.pointer_y = 9;
+        inp.pointer_buttons = 1;
+        bridge.input_buffer_mut().copy_from_slice(&inp.to_bytes());
+
+        for (w, h) in [(256, 256), (512, 512), (768, 512), (1024, 512)] {
+            bridge.run_frame(0.5, true).unwrap();
+            assert_eq!(bridge.video_width(0), w);
+            assert_eq!(bridge.video_height(0), h);
+        }
+        assert_eq!(bridge.memory_epoch(), epoch_after_mount);
+        assert!(bridge.last_frame_summary().persistent_dirty);
+        assert_eq!(bridge.machine().last_input, inp);
+
+        // WMLT & WMOV v2 store wire discriminant 13 at header offset 8..10.
+        let state = bridge.save_state_wmlt(true).unwrap();
+        assert_eq!(u16::from_le_bytes([state[8], state[9]]), 13);
+
+        bridge.start_movie_recording(true).unwrap();
+        bridge.run_frame(0.5, true).unwrap();
+        let movie = bridge.stop_movie_recording().unwrap();
+        assert_eq!(u16::from_le_bytes([movie[8], movie[9]]), 13);
+
+        // Rewind back 2 frames (stride 4 micro-replay) & restore WMLT + WMOV.
+        assert_eq!(bridge.rewind_frames(2).unwrap(), 3);
+        assert_eq!(bridge.machine().frame, 3);
+        bridge.load_state_wmlt(&state, true).unwrap();
+        assert_eq!(bridge.machine().frame, 4);
+        assert_eq!(bridge.load_movie_bytes(&movie).unwrap(), 1);
+        bridge.input_buffer_mut().fill(0);
+        bridge.run_frame(0.5, true).unwrap();
+        assert_eq!(bridge.machine().last_input, inp);
+
+        // 24-bit 68000 & 32-bit 68030 Raw RAM/ROM cheats work end-to-end.
+        bridge.add_cheat("Ram24", "001234:16:1234").unwrap();
+        bridge
+            .add_cheat("Ram32", "01:02000100:32:DEADBEEF")
+            .unwrap();
+        bridge.add_cheat("RomPatch", "ROM:00FF0010:4E=66").unwrap();
+        assert_eq!(bridge.machine().last_cheat_count, 3);
+        bridge.run_frame(0.5, false).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([
+                bridge.machine().main_ram[0x1234],
+                bridge.machine().main_ram[0x1235]
+            ]),
+            0x1234
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                bridge.machine().high_ram[0x0100..0x0104]
+                    .try_into()
+                    .unwrap()
+            ),
+            0xDEAD_BEEF
+        );
     }
 }

@@ -645,7 +645,8 @@ impl Pc98Storage {
                 D88MediaType::TwoD => GEOM_PC88_2DD_640K,
                 _ => GEOM_XDF_2HD_1250K,
             },
-            None => GEOM_XDF_2HD_1250K,
+            Some(Upd765MediaKind::Dim(mt)) => mt.geometry(),
+            Some(Upd765MediaKind::Xdf) | None => GEOM_XDF_2HD_1250K,
         }
     }
 

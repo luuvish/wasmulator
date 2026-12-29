@@ -14,6 +14,7 @@ export const enum SystemId {
   Pc88 = 10,
   Md = 11,
   Sms = 12,
+  X68k = 13,
   Pc98 = 14,
 }
 
@@ -30,6 +31,7 @@ export type SystemSlug =
   | "pc88"
   | "md"
   | "sms"
+  | "x68k"
   | "pc98";
 
 export type ResetKind = "soft" | "hard";
@@ -770,6 +772,100 @@ export const SMS_MEDIA_SLOT = {
 
 export const SMS_FIRMWARE_KEYS = ["sms-bios", "gg-bios"] as const;
 
+export const X68K_DISPLAY_MAX_WIDTH = 1024;
+export const X68K_DISPLAY_MAX_HEIGHT = 512;
+
+export const X68K_CRTC_RESOLUTIONS = [
+  [256, 256],
+  [512, 512],
+  [768, 512],
+  [1024, 512],
+] as const;
+
+/** Native 31 kHz 512-line CRTC refresh rate (`55.45 Hz`). */
+export const X68K_FPS_31KHZ = {
+  num: 5545,
+  den: 100,
+} as const;
+
+/** Native 15 kHz 256-line CRTC refresh rate (`61.46 Hz`). */
+export const X68K_FPS_15KHZ = {
+  num: 6146,
+  den: 100,
+} as const;
+
+/** Custom raster CRTC refresh rate (`59.94 Hz`). */
+export const X68K_FPS_CUSTOM = {
+  num: 5994,
+  den: 100,
+} as const;
+
+export const X68K_MEDIA_SLOT = {
+  FDD0: 0,
+  FDD1: 1,
+  HDD0: 2,
+} as const;
+
+export const X68K_FIRMWARE_KEYS = [
+  "x68k-ipl",
+  "x68k-cgrom",
+  "x68k-scsi",
+] as const;
+
+export const X68K_IPL_ROM_SIZE_BYTES = 131072; // 128 KiB
+export const X68K_CGROM_SIZE_BYTES = 786432; // 768 KiB
+export const X68K_SCSI_ROM_SIZE_BYTES = 8192; // 8 KiB
+
+export type X68kMachineProfile = "x68000-ace" | "x68000-xvi" | "x68030";
+
+export const X68K_RAM_MIN_MB = 2;
+export const X68K_RAM_MAX_MB = 12;
+export const X68K_RAM_SIZES_MB = [2, 4, 6, 8, 10, 12] as const;
+
+export type X68kJoypadMode = "atari-2btn" | "6-button" | "cyberstick";
+
+export interface X68kVideoOptions {
+  readonly textEnabled: boolean;
+  readonly gvramEnabled: boolean;
+  readonly spritesEnabled: boolean;
+  readonly bgEnabled: boolean;
+  readonly extendedSpriteLimit: boolean;
+}
+
+export const DEFAULT_X68K_VIDEO_OPTIONS: X68kVideoOptions = {
+  textEnabled: true,
+  gvramEnabled: true,
+  spritesEnabled: true,
+  bgEnabled: true,
+  extendedSpriteLimit: false,
+};
+
+export interface X68kRuntimeConfig {
+  readonly profile: X68kMachineProfile;
+  readonly ramMb: number;
+  readonly scanlines: boolean;
+  readonly videoOptions: X68kVideoOptions;
+  readonly joypadMode: X68kJoypadMode;
+}
+
+export const DEFAULT_X68K_RUNTIME_CONFIG: X68kRuntimeConfig = {
+  profile: "x68000-xvi",
+  ramMb: 4,
+  scanlines: false,
+  videoOptions: { ...DEFAULT_X68K_VIDEO_OPTIONS },
+  joypadMode: "6-button",
+};
+
+export interface X68kCowOverlayStats {
+  readonly mounted: boolean;
+  readonly hddName: string | null;
+  readonly blockSizeBytes: number;
+  readonly baseByteLength: number;
+  readonly dirtyBlockCount: number;
+  readonly overlayBytes: number;
+  readonly dirty: boolean;
+  readonly readOnlyLockConflict?: boolean;
+}
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -1118,6 +1214,17 @@ export interface CoreInstance {
   setSmsVideoOptions?(options: SmsVideoOptions): void;
   getSmsVideoOptions?(): SmsVideoOptions;
   readonly handlesNativeSmsColorCorrection?: boolean;
+  setX68kProfile?(profile: X68kMachineProfile, ramMb?: number): void;
+  getX68kProfile?(): X68kMachineProfile;
+  setX68kRamMb?(ramMb: number): void;
+  getX68kRamMb?(): number;
+  setX68kVideoOptions?(options: X68kVideoOptions): void;
+  getX68kVideoOptions?(): X68kVideoOptions;
+  getX68kConfig?(): X68kRuntimeConfig;
+  getX68kCowStats?(): X68kCowOverlayStats;
+  exportX68kCowOverlay?(): Uint8Array | null;
+  importX68kCowOverlay?(bytes: Uint8Array): void;
+  resetX68kCowOverlay?(): void;
   swapPsxDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
   swapPsxHostDisc?(name: string, handle: number, totalSize: number): boolean;
   setPceProfile?(profile: PceHardwareProfile): void;
@@ -1173,6 +1280,7 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "pc88",
   "md",
   "sms",
+  "x68k",
   "pc98",
 ];
 
@@ -1202,6 +1310,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "md";
     case SystemId.Sms:
       return "sms";
+    case SystemId.X68k:
+      return "x68k";
     case SystemId.Pc98:
       return "pc98";
   }
@@ -1233,6 +1343,8 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Md;
     case "sms":
       return SystemId.Sms;
+    case "x68k":
+      return SystemId.X68k;
     case "pc98":
       return SystemId.Pc98;
   }
@@ -1409,10 +1521,17 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
     return "sms";
   }
   if (
+    lower.endsWith(".xdf") ||
+    lower.endsWith(".dim") ||
+    lower.endsWith(".hdf") ||
+    lower.endsWith(".hds")
+  ) {
+    return "x68k";
+  }
+  if (
     lower.endsWith(".fdi") ||
     lower.endsWith(".hdm") ||
     lower.endsWith(".nfd") ||
-    lower.endsWith(".xdf") ||
     lower.endsWith(".flp") ||
     lower.endsWith(".hdi") ||
     lower.endsWith(".nhd") ||
@@ -1543,6 +1662,21 @@ export function detectMediaSlotForFilename(
       return SMS_MEDIA_SLOT.SAVE;
     }
     return SMS_MEDIA_SLOT.CARTRIDGE;
+  }
+  if (slug === "x68k") {
+    if (lower.endsWith(".hdf") || lower.endsWith(".hds")) {
+      return X68K_MEDIA_SLOT.HDD0;
+    }
+    if (lower.endsWith(".xdf") || lower.endsWith(".dim")) {
+      if (
+        occupiedSlots?.has(X68K_MEDIA_SLOT.FDD0) &&
+        !occupiedSlots.has(X68K_MEDIA_SLOT.FDD1)
+      ) {
+        return X68K_MEDIA_SLOT.FDD1;
+      }
+      return X68K_MEDIA_SLOT.FDD0;
+    }
+    return X68K_MEDIA_SLOT.FDD0;
   }
   if (slug === "pc98") {
     if (lower.endsWith(".hdi") || lower.endsWith(".nhd") || lower.endsWith(".thd")) {

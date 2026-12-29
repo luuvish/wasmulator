@@ -23,6 +23,7 @@ import {
   PSX_MEDIA_SLOT,
   SMS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
+  X68K_MEDIA_SLOT,
   type CassetteStatus,
   type CheatEntry,
   type GbDmgPaletteColors,
@@ -74,6 +75,11 @@ import {
   type SystemDescriptor,
   type SystemSlug,
   type TransportMode,
+  type X68kCowOverlayStats,
+  type X68kJoypadMode,
+  type X68kMachineProfile,
+  type X68kRuntimeConfig,
+  type X68kVideoOptions,
 } from "../abi/types.js";
 import { AudioEngine } from "../audio/audio-engine.js";
 import {
@@ -97,6 +103,7 @@ import {
   createDefaultCalibration,
   GB_LCD_DOT_GRID_PARAMS,
   parsePalFile,
+  X68K_CRT_SCANLINE_PARAMS,
   type CalibrationConfig,
 } from "../renderer/calibration.js";
 import { parseCustomShaderPreset } from "../renderer/post-shaders.js";
@@ -106,6 +113,7 @@ import {
   DebouncedFlushController,
   type FlushReason,
 } from "../storage/debounced-flush.js";
+import { CowOverlayPersistenceStore } from "../storage/cow-overlay.js";
 import { isOpfsLockError, OpfsLockManager } from "../storage/opfs-lock.js";
 import { OpfsStore, pc98CowOverlayKey, VirtualMemoryStickStore } from "../storage/opfs-store.js";
 import { createTransportBundle } from "../transport/transport.js";
@@ -143,6 +151,7 @@ import {
   formatPsxFirmwareStatus,
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
+  formatX68kFirmwareStatus,
   GB_CONFIG_STORAGE_KEY,
   GB_FAST_BOOT_DEFAULT_BADGE,
   gbBatterySaveFilename,
@@ -186,6 +195,7 @@ import {
   resolveSecondaryDisplayUiPolicy,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
+  resolveX68kRuntimeConfig,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldResetAfterOpfsFirmwareAutoMount,
@@ -197,11 +207,15 @@ import {
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   SystemInitBarrier,
+  X68K_CONFIG_STORAGE_KEY,
+  X68K_HLE_DEFAULT_BADGE,
+  x68kCowOverlayKey,
   type GlobalShortcutAction,
   type Pc88FirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
   type SmsFirmwareStatusSummary,
+  type X68kFirmwareStatusSummary,
 } from "./shell-policy.js";
 import { ToastManager } from "./toast.js";
 
@@ -219,6 +233,7 @@ export {
   formatPsxFirmwareStatus,
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
+  formatX68kFirmwareStatus,
   GB_CONFIG_STORAGE_KEY,
   GB_FAST_BOOT_DEFAULT_BADGE,
   gbBatterySaveFilename,
@@ -262,6 +277,7 @@ export {
   resolveSecondaryDisplayUiPolicy,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
+  resolveX68kRuntimeConfig,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldResetAfterOpfsFirmwareAutoMount,
@@ -273,11 +289,15 @@ export {
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   SystemInitBarrier,
+  X68K_CONFIG_STORAGE_KEY,
+  X68K_HLE_DEFAULT_BADGE,
+  x68kCowOverlayKey,
   type GlobalShortcutAction,
   type Pc88FirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
   type SmsFirmwareStatusSummary,
+  type X68kFirmwareStatusSummary,
 };
 
 function triggerDownload(filename: string, bytes: Uint8Array): void {
@@ -298,6 +318,7 @@ export class WasmulatorApp {
   private readonly opfs = new OpfsStore();
   private readonly locks = new OpfsLockManager();
   private readonly ms0: VirtualMemoryStickStore;
+  private readonly x68kCow: CowOverlayPersistenceStore;
   private readonly audio = new AudioEngine();
   private readonly pacer = new FramePacer();
   private readonly input: InputManager;
@@ -355,6 +376,8 @@ export class WasmulatorApp {
   private pc98LastVideoHeight = 0;
   private mdConfig: MdRuntimeConfig = resolveMdRuntimeConfig(null);
   private smsConfig: SmsRuntimeConfig = resolveSmsRuntimeConfig(null);
+  private x68kConfig: X68kRuntimeConfig = resolveX68kRuntimeConfig(null);
+  private x68kCowStats: X68kCowOverlayStats | null = null;
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -398,6 +421,19 @@ export class WasmulatorApp {
     this.toast = new ToastManager(root);
     this.input = new InputManager(this.descriptor);
     this.ms0 = new VirtualMemoryStickStore(this.opfs, this.locks, 2000);
+    this.x68kCow = new CowOverlayPersistenceStore(
+      this.opfs,
+      this.locks,
+      {
+        exportOverlayBytes: async (reason) => {
+          if (!this.workerClient) return null;
+          const res = await this.workerClient.exportX68kCowOverlay(reason);
+          this.x68kCowStats = res.stats;
+          return res.bytes;
+        },
+      },
+      2000,
+    );
     this.flushCtrl = new DebouncedFlushController(
       (reason) => this.performBatteryFlush(reason),
       2000,
@@ -470,8 +506,17 @@ export class WasmulatorApp {
     if (savedSmsConfig) {
       this.smsConfig = resolveSmsRuntimeConfig(savedSmsConfig);
     }
+    const savedX68kConfig = await this.opfs.loadJson<X68kRuntimeConfig>(X68K_CONFIG_STORAGE_KEY);
+    if (savedX68kConfig) {
+      this.x68kConfig = resolveX68kRuntimeConfig(savedX68kConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
+        void this.refreshStoragePanel();
+      }
+    });
+    this.x68kCow.onChange(() => {
+      if (this.systemSlug === "x68k") {
         void this.refreshStoragePanel();
       }
     });
@@ -552,6 +597,10 @@ export class WasmulatorApp {
         if (ev.smsConfig && this.systemSlug !== "sms") {
           this.smsConfig = resolveSmsRuntimeConfig(ev.smsConfig);
         }
+        if (ev.x68kConfig && this.systemSlug !== "x68k") {
+          this.x68kConfig = resolveX68kRuntimeConfig(ev.x68kConfig);
+        }
+        this.x68kCowStats = ev.x68kCowStats ?? null;
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
           nativeFpsDen: ev.descriptor.nativeFpsDen,
@@ -735,6 +784,33 @@ export class WasmulatorApp {
       onPc98CowStats: (stats) => {
         this.pc98CowStats = stats;
         void this.refreshStoragePanel();
+      },
+      onX68kProfileUpdated: (ev) => {
+        this.x68kConfig = {
+          ...this.x68kConfig,
+          profile: ev.profile,
+          ramMb: ev.ramMb,
+        };
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          x68kConfig: this.x68kConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onX68kVideoOptionsUpdated: (options) => {
+        this.x68kConfig = {
+          ...this.x68kConfig,
+          videoOptions: { ...options },
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          x68kConfig: this.x68kConfig,
+        });
       },
       onSnesRegionUpdated: (ev) => {
         this.snesConfig = { ...this.snesConfig, region: ev.region };
@@ -1022,7 +1098,9 @@ export class WasmulatorApp {
                   ? `BYO Boot ROM '${uploadedFilename}' stored — click Reset to reboot with Boot ROM.`
                   : this.systemSlug === "pce"
                     ? `BYO System Card '${uploadedFilename}' stored — click Reset to reboot with System Card.`
-                    : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
+                    : this.systemSlug === "x68k"
+                      ? `BYO X68000 ROM '${uploadedFilename}' stored — click Reset to reboot with local ROM.`
+                      : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
               "info",
               4500,
             );
@@ -1073,6 +1151,7 @@ export class WasmulatorApp {
     this.unbindLifecycle = attachLifecycleFlushHooks((reason) => {
       void this.flushCtrl.flushNow(reason);
       void this.ms0.flushNow(reason);
+      void this.x68kCow.flushNow(reason);
       if (reason === "visibility-hidden") {
         void this.audio.suspend();
       }
@@ -1133,10 +1212,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -1169,7 +1248,10 @@ export class WasmulatorApp {
 
     this.root.querySelector('[data-el="claim-lock"]')?.addEventListener("click", async () => {
       await this.acquireSaveLock(this.currentMediaKey);
-      if (!this.readOnlyConflict) {
+      if (this.x68kCow.getActiveOverlayKey()) {
+        await this.x68kCow.claimLock();
+      }
+      if (!this.readOnlyConflict && !this.x68kCow.isReadOnly()) {
         this.toast.show("OPFS exclusive save lock acquired.", "info");
       } else {
         this.toast.show("Another tab still holds the lock. Close the other tab and retry.", "warn");
@@ -1228,7 +1310,13 @@ export class WasmulatorApp {
       const next = !this.input.isKeyboardCaptured();
       this.input.setKeyboardCapture(next);
       const targetName =
-        this.systemSlug === "pc98" ? "PC-98" : this.systemSlug === "pc88" ? "PC-8801" : "MSX";
+        this.systemSlug === "pc98"
+          ? "PC-98"
+          : this.systemSlug === "pc88"
+            ? "PC-8801"
+            : this.systemSlug === "x68k"
+              ? "X68000"
+              : "MSX";
       const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         next
@@ -1395,6 +1483,14 @@ export class WasmulatorApp {
           systemSlug: this.systemSlug,
           shaderId,
           gbConfig: this.gbConfig,
+        });
+      } else if (this.systemSlug === "x68k") {
+        this.x68kConfig = { ...this.x68kConfig, scanlines: shaderId === "lightweight-crt" };
+        void this.opfs.saveJson(X68K_CONFIG_STORAGE_KEY, this.x68kConfig);
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          shaderId,
+          x68kConfig: this.x68kConfig,
         });
       }
       void this.workerClient?.setBuiltInShader(shaderId, params);
@@ -1794,6 +1890,106 @@ export class WasmulatorApp {
         smsConfig: this.smsConfig,
       });
     });
+    this.root.addEventListener("wmul:x68k-profile-change", (ev) => {
+      const { profile, ramMb } = (
+        ev as CustomEvent<{ profile: X68kMachineProfile; ramMb?: number }>
+      ).detail;
+      this.x68kConfig = resolveX68kRuntimeConfig({
+        ...this.x68kConfig,
+        profile,
+        ...(ramMb !== undefined ? { ramMb } : {}),
+      });
+      void this.opfs.saveJson(X68K_CONFIG_STORAGE_KEY, this.x68kConfig);
+      this.workerClient?.setX68kProfile(this.x68kConfig.profile, this.x68kConfig.ramMb);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        x68kConfig: this.x68kConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `X68000 profile set to ${this.x68kConfig.profile} (${this.x68kConfig.ramMb} MiB RAM).`,
+        "info",
+        2400,
+      );
+    });
+    this.root.addEventListener("wmul:x68k-ram-change", (ev) => {
+      const { ramMb } = (ev as CustomEvent<{ ramMb: number }>).detail;
+      this.x68kConfig = resolveX68kRuntimeConfig({
+        ...this.x68kConfig,
+        ramMb,
+      });
+      void this.opfs.saveJson(X68K_CONFIG_STORAGE_KEY, this.x68kConfig);
+      this.workerClient?.setX68kRamMb(this.x68kConfig.ramMb);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        x68kConfig: this.x68kConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`X68000 Main RAM set to ${this.x68kConfig.ramMb} MiB.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:x68k-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: X68kVideoOptions }>).detail;
+      this.x68kConfig = resolveX68kRuntimeConfig({
+        ...this.x68kConfig,
+        videoOptions: options,
+      });
+      void this.opfs.saveJson(X68K_CONFIG_STORAGE_KEY, this.x68kConfig);
+      this.workerClient?.setX68kVideoOptions(this.x68kConfig.videoOptions);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        x68kConfig: this.x68kConfig,
+      });
+    });
+    this.root.addEventListener("wmul:x68k-scanlines-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.x68kConfig = { ...this.x68kConfig, scanlines: Boolean(enabled) };
+      void this.opfs.saveJson(X68K_CONFIG_STORAGE_KEY, this.x68kConfig);
+      const nextShader: BuiltInShaderId = enabled ? "lightweight-crt" : "nearest-integer";
+      const nextParams: [number, number, number, number] = enabled
+        ? [...X68K_CRT_SCANLINE_PARAMS]
+        : [0, 0, 0, 0];
+      this.activeShaderId = nextShader;
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        shaderId: nextShader,
+        params: nextParams,
+        x68kConfig: this.x68kConfig,
+      });
+      void this.workerClient?.setBuiltInShader(nextShader, nextParams);
+    });
+    this.root.addEventListener("wmul:x68k-joypad-mode-change", (ev) => {
+      const { mode } = (ev as CustomEvent<{ mode: X68kJoypadMode }>).detail;
+      this.x68kConfig = resolveX68kRuntimeConfig({
+        ...this.x68kConfig,
+        joypadMode: mode,
+      });
+      void this.opfs.saveJson(X68K_CONFIG_STORAGE_KEY, this.x68kConfig);
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+      this.toast.show(`X68000 controller profile set to ${this.x68kConfig.joypadMode}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:x68k-cow-flush", async () => {
+      const flushed = await this.x68kCow.flushNow("manual-save");
+      this.toast.show(
+        flushed
+          ? "Flushed X68000 CoW HDD overlay (WCOV) to OPFS."
+          : "CoW HDD overlay is clean or in Read-Only mode.",
+        "info",
+        2400,
+      );
+      await this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:x68k-cow-reset", async () => {
+      if (!this.workerClient) return;
+      if (this.x68kCow.isReadOnly() || this.readOnlyConflict) {
+        this.toast.show("Cannot reset CoW overlay while in Read-Only Lock Conflict mode.", "warn");
+        return;
+      }
+      this.x68kCowStats = await this.workerClient.resetX68kCowOverlay();
+      await this.x68kCow.resetPersistedOverlay();
+      await this.refreshStoragePanel();
+      this.toast.show("Reset X68000 CoW HDD overlay (base image untouched).", "info", 2800);
+    });
     this.root.addEventListener("wmul:auto-frameskip-change", (ev) => {
       const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail.enabled;
       this.pacer.updateConfig({ autoFrameskip: enabled });
@@ -1870,7 +2066,13 @@ export class WasmulatorApp {
       const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
       this.input.setKeyboardCapture(enabled);
       const targetName =
-        this.systemSlug === "pc98" ? "PC-98" : this.systemSlug === "pc88" ? "PC-8801" : "MSX";
+        this.systemSlug === "pc98"
+          ? "PC-98"
+          : this.systemSlug === "pc88"
+            ? "PC-8801"
+            : this.systemSlug === "x68k"
+              ? "X68000"
+              : "MSX";
       const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         enabled
@@ -1993,7 +2195,10 @@ export class WasmulatorApp {
     });
 
     // Storage / SaveState / OPFS events
-    this.root.addEventListener("wmul:flush-saves", () => void this.flushCtrl.flushNow("manual-save"));
+    this.root.addEventListener("wmul:flush-saves", () => {
+      void this.flushCtrl.flushNow("manual-save");
+      void this.x68kCow.flushNow("manual-save");
+    });
     this.root.addEventListener("wmul:pin-media", () => void this.pinCurrentMedia());
     this.root.addEventListener("wmul:eject-media", () => void this.ejectCurrentMedia());
     this.root.addEventListener("wmul:pin-mount", (ev) => {
@@ -2136,6 +2341,8 @@ export class WasmulatorApp {
 
   private async ejectCurrentMedia(): Promise<void> {
     await this.flushCtrl.flushNow("eject");
+    await this.x68kCow.detach("eject");
+    this.x68kCowStats = null;
     this.locks.release(this.currentMediaKey);
     for (const slotId of Array.from(this.mountedSlots.keys())) {
       this.workerClient?.ejectMedia(slotId);
@@ -2173,7 +2380,11 @@ export class WasmulatorApp {
     const isPceBram = this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM;
     const isMdSave = this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE;
     const isSmsSave = this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE;
-    if (
+    const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
+    if (isX68kHdd) {
+      await this.x68kCow.detach("eject");
+      this.x68kCowStats = null;
+    } else if (
       isSnesSram ||
       isNdsSave ||
       isPspMs ||
@@ -2358,7 +2569,9 @@ export class WasmulatorApp {
                   ? `pc88-drive${slotId + 1}.d88`
                   : this.systemSlug === "pc98"
                     ? `pc98-fdd${slotId}.fdi`
-                    : `msx-slot${slotId}.dsk`));
+                    : this.systemSlug === "x68k"
+                      ? `x68k-fdd${slotId}.xdf`
+                      : `msx-slot${slotId}.dsk`));
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
   }
@@ -2367,6 +2580,8 @@ export class WasmulatorApp {
     await this.flushCtrl.flushNow("eject");
     await this.ms0.flushNow("eject");
     this.ms0.releaseLock();
+    await this.x68kCow.detach("eject");
+    this.x68kCowStats = null;
     this.utilityModalEl.clear();
     this.locks.release(this.currentMediaKey);
     this.input.stopAllRumble();
@@ -2441,19 +2656,45 @@ export class WasmulatorApp {
     }
 
     const isPc98Hdd = this.systemSlug === "pc98" && targetSlot === PC98_MEDIA_SLOT.HDD0;
-    const opfsKey = isPc98Hdd ? pc98CowOverlayKey(name) : `${this.systemSlug}-dsk-${name}`;
+    const isX68kHdd = this.systemSlug === "x68k" && targetSlot === X68K_MEDIA_SLOT.HDD0;
+    const opfsKey = isPc98Hdd
+      ? pc98CowOverlayKey(name)
+      : isX68kHdd
+        ? x68kCowOverlayKey(name)
+        : `${this.systemSlug}-dsk-${name}`;
     this.mountedSlots.set(targetSlot, {
       slotId: targetSlot,
       name,
       sizeBytes,
-      writable: isWritable,
+      writable: isX68kHdd ? true : isWritable,
       dirty: false,
       opfsKey,
     });
     this.hasMountedMedia = true;
     const primarySlot = this.mountedSlots.get(0) ?? this.mountedSlots.get(targetSlot);
     this.currentMediaName = primarySlot?.name ?? name;
-    this.workerClient?.mountPinnedMedia(targetSlot, name, key, isWritable);
+    this.workerClient?.mountPinnedMedia(targetSlot, name, key, isX68kHdd ? true : isWritable);
+    if (isX68kHdd) {
+      const { lockState, savedOverlay } = await this.x68kCow.attach(opfsKey);
+      if (lockState.status === "read-only-conflict") {
+        this.setReadOnlyConflict(
+          true,
+          lockState.reason ?? "X68000 CoW HDD overlay locked by another tab.",
+        );
+      }
+      if (savedOverlay && this.workerClient) {
+        const res = await this.workerClient.importX68kCowOverlay(savedOverlay);
+        this.x68kCowStats = res.stats;
+      }
+      this.mountedSlots.set(targetSlot, {
+        slotId: targetSlot,
+        name,
+        sizeBytes: this.x68kCowStats?.baseByteLength || sizeBytes,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+    }
     if (autoBootReset) {
       this.pendingBiosHardReset = false;
       this.workerClient?.reset("hard");
@@ -2481,6 +2722,7 @@ export class WasmulatorApp {
     const isPceDisc = this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.CDROM_DISC;
     const isMdSave = this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE;
     const isSmsSave = this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE;
+    const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPsxMc =
       this.systemSlug === "psx" &&
       (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
@@ -2494,6 +2736,71 @@ export class WasmulatorApp {
     if (isPsxDiscHotSwap) {
       this.currentFile = file;
       this.workerClient?.swapPsxDiscFile(file);
+      return;
+    }
+
+    if (isX68kHdd) {
+      await this.flushCtrl.flushNow("eject");
+      this.currentFile = file;
+      const overlayKey = x68kCowOverlayKey(file.name);
+      this.workerClient?.mountMediaFile(slotId, file, true);
+      const { lockState, savedOverlay } = await this.x68kCow.attach(overlayKey);
+      if (lockState.status === "read-only-conflict") {
+        this.setReadOnlyConflict(
+          true,
+          lockState.reason ?? "X68000 CoW HDD overlay locked by another tab.",
+        );
+      }
+      if (savedOverlay && this.workerClient) {
+        const res = await this.workerClient.importX68kCowOverlay(savedOverlay);
+        this.x68kCowStats = res.stats;
+        if (res.ok) {
+          this.toast.show(
+            `Restored X68000 CoW HDD overlay (${res.stats.dirtyBlockCount} blocks · ${(savedOverlay.byteLength / 1024).toFixed(1)} KiB).`,
+            "info",
+            3200,
+          );
+        } else {
+          this.toast.show(
+            `Ignored mismatched CoW HDD overlay: ${res.error ?? "incompatible image"}.`,
+            "warn",
+            5000,
+          );
+        }
+      } else {
+        this.x68kCowStats = {
+          mounted: true,
+          hddName: file.name,
+          blockSizeBytes: 4096,
+          baseByteLength: file.size,
+          dirtyBlockCount: 0,
+          overlayBytes: 0,
+          dirty: false,
+          readOnlyLockConflict: lockState.status === "read-only-conflict",
+        };
+      }
+      if (autoBootReset) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: file.size,
+        writable: true,
+        dirty: false,
+        opfsKey: overlayKey,
+      });
+      this.hasMountedMedia = true;
+      const primarySlot = this.mountedSlots.get(0) ?? this.mountedSlots.get(slotId);
+      this.currentMediaName = primarySlot?.name ?? file.name;
+      this.pacer.resetClock();
+      this.syncEmptyStateOverlay();
+      if (this.running) {
+        void this.audio.resume();
+      }
+      this.toolbarEl.update({ mediaName: this.currentMediaName });
+      await this.refreshStoragePanel();
       return;
     }
 
@@ -3018,7 +3325,8 @@ export class WasmulatorApp {
         !(this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) &&
         !(this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) &&
         !(this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE) &&
-        !(this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE),
+        !(this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) &&
+        !(this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0),
     );
     for (const slotId of slotsToFlush) {
       await this.flushSingleFloppySlot(slotId, reason);
@@ -3131,6 +3439,7 @@ export class WasmulatorApp {
       pc98Config: this.pc98Config,
       mdConfig: this.mdConfig,
       smsConfig: this.smsConfig,
+      x68kConfig: this.x68kConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -3271,6 +3580,26 @@ export class WasmulatorApp {
       this.workerClient?.setSmsProfile(this.smsConfig.profile);
       this.workerClient?.setSmsVideoOptions(this.smsConfig.videoOptions);
       this.rebuildVirtualPad();
+    } else if (descriptor.slug === "x68k") {
+      this.workerClient?.setX68kProfile(this.x68kConfig.profile, this.x68kConfig.ramMb);
+      this.workerClient?.setX68kVideoOptions(this.x68kConfig.videoOptions);
+      const targetShader: BuiltInShaderId = this.x68kConfig.scanlines
+        ? "lightweight-crt"
+        : "nearest-integer";
+      if (this.activeShaderId !== targetShader) {
+        const params: [number, number, number, number] = this.x68kConfig.scanlines
+          ? [...X68K_CRT_SCANLINE_PARAMS]
+          : [0, 0, 0, 0];
+        this.activeShaderId = targetShader;
+        this.displayPanelEl.update({
+          systemSlug: descriptor.slug,
+          shaderId: targetShader,
+          params,
+          x68kConfig: this.x68kConfig,
+        });
+        void this.workerClient?.setBuiltInShader(targetShader, params);
+      }
+      this.rebuildVirtualPad();
     }
 
     await this.refreshStoragePanel();
@@ -3315,6 +3644,7 @@ export class WasmulatorApp {
       void this.audio.suspend();
       void this.flushCtrl.flushNow("pause");
       void this.ms0.flushNow("pause");
+      void this.x68kCow.flushNow("pause");
     }
   }
 
@@ -3353,6 +3683,7 @@ export class WasmulatorApp {
       pcePadMode: this.pceConfig.padConfig.mode,
       mdPadMode: this.mdConfig.padMode,
       smsProfile: this.smsConfig.profile,
+      x68kJoypadMode: this.x68kConfig.joypadMode,
     });
     this.unbindVpad = bindVirtualPadPointerEvents(
       this.vpadEl,
@@ -3392,6 +3723,7 @@ export class WasmulatorApp {
       pc98Config: this.pc98Config,
       mdConfig: this.mdConfig,
       smsConfig: this.smsConfig,
+      x68kConfig: this.x68kConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.cheatPanelEl.setSystemSlug(descriptor.slug);
@@ -3415,6 +3747,7 @@ export class WasmulatorApp {
         lidClosed: this.input.isLidClosed(),
         pcePadConfig: this.pceConfig.padConfig,
         mdPadMode: this.mdConfig.padMode,
+        x68kJoypadMode: this.x68kConfig.joypadMode,
       },
     );
   }
@@ -3501,6 +3834,9 @@ export class WasmulatorApp {
       pc98JitStats: this.systemSlug === "pc98" ? this.pc98JitStats : null,
       mdRegion: this.systemSlug === "md" ? this.mdConfig.region : null,
       smsProfile: this.systemSlug === "sms" ? this.smsConfig.profile : null,
+      x68kConfig: this.systemSlug === "x68k" ? this.x68kConfig : null,
+      x68kCowStats: this.systemSlug === "x68k" ? this.x68kCowStats : null,
+      x68kCowReadOnly: this.systemSlug === "x68k" ? this.x68kCow.isReadOnly() : false,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -3550,6 +3886,22 @@ export class WasmulatorApp {
             nativeFpsDen: fps.den,
           });
         }
+      }
+    }
+    if (ev.x68kCowStats) {
+      const prevBlocks = this.x68kCowStats?.dirtyBlockCount ?? -1;
+      const prevBytes = this.x68kCowStats?.overlayBytes ?? -1;
+      this.x68kCowStats = ev.x68kCowStats;
+      if (ev.x68kCowStats.dirty && !this.x68kCow.isReadOnly() && !this.readOnlyConflict) {
+        this.x68kCow.markDirty();
+      }
+      if (
+        this.activePanel === "storage" &&
+        this.systemSlug === "x68k" &&
+        (prevBlocks !== ev.x68kCowStats.dirtyBlockCount ||
+          prevBytes !== ev.x68kCowStats.overlayBytes)
+      ) {
+        void this.refreshStoragePanel();
       }
     }
     let needsFlush = false;
@@ -3647,6 +3999,9 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "sms") {
           promptEl.textContent =
             "Drop a .sms / .gg / .sg ROM here or click Open ROM";
+        } else if (this.systemSlug === "x68k") {
+          promptEl.textContent =
+            "Drop an .xdf / .dim floppy or .hdf / .hds HDD image here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
@@ -3799,6 +4154,7 @@ export class WasmulatorApp {
     this.input.stopAllRumble();
     this.micCapture.dispose();
     this.ms0.dispose();
+    this.x68kCow.dispose();
     this.flushCtrl.dispose();
     this.locks.dispose();
     this.audio.dispose();

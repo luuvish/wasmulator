@@ -386,7 +386,6 @@ test("PC-98 auto-detection, slot routing, shared .d88/CD-ROM policy, diskless HL
     "boot.fdi",
     "DISK.HDM",
     "t98.nfd",
-    "xdf_disk.xdf",
     "floppy.flp",
     "system.hdi",
     "win95.nhd",
@@ -396,12 +395,19 @@ test("PC-98 auto-detection, slot routing, shared .d88/CD-ROM policy, diskless HL
     assert.equal(detectSystemFromMedia(name), "pc98");
   }
 
-  // .d88 stays default-owned by pc88 when another system is active, and stays on pc98 when pc98 is active
+  // .d88 stays default-owned by pc88 and .xdf stays default-owned by x68k when another system is active;
+  // both stay on pc98 when pc98 is already active.
   assert.equal(detectSystemFromFilename("shared.d88"), "pc88");
+  assert.equal(detectSystemFromFilename("xdf_disk.xdf"), "x68k");
   assert.equal(
     shouldKeepActiveSystemForSharedOpticalMedia("pc98", "pc88", "shared.d88"),
     true,
     ".d88 must stay on pc98 when pc98 is already active",
+  );
+  assert.equal(
+    shouldKeepActiveSystemForSharedOpticalMedia("pc98", "x68k", "xdf_disk.xdf"),
+    true,
+    ".xdf must stay on pc98 when pc98 is already active",
   );
   assert.equal(
     shouldKeepActiveSystemForSharedOpticalMedia("nes", "pc88", "shared.d88"),

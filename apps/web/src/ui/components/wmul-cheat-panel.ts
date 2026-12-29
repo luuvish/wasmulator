@@ -62,7 +62,13 @@ export class WmulCheatPanelElement extends HTMLElement {
           ? "Run a search to inspect live Mega Drive 68k Work RAM ($FF0000–$FFFFFF / 0x0000–0xFFFF; mock core stores P1 X/Y at $0000/$0001)."
           : this.systemSlug === "sms"
             ? "Run a search to inspect live SMS / Game Gear 8 KiB Z80 Work RAM ($C000–$DFFF / 0x0000–0x1FFF; mock core stores P1 X/Y at $0000/$0001)."
-            : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+            : this.systemSlug === "x68k"
+              ? "Run a search to inspect live X68000 (24-bit $000000–$BFFFFF) / X68030 (32-bit $01000000+) Main RAM (mock core stores P1 X/Y at $000000/$000001)."
+              : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+
+    const addrPadWidth = this.systemSlug === "x68k" ? 6 : 4;
+    const formatAddr = (addr: number): string =>
+      `$${addr.toString(16).toUpperCase().padStart(addr > 0xffffff ? 8 : addrPadWidth, "0")}`;
 
     const hitsHtml =
       this.hits.length === 0
@@ -73,7 +79,7 @@ export class WmulCheatPanelElement extends HTMLElement {
               .map(
                 (h) => `
                 <div class="wmul-ram-row">
-                  <code>$${h.addr.toString(16).toUpperCase().padStart(4, "0")}</code>
+                  <code>${formatAddr(h.addr)}</code>
                   <span>Now: <strong>${h.value}</strong> (0x${h.value.toString(16).toUpperCase().padStart(2, "0")})</span>
                   <span>Prev: ${h.previous}</span>
                   <button type="button" class="wmul-btn" data-ram-freeze="${h.addr}" data-ram-val="${h.value}">Freeze</button>
@@ -159,8 +165,10 @@ export class WmulCheatPanelElement extends HTMLElement {
       btn.addEventListener("click", () => {
         const addr = Number(btn.dataset.ramFreeze ?? 0);
         const val = Number(btn.dataset.ramVal ?? 0);
-        const hexCode = `${addr.toString(16).toUpperCase().padStart(4, "0")}:${val.toString(16).toUpperCase().padStart(2, "0")}`;
-        this.emit("wmul:cheat-add", { code: hexCode, name: `Freeze $${addr.toString(16).toUpperCase().padStart(4, "0")}` });
+        const width = addr > 0xffffff ? 8 : this.systemSlug === "x68k" ? 6 : 4;
+        const hexAddr = addr.toString(16).toUpperCase().padStart(width, "0");
+        const hexCode = `${hexAddr}:${val.toString(16).toUpperCase().padStart(2, "0")}`;
+        this.emit("wmul:cheat-add", { code: hexCode, name: `Freeze $${hexAddr}` });
       });
     });
   }

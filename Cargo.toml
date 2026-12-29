@@ -23,6 +23,7 @@ members = [
     "crates/chips/sound-y8950",
     "crates/chips/sound-opl4",
     "crates/chips/sound-opn",
+    "crates/chips/sound-opm",
     "crates/chips/sound-psp",
     "crates/chips/sound-psx-spu",
     "crates/chips/sound-sn76489",
@@ -43,6 +44,7 @@ members = [
     "crates/systems/sys-pc88",
     "crates/systems/sys-md",
     "crates/systems/sys-sms",
+    "crates/systems/sys-x68k",
     "crates/systems/sys-pc98",
     "apps/cli",
 ]
@@ -78,6 +80,7 @@ wasmulator-sound-opll = { path = "crates/chips/sound-opll" }
 wasmulator-sound-y8950 = { path = "crates/chips/sound-y8950" }
 wasmulator-sound-opl4 = { path = "crates/chips/sound-opl4" }
 wasmulator-sound-opn = { path = "crates/chips/sound-opn" }
+wasmulator-sound-opm = { path = "crates/chips/sound-opm" }
 wasmulator-sound-psp = { path = "crates/chips/sound-psp" }
 wasmulator-sound-psx-spu = { path = "crates/chips/sound-psx-spu" }
 wasmulator-sound-sn76489 = { path = "crates/chips/sound-sn76489" }
@@ -100,6 +103,7 @@ wasmulator-pce = { path = "crates/systems/sys-pce" }
 wasmulator-pc88 = { path = "crates/systems/sys-pc88" }
 wasmulator-md = { path = "crates/systems/sys-md" }
 wasmulator-sms = { path = "crates/systems/sys-sms" }
+wasmulator-x68k = { path = "crates/systems/sys-x68k" }
 wasmulator-pc98 = { path = "crates/systems/sys-pc98" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml

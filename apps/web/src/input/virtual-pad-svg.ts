@@ -5,12 +5,19 @@
 // (I-VI + Select/Run), Start/Select/Home/Hold pills, and a responsive SVG Analog Thumbstick for PSP.
 // Contains ZERO hardware vendor logos, wordmarks, or trademarked geometric button glyphs.
 
-import type { MdPadMode, PcePadMode, SmsProfile, SystemDescriptor } from "../abi/types.js";
+import type {
+  MdPadMode,
+  PcePadMode,
+  SmsProfile,
+  SystemDescriptor,
+  X68kJoypadMode,
+} from "../abi/types.js";
 
 export interface VirtualPadOptions {
   readonly pcePadMode?: PcePadMode;
   readonly mdPadMode?: MdPadMode;
   readonly smsProfile?: SmsProfile;
+  readonly x68kJoypadMode?: X68kJoypadMode;
 }
 
 export interface VirtualPadHitRect {
@@ -145,6 +152,66 @@ export function deriveVirtualPadLayout(
       hasRightAnalogStick: false,
       actionButtons,
       centerButtons,
+    };
+  }
+
+  if (descriptor.slug === "x68k") {
+    const mode: X68kJoypadMode =
+      options?.x68kJoypadMode === "atari-2btn" || options?.x68kJoypadMode === "cyberstick"
+        ? options.x68kJoypadMode
+        : "6-button";
+    if (mode === "atari-2btn") {
+      return {
+        systemName: descriptor.displayName,
+        hasShoulders: false,
+        hasL2R2: false,
+        shoulderLeftId: "L",
+        shoulderRightId: "R",
+        hasAnalogStick: false,
+        hasRightAnalogStick: false,
+        actionButtons: [
+          { id: "B", label: "B", cx: 52, cy: 96, r: 28 },
+          { id: "A", label: "A", cx: 118, cy: 66, r: 28 },
+        ],
+        centerButtons: ["SELECT", "START"],
+      };
+    }
+    if (mode === "cyberstick") {
+      return {
+        systemName: descriptor.displayName,
+        hasShoulders: true,
+        hasL2R2: false,
+        shoulderLeftId: "L",
+        shoulderRightId: "R",
+        hasAnalogStick: true,
+        hasRightAnalogStick: true,
+        actionButtons: [
+          { id: "X", label: "X", cx: 80, cy: 36, r: 22 },
+          { id: "B", label: "B", cx: 80, cy: 124, r: 22 },
+          { id: "Y", label: "Y", cx: 36, cy: 80, r: 22 },
+          { id: "A", label: "A", cx: 124, cy: 80, r: 22 },
+        ],
+        centerButtons: ["SELECT", "START"],
+      };
+    }
+    // 6-button neutral grid (L/X/Y top row, A/B/R bottom row + SELECT/START/MODE pills)
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons: [
+        { id: "L", label: "L", cx: 30, cy: 52, r: 20 },
+        { id: "X", label: "X", cx: 80, cy: 52, r: 20 },
+        { id: "Y", label: "Y", cx: 130, cy: 52, r: 20 },
+        { id: "A", label: "A", cx: 30, cy: 108, r: 20 },
+        { id: "B", label: "B", cx: 80, cy: 108, r: 20 },
+        { id: "R", label: "R", cx: 130, cy: 108, r: 20 },
+      ],
+      centerButtons: ["SELECT", "START", "MODE"],
     };
   }
 

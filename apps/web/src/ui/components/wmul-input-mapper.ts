@@ -13,6 +13,7 @@ import {
   type PsxControllerMode,
   type SnesMousePort,
   type SystemDescriptor,
+  type X68kJoypadMode,
 } from "../../abi/types.js";
 import {
   getMsxLayoutDisplayName,
@@ -21,6 +22,8 @@ import {
   getPc88LayoutHint,
   getPc98LayoutDisplayName,
   getPc98LayoutHint,
+  getX68kLayoutDisplayName,
+  getX68kLayoutHint,
   type AnalogKeyBindings,
   type InputBindingsSnapshot,
 } from "../../input/input-manager.js";
@@ -37,6 +40,7 @@ export interface InputMapperExtraState {
   readonly lidClosed?: boolean;
   readonly pcePadConfig?: PcePadConfig;
   readonly mdPadMode?: MdPadMode;
+  readonly x68kJoypadMode?: X68kJoypadMode;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -54,6 +58,7 @@ export class WmulInputMapperElement extends HTMLElement {
   private lidClosed = false;
   private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
   private mdPadMode: MdPadMode = "6button";
+  private x68kJoypadMode: X68kJoypadMode = "6-button";
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -79,6 +84,7 @@ export class WmulInputMapperElement extends HTMLElement {
       if (extra.lidClosed !== undefined) this.lidClosed = extra.lidClosed;
       if (extra.pcePadConfig !== undefined) this.pcePadConfig = { ...extra.pcePadConfig };
       if (extra.mdPadMode !== undefined) this.mdPadMode = extra.mdPadMode;
+      if (extra.x68kJoypadMode !== undefined) this.x68kJoypadMode = extra.x68kJoypadMode;
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
     }
@@ -185,22 +191,29 @@ export class WmulInputMapperElement extends HTMLElement {
 
     const isPc88 = this.descriptor?.slug === "pc88";
     const isPc98 = this.descriptor?.slug === "pc98";
+    const isX68k = this.descriptor?.slug === "x68k";
     const layoutDisplayName = (layout: KeyboardLayoutId): string =>
       isPc98
         ? getPc98LayoutDisplayName(layout)
         : isPc88
           ? getPc88LayoutDisplayName(layout)
-          : getMsxLayoutDisplayName(layout);
+          : isX68k
+            ? getX68kLayoutDisplayName(layout)
+            : getMsxLayoutDisplayName(layout);
     const layoutHint = isPc98
       ? getPc98LayoutHint(this.keyboardLayout)
       : isPc88
         ? getPc88LayoutHint(this.keyboardLayout)
-        : getMsxLayoutHint(this.keyboardLayout);
+        : isX68k
+          ? getX68kLayoutHint(this.keyboardLayout)
+          : getMsxLayoutHint(this.keyboardLayout);
     const kbdPassthroughHint = isPc98
       ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-98 software immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full 16×8 PC-98 typing (NFER/XFER/VF1–5/ROLL/HELP/COPY) & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
       : isPc88
         ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full A–Z/0–9/JIS typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
-        : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
+        : isX68k
+          ? "Space, Enter, Arrows, Numpad, Esc, OPT.1/OPT.2 (Alt), and Function keys work in X68000 games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/JIS typing into X68000."
+          : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
     const kbdCaptureOnLabel =
       isPc88 || isPc98
         ? "Keyboard Capture: ON (Shift+Esc or Ctrl+Shift+K to release)"
@@ -329,6 +342,22 @@ export class WmulInputMapperElement extends HTMLElement {
       : "";
 
     const isPce = this.descriptor?.slug === "pce";
+    const x68kControlsHtml = isX68k
+      ? `
+          <div class="wmul-port-card" data-el="x68k-controls-card">
+            <h4>X68000 2P Joypads (Atari / 6-Button / CyberStick)</h4>
+            <div class="wmul-field">
+              <label for="wmul-x68k-joypad-mode">Joypad / Virtual Pad Profile</label>
+              <select id="wmul-x68k-joypad-mode" class="wmul-select" data-el="x68k-joypad-mode">
+                <option value="6-button" ${this.x68kJoypadMode === "6-button" ? "selected" : ""}>6-Button Joypad (A/B/X/Y/L/R + Mode)</option>
+                <option value="atari-2btn" ${this.x68kJoypadMode === "atari-2btn" ? "selected" : ""}>Atari 2-Button Joystick (A/B)</option>
+                <option value="cyberstick" ${this.x68kJoypadMode === "cyberstick" ? "selected" : ""}>Analog CyberStick (Dual Axis + Throttle)</option>
+              </select>
+            </div>
+            <p class="wmul-hint">Supports 2P i8255 PPI joypads, 2-button SCC Bus Mouse (Pointer Lock), and full MFP USART JIS/Intl keyboard matrix over 128B InputFrame.</p>
+          </div>
+        `
+      : "";
     const pceControlsHtml = isPce
       ? `
           <div class="wmul-port-card" data-el="pce-controls-card">
@@ -440,6 +469,7 @@ export class WmulInputMapperElement extends HTMLElement {
         ${pceControlsHtml}
         ${mdControlsHtml}
         ${smsControlsHtml}
+        ${x68kControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -511,6 +541,12 @@ export class WmulInputMapperElement extends HTMLElement {
       const mode = (ev.target as HTMLSelectElement).value as MdPadMode;
       this.mdPadMode = mode;
       this.emit("wmul:md-pad-mode-change", { mode });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="x68k-joypad-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as X68kJoypadMode;
+      this.x68kJoypadMode = mode;
+      this.emit("wmul:x68k-joypad-mode-change", { mode });
     });
 
     this.querySelector<HTMLButtonElement>('[data-el="reset-keys"]')?.addEventListener("click", () => {

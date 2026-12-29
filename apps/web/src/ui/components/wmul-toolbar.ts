@@ -94,9 +94,11 @@ export class WmulToolbarElement extends HTMLElement {
                 ? "Mega Drive"
                 : slug === "sms"
                   ? "SMS / Game Gear"
-                  : slug === "pc98"
-                    ? "PC-9801 / 9821"
-                    : slug.toUpperCase();
+                  : slug === "x68k"
+                    ? "X68000 / X68030"
+                    : slug === "pc98"
+                      ? "PC-9801 / 9821"
+                      : slug.toUpperCase();
       return `<option value="${slug}">${label}</option>`;
     }).join("");
 
@@ -327,9 +329,11 @@ export class WmulToolbarElement extends HTMLElement {
             ? "Lock MSX Mouse (Pointer Lock)"
             : this.state.systemSlug === "pc88"
               ? "Lock PC-8801 Bus Mouse (Pointer Lock)"
-              : this.state.systemSlug === "pc98"
-                ? "Lock PC-98 Bus Mouse (Pointer Lock)"
-                : "Lock Mouse (Pointer Lock)";
+              : this.state.systemSlug === "x68k"
+                ? "Lock X68000 Bus Mouse (Pointer Lock)"
+                : this.state.systemSlug === "pc98"
+                  ? "Lock PC-98 Bus Mouse (Pointer Lock)"
+                  : "Lock Mouse (Pointer Lock)";
     }
 
     const isNds = this.state.systemSlug === "nds";

@@ -26,7 +26,11 @@ pub struct RawCheatDecoder;
 
 impl RawCheatDecoder {
     fn parse_hex(s: &str) -> Result<u32, CheatDecodeError> {
-        let trimmed = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+        let trimmed = s
+            .trim()
+            .trim_start_matches('$')
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
         u32::from_str_radix(trimmed, 16)
             .map_err(|_| CheatDecodeError::InvalidSyntax(format!("invalid hex '{s}'")))
     }
@@ -60,28 +64,37 @@ impl CheatCodeDecoder for RawCheatDecoder {
         };
 
         let parts: Vec<&str> = main_part.split(':').collect();
-        if let [tag, a, v] = parts.as_slice() {
-            if tag.trim().eq_ignore_ascii_case("rom") {
-                let addr = Self::parse_hex(a)?;
-                let value = u8::try_from(Self::parse_hex(v)?).map_err(|_| {
-                    CheatDecodeError::InvalidSyntax(String::from(
-                        "ROM cheat replacement value must fit in u8 (00..=FF)",
-                    ))
-                })?;
-                let compare = match compare {
-                    Some(c) => Some(u8::try_from(c).map_err(|_| {
-                        CheatDecodeError::InvalidSyntax(String::from(
-                            "ROM cheat compare value must fit in u8 (00..=FF)",
-                        ))
-                    })?),
-                    None => None,
-                };
-                return Ok(CheatKind::RomCompareReplace {
-                    addr,
-                    value,
-                    compare,
-                });
+        if let Some((a, v)) = match parts.as_slice() {
+            [tag, a, v] if tag.trim().eq_ignore_ascii_case("rom") => Some((*a, *v)),
+            [tag, a, sz, v] if tag.trim().eq_ignore_ascii_case("rom") => {
+                if Self::parse_width(sz)? != CheatWidth::U8 {
+                    return Err(CheatDecodeError::InvalidSyntax(String::from(
+                        "ROM compare-and-replace cheat width must be 8-bit (1/8/u8)",
+                    )));
+                }
+                Some((*a, *v))
             }
+            _ => None,
+        } {
+            let addr = Self::parse_hex(a)?;
+            let value = u8::try_from(Self::parse_hex(v)?).map_err(|_| {
+                CheatDecodeError::InvalidSyntax(String::from(
+                    "ROM cheat replacement value must fit in u8 (00..=FF)",
+                ))
+            })?;
+            let compare = match compare {
+                Some(c) => Some(u8::try_from(c).map_err(|_| {
+                    CheatDecodeError::InvalidSyntax(String::from(
+                        "ROM cheat compare value must fit in u8 (00..=FF)",
+                    ))
+                })?),
+                None => None,
+            };
+            return Ok(CheatKind::RomCompareReplace {
+                addr,
+                value,
+                compare,
+            });
         }
         let (region_id, addr, width, value) = match parts.as_slice() {
             [a, v] => (
@@ -3373,7 +3386,7 @@ impl CheatEngine {
                     Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
                 }
             }
-            SystemId::Msx | SystemId::Pc88 | SystemId::Pc98 => {
+            SystemId::Msx | SystemId::Pc88 | SystemId::X68k | SystemId::Pc98 => {
                 if stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
                     ProActionReplayDecoder.decode(trimmed)
                 } else {
@@ -5848,6 +5861,131 @@ mod tests {
             CheatEngine::decode_for_system(SystemId::Pc98, "INVALID"),
             Err(CheatDecodeError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn x68k_raw_ram_and_rom_cheats_24bit_and_32bit() {
+        let mut engine = CheatEngine::new();
+        // 24-bit MC68000 Main RAM (8-bit, 16-bit, conditional 32-bit)
+        engine
+            .parse_and_add(SystemId::X68k, "Lives24", "001234:63")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::X68k, "Score24", "00018000:16:270F")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::X68k, "Cond24", "0:001F0000:32:DEADBEEF=01020304")
+            .unwrap();
+        // 32-bit MC68030 High Memory (above 16 MiB 24-bit boundary)
+        engine
+            .parse_and_add(SystemId::X68k, "HighRam32", "01:02001000:32:CAFEBABE")
+            .unwrap();
+        // 24-bit 8-hex PAR code (`AAAAAAVV`)
+        engine
+            .parse_and_add(SystemId::X68k, "Par24", "0012357F")
+            .unwrap();
+        // CoW Fastmem ROM compare-and-replace cheat (24-bit IPL ROM & 32-bit ROM, with or without width)
+        engine
+            .parse_and_add(SystemId::X68k, "RomIpl", "ROM:$00000100:4E=66")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::X68k, "Rom32", "ROM:80001000:8:71=67")
+            .unwrap();
+
+        assert_eq!(engine.table().entries().len(), 7);
+        assert!(matches!(
+            CheatEngine::decode_for_system(SystemId::X68k, "INVALID"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
+
+        // Verify exact decoded addresses for 24-bit 68000 and 32-bit 68030 entries.
+        assert_eq!(
+            engine.table().entries()[3].kind,
+            CheatKind::RamWrite {
+                region_id: 1,
+                addr: 0x0200_1000,
+                value: 0xCAFE_BABE,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            engine.table().entries()[6].kind,
+            CheatKind::RomCompareReplace {
+                addr: 0x8000_1000,
+                value: 0x71,
+                compare: Some(0x67),
+            }
+        );
+
+        // Apply frame RAM cheats across both 24-bit Main RAM (region 0) and 32-bit High RAM (region 1).
+        struct MockX68kMem {
+            main_ram: Vec<u8>,
+            high_ram: Vec<u8>, // mapped at base 0x0200_0000
+        }
+        let mut mem = MockX68kMem {
+            main_ram: vec![0u8; 0x20_0000],
+            high_ram: vec![0u8; 0x4000],
+        };
+        mem.main_ram[0x1F_0000..0x1F_0004].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+
+        let applied = engine.apply_frame_ram_cheats(
+            &mut mem,
+            |m, reg, addr, w| {
+                let n = w.byte_len();
+                let mut buf = [0u8; 4];
+                let slice = match reg {
+                    0 => m.main_ram.get(addr as usize..addr as usize + n)?,
+                    1 => {
+                        let off = addr.checked_sub(0x0200_0000)? as usize;
+                        m.high_ram.get(off..off + n)?
+                    }
+                    _ => return None,
+                };
+                buf[..n].copy_from_slice(slice);
+                Some(u32::from_le_bytes(buf))
+            },
+            |m, reg, addr, val, w| {
+                let n = w.byte_len();
+                let bytes = val.to_le_bytes();
+                match reg {
+                    0 => m.main_ram[addr as usize..addr as usize + n].copy_from_slice(&bytes[..n]),
+                    1 => {
+                        let off = (addr - 0x0200_0000) as usize;
+                        m.high_ram[off..off + n].copy_from_slice(&bytes[..n]);
+                    }
+                    _ => {}
+                }
+            },
+        );
+        assert_eq!(applied, 5);
+        assert_eq!(mem.main_ram[0x1234], 0x63);
+        assert_eq!(mem.main_ram[0x1235], 0x7F);
+        assert_eq!(
+            u16::from_le_bytes([mem.main_ram[0x01_8000], mem.main_ram[0x01_8001]]),
+            0x270F
+        );
+        assert_eq!(
+            u32::from_le_bytes(mem.main_ram[0x1F_0000..0x1F_0004].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+        assert_eq!(
+            u32::from_le_bytes(mem.high_ram[0x1000..0x1004].try_into().unwrap()),
+            0xCAFE_BABE
+        );
+
+        // Verify zero-overhead CoW Fastmem ROM patching.
+        let mut rom = vec![0x4Eu8; 0x2000];
+        rom[0x0100] = 0x66;
+        let mut pt = FastmemPageTable::new(4, 2);
+        pt.map_rom_page(0, 0);
+        let mut rom_engine = CheatEngine::new();
+        rom_engine
+            .parse_and_add(SystemId::X68k, "IplPatch", "ROM:00000100:4E=66")
+            .unwrap();
+        assert_eq!(rom_engine.sync_rom_cheats(&mut pt, &rom), 1);
+        assert_eq!(pt.read_u8(0x0100, &[], &rom), Some(0x4E));
+        assert_eq!(rom[0x0100], 0x66); // underlying ROM untouched (CoW)
     }
 
     #[test]
