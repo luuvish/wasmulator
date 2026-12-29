@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: MIT
+# Declarative per-system matrix & PR path-filtered CI workflow for wasmulator.
+# Repository hygiene, cargo-deny, npm license allowlist, and CycloneDX SBOM gates
+# run alongside this workflow in `.github/workflows/compliance.yml`.
 name: CI — Build, Test, WASM Budget & Performance Gate
 
 on:
@@ -6,13 +9,16 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Daily nightly full-matrix verification across all implemented systems (18:00 UTC).
+    - cron: "0 18 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,9 +26,331 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
-  rust-check-and-test:
-    name: Rust fmt, Clippy, Headless Tests & Fetcher Unit Tests
+  changes:
+    name: Detect Changed Slices & Build Declarative System Matrix
     runs-on: ubuntu-latest
+    outputs:
+      shared: ${{ steps.filter.outputs.shared }}
+      rust: ${{ steps.filter.outputs.rust }}
+      web: ${{ steps.filter.outputs.web }}
+      has_systems: ${{ steps.filter.outputs.has_systems }}
+      systems_matrix: ${{ steps.filter.outputs.systems_matrix }}
+      active_system_ids: ${{ steps.filter.outputs.active_system_ids }}
+      all_cli_features: ${{ steps.filter.outputs.all_cli_features }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compute active CI slices and declarative per-system matrix
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          from __future__ import annotations
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          # Single declarative source of truth for all implemented system engines.
+          # Adding Phase 5 (`psp`) or Phases 6-15 requires adding only one entry here.
+          SYSTEM_CATALOG = [
+              {
+                  "id": "nes",
+                  "label": "NES",
+                  "crate": "wasmulator-nes",
+                  "crate_path": "crates/systems/sys-nes",
+                  "feature": "sys-nes",
+                  "wasm_name": "wasmulator-nes.wasm",
+                  "wasm_artifact": "wasmulator-nes-wasm",
+                  "max_gzip_bytes": 307200,
+                  "suite_manifest": "tests/suites/nes.toml",
+                  "bench_media": "local/test-suites/nes/nestest/nestest.nes",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 60.0988,
+                  "min_realtime_x": 20,
+                  "fetch_system": "nes",
+                  "chip_crates": [
+                      "wasmulator-cpu-6502",
+                      "wasmulator-sound-psg",
+                      "wasmulator-sound-opll",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-6502",
+                      "crates/chips/sound-psg",
+                      "crates/chips/sound-opll",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-6502",
+                  ],
+                  "test_env": {
+                      "WASMULATOR_6502_TESTS_DIR": "single-step-65x02/nes6502/v1",
+                  },
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "msx",
+                  "label": "MSX",
+                  "crate": "wasmulator-msx",
+                  "crate_path": "crates/systems/sys-msx",
+                  "feature": "sys-msx",
+                  "wasm_name": "wasmulator-msx.wasm",
+                  "wasm_artifact": "wasmulator-msx-wasm",
+                  "max_gzip_bytes": 409600,
+                  "suite_manifest": "tests/suites/msx.toml",
+                  "bench_media": "local/test-suites/msx/msx-diagnostics-v2/msxdiag.rom",
+                  "bench_bios_args": [
+                      "cbios_main=local/test-suites/msx/cbios/cbios_main_msx2+.rom",
+                      "cbios_logo=local/test-suites/msx/cbios/cbios_logo_msx2+.rom",
+                      "cbios_sub=local/test-suites/msx/cbios/cbios_sub_msx2+.rom",
+                  ],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.9227,
+                  "min_realtime_x": 15,
+                  "fetch_system": "msx",
+                  "chip_crates": [
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-psg",
+                      "wasmulator-sound-opll",
+                      "wasmulator-sound-y8950",
+                      "wasmulator-sound-opl4",
+                      "wasmulator-fdc-disk",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-z80",
+                      "crates/chips/sound-psg",
+                      "crates/chips/sound-opll",
+                      "crates/chips/sound-y8950",
+                      "crates/chips/sound-opl4",
+                      "crates/chips/fdc-disk",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-z80",
+                  ],
+                  "test_env": {
+                      "WASMULATOR_Z80_TESTS_DIR": "single-step-z80/v1",
+                      "WASMULATOR_Z80TEST_DIR": "z80test",
+                  },
+                  "pre_test_commands": [
+                      "python3 tools/msx-open-wavebank/generate_open_wavebank.py",
+                      "python3 tools/msx-open-wavebank/generate_open_wavebank.py --verify",
+                  ],
+              },
+              {
+                  "id": "snes",
+                  "label": "SNES",
+                  "crate": "wasmulator-snes",
+                  "crate_path": "crates/systems/sys-snes",
+                  "feature": "sys-snes",
+                  "wasm_name": "wasmulator-snes.wasm",
+                  "wasm_artifact": "wasmulator-snes-wasm",
+                  "max_gzip_bytes": 460800,
+                  "suite_manifest": "tests/suites/snes.toml",
+                  "bench_media": "local/test-suites/snes/gilyon-snes-tests/cputest/cputest-basic.sfc",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 60.0988,
+                  "min_realtime_x": 10,
+                  "fetch_system": "snes",
+                  "chip_crates": [
+                      "wasmulator-cpu-65816",
+                      "wasmulator-cpu-spc700",
+                      "wasmulator-snes-coproc",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-65816",
+                      "crates/chips/cpu-spc700",
+                      "crates/chips/snes-coproc",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-65816",
+                      "wasmulator-cpu-spc700",
+                      "wasmulator-snes-coproc",
+                      "wasmulator-snes",
+                  ],
+                  "test_env": {
+                      "WASMULATOR_65816_TESTS_DIR": "single-step-65816/v1",
+                      "WASMULATOR_SPC700_TESTS_DIR": "single-step-spc700/v1",
+                  },
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "nds",
+                  "label": "NDS",
+                  "crate": "wasmulator-nds",
+                  "crate_path": "crates/systems/sys-nds",
+                  "feature": "sys-nds",
+                  "wasm_name": "wasmulator-nds.wasm",
+                  "wasm_artifact": "wasmulator-nds-wasm",
+                  "max_gzip_bytes": 1258291,
+                  "suite_manifest": "tests/suites/nds.toml",
+                  "bench_media": "local/test-suites/nds/polyrastertest/polyrastertest.nds",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 33513982.0 / 560190.0,
+                  "min_realtime_x": 5,
+                  "fetch_system": "nds",
+                  "chip_crates": [
+                      "wasmulator-cpu-arm",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-arm",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-arm",
+                      "wasmulator-nds",
+                  ],
+                  "test_env": {
+                      "WASMULATOR_ARM_TESTS_DIR": "single-step-arm7tdmi/v1",
+                      "WASMULATOR_JSMOLKA_ARM7_DIR": "nds/jsmolka-arm7",
+                  },
+                  "pre_test_commands": [],
+              },
+          ]
+
+          SHARED_EXACT = {
+              "Cargo.toml",
+              "Cargo.lock",
+              "deny.toml",
+              "tests/fetch-suites.toml",
+              ".github/workflows/ci.yml",
+          }
+          SHARED_PREFIXES = (
+              "crates/core-api/",
+              "crates/runtime-common/",
+              "crates/wasm-bridge/",
+              "apps/cli/",
+              "tools/",
+          )
+          WEB_PREFIXES = (
+              "apps/web/",
+          )
+
+          def get_pr_changed_files(base_sha: str) -> list[str] | None:
+              if not base_sha:
+                  return None
+              probe = subprocess.run(
+                  ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
+                  capture_output=True,
+              )
+              if probe.returncode != 0:
+                  subprocess.run(
+                      ["git", "fetch", "--no-tags", "--depth=1", "origin", base_sha],
+                      check=False,
+                  )
+              for diff_range in (f"{base_sha}...HEAD", f"{base_sha}..HEAD"):
+                  proc = subprocess.run(
+                      ["git", "diff", "--name-only", "--no-renames", diff_range],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if proc.returncode == 0:
+                      return [
+                          line.strip().replace("\\", "/")
+                          for line in proc.stdout.splitlines()
+                          if line.strip()
+                      ]
+              return None
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          base_sha = os.environ.get("PR_BASE_SHA", "").strip()
+
+          all_system_ids = [s["id"] for s in SYSTEM_CATALOG]
+          shared = False
+          rust = False
+          web = False
+          active_ids: set[str] = set()
+
+          if event_name != "pull_request":
+              print(f"Event '{event_name}' triggers full multi-system CI matrix.")
+              shared = True
+              rust = True
+              web = True
+              active_ids.update(all_system_ids)
+          else:
+              changed_files = get_pr_changed_files(base_sha)
+              if changed_files is None:
+                  print(
+                      f"::warning::Could not diff PR base SHA '{base_sha}'; "
+                      "falling back to full multi-system CI matrix."
+                  )
+                  shared = True
+                  rust = True
+                  web = True
+                  active_ids.update(all_system_ids)
+              else:
+                  print(f"Detected {len(changed_files)} changed file(s) against PR base {base_sha}:")
+                  for path in changed_files:
+                      print(f"  - {path}")
+
+                  for path in changed_files:
+                      if path in SHARED_EXACT or any(path.startswith(p) for p in SHARED_PREFIXES):
+                          shared = True
+                          rust = True
+                          active_ids.update(all_system_ids)
+                          if path == ".github/workflows/ci.yml":
+                              web = True
+
+                      if any(path.startswith(p) for p in WEB_PREFIXES):
+                          web = True
+
+                      for sys_cfg in SYSTEM_CATALOG:
+                          if (
+                              path.startswith(sys_cfg["crate_path"] + "/")
+                              or path == sys_cfg["suite_manifest"]
+                              or path.startswith(f"tests/movies/{sys_cfg['id']}-")
+                              or any(path.startswith(d + "/") for d in sys_cfg["chip_dirs"])
+                          ):
+                              active_ids.add(sys_cfg["id"])
+                              rust = True
+
+                      # Standalone/unmapped Rust crates (e.g. Wave 1 chip crates) still run workspace & standalone checks.
+                      if path.startswith("crates/"):
+                          rust = True
+
+          active_systems = [s for s in SYSTEM_CATALOG if s["id"] in active_ids]
+          has_systems = len(active_systems) > 0
+          active_system_ids = " ".join(s["id"] for s in active_systems)
+          all_cli_features = " ".join(s["feature"] for s in SYSTEM_CATALOG)
+          systems_matrix_json = json.dumps(active_systems, separators=(",", ":"))
+
+          print(
+              f"Slice summary: shared={str(shared).lower()} rust={str(rust).lower()} "
+              f"web={str(web).lower()} has_systems={str(has_systems).lower()} "
+              f"active_systems=[{active_system_ids}]"
+          )
+
+          output_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with output_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"shared={'true' if shared else 'false'}\n")
+              fh.write(f"rust={'true' if rust else 'false'}\n")
+              fh.write(f"web={'true' if web else 'false'}\n")
+              fh.write(f"has_systems={'true' if has_systems else 'false'}\n")
+              fh.write(f"systems_matrix={systems_matrix_json}\n")
+              fh.write(f"active_system_ids={active_system_ids}\n")
+              fh.write(f"all_cli_features={all_cli_features}\n")
+          PY
+
+  rust-core-and-workspace:
+    name: Rust Core, Workspace Tests, CLI Feature Matrix & Python Tooling
+    runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,40 +370,88 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-core-workspace
 
       - name: Check Rust formatting
-        if: hashFiles('Cargo.toml') != ''
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (headless workspace, zero warnings)
-        if: hashFiles('Cargo.toml') != ''
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run headless Rust workspace unit tests (tui-audio disabled)
-        if: hashFiles('Cargo.toml') != ''
-        run: |
-          # Verify default workspace build stays headless (no OS audio / cpal requirement).
-          cargo test --workspace
+      - name: Run headless Rust workspace tests (default all-systems, tui-audio disabled)
+        run: cargo test --workspace
 
-      - name: Test standalone chip crates if not yet workspace members
+      - name: Verify wasmulator-cli per-system Cargo feature matrix
+        env:
+          ALL_CLI_FEATURES: ${{ needs.changes.outputs.all_cli_features }}
         run: |
-          for manifest in crates/chips/*/Cargo.toml; do
-            [ -f "$manifest" ] || continue
-            echo "Checking $manifest"
-            cargo fmt --manifest-path "$manifest" -- --check
-            cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
-            cargo test --manifest-path "$manifest"
+          echo "Checking wasmulator-cli with --no-default-features"
+          cargo check -p wasmulator-cli --no-default-features
+          for feat in $ALL_CLI_FEATURES; do
+            echo "Checking wasmulator-cli with --no-default-features --features ${feat}"
+            cargo check -p wasmulator-cli --no-default-features --features "$feat"
           done
 
-  wasm-simd128-build:
-    name: WASM simd128 Build & Gzipped Size Budget (NES <= 300 KiB, MSX <= 400 KiB, SNES <= 450 KiB, NDS <= 1.2 MiB)
+      - name: Check standalone chip crates not yet registered as workspace members
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import tomllib
+
+          root_doc = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          workspace_members = set(root_doc.get("workspace", {}).get("members", []))
+
+          wasm_env = os.environ.copy()
+          wasm_env["RUSTFLAGS"] = "-C target-feature=+simd128"
+
+          for manifest in sorted(pathlib.Path("crates/chips").glob("*/Cargo.toml")):
+              rel_dir = manifest.parent.as_posix()
+              if rel_dir in workspace_members:
+                  continue
+              print(f"Checking standalone chip crate: {manifest}")
+              subprocess.run(
+                  ["cargo", "fmt", "--manifest-path", str(manifest), "--", "--check"],
+                  check=True,
+              )
+              subprocess.run(
+                  ["cargo", "clippy", "--manifest-path", str(manifest), "--all-targets", "--", "-D", "warnings"],
+                  check=True,
+              )
+              subprocess.run(
+                  ["cargo", "test", "--manifest-path", str(manifest)],
+                  check=True,
+              )
+              subprocess.run(
+                  ["cargo", "check", "--manifest-path", str(manifest), "--target", "wasm32-unknown-unknown"],
+                  check=True,
+                  env=wasm_env,
+              )
+          PY
+
+  wasm-simd128-matrix:
+    name: "WASM simd128 & Gzipped Size Budget (${{ matrix.system.label }})"
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.has_systems == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJson(needs.changes.outputs.systems_matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Install Rust toolchain with wasm32-unknown-unknown
         uses: dtolnay/rust-toolchain@stable
@@ -85,7 +461,7 @@ jobs:
       - name: Cache Cargo registry and WASM artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: wasm-simd128
+          key: wasm-simd128-${{ matrix.system.id }}
 
       - name: Install binaryen (wasm-opt)
         run: |
@@ -93,36 +469,53 @@ jobs:
           sudo apt-get install -y --no-install-recommends binaryen
           wasm-opt --version
 
-      - name: Check core & chip crates on wasm32-unknown-unknown (+simd128)
-        if: hashFiles('Cargo.toml') != ''
+      - name: Check core & ${{ matrix.system.label }} chip crates on wasm32-unknown-unknown (+simd128)
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
+          CHIP_CRATES_JSON: ${{ toJson(matrix.system.chip_crates) }}
         run: |
-          for manifest in \
-            crates/core-api/Cargo.toml \
-            crates/runtime-common/Cargo.toml \
-            crates/wasm-bridge/Cargo.toml \
-            crates/chips/*/Cargo.toml; do
-            [ -f "$manifest" ] || continue
-            echo "Checking WASM target for $manifest"
-            cargo check --manifest-path "$manifest" --target wasm32-unknown-unknown
-          done
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
 
-      - name: Build wasmulator-nes.wasm (+simd128), optimize & enforce <= 300 KiB gzipped budget
+          core_crates = [
+              "wasmulator-core-api",
+              "wasmulator-runtime-common",
+              "wasmulator-wasm-bridge",
+          ]
+          chip_crates = json.loads(os.environ["CHIP_CRATES_JSON"])
+
+          cmd = ["cargo", "check", "--target", "wasm32-unknown-unknown"]
+          for pkg in core_crates + chip_crates:
+              cmd.extend(["-p", pkg])
+          print("Running:", " ".join(cmd))
+          subprocess.run(cmd, check=True)
+          PY
+
+      - name: Build ${{ matrix.system.wasm_name }} (+simd128), optimize & enforce gzipped size budget
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
-          NES_WASM_MAX_GZIP_BYTES: 307200
+          SYS_LABEL: ${{ matrix.system.label }}
+          SYS_CRATE: ${{ matrix.system.crate }}
+          SYS_CRATE_PATH: ${{ matrix.system.crate_path }}
+          WASM_NAME: ${{ matrix.system.wasm_name }}
+          MAX_GZIP_BYTES: ${{ matrix.system.max_gzip_bytes }}
         run: |
-          if [ ! -f crates/systems/sys-nes/Cargo.toml ]; then
-            echo "crates/systems/sys-nes/Cargo.toml not present yet; skipping NES .wasm budget gate."
-            exit 0
+          if [ ! -f "${SYS_CRATE_PATH}/Cargo.toml" ]; then
+            echo "::error::Missing system crate manifest ${SYS_CRATE_PATH}/Cargo.toml"
+            exit 1
           fi
 
-          PKG_NAME="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/systems/sys-nes/Cargo.toml").read_text())["package"]["name"])')"
+          PKG_NAME="$(python3 -c 'import os, pathlib, tomllib; print(tomllib.loads(pathlib.Path(os.environ["SYS_CRATE_PATH"], "Cargo.toml").read_text(encoding="utf-8"))["package"]["name"])')"
+          if [ "$PKG_NAME" != "$SYS_CRATE" ]; then
+            echo "::error::System catalog crate mismatch: expected '${SYS_CRATE}', found '${PKG_NAME}'"
+            exit 1
+          fi
           LIB_STEM="${PKG_NAME//-/_}"
 
           cargo build \
-            --manifest-path crates/systems/sys-nes/Cargo.toml \
+            --manifest-path "${SYS_CRATE_PATH}/Cargo.toml" \
             --release \
             --target wasm32-unknown-unknown
 
@@ -133,166 +526,261 @@ jobs:
           test -f "$RAW_WASM"
 
           mkdir -p dist/wasm
-          OPT_WASM="dist/wasm/wasmulator-nes.wasm"
+          OPT_WASM="dist/wasm/${WASM_NAME}"
           wasm-opt -O3 --enable-simd --strip-debug "$RAW_WASM" -o "$OPT_WASM"
 
           RAW_BYTES="$(wc -c < "$OPT_WASM" | tr -d '[:space:]')"
           GZIP_BYTES="$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d '[:space:]')"
-          echo "NES WASM optimized size: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzipped (budget: ${NES_WASM_MAX_GZIP_BYTES} bytes)"
+          echo "${SYS_LABEL} WASM optimized size: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzipped (budget: ${MAX_GZIP_BYTES} bytes)"
 
-          if [ "$GZIP_BYTES" -gt "$NES_WASM_MAX_GZIP_BYTES" ]; then
-            echo "::error::NES gzipped .wasm size (${GZIP_BYTES} bytes) exceeds 300 KiB budget (${NES_WASM_MAX_GZIP_BYTES} bytes)!"
+          if [ "$GZIP_BYTES" -gt "$MAX_GZIP_BYTES" ]; then
+            echo "::error::${SYS_LABEL} gzipped .wasm size (${GZIP_BYTES} bytes) exceeds budget (${MAX_GZIP_BYTES} bytes)!"
             exit 1
           fi
 
-      - name: Upload optimized NES WASM artifact
-        if: hashFiles('dist/wasm/wasmulator-nes.wasm') != ''
+      - name: Upload optimized ${{ matrix.system.label }} WASM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wasmulator-nes-wasm
-          path: dist/wasm/wasmulator-nes.wasm
+          name: ${{ matrix.system.wasm_artifact }}
+          path: dist/wasm/${{ matrix.system.wasm_name }}
 
-      - name: Build wasmulator-msx.wasm (+simd128), optimize & enforce <= 400 KiB gzipped budget
-        env:
-          RUSTFLAGS: "-C target-feature=+simd128"
-          MSX_WASM_MAX_GZIP_BYTES: 409600
-        run: |
-          if [ ! -f crates/systems/sys-msx/Cargo.toml ]; then
-            echo "crates/systems/sys-msx/Cargo.toml not present yet; skipping MSX .wasm budget gate."
-            exit 0
-          fi
-
-          PKG_NAME="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/systems/sys-msx/Cargo.toml").read_text())["package"]["name"])')"
-          LIB_STEM="${PKG_NAME//-/_}"
-
-          cargo build \
-            --manifest-path crates/systems/sys-msx/Cargo.toml \
-            --release \
-            --target wasm32-unknown-unknown
-
-          RAW_WASM="target/wasm32-unknown-unknown/release/${LIB_STEM}.wasm"
-          test -f "$RAW_WASM"
-
-          mkdir -p dist/wasm
-          OPT_WASM="dist/wasm/wasmulator-msx.wasm"
-          wasm-opt -O3 --enable-simd --strip-debug "$RAW_WASM" -o "$OPT_WASM"
-
-          RAW_BYTES="$(wc -c < "$OPT_WASM" | tr -d '[:space:]')"
-          GZIP_BYTES="$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d '[:space:]')"
-          echo "MSX WASM optimized size: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzipped (budget: ${MSX_WASM_MAX_GZIP_BYTES} bytes)"
-
-          if [ "$GZIP_BYTES" -gt "$MSX_WASM_MAX_GZIP_BYTES" ]; then
-            echo "::error::MSX gzipped .wasm size (${GZIP_BYTES} bytes) exceeds 400 KiB budget (${MSX_WASM_MAX_GZIP_BYTES} bytes)!"
-            exit 1
-          fi
-
-      - name: Upload optimized MSX WASM artifact
-        if: hashFiles('dist/wasm/wasmulator-msx.wasm') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: wasmulator-msx-wasm
-          path: dist/wasm/wasmulator-msx.wasm
-
-      - name: Build wasmulator-snes.wasm (+simd128), optimize & enforce <= 450 KiB gzipped budget
-        env:
-          RUSTFLAGS: "-C target-feature=+simd128"
-          SNES_WASM_MAX_GZIP_BYTES: 460800
-        run: |
-          if [ ! -f crates/systems/sys-snes/Cargo.toml ]; then
-            echo "crates/systems/sys-snes/Cargo.toml not present yet; skipping SNES .wasm budget gate."
-            exit 0
-          fi
-
-          PKG_NAME="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/systems/sys-snes/Cargo.toml").read_text())["package"]["name"])')"
-          LIB_STEM="${PKG_NAME//-/_}"
-
-          cargo build \
-            --manifest-path crates/systems/sys-snes/Cargo.toml \
-            --release \
-            --target wasm32-unknown-unknown
-
-          RAW_WASM="target/wasm32-unknown-unknown/release/${LIB_STEM}.wasm"
-          test -f "$RAW_WASM"
-
-          mkdir -p dist/wasm
-          OPT_WASM="dist/wasm/wasmulator-snes.wasm"
-          wasm-opt -O3 --enable-simd --strip-debug "$RAW_WASM" -o "$OPT_WASM"
-
-          RAW_BYTES="$(wc -c < "$OPT_WASM" | tr -d '[:space:]')"
-          GZIP_BYTES="$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d '[:space:]')"
-          echo "SNES WASM optimized size: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzipped (budget: ${SNES_WASM_MAX_GZIP_BYTES} bytes)"
-
-          if [ "$GZIP_BYTES" -gt "$SNES_WASM_MAX_GZIP_BYTES" ]; then
-            echo "::error::SNES gzipped .wasm size (${GZIP_BYTES} bytes) exceeds 450 KiB budget (${SNES_WASM_MAX_GZIP_BYTES} bytes)!"
-            exit 1
-          fi
-
-      - name: Upload optimized SNES WASM artifact
-        if: hashFiles('dist/wasm/wasmulator-snes.wasm') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: wasmulator-snes-wasm
-          path: dist/wasm/wasmulator-snes.wasm
-
-      - name: Build wasmulator-nds.wasm (+simd128), optimize & enforce <= 1.2 MiB gzipped budget
-        env:
-          RUSTFLAGS: "-C target-feature=+simd128"
-          NDS_WASM_MAX_GZIP_BYTES: 1258291
-        run: |
-          if [ ! -f crates/systems/sys-nds/Cargo.toml ]; then
-            echo "crates/systems/sys-nds/Cargo.toml not present yet; skipping NDS .wasm budget gate."
-            exit 0
-          fi
-
-          PKG_NAME="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/systems/sys-nds/Cargo.toml").read_text())["package"]["name"])')"
-          LIB_STEM="${PKG_NAME//-/_}"
-
-          cargo build \
-            --manifest-path crates/systems/sys-nds/Cargo.toml \
-            --release \
-            --target wasm32-unknown-unknown
-
-          RAW_WASM="target/wasm32-unknown-unknown/release/${LIB_STEM}.wasm"
-          test -f "$RAW_WASM"
-
-          mkdir -p dist/wasm
-          OPT_WASM="dist/wasm/wasmulator-nds.wasm"
-          wasm-opt -O3 --enable-simd --strip-debug "$RAW_WASM" -o "$OPT_WASM"
-
-          RAW_BYTES="$(wc -c < "$OPT_WASM" | tr -d '[:space:]')"
-          GZIP_BYTES="$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d '[:space:]')"
-          echo "NDS WASM optimized size: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzipped (budget: ${NDS_WASM_MAX_GZIP_BYTES} bytes)"
-
-          if [ "$GZIP_BYTES" -gt "$NDS_WASM_MAX_GZIP_BYTES" ]; then
-            echo "::error::NDS gzipped .wasm size (${GZIP_BYTES} bytes) exceeds 1.2 MiB budget (${NDS_WASM_MAX_GZIP_BYTES} bytes)!"
-            exit 1
-          fi
-
-      - name: Upload optimized NDS WASM artifact
-        if: hashFiles('dist/wasm/wasmulator-nds.wasm') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: wasmulator-nds-wasm
-          path: dist/wasm/wasmulator-nds.wasm
-
-  web-build-and-test:
-    name: Web TypeScript Typecheck, Unit Tests & Vite Build
+  system-verification-matrix:
+    name: "System Verification & Benchmark (${{ matrix.system.label }})"
     runs-on: ubuntu-latest
+    needs: [changes, rust-core-and-workspace]
+    if: needs.changes.outputs.has_systems == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJson(needs.changes.outputs.systems_matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check apps/web presence
-        id: web_check
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sys-verify-${{ matrix.system.id }}
+
+      - name: Cache git-ignored open test suites (${{ matrix.system.label }})
+        uses: actions/cache@v4
+        with:
+          path: local/test-suites
+          key: open-test-suites-${{ matrix.system.id }}-v1-${{ hashFiles('tests/fetch-suites.toml') }}
+
+      - name: Fetch and SHA-256 verify open ${{ matrix.system.label }} test suites
+        env:
+          FETCH_SYSTEM: ${{ matrix.system.fetch_system }}
         run: |
-          if [ -f apps/web/package.json ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
+          python3 tools/test-fetch/fetch-suites.py --system "$FETCH_SYSTEM"
+          python3 tools/test-fetch/fetch-suites.py --system "$FETCH_SYSTEM" --verify-only
+
+      - name: Run ${{ matrix.system.label }} pre-test asset generators
+        env:
+          PRE_TEST_COMMANDS_JSON: ${{ toJson(matrix.system.pre_test_commands) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import shlex
+          import subprocess
+
+          for raw_cmd in json.loads(os.environ["PRE_TEST_COMMANDS_JSON"]):
+              print("Running pre-test command:", raw_cmd)
+              subprocess.run(shlex.split(raw_cmd), check=True)
+          PY
+
+      - name: Run Tier 1 CPU / SingleStepTests & release tests (${{ matrix.system.label }})
+        env:
+          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
+          TEST_ENV_JSON: ${{ toJson(matrix.system.test_env) }}
+          RELEASE_TEST_CRATES_JSON: ${{ toJson(matrix.system.release_test_crates) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+
+          suites_root = pathlib.Path(os.environ["WASMULATOR_TEST_SUITES_DIR"])
+          env = os.environ.copy()
+          for key, rel_path in json.loads(os.environ["TEST_ENV_JSON"]).items():
+              env[key] = str(suites_root / rel_path)
+              print(f"Exported {key}={env[key]}")
+
+          for crate in json.loads(os.environ["RELEASE_TEST_CRATES_JSON"]):
+              cmd = ["cargo", "test", "-p", crate, "--release"]
+              print("Running:", " ".join(cmd))
+              subprocess.run(cmd, check=True, env=env)
+          PY
+
+      - name: Build single-system release CLI (--features ${{ matrix.system.feature }})
+        env:
+          CLI_FEATURE: ${{ matrix.system.feature }}
+        run: |
+          cargo build \
+            --release \
+            -p wasmulator-cli \
+            --no-default-features \
+            --features "$CLI_FEATURE"
+
+      - name: Run Tier 2 headless ${{ matrix.system.label }} ROM suite
+        env:
+          SUITE_MANIFEST: ${{ matrix.system.suite_manifest }}
+        run: |
+          "${CARGO_TARGET_DIR}/release/wasmulator" \
+            test-suite \
+            --manifest "$SUITE_MANIFEST"
+
+      - name: Restore main ${{ matrix.system.label }} benchmark baseline (PR comparison)
+        uses: actions/cache@v4
+        with:
+          path: bench-results/baseline-${{ matrix.system.id }}
+          key: bench-baseline-${{ matrix.system.id }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            bench-baseline-${{ matrix.system.id }}-main-
+            bench-baseline-${{ matrix.system.id }}-
+
+      - name: Run headless ${{ matrix.system.label }} benchmark & enforce budget + >10% regression gate
+        env:
+          SYS_ID: ${{ matrix.system.id }}
+          SYS_LABEL: ${{ matrix.system.label }}
+          BENCH_MEDIA: ${{ matrix.system.bench_media }}
+          BENCH_BIOS_ARGS_JSON: ${{ toJson(matrix.system.bench_bios_args) }}
+          BENCH_FRAMES: ${{ matrix.system.bench_frames }}
+          BENCH_WARMUP: ${{ matrix.system.bench_warmup }}
+          NATIVE_FPS: ${{ matrix.system.native_fps }}
+          MIN_REALTIME_X: ${{ matrix.system.min_realtime_x }}
+        run: |
+          python3 - <<'PY'
+          from __future__ import annotations
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          sys_id = os.environ["SYS_ID"]
+          sys_label = os.environ["SYS_LABEL"]
+          bench_media = os.environ["BENCH_MEDIA"]
+          bench_bios_args = json.loads(os.environ["BENCH_BIOS_ARGS_JSON"])
+          bench_frames = str(os.environ["BENCH_FRAMES"])
+          bench_warmup = str(os.environ["BENCH_WARMUP"])
+          native_fps = float(os.environ["NATIVE_FPS"])
+          min_realtime_x = float(os.environ["MIN_REALTIME_X"])
+
+          current_dir = pathlib.Path("bench-results/current")
+          baseline_dir = pathlib.Path(f"bench-results/baseline-{sys_id}")
+          current_dir.mkdir(parents=True, exist_ok=True)
+          baseline_dir.mkdir(parents=True, exist_ok=True)
+
+          current_path = current_dir / f"{sys_id}.json"
+          baseline_path = baseline_dir / f"{sys_id}.json"
+
+          cli_bin = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "release" / "wasmulator"
+          cmd = [
+              str(cli_bin),
+              "bench",
+              "--system",
+              sys_id,
+              "--media",
+              bench_media,
+          ]
+          for bios_arg in bench_bios_args:
+              cmd.extend(["--bios", bios_arg])
+          cmd.extend([
+              "--frames",
+              bench_frames,
+              "--warmup",
+              bench_warmup,
+              "--json-out",
+              str(current_path),
+          ])
+          print("Running benchmark:", " ".join(cmd))
+          subprocess.run(cmd, check=True)
+
+          current = json.loads(current_path.read_text(encoding="utf-8"))
+
+          def extract_ms_and_fps(doc: dict) -> tuple[float, float]:
+              ms = doc.get("avg_frame_ms") or doc.get("frame_time_ms") or doc.get("ms_per_frame")
+              fps = doc.get("fps")
+              if ms is None and fps:
+                  ms = 1000.0 / float(fps)
+              if fps is None and ms:
+                  fps = 1000.0 / float(ms)
+              if ms is None or fps is None:
+                  raise ValueError(f"Unrecognized benchmark JSON schema: {sorted(doc.keys())}")
+              return float(ms), float(fps)
+
+          cur_ms, cur_fps = extract_ms_and_fps(current)
+          min_cli_fps = 60.0 * min_realtime_x
+          realtime_x = cur_fps / native_fps
+          print(
+              f"{sys_label} CLI benchmark: {cur_ms:.4f} ms/frame "
+              f"({cur_fps:.1f} FPS, {realtime_x:.1f}x realtime; "
+              f"budget >= {min_realtime_x:.0f}x / {min_cli_fps:.0f} FPS)"
+          )
+
+          if cur_fps < min_cli_fps:
+              print(
+                  f"::error::{sys_label} CLI throughput ({cur_fps:.1f} FPS) fell below "
+                  f"{min_realtime_x:.0f}x realtime budget ({min_cli_fps:.0f} FPS)!"
+              )
+              sys.exit(1)
+
+          if baseline_path.is_file():
+              baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+              base_ms, base_fps = extract_ms_and_fps(baseline)
+              regression_pct = ((cur_ms - base_ms) / base_ms) * 100.0
+              print(
+                  f"Baseline comparison: current={cur_ms:.4f} ms ({cur_fps:.1f} FPS) vs "
+                  f"baseline={base_ms:.4f} ms ({base_fps:.1f} FPS) -> delta={regression_pct:+.2f}%"
+              )
+              if regression_pct > 10.0:
+                  print(
+                      f"::error::{sys_label} performance regression {regression_pct:+.2f}% "
+                      f"exceeds hard 10% CI failure gate!"
+                  )
+                  sys.exit(1)
+              elif regression_pct > 5.0:
+                  print(
+                      f"::warning::{sys_label} performance regression {regression_pct:+.2f}% "
+                      f"exceeds 5% warning threshold."
+                  )
+          else:
+              print(f"No prior {sys_label} main baseline cached yet; skipping relative regression diff.")
+
+          if (
+              os.environ.get("GITHUB_REF_NAME") == "main"
+              and os.environ.get("GITHUB_EVENT_NAME") != "pull_request"
+          ):
+              baseline_path.write_text(current_path.read_text(encoding="utf-8"), encoding="utf-8")
+          PY
+
+      - name: Upload ${{ matrix.system.label }} benchmark JSON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.system.id }}-bench-results
+          path: bench-results/current/${{ matrix.system.id }}.json
+
+  web-runtime:
+    name: Web Runtime (TypeScript Typecheck, Unit Tests & Vite Build)
+    runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.web == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up Node.js 22
-        if: steps.web_check.outputs.present == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -300,7 +788,6 @@ jobs:
           cache-dependency-path: apps/web/package-lock.json
 
       - name: Install web dependencies
-        if: steps.web_check.outputs.present == 'true'
         working-directory: apps/web
         run: |
           if [ -f package-lock.json ]; then
@@ -310,729 +797,44 @@ jobs:
           fi
 
       - name: TypeScript typecheck
-        if: steps.web_check.outputs.present == 'true'
         working-directory: apps/web
-        run: npx tsc --noEmit
+        run: npm run typecheck
 
       - name: Run web unit tests
-        if: steps.web_check.outputs.present == 'true'
         working-directory: apps/web
         run: npm test --if-present
 
       - name: Vite production build
-        if: steps.web_check.outputs.present == 'true'
         working-directory: apps/web
         run: npm run build
 
-  open-test-suites:
-    name: Cached Open Test Suites (SingleStepTests + Headless NES ROMs)
+  ci-gate:
+    name: CI Gate Summary
     runs-on: ubuntu-latest
-    needs: [rust-check-and-test]
+    needs:
+      - changes
+      - rust-core-and-workspace
+      - wasm-simd128-matrix
+      - system-verification-matrix
+      - web-runtime
+    if: always()
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Cache git-ignored open test suites
-        uses: actions/cache@v4
-        with:
-          path: local/test-suites
-          key: open-test-suites-v1-${{ hashFiles('tests/fetch-suites.toml') }}
-
-      - name: Fetch and SHA-256 verify open NES test suites
-        run: |
-          python3 tools/test-fetch/fetch-suites.py --system nes
-          python3 tools/test-fetch/fetch-suites.py --system nes --verify-only
-
-      - name: Run Tier 1 6502 SingleStepTests
-        if: hashFiles('crates/chips/cpu-6502/Cargo.toml') != ''
+      - name: Verify all triggered CI jobs succeeded
         env:
-          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
-          WASMULATOR_6502_TESTS_DIR: ${{ github.workspace }}/local/test-suites/single-step-65x02/nes6502/v1
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_RESULT: ${{ needs.rust-core-and-workspace.result }}
+          WASM_RESULT: ${{ needs.wasm-simd128-matrix.result }}
+          SYS_RESULT: ${{ needs.system-verification-matrix.result }}
+          WEB_RESULT: ${{ needs.web-runtime.result }}
+          ACTIVE_SYSTEMS: ${{ needs.changes.outputs.active_system_ids }}
         run: |
-          cargo test --manifest-path crates/chips/cpu-6502/Cargo.toml --release
-
-      - name: Run Tier 2 headless NES ROM suite (wasmulator test-suite)
-        if: hashFiles('apps/cli/Cargo.toml') != ''
-        run: |
-          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
-            test-suite --manifest tests/suites/nes.toml
-
-  bench-regression-gate:
-    name: Performance Budget & >10% Regression Gate (NES CLI >= 20x)
-    runs-on: ubuntu-latest
-    needs: [open-test-suites]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Check apps/cli presence
-        id: cli_check
-        run: |
-          if [ -f apps/cli/Cargo.toml ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Set up Python 3.12
-        if: steps.cli_check.outputs.present == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Rust toolchain
-        if: steps.cli_check.outputs.present == 'true'
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and build artifacts
-        if: steps.cli_check.outputs.present == 'true'
-        uses: Swatinem/rust-cache@v2
-
-      - name: Restore cached open test suites
-        if: steps.cli_check.outputs.present == 'true'
-        uses: actions/cache@v4
-        with:
-          path: local/test-suites
-          key: open-test-suites-v1-${{ hashFiles('tests/fetch-suites.toml') }}
-
-      - name: Verify nestest benchmark workload
-        if: steps.cli_check.outputs.present == 'true'
-        run: |
-          python3 tools/test-fetch/fetch-suites.py --suite nes-nestest
-          python3 tools/test-fetch/fetch-suites.py --suite nes-nestest --verify-only
-
-      - name: Restore main benchmark baseline (PR comparison)
-        if: steps.cli_check.outputs.present == 'true'
-        uses: actions/cache@v4
-        with:
-          path: bench-results/baseline
-          key: bench-baseline-nes-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: |
-            bench-baseline-nes-main-
-            bench-baseline-nes-
-
-      - name: Run headless NES benchmark and enforce budget + >10% regression gate
-        if: steps.cli_check.outputs.present == 'true'
-        run: |
-          mkdir -p bench-results/current bench-results/baseline
-          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
-            bench \
-            --system nes \
-            --media local/test-suites/nes/nestest/nestest.nes \
-            --frames 1200 \
-            --warmup 120 \
-            --json-out bench-results/current/nes.json
-
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import sys
-
-          current_path = pathlib.Path("bench-results/current/nes.json")
-          baseline_path = pathlib.Path("bench-results/baseline/nes.json")
-          current = json.loads(current_path.read_text(encoding="utf-8"))
-
-          def extract_ms_and_fps(doc: dict) -> tuple[float, float]:
-              # Accept either avg_frame_ms / frame_time_ms / ms_per_frame and fps / realtime_multiplier.
-              ms = doc.get("avg_frame_ms") or doc.get("frame_time_ms") or doc.get("ms_per_frame")
-              fps = doc.get("fps")
-              if ms is None and fps:
-                  ms = 1000.0 / float(fps)
-              if fps is None and ms:
-                  fps = 1000.0 / float(ms)
-              if ms is None or fps is None:
-                  raise ValueError(f"Unrecognized benchmark JSON schema: {sorted(doc.keys())}")
-              return float(ms), float(fps)
-
-          cur_ms, cur_fps = extract_ms_and_fps(current)
-          min_cli_fps = 1200.0  # NES CLI native budget: >= 20x realtime (60 Hz * 20)
-          print(f"NES CLI benchmark: {cur_ms:.4f} ms/frame ({cur_fps:.1f} FPS, {cur_fps / 60.0988:.1f}x realtime)")
-
-          if cur_fps < min_cli_fps:
-              print(f"::error::NES CLI throughput ({cur_fps:.1f} FPS) fell below 20x realtime budget ({min_cli_fps:.0f} FPS)!")
-              sys.exit(1)
-
-          if baseline_path.is_file():
-              baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-              base_ms, base_fps = extract_ms_and_fps(baseline)
-              regression_pct = ((cur_ms - base_ms) / base_ms) * 100.0
-              print(
-                  f"Baseline comparison: current={cur_ms:.4f} ms ({cur_fps:.1f} FPS) vs "
-                  f"baseline={base_ms:.4f} ms ({base_fps:.1f} FPS) -> delta={regression_pct:+.2f}%"
-              )
-              if regression_pct > 10.0:
-                  print(
-                      f"::error::Performance regression {regression_pct:+.2f}% exceeds hard 10% CI failure gate!"
-                  )
-                  sys.exit(1)
-              elif regression_pct > 5.0:
-                  print(
-                      f"::warning::Performance regression {regression_pct:+.2f}% exceeds 5% warning threshold."
-                  )
-          else:
-              print("No prior main baseline cached yet; skipping relative regression diff.")
-
-          if os.environ.get("GITHUB_REF_NAME") == "main":
-              baseline_path.write_text(current_path.read_text(encoding="utf-8"), encoding="utf-8")
-          PY
-
-      - name: Upload NES benchmark JSON artifact
-        if: steps.cli_check.outputs.present == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: nes-bench-results
-          path: bench-results/current/nes.json
-
-  open-test-suites-msx:
-    name: Cached Open Test Suites (Z80 SingleStepTests + z80test + Headless MSX ROMs)
-    runs-on: ubuntu-latest
-    needs: [rust-check-and-test]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Cache git-ignored open MSX test suites
-        uses: actions/cache@v4
-        with:
-          path: local/test-suites
-          key: open-test-suites-msx-v1-${{ hashFiles('tests/fetch-suites.toml') }}
-
-      - name: Fetch and SHA-256 verify open MSX test suites
-        run: |
-          python3 tools/test-fetch/fetch-suites.py --system msx
-          python3 tools/test-fetch/fetch-suites.py --system msx --verify-only
-
-      - name: Generate and verify clean-room procedural OPL4 open wavebank
-        run: |
-          python3 tools/msx-open-wavebank/generate_open_wavebank.py
-          python3 tools/msx-open-wavebank/generate_open_wavebank.py --verify
-
-      - name: Run Tier 1 Z80 SingleStepTests & raxoft/z80test
-        if: hashFiles('crates/chips/cpu-z80/Cargo.toml') != ''
-        env:
-          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
-          WASMULATOR_Z80_TESTS_DIR: ${{ github.workspace }}/local/test-suites/single-step-z80/v1
-          WASMULATOR_Z80TEST_DIR: ${{ github.workspace }}/local/test-suites/z80test
-        run: |
-          cargo test --manifest-path crates/chips/cpu-z80/Cargo.toml --release
-
-      - name: Run Tier 2 headless MSX ROM suite (wasmulator test-suite)
-        if: hashFiles('apps/cli/Cargo.toml') != '' && hashFiles('tests/suites/msx.toml') != ''
-        run: |
-          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
-            test-suite --manifest tests/suites/msx.toml
-
-  bench-regression-gate-msx:
-    name: Performance Budget & >10% Regression Gate (MSX CLI >= 15x)
-    runs-on: ubuntu-latest
-    needs: [open-test-suites-msx]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Check apps/cli & sys-msx presence
-        id: cli_msx_check
-        run: |
-          if [ -f apps/cli/Cargo.toml ] && [ -f crates/systems/sys-msx/Cargo.toml ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Set up Python 3.12
-        if: steps.cli_msx_check.outputs.present == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Rust toolchain
-        if: steps.cli_msx_check.outputs.present == 'true'
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and build artifacts
-        if: steps.cli_msx_check.outputs.present == 'true'
-        uses: Swatinem/rust-cache@v2
-
-      - name: Restore cached open MSX test suites
-        if: steps.cli_msx_check.outputs.present == 'true'
-        uses: actions/cache@v4
-        with:
-          path: local/test-suites
-          key: open-test-suites-msx-v1-${{ hashFiles('tests/fetch-suites.toml') }}
-
-      - name: Verify MSX benchmark workload (C-BIOS + MSX Diagnostics v2)
-        if: steps.cli_msx_check.outputs.present == 'true'
-        run: |
-          python3 tools/test-fetch/fetch-suites.py --suite msx-cbios --suite msx-diagnostics-v2
-          python3 tools/test-fetch/fetch-suites.py --suite msx-cbios --suite msx-diagnostics-v2 --verify-only
-
-      - name: Restore main MSX benchmark baseline (PR comparison)
-        if: steps.cli_msx_check.outputs.present == 'true'
-        uses: actions/cache@v4
-        with:
-          path: bench-results/baseline-msx
-          key: bench-baseline-msx-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: |
-            bench-baseline-msx-main-
-            bench-baseline-msx-
-
-      - name: Run headless MSX benchmark and enforce budget + >10% regression gate
-        if: steps.cli_msx_check.outputs.present == 'true'
-        run: |
-          mkdir -p bench-results/current bench-results/baseline-msx
-          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
-            bench \
-            --system msx \
-            --media local/test-suites/msx/msx-diagnostics-v2/msxdiag.rom \
-            --bios cbios_main=local/test-suites/msx/cbios/cbios_main_msx2+.rom \
-            --bios cbios_logo=local/test-suites/msx/cbios/cbios_logo_msx2+.rom \
-            --bios cbios_sub=local/test-suites/msx/cbios/cbios_sub_msx2+.rom \
-            --frames 1200 \
-            --warmup 120 \
-            --json-out bench-results/current/msx.json
-
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import sys
-
-          current_path = pathlib.Path("bench-results/current/msx.json")
-          baseline_path = pathlib.Path("bench-results/baseline-msx/msx.json")
-          current = json.loads(current_path.read_text(encoding="utf-8"))
-
-          def extract_ms_and_fps(doc: dict) -> tuple[float, float]:
-              ms = doc.get("avg_frame_ms") or doc.get("frame_time_ms") or doc.get("ms_per_frame")
-              fps = doc.get("fps")
-              if ms is None and fps:
-                  ms = 1000.0 / float(fps)
-              if fps is None and ms:
-                  fps = 1000.0 / float(ms)
-              if ms is None or fps is None:
-                  raise ValueError(f"Unrecognized benchmark JSON schema: {sorted(doc.keys())}")
-              return float(ms), float(fps)
-
-          cur_ms, cur_fps = extract_ms_and_fps(current)
-          min_cli_fps = 900.0  # MSX CLI native budget: >= 15x realtime (>= 900 FPS)
-          print(f"MSX CLI benchmark: {cur_ms:.4f} ms/frame ({cur_fps:.1f} FPS, {cur_fps / 59.9227:.1f}x realtime)")
-
-          if cur_fps < min_cli_fps:
-              print(f"::error::MSX CLI throughput ({cur_fps:.1f} FPS) fell below 15x realtime budget ({min_cli_fps:.0f} FPS)!")
-              sys.exit(1)
-
-          if baseline_path.is_file():
-              baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-              base_ms, base_fps = extract_ms_and_fps(baseline)
-              regression_pct = ((cur_ms - base_ms) / base_ms) * 100.0
-              print(
-                  f"Baseline comparison: current={cur_ms:.4f} ms ({cur_fps:.1f} FPS) vs "
-                  f"baseline={base_ms:.4f} ms ({base_fps:.1f} FPS) -> delta={regression_pct:+.2f}%"
-              )
-              if regression_pct > 10.0:
-                  print(
-                      f"::error::MSX performance regression {regression_pct:+.2f}% exceeds hard 10% CI failure gate!"
-                  )
-                  sys.exit(1)
-              elif regression_pct > 5.0:
-                  print(
-                      f"::warning::MSX performance regression {regression_pct:+.2f}% exceeds 5% warning threshold."
-                  )
-          else:
-              print("No prior MSX main baseline cached yet; skipping relative regression diff.")
-
-          if os.environ.get("GITHUB_REF_NAME") == "main":
-              baseline_path.write_text(current_path.read_text(encoding="utf-8"), encoding="utf-8")
-          PY
-
-      - name: Upload MSX benchmark JSON artifact
-        if: steps.cli_msx_check.outputs.present == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: msx-bench-results
-          path: bench-results/current/msx.json
-
-  open-test-suites-snes:
-    name: Cached Open Test Suites (65816/SPC700 SingleStepTests + 9 Coprocessors + Headless SNES ROMs)
-    runs-on: ubuntu-latest
-    needs: [rust-check-and-test]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Cache git-ignored open SNES test suites
-        uses: actions/cache@v4
-        with:
-          path: local/test-suites
-          key: open-test-suites-snes-v1-${{ hashFiles('tests/fetch-suites.toml') }}
-
-      - name: Fetch and SHA-256 verify open SNES test suites
-        run: |
-          python3 tools/test-fetch/fetch-suites.py --system snes
-          python3 tools/test-fetch/fetch-suites.py --system snes --verify-only
-
-      - name: Run Tier 1 65C816 SingleStepTests
-        if: hashFiles('crates/chips/cpu-65816/Cargo.toml') != ''
-        env:
-          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
-          WASMULATOR_65816_TESTS_DIR: ${{ github.workspace }}/local/test-suites/single-step-65816/v1
-        run: |
-          cargo test -p wasmulator-cpu-65816 --release
-
-      - name: Run Tier 1 SPC700 SingleStepTests & S-DSP unit suite
-        if: hashFiles('crates/chips/cpu-spc700/Cargo.toml') != ''
-        env:
-          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
-          WASMULATOR_SPC700_TESTS_DIR: ${{ github.workspace }}/local/test-suites/single-step-spc700/v1
-        run: |
-          cargo test -p wasmulator-cpu-spc700 --release
-
-      - name: Run SNES 9-coprocessor & system engine release tests
-        if: hashFiles('crates/systems/sys-snes/Cargo.toml') != ''
-        run: |
-          cargo test -p wasmulator-snes-coproc --release
-          cargo test -p wasmulator-snes --release
-
-      - name: Run Tier 2 headless SNES ROM suite (wasmulator test-suite)
-        if: hashFiles('apps/cli/Cargo.toml') != '' && hashFiles('tests/suites/snes.toml') != ''
-        run: |
-          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
-            test-suite --manifest tests/suites/snes.toml
-
-  bench-regression-gate-snes:
-    name: Performance Budget & >10% Regression Gate (SNES CLI >= 10x)
-    runs-on: ubuntu-latest
-    needs: [open-test-suites-snes]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Check apps/cli & sys-snes presence
-        id: cli_snes_check
-        run: |
-          if [ -f apps/cli/Cargo.toml ] && [ -f crates/systems/sys-snes/Cargo.toml ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Set up Python 3.12
-        if: steps.cli_snes_check.outputs.present == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Rust toolchain
-        if: steps.cli_snes_check.outputs.present == 'true'
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and build artifacts
-        if: steps.cli_snes_check.outputs.present == 'true'
-        uses: Swatinem/rust-cache@v2
-
-      - name: Restore cached open SNES test suites
-        if: steps.cli_snes_check.outputs.present == 'true'
-        uses: actions/cache@v4
-        with:
-          path: local/test-suites
-          key: open-test-suites-snes-v1-${{ hashFiles('tests/fetch-suites.toml') }}
-
-      - name: Verify SNES benchmark workload (gilyon/snes-tests)
-        if: steps.cli_snes_check.outputs.present == 'true'
-        run: |
-          python3 tools/test-fetch/fetch-suites.py --suite snes-gilyon-tests
-          python3 tools/test-fetch/fetch-suites.py --suite snes-gilyon-tests --verify-only
-
-      - name: Restore main SNES benchmark baseline (PR comparison)
-        if: steps.cli_snes_check.outputs.present == 'true'
-        uses: actions/cache@v4
-        with:
-          path: bench-results/baseline-snes
-          key: bench-baseline-snes-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: |
-            bench-baseline-snes-main-
-            bench-baseline-snes-
-
-      - name: Run headless SNES benchmark and enforce budget + >10% regression gate
-        if: steps.cli_snes_check.outputs.present == 'true'
-        run: |
-          mkdir -p bench-results/current bench-results/baseline-snes
-          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
-            bench \
-            --system snes \
-            --media local/test-suites/snes/gilyon-snes-tests/cputest/cputest-basic.sfc \
-            --frames 1200 \
-            --warmup 120 \
-            --json-out bench-results/current/snes.json
-
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import sys
-
-          current_path = pathlib.Path("bench-results/current/snes.json")
-          baseline_path = pathlib.Path("bench-results/baseline-snes/snes.json")
-          current = json.loads(current_path.read_text(encoding="utf-8"))
-
-          def extract_ms_and_fps(doc: dict) -> tuple[float, float]:
-              ms = doc.get("avg_frame_ms") or doc.get("frame_time_ms") or doc.get("ms_per_frame")
-              fps = doc.get("fps")
-              if ms is None and fps:
-                  ms = 1000.0 / float(fps)
-              if fps is None and ms:
-                  fps = 1000.0 / float(ms)
-              if ms is None or fps is None:
-                  raise ValueError(f"Unrecognized benchmark JSON schema: {sorted(doc.keys())}")
-              return float(ms), float(fps)
-
-          cur_ms, cur_fps = extract_ms_and_fps(current)
-          min_cli_fps = 600.0  # SNES CLI native budget: >= 10x realtime (>= 600 FPS)
-          print(f"SNES CLI benchmark: {cur_ms:.4f} ms/frame ({cur_fps:.1f} FPS, {cur_fps / 60.0988:.1f}x realtime)")
-
-          if cur_fps < min_cli_fps:
-              print(f"::error::SNES CLI throughput ({cur_fps:.1f} FPS) fell below 10x realtime budget ({min_cli_fps:.0f} FPS)!")
-              sys.exit(1)
-
-          if baseline_path.is_file():
-              baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-              base_ms, base_fps = extract_ms_and_fps(baseline)
-              regression_pct = ((cur_ms - base_ms) / base_ms) * 100.0
-              print(
-                  f"Baseline comparison: current={cur_ms:.4f} ms ({cur_fps:.1f} FPS) vs "
-                  f"baseline={base_ms:.4f} ms ({base_fps:.1f} FPS) -> delta={regression_pct:+.2f}%"
-              )
-              if regression_pct > 10.0:
-                  print(
-                      f"::error::SNES performance regression {regression_pct:+.2f}% exceeds hard 10% CI failure gate!"
-                  )
-                  sys.exit(1)
-              elif regression_pct > 5.0:
-                  print(
-                      f"::warning::SNES performance regression {regression_pct:+.2f}% exceeds 5% warning threshold."
-                  )
-          else:
-              print("No prior SNES main baseline cached yet; skipping relative regression diff.")
-
-          if os.environ.get("GITHUB_REF_NAME") == "main":
-              baseline_path.write_text(current_path.read_text(encoding="utf-8"), encoding="utf-8")
-          PY
-
-      - name: Upload SNES benchmark JSON artifact
-        if: steps.cli_snes_check.outputs.present == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: snes-bench-results
-          path: bench-results/current/snes.json
-
-  open-test-suites-nds:
-    name: Cached Open Test Suites (ARM7TDMI SingleStepTests + ARMv5TE + Dual-CPU/GX3D + Headless NDS ROMs)
-    runs-on: ubuntu-latest
-    needs: [rust-check-and-test]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Cache git-ignored open NDS test suites
-        uses: actions/cache@v4
-        with:
-          path: local/test-suites
-          key: open-test-suites-nds-v1-${{ hashFiles('tests/fetch-suites.toml') }}
-
-      - name: Fetch and SHA-256 verify open NDS test suites
-        run: |
-          python3 tools/test-fetch/fetch-suites.py --system nds
-          python3 tools/test-fetch/fetch-suites.py --system nds --verify-only
-
-      - name: Run Tier 1 ARM7TDMI SingleStepTests & ARMv5TE CPU tests
-        if: hashFiles('crates/chips/cpu-arm/Cargo.toml') != ''
-        env:
-          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
-          WASMULATOR_ARM_TESTS_DIR: ${{ github.workspace }}/local/test-suites/single-step-arm7tdmi/v1
-          WASMULATOR_JSMOLKA_ARM7_DIR: ${{ github.workspace }}/local/test-suites/nds/jsmolka-arm7
-        run: |
-          cargo test -p wasmulator-cpu-arm --release
-
-      - name: Run NDS system engine release tests (Dual-CPU, 2D, GX 3D WGP1, DISPCAPCNT, 16-ch Audio, HLE SWI, Wi-Fi, >128 MiB Streaming, ARDS, SaveState/Rewind)
-        if: hashFiles('crates/systems/sys-nds/Cargo.toml') != ''
-        env:
-          WASMULATOR_TEST_SUITES_DIR: ${{ github.workspace }}/local/test-suites
-        run: |
-          cargo test -p wasmulator-nds --release
-
-      - name: Run Tier 2 headless NDS ROM suite (wasmulator test-suite)
-        if: hashFiles('apps/cli/Cargo.toml') != '' && hashFiles('tests/suites/nds.toml') != ''
-        run: |
-          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
-            test-suite --manifest tests/suites/nds.toml
-
-  bench-regression-gate-nds:
-    name: Performance Budget & >10% Regression Gate (NDS CLI >= 5x)
-    runs-on: ubuntu-latest
-    needs: [open-test-suites-nds]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Check apps/cli & sys-nds presence
-        id: cli_nds_check
-        run: |
-          if [ -f apps/cli/Cargo.toml ] && [ -f crates/systems/sys-nds/Cargo.toml ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Set up Python 3.12
-        if: steps.cli_nds_check.outputs.present == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Rust toolchain
-        if: steps.cli_nds_check.outputs.present == 'true'
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and build artifacts
-        if: steps.cli_nds_check.outputs.present == 'true'
-        uses: Swatinem/rust-cache@v2
-
-      - name: Restore cached open NDS test suites
-        if: steps.cli_nds_check.outputs.present == 'true'
-        uses: actions/cache@v4
-        with:
-          path: local/test-suites
-          key: open-test-suites-nds-v1-${{ hashFiles('tests/fetch-suites.toml') }}
-
-      - name: Verify NDS benchmark workload (Jaklyy/polyrastertest)
-        if: steps.cli_nds_check.outputs.present == 'true'
-        run: |
-          python3 tools/test-fetch/fetch-suites.py --suite nds-polyrastertest
-          python3 tools/test-fetch/fetch-suites.py --suite nds-polyrastertest --verify-only
-
-      - name: Restore main NDS benchmark baseline (PR comparison)
-        if: steps.cli_nds_check.outputs.present == 'true'
-        uses: actions/cache@v4
-        with:
-          path: bench-results/baseline-nds
-          key: bench-baseline-nds-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: |
-            bench-baseline-nds-main-
-            bench-baseline-nds-
-
-      - name: Run headless NDS benchmark and enforce budget + >10% regression gate
-        if: steps.cli_nds_check.outputs.present == 'true'
-        run: |
-          mkdir -p bench-results/current bench-results/baseline-nds
-          cargo run --release --manifest-path apps/cli/Cargo.toml -- \
-            bench \
-            --system nds \
-            --media local/test-suites/nds/polyrastertest/polyrastertest.nds \
-            --frames 1200 \
-            --warmup 120 \
-            --json-out bench-results/current/nds.json
-
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import sys
-
-          current_path = pathlib.Path("bench-results/current/nds.json")
-          baseline_path = pathlib.Path("bench-results/baseline-nds/nds.json")
-          current = json.loads(current_path.read_text(encoding="utf-8"))
-
-          def extract_ms_and_fps(doc: dict) -> tuple[float, float]:
-              ms = doc.get("avg_frame_ms") or doc.get("frame_time_ms") or doc.get("ms_per_frame")
-              fps = doc.get("fps")
-              if ms is None and fps:
-                  ms = 1000.0 / float(fps)
-              if fps is None and ms:
-                  fps = 1000.0 / float(ms)
-              if ms is None or fps is None:
-                  raise ValueError(f"Unrecognized benchmark JSON schema: {sorted(doc.keys())}")
-              return float(ms), float(fps)
-
-          cur_ms, cur_fps = extract_ms_and_fps(current)
-          native_fps = 33513982.0 / 560190.0  # 59.8261 Hz native NDS LCD refresh
-          min_cli_fps = 300.0  # NDS CLI native budget: >= 5.0x realtime (>= 300 FPS)
-          print(f"NDS CLI benchmark: {cur_ms:.4f} ms/frame ({cur_fps:.1f} FPS, {cur_fps / native_fps:.1f}x realtime)")
-
-          if cur_fps < min_cli_fps:
-              print(f"::error::NDS CLI throughput ({cur_fps:.1f} FPS) fell below 5.0x realtime budget ({min_cli_fps:.0f} FPS)!")
-              sys.exit(1)
-
-          if baseline_path.is_file():
-              baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-              base_ms, base_fps = extract_ms_and_fps(baseline)
-              regression_pct = ((cur_ms - base_ms) / base_ms) * 100.0
-              print(
-                  f"Baseline comparison: current={cur_ms:.4f} ms ({cur_fps:.1f} FPS) vs "
-                  f"baseline={base_ms:.4f} ms ({base_fps:.1f} FPS) -> delta={regression_pct:+.2f}%"
-              )
-              if regression_pct > 10.0:
-                  print(
-                      f"::error::NDS performance regression {regression_pct:+.2f}% exceeds hard 10% CI failure gate!"
-                  )
-                  sys.exit(1)
-              elif regression_pct > 5.0:
-                  print(
-                      f"::warning::NDS performance regression {regression_pct:+.2f}% exceeds 5% warning threshold."
-                  )
-          else:
-              print("No prior NDS main baseline cached yet; skipping relative regression diff.")
-
-          if os.environ.get("GITHUB_REF_NAME") == "main":
-              baseline_path.write_text(current_path.read_text(encoding="utf-8"), encoding="utf-8")
-          PY
-
-      - name: Upload NDS benchmark JSON artifact
-        if: steps.cli_nds_check.outputs.present == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: nds-bench-results
-          path: bench-results/current/nds.json
+          echo "CI results: changes=${CHANGES_RESULT} rust=${RUST_RESULT} wasm=${WASM_RESULT} verify=${SYS_RESULT} web=${WEB_RESULT} active_systems=[${ACTIVE_SYSTEMS}]"
+          for result in "$CHANGES_RESULT" "$RUST_RESULT" "$WASM_RESULT" "$SYS_RESULT" "$WEB_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *)
+                echo "::error::One or more CI jobs did not succeed (saw status: ${result})."
+                exit 1
+                ;;
+            esac
+          done
