@@ -6,15 +6,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Clean-room NDS foundational hardware subsystems (cartridge + SPI saves, 656 KiB VRAM router, dual 2D PPUs + DISPCAPCNT, GX 3D Geometry Engine, 16-ch ARM7 audio, HLE BIOS/firmware, loopback Wi-Fi) for wasmulator."
+description = "Clean-room NDS dual-CPU system engine (ARM946E-S + ARM7TDMI, 4 MiB Fastmem + Dirty-Page Rewind, 656 KiB VRAM, dual 2D PPUs + DISPCAPCNT, GX 3D SHADER_NDS_3D, 16-ch ARM7 audio, HLE BIOS/firmware, loopback Wi-Fi, 12-section WMLT SaveState, DebugInspector, WasmulatorNds) for wasmulator."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasmulator-core-api = { workspace = true }
+wasmulator-cpu-arm = { workspace = true, features = ["serde"] }
 wasmulator-runtime-common = { workspace = true }
-wasmulator-wasm-bridge = { workspace = true }
+wasmulator-wasm-bridge = { workspace = true, features = ["host-block-imports"] }
 serde = { workspace = true }
 wasm-bindgen = { workspace = true }
 

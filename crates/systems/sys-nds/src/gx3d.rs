@@ -11,10 +11,7 @@
 //! - Fast deterministic software 3D rasterizer (`render_software_3d`) for headless CLI/TUI & PSNR parity.
 
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::{
-    GpuCommandBuffer, GpuCommandIter, GpuCommandOpcode, ShaderPipelineId, GPU_COMMAND_STREAM_MAGIC,
-    GPU_COMMAND_STREAM_VERSION,
-};
+use wasmulator_core_api::{GpuCommandBuffer, ShaderPipelineId};
 use wasmulator_runtime_common::xxhash64;
 
 use crate::ppu2d::DispCapRequest;
@@ -52,11 +49,8 @@ pub mod tex_flags {
     pub const FLIP_T: u16 = 1 << 3;
 }
 
-/// Static-dispatch `WGP1` v1 binary command stream sink.
-///
-/// Implemented by [`Wgp1Encoder`] in Wave 1 and trivially implemented for
-/// `wasmulator_core_api::GpuCommandBuffer` in Wave 2 once `push_upload_vertices` and
-/// `push_upload_indices` land.
+/// Static-dispatch `WGP1` v1 binary command stream sink backed directly by
+/// [`wasmulator_core_api::GpuCommandBuffer`].
 pub trait Wgp1Sink {
     fn clear(&mut self);
     fn push_begin_pass(
@@ -110,163 +104,16 @@ pub trait Wgp1Sink {
     );
 }
 
-/// Self-contained `WGP1` v1 binary stream encoder matching [`GpuCommandBuffer`] byte-for-byte,
-/// including locked `UploadVertices` (`0x0009`) and `UploadIndices` (`0x000A`) payloads.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Wgp1Encoder {
-    bytes: Vec<u8>,
-    command_count: u32,
-}
+/// Canonical `WGP1` v1 command buffer type alias pointing directly to [`GpuCommandBuffer`].
+pub type Wgp1Encoder = GpuCommandBuffer;
 
-impl Wgp1Encoder {
-    const STREAM_HEADER_LEN: usize = 12;
-
-    pub fn with_capacity(capacity_bytes: usize) -> Self {
-        let mut enc = Self {
-            bytes: Vec::with_capacity(capacity_bytes.max(Self::STREAM_HEADER_LEN)),
-            command_count: 0,
-        };
-        enc.clear();
-        enc
-    }
-
+impl Wgp1Sink for GpuCommandBuffer {
     #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    #[inline]
-    pub const fn command_count(&self) -> u32 {
-        self.command_count
-    }
-
-    #[inline]
-    pub fn iter(&self) -> GpuCommandIter<'_> {
-        GpuCommandIter::new(&self.bytes)
-    }
-
-    fn write_cmd(&mut self, opcode: GpuCommandOpcode, flags: u16, payload: &[u8]) {
-        if self.bytes.len() < Self::STREAM_HEADER_LEN {
-            self.clear();
-        }
-        self.bytes.extend_from_slice(&(opcode as u16).to_le_bytes());
-        self.bytes.extend_from_slice(&flags.to_le_bytes());
-        self.bytes
-            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        self.bytes.extend_from_slice(payload);
-        let pad = (4 - (payload.len() & 3)) & 3;
-        for _ in 0..pad {
-            self.bytes.push(0);
-        }
-        self.command_count = self.command_count.wrapping_add(1);
-        self.bytes[8..12].copy_from_slice(&self.command_count.to_le_bytes());
-    }
-
-    fn write_cmd_parts(&mut self, opcode: GpuCommandOpcode, flags: u16, head: &[u8], body: &[u8]) {
-        if self.bytes.len() < Self::STREAM_HEADER_LEN {
-            self.clear();
-        }
-        let total = head.len() + body.len();
-        self.bytes.extend_from_slice(&(opcode as u16).to_le_bytes());
-        self.bytes.extend_from_slice(&flags.to_le_bytes());
-        self.bytes.extend_from_slice(&(total as u32).to_le_bytes());
-        self.bytes.extend_from_slice(head);
-        self.bytes.extend_from_slice(body);
-        let pad = (4 - (total & 3)) & 3;
-        for _ in 0..pad {
-            self.bytes.push(0);
-        }
-        self.command_count = self.command_count.wrapping_add(1);
-        self.bytes[8..12].copy_from_slice(&self.command_count.to_le_bytes());
-    }
-
-    /// Replays all non-vertex/index commands into a [`GpuCommandBuffer`] (used for wire-parity tests).
-    pub fn replay_shared_into(&self, dst: &mut GpuCommandBuffer) {
-        dst.clear();
-        for cmd in self.iter() {
-            let p = cmd.payload;
-            match cmd.opcode {
-                GpuCommandOpcode::BeginPass if p.len() >= 16 => dst.push_begin_pass(
-                    u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
-                    u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
-                    u32::from_le_bytes([p[8], p[9], p[10], p[11]]),
-                    f32::from_bits(u32::from_le_bytes([p[12], p[13], p[14], p[15]])),
-                ),
-                GpuCommandOpcode::EndPass => dst.push_end_pass(),
-                GpuCommandOpcode::BindPipeline if p.len() >= 4 => {
-                    if let Some(pid) = ShaderPipelineId::from_u16(u16::from_le_bytes([p[0], p[1]]))
-                    {
-                        dst.push_bind_pipeline(pid, u16::from_le_bytes([p[2], p[3]]));
-                    }
-                }
-                GpuCommandOpcode::SetViewport if p.len() >= 24 => {
-                    let f = |i: usize| {
-                        f32::from_bits(u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]))
-                    };
-                    dst.push_set_viewport(f(0), f(4), f(8), f(12), f(16), f(20));
-                }
-                GpuCommandOpcode::SetScissor if p.len() >= 8 => dst.push_set_scissor(
-                    u16::from_le_bytes([p[0], p[1]]),
-                    u16::from_le_bytes([p[2], p[3]]),
-                    u16::from_le_bytes([p[4], p[5]]),
-                    u16::from_le_bytes([p[6], p[7]]),
-                ),
-                GpuCommandOpcode::UploadTexture if p.len() >= 20 => {
-                    let hash = u64::from_le_bytes(p[0..8].try_into().unwrap());
-                    let w = u16::from_le_bytes([p[8], p[9]]);
-                    let h = u16::from_le_bytes([p[10], p[11]]);
-                    let fmt = u16::from_le_bytes([p[12], p[13]]);
-                    let flags = u16::from_le_bytes([p[14], p[15]]);
-                    dst.push_upload_texture(hash, w, h, fmt, flags, &p[20..]);
-                }
-                GpuCommandOpcode::BindTexture if p.len() >= 12 => dst.push_bind_texture(
-                    u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
-                    u64::from_le_bytes(p[4..12].try_into().unwrap()),
-                ),
-                GpuCommandOpcode::SetUniforms if p.len() >= 8 => {
-                    dst.push_set_uniforms(u32::from_le_bytes([p[0], p[1], p[2], p[3]]), &p[8..])
-                }
-                GpuCommandOpcode::DrawArrays if p.len() >= 12 => dst.push_draw_arrays(
-                    u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
-                    u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
-                    u32::from_le_bytes([p[8], p[9], p[10], p[11]]),
-                ),
-                GpuCommandOpcode::DrawIndexed if p.len() >= 16 => dst.push_draw_indexed(
-                    u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
-                    u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
-                    u32::from_le_bytes([p[8], p[9], p[10], p[11]]),
-                    i32::from_le_bytes([p[12], p[13], p[14], p[15]]),
-                ),
-                GpuCommandOpcode::BindVirtualRtt if p.len() >= 8 => dst.push_bind_virtual_rtt(
-                    u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
-                    u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
-                ),
-                GpuCommandOpcode::CaptureVirtualRtt if p.len() >= 12 => {
-                    dst.push_capture_virtual_rtt(
-                        u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
-                        u16::from_le_bytes([p[4], p[5]]),
-                        u16::from_le_bytes([p[6], p[7]]),
-                        u16::from_le_bytes([p[8], p[9]]),
-                        u16::from_le_bytes([p[10], p[11]]),
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-impl Wgp1Sink for Wgp1Encoder {
     fn clear(&mut self) {
-        self.bytes.clear();
-        self.command_count = 0;
-        self.bytes.extend_from_slice(&GPU_COMMAND_STREAM_MAGIC);
-        self.bytes
-            .extend_from_slice(&GPU_COMMAND_STREAM_VERSION.to_le_bytes());
-        self.bytes.extend_from_slice(&0u16.to_le_bytes());
-        self.bytes.extend_from_slice(&0u32.to_le_bytes());
+        GpuCommandBuffer::clear(self);
     }
 
+    #[inline]
     fn push_begin_pass(
         &mut self,
         render_target_id: u32,
@@ -274,25 +121,26 @@ impl Wgp1Sink for Wgp1Encoder {
         clear_rgba: u32,
         clear_depth: f32,
     ) {
-        let mut p = [0u8; 16];
-        p[0..4].copy_from_slice(&render_target_id.to_le_bytes());
-        p[4..8].copy_from_slice(&clear_flags.to_le_bytes());
-        p[8..12].copy_from_slice(&clear_rgba.to_le_bytes());
-        p[12..16].copy_from_slice(&clear_depth.to_bits().to_le_bytes());
-        self.write_cmd(GpuCommandOpcode::BeginPass, 0, &p);
+        GpuCommandBuffer::push_begin_pass(
+            self,
+            render_target_id,
+            clear_flags,
+            clear_rgba,
+            clear_depth,
+        );
     }
 
+    #[inline]
     fn push_end_pass(&mut self) {
-        self.write_cmd(GpuCommandOpcode::EndPass, 0, &[]);
+        GpuCommandBuffer::push_end_pass(self);
     }
 
+    #[inline]
     fn push_bind_pipeline(&mut self, pipeline: ShaderPipelineId, flags: u16) {
-        let mut p = [0u8; 4];
-        p[0..2].copy_from_slice(&(pipeline as u16).to_le_bytes());
-        p[2..4].copy_from_slice(&flags.to_le_bytes());
-        self.write_cmd(GpuCommandOpcode::BindPipeline, flags, &p);
+        GpuCommandBuffer::push_bind_pipeline(self, pipeline, flags);
     }
 
+    #[inline]
     fn push_set_viewport(
         &mut self,
         x: f32,
@@ -302,25 +150,15 @@ impl Wgp1Sink for Wgp1Encoder {
         min_depth: f32,
         max_depth: f32,
     ) {
-        let mut p = [0u8; 24];
-        p[0..4].copy_from_slice(&x.to_bits().to_le_bytes());
-        p[4..8].copy_from_slice(&y.to_bits().to_le_bytes());
-        p[8..12].copy_from_slice(&width.to_bits().to_le_bytes());
-        p[12..16].copy_from_slice(&height.to_bits().to_le_bytes());
-        p[16..20].copy_from_slice(&min_depth.to_bits().to_le_bytes());
-        p[20..24].copy_from_slice(&max_depth.to_bits().to_le_bytes());
-        self.write_cmd(GpuCommandOpcode::SetViewport, 0, &p);
+        GpuCommandBuffer::push_set_viewport(self, x, y, width, height, min_depth, max_depth);
     }
 
+    #[inline]
     fn push_set_scissor(&mut self, x: u16, y: u16, width: u16, height: u16) {
-        let mut p = [0u8; 8];
-        p[0..2].copy_from_slice(&x.to_le_bytes());
-        p[2..4].copy_from_slice(&y.to_le_bytes());
-        p[4..6].copy_from_slice(&width.to_le_bytes());
-        p[6..8].copy_from_slice(&height.to_le_bytes());
-        self.write_cmd(GpuCommandOpcode::SetScissor, 0, &p);
+        GpuCommandBuffer::push_set_scissor(self, x, y, width, height);
     }
 
+    #[inline]
     fn push_upload_texture(
         &mut self,
         content_hash: u64,
@@ -330,59 +168,43 @@ impl Wgp1Sink for Wgp1Encoder {
         flags: u16,
         rgba_or_texels: &[u8],
     ) {
-        let mut head = [0u8; 20];
-        head[0..8].copy_from_slice(&content_hash.to_le_bytes());
-        head[8..10].copy_from_slice(&width.to_le_bytes());
-        head[10..12].copy_from_slice(&height.to_le_bytes());
-        head[12..14].copy_from_slice(&format.to_le_bytes());
-        head[14..16].copy_from_slice(&flags.to_le_bytes());
-        head[16..20].copy_from_slice(&(rgba_or_texels.len() as u32).to_le_bytes());
-        self.write_cmd_parts(
-            GpuCommandOpcode::UploadTexture,
+        GpuCommandBuffer::push_upload_texture(
+            self,
+            content_hash,
+            width,
+            height,
+            format,
             flags,
-            &head,
             rgba_or_texels,
         );
     }
 
+    #[inline]
     fn push_bind_texture(&mut self, slot: u32, content_hash: u64) {
-        let mut p = [0u8; 12];
-        p[0..4].copy_from_slice(&slot.to_le_bytes());
-        p[4..12].copy_from_slice(&content_hash.to_le_bytes());
-        self.write_cmd(GpuCommandOpcode::BindTexture, 0, &p);
+        GpuCommandBuffer::push_bind_texture(self, slot, content_hash);
     }
 
+    #[inline]
     fn push_set_uniforms(&mut self, slot: u32, data: &[u8]) {
-        let mut head = [0u8; 8];
-        head[0..4].copy_from_slice(&slot.to_le_bytes());
-        head[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        self.write_cmd_parts(GpuCommandOpcode::SetUniforms, 0, &head, data);
+        GpuCommandBuffer::push_set_uniforms(self, slot, data);
     }
 
+    #[inline]
     fn push_upload_vertices(&mut self, stride_bytes: u16, vertex_count: u32, data: &[u8]) {
-        let mut head = [0u8; 8];
-        head[0..2].copy_from_slice(&stride_bytes.to_le_bytes());
-        head[2..4].copy_from_slice(&0u16.to_le_bytes());
-        head[4..8].copy_from_slice(&vertex_count.to_le_bytes());
-        self.write_cmd_parts(GpuCommandOpcode::UploadVertices, 0, &head, data);
+        GpuCommandBuffer::push_upload_vertices(self, stride_bytes, vertex_count, data);
     }
 
+    #[inline]
     fn push_upload_indices(&mut self, index_format: u16, index_count: u32, data: &[u8]) {
-        let mut head = [0u8; 8];
-        head[0..2].copy_from_slice(&index_format.to_le_bytes());
-        head[2..4].copy_from_slice(&0u16.to_le_bytes());
-        head[4..8].copy_from_slice(&index_count.to_le_bytes());
-        self.write_cmd_parts(GpuCommandOpcode::UploadIndices, 0, &head, data);
+        GpuCommandBuffer::push_upload_indices(self, index_format, index_count, data);
     }
 
+    #[inline]
     fn push_draw_arrays(&mut self, topology: u32, first_vertex: u32, vertex_count: u32) {
-        let mut p = [0u8; 12];
-        p[0..4].copy_from_slice(&topology.to_le_bytes());
-        p[4..8].copy_from_slice(&first_vertex.to_le_bytes());
-        p[8..12].copy_from_slice(&vertex_count.to_le_bytes());
-        self.write_cmd(GpuCommandOpcode::DrawArrays, 0, &p);
+        GpuCommandBuffer::push_draw_arrays(self, topology, first_vertex, vertex_count);
     }
 
+    #[inline]
     fn push_draw_indexed(
         &mut self,
         topology: u32,
@@ -390,21 +212,15 @@ impl Wgp1Sink for Wgp1Encoder {
         first_index: u32,
         base_vertex: i32,
     ) {
-        let mut p = [0u8; 16];
-        p[0..4].copy_from_slice(&topology.to_le_bytes());
-        p[4..8].copy_from_slice(&index_count.to_le_bytes());
-        p[8..12].copy_from_slice(&first_index.to_le_bytes());
-        p[12..16].copy_from_slice(&base_vertex.to_le_bytes());
-        self.write_cmd(GpuCommandOpcode::DrawIndexed, 0, &p);
+        GpuCommandBuffer::push_draw_indexed(self, topology, index_count, first_index, base_vertex);
     }
 
+    #[inline]
     fn push_bind_virtual_rtt(&mut self, slot: u32, rtt_id: u32) {
-        let mut p = [0u8; 8];
-        p[0..4].copy_from_slice(&slot.to_le_bytes());
-        p[4..8].copy_from_slice(&rtt_id.to_le_bytes());
-        self.write_cmd(GpuCommandOpcode::BindVirtualRtt, 0, &p);
+        GpuCommandBuffer::push_bind_virtual_rtt(self, slot, rtt_id);
     }
 
+    #[inline]
     fn push_capture_virtual_rtt(
         &mut self,
         rtt_id: u32,
@@ -413,13 +229,14 @@ impl Wgp1Sink for Wgp1Encoder {
         width: u16,
         height: u16,
     ) {
-        let mut p = [0u8; 12];
-        p[0..4].copy_from_slice(&rtt_id.to_le_bytes());
-        p[4..6].copy_from_slice(&source_display_id.to_le_bytes());
-        p[6..8].copy_from_slice(&flags.to_le_bytes());
-        p[8..10].copy_from_slice(&width.to_le_bytes());
-        p[10..12].copy_from_slice(&height.to_le_bytes());
-        self.write_cmd(GpuCommandOpcode::CaptureVirtualRtt, flags, &p);
+        GpuCommandBuffer::push_capture_virtual_rtt(
+            self,
+            rtt_id,
+            source_display_id,
+            flags,
+            width,
+            height,
+        );
     }
 }
 
@@ -760,11 +577,13 @@ pub struct NdsGx3d {
     pub alpha_test_ref: u8,
     pub clear_color: u32,
     pub clear_depth: u16,
+    pub clrimage_offset: u16,
     pub fog_color: u32,
     pub fog_offset: u16,
     pub fog_table: [u8; 32],
     pub toon_table: [u16; 32],
     pub edge_colors: [u16; 8],
+    pub gxstat_irq_mode: u8,
 
     // GX FIFO packed command parser state
     packed_cmds: u32,
@@ -869,11 +688,13 @@ impl NdsGx3d {
             alpha_test_ref: 0,
             clear_color: 0,
             clear_depth: 0x7FFF,
+            clrimage_offset: 0,
             fog_color: 0,
             fog_offset: 0,
             fog_table: [0; 32],
             toon_table: [0; 32],
             edge_colors: [0; 8],
+            gxstat_irq_mode: 0,
             packed_cmds: 0,
             pending_cmd: 0,
             pending_params: [0; 32],
@@ -982,7 +803,7 @@ impl NdsGx3d {
         self.uploaded_tex_hashes.clear();
     }
 
-    /// Returns `GXSTAT` (`$0400_0600`): FIFO empty & ready, stack levels, box test result.
+    /// Returns `GXSTAT` (`$0400_0600`): FIFO empty & ready, stack levels, box test result, IRQ mode.
     pub fn read_gxstat(&self) -> u32 {
         let mut s = 0u32;
         if self.box_test_inside {
@@ -995,16 +816,127 @@ impl NdsGx3d {
         }
         // FIFO empty (bit 26) & less than half full (bit 25)
         s |= (1 << 25) | (1 << 26);
+        s |= ((self.gxstat_irq_mode & 3) as u32) << 30;
         s
     }
 
-    /// Writes `GXSTAT` (`$0400_0600`, bit 15 clears matrix stack error flag).
+    /// Writes `GXSTAT` (`$0400_0600`, bit 15 clears matrix stack error flag, bits 30..31 set IRQ mode).
     pub fn write_gxstat(&mut self, val: u32) {
+        self.gxstat_irq_mode = ((val >> 30) & 3) as u8;
         if (val & (1 << 15)) != 0 {
             self.mtx_stack_error = false;
             self.proj_stack_ptr = 0;
             self.pos_stack_ptr = 0;
             self.tex_stack_ptr = 0;
+        }
+    }
+
+    /// Returns `true` when `GXSTAT` FIFO IRQ condition is currently met (`1 = < half`, `2 = empty`).
+    #[inline]
+    pub const fn gx_fifo_irq_active(&self) -> bool {
+        matches!(self.gxstat_irq_mode, 1 | 2)
+    }
+
+    /// Reads 32-bit ARM9 GX MMIO register (`offset = addr & 0xFFF`, `0x320..=0x6A3`).
+    pub fn read_mmio32(&mut self, offset: u32) -> u32 {
+        match offset & 0xFFC {
+            0x600 => self.read_gxstat(),
+            0x604 => {
+                ((self.staging_tris.len() as u32) & 0xFFFF)
+                    | (((self.staging_verts.len() as u32) & 0xFFFF) << 16)
+            }
+            0x620 => self.pos_result[0] as u32,
+            0x624 => self.pos_result[1] as u32,
+            0x628 => self.pos_result[2] as u32,
+            0x62C => self.pos_result[3] as u32,
+            0x630 => {
+                (self.vec_result[0] as u16 as u32) | ((self.vec_result[1] as u16 as u32) << 16)
+            }
+            0x634 => self.vec_result[2] as u16 as u32,
+            0x640..=0x67C => {
+                let idx = ((offset - 0x640) >> 2) as usize;
+                self.clip_matrix().0[idx] as u32
+            }
+            0x680..=0x6A0 => {
+                let idx = ((offset - 0x680) >> 2) as usize;
+                let row = idx / 3;
+                let col = idx % 3;
+                self.vec_mtx.0[row * 4 + col] as u32
+            }
+            _ => 0,
+        }
+    }
+
+    /// Writes 32-bit ARM9 GX MMIO register (`offset = addr & 0xFFF`, `0x320..=0x603`).
+    pub fn write_mmio32(&mut self, offset: u32, val: u32) {
+        let off = offset & 0xFFC;
+        match off {
+            0x330..=0x33C => {
+                let i = ((off - 0x330) >> 1) as usize;
+                self.edge_colors[i] = (val & 0x7FFF) as u16;
+                self.edge_colors[i + 1] = ((val >> 16) & 0x7FFF) as u16;
+            }
+            0x340 => self.alpha_test_ref = (val & 0x1F) as u8,
+            0x350 => self.clear_color = val & 0x3F1F_FFFF,
+            0x354 => {
+                self.clear_depth = (val & 0x7FFF) as u16;
+                self.clrimage_offset = ((val >> 16) & 0xFFFF) as u16;
+            }
+            0x358 => self.fog_color = val & 0x001F_7FFF,
+            0x35C => self.fog_offset = (val & 0x7FFF) as u16,
+            0x360..=0x37C => {
+                let base = (off - 0x360) as usize;
+                for (k, &b) in val.to_le_bytes().iter().enumerate() {
+                    self.fog_table[base + k] = b & 0x7F;
+                }
+            }
+            0x380..=0x3BC => {
+                let i = ((off - 0x380) >> 1) as usize;
+                self.toon_table[i] = (val & 0x7FFF) as u16;
+                self.toon_table[i + 1] = ((val >> 16) & 0x7FFF) as u16;
+            }
+            0x400..=0x43C => self.write_gxfifo(val),
+            0x440..=0x5FC => {
+                let cmd = ((off - 0x400) >> 2) as u8;
+                self.write_cmd_port(cmd, val);
+            }
+            0x600 => self.write_gxstat(val),
+            _ => {}
+        }
+    }
+
+    /// Writes 16-bit ARM9 GX MMIO register (`offset = addr & 0xFFF`, `0x320..=0x3BF`).
+    pub fn write_mmio16(&mut self, offset: u32, val: u16) {
+        let off = offset & 0xFFE;
+        match off {
+            0x330..=0x33E => {
+                let i = ((off - 0x330) >> 1) as usize;
+                self.edge_colors[i] = val & 0x7FFF;
+            }
+            0x340 => self.alpha_test_ref = (val & 0x1F) as u8,
+            0x350 => self.clear_color = (self.clear_color & 0xFFFF_0000) | (val as u32),
+            0x352 => {
+                self.clear_color =
+                    (self.clear_color & 0x0000_FFFF) | (((val as u32) << 16) & 0x3F1F_0000);
+            }
+            0x354 => self.clear_depth = val & 0x7FFF,
+            0x356 => self.clrimage_offset = val,
+            0x358 => self.fog_color = (self.fog_color & 0xFFFF_0000) | ((val & 0x7FFF) as u32),
+            0x35A => {
+                self.fog_color = (self.fog_color & 0x0000_FFFF) | (((val & 0x1F) as u32) << 16);
+            }
+            0x35C => self.fog_offset = val & 0x7FFF,
+            0x360..=0x37E => {
+                let base = (off - 0x360) as usize;
+                let le = val.to_le_bytes();
+                self.fog_table[base] = le[0] & 0x7F;
+                self.fog_table[base + 1] = le[1] & 0x7F;
+            }
+            0x380..=0x3BE => {
+                let i = ((off - 0x380) >> 1) as usize;
+                self.toon_table[i] = val & 0x7FFF;
+            }
+            _ => {}
         }
     }
 
@@ -1793,6 +1725,16 @@ impl NdsGx3d {
         self.active_tris.len()
     }
 
+    #[inline]
+    pub fn staging_vertex_count(&self) -> usize {
+        self.staging_verts.len()
+    }
+
+    #[inline]
+    pub fn staging_triangle_count(&self) -> usize {
+        self.staging_tris.len()
+    }
+
     /// Builds the locked 64-byte `SHADER_NDS_3D` Uniform Slot 0 payload.
     pub fn encode_uniform_slot0(
         &self,
@@ -2463,6 +2405,7 @@ fn sample_coord(c: i32, size: i32, repeat: bool, flip: bool) -> usize {
 mod tests {
     use super::*;
     use crate::vram::bank;
+    use wasmulator_core_api::GpuCommandOpcode;
 
     #[test]
     fn gx3d_matrix_lighting_texture_decode_wgp1_emission_and_software_raster() {
@@ -2658,17 +2601,16 @@ mod tests {
             .iter()
             .any(|c| c.opcode == GpuCommandOpcode::BindTexture));
 
-        // Verify byte-exact wire parity between Wgp1Encoder and GpuCommandBuffer on shared opcodes
-        let mut enc_shared = Wgp1Encoder::with_capacity(256);
-        enc_shared.push_begin_pass(0, 3, 0xFF00_0000, 1.0);
-        enc_shared.push_bind_pipeline(ShaderPipelineId::Nds3d, 0);
-        enc_shared.push_set_viewport(0.0, 0.0, 512.0, 384.0, 0.0, 1.0);
-        enc_shared.push_set_uniforms(0, &[0xAAu8; 64]);
-        enc_shared.push_draw_indexed(TOPOLOGY_TRIANGLE_LIST, 3, 0, 0);
-        enc_shared.push_end_pass();
-        let mut core_buf = GpuCommandBuffer::with_capacity(256);
-        enc_shared.replay_shared_into(&mut core_buf);
-        assert_eq!(enc_shared.as_bytes(), core_buf.as_bytes());
+        // Verify GpuCommandBuffer directly produces deterministic WGP1 bytes
+        let mut direct_buf = GpuCommandBuffer::with_capacity(4096);
+        gx.reset_host_texture_cache();
+        gx.emit_gpu_commands(&mut direct_buf, &vram, 2, None);
+        assert!(direct_buf
+            .iter()
+            .any(|c| c.opcode == GpuCommandOpcode::UploadVertices));
+        assert!(direct_buf
+            .iter()
+            .any(|c| c.opcode == GpuCommandOpcode::UploadIndices));
 
         // Software 3D rasterizer renders visible green pixels inside the triangle!
         gx.render_software_3d(&vram);

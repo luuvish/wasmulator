@@ -902,6 +902,61 @@ impl NdsVram {
         let off = offset & (OAM_BYTES - 1) & !3;
         self.oam[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
+
+    // ---- Flat Raw Storage Accessors (for Fast SaveState & DebugInspector) ----
+
+    #[inline]
+    pub fn vram_bytes(&self) -> &[u8] {
+        &self.vram
+    }
+
+    #[inline]
+    pub fn vram_bytes_mut(&mut self) -> &mut [u8] {
+        self.bump_all_epochs();
+        &mut self.vram
+    }
+
+    #[inline]
+    pub fn palette_bytes(&self) -> &[u8] {
+        &self.palette_ram
+    }
+
+    #[inline]
+    pub fn palette_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.palette_ram
+    }
+
+    #[inline]
+    pub fn oam_bytes(&self) -> &[u8] {
+        &self.oam
+    }
+
+    #[inline]
+    pub fn oam_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.oam
+    }
+
+    #[inline]
+    pub const fn vramcnt_raw(&self) -> &[u8; VRAM_BANK_COUNT] {
+        &self.vramcnt
+    }
+
+    /// Restores raw VRAM/Palette/OAM/VRAMCNT byte slices in place (zero extra Vec allocations).
+    pub fn restore_raw(
+        &mut self,
+        vramcnt: [u8; VRAM_BANK_COUNT],
+        vram: &[u8],
+        palette: &[u8],
+        oam: &[u8],
+    ) {
+        self.vramcnt = vramcnt;
+        self.vram.copy_from_slice(&vram[..VRAM_TOTAL_BYTES]);
+        self.palette_ram
+            .copy_from_slice(&palette[..PALETTE_RAM_BYTES]);
+        self.oam.copy_from_slice(&oam[..OAM_BYTES]);
+        self.rebuild_tables();
+        self.bump_all_epochs();
+    }
 }
 
 #[inline]
