@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "wasmulator-cpu-mips-allegrex"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room PSP Allegrex MIPS32 R2 + FPU + VFPU CPU core with Stage 1 IR cache and Stage 2 WASM-JIT for wasmulator"
+
+[features]
+default = ["alloc"]
+alloc = []
+std = ["alloc"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1.0", default-features = false, features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = "1.0"
+
+# Standalone Wave 1 workspace boundary; remove when Wave 2 adds this crate to root Cargo.toml.
+[workspace]
+
