@@ -543,13 +543,16 @@ impl<A: ArmArch> CpuCore<A> {
         self.cpsr = f;
     }
 
-    /// Set `PC` aligned to the current `CPSR.T` state (`!1` in Thumb, `!3` in ARM).
+    /// Set `PC` aligned to the current `CPSR.T` state (`!1` in Thumb; `!3` in ARM
+    /// on ARMv5TE, while ARMv4T preserves raw `R15[1:0]` bits and aligns fetches).
     #[inline(always)]
     pub(crate) fn set_pc_aligned(&mut self, val: u32) {
         if self.thumb() {
             self.regs[15] = val & !1;
-        } else {
+        } else if A::IS_V5 {
             self.regs[15] = val & !3;
+        } else {
+            self.regs[15] = val;
         }
     }
 
@@ -561,7 +564,7 @@ impl<A: ArmArch> CpuCore<A> {
             self.regs[15] = target & !1;
         } else {
             self.cpsr &= !cpsr::T;
-            self.regs[15] = target & !3;
+            self.regs[15] = if A::IS_V5 { target & !3 } else { target };
         }
     }
 
@@ -815,12 +818,10 @@ impl<A: ArmArch> CpuCore<A> {
         let thumb = self.thumb();
         let (op, fetch_cyc) = if thumb {
             let pc = self.regs[15] & !1;
-            self.regs[15] = pc;
             let (raw, cyc) = bus.fetch16(pc);
             (decode_thumb::<A>(raw), cyc)
         } else {
             let pc = self.regs[15] & !3;
-            self.regs[15] = pc;
             let (raw, cyc) = bus.fetch32(pc);
             (decode_arm::<A>(raw), cyc)
         };
@@ -931,10 +932,10 @@ impl<A: ArmArch, E: BlockExecutor> CpuArm<A, E> {
         &self.core.regs
     }
 
-    /// Current instruction Program Counter (`R15`).
+    /// Current instruction Program Counter (aligned to 2 bytes in Thumb, 4 bytes in ARM).
     #[inline]
     pub const fn pc(&self) -> u32 {
-        self.core.regs[15]
+        self.core.regs[15] & if self.core.thumb() { !1 } else { !3 }
     }
 
     /// Set Program Counter (`R15`).

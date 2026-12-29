@@ -773,12 +773,11 @@ fn exec_halfword_reg<A: ArmArch, B: BusArm>(
         }
         // LDSH / LDRSH
         _ => {
-            let (val, c) = if !A::IS_V5 && (addr & 1) != 0 {
-                let (b, c) = bus.read8(addr);
-                ((b as i8 as i32) as u32, c)
+            let (raw, c) = bus.read16(addr & !1);
+            let val = if !A::IS_V5 && (addr & 1) != 0 {
+                ((raw >> 8) as i8 as i32) as u32
             } else {
-                let (raw, c) = bus.read16(addr & !1);
-                ((raw as i16 as i32) as u32, c)
+                (raw as i16 as i32) as u32
             };
             core.regs[rd] = val;
             bus.idle_cycles(1);
@@ -914,7 +913,7 @@ fn exec_push_pop<A: ArmArch, B: BusArm>(
             core.regs[13] = old_sp.wrapping_add(0x40);
             if !A::IS_V5 {
                 let (val, c) = bus.read32(old_sp & !3);
-                core.regs[15] = val & !1;
+                core.regs[15] = val;
                 bus.idle_cycles(3);
                 return ExecResult::new(fetch_cycles + c + 3, None);
             }
@@ -1001,7 +1000,7 @@ fn exec_ldm_stm<A: ArmArch, B: BusArm>(
             let aligned = old_base & !3;
             if is_ldm {
                 let (val, c) = bus.read32(aligned);
-                core.regs[15] = val & !1;
+                core.regs[15] = val;
                 bus.idle_cycles(3);
                 return ExecResult::new(fetch_cycles + c + 3, None);
             } else {

@@ -2101,9 +2101,19 @@ fn run_single_step_arm7_bin(bytes: &[u8], file_label: &str, max_cases: usize) ->
             cpsr::MASK_V4T
         };
         verify_sst_final_state(&cpu, &final_state, &label, cpsr_check_mask);
+        verify_sst_writes(&bus, &txs, &label);
         ran += 1;
     }
     ran
+}
+
+fn verify_sst_writes(bus: &SstBus, txs: &[SstTransaction], label: &str) {
+    let exp_writes: Vec<(u32, u32, u32)> = txs
+        .iter()
+        .filter(|t| t.kind == 2)
+        .map(|t| (t.size, t.addr & !(t.size - 1), t.data))
+        .collect();
+    assert_eq!(bus.writes, exp_writes, "memory writes mismatch on {label}");
 }
 
 fn parse_u32_array<const N: usize>(obj: &serde_json::Value, key: &str) -> [u32; N] {
@@ -2203,7 +2213,9 @@ fn run_single_step_arm_json<A: ArmArch>(json_text: &str, max_cases: usize) -> us
         } else {
             cpsr::MASK_V4T
         };
-        verify_sst_final_state(&cpu, &final_state, &format!("json#{idx}"), mask);
+        let label = format!("json#{idx}");
+        verify_sst_final_state(&cpu, &final_state, &label, mask);
+        verify_sst_writes(&bus, &txs, &label);
         ran += 1;
     }
     ran
@@ -2499,6 +2511,179 @@ fn single_step_tests_arm7tdmi_if_present() {
     }
     println!("SingleStepTests/ARM7TDMI: passed {total_cases} vectors across {file_count} files");
     assert!(total_cases > 0);
+}
+
+#[test]
+fn arm7tdmi_hardware_quirks_and_block_cache_parity() {
+    // 1. ARMv4T BX preserves bit 1 in pipelined R15 while `cpu.pc()` returns word-aligned PC.
+    {
+        let mut bus = TestBus::new();
+        bus.write_u32_raw(0x1000, enc::bx(1));
+        let mut cpu = Arm7Tdmi::new();
+        cpu.set_pc(0x1000);
+        cpu.set_reg(1, 0x2006); // bit 0 = 0 (ARM), bit 1 = 1
+        cpu.step(&mut bus);
+        assert!(!cpu.thumb());
+        assert_eq!(cpu.pc(), 0x2004);
+        assert_eq!(cpu.pc_pipelined(), 0x200E);
+    }
+
+    // 2. ARMv4T ALU with Rd=15 & S=1 in User/System mode updates NZCV flags (no SPSR exists).
+    {
+        let mut bus = TestBus::new();
+        // CMP R0, #5 encoded with Rd=15 (0xE350_F005) and MOVS PC, R1 in System mode.
+        bus.load_arm(
+            0x1000,
+            &[
+                enc::dp_imm(0xE, 0xA, true, 0, 15, 0, 5), // CMP (Rd=15)
+                enc::dp_reg_imm_shift(0xE, 0xD, true, 0, 15, 0, 0, 1), // MOVS PC, R1
+            ],
+        );
+        let mut cpu = Arm7Tdmi::new();
+        cpu.set_cpsr(Mode::System.bits());
+        cpu.set_pc(0x1000);
+        cpu.set_reg(0, 5);
+        cpu.set_reg(1, 0x2003);
+        cpu.step(&mut bus);
+        assert!(cpu.get_flag(cpsr::Z) && cpu.get_flag(cpsr::C));
+        cpu.step(&mut bus);
+        assert!(!cpu.get_flag(cpsr::Z) && !cpu.get_flag(cpsr::N));
+        assert_eq!(cpu.pc(), 0x2000);
+        assert_eq!(cpu.pc_pipelined(), 0x200B);
+    }
+
+    // 3. ARMv4T register-shift reads Rs as PC+8 while Rn/Rm read PC+12.
+    {
+        let mut bus = TestBus::new();
+        // ADD R2, R1, R0, LSL R15 at 0x1000 -> Rs = (0x1000 + 8) & 0xFF = 8!
+        bus.write_u32_raw(
+            0x1000,
+            enc::dp_reg_reg_shift(0xE, 0x4, false, 1, 2, 15, 0, 0),
+        );
+        let mut cpu = Arm7Tdmi::new();
+        cpu.set_pc(0x1000);
+        cpu.set_reg(0, 0x12);
+        cpu.set_reg(1, 0x34);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.reg(2), 0x34 + (0x12 << 8));
+    }
+
+    // 4. Register-offset LDRH/LDRSH ignores non-zero bits[11:8]; odd LDRSH reads 16-bit halfword.
+    {
+        let mut bus = TestBus::new();
+        bus.write_u16_raw(0x4000, 0x1AF3); // high byte = 0x1A, low byte = 0xF3
+                                           // Register-offset LDRSH R3, [R0, R1] with bits[11:8] = 0xF:
+                                           // cond=E, P=1, U=1, I=0, W=0, L=1, Rn=0, Rd=3, bits[11:8]=F, sh=3 (SH), Rm=1
+        let ldrsh_reg = 0xE190_3FF1;
+        bus.write_u32_raw(0x1000, ldrsh_reg);
+        let mut cpu = Arm7Tdmi::new();
+        cpu.set_pc(0x1000);
+        cpu.set_reg(0, 0x4000);
+        cpu.set_reg(1, 1);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.reg(3), 0x0000_001A);
+    }
+
+    // 5. MUL/MLA & SWP read R15 operands as PC+12.
+    {
+        let mut bus = TestBus::new();
+        bus.load_arm(
+            0x1000,
+            &[
+                enc::mul(true, false, 2, 15, 1, 0), // MLA R2, R0, R1, R15 -> R0*R1 + 0x100C
+                enc::swp(false, 15, 3, 15), // SWP R3, R15, [R15] at 0x1004 -> addr=0x1010, store=0x1010
+            ],
+        );
+        bus.write_u32_raw(0x1010, 0xDEAD_BEEF);
+        let mut cpu = Arm7Tdmi::new();
+        cpu.set_pc(0x1000);
+        cpu.set_reg(0, 3);
+        cpu.set_reg(1, 4);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.reg(2), 12 + 0x100C);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.reg(3), 0xDEAD_BEEF);
+        assert_eq!(bus.read_u32_raw(0x1010), 0x1010);
+    }
+
+    // 6. ARMv4T STM S=1 + W=1 writes back to User bank, and STM R15!, {R0, R15} stores final_base.
+    {
+        let mut bus = TestBus::new();
+        bus.load_arm(
+            0x1000,
+            &[
+                // STMIA SP!, {R0, SP}^ in IRQ mode: base read from SP_irq, writeback to SP_usr!
+                enc::ldm_stm(false, true, true, true, false, 13, (1 << 0) | (1 << 13)),
+                // STMIA R15!, {R0, R15} at 0x1004: base=0x100C, final_base=0x1014 stored for R15!
+                enc::ldm_stm(false, true, false, true, false, 15, (1 << 0) | (1 << 15)),
+            ],
+        );
+        let mut cpu = Arm7Tdmi::new();
+        cpu.set_mode(Mode::User);
+        cpu.set_sp(0xAAAA_0000);
+        cpu.set_mode(Mode::Irq);
+        cpu.set_sp(0x5000);
+        cpu.set_reg(0, 0x1111_2222);
+        cpu.set_pc(0x1000);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.sp(), 0x5000); // SP_irq unchanged
+        assert_eq!(cpu.user_reg(13), 0x5008); // SP_usr received writeback
+        assert_eq!(bus.read_u32_raw(0x5004), 0x5008);
+
+        cpu.step(&mut bus);
+        assert_eq!(bus.read_u32_raw(0x1010), 0x1014);
+        assert_eq!(cpu.pc(), 0x1014);
+    }
+
+    // 7. ARMv4T MRS R15 (no pipeline flush: pipelined PC = PSR + 4) & MSR CPSR forces M[4]=1.
+    {
+        let mut bus = TestBus::new();
+        bus.load_arm(
+            0x1000,
+            &[
+                enc::msr_reg(false, 1, 0), // MSR CPSR_c, R0 (R0=0x03 -> forces bit 4 -> 0x13 SVC!)
+                enc::mrs(false, 15),       // MRS PC, CPSR -> pipelined R15 = CPSR + 4!
+            ],
+        );
+        let mut cpu = Arm7Tdmi::new();
+        cpu.set_cpsr(Mode::Supervisor.bits() | cpsr::Z);
+        cpu.set_reg(0, 0x03); // bit 4 = 0
+        cpu.set_pc(0x1000);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.cpsr(), cpsr::Z | 0x13);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc_pipelined(), (cpsr::Z | 0x13) + 4);
+    }
+
+    // 8. DecodedBlockCache vs InterpreterExecutor parity on ARMv4T across unaligned R15 writes!
+    {
+        let mut bus_template = TestBus::new();
+        bus_template.load_arm(
+            0x2000,
+            &[
+                enc::dp_imm(0xE, 0xD, false, 0, 1, 0, 0x0A), // MOV R1, #0x0A
+                enc::bx(2), // BX R2 (0x200A -> ARM with bit 1 set!)
+                enc::dp_imm(0xE, 0x4, false, 0, 0, 0, 1), // [0x2008] ADD R0, R0, #1
+                enc::branch(0xE, false, -8), // [0x200C] self-loop
+            ],
+        );
+        let mut bus_i = bus_template.clone();
+        let mut bus_c = bus_template;
+        let mut cpu_i: CpuArm<ArmV4T, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut cpu_c: CpuArm<ArmV4T, DecodedBlockCache> = CpuArm::new();
+        cpu_i.set_pc(0x2000);
+        cpu_i.set_reg(2, 0x200A);
+        cpu_c.set_pc(0x2000);
+        cpu_c.set_reg(2, 0x200A);
+
+        for slice in 0..8 {
+            let ci = cpu_i.step_block(&mut bus_i, 5);
+            let cc = cpu_c.step_block(&mut bus_c, 5);
+            assert_eq!(ci, cc, "ARMv4T parity cycle mismatch slice={slice}");
+            assert_cpu_parity(&cpu_i, &cpu_c, &bus_i, &bus_c, "ARMv4T unaligned BX");
+        }
+    }
 }
 
 #[test]
