@@ -21,8 +21,8 @@ use crate::cli::{
 };
 use crate::error::CliError;
 use crate::factory::{
-    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
-    MachineLaunchConfig,
+    flush_pc98_persistent_media, flush_x68k_persistent_save, mount_launch_assets,
+    parse_cheat_specs, MachineFactory, MachineLaunchConfig,
 };
 use crate::media_io::{
     framebuffer_to_rgba, hash_framebuffer, write_rgba_png, write_wav_stereo_pcm16,
@@ -253,6 +253,28 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[15],
             rec.flags & 0xFFFF,
         ),
+        SystemId::Pc98 => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:08X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"eax\":\"0x{:08X}\",\"ecx\":\"0x{:08X}\",\"edx\":\"0x{:08X}\",\"ebx\":\"0x{:08X}\",\"esp\":\"0x{:08X}\",\"ebp\":\"0x{:08X}\",\"esi\":\"0x{:08X}\",\"edi\":\"0x{:08X}\",\"cs\":\"0x{:04X}\",\"ds\":\"0x{:04X}\",\"es\":\"0x{:04X}\",\"ss\":\"0x{:04X}\",\"cr0\":\"0x{:08X}\",\"cr3\":\"0x{:08X}\"}},\"flags\":\"0x{:08X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc,
+            rec.opcode & 0xFF,
+            rec.regs[0],
+            rec.regs[1],
+            rec.regs[2],
+            rec.regs[3],
+            rec.regs[4],
+            rec.regs[5],
+            rec.regs[6],
+            rec.regs[7],
+            rec.regs[8] & 0xFFFF,
+            rec.regs[9] & 0xFFFF,
+            rec.regs[10] & 0xFFFF,
+            rec.regs[11] & 0xFFFF,
+            rec.regs[12],
+            rec.regs[13],
+            rec.flags,
+        ),
         _ => {
             let mut regs_json = String::from("{");
             for (i, &v) in rec.regs.iter().enumerate() {
@@ -354,6 +376,12 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         extra_media_slots.push((2, mc1.clone()));
     }
     if let Some(hdd) = args.hdd.as_ref() {
+        if !matches!(system, SystemId::X68k | SystemId::Pc98) {
+            return Err(CliError::InvalidArgument(format!(
+                "--hdd '{}' is only supported for '--system x68k' or '--system pc98'",
+                hdd.display()
+            )));
+        }
         if extra_media_slots.iter().any(|&(s, _)| s == 2) {
             return Err(CliError::InvalidArgument(format!(
                 "media slot 2 specified multiple times (conflict with --hdd '{}')",
@@ -367,7 +395,11 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         media_path,
         extra_media_slots,
         bios_slots: parse_firmware_specs(&args.bios, &args.firmware),
-        profile: args.profile.clone(),
+        profile: if system == SystemId::Pc98 {
+            args.pc98_profile.clone().or_else(|| args.profile.clone())
+        } else {
+            args.profile.clone()
+        },
         region: args.region.clone(),
         mapper: args.mapper.clone(),
         msx_audio: args.msx_audio,
@@ -418,13 +450,19 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         } else {
             None
         },
+        pc98_sound: args.pc98_sound.clone(),
+        pc98_scanlines: args.pc98_scanlines,
+        pc98_disk_index: args.pc98_disk_index,
+        pc98_disk2_index: args.pc98_disk2_index,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
     mount_launch_assets(&mut *machine, &config)?;
     let cheats = parse_cheat_specs(system, &args.cheats)?;
-    let report = run_machine(&mut *machine, args, &cheats)?;
+    let report = run_machine_inner(&mut *machine, args, &cheats, false)?;
     flush_x68k_persistent_save(&mut *machine, &config)?;
+    flush_pc98_persistent_media(&mut *machine, &config)?;
+    machine.flush_persistent_storage()?;
     Ok(report)
 }
 
@@ -464,6 +502,15 @@ pub fn run_machine(
     machine: &mut dyn Machine,
     args: &RunArgs,
     cheats: &CheatEngine,
+) -> Result<RunReport, CliError> {
+    run_machine_inner(machine, args, cheats, true)
+}
+
+fn run_machine_inner(
+    machine: &mut dyn Machine,
+    args: &RunArgs,
+    cheats: &CheatEngine,
+    flush_storage: bool,
 ) -> Result<RunReport, CliError> {
     let desc = machine.descriptor();
     let system = desc.id;
@@ -563,12 +610,14 @@ pub fn run_machine(
             const MAX_PCE_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_MD_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_X68K_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_PC98_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
                 SystemId::Pce => MAX_PCE_TRACE_STEPS_PER_FRAME,
                 SystemId::Md => MAX_MD_TRACE_STEPS_PER_FRAME,
                 SystemId::X68k => MAX_X68K_TRACE_STEPS_PER_FRAME,
+                SystemId::Pc98 => MAX_PC98_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -619,11 +668,16 @@ pub fn run_machine(
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
             }
-            // PSP, PSX, PCE, MD, and X68k `step_instruction` do not trigger VBlank/audio/video presentation;
+            // PSP, PSX, PCE, MD, X68k, and PC-98 `step_instruction` do not trigger VBlank/audio/video presentation;
             // finish the frame via `run_frame` after instruction tracing completes.
             if matches!(
                 system,
-                SystemId::Psp | SystemId::Psx | SystemId::Pce | SystemId::Md | SystemId::X68k
+                SystemId::Psp
+                    | SystemId::Psx
+                    | SystemId::Pce
+                    | SystemId::Md
+                    | SystemId::X68k
+                    | SystemId::Pc98
             ) && !completed
             {
                 let stats = if capture_audio {
@@ -717,7 +771,9 @@ pub fn run_machine(
         save_movie_file(out_path, mov)?;
     }
 
-    machine.flush_persistent_storage()?;
+    if flush_storage {
+        machine.flush_persistent_storage()?;
+    }
 
     Ok(RunReport {
         system,

@@ -351,6 +351,25 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Pc98 {
+        let prof = if app.pc98_profile_label.is_empty() {
+            "pc9821"
+        } else {
+            app.pc98_profile_label.as_str()
+        };
+        let snd = if app.pc98_sound_label.is_empty() {
+            "86+CS4231"
+        } else {
+            app.pc98_sound_label.as_str()
+        };
+        let scan_tag = if app.pc98_scanlines_24k { "|SCAN" } else { "" };
+        Span::styled(
+            format!(
+                " CPU:{} [{prof}|{snd}{scan_tag}] ",
+                app.inspector_cache.cpu_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -400,6 +419,14 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
         String::from(" 480x272 16:9")
     } else if sys == SystemId::Pc88 {
         String::from(" 640x400 4:3")
+    } else if sys == SystemId::Pc98 {
+        let h = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.height > 0)
+            .map(|m| m.height)
+            .unwrap_or(400);
+        format!(" 640x{h} 4:3")
     } else {
         app.framebuffer
             .meta(0)
@@ -456,6 +483,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_md = sys == SystemId::Md;
     let is_sms = sys == SystemId::Sms;
     let is_x68k = sys == SystemId::X68k;
+    let is_pc98 = sys == SystemId::Pc98;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -520,6 +548,16 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         };
         format!(
             " [2] CPU: {} ({mode}) Registers, MPR0-7 & Breakpoints ",
+            cache.cpu_label
+        )
+    } else if is_pc98 {
+        let prof = if app.pc98_profile_label.is_empty() {
+            "pc9821"
+        } else {
+            app.pc98_profile_label.as_str()
+        };
+        format!(
+            " [2] CPU: {} ({prof}) Registers, Disassembly & Breakpoints ",
             cache.cpu_label
         )
     } else {
@@ -651,6 +689,32 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     .filter(|r| r.name == "PC" || r.name.starts_with("FP"))
                     .collect(),
             }
+        } else if is_pc98 {
+            cache
+                .registers
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.name.as_ref(),
+                        "EAX"
+                            | "ECX"
+                            | "EDX"
+                            | "EBX"
+                            | "ESP"
+                            | "EBP"
+                            | "ESI"
+                            | "EDI"
+                            | "EIP"
+                            | "EFLAGS"
+                            | "CS"
+                            | "DS"
+                            | "ES"
+                            | "SS"
+                            | "FS"
+                            | "GS"
+                    )
+                })
+                .collect()
         } else {
             cache.registers.iter().collect()
         };
@@ -989,7 +1053,42 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
-    let addr_w = if is_nds || is_psp || is_gba || is_psx || (is_x68k && app.x68k_is_030) {
+    if is_pc98 && !cache.registers.is_empty() {
+        let find_u32 = |name: &str| {
+            cache
+                .registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        let fl = find_u32("EFLAGS");
+        let cr0 = find_u32("CR0");
+        let cr3 = find_u32("CR3");
+        let fpu_sw = find_u32("FPU_SW") & 0xFFFF;
+        let mode = match (cr0 & 1 != 0, cr0 & 0x8000_0000 != 0) {
+            (false, _) => "REAL",
+            (true, false) => "PM",
+            (true, true) => "PM+PG",
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "x86 [{mode}]: OF:{} DF:{} IF:{} SF:{} ZF:{} AF:{} PF:{} CF:{} | CR0:{cr0:08X} CR3:{cr3:08X} FPU:{fpu_sw:04X}",
+                usize::from((fl & 0x0800) != 0),
+                usize::from((fl & 0x0400) != 0),
+                usize::from((fl & 0x0200) != 0),
+                usize::from((fl & 0x0080) != 0),
+                usize::from((fl & 0x0040) != 0),
+                usize::from((fl & 0x0010) != 0),
+                usize::from((fl & 0x0004) != 0),
+                usize::from((fl & 0x0001) != 0),
+            ),
+            Style::default().fg(Color::LightCyan),
+        )));
+    }
+
+    let addr_w = if is_nds || is_psp || is_gba || is_psx || is_pc98 || (is_x68k && app.x68k_is_030)
+    {
         8
     } else if ((is_snes || is_md) && cache.selected_cpu_id != 1) || is_x68k {
         6
@@ -1170,6 +1269,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_md = sys == SystemId::Md;
     let is_sms = sys == SystemId::Sms;
     let is_x68k = sys == SystemId::X68k;
+    let is_pc98 = sys == SystemId::Pc98;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -1195,6 +1295,8 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             " [4] PC-88 GVRAM / TVRAM / ALU / OPN / FDD (SL:{:03}) ",
             v.scanline
         )
+    } else if is_pc98 {
+        String::from(" [4] PC-98 GDC / GRCG / EGC / PEGC / OPNA / CoW ")
     } else if is_snes {
         format!(
             " [4] S-PPU / VRAM / CGRAM / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
@@ -1405,6 +1507,32 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             lines.push(Line::from(Span::styled(
                 format!("STO : {sto}"),
                 Style::default().fg(Color::Cyan),
+            )));
+        }
+    }
+
+    // NEC PC-9801 / PC-9821 GDC/GRCG/EGC/PEGC, OPN/86/CS4231 Audio, and FDD/CoW HDD/JIT telemetry
+    if is_pc98 {
+        if let Some(vid) = &app.inspector_cache.pc98_video_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {vid}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.pc98_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aud}"),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(sto) = &app.inspector_cache.pc98_storage_summary {
+            lines.push(Line::from(Span::styled(
+                format!("STO : {sto}"),
+                Style::default().fg(Color::Yellow),
             )));
         }
     }
@@ -1696,7 +1824,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             pal_label,
             Style::default().fg(Color::Cyan),
         )));
-        let max_rows = if is_snes || is_nds || is_gba || is_gb || is_pce || is_md {
+        let max_rows = if is_snes || is_nds || is_gba || is_gb || is_pce || is_md || is_pc98 {
             4
         } else {
             2
@@ -1790,10 +1918,15 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_md = app.machine.descriptor().id == SystemId::Md;
     let is_sms = app.machine.descriptor().id == SystemId::Sms;
     let is_x68k = app.machine.descriptor().id == SystemId::X68k;
+    let is_pc98 = app.machine.descriptor().id == SystemId::Pc98;
     let hints = if is_x68k && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
     } else if is_x68k {
         " [Space]X68k-Space [p/F2]Pause [F6]KB-Cap [F3]M68k/PMMU/FPU [5-9]Layers [F8/S+F8]FDD0/1 [F5/F9]State [?]Help [q]Quit"
+    } else if is_pc98 && app.keyboard_capture {
+        " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Ctrl]CTRL [Alt]GRPH [Pause]Stop [PgUp/Dn]Roll [Ctrl+C]Quit"
+    } else if is_pc98 {
+        " [Space]PC98-Space [p/F2]Pause [F6]KB-Cap [F11]Layout [F8/S+F8]FDD0/1 [F12]Scan [F5/F9]State [?]Help [q]Quit"
     } else if is_pc88 && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [Alt+H]Kana [Alt+C]Caps [Pause/Alt+X]Stop [F12]Copy [Ctrl+C]Quit"
     } else if is_pc88 {
@@ -1879,6 +2012,9 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               F6=YM2413 FM (Auto/On/Off)  F11=Sprite Limit  F12=GG LCD Correction\n\
   X68k / 030: Space/Arrows/Enter -> Matrix+Joypad  p/F2=Pause  F3/C=M68k/PMMU/FPU\n\
               F6/Ctrl+K=X68k KB Capture  F11=Intl/JIS  5-9=TXT/GVR/BG/SPR/128S\n\
+              F8=Swap/Eject FDD0  Shift+F8/Alt+8=Swap/Eject FDD1\n\
+  PC-9801/21: Space/Arrows/Enter -> 16x8 Matrix+Joypad  p/F2=Pause\n\
+              F6/Ctrl+K=16x8 KB Capture  F11=Intl/JIS  F12=24kHz Scanlines\n\
               F8=Swap/Eject FDD0  Shift+F8/Alt+8=Swap/Eject FDD1\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
@@ -2245,6 +2381,30 @@ mod tests {
             assert!(x68k_screen.contains("X68k CRTC / Vicon / Cynthia / OPM / CoW"));
             assert!(x68k_screen.contains("Mask: 5:TXT[ON]"));
             assert!(x68k_screen.contains("[Space]X68k-Space"));
+        }
+
+        #[cfg(feature = "sys-pc98")]
+        {
+            let pc98_m = wasmulator_pc98::Pc98Machine::new();
+            let mut pc98_app = TuiApp::new(
+                Box::new(pc98_m),
+                String::from("pc98-hle-bios"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            pc98_app.step_frame().unwrap();
+            let pc98_screen = render_screen(&pc98_app);
+            assert!(pc98_screen.contains("CPU: 80386DX (pc9821)"));
+            assert!(pc98_screen.contains("x86 [REAL]:"));
+            assert!(pc98_screen.contains("640x400 4:3"));
+            assert!(pc98_screen.contains("PC-98 GDC / GRCG / EGC / PEGC / OPNA / CoW"));
+            assert!(pc98_screen.contains("VID :"));
+            assert!(pc98_screen.contains("SND :"));
+            assert!(pc98_screen.contains("STO :"));
+            assert!(pc98_screen.contains("[Space]PC98-Space"));
+            assert!(pc98_screen.contains("[F8/S+F8]FDD0/1"));
         }
     }
 }

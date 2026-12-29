@@ -27,6 +27,8 @@ use wasmulator_msx::MsxMachine;
 use wasmulator_nds::NdsMachine;
 #[cfg(feature = "sys-pc88")]
 use wasmulator_pc88::Pc88Machine;
+#[cfg(feature = "sys-pc98")]
+use wasmulator_pc98::{Pc98Machine, Pc98Profile, ResolvedSoundBoard};
 #[cfg(feature = "sys-pce")]
 use wasmulator_pce::{
     CddaState, PceColorSpace, PceEffectiveMode, PceMachine, PcePadMode, ScsiPhase, VceDotClock,
@@ -48,8 +50,9 @@ use wasmulator_x68k::{X68kMachine, X68kProfile};
 
 use crate::error::CliError;
 use crate::factory::{
-    add_cli_cheat, msx_media_slots, open_media_storage_for_slot, open_pc88_disk_storage,
-    open_x68k_disk_storage, pc88_media_slots, x68k_media_slots, CliMachine,
+    add_cli_cheat, msx_media_slots, open_media_storage, open_media_storage_for_slot,
+    open_pc88_disk_storage, open_x68k_disk_storage, pc88_media_slots, pc98_media_slots,
+    x68k_media_slots, CliMachine,
 };
 use crate::media_io::{framebuffer_to_rgba, RgbaImage};
 use crate::run::{allocate_framebuffer, save_movie_file};
@@ -179,6 +182,9 @@ pub struct InspectorCache {
     pub x68k_video_summary: Option<String>,
     pub x68k_audio_summary: Option<String>,
     pub x68k_storage_summary: Option<String>,
+    pub pc98_video_summary: Option<String>,
+    pub pc98_audio_summary: Option<String>,
+    pub pc98_storage_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -348,6 +354,11 @@ pub struct TuiApp {
     pub x68k_bg_enabled: bool,
     pub x68k_sprites_enabled: bool,
     pub x68k_extended_sprites: bool,
+
+    /// PC-9801 / PC-9821 active profile, resolved sound board, and 24 kHz scanlines flag.
+    pub pc98_profile_label: String,
+    pub pc98_sound_label: String,
+    pub pc98_scanlines_24k: bool,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -576,6 +587,27 @@ impl TuiApp {
             x68k_sprites_enabled,
             x68k_extended_sprites,
         ) = (String::new(), 4, false, true, true, true, true, false);
+        #[cfg(feature = "sys-pc98")]
+        let (pc98_profile_label, pc98_sound_label, pc98_scanlines_24k) = machine
+            .as_any()
+            .downcast_ref::<Pc98Machine>()
+            .map(|pc98| {
+                let c = pc98.config();
+                let snd = match c.resolved_sound_board() {
+                    ResolvedSoundBoard::Board26k => "26K",
+                    ResolvedSoundBoard::Board86 => "86",
+                    ResolvedSoundBoard::Board86Cs4231 => "86+CS4231",
+                };
+                (
+                    c.profile.slug().to_string(),
+                    snd.to_string(),
+                    c.scanlines_24k,
+                )
+            })
+            .unwrap_or_else(|| (String::new(), String::new(), false));
+        #[cfg(not(feature = "sys-pc98"))]
+        let (pc98_profile_label, pc98_sound_label, pc98_scanlines_24k) =
+            (String::new(), String::new(), false);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -681,6 +713,9 @@ impl TuiApp {
             x68k_bg_enabled,
             x68k_sprites_enabled,
             x68k_extended_sprites,
+            pc98_profile_label,
+            pc98_sound_label,
+            pc98_scanlines_24k,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -1830,6 +1865,96 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None);
 
+        #[cfg(feature = "sys-pc98")]
+        let (pc98_video_summary, pc98_audio_summary, pc98_storage_summary, pc98_cpu_name) = self
+            .machine
+            .as_any()
+            .downcast_ref::<Pc98Machine>()
+            .map(|pc98| {
+                let c = pc98.config();
+                let snd = match c.resolved_sound_board() {
+                    ResolvedSoundBoard::Board26k => "26K",
+                    ResolvedSoundBoard::Board86 => "86",
+                    ResolvedSoundBoard::Board86Cs4231 => "86+CS4231",
+                };
+                self.pc98_profile_label = c.profile.slug().to_string();
+                self.pc98_sound_label = snd.to_string();
+                self.pc98_scanlines_24k = c.scanlines_24k;
+
+                let bus = pc98.bus();
+                let vid = &bus.video;
+                let mode_lbl = if vid.is_pegc_256_active() {
+                    format!("PEGC-256 640x{}", vid.active_height())
+                } else if vid.is_egc_active() {
+                    String::from("16-Col EGC 640x400")
+                } else if (vid.grcg_mode & 0x80) != 0 {
+                    String::from("16-Col GRCG 640x400")
+                } else {
+                    String::from("GDC 640x400")
+                };
+                let scan_lbl = if vid.scanlines_24k { "ON" } else { "OFF" };
+                let video_sum = format!(
+                    "{} {mode_lbl} A20:{} Scan:{scan_lbl}",
+                    c.profile.slug(),
+                    u8::from(bus.chipset.a20_enabled),
+                );
+                let audio_sum = format!(
+                    "{snd} OPN:${:02X} FIFO86:{}B CS4231:${:02X}",
+                    bus.audio.opn.read_status(),
+                    bus.audio.pcm86.count,
+                    bus.audio.cs4231.status_reg,
+                );
+                let fmt_fdd = |d: usize| -> String {
+                    if !bus.storage.fdc.is_disk_mounted(d) {
+                        String::from("Empty")
+                    } else {
+                        let dirty = if bus.storage.fdc.is_drive_dirty(d) {
+                            "*"
+                        } else {
+                            ""
+                        };
+                        format!("Mnt{dirty}")
+                    }
+                };
+                let cow = bus.storage.hdd_cow_stats();
+                let hdd_lbl = if cow.mounted {
+                    format!("CoW({}blk)", cow.dirty_blocks)
+                } else {
+                    String::from("None")
+                };
+                let jit = pc98.cpu().executor().jit_stats();
+                let jit_lbl = if pc98.cpu().executor().enabled() {
+                    format!("JIT({}/{})", jit.blocks_compiled, jit.blocks_executed)
+                } else {
+                    String::from("IR")
+                };
+                let bios_lbl = if bus.byo_bios.is_some() { "BYO" } else { "HLE" };
+                let storage_sum = format!(
+                    "FDD0:{} FDD1:{} HDD:{hdd_lbl} BIOS:{bios_lbl} {jit_lbl}",
+                    fmt_fdd(0),
+                    fmt_fdd(1),
+                );
+                let cpu_nm = match c.profile {
+                    Pc98Profile::Pc9801Vm => "NEC V30",
+                    Pc98Profile::Pc9801Vx => "80286",
+                    Pc98Profile::Pc9821 => "80386DX",
+                };
+                (
+                    Some(video_sum),
+                    Some(audio_sum),
+                    Some(storage_sum),
+                    Some(cpu_nm),
+                )
+            })
+            .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-pc98"))]
+        let (pc98_video_summary, pc98_audio_summary, pc98_storage_summary, pc98_cpu_name): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<&'static str>,
+        ) = (None, None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -1840,7 +1965,7 @@ impl TuiApp {
         let regs = insp.read_registers(self.selected_cpu_id);
         let pc16 = regs
             .iter()
-            .find(|r| r.name.eq_ignore_ascii_case("PC"))
+            .find(|r| r.name.eq_ignore_ascii_case("PC") || r.name.eq_ignore_ascii_case("EIP"))
             .map(|r| r.value)
             .unwrap_or(0);
         let pc = if let Some(pbr) = regs.iter().find(|r| r.name.eq_ignore_ascii_case("PBR")) {
@@ -1905,6 +2030,7 @@ impl TuiApp {
             (SystemId::Msx, _) => String::from("Z80"),
             (SystemId::Nes, _) => String::from("6502"),
             (SystemId::Pce, _) => String::from("HuC6280"),
+            (SystemId::Pc98, _) => String::from(pc98_cpu_name.unwrap_or("x86")),
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -1961,6 +2087,9 @@ impl TuiApp {
             x68k_video_summary,
             x68k_audio_summary,
             x68k_storage_summary,
+            pc98_video_summary,
+            pc98_audio_summary,
+            pc98_storage_summary,
         };
     }
 
@@ -2031,7 +2160,7 @@ impl TuiApp {
         let sys = self.machine.descriptor().id;
         let addr_w = if matches!(
             sys,
-            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
+            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx | SystemId::Pc98
         ) || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
@@ -2148,7 +2277,7 @@ impl TuiApp {
         let sys = self.machine.descriptor().id;
         let addr_w = if matches!(
             sys,
-            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
+            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx | SystemId::Pc98
         ) || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
@@ -2635,6 +2764,35 @@ impl TuiApp {
         }
     }
 
+    /// Pulses a PC-9801 / PC-9821 hardware keyboard scan code (`0x00..=0x7F`) for 6 frames.
+    #[cfg(feature = "sys-pc98")]
+    pub fn press_pc98_scancode(&mut self, scancode: u8) {
+        let row = usize::from((scancode >> 3) & 0x0F);
+        let col = usize::from(scancode & 0x07);
+        if row < KB_MATRIX_ROWS && col < KB_MATRIX_COLS {
+            self.key_hold_frames[row][col] = 6;
+        }
+    }
+
+    /// Toggles PC-98 24 kHz CRT scanlines live without resetting the machine (`F12`).
+    pub fn toggle_pc98_scanlines(&mut self) {
+        #[cfg(feature = "sys-pc98")]
+        {
+            let Some(pc98) = self.machine.as_any_mut().downcast_mut::<Pc98Machine>() else {
+                return;
+            };
+            let cfg = pc98.config();
+            let next = !cfg.scanlines_24k;
+            pc98.set_pc98_profile(cfg.profile, cfg.sound_board, next);
+            self.pc98_scanlines_24k = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("PC-98 24 kHz Scanlines ON")
+            } else {
+                String::from("PC-98 24 kHz Scanlines OFF")
+            };
+        }
+    }
     /// Toggles PC-8801 200-line CRT scanlines live without resetting the machine (`F12`).
     pub fn toggle_pc88_scanlines(&mut self) {
         #[cfg(feature = "sys-pc88")]
@@ -2655,11 +2813,11 @@ impl TuiApp {
         }
     }
 
-    /// Cycles the active keyboard layout (`Intl` / `JIS` on PC-88 & X68k; `Intl` / `JIS` / `Korean 2-bulsik` on MSX).
+    /// Cycles the active keyboard layout (`Intl` / `JIS` on PC-88, X68k & PC-98; `Intl` / `JIS` / `Korean 2-bulsik` on MSX).
     pub fn cycle_keyboard_layout(&mut self) {
         if matches!(
             self.machine.descriptor().id,
-            SystemId::Pc88 | SystemId::X68k
+            SystemId::Pc88 | SystemId::X68k | SystemId::Pc98
         ) {
             self.keyboard_layout = match self.keyboard_layout {
                 KeyboardLayout::Intl => KeyboardLayout::Jis,
@@ -2682,12 +2840,13 @@ impl TuiApp {
     }
 
     /// Hot-swaps a writable floppy image into `slot_id` (MSX Floppy A = 2 / Floppy B = 3;
-    /// PC-88 Drive 1 = 0 / Drive 2 = 1; X68k FDD0 = 0 / FDD1 = 1), or ejects when `raw_path`
+    /// PC-88 Drive 1 = 0 / Drive 2 = 1; X68k/PC-98 FDD0 = 0 / FDD1 = 1), or ejects when `raw_path`
     /// is empty, WITHOUT resetting.
     pub fn swap_or_eject_floppy(&mut self, slot_id: u8, raw_path: &str) {
         let sys = self.machine.descriptor().id;
         let is_pc88 = sys == SystemId::Pc88;
         let is_x68k = sys == SystemId::X68k;
+        let is_pc98 = sys == SystemId::Pc98;
         let drive_label = if is_x68k {
             match slot_id {
                 x68k_media_slots::FDD0 => "FDD0",
@@ -2699,6 +2858,12 @@ impl TuiApp {
                 pc88_media_slots::DRIVE_1 => "Drive 1",
                 pc88_media_slots::DRIVE_2 => "Drive 2",
                 _ => "Drive ?",
+            }
+        } else if is_pc98 {
+            match slot_id {
+                pc98_media_slots::FDD0 => "FDD0",
+                pc98_media_slots::FDD1 => "FDD1",
+                _ => "FDD?",
             }
         } else {
             match slot_id {
@@ -2726,6 +2891,8 @@ impl TuiApp {
             open_x68k_disk_storage(path, true)
         } else if is_pc88 {
             open_pc88_disk_storage(path, true)
+        } else if is_pc98 {
+            open_media_storage(path)
         } else {
             open_media_storage_for_slot(path, true, true)
         };
@@ -2866,7 +3033,7 @@ impl TuiApp {
             String::from("Resumed")
         } else if matches!(
             self.machine.descriptor().id,
-            SystemId::Msx | SystemId::Pc88 | SystemId::X68k
+            SystemId::Msx | SystemId::Pc88 | SystemId::X68k | SystemId::Pc98
         ) {
             String::from("Paused (F7=step instr, .=step frame)")
         } else {
@@ -3029,6 +3196,24 @@ impl TuiApp {
         }
     }
 
+    #[cfg(feature = "sys-pc98")]
+    fn handle_pc98_captured_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.press_pc98_scancode(0x74); // PC-98 CTRL
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            self.press_pc98_scancode(0x73); // PC-98 GRPH
+        }
+        if let Some((sc, shift)) = map_crossterm_to_pc98_key(key.code, key.modifiers) {
+            self.press_pc98_scancode(sc);
+            let inherit_host_shift =
+                !matches!(key.code, KeyCode::Char(_)) || key.code == KeyCode::Char(' ');
+            if shift || (inherit_host_shift && key.modifiers.contains(KeyModifiers::SHIFT)) {
+                self.press_pc98_scancode(0x70); // PC-98 SHIFT
+            }
+        }
+    }
+
     /// Handles a single keyboard event and updates TUI / emulator state.
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<(), CliError> {
         // Ctrl+C always exits cleanly.
@@ -3037,7 +3222,7 @@ impl TuiApp {
             return Ok(());
         }
 
-        // F6 or Ctrl+K toggles keyboard matrix capture mode on keyboard-equipped systems (MSX, PC-88, X68k).
+        // F6 or Ctrl+K toggles keyboard matrix capture mode on keyboard-equipped systems (MSX, PC-88, X68k, PC-98).
         if self.has_keyboard
             && (key.code == KeyCode::F(6)
                 || (key.modifiers.contains(KeyModifiers::CONTROL)
@@ -3046,6 +3231,7 @@ impl TuiApp {
             let sys_name = match self.machine.descriptor().id {
                 SystemId::Pc88 => "PC-88",
                 SystemId::X68k => "X68k",
+                SystemId::Pc98 => "PC-98",
                 _ => "MSX",
             };
             self.keyboard_capture = !self.keyboard_capture;
@@ -3099,6 +3285,10 @@ impl TuiApp {
                     #[cfg(feature = "sys-x68k")]
                     self.handle_x68k_captured_key(key);
                 }
+                SystemId::Pc98 => {
+                    #[cfg(feature = "sys-pc98")]
+                    self.handle_pc98_captured_key(key);
+                }
                 _ => {
                     #[cfg(feature = "sys-msx")]
                     self.handle_msx_captured_key(key);
@@ -3109,6 +3299,7 @@ impl TuiApp {
 
         let is_msx = self.machine.descriptor().id == SystemId::Msx;
         let is_pc88 = self.machine.descriptor().id == SystemId::Pc88;
+        let is_pc98 = self.machine.descriptor().id == SystemId::Pc98;
         let is_snes = self.machine.descriptor().id == SystemId::Snes;
         let is_nds = self.machine.descriptor().id == SystemId::Nds;
         let is_psp = self.machine.descriptor().id == SystemId::Psp;
@@ -3239,6 +3430,10 @@ impl TuiApp {
         }
         if is_x68k && (key.code == KeyCode::F(3) || key.code == KeyCode::Char('C')) {
             self.cycle_x68k_reg_bank();
+            return Ok(());
+        }
+        if is_pc98 && key.code == KeyCode::F(12) {
+            self.toggle_pc98_scanlines();
             return Ok(());
         }
         if is_psp && (key.code == KeyCode::F(3) || key.code == KeyCode::Char('C')) {
@@ -3404,7 +3599,7 @@ impl TuiApp {
                 _ => {}
             }
         }
-        if (is_msx || is_pc88 || is_x68k)
+        if (is_msx || is_pc88 || is_x68k || is_pc98)
             && ((key.code == KeyCode::F(8) && key.modifiers.contains(KeyModifiers::SHIFT))
                 || (key.code == KeyCode::Char('8') && key.modifiers.contains(KeyModifiers::ALT)))
         {
@@ -3414,6 +3609,8 @@ impl TuiApp {
                 String::from("Swap FDD1 (.xdf/.dim) path (empty = eject): ")
             } else if is_pc88 {
                 String::from("Swap Drive 2 path (empty = eject): ")
+            } else if is_pc98 {
+                String::from("Swap FDD1 path (empty = eject): ")
             } else {
                 String::from("Swap Floppy B path (empty = eject): ")
             };
@@ -3478,7 +3675,7 @@ impl TuiApp {
             KeyCode::Char('7') if is_x68k => self.toggle_x68k_layer(2),
             KeyCode::Char('8') if is_x68k => self.toggle_x68k_layer(3),
             KeyCode::Char('9') if is_x68k => self.toggle_x68k_layer(4),
-            // Execution controls: Space passes through to Space key on MSX/PC-88/X68k, pauses on consoles; `p`/F2 pause everywhere.
+            // Execution controls: Space passes through to Space key on MSX/PC-88/X68k/PC-98, pauses on consoles; `p`/F2 pause everywhere.
             KeyCode::Char(' ') => {
                 if is_msx {
                     #[cfg(feature = "sys-msx")]
@@ -3489,6 +3686,9 @@ impl TuiApp {
                 } else if is_x68k {
                     #[cfg(feature = "sys-x68k")]
                     self.press_x68k_scancode(0x35);
+                } else if is_pc98 {
+                    #[cfg(feature = "sys-pc98")]
+                    self.press_pc98_scancode(0x34);
                 } else {
                     self.toggle_pause();
                 }
@@ -3500,13 +3700,15 @@ impl TuiApp {
                 self.step_instruction()?;
             }
             KeyCode::F(8) => {
-                if is_msx || is_pc88 || is_x68k {
+                if is_msx || is_pc88 || is_x68k || is_pc98 {
                     self.prompt_mode = Some(PromptKind::SwapFloppyA);
                     self.prompt_input.clear();
                     self.status_message = if is_x68k {
                         String::from("Swap FDD0 (.xdf/.dim) path (empty = eject): ")
                     } else if is_pc88 {
                         String::from("Swap Drive 1 path (empty = eject): ")
+                    } else if is_pc98 {
+                        String::from("Swap FDD0 path (empty = eject): ")
                     } else {
                         String::from("Swap Floppy A path (empty = eject): ")
                     };
@@ -3637,6 +3839,10 @@ impl TuiApp {
                     if is_x68k {
                         self.press_x68k_scancode(0x3C);
                     }
+                    #[cfg(feature = "sys-pc98")]
+                    if is_pc98 {
+                        self.press_pc98_scancode(0x3A);
+                    }
                 }
             }
             KeyCode::Down => {
@@ -3660,6 +3866,10 @@ impl TuiApp {
                     #[cfg(feature = "sys-x68k")]
                     if is_x68k {
                         self.press_x68k_scancode(0x3E);
+                    }
+                    #[cfg(feature = "sys-pc98")]
+                    if is_pc98 {
+                        self.press_pc98_scancode(0x3D);
                     }
                 }
             }
@@ -3685,6 +3895,10 @@ impl TuiApp {
                     if is_x68k {
                         self.press_x68k_scancode(0x3B);
                     }
+                    #[cfg(feature = "sys-pc98")]
+                    if is_pc98 {
+                        self.press_pc98_scancode(0x3B);
+                    }
                 }
             }
             KeyCode::Right => {
@@ -3708,6 +3922,10 @@ impl TuiApp {
                     #[cfg(feature = "sys-x68k")]
                     if is_x68k {
                         self.press_x68k_scancode(0x3D);
+                    }
+                    #[cfg(feature = "sys-pc98")]
+                    if is_pc98 {
+                        self.press_pc98_scancode(0x3C);
                     }
                 }
             }
@@ -3785,6 +4003,10 @@ impl TuiApp {
                 #[cfg(feature = "sys-x68k")]
                 if is_x68k {
                     self.press_x68k_scancode(0x1D);
+                }
+                #[cfg(feature = "sys-pc98")]
+                if is_pc98 {
+                    self.press_pc98_scancode(0x1C);
                 }
             }
             KeyCode::Char('s') => {
@@ -3880,6 +4102,7 @@ impl TuiApp {
                 let slot = match self.machine.descriptor().id {
                     SystemId::Pc88 => pc88_media_slots::DRIVE_1,
                     SystemId::X68k => x68k_media_slots::FDD0,
+                    SystemId::Pc98 => pc98_media_slots::FDD0,
                     _ => msx_media_slots::FLOPPY_A,
                 };
                 self.swap_or_eject_floppy(slot, input);
@@ -3888,6 +4111,7 @@ impl TuiApp {
                 let slot = match self.machine.descriptor().id {
                     SystemId::Pc88 => pc88_media_slots::DRIVE_2,
                     SystemId::X68k => x68k_media_slots::FDD1,
+                    SystemId::Pc98 => pc98_media_slots::FDD1,
                     _ => msx_media_slots::FLOPPY_B,
                 };
                 self.swap_or_eject_floppy(slot, input);
@@ -4310,6 +4534,121 @@ pub fn map_crossterm_to_x68k_scancode(code: KeyCode, layout: KeyboardLayout) -> 
         KeyCode::F(12) => Some((0x62, false)), // COPY
         _ => None,
     }
+}
+
+/// Maps a terminal [`KeyCode`] + [`KeyModifiers`] to an authentic NEC PC-9801 / PC-9821
+/// scan code (`0x00..=0x74`, matching `crates/systems/sys-pc98/src/chipset.rs::pc98_scancode_to_ascii`)
+/// and whether PC-98 SHIFT (`0x70`) must be held.
+#[cfg(feature = "sys-pc98")]
+pub fn map_crossterm_to_pc98_key(code: KeyCode, modifiers: KeyModifiers) -> Option<(u8, bool)> {
+    let _ = modifiers;
+    let pair = match code {
+        KeyCode::Esc => (0x00, false),
+        KeyCode::Char(c) => match c {
+            '1' => (0x01, false),
+            '!' => (0x01, true),
+            '2' => (0x02, false),
+            '"' => (0x02, true),
+            '3' => (0x03, false),
+            '#' => (0x03, true),
+            '4' => (0x04, false),
+            '$' => (0x04, true),
+            '5' => (0x05, false),
+            '%' => (0x05, true),
+            '6' => (0x06, false),
+            '&' => (0x06, true),
+            '7' => (0x07, false),
+            '\'' => (0x07, true),
+            '8' => (0x08, false),
+            '(' => (0x08, true),
+            '9' => (0x09, false),
+            ')' => (0x09, true),
+            '0' => (0x0A, false),
+            '-' => (0x0B, false),
+            '=' => (0x0B, true),
+            '^' => (0x0C, false),
+            '~' => (0x0C, true),
+            '\\' | '\u{00A5}' => (0x0D, false),
+            '|' => (0x0D, true),
+            '@' => (0x1A, false),
+            '`' => (0x1A, true),
+            '[' => (0x1B, false),
+            '{' => (0x1B, true),
+            ';' => (0x26, false),
+            '+' => (0x26, true),
+            ':' => (0x27, false),
+            '*' => (0x27, true),
+            ']' => (0x28, false),
+            '}' => (0x28, true),
+            ',' => (0x30, false),
+            '<' => (0x30, true),
+            '.' => (0x31, false),
+            '>' => (0x31, true),
+            '/' => (0x32, false),
+            '?' => (0x32, true),
+            '_' => (0x33, false),
+            ' ' => (0x34, false),
+            'a'..='z' | 'A'..='Z' => {
+                let shift = c.is_ascii_uppercase();
+                let sc = match c.to_ascii_lowercase() {
+                    'q' => 0x10,
+                    'w' => 0x11,
+                    'e' => 0x12,
+                    'r' => 0x13,
+                    't' => 0x14,
+                    'y' => 0x15,
+                    'u' => 0x16,
+                    'i' => 0x17,
+                    'o' => 0x18,
+                    'p' => 0x19,
+                    'a' => 0x1D,
+                    's' => 0x1E,
+                    'd' => 0x1F,
+                    'f' => 0x20,
+                    'g' => 0x21,
+                    'h' => 0x22,
+                    'j' => 0x23,
+                    'k' => 0x24,
+                    'l' => 0x25,
+                    'z' => 0x29,
+                    'x' => 0x2A,
+                    'c' => 0x2B,
+                    'v' => 0x2C,
+                    'b' => 0x2D,
+                    'n' => 0x2E,
+                    _ => 0x2F,
+                };
+                (sc, shift)
+            }
+            _ => return None,
+        },
+        KeyCode::Backspace => (0x0E, false),
+        KeyCode::Tab => (0x0F, false),
+        KeyCode::Enter => (0x1C, false),
+        KeyCode::PageUp => (0x36, false),   // ROLL UP
+        KeyCode::PageDown => (0x37, false), // ROLL DOWN
+        KeyCode::Insert => (0x38, false),
+        KeyCode::Delete => (0x39, false),
+        KeyCode::Up => (0x3A, false),
+        KeyCode::Left => (0x3B, false),
+        KeyCode::Right => (0x3C, false),
+        KeyCode::Down => (0x3D, false),
+        KeyCode::Home => (0x3E, false),
+        KeyCode::End => (0x3F, false),   // HELP
+        KeyCode::Pause => (0x60, false), // STOP
+        KeyCode::F(1) => (0x62, false),
+        KeyCode::F(2) => (0x63, false),
+        KeyCode::F(3) => (0x64, false),
+        KeyCode::F(4) => (0x65, false),
+        KeyCode::F(5) => (0x66, false),
+        KeyCode::F(7) => (0x68, false),
+        KeyCode::F(8) => (0x69, false),
+        KeyCode::F(9) => (0x6A, false),
+        KeyCode::F(10) => (0x6B, false),
+        KeyCode::CapsLock => (0x71, false),
+        _ => return None,
+    };
+    Some(pair)
 }
 
 #[cfg(test)]

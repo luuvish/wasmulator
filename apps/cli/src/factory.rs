@@ -32,6 +32,8 @@ use wasmulator_nds::{crc16_nds, NdsConfig, NdsMachine, NDS_HEADER_BYTES};
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
 #[cfg(feature = "sys-pc88")]
 use wasmulator_pc88::{Pc88BootMode, Pc88Config, Pc88Machine, Pc88Profile};
+#[cfg(feature = "sys-pc98")]
+use wasmulator_pc98::{Pc98Config, Pc98Machine, Pc98Profile, Pc98SoundBoard};
 #[cfg(feature = "sys-pce")]
 use wasmulator_pce::{
     PceColorSpace, PceConfig, PceHardwareProfile, PceMachine, PcePadConfig, PcePadMode,
@@ -205,6 +207,22 @@ pub(crate) mod x68k_firmware_ids {
     pub const SCSI: &str = "x68k-scsi";
 }
 
+#[allow(dead_code)]
+pub(crate) mod pc98_media_slots {
+    pub const FDD0: u8 = 0;
+    pub const FDD1: u8 = 1;
+    pub const HDD0: u8 = 2;
+    pub const CDROM: u8 = 3;
+}
+
+#[allow(dead_code)]
+pub(crate) mod pc98_firmware_ids {
+    pub const BIOS: &str = "pc98-bios";
+    pub const FONT: &str = "pc98-font";
+    pub const SOUND: &str = "pc98-sound";
+    pub const ITF: &str = "pc98-itf";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -215,7 +233,8 @@ pub(crate) mod x68k_firmware_ids {
     feature = "sys-pce",
     feature = "sys-pc88",
     feature = "sys-sms",
-    feature = "sys-x68k"
+    feature = "sys-x68k",
+    feature = "sys-pc98"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -354,6 +373,19 @@ const _: () = {
     assert!(const_str_eq(x68k_firmware_ids::SCSI, fw::SCSI));
 };
 
+#[cfg(feature = "sys-pc98")]
+const _: () = {
+    use wasmulator_pc98::profile::{firmware_ids as fw, media_slots as slots};
+    assert!(pc98_media_slots::FDD0 == slots::FDD0);
+    assert!(pc98_media_slots::FDD1 == slots::FDD1);
+    assert!(pc98_media_slots::HDD0 == slots::HDD0);
+    assert!(pc98_media_slots::CDROM == slots::CDROM);
+    assert!(const_str_eq(pc98_firmware_ids::BIOS, fw::BIOS));
+    assert!(const_str_eq(pc98_firmware_ids::FONT, fw::FONT));
+    assert!(const_str_eq(pc98_firmware_ids::SOUND, fw::SOUND));
+    assert!(const_str_eq(pc98_firmware_ids::ITF, fw::ITF));
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -367,7 +399,8 @@ const _: () = {
     feature = "sys-pc88",
     feature = "sys-md",
     feature = "sys-sms",
-    feature = "sys-x68k"
+    feature = "sys-x68k",
+    feature = "sys-pc98"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -931,6 +964,30 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
             {
                 return x68k_media_slots::FDD0;
             }
+            SystemId::Pc98
+                if ext.eq_ignore_ascii_case("hdi")
+                    || ext.eq_ignore_ascii_case("nhd")
+                    || ext.eq_ignore_ascii_case("thd") =>
+            {
+                return pc98_media_slots::HDD0;
+            }
+            SystemId::Pc98
+                if ext.eq_ignore_ascii_case("cue")
+                    || ext.eq_ignore_ascii_case("iso")
+                    || ext.eq_ignore_ascii_case("chd") =>
+            {
+                return pc98_media_slots::CDROM;
+            }
+            SystemId::Pc98
+                if ext.eq_ignore_ascii_case("fdi")
+                    || ext.eq_ignore_ascii_case("d88")
+                    || ext.eq_ignore_ascii_case("hdm")
+                    || ext.eq_ignore_ascii_case("nfd")
+                    || ext.eq_ignore_ascii_case("xdf")
+                    || ext.eq_ignore_ascii_case("flp") =>
+            {
+                return pc98_media_slots::FDD0;
+            }
             _ => {}
         }
     }
@@ -1205,6 +1262,40 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Pc98 => match lowered.as_str() {
+            "pc98-bios" | "pc98_bios" | "biosrom" => String::from(pc98_firmware_ids::BIOS),
+            "pc98-font" | "pc98_font" | "font" | "fontrom" | "kanji" => {
+                String::from(pc98_firmware_ids::FONT)
+            }
+            "pc98-sound" | "pc98_sound" | "sound" | "soundrom" | "sound-bios" => {
+                String::from(pc98_firmware_ids::SOUND)
+            }
+            "pc98-itf" | "pc98_itf" | "itf" | "itfrom" => String::from(pc98_firmware_ids::ITF),
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("font") || fname.contains("kanji") {
+                    String::from(pc98_firmware_ids::FONT)
+                } else if fname.contains("sound") || fname.contains("snd") {
+                    String::from(pc98_firmware_ids::SOUND)
+                } else if fname.contains("itf") {
+                    String::from(pc98_firmware_ids::ITF)
+                } else if let Ok(meta) = fs::metadata(path) {
+                    match meta.len() {
+                        262_144 | 294_912 => String::from(pc98_firmware_ids::FONT),
+                        16_384 => String::from(pc98_firmware_ids::SOUND),
+                        32_768 => String::from(pc98_firmware_ids::ITF),
+                        _ => String::from(pc98_firmware_ids::BIOS),
+                    }
+                } else {
+                    String::from(pc98_firmware_ids::BIOS)
+                }
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -1302,6 +1393,14 @@ pub struct MachineLaunchConfig {
     pub x68k_extended_sprites: bool,
     /// Optional Sharp X68k persistent `--save` file (sparse `WCOV` HDD overlay or 16 KiB `.srm` SRAM).
     pub x68k_save_path: Option<PathBuf>,
+    /// Optional PC-98 sound board override (`auto` [default], `26k`, `86`, `86-cs4231`).
+    pub pc98_sound: Option<String>,
+    /// Enable 24 kHz CRT scanlines in PC-98 `640×400` output.
+    pub pc98_scanlines: bool,
+    /// Optional 0-based sub-disk index for a multi-disk `.d88` mounted on PC-98 FDD0.
+    pub pc98_disk_index: Option<usize>,
+    /// Optional 0-based sub-disk index for a multi-disk `.d88` mounted on PC-98 FDD1.
+    pub pc98_disk2_index: Option<usize>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1362,6 +1461,10 @@ impl MachineLaunchConfig {
             x68k_bg: None,
             x68k_extended_sprites: false,
             x68k_save_path: None,
+            pc98_sound: None,
+            pc98_scanlines: false,
+            pc98_disk_index: None,
+            pc98_disk2_index: None,
             writable_file_backing: true,
         }
     }
@@ -1873,11 +1976,114 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::X68k, "sys-x68k"))
                 }
             }
-            SystemId::Pc98 => Err(CliError::UnsupportedSystem(String::from(
-                "system 'pc98' is not enabled in this CLI build (recompile with `--features sys-pc98` or `--features all-systems`)",
-            ))),
+            SystemId::Pc98 => {
+                #[cfg(feature = "sys-pc98")]
+                {
+                    let profile = match config.profile.as_deref() {
+                        Some(raw) => Pc98Profile::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown PC-98 profile '{raw}' (expected one of: pc9801vm, pc9801vx, pc9821)"
+                            ))
+                        })?,
+                        None => Pc98Profile::Pc9821,
+                    };
+                    let sound_board = match config.pc98_sound.as_deref() {
+                        Some(raw) => Pc98SoundBoard::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown PC-98 sound board '{raw}' (expected one of: auto, 26k, 86, 86-cs4231)"
+                            ))
+                        })?,
+                        None => Pc98SoundBoard::Auto,
+                    };
+                    let pc98_cfg = Pc98Config {
+                        profile,
+                        sound_board,
+                        scanlines_24k: config.pc98_scanlines,
+                    };
+                    Ok(Box::new(Pc98Machine::with_config(pc98_cfg)))
+                }
+                #[cfg(not(feature = "sys-pc98"))]
+                {
+                    Err(disabled_system_error(SystemId::Pc98, "sys-pc98"))
+                }
+            }
         }
     }
+}
+
+/// Computes the deterministic sparse `.wcov` CoW sidecar path adjacent to a PC-98 HDD image
+/// (e.g. `disk.hdi` -> `disk.hdi.wcov`).
+pub fn pc98_cow_sidecar_path(hdd_path: &Path) -> PathBuf {
+    let mut os = hdd_path.as_os_str().to_os_string();
+    os.push(".wcov");
+    PathBuf::from(os)
+}
+
+/// Flushes modified PC-98 FDD0/FDD1 disk images back to their source files and persists dirty
+/// HDD0 sparse Copy-on-Write (`WCOV`) blocks into an adjacent `.wcov` sidecar file when
+/// `config.writable_file_backing` is enabled.
+///
+/// Must be called **before** `machine.flush_persistent_storage()` because `Pc98Storage::flush_all`
+/// clears the in-memory FDC/CoW dirty flags.
+pub fn flush_pc98_persistent_media(
+    machine: &mut dyn CliMachine,
+    config: &MachineLaunchConfig,
+) -> Result<(), CliError> {
+    if config.system != SystemId::Pc98 || !config.writable_file_backing {
+        return Ok(());
+    }
+    #[cfg(feature = "sys-pc98")]
+    {
+        let Some(pc98) = machine.as_any_mut().downcast_mut::<Pc98Machine>() else {
+            return Ok(());
+        };
+        let mut bindings: Vec<(u8, &Path)> = Vec::new();
+        if let Some(primary) = config.media_path.as_deref() {
+            let slot = resolve_primary_media_slot(SystemId::Pc98, primary);
+            bindings.push((slot, primary));
+        }
+        for (slot, path) in &config.extra_media_slots {
+            bindings.push((*slot, path.as_path()));
+        }
+        for (slot_id, path) in bindings {
+            match slot_id {
+                pc98_media_slots::FDD0 | pc98_media_slots::FDD1
+                    if pc98.media_slot_dirty(slot_id) =>
+                {
+                    match fs::OpenOptions::new().write(true).open(path) {
+                        Ok(_) => {
+                            let bytes = pc98.export_media_bytes(slot_id);
+                            if !bytes.is_empty() {
+                                fs::write(path, &bytes)?;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        Err(err) => return Err(CliError::Io(err)),
+                    }
+                }
+                pc98_media_slots::HDD0 if pc98.media_slot_dirty(pc98_media_slots::HDD0) => {
+                    let overlay = pc98.export_cow_overlay(pc98_media_slots::HDD0);
+                    if !overlay.is_empty() {
+                        let sidecar = pc98_cow_sidecar_path(path);
+                        if let Some(parent) = sidecar.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                        }
+                        match fs::write(&sidecar, &overlay) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                            Err(err) => return Err(CliError::Io(err)),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    #[cfg(not(feature = "sys-pc98"))]
+    let _ = machine;
+    Ok(())
 }
 
 /// Opens a read-only streaming [`BlockStorage`] for optical discs / executables:
@@ -2256,6 +2462,40 @@ pub fn mount_launch_assets(
             machine.mount_media(slot_id, storage)?;
             continue;
         }
+        if config.system == SystemId::Pc98 {
+            if slot_id == pc98_media_slots::CDROM {
+                let fbs = FileBlockStorage::open_read_only(path)?;
+                let storage: Box<dyn BlockStorage> = if fbs.len() > SMALL_MEDIA_RAM_THRESHOLD {
+                    Box::new(LruBlockCache::new(fbs, DEFAULT_WASM_CACHE_BLOCKS * 4))
+                } else {
+                    Box::new(fbs)
+                };
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == pc98_media_slots::HDD0 {
+                // Keep base `.hdi`/`.nhd`/`.thd` strictly read-only; guest writes land in
+                // `CowBlockStorage` and persist to an optional adjacent `.wcov` sidecar.
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                #[cfg(feature = "sys-pc98")]
+                if config.writable_file_backing {
+                    let sidecar = pc98_cow_sidecar_path(path);
+                    if sidecar.is_file() {
+                        let overlay = fs::read(&sidecar)?;
+                        if let Some(pc98) = machine.as_any_mut().downcast_mut::<Pc98Machine>() {
+                            pc98.import_cow_overlay(pc98_media_slots::HDD0, &overlay)?;
+                        }
+                    }
+                }
+                continue;
+            }
+            if slot_id == pc98_media_slots::FDD0 || slot_id == pc98_media_slots::FDD1 {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -2312,6 +2552,21 @@ pub fn mount_launch_assets(
         }
     }
 
+    // 3d. On PC-98, apply any explicit multi-disk `.d88` sub-disk indices for FDD0 / FDD1.
+    //     Diskless `run` stays cleanly diskless (boots HLE BIOS JIS Kanji welcome screen directly;
+    //     synthetic smoke `.fdi` fallback lives exclusively in `bench`).
+    #[cfg(feature = "sys-pc98")]
+    if config.system == SystemId::Pc98 {
+        if let Some(pc98) = machine.as_any_mut().downcast_mut::<Pc98Machine>() {
+            if let Some(idx) = config.pc98_disk_index {
+                pc98.select_disk(pc98_media_slots::FDD0, idx)?;
+            }
+            if let Some(idx) = config.pc98_disk2_index {
+                pc98.select_disk(pc98_media_slots::FDD1, idx)?;
+            }
+        }
+    }
+
     // 4. Validate that every required media slot for this system was provided.
     //    PSX ships a built-in clean-room synthetic smoke `PS-X EXE` (and can boot BYO `psx-bios`
     //    without a disc), so allow omitting slot 0 on PSX just like PSP.
@@ -2330,11 +2585,11 @@ pub fn mount_launch_assets(
         }
     }
 
-    // 5. On MSX, PC-8801, and Sharp X68000/X68030, perform a clean hard reset after all firmware,
-    //    multi-slot media, and CoW/SRAM overlays are mounted so sessions start cleanly from cycle 0.
+    // 5. On MSX, PC-8801, Sharp X68000/X68030, and PC-98, perform a clean hard reset after all
+    //    firmware, multi-slot media, and CoW/SRAM overlays are mounted so sessions start cleanly.
     if matches!(
         config.system,
-        SystemId::Msx | SystemId::Pc88 | SystemId::X68k
+        SystemId::Msx | SystemId::Pc88 | SystemId::X68k | SystemId::Pc98
     ) {
         machine.reset(ResetKind::Hard);
     }
@@ -3270,6 +3525,76 @@ pub fn build_pce_bench_smoke_rom() -> Vec<u8> {
     rom
 }
 
+/// Builds a clean-room Anex86 1.25 MB 2HD `.fdi` synthetic smoke disk used as a fallback by
+/// `wasmulator bench --system pc98` when no external `--media`/`--rom` path is supplied.
+///
+/// IPL-boots at `1FC0:0000`, configures 16-color analog palette + GRCG TDW fill across 4-plane
+/// GVRAM + TVRAM banner, unmasks VSync IRQ2, and runs a clean `STI; HLT` frame-sync loop.
+#[cfg(feature = "sys-pc98")]
+pub fn build_pc98_bench_smoke_fdi() -> Vec<u8> {
+    const HDR_SIZE: usize = 4096;
+    const FDD_DATA_SIZE: usize = 77 * 2 * 8 * 1024; // 1,261,568 B
+    let mut img = vec![0u8; HDR_SIZE + FDD_DATA_SIZE];
+
+    // Anex86 4096-byte header (LE u32 at 0x00..0x20)
+    let hdr_fields: [u32; 8] = [
+        0,                    // dummy
+        0x90,                 // fddtype (1.25 MB 2HD)
+        HDR_SIZE as u32,      // headersize
+        FDD_DATA_SIZE as u32, // fddsize
+        1024,                 // sectorsize
+        8,                    // sectors
+        2,                    // surfaces
+        77,                   // cylinders
+    ];
+    for (i, &v) in hdr_fields.iter().enumerate() {
+        img[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    // Position-independent 16-bit x86 IPL at C=0/H=0/R=1 (loaded at 1FC0:0000)
+    #[rustfmt::skip]
+    let ipl: &[u8] = &[
+        0xEB, 0x06, 0x90, 0x90, b'I', b'P', b'L', b'1', // JMP +6; NOP; NOP; "IPL1"
+        0xFA, 0xFC,                                     // CLI; CLD
+        0xB8, 0x00, 0x0A, 0xCD, 0x18,                   // MOV AX, 0x0A00; INT 18h (80x25)
+        0xB4, 0x0C, 0xCD, 0x18,                         // MOV AH, 0x0C; INT 18h (Text ON)
+        0xB4, 0x40, 0xCD, 0x18,                         // MOV AH, 0x40; INT 18h (Gfx ON)
+        0xB0, 0x01, 0xE6, 0x6A,                         // 16-color analog palette
+        0xB0, 0x05, 0xE6, 0xA8,                         // Palette idx 5
+        0xB0, 0x0E, 0xE6, 0xAA,                         // G = 14
+        0xB0, 0x02, 0xE6, 0xAC,                         // R = 2
+        0xB0, 0x0F, 0xE6, 0xAE,                         // B = 15
+        // GRCG TDW fill Color 5 (B=FF, R=00, G=FF, E=00) across top 200 scanlines of GVRAM
+        0xB0, 0x80, 0xE6, 0x7C,
+        0xB0, 0xFF, 0xE6, 0x7E,
+        0xB0, 0x00, 0xE6, 0x7E,
+        0xB0, 0xFF, 0xE6, 0x7E,
+        0xB0, 0x00, 0xE6, 0x7E,
+        0xB8, 0x00, 0xA8, 0x8E, 0xC0,                   // MOV AX, 0xA800; MOV ES, AX
+        0x31, 0xFF,                                     // XOR DI, DI
+        0xB9, 0x80, 0x3E,                               // MOV CX, 16000 (200 * 80)
+        0xF3, 0xAA,                                     // REP STOSB
+        0xB0, 0x00, 0xE6, 0x7C,                         // Disable GRCG
+        // Write "PC98" banner to TVRAM ($A0000) & visible white attrs ($A2000)
+        0xB8, 0x00, 0xA0, 0x8E, 0xC0,
+        0x26, 0xC7, 0x06, 0x00, 0x00, b'P', 0x00,
+        0x26, 0xC7, 0x06, 0x02, 0x00, b'C', 0x00,
+        0x26, 0xC7, 0x06, 0x04, 0x00, b'9', 0x00,
+        0x26, 0xC7, 0x06, 0x06, 0x00, b'8', 0x00,
+        0xB8, 0x00, 0xA2, 0x8E, 0xC0,
+        0x26, 0xC7, 0x06, 0x00, 0x00, 0xE1, 0x00,
+        0x26, 0xC7, 0x06, 0x02, 0x00, 0xE1, 0x00,
+        0x26, 0xC7, 0x06, 0x04, 0x00, 0xE1, 0x00,
+        0x26, 0xC7, 0x06, 0x06, 0x00, 0xE1, 0x00,
+        // Unmask VSync IRQ2 and enter clean HLT loop
+        0xB0, 0xFB, 0xE6, 0x02,
+        0xB0, 0x00, 0xE6, 0x64,
+        0xFB, 0xF4, 0xE6, 0x64, 0xEB, 0xFA,             // STI; HLT; OUT 0x64, AL; JMP -6
+    ];
+    img[HDR_SIZE..HDR_SIZE + ipl.len()].copy_from_slice(ipl);
+    img
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4136,6 +4461,7 @@ mod tests {
             (SystemId::Md, cfg!(feature = "sys-md"), "sys-md"),
             (SystemId::Sms, cfg!(feature = "sys-sms"), "sys-sms"),
             (SystemId::X68k, cfg!(feature = "sys-x68k"), "sys-x68k"),
+            (SystemId::Pc98, cfg!(feature = "sys-pc98"), "sys-pc98"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);
@@ -4446,6 +4772,112 @@ mod tests {
             &[String::from("010010:8:7A,1:000010:32:DEADBEEF")],
         )
         .unwrap();
+        assert_eq!(engine.table().entries().len(), 2);
+    }
+
+    #[cfg(feature = "sys-pc98")]
+    #[test]
+    fn pc98_factory_options_firmware_routing_and_smoke_fdi() {
+        let factory = DefaultMachineFactory;
+        for (raw_prof, exp_prof) in [
+            ("pc9801vm", Pc98Profile::Pc9801Vm),
+            ("pc9801vx", Pc98Profile::Pc9801Vx),
+            ("pc9821", Pc98Profile::Pc9821),
+        ] {
+            for (raw_snd, exp_snd) in [
+                ("auto", wasmulator_pc98::Pc98SoundBoard::Auto),
+                ("26k", wasmulator_pc98::Pc98SoundBoard::Board26k),
+                ("86", wasmulator_pc98::Pc98SoundBoard::Board86),
+                ("86-cs4231", wasmulator_pc98::Pc98SoundBoard::Board86Cs4231),
+            ] {
+                let mut cfg = MachineLaunchConfig::new(SystemId::Pc98, None);
+                cfg.profile = Some(raw_prof.to_string());
+                cfg.pc98_sound = Some(raw_snd.to_string());
+                cfg.pc98_scanlines = true;
+                let machine = factory.create(&cfg).unwrap();
+                assert_eq!(machine.descriptor().id, SystemId::Pc98);
+                let pc98 = machine.as_any().downcast_ref::<Pc98Machine>().unwrap();
+                assert_eq!(pc98.config().profile, exp_prof);
+                assert_eq!(pc98.config().sound_board, exp_snd);
+                assert!(pc98.config().scanlines_24k);
+            }
+        }
+
+        // Invalid profile & sound board rejected cleanly
+        let mut bad = MachineLaunchConfig::new(SystemId::Pc98, None);
+        bad.profile = Some(String::from("pc9899"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+        bad.profile = None;
+        bad.pc98_sound = Some(String::from("sb16"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // All 4 optional BYO firmware slots normalize cleanly
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pc98, "pc98-bios", Path::new("bios.rom")),
+            pc98_firmware_ids::BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pc98, "pc98-font", Path::new("font.rom")),
+            pc98_firmware_ids::FONT
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pc98, "pc98-sound", Path::new("sound.rom")),
+            pc98_firmware_ids::SOUND
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pc98, "pc98-itf", Path::new("itf.rom")),
+            pc98_firmware_ids::ITF
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pc98, "bios", Path::new("my_font.rom")),
+            pc98_firmware_ids::FONT
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pc98, "bios", Path::new("my_sound.rom")),
+            pc98_firmware_ids::SOUND
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Pc98, "bios", Path::new("my_itf.rom")),
+            pc98_firmware_ids::ITF
+        );
+
+        // Media slot routing
+        for fdd in ["boot.fdi", "boot.d88", "boot.hdm", "boot.nfd", "boot.xdf"] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::Pc98, Path::new(fdd)),
+                pc98_media_slots::FDD0
+            );
+        }
+        for hdd in ["drive.hdi", "drive.nhd", "drive.thd"] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::Pc98, Path::new(hdd)),
+                pc98_media_slots::HDD0
+            );
+        }
+        for cd in ["disc.cue", "disc.iso", "disc.chd"] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::Pc98, Path::new(cd)),
+                pc98_media_slots::CDROM
+            );
+        }
+
+        // Diskless PC-98 stays cleanly diskless (boots HLE BIOS Kanji welcome screen)
+        let empty_cfg = MachineLaunchConfig::new(SystemId::Pc98, None);
+        let mut machine = factory.create(&empty_cfg).unwrap();
+        mount_launch_assets(&mut *machine, &empty_cfg).unwrap();
+        let pc98 = machine.as_any().downcast_ref::<Pc98Machine>().unwrap();
+        assert!(!pc98.bus().storage.fdc.is_disk_mounted(0));
+        assert!(pc98.bus().storage.hdd0.is_none());
+
+        // Raw RAM cheats parse cleanly on SystemId::Pc98
+        let engine =
+            parse_cheat_specs(SystemId::Pc98, &[String::from("1000:8:AB,0:1004:16:1234")]).unwrap();
         assert_eq!(engine.table().entries().len(), 2);
     }
 }

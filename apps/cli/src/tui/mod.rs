@@ -24,8 +24,8 @@ use crate::cli::{
 };
 use crate::error::CliError;
 use crate::factory::{
-    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
-    MachineLaunchConfig,
+    flush_pc98_persistent_media, flush_x68k_persistent_save, mount_launch_assets,
+    parse_cheat_specs, MachineFactory, MachineLaunchConfig,
 };
 use crate::tui::graphics::{
     detect_protocol, encode_kitty_rgba, encode_sixel_rgba, kitty_clear_sequence,
@@ -101,6 +101,15 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         extra_media_slots.push((2, mc1.clone()));
     }
     if let Some(hdd) = args.hdd.as_ref() {
+        if !matches!(
+            system,
+            wasmulator_core_api::SystemId::X68k | wasmulator_core_api::SystemId::Pc98
+        ) {
+            return Err(CliError::InvalidArgument(format!(
+                "--hdd '{}' is only supported for '--system x68k' or '--system pc98'",
+                hdd.display()
+            )));
+        }
         if extra_media_slots.iter().any(|&(s, _)| s == 2) {
             return Err(CliError::InvalidArgument(format!(
                 "media slot 2 specified multiple times (conflict with --hdd '{}')",
@@ -114,7 +123,11 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         media_path,
         extra_media_slots,
         bios_slots: parse_firmware_specs(&args.bios, &args.firmware),
-        profile: args.profile.clone(),
+        profile: if system == wasmulator_core_api::SystemId::Pc98 {
+            args.pc98_profile.clone().or_else(|| args.profile.clone())
+        } else {
+            args.profile.clone()
+        },
         region: args.region.clone(),
         mapper: args.mapper.clone(),
         msx_audio: args.msx_audio,
@@ -165,6 +178,10 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         } else {
             None
         },
+        pc98_sound: args.pc98_sound.clone(),
+        pc98_scanlines: args.pc98_scanlines,
+        pc98_disk_index: args.pc98_disk_index,
+        pc98_disk2_index: args.pc98_disk2_index,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -193,6 +210,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("sms-synthetic-smoke.sms")
             } else if system == wasmulator_core_api::SystemId::X68k {
                 String::from("x68k-hle-standby")
+            } else if system == wasmulator_core_api::SystemId::Pc98 {
+                String::from("pc98-hle-bios")
             } else {
                 system.as_str().to_string()
             }
@@ -201,6 +220,7 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
     let mut app = TuiApp::new(machine, media_name, protocol, enable_audio, cheats)?;
     run_tui_loop(&mut app)?;
     flush_x68k_persistent_save(&mut *app.machine, &config)?;
+    flush_pc98_persistent_media(&mut *app.machine, &config)?;
     app.machine.flush_persistent_storage()?;
     Ok(())
 }

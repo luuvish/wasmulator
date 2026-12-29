@@ -570,6 +570,59 @@ jobs:
                       "python3 tools/x68k-open-tests/generate.py --verify",
                   ],
               },
+              {
+                  "id": "pc98",
+                  "label": "PC-9801 / PC-9821",
+                  "crate": "wasmulator-pc98",
+                  "crate_path": "crates/systems/sys-pc98",
+                  "feature": "sys-pc98",
+                  "wasm_name": "wasmulator-pc98.wasm",
+                  "wasm_artifact": "wasmulator-pc98-wasm",
+                  "max_gzip_bytes": 1782579,
+                  "suite_manifest": "tests/suites/pc98.toml",
+                  "bench_media": "local/test-suites/pc98/open-tests/pc98-grcg-egc-16col.fdi",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 56.42,
+                  "min_realtime_x": 5,
+                  # No external fetch-suites.toml entries for pc98 yet (sandbox is offline;
+                  # SingleStepTests/8088..80386 can be pinned online via fetch-suites.py --print-sha256).
+                  # Clean-room open test disks are generated deterministically in pre_test_commands.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-x86",
+                      "wasmulator-runtime-jit",
+                      "wasmulator-sound-opn",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-jis-font",
+                      "wasmulator-cdrom-drive",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-x86",
+                      "crates/runtime-jit",
+                      "crates/chips/sound-opn",
+                      "crates/chips/fdc-disk",
+                      "crates/chips/jis-font",
+                      "crates/chips/cdrom-drive",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-x86",
+                      "wasmulator-runtime-jit",
+                      "wasmulator-sound-opn",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-jis-font",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-pc98",
+                  ],
+                  "test_env": {
+                      "WASMULATOR_X86_SST_DIR": "single-step-x86",
+                  },
+                  "pre_test_commands": [
+                      "python3 tools/pc98-open-tests/generate_pc98_tests.py",
+                      "python3 tools/pc98-open-tests/generate_pc98_tests.py --verify",
+                  ],
+              },
           ]
 
           SHARED_EXACT = {
@@ -716,6 +769,7 @@ jobs:
           python3 -m unittest discover -s tools/msx-open-wavebank -p "test_*.py" -v
           python3 -m unittest discover -s tools/pc88-open-tests -p "test_*.py" -v
           python3 -m unittest discover -s tools/x68k-open-tests -p "test_*.py" -v
+          python3 -m unittest discover -s tools/pc98-open-tests -p "test_*.py" -v
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
