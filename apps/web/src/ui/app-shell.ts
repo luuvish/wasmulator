@@ -535,7 +535,7 @@ export class WasmulatorApp {
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
         <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP) belong to their respective owners.</span>
       </footer>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.nds,.srl,.iso,.cso,.pbp,.elf,.prx" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.iso,.cso,.pbp,.elf,.prx" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -1076,7 +1076,7 @@ export class WasmulatorApp {
       );
       return;
     }
-    const baseStem = (this.currentMediaName ?? "snes-save").replace(/\.(sfc|smc)$/i, "");
+    const baseStem = (this.currentMediaName ?? "snes-save").replace(/\.(sfc|smc|fig|swc)$/i, "");
     const name =
       slotInfo?.name ??
       (isSnesSram ? `${baseStem}.srm` : `msx-slot${slotId}.dsk`);
@@ -1200,7 +1200,7 @@ export class WasmulatorApp {
       if (savedBattery) {
         this.workerClient?.loadBattery(savedBattery);
         if (this.systemSlug === "snes") {
-          const sramName = `${file.name.replace(/\.(sfc|smc)$/i, "")}.srm`;
+          const sramName = `${file.name.replace(/\.(sfc|smc|fig|swc)$/i, "")}.srm`;
           this.mountedSlots.set(SNES_MEDIA_SLOT.SRAM, {
             slotId: SNES_MEDIA_SLOT.SRAM,
             name: sramName,
@@ -1729,7 +1729,7 @@ export class WasmulatorApp {
         if (this.systemSlug === "msx") {
           promptEl.textContent = "Drop a .rom / .dsk / .cas file here or click Open ROM";
         } else if (this.systemSlug === "snes") {
-          promptEl.textContent = "Drop a .sfc / .smc ROM here or click Open ROM";
+          promptEl.textContent = "Drop a .sfc / .smc / .fig / .swc ROM here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;

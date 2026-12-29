@@ -389,7 +389,7 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
           {
             slotId: SNES_MEDIA_SLOT.CARTRIDGE,
             label: "Cartridge",
-            extensions: [".sfc", ".smc"],
+            extensions: [".sfc", ".smc", ".fig", ".swc"],
             writable: false,
             required: true,
             hotSwappable: false,
