@@ -63,7 +63,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phase 5 (`psp`) or Phases 6-15 requires adding only one entry here.
+          # Adding Phases 6-15 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -219,6 +219,42 @@ jobs:
                       "WASMULATOR_ARM_TESTS_DIR": "single-step-arm7tdmi/v1",
                       "WASMULATOR_JSMOLKA_ARM7_DIR": "nds/jsmolka-arm7",
                   },
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "psp",
+                  "label": "PSP",
+                  "crate": "wasmulator-psp",
+                  "crate_path": "crates/systems/sys-psp",
+                  "feature": "sys-psp",
+                  "wasm_name": "wasmulator-psp.wasm",
+                  "wasm_artifact": "wasmulator-psp-wasm",
+                  "max_gzip_bytes": 1572864,
+                  "suite_manifest": "tests/suites/psp.toml",
+                  "bench_media": "local/test-suites/psp/graphicsdemo/EBOOT.PBP",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 60000.0 / 1001.0,
+                  "min_realtime_x": 3,
+                  "fetch_system": "psp",
+                  "chip_crates": [
+                      "wasmulator-cpu-mips-allegrex",
+                      "wasmulator-sound-psp",
+                      "wasmulator-psp-ge",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-mips-allegrex",
+                      "crates/chips/sound-psp",
+                      "crates/chips/psp-ge",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-mips-allegrex",
+                      "wasmulator-sound-psp",
+                      "wasmulator-psp-ge",
+                      "wasmulator-psp",
+                  ],
+                  "test_env": {},
                   "pre_test_commands": [],
               },
           ]

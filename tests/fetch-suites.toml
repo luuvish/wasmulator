@@ -2216,3 +2216,102 @@ expected_files = [
   "polyrastertest.nds",
 ]
 sha256 = "56f6a80d526808dd7afeb888e3cf5408f1c4e5beb03fe0d92be79a5583c6a6ba"
+
+# =============================================================================
+# Phase 5 — PSP Open Test Suites (Unencrypted PSPSDK EBOOT.PBP — Zero Kirk Keys)
+# =============================================================================
+#
+# Note: Tier 1 CPU/VFPU/HLE/GE/Audio tests (Allegrex MIPS32 R2 + FPU + VFPU,
+# Stage 1 IR / Stage 2 WASM-JIT, GE/GU SHADER_PSP_GU & Virtual EDRAM RTT,
+# SasCore/sceAudio/MP3/ATRAC3+, clean-room HLE sce* kernel + loopback net stub)
+# run via clean-room in-repo MIT unit & integration suites in
+# `wasmulator-cpu-mips-allegrex`, `wasmulator-sound-psp`, `wasmulator-psp-ge`,
+# and `wasmulator-psp`.
+#
+# Tier 2: Open-Source PSP Homebrew, GU 3D / RTT & User-Mode Hardware Benchmarks
+# Every pinned EBOOT.PBP starts with `\x00PBP` and embeds an unencrypted
+# `\x7FELF` (`ET_EXEC`) executable (zero `~PSP` encryption, zero Kirk keys).
+# =============================================================================
+
+[[suites]]
+id = "psp-graphicsdemo"
+system = "psp"
+tier = 2
+description = "chriopter/psp-graphicsdemo v0.1.4 open-source PSP GU 3D & render-to-texture showcase EBOOT.PBP (13 scenes adapted from PSPSDK GU samples)"
+upstream_repo = "https://github.com/chriopter/psp-graphicsdemo"
+license = "BSD-3-Clause"
+license_url = "https://github.com/chriopter/psp-graphicsdemo/blob/v0.1.4/LICENSE"
+attribution = "chriopter and pspdev / PSPSDK GU sample contributors"
+
+[[suites.assets]]
+id = "chriopter-psp-graphicsdemo-v0.1.4"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/chriopter/psp-graphicsdemo/releases/download/v0.1.4/psp-graphicsdemo.zip"
+dest = "psp/graphicsdemo"
+strip_components = 3
+extract_prefixes = [
+  "EBOOT.PBP",
+]
+expected_files = [
+  "EBOOT.PBP",
+]
+sha256 = "d9867c8ef08dde4013448d9cfed4096be5fcb421347d38aa3ef3c88cde9c95a6"
+
+[[suites]]
+id = "psp-pspbench"
+system = "psp"
+tier = 2
+description = "SandstoneDev/PSPBench v1.5 user-mode PSP hardware, GE, Memory Stick, and memory-map benchmark EBOOT.PBP suite (user-mode sub-apps only)"
+upstream_repo = "https://github.com/SandstoneDev/PSPBench"
+license = "MIT"
+license_url = "https://github.com/SandstoneDev/PSPBench/blob/v1.5/LICENSE"
+attribution = "SandstoneDev"
+
+[[suites.assets]]
+id = "sandstonedev-pspbench-v1.5"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/SandstoneDev/PSPBench/releases/download/v1.5/PSPBench-1.5.zip"
+dest = "psp/pspbench"
+strip_components = 2
+extract_prefixes = [
+  "GEBENCH/EBOOT.PBP",
+  "MEMBENCH/EBOOT.PBP",
+  "MSBENCH/EBOOT.PBP",
+  "MEMMAP/EBOOT.PBP",
+  "GESAMPV/EBOOT.PBP",
+]
+expected_files = [
+  "GEBENCH/EBOOT.PBP",
+  "MEMBENCH/EBOOT.PBP",
+  "MSBENCH/EBOOT.PBP",
+  "MEMMAP/EBOOT.PBP",
+  "GESAMPV/EBOOT.PBP",
+]
+sha256 = "6a7b94c0190c46116f41326b3a41045abe9aaa713de91e24ec40dcb6e2a54f17"
+
+[[suites]]
+id = "psp-pspdx-demo"
+system = "psp"
+tier = 2
+description = "chriopter/pspdx-demo v0.1.2 minimal PSPSDK C boot, display, and clean-room HLE syscall smoke EBOOT.PBP"
+upstream_repo = "https://github.com/chriopter/pspdx-demo"
+license = "MIT"
+license_url = "https://github.com/chriopter/pspdx-demo/blob/v0.1.2/LICENSE"
+attribution = "chriopter"
+
+[[suites.assets]]
+id = "chriopter-pspdx-demo-v0.1.2"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/chriopter/pspdx-demo/releases/download/v0.1.2/pspdx-demo.zip"
+dest = "psp/pspdx-demo"
+strip_components = 3
+extract_prefixes = [
+  "EBOOT.PBP",
+]
+expected_files = [
+  "EBOOT.PBP",
+]
+sha256 = "cb5737fbf5aae1fcbcfcdbc7dcc85d761559d4c21a83b8366d39c227598273e4"
