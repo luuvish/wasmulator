@@ -64,7 +64,7 @@ class FetchSuitesTests(unittest.TestCase):
                     for rel in asset.get("expected_files", []):
                         all_dests.add(f"{prefix}/{rel}")
 
-        # Verify expected Phase 1 NES, Phase 2 MSX, Phase 5 PSP, Phase 6 GBA, and Phase 7 GB/GBC suites are declared.
+        # Verify expected Phase 1 NES, Phase 2 MSX, Phase 5 PSP, Phase 6 GBA, Phase 7 GB/GBC, and Phase 9 PCE suites are declared.
         for required_suite in (
             "single-step-65x02-nes",
             "nes-nestest",
@@ -84,6 +84,15 @@ class FetchSuitesTests(unittest.TestCase):
             "gb-samesuite",
             "gb-dmg-acid2",
             "gb-cgb-acid2",
+            "single-step-65x02-wdc65c02",
+            "single-step-huc6280",
+            "pce-vdc-tests",
+            "pce-sgx-tests",
+            "pce-soundtest",
+            "pce-mouse-test",
+            "pce-joypad-tester",
+            "pce-cd-seek",
+            "pce-keyboard-test",
         ):
             self.assertIn(required_suite, suite_ids)
 
@@ -295,6 +304,57 @@ class FetchSuitesTests(unittest.TestCase):
             "gb-cgb-acid2",
         ):
             self.assertIn(expected_suite, gb_suites_covered)
+
+        # Cross-validate tests/suites/pce.toml against tests/fetch-suites.toml.
+        pce_suite_path = repo_root / "tests" / "suites" / "pce.toml"
+        self.assertTrue(pce_suite_path.is_file())
+        pce_suite_text = pce_suite_path.read_text(encoding="utf-8")
+        pce_suite = fetch_suites.loads_toml(pce_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(pce_suite_text), pce_suite)
+        self.assertEqual(pce_suite["schema_version"], 1)
+        self.assertEqual(pce_suite["system"], "pce")
+        self.assertEqual(pce_suite["asset_root"], "local/test-suites")
+        self.assertEqual(pce_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_pce_profiles = {"pce", "supergrafx", "cdrom2"}
+        pce_det = pce_suite["determinism"]
+        self.assertIn(pce_det["profile"], valid_pce_profiles)
+        self.assertEqual(pce_det["total_frames"], 120)
+        self.assertEqual(pce_det["save_state_split_frame"], 60)
+        self.assertEqual(pce_det["rewind_frames"], 30)
+        self.assertIn(
+            pce_det["smoke_rom"],
+            all_dests,
+            f"PCE determinism smoke_rom references unprocured asset {pce_det['smoke_rom']}",
+        )
+
+        pce_suites_covered: set[str] = set()
+        seen_pce_case_names: set[str] = set()
+        for case in pce_suite["cases"]:
+            self.assertNotIn(case["name"], seen_pce_case_names)
+            seen_pce_case_names.add(case["name"])
+            self.assertIn(case["suite"], suite_ids)
+            self.assertEqual(suites_by_id[case["suite"]]["system"], "pce")
+            self.assertIn(suites_by_id[case["suite"]]["license"], fetch_suites.ALLOWED_LICENSES)
+            pce_suites_covered.add(case["suite"])
+            if "profile" in case:
+                self.assertIn(case["profile"], valid_pce_profiles)
+            self.assertIn(
+                case["rom"],
+                all_dests,
+                f"PCE test case {case['name']} references unprocured ROM {case['rom']}",
+            )
+            self.assertIn(case["pass"]["kind"], valid_pass_kinds)
+        for expected_suite in (
+            "pce-vdc-tests",
+            "pce-sgx-tests",
+            "pce-soundtest",
+            "pce-mouse-test",
+            "pce-joypad-tester",
+            "pce-cd-seek",
+            "pce-keyboard-test",
+        ):
+            self.assertIn(expected_suite, pce_suites_covered)
 
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:

@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: MIT
+# Declarative open-source PC Engine / SuperGrafx / CD-ROM² verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/pce.toml [--filter <name>]
+#
+# All open-source PC Engine / SuperGrafx / CD-ROM² test ROMs, disc images, and
+# SingleStepTests CPU vector suites are procured on demand into git-ignored
+# `local/test-suites/pce/` via:
+#   python3 tools/test-fetch/fetch-suites.py --system pce
+# Zero ROMs, disc images, commercial binaries, or proprietary System Card BIOS
+# images are committed to Git.
+#
+# Note:
+# - Tier 1 CPU verification (`SingleStepTests/65x02` `wdc65c02/v1` and
+#   `SingleStepTests/huc6280` `v1`, both MIT) runs via:
+#     cargo test -p wasmulator-cpu-huc6280 --release
+# - Every Tier 2 suite below is strictly MIT-licensed (copyleft suites such as
+#   240p Test Suite and unlicensed ROM packs without explicit permissive grants
+#   are intentionally excluded).
+# - CD-ROM² homebrew suites (`pce-mouse-test-cdrom2`, `pce-cd-seek-cdrom2`)
+#   target the clean-room HLE CD boot stub (or optional local BYO System Card).
+# - `expected_hash = ""` runs smoke execution and framebuffer presentation checks
+#   until calibrated golden `xxhash64` digests are frozen against `sys-pce`.
+
+schema_version = 1
+system = "pce"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated determinism invariants (docs/architecture/04-verification-and-oracle.md Section 5):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism: run(N), rewind(K), replay(K) == identical state/frame/audio
+# Note: `smoke_movie = ""` uses neutral InputFrames until a PCE WMOV v2 movie
+# (`tests/movies/pce-smoke.wmov.jsonl`) is added during engine integration.
+[determinism]
+profile = "pce"
+region = "ntsc"
+smoke_rom = "pce/vdc-tests/pce_test.pce"
+smoke_movie = ""
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. yhzmr442 PC Engine VDC / RCR / DMA / 512px VCE / PSG Test ROMs (MIT)
+# =============================================================================
+
+[[cases]]
+name = "yhzmr-pce-test-vdc-dma"
+suite = "pce-vdc-tests"
+category = "vdc"
+profile = "pce"
+rom = "pce/vdc-tests/pce_test.pce"
+region = "ntsc"
+frames = 120
+required = true
+description = "yhzmr442 MIT PC Engine HuC6270 VDC dual tilemap, SATB sprites, and VRAM DMA test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "yhzmr-pce-test2-vdc-sprites"
+suite = "pce-vdc-tests"
+category = "vdc"
+profile = "pce"
+rom = "pce/vdc-tests/pce_test2.pce"
+region = "ntsc"
+frames = 120
+required = true
+description = "yhzmr442 MIT PC Engine HuC6270 VDC scrolling tilemap, SATB sprites, and VRAM DMA test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "yhzmr-pce-test3-vdc-bg"
+suite = "pce-vdc-tests"
+category = "vdc"
+profile = "pce"
+rom = "pce/vdc-tests/pce_test3.pce"
+region = "ntsc"
+frames = 120
+required = true
+description = "yhzmr442 MIT PC Engine HuC6270 VDC double-buffered background and VRAM DMA test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "yhzmr-512px-rcr-psg"
+suite = "pce-vdc-tests"
+category = "vdc"
+profile = "pce"
+rom = "pce/vdc-tests/512_resolution_test3.pce"
+region = "ntsc"
+frames = 180
+required = true
+description = "yhzmr442 MIT PC Engine 512px (10.74 MHz VCE dot-clock), RCR raster line compare, VRAM DMA, and PSG wavetable/DDA test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. yhzmr442 SuperGrafx Dual-VDC / HuC6202 VPC / DMA Test ROMs (MIT)
+# =============================================================================
+
+[[cases]]
+name = "yhzmr-sgx-dma-test"
+suite = "pce-sgx-tests"
+category = "sgx"
+profile = "supergrafx"
+rom = "pce/sgx-tests/sg_dma_test.pce"
+region = "ntsc"
+frames = 180
+required = true
+description = "yhzmr442 MIT SuperGrafx dual HuC6270 VDC (VDC1+VDC2), HuC6202 VPC, and DMA test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "yhzmr-sgx-dual-vdc-1"
+suite = "pce-sgx-tests"
+category = "sgx"
+profile = "supergrafx"
+rom = "pce/sgx-tests/sg_test.pce"
+region = "ntsc"
+frames = 180
+required = true
+description = "yhzmr442 MIT SuperGrafx dual-VDC + HuC6202 VPC priority compositing, VRAM DMA, and sprite test 1"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "yhzmr-sgx-dual-vdc-2"
+suite = "pce-sgx-tests"
+category = "sgx"
+profile = "supergrafx"
+rom = "pce/sgx-tests/sg_test2.pce"
+region = "ntsc"
+frames = 180
+required = true
+description = "yhzmr442 MIT SuperGrafx dual-VDC + HuC6202 VPC window compositing test 2"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "yhzmr-sgx-dual-vdc-3"
+suite = "pce-sgx-tests"
+category = "sgx"
+profile = "supergrafx"
+rom = "pce/sgx-tests/sg_test3.pce"
+region = "ntsc"
+frames = 180
+required = true
+description = "yhzmr442 MIT SuperGrafx dual-VDC + HuC6202 VPC high-density sprite compositing test 3"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "yhzmr-sgx-dual-vdc-4"
+suite = "pce-sgx-tests"
+category = "sgx"
+profile = "supergrafx"
+rom = "pce/sgx-tests/sg_test4.pce"
+region = "ntsc"
+frames = 180
+required = true
+description = "yhzmr442 MIT SuperGrafx dual-VDC + HuC6202 VPC compositing test 4"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 3. David Shadoff PCE_Soundtest — 6-Channel PSG Wavetable Hardware Test (MIT)
+# =============================================================================
+
+[[cases]]
+name = "pce-soundtest-psg-beep"
+suite = "pce-soundtest"
+category = "psg"
+profile = "pce"
+rom = "pce/soundtest/beep.pce"
+region = "ntsc"
+frames = 120
+required = true
+description = "David Shadoff PCE_Soundtest HuC6280/HuC6280A 6-channel PSG wavetable, balance, volume, and DC-offset test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 4. Input / Controller / 6-Button Pad / Multitap / Mouse / Keyboard Suites (MIT)
+# =============================================================================
+
+[[cases]]
+name = "pce-mouse-test-hucard"
+suite = "pce-mouse-test"
+category = "io"
+profile = "pce"
+rom = "pce/mouse-test/pce_mouse.pce"
+region = "ntsc"
+frames = 120
+required = true
+description = "David Shadoff PCE_Mouse_Test HuCard 2-button, 6-button, 5P multitap, and mouse probe ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "pce-joypad-tester-hucard"
+suite = "pce-joypad-tester"
+category = "io"
+profile = "pce"
+rom = "pce/joypad-tester/joypad_tester_v1.0.0.pce"
+region = "ntsc"
+frames = 120
+required = true
+description = "joypad-ai/joypad-tester pce-v1.0.0 2-button, 6-button Avenue Pad 6, 5P multitap, and mouse test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "pce-keyboard-test-hucard"
+suite = "pce-keyboard-test"
+category = "io"
+profile = "pce"
+rom = "pce/keyboard-test/testkb.pce"
+region = "ntsc"
+frames = 120
+required = true
+description = "David Shadoff PCE_Keyboard HuCard VDC text display and peripheral keyboard probe ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 5. Open-Source CD-ROM² Homebrew Test Discs (MIT, Mode 1/2048 .cue/.iso)
+# =============================================================================
+
+[[cases]]
+name = "pce-mouse-test-cdrom2"
+suite = "pce-mouse-test"
+category = "cdrom"
+profile = "cdrom2"
+rom = "pce/mouse-test/cd/pce_mouse.cue"
+region = "ntsc"
+frames = 240
+required = true
+description = "David Shadoff PCE_Mouse_Test self-contained CD-ROM² Mode 1/2048 homebrew boot and I/O probe disc"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "pce-cd-seek-cdrom2"
+suite = "pce-cd-seek"
+category = "cdrom"
+profile = "cdrom2"
+rom = "pce/cd-seek/Seektest2.cue"
+region = "ntsc"
+frames = 240
+required = true
+description = "David Shadoff PCECD_seek open-source CD-ROM² Mode 1/2048 homebrew seek-timing test disc"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
