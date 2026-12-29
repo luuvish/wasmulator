@@ -4,7 +4,12 @@
 // deadzone slider, virtual pad toggle, MSX KeyboardMatrix layout selector (Intl / JIS /
 // Korean 2-bulsik) + keyboard-capture toggle, and relative Mouse Pointer Lock controls.
 
-import type { KeyboardLayoutId, SnesMousePort, SystemDescriptor } from "../../abi/types.js";
+import type {
+  KeyboardLayoutId,
+  PsxControllerMode,
+  SnesMousePort,
+  SystemDescriptor,
+} from "../../abi/types.js";
 import {
   getMsxLayoutDisplayName,
   getMsxLayoutHint,
@@ -18,6 +23,7 @@ export interface InputMapperExtraState {
   readonly keyboardCaptured?: boolean;
   readonly pointerLocked?: boolean;
   readonly snesMousePort?: SnesMousePort;
+  readonly psxControllerMode?: PsxControllerMode;
   readonly liveMicActive?: boolean;
   readonly syntheticBlowActive?: boolean;
   readonly lidClosed?: boolean;
@@ -32,6 +38,7 @@ export class WmulInputMapperElement extends HTMLElement {
   private keyboardCaptured = false;
   private pointerLocked = false;
   private snesMousePort: SnesMousePort = -1;
+  private psxControllerMode: PsxControllerMode = "dualshock";
   private liveMicActive = false;
   private syntheticBlowActive = false;
   private lidClosed = false;
@@ -54,6 +61,7 @@ export class WmulInputMapperElement extends HTMLElement {
       if (extra.keyboardCaptured !== undefined) this.keyboardCaptured = extra.keyboardCaptured;
       if (extra.pointerLocked !== undefined) this.pointerLocked = extra.pointerLocked;
       if (extra.snesMousePort !== undefined) this.snesMousePort = extra.snesMousePort;
+      if (extra.psxControllerMode !== undefined) this.psxControllerMode = extra.psxControllerMode;
       if (extra.liveMicActive !== undefined) this.liveMicActive = extra.liveMicActive;
       if (extra.syntheticBlowActive !== undefined) this.syntheticBlowActive = extra.syntheticBlowActive;
       if (extra.lidClosed !== undefined) this.lidClosed = extra.lidClosed;
@@ -266,6 +274,23 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isPsx = this.descriptor?.slug === "psx";
+    const psxControlsHtml = isPsx
+      ? `
+          <div class="wmul-port-card" data-el="psx-controls-card">
+            <h4>PSX 4P DualShock &amp; Rumble</h4>
+            <div class="wmul-field">
+              <label for="wmul-input-psx-ctrl-mode">Controller Mode</label>
+              <select id="wmul-input-psx-ctrl-mode" class="wmul-select" data-el="input-psx-ctrl-mode">
+                <option value="dualshock" ${this.psxControllerMode === "dualshock" ? "selected" : ""}>DualShock (Dual Analog LX/LY/RX/RY + Rumble)</option>
+                <option value="digital" ${this.psxControllerMode === "digital" ? "selected" : ""}>Digital Pad (Classic)</option>
+              </select>
+            </div>
+            <p class="wmul-hint">Supports up to 4P Multitap DualShock controllers (D-Pad, N/S/E/W, L1/L2/L3, R1/R2/R3, Dual Analog) with dual-motor haptic Rumble via Web Gamepad API.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -322,6 +347,7 @@ export class WmulInputMapperElement extends HTMLElement {
         ${mouseHtml}
         ${ndsControlsHtml}
         ${gbControlsHtml}
+        ${psxControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -341,6 +367,12 @@ export class WmulInputMapperElement extends HTMLElement {
       const port: SnesMousePort = raw === 0 || raw === 1 ? raw : -1;
       this.snesMousePort = port;
       this.emit("wmul:snes-mouse-port-change", { port });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="input-psx-ctrl-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as PsxControllerMode;
+      this.psxControllerMode = mode;
+      this.emit("wmul:psx-controller-mode-change", { mode });
     });
 
     this.querySelector<HTMLButtonElement>('[data-el="mouse-lock-btn"]')?.addEventListener("click", () => {

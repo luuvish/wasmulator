@@ -92,11 +92,12 @@ export interface RenderBackend {
   dispose(): void;
 }
 
-// Forward-compatible 3D pipeline IDs (Phase 4 NDS GX / Phase 5 PSP GU)
+// Forward-compatible 3D pipeline IDs (Phase 4 NDS GX / Phase 5 PSP GU / Phase 8 PSX GPU)
 export const enum ShaderPipelineId {
   Present2D = 0,
   Nds3D = 1,
   PspGu = 2,
+  Psx3d = 3,
 }
 
 export interface GpuCommandBatchHeader {

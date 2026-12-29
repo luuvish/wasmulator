@@ -171,6 +171,15 @@ export function createCalibrationForSystem(
         lcdColorCorrection: true,
         ...overrides,
       };
+    case "psx":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        deinterlace: "weave",
+        ...overrides,
+      };
     case "nes":
     default:
       return { ...base, ...overrides };

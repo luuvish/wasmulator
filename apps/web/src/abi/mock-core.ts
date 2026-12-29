@@ -8,17 +8,20 @@ import {
   resolveGbDmgPalette,
 } from "../renderer/calibration.js";
 import {
+  createBlankPsxMemoryCard,
   createDefaultGbMbc3Rtc,
   inspectGbCartridgeHeader,
   packGbBatteryAndRtc,
   unpackGbBatteryAndRtc,
   validateGbBootRomBytes,
+  validatePsxBiosBytes,
 } from "../storage/opfs-store.js";
 import {
   CAPTURE_RTT_FLAG,
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
   createDefaultPspGuSlot0,
+  createDefaultPsx3dSlot0,
   GpuCommandStreamBuilder,
   GpuIndexFormat,
   GpuPrimitiveTopology,
@@ -30,6 +33,8 @@ import {
   packNds3dVertexAttr,
   packPspGuUniformSlot0,
   packPspGuVertexAttr,
+  packPsx3dUniformSlot0,
+  packPsx3dVertexAttr,
   PSP_ALPHA_FUNC,
   PSP_GU_BASE_HEIGHT,
   PSP_GU_BASE_WIDTH,
@@ -37,9 +42,20 @@ import {
   PSP_GU_VERTEX_STRIDE_BYTES,
   PSP_TEX_FLAG,
   PSP_TEX_FUNC,
+  PSX_3D_BASE_HEIGHT,
+  PSX_3D_BASE_WIDTH,
+  PSX_3D_FLAG_BIT,
+  PSX_3D_MAX_HEIGHT,
+  PSX_3D_MAX_WIDTH,
+  PSX_3D_VERTEX_STRIDE_BYTES,
+  PSX_BLEND_MODE,
+  PSX_TEX_DEPTH,
+  PSX_TEX_FLAG,
 } from "../renderer/gpu-command-decoder.js";
 import { ShaderPipelineId } from "../renderer/types.js";
+import { PsxGameSharkDecoder } from "./cheats.js";
 import {
+  AXIS_INDEX,
   createEmptyInputFrame,
   MIC_FLAG,
   PAD_BIT,
@@ -51,6 +67,7 @@ import {
   createZeroRumbleState,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_PSX_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   GB_BOOT_ROM_SIZE_BYTES,
   GB_DISPLAY_HEIGHT,
@@ -67,6 +84,10 @@ import {
   NDS_MEDIA_SLOT,
   PSP_FPS,
   PSP_MEDIA_SLOT,
+  PSX_BIOS_SIZE_BYTES,
+  PSX_MEDIA_SLOT,
+  PSX_NTSC_FPS,
+  PSX_PAL_FPS,
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
@@ -91,6 +112,9 @@ import {
   type Psp3dScale,
   type PspUtilityDialogRequest,
   type PspUtilityDialogResponse,
+  type PsxControllerMode,
+  type PsxRegion,
+  type PsxVideoOptions,
   type ResetKind,
   type RumbleState,
   type SnesMousePort,
@@ -835,6 +859,93 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 1,
       };
+    case "psx":
+      return {
+        id: SystemId.Psx,
+        slug: "psx",
+        displayName: "PSX",
+        nativeFpsNum: PSX_NTSC_FPS.num,
+        nativeFpsDen: PSX_NTSC_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "CRT Display",
+            maxWidth: PSX_3D_MAX_WIDTH,
+            maxHeight: PSX_3D_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [0, 1, 2, 3].map((portId) => ({
+          portId,
+          label: `Player ${portId + 1} DualShock`,
+          device: {
+            kind: "gamepad" as const,
+            buttons: [
+              "UP",
+              "DOWN",
+              "LEFT",
+              "RIGHT",
+              "N",
+              "S",
+              "E",
+              "W",
+              "L1",
+              "R1",
+              "L2",
+              "R2",
+              "L3",
+              "R3",
+              "SELECT",
+              "START",
+            ],
+            axes: ["LX", "LY", "RX", "RY"],
+          },
+        })),
+        mediaSlots: [
+          {
+            slotId: PSX_MEDIA_SLOT.DISC,
+            label: "CD-ROM Disc / PS-X EXE",
+            extensions: [".cue", ".chd", ".iso", ".bin", ".psexe", ".psx", ".m3u"],
+            writable: false,
+            required: true,
+            hotSwappable: true,
+          },
+          {
+            slotId: PSX_MEDIA_SLOT.MC0,
+            label: "Memory Card 1 (mc0 · 128 KiB)",
+            extensions: [".mcr", ".mcd", ".mc0"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: PSX_MEDIA_SLOT.MC1,
+            label: "Memory Card 2 (mc1 · 128 KiB)",
+            extensions: [".mcr", ".mcd", ".mc1"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "psx-bios",
+            label: "PSX BIOS (Optional BYO · 512 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: PSX_BIOS_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: true,
+        supportsSaveState: true,
+        defaultRewindStride: 6,
+      };
   }
 }
 
@@ -914,6 +1025,14 @@ export class MockCore implements CoreInstance {
   private gbCartHeader: GbCartridgeHeaderInfo | null = null;
   private gbRtcState: GbMbc3RtcState | null = null;
   private gbMbc5RumbleActive = false;
+  private psxRegion: PsxRegion = "auto";
+  private psxVideoOptions: PsxVideoOptions = { ...DEFAULT_PSX_VIDEO_OPTIONS };
+  private psxControllerMode: PsxControllerMode = "dualshock";
+  private psxDiscSwapCount = 0;
+  private psxLeftAnalogX = 0;
+  private psxLeftAnalogY = 0;
+  private psxRightAnalogX = 0;
+  private psxRightAnalogY = 0;
   private cassetteBlocks: number[] = [];
   private cassetteBlockIndex = 0;
   private cassetteMotorOn = false;
@@ -931,6 +1050,21 @@ export class MockCore implements CoreInstance {
     } else if (slug === "snes") {
       this.width = 256;
       this.height = 224;
+    } else if (slug === "psx") {
+      this.width = PSX_3D_BASE_WIDTH;
+      this.height = PSX_3D_BASE_HEIGHT;
+      this.mediaSlots.set(PSX_MEDIA_SLOT.MC0, {
+        name: "psx-mc0.mcr",
+        bytes: createBlankPsxMemoryCard(),
+        writable: true,
+        dirty: false,
+      });
+      this.mediaSlots.set(PSX_MEDIA_SLOT.MC1, {
+        name: "psx-mc1.mcr",
+        bytes: createBlankPsxMemoryCard(),
+        writable: true,
+        dirty: false,
+      });
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -1047,6 +1181,19 @@ export class MockCore implements CoreInstance {
       this.gbMbc5RumbleActive = false;
     }
 
+    if (
+      this.descriptor.slug === "psx" &&
+      (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1)
+    ) {
+      this.mediaSlots.set(slotId, {
+        name,
+        bytes: copy.byteLength > 0 ? copy : createBlankPsxMemoryCard(),
+        writable: true,
+        dirty: false,
+      });
+      return;
+    }
+
     if (slotId === 0 || !isHotSwappable) {
       // Compute lightweight deterministic fingerprint from filename & header bytes
       this.mediaFingerprint.fill(0);
@@ -1102,6 +1249,11 @@ export class MockCore implements CoreInstance {
       const check = validateGbBootRomBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid GB firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "psx") {
+      const check = validatePsxBiosBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid PSX firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -1289,6 +1441,68 @@ export class MockCore implements CoreInstance {
   setGbMbc5RumbleMotor(active: boolean): void {
     this.gbMbc5RumbleActive = Boolean(active);
     this.rumbleState[0] = this.gbMbc5RumbleActive ? [200, 160] : [0, 0];
+  }
+
+  setPsxRegion(region: PsxRegion): void {
+    this.psxRegion = region === "ntsc" || region === "pal" ? region : "auto";
+    if (this.descriptor.slug === "psx") {
+      const fps = this.psxRegion === "pal" ? PSX_PAL_FPS : PSX_NTSC_FPS;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getPsxRegion(): PsxRegion {
+    return this.psxRegion;
+  }
+
+  setPsxVideoOptions(options: PsxVideoOptions): void {
+    const rawScale = options.resolutionScale;
+    const resolutionScale: 1 | 2 | 3 | 4 =
+      rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+    this.psxVideoOptions = {
+      resolutionScale,
+      pgxpEnabled: Boolean(options.pgxpEnabled),
+      dithering: Boolean(options.dithering),
+      trueColor24: Boolean(options.trueColor24),
+      deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+    };
+  }
+
+  getPsxVideoOptions(): PsxVideoOptions {
+    return { ...this.psxVideoOptions };
+  }
+
+  setPsxControllerMode(mode: PsxControllerMode): void {
+    this.psxControllerMode = mode === "digital" ? "digital" : "dualshock";
+  }
+
+  getPsxControllerMode(): PsxControllerMode {
+    return this.psxControllerMode;
+  }
+
+  swapPsxDisc(name: string, bytes: Uint8Array, totalSize?: number): void {
+    this.psxDiscSwapCount++;
+    const copy = new Uint8Array(bytes);
+    this.mediaSlots.set(PSX_MEDIA_SLOT.DISC, {
+      name,
+      bytes: copy,
+      writable: false,
+      dirty: false,
+    });
+    // Hot-swap updates fingerprint/seed WITHOUT resetting CPU/RAM state!
+    let hash = 0x811c9dc5 ^ this.psxDiscSwapCount;
+    for (let i = 0; i < name.length; i++) {
+      hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    this.mediaColorSeed = ((hash ^ (totalSize ?? copy.byteLength)) >>> 0) & 0x3f;
+  }
+
+  getPsxDiscSwapCount(): number {
+    return this.psxDiscSwapCount;
   }
 
   mountHostMedia(
@@ -1525,10 +1739,19 @@ export class MockCore implements CoreInstance {
     const t0 = performance.now();
     unpackInputFrame(inputBytes, 0, this.decodedInput);
 
-    // Apply RAM cheats before frame update (zero hot-loop cost pattern; supports 1/2/4-byte Raw/ARDS/CWCheat/GBA GS/AR/GB GameShark)
+    // Apply RAM cheats before frame update (zero hot-loop cost pattern; supports 1/2/4-byte Raw/ARDS/CWCheat/GBA GS/AR/GB/PSX GameShark)
     const applyRamCheats = (): void => {
       for (const cheat of this.activeCheats) {
         if (!cheat.enabled || cheat.kind !== "ram-write") continue;
+        if (this.descriptor.slug === "psx" && !cheat.code.includes(":")) {
+          try {
+            const prog = PsxGameSharkDecoder.decodeProgram(cheat.code);
+            PsxGameSharkDecoder.applyProgram(this.wram, prog);
+            continue;
+          } catch {
+            // Fall through to standard direct RAM write
+          }
+        }
         let base = cheat.addr;
         if (this.descriptor.slug === "gb" && base >= 0xc000 && base <= 0xdfff) {
           base = (base - 0xc000) % this.wram.length;
@@ -1582,6 +1805,32 @@ export class MockCore implements CoreInstance {
       const ayStep = Math.round((this.pspAnalogY / 32767) * 3);
       if (axStep !== 0) this.p1X = (this.p1X + axStep + this.width) % this.width;
       if (ayStep !== 0) this.p1Y = (this.p1Y + ayStep + this.height) % this.height;
+    } else if (this.descriptor.slug === "psx") {
+      if (this.psxControllerMode === "dualshock") {
+        this.psxLeftAnalogX = this.decodedInput.padAxes[0][AXIS_INDEX.LX] ?? 0;
+        this.psxLeftAnalogY = this.decodedInput.padAxes[0][AXIS_INDEX.LY] ?? 0;
+        this.psxRightAnalogX = this.decodedInput.padAxes[0][AXIS_INDEX.RX] ?? 0;
+        this.psxRightAnalogY = this.decodedInput.padAxes[0][AXIS_INDEX.RY] ?? 0;
+        const axStep = Math.round((this.psxLeftAnalogX / 32767) * 3);
+        const ayStep = Math.round((this.psxLeftAnalogY / 32767) * 3);
+        if (axStep !== 0) this.p1X = (this.p1X + axStep + this.width) % this.width;
+        if (ayStep !== 0) this.p1Y = (this.p1Y + ayStep + this.height) % this.height;
+      } else {
+        this.psxLeftAnalogX = 0;
+        this.psxLeftAnalogY = 0;
+        this.psxRightAnalogX = 0;
+        this.psxRightAnalogY = 0;
+      }
+      // Pressing L2/R2 on DualShock demonstrates live 4P haptic rumble telemetry
+      for (let p = 0; p < 4; p++) {
+        const btns = this.decodedInput.padButtons[p] ?? 0;
+        if ((btns & (PAD_BIT.L2 | PAD_BIT.R2)) !== 0 && this.psxControllerMode === "dualshock") {
+          this.rumbleState[p] = [
+            (btns & PAD_BIT.L2) !== 0 ? 192 : 0,
+            (btns & PAD_BIT.R2) !== 0 ? 224 : 0,
+          ];
+        }
+      }
     }
 
     if ((p2 & PAD_BIT.LEFT) !== 0) this.p2X = (this.p2X - 2 + this.width) % this.width;
@@ -1656,6 +1905,20 @@ export class MockCore implements CoreInstance {
           saveSlot.bytes = packGbBatteryAndRtc(this.batteryRam, this.gbRtcState);
           saveSlot.dirty = true;
         }
+      } else if (this.descriptor.slug === "psx") {
+        // Mark mc0 (and mc1 when Select+Start pressed) dirty for OPFS auto-flush testability
+        const mc0 = this.mediaSlots.get(PSX_MEDIA_SLOT.MC0);
+        if (mc0 && mc0.writable && mc0.bytes.byteLength >= 128) {
+          mc0.bytes[128] = this.batteryRam[0]!;
+          mc0.dirty = true;
+        }
+        if ((p1 & PAD_BIT.SELECT) !== 0) {
+          const mc1 = this.mediaSlots.get(PSX_MEDIA_SLOT.MC1);
+          if (mc1 && mc1.writable && mc1.bytes.byteLength >= 128) {
+            mc1.bytes[128] = this.batteryRam[0]!;
+            mc1.dirty = true;
+          }
+        }
       }
     }
 
@@ -1689,6 +1952,9 @@ export class MockCore implements CoreInstance {
         } else if (this.descriptor.slug === "psp") {
           this.renderPspHudOverlay(p1);
           this.emitPspGuCommands();
+        } else if (this.descriptor.slug === "psx") {
+          this.renderPsxHudOverlay(p1);
+          this.emitPsx3dCommands();
         }
       }
     }
@@ -2517,5 +2783,158 @@ export class MockCore implements CoreInstance {
     cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
     cmd.pushEndPass();
     void CAPTURE_RTT_FLAG;
+  }
+
+  /**
+   * Paints a clean-room PSX 2D calibration strip with neutral DualShock indicators
+   * (D-Pad, N/S/E/W, L1/L2/L3/R1/R2/R3, Select/Start) and dual analog stick crosshairs.
+   */
+  private renderPsxHudOverlay(p1Buttons: number): void {
+    const w = this.width;
+    const h = this.height;
+    if (h >= 400) {
+      this.interlacedField = (this.frameIndex & 1) === 0 ? "even" : "odd";
+    }
+    const psxButtons = [
+      PAD_BIT.UP,
+      PAD_BIT.DOWN,
+      PAD_BIT.LEFT,
+      PAD_BIT.RIGHT,
+      PAD_BIT.Y, // N
+      PAD_BIT.B, // S
+      PAD_BIT.A, // E
+      PAD_BIT.X, // W
+      PAD_BIT.L,
+      PAD_BIT.R,
+      PAD_BIT.L2,
+      PAD_BIT.R2,
+      PAD_BIT.L3,
+      PAD_BIT.R3,
+      PAD_BIT.SELECT,
+      PAD_BIT.START,
+    ];
+    for (let i = 0; i < psxButtons.length; i++) {
+      const pressed = (p1Buttons & psxButtons[i]!) !== 0;
+      this.drawSquare(12 + i * 10, h - 12, 6, pressed ? 0x2a : 0x00, pressed ? 0x30 : 0x01);
+    }
+
+    // Dual analog stick gauges (LX/LY and RX/RY)
+    const r = 14;
+    const lxCenter = w - 62;
+    const rxCenter = w - 24;
+    const cy = h - 30;
+    this.drawSquare(lxCenter - r, cy - r, r * 2, 0x0f, 0x2c);
+    this.drawSquare(rxCenter - r, cy - r, r * 2, 0x0f, 0x24);
+    const lkx = lxCenter + Math.round((this.psxLeftAnalogX / 32767) * (r - 3));
+    const lky = cy + Math.round((this.psxLeftAnalogY / 32767) * (r - 3));
+    const rkx = rxCenter + Math.round((this.psxRightAnalogX / 32767) * (r - 3));
+    const rky = cy + Math.round((this.psxRightAnalogY / 32767) * (r - 3));
+    this.drawSquare(lkx - 2, lky - 2, 5, 0x28, 0x30);
+    this.drawSquare(rkx - 2, rky - 2, 5, 0x2a, 0x30);
+  }
+
+  /**
+   * Emits a deterministic locked `WGP1` `SHADER_PSX_3D` (`ShaderPipelineId.Psx3d = 3`)
+   * command stream respecting `resolutionScale` (`1x-4x`), `pgxpEnabled`, `dithering`,
+   * `trueColor24`, `deinterlace`, semi-transparency, and 1 MiB VRAM Virtual RTT.
+   */
+  private emitPsx3dCommands(): void {
+    const cmd = this.gpuCmdBuilder;
+    if (!cmd) return;
+    cmd.clear();
+
+    const opts = this.psxVideoOptions;
+    const angle = this.frameIndex * 0.035 + (this.psxLeftAnalogX / 32767) * 0.85;
+    const tilt = 0.28 + (this.psxRightAnalogY / 32767) * 0.55;
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const cosT = Math.cos(tilt);
+    const sinT = Math.sin(tilt);
+
+    const texHash = 0x5053583344544558n; // "PSX3DTEX"
+    const slot0 = createDefaultPsx3dSlot0(opts.resolutionScale, this.width, this.height);
+    let psxFlags = 0;
+    if (opts.pgxpEnabled) psxFlags |= PSX_3D_FLAG_BIT.PGXP_ENABLED;
+    if (opts.dithering) psxFlags |= PSX_3D_FLAG_BIT.DITHER_ENABLED;
+    if (opts.trueColor24) psxFlags |= PSX_3D_FLAG_BIT.TRUE_COLOR_24;
+    if (opts.deinterlace === "bob") psxFlags |= PSX_3D_FLAG_BIT.INTERLACED_BOB;
+    slot0.psxFlags = psxFlags;
+    slot0.blendMode = PSX_BLEND_MODE.OPAQUE;
+    slot0.clearColor = [0.06, 0.08, 0.14, 1.0];
+    const slot0Bytes = packPsx3dUniformSlot0(slot0);
+
+    const rawPts: ReadonlyArray<readonly [number, number, number, number, number, number, number, number]> = [
+      [0.0, 0.58, 0.0, 0.55, 0.52, 0.28, 0.5, 0.0],
+      [-0.48, -0.38, 0.48, 0.22, 0.52, 0.62, 0.0, 1.0],
+      [0.48, -0.38, 0.48, 0.25, 0.6, 0.35, 1.0, 1.0],
+      [0.48, -0.38, -0.48, 0.62, 0.28, 0.34, 0.0, 1.0],
+      [-0.48, -0.38, -0.48, 0.48, 0.32, 0.62, 1.0, 1.0],
+    ];
+
+    const vertexBytes = new Uint8Array(rawPts.length * PSX_3D_VERTEX_STRIDE_BYTES);
+    const vf32 = new Float32Array(vertexBytes.buffer);
+    const attrFlags = packPsx3dVertexAttr({
+      textured: true,
+      rawTexture: false,
+      semiTransparent: false,
+      dither: true,
+      gouraud: true,
+      texDepth: PSX_TEX_DEPTH.DIRECT15,
+      alphaTestDiscard: true,
+    });
+
+    for (let i = 0; i < rawPts.length; i++) {
+      const [lx, ly, lz, cr, cg, cb, u, v] = rawPts[i]!;
+      const rx = lx * cosA - lz * sinA;
+      const rz0 = lx * sinA + lz * cosA;
+      const ry = ly * cosT - rz0 * sinT;
+      const rz = ly * sinT + rz0 * cosT;
+      const wClip = 2.4 + rz;
+      const base = i * 12;
+      vf32[base] = rx * 1.4;
+      vf32[base + 1] = ry * 1.4;
+      vf32[base + 2] = rz * 0.45;
+      vf32[base + 3] = wClip;
+      vf32[base + 4] = cr;
+      vf32[base + 5] = cg;
+      vf32[base + 6] = cb;
+      vf32[base + 7] = 1.0;
+      vf32[base + 8] = u;
+      vf32[base + 9] = v;
+      vf32[base + 10] = attrFlags;
+      vf32[base + 11] = wClip;
+    }
+
+    const indices = new Uint16Array([
+      0, 1, 2,
+      0, 2, 3,
+      0, 3, 4,
+      0, 4, 1,
+    ]);
+    const indexBytes = new Uint8Array(indices.buffer);
+
+    // Pass 1: Virtual 1 MiB VRAM RTT slot 1
+    cmd.pushBeginPass(1, 3, 0xff221610, 1.0);
+    cmd.pushBindPipeline(ShaderPipelineId.Psx3d, PSX_BLEND_MODE.OPAQUE);
+    cmd.pushSetViewport(0, 0, this.width, this.height, 0, 1);
+    cmd.pushSetScissor(0, 0, this.width, this.height);
+    cmd.pushUploadTexture(texHash, 16, 16, 0, PSX_TEX_FLAG.REPEAT_U | PSX_TEX_FLAG.REPEAT_V, this.ndsTex16x16);
+    cmd.pushBindTexture(0, texHash);
+    cmd.pushSetUniforms(0, slot0Bytes);
+    cmd.pushUploadVertices(PSX_3D_VERTEX_STRIDE_BYTES, rawPts.length, vertexBytes);
+    cmd.pushUploadIndices(GpuIndexFormat.Uint16, indices.length, indexBytes);
+    cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
+    cmd.pushCaptureVirtualRtt(1, 0, 0, this.width, this.height);
+    cmd.pushEndPass();
+
+    // Pass 2: Primary PSX display pass sampling Virtual VRAM RTT 1 + drawing main 3D pyramid
+    cmd.pushBeginPass(0, 3, 0xff24140e, 1.0);
+    cmd.pushBindPipeline(ShaderPipelineId.Psx3d, PSX_BLEND_MODE.OPAQUE);
+    cmd.pushSetViewport(0, 0, this.width, this.height, 0, 1);
+    cmd.pushSetScissor(0, 0, this.width, this.height);
+    cmd.pushSetUniforms(0, slot0Bytes);
+    cmd.pushBindVirtualRtt(0, 1);
+    cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
+    cmd.pushEndPass();
   }
 }
