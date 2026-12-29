@@ -70,7 +70,8 @@ impl<C: HostBlockCallbacks> BlockStorage for HostBlockStorage<C> {
         if out.is_empty() || offset == self.total_len {
             return Ok(0);
         }
-        let max_len = out.len().min((self.total_len - offset) as usize);
+        let remaining = self.total_len - offset;
+        let max_len = (out.len() as u64).min(remaining) as usize;
         self.callbacks
             .read_at(self.handle, offset, &mut out[..max_len])
     }
@@ -112,31 +113,49 @@ impl<C: HostBlockCallbacks> BlockStorage for HostBlockStorage<C> {
     }
 }
 
-/// Optional raw WASM host import callbacks (`host_block_read` / `host_block_write` /
-/// `host_block_flush`) enabled by the `host-block-imports` Cargo feature for >64 MiB cores.
+/// Optional browser-native WASM host import callbacks registered on `globalThis`
+/// (`__wasmulator_host_block_read` / `__wasmulator_host_block_write` /
+/// `__wasmulator_host_block_flush`), enabled by the `host-block-imports` Cargo feature for
+/// >64 MiB streaming cores (NDS/PSP).
+///
+/// Uses `#[wasm_bindgen(js_namespace = globalThis)]` instead of raw `extern "C"` so
+/// `wasm-bindgen --target web` emits zero bare `'env'` ES module imports.
 #[cfg(all(target_arch = "wasm32", feature = "host-block-imports"))]
 pub mod wasm_extern {
+    use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
+
     use super::*;
 
+    #[wasm_bindgen]
     extern "C" {
+        #[wasm_bindgen(catch, js_namespace = globalThis, js_name = __wasmulator_host_block_read)]
         fn host_block_read(
             handle: u32,
             offset_lo: u32,
             offset_hi: u32,
             dst_ptr: u32,
             len: u32,
-        ) -> i32;
+        ) -> Result<i32, JsValue>;
+
+        #[wasm_bindgen(catch, js_namespace = globalThis, js_name = __wasmulator_host_block_write)]
         fn host_block_write(
             handle: u32,
             offset_lo: u32,
             offset_hi: u32,
             src_ptr: u32,
             len: u32,
-        ) -> i32;
-        fn host_block_flush(handle: u32) -> i32;
+        ) -> Result<i32, JsValue>;
+
+        #[wasm_bindgen(catch, js_namespace = globalThis, js_name = __wasmulator_host_block_flush)]
+        fn host_block_flush(handle: u32) -> Result<i32, JsValue>;
     }
 
-    /// Zero-size callback adapter forwarding directly to Web Worker linear-memory host imports.
+    fn js_err_string(err: JsValue) -> String {
+        err.as_string().unwrap_or_else(|| format!("{err:?}"))
+    }
+
+    /// Zero-size callback adapter forwarding directly to Web Worker `globalThis` linear-memory
+    /// host block functions.
     #[derive(Copy, Clone, Debug, Default)]
     pub struct WasmExternBlockCallbacks;
 
@@ -149,15 +168,20 @@ pub mod wasm_extern {
         ) -> Result<usize, StorageError> {
             let lo = offset as u32;
             let hi = (offset >> 32) as u32;
-            let rc = unsafe {
-                host_block_read(handle, lo, hi, out.as_mut_ptr() as u32, out.len() as u32)
-            };
+            let req_len = out.len().min(i32::MAX as usize);
+            let rc = host_block_read(handle, lo, hi, out.as_mut_ptr() as u32, req_len as u32)
+                .map_err(|e| {
+                    StorageError::Io(format!(
+                        "__wasmulator_host_block_read threw: {}",
+                        js_err_string(e)
+                    ))
+                })?;
             if rc < 0 {
                 Err(StorageError::Io(format!(
-                    "host_block_read failed with status {rc}"
+                    "__wasmulator_host_block_read failed with status {rc}"
                 )))
             } else {
-                Ok(rc as usize)
+                Ok((rc as usize).min(req_len))
             }
         }
 
@@ -169,23 +193,33 @@ pub mod wasm_extern {
         ) -> Result<usize, StorageError> {
             let lo = offset as u32;
             let hi = (offset >> 32) as u32;
-            let rc = unsafe {
-                host_block_write(handle, lo, hi, data.as_ptr() as u32, data.len() as u32)
-            };
+            let req_len = data.len().min(i32::MAX as usize);
+            let rc = host_block_write(handle, lo, hi, data.as_ptr() as u32, req_len as u32)
+                .map_err(|e| {
+                    StorageError::Io(format!(
+                        "__wasmulator_host_block_write threw: {}",
+                        js_err_string(e)
+                    ))
+                })?;
             if rc < 0 {
                 Err(StorageError::Io(format!(
-                    "host_block_write failed with status {rc}"
+                    "__wasmulator_host_block_write failed with status {rc}"
                 )))
             } else {
-                Ok(rc as usize)
+                Ok((rc as usize).min(req_len))
             }
         }
 
         fn flush(&mut self, handle: u32) -> Result<(), StorageError> {
-            let rc = unsafe { host_block_flush(handle) };
+            let rc = host_block_flush(handle).map_err(|e| {
+                StorageError::Io(format!(
+                    "__wasmulator_host_block_flush threw: {}",
+                    js_err_string(e)
+                ))
+            })?;
             if rc < 0 {
                 Err(StorageError::Io(format!(
-                    "host_block_flush failed with status {rc}"
+                    "__wasmulator_host_block_flush failed with status {rc}"
                 )))
             } else {
                 Ok(())
@@ -253,5 +287,32 @@ mod tests {
         lru.flush().unwrap();
         assert!(!lru.is_dirty());
         assert_eq!(lru.inner().handle(), 7);
+    }
+
+    #[test]
+    fn host_block_storage_handles_over_4gib_offsets_without_truncation() {
+        struct SyntheticCallbacks;
+
+        impl HostBlockCallbacks for SyntheticCallbacks {
+            fn read_at(
+                &mut self,
+                _handle: u32,
+                offset: u64,
+                out: &mut [u8],
+            ) -> Result<usize, StorageError> {
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = ((offset + i as u64) & 0xFF) as u8;
+                }
+                Ok(out.len())
+            }
+        }
+
+        let len_4gib: u64 = 1u64 << 32;
+        let mut storage = HostBlockStorage::new(1, len_4gib, false, SyntheticCallbacks);
+        let mut buf = [0u8; 8];
+        assert_eq!(storage.read_at(0, &mut buf).unwrap(), 8);
+        assert_eq!(buf, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(storage.read_at(len_4gib - 4, &mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], &[0xFC, 0xFD, 0xFE, 0xFF]);
     }
 }

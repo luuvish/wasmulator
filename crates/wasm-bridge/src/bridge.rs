@@ -7,10 +7,12 @@ use wasmulator_core_api::{
     SystemDescriptor, CANONICAL_SAMPLE_RATE_HZ, INPUT_FRAME_BYTES,
 };
 use wasmulator_runtime_common::{
-    load_machine_state, save_machine_state, CheatEngine, RewindBuffer, RewindConfig, RewindStats,
-    SchemaPolicy, WmltHeader, WmovMovie, WmovPlayer, DEFAULT_REWIND_MAX_BYTES, LRU_BLOCK_SIZE,
+    load_machine_state, save_machine_state, CheatEngine, LruBlockCache, RewindBuffer, RewindConfig,
+    RewindStats, SchemaPolicy, WmltHeader, WmovMovie, WmovPlayer, DEFAULT_REWIND_MAX_BYTES,
+    DEFAULT_WASM_CACHE_BLOCKS, LRU_BLOCK_SIZE,
 };
 
+use crate::host_storage::{HostBlockCallbacks, HostBlockStorage};
 use crate::layout::{FrameRunSummary, HotBufferLayout, MemoryEpochTracker, TrackedPointers};
 
 /// Default pre-allocated audio output capacity in stereo frames (`4096` frames = `8192` `f32`s).
@@ -260,6 +262,11 @@ impl<M: Machine> WasmMachineBridge<M> {
     }
 
     #[inline]
+    pub fn gpu_cmd_buffer(&self) -> &GpuCommandBuffer {
+        &self.gpu_cmd_buf
+    }
+
+    #[inline]
     pub fn block_io_buffer_ptr(&self) -> u32 {
         self.block_io_buf.as_ptr() as u32
     }
@@ -318,6 +325,22 @@ impl<M: Machine> WasmMachineBridge<M> {
         Ok(())
     }
 
+    /// Mounts a large (>64 MiB) synchronous host-backed media image (e.g. Web Worker
+    /// `FileReaderSync` or OPFS `FileSystemSyncAccessHandle`) wrapped inside a 64 KiB × 256
+    /// (16 MiB default) [`LruBlockCache`] with zero whole-ROM RAM copy.
+    pub fn mount_host_media<C: HostBlockCallbacks + 'static>(
+        &mut self,
+        slot_id: u8,
+        handle: u32,
+        total_len: u64,
+        writable: bool,
+        callbacks: C,
+    ) -> Result<(), CoreError> {
+        let storage = HostBlockStorage::new(handle, total_len, writable, callbacks);
+        let cached = LruBlockCache::new(storage, DEFAULT_WASM_CACHE_BLOCKS);
+        self.mount_media_storage(slot_id, Box::new(cached))
+    }
+
     pub fn eject_media(&mut self, slot_id: u8) -> Result<(), CoreError> {
         self.machine.eject_media(slot_id)?;
         self.rewind.clear();
@@ -371,6 +394,7 @@ impl<M: Machine> WasmMachineBridge<M> {
 
         self.framebuffer.begin_frame();
         let supports_3d = self.machine.descriptor().supports_gpu_3d;
+        let gpu_cap_before = self.gpu_cmd_buf.capacity();
         if supports_3d {
             self.gpu_cmd_buf.clear();
         }
@@ -397,7 +421,13 @@ impl<M: Machine> WasmMachineBridge<M> {
                 .record_machine_frame(&mut self.machine, stats.frame_number, input);
         }
 
-        let epoch = self.memory_epoch();
+        let epoch_before = self.epoch_tracker.epoch();
+        let mut epoch = self.memory_epoch();
+        // Guarantee an epoch bump whenever `gpu_cmd_buf` grows (even if `realloc` extended it
+        // in-place at the same base pointer) so JS re-sizes its linear-memory TypedArray view.
+        if self.gpu_cmd_buf.capacity() != gpu_cap_before && epoch == epoch_before {
+            epoch = self.epoch_tracker.bump();
+        }
         let m0 = self.framebuffer.meta(0).unwrap_or_default();
         let m1 = self.framebuffer.meta(1).unwrap_or_default();
         let gpu_bytes = if supports_3d && !self.gpu_cmd_buf.is_empty() {
@@ -699,6 +729,23 @@ mod tests {
     struct Dual3dMock {
         frame: u64,
         wram: [u8; 64],
+        extra_vertex_bytes: usize,
+        mounted_media: Option<Box<dyn BlockStorage>>,
+        last_header_sample: [u8; 16],
+        last_high_offset_sample: [u8; 16],
+    }
+
+    impl Dual3dMock {
+        fn new() -> Self {
+            Self {
+                frame: 0,
+                wram: [0; 64],
+                extra_vertex_bytes: 0,
+                mounted_media: None,
+                last_header_sample: [0; 16],
+                last_high_offset_sample: [0; 16],
+            }
+        }
     }
 
     impl DebugInspector for Dual3dMock {
@@ -784,7 +831,16 @@ mod tests {
             if let Some(gpu) = ctx.gpu_commands.as_deref_mut() {
                 gpu.push_begin_pass(0, 1, 0xFF00_0000, 1.0);
                 gpu.push_bind_pipeline(ShaderPipelineId::Nds3d, 0);
-                gpu.push_draw_arrays(3, 0, 12);
+                gpu.push_set_uniforms(0, &[0u8; 64]);
+                if self.extra_vertex_bytes > 0 {
+                    let vtx = vec![0xA5u8; self.extra_vertex_bytes];
+                    let count = (self.extra_vertex_bytes / 48) as u32;
+                    gpu.push_upload_vertices(48, count, &vtx);
+                    gpu.push_upload_indices(0, 3, &[0, 0, 1, 0, 2, 0]);
+                    gpu.push_draw_indexed(3, 3, 0, 0);
+                } else {
+                    gpu.push_draw_arrays(3, 0, 12);
+                }
                 gpu.push_end_pass();
             }
             Ok(FrameStats {
@@ -814,10 +870,36 @@ mod tests {
                 ..StepStats::default()
             })
         }
-        fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
-            Ok(())
+        fn mount_media(
+            &mut self,
+            slot_id: u8,
+            mut storage: Box<dyn BlockStorage>,
+        ) -> Result<(), CoreError> {
+            if slot_id == 0 {
+                if storage.len() >= 16 {
+                    storage.read_exact_at(0, &mut self.last_header_sample)?;
+                }
+                let high_off = 96 * 1024 * 1024u64;
+                if storage.len() >= high_off + 16 {
+                    storage.read_exact_at(high_off, &mut self.last_high_offset_sample)?;
+                    // Re-read inside block 0 to exercise the 64 KiB LRU cache hit path.
+                    let mut again = [0u8; 16];
+                    storage.read_exact_at(16, &mut again)?;
+                }
+                self.mounted_media = Some(storage);
+                Ok(())
+            } else if slot_id == 1 {
+                if storage.is_writable() && storage.len() >= 4 {
+                    storage.write_at(0, &[0xDE, 0xAD, 0xBE, 0xEF])?;
+                }
+                self.mounted_media = Some(storage);
+                Ok(())
+            } else {
+                Err(CoreError::InvalidSlot(slot_id))
+            }
         }
         fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+            self.mounted_media = None;
             Ok(())
         }
         fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
@@ -834,6 +916,9 @@ mod tests {
         }
         fn sync_cheats(&mut self, _: &CheatTable) {}
         fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+            if let Some(storage) = self.mounted_media.as_mut() {
+                storage.flush()?;
+            }
             Ok(())
         }
         fn inspector(&mut self) -> Option<&mut dyn DebugInspector> {
@@ -843,41 +928,195 @@ mod tests {
 
     #[test]
     fn dual_screen_3d_gpu_commands_and_inspector_ram_cheats() {
-        let mut bridge = WasmMachineBridge::new(
-            Dual3dMock {
-                frame: 0,
-                wram: [0; 64],
-            },
-            1,
-        );
+        let mut bridge = WasmMachineBridge::new(Dual3dMock::new(), 1);
         let layout = bridge.hot_buffer_layout();
         assert_eq!(layout.video0_capacity_bytes, 256 * 192 * 4);
         assert_eq!(layout.video1_capacity_bytes, 256 * 192 * 4);
         assert!(layout.gpu_cmd_capacity_bytes >= DEFAULT_GPU_CMD_CAPACITY as u32);
 
-        // Add raw RAM cheat writing 0x77 to WRAM offset 0x10 at frame boundary.
+        // Add raw RAM cheat + Action Replay DS cheat targeting WRAM offsets at frame boundary.
         bridge.add_cheat("HP", "0010:8:77").unwrap();
+        bridge.add_cheat("ARDS32", "00000020 11223344").unwrap();
+        let epoch_before = bridge.memory_epoch();
         bridge.run_frame(0.5, true).unwrap();
 
         assert_eq!(bridge.debug_read_memory(0, 0x10, 1), vec![0x77]);
+        assert_eq!(
+            bridge.debug_read_memory(0, 0x20, 4),
+            vec![0x44, 0x33, 0x22, 0x11]
+        );
         assert!(bridge.gpu_cmd_buffer_len() > 12);
-        let ops: Vec<GpuCommandOpcode> = bridge.gpu_cmd_buf.iter().map(|c| c.opcode).collect();
+        assert_eq!(
+            bridge.last_frame_summary().gpu_command_bytes,
+            bridge.gpu_cmd_buffer_len()
+        );
+        assert!(bridge.last_frame_summary().video0_updated);
+        assert!(bridge.last_frame_summary().video1_updated);
+        assert_eq!(bridge.memory_epoch(), epoch_before);
+        let ops: Vec<GpuCommandOpcode> = bridge.gpu_cmd_buffer().iter().map(|c| c.opcode).collect();
         assert_eq!(
             ops,
             vec![
                 GpuCommandOpcode::BeginPass,
                 GpuCommandOpcode::BindPipeline,
+                GpuCommandOpcode::SetUniforms,
                 GpuCommandOpcode::DrawArrays,
                 GpuCommandOpcode::EndPass,
             ]
         );
+
+        // Force `gpu_cmd_buf` to grow past DEFAULT_GPU_CMD_CAPACITY (256 KiB):
+        // must update `last_frame.gpu_command_bytes` AND bump `memory_epoch()`.
+        bridge.machine_mut().extra_vertex_bytes = DEFAULT_GPU_CMD_CAPACITY + 48 * 1024;
+        bridge.run_frame(0.5, true).unwrap();
+        let epoch_after = bridge.memory_epoch();
+        assert!(epoch_after > epoch_before);
+        assert_eq!(bridge.last_frame_summary().memory_epoch, epoch_after);
+        assert!(bridge.gpu_cmd_buffer_len() as usize > DEFAULT_GPU_CMD_CAPACITY);
+        assert_eq!(
+            bridge.last_frame_summary().gpu_command_bytes,
+            bridge.gpu_cmd_buffer_len()
+        );
+        let grown_layout = bridge.hot_buffer_layout();
+        assert!(grown_layout.gpu_cmd_capacity_bytes >= bridge.gpu_cmd_buffer_len());
+        let grown_ops: Vec<GpuCommandOpcode> =
+            bridge.gpu_cmd_buffer().iter().map(|c| c.opcode).collect();
+        assert_eq!(
+            grown_ops,
+            vec![
+                GpuCommandOpcode::BeginPass,
+                GpuCommandOpcode::BindPipeline,
+                GpuCommandOpcode::SetUniforms,
+                GpuCommandOpcode::UploadVertices,
+                GpuCommandOpcode::UploadIndices,
+                GpuCommandOpcode::DrawIndexed,
+                GpuCommandOpcode::EndPass,
+            ]
+        );
+
         assert!(bridge.debug_registers_json(0).contains("R15"));
         assert!(bridge
             .debug_disassemble_json(0, 0x0200_0000, 2)
             .contains("NOP"));
         assert!(bridge.debug_memory_regions_json().contains("WRAM"));
-        assert!(bridge.debug_video_snapshot_json().contains("\"frame\":1"));
+        assert!(bridge.debug_video_snapshot_json().contains("\"frame\":2"));
         assert_eq!(bridge.step_instruction().unwrap().instructions_executed, 1);
         assert_eq!(bridge.step_cycles(128).unwrap().cycles_executed, 128);
+    }
+
+    #[test]
+    fn mount_host_media_streams_over_64mib_rom_via_lru_without_full_copy() {
+        use std::sync::{Arc, Mutex};
+        use wasmulator_core_api::StorageError;
+
+        #[derive(Default)]
+        struct Telemetry {
+            reads: u32,
+            bytes_read: u64,
+            writes: u32,
+            flushes: u32,
+            last_handle: u32,
+            written_bytes: Vec<u8>,
+        }
+
+        struct SyntheticHostCallbacks {
+            telemetry: Arc<Mutex<Telemetry>>,
+        }
+
+        impl HostBlockCallbacks for SyntheticHostCallbacks {
+            fn read_at(
+                &mut self,
+                handle: u32,
+                offset: u64,
+                out: &mut [u8],
+            ) -> Result<usize, StorageError> {
+                let mut t = self.telemetry.lock().unwrap();
+                t.reads += 1;
+                t.bytes_read += out.len() as u64;
+                t.last_handle = handle;
+                for (i, b) in out.iter_mut().enumerate() {
+                    let pos = offset + i as u64;
+                    *b = ((pos ^ (pos >> 16) ^ 0x5A) & 0xFF) as u8;
+                }
+                Ok(out.len())
+            }
+
+            fn write_at(
+                &mut self,
+                handle: u32,
+                _offset: u64,
+                data: &[u8],
+            ) -> Result<usize, StorageError> {
+                let mut t = self.telemetry.lock().unwrap();
+                t.writes += 1;
+                t.last_handle = handle;
+                t.written_bytes = data.to_vec();
+                Ok(data.len())
+            }
+
+            fn flush(&mut self, handle: u32) -> Result<(), StorageError> {
+                let mut t = self.telemetry.lock().unwrap();
+                t.flushes += 1;
+                t.last_handle = handle;
+                Ok(())
+            }
+        }
+
+        let mut bridge = WasmMachineBridge::new(Dual3dMock::new(), 1);
+        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        let rom_len = 128 * 1024 * 1024u64; // 128 MiB (>64 MiB streaming threshold)
+
+        bridge
+            .mount_host_media(
+                0,
+                42,
+                rom_len,
+                false,
+                SyntheticHostCallbacks {
+                    telemetry: Arc::clone(&telemetry),
+                },
+            )
+            .unwrap();
+
+        // Verify exact bytes streamed from offset 0 and offset 96 MiB.
+        for i in 0..16u64 {
+            assert_eq!(
+                bridge.machine().last_header_sample[i as usize],
+                ((i ^ (i >> 16) ^ 0x5A) & 0xFF) as u8
+            );
+            let pos = 96 * 1024 * 1024 + i;
+            assert_eq!(
+                bridge.machine().last_high_offset_sample[i as usize],
+                ((pos ^ (pos >> 16) ^ 0x5A) & 0xFF) as u8
+            );
+        }
+
+        // Only 2 × 64 KiB blocks fetched (third read at offset 16 hit block 0 in LruBlockCache).
+        {
+            let t = telemetry.lock().unwrap();
+            assert_eq!(t.last_handle, 42);
+            assert_eq!(t.reads, 2);
+            assert_eq!(t.bytes_read, (LRU_BLOCK_SIZE * 2) as u64);
+        }
+
+        // Verify writable host media write-through and flush forwarding.
+        let save_telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        bridge
+            .mount_host_media(
+                1,
+                99,
+                64 * 1024,
+                true,
+                SyntheticHostCallbacks {
+                    telemetry: Arc::clone(&save_telemetry),
+                },
+            )
+            .unwrap();
+        bridge.flush_persistent_storage().unwrap();
+        let st = save_telemetry.lock().unwrap();
+        assert_eq!(st.last_handle, 99);
+        assert_eq!(st.writes, 1);
+        assert_eq!(st.written_bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(st.flushes, 1);
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Clean-room Universal Cheat Engine: NES/SNES Game Genie, Pro Action Replay, Raw memory cheats,
-//! CoW Fastmem ROM patch coordinator, per-frame RAM applicator, and interactive RAM Searcher.
+//! Clean-room Universal Cheat Engine: NES/SNES Game Genie, Pro Action Replay, Action Replay DS
+//! (`ArdsCheatDecoder`), Raw memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM
+//! applicator, and interactive RAM Searcher.
 
 use wasmulator_core_api::{
     CheatCodeDecoder, CheatDecodeError, CheatEntry, CheatKind, CheatTable, CheatWidth,
@@ -287,6 +288,264 @@ impl CheatCodeDecoder for ProActionReplayDecoder {
     }
 }
 
+/// Clean-room Action Replay DS (ARDS) cheat decoder supporting standard 8+8 hex lines
+/// (`XXXXXXXX YYYYYYYY` — single-line or multi-line separated by `;`, newlines, or whitespace).
+///
+/// Supported ARDS opcodes:
+/// - `0x0`: 32-bit RAM write (`[addr + offset] = YYYYYYYY`)
+/// - `0x1`: 16-bit RAM write (`[addr + offset] = YYYY`)
+/// - `0x2`: 8-bit RAM write (`[addr + offset] = YY`)
+/// - `0x3..=0xA`: 32-bit and 16-bit masked conditionals (exact `0x5` / unmasked `0x9` equality
+///   guards targeting the same address and width map directly to `CheatKind::RamWrite { compare }`)
+/// - `0xD0000000 00000000`: End-if block terminator
+/// - `0xD1000000 00000000`: End-repeat terminator
+/// - `0xD2000000 00000000`: Full terminator (resets offset register and active conditional stack)
+/// - `0xD3000000 YYYYYYYY`: Set offset register (`offset = YYYYYYYY`)
+/// - `0xDC000000 YYYYYYYY`: Add to offset register (`offset += YYYYYYYY`)
+/// - `0xE`: Multi-byte patch block (`EXXXXXXX NNNNNNNN` followed by `ceil(N / 8)` 8-byte data lines)
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ArdsCheatDecoder;
+
+#[derive(Copy, Clone, Debug)]
+enum ArdsCondition {
+    Equal {
+        addr: u32,
+        width: CheatWidth,
+        expected: u32,
+    },
+    Other,
+}
+
+impl ArdsCheatDecoder {
+    /// Parses a single-line or multi-line Action Replay DS script into zero or more clean
+    /// [`CheatKind::RamWrite`] entries.
+    pub fn decode_script(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        let tokens: Vec<&str> = code
+            .split(|c: char| c.is_ascii_whitespace() || c == ';')
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+
+        let mut words = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            if let Some(bad) = tok.chars().find(|c| !c.is_ascii_hexdigit()) {
+                return Err(CheatDecodeError::InvalidCharacter(bad));
+            }
+            if tok.len() != 8 {
+                return Err(CheatDecodeError::InvalidLength {
+                    expected: "8 hex digits per ARDS word",
+                    actual: tok.len(),
+                });
+            }
+            let val = u32::from_str_radix(tok, 16).map_err(|_| {
+                CheatDecodeError::InvalidSyntax(format!("invalid ARDS hex '{tok}'"))
+            })?;
+            words.push(val);
+        }
+
+        if words.len() % 2 != 0 {
+            return Err(CheatDecodeError::InvalidLength {
+                expected: "pairs of 8-hex ARDS words (XXXXXXXX YYYYYYYY)",
+                actual: words.len(),
+            });
+        }
+
+        let lines: Vec<(u32, u32)> = words
+            .chunks_exact(2)
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
+
+        let mut writes = Vec::new();
+        let mut offset = 0u32;
+        let mut cond_stack: Vec<ArdsCondition> = Vec::new();
+        let mut idx = 0usize;
+
+        while idx < lines.len() {
+            let (w0, w1) = lines[idx];
+            idx += 1;
+            let op = (w0 >> 28) & 0xF;
+            let addr_28 = w0 & 0x0FFF_FFFF;
+
+            match op {
+                0x0 => {
+                    let addr = offset.wrapping_add(addr_28);
+                    let compare = match cond_stack.last().copied() {
+                        Some(ArdsCondition::Equal {
+                            addr: ca,
+                            width: CheatWidth::U32,
+                            expected,
+                        }) if ca == addr => Some(expected),
+                        _ => None,
+                    };
+                    writes.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr,
+                        value: w1,
+                        width: CheatWidth::U32,
+                        compare,
+                    });
+                }
+                0x1 => {
+                    let addr = offset.wrapping_add(addr_28);
+                    let compare = match cond_stack.last().copied() {
+                        Some(ArdsCondition::Equal {
+                            addr: ca,
+                            width: CheatWidth::U16,
+                            expected,
+                        }) if ca == addr => Some(expected),
+                        _ => None,
+                    };
+                    writes.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr,
+                        value: w1 & 0xFFFF,
+                        width: CheatWidth::U16,
+                        compare,
+                    });
+                }
+                0x2 => {
+                    let addr = offset.wrapping_add(addr_28);
+                    writes.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr,
+                        value: w1 & 0xFF,
+                        width: CheatWidth::U8,
+                        compare: None,
+                    });
+                }
+                0x3..=0xA => {
+                    let check_addr = if addr_28 == 0 { offset } else { addr_28 };
+                    let cond = match op {
+                        0x5 => ArdsCondition::Equal {
+                            addr: check_addr,
+                            width: CheatWidth::U32,
+                            expected: w1,
+                        },
+                        0x9 if (w1 >> 16) == 0 => ArdsCondition::Equal {
+                            addr: check_addr,
+                            width: CheatWidth::U16,
+                            expected: w1 & 0xFFFF,
+                        },
+                        _ => ArdsCondition::Other,
+                    };
+                    cond_stack.push(cond);
+                }
+                0xD => {
+                    let sub = (w0 >> 24) & 0xFF;
+                    let low24 = w0 & 0x00FF_FFFF;
+                    match sub {
+                        0xD0 if low24 == 0 && w1 == 0 => {
+                            let _ = cond_stack.pop();
+                        }
+                        0xD1 if low24 == 0 && w1 == 0 => {}
+                        0xD2 if low24 == 0 && w1 == 0 => {
+                            offset = 0;
+                            cond_stack.clear();
+                        }
+                        0xD3 if low24 == 0 => {
+                            offset = w1;
+                        }
+                        0xDC if low24 == 0 => {
+                            offset = offset.wrapping_add(w1);
+                        }
+                        _ => {
+                            return Err(CheatDecodeError::UnsupportedFormat(format!(
+                                "unsupported ARDS control code {w0:08X} {w1:08X}"
+                            )));
+                        }
+                    }
+                }
+                0xE => {
+                    let base_addr = offset.wrapping_add(addr_28);
+                    let byte_len = w1 as u64;
+                    let data_lines_u64 = byte_len.div_ceil(8);
+                    let remaining_lines = (lines.len() - idx) as u64;
+                    if data_lines_u64 > remaining_lines {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "truncated ARDS 0xE patch block: needs {data_lines_u64} data lines for {byte_len} bytes, only {remaining_lines} available"
+                        )));
+                    }
+                    let data_lines = data_lines_u64 as usize;
+                    let mut patch = Vec::with_capacity(data_lines * 8);
+                    for &(d0, d1) in &lines[idx..idx + data_lines] {
+                        patch.extend_from_slice(&d0.to_le_bytes());
+                        patch.extend_from_slice(&d1.to_le_bytes());
+                    }
+                    idx += data_lines;
+                    patch.truncate(byte_len as usize);
+
+                    let mut pos = 0usize;
+                    while pos + 4 <= patch.len() {
+                        let val = u32::from_le_bytes([
+                            patch[pos],
+                            patch[pos + 1],
+                            patch[pos + 2],
+                            patch[pos + 3],
+                        ]);
+                        writes.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: base_addr.wrapping_add(pos as u32),
+                            value: val,
+                            width: CheatWidth::U32,
+                            compare: None,
+                        });
+                        pos += 4;
+                    }
+                    if pos + 2 <= patch.len() {
+                        let val = u16::from_le_bytes([patch[pos], patch[pos + 1]]) as u32;
+                        writes.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: base_addr.wrapping_add(pos as u32),
+                            value: val,
+                            width: CheatWidth::U16,
+                            compare: None,
+                        });
+                        pos += 2;
+                    }
+                    if pos < patch.len() {
+                        writes.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: base_addr.wrapping_add(pos as u32),
+                            value: patch[pos] as u32,
+                            width: CheatWidth::U8,
+                            compare: None,
+                        });
+                    }
+                }
+                _ => {
+                    return Err(CheatDecodeError::UnsupportedFormat(format!(
+                        "unsupported ARDS opcode 0x{op:X} in '{w0:08X} {w1:08X}'"
+                    )));
+                }
+            }
+        }
+
+        Ok(writes)
+    }
+}
+
+impl CheatCodeDecoder for ArdsCheatDecoder {
+    fn format_name(&self) -> &'static str {
+        "Action Replay DS"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let writes = Self::decode_script(code)?;
+        match writes.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(CheatDecodeError::InvalidSyntax(String::from(
+                "ARDS script produced no RAM write operations",
+            ))),
+            many => Err(CheatDecodeError::InvalidSyntax(format!(
+                "ARDS script produced {} writes; use ArdsCheatDecoder::decode_script",
+                many.len()
+            ))),
+        }
+    }
+}
+
 /// Platform-wide Cheat Engine coordinating decoding, per-frame RAM application, and CoW ROM
 /// patching with zero hot-loop cost.
 #[derive(Clone, Debug, Default)]
@@ -319,19 +578,53 @@ impl CheatEngine {
         self.last_rom_sync_revision = u64::MAX;
     }
 
-    /// Auto-detects format (`Raw`, `NES Game Genie`, `SNES Game Genie`, `Pro Action Replay`) for
-    /// `system`, decodes `code`, and adds an enabled entry to the table.
+    /// Auto-detects format (`Raw`, `NES Game Genie`, `SNES Game Genie`, `Pro Action Replay`,
+    /// `Action Replay DS`) for `system`, decodes `code`, and adds enabled entry/entries to the
+    /// table (returning the first added entry ID).
     pub fn parse_and_add(
         &mut self,
         system: SystemId,
         name: impl Into<String>,
         code: &str,
     ) -> Result<u32, CheatDecodeError> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if system == SystemId::Nds && !trimmed.contains(':') {
+            let stripped: String = trimmed
+                .chars()
+                .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+                .collect();
+            if !(stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit())) {
+                let kinds = ArdsCheatDecoder::decode_script(trimmed)?;
+                if kinds.is_empty() {
+                    return Err(CheatDecodeError::InvalidSyntax(String::from(
+                        "ARDS script produced no RAM write operations",
+                    )));
+                }
+                let label = name.into();
+                let mut first_id = 0u32;
+                for (i, kind) in kinds.into_iter().enumerate() {
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label.clone(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind,
+                    });
+                    if i == 0 {
+                        first_id = id;
+                    }
+                }
+                return Ok(first_id);
+            }
+        }
         let kind = Self::decode_for_system(system, code)?;
         let id = self.table.add(CheatEntry {
             id: 0,
             name: name.into(),
-            raw_code: code.trim().to_string(),
+            raw_code: trimmed.to_string(),
             enabled: true,
             kind,
         });
@@ -377,7 +670,14 @@ impl CheatEngine {
                     Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()))
                 }
             }
-            SystemId::Msx | SystemId::Nds | SystemId::Psp => {
+            SystemId::Nds => {
+                if stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
+                    ProActionReplayDecoder.decode(trimmed)
+                } else {
+                    ArdsCheatDecoder.decode(trimmed)
+                }
+            }
+            SystemId::Msx | SystemId::Psp => {
                 if stripped.len() == 8 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
                     ProActionReplayDecoder.decode(trimmed)
                 } else {
@@ -790,5 +1090,248 @@ mod tests {
                 current: 2
             }
         );
+    }
+
+    #[test]
+    fn ards_decodes_8_16_32_bit_writes() {
+        assert_eq!(ArdsCheatDecoder.format_name(), "Action Replay DS");
+
+        let w32 = ArdsCheatDecoder.decode("020A1234 12345678").unwrap();
+        assert_eq!(
+            w32,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x020A_1234,
+                value: 0x1234_5678,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+
+        let w16 = ArdsCheatDecoder.decode("120A1238 ABCD03E7").unwrap();
+        assert_eq!(
+            w16,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x020A_1238,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+
+        let w8 = ArdsCheatDecoder.decode("220A123A FFFFFF63").unwrap();
+        assert_eq!(
+            w8,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x020A_123A,
+                value: 0x63,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+    }
+
+    #[test]
+    fn ards_decodes_offset_conditionals_patch_block_and_terminator() {
+        // D3 sets offset, DC adds to offset, D2 resets offset and clears conditionals.
+        let offset_script = "\
+            D3000000 02000000\n\
+            000A1000 DEADBEEF\n\
+            DC000000 00000100\n\
+            100A1004 00001234; 200A1006 0000007F\n\
+            D2000000 00000000\n\
+            220B0000 00000001";
+        let writes = ArdsCheatDecoder::decode_script(offset_script).unwrap();
+        assert_eq!(
+            writes,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x020A_1000,
+                    value: 0xDEAD_BEEF,
+                    width: CheatWidth::U32,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x020A_1104,
+                    value: 0x1234,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x020A_1106,
+                    value: 0x7F,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x020B_0000,
+                    value: 0x01,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+            ]
+        );
+
+        // Single offset-adjusted write also works via CheatCodeDecoder::decode.
+        let single_offset = ArdsCheatDecoder
+            .decode("D3000000 02000000; 00000040 00000099; D2000000 00000000")
+            .unwrap();
+        assert_eq!(
+            single_offset,
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0200_0040,
+                value: 0x99,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+
+        // Conditionals 0x3..=0xA: exact 0x5 and unmasked 0x9 preserve `compare`, others parse cleanly.
+        let cond_script = "\
+            52001000 00000005\n\
+            02001000 00000009\n\
+            D0000000 00000000\n\
+            92001004 0000000A\n\
+            12001004 000000FF\n\
+            D0000000 00000000\n\
+            94000130 FFFB0000\n\
+            32001008 00000010\n\
+            4200100C 00000020\n\
+            62001010 00000000\n\
+            72001014 00000001\n\
+            82001018 00000002\n\
+            A200101C 00000003\n\
+            22001020 00000042\n\
+            D2000000 00000000";
+        let cond_writes = ArdsCheatDecoder::decode_script(cond_script).unwrap();
+        assert_eq!(
+            cond_writes,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_1000,
+                    value: 9,
+                    width: CheatWidth::U32,
+                    compare: Some(5),
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_1004,
+                    value: 0xFF,
+                    width: CheatWidth::U16,
+                    compare: Some(0x0A),
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_1020,
+                    value: 0x42,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+            ]
+        );
+
+        // 0xE patch block: 7 bytes -> 1x U32 + 1x U16 + 1x U8 with offset adjustment.
+        let patch_script = "\
+            D3000000 02000000\n\
+            E0000200 00000007\n\
+            44332211 00776655\n\
+            D2000000 00000000";
+        let patch_writes = ArdsCheatDecoder::decode_script(patch_script).unwrap();
+        assert_eq!(
+            patch_writes,
+            vec![
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_0200,
+                    value: 0x4433_2211,
+                    width: CheatWidth::U32,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_0204,
+                    value: 0x6655,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+                CheatKind::RamWrite {
+                    region_id: 0,
+                    addr: 0x0200_0206,
+                    value: 0x77,
+                    width: CheatWidth::U8,
+                    compare: None,
+                },
+            ]
+        );
+
+        // CheatEngine::parse_and_add integrates multi-entry ARDS scripts for SystemId::Nds.
+        let mut engine = CheatEngine::new();
+        let first_id = engine
+            .parse_and_add(SystemId::Nds, "NDS Patch", patch_script)
+            .unwrap();
+        assert_eq!(first_id, 1);
+        assert_eq!(engine.table().entries().len(), 3);
+    }
+
+    #[test]
+    fn ards_rejects_invalid_codes() {
+        assert_eq!(
+            ArdsCheatDecoder::decode_script("   ; \n  "),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        // Odd number of words.
+        assert!(matches!(
+            ArdsCheatDecoder::decode_script("020A1234"),
+            Err(CheatDecodeError::InvalidLength { .. })
+        ));
+        // Word not 8 hex digits.
+        assert!(matches!(
+            ArdsCheatDecoder::decode_script("020A123 00000001"),
+            Err(CheatDecodeError::InvalidLength { .. })
+        ));
+        // Non-hex character.
+        assert_eq!(
+            ArdsCheatDecoder::decode_script("020A123G 00000001"),
+            Err(CheatDecodeError::InvalidCharacter('G'))
+        );
+        // Unsupported opcodes (0xB, 0xC, 0xF, bad 0xD subtype, malformed D2).
+        assert!(matches!(
+            ArdsCheatDecoder::decode_script("F2000000 00000000"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
+        assert!(matches!(
+            ArdsCheatDecoder::decode_script("B2000000 00000000"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
+        assert!(matches!(
+            ArdsCheatDecoder::decode_script("D2000001 00000000"),
+            Err(CheatDecodeError::UnsupportedFormat(_))
+        ));
+        // Truncated 0xE patch block and overflow-guarded huge length.
+        assert!(matches!(
+            ArdsCheatDecoder::decode_script("E2000100 00000010\n11223344 55667788"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            ArdsCheatDecoder::decode_script("E2000100 FFFFFFFF"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        // Single-entry decode rejects empty-effect control-only scripts and multi-write scripts.
+        assert!(matches!(
+            ArdsCheatDecoder.decode("D2000000 00000000"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            ArdsCheatDecoder.decode("02000000 00000001\n02000004 00000002"),
+            Err(CheatDecodeError::InvalidSyntax(_))
+        ));
     }
 }

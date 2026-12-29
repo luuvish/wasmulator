@@ -13,8 +13,8 @@ pub mod storage;
 
 pub use audio_drc::{DrcConfig, DrcResampler, DrcResamplerSnapshot, SINC_PHASES, SINC_TAPS};
 pub use cheat::{
-    CheatEngine, NesGameGenieDecoder, ProActionReplayDecoder, RamCandidate, RamSearcher,
-    RawCheatDecoder, SearchFilter, SearchWidth, SnesGameGenieDecoder,
+    ArdsCheatDecoder, CheatEngine, NesGameGenieDecoder, ProActionReplayDecoder, RamCandidate,
+    RamSearcher, RawCheatDecoder, SearchFilter, SearchWidth, SnesGameGenieDecoder,
 };
 pub use fastmem::{
     DirtyPageBitset, FastmemPageTable, PageEntry, PageKind, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,

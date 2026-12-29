@@ -429,16 +429,28 @@ impl GpuCommandBuffer {
     }
 
     fn write_command_raw(&mut self, opcode: GpuCommandOpcode, flags: u16, payload: &[u8]) {
+        self.write_command_parts(opcode, flags, payload, &[]);
+    }
+
+    fn write_command_parts(
+        &mut self,
+        opcode: GpuCommandOpcode,
+        flags: u16,
+        header: &[u8],
+        data: &[u8],
+    ) {
         if self.bytes.len() < Self::STREAM_HEADER_LEN {
             self.clear();
         }
-        let payload_len = payload.len() as u32;
+        let total = header.len() + data.len();
+        let pad = (4 - (total & 3)) & 3;
+        self.bytes.reserve(8 + total + pad);
         self.bytes.extend_from_slice(&(opcode as u16).to_le_bytes());
         self.bytes.extend_from_slice(&flags.to_le_bytes());
-        self.bytes.extend_from_slice(&payload_len.to_le_bytes());
-        self.bytes.extend_from_slice(payload);
+        self.bytes.extend_from_slice(&(total as u32).to_le_bytes());
+        self.bytes.extend_from_slice(header);
+        self.bytes.extend_from_slice(data);
         // Pad to 4-byte alignment so JS TypedArray views stay aligned.
-        let pad = (4 - (payload.len() & 3)) & 3;
         for _ in 0..pad {
             self.bytes.push(0);
         }
@@ -516,22 +528,12 @@ impl GpuCommandBuffer {
         header[12..14].copy_from_slice(&format.to_le_bytes());
         header[14..16].copy_from_slice(&flags.to_le_bytes());
         header[16..20].copy_from_slice(&(rgba_or_texels.len() as u32).to_le_bytes());
-        let total = header.len() + rgba_or_texels.len();
-        if self.bytes.len() < Self::STREAM_HEADER_LEN {
-            self.clear();
-        }
-        self.bytes
-            .extend_from_slice(&(GpuCommandOpcode::UploadTexture as u16).to_le_bytes());
-        self.bytes.extend_from_slice(&flags.to_le_bytes());
-        self.bytes.extend_from_slice(&(total as u32).to_le_bytes());
-        self.bytes.extend_from_slice(&header);
-        self.bytes.extend_from_slice(rgba_or_texels);
-        let pad = (4 - (total & 3)) & 3;
-        for _ in 0..pad {
-            self.bytes.push(0);
-        }
-        self.command_count = self.command_count.wrapping_add(1);
-        self.bytes[8..12].copy_from_slice(&self.command_count.to_le_bytes());
+        self.write_command_parts(
+            GpuCommandOpcode::UploadTexture,
+            flags,
+            &header,
+            rgba_or_texels,
+        );
     }
 
     pub fn push_bind_texture(&mut self, slot: u32, content_hash: u64) {
@@ -542,24 +544,31 @@ impl GpuCommandBuffer {
     }
 
     pub fn push_set_uniforms(&mut self, slot: u32, data: &[u8]) {
-        if self.bytes.len() < Self::STREAM_HEADER_LEN {
-            self.clear();
-        }
-        let total = 8 + data.len();
-        self.bytes
-            .extend_from_slice(&(GpuCommandOpcode::SetUniforms as u16).to_le_bytes());
-        self.bytes.extend_from_slice(&0u16.to_le_bytes());
-        self.bytes.extend_from_slice(&(total as u32).to_le_bytes());
-        self.bytes.extend_from_slice(&slot.to_le_bytes());
-        self.bytes
-            .extend_from_slice(&(data.len() as u32).to_le_bytes());
-        self.bytes.extend_from_slice(data);
-        let pad = (4 - (total & 3)) & 3;
-        for _ in 0..pad {
-            self.bytes.push(0);
-        }
-        self.command_count = self.command_count.wrapping_add(1);
-        self.bytes[8..12].copy_from_slice(&self.command_count.to_le_bytes());
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&slot.to_le_bytes());
+        header[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        self.write_command_parts(GpuCommandOpcode::SetUniforms, 0, &header, data);
+    }
+
+    /// Emits `GpuCommandOpcode::UploadVertices` (`0x0009`) with locked payload layout:
+    /// `[stride_bytes: u16 LE, reserved: u16 (0), vertex_count: u32 LE, data...]` (4-byte padded).
+    pub fn push_upload_vertices(&mut self, stride_bytes: u16, vertex_count: u32, data: &[u8]) {
+        let mut header = [0u8; 8];
+        header[0..2].copy_from_slice(&stride_bytes.to_le_bytes());
+        header[2..4].copy_from_slice(&0u16.to_le_bytes());
+        header[4..8].copy_from_slice(&vertex_count.to_le_bytes());
+        self.write_command_parts(GpuCommandOpcode::UploadVertices, 0, &header, data);
+    }
+
+    /// Emits `GpuCommandOpcode::UploadIndices` (`0x000A`) with locked payload layout:
+    /// `[index_format: u16 LE (0=u16, 1=u32), reserved: u16 (0), index_count: u32 LE, data...]`
+    /// (4-byte padded).
+    pub fn push_upload_indices(&mut self, index_format: u16, index_count: u32, data: &[u8]) {
+        let mut header = [0u8; 8];
+        header[0..2].copy_from_slice(&index_format.to_le_bytes());
+        header[2..4].copy_from_slice(&0u16.to_le_bytes());
+        header[4..8].copy_from_slice(&index_count.to_le_bytes());
+        self.write_command_parts(GpuCommandOpcode::UploadIndices, 0, &header, data);
     }
 
     pub fn push_draw_arrays(&mut self, topology: u32, first_vertex: u32, vertex_count: u32) {
@@ -743,5 +752,184 @@ mod tests {
                 GpuCommandOpcode::EndPass,
             ]
         );
+    }
+
+    #[test]
+    fn gpu_command_buffer_full_3d_wgp1_round_trip() {
+        let mut cmd = GpuCommandBuffer::with_capacity(1024);
+        let texels = [0xAAu8, 0xBB, 0xCC, 0xFF, 0x11, 0x22, 0x33, 0xFF];
+        let uniform0 = [0x5Au8; 64];
+        let vertices: Vec<u8> = (0..144).map(|i| (i & 0xFF) as u8).collect();
+        // 3 u16 indices = 6 bytes (not a multiple of 4 -> exercises 4-byte padding).
+        let indices_u16: [u8; 6] = [0, 0, 1, 0, 2, 0];
+        let indices_u32: [u8; 12] = [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+
+        cmd.push_begin_pass(0, 3, 0xFF10_2030, 1.0);
+        cmd.push_bind_pipeline(ShaderPipelineId::Nds3d, 0x0005);
+        cmd.push_set_viewport(0.0, 0.0, 256.0, 192.0, 0.0, 1.0);
+        cmd.push_set_scissor(8, 12, 240, 168);
+        cmd.push_upload_texture(0x1122_3344_5566_7788, 2, 1, 0, 0x0003, &texels);
+        cmd.push_bind_texture(0, 0x1122_3344_5566_7788);
+        cmd.push_set_uniforms(0, &uniform0);
+        cmd.push_upload_vertices(48, 3, &vertices);
+        cmd.push_upload_indices(0, 3, &indices_u16);
+        cmd.push_upload_indices(1, 3, &indices_u32);
+        cmd.push_bind_virtual_rtt(1, 2);
+        cmd.push_draw_indexed(3, 3, 0, -1);
+        cmd.push_end_pass();
+        cmd.push_capture_virtual_rtt(2, 0, 0x0007, 256, 192);
+
+        let raw = cmd.as_bytes();
+        assert_eq!(&raw[0..4], &GPU_COMMAND_STREAM_MAGIC);
+        assert_eq!(
+            u16::from_le_bytes([raw[4], raw[5]]),
+            GPU_COMMAND_STREAM_VERSION
+        );
+        assert_eq!(u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]), 14);
+        assert_eq!(raw.len() % 4, 0);
+
+        let decoded: Vec<GpuCommand<'_>> = cmd.iter().collect();
+        assert_eq!(decoded.len(), 14);
+        assert_eq!(
+            decoded.iter().map(|c| c.opcode).collect::<Vec<_>>(),
+            vec![
+                GpuCommandOpcode::BeginPass,
+                GpuCommandOpcode::BindPipeline,
+                GpuCommandOpcode::SetViewport,
+                GpuCommandOpcode::SetScissor,
+                GpuCommandOpcode::UploadTexture,
+                GpuCommandOpcode::BindTexture,
+                GpuCommandOpcode::SetUniforms,
+                GpuCommandOpcode::UploadVertices,
+                GpuCommandOpcode::UploadIndices,
+                GpuCommandOpcode::UploadIndices,
+                GpuCommandOpcode::BindVirtualRtt,
+                GpuCommandOpcode::DrawIndexed,
+                GpuCommandOpcode::EndPass,
+                GpuCommandOpcode::CaptureVirtualRtt,
+            ]
+        );
+
+        // Verify UploadTexture payload layout.
+        let tex_cmd = decoded[4];
+        assert_eq!(tex_cmd.flags, 0x0003);
+        assert_eq!(
+            u64::from_le_bytes(tex_cmd.payload[0..8].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(
+            u16::from_le_bytes([tex_cmd.payload[8], tex_cmd.payload[9]]),
+            2
+        );
+        assert_eq!(
+            u16::from_le_bytes([tex_cmd.payload[10], tex_cmd.payload[11]]),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(tex_cmd.payload[16..20].try_into().unwrap()),
+            texels.len() as u32
+        );
+        assert_eq!(&tex_cmd.payload[20..], &texels);
+
+        // Verify SetUniforms payload layout.
+        let uni_cmd = decoded[6];
+        assert_eq!(
+            u32::from_le_bytes(uni_cmd.payload[0..4].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(uni_cmd.payload[4..8].try_into().unwrap()),
+            64
+        );
+        assert_eq!(&uni_cmd.payload[8..], &uniform0);
+
+        // Verify UploadVertices locked layout: [stride: u16 LE, reserved: u16 (0), count: u32 LE, data...].
+        let vtx_cmd = decoded[7];
+        assert_eq!(vtx_cmd.flags, 0);
+        assert_eq!(
+            u16::from_le_bytes([vtx_cmd.payload[0], vtx_cmd.payload[1]]),
+            48
+        );
+        assert_eq!(
+            u16::from_le_bytes([vtx_cmd.payload[2], vtx_cmd.payload[3]]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(vtx_cmd.payload[4..8].try_into().unwrap()),
+            3
+        );
+        assert_eq!(&vtx_cmd.payload[8..], vertices.as_slice());
+
+        // Verify UploadIndices (u16, 6-byte payload + 2-byte stream alignment padding).
+        let idx16_cmd = decoded[8];
+        assert_eq!(idx16_cmd.flags, 0);
+        assert_eq!(
+            u16::from_le_bytes([idx16_cmd.payload[0], idx16_cmd.payload[1]]),
+            0
+        );
+        assert_eq!(
+            u16::from_le_bytes([idx16_cmd.payload[2], idx16_cmd.payload[3]]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(idx16_cmd.payload[4..8].try_into().unwrap()),
+            3
+        );
+        assert_eq!(&idx16_cmd.payload[8..], &indices_u16);
+
+        // Verify UploadIndices (u32).
+        let idx32_cmd = decoded[9];
+        assert_eq!(
+            u16::from_le_bytes([idx32_cmd.payload[0], idx32_cmd.payload[1]]),
+            1
+        );
+        assert_eq!(
+            u16::from_le_bytes([idx32_cmd.payload[2], idx32_cmd.payload[3]]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(idx32_cmd.payload[4..8].try_into().unwrap()),
+            3
+        );
+        assert_eq!(&idx32_cmd.payload[8..], &indices_u32);
+
+        // Verify BindVirtualRtt.
+        let rtt_bind = decoded[10];
+        assert_eq!(
+            u32::from_le_bytes(rtt_bind.payload[0..4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(rtt_bind.payload[4..8].try_into().unwrap()),
+            2
+        );
+
+        // Verify DrawIndexed.
+        let draw = decoded[11];
+        assert_eq!(
+            u32::from_le_bytes(draw.payload[0..4].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            u32::from_le_bytes(draw.payload[4..8].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            u32::from_le_bytes(draw.payload[8..12].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            i32::from_le_bytes(draw.payload[12..16].try_into().unwrap()),
+            -1
+        );
+
+        // Verify CaptureVirtualRtt.
+        let cap = decoded[13];
+        assert_eq!(cap.flags, 0x0007);
+        assert_eq!(u32::from_le_bytes(cap.payload[0..4].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes([cap.payload[4], cap.payload[5]]), 0);
+        assert_eq!(u16::from_le_bytes([cap.payload[6], cap.payload[7]]), 0x0007);
+        assert_eq!(u16::from_le_bytes([cap.payload[8], cap.payload[9]]), 256);
+        assert_eq!(u16::from_le_bytes([cap.payload[10], cap.payload[11]]), 192);
     }
 }

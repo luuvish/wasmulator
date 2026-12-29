@@ -5,8 +5,9 @@
 /// Generates a `#[wasm_bindgen]` struct wrapping [`crate::WasmMachineBridge`] with the full
 /// wasmulator Hybrid ABI:
 /// - **Control / Metadata Plane**: `descriptor_json`, `hot_buffer_layout_json`, `reset`,
-///   `mount_media`, `eject_media`, `mount_firmware`, `save_state`, `load_state`, cheat controls,
-///   rewind controls, `.wmov` recording/playback, and `DebugInspector` queries.
+///   `mount_media`, `mount_host_media` (when `wasm32` + `host-block-imports` feature is enabled),
+///   `eject_media`, `mount_firmware`, `save_state`, `load_state`, cheat controls, rewind controls,
+///   `.wmov` recording/playback, and `DebugInspector` queries.
 /// - **Hot Per-Frame Data Plane**: fixed linear-memory pointer accessors (`input_buffer_ptr`,
 ///   `video_buffer_ptr`, `audio_buffer_ptr`, `gpu_cmd_buffer_ptr`, `block_io_buffer_ptr`),
 ///   `memory_epoch`, and zero-allocation scalar `run_frame`.
@@ -23,6 +24,52 @@
 ///     schema_version: 1
 /// );
 /// ```
+/// Internal helper macro evaluated against `wasmulator-wasm-bridge`'s own `host-block-imports`
+/// feature so downstream crates without that Cargo feature stay 100% unchanged and warning-free.
+#[cfg(all(target_arch = "wasm32", feature = "host-block-imports"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __wasmulator_export_host_media {
+    ($wrapper:ident) => {
+        #[::wasm_bindgen::prelude::wasm_bindgen]
+        impl $wrapper {
+            /// Mounts a large (>64 MiB) synchronous host-backed media image (Web Worker
+            /// `FileReaderSync` or OPFS `FileSystemSyncAccessHandle`) via `globalThis`
+            /// `__wasmulator_host_block_*` bindings wrapped in a 64 KiB × 256 (16 MiB) LRU cache.
+            pub fn mount_host_media(
+                &mut self,
+                slot_id: u8,
+                handle: u32,
+                byte_len: f64,
+                writable: bool,
+            ) -> Result<(), String> {
+                if !(0.0..=9_007_199_254_740_991.0).contains(&byte_len) || byte_len.fract() != 0.0 {
+                    return Err(String::from(
+                        "invalid host media byte_len (expected non-negative safe integer)",
+                    ));
+                }
+                self.inner
+                    .mount_host_media(
+                        slot_id,
+                        handle,
+                        byte_len as u64,
+                        writable,
+                        $crate::WasmExternBlockCallbacks,
+                    )
+                    .map_err(|e| e.to_string())
+            }
+        }
+    };
+}
+
+/// No-op expansion when not targeting `wasm32` with `host-block-imports`.
+#[cfg(not(all(target_arch = "wasm32", feature = "host-block-imports")))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __wasmulator_export_host_media {
+    ($wrapper:ident) => {};
+}
+
 #[macro_export]
 macro_rules! export_wasm_machine {
     (
@@ -294,6 +341,8 @@ macro_rules! export_wasm_machine {
                 Self::new()
             }
         }
+
+        $crate::__wasmulator_export_host_media!($wrapper);
     };
 }
 

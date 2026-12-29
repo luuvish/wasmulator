@@ -9,6 +9,8 @@ pub mod host_storage;
 pub mod layout;
 
 pub use bridge::{WasmMachineBridge, DEFAULT_AUDIO_RING_FRAMES, DEFAULT_GPU_CMD_CAPACITY};
+#[cfg(all(target_arch = "wasm32", feature = "host-block-imports"))]
+pub use host_storage::wasm_extern::WasmExternBlockCallbacks;
 pub use host_storage::{HostBlockCallbacks, HostBlockStorage};
 pub use layout::{FrameRunSummary, HotBufferLayout, MemoryEpochTracker};
 
