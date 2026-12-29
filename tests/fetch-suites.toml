@@ -2216,3 +2216,32 @@ expected_files = [
   "polyrastertest.nds",
 ]
 sha256 = "56f6a80d526808dd7afeb888e3cf5408f1c4e5beb03fe0d92be79a5583c6a6ba"
+
+# =============================================================================
+# Tier 2: Open-Source GBA Hardware & Instruction Test ROMs (jsmolka/gba-tests)
+# Upstream commit: jsmolka/gba-tests @ a7113b67e63f83a9b321696ddd7042ccfad6c881
+# =============================================================================
+
+[[suites]]
+id = "gba-jsmolka-tests"
+system = "gba"
+tier = 2
+description = "jsmolka/gba-tests MIT GBA ARM7TDMI ARM and Thumb hardware verification ROMs"
+upstream_repo = "https://github.com/jsmolka/gba-tests"
+license = "MIT"
+license_url = "https://github.com/jsmolka/gba-tests/blob/a7113b67e63f83a9b321696ddd7042ccfad6c881/LICENSE"
+attribution = "Jakub Smolka (jsmolka)"
+
+[[suites.assets]]
+id = "gba-jsmolka-arm"
+kind = "file"
+url = "https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881/arm/arm.gba"
+dest = "gba/jsmolka-tests/arm/arm.gba"
+sha256 = "77ee88662552bdc885c1080c0172ff119d54db791bd73b21808cf1ff1fe5b40e"
+
+[[suites.assets]]
+id = "gba-jsmolka-thumb"
+kind = "file"
+url = "https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881/thumb/thumb.gba"
+dest = "gba/jsmolka-tests/thumb/thumb.gba"
+sha256 = "b5cb2291df4ab314b31c598acd9bff2ccfa0b38efff29daadfe97422ce369b67"

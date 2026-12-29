@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: MIT
+# Declarative open-source GBA verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/gba.toml [--filter <name>]
+#
+# All open-source GBA test ROMs are procured on demand into git-ignored
+# `local/test-suites/` via `python3 tools/test-fetch/fetch-suites.py --system gba`.
+# Zero ROM or proprietary BIOS binaries are committed to Git.
+#
+# Note: Tier 1 CPU suites (`SingleStepTests/ARM7TDMI` + ARMv4T hardware quirks)
+# run via `cargo test -p wasmulator-cpu-arm --release`, and full GBA hardware
+# unit & integration suites (waitstates/prefetch, 4 DMA channels, 4 timers,
+# scanline PPU Modes 0-5 + affine/windows/blend + LCD gamma, 4-ch PSG + dual
+# Direct Sound FIFO, SRAM/EEPROM/Flash/RTC, Clean-Room HLE BIOS SWIs,
+# GameShark/Action Replay cheats, SaveState/Rewind) run via
+# `cargo test -p wasmulator-gba --release`.
+
+schema_version = 1
+system = "gba"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated determinism invariants (docs/architecture/04-verification-and-oracle.md Section 5):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism: run(N), rewind(K), replay(K) == identical state/frame/audio
+# - Smoke movie exercises all 10 GBA buttons (D-Pad, A, B, L, R, Start, Select) via WMOV v2.
+[determinism]
+smoke_rom = "gba/jsmolka-tests/arm/arm.gba"
+smoke_movie = "tests/movies/gba-smoke.wmov.jsonl"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. jsmolka/gba-tests (MIT) — GBA ARM7TDMI ARM & Thumb Verification ROMs
+# =============================================================================
+
+[[cases]]
+name = "jsmolka-arm-180f"
+suite = "gba-jsmolka-tests"
+category = "cpu"
+rom = "gba/jsmolka-tests/arm/arm.gba"
+frames = 180
+required = true
+description = "jsmolka/gba-tests ARM-mode instruction suite under clean-room HLE BIOS & 180-frame 240x160 render"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "jsmolka-thumb-180f"
+suite = "gba-jsmolka-tests"
+category = "cpu"
+rom = "gba/jsmolka-tests/thumb/thumb.gba"
+frames = 180
+required = true
+description = "jsmolka/gba-tests Thumb-mode instruction suite under clean-room HLE BIOS & 180-frame 240x160 render"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
