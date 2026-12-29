@@ -18,7 +18,8 @@ use crate::dma::PsxDma;
 use crate::gpu::PsxGpu;
 use crate::hle_bios::{
     build_virtual_bios_rom, handle_a0, handle_b0, handle_c0, handle_hle_exception_vector,
-    handle_hle_syscall, PsxHleBios, VECTOR_A0, VECTOR_B0, VECTOR_C0, VECTOR_EXC,
+    handle_hle_return_from_exception, handle_hle_syscall, PsxHleBios, VECTOR_A0, VECTOR_B0,
+    VECTOR_C0, VECTOR_EXC, VECTOR_EXC_RET,
 };
 use crate::mdec::PsxMdec;
 use crate::profile::{PsxConfig, PSX_BIOS_BYTES, PSX_MAIN_RAM_BYTES, PSX_SCRATCHPAD_BYTES};
@@ -227,7 +228,8 @@ impl PsxBus {
     }
 
     fn execute_dma_channel(&mut self, ch: usize) {
-        if !self.dma.channel_master_enabled(ch) || !self.dma.channels[ch].is_active() {
+        if !self.dma.channel_master_enabled(ch) || !self.dma.channels[ch].is_active_for_channel(ch)
+        {
             self.dma.pending_channels &= !(1 << ch);
             return;
         }
@@ -251,7 +253,12 @@ impl PsxBus {
             1 => {
                 let mut addr = self.dma.channels[1].madr & 0x001F_FFFC;
                 let step = self.dma.channels[1].step_bytes();
-                let words = self.dma.channels[1].transfer_words();
+                let mut words = self.dma.channels[1].transfer_words();
+                // If SyncMode 1 was started with block_count == 0 (e.g., 4-bit/8-bit single
+                // 8x8 block smaller than one 32-word block), drain all ready MDEC output words.
+                if words == 0 && self.dma.channels[1].sync_mode() == 1 {
+                    words = self.mdec.out_fifo_len() as u32;
+                }
                 if !self.dma.channels[1].from_ram() {
                     for _ in 0..words {
                         let w = self.mdec.read_data();
@@ -304,26 +311,18 @@ impl PsxBus {
             }
             // Channel 4: SPU (Main RAM <-> SPU 512 KiB Sound RAM)
             4 => {
-                let mut addr = self.dma.channels[4].madr & 0x001F_FFFC;
-                let step = self.dma.channels[4].step_bytes();
                 let words = self.dma.channels[4].transfer_words();
-                if self.dma.channels[4].from_ram() {
-                    for _ in 0..words {
-                        let w = self.peek_ram_u32(addr);
-                        self.spu.dma_write_u32(w);
-                        addr = (addr.wrapping_add(step as u32)) & 0x001F_FFFC;
-                    }
-                } else {
-                    for _ in 0..words {
-                        let w = self.spu.dma_read_u32();
-                        self.dma_write_ram_u32(addr, w);
-                        addr = (addr.wrapping_add(step as u32)) & 0x001F_FFFC;
-                    }
+                self.perform_dma4_data_transfer();
+                // SyncMode 1 (Block) keeps CHCR.bit24 busy over realistic SPU DMA latency
+                // (~16 cycles/word) so CPU code can interleave and measure transfer timing.
+                if self.dma.channels[4].sync_mode() == 1 && words > 0 {
+                    self.dma.pending_channels &= !(1 << 4);
+                    self.dma.dma4_busy_cycles = words.saturating_mul(16).max(32);
+                    return;
                 }
-                if self.spu.irq_pending() {
-                    self.i_stat |= IRQ_SPU;
-                }
-                self.dma.channels[4].madr = addr;
+                let irq = self.dma.mark_channel_complete(4);
+                self.i_stat |= irq;
+                return;
             }
             // Channel 5: PIO Expansion Port (no-op completion)
             5 => {}
@@ -346,6 +345,43 @@ impl PsxBus {
 
         let irq = self.dma.mark_channel_complete(ch);
         self.i_stat |= irq;
+    }
+
+    /// Advances an in-flight timed SPU DMA4 transfer by `cycles`, completing it cleanly on expiry.
+    pub fn tick_dma4(&mut self, cycles: u32) {
+        if self.dma.dma4_busy_cycles == 0 {
+            return;
+        }
+        if cycles >= self.dma.dma4_busy_cycles {
+            self.dma.dma4_busy_cycles = 0;
+            let irq = self.dma.mark_channel_complete(4);
+            self.i_stat |= irq;
+        } else {
+            self.dma.dma4_busy_cycles -= cycles;
+        }
+    }
+
+    fn perform_dma4_data_transfer(&mut self) {
+        let mut addr = self.dma.channels[4].madr & 0x001F_FFFC;
+        let step = self.dma.channels[4].step_bytes();
+        let words = self.dma.channels[4].transfer_words();
+        if self.dma.channels[4].from_ram() {
+            for _ in 0..words {
+                let w = self.peek_ram_u32(addr);
+                self.spu.dma_write_u32(w);
+                addr = (addr.wrapping_add(step as u32)) & 0x001F_FFFC;
+            }
+        } else {
+            for _ in 0..words {
+                let w = self.spu.dma_read_u32();
+                self.dma_write_ram_u32(addr, w);
+                addr = (addr.wrapping_add(step as u32)) & 0x001F_FFFC;
+            }
+        }
+        if self.spu.irq_pending() {
+            self.i_stat |= IRQ_SPU;
+        }
+        self.dma.channels[4].madr = addr;
     }
 
     /// Walks a GPU Linked-List Ordering Table starting at `start_addr` and submits packets to `GP0`.
@@ -419,7 +455,11 @@ impl PsxBus {
             // DMA Controller
             0x1F80_1080..=0x1F80_10FF => self.dma.read32(phys),
             // Root Timers
-            0x1F80_1100..=0x1F80_112F => self.timers.read_reg(phys),
+            0x1F80_1100..=0x1F80_112F => {
+                self.timers.fine_sync_cycles = 32_768;
+                self.yield_requested = true;
+                self.timers.read_reg(phys)
+            }
             // CD-ROM Controller
             0x1F80_1800..=0x1F80_1803 => u32::from(self.cdrom.read8(phys)),
             // GPU
@@ -430,8 +470,8 @@ impl PsxBus {
             0x1F80_1824 => self.mdec.read_status(),
             // SPU
             0x1F80_1C00..=0x1F80_1FFF => self.spu.read_u32(phys),
-            // Expansion 2 / BIOS post
-            0x1F80_2000..=0x1F80_2080 => 0,
+            // Expansion 2 / BIOS post (open bus on retail PS1)
+            0x1F80_2000..=0x1F80_2080 => 0xFFFF_FFFF,
             _ => 0,
         }
     }
@@ -490,6 +530,8 @@ impl PsxBus {
             }
             0x1F80_1100..=0x1F80_112F => {
                 self.timers.write_reg(phys, val);
+                self.timers.fine_sync_cycles = 32_768;
+                self.yield_requested = true;
             }
             0x1F80_1800..=0x1F80_1803 => {
                 let irq = self.cdrom.write8(phys, (val & 0xFF) as u8);
@@ -576,6 +618,8 @@ impl BusR3000a for PsxBus {
             return (self.sio.read_reg(phys) & 0xFFFF) as u16;
         }
         if (0x1F80_1100..=0x1F80_112F).contains(&phys) {
+            self.timers.fine_sync_cycles = 32_768;
+            self.yield_requested = true;
             return (self.timers.read_reg(phys) & 0xFFFF) as u16;
         }
         if (0x1F80_1000..0x1F80_3000).contains(&phys) {
@@ -752,6 +796,10 @@ impl BusR3000a for PsxBus {
                 } else {
                     None
                 }
+            }
+            VECTOR_EXC_RET => {
+                handle_hle_return_from_exception(self, state);
+                Some(false)
             }
             _ => None,
         }

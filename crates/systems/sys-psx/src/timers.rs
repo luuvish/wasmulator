@@ -194,6 +194,8 @@ pub struct PsxTimers {
     pub timers: [RootTimer; 3],
     pub in_hblank: bool,
     pub in_vblank: bool,
+    /// Remaining CPU cycles of fine-grained timer synchronization window after a timer MMIO access.
+    pub fine_sync_cycles: u32,
 }
 
 impl PsxTimers {
@@ -202,6 +204,7 @@ impl PsxTimers {
             timers: [RootTimer::new(), RootTimer::new(), RootTimer::new()],
             in_hblank: false,
             in_vblank: false,
+            fine_sync_cycles: 0,
         }
     }
 
@@ -211,6 +214,7 @@ impl PsxTimers {
         }
         self.in_hblank = false;
         self.in_vblank = false;
+        self.fine_sync_cycles = 0;
     }
 
     /// Reads a 16-bit or 32-bit timer register at `0x1F80_1100..=0x1F80_112F`.
@@ -259,11 +263,19 @@ impl PsxTimers {
         }
     }
 
-    /// Advances all 3 timers by `cpu_cycles` and returns bitmask of raised IRQs (`IRQ4..6`).
+    /// Advances all 3 timers by `cpu_cycles` assuming default 320px dotclock divider (`8`).
+    #[inline]
     pub fn tick(&mut self, cpu_cycles: u32) -> u32 {
-        let mut irq_mask = 0u32;
+        self.tick_with_dotclock(cpu_cycles, 8)
+    }
 
-        // Timer 0: System Clock (0/2) or Dotclock (1/3; ~11/7 * cpu_cycles / divider, approx * 1.57 -> 11/7).
+    /// Advances all 3 timers by `cpu_cycles` (using `dotclock_div` = `10/8/7/5/4` for
+    /// `256/320/368/512/640` GPU horizontal resolutions) and returns raised IRQ mask (`IRQ4..6`).
+    pub fn tick_with_dotclock(&mut self, cpu_cycles: u32, dotclock_div: u32) -> u32 {
+        let mut irq_mask = 0u32;
+        self.fine_sync_cycles = self.fine_sync_cycles.saturating_sub(cpu_cycles);
+
+        // Timer 0: System Clock (0/2) or Dotclock (1/3: 53.2224 MHz / dotclock_div = cpu_cycles * 11 / (7 * div)).
         {
             let t0 = &mut self.timers[0];
             let running = if t0.sync_enable() {
@@ -280,10 +292,10 @@ impl PsxTimers {
                 let ticks = if (t0.clock_source() & 1) == 0 {
                     cpu_cycles
                 } else {
-                    // Dotclock ~ 53.2224 MHz / 8 = 6.6528 MHz -> ~5.322 MHz (320px mode ≈ cpu_cycles * 11 / 56)
+                    let denom = 7u32.saturating_mul(dotclock_div.max(4));
                     let acc = t0.sub_cycles.wrapping_add(cpu_cycles.wrapping_mul(11));
-                    t0.sub_cycles = acc % 56;
-                    acc / 56
+                    t0.sub_cycles = acc % denom;
+                    acc / denom
                 };
                 if t0.advance_ticks(ticks) {
                     irq_mask |= IRQ_TIMER0;
@@ -327,6 +339,17 @@ impl PsxTimers {
         }
 
         irq_mask
+    }
+
+    /// Signals HBlank enter/leave transitions for Timer 0 sync modes and Timer 1 HBlank clocking.
+    pub fn set_hblank(&mut self, hblank: bool) -> u32 {
+        let entering = hblank && !self.in_hblank;
+        self.in_hblank = hblank;
+        if entering {
+            self.on_hblank()
+        } else {
+            0
+        }
     }
 
     /// Signals a scanline HBlank transition (clocks Timer 1 in HBlank mode and applies Timer 0 sync).

@@ -4020,3 +4020,94 @@ kind = "file"
 url = "https://raw.githubusercontent.com/pce-devel/PCE_Keyboard/1367d75ca0bc8d344d5d2a33535be91ba8e42207/Software/TEST_ROM/RELEASE/testkb.pce"
 dest = "pce/keyboard-test/testkb.pce"
 sha256 = "da34d05a1792da19ec653bf8c4b36f42a7351268b93a9b91f50b728e28efc24f"
+
+# =============================================================================
+# Phase 8 — PlayStation 1 / PSX Open Test Suites (MIT)
+# =============================================================================
+#
+# Tier 1: SingleStepTests/r3000 MIPS I R3000A single-step instruction vectors
+# Upstream commit: SingleStepTests/r3000 @ 51e227447d0b93882a8f13c87c6cee72819efdd3
+# 55 opcode suites (55,000 exact bus-cycle vectors) verified by
+# `crates/chips/cpu-mips-r3000a/tests/sst_r3000_tests.rs`.
+#
+# Tier 2: JaCzekanski/ps1-tests (build-158) real PlayStation 1 hardware test ROMs
+# Upstream commit: JaCzekanski/ps1-tests @ 5f73d61b27a8d51269b54dde1c456d2d2f7dc865
+# Real hardware `.exe` suites + `psx.log` and `vram*.png` goldens covering CPU,
+# DMA, Timers, GTE, GPU, MDEC, and SPU.
+# =============================================================================
+
+[[suites]]
+id = "psx-single-step-r3000"
+system = "psx"
+tier = 1
+description = "SingleStepTests/r3000 MIPS I R3000A single-step instruction vectors (55 opcode suites, 55,000 bus-cycle vectors)"
+upstream_repo = "https://github.com/SingleStepTests/r3000"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/r3000/blob/51e227447d0b93882a8f13c87c6cee72819efdd3/LICENSE"
+attribution = "SingleStepTests contributors"
+
+[[suites.assets]]
+id = "single-step-r3000-v1"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/SingleStepTests/r3000/archive/51e227447d0b93882a8f13c87c6cee72819efdd3.zip"
+dest = "single-step-r3000"
+strip_components = 1
+extract_prefixes = [
+  "LICENSE",
+  "v1/",
+]
+expected_files = [
+  "LICENSE",
+  "v1/ADD.json.bin",
+  "v1/LW.json.bin",
+  "v1/MULT.json.bin",
+  "v1/SW.json.bin",
+]
+sha256 = "175e674759140fd0c1019b90d78fced4e98ce6758b069739024d91b9c1168d4a"
+
+[[suites]]
+id = "psx-ps1-tests"
+system = "psx"
+tier = 2
+description = "JaCzekanski/ps1-tests (build-158) real PlayStation 1 hardware test ROMs (CPU, DMA, Timers, GTE, GPU, MDEC, SPU)"
+upstream_repo = "https://github.com/JaCzekanski/ps1-tests"
+license = "MIT"
+license_url = "https://github.com/JaCzekanski/ps1-tests/blob/5f73d61b27a8d51269b54dde1c456d2d2f7dc865/LICENSE"
+attribution = "Jakub Czekanski (JaCzekanski) and ps1-tests contributors"
+
+[[suites.assets]]
+id = "ps1-tests-build-158"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/JaCzekanski/ps1-tests/releases/download/build-158/tests.zip"
+dest = "psx/ps1-tests"
+strip_components = 0
+expected_files = [
+  "cpu/cop/cop.exe",
+  "cpu/io-access-bitwidth/io-access-bitwidth.exe",
+  "dma/otc-test/otc-test.exe",
+  "dma/dpcr/dpcr.exe",
+  "timers/timers.exe",
+  "gte/test-all/test-all.exe",
+  "gte-fuzz/gte-fuzz.exe",
+  "gpu/animated-triangle/animated-triangle.exe",
+  "gpu/triangle/triangle.exe",
+  "gpu/quad/quad.exe",
+  "gpu/rectangles/rectangles.exe",
+  "gpu/lines/lines.exe",
+  "gpu/clipping/clipping.exe",
+  "gpu/transparency/transparency.exe",
+  "gpu/mask-bit/mask-bit.exe",
+  "gpu/texture-flip/texture-flip.exe",
+  "gpu/vram-to-vram-overlap/vram-to-vram-overlap.exe",
+  "gpu/gp0-e1/gp0-e1.exe",
+  "mdec/4bit/4bit.exe",
+  "mdec/8bit/8bit.exe",
+  "mdec/frame/frame-15bit-dma.exe",
+  "mdec/frame/frame-24bit-dma.exe",
+  "spu/memory-transfer/memory-transfer.exe",
+  "spu/test/test.exe",
+  "spu/stereo/stereo.exe",
+]
+sha256 = "5de0e82854c1a511697a7ade381c2d778ec4b2fff4a7d7ac79e8098c35eb859b"

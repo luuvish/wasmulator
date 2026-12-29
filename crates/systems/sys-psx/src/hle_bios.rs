@@ -21,6 +21,14 @@ use crate::profile::{PSX_MAIN_RAM_BYTES, PSX_MEMORY_CARD_BYTES};
 pub const DEFAULT_SP: u32 = 0x801F_FFF0;
 /// Default HLE return sentinel address placed into `$ra` on `PS-X EXE` boot.
 pub const HLE_EXIT_SENTINEL: u32 = 0x8000_00F0;
+/// Virtual HLE BIOS return trampoline for `0x0000_0300` exception callbacks.
+pub const VECTOR_EXC_RET: u32 = 0x0000_00E0;
+/// Clean-room HLE BIOS Process Control Block (`PCB`) address stored at `0x0000_0108`.
+pub const HLE_PCB_ADDR: u32 = 0x8000_1000;
+/// Clean-room HLE BIOS active Thread Control Block (`TCB`) address stored at `*HLE_PCB_ADDR`.
+pub const HLE_TCB_ADDR: u32 = 0x8000_1010;
+/// Clean-room HLE BIOS exception handler kernel stack top (`0x8000_CF00`).
+const HLE_EXC_STACK_TOP: u32 = 0x8000_CF00;
 
 /// Virtual stub entry point for `A0` BIOS table (`0x0000_00A0`).
 pub const VECTOR_A0: u32 = 0x0000_00A0;
@@ -62,6 +70,16 @@ pub struct PsxHleBios {
     pub custom_exception_handler: bool,
     /// `B0:19 HookEntryInt` jump buffer pointer in guest RAM (`0` = none).
     pub entry_int_jmpbuf: u32,
+    /// Saved interrupted thread context while executing a `HookEntryInt` handler until `B0:17 ReturnFromException`.
+    pub saved_exc_valid: bool,
+    pub saved_exc_gpr: [u32; 32],
+    pub saved_exc_hi: u32,
+    pub saved_exc_lo: u32,
+    pub saved_exc_sr: u32,
+    pub saved_exc_epc: u32,
+    /// `B0:5B ChangeClearPAD` and `C0:0A ChangeClearRCnt` auto-ack flags.
+    pub clear_pad_flag: u32,
+    pub clear_rcnt_flags: [u32; 4],
     /// `B0:12 InitPAD` guest RAM destination buffers `(buf1_addr, len1, buf2_addr, len2)`.
     pub pad_buf1_addr: u32,
     pub pad_buf1_len: u32,
@@ -97,6 +115,14 @@ impl PsxHleBios {
         Self {
             custom_exception_handler: false,
             entry_int_jmpbuf: 0,
+            saved_exc_valid: false,
+            saved_exc_gpr: [0; 32],
+            saved_exc_hi: 0,
+            saved_exc_lo: 0,
+            saved_exc_sr: 0,
+            saved_exc_epc: 0,
+            clear_pad_flag: 0,
+            clear_rcnt_flags: [0; 4],
             pad_buf1_addr: 0,
             pad_buf1_len: 0,
             pad_buf2_addr: 0,
@@ -119,8 +145,8 @@ impl PsxHleBios {
     }
 
     fn append_stdout(&mut self, ch: char) {
-        if self.stdout_log.len() >= 4096 {
-            let drain_to = self.stdout_log.len() - 2048;
+        if self.stdout_log.len() >= 65_536 {
+            let drain_to = self.stdout_log.len() - 32_768;
             let split = self
                 .stdout_log
                 .char_indices()
@@ -179,6 +205,10 @@ pub fn install_hle_ram_vectors(ram: &mut [u8]) {
         write_w(ram, vec_addr + 4, 0x0000_0000); // nop
     }
 
+    // 0x0000_00E0: Exception callback return trampoline (intercepted by HLE PC hook)
+    write_w(ram, VECTOR_EXC_RET as usize, 0x03E0_0008); // jr $ra
+    write_w(ram, (VECTOR_EXC_RET as usize) + 4, 0x0000_0000); // nop
+
     // 0x8000_00F0: Clean-room exit sentinel idle loop (`b .; nop`)
     write_w(ram, HLE_EXIT_SENTINEL as usize & 0x1F_FFFF, 0x1000_FFFF);
     write_w(
@@ -186,6 +216,16 @@ pub fn install_hle_ram_vectors(ram: &mut [u8]) {
         (HLE_EXIT_SENTINEL as usize & 0x1F_FFFF) + 4,
         0x0000_0000,
     );
+
+    // PS1 Kernel PCB/TCB pointers (`0x0108 -> PCB -> TCB`) and default unhandled exception vector (`0x0300`).
+    write_w(ram, 0x0108, HLE_PCB_ADDR);
+    write_w(ram, 0x0300, 0);
+    write_w(ram, (HLE_PCB_ADDR & 0x1F_FFFF) as usize, HLE_TCB_ADDR);
+    let tcb_off = (HLE_TCB_ADDR & 0x1F_FFFF) as usize;
+    if tcb_off + 0xC0 <= ram.len() {
+        ram[tcb_off..tcb_off + 0xC0].fill(0);
+        write_w(ram, tcb_off, 0x0000_4000); // TCB status = running
+    }
 }
 
 /// Loads a `PS-X EXE` byte slice into Main RAM and configures `R3000aState` ready to execute.
@@ -343,6 +383,70 @@ pub fn handle_hle_syscall(bus: &mut PsxBus, state: &mut R3000aState) -> bool {
     true
 }
 
+/// Saves interrupted thread context into the active PS1 BIOS `TCB` (`*(u32*)(*(u32*)0x108)`)
+/// and mirrors it in `PsxHleBios`.
+fn save_exception_context_to_tcb(bus: &mut PsxBus, state: &mut R3000aState) {
+    state.flush_load_delay();
+    bus.hle.saved_exc_valid = true;
+    bus.hle.saved_exc_gpr = state.gpr;
+    bus.hle.saved_exc_hi = state.hi;
+    bus.hle.saved_exc_lo = state.lo;
+    bus.hle.saved_exc_sr = state.cop0.sr;
+    bus.hle.saved_exc_epc = state.cop0.epc;
+
+    let pcb = bus.peek_ram_u32(0x0108);
+    let tcb = if pcb != 0 {
+        bus.peek_ram_u32(pcb)
+    } else {
+        HLE_TCB_ADDR
+    };
+    let tcb_off = (tcb & 0x001F_FFFC) as usize;
+    if tcb != 0 && tcb_off + 0x9C <= PSX_MAIN_RAM_BYTES {
+        let mut frame = [0u8; 0x94]; // offsets +0x08..+0x9C (32 GPRs + EPC, HI, LO, SR, CAUSE)
+        for i in 0..32usize {
+            let v = if i == 0 { 0 } else { state.gpr[i] };
+            frame[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        frame[0x80..0x84].copy_from_slice(&state.cop0.epc.to_le_bytes()); // TCB + 0x88
+        frame[0x84..0x88].copy_from_slice(&state.hi.to_le_bytes()); // TCB + 0x8C
+        frame[0x88..0x8C].copy_from_slice(&state.lo.to_le_bytes()); // TCB + 0x90
+        frame[0x8C..0x90].copy_from_slice(&state.cop0.sr.to_le_bytes()); // TCB + 0x94
+        frame[0x90..0x94].copy_from_slice(&state.cop0.cause.to_le_bytes()); // TCB + 0x98
+        bus.write_ram_block(tcb_off + 0x08, &frame);
+    }
+}
+
+/// Restores interrupted thread context from the active PS1 BIOS `TCB` (picking up any EPC/register
+/// edits made by a `0x0300` exception callback), executes `RFE`, and resumes at `EPC`.
+pub fn handle_hle_return_from_exception(bus: &mut PsxBus, state: &mut R3000aState) {
+    if bus.hle.saved_exc_valid {
+        bus.hle.saved_exc_valid = false;
+        let pcb = bus.peek_ram_u32(0x0108);
+        let tcb = if pcb != 0 { bus.peek_ram_u32(pcb) } else { 0 };
+        if tcb != 0 && ((tcb & 0x001F_FFFC) as usize) + 0x9C <= PSX_MAIN_RAM_BYTES {
+            for i in 1..32usize {
+                state.gpr[i] = bus.peek_ram_u32(tcb.wrapping_add(0x08 + (i as u32) * 4));
+            }
+            state.gpr[0] = 0;
+            state.cop0.epc = bus.peek_ram_u32(tcb.wrapping_add(0x88));
+            state.hi = bus.peek_ram_u32(tcb.wrapping_add(0x8C));
+            state.lo = bus.peek_ram_u32(tcb.wrapping_add(0x90));
+            state.cop0.sr = bus.peek_ram_u32(tcb.wrapping_add(0x94));
+        } else {
+            state.gpr = bus.hle.saved_exc_gpr;
+            state.gpr[0] = 0;
+            state.hi = bus.hle.saved_exc_hi;
+            state.lo = bus.hle.saved_exc_lo;
+            state.cop0.sr = bus.hle.saved_exc_sr;
+            state.cop0.epc = bus.hle.saved_exc_epc;
+        }
+    }
+    state.cop0.rfe();
+    state.flush_load_delay();
+    let epc = state.cop0.epc;
+    state.set_pc(epc);
+}
+
 /// Handles HLE default exception/IRQ vector at `0x8000_0080` (when guest didn't override it).
 pub fn handle_hle_exception_vector(bus: &mut PsxBus, state: &mut R3000aState) -> bool {
     if bus.hle.custom_exception_handler {
@@ -350,7 +454,30 @@ pub fn handle_hle_exception_vector(bus: &mut PsxBus, state: &mut R3000aState) ->
     }
     let exc_code = (state.cop0.cause >> 2) & 0x1F;
     if exc_code == 0 {
-        // Hardware IRQ: deliver BIOS events for pending I_STAT bits and acknowledge VBlank/Timer/SIO.
+        // If guest registered an IRQ hook via `B0:19 HookEntryInt(jmpbuf)`, save full thread
+        // context to TCB and vector directly into the guest IRQ dispatcher (returns via `B0:17`).
+        if bus.hle.entry_int_jmpbuf != 0 && !bus.hle.saved_exc_valid {
+            save_exception_context_to_tcb(bus, state);
+
+            let jb = bus.hle.entry_int_jmpbuf;
+            let target_pc = bus.peek_ram_u32(jb);
+            let sp = bus.peek_ram_u32(jb.wrapping_add(0x04));
+            let fp = bus.peek_ram_u32(jb.wrapping_add(0x08));
+            for i in 0..8usize {
+                let s_val = bus.peek_ram_u32(jb.wrapping_add(0x0C + (i as u32) * 4));
+                state.write_gpr((reg::S0 + i) as u8, s_val);
+            }
+            let gp = bus.peek_ram_u32(jb.wrapping_add(0x2C));
+            state.write_gpr(reg::RA as u8, target_pc);
+            state.write_gpr(reg::SP as u8, sp);
+            state.write_gpr(reg::FP as u8, fp);
+            state.write_gpr(reg::GP as u8, gp);
+            state.write_gpr(reg::V0 as u8, 1);
+            state.set_pc(target_pc);
+            return true;
+        }
+
+        // Hardware IRQ default HLE handler: deliver BIOS events and acknowledge pending bits.
         let pending = bus.i_stat & bus.i_mask;
         if (pending & 1) != 0 {
             bus.hle.vblank_count = bus.hle.vblank_count.wrapping_add(1);
@@ -369,6 +496,16 @@ pub fn handle_hle_exception_vector(bus: &mut PsxBus, state: &mut R3000aState) ->
             bus.hle.deliver_event(0xF400_0001, 0x0004);
         }
         bus.i_stat &= !pending;
+    } else {
+        // Synchronous exception: dispatch PS1 BIOS `0x0000_0300` custom handler if registered.
+        let cb = bus.peek_ram_u32(0x0300);
+        if cb != 0 && !bus.hle.saved_exc_valid {
+            save_exception_context_to_tcb(bus, state);
+            state.write_gpr(reg::SP as u8, HLE_EXC_STACK_TOP);
+            state.write_gpr(reg::RA as u8, 0x8000_0000 | VECTOR_EXC_RET);
+            state.set_pc(cb);
+            return true;
+        }
     }
     // Restore previous SR mode bits (RFE) and resume at EPC (or EPC + 4 for synchronous traps).
     let resume_pc = if exc_code == 0 {
@@ -448,6 +585,39 @@ pub fn handle_a0(bus: &mut PsxBus, state: &mut R3000aState) -> bool {
         }
         0x05..=0x07 => {
             state.write_gpr(reg::V0 as u8, 0);
+        }
+        // `A0:13 setjmp(buf)` / `A0:14 longjmp(buf, ret)`
+        0x13 => {
+            let jb = (a0 & 0x001F_FFFC) as usize;
+            let mut words = [0u32; 12];
+            words[0] = state.read_gpr(reg::RA as u8);
+            words[1] = state.read_gpr(reg::SP as u8);
+            words[2] = state.read_gpr(reg::FP as u8);
+            for i in 0..8usize {
+                words[3 + i] = state.read_gpr((reg::S0 + i) as u8);
+            }
+            words[11] = state.read_gpr(reg::GP as u8);
+            let mut bytes = [0u8; 48];
+            for (i, w) in words.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            bus.write_ram_block(jb, &bytes);
+            state.write_gpr(reg::V0 as u8, 0);
+        }
+        0x14 => {
+            let target_pc = bus.peek_ram_u32(a0);
+            state.write_gpr(reg::RA as u8, target_pc);
+            state.write_gpr(reg::SP as u8, bus.peek_ram_u32(a0.wrapping_add(0x04)));
+            state.write_gpr(reg::FP as u8, bus.peek_ram_u32(a0.wrapping_add(0x08)));
+            for i in 0..8usize {
+                let s_val = bus.peek_ram_u32(a0.wrapping_add(0x0C + (i as u32) * 4));
+                state.write_gpr((reg::S0 + i) as u8, s_val);
+            }
+            state.write_gpr(reg::GP as u8, bus.peek_ram_u32(a0.wrapping_add(0x2C)));
+            state.write_gpr(reg::V0 as u8, if a1 == 0 { 1 } else { a1 });
+            state.flush_load_delay();
+            state.set_pc(target_pc);
+            return false;
         }
         // String & memory routines (0x15..=0x2E)
         0x15 => {
@@ -589,11 +759,12 @@ pub fn handle_a0(bus: &mut PsxBus, state: &mut R3000aState) -> bool {
             bus.hle.append_stdout('\n');
         }
         0x3F => {
-            let fmt = read_c_string(bus, a0);
-            for b in fmt {
-                bus.hle.append_stdout(b as char);
+            let formatted = format_hle_printf(bus, state, a0);
+            let len = formatted.len() as u32;
+            for ch in formatted.chars() {
+                bus.hle.append_stdout(ch);
             }
-            state.write_gpr(reg::V0 as u8, 0);
+            state.write_gpr(reg::V0 as u8, len);
         }
         // `A0:40 LoadExec(filename, stackbase, stackoffset)`
         0x40 => {
@@ -912,10 +1083,7 @@ pub fn handle_b0(bus: &mut PsxBus, state: &mut R3000aState) -> bool {
         }
         0x17 => {
             // ReturnFromException
-            state.cop0.rfe();
-            state.flush_load_delay();
-            let epc = state.cop0.epc;
-            state.set_pc(epc);
+            handle_hle_return_from_exception(bus, state);
             return false;
         }
         0x18 => {
@@ -957,9 +1125,15 @@ pub fn handle_b0(bus: &mut PsxBus, state: &mut R3000aState) -> bool {
             }
             bus.hle.append_stdout('\n');
         }
-        // Memory Card BIOS services (`InitCARD2`, `StartCARD2`, `StopCARD2`, `_card_info`, `_card_load`)
-        0x4A | 0x4B | 0x4C | 0x5B => {
+        // Memory Card BIOS services (`InitCARD2`, `StartCARD2`, `StopCARD2`)
+        0x4A..=0x4C => {
             state.write_gpr(reg::V0 as u8, 1);
+        }
+        // `B0:5B ChangeClearPAD(int)` -> returns old flag
+        0x5B => {
+            let old = bus.hle.clear_pad_flag;
+            bus.hle.clear_pad_flag = a0;
+            state.write_gpr(reg::V0 as u8, old);
         }
         0xAB..=0xAD => {
             bus.hle.deliver_event(0xF400_0001, 0x0004);
@@ -979,12 +1153,20 @@ pub fn handle_b0(bus: &mut PsxBus, state: &mut R3000aState) -> bool {
 /// Dispatches `0x0000_00C0` BIOS table calls (`$t1` = function ID).
 pub fn handle_c0(bus: &mut PsxBus, state: &mut R3000aState) -> bool {
     let func = state.read_gpr(reg::T1 as u8) & 0xFF;
+    let a0 = state.read_gpr(reg::A0 as u8);
+    let a1 = state.read_gpr(reg::A1 as u8);
     match func {
-        0x00 | 0x01 | 0x02 | 0x03 | 0x07 | 0x08 | 0x0A | 0x0C => {
+        // `C0:0A ChangeClearRCnt(t, flag)` -> returns old flag
+        0x0A => {
+            let idx = (a0 & 3) as usize;
+            let old = bus.hle.clear_rcnt_flags[idx];
+            bus.hle.clear_rcnt_flags[idx] = a1;
+            state.write_gpr(reg::V0 as u8, old);
+        }
+        0x00 | 0x01 | 0x02 | 0x03 | 0x07 | 0x08 | 0x0C => {
             state.write_gpr(reg::V0 as u8, 1);
         }
         _ => {
-            let _ = bus;
             state.write_gpr(reg::V0 as u8, 0);
         }
     }
@@ -992,6 +1174,216 @@ pub fn handle_c0(bus: &mut PsxBus, state: &mut R3000aState) -> bool {
     let ra = state.read_gpr(reg::RA as u8);
     state.set_pc(ra);
     false
+}
+
+/// Formats a MIPS O32 `A0:3F printf(fmt, ...)` call from guest RAM and CPU registers/stack.
+fn format_hle_printf(bus: &PsxBus, state: &R3000aState, fmt_addr: u32) -> String {
+    let fmt_bytes = read_c_string(bus, fmt_addr);
+    let sp = state.read_gpr(reg::SP as u8);
+    let mut arg_idx = 1usize; // arg 0 is fmt_addr ($a0)
+    let next_arg = |idx: &mut usize| -> u32 {
+        let val = match *idx {
+            1 => state.read_gpr(reg::A1 as u8),
+            2 => state.read_gpr(reg::A2 as u8),
+            3 => state.read_gpr(reg::A3 as u8),
+            n => bus.peek_ram_u32(sp.wrapping_add((n as u32) * 4)),
+        };
+        *idx += 1;
+        val
+    };
+
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < fmt_bytes.len() {
+        let b = fmt_bytes[i];
+        i += 1;
+        if b != b'%' {
+            out.push(b as char);
+            continue;
+        }
+        if i < fmt_bytes.len() && fmt_bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+
+        // Parse flags: '-', '+', ' ', '#', '0'
+        let mut left_align = false;
+        let mut force_sign = false;
+        let mut space_sign = false;
+        let mut alt_form = false;
+        let mut zero_pad = false;
+        while i < fmt_bytes.len() {
+            match fmt_bytes[i] {
+                b'-' => left_align = true,
+                b'+' => force_sign = true,
+                b' ' => space_sign = true,
+                b'#' => alt_form = true,
+                b'0' => zero_pad = true,
+                _ => break,
+            }
+            i += 1;
+        }
+
+        // Parse width
+        let mut width: usize = 0;
+        if i < fmt_bytes.len() && fmt_bytes[i] == b'*' {
+            i += 1;
+            let w = next_arg(&mut arg_idx) as i32;
+            if w < 0 {
+                left_align = true;
+                width = w.unsigned_abs() as usize;
+            } else {
+                width = w as usize;
+            }
+        } else {
+            while i < fmt_bytes.len() && fmt_bytes[i].is_ascii_digit() {
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(fmt_bytes[i] - b'0'));
+                i += 1;
+            }
+        }
+
+        // Parse optional precision
+        let mut precision: Option<usize> = None;
+        if i < fmt_bytes.len() && fmt_bytes[i] == b'.' {
+            i += 1;
+            if i < fmt_bytes.len() && fmt_bytes[i] == b'*' {
+                i += 1;
+                let p = next_arg(&mut arg_idx) as i32;
+                precision = if p >= 0 { Some(p as usize) } else { None };
+            } else {
+                let mut p = 0usize;
+                while i < fmt_bytes.len() && fmt_bytes[i].is_ascii_digit() {
+                    p = p
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(fmt_bytes[i] - b'0'));
+                    i += 1;
+                }
+                precision = Some(p);
+            }
+        }
+
+        // Skip length modifiers ('h', 'l', 'z')
+        while i < fmt_bytes.len() && matches!(fmt_bytes[i], b'h' | b'l' | b'z') {
+            i += 1;
+        }
+
+        if i >= fmt_bytes.len() {
+            break;
+        }
+        let spec = fmt_bytes[i];
+        i += 1;
+
+        let mut prefix = String::new();
+        let mut body = String::new();
+        let mut is_numeric = true;
+
+        match spec {
+            b'd' | b'i' => {
+                let v = next_arg(&mut arg_idx) as i32;
+                if v < 0 {
+                    prefix.push('-');
+                    body = format!("{}", v.unsigned_abs());
+                } else {
+                    if force_sign {
+                        prefix.push('+');
+                    } else if space_sign {
+                        prefix.push(' ');
+                    }
+                    body = format!("{v}");
+                }
+            }
+            b'u' => {
+                let v = next_arg(&mut arg_idx);
+                body = format!("{v}");
+            }
+            b'x' => {
+                let v = next_arg(&mut arg_idx);
+                if alt_form && v != 0 {
+                    prefix.push_str("0x");
+                }
+                body = format!("{v:x}");
+            }
+            b'X' => {
+                let v = next_arg(&mut arg_idx);
+                if alt_form && v != 0 {
+                    prefix.push_str("0X");
+                }
+                body = format!("{v:X}");
+            }
+            b'p' => {
+                let v = next_arg(&mut arg_idx);
+                prefix.push_str("0x");
+                body = format!("{v:08x}");
+            }
+            b'o' => {
+                let v = next_arg(&mut arg_idx);
+                if alt_form && v != 0 {
+                    prefix.push('0');
+                }
+                body = format!("{v:o}");
+            }
+            b'c' => {
+                is_numeric = false;
+                let v = (next_arg(&mut arg_idx) & 0xFF) as u8;
+                body.push(v as char);
+            }
+            b's' => {
+                is_numeric = false;
+                let ptr = next_arg(&mut arg_idx);
+                let s_bytes = if ptr == 0 {
+                    b"(null)".to_vec()
+                } else {
+                    read_c_string(bus, ptr)
+                };
+                let slice = match precision {
+                    Some(p) => &s_bytes[..s_bytes.len().min(p)],
+                    None => &s_bytes[..],
+                };
+                for &ch in slice {
+                    body.push(ch as char);
+                }
+            }
+            other => {
+                is_numeric = false;
+                body.push('%');
+                body.push(other as char);
+            }
+        }
+
+        if is_numeric {
+            if let Some(p) = precision {
+                while body.len() < p {
+                    body.insert(0, '0');
+                }
+            }
+        }
+
+        let total_len = prefix.len() + body.len();
+        let pad = width.saturating_sub(total_len);
+        if left_align {
+            out.push_str(&prefix);
+            out.push_str(&body);
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        } else if zero_pad && is_numeric && precision.is_none() {
+            out.push_str(&prefix);
+            for _ in 0..pad {
+                out.push('0');
+            }
+            out.push_str(&body);
+        } else {
+            for _ in 0..pad {
+                out.push(' ');
+            }
+            out.push_str(&prefix);
+            out.push_str(&body);
+        }
+    }
+    out
 }
 
 fn read_c_string(bus: &PsxBus, addr: u32) -> Vec<u8> {

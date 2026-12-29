@@ -1902,3 +1902,307 @@ fn block_cache_physical_page_aliasing_dma_and_cross_segment_smc() {
         );
     }
 }
+
+#[test]
+fn branch_in_delay_slot_target_and_link_use_next_pc() {
+    // 1. JAL inside the delay slot of a jump across segments (KSEG0 -> KSEG1):
+    //    - JAL target upper 4 bits come from cur_next_pc (0xA000_xxxx), NOT cur_pc + 4 (0x8000_xxxx).
+    //    - $ra receives cur_next_pc + 4 (0xA000_2004), NOT cur_pc + 8 (0x8000_100C).
+    let make_bus = || {
+        let mut bus = TestBus::new();
+        bus.load_program(
+            0x8000_1000,
+            &[
+                lui(1, 0xA000),
+                ori(1, 1, 0x2000),
+                jr(1),            // jumps to 0xA000_2000
+                jal(0x0000_3000), // delay slot: targets (0xA000_2000 & 0xF000_0000) | 0x3000 = 0xA000_3000, $ra = 0xA000_2004
+            ],
+        );
+        bus.load_program(0xA000_2000, &[addiu(2, 0, 11)]); // delay slot of JAL
+        bus.load_program(0xA000_3000, &[addiu(3, 0, 22)]); // JAL target in KSEG1 (upper nibble 0xA)!
+        bus
+    };
+
+    let mut bus_step = make_bus();
+    let mut cpu_step = CpuR3000a::new();
+    cpu_step.set_pc(0x8000_1000);
+    step_n(&mut cpu_step, &mut bus_step, 6);
+
+    let mut bus_blk = make_bus();
+    let mut cpu_blk = CpuR3000a::new();
+    cpu_blk.set_pc(0x8000_1000);
+    cpu_blk.step_block(&mut bus_blk, 6);
+
+    assert_eq!(cpu_step.state(), cpu_blk.state());
+    assert_eq!(cpu_step.gpr(31), 0xA000_2004);
+    assert_eq!(cpu_step.gpr(2), 11);
+    assert_eq!(cpu_step.gpr(3), 22);
+    assert_eq!(cpu_step.pc(), 0xA000_3004);
+
+    // 2. Conditional branch (BNE) & BGEZAL inside a taken branch delay slot:
+    //    target = cur_next_pc + imm, link = cur_next_pc + 4.
+    let mut bus = TestBus::new();
+    bus.load_program(
+        0x8000_1000,
+        &[
+            addiu(1, 0, 5),
+            j(0x8000_2000),
+            regimm(1, 0x11, 4), // BGEZAL $at, +16 -> target = 0x8000_2010, $ra = 0x8000_2004
+        ],
+    );
+    bus.load_program(0x8000_2000, &[addiu(4, 0, 33)]);
+    bus.load_program(0x8000_2010, &[addiu(5, 0, 44)]);
+
+    let mut cpu = CpuR3000a::new();
+    cpu.set_pc(0x8000_1000);
+    step_n(&mut cpu, &mut bus, 5);
+    assert_eq!(cpu.gpr(31), 0x8000_2004);
+    assert_eq!(cpu.gpr(4), 33);
+    assert_eq!(cpu.gpr(5), 44);
+    assert_eq!(cpu.pc(), 0x8000_2014);
+}
+
+#[test]
+fn cause_ce_latches_opcode_bits_and_unaligned_bus_widths() {
+    // 1. Synchronous alignment exceptions latch CAUSE.CE = (opcode >> 26) & 3.
+    let mut bus = TestBus::new();
+    let base = 0x8000_1000;
+    bus.load_program(base, &[lh(1, 0, 1)]); // op=0x21 -> CE=1
+    let mut cpu = CpuR3000a::new();
+    cpu.cop0_mut().sr = 0;
+    cpu.set_pc(base);
+    cpu.step(&mut bus);
+    assert_eq!((cpu.cop0().cause & cop0::cause::CE_MASK) >> 28, 1);
+
+    bus.load_program(base, &[lw(1, 0, 2)]); // op=0x23 -> CE=3
+    cpu.flush_icache();
+    cpu.set_pc(base);
+    cpu.step(&mut bus);
+    assert_eq!((cpu.cop0().cause & cop0::cause::CE_MASK) >> 28, 3);
+
+    bus.load_program(base, &[sh(1, 0, 1)]); // op=0x29 -> CE=1
+    cpu.flush_icache();
+    cpu.set_pc(base);
+    cpu.step(&mut bus);
+    assert_eq!((cpu.cop0().cause & cop0::cause::CE_MASK) >> 28, 1);
+
+    bus.load_program(base, &[sw(1, 0, 2)]); // op=0x2B -> CE=3
+    cpu.flush_icache();
+    cpu.set_pc(base);
+    cpu.step(&mut bus);
+    assert_eq!((cpu.cop0().cause & cop0::cause::CE_MASK) >> 28, 3);
+
+    // 2. SWL/SWR emit only byte/halfword/word writes (zero phantom reads!).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Access {
+        Read(u8, u32),
+        Write(u8, u32, u32),
+    }
+    struct RecBus {
+        code: u32,
+        log: Vec<Access>,
+    }
+    impl BusR3000a for RecBus {
+        fn read8(&mut self, addr: u32) -> u8 {
+            self.log.push(Access::Read(1, addr));
+            0xAA
+        }
+        fn read16(&mut self, addr: u32) -> u16 {
+            self.log.push(Access::Read(2, addr));
+            0xBBCC
+        }
+        fn read32(&mut self, addr: u32) -> u32 {
+            self.log.push(Access::Read(4, addr));
+            0x1122_3344
+        }
+        fn write8(&mut self, addr: u32, val: u8) {
+            self.log.push(Access::Write(1, addr, u32::from(val)));
+        }
+        fn write16(&mut self, addr: u32, val: u16) {
+            self.log.push(Access::Write(2, addr, u32::from(val)));
+        }
+        fn write32(&mut self, addr: u32, val: u32) {
+            self.log.push(Access::Write(4, addr, val));
+        }
+        fn peek32(&self, _addr: u32) -> u32 {
+            self.code
+        }
+        fn fetch32(&mut self, _addr: u32) -> u32 {
+            self.code
+        }
+    }
+
+    let cases: &[(u32, u32, &[Access])] = &[
+        (
+            swl(2, 1, 0),
+            0x8000_2000,
+            &[Access::Write(1, 0x8000_2000, 0x12)],
+        ),
+        (
+            swl(2, 1, 1),
+            0x8000_2000,
+            &[Access::Write(2, 0x8000_2000, 0x1234)],
+        ),
+        (
+            swl(2, 1, 2),
+            0x8000_2000,
+            &[
+                Access::Write(2, 0x8000_2000, 0x3456),
+                Access::Write(1, 0x8000_2002, 0x12),
+            ],
+        ),
+        (
+            swl(2, 1, 3),
+            0x8000_2000,
+            &[Access::Write(4, 0x8000_2000, 0x1234_5678)],
+        ),
+        (
+            swr(2, 1, 0),
+            0x8000_2000,
+            &[Access::Write(4, 0x8000_2000, 0x1234_5678)],
+        ),
+        (
+            swr(2, 1, 1),
+            0x8000_2000,
+            &[
+                Access::Write(1, 0x8000_2001, 0x78),
+                Access::Write(2, 0x8000_2002, 0x3456),
+            ],
+        ),
+        (
+            swr(2, 1, 2),
+            0x8000_2000,
+            &[Access::Write(2, 0x8000_2002, 0x5678)],
+        ),
+        (
+            swr(2, 1, 3),
+            0x8000_2000,
+            &[Access::Write(1, 0x8000_2003, 0x78)],
+        ),
+    ];
+
+    for &(op, base_addr, expected) in cases {
+        let mut rbus = RecBus {
+            code: op,
+            log: Vec::new(),
+        };
+        let mut c = CpuR3000a::new();
+        c.set_icache_enabled(false);
+        c.cop0_mut().sr = 0;
+        c.set_gpr(1, base_addr);
+        c.set_gpr(2, 0x1234_5678);
+        c.set_pc(0x8000_1000);
+        c.step(&mut rbus);
+        assert_eq!(rbus.log.as_slice(), expected, "op={op:#010X}");
+    }
+}
+
+#[test]
+fn cop0_cop1_cop2_cop3_usability_and_absent_coprocessor_nops() {
+    let base = 0x8000_1000;
+    let cop0_co_nop: u32 = 0x43E0_0000; // op=0x10, rs=0x1F, funct=0x00
+    let cop0_bad_rs: u32 = 0x4040_0000; // op=0x10, rs=0x02 (CFC0)
+    let lwc0_op: u32 = 0xC041_0000; // op=0x30
+    let swc0_op: u32 = 0xE041_0000; // op=0x38
+    let cop1_op: u32 = 0x4400_0000; // op=0x11
+    let lwc1_op: u32 = 0xC441_0000; // op=0x31
+    let swc1_op: u32 = 0xE441_0000; // op=0x39
+    let cop2_bad_rs: u32 = 0x4820_0000; // op=0x12, rs=0x01
+    let cop3_op: u32 = 0x4C00_0000; // op=0x13
+    let lwc3_op: u32 = 0xCC41_0000; // op=0x33
+    let swc3_op: u32 = 0xEC41_0000; // op=0x3B
+
+    let run_one = |sr: u32, pc: u32, insn: u32| -> (CpuR3000a, CpuR3000a) {
+        let mut bus_s = TestBus::new();
+        bus_s.load_program(pc, &[insn, addiu(1, 0, 0x55)]);
+        let mut cpu_s = CpuR3000a::new();
+        cpu_s.cop0_mut().sr = sr;
+        cpu_s.set_pc(pc);
+        cpu_s.step(&mut bus_s);
+
+        let mut bus_b = TestBus::new();
+        bus_b.load_program(pc, &[insn, addiu(1, 0, 0x55)]);
+        let mut cpu_b = CpuR3000a::new();
+        cpu_b.cop0_mut().sr = sr;
+        cpu_b.set_pc(pc);
+        cpu_b.step_block(&mut bus_b, 1);
+
+        assert_eq!(
+            cpu_s.state(),
+            cpu_b.state(),
+            "parity for insn={insn:#010X} sr={sr:#010X}"
+        );
+        (cpu_s, cpu_b)
+    };
+
+    // 1. COP0 CO=1 non-RFE (0x43E0_0000): NOP in kernel mode (CU0=0 or CU0=1), CpU(0) in user mode when CU0=0
+    let (c, _) = run_one(0, base, cop0_co_nop);
+    assert_eq!(c.pc(), base + 4);
+    let (c, _) = run_one(cop0::sr::CU0, base, cop0_co_nop);
+    assert_eq!(c.pc(), base + 4);
+    let (c, _) = run_one(cop0::sr::KUC, 0x0000_1000, cop0_co_nop);
+    assert_eq!(c.pc(), 0x8000_0080);
+    assert_eq!(
+        (c.cop0().cause & cop0::cause::EXC_CODE_MASK) >> 2,
+        ExceptionCode::CoprocessorUnusable as u32
+    );
+    assert_eq!((c.cop0().cause & cop0::cause::CE_MASK) >> 28, 0);
+
+    // 2. COP0 invalid rs < 0x10: RI when usable, CpU(0) in user mode with CU0=0
+    let (c, _) = run_one(cop0::sr::CU0, base, cop0_bad_rs);
+    assert_eq!(c.pc(), 0x8000_0080);
+    assert_eq!(
+        (c.cop0().cause & cop0::cause::EXC_CODE_MASK) >> 2,
+        ExceptionCode::ReservedInstruction as u32
+    );
+    let (c, _) = run_one(cop0::sr::KUC, 0x0000_1000, cop0_bad_rs);
+    assert_eq!(
+        (c.cop0().cause & cop0::cause::EXC_CODE_MASK) >> 2,
+        ExceptionCode::CoprocessorUnusable as u32
+    );
+
+    // 3. COP2 invalid rs < 0x10: CpU(2) when CU2=0, RI when CU2=1
+    let (c, _) = run_one(0, base, cop2_bad_rs);
+    assert_eq!(
+        (c.cop0().cause & cop0::cause::EXC_CODE_MASK) >> 2,
+        ExceptionCode::CoprocessorUnusable as u32
+    );
+    assert_eq!((c.cop0().cause & cop0::cause::CE_MASK) >> 28, 2);
+    let (c, _) = run_one(cop0::sr::CU2, base, cop2_bad_rs);
+    assert_eq!(
+        (c.cop0().cause & cop0::cause::EXC_CODE_MASK) >> 2,
+        ExceptionCode::ReservedInstruction as u32
+    );
+
+    // 4. LWC0/SWC0, COP1/LWC1/SWC1, COP3/LWC3/SWC3:
+    //    CpU(CE=cu) when SR.CU[cu]==0 (even in kernel mode!), NOP when SR.CU[cu]==1.
+    for &(insn, cu_bit, expected_ce) in &[
+        (lwc0_op, cop0::sr::CU0, 0u32),
+        (swc0_op, cop0::sr::CU0, 0),
+        (cop1_op, cop0::sr::CU1, 1),
+        (lwc1_op, cop0::sr::CU1, 1),
+        (swc1_op, cop0::sr::CU1, 1),
+        (cop3_op, cop0::sr::CU3, 3),
+        (lwc3_op, cop0::sr::CU3, 3),
+        (swc3_op, cop0::sr::CU3, 3),
+    ] {
+        // Disabled -> CoprocessorUnusable(CE=expected_ce)
+        let (c_dis, _) = run_one(0, base, insn);
+        assert_eq!(c_dis.pc(), 0x8000_0080, "disabled insn={insn:#010X}");
+        assert_eq!(
+            (c_dis.cop0().cause & cop0::cause::EXC_CODE_MASK) >> 2,
+            ExceptionCode::CoprocessorUnusable as u32,
+            "disabled insn={insn:#010X}"
+        );
+        assert_eq!(
+            (c_dis.cop0().cause & cop0::cause::CE_MASK) >> 28,
+            expected_ce,
+            "disabled CE insn={insn:#010X}"
+        );
+
+        // Enabled -> NOP (PC advances by 4, no exception!)
+        let (c_en, _) = run_one(cu_bit, base, insn);
+        assert_eq!(c_en.pc(), base + 4, "enabled insn={insn:#010X}");
+    }
+}

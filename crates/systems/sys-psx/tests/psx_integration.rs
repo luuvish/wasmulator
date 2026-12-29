@@ -1411,3 +1411,630 @@ fn hle_bios_a0_b0_c0_and_syscall_and_cdrom_file_io() {
         machine.bus().hle.stdout_log
     );
 }
+
+#[test]
+fn hle_bios_printf_setjmp_longjmp_hook_entry_int_and_exception_tcb() {
+    // Clean-room regression test covering PS1 HLE BIOS features uncovered during real-hardware QA:
+    // 1. A0:3F printf MIPS O32 formatting (%s, %d, %08x, stack arg 5+)
+    // 2. A0:13 setjmp / A0:14 longjmp callee-saved register preservation & non-zero return
+    // 3. 0x0000_0108 PCB->TCB pointer & 0x0000_0300 synchronous exception handler + VECTOR_EXC_RET
+    // 4. B0:19 HookEntryInt + B0:17 ReturnFromException VBlank IRQ delivery
+    // 5. B0:5B ChangeClearPAD & C0:0A ChangeClearRCnt
+    let fmt_addr: u32 = 0x8001_0400;
+    let str_addr: u32 = 0x8001_0440;
+    let jmp_addr: u32 = 0x8002_0000;
+    let irq_jmp_addr: u32 = 0x8002_0100;
+    let exc_handler_addr: u32 = 0x8001_0300;
+    let irq_handler_addr: u32 = 0x8001_0380;
+
+    // Main code at 0x8001_0000:
+    let mut code: Vec<u32> = vec![
+        // 1. Call A0:3F printf(fmt, str, -42, 0x12AB, 0xCAFE_BABE) -> arg5 at SP+16
+        0x27BD_FFE0, // addiu $sp, $sp, -32
+        0x3C08_CAFE, // lui $t0, 0xCAFE
+        0x3508_BABE, // ori $t0, $t0, 0xBABE
+        0xAFA8_0010, // sw $t0, 16($sp)
+        0x3C04_8001, // lui $a0, 0x8001
+        0x3484_0400, // ori $a0, $a0, 0x0400 (fmt)
+        0x3C05_8001, // lui $a1, 0x8001
+        0x34A5_0440, // ori $a1, $a1, 0x0440 (str)
+        0x2406_FFD6, // addiu $a2, $zero, -42
+        0x3407_12AB, // ori $a3, $zero, 0x12AB
+        0x2409_003F, // addiu $t1, $zero, 0x3F
+        0x0C00_0028, // jal 0x0000_00A0
+        0x0000_0000, // nop
+        // 2. setjmp/longjmp: $s3 = 0x1357, setjmp(jmp_addr); if $v0 == 0 { $s3 = 0xDEAD; longjmp(jmp_addr, 7) }
+        0x3413_1357, // ori $s3, $zero, 0x1357
+        0x3C04_8002, // lui $a0, 0x8002
+        0x2409_0013, // addiu $t1, $zero, 0x13 (setjmp)
+        0x0C00_0028, // jal 0x0000_00A0
+        0x0000_0000, // nop
+        0x1440_0006, // bne $v0, $zero, after_longjmp (+6)
+        0x0000_0000, // nop
+        0x3413_DEAD, // ori $s3, $zero, 0xDEAD (clobbered before longjmp)
+        0x3C04_8002, // lui $a0, 0x8002
+        0x2405_0007, // addiu $a1, $zero, 7
+        0x2409_0014, // addiu $t1, $zero, 0x14 (longjmp)
+        0x0C00_0028, // jal 0x0000_00A0
+        0x0000_0000, // nop
+        // after_longjmp: store $v0 to 0x8002_0200 and $s3 to 0x8002_0204
+        0x3C08_8002, // lui $t0, 0x8002
+        0xAD02_0200, // sw $v0, 0x0200($t0)
+        0xAD13_0204, // sw $s3, 0x0204($t0)
+        // 3. Register synchronous exception callback at 0x0000_0300 & trigger AdEL (unaligned lw)
+        0x3C08_8001, // lui $t0, 0x8001
+        0x3508_0300, // ori $t0, $t0, 0x0300
+        0xAC08_0300, // sw $t0, 0x0300($zero)
+        0x3C0A_8002, // lui $t2, 0x8002
+        0x8D4B_0001, // lw $t3, 1($t2)  <-- triggers AdEL; handler advances TCB.EPC += 4 & sets flag!
+        0x0000_0000, // nop
+        // 4. B0:5B ChangeClearPAD(0) & C0:0A ChangeClearRCnt(0, 1)
+        0x0000_2021, // move $a0, $zero
+        0x2409_005B, // addiu $t1, $zero, 0x5B
+        0x0C00_002C, // jal 0x0000_00B0
+        0x0000_0000, // nop
+        0x0000_2021, // move $a0, $zero
+        0x2405_0001, // addiu $a1, $zero, 1
+        0x2409_000A, // addiu $t1, $zero, 0x0A
+        0x0C00_0030, // jal 0x0000_00C0
+        0x0000_0000, // nop
+        // 5. HookEntryInt(irq_jmp_addr) with ra = irq_handler_addr, sp = 0x801F_F800, enable VBlank IRQ0!
+        0x3C08_8002, // lui $t0, 0x8002
+        0x3508_0100, // ori $t0, $t0, 0x0100 (irq_jmp_addr)
+        0x3C09_8001, // lui $t1, 0x8001
+        0x3529_0380, // ori $t1, $t1, 0x0380 (irq_handler_addr)
+        0xAD09_0000, // sw $t1, 0($t0) (jmpbuf.ra)
+        0x3C09_801F, // lui $t1, 0x801F
+        0x3529_F800, // ori $t1, $t1, 0xF800
+        0xAD09_0004, // sw $t1, 4($t0) (jmpbuf.sp)
+        0x0100_2021, // move $a0, $t0
+        0x2409_0019, // addiu $t1, $zero, 0x19 (HookEntryInt)
+        0x0C00_002C, // jal 0x0000_00B0
+        0x0000_0000, // nop
+        // Enable VBlank IRQ in I_MASK (0x1F80_1074) and COP0 SR (0x0401)
+        0x3C08_1F80, // lui $t0, 0x1F80
+        0x2409_0001, // addiu $t1, $zero, 1
+        0xAD09_1074, // sw $t1, 0x1074($t0)
+        0x3409_0401, // ori $t1, $zero, 0x0401
+        0x4089_6000, // mtc0 $t1, $12 (SR)
+        0x0000_0000, // nop
+        // Idle loop waiting for VBlank IRQ
+        0x1000_FFFF, // b .
+        0x0000_0000, // nop
+    ];
+
+    // Pad up to exc_handler_addr (0x8001_0300 -> word index 0xC0)
+    code.resize(((exc_handler_addr - 0x8001_0000) / 4) as usize, 0);
+    // Sync exception handler at 0x8001_0300 (with authentic MIPS I load delay nops):
+    // Reads active TCB via *(*0x0000_0108), stores TCB.CAUSE at 0x8002_0208, advances TCB.EPC += 4, returns!
+    code.extend_from_slice(&[
+        0x8C08_0108, // lw $t0, 0x0108($zero)  (PCB ptr)
+        0x0000_0000, // nop (load delay)
+        0x8D08_0000, // lw $t0, 0($t0)         (TCB ptr)
+        0x0000_0000, // nop (load delay)
+        0x8D09_0098, // lw $t1, 0x98($t0)      (TCB.CAUSE)
+        0x3C0A_8002, // lui $t2, 0x8002        (fills load delay)
+        0xAD49_0208, // sw $t1, 0x0208($t2)
+        0x8D09_0088, // lw $t1, 0x88($t0)      (TCB.EPC)
+        0x0000_0000, // nop (load delay)
+        0x2529_0004, // addiu $t1, $t1, 4
+        0xAD09_0088, // sw $t1, 0x88($t0)
+        0x03E0_0008, // jr $ra
+        0x0000_0000, // nop
+    ]);
+
+    // Pad up to irq_handler_addr (0x8001_0380 -> word index 0xE0)
+    code.resize(((irq_handler_addr - 0x8001_0000) / 4) as usize, 0);
+    // HookEntryInt IRQ handler at 0x8001_0380:
+    // Increments 0x8002_020C, clears I_STAT, calls B0:17 ReturnFromException!
+    code.extend_from_slice(&[
+        0x3C08_8002, // lui $t0, 0x8002
+        0x8D09_020C, // lw $t1, 0x020C($t0)
+        0x0000_0000, // nop (load delay)
+        0x2529_0001, // addiu $t1, $t1, 1
+        0xAD09_020C, // sw $t1, 0x020C($t0)
+        0x3C08_1F80, // lui $t0, 0x1F80
+        0xAD00_1070, // sw $zero, 0x1070($t0) (ack I_STAT)
+        0x2409_0017, // addiu $t1, $zero, 0x17 (ReturnFromException)
+        0x0800_002C, // j 0x0000_00B0
+        0x0000_0000, // nop
+    ]);
+
+    let mut exe = build_psx_exe(0x8001_0000, 0x8001_0000, &code, "North America area");
+    let fmt_str = b"QA:%s:%d:%04x:%08X\n\0";
+    let arg_str = b"OK\0";
+    let fmt_off = PSX_EXE_HEADER_SIZE + (fmt_addr - 0x8001_0000) as usize;
+    let str_off = PSX_EXE_HEADER_SIZE + (str_addr - 0x8001_0000) as usize;
+    exe[fmt_off..fmt_off + fmt_str.len()].copy_from_slice(fmt_str);
+    exe[str_off..str_off + arg_str.len()].copy_from_slice(arg_str);
+    let _ = (jmp_addr, irq_jmp_addr);
+
+    let mut machine = PsxMachine::new();
+    machine
+        .mount_media(
+            media_slots::DISC,
+            Box::new(MemoryBlockStorage::new_read_only(exe)),
+        )
+        .expect("mount HLE regression EXE");
+
+    let mut fb = OwnedFramebuffer::new_single(640, 480);
+    let mut audio = RecordingAudioSink::new();
+    let input = InputFrame::neutral();
+    for _ in 0..4 {
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).expect("run_frame");
+    }
+
+    // 1. printf output verified
+    assert!(
+        machine
+            .bus()
+            .hle
+            .stdout_log
+            .contains("QA:OK:-42:12ab:CAFEBABE"),
+        "expected formatted A0:3F printf output, got {:?}",
+        machine.bus().hle.stdout_log
+    );
+    // 2. setjmp/longjmp return value & restored $s3 verified
+    assert_eq!(machine.bus().peek_ram_u32(0x0002_0200), 7);
+    assert_eq!(machine.bus().peek_ram_u32(0x0002_0204), 0x1357);
+    // 3. Synchronous AdEL (ExcCode 4) delivered via 0x0300 & TCB.CAUSE verified
+    let cause = machine.bus().peek_ram_u32(0x0002_0208);
+    assert_eq!(
+        (cause >> 2) & 0x1F,
+        4,
+        "expected ExcCode=4 (AdEL), got {cause:#x}"
+    );
+    // 4. HookEntryInt + ReturnFromException ran on every VBlank!
+    let vblank_hits = machine.bus().peek_ram_u32(0x0002_020C);
+    assert!(
+        vblank_hits >= 3,
+        "expected HookEntryInt VBlank handler to run >= 3 times, got {vblank_hits}"
+    );
+}
+
+#[test]
+fn gpu_hw_qa_regressions_gp1_09_quad_seam_texflip_modulate_overlap() {
+    let mut machine = PsxMachine::new();
+    let gpu = &mut machine.bus_mut().gpu;
+    gpu.begin_frame();
+
+    // 1. GP1(0x09) allow_tex_disable + GP0(0xE1) bit 11 + textured polygon tpage bit 11 (gpu/gp0-e1)
+    gpu.write_gp1(0x0900_0000); // Disallow texture disable
+    gpu.write_gp0(0xE100_0FFF);
+    assert_eq!(
+        gpu.read_gpustat() & (1 << 15),
+        0,
+        "GP0(E1) bit 11 must be ignored when GP1(09)=0"
+    );
+    gpu.write_gp1(0x0900_0001); // Allow texture disable
+    gpu.write_gp0(0xE100_0800);
+    assert_ne!(
+        gpu.read_gpustat() & (1 << 15),
+        0,
+        "GP0(E1) bit 11 must set GPUSTAT.bit15 when GP1(09)=1"
+    );
+    // Disabling GP1(09) preserves existing GPUSTAT.bit15 until next E1/textured write
+    gpu.write_gp1(0x0900_0000);
+    assert_ne!(
+        gpu.read_gpustat() & (1 << 15),
+        0,
+        "GP1(09)=0 must preserve existing GPUSTAT.bit15 until next write"
+    );
+    gpu.write_gp0(0xE100_0800);
+    assert_eq!(
+        gpu.read_gpustat() & (1 << 15),
+        0,
+        "subsequent GP0(E1) with GP1(09)=0 must clear GPUSTAT.bit15"
+    );
+
+    // 2. Seamless semi-transparent quad (gpu/quad): zero double-blended interior diagonal!
+    gpu.write_gp0(0xE100_0000); // semi_mode 0 (0.5B + 0.5F), dither off
+    gpu.write_gp0(0xE300_0000);
+    gpu.write_gp0(0xE407_7E7F);
+    gpu.write_gp0(0xE500_0000);
+    gpu.write_gp0(0xE600_0000);
+    // Clear (0..32, 0..32) to black
+    gpu.write_gp0(0x0200_0000);
+    gpu.write_gp0(0x0000_0000);
+    gpu.write_gp0((32 << 16) | 32);
+    // Draw semi-transparent quad (4,4)-(20,4)-(4,20)-(20,20) with pure red (248,0,0 -> r5=31)
+    gpu.write_gp0(0x2A00_00F8);
+    gpu.write_gp0((4 << 16) | 4);
+    gpu.write_gp0((4 << 16) | 20);
+    gpu.write_gp0((20 << 16) | 4);
+    gpu.write_gp0((20 << 16) | 20);
+    let expected_px = gpu.vram[6 * 1024 + 6];
+    for y in 4..20 {
+        for x in 4..20 {
+            assert_eq!(
+                gpu.vram[y * 1024 + x],
+                expected_px,
+                "semi-transparent quad diagonal seam at ({x},{y})"
+            );
+        }
+    }
+
+    // 3. Textured modulated rectangle precision (`c5 << 3`) + `rect_tex_x_flip` (`u0 + 1 - dx`)
+    // Upload 4 direct-15-bit texels at texpage (640, 0): u=0..3
+    let texels = [0x001Fu16, 0x03E0, 0x7C00, 0x7FFF];
+    for (i, &t) in texels.iter().enumerate() {
+        gpu.vram[640 + i] = t;
+    }
+    // Set 15-bit direct texture at (640, 0) (tx=10, depth=2) + rect_tex_x_flip (bit 12)
+    gpu.write_gp0(0xE100_110A);
+    // Draw modulated (0x80, 0x80, 0x80) 4x1 textured rect at (40, 0) with u0=2 -> samples u=3,2,1,0!
+    gpu.write_gp0(0x6480_8080);
+    gpu.write_gp0(40);
+    gpu.write_gp0(2); // u0=2, v0=0
+    gpu.write_gp0((1 << 16) | 4);
+    assert_eq!(gpu.vram[40], texels[3]);
+    assert_eq!(gpu.vram[41], texels[2]);
+    assert_eq!(gpu.vram[42], texels[1]);
+    assert_eq!(gpu.vram[43], texels[0]);
+
+    // 4. In-place VRAM-to-VRAM overlap (`src_x=0, dst_x=1, w=32` at y=100):
+    // First 16 pixels copy cleanly via the 16-halfword burst buffer, then pixels 16..31 read the
+    // freshly overwritten pixel 15 (matching real PS1 hardware 16-halfword burst behavior).
+    for x in 0..32usize {
+        gpu.vram[100 * 1024 + x] = (x as u16) + 1;
+    }
+    gpu.write_gp0(0x8000_0000);
+    gpu.write_gp0(100 << 16); // src=(0, 100)
+    gpu.write_gp0((100 << 16) | 1); // dst=(1, 100)
+    gpu.write_gp0((1 << 16) | 32); // 32x1
+                                   // Pixel 1..=16 got original 0..=15
+    assert_eq!(gpu.vram[100 * 1024 + 1], 1);
+    assert_eq!(gpu.vram[100 * 1024 + 16], 16);
+    // Second 16-halfword read burst starts at sx=16, which was just overwritten with 16!
+    assert_eq!(gpu.vram[100 * 1024 + 17], 16);
+}
+
+#[test]
+fn mdec_hw_qa_regressions_q15_idct_4bit_round_reset_status_and_dma1_ba0() {
+    let mut machine = PsxMachine::new();
+    let bus = machine.bus_mut();
+
+    // 1. MDEC_CTRL bit 31 reset sets MDECSTAT to exact real-silicon value 0x8004_0000
+    bus.write32(0x1F80_1824, 0x8000_0000);
+    assert_eq!(bus.read32(0x1F80_1824), 0x8004_0000);
+
+    // 2. Enable DMA0 + DMA1, set unity quant table, decode one 4-bit monochrome pure-DC block
+    //    with DC = +64 (q=1, qt[0]=1 -> after Q1.15 2D IDCT: +8, +128 bias = 136 -> (136+8)>>4 = 9,
+    //    verifying BOTH Q1.15 scaling AND nearest-nibble +8 rounding!)
+    bus.write32(0x1F80_1824, 0x6000_0000);
+    bus.write32(0x1F80_1820, 0x4000_0000); // Cmd 2: Y quant only (16 words)
+    for _ in 0..16 {
+        bus.write32(0x1F80_1820, 0x0101_0101);
+    }
+    // Cmd 1: 4-bit unsigned monochrome, 1 word = [DC(q=1, dc=64 -> 0x0440), EOB 0xFE00]
+    bus.write32(0x1F80_1820, (1 << 29) | 1);
+    bus.write32(0x1F80_1820, 0xFE00_0440);
+    assert_eq!(bus.mdec.out_fifo_len(), 8);
+
+    // 3. DMA1 with BCR.ba == 0 (like ps1-tests mdec/4bit) drains all 8 words in out_fifo!
+    bus.write32(0x1F80_1090, 0x0006_8000);
+    bus.write32(0x1F80_1094, 0x0000_0008); // ba=0, bs=8
+    bus.write32(0x1F80_1098, 0x0100_0200);
+    bus.service_pending_dma();
+    assert_eq!(bus.mdec.out_fifo_len(), 0);
+    assert_eq!(bus.peek_ram_u32(0x0006_8000), 0x9999_9999);
+}
+
+#[test]
+fn dma4_spu_sync0_and_sync1_latency_and_timers_dotclock_hblank() {
+    let mut machine = PsxMachine::new();
+    let bus = machine.bus_mut();
+
+    // 1. DMA4 SyncMode 0 starts via DREQ without CHCR.bit28 (spu/memory-transfer SyncMode 0)
+    bus.write32(0x8007_2000, 0x1122_3344);
+    bus.write32(0x8007_2004, 0x5566_7788);
+    bus.write16(spu_reg::XFER_ADDR, 0x0400); // SPU RAM 0x2000
+    bus.write16(spu_reg::SPUCNT, spucnt::SPU_ENABLE | (2 << 4));
+    bus.write32(0x1F80_10C0, 0x0007_2000);
+    bus.write32(0x1F80_10C4, 2); // 2 words in SyncMode 0
+    bus.write32(0x1F80_10C8, 0x0100_0001); // SyncMode 0, From RAM, Start (bit 28 = 0!)
+    bus.service_pending_dma();
+    assert_eq!(
+        &bus.spu.ram()[0x2000..0x2008],
+        &[0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55]
+    );
+
+    // 2. DMA4 SyncMode 1 keeps CHCR.bit24 busy for words * 16 cycles before clearing!
+    bus.write16(spu_reg::XFER_ADDR, 0x0400);
+    bus.write32(0x1F80_10C0, 0x0007_2000);
+    bus.write32(0x1F80_10C4, (2 << 16) | 0x10); // 32 words -> 512 cycles busy
+    bus.write32(0x1F80_10C8, 0x0100_0201);
+    bus.service_pending_dma();
+    assert_ne!(
+        bus.read32(0x1F80_10C8) & (1 << 24),
+        0,
+        "DMA4 SyncMode 1 CHCR.bit24 must remain busy immediately after trigger"
+    );
+    bus.tick_dma4(256);
+    assert_ne!(bus.read32(0x1F80_10C8) & (1 << 24), 0);
+    bus.tick_dma4(256);
+    assert_eq!(
+        bus.read32(0x1F80_10C8) & (1 << 24),
+        0,
+        "DMA4 SyncMode 1 CHCR.bit24 must clear after words * 16 cycles"
+    );
+
+    // 3. GPU horizontal dotclock dividers across all 5 hardware resolutions
+    for (gp1_mode, expected_div) in [
+        (0x0800_0000u32, 10u32), // 256px
+        (0x0800_0001, 8),        // 320px
+        (0x0800_0040, 7),        // 368px
+        (0x0800_0002, 5),        // 512px
+        (0x0800_0003, 4),        // 640px
+    ] {
+        bus.gpu.write_gp1(gp1_mode);
+        assert_eq!(bus.gpu.dotclock_divider(), expected_div);
+    }
+
+    // 4. Timer 0 dotclock counting (53.2224 MHz GPU clock = 11/7 * 33.8688 MHz CPU clock -> 80*11/(7*8) = 15)
+    //    + HBlank SyncMode 1 reset
+    bus.write32(0x1F80_1104, 0x0103); // Dotclock (bit 8), SyncEnable=1, SyncMode=1 (reset on HBlank)
+    let _ = bus.timers.tick_with_dotclock(80, 8);
+    assert_eq!(bus.timers.timers[0].counter, 15);
+    bus.timers.set_hblank(true);
+    assert_eq!(
+        bus.timers.timers[0].counter, 0,
+        "Timer 0 SyncMode 1 must reset counter on HBlank rising edge"
+    );
+    bus.timers.set_hblank(false);
+}
+
+fn discover_ps1_tests_dir() -> Option<std::path::PathBuf> {
+    if let Ok(val) = std::env::var("WASMULATOR_PSX_TESTS_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            let candidate = std::path::PathBuf::from(trimmed);
+            if candidate.join("dma/otc-test/otc-test.exe").is_file() {
+                return Some(candidate);
+            }
+            panic!(
+                "WASMULATOR_PSX_TESTS_DIR is set to '{}' but does not contain JaCzekanski/ps1-tests",
+                candidate.display()
+            );
+        }
+    }
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for ancestor in manifest_dir.ancestors() {
+        let local_root = ancestor.join("local/test-suites/psx/ps1-tests");
+        if local_root.join("dma/otc-test/otc-test.exe").is_file() {
+            return Some(local_root);
+        }
+    }
+    None
+}
+
+fn run_ps1_test_exe(
+    root: &std::path::Path,
+    rel: &str,
+    max_frames: u32,
+    stop_on_done: bool,
+    press_start_range: Option<std::ops::RangeInclusive<u32>>,
+) -> (PsxMachine, RecordingAudioSink) {
+    let bytes = std::fs::read(root.join(rel))
+        .unwrap_or_else(|e| panic!("failed to read ps1-tests asset '{rel}': {e}"));
+    let mut machine = PsxMachine::new();
+    machine
+        .mount_media(
+            media_slots::DISC,
+            Box::new(MemoryBlockStorage::new_read_only(bytes)),
+        )
+        .unwrap_or_else(|e| panic!("failed to mount '{rel}': {e}"));
+    let mut fb = OwnedFramebuffer::new_single(640, 480);
+    let mut audio = RecordingAudioSink::new();
+    for f in 0..max_frames {
+        let mut input = InputFrame::neutral();
+        if let Some(ref r) = press_start_range {
+            if r.contains(&f) {
+                input.set_button(0, button_bits::START, true);
+            }
+        }
+        fb.begin_frame();
+        let mut ctx =
+            FrameContext::new(&input, &mut fb, &mut audio).with_present_video(f + 1 == max_frames);
+        machine
+            .run_frame(&mut ctx)
+            .unwrap_or_else(|e| panic!("run_frame failed for '{rel}': {e}"));
+        if stop_on_done && machine.bus().hle.stdout_log.contains("Done") {
+            break;
+        }
+    }
+    (machine, audio)
+}
+
+#[test]
+fn ps1_tests_real_hardware_dma_gte_gpu_mdec_spu_timers_suite() {
+    let Some(root) = discover_ps1_tests_dir() else {
+        eprintln!(
+            "skipping JaCzekanski/ps1-tests suite: set WASMULATOR_PSX_TESTS_DIR or cache local/test-suites/psx/ps1-tests"
+        );
+        return;
+    };
+
+    // 1. DMA6 OTC (15/15 PASS)
+    let (m, _) = run_ps1_test_exe(&root, "dma/otc-test/otc-test.exe", 60, true, None);
+    let log = &m.bus().hle.stdout_log;
+    assert!(log.contains("Done."), "dma/otc-test did not finish: {log}");
+    assert_eq!(log.matches("pass - ").count(), 15, "dma/otc-test: {log}");
+    assert_eq!(log.matches("fail - ").count(), 0, "dma/otc-test: {log}");
+
+    // 2. DMA DPCR (all PASS + expected timeouts)
+    let (m, _) = run_ps1_test_exe(&root, "dma/dpcr/dpcr.exe", 60, true, None);
+    let log = &m.bus().hle.stdout_log;
+    assert!(log.contains("Done."), "dma/dpcr did not finish: {log}");
+    assert!(log.contains("pass - writeToSPURAM"), "dma/dpcr: {log}");
+    assert!(log.contains("pass - testSPUDMARead"), "dma/dpcr: {log}");
+    assert_eq!(log.matches("fail - ").count(), 0, "dma/dpcr: {log}");
+
+    // 3. CPU I/O access bitwidth (traps + MDECSTAT + EXPANSION2)
+    let (m, _) = run_ps1_test_exe(
+        &root,
+        "cpu/io-access-bitwidth/io-access-bitwidth.exe",
+        60,
+        true,
+        None,
+    );
+    let log = &m.bus().hle.stdout_log;
+    assert!(log.contains("Done."), "io-access-bitwidth: {log}");
+    assert_eq!(
+        log.matches("--CRASH--").count(),
+        3,
+        "expected 3 AdEL/AdES traps: {log}"
+    );
+    assert!(log.contains("0x80040000"), "expected MDECSTAT 0x80040000");
+    assert!(log.contains("0xffffffff"), "expected EXPANSION2 0xffffffff");
+
+    // 4. Timers (System clock, Dot clock, HBlank, SysClk/8 across all 5 resolutions)
+    let (m, _) = run_ps1_test_exe(&root, "timers/timers.exe", 180, true, None);
+    let log = &m.bus().hle.stdout_log;
+    assert!(log.contains("Done"), "timers.exe did not complete: {log}");
+    assert!(log.contains("System clock"));
+    assert!(log.contains("Dot clock"));
+    assert!(log.contains("Hblank"));
+
+    // 5. GTE test-all (1150/1150 PASS, 0 FAILED)
+    let (m, _) = run_ps1_test_exe(&root, "gte/test-all/test-all.exe", 120, true, None);
+    let log = &m.bus().hle.stdout_log;
+    assert!(
+        log.contains("Passed tests: 1150"),
+        "gte/test-all expected 1150 passed: {log}"
+    );
+    assert!(
+        log.contains("Failed tests: 0"),
+        "gte/test-all expected 0 failed: {log}"
+    );
+
+    // 6. GTE fuzz (valid command stream triggered via START button; ends with "==== END ====")
+    let (m, _) = run_ps1_test_exe(&root, "gte-fuzz/gte-fuzz.exe", 60, false, Some(5..=10));
+    let log = &m.bus().hle.stdout_log;
+    assert!(
+        log.contains("==== END ====") && log.contains("Test 1150"),
+        "gte-fuzz did not complete all 1150 valid fuzz vectors: {log}"
+    );
+
+    // 7. GPU GP0(E1) (10/10 PASS) & Mask-Bit (5/5 PASS)
+    let (m, _) = run_ps1_test_exe(&root, "gpu/gp0-e1/gp0-e1.exe", 60, true, None);
+    let log = &m.bus().hle.stdout_log;
+    assert!(log.contains("Done."), "gpu/gp0-e1: {log}");
+    assert_eq!(log.matches("pass - ").count(), 10, "gpu/gp0-e1: {log}");
+    assert_eq!(log.matches("fail - ").count(), 0, "gpu/gp0-e1: {log}");
+
+    let (m, _) = run_ps1_test_exe(&root, "gpu/mask-bit/mask-bit.exe", 60, true, None);
+    let log = &m.bus().hle.stdout_log;
+    assert!(log.contains("Done."), "gpu/mask-bit: {log}");
+    assert_eq!(log.matches("pass - ").count(), 5, "gpu/mask-bit: {log}");
+    assert_eq!(log.matches("fail - ").count(), 0, "gpu/mask-bit: {log}");
+
+    // 8. GPU visual hardware tests produce rich non-zero VRAM frames
+    for rel in [
+        "gpu/animated-triangle/animated-triangle.exe",
+        "gpu/triangle/triangle.exe",
+        "gpu/quad/quad.exe",
+        "gpu/rectangles/rectangles.exe",
+        "gpu/lines/lines.exe",
+        "gpu/clipping/clipping.exe",
+        "gpu/transparency/transparency.exe",
+        "gpu/texture-flip/texture-flip.exe",
+        "gpu/vram-to-vram-overlap/vram-to-vram-overlap.exe",
+    ] {
+        let (m, _) = run_ps1_test_exe(&root, rel, 20, false, None);
+        let nz = m.bus().gpu.vram.iter().filter(|&&p| p != 0).count();
+        assert!(nz > 500, "{rel} rendered only {nz} non-zero VRAM pixels");
+    }
+
+    // 9. MDEC 4-bit (100% bit-exact 32-byte match to real PS1 psx.log!), 8-bit, 15-bit & 24-bit DMA
+    let (m, _) = run_ps1_test_exe(&root, "mdec/4bit/4bit.exe", 60, true, None);
+    let log = &m.bus().hle.stdout_log;
+    assert!(log.contains("Done"), "mdec/4bit: {log}");
+    for expected_row in [
+        "0: f0 0f ff 00",
+        "4: fd ff ff 0f",
+        "8: ed ff ff 0f",
+        "c: fb ff ff 0e",
+        "10: f0 ff ff 00",
+        "14: 00 ff 1f 02",
+        "18: 31 f2 30 02",
+        "1c: 41 34 33 11",
+    ] {
+        assert!(
+            log.contains(expected_row),
+            "mdec/4bit mismatch on row '{expected_row}':\n{log}"
+        );
+    }
+
+    for (rel, min_nz) in [
+        ("mdec/8bit/8bit.exe", 40usize),
+        ("mdec/frame/frame-15bit-dma.exe", 50_000),
+        ("mdec/frame/frame-24bit-dma.exe", 50_000),
+    ] {
+        let (m, _) = run_ps1_test_exe(&root, rel, 60, true, None);
+        assert!(
+            m.bus().hle.stdout_log.contains("Done"),
+            "{rel} did not print Done"
+        );
+        let nz = m.bus().gpu.vram.iter().filter(|&&p| p != 0).count();
+        assert!(
+            nz >= min_nz,
+            "{rel} rendered only {nz} non-zero VRAM pixels (expected >= {min_nz})"
+        );
+    }
+
+    // 10. SPU memory-transfer (9/9 PASS), SPU register test, & SPU stereo 48 kHz audio output
+    let (m, _) = run_ps1_test_exe(
+        &root,
+        "spu/memory-transfer/memory-transfer.exe",
+        60,
+        true,
+        None,
+    );
+    let log = &m.bus().hle.stdout_log;
+    assert!(log.contains("Done."), "spu/memory-transfer: {log}");
+    assert_eq!(
+        log.matches("pass - ").count(),
+        9,
+        "spu/memory-transfer: {log}"
+    );
+    assert_eq!(
+        log.matches("fail - ").count(),
+        0,
+        "spu/memory-transfer: {log}"
+    );
+
+    let (m, _) = run_ps1_test_exe(&root, "spu/test/test.exe", 60, true, None);
+    assert!(
+        m.bus().hle.stdout_log.contains("Done"),
+        "spu/test did not print Done"
+    );
+
+    let (m, audio) = run_ps1_test_exe(&root, "spu/stereo/stereo.exe", 180, false, None);
+    let log = &m.bus().hle.stdout_log;
+    assert!(
+        log.contains("L: 0x3fff, R: 0x0000"),
+        "spu/stereo missing left-only channel playback: {log}"
+    );
+    assert!(
+        log.contains("L: 0x0000, R: 0x3fff"),
+        "spu/stereo missing right-only channel playback: {log}"
+    );
+    let frames = (audio.samples.len() / 2).max(1) as f32;
+    let l_rms = (audio.samples.iter().step_by(2).map(|&s| s * s).sum::<f32>() / frames).sqrt();
+    let r_rms = (audio
+        .samples
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|&s| s * s)
+        .sum::<f32>()
+        / frames)
+        .sqrt();
+    assert!(
+        l_rms > 0.02 && r_rms > 0.02,
+        "expected audible stereo L/R output from spu/stereo, got L_rms={l_rms:.4} R_rms={r_rms:.4}"
+    );
+}

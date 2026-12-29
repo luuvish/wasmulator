@@ -32,13 +32,20 @@ pub struct DmaChannel {
 }
 
 impl DmaChannel {
-    /// Returns `true` if the channel is currently triggered (`CHCR.bit24` busy and, for sync mode 0,
-    /// `CHCR.bit28` manual trigger set).
+    /// Returns `true` if the channel is currently triggered (`CHCR.bit24` busy and, for sync mode 0
+    /// on channels without hardware DREQ like OTC, `CHCR.bit28` manual trigger set).
     #[inline]
     pub const fn is_active(&self) -> bool {
+        self.is_active_for_channel(6)
+    }
+
+    /// Channel-aware trigger check: Channel 4 (SPU) SyncMode 0 can start via SPU DREQ even when
+    /// `CHCR.bit28` is 0; Channel 6 (OTC) and manual CPU transfers require `CHCR.bit28 == 1`.
+    #[inline]
+    pub const fn is_active_for_channel(&self, ch: usize) -> bool {
         let enabled = (self.chcr & (1 << 24)) != 0;
         let sync_mode = (self.chcr >> 9) & 3;
-        if sync_mode == 0 {
+        if sync_mode == 0 && ch != 4 {
             enabled && (self.chcr & (1 << 28)) != 0
         } else {
             enabled
@@ -106,6 +113,8 @@ pub struct PsxDma {
     pub dicr: u32,
     /// Bitmask of channels (`0..7`) triggered and waiting to execute cleanly.
     pub pending_channels: u8,
+    /// Remaining CPU cycles until an active SPU DMA4 SyncMode 1 transfer completes (`0` = idle).
+    pub dma4_busy_cycles: u32,
 }
 
 impl Default for PsxDma {
@@ -125,6 +134,7 @@ impl PsxDma {
             dpcr: 0x0765_4321,
             dicr: 0,
             pending_channels: 0,
+            dma4_busy_cycles: 0,
         }
     }
 
@@ -209,7 +219,9 @@ impl PsxDma {
                     } else {
                         self.channels[ch].chcr = val;
                     }
-                    if self.channel_master_enabled(ch) && self.channels[ch].is_active() {
+                    if self.channel_master_enabled(ch)
+                        && self.channels[ch].is_active_for_channel(ch)
+                    {
                         self.pending_channels |= 1 << ch;
                         return (Some(ch), 0);
                     }
@@ -224,7 +236,9 @@ impl PsxDma {
                 self.dpcr = val;
                 // Re-check if any already-active channel became master-enabled.
                 for ch in 0..DMA_CHANNEL_COUNT {
-                    if self.channel_master_enabled(ch) && self.channels[ch].is_active() {
+                    if self.channel_master_enabled(ch)
+                        && self.channels[ch].is_active_for_channel(ch)
+                    {
                         self.pending_channels |= 1 << ch;
                     }
                 }

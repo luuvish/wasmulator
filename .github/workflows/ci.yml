@@ -337,7 +337,7 @@ jobs:
                   "bench_warmup": 120,
                   "native_fps": 59.94,
                   "min_realtime_x": 5,
-                  "fetch_system": "",
+                  "fetch_system": "psx",
                   "chip_crates": [
                       "wasmulator-cpu-mips-r3000a",
                       "wasmulator-cdrom-drive",
@@ -354,7 +354,10 @@ jobs:
                       "wasmulator-sound-psx-spu",
                       "wasmulator-psx",
                   ],
-                  "test_env": {},
+                  "test_env": {
+                      "WASMULATOR_R3000_SST_DIR": "single-step-r3000/v1",
+                      "WASMULATOR_PSX_TESTS_DIR": "psx/ps1-tests",
+                  },
                   "pre_test_commands": [],
               },
               {

@@ -197,6 +197,7 @@ pub struct PsxGpuRegState {
     pub draw_offset_y: i16,
     pub force_set_mask: bool,
     pub check_mask: bool,
+    pub allow_tex_disable: bool,
     pub rect_tex_x_flip: bool,
     pub rect_tex_y_flip: bool,
     pub display_disabled: bool,
@@ -279,6 +280,7 @@ impl PsxGpu {
                 draw_offset_y: 0,
                 force_set_mask: false,
                 check_mask: false,
+                allow_tex_disable: false,
                 rect_tex_x_flip: false,
                 rect_tex_y_flip: false,
                 display_disabled: false,
@@ -350,6 +352,7 @@ impl PsxGpu {
         self.reg.draw_offset_y = 0;
         self.reg.force_set_mask = false;
         self.reg.check_mask = false;
+        self.reg.allow_tex_disable = false;
         self.reg.rect_tex_x_flip = false;
         self.reg.rect_tex_y_flip = false;
         self.reg.display_disabled = false;
@@ -466,6 +469,21 @@ impl PsxGpu {
             240
         };
         (w, h)
+    }
+
+    /// Returns the exact PS1 GPU video dotclock divider (`53.2224 MHz / div`) for Timer 0 Dotclock.
+    #[inline]
+    pub const fn dotclock_divider(&self) -> u32 {
+        if self.reg.hres2 != 0 {
+            7 // 368px
+        } else {
+            match self.reg.hres1 & 3 {
+                0 => 10, // 256px
+                1 => 8,  // 320px
+                2 => 5,  // 512px
+                _ => 4,  // 640px
+            }
+        }
     }
 
     /// Reads `GPUSTAT` (`0x1F80_1814`).
@@ -586,6 +604,10 @@ impl PsxGpu {
                 self.reg.hres2 = ((param >> 6) & 0x01) as u8;
                 self.reg.reverse_flag = (param & 0x80) != 0;
             }
+            0x09 => {
+                // GP1(0x09): Allow Texture Disable (controls whether GP0(E1)/tpage bit 11 writes GPUSTAT.15).
+                self.reg.allow_tex_disable = (param & 1) != 0;
+            }
             0x10..=0x1F => {
                 self.reg.gpuread_latch = match param & 0x0F {
                     2 => self.reg.tex_window,
@@ -635,7 +657,11 @@ impl PsxGpu {
                     return IRQ_GPU;
                 }
                 0xE1 => {
-                    self.reg.gpustat_texpage = word & 0x0000_0FFF;
+                    let mut tp = word & 0x0000_07FF;
+                    if self.reg.allow_tex_disable && (word & (1 << 11)) != 0 {
+                        tp |= 1 << 11;
+                    }
+                    self.reg.gpustat_texpage = tp;
                     self.reg.rect_tex_x_flip = (word & (1 << 12)) != 0;
                     self.reg.rect_tex_y_flip = (word & (1 << 13)) != 0;
                     return 0;
@@ -1013,30 +1039,34 @@ impl PsxGpu {
             }
         };
 
-        // Buffer source first so overlapping blits copy cleanly.
-        let mut temp = Vec::with_capacity(w * h);
+        // PS1 GPU hardware copies VRAM-to-VRAM row-by-row top-to-bottom in-place via a
+        // 16-halfword VRAM read/write burst buffer (preserving exact hardware overlap behavior).
+        let mut line_buf = [0u16; 16];
         for row in 0..h {
             let sy = (sy0 + row) & (VRAM_HEIGHT - 1);
-            for col in 0..w {
-                let sx = (sx0 + col) & (VRAM_WIDTH - 1);
-                temp.push(self.vram[sy * VRAM_WIDTH + sx]);
-            }
-        }
-        let mut idx = 0usize;
-        for row in 0..h {
             let dy = (dy0 + row) & (VRAM_HEIGHT - 1);
-            for col in 0..w {
-                let dx = (dx0 + col) & (VRAM_WIDTH - 1);
-                let px = temp[idx];
-                idx += 1;
-                let dst_off = dy * VRAM_WIDTH + dx;
-                if !self.reg.check_mask || (self.vram[dst_off] & 0x8000) == 0 {
-                    self.vram[dst_off] = if self.reg.force_set_mask {
-                        px | 0x8000
-                    } else {
-                        px
-                    };
+            let srow = sy * VRAM_WIDTH;
+            let drow = dy * VRAM_WIDTH;
+            let mut col = 0usize;
+            while col < w {
+                let sx_cur = (sx0 + col) & (VRAM_WIDTH - 1);
+                let chunk = (w - col).min(16 - (sx_cur & 15));
+                for (i, slot) in line_buf.iter_mut().take(chunk).enumerate() {
+                    let sx = (sx0 + col + i) & (VRAM_WIDTH - 1);
+                    *slot = self.vram[srow + sx];
                 }
+                for (i, &px) in line_buf.iter().take(chunk).enumerate() {
+                    let dx = (dx0 + col + i) & (VRAM_WIDTH - 1);
+                    let dst_off = drow + dx;
+                    if !self.reg.check_mask || (self.vram[dst_off] & 0x8000) == 0 {
+                        self.vram[dst_off] = if self.reg.force_set_mask {
+                            px | 0x8000
+                        } else {
+                            px
+                        };
+                    }
+                }
+                col += chunk;
             }
         }
 
@@ -1126,9 +1156,14 @@ impl PsxGpu {
                     clut_word = (uv_word >> 16) as u16;
                 } else if i == 1 {
                     tpage_word = (uv_word >> 16) as u16;
-                    // Textured polygon updates GPUSTAT texpage bits 0..8
-                    self.reg.gpustat_texpage =
-                        (self.reg.gpustat_texpage & !0x01FF) | (u32::from(tpage_word) & 0x01FF);
+                    // Textured polygon updates GPUSTAT texpage bits 0..8 and bit 11 (if allowed),
+                    // preserving bits 9 (dither) and 10 (draw to display area).
+                    let mut tp =
+                        (self.reg.gpustat_texpage & 0x0600) | (u32::from(tpage_word) & 0x01FF);
+                    if self.reg.allow_tex_disable && (tpage_word & (1 << 11)) != 0 {
+                        tp |= 1 << 11;
+                    }
+                    self.reg.gpustat_texpage = tp;
                 }
                 ((uv_word & 0xFF) as u8, ((uv_word >> 8) & 0xFF) as u8)
             } else {
@@ -1362,12 +1397,13 @@ impl PsxGpu {
         let u1 = u0.saturating_add(w.min(255) as u8);
         let v1 = v0.saturating_add(h.min(255) as u8);
         let (ul, ur) = if self.reg.rect_tex_x_flip {
-            (u1, u0)
+            let start = u0.saturating_add(1);
+            (start, start.saturating_sub(w.min(255) as u8))
         } else {
             (u0, u1)
         };
         let (vt, vb) = if self.reg.rect_tex_y_flip {
-            (v1, v0)
+            (v0, v0.saturating_sub(h.min(255) as u8))
         } else {
             (v0, v1)
         };
@@ -2253,8 +2289,8 @@ impl PsxGpu {
     fn sw_rasterize_tri(
         &mut self,
         v0: DrawVertex,
-        v1: DrawVertex,
-        v2: DrawVertex,
+        mut v1: DrawVertex,
+        mut v2: DrawVertex,
         textured: bool,
         raw_tex: bool,
         semi: bool,
@@ -2263,42 +2299,84 @@ impl PsxGpu {
         tpage: u16,
         clut: u16,
     ) {
-        let area = (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
-        if area.abs() < 1e-4 {
+        // Exact PS1 hardware integer screen coordinates & top-left fill rule (eliminates
+        // shared-edge seams on semi-transparent quads and half-pixel edge shift).
+        let x0 = v0.x.round() as i32;
+        let y0 = v0.y.round() as i32;
+        let mut x1 = v1.x.round() as i32;
+        let mut y1 = v1.y.round() as i32;
+        let mut x2 = v2.x.round() as i32;
+        let mut y2 = v2.y.round() as i32;
+
+        // Hardware PS1 GPU drops polygons whose bounding span exceeds 1023 px wide or 511 px tall.
+        let tri_min_x = x0.min(x1).min(x2);
+        let tri_max_x = x0.max(x1).max(x2);
+        let tri_min_y = y0.min(y1).min(y2);
+        let tri_max_y = y0.max(y1).max(y2);
+        if (tri_max_x - tri_min_x) >= 1024 || (tri_max_y - tri_min_y) >= 512 {
             return;
         }
-        let inv_area = 1.0 / area;
 
-        let min_x = (v0.x.min(v1.x).min(v2.x).floor() as i32)
-            .max(i32::from(self.reg.draw_area_x1))
-            .max(0);
-        let max_x = (v0.x.max(v1.x).max(v2.x).ceil() as i32)
+        let mut area =
+            i64::from(x1 - x0) * i64::from(y2 - y0) - i64::from(x2 - x0) * i64::from(y1 - y0);
+        if area == 0 {
+            return;
+        }
+        if area < 0 {
+            core::mem::swap(&mut x1, &mut x2);
+            core::mem::swap(&mut y1, &mut y2);
+            core::mem::swap(&mut v1, &mut v2);
+            area = -area;
+        }
+
+        let min_x = tri_min_x.max(i32::from(self.reg.draw_area_x1)).max(0);
+        let max_x = tri_max_x
             .min(i32::from(self.reg.draw_area_x2))
             .min(VRAM_WIDTH as i32 - 1);
-        let min_y = (v0.y.min(v1.y).min(v2.y).floor() as i32)
-            .max(i32::from(self.reg.draw_area_y1))
-            .max(0);
-        let max_y = (v0.y.max(v1.y).max(v2.y).ceil() as i32)
+        let min_y = tri_min_y.max(i32::from(self.reg.draw_area_y1)).max(0);
+        let max_y = tri_max_y
             .min(i32::from(self.reg.draw_area_y2))
             .min(VRAM_HEIGHT as i32 - 1);
         if min_x > max_x || min_y > max_y {
             return;
         }
 
-        let tex_en = textured && (self.reg.gpustat_texpage & (1 << 11)) == 0;
+        // Edge function: edge(a -> b, p) = (bx - ax)*(py - ay) - (by - ay)*(px - ax).
+        // With area > 0 in Y-down screen space, interior pixels satisfy e0 >= 0, e1 >= 0, e2 >= 0.
+        // Top-left rule: inclusive (bias=0) for top edges (ay == by && bx > ax) and left edges (by < ay),
+        // exclusive (bias=-1) otherwise.
+        let is_top_left =
+            |ax: i32, ay: i32, bx: i32, by: i32| -> bool { (ay == by && bx > ax) || (by < ay) };
+        let bias0: i64 = if is_top_left(x1, y1, x2, y2) { 0 } else { -1 };
+        let bias1: i64 = if is_top_left(x2, y2, x0, y0) { 0 } else { -1 };
+        let bias2: i64 = if is_top_left(x0, y0, x1, y1) { 0 } else { -1 };
 
-        // Incremental barycentric slopes: w(x+1, y) = w(x, y) + dw_dx.
-        let dw0_dx = (v1.y - v2.y) * inv_area;
-        let dw1_dx = (v2.y - v0.y) * inv_area;
-        let r0 = f32::from(v0.r);
-        let r1 = f32::from(v1.r);
-        let r2 = f32::from(v2.r);
-        let g0 = f32::from(v0.g);
-        let g1 = f32::from(v1.g);
-        let g2 = f32::from(v2.g);
-        let b0 = f32::from(v0.b);
-        let b1 = f32::from(v1.b);
-        let b2 = f32::from(v2.b);
+        // Incremental integer edge steps per +1 in X and +1 in Y.
+        let a0 = i64::from(y1 - y2); // de0/dx = -(y2 - y1)
+        let b0 = i64::from(x2 - x1); // de0/dy
+        let a1 = i64::from(y2 - y0);
+        let b1 = i64::from(x0 - x2);
+        let a2 = i64::from(y0 - y1);
+        let b2 = i64::from(x1 - x0);
+
+        let edge_init = |ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32| -> i64 {
+            i64::from(bx - ax) * i64::from(py - ay) - i64::from(by - ay) * i64::from(px - ax)
+        };
+        let mut e0_row = edge_init(x1, y1, x2, y2, min_x, min_y);
+        let mut e1_row = edge_init(x2, y2, x0, y0, min_x, min_y);
+        let mut e2_row = edge_init(x0, y0, x1, y1, min_x, min_y);
+
+        let tex_en = textured && (self.reg.gpustat_texpage & (1 << 11)) == 0;
+        let inv_area = 1.0 / (area as f64);
+        let r0 = f64::from(v0.r);
+        let r1 = f64::from(v1.r);
+        let r2 = f64::from(v2.r);
+        let g0 = f64::from(v0.g);
+        let g1 = f64::from(v1.g);
+        let g2 = f64::from(v2.g);
+        let b0c = f64::from(v0.b);
+        let b1c = f64::from(v1.b);
+        let b2c = f64::from(v2.b);
 
         // Fast path for opaque untextured triangles without mask checking.
         if !tex_en && !semi && !self.reg.check_mask {
@@ -2308,19 +2386,21 @@ impl PsxGpu {
             } else {
                 0u16
             };
-            let cx0 = min_x as f32 + 0.5;
             for py in min_y..=max_y {
-                let cy = py as f32 + 0.5;
-                let mut w0 = ((v1.x - cx0) * (v2.y - cy) - (v2.x - cx0) * (v1.y - cy)) * inv_area;
-                let mut w1 = ((v2.x - cx0) * (v0.y - cy) - (v0.x - cx0) * (v2.y - cy)) * inv_area;
+                let mut e0 = e0_row;
+                let mut e1 = e1_row;
+                let mut e2 = e2_row;
                 let row = &mut self.vram[(py as usize) * VRAM_WIDTH..];
                 let dither_row = ((py & 3) << 2) as usize;
                 for px in min_x..=max_x {
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    if (e0 + bias0) >= 0 && (e1 + bias1) >= 0 && (e2 + bias2) >= 0 {
+                        let w0 = (e0 as f64) * inv_area;
+                        let w1 = (e1 as f64) * inv_area;
+                        let w2 = (e2 as f64) * inv_area;
                         let mut r = ((w0 * r0 + w1 * r1 + w2 * r2).clamp(0.0, 255.0) + 0.5) as i32;
                         let mut g = ((w0 * g0 + w1 * g1 + w2 * g2).clamp(0.0, 255.0) + 0.5) as i32;
-                        let mut b = ((w0 * b0 + w1 * b1 + w2 * b2).clamp(0.0, 255.0) + 0.5) as i32;
+                        let mut b =
+                            ((w0 * b0c + w1 * b1c + w2 * b2c).clamp(0.0, 255.0) + 0.5) as i32;
                         if dither_active {
                             let off = PSX_BAYER_4X4[dither_row | (px & 3) as usize];
                             r = (r + off).clamp(0, 255);
@@ -2333,58 +2413,59 @@ impl PsxGpu {
                         }
                         row[px as usize] = rgb888_to_rgb555(r as u8, g as u8, b as u8) | mask;
                     }
-                    w0 += dw0_dx;
-                    w1 += dw1_dx;
+                    e0 += a0;
+                    e1 += a1;
+                    e2 += a2;
                 }
+                e0_row += b0;
+                e1_row += b1;
+                e2_row += b2;
             }
             return;
         }
 
-        let cx0 = min_x as f32 + 0.5;
         for py in min_y..=max_y {
-            let cy = py as f32 + 0.5;
-            let mut w0 = ((v1.x - cx0) * (v2.y - cy) - (v2.x - cx0) * (v1.y - cy)) * inv_area;
-            let mut w1 = ((v2.x - cx0) * (v0.y - cy) - (v0.x - cx0) * (v2.y - cy)) * inv_area;
+            let mut e0 = e0_row;
+            let mut e1 = e1_row;
+            let mut e2 = e2_row;
             for px in min_x..=max_x {
-                let w2 = 1.0 - w0 - w1;
-                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
-                    w0 += dw0_dx;
-                    w1 += dw1_dx;
-                    continue;
-                }
+                if (e0 + bias0) >= 0 && (e1 + bias1) >= 0 && (e2 + bias2) >= 0 {
+                    let w0 = (e0 as f64) * inv_area;
+                    let w1 = (e1 as f64) * inv_area;
+                    let w2 = (e2 as f64) * inv_area;
+                    let vr = ((w0 * r0 + w1 * r1 + w2 * r2).clamp(0.0, 255.0) + 0.5) as i32;
+                    let vg = ((w0 * g0 + w1 * g1 + w2 * g2).clamp(0.0, 255.0) + 0.5) as i32;
+                    let vb = ((w0 * b0c + w1 * b1c + w2 * b2c).clamp(0.0, 255.0) + 0.5) as i32;
 
-                let vr = (w0 * r0 + w1 * r1 + w2 * r2).round() as i32;
-                let vg = (w0 * g0 + w1 * g1 + w2 * g2).round() as i32;
-                let vb = (w0 * b0 + w1 * b1 + w2 * b2).round() as i32;
-
-                if tex_en {
-                    let u = (w0 * f32::from(v0.u) + w1 * f32::from(v1.u) + w2 * f32::from(v2.u))
-                        .clamp(0.0, 255.0) as u8;
-                    let v = (w0 * f32::from(v0.v) + w1 * f32::from(v1.v) + w2 * f32::from(v2.v))
-                        .clamp(0.0, 255.0) as u8;
-                    let tex15 = self.sample_vram_texel(u, v, tpage, clut);
-                    if tex15 == 0 {
-                        w0 += dw0_dx;
-                        w1 += dw1_dx;
-                        continue; // Transparent black discarded
-                    }
-                    let stp = (tex15 & 0x8000) != 0;
-                    let tr = i32::from(((tex15 & 0x1F) << 3) | ((tex15 & 0x1F) >> 2));
-                    let tg = i32::from((((tex15 >> 5) & 0x1F) << 3) | (((tex15 >> 5) & 0x1F) >> 2));
-                    let tb =
-                        i32::from((((tex15 >> 10) & 0x1F) << 3) | (((tex15 >> 10) & 0x1F) >> 2));
-                    let (r, g, b) = if raw_tex {
-                        (tr, tg, tb)
+                    if tex_en {
+                        let u = (w0 * f64::from(v0.u) + w1 * f64::from(v1.u) + w2 * f64::from(v2.u))
+                            .clamp(0.0, 255.0) as u8;
+                        let v = (w0 * f64::from(v0.v) + w1 * f64::from(v1.v) + w2 * f64::from(v2.v))
+                            .clamp(0.0, 255.0) as u8;
+                        let tex15 = self.sample_vram_texel(u, v, tpage, clut);
+                        if tex15 != 0 {
+                            let stp = (tex15 & 0x8000) != 0;
+                            let tr = i32::from((tex15 & 0x1F) << 3);
+                            let tg = i32::from(((tex15 >> 5) & 0x1F) << 3);
+                            let tb = i32::from(((tex15 >> 10) & 0x1F) << 3);
+                            let (r, g, b) = if raw_tex {
+                                (tr, tg, tb)
+                            } else {
+                                ((tr * vr) >> 7, (tg * vg) >> 7, (tb * vb) >> 7)
+                            };
+                            self.sw_put_pixel(px, py, r, g, b, semi && stp, semi_mode, dither, stp);
+                        }
                     } else {
-                        ((tr * vr) >> 7, (tg * vg) >> 7, (tb * vb) >> 7)
-                    };
-                    self.sw_put_pixel(px, py, r, g, b, semi && stp, semi_mode, dither, stp);
-                } else {
-                    self.sw_put_pixel(px, py, vr, vg, vb, semi, semi_mode, dither, false);
+                        self.sw_put_pixel(px, py, vr, vg, vb, semi, semi_mode, dither, false);
+                    }
                 }
-                w0 += dw0_dx;
-                w1 += dw1_dx;
+                e0 += a0;
+                e1 += a1;
+                e2 += a2;
             }
+            e0_row += b0;
+            e1_row += b1;
+            e2_row += b2;
         }
     }
 
@@ -2465,7 +2546,7 @@ impl PsxGpu {
                 let px = i32::from(x0) + dx;
                 if tex_en {
                     let tu = if self.reg.rect_tex_x_flip {
-                        u8::try_from((i32::from(u0) - dx) & 0xFF).unwrap_or(0)
+                        u8::try_from((i32::from(u0) + 1 - dx) & 0xFF).unwrap_or(0)
                     } else {
                         u0.wrapping_add(dx as u8)
                     };
@@ -2474,10 +2555,9 @@ impl PsxGpu {
                         continue;
                     }
                     let stp = (tex15 & 0x8000) != 0;
-                    let tr = i32::from(((tex15 & 0x1F) << 3) | ((tex15 & 0x1F) >> 2));
-                    let tg = i32::from((((tex15 >> 5) & 0x1F) << 3) | (((tex15 >> 5) & 0x1F) >> 2));
-                    let tb =
-                        i32::from((((tex15 >> 10) & 0x1F) << 3) | (((tex15 >> 10) & 0x1F) >> 2));
+                    let tr = i32::from((tex15 & 0x1F) << 3);
+                    let tg = i32::from(((tex15 >> 5) & 0x1F) << 3);
+                    let tb = i32::from(((tex15 >> 10) & 0x1F) << 3);
                     let (cr, cg, cb) = if raw_tex {
                         (tr, tg, tb)
                     } else {
