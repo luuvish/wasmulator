@@ -9,27 +9,132 @@ use std::path::{Path, PathBuf};
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
+#[cfg(feature = "sys-msx")]
 use wasmulator_msx::megarom::MapperKind;
-use wasmulator_msx::profile::media_slots as msx_media_slots;
+#[cfg(feature = "sys-msx")]
 use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
-use wasmulator_nds::profile::{firmware_ids as nds_firmware_ids, media_slots as nds_media_slots};
+#[cfg(feature = "sys-nds")]
 use wasmulator_nds::{crc16_nds, NdsConfig, NdsMachine, NDS_HEADER_BYTES};
+#[cfg(feature = "sys-nes")]
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
 use wasmulator_runtime_common::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
-use wasmulator_snes::profile::{
-    firmware_ids as snes_firmware_ids, media_slots as snes_media_slots,
-};
+#[cfg(feature = "sys-snes")]
 use wasmulator_snes::{
     compute_snes_checksum, SnesConfig, SnesDeinterlaceMode, SnesMachine, SnesRegion,
-    SnesVideoOptions, FIRMWARE_ALIAS_DSP_LLE,
+    SnesVideoOptions,
 };
 
 use crate::error::CliError;
+
+#[allow(dead_code)]
+pub(crate) mod msx_media_slots {
+    pub const CART_A: u8 = 0;
+    pub const CART_B: u8 = 1;
+    pub const FLOPPY_A: u8 = 2;
+    pub const FLOPPY_B: u8 = 3;
+    pub const CASSETTE: u8 = 4;
+}
+
+#[allow(dead_code)]
+pub(crate) mod snes_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const BATTERY_SRAM: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod snes_firmware_ids {
+    pub const DSP1: &str = "snes-dsp1";
+    pub const DSP1B: &str = "snes-dsp1b";
+    pub const DSP2: &str = "snes-dsp2";
+    pub const DSP3: &str = "snes-dsp3";
+    pub const DSP4: &str = "snes-dsp4";
+}
+
+const FIRMWARE_ALIAS_DSP_LLE: &str = "snes-dsp-lle";
+
+#[allow(dead_code)]
+pub(crate) mod nds_media_slots {
+    pub const GAME_CARD: u8 = 0;
+    pub const SAVE_BACKUP: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod nds_firmware_ids {
+    pub const BIOS7: &str = "nds-bios7";
+    pub const BIOS9: &str = "nds-bios9";
+    pub const FIRMWARE: &str = "nds-firmware";
+}
+
+#[cfg(any(feature = "sys-snes", feature = "sys-nds"))]
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(feature = "sys-msx")]
+const _: () = {
+    use wasmulator_msx::profile::media_slots as upstream;
+    assert!(msx_media_slots::CART_A == upstream::CART_A);
+    assert!(msx_media_slots::CART_B == upstream::CART_B);
+    assert!(msx_media_slots::FLOPPY_A == upstream::FLOPPY_A);
+    assert!(msx_media_slots::FLOPPY_B == upstream::FLOPPY_B);
+    assert!(msx_media_slots::CASSETTE == upstream::CASSETTE);
+};
+
+#[cfg(feature = "sys-snes")]
+const _: () = {
+    use wasmulator_snes::profile::{firmware_ids as fw, media_slots as slots};
+    assert!(snes_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(snes_media_slots::BATTERY_SRAM == slots::BATTERY_SRAM);
+    assert!(const_str_eq(snes_firmware_ids::DSP1, fw::DSP1));
+    assert!(const_str_eq(snes_firmware_ids::DSP1B, fw::DSP1B));
+    assert!(const_str_eq(snes_firmware_ids::DSP2, fw::DSP2));
+    assert!(const_str_eq(snes_firmware_ids::DSP3, fw::DSP3));
+    assert!(const_str_eq(snes_firmware_ids::DSP4, fw::DSP4));
+    assert!(const_str_eq(
+        FIRMWARE_ALIAS_DSP_LLE,
+        wasmulator_snes::FIRMWARE_ALIAS_DSP_LLE
+    ));
+};
+
+#[cfg(feature = "sys-nds")]
+const _: () = {
+    use wasmulator_nds::profile::{firmware_ids as fw, media_slots as slots};
+    assert!(nds_media_slots::GAME_CARD == slots::GAME_CARD);
+    assert!(nds_media_slots::SAVE_BACKUP == slots::SAVE_BACKUP);
+    assert!(const_str_eq(nds_firmware_ids::BIOS7, fw::BIOS7));
+    assert!(const_str_eq(nds_firmware_ids::BIOS9, fw::BIOS9));
+    assert!(const_str_eq(nds_firmware_ids::FIRMWARE, fw::FIRMWARE));
+};
+
+#[cfg(not(all(
+    feature = "sys-nes",
+    feature = "sys-msx",
+    feature = "sys-snes",
+    feature = "sys-nds"
+)))]
+fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
+    CliError::UnsupportedSystem(format!(
+        "system '{system}' is not enabled in this CLI build (recompile with `--features {feature}` or `--features all-systems`)"
+    ))
+}
 
 /// Canonical comma-separated list of valid MSX MegaROM mapper slugs for CLI/manifest errors.
 pub const MSX_MAPPER_SLUGS: &str = "plain, konami, konamiscc, konamisccplus, ascii8, ascii16, rtype, crossblaim, linear, superloderunner, gamemaster2, msxdos2";
 
 /// Parses an MSX `--mapper <slug>` override using [`MapperKind::from_slug`].
+#[cfg(feature = "sys-msx")]
 pub fn parse_msx_mapper(raw: &str) -> Result<MapperKind, CliError> {
     MapperKind::from_slug(raw).ok_or_else(|| {
         CliError::InvalidArgument(format!(
@@ -640,93 +745,121 @@ impl MachineFactory for DefaultMachineFactory {
 
         match config.system {
             SystemId::Nes => {
-                let region = match config.region.as_deref() {
-                    Some(r) if r.eq_ignore_ascii_case("pal") => NesRegion::Pal,
-                    _ => NesRegion::Ntsc,
-                };
-                Ok(Box::new(NesMachine::with_config(NesConfig {
-                    region,
-                    overscan_crop: false,
-                })))
+                #[cfg(feature = "sys-nes")]
+                {
+                    let region = match config.region.as_deref() {
+                        Some(r) if r.eq_ignore_ascii_case("pal") => NesRegion::Pal,
+                        _ => NesRegion::Ntsc,
+                    };
+                    Ok(Box::new(NesMachine::with_config(NesConfig {
+                        region,
+                        overscan_crop: false,
+                    })))
+                }
+                #[cfg(not(feature = "sys-nes"))]
+                {
+                    Err(disabled_system_error(SystemId::Nes, "sys-nes"))
+                }
             }
             SystemId::Msx => {
-                let profile = match config.profile.as_deref() {
-                    Some(raw) => MsxProfile::from_slug(raw).ok_or_else(|| {
-                        CliError::InvalidArgument(format!(
-                            "unknown MSX profile '{raw}' (expected one of: msx1, msx2, msx2plus, korean-msx2, korean-msx2plus)"
-                        ))
-                    })?,
-                    None => MsxProfile::Msx2Plus,
-                };
-                let region = match config.region.as_deref() {
-                    Some(raw) => MsxRegion::from_slug(raw).ok_or_else(|| {
-                        CliError::InvalidArgument(format!(
-                            "unknown MSX region '{raw}' (expected one of: ntsc, pal)"
-                        ))
-                    })?,
-                    None => MsxRegion::Ntsc,
-                };
-                if let Some(raw_mapper) = config.mapper.as_deref() {
-                    let _ = parse_msx_mapper(raw_mapper)?;
+                #[cfg(feature = "sys-msx")]
+                {
+                    let profile = match config.profile.as_deref() {
+                        Some(raw) => MsxProfile::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown MSX profile '{raw}' (expected one of: msx1, msx2, msx2plus, korean-msx2, korean-msx2plus)"
+                            ))
+                        })?,
+                        None => MsxProfile::Msx2Plus,
+                    };
+                    let region = match config.region.as_deref() {
+                        Some(raw) => MsxRegion::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown MSX region '{raw}' (expected one of: ntsc, pal)"
+                            ))
+                        })?,
+                        None => MsxRegion::Ntsc,
+                    };
+                    if let Some(raw_mapper) = config.mapper.as_deref() {
+                        let _ = parse_msx_mapper(raw_mapper)?;
+                    }
+                    let mut msx_cfg = MsxConfig::for_profile(profile).with_region(region);
+                    if config.msx_audio {
+                        msx_cfg.enable_msx_audio = true;
+                    }
+                    if config.moonsound {
+                        msx_cfg.enable_moonsound = true;
+                    }
+                    Ok(Box::new(MsxMachine::with_config(msx_cfg)))
                 }
-                let mut msx_cfg = MsxConfig::for_profile(profile).with_region(region);
-                if config.msx_audio {
-                    msx_cfg.enable_msx_audio = true;
+                #[cfg(not(feature = "sys-msx"))]
+                {
+                    Err(disabled_system_error(SystemId::Msx, "sys-msx"))
                 }
-                if config.moonsound {
-                    msx_cfg.enable_moonsound = true;
-                }
-                Ok(Box::new(MsxMachine::with_config(msx_cfg)))
             }
             SystemId::Snes => {
-                let mut snes_cfg = SnesConfig::default();
-                if let Some(raw_region) = config.region.as_deref() {
-                    let region = SnesRegion::from_slug(raw_region).ok_or_else(|| {
-                        CliError::InvalidArgument(format!(
-                            "unknown SNES region '{raw_region}' (expected one of: ntsc, pal)"
-                        ))
-                    })?;
-                    snes_cfg = snes_cfg.with_region(region);
-                }
-                let deinterlace = match config.snes_deinterlace.as_deref() {
-                    Some(raw) => SnesDeinterlaceMode::from_slug(raw).ok_or_else(|| {
-                        CliError::InvalidArgument(format!(
-                            "unknown SNES deinterlace mode '{raw}' (expected one of: weave, bob)"
-                        ))
-                    })?,
-                    None => SnesDeinterlaceMode::Weave,
-                };
-                snes_cfg = snes_cfg.with_video(SnesVideoOptions {
-                    pseudo_hires_blend: config.snes_pseudo_hires,
-                    deinterlace,
-                });
-                let mouse_port = match config.snes_mouse_port {
-                    None | Some(-1) => None,
-                    Some(0) => Some(0),
-                    Some(1) => Some(1),
-                    Some(other) => {
-                        return Err(CliError::InvalidArgument(format!(
-                            "invalid SNES mouse port '{other}' (expected -1, 0, or 1)"
-                        )));
+                #[cfg(feature = "sys-snes")]
+                {
+                    let mut snes_cfg = SnesConfig::default();
+                    if let Some(raw_region) = config.region.as_deref() {
+                        let region = SnesRegion::from_slug(raw_region).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown SNES region '{raw_region}' (expected one of: ntsc, pal)"
+                            ))
+                        })?;
+                        snes_cfg = snes_cfg.with_region(region);
                     }
-                };
-                snes_cfg = snes_cfg.with_mouse_port(mouse_port);
-                Ok(Box::new(SnesMachine::with_config(snes_cfg)))
+                    let deinterlace = match config.snes_deinterlace.as_deref() {
+                        Some(raw) => SnesDeinterlaceMode::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown SNES deinterlace mode '{raw}' (expected one of: weave, bob)"
+                            ))
+                        })?,
+                        None => SnesDeinterlaceMode::Weave,
+                    };
+                    snes_cfg = snes_cfg.with_video(SnesVideoOptions {
+                        pseudo_hires_blend: config.snes_pseudo_hires,
+                        deinterlace,
+                    });
+                    let mouse_port = match config.snes_mouse_port {
+                        None | Some(-1) => None,
+                        Some(0) => Some(0),
+                        Some(1) => Some(1),
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid SNES mouse port '{other}' (expected -1, 0, or 1)"
+                            )));
+                        }
+                    };
+                    snes_cfg = snes_cfg.with_mouse_port(mouse_port);
+                    Ok(Box::new(SnesMachine::with_config(snes_cfg)))
+                }
+                #[cfg(not(feature = "sys-snes"))]
+                {
+                    Err(disabled_system_error(SystemId::Snes, "sys-snes"))
+                }
             }
             SystemId::Nds => {
-                let scale = match config.nds_3d_scale {
-                    None => 1,
-                    Some(s @ 1..=4) => s,
-                    Some(other) => {
-                        return Err(CliError::InvalidArgument(format!(
-                            "invalid NDS 3D scale '{other}' (expected 1..=4)"
-                        )));
-                    }
-                };
-                let nds_cfg = NdsConfig::default()
-                    .with_internal_3d_scale(scale)
-                    .with_lcd_color_correction(config.nds_lcd_correction);
-                Ok(Box::new(NdsMachine::with_config(nds_cfg)))
+                #[cfg(feature = "sys-nds")]
+                {
+                    let scale = match config.nds_3d_scale {
+                        None => 1,
+                        Some(s @ 1..=4) => s,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid NDS 3D scale '{other}' (expected 1..=4)"
+                            )));
+                        }
+                    };
+                    let nds_cfg = NdsConfig::default()
+                        .with_internal_3d_scale(scale)
+                        .with_lcd_color_correction(config.nds_lcd_correction);
+                    Ok(Box::new(NdsMachine::with_config(nds_cfg)))
+                }
+                #[cfg(not(feature = "sys-nds"))]
+                {
+                    Err(disabled_system_error(SystemId::Nds, "sys-nds"))
+                }
             }
             other => Err(CliError::UnsupportedSystem(format!(
                 "system '{other}' is scheduled for a future phase"
@@ -740,6 +873,7 @@ pub fn mount_launch_assets(
     machine: &mut dyn CliMachine,
     config: &MachineLaunchConfig,
 ) -> Result<(), CliError> {
+    #[cfg(feature = "sys-msx")]
     let msx_mapper_override = match config.mapper.as_deref() {
         Some(raw) => {
             if config.system != SystemId::Msx {
@@ -751,6 +885,15 @@ pub fn mount_launch_assets(
         }
         None => None,
     };
+    #[cfg(not(feature = "sys-msx"))]
+    if let Some(raw) = config.mapper.as_deref() {
+        if config.system != SystemId::Msx {
+            return Err(CliError::InvalidArgument(format!(
+                "--mapper '{raw}' is only supported for '--system msx'"
+            )));
+        }
+        return Err(disabled_system_error(SystemId::Msx, "sys-msx"));
+    }
 
     // 1. Mount all firmware / BIOS slots first so system slots and expansions are ready.
     for (raw_slot_id, path) in &config.bios_slots {
@@ -781,6 +924,7 @@ pub fn mount_launch_assets(
     //    applying MSX `--mapper` override to Cartridge Slot A when specified.
     let desc = machine.descriptor();
     for &(slot_id, path) in &media_bindings {
+        #[cfg(feature = "sys-msx")]
         if config.system == SystemId::Msx && slot_id == msx_media_slots::CART_A {
             if let Some(mapper) = msx_mapper_override {
                 let bytes = fs::read(path)?;
@@ -975,6 +1119,7 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
 ///
 /// Exercises real 65C816 native mode, General DMA VRAM/CGRAM uploads, PPU Mode 0 BG1 tilemap
 /// rendering, VBlank NMI scrolling (`BG1HOFS`), and `WAI`-synchronized frame pacing.
+#[cfg(feature = "sys-snes")]
 pub fn build_snes_bench_smoke_rom() -> Vec<u8> {
     let mut rom = vec![0xEAu8; 0x8000];
     let hdr = 0x7FC0usize;
@@ -1082,12 +1227,14 @@ pub fn build_snes_bench_smoke_rom() -> Vec<u8> {
 }
 
 /// Minimal clean-room ARMv4T/ARMv5TE machine-code emitter for the synthetic NDS bench smoke ROM.
+#[cfg(feature = "sys-nds")]
 struct MiniArmAsm {
     base: u32,
     words: Vec<u32>,
     lit_patches: Vec<(usize, u32)>,
 }
 
+#[cfg(feature = "sys-nds")]
 impl MiniArmAsm {
     fn new(base: u32) -> Self {
         Self {
@@ -1179,6 +1326,7 @@ impl MiniArmAsm {
 ///
 /// Exercises real ARM946E-S & ARM7TDMI execution, dual-screen Engine A & Engine B 2D palettes,
 /// GX 3D triangle submission (`WGP1` `SHADER_NDS_3D`), and `SWI 0x05` (`VBlankIntrWait`) pacing.
+#[cfg(feature = "sys-nds")]
 pub fn build_nds_bench_smoke_rom() -> Vec<u8> {
     let arm9_base = 0x0200_0000u32;
     let arm7_base = 0x0238_0000u32;
@@ -1464,6 +1612,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
     }
 
+    #[cfg(feature = "sys-snes")]
     #[test]
     fn snes_factory_options_and_validation() {
         let factory = DefaultMachineFactory;
@@ -1514,6 +1663,7 @@ mod tests {
         smoke.load_rom_bytes(&build_snes_bench_smoke_rom()).unwrap();
     }
 
+    #[cfg(feature = "sys-msx")]
     #[test]
     fn msx_factory_profiles_regions_and_extension_routing() {
         let factory = DefaultMachineFactory;
@@ -1592,6 +1742,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sys-msx")]
     #[test]
     fn msx_factory_mapper_override_and_expansion_audio_flags() {
         let factory = DefaultMachineFactory;
@@ -1670,6 +1821,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
     }
 
+    #[cfg(feature = "sys-nds")]
     #[test]
     fn nds_factory_options_cheats_firmware_and_smoke_rom() {
         let factory = DefaultMachineFactory;
@@ -1763,5 +1915,36 @@ mod tests {
         // Synthetic bench smoke ROM boots cleanly in NdsMachine
         let mut smoke = NdsMachine::new();
         smoke.load_rom_bytes(build_nds_bench_smoke_rom()).unwrap();
+    }
+
+    #[test]
+    fn factory_respects_per_system_cargo_features() {
+        let factory = DefaultMachineFactory;
+        let cases: &[(SystemId, bool, &str)] = &[
+            (SystemId::Nes, cfg!(feature = "sys-nes"), "sys-nes"),
+            (SystemId::Msx, cfg!(feature = "sys-msx"), "sys-msx"),
+            (SystemId::Snes, cfg!(feature = "sys-snes"), "sys-snes"),
+            (SystemId::Nds, cfg!(feature = "sys-nds"), "sys-nds"),
+        ];
+        for &(sys, enabled, feat) in cases {
+            let cfg = MachineLaunchConfig::new(sys, None);
+            let res = factory.create(&cfg);
+            if enabled {
+                let machine = res.expect("enabled system feature must construct machine");
+                assert_eq!(machine.descriptor().id, sys);
+            } else {
+                let err = res
+                    .err()
+                    .expect("disabled system feature must return error");
+                assert!(
+                    matches!(err, CliError::UnsupportedSystem(_)),
+                    "expected UnsupportedSystem for disabled {sys}, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains(feat),
+                    "error message must name Cargo feature '{feat}': {err}"
+                );
+            }
+        }
     }
 }

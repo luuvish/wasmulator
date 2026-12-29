@@ -7,11 +7,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use wasmulator_core_api::{KeyboardLayout, SystemId};
-use wasmulator_nds::layer_mask as nds_layer_mask;
-use wasmulator_snes::layer_mask as snes_layer_mask;
 
 use crate::tui::graphics::{GraphicsProtocol, HalfBlockViewport};
-use crate::tui::state::TuiApp;
+use crate::tui::state::{nds_layer_mask, snes_layer_mask, TuiApp};
 
 /// Layout geometry returned by [`draw_tui`] so Kitty/Sixel protocols can flush into the viewport.
 #[derive(Copy, Clone, Debug, Default)]
@@ -970,8 +968,6 @@ mod tests {
 
     #[test]
     fn tui_footer_adapts_dynamically_for_nes_vs_msx_and_capture_mode() {
-        use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile};
-
         let render_screen = |app: &TuiApp| -> String {
             let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
             terminal
@@ -1002,72 +998,83 @@ mod tests {
         assert!(nes_screen.contains("[Space/p]Play/Pause"));
         assert!(!nes_screen.contains("[Space]MSX-Space"));
 
-        let mut msx_app = TuiApp::new(
-            Box::new(MsxMachine::with_config(MsxConfig::for_profile(
-                MsxProfile::KoreanMsx2,
-            ))),
-            String::from("kor.rom"),
-            GraphicsProtocol::HalfBlock,
-            false,
-            CheatEngine::new(),
-        )
-        .unwrap();
-        let msx_normal = render_screen(&msx_app);
-        assert!(msx_normal.contains("KB:KR2B"));
-        assert!(msx_normal.contains("[Space]MSX-Space"));
-        assert!(msx_normal.contains("[p/F2]Pause"));
-        assert!(msx_normal.contains("[F8/S+F8]DiskA/B"));
-        assert!(msx_normal.contains("[Ctrl+R/F]Tape"));
+        #[cfg(feature = "sys-msx")]
+        {
+            use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile};
 
-        msx_app.keyboard_capture = true;
-        let msx_cap = render_screen(&msx_app);
-        assert!(msx_cap.contains("KB:KR2B [CAP]"));
-        assert!(msx_cap.contains("[F12/Alt+H]Hangul/Code"));
-        assert!(msx_cap.contains("[Alt+C]Caps"));
-        assert!(msx_cap.contains("[Pause/Alt+X]Stop"));
-        assert!(msx_cap.contains("[End/Alt+S]Select"));
-
-        let mut snes_m = wasmulator_snes::SnesMachine::new();
-        snes_m
-            .load_rom_bytes(&crate::factory::build_snes_bench_smoke_rom())
+            let mut msx_app = TuiApp::new(
+                Box::new(MsxMachine::with_config(MsxConfig::for_profile(
+                    MsxProfile::KoreanMsx2,
+                ))),
+                String::from("kor.rom"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
             .unwrap();
-        let mut snes_app = TuiApp::new(
-            Box::new(snes_m),
-            String::from("smoke.sfc"),
-            GraphicsProtocol::HalfBlock,
-            false,
-            CheatEngine::new(),
-        )
-        .unwrap();
-        let snes_pad_screen = render_screen(&snes_app);
-        assert!(snes_pad_screen.contains("CPU: 65C816"));
-        assert!(snes_pad_screen.contains("[z/x/a/d/w/e]SNES-Pad"));
-        assert!(snes_pad_screen.contains("[5-9]BG/OBJ"));
+            let msx_normal = render_screen(&msx_app);
+            assert!(msx_normal.contains("KB:KR2B"));
+            assert!(msx_normal.contains("[Space]MSX-Space"));
+            assert!(msx_normal.contains("[p/F2]Pause"));
+            assert!(msx_normal.contains("[F8/S+F8]DiskA/B"));
+            assert!(msx_normal.contains("[Ctrl+R/F]Tape"));
 
-        snes_app.toggle_snes_mouse_mode();
-        let snes_mouse_screen = render_screen(&snes_app);
-        assert!(snes_mouse_screen.contains("MOUSE:P1"));
-        assert!(snes_mouse_screen.contains("[Arrows/z/x]SNES-Mouse"));
+            msx_app.keyboard_capture = true;
+            let msx_cap = render_screen(&msx_app);
+            assert!(msx_cap.contains("KB:KR2B [CAP]"));
+            assert!(msx_cap.contains("[F12/Alt+H]Hangul/Code"));
+            assert!(msx_cap.contains("[Alt+C]Caps"));
+            assert!(msx_cap.contains("[Pause/Alt+X]Stop"));
+            assert!(msx_cap.contains("[End/Alt+S]Select"));
+        }
 
-        let mut nds_m = wasmulator_nds::NdsMachine::new();
-        nds_m
-            .load_rom_bytes(crate::factory::build_nds_bench_smoke_rom())
+        #[cfg(feature = "sys-snes")]
+        {
+            let mut snes_m = wasmulator_snes::SnesMachine::new();
+            snes_m
+                .load_rom_bytes(&crate::factory::build_snes_bench_smoke_rom())
+                .unwrap();
+            let mut snes_app = TuiApp::new(
+                Box::new(snes_m),
+                String::from("smoke.sfc"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
             .unwrap();
-        let mut nds_app = TuiApp::new(
-            Box::new(nds_m),
-            String::from("smoke.nds"),
-            GraphicsProtocol::HalfBlock,
-            false,
-            CheatEngine::new(),
-        )
-        .unwrap();
-        nds_app.step_frame().unwrap();
-        let nds_screen = render_screen(&nds_app);
-        assert!(nds_screen.contains("CPU: ARM946E-S (1/2)"));
-        assert!(nds_screen.contains("256x384 Stacked"));
-        assert!(nds_screen.contains("GX3D:"));
-        assert!(nds_screen.contains("SW-3D"));
-        assert!(nds_screen.contains("[z/x/a/d/w/e]NDS-Pad"));
-        assert!(nds_screen.contains("[l]Lid [t]Touch [k/K]Mic"));
+            let snes_pad_screen = render_screen(&snes_app);
+            assert!(snes_pad_screen.contains("CPU: 65C816"));
+            assert!(snes_pad_screen.contains("[z/x/a/d/w/e]SNES-Pad"));
+            assert!(snes_pad_screen.contains("[5-9]BG/OBJ"));
+
+            snes_app.toggle_snes_mouse_mode();
+            let snes_mouse_screen = render_screen(&snes_app);
+            assert!(snes_mouse_screen.contains("MOUSE:P1"));
+            assert!(snes_mouse_screen.contains("[Arrows/z/x]SNES-Mouse"));
+        }
+
+        #[cfg(feature = "sys-nds")]
+        {
+            let mut nds_m = wasmulator_nds::NdsMachine::new();
+            nds_m
+                .load_rom_bytes(crate::factory::build_nds_bench_smoke_rom())
+                .unwrap();
+            let mut nds_app = TuiApp::new(
+                Box::new(nds_m),
+                String::from("smoke.nds"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            nds_app.step_frame().unwrap();
+            let nds_screen = render_screen(&nds_app);
+            assert!(nds_screen.contains("CPU: ARM946E-S (1/2)"));
+            assert!(nds_screen.contains("256x384 Stacked"));
+            assert!(nds_screen.contains("GX3D:"));
+            assert!(nds_screen.contains("SW-3D"));
+            assert!(nds_screen.contains("[z/x/a/d/w/e]NDS-Pad"));
+            assert!(nds_screen.contains("[l]Lid [t]Touch [k/K]Mic"));
+        }
     }
 }

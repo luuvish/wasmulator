@@ -27,7 +27,10 @@ pub use debug::{
     Breakpoint, BreakpointKind, CpuTraceRecord, DebugInspector, DebugProbe, DisasmLine,
     MemoryRegionDesc, RegisterEntry, VideoDebugSnapshot, VideoLayerInfo,
 };
-pub use input::{button_bits, mic_flags, pointer_flags, InputFrame, INPUT_FRAME_BYTES};
+pub use input::{
+    button_bits, mic_flags, pointer_flags, InputFrame, INPUT_AXES_PER_PORT, INPUT_FRAME_BYTES,
+    INPUT_FRAME_V1_BYTES, INPUT_PORT_COUNT,
+};
 pub use machine::{FrameContext, Machine};
 pub use savestate::{SaveStateError, SaveStateReader, SaveStateWriter, SectionInfo};
 pub use storage::{

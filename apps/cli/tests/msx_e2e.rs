@@ -3,6 +3,8 @@
 //! (headless `run`, `bench`, `compare`, `movie`, writable `.dsk` persistence, multi-slot media,
 //! GDB RSP Z80 stub, Full Terminal TUI, and C-BIOS declarative `test-suite`).
 
+#![cfg(feature = "sys-msx")]
+
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};

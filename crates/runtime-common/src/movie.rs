@@ -3,13 +3,16 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-use wasmulator_core_api::{InputFrame, SystemId, INPUT_FRAME_BYTES};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use wasmulator_core_api::{InputFrame, SystemId, INPUT_FRAME_BYTES, INPUT_FRAME_V1_BYTES};
 
 /// 4-byte movie container magic (`0x57, 0x4D, 0x4F, 0x56`).
 pub const WMOV_MAGIC: [u8; 4] = *b"WMOV";
-/// Current `WMOV` binary container version.
-pub const WMOV_FORMAT_VERSION: u16 = 1;
+/// Legacy `WMOV` v1 binary container version (64-byte 2P `InputFrame` entries).
+pub const WMOV_FORMAT_VERSION_V1: u16 = 1;
+/// Current `WMOV` binary container version (128-byte 4P `InputFrame` entries).
+pub const WMOV_FORMAT_VERSION: u16 = 2;
 /// Exact fixed `WMOV` binary header size in bytes.
 pub const WMOV_HEADER_LEN: usize = 120;
 /// Flag bit 0: container embeds an initial `.wstate` snapshot before the RLE stream.
@@ -102,7 +105,7 @@ impl WmovHeader {
             return Err(MovieError::InvalidMagic);
         }
         let version = u16::from_le_bytes([raw[4], raw[5]]);
-        if version != WMOV_FORMAT_VERSION {
+        if version != WMOV_FORMAT_VERSION_V1 && version != WMOV_FORMAT_VERSION {
             return Err(MovieError::UnsupportedVersion(version));
         }
         let flags = u16::from_le_bytes([raw[6], raw[7]]);
@@ -216,10 +219,12 @@ impl WmovMovie {
         None
     }
 
-    /// Encodes the movie into the compact `WMOV` binary format (120-byte header + optional initial
-    /// `.wstate` + 64-byte delta-mask RLE runs).
+    /// Encodes the movie into the compact `WMOV` v2 binary format (120-byte header with
+    /// `version = 2` + optional initial `.wstate` + 128-byte delta-mask RLE runs:
+    /// `[count: u32 LE][mask: u128 LE][changed bytes in ascending bit index 0..128]`).
     pub fn encode(&self) -> Result<Vec<u8>, MovieError> {
         let mut header = self.header;
+        header.version = WMOV_FORMAT_VERSION;
         let init_slice = self.initial_state.as_deref().unwrap_or(&[]);
         header.initial_state_len =
             u32::try_from(init_slice.len()).map_err(|_| MovieError::TruncatedData)?;
@@ -230,7 +235,7 @@ impl WmovMovie {
         }
         header.total_frames = self.runs.iter().map(|r| r.count as u64).sum();
 
-        let mut out = Vec::with_capacity(WMOV_HEADER_LEN + init_slice.len() + self.runs.len() * 16);
+        let mut out = Vec::with_capacity(WMOV_HEADER_LEN + init_slice.len() + self.runs.len() * 24);
         out.extend_from_slice(&header.to_bytes());
         out.extend_from_slice(init_slice);
 
@@ -240,10 +245,10 @@ impl WmovMovie {
                 return Err(MovieError::InvalidRunLength);
             }
             let curr_bytes = run.input.to_bytes();
-            let mut mask = 0u64;
+            let mut mask = 0u128;
             for i in 0..INPUT_FRAME_BYTES {
                 if curr_bytes[i] != prev_bytes[i] {
-                    mask |= 1u64 << i;
+                    mask |= 1u128 << i;
                 }
             }
             out.extend_from_slice(&run.count.to_le_bytes());
@@ -260,7 +265,14 @@ impl WmovMovie {
         Ok(out)
     }
 
-    /// Decodes a `WMOV` binary container.
+    /// Alias for [`Self::encode`]: emits a `WMOV` v2 binary container with 128-byte frames.
+    #[inline]
+    pub fn to_bytes(&self) -> Result<Vec<u8>, MovieError> {
+        self.encode()
+    }
+
+    /// Decodes a `WMOV` binary container, supporting both legacy v1 (`version == 1`, 64-byte
+    /// frames upgraded via [`InputFrame::from_v1_bytes`]) and v2 (`version == 2`, 128-byte frames).
     pub fn decode(bytes: &[u8]) -> Result<Self, MovieError> {
         let header = WmovHeader::from_bytes(bytes)?;
         let init_len = header.initial_state_len as usize;
@@ -278,38 +290,77 @@ impl WmovMovie {
         };
 
         let mut cursor = stream_start;
-        let mut prev_bytes = [0u8; INPUT_FRAME_BYTES];
         let mut runs = Vec::new();
         let mut decoded_frames = 0u64;
 
-        while cursor < bytes.len() {
-            if cursor + 12 > bytes.len() {
-                return Err(MovieError::TruncatedData);
+        match header.version {
+            WMOV_FORMAT_VERSION_V1 => {
+                let mut prev_bytes = [0u8; INPUT_FRAME_V1_BYTES];
+                while cursor < bytes.len() {
+                    if cursor + 12 > bytes.len() {
+                        return Err(MovieError::TruncatedData);
+                    }
+                    let count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+                    let mask =
+                        u64::from_le_bytes(bytes[cursor + 4..cursor + 12].try_into().unwrap());
+                    cursor += 12;
+                    if count == 0 {
+                        return Err(MovieError::InvalidRunLength);
+                    }
+                    let changed_bytes = mask.count_ones() as usize;
+                    if cursor + changed_bytes > bytes.len() {
+                        return Err(MovieError::TruncatedData);
+                    }
+                    let mut curr_bytes = prev_bytes;
+                    let mut m = mask;
+                    while m != 0 {
+                        let idx = m.trailing_zeros() as usize;
+                        curr_bytes[idx] = bytes[cursor];
+                        cursor += 1;
+                        m &= m - 1;
+                    }
+                    runs.push(WmovRun {
+                        count,
+                        input: InputFrame::from_v1_bytes(&curr_bytes),
+                    });
+                    decoded_frames = decoded_frames.saturating_add(count as u64);
+                    prev_bytes = curr_bytes;
+                }
             }
-            let count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
-            let mask = u64::from_le_bytes(bytes[cursor + 4..cursor + 12].try_into().unwrap());
-            cursor += 12;
-            if count == 0 {
-                return Err(MovieError::InvalidRunLength);
+            WMOV_FORMAT_VERSION => {
+                let mut prev_bytes = [0u8; INPUT_FRAME_BYTES];
+                while cursor < bytes.len() {
+                    if cursor + 20 > bytes.len() {
+                        return Err(MovieError::TruncatedData);
+                    }
+                    let count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+                    let mask =
+                        u128::from_le_bytes(bytes[cursor + 4..cursor + 20].try_into().unwrap());
+                    cursor += 20;
+                    if count == 0 {
+                        return Err(MovieError::InvalidRunLength);
+                    }
+                    let changed_bytes = mask.count_ones() as usize;
+                    if cursor + changed_bytes > bytes.len() {
+                        return Err(MovieError::TruncatedData);
+                    }
+                    let mut curr_bytes = prev_bytes;
+                    let mut m = mask;
+                    while m != 0 {
+                        let idx = m.trailing_zeros() as usize;
+                        curr_bytes[idx] = bytes[cursor];
+                        cursor += 1;
+                        m &= m - 1;
+                    }
+                    runs.push(WmovRun {
+                        count,
+                        input: InputFrame::from_bytes(&curr_bytes),
+                    });
+                    decoded_frames = decoded_frames.saturating_add(count as u64);
+                    prev_bytes = curr_bytes;
+                }
             }
-            let changed_bytes = mask.count_ones() as usize;
-            if cursor + changed_bytes > bytes.len() {
-                return Err(MovieError::TruncatedData);
-            }
-            let mut curr_bytes = prev_bytes;
-            let mut m = mask;
-            while m != 0 {
-                let idx = m.trailing_zeros() as usize;
-                curr_bytes[idx] = bytes[cursor];
-                cursor += 1;
-                m &= m - 1;
-            }
-            runs.push(WmovRun {
-                count,
-                input: InputFrame::from_bytes(&curr_bytes),
-            });
-            decoded_frames = decoded_frames.saturating_add(count as u64);
-            prev_bytes = curr_bytes;
+            other => return Err(MovieError::UnsupportedVersion(other)),
         }
 
         if decoded_frames != header.total_frames {
@@ -324,6 +375,12 @@ impl WmovMovie {
             initial_state,
             runs,
         })
+    }
+
+    /// Alias for [`Self::decode`]: decodes both `WMOV` v1 (64B) and v2 (128B) containers.
+    #[inline]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MovieError> {
+        Self::decode(bytes)
     }
 }
 
@@ -400,19 +457,90 @@ struct JsonlHeaderLine {
     initial_state_hex: Option<String>,
 }
 
+mod serde_axes_v1_or_v2 {
+    use super::*;
+
+    pub fn serialize<S>(axes: &[i16; 6], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        axes.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[i16; 6], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AxesVisitor;
+
+        impl<'de> Visitor<'de> for AxesVisitor {
+            type Value = [i16; 6];
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array of 4 or 6 signed 16-bit axis values")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = [0i16; 6];
+                let mut count = 0usize;
+                while let Some(v) = seq.next_element::<i16>()? {
+                    if count >= 6 {
+                        return Err(de::Error::invalid_length(count + 1, &self));
+                    }
+                    out[count] = v;
+                    count += 1;
+                }
+                if count != 4 && count != 6 {
+                    return Err(de::Error::invalid_length(count, &self));
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_seq(AxesVisitor)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct JsonlRunLine {
     frame: u64,
     #[serde(default = "default_repeat")]
     repeat: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_zero_u32", alias = "pad0_buttons")]
     pad0: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_zero_u32", alias = "pad1_buttons")]
     pad1: u32,
-    #[serde(default, skip_serializing_if = "is_zero_axes")]
-    pad0_axes: [i16; 4],
-    #[serde(default, skip_serializing_if = "is_zero_axes")]
-    pad1_axes: [i16; 4],
+    #[serde(default, skip_serializing_if = "is_zero_u32", alias = "pad2_buttons")]
+    pad2: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32", alias = "pad3_buttons")]
+    pad3: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_axes",
+        with = "serde_axes_v1_or_v2"
+    )]
+    pad0_axes: [i16; 6],
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_axes",
+        with = "serde_axes_v1_or_v2"
+    )]
+    pad1_axes: [i16; 6],
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_axes",
+        with = "serde_axes_v1_or_v2"
+    )]
+    pad2_axes: [i16; 6],
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_axes",
+        with = "serde_axes_v1_or_v2"
+    )]
+    pad3_axes: [i16; 6],
     #[serde(default, skip_serializing_if = "is_zero_i16")]
     pointer_x: i16,
     #[serde(default, skip_serializing_if = "is_zero_i16")]
@@ -448,8 +576,8 @@ fn is_zero_i16(v: &i16) -> bool {
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
-fn is_zero_axes(v: &[i16; 4]) -> bool {
-    *v == [0; 4]
+fn is_zero_axes(v: &[i16; 6]) -> bool {
+    *v == [0; 6]
 }
 fn is_zero_matrix(v: &[u8; 16]) -> bool {
     *v == [0; 16]
@@ -500,7 +628,7 @@ pub fn export_jsonl(movie: &WmovMovie) -> Result<String, MovieError> {
     let mut out = String::new();
     let hdr = JsonlHeaderLine {
         kind: String::from("header"),
-        version: movie.header.version,
+        version: WMOV_FORMAT_VERSION,
         system: movie.header.system_id.as_str().to_string(),
         media_fingerprint: bytes_to_hex(&movie.header.media_fingerprint),
         firmware_fingerprint: bytes_to_hex(&movie.header.firmware_fingerprint),
@@ -516,10 +644,14 @@ pub fn export_jsonl(movie: &WmovMovie) -> Result<String, MovieError> {
         let line = JsonlRunLine {
             frame,
             repeat: run.count,
-            pad0: run.input.pad0_buttons,
-            pad1: run.input.pad1_buttons,
-            pad0_axes: run.input.pad0_axes,
-            pad1_axes: run.input.pad1_axes,
+            pad0: run.input.pad_buttons[0],
+            pad1: run.input.pad_buttons[1],
+            pad2: run.input.pad_buttons[2],
+            pad3: run.input.pad_buttons[3],
+            pad0_axes: run.input.pad_axes[0],
+            pad1_axes: run.input.pad_axes[1],
+            pad2_axes: run.input.pad_axes[2],
+            pad3_axes: run.input.pad_axes[3],
             pointer_x: run.input.pointer_x,
             pointer_y: run.input.pointer_y,
             pointer_buttons: run.input.pointer_buttons,
@@ -553,7 +685,7 @@ pub fn import_jsonl(text: &str) -> Result<WmovMovie, MovieError> {
             "first line must have type='header'",
         )));
     }
-    if hdr.version != WMOV_FORMAT_VERSION {
+    if hdr.version != WMOV_FORMAT_VERSION_V1 && hdr.version != WMOV_FORMAT_VERSION {
         return Err(MovieError::UnsupportedVersion(hdr.version));
     }
     let system_id = SystemId::from_slug(&hdr.system)
@@ -590,10 +722,8 @@ pub fn import_jsonl(text: &str) -> Result<WmovMovie, MovieError> {
             expected_frame = row.frame;
         }
         let mut input = InputFrame::neutral();
-        input.pad0_buttons = row.pad0;
-        input.pad1_buttons = row.pad1;
-        input.pad0_axes = row.pad0_axes;
-        input.pad1_axes = row.pad1_axes;
+        input.pad_buttons = [row.pad0, row.pad1, row.pad2, row.pad3];
+        input.pad_axes = [row.pad0_axes, row.pad1_axes, row.pad2_axes, row.pad3_axes];
         input.pointer_x = row.pointer_x;
         input.pointer_y = row.pointer_y;
         input.pointer_buttons = row.pointer_buttons;
@@ -633,22 +763,27 @@ mod tests {
 
         movie.push_run(60, InputFrame::neutral());
         let mut jump = InputFrame::neutral();
-        jump.pad0_buttons = button_bits::A | button_bits::RIGHT;
+        jump.pad_buttons[0] = button_bits::A | button_bits::RIGHT | button_bits::L2;
+        jump.pad_axes[0] = [1000, -2000, 3000, -4000, 12000, 24000];
         movie.push_run(15, jump);
-        let mut p2 = InputFrame::neutral();
-        p2.pad1_buttons = button_bits::START;
-        p2.pointer_x = -12;
-        p2.pointer_y = 44;
-        movie.push_frame(p2);
+        let mut p4 = InputFrame::neutral();
+        p4.pad_buttons[1] = button_bits::START;
+        p4.pad_buttons[2] = button_bits::C_UP | button_bits::Z;
+        p4.pad_buttons[3] = button_bits::MODE | button_bits::R3;
+        p4.pad_axes[3] = [-500, 500, 100, -100, 32767, -32768];
+        p4.pointer_x = -12;
+        p4.pointer_y = 44;
+        movie.push_frame(p4);
 
-        let bin = movie.encode().unwrap();
-        let decoded = WmovMovie::decode(&bin).unwrap();
+        let bin = movie.to_bytes().unwrap();
+        assert_eq!(u16::from_le_bytes([bin[4], bin[5]]), WMOV_FORMAT_VERSION);
+        let decoded = WmovMovie::from_bytes(&bin).unwrap();
         assert_eq!(decoded, movie);
 
         let jsonl = export_jsonl(&movie).unwrap();
         let reimported = import_jsonl(&jsonl).unwrap();
         assert_eq!(reimported, movie);
-        assert_eq!(reimported.encode().unwrap(), bin);
+        assert_eq!(reimported.to_bytes().unwrap(), bin);
 
         let mut player = WmovPlayer::new(decoded);
         assert_eq!(player.total_frames(), 76);
@@ -659,10 +794,94 @@ mod tests {
             } else if i < 75 {
                 assert_eq!(f, jump);
             } else {
-                assert_eq!(f, p2);
+                assert_eq!(f, p4);
             }
         }
         assert!(player.is_finished());
         assert!(player.next_frame().is_none());
+    }
+
+    #[test]
+    fn wmov_v1_binary_and_jsonl_backward_compat() {
+        // Construct a genuine WMOV v1 (version = 1, 64B InputFrame, 12B RLE header) binary blob.
+        let mut v1_hdr = WmovHeader::new(SystemId::Nds, [0xABu8; 32]);
+        v1_hdr.version = WMOV_FORMAT_VERSION_V1;
+        v1_hdr.total_frames = 5;
+
+        let mut f1 = [0u8; INPUT_FRAME_V1_BYTES];
+        f1[0..4].copy_from_slice(&(button_bits::A | button_bits::START).to_le_bytes());
+        f1[4..8].copy_from_slice(&button_bits::B.to_le_bytes());
+        f1[8..10].copy_from_slice(&(-512i16).to_le_bytes());
+        f1[16..18].copy_from_slice(&1024i16.to_le_bytes());
+        f1[24..26].copy_from_slice(&128i16.to_le_bytes());
+        f1[26..28].copy_from_slice(&96i16.to_le_bytes());
+        f1[28] = 1;
+        f1[29] = 5;
+        f1[30] = 200;
+        f1[31] = 1;
+        f1[32 + 2] = 0x80;
+        f1[48] = 2;
+        f1[50..52].copy_from_slice(&0x0042u16.to_le_bytes());
+
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&v1_hdr.to_bytes());
+        // Run 0: 2 neutral v1 frames (mask = 0)
+        bin.extend_from_slice(&2u32.to_le_bytes());
+        bin.extend_from_slice(&0u64.to_le_bytes());
+        // Run 1: 3 frames of f1
+        let mut mask = 0u64;
+        for (i, &b) in f1.iter().enumerate() {
+            if b != 0 {
+                mask |= 1u64 << i;
+            }
+        }
+        bin.extend_from_slice(&3u32.to_le_bytes());
+        bin.extend_from_slice(&mask.to_le_bytes());
+        for (i, &b) in f1.iter().enumerate() {
+            if (mask & (1u64 << i)) != 0 {
+                bin.push(b);
+            }
+        }
+
+        let decoded = WmovMovie::from_bytes(&bin).unwrap();
+        assert_eq!(decoded.header.version, WMOV_FORMAT_VERSION_V1);
+        assert_eq!(decoded.total_frames(), 5);
+        assert_eq!(decoded.frame_at(0), Some(InputFrame::neutral()));
+        let expected_f1 = InputFrame::from_v1_bytes(&f1);
+        assert_eq!(decoded.frame_at(2), Some(expected_f1));
+        assert_eq!(decoded.frame_at(4), Some(expected_f1));
+        assert_eq!(expected_f1.pad_buttons[2], 0);
+        assert_eq!(expected_f1.pad_buttons[3], 0);
+        assert_eq!(expected_f1.pad_axes[0], [-512, 0, 0, 0, 0, 0]);
+        assert_eq!(expected_f1.pad_axes[1], [1024, 0, 0, 0, 0, 0]);
+
+        // Re-encoding emits WMOV v2 with identical upgraded frames.
+        let v2_bin = decoded.to_bytes().unwrap();
+        assert_eq!(
+            u16::from_le_bytes([v2_bin[4], v2_bin[5]]),
+            WMOV_FORMAT_VERSION
+        );
+        let decoded_v2 = WmovMovie::from_bytes(&v2_bin).unwrap();
+        assert_eq!(decoded_v2.header.version, WMOV_FORMAT_VERSION);
+        assert_eq!(decoded_v2.runs, decoded.runs);
+
+        // JSONL v1 compatibility: version=1, `pad0`/`pad1`, `pad0_buttons`/`pad2_buttons` aliases,
+        // and 4-element axes zero-padded to 6 elements alongside 6-element axes.
+        let jsonl = concat!(
+            r#"{"type":"header","version":1,"system":"snes","media_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","firmware_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","cheat_table_hash":"0000000000000000000000000000000000000000000000000000000000000000","total_frames":4}"#,
+            "\n",
+            r#"{"frame":0,"repeat":2,"pad0":16,"pad1":32,"pad0_axes":[10,-20,30,-40]}"#,
+            "\n",
+            r#"{"frame":2,"repeat":2,"pad0_buttons":2048,"pad2_buttons":8388608,"pad3_buttons":16777216,"pad2_axes":[1,2,3,4,5,6]}"#,
+            "\n"
+        );
+        let imported = import_jsonl(jsonl).unwrap();
+        assert_eq!(imported.total_frames(), 4);
+        let r0 = imported.frame_at(0).unwrap();
+        assert_eq!(r0.pad_buttons, [16, 32, 0, 0]);
+        assert_eq!(r0.pad_axes[0], [10, -20, 30, -40, 0, 0]);
+        let r2 = imported.frame_at(2).unwrap();
+        assert_eq!(r2.pad_buttons, [2048, 0, button_bits::Z, button_bits::MODE]);
+        assert_eq!(r2.pad_axes[2], [1, 2, 3, 4, 5, 6]);
     }
 }

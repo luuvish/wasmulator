@@ -86,7 +86,7 @@ mod tests {
         let mut movie = WmovMovie::new(SystemId::Nes, [0x55u8; 32]);
         movie.push_run(30, InputFrame::neutral());
         let mut press = InputFrame::neutral();
-        press.pad0_buttons = button_bits::A | button_bits::START;
+        press.pad_buttons[0] = button_bits::A | button_bits::START;
         movie.push_run(10, press);
         let original_bin = movie.encode().unwrap();
         fs::write(&wmov_in, &original_bin).unwrap();

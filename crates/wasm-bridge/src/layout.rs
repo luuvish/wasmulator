@@ -45,6 +45,9 @@ pub struct FrameRunSummary {
     pub video1_updated: bool,
     pub persistent_dirty: bool,
     pub memory_epoch: u32,
+    /// Per-port haptic rumble motor intensities (`[low_motor, high_motor]` in `0..=255` for ports `0..4`).
+    #[serde(default)]
+    pub rumble: [[u8; 2]; 4],
 }
 
 /// Snapshot of tracked buffer pointer addresses used to detect relocations and memory growth.

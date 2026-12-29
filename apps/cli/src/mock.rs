@@ -237,7 +237,7 @@ impl MockMachine {
         if let Some(mut surf) = ctx.video.surface_mut(0, 256, 240, PixelFormat::Rgba8888) {
             let shift = (self.frame as u32)
                 .wrapping_add(self.a as u32)
-                .wrapping_add(ctx.input.pad0_buttons & 0xFF);
+                .wrapping_add(ctx.input.pad_buttons[0] & 0xFF);
             for y in 0..240u16 {
                 if let Some(row) = surf.row_mut(y) {
                     let stripe = ((y as u32 + shift) >> 4) & 7;
@@ -326,8 +326,8 @@ impl Machine for MockMachine {
     fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
         self.frame = self.frame.wrapping_add(1);
         self.cycle = self.cycle.wrapping_add(29_780);
-        let input_mix = (ctx.input.pad0_buttons & 0xFF) as u8;
-        let step_inc = if (ctx.input.pad0_buttons & button_bits::A) != 0 {
+        let input_mix = (ctx.input.pad_buttons[0] & 0xFF) as u8;
+        let step_inc = if ctx.input.button_pressed(0, button_bits::A) {
             7u8
         } else {
             1u8
@@ -370,6 +370,7 @@ impl Machine for MockMachine {
             gpu_command_bytes: 0,
             video_updated,
             persistent_dirty: false,
+            rumble: [[0; 2]; 4],
         })
     }
 

@@ -160,8 +160,8 @@ impl SnesInputController {
 
     /// Updates live 2P gamepad buttons and relative SNES Mouse state from a host [`InputFrame`].
     pub fn update_from_input_frame(&mut self, frame: &InputFrame) {
-        self.pad_state[0] = pack_snes_pad(frame.pad0_buttons);
-        self.pad_state[1] = pack_snes_pad(frame.pad1_buttons);
+        self.pad_state[0] = pack_snes_pad(frame.pad_buttons[0]);
+        self.pad_state[1] = pack_snes_pad(frame.pad_buttons[1]);
 
         let rel_active =
             frame.pointer_active() && (frame.pointer_flags & pointer_flags::RELATIVE) != 0;
@@ -323,8 +323,9 @@ mod tests {
     fn gamepad_serial_protocol_and_auto_joypad() {
         let mut ctrl = SnesInputController::new();
         let mut frame = InputFrame::neutral();
-        frame.pad0_buttons = button_bits::B | button_bits::START | button_bits::A | button_bits::R;
-        frame.pad1_buttons = button_bits::Y | button_bits::UP | button_bits::L;
+        frame.pad_buttons[0] =
+            button_bits::B | button_bits::START | button_bits::A | button_bits::R;
+        frame.pad_buttons[1] = button_bits::Y | button_bits::UP | button_bits::L;
         ctrl.update_from_input_frame(&frame);
 
         // Strobe high returns live B bit on Port 0 without shifting.

@@ -867,7 +867,7 @@ mod tests {
         }
         fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
             self.frame += 1;
-            let delta = if (ctx.input.pad0_buttons & button_bits::A) != 0 {
+            let delta = if ctx.input.button_pressed(0, button_bits::A) {
                 7
             } else {
                 1
@@ -941,7 +941,7 @@ mod tests {
         for f in 1..=14u64 {
             let mut input = InputFrame::neutral();
             if f % 3 == 0 {
-                input.pad0_buttons = button_bits::A;
+                input.pad_buttons[0] = button_bits::A;
             }
             let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
             machine.run_frame(&mut ctx).unwrap();
@@ -1311,7 +1311,7 @@ mod tests {
         }
         fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
             self.frame += 1;
-            let btn_mix = if (ctx.input.pad0_buttons & button_bits::A) != 0 {
+            let btn_mix = if ctx.input.button_pressed(0, button_bits::A) {
                 13u64
             } else {
                 3u64
@@ -1434,7 +1434,7 @@ mod tests {
             for f in 1..=total_frames {
                 let mut input = InputFrame::neutral();
                 if f % 3 == 0 {
-                    input.pad0_buttons = button_bits::A;
+                    input.pad_buttons[0] = button_bits::A;
                 }
                 let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
                 machine.run_frame(&mut ctx).unwrap();
@@ -1520,7 +1520,7 @@ mod tests {
         history.truncate(11);
         for f in 11..=24u64 {
             let mut input = InputFrame::neutral();
-            input.pad0_buttons = button_bits::A;
+            input.pad_buttons[0] = button_bits::A;
             let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
             machine.run_frame(&mut ctx).unwrap();
             rewind.record_machine_frame(&mut machine, f, input).unwrap();

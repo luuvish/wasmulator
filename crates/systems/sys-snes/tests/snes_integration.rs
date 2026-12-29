@@ -929,7 +929,7 @@ fn snes_cheats_gamepad_mouse_and_battery_sram() {
     // Input: 2P Gamepad buttons + SNES Mouse on Port 2
     m.set_mouse_port(Some(1));
     let mut input = InputFrame::neutral();
-    input.pad0_buttons = button_bits::A | button_bits::START;
+    input.pad_buttons[0] = button_bits::A | button_bits::START;
     input.pointer_flags = pointer_flags::ACTIVE | pointer_flags::RELATIVE;
     input.pointer_buttons = 0x01; // Left mouse button
     input.pointer_x = 10;

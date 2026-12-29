@@ -1410,7 +1410,7 @@ impl NdsBus {
     /// Updates NDS keypad (`KEYINPUT`, `EXTKEYIN`), touchscreen (Display 1), lid hinge IRQ,
     /// and microphone ADC state from the current [`InputFrame`].
     pub fn update_input(&mut self, input: &InputFrame) {
-        let p = input.pad0_buttons;
+        let p = input.pad_buttons[0];
         let mut ki: u16 = 0x03FF;
         if (p & button_bits::A) != 0 {
             ki &= !(1 << 0);

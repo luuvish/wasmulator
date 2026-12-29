@@ -276,8 +276,8 @@ impl NesBus {
     /// Updates live 2P gamepad buttons from the host [`InputFrame`].
     #[inline]
     pub fn set_input_frame(&mut self, frame: &InputFrame) {
-        self.input.pad0_state = pack_nes_pad(frame.pad0_buttons);
-        self.input.pad1_state = pack_nes_pad(frame.pad1_buttons);
+        self.input.pad0_state = pack_nes_pad(frame.pad_buttons[0]);
+        self.input.pad1_state = pack_nes_pad(frame.pad_buttons[1]);
         if self.input.strobe {
             self.input.pad0_shift = self.input.pad0_state;
             self.input.pad1_shift = self.input.pad1_state;
