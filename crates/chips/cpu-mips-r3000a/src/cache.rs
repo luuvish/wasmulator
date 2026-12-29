@@ -13,7 +13,7 @@ use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
 use alloc::vec;
 
-use crate::cpu::{is_cached_segment, R3000aState};
+use crate::cpu::{is_cached_segment, virtual_to_physical, R3000aState};
 use crate::exec::execute_op;
 use crate::ir::{decode_r3000a, DecodedOp};
 use crate::BusR3000a;
@@ -85,12 +85,27 @@ impl BlockExecutor for InterpreterExecutor {
     fn invalidate_all(&mut self) {}
 }
 
+/// Normalize any R3000A virtual or physical address to its canonical physical 4 KiB
+/// page base so aliases across `KUSEG` (`0x0000_0000`), `KSEG0` (`0x8000_0000`),
+/// `KSEG1` (`0xA000_0000`), and the 2 MiB Main RAM mirror aperture (`0x0000_0000..0x007F_FFFF`)
+/// share a single invalidation bucket and page identity.
+#[inline(always)]
+const fn canonical_phys_page(addr: u32) -> u32 {
+    let phys = virtual_to_physical(addr);
+    let canonical = if phys < 0x0080_0000 {
+        phys & 0x001F_FFFF
+    } else {
+        phys
+    };
+    canonical & PAGE_MASK
+}
+
 /// One pre-decoded R3000A basic block residing strictly within a single 4 KiB page.
 #[derive(Clone, Debug)]
 pub struct DecodedBlock {
-    /// Block start PC (4-byte aligned).
+    /// Block start PC (4-byte aligned virtual address).
     pub(crate) start_pc: u32,
-    /// 4 KiB page base address (`start_pc & PAGE_MASK`).
+    /// Canonical physical 4 KiB page base (`canonical_phys_page(start_pc)`).
     pub(crate) page_addr: u32,
     /// Global cache epoch captured at decode time.
     pub(crate) global_epoch: u32,
@@ -164,8 +179,9 @@ fn decode_block_into<B: BusR3000a>(
     global_epoch: u32,
     page_gen: u32,
 ) {
-    let page_addr = start_pc & PAGE_MASK;
-    let page_end = page_addr.wrapping_add(1u32 << PAGE_SHIFT);
+    let virt_page_addr = start_pc & PAGE_MASK;
+    let virt_page_end = virt_page_addr.wrapping_add(1u32 << PAGE_SHIFT);
+    let phys_page_addr = canonical_phys_page(start_pc);
 
     let mut pc = start_pc;
     let mut count = 0usize;
@@ -177,7 +193,7 @@ fn decode_block_into<B: BusR3000a>(
         count += 1;
 
         let next_pc = pc.wrapping_add(4);
-        let next_same_page = (next_pc & PAGE_MASK) == page_addr && next_pc != page_end;
+        let next_same_page = (next_pc & PAGE_MASK) == virt_page_addr && next_pc != virt_page_end;
 
         if op.is_branch() {
             if next_same_page && count < MAX_BLOCK_OPS {
@@ -196,7 +212,7 @@ fn decode_block_into<B: BusR3000a>(
     }
 
     slot.start_pc = start_pc;
-    slot.page_addr = page_addr;
+    slot.page_addr = phys_page_addr;
     slot.global_epoch = global_epoch;
     slot.page_gen = page_gen;
     slot.len = count as u8;
@@ -279,7 +295,9 @@ impl DecodedBlockCache {
 
     #[inline(always)]
     const fn page_bucket(addr: u32) -> usize {
-        (((addr >> PAGE_SHIFT).wrapping_mul(0x9E37_79B9)) >> 16) as usize & (PAGE_GEN_BUCKETS - 1)
+        let phys_page = canonical_phys_page(addr);
+        (((phys_page >> PAGE_SHIFT).wrapping_mul(0x9E37_79B9)) >> 16) as usize
+            & (PAGE_GEN_BUCKETS - 1)
     }
 
     /// Sync any pending I-Cache isolation / cache-control epoch change from `state`.
@@ -369,8 +387,8 @@ impl DecodedBlockCache {
         let mut stop = res.broke_block || invalidated_self;
 
         if let Some(span) = res.store {
-            let p0 = span.first_addr & PAGE_MASK;
-            let p1 = span.last_addr & PAGE_MASK;
+            let p0 = canonical_phys_page(span.first_addr);
+            let p1 = canonical_phys_page(span.last_addr);
             self.invalidate_page(p0);
             if p1 != p0 {
                 self.invalidate_page(p1);

@@ -1816,3 +1816,89 @@ fn basic_on_pc_hook_auto_returns_and_yields() {
     assert_eq!(cpu.gpr(2), 0);
     assert_eq!(cpu.pc(), 0x8000_00C0);
 }
+
+#[test]
+fn block_cache_physical_page_aliasing_dma_and_cross_segment_smc() {
+    // 1. DMA invalidate_page(phys) invalidates cached blocks executing in KSEG0, KSEG1, and 2 MiB mirror.
+    let mut bus = TestBus::new();
+    bus.load_program(0xA000_4000, &[addiu(1, 0, 11), beq(0, 0, -2), NOP]);
+    let mut cpu = CpuR3000a::new();
+    cpu.set_icache_enabled(false); // isolate DecodedBlockCache behavior for KSEG0/KSEG1 DMA checks
+
+    // Populate cached block at KSEG1 0xA000_4000 and KSEG0 0x8000_4000
+    cpu.set_pc(0xA000_4000);
+    cpu.step_block(&mut bus, 3);
+    assert_eq!(cpu.gpr(1), 11);
+    let misses_kseg1 = cpu.executor().misses();
+
+    cpu.set_pc(0x8000_4000);
+    cpu.step_block(&mut bus, 3);
+    assert_eq!(cpu.gpr(1), 11);
+    let misses_both = cpu.executor().misses();
+    assert!(misses_both > misses_kseg1);
+
+    // Simulate DMA overwrite to physical RAM 0x0000_4000 + invalidate_page(0x0000_4000)
+    bus.write_raw32(0x0000_4000, addiu(1, 0, 77));
+    cpu.invalidate_page(0x0000_4000);
+
+    // Both KSEG1 and KSEG0 aliases MUST miss and execute the new instruction!
+    cpu.set_pc(0xA000_4000);
+    cpu.step_block(&mut bus, 1);
+    assert_eq!(cpu.gpr(1), 77);
+    assert_eq!(cpu.executor().misses(), misses_both + 1);
+
+    bus.write_raw32(0x0000_4000, addiu(1, 0, 88));
+    cpu.invalidate_page(0x0000_4000);
+    cpu.set_pc(0x8000_4000);
+    cpu.step_block(&mut bus, 1);
+    assert_eq!(cpu.gpr(1), 88);
+    assert_eq!(cpu.executor().misses(), misses_both + 2);
+
+    // 2. Cross-segment SMC: uncached KSEG1 block modifies its own next instruction via KSEG0 and KUSEG stores!
+    let make_smc_bus = || {
+        let mut b = TestBus::new();
+        // Executing at 0xA000_5000 (KSEG1), stores via 0x8000_5014 (KSEG0) and 0x0000_5028 (KUSEG)
+        b.load_program(
+            0xA000_5000,
+            &[
+                lui(1, 0x8000),
+                ori(1, 1, 0x5014), // KSEG0 alias of word 5 (0xA000_5014)
+                lui(2, 0x2404),    // addiu $a0, $zero, 0x0456
+                ori(2, 2, 0x0456),
+                sw(2, 1, 0),       // cross-segment KSEG0 -> KSEG1 self-modify!
+                addiu(4, 0, 0),    // word 5: patched in-flight to addiu $a0, $zero, 0x0456
+                ori(3, 0, 0x5028), // KUSEG alias of word 10 (0xA000_5028)
+                lui(5, 0x2406),    // addiu $a2, $zero, 0x0789
+                ori(5, 5, 0x0789),
+                sw(5, 3, 0),    // cross-segment KUSEG -> KSEG1 self-modify!
+                addiu(6, 0, 0), // word 10: patched in-flight to addiu $a2, $zero, 0x0789
+                addu(7, 4, 6),  // $a3 = 0x0456 + 0x0789
+            ],
+        );
+        b
+    };
+
+    let mut bus_ref = make_smc_bus();
+    let mut cpu_ref = CpuR3000a::new();
+    cpu_ref.set_pc(0xA000_5000);
+    step_n(&mut cpu_ref, &mut bus_ref, 12);
+    assert_eq!(cpu_ref.gpr(4), 0x0456);
+    assert_eq!(cpu_ref.gpr(6), 0x0789);
+    assert_eq!(cpu_ref.gpr(7), 0x0456 + 0x0789);
+
+    for quantum in [1u32, 4, 12, 64] {
+        let mut bus_blk = make_smc_bus();
+        let mut cpu_blk = CpuR3000a::new();
+        cpu_blk.set_pc(0xA000_5000);
+        let mut elapsed = 0u32;
+        while elapsed < 12 {
+            let budget = quantum.min(12 - elapsed);
+            elapsed += cpu_blk.step_block(&mut bus_blk, budget);
+        }
+        assert_eq!(
+            cpu_blk.state(),
+            cpu_ref.state(),
+            "cross-segment KSEG0/KUSEG -> KSEG1 SMC parity mismatch at quantum={quantum}"
+        );
+    }
+}
