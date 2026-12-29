@@ -19,6 +19,16 @@ use crate::vram::{NdsVram, BANK_SIZES};
 const SCREEN_W: usize = NDS_SCREEN_WIDTH as usize;
 const SCREEN_H: usize = NDS_SCREEN_HEIGHT as usize;
 
+/// Debug layer visibility bit masks matching `BG0..BG3` and `OBJ`.
+pub mod layer_mask {
+    pub const BG0: u8 = 1 << 0;
+    pub const BG1: u8 = 1 << 1;
+    pub const BG2: u8 = 1 << 2;
+    pub const BG3: u8 = 1 << 3;
+    pub const OBJ: u8 = 1 << 4;
+    pub const ALL: u8 = BG0 | BG1 | BG2 | BG3 | OBJ;
+}
+
 /// Layer identifiers matching `BLDCNT` bits 0..5.
 mod layer_id {
     pub const BG0: u8 = 0;
@@ -149,6 +159,9 @@ pub struct Ppu2dEngine {
     pub bldalpha: u16,
     pub bldy: u16,
     pub master_bright: u16,
+    /// Host-only debug hidden-layer mask (`0` = all layers visible; bit `i` hides layer `i`).
+    #[serde(skip)]
+    debug_hidden_mask: u8,
 }
 
 impl Ppu2dEngine {
@@ -171,7 +184,20 @@ impl Ppu2dEngine {
             bldalpha: 0,
             bldy: 0,
             master_bright: 0,
+            debug_hidden_mask: 0,
         }
+    }
+
+    /// Returns the active debug visible-layer bitmask (`layer_mask::BG0..OBJ`).
+    #[inline]
+    pub const fn debug_layer_mask(&self) -> u8 {
+        (!self.debug_hidden_mask) & layer_mask::ALL
+    }
+
+    /// Sets the active debug visible-layer bitmask (`layer_mask::BG0..OBJ`).
+    #[inline]
+    pub fn set_debug_layer_mask(&mut self, mask: u8) {
+        self.debug_hidden_mask = (!mask) & layer_mask::ALL;
     }
 
     pub fn reset(&mut self) {
@@ -406,7 +432,7 @@ impl Ppu2dEngine {
         }
 
         // Push OBJ pixels into top/bottom layer stack.
-        if (self.dispcnt & (1 << 12)) != 0 {
+        if (self.dispcnt & (1 << 12)) != 0 && (self.debug_hidden_mask & layer_mask::OBJ) == 0 {
             for x in 0..SCREEN_W {
                 if obj_alpha[x] != 0 && (win_mask[x] & (1 << 4)) != 0 {
                     insert_pixel(
@@ -436,7 +462,8 @@ impl Ppu2dEngine {
         let mut bg_alpha = [31u8; SCREEN_W];
 
         for bg in 0..4usize {
-            if (self.dispcnt & (1 << (8 + bg))) == 0 {
+            if (self.dispcnt & (1 << (8 + bg))) == 0 || (self.debug_hidden_mask & (1u8 << bg)) != 0
+            {
                 continue;
             }
             let bg_kind = match (bg_mode, bg) {
@@ -1513,9 +1540,47 @@ impl NdsPpu2d {
         }
     }
 
+    /// Advances BG2/BG3 affine reference latches without rasterizing pixels (headless frameskip).
+    #[inline]
+    pub fn step_affine_only(&mut self) {
+        self.engine_a.step_affine_refs();
+        self.engine_b.step_affine_refs();
+    }
+
+    /// Renders a 128×128 RGBA8888 4bpp tile preview atlas from Engine A BG VRAM (for `DebugInspector`).
+    pub fn render_tile_atlas_rgba(&self, vram: &NdsVram) -> Vec<u8> {
+        let mut out = vec![0u8; 128 * 128 * 4];
+        let char_base = (((self.engine_a.bgcnt[0] >> 2) & 0x0F) as usize) * 0x4000
+            + (((self.engine_a.dispcnt >> 24) & 7) as usize) * 0x10000;
+        for tile_idx in 0..256usize {
+            let tx = (tile_idx & 15) * 8;
+            let ty = (tile_idx >> 4) * 8;
+            for py in 0..8usize {
+                for px in 0..8usize {
+                    let byte =
+                        vram.read_bg_u8(false, char_base + tile_idx * 32 + py * 4 + (px >> 1));
+                    let cidx = if (px & 1) != 0 {
+                        (byte >> 4) as usize
+                    } else {
+                        (byte & 0x0F) as usize
+                    };
+                    let rgba = if cidx == 0 {
+                        [0, 0, 0, 255]
+                    } else {
+                        let (r6, g6, b6) = rgb555_to_rgb666(vram.read_palette_u16(cidx * 2));
+                        rgb666_to_rgba8888(r6, g6, b6, false)
+                    };
+                    let off = ((ty + py) * 128 + (tx + px)) * 4;
+                    out[off..off + 4].copy_from_slice(&rgba);
+                }
+            }
+        }
+        out
+    }
+
     /// Presents both displays (`0 = Top Screen`, `1 = Bottom Screen`) into a [`VideoSink`],
     /// honoring `POWCNT1` bit 15 and `NdsConfig::swap_screens`.
-    pub fn present<V: VideoSink>(&mut self, video: &mut V, cfg: &NdsConfig) {
+    pub fn present<V: VideoSink + ?Sized>(&mut self, video: &mut V, cfg: &NdsConfig) {
         self.ensure_buffers();
         let (top_src, bot_src) = if self.engine_a_is_top(cfg) {
             (self.fb_a.as_slice(), self.fb_b.as_slice())
