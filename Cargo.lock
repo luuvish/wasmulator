@@ -1614,7 +1614,10 @@ dependencies = [
  "serde",
  "wasm-bindgen",
  "wasmulator-core-api",
+ "wasmulator-cpu-65816",
+ "wasmulator-cpu-spc700",
  "wasmulator-runtime-common",
+ "wasmulator-snes-coproc",
  "wasmulator-wasm-bridge",
 ]
 
