@@ -317,9 +317,11 @@ export function buildNds3dGlslFragmentSource(): string {
  * Alpha-preserving 1x-4x 3D composite shader for WebGPU `presentDual2D`:
  * blends transparent 3D color-target pixels cleanly over the active target display's
  * (Display 0 or Display 1) 2D layers while preserving full 1x-4x internal resolution,
- * honoring the nearest-sampled per-pixel Engine A 2D-over-3D alpha mask (`mask2d.a > 0.5`
- * discards 3D so higher-priority 2D/OBJ/windowed pixels stay on top), and applying
- * optional NDS LCD gamma/color correction.
+ * honoring the nearest-sampled per-pixel Engine A continuous 8-bit 2D-over-3D alpha
+ * occlusion mask (`pass3d = 1.0 - mask2d.a`, `out_alpha = texel.a * pass3d`, discarding
+ * when `out_alpha < 0.004` so opaque 2D/OBJ/windowed pixels stay 100% on top while
+ * semi-transparent 2D layers smoothly blend over 3D), and applying optional NDS LCD
+ * gamma/color correction.
  */
 export const NDS_3D_COMPOSITE_WGSL = `// SPDX-License-Identifier: MIT
 struct WmulUniforms {
@@ -374,23 +376,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   // Sample both textures in uniform control flow before conditional discard.
   let mask2d = textureSample(u_mask2d_tex, u_mask2d_sampler, uv);
   let texel = textureSample(u_tex, u_sampler, uv);
-  if (mask2d.a > 0.5) {
-    discard;
-  }
-  if (texel.a < 0.004) {
+  let pass3d = 1.0 - mask2d.a;
+  let out_alpha = texel.a * pass3d;
+  if (out_alpha < 0.004) {
     discard;
   }
   var color = texel.rgb;
   if (u.u_lcd_gamma != 0u) {
     color = apply_lcd_gamma(color);
   }
-  return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), texel.a);
+  return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), out_alpha);
 }
 `;
 
 /**
  * Alpha-preserving 1x-4x 3D composite fragment shader for WebGL2 `presentDual2D`
- * with nearest-sampled per-pixel Engine A 2D-over-3D alpha mask discard (`mask2d.a > 0.5`).
+ * honoring the nearest-sampled per-pixel Engine A continuous 8-bit 2D-over-3D alpha
+ * occlusion mask (`pass3d = 1.0 - mask2d.a`, `outAlpha = texel.a * pass3d`, discarding
+ * when `outAlpha < 0.004`).
  */
 export const NDS_3D_COMPOSITE_GLSL_FRAG = `#version 300 es
 // SPDX-License-Identifier: MIT
@@ -420,17 +423,16 @@ void main() {
   // whereas u_mask2d_tex (CPU-uploaded 2D surface) uses top-left origin (V: 0 -> 1).
   vec2 mask_uv = vec2(uv.x, 1.0 - uv.y);
   vec4 mask2d = texture(u_mask2d_tex, mask_uv);
-  if (mask2d.a > 0.5) {
-    discard;
-  }
   vec4 texel = texture(u_tex, uv);
-  if (texel.a < 0.004) {
+  float pass3d = 1.0 - mask2d.a;
+  float outAlpha = texel.a * pass3d;
+  if (outAlpha < 0.004) {
     discard;
   }
   vec3 color = texel.rgb;
   if (u_lcd_gamma != 0u) {
     color = applyLcdGamma(color);
   }
-  fragColor = vec4(clamp(color, vec3(0.0), vec3(1.0)), texel.a);
+  fragColor = vec4(clamp(color, vec3(0.0), vec3(1.0)), outAlpha);
 }
 `;

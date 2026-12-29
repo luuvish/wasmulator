@@ -1211,7 +1211,7 @@ test("NDS 3D BeginPass render_target_id routes 3D overlay to Display 0 (Top) or 
     createProgram: () => ({}),
     attachShader: (prog: object, shader: object) => {
       const src = shaderSources.get(shader) ?? "";
-      if (src.includes("if (texel.a < 0.004)")) {
+      if (src.includes("if (outAlpha < 0.004)")) {
         programTags.set(prog, "composite3d");
       } else if (src.includes("Nds3dUniformSlot0")) {
         programTags.set(prog, "nds3d");
@@ -1522,46 +1522,60 @@ test("NDS 3D BeginPass render_target_id routes 3D overlay to Display 0 (Top) or 
   }
 });
 
-test("NDS 3D composite shaders and WebGPU/WebGL2 backends bind NEAREST 2D alpha mask matching targetDisplayId and discard when mask2d.a > 0.5", async () => {
+test("NDS 3D composite shaders and WebGPU/WebGL2 backends bind NEAREST 2D alpha mask matching targetDisplayId with continuous 2D-over-3D occlusion", async () => {
   // 1. Verify 2D present shaders always output opaque alpha = 1.0 (ignoring source alpha = 0 on Engine A)
   assert.ok(PRESENT_2D_WGSL.includes("return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);"));
   assert.ok(PRESENT_2D_GLSL_FRAG.includes("fragColor = vec4(clamp(color + _frameKeep, vec3(0.0), vec3(1.0)), 1.0);"));
 
-  // 2. Verify NDS_3D_COMPOSITE_WGSL bindings, uniform control flow, and mask2d.a > 0.5 discard
+  // 2. Verify NDS_3D_COMPOSITE_WGSL bindings, uniform control flow, and continuous 2D-over-3D occlusion
   for (const token of [
     "@group(0) @binding(3) var u_mask2d_sampler: sampler;",
     "@group(0) @binding(4) var u_mask2d_tex: texture_2d<f32>;",
     "let mask2d = textureSample(u_mask2d_tex, u_mask2d_sampler, uv);",
-    "if (mask2d.a > 0.5)",
+    "let texel = textureSample(u_tex, u_sampler, uv);",
+    "let pass3d = 1.0 - mask2d.a;",
+    "let out_alpha = texel.a * pass3d;",
+    "if (out_alpha < 0.004)",
     "discard;",
+    "return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), out_alpha);",
   ]) {
     assert.ok(NDS_3D_COMPOSITE_WGSL.includes(token), `NDS_3D_COMPOSITE_WGSL missing token: ${token}`);
   }
+  assert.ok(!NDS_3D_COMPOSITE_WGSL.includes("mask2d.a > 0.5"), "WGSL composite must use continuous occlusion instead of binary 0.5 threshold");
   const wgslFsIdx = NDS_3D_COMPOSITE_WGSL.indexOf("fn fs_main");
   const wgslMaskSampleIdx = NDS_3D_COMPOSITE_WGSL.indexOf("textureSample(u_mask2d_tex", wgslFsIdx);
   const wgslTexSampleIdx = NDS_3D_COMPOSITE_WGSL.indexOf("textureSample(u_tex", wgslFsIdx);
-  const wgslMaskDiscardIdx = NDS_3D_COMPOSITE_WGSL.indexOf("if (mask2d.a > 0.5)", wgslFsIdx);
+  const wgslDiscardIdx = NDS_3D_COMPOSITE_WGSL.indexOf("if (out_alpha < 0.004)", wgslFsIdx);
   const wgslReturnIdx = NDS_3D_COMPOSITE_WGSL.indexOf("return vec4<f32>", wgslFsIdx);
-  assert.ok(wgslMaskSampleIdx > wgslFsIdx && wgslMaskSampleIdx < wgslMaskDiscardIdx);
+  assert.ok(wgslMaskSampleIdx > wgslFsIdx && wgslMaskSampleIdx < wgslDiscardIdx);
   assert.ok(
-    wgslTexSampleIdx > wgslFsIdx && wgslTexSampleIdx < wgslMaskDiscardIdx,
+    wgslTexSampleIdx > wgslFsIdx && wgslTexSampleIdx < wgslDiscardIdx,
     "Both WGSL textureSample calls must execute in uniform control flow before discard",
   );
-  assert.ok(wgslMaskDiscardIdx < wgslReturnIdx);
+  assert.ok(wgslDiscardIdx < wgslReturnIdx);
 
-  // 3. Verify NDS_3D_COMPOSITE_GLSL_FRAG uniform, V-flip for CPU 2D surface vs WebGL FBO, and mask2d.a > 0.5 discard
+  // 3. Verify NDS_3D_COMPOSITE_GLSL_FRAG uniform, V-flip for CPU 2D surface vs WebGL FBO, and continuous 2D-over-3D occlusion
   for (const token of [
     "uniform sampler2D u_mask2d_tex;",
     "vec2 mask_uv = vec2(uv.x, 1.0 - uv.y);",
     "vec4 mask2d = texture(u_mask2d_tex, mask_uv);",
-    "if (mask2d.a > 0.5)",
+    "vec4 texel = texture(u_tex, uv);",
+    "float pass3d = 1.0 - mask2d.a;",
+    "float outAlpha = texel.a * pass3d;",
+    "if (outAlpha < 0.004)",
     "discard;",
+    "fragColor = vec4(clamp(color, vec3(0.0), vec3(1.0)), outAlpha);",
   ]) {
     assert.ok(NDS_3D_COMPOSITE_GLSL_FRAG.includes(token), `NDS_3D_COMPOSITE_GLSL_FRAG missing token: ${token}`);
   }
-  const glslMaskDiscardIdx = NDS_3D_COMPOSITE_GLSL_FRAG.indexOf("if (mask2d.a > 0.5)");
+  assert.ok(!NDS_3D_COMPOSITE_GLSL_FRAG.includes("mask2d.a > 0.5"), "GLSL composite must use continuous occlusion instead of binary 0.5 threshold");
+  const glslMaskSampleIdx = NDS_3D_COMPOSITE_GLSL_FRAG.indexOf("texture(u_mask2d_tex");
+  const glslTexSampleIdx = NDS_3D_COMPOSITE_GLSL_FRAG.indexOf("texture(u_tex");
+  const glslDiscardIdx = NDS_3D_COMPOSITE_GLSL_FRAG.indexOf("if (outAlpha < 0.004)");
   const glslFragOutIdx = NDS_3D_COMPOSITE_GLSL_FRAG.indexOf("fragColor =");
-  assert.ok(glslMaskDiscardIdx > 0 && glslMaskDiscardIdx < glslFragOutIdx);
+  assert.ok(glslMaskSampleIdx > 0 && glslMaskSampleIdx < glslDiscardIdx);
+  assert.ok(glslTexSampleIdx > 0 && glslTexSampleIdx < glslDiscardIdx);
+  assert.ok(glslDiscardIdx > 0 && glslDiscardIdx < glslFragOutIdx);
 
   const buildPassStream = (renderTargetId: number): Uint8Array => {
     const b = new GpuCommandStreamBuilder(256);
@@ -1907,7 +1921,7 @@ test("NDS 3D composite shaders and WebGPU/WebGL2 backends bind NEAREST 2D alpha 
     createProgram: () => ({}),
     attachShader: (prog: object, shader: object) => {
       const src = shaderSrcMap.get(shader) ?? "";
-      if (src.includes("if (texel.a < 0.004)")) {
+      if (src.includes("if (outAlpha < 0.004)")) {
         progTagMap.set(prog, "composite3d");
       } else if (src.includes("Nds3dUniformSlot0")) {
         progTagMap.set(prog, "nds3d");
