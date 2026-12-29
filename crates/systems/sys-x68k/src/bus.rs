@@ -63,10 +63,14 @@ pub struct X68kBus {
 
     /// 4 KiB Fastmem page table + Dirty-Page write-watch bitset for Main RAM & CoW IPL cheats.
     pub fastmem: FastmemPageTable,
+    /// Active normalized IPL ROM compare-and-replace cheats re-applied on every Fastmem rebuild.
+    pub active_rom_cheats: Vec<CheatEntry>,
     /// Count of MC68030 PMMU Fastmem invalidations triggered via `on_mmu_invalidate()` / `mmu_epoch()`.
     pub mmu_invalidations: u64,
     /// Last observed `cpu.mmu_epoch()` so the machine can detect PMMU changes seamlessly.
     pub last_mmu_epoch: u64,
+    /// Guard avoiding double-counting when `on_mmu_invalidate()` already handled the step's epoch bump.
+    mmu_invalidated_in_step: bool,
 
     // Hardware subsystems
     pub video: X68kVideo,
@@ -109,8 +113,10 @@ impl X68kBus {
             area_set: 0,
             printer_data: 0,
             fastmem: FastmemPageTable::new(FASTMEM_24BIT_PAGES, main_ram_pages),
+            active_rom_cheats: Vec::new(),
             mmu_invalidations: 0,
             last_mmu_epoch: 0,
+            mmu_invalidated_in_step: false,
             video: X68kVideo::new(),
             audio: X68kAudio::new(),
             mfp: Mc68901Mfp::new(),
@@ -169,6 +175,11 @@ impl X68kBus {
                 self.fastmem.unmap_page(p);
             }
         }
+        if !self.active_rom_cheats.is_empty() {
+            let _ = self
+                .fastmem
+                .apply_rom_cheats(&self.ipl_rom, &self.active_rom_cheats);
+        }
     }
 
     /// Disables the post-reset `$000000..$00FFFF -> $FF0000` ROM vector overlay and restores
@@ -214,9 +225,11 @@ impl X68kBus {
             self.main_ram.fill(0);
             self.high_ram.fill(0);
             self.sram = init_default_sram(self.main_ram.len());
+            self.sram[0x3A] = u8::from(self.hdd.is_mounted());
             self.fastmem.dirty_bitset_mut().mark_all_dirty();
         }
         self.rom_overlay = true;
+        self.mmu_invalidated_in_step = false;
         self.area_set = 0;
         self.printer_data = 0;
         self.periph_clk_num = 0;
@@ -239,8 +252,7 @@ impl X68kBus {
 
     /// Applies active ROM compare-and-replace cheats onto CoW IPL ROM pages without mutating `self.ipl_rom`.
     pub fn sync_rom_cheats(&mut self, entries: &[CheatEntry]) {
-        self.rebuild_fastmem();
-        let normalized: Vec<CheatEntry> = entries
+        self.active_rom_cheats = entries
             .iter()
             .filter_map(|entry| {
                 if !entry.enabled {
@@ -272,21 +284,22 @@ impl X68kBus {
                 None
             })
             .collect();
-        if !normalized.is_empty() {
-            let _ = self.fastmem.apply_rom_cheats(&self.ipl_rom, &normalized);
-        }
+        self.rebuild_fastmem();
     }
 
-    /// Invalidates Fastmem cache when MC68030 PMMU epoch advances (checked per step/slice).
+    /// Invalidates Fastmem cache when MC68030 PMMU epoch advances outside `on_mmu_invalidate()`.
     #[inline]
     pub fn check_mmu_epoch(&mut self, current_epoch: u64) {
+        if self.mmu_invalidated_in_step {
+            self.mmu_invalidated_in_step = false;
+            self.last_mmu_epoch = current_epoch;
+            return;
+        }
         if current_epoch != self.last_mmu_epoch {
             self.last_mmu_epoch = current_epoch;
             self.mmu_invalidations = self.mmu_invalidations.wrapping_add(1);
-            // Refresh Fastmem mappings cleanly so stale cached RAM/ROM views never survive a PMMU remap.
-            let was_overlay = self.rom_overlay;
+            // Refresh Fastmem mappings cleanly while preserving active CoW IPL ROM cheats.
             self.rebuild_fastmem();
-            self.rom_overlay = was_overlay;
         }
     }
 
@@ -1138,9 +1151,8 @@ impl BusM68k for X68kBus {
 
     #[inline]
     fn on_mmu_invalidate(&mut self) {
+        self.mmu_invalidated_in_step = true;
         self.mmu_invalidations = self.mmu_invalidations.wrapping_add(1);
-        let was_overlay = self.rom_overlay;
         self.rebuild_fastmem();
-        self.rom_overlay = was_overlay;
     }
 }

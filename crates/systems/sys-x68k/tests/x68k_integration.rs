@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 use wasmulator_core_api::{
     button_bits, pointer_flags, BreakpointKind, DebugInspector, FrameContext, InputFrame,
-    InterlaceField, Machine, MemoryBlockStorage, NullAudioSink, OwnedFramebuffer, SystemId,
-    VecAudioSink,
+    InterlaceField, Machine, MemoryBlockStorage, NullAudioSink, OwnedFramebuffer, ResetKind,
+    SystemId, VecAudioSink,
 };
 use wasmulator_cpu_m68k::BusM68k;
 use wasmulator_runtime_common::{
@@ -1064,5 +1064,96 @@ fn x68030_12mib_savestate_latency_and_stride6_rewind_cap() {
     assert!(
         elapsed_ms <= 30.0,
         "12 MiB X68030 compressed SaveState must complete in <= 30 ms (took {elapsed_ms:.2} ms)"
+    );
+}
+
+#[test]
+fn regressions_hdd_sram_unit_count_pmmu_cow_rom_cheat_and_live_msp() {
+    // 1) HDD0 SRAM unit count ($ED003A) stays 1 after mount_media(HDD0) and across Hard reset
+    let mut m_hdd = X68kMachine::for_profile(X68kProfile::X68000Xvi);
+    assert_eq!(m_hdd.bus().sram[0x3A], 0);
+    m_hdd
+        .mount_media(
+            media_slots::HDD0,
+            Box::new(MemoryBlockStorage::new_read_only(vec![0u8; 64 * 1024])),
+        )
+        .expect("mount HDD0");
+    assert_eq!(
+        m_hdd.bus().sram[0x3A],
+        1,
+        "$ED003A must remain 1 after mount_media(HDD0) triggers Hard reset"
+    );
+    m_hdd.reset(ResetKind::Hard);
+    assert_eq!(
+        m_hdd.bus().sram[0x3A],
+        1,
+        "$ED003A must remain 1 across subsequent Hard resets while HDD0 is mounted"
+    );
+    m_hdd.eject_media(media_slots::HDD0).expect("eject HDD0");
+    assert_eq!(m_hdd.bus().sram[0x3A], 0);
+    m_hdd.reset(ResetKind::Hard);
+    assert_eq!(m_hdd.bus().sram[0x3A], 0);
+
+    // 2) CoW IPL ROM cheat survives MC68030 PFLUSHA invalidation & invalidation counts strictly once
+    let mut m_030 = X68kMachine::for_profile(X68kProfile::X68030);
+    let target_addr = 0x00FE_0010u32;
+    let orig_byte = m_030.bus().ipl_rom[0x10];
+    let patched_byte = orig_byte ^ 0xA5;
+
+    let mut cheats = CheatEngine::new();
+    cheats
+        .parse_and_add(
+            SystemId::X68k,
+            "IplPmmuTest",
+            &format!("ROM:{target_addr:08X}:{patched_byte:02X}={orig_byte:02X}"),
+        )
+        .unwrap();
+    m_030.sync_cheats(cheats.table());
+    assert_eq!(m_030.bus().peek_bus8(target_addr), patched_byte);
+    assert_eq!(m_030.bus().ipl_rom[0x10], orig_byte);
+
+    // Place PFLUSHA (0xF000 0x2400) in Main RAM at $0001_0000 and step one instruction
+    m_030.bus_mut().disable_rom_overlay();
+    m_030.bus_mut().main_ram[0x10000..0x10004].copy_from_slice(&[0xF0, 0x00, 0x24, 0x00]);
+    assert!(m_030.write_register(0, "SR", 0x2700)); // Supervisor mode
+    assert!(m_030.write_register(0, "PC", 0x0001_0000));
+    let before_inval = m_030.bus().mmu_invalidations;
+
+    let mut fb = OwnedFramebuffer::new_single(1024, 512);
+    let mut audio = NullAudioSink::new();
+    let neutral = InputFrame::neutral();
+    let mut ctx = FrameContext::new(&neutral, &mut fb, &mut audio);
+    m_030
+        .step_instruction(&mut ctx, None)
+        .expect("step PFLUSHA");
+
+    assert_eq!(
+        m_030.bus().mmu_invalidations,
+        before_inval + 1,
+        "PFLUSHA must increment mmu_invalidations strictly once (no double-count)"
+    );
+    assert_eq!(
+        m_030.bus().peek_bus8(target_addr),
+        patched_byte,
+        "CoW IPL ROM cheat must survive MC68030 PMMU Fastmem invalidation"
+    );
+    assert_eq!(
+        m_030.bus().ipl_rom[0x10],
+        orig_byte,
+        "backing IPL ROM must remain immutable under CoW cheat"
+    );
+
+    // 3) DebugInspector::read_registers returns live MSP when SR.S == 1 && SR.M == 1 (Master state)
+    assert!(m_030.write_register(0, "SR", 0x3700)); // S=1 (bit 13), M=1 (bit 12)
+    assert!(m_030.write_register(0, "A7", 0x0008_4320));
+    let regs = m_030.read_registers(0);
+    let msp_val = regs
+        .iter()
+        .find(|r| r.name == "MSP")
+        .expect("MSP register present")
+        .value;
+    assert_eq!(
+        msp_val, 0x0008_4320,
+        "DebugInspector MSP must reflect live A7 in Master state (SR.S=1 && SR.M=1)"
     );
 }

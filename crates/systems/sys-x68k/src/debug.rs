@@ -138,7 +138,7 @@ impl DebugInspector for X68kMachine {
             CpuM68kCore::Mc68030(c) => {
                 regs.push(RegisterEntry::new("USP", c.usp(), 32));
                 regs.push(RegisterEntry::new("ISP", c.ssp(), 32));
-                regs.push(RegisterEntry::new("MSP", c.msp, 32));
+                regs.push(RegisterEntry::new("MSP", c.msp(), 32));
                 regs.push(RegisterEntry::new("VBR", c.vbr, 32));
                 regs.push(RegisterEntry::new("CACR", c.cacr, 32));
                 regs.push(RegisterEntry::new("CAAR", c.caar, 32));
