@@ -49,6 +49,10 @@ import type {
   SystemDescriptor,
   SystemSlug,
   TransportMode,
+  X68kCowOverlayStats,
+  X68kMachineProfile,
+  X68kRuntimeConfig,
+  X68kVideoOptions,
 } from "../abi/types.js";
 import type { CalibrationConfig } from "../renderer/calibration.js";
 import type {
@@ -91,6 +95,12 @@ export type MainToWorkerMessage =
       mode: Pc88BootMode;
       scanlines200: boolean;
     }
+  | { type: "set-x68k-profile"; profile: X68kMachineProfile; ramMb?: number }
+  | { type: "set-x68k-ram-mb"; ramMb: number }
+  | { type: "set-x68k-video-options"; options: X68kVideoOptions }
+  | { type: "x68k-import-cow-overlay"; reqId: number; bytes: Uint8Array }
+  | { type: "x68k-export-cow-overlay"; reqId: number; reason: string }
+  | { type: "x68k-reset-cow-overlay"; reqId: number }
   | { type: "set-snes-region"; region: SnesRegion }
   | { type: "set-snes-video-options"; options: SnesVideoOptions }
   | { type: "set-snes-mouse-port"; port: SnesMousePort }
@@ -184,6 +194,8 @@ export type WorkerToMainMessage =
       psxConfig?: PsxRuntimeConfig;
       pceConfig?: PceRuntimeConfig;
       pc88Config?: Pc88RuntimeConfig;
+      x68kConfig?: X68kRuntimeConfig;
+      x68kCowStats?: X68kCowOverlayStats;
       handlesNativeGbColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
       opl4WavebankLoaded?: boolean;
@@ -200,6 +212,7 @@ export type WorkerToMainMessage =
       movieStats: MovieStats;
       batteryDirty: boolean;
       dirtyMediaSlots?: number[];
+      x68kCowStats?: X68kCowOverlayStats;
       cassetteStatus?: CassetteStatus;
       mediaBacking?: "memory" | "file-reader-sync" | "opfs-sync-handle";
       videoWidth?: number;
@@ -254,6 +267,36 @@ export type WorkerToMainMessage =
       displayName: string;
       nativeFpsNum: number;
       nativeFpsDen: number;
+    }
+  | {
+      type: "x68k-profile-updated";
+      profile: X68kMachineProfile;
+      ramMb: number;
+      displayName: string;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "x68k-video-options-updated";
+      options: X68kVideoOptions;
+    }
+  | {
+      type: "x68k-cow-overlay-data";
+      reqId: number;
+      reason: string;
+      bytes: Uint8Array | null;
+      stats: X68kCowOverlayStats;
+    }
+  | {
+      type: "x68k-cow-overlay-imported";
+      reqId: number;
+      ok: boolean;
+      stats: X68kCowOverlayStats;
+      error?: string;
+    }
+  | {
+      type: "x68k-cow-overlay-reset";
+      reqId: number;
+      stats: X68kCowOverlayStats;
     }
   | {
       type: "snes-region-updated";

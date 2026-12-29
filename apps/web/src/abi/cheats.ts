@@ -958,6 +958,8 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports PSX GameShark / Action Replay (80012345 03E7, 30/80/10/11/20/21/D0-D3/E0-E3/50) and Raw RAM (ADDR:VAL / ADDR:SIZE:VAL).";
     case "pc88":
       return "Supports Raw RAM cheats (ADDR:VAL or ADDR:SIZE:VAL, e.g. C000:FF) across PC-8801 Main RAM.";
+    case "x68k":
+      return "Supports X68000 (24-bit $000000–$BFFFFF) & X68030 (32-bit $01000000+) Raw RAM/ROM cheats (001000:FF, 001000:2:03E7, 01000000:4:DEADBEEF, ROM:FF0000:4E=71).";
     default:
       return "Supports Raw (0000:FF), PSX GameShark (80012345 03E7), GBA GameShark/AR (02001234 000000FF), GB/GBC Game Genie (XXX-XXX / XXX-XXX-XXX), GB GameShark (01XXYYYY), PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
@@ -982,6 +984,8 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. 80012340 03E7, 30012345 0063, 0000:80)";
     case "pc88":
       return "Code (e.g. C000:FF, C000:2:1234)";
+    case "x68k":
+      return "Code (e.g. 001000:FF, 001000:2:03E7, 01000000:4:12345678, ROM:FF0000:4E=71)";
     default:
       return "Code (e.g. 0000:80, 80012340 03E7, 02001234 000000FF, _L 0x00000000 0x000000FF, SXIOPO)";
   }
@@ -1088,6 +1092,41 @@ export function parseCheatCode(
     };
   }
 
+  if (parts.length === 4 && parts[0] === "ROM") {
+    const addrHex = stripHexPrefix(parts[1]!);
+    const sizeNum = parseRawWidth(parts[2]!);
+    const valHex = stripHexPrefix(parts[3]!);
+    if (
+      !/^[0-9A-F]{1,8}$/.test(addrHex) ||
+      !/^[0-9A-F]{1,8}$/.test(valHex) ||
+      sizeNum === null
+    ) {
+      throw new Error(
+        "Invalid raw ROM cheat syntax. Expected ROM:HEX_ADDR:SIZE(1|2|4|8|16|32):HEX_VAL[=CMP]",
+      );
+    }
+    const maxVal = sizeNum === 4 ? 0xffffffff : sizeNum === 2 ? 0xffff : 0xff;
+    const addr = Number.parseInt(addrHex, 16) >>> 0;
+    const value = Number.parseInt(valHex, 16) >>> 0;
+    if (value > maxVal || (compareVal !== undefined && compareVal > maxVal)) {
+      throw new Error(`Raw ROM cheat value/compare exceeds ${sizeNum * 8}-bit width`);
+    }
+    return {
+      id: makeCheatId(),
+      name: name?.trim() || `ROM $${addr.toString(16).toUpperCase().padStart(6, "0")}`,
+      code:
+        compareVal !== undefined
+          ? `ROM:${addrHex}:${parts[2]!}:${valHex}=${stripHexPrefix(rawCmp!)}`
+          : `ROM:${addrHex}:${parts[2]!}:${valHex}`,
+      kind: "rom-compare-replace",
+      enabled: true,
+      addr,
+      size: sizeNum,
+      value,
+      ...(compareVal !== undefined ? { compare: compareVal } : {}),
+    };
+  }
+
   if (parts.length === 4) {
     const regHex = stripHexPrefix(parts[0]!);
     const addrHex = stripHexPrefix(parts[1]!);
@@ -1171,6 +1210,13 @@ export function parseCheatCode(
         ...(compareVal !== undefined ? { compare: compareVal } : {}),
       };
     }
+  }
+
+  // X68000 / X68030 explicit mode: 24-bit (68000) & 32-bit (68030) Raw RAM/ROM cheats
+  if (systemSlug === "x68k") {
+    throw new Error(
+      `Unrecognized X68000/X68030 cheat '${rawCode}'. Use 24-bit (68000) or 32-bit (68030) Raw RAM/ROM format (e.g. 001000:FF, 001000:2:03E7, 01000000:4:DEADBEEF, ROM:FF0000:4E=71).`,
+    );
   }
 
   // PCE explicit mode: Raw RAM/ROM colon syntax (above) + 8-hex non-hyphenated AAAAAAVV (matching Rust runtime-common)

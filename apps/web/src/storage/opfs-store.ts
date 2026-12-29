@@ -10,6 +10,9 @@ import {
   PCE_BRAM_SIZE_BYTES,
   PSX_BIOS_SIZE_BYTES,
   PSX_MEMORY_CARD_SIZE_BYTES,
+  X68K_CGROM_SIZE_BYTES,
+  X68K_IPL_ROM_SIZE_BYTES,
+  X68K_SCSI_ROM_SIZE_BYTES,
   type FirmwareSlotDescriptor,
   type FirmwareStatusKind,
   type GbCartridgeHeaderInfo,
@@ -56,6 +59,7 @@ export interface StoredFileMeta {
 export type OpfsNamespace =
   | "saves"
   | "floppies"
+  | "cow"
   | "states"
   | "bios"
   | "firmware"
@@ -398,6 +402,22 @@ export class OpfsStore {
 
   async listFloppyImages(): Promise<StoredFileMeta[]> {
     return this.listEntries("floppies");
+  }
+
+  async writeCowOverlay(key: string, bytes: Uint8Array): Promise<void> {
+    await this.writeBytes("cow", key, bytes);
+  }
+
+  async readCowOverlay(key: string): Promise<Uint8Array | null> {
+    return this.readBytes("cow", key);
+  }
+
+  async deleteCowOverlay(key: string): Promise<void> {
+    await this.deleteEntry("cow", key);
+  }
+
+  async listCowOverlays(): Promise<StoredFileMeta[]> {
+    return this.listEntries("cow");
   }
 
   async saveJson<T>(key: string, value: T): Promise<void> {
@@ -1419,4 +1439,94 @@ export function inspectPsxMediaHeader(
   }
   if (lower.endsWith(".m3u")) return { format: "m3u", isPsx: true, isPspUmd: false };
   return { format: "unknown", isPsx: false, isPspUmd: lower.endsWith(".iso") || lower.endsWith(".cso") };
+}
+
+/** Standard Sharp X68000 2HD `.xdf` floppy byte size (77 cyl × 2 heads × 8 sec × 1024 B). */
+export const X68K_XDF_STANDARD_SIZE_BYTES = 1_261_568;
+
+/**
+ * Validates optional local BYO X68000 / X68030 ROM slot byte sizes:
+ * - `x68k-ipl`:   128 KiB (`131,072` B)
+ * - `x68k-cgrom`: 768 KiB (`786,432` B)
+ * - `x68k-scsi`:    8 KiB (`8,192` B)
+ */
+export function validateX68kFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "x68k-ipl" && bytes.byteLength !== X68K_IPL_ROM_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid X68000 IPL ROM size (${bytes.byteLength} B). Expected exactly ${X68K_IPL_ROM_SIZE_BYTES} B (128 KiB).`,
+    };
+  }
+  if (slotKey === "x68k-cgrom" && bytes.byteLength !== X68K_CGROM_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid X68000 CGROM size (${bytes.byteLength} B). Expected exactly ${X68K_CGROM_SIZE_BYTES} B (768 KiB).`,
+    };
+  }
+  if (slotKey === "x68k-scsi" && bytes.byteLength !== X68K_SCSI_ROM_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid X68000 SCSI ROM size (${bytes.byteLength} B). Expected exactly ${X68K_SCSI_ROM_SIZE_BYTES} B (8 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+export interface X68kMediaHeaderInspection {
+  readonly format: "xdf" | "dim" | "hdf" | "hds" | "unknown";
+  readonly isFloppy: boolean;
+  readonly isHdd: boolean;
+  readonly dimMediaType?: "2HD" | "2HS" | "2HC" | "2HDE" | "2HQ" | "unknown";
+  readonly hasScsiSignature?: boolean;
+}
+
+/**
+ * Clean-room media inspector for Sharp X68000 / X68030 floppy (`.xdf`, `.dim`) and
+ * SASI/SCSI HDD (`.hdf`, `.hds`) images.
+ */
+export function inspectX68kMediaHeader(
+  filename: string,
+  headerBytes: Uint8Array,
+  totalSize = headerBytes.byteLength,
+): X68kMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".dim")) {
+    const mediaCode = headerBytes.byteLength >= 1 ? headerBytes[0]! : 0xff;
+    const dimMediaType =
+      mediaCode === 0x00
+        ? "2HD"
+        : mediaCode === 0x01
+          ? "2HS"
+          : mediaCode === 0x02
+            ? "2HC"
+            : mediaCode === 0x03
+              ? "2HDE"
+              : mediaCode === 0x09
+                ? "2HQ"
+                : "unknown";
+    return { format: "dim", isFloppy: true, isHdd: false, dimMediaType };
+  }
+  if (lower.endsWith(".xdf") || totalSize === X68K_XDF_STANDARD_SIZE_BYTES) {
+    return { format: "xdf", isFloppy: true, isHdd: false };
+  }
+  const hasScsiSignature =
+    headerBytes.byteLength >= 8 &&
+    headerBytes[0] === 0x58 && // 'X'
+    headerBytes[1] === 0x36 && // '6'
+    headerBytes[2] === 0x38 && // '8'
+    headerBytes[3] === 0x53 && // 'S'
+    headerBytes[4] === 0x43 && // 'C'
+    headerBytes[5] === 0x53 && // 'S'
+    headerBytes[6] === 0x49 && // 'I'
+    headerBytes[7] === 0x31; // '1'
+  if (lower.endsWith(".hds") || hasScsiSignature) {
+    return { format: "hds", isFloppy: false, isHdd: true, hasScsiSignature };
+  }
+  if (lower.endsWith(".hdf")) {
+    return { format: "hdf", isFloppy: false, isHdd: true, hasScsiSignature };
+  }
+  return { format: "unknown", isFloppy: false, isHdd: false };
 }

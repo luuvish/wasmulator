@@ -51,6 +51,10 @@ import {
   type SystemDescriptor,
   type SystemSlug,
   type TransportMode,
+  type X68kCowOverlayStats,
+  type X68kMachineProfile,
+  type X68kRuntimeConfig,
+  type X68kVideoOptions,
 } from "../abi/types.js";
 import type { CalibrationConfig } from "../renderer/calibration.js";
 import { createHostRenderer } from "../renderer/create-renderer.js";
@@ -77,6 +81,7 @@ export interface TelemetryFrameEvent {
   readonly movieStats: MovieStats;
   readonly batteryDirty: boolean;
   readonly dirtyMediaSlots?: readonly number[];
+  readonly x68kCowStats?: X68kCowOverlayStats;
   readonly cassetteStatus?: CassetteStatus;
   readonly mediaBacking?: "memory" | "file-reader-sync" | "opfs-sync-handle";
   readonly videoWidth?: number;
@@ -104,6 +109,8 @@ export interface WorkerReadyEvent {
   readonly psxConfig?: PsxRuntimeConfig;
   readonly pceConfig?: PceRuntimeConfig;
   readonly pc88Config?: Pc88RuntimeConfig;
+  readonly x68kConfig?: X68kRuntimeConfig;
+  readonly x68kCowStats?: X68kCowOverlayStats;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
   readonly opl4WavebankLoaded?: boolean;
@@ -124,6 +131,13 @@ export interface Pc88ProfileUpdatedEvent {
   readonly displayName: string;
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
+}
+
+export interface X68kProfileUpdatedEvent {
+  readonly profile: X68kMachineProfile;
+  readonly ramMb: number;
+  readonly displayName: string;
+  readonly recommendedRewindStride: number;
 }
 
 export interface SnesRegionUpdatedEvent {
@@ -162,6 +176,8 @@ export interface WorkerClientCallbacks {
   onMsxProfileUpdated?(ev: MsxProfileUpdatedEvent): void;
   onMsxExpansionAudioUpdated?(config: MsxExpansionAudioConfig): void;
   onPc88ProfileUpdated?(ev: Pc88ProfileUpdatedEvent): void;
+  onX68kProfileUpdated?(ev: X68kProfileUpdatedEvent): void;
+  onX68kVideoOptionsUpdated?(options: X68kVideoOptions): void;
   onSnesRegionUpdated?(ev: SnesRegionUpdatedEvent): void;
   onSnesVideoOptionsUpdated?(options: SnesVideoOptions): void;
   onSnesMousePortUpdated?(port: SnesMousePort): void;
@@ -326,6 +342,15 @@ export class EmulatorWorkerClient {
   >();
   private readonly pendingBattery = new Map<number, (bytes: Uint8Array | null) => void>();
   private readonly pendingMediaSlot = new Map<number, (bytes: Uint8Array | null) => void>();
+  private readonly pendingCowExport = new Map<
+    number,
+    (res: { readonly bytes: Uint8Array | null; readonly stats: X68kCowOverlayStats }) => void
+  >();
+  private readonly pendingCowImport = new Map<
+    number,
+    (res: { readonly ok: boolean; readonly stats: X68kCowOverlayStats; readonly error?: string }) => void
+  >();
+  private readonly pendingCowReset = new Map<number, (stats: X68kCowOverlayStats) => void>();
 
   constructor(callbacks: WorkerClientCallbacks) {
     this.callbacks = callbacks;
@@ -452,6 +477,50 @@ export class EmulatorWorkerClient {
 
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
     this.post({ type: "set-pc88-profile", profile, mode, scanlines200 });
+  }
+
+  setX68kProfile(profile: X68kMachineProfile, ramMb?: number): void {
+    this.post({ type: "set-x68k-profile", profile, ramMb });
+  }
+
+  setX68kRamMb(ramMb: number): void {
+    this.post({ type: "set-x68k-ram-mb", ramMb });
+  }
+
+  setX68kVideoOptions(options: X68kVideoOptions): void {
+    this.post({ type: "set-x68k-video-options", options });
+  }
+
+  importX68kCowOverlay(
+    bytes: Uint8Array,
+  ): Promise<{ readonly ok: boolean; readonly stats: X68kCowOverlayStats; readonly error?: string }> {
+    const reqId = this.nextReqId++;
+    const copy = new Uint8Array(bytes);
+    return new Promise((resolve) => {
+      this.pendingCowImport.set(reqId, resolve);
+      this.worker.postMessage(
+        { type: "x68k-import-cow-overlay", reqId, bytes: copy } satisfies MainToWorkerMessage,
+        [copy.buffer],
+      );
+    });
+  }
+
+  exportX68kCowOverlay(
+    reason: string,
+  ): Promise<{ readonly bytes: Uint8Array | null; readonly stats: X68kCowOverlayStats }> {
+    const reqId = this.nextReqId++;
+    return new Promise((resolve) => {
+      this.pendingCowExport.set(reqId, resolve);
+      this.post({ type: "x68k-export-cow-overlay", reqId, reason });
+    });
+  }
+
+  resetX68kCowOverlay(): Promise<X68kCowOverlayStats> {
+    const reqId = this.nextReqId++;
+    return new Promise((resolve) => {
+      this.pendingCowReset.set(reqId, resolve);
+      this.post({ type: "x68k-reset-cow-overlay", reqId });
+    });
   }
 
   setSnesRegion(region: SnesRegion): void {
@@ -796,6 +865,8 @@ export class EmulatorWorkerClient {
           psxConfig: msg.psxConfig,
           pceConfig: msg.pceConfig,
           pc88Config: msg.pc88Config,
+          x68kConfig: msg.x68kConfig,
+          x68kCowStats: msg.x68kCowStats,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           cassetteStatus: msg.cassetteStatus,
           opl4WavebankLoaded: msg.opl4WavebankLoaded,
@@ -845,6 +916,7 @@ export class EmulatorWorkerClient {
           movieStats: msg.movieStats,
           batteryDirty: msg.batteryDirty,
           dirtyMediaSlots: msg.dirtyMediaSlots,
+          x68kCowStats: msg.x68kCowStats,
           cassetteStatus: msg.cassetteStatus,
           mediaBacking: msg.mediaBacking,
           videoWidth: msg.videoWidth ?? msg.frameWidth,
@@ -955,6 +1027,48 @@ export class EmulatorWorkerClient {
           nativeFpsNum: msg.nativeFpsNum,
           nativeFpsDen: msg.nativeFpsDen,
         });
+        break;
+      }
+
+      case "x68k-profile-updated": {
+        this.callbacks.onX68kProfileUpdated?.({
+          profile: msg.profile,
+          ramMb: msg.ramMb,
+          displayName: msg.displayName,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "x68k-video-options-updated": {
+        this.callbacks.onX68kVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "x68k-cow-overlay-data": {
+        const resolve = this.pendingCowExport.get(msg.reqId);
+        if (resolve) {
+          this.pendingCowExport.delete(msg.reqId);
+          resolve({ bytes: msg.bytes, stats: msg.stats });
+        }
+        break;
+      }
+
+      case "x68k-cow-overlay-imported": {
+        const resolve = this.pendingCowImport.get(msg.reqId);
+        if (resolve) {
+          this.pendingCowImport.delete(msg.reqId);
+          resolve({ ok: msg.ok, stats: msg.stats, error: msg.error });
+        }
+        break;
+      }
+
+      case "x68k-cow-overlay-reset": {
+        const resolve = this.pendingCowReset.get(msg.reqId);
+        if (resolve) {
+          this.pendingCowReset.delete(msg.reqId);
+          resolve(msg.stats);
+        }
         break;
       }
 

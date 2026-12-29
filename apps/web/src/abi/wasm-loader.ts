@@ -14,6 +14,7 @@ import {
   validateGbBootRomBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
+  validateX68kFirmwareBytes,
 } from "../storage/opfs-store.js";
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import {
@@ -21,6 +22,7 @@ import {
   MockCore,
   msxProfileDisplayName,
   pc88ProfileDisplayName,
+  x68kProfileDisplayName,
 } from "./mock-core.js";
 import {
   createZeroRumbleState,
@@ -31,6 +33,8 @@ import {
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
+  DEFAULT_X68K_RUNTIME_CONFIG,
+  DEFAULT_X68K_VIDEO_OPTIONS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
@@ -46,6 +50,9 @@ import {
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
+  X68K_MEDIA_SLOT,
+  X68K_RAM_MAX_MB,
+  X68K_RAM_MIN_MB,
   type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
@@ -87,6 +94,10 @@ import {
   type SystemDescriptor,
   type SystemSlug,
   type VideoSurfaceView,
+  type X68kCowOverlayStats,
+  type X68kMachineProfile,
+  type X68kRuntimeConfig,
+  type X68kVideoOptions,
 } from "./types.js";
 
 export interface SyncBlockStorageHost {
@@ -163,6 +174,19 @@ export interface WasmBridgeMachineInstance {
   set_pce_profile?(profile: string): void;
   set_pce_video_options?(colorSpace: string, spriteLimit: boolean): void;
   set_pce_pad_mode?(mode: string, turboI: boolean, turboII: boolean): void;
+  set_x68k_profile?(profile: string): void;
+  set_x68k_ram_mb?(ramMb: number): void;
+  set_x68k_video_options?(
+    textEnabled: boolean,
+    gvramEnabled: boolean,
+    spritesEnabled: boolean,
+    bgEnabled: boolean,
+    extendedSpriteLimit: boolean,
+  ): void;
+  x68k_cow_stats_json?(): string;
+  export_x68k_cow_overlay?(): Uint8Array;
+  import_x68k_cow_overlay?(bytes: Uint8Array): void;
+  reset_x68k_cow_overlay?(): void;
   set_video_options?(
     arg0: boolean | number,
     pgxpEnabled?: boolean,
@@ -264,7 +288,9 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "pc88-n88-1" ||
     key === "pc88-n88-2" ||
     key === "pc88-n88-3" ||
-    key === "pc88-disk"
+    key === "pc88-disk" ||
+    key === "x68k-ipl" ||
+    key === "x68k-scsi"
   ) {
     return "bios";
   }
@@ -466,6 +492,10 @@ export class WasmHybridCore implements CoreInstance {
   private pceVideoOptions: PceVideoOptions = { ...DEFAULT_PCE_VIDEO_OPTIONS };
   private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
+  private x68kConfig: X68kRuntimeConfig = {
+    ...DEFAULT_X68K_RUNTIME_CONFIG,
+    videoOptions: { ...DEFAULT_X68K_VIDEO_OPTIONS },
+  };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
 
@@ -599,7 +629,8 @@ export class WasmHybridCore implements CoreInstance {
     const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
     const isWritable = writable ?? slotDesc?.writable ?? false;
     this.bridge.mount_media(slotId, bytes, isWritable);
-    if (isWritable) {
+    const isX68kHdd = this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
+    if (isWritable && !isX68kHdd) {
       this.mountedWritableSlots.set(slotId, new Uint8Array(bytes));
     }
     this.rewindBufferedFrames = 0;
@@ -628,6 +659,11 @@ export class WasmHybridCore implements CoreInstance {
       const check = validatePceSysCardBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid PCE firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "x68k") {
+      const check = validateX68kFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid X68000 firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -913,6 +949,152 @@ export class WasmHybridCore implements CoreInstance {
 
   getPc88Config(): Pc88RuntimeConfig {
     return { ...this.pc88Config };
+  }
+
+  setX68kProfile(profile: X68kMachineProfile, ramMb?: number): void {
+    const prevProfile = this.x68kConfig.profile;
+    const prevRam = this.x68kConfig.ramMb;
+    const normProfile: X68kMachineProfile =
+      profile === "x68000-ace" || profile === "x68030" ? profile : "x68000-xvi";
+    const normRam =
+      ramMb !== undefined && Number.isFinite(ramMb)
+        ? Math.max(X68K_RAM_MIN_MB, Math.min(X68K_RAM_MAX_MB, Math.round(ramMb)))
+        : prevRam;
+
+    this.x68kConfig = {
+      ...this.x68kConfig,
+      profile: normProfile,
+      ramMb: normRam,
+    };
+    this.bridge.set_x68k_profile?.(normProfile);
+    if (ramMb !== undefined) {
+      this.bridge.set_x68k_ram_mb?.(normRam);
+    }
+    this.syncX68kHardwareRewind(prevProfile !== normProfile || prevRam !== normRam);
+  }
+
+  getX68kProfile(): X68kMachineProfile {
+    return this.x68kConfig.profile;
+  }
+
+  setX68kRamMb(ramMb: number): void {
+    const prevRam = this.x68kConfig.ramMb;
+    const normRam = Number.isFinite(ramMb)
+      ? Math.max(X68K_RAM_MIN_MB, Math.min(X68K_RAM_MAX_MB, Math.round(ramMb)))
+      : prevRam;
+    this.x68kConfig = {
+      ...this.x68kConfig,
+      ramMb: normRam,
+    };
+    this.bridge.set_x68k_ram_mb?.(normRam);
+    this.syncX68kHardwareRewind(prevRam !== normRam);
+  }
+
+  getX68kRamMb(): number {
+    return this.x68kConfig.ramMb;
+  }
+
+  setX68kVideoOptions(options: X68kVideoOptions): void {
+    const norm: X68kVideoOptions = {
+      textEnabled: Boolean(options.textEnabled),
+      gvramEnabled: Boolean(options.gvramEnabled),
+      spritesEnabled: Boolean(options.spritesEnabled),
+      bgEnabled: Boolean(options.bgEnabled),
+      extendedSpriteLimit: Boolean(options.extendedSpriteLimit),
+    };
+    this.x68kConfig = {
+      ...this.x68kConfig,
+      videoOptions: norm,
+    };
+    this.bridge.set_x68k_video_options?.(
+      norm.textEnabled,
+      norm.gvramEnabled,
+      norm.spritesEnabled,
+      norm.bgEnabled,
+      norm.extendedSpriteLimit,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getX68kVideoOptions(): X68kVideoOptions {
+    return { ...this.x68kConfig.videoOptions };
+  }
+
+  getX68kConfig(): X68kRuntimeConfig {
+    return {
+      ...this.x68kConfig,
+      videoOptions: { ...this.x68kConfig.videoOptions },
+    };
+  }
+
+  getX68kCowStats(): X68kCowOverlayStats {
+    if (typeof this.bridge.x68k_cow_stats_json === "function") {
+      try {
+        const raw = JSON.parse(this.bridge.x68k_cow_stats_json()) as Record<string, unknown>;
+        return {
+          mounted: Boolean(raw.mounted),
+          hddName:
+            typeof raw.hddName === "string"
+              ? raw.hddName
+              : typeof raw.hdd_name === "string"
+                ? raw.hdd_name
+                : null,
+          blockSizeBytes: Number(raw.blockSizeBytes ?? raw.block_size_bytes ?? 4096) || 4096,
+          baseByteLength: Number(raw.baseByteLength ?? raw.base_byte_length ?? 0) || 0,
+          dirtyBlockCount: Number(raw.dirtyBlockCount ?? raw.dirty_block_count ?? 0) || 0,
+          overlayBytes: Number(raw.overlayBytes ?? raw.overlay_bytes ?? 0) || 0,
+          dirty: Boolean(raw.dirty),
+        };
+      } catch {
+        // Fallback to empty stats on malformed JSON
+      }
+    }
+    return {
+      mounted: false,
+      hddName: null,
+      blockSizeBytes: 4096,
+      baseByteLength: 0,
+      dirtyBlockCount: 0,
+      overlayBytes: 0,
+      dirty: false,
+    };
+  }
+
+  exportX68kCowOverlay(): Uint8Array | null {
+    if (typeof this.bridge.export_x68k_cow_overlay !== "function") {
+      return null;
+    }
+    const bytes = this.bridge.export_x68k_cow_overlay();
+    return bytes && bytes.byteLength > 0 ? new Uint8Array(bytes) : null;
+  }
+
+  importX68kCowOverlay(bytes: Uint8Array): void {
+    this.bridge.import_x68k_cow_overlay?.(bytes);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  resetX68kCowOverlay(): void {
+    this.bridge.reset_x68k_cow_overlay?.();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  private syncX68kHardwareRewind(hardwareChanged: boolean): void {
+    if (this.descriptor.slug === "x68k") {
+      const { profile, ramMb } = this.x68kConfig;
+      const nextStride = ramMb >= 9 ? 6 : profile === "x68030" || ramMb >= 5 ? 5 : 4;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: x68kProfileDisplayName(profile),
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    if (hardwareChanged || this.bridge.rewind_memory_bytes() === 0) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.refreshLinearMemoryViews(true);
   }
 
   swapPsxDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
@@ -1410,6 +1592,7 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   psx: "WasmulatorPsx",
   pce: "WasmulatorPce",
   pc88: "WasmulatorPc88",
+  x68k: "WasmulatorX68k",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

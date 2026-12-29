@@ -20,7 +20,10 @@ import {
   validateGbBootRomBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
+  validateX68kFirmwareBytes,
 } from "../storage/opfs-store.js";
+import { MemoryBlockDevice } from "../storage/block-storage.js";
+import { CowBlockDevice } from "../storage/cow-overlay.js";
 import {
   CAPTURE_RTT_FLAG,
   createDefaultNds3dSlot0,
@@ -77,6 +80,8 @@ import {
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
+  DEFAULT_X68K_RUNTIME_CONFIG,
+  DEFAULT_X68K_VIDEO_OPTIONS,
   GB_BOOT_ROM_SIZE_BYTES,
   GB_DISPLAY_HEIGHT,
   GB_DISPLAY_WIDTH,
@@ -111,6 +116,16 @@ import {
   SNES_PAL_FPS,
   SystemId,
   systemIdFromSlug,
+  X68K_CGROM_SIZE_BYTES,
+  X68K_DISPLAY_MAX_HEIGHT,
+  X68K_DISPLAY_MAX_WIDTH,
+  X68K_FPS_15KHZ,
+  X68K_FPS_31KHZ,
+  X68K_IPL_ROM_SIZE_BYTES,
+  X68K_MEDIA_SLOT,
+  X68K_RAM_MAX_MB,
+  X68K_RAM_MIN_MB,
+  X68K_SCSI_ROM_SIZE_BYTES,
   type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
@@ -147,6 +162,10 @@ import {
   type SystemDescriptor,
   type SystemSlug,
   type VideoSurfaceView,
+  type X68kCowOverlayStats,
+  type X68kMachineProfile,
+  type X68kRuntimeConfig,
+  type X68kVideoOptions,
 } from "./types.js";
 
 const MOCK_SCHEMA_VERSION = 1;
@@ -199,6 +218,18 @@ export function msxProfileDisplayName(profile: MsxMachineProfile): string {
 
 export function pc88ProfileDisplayName(profile: Pc88MachineProfile): string {
   return profile === "ma" ? "PC-8801MA" : "PC-8801mkII SR";
+}
+
+export function x68kProfileDisplayName(profile: X68kMachineProfile): string {
+  switch (profile) {
+    case "x68000-ace":
+      return "X68000 Ace";
+    case "x68030":
+      return "X68030";
+    case "x68000-xvi":
+    default:
+      return "X68000 XVI";
+  }
 }
 
 /** Standard 24-byte ASCII signature for PC-8801 `.t88` tape container images. */
@@ -1274,6 +1305,153 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 1,
       };
+    case "x68k":
+      return {
+        id: SystemId.X68k,
+        slug: "x68k",
+        displayName: "X68000 XVI",
+        nativeFpsNum: X68K_FPS_31KHZ.num,
+        nativeFpsDen: X68K_FPS_31KHZ.den,
+        displays: [
+          {
+            id: 0,
+            label: "CRTC Display",
+            maxWidth: X68K_DISPLAY_MAX_WIDTH,
+            maxHeight: X68K_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Player 1 Joypad",
+            device: {
+              kind: "gamepad",
+              buttons: [
+                "UP",
+                "DOWN",
+                "LEFT",
+                "RIGHT",
+                "A",
+                "B",
+                "X",
+                "Y",
+                "L",
+                "R",
+                "SELECT",
+                "START",
+                "MODE",
+              ],
+              axes: ["STICK_X", "STICK_Y", "THROTTLE_X", "THROTTLE_Y"],
+            },
+          },
+          {
+            portId: 1,
+            label: "Player 2 Joypad",
+            device: {
+              kind: "gamepad",
+              buttons: [
+                "UP",
+                "DOWN",
+                "LEFT",
+                "RIGHT",
+                "A",
+                "B",
+                "X",
+                "Y",
+                "L",
+                "R",
+                "SELECT",
+                "START",
+                "MODE",
+              ],
+              axes: ["STICK_X", "STICK_Y"],
+            },
+          },
+          {
+            portId: 2,
+            label: "X68000 Keyboard",
+            device: {
+              kind: "keyboard-matrix",
+              rows: 15,
+              cols: 8,
+              layouts: ["intl", "jis"],
+            },
+          },
+          {
+            portId: 3,
+            label: "X68000 Bus Mouse",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: X68K_MEDIA_SLOT.FDD0,
+            label: "Floppy Drive 0 (FDD0)",
+            extensions: [".xdf", ".dim"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: X68K_MEDIA_SLOT.FDD1,
+            label: "Floppy Drive 1 (FDD1)",
+            extensions: [".xdf", ".dim"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: X68K_MEDIA_SLOT.HDD0,
+            label: "SASI/SCSI HDD (CoW Overlay)",
+            extensions: [".hdf", ".hds"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "x68k-ipl",
+            label: "IPL BIOS ROM (Optional BYO · 128 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: X68K_IPL_ROM_SIZE_BYTES,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "x68k-cgrom",
+            label: "CGROM JIS Kanji Font (Optional BYO · 768 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: X68K_CGROM_SIZE_BYTES,
+            category: "extension",
+          },
+          {
+            slotId: 2,
+            key: "x68k-scsi",
+            label: "SCSI Boot ROM (Optional BYO · 8 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: X68K_SCSI_ROM_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 4,
+      };
   }
 }
 
@@ -1362,6 +1540,13 @@ export class MockCore implements CoreInstance {
   private psxVideoOptions: PsxVideoOptions = { ...DEFAULT_PSX_VIDEO_OPTIONS };
   private psxControllerMode: PsxControllerMode = "dualshock";
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
+  private x68kConfig: X68kRuntimeConfig = {
+    ...DEFAULT_X68K_RUNTIME_CONFIG,
+    videoOptions: { ...DEFAULT_X68K_VIDEO_OPTIONS },
+  };
+  private x68kCowDevice: CowBlockDevice | null = null;
+  private x68kStickX = 0;
+  private x68kStickY = 0;
   private psxDiscSwapCount = 0;
   private psxLeftAnalogX = 0;
   private psxLeftAnalogY = 0;
@@ -1406,6 +1591,9 @@ export class MockCore implements CoreInstance {
     } else if (slug === "pce") {
       this.width = 256;
       this.height = 240;
+    } else if (slug === "x68k") {
+      this.width = 512;
+      this.height = 512;
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -1555,6 +1743,15 @@ export class MockCore implements CoreInstance {
       return;
     }
 
+    if (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) {
+      const effectiveSize = Math.max(copy.byteLength, _totalSize ?? 0);
+      const baseDevice =
+        copy.byteLength === effectiveSize && copy.byteLength > 0
+          ? new MemoryBlockDevice(name, copy, false)
+          : null;
+      this.x68kCowDevice = new CowBlockDevice(name, baseDevice, effectiveSize);
+    }
+
     if (slotId === 0 || !isHotSwappable) {
       // Compute lightweight deterministic fingerprint from filename & header bytes
       this.mediaFingerprint.fill(0);
@@ -1568,7 +1765,7 @@ export class MockCore implements CoreInstance {
         this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ copy[i]!) & 0xff;
       }
       this.mediaColorSeed = hash & 0x3f;
-      if (this.descriptor.slug !== "pc88") {
+      if (this.descriptor.slug !== "pc88" && this.descriptor.slug !== "x68k") {
         this.reset("hard");
       }
     }
@@ -1608,7 +1805,14 @@ export class MockCore implements CoreInstance {
       this.gbRtcState = null;
       this.gbMbc5RumbleActive = false;
     }
-    if ((slotId === 0 && this.descriptor.slug !== "pc88") || !slotDesc?.hotSwappable) {
+    if (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) {
+      this.x68kCowDevice?.close();
+      this.x68kCowDevice = null;
+    }
+    if (
+      (slotId === 0 && this.descriptor.slug !== "pc88" && this.descriptor.slug !== "x68k") ||
+      !slotDesc?.hotSwappable
+    ) {
       this.mediaFingerprint.fill(0);
       this.mediaColorSeed = 0;
       this.reset("hard");
@@ -1630,6 +1834,11 @@ export class MockCore implements CoreInstance {
       const check = validatePceSysCardBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid PCE firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "x68k") {
+      const check = validateX68kFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid X68000 firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -1884,6 +2093,125 @@ export class MockCore implements CoreInstance {
     return { ...this.pc88Config };
   }
 
+  setX68kProfile(profile: X68kMachineProfile, ramMb?: number): void {
+    const normProfile: X68kMachineProfile =
+      profile === "x68000-ace" || profile === "x68030" ? profile : "x68000-xvi";
+    const normRam =
+      ramMb !== undefined && Number.isFinite(ramMb)
+        ? Math.max(X68K_RAM_MIN_MB, Math.min(X68K_RAM_MAX_MB, Math.round(ramMb)))
+        : this.x68kConfig.ramMb;
+    this.x68kConfig = {
+      ...this.x68kConfig,
+      profile: normProfile,
+      ramMb: normRam,
+    };
+    if (this.descriptor.slug === "x68k") {
+      const nextStride = normRam >= 9 ? 6 : normProfile === "x68030" || normRam >= 5 ? 5 : 4;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: x68kProfileDisplayName(normProfile),
+        defaultRewindStride: nextStride,
+      };
+    }
+  }
+
+  getX68kProfile(): X68kMachineProfile {
+    return this.x68kConfig.profile;
+  }
+
+  setX68kRamMb(ramMb: number): void {
+    this.setX68kProfile(this.x68kConfig.profile, ramMb);
+  }
+
+  getX68kRamMb(): number {
+    return this.x68kConfig.ramMb;
+  }
+
+  setX68kVideoOptions(options: X68kVideoOptions): void {
+    this.x68kConfig = {
+      ...this.x68kConfig,
+      videoOptions: {
+        textEnabled: Boolean(options.textEnabled),
+        gvramEnabled: Boolean(options.gvramEnabled),
+        spritesEnabled: Boolean(options.spritesEnabled),
+        bgEnabled: Boolean(options.bgEnabled),
+        extendedSpriteLimit: Boolean(options.extendedSpriteLimit),
+      },
+    };
+  }
+
+  getX68kVideoOptions(): X68kVideoOptions {
+    return { ...this.x68kConfig.videoOptions };
+  }
+
+  getX68kConfig(): X68kRuntimeConfig {
+    return {
+      ...this.x68kConfig,
+      videoOptions: { ...this.x68kConfig.videoOptions },
+    };
+  }
+
+  setX68kResolution(
+    width: 256 | 512 | 768 | 1024,
+    height: 256 | 512,
+    interlacedField: InterlaceField = "progressive",
+  ): void {
+    this.setDisplayMode(width, height, interlacedField);
+    if (this.descriptor.slug === "x68k") {
+      const fps = height <= 256 && width <= 384 ? X68K_FPS_15KHZ : X68K_FPS_31KHZ;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getX68kCowStats(): X68kCowOverlayStats {
+    if (!this.x68kCowDevice) {
+      return {
+        mounted: false,
+        hddName: null,
+        blockSizeBytes: 4096,
+        baseByteLength: 0,
+        dirtyBlockCount: 0,
+        overlayBytes: 0,
+        dirty: false,
+      };
+    }
+    return this.x68kCowDevice.getStats();
+  }
+
+  writeX68kHddBytes(offset: number, data: Uint8Array): number {
+    if (!this.x68kCowDevice) return 0;
+    return this.x68kCowDevice.writeSync(offset, data);
+  }
+
+  readX68kHddBytes(offset: number, length: number): Uint8Array {
+    if (!this.x68kCowDevice || length <= 0) return new Uint8Array(0);
+    const out = new Uint8Array(length);
+    const n = this.x68kCowDevice.readSync(offset, out);
+    return out.subarray(0, n);
+  }
+
+  exportX68kCowOverlay(): Uint8Array | null {
+    if (!this.x68kCowDevice) return null;
+    const bytes = this.x68kCowDevice.exportOverlay();
+    this.x68kCowDevice.markPersisted();
+    return bytes;
+  }
+
+  importX68kCowOverlay(bytes: Uint8Array): void {
+    if (!this.x68kCowDevice) {
+      throw new Error("No X68000 HDD mounted for CoW overlay import.");
+    }
+    this.x68kCowDevice.importOverlay(bytes);
+  }
+
+  resetX68kCowOverlay(): void {
+    this.x68kCowDevice?.resetOverlay();
+  }
+
   swapPsxDisc(name: string, bytes: Uint8Array, totalSize?: number): void {
     this.psxDiscSwapCount++;
     const copy = new Uint8Array(bytes);
@@ -1991,7 +2319,10 @@ export class MockCore implements CoreInstance {
       writable,
       dirty: false,
     });
-    if (slotId === 0) {
+    if (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) {
+      this.x68kCowDevice = new CowBlockDevice(name, null, totalSize);
+    }
+    if (slotId === 0 && this.descriptor.slug !== "x68k") {
       this.mediaColorSeed = (totalSize >>> 16) & 0x3f;
       this.reset("hard");
     }
@@ -2039,6 +2370,9 @@ export class MockCore implements CoreInstance {
   consumeDirtyMediaSlots(): number[] {
     const dirty: number[] = [];
     for (const [slotId, slot] of this.mediaSlots.entries()) {
+      if (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) {
+        continue;
+      }
       if (slot.writable && slot.dirty) {
         slot.dirty = false;
         dirty.push(slotId);
@@ -2248,6 +2582,8 @@ export class MockCore implements CoreInstance {
           base = (base - 0xc000) % this.wram.length;
         } else if (this.descriptor.slug === "pce" && base >= 0x2000 && base <= 0x9fff) {
           base = (base - 0x2000) % this.wram.length;
+        } else if (this.descriptor.slug === "x68k" && base >= 0x01000000 && base < 0x02000000) {
+          base = (base - 0x01000000) % this.wram.length;
         }
         if (base < this.wram.length) {
           if (cheat.compare !== undefined) {
@@ -2324,6 +2660,15 @@ export class MockCore implements CoreInstance {
           ];
         }
       }
+    }
+
+    if (this.descriptor.slug === "x68k") {
+      this.x68kStickX = this.decodedInput.padAxes[0][AXIS_INDEX.LX] ?? 0;
+      this.x68kStickY = this.decodedInput.padAxes[0][AXIS_INDEX.LY] ?? 0;
+      const sx = Math.round((this.x68kStickX / 32767) * 3);
+      const sy = Math.round((this.x68kStickY / 32767) * 3);
+      if (sx !== 0) this.p1X = (this.p1X + sx + this.width) % this.width;
+      if (sy !== 0) this.p1Y = (this.p1Y + sy + this.height) % this.height;
     }
 
     if ((p2 & PAD_BIT.LEFT) !== 0) this.p2X = (this.p2X - 2 + this.width) % this.width;
@@ -2489,6 +2834,8 @@ export class MockCore implements CoreInstance {
         );
       } else if (this.descriptor.slug === "pc88") {
         this.renderPc88Screen(p1);
+      } else if (this.descriptor.slug === "x68k") {
+        this.renderX68kScreen(p1, p2);
       } else {
         this.renderTestPattern(p1, p2);
         if (this.descriptor.slug === "nds") {
@@ -3787,5 +4134,111 @@ export class MockCore implements CoreInstance {
     cmd.pushBindVirtualRtt(0, 1);
     cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
     cmd.pushEndPass();
+  }
+
+  /**
+   * Renders a clean-room Sharp X68000 / X68030 multi-layer CRTC + Cynthia + Vicon test pattern
+   * across dynamic resolutions (`256×256`, `512×512`, `768×512`, `1024×512`), visibly toggling
+   * Text plane, GVRAM gradient/grid, BG0/BG1 tiles, and Cynthia sprites (incl. extended sprite
+   * limit), plus 2P joypad, Bus Mouse reticle, keyboard matrix, and CoW HDD telemetry bars.
+   */
+  private renderX68kScreen(p1Buttons: number, p2Buttons: number): void {
+    const w = this.width;
+    const h = this.height;
+    const opts = this.x68kConfig.videoOptions;
+    const is030 = this.x68kConfig.profile === "x68030";
+    const isAce = this.x68kConfig.profile === "x68000-ace";
+    const scroll = (this.frameIndex * 2) & 31;
+
+    // 1. Base backdrop + optional GVRAM layer (RGB555I style rich color bands)
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let r = is030 ? 14 : isAce ? 18 : 10;
+        let g = is030 ? 18 : isAce ? 14 : 16;
+        let b = is030 ? 34 : isAce ? 26 : 30;
+
+        if (opts.gvramEnabled) {
+          if (y >= 16 && y < 44) {
+            const band = Math.floor((x * 8) / w) & 7;
+            const colors: ReadonlyArray<readonly [number, number, number]> = [
+              [240, 240, 248],
+              [248, 208, 48],
+              [48, 224, 248],
+              [56, 224, 96],
+              [232, 72, 224],
+              [240, 64, 72],
+              [64, 112, 248],
+              [24, 28, 40],
+            ];
+            const c = colors[band]!;
+            r = c[0];
+            g = c[1];
+            b = c[2];
+          } else {
+            const grid = (((x + scroll) & 31) === 0 || (y & 31) === 0);
+            if (grid) {
+              r = is030 ? 38 : 26;
+              g = is030 ? 58 : 48;
+              b = is030 ? 96 : 76;
+            }
+          }
+        }
+
+        // 2. Optional BG0/BG1 scrollable tile layer (Cynthia checkerboard band)
+        if (opts.bgEnabled && y >= 52 && y < 84) {
+          const tile = (((x + scroll) >> 4) + (y >> 4)) & 1;
+          r = tile ? 42 : 20;
+          g = tile ? 132 : 76;
+          b = tile ? 168 : 104;
+        }
+
+        this.setPixelRgb(x, y, r, g, b);
+      }
+    }
+
+    // 3. Optional Text Plane (TVRAM crisp phosphor status header & JIS bar)
+    if (opts.textEnabled) {
+      this.drawRectRgb(8, 6, Math.max(16, w - 16), 6, [180, 232, 255], [240, 248, 255]);
+      // RAM capacity pips (2..12 MiB)
+      for (let mb = 0; mb < this.x68kConfig.ramMb; mb++) {
+        this.drawRectRgb(12 + mb * 10, h - 28, 7, 6, [96, 224, 160], [216, 248, 232]);
+      }
+    }
+
+    // 4. Optional Cynthia Sprites layer (2P sprites + scanline sprite bar)
+    if (opts.spritesEnabled) {
+      const spriteCount = opts.extendedSpriteLimit ? 24 : 16;
+      const sprY = Math.min(h - 48, 96);
+      for (let i = 0; i < spriteCount; i++) {
+        const sx = 12 + i * 10;
+        if (sx + 8 < w) {
+          this.drawRectRgb(sx, sprY, 8, 8, i >= 16 ? [248, 176, 48] : [80, 200, 248]);
+        }
+      }
+      // P1 & P2 movable 16x16 sprites
+      const p1Fill: readonly [number, number, number] =
+        (p1Buttons & PAD_BIT.A) !== 0 ? [248, 212, 64] : [80, 216, 255];
+      const p2Fill: readonly [number, number, number] =
+        (p2Buttons & PAD_BIT.A) !== 0 ? [248, 108, 128] : [112, 232, 128];
+      this.drawRectRgb(this.p1X - 8, this.p1Y - 8, 16, 16, p1Fill, [255, 255, 255]);
+      this.drawRectRgb(this.p2X - 8, this.p2Y - 8, 16, 16, p2Fill, [255, 255, 255]);
+    }
+
+    // Bus Mouse reticle
+    const mx = Math.max(4, Math.min(w - 5, this.mouseX));
+    const my = Math.max(4, Math.min(h - 5, this.mouseY));
+    const mouseCol: readonly [number, number, number] =
+      this.mouseButtons !== 0 ? [255, 96, 96] : [255, 240, 128];
+    this.drawRectRgb(mx - 4, my - 1, 9, 3, mouseCol);
+    this.drawRectRgb(mx - 1, my - 4, 3, 9, mouseCol);
+
+    // Bottom status strip: keyboard matrix activity + FDD0/FDD1/HDD0 CoW indicator
+    for (let row = 0; row < 15; row++) {
+      const active = (this.decodedInput.keyboardMatrix[row] ?? 0) !== 0;
+      const rx = 12 + row * 12;
+      if (rx + 8 < w) {
+        this.drawRectRgb(rx, h - 14, 8, 8, active ? [112, 248, 144] : [36, 48, 64]);
+      }
+    }
   }
 }

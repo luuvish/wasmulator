@@ -6,6 +6,8 @@
 import {
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_DMG_PALETTE_POCKET_GRAY,
+  X68K_FPS_15KHZ,
+  X68K_FPS_31KHZ,
   type DisplayDescriptor,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
@@ -189,6 +191,15 @@ export function createCalibrationForSystem(
         lcdColorCorrection: false,
         ...overrides,
       };
+    case "x68k":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        deinterlace: "weave",
+        ...overrides,
+      };
     case "nes":
     default:
       return { ...base, ...overrides };
@@ -205,8 +216,11 @@ export function resolveLogicalDisplaySize(
 ): { readonly logicalWidth: number; readonly logicalHeight: number; readonly isHiRes: boolean; readonly isInterlacedHeight: boolean } {
   const sw = Math.max(1, sourceWidth | 0);
   const sh = Math.max(1, sourceHeight | 0);
-  const isHiRes = sw === 512;
-  const isInterlacedHeight = sh >= 400 && (sw === 256 || sw === 512);
+  // 15 kHz retro console hi-res/interlaced modes (MSX 512x212/512x424, SNES 512x224/512x448,
+  // PCE 512x242, PSX 512x480) cap at 480 lines; 31 kHz X68000 CRTC 512x512 / 768x512 / 1024x512
+  // keep their native progressive dimensions intact.
+  const isHiRes = sw === 512 && sh <= 480;
+  const isInterlacedHeight = sh >= 400 && sh <= 480 && (sw === 256 || sw === 512);
   return {
     logicalWidth: isHiRes ? 256 : sw,
     logicalHeight: isInterlacedHeight ? Math.round(sh / 2) : sh,
@@ -582,6 +596,47 @@ export function parsePalFile(bytes: Uint8Array): Uint8Array {
 
 /** Default parameters for the built-in MIT LCD Dot-Grid post shader when enabled for GB / GBC. */
 export const GB_LCD_DOT_GRID_PARAMS: readonly [number, number, number, number] = [0.24, 0.12, 0, 0];
+
+/** Default parameters for the built-in MIT Lightweight CRT post shader when scanlines are toggled on X68000 / X68030. */
+export const X68K_CRT_SCANLINE_PARAMS: readonly [number, number, number, number] = [0.0, 0.32, 0.08, 0];
+
+export interface X68kCrtcModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly scanRateKhz: 15 | 31;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly interlaced: boolean;
+  readonly label: string;
+}
+
+/**
+ * Classifies a dynamic Sharp X68000 / X68030 CRTC framebuffer mode (`256×256`, `512×512`,
+ * `768×512`, `1024×512`, progressive or interlaced) into scan-rate & native timing metadata.
+ */
+export function describeX68kCrtcMode(
+  width: number,
+  height: number,
+  interlacedField: InterlaceField = "progressive",
+): X68kCrtcModeInfo {
+  const w = Math.max(1, width | 0);
+  const h = Math.max(1, height | 0);
+  const interlaced = interlacedField !== "progressive";
+  const is15Khz = h <= 256 && w <= 384;
+  const scanRateKhz: 15 | 31 = is15Khz ? 15 : 31;
+  const fps = is15Khz ? X68K_FPS_15KHZ : X68K_FPS_31KHZ;
+  const hzText = (fps.num / fps.den).toFixed(2);
+  const fieldTag = interlaced ? " Interlaced" : "";
+  return {
+    width: w,
+    height: h,
+    scanRateKhz,
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
+    interlaced,
+    label: `${w}×${h}${fieldTag} (${scanRateKhz} kHz · ${hzText} Hz)`,
+  };
+}
 
 function clampColorChannel(v: number): number {
   if (!Number.isFinite(v)) return 0;
