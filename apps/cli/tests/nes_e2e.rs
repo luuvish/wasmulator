@@ -49,18 +49,8 @@ fn nes_e2e_run_compare_movie_gdb_and_tui() {
     fs::create_dir_all(&tmp).unwrap();
 
     let factory = DefaultMachineFactory;
-    let launch = MachineLaunchConfig {
-        system: SystemId::Nes,
-        media_path: Some(rom_path.clone()),
-        extra_media_slots: vec![],
-        bios_slots: vec![],
-        profile: None,
-        region: Some(String::from("ntsc")),
-        mapper: None,
-        msx_audio: false,
-        moonsound: false,
-        writable_file_backing: true,
-    };
+    let mut launch = MachineLaunchConfig::new(SystemId::Nes, Some(rom_path.clone()));
+    launch.region = Some(String::from("ntsc"));
 
     // 1. Two independent deterministic runs -> frame/audio/trace/movie dumps + oracle compare
     let png_a = tmp.join("frame_a.png");
@@ -75,25 +65,14 @@ fn nes_e2e_run_compare_movie_gdb_and_tui() {
         let mut m = factory.create(&launch).unwrap();
         mount_launch_assets(&mut *m, &launch).unwrap();
         let args = RunArgs {
-            system: String::from("nes"),
-            media: Some(rom_path.clone()),
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
-            bios: vec![],
-            profile: None,
-            mapper: None,
-            msx_audio: false,
-            moonsound: false,
+            system: Some(String::from("nes")),
+            media: vec![rom_path.display().to_string()],
             frames: Some(15),
-            movie: None,
             record_movie: rec,
             dump_frame: Some(png.to_path_buf()),
             dump_audio: Some(wav.to_path_buf()),
-            dump_trace: None,
-            cheats: vec![],
             region: Some(String::from("ntsc")),
+            ..Default::default()
         };
         run_machine(&mut *m, &args, &CheatEngine::new()).unwrap()
     };
@@ -129,25 +108,12 @@ fn nes_e2e_run_compare_movie_gdb_and_tui() {
         let mut m = factory.create(&launch).unwrap();
         mount_launch_assets(&mut *m, &launch).unwrap();
         let args = RunArgs {
-            system: String::from("nes"),
-            media: Some(rom_path.clone()),
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
-            bios: vec![],
-            profile: None,
-            mapper: None,
-            msx_audio: false,
-            moonsound: false,
+            system: Some(String::from("nes")),
+            media: vec![rom_path.display().to_string()],
             frames: Some(1),
-            movie: None,
-            record_movie: None,
-            dump_frame: None,
-            dump_audio: None,
             dump_trace: Some(trace_path.clone()),
-            cheats: vec![],
             region: Some(String::from("ntsc")),
+            ..Default::default()
         };
         let tr = run_machine(&mut *m, &args, &CheatEngine::new()).unwrap();
         assert!(tr.trace_records_written > 100);

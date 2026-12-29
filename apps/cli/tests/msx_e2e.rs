@@ -374,18 +374,11 @@ fn msx_e2e_run_compare_movie_cheats_trace_and_bench() {
                      movie: Option<PathBuf>,
                      frames: Option<u64>,
                      cheats: Vec<String>| RunArgs {
-        system: String::from("msx"),
-        media: Some(rom_path.clone()),
-        cart_b: None,
-        floppy_a: None,
-        floppy_b: None,
-        cassette: None,
+        system: Some(String::from("msx")),
+        media: vec![rom_path.display().to_string()],
         bios: vec![format!("main={}", bios_path.display())],
         profile: Some(String::from("msx2plus")),
         region: Some(String::from("ntsc")),
-        mapper: None,
-        msx_audio: false,
-        moonsound: false,
         frames,
         movie,
         record_movie: rec,
@@ -393,6 +386,7 @@ fn msx_e2e_run_compare_movie_cheats_trace_and_bench() {
         dump_audio: wav,
         dump_trace: trace,
         cheats,
+        ..Default::default()
     };
 
     // 1. Two independent deterministic runs with PNG + WAV + WMOV + Cheats
@@ -522,21 +516,15 @@ fn msx_e2e_run_compare_movie_cheats_trace_and_bench() {
     // 5. `bench --system msx` JSON schema & throughput check
     let bench = execute_bench(
         &BenchArgs {
-            system: String::from("msx"),
-            media: Some(rom_path.clone()),
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
+            system: Some(String::from("msx")),
+            media: vec![rom_path.display().to_string()],
             bios: vec![format!("main={}", bios_path.display())],
             profile: Some(String::from("msx2plus")),
             region: Some(String::from("ntsc")),
-            mapper: None,
-            msx_audio: false,
-            moonsound: false,
             frames: 30,
             warmup: 5,
             json_out: Some(bench_json.clone()),
+            ..Default::default()
         },
         &factory,
     )
@@ -582,8 +570,7 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
     // 1. Mount writable `--floppy-a` alongside `--cart-b`, `--floppy-b`, `--cassette` (no `--media`)
     let rep = execute_run(
         &RunArgs {
-            system: String::from("msx"),
-            media: None,
+            system: Some(String::from("msx")),
             cart_b: Some(cart_b_path.clone()),
             floppy_a: Some(dsk_a_path.clone()),
             floppy_b: Some(dsk_b_path.clone()),
@@ -591,16 +578,8 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
             bios: vec![format!("main={}", bios_path.display())],
             profile: Some(String::from("msx2plus")),
             region: Some(String::from("ntsc")),
-            mapper: None,
-            msx_audio: false,
-            moonsound: false,
             frames: Some(10),
-            movie: None,
-            record_movie: None,
-            dump_frame: None,
-            dump_audio: None,
-            dump_trace: None,
-            cheats: vec![],
+            ..Default::default()
         },
         &factory,
     )
@@ -620,25 +599,13 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
     fs::write(&dsk_media_path, make_720k_dsk(b"DIRECTOK")).unwrap();
     execute_run(
         &RunArgs {
-            system: String::from("msx"),
-            media: Some(dsk_media_path.clone()),
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
+            system: Some(String::from("msx")),
+            media: vec![dsk_media_path.display().to_string()],
             bios: vec![format!("main={}", bios_path.display())],
             profile: Some(String::from("msx2plus")),
             region: Some(String::from("ntsc")),
-            mapper: None,
-            msx_audio: false,
-            moonsound: false,
             frames: Some(10),
-            movie: None,
-            record_movie: None,
-            dump_frame: None,
-            dump_audio: None,
-            dump_trace: None,
-            cheats: vec![],
+            ..Default::default()
         },
         &factory,
     )
@@ -651,25 +618,13 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
     fs::write(&simple_bios, build_cart_trampoline_bios()).unwrap();
     execute_run(
         &RunArgs {
-            system: String::from("msx"),
-            media: Some(cas_path),
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
+            system: Some(String::from("msx")),
+            media: vec![cas_path.display().to_string()],
             bios: vec![format!("main={}", simple_bios.display())],
             profile: Some(String::from("msx2")),
             region: Some(String::from("pal")),
-            mapper: None,
-            msx_audio: false,
-            moonsound: false,
             frames: Some(3),
-            movie: None,
-            record_movie: None,
-            dump_frame: None,
-            dump_audio: None,
-            dump_trace: None,
-            cheats: vec![],
+            ..Default::default()
         },
         &factory,
     )
@@ -684,12 +639,7 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
     fs::write(&wave, vec![0x00u8; 4096]).unwrap();
     execute_run(
         &RunArgs {
-            system: String::from("msx"),
-            media: None,
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
+            system: Some(String::from("msx")),
             bios: vec![
                 format!("cbios_main={}", simple_bios.display()),
                 format!("cbios_logo={}", f16.display()),
@@ -704,16 +654,8 @@ fn msx_e2e_writable_dsk_persistence_and_multi_slot_media() {
             ],
             profile: Some(String::from("korean-msx2plus")),
             region: Some(String::from("ntsc")),
-            mapper: None,
-            msx_audio: false,
-            moonsound: false,
             frames: Some(2),
-            movie: None,
-            record_movie: None,
-            dump_frame: None,
-            dump_audio: None,
-            dump_trace: None,
-            cheats: vec![],
+            ..Default::default()
         },
         &factory,
     )
@@ -984,25 +926,11 @@ fn msx_e2e_cli_mapper_override_and_expansion_audio_flags() {
         let mut m = factory.create(&launch).unwrap();
         mount_launch_assets(&mut *m, &launch).unwrap();
         let args = RunArgs {
-            system: String::from("msx"),
-            media: Some(rom_path.clone()),
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
-            bios: vec![],
+            system: Some(String::from("msx")),
+            media: vec![rom_path.display().to_string()],
             profile: Some(String::from("msx2plus")),
-            mapper: None,
-            msx_audio: false,
-            moonsound: false,
             frames: Some(2),
-            movie: None,
-            record_movie: None,
-            dump_frame: None,
-            dump_audio: None,
-            dump_trace: None,
-            cheats: vec![],
-            region: None,
+            ..Default::default()
         };
         wasmulator_cli::run::run_machine(&mut *m, &args, &CheatEngine::new()).unwrap();
         let mut out = [0u8; 2];
@@ -1031,25 +959,14 @@ fn msx_e2e_cli_mapper_override_and_expansion_audio_flags() {
             assert!(msx.config().enable_moonsound);
         }
         let args = RunArgs {
-            system: String::from("msx"),
-            media: Some(rom_path.clone()),
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
-            bios: vec![],
+            system: Some(String::from("msx")),
+            media: vec![rom_path.display().to_string()],
             profile: Some(String::from("msx2plus")),
             mapper: Some(String::from("ascii8")),
             msx_audio: true,
             moonsound: true,
             frames: Some(2),
-            movie: None,
-            record_movie: None,
-            dump_frame: None,
-            dump_audio: None,
-            dump_trace: None,
-            cheats: vec![],
-            region: None,
+            ..Default::default()
         };
         wasmulator_cli::run::run_machine(&mut *m, &args, &CheatEngine::new()).unwrap();
         let mut out = [0u8; 2];
@@ -1064,25 +981,13 @@ fn msx_e2e_cli_mapper_override_and_expansion_audio_flags() {
     // 3. Invalid --mapper fails cleanly with valid slug list.
     let err = execute_run(
         &RunArgs {
-            system: String::from("msx"),
-            media: Some(rom_path),
-            cart_b: None,
-            floppy_a: None,
-            floppy_b: None,
-            cassette: None,
+            system: Some(String::from("msx")),
+            media: vec![rom_path.display().to_string()],
             bios: vec![format!("main={}", bios_path.display())],
             profile: Some(String::from("msx2plus")),
             mapper: Some(String::from("invalid_mapper")),
-            msx_audio: false,
-            moonsound: false,
             frames: Some(1),
-            movie: None,
-            record_movie: None,
-            dump_frame: None,
-            dump_audio: None,
-            dump_trace: None,
-            cheats: vec![],
-            region: None,
+            ..Default::default()
         },
         &factory,
     )

@@ -1513,6 +1513,7 @@ dependencies = [
  "wasmulator-msx",
  "wasmulator-nes",
  "wasmulator-runtime-common",
+ "wasmulator-snes",
 ]
 
 [[package]]

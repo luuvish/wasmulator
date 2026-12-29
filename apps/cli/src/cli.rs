@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Command-line interface definitions for `wasmulator`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use wasmulator_core_api::SystemId;
@@ -44,17 +44,23 @@ pub enum Command {
     Tui(TuiArgs),
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc` -> `snes`).
     #[arg(long)]
-    pub system: String,
+    pub system: Option<String>,
 
-    /// Path to primary ROM / disc / cartridge image (optional for BIOS-only or floppy/tape MSX boots).
+    /// Path to ROM / disc / cartridge image (repeatable; accepts `<path>` or `<slot>=<path>`,
+    /// e.g. `--media game.sfc --media 1=game.srm`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     #[arg(long)]
-    pub media: Option<PathBuf>,
+    pub media: Vec<String>,
+
+    /// Optional writable Battery SRAM save file (`.srm`/`.sav`, SNES slot 1; auto-flushed on exit).
+    #[arg(long)]
+    pub save: Option<PathBuf>,
 
     /// Optional Cartridge Slot B image (MSX slot 1).
     #[arg(long)]
@@ -76,6 +82,11 @@ pub struct RunArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
+    /// Optional BYO coprocessor/system firmware image (repeatable, e.g. `snes-dsp1=dsp1.bin`,
+    /// `snes-dsp1b=...`, `snes-dsp2=...`, `snes-dsp3=...`, `snes-dsp4=...`, `snes-dsp-lle=...`).
+    #[arg(long)]
+    pub firmware: Vec<String>,
+
     /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
     #[arg(long)]
     pub profile: Option<String>,
@@ -91,6 +102,18 @@ pub struct RunArgs {
     /// Enable MoonSound (Yamaha YMF278B OPL4 FM + 512 KiB PCM SRAM) expansion sound hardware (MSX only).
     #[arg(long, default_value_t = false)]
     pub moonsound: bool,
+
+    /// Enable SNES Pseudo-HiRes horizontal pixel blending.
+    #[arg(long, visible_alias = "pseudo-hires", default_value_t = false)]
+    pub snes_pseudo_hires: bool,
+
+    /// SNES interlace deinterlacing strategy (`weave` or `bob`).
+    #[arg(long, visible_alias = "deinterlace")]
+    pub snes_deinterlace: Option<String>,
+
+    /// SNES Mouse port assignment (`-1` = auto, `0` = Port 1, `1` = Port 2).
+    #[arg(long, visible_alias = "mouse-port", allow_hyphen_values = true)]
+    pub snes_mouse_port: Option<i8>,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -147,22 +170,28 @@ pub struct TestSuiteArgs {
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc` -> `snes`).
     #[arg(long)]
-    pub system: String,
+    pub system: Option<String>,
 
-    /// Path to benchmark ROM / media image (optional for BIOS-only or floppy/tape MSX boots).
+    /// Path to benchmark ROM / media image (optional for MSX BIOS-only or SNES synthetic smoke ROM).
+    /// Repeatable; accepts `<path>` or `<slot>=<path>`.
     #[arg(long)]
-    pub media: Option<PathBuf>,
+    pub media: Vec<String>,
+
+    /// Optional writable Battery SRAM save file (`.srm`/`.sav`, SNES slot 1).
+    #[arg(long)]
+    pub save: Option<PathBuf>,
 
     /// Optional Cartridge Slot B image (MSX slot 1).
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A `.dsk` image (MSX slot 2).
+    /// Optional Floppy Drive A `.dsk` image (MSX slot 2, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B `.dsk` image (MSX slot 3).
+    /// Optional Floppy Drive B `.dsk` image (MSX slot 3, mounted writable when permitted).
     #[arg(long)]
     pub floppy_b: Option<PathBuf>,
 
@@ -173,6 +202,10 @@ pub struct BenchArgs {
     /// Optional path to user-supplied BIOS / firmware image (repeatable, `path` or `slot=path`).
     #[arg(long)]
     pub bios: Vec<String>,
+
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`).
+    #[arg(long)]
+    pub firmware: Vec<String>,
 
     /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
     #[arg(long)]
@@ -190,6 +223,18 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = false)]
     pub moonsound: bool,
 
+    /// Enable SNES Pseudo-HiRes horizontal pixel blending.
+    #[arg(long, visible_alias = "pseudo-hires", default_value_t = false)]
+    pub snes_pseudo_hires: bool,
+
+    /// SNES interlace deinterlacing strategy (`weave` or `bob`).
+    #[arg(long, visible_alias = "deinterlace")]
+    pub snes_deinterlace: Option<String>,
+
+    /// SNES Mouse port assignment (`-1` = auto, `0` = Port 1, `1` = Port 2).
+    #[arg(long, visible_alias = "mouse-port", allow_hyphen_values = true)]
+    pub snes_mouse_port: Option<i8>,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -205,6 +250,33 @@ pub struct BenchArgs {
     /// Optional output path for structured benchmark JSON metrics.
     #[arg(long)]
     pub json_out: Option<PathBuf>,
+}
+
+impl Default for BenchArgs {
+    fn default() -> Self {
+        Self {
+            system: None,
+            media: Vec::new(),
+            save: None,
+            cart_b: None,
+            floppy_a: None,
+            floppy_b: None,
+            cassette: None,
+            bios: Vec::new(),
+            firmware: Vec::new(),
+            profile: None,
+            mapper: None,
+            msx_audio: false,
+            moonsound: false,
+            snes_pseudo_hires: false,
+            snes_deinterlace: None,
+            snes_mouse_port: None,
+            region: None,
+            frames: 1200,
+            warmup: 120,
+            json_out: None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -262,15 +334,20 @@ pub struct MovieArgs {
     pub output: PathBuf,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc` -> `snes`).
     #[arg(long)]
-    pub system: String,
+    pub system: Option<String>,
 
-    /// Path to ROM / media image (optional for BIOS-only or floppy/tape MSX boots).
+    /// Path to ROM / media image (repeatable; accepts `<path>` or `<slot>=<path>`).
     #[arg(long)]
-    pub media: Option<PathBuf>,
+    pub media: Vec<String>,
+
+    /// Optional writable Battery SRAM save file (`.srm`/`.sav`, SNES slot 1).
+    #[arg(long)]
+    pub save: Option<PathBuf>,
 
     /// Optional Cartridge Slot B image (MSX slot 1).
     #[arg(long)]
@@ -292,6 +369,10 @@ pub struct DebugArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`).
+    #[arg(long)]
+    pub firmware: Vec<String>,
+
     /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
     #[arg(long)]
     pub profile: Option<String>,
@@ -307,6 +388,18 @@ pub struct DebugArgs {
     /// Enable MoonSound (Yamaha YMF278B OPL4 FM + 512 KiB PCM SRAM) expansion sound hardware (MSX only).
     #[arg(long, default_value_t = false)]
     pub moonsound: bool,
+
+    /// Enable SNES Pseudo-HiRes horizontal pixel blending.
+    #[arg(long, visible_alias = "pseudo-hires", default_value_t = false)]
+    pub snes_pseudo_hires: bool,
+
+    /// SNES interlace deinterlacing strategy (`weave` or `bob`).
+    #[arg(long, visible_alias = "deinterlace")]
+    pub snes_deinterlace: Option<String>,
+
+    /// SNES Mouse port assignment (`-1` = auto, `0` = Port 1, `1` = Port 2).
+    #[arg(long, visible_alias = "mouse-port", allow_hyphen_values = true)]
+    pub snes_mouse_port: Option<i8>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -330,15 +423,20 @@ pub enum GraphicsModeArg {
     Halfblock,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc` -> `snes`).
     #[arg(long)]
-    pub system: String,
+    pub system: Option<String>,
 
-    /// Path to ROM / media image (optional for BIOS-only or floppy/tape MSX boots).
+    /// Path to ROM / media image (repeatable; accepts `<path>` or `<slot>=<path>`).
     #[arg(long)]
-    pub media: Option<PathBuf>,
+    pub media: Vec<String>,
+
+    /// Optional writable Battery SRAM save file (`.srm`/`.sav`, SNES slot 1).
+    #[arg(long)]
+    pub save: Option<PathBuf>,
 
     /// Optional Cartridge Slot B image (MSX slot 1).
     #[arg(long)]
@@ -360,6 +458,10 @@ pub struct TuiArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`).
+    #[arg(long)]
+    pub firmware: Vec<String>,
+
     /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
     #[arg(long)]
     pub profile: Option<String>,
@@ -375,6 +477,18 @@ pub struct TuiArgs {
     /// Enable MoonSound (Yamaha YMF278B OPL4 FM + 512 KiB PCM SRAM) expansion sound hardware (MSX only).
     #[arg(long, default_value_t = false)]
     pub moonsound: bool,
+
+    /// Enable SNES Pseudo-HiRes horizontal pixel blending.
+    #[arg(long, visible_alias = "pseudo-hires", default_value_t = false)]
+    pub snes_pseudo_hires: bool,
+
+    /// SNES interlace deinterlacing strategy (`weave` or `bob`).
+    #[arg(long, visible_alias = "deinterlace")]
+    pub snes_deinterlace: Option<String>,
+
+    /// SNES Mouse port assignment (`-1` = auto, `0` = Port 1, `1` = Port 2).
+    #[arg(long, visible_alias = "mouse-port", allow_hyphen_values = true)]
+    pub snes_mouse_port: Option<i8>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -406,6 +520,65 @@ pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     })
 }
 
+/// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc` -> SNES, `.nes`/`.unf`/`.fds`
+/// -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX).
+pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("sfc") || ext.eq_ignore_ascii_case("smc") {
+        Some(SystemId::Snes)
+    } else if ext.eq_ignore_ascii_case("nes")
+        || ext.eq_ignore_ascii_case("unf")
+        || ext.eq_ignore_ascii_case("fds")
+    {
+        Some(SystemId::Nes)
+    } else if ext.eq_ignore_ascii_case("mx1")
+        || ext.eq_ignore_ascii_case("mx2")
+        || ext.eq_ignore_ascii_case("dsk")
+        || ext.eq_ignore_ascii_case("cas")
+    {
+        Some(SystemId::Msx)
+    } else {
+        None
+    }
+}
+
+/// Splits a `--media` specification into an optional explicit slot ID (`<u8>=<path>`) and path.
+fn split_media_slot_spec(raw: &str) -> (Option<u8>, PathBuf) {
+    let trimmed = raw.trim();
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        if let Ok(slot_id) = lhs.trim().parse::<u8>() {
+            return (Some(slot_id), PathBuf::from(rhs.trim()));
+        }
+    }
+    (None, PathBuf::from(trimmed))
+}
+
+/// Resolves `--system` when explicitly provided, or infers it from media file extensions
+/// (notably `.sfc`/`.smc` -> `SystemId::Snes`).
+pub fn resolve_system_id(
+    raw_system: Option<&str>,
+    media_specs: &[String],
+    extra_paths: &[Option<&PathBuf>],
+) -> Result<SystemId, CliError> {
+    if let Some(raw) = raw_system {
+        return parse_system_id(raw);
+    }
+    for spec in media_specs {
+        let (_, path) = split_media_slot_spec(spec);
+        if let Some(sys) = infer_system_from_path(&path) {
+            return Ok(sys);
+        }
+    }
+    for path in extra_paths.iter().flatten() {
+        if let Some(sys) = infer_system_from_path(path) {
+            return Ok(sys);
+        }
+    }
+    Err(CliError::InvalidArgument(String::from(
+        "missing --system (pass --system <nes|msx|snes> or a media file with a recognized extension like .sfc/.smc/.nes)",
+    )))
+}
+
 /// Parses `--bios` entries (`path` or `slot=path`) into `(slot_id, PathBuf)`.
 pub fn parse_bios_specs(specs: &[String]) -> Vec<(String, PathBuf)> {
     specs
@@ -424,6 +597,25 @@ pub fn parse_bios_specs(specs: &[String]) -> Vec<(String, PathBuf)> {
             }
         })
         .collect()
+}
+
+/// Merges `--bios` and `--firmware` entries (`path` or `slot=path`) into `(slot_id, PathBuf)`.
+pub fn parse_firmware_specs(bios: &[String], firmware: &[String]) -> Vec<(String, PathBuf)> {
+    let mut out = parse_bios_specs(bios);
+    let base_idx = out.len();
+    for (i, raw) in firmware.iter().enumerate() {
+        if let Some((slot, path)) = raw.split_once('=') {
+            out.push((slot.trim().to_string(), PathBuf::from(path.trim())));
+        } else {
+            let slot = if base_idx + i == 0 {
+                String::from("bios")
+            } else {
+                format!("firmware{}", base_idx + i)
+            };
+            out.push((slot, PathBuf::from(raw.trim())));
+        }
+    }
+    out
 }
 
 /// Collects optional MSX / multi-slot CLI media flags into `(slot_id, PathBuf)` pairs.
@@ -447,6 +639,79 @@ pub fn collect_extra_media_slots(
         slots.push((4, p.clone()));
     }
     slots
+}
+
+/// Resolved primary media path plus explicit `(slot_id, path)` bindings.
+pub type ResolvedMediaSlots = (Option<PathBuf>, Vec<(u8, PathBuf)>);
+
+/// Resolves `--media` (bare path and `<slot>=<path>`), `--save`, and MSX slot flags into
+/// `(primary_media_path, extra_media_slots)`.
+pub fn collect_all_media_slots(
+    system: SystemId,
+    media_specs: &[String],
+    save: Option<&PathBuf>,
+    cart_b: Option<&PathBuf>,
+    floppy_a: Option<&PathBuf>,
+    floppy_b: Option<&PathBuf>,
+    cassette: Option<&PathBuf>,
+) -> Result<ResolvedMediaSlots, CliError> {
+    let mut primary: Option<PathBuf> = None;
+    let mut extra: Vec<(u8, PathBuf)> = Vec::new();
+
+    for spec in media_specs {
+        let (explicit_slot, path) = split_media_slot_spec(spec);
+        if let Some(slot_id) = explicit_slot {
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
+        } else if primary.is_none() {
+            primary = Some(path);
+        } else if system == SystemId::Snes
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("srm") || e.eq_ignore_ascii_case("sav"))
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else {
+            return Err(CliError::InvalidArgument(format!(
+                "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
+                path.display()
+            )));
+        }
+    }
+
+    if let Some(save_path) = save {
+        if extra.iter().any(|&(s, _)| s == 1) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 1 specified multiple times (conflict with --save '{}')",
+                save_path.display()
+            )));
+        }
+        extra.push((1, save_path.clone()));
+    }
+
+    for (slot_id, path) in collect_extra_media_slots(cart_b, floppy_a, floppy_b, cassette) {
+        if extra.iter().any(|&(s, _)| s == slot_id) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot {slot_id} specified multiple times (conflict with '{}')",
+                path.display()
+            )));
+        }
+        extra.push((slot_id, path));
+    }
+
+    Ok((primary, extra))
 }
 
 #[cfg(test)]
@@ -513,11 +778,87 @@ mod tests {
         assert_eq!(msx_run.mapper.as_deref(), Some("ascii8"));
         assert!(msx_run.msx_audio);
         assert!(msx_run.moonsound);
-        assert!(msx_run.media.is_none());
+        assert!(msx_run.media.is_empty());
         assert_eq!(msx_run.cart_b, Some(PathBuf::from("scc.rom")));
         assert_eq!(msx_run.floppy_a, Some(PathBuf::from("disk_a.dsk")));
         assert_eq!(msx_run.floppy_b, Some(PathBuf::from("disk_b.dsk")));
         assert_eq!(msx_run.cassette, Some(PathBuf::from("tape.cas")));
+
+        // SNES auto-detect (no --system), --media 1=save.srm, --firmware, and SNES video/mouse flags
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "game.sfc",
+            "--media",
+            "1=save.srm",
+            "--firmware",
+            "snes-dsp1=dsp1.bin",
+            "--region",
+            "pal",
+            "--snes-pseudo-hires",
+            "--snes-deinterlace",
+            "bob",
+            "--snes-mouse-port",
+            "-1",
+            "--frames",
+            "30",
+        ])
+        .unwrap();
+        let Command::Run(snes_run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(snes_run.system.is_none());
+        assert_eq!(
+            resolve_system_id(snes_run.system.as_deref(), &snes_run.media, &[]).unwrap(),
+            SystemId::Snes
+        );
+        assert!(snes_run.snes_pseudo_hires);
+        assert_eq!(snes_run.snes_deinterlace.as_deref(), Some("bob"));
+        assert_eq!(snes_run.snes_mouse_port, Some(-1));
+        assert_eq!(snes_run.firmware, vec![String::from("snes-dsp1=dsp1.bin")]);
+        let (primary, extra) = collect_all_media_slots(
+            SystemId::Snes,
+            &snes_run.media,
+            snes_run.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(primary, Some(PathBuf::from("game.sfc")));
+        assert_eq!(extra, vec![(1, PathBuf::from("save.srm"))]);
+
+        // SNES --pseudo-hires alias, --save, and .smc extension auto-detection
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "tui",
+            "--media",
+            "demo.smc",
+            "--save",
+            "demo.sav",
+            "--pseudo-hires",
+            "--snes-deinterlace",
+            "weave",
+            "--snes-mouse-port",
+            "1",
+            "--graphics",
+            "halfblock",
+            "--mute",
+        ])
+        .unwrap();
+        let Command::Tui(snes_tui) = cli.command else {
+            panic!("expected Tui");
+        };
+        assert_eq!(
+            resolve_system_id(snes_tui.system.as_deref(), &snes_tui.media, &[]).unwrap(),
+            SystemId::Snes
+        );
+        assert!(snes_tui.snes_pseudo_hires);
+        assert_eq!(snes_tui.snes_deinterlace.as_deref(), Some("weave"));
+        assert_eq!(snes_tui.snes_mouse_port, Some(1));
+        assert_eq!(snes_tui.save, Some(PathBuf::from("demo.sav")));
 
         let cli = Cli::try_parse_from([
             "wasmulator",
@@ -550,6 +891,14 @@ mod tests {
         assert_eq!(msx_bench.mapper.as_deref(), Some("konamiscc"));
         assert!(msx_bench.msx_audio);
         assert!(msx_bench.moonsound);
+
+        // SNES bench with zero --media (synthetic smoke ROM fallback)
+        let cli = Cli::try_parse_from(["wasmulator", "bench", "--system", "snes"]).unwrap();
+        let Command::Bench(snes_bench) = cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(snes_bench.system.as_deref(), Some("snes"));
+        assert!(snes_bench.media.is_empty());
 
         let cli = Cli::try_parse_from([
             "wasmulator",

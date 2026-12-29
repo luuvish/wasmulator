@@ -5,16 +5,22 @@ use std::fs;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink};
+use wasmulator_core_api::{
+    FrameContext, InputFrame, Machine, MemoryBlockStorage, NullAudioSink, SystemId,
+};
 use wasmulator_runtime_common::xxhash64;
+use wasmulator_snes::profile::media_slots as snes_media_slots;
 
-use crate::cli::{collect_extra_media_slots, parse_bios_specs, parse_system_id, BenchArgs};
+use crate::cli::{collect_all_media_slots, parse_firmware_specs, resolve_system_id, BenchArgs};
 use crate::error::CliError;
-use crate::factory::{mount_launch_assets, MachineFactory, MachineLaunchConfig};
+use crate::factory::{
+    build_snes_bench_smoke_rom, mount_launch_assets, normalize_firmware_slot_id,
+    open_growable_save_storage, MachineFactory, MachineLaunchConfig,
+};
 use crate::run::allocate_framebuffer;
 
 /// Structured benchmark output schema compatible with `.github/workflows/ci.yml`'s
-/// `>= 20x realtime` and `> 10%` regression gate.
+/// realtime throughput and regression gates.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BenchReport {
     pub system: String,
@@ -49,27 +55,75 @@ pub fn execute_bench(
     args: &BenchArgs,
     factory: &dyn MachineFactory,
 ) -> Result<BenchReport, CliError> {
-    let system = parse_system_id(&args.system)?;
-    let config = MachineLaunchConfig {
-        system,
-        media_path: args.media.clone(),
-        extra_media_slots: collect_extra_media_slots(
+    let system = resolve_system_id(
+        args.system.as_deref(),
+        &args.media,
+        &[
             args.cart_b.as_ref(),
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
             args.cassette.as_ref(),
-        ),
-        bios_slots: parse_bios_specs(&args.bios),
+        ],
+    )?;
+    let (media_path, extra_media_slots) = collect_all_media_slots(
+        system,
+        &args.media,
+        args.save.as_ref(),
+        args.cart_b.as_ref(),
+        args.floppy_a.as_ref(),
+        args.floppy_b.as_ref(),
+        args.cassette.as_ref(),
+    )?;
+    let config = MachineLaunchConfig {
+        system,
+        media_path,
+        extra_media_slots,
+        bios_slots: parse_firmware_specs(&args.bios, &args.firmware),
         profile: args.profile.clone(),
         region: args.region.clone(),
         mapper: args.mapper.clone(),
         msx_audio: args.msx_audio,
         moonsound: args.moonsound,
+        snes_pseudo_hires: args.snes_pseudo_hires,
+        snes_deinterlace: args.snes_deinterlace.clone(),
+        snes_mouse_port: args.snes_mouse_port,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
-    mount_launch_assets(&mut *machine, &config)?;
-    let media_label = config.media_display_label();
+
+    // Support `wasmulator bench --system snes` without requiring an external ROM path by
+    // mounting a clean-room synthetic LoROM smoke ROM exercising 65816 + GDMA + PPU + NMI.
+    let use_snes_smoke = system == SystemId::Snes
+        && config.media_path.is_none()
+        && !config
+            .extra_media_slots
+            .iter()
+            .any(|&(slot, _)| slot == snes_media_slots::CARTRIDGE);
+
+    let media_label = if use_snes_smoke {
+        for (raw_slot_id, path) in &config.bios_slots {
+            let slot_id = normalize_firmware_slot_id(config.system, raw_slot_id, path);
+            let data = fs::read(path)?;
+            machine.mount_firmware(&slot_id, data)?;
+        }
+        machine.mount_media(
+            snes_media_slots::CARTRIDGE,
+            Box::new(MemoryBlockStorage::new_read_only(
+                build_snes_bench_smoke_rom(),
+            )),
+        )?;
+        for (slot_id, path) in &config.extra_media_slots {
+            if *slot_id == snes_media_slots::BATTERY_SRAM {
+                let store = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(*slot_id, store)?;
+            }
+        }
+        String::from("snes-synthetic-smoke.sfc")
+    } else {
+        mount_launch_assets(&mut *machine, &config)?;
+        config.media_display_label()
+    };
+
     let report = bench_machine(&mut *machine, &media_label, args.frames, args.warmup)?;
     machine.flush_persistent_storage()?;
 
@@ -154,6 +208,7 @@ pub fn bench_machine(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
 
     #[test]
@@ -181,5 +236,26 @@ mod tests {
         assert!(json.get("p95_frame_ms").and_then(|v| v.as_f64()).is_some());
         assert!(json.get("p99_frame_ms").and_then(|v| v.as_f64()).is_some());
         assert_eq!(json.get("frames").and_then(|v| v.as_u64()), Some(30));
+    }
+
+    #[test]
+    fn execute_bench_snes_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("snes")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "snes");
+        assert_eq!(report.media, "snes-synthetic-smoke.sfc");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
     }
 }

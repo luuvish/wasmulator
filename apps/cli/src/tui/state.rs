@@ -6,11 +6,11 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use wasmulator_core_api::{
-    button_bits, Breakpoint, BreakpointKind, DisasmLine, FrameContext, InputDeviceKind, InputFrame,
-    KeyboardLayout, MemoryRegionDesc, OwnedFramebuffer, RegisterEntry, ResetKind, SystemId,
-    VideoDebugSnapshot,
+    button_bits, pointer_flags, Breakpoint, BreakpointKind, DisasmLine, FrameContext,
+    InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc, OwnedFramebuffer, RegisterEntry,
+    ResetKind, SystemId, VideoDebugSnapshot,
 };
 use wasmulator_msx::ppi::{MsxKey, MSX_KB_COLS, MSX_KB_ROWS};
 use wasmulator_msx::profile::media_slots as msx_media_slots;
@@ -19,9 +19,10 @@ use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
 };
+use wasmulator_snes::{layer_mask as snes_layer_mask, SnesMachine};
 
 use crate::error::CliError;
-use crate::factory::{open_media_storage_for_slot, CliMachine};
+use crate::factory::{add_cli_cheat, open_media_storage_for_slot, CliMachine};
 use crate::run::{allocate_framebuffer, save_movie_file};
 use crate::tui::audio::TuiAudioOutput;
 use crate::tui::graphics::GraphicsProtocol;
@@ -38,7 +39,13 @@ pub enum TuiPanel {
 /// Snapshot of debugger/inspector data refreshed for Panels 2, 3, and 4.
 #[derive(Clone, Debug, Default)]
 pub struct InspectorCache {
+    pub cpu_count: u8,
+    pub selected_cpu_id: u8,
+    pub cpu_label: String,
     pub registers: Vec<RegisterEntry>,
+    pub spc_registers: Vec<RegisterEntry>,
+    pub coproc_name: Option<String>,
+    pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
     pub disassembly: Vec<DisasmLine>,
     pub breakpoints: Vec<Breakpoint>,
@@ -102,6 +109,21 @@ pub struct TuiApp {
     /// Active keyboard matrix layout (`Intl`, `Jis`, `Korean2Bulsik`).
     pub keyboard_layout: KeyboardLayout,
 
+    /// Active CPU index inspected in Panel 2 (`0` = Main CPU, `1` = SPC700 on SNES, `2` = Coprocessor).
+    pub selected_cpu_id: u8,
+    /// Whether the active system exposes a relative SNES Mouse pointer port.
+    pub has_snes_mouse: bool,
+    /// When `true` on SNES, Arrows + `z`/`x` (and terminal mouse events) drive the SNES Mouse.
+    pub snes_mouse_mode: bool,
+    /// Target SNES controller port for SNES Mouse mode (`0` = Port 1, `1` = Port 2).
+    pub snes_mouse_port: u8,
+    /// Active SNES PPU debug layer visibility mask (`BG1..BG4 | OBJ`).
+    pub snes_layer_mask: u8,
+    mouse_delta_x: i16,
+    mouse_delta_y: i16,
+    mouse_button_hold: [u8; 2],
+    last_mouse_pos: Option<(u16, u16)>,
+
     pub inspector_cache: InspectorCache,
     pub status_message: String,
 }
@@ -149,6 +171,23 @@ impl TuiApp {
             .downcast_ref::<MsxMachine>()
             .map(|msx| msx.config().profile.default_keyboard_layout())
             .unwrap_or(KeyboardLayout::Intl);
+        let has_snes_mouse = desc.id == SystemId::Snes
+            || desc
+                .input_ports
+                .iter()
+                .any(|p| matches!(p.kind, InputDeviceKind::Pointer { relative: true, .. }));
+        let (snes_mouse_mode, snes_mouse_port, snes_layer_mask) = machine
+            .as_any()
+            .downcast_ref::<SnesMachine>()
+            .map(|snes| {
+                let port_opt = snes.config().mouse_port;
+                (
+                    port_opt.is_some(),
+                    port_opt.unwrap_or(0),
+                    snes.ppu_layer_mask(),
+                )
+            })
+            .unwrap_or((false, 0, snes_layer_mask::ALL));
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -184,6 +223,15 @@ impl TuiApp {
             has_keyboard,
             keyboard_capture: false,
             keyboard_layout,
+            selected_cpu_id: 0,
+            has_snes_mouse,
+            snes_mouse_mode,
+            snes_mouse_port,
+            snes_layer_mask,
+            mouse_delta_x: 0,
+            mouse_delta_y: 0,
+            mouse_button_hold: [0; 2],
+            last_mouse_pos: None,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -202,18 +250,68 @@ impl TuiApp {
 
     /// Refreshes Panel 2/3/4 inspector data via `DebugInspector`.
     pub fn refresh_inspector_cache(&mut self) {
+        let system = self.machine.descriptor().id;
+        let coproc_name = self
+            .machine
+            .as_any()
+            .downcast_ref::<SnesMachine>()
+            .and_then(|snes| {
+                self.snes_layer_mask = snes.ppu_layer_mask();
+                if snes.bus().coproc.is_present() {
+                    let name = snes.bus().coproc.name();
+                    if snes.bus().coproc.is_lle_active() {
+                        Some(format!("{name} [LLE]"))
+                    } else {
+                        Some(name.to_string())
+                    }
+                } else {
+                    None
+                }
+            });
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
-        let regs = insp.read_registers(0);
-        let pc = regs
+        let cpu_count = insp.cpu_count().max(1);
+        if self.selected_cpu_id >= cpu_count {
+            self.selected_cpu_id = 0;
+        }
+        let regs = insp.read_registers(self.selected_cpu_id);
+        let pc16 = regs
             .iter()
             .find(|r| r.name.eq_ignore_ascii_case("PC"))
             .map(|r| r.value)
             .unwrap_or(0);
-        let disasm = insp.disassemble(0, pc, 18);
+        let pc = if let Some(pbr) = regs.iter().find(|r| r.name.eq_ignore_ascii_case("PBR")) {
+            ((pbr.value & 0xFF) << 16) | (pc16 & 0xFFFF)
+        } else {
+            pc16
+        };
+        let disasm = insp.disassemble(self.selected_cpu_id, pc, 18);
         let breakpoints = insp.list_breakpoints();
         let regions = insp.memory_regions().to_vec();
+
+        let spc_registers = if system == SystemId::Snes && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
+        let coproc_registers = if system == SystemId::Snes && cpu_count >= 3 {
+            insp.read_registers(2)
+        } else {
+            Vec::new()
+        };
+
+        let cpu_label = match (system, self.selected_cpu_id) {
+            (SystemId::Snes, 0) => String::from("65C816"),
+            (SystemId::Snes, 1) => String::from("SPC700"),
+            (SystemId::Snes, 2) => coproc_name
+                .clone()
+                .unwrap_or_else(|| String::from("Coproc")),
+            (SystemId::Msx, _) => String::from("Z80"),
+            (SystemId::Nes, _) => String::from("6502"),
+            _ => format!("CPU{}", self.selected_cpu_id),
+        };
 
         if self.selected_region_idx >= regions.len() {
             self.selected_region_idx = 0;
@@ -233,7 +331,13 @@ impl TuiApp {
         let video = insp.inspect_video_state();
 
         self.inspector_cache = InspectorCache {
+            cpu_count,
+            selected_cpu_id: self.selected_cpu_id,
+            cpu_label,
             registers: regs,
+            spc_registers,
+            coproc_name,
+            coproc_registers,
             pc,
             disassembly: disasm,
             breakpoints,
@@ -251,9 +355,7 @@ impl TuiApp {
         for i in 0..frames_to_run {
             let input = self.build_frame_input();
             if self.cheats.table().has_active_cheats() {
-                if let Some(insp) = self.machine.inspector() {
-                    self.cheats.apply_frame_to_inspector(insp);
-                }
+                self.machine.sync_cheats(self.cheats.table());
             }
 
             let present = i + 1 == frames_to_run;
@@ -289,8 +391,14 @@ impl TuiApp {
             .with_present_video(true);
         let st = self.machine.step_instruction(&mut ctx, None)?;
         self.refresh_inspector_cache();
+        let addr_w = if self.machine.descriptor().id == SystemId::Snes && self.selected_cpu_id != 1
+        {
+            6
+        } else {
+            4
+        };
         self.status_message = format!(
-            "Stepped 1 instr (PC=${:04X}, cyc={}, bp={:?})",
+            "Stepped 1 instr (PC=${:0addr_w$X}, cyc={}, bp={:?})",
             self.inspector_cache.pc, st.cycles_executed, st.hit_breakpoint
         );
         Ok(())
@@ -390,23 +498,147 @@ impl TuiApp {
 
     /// Toggles an execute breakpoint at the current CPU PC.
     pub fn toggle_breakpoint_at_pc(&mut self) {
+        let cpu_id = self.selected_cpu_id;
         let pc = self.inspector_cache.pc;
+        let addr_w = if self.machine.descriptor().id == SystemId::Snes && cpu_id != 1 {
+            6
+        } else {
+            4
+        };
         let existing_id = self
             .inspector_cache
             .breakpoints
             .iter()
-            .find(|bp| bp.addr == pc && bp.kind == BreakpointKind::Execute)
+            .find(|bp| bp.cpu_id == cpu_id && bp.addr == pc && bp.kind == BreakpointKind::Execute)
             .map(|bp| bp.id);
         if let Some(insp) = self.machine.inspector() {
             if let Some(id) = existing_id {
                 insp.clear_breakpoint(id);
-                self.status_message = format!("Cleared breakpoint #{id} at ${pc:04X}");
+                self.status_message = format!("Cleared breakpoint #{id} at ${pc:0addr_w$X}");
             } else {
-                let id = insp.set_breakpoint(0, pc, BreakpointKind::Execute);
-                self.status_message = format!("Set breakpoint #{id} at ${pc:04X}");
+                let id = insp.set_breakpoint(cpu_id, pc, BreakpointKind::Execute);
+                self.status_message = format!("Set breakpoint #{id} at ${pc:0addr_w$X}");
             }
         }
         self.refresh_inspector_cache();
+    }
+
+    /// Cycles the active CPU view in Panel 2 (`65C816 -> SPC700 -> Active Coprocessor` on SNES).
+    pub fn cycle_cpu_view(&mut self) {
+        let count = self.inspector_cache.cpu_count.max(1);
+        if count <= 1 {
+            self.status_message = String::from("Single-CPU system (no secondary processor)");
+            return;
+        }
+        self.selected_cpu_id = (self.selected_cpu_id + 1) % count;
+        self.refresh_inspector_cache();
+        self.status_message = format!(
+            "CPU View: {} ({}/{})",
+            self.inspector_cache.cpu_label,
+            self.selected_cpu_id + 1,
+            count
+        );
+    }
+
+    /// Toggles an individual SNES PPU background/sprite debug visibility layer (`BG1..BG4`/`OBJ`).
+    pub fn toggle_snes_layer(&mut self, bit: u8) {
+        let Some(snes) = self.machine.as_any_mut().downcast_mut::<SnesMachine>() else {
+            self.status_message = String::from("BG/OBJ layer toggles are only available on SNES");
+            return;
+        };
+        let next = snes.ppu_layer_mask() ^ bit;
+        snes.set_ppu_layer_mask(next);
+        self.snes_layer_mask = next;
+        let label = match bit {
+            snes_layer_mask::BG1 => "BG1",
+            snes_layer_mask::BG2 => "BG2",
+            snes_layer_mask::BG3 => "BG3",
+            snes_layer_mask::BG4 => "BG4",
+            snes_layer_mask::OBJ => "OBJ",
+            _ => "Layer",
+        };
+        let state = if (next & bit) != 0 { "ON" } else { "OFF" };
+        self.refresh_inspector_cache();
+        self.status_message = format!("SNES {label} {state} (mask=0x{next:02X})");
+    }
+
+    /// Toggles SNES Mouse emulation mode (`Arrows`/`z`/`x` + terminal mouse -> SNES Mouse port).
+    pub fn toggle_snes_mouse_mode(&mut self) {
+        if !self.has_snes_mouse {
+            self.status_message = String::from("SNES Mouse mode is only available on SNES");
+            return;
+        }
+        self.snes_mouse_mode = !self.snes_mouse_mode;
+        self.mouse_delta_x = 0;
+        self.mouse_delta_y = 0;
+        self.mouse_button_hold = [0; 2];
+        self.last_mouse_pos = None;
+        if let Some(snes) = self.machine.as_any_mut().downcast_mut::<SnesMachine>() {
+            if self.snes_mouse_mode {
+                snes.set_mouse_port(Some(self.snes_mouse_port));
+            } else {
+                snes.set_mouse_port(None);
+            }
+        }
+        self.status_message = if self.snes_mouse_mode {
+            format!(
+                "SNES Mouse ON (Port {} — Arrows=Move, z=LClick, x=RClick, F11=Port)",
+                self.snes_mouse_port + 1
+            )
+        } else {
+            String::from("SNES Mouse OFF (12-button Gamepad active)")
+        };
+    }
+
+    /// Switches SNES Mouse between Controller Port 1 (`0`) and Port 2 (`1`).
+    pub fn toggle_snes_mouse_port(&mut self) {
+        if !self.has_snes_mouse {
+            return;
+        }
+        self.snes_mouse_port = if self.snes_mouse_port == 0 { 1 } else { 0 };
+        if self.snes_mouse_mode {
+            if let Some(snes) = self.machine.as_any_mut().downcast_mut::<SnesMachine>() {
+                snes.set_mouse_port(Some(self.snes_mouse_port));
+            }
+        }
+        self.status_message = format!("SNES Mouse Port -> Port {}", self.snes_mouse_port + 1);
+    }
+
+    /// Translates terminal mouse motion and L/R button events into SNES Mouse deltas/buttons.
+    pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        if !self.has_snes_mouse || !self.snes_mouse_mode {
+            return;
+        }
+        match ev.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => {
+                if let Some((lx, ly)) = self.last_mouse_pos {
+                    let dx = (ev.column as i32 - lx as i32) * 4;
+                    let dy = (ev.row as i32 - ly as i32) * 8;
+                    self.mouse_delta_x = self
+                        .mouse_delta_x
+                        .saturating_add(dx.clamp(-127, 127) as i16);
+                    self.mouse_delta_y = self
+                        .mouse_delta_y
+                        .saturating_add(dy.clamp(-127, 127) as i16);
+                }
+                self.last_mouse_pos = Some((ev.column, ev.row));
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.mouse_button_hold[0] = 6;
+                self.last_mouse_pos = Some((ev.column, ev.row));
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.mouse_button_hold[1] = 6;
+                self.last_mouse_pos = Some((ev.column, ev.row));
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.mouse_button_hold[0] = 0;
+            }
+            MouseEventKind::Up(MouseButton::Right) => {
+                self.mouse_button_hold[1] = 0;
+            }
+            _ => {}
+        }
     }
 
     fn read_selected_region_all(&mut self) -> Vec<u8> {
@@ -609,11 +841,28 @@ impl TuiApp {
             }
             self.current_input.keyboard_matrix[row] = bits;
         }
+        if self.has_snes_mouse && self.snes_mouse_mode {
+            self.current_input.pointer_flags = pointer_flags::ACTIVE | pointer_flags::RELATIVE;
+            self.current_input.pointer_x = self.mouse_delta_x;
+            self.current_input.pointer_y = self.mouse_delta_y;
+            self.current_input.pointer_buttons = u8::from(self.mouse_button_hold[0] > 0)
+                | (u8::from(self.mouse_button_hold[1] > 0) << 1);
+            self.mouse_delta_x = 0;
+            self.mouse_delta_y = 0;
+        } else {
+            self.current_input.pointer_flags = 0;
+            self.current_input.pointer_x = 0;
+            self.current_input.pointer_y = 0;
+            self.current_input.pointer_buttons = 0;
+        }
         self.current_input
     }
 
     fn decay_button_holds(&mut self) {
         for rem in &mut self.button_hold_frames {
+            *rem = rem.saturating_sub(1);
+        }
+        for rem in &mut self.mouse_button_hold {
             *rem = rem.saturating_sub(1);
         }
         for cols in &mut self.key_hold_frames {
@@ -706,6 +955,49 @@ impl TuiApp {
         }
 
         let is_msx = self.machine.descriptor().id == SystemId::Msx;
+        let is_snes = self.machine.descriptor().id == SystemId::Snes;
+
+        // SNES-specific modifier / function shortcuts: CPU view (`F3`), Mouse mode (`F6`/`M`),
+        // Mouse port (`F11`), and BG1..BG4/OBJ layer toggles (`5..9` or `Alt+1..Alt+5`).
+        if is_snes {
+            if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
+                self.cycle_cpu_view();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(6) || key.code == KeyCode::Char('M') {
+                self.toggle_snes_mouse_mode();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.toggle_snes_mouse_port();
+                return Ok(());
+            }
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                match key.code {
+                    KeyCode::Char('1') => {
+                        self.toggle_snes_layer(snes_layer_mask::BG1);
+                        return Ok(());
+                    }
+                    KeyCode::Char('2') => {
+                        self.toggle_snes_layer(snes_layer_mask::BG2);
+                        return Ok(());
+                    }
+                    KeyCode::Char('3') => {
+                        self.toggle_snes_layer(snes_layer_mask::BG3);
+                        return Ok(());
+                    }
+                    KeyCode::Char('4') => {
+                        self.toggle_snes_layer(snes_layer_mask::BG4);
+                        return Ok(());
+                    }
+                    KeyCode::Char('5') => {
+                        self.toggle_snes_layer(snes_layer_mask::OBJ);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // MSX normal-mode modifier hotkeys: Cassette transport (Ctrl+R / Ctrl+F) and Floppy B swap (Shift+F8 / Alt+8).
         if is_msx && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -742,11 +1034,16 @@ impl TuiApp {
             KeyCode::Char('?') | KeyCode::F(1) => {
                 self.show_help = !self.show_help;
             }
-            // Panel visibility toggles (1..4)
+            // Panel visibility toggles (1..4) and SNES PPU layer toggles (5..9)
             KeyCode::Char('1') => self.toggle_panel(0),
             KeyCode::Char('2') => self.toggle_panel(1),
             KeyCode::Char('3') => self.toggle_panel(2),
             KeyCode::Char('4') => self.toggle_panel(3),
+            KeyCode::Char('5') if is_snes => self.toggle_snes_layer(snes_layer_mask::BG1),
+            KeyCode::Char('6') if is_snes => self.toggle_snes_layer(snes_layer_mask::BG2),
+            KeyCode::Char('7') if is_snes => self.toggle_snes_layer(snes_layer_mask::BG3),
+            KeyCode::Char('8') if is_snes => self.toggle_snes_layer(snes_layer_mask::BG4),
+            KeyCode::Char('9') if is_snes => self.toggle_snes_layer(snes_layer_mask::OBJ),
             // Execution controls: Space passes through to MSX Space on MSX, pauses on NES; `p`/F2 pause everywhere.
             KeyCode::Char(' ') => {
                 if is_msx {
@@ -870,36 +1167,96 @@ impl TuiApp {
                     self.ram_searcher.candidates().len()
                 );
             }
-            // Gamepad P1 controls (+ MSX cursor/Return matrix convenience in normal mode)
+            // Gamepad P1 controls (+ SNES 12-button & Mouse mode, + MSX cursor/Return convenience)
             KeyCode::Up => {
-                self.press_gamepad_bit(button_bits::UP.trailing_zeros() as usize);
-                if self.machine.descriptor().id == SystemId::Msx {
-                    self.press_msx_key(MsxKey::Up, false);
+                if is_snes && self.snes_mouse_mode {
+                    let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        2
+                    } else {
+                        8
+                    };
+                    self.mouse_delta_y = self.mouse_delta_y.saturating_sub(step);
+                } else {
+                    self.press_gamepad_bit(button_bits::UP.trailing_zeros() as usize);
+                    if is_msx {
+                        self.press_msx_key(MsxKey::Up, false);
+                    }
                 }
             }
             KeyCode::Down => {
-                self.press_gamepad_bit(button_bits::DOWN.trailing_zeros() as usize);
-                if self.machine.descriptor().id == SystemId::Msx {
-                    self.press_msx_key(MsxKey::Down, false);
+                if is_snes && self.snes_mouse_mode {
+                    let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        2
+                    } else {
+                        8
+                    };
+                    self.mouse_delta_y = self.mouse_delta_y.saturating_add(step);
+                } else {
+                    self.press_gamepad_bit(button_bits::DOWN.trailing_zeros() as usize);
+                    if is_msx {
+                        self.press_msx_key(MsxKey::Down, false);
+                    }
                 }
             }
             KeyCode::Left => {
-                self.press_gamepad_bit(button_bits::LEFT.trailing_zeros() as usize);
-                if self.machine.descriptor().id == SystemId::Msx {
-                    self.press_msx_key(MsxKey::Left, false);
+                if is_snes && self.snes_mouse_mode {
+                    let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        2
+                    } else {
+                        8
+                    };
+                    self.mouse_delta_x = self.mouse_delta_x.saturating_sub(step);
+                } else {
+                    self.press_gamepad_bit(button_bits::LEFT.trailing_zeros() as usize);
+                    if is_msx {
+                        self.press_msx_key(MsxKey::Left, false);
+                    }
                 }
             }
             KeyCode::Right => {
-                self.press_gamepad_bit(button_bits::RIGHT.trailing_zeros() as usize);
-                if self.machine.descriptor().id == SystemId::Msx {
-                    self.press_msx_key(MsxKey::Right, false);
+                if is_snes && self.snes_mouse_mode {
+                    let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        2
+                    } else {
+                        8
+                    };
+                    self.mouse_delta_x = self.mouse_delta_x.saturating_add(step);
+                } else {
+                    self.press_gamepad_bit(button_bits::RIGHT.trailing_zeros() as usize);
+                    if is_msx {
+                        self.press_msx_key(MsxKey::Right, false);
+                    }
                 }
             }
-            KeyCode::Char('z') => self.press_gamepad_bit(button_bits::A.trailing_zeros() as usize),
-            KeyCode::Char('x') => self.press_gamepad_bit(button_bits::B.trailing_zeros() as usize),
+            KeyCode::Char('z') => {
+                if is_snes && self.snes_mouse_mode {
+                    self.mouse_button_hold[0] = 6;
+                } else {
+                    self.press_gamepad_bit(button_bits::A.trailing_zeros() as usize);
+                }
+            }
+            KeyCode::Char('x') => {
+                if is_snes && self.snes_mouse_mode {
+                    self.mouse_button_hold[1] = 6;
+                } else {
+                    self.press_gamepad_bit(button_bits::B.trailing_zeros() as usize);
+                }
+            }
+            KeyCode::Char('a') if is_snes => {
+                self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
+            }
+            KeyCode::Char('d') if is_snes => {
+                self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
+            }
+            KeyCode::Char('w') if is_snes => {
+                self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
+            }
+            KeyCode::Char('e') if is_snes => {
+                self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
+            }
             KeyCode::Enter => {
                 self.press_gamepad_bit(button_bits::START.trailing_zeros() as usize);
-                if self.machine.descriptor().id == SystemId::Msx {
+                if is_msx {
                     self.press_msx_key(MsxKey::Return, false);
                 }
             }
@@ -950,10 +1307,7 @@ impl TuiApp {
             }
             PromptKind::AddCheatCode => {
                 let sys = self.machine.descriptor().id;
-                match self
-                    .cheats
-                    .parse_and_add(sys, format!("TUI Cheat ({input})"), input)
-                {
+                match add_cli_cheat(&mut self.cheats, sys, format!("TUI Cheat ({input})"), input) {
                     Ok(id) => {
                         self.machine.sync_cheats(self.cheats.table());
                         self.status_message = format!("Added & synced cheat #{id}: {input}");
@@ -968,8 +1322,22 @@ impl TuiApp {
                     .trim_start_matches("0x")
                     .trim_start_matches("0X")
                     .trim_start_matches('$');
-                if let Ok(addr) = u32::from_str_radix(cleaned, 16) {
-                    self.mem_scroll_offset = addr & !0xF;
+                if let Ok(raw_addr) = u32::from_str_radix(cleaned, 16) {
+                    let offset = self
+                        .inspector_cache
+                        .regions
+                        .get(self.selected_region_idx)
+                        .map(|r| {
+                            if raw_addr >= r.base_addr
+                                && raw_addr < r.base_addr.saturating_add(r.size)
+                            {
+                                raw_addr - r.base_addr
+                            } else {
+                                raw_addr
+                            }
+                        })
+                        .unwrap_or(raw_addr);
+                    self.mem_scroll_offset = offset & !0xF;
                     self.refresh_inspector_cache();
                     self.status_message =
                         format!("Memory view jumped to ${:04X}", self.mem_scroll_offset);
