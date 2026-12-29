@@ -182,6 +182,7 @@ export function createCalibrationForSystem(
       };
     case "pce":
     case "pc88":
+    case "pc98":
       return {
         ...base,
         parMode: "4:3",

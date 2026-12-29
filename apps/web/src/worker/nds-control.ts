@@ -91,9 +91,12 @@ export function mountLargeMediaDevice(
   writable = false,
 ): LargeMediaMountResult {
   blockStorage.mount(slotId, device);
-  const hostStreamed = Boolean(
-    core.mountHostMedia?.(slotId, name, slotId, device.byteLength, writable),
-  );
+  const hostStreamed =
+    core.descriptor.slug === "pc98" && typeof core.mountPc98HostMedia === "function"
+      ? core.mountPc98HostMedia(slotId, name, device.byteLength, (offset, out) =>
+          device.readSync(Number(offset), out),
+        )
+      : Boolean(core.mountHostMedia?.(slotId, name, slotId, device.byteLength, writable));
   let fullBytesLoaded = false;
   if (!hostStreamed) {
     const readLen =

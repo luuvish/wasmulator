@@ -29,6 +29,12 @@ import {
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
+  type Pc98CowStats,
+  type Pc98DiskSlotInfo,
+  type Pc98JitStats,
+  type Pc98MachineProfile,
+  type Pc98RuntimeConfig,
+  type Pc98SoundBoard,
   type PceHardwareProfile,
   type PcePadConfig,
   type PceRuntimeConfig,
@@ -91,6 +97,8 @@ export interface TelemetryFrameEvent {
   readonly videoHeight?: number;
   readonly interlacedField?: InterlaceField;
   readonly frame1TouchCapable?: boolean;
+  readonly pc98CowStats?: Pc98CowStats | null;
+  readonly pc98JitStats?: Pc98JitStats | null;
 }
 
 export interface WorkerReadyEvent {
@@ -112,6 +120,9 @@ export interface WorkerReadyEvent {
   readonly psxConfig?: PsxRuntimeConfig;
   readonly pceConfig?: PceRuntimeConfig;
   readonly pc88Config?: Pc88RuntimeConfig;
+  readonly pc98Config?: Pc98RuntimeConfig;
+  readonly pc98CowStats?: Pc98CowStats | null;
+  readonly pc98JitStats?: Pc98JitStats | null;
   readonly mdConfig?: MdRuntimeConfig;
   readonly smsConfig?: SmsRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
@@ -132,6 +143,16 @@ export interface Pc88ProfileUpdatedEvent {
   readonly profile: Pc88MachineProfile;
   readonly mode: Pc88BootMode;
   readonly scanlines200: boolean;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly rewindStats?: RewindStats;
+}
+
+export interface Pc98ProfileUpdatedEvent {
+  readonly profile: Pc98MachineProfile;
+  readonly soundBoard: Pc98SoundBoard;
+  readonly scanlines24k: boolean;
   readonly displayName: string;
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
@@ -188,6 +209,9 @@ export interface WorkerClientCallbacks {
   onMsxExpansionAudioUpdated?(config: MsxExpansionAudioConfig): void;
   onPc88ProfileUpdated?(ev: Pc88ProfileUpdatedEvent): void;
   onPc88DiskInfo?(info: Pc88DiskSlotInfo): void;
+  onPc98ProfileUpdated?(ev: Pc98ProfileUpdatedEvent): void;
+  onPc98DiskInfo?(info: Pc98DiskSlotInfo): void;
+  onPc98CowStats?(stats: Pc98CowStats): void;
   onSnesRegionUpdated?(ev: SnesRegionUpdatedEvent): void;
   onSnesVideoOptionsUpdated?(options: SnesVideoOptions): void;
   onSnesMousePortUpdated?(port: SnesMousePort): void;
@@ -492,6 +516,30 @@ export class EmulatorWorkerClient {
 
   selectPc88Disk(slotId: number, diskIndex: number): void {
     this.post({ type: "pc88-select-disk", slotId, diskIndex });
+  }
+
+  setPc98Profile(
+    profile: Pc98MachineProfile,
+    soundBoard: Pc98SoundBoard,
+    scanlines24k: boolean,
+  ): void {
+    this.post({ type: "set-pc98-profile", profile, soundBoard, scanlines24k });
+  }
+
+  selectPc98Disk(slotId: number, diskIndex: number): void {
+    this.post({ type: "pc98-select-disk", slotId, diskIndex });
+  }
+
+  importPc98CowOverlay(slotId: number, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "pc98-import-cow-overlay", slotId, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  resetPc98CowOverlay(slotId: number, imageName?: string): void {
+    this.post({ type: "pc98-reset-cow-overlay", slotId, imageName });
   }
 
   setSnesRegion(region: SnesRegion): void {
@@ -859,6 +907,9 @@ export class EmulatorWorkerClient {
           psxConfig: msg.psxConfig,
           pceConfig: msg.pceConfig,
           pc88Config: msg.pc88Config,
+          pc98Config: msg.pc98Config,
+          pc98CowStats: msg.pc98CowStats,
+          pc98JitStats: msg.pc98JitStats,
           mdConfig: msg.mdConfig,
           smsConfig: msg.smsConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
@@ -917,6 +968,8 @@ export class EmulatorWorkerClient {
           videoHeight: msg.videoHeight ?? msg.frameHeight,
           interlacedField: msg.frameInterlacedField,
           frame1TouchCapable: msg.frame1TouchCapable,
+          pc98CowStats: msg.pc98CowStats,
+          pc98JitStats: msg.pc98JitStats,
         });
         break;
       }
@@ -1027,6 +1080,29 @@ export class EmulatorWorkerClient {
 
       case "pc88-disk-info": {
         this.callbacks.onPc88DiskInfo?.(msg.info);
+        break;
+      }
+
+      case "pc98-profile-updated": {
+        this.callbacks.onPc98ProfileUpdated?.({
+          profile: msg.profile,
+          soundBoard: msg.soundBoard,
+          scanlines24k: msg.scanlines24k,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "pc98-disk-info": {
+        this.callbacks.onPc98DiskInfo?.(msg.info);
+        break;
+      }
+
+      case "pc98-cow-stats": {
+        this.callbacks.onPc98CowStats?.(msg.stats);
         break;
       }
 

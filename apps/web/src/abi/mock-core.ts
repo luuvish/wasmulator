@@ -17,14 +17,18 @@ import {
   createBlankPsxMemoryCard,
   createDefaultGbMbc3Rtc,
   createFormattedPceBram,
+  decodeWcovOverlay,
+  encodeWcovOverlay,
   inspectGbCartridgeHeader,
   inspectMdMediaHeader,
   inspectSmsMediaHeader,
   normalizePceBramBytes,
   packGbBatteryAndRtc,
+  PC98_COW_BLOCK_SIZE,
   unpackGbBatteryAndRtc,
   validateGbBootRomBytes,
   validatePc88FirmwareBytes,
+  validatePc98FirmwareBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
   validateSmsFirmwareBytes,
@@ -82,6 +86,7 @@ import {
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_PC88_RUNTIME_CONFIG,
+  DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
@@ -114,6 +119,15 @@ import {
   PC88_FPS_15KHZ,
   PC88_FPS_24KHZ,
   PC88_MEDIA_SLOT,
+  PC98_DISPLAY_HEIGHT_24K,
+  PC98_DISPLAY_HEIGHT_31K,
+  PC98_DISPLAY_MAX_HEIGHT,
+  PC98_DISPLAY_MAX_WIDTH,
+  PC98_DISPLAY_WIDTH,
+  PC98_FIRMWARE_SIZES,
+  PC98_FPS_24KHZ,
+  PC98_FPS_31KHZ,
+  PC98_MEDIA_SLOT,
   PCE_DISPLAY_MAX_HEIGHT,
   PCE_DISPLAY_MAX_WIDTH,
   PCE_FPS,
@@ -160,6 +174,13 @@ import {
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
+  type Pc98CowStats,
+  type Pc98DiskSlotInfo,
+  type Pc98HostMediaReadFn,
+  type Pc98JitStats,
+  type Pc98MachineProfile,
+  type Pc98RuntimeConfig,
+  type Pc98SoundBoard,
   type PceHardwareProfile,
   type PcePadConfig,
   type PceVideoOptions,
@@ -231,6 +252,18 @@ export function msxProfileDisplayName(profile: MsxMachineProfile): string {
 
 export function pc88ProfileDisplayName(profile: Pc88MachineProfile): string {
   return profile === "ma" ? "PC-8801MA" : "PC-8801mkII SR";
+}
+
+export function pc98ProfileDisplayName(profile: Pc98MachineProfile): string {
+  switch (profile) {
+    case "pc9801vm":
+      return "NEC PC-9801VM";
+    case "pc9801vx":
+      return "NEC PC-9801VX";
+    case "pc9821":
+    default:
+      return "NEC PC-9821";
+  }
 }
 
 export function smsProfileDisplayName(profile: SmsProfile): string {
@@ -1538,6 +1571,142 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 1,
       };
+    case "pc98":
+      return {
+        id: SystemId.Pc98,
+        slug: "pc98",
+        displayName: "NEC PC-9801 / PC-9821",
+        nativeFpsNum: PC98_FPS_24KHZ.num,
+        nativeFpsDen: PC98_FPS_24KHZ.den,
+        displays: [
+          {
+            id: 0,
+            label: "CRT",
+            maxWidth: PC98_DISPLAY_MAX_WIDTH,
+            maxHeight: PC98_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "PC-98 Keyboard",
+            device: {
+              kind: "keyboard-matrix",
+              rows: 16,
+              cols: 8,
+              layouts: ["intl", "jis"],
+            },
+          },
+          {
+            portId: 1,
+            label: "PC-98 Bus Mouse",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
+          },
+          {
+            portId: 2,
+            label: "Player 1 OPN Joypad",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"],
+              axes: [],
+            },
+          },
+          {
+            portId: 3,
+            label: "Player 2 OPN Joypad",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"],
+              axes: [],
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: PC98_MEDIA_SLOT.FDD0,
+            label: "Floppy Drive 1 (FDD0)",
+            extensions: [".fdi", ".d88", ".hdm", ".nfd", ".xdf", ".flp"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: PC98_MEDIA_SLOT.FDD1,
+            label: "Floppy Drive 2 (FDD1)",
+            extensions: [".fdi", ".d88", ".hdm", ".nfd", ".xdf", ".flp"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: PC98_MEDIA_SLOT.HDD0,
+            label: "Hard Disk 1 (HDD0 SASI/IDE)",
+            extensions: [".hdi", ".nhd", ".thd"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: PC98_MEDIA_SLOT.CDROM,
+            label: "CD-ROM Drive (PC-9821 IDE)",
+            extensions: [".cue", ".iso", ".chd"],
+            writable: false,
+            required: false,
+            hotSwappable: true,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "pc98-bios",
+            label: "PC-98 System BIOS ROM (96 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: PC98_FIRMWARE_SIZES.BIOS,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "pc98-font",
+            label: "PC-98 JIS Kanji Font ROM (256 KiB / 288 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: PC98_FIRMWARE_SIZES.FONT_288K,
+            category: "extension",
+          },
+          {
+            slotId: 2,
+            key: "pc98-sound",
+            label: "PC-9801-26K / 86 Sound BIOS ROM (16 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: PC98_FIRMWARE_SIZES.SOUND,
+            category: "bios",
+          },
+          {
+            slotId: 3,
+            key: "pc98-itf",
+            label: "PC-98 ITF Boot ROM (32 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: PC98_FIRMWARE_SIZES.ITF,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 4,
+      };
   }
 }
 
@@ -1627,6 +1796,14 @@ export class MockCore implements CoreInstance {
   private psxControllerMode: PsxControllerMode = "dualshock";
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
+  private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
+  private readonly pc98DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
+  private pc98HddMounted = false;
+  private pc98HddBaseSize = 0;
+  private pc98HddBaseBytes: Uint8Array | null = null;
+  private pc98HddHostReadFn: Pc98HostMediaReadFn | null = null;
+  private readonly pc98CowBlocks = new Map<number, Uint8Array>();
+  private pc98CowDirty = false;
   private psxDiscSwapCount = 0;
   private psxLeftAnalogX = 0;
   private psxLeftAnalogY = 0;
@@ -1685,6 +1862,9 @@ export class MockCore implements CoreInstance {
     } else if (slug === "sms") {
       this.width = SMS_DISPLAY_WIDTH;
       this.height = SMS_DISPLAY_HEIGHT;
+    } else if (slug === "pc98") {
+      this.width = PC98_DISPLAY_WIDTH;
+      this.height = PC98_DISPLAY_HEIGHT_24K;
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -1748,7 +1928,7 @@ export class MockCore implements CoreInstance {
     slotId: number,
     name: string,
     bytes: Uint8Array,
-    _totalSize?: number,
+    totalSize?: number,
     writable?: boolean,
   ): void {
     const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
@@ -1777,6 +1957,19 @@ export class MockCore implements CoreInstance {
     ) {
       const diskNames = parsePc88D88DiskNames(copy);
       this.pc88DiskSlots.set(slotId, { diskNames, currentDisk: 0 });
+    } else if (
+      this.descriptor.slug === "pc98" &&
+      (slotId === PC98_MEDIA_SLOT.FDD0 || slotId === PC98_MEDIA_SLOT.FDD1)
+    ) {
+      const diskNames = parsePc88D88DiskNames(copy);
+      this.pc98DiskSlots.set(slotId, { diskNames, currentDisk: 0 });
+    } else if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+      this.pc98HddMounted = true;
+      this.pc98HddBaseSize = totalSize ?? copy.byteLength;
+      this.pc98HddBaseBytes = copy;
+      this.pc98HddHostReadFn = null;
+      this.pc98CowBlocks.clear();
+      this.pc98CowDirty = false;
     }
 
     if (
@@ -1874,7 +2067,9 @@ export class MockCore implements CoreInstance {
         this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ copy[i]!) & 0xff;
       }
       this.mediaColorSeed = hash & 0x3f;
-      if (this.descriptor.slug !== "pc88") {
+      if (this.descriptor.slug !== "pc88" && this.descriptor.slug !== "pc98") {
+        this.reset("hard");
+      } else if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
         this.reset("hard");
       }
     }
@@ -1896,6 +2091,20 @@ export class MockCore implements CoreInstance {
       (slotId === PC88_MEDIA_SLOT.DRIVE_1 || slotId === PC88_MEDIA_SLOT.DRIVE_2)
     ) {
       this.pc88DiskSlots.delete(slotId);
+    }
+    if (
+      this.descriptor.slug === "pc98" &&
+      (slotId === PC98_MEDIA_SLOT.FDD0 || slotId === PC98_MEDIA_SLOT.FDD1)
+    ) {
+      this.pc98DiskSlots.delete(slotId);
+    }
+    if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+      this.pc98HddMounted = false;
+      this.pc98HddBaseSize = 0;
+      this.pc98HddBaseBytes = null;
+      this.pc98HddHostReadFn = null;
+      this.pc98CowBlocks.clear();
+      this.pc98CowDirty = false;
     }
     if (this.descriptor.slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) {
       this.pceBram = createFormattedPceBram();
@@ -1922,7 +2131,10 @@ export class MockCore implements CoreInstance {
       this.gbRtcState = null;
       this.gbMbc5RumbleActive = false;
     }
-    if ((slotId === 0 && this.descriptor.slug !== "pc88") || !slotDesc?.hotSwappable) {
+    if (
+      (slotId === 0 && this.descriptor.slug !== "pc88" && this.descriptor.slug !== "pc98") ||
+      !slotDesc?.hotSwappable
+    ) {
       this.mediaFingerprint.fill(0);
       this.mediaColorSeed = 0;
       this.reset("hard");
@@ -1954,6 +2166,11 @@ export class MockCore implements CoreInstance {
       const check = validateSmsFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid SMS/GG firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "pc98") {
+      const check = validatePc98FirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid PC-98 firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -2243,6 +2460,178 @@ export class MockCore implements CoreInstance {
     };
   }
 
+  setPc98Profile(
+    profile: Pc98MachineProfile,
+    soundBoard: Pc98SoundBoard,
+    scanlines24k: boolean,
+  ): void {
+    const normProfile: Pc98MachineProfile =
+      profile === "pc9801vm" || profile === "pc9801vx" ? profile : "pc9821";
+    const normSound: Pc98SoundBoard =
+      soundBoard === "26k" || soundBoard === "86" || soundBoard === "86-cs4231"
+        ? soundBoard
+        : "auto";
+    const normScanlines = Boolean(scanlines24k);
+    this.pc98Config = {
+      profile: normProfile,
+      soundBoard: normSound,
+      scanlines24k: normScanlines,
+    };
+    if (this.descriptor.slug === "pc98") {
+      const use31kPegc = normProfile === "pc9821" && !normScanlines;
+      const fps = use31kPegc ? PC98_FPS_31KHZ : PC98_FPS_24KHZ;
+      this.width = PC98_DISPLAY_WIDTH;
+      this.height = use31kPegc ? PC98_DISPLAY_HEIGHT_31K : PC98_DISPLAY_HEIGHT_24K;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: pc98ProfileDisplayName(normProfile),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+      this.renderPc98Screen(0, 0);
+    }
+  }
+
+  getPc98Config(): Pc98RuntimeConfig {
+    return { ...this.pc98Config };
+  }
+
+  getPc98DiskInfo(slotId: number): Pc98DiskSlotInfo | null {
+    if (this.descriptor.slug !== "pc98") return null;
+    if (slotId !== PC98_MEDIA_SLOT.FDD0 && slotId !== PC98_MEDIA_SLOT.FDD1) {
+      return null;
+    }
+    const entry = this.pc98DiskSlots.get(slotId);
+    if (!entry || entry.diskNames.length === 0) {
+      return { slotId, diskCount: 0, currentDisk: 0, diskNames: [] };
+    }
+    return {
+      slotId,
+      diskCount: entry.diskNames.length,
+      currentDisk: entry.currentDisk,
+      diskNames: [...entry.diskNames],
+    };
+  }
+
+  selectPc98Disk(slotId: number, diskIndex: number): Pc98DiskSlotInfo | null {
+    if (this.descriptor.slug !== "pc98") return null;
+    if (slotId !== PC98_MEDIA_SLOT.FDD0 && slotId !== PC98_MEDIA_SLOT.FDD1) {
+      return null;
+    }
+    const entry = this.pc98DiskSlots.get(slotId);
+    if (!entry || entry.diskNames.length === 0) {
+      return { slotId, diskCount: 0, currentDisk: 0, diskNames: [] };
+    }
+    entry.currentDisk = Math.max(0, Math.min(entry.diskNames.length - 1, diskIndex | 0));
+    return {
+      slotId,
+      diskCount: entry.diskNames.length,
+      currentDisk: entry.currentDisk,
+      diskNames: [...entry.diskNames],
+    };
+  }
+
+  mountPc98HostMedia(
+    slotId: number,
+    name: string,
+    sizeBytes: number,
+    readFn: Pc98HostMediaReadFn,
+  ): boolean {
+    if (this.descriptor.slug !== "pc98") return false;
+    const safeSize = Math.max(0, Math.floor(sizeBytes));
+    if (slotId === PC98_MEDIA_SLOT.HDD0) {
+      this.pc98HddMounted = true;
+      this.pc98HddBaseSize = safeSize;
+      this.pc98HddBaseBytes = null;
+      this.pc98HddHostReadFn = readFn;
+      this.pc98CowBlocks.clear();
+      this.pc98CowDirty = false;
+      this.mediaSlots.set(slotId, {
+        name,
+        bytes: new Uint8Array(0),
+        writable: true,
+        dirty: false,
+      });
+      const hdr = new Uint8Array(Math.min(512, safeSize));
+      if (hdr.byteLength > 0) {
+        readFn(BigInt(0), hdr);
+        this.mediaFingerprint.fill(0);
+        for (let i = 0; i < hdr.byteLength; i++) {
+          this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ hdr[i]!) & 0xff;
+        }
+      }
+      this.reset("hard");
+      return true;
+    }
+    if (slotId === PC98_MEDIA_SLOT.CDROM) {
+      this.mediaSlots.set(slotId, {
+        name,
+        bytes: new Uint8Array(0),
+        writable: false,
+        dirty: false,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  importCowOverlay(slotId: number, overlayBytes: Uint8Array): void {
+    if (this.descriptor.slug !== "pc98" || slotId !== PC98_MEDIA_SLOT.HDD0) return;
+    const decoded = decodeWcovOverlay(overlayBytes);
+    this.pc98CowBlocks.clear();
+    for (const [idx, block] of decoded.blocks.entries()) {
+      this.pc98CowBlocks.set(idx, block);
+    }
+    this.pc98CowDirty = false;
+  }
+
+  exportCowOverlay(slotId: number): Uint8Array | null {
+    if (this.descriptor.slug !== "pc98" || slotId !== PC98_MEDIA_SLOT.HDD0) return null;
+    if (!this.pc98HddMounted) return null;
+    return encodeWcovOverlay(this.pc98CowBlocks, PC98_COW_BLOCK_SIZE);
+  }
+
+  getPc98CowStats(): Pc98CowStats | null {
+    if (this.descriptor.slug !== "pc98") return null;
+    const dirtyBlocks = this.pc98CowBlocks.size;
+    return {
+      mounted: this.pc98HddMounted,
+      dirtyBlocks,
+      totalOverlayBytes:
+        dirtyBlocks > 0 ? 16 + dirtyBlocks * (4 + PC98_COW_BLOCK_SIZE) : 0,
+      baseSizeBytes: this.pc98HddBaseSize,
+    };
+  }
+
+  getPc98JitStats(): Pc98JitStats | null {
+    if (this.descriptor.slug !== "pc98") return null;
+    const enabled = this.pc98Config.profile === "pc9821";
+    return {
+      enabled,
+      blocksCompiled: enabled ? Math.min(512, 8 + (this.frameIndex >> 2)) : 0,
+      blocksExecuted: enabled ? this.frameIndex * 64 : 0,
+      smcInvalidations: 0,
+      bailouts: 0,
+    };
+  }
+
+  readPc98HddByte(offset: number): number {
+    if (!this.pc98HddMounted || offset < 0 || offset >= this.pc98HddBaseSize) return 0;
+    const blockIdx = Math.floor(offset / PC98_COW_BLOCK_SIZE);
+    const inBlock = offset % PC98_COW_BLOCK_SIZE;
+    const cowBlock = this.pc98CowBlocks.get(blockIdx);
+    if (cowBlock) return cowBlock[inBlock] ?? 0;
+    if (this.pc98HddBaseBytes && offset < this.pc98HddBaseBytes.byteLength) {
+      return this.pc98HddBaseBytes[offset] ?? 0;
+    }
+    if (this.pc98HddHostReadFn) {
+      const single = new Uint8Array(1);
+      const read = this.pc98HddHostReadFn(BigInt(offset), single);
+      return read > 0 ? (single[0] ?? 0) : 0;
+    }
+    return 0;
+  }
+
   swapPsxDisc(name: string, bytes: Uint8Array, totalSize?: number): void {
     this.psxDiscSwapCount++;
     const copy = new Uint8Array(bytes);
@@ -2467,6 +2856,9 @@ export class MockCore implements CoreInstance {
   }
 
   getMediaBytes(slotId: number): Uint8Array | null {
+    if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+      return this.exportCowOverlay(slotId);
+    }
     const slot = this.mediaSlots.get(slotId);
     if (slot) {
       return new Uint8Array(slot.bytes);
@@ -2490,6 +2882,36 @@ export class MockCore implements CoreInstance {
   }
 
   writeMediaSectorByte(slotId: number, offset: number, value: number): boolean {
+    if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+      if (!this.pc98HddMounted || offset < 0 || offset >= this.pc98HddBaseSize) {
+        return false;
+      }
+      const blockIdx = Math.floor(offset / PC98_COW_BLOCK_SIZE);
+      const inBlock = offset % PC98_COW_BLOCK_SIZE;
+      let block = this.pc98CowBlocks.get(blockIdx);
+      if (!block) {
+        block = new Uint8Array(PC98_COW_BLOCK_SIZE);
+        const blockBase = blockIdx * PC98_COW_BLOCK_SIZE;
+        if (this.pc98HddBaseBytes) {
+          const sliceEnd = Math.min(
+            this.pc98HddBaseBytes.byteLength,
+            blockBase + PC98_COW_BLOCK_SIZE,
+          );
+          if (blockBase < sliceEnd) {
+            block.set(this.pc98HddBaseBytes.subarray(blockBase, sliceEnd), 0);
+          }
+        } else if (this.pc98HddHostReadFn) {
+          const avail = Math.min(PC98_COW_BLOCK_SIZE, this.pc98HddBaseSize - blockBase);
+          if (avail > 0) {
+            this.pc98HddHostReadFn(BigInt(blockBase), block.subarray(0, avail));
+          }
+        }
+        this.pc98CowBlocks.set(blockIdx, block);
+      }
+      block[inBlock] = value & 0xff;
+      this.pc98CowDirty = true;
+      return true;
+    }
     const slot = this.mediaSlots.get(slotId);
     if (!slot || !slot.writable || offset < 0 || offset >= slot.bytes.byteLength) {
       return false;
@@ -2502,10 +2924,17 @@ export class MockCore implements CoreInstance {
   consumeDirtyMediaSlots(): number[] {
     const dirty: number[] = [];
     for (const [slotId, slot] of this.mediaSlots.entries()) {
+      if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+        continue;
+      }
       if (slot.writable && slot.dirty) {
         slot.dirty = false;
         dirty.push(slotId);
       }
+    }
+    if (this.descriptor.slug === "pc98" && this.pc98CowDirty) {
+      this.pc98CowDirty = false;
+      dirty.push(PC98_MEDIA_SLOT.HDD0);
     }
     return dirty;
   }
@@ -3015,6 +3444,8 @@ export class MockCore implements CoreInstance {
         );
       } else if (this.descriptor.slug === "pc88") {
         this.renderPc88Screen(p1);
+      } else if (this.descriptor.slug === "pc98") {
+        this.renderPc98Screen(p1, p2);
       } else if (this.descriptor.slug === "md") {
         this.renderMdScreen(
           this.mdLastEffectiveButtons[0],
@@ -3165,6 +3596,8 @@ export class MockCore implements CoreInstance {
       );
     } else if (this.descriptor.slug === "pc88") {
       this.renderPc88Screen(p1);
+    } else if (this.descriptor.slug === "pc98") {
+      this.renderPc98Screen(p1, p2);
     } else if (this.descriptor.slug === "md") {
       this.renderMdScreen(
         this.mdLastEffectiveButtons[0],
@@ -4611,5 +5044,169 @@ export class MockCore implements CoreInstance {
     cmd.pushBindVirtualRtt(0, 1);
     cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
     cmd.pushEndPass();
+  }
+
+  /**
+   * Renders a crisp NEC PC-9801 / PC-9821 preview surface:
+   * - 640x480 31.4 kHz PC-9821 PEGC 256-color gradient + Kanji block verification tiles
+   * - 640x400 24.8 kHz GDC/GRCG/EGC 16-color GRB444 palette + optional 24 kHz scanlines
+   * - Live 16x8 scan-code keyboard matrix indicators, 2P OPN Joypad sprites, Bus Mouse reticle,
+   *   and FDD0/FDD1/HDD0 CoW/CD-ROM telemetry strip.
+   */
+  private renderPc98Screen(p1Buttons: number, p2Buttons: number): void {
+    const w = this.width;
+    const h = this.height;
+    const isPegc480 = this.pc98Config.profile === "pc9821" && h >= PC98_DISPLAY_HEIGHT_31K;
+    const isVx = this.pc98Config.profile === "pc9801vx";
+    const bg: readonly [number, number, number] = isPegc480
+      ? [10, 18, 36]
+      : isVx
+        ? [12, 22, 32]
+        : [8, 16, 24];
+    const gridCol: readonly [number, number, number] = isPegc480 ? [28, 52, 92] : [22, 48, 66];
+    const accent: readonly [number, number, number] = isPegc480
+      ? [88, 180, 255]
+      : isVx
+        ? [96, 232, 160]
+        : [255, 200, 72];
+    const white: readonly [number, number, number] = [240, 246, 255];
+
+    const scroll = (this.frameIndex * 2) & 31;
+    const viewportTop = 52;
+    const viewportBottom = h - 56;
+
+    for (let y = 0; y < h; y++) {
+      const inViewport = y >= viewportTop && y < viewportBottom;
+      const isScanlineBlank = inViewport && this.pc98Config.scanlines24k && (y & 1) === 1;
+      for (let x = 0; x < w; x++) {
+        if (isScanlineBlank) {
+          this.setPixelRgb(x, y, 0, 0, 0);
+          continue;
+        }
+        if (y >= 10 && y < 42) {
+          if (isPegc480) {
+            // Smooth 256-color PC-9821 PEGC packed-pixel gradient swatch bar
+            const idx = Math.min(255, Math.floor((x * 256) / w));
+            const r = ((idx * 3) & 0xff);
+            const g = ((255 - idx + ((idx & 0x1f) << 3)) & 0xff);
+            const b = ((64 + (idx >>> 1)) & 0xff);
+            this.setPixelRgb(x, y, r, g, b);
+          } else {
+            // 16-color GDC/EGC GRB444 analog palette swatches
+            const idx = Math.min(15, Math.floor((x * 16) / w));
+            const r = ((idx & 2) !== 0 ? 180 : 30) + ((idx & 8) !== 0 ? 75 : 0);
+            const g = ((idx & 4) !== 0 ? 180 : 30) + ((idx & 8) !== 0 ? 75 : 0);
+            const b = ((idx & 1) !== 0 ? 180 : 30) + ((idx & 8) !== 0 ? 75 : 0);
+            this.setPixelRgb(x, y, Math.min(255, r), Math.min(255, g), Math.min(255, b));
+          }
+        } else if (y === viewportTop - 4 || y === viewportBottom + 4) {
+          this.setPixelRgb(x, y, white[0], white[1], white[2]);
+        } else if (inViewport) {
+          const gx = (x + scroll) & 31;
+          const gy = (y - viewportTop) & 31;
+          const c = gx === 0 || gy === 0 ? gridCol : bg;
+          this.setPixelRgb(x, y, c[0], c[1], c[2]);
+        } else {
+          this.setPixelRgb(x, y, bg[0], bg[1], bg[2]);
+        }
+      }
+    }
+
+    // Crisp 16x16 Kanji-style verification glyph tiles ("PC98" + JIS box glyph) in upper viewport
+    const tileY = viewportTop + 14;
+    const kanjiGlyph: readonly number[] = [
+      0x7ffe, 0x4002, 0x5ffa, 0x500a, 0x5ffa, 0x500a, 0x5ffa, 0x4002,
+      0x7ffe, 0x0180, 0x3ffc, 0x0180, 0x7ffe, 0x0180, 0x0180, 0x0180,
+    ];
+    for (let t = 0; t < 4; t++) {
+      const ox = 24 + t * 24;
+      for (let gy = 0; gy < 16; gy++) {
+        const bits = kanjiGlyph[gy]!;
+        for (let gx = 0; gx < 16; gx++) {
+          if ((bits & (0x8000 >>> gx)) !== 0) {
+            this.setPixelRgb(ox + gx, tileY + gy, accent[0], accent[1], accent[2]);
+          }
+        }
+      }
+    }
+
+    // Controllable P1 & P2 OPN Joypad sprites inside viewport
+    const vpSpan = Math.max(32, viewportBottom - viewportTop - 32);
+    const s1x = Math.max(16, Math.min(w - 16, this.p1X * 2));
+    const s1y = viewportTop + 16 + (this.p1Y % vpSpan);
+    const s1Color: readonly [number, number, number] =
+      (p1Buttons & PAD_BIT.A) !== 0
+        ? [255, 210, 64]
+        : (p1Buttons & PAD_BIT.B) !== 0
+          ? [255, 88, 96]
+          : accent;
+    this.drawRectRgb(s1x - 8, s1y - 8, 16, 16, s1Color, white);
+
+    const s2x = Math.max(16, Math.min(w - 16, this.p2X * 2));
+    const s2y = viewportTop + 16 + (this.p2Y % vpSpan);
+    const s2Color: readonly [number, number, number] =
+      (p2Buttons & PAD_BIT.A) !== 0
+        ? [120, 255, 160]
+        : (p2Buttons & PAD_BIT.B) !== 0
+          ? [240, 120, 255]
+          : [90, 210, 200];
+    this.drawRectRgb(s2x - 7, s2y - 7, 14, 14, s2Color, white);
+
+    // Re-apply 24 kHz odd scanline darkening when scanlines24k is active
+    if (this.pc98Config.scanlines24k) {
+      for (let y = viewportTop + 1; y < viewportBottom; y += 2) {
+        const rowOff = y * w * 4;
+        for (let x = 0; x < w; x++) {
+          const off = rowOff + x * 4;
+          this.rgba[off] = 0;
+          this.rgba[off + 1] = 0;
+          this.rgba[off + 2] = 0;
+          this.rgba[off + 3] = 255;
+        }
+      }
+    }
+
+    // Relative PC-98 Bus Mouse reticle
+    if (
+      this.mouseButtons !== 0 ||
+      (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0
+    ) {
+      const mx = Math.max(8, Math.min(w - 9, this.mouseX * 2));
+      const my = Math.max(viewportTop + 8, Math.min(viewportBottom - 9, this.mouseY * 2));
+      const mc: readonly [number, number, number] =
+        (this.mouseButtons & 1) !== 0
+          ? [255, 224, 64]
+          : (this.mouseButtons & 2) !== 0
+            ? [255, 96, 120]
+            : white;
+      this.drawRectRgb(mx - 6, my - 1, 13, 3, mc, mc);
+      this.drawRectRgb(mx - 1, my - 6, 3, 13, mc, mc);
+    }
+
+    // Bottom telemetry strip: 16x8 PC-98 scan-code matrix LEDs + 4 media slot LEDs (FDD0/FDD1/HDD0 CoW/CDROM)
+    const stripY = viewportBottom + 12;
+    for (let row = 0; row < 16; row++) {
+      const byte = this.decodedInput.keyboardMatrix[row] ?? 0;
+      const cellX = 16 + row * 24;
+      for (let col = 0; col < 8; col++) {
+        const pressed = (byte & (1 << col)) !== 0;
+        const c: readonly [number, number, number] = pressed ? accent : [32, 46, 68];
+        this.drawRectRgb(cellX + (col & 3) * 5, stripY + (col >> 2) * 10, 4, 8, c, c);
+      }
+    }
+    const slotStates: readonly [boolean, readonly [number, number, number]][] = [
+      [this.mediaSlots.has(PC98_MEDIA_SLOT.FDD0), [80, 220, 120]],
+      [this.mediaSlots.has(PC98_MEDIA_SLOT.FDD1), [80, 200, 240]],
+      [
+        this.pc98HddMounted,
+        this.pc98CowBlocks.size > 0 ? [255, 190, 64] : [120, 230, 160],
+      ],
+      [this.mediaSlots.has(PC98_MEDIA_SLOT.CDROM), [200, 140, 255]],
+    ];
+    for (let i = 0; i < slotStates.length; i++) {
+      const [mounted, activeCol] = slotStates[i]!;
+      const c: readonly [number, number, number] = mounted ? activeCol : [36, 44, 58];
+      this.drawRectRgb(420 + i * 50, stripY + 2, 40, 16, c, white);
+    }
   }
 }

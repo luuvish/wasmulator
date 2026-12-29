@@ -14,6 +14,7 @@ export const enum SystemId {
   Pc88 = 10,
   Md = 11,
   Sms = 12,
+  Pc98 = 14,
 }
 
 export type SystemSlug =
@@ -28,7 +29,8 @@ export type SystemSlug =
   | "pce"
   | "pc88"
   | "md"
-  | "sms";
+  | "sms"
+  | "pc98";
 
 export type ResetKind = "soft" | "hard";
 
@@ -509,6 +511,86 @@ export const DEFAULT_PC88_RUNTIME_CONFIG: Pc88RuntimeConfig = {
   mode: "v2",
   scanlines200: false,
 };
+
+export const PC98_DISPLAY_WIDTH = 640;
+export const PC98_DISPLAY_HEIGHT_24K = 400;
+export const PC98_DISPLAY_HEIGHT_31K = 480;
+export const PC98_DISPLAY_MAX_WIDTH = 640;
+export const PC98_DISPLAY_MAX_HEIGHT = 480;
+
+/** Native 24.8 kHz 640x400 mode refresh rate (`56.42 Hz`). */
+export const PC98_FPS_24KHZ = {
+  num: 56420,
+  den: 1000,
+} as const;
+
+/** Native 31.4 kHz PC-9821 640x480 PEGC mode refresh rate (`60.0 Hz`). */
+export const PC98_FPS_31KHZ = {
+  num: 60000,
+  den: 1000,
+} as const;
+
+export const PC98_MEDIA_SLOT = {
+  FDD0: 0,
+  FDD1: 1,
+  HDD0: 2,
+  CDROM: 3,
+} as const;
+
+export const PC98_FIRMWARE_KEYS = [
+  "pc98-bios",
+  "pc98-font",
+  "pc98-sound",
+  "pc98-itf",
+] as const;
+
+export const PC98_FIRMWARE_SIZES = {
+  BIOS: 98304, // 96 KiB
+  FONT_256K: 262144, // 256 KiB
+  FONT_288K: 294912, // 288 KiB
+  SOUND: 16384, // 16 KiB
+  ITF: 32768, // 32 KiB
+} as const;
+
+export type Pc98MachineProfile = "pc9801vm" | "pc9801vx" | "pc9821";
+
+export type Pc98SoundBoard = "auto" | "26k" | "86" | "86-cs4231";
+
+export interface Pc98RuntimeConfig {
+  readonly profile: Pc98MachineProfile;
+  readonly soundBoard: Pc98SoundBoard;
+  readonly scanlines24k: boolean;
+}
+
+export const DEFAULT_PC98_RUNTIME_CONFIG: Pc98RuntimeConfig = {
+  profile: "pc9821",
+  soundBoard: "auto",
+  scanlines24k: false,
+};
+
+export interface Pc98DiskSlotInfo {
+  readonly slotId: number;
+  readonly diskCount: number;
+  readonly currentDisk: number;
+  readonly diskNames: readonly string[];
+}
+
+export interface Pc98CowStats {
+  readonly mounted: boolean;
+  readonly dirtyBlocks: number;
+  readonly totalOverlayBytes: number;
+  readonly baseSizeBytes: number;
+}
+
+export interface Pc98JitStats {
+  readonly enabled: boolean;
+  readonly blocksCompiled: number;
+  readonly blocksExecuted: number;
+  readonly smcInvalidations: number;
+  readonly bailouts: number;
+}
+
+export type Pc98HostMediaReadFn = (offset: bigint, out: Uint8Array) => number;
 
 export const MD_DISPLAY_WIDTH = 320;
 export const MD_DISPLAY_HEIGHT = 224;
@@ -1007,6 +1089,24 @@ export interface CoreInstance {
   getPc88Config?(): Pc88RuntimeConfig;
   getPc88DiskInfo?(slotId: number): Pc88DiskSlotInfo | null;
   selectPc88Disk?(slotId: number, diskIndex: number): Pc88DiskSlotInfo | null;
+  setPc98Profile?(
+    profile: Pc98MachineProfile,
+    soundBoard: Pc98SoundBoard,
+    scanlines24k: boolean,
+  ): void;
+  getPc98Config?(): Pc98RuntimeConfig;
+  getPc98DiskInfo?(slotId: number): Pc98DiskSlotInfo | null;
+  selectPc98Disk?(slotId: number, diskIndex: number): Pc98DiskSlotInfo | null;
+  importCowOverlay?(slotId: number, overlayBytes: Uint8Array): void;
+  exportCowOverlay?(slotId: number): Uint8Array | null;
+  getPc98CowStats?(): Pc98CowStats | null;
+  getPc98JitStats?(): Pc98JitStats | null;
+  mountPc98HostMedia?(
+    slotId: number,
+    name: string,
+    sizeBytes: number,
+    readFn: Pc98HostMediaReadFn,
+  ): boolean;
   setMdRegion?(region: MdRegion): void;
   getMdRegion?(): MdRegion;
   setMdPadMode?(mode: MdPadMode): void;
@@ -1073,6 +1173,7 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "pc88",
   "md",
   "sms",
+  "pc98",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -1101,6 +1202,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "md";
     case SystemId.Sms:
       return "sms";
+    case SystemId.Pc98:
+      return "pc98";
   }
 }
 
@@ -1130,6 +1233,8 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Md;
     case "sms":
       return SystemId.Sms;
+    case "pc98":
+      return SystemId.Pc98;
   }
 }
 
@@ -1303,6 +1408,18 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   if (lower.endsWith(".sms") || lower.endsWith(".gg") || lower.endsWith(".sg")) {
     return "sms";
   }
+  if (
+    lower.endsWith(".fdi") ||
+    lower.endsWith(".hdm") ||
+    lower.endsWith(".nfd") ||
+    lower.endsWith(".xdf") ||
+    lower.endsWith(".flp") ||
+    lower.endsWith(".hdi") ||
+    lower.endsWith(".nhd") ||
+    lower.endsWith(".thd")
+  ) {
+    return "pc98";
+  }
   return null;
 }
 
@@ -1426,6 +1543,31 @@ export function detectMediaSlotForFilename(
       return SMS_MEDIA_SLOT.SAVE;
     }
     return SMS_MEDIA_SLOT.CARTRIDGE;
+  }
+  if (slug === "pc98") {
+    if (lower.endsWith(".hdi") || lower.endsWith(".nhd") || lower.endsWith(".thd")) {
+      return PC98_MEDIA_SLOT.HDD0;
+    }
+    if (lower.endsWith(".cue") || lower.endsWith(".iso") || lower.endsWith(".chd")) {
+      return PC98_MEDIA_SLOT.CDROM;
+    }
+    if (
+      lower.endsWith(".fdi") ||
+      lower.endsWith(".d88") ||
+      lower.endsWith(".hdm") ||
+      lower.endsWith(".nfd") ||
+      lower.endsWith(".xdf") ||
+      lower.endsWith(".flp")
+    ) {
+      if (
+        occupiedSlots?.has(PC98_MEDIA_SLOT.FDD0) &&
+        !occupiedSlots.has(PC98_MEDIA_SLOT.FDD1)
+      ) {
+        return PC98_MEDIA_SLOT.FDD1;
+      }
+      return PC98_MEDIA_SLOT.FDD0;
+    }
+    return PC98_MEDIA_SLOT.FDD0;
   }
   return 0;
 }

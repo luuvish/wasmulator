@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MIT
+// Pure NEC PC-9801 / PC-9821 worker protocol control dispatcher & sparse CoW OPFS HDD overlay
+// persistence helpers shared by emulator-worker.ts and Node unit tests.
+
+import {
+  DEFAULT_PC98_RUNTIME_CONFIG,
+  PC98_MEDIA_SLOT,
+  type CoreInstance,
+  type Pc98CowStats,
+  type Pc98DiskSlotInfo,
+  type Pc98JitStats,
+  type Pc98MachineProfile,
+  type Pc98RuntimeConfig,
+  type Pc98SoundBoard,
+} from "../abi/types.js";
+import { pc98CowOverlayKey, type OpfsStore } from "../storage/opfs-store.js";
+import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
+
+export type Pc98ControlMessage = Extract<
+  MainToWorkerMessage,
+  | { type: "set-pc98-profile" }
+  | { type: "pc98-select-disk" }
+  | { type: "pc98-import-cow-overlay" }
+  | { type: "pc98-reset-cow-overlay" }
+>;
+
+export interface Pc98ControlDispatchResult {
+  readonly response?: WorkerToMainMessage;
+  readonly clearRewind?: boolean;
+}
+
+export interface Pc98CowRestoreResult {
+  readonly restored: boolean;
+  readonly key: string;
+  readonly overlayBytes: number;
+  readonly stats: Pc98CowStats | null;
+}
+
+export interface Pc98CowFlushResult {
+  readonly flushed: boolean;
+  readonly readOnlyBlocked: boolean;
+  readonly key: string;
+  readonly bytesWritten: number;
+  readonly stats: Pc98CowStats | null;
+}
+
+export interface Pc98CowResetResult {
+  readonly reset: boolean;
+  readonly readOnlyBlocked: boolean;
+  readonly key: string;
+  readonly stats: Pc98CowStats | null;
+}
+
+export function normalizePc98RuntimeConfig(
+  config: Partial<Pc98RuntimeConfig> | null | undefined,
+): Pc98RuntimeConfig {
+  if (!config || typeof config !== "object") {
+    return { ...DEFAULT_PC98_RUNTIME_CONFIG };
+  }
+  const profile: Pc98MachineProfile =
+    config.profile === "pc9801vm" || config.profile === "pc9801vx"
+      ? config.profile
+      : "pc9821";
+  const soundBoard: Pc98SoundBoard =
+    config.soundBoard === "26k" ||
+    config.soundBoard === "86" ||
+    config.soundBoard === "86-cs4231"
+      ? config.soundBoard
+      : "auto";
+  const scanlines24k =
+    typeof config.scanlines24k === "boolean"
+      ? config.scanlines24k
+      : DEFAULT_PC98_RUNTIME_CONFIG.scanlines24k;
+  return { profile, soundBoard, scanlines24k };
+}
+
+export function getPc98RuntimeConfig(core: CoreInstance): Pc98RuntimeConfig | undefined {
+  if (core.descriptor.slug !== "pc98") {
+    return undefined;
+  }
+  return normalizePc98RuntimeConfig(core.getPc98Config?.());
+}
+
+/**
+ * Queries multi-disk `.d88` archive status for PC-98 Floppy Drive 1 (`0`) or Drive 2 (`1`).
+ */
+export function queryPc98DiskInfo(core: CoreInstance, slotId: number): Pc98DiskSlotInfo | null {
+  if (core.descriptor.slug !== "pc98") {
+    return null;
+  }
+  if (slotId !== PC98_MEDIA_SLOT.FDD0 && slotId !== PC98_MEDIA_SLOT.FDD1) {
+    return null;
+  }
+  return core.getPc98DiskInfo?.(slotId) ?? null;
+}
+
+/**
+ * Queries sparse Copy-on-Write HDD overlay telemetry for PC-98 Hard Disk 1 (`HDD0`, slot 2).
+ */
+export function queryPc98CowStats(core: CoreInstance): Pc98CowStats | null {
+  if (core.descriptor.slug !== "pc98") {
+    return null;
+  }
+  return core.getPc98CowStats?.() ?? null;
+}
+
+/**
+ * Queries Stage 2 dynamic WASM-JIT telemetry for PC-9821 (80386DX + x87) workloads.
+ */
+export function queryPc98JitStats(core: CoreInstance): Pc98JitStats | null {
+  if (core.descriptor.slug !== "pc98") {
+    return null;
+  }
+  return core.getPc98JitStats?.() ?? null;
+}
+
+/**
+ * Executes a PC-9801 / PC-9821 worker control message against a live `CoreInstance`
+ * (`WasmHybridCore` or `MockCore`) and returns the typed reply.
+ */
+export function dispatchPc98ControlMessage(
+  core: CoreInstance,
+  msg: Pc98ControlMessage,
+): Pc98ControlDispatchResult {
+  if (msg.type === "pc98-select-disk") {
+    const info =
+      core.selectPc98Disk?.(msg.slotId, msg.diskIndex) ?? queryPc98DiskInfo(core, msg.slotId);
+    return {
+      clearRewind: false,
+      ...(info ? { response: { type: "pc98-disk-info", info } } : {}),
+    };
+  }
+
+  if (msg.type === "pc98-import-cow-overlay") {
+    core.importCowOverlay?.(msg.slotId, msg.bytes);
+    const stats = queryPc98CowStats(core);
+    return {
+      clearRewind: true,
+      ...(stats ? { response: { type: "pc98-cow-stats", stats } } : {}),
+    };
+  }
+
+  if (msg.type === "pc98-reset-cow-overlay") {
+    core.importCowOverlay?.(msg.slotId, new Uint8Array(0));
+    const stats = queryPc98CowStats(core);
+    return {
+      clearRewind: true,
+      ...(stats ? { response: { type: "pc98-cow-stats", stats } } : {}),
+    };
+  }
+
+  const prev = normalizePc98RuntimeConfig(core.getPc98Config?.());
+  const next = normalizePc98RuntimeConfig({
+    profile: msg.profile,
+    soundBoard: msg.soundBoard,
+    scanlines24k: msg.scanlines24k,
+  });
+
+  core.setPc98Profile?.(next.profile, next.soundBoard, next.scanlines24k);
+  const updated = normalizePc98RuntimeConfig(core.getPc98Config?.() ?? next);
+  const hardwareChanged =
+    prev.profile !== updated.profile || prev.soundBoard !== updated.soundBoard;
+
+  return {
+    clearRewind: hardwareChanged,
+    response: {
+      type: "pc98-profile-updated",
+      profile: updated.profile,
+      soundBoard: updated.soundBoard,
+      scanlines24k: updated.scanlines24k,
+      displayName: core.descriptor.displayName,
+      nativeFpsNum: core.descriptor.nativeFpsNum,
+      nativeFpsDen: core.descriptor.nativeFpsDen,
+    },
+  };
+}
+
+/**
+ * Restores any previously persisted sparse `WCOV` Copy-on-Write HDD overlay from OPFS into
+ * the mounted PC-98 HDD slot (`slotId = 2`) without duplicating the immutable base HDD image.
+ */
+export async function restorePc98CowOverlayFromOpfs(
+  core: CoreInstance,
+  opfs: OpfsStore,
+  imageName: string,
+  slotId: number = PC98_MEDIA_SLOT.HDD0,
+): Promise<Pc98CowRestoreResult> {
+  const key = pc98CowOverlayKey(imageName);
+  const saved = await opfs.readCowOverlay(key);
+  if (saved && saved.byteLength > 0) {
+    core.importCowOverlay?.(slotId, saved);
+    return {
+      restored: true,
+      key,
+      overlayBytes: saved.byteLength,
+      stats: queryPc98CowStats(core),
+    };
+  }
+  return {
+    restored: false,
+    key,
+    overlayBytes: 0,
+    stats: queryPc98CowStats(core),
+  };
+}
+
+/**
+ * Flushes only the sparse `WCOV` dirty-block overlay for PC-98 HDD0 (`slotId = 2`) into OPFS,
+ * honoring multi-tab Read-Only lock conflict protection and avoiding full-HDD duplication.
+ */
+export async function flushPc98CowOverlayToOpfs(
+  core: CoreInstance,
+  opfs: OpfsStore,
+  imageName: string,
+  readOnlyConflict = false,
+  slotId: number = PC98_MEDIA_SLOT.HDD0,
+): Promise<Pc98CowFlushResult> {
+  const key = pc98CowOverlayKey(imageName);
+  if (readOnlyConflict) {
+    return {
+      flushed: false,
+      readOnlyBlocked: true,
+      key,
+      bytesWritten: 0,
+      stats: queryPc98CowStats(core),
+    };
+  }
+  const overlayBytes = core.exportCowOverlay?.(slotId) ?? null;
+  if (!overlayBytes || overlayBytes.byteLength === 0) {
+    return {
+      flushed: false,
+      readOnlyBlocked: false,
+      key,
+      bytesWritten: 0,
+      stats: queryPc98CowStats(core),
+    };
+  }
+  await opfs.writeCowOverlay(key, overlayBytes);
+  return {
+    flushed: true,
+    readOnlyBlocked: false,
+    key,
+    bytesWritten: overlayBytes.byteLength,
+    stats: queryPc98CowStats(core),
+  };
+}
+
+/**
+ * Resets the mounted PC-98 HDD0 CoW overlay back to the clean base disk image and removes
+ * its persisted sparse `WCOV` file from OPFS.
+ */
+export async function resetPc98CowOverlayInOpfs(
+  core: CoreInstance,
+  opfs: OpfsStore,
+  imageName: string,
+  readOnlyConflict = false,
+  slotId: number = PC98_MEDIA_SLOT.HDD0,
+): Promise<Pc98CowResetResult> {
+  const key = pc98CowOverlayKey(imageName);
+  if (readOnlyConflict) {
+    return {
+      reset: false,
+      readOnlyBlocked: true,
+      key,
+      stats: queryPc98CowStats(core),
+    };
+  }
+  core.importCowOverlay?.(slotId, new Uint8Array(0));
+  await opfs.deleteCowOverlay(key);
+  return {
+    reset: true,
+    readOnlyBlocked: false,
+    key,
+    stats: queryPc98CowStats(core),
+  };
+}

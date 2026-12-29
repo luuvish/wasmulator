@@ -12,6 +12,7 @@ import {
   MSX_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
+  PC98_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
   SMS_MEDIA_SLOT,
@@ -28,6 +29,11 @@ import {
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
+  type Pc98CowStats,
+  type Pc98JitStats,
+  type Pc98MachineProfile,
+  type Pc98RuntimeConfig,
+  type Pc98SoundBoard,
   type PceHardwareProfile,
   type PsxControllerMode,
   type PsxRegion,
@@ -38,17 +44,20 @@ import {
 import type { FlushStatus } from "../../storage/debounced-flush.js";
 import {
   classifyFirmwareSlotStatus,
-  getPc88FirmwareSlotHint,
   type OpfsQuotaInfo,
   type StoredFileMeta,
   type VirtualMs0Snapshot,
 } from "../../storage/opfs-store.js";
+import { getFirmwareSlotSizeHint } from "../firmware-registry.js";
 import {
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatPc88FirmwareStatus,
   formatPc88SubDiskOptionLabel,
+  formatPc98CowStatsSummary,
+  formatPc98FirmwareStatus,
+  formatPc98SubDiskOptionLabel,
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
@@ -89,6 +98,9 @@ export interface StoragePanelState {
   psxControllerMode?: PsxControllerMode | null;
   pceProfile?: PceHardwareProfile | null;
   pc88Config?: Pc88RuntimeConfig | null;
+  pc98Config?: Pc98RuntimeConfig | null;
+  pc98CowStats?: Pc98CowStats | null;
+  pc98JitStats?: Pc98JitStats | null;
   mdRegion?: MdRegion | null;
   smsProfile?: SmsProfile | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
@@ -134,6 +146,9 @@ export class WmulStoragePanelElement extends HTMLElement {
     psxControllerMode: null,
     pceProfile: null,
     pc88Config: null,
+    pc98Config: null,
+    pc98CowStats: null,
+    pc98JitStats: null,
     mdRegion: null,
     smsProfile: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
@@ -166,6 +181,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isPsx = this.state.systemSlug === "psx";
     const isPce = this.state.systemSlug === "pce";
     const isPc88 = this.state.systemSlug === "pc88";
+    const isPc98 = this.state.systemSlug === "pc98";
     const isMd = this.state.systemSlug === "md";
     const isSms = this.state.systemSlug === "sms";
     const snesDspStatus = isSnes
@@ -194,6 +210,9 @@ export class WmulStoragePanelElement extends HTMLElement {
           this.state.installedFirmwareKeys,
           this.state.installedFirmwareSizes,
         )
+      : null;
+    const pc98FwStatus = isPc98
+      ? formatPc98FirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const smsFwStatus = isSms
       ? formatSmsFirmwareStatus(this.state.installedFirmwareKeys)
@@ -474,6 +493,50 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const pc98ProfileVal = this.state.pc98Config?.profile ?? "pc9821";
+    const pc98SoundVal = this.state.pc98Config?.soundBoard ?? "auto";
+    const pc98ScanVal = Boolean(this.state.pc98Config?.scanlines24k);
+    const pc98Jit = this.state.pc98JitStats;
+    const pc98ConfigHtml =
+      isPc98 && pc98FwStatus
+        ? `
+          <div class="wmul-port-card" data-el="pc98-config-card">
+            <h4>PC-9801 / PC-9821 Machine Profile, Audio &amp; HLE BIOS</h4>
+            <div class="wmul-field">
+              <label for="wmul-pc98-storage-profile">Hardware Profile</label>
+              <select id="wmul-pc98-storage-profile" class="wmul-select" data-el="pc98-storage-profile">
+                <option value="pc9801vm" ${pc98ProfileVal === "pc9801vm" ? "selected" : ""}>PC-9801VM (NEC V30 · 26K OPN)</option>
+                <option value="pc9801vx" ${pc98ProfileVal === "pc9801vx" ? "selected" : ""}>PC-9801VX (80286 · 86 OPNA + EGC)</option>
+                <option value="pc9821" ${pc98ProfileVal === "pc9821" ? "selected" : ""}>PC-9821 (80386DX + x87 · PEGC + JIT)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-pc98-storage-sound">Sound Board</label>
+              <select id="wmul-pc98-storage-sound" class="wmul-select" data-el="pc98-storage-sound">
+                <option value="auto" ${pc98SoundVal === "auto" ? "selected" : ""}>Auto (Profile Default)</option>
+                <option value="26k" ${pc98SoundVal === "26k" ? "selected" : ""}>PC-9801-26K (YM2203 OPN)</option>
+                <option value="86" ${pc98SoundVal === "86" ? "selected" : ""}>PC-9801-86 (YM2608 OPNA + PCM FIFO)</option>
+                <option value="86-cs4231" ${pc98SoundVal === "86-cs4231" ? "selected" : ""}>PC-9801-86 + CS4231 WSS (PC-9821)</option>
+              </select>
+            </div>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="pc98-storage-scanlines24k" ${pc98ScanVal ? "checked" : ""} />
+              <span>24 kHz Scanlines (400-Line CRT Effect)</span>
+            </label>
+            <div class="wmul-hle-badge wmul-hle-badge--${pc98FwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="pc98-hle-badge" role="status">
+              ${escapeHtml(pc98FwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(pc98FwStatus.noticeText)}</p>
+            <p class="wmul-hint">HDD0 (<code>.hdi</code>/<code>.nhd</code>/<code>.thd</code>) streams &gt;64 MiB via Worker <code>FileReaderSync</code> with sparse <code>WCOV</code> Copy-on-Write OPFS overlays (zero full-HDD duplication).</p>
+            ${
+              pc98Jit
+                ? `<p class="wmul-hint" data-el="pc98-jit-telemetry">Stage 2 JIT: <strong>${pc98Jit.enabled ? "Active" : "Idle"}</strong> · ${pc98Jit.blocksCompiled} compiled · ${pc98Jit.blocksExecuted} exec · ${pc98Jit.smcInvalidations} SMC</p>`
+                : ""
+            }
+          </div>
+        `
+        : "";
+
     const mdRegionVal = this.state.mdRegion ?? "auto";
     const mdConfigHtml = isMd
       ? `
@@ -531,7 +594,8 @@ export class WmulStoragePanelElement extends HTMLElement {
             .map((slot) => {
               const mounted = this.state.mountedMediaBySlot.get(slot.slotId);
               const accept = slot.extensions.join(",");
-              const exportExt = slot.extensions[0] ?? ".bin";
+              const isPc98HddSlot = isPc98 && slot.slotId === PC98_MEDIA_SLOT.HDD0;
+              const exportExt = isPc98HddSlot ? ".wcov" : (slot.extensions[0] ?? ".bin");
               const loadLabel = mounted ? (slot.hotSwappable ? "Swap" : "Replace") : "Load";
               const canExportSlot =
                 slot.writable &&
@@ -599,6 +663,9 @@ export class WmulStoragePanelElement extends HTMLElement {
               const isPc88FloppySlot =
                 isPc88 &&
                 (slot.slotId === PC88_MEDIA_SLOT.DRIVE_1 || slot.slotId === PC88_MEDIA_SLOT.DRIVE_2);
+              const isPc98FloppySlot =
+                isPc98 &&
+                (slot.slotId === PC98_MEDIA_SLOT.FDD0 || slot.slotId === PC98_MEDIA_SLOT.FDD1);
               const diskCount = mounted?.diskCount ?? 0;
               const currentDisk = mounted?.currentDisk ?? 0;
               const diskNames = mounted?.diskNames ?? [];
@@ -619,6 +686,45 @@ export class WmulStoragePanelElement extends HTMLElement {
                           return `<option value="${idx}" ${idx === currentDisk ? "selected" : ""}>${escapeHtml(label)}</option>`;
                         }).join("")}
                       </select>
+                    </div>
+                  `
+                  : "";
+
+              const pc98DiskSelector =
+                isPc98FloppySlot && mounted && diskCount > 1
+                  ? `
+                    <div class="wmul-cas-bar" data-el="pc98-disk-selector" data-pc98-disk-slot="${slot.slotId}">
+                      <span class="wmul-hint">
+                        Multi-Disk Archive <strong>${currentDisk + 1} / ${diskCount}</strong>
+                      </span>
+                      <select
+                        class="wmul-select"
+                        data-pc98-select-disk="${slot.slotId}"
+                        aria-label="${escapeHtml(slot.label)} Sub-Disk"
+                      >
+                        ${Array.from({ length: diskCount }, (_, idx) => {
+                          const label = formatPc98SubDiskOptionLabel(idx, diskNames[idx]);
+                          return `<option value="${idx}" ${idx === currentDisk ? "selected" : ""}>${escapeHtml(label)}</option>`;
+                        }).join("")}
+                      </select>
+                    </div>
+                  `
+                  : "";
+
+              const pc98CowBar =
+                isPc98HddSlot && mounted
+                  ? `
+                    <div class="wmul-cas-bar" data-el="pc98-cow-bar">
+                      <span class="wmul-hint" data-el="pc98-cow-summary">
+                        CoW Overlay: <strong>${escapeHtml(formatPc98CowStatsSummary(this.state.pc98CowStats))}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        class="wmul-btn wmul-btn--danger"
+                        data-el="pc98-reset-cow-overlay"
+                        title="Discard sparse CoW OPFS overlay and revert HDD0 to clean base image"
+                        ${this.state.readOnlyConflict ? "disabled" : ""}
+                      >Reset CoW Overlay</button>
                     </div>
                   `
                   : "";
@@ -648,6 +754,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                     </div>
                   </div>
                   ${pc88DiskSelector}
+                  ${pc98DiskSelector}
+                  ${pc98CowBar}
                   ${casControls}
                 </div>
               `;
@@ -771,6 +879,16 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const pc98FwNoticeHtml =
+      isPc98 && pc98FwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${pc98FwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="pc98-fw-hle-notice" role="status">
+            ${escapeHtml(pc98FwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(pc98FwStatus.noticeText)}</p>
+        `
+        : "";
+
     const smsFwNoticeHtml =
       isSms && smsFwStatus
         ? `
@@ -788,9 +906,9 @@ export class WmulStoragePanelElement extends HTMLElement {
               const installed = this.state.installedFirmwareKeys.has(fw.key);
               const size = this.state.installedFirmwareSizes.get(fw.key);
               const status = classifyFirmwareSlotStatus(fw, installed);
-              const pc88Hint = isPc88 ? getPc88FirmwareSlotHint(fw.key) : undefined;
-              const expectedHint = pc88Hint
-                ? ` · ${pc88Hint}`
+              const sizeHint = getFirmwareSlotSizeHint(this.state.systemSlug, fw.key);
+              const expectedHint = sizeHint
+                ? ` · ${sizeHint}`
                 : fw.expectedSizeBytes
                   ? ` · ${fmtBytes(fw.expectedSizeBytes)}`
                   : "";
@@ -828,6 +946,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${psxConfigHtml}
         ${pceConfigHtml}
         ${pc88ConfigHtml}
+        ${pc98ConfigHtml}
         ${mdConfigHtml}
         ${smsConfigHtml}
 
@@ -868,6 +987,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${psxFwNoticeHtml}
         ${pceFwNoticeHtml}
         ${pc88FwNoticeHtml}
+        ${pc98FwNoticeHtml}
         ${smsFwNoticeHtml}
         ${biosHtml}
       </section>
@@ -943,6 +1063,21 @@ export class WmulStoragePanelElement extends HTMLElement {
     pc88ProfSel?.addEventListener("change", emitPc88StorageProfile);
     pc88ModeSel?.addEventListener("change", emitPc88StorageProfile);
 
+    const pc98ProfSel = this.querySelector<HTMLSelectElement>('[data-el="pc98-storage-profile"]');
+    const pc98SoundSel = this.querySelector<HTMLSelectElement>('[data-el="pc98-storage-sound"]');
+    const pc98ScanCb = this.querySelector<HTMLInputElement>('[data-el="pc98-storage-scanlines24k"]');
+    const emitPc98StorageProfile = (): void => {
+      if (!pc98ProfSel || !pc98SoundSel) return;
+      this.emit("wmul:pc98-profile-change", {
+        profile: pc98ProfSel.value as Pc98MachineProfile,
+        soundBoard: pc98SoundSel.value as Pc98SoundBoard,
+        scanlines24k: pc98ScanCb ? pc98ScanCb.checked : Boolean(this.state.pc98Config?.scanlines24k),
+      });
+    };
+    pc98ProfSel?.addEventListener("change", emitPc98StorageProfile);
+    pc98SoundSel?.addEventListener("change", emitPc98StorageProfile);
+    pc98ScanCb?.addEventListener("change", emitPc98StorageProfile);
+
     this.querySelector<HTMLSelectElement>('[data-el="md-storage-region"]')?.addEventListener("change", (ev) => {
       const region = (ev.target as HTMLSelectElement).value as MdRegion;
       this.emit("wmul:md-region-change", { region });
@@ -1009,6 +1144,20 @@ export class WmulStoragePanelElement extends HTMLElement {
           this.emit("wmul:pc88-select-disk", { slotId, diskIndex });
         }
       });
+    });
+
+    this.querySelectorAll<HTMLSelectElement>("[data-pc98-select-disk]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const slotId = Number(sel.dataset.pc98SelectDisk);
+        const diskIndex = Number(sel.value);
+        if (!Number.isNaN(slotId) && !Number.isNaN(diskIndex)) {
+          this.emit("wmul:pc98-select-disk", { slotId, diskIndex });
+        }
+      });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="pc98-reset-cow-overlay"]')?.addEventListener("click", () => {
+      this.emit("wmul:pc98-reset-cow-overlay", { slotId: PC98_MEDIA_SLOT.HDD0 });
     });
 
     this.querySelectorAll<HTMLButtonElement>("[data-cas-action]").forEach((btn) => {

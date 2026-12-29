@@ -7,6 +7,7 @@ import {
   GB_BOOT_ROM_SIZE_BYTES,
   GB_MBC3_RTC_BYTES,
   GBC_BOOT_ROM_SIZE_BYTES,
+  PC98_FIRMWARE_SIZES,
   PCE_BRAM_SIZE_BYTES,
   PSX_BIOS_SIZE_BYTES,
   PSX_MEMORY_CARD_SIZE_BYTES,
@@ -56,6 +57,7 @@ export interface StoredFileMeta {
 export type OpfsNamespace =
   | "saves"
   | "floppies"
+  | "cow"
   | "states"
   | "bios"
   | "firmware"
@@ -398,6 +400,22 @@ export class OpfsStore {
 
   async listFloppyImages(): Promise<StoredFileMeta[]> {
     return this.listEntries("floppies");
+  }
+
+  async writeCowOverlay(key: string, bytes: Uint8Array): Promise<void> {
+    await this.writeBytes("cow", key, bytes);
+  }
+
+  async readCowOverlay(key: string): Promise<Uint8Array | null> {
+    return this.readBytes("cow", key);
+  }
+
+  async deleteCowOverlay(key: string): Promise<void> {
+    await this.deleteEntry("cow", key);
+  }
+
+  async listCowOverlays(): Promise<StoredFileMeta[]> {
+    return this.listEntries("cow");
   }
 
   async saveJson<T>(key: string, value: T): Promise<void> {
@@ -1664,4 +1682,168 @@ export function inspectSmsMediaHeader(
   }
 
   return { format, hasTmrSegaHeader, hasCopierHeader, suggestedProfile };
+}
+
+export const PC98_COW_BLOCK_SIZE = 4096;
+export const PC98_WCOV_MAGIC = "WCOV";
+
+/**
+ * Deterministic OPFS key for a PC-9801 / PC-9821 sparse HDD Copy-on-Write (`WCOV`) overlay.
+ * Only dirty 4 KiB sectors are stored here — never the immutable base `.hdi`/`.nhd`/`.thd` image.
+ */
+export function pc98CowOverlayKey(imageName: string): string {
+  return `pc98-hdd0-${sanitizeSegment(imageName)}.wcov`;
+}
+
+/**
+ * Returns whether a byte buffer starts with the 4-byte `"WCOV"` sparse CoW overlay magic.
+ */
+export function isValidWcovOverlay(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 16 &&
+    bytes[0] === 0x57 &&
+    bytes[1] === 0x43 &&
+    bytes[2] === 0x4f &&
+    bytes[3] === 0x56
+  );
+}
+
+/**
+ * Encodes sparse modified 4 KiB HDD blocks into a deterministic little-endian `WCOV` binary
+ * payload (`16B` header + sorted `(u32 blockIndex, [u8; blockSize])` entries).
+ */
+export function encodeWcovOverlay(
+  blocks: ReadonlyMap<number, Uint8Array>,
+  blockSize = PC98_COW_BLOCK_SIZE,
+): Uint8Array {
+  const safeBlockSize = Math.max(512, blockSize | 0);
+  const indices = Array.from(blocks.keys()).sort((a, b) => a - b);
+  const entryStride = 4 + safeBlockSize;
+  const out = new Uint8Array(16 + indices.length * entryStride);
+  out[0] = 0x57; // 'W'
+  out[1] = 0x43; // 'C'
+  out[2] = 0x4f; // 'O'
+  out[3] = 0x56; // 'V'
+  const view = new DataView(out.buffer);
+  view.setUint32(4, 1, true); // version = 1
+  view.setUint32(8, safeBlockSize, true);
+  view.setUint32(12, indices.length >>> 0, true);
+  let pos = 16;
+  for (const idx of indices) {
+    view.setUint32(pos, idx >>> 0, true);
+    pos += 4;
+    const data = blocks.get(idx);
+    if (data) {
+      out.set(data.subarray(0, safeBlockSize), pos);
+    }
+    pos += safeBlockSize;
+  }
+  return out;
+}
+
+/**
+ * Decodes a sparse `WCOV` binary payload back into its block map (`blockIndex -> Uint8Array`).
+ * An empty (`0`-byte) buffer decodes cleanly to an empty block map (reset overlay).
+ */
+export function decodeWcovOverlay(bytes: Uint8Array): {
+  readonly blockSize: number;
+  readonly blocks: Map<number, Uint8Array>;
+} {
+  const blocks = new Map<number, Uint8Array>();
+  if (bytes.byteLength === 0) {
+    return { blockSize: PC98_COW_BLOCK_SIZE, blocks };
+  }
+  if (!isValidWcovOverlay(bytes)) {
+    throw new Error("Invalid WCOV CoW overlay header (expected 'WCOV' magic).");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = view.getUint32(4, true);
+  if (version !== 1) {
+    throw new Error(`Unsupported WCOV CoW overlay version (${version}).`);
+  }
+  const blockSize = view.getUint32(8, true);
+  const count = view.getUint32(12, true);
+  if (blockSize < 512 || blockSize > 65536) {
+    throw new Error(`Invalid WCOV block size (${blockSize} B).`);
+  }
+  const entryStride = 4 + blockSize;
+  if (16 + count * entryStride > bytes.byteLength) {
+    throw new Error("Truncated WCOV CoW overlay payload.");
+  }
+  let pos = 16;
+  for (let i = 0; i < count; i++) {
+    const idx = view.getUint32(pos, true);
+    pos += 4;
+    blocks.set(idx, new Uint8Array(bytes.subarray(pos, pos + blockSize)));
+    pos += blockSize;
+  }
+  return { blockSize, blocks };
+}
+
+/**
+ * Returns a concise clean-room size hint for NEC PC-9801 / PC-9821 optional BYO firmware slots.
+ */
+export function getPc98FirmwareSlotHint(slotKey: string): string | undefined {
+  switch (slotKey) {
+    case "pc98-bios":
+      return "96 KiB ($E8000–$FFFFF)";
+    case "pc98-font":
+      return "256 KiB or 288 KiB (ANK + JIS Kanji)";
+    case "pc98-sound":
+      return "16 KiB ($CC000–$CFFFF)";
+    case "pc98-itf":
+      return "32 KiB (ITF Boot ROM)";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Validates optional local BYO NEC PC-9801 / PC-9821 ROM image sizes across all 4 locked slots:
+ * - `pc98-bios`: 96 KiB (`98,304` B)
+ * - `pc98-font`: 256 KiB (`262,144` B) or 288 KiB (`294,912` B)
+ * - `pc98-sound`: 16 KiB (`16,384` B)
+ * - `pc98-itf`: 32 KiB (`32,768` B)
+ */
+export function validatePc98FirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  const len = bytes.byteLength;
+  switch (slotKey) {
+    case "pc98-bios":
+      if (len !== PC98_FIRMWARE_SIZES.BIOS) {
+        return {
+          ok: false,
+          error: `Invalid PC-98 System BIOS ROM size (${len} B). Expected exactly ${PC98_FIRMWARE_SIZES.BIOS} B (96 KiB).`,
+        };
+      }
+      return { ok: true };
+    case "pc98-font":
+      if (len !== PC98_FIRMWARE_SIZES.FONT_256K && len !== PC98_FIRMWARE_SIZES.FONT_288K) {
+        return {
+          ok: false,
+          error: `Invalid PC-98 JIS Font ROM size (${len} B). Expected ${PC98_FIRMWARE_SIZES.FONT_256K} B (256 KiB) or ${PC98_FIRMWARE_SIZES.FONT_288K} B (288 KiB).`,
+        };
+      }
+      return { ok: true };
+    case "pc98-sound":
+      if (len !== PC98_FIRMWARE_SIZES.SOUND) {
+        return {
+          ok: false,
+          error: `Invalid PC-98 Sound BIOS ROM size (${len} B). Expected exactly ${PC98_FIRMWARE_SIZES.SOUND} B (16 KiB).`,
+        };
+      }
+      return { ok: true };
+    case "pc98-itf":
+      if (len !== PC98_FIRMWARE_SIZES.ITF) {
+        return {
+          ok: false,
+          error: `Invalid PC-98 ITF ROM size (${len} B). Expected exactly ${PC98_FIRMWARE_SIZES.ITF} B (32 KiB).`,
+        };
+      }
+      return { ok: true };
+    default:
+      return { ok: true };
+  }
 }
