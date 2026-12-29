@@ -117,8 +117,20 @@ impl CartridgeHeader {
             0x08 => (MbcKind::RomOnly, true, false, false, false),
             0x09 => (MbcKind::RomOnly, true, true, false, false),
 
-            0x01 => (MbcKind::Mbc1 { multicart: false }, false, false, false, false),
-            0x02 => (MbcKind::Mbc1 { multicart: false }, true, false, false, false),
+            0x01 => (
+                MbcKind::Mbc1 { multicart: false },
+                false,
+                false,
+                false,
+                false,
+            ),
+            0x02 => (
+                MbcKind::Mbc1 { multicart: false },
+                true,
+                false,
+                false,
+                false,
+            ),
             0x03 => (MbcKind::Mbc1 { multicart: false }, true, true, false, false),
 
             0x05 => (MbcKind::Mbc2, true, false, false, false),
@@ -284,8 +296,8 @@ impl Mbc3Rtc {
                     self.hours = (self.hours + 1) & 0x1F;
                     if self.hours == 24 {
                         self.hours = 0;
-                        let days = (u16::from(self.days_high & 0x01) << 8)
-                            | u16::from(self.days_low);
+                        let days =
+                            (u16::from(self.days_high & 0x01) << 8) | u16::from(self.days_low);
                         let next_days = days + 1;
                         if next_days >= 512 {
                             self.days_low = 0;
@@ -784,8 +796,7 @@ impl Cartridge {
                 }
                 0x2000..=0x3FFF => {
                     if !self.mmm01_mapped {
-                        self.mmm01_rom_base =
-                            (self.mmm01_rom_base & 0x1E0) | u16::from(val & 0x1F);
+                        self.mmm01_rom_base = (self.mmm01_rom_base & 0x1E0) | u16::from(val & 0x1F);
                         // High 2 bits set ROM bank mask size.
                         let mask_bits = (val >> 5) & 0x03;
                         self.mmm01_rom_mask = match mask_bits {
@@ -1035,7 +1046,12 @@ impl Cartridge {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(
-            self.ram.len() + if self.header.has_rtc { MBC3_RTC_BYTES } else { 0 },
+            self.ram.len()
+                + if self.header.has_rtc {
+                    MBC3_RTC_BYTES
+                } else {
+                    0
+                },
         );
         out.extend_from_slice(&self.ram);
         if self.header.has_rtc {

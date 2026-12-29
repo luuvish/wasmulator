@@ -9,14 +9,14 @@ use wasmulator_core_api::{
     NullAudioSink, OwnedFramebuffer, PixelFormat, ResetKind, SaveStateWriter, SystemId,
     VecAudioSink, VideoSink, VideoSurface,
 };
-use wasmulator_runtime_common::{
-    decode_wmlt, encode_wmlt, xxhash64, CheatEngine, RewindBuffer, RewindConfig, SchemaPolicy,
-    WmltOptions,
-};
 use wasmulator_gb::{
     firmware_ids, media_slots, GbConfig, GbDmgPalettePreset, GbEffectiveMode, GbHardwareProfile,
     GbMachine, Mbc3Rtc, WasmulatorGb, GBC_BOOT_ROM_BYTES, GB_BOOT_ROM_BYTES, GB_DISPLAY_HEIGHT,
     GB_DISPLAY_WIDTH, GB_SCHEMA_VERSION, MBC3_RTC_BYTES,
+};
+use wasmulator_runtime_common::{
+    decode_wmlt, encode_wmlt, xxhash64, CheatEngine, RewindBuffer, RewindConfig, SchemaPolicy,
+    WmltOptions,
 };
 
 // ============================================================================
@@ -262,7 +262,13 @@ fn find_gb_suites_dir() -> Option<PathBuf> {
 }
 
 /// Constructs a minimal valid 32 KiB GB ROM image with header metadata and executable code at `$0100`.
-fn make_synthetic_rom(cart_type: u8, rom_size_code: u8, ram_size_code: u8, cgb_flag: u8, code: &[u8]) -> Vec<u8> {
+fn make_synthetic_rom(
+    cart_type: u8,
+    rom_size_code: u8,
+    ram_size_code: u8,
+    cgb_flag: u8,
+    code: &[u8],
+) -> Vec<u8> {
     let rom_bytes = 32_768usize << rom_size_code;
     let mut rom = vec![0x00u8; rom_bytes];
     // Copy entry code starting at $0100 (overwriting header if small, or place JP $0150 at $0100).
@@ -346,7 +352,10 @@ fn savestate_split_run_is_bit_exact_and_fast() {
     )
     .unwrap();
     let save_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert!(save_ms < 50.0, "savestate unexpectedly slow: {save_ms:.2} ms");
+    assert!(
+        save_ms < 50.0,
+        "savestate unexpectedly slow: {save_ms:.2} ms"
+    );
 
     let mut resumed = GbMachine::new();
     resumed.load_rom_bytes(&rom).unwrap();
@@ -385,7 +394,11 @@ fn savestate_split_run_is_bit_exact_and_fast() {
     continuous.save_state(&mut w_a).unwrap();
     let mut w_b = SaveStateWriter::new(SystemId::Gb, GB_SCHEMA_VERSION);
     resumed.save_state(&mut w_b).unwrap();
-    assert_eq!(w_a.into_payload(), w_b.into_payload(), "final state diverged");
+    assert_eq!(
+        w_a.into_payload(),
+        w_b.into_payload(),
+        "final state diverged"
+    );
 }
 
 #[test]
@@ -524,8 +537,12 @@ fn byo_boot_rom_handoff_and_clear_firmware() {
 
     let mut m = GbMachine::new();
     // Wrong size rejected cleanly.
-    assert!(m.mount_firmware(firmware_ids::GB_BOOT, vec![0u8; 100]).is_err());
-    assert!(m.mount_firmware(firmware_ids::GBC_BOOT, vec![0u8; 256]).is_err());
+    assert!(m
+        .mount_firmware(firmware_ids::GB_BOOT, vec![0u8; 100])
+        .is_err());
+    assert!(m
+        .mount_firmware(firmware_ids::GBC_BOOT, vec![0u8; 256])
+        .is_err());
 
     m.mount_firmware(firmware_ids::GB_BOOT, boot).unwrap();
     m.load_rom_bytes(&rom).unwrap();
@@ -538,9 +555,16 @@ fn byo_boot_rom_handoff_and_clear_firmware() {
     let mut ctx = FrameContext::new(&input, &mut fb, &mut aud).with_present_video(false);
     m.run_frame(&mut ctx).unwrap();
 
-    assert!(!m.bus().boot_rom_enabled, "boot ROM must unmap on $FF50 write");
+    assert!(
+        !m.bus().boot_rom_enabled,
+        "boot ROM must unmap on $FF50 write"
+    );
     assert_eq!(m.bus().wram[1], 0x99, "boot ROM code must have executed");
-    assert_eq!(m.bus().wram[0], 0x42, "cartridge handoff at $0100 must have executed");
+    assert_eq!(
+        m.bus().wram[0],
+        0x42,
+        "cartridge handoff at $0100 must have executed"
+    );
 
     // Clearing firmware reverts cleanly to Instant Fast-Boot at $0100.
     m.clear_firmware(firmware_ids::GB_BOOT).unwrap();
@@ -574,13 +598,21 @@ fn game_genie_and_gameshark_cheats_execute_end_to_end() {
     let mut cheats = CheatEngine::new();
     // 1. Game Genie 6-char patching $015A -> $77:
     //    n[0..2] = 77, addr = $015A -> raw = $015A ^ $F000 = $F15A -> n2=1,n3=5,n4=A,n5=F => "771-5AF"
-    cheats.parse_and_add(SystemId::Gb, "GG ROM Patch", "771-5AF").unwrap();
+    cheats
+        .parse_and_add(SystemId::Gb, "GG ROM Patch", "771-5AF")
+        .unwrap();
     // 2. GameShark standard WRAM write: $C010 = $63 ("016310C0")
-    cheats.parse_and_add(SystemId::Gb, "GS WRAM", "016310C0").unwrap();
+    cheats
+        .parse_and_add(SystemId::Gb, "GS WRAM", "016310C0")
+        .unwrap();
     // 3. GameShark CGB WRAM Bank 2 write: bank 2 $D120 = $AB ("92AB20D1")
-    cheats.parse_and_add(SystemId::Gb, "GS CGB WRAM2", "92AB20D1").unwrap();
+    cheats
+        .parse_and_add(SystemId::Gb, "GS CGB WRAM2", "92AB20D1")
+        .unwrap();
     // 4. GameShark SRAM Bank 1 write: bank 1 $A005 = $99 ("819905A0")
-    cheats.parse_and_add(SystemId::Gb, "GS SRAM1", "819905A0").unwrap();
+    cheats
+        .parse_and_add(SystemId::Gb, "GS SRAM1", "819905A0")
+        .unwrap();
 
     m.sync_cheats(cheats.table());
     let input = InputFrame::neutral();
@@ -589,9 +621,17 @@ fn game_genie_and_gameshark_cheats_execute_end_to_end() {
     let mut ctx = FrameContext::new(&input, &mut fb, &mut aud).with_present_video(false);
     m.run_frame(&mut ctx).unwrap();
 
-    assert_eq!(m.bus().wram[0x0000], 0x77, "Game Genie CoW ROM patch applied");
+    assert_eq!(
+        m.bus().wram[0x0000],
+        0x77,
+        "Game Genie CoW ROM patch applied"
+    );
     assert_eq!(m.bus().wram[0x0010], 0x63, "GameShark WRAM0 write applied");
-    assert_eq!(m.bus().wram[2 * 4096 + 0x0120], 0xAB, "GameShark CGB WRAM bank 2 applied");
+    assert_eq!(
+        m.bus().wram[2 * 4096 + 0x0120],
+        0xAB,
+        "GameShark CGB WRAM bank 2 applied"
+    );
     assert_eq!(
         m.bus().cart.as_ref().unwrap().ram[8192 + 5],
         0x99,
@@ -608,12 +648,21 @@ fn wasm_bridge_and_debug_inspector_contracts() {
     assert!(desc.contains("\"GB / GBC\""));
     assert!(desc.contains("\"gb-boot\""));
     assert!(desc.contains("\"gbc-boot\""));
-    assert_eq!(w.video_buffer_len(0), (GB_DISPLAY_WIDTH * GB_DISPLAY_HEIGHT * 4) as u32);
+    assert_eq!(
+        w.video_buffer_len(0),
+        (GB_DISPLAY_WIDTH * GB_DISPLAY_HEIGHT * 4) as u32
+    );
 
     w.set_gb_profile("cgb");
-    assert_eq!(w.bridge().machine().config().profile, GbHardwareProfile::Cgb);
+    assert_eq!(
+        w.bridge().machine().config().profile,
+        GbHardwareProfile::Cgb
+    );
     w.set_gb_dmg_palette(&[255, 255, 255, 170, 170, 170, 85, 85, 85, 0, 0, 0]);
-    assert_eq!(w.bridge().machine().config().dmg_palette[1], [170, 170, 170]);
+    assert_eq!(
+        w.bridge().machine().config().dmg_palette[1],
+        [170, 170, 170]
+    );
     w.set_gb_color_correction(false);
     assert!(!w.bridge().machine().config().color_correction);
     w.clear_firmware("gb-boot").unwrap();
@@ -679,7 +728,7 @@ fn mbc30_huc1_mmm01_and_sgb_hook_contracts() {
 
     // 3. MMM01 ($0D: unmapped boots from final 32 KiB, locks in mapped ROM base)
     let mut mmm_rom = vec![0u8; 128 * 1024]; // 8 banks (0..=7)
-    // Put header in final 32 KiB (banks 6..7) as real MMM01 multicarts do.
+                                             // Put header in final 32 KiB (banks 6..7) as real MMM01 multicarts do.
     let menu_base = 6 * 16_384;
     mmm_rom[menu_base + 0x0147] = 0x0D;
     mmm_rom[menu_base + 0x0148] = 0x02;
@@ -707,7 +756,7 @@ fn mbc30_huc1_mmm01_and_sgb_hook_contracts() {
     };
     sgb.on_joyp_write(0x30, 0x00); // Reset pulse (P14=0, P15=0)
     sgb.on_joyp_write(0x00, 0x30); // Release to idle high
-    // Transmit 128 bits: first byte 0xA5 (LSB-first: 1,0,1,0,0,1,0,1), remaining 15 bytes 0x00
+                                   // Transmit 128 bits: first byte 0xA5 (LSB-first: 1,0,1,0,0,1,0,1), remaining 15 bytes 0x00
     for byte_idx in 0..16u8 {
         let byte = if byte_idx == 0 { 0xA5u8 } else { 0x00u8 };
         for bit in 0..8u8 {
@@ -803,7 +852,10 @@ fn battery_growable_flush_standalone_rtc_import_and_rtc_tick_dirty() {
     let mut aud = NullAudioSink::new();
     let mut ctx = FrameContext::new(&input, &mut fb, &mut aud).with_present_video(false);
     let st0 = m.run_frame(&mut ctx).unwrap();
-    assert!(st0.persistent_dirty, "SRAM write must mark persistent_dirty");
+    assert!(
+        st0.persistent_dirty,
+        "SRAM write must mark persistent_dirty"
+    );
     m.flush_persistent_storage().unwrap();
     assert_eq!(shared_buf.lock().unwrap().len(), 32_768 + MBC3_RTC_BYTES);
     assert_eq!(shared_buf.lock().unwrap()[0], 0xC3);
@@ -907,10 +959,16 @@ fn run_blargg_serial_or_vram(
         if frame % 15 == 0 || frame == max_frames {
             let ser = String::from_utf8_lossy(m.serial_output()).into_owned();
             if ser.contains("Passed") {
-                return (true, format!("frame {frame} serial: {}", ser.trim().replace('\n', " | ")));
+                return (
+                    true,
+                    format!("frame {frame} serial: {}", ser.trim().replace('\n', " | ")),
+                );
             }
             if ser.contains("Failed") {
-                return (false, format!("frame {frame} serial: {}", ser.trim().replace('\n', " | ")));
+                return (
+                    false,
+                    format!("frame {frame} serial: {}", ser.trim().replace('\n', " | ")),
+                );
             }
             // Also check VRAM tilemap $9800..$9BFF for ASCII text (for ROMs that write VRAM without serial).
             let mut vram_txt = String::new();
@@ -932,7 +990,9 @@ fn run_blargg_serial_or_vram(
         }
     }
 
-    let ser = String::from_utf8_lossy(m.serial_output()).trim().replace('\n', " | ");
+    let ser = String::from_utf8_lossy(m.serial_output())
+        .trim()
+        .replace('\n', " | ");
     let mut vram_txt = String::new();
     for &b in &m.bus().ppu.vram[0x1800..0x1C00] {
         if (0x20..=0x7E).contains(&b) {
@@ -942,15 +1002,14 @@ fn run_blargg_serial_or_vram(
         }
     }
     let collapsed: String = vram_txt.split_whitespace().collect::<Vec<_>>().join(" ");
-    (false, format!("TIMEOUT after {max_frames}f | serial=\"{ser}\" | vram=\"{collapsed}\""))
+    (
+        false,
+        format!("TIMEOUT after {max_frames}f | serial=\"{ser}\" | vram=\"{collapsed}\""),
+    )
 }
 
 /// Runs a Blargg `$A000` memory-protocol ROM (`mem_timing-2`, `dmg_sound`, `cgb_sound`).
-fn run_blargg_a000(
-    rom_path: &Path,
-    profile: GbHardwareProfile,
-    max_frames: u32,
-) -> (bool, String) {
+fn run_blargg_a000(rom_path: &Path, profile: GbHardwareProfile, max_frames: u32) -> (bool, String) {
     let bytes = std::fs::read(rom_path).expect("read Blargg $A000 ROM");
     let mut m = GbMachine::with_config(GbConfig {
         profile,
@@ -1004,19 +1063,28 @@ fn run_blargg_a000(
         }
         let mut text_buf = [0u8; 4096];
         m.read_memory(2, 0xA004, &mut text_buf);
-        let nul = text_buf.iter().position(|&b| b == 0).unwrap_or(text_buf.len());
+        let nul = text_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(text_buf.len());
         let text = String::from_utf8_lossy(&text_buf[..nul])
             .trim()
             .replace('\n', " | ");
         let ok = status == 0x00 && text.contains("Passed");
-        return (ok, format!("frame {frame} status=0x{status:02X} text=\"{text}\""));
+        return (
+            ok,
+            format!("frame {frame} status=0x{status:02X} text=\"{text}\""),
+        );
     }
 
     let mut hdr = [0u8; 4];
     m.read_memory(2, 0xA000, &mut hdr);
     let mut text_buf = [0u8; 512];
     m.read_memory(2, 0xA004, &mut text_buf);
-    let nul = text_buf.iter().position(|&b| b == 0).unwrap_or(text_buf.len());
+    let nul = text_buf
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(text_buf.len());
     let text = String::from_utf8_lossy(&text_buf[..nul])
         .trim()
         .replace('\n', " | ");
@@ -1042,7 +1110,8 @@ fn run_mooneye_or_samesuite(
         profile,
         ..GbConfig::default()
     });
-    m.load_rom_bytes(&bytes).expect("load Mooneye/SameSuite ROM");
+    m.load_rom_bytes(&bytes)
+        .expect("load Mooneye/SameSuite ROM");
 
     let input = InputFrame::neutral();
     let mut fb = null_fb();
@@ -1108,25 +1177,93 @@ fn blargg_cpu_and_timing_suites() {
     };
 
     let serial_cases: &[(&str, GbHardwareProfile, u32)] = &[
-        ("blargg/cpu_instrs/01-special.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/cpu_instrs/02-interrupts.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/cpu_instrs/03-op_sp_hl.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/cpu_instrs/04-op_r_imm.gb", GbHardwareProfile::Dmg, 360),
+        (
+            "blargg/cpu_instrs/01-special.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/cpu_instrs/02-interrupts.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/cpu_instrs/03-op_sp_hl.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/cpu_instrs/04-op_r_imm.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
         ("blargg/cpu_instrs/05-op_rp.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/cpu_instrs/06-ld_r_r.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/cpu_instrs/07-jr_jp_call_ret_rst.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/cpu_instrs/08-misc_instrs.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/cpu_instrs/09-op_r_r.gb", GbHardwareProfile::Dmg, 600),
-        ("blargg/cpu_instrs/10-bit_ops.gb", GbHardwareProfile::Dmg, 900),
-        ("blargg/cpu_instrs/11-op_a_hl.gb", GbHardwareProfile::Dmg, 1500),
-        ("blargg/cpu_instrs/cpu_instrs.gb", GbHardwareProfile::Dmg, 3600),
-        ("blargg/instr_timing/instr_timing.gb", GbHardwareProfile::Dmg, 300),
-        ("blargg/mem_timing/01-read_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("blargg/mem_timing/02-write_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("blargg/mem_timing/03-modify_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("blargg/mem_timing/mem_timing.gb", GbHardwareProfile::Dmg, 480),
+        (
+            "blargg/cpu_instrs/06-ld_r_r.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/cpu_instrs/07-jr_jp_call_ret_rst.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/cpu_instrs/08-misc_instrs.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/cpu_instrs/09-op_r_r.gb",
+            GbHardwareProfile::Dmg,
+            600,
+        ),
+        (
+            "blargg/cpu_instrs/10-bit_ops.gb",
+            GbHardwareProfile::Dmg,
+            900,
+        ),
+        (
+            "blargg/cpu_instrs/11-op_a_hl.gb",
+            GbHardwareProfile::Dmg,
+            1500,
+        ),
+        (
+            "blargg/cpu_instrs/cpu_instrs.gb",
+            GbHardwareProfile::Dmg,
+            3600,
+        ),
+        (
+            "blargg/instr_timing/instr_timing.gb",
+            GbHardwareProfile::Dmg,
+            300,
+        ),
+        (
+            "blargg/mem_timing/01-read_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "blargg/mem_timing/02-write_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "blargg/mem_timing/03-modify_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "blargg/mem_timing/mem_timing.gb",
+            GbHardwareProfile::Dmg,
+            480,
+        ),
         ("blargg/halt_bug/halt_bug.gb", GbHardwareProfile::Dmg, 300),
-        ("blargg/interrupt_time/interrupt_time.gb", GbHardwareProfile::Cgb, 300),
+        (
+            "blargg/interrupt_time/interrupt_time.gb",
+            GbHardwareProfile::Cgb,
+            300,
+        ),
     ];
 
     let mut failures = Vec::new();
@@ -1138,10 +1275,26 @@ fn blargg_cpu_and_timing_suites() {
     }
 
     let a000_cases: &[(&str, GbHardwareProfile, u32)] = &[
-        ("blargg/mem_timing-2/01-read_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("blargg/mem_timing-2/02-write_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("blargg/mem_timing-2/03-modify_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("blargg/mem_timing-2/mem_timing.gb", GbHardwareProfile::Dmg, 480),
+        (
+            "blargg/mem_timing-2/01-read_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "blargg/mem_timing-2/02-write_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "blargg/mem_timing-2/03-modify_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "blargg/mem_timing-2/mem_timing.gb",
+            GbHardwareProfile::Dmg,
+            480,
+        ),
     ];
     for &(rel, prof, frames) in a000_cases {
         let (ok, msg) = run_blargg_a000(&root.join(rel), prof, frames);
@@ -1166,32 +1319,124 @@ fn blargg_dmg_and_cgb_sound_suites() {
     };
 
     let cases: &[(&str, GbHardwareProfile, u32)] = &[
-        ("blargg/dmg_sound/01-registers.gb", GbHardwareProfile::Dmg, 300),
-        ("blargg/dmg_sound/02-len_ctr.gb", GbHardwareProfile::Dmg, 900),
-        ("blargg/dmg_sound/03-trigger.gb", GbHardwareProfile::Dmg, 2400),
+        (
+            "blargg/dmg_sound/01-registers.gb",
+            GbHardwareProfile::Dmg,
+            300,
+        ),
+        (
+            "blargg/dmg_sound/02-len_ctr.gb",
+            GbHardwareProfile::Dmg,
+            900,
+        ),
+        (
+            "blargg/dmg_sound/03-trigger.gb",
+            GbHardwareProfile::Dmg,
+            2400,
+        ),
         ("blargg/dmg_sound/04-sweep.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/dmg_sound/05-sweep_details.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/dmg_sound/06-overflow_on_trigger.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/dmg_sound/07-len_sweep_period_sync.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/dmg_sound/08-len_ctr_during_power.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/dmg_sound/09-wave_read_while_on.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/dmg_sound/10-wave_trigger_while_on.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/dmg_sound/11-regs_after_power.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/dmg_sound/12-wave_write_while_on.gb", GbHardwareProfile::Dmg, 360),
-        ("blargg/dmg_sound/dmg_sound.gb", GbHardwareProfile::Dmg, 3200),
-        ("blargg/cgb_sound/01-registers.gb", GbHardwareProfile::Cgb, 300),
-        ("blargg/cgb_sound/02-len_ctr.gb", GbHardwareProfile::Cgb, 900),
-        ("blargg/cgb_sound/03-trigger.gb", GbHardwareProfile::Cgb, 2400),
+        (
+            "blargg/dmg_sound/05-sweep_details.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/dmg_sound/06-overflow_on_trigger.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/dmg_sound/07-len_sweep_period_sync.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/dmg_sound/08-len_ctr_during_power.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/dmg_sound/09-wave_read_while_on.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/dmg_sound/10-wave_trigger_while_on.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/dmg_sound/11-regs_after_power.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/dmg_sound/12-wave_write_while_on.gb",
+            GbHardwareProfile::Dmg,
+            360,
+        ),
+        (
+            "blargg/dmg_sound/dmg_sound.gb",
+            GbHardwareProfile::Dmg,
+            3200,
+        ),
+        (
+            "blargg/cgb_sound/01-registers.gb",
+            GbHardwareProfile::Cgb,
+            300,
+        ),
+        (
+            "blargg/cgb_sound/02-len_ctr.gb",
+            GbHardwareProfile::Cgb,
+            900,
+        ),
+        (
+            "blargg/cgb_sound/03-trigger.gb",
+            GbHardwareProfile::Cgb,
+            2400,
+        ),
         ("blargg/cgb_sound/04-sweep.gb", GbHardwareProfile::Cgb, 360),
-        ("blargg/cgb_sound/05-sweep_details.gb", GbHardwareProfile::Cgb, 360),
-        ("blargg/cgb_sound/06-overflow_on_trigger.gb", GbHardwareProfile::Cgb, 360),
-        ("blargg/cgb_sound/07-len_sweep_period_sync.gb", GbHardwareProfile::Cgb, 360),
-        ("blargg/cgb_sound/08-len_ctr_during_power.gb", GbHardwareProfile::Cgb, 360),
-        ("blargg/cgb_sound/09-wave_read_while_on.gb", GbHardwareProfile::Cgb, 360),
-        ("blargg/cgb_sound/10-wave_trigger_while_on.gb", GbHardwareProfile::Cgb, 360),
-        ("blargg/cgb_sound/11-regs_after_power.gb", GbHardwareProfile::Cgb, 360),
+        (
+            "blargg/cgb_sound/05-sweep_details.gb",
+            GbHardwareProfile::Cgb,
+            360,
+        ),
+        (
+            "blargg/cgb_sound/06-overflow_on_trigger.gb",
+            GbHardwareProfile::Cgb,
+            360,
+        ),
+        (
+            "blargg/cgb_sound/07-len_sweep_period_sync.gb",
+            GbHardwareProfile::Cgb,
+            360,
+        ),
+        (
+            "blargg/cgb_sound/08-len_ctr_during_power.gb",
+            GbHardwareProfile::Cgb,
+            360,
+        ),
+        (
+            "blargg/cgb_sound/09-wave_read_while_on.gb",
+            GbHardwareProfile::Cgb,
+            360,
+        ),
+        (
+            "blargg/cgb_sound/10-wave_trigger_while_on.gb",
+            GbHardwareProfile::Cgb,
+            360,
+        ),
+        (
+            "blargg/cgb_sound/11-regs_after_power.gb",
+            GbHardwareProfile::Cgb,
+            360,
+        ),
         ("blargg/cgb_sound/12-wave.gb", GbHardwareProfile::Cgb, 360),
-        ("blargg/cgb_sound/cgb_sound.gb", GbHardwareProfile::Cgb, 3200),
+        (
+            "blargg/cgb_sound/cgb_sound.gb",
+            GbHardwareProfile::Cgb,
+            3200,
+        ),
     ];
 
     let mut failures = Vec::new();
@@ -1218,15 +1463,33 @@ fn dmg_acid2_and_cgb_acid2_pixel_exact_match() {
     };
 
     let cases: &[(&str, &str, GbHardwareProfile, bool)] = &[
-        ("acid2/dmg-acid2.gb", "acid2/dmg-acid2-reference-dmg.png", GbHardwareProfile::Dmg, true),
-        ("acid2/dmg-acid2.gb", "acid2/dmg-acid2-reference-cgb.png", GbHardwareProfile::Cgb, false),
-        ("acid2/cgb-acid2.gbc", "acid2/cgb-acid2-reference.png", GbHardwareProfile::Cgb, false),
+        (
+            "acid2/dmg-acid2.gb",
+            "acid2/dmg-acid2-reference-dmg.png",
+            GbHardwareProfile::Dmg,
+            true,
+        ),
+        (
+            "acid2/dmg-acid2.gb",
+            "acid2/dmg-acid2-reference-cgb.png",
+            GbHardwareProfile::Cgb,
+            false,
+        ),
+        (
+            "acid2/cgb-acid2.gbc",
+            "acid2/cgb-acid2-reference.png",
+            GbHardwareProfile::Cgb,
+            false,
+        ),
     ];
 
     for &(rom_rel, ref_rel, profile, use_grayscale) in cases {
         let rom_bytes = std::fs::read(root.join(rom_rel)).expect("read acid2 ROM");
         let (rw, rh, ref_rgba) = decode_png_rgba(&root.join(ref_rel));
-        assert_eq!((rw as usize, rh as usize), (GB_DISPLAY_WIDTH, GB_DISPLAY_HEIGHT));
+        assert_eq!(
+            (rw as usize, rh as usize),
+            (GB_DISPLAY_WIDTH, GB_DISPLAY_HEIGHT)
+        );
 
         let mut cfg = GbConfig {
             profile,
@@ -1255,7 +1518,12 @@ fn dmg_acid2_and_cgb_acid2_pixel_exact_match() {
             if a != b {
                 mismatch_count += 1;
                 if first_mismatch.is_none() {
-                    first_mismatch = Some((px % GB_DISPLAY_WIDTH, px / GB_DISPLAY_WIDTH, a.to_vec(), b.to_vec()));
+                    first_mismatch = Some((
+                        px % GB_DISPLAY_WIDTH,
+                        px / GB_DISPLAY_WIDTH,
+                        a.to_vec(),
+                        b.to_vec(),
+                    ));
                 }
             }
         }
@@ -1276,110 +1544,494 @@ fn mooneye_acceptance_and_mbc_suites() {
     // DMG-ABC acceptance + MBC1/MBC2/MBC5 suites + CGB misc suites
     let cases: &[(&str, GbHardwareProfile, u32)] = &[
         // CPU / instruction / interrupt timing
-        ("mooneye/acceptance/add_sp_e_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/bits/mem_oam.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/bits/reg_f.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/bits/unused_hwio-GS.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/boot_div-dmgABCmgb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/boot_hwio-dmgABCmgb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/boot_regs-dmgABC.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/call_cc_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/call_cc_timing2.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/call_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/call_timing2.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/di_timing-GS.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/div_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/ei_sequence.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/ei_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/halt_ime0_ei.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/halt_ime0_nointr_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/halt_ime1_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/halt_ime1_timing2-GS.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/if_ie_registers.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/instr/daa.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/interrupts/ie_push.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/intr_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/jp_cc_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/jp_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/ld_hl_sp_e_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/oam_dma/basic.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/oam_dma/reg_read.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/oam_dma/sources-GS.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/oam_dma_restart.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/oam_dma_start.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/oam_dma_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/pop_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/push_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/rapid_di_ei.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/ret_cc_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/ret_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/reti_intr_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/reti_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/rst_timing.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/serial/boot_sclk_align-dmgABCmgb.gb", GbHardwareProfile::Dmg, 180),
+        (
+            "mooneye/acceptance/add_sp_e_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/bits/mem_oam.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/bits/reg_f.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/bits/unused_hwio-GS.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/boot_div-dmgABCmgb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/boot_hwio-dmgABCmgb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/boot_regs-dmgABC.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/call_cc_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/call_cc_timing2.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/call_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/call_timing2.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/di_timing-GS.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/div_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/ei_sequence.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/ei_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/halt_ime0_ei.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/halt_ime0_nointr_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/halt_ime1_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/halt_ime1_timing2-GS.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/if_ie_registers.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/instr/daa.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/interrupts/ie_push.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/intr_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/jp_cc_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/jp_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/ld_hl_sp_e_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/oam_dma/basic.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/oam_dma/reg_read.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/oam_dma/sources-GS.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/oam_dma_restart.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/oam_dma_start.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/oam_dma_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/pop_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/push_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/rapid_di_ei.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/ret_cc_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/ret_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/reti_intr_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/reti_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/rst_timing.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/serial/boot_sclk_align-dmgABCmgb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
         // Timer suite
-        ("mooneye/acceptance/timer/div_write.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/rapid_toggle.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tim00.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tim00_div_trigger.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tim01.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tim01_div_trigger.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tim10.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tim10_div_trigger.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tim11.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tim11_div_trigger.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tima_reload.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tima_write_reloading.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/acceptance/timer/tma_write_reloading.gb", GbHardwareProfile::Dmg, 180),
+        (
+            "mooneye/acceptance/timer/div_write.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/rapid_toggle.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tim00.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tim00_div_trigger.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tim01.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tim01_div_trigger.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tim10.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tim10_div_trigger.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tim11.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tim11_div_trigger.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tima_reload.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tima_write_reloading.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/acceptance/timer/tma_write_reloading.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
         // PPU suite
-        ("mooneye/acceptance/ppu/hblank_ly_scx_timing-GS.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/intr_1_2_timing-GS.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/intr_2_0_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/intr_2_mode0_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/intr_2_mode0_timing_sprites.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/intr_2_mode3_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/intr_2_oam_ok_timing.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/lcdon_timing-GS.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/lcdon_write_timing-GS.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/stat_irq_blocking.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/stat_lyc_onoff.gb", GbHardwareProfile::Dmg, 240),
-        ("mooneye/acceptance/ppu/vblank_stat_intr-GS.gb", GbHardwareProfile::Dmg, 240),
+        (
+            "mooneye/acceptance/ppu/hblank_ly_scx_timing-GS.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/intr_1_2_timing-GS.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/intr_2_0_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/intr_2_mode0_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/intr_2_mode0_timing_sprites.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/intr_2_mode3_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/intr_2_oam_ok_timing.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/lcdon_timing-GS.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/lcdon_write_timing-GS.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/stat_irq_blocking.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/stat_lyc_onoff.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
+        (
+            "mooneye/acceptance/ppu/vblank_stat_intr-GS.gb",
+            GbHardwareProfile::Dmg,
+            240,
+        ),
         // MBC1 suite
-        ("mooneye/emulator-only/mbc1/bits_bank1.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/bits_bank2.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/bits_mode.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/bits_ramg.gb", GbHardwareProfile::Dmg, 900),
-        ("mooneye/emulator-only/mbc1/multicart_rom_8Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/ram_256kb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/ram_64kb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/rom_16Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/rom_1Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/rom_2Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/rom_4Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/rom_512kb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc1/rom_8Mb.gb", GbHardwareProfile::Dmg, 180),
+        (
+            "mooneye/emulator-only/mbc1/bits_bank1.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/bits_bank2.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/bits_mode.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/bits_ramg.gb",
+            GbHardwareProfile::Dmg,
+            900,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/multicart_rom_8Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/ram_256kb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/ram_64kb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/rom_16Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/rom_1Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/rom_2Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/rom_4Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/rom_512kb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc1/rom_8Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
         // MBC2 suite
-        ("mooneye/emulator-only/mbc2/bits_ramg.gb", GbHardwareProfile::Dmg, 900),
-        ("mooneye/emulator-only/mbc2/bits_romb.gb", GbHardwareProfile::Dmg, 900),
-        ("mooneye/emulator-only/mbc2/bits_unused.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc2/ram.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc2/rom_1Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc2/rom_2Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc2/rom_512kb.gb", GbHardwareProfile::Dmg, 180),
+        (
+            "mooneye/emulator-only/mbc2/bits_ramg.gb",
+            GbHardwareProfile::Dmg,
+            900,
+        ),
+        (
+            "mooneye/emulator-only/mbc2/bits_romb.gb",
+            GbHardwareProfile::Dmg,
+            900,
+        ),
+        (
+            "mooneye/emulator-only/mbc2/bits_unused.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc2/ram.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc2/rom_1Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc2/rom_2Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc2/rom_512kb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
         // MBC5 suite
-        ("mooneye/emulator-only/mbc5/rom_16Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc5/rom_1Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc5/rom_2Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc5/rom_32Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc5/rom_4Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc5/rom_512kb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc5/rom_64Mb.gb", GbHardwareProfile::Dmg, 180),
-        ("mooneye/emulator-only/mbc5/rom_8Mb.gb", GbHardwareProfile::Dmg, 180),
+        (
+            "mooneye/emulator-only/mbc5/rom_16Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc5/rom_1Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc5/rom_2Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc5/rom_32Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc5/rom_4Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc5/rom_512kb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc5/rom_64Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
+        (
+            "mooneye/emulator-only/mbc5/rom_8Mb.gb",
+            GbHardwareProfile::Dmg,
+            180,
+        ),
         // CGB misc suite
-        ("mooneye/misc/bits/unused_hwio-C.gb", GbHardwareProfile::Cgb, 180),
+        (
+            "mooneye/misc/bits/unused_hwio-C.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
         ("mooneye/misc/boot_regs-cgb.gb", GbHardwareProfile::Cgb, 180),
         ("mooneye/misc/boot_hwio-C.gb", GbHardwareProfile::Cgb, 180),
-        ("mooneye/misc/ppu/vblank_stat_intr-C.gb", GbHardwareProfile::Cgb, 240),
+        (
+            "mooneye/misc/ppu/vblank_stat_intr-C.gb",
+            GbHardwareProfile::Cgb,
+            240,
+        ),
     ];
 
     let mut passed = 0usize;
@@ -1397,7 +2049,10 @@ fn mooneye_acceptance_and_mbc_suites() {
         }
     }
 
-    eprintln!("Mooneye summary: {passed}/{} passed", passed + failures.len());
+    eprintln!(
+        "Mooneye summary: {passed}/{} passed",
+        passed + failures.len()
+    );
     assert!(
         failures.is_empty(),
         "Mooneye failures ({}/{} passed):\n{}",
@@ -1415,27 +2070,99 @@ fn samesuite_core_tests() {
     };
 
     let cases: &[(&str, GbHardwareProfile, u32)] = &[
-        ("samesuite/interrupt/ei_delay_halt.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/ppu/blocking_bgpi_increase.gb", GbHardwareProfile::Cgb, 180),
+        (
+            "samesuite/interrupt/ei_delay_halt.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/ppu/blocking_bgpi_increase.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
         ("samesuite/dma/gbc_dma_cont.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/dma/gdma_addr_mask.gb", GbHardwareProfile::Cgb, 180),
+        (
+            "samesuite/dma/gdma_addr_mask.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
         ("samesuite/dma/hdma_lcd_off.gb", GbHardwareProfile::Cgb, 180),
         ("samesuite/dma/hdma_mode0.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/div_write_trigger.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/div_write_trigger_10.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/div_write_trigger_volume.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/div_write_trigger_volume_10.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/div_trigger_volume_10.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_1/channel_1_align.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_1/channel_1_duty.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_1/channel_1_sweep.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_1/channel_1_volume.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_2/channel_2_align.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_2/channel_2_duty.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_3/channel_3_wave_ram_dac_on_rw.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_3/channel_3_wave_ram_locked_write.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_4/channel_4_lfsr.gb", GbHardwareProfile::Cgb, 180),
-        ("samesuite/apu/channel_4/channel_4_lfsr_7_15.gb", GbHardwareProfile::Cgb, 180),
+        (
+            "samesuite/apu/div_write_trigger.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/div_write_trigger_10.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/div_write_trigger_volume.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/div_write_trigger_volume_10.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/div_trigger_volume_10.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_1/channel_1_align.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_1/channel_1_duty.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_1/channel_1_sweep.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_1/channel_1_volume.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_2/channel_2_align.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_2/channel_2_duty.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_3/channel_3_wave_ram_dac_on_rw.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_3/channel_3_wave_ram_locked_write.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_4/channel_4_lfsr.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
+        (
+            "samesuite/apu/channel_4/channel_4_lfsr_7_15.gb",
+            GbHardwareProfile::Cgb,
+            180,
+        ),
     ];
 
     let mut passed = 0usize;
@@ -1453,7 +2180,10 @@ fn samesuite_core_tests() {
         }
     }
 
-    eprintln!("SameSuite summary: {passed}/{} passed", passed + failures.len());
+    eprintln!(
+        "SameSuite summary: {passed}/{} passed",
+        passed + failures.len()
+    );
     assert!(
         failures.is_empty(),
         "SameSuite failures ({}/{} passed):\n{}",

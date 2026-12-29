@@ -18,8 +18,8 @@ use crate::cartridge::{BatterySaveSlot, Cartridge, CartridgeSaveState, MBC3_RTC_
 use crate::ppu::Ppu;
 use crate::profile::{
     firmware_ids, media_slots, GbConfig, GbDmgPalettePreset, GbEffectiveMode, GbHardwareProfile,
-    GB_BOOT_ROM_BYTES, GB_DESCRIPTOR, GB_DISPLAY_HEIGHT, GB_DISPLAY_WIDTH, GB_DOTS_PER_FRAME,
-    GBC_BOOT_ROM_BYTES,
+    GBC_BOOT_ROM_BYTES, GB_BOOT_ROM_BYTES, GB_DESCRIPTOR, GB_DISPLAY_HEIGHT, GB_DISPLAY_WIDTH,
+    GB_DOTS_PER_FRAME,
 };
 use crate::timer::Timer;
 
@@ -182,13 +182,8 @@ impl GbMachine {
                 }
             }
         }
-        ctx.video.present(
-            0,
-            w,
-            h,
-            PixelFormat::Rgba8888,
-            InterlaceField::Progressive,
-        );
+        ctx.video
+            .present(0, w, h, PixelFormat::Rgba8888, InterlaceField::Progressive);
     }
 
     fn check_exec_breakpoint(&self) -> Option<u32> {
@@ -497,8 +492,7 @@ impl Machine for GbMachine {
                     data.len()
                 )));
             }
-            let arr: Box<[u8; GBC_BOOT_ROM_BYTES]> =
-                data.into_boxed_slice().try_into().unwrap();
+            let arr: Box<[u8; GBC_BOOT_ROM_BYTES]> = data.into_boxed_slice().try_into().unwrap();
             self.bus.cgb_boot_rom = Some(arr);
             Ok(())
         } else {
@@ -548,7 +542,10 @@ impl Machine for GbMachine {
         self.bus.wram.copy_from_slice(wram_bytes);
 
         let mut ppu: Ppu = reader.read_section_exact_version("PPU", 1)?;
-        ppu.post_load_init(self.bus.config.dmg_palette, self.bus.config.color_correction);
+        ppu.post_load_init(
+            self.bus.config.dmg_palette,
+            self.bus.config.color_correction,
+        );
         self.bus.ppu = ppu;
 
         let (mut apu, drc_snap): (Apu, DrcResamplerSnapshot) =
@@ -583,8 +580,7 @@ impl Machine for GbMachine {
     }
 
     fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
-        if let (Some(cart), Some(slot)) = (self.bus.cart.as_mut(), self.bus.battery_slot.as_mut())
-        {
+        if let (Some(cart), Some(slot)) = (self.bus.cart.as_mut(), self.bus.battery_slot.as_mut()) {
             if (cart.header.has_battery || cart.header.has_rtc) && cart.ram_dirty {
                 slot.flush_from_cart(cart)?;
                 cart.ram_dirty = false;

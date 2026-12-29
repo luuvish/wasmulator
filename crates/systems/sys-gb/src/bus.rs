@@ -17,8 +17,8 @@ use crate::apu::Apu;
 use crate::cartridge::{BatterySaveSlot, Cartridge};
 use crate::ppu::{Ppu, PpuEvents, MODE_HBLANK};
 use crate::profile::{
-    select_cgb_dmg_compat_palettes, GbConfig, GbEffectiveMode, SgbBridgeHook, GB_BOOT_ROM_BYTES,
-    GBC_BOOT_ROM_BYTES,
+    select_cgb_dmg_compat_palettes, GbConfig, GbEffectiveMode, SgbBridgeHook, GBC_BOOT_ROM_BYTES,
+    GB_BOOT_ROM_BYTES,
 };
 use crate::timer::Timer;
 
@@ -266,10 +266,18 @@ impl GbBus {
         self.buttons_action = 0x0F;
         self.prev_joyp_low = 0x0F;
         self.sb = 0x00;
-        self.sc = if self.mode.is_cgb_native() { 0x7C } else { 0x7E };
+        self.sc = if self.mode.is_cgb_native() {
+            0x7C
+        } else {
+            0x7E
+        };
         self.serial_bits_left = 0;
         self.serial_log.clear();
-        self.oam_dma_reg = if self.mode.is_cgb_hardware() { 0x00 } else { 0xFF };
+        self.oam_dma_reg = if self.mode.is_cgb_hardware() {
+            0x00
+        } else {
+            0xFF
+        };
         self.oam_dma_active = false;
         self.oam_dma_src = 0;
         self.oam_dma_index = 0;
@@ -305,10 +313,8 @@ impl GbBus {
             self.if_reg = 0x01; // VBlank flag set at post-boot exit (`boot_hwio-*`).
             self.timer.reset_post_boot(self.mode.is_cgb_hardware());
             let compat_pal = if self.mode == GbEffectiveMode::CgbDmgCompat {
-                let (title_sum, old_lic, new_lic) = self
-                    .cart
-                    .as_ref()
-                    .map_or((0, 0, [0, 0]), |c| {
+                let (title_sum, old_lic, new_lic) =
+                    self.cart.as_ref().map_or((0, 0, [0, 0]), |c| {
                         (
                             c.header.title_checksum,
                             c.header.old_licensee,
@@ -597,7 +603,11 @@ impl GbBus {
 
         // Advance Serial internal clock on DIV bit falling edge.
         let new_ser_clk = self.serial_clock_bit();
-        if self.prev_serial_clk && !new_ser_clk && (self.sc & 0x81) == 0x81 && self.serial_bits_left > 0 {
+        if self.prev_serial_clk
+            && !new_ser_clk
+            && (self.sc & 0x81) == 0x81
+            && self.serial_bits_left > 0
+        {
             self.sb = (self.sb << 1) | 1;
             self.serial_bits_left -= 1;
             if self.serial_bits_left == 0 {
@@ -659,9 +669,7 @@ impl GbBus {
             0xFF07 => self.timer.read_tac(),
             0xFF0F => (self.if_reg & 0x1F) | 0xE0,
             0xFF10..=0xFF3F => self.apu.read_reg(addr),
-            0xFF40..=0xFF45 | 0xFF47..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => {
-                self.ppu.read_reg(addr)
-            }
+            0xFF40..=0xFF45 | 0xFF47..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => self.ppu.read_reg(addr),
             0xFF46 => self.oam_dma_reg,
             0xFF4D => {
                 if self.mode.is_cgb_native() {
@@ -749,7 +757,11 @@ impl GbBus {
                 self.sb = val;
             }
             0xFF02 => {
-                let mask = if self.mode.is_cgb_native() { 0x83 } else { 0x81 };
+                let mask = if self.mode.is_cgb_native() {
+                    0x83
+                } else {
+                    0x81
+                };
                 self.sc = (val & mask) | (!mask);
                 if (val & 0x81) == 0x81 {
                     if self.serial_bits_left == 0 {
@@ -767,7 +779,11 @@ impl GbBus {
                 }
                 // DIV reset can also trigger a serial clock falling edge.
                 let new_ser = self.serial_clock_bit();
-                if self.prev_serial_clk && !new_ser && (self.sc & 0x81) == 0x81 && self.serial_bits_left > 0 {
+                if self.prev_serial_clk
+                    && !new_ser
+                    && (self.sc & 0x81) == 0x81
+                    && self.serial_bits_left > 0
+                {
                     self.sb = (self.sb << 1) | 1;
                     self.serial_bits_left -= 1;
                     if self.serial_bits_left == 0 {

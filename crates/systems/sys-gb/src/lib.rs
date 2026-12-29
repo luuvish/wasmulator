@@ -69,7 +69,9 @@ impl WasmulatorGb {
 
     /// Enables or disables authentic CGB reflective TFT LCD color correction.
     pub fn set_gb_color_correction(&mut self, enabled: bool) {
-        self.bridge_mut().machine_mut().set_color_correction(enabled);
+        self.bridge_mut()
+            .machine_mut()
+            .set_color_correction(enabled);
         let _ = self.bridge_mut().memory_epoch();
     }
 

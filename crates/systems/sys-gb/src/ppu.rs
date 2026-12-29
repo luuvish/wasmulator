@@ -840,7 +840,9 @@ impl Ppu {
                     if best_obj_color != 0 {
                         if dmg_obj_prio {
                             let sp_x = u16::from(sp.x);
-                            if sp_x > best_obj_x || (sp_x == best_obj_x && sp.oam_index > best_obj_oam) {
+                            if sp_x > best_obj_x
+                                || (sp_x == best_obj_x && sp.oam_index > best_obj_oam)
+                            {
                                 continue;
                             }
                         } else if sp.oam_index > best_obj_oam {
