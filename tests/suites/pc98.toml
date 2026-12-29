@@ -1,0 +1,295 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room NEC PC-9801 / PC-9821 verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/pc98.toml [--filter <name>]
+#
+# All 6 clean-room IPL-bootable PC-98 hardware test images (5 Anex86 1.25 MB 2HD `.fdi`
+# floppies + 1 compact Anex86 `.hdi` HDD) are generated deterministically on demand into
+# git-ignored `local/test-suites/pc98/open-tests/` via:
+#   python3 tools/pc98-open-tests/generate_pc98_tests.py
+#   python3 tools/pc98-open-tests/generate_pc98_tests.py --verify
+# Zero `.fdi`/`.hdi` disk images, proprietary NEC ROMs, or binary files are committed to Git.
+#
+# Full Tier 1 shared silicon & engine suites (`cpu-x86` 8086/V30/286/386DX + 80387 x87 FPU +
+# Stage 2 `runtime-jit`, YM2203/YM2608 `sound-opn`, uPD765A `fdc-disk`, embedded JIS X 0208
+# `jis-font`, `cdrom-drive`, and `sys-pc98` Dual-uPD7220/GRCG/EGC/PEGC/CoW/HLE/BYO) run via:
+#   cargo test -p wasmulator-runtime-jit --release
+#   cargo test -p wasmulator-cpu-x86 --release
+#   cargo test -p wasmulator-sound-opn --release
+#   cargo test -p wasmulator-fdc-disk --release
+#   cargo test -p wasmulator-jis-font --release
+#   cargo test -p wasmulator-cdrom-drive --release
+#   cargo test -p wasmulator-pc98 --release
+
+schema_version = 1
+system = "pc98"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+# - Rewind round-trip determinism (stride-4 4 KiB Dirty-Page XOR+LZ4):
+#   run(N), rewind(K), replay(K) == bit-exact state/frame/audio
+# - Smoke movie (`tests/movies/pc98-smoke.wmov.jsonl`, WMOV v2) exercises all 16 rows of the
+#   16x8 PC-98 keyboard matrix (Intl & JIS layouts), 2P 6-button OPN joypads, and relative
+#   PC-98 Bus Mouse deltas & L/R buttons (verified 120f xxhash64 = ffd573a4f05e089d on pc9821).
+[determinism]
+profile = "pc9821"
+smoke_rom = "pc98/open-tests/pc98-grcg-egc-16col.fdi"
+smoke_movie = "tests/movies/pc98-smoke.wmov.jsonl"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. HLE Disk IPL Boot, INT 18h, Master uPD7220 80x25 TVRAM & JIS Kanji L1/L2
+# =============================================================================
+
+[[cases]]
+name = "pc98-vm-ipl-gdc-kanji"
+suite = "pc98-open-tests"
+category = "gdc"
+profile = "pc9801vm"
+rom = "pc98/open-tests/pc98-ipl-gdc-kanji.fdi"
+frames = 120
+required = true
+description = "PC-9801VM (NEC V30) HLE IPL boot, INT 18h, Master uPD7220 80x25 TVRAM/attrs & CG port ANK/JIS L1+L2"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "8f543481f0777b2e"
+
+[[cases]]
+name = "pc98-vx-ipl-gdc-kanji"
+suite = "pc98-open-tests"
+category = "gdc"
+profile = "pc9801vx"
+rom = "pc98/open-tests/pc98-ipl-gdc-kanji.fdi"
+frames = 120
+required = true
+description = "PC-9801VX (80286) HLE IPL boot, INT 18h, Master uPD7220 80x25 TVRAM/attrs & CG port ANK/JIS L1+L2"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "8f543481f0777b2e"
+
+[[cases]]
+name = "pc98-9821-ipl-gdc-kanji"
+suite = "pc98-open-tests"
+category = "gdc"
+profile = "pc9821"
+rom = "pc98/open-tests/pc98-ipl-gdc-kanji.fdi"
+frames = 120
+required = true
+description = "PC-9821 (80386DX) HLE IPL boot, INT 18h, Master uPD7220 80x25 TVRAM/attrs & CG port ANK/JIS L1+L2"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "8f543481f0777b2e"
+
+# =============================================================================
+# 2. Slave uPD7220 640x400 4-Plane, 16-Color Analog Palette, GRCG & EGC Blitter
+# =============================================================================
+
+[[cases]]
+name = "pc98-vm-grcg-16col"
+suite = "pc98-open-tests"
+category = "grcg-egc"
+profile = "pc9801vm"
+rom = "pc98/open-tests/pc98-grcg-egc-16col.fdi"
+frames = 120
+required = true
+description = "PC-9801VM (NEC V30) Slave uPD7220 640x400 4-plane, 16-col GRB444 palette & GRCG TDW/RMW/TCR"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "d5b18251f6d8393b"
+
+[[cases]]
+name = "pc98-vx-grcg-egc-16col"
+suite = "pc98-open-tests"
+category = "grcg-egc"
+profile = "pc9801vx"
+rom = "pc98/open-tests/pc98-grcg-egc-16col.fdi"
+frames = 120
+required = true
+description = "PC-9801VX (80286) Slave uPD7220 640x400 4-plane, 16-col GRB444 palette, GRCG & EGC ROP/bit-shift"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "60b1d19b5ed87746"
+
+[[cases]]
+name = "pc98-9821-grcg-egc-16col"
+suite = "pc98-open-tests"
+category = "grcg-egc"
+profile = "pc9821"
+rom = "pc98/open-tests/pc98-grcg-egc-16col.fdi"
+frames = 120
+required = true
+description = "PC-9821 (80386DX) Slave uPD7220 640x400 4-plane, 16-col GRB444 palette, GRCG & EGC ROP/bit-shift"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "2e02e7f2c3e35052"
+
+# =============================================================================
+# 3. PC-9821 256-Color PEGC (640x480), 386 32-Bit Protected Mode, Paging & x87 FPU
+# =============================================================================
+
+[[cases]]
+name = "pc98-9821-pegc-386-pm-fpu"
+suite = "pc98-open-tests"
+category = "pegc-386-fpu"
+profile = "pc9821"
+rom = "pc98/open-tests/pc98-pegc-386-pm-fpu.fdi"
+frames = 120
+required = true
+description = "PC-9821 A20, 256-col 640x480 PEGC linear+banked, 386 32-bit PM + 4 KiB paging + 80387 x87 FPU"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "06157df77a8dc554"
+
+# =============================================================================
+# 4. PC-9801-26K OPN, PC-9801-86 OPNA + PCM FIFO, CS4231 WSS, PIT & Dual i8259A
+# =============================================================================
+
+[[cases]]
+name = "pc98-vm-opn-26k-sound"
+suite = "pc98-open-tests"
+category = "audio"
+profile = "pc9801vm"
+pc98_sound = "26k"
+rom = "pc98/open-tests/pc98-opn-86-cs4231.fdi"
+frames = 120
+required = true
+description = "PC-9801VM (PC-9801-26K YM2203 OPN) FM/SSG/Timers, PIT buzzer & Dual i8259A IRQ telemetry"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "acbd9e7c08ada338"
+
+[[cases]]
+name = "pc98-vx-opna-86-sound"
+suite = "pc98-open-tests"
+category = "audio"
+profile = "pc9801vx"
+pc98_sound = "86"
+rom = "pc98/open-tests/pc98-opn-86-cs4231.fdi"
+frames = 120
+required = true
+description = "PC-9801VX (PC-9801-86 YM2608 OPNA + 16-bit PCM FIFO) FM/SSG/Rhythm/ADPCM-B/PCM & IRQ12 telemetry"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "965f0830667af215"
+
+[[cases]]
+name = "pc98-9821-opna-86-cs4231-sound"
+suite = "pc98-open-tests"
+category = "audio"
+profile = "pc9821"
+pc98_sound = "86-cs4231"
+rom = "pc98/open-tests/pc98-opn-86-cs4231.fdi"
+frames = 120
+required = true
+description = "PC-9821 (OPNA-86 + CS4231 WSS 16-bit Stereo PCM) Sound ID, FM/PCM/WSS, PIT & Dual i8259A IRQs"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "4aa804ee2a040482"
+
+# =============================================================================
+# 5. uPD765A Writable FDD0 R/W, Co-Mounted HDD0 CoW R/W & INT 1Ch BCD Calendar RTC
+# =============================================================================
+
+[[cases]]
+name = "pc98-9821-fdd-standalone-rtc"
+suite = "pc98-open-tests"
+category = "storage"
+profile = "pc9821"
+rom = "pc98/open-tests/pc98-fdd-hdd-cow.fdi"
+frames = 120
+required = true
+description = "PC-9821 INT 1Bh standalone writable uPD765A FDD0 (0x90) sector R/W & INT 1Ch BCD RTC"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "c5975d35665dbfb3"
+
+[[cases]]
+name = "pc98-vx-fdd-hdd-cow-comount"
+suite = "pc98-open-tests"
+category = "storage"
+profile = "pc9801vx"
+rom = "pc98/open-tests/pc98-fdd-hdd-cow.fdi"
+hdd = "pc98/open-tests/pc98-hdd-boot.hdi"
+frames = 120
+required = true
+description = "PC-9801VX INT 1Bh co-mounted FDD0 (0x90) + HDD0 (0x80) CoW R/W & INT 1Ch BCD RTC"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "05f7d45210d100b3"
+
+[[cases]]
+name = "pc98-9821-fdd-hdd-cow-comount"
+suite = "pc98-open-tests"
+category = "storage"
+profile = "pc9821"
+rom = "pc98/open-tests/pc98-fdd-hdd-cow.fdi"
+hdd = "pc98/open-tests/pc98-hdd-boot.hdi"
+frames = 120
+required = true
+description = "PC-9821 INT 1Bh co-mounted FDD0 (0x90) + HDD0 (0x80) CoW R/W & INT 1Ch BCD RTC"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "05f7d45210d100b3"
+
+# =============================================================================
+# 6. Standalone CoW HDD0 (.hdi) IPL Boot, Partition Table & CoW Generation R/W
+# =============================================================================
+
+[[cases]]
+name = "pc98-vx-hdd-boot-cow"
+suite = "pc98-open-tests"
+category = "hdd"
+profile = "pc9801vx"
+rom = "pc98/open-tests/pc98-hdd-boot.hdi"
+frames = 120
+required = true
+description = "PC-9801VX standalone CoW .hdi HDD0 IPL boot, PC-98 partition table, Gen $01 CoW R/W & RTC"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "8e11d42e01af7135"
+
+[[cases]]
+name = "pc98-9821-hdd-boot-cow"
+suite = "pc98-open-tests"
+category = "hdd"
+profile = "pc9821"
+rom = "pc98/open-tests/pc98-hdd-boot.hdi"
+frames = 120
+required = true
+description = "PC-9821 standalone CoW .hdi HDD0 IPL boot, PC-98 partition table, Gen $01 CoW R/W & RTC"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "8e11d42e01af7135"
