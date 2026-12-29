@@ -116,3 +116,277 @@ description = "PSX PAL 50.00 Hz scanline/VBlank/SPU-DRC timing & framebuffer ver
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
 expected_hash = ""
+
+# =============================================================================
+# 2. JaCzekanski/ps1-tests (MIT, build-158) — Real PlayStation 1 Hardware ROMs
+# =============================================================================
+
+[[cases]]
+name = "ps1-tests-dma-otc"
+suite = "psx-ps1-tests"
+category = "dma"
+rom = "psx/ps1-tests/dma/otc-test/otc-test.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests DMA Channel 6 OTC reverse linked-list & register verification (15/15 PASS)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-dma-dpcr"
+suite = "psx-ps1-tests"
+category = "dma"
+rom = "psx/ps1-tests/dma/dpcr/dpcr.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests DPCR channel enable & priority verification"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gte-test-all"
+suite = "psx-ps1-tests"
+category = "gte"
+rom = "psx/ps1-tests/gte/test-all/test-all.exe"
+region = "ntsc"
+frames = 60
+required = true
+description = "JaCzekanski/ps1-tests GTE full COP2 instruction & flag verification (1150/1150 PASS)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gpu-gp0-e1"
+suite = "psx-ps1-tests"
+category = "gpu"
+rom = "psx/ps1-tests/gpu/gp0-e1/gp0-e1.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests GP0(E1) & GP1(09) texture-disable bit verification (10/10 PASS)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gpu-mask-bit"
+suite = "psx-ps1-tests"
+category = "gpu"
+rom = "psx/ps1-tests/gpu/mask-bit/mask-bit.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests GPU GP0(E6) mask bit check/set & stickiness verification (5/5 PASS)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gpu-quad"
+suite = "psx-ps1-tests"
+category = "gpu"
+rom = "psx/ps1-tests/gpu/quad/quad.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests GPU semi-transparent & shaded quad rasterization (0 diffs vs PS1 vram.png)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gpu-rectangles"
+suite = "psx-ps1-tests"
+category = "gpu"
+rom = "psx/ps1-tests/gpu/rectangles/rectangles.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests GPU flat/textured/modulated rectangles (0 diffs vs PS1 vram.png)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gpu-texture-flip"
+suite = "psx-ps1-tests"
+category = "gpu"
+rom = "psx/ps1-tests/gpu/texture-flip/texture-flip.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests GPU GP0(E1) rectangle X/Y texture flip (0 diffs vs PS1 vram.png)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gpu-transparency"
+suite = "psx-ps1-tests"
+category = "gpu"
+rom = "psx/ps1-tests/gpu/transparency/transparency.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests GPU 4 semi-transparency blend modes & STP bit (0 display diffs vs PS1 vram.png)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gpu-clipping"
+suite = "psx-ps1-tests"
+category = "gpu"
+rom = "psx/ps1-tests/gpu/clipping/clipping.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests GPU GP0(E3/E4) draw-area clipping & 1023x511 max span check"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gpu-vram-overlap"
+suite = "psx-ps1-tests"
+category = "gpu"
+rom = "psx/ps1-tests/gpu/vram-to-vram-overlap/vram-to-vram-overlap.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests GPU GP0(80) overlapping VRAM-to-VRAM 16-halfword burst copy"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-gpu-animated-triangle"
+suite = "psx-ps1-tests"
+category = "gpu"
+rom = "psx/ps1-tests/gpu/animated-triangle/animated-triangle.exe"
+region = "ntsc"
+frames = 60
+required = true
+description = "JaCzekanski/ps1-tests GPU double-buffered animated Gouraud triangle & VSync"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-mdec-4bit"
+suite = "psx-ps1-tests"
+category = "mdec"
+rom = "psx/ps1-tests/mdec/4bit/4bit.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests MDEC 4-bit monochrome decode (32/32 bytes & 524,288/524,288 VRAM px bit-exact)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-mdec-frame-15bit-dma"
+suite = "psx-ps1-tests"
+category = "mdec"
+rom = "psx/ps1-tests/mdec/frame/frame-15bit-dma.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests MDEC 320x240 15-bit DMA0/DMA1 full-frame macroblock decode"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-mdec-frame-24bit-dma"
+suite = "psx-ps1-tests"
+category = "mdec"
+rom = "psx/ps1-tests/mdec/frame/frame-24bit-dma.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests MDEC 320x240 24-bit DMA0/DMA1 full-frame macroblock decode"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-spu-memory-transfer"
+suite = "psx-ps1-tests"
+category = "spu"
+rom = "psx/ps1-tests/spu/memory-transfer/memory-transfer.exe"
+region = "ntsc"
+frames = 30
+required = true
+description = "JaCzekanski/ps1-tests SPU DMA4 SyncMode 0/1, timing, and Sound RAM transfer verification (9/9 PASS)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-spu-stereo"
+suite = "psx-ps1-tests"
+category = "spu"
+rom = "psx/ps1-tests/spu/stereo/stereo.exe"
+region = "ntsc"
+frames = 60
+required = true
+description = "JaCzekanski/ps1-tests SPU 4-sample ADPCM stereo L/R channel verification"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ps1-tests-timers"
+suite = "psx-ps1-tests"
+category = "timing"
+rom = "psx/ps1-tests/timers/timers.exe"
+region = "ntsc"
+frames = 90
+required = true
+description = "JaCzekanski/ps1-tests Root Timers 0/1/2 SysClk, DotClock (5 resolutions), HBlank & SyncMode 0..3"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

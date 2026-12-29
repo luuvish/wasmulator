@@ -404,13 +404,18 @@ impl PsxMachine {
         }
     }
 
-    /// Advances subsystems (timers, SIO0, CD-ROM, SPU 44.1 kHz audio) by `cycles` R3000A cycles.
+    /// Advances subsystems (timers, DMA4, SIO0, CD-ROM, SPU 44.1 kHz audio) by `cycles` R3000A cycles.
     fn advance_peripherals(&mut self, cycles: u32, record_audio: bool) {
+        let dotclock_div = self.bus.gpu.dotclock_divider();
         let mut irq = 0u32;
-        irq |= self.bus.timers.tick(cycles);
+        irq |= self.bus.timers.tick_with_dotclock(cycles, dotclock_div);
         irq |= self.bus.sio.tick(cycles);
         irq |= self.bus.cdrom.tick(cycles);
         self.bus.i_stat |= irq;
+        if self.bus.dma.dma4_busy_cycles > 0 {
+            self.bus.tick_dma4(cycles);
+            self.flush_dma_icache_invalidations();
+        }
 
         self.audio_cycle_acc = self.audio_cycle_acc.wrapping_add(cycles);
         while self.audio_cycle_acc >= PSX_CYCLES_PER_AUDIO_SAMPLE {
@@ -534,26 +539,61 @@ impl Machine for PsxMachine {
                 }
             }
 
-            let mut line_rem = cycles_per_line;
-            while line_rem > 0 {
+            let hblank_cycles = 348u32;
+            let active_line_cycles = cycles_per_line.saturating_sub(hblank_cycles);
+            let mut line_pos = 0u32;
+            self.bus.timers.in_hblank = false;
+            let mut hblank_entered = false;
+
+            while line_pos < cycles_per_line {
+                let line_rem = cycles_per_line - line_pos;
+                let fine_timers =
+                    self.bus.timers.fine_sync_cycles > 0 || self.bus.timers.timers[0].sync_enable();
+                if fine_timers && !hblank_entered && line_pos >= active_line_cycles {
+                    hblank_entered = true;
+                    let h_irq = self.bus.timers.set_hblank(true);
+                    self.bus.i_stat |= h_irq;
+                }
+
                 // Run full scanline chunks by default (DMA/PGXP/CACHE_CTRL yield immediately),
-                // dropping to fine granularity only while an SIO0 serial ACK timer is active.
-                let quantum = if self.bus.sio.ack_cycles > 0 {
-                    line_rem.min(self.bus.sio.ack_cycles.min(CPU_QUANTUM_CYCLES))
+                // dropping to fine granularity only while SIO0 ACK, timed DMA4, or root timers
+                // are actively polled.
+                let mut quantum = if fine_timers {
+                    let seg_rem = if !hblank_entered {
+                        active_line_cycles - line_pos
+                    } else {
+                        line_rem
+                    };
+                    if self.bus.timers.fine_sync_cycles > 0 {
+                        seg_rem.min(16)
+                    } else {
+                        seg_rem
+                    }
                 } else {
                     line_rem
                 };
+                if self.bus.dma.dma4_busy_cycles > 0 {
+                    quantum = quantum.min(self.bus.dma.dma4_busy_cycles.min(16));
+                }
+                if self.bus.sio.ack_cycles > 0 {
+                    quantum = quantum.min(self.bus.sio.ack_cycles.min(CPU_QUANTUM_CYCLES));
+                }
+                quantum = quantum.max(1);
+
                 self.bus.yield_requested = false;
                 let ran = self.cpu.step_block(&mut self.bus, quantum).max(1);
                 self.sync_post_cpu_chunk();
                 self.advance_peripherals(ran, true);
                 total_cycles = total_cycles.saturating_add(u64::from(ran));
                 total_instrs = total_instrs.saturating_add(u64::from(ran));
-                line_rem = line_rem.saturating_sub(ran);
+                line_pos = line_pos.saturating_add(ran);
             }
 
-            let h_irq = self.bus.timers.on_hblank();
-            self.bus.i_stat |= h_irq;
+            if !hblank_entered {
+                let h_irq = self.bus.timers.set_hblank(true);
+                self.bus.i_stat |= h_irq;
+            }
+            self.bus.timers.in_hblank = false;
         }
 
         // Emit deterministic WGP1 `SHADER_PSX_3D` command stream if host supplied a buffer.

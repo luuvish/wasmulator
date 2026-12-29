@@ -34,6 +34,9 @@ pub struct PsxMdec {
     command: MdecCommand,
     /// Remaining 32-bit parameter words expected for the active command.
     remaining_words: u32,
+    /// True immediately after power-on or `MDEC_CTRL` bit 31 reset (until first command),
+    /// so `MDECSTAT[15:0]` reads `0x0000` (`0x8004_0000`) per real PS1 silicon.
+    after_reset: bool,
     /// Output depth (`0 = 4-bit`, `1 = 8-bit`, `2 = 24-bit`, `3 = 15-bit`).
     out_depth: u8,
     /// Signed output offset flag (`true` = signed `-128..127`, `false` = unsigned `0..255`).
@@ -71,6 +74,7 @@ impl PsxMdec {
         Self {
             command: MdecCommand::Idle,
             remaining_words: 0,
+            after_reset: true,
             out_depth: 0,
             out_signed: false,
             out_set_bit15: false,
@@ -89,6 +93,7 @@ impl PsxMdec {
     pub fn reset(&mut self) {
         self.command = MdecCommand::Idle;
         self.remaining_words = 0;
+        self.after_reset = true;
         self.out_depth = 0;
         self.out_signed = false;
         self.out_set_bit15 = false;
@@ -110,6 +115,12 @@ impl PsxMdec {
     #[inline]
     pub fn dma1_request(&self) -> bool {
         self.dma1_enable && !self.out_fifo.is_empty()
+    }
+
+    /// Returns the number of decoded 32-bit words currently buffered in the Data-Out FIFO.
+    #[inline]
+    pub fn out_fifo_len(&self) -> usize {
+        self.out_fifo.len()
     }
 
     /// Reads MDEC Status Register (`0x1F80_1824`).
@@ -135,8 +146,12 @@ impl PsxMdec {
             s |= 1 << 23;
         }
         s |= u32::from(self.current_block & 7) << 16;
-        let rem_minus_1 = self.remaining_words.wrapping_sub(1) & 0xFFFF;
-        s | rem_minus_1
+        let rem_low = if self.after_reset {
+            0
+        } else {
+            self.remaining_words.wrapping_sub(1) & 0xFFFF
+        };
+        s | rem_low
     }
 
     /// Writes MDEC Control / Reset Register (`0x1F80_1824`).
@@ -145,6 +160,7 @@ impl PsxMdec {
             // Reset MDEC (preserves quant/scale tables per hardware spec).
             self.command = MdecCommand::Idle;
             self.remaining_words = 0;
+            self.after_reset = true;
             self.out_depth = 0;
             self.out_signed = false;
             self.out_set_bit15 = false;
@@ -166,6 +182,7 @@ impl PsxMdec {
     /// Writes one 32-bit command or parameter word to MDEC Command/Data (`0x1F80_1820` / DMA0).
     pub fn write_command(&mut self, word: u32) {
         if self.command == MdecCommand::Idle {
+            self.after_reset = false;
             let cmd = (word >> 29) & 0x07;
             self.out_depth = ((word >> 27) & 0x03) as u8;
             self.out_signed = ((word >> 26) & 1) != 0;
@@ -362,7 +379,7 @@ impl PsxMdec {
                 k += run + 1;
                 if k < 64 {
                     let ac = sign_extend_10(n & 0x03FF);
-                    let deq = (ac * i32::from(qt[k]) * q_scale + 4) / 8;
+                    let deq = (ac * i32::from(qt[k]) * q_scale + 4) >> 3;
                     coeffs[ZIGZAG[k]] = deq.clamp(-0x400, 0x3FF);
                 }
             }
@@ -372,7 +389,8 @@ impl PsxMdec {
         true
     }
 
-    /// Separable 2D 8×8 IDCT using `scale_table` (Q2.13 fixed-point scaled cleanly to `[-128, 127]`).
+    /// Separable 2D 8×8 IDCT using `scale_table` (PS1 Q1.15 fixed-point, `0x5A82 = 23170`,
+    /// yielding exact `1/2^32` total two-pass scale clamped to `[-128, 127]`).
     fn idct_8x8(&self, src: &[i32; 64], dst: &mut [i16; 64]) {
         let mut temp = [0i64; 64];
         // Pass 1: 1D IDCT along columns -> `temp[y * 8 + x]`
@@ -382,7 +400,7 @@ impl PsxMdec {
                 for u in 0..8 {
                     sum += i64::from(src[u * 8 + x]) * i64::from(self.scale_table[u * 8 + y]);
                 }
-                temp[y * 8 + x] = (sum + 0x1000) >> 13;
+                temp[y * 8 + x] = (sum + 0x4000) >> 15;
             }
         }
         // Pass 2: 1D IDCT along rows -> `dst[y * 8 + x]`
@@ -392,7 +410,7 @@ impl PsxMdec {
                 for u in 0..8 {
                     sum += temp[y * 8 + u] * i64::from(self.scale_table[u * 8 + x]);
                 }
-                let px = ((sum + 0x2000) >> 14).clamp(-128, 127);
+                let px = ((sum + 0x1_0000) >> 17).clamp(-128, 127);
                 dst[y * 8 + x] = px as i16;
             }
         }
@@ -411,11 +429,11 @@ impl PsxMdec {
                     .push_back(u32::from_le_bytes([b0, b1, b2, b3]));
             }
         } else {
-            // 4-bit monochrome: 32 bytes -> 8 u32 words
+            // 4-bit monochrome: 32 bytes -> 8 u32 words (PS1 rounds to nearest 4-bit nibble: `(v + 8) >> 4`)
             for chunk in y_blk.chunks_exact(8) {
                 let mut w = 0u32;
                 for (i, &v) in chunk.iter().enumerate() {
-                    let q = (((i32::from(v) + offset).clamp(0, 255)) >> 4) as u32;
+                    let q = (((i32::from(v) + offset + 8).clamp(0, 255)) >> 4) as u32;
                     w |= (q & 0xF) << (i * 4);
                 }
                 self.out_fifo.push_back(w);
@@ -509,15 +527,15 @@ const fn pack_rgb555(px: [u8; 3]) -> u16 {
     r | (g << 5) | (b << 10)
 }
 
-/// Standard PS1 cosine IDCT scale table (Q2.13 fixed-point) for clean power-on defaults.
+/// Standard PS1 cosine IDCT scale table (Q1.15 fixed-point, `0x5A82 = 23170`) for clean defaults.
 fn default_scale_table() -> Vec<i16> {
     let mut table = vec![0i16; 64];
     let pi = core::f64::consts::PI;
     for u in 0..8 {
         let cu = if u == 0 { 1.0 / 2.0f64.sqrt() } else { 1.0 };
         for x in 0..8 {
-            let val = 0.5 * cu * ((2.0 * (x as f64) + 1.0) * (u as f64) * pi / 16.0).cos();
-            table[u * 8 + x] = (val * 16384.0).round().clamp(-32768.0, 32767.0) as i16;
+            let val = cu * ((2.0 * (x as f64) + 1.0) * (u as f64) * pi / 16.0).cos();
+            table[u * 8 + x] = (val * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
         }
     }
     table
