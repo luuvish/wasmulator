@@ -679,6 +679,7 @@ impl Machine for PspMachine {
             gpu_command_bytes,
             video_updated: ctx.present_video,
             persistent_dirty: self.bus.hle.io.ms0_dirty,
+            rumble: [[0; 2]; 4],
         })
     }
 

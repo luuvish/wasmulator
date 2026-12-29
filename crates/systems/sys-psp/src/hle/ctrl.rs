@@ -100,7 +100,7 @@ impl CtrlState {
     /// Translates host [`InputFrame`] neutral buttons + 2-axis analog stick into a PSP
     /// [`CtrlSample`] and pushes it into the 64-entry history ring.
     pub fn update_from_input(&mut self, input: &InputFrame, timestamp_us: u32, config: &PspConfig) {
-        let b = input.pad0_buttons;
+        let b = input.pad_buttons[0];
         let hold = (b & button_bits::HOLD) != 0;
 
         let mut psp_buttons = 0u32;
@@ -153,8 +153,8 @@ impl CtrlState {
             (128u8, 128u8)
         } else {
             map_analog_axes(
-                input.pad0_axes[0],
-                input.pad0_axes[1],
+                input.pad_axes[0][0],
+                input.pad_axes[0][1],
                 config.analog_deadzone_pct,
                 config.analog_circularity_clamp,
             )

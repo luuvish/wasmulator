@@ -710,8 +710,8 @@ fn synthetic_smoke_exercises_vfpu_ge_sw3d_ctrl_audio_threads_io_and_net() {
     m.set_psp_3d_scale(2);
 
     let mut inp = InputFrame::neutral();
-    inp.pad0_buttons = button_bits::UP | button_bits::A | button_bits::L; // UP + E (Circle) + L
-    inp.pad0_axes = [24_000, -16_000, 0, 0];
+    inp.pad_buttons[0] = button_bits::UP | button_bits::A | button_bits::L; // UP + E (Circle) + L
+    inp.pad_axes[0] = [24_000, -16_000, 0, 0, 0, 0];
 
     let (fb, audio_samples, gpu) = run_frames(&mut m, 5, &inp);
 
@@ -1138,8 +1138,8 @@ fn savestate_split_run_determinism_and_latency_within_50ms() {
     let mut split = PspMachine::new();
 
     let mut inp = InputFrame::neutral();
-    inp.pad0_buttons = button_bits::RIGHT | button_bits::B;
-    inp.pad0_axes = [12_000, 8_000, 0, 0];
+    inp.pad_buttons[0] = button_bits::RIGHT | button_bits::B;
+    inp.pad_axes[0] = [12_000, 8_000, 0, 0, 0, 0];
 
     let _ = run_frames(&mut continuous, 8, &inp);
     let _ = run_frames(&mut split, 8, &inp);
@@ -1212,7 +1212,7 @@ fn dirty_page_rewind_roundtrip_determinism() {
     let mut frame_counters = Vec::new();
     for f in 0..18u64 {
         let mut inp = InputFrame::neutral();
-        inp.pad0_axes[0] = ((f as i16) * 1000).clamp(-32_000, 32_000);
+        inp.pad_axes[0][0] = ((f as i16) * 1000).clamp(-32_000, 32_000);
         let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
         let stats = m.run_frame(&mut ctx).unwrap();
         frame_counters.push(m.bus().mem.read32(0x0890_2D00));
@@ -1316,8 +1316,8 @@ fn stage1_ir_and_stage2_wasm_jit_produce_bit_exact_wgp1_and_audio() {
     let mut stage2 = PspMachine::with_config(PspConfig::default().with_use_wasm_jit(true));
 
     let mut inp = InputFrame::neutral();
-    inp.pad0_buttons = button_bits::LEFT | button_bits::Y;
-    inp.pad0_axes = [-18_000, 14_000, 0, 0];
+    inp.pad_buttons[0] = button_bits::LEFT | button_bits::Y;
+    inp.pad_axes[0] = [-18_000, 14_000, 0, 0, 0, 0];
 
     let (fb1, aud1, gpu1) = run_frames(&mut stage1, 20, &inp);
     let (fb2, aud2, gpu2) = run_frames(&mut stage2, 20, &inp);
@@ -1542,7 +1542,7 @@ fn hle_atrac3plus_mp3_display_formats_ctrl_latch_rtc_and_lwmutex() {
 
     // 4. sceCtrl negative read, latch transitions, and HOLD switch
     let mut inp = InputFrame::neutral();
-    inp.pad0_buttons = button_bits::A | button_bits::L;
+    inp.pad_buttons[0] = button_bits::A | button_bits::L;
     let cfg = m.config();
     m.bus_mut().hle.ctrl.update_from_input(&inp, 1000, &cfg);
     let latch = m.bus_mut().hle.ctrl.read_latch(true);
@@ -1551,10 +1551,10 @@ fn hle_atrac3plus_mp3_display_formats_ctrl_latch_rtc_and_lwmutex() {
     assert_eq!(latch.ui_make, expected_mask);
     assert_eq!(neg_samples[0].buttons, !expected_mask);
 
-    // HOLD switch (`pad0_buttons & bit 13`) silences all gameplay buttons & centers analog
+    // HOLD switch (`pad_buttons[0] & bit 13`) silences all gameplay buttons & centers analog
     let mut hold_inp = inp;
-    hold_inp.pad0_buttons |= 1 << 13;
-    hold_inp.pad0_axes = [30_000, -30_000, 0, 0];
+    hold_inp.pad_buttons[0] |= 1 << 13;
+    hold_inp.pad_axes[0] = [30_000, -30_000, 0, 0, 0, 0];
     m.bus_mut()
         .hle
         .ctrl
