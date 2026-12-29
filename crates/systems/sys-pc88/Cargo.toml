@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-pc88"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room NEC PC-8801mkII SR / PC-8801MA system engine for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime-common = { workspace = true }
+wasmulator-wasm-bridge = { workspace = true }
+wasmulator-cpu-z80 = { workspace = true, features = ["serde"] }
+wasmulator-sound-opn = { workspace = true, features = ["serde"] }
+wasmulator-sound-psg = { workspace = true, features = ["serde"] }
+wasmulator-fdc-disk = { workspace = true }
+wasmulator-jis-font = { workspace = true }
+serde = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+postcard = { workspace = true }

@@ -1636,6 +1636,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-jis-font"
+version = "0.1.0"
+
+[[package]]
 name = "wasmulator-msx"
 version = "0.1.0"
 dependencies = [
@@ -1676,6 +1680,23 @@ dependencies = [
  "wasmulator-cpu-6502",
  "wasmulator-runtime-common",
  "wasmulator-sound-opll",
+ "wasmulator-sound-psg",
+ "wasmulator-wasm-bridge",
+]
+
+[[package]]
+name = "wasmulator-pc88"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-z80",
+ "wasmulator-fdc-disk",
+ "wasmulator-jis-font",
+ "wasmulator-runtime-common",
+ "wasmulator-sound-opn",
  "wasmulator-sound-psg",
  "wasmulator-wasm-bridge",
 ]
@@ -1775,6 +1796,16 @@ name = "wasmulator-sound-opll"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "wasmulator-sound-opn"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasmulator-sound-psg",
 ]
 
 [[package]]

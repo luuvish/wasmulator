@@ -1093,6 +1093,9 @@ impl MachineFactory for DefaultMachineFactory {
             SystemId::Psx => Err(CliError::UnsupportedSystem(String::from(
                 "system 'psx' is not wired into wasmulator-cli yet",
             ))),
+            SystemId::Pc88 => Err(CliError::UnsupportedSystem(String::from(
+                "system 'pc88' is not wired into wasmulator-cli yet",
+            ))),
         }
     }
 }
