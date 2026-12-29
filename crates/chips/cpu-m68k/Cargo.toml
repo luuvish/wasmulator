@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: MIT
+
 [package]
 name = "wasmulator-cpu-m68k"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-authors = ["wasmulator contributors"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "Clean-room Motorola 68000 CPU core for wasmulator (extensible to MC68030 + MC68881/68882)"
-
-# Standalone during Phase 11 Wave 1; Wave 2 registers this crate into root Cargo.toml.
-[workspace]
 
 [features]
 default = ["alloc"]
@@ -17,8 +15,8 @@ std = ["alloc", "serde?/std"]
 serde = ["dep:serde"]
 
 [dependencies]
-serde = { version = "1.0", default-features = false, features = ["derive"], optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
-miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-serde_json = "1.0"
+miniz_oxide = { workspace = true }
+serde_json = { workspace = true }
