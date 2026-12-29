@@ -1539,6 +1539,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cpu-spc700"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "wasmulator-cpu-z80"
 version = "0.1.0"
 dependencies = [
@@ -1592,6 +1601,28 @@ version = "0.1.0"
 dependencies = [
  "lz4_flex",
  "miniz_oxide 0.8.9",
+ "serde",
+ "serde_json",
+ "wasmulator-core-api",
+]
+
+[[package]]
+name = "wasmulator-snes"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-runtime-common",
+ "wasmulator-wasm-bridge",
+]
+
+[[package]]
+name = "wasmulator-snes-coproc"
+version = "0.1.0"
+dependencies = [
+ "postcard",
  "serde",
  "serde_json",
  "wasmulator-core-api",
