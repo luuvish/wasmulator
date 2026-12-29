@@ -265,6 +265,25 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Pc88 {
+        let prof = if app.pc88_profile_label.is_empty() {
+            "mk2sr"
+        } else {
+            app.pc88_profile_label.as_str()
+        };
+        let mode = if app.pc88_mode_label.is_empty() {
+            "V2"
+        } else {
+            app.pc88_mode_label.as_str()
+        };
+        let scan_tag = if app.pc88_scanlines_200 { "|SCAN" } else { "" };
+        Span::styled(
+            format!(
+                " CPU:{} [{prof}|{mode}{scan_tag}] ",
+                app.inspector_cache.cpu_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -312,6 +331,8 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
         }
     } else if is_psp {
         String::from(" 480x272 16:9")
+    } else if sys == SystemId::Pc88 {
+        String::from(" 640x400 4:3")
     } else {
         app.framebuffer
             .meta(0)
@@ -651,6 +672,29 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
+    if sys == SystemId::Pc88 && cache.selected_cpu_id == 0 && !cache.sub_z80_registers.is_empty() {
+        let find_sub = |name: &str| {
+            cache
+                .sub_z80_registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Sub Z80: PC:{:04X} SP:{:04X} AF:{:04X} BC:{:04X} DE:{:04X} HL:{:04X}",
+                find_sub("PC") & 0xFFFF,
+                find_sub("SP") & 0xFFFF,
+                find_sub("AF") & 0xFFFF,
+                find_sub("BC") & 0xFFFF,
+                find_sub("DE") & 0xFFFF,
+                find_sub("HL") & 0xFFFF,
+            ),
+            Style::default().fg(Color::LightCyan),
+        )));
+    }
+
     let addr_w = if is_nds || is_psp || is_gba || is_psx {
         8
     } else if is_snes && cache.selected_cpu_id != 1 {
@@ -827,10 +871,16 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_gba = sys == SystemId::Gba;
     let is_gb = sys == SystemId::Gb;
     let is_psx = sys == SystemId::Psx;
+    let is_pc88 = sys == SystemId::Pc88;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
             v.scanline, v.dot
+        )
+    } else if is_pc88 {
+        format!(
+            " [4] PC-88 GVRAM / TVRAM / ALU / OPN / FDD (SL:{:03}) ",
+            v.scanline
         )
     } else if is_snes {
         format!(
@@ -905,6 +955,32 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             lines.push(Line::from(Span::styled(
                 format!("SIO0: {sio}"),
                 Style::default().fg(Color::Cyan),
+            )));
+        }
+    }
+
+    // PC-8801 GVRAM/TVRAM/Palette/ALU, OPN/OPNA Audio, and Dual FDD / Cassette telemetry
+    if is_pc88 {
+        if let Some(vid) = &app.inspector_cache.pc88_video_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {vid}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.pc88_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("OPN : {aud}"),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(sto) = &app.inspector_cache.pc88_storage_summary {
+            lines.push(Line::from(Span::styled(
+                format!("FDD : {sto}"),
+                Style::default().fg(Color::Yellow),
             )));
         }
     }
@@ -1275,7 +1351,12 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_gba = app.machine.descriptor().id == SystemId::Gba;
     let is_gb = app.machine.descriptor().id == SystemId::Gb;
     let is_psx = app.machine.descriptor().id == SystemId::Psx;
-    let hints = if app.has_keyboard && app.keyboard_capture {
+    let is_pc88 = app.machine.descriptor().id == SystemId::Pc88;
+    let hints = if is_pc88 && app.keyboard_capture {
+        " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [Alt+H]Kana [Alt+C]Caps [Pause/Alt+X]Stop [F12]Copy [Ctrl+C]Quit"
+    } else if is_pc88 {
+        " [Space]PC88-Space [p/F2]Pause [F6]KB-Cap [F3]Main/Sub [F8/S+F8]Drv1/2 [Ctrl+R/F]Tape [F12]Scan [?]Help [q]Quit"
+    } else if app.has_keyboard && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [F12/Alt+H]Hangul/Code [Alt+C]Caps [Pause/Alt+X]Stop [End/Alt+S]Select [Ctrl+C]Quit"
     } else if app.has_keyboard {
         " [Space]MSX-Space [p/F2]Pause [F6]KB-Cap [F11]Layout [F8/S+F8]DiskA/B [Ctrl+R/F]Tape [F5/F9]State [?]Help [q]Quit"
@@ -1339,6 +1420,9 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               Pause/Alt+X=Stop  End/Alt+S=Select\n\
   MSX Media : F8=Swap/Eject Floppy A  Shift+F8/Alt+8=Swap/Eject Floppy B\n\
               Ctrl+R=Cassette Rewind  Ctrl+F=Cassette Fast-Forward\n\
+  PC-8801   : Space/Arrows/Enter -> Matrix+Joypad  p/F2=Pause  F3/C=Main/Sub Z80\n\
+              F6/Ctrl+K=12x8 KB Capture  F11=Intl/JIS  F12=200-line Scanlines\n\
+              F8=Swap/Eject Drive 1  Shift+F8/Alt+8=Drive 2  Ctrl+R/F=Tape\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
@@ -1621,6 +1705,41 @@ mod tests {
             assert!(psx_screen.contains("SPU : Voices:"));
             assert!(psx_screen.contains("CD  : Tray:"));
             assert!(psx_screen.contains("SIO0: Pad:"));
+        }
+
+        #[cfg(feature = "sys-pc88")]
+        {
+            use wasmulator_core_api::{Machine, MemoryBlockStorage, ResetKind};
+
+            let mut pc88_m = wasmulator_pc88::Pc88Machine::new();
+            pc88_m
+                .mount_media(
+                    0,
+                    Box::new(MemoryBlockStorage::new_writable(
+                        wasmulator_pc88::build_synthetic_smoke_d88(),
+                    )),
+                )
+                .unwrap();
+            pc88_m.reset(ResetKind::Hard);
+            let mut pc88_app = TuiApp::new(
+                Box::new(pc88_m),
+                String::from("pc88-synthetic-smoke.d88"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            pc88_app.step_frame().unwrap();
+            let pc88_screen = render_screen(&pc88_app);
+            assert!(pc88_screen.contains("CPU: Main Z80 (1/2)"));
+            assert!(pc88_screen.contains("Sub Z80: PC:"));
+            assert!(pc88_screen.contains("640x400 4:3"));
+            assert!(pc88_screen.contains("PC-88 GVRAM / TVRAM / ALU / OPN / FDD"));
+            assert!(pc88_screen.contains("VID :"));
+            assert!(pc88_screen.contains("OPN :"));
+            assert!(pc88_screen.contains("FDD :"));
+            assert!(pc88_screen.contains("[Space]PC88-Space"));
+            assert!(pc88_screen.contains("[F8/S+F8]Drv1/2"));
         }
     }
 }

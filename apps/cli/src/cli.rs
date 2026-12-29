@@ -46,17 +46,19 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pc88`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`).
     #[arg(long)]
     pub system: Option<String>,
 
     /// Path to ROM / disc / cartridge image (repeatable; accepts `<path>` or `<slot>=<path>`,
     /// e.g. `--media game.sfc --media 1=game.srm`, `--media game.nds --media 1=game.sav`,
     /// `--media game.iso --media 1=ms0.img`, `--media game.gba --media 1=game.sav`,
-    /// `--media game.gb --media 1=game.sav`, or `--media game.chd --media 1=mc0.mcr --media 2=mc1.mcr`).
+    /// `--media game.gb --media 1=game.sav`, `--media game.chd --media 1=mc0.mcr --media 2=mc1.mcr`,
+    /// or `--media disk1.d88 --media 1=disk2.d88 --media 2=tape.t88`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
+    /// On PC-88, `.d88`/`.d77`/`.dsk` route to Drive 1 (slot 0) and `.t88`/`.cmt` route to Cassette (slot 2).
     #[arg(long)]
     pub media: Vec<String>,
 
@@ -76,15 +78,15 @@ pub struct RunArgs {
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A `.dsk` image (MSX slot 2, mounted writable when permitted).
+    /// Optional Floppy Drive A / Drive 1 image (MSX `.dsk` slot 2; PC-88 `.d88`/`.d77`/`.dsk` slot 0, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B `.dsk` image (MSX slot 3, mounted writable when permitted).
+    /// Optional Floppy Drive B / Drive 2 image (MSX `.dsk` slot 3; PC-88 `.d88`/`.d77`/`.dsk` slot 1, mounted writable when permitted).
     #[arg(long)]
     pub floppy_b: Option<PathBuf>,
 
-    /// Optional Cassette Deck `.cas` image (MSX slot 4).
+    /// Optional Cassette Deck image (MSX `.cas` slot 4; PC-88 `.t88`/`.cmt` slot 2).
     #[arg(long)]
     pub cassette: Option<PathBuf>,
 
@@ -95,11 +97,11 @@ pub struct RunArgs {
     /// Optional BYO coprocessor/system firmware image (repeatable, e.g. `snes-dsp1=dsp1.bin`,
     /// `snes-dsp-lle=...`, `nds-bios7=bios7.bin`, `nds-bios9=bios9.bin`, `nds-firmware=firmware.bin`,
     /// `psp-font=font.pgf`, `gba-bios=gba_bios.bin`, `gb-boot=dmg_boot.bin`, `gbc-boot=cgb_boot.bin`,
-    /// `psx-bios=psx_bios.bin`).
+    /// `psx-bios=psx_bios.bin`, `pc88-n88=n88.rom`, `pc88-n88-0..3=...`, `pc88-disk=disk.rom`, `pc88-kanji=kanji.rom`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; GB/GBC: `auto`, `dmg`, `cgb`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; GB/GBC: `auto`, `dmg`, `cgb`; PC-88: `pc8801mk2sr`/`mk2sr`, `pc8801ma`/`ma`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -196,6 +198,14 @@ pub struct RunArgs {
     /// PSX SIO0 controller mode (`digital` or `dualshock`; defaults to `dualshock`).
     #[arg(long)]
     pub psx_controller: Option<String>,
+
+    /// PC-8801 hardware boot mode (`v2` [default], `v1h`, `v1s`, `n`).
+    #[arg(long)]
+    pub pc88_mode: Option<String>,
+
+    /// Enable 200-line CRT scanlines in PC-8801 `640×400` output.
+    #[arg(long, default_value_t = false)]
+    pub pc88_scanlines: bool,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -399,6 +409,14 @@ pub struct BenchArgs {
     #[arg(long)]
     pub psx_controller: Option<String>,
 
+    /// PC-8801 hardware boot mode (`v2` [default], `v1h`, `v1s`, `n`).
+    #[arg(long)]
+    pub pc88_mode: Option<String>,
+
+    /// Enable 200-line CRT scanlines in PC-8801 `640×400` output.
+    #[arg(long, default_value_t = false)]
+    pub pc88_scanlines: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -452,6 +470,8 @@ impl Default for BenchArgs {
             psx_dither: None,
             no_psx_dither: false,
             psx_controller: None,
+            pc88_mode: None,
+            pc88_scanlines: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -661,6 +681,14 @@ pub struct DebugArgs {
     #[arg(long)]
     pub psx_controller: Option<String>,
 
+    /// PC-8801 hardware boot mode (`v2` [default], `v1h`, `v1s`, `n`).
+    #[arg(long)]
+    pub pc88_mode: Option<String>,
+
+    /// Enable 200-line CRT scanlines in PC-8801 `640×400` output.
+    #[arg(long, default_value_t = false)]
+    pub pc88_scanlines: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -828,6 +856,14 @@ pub struct TuiArgs {
     #[arg(long)]
     pub psx_controller: Option<String>,
 
+    /// PC-8801 hardware boot mode (`v2` [default], `v1h`, `v1s`, `n`).
+    #[arg(long)]
+    pub pc88_mode: Option<String>,
+
+    /// Enable 200-line CRT scanlines in PC-8801 `640×400` output.
+    #[arg(long, default_value_t = false)]
+    pub pc88_scanlines: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -868,7 +904,7 @@ pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) 
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pc88)"
         ))
     })
 }
@@ -915,7 +951,8 @@ fn probe_iso_is_psx(path: &Path) -> bool {
 /// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc`/`.fig`/`.swc` -> SNES,
 /// `.nes`/`.unf`/`.fds` -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX,
 /// `.nds`/`.srl`/`.ids` -> NDS, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> PSP [header-aware `.iso`],
-/// `.gba` -> GBA, `.gb`/`.gbc` -> GB/GBC, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> PSX).
+/// `.gba` -> GBA, `.gb`/`.gbc` -> GB/GBC, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> PSX,
+/// `.d88`/`.d77`/`.t88`/`.cmt` -> PC-8801).
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("sfc")
@@ -929,6 +966,12 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("fds")
     {
         Some(SystemId::Nes)
+    } else if ext.eq_ignore_ascii_case("d88")
+        || ext.eq_ignore_ascii_case("d77")
+        || ext.eq_ignore_ascii_case("t88")
+        || ext.eq_ignore_ascii_case("cmt")
+    {
+        Some(SystemId::Pc88)
     } else if ext.eq_ignore_ascii_case("mx1")
         || ext.eq_ignore_ascii_case("mx2")
         || ext.eq_ignore_ascii_case("dsk")
@@ -1001,7 +1044,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pc88> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.d88/.d77/.t88/.cmt)",
     )))
 }
 
@@ -1045,6 +1088,10 @@ pub fn parse_firmware_specs(bios: &[String], firmware: &[String]) -> Vec<(String
 }
 
 /// Collects optional MSX / multi-slot CLI media flags into `(slot_id, PathBuf)` pairs.
+///
+/// Note: uses MSX slot numbering (`1=CartB, 2=FloppyA, 3=FloppyB, 4=Cassette`).
+/// For system-aware routing (e.g. PC-8801 `0=Drive1, 1=Drive2, 2=Cassette`), use
+/// [`collect_extra_media_slots_for_system`] or [`collect_all_media_slots`].
 pub fn collect_extra_media_slots(
     cart_b: Option<&PathBuf>,
     floppy_a: Option<&PathBuf>,
@@ -1065,6 +1112,42 @@ pub fn collect_extra_media_slots(
         slots.push((4, p.clone()));
     }
     slots
+}
+
+/// System-aware variant of [`collect_extra_media_slots`]:
+/// - On `SystemId::Pc88`: `--floppy-a` -> Drive 1 (slot 0), `--floppy-b` -> Drive 2 (slot 1),
+///   `--cassette` -> Cassette (slot 2).
+/// - On MSX and other systems: `--cart-b` -> slot 1, `--floppy-a` -> slot 2, `--floppy-b` -> slot 3,
+///   `--cassette` -> slot 4.
+pub fn collect_extra_media_slots_for_system(
+    system: SystemId,
+    cart_b: Option<&PathBuf>,
+    floppy_a: Option<&PathBuf>,
+    floppy_b: Option<&PathBuf>,
+    cassette: Option<&PathBuf>,
+) -> Result<Vec<(u8, PathBuf)>, CliError> {
+    if system == SystemId::Pc88 {
+        if let Some(p) = cart_b {
+            return Err(CliError::InvalidArgument(format!(
+                "--cart-b '{}' is not supported on PC-8801 (use --floppy-a / --floppy-b / --cassette)",
+                p.display()
+            )));
+        }
+        let mut slots = Vec::new();
+        if let Some(p) = floppy_a {
+            slots.push((0, p.clone()));
+        }
+        if let Some(p) = floppy_b {
+            slots.push((1, p.clone()));
+        }
+        if let Some(p) = cassette {
+            slots.push((2, p.clone()));
+        }
+        return Ok(slots);
+    }
+    Ok(collect_extra_media_slots(
+        cart_b, floppy_a, floppy_b, cassette,
+    ))
 }
 
 /// Resolved primary media path plus explicit `(slot_id, path)` bindings.
@@ -1190,6 +1273,38 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((slot_id, path));
+        } else if system == SystemId::Pc88
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("d88")
+                    || e.eq_ignore_ascii_case("d77")
+                    || e.eq_ignore_ascii_case("dsk")
+                    || e.eq_ignore_ascii_case("t88")
+                    || e.eq_ignore_ascii_case("cmt")
+            })
+        {
+            let is_tape = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("t88") || e.eq_ignore_ascii_case("cmt"));
+            let primary_is_tape = primary.as_ref().is_some_and(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("t88") || e.eq_ignore_ascii_case("cmt"))
+            });
+            let slot_id = if is_tape {
+                2
+            } else if primary_is_tape && !extra.iter().any(|&(s, _)| s == 0) {
+                0
+            } else {
+                1
+            };
+            if (is_tape && primary_is_tape) || extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
         } else {
             return Err(CliError::InvalidArgument(format!(
                 "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
@@ -1208,7 +1323,9 @@ pub fn collect_all_media_slots(
         extra.push((1, save_path.clone()));
     }
 
-    for (slot_id, path) in collect_extra_media_slots(cart_b, floppy_a, floppy_b, cassette) {
+    for (slot_id, path) in
+        collect_extra_media_slots_for_system(system, cart_b, floppy_a, floppy_b, cassette)?
+    {
         if extra.iter().any(|&(s, _)| s == slot_id) {
             return Err(CliError::InvalidArgument(format!(
                 "media slot {slot_id} specified multiple times (conflict with '{}')",
@@ -2110,5 +2227,184 @@ mod tests {
         assert_eq!(psx_bench.psx_pgxp, Some(true));
         assert_eq!(psx_bench.psx_dither, Some(false));
         assert_eq!(psx_bench.psx_controller.as_deref(), Some("dualshock"));
+    }
+
+    #[test]
+    fn infers_pc88_system_and_parses_pc88_flags_and_media_slots() {
+        assert_eq!(parse_system_id("pc88").unwrap(), SystemId::Pc88);
+        assert_eq!(parse_system_id("PC88").unwrap(), SystemId::Pc88);
+
+        for sample in [
+            "game.d88",
+            "GAME.D88",
+            "disk.d77",
+            "DISK.D77",
+            "tape.t88",
+            "TAPE.T88",
+            "basic.cmt",
+            "BASIC.CMT",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Pc88),
+                "expected SystemId::Pc88 for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Pc88
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "disk1.d88",
+            "--media",
+            "1=disk2.d88",
+            "--cassette",
+            "tape.t88",
+            "--profile",
+            "pc8801ma",
+            "--pc88-mode",
+            "v1h",
+            "--pc88-scanlines",
+            "--firmware",
+            "pc88-n88=n88.rom",
+            "--firmware",
+            "pc88-disk=disk.rom",
+            "--firmware",
+            "pc88-kanji=kanji.rom",
+            "--frames",
+            "30",
+        ])
+        .unwrap();
+        let Command::Run(pc88_run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(pc88_run.system.is_none());
+        assert_eq!(pc88_run.profile.as_deref(), Some("pc8801ma"));
+        assert_eq!(pc88_run.pc88_mode.as_deref(), Some("v1h"));
+        assert!(pc88_run.pc88_scanlines);
+        let (primary, extra) = collect_all_media_slots(
+            SystemId::Pc88,
+            &pc88_run.media,
+            pc88_run.save.as_ref(),
+            pc88_run.cart_b.as_ref(),
+            pc88_run.floppy_a.as_ref(),
+            pc88_run.floppy_b.as_ref(),
+            pc88_run.cassette.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(primary, Some(PathBuf::from("disk1.d88")));
+        assert_eq!(
+            extra,
+            vec![
+                (1, PathBuf::from("disk2.d88")),
+                (2, PathBuf::from("tape.t88")),
+            ]
+        );
+
+        // PC-88 named flags `--floppy-a` -> slot 0, `--floppy-b` -> slot 1, `--cassette` -> slot 2
+        // while MSX preserves `2/3/4`!
+        let (p_named, e_named) = collect_all_media_slots(
+            SystemId::Pc88,
+            &[],
+            None,
+            None,
+            Some(&PathBuf::from("drv1.d88")),
+            Some(&PathBuf::from("drv2.d77")),
+            Some(&PathBuf::from("tape.cmt")),
+        )
+        .unwrap();
+        assert_eq!(p_named, None);
+        assert_eq!(
+            e_named,
+            vec![
+                (0, PathBuf::from("drv1.d88")),
+                (1, PathBuf::from("drv2.d77")),
+                (2, PathBuf::from("tape.cmt")),
+            ]
+        );
+
+        let (_, e_msx) = collect_all_media_slots(
+            SystemId::Msx,
+            &[],
+            None,
+            Some(&PathBuf::from("cart_b.rom")),
+            Some(&PathBuf::from("a.dsk")),
+            Some(&PathBuf::from("b.dsk")),
+            Some(&PathBuf::from("c.cas")),
+        )
+        .unwrap();
+        assert_eq!(
+            e_msx,
+            vec![
+                (1, PathBuf::from("cart_b.rom")),
+                (2, PathBuf::from("a.dsk")),
+                (3, PathBuf::from("b.dsk")),
+                (4, PathBuf::from("c.cas")),
+            ]
+        );
+
+        // PC-88 bench, debug, and tui parse flags cleanly without --media
+        let bench_cli = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "pc88",
+            "--profile",
+            "mk2sr",
+            "--pc88-mode",
+            "v2",
+            "--pc88-scanlines",
+        ])
+        .unwrap();
+        let Command::Bench(pc88_bench) = bench_cli.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(pc88_bench.system.as_deref(), Some("pc88"));
+        assert_eq!(pc88_bench.profile.as_deref(), Some("mk2sr"));
+        assert_eq!(pc88_bench.pc88_mode.as_deref(), Some("v2"));
+        assert!(pc88_bench.pc88_scanlines);
+
+        let dbg_cli = Cli::try_parse_from([
+            "wasmulator",
+            "debug",
+            "--system",
+            "pc88",
+            "--profile",
+            "ma",
+            "--pc88-mode",
+            "n",
+            "--gdb",
+            "127.0.0.1:2345",
+        ])
+        .unwrap();
+        let Command::Debug(pc88_dbg) = dbg_cli.command else {
+            panic!("expected Debug");
+        };
+        assert_eq!(pc88_dbg.profile.as_deref(), Some("ma"));
+        assert_eq!(pc88_dbg.pc88_mode.as_deref(), Some("n"));
+
+        let tui_cli = Cli::try_parse_from([
+            "wasmulator",
+            "tui",
+            "--system",
+            "pc88",
+            "--profile",
+            "pc8801mk2sr",
+            "--pc88-mode",
+            "v1s",
+            "--pc88-scanlines",
+            "--mute",
+        ])
+        .unwrap();
+        let Command::Tui(pc88_tui) = tui_cli.command else {
+            panic!("expected Tui");
+        };
+        assert_eq!(pc88_tui.profile.as_deref(), Some("pc8801mk2sr"));
+        assert_eq!(pc88_tui.pc88_mode.as_deref(), Some("v1s"));
+        assert!(pc88_tui.pc88_scanlines);
     }
 }

@@ -111,7 +111,7 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[3] & 0xFF,
             rec.flags & 0xFF,
         ),
-        SystemId::Msx => format!(
+        SystemId::Msx | SystemId::Pc88 => format!(
             "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"af\":\"0x{:04X}\",\"bc\":\"0x{:04X}\",\"de\":\"0x{:04X}\",\"hl\":\"0x{:04X}\",\"ix\":\"0x{:04X}\",\"iy\":\"0x{:04X}\",\"sp\":\"0x{:04X}\",\"af_alt\":\"0x{:04X}\",\"bc_alt\":\"0x{:04X}\",\"de_alt\":\"0x{:04X}\",\"hl_alt\":\"0x{:04X}\",\"i\":\"0x{:02X}\",\"r\":\"0x{:02X}\",\"wz\":\"0x{:04X}\",\"im\":\"0x{:02X}\",\"iff\":\"0x{:02X}\"}},\"flags\":\"0x{:02X}\"}}",
             rec.cpu_id,
             rec.cycle,
@@ -292,6 +292,8 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
         psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
         psx_controller: args.psx_controller.clone(),
+        pc88_mode: args.pc88_mode.clone(),
+        pc88_scanlines: args.pc88_scanlines,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

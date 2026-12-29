@@ -141,6 +141,8 @@ pub fn execute_bench(
         psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
         psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
         psx_controller: args.psx_controller.clone(),
+        pc88_mode: args.pc88_mode.clone(),
+        pc88_scanlines: args.pc88_scanlines,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -307,6 +309,11 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == psx_media_slots::DISC)
         {
             String::from("psx-synthetic-smoke.psexe")
+        } else if system == SystemId::Pc88
+            && config.media_path.is_none()
+            && config.extra_media_slots.is_empty()
+        {
+            String::from("pc88-synthetic-smoke.d88")
         } else {
             config.media_display_label()
         }
@@ -412,7 +419,8 @@ mod tests {
         feature = "sys-psp",
         feature = "sys-gba",
         feature = "sys-gb",
-        feature = "sys-psx"
+        feature = "sys-psx",
+        feature = "sys-pc88"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -570,6 +578,28 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "psx");
         assert_eq!(report.media, "psx-synthetic-smoke.psexe");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-pc88")]
+    #[test]
+    fn execute_bench_pc88_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("pc88")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "pc88");
+        assert_eq!(report.media, "pc88-synthetic-smoke.d88");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

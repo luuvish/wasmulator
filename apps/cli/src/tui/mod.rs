@@ -124,6 +124,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         psx_pgxp: resolve_bool_override(args.psx_pgxp, args.no_psx_pgxp),
         psx_dither: resolve_bool_override(args.psx_dither, args.no_psx_dither),
         psx_controller: args.psx_controller.clone(),
+        pc88_mode: args.pc88_mode.clone(),
+        pc88_scanlines: args.pc88_scanlines,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -144,6 +146,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("psp-synthetic-smoke.elf")
             } else if system == wasmulator_core_api::SystemId::Psx {
                 String::from("psx-synthetic-smoke.psexe")
+            } else if system == wasmulator_core_api::SystemId::Pc88 {
+                String::from("pc88-synthetic-smoke.d88")
             } else {
                 system.as_str().to_string()
             }
