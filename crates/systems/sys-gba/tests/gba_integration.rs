@@ -103,6 +103,24 @@ impl ArmAsm {
         self.emit(0xEA00_0000 | ((diff as u32) & 0x00FF_FFFF));
     }
 
+    fn b_cond(&mut self, cond_nibble: u32, target: u32) {
+        let cur_pc = self.pc();
+        let diff = (target as i64 - (cur_pc as i64 + 8)) >> 2;
+        self.emit((cond_nibble << 28) | 0x0A00_0000 | ((diff as u32) & 0x00FF_FFFF));
+    }
+
+    fn emit_b_cond_placeholder(&mut self, cond_nibble: u32) -> usize {
+        let idx = self.words.len();
+        self.emit((cond_nibble << 28) | 0x0A00_0000);
+        idx
+    }
+
+    fn patch_branch_here(&mut self, idx: usize) {
+        let target_idx = self.words.len();
+        let diff = (target_idx as i64) - (idx as i64 + 2);
+        self.words[idx] = (self.words[idx] & 0xFF00_0000) | ((diff as u32) & 0x00FF_FFFF);
+    }
+
     fn bx(&mut self, rm: u32) {
         self.emit(0xE12F_FF10 | (rm & 0xF));
     }
@@ -1175,6 +1193,139 @@ fn flash_sram_keypad_irq_and_soft_reset_end_to_end() {
     }
     assert_ne!(read_ewram_u32(&m, 4) & (1 << 12), 0);
     assert_eq!(read_ewram_u32(&m, 0), 2);
+}
+
+#[test]
+fn nested_irq_handler_clears_if_and_cpsr_i_inside_block_without_spurious_reentry() {
+    // Clean-room regression test for nested-IRQ handlers (standard GBA SDK pattern):
+    // Runs the IRQ handler in 1-cycle zero-wait IWRAM (`0x0300_0100`) so IRQ entry, IF ack,
+    // IE masking, and `MSR CPSR_fc, #0x1F` (System mode + CPSR.I=0) all occur well within a
+    // single 64-cycle `step_block` quantum. Without immediate `should_yield()` on `irq_asserted()`
+    // transitions, stale `cpu.irq_line == true` triggers a spurious re-entrant IRQ with `IE & IF == 0`.
+    const HANDLER_ROM_ADDR: u32 = 0x0800_0400;
+    const HANDLER_IWRAM_ADDR: u32 = 0x0300_0100;
+
+    // Build nested-IRQ handler assembled for IWRAM execution at `0x0300_0100`.
+    // BIOS IRQ trampoline passes `R0 = 0x0400_0000` and saves `{R0-R3, R12, LR}` on `SP_irq`.
+    let mut irq = ArmAsm::new(HANDLER_IWRAM_ADDR);
+    irq.emit(0xE280_2C02); // ADD R2, R0, #0x200 (R2 = 0x0400_0200: IE at +0, IF at +2)
+    irq.ldr16(1, 2, 0x00); // R1 = IE
+    irq.ldr16(3, 2, 0x02); // R3 = IF
+    irq.emit(0xE013_3001); // ANDS R3, R3, R1 (active pending IRQs)
+    let br_real = irq.emit_b_cond_placeholder(0x1); // BNE real_path
+
+    // Spurious IRQ path (`IE & IF == 0`): increment `[0x0200_0004]` and return.
+    irq.ldr_lit(12, 0x0200_0004);
+    irq.ldr32(1, 12, 0);
+    irq.add_imm(1, 1, 1);
+    irq.str32(1, 12, 0);
+    irq.bx(14);
+
+    // Real IRQ path: ack IF, mask IE, update BIOS_INTR_CHECK, unmask CPSR.I in System mode!
+    irq.patch_branch_here(br_real);
+    irq.emit(0xE92D_400E); // STMFD SP!, {R1, R2, R3, LR}
+    irq.emit(0xE14F_C000); // MRS R12, SPSR
+    irq.emit(0xE92D_1000); // STMFD SP!, {R12}
+
+    // 1. Acknowledge IF (`IF -> 0x0000`) & mask handled bit in IE (`IE -> 0x2000`)
+    irq.str16(3, 2, 0x02);
+    irq.emit(0xE1C1_C003); // BIC R12, R1, R3
+    irq.str16(12, 2, 0x00);
+
+    // 2. Record handled IRQ bit in `BIOS_INTR_CHECK` (`0x0300_7FF8`) for `VBlankIntrWait`
+    irq.ldr_lit(12, 0x0300_7FF8);
+    irq.ldr16(0, 12, 0x00);
+    irq.orr_reg(0, 0, 3);
+    irq.str16(0, 12, 0x00);
+
+    // 3. Switch to System mode with `CPSR.I = 0` (`MSR CPSR_fc, #0x1F`) to enable nested IRQs
+    irq.emit(0xE329_F01F);
+    irq.emit(0xE1A0_0000); // NOP
+    irq.ldr_lit(12, 0x0200_0000); // Increment real handled VBlank IRQ count
+    irq.ldr32(0, 12, 0);
+    irq.add_imm(0, 0, 1);
+    irq.str32(0, 12, 0);
+    irq.emit(0xE1A0_0000); // NOP
+
+    // 4. Switch back to IRQ mode (`CPSR.I = 1`), restore SPSR, registers & IE, then return
+    irq.emit(0xE321_F092); // MSR CPSR_c, #0x92
+    irq.emit(0xE8BD_1000); // LDMFD SP!, {R12}
+    irq.emit(0xE16F_F00C); // MSR SPSR_fsxc, R12
+    irq.emit(0xE8BD_400E); // LDMFD SP!, {R1, R2, R3, LR}
+    irq.str16(1, 2, 0x00); // Restore IE (`0x2001`)
+    irq.bx(14);
+
+    let irq_bytes = irq.finish();
+    let irq_words = irq_bytes.len() / 4;
+    assert!(irq_words <= 64);
+
+    // Main ROM program at `0x0800_0100`: copy handler to IWRAM, install `[0x0300_7FFC]`,
+    // enable VBlank + GamePak in IE (`0x2001`) and IME (`1`), and wait across 6 frames.
+    let mut asm = ArmAsm::new(0x0800_0100);
+    asm.ldr_lit(0, HANDLER_ROM_ADDR);
+    asm.ldr_lit(1, HANDLER_IWRAM_ADDR);
+    asm.mov_imm(2, irq_words as u8);
+    let copy_loop = asm.pc();
+    asm.emit(0xE490_3004); // LDR R3, [R0], #4
+    asm.emit(0xE481_3004); // STR R3, [R1], #4
+    asm.emit(0xE252_2001); // SUBS R2, R2, #1
+    asm.b_cond(0x1, copy_loop); // BNE copy_loop
+
+    // Install user IRQ handler pointer in IWRAM (`0x0300_7FFC`)
+    asm.ldr_lit(4, 0x0300_7FFC);
+    asm.ldr_lit(1, HANDLER_IWRAM_ADDR);
+    asm.str32(1, 4, 0);
+
+    // Enable VBlank IRQ in DISPSTAT (`0x0400_0004 = 1<<3`), IE = 0x2001, IME = 1
+    asm.ldr_lit(4, 0x0400_0000);
+    asm.mov_imm(1, 1 << 3);
+    asm.str16(1, 4, 0x04);
+    asm.ldr_lit(4, 0x0400_0200);
+    asm.ldr_lit(1, 0x2001);
+    asm.str16(1, 4, 0x00);
+    asm.mov_imm(1, 1);
+    asm.str16(1, 4, 0x08);
+
+    asm.ldr_lit(6, 0x0200_0000);
+    let vbl_loop = asm.pc();
+    asm.swi(0x05); // VBlankIntrWait
+    asm.ldr32(1, 6, 0x08);
+    asm.add_imm(1, 1, 1);
+    asm.str32(1, 6, 0x08);
+    asm.b(vbl_loop);
+
+    let mut code = asm.finish();
+    assert!(code.len() <= 0x300);
+    code.resize(0x300, 0);
+    code.extend_from_slice(&irq_bytes);
+
+    let rom = build_gba_rom("NESTED_IRQ", &code, None);
+    let mut m = GbaMachine::new();
+    m.load_rom_bytes(rom).unwrap();
+
+    let mut fb = OwnedFramebuffer::new_single(GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT);
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+    for _ in 0..6 {
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio).with_present_video(false);
+        m.run_frame(&mut ctx).unwrap();
+    }
+
+    assert_eq!(
+        read_ewram_u32(&m, 0x04),
+        0,
+        "spurious re-entrant IRQ fired with IE & IF == 0 inside nested-IRQ handler!"
+    );
+    assert_eq!(
+        read_ewram_u32(&m, 0x00),
+        6,
+        "expected exactly 6 real VBlank IRQs handled across 6 frames"
+    );
+    assert_eq!(
+        read_ewram_u32(&m, 0x08),
+        6,
+        "expected VBlankIntrWait main loop to wake cleanly once per frame"
+    );
 }
 
 // ---- Test 6: Execute jsmolka/gba-tests (arm.gba & thumb.gba) when present locally ----
