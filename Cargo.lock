@@ -1598,6 +1598,7 @@ dependencies = [
  "serde",
  "wasm-bindgen",
  "wasmulator-core-api",
+ "wasmulator-cpu-arm",
  "wasmulator-runtime-common",
  "wasmulator-wasm-bridge",
 ]
