@@ -1491,6 +1491,12 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Pc88, "sys-pc88"))
                 }
             }
+            SystemId::Md => Err(CliError::UnsupportedSystem(String::from(
+                "system 'md' is not enabled in this CLI build (recompile with `--features sys-md` or `--features all-systems`)",
+            ))),
+            SystemId::Sms => Err(CliError::UnsupportedSystem(String::from(
+                "system 'sms' is not enabled in this CLI build (recompile with `--features sys-sms` or `--features all-systems`)",
+            ))),
         }
     }
 }
