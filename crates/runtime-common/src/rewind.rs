@@ -2140,4 +2140,207 @@ mod tests {
             assert_eq!(arcade.snapshot(), branch_history[expected]);
         }
     }
+
+    #[test]
+    fn x68k_2mib_to_12mib_adaptive_stride_4_to_6_dirty_page_rewind() {
+        static X68K_DESC: SystemDescriptor = SystemDescriptor {
+            id: SystemId::X68k,
+            display_name: "MOCK-X68K",
+            native_fps_num: 5545,
+            native_fps_den: 100,
+            displays: &[],
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 4,
+        };
+
+        struct MockX68kMachine {
+            frame: u64,
+            sram: [u8; 16 * 1024],
+            main_ram: Vec<u8>,
+            dirty: DirtyPageBitset,
+        }
+
+        impl MockX68kMachine {
+            fn new(ram_bytes: usize) -> Self {
+                let mut main_ram = vec![0u8; ram_bytes];
+                // Incompressible pseudo-random RAM so full snapshots would exceed budget quickly.
+                let mut lcg = 0x5836_384B_0001_2345u64;
+                for chunk in main_ram.chunks_exact_mut(8) {
+                    lcg = lcg
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    chunk.copy_from_slice(&lcg.to_le_bytes());
+                }
+                let pages = ram_bytes.div_ceil(PAGE_SIZE);
+                Self {
+                    frame: 0,
+                    sram: [0u8; 16 * 1024],
+                    main_ram,
+                    dirty: DirtyPageBitset::new(pages),
+                }
+            }
+
+            fn fingerprint(&self) -> (u64, u32, u32) {
+                (
+                    self.frame,
+                    crate::hash::crc32c(&self.sram),
+                    crate::hash::crc32c(&self.main_ram),
+                )
+            }
+        }
+
+        impl Machine for MockX68kMachine {
+            fn descriptor(&self) -> &'static SystemDescriptor {
+                &X68K_DESC
+            }
+            fn reset(&mut self, _: ResetKind) {
+                self.frame = 0;
+                self.sram.fill(0);
+                self.main_ram.fill(0);
+                self.dirty.mark_all_dirty();
+            }
+            fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+                self.frame += 1;
+                let mix = (ctx.input.pad_buttons[0]
+                    ^ ctx.input.pad_buttons[1].rotate_left(5)
+                    ^ (ctx.input.keyboard_matrix[0] as u32)
+                    ^ ((ctx.input.pointer_x as u16 as u32) << 8)) as u64;
+                let sram_idx = ((self.frame * 19 + mix) as usize) % self.sram.len();
+                self.sram[sram_idx] =
+                    self.sram[sram_idx].wrapping_add(((self.frame ^ mix) | 1) as u8);
+
+                let num_pages = self.main_ram.len() / PAGE_SIZE;
+                for salt in [11u64, 37u64, 73u64] {
+                    let page =
+                        ((self.frame.wrapping_mul(salt).wrapping_add(mix)) as usize) % num_pages;
+                    let off = page * PAGE_SIZE + ((self.frame as usize * 23) % PAGE_SIZE);
+                    self.main_ram[off] = self.main_ram[off].wrapping_add(((salt ^ mix) | 1) as u8);
+                    self.dirty.mark_dirty(page);
+                }
+                Ok(FrameStats {
+                    frame_number: self.frame,
+                    ..FrameStats::default()
+                })
+            }
+            fn step_cycles(
+                &mut self,
+                _: u32,
+                _: &mut FrameContext<'_>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn step_instruction(
+                &mut self,
+                _: &mut FrameContext<'_>,
+                _: Option<&mut dyn DebugProbe>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+                writer.write_section_bytes("META", 1, &self.frame.to_le_bytes())?;
+                writer.write_section_bytes("SRAM", 1, &self.sram)?;
+                writer.write_section_bytes("MAIN_RAM", 1, &self.main_ram)?;
+                Ok(())
+            }
+            fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+                reader.expect_system(SystemId::X68k, 1)?;
+                let (_, meta) = reader.read_section_bytes("META")?;
+                self.frame = u64::from_le_bytes(meta.try_into().unwrap());
+                let (_, sram) = reader.read_section_bytes("SRAM")?;
+                self.sram.copy_from_slice(sram);
+                let (_, main_ram) = reader.read_section_bytes("MAIN_RAM")?;
+                self.main_ram.copy_from_slice(main_ram);
+                self.dirty.clear();
+                Ok(())
+            }
+            fn take_dirty_pages(&mut self, out: &mut [u64]) {
+                self.dirty.take_into(out);
+            }
+            fn sync_cheats(&mut self, _: &CheatTable) {}
+            fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let mut fb = OwnedFramebuffer::new_single(512, 512);
+        let mut audio = NullAudioSink::new();
+
+        // Exercise both X68000 Ace (2 MiB, stride 4) and X68030 (12 MiB, stride 6) within 64 MiB cap.
+        for (ram_bytes, stride, total_frames) in [
+            (2 * 1024 * 1024usize, 4u8, 16u64),
+            (12 * 1024 * 1024usize, 6u8, 18u64),
+        ] {
+            let mut machine = MockX68kMachine::new(ram_bytes);
+            let mut rewind = RewindBuffer::new(RewindConfig {
+                enabled: true,
+                stride,
+                max_bytes: DEFAULT_REWIND_MAX_BYTES,
+                schema_version: 1,
+            });
+            rewind
+                .record_machine_frame(&mut machine, 0, InputFrame::neutral())
+                .unwrap();
+            let mut history = vec![machine.fingerprint()];
+
+            for f in 1..=total_frames {
+                let mut input = InputFrame::neutral();
+                if f.is_multiple_of(3) {
+                    input.set_button(0, button_bits::A | button_bits::RIGHT, true);
+                    input.keyboard_matrix[0] = (f & 0xFF) as u8;
+                }
+                if f.is_multiple_of(5) {
+                    input.pointer_x = f as i16;
+                }
+                let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+                machine.run_frame(&mut ctx).unwrap();
+                rewind.record_machine_frame(&mut machine, f, input).unwrap();
+                history.push(machine.fingerprint());
+            }
+
+            assert_eq!(rewind.stats().stride, stride);
+            assert!(
+                rewind.memory_usage_bytes() <= DEFAULT_REWIND_MAX_BYTES,
+                "X68k {ram_bytes}B rewind exceeded 64 MiB cap: {} bytes",
+                rewind.memory_usage_bytes()
+            );
+            // Verify every non-base keyframe used SparseDirtyXorLz4 on the 2-12 MiB MAIN_RAM.
+            assert!(rewind.keyframes.len() >= 4);
+            for slot in rewind.keyframes.iter().skip(1) {
+                match &slot.delta_to_prev {
+                    ReverseDelta::SparseDirtyXorLz4 {
+                        dirty_region_len,
+                        page_indices,
+                        ..
+                    } => {
+                        assert_eq!(*dirty_region_len, ram_bytes);
+                        assert!(
+                            !page_indices.is_empty() && page_indices.len() <= (stride as usize) * 3,
+                            "unexpected dirty page count {}",
+                            page_indices.len()
+                        );
+                    }
+                    other => {
+                        panic!("expected SparseDirtyXorLz4 for X68k {ram_bytes}B, got {other:?}")
+                    }
+                }
+            }
+
+            // Rewind frame-by-frame back to 0 and verify exact state reconstruction at every frame.
+            for expected in (0..total_frames as usize).rev() {
+                let landed = rewind.rewind_one_frame(&mut machine, &mut fb).unwrap();
+                assert_eq!(landed, expected as u64);
+                assert_eq!(machine.fingerprint(), history[expected]);
+            }
+        }
+    }
 }

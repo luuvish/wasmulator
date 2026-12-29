@@ -1491,6 +1491,9 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Pc88, "sys-pc88"))
                 }
             }
+            SystemId::X68k => Err(CliError::UnsupportedSystem(String::from(
+                "system 'x68k' is not enabled in this CLI build",
+            ))),
         }
     }
 }

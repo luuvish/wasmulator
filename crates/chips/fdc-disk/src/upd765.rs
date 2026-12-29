@@ -9,9 +9,10 @@
 //! Features:
 //! - `#![no_std]` (`extern crate alloc`), `#![forbid(unsafe_code)]`, zero heap allocation in hot
 //!   register, DMA, and clock-stepping loops.
-//! - Supports up to 4 drives (`0..4`), mounting either writable `.d88`/`.d77` archives
-//!   (auto-detected by header/structure) or raw `.dsk`/`.xdf` images via `Box<dyn BlockStorage>`,
-//!   with hot-swap, virtual write-protect, multi-disk `.d88` selection, and `flush()` persistence.
+//! - Supports up to 4 drives (`0..4`), mounting writable `.dim` (Sharp X68000 DIFC),
+//!   `.d88`/`.d77` archives (auto-detected by header/structure), or raw `.dsk`/`.xdf` images via
+//!   `Box<dyn BlockStorage>`, with hot-swap, virtual write-protect, multi-disk `.d88` selection,
+//!   and `flush()` persistence.
 //! - Complete NEC uPD765A / Intel 8272A command set (15 commands + Invalid):
 //!   `Read Diagnostic (0x02)`, `Specify (0x03)`, `Sense Drive Status (0x04)`,
 //!   `Write Data (0x05)`, `Read Data (0x06)`, `Recalibrate (0x07)`,
@@ -33,8 +34,10 @@ use crate::d88::{
     sector_status, D88Disk, D88Error, D88Image, D88MediaType, D88Sector, D88_DENSITY_FM,
     D88_DENSITY_MFM, D88_LEGACY_HEADER_SIZE, D88_WRITE_PROTECT_FLAG,
 };
+use crate::dim::{DimError, DimImage, DimMediaType, DIM_HEADER_SIZE};
 use crate::disk::{DiskError, DiskGeometry, MAX_PHYSICAL_TRACK};
 use crate::wd2793::MotorState;
+use crate::xdf::{XdfError, XdfImage, XDF_GEOMETRY};
 use crate::SnapshotError;
 
 /// Maximum number of drives supported by NEC uPD765A / Intel 8272A (`US = 0..=3`).
@@ -197,6 +200,10 @@ pub enum Upd765Error {
     NotD88Media(usize),
     /// `.d88` container parse, mutation, or flush error.
     D88(D88Error),
+    /// `.dim` container parse, mutation, or flush error.
+    Dim(DimError),
+    /// `.xdf` container parse, mutation, or flush error.
+    Xdf(XdfError),
     /// Raw `.dsk`/`.xdf` geometry or storage error.
     Disk(DiskError),
 }
@@ -207,6 +214,8 @@ impl fmt::Display for Upd765Error {
             Self::InvalidDrive(d) => write!(f, "invalid uPD765A drive index {d} (valid: 0..4)"),
             Self::NotD88Media(d) => write!(f, "drive {d} does not contain a .d88 archive"),
             Self::D88(e) => write!(f, "uPD765A .d88 error: {e}"),
+            Self::Dim(e) => write!(f, "uPD765A .dim error: {e}"),
+            Self::Xdf(e) => write!(f, "uPD765A .xdf error: {e}"),
             Self::Disk(e) => write!(f, "uPD765A disk error: {e}"),
         }
     }
@@ -215,6 +224,18 @@ impl fmt::Display for Upd765Error {
 impl From<D88Error> for Upd765Error {
     fn from(value: D88Error) -> Self {
         Self::D88(value)
+    }
+}
+
+impl From<DimError> for Upd765Error {
+    fn from(value: DimError) -> Self {
+        Self::Dim(value)
+    }
+}
+
+impl From<XdfError> for Upd765Error {
+    fn from(value: XdfError) -> Self {
+        Self::Xdf(value)
     }
 }
 
@@ -235,6 +256,10 @@ impl From<StorageError> for Upd765Error {
 pub enum Upd765MediaKind {
     /// Writable `.d88`/`.d77` track/sector container.
     D88(D88MediaType),
+    /// Writable Sharp X68000 `.dim` (DIFC.X) container.
+    Dim(DimMediaType),
+    /// Writable Sharp X68000 2HD `.xdf` container.
+    Xdf,
     /// Raw sector-sequential `.dsk`/`.xdf` image with fixed CHS geometry.
     Raw(DiskGeometry),
 }
@@ -250,6 +275,16 @@ enum DriveMedia {
     D88 {
         image: D88Image,
         storage: Option<Box<dyn BlockStorage>>,
+    },
+    Dim {
+        image: DimImage,
+        storage: Option<Box<dyn BlockStorage>>,
+        deleted_marks: [u64; RAW_DELETED_BITSET_WORDS],
+    },
+    Xdf {
+        image: XdfImage,
+        storage: Option<Box<dyn BlockStorage>>,
+        deleted_marks: [u64; RAW_DELETED_BITSET_WORDS],
     },
     Raw(Box<RawDriveMedia>),
 }
@@ -293,6 +328,8 @@ impl Upd765Drive {
     fn media_kind(&self) -> Option<Upd765MediaKind> {
         match self.media.as_ref()? {
             DriveMedia::D88 { image, .. } => Some(Upd765MediaKind::D88(image.media_type())),
+            DriveMedia::Dim { image, .. } => Some(Upd765MediaKind::Dim(image.media_type())),
+            DriveMedia::Xdf { .. } => Some(Upd765MediaKind::Xdf),
             DriveMedia::Raw(raw) => Some(Upd765MediaKind::Raw(raw.geometry)),
         }
     }
@@ -301,6 +338,8 @@ impl Upd765Drive {
     fn is_high_density(&self) -> bool {
         match self.media.as_ref() {
             Some(DriveMedia::D88 { image, .. }) => image.media_type().is_high_density(),
+            Some(DriveMedia::Dim { image, .. }) => image.media_type().is_high_density(),
+            Some(DriveMedia::Xdf { .. }) => true,
             Some(DriveMedia::Raw(raw)) => raw.geometry.byte_len() >= 1_000_000,
             None => false,
         }
@@ -310,6 +349,8 @@ impl Upd765Drive {
     fn is_two_sided(&self) -> bool {
         match self.media.as_ref() {
             Some(DriveMedia::D88 { image, .. }) => image.media_type().is_two_sided(),
+            Some(DriveMedia::Dim { image, .. }) => image.media_type().is_two_sided(),
+            Some(DriveMedia::Xdf { .. }) => true,
             Some(DriveMedia::Raw(raw)) => raw.geometry.sides >= 2,
             None => false,
         }
@@ -324,6 +365,12 @@ impl Upd765Drive {
             Some(DriveMedia::D88 { image, storage }) => {
                 image.is_write_protected() || storage.as_ref().is_some_and(|s| !s.is_writable())
             }
+            Some(DriveMedia::Dim { image, storage, .. }) => {
+                image.is_write_protected() || storage.as_ref().is_some_and(|s| !s.is_writable())
+            }
+            Some(DriveMedia::Xdf { image, storage, .. }) => {
+                image.is_write_protected() || storage.as_ref().is_some_and(|s| !s.is_writable())
+            }
             Some(DriveMedia::Raw(raw)) => !raw.storage.is_writable(),
             None => false,
         }
@@ -335,6 +382,12 @@ impl Upd765Drive {
             Some(DriveMedia::D88 { image, storage }) => {
                 image.is_dirty() || storage.as_ref().is_some_and(|s| s.is_dirty())
             }
+            Some(DriveMedia::Dim { image, storage, .. }) => {
+                image.is_dirty() || storage.as_ref().is_some_and(|s| s.is_dirty())
+            }
+            Some(DriveMedia::Xdf { image, storage, .. }) => {
+                image.is_dirty() || storage.as_ref().is_some_and(|s| s.is_dirty())
+            }
             Some(DriveMedia::Raw(raw)) => raw.dirty || raw.storage.is_dirty(),
             None => false,
         }
@@ -343,6 +396,18 @@ impl Upd765Drive {
     fn flush(&mut self) -> Result<(), Upd765Error> {
         match self.media.as_mut() {
             Some(DriveMedia::D88 { image, storage }) => {
+                if let Some(store) = storage.as_mut() {
+                    image.flush_to_storage(store.as_mut())?;
+                }
+                Ok(())
+            }
+            Some(DriveMedia::Dim { image, storage, .. }) => {
+                if let Some(store) = storage.as_mut() {
+                    image.flush_to_storage(store.as_mut())?;
+                }
+                Ok(())
+            }
+            Some(DriveMedia::Xdf { image, storage, .. }) => {
                 if let Some(store) = storage.as_mut() {
                     image.flush_to_storage(store.as_mut())?;
                 }
@@ -365,6 +430,8 @@ impl Upd765Drive {
         self.rotational_index = 0;
         match self.media.take() {
             Some(DriveMedia::D88 { storage, .. }) => storage,
+            Some(DriveMedia::Dim { storage, .. }) => storage,
+            Some(DriveMedia::Xdf { storage, .. }) => storage,
             Some(DriveMedia::Raw(raw)) => Some(raw.storage),
             None => None,
         }
@@ -388,6 +455,29 @@ impl Upd765Drive {
         }
     }
 
+    #[inline]
+    fn bitset_get(marks: &[u64; RAW_DELETED_BITSET_WORDS], idx: usize) -> bool {
+        let word = idx / 64;
+        if word < RAW_DELETED_BITSET_WORDS {
+            (marks[word] & (1u64 << (idx % 64))) != 0
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn bitset_set(marks: &mut [u64; RAW_DELETED_BITSET_WORDS], idx: usize, deleted: bool) {
+        let word = idx / 64;
+        if word < RAW_DELETED_BITSET_WORDS {
+            let mask = 1u64 << (idx % 64);
+            if deleted {
+                marks[word] |= mask;
+            } else {
+                marks[word] &= !mask;
+            }
+        }
+    }
+
     fn raw_is_deleted(
         geometry: DiskGeometry,
         deleted_marks: &[u64; RAW_DELETED_BITSET_WORDS],
@@ -398,13 +488,7 @@ impl Upd765Drive {
         let Some(lba) = geometry.chs_to_lba(track, side, sector) else {
             return false;
         };
-        let idx = lba as usize;
-        let word = idx / 64;
-        if word < RAW_DELETED_BITSET_WORDS {
-            (deleted_marks[word] & (1u64 << (idx % 64))) != 0
-        } else {
-            false
-        }
+        Self::bitset_get(deleted_marks, lba as usize)
     }
 
     fn raw_set_deleted(
@@ -418,37 +502,31 @@ impl Upd765Drive {
         let Some(lba) = geometry.chs_to_lba(track, side, sector) else {
             return;
         };
-        let idx = lba as usize;
-        let word = idx / 64;
-        if word < RAW_DELETED_BITSET_WORDS {
-            let mask = 1u64 << (idx % 64);
-            if deleted {
-                deleted_marks[word] |= mask;
-            } else {
-                deleted_marks[word] &= !mask;
-            }
-        }
+        Self::bitset_set(deleted_marks, lba as usize, deleted);
     }
 
     fn save_snapshot(&self) -> Upd765DriveSnapshot {
         let mut selected_d88_disk = 0u16;
         let mut raw_deleted_sectors = Vec::new();
+        let mut collect_marks = |marks: &[u64; RAW_DELETED_BITSET_WORDS]| {
+            for (w_idx, &word) in marks.iter().enumerate() {
+                if word == 0 {
+                    continue;
+                }
+                for bit in 0..64 {
+                    if (word & (1u64 << bit)) != 0 {
+                        raw_deleted_sectors.push((w_idx * 64 + bit) as u16);
+                    }
+                }
+            }
+        };
         match self.media.as_ref() {
             Some(DriveMedia::D88 { image, .. }) => {
                 selected_d88_disk = image.selected_disk_index().min(usize::from(u16::MAX)) as u16;
             }
-            Some(DriveMedia::Raw(raw)) => {
-                for (w_idx, &word) in raw.deleted_marks.iter().enumerate() {
-                    if word == 0 {
-                        continue;
-                    }
-                    for bit in 0..64 {
-                        if (word & (1u64 << bit)) != 0 {
-                            raw_deleted_sectors.push((w_idx * 64 + bit) as u16);
-                        }
-                    }
-                }
-            }
+            Some(DriveMedia::Dim { deleted_marks, .. }) => collect_marks(deleted_marks),
+            Some(DriveMedia::Xdf { deleted_marks, .. }) => collect_marks(deleted_marks),
+            Some(DriveMedia::Raw(raw)) => collect_marks(&raw.deleted_marks),
             None => {}
         }
         Upd765DriveSnapshot {
@@ -466,6 +544,12 @@ impl Upd765Drive {
         self.rotational_index = usize::from(snap.rotational_index);
         self.disk_changed = snap.disk_changed;
         self.force_write_protect = snap.force_write_protect;
+        let restore_marks = |marks: &mut [u64; RAW_DELETED_BITSET_WORDS]| {
+            *marks = [0u64; RAW_DELETED_BITSET_WORDS];
+            for &lba in &snap.raw_deleted_sectors {
+                Self::bitset_set(marks, usize::from(lba), true);
+            }
+        };
         match self.media.as_mut() {
             Some(DriveMedia::D88 { image, .. }) => {
                 let idx = usize::from(snap.selected_d88_disk);
@@ -473,16 +557,9 @@ impl Upd765Drive {
                     let _ = image.select_disk(idx);
                 }
             }
-            Some(DriveMedia::Raw(raw)) => {
-                raw.deleted_marks = [0u64; RAW_DELETED_BITSET_WORDS];
-                for &lba in &snap.raw_deleted_sectors {
-                    let idx = usize::from(lba);
-                    let word = idx / 64;
-                    if word < RAW_DELETED_BITSET_WORDS {
-                        raw.deleted_marks[word] |= 1u64 << (idx % 64);
-                    }
-                }
-            }
+            Some(DriveMedia::Dim { deleted_marks, .. }) => restore_marks(deleted_marks),
+            Some(DriveMedia::Xdf { deleted_marks, .. }) => restore_marks(deleted_marks),
+            Some(DriveMedia::Raw(raw)) => restore_marks(&mut raw.deleted_marks),
             None => {}
         }
     }
@@ -827,8 +904,8 @@ impl Upd765 {
 
     // ---- Drive & Media Management ----
 
-    /// Mounts a floppy disk image into `drive` (`0..4`), auto-detecting `.d88`/`.d77` containers
-    /// versus raw `.dsk`/`.xdf` sector images.
+    /// Mounts a floppy disk image into `drive` (`0..4`), auto-detecting `.dim` (X68000 DIFC),
+    /// `.d88`/`.d77` containers, and raw `.dsk`/`.xdf` sector images.
     ///
     /// Any previously mounted dirty disk in `drive` is flushed before replacement.
     pub fn mount_disk(
@@ -844,7 +921,30 @@ impl Upd765 {
             return Err(Upd765Error::Disk(DiskError::InvalidImageSize(len)));
         }
 
-        // Fast header probe before deciding whether to load the whole image as a .d88 archive.
+        // 1. Fast header probe for Sharp X68000 .dim (DIFC.X) containers.
+        if len >= (DIM_HEADER_SIZE as u64) && len <= MAX_D88_ARCHIVE_BYTES {
+            let mut dim_hdr = [0u8; DIM_HEADER_SIZE];
+            storage.read_exact_at(0, &mut dim_hdr)?;
+            if DimImage::looks_like_dim_header(&dim_hdr) {
+                let all_bytes = storage.read_all()?;
+                if DimImage::looks_like_dim(&all_bytes) {
+                    let image = DimImage::parse(&all_bytes)?;
+                    let media_type = image.media_type();
+                    let slot = &mut self.drives[drive];
+                    let _ = slot.flush();
+                    slot.media = Some(DriveMedia::Dim {
+                        image,
+                        storage: Some(storage),
+                        deleted_marks: [0u64; RAW_DELETED_BITSET_WORDS],
+                    });
+                    slot.disk_changed = true;
+                    slot.rotational_index = 0;
+                    return Ok(Upd765MediaKind::Dim(media_type));
+                }
+            }
+        }
+
+        // 2. Fast header probe before deciding whether to load the whole image as a .d88 archive.
         let mut looks_d88_header = false;
         if len >= (D88_LEGACY_HEADER_SIZE as u64) && len <= MAX_D88_ARCHIVE_BYTES {
             let mut hdr = [0u8; 32];
@@ -877,7 +977,7 @@ impl Upd765 {
             }
         }
 
-        // Fallback: raw .dsk / .xdf disk image with BPB / Japanese geometry auto-detection.
+        // 3. Fallback: raw .dsk / .xdf disk image with BPB / Japanese geometry auto-detection.
         let geometry = detect_raw_geometry(storage.as_mut())?;
         let dirty = storage.is_dirty();
         let slot = &mut self.drives[drive];
@@ -907,6 +1007,52 @@ impl Upd765 {
             .ok_or(Upd765Error::InvalidDrive(drive))?;
         let _ = slot.flush();
         slot.media = Some(DriveMedia::D88 { image, storage });
+        slot.disk_changed = true;
+        slot.rotational_index = 0;
+        Ok(())
+    }
+
+    /// Mounts a parsed or freshly created Sharp X68000 [`DimImage`] directly into `drive`, with an
+    /// optional backing [`BlockStorage`] for `flush()` persistence.
+    pub fn mount_dim(
+        &mut self,
+        drive: usize,
+        image: DimImage,
+        storage: Option<Box<dyn BlockStorage>>,
+    ) -> Result<(), Upd765Error> {
+        let slot = self
+            .drives
+            .get_mut(drive)
+            .ok_or(Upd765Error::InvalidDrive(drive))?;
+        let _ = slot.flush();
+        slot.media = Some(DriveMedia::Dim {
+            image,
+            storage,
+            deleted_marks: [0u64; RAW_DELETED_BITSET_WORDS],
+        });
+        slot.disk_changed = true;
+        slot.rotational_index = 0;
+        Ok(())
+    }
+
+    /// Mounts a parsed or freshly created Sharp X68000 [`XdfImage`] directly into `drive`, with an
+    /// optional backing [`BlockStorage`] for `flush()` persistence.
+    pub fn mount_xdf(
+        &mut self,
+        drive: usize,
+        image: XdfImage,
+        storage: Option<Box<dyn BlockStorage>>,
+    ) -> Result<(), Upd765Error> {
+        let slot = self
+            .drives
+            .get_mut(drive)
+            .ok_or(Upd765Error::InvalidDrive(drive))?;
+        let _ = slot.flush();
+        slot.media = Some(DriveMedia::Xdf {
+            image,
+            storage,
+            deleted_marks: [0u64; RAW_DELETED_BITSET_WORDS],
+        });
         slot.disk_changed = true;
         slot.rotational_index = 0;
         Ok(())
@@ -961,7 +1107,7 @@ impl Upd765 {
     pub fn d88_disk_count(&self, drive: usize) -> Option<usize> {
         match self.drives.get(drive)?.media.as_ref()? {
             DriveMedia::D88 { image, .. } => Some(image.disk_count()),
-            DriveMedia::Raw(_) => None,
+            _ => None,
         }
     }
 
@@ -987,7 +1133,7 @@ impl Upd765 {
     pub fn d88_image(&self, drive: usize) -> Option<&D88Image> {
         match self.drives.get(drive)?.media.as_ref()? {
             DriveMedia::D88 { image, .. } => Some(image),
-            DriveMedia::Raw(_) => None,
+            _ => None,
         }
     }
 
@@ -996,7 +1142,43 @@ impl Upd765 {
     pub fn d88_image_mut(&mut self, drive: usize) -> Option<&mut D88Image> {
         match self.drives.get_mut(drive)?.media.as_mut()? {
             DriveMedia::D88 { image, .. } => Some(image),
-            DriveMedia::Raw(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Borrows the mounted [`DimImage`] in `drive`, if any.
+    #[inline]
+    pub fn dim_image(&self, drive: usize) -> Option<&DimImage> {
+        match self.drives.get(drive)?.media.as_ref()? {
+            DriveMedia::Dim { image, .. } => Some(image),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrows the mounted [`DimImage`] in `drive`, if any.
+    #[inline]
+    pub fn dim_image_mut(&mut self, drive: usize) -> Option<&mut DimImage> {
+        match self.drives.get_mut(drive)?.media.as_mut()? {
+            DriveMedia::Dim { image, .. } => Some(image),
+            _ => None,
+        }
+    }
+
+    /// Borrows the mounted [`XdfImage`] in `drive`, if any.
+    #[inline]
+    pub fn xdf_image(&self, drive: usize) -> Option<&XdfImage> {
+        match self.drives.get(drive)?.media.as_ref()? {
+            DriveMedia::Xdf { image, .. } => Some(image),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrows the mounted [`XdfImage`] in `drive`, if any.
+    #[inline]
+    pub fn xdf_image_mut(&mut self, drive: usize) -> Option<&mut XdfImage> {
+        match self.drives.get_mut(drive)?.media.as_mut()? {
+            DriveMedia::Xdf { image, .. } => Some(image),
+            _ => None,
         }
     }
 
@@ -1903,6 +2085,39 @@ impl Upd765 {
                     ex.st1 = st1::MA;
                 }
             }
+            Some(DriveMedia::Dim { image, .. }) => {
+                if !image.is_track_present(track, ex.head) {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 = st1::MA;
+                } else {
+                    let media = image.media_type();
+                    let spt = usize::from(media.sectors_per_track());
+                    let idx = drv.rotational_index % spt;
+                    drv.rotational_index = (idx + 1) % spt;
+                    let tidx = DimImage::track_index(track, ex.head);
+                    ex.c = track;
+                    ex.h = ex.head;
+                    ex.r = media.sector_id_for_slot(tidx, idx).unwrap_or(1);
+                    ex.n = media.sector_size_code();
+                    ex.st0 = st0::IC_NORMAL | (ex.head << 2) | ex.unit;
+                }
+            }
+            Some(DriveMedia::Xdf { .. }) => {
+                let geometry = XDF_GEOMETRY;
+                if track >= geometry.tracks || ex.head >= geometry.sides {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 = st1::MA;
+                } else {
+                    let spt = usize::from(geometry.sectors_per_track);
+                    let idx = drv.rotational_index % spt;
+                    drv.rotational_index = (idx + 1) % spt;
+                    ex.c = track;
+                    ex.h = ex.head;
+                    ex.r = (idx as u8) + 1;
+                    ex.n = geometry.sector_size_code();
+                    ex.st0 = st0::IC_NORMAL | (ex.head << 2) | ex.unit;
+                }
+            }
             Some(DriveMedia::Raw(raw)) => {
                 let geometry = &raw.geometry;
                 if track >= geometry.tracks || ex.head >= geometry.sides {
@@ -2187,6 +2402,73 @@ impl Upd765 {
                 self.transfer_pos = 0;
                 Ok(is_deleted)
             }
+            Some(DriveMedia::Dim {
+                image,
+                deleted_marks,
+                ..
+            }) => {
+                let media = image.media_type();
+                if !image.is_track_present(phys_track, ex.head) {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::MA;
+                    return Err(());
+                }
+                if phys_track != ex.c {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::ND;
+                    ex.st2 |= st2::WC;
+                    return Err(());
+                }
+                let tidx = DimImage::track_index(phys_track, ex.head);
+                let Some(slot) = (if ex.h == ex.head && ex.n == media.sector_size_code() {
+                    media.slot_for_sector_id(tidx, ex.r)
+                } else {
+                    None
+                }) else {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::ND;
+                    return Err(());
+                };
+                let Ok(sec_data) = image.read_sector_by_slot(phys_track, ex.head, slot) else {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::ND;
+                    return Err(());
+                };
+                let sec_size = sec_data.len();
+                self.transfer_buf[..sec_size].copy_from_slice(sec_data);
+                ex.pending_data_crc_error = false;
+                self.transfer_len = req_len.min(sec_size);
+                self.transfer_pos = 0;
+                let mark_idx = tidx * usize::from(media.sectors_per_track()) + slot;
+                Ok(Upd765Drive::bitset_get(deleted_marks, mark_idx))
+            }
+            Some(DriveMedia::Xdf {
+                image,
+                deleted_marks,
+                ..
+            }) => {
+                let geom = XDF_GEOMETRY;
+                if !Self::validate_raw_id(geom, phys_track, ex) {
+                    return Err(());
+                }
+                let Ok(sec_data) = image.read_sector(ex.c, ex.h, ex.r) else {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::ND;
+                    return Err(());
+                };
+                let sec_size = sec_data.len();
+                self.transfer_buf[..sec_size].copy_from_slice(sec_data);
+                ex.pending_data_crc_error = false;
+                self.transfer_len = req_len.min(sec_size);
+                self.transfer_pos = 0;
+                Ok(Upd765Drive::raw_is_deleted(
+                    geom,
+                    deleted_marks,
+                    ex.c,
+                    ex.h,
+                    ex.r,
+                ))
+            }
             Some(DriveMedia::Raw(raw)) => {
                 let geom = raw.geometry;
                 if !Self::validate_raw_id(geom, phys_track, ex) {
@@ -2380,6 +2662,92 @@ impl Upd765 {
                 self.transfer_pos = 0;
                 self.set_byte_ready(ex);
             }
+            Some(DriveMedia::Dim {
+                image,
+                deleted_marks,
+                ..
+            }) => {
+                if !image.is_track_present(phys_track, ex.head) {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::MA;
+                    self.enter_result_from_exec(ex);
+                    return;
+                }
+                let media = image.media_type();
+                let spt = usize::from(media.sectors_per_track());
+                let idx = usize::from(ex.diag_sector_idx) % spt;
+                let tidx = DimImage::track_index(phys_track, ex.head);
+                let phys_r = media.sector_id_for_slot(tidx, idx).unwrap_or(1);
+                ex.diag_sector_idx = ((idx + 1) % spt) as u16;
+
+                if phys_track == ex.c
+                    && ex.head == ex.h
+                    && phys_r == ex.r
+                    && media.sector_size_code() == ex.n
+                {
+                    ex.st1 &= !st1::ND;
+                }
+                let mark_idx = tidx * spt + idx;
+                if Upd765Drive::bitset_get(deleted_marks, mark_idx) {
+                    ex.st2 |= st2::CM;
+                }
+                let Ok(sec_data) = image.read_sector_by_slot(phys_track, ex.head, idx) else {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::MA;
+                    self.enter_result_from_exec(ex);
+                    return;
+                };
+                let sec_size = sec_data.len();
+                self.transfer_buf[..sec_size].copy_from_slice(sec_data);
+                if req_len > sec_size {
+                    self.transfer_buf[sec_size..req_len].fill(0);
+                }
+                self.transfer_len = req_len;
+                self.transfer_pos = 0;
+                self.set_byte_ready(ex);
+            }
+            Some(DriveMedia::Xdf {
+                image,
+                deleted_marks,
+                ..
+            }) => {
+                let geom = XDF_GEOMETRY;
+                if phys_track >= geom.tracks || ex.head >= geom.sides {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::MA;
+                    self.enter_result_from_exec(ex);
+                    return;
+                }
+                let spt = usize::from(geom.sectors_per_track);
+                let idx = usize::from(ex.diag_sector_idx) % spt;
+                let phys_r = (idx as u8) + 1;
+                ex.diag_sector_idx = ((idx + 1) % spt) as u16;
+
+                if phys_track == ex.c
+                    && ex.head == ex.h
+                    && phys_r == ex.r
+                    && geom.sector_size_code() == ex.n
+                {
+                    ex.st1 &= !st1::ND;
+                }
+                if Upd765Drive::raw_is_deleted(geom, deleted_marks, phys_track, ex.head, phys_r) {
+                    ex.st2 |= st2::CM;
+                }
+                let Ok(sec_data) = image.read_sector(phys_track, ex.head, phys_r) else {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::MA;
+                    self.enter_result_from_exec(ex);
+                    return;
+                };
+                let sec_size = sec_data.len();
+                self.transfer_buf[..sec_size].copy_from_slice(sec_data);
+                if req_len > sec_size {
+                    self.transfer_buf[sec_size..req_len].fill(0);
+                }
+                self.transfer_len = req_len;
+                self.transfer_pos = 0;
+                self.set_byte_ready(ex);
+            }
             Some(DriveMedia::Raw(raw)) => {
                 let geom = raw.geometry;
                 if phys_track >= geom.tracks || ex.head >= geom.sides {
@@ -2495,6 +2863,44 @@ impl Upd765 {
                 drv.rotational_index = (sec_idx + 1) % track.sectors.len();
                 ex.matched_sector_idx = sec_idx as u16;
                 self.transfer_len = req_len;
+                self.transfer_pos = 0;
+                self.set_byte_ready(ex);
+            }
+            Some(DriveMedia::Dim { image, .. }) => {
+                let media = image.media_type();
+                if !image.is_track_present(phys_track, ex.head) {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::MA;
+                    self.enter_result_from_exec(ex);
+                    return;
+                }
+                if phys_track != ex.c {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::ND;
+                    ex.st2 |= st2::WC;
+                    self.enter_result_from_exec(ex);
+                    return;
+                }
+                let tidx = DimImage::track_index(phys_track, ex.head);
+                if ex.h != ex.head
+                    || ex.n != media.sector_size_code()
+                    || media.slot_for_sector_id(tidx, ex.r).is_none()
+                {
+                    ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
+                    ex.st1 |= st1::ND;
+                    self.enter_result_from_exec(ex);
+                    return;
+                }
+                self.transfer_len = req_len.min(usize::from(media.sector_size()));
+                self.transfer_pos = 0;
+                self.set_byte_ready(ex);
+            }
+            Some(DriveMedia::Xdf { .. }) => {
+                if !Self::validate_raw_id(XDF_GEOMETRY, phys_track, &mut ex) {
+                    self.enter_result_from_exec(ex);
+                    return;
+                }
+                self.transfer_len = req_len.min(usize::from(XDF_GEOMETRY.sector_size));
                 self.transfer_pos = 0;
                 self.set_byte_ready(ex);
             }
@@ -2693,6 +3099,55 @@ impl Upd765 {
                     Err(_) => ex.st1 |= st1::ND,
                 }
             }
+            Some(DriveMedia::Dim {
+                image,
+                deleted_marks,
+                ..
+            }) => {
+                let media = image.media_type();
+                let sec_size = usize::from(media.sector_size());
+                if len < sec_size {
+                    self.transfer_buf[len..sec_size].fill(0);
+                }
+                let tidx = DimImage::track_index(ex.c, ex.h);
+                let Some(slot) = media.slot_for_sector_id(tidx, ex.r) else {
+                    ex.st1 |= st1::ND;
+                    return;
+                };
+                match image.write_sector_by_slot(ex.c, ex.h, slot, &self.transfer_buf[..sec_size]) {
+                    Ok(()) => {
+                        let mark_idx = tidx * usize::from(media.sectors_per_track()) + slot;
+                        Upd765Drive::bitset_set(deleted_marks, mark_idx, deleted_cmd);
+                    }
+                    Err(DimError::WriteProtected) => ex.st1 |= st1::NW,
+                    Err(_) => ex.st1 |= st1::ND,
+                }
+            }
+            Some(DriveMedia::Xdf {
+                image,
+                deleted_marks,
+                ..
+            }) => {
+                let geom = XDF_GEOMETRY;
+                let sec_size = usize::from(geom.sector_size);
+                if len < sec_size {
+                    self.transfer_buf[len..sec_size].fill(0);
+                }
+                match image.write_sector(ex.c, ex.h, ex.r, &self.transfer_buf[..sec_size]) {
+                    Ok(()) => {
+                        Upd765Drive::raw_set_deleted(
+                            geom,
+                            deleted_marks,
+                            ex.c,
+                            ex.h,
+                            ex.r,
+                            deleted_cmd,
+                        );
+                    }
+                    Err(XdfError::WriteProtected) => ex.st1 |= st1::NW,
+                    Err(_) => ex.st1 |= st1::ND,
+                }
+            }
             Some(DriveMedia::Raw(raw)) => {
                 let geom = raw.geometry;
                 let sec_size = usize::from(geom.sector_size);
@@ -2760,6 +3215,44 @@ impl Upd765 {
                     Err(_) => ex.st1 |= st1::ND,
                 }
             }
+            Some(DriveMedia::Dim {
+                image,
+                deleted_marks,
+                ..
+            }) => {
+                let media = image.media_type();
+                match image.format_track(phys_track, ex.head, filler) {
+                    Ok(()) => {
+                        let tidx = DimImage::track_index(phys_track, ex.head);
+                        let spt = usize::from(media.sectors_per_track());
+                        for slot in 0..spt {
+                            Upd765Drive::bitset_set(deleted_marks, tidx * spt + slot, false);
+                        }
+                    }
+                    Err(DimError::WriteProtected) => ex.st1 |= st1::NW,
+                    Err(_) => ex.st1 |= st1::ND,
+                }
+            }
+            Some(DriveMedia::Xdf {
+                image,
+                deleted_marks,
+                ..
+            }) => match image.format_track(phys_track, ex.head, filler) {
+                Ok(()) => {
+                    for r in 1..=XDF_GEOMETRY.sectors_per_track {
+                        Upd765Drive::raw_set_deleted(
+                            XDF_GEOMETRY,
+                            deleted_marks,
+                            phys_track,
+                            ex.head,
+                            r,
+                            false,
+                        );
+                    }
+                }
+                Err(XdfError::WriteProtected) => ex.st1 |= st1::NW,
+                Err(_) => ex.st1 |= st1::ND,
+            },
             Some(DriveMedia::Raw(raw)) => {
                 let geom = raw.geometry;
                 let sec_size = usize::from(geom.sector_size);

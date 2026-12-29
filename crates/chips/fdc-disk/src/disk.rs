@@ -35,6 +35,12 @@ pub enum DiskError {
     InvalidImageSize(u64),
     /// Explicit geometry does not fit within or is incompatible with the storage medium.
     InvalidGeometry(DiskGeometry),
+    /// Attempted write or format on a write-protected disk image.
+    WriteProtected,
+    /// Requested `(cylinder, head, sector)` does not exist on this disk image.
+    SectorNotFound { cylinder: u8, head: u8, sector: u8 },
+    /// Sector read/write buffer length does not match the disk's sector size.
+    InvalidSectorLength { actual: usize, expected: usize },
     /// Underlying [`BlockStorage`] error.
     Storage(StorageError),
 }
@@ -50,6 +56,19 @@ impl fmt::Display for DiskError {
                 f,
                 "invalid floppy geometry: {}T/{}H/{}S/{}B",
                 g.tracks, g.sides, g.sectors_per_track, g.sector_size
+            ),
+            Self::WriteProtected => f.write_str("floppy disk image is write-protected"),
+            Self::SectorNotFound {
+                cylinder,
+                head,
+                sector,
+            } => write!(
+                f,
+                "floppy sector not found: C={cylinder} H={head} R={sector}"
+            ),
+            Self::InvalidSectorLength { actual, expected } => write!(
+                f,
+                "invalid floppy sector buffer length: got {actual} bytes, expected {expected}"
             ),
             Self::Storage(e) => write!(f, "floppy storage error: {e}"),
         }
@@ -814,4 +833,51 @@ impl FloppyDriveSet {
         self.drives[0].load_snapshot(&snaps[0]);
         self.drives[1].load_snapshot(&snaps[1]);
     }
+}
+
+/// Common writable sector-level floppy disk image interface implemented by `.xdf`, `.dim`,
+/// and `.d88` containers.
+pub trait FloppyDisk: Send {
+    /// Nominal physical CHS geometry of the disk image.
+    fn geometry(&self) -> DiskGeometry;
+
+    /// Returns `true` if the disk image is currently write-protected.
+    fn is_write_protected(&self) -> bool;
+
+    /// Sets or clears the disk image write-protect flag.
+    fn set_write_protected(&mut self, protect: bool);
+
+    /// Returns `true` if unflushed sector or format mutations exist.
+    fn is_dirty(&self) -> bool;
+
+    /// Clears the dirty flag without writing back to storage.
+    fn mark_clean(&mut self);
+
+    /// Reads the sector identified by `(cylinder, head, sector)` into `out`, returning the
+    /// number of bytes copied.
+    fn read_sector(
+        &self,
+        cylinder: u8,
+        head: u8,
+        sector: u8,
+        out: &mut [u8],
+    ) -> Result<usize, DiskError>;
+
+    /// Writes `data` to the sector identified by `(cylinder, head, sector)` and marks dirty.
+    fn write_sector(
+        &mut self,
+        cylinder: u8,
+        head: u8,
+        sector: u8,
+        data: &[u8],
+    ) -> Result<(), DiskError>;
+
+    /// Formats all sectors on `(cylinder, head)` with `filler` and marks dirty.
+    fn format_track(&mut self, cylinder: u8, head: u8, filler: u8) -> Result<(), DiskError>;
+
+    /// Serializes the full disk image back into its canonical binary container representation.
+    fn to_bytes(&self) -> Vec<u8>;
+
+    /// Flushes dirty modifications back to `storage` and clears the dirty flag.
+    fn flush_to_storage(&mut self, storage: &mut dyn BlockStorage) -> Result<(), DiskError>;
 }
