@@ -149,14 +149,18 @@ pub struct X68kVideo {
 
     /// Pre-allocated RGBA8888 framebuffer (`1024 × 512 × 4` bytes) rendered scanline-by-scanline.
     pub framebuffer: Vec<u8>,
-    /// Pre-allocated per-scanline scratch buffers (zero heap allocation in render hot loop).
+    /// Cached RGBA8888 palette LUTs synchronized lazily with `gpal` / `tpal` (zero per-pixel
+    /// `grb555i_to_rgba_u32` conversion in scanline hot loops, even if HLE mutates `gpal`/`tpal`).
+    gpal_shadow: [u16; 256],
+    gpal_rgba: [u32; 256],
+    tpal_shadow: [u16; 256],
+    tpal_rgba: [u32; 256],
+    /// Pre-allocated per-scanline scratch buffers (`0u32` = transparent, non-zero = opaque RGBA8888).
     line_gr: [u32; X68K_DISPLAY_MAX_WIDTH as usize],
-    line_gr_opaque: [u8; X68K_DISPLAY_MAX_WIDTH as usize],
     line_gr_special: [u8; X68K_DISPLAY_MAX_WIDTH as usize],
     line_tx: [u32; X68K_DISPLAY_MAX_WIDTH as usize],
-    line_tx_opaque: [u8; X68K_DISPLAY_MAX_WIDTH as usize],
     line_sp: [u32; X68K_DISPLAY_MAX_WIDTH as usize],
-    line_sp_opaque: [u8; X68K_DISPLAY_MAX_WIDTH as usize],
+    line_out: [u32; X68K_DISPLAY_MAX_WIDTH as usize],
 }
 
 impl Default for X68kVideo {
@@ -197,13 +201,15 @@ impl X68kVideo {
                     * (X68K_DISPLAY_MAX_HEIGHT as usize)
                     * 4
             ],
+            gpal_shadow: [0; 256],
+            gpal_rgba: [grb555i_to_rgba_u32(0); 256],
+            tpal_shadow: [0; 256],
+            tpal_rgba: [grb555i_to_rgba_u32(0); 256],
             line_gr: [0; X68K_DISPLAY_MAX_WIDTH as usize],
-            line_gr_opaque: [0; X68K_DISPLAY_MAX_WIDTH as usize],
             line_gr_special: [0; X68K_DISPLAY_MAX_WIDTH as usize],
             line_tx: [0; X68K_DISPLAY_MAX_WIDTH as usize],
-            line_tx_opaque: [0; X68K_DISPLAY_MAX_WIDTH as usize],
             line_sp: [0; X68K_DISPLAY_MAX_WIDTH as usize],
-            line_sp_opaque: [0; X68K_DISPLAY_MAX_WIDTH as usize],
+            line_out: [0; X68K_DISPLAY_MAX_WIDTH as usize],
         };
         v.reset();
         v
@@ -231,6 +237,8 @@ impl X68kVideo {
         self.gpal.fill(0);
         self.tpal.fill(0);
         self.reset_default_text_palette();
+        self.sync_gpal_rgba();
+        self.sync_tpal_rgba();
         self.vicon_r0 = 0x0000;
         self.vicon_r1 = 0x06E4;
         self.vicon_r2 = 0x0021; // Text + GP0 ON
@@ -273,6 +281,28 @@ impl X68kVideo {
             0xB5B6, // 15: Light Gray
         ];
         self.tpal[0..16].copy_from_slice(&DEFAULTS);
+        for (i, &w) in DEFAULTS.iter().enumerate() {
+            self.tpal_shadow[i] = w;
+            self.tpal_rgba[i] = grb555i_to_rgba_u32(w);
+        }
+    }
+
+    #[inline]
+    fn sync_gpal_rgba(&mut self) {
+        for i in 0..256 {
+            let w = self.gpal[i];
+            self.gpal_shadow[i] = w;
+            self.gpal_rgba[i] = grb555i_to_rgba_u32(w);
+        }
+    }
+
+    #[inline]
+    fn sync_tpal_rgba(&mut self) {
+        for i in 0..256 {
+            let w = self.tpal[i];
+            self.tpal_shadow[i] = w;
+            self.tpal_rgba[i] = grb555i_to_rgba_u32(w);
+        }
     }
 
     /// Recomputes dynamic active `(width, height, interlaced)` from CRTC `R02/R03`, `R06/R07`, and `R20`.
@@ -514,9 +544,15 @@ impl X68kVideo {
     #[inline]
     pub fn write_vicon16(&mut self, offset: usize, val: u16) {
         if offset < 0x200 {
-            self.gpal[offset >> 1] = val;
+            let idx = offset >> 1;
+            self.gpal[idx] = val;
+            self.gpal_shadow[idx] = val;
+            self.gpal_rgba[idx] = grb555i_to_rgba_u32(val);
         } else if offset < 0x400 {
-            self.tpal[(offset - 0x200) >> 1] = val;
+            let idx = (offset - 0x200) >> 1;
+            self.tpal[idx] = val;
+            self.tpal_shadow[idx] = val;
+            self.tpal_rgba[idx] = grb555i_to_rgba_u32(val);
         } else if offset < 0x500 {
             self.vicon_r0 = val & 0x0007;
         } else if offset < 0x600 {
@@ -834,29 +870,36 @@ impl X68kVideo {
             return;
         }
 
-        // Clear scratch opaque masks for this scanline.
-        self.line_gr_opaque[..w].fill(0);
-        self.line_gr_special[..w].fill(0);
-        self.line_tx_opaque[..w].fill(0);
-        self.line_sp_opaque[..w].fill(0);
+        // Keep cached RGBA palette LUTs coherent even if HLE IOCS wrote `gpal`/`tpal` directly.
+        if self.gpal != self.gpal_shadow {
+            self.sync_gpal_rgba();
+        }
+        if self.tpal != self.tpal_shadow {
+            self.sync_tpal_rgba();
+        }
 
         let r2 = self.vicon_r2;
+        let half_color = (r2 & 0x0100) != 0 && (r2 & 0x0200) == 0;
 
         // 1) Graphics Plane (GVRAM)
         let gr_enabled = self.options.gvram_enabled && (r2 & 0x001F) != 0;
         if gr_enabled {
-            self.render_gvram_line(y_usize, w);
+            self.render_gvram_line(y_usize, w, half_color);
         }
 
         // 2) Text Plane (TVRAM 4-plane 1024x1024)
         let tx_enabled = self.options.text_enabled && (r2 & 0x0020) != 0;
         if tx_enabled {
+            self.line_tx[..w].fill(0);
             self.render_text_line(y_usize, w);
         }
 
         // 3) Cynthia Sprite + BG0/BG1 Engine
-        let cynthia_on = (r2 & 0x0040) != 0 && (self.bg_ctrl & 0x0200) != 0;
-        if cynthia_on && (self.options.sprites_enabled || self.options.bg_enabled) {
+        let cynthia_on = (r2 & 0x0040) != 0
+            && (self.bg_ctrl & 0x0200) != 0
+            && (self.options.sprites_enabled || self.options.bg_enabled);
+        if cynthia_on {
+            self.line_sp[..w].fill(0);
             self.render_cynthia_line(y_usize, w);
         }
 
@@ -881,73 +924,91 @@ impl X68kVideo {
             order.swap(0, 1);
         }
 
-        let half_color = (r2 & 0x0100) != 0 && (r2 & 0x0200) == 0;
-        let backdrop_word = if gr_enabled && (self.vicon_r0 & 0x03) != 3 {
-            self.gpal[0]
+        let backdrop = if gr_enabled && (self.vicon_r0 & 0x03) != 3 {
+            self.gpal_rgba[0]
         } else {
-            self.tpal[0]
+            self.tpal_rgba[0]
         };
-        let backdrop = grb555i_to_rgba_u32(backdrop_word);
 
-        let row_byte_off = y_usize * w * 4;
-        let dst_row = &mut self.framebuffer[row_byte_off..row_byte_off + w * 4];
+        self.line_out[..w].fill(backdrop);
 
-        for x in 0..w {
-            let mut color = backdrop;
-            for &(_, layer) in &order {
-                match layer {
-                    0 => {
-                        if self.line_gr_opaque[x] != 0 {
-                            let c = self.line_gr[x];
-                            if half_color && self.line_gr_special[x] != 0 {
-                                color = blend_half_rgba(c, color);
-                            } else {
-                                color = c;
+        // Layer-outer back-to-front composition (zero inner `match`, skips disabled layers).
+        for &(_, layer) in &order {
+            match layer {
+                0 if gr_enabled => {
+                    if half_color {
+                        for ((dst, &c), &sp) in self.line_out[..w]
+                            .iter_mut()
+                            .zip(&self.line_gr[..w])
+                            .zip(&self.line_gr_special[..w])
+                        {
+                            if c != 0 {
+                                *dst = if sp != 0 { blend_half_rgba(c, *dst) } else { c };
+                            }
+                        }
+                    } else {
+                        for (dst, &c) in self.line_out[..w].iter_mut().zip(&self.line_gr[..w]) {
+                            if c != 0 {
+                                *dst = c;
                             }
                         }
                     }
-                    1 => {
-                        if self.line_tx_opaque[x] != 0 {
-                            color = self.line_tx[x];
-                        }
-                    }
-                    _ => {
-                        if self.line_sp_opaque[x] != 0 {
-                            color = self.line_sp[x];
+                }
+                1 if tx_enabled => {
+                    for (dst, &c) in self.line_out[..w].iter_mut().zip(&self.line_tx[..w]) {
+                        if c != 0 {
+                            *dst = c;
                         }
                     }
                 }
+                2 if cynthia_on => {
+                    for (dst, &c) in self.line_out[..w].iter_mut().zip(&self.line_sp[..w]) {
+                        if c != 0 {
+                            *dst = c;
+                        }
+                    }
+                }
+                _ => {}
             }
-            let final_rgba = apply_contrast(color, contrast);
-            let px = x * 4;
-            let bytes = final_rgba.to_le_bytes();
-            dst_row[px] = bytes[0];
-            dst_row[px + 1] = bytes[1];
-            dst_row[px + 2] = bytes[2];
-            dst_row[px + 3] = bytes[3];
+        }
+
+        let row_byte_off = y_usize * w * 4;
+        let dst_row = &mut self.framebuffer[row_byte_off..row_byte_off + w * 4];
+        if contrast >= 15 {
+            for (chunk, &rgba) in dst_row.chunks_exact_mut(4).zip(&self.line_out[..w]) {
+                chunk.copy_from_slice(&rgba.to_le_bytes());
+            }
+        } else {
+            for (chunk, &rgba) in dst_row.chunks_exact_mut(4).zip(&self.line_out[..w]) {
+                chunk.copy_from_slice(&apply_contrast(rgba, contrast).to_le_bytes());
+            }
         }
     }
 
-    fn render_gvram_line(&mut self, y: usize, w: usize) {
+    fn render_gvram_line(&mut self, y: usize, w: usize, half_color: bool) {
         let mode_1024 = (self.vicon_r0 & 0x04) != 0 || (self.crtc_regs[20] & 0x0400) != 0;
         let depth = (self.vicon_r0 & 0x03) as u8;
         let r2 = self.vicon_r2;
 
         if mode_1024 {
+            self.line_gr[..w].fill(0);
+            if half_color {
+                self.line_gr_special[..w].fill(0);
+            }
             let sx = usize::from(self.crtc_regs[12] & 0x3FF);
             let sy = (y + usize::from(self.crtc_regs[13] & 0x3FF)) & 0x3FF;
             let row_base = (sy & 511) << 9;
             let y_quad = (sy >> 9) << 1;
+            let gvram_row = &self.gvram[row_base..row_base + 512];
             for x in 0..w {
                 let gx = (x + sx) & 0x3FF;
                 let page = y_quad | (gx >> 9);
-                let idx = row_base | (gx & 511);
-                let ci = ((self.gvram[idx] >> (page * 4)) & 0x0F) as usize;
+                let ci = ((gvram_row[gx & 511] >> (page * 4)) & 0x0F) as usize;
                 if ci != 0 {
-                    let word = self.gpal[ci];
-                    self.line_gr[x] = grb555i_to_rgba_u32(word);
-                    self.line_gr_opaque[x] = 1;
-                    self.line_gr_special[x] = (word & 1) as u8;
+                    self.line_gr[x] = self.gpal_rgba[ci];
+                    if half_color {
+                        self.line_gr_special[x] = (self.gpal[ci] & 1) as u8;
+                    }
                 }
             }
             return;
@@ -959,17 +1020,54 @@ impl X68kVideo {
                 let sx = usize::from(self.crtc_regs[12] & 0x1FF);
                 let sy = (y + usize::from(self.crtc_regs[13] & 0x1FF)) & 0x1FF;
                 let row_base = sy << 9;
-                for x in 0..w {
-                    let word = self.gvram[row_base | ((x + sx) & 0x1FF)];
-                    if word != 0 {
-                        self.line_gr[x] = grb555i_to_rgba_u32(word);
-                        self.line_gr_opaque[x] = 1;
-                        self.line_gr_special[x] = (word & 1) as u8;
+                let gvram_row = &self.gvram[row_base..row_base + 512];
+                if sx == 0 && w <= 512 {
+                    if half_color {
+                        for ((dst, sp), &word) in self.line_gr[..w]
+                            .iter_mut()
+                            .zip(&mut self.line_gr_special[..w])
+                            .zip(&gvram_row[..w])
+                        {
+                            if word != 0 {
+                                *dst = grb555i_to_rgba_u32(word);
+                                *sp = (word & 1) as u8;
+                            } else {
+                                *dst = 0;
+                                *sp = 0;
+                            }
+                        }
+                    } else {
+                        for (dst, &word) in self.line_gr[..w].iter_mut().zip(&gvram_row[..w]) {
+                            *dst = if word != 0 {
+                                grb555i_to_rgba_u32(word)
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                } else {
+                    for x in 0..w {
+                        let word = gvram_row[(x + sx) & 0x1FF];
+                        if word != 0 {
+                            self.line_gr[x] = grb555i_to_rgba_u32(word);
+                            if half_color {
+                                self.line_gr_special[x] = (word & 1) as u8;
+                            }
+                        } else {
+                            self.line_gr[x] = 0;
+                            if half_color {
+                                self.line_gr_special[x] = 0;
+                            }
+                        }
                     }
                 }
             }
             1 | 2 => {
                 // 256-color (2 pages: GP0 = low byte, GP1 = high byte)
+                self.line_gr[..w].fill(0);
+                if half_color {
+                    self.line_gr_special[..w].fill(0);
+                }
                 let gp0_prio = (self.vicon_r1 & 0x03) as u8;
                 let gp1_prio = ((self.vicon_r1 >> 2) & 0x03) as u8;
                 let pages = if gp0_prio <= gp1_prio {
@@ -984,28 +1082,44 @@ impl X68kVideo {
                     let sx = usize::from(self.crtc_regs[12 + p * 2] & 0x1FF);
                     let sy = (y + usize::from(self.crtc_regs[13 + p * 2] & 0x1FF)) & 0x1FF;
                     let row_base = sy << 9;
+                    let gvram_row = &self.gvram[row_base..row_base + 512];
                     let shift = p * 8;
-                    for x in 0..w {
-                        let ci =
-                            ((self.gvram[row_base | ((x + sx) & 0x1FF)] >> shift) & 0xFF) as usize;
-                        if ci != 0 {
-                            let word = self.gpal[ci];
-                            self.line_gr[x] = grb555i_to_rgba_u32(word);
-                            self.line_gr_opaque[x] = 1;
-                            self.line_gr_special[x] = (word & 1) as u8;
+                    if sx == 0 && w <= 512 {
+                        for (x, &word) in gvram_row[..w].iter().enumerate() {
+                            let ci = ((word >> shift) & 0xFF) as usize;
+                            if ci != 0 {
+                                self.line_gr[x] = self.gpal_rgba[ci];
+                                if half_color {
+                                    self.line_gr_special[x] = (self.gpal[ci] & 1) as u8;
+                                }
+                            }
+                        }
+                    } else {
+                        for x in 0..w {
+                            let ci = ((gvram_row[(x + sx) & 0x1FF] >> shift) & 0xFF) as usize;
+                            if ci != 0 {
+                                self.line_gr[x] = self.gpal_rgba[ci];
+                                if half_color {
+                                    self.line_gr_special[x] = (self.gpal[ci] & 1) as u8;
+                                }
+                            }
                         }
                     }
                 }
             }
             _ => {
                 // 16-color (4 pages GP0..GP3, ordered back-to-front by Vicon R1 bits 7..0)
+                self.line_gr[..w].fill(0);
+                if half_color {
+                    self.line_gr_special[..w].fill(0);
+                }
                 let mut pages = [
                     (((self.vicon_r1 >> 6) & 0x03) as u8, 3usize),
                     (((self.vicon_r1 >> 4) & 0x03) as u8, 2usize),
                     (((self.vicon_r1 >> 2) & 0x03) as u8, 1usize),
                     ((self.vicon_r1 & 0x03) as u8, 0usize),
                 ];
-                // Simple 4-element insertion sort descending (higher prio number = further back)
+                // Stable 4-element descending sort (higher prio number = further back)
                 for i in 1..4 {
                     let mut j = i;
                     while j > 0 && pages[j - 1].0 < pages[j].0 {
@@ -1013,6 +1127,73 @@ impl X68kVideo {
                         j -= 1;
                     }
                 }
+
+                // Collect enabled pages in front-to-back order (highest visual priority first)
+                let mut enabled_shifts = [0u8; 4];
+                let mut enabled_pages = [0usize; 4];
+                let mut enabled_count = 0usize;
+                for &(_, p) in pages.iter().rev() {
+                    if (r2 & (1 << p)) != 0 {
+                        enabled_pages[enabled_count] = p;
+                        enabled_shifts[enabled_count] = (p * 4) as u8;
+                        enabled_count += 1;
+                    }
+                }
+                if enabled_count == 0 {
+                    return;
+                }
+
+                // Fast single-pass path when all enabled pages share identical scroll coordinates
+                let p0 = enabled_pages[0];
+                let sx0 = usize::from(self.crtc_regs[12 + p0 * 2] & 0x1FF);
+                let sy0 = usize::from(self.crtc_regs[13 + p0 * 2] & 0x1FF);
+                let uniform_scroll = enabled_pages[1..enabled_count].iter().all(|&p| {
+                    usize::from(self.crtc_regs[12 + p * 2] & 0x1FF) == sx0
+                        && usize::from(self.crtc_regs[13 + p * 2] & 0x1FF) == sy0
+                });
+
+                if uniform_scroll && sx0 == 0 && w <= 512 {
+                    let row_base = ((y + sy0) & 0x1FF) << 9;
+                    let gvram_row = &self.gvram[row_base..row_base + 512];
+                    let shifts = &enabled_shifts[..enabled_count];
+                    let gpal_rgba = &self.gpal_rgba;
+                    if !half_color {
+                        for (dst, &word) in self.line_gr[..w].iter_mut().zip(&gvram_row[..w]) {
+                            if word == 0 {
+                                continue;
+                            }
+                            for &sh in shifts {
+                                let ci = ((word >> sh) & 0x0F) as usize;
+                                if ci != 0 {
+                                    *dst = gpal_rgba[ci];
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let gpal = &self.gpal;
+                        for ((dst, sp), &word) in self.line_gr[..w]
+                            .iter_mut()
+                            .zip(&mut self.line_gr_special[..w])
+                            .zip(&gvram_row[..w])
+                        {
+                            if word == 0 {
+                                continue;
+                            }
+                            for &sh in shifts {
+                                let ci = ((word >> sh) & 0x0F) as usize;
+                                if ci != 0 {
+                                    *dst = gpal_rgba[ci];
+                                    *sp = (gpal[ci] & 1) as u8;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // General path (independent per-page scroll or width > 512)
                 for &(_, p) in &pages {
                     if (r2 & (1 << p)) == 0 {
                         continue;
@@ -1020,15 +1201,15 @@ impl X68kVideo {
                     let sx = usize::from(self.crtc_regs[12 + p * 2] & 0x1FF);
                     let sy = (y + usize::from(self.crtc_regs[13 + p * 2] & 0x1FF)) & 0x1FF;
                     let row_base = sy << 9;
+                    let gvram_row = &self.gvram[row_base..row_base + 512];
                     let shift = p * 4;
                     for x in 0..w {
-                        let ci =
-                            ((self.gvram[row_base | ((x + sx) & 0x1FF)] >> shift) & 0x0F) as usize;
+                        let ci = ((gvram_row[(x + sx) & 0x1FF] >> shift) & 0x0F) as usize;
                         if ci != 0 {
-                            let word = self.gpal[ci];
-                            self.line_gr[x] = grb555i_to_rgba_u32(word);
-                            self.line_gr_opaque[x] = 1;
-                            self.line_gr_special[x] = (word & 1) as u8;
+                            self.line_gr[x] = self.gpal_rgba[ci];
+                            if half_color {
+                                self.line_gr_special[x] = (self.gpal[ci] & 1) as u8;
+                            }
                         }
                     }
                 }
@@ -1047,18 +1228,45 @@ impl X68kVideo {
             &self.tvram[TVRAM_PLANE_BYTES * 2 + row_off..TVRAM_PLANE_BYTES * 2 + row_off + 128];
         let p3 =
             &self.tvram[TVRAM_PLANE_BYTES * 3 + row_off..TVRAM_PLANE_BYTES * 3 + row_off + 128];
+        let tpal_rgba = &self.tpal_rgba;
 
-        for x in 0..w {
-            let tx = (x + sx) & 0x3FF;
-            let byte_idx = tx >> 3;
-            let bit = 7 - (tx & 7);
-            let ci = (((p0[byte_idx] >> bit) & 1)
-                | (((p1[byte_idx] >> bit) & 1) << 1)
-                | (((p2[byte_idx] >> bit) & 1) << 2)
-                | (((p3[byte_idx] >> bit) & 1) << 3)) as usize;
-            if ci != 0 {
-                self.line_tx[x] = grb555i_to_rgba_u32(self.tpal[ci]);
-                self.line_tx_opaque[x] = 1;
+        if (sx & 7) == 0 && (w & 7) == 0 {
+            let start_byte = sx >> 3;
+            let num_bytes = w >> 3;
+            for bx in 0..num_bytes {
+                let idx = (start_byte + bx) & 127;
+                let b0 = p0[idx];
+                let b1 = p1[idx];
+                let b2 = p2[idx];
+                let b3 = p3[idx];
+                if (b0 | b1 | b2 | b3) == 0 {
+                    continue;
+                }
+                let x_base = bx << 3;
+                let dst = &mut self.line_tx[x_base..x_base + 8];
+                for (bit_i, slot) in dst.iter_mut().enumerate() {
+                    let shift = 7 - bit_i;
+                    let ci = (((b0 >> shift) & 1)
+                        | (((b1 >> shift) & 1) << 1)
+                        | (((b2 >> shift) & 1) << 2)
+                        | (((b3 >> shift) & 1) << 3)) as usize;
+                    if ci != 0 {
+                        *slot = tpal_rgba[ci];
+                    }
+                }
+            }
+        } else {
+            for x in 0..w {
+                let tx = (x + sx) & 0x3FF;
+                let byte_idx = tx >> 3;
+                let bit = 7 - (tx & 7);
+                let ci = (((p0[byte_idx] >> bit) & 1)
+                    | (((p1[byte_idx] >> bit) & 1) << 1)
+                    | (((p2[byte_idx] >> bit) & 1) << 2)
+                    | (((p3[byte_idx] >> bit) & 1) << 3)) as usize;
+                if ci != 0 {
+                    self.line_tx[x] = tpal_rgba[ci];
+                }
             }
         }
     }
@@ -1070,22 +1278,51 @@ impl X68kVideo {
         let bg1_on = self.options.bg_enabled && (self.bg_ctrl & 0x0008) != 0;
         let bg0_on = self.options.bg_enabled && (self.bg_ctrl & 0x0001) != 0;
 
+        // Collect active sprites intersecting scanline `y` ONCE instead of scanning 128 sprites 3x!
+        let mut active = [(0u8, 0u8); CYNTHIA_SPRITE_COUNT];
+        let mut count = 0usize;
+        let mut prio_mask = 0u8;
         if self.options.sprites_enabled {
-            self.render_sprites_prio(y, w, 1);
+            let limit = if self.options.extended_sprite_limit {
+                CYNTHIA_SPRITE_COUNT
+            } else {
+                CYNTHIA_HW_SPRITE_LIMIT
+            };
+            let y_i32 = y as i32;
+            for (idx, spr) in self.sprites.iter().enumerate() {
+                let prio = (spr.prio & 0x03) as u8;
+                if prio == 0 {
+                    continue;
+                }
+                let sy = (i32::from(spr.y & 0x3FF)) - 16;
+                if y_i32 >= sy && y_i32 < sy + 16 {
+                    active[count] = (idx as u8, prio);
+                    prio_mask |= 1u8 << prio;
+                    count += 1;
+                    if count >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        let active_slice = &active[..count];
+
+        if (prio_mask & (1 << 1)) != 0 {
+            self.draw_sprites_prio(y, w, active_slice, 1);
         }
         if bg1_on {
             let map_area = ((self.bg_ctrl >> 4) & 0x03) as usize;
             self.render_bg_layer(y, w, 1, map_area, bg_16x16);
         }
-        if self.options.sprites_enabled {
-            self.render_sprites_prio(y, w, 2);
+        if (prio_mask & (1 << 2)) != 0 {
+            self.draw_sprites_prio(y, w, active_slice, 2);
         }
         if bg0_on {
             let map_area = ((self.bg_ctrl >> 1) & 0x03) as usize;
             self.render_bg_layer(y, w, 0, map_area, bg_16x16);
         }
-        if self.options.sprites_enabled {
-            self.render_sprites_prio(y, w, 3);
+        if (prio_mask & (1 << 3)) != 0 {
+            self.draw_sprites_prio(y, w, active_slice, 3);
         }
     }
 
@@ -1098,152 +1335,238 @@ impl X68kVideo {
         };
         let sx = usize::from(self.bg_scroll_x[bg_idx] & 0x3FF);
         let sy = y.wrapping_add(usize::from(self.bg_scroll_y[bg_idx] & 0x3FF));
+        let ram = &self.cynthia_ram;
+        let tpal_rgba = &self.tpal_rgba;
 
         if is_16x16 {
             let map_y = (sy >> 4) & 63;
             let fine_y = sy & 15;
-            for x in 0..w {
+            let row_map_base = map_base + map_y * 128;
+            let mut x = 0usize;
+            while x < w {
                 let bx = x.wrapping_add(sx);
                 let map_x = (bx >> 4) & 63;
-                let fine_x = bx & 15;
-                let entry_off = map_base + (map_y * 64 + map_x) * 2;
-                let entry = u16::from_be_bytes([
-                    self.cynthia_ram[entry_off],
-                    self.cynthia_ram[entry_off + 1],
-                ]);
+                let fine_x0 = bx & 15;
+                let span = (16 - fine_x0).min(w - x);
+                let entry_off = row_map_base + map_x * 2;
+                let entry = u16::from_be_bytes([ram[entry_off], ram[entry_off + 1]]);
                 let pcg = usize::from(entry & 0xFF);
-                let pal_bank = usize::from((entry >> 8) & 0x0F);
+                let pal = &tpal_rgba[usize::from((entry >> 8) & 0x0F) * 16..];
                 let hflip = (entry & 0x4000) != 0;
                 let vflip = (entry & 0x8000) != 0;
-
-                let px = if hflip { 15 - fine_x } else { fine_x };
                 let py = if vflip { 15 - fine_y } else { fine_y };
-                let ci = self.sample_pcg_16x16(pcg, px, py);
-                if ci != 0 {
-                    let word = self.tpal[pal_bank * 16 + ci];
-                    self.line_sp[x] = grb555i_to_rgba_u32(word);
-                    self.line_sp_opaque[x] = 1;
+                let py_off = ((py >> 3) << 5) + (py & 7) * 4;
+                let pcg_base = pcg * 128 + py_off;
+                let l_off = pcg_base & (CYNTHIA_RAM_BYTES - 1);
+                let r_off = (pcg_base + 64) & (CYNTHIA_RAM_BYTES - 1);
+                let left4 = [ram[l_off], ram[l_off + 1], ram[l_off + 2], ram[l_off + 3]];
+                let right4 = [ram[r_off], ram[r_off + 1], ram[r_off + 2], ram[r_off + 3]];
+                if u32::from_ne_bytes(left4) != 0 || u32::from_ne_bytes(right4) != 0 {
+                    let dst = &mut self.line_sp[x..x + span];
+                    if span == 16 && !hflip {
+                        for i in 0..4usize {
+                            let b = left4[i];
+                            if b != 0 {
+                                let hi = usize::from(b >> 4);
+                                let lo = usize::from(b & 0x0F);
+                                if hi != 0 {
+                                    dst[i * 2] = pal[hi];
+                                }
+                                if lo != 0 {
+                                    dst[i * 2 + 1] = pal[lo];
+                                }
+                            }
+                            let b2 = right4[i];
+                            if b2 != 0 {
+                                let hi = usize::from(b2 >> 4);
+                                let lo = usize::from(b2 & 0x0F);
+                                if hi != 0 {
+                                    dst[8 + i * 2] = pal[hi];
+                                }
+                                if lo != 0 {
+                                    dst[8 + i * 2 + 1] = pal[lo];
+                                }
+                            }
+                        }
+                    } else if span == 16 {
+                        for i in 0..4usize {
+                            let b = right4[3 - i];
+                            if b != 0 {
+                                let lo = usize::from(b & 0x0F);
+                                let hi = usize::from(b >> 4);
+                                if lo != 0 {
+                                    dst[i * 2] = pal[lo];
+                                }
+                                if hi != 0 {
+                                    dst[i * 2 + 1] = pal[hi];
+                                }
+                            }
+                            let b2 = left4[3 - i];
+                            if b2 != 0 {
+                                let lo = usize::from(b2 & 0x0F);
+                                let hi = usize::from(b2 >> 4);
+                                if lo != 0 {
+                                    dst[8 + i * 2] = pal[lo];
+                                }
+                                if hi != 0 {
+                                    dst[8 + i * 2 + 1] = pal[hi];
+                                }
+                            }
+                        }
+                    } else {
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            let fx = fine_x0 + i;
+                            let px = if hflip { 15 - fx } else { fx };
+                            let b = if px < 8 {
+                                left4[px >> 1]
+                            } else {
+                                right4[(px - 8) >> 1]
+                            };
+                            let ci = usize::from(if (px & 1) == 0 { b >> 4 } else { b & 0x0F });
+                            if ci != 0 {
+                                *d = pal[ci];
+                            }
+                        }
+                    }
                 }
+                x += span;
             }
         } else {
             let map_y = (sy >> 3) & 63;
             let fine_y = sy & 7;
-            for x in 0..w {
+            let row_map_base = map_base + map_y * 128;
+            let mut x = 0usize;
+            while x < w {
                 let bx = x.wrapping_add(sx);
                 let map_x = (bx >> 3) & 63;
-                let fine_x = bx & 7;
-                let entry_off = map_base + (map_y * 64 + map_x) * 2;
-                let entry = u16::from_be_bytes([
-                    self.cynthia_ram[entry_off],
-                    self.cynthia_ram[entry_off + 1],
-                ]);
+                let fine_x0 = bx & 7;
+                let span = (8 - fine_x0).min(w - x);
+                let entry_off = row_map_base + map_x * 2;
+                let entry = u16::from_be_bytes([ram[entry_off], ram[entry_off + 1]]);
                 let pcg = usize::from(entry & 0xFF);
-                let pal_bank = usize::from((entry >> 8) & 0x0F);
+                let pal = &tpal_rgba[usize::from((entry >> 8) & 0x0F) * 16..];
                 let hflip = (entry & 0x4000) != 0;
                 let vflip = (entry & 0x8000) != 0;
-
-                let px = if hflip { 7 - fine_x } else { fine_x };
                 let py = if vflip { 7 - fine_y } else { fine_y };
-                // Note: 8x8 tile pattern index maps 32 bytes/tile into PCG RAM ($EB8000)
-                let ci = self.sample_pcg_8x8(pcg, px, py);
-                if ci != 0 {
-                    let word = self.tpal[pal_bank * 16 + ci];
-                    self.line_sp[x] = grb555i_to_rgba_u32(word);
-                    self.line_sp_opaque[x] = 1;
+                let row_off = (pcg * 32 + py * 4) & (CYNTHIA_RAM_BYTES - 1);
+                let row4 = [
+                    ram[row_off],
+                    ram[row_off + 1],
+                    ram[row_off + 2],
+                    ram[row_off + 3],
+                ];
+                if u32::from_ne_bytes(row4) != 0 {
+                    let dst = &mut self.line_sp[x..x + span];
+                    if span == 8 && !hflip {
+                        for i in 0..4usize {
+                            let b = row4[i];
+                            if b != 0 {
+                                let hi = usize::from(b >> 4);
+                                let lo = usize::from(b & 0x0F);
+                                if hi != 0 {
+                                    dst[i * 2] = pal[hi];
+                                }
+                                if lo != 0 {
+                                    dst[i * 2 + 1] = pal[lo];
+                                }
+                            }
+                        }
+                    } else {
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            let fx = fine_x0 + i;
+                            let px = if hflip { 7 - fx } else { fx };
+                            let b = row4[px >> 1];
+                            let ci = usize::from(if (px & 1) == 0 { b >> 4 } else { b & 0x0F });
+                            if ci != 0 {
+                                *d = pal[ci];
+                            }
+                        }
+                    }
                 }
+                x += span;
             }
         }
     }
 
-    fn render_sprites_prio(&mut self, y: usize, w: usize, target_prio: u16) {
-        let limit = if self.options.extended_sprite_limit {
-            CYNTHIA_SPRITE_COUNT
-        } else {
-            CYNTHIA_HW_SPRITE_LIMIT
-        };
-
-        // Collect up to `limit` active sprites intersecting scanline `y` (lowest index = highest priority).
-        let mut active = [0u8; CYNTHIA_SPRITE_COUNT];
-        let mut count = 0usize;
+    fn draw_sprites_prio(&mut self, y: usize, w: usize, active: &[(u8, u8)], target_prio: u8) {
         let y_i32 = y as i32;
-        for (idx, spr) in self.sprites.iter().enumerate() {
-            if (spr.prio & 0x03) == 0 {
-                continue;
-            }
-            let sy = (i32::from(spr.y & 0x3FF)) - 16;
-            if y_i32 >= sy && y_i32 < sy + 16 {
-                if count < limit {
-                    active[count] = idx as u8;
-                    count += 1;
-                }
-                if count >= limit {
-                    break;
-                }
-            }
-        }
+        let w_i32 = w as i32;
+        let ram = &self.cynthia_ram;
+        let tpal_rgba = &self.tpal_rgba;
 
         // Draw back-to-front so lower sprite indices override higher sprite indices cleanly.
-        for &raw_idx in active[..count].iter().rev() {
-            let spr = self.sprites[usize::from(raw_idx)];
-            if (spr.prio & 0x03) != target_prio {
+        for &(raw_idx, prio) in active.iter().rev() {
+            if prio != target_prio {
                 continue;
             }
+            let spr = self.sprites[usize::from(raw_idx)];
             let sx = (i32::from(spr.x & 0x3FF)) - 16;
+            if sx >= w_i32 || sx + 16 <= 0 {
+                continue;
+            }
             let sy = (i32::from(spr.y & 0x3FF)) - 16;
             let fine_y = (y_i32 - sy) as usize;
             let pcg = usize::from(spr.attr & 0x00FF);
-            let pal_bank = usize::from((spr.attr >> 8) & 0x000F);
+            let pal = &tpal_rgba[usize::from((spr.attr >> 8) & 0x000F) * 16..];
             let hflip = (spr.attr & 0x4000) != 0;
             let vflip = (spr.attr & 0x8000) != 0;
             let py = if vflip { 15 - fine_y } else { fine_y };
 
-            for col in 0..16i32 {
-                let dst_x = sx + col;
-                if dst_x < 0 || dst_x >= w as i32 {
-                    continue;
+            let py_off = ((py >> 3) << 5) + (py & 7) * 4;
+            let pcg_base = pcg * 128 + py_off;
+            let l_off = pcg_base & (CYNTHIA_RAM_BYTES - 1);
+            let r_off = (pcg_base + 64) & (CYNTHIA_RAM_BYTES - 1);
+            let left4 = [ram[l_off], ram[l_off + 1], ram[l_off + 2], ram[l_off + 3]];
+            let right4 = [ram[r_off], ram[r_off + 1], ram[r_off + 2], ram[r_off + 3]];
+            if u32::from_ne_bytes(left4) == 0 && u32::from_ne_bytes(right4) == 0 {
+                continue;
+            }
+
+            let col_start = (-sx).max(0) as usize;
+            let col_end = (w_i32 - sx).min(16) as usize;
+            let dst_base = (sx + col_start as i32) as usize;
+            let dst = &mut self.line_sp[dst_base..dst_base + (col_end - col_start)];
+            if col_start == 0 && col_end == 16 && !hflip {
+                for i in 0..4usize {
+                    let b = left4[i];
+                    if b != 0 {
+                        let hi = usize::from(b >> 4);
+                        let lo = usize::from(b & 0x0F);
+                        if hi != 0 {
+                            dst[i * 2] = pal[hi];
+                        }
+                        if lo != 0 {
+                            dst[i * 2 + 1] = pal[lo];
+                        }
+                    }
+                    let b2 = right4[i];
+                    if b2 != 0 {
+                        let hi = usize::from(b2 >> 4);
+                        let lo = usize::from(b2 & 0x0F);
+                        if hi != 0 {
+                            dst[8 + i * 2] = pal[hi];
+                        }
+                        if lo != 0 {
+                            dst[8 + i * 2 + 1] = pal[lo];
+                        }
+                    }
                 }
-                let px = if hflip {
-                    15 - (col as usize)
-                } else {
-                    col as usize
-                };
-                let ci = self.sample_pcg_16x16(pcg, px, py);
-                if ci != 0 {
-                    let word = self.tpal[pal_bank * 16 + ci];
-                    self.line_sp[dst_x as usize] = grb555i_to_rgba_u32(word);
-                    self.line_sp_opaque[dst_x as usize] = 1;
+            } else {
+                for (i, d) in dst.iter_mut().enumerate() {
+                    let col = col_start + i;
+                    let px = if hflip { 15 - col } else { col };
+                    let b = if px < 8 {
+                        left4[px >> 1]
+                    } else {
+                        right4[(px - 8) >> 1]
+                    };
+                    let ci = usize::from(if (px & 1) == 0 { b >> 4 } else { b & 0x0F });
+                    if ci != 0 {
+                        *d = pal[ci];
+                    }
                 }
             }
         }
-    }
-
-    #[inline(always)]
-    fn sample_pcg_16x16(&self, pcg: usize, px: usize, py: usize) -> usize {
-        // 16x16 PCG = 128 bytes: [TL 0..32][BL 32..64][TR 64..96][BR 96..128]
-        let quad_off = ((px >> 3) << 6) | ((py >> 3) << 5);
-        let row_off = (py & 7) * 4;
-        let col_off = (px & 7) >> 1;
-        let byte =
-            self.cynthia_ram[(pcg * 128 + quad_off + row_off + col_off) & (CYNTHIA_RAM_BYTES - 1)];
-        let nibble = if (px & 1) == 0 {
-            (byte >> 4) & 0x0F
-        } else {
-            byte & 0x0F
-        };
-        usize::from(nibble)
-    }
-
-    #[inline(always)]
-    fn sample_pcg_8x8(&self, pcg: usize, px: usize, py: usize) -> usize {
-        // 8x8 tile = 32 bytes (8 rows x 4 bytes)
-        let off = (pcg * 32 + py * 4 + (px >> 1)) & (CYNTHIA_RAM_BYTES - 1);
-        let byte = self.cynthia_ram[off];
-        let nibble = if (px & 1) == 0 {
-            (byte >> 4) & 0x0F
-        } else {
-            byte & 0x0F
-        };
-        usize::from(nibble)
     }
 
     /// Exports active RGBA8888 framebuffer slice (`active_width × active_height × 4` bytes).
@@ -1284,6 +1607,8 @@ impl X68kVideo {
         self.gpal[..gn].copy_from_slice(&state.gpal[..gn]);
         let tn = state.tpal.len().min(256);
         self.tpal[..tn].copy_from_slice(&state.tpal[..tn]);
+        self.sync_gpal_rgba();
+        self.sync_tpal_rgba();
         self.vicon_r0 = state.vicon_r0;
         self.vicon_r1 = state.vicon_r1;
         self.vicon_r2 = state.vicon_r2;

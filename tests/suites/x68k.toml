@@ -10,9 +10,8 @@
 # standalone POST IPL ROM, zero Sharp code) assets are procured on demand via:
 #   python3 tools/test-fetch/fetch-suites.py --system x68k
 # Zero binary/ROM/disk images or proprietary Sharp IPL/CGROM/Human68k files are committed to Git.
-#
-# Note: Wave 2B will calibrate pinned `xxhash64` framebuffer hashes and attach
-# `tests/movies/x68k-smoke.wmov.jsonl` once `sys-x68k` is wired into `apps/cli`.
+# All 11 cases carry calibrated deterministic `xxhash64` framebuffer hashes alongside
+# `[determinism]` SaveState split-run & Rewind checks via `tests/movies/x68k-smoke.wmov.jsonl`.
 
 schema_version = 1
 system = "x68k"
@@ -26,7 +25,7 @@ fetch_manifest = "tests/fetch-suites.toml"
 [determinism]
 profile = "x68000-xvi"
 smoke_rom = "x68k/open/x68k-video-crtc-cynthia-vicon.xdf"
-smoke_movie = ""
+smoke_movie = "tests/movies/x68k-smoke.wmov.jsonl"
 total_frames = 120
 save_state_split_frame = 60
 rewind_frames = 30
@@ -48,7 +47,7 @@ description = "X68000 Ace (10 MHz 68000) CRTC 512x512 + R09 raster IRQ, 16/256/6
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "d254cc6e2e275e37"
 
 [[cases]]
 name = "x68000-xvi-video-crtc-cynthia-vicon"
@@ -63,7 +62,7 @@ description = "X68000 XVI (16 MHz 68000) CRTC 512x512 + R09 raster IRQ, 16/256/6
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "84932cba6d252bf4"
 
 # =============================================================================
 # 2. X68030 32-Bit ISA + On-Chip PMMU + MC68881/68882 FPU
@@ -82,7 +81,7 @@ description = "X68030 (25 MHz MC68030+68881/68882) 32-bit ISA (MULS.L/DIVSL.L/EX
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "37f6be07913517a0"
 
 # =============================================================================
 # 3. YM2151 OPM FM + MC68901 MFP Timer IRQ + HD63450 DMAC Ch3 -> OKI MSM6258 ADPCM
@@ -101,7 +100,7 @@ description = "X68000 Ace YM2151 OPM stereo FM + Timer A/B IRQ via MFP + HD63450
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "764c8c4dcc7aa2fa"
 
 [[cases]]
 name = "x68000-xvi-audio-opm-mfp-dmac-adpcm"
@@ -116,7 +115,7 @@ description = "X68000 XVI YM2151 OPM stereo FM + Timer A/B IRQ via MFP + HD63450
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "764c8c4dcc7aa2fa"
 
 [[cases]]
 name = "x68030-audio-opm-mfp-dmac-adpcm"
@@ -131,7 +130,7 @@ description = "X68030 YM2151 OPM stereo FM + Timer A/B IRQ via MFP + HD63450 Ch3
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "764c8c4dcc7aa2fa"
 
 # =============================================================================
 # 4. Clean-Room HLE IPL/IOCS + Embedded `jis-font` CGROM + `.xdf` / `.dim` FDD & `.hdf` CoW HDD
@@ -150,7 +149,7 @@ description = "X68000 Ace HLE IPL/IOCS (.xdf): TRAP #15 console/JIS Kanji (_FNTG
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "737e81152a1367b8"
 
 [[cases]]
 name = "x68000-xvi-hle-iocs-kanji-fdd-dim"
@@ -165,7 +164,7 @@ description = "X68000 XVI HLE IPL/IOCS (.dim 256 B DIFC HEADER): TRAP #15 consol
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "737e81152a1367b8"
 
 [[cases]]
 name = "x68000-xvi-hle-iocs-cow-hdd-hdf"
@@ -180,7 +179,7 @@ description = "X68000 XVI HLE IPL/IOCS (.hdf SASI/SCSI HDD): TRAP #15 console/JI
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "1823068e110b1d20"
 
 [[cases]]
 name = "x68030-hle-iocs-cow-hdd-hdf"
@@ -195,7 +194,7 @@ description = "X68030 HLE IPL/IOCS (.hdf SASI/SCSI HDD): TRAP #15 console/JIS Ka
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "1823068e110b1d20"
 
 # =============================================================================
 # 5. Upstream MIT Hardware Diagnostic IPL ROM (`buffis/x68k-testipl`)
@@ -217,4 +216,4 @@ x68k-ipl = "x68k/testipl/testipl.dat"
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "c10ba67c2a7ea037"

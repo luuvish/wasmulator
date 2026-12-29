@@ -23,7 +23,10 @@ use crate::cli::{
     resolve_gb_color_correction, resolve_system_id, TuiArgs,
 };
 use crate::error::CliError;
-use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
+use crate::factory::{
+    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
+    MachineLaunchConfig,
+};
 use crate::tui::graphics::{
     detect_protocol, encode_kitty_rgba, encode_sixel_rgba, kitty_clear_sequence,
     resize_rgba_nearest, GraphicsProtocol,
@@ -66,6 +69,7 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
             args.cart_b.as_ref(),
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
+            args.hdd.as_ref(),
             args.cassette.as_ref(),
         ],
     )?;
@@ -95,6 +99,15 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
             )));
         }
         extra_media_slots.push((2, mc1.clone()));
+    }
+    if let Some(hdd) = args.hdd.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --hdd '{}')",
+                hdd.display()
+            )));
+        }
+        extra_media_slots.push((2, hdd.clone()));
     }
     let config = MachineLaunchConfig {
         system,
@@ -141,6 +154,17 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         sms_fm_mode: args.sms_fm_mode.clone(),
         sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
         sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
+        x68k_ram_mb: args.x68k_ram_mb,
+        x68k_text: resolve_bool_override(args.x68k_text, args.no_x68k_text),
+        x68k_gvram: resolve_bool_override(args.x68k_gvram, args.no_x68k_gvram),
+        x68k_sprites: resolve_bool_override(args.x68k_sprites, args.no_x68k_sprites),
+        x68k_bg: resolve_bool_override(args.x68k_bg, args.no_x68k_bg),
+        x68k_extended_sprites: args.x68k_extended_sprites,
+        x68k_save_path: if system == wasmulator_core_api::SystemId::X68k {
+            args.save.clone()
+        } else {
+            None
+        },
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -167,6 +191,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("md-synthetic-smoke.md")
             } else if system == wasmulator_core_api::SystemId::Sms {
                 String::from("sms-synthetic-smoke.sms")
+            } else if system == wasmulator_core_api::SystemId::X68k {
+                String::from("x68k-hle-standby")
             } else {
                 system.as_str().to_string()
             }
@@ -174,6 +200,7 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
 
     let mut app = TuiApp::new(machine, media_name, protocol, enable_audio, cheats)?;
     run_tui_loop(&mut app)?;
+    flush_x68k_persistent_save(&mut *app.machine, &config)?;
     app.machine.flush_persistent_storage()?;
     Ok(())
 }

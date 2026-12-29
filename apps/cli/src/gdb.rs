@@ -17,7 +17,10 @@ use crate::cli::{
     resolve_gb_color_correction, resolve_system_id, DebugArgs,
 };
 use crate::error::CliError;
-use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
+use crate::factory::{
+    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
+    MachineLaunchConfig,
+};
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
 use crate::test_suite::read_cpu_memory;
 
@@ -434,7 +437,8 @@ pub const HUC6280_GDB_REGS: &[(&str, u8)] = &[
     ("IRQ_REQ", 8),
 ];
 
-/// Canonical GDB Remote Serial Protocol Motorola 68000 32-bit big-endian register mapping (`SystemId::Md`, cpu 0):
+/// Canonical GDB Remote Serial Protocol Motorola 68000 / 68030 32-bit big-endian register mapping
+/// (`SystemId::Md` cpu 0 & `SystemId::X68k` cpu 0):
 /// `d0..d7, a0..a7, sr, pc` = 18 × 32-bit = 72 bytes (144 hex chars).
 /// Tuple layout: `(gdb_name, inspector_name, bits)`.
 pub const M68K_GDB_REGS: &[(&str, &str, u8)] = &[
@@ -461,7 +465,7 @@ pub const M68K_GDB_REGS: &[(&str, &str, u8)] = &[
 /// Returns `true` when the active GDB target CPU encodes register packets in big-endian byte order.
 #[inline]
 const fn gdb_is_big_endian(system: SystemId, selected_cpu: u8) -> bool {
-    matches!(system, SystemId::Md) && selected_cpu == 0
+    matches!(system, SystemId::Md | SystemId::X68k) && selected_cpu == 0
 }
 
 /// Resolves the ordered `(gdb_name, inspector_name, bits, value)` GDB RSP register list for `system`.
@@ -471,7 +475,7 @@ fn gdb_register_entries(
     regs: &[RegisterEntry],
 ) -> Vec<(String, String, u8, u32)> {
     match (system, selected_cpu) {
-        (SystemId::Md, 0) => M68K_GDB_REGS
+        (SystemId::Md | SystemId::X68k, 0) => M68K_GDB_REGS
             .iter()
             .map(|&(gdb_name, insp_name, bits)| {
                 let value = regs
@@ -619,7 +623,7 @@ fn build_target_xml(
         return xml;
     }
     match (system, selected_cpu) {
-        (SystemId::Md, 0) => xml.push_str("<architecture>m68k</architecture>"),
+        (SystemId::Md | SystemId::X68k, 0) => xml.push_str("<architecture>m68k</architecture>"),
         (SystemId::Msx | SystemId::Gb | SystemId::Pc88 | SystemId::Sms, _) | (SystemId::Md, 1) => {
             xml.push_str("<architecture>z80</architecture>")
         }
@@ -630,7 +634,7 @@ fn build_target_xml(
     }
     let feature_name = if matches!(system, SystemId::Nds | SystemId::Gba) {
         "org.gnu.gdb.arm.core"
-    } else if system == SystemId::Md && selected_cpu == 0 {
+    } else if matches!(system, SystemId::Md | SystemId::X68k) && selected_cpu == 0 {
         "org.gnu.gdb.m68k.core"
     } else {
         "org.wasmulator.cpu"
@@ -970,7 +974,8 @@ impl GdbSession {
                         if matches!(
                             system,
                             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
-                        ) || (system == SystemId::Md && self.selected_cpu == 0)
+                        ) || (matches!(system, SystemId::Md | SystemId::X68k)
+                            && self.selected_cpu == 0)
                         {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
@@ -1004,7 +1009,8 @@ impl GdbSession {
                         if matches!(
                             system,
                             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
-                        ) || (system == SystemId::Md && self.selected_cpu == 0)
+                        ) || (matches!(system, SystemId::Md | SystemId::X68k)
+                            && self.selected_cpu == 0)
                         {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
@@ -1269,7 +1275,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
             {
                 8
             } else if sys_id == SystemId::Snes
-                || (sys_id == SystemId::Md && selected_cpu == 0)
+                || (matches!(sys_id, SystemId::Md | SystemId::X68k) && selected_cpu == 0)
                 || addr > 0xFFFF
             {
                 6
@@ -1297,6 +1303,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         (SystemId::Md, 0) => "M68000",
                         (SystemId::Md, 1) => "Z80 (Sound)",
                         (SystemId::Sms, _) => "Z80",
+                        (SystemId::X68k, _) => "M68k",
                         (SystemId::Nds, 0) => "ARM946E-S",
                         (SystemId::Nds, 1) => "ARM7TDMI",
                         (SystemId::Snes, 0) => "65C816",
@@ -1596,6 +1603,7 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
             args.cart_b.as_ref(),
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
+            args.hdd.as_ref(),
             args.cassette.as_ref(),
         ],
     )?;
@@ -1625,6 +1633,15 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
             )));
         }
         extra_media_slots.push((2, mc1.clone()));
+    }
+    if let Some(hdd) = args.hdd.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --hdd '{}')",
+                hdd.display()
+            )));
+        }
+        extra_media_slots.push((2, hdd.clone()));
     }
     let config = MachineLaunchConfig {
         system,
@@ -1671,6 +1688,17 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         sms_fm_mode: args.sms_fm_mode.clone(),
         sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
         sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
+        x68k_ram_mb: args.x68k_ram_mb,
+        x68k_text: resolve_bool_override(args.x68k_text, args.no_x68k_text),
+        x68k_gvram: resolve_bool_override(args.x68k_gvram, args.no_x68k_gvram),
+        x68k_sprites: resolve_bool_override(args.x68k_sprites, args.no_x68k_sprites),
+        x68k_bg: resolve_bool_override(args.x68k_bg, args.no_x68k_bg),
+        x68k_extended_sprites: args.x68k_extended_sprites,
+        x68k_save_path: if system == SystemId::X68k {
+            args.save.clone()
+        } else {
+            None
+        },
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -1692,6 +1720,7 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         let stdout = io::stdout();
         run_interactive_repl(&mut *machine, stdin.lock(), stdout.lock())
     };
+    flush_x68k_persistent_save(&mut *machine, &config)?;
     machine.flush_persistent_storage()?;
     res
 }

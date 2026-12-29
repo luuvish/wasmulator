@@ -31,8 +31,8 @@ use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{
-    md_media_slots, mount_launch_assets, psp_media_slots, psx_media_slots, sms_media_slots,
-    MachineFactory, MachineLaunchConfig,
+    flush_x68k_persistent_save, md_media_slots, mount_launch_assets, psp_media_slots,
+    psx_media_slots, sms_media_slots, MachineFactory, MachineLaunchConfig,
 };
 #[cfg(any(
     feature = "sys-snes",
@@ -88,6 +88,7 @@ pub fn execute_bench(
             args.cart_b.as_ref(),
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
+            args.hdd.as_ref(),
             args.cassette.as_ref(),
         ],
     )?;
@@ -117,6 +118,15 @@ pub fn execute_bench(
             )));
         }
         extra_media_slots.push((2, mc1.clone()));
+    }
+    if let Some(hdd) = args.hdd.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --hdd '{}')",
+                hdd.display()
+            )));
+        }
+        extra_media_slots.push((2, hdd.clone()));
     }
     let config = MachineLaunchConfig {
         system,
@@ -163,6 +173,17 @@ pub fn execute_bench(
         sms_fm_mode: args.sms_fm_mode.clone(),
         sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
         sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
+        x68k_ram_mb: args.x68k_ram_mb,
+        x68k_text: resolve_bool_override(args.x68k_text, args.no_x68k_text),
+        x68k_gvram: resolve_bool_override(args.x68k_gvram, args.no_x68k_gvram),
+        x68k_sprites: resolve_bool_override(args.x68k_sprites, args.no_x68k_sprites),
+        x68k_bg: resolve_bool_override(args.x68k_bg, args.no_x68k_bg),
+        x68k_extended_sprites: args.x68k_extended_sprites,
+        x68k_save_path: if system == SystemId::X68k {
+            args.save.clone()
+        } else {
+            None
+        },
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -421,12 +442,18 @@ pub fn execute_bench(
             } else {
                 String::from("sms-synthetic-smoke.sms")
             }
+        } else if system == SystemId::X68k
+            && config.media_path.is_none()
+            && config.extra_media_slots.is_empty()
+        {
+            String::from("x68k-hle-standby")
         } else {
             config.media_display_label()
         }
     };
 
     let report = bench_machine(&mut *machine, &media_label, args.frames, args.warmup)?;
+    flush_x68k_persistent_save(&mut *machine, &config)?;
     machine.flush_persistent_storage()?;
 
     if let Some(json_path) = &args.json_out {
@@ -530,7 +557,8 @@ mod tests {
         feature = "sys-pce",
         feature = "sys-pc88",
         feature = "sys-md",
-        feature = "sys-sms"
+        feature = "sys-sms",
+        feature = "sys-x68k"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -776,6 +804,28 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "sms");
         assert_eq!(report.media, "sms-synthetic-smoke.sms");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-x68k")]
+    #[test]
+    fn execute_bench_x68k_hle_standby_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("x68k")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "x68k");
+        assert_eq!(report.media, "x68k-hle-standby");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

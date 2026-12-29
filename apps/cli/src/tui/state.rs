@@ -43,11 +43,13 @@ use wasmulator_runtime_common::{
 use wasmulator_sms::{SmsEffectiveProfile, SmsFmMode, SmsMachine, VdpMode};
 #[cfg(feature = "sys-snes")]
 use wasmulator_snes::SnesMachine;
+#[cfg(feature = "sys-x68k")]
+use wasmulator_x68k::{X68kMachine, X68kProfile};
 
 use crate::error::CliError;
 use crate::factory::{
     add_cli_cheat, msx_media_slots, open_media_storage_for_slot, open_pc88_disk_storage,
-    pc88_media_slots, CliMachine,
+    open_x68k_disk_storage, pc88_media_slots, x68k_media_slots, CliMachine,
 };
 use crate::media_io::{framebuffer_to_rgba, RgbaImage};
 use crate::run::{allocate_framebuffer, save_movie_file};
@@ -174,6 +176,9 @@ pub struct InspectorCache {
     pub md_audio_summary: Option<String>,
     pub sms_vdp_summary: Option<String>,
     pub sms_audio_summary: Option<String>,
+    pub x68k_video_summary: Option<String>,
+    pub x68k_audio_summary: Option<String>,
+    pub x68k_storage_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -332,6 +337,18 @@ pub struct TuiApp {
     pub sms_sprite_limit: bool,
     pub sms_gg_lcd_cc: bool,
 
+    /// Sharp X68000 / X68030 active profile, RAM MiB, MC68030 register bank (`0=M68k, 1=PMMU, 2=FPU`),
+    /// and live video layer toggles (`5=Text, 6=GVRAM, 7=BG0/1, 8=Sprites, 9=Ext128Spr`).
+    pub x68k_profile_label: String,
+    pub x68k_ram_mb: u8,
+    pub x68k_is_030: bool,
+    pub x68k_reg_bank: u8,
+    pub x68k_text_enabled: bool,
+    pub x68k_gvram_enabled: bool,
+    pub x68k_bg_enabled: bool,
+    pub x68k_sprites_enabled: bool,
+    pub x68k_extended_sprites: bool,
+
     pub inspector_cache: InspectorCache,
     pub status_message: String,
 }
@@ -367,7 +384,17 @@ impl TuiApp {
             .map(|pce| pce.effective_mode().recommended_rewind_stride());
         #[cfg(not(feature = "sys-pce"))]
         let pce_stride: Option<u8> = None;
-        let stride = pce_stride.unwrap_or(desc.default_rewind_stride).max(1);
+        #[cfg(feature = "sys-x68k")]
+        let x68k_stride = machine
+            .as_any()
+            .downcast_ref::<X68kMachine>()
+            .map(|x| x.profile().recommended_rewind_stride(x.ram_mb()));
+        #[cfg(not(feature = "sys-x68k"))]
+        let x68k_stride: Option<u8> = None;
+        let stride = pce_stride
+            .or(x68k_stride)
+            .unwrap_or(desc.default_rewind_stride)
+            .max(1);
         let mut rewind = RewindBuffer::new(RewindConfig {
             enabled: true,
             stride,
@@ -511,6 +538,44 @@ impl TuiApp {
             .unwrap_or((true, true));
         #[cfg(not(feature = "sys-sms"))]
         let (sms_sprite_limit, sms_gg_lcd_cc) = (true, true);
+        #[cfg(feature = "sys-x68k")]
+        let (
+            x68k_profile_label,
+            x68k_ram_mb,
+            x68k_is_030,
+            x68k_text_enabled,
+            x68k_gvram_enabled,
+            x68k_bg_enabled,
+            x68k_sprites_enabled,
+            x68k_extended_sprites,
+        ) = machine
+            .as_any()
+            .downcast_ref::<X68kMachine>()
+            .map(|x| {
+                let v = x.video_options();
+                (
+                    x.profile().display_name().to_string(),
+                    x.ram_mb(),
+                    x.profile() == X68kProfile::X68030,
+                    v.text_enabled,
+                    v.gvram_enabled,
+                    v.bg_enabled,
+                    v.sprites_enabled,
+                    v.extended_sprite_limit,
+                )
+            })
+            .unwrap_or_else(|| (String::new(), 4, false, true, true, true, true, false));
+        #[cfg(not(feature = "sys-x68k"))]
+        let (
+            x68k_profile_label,
+            x68k_ram_mb,
+            x68k_is_030,
+            x68k_text_enabled,
+            x68k_gvram_enabled,
+            x68k_bg_enabled,
+            x68k_sprites_enabled,
+            x68k_extended_sprites,
+        ) = (String::new(), 4, false, true, true, true, true, false);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -607,6 +672,15 @@ impl TuiApp {
             sms_fm_mode_label: String::new(),
             sms_sprite_limit,
             sms_gg_lcd_cc,
+            x68k_profile_label,
+            x68k_ram_mb,
+            x68k_is_030,
+            x68k_reg_bank: 0,
+            x68k_text_enabled,
+            x68k_gvram_enabled,
+            x68k_bg_enabled,
+            x68k_sprites_enabled,
+            x68k_extended_sprites,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -1047,6 +1121,80 @@ impl TuiApp {
             } else {
                 String::from("Game Gear LCD Color Correction OFF (Raw)")
             };
+        }
+    }
+
+    /// Returns the short label for the active Sharp X68030 register bank in Panel 2
+    /// (`M68k` / `PMMU` / `FPU`).
+    #[inline]
+    pub const fn x68k_reg_bank_label(&self) -> &'static str {
+        if !self.x68k_is_030 {
+            return "M68k";
+        }
+        match self.x68k_reg_bank % 3 {
+            0 => "M68k",
+            1 => "PMMU",
+            _ => "FPU",
+        }
+    }
+
+    /// Cycles the Sharp X68030 Panel 2 register bank between MC68030 GPR, PMMU, and 68881/68882 FPU.
+    pub fn cycle_x68k_reg_bank(&mut self) {
+        if self.machine.descriptor().id != SystemId::X68k {
+            return;
+        }
+        if !self.x68k_is_030 {
+            self.status_message =
+                String::from("X68000 MC68000 (PMMU & 68881 FPU banks active on --profile x68030)");
+            return;
+        }
+        self.x68k_reg_bank = (self.x68k_reg_bank + 1) % 3;
+        self.status_message = format!("X68030 Register Bank: {}", self.x68k_reg_bank_label());
+    }
+
+    /// Toggles Sharp X68k live video layer visibility or extended Cynthia sprite limit (`5..9`)
+    /// without resetting the machine.
+    pub fn toggle_x68k_layer(&mut self, which: u8) {
+        #[cfg(feature = "sys-x68k")]
+        {
+            let Some(x68k) = self.machine.as_any_mut().downcast_mut::<X68kMachine>() else {
+                return;
+            };
+            let mut opts = x68k.video_options();
+            let (label, enabled) = match which {
+                0 => {
+                    opts.text_enabled = !opts.text_enabled;
+                    ("Text (TVRAM)", opts.text_enabled)
+                }
+                1 => {
+                    opts.gvram_enabled = !opts.gvram_enabled;
+                    ("GVRAM", opts.gvram_enabled)
+                }
+                2 => {
+                    opts.bg_enabled = !opts.bg_enabled;
+                    ("Cynthia BG0/1", opts.bg_enabled)
+                }
+                3 => {
+                    opts.sprites_enabled = !opts.sprites_enabled;
+                    ("Cynthia Sprites", opts.sprites_enabled)
+                }
+                _ => {
+                    opts.extended_sprite_limit = !opts.extended_sprite_limit;
+                    ("Extended 128-Spr/Line", opts.extended_sprite_limit)
+                }
+            };
+            x68k.set_video_options(opts);
+            self.x68k_text_enabled = opts.text_enabled;
+            self.x68k_gvram_enabled = opts.gvram_enabled;
+            self.x68k_bg_enabled = opts.bg_enabled;
+            self.x68k_sprites_enabled = opts.sprites_enabled;
+            self.x68k_extended_sprites = opts.extended_sprite_limit;
+            self.refresh_inspector_cache();
+            self.status_message = format!("X68k {label}: {}", if enabled { "ON" } else { "OFF" });
+        }
+        #[cfg(not(feature = "sys-x68k"))]
+        {
+            let _ = which;
         }
     }
 
@@ -1588,6 +1736,100 @@ impl TuiApp {
         #[cfg(not(feature = "sys-sms"))]
         let (sms_vdp_summary, sms_audio_summary): (Option<String>, Option<String>) = (None, None);
 
+        #[cfg(feature = "sys-x68k")]
+        let (x68k_video_summary, x68k_audio_summary, x68k_storage_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<X68kMachine>()
+            .map(|x68k| {
+                self.x68k_profile_label = x68k.profile().display_name().to_string();
+                self.x68k_ram_mb = x68k.ram_mb();
+                self.x68k_is_030 = x68k.profile() == X68kProfile::X68030;
+                let vopts = x68k.video_options();
+                self.x68k_text_enabled = vopts.text_enabled;
+                self.x68k_gvram_enabled = vopts.gvram_enabled;
+                self.x68k_bg_enabled = vopts.bg_enabled;
+                self.x68k_sprites_enabled = vopts.sprites_enabled;
+                self.x68k_extended_sprites = vopts.extended_sprite_limit;
+
+                let bus = x68k.bus();
+                let vid = &bus.video;
+                let video_sum = format!(
+                    "CRTC:{}x{} R09:${:04X} R20:${:04X} | Vicon R0:${:04X} R1:${:04X} R2:${:04X} SprLim:{}",
+                    vid.active_width,
+                    vid.active_height,
+                    vid.crtc_regs[9],
+                    vid.crtc_regs[20],
+                    vid.vicon_r0,
+                    vid.vicon_r1,
+                    vid.vicon_r2,
+                    if vopts.extended_sprite_limit { 128 } else { 16 },
+                );
+
+                let opm_st = bus.audio.read_opm_status();
+                let opm_irq = u8::from(bus.audio.opm_irq_active());
+                let adpcm_hz = bus.audio.adpcm.sample_rate_hz() as u32;
+                let adpcm_st = if bus.audio.adpcm.is_playing() {
+                    "PLAY"
+                } else {
+                    "IDLE"
+                };
+                let ch3 = bus.dmac.channels[3];
+                let audio_sum = format!(
+                    "OPM:ST:${opm_st:02X} IRQ:{opm_irq} | ADPCM:{adpcm_st} {adpcm_hz}Hz FIFO:{} | DMA3:MTC:${:04X} CSR:${:02X}",
+                    bus.audio.adpcm.fifo_len(),
+                    ch3.mtc,
+                    ch3.csr,
+                );
+
+                let fmt_fdd = |drv: usize| -> String {
+                    if !bus.fdc.is_mounted(drv) {
+                        return String::from("Empty");
+                    }
+                    let trk = bus.fdc.fdc.physical_track(drv).unwrap_or(0);
+                    let dirty = if bus.fdc.fdc.is_drive_dirty(drv) {
+                        "*"
+                    } else {
+                        ""
+                    };
+                    format!("T{trk:02}{dirty}")
+                };
+                let hdd_lbl = if bus.hdd.is_mounted() {
+                    let json = bus.hdd.cow_stats_json();
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                        let dirty_blks = v
+                            .get("dirty_block_count")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                        let ov_kb = v
+                            .get("overlay_bytes")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0)
+                            / 1024;
+                        format!("CoW({dirty_blks}blk/{ov_kb}KiB)")
+                    } else {
+                        String::from("CoW")
+                    }
+                } else {
+                    String::from("None")
+                };
+                let ipl_lbl = if bus.using_byo_ipl { "BYO" } else { "HLE" };
+                let cg_lbl = if bus.cgrom.has_byo() { "BYO" } else { "JIS" };
+                let storage_sum = format!(
+                    "FDD0:{} FDD1:{} HDD0:{hdd_lbl} | IPL:{ipl_lbl} CG:{cg_lbl}",
+                    fmt_fdd(0),
+                    fmt_fdd(1),
+                );
+                (Some(video_sum), Some(audio_sum), Some(storage_sum))
+            })
+            .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-x68k"))]
+        let (x68k_video_summary, x68k_audio_summary, x68k_storage_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -1642,6 +1884,13 @@ impl TuiApp {
             (SystemId::Md, 0) => String::from("M68000"),
             (SystemId::Md, 1) => String::from("Z80 (Sound)"),
             (SystemId::Sms, _) => String::from("Z80"),
+            (SystemId::X68k, _) => {
+                if self.x68k_is_030 {
+                    String::from("MC68030+FPU")
+                } else {
+                    String::from("MC68000")
+                }
+            }
             (SystemId::Psx, _) => String::from("MIPS R3000A"),
             (SystemId::Psp, _) => String::from("Allegrex MIPS32"),
             (SystemId::Nds, 0) => String::from("ARM946E-S"),
@@ -1709,6 +1958,9 @@ impl TuiApp {
             md_audio_summary,
             sms_vdp_summary,
             sms_audio_summary,
+            x68k_video_summary,
+            x68k_audio_summary,
+            x68k_storage_summary,
         };
     }
 
@@ -1780,9 +2032,12 @@ impl TuiApp {
         let addr_w = if matches!(
             sys,
             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
-        ) {
+        ) || (sys == SystemId::X68k && self.x68k_is_030)
+        {
             8
-        } else if matches!(sys, SystemId::Snes | SystemId::Md) && self.selected_cpu_id != 1 {
+        } else if (matches!(sys, SystemId::Snes | SystemId::Md) && self.selected_cpu_id != 1)
+            || sys == SystemId::X68k
+        {
             6
         } else {
             4
@@ -1894,9 +2149,12 @@ impl TuiApp {
         let addr_w = if matches!(
             sys,
             SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx
-        ) {
+        ) || (sys == SystemId::X68k && self.x68k_is_030)
+        {
             8
-        } else if matches!(sys, SystemId::Snes | SystemId::Md) && cpu_id != 1 {
+        } else if (matches!(sys, SystemId::Snes | SystemId::Md) && cpu_id != 1)
+            || sys == SystemId::X68k
+        {
             6
         } else {
             4
@@ -2362,6 +2620,21 @@ impl TuiApp {
         }
     }
 
+    /// Pulses a Sharp X68000 / X68030 MFP USART hardware keyboard scan code (`0x01..=0x73`)
+    /// into `InputFrame.keyboard_matrix` (`row = code >> 3`, `col = code & 7`) for 6 frames.
+    #[cfg(feature = "sys-x68k")]
+    pub fn press_x68k_scancode(&mut self, scancode: u8) {
+        let code = scancode & 0x7F;
+        if code == 0 || code > 0x73 {
+            return;
+        }
+        let row = usize::from(code >> 3);
+        let col = usize::from(code & 7);
+        if row < KB_MATRIX_ROWS && col < KB_MATRIX_COLS {
+            self.key_hold_frames[row][col] = 6;
+        }
+    }
+
     /// Toggles PC-8801 200-line CRT scanlines live without resetting the machine (`F12`).
     pub fn toggle_pc88_scanlines(&mut self) {
         #[cfg(feature = "sys-pc88")]
@@ -2382,9 +2655,12 @@ impl TuiApp {
         }
     }
 
-    /// Cycles the active keyboard layout (`Intl` / `JIS` on PC-88; `Intl` / `JIS` / `Korean 2-bulsik` on MSX).
+    /// Cycles the active keyboard layout (`Intl` / `JIS` on PC-88 & X68k; `Intl` / `JIS` / `Korean 2-bulsik` on MSX).
     pub fn cycle_keyboard_layout(&mut self) {
-        if self.machine.descriptor().id == SystemId::Pc88 {
+        if matches!(
+            self.machine.descriptor().id,
+            SystemId::Pc88 | SystemId::X68k
+        ) {
             self.keyboard_layout = match self.keyboard_layout {
                 KeyboardLayout::Intl => KeyboardLayout::Jis,
                 _ => KeyboardLayout::Intl,
@@ -2406,10 +2682,19 @@ impl TuiApp {
     }
 
     /// Hot-swaps a writable floppy image into `slot_id` (MSX Floppy A = 2 / Floppy B = 3;
-    /// PC-88 Drive 1 = 0 / Drive 2 = 1), or ejects when `raw_path` is empty, WITHOUT resetting.
+    /// PC-88 Drive 1 = 0 / Drive 2 = 1; X68k FDD0 = 0 / FDD1 = 1), or ejects when `raw_path`
+    /// is empty, WITHOUT resetting.
     pub fn swap_or_eject_floppy(&mut self, slot_id: u8, raw_path: &str) {
-        let is_pc88 = self.machine.descriptor().id == SystemId::Pc88;
-        let drive_label = if is_pc88 {
+        let sys = self.machine.descriptor().id;
+        let is_pc88 = sys == SystemId::Pc88;
+        let is_x68k = sys == SystemId::X68k;
+        let drive_label = if is_x68k {
+            match slot_id {
+                x68k_media_slots::FDD0 => "FDD0",
+                x68k_media_slots::FDD1 => "FDD1",
+                _ => "FDD?",
+            }
+        } else if is_pc88 {
             match slot_id {
                 pc88_media_slots::DRIVE_1 => "Drive 1",
                 pc88_media_slots::DRIVE_2 => "Drive 2",
@@ -2437,7 +2722,9 @@ impl TuiApp {
         }
 
         let path = Path::new(cleaned);
-        let opened = if is_pc88 {
+        let opened = if is_x68k {
+            open_x68k_disk_storage(path, true)
+        } else if is_pc88 {
             open_pc88_disk_storage(path, true)
         } else {
             open_media_storage_for_slot(path, true, true)
@@ -2577,7 +2864,10 @@ impl TuiApp {
         self.running = !self.running;
         self.status_message = if self.running {
             String::from("Resumed")
-        } else if matches!(self.machine.descriptor().id, SystemId::Msx | SystemId::Pc88) {
+        } else if matches!(
+            self.machine.descriptor().id,
+            SystemId::Msx | SystemId::Pc88 | SystemId::X68k
+        ) {
             String::from("Paused (F7=step instr, .=step frame)")
         } else {
             String::from("Paused (F7=step instr, F8/.=step frame)")
@@ -2719,6 +3009,26 @@ impl TuiApp {
         }
     }
 
+    #[cfg(feature = "sys-x68k")]
+    fn handle_x68k_captured_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.press_x68k_scancode(0x71); // X68k CTRL
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            self.press_x68k_scancode(0x72); // X68k OPT.1
+        }
+        if let Some((scancode, needs_shift)) =
+            map_crossterm_to_x68k_scancode(key.code, self.keyboard_layout)
+        {
+            self.press_x68k_scancode(scancode);
+            let inherit_host_shift =
+                !matches!(key.code, KeyCode::Char(_)) || key.code == KeyCode::Char(' ');
+            if needs_shift || (inherit_host_shift && key.modifiers.contains(KeyModifiers::SHIFT)) {
+                self.press_x68k_scancode(0x70); // X68k SHIFT
+            }
+        }
+    }
+
     /// Handles a single keyboard event and updates TUI / emulator state.
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<(), CliError> {
         // Ctrl+C always exits cleanly.
@@ -2727,16 +3037,16 @@ impl TuiApp {
             return Ok(());
         }
 
-        // F6 or Ctrl+K toggles keyboard matrix capture mode on keyboard-equipped systems (MSX, PC-88).
+        // F6 or Ctrl+K toggles keyboard matrix capture mode on keyboard-equipped systems (MSX, PC-88, X68k).
         if self.has_keyboard
             && (key.code == KeyCode::F(6)
                 || (key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))))
         {
-            let sys_name = if self.machine.descriptor().id == SystemId::Pc88 {
-                "PC-88"
-            } else {
-                "MSX"
+            let sys_name = match self.machine.descriptor().id {
+                SystemId::Pc88 => "PC-88",
+                SystemId::X68k => "X68k",
+                _ => "MSX",
             };
             self.keyboard_capture = !self.keyboard_capture;
             self.status_message = if self.keyboard_capture {
@@ -2780,12 +3090,19 @@ impl TuiApp {
 
         // Route all keys directly to the guest keyboard matrix when capture mode is active.
         if self.has_keyboard && self.keyboard_capture {
-            if self.machine.descriptor().id == SystemId::Pc88 {
-                #[cfg(feature = "sys-pc88")]
-                self.handle_pc88_captured_key(key);
-            } else {
-                #[cfg(feature = "sys-msx")]
-                self.handle_msx_captured_key(key);
+            match self.machine.descriptor().id {
+                SystemId::Pc88 => {
+                    #[cfg(feature = "sys-pc88")]
+                    self.handle_pc88_captured_key(key);
+                }
+                SystemId::X68k => {
+                    #[cfg(feature = "sys-x68k")]
+                    self.handle_x68k_captured_key(key);
+                }
+                _ => {
+                    #[cfg(feature = "sys-msx")]
+                    self.handle_msx_captured_key(key);
+                }
             }
             return Ok(());
         }
@@ -2801,6 +3118,7 @@ impl TuiApp {
         let is_pce = self.machine.descriptor().id == SystemId::Pce;
         let is_md = self.machine.descriptor().id == SystemId::Md;
         let is_sms = self.machine.descriptor().id == SystemId::Sms;
+        let is_x68k = self.machine.descriptor().id == SystemId::X68k;
 
         if is_md {
             if key.code == KeyCode::F(6) {
@@ -2917,6 +3235,10 @@ impl TuiApp {
         }
         if is_pc88 && key.code == KeyCode::F(12) {
             self.toggle_pc88_scanlines();
+            return Ok(());
+        }
+        if is_x68k && (key.code == KeyCode::F(3) || key.code == KeyCode::Char('C')) {
+            self.cycle_x68k_reg_bank();
             return Ok(());
         }
         if is_psp && (key.code == KeyCode::F(3) || key.code == KeyCode::Char('C')) {
@@ -3082,13 +3404,15 @@ impl TuiApp {
                 _ => {}
             }
         }
-        if (is_msx || is_pc88)
+        if (is_msx || is_pc88 || is_x68k)
             && ((key.code == KeyCode::F(8) && key.modifiers.contains(KeyModifiers::SHIFT))
                 || (key.code == KeyCode::Char('8') && key.modifiers.contains(KeyModifiers::ALT)))
         {
             self.prompt_mode = Some(PromptKind::SwapFloppyB);
             self.prompt_input.clear();
-            self.status_message = if is_pc88 {
+            self.status_message = if is_x68k {
+                String::from("Swap FDD1 (.xdf/.dim) path (empty = eject): ")
+            } else if is_pc88 {
                 String::from("Swap Drive 2 path (empty = eject): ")
             } else {
                 String::from("Swap Floppy B path (empty = eject): ")
@@ -3149,7 +3473,12 @@ impl TuiApp {
             KeyCode::Char('8') if is_psx => {
                 self.press_gamepad_bit(button_bits::R3.trailing_zeros() as usize)
             }
-            // Execution controls: Space passes through to Space key on MSX/PC-88, pauses on consoles; `p`/F2 pause everywhere.
+            KeyCode::Char('5') if is_x68k => self.toggle_x68k_layer(0),
+            KeyCode::Char('6') if is_x68k => self.toggle_x68k_layer(1),
+            KeyCode::Char('7') if is_x68k => self.toggle_x68k_layer(2),
+            KeyCode::Char('8') if is_x68k => self.toggle_x68k_layer(3),
+            KeyCode::Char('9') if is_x68k => self.toggle_x68k_layer(4),
+            // Execution controls: Space passes through to Space key on MSX/PC-88/X68k, pauses on consoles; `p`/F2 pause everywhere.
             KeyCode::Char(' ') => {
                 if is_msx {
                     #[cfg(feature = "sys-msx")]
@@ -3157,6 +3486,9 @@ impl TuiApp {
                 } else if is_pc88 {
                     #[cfg(feature = "sys-pc88")]
                     self.press_pc88_matrix(9, 6);
+                } else if is_x68k {
+                    #[cfg(feature = "sys-x68k")]
+                    self.press_x68k_scancode(0x35);
                 } else {
                     self.toggle_pause();
                 }
@@ -3168,10 +3500,12 @@ impl TuiApp {
                 self.step_instruction()?;
             }
             KeyCode::F(8) => {
-                if is_msx || is_pc88 {
+                if is_msx || is_pc88 || is_x68k {
                     self.prompt_mode = Some(PromptKind::SwapFloppyA);
                     self.prompt_input.clear();
-                    self.status_message = if is_pc88 {
+                    self.status_message = if is_x68k {
+                        String::from("Swap FDD0 (.xdf/.dim) path (empty = eject): ")
+                    } else if is_pc88 {
                         String::from("Swap Drive 1 path (empty = eject): ")
                     } else {
                         String::from("Swap Floppy A path (empty = eject): ")
@@ -3299,6 +3633,10 @@ impl TuiApp {
                     if is_pc88 {
                         self.press_pc88_matrix(8, 1);
                     }
+                    #[cfg(feature = "sys-x68k")]
+                    if is_x68k {
+                        self.press_x68k_scancode(0x3C);
+                    }
                 }
             }
             KeyCode::Down => {
@@ -3318,6 +3656,10 @@ impl TuiApp {
                     #[cfg(feature = "sys-pc88")]
                     if is_pc88 {
                         self.press_pc88_matrix(10, 1);
+                    }
+                    #[cfg(feature = "sys-x68k")]
+                    if is_x68k {
+                        self.press_x68k_scancode(0x3E);
                     }
                 }
             }
@@ -3339,6 +3681,10 @@ impl TuiApp {
                     if is_pc88 {
                         self.press_pc88_matrix(10, 2);
                     }
+                    #[cfg(feature = "sys-x68k")]
+                    if is_x68k {
+                        self.press_x68k_scancode(0x3B);
+                    }
                 }
             }
             KeyCode::Right => {
@@ -3359,6 +3705,10 @@ impl TuiApp {
                     if is_pc88 {
                         self.press_pc88_matrix(8, 2);
                     }
+                    #[cfg(feature = "sys-x68k")]
+                    if is_x68k {
+                        self.press_x68k_scancode(0x3D);
+                    }
                 }
             }
             KeyCode::Char('z') => {
@@ -3375,20 +3725,31 @@ impl TuiApp {
                     self.press_gamepad_bit(button_bits::B.trailing_zeros() as usize);
                 }
             }
-            KeyCode::Char('a') if is_snes || is_nds || is_psp || is_psx || is_pce || is_md => {
+            KeyCode::Char('a')
+                if is_snes || is_nds || is_psp || is_psx || is_pce || is_md || is_x68k =>
+            {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
-            KeyCode::Char('d') if is_snes || is_nds || is_psp || is_psx || is_pce || is_md => {
+            KeyCode::Char('d')
+                if is_snes || is_nds || is_psp || is_psx || is_pce || is_md || is_x68k =>
+            {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
-            KeyCode::Char('w') if is_md => {
+            KeyCode::Char('w') if is_md || is_x68k => {
                 self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize);
             }
             KeyCode::Char('w') if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce => {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
             KeyCode::Char('e')
-                if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce || is_md =>
+                if is_snes
+                    || is_nds
+                    || is_psp
+                    || is_gba
+                    || is_psx
+                    || is_pce
+                    || is_md
+                    || is_x68k =>
             {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
@@ -3420,6 +3781,10 @@ impl TuiApp {
                 if is_pc88 {
                     self.press_pc88_matrix(1, 7);
                     self.press_pc88_matrix(14, 0);
+                }
+                #[cfg(feature = "sys-x68k")]
+                if is_x68k {
+                    self.press_x68k_scancode(0x1D);
                 }
             }
             KeyCode::Char('s') => {
@@ -3512,18 +3877,18 @@ impl TuiApp {
                 }
             }
             PromptKind::SwapFloppyA => {
-                let slot = if self.machine.descriptor().id == SystemId::Pc88 {
-                    pc88_media_slots::DRIVE_1
-                } else {
-                    msx_media_slots::FLOPPY_A
+                let slot = match self.machine.descriptor().id {
+                    SystemId::Pc88 => pc88_media_slots::DRIVE_1,
+                    SystemId::X68k => x68k_media_slots::FDD0,
+                    _ => msx_media_slots::FLOPPY_A,
                 };
                 self.swap_or_eject_floppy(slot, input);
             }
             PromptKind::SwapFloppyB => {
-                let slot = if self.machine.descriptor().id == SystemId::Pc88 {
-                    pc88_media_slots::DRIVE_2
-                } else {
-                    msx_media_slots::FLOPPY_B
+                let slot = match self.machine.descriptor().id {
+                    SystemId::Pc88 => pc88_media_slots::DRIVE_2,
+                    SystemId::X68k => x68k_media_slots::FDD1,
+                    _ => msx_media_slots::FLOPPY_B,
                 };
                 self.swap_or_eject_floppy(slot, input);
             }
@@ -3830,6 +4195,121 @@ pub fn map_crossterm_to_pc88_key(code: KeyCode, modifiers: KeyModifiers) -> Opti
         _ => return None,
     };
     Some(Pc88KeyMapping::new(row, col, extra, shift))
+}
+
+/// Maps a terminal [`KeyCode`] under `layout` (`Intl` or `Jis`) to a Sharp X68000 MFP USART
+/// hardware make scan code (`0x01..=0x73`) and whether X68k `SHIFT` (`$70`) must be held.
+///
+/// Aligned 1:1 with `apps/web/src/input/x68k-keyboard.ts` and `sys-x68k::mfp::update_keyboard_matrix`.
+#[cfg(feature = "sys-x68k")]
+pub fn map_crossterm_to_x68k_scancode(code: KeyCode, layout: KeyboardLayout) -> Option<(u8, bool)> {
+    match code {
+        KeyCode::Char(c) => match c {
+            '1' => Some((0x02, false)),
+            '!' => Some((0x02, true)),
+            '2' => Some((0x03, false)),
+            '3' => Some((0x04, false)),
+            '#' => Some((0x04, true)),
+            '4' => Some((0x05, false)),
+            '$' => Some((0x05, true)),
+            '5' => Some((0x06, false)),
+            '%' => Some((0x06, true)),
+            '6' => Some((0x07, false)),
+            '7' => Some((0x08, false)),
+            '8' => Some((0x09, false)),
+            '9' => Some((0x0A, false)),
+            '0' => Some((0x0B, false)),
+            '-' => Some((0x0C, false)),
+            '=' => Some((0x0C, true)),
+            '^' => Some((0x0D, false)),
+            '~' => Some((0x0D, true)),
+            '\\' | '\u{00A5}' => Some((0x0E, false)),
+            '|' => Some((0x0E, true)),
+            '@' => Some((0x1B, false)),
+            '`' => Some((
+                if layout == KeyboardLayout::Jis {
+                    0x60 // 全角
+                } else {
+                    0x1B
+                },
+                layout != KeyboardLayout::Jis,
+            )),
+            '[' => Some((0x1C, false)),
+            '{' => Some((0x1C, true)),
+            ';' => Some((0x27, false)),
+            '+' => Some((0x27, true)),
+            ':' => Some((0x28, false)),
+            '*' => Some((0x28, true)),
+            ']' => Some((0x29, false)),
+            '}' => Some((0x29, true)),
+            ',' => Some((0x31, false)),
+            '<' => Some((0x31, true)),
+            '.' => Some((0x32, false)),
+            '>' => Some((0x32, true)),
+            '/' => Some((0x33, false)),
+            '?' => Some((0x33, true)),
+            '_' => Some((0x34, true)),
+            ' ' => Some((0x35, false)),
+            '"' => Some((0x03, true)),
+            '&' => Some((0x07, true)),
+            '\'' => Some((0x08, true)),
+            '(' => Some((0x09, true)),
+            ')' => Some((0x0A, true)),
+            'a'..='z' | 'A'..='Z' => {
+                let shift = c.is_ascii_uppercase();
+                let sc = match c.to_ascii_lowercase() {
+                    'q' => 0x11,
+                    'w' => 0x12,
+                    'e' => 0x13,
+                    'r' => 0x14,
+                    't' => 0x15,
+                    'y' => 0x16,
+                    'u' => 0x17,
+                    'i' => 0x18,
+                    'o' => 0x19,
+                    'p' => 0x1A,
+                    'a' => 0x1E,
+                    's' => 0x1F,
+                    'd' => 0x20,
+                    'f' => 0x21,
+                    'g' => 0x22,
+                    'h' => 0x23,
+                    'j' => 0x24,
+                    'k' => 0x25,
+                    'l' => 0x26,
+                    'z' => 0x2A,
+                    'x' => 0x2B,
+                    'c' => 0x2C,
+                    'v' => 0x2D,
+                    'b' => 0x2E,
+                    'n' => 0x2F,
+                    'm' => 0x30,
+                    _ => return None,
+                };
+                Some((sc, shift))
+            }
+            _ => None,
+        },
+        KeyCode::Esc => Some((0x01, false)),
+        KeyCode::Backspace => Some((0x0F, false)),
+        KeyCode::Tab => Some((0x10, false)),
+        KeyCode::Enter => Some((0x1D, false)),
+        KeyCode::Home => Some((0x36, false)),
+        KeyCode::Delete => Some((0x37, false)),
+        KeyCode::PageUp => Some((0x38, false)),
+        KeyCode::PageDown => Some((0x39, false)),
+        KeyCode::End => Some((0x3A, false)),
+        KeyCode::Left => Some((0x3B, false)),
+        KeyCode::Up => Some((0x3C, false)),
+        KeyCode::Right => Some((0x3D, false)),
+        KeyCode::Down => Some((0x3E, false)),
+        KeyCode::CapsLock => Some((0x5D, false)),
+        KeyCode::Insert => Some((0x5E, false)),
+        KeyCode::Pause => Some((0x61, false)),
+        KeyCode::F(n @ 1..=10) => Some((0x62 + n, false)),
+        KeyCode::F(12) => Some((0x62, false)), // COPY
+        _ => None,
+    }
 }
 
 #[cfg(test)]

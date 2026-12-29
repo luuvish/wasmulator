@@ -24,6 +24,8 @@ use wasmulator_pce::PceMachine;
 use wasmulator_runtime_common::{
     load_machine_state, save_machine_state, xxhash64, RewindBuffer, RewindConfig, SchemaPolicy,
 };
+#[cfg(feature = "sys-x68k")]
+use wasmulator_x68k::X68kMachine;
 
 use crate::cli::{parse_system_id, TestSuiteArgs};
 use crate::compare::parse_nestest_trace_line;
@@ -120,6 +122,18 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub sms_gg_lcd_cc: Option<bool>,
     #[serde(default)]
+    pub x68k_ram_mb: Option<u8>,
+    #[serde(default)]
+    pub x68k_text: Option<bool>,
+    #[serde(default)]
+    pub x68k_gvram: Option<bool>,
+    #[serde(default)]
+    pub x68k_sprites: Option<bool>,
+    #[serde(default)]
+    pub x68k_bg: Option<bool>,
+    #[serde(default)]
+    pub x68k_extended_sprites: bool,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -141,6 +155,8 @@ pub struct DeterminismSpec {
     pub floppy_a: Option<String>,
     #[serde(default, alias = "drive_2")]
     pub floppy_b: Option<String>,
+    #[serde(default)]
+    pub hdd: Option<String>,
     #[serde(default)]
     pub cassette: Option<String>,
     pub total_frames: u64,
@@ -227,6 +243,18 @@ pub struct TestCaseSpec {
     #[serde(default)]
     pub sms_gg_lcd_cc: Option<bool>,
     #[serde(default)]
+    pub x68k_ram_mb: Option<u8>,
+    #[serde(default)]
+    pub x68k_text: Option<bool>,
+    #[serde(default)]
+    pub x68k_gvram: Option<bool>,
+    #[serde(default)]
+    pub x68k_sprites: Option<bool>,
+    #[serde(default)]
+    pub x68k_bg: Option<bool>,
+    #[serde(default)]
+    pub x68k_extended_sprites: bool,
+    #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
     pub firmware: BTreeMap<String, String>,
@@ -244,6 +272,8 @@ pub struct TestCaseSpec {
     pub floppy_a: Option<String>,
     #[serde(default, alias = "drive_2")]
     pub floppy_b: Option<String>,
+    #[serde(default)]
+    pub hdd: Option<String>,
     #[serde(default)]
     pub cassette: Option<String>,
     pub frames: u64,
@@ -1199,7 +1229,15 @@ pub fn run_determinism_checks(
         .map(|pce| pce.effective_mode().recommended_rewind_stride());
     #[cfg(not(feature = "sys-pce"))]
     let pce_stride: Option<u8> = None;
+    #[cfg(feature = "sys-x68k")]
+    let x68k_stride = m_rw
+        .as_any()
+        .downcast_ref::<X68kMachine>()
+        .map(|x| x.profile().recommended_rewind_stride(x.ram_mb()));
+    #[cfg(not(feature = "sys-x68k"))]
+    let x68k_stride: Option<u8> = None;
     let stride = pce_stride
+        .or(x68k_stride)
         .unwrap_or_else(|| m_rw.descriptor().default_rewind_stride)
         .max(1);
     let mut fb_rw = allocate_framebuffer(m_rw.descriptor());
@@ -1347,6 +1385,7 @@ fn resolve_extra_media_map(
     cart_b: Option<&str>,
     floppy_a: Option<&str>,
     floppy_b: Option<&str>,
+    hdd: Option<&str>,
     cassette: Option<&str>,
 ) -> Vec<(u8, PathBuf)> {
     let mut out = Vec::new();
@@ -1358,6 +1397,18 @@ fn resolve_extra_media_map(
             out.push((1, resolve_asset_entry(asset_root, rel)));
         }
         if let Some(rel) = cassette.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((2, resolve_asset_entry(asset_root, rel)));
+        }
+        return out;
+    }
+    if system == SystemId::X68k {
+        if let Some(rel) = floppy_a.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((0, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = floppy_b.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((1, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = hdd.map(str::trim).filter(|s| !s.is_empty()) {
             out.push((2, resolve_asset_entry(asset_root, rel)));
         }
         return out;
@@ -1427,6 +1478,7 @@ pub fn execute_test_suite(
                     det.cart_b.as_deref(),
                     det.floppy_a.as_deref(),
                     det.floppy_b.as_deref(),
+                    det.hdd.as_deref(),
                     det.cassette.as_deref(),
                 );
                 let mut inputs = Vec::with_capacity(det.total_frames as usize);
@@ -1481,6 +1533,21 @@ pub fn execute_test_suite(
                     sms_fm_mode: det.sms_fm_mode.clone(),
                     sms_sprite_limit: det.sms_sprite_limit,
                     sms_gg_lcd_cc: det.sms_gg_lcd_cc,
+                    x68k_ram_mb: det.x68k_ram_mb,
+                    x68k_text: det.x68k_text,
+                    x68k_gvram: det.x68k_gvram,
+                    x68k_sprites: det.x68k_sprites,
+                    x68k_bg: det.x68k_bg,
+                    x68k_extended_sprites: det.x68k_extended_sprites,
+                    x68k_save_path: if system_id == SystemId::X68k {
+                        det.save
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|rel| resolve_asset_entry(&asset_root, rel))
+                    } else {
+                        None
+                    },
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1555,6 +1622,7 @@ pub fn execute_test_suite(
             case.cart_b.as_deref(),
             case.floppy_a.as_deref(),
             case.floppy_b.as_deref(),
+            case.hdd.as_deref(),
             case.cassette.as_deref(),
         );
         if let Some((slot, missing_media)) = extra_media_slots.iter().find(|(_, p)| !p.is_file()) {
@@ -1613,6 +1681,21 @@ pub fn execute_test_suite(
             sms_fm_mode: case.sms_fm_mode.clone(),
             sms_sprite_limit: case.sms_sprite_limit,
             sms_gg_lcd_cc: case.sms_gg_lcd_cc,
+            x68k_ram_mb: case.x68k_ram_mb,
+            x68k_text: case.x68k_text,
+            x68k_gvram: case.x68k_gvram,
+            x68k_sprites: case.x68k_sprites,
+            x68k_bg: case.x68k_bg,
+            x68k_extended_sprites: case.x68k_extended_sprites,
+            x68k_save_path: if system_id == SystemId::X68k {
+                case.save
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|rel| resolve_asset_entry(&asset_root, rel))
+            } else {
+                None
+            },
             writable_file_backing: false,
         };
 
@@ -2031,6 +2114,7 @@ mod tests {
             None,
             c.floppy_a.as_deref(),
             c.floppy_b.as_deref(),
+            c.hdd.as_deref(),
             c.cassette.as_deref(),
         );
         assert_eq!(
@@ -2261,5 +2345,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_real_x68k_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/x68k.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "x68k");
+        assert!(manifest.cases.len() >= 11);
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.profile.as_deref(), Some("x68000-xvi"));
+        assert_eq!(det.smoke_movie, "tests/movies/x68k-smoke.wmov.jsonl");
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
     }
 }

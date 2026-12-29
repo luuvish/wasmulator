@@ -46,8 +46,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -79,13 +79,17 @@ pub struct RunArgs {
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A / Drive 1 image (MSX `.dsk` slot 2; PC-88 `.d88`/`.d77`/`.dsk` slot 0, mounted writable when permitted).
+    /// Optional Floppy Drive A / Drive 1 / FDD0 image (MSX `.dsk` slot 2; PC-88 `.d88`/`.d77`/`.dsk` slot 0; X68k `.xdf`/`.dim` slot 0, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B / Drive 2 image (MSX `.dsk` slot 3; PC-88 `.d88`/`.d77`/`.dsk` slot 1, mounted writable when permitted).
-    #[arg(long)]
+    /// Optional Floppy Drive B / Drive 2 / FDD1 image (MSX `.dsk` slot 3; PC-88 `.d88`/`.d77`/`.dsk` slot 1; X68k `.xdf`/`.dim` slot 1, mounted writable when permitted).
+    #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
+
+    /// Optional Hard Disk Drive 0 image (X68k SASI/SCSI `.hdf`/`.hds` slot 2 behind Copy-on-Write `WCOV` overlay).
+    #[arg(long)]
+    pub hdd: Option<PathBuf>,
 
     /// Optional Cassette Deck image (MSX `.cas` slot 4; PC-88 `.t88`/`.cmt` slot 2).
     #[arg(long)]
@@ -299,6 +303,46 @@ pub struct RunArgs {
     )]
     pub no_sms_gg_lcd_cc: bool,
 
+    /// Sharp X68000 / X68030 Main RAM capacity in MiB (`2..=12`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=12))]
+    pub x68k_ram_mb: Option<u8>,
+
+    /// Enable or disable Sharp X68k Text Plane (TVRAM) visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_text: Option<bool>,
+
+    /// Disable Sharp X68k Text Plane (TVRAM) visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_text")]
+    pub no_x68k_text: bool,
+
+    /// Enable or disable Sharp X68k Graphics Plane (GVRAM) visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_gvram: Option<bool>,
+
+    /// Disable Sharp X68k Graphics Plane (GVRAM) visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_gvram")]
+    pub no_x68k_gvram: bool,
+
+    /// Enable or disable Sharp X68k Cynthia Sprites visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_sprites: Option<bool>,
+
+    /// Disable Sharp X68k Cynthia Sprites visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_sprites")]
+    pub no_x68k_sprites: bool,
+
+    /// Enable or disable Sharp X68k Cynthia BG0/BG1 visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_bg: Option<bool>,
+
+    /// Disable Sharp X68k Cynthia BG0/BG1 visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_bg")]
+    pub no_x68k_bg: bool,
+
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 16 to 128.
+    #[arg(long, default_value_t = false)]
+    pub x68k_extended_sprites: bool,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -383,13 +427,17 @@ pub struct BenchArgs {
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A `.dsk` image (MSX slot 2, mounted writable when permitted).
+    /// Optional Floppy Drive A `.dsk` / `.xdf` / `.dim` image (MSX slot 2; PC-88/X68k slot 0, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B `.dsk` image (MSX slot 3, mounted writable when permitted).
-    #[arg(long)]
+    /// Optional Floppy Drive B `.dsk` / `.xdf` / `.dim` image (MSX slot 3; PC-88/X68k slot 1, mounted writable when permitted).
+    #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
+
+    /// Optional Hard Disk Drive 0 image (X68k SASI/SCSI `.hdf`/`.hds` slot 2 behind Copy-on-Write `WCOV` overlay).
+    #[arg(long)]
+    pub hdd: Option<PathBuf>,
 
     /// Optional Cassette Deck `.cas` image (MSX slot 4).
     #[arg(long)]
@@ -599,6 +647,46 @@ pub struct BenchArgs {
     )]
     pub no_sms_gg_lcd_cc: bool,
 
+    /// Sharp X68000 / X68030 Main RAM capacity in MiB (`2..=12`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=12))]
+    pub x68k_ram_mb: Option<u8>,
+
+    /// Enable or disable Sharp X68k Text Plane (TVRAM) visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_text: Option<bool>,
+
+    /// Disable Sharp X68k Text Plane (TVRAM) visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_text")]
+    pub no_x68k_text: bool,
+
+    /// Enable or disable Sharp X68k Graphics Plane (GVRAM) visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_gvram: Option<bool>,
+
+    /// Disable Sharp X68k Graphics Plane (GVRAM) visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_gvram")]
+    pub no_x68k_gvram: bool,
+
+    /// Enable or disable Sharp X68k Cynthia Sprites visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_sprites: Option<bool>,
+
+    /// Disable Sharp X68k Cynthia Sprites visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_sprites")]
+    pub no_x68k_sprites: bool,
+
+    /// Enable or disable Sharp X68k Cynthia BG0/BG1 visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_bg: Option<bool>,
+
+    /// Disable Sharp X68k Cynthia BG0/BG1 visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_bg")]
+    pub no_x68k_bg: bool,
+
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 16 to 128.
+    #[arg(long, default_value_t = false)]
+    pub x68k_extended_sprites: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -627,6 +715,7 @@ impl Default for BenchArgs {
             cart_b: None,
             floppy_a: None,
             floppy_b: None,
+            hdd: None,
             cassette: None,
             bios: Vec::new(),
             firmware: Vec::new(),
@@ -674,6 +763,16 @@ impl Default for BenchArgs {
             no_sms_sprite_limit: false,
             sms_gg_lcd_cc: None,
             no_sms_gg_lcd_cc: false,
+            x68k_ram_mb: None,
+            x68k_text: None,
+            no_x68k_text: false,
+            x68k_gvram: None,
+            no_x68k_gvram: false,
+            x68k_sprites: None,
+            no_x68k_sprites: false,
+            x68k_bg: None,
+            no_x68k_bg: false,
+            x68k_extended_sprites: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -765,13 +864,17 @@ pub struct DebugArgs {
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A `.dsk` image (MSX slot 2, mounted writable when permitted).
+    /// Optional Floppy Drive A `.dsk` / `.xdf` / `.dim` image (MSX slot 2; PC-88/X68k slot 0, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B `.dsk` image (MSX slot 3, mounted writable when permitted).
-    #[arg(long)]
+    /// Optional Floppy Drive B `.dsk` / `.xdf` / `.dim` image (MSX slot 3; PC-88/X68k slot 1, mounted writable when permitted).
+    #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
+
+    /// Optional Hard Disk Drive 0 image (X68k SASI/SCSI `.hdf`/`.hds` slot 2 behind Copy-on-Write `WCOV` overlay).
+    #[arg(long)]
+    pub hdd: Option<PathBuf>,
 
     /// Optional Cassette Deck `.cas` image (MSX slot 4).
     #[arg(long)]
@@ -980,6 +1083,46 @@ pub struct DebugArgs {
         conflicts_with = "sms_gg_lcd_cc"
     )]
     pub no_sms_gg_lcd_cc: bool,
+
+    /// Sharp X68000 / X68030 Main RAM capacity in MiB (`2..=12`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=12))]
+    pub x68k_ram_mb: Option<u8>,
+
+    /// Enable or disable Sharp X68k Text Plane (TVRAM) visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_text: Option<bool>,
+
+    /// Disable Sharp X68k Text Plane (TVRAM) visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_text")]
+    pub no_x68k_text: bool,
+
+    /// Enable or disable Sharp X68k Graphics Plane (GVRAM) visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_gvram: Option<bool>,
+
+    /// Disable Sharp X68k Graphics Plane (GVRAM) visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_gvram")]
+    pub no_x68k_gvram: bool,
+
+    /// Enable or disable Sharp X68k Cynthia Sprites visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_sprites: Option<bool>,
+
+    /// Disable Sharp X68k Cynthia Sprites visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_sprites")]
+    pub no_x68k_sprites: bool,
+
+    /// Enable or disable Sharp X68k Cynthia BG0/BG1 visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_bg: Option<bool>,
+
+    /// Disable Sharp X68k Cynthia BG0/BG1 visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_bg")]
+    pub no_x68k_bg: bool,
+
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 16 to 128.
+    #[arg(long, default_value_t = false)]
+    pub x68k_extended_sprites: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1030,13 +1173,17 @@ pub struct TuiArgs {
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A `.dsk` image (MSX slot 2, mounted writable when permitted).
+    /// Optional Floppy Drive A `.dsk` / `.xdf` / `.dim` image (MSX slot 2; PC-88/X68k slot 0, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B `.dsk` image (MSX slot 3, mounted writable when permitted).
-    #[arg(long)]
+    /// Optional Floppy Drive B `.dsk` / `.xdf` / `.dim` image (MSX slot 3; PC-88/X68k slot 1, mounted writable when permitted).
+    #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
+
+    /// Optional Hard Disk Drive 0 image (X68k SASI/SCSI `.hdf`/`.hds` slot 2 behind Copy-on-Write `WCOV` overlay).
+    #[arg(long)]
+    pub hdd: Option<PathBuf>,
 
     /// Optional Cassette Deck `.cas` image (MSX slot 4).
     #[arg(long)]
@@ -1245,6 +1392,46 @@ pub struct TuiArgs {
         conflicts_with = "sms_gg_lcd_cc"
     )]
     pub no_sms_gg_lcd_cc: bool,
+
+    /// Sharp X68000 / X68030 Main RAM capacity in MiB (`2..=12`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=12))]
+    pub x68k_ram_mb: Option<u8>,
+
+    /// Enable or disable Sharp X68k Text Plane (TVRAM) visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_text: Option<bool>,
+
+    /// Disable Sharp X68k Text Plane (TVRAM) visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_text")]
+    pub no_x68k_text: bool,
+
+    /// Enable or disable Sharp X68k Graphics Plane (GVRAM) visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_gvram: Option<bool>,
+
+    /// Disable Sharp X68k Graphics Plane (GVRAM) visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_gvram")]
+    pub no_x68k_gvram: bool,
+
+    /// Enable or disable Sharp X68k Cynthia Sprites visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_sprites: Option<bool>,
+
+    /// Disable Sharp X68k Cynthia Sprites visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_sprites")]
+    pub no_x68k_sprites: bool,
+
+    /// Enable or disable Sharp X68k Cynthia BG0/BG1 visibility (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub x68k_bg: Option<bool>,
+
+    /// Disable Sharp X68k Cynthia BG0/BG1 visibility.
+    #[arg(long, default_value_t = false, conflicts_with = "x68k_bg")]
+    pub no_x68k_bg: bool,
+
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 16 to 128.
+    #[arg(long, default_value_t = false)]
+    pub x68k_extended_sprites: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1400,6 +1587,12 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("sg")
     {
         Some(SystemId::Sms)
+    } else if ext.eq_ignore_ascii_case("xdf")
+        || ext.eq_ignore_ascii_case("dim")
+        || ext.eq_ignore_ascii_case("hdf")
+        || ext.eq_ignore_ascii_case("hds")
+    {
+        Some(SystemId::X68k)
     } else {
         None
     }
@@ -1438,7 +1631,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms|x68k> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds)",
     )))
 }
 
@@ -1536,6 +1729,28 @@ pub fn collect_extra_media_slots_for_system(
         }
         if let Some(p) = cassette {
             slots.push((2, p.clone()));
+        }
+        return Ok(slots);
+    }
+    if system == SystemId::X68k {
+        if let Some(p) = cart_b {
+            return Err(CliError::InvalidArgument(format!(
+                "--cart-b '{}' is not supported on Sharp X68000 / X68030 (use --floppy-a / --floppy-b / --disk2 / --hdd)",
+                p.display()
+            )));
+        }
+        if let Some(p) = cassette {
+            return Err(CliError::InvalidArgument(format!(
+                "--cassette '{}' is not supported on Sharp X68000 / X68030 (use --floppy-a / --floppy-b / --disk2 / --hdd)",
+                p.display()
+            )));
+        }
+        let mut slots = Vec::new();
+        if let Some(p) = floppy_a {
+            slots.push((0, p.clone()));
+        }
+        if let Some(p) = floppy_b {
+            slots.push((1, p.clone()));
         }
         return Ok(slots);
     }
@@ -1740,6 +1955,38 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((slot_id, path));
+        } else if system == SystemId::X68k
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("xdf")
+                    || e.eq_ignore_ascii_case("dim")
+                    || e.eq_ignore_ascii_case("d88")
+                    || e.eq_ignore_ascii_case("hdf")
+                    || e.eq_ignore_ascii_case("hds")
+            })
+        {
+            let is_hdd = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("hdf") || e.eq_ignore_ascii_case("hds"));
+            let primary_is_hdd = primary.as_ref().is_some_and(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("hdf") || e.eq_ignore_ascii_case("hds"))
+            });
+            let slot_id = if is_hdd {
+                2
+            } else if primary_is_hdd && !extra.iter().any(|&(s, _)| s == 0) {
+                0
+            } else {
+                1
+            };
+            if (is_hdd && primary_is_hdd) || extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
         } else if matches!(system, SystemId::Md | SystemId::Sms)
             && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 e.eq_ignore_ascii_case("srm")
@@ -1763,14 +2010,18 @@ pub fn collect_all_media_slots(
     }
 
     if let Some(save_path) = save {
-        let save_slot = if system == SystemId::Pce { 2 } else { 1 };
-        if extra.iter().any(|&(s, _)| s == save_slot) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot {save_slot} specified multiple times (conflict with --save '{}')",
-                save_path.display()
-            )));
+        // On Sharp X68000 / X68030, slots 0/1/2 are FDD0/FDD1/HDD0; `--save` carries the
+        // CoW HDD `WCOV` overlay or 16 KiB SRAM path via `MachineLaunchConfig.x68k_save_path`.
+        if system != SystemId::X68k {
+            let save_slot = if system == SystemId::Pce { 2 } else { 1 };
+            if extra.iter().any(|&(s, _)| s == save_slot) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {save_slot} specified multiple times (conflict with --save '{}')",
+                    save_path.display()
+                )));
+            }
+            extra.push((save_slot, save_path.clone()));
         }
-        extra.push((save_slot, save_path.clone()));
     }
 
     for (slot_id, path) in
@@ -3122,5 +3373,103 @@ mod tests {
         .unwrap();
         assert_eq!(p_sms, Some(PathBuf::from("demo.gg")));
         assert_eq!(e_sms, vec![(1, PathBuf::from("save.eep"))]);
+    }
+
+    #[test]
+    fn infers_x68k_system_and_parses_x68k_flags_and_slots() {
+        for sample in [
+            "disk0.xdf",
+            "DISK0.XDF",
+            "game.dim",
+            "GAME.DIM",
+            "drive.hdf",
+            "DRIVE.HDF",
+            "scsi0.hds",
+            "SCSI0.HDS",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::X68k),
+                "expected SystemId::X68k for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::X68k
+            );
+        }
+
+        let x68k_cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "disk0.xdf",
+            "--disk2",
+            "disk1.dim",
+            "--hdd",
+            "drive0.hdf",
+            "--save",
+            "drive0.wcov",
+            "--profile",
+            "x68030",
+            "--x68k-ram-mb",
+            "12",
+            "--no-x68k-gvram",
+            "--x68k-extended-sprites",
+            "--firmware",
+            "x68k-ipl=iplrom.dat",
+            "--firmware",
+            "x68k-cgrom=cgrom.dat",
+            "--firmware",
+            "x68k-scsi=scsiinrom.dat",
+        ])
+        .unwrap();
+        let Command::Run(x68k_run) = x68k_cli.command else {
+            panic!("expected Run");
+        };
+        assert!(x68k_run.system.is_none());
+        assert_eq!(x68k_run.profile.as_deref(), Some("x68030"));
+        assert_eq!(x68k_run.x68k_ram_mb, Some(12));
+        assert_eq!(
+            resolve_bool_override(x68k_run.x68k_gvram, x68k_run.no_x68k_gvram),
+            Some(false)
+        );
+        assert!(x68k_run.x68k_extended_sprites);
+        assert_eq!(x68k_run.floppy_b, Some(PathBuf::from("disk1.dim")));
+        assert_eq!(x68k_run.hdd, Some(PathBuf::from("drive0.hdf")));
+        assert_eq!(x68k_run.save, Some(PathBuf::from("drive0.wcov")));
+
+        // `--save` does NOT collide with FDD1 (slot 1) on SystemId::X68k
+        let (p_x68k, e_x68k) = collect_all_media_slots(
+            SystemId::X68k,
+            &x68k_run.media,
+            x68k_run.save.as_ref(),
+            None,
+            None,
+            x68k_run.floppy_b.as_ref(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_x68k, Some(PathBuf::from("disk0.xdf")));
+        assert_eq!(e_x68k, vec![(1, PathBuf::from("disk1.dim"))]);
+
+        // Out-of-range --x68k-ram-mb rejected cleanly by clap
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "x68k",
+            "--x68k-ram-mb",
+            "1",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "x68k",
+            "--x68k-ram-mb",
+            "16",
+        ])
+        .is_err());
     }
 }

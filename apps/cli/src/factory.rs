@@ -42,6 +42,8 @@ use wasmulator_psp::{PspConfig, PspMachine};
 #[cfg(feature = "sys-psx")]
 use wasmulator_psx::{PsxConfig, PsxControllerMode, PsxMachine, PsxRegion, PsxVideoOptions};
 use wasmulator_runtime_common::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
+#[cfg(feature = "sys-x68k")]
+use wasmulator_runtime_common::{WCOV_HEADER_LEN, WCOV_MAGIC};
 #[cfg(feature = "sys-sms")]
 use wasmulator_sms::{SmsConfig, SmsFmMode, SmsMachine, SmsProfile, SmsVideoOptions};
 #[cfg(feature = "sys-snes")]
@@ -49,6 +51,8 @@ use wasmulator_snes::{
     compute_snes_checksum, SnesConfig, SnesDeinterlaceMode, SnesMachine, SnesRegion,
     SnesVideoOptions,
 };
+#[cfg(feature = "sys-x68k")]
+use wasmulator_x68k::{X68kConfig, X68kMachine, X68kProfile, X68kVideoOptions, X68K_SRAM_BYTES};
 
 use crate::error::CliError;
 
@@ -187,6 +191,20 @@ pub(crate) mod sms_firmware_ids {
     pub const GG_BIOS: &str = "gg-bios";
 }
 
+#[allow(dead_code)]
+pub(crate) mod x68k_media_slots {
+    pub const FDD0: u8 = 0;
+    pub const FDD1: u8 = 1;
+    pub const HDD0: u8 = 2;
+}
+
+#[allow(dead_code)]
+pub(crate) mod x68k_firmware_ids {
+    pub const IPL: &str = "x68k-ipl";
+    pub const CGROM: &str = "x68k-cgrom";
+    pub const SCSI: &str = "x68k-scsi";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -196,7 +214,8 @@ pub(crate) mod sms_firmware_ids {
     feature = "sys-psx",
     feature = "sys-pce",
     feature = "sys-pc88",
-    feature = "sys-sms"
+    feature = "sys-sms",
+    feature = "sys-x68k"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -324,6 +343,17 @@ const _: () = {
     assert!(const_str_eq(sms_firmware_ids::GG_BIOS, fw::GG_BIOS));
 };
 
+#[cfg(feature = "sys-x68k")]
+const _: () = {
+    use wasmulator_x68k::{firmware_ids as fw, media_slots as slots};
+    assert!(x68k_media_slots::FDD0 == slots::FDD0);
+    assert!(x68k_media_slots::FDD1 == slots::FDD1);
+    assert!(x68k_media_slots::HDD0 == slots::HDD0);
+    assert!(const_str_eq(x68k_firmware_ids::IPL, fw::IPL));
+    assert!(const_str_eq(x68k_firmware_ids::CGROM, fw::CGROM));
+    assert!(const_str_eq(x68k_firmware_ids::SCSI, fw::SCSI));
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -336,7 +366,8 @@ const _: () = {
     feature = "sys-pce",
     feature = "sys-pc88",
     feature = "sys-md",
-    feature = "sys-sms"
+    feature = "sys-sms",
+    feature = "sys-x68k"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -772,6 +803,32 @@ pub fn open_pc88_disk_storage(
     }
 }
 
+/// Opens an existing Sharp X68000 / X68030 floppy disk image (`.xdf`/`.dim`/`.d88`) with writable
+/// backing (or in-memory writable copy during non-mutating `test-suite` runs).
+pub fn open_x68k_disk_storage(
+    path: &Path,
+    writable_file_backing: bool,
+) -> Result<Box<dyn BlockStorage>, CliError> {
+    let _ = fs::metadata(path)?;
+    open_media_storage_for_slot(path, true, writable_file_backing)
+}
+
+/// Opens a Sharp X68000 / X68030 SASI/SCSI HDD image (`.hdf`/`.hds`) strictly read-only via
+/// `FileBlockStorage` (wrapped in a 64 KiB `LruBlockCache` for `> 64 MiB` drives) so the base
+/// image is never duplicated in RAM and never mutated; `X68kMachine` wraps `HDD0` inside sparse
+/// Copy-on-Write (`CowBlockStorage`).
+pub fn open_x68k_hdd_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliError> {
+    let fbs = FileBlockStorage::open_read_only(path)?;
+    if fbs.len() > SMALL_MEDIA_RAM_THRESHOLD {
+        Ok(Box::new(LruBlockCache::new(
+            fbs,
+            DEFAULT_WASM_CACHE_BLOCKS * 4,
+        )))
+    } else {
+        Ok(Box::new(fbs))
+    }
+}
+
 /// Resolves the target media slot ID for `--media <path>` on `system`.
 ///
 /// - On MSX: `.dsk` -> Floppy A (slot 2), `.cas` -> Cassette (slot 4), else Cartridge A (slot 0).
@@ -861,6 +918,18 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
                     || ext.eq_ignore_ascii_case("eep") =>
             {
                 return sms_media_slots::SAVE;
+            }
+            SystemId::X68k
+                if ext.eq_ignore_ascii_case("hdf") || ext.eq_ignore_ascii_case("hds") =>
+            {
+                return x68k_media_slots::HDD0;
+            }
+            SystemId::X68k
+                if ext.eq_ignore_ascii_case("xdf")
+                    || ext.eq_ignore_ascii_case("dim")
+                    || ext.eq_ignore_ascii_case("d88") =>
+            {
+                return x68k_media_slots::FDD0;
             }
             _ => {}
         }
@@ -1104,6 +1173,38 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::X68k => match lowered.as_str() {
+            "x68k-ipl" | "x68k_ipl" | "ipl" | "iplrom" | "x68k-bios" | "x68k_bios" => {
+                String::from(x68k_firmware_ids::IPL)
+            }
+            "x68k-cgrom" | "x68k_cgrom" | "cgrom" | "cg" | "font" => {
+                String::from(x68k_firmware_ids::CGROM)
+            }
+            "x68k-scsi" | "x68k_scsi" | "scsi" | "scsirom" => String::from(x68k_firmware_ids::SCSI),
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("cgrom") || fname.contains("cg.") || fname.contains("font") {
+                    String::from(x68k_firmware_ids::CGROM)
+                } else if fname.contains("scsi") {
+                    String::from(x68k_firmware_ids::SCSI)
+                } else if fname.contains("ipl") {
+                    String::from(x68k_firmware_ids::IPL)
+                } else if let Ok(meta) = fs::metadata(path) {
+                    match meta.len() {
+                        786_432 => String::from(x68k_firmware_ids::CGROM),
+                        8_192 => String::from(x68k_firmware_ids::SCSI),
+                        _ => String::from(x68k_firmware_ids::IPL),
+                    }
+                } else {
+                    String::from(x68k_firmware_ids::IPL)
+                }
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -1187,6 +1288,20 @@ pub struct MachineLaunchConfig {
     pub sms_sprite_limit: Option<bool>,
     /// Optional Game Gear backlit TFT LCD color correction override (`None` defaults to `true`).
     pub sms_gg_lcd_cc: Option<bool>,
+    /// Optional Sharp X68000 / X68030 Main RAM capacity in MiB (`2..=12`).
+    pub x68k_ram_mb: Option<u8>,
+    /// Optional Sharp X68k Text Plane visibility (`None` defaults to `true`).
+    pub x68k_text: Option<bool>,
+    /// Optional Sharp X68k GVRAM visibility (`None` defaults to `true`).
+    pub x68k_gvram: Option<bool>,
+    /// Optional Sharp X68k Cynthia Sprites visibility (`None` defaults to `true`).
+    pub x68k_sprites: Option<bool>,
+    /// Optional Sharp X68k Cynthia BG0/BG1 visibility (`None` defaults to `true`).
+    pub x68k_bg: Option<bool>,
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from 16 to 128.
+    pub x68k_extended_sprites: bool,
+    /// Optional Sharp X68k persistent `--save` file (sparse `WCOV` HDD overlay or 16 KiB `.srm` SRAM).
+    pub x68k_save_path: Option<PathBuf>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1240,6 +1355,13 @@ impl MachineLaunchConfig {
             sms_fm_mode: None,
             sms_sprite_limit: None,
             sms_gg_lcd_cc: None,
+            x68k_ram_mb: None,
+            x68k_text: None,
+            x68k_gvram: None,
+            x68k_sprites: None,
+            x68k_bg: None,
+            x68k_extended_sprites: false,
+            x68k_save_path: None,
             writable_file_backing: true,
         }
     }
@@ -1717,9 +1839,40 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Sms, "sys-sms"))
                 }
             }
-            SystemId::X68k => Err(CliError::UnsupportedSystem(String::from(
-                "system 'x68k' is not enabled in this CLI build (recompile with `--features sys-x68k` or `--features all-systems`)",
-            ))),
+            SystemId::X68k => {
+                #[cfg(feature = "sys-x68k")]
+                {
+                    let profile = match config.profile.as_deref() {
+                        Some(raw) => X68kProfile::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown X68k profile '{raw}' (expected one of: x68000-ace, x68000-xvi, x68030)"
+                            ))
+                        })?,
+                        None => X68kProfile::X68000Xvi,
+                    };
+                    let mut x68k_cfg = X68kConfig::for_profile(profile);
+                    if let Some(ram_mb) = config.x68k_ram_mb {
+                        if !(2..=12).contains(&ram_mb) {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid X68k RAM size '{ram_mb}' MiB (expected 2..=12)"
+                            )));
+                        }
+                        x68k_cfg.ram_mb = ram_mb;
+                    }
+                    x68k_cfg.video_options = X68kVideoOptions {
+                        text_enabled: config.x68k_text.unwrap_or(true),
+                        gvram_enabled: config.x68k_gvram.unwrap_or(true),
+                        sprites_enabled: config.x68k_sprites.unwrap_or(true),
+                        bg_enabled: config.x68k_bg.unwrap_or(true),
+                        extended_sprite_limit: config.x68k_extended_sprites,
+                    };
+                    Ok(Box::new(X68kMachine::with_config(x68k_cfg)))
+                }
+                #[cfg(not(feature = "sys-x68k"))]
+                {
+                    Err(disabled_system_error(SystemId::X68k, "sys-x68k"))
+                }
+            }
             SystemId::Pc98 => Err(CliError::UnsupportedSystem(String::from(
                 "system 'pc98' is not enabled in this CLI build (recompile with `--features sys-pc98` or `--features all-systems`)",
             ))),
@@ -2091,6 +2244,18 @@ pub fn mount_launch_assets(
             machine.mount_media(slot_id, storage)?;
             continue;
         }
+        if config.system == SystemId::X68k
+            && (slot_id == x68k_media_slots::FDD0 || slot_id == x68k_media_slots::FDD1)
+        {
+            let storage = open_x68k_disk_storage(path, config.writable_file_backing)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
+        if config.system == SystemId::X68k && slot_id == x68k_media_slots::HDD0 {
+            let storage = open_x68k_hdd_storage(path)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -2116,6 +2281,37 @@ pub fn mount_launch_assets(
         }
     }
 
+    // 3c. On Sharp X68000 / X68030, import any existing `--save` sparse CoW `WCOV` overlay
+    //     or 16 KiB battery-backed SRAM file after all FDD/HDD media slots are mounted.
+    #[cfg(feature = "sys-x68k")]
+    if config.system == SystemId::X68k {
+        if let Some(save_path) = &config.x68k_save_path {
+            if save_path.is_file() {
+                let bytes = fs::read(save_path)?;
+                let x68k = machine
+                    .as_any_mut()
+                    .downcast_mut::<X68kMachine>()
+                    .ok_or_else(|| {
+                        CliError::InvalidArgument(String::from(
+                            "X68k --save requires an X68kMachine instance",
+                        ))
+                    })?;
+                if bytes.len() >= WCOV_HEADER_LEN && bytes[..4] == WCOV_MAGIC {
+                    x68k.import_cow_overlay(&bytes)?;
+                } else if bytes.len() == X68K_SRAM_BYTES {
+                    x68k.bus_mut().sram.copy_from_slice(&bytes);
+                } else {
+                    return Err(CliError::InvalidArgument(format!(
+                        "unsupported X68k --save file '{}' ({} bytes; expected WCOV overlay or {}-byte SRAM)",
+                        save_path.display(),
+                        bytes.len(),
+                        X68K_SRAM_BYTES
+                    )));
+                }
+            }
+        }
+    }
+
     // 4. Validate that every required media slot for this system was provided.
     //    PSX ships a built-in clean-room synthetic smoke `PS-X EXE` (and can boot BYO `psx-bios`
     //    without a disc), so allow omitting slot 0 on PSX just like PSP.
@@ -2134,12 +2330,69 @@ pub fn mount_launch_assets(
         }
     }
 
-    // 5. On MSX and PC-8801, perform a clean hard reset after all firmware + multi-slot media
-    //    are mounted so BIOS-only, floppy, and tape sessions start cleanly from cycle 0.
-    if matches!(config.system, SystemId::Msx | SystemId::Pc88) {
+    // 5. On MSX, PC-8801, and Sharp X68000/X68030, perform a clean hard reset after all firmware,
+    //    multi-slot media, and CoW/SRAM overlays are mounted so sessions start cleanly from cycle 0.
+    if matches!(
+        config.system,
+        SystemId::Msx | SystemId::Pc88 | SystemId::X68k
+    ) {
         machine.reset(ResetKind::Hard);
     }
 
+    Ok(())
+}
+
+/// Persists Sharp X68000 / X68030 `--save` files (sparse `WCOV` v1 CoW HDD overlay or 16 KiB
+/// battery-backed SRAM) when `config.writable_file_backing` is `true`.
+///
+/// Must be called before `machine.flush_persistent_storage()` so dirty CoW blocks are exported
+/// cleanly while `FDD0`/`FDD1` floppies flush via `flush_persistent_storage()`.
+pub fn flush_x68k_persistent_save(
+    machine: &mut dyn CliMachine,
+    config: &MachineLaunchConfig,
+) -> Result<(), CliError> {
+    if config.system != SystemId::X68k || !config.writable_file_backing {
+        return Ok(());
+    }
+    let Some(save_path) = &config.x68k_save_path else {
+        return Ok(());
+    };
+    #[cfg(feature = "sys-x68k")]
+    {
+        let Some(x68k) = machine.as_any_mut().downcast_mut::<X68kMachine>() else {
+            return Ok(());
+        };
+        let is_sram_ext = save_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("srm") || e.eq_ignore_ascii_case("sram"));
+        if is_sram_ext {
+            if let Some(parent) = save_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(save_path, &x68k.bus().sram)?;
+            return Ok(());
+        }
+        if x68k.bus().hdd.is_mounted() {
+            let had_dirty = x68k.bus().hdd.is_dirty();
+            let wcov = x68k.export_cow_overlay();
+            if !wcov.is_empty() && (had_dirty || wcov.len() > WCOV_HEADER_LEN || save_path.exists())
+            {
+                if let Some(parent) = save_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(save_path, wcov)?;
+            }
+        }
+    }
+    #[cfg(not(feature = "sys-x68k"))]
+    {
+        let _ = (machine, save_path);
+    }
     Ok(())
 }
 
@@ -3882,6 +4135,7 @@ mod tests {
             (SystemId::Pc88, cfg!(feature = "sys-pc88"), "sys-pc88"),
             (SystemId::Md, cfg!(feature = "sys-md"), "sys-md"),
             (SystemId::Sms, cfg!(feature = "sys-sms"), "sys-sms"),
+            (SystemId::X68k, cfg!(feature = "sys-x68k"), "sys-x68k"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);
@@ -4127,5 +4381,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(engine.table().entries().len(), 4);
+    }
+
+    #[cfg(feature = "sys-x68k")]
+    #[test]
+    fn x68k_factory_options_firmware_slots_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::X68k, None);
+        cfg.profile = Some(String::from("x68030"));
+        cfg.x68k_ram_mb = Some(8);
+        cfg.x68k_gvram = Some(false);
+        cfg.x68k_extended_sprites = true;
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::X68k);
+        let x68k = machine.as_any().downcast_ref::<X68kMachine>().unwrap();
+        assert_eq!(x68k.profile(), X68kProfile::X68030);
+        assert_eq!(x68k.ram_mb(), 8);
+        assert!(!x68k.video_options().gvram_enabled);
+        assert!(x68k.video_options().extended_sprite_limit);
+
+        let mut bad = MachineLaunchConfig::new(SystemId::X68k, None);
+        bad.profile = Some(String::from("x68060"));
+        assert!(matches!(
+            factory.create(&bad),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::X68k, "x68k-ipl", Path::new("iplrom.dat")),
+            x68k_firmware_ids::IPL
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::X68k, "cgrom", Path::new("cgrom.dat")),
+            x68k_firmware_ids::CGROM
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::X68k, "scsi", Path::new("scsi.dat")),
+            x68k_firmware_ids::SCSI
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::X68k, "bios", Path::new("my_cgrom.bin")),
+            x68k_firmware_ids::CGROM
+        );
+
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::X68k, Path::new("disk.xdf")),
+            x68k_media_slots::FDD0
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::X68k, Path::new("disk.dim")),
+            x68k_media_slots::FDD0
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::X68k, Path::new("drive.hdf")),
+            x68k_media_slots::HDD0
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::X68k, Path::new("drive.hds")),
+            x68k_media_slots::HDD0
+        );
+
+        let engine = parse_cheat_specs(
+            SystemId::X68k,
+            &[String::from("010010:8:7A,1:000010:32:DEADBEEF")],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 2);
     }
 }

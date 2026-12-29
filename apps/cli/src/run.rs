@@ -20,7 +20,10 @@ use crate::cli::{
     resolve_gb_color_correction, resolve_system_id, RunArgs,
 };
 use crate::error::CliError;
-use crate::factory::{mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig};
+use crate::factory::{
+    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
+    MachineLaunchConfig,
+};
 use crate::media_io::{
     framebuffer_to_rgba, hash_framebuffer, write_rgba_png, write_wav_stereo_pcm16,
 };
@@ -226,6 +229,30 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[8] & 0xFF,
             rec.flags & 0xFF,
         ),
+        SystemId::X68k => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:08X}\",\"op\":\"0x{:04X}\",\"regs\":{{\"d0\":\"0x{:08X}\",\"d1\":\"0x{:08X}\",\"d2\":\"0x{:08X}\",\"d3\":\"0x{:08X}\",\"d4\":\"0x{:08X}\",\"d5\":\"0x{:08X}\",\"d6\":\"0x{:08X}\",\"d7\":\"0x{:08X}\",\"a0\":\"0x{:08X}\",\"a1\":\"0x{:08X}\",\"a2\":\"0x{:08X}\",\"a3\":\"0x{:08X}\",\"a4\":\"0x{:08X}\",\"a5\":\"0x{:08X}\",\"a6\":\"0x{:08X}\",\"a7\":\"0x{:08X}\"}},\"flags\":\"0x{:04X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc,
+            rec.opcode & 0xFFFF,
+            rec.regs[0],
+            rec.regs[1],
+            rec.regs[2],
+            rec.regs[3],
+            rec.regs[4],
+            rec.regs[5],
+            rec.regs[6],
+            rec.regs[7],
+            rec.regs[8],
+            rec.regs[9],
+            rec.regs[10],
+            rec.regs[11],
+            rec.regs[12],
+            rec.regs[13],
+            rec.regs[14],
+            rec.regs[15],
+            rec.flags & 0xFFFF,
+        ),
         _ => {
             let mut regs_json = String::from("{");
             for (i, &v) in rec.regs.iter().enumerate() {
@@ -295,6 +322,7 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
             args.cart_b.as_ref(),
             args.floppy_a.as_ref(),
             args.floppy_b.as_ref(),
+            args.hdd.as_ref(),
             args.cassette.as_ref(),
         ],
     )?;
@@ -324,6 +352,15 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
             )));
         }
         extra_media_slots.push((2, mc1.clone()));
+    }
+    if let Some(hdd) = args.hdd.as_ref() {
+        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --hdd '{}')",
+                hdd.display()
+            )));
+        }
+        extra_media_slots.push((2, hdd.clone()));
     }
     let config = MachineLaunchConfig {
         system,
@@ -370,12 +407,25 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         sms_fm_mode: args.sms_fm_mode.clone(),
         sms_sprite_limit: resolve_bool_override(args.sms_sprite_limit, args.no_sms_sprite_limit),
         sms_gg_lcd_cc: resolve_bool_override(args.sms_gg_lcd_cc, args.no_sms_gg_lcd_cc),
+        x68k_ram_mb: args.x68k_ram_mb,
+        x68k_text: resolve_bool_override(args.x68k_text, args.no_x68k_text),
+        x68k_gvram: resolve_bool_override(args.x68k_gvram, args.no_x68k_gvram),
+        x68k_sprites: resolve_bool_override(args.x68k_sprites, args.no_x68k_sprites),
+        x68k_bg: resolve_bool_override(args.x68k_bg, args.no_x68k_bg),
+        x68k_extended_sprites: args.x68k_extended_sprites,
+        x68k_save_path: if system == SystemId::X68k {
+            args.save.clone()
+        } else {
+            None
+        },
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
     mount_launch_assets(&mut *machine, &config)?;
     let cheats = parse_cheat_specs(system, &args.cheats)?;
-    run_machine(&mut *machine, args, &cheats)
+    let report = run_machine(&mut *machine, args, &cheats)?;
+    flush_x68k_persistent_save(&mut *machine, &config)?;
+    Ok(report)
 }
 
 fn run_frame_with_context(
@@ -512,11 +562,13 @@ pub fn run_machine(
             const MAX_PSX_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_PCE_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_MD_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_X68K_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
                 SystemId::Pce => MAX_PCE_TRACE_STEPS_PER_FRAME,
                 SystemId::Md => MAX_MD_TRACE_STEPS_PER_FRAME,
+                SystemId::X68k => MAX_X68K_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -567,11 +619,11 @@ pub fn run_machine(
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
             }
-            // PSP, PSX, PCE, and MD `step_instruction` do not trigger VBlank/audio/video presentation;
+            // PSP, PSX, PCE, MD, and X68k `step_instruction` do not trigger VBlank/audio/video presentation;
             // finish the frame via `run_frame` after instruction tracing completes.
             if matches!(
                 system,
-                SystemId::Psp | SystemId::Psx | SystemId::Pce | SystemId::Md
+                SystemId::Psp | SystemId::Psx | SystemId::Pce | SystemId::Md | SystemId::X68k
             ) && !completed
             {
                 let stats = if capture_audio {

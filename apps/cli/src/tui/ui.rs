@@ -333,6 +333,24 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             format!(" CPU:Z80 [{prof}|FM:{fm}{lim}] "),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::X68k {
+        let prof = if app.x68k_profile_label.is_empty() {
+            "X68000 XVI"
+        } else {
+            app.x68k_profile_label.as_str()
+        };
+        let bank_tag = if app.x68k_is_030 {
+            format!("|{}", app.x68k_reg_bank_label())
+        } else {
+            String::new()
+        };
+        Span::styled(
+            format!(
+                " CPU:{} [{prof}|{}M{bank_tag}] ",
+                app.inspector_cache.cpu_label, app.x68k_ram_mb
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -437,6 +455,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_pce = sys == SystemId::Pce;
     let is_md = sys == SystemId::Md;
     let is_sms = sys == SystemId::Sms;
+    let is_x68k = sys == SystemId::X68k;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -449,6 +468,19 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             cache.cpu_label,
             app.psx_reg_bank_label()
         )
+    } else if is_x68k {
+        if app.x68k_is_030 {
+            format!(
+                " [2] CPU: {} [{}] [F3=M68k/PMMU/FPU] & Breakpoints ",
+                cache.cpu_label,
+                app.x68k_reg_bank_label()
+            )
+        } else {
+            format!(
+                " [2] CPU: {} ({}) Registers, Disassembly & Breakpoints ",
+                cache.cpu_label, app.x68k_profile_label
+            )
+        }
     } else if cache.cpu_count > 1 {
         format!(
             " [2] CPU: {} ({}/{}) [F3=Switch] & Breakpoints ",
@@ -514,6 +546,8 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         let mut col_used = 0usize;
         let bank = if is_psx {
             app.psx_reg_bank % 3
+        } else if is_x68k {
+            app.x68k_reg_bank % 3
         } else {
             app.psp_reg_bank % 3
         };
@@ -577,6 +611,46 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 .iter()
                 .filter(|r| !r.name.starts_with("MPR") && r.name != "CYC")
                 .collect()
+        } else if is_x68k && app.x68k_is_030 {
+            match bank {
+                0 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        r.name.starts_with('D')
+                            || r.name.starts_with('A')
+                            || matches!(
+                                r.name.as_ref(),
+                                "PC" | "SR" | "USP" | "ISP" | "MSP" | "VBR"
+                            )
+                    })
+                    .collect(),
+                1 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.name.as_ref(),
+                            "PC" | "VBR"
+                                | "CACR"
+                                | "CAAR"
+                                | "TC"
+                                | "CRP_HI"
+                                | "CRP_LO"
+                                | "SRP_HI"
+                                | "SRP_LO"
+                                | "TT0"
+                                | "TT1"
+                                | "MMUSR"
+                        )
+                    })
+                    .collect(),
+                _ => cache
+                    .registers
+                    .iter()
+                    .filter(|r| r.name == "PC" || r.name.starts_with("FP"))
+                    .collect(),
+            }
         } else {
             cache.registers.iter().collect()
         };
@@ -876,9 +950,48 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
-    let addr_w = if is_nds || is_psp || is_gba || is_psx {
+    if is_x68k && !cache.registers.is_empty() {
+        let find_r = |name: &str| {
+            cache
+                .registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .map(|r| r.value)
+                .unwrap_or(0)
+        };
+        let sr = find_r("SR");
+        lines.push(Line::from(Span::styled(
+            format!(
+                "68k SR: T:{} S:{} IPL:{} X:{} N:{} Z:{} V:{} C:{}",
+                usize::from((sr & 0x8000) != 0),
+                usize::from((sr & 0x2000) != 0),
+                (sr >> 8) & 7,
+                usize::from((sr & 0x0010) != 0),
+                usize::from((sr & 0x0008) != 0),
+                usize::from((sr & 0x0004) != 0),
+                usize::from((sr & 0x0002) != 0),
+                usize::from((sr & 0x0001) != 0),
+            ),
+            Style::default().fg(Color::LightGreen),
+        )));
+        if app.x68k_is_030 && app.x68k_reg_bank.is_multiple_of(3) {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "PMMU: TC:{:08X} MMUSR:{:04X} VBR:{:08X} | FPU: FPCR:{:08X} FPSR:{:08X}",
+                    find_r("TC"),
+                    find_r("MMUSR") & 0xFFFF,
+                    find_r("VBR"),
+                    find_r("FPCR"),
+                    find_r("FPSR"),
+                ),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+    }
+
+    let addr_w = if is_nds || is_psp || is_gba || is_psx || (is_x68k && app.x68k_is_030) {
         8
-    } else if (is_snes || is_md) && cache.selected_cpu_id != 1 {
+    } else if ((is_snes || is_md) && cache.selected_cpu_id != 1) || is_x68k {
         6
     } else {
         4
@@ -1056,10 +1169,16 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_pc88 = sys == SystemId::Pc88;
     let is_md = sys == SystemId::Md;
     let is_sms = sys == SystemId::Sms;
+    let is_x68k = sys == SystemId::X68k;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
             v.scanline, v.dot
+        )
+    } else if is_x68k {
+        format!(
+            " [4] X68k CRTC / Vicon / Cynthia / OPM / CoW (SL:{:03}) [5-9=Layers] ",
+            v.scanline
         )
     } else if is_md {
         format!(
@@ -1248,6 +1367,44 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 Style::default()
                     .fg(Color::LightGreen)
                     .add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
+
+    // Sharp X68000 / X68030 CRTC/Vicon/Cynthia, YM2151 OPM + MSM6258 ADPCM/DMAC, and FDD/CoW HDD telemetry
+    if is_x68k {
+        if let Some(vid) = &app.inspector_cache.x68k_video_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {vid}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        let on = |b: bool| if b { "ON" } else { "OFF" };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Mask: 5:TXT[{}] 6:GVR[{}] 7:BG[{}] 8:SPR[{}] 9:128S[{}]",
+                on(app.x68k_text_enabled),
+                on(app.x68k_gvram_enabled),
+                on(app.x68k_bg_enabled),
+                on(app.x68k_sprites_enabled),
+                on(app.x68k_extended_sprites),
+            ),
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if let Some(aud) = &app.inspector_cache.x68k_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("AUD : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(sto) = &app.inspector_cache.x68k_storage_summary {
+            lines.push(Line::from(Span::styled(
+                format!("STO : {sto}"),
+                Style::default().fg(Color::Cyan),
             )));
         }
     }
@@ -1530,6 +1687,8 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             format!("VCE CRAM ({} colors):", v.palettes_rgba.len())
         } else if is_md || is_sms {
             format!("CRAM ({} colors):", v.palettes_rgba.len())
+        } else if is_x68k {
+            format!("Vicon GRB555I ({} colors):", v.palettes_rgba.len())
         } else {
             format!("Palettes ({}):", v.palettes_rgba.len())
         };
@@ -1546,7 +1705,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let mut spans = Vec::with_capacity(chunk.len() + 1);
             spans.push(Span::raw("  "));
             for &rgba in chunk {
-                let (r, g, b) = if is_gb || is_pce || is_sms {
+                let (r, g, b) = if is_gb || is_pce || is_sms || is_x68k {
                     (
                         (rgba & 0xFF) as u8,
                         ((rgba >> 8) & 0xFF) as u8,
@@ -1584,11 +1743,13 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         lines.push(Line::from(format!("Layers: {layer_str}")));
     }
 
-    // OAM entries (or HLE Threads on PSP, SATB on PCE)
+    // OAM entries (or HLE Threads on PSP, SATB on PCE, Cynthia Sprites on X68k)
     let list_label = if is_psp {
         format!("HLE Threads ({}):", v.oam_summary.len())
     } else if is_pce {
         format!("SATB ({}):", v.oam_summary.len())
+    } else if is_x68k {
+        format!("Cynthia Sprites ({}):", v.oam_summary.len())
     } else {
         format!("OAM ({}):", v.oam_summary.len())
     };
@@ -1628,7 +1789,12 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_pc88 = app.machine.descriptor().id == SystemId::Pc88;
     let is_md = app.machine.descriptor().id == SystemId::Md;
     let is_sms = app.machine.descriptor().id == SystemId::Sms;
-    let hints = if is_pc88 && app.keyboard_capture {
+    let is_x68k = app.machine.descriptor().id == SystemId::X68k;
+    let hints = if is_x68k && app.keyboard_capture {
+        " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
+    } else if is_x68k {
+        " [Space]X68k-Space [p/F2]Pause [F6]KB-Cap [F3]M68k/PMMU/FPU [5-9]Layers [F8/S+F8]FDD0/1 [F5/F9]State [?]Help [q]Quit"
+    } else if is_pc88 && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [Alt+H]Kana [Alt+C]Caps [Pause/Alt+X]Stop [F12]Copy [Ctrl+C]Quit"
     } else if is_pc88 {
         " [Space]PC88-Space [p/F2]Pause [F6]KB-Cap [F3]Main/Sub [F8/S+F8]Drv1/2 [Ctrl+R/F]Tape [F12]Scan [?]Help [q]Quit"
@@ -1711,6 +1877,9 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               F6=3-Button/6-Button  F11=VDP Sprite Limit  F12=Composite Blend\n\
   SMS / GG  : Z=Button 1  X=Button 2  Enter=Pause/Start\n\
               F6=YM2413 FM (Auto/On/Off)  F11=Sprite Limit  F12=GG LCD Correction\n\
+  X68k / 030: Space/Arrows/Enter -> Matrix+Joypad  p/F2=Pause  F3/C=M68k/PMMU/FPU\n\
+              F6/Ctrl+K=X68k KB Capture  F11=Intl/JIS  5-9=TXT/GVR/BG/SPR/128S\n\
+              F8=Swap/Eject FDD0  Shift+F8/Alt+8=Swap/Eject FDD1\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
@@ -2054,6 +2223,28 @@ mod tests {
             assert!(pc88_screen.contains("FDD :"));
             assert!(pc88_screen.contains("[Space]PC88-Space"));
             assert!(pc88_screen.contains("[F8/S+F8]Drv1/2"));
+        }
+
+        #[cfg(feature = "sys-x68k")]
+        {
+            let x68k_m =
+                wasmulator_x68k::X68kMachine::for_profile(wasmulator_x68k::X68kProfile::X68030);
+            let mut x68k_app = TuiApp::new(
+                Box::new(x68k_m),
+                String::from("x68k-hle-standby"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            x68k_app.step_frame().unwrap();
+            let x68k_screen = render_screen(&x68k_app);
+            assert!(x68k_screen.contains("CPU: MC68030+FPU [M68k]"));
+            assert!(x68k_screen.contains("68k SR:"));
+            assert!(x68k_screen.contains("PMMU: TC:"));
+            assert!(x68k_screen.contains("X68k CRTC / Vicon / Cynthia / OPM / CoW"));
+            assert!(x68k_screen.contains("Mask: 5:TXT[ON]"));
+            assert!(x68k_screen.contains("[Space]X68k-Space"));
         }
     }
 }

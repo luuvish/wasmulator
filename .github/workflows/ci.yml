@@ -528,6 +528,48 @@ jobs:
                       "python3 tools/test-fetch/fetch-suites.py --suite single-step-z80 --suite z80test --verify-only",
                   ],
               },
+              {
+                  "id": "x68k",
+                  "label": "X68000 / X68030",
+                  "crate": "wasmulator-x68k",
+                  "crate_path": "crates/systems/sys-x68k",
+                  "feature": "sys-x68k",
+                  "wasm_name": "wasmulator-x68k.wasm",
+                  "wasm_artifact": "wasmulator-x68k-wasm",
+                  "max_gzip_bytes": 1258291,
+                  "suite_manifest": "tests/suites/x68k.toml",
+                  "bench_media": "local/test-suites/x68k/open/x68k-video-crtc-cynthia-vicon.xdf",
+                  "bench_bios_args": [],
+                  "bench_frames": 600,
+                  "bench_warmup": 60,
+                  "native_fps": 55.45,
+                  "min_realtime_x": 8,
+                  "fetch_system": "x68k",
+                  "chip_crates": [
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-sound-opm",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-jis-font",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-m68k",
+                      "crates/chips/sound-opm",
+                      "crates/chips/fdc-disk",
+                      "crates/chips/jis-font",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-sound-opm",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-jis-font",
+                      "wasmulator-x68k",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [
+                      "python3 tools/x68k-open-tests/generate.py",
+                      "python3 tools/x68k-open-tests/generate.py --verify",
+                  ],
+              },
           ]
 
           SHARED_EXACT = {
@@ -673,6 +715,7 @@ jobs:
           python3 -m unittest discover -s tools/test-fetch -p "test_*.py" -v
           python3 -m unittest discover -s tools/msx-open-wavebank -p "test_*.py" -v
           python3 -m unittest discover -s tools/pc88-open-tests -p "test_*.py" -v
+          python3 -m unittest discover -s tools/x68k-open-tests -p "test_*.py" -v
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

@@ -1534,6 +1534,7 @@ dependencies = [
  "wasmulator-runtime-common",
  "wasmulator-sms",
  "wasmulator-snes",
+ "wasmulator-x68k",
 ]
 
 [[package]]
