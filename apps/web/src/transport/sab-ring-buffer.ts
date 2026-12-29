@@ -199,8 +199,9 @@ export class SabAudioRingBuffer {
 
 // Lock-free seqlock InputFrame slot over SharedArrayBuffer:
 // [0..4): Int32 sequence counter (odd = writer active, even = stable)
-// [4..68): 64-byte binary InputFrame
-export const INPUT_SLOT_SAB_BYTES = 4 + INPUT_FRAME_BYTES;
+// [4..132): 128-byte binary InputFrame (Phase 4.5+ canonical layout)
+export const INPUT_SLOT_HEADER_BYTES = Int32Array.BYTES_PER_ELEMENT; // 4 bytes
+export const INPUT_SLOT_SAB_BYTES = INPUT_SLOT_HEADER_BYTES + INPUT_FRAME_BYTES; // 132 bytes
 
 export function createInputSlotSab(): SharedArrayBuffer {
   return new SharedArrayBuffer(INPUT_SLOT_SAB_BYTES);
@@ -213,34 +214,47 @@ export class SabInputSlot {
 
   constructor(buffer: SharedArrayBuffer) {
     if (buffer.byteLength < INPUT_SLOT_SAB_BYTES) {
-      throw new RangeError("Input slot SharedArrayBuffer too small");
+      throw new RangeError(
+        `Input slot SharedArrayBuffer too small (need ${INPUT_SLOT_SAB_BYTES} bytes)`,
+      );
     }
     this.buffer = buffer;
     this.seq = new Int32Array(buffer, 0, 1);
-    this.payload = new Uint8Array(buffer, 4, INPUT_FRAME_BYTES);
+    this.payload = new Uint8Array(buffer, INPUT_SLOT_HEADER_BYTES, INPUT_FRAME_BYTES);
   }
 
-  /** Main thread writes latest 64-byte InputFrame without locking. */
+  /** Main thread writes latest 128-byte InputFrame without locking. */
   write(frameBytes: Uint8Array): void {
+    if (frameBytes.byteLength < INPUT_FRAME_BYTES) {
+      throw new RangeError(
+        `InputFrame write buffer too small (need ${INPUT_FRAME_BYTES} bytes)`,
+      );
+    }
     Atomics.add(this.seq, 0, 1); // becomes odd (write in progress)
     this.payload.set(frameBytes.subarray(0, INPUT_FRAME_BYTES));
     Atomics.add(this.seq, 0, 1); // becomes even (commit)
   }
 
-  /** Worker reads tear-free snapshot into `out` (64 bytes). */
+  /** Worker reads tear-free snapshot into `out` (128 bytes). */
   read(out: Uint8Array): void {
+    if (out.byteLength < INPUT_FRAME_BYTES) {
+      throw new RangeError(
+        `InputFrame read target too small (need ${INPUT_FRAME_BYTES} bytes)`,
+      );
+    }
+    const dst = out.byteLength === INPUT_FRAME_BYTES ? out : out.subarray(0, INPUT_FRAME_BYTES);
     for (let attempt = 0; attempt < 16; attempt++) {
       const s1 = Atomics.load(this.seq, 0);
       if ((s1 & 1) !== 0) {
         continue;
       }
-      out.set(this.payload);
+      dst.set(this.payload);
       const s2 = Atomics.load(this.seq, 0);
       if (s1 === s2) {
         return;
       }
     }
     // Fallback copy if writer was continuously saturating
-    out.set(this.payload);
+    dst.set(this.payload);
   }
 }

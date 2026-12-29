@@ -242,6 +242,7 @@ export interface PspMpegPrefetchStats {
 
 export interface DisplayDescriptor {
   readonly id: number;
+  readonly label?: string;
   readonly maxWidth: number;
   readonly maxHeight: number;
   readonly parNum: number;
@@ -249,6 +250,17 @@ export interface DisplayDescriptor {
   readonly aspectNum: number;
   readonly aspectDen: number;
   readonly touchCapable: boolean;
+}
+
+export type SecondaryDisplayRole = "touch-screen" | "auxiliary-lcd";
+
+export interface SecondaryDisplayMeta {
+  readonly displayId: number;
+  readonly label: string;
+  readonly width: number;
+  readonly height: number;
+  readonly touchCapable: boolean;
+  readonly role: SecondaryDisplayRole;
 }
 
 export type InputDeviceKind =
@@ -323,12 +335,73 @@ export interface VideoSurfaceView {
   readonly interlacedField: InterlaceField;
 }
 
+/** Per-port `[lowMotor, highMotor]` haptic intensity pair in `0..255`. */
+export type RumblePair = [number, number];
+
+/** 4-player rumble intensities (`port 0..3` × `[lowMotor, highMotor]` in `0..255`). */
+export type RumbleState = [RumblePair, RumblePair, RumblePair, RumblePair];
+
+export function createZeroRumbleState(): RumbleState {
+  return [
+    [0, 0],
+    [0, 0],
+    [0, 0],
+    [0, 0],
+  ];
+}
+
+export function normalizeRumbleState(raw: unknown): RumbleState {
+  const out = createZeroRumbleState();
+  if (!Array.isArray(raw)) return out;
+  for (let p = 0; p < 4; p++) {
+    const entry = raw[p];
+    if (Array.isArray(entry) && entry.length >= 2) {
+      const lo = Number(entry[0]);
+      const hi = Number(entry[1]);
+      out[p] = [
+        Number.isFinite(lo) ? Math.max(0, Math.min(255, Math.round(lo))) : 0,
+        Number.isFinite(hi) ? Math.max(0, Math.min(255, Math.round(hi))) : 0,
+      ];
+    }
+  }
+  return out;
+}
+
 export interface FrameStats {
   readonly frameIndex: number;
   readonly cyclesExecuted: number;
   readonly audioFramesProduced: number;
   readonly workerMs: number;
   readonly dirtyPagesCount: number;
+  readonly rumble: RumbleState;
+}
+
+/** Alias mirroring per-frame runtime summary output across worker/client boundaries. */
+export type FrameSummary = FrameStats;
+
+/**
+ * Mirror of `wasmulator_wasm_bridge::FrameRunSummary` JSON/scalar shape.
+ */
+export interface FrameRunSummary {
+  readonly frame_number: number;
+  readonly cycles_executed: number;
+  readonly instructions_executed: number;
+  readonly audio_frames_produced: number;
+  readonly audio_samples_written: number;
+  readonly gpu_command_bytes: number;
+  readonly video0_width: number;
+  readonly video0_height: number;
+  readonly video0_format: number;
+  readonly video0_field: number;
+  readonly video0_updated: boolean;
+  readonly video1_width: number;
+  readonly video1_height: number;
+  readonly video1_format: number;
+  readonly video1_field: number;
+  readonly video1_updated: boolean;
+  readonly persistent_dirty: boolean;
+  readonly memory_epoch: number;
+  readonly rumble: RumbleState;
 }
 
 export type CheatKind = "ram-write" | "rom-compare-replace";

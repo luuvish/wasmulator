@@ -1,12 +1,33 @@
 // SPDX-License-Identifier: MIT
-// Fixed-size 64-byte binary InputFrame encoder/decoder matching crates/core-api/src/input.rs byte-for-byte.
+// Fixed-size 128-byte binary InputFrame encoder/decoder matching crates/core-api/src/input.rs
+// bit-for-bit, plus backward-compatible 64-byte v1 InputFrame decoder (WMOV v1 compat).
 
 import type { KeyboardLayoutId } from "./types.js";
 
-export const INPUT_FRAME_BYTES = 64;
+/** Exact Phase 4.5+ little-endian binary wire size of InputFrame (2x cache-line aligned). */
+export const INPUT_FRAME_BYTES = 128;
 
-/** Canonical button bit definitions matching `wasmulator_core_api::button_bits`. */
-export const PAD_BIT = {
+/** Legacy Phase 1-4 little-endian binary wire size of InputFrame (WMOV v1). */
+export const INPUT_FRAME_V1_BYTES = 64;
+
+/** Maximum local gamepad ports supported in InputFrame (`0..3`). */
+export const INPUT_PORT_COUNT = 4;
+
+/** Analog axes per gamepad port (`[LX, LY, RX, RY, LT, RT]`). */
+export const INPUT_AXES_PER_PORT = 6;
+
+/** Canonical axis slot indices inside each port's 6-element axis tuple. */
+export const AXIS_INDEX = {
+  LX: 0,
+  LY: 1,
+  RX: 2,
+  RY: 3,
+  LT: 4,
+  RT: 5,
+} as const;
+
+/** Canonical button bit definitions matching `wasmulator_core_api::button_bits` (bits 0..=24). */
+export const BUTTON_BITS = {
   UP: 1 << 0,
   DOWN: 1 << 1,
   LEFT: 1 << 2,
@@ -22,7 +43,20 @@ export const PAD_BIT = {
   HOME: 1 << 12,
   HOLD: 1 << 13,
   LID: 1 << 14,
+  L2: 1 << 15,
+  R2: 1 << 16,
+  L3: 1 << 17,
+  R3: 1 << 18,
+  C_UP: 1 << 19,
+  C_DOWN: 1 << 20,
+  C_LEFT: 1 << 21,
+  C_RIGHT: 1 << 22,
+  Z: 1 << 23,
+  MODE: 1 << 24,
 } as const;
+
+/** Alias preserved for existing apps/web call sites. */
+export const PAD_BIT = BUTTON_BITS;
 
 export const POINTER_FLAG = {
   ACTIVE: 1 << 0,
@@ -66,8 +100,91 @@ export function keyboardLayoutFromCode(code: number): KeyboardLayoutId {
   }
 }
 
+export type PadButtonName = keyof typeof BUTTON_BITS;
+
+/** Six signed 16-bit analog axes per port: `[LX, LY, RX, RY, LT, RT]`. */
+export type PadAxesTuple = [number, number, number, number, number, number];
+
+export interface InputFrame {
+  padButtons: [number, number, number, number];
+  padAxes: [PadAxesTuple, PadAxesTuple, PadAxesTuple, PadAxesTuple];
+  pointerX: number;
+  pointerY: number;
+  pointerButtons: number;
+  pointerFlags: number;
+  micLevel: number;
+  micFlags: number;
+  keyboardMatrix: Uint8Array; // 16 bytes (16 rows x 8 cols)
+  keyboardLayout: number;
+  reserved0: number;
+  systemFlags: number;
+}
+
+/** Alias preserved for existing apps/web call sites. */
+export type InputFrameState = InputFrame;
+
+export function createEmptyInputFrame(): InputFrame {
+  return {
+    padButtons: [0, 0, 0, 0],
+    padAxes: [
+      [0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0],
+    ],
+    pointerX: 0,
+    pointerY: 0,
+    pointerButtons: 0,
+    pointerFlags: 0,
+    micLevel: 0,
+    micFlags: 0,
+    keyboardMatrix: new Uint8Array(16),
+    keyboardLayout: KeyboardLayoutCode.Intl,
+    reserved0: 0,
+    systemFlags: 0,
+  };
+}
+
+export function isButtonPressed(state: InputFrame, port: number, mask: number): boolean {
+  if (port < 0 || port >= INPUT_PORT_COUNT) return false;
+  return ((state.padButtons[port] ?? 0) & mask) !== 0;
+}
+
+export function setButtonPressed(
+  state: InputFrame,
+  port: number,
+  mask: number,
+  pressed: boolean,
+): void {
+  if (port < 0 || port >= INPUT_PORT_COUNT) return;
+  const cur = state.padButtons[port] ?? 0;
+  state.padButtons[port] = (pressed ? cur | mask : cur & ~mask) >>> 0;
+}
+
+export function getAxisValue(state: InputFrame, port: number, axisIndex: number): number {
+  if (port < 0 || port >= INPUT_PORT_COUNT || axisIndex < 0 || axisIndex >= INPUT_AXES_PER_PORT) {
+    return 0;
+  }
+  return state.padAxes[port]?.[axisIndex] ?? 0;
+}
+
+export function setAxisValue(
+  state: InputFrame,
+  port: number,
+  axisIndex: number,
+  value: number,
+): void {
+  if (port < 0 || port >= INPUT_PORT_COUNT || axisIndex < 0 || axisIndex >= INPUT_AXES_PER_PORT) {
+    return;
+  }
+  const axes = state.padAxes[port];
+  if (axes) {
+    axes[axisIndex] = clampI16(value);
+  }
+}
+
 export function setMatrixKeyInFrame(
-  state: InputFrameState,
+  state: InputFrame,
   row: number,
   col: number,
   pressed: boolean,
@@ -82,48 +199,12 @@ export function setMatrixKeyInFrame(
 }
 
 export function isMatrixKeyPressedInFrame(
-  state: InputFrameState,
+  state: InputFrame,
   row: number,
   col: number,
 ): boolean {
   if (row < 0 || row >= 16 || col < 0 || col >= 8) return false;
   return ((state.keyboardMatrix[row] ?? 0) & (1 << col)) !== 0;
-}
-
-export type PadButtonName = keyof typeof PAD_BIT;
-
-export interface InputFrameState {
-  pad0Buttons: number;
-  pad1Buttons: number;
-  pad0Axes: [number, number, number, number]; // LX, LY, RX, RY (i16)
-  pad1Axes: [number, number, number, number]; // LX, LY, RX, RY (i16)
-  pointerX: number;
-  pointerY: number;
-  pointerButtons: number;
-  pointerFlags: number;
-  micLevel: number;
-  micFlags: number;
-  keyboardMatrix: Uint8Array; // 16 bytes (16 rows x 8 cols)
-  keyboardLayout: number;
-  systemFlags: number;
-}
-
-export function createEmptyInputFrame(): InputFrameState {
-  return {
-    pad0Buttons: 0,
-    pad1Buttons: 0,
-    pad0Axes: [0, 0, 0, 0],
-    pad1Axes: [0, 0, 0, 0],
-    pointerX: 0,
-    pointerY: 0,
-    pointerButtons: 0,
-    pointerFlags: 0,
-    micLevel: 0,
-    micFlags: 0,
-    keyboardMatrix: new Uint8Array(16),
-    keyboardLayout: KeyboardLayoutCode.Intl,
-    systemFlags: 0,
-  };
 }
 
 function clampI16(v: number): number {
@@ -133,26 +214,24 @@ function clampI16(v: number): number {
 }
 
 /**
- * Packs an InputFrameState into the canonical 64-byte little-endian binary wire layout
- * defined in `crates/core-api/src/input.rs` with zero heap allocations:
- * - 0..4: pad0_buttons (u32 LE)
- * - 4..8: pad1_buttons (u32 LE)
- * - 8..16: pad0_axes ([i16; 4] LE)
- * - 16..24: pad1_axes ([i16; 4] LE)
- * - 24..26: pointer_x (i16 LE)
- * - 26..28: pointer_y (i16 LE)
- * - 28: pointer_buttons (u8)
- * - 29: pointer_flags (u8)
- * - 30: mic_level (u8)
- * - 31: mic_flags (u8)
- * - 32..48: keyboard_matrix ([u8; 16])
- * - 48: keyboard_layout (u8)
- * - 49: reserved0 (u8 = 0)
- * - 50..52: system_flags (u16 LE)
- * - 52..64: reserved ([u8; 12] = 0)
+ * Packs an InputFrame into the canonical 128-byte little-endian binary wire layout
+ * matching `crates/core-api/src/input.rs` with zero heap allocations:
+ * - `0..16`: `pad_buttons` (`[u32; 4]` LE)
+ * - `16..64`: `pad_axes` (`[[i16; 6]; 4]` LE: `[LX, LY, RX, RY, LT, RT]` per port)
+ * - `64..66`: `pointer_x` (`i16` LE)
+ * - `66..68`: `pointer_y` (`i16` LE)
+ * - `68`: `pointer_buttons` (`u8`)
+ * - `69`: `pointer_flags` (`u8`)
+ * - `70`: `mic_level` (`u8`)
+ * - `71`: `mic_flags` (`u8`)
+ * - `72..88`: `keyboard_matrix` (`[u8; 16]`, 16 rows x 8 cols)
+ * - `88`: `keyboard_layout` (`u8`)
+ * - `89`: `reserved0` (`u8`)
+ * - `90..92`: `system_flags` (`u16` LE)
+ * - `92..128`: `reserved` (`[u8; 36]`, zeroed)
  */
 export function packInputFrame(
-  state: InputFrameState,
+  state: InputFrame,
   target: Uint8Array,
   byteOffset = 0,
 ): void {
@@ -160,53 +239,121 @@ export function packInputFrame(
     throw new RangeError(`InputFrame target buffer too small (need ${INPUT_FRAME_BYTES} bytes)`);
   }
   const view = new DataView(target.buffer, target.byteOffset + byteOffset, INPUT_FRAME_BYTES);
-  view.setUint32(0, state.pad0Buttons >>> 0, true);
-  view.setUint32(4, state.pad1Buttons >>> 0, true);
-  for (let i = 0; i < 4; i++) {
-    view.setInt16(8 + i * 2, clampI16(state.pad0Axes[i] ?? 0), true);
-    view.setInt16(16 + i * 2, clampI16(state.pad1Axes[i] ?? 0), true);
+  for (let p = 0; p < INPUT_PORT_COUNT; p++) {
+    view.setUint32(p * 4, (state.padButtons[p] ?? 0) >>> 0, true);
   }
-  view.setInt16(24, clampI16(state.pointerX), true);
-  view.setInt16(26, clampI16(state.pointerY), true);
-  view.setUint8(28, state.pointerButtons & 0xff);
-  view.setUint8(29, state.pointerFlags & 0xff);
-  view.setUint8(30, Math.max(0, Math.min(255, state.micLevel | 0)));
-  view.setUint8(31, state.micFlags & 0xff);
+  for (let p = 0; p < INPUT_PORT_COUNT; p++) {
+    const axes = state.padAxes[p];
+    const portBase = 16 + p * INPUT_AXES_PER_PORT * 2;
+    for (let a = 0; a < INPUT_AXES_PER_PORT; a++) {
+      view.setInt16(portBase + a * 2, clampI16(axes?.[a] ?? 0), true);
+    }
+  }
+  view.setInt16(64, clampI16(state.pointerX), true);
+  view.setInt16(66, clampI16(state.pointerY), true);
+  view.setUint8(68, state.pointerButtons & 0xff);
+  view.setUint8(69, state.pointerFlags & 0xff);
+  view.setUint8(70, Math.max(0, Math.min(255, state.micLevel | 0)));
+  view.setUint8(71, state.micFlags & 0xff);
 
   const matrixLen = Math.min(16, state.keyboardMatrix.length);
   for (let i = 0; i < matrixLen; i++) {
-    target[byteOffset + 32 + i] = state.keyboardMatrix[i] ?? 0;
+    target[byteOffset + 72 + i] = state.keyboardMatrix[i] ?? 0;
   }
   for (let i = matrixLen; i < 16; i++) {
-    target[byteOffset + 32 + i] = 0;
+    target[byteOffset + 72 + i] = 0;
   }
 
-  view.setUint8(48, state.keyboardLayout & 0xff);
-  view.setUint8(49, 0);
-  view.setUint16(50, state.systemFlags & 0xffff, true);
-  for (let i = 52; i < INPUT_FRAME_BYTES; i++) {
+  view.setUint8(88, state.keyboardLayout & 0xff);
+  view.setUint8(89, (state.reserved0 ?? 0) & 0xff);
+  view.setUint16(90, state.systemFlags & 0xffff, true);
+  for (let i = 92; i < INPUT_FRAME_BYTES; i++) {
     target[byteOffset + i] = 0;
   }
 }
 
 /**
- * Unpacks a canonical 64-byte little-endian binary InputFrame into an existing or newly created struct.
+ * Unpacks a canonical 128-byte little-endian binary InputFrame into an existing or newly created struct.
  */
 export function unpackInputFrame(
   source: Uint8Array,
   byteOffset = 0,
-  out: InputFrameState = createEmptyInputFrame(),
-): InputFrameState {
+  out: InputFrame = createEmptyInputFrame(),
+): InputFrame {
   if (source.byteLength - byteOffset < INPUT_FRAME_BYTES) {
     throw new RangeError(`InputFrame source buffer too small (need ${INPUT_FRAME_BYTES} bytes)`);
   }
   const view = new DataView(source.buffer, source.byteOffset + byteOffset, INPUT_FRAME_BYTES);
-  out.pad0Buttons = view.getUint32(0, true);
-  out.pad1Buttons = view.getUint32(4, true);
-  for (let i = 0; i < 4; i++) {
-    out.pad0Axes[i] = view.getInt16(8 + i * 2, true);
-    out.pad1Axes[i] = view.getInt16(16 + i * 2, true);
+  for (let p = 0; p < INPUT_PORT_COUNT; p++) {
+    out.padButtons[p] = view.getUint32(p * 4, true);
   }
+  for (let p = 0; p < INPUT_PORT_COUNT; p++) {
+    const axes = out.padAxes[p]!;
+    const portBase = 16 + p * INPUT_AXES_PER_PORT * 2;
+    for (let a = 0; a < INPUT_AXES_PER_PORT; a++) {
+      axes[a] = view.getInt16(portBase + a * 2, true);
+    }
+  }
+  out.pointerX = view.getInt16(64, true);
+  out.pointerY = view.getInt16(66, true);
+  out.pointerButtons = view.getUint8(68);
+  out.pointerFlags = view.getUint8(69);
+  out.micLevel = view.getUint8(70);
+  out.micFlags = view.getUint8(71);
+  for (let i = 0; i < 16; i++) {
+    out.keyboardMatrix[i] = source[byteOffset + 72 + i] ?? 0;
+  }
+  out.keyboardLayout = view.getUint8(88);
+  out.reserved0 = view.getUint8(89);
+  out.systemFlags = view.getUint16(90, true);
+  return out;
+}
+
+/**
+ * Decodes a legacy 64-byte Phase 1-4 v1 InputFrame into a canonical 128-byte v2 InputFrame,
+ * zero-extending ports `2..3` and analog trigger axes `LT`/`RT` (`axes[4..5]`).
+ *
+ * Legacy v1 wire layout (64 bytes):
+ * - `0..4`: `pad0_buttons` (`u32 LE`)
+ * - `4..8`: `pad1_buttons` (`u32 LE`)
+ * - `8..16`: `pad0_axes` (`[i16; 4] LE`)
+ * - `16..24`: `pad1_axes` (`[i16; 4] LE`)
+ * - `24..26`: `pointer_x` (`i16 LE`), `26..28`: `pointer_y` (`i16 LE`)
+ * - `28`: `pointer_buttons` (`u8`), `29`: `pointer_flags` (`u8`)
+ * - `30`: `mic_level` (`u8`), `31`: `mic_flags` (`u8`)
+ * - `32..48`: `keyboard_matrix` (`[u8; 16]`)
+ * - `48`: `keyboard_layout` (`u8`), `49`: `reserved0` (`u8`), `50..52`: `system_flags` (`u16 LE`)
+ * - `52..64`: `reserved` (`[u8; 12]`)
+ */
+export function unpackInputFrameV1(
+  bytes: Uint8Array,
+  byteOffset = 0,
+  out: InputFrame = createEmptyInputFrame(),
+): InputFrame {
+  if (bytes.byteLength - byteOffset < INPUT_FRAME_V1_BYTES) {
+    throw new RangeError(
+      `InputFrame v1 source buffer too small (need ${INPUT_FRAME_V1_BYTES} bytes)`,
+    );
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset + byteOffset, INPUT_FRAME_V1_BYTES);
+  out.padButtons[0] = view.getUint32(0, true);
+  out.padButtons[1] = view.getUint32(4, true);
+  out.padButtons[2] = 0;
+  out.padButtons[3] = 0;
+
+  const p0Axes = out.padAxes[0];
+  const p1Axes = out.padAxes[1];
+  for (let a = 0; a < 4; a++) {
+    p0Axes[a] = view.getInt16(8 + a * 2, true);
+    p1Axes[a] = view.getInt16(16 + a * 2, true);
+  }
+  p0Axes[4] = 0;
+  p0Axes[5] = 0;
+  p1Axes[4] = 0;
+  p1Axes[5] = 0;
+  out.padAxes[2].fill(0);
+  out.padAxes[3].fill(0);
+
   out.pointerX = view.getInt16(24, true);
   out.pointerY = view.getInt16(26, true);
   out.pointerButtons = view.getUint8(28);
@@ -214,31 +361,58 @@ export function unpackInputFrame(
   out.micLevel = view.getUint8(30);
   out.micFlags = view.getUint8(31);
   for (let i = 0; i < 16; i++) {
-    out.keyboardMatrix[i] = source[byteOffset + 32 + i] ?? 0;
+    out.keyboardMatrix[i] = bytes[byteOffset + 32 + i] ?? 0;
   }
   out.keyboardLayout = view.getUint8(48);
+  out.reserved0 = view.getUint8(49);
   out.systemFlags = view.getUint16(50, true);
   return out;
 }
 
+/**
+ * Upgrades a raw 64-byte v1 InputFrame byte buffer directly into a canonical 128-byte v2 buffer.
+ */
+export function upgradeInputFrameV1Bytes(
+  v1Bytes: Uint8Array,
+  byteOffset = 0,
+  target: Uint8Array = new Uint8Array(INPUT_FRAME_BYTES),
+  targetOffset = 0,
+): Uint8Array {
+  const frame = unpackInputFrameV1(v1Bytes, byteOffset);
+  packInputFrame(frame, target, targetOffset);
+  return target;
+}
+
 export function padButtonBit(name: string): number {
   const upper = name.toUpperCase();
-  if (upper in PAD_BIT) {
-    return PAD_BIT[upper as PadButtonName];
+  if (upper in BUTTON_BITS) {
+    return BUTTON_BITS[upper as PadButtonName];
   }
   switch (upper) {
     case "N":
-      return PAD_BIT.Y;
+      return BUTTON_BITS.Y;
     case "S":
-      return PAD_BIT.B;
+      return BUTTON_BITS.B;
     case "E":
-      return PAD_BIT.A;
+      return BUTTON_BITS.A;
     case "W":
-      return PAD_BIT.X;
+      return BUTTON_BITS.X;
     case "TRIGGERA":
-      return PAD_BIT.A;
+      return BUTTON_BITS.A;
     case "TRIGGERB":
-      return PAD_BIT.B;
+      return BUTTON_BITS.B;
+    case "L1":
+      return BUTTON_BITS.L;
+    case "R1":
+      return BUTTON_BITS.R;
+    case "CUP":
+      return BUTTON_BITS.C_UP;
+    case "CDOWN":
+      return BUTTON_BITS.C_DOWN;
+    case "CLEFT":
+      return BUTTON_BITS.C_LEFT;
+    case "CRIGHT":
+      return BUTTON_BITS.C_RIGHT;
     default:
       return 0;
   }

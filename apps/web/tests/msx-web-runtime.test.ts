@@ -211,7 +211,7 @@ test("InputManager packs MSX keyboard matrix, enforces capture mode, and accumul
   // Capture OFF -> keyboard maps to Port A joypad and does NOT populate MSX matrix
   mgr.setKeyState("KeyX", true); // Default P1 A button
   let frame = unpackInputFrame(mgr.samplePacked([]));
-  assert.equal(frame.pad0Buttons & PAD_BIT.A, PAD_BIT.A);
+  assert.equal(frame.padButtons[0] & PAD_BIT.A, PAD_BIT.A);
   assert.equal(isMatrixKeyPressedInFrame(frame, 5, 5), false); // KeyX is Row 5 Col 5
 
   // Capture ON + Korean 2-bulsik layout -> keyboard routes exclusively to MSX keyboard matrix
@@ -224,9 +224,9 @@ test("InputManager packs MSX keyboard matrix, enforces capture mode, and accumul
 
   const packed = mgr.samplePacked([]);
   assert.equal(packed.byteLength, INPUT_FRAME_BYTES);
-  assert.equal(packed[48], KeyboardLayoutCode.Korean2Bulsik);
+  assert.equal(packed[88], KeyboardLayoutCode.Korean2Bulsik);
   frame = unpackInputFrame(packed);
-  assert.equal(frame.pad0Buttons, 0, "Joypad keyboard bindings must not fire while keyboard capture is active");
+  assert.equal(frame.padButtons[0], 0, "Joypad keyboard bindings must not fire while keyboard capture is active");
   assert.equal(isMatrixKeyPressedInFrame(frame, 5, 5), true);
   assert.equal(isMatrixKeyPressedInFrame(frame, 6, 4), true);
   assert.equal(isMatrixKeyPressedInFrame(frame, 6, 2), true);
@@ -542,7 +542,7 @@ test("WasmHybridCore normalizes Rust MSX descriptor JSON and forwards writable m
     hot_buffer_layout_json: () => "{}",
     memory_epoch: () => 1,
     input_buffer_ptr: () => 0,
-    input_buffer_len: () => 64,
+    input_buffer_len: () => INPUT_FRAME_BYTES,
     video_buffer_ptr: () => 16384,
     video_buffer_len: () => 512 * 424 * 4,
     video_width: () => activeW,
@@ -944,8 +944,8 @@ test("MSX Web UX: Space/Enter/Arrows/F1 work without Capture, Space never pauses
   assert.equal(isMatrixKeyPressedInFrame(frame, 7, 7), true, "Enter -> MSX Row 7 Col 7 (Return)");
   assert.equal(isMatrixKeyPressedInFrame(frame, 8, 7), true, "ArrowRight -> MSX Row 8 Col 7");
   assert.equal(isMatrixKeyPressedInFrame(frame, 6, 5), true, "F1 -> MSX Row 6 Col 5");
-  assert.equal(frame.pad0Buttons & PAD_BIT.RIGHT, PAD_BIT.RIGHT, "ArrowRight also drives Joystick Port A");
-  assert.equal(frame.pad0Buttons & PAD_BIT.A, PAD_BIT.A, "KeyX drives Joystick Port A Trigger A");
+  assert.equal(frame.padButtons[0] & PAD_BIT.RIGHT, PAD_BIT.RIGHT, "ArrowRight also drives Joystick Port A");
+  assert.equal(frame.padButtons[0] & PAD_BIT.A, PAD_BIT.A, "KeyX drives Joystick Port A Trigger A");
   assert.equal(isMatrixKeyPressedInFrame(frame, 5, 5), false, "Letter KeyX must not leak into MSX matrix when Capture OFF");
 
   // 3. Initial Floppy A boot triggers hard reset; mid-game Swap / Floppy B / Cart present stay hot-swap
@@ -988,7 +988,7 @@ test("MSX Web UX: Space/Enter/Arrows/F1 work without Capture, Space never pauses
     hot_buffer_layout_json: () => "{}",
     memory_epoch: () => 1,
     input_buffer_ptr: () => 0,
-    input_buffer_len: () => 64,
+    input_buffer_len: () => INPUT_FRAME_BYTES,
     video_buffer_ptr: () => 16384,
     video_buffer_len: () => 512 * 424 * 4,
     video_width: () => 256,
@@ -1078,7 +1078,7 @@ test("MSX Expansion Audio (MSX-AUDIO Y8950 & MoonSound OPL4): defaults, MockCore
     hot_buffer_layout_json: () => "{}",
     memory_epoch: () => 1,
     input_buffer_ptr: () => 0,
-    input_buffer_len: () => 64,
+    input_buffer_len: () => INPUT_FRAME_BYTES,
     video_buffer_ptr: () => 16384,
     video_buffer_len: () => 512 * 424 * 4,
     video_width: () => 256,

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // <wmul-input-mapper> Web Component: auto-built dynamically from SystemDescriptor.inputPorts,
-// supporting local 2P split keyboard rebinding, 2 Web Gamepads, deadzone slider, virtual pad toggle,
-// MSX KeyboardMatrix layout selector (Intl / JIS / Korean 2-bulsik) + keyboard-capture toggle,
-// and MSX / SNES relative Mouse Pointer Lock + port routing controls.
+// supporting local 4P split keyboard rebinding, up to 4 Web Gamepads (6 axes + rumble haptics),
+// deadzone slider, virtual pad toggle, MSX KeyboardMatrix layout selector (Intl / JIS /
+// Korean 2-bulsik) + keyboard-capture toggle, and relative Mouse Pointer Lock controls.
 
 import type { KeyboardLayoutId, SnesMousePort, SystemDescriptor } from "../../abi/types.js";
 import {
@@ -129,7 +129,7 @@ export class WmulInputMapperElement extends HTMLElement {
     const gpText =
       this.gamepads.length > 0
         ? this.gamepads.map((g, i) => `P${i + 1}: ${g}`).join(" • ")
-        : "No Web Gamepads detected (connect up to 2 pads or use split keyboard)";
+        : "No Web Gamepads detected (connect up to 4 pads with 6 axes & rumble, or use split keyboard)";
 
     const portsHtml = this.bindings.ports
       .map((port) => {

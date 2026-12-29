@@ -4,8 +4,10 @@
 // clean-room mathematical NTSC YIQ 64-color palette, and user .pal file parser.
 
 import type {
+  DisplayDescriptor,
   InterlaceField,
   NdsDualScreenLayout,
+  SecondaryDisplayMeta,
   SnesDeinterlaceMode,
   SystemSlug,
   VideoSurfaceView,
@@ -42,9 +44,38 @@ export interface DualScreenViewportLayout {
 
 export interface TouchProjectionResult {
   readonly insideDisplay1: boolean;
-  readonly x: number; // clamped 0..255
-  readonly y: number; // clamped 0..191
+  readonly x: number; // clamped 0..(display1Width - 1)
+  readonly y: number; // clamped 0..(display1Height - 1)
   readonly displayId: 1;
+}
+
+/**
+ * Classifies a system's secondary display (`display_id = 1`), supporting both touch-capable
+ * screens (e.g. NDS `256x192` bottom screen) and non-touch auxiliary LCD panels (e.g. Dreamcast
+ * VMU `48x32` LCD where `touchCapable === false`).
+ */
+export function describeSecondaryDisplay(
+  displays: readonly DisplayDescriptor[],
+): SecondaryDisplayMeta | null {
+  const secondary = displays.find((d) => d.id === 1) ?? displays[1];
+  if (!secondary) return null;
+  const width = Math.max(1, secondary.maxWidth | 0);
+  const height = Math.max(1, secondary.maxHeight | 0);
+  const touchCapable = Boolean(secondary.touchCapable);
+  const role = touchCapable ? "touch-screen" : "auxiliary-lcd";
+  const label =
+    secondary.label ??
+    (touchCapable
+      ? `Secondary Touch Screen (${width}×${height})`
+      : `Auxiliary LCD (${width}×${height})`);
+  return {
+    displayId: secondary.id,
+    label,
+    width,
+    height,
+    touchCapable,
+    role,
+  };
 }
 
 export interface FramePresentationMeta {
@@ -261,8 +292,9 @@ export function computeDisplayViewport(
 }
 
 /**
- * Computes exact Display 0 (Top) and Display 1 (Bottom Touch) viewports plus physical hinge gap
- * rect for NDS dual-screen presentation (`stacked`, `side-by-side`, or `hybrid`).
+ * Computes exact Display 0 (Primary) and Display 1 (Secondary Touch or Auxiliary LCD such as
+ * Dreamcast VMU `48x32`) viewports plus optional physical hinge gap rect for dual-display
+ * presentation (`stacked`, `side-by-side`, or `hybrid`).
  */
 export function computeDualScreenLayout(
   canvasWidth: number,
@@ -369,10 +401,10 @@ export function computeDualScreenLayout(
 }
 
 /**
- * Projects browser pointer/touch client coordinates through the exact active NDS dual-screen
- * layout (`stacked`, `side-by-side`, or `hybrid`) and hinge gap strictly onto Display 1
- * (`0..255, 0..191`). Points landing on Display 0, the hinge gap, or letterbox borders return
- * `insideDisplay1: false` (unless `clampIfDragActive` is used during an active stylus drag).
+ * Projects browser pointer/touch client coordinates through the exact active dual-screen
+ * layout (`stacked`, `side-by-side`, or `hybrid`) and hinge gap strictly onto a touch-capable
+ * Display 1 (`0..(width-1), 0..(height-1)`). Non-touch auxiliary LCD panels (e.g. Dreamcast VMU
+ * `48x32` where `secondaryDisplay.touchCapable === false`) always return `insideDisplay1: false`.
  */
 export function mapClientPointToDualScreenTouch(
   clientX: number,
@@ -382,13 +414,36 @@ export function mapClientPointToDualScreenTouch(
   canvasPixelHeight: number,
   config: Pick<CalibrationConfig, "dualScreenLayout" | "hingeGapPx" | "integerScale">,
   clampIfDragActive = false,
+  secondaryDisplay?: Pick<DisplayDescriptor, "maxWidth" | "maxHeight" | "touchCapable">,
+  primaryDisplay?: Pick<DisplayDescriptor, "maxWidth" | "maxHeight">,
 ): TouchProjectionResult {
+  if (secondaryDisplay && !secondaryDisplay.touchCapable) {
+    return {
+      insideDisplay1: false,
+      x: 0,
+      y: 0,
+      displayId: 1,
+    };
+  }
+  const topW = Math.max(1, primaryDisplay?.maxWidth ?? 256);
+  const topH = Math.max(1, primaryDisplay?.maxHeight ?? 192);
+  const botW = Math.max(1, secondaryDisplay?.maxWidth ?? 256);
+  const botH = Math.max(1, secondaryDisplay?.maxHeight ?? 192);
+
   const rectW = Math.max(1, canvasRect.width);
   const rectH = Math.max(1, canvasRect.height);
   const px = ((clientX - canvasRect.left) / rectW) * Math.max(1, canvasPixelWidth);
   const py = ((clientY - canvasRect.top) / rectH) * Math.max(1, canvasPixelHeight);
 
-  const dual = computeDualScreenLayout(canvasPixelWidth, canvasPixelHeight, config);
+  const dual = computeDualScreenLayout(
+    canvasPixelWidth,
+    canvasPixelHeight,
+    config,
+    topW,
+    topH,
+    botW,
+    botH,
+  );
   const b = dual.bottom;
   const inside =
     px >= b.x &&
@@ -398,8 +453,8 @@ export function mapClientPointToDualScreenTouch(
 
   const nx = (px - b.x) / Math.max(1, b.width);
   const ny = (py - b.y) / Math.max(1, b.height);
-  const x = Math.max(0, Math.min(255, Math.floor(nx * 256)));
-  const y = Math.max(0, Math.min(191, Math.floor(ny * 192)));
+  const x = Math.max(0, Math.min(botW - 1, Math.floor(nx * botW)));
+  const y = Math.max(0, Math.min(botH - 1, Math.floor(ny * botH)));
 
   return {
     insideDisplay1: inside || clampIfDragActive,

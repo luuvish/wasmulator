@@ -98,12 +98,14 @@ import {
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
   resolvePspRuntimeConfig,
+  resolveSecondaryDisplayUiPolicy,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   snesBatterySaveFilename,
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   type GlobalShortcutAction,
+  type SecondaryDisplayUiPolicy,
 } from "./shell-policy.js";
 import { ToastManager } from "./toast.js";
 
@@ -121,12 +123,14 @@ export {
   resolveMsxExpansionAudioConfig,
   resolveNdsRuntimeConfig,
   resolvePspRuntimeConfig,
+  resolveSecondaryDisplayUiPolicy,
   resolveSnesRuntimeConfig,
   shouldHardResetOnMediaMount,
   snesBatterySaveFilename,
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   type GlobalShortcutAction,
+  type SecondaryDisplayUiPolicy,
 };
 
 function triggerDownload(filename: string, bytes: Uint8Array): void {
@@ -1367,6 +1371,7 @@ export class WasmulatorApp {
     this.ms0.releaseLock();
     this.utilityModalEl.clear();
     this.locks.release(this.currentMediaKey);
+    this.input.stopAllRumble();
     this.input.setKeyboardCapture(false);
     if (document.pointerLockElement === this.canvasEl) {
       document.exitPointerLock?.();
@@ -1751,6 +1756,7 @@ export class WasmulatorApp {
     this.workerClient?.setCalibration(this.calibration);
     this.displayPanelEl.update({
       systemSlug: descriptor.slug,
+      displays: descriptor.displays,
       shaderId: this.activeShaderId,
       activeShaderName: this.activeShaderName,
       calibration: this.calibration,
@@ -1851,6 +1857,7 @@ export class WasmulatorApp {
       this.pacer.resetClock();
       void this.audio.resume();
     } else {
+      this.input.stopAllRumble();
       void this.audio.suspend();
       void this.flushCtrl.flushNow("pause");
       void this.ms0.flushNow("pause");
@@ -1905,6 +1912,7 @@ export class WasmulatorApp {
 
     this.displayPanelEl.update({
       systemSlug: descriptor.slug,
+      displays: descriptor.displays,
       shaderId: this.activeShaderId,
       activeShaderName: this.activeShaderName,
       calibration: this.calibration,
@@ -2006,6 +2014,7 @@ export class WasmulatorApp {
 
   private handleFrameTelemetry(ev: TelemetryFrameEvent): void {
     const now = performance.now();
+    this.input.applyRumble(ev.rumble, undefined, now);
     this.pacer.recordWorkerMs(ev.stats.workerMs);
     const fps = this.pacer.recordPresentedFrames(1, now);
     if (ev.mediaBacking) {
@@ -2233,6 +2242,7 @@ export class WasmulatorApp {
     this.unbindLifecycle?.();
     this.unbindPointerLock?.();
     this.unbindAbsoluteTouch?.();
+    this.input.stopAllRumble();
     this.micCapture.dispose();
     this.ms0.dispose();
     this.flushCtrl.dispose();
