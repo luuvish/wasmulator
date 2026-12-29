@@ -11,13 +11,22 @@
 use crate::dl::GeMemory;
 use crate::emitter::{
     encode_uniform_slot0, pack_attr0_from_state, pack_rgba_u32, BatchTexture, DrawBatch, GeFrame,
-    PassClearState, PspGuVertex, VirtualRttTracker,
+    PassClearState, PspGuVertex, VirtualRttTracker, MAX_FRAME_PASS_CLEARS,
 };
 use crate::regs::{
     GeState, LightKind, LightType, PatchPrimType, PrimType, TexMapMode, TexProjMode,
     PSP_SCREEN_HEIGHT, PSP_SCREEN_WIDTH,
 };
 use crate::texture::{unpack_4444, unpack_5551, unpack_5650, unpack_8888, TextureCache};
+
+/// Lightweight work counters returned by `execute_prim` / `execute_bezier` / `execute_spline`
+/// so the HLE scheduler can charge realistic simulated GE cycles.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GeDrawMetrics {
+    pub vertices: u64,
+    pub triangles: u64,
+    pub est_pixels: u64,
+}
 
 /// Decoded `VTYPE` (`0x12`) vertex layout descriptor with precomputed natural alignments.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -613,8 +622,10 @@ pub fn transform_and_light_vertex(
                         1.0
                     };
                     if light.light_type == LightType::Spot {
+                        // PSP `sceGuLightSpot` passes direction pointing from target toward light
+                        // (same orientation as `dir = normalize(light.pos - world_pos)`).
                         let sdir = normalize3(light.dir);
-                        let cos_theta = dot3([-dir[0], -dir[1], -dir[2]], sdir);
+                        let cos_theta = dot3(dir, sdir);
                         if cos_theta < light.spot_cutoff || cos_theta <= 0.0 {
                             a = 0.0;
                         } else {
@@ -901,7 +912,22 @@ fn emit_line_quad(frame: &mut GeFrame, a: PspGuVertex, b: PspGuVertex, vp_w: f32
 ///
 /// Matches PSP GE hardware behavior: color, specular, and depth Z come from `v1`, while
 /// `(x0, y0, u0, v0)` and `(x1, y1, u1, v1)` define the opposite rectangle corners.
-fn emit_sprite_quad(frame: &mut GeFrame, v0: PspGuVertex, v1: PspGuVertex) {
+///
+/// For 2D Through-mode nearest-sampled sprites with `|du/dx| > 1` or `|dv/dy| > 1` (e.g. PSP
+/// `zbufferfog` reading the high byte of 16-bit EDRAM depth via `T8` with `u0=1, du/dx=2`),
+/// PSP GE samples at top-left pixel corners `px` rather than GPU pixel centers `px + 0.5`;
+/// shifting UV by `0.5 * (1 - du/dx)` texels aligns pixel-center sampling (`SwRasterizer` and
+/// WebGPU/WebGL2) to the exact same texel centers as real PSP hardware.
+fn emit_sprite_quad(
+    frame: &mut GeFrame,
+    v0: PspGuVertex,
+    v1: PspGuVertex,
+    through_nearest: bool,
+    vp_dims: (f32, f32),
+    tex_dims: (f32, f32),
+) {
+    let (vp_w, vp_h) = vp_dims;
+    let (tex_w, tex_h) = tex_dims;
     let w1 = if v1.clip_pos[3].abs() > 1e-6 {
         v1.clip_pos[3]
     } else {
@@ -919,32 +945,58 @@ fn emit_sprite_quad(frame: &mut GeFrame, v0: PspGuVertex, v1: PspGuVertex) {
     let y1 = v1.clip_pos[1];
     let z = v1.clip_pos[2];
 
+    let mut u0 = v0.uv[0];
+    let mut u1 = v1.uv[0];
+    let mut tv0 = v0.uv[1];
+    let mut tv1 = v1.uv[1];
+
+    if through_nearest && tex_w > 0.0 && tex_h > 0.0 {
+        let dx_px = ((x1 - x0) / w1) * (vp_w * 0.5);
+        if dx_px.abs() > 1e-3 {
+            let du_per_px = ((u1 - u0) * tex_w) / dx_px.abs();
+            if du_per_px.abs() > 1.0 + 1e-3 {
+                let shift_u = (0.5 * (du_per_px.signum() - du_per_px)) / tex_w;
+                u0 += shift_u;
+                u1 += shift_u;
+            }
+        }
+        let dy_px = ((y0 - y1) / w1) * (vp_h * 0.5);
+        if dy_px.abs() > 1e-3 {
+            let dv_per_px = ((tv1 - tv0) * tex_h) / dy_px.abs();
+            if dv_per_px.abs() > 1.0 + 1e-3 {
+                let shift_v = (0.5 * (dv_per_px.signum() - dv_per_px)) / tex_h;
+                tv0 += shift_v;
+                tv1 += shift_v;
+            }
+        }
+    }
+
     let tl = PspGuVertex {
         clip_pos: [x0, y0, z, w1],
         color: v1.color,
         specular: v1.specular,
-        uv: [v0.uv[0], v0.uv[1]],
+        uv: [u0, tv0],
         attr: v1.attr,
     };
     let tr = PspGuVertex {
         clip_pos: [x1, y0, z, w1],
         color: v1.color,
         specular: v1.specular,
-        uv: [v1.uv[0], v0.uv[1]],
+        uv: [u1, tv0],
         attr: v1.attr,
     };
     let br = PspGuVertex {
         clip_pos: [x1, y1, z, w1],
         color: v1.color,
         specular: v1.specular,
-        uv: [v1.uv[0], v1.uv[1]],
+        uv: [u1, tv1],
         attr: v1.attr,
     };
     let bl = PspGuVertex {
         clip_pos: [x0, y1, z, w1],
         color: v1.color,
         specular: v1.specular,
-        uv: [v0.uv[0], v1.uv[1]],
+        uv: [u0, tv1],
         attr: v1.attr,
     };
 
@@ -1039,6 +1091,46 @@ fn finalize_draw_batch<M: GeMemory>(
     });
 }
 
+#[inline]
+fn estimate_tri_pixels(
+    v0: &PspGuVertex,
+    v1: &PspGuVertex,
+    v2: &PspGuVertex,
+    vp_w: f32,
+    vp_h: f32,
+) -> u64 {
+    if v0.clip_pos[3] <= 1e-6 || v1.clip_pos[3] <= 1e-6 || v2.clip_pos[3] <= 1e-6 {
+        return 0;
+    }
+    let x0 = v0.clip_pos[0] / v0.clip_pos[3];
+    let y0 = v0.clip_pos[1] / v0.clip_pos[3];
+    let x1 = v1.clip_pos[0] / v1.clip_pos[3];
+    let y1 = v1.clip_pos[1] / v1.clip_pos[3];
+    let x2 = v2.clip_pos[0] / v2.clip_pos[3];
+    let y2 = v2.clip_pos[1] / v2.clip_pos[3];
+    let cross = ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs();
+    let max_area = (vp_w * vp_h).max(1.0);
+    (cross * max_area * 0.125).min(max_area) as u64
+}
+
+#[inline]
+fn estimate_sprite_pixels(v0: &PspGuVertex, v1: &PspGuVertex, vp_w: f32, vp_h: f32) -> u64 {
+    let w0 = if v0.clip_pos[3].abs() > 1e-6 {
+        v0.clip_pos[3]
+    } else {
+        1.0
+    };
+    let w1 = if v1.clip_pos[3].abs() > 1e-6 {
+        v1.clip_pos[3]
+    } else {
+        1.0
+    };
+    let dx = ((v1.clip_pos[0] / w1) - (v0.clip_pos[0] / w0)).abs() * (vp_w * 0.5);
+    let dy = ((v1.clip_pos[1] / w1) - (v0.clip_pos[1] / w0)).abs() * (vp_h * 0.5);
+    let max_area = (vp_w * vp_h).max(1.0);
+    (dx * dy).min(max_area) as u64
+}
+
 /// Executes a PSP GE `PRIM` (`0x04`) command, assembling geometry into `frame`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_prim<M: GeMemory>(
@@ -1050,13 +1142,41 @@ pub fn execute_prim<M: GeMemory>(
     tex_cache: &mut TextureCache,
     rtt_tracker: &mut VirtualRttTracker,
     internal_scale: u8,
-) {
+) -> GeDrawMetrics {
     if count == 0 {
-        return;
+        return GeDrawMetrics::default();
     }
     let fmt = VertexFormat::decode(state.vtype);
     if fmt.stride == 0 {
-        return;
+        return GeDrawMetrics::default();
+    }
+
+    let (need_verts, need_indices) = match prim {
+        PrimType::Points => (count.saturating_mul(4), count.saturating_mul(6)),
+        PrimType::Lines | PrimType::Sprites => ((count / 2) * 4, (count / 2) * 6),
+        PrimType::LineStrip => (
+            count.saturating_sub(1).saturating_mul(4),
+            count.saturating_sub(1).saturating_mul(6),
+        ),
+        PrimType::Triangles => (count, (count / 3) * 3),
+        PrimType::TriangleStrip | PrimType::TriangleFan => {
+            (count, count.saturating_sub(2).saturating_mul(3))
+        }
+    };
+
+    // Fast path when frame geometry caps are already saturated (non-clear draws):
+    // still advance guest vertex/index pointers and report metrics so timing advances cleanly.
+    if !state.clear_mode && !frame.can_append(need_verts, need_indices) {
+        match fmt.index_fmt {
+            1 => state.iaddr = state.iaddr.wrapping_add(count as u32),
+            2 => state.iaddr = state.iaddr.wrapping_add((count * 2) as u32),
+            _ => state.vaddr = state.vaddr.wrapping_add((count * fmt.stride) as u32),
+        }
+        return GeDrawMetrics {
+            vertices: count as u64,
+            triangles: (need_indices / 3) as u64,
+            est_pixels: 0,
+        };
     }
 
     let mut verts = Vec::with_capacity(count);
@@ -1112,34 +1232,52 @@ pub fn execute_prim<M: GeMemory>(
             if state.clear_alpha_enable {
                 cflags |= 4;
             }
-            frame.pass_clears.push(PassClearState {
-                render_target_id: rt_id,
-                before_batch: frame.batches.len(),
-                clear_flags: cflags,
-                clear_rgba: pack_rgba_u32(state.last_clear_color),
-                clear_depth: state.last_clear_depth,
-            });
-            return;
+            frame.prune_superseded_before_full_clear(rt_id, cflags);
+            if frame.pass_clears.len() < MAX_FRAME_PASS_CLEARS {
+                frame.pass_clears.push(PassClearState {
+                    render_target_id: rt_id,
+                    before_batch: frame.batches.len(),
+                    clear_flags: cflags,
+                    clear_rgba: pack_rgba_u32(state.last_clear_color),
+                    clear_depth: state.last_clear_depth,
+                });
+            }
+            return GeDrawMetrics {
+                vertices: count as u64,
+                triangles: 2,
+                est_pixels: (rt_w as u64) * (rt_h as u64),
+            };
+        }
+        if !frame.can_append(need_verts, need_indices) {
+            return GeDrawMetrics {
+                vertices: count as u64,
+                triangles: (need_indices / 3) as u64,
+                est_pixels: (rt_w as u64) * (rt_h as u64),
+            };
         }
     }
 
     let vp = state.screen_viewport();
     let first_index = frame.indices.len() as u32;
+    let mut est_pixels = 0u64;
 
     match prim {
         PrimType::Points => {
             for &v in &verts {
                 emit_point_quad(frame, v, vp[2], vp[3]);
+                est_pixels = est_pixels.saturating_add(1);
             }
         }
         PrimType::Lines => {
             for pair in verts.chunks_exact(2) {
                 emit_line_quad(frame, pair[0], pair[1], vp[2], vp[3]);
+                est_pixels = est_pixels.saturating_add(16);
             }
         }
         PrimType::LineStrip => {
             for w in verts.windows(2) {
                 emit_line_quad(frame, w[0], w[1], vp[2], vp[3]);
+                est_pixels = est_pixels.saturating_add(16);
             }
         }
         PrimType::Triangles => {
@@ -1148,6 +1286,9 @@ pub fn execute_prim<M: GeMemory>(
                     let base = frame.vertices.len() as u32;
                     frame.vertices.extend_from_slice(tri);
                     frame.indices.extend_from_slice(&[base, base + 1, base + 2]);
+                    est_pixels = est_pixels.saturating_add(estimate_tri_pixels(
+                        &tri[0], &tri[1], &tri[2], vp[2], vp[3],
+                    ));
                 }
             }
         }
@@ -1167,6 +1308,9 @@ pub fn execute_prim<M: GeMemory>(
                             base + i1 as u32,
                             base + i2 as u32,
                         ]);
+                        est_pixels = est_pixels.saturating_add(estimate_tri_pixels(
+                            &verts[i0], &verts[i1], &verts[i2], vp[2], vp[3],
+                        ));
                     }
                 }
             }
@@ -1182,17 +1326,36 @@ pub fn execute_prim<M: GeMemory>(
                             base + i as u32,
                             base + (i + 1) as u32,
                         ]);
+                        est_pixels = est_pixels.saturating_add(estimate_tri_pixels(
+                            &verts[0],
+                            &verts[i],
+                            &verts[i + 1],
+                            vp[2],
+                            vp[3],
+                        ));
                     }
                 }
             }
         }
         PrimType::Sprites => {
+            let (tw, th) = state.tex_size(0);
+            let through_nearest = fmt.through && state.is_nearest_filter();
             for pair in verts.chunks_exact(2) {
-                emit_sprite_quad(frame, pair[0], pair[1]);
+                emit_sprite_quad(
+                    frame,
+                    pair[0],
+                    pair[1],
+                    through_nearest,
+                    (vp[2], vp[3]),
+                    (tw as f32, th as f32),
+                );
+                est_pixels = est_pixels
+                    .saturating_add(estimate_sprite_pixels(&pair[0], &pair[1], vp[2], vp[3]));
             }
         }
     }
 
+    let emitted_tris = ((frame.indices.len() as u32).saturating_sub(first_index) / 3) as u64;
     finalize_draw_batch(
         mem,
         state,
@@ -1202,6 +1365,12 @@ pub fn execute_prim<M: GeMemory>(
         internal_scale,
         first_index,
     );
+
+    GeDrawMetrics {
+        vertices: count as u64,
+        triangles: emitted_tris,
+        est_pixels,
+    }
 }
 
 #[inline]
@@ -1484,24 +1653,39 @@ pub fn execute_bezier<M: GeMemory>(
     tex_cache: &mut TextureCache,
     rtt_tracker: &mut VirtualRttTracker,
     internal_scale: u8,
-) {
+) -> GeDrawMetrics {
     if ucount < 4 || vcount < 4 {
-        return;
+        return GeDrawMetrics::default();
     }
     let fmt = VertexFormat::decode(state.vtype);
     if fmt.stride == 0 {
-        return;
+        return GeDrawMetrics::default();
     }
+    let patches_u = (ucount - 1) / 3;
+    let patches_v = (vcount - 1) / 3;
+    let su = (state.patch_div_u as usize).max(1);
+    let sv = (state.patch_div_v as usize).max(1);
+    let est_verts = patches_u
+        .saturating_mul(patches_v)
+        .saturating_mul((su + 1).saturating_mul(sv + 1));
+    let est_indices = patches_u
+        .saturating_mul(patches_v)
+        .saturating_mul(su.saturating_mul(sv))
+        .saturating_mul(6);
+    if !frame.can_append(est_verts, est_indices) {
+        return GeDrawMetrics {
+            vertices: est_verts as u64,
+            triangles: (est_indices / 3) as u64,
+            est_pixels: 0,
+        };
+    }
+
     let total_ctrl = ucount * vcount;
     let mut ctrl = Vec::with_capacity(total_ctrl);
     for i in 0..total_ctrl {
         ctrl.push(fetch_raw_vertex(mem, state, &fmt, i));
     }
 
-    let patches_u = (ucount - 1) / 3;
-    let patches_v = (vcount - 1) / 3;
-    let su = (state.patch_div_u as usize).max(1);
-    let sv = (state.patch_div_v as usize).max(1);
     let first_index = frame.indices.len() as u32;
 
     for pv in 0..patches_v {
@@ -1530,6 +1714,7 @@ pub fn execute_bezier<M: GeMemory>(
         }
     }
 
+    let emitted_tris = ((frame.indices.len() as u32).saturating_sub(first_index) / 3) as u64;
     finalize_draw_batch(
         mem,
         state,
@@ -1539,6 +1724,11 @@ pub fn execute_bezier<M: GeMemory>(
         internal_scale,
         first_index,
     );
+    GeDrawMetrics {
+        vertices: est_verts as u64,
+        triangles: emitted_tris,
+        est_pixels: 0,
+    }
 }
 
 /// Tessellates a PSP GE cubic B-Spline surface (`0x06 SPLINE`) into `frame`.
@@ -1554,24 +1744,39 @@ pub fn execute_spline<M: GeMemory>(
     tex_cache: &mut TextureCache,
     rtt_tracker: &mut VirtualRttTracker,
     internal_scale: u8,
-) {
+) -> GeDrawMetrics {
     if ucount < 4 || vcount < 4 {
-        return;
+        return GeDrawMetrics::default();
     }
     let fmt = VertexFormat::decode(state.vtype);
     if fmt.stride == 0 {
-        return;
+        return GeDrawMetrics::default();
     }
+    let patches_u = ucount - 3;
+    let patches_v = vcount - 3;
+    let su = (state.patch_div_u as usize).max(1);
+    let sv = (state.patch_div_v as usize).max(1);
+    let est_verts = patches_u
+        .saturating_mul(patches_v)
+        .saturating_mul((su + 1).saturating_mul(sv + 1));
+    let est_indices = patches_u
+        .saturating_mul(patches_v)
+        .saturating_mul(su.saturating_mul(sv))
+        .saturating_mul(6);
+    if !frame.can_append(est_verts, est_indices) {
+        return GeDrawMetrics {
+            vertices: est_verts as u64,
+            triangles: (est_indices / 3) as u64,
+            est_pixels: 0,
+        };
+    }
+
     let total_ctrl = ucount * vcount;
     let mut ctrl = Vec::with_capacity(total_ctrl);
     for i in 0..total_ctrl {
         ctrl.push(fetch_raw_vertex(mem, state, &fmt, i));
     }
 
-    let patches_u = ucount - 3;
-    let patches_v = vcount - 3;
-    let su = (state.patch_div_u as usize).max(1);
-    let sv = (state.patch_div_v as usize).max(1);
     let first_index = frame.indices.len() as u32;
 
     for pv in 0..patches_v {
@@ -1600,6 +1805,7 @@ pub fn execute_spline<M: GeMemory>(
         }
     }
 
+    let emitted_tris = ((frame.indices.len() as u32).saturating_sub(first_index) / 3) as u64;
     finalize_draw_batch(
         mem,
         state,
@@ -1609,4 +1815,9 @@ pub fn execute_spline<M: GeMemory>(
         internal_scale,
         first_index,
     );
+    GeDrawMetrics {
+        vertices: est_verts as u64,
+        triangles: emitted_tris,
+        est_pixels: 0,
+    }
 }

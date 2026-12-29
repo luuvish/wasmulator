@@ -6,12 +6,19 @@ use serde::{Deserialize, Serialize};
 /// PSP firmware/devkit version reported by `sceKernelDevkitVersion` (`6.60`).
 pub const PSP_DEVKIT_VERSION: u32 = 0x0606_0010;
 
+/// PSP 4 MiB volatile memory base address (`sceSuspendForUser::sceKernelVolatileMemLock`).
+pub const PSP_VOLATILE_MEM_BASE: u32 = 0x0840_0000;
+/// PSP 4 MiB volatile memory size in bytes.
+pub const PSP_VOLATILE_MEM_SIZE: u32 = 0x0040_0000;
+
 /// PSP error code: out of memory.
 pub const SCE_KERNEL_ERROR_NO_MEMORY: i32 = 0x8002_00D9u32 as i32;
 /// PSP error code: unknown UID / invalid memory block ID.
 pub const SCE_KERNEL_ERROR_UNKNOWN_UID: i32 = 0x8002_00CBu32 as i32;
 /// PSP error code: illegal argument.
 pub const SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT: i32 = 0x8002_00FEu32 as i32;
+/// PSP error code: volatile memory already locked (`SCE_POWER_ERROR_TAKEN_SLOT`).
+pub const SCE_KERNEL_ERROR_VMEM_INUSE: i32 = 0x802B_0200u32 as i32;
 
 /// PSP partition allocation strategy (`sceKernelAllocPartitionMemory` `type` argument).
 pub const PSP_SMEM_LOW: i32 = 0;
@@ -30,7 +37,7 @@ pub struct MemBlock {
     pub size: u32,
 }
 
-/// Clean-room PSP `SysMemUserForUser` + `LoadExecForUser` manager.
+/// Clean-room PSP `SysMemUserForUser` + `LoadExecForUser` + `sceSuspendForUser` manager.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SysMemState {
     pub user_base: u32,
@@ -41,6 +48,10 @@ pub struct SysMemState {
     pub next_uid: i32,
     pub exit_callback_id: Option<i32>,
     pub exit_requested: bool,
+    #[serde(default)]
+    pub volatile_mem_locked: bool,
+    #[serde(default)]
+    pub compiled_sdk_version: u32,
 }
 
 impl Default for SysMemState {
@@ -57,11 +68,13 @@ impl SysMemState {
             user_base: 0x0880_0000,
             user_end: ram_end,
             kernel_base: 0x0801_0000,
-            kernel_end: 0x0880_0000,
+            kernel_end: PSP_VOLATILE_MEM_BASE,
             blocks: Vec::with_capacity(32),
             next_uid: 0x100,
             exit_callback_id: None,
             exit_requested: false,
+            volatile_mem_locked: false,
+            compiled_sdk_version: 0,
         }
     }
 
@@ -84,9 +97,35 @@ impl SysMemState {
     fn partition_bounds(&self, partition_id: i32) -> (u32, u32) {
         match partition_id {
             1 => (self.kernel_base, self.kernel_end),
+            // Partition 5 = 4 MiB Volatile Memory (0x0840_0000..0x0880_0000)
+            5 => (
+                PSP_VOLATILE_MEM_BASE,
+                PSP_VOLATILE_MEM_BASE + PSP_VOLATILE_MEM_SIZE,
+            ),
             // Partition 2 = Main User RAM, 6 = User mirror / extra
             _ => (self.user_base, self.user_end),
         }
+    }
+
+    /// Implements `sceKernelVolatileMemLock` / `sceKernelVolatileMemTryLock`.
+    pub fn volatile_mem_lock(&mut self, unk: i32, try_only: bool) -> Result<(u32, u32), i32> {
+        if unk != 0 {
+            return Err(SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT);
+        }
+        if self.volatile_mem_locked && try_only {
+            return Err(SCE_KERNEL_ERROR_VMEM_INUSE);
+        }
+        self.volatile_mem_locked = true;
+        Ok((PSP_VOLATILE_MEM_BASE, PSP_VOLATILE_MEM_SIZE))
+    }
+
+    /// Implements `sceKernelVolatileMemUnlock`.
+    pub fn volatile_mem_unlock(&mut self, unk: i32) -> i32 {
+        if unk != 0 {
+            return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
+        }
+        self.volatile_mem_locked = false;
+        0
     }
 
     /// Reserves a fixed range (e.g., loaded ELF/PRX image or thread stack) without failing if

@@ -128,6 +128,12 @@ pub enum WaitReason {
         right_vol: i32,
         is_src: bool,
     },
+    CtrlRead {
+        target_vcount: u64,
+        dst_addr: u32,
+        count: u32,
+        positive: bool,
+    },
 }
 
 /// Lifecycle state of a PSP kernel thread.
@@ -191,6 +197,8 @@ pub struct PspSema {
     pub uid: i32,
     pub name: String,
     pub attr: u32,
+    #[serde(default)]
+    pub init_count: i32,
     pub count: i32,
     pub max_count: i32,
 }
@@ -201,6 +209,8 @@ pub struct PspEventFlag {
     pub uid: i32,
     pub name: String,
     pub attr: u32,
+    #[serde(default)]
+    pub init_bits: u32,
     pub bits: u32,
 }
 
@@ -755,10 +765,41 @@ impl ThreadManState {
             uid,
             name: name.to_string(),
             attr,
+            init_count: init_val,
             count: init_val,
             max_count: max_val.max(init_val),
         });
         uid
+    }
+
+    /// Implements `sceKernelReferSemaStatus(semaid, info)`.
+    pub fn refer_sema_status(&self, uid: i32, info_addr: u32, mem: &mut PspMemory) -> i32 {
+        let Some(sema) = self.semas.iter().find(|s| s.uid == uid) else {
+            return SCE_KERNEL_ERROR_UNKNOWN_SEMID;
+        };
+        if info_addr != 0 {
+            let num_wait = self
+                .threads
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.state,
+                        ThreadState::Waiting {
+                            reason: WaitReason::Sema { uid: suid, .. },
+                            ..
+                        } if suid == uid
+                    )
+                })
+                .count() as u32;
+            mem.write32(info_addr, 56);
+            mem.write_cstr(info_addr.wrapping_add(4), 32, &sema.name);
+            mem.write32(info_addr.wrapping_add(36), sema.attr);
+            mem.write32(info_addr.wrapping_add(40), sema.init_count as u32);
+            mem.write32(info_addr.wrapping_add(44), sema.count as u32);
+            mem.write32(info_addr.wrapping_add(48), sema.max_count as u32);
+            mem.write32(info_addr.wrapping_add(52), num_wait);
+        }
+        0
     }
 
     pub fn signal_sema(&mut self, uid: i32, count: i32, cpu: &mut AllegrexState) -> (i32, bool) {
@@ -863,9 +904,111 @@ impl ThreadManState {
             uid,
             name: name.to_string(),
             attr,
+            init_bits: bits,
             bits,
         });
         uid
+    }
+
+    /// Implements `sceKernelReferEventFlagStatus(evfid, status)`.
+    pub fn refer_event_flag_status(&self, uid: i32, info_addr: u32, mem: &mut PspMemory) -> i32 {
+        let Some(evf) = self.event_flags.iter().find(|e| e.uid == uid) else {
+            return SCE_KERNEL_ERROR_UNKNOWN_EVFID;
+        };
+        if info_addr != 0 {
+            let num_wait = self
+                .threads
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.state,
+                        ThreadState::Waiting {
+                            reason: WaitReason::EventFlag { uid: euid, .. },
+                            ..
+                        } if euid == uid
+                    )
+                })
+                .count() as u32;
+            mem.write32(info_addr, 52);
+            mem.write_cstr(info_addr.wrapping_add(4), 32, &evf.name);
+            mem.write32(info_addr.wrapping_add(36), evf.attr);
+            mem.write32(info_addr.wrapping_add(40), evf.init_bits);
+            mem.write32(info_addr.wrapping_add(44), evf.bits);
+            mem.write32(info_addr.wrapping_add(48), num_wait);
+        }
+        0
+    }
+
+    /// Implements `sceKernelGetThreadmanIdList(type, readbuf, readbufsize, idcount)`.
+    pub fn get_threadman_id_list(
+        &self,
+        list_type: u32,
+        readbuf_addr: u32,
+        readbuf_size: i32,
+        idcount_addr: u32,
+        mem: &mut PspMemory,
+    ) -> i32 {
+        let ids: Vec<i32> = match list_type {
+            1 => self.threads.iter().map(|t| t.uid).collect(),
+            2 => self.semas.iter().map(|s| s.uid).collect(),
+            3 => self.event_flags.iter().map(|e| e.uid).collect(),
+            8 => self.callbacks.iter().map(|c| c.uid).collect(),
+            10 => self.alarms.iter().map(|a| a.uid).collect(),
+            64 => self
+                .threads
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.state,
+                        ThreadState::Waiting {
+                            reason: WaitReason::Sleep,
+                            ..
+                        }
+                    )
+                })
+                .map(|t| t.uid)
+                .collect(),
+            65 => self
+                .threads
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.state,
+                        ThreadState::Waiting {
+                            reason: WaitReason::Delay { .. },
+                            ..
+                        }
+                    )
+                })
+                .map(|t| t.uid)
+                .collect(),
+            66 => self
+                .threads
+                .iter()
+                .filter(|t| t.state == ThreadState::Suspended)
+                .map(|t| t.uid)
+                .collect(),
+            67 => self
+                .threads
+                .iter()
+                .filter(|t| t.state == ThreadState::Dormant)
+                .map(|t| t.uid)
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let total = ids.len();
+        if idcount_addr != 0 {
+            mem.write32(idcount_addr, total as u32);
+        }
+        let max_out = readbuf_size.max(0) as usize;
+        let written = total.min(max_out);
+        if readbuf_addr != 0 {
+            for (i, &uid) in ids.iter().take(written).enumerate() {
+                mem.write32(readbuf_addr.wrapping_add((i * 4) as u32), uid as u32);
+            }
+        }
+        written as i32
     }
 
     fn eval_evf(cur_bits: u32, want: u32, mode: u32) -> bool {

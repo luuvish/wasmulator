@@ -1159,6 +1159,29 @@ impl GeState {
         normalize_edram_or_ram_addr(self.zbp, true)
     }
 
+    /// Returns `true` when level-0 texture base `TBP0` points inside the active EDRAM depth
+    /// buffer (`ZBP`) span (e.g. PSP depth-buffer fog / post-processing passes).
+    #[inline]
+    pub const fn tbp0_overlaps_zbp(&self) -> bool {
+        let zbp = self.resolved_zbp();
+        if !is_edram_addr(zbp) {
+            return false;
+        }
+        let tbp = normalize_edram_or_ram_addr(self.tbp[0], false);
+        if !is_edram_addr(tbp) {
+            return false;
+        }
+        let stride = if (self.zbw as u32) > (PSP_SCREEN_WIDTH as u32) {
+            self.zbw as u32
+        } else {
+            PSP_SCREEN_WIDTH as u32
+        };
+        let z_bytes = stride
+            .saturating_mul(PSP_SCREEN_HEIGHT as u32)
+            .saturating_mul(2);
+        tbp >= zbp && tbp < zbp.saturating_add(z_bytes)
+    }
+
     /// Active level-`lvl` texture dimensions `(width, height)` clamped to `1..=512`.
     #[inline]
     pub const fn tex_size(&self, lvl: usize) -> (u16, u16) {

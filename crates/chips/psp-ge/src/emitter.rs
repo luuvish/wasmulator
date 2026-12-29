@@ -25,6 +25,15 @@ pub const INDEX_FORMAT_U32: u16 = 1;
 /// `CaptureVirtualRtt` flag bit opting into non-blocking 1-frame-delayed async CPU readback.
 pub const CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK: u16 = 0x0100;
 
+/// Hard safe per-frame vertex cap (~32 MiB vertex payload max) to prevent WASM OOM.
+pub const MAX_FRAME_VERTICES: usize = 524_288;
+/// Hard safe per-frame index cap (~6 MiB index payload max) to prevent WASM OOM.
+pub const MAX_FRAME_INDICES: usize = 1_572_864;
+/// Hard safe per-frame draw batch cap to prevent WASM OOM.
+pub const MAX_FRAME_BATCHES: usize = 4_096;
+/// Hard safe per-frame pass-clear cap to prevent unbounded clear accumulation.
+pub const MAX_FRAME_PASS_CLEARS: usize = 256;
+
 /// Locked `SHADER_PSP_GU` vertex `attr[0]` bitfield layout (exact `f32 <= 2^22`).
 pub mod attr_bits {
     pub const TEXTURED: u32 = 1 << 0;
@@ -524,6 +533,82 @@ impl GeFrame {
     #[inline]
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
+    }
+
+    /// Returns `true` if `extra_verts` vertices, `extra_indices` indices, and one draw batch
+    /// fit within the hard per-frame memory safety caps.
+    #[inline]
+    pub fn can_append(&self, extra_verts: usize, extra_indices: usize) -> bool {
+        self.batches.len() < MAX_FRAME_BATCHES
+            && self.vertices.len().saturating_add(extra_verts) <= MAX_FRAME_VERTICES
+            && self.indices.len().saturating_add(extra_indices) <= MAX_FRAME_INDICES
+    }
+
+    /// Drops superseded pre-clear draws when a full-target clear overwrites the entire render
+    /// target again within the same frame without presenting (e.g. GE stress benchmarks running
+    /// tight clear+draw loops without VBlank waits).
+    pub fn prune_superseded_before_full_clear(&mut self, rt_id: u32, clear_flags: u32) {
+        if self.is_empty() {
+            return;
+        }
+        // Never drop draws for a Virtual RTT already sampled as a texture earlier in this frame.
+        if rt_id >= 1
+            && self
+                .batches
+                .iter()
+                .any(|b| b.texture == BatchTexture::VirtualRtt(rt_id))
+        {
+            return;
+        }
+
+        let clears_color = (clear_flags & 1) != 0;
+        let clears_depth = (clear_flags & 2) != 0;
+        let clears_stencil = (clear_flags & 4) != 0;
+        if !clears_color {
+            return;
+        }
+        let depth_covered = clears_depth
+            || !self
+                .batches
+                .iter()
+                .any(|b| b.render_target_id == rt_id && b.depth_test_enable);
+        let stencil_covered = clears_stencil
+            || !self
+                .batches
+                .iter()
+                .any(|b| b.render_target_id == rt_id && b.stencil_test_enable);
+        if !depth_covered || !stencil_covered {
+            return;
+        }
+
+        let only_this_rt = self.batches.iter().all(|b| b.render_target_id == rt_id)
+            && self.pass_clears.iter().all(|c| c.render_target_id == rt_id);
+        if only_this_rt {
+            self.clear();
+        } else if self.pass_clears.len() >= MAX_FRAME_PASS_CLEARS {
+            if let Some(pos) = self
+                .pass_clears
+                .iter()
+                .position(|c| c.render_target_id == rt_id)
+            {
+                self.pass_clears.remove(pos);
+            }
+        }
+    }
+
+    /// Returns `true` if `rt_id` has a full color clear recorded in `pass_clears`.
+    #[inline]
+    pub fn has_color_clear_for(&self, rt_id: u32) -> bool {
+        self.pass_clears
+            .iter()
+            .any(|c| c.render_target_id == rt_id && (c.clear_flags & 1) != 0)
+    }
+
+    /// Returns `true` if any batch or pass clear targets `rt_id`.
+    #[inline]
+    pub fn touches_target(&self, rt_id: u32) -> bool {
+        self.batches.iter().any(|b| b.render_target_id == rt_id)
+            || self.pass_clears.iter().any(|c| c.render_target_id == rt_id)
     }
 }
 

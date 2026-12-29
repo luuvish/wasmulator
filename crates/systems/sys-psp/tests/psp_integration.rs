@@ -1794,3 +1794,542 @@ fn hle_real_rom_nids_ge_get_cmd_kernel_lib_power_int_and_dmac() {
         0
     );
 }
+
+#[test]
+fn textured_3d_savestate_rewind_fast_forward_and_sw3d_opaque_alpha() {
+    use wasmulator_psp_ge::TexturePixelFormat;
+
+    // Run synthetic smoke machine, inject a textured 3D display list with alpha=0 vertices,
+    // and verify:
+    // 1. SW3D forces A=255 on every presented pixel (no alpha/stencil leak).
+    // 2. Fast-Forward (present_video=false) does NOT advance TextureCache uploaded hashes.
+    // 3. SaveState save -> load -> run_frame(gpu_commands: Some) never panics on TextureCache.
+    // 4. 30-frame Rewind round-trip on active textured 3D never panics and emits fresh WGP1.
+    let mut m = PspMachine::new();
+    let mut fb = OwnedFramebuffer::new_single(PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    let mut audio = VecAudioSink::with_capacity_frames(4096);
+    let mut gpu = GpuCommandBuffer::with_capacity(64 * 1024);
+
+    let tex_addr = 0x08B0_0000u32;
+    let vtx_addr = 0x08B0_2000u32;
+    let dl_addr = 0x08B0_4000u32;
+
+    let setup_textured_dl = |m: &mut PspMachine| {
+        for i in 0..16u32 {
+            // Texture with A=0x00 to explicitly test SW3D A=255 LCD clamping!
+            m.bus_mut().mem.write32(tex_addr + i * 4, 0x0040_80E0);
+        }
+        // Through-mode textured sprite: u16 uv + 8888 color (A=0) + f32 pos
+        m.bus_mut().mem.write16(vtx_addr, 0);
+        m.bus_mut().mem.write16(vtx_addr + 2, 0);
+        m.bus_mut().mem.write32(vtx_addr + 4, 0x00FF_FFFF);
+        m.bus_mut().mem.write32(vtx_addr + 8, 10.0f32.to_bits());
+        m.bus_mut().mem.write32(vtx_addr + 12, 10.0f32.to_bits());
+        m.bus_mut().mem.write32(vtx_addr + 16, 0.0f32.to_bits());
+
+        m.bus_mut().mem.write16(vtx_addr + 20, 4);
+        m.bus_mut().mem.write16(vtx_addr + 22, 4);
+        m.bus_mut().mem.write32(vtx_addr + 24, 0x00FF_FFFF);
+        m.bus_mut().mem.write32(vtx_addr + 28, 120.0f32.to_bits());
+        m.bus_mut().mem.write32(vtx_addr + 32, 120.0f32.to_bits());
+        m.bus_mut().mem.write32(vtx_addr + 36, 0.0f32.to_bits());
+
+        let dl = [
+            pack_ge_cmd(cmd::CLEAR, 0),
+            pack_ge_cmd(cmd::OFFSETADDR, 0),
+            pack_ge_cmd(cmd::TMODE, 0),
+            pack_ge_cmd(cmd::FBP, 0),
+            pack_ge_cmd(cmd::FBW, 512),
+            pack_ge_cmd(cmd::REGION1, 0),
+            pack_ge_cmd(cmd::REGION2, 479 | (271 << 10)),
+            pack_ge_cmd(cmd::SCISSOR1, 0),
+            pack_ge_cmd(cmd::SCISSOR2, 479 | (271 << 10)),
+            pack_ge_cmd(cmd::TME, 1),
+            pack_ge_cmd(cmd::TPSM, TexturePixelFormat::Psm8888 as u32),
+            pack_ge_cmd(cmd::TBP0, tex_addr & 0x00FF_FFFF),
+            pack_ge_cmd(cmd::TBW0, ((tex_addr >> 8) & 0x00FF_0000) | 4),
+            pack_ge_cmd(cmd::TSIZE0, 2 | (2 << 8)), // 4×4
+            pack_ge_cmd(cmd::TFUNC, 3 | (1 << 8)),  // Replace + tex alpha
+            pack_ge_cmd(cmd::VTYPE, (1 << 23) | 2 | (7 << 2) | (3 << 7)),
+            pack_ge_cmd(cmd::BASE, (vtx_addr >> 8) & 0x00FF_0000),
+            pack_ge_cmd(cmd::VADDR, vtx_addr & 0x00FF_FFFF),
+            pack_ge_cmd(cmd::PRIM, (6 << 16) | 2),
+            pack_ge_cmd(cmd::END, 0),
+        ];
+        for (i, &w) in dl.iter().enumerate() {
+            m.bus_mut().mem.write32(dl_addr + (i as u32) * 4, w);
+        }
+    };
+
+    setup_textured_dl(&mut m);
+
+    // 1. Fast-Forward (present_video = false): must NOT mark texture uploaded!
+    {
+        let bus = m.bus_mut();
+        bus.ge.begin_frame();
+        bus.hle
+            .display
+            .ge_enqueue(dl_addr, 0, -1, false, &mut bus.mem, &mut bus.ge);
+    }
+    let inp = InputFrame::neutral();
+    gpu.clear();
+    {
+        let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio).with_present_video(false);
+        ctx.gpu_commands = Some(&mut gpu);
+        m.run_frame(&mut ctx).unwrap();
+    }
+    assert_eq!(m.bus().ge.tex_cache.uploaded_len(), 0);
+    assert!(gpu.is_empty());
+
+    // 2. Execute textured list + present SW3D -> all pixels must have A == 255!
+    {
+        let bus = m.bus_mut();
+        bus.ge.begin_frame();
+        bus.hle
+            .display
+            .ge_enqueue(dl_addr, 0, -1, false, &mut bus.mem, &mut bus.ge);
+        gpu.clear();
+        bus.ge.emit_gpu_commands(&mut gpu);
+        assert!(
+            gpu.iter()
+                .any(|c| c.opcode == GpuCommandOpcode::UploadTexture),
+            "first presented frame after fast-forward must still emit UploadTexture"
+        );
+        fb.begin_frame();
+        bus.hle
+            .display
+            .present_frame(&mut fb, &bus.mem, &mut bus.ge, &bus.config);
+    }
+    let pixels = fb.presented_pixels(0).unwrap();
+    assert!(
+        pixels.chunks_exact(4).all(|px| px[3] == 255),
+        "SW3D LCD presentation must clamp A=255 on all pixels"
+    );
+
+    // 3. SaveState -> LoadState -> textured draw + emit_gpu_commands must NEVER panic!
+    let saved = save_machine_state(&m, PSP_SCHEMA_VERSION, true).unwrap();
+    load_machine_state(
+        &mut m,
+        &saved,
+        PSP_SCHEMA_VERSION,
+        SchemaPolicy::StrictExact,
+        true,
+    )
+    .unwrap();
+    {
+        let bus = m.bus_mut();
+        bus.ge.begin_frame();
+        bus.hle
+            .display
+            .ge_enqueue(dl_addr, 0, -1, false, &mut bus.mem, &mut bus.ge);
+        gpu.clear();
+        bus.ge.emit_gpu_commands(&mut gpu);
+        assert!(gpu
+            .iter()
+            .any(|c| c.opcode == GpuCommandOpcode::UploadTexture));
+    }
+
+    // 4. 30-frame Rewind with stride=6 on active machine (using RewindBuffer::rewind_frames_with_gpu)
+    let mut rw = RewindBuffer::new(RewindConfig {
+        enabled: true,
+        stride: 6,
+        max_bytes: 64 * 1024 * 1024,
+        schema_version: PSP_SCHEMA_VERSION,
+    });
+    let f0 = m.frame_number();
+    rw.record_machine_frame(&mut m, f0, inp).unwrap();
+    for _ in 0..36 {
+        let mut ctx = FrameContext::new(&inp, &mut fb, &mut audio);
+        m.run_frame(&mut ctx).unwrap();
+        let fn_cur = m.frame_number();
+        rw.record_machine_frame(&mut m, fn_cur, inp).unwrap();
+    }
+    gpu.clear();
+    let target = rw
+        .rewind_frames_with_gpu(30, &mut m, &mut fb, Some(&mut gpu))
+        .unwrap();
+    assert_eq!(target, m.frame_number());
+    assert!(
+        gpu.iter()
+            .any(|c| c.opcode == GpuCommandOpcode::UploadTexture),
+        "rewind_frames_with_gpu on an active textured 3D frame must emit UploadTexture without panic"
+    );
+    // A brand-new textured draw immediately after rewind must also succeed and upload cleanly!
+    {
+        let bus = m.bus_mut();
+        bus.mem.write32(tex_addr, 0x00FF_1122);
+        bus.ge.begin_frame();
+        bus.hle
+            .display
+            .ge_enqueue(dl_addr, 0, -1, false, &mut bus.mem, &mut bus.ge);
+        gpu.clear();
+        bus.ge.emit_gpu_commands(&mut gpu);
+        assert!(gpu
+            .iter()
+            .any(|c| c.opcode == GpuCommandOpcode::UploadTexture));
+    }
+}
+
+#[test]
+fn hle_async_io_volatile_mem_threadman_refer_and_ctrl_vblank_yield() {
+    use wasmulator_cpu_mips_allegrex::reg;
+    use wasmulator_psp::hle::{resolve_nid, SyscallId};
+
+    // 1. Verify NID resolution for all newly added Phase 5 QA HLE syscalls
+    assert_eq!(
+        resolve_nid("IoFileMgrForUser", 0x89AA_9906),
+        Some(SyscallId::IoOpenAsync)
+    );
+    assert_eq!(
+        resolve_nid("IoFileMgrForUser", 0xA0B5_A7C2),
+        Some(SyscallId::IoReadAsync)
+    );
+    assert_eq!(
+        resolve_nid("IoFileMgrForUser", 0x0FAC_AB19),
+        Some(SyscallId::IoWriteAsync)
+    );
+    assert_eq!(
+        resolve_nid("IoFileMgrForUser", 0xFF59_40B6),
+        Some(SyscallId::IoCloseAsync)
+    );
+    assert_eq!(
+        resolve_nid("IoFileMgrForUser", 0xE23E_EC33),
+        Some(SyscallId::IoWaitAsync)
+    );
+    assert_eq!(
+        resolve_nid("IoFileMgrForUser", 0x3251_EA56),
+        Some(SyscallId::IoPollAsync)
+    );
+    assert_eq!(
+        resolve_nid("IoFileMgrForUser", 0xB293_727F),
+        Some(SyscallId::IoChangeAsyncPriority)
+    );
+    assert_eq!(
+        resolve_nid("sceSuspendForUser", 0x3E02_71D3),
+        Some(SyscallId::KernelVolatileMemLock)
+    );
+    assert_eq!(
+        resolve_nid("sceSuspendForUser", 0xA14F_40B2),
+        Some(SyscallId::KernelVolatileMemTryLock)
+    );
+    assert_eq!(
+        resolve_nid("sceSuspendForUser", 0xA569_E425),
+        Some(SyscallId::KernelVolatileMemUnlock)
+    );
+    assert_eq!(
+        resolve_nid("SysMemUserForUser", 0x13A5_ABEF),
+        Some(SyscallId::KernelPrintf)
+    );
+    assert_eq!(
+        resolve_nid("SysMemUserForUser", 0x7591_C7DB),
+        Some(SyscallId::KernelSetCompiledSdkVersion)
+    );
+    assert_eq!(
+        resolve_nid("SysMemUserForUser", 0xFC11_4573),
+        Some(SyscallId::KernelGetCompiledSdkVersion)
+    );
+    assert_eq!(
+        resolve_nid("ThreadManForUser", 0xBC6F_EBC5),
+        Some(SyscallId::KernelReferSemaStatus)
+    );
+    assert_eq!(
+        resolve_nid("ThreadManForUser", 0xA66B_0120),
+        Some(SyscallId::KernelReferEventFlagStatus)
+    );
+    assert_eq!(
+        resolve_nid("ThreadManForUser", 0x9441_6130),
+        Some(SyscallId::KernelGetThreadmanIdList)
+    );
+
+    let mut m = PspMachine::new();
+    let call_sys = |m: &mut PspMachine, id: SyscallId, a0: u32, a1: u32, a2: u32, a3: u32| -> u32 {
+        let mut cpu = m.cpu().state().clone();
+        cpu.write_gpr(reg::A0 as u8, a0);
+        cpu.write_gpr(reg::A1 as u8, a1);
+        cpu.write_gpr(reg::A2 as u8, a2);
+        cpu.write_gpr(reg::A3 as u8, a3);
+        let bus = m.bus_mut();
+        let cfg = bus.config;
+        let has_font = bus.font_firmware.is_some();
+        bus.hle.dispatch_syscall(
+            id as u32,
+            &mut cpu,
+            &mut bus.mem,
+            &mut bus.ge,
+            &mut bus.audio,
+            &mut bus.sas,
+            bus.umd.as_mut(),
+            has_font,
+            &cfg,
+        );
+        cpu.read_gpr(reg::V0 as u8)
+    };
+
+    // 2. sceSuspendForUser 4 MiB volatile memory at 0x0840_0000
+    let ptr_out = 0x08B8_0000u32;
+    let size_out = 0x08B8_0004u32;
+    assert_eq!(
+        call_sys(
+            &mut m,
+            SyscallId::KernelVolatileMemTryLock,
+            0,
+            ptr_out,
+            size_out,
+            0
+        ),
+        0
+    );
+    assert_eq!(m.bus().mem.read32(ptr_out), 0x0840_0000);
+    assert_eq!(m.bus().mem.read32(size_out), 0x0040_0000);
+    // Second TryLock while held must report VMEM_INUSE (0x802B_0200).
+    assert_eq!(
+        call_sys(
+            &mut m,
+            SyscallId::KernelVolatileMemTryLock,
+            0,
+            ptr_out,
+            size_out,
+            0
+        ),
+        0x802B_0200
+    );
+    // Volatile region must be readable & writable directly in Main RAM.
+    m.bus_mut().mem.write32(0x0840_0100, 0xCAFE_BABE);
+    assert_eq!(m.bus().mem.read32(0x0840_0100), 0xCAFE_BABE);
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelVolatileMemUnlock, 0, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        call_sys(
+            &mut m,
+            SyscallId::KernelVolatileMemLock,
+            0,
+            ptr_out,
+            size_out,
+            0
+        ),
+        0
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelVolatileMemUnlock, 0, 0, 0, 0),
+        0
+    );
+
+    // 3. Compiled SDK version & sceKernelPrintf
+    assert_eq!(
+        call_sys(
+            &mut m,
+            SyscallId::KernelSetCompiledSdkVersion,
+            0x0606_0010,
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelGetCompiledSdkVersion, 0, 0, 0, 0),
+        0x0606_0010
+    );
+    let fmt_addr = 0x08B8_0020u32;
+    m.bus_mut().mem.write_cstr(fmt_addr, 32, "hello-psp");
+    assert_eq!(
+        call_sys(&mut m, SyscallId::KernelPrintf, fmt_addr, 0, 0, 0),
+        0
+    );
+
+    // 4. IoFileMgrForUser Async Open -> Write -> Seek -> Read -> Wait -> Close
+    let path_addr = 0x08B8_0100u32;
+    let wbuf_addr = 0x08B8_0200u32;
+    let rbuf_addr = 0x08B8_0300u32;
+    let res64_addr = 0x08B8_0400u32;
+    m.bus_mut()
+        .mem
+        .write_cstr(path_addr, 64, "ms0:/async_test.bin");
+    m.bus_mut().mem.write_bytes(wbuf_addr, b"PSP-ASYNC-OK");
+
+    let fd = call_sys(&mut m, SyscallId::IoOpenAsync, path_addr, 0x0603, 0o777, 0) as i32;
+    assert!(fd >= 3, "expected valid async fd, got {fd}");
+    assert_eq!(
+        call_sys(
+            &mut m,
+            SyscallId::IoChangeAsyncPriority,
+            fd as u32,
+            0x10,
+            0,
+            0
+        ),
+        0
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::IoWaitAsync, fd as u32, res64_addr, 0, 0),
+        0
+    );
+    assert_eq!(m.bus().mem.read32(res64_addr) as i32, fd);
+
+    assert_eq!(
+        call_sys(&mut m, SyscallId::IoWriteAsync, fd as u32, wbuf_addr, 12, 0),
+        0
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::IoWaitAsync, fd as u32, res64_addr, 0, 0),
+        0
+    );
+    assert_eq!(m.bus().mem.read32(res64_addr), 12);
+
+    assert_eq!(
+        call_sys(&mut m, SyscallId::IoLseek32Async, fd as u32, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::IoPollAsync, fd as u32, res64_addr, 0, 0),
+        0
+    );
+    assert_eq!(m.bus().mem.read32(res64_addr), 0);
+
+    assert_eq!(
+        call_sys(&mut m, SyscallId::IoReadAsync, fd as u32, rbuf_addr, 12, 0),
+        0
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::IoWaitAsync, fd as u32, res64_addr, 0, 0),
+        0
+    );
+    assert_eq!(m.bus().mem.read32(res64_addr), 12);
+    let mut got = [0u8; 12];
+    m.bus().mem.read_bytes(rbuf_addr, &mut got);
+    assert_eq!(&got, b"PSP-ASYNC-OK");
+
+    assert_eq!(
+        call_sys(&mut m, SyscallId::IoCloseAsync, fd as u32, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        call_sys(&mut m, SyscallId::IoWaitAsync, fd as u32, res64_addr, 0, 0),
+        0
+    );
+    assert_eq!(m.bus().mem.read32(res64_addr), 0);
+
+    // 5. ThreadManForUser ReferSemaStatus, ReferEventFlagStatus, GetThreadmanIdList
+    let name_addr = 0x08B8_0500u32;
+    let info_addr = 0x08B8_0600u32;
+    let list_addr = 0x08B8_0700u32;
+    let count_addr = 0x08B8_0780u32;
+    m.bus_mut().mem.write_cstr(name_addr, 32, "test_sync");
+    let semid = call_sys(&mut m, SyscallId::KernelCreateSema, name_addr, 0, 2, 5) as i32;
+    assert!(semid > 0);
+    assert_eq!(
+        call_sys(
+            &mut m,
+            SyscallId::KernelReferSemaStatus,
+            semid as u32,
+            info_addr,
+            0,
+            0
+        ),
+        0
+    );
+    assert_eq!(m.bus().mem.read32(info_addr), 56);
+    assert_eq!(m.bus().mem.read32(info_addr + 40), 2);
+    assert_eq!(m.bus().mem.read32(info_addr + 44), 2);
+    assert_eq!(m.bus().mem.read32(info_addr + 48), 5);
+
+    let evfid = call_sys(
+        &mut m,
+        SyscallId::KernelCreateEventFlag,
+        name_addr,
+        0,
+        0xA5,
+        0,
+    ) as i32;
+    assert!(evfid > 0);
+    assert_eq!(
+        call_sys(
+            &mut m,
+            SyscallId::KernelReferEventFlagStatus,
+            evfid as u32,
+            info_addr,
+            0,
+            0
+        ),
+        0
+    );
+    assert_eq!(m.bus().mem.read32(info_addr), 52);
+    assert_eq!(m.bus().mem.read32(info_addr + 40), 0xA5);
+    assert_eq!(m.bus().mem.read32(info_addr + 44), 0xA5);
+
+    let n_threads = call_sys(
+        &mut m,
+        SyscallId::KernelGetThreadmanIdList,
+        1,
+        list_addr,
+        16,
+        count_addr,
+    );
+    assert!(n_threads >= 1);
+    assert_eq!(m.bus().mem.read32(count_addr), n_threads);
+    let n_semas = call_sys(
+        &mut m,
+        SyscallId::KernelGetThreadmanIdList,
+        2,
+        list_addr,
+        16,
+        count_addr,
+    );
+    assert_eq!(n_semas, 1);
+    assert_eq!(m.bus().mem.read32(list_addr) as i32, semid);
+
+    // 6. sceCtrlReadBufferPositive yields to VBlank on second call within the same frame
+    let pad_addr = 0x08B8_0800u32;
+    let mut cpu = m.cpu().state().clone();
+    cpu.write_gpr(reg::A0 as u8, pad_addr);
+    cpu.write_gpr(reg::A1 as u8, 1);
+    let cfg = m.config();
+    let act1 = {
+        let bus = m.bus_mut();
+        bus.hle.dispatch_syscall(
+            SyscallId::CtrlReadBufferPositive as u32,
+            &mut cpu,
+            &mut bus.mem,
+            &mut bus.ge,
+            &mut bus.audio,
+            &mut bus.sas,
+            None,
+            false,
+            &cfg,
+        )
+    };
+    assert_eq!(act1, wasmulator_cpu_mips_allegrex::SyscallAction::Continue);
+    assert_eq!(cpu.read_gpr(reg::V0 as u8), 1);
+
+    let act2 = {
+        let bus = m.bus_mut();
+        bus.hle.dispatch_syscall(
+            SyscallId::CtrlReadBufferPositive as u32,
+            &mut cpu,
+            &mut bus.mem,
+            &mut bus.ge,
+            &mut bus.audio,
+            &mut bus.sas,
+            None,
+            false,
+            &cfg,
+        )
+    };
+    assert_eq!(act2, wasmulator_cpu_mips_allegrex::SyscallAction::Yield);
+    // Advance vcount and verify poll_ctrl_read_waiters wakes the thread with fresh buttons!
+    let mut press_x = InputFrame::neutral();
+    press_x.pad_buttons[0] = button_bits::B;
+    m.bus_mut().hle.display.vcount += 1;
+    m.bus_mut()
+        .hle
+        .ctrl
+        .update_from_input(&press_x, 16_683, &cfg);
+    let woke = {
+        let bus = m.bus_mut();
+        bus.hle.poll_ctrl_read_waiters(&mut bus.mem)
+    };
+    assert!(woke);
+    assert_eq!(m.bus().mem.read32(pad_addr + 4), psp_ctrl::CROSS);
+}

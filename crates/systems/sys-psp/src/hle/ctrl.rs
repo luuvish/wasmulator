@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{button_bits, InputFrame};
 
+use crate::bus::PspMemory;
 use crate::profile::PspConfig;
 
 /// PSP `sceCtrl` hardware button bit masks (`SceCtrlData::buttons`).
@@ -72,6 +73,9 @@ pub struct CtrlState {
     pub latch: CtrlLatch,
     pub prev_buttons: u32,
     pub current: CtrlSample,
+    /// VBlank counter of the most recent blocking `sceCtrlReadBuffer*` delivery.
+    #[serde(default)]
+    pub last_read_vcount: Option<u64>,
 }
 
 impl Default for CtrlState {
@@ -90,6 +94,7 @@ impl CtrlState {
             latch: CtrlLatch::default(),
             prev_buttons: 0,
             current: CtrlSample::default(),
+            last_read_vcount: None,
         }
     }
 
@@ -200,6 +205,31 @@ impl CtrlState {
             out.push(s);
         }
         out
+    }
+
+    /// Writes up to `count` (`1..=64`) most recent `SceCtrlData` structs directly to guest RAM
+    /// at `dst_addr` and returns the number of samples written.
+    pub fn write_samples_to_mem(
+        &self,
+        dst_addr: u32,
+        count: usize,
+        positive: bool,
+        mem: &mut PspMemory,
+    ) -> usize {
+        let samples = self.read_samples(count, positive);
+        if dst_addr != 0 {
+            for (i, s) in samples.iter().enumerate() {
+                let base = dst_addr.wrapping_add((i * 16) as u32);
+                mem.write32(base, s.timestamp);
+                mem.write32(base.wrapping_add(4), s.buttons);
+                mem.write8(base.wrapping_add(8), s.lx);
+                mem.write8(base.wrapping_add(9), s.ly);
+                for z in 10..16u32 {
+                    mem.write8(base.wrapping_add(z), 0);
+                }
+            }
+        }
+        samples.len()
     }
 
     /// Returns the active latch, clearing edge accumulators when `clear == true`.

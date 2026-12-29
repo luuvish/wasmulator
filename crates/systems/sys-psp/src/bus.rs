@@ -634,6 +634,9 @@ impl PspBus {
     fn record_edram_cpu_read(&mut self, addr: u32) {
         let phys = addr & 0x1FFF_FFFF;
         if (EDRAM_BASE..EDRAM_BASE + 0x0080_0000).contains(&phys) {
+            if self.ge.edram_sync_dirty {
+                self.ge.flush_sw_to_edram(&mut self.mem);
+            }
             self.mem.edram_cpu_read_addr = Some(phys);
             let _ = self.ge.request_edram_cpu_readback(phys);
         }

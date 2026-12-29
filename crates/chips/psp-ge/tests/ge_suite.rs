@@ -19,10 +19,10 @@ use wasmulator_psp_ge::{
     gu_flags, pack_ge_cmd, pack_psp_gu_attr0, swizzle_16x8, tex_upload_flags, unpack_4444,
     unpack_5551, unpack_5650, unpack_8888, unpack_psp_gu_attr0, unswizzle_16x8,
     DecodedUniformSlot0, FlatGeMemory, GeCallback, GeEvent, GeListStatus, GeMemory, GeState, PspGe,
-    PspGuVertex, SwRasterizer, TexturePixelFormat, VertexFormat,
-    CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK, DEFAULT_MAX_DL_STEPS, PSP_EDRAM_BASE, PSP_SCREEN_HEIGHT,
-    PSP_SCREEN_WIDTH, SHADER_PSP_GU_UNIFORM_SLOT0_BYTES, SHADER_PSP_GU_VERTEX_STRIDE,
-    TEX_FORMAT_RGBA8888, TOPOLOGY_TRIANGLE_LIST,
+    PspGuVertex, SwRasterizer, TextureCache, TexturePixelFormat, VertexFormat,
+    CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK, DEFAULT_MAX_DL_STEPS, MAX_FRAME_BATCHES, PSP_EDRAM_BASE,
+    PSP_SCREEN_HEIGHT, PSP_SCREEN_WIDTH, SHADER_PSP_GU_UNIFORM_SLOT0_BYTES,
+    SHADER_PSP_GU_VERTEX_STRIDE, TEX_FORMAT_RGBA8888, TOPOLOGY_TRIANGLE_LIST,
 };
 use wasmulator_runtime_common::xxhash64;
 
@@ -2131,4 +2131,303 @@ fn double_buffer_backbuffer_swap_and_waitvblank_promote_to_primary() {
     ge.render_software_3d();
     assert_eq!(ge.sw_raster.pixel(10, 10), [0x20, 0x40, 0x80, 255]);
     assert_eq!(ge.sw_raster.pixel(240, 150), [0x20, 0xF0, 0x10, 255]);
+}
+
+#[test]
+fn texture_cache_default_and_post_load_restore_never_panic_on_textured_3d() {
+    // Default TextureCache must have non-zero capacities and never panic on mark_uploaded.
+    let mut default_cache = TextureCache::default();
+    default_cache.mark_uploaded(0x1122_3344_5566_7788);
+    assert!(default_cache.is_uploaded(0x1122_3344_5566_7788));
+
+    let mut mem = FlatGeMemory::new(64 * 1024);
+    let mut ge = PspGe::new();
+
+    // 4×4 PSM8888 texture in Main RAM
+    let tex_addr = RAM_BASE + 0x4000;
+    for i in 0..16u32 {
+        mem.write_u32(tex_addr + i * 4, 0xFF33_88CC);
+    }
+
+    // Textured Through-mode sprite (u16 uv + f32 pos)
+    let vaddr = RAM_BASE + 0x5000;
+    mem.write_u16(vaddr, 0);
+    mem.write_u16(vaddr + 2, 0);
+    mem.write_f32_slice(vaddr + 4, &[10.0, 10.0, 0.0]);
+    mem.write_u16(vaddr + 16, 4);
+    mem.write_u16(vaddr + 18, 4);
+    mem.write_f32_slice(vaddr + 20, &[50.0, 50.0, 0.0]);
+
+    let mut dl = Vec::new();
+    push_fbp(&mut dl, PSP_EDRAM_BASE, 512);
+    push_full_viewport_scissor(&mut dl, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    dl.push(pack_ge_cmd(cmd::TME, 1));
+    dl.push(pack_ge_cmd(cmd::TPSM, TexturePixelFormat::Psm8888 as u32));
+    dl.push(pack_ge_cmd(cmd::TBP0, tex_addr & 0x00FF_FFFF));
+    dl.push(pack_ge_cmd(cmd::TBW0, ((tex_addr >> 8) & 0x00FF_0000) | 4));
+    dl.push(pack_ge_cmd(cmd::TSIZE0, 2 | (2 << 8))); // 4×4
+    dl.push(pack_ge_cmd(cmd::TFUNC, 3 | (1 << 8))); // Replace + tex alpha
+    dl.push(pack_ge_cmd(cmd::VTYPE, (1 << 23) | 2 | (3 << 7)));
+    push_vaddr(&mut dl, vaddr);
+    dl.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+    dl.push(pack_ge_cmd(cmd::END, 0));
+    mem.write_cmd_list(RAM_BASE, &dl);
+
+    ge.begin_frame();
+    assert_eq!(
+        ge.execute_list(&mut mem, RAM_BASE, 0),
+        GeListStatus::Finished
+    );
+    let mut buf1 = GpuCommandBuffer::with_capacity(4096);
+    ge.emit_gpu_commands(&mut buf1);
+    assert!(buf1
+        .iter()
+        .any(|c| c.opcode == GpuCommandOpcode::UploadTexture));
+
+    // Round-trip via postcard (triggers #[serde(skip)] Default on tex_cache) + post_load_restore
+    let bytes = postcard::to_allocvec(&ge).unwrap();
+    let mut restored: PspGe = postcard::from_bytes(&bytes).unwrap();
+    restored.post_load_restore();
+
+    restored.begin_frame();
+    assert_eq!(
+        restored.execute_list(&mut mem, RAM_BASE, 0),
+        GeListStatus::Finished
+    );
+    let mut buf2 = GpuCommandBuffer::with_capacity(4096);
+    restored.emit_gpu_commands(&mut buf2);
+    assert!(buf2
+        .iter()
+        .any(|c| c.opcode == GpuCommandOpcode::UploadTexture));
+    assert_eq!(buf1.as_bytes(), buf2.as_bytes());
+}
+
+#[test]
+fn spotlight_cone_uses_psp_target_to_light_sign_convention() {
+    let mut mem = FlatGeMemory::new(64 * 1024);
+    let mut ge = PspGe::new();
+
+    // Two vertices: v0 at origin (inside spotlight cone), v1 at (5,0,0) (outside cone).
+    // Light 0 at (0, 0, 4) with PSP `sceGuLightSpot` direction (0, 0, +1) pointing from target
+    // toward light, cutoff = 0.85, exponent = 2.0.
+    let vaddr = RAM_BASE + 0x1000;
+    // v0: normal (0,0,1), pos (0,0,0)
+    mem.write_f32_slice(vaddr, &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+    // v1: normal (0,0,1), pos (5,0,0) -> dir = (-0.78, 0, 0.62) -> dot = 0.62 < 0.85
+    mem.write_f32_slice(vaddr + 24, &[0.0, 0.0, 1.0, 5.0, 0.0, 0.0]);
+    // v2: duplicate of v0 to complete triangle
+    mem.write_f32_slice(vaddr + 48, &[0.0, 0.0, 1.0, 0.0, 0.5, 0.0]);
+
+    let mut dl = vec![
+        pack_ge_cmd(cmd::LTE, 1),
+        pack_ge_cmd(cmd::LTE0, 1),
+        pack_ge_cmd(cmd::ALC, 0),
+        pack_ge_cmd(cmd::AMC, 0),
+        pack_ge_cmd(cmd::EMC, 0),
+        pack_ge_cmd(cmd::DMC, 0x00FF_FFFF),
+        // Spot light (type=2 << 8), Diffuse (kind=0)
+        pack_ge_cmd(cmd::LT0, 2 << 8),
+        pack_ge_cmd(cmd::LXP0, encode_ge_float24(0.0)),
+        pack_ge_cmd(cmd::LYP0, encode_ge_float24(0.0)),
+        pack_ge_cmd(cmd::LZP0, encode_ge_float24(4.0)),
+        pack_ge_cmd(cmd::LXD0, encode_ge_float24(0.0)),
+        pack_ge_cmd(cmd::LYD0, encode_ge_float24(0.0)),
+        pack_ge_cmd(cmd::LZD0, encode_ge_float24(1.0)),
+        pack_ge_cmd(cmd::LCA0, encode_ge_float24(1.0)),
+        pack_ge_cmd(cmd::LLA0, encode_ge_float24(0.0)),
+        pack_ge_cmd(cmd::LQA0, encode_ge_float24(0.0)),
+        pack_ge_cmd(cmd::SPOTCUT0, encode_ge_float24(0.85)),
+        pack_ge_cmd(cmd::SPOTEXP0, encode_ge_float24(2.0)),
+        pack_ge_cmd(cmd::DLC0, 0x00FF_8040), // R=0x40, G=0x80, B=0xFF
+        pack_ge_cmd(cmd::VTYPE, (3 << 5) | (3 << 7)),
+    ];
+    push_vaddr(&mut dl, vaddr);
+    dl.push(pack_ge_cmd(cmd::PRIM, (3 << 16) | 3));
+    dl.push(pack_ge_cmd(cmd::END, 0));
+
+    mem.write_cmd_list(RAM_BASE, &dl);
+    assert_eq!(
+        ge.execute_list(&mut mem, RAM_BASE, 0),
+        GeListStatus::Finished
+    );
+
+    let v_in = ge.frame.vertices[0];
+    let v_out = ge.frame.vertices[1];
+    assert!(
+        v_in.color[2] > 0.95,
+        "target vertex inside spotlight cone must be brightly illuminated, got {:?}",
+        v_in.color
+    );
+    assert!(
+        v_out.color[0] < 1e-3 && v_out.color[1] < 1e-3 && v_out.color[2] < 1e-3,
+        "vertex outside spotlight cone must have zero spotlight diffuse, got {:?}",
+        v_out.color
+    );
+}
+
+#[test]
+fn ge_frame_prunes_superseded_clears_and_caps_unbounded_stress_loops() {
+    let mut mem = FlatGeMemory::new(64 * 1024);
+    let mut ge = PspGe::new();
+
+    // Clear sprite + single triangle
+    let clear_vaddr = RAM_BASE + 0x1000;
+    mem.write_u32(clear_vaddr, 0xFF10_2030);
+    mem.write_f32_slice(clear_vaddr + 4, &[0.0, 0.0, 65535.0]);
+    mem.write_u32(clear_vaddr + 16, 0xFF10_2030);
+    mem.write_f32_slice(clear_vaddr + 20, &[480.0, 272.0, 65535.0]);
+
+    let tri_vaddr = RAM_BASE + 0x1100;
+    mem.write_u32(tri_vaddr, 0xFF00_FF00);
+    mem.write_f32_slice(tri_vaddr + 4, &[10.0, 10.0, 0.0]);
+    mem.write_u32(tri_vaddr + 16, 0xFF00_FF00);
+    mem.write_f32_slice(tri_vaddr + 20, &[100.0, 10.0, 0.0]);
+    mem.write_u32(tri_vaddr + 32, 0xFF00_FF00);
+    mem.write_f32_slice(tri_vaddr + 36, &[50.0, 100.0, 0.0]);
+
+    let mut dl_clear = Vec::new();
+    push_fbp(&mut dl_clear, PSP_EDRAM_BASE, 512);
+    push_full_viewport_scissor(&mut dl_clear, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    dl_clear.push(pack_ge_cmd(cmd::VTYPE, (1 << 23) | (7 << 2) | (3 << 7)));
+    dl_clear.push(pack_ge_cmd(cmd::CLEAR, 1 | (1 << 8) | (1 << 9) | (1 << 10)));
+    push_vaddr(&mut dl_clear, clear_vaddr);
+    dl_clear.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+    dl_clear.push(pack_ge_cmd(cmd::CLEAR, 0));
+    push_vaddr(&mut dl_clear, tri_vaddr);
+    dl_clear.push(pack_ge_cmd(cmd::PRIM, (3 << 16) | 3));
+    dl_clear.push(pack_ge_cmd(cmd::END, 0));
+    mem.write_cmd_list(RAM_BASE, &dl_clear);
+
+    // Executing 200 clear+draw lists in one frame without presenting must prune superseded draws.
+    ge.begin_frame();
+    for _ in 0..200 {
+        assert_eq!(
+            ge.execute_list(&mut mem, RAM_BASE, 0),
+            GeListStatus::Finished
+        );
+    }
+    assert_eq!(ge.frame.batches.len(), 1);
+    assert_eq!(ge.frame.pass_clears.len(), 1);
+    assert!(ge.last_step_metrics().est_pixels >= (480 * 272) as u64);
+
+    // Executing > MAX_FRAME_BATCHES draws WITHOUT clearing must cap cleanly without OOM/panic.
+    let mut dl_noclear = vec![pack_ge_cmd(cmd::VTYPE, (1 << 23) | (7 << 2) | (3 << 7))];
+    push_vaddr(&mut dl_noclear, tri_vaddr);
+    dl_noclear.push(pack_ge_cmd(cmd::PRIM, (3 << 16) | 3));
+    dl_noclear.push(pack_ge_cmd(cmd::END, 0));
+    mem.write_cmd_list(RAM_BASE + 0x2000, &dl_noclear);
+
+    ge.begin_frame();
+    for _ in 0..(MAX_FRAME_BATCHES + 64) {
+        assert_eq!(
+            ge.execute_list(&mut mem, RAM_BASE + 0x2000, 0),
+            GeListStatus::Finished
+        );
+    }
+    assert_eq!(ge.frame.batches.len(), MAX_FRAME_BATCHES);
+}
+
+#[test]
+fn edram_color_depth_writeback_and_through_sprite_2to1_high_byte_sampling() {
+    let mut mem = FlatGeMemory::new(64 * 1024);
+    let mut ge = PspGe::new();
+
+    let fbp = PSP_EDRAM_BASE;
+    let zbp = PSP_EDRAM_BASE + 0x0011_0000;
+    // Seed CPU sentinel in EDRAM outside triangle so flush_sw_to_edram preserves it.
+    mem.write_u32(fbp + (5 * 512 + 5) * 4, 0xFFAA_BBCC);
+
+    // Build 256-entry CLUT mapping high byte `idx` -> RGB(idx, idx, idx)
+    let clut_addr = RAM_BASE + 0x3000;
+    for i in 0..256u32 {
+        let rgba = 0xFF00_0000 | (i << 16) | (i << 8) | i;
+        mem.write_u32(clut_addr + i * 4, rgba);
+    }
+
+    // Draw a depth-tested triangle at Z = 0x4005 (high byte = 0x40 = 64, low byte = 0x05 = 5)
+    // in normal (non-reversed) depth mode covering x=[0..64], y=[0..64].
+    let tri_vaddr = RAM_BASE + 0x1000;
+    let z_val = 0x4005 as f32;
+    mem.write_u32(tri_vaddr, 0xFF20_80E0);
+    mem.write_f32_slice(tri_vaddr + 4, &[0.0, 0.0, z_val]);
+    mem.write_u32(tri_vaddr + 16, 0xFF20_80E0);
+    mem.write_f32_slice(tri_vaddr + 20, &[64.0, 0.0, z_val]);
+    mem.write_u32(tri_vaddr + 32, 0xFF20_80E0);
+    mem.write_f32_slice(tri_vaddr + 36, &[0.0, 64.0, z_val]);
+
+    // 2:1 Through-mode nearest sprite sampling odd texels (u=1..129 over x=0..64),
+    // matching PSPSDK `zbufferfog` high-byte depth read!
+    let spr_vaddr = RAM_BASE + 0x1100;
+    mem.write_u16(spr_vaddr, 1);
+    mem.write_u16(spr_vaddr + 2, 0);
+    mem.write_f32_slice(spr_vaddr + 4, &[0.0, 0.0, 0.0]);
+    mem.write_u16(spr_vaddr + 16, 129);
+    mem.write_u16(spr_vaddr + 18, 64);
+    mem.write_f32_slice(spr_vaddr + 20, &[64.0, 64.0, 0.0]);
+
+    let mut dl = Vec::new();
+    push_fbp(&mut dl, fbp, 512);
+    dl.push(pack_ge_cmd(cmd::ZBP, zbp & 0x00FF_FFFF));
+    dl.push(pack_ge_cmd(cmd::ZBW, ((zbp >> 8) & 0x00FF_0000) | 512));
+    push_full_viewport_scissor(&mut dl, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    dl.push(pack_ge_cmd(cmd::ZTE, 1));
+    dl.push(pack_ge_cmd(cmd::ZTEST, 1)); // Always
+    dl.push(pack_ge_cmd(cmd::ZMSK, 0));
+    dl.push(pack_ge_cmd(cmd::TME, 0));
+    dl.push(pack_ge_cmd(cmd::VTYPE, (1 << 23) | (7 << 2) | (3 << 7)));
+    push_vaddr(&mut dl, tri_vaddr);
+    dl.push(pack_ge_cmd(cmd::PRIM, (3 << 16) | 3));
+    dl.push(pack_ge_cmd(cmd::END, 0));
+    mem.write_cmd_list(RAM_BASE, &dl);
+
+    ge.begin_frame();
+    assert_eq!(
+        ge.execute_list(&mut mem, RAM_BASE, 0),
+        GeListStatus::Finished
+    );
+    assert!(ge.edram_sync_dirty);
+    ge.flush_sw_to_edram(&mut mem);
+    assert!(!ge.edram_sync_dirty);
+
+    // Inside triangle (10, 10): color & 16-bit depth written back to EDRAM!
+    assert_eq!(mem.read_u32(fbp + (10 * 512 + 10) * 4), 0xFF20_80E0);
+    let z16 = mem.read_u16(zbp + (10 * 512 + 10) * 2);
+    assert!(
+        (z16 as i32 - 0x4005).abs() <= 2,
+        "expected EDRAM ZBP ~0x4005, got {z16:#06x}"
+    );
+    // Outside triangle (5, 5 -> actually inside x+y<=64; check (200, 200) or write sentinel at (200, 200))
+    // Now run Pass 2 sampling ZBP as T8 texture with 2:1 Through-mode nearest sprite!
+    let mut dl2 = vec![
+        pack_ge_cmd(cmd::ZTE, 0),
+        pack_ge_cmd(cmd::CBP, clut_addr & 0x00FF_FFFF),
+        pack_ge_cmd(cmd::CBPH, (clut_addr >> 8) & 0x00FF_0000),
+        pack_ge_cmd(cmd::CMODE, 3 | (0xFF << 8)), // PSM8888 CLUT
+        pack_ge_cmd(cmd::CLOAD, 32),              // 256 entries
+        pack_ge_cmd(cmd::TME, 1),
+        pack_ge_cmd(cmd::TPSM, TexturePixelFormat::T8 as u32),
+        pack_ge_cmd(cmd::TBP0, zbp & 0x00FF_FFFF),
+        pack_ge_cmd(cmd::TBW0, ((zbp >> 8) & 0x00FF_0000) | 1024),
+        pack_ge_cmd(cmd::TSIZE0, 9 | (9 << 8)), // 512×512
+        pack_ge_cmd(cmd::TFLT, 0),              // Nearest
+        pack_ge_cmd(cmd::TFUNC, 3),             // Replace
+        pack_ge_cmd(cmd::VTYPE, (1 << 23) | 2 | (3 << 7)),
+    ];
+    push_vaddr(&mut dl2, spr_vaddr);
+    dl2.push(pack_ge_cmd(cmd::PRIM, (6 << 16) | 2));
+    dl2.push(pack_ge_cmd(cmd::END, 0));
+    mem.write_cmd_list(RAM_BASE + 0x2000, &dl2);
+
+    assert_eq!(
+        ge.execute_list(&mut mem, RAM_BASE + 0x2000, 0),
+        GeListStatus::Finished
+    );
+    ge.render_software_3d();
+    // Pixel (10, 10) must read the HIGH byte (0x40 = 64), NOT the low byte (0x05 = 5)!
+    let px = ge.sw_raster.pixel(10, 10);
+    assert_eq!(
+        (px[0], px[1], px[2]),
+        (0x40, 0x40, 0x40),
+        "2:1 nearest Through sprite must sample odd high byte 0x40, got {px:?}"
+    );
 }

@@ -5,16 +5,20 @@
 
 use wasmulator_core_api::{GpuCommandBuffer, GpuCommandOpcode};
 
+use crate::dl::GeMemory;
 use crate::emitter::{
     attr_bits, gu_flags, unpack_psp_gu_attr0, BatchTexture, DecodedUniformSlot0, DrawBatch,
     GeFrame, PspGuVertex, VirtualRttTracker, INDEX_FORMAT_U32, SHADER_PSP_GU_UNIFORM_SLOT0_BYTES,
     SHADER_PSP_GU_VERTEX_STRIDE, TOPOLOGY_TRIANGLE_LIST,
 };
 use crate::regs::{
-    BlendOp, ColorTestFunc, CompareFunc, StencilOp, TexFunc, MAX_VIRTUAL_RTTS, PSP_SCREEN_HEIGHT,
+    is_edram_addr, normalize_edram_or_ram_addr, BlendOp, ColorTestFunc, CompareFunc,
+    FrameBufferPixelFormat, GeState, StencilOp, TexFunc, MAX_VIRTUAL_RTTS, PSP_SCREEN_HEIGHT,
     PSP_SCREEN_WIDTH,
 };
-use crate::texture::{DecodedTexture, TextureCache};
+use crate::texture::{
+    unpack_4444, unpack_5551, unpack_5650, unpack_8888, DecodedTexture, TextureCache,
+};
 
 const FB_W: usize = PSP_SCREEN_WIDTH as usize;
 const FB_H: usize = PSP_SCREEN_HEIGHT as usize;
@@ -121,6 +125,205 @@ impl SwRasterizer {
         }
         self.depth.fill(depth);
         self.stencil.fill(stencil);
+    }
+
+    /// Seeds a rasterization target's color buffer from guest EDRAM (`fbp`, `fbw`, `psm`),
+    /// preserving CPU-written EDRAM contents before rasterizing non-cleared GE draws on top.
+    pub fn seed_color_from_mem<M: GeMemory>(
+        &mut self,
+        mem: &M,
+        fbp: u32,
+        fbw: u16,
+        psm: FrameBufferPixelFormat,
+        rt_id: u32,
+        dims_hint: (u16, u16),
+    ) {
+        let fbp_norm = normalize_edram_or_ram_addr(fbp, true);
+        if !is_edram_addr(fbp_norm) {
+            return;
+        }
+        if rt_id >= 1 {
+            self.ensure_rtt(rt_id, dims_hint.0, dims_hint.1);
+        }
+        let target = self.target_buffers_mut(rt_id);
+        let w = target.width;
+        let h = target.height;
+        let stride = (fbw as usize).max(w);
+        let bpp = psm.bytes_per_pixel();
+        let mut row_raw = [0u8; FB_W * 4];
+        let row_bytes = w * bpp;
+
+        for y in 0..h {
+            let src_addr = fbp_norm.wrapping_add((y * stride * bpp) as u32);
+            mem.read_slice(src_addr, &mut row_raw[..row_bytes]);
+            let dst_row = y * w * 4;
+            match psm {
+                FrameBufferPixelFormat::Psm8888 => {
+                    for x in 0..w {
+                        let s = x * 4;
+                        let px = unpack_8888(u32::from_le_bytes([
+                            row_raw[s],
+                            row_raw[s + 1],
+                            row_raw[s + 2],
+                            row_raw[s + 3],
+                        ]));
+                        target.color[dst_row + s..dst_row + s + 4].copy_from_slice(&px);
+                    }
+                }
+                FrameBufferPixelFormat::Psm5650 => {
+                    for x in 0..w {
+                        let s = x * 2;
+                        let px = unpack_5650(u16::from_le_bytes([row_raw[s], row_raw[s + 1]]));
+                        target.color[dst_row + x * 4..dst_row + x * 4 + 4].copy_from_slice(&px);
+                    }
+                }
+                FrameBufferPixelFormat::Psm5551 => {
+                    for x in 0..w {
+                        let s = x * 2;
+                        let px = unpack_5551(u16::from_le_bytes([row_raw[s], row_raw[s + 1]]));
+                        target.color[dst_row + x * 4..dst_row + x * 4 + 4].copy_from_slice(&px);
+                    }
+                }
+                FrameBufferPixelFormat::Psm4444 => {
+                    for x in 0..w {
+                        let s = x * 2;
+                        let px = unpack_4444(u16::from_le_bytes([row_raw[s], row_raw[s + 1]]));
+                        target.color[dst_row + x * 4..dst_row + x * 4 + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes the 16-bit depth buffer of `rt_id` (`0` = primary, `1..=8` = Virtual RTT) back
+    /// into guest EDRAM at `state.resolved_zbp()` using stride `state.zbw`.
+    pub fn writeback_depth_to_mem<M: GeMemory>(&self, mem: &mut M, state: &GeState, rt_id: u32) {
+        let zbp = state.resolved_zbp();
+        if !is_edram_addr(zbp) {
+            return;
+        }
+        let (depth_slice, w, h) = if rt_id >= 1 && (rt_id as usize) <= MAX_VIRTUAL_RTTS {
+            let idx = (rt_id - 1) as usize;
+            let (rw, rh) = self.rtt_dims[idx];
+            if rw == 0 || rh == 0 {
+                return;
+            }
+            (self.rtt_depth[idx].as_slice(), rw as usize, rh as usize)
+        } else {
+            (self.depth.as_slice(), FB_W, FB_H)
+        };
+        if depth_slice.len() < w * h {
+            return;
+        }
+        let stride = (state.zbw as usize).max(w);
+        let (lo, hi) = state.depth_bounds_norm();
+        let reversed = state.is_reversed_depth();
+        let mut row_buf = [0u8; FB_W * 2];
+
+        for y in 0..h {
+            let src_row = y * w;
+            for x in 0..w {
+                let z = depth_slice[src_row + x].clamp(0.0, 1.0);
+                let z_hw_norm = if reversed {
+                    (lo + hi - z).clamp(0.0, 1.0)
+                } else {
+                    z
+                };
+                let z16 = (z_hw_norm * 65535.0).round() as u16;
+                let le = z16.to_le_bytes();
+                row_buf[x * 2] = le[0];
+                row_buf[x * 2 + 1] = le[1];
+            }
+            let dst_addr = zbp.wrapping_add((y * stride * 2) as u32);
+            mem.write_slice(dst_addr, &row_buf[..w * 2]);
+        }
+    }
+
+    /// Writes the rendered color buffer of `rt_id` (`0` = primary, `1..=8` = Virtual RTT) back
+    /// into guest EDRAM at `fbp` using stride `fbw` and pixel storage mode `psm`.
+    pub fn writeback_color_to_mem<M: GeMemory>(
+        &self,
+        mem: &mut M,
+        fbp: u32,
+        fbw: u16,
+        psm: FrameBufferPixelFormat,
+        rt_id: u32,
+    ) {
+        let fbp_norm = normalize_edram_or_ram_addr(fbp, true);
+        if !is_edram_addr(fbp_norm) {
+            return;
+        }
+        let (color_slice, w, h) = if rt_id >= 1 && (rt_id as usize) <= MAX_VIRTUAL_RTTS {
+            let idx = (rt_id - 1) as usize;
+            let (rw, rh) = self.rtt_dims[idx];
+            if rw == 0 || rh == 0 {
+                return;
+            }
+            (self.rtt_color[idx].as_slice(), rw as usize, rh as usize)
+        } else {
+            (self.color.as_slice(), FB_W, FB_H)
+        };
+        if color_slice.len() < w * h * 4 {
+            return;
+        }
+        let stride = (fbw as usize).max(w);
+        let bpp = psm.bytes_per_pixel();
+        let mut row_buf = [0u8; FB_W * 4];
+
+        for y in 0..h {
+            let src_row = y * w * 4;
+            let dst_addr = fbp_norm.wrapping_add((y * stride * bpp) as u32);
+            match psm {
+                FrameBufferPixelFormat::Psm8888 => {
+                    mem.write_slice(dst_addr, &color_slice[src_row..src_row + w * 4]);
+                }
+                FrameBufferPixelFormat::Psm5650 => {
+                    for x in 0..w {
+                        let s = src_row + x * 4;
+                        let r5 = (color_slice[s] >> 3) as u16;
+                        let g6 = (color_slice[s + 1] >> 2) as u16;
+                        let b5 = (color_slice[s + 2] >> 3) as u16;
+                        let v = r5 | (g6 << 5) | (b5 << 11);
+                        let le = v.to_le_bytes();
+                        row_buf[x * 2] = le[0];
+                        row_buf[x * 2 + 1] = le[1];
+                    }
+                    mem.write_slice(dst_addr, &row_buf[..w * 2]);
+                }
+                FrameBufferPixelFormat::Psm5551 => {
+                    for x in 0..w {
+                        let s = src_row + x * 4;
+                        let r5 = (color_slice[s] >> 3) as u16;
+                        let g5 = (color_slice[s + 1] >> 3) as u16;
+                        let b5 = (color_slice[s + 2] >> 3) as u16;
+                        let a1 = if color_slice[s + 3] >= 128 {
+                            0x8000u16
+                        } else {
+                            0
+                        };
+                        let v = r5 | (g5 << 5) | (b5 << 10) | a1;
+                        let le = v.to_le_bytes();
+                        row_buf[x * 2] = le[0];
+                        row_buf[x * 2 + 1] = le[1];
+                    }
+                    mem.write_slice(dst_addr, &row_buf[..w * 2]);
+                }
+                FrameBufferPixelFormat::Psm4444 => {
+                    for x in 0..w {
+                        let s = src_row + x * 4;
+                        let r4 = (color_slice[s] >> 4) as u16;
+                        let g4 = (color_slice[s + 1] >> 4) as u16;
+                        let b4 = (color_slice[s + 2] >> 4) as u16;
+                        let a4 = (color_slice[s + 3] >> 4) as u16;
+                        let v = r4 | (g4 << 4) | (b4 << 8) | (a4 << 12);
+                        let le = v.to_le_bytes();
+                        row_buf[x * 2] = le[0];
+                        row_buf[x * 2 + 1] = le[1];
+                    }
+                    mem.write_slice(dst_addr, &row_buf[..w * 2]);
+                }
+            }
+        }
     }
 
     fn ensure_rtt(&mut self, rtt_id: u32, w: u16, h: u16) {

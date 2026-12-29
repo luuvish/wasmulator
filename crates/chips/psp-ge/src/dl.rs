@@ -7,11 +7,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::emitter::{GeFrame, VirtualRttTracker};
 use crate::regs::{
-    cmd, normalize_edram_or_ram_addr, GeState, PrimType, GE_CALL_STACK_DEPTH, PSP_EDRAM_BASE,
-    PSP_EDRAM_SIZE,
+    cmd, is_edram_addr, normalize_edram_or_ram_addr, GeState, PrimType, GE_CALL_STACK_DEPTH,
+    PSP_EDRAM_BASE, PSP_EDRAM_SIZE,
 };
+use crate::sw_raster::SwRasterizer;
 use crate::texture::{execute_cload, TextureCache};
-use crate::vertex::{evaluate_bbox, execute_bezier, execute_prim, execute_spline};
+use crate::vertex::{evaluate_bbox, execute_bezier, execute_prim, execute_spline, GeDrawMetrics};
+
+/// Work summary produced by one `step_list` invocation for realistic HLE virtual cycle charging.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GeStepMetrics {
+    pub commands: u64,
+    pub vertices: u64,
+    pub triangles: u64,
+    pub est_pixels: u64,
+    pub trx_bytes: u64,
+    pub drew_geometry: bool,
+}
+
+impl GeStepMetrics {
+    #[inline]
+    fn add_draw(&mut self, d: GeDrawMetrics) {
+        self.vertices = self.vertices.saturating_add(d.vertices);
+        self.triangles = self.triangles.saturating_add(d.triangles);
+        self.est_pixels = self.est_pixels.saturating_add(d.est_pixels);
+        if d.vertices > 0 || d.triangles > 0 || d.est_pixels > 0 {
+            self.drew_geometry = true;
+        }
+    }
+}
 
 /// Default safety step cap per `step_list` invocation to prevent infinite guest `JUMP` loops.
 pub const DEFAULT_MAX_DL_STEPS: usize = 1_000_000;
@@ -246,6 +270,8 @@ pub struct DisplayListProcessor {
     events: Vec<GeEvent>,
     #[serde(skip)]
     trx_scratch: Vec<u8>,
+    #[serde(skip)]
+    last_step_metrics: GeStepMetrics,
 }
 
 impl Default for DisplayListProcessor {
@@ -267,7 +293,14 @@ impl DisplayListProcessor {
             commands_executed: 0,
             events: Vec::with_capacity(16),
             trx_scratch: Vec::with_capacity(4096),
+            last_step_metrics: GeStepMetrics::default(),
         }
+    }
+
+    /// Returns work metrics recorded during the most recent `step_list*` call.
+    #[inline]
+    pub const fn last_step_metrics(&self) -> GeStepMetrics {
+        self.last_step_metrics
     }
 
     pub fn reset(&mut self) {
@@ -354,6 +387,36 @@ impl DisplayListProcessor {
         internal_scale: u8,
         max_steps: usize,
     ) -> GeListStatus {
+        self.step_list_with_sw_raster(
+            mem,
+            state,
+            frame,
+            tex_cache,
+            rtt_tracker,
+            None,
+            cb,
+            internal_scale,
+            max_steps,
+        )
+    }
+
+    /// Steps the active display list with an optional [`SwRasterizer`] used for deterministic
+    /// on-demand EDRAM `ZBP` depth-texture readback (e.g. depth-buffer fog) and `TRXKICK`
+    /// EDRAM source sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_list_with_sw_raster<M: GeMemory, C: GeCallback>(
+        &mut self,
+        mem: &mut M,
+        state: &mut GeState,
+        frame: &mut GeFrame,
+        tex_cache: &mut TextureCache,
+        rtt_tracker: &mut VirtualRttTracker,
+        mut sw_raster: Option<&mut SwRasterizer>,
+        cb: &mut C,
+        internal_scale: u8,
+        max_steps: usize,
+    ) -> GeListStatus {
+        self.last_step_metrics = GeStepMetrics::default();
         if self.status != GeListStatus::Running {
             return self.status;
         }
@@ -369,6 +432,7 @@ impl DisplayListProcessor {
             let word = mem.read_u32(cmd_pc);
             self.pc = cmd_pc.wrapping_add(4);
             self.commands_executed = self.commands_executed.wrapping_add(1);
+            self.last_step_metrics.commands = self.last_step_metrics.commands.saturating_add(1);
 
             let op = (word >> 24) as u8;
             let arg = word & 0x00FF_FFFF;
@@ -378,9 +442,24 @@ impl DisplayListProcessor {
 
             match op {
                 cmd::PRIM => {
+                    if state.texture_enable
+                        && !state.clear_mode
+                        && !frame.is_empty()
+                        && state.tbp0_overlaps_zbp()
+                    {
+                        if let Some(sw) = sw_raster.as_deref_mut() {
+                            let z_rt = frame
+                                .batches
+                                .last()
+                                .map(|b| b.render_target_id)
+                                .unwrap_or(0);
+                            sw.render_frame(frame, tex_cache, rtt_tracker);
+                            sw.writeback_depth_to_mem(mem, state, z_rt);
+                        }
+                    }
                     let count = (arg & 0xFFFF) as usize;
                     if let Some(prim) = PrimType::from_u8(((arg >> 16) & 7) as u8) {
-                        execute_prim(
+                        let m = execute_prim(
                             mem,
                             state,
                             prim,
@@ -390,12 +469,13 @@ impl DisplayListProcessor {
                             rtt_tracker,
                             internal_scale,
                         );
+                        self.last_step_metrics.add_draw(m);
                     }
                 }
                 cmd::BEZIER => {
                     let ucount = (arg & 0xFF) as usize;
                     let vcount = ((arg >> 8) & 0xFF) as usize;
-                    execute_bezier(
+                    let m = execute_bezier(
                         mem,
                         state,
                         ucount,
@@ -405,13 +485,14 @@ impl DisplayListProcessor {
                         rtt_tracker,
                         internal_scale,
                     );
+                    self.last_step_metrics.add_draw(m);
                 }
                 cmd::SPLINE => {
                     let ucount = (arg & 0xFF) as usize;
                     let vcount = ((arg >> 8) & 0xFF) as usize;
                     let uedge = ((arg >> 16) & 3) as u8;
                     let vedge = ((arg >> 18) & 3) as u8;
-                    execute_spline(
+                    let m = execute_spline(
                         mem,
                         state,
                         ucount,
@@ -423,6 +504,7 @@ impl DisplayListProcessor {
                         rtt_tracker,
                         internal_scale,
                     );
+                    self.last_step_metrics.add_draw(m);
                 }
                 cmd::BBOX => {
                     let count = (arg & 0xFFFF) as usize;
@@ -527,6 +609,34 @@ impl DisplayListProcessor {
                     // occurs naturally on next textured draw.
                 }
                 cmd::TRXKICK => {
+                    let src_base = normalize_edram_or_ram_addr(state.trx_sbp, true);
+                    if is_edram_addr(src_base) && !frame.is_empty() {
+                        if let Some(sw) = sw_raster.as_deref_mut() {
+                            sw.render_frame(frame, tex_cache, rtt_tracker);
+                            if frame.touches_target(0) {
+                                sw.writeback_color_to_mem(
+                                    mem,
+                                    rtt_tracker.primary_fbp,
+                                    state.fbw,
+                                    state.fb_psm,
+                                    0,
+                                );
+                            }
+                            for slot in rtt_tracker.slots() {
+                                if slot.active && frame.touches_target(slot.id) {
+                                    sw.writeback_color_to_mem(
+                                        mem, slot.fbp, slot.fbw, slot.psm, slot.id,
+                                    );
+                                }
+                            }
+                            let z_rt = frame
+                                .batches
+                                .last()
+                                .map(|b| b.render_target_id)
+                                .unwrap_or(0);
+                            sw.writeback_depth_to_mem(mem, state, z_rt);
+                        }
+                    }
                     self.execute_trxkick(mem, state, rtt_tracker, arg);
                 }
                 _ => {}
@@ -556,6 +666,10 @@ impl DisplayListProcessor {
         let src_stride = (state.trx_sbw as u32).max(w);
         let dst_stride = (state.trx_dbw as u32).max(w);
         let row_bytes = (w * bpp) as usize;
+        self.last_step_metrics.trx_bytes = self
+            .last_step_metrics
+            .trx_bytes
+            .saturating_add((row_bytes as u64).saturating_mul(h as u64));
         self.trx_scratch.resize(row_bytes, 0);
 
         for row in 0..h {
