@@ -283,7 +283,7 @@ fn ppu2d_modes_affine_extended_large_bitmap_windows_and_3d_composite() {
         .write_reg32(0x00, (1 << 30) | (1 << 16) | (1 << 10) | 5); // ExtPal + Mode 5 + BG2
     ppu.engine_a.write_reg16(0x0C, 1 << 8); // bit 7 = 0 (16-bit text affine), screen base 1
     ppu.begin_frame();
-    ppu.render_scanline(0, &mut vram, &cfg, None);
+    ppu.render_scanline(0, &mut vram, &cfg, None, None);
     let p0 = &ppu.engine_a_framebuffer()[0..4];
     assert!(p0[0] == 0 && p0[1] == 0 && p0[2] > 240);
 
@@ -296,7 +296,7 @@ fn ppu2d_modes_affine_extended_large_bitmap_windows_and_3d_composite() {
     ppu.engine_a.write_reg16(0x4A, 0x0000); // WINOUT disables BG2
     ppu.engine_a.write_reg16(0x6C, (2 << 14) | 8); // MASTER_BRIGHT darken 50%
     ppu.begin_frame();
-    ppu.render_scanline(0, &mut vram, &cfg, None);
+    ppu.render_scanline(0, &mut vram, &cfg, None, None);
     let fb = ppu.engine_a_framebuffer();
     // x=2 inside WIN0 -> 50% darkened blue (~124); x=6 outside WIN0 -> black backdrop
     assert!(fb[2 * 4 + 2] > 100 && fb[2 * 4 + 2] < 145);
@@ -309,7 +309,7 @@ fn ppu2d_modes_affine_extended_large_bitmap_windows_and_3d_composite() {
     ppu.engine_a.write_reg32(0x00, (1 << 16) | (1 << 10) | 6); // Mode 6 + BG2
     ppu.engine_a.write_reg16(0x0C, 0); // 512x1024
     ppu.begin_frame();
-    ppu.render_scanline(0, &mut vram, &cfg, None);
+    ppu.render_scanline(0, &mut vram, &cfg, None, None);
     let fb6 = ppu.engine_a_framebuffer();
     assert!(fb6[0] == 0 && fb6[1] > 240 && fb6[2] == 0);
 
@@ -321,7 +321,7 @@ fn ppu2d_modes_affine_extended_large_bitmap_windows_and_3d_composite() {
     let mut line3d = [[0u8; 4]; 256];
     line3d[10] = [0, 0, 62, 15]; // 50% translucent blue 3D pixel
     ppu.begin_frame();
-    ppu.render_scanline(0, &mut vram, &cfg, Some(&line3d));
+    ppu.render_scanline(0, &mut vram, &cfg, Some(&line3d), Some(&line3d));
     let p10 = &ppu.engine_a_framebuffer()[10 * 4..10 * 4 + 4];
     assert!(p10[0] > 100 && p10[0] < 150 && p10[2] > 100 && p10[2] < 150);
 }

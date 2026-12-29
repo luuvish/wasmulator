@@ -1638,6 +1638,24 @@ impl NdsBus {
 
     // ---- ARM9 Memory & I/O Accessors ----
 
+    #[inline(always)]
+    const fn arm9_main_ram_data_cycles(&self) -> u32 {
+        if self.cp15_shadow.dcache_enabled() {
+            1
+        } else {
+            2
+        }
+    }
+
+    #[inline(always)]
+    const fn arm9_main_ram_fetch_cycles(&self) -> u32 {
+        if self.cp15_shadow.icache_enabled() {
+            1
+        } else {
+            2
+        }
+    }
+
     #[inline]
     pub fn arm9_read8(&mut self, addr: u32) -> (u8, u32) {
         if self.track_mem_access {
@@ -1655,7 +1673,10 @@ impl NdsBus {
             return ((w >> ((addr & 3) * 8)) as u8, 1);
         }
         match addr >> 24 {
-            0x02 => (self.main_ram[(addr as usize) & (MAIN_RAM_BYTES - 1)], 2),
+            0x02 => (
+                self.main_ram[(addr as usize) & (MAIN_RAM_BYTES - 1)],
+                self.arm9_main_ram_data_cycles(),
+            ),
             0x03 => {
                 let v = self
                     .map_arm9_sh_wram(addr)
@@ -1694,7 +1715,7 @@ impl NdsBus {
                 let off = (a as usize) & (MAIN_RAM_BYTES - 1);
                 (
                     u16::from_le_bytes([self.main_ram[off], self.main_ram[off + 1]]),
-                    2,
+                    self.arm9_main_ram_data_cycles(),
                 )
             }
             0x03 => {
@@ -1746,7 +1767,10 @@ impl NdsBus {
             return (self.read_bios9_u32(a), 1);
         }
         match a >> 24 {
-            0x02 => (self.read_main_ram_u32(a as usize), 2),
+            0x02 => (
+                self.read_main_ram_u32(a as usize),
+                self.arm9_main_ram_data_cycles(),
+            ),
             0x03 => {
                 let v = self.map_arm9_sh_wram(a).map_or(0, |off| {
                     u32::from_le_bytes([
@@ -1786,7 +1810,7 @@ impl NdsBus {
                 let off = (addr as usize) & (MAIN_RAM_BYTES - 1);
                 self.main_ram[off] = val;
                 self.mark_main_ram_dirty(off >> PAGE_SHIFT, false, true);
-                2
+                self.arm9_main_ram_data_cycles()
             }
             0x03 => {
                 if let Some(off) = self.map_arm9_sh_wram(addr) {
@@ -1831,7 +1855,7 @@ impl NdsBus {
                 self.main_ram[off] = le[0];
                 self.main_ram[off + 1] = le[1];
                 self.mark_main_ram_dirty(off >> PAGE_SHIFT, false, true);
-                2
+                self.arm9_main_ram_data_cycles()
             }
             0x03 => {
                 if let Some(off) = self.map_arm9_sh_wram(a) {
@@ -1882,7 +1906,7 @@ impl NdsBus {
                 let off = (a as usize) & (MAIN_RAM_BYTES - 1);
                 self.main_ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
                 self.mark_main_ram_dirty(off >> PAGE_SHIFT, false, true);
-                2
+                self.arm9_main_ram_data_cycles()
             }
             0x03 => {
                 if let Some(off) = self.map_arm9_sh_wram(a) {
@@ -3893,7 +3917,11 @@ impl BusArm for Arm9BusView<'_> {
         }
         (
             self.bus.arm9_peek32(a),
-            if (a >> 24) == 0x02 { 2 } else { 1 },
+            if (a >> 24) == 0x02 {
+                self.bus.arm9_main_ram_fetch_cycles()
+            } else {
+                1
+            },
         )
     }
 
@@ -3907,7 +3935,7 @@ impl BusArm for Arm9BusView<'_> {
     #[inline(always)]
     fn fetch_cycles(&mut self, addr: u32, _thumb: bool) -> u32 {
         if (addr >> 24) == 0x02 {
-            2
+            self.bus.arm9_main_ram_fetch_cycles()
         } else {
             1
         }
@@ -4375,6 +4403,90 @@ mod tests {
         bus.arm9_write_io32(0x0400_00DC, (1 << 31) | (1 << 26) | (2 << 23) | 4);
         for i in 0..4usize {
             assert_eq!(bus.read_main_ram_u32(0x0022_0000 + i * 4), 0xABCD_1234);
+        }
+    }
+
+    #[test]
+    fn arm9_cp15_icache_dcache_drops_main_ram_cycles_to_one() {
+        let mut bus = NdsBus::new();
+        let addr = 0x0200_0100;
+
+        // Hardware reset state: both CP15 I-Cache and D-Cache disabled -> Main RAM takes 2 cycles.
+        assert!(!bus.cp15_shadow.icache_enabled());
+        assert!(!bus.cp15_shadow.dcache_enabled());
+        assert_eq!(bus.arm9_read8(addr).1, 2);
+        assert_eq!(bus.arm9_read16(addr).1, 2);
+        assert_eq!(bus.arm9_read32(addr).1, 2);
+        assert_eq!(bus.arm9_write8(addr, 0x11), 2);
+        assert_eq!(bus.arm9_write16(addr, 0x2233), 2);
+        assert_eq!(bus.arm9_write32(addr, 0x4455_6677), 2);
+        {
+            let mut view9 = Arm9BusView { bus: &mut bus };
+            assert_eq!(view9.fetch32(addr).1, 2);
+            assert_eq!(view9.fetch16(addr).1, 2);
+            assert_eq!(view9.fetch_cycles(addr, false), 2);
+            assert_eq!(view9.fetch_cycles(addr, true), 2);
+        }
+
+        // Enable ONLY CP15 I-Cache (CR1 bit 12): Main RAM fetches drop to 1, data stays 2.
+        {
+            let mut view9 = Arm9BusView { bus: &mut bus };
+            view9.on_cp15_write(1, 0, 0, 1 << 12);
+            assert!(view9.bus.cp15_shadow.icache_enabled());
+            assert!(!view9.bus.cp15_shadow.dcache_enabled());
+            assert_eq!(view9.fetch32(addr).1, 1);
+            assert_eq!(view9.fetch16(addr).1, 1);
+            assert_eq!(view9.fetch_cycles(addr, false), 1);
+            assert_eq!(view9.fetch_cycles(addr, true), 1);
+        }
+        assert_eq!(bus.arm9_read8(addr).1, 2);
+        assert_eq!(bus.arm9_read16(addr).1, 2);
+        assert_eq!(bus.arm9_read32(addr).1, 2);
+        assert_eq!(bus.arm9_write8(addr, 0xAA), 2);
+        assert_eq!(bus.arm9_write16(addr, 0xBBCC), 2);
+        assert_eq!(bus.arm9_write32(addr, 0xDDEE_FF00), 2);
+
+        // Enable ONLY CP15 D-Cache (CR1 bit 2): Main RAM data drops to 1, fetches stay 2.
+        {
+            let mut view9 = Arm9BusView { bus: &mut bus };
+            view9.on_cp15_write(1, 0, 0, 1 << 2);
+            assert!(!view9.bus.cp15_shadow.icache_enabled());
+            assert!(view9.bus.cp15_shadow.dcache_enabled());
+            assert_eq!(view9.fetch32(addr).1, 2);
+            assert_eq!(view9.fetch16(addr).1, 2);
+            assert_eq!(view9.fetch_cycles(addr, false), 2);
+            assert_eq!(view9.fetch_cycles(addr, true), 2);
+        }
+        assert_eq!(bus.arm9_read8(addr).1, 1);
+        assert_eq!(bus.arm9_read16(addr).1, 1);
+        assert_eq!(bus.arm9_read32(addr).1, 1);
+        assert_eq!(bus.arm9_write8(addr, 0x12), 1);
+        assert_eq!(bus.arm9_write16(addr, 0x3456), 1);
+        assert_eq!(bus.arm9_write32(addr, 0x789A_BCDE), 1);
+
+        // Enable BOTH I-Cache & D-Cache: all ARM9 Main RAM fetches and data accesses take 1 cycle,
+        // while ARM7TDMI Main RAM timing remains 2 cycles.
+        {
+            let mut view9 = Arm9BusView { bus: &mut bus };
+            view9.on_cp15_write(1, 0, 0, (1 << 12) | (1 << 2));
+            assert_eq!(view9.fetch32(addr).1, 1);
+            assert_eq!(view9.fetch16(addr).1, 1);
+            assert_eq!(view9.fetch_cycles(addr, false), 1);
+            assert_eq!(view9.fetch_cycles(addr, true), 1);
+        }
+        assert_eq!(bus.arm9_read8(addr).1, 1);
+        assert_eq!(bus.arm9_read16(addr).1, 1);
+        assert_eq!(bus.arm9_read32(addr).1, 1);
+        assert_eq!(bus.arm9_write8(addr, 0x01), 1);
+        assert_eq!(bus.arm9_write16(addr, 0x0203), 1);
+        assert_eq!(bus.arm9_write32(addr, 0x0405_0607), 1);
+
+        assert_eq!(bus.arm7_read32(addr).1, 2);
+        assert_eq!(bus.arm7_write32(addr, 0x0809_0A0B), 2);
+        {
+            let mut view7 = Arm7BusView { bus: &mut bus };
+            assert_eq!(view7.fetch_cycles(addr, false), 2);
+            assert_eq!(view7.fetch_cycles(addr, true), 2);
         }
     }
 }

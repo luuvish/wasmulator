@@ -346,7 +346,7 @@ impl Ppu2dEngine {
     }
 
     /// Renders a single visible scanline `y` (`0..192`) into `out_rgb666` (`[r6, g6, b6]` per pixel,
-    /// `0..=63`) without heap allocations.
+    /// `0..=63`) without heap allocations, advancing BG2/BG3 affine reference latches once.
     ///
     /// When `line_3d` is `Some` (Engine A with `DISPCNT` bit 3 = BG0 3D), each entry is
     /// `[r6, g6, b6, alpha5]` (`alpha5 == 0` = transparent, `1..=31` = opaque/translucent).
@@ -360,12 +360,23 @@ impl Ppu2dEngine {
         if y >= NDS_SCREEN_HEIGHT {
             return;
         }
+        self.render_lcd_scanline_no_step(y, vram, line_3d, out_rgb666);
+        self.step_affine_refs();
+    }
 
+    /// Renders LCD output (Display Mode 0 Off / Mode 1 Graphics / Mode 2 Direct VRAM / Mode 3
+    /// fallback + `MASTER_BRIGHT`) for scanline `y` (`0..192`) without stepping affine latches.
+    fn render_lcd_scanline_no_step(
+        &self,
+        y: u16,
+        vram: &NdsVram,
+        line_3d: Option<&[[u8; 4]; SCREEN_W]>,
+        out_rgb666: &mut [[u8; 3]; SCREEN_W],
+    ) {
         // Forced blank (bit 7) or Display Mode 0 (Off) -> pure white
         let disp_mode = (self.dispcnt >> 16) & 3;
         if (self.dispcnt & (1 << 7)) != 0 || disp_mode == 0 {
             out_rgb666.fill([63, 63, 63]);
-            self.step_affine_refs();
             return;
         }
 
@@ -384,11 +395,31 @@ impl Ppu2dEngine {
             } else {
                 out_rgb666.fill(self.apply_master_bright([0, 0, 0]));
             }
-            self.step_affine_refs();
             return;
         }
 
         // Normal Graphics Display (Mode 1; Mode 3 FIFO falls back gracefully to Mode 1/backdrop)
+        self.render_graphics_scanline_pre_bright(y, vram, line_3d, out_rgb666);
+        self.apply_master_bright_in_place(out_rgb666);
+    }
+
+    /// Renders the 2D+3D Graphics Screen for scanline `y` (`0..192`) into `out_rgb666`
+    /// **before** `MASTER_BRIGHT`, without stepping BG2/BG3 affine reference latches.
+    ///
+    /// Ignores `DISPCNT` Display Mode (`0`/`1`/`2`/`3`) and forced blank so `DISPCAPCNT`
+    /// Source A (2D+3D Graphics Screen) captures Engine A's live 2D+3D output even while
+    /// `DISPCNT_A` is in Display Mode 2 (Direct VRAM) or Mode 0 (Display Off).
+    pub fn render_graphics_scanline_pre_bright(
+        &self,
+        y: u16,
+        vram: &NdsVram,
+        line_3d: Option<&[[u8; 4]; SCREEN_W]>,
+        out_rgb666: &mut [[u8; 3]; SCREEN_W],
+    ) {
+        if y >= NDS_SCREEN_HEIGHT {
+            return;
+        }
+
         let pal_base = if self.is_sub { 0x400usize } else { 0x000usize };
         let backdrop_raw = vram.read_palette_u16(pal_base);
         let (bd_r, bd_g, bd_b) = rgb555_to_rgb666(backdrop_raw);
@@ -614,10 +645,33 @@ impl Ppu2dEngine {
                 }
             }
 
-            out_rgb666[x] = self.apply_master_bright(rgb);
+            out_rgb666[x] = rgb;
         }
+    }
 
-        self.step_affine_refs();
+    #[inline]
+    fn apply_master_bright_line(&self, src: &[[u8; 3]; SCREEN_W], dst: &mut [[u8; 3]; SCREEN_W]) {
+        let mode = (self.master_bright >> 14) & 3;
+        let factor = (self.master_bright & 0x1F).min(16);
+        if factor == 0 || mode == 0 || mode == 3 {
+            *dst = *src;
+            return;
+        }
+        for x in 0..SCREEN_W {
+            dst[x] = self.apply_master_bright(src[x]);
+        }
+    }
+
+    #[inline]
+    fn apply_master_bright_in_place(&self, line: &mut [[u8; 3]; SCREEN_W]) {
+        let mode = (self.master_bright >> 14) & 3;
+        let factor = (self.master_bright & 0x1F).min(16);
+        if factor == 0 || mode == 0 || mode == 3 {
+            return;
+        }
+        for px in line.iter_mut() {
+            *px = self.apply_master_bright(*px);
+        }
     }
 
     #[inline]
@@ -1430,12 +1484,18 @@ impl NdsPpu2d {
 
     /// Renders scanline `y` (`0..192`) for both Engine A and Engine B and executes software
     /// `DISPCAPCNT` capture into LCDC VRAM Bank `0..=3` when active (zero heap allocs).
+    ///
+    /// - `line_3d_display` feeds Engine A's LCD output (Mode 1 BG0 3D); pass `None` when the
+    ///   host composites live hardware 3D via `WGP1` commands.
+    /// - `line_3d_capture` feeds `DISPCAPCNT` Source A (both 2D+3D Graphics Screen and 3D-only),
+    ///   evaluated **before** `MASTER_BRIGHT` even when `DISPCNT_A` is in Display Mode 0 or 2.
     pub fn render_scanline(
         &mut self,
         y: u16,
         vram: &mut NdsVram,
         cfg: &NdsConfig,
-        line_3d: Option<&[[u8; 4]; SCREEN_W]>,
+        line_3d_display: Option<&[[u8; 4]; SCREEN_W]>,
+        line_3d_capture: Option<&[[u8; 4]; SCREEN_W]>,
     ) {
         if y >= NDS_SCREEN_HEIGHT {
             return;
@@ -1444,12 +1504,59 @@ impl NdsPpu2d {
 
         let mut line_a = [[0u8; 3]; SCREEN_W];
         let mut line_b = [[0u8; 3]; SCREEN_W];
-        self.engine_a.render_scanline(y, vram, line_3d, &mut line_a);
-        self.engine_b.render_scanline(y, vram, None, &mut line_b);
+        let do_capture = self.active_capture.active
+            && y < self.active_capture.height
+            && vram.is_bank_lcdc(self.active_capture.bank as usize);
 
-        // Execute 2D software DISPCAPCNT capture line into target LCDC VRAM bank (0..=3).
-        if self.active_capture.active && y < self.active_capture.height {
-            self.capture_scanline_software(y, vram, &line_a, line_3d);
+        if !do_capture {
+            self.engine_a
+                .render_scanline(y, vram, line_3d_display, &mut line_a);
+            self.engine_b.render_scanline(y, vram, None, &mut line_b);
+        } else {
+            let disp_mode = (self.engine_a.dispcnt >> 16) & 3;
+            let forced_blank = (self.engine_a.dispcnt & (1 << 7)) != 0;
+            let a_lcd_is_graphics = !forced_blank && disp_mode != 0 && disp_mode != 2;
+            let capture_needs_gfx_a =
+                self.active_capture.capture_mode != 1 && !self.active_capture.source_a_3d_only;
+            let bg0_is_3d = (self.engine_a.dispcnt & (1 << 3)) != 0;
+            let same_3d = !bg0_is_3d
+                || match (line_3d_display, line_3d_capture) {
+                    (None, None) => true,
+                    (Some(d), Some(c)) => core::ptr::eq(d, c),
+                    _ => false,
+                };
+
+            // 1. Render LCD output (`line_a` & `line_b`) first so Mode 2 reads existing
+            //    VRAM Bank C/D cleanly without clobbering, and capture Source A uses the
+            //    same pre-step affine coordinates (stepping affine latches exactly once!).
+            let mut cap_line_a = [[0u8; 3]; SCREEN_W];
+            if a_lcd_is_graphics && capture_needs_gfx_a && same_3d {
+                self.engine_a.render_graphics_scanline_pre_bright(
+                    y,
+                    vram,
+                    line_3d_display,
+                    &mut cap_line_a,
+                );
+                self.engine_a
+                    .apply_master_bright_line(&cap_line_a, &mut line_a);
+            } else {
+                self.engine_a
+                    .render_lcd_scanline_no_step(y, vram, line_3d_display, &mut line_a);
+                if capture_needs_gfx_a {
+                    self.engine_a.render_graphics_scanline_pre_bright(
+                        y,
+                        vram,
+                        line_3d_capture,
+                        &mut cap_line_a,
+                    );
+                }
+            }
+            self.engine_a.step_affine_refs();
+            self.engine_b.render_scanline(y, vram, None, &mut line_b);
+
+            // 2. Execute 2D/3D software DISPCAPCNT capture into target LCDC VRAM bank (0..=3)
+            //    from Engine A's pre-MASTER_BRIGHT Graphics Screen & `line_3d_capture`.
+            self.capture_scanline_software(y, vram, &cap_line_a, line_3d_capture);
         }
 
         let row_off = (y as usize) * SCREEN_W * 4;
@@ -1692,7 +1799,7 @@ mod tests {
         assert!(ppu.active_capture.active);
         assert_eq!(ppu.active_capture.bank, 3);
         for y in 0..NDS_SCREEN_HEIGHT {
-            ppu.render_scanline(y, &mut vram, &cfg, None);
+            ppu.render_scanline(y, &mut vram, &cfg, None, None);
         }
         ppu.end_frame();
         // Hardware auto-clears DISPCAPCNT bit 31
@@ -1718,8 +1825,8 @@ mod tests {
         ppu.engine_a
             .write_reg16(0x0C, (1 << 14) | (1 << 8) | (1 << 7) | (1 << 2)); // 256x256 direct RGB555
         ppu.begin_frame();
-        ppu.render_scanline(0, &mut vram, &cfg, None);
-        ppu.render_scanline(1, &mut vram, &cfg, None);
+        ppu.render_scanline(0, &mut vram, &cfg, None, None);
+        ppu.render_scanline(1, &mut vram, &cfg, None, None);
         let p21 = &ppu.engine_a_framebuffer()[(256 + 2) * 4..(256 + 2) * 4 + 4];
         assert!(p21[0] == 0 && p21[1] > 240 && p21[2] == 0);
 
@@ -1742,5 +1849,101 @@ mod tests {
         decoded.ensure_buffers();
         assert_eq!(decoded.powcnt1, ppu.powcnt1);
         assert_eq!(decoded.engine_a.dispcnt, ppu.engine_a.dispcnt);
+    }
+
+    #[test]
+    fn dispcapcnt_mode2_mode0_mode1_pre_master_bright_and_single_affine_step() {
+        let mut vram = NdsVram::new();
+        let mut ppu = NdsPpu2d::new();
+        let cfg = NdsConfig::default();
+
+        // Bank D -> LCDC, pre-populated on scanline 0 with bright green (0x83E0).
+        vram.write_vramcnt(bank::D, 0x80);
+        for x in 0..SCREEN_W {
+            let off = x * 2;
+            vram.bank_slice_mut(bank::D)[off..off + 2].copy_from_slice(&0x83E0u16.to_le_bytes());
+        }
+
+        // Engine A backdrop = bright blue (0x7C00); 3D scanline has opaque red at x=10.
+        vram.write_palette_u16(0x000, 0x7C00);
+        let mut line3d = [[0u8; 4]; SCREEN_W];
+        line3d[10] = [62, 0, 0, 31];
+
+        // Configure BG2 affine deltas (pb=0x40, pd=0x120) and 50% darken MASTER_BRIGHT.
+        ppu.engine_a.write_reg16(0x22, 0x0040); // BG2PB
+        ppu.engine_a.write_reg16(0x26, 0x0120); // BG2PD
+        ppu.engine_a.write_reg32(0x28, 0x0000_0000); // BG2X
+        ppu.engine_a.write_reg32(0x2C, 0x0000_0000); // BG2Y
+        ppu.engine_a.write_reg16(0x6C, (2 << 14) | 8); // MASTER_BRIGHT darken 50%
+
+        // 1. Display Mode 2 (Direct VRAM Bank D) + BG0_3D + DISPCAPCNT Source A (2D+3D) -> Bank D
+        //    with line_3d_display=None (Web path) and line_3d_capture=Some(&line3d).
+        ppu.engine_a
+            .write_reg32(0x00, (3 << 18) | (2 << 16) | (1 << 8) | (1 << 3));
+        assert!(!ppu.engine_a_bg0_3d_active());
+        ppu.dispcapcnt = (1 << 31) | (2 << 29) | (3 << 20) | (3 << 16) | 16; // Mode 2 blend EVA=16, EVB=0
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, Some(&line3d));
+
+        // LCD output must have read pre-existing green Bank D (darkened 50% by MASTER_BRIGHT)
+        // BEFORE capture overwrote Bank D!
+        let fb_a = ppu.engine_a_framebuffer();
+        assert!(fb_a[0] == 0 && fb_a[1] > 100 && fb_a[1] < 145 && fb_a[2] == 0);
+        assert!(fb_a[10 * 4] == 0 && fb_a[10 * 4 + 1] > 100 && fb_a[10 * 4 + 1] < 145);
+
+        // Bank D must now contain full-brightness PRE-MASTER_BRIGHT 2D+3D Graphics Screen:
+        // x=0 -> blue backdrop (0xFC00), x=10 -> red 3D pixel (0x801F)!
+        let bank_d = vram.bank_slice(bank::D);
+        assert_eq!(u16::from_le_bytes([bank_d[0], bank_d[1]]), 0xFC00);
+        assert_eq!(u16::from_le_bytes([bank_d[20], bank_d[21]]), 0x801F);
+
+        // Affine reference latches must have stepped EXACTLY ONCE (not twice)!
+        assert_eq!(ppu.engine_a.affine[0].ref_x, 0x0040);
+        assert_eq!(ppu.engine_a.affine[0].ref_y, 0x0120);
+
+        // 2. Display Mode 0 (Display Off) + DISPCAPCNT Source A (2D+3D) -> Bank D:
+        //    LCD outputs white, Bank D captures pre-MASTER_BRIGHT 2D+3D, affine steps once.
+        vram.bank_slice_mut(bank::D)[0..40].fill(0);
+        ppu.engine_a.write_reg32(0x00, (1 << 8) | (1 << 3)); // disp_mode = 0
+        assert!(!ppu.engine_a_bg0_3d_active());
+        ppu.dispcapcnt = (1 << 31) | (3 << 20) | (3 << 16);
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, Some(&line3d));
+
+        let fb_a = ppu.engine_a_framebuffer();
+        assert_eq!(&fb_a[0..4], &[255, 255, 255, 255]);
+        let bank_d = vram.bank_slice(bank::D);
+        assert_eq!(u16::from_le_bytes([bank_d[0], bank_d[1]]), 0xFC00);
+        assert_eq!(u16::from_le_bytes([bank_d[20], bank_d[21]]), 0x801F);
+        assert_eq!(ppu.engine_a.affine[0].ref_x, 0x0040);
+        assert_eq!(ppu.engine_a.affine[0].ref_y, 0x0120);
+
+        // 3. Display Mode 1 + MASTER_BRIGHT darken 50%:
+        //    (a) CLI single-pass (`Some(&line3d), Some(&line3d)`): LCD gets darkened red at x=10,
+        //        Bank D captures full-brightness pre-MASTER_BRIGHT red (0x801F), affine steps once.
+        ppu.engine_a
+            .write_reg32(0x00, (1 << 16) | (1 << 8) | (1 << 3));
+        assert!(ppu.engine_a_bg0_3d_active());
+        ppu.dispcapcnt = (1 << 31) | (3 << 20) | (3 << 16);
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, Some(&line3d), Some(&line3d));
+        let p10_cli = &ppu.engine_a_framebuffer()[10 * 4..10 * 4 + 4];
+        assert!(p10_cli[0] > 100 && p10_cli[0] < 145 && p10_cli[2] == 0);
+        let bank_d = vram.bank_slice(bank::D);
+        assert_eq!(u16::from_le_bytes([bank_d[20], bank_d[21]]), 0x801F);
+        assert_eq!(ppu.engine_a.affine[0].ref_x, 0x0040);
+        assert_eq!(ppu.engine_a.affine[0].ref_y, 0x0120);
+
+        //    (b) Web dual-pass (`None, Some(&line3d)`): LCD gets darkened 2D backdrop (blue) at x=10
+        //        so HW 3D overlay stays clean, while Bank D captures full pre-MASTER_BRIGHT red (0x801F).
+        vram.bank_slice_mut(bank::D)[0..40].fill(0);
+        ppu.begin_frame();
+        ppu.render_scanline(0, &mut vram, &cfg, None, Some(&line3d));
+        let p10_web = &ppu.engine_a_framebuffer()[10 * 4..10 * 4 + 4];
+        assert!(p10_web[0] == 0 && p10_web[2] > 100 && p10_web[2] < 145);
+        let bank_d = vram.bank_slice(bank::D);
+        assert_eq!(u16::from_le_bytes([bank_d[20], bank_d[21]]), 0x801F);
+        assert_eq!(ppu.engine_a.affine[0].ref_x, 0x0040);
+        assert_eq!(ppu.engine_a.affine[0].ref_y, 0x0120);
     }
 }

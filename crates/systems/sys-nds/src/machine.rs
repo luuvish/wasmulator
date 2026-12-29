@@ -741,6 +741,23 @@ impl NdsMachine {
         (executed_arm7, approx_instrs)
     }
 
+    /// Latches scanline-0 PPU/capture state once per frame and rasterizes software 3D when
+    /// needed for headless display or `DISPCAPCNT` VRAM capture (both CLI and Web!).
+    #[inline]
+    fn begin_frame_if_needed(&mut self, present_video: bool, use_sw_3d: bool) {
+        if self.bus.scanline == 0 && !self.bus.frame_begun {
+            self.bus.ppu2d.begin_frame();
+            self.bus.frame_begun = true;
+            let bg0_is_3d = (self.bus.ppu2d.engine_a.dispcnt & (1 << 3)) != 0;
+            let cap = self.bus.ppu2d.active_capture;
+            let need_display_3d = use_sw_3d && present_video && bg0_is_3d;
+            let need_capture_3d = cap.active && (bg0_is_3d || cap.source_a_3d_only);
+            if need_display_3d || need_capture_3d {
+                self.bus.gx3d.render_software_3d(&self.bus.vram);
+            }
+        }
+    }
+
     /// Triggers HBlank start at dot 256 (`line_arm7_cycle == 1536`): renders visible scanline
     /// (2D Engine A + Engine B + optional software 3D composite), runs HBlank DMA, raises HBlank IRQs.
     fn on_hblank_start(&mut self, present_video: bool, use_sw_3d: bool) {
@@ -748,18 +765,24 @@ impl NdsMachine {
         let y = self.bus.scanline;
 
         if y < NDS_VISIBLE_SCANLINES {
-            if present_video || self.bus.ppu2d.active_capture.active {
+            let cap = self.bus.ppu2d.active_capture;
+            if present_video || cap.active {
                 let bg0_is_3d = (self.bus.ppu2d.engine_a.dispcnt & (1 << 3)) != 0;
-                let line_3d = if use_sw_3d && bg0_is_3d {
-                    self.bus.gx3d.software_scanline(y).copied()
+                let need_display_3d = use_sw_3d && bg0_is_3d;
+                let need_capture_3d = cap.active && (bg0_is_3d || cap.source_a_3d_only);
+                let line_3d = if need_display_3d || need_capture_3d {
+                    self.bus.gx3d.software_scanline(y)
                 } else {
                     None
                 };
+                let line_3d_display = if need_display_3d { line_3d } else { None };
+                let line_3d_capture = if need_capture_3d { line_3d } else { None };
                 self.bus.ppu2d.render_scanline(
                     y,
                     &mut self.bus.vram,
                     &self.config,
-                    line_3d.as_ref(),
+                    line_3d_display,
+                    line_3d_capture,
                 );
             } else {
                 self.bus.ppu2d.step_affine_only();
@@ -962,17 +985,7 @@ impl Machine for NdsMachine {
 
         // Run scanlines until frame boundary (`scanline` wraps 262 -> 0).
         while !self.bus.frame_complete {
-            if self.bus.scanline == 0 && !self.bus.frame_begun {
-                self.bus.ppu2d.begin_frame();
-                self.bus.frame_begun = true;
-                // Render software 3D composite once at frame start when headless / no GPU sink.
-                if use_sw_3d
-                    && (ctx.present_video || self.bus.ppu2d.active_capture.active)
-                    && (self.bus.ppu2d.engine_a.dispcnt & (1 << 3)) != 0
-                {
-                    self.bus.gx3d.render_software_3d(&self.bus.vram);
-                }
-            }
+            self.begin_frame_if_needed(ctx.present_video, use_sw_3d);
 
             // Phase 1: Active Display (`line_arm7_cycle` 0 -> 1536)
             if self.bus.line_arm7_cycle < ACTIVE_ARM7_CYCLES {
@@ -1031,16 +1044,7 @@ impl Machine for NdsMachine {
         let mut hit_bp = None;
 
         while cycles < max_cycles {
-            if self.bus.scanline == 0 && !self.bus.frame_begun {
-                self.bus.ppu2d.begin_frame();
-                self.bus.frame_begun = true;
-                if use_sw_3d
-                    && (ctx.present_video || self.bus.ppu2d.active_capture.active)
-                    && (self.bus.ppu2d.engine_a.dispcnt & (1 << 3)) != 0
-                {
-                    self.bus.gx3d.render_software_3d(&self.bus.vram);
-                }
-            }
+            self.begin_frame_if_needed(ctx.present_video, use_sw_3d);
 
             if !has_bp {
                 let target_end = if self.bus.line_arm7_cycle < ACTIVE_ARM7_CYCLES {
@@ -1147,10 +1151,8 @@ impl Machine for NdsMachine {
         self.flush_smc_invalidations();
         self.sync_cpu_interrupts_and_intrwait();
 
-        if self.bus.scanline == 0 && !self.bus.frame_begun {
-            self.bus.ppu2d.begin_frame();
-            self.bus.frame_begun = true;
-        }
+        let use_sw_3d = ctx.gpu_commands.is_none();
+        self.begin_frame_if_needed(ctx.present_video, use_sw_3d);
 
         if let Some(p) = probe {
             let snap = {
@@ -1221,7 +1223,6 @@ impl Machine for NdsMachine {
             .wrapping_add(u64::from(arm7_step));
         self.bus.line_arm7_cycle = self.bus.line_arm7_cycle.saturating_add(arm7_step);
 
-        let use_sw_3d = ctx.gpu_commands.is_none();
         let mut frame_completed = false;
         if !self.bus.in_hblank && self.bus.line_arm7_cycle >= ACTIVE_ARM7_CYCLES {
             self.on_hblank_start(ctx.present_video, use_sw_3d);

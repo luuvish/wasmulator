@@ -1885,3 +1885,196 @@ fn regression_cart_dma_ahb_itcm_protection_spi_auto_and_powcnt1_3d_target() {
         assert_eq!(stats_off.gpu_command_bytes, 0);
     }
 }
+
+#[test]
+fn regression_dispcapcnt_mode2_source_a_2d_3d_cli_and_web() {
+    let arm9_base = 0x0200_0000;
+    let arm7_base = 0x0238_0000;
+
+    // Clean-room dual-screen 3D pattern (Dragon Quest IV/V/VI):
+    // - VRAM Bank D mapped to LCDC (`0x80`) and pre-filled with green (`0x83E0`).
+    // - Engine A backdrop = blue (`0x7C00`), MASTER_BRIGHT_A = 50% darken (`(2<<14)|8`),
+    //   DISPCNT_A = Mode 2 reading Bank D + BG0 + BG0_3D (`0x000E_0108`).
+    // - DISPCAPCNT = Active | Blend(EVA=16, EVB=0) | 256x192 | Bank D | Source A 2D+3D (`0xC033_0010`).
+    // - GX3D submits a centered red triangle covering (128, 96) with transparent clear color.
+    let mut a9 = ArmAsm::new(arm9_base);
+
+    // Map VRAM Bank D -> LCDC (`0x80`, ARM9 LCDC address `0x0686_0000`)
+    a9.ldr_lit(0, 0x0400_0240);
+    a9.mov_imm(1, 0x80);
+    a9.str8(1, 0, 3); // VRAMCNT_D = 0x80
+
+    // Pre-fill Bank D pixel (0, 0) and (128, 96) with bright green (`0x83E0`)
+    a9.ldr_lit(0, 0x0686_0000);
+    a9.ldr_lit(1, 0x83E0);
+    a9.str16(1, 0, 0); // (0, 0)
+    a9.ldr_lit(0, 0x0686_0000 + (96 * 256 + 128) * 2);
+    a9.str16(1, 0, 0); // (128, 96)
+
+    // Engine A backdrop = bright blue (`0x7C00`), MASTER_BRIGHT_A = 50% darken (`0x8008`)
+    a9.ldr_lit(0, 0x0500_0000);
+    a9.ldr_lit(1, 0x7C00);
+    a9.str16(1, 0, 0);
+    a9.ldr_lit(0, 0x0400_0000);
+    a9.ldr_lit(1, 0x000E_0108); // Mode 2 (Bank D) | BG0 | BG0_3D
+    a9.str32(1, 0, 0);
+    a9.ldr_lit(1, (2 << 14) | 8);
+    a9.str16(1, 0, 0x6C); // MASTER_BRIGHT_A = 50% darken
+
+    // DISPCAPCNT: Active | Mode 2 (Blend) | 256x192 | Bank D | Source A 2D+3D | EVA=16, EVB=0
+    a9.ldr_lit(1, 0xC033_0010);
+    a9.str32(1, 0, 0x64);
+
+    // GX 3D setup + centered red triangle + SWAP_BUFFERS
+    a9.mov_imm(1, 0x09);
+    a9.str16(1, 0, 0x60); // DISP3DCNT
+    a9.ldr_lit(0, 0x0400_0350);
+    a9.mov_imm(1, 0);
+    a9.str32(1, 0, 0); // CLEAR_COLOR alpha=0
+    a9.ldr_lit(1, 0x7FFF);
+    a9.str16(1, 0, 4); // CLEAR_DEPTH
+
+    a9.ldr_lit(4, 0x0400_0400);
+    a9.mov_imm(1, 0);
+    a9.str32(1, 4, 0x10 << 2); // MTX_MODE = Projection
+    a9.str32(1, 4, 0x15 << 2); // MTX_IDENTITY
+    a9.mov_imm(1, 2);
+    a9.str32(1, 4, 0x10 << 2); // MTX_MODE = Pos+Vec
+    a9.str32(1, 4, 0x15 << 2); // MTX_IDENTITY
+    a9.ldr_lit(1, (191 << 24) | (255 << 16));
+    a9.str32(1, 4, 0x60 << 2); // VIEWPORT 0,0..255,191
+    a9.ldr_lit(1, (31 << 16) | (3 << 6)); // POLYGON_ATTR: alpha=31, front+back
+    a9.str32(1, 4, 0x29 << 2);
+    a9.mov_imm(1, 0);
+    a9.str32(1, 4, 0x2A << 2); // TEXIMAGE_PARAM = untextured
+
+    a9.mov_imm(1, 0);
+    a9.str32(1, 4, 0x40 << 2); // BEGIN_VTXS (Triangles)
+    a9.mov_imm(1, 0x1F); // COLOR = pure red
+    a9.str32(1, 4, 0x20 << 2);
+    a9.ldr_lit(
+        1,
+        ((-2048i16 as u16) as u32) | (((-2048i16 as u16) as u32) << 16),
+    );
+    a9.str32(1, 4, 0x23 << 2);
+    a9.mov_imm(2, 0);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.ldr_lit(
+        1,
+        ((2048i16 as u16) as u32) | (((-2048i16 as u16) as u32) << 16),
+    );
+    a9.str32(1, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.ldr_lit(1, ((2048i16 as u16) as u32) << 16);
+    a9.str32(1, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x23 << 2);
+    a9.str32(2, 4, 0x41 << 2); // END_VTXS
+    a9.mov_imm(1, 2);
+    a9.str32(1, 4, 0x50 << 2); // SWAP_BUFFERS
+
+    let h9 = a9.pc();
+    a9.swi(0x06);
+    a9.b(h9);
+
+    let mut a7 = ArmAsm::new(arm7_base);
+    let h7 = a7.pc();
+    a7.swi(0x06);
+    a7.b(h7);
+
+    let rom = build_nds_rom(
+        "MODE2_CAP",
+        arm9_base,
+        &a9.finish(),
+        arm7_base,
+        &a7.finish(),
+    );
+    let center_px = 96 * 256 + 128;
+
+    for use_gpu_commands in [false, true] {
+        let mut machine = NdsMachine::new();
+        machine.load_rom_bytes(rom.clone()).unwrap();
+
+        let mut fb = OwnedFramebuffer::new_dual((256, 192), (256, 192));
+        let mut audio = NullAudioSink::default();
+        let mut gpu = GpuCommandBuffer::with_capacity(8192);
+        let input = InputFrame::neutral();
+
+        // Frame 0: ARM9 configures Mode 2, Bank D green, DISPCAPCNT, and commits 3D SWAP_BUFFERS.
+        // Frame 1: latches DISPCAPCNT at scanline 0, displays existing green Bank D on Mode 2 LCD,
+        //          and captures pre-MASTER_BRIGHT 2D+3D (blue backdrop + red 3D triangle) into Bank D!
+        for frame_idx in 0..2 {
+            fb.begin_frame();
+            gpu.clear();
+            let stats = if use_gpu_commands {
+                let mut ctx =
+                    FrameContext::new(&input, &mut fb, &mut audio).with_gpu_commands(&mut gpu);
+                machine.run_frame(&mut ctx).unwrap()
+            } else {
+                let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+                machine.run_frame(&mut ctx).unwrap()
+            };
+
+            if use_gpu_commands {
+                // Mode 2 keeps engine_a_bg0_3d_active() == false so Web clears live 3D overlay!
+                assert!(
+                    gpu.is_empty(),
+                    "frame {frame_idx}: Mode 2 must emit empty GpuCommandBuffer on Web"
+                );
+                assert_eq!(stats.gpu_command_bytes, 0);
+            }
+        }
+
+        // Frame 1 LCD output must have read pre-existing green Bank D (50% darkened by MASTER_BRIGHT)
+        // cleanly BEFORE DISPCAPCNT overwrote Bank D!
+        let top_f1 = fb.presented_pixels(0).unwrap();
+        assert!(
+            top_f1[0] == 0 && top_f1[1] > 100 && top_f1[1] < 145 && top_f1[2] == 0,
+            "use_gpu={use_gpu_commands}: expected darkened green at (0,0), got {:?}",
+            &top_f1[0..4]
+        );
+        let f1_center = &top_f1[center_px * 4..center_px * 4 + 4];
+        assert!(
+            f1_center[0] == 0 && f1_center[1] > 100 && f1_center[1] < 145 && f1_center[2] == 0,
+            "use_gpu={use_gpu_commands}: expected darkened green at center, got {f1_center:?}"
+        );
+
+        // VRAM Bank D must now contain full-brightness PRE-MASTER_BRIGHT 2D+3D capture:
+        // (0, 0) = blue 2D backdrop (`0xFC00`), (128, 96) = red 3D triangle (`0x801F`)!
+        let bank_d = machine.bus().vram.bank_slice(3);
+        let cap_corner = u16::from_le_bytes([bank_d[0], bank_d[1]]);
+        let cap_center = u16::from_le_bytes([bank_d[center_px * 2], bank_d[center_px * 2 + 1]]);
+        assert_eq!(
+            cap_corner, 0xFC00,
+            "use_gpu={use_gpu_commands}: expected pre-MASTER_BRIGHT blue backdrop in Bank D (0,0)"
+        );
+        assert_eq!(
+            cap_center, 0x801F,
+            "use_gpu={use_gpu_commands}: expected pre-MASTER_BRIGHT red 3D triangle in Bank D (128,96)"
+        );
+
+        // Frame 2: Mode 2 LCD now displays the newly captured Bank D frame (darkened 50% by MASTER_BRIGHT):
+        // (0, 0) = darkened blue, (128, 96) = darkened red!
+        fb.begin_frame();
+        gpu.clear();
+        if use_gpu_commands {
+            let mut ctx =
+                FrameContext::new(&input, &mut fb, &mut audio).with_gpu_commands(&mut gpu);
+            machine.run_frame(&mut ctx).unwrap();
+            assert!(gpu.is_empty());
+        } else {
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            machine.run_frame(&mut ctx).unwrap();
+        }
+        let top_f2 = fb.presented_pixels(0).unwrap();
+        assert!(
+            top_f2[0] == 0 && top_f2[1] == 0 && top_f2[2] > 100 && top_f2[2] < 145,
+            "use_gpu={use_gpu_commands}: expected darkened captured blue at (0,0), got {:?}",
+            &top_f2[0..4]
+        );
+        let f2_center = &top_f2[center_px * 4..center_px * 4 + 4];
+        assert!(
+            f2_center[0] > 100 && f2_center[0] < 145 && f2_center[1] == 0 && f2_center[2] == 0,
+            "use_gpu={use_gpu_commands}: expected darkened captured red 3D at center, got {f2_center:?}"
+        );
+    }
+}
