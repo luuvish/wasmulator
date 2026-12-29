@@ -262,3 +262,29 @@ pub const fn mul_booth_cycles_unsigned(rs: u32) -> u32 {
         4
     }
 }
+
+/// ARM9E-S (ARMv5TE) 32×16 early-terminated multiplier internal cycles (`1` or `2`)
+/// for signed `Rs` (`MUL`, `MLA`, `SMULL`, `SMLAL`, Thumb `MUL`).
+///
+/// Returns `1` when `Rs` fits in signed 16-bit (`-32768..=32767`), else `2`.
+#[inline]
+pub const fn mul_arm9e_cycles_signed(rs: u32) -> u32 {
+    if (rs & 0xFFFF_8000) == 0 || (rs & 0xFFFF_8000) == 0xFFFF_8000 {
+        1
+    } else {
+        2
+    }
+}
+
+/// ARM9E-S (ARMv5TE) 32×16 early-terminated multiplier internal cycles (`1` or `2`)
+/// for unsigned `Rs` (`UMULL`, `UMLAL`).
+///
+/// Returns `1` when `Rs` fits in unsigned 16-bit (`0..=65535`), else `2`.
+#[inline]
+pub const fn mul_arm9e_cycles_unsigned(rs: u32) -> u32 {
+    if (rs & 0xFFFF_0000) == 0 {
+        1
+    } else {
+        2
+    }
+}

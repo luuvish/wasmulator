@@ -3122,7 +3122,7 @@ fn bus_should_yield_breaks_mid_block_and_mid_quantum() {
             0x3000,
             &[
                 0x3001, // 0x3000: ADD R0, #1 (1 cyc)
-                0x8018, // 0x3002: STRH R0, [R3, #0] (2 cyc -> yields!)
+                0x8018, // 0x3002: STRH R0, [R3, #0] (1 cyc on ARM946E-S -> yields!)
                 0x3101, // 0x3004: ADD R1, #1 (1 cyc)
                 0x3201, // 0x3006: ADD R2, #1 (1 cyc)
                 0xE7FA, // 0x3008: B 0x3000 (3 cyc)
@@ -3143,8 +3143,8 @@ fn bus_should_yield_breaks_mid_block_and_mid_quantum() {
 
         let ci1 = cpu_i.step_block(&mut bus_i, 64);
         let cc1 = cpu_c.step_block(&mut bus_c, 64);
-        assert_eq!(ci1, 3);
-        assert_eq!(cc1, 3);
+        assert_eq!(ci1, 2);
+        assert_eq!(cc1, 2);
         assert_eq!(cpu_i.pc(), 0x3004);
         assert_eq!(cpu_i.reg(0), 1);
         assert_eq!(cpu_i.reg(1), 0);
@@ -3160,8 +3160,8 @@ fn bus_should_yield_breaks_mid_block_and_mid_quantum() {
         bus_c.yield_pending = false;
         let ci2 = cpu_i.step_block(&mut bus_i, 64);
         let cc2 = cpu_c.step_block(&mut bus_c, 64);
-        assert_eq!(ci2, 8);
-        assert_eq!(cc2, 8);
+        assert_eq!(ci2, 7);
+        assert_eq!(cc2, 7);
         assert_eq!(cpu_i.pc(), 0x3004);
         assert_eq!(cpu_i.reg(0), 2);
         assert_eq!(cpu_i.reg(1), 1);
@@ -3257,5 +3257,428 @@ fn bus_should_yield_breaks_mid_block_and_mid_quantum() {
         assert_eq!(cpu.reg(0), 1);
         assert_eq!(cpu.reg(1), 0);
         assert!(bus.yield_pending);
+    }
+}
+
+// ============================================================================
+// 13. ARM946E-S (ArmV5TE) Harvard 5-Stage Load/Store & 32x16 MAC Timing vs
+//     ARM7TDMI (ArmV4T) Von Neumann & 32x8 Booth Timing
+// ============================================================================
+
+#[test]
+fn arm946es_harvard_load_store_and_32x16_mac_timing_vs_arm7tdmi() {
+    #[derive(Clone)]
+    struct SplitWaitBus {
+        inner: TestBus,
+        wait_fetch: u32,
+    }
+
+    impl SplitWaitBus {
+        fn new(wait_fetch: u32, wait_read: u32, wait_write: u32) -> Self {
+            let mut inner = TestBus::new();
+            inner.wait_read = wait_read;
+            inner.wait_write = wait_write;
+            Self { inner, wait_fetch }
+        }
+    }
+
+    impl BusArm for SplitWaitBus {
+        fn read8(&mut self, addr: u32) -> (u8, u32) {
+            self.inner.read8(addr)
+        }
+        fn read16(&mut self, addr: u32) -> (u16, u32) {
+            self.inner.read16(addr)
+        }
+        fn read32(&mut self, addr: u32) -> (u32, u32) {
+            self.inner.read32(addr)
+        }
+        fn write8(&mut self, addr: u32, val: u8) -> u32 {
+            self.inner.write8(addr, val)
+        }
+        fn write16(&mut self, addr: u32, val: u16) -> u32 {
+            self.inner.write16(addr, val)
+        }
+        fn write32(&mut self, addr: u32, val: u32) -> u32 {
+            self.inner.write32(addr, val)
+        }
+        fn peek32(&self, addr: u32) -> u32 {
+            self.inner.peek32(addr)
+        }
+        fn fetch32(&mut self, addr: u32) -> (u32, u32) {
+            (self.inner.read_u32_raw(addr & !3), self.wait_fetch)
+        }
+        fn fetch16(&mut self, addr: u32) -> (u16, u32) {
+            (self.inner.read_u16_raw(addr & !1), self.wait_fetch)
+        }
+        fn fetch_cycles(&mut self, _addr: u32, _thumb: bool) -> u32 {
+            self.wait_fetch
+        }
+        fn idle_cycles(&mut self, cycles: u32) {
+            self.inner.idle_cycles(cycles);
+        }
+    }
+
+    // Helper: run one ARM opcode on both ArmV4T and ArmV5TE (checking
+    // InterpreterExecutor == DecodedBlockCache parity on both) and return
+    // `(v4_cycles, v4_idle, v5_cycles, v5_idle)`.
+    let run_arm_op = |opcode: u32,
+                      regs: [u32; 16],
+                      mem_words: &[(u32, u32)],
+                      wait_fetch: u32,
+                      wait_read: u32,
+                      wait_write: u32|
+     -> (u32, u64, u32, u64) {
+        let mut bus_tpl = SplitWaitBus::new(wait_fetch, wait_read, wait_write);
+        bus_tpl.inner.load_arm(0x1000, &[opcode]);
+        for &(addr, val) in mem_words {
+            bus_tpl.inner.write_u32_raw(addr, val);
+        }
+
+        let init_cpu = |cpu_i: &mut CpuArm<ArmV4T, InterpreterExecutor>,
+                        cpu_c: &mut CpuArm<ArmV4T, DecodedBlockCache>| {
+            for (r, &v) in regs.iter().enumerate().take(15) {
+                cpu_i.set_reg(r, v);
+                cpu_c.set_reg(r, v);
+            }
+            cpu_i.set_pc(0x1000);
+            cpu_c.set_pc(0x1000);
+        };
+        let mut b4_i = bus_tpl.clone();
+        let mut b4_c = bus_tpl.clone();
+        let mut c4_i: CpuArm<ArmV4T, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut c4_c: CpuArm<ArmV4T, DecodedBlockCache> = CpuArm::new();
+        init_cpu(&mut c4_i, &mut c4_c);
+        let cyc4_i = c4_i.step(&mut b4_i);
+        let cyc4_c = c4_c.step_block(&mut b4_c, 1);
+        assert_eq!(cyc4_i, cyc4_c);
+        assert_eq!(b4_i.inner.idle_count, b4_c.inner.idle_count);
+        assert_cpu_parity(&c4_i, &c4_c, &b4_i.inner, &b4_c.inner, "v4 parity");
+
+        let mut b5_i = bus_tpl.clone();
+        let mut b5_c = bus_tpl;
+        let mut c5_i: CpuArm<ArmV5TE, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut c5_c: CpuArm<ArmV5TE, DecodedBlockCache> = CpuArm::new();
+        for (r, &v) in regs.iter().enumerate().take(15) {
+            c5_i.set_reg(r, v);
+            c5_c.set_reg(r, v);
+        }
+        c5_i.set_pc(0x1000);
+        c5_c.set_pc(0x1000);
+        let cyc5_i = c5_i.step(&mut b5_i);
+        let cyc5_c = c5_c.step_block(&mut b5_c, 1);
+        assert_eq!(cyc5_i, cyc5_c);
+        assert_eq!(b5_i.inner.idle_count, b5_c.inner.idle_count);
+        assert_cpu_parity(&c5_i, &c5_c, &b5_i.inner, &b5_c.inner, "v5 parity");
+
+        (cyc4_i, b4_i.inner.idle_count, cyc5_i, b5_i.inner.idle_count)
+    };
+
+    // Helper: run one Thumb opcode on both ArmV4T and ArmV5TE.
+    let run_thumb_op = |opcode: u16,
+                        regs: [u32; 16],
+                        mem_words: &[(u32, u32)],
+                        wait_fetch: u32,
+                        wait_read: u32,
+                        wait_write: u32|
+     -> (u32, u64, u32, u64) {
+        let mut bus_tpl = SplitWaitBus::new(wait_fetch, wait_read, wait_write);
+        bus_tpl.inner.load_thumb(0x1000, &[opcode]);
+        for &(addr, val) in mem_words {
+            bus_tpl.inner.write_u32_raw(addr, val);
+        }
+
+        let mut b4_i = bus_tpl.clone();
+        let mut b4_c = bus_tpl.clone();
+        let mut c4_i: CpuArm<ArmV4T, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut c4_c: CpuArm<ArmV4T, DecodedBlockCache> = CpuArm::new();
+        for (r, &v) in regs.iter().enumerate().take(15) {
+            c4_i.set_reg(r, v);
+            c4_c.set_reg(r, v);
+        }
+        c4_i.set_thumb(true);
+        c4_c.set_thumb(true);
+        c4_i.set_pc(0x1000);
+        c4_c.set_pc(0x1000);
+        let cyc4_i = c4_i.step(&mut b4_i);
+        let cyc4_c = c4_c.step_block(&mut b4_c, 1);
+        assert_eq!(cyc4_i, cyc4_c);
+        assert_eq!(b4_i.inner.idle_count, b4_c.inner.idle_count);
+        assert_cpu_parity(&c4_i, &c4_c, &b4_i.inner, &b4_c.inner, "thumb v4 parity");
+
+        let mut b5_i = bus_tpl.clone();
+        let mut b5_c = bus_tpl;
+        let mut c5_i: CpuArm<ArmV5TE, InterpreterExecutor> =
+            CpuArm::with_executor(InterpreterExecutor);
+        let mut c5_c: CpuArm<ArmV5TE, DecodedBlockCache> = CpuArm::new();
+        for (r, &v) in regs.iter().enumerate().take(15) {
+            c5_i.set_reg(r, v);
+            c5_c.set_reg(r, v);
+        }
+        c5_i.set_thumb(true);
+        c5_c.set_thumb(true);
+        c5_i.set_pc(0x1000);
+        c5_c.set_pc(0x1000);
+        let cyc5_i = c5_i.step(&mut b5_i);
+        let cyc5_c = c5_c.step_block(&mut b5_c, 1);
+        assert_eq!(cyc5_i, cyc5_c);
+        assert_eq!(b5_i.inner.idle_count, b5_c.inner.idle_count);
+        assert_cpu_parity(&c5_i, &c5_c, &b5_i.inner, &b5_c.inner, "thumb v5 parity");
+
+        (cyc4_i, b4_i.inner.idle_count, cyc5_i, b5_i.inner.idle_count)
+    };
+
+    let mut base_regs = [0u32; 16];
+    base_regs[0] = 0x2000;
+    base_regs[1] = 0x0000_0004;
+    base_regs[2] = 0xDEAD_BEEF;
+    base_regs[13] = 0x3000; // SP
+
+    // 1. ARM single load/store: LDR, STR, LDRB, STRB, LDRH, STRH, LDRSB, LDRSH
+    //    - ITCM/DTCM (fetch=1, mem=1): v4 LDR=3 (idle 1), STR=2; v5 LDR=1 (idle 0), STR=1
+    let ldr_r2 = enc::ldr_str_imm(true, true, false, false, true, 0, 2, 0);
+    let str_r2 = enc::ldr_str_imm(true, true, false, false, false, 0, 2, 0);
+    let ldrb_r2 = enc::ldr_str_imm(true, true, true, false, true, 0, 2, 0);
+    let strb_r2 = enc::ldr_str_imm(true, true, true, false, false, 0, 2, 0);
+    let ldrh_r2 = enc::halfword_imm(true, true, false, true, 1, 0, 2, 0);
+    let strh_r2 = enc::halfword_imm(true, true, false, false, 1, 0, 2, 0);
+    let ldrsb_r2 = enc::halfword_imm(true, true, false, true, 2, 0, 2, 0);
+    let ldrsh_r2 = enc::halfword_imm(true, true, false, true, 3, 0, 2, 0);
+    let ldr_pc = enc::ldr_str_imm(true, true, false, false, true, 0, 15, 0);
+    let ldrh_pc = enc::halfword_imm(true, true, false, true, 1, 0, 15, 0);
+
+    for op in [ldr_r2, ldrb_r2, ldrh_r2, ldrsb_r2, ldrsh_r2] {
+        // Equal wait (1, 1): v4 = 1+1+1 = 3 (idle 1); v5 = max(1,1) = 1 (idle 0)
+        assert_eq!(
+            run_arm_op(op, base_regs, &[(0x2000, 0x1234)], 1, 1, 1),
+            (3, 1, 1, 0)
+        );
+        // Slow fetch, fast data (3, 1): v4 = 3+1+1 = 5; v5 = max(3,1) = 3
+        assert_eq!(
+            run_arm_op(op, base_regs, &[(0x2000, 0x1234)], 3, 1, 1),
+            (5, 1, 3, 0)
+        );
+        // Fast fetch, slow data (1, 4): v4 = 1+4+1 = 6; v5 = max(1,4) = 4
+        assert_eq!(
+            run_arm_op(op, base_regs, &[(0x2000, 0x1234)], 1, 4, 1),
+            (6, 1, 4, 0)
+        );
+    }
+    for op in [str_r2, strb_r2, strh_r2] {
+        assert_eq!(run_arm_op(op, base_regs, &[], 1, 1, 1), (2, 0, 1, 0));
+        assert_eq!(run_arm_op(op, base_regs, &[], 3, 1, 1), (4, 0, 3, 0));
+        assert_eq!(run_arm_op(op, base_regs, &[], 1, 1, 4), (5, 0, 4, 0));
+    }
+    // Load to PC: +2 pipeline flush on both, no Von Neumann +1 load idle on v5
+    assert_eq!(
+        run_arm_op(ldr_pc, base_regs, &[(0x2000, 0x4000)], 1, 1, 1),
+        (5, 3, 3, 2)
+    );
+    assert_eq!(
+        run_arm_op(ldr_pc, base_regs, &[(0x2000, 0x4000)], 2, 4, 1),
+        (9, 3, 6, 2)
+    );
+    assert_eq!(
+        run_arm_op(ldrh_pc, base_regs, &[(0x2000, 0x4000)], 1, 1, 1),
+        (5, 3, 3, 2)
+    );
+
+    // 2. ARMv5TE LDRD / STRD: fetch_cycles.max(c1 + c2) (+2 if PC writeback)
+    let ldrd_r2 = enc::halfword_imm(true, true, false, false, 2, 0, 2, 0);
+    let strd_r2 = enc::halfword_imm(true, true, false, false, 3, 0, 2, 0);
+    let ldrd_pc_wb = enc::halfword_imm(true, true, true, false, 2, 15, 2, 8);
+    let strd_pc_wb = enc::halfword_imm(true, true, true, false, 3, 15, 2, 8);
+    {
+        for (op, wait_f, wait_r, wait_w, exp_cyc, exp_idle) in [
+            (ldrd_r2, 1, 1, 1, 2, 0u64),
+            (ldrd_r2, 3, 1, 1, 3, 0),
+            (ldrd_r2, 1, 2, 1, 4, 0),
+            (strd_r2, 1, 1, 1, 2, 0),
+            (strd_r2, 3, 1, 1, 3, 0),
+            (strd_r2, 1, 1, 2, 4, 0),
+            (ldrd_pc_wb, 1, 1, 1, 4, 2),
+            (strd_pc_wb, 1, 1, 1, 4, 2),
+        ] {
+            let mut bus_i = SplitWaitBus::new(wait_f, wait_r, wait_w);
+            bus_i.inner.load_arm(0x1000, &[op]);
+            let mut bus_c = bus_i.clone();
+            let mut c5_i: CpuArm<ArmV5TE, InterpreterExecutor> =
+                CpuArm::with_executor(InterpreterExecutor);
+            let mut c5_c: CpuArm<ArmV5TE, DecodedBlockCache> = CpuArm::new();
+            c5_i.set_reg(0, 0x2000);
+            c5_c.set_reg(0, 0x2000);
+            c5_i.set_pc(0x1000);
+            c5_c.set_pc(0x1000);
+            assert_eq!(c5_i.step(&mut bus_i), exp_cyc);
+            assert_eq!(c5_c.step_block(&mut bus_c, 1), exp_cyc);
+            assert_eq!(bus_i.inner.idle_count, exp_idle);
+            assert_eq!(bus_c.inner.idle_count, exp_idle);
+            assert_cpu_parity(&c5_i, &c5_c, &bus_i.inner, &bus_c.inner, "LDRD/STRD");
+        }
+    }
+
+    // 3. ARM LDM / STM (3 regs; and LDM with PC)
+    let ldm_3 = enc::ldm_stm(false, true, false, false, true, 0, 0b0000_0000_0000_1110);
+    let stm_3 = enc::ldm_stm(false, true, false, false, false, 0, 0b0000_0000_0000_1110);
+    let ldm_pc = enc::ldm_stm(false, true, false, false, true, 0, 0b1000_0000_0000_0110);
+    assert_eq!(run_arm_op(ldm_3, base_regs, &[], 1, 1, 1), (5, 1, 3, 0));
+    assert_eq!(run_arm_op(ldm_3, base_regs, &[], 5, 1, 1), (9, 1, 5, 0));
+    assert_eq!(run_arm_op(stm_3, base_regs, &[], 1, 1, 1), (4, 0, 3, 0));
+    assert_eq!(run_arm_op(stm_3, base_regs, &[], 5, 1, 1), (8, 0, 5, 0));
+    assert_eq!(
+        run_arm_op(ldm_pc, base_regs, &[(0x2008, 0x4000)], 1, 1, 1),
+        (7, 3, 5, 2)
+    );
+
+    // 4. Thumb loads/stores, PUSH/POP, LDMIA/STMIA
+    //    - 0x4A00: LDR R2, [PC, #0]
+    //    - 0x6802: LDR R2, [R0, #0]   | 0x6002: STR R2, [R0, #0]
+    //    - 0x5842: LDR R2, [R0, R1]   | 0x5042: STR R2, [R0, R1]
+    //    - 0x8802: LDRH R2, [R0, #0]  | 0x8002: STRH R2, [R0, #0]
+    //    - 0x5A42: LDRH R2, [R0, R1]  | 0x5242: STRH R2, [R0, R1]
+    //    - 0x5642: LDRSB R2, [R0, R1] | 0x5E42: LDRSH R2, [R0, R1]
+    //    - 0x9A00: LDR R2, [SP, #0]   | 0x9200: STR R2, [SP, #0]
+    for op in [
+        0x4A00u16, 0x6802, 0x5842, 0x8802, 0x5A42, 0x5642, 0x5E42, 0x9A00,
+    ] {
+        assert_eq!(run_thumb_op(op, base_regs, &[], 1, 1, 1), (3, 1, 1, 0));
+        assert_eq!(run_thumb_op(op, base_regs, &[], 3, 1, 1), (5, 1, 3, 0));
+        assert_eq!(run_thumb_op(op, base_regs, &[], 1, 4, 1), (6, 1, 4, 0));
+    }
+    for op in [0x6002u16, 0x5042, 0x8002, 0x5242, 0x9200] {
+        assert_eq!(run_thumb_op(op, base_regs, &[], 1, 1, 1), (2, 0, 1, 0));
+        assert_eq!(run_thumb_op(op, base_regs, &[], 3, 1, 1), (4, 0, 3, 0));
+        assert_eq!(run_thumb_op(op, base_regs, &[], 1, 1, 4), (5, 0, 4, 0));
+    }
+    // Thumb PUSH {R1, R2, LR} (0xB506), POP {R1, R2} (0xBC06), POP {R1, R2, PC} (0xBD06)
+    assert_eq!(run_thumb_op(0xB506, base_regs, &[], 1, 1, 1), (4, 0, 3, 0));
+    assert_eq!(run_thumb_op(0xBC06, base_regs, &[], 1, 1, 1), (4, 1, 2, 0));
+    assert_eq!(
+        run_thumb_op(0xBD06, base_regs, &[(0x3008, 0x4001)], 1, 1, 1),
+        (7, 3, 5, 2)
+    );
+    // Thumb LDMIA R0!, {R1, R2} (0xC806), STMIA R0!, {R1, R2} (0xC006)
+    assert_eq!(run_thumb_op(0xC806, base_regs, &[], 1, 1, 1), (4, 1, 2, 0));
+    assert_eq!(run_thumb_op(0xC006, base_regs, &[], 1, 1, 1), (3, 0, 2, 0));
+
+    // 5. ARM9E-S 32x16 early-terminated MAC vs ARM7TDMI 32x8 Booth multiplier
+    let mul_op = enc::mul(false, false, 0, 0, 2, 1); // MUL R0, R1, R2 (Rs = R2)
+    let mla_op = enc::mul(true, false, 0, 3, 2, 1); // MLA R0, R1, R2, R3 (Rs = R2)
+    let smull_op = enc::mull(true, false, false, 4, 0, 2, 1); // SMULL R0, R4, R1, R2
+    let smlal_op = enc::mull(true, true, false, 4, 0, 2, 1); // SMLAL R0, R4, R1, R2
+    let umull_op = enc::mull(false, false, false, 4, 0, 2, 1); // UMULL R0, R4, R1, R2
+    let umlal_op = enc::mull(false, true, false, 4, 0, 2, 1); // UMLAL R0, R4, R1, R2
+    let thumb_mul = 0x434Au16; // MUL R2, R1 (lhs = R2 = Rs)
+
+    let mul_regs = |rs: u32| -> [u32; 16] {
+        let mut r = [0u32; 16];
+        r[1] = 0x0012_3456;
+        r[2] = rs;
+        r[3] = 0x0000_0007;
+        r
+    };
+
+    // Signed Rs boundaries:
+    //   0x0000_0005 (+5):     v4 booth=1; v5 16-bit -> idle=1
+    //   0x0000_7FFF (+32767): v4 booth=2; v5 16-bit -> idle=1
+    //   0xFFFF_8000 (-32768): v4 booth=2; v5 16-bit -> idle=1
+    //   0x0000_8000 (+32768): v4 booth=2; v5 >16-bit signed -> idle=2
+    //   0xFFFF_7FFF (-32769): v4 booth=2; v5 >16-bit signed -> idle=2
+    //   0xFFFE_FFFF (-65537): v4 booth=3; v5 >16-bit signed -> idle=2
+    //   0x1234_5678 (32-bit): v4 booth=4; v5 32-bit -> idle=2
+    for (rs, v4_booth, v5_idle) in [
+        (0x0000_0005u32, 1u32, 1u32),
+        (0x0000_7FFFu32, 2, 1),
+        (0xFFFF_8000u32, 2, 1),
+        (0x0000_8000u32, 2, 2),
+        (0xFFFF_7FFFu32, 2, 2),
+        (0xFFFE_FFFFu32, 3, 2),
+        (0x1234_5678u32, 4, 2),
+    ] {
+        let r = mul_regs(rs);
+        // MUL: v4 = 1 + booth; v5 = 1 + v5_idle
+        assert_eq!(
+            run_arm_op(mul_op, r, &[], 1, 1, 1),
+            (
+                1 + v4_booth,
+                u64::from(v4_booth),
+                1 + v5_idle,
+                u64::from(v5_idle)
+            )
+        );
+        // MLA: v4 = 1 + booth + 1; v5 = 1 + v5_idle (MAC folds accumulate)
+        assert_eq!(
+            run_arm_op(mla_op, r, &[], 1, 1, 1),
+            (
+                2 + v4_booth,
+                u64::from(v4_booth + 1),
+                1 + v5_idle,
+                u64::from(v5_idle)
+            )
+        );
+        // SMULL: v4 = 2 + booth; v5 = 2 + v5_idle (+1 for 64-bit long)
+        assert_eq!(
+            run_arm_op(smull_op, r, &[], 1, 1, 1),
+            (
+                2 + v4_booth,
+                u64::from(v4_booth + 1),
+                2 + v5_idle,
+                u64::from(v5_idle + 1)
+            )
+        );
+        // SMLAL: v4 = 3 + booth; v5 = 2 + v5_idle (+1 for 64-bit long/accumulate)
+        assert_eq!(
+            run_arm_op(smlal_op, r, &[], 1, 1, 1),
+            (
+                3 + v4_booth,
+                u64::from(v4_booth + 2),
+                2 + v5_idle,
+                u64::from(v5_idle + 1)
+            )
+        );
+        // Thumb MUL: v4 = 1 + booth; v5 = 1 + v5_idle
+        assert_eq!(
+            run_thumb_op(thumb_mul, r, &[], 1, 1, 1),
+            (
+                1 + v4_booth,
+                u64::from(v4_booth),
+                1 + v5_idle,
+                u64::from(v5_idle)
+            )
+        );
+    }
+
+    // Unsigned Rs boundaries for UMULL / UMLAL:
+    //   0x0000_00FF (255):   v4 booth=1; v5 16-bit -> idle=1 (+1 long = 2)
+    //   0x0000_FFFF (65535): v4 booth=2; v5 16-bit -> idle=1 (+1 long = 2)
+    //   0x0001_0000 (65536): v4 booth=3; v5 >16-bit -> idle=2 (+1 long = 3)
+    //   0xFFFF_FFFF (max):   v4 booth=4; v5 >16-bit -> idle=2 (+1 long = 3)
+    for (rs, v4_booth, v5_idle) in [
+        (0x0000_00FFu32, 1u32, 1u32),
+        (0x0000_FFFFu32, 2, 1),
+        (0x0001_0000u32, 3, 2),
+        (0xFFFF_FFFFu32, 4, 2),
+    ] {
+        let r = mul_regs(rs);
+        assert_eq!(
+            run_arm_op(umull_op, r, &[], 1, 1, 1),
+            (
+                2 + v4_booth,
+                u64::from(v4_booth + 1),
+                2 + v5_idle,
+                u64::from(v5_idle + 1)
+            )
+        );
+        assert_eq!(
+            run_arm_op(umlal_op, r, &[], 1, 1, 1),
+            (
+                3 + v4_booth,
+                u64::from(v4_booth + 2),
+                2 + v5_idle,
+                u64::from(v5_idle + 1)
+            )
+        );
     }
 }
