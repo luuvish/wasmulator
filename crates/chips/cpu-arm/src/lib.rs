@@ -797,19 +797,19 @@ impl<A: ArmArch> CpuCore<A> {
 
     /// Execute one single instruction (or service a pending interrupt, or 1 idle
     /// cycle while halted) without consulting any block cache.
-    pub(crate) fn step_one<B: BusArm>(&mut self, bus: &mut B) -> u32 {
+    pub(crate) fn step_one<B: BusArm>(&mut self, bus: &mut B) -> ExecResult {
         if self.halted {
             if self.irq_line || self.fiq_line {
                 self.halted = false;
             } else {
                 bus.idle_cycles(1);
                 self.cycles = self.cycles.wrapping_add(1);
-                return 1;
+                return ExecResult::new(1, None);
             }
         }
 
         if let Some(exc_cyc) = self.check_pending_interrupts(bus) {
-            return exc_cyc;
+            return ExecResult::new(exc_cyc, None);
         }
 
         let thumb = self.thumb();
@@ -825,7 +825,7 @@ impl<A: ArmArch> CpuCore<A> {
             (decode_arm::<A>(raw), cyc)
         };
 
-        execute_op(self, bus, op, fetch_cyc).cycles
+        execute_op(self, bus, op, fetch_cyc)
     }
 }
 
@@ -1232,14 +1232,25 @@ impl<A: ArmArch, E: BlockExecutor> CpuArm<A, E> {
 
     /// Execute one single instruction (or service pending FIQ/IRQ, or 1 halted
     /// idle cycle) via single-step decoding, returning exact elapsed cycles.
+    ///
+    /// Maintains decoded block-cache coherence by invalidating any 4 KiB page(s)
+    /// written by store instructions (and honoring CP15 I-cache invalidations).
     #[inline]
     pub fn step<B: BusArm>(&mut self, bus: &mut B) -> u32 {
         let prev_epoch = self.core.cp15_cache_epoch;
-        let cyc = self.core.step_one(bus);
+        let res = self.core.step_one(bus);
+        if let Some(span) = res.store {
+            let p0 = span.first_addr & PAGE_MASK;
+            let p1 = span.last_addr & PAGE_MASK;
+            self.executor.invalidate_page(p0);
+            if p1 != p0 {
+                self.executor.invalidate_page(p1);
+            }
+        }
         if self.core.cp15_cache_epoch != prev_epoch {
             self.executor.invalidate_all();
         }
-        cyc
+        res.cycles
     }
 
     /// Execute pre-decoded basic blocks via [`BlockExecutor`] until at least

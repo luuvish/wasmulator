@@ -84,7 +84,7 @@ impl BlockExecutor for InterpreterExecutor {
                     return max_cycles;
                 }
             }
-            elapsed += core.step_one(bus);
+            elapsed += core.step_one(bus).cycles;
         }
         elapsed
     }

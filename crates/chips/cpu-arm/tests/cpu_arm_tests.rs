@@ -1704,6 +1704,40 @@ fn decoded_block_cache_self_modifying_code_and_explicit_page_invalidation() {
         "explicit invalidate_page must re-decode"
     );
     assert_cpu_parity(&cpu_i, &cpu_c, &bus_i, &bus_c, "DMA invalidate_page");
+
+    // Scenario C: Mixed `step_block()` -> single `step(STR SMC)` -> `step_block()` coherence!
+    // Block at 0x0200_0000 is currently cached with `MOV R1, #0x42` at 0x0200_0008.
+    let mov_r1_77 = enc::dp_imm(0xE, 0xD, false, 0, 1, 0, 0x77);
+    cpu_i.set_pc(0x0200_0000);
+    cpu_i.set_reg(5, mov_r1_77);
+    cpu_i.set_reg(6, 0x0200_0008);
+    cpu_c.set_pc(0x0200_0000);
+    cpu_c.set_reg(5, mov_r1_77);
+    cpu_c.set_reg(6, 0x0200_0008);
+
+    // Single-step ONLY the `STR R5, [R6]` instruction at 0x0200_0000 via `step()`!
+    assert_eq!(cpu_i.step(&mut bus_i), cpu_c.step(&mut bus_c));
+    // Rewind PC to 0x0200_0000 with R6 -> scratch so `step_block()` re-enters the cached slot
+    // and MUST re-decode the patched `MOV R1, #0x77` rather than running stale `MOV R1, #0x42`!
+    cpu_i.set_pc(0x0200_0000);
+    cpu_i.set_reg(6, 0x0201_0000);
+    cpu_c.set_pc(0x0200_0000);
+    cpu_c.set_reg(6, 0x0201_0000);
+
+    cpu_i.step_block(&mut bus_i, 10);
+    cpu_c.step_block(&mut bus_c, 10);
+    assert_eq!(
+        cpu_c.reg(1),
+        0x77,
+        "single-step STR SMC must invalidate DecodedBlockCache page for subsequent step_block"
+    );
+    assert_cpu_parity(
+        &cpu_i,
+        &cpu_c,
+        &bus_i,
+        &bus_c,
+        "mixed step + step_block SMC",
+    );
 }
 
 // ============================================================================
