@@ -72,6 +72,8 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub psp_lcd_correction: bool,
     #[serde(default)]
+    pub gba_lcd_color_correction: bool,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -128,6 +130,8 @@ pub struct TestCaseSpec {
     pub psp_wasm_jit: bool,
     #[serde(default)]
     pub psp_lcd_correction: bool,
+    #[serde(default)]
+    pub gba_lcd_color_correction: bool,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -1078,6 +1082,7 @@ pub fn execute_test_suite(
                     psp_3d_scale: det.psp_3d_scale,
                     psp_wasm_jit: det.psp_wasm_jit,
                     psp_lcd_correction: det.psp_lcd_correction,
+                    gba_lcd_color_correction: det.gba_lcd_color_correction,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1182,6 +1187,7 @@ pub fn execute_test_suite(
             psp_3d_scale: case.psp_3d_scale,
             psp_wasm_jit: case.psp_wasm_jit,
             psp_lcd_correction: case.psp_lcd_correction,
+            gba_lcd_color_correction: case.gba_lcd_color_correction,
             writable_file_backing: false,
         };
 
@@ -1410,6 +1416,26 @@ mod tests {
             assert_eq!(manifest.schema_version, 1);
             assert_eq!(manifest.system, "psp");
             assert!(manifest.determinism.is_some());
+        }
+    }
+
+    #[test]
+    fn parses_real_gba_suite_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/suites/gba.toml");
+        if manifest_path.is_file() {
+            let manifest = parse_suite_manifest(&manifest_path).unwrap();
+            assert_eq!(manifest.schema_version, 1);
+            assert_eq!(manifest.system, "gba");
+            let det = manifest.determinism.as_ref().expect("determinism section");
+            assert_eq!(det.smoke_rom, "gba/jsmolka-tests/arm/arm.gba");
+            assert_eq!(det.smoke_movie, "tests/movies/gba-smoke.wmov.jsonl");
+            assert_eq!(det.total_frames, 120);
+            assert_eq!(det.save_state_split_frame, 60);
+            assert_eq!(det.rewind_frames, 30);
+            assert_eq!(manifest.cases.len(), 2);
+            assert_eq!(manifest.cases[0].name, "jsmolka-arm-180f");
+            assert_eq!(manifest.cases[1].name, "jsmolka-thumb-180f");
         }
     }
 

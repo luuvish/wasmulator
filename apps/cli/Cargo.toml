@@ -19,7 +19,8 @@ sys-msx = ["dep:wasmulator-msx"]
 sys-snes = ["dep:wasmulator-snes"]
 sys-nds = ["dep:wasmulator-nds"]
 sys-psp = ["dep:wasmulator-psp"]
-all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp"]
+sys-gba = ["dep:wasmulator-gba"]
+all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba"]
 # Opt-in live native audio playback for `wasmulator tui`. Disabled by default so
 # headless CI builds carry zero OS audio library dependencies.
 tui-audio = ["dep:cpal"]
@@ -32,6 +33,7 @@ wasmulator-msx = { workspace = true, optional = true }
 wasmulator-snes = { workspace = true, optional = true }
 wasmulator-nds = { workspace = true, optional = true }
 wasmulator-psp = { workspace = true, optional = true }
+wasmulator-gba = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 miniz_oxide = { workspace = true }

@@ -248,6 +248,7 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         psp_3d_scale: args.psp_3d_scale,
         psp_wasm_jit: args.psp_wasm_jit,
         psp_lcd_correction: args.psp_lcd_correction,
+        gba_lcd_color_correction: args.gba_lcd_color_correction,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

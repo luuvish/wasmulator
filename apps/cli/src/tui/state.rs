@@ -13,6 +13,8 @@ use wasmulator_core_api::{
     GpuCommandBuffer, InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc,
     OwnedFramebuffer, RegisterEntry, ResetKind, SystemId, VideoDebugSnapshot,
 };
+#[cfg(feature = "sys-gba")]
+use wasmulator_gba::GbaMachine;
 #[cfg(feature = "sys-msx")]
 use wasmulator_msx::ppi::MsxKey;
 #[cfg(feature = "sys-msx")]
@@ -58,6 +60,16 @@ pub(crate) mod nds_layer_mask {
     pub const ALL: u8 = 0x1F;
 }
 
+#[allow(dead_code)]
+pub(crate) mod gba_layer_mask {
+    pub const BG0: u8 = 1 << 0;
+    pub const BG1: u8 = 1 << 1;
+    pub const BG2: u8 = 1 << 2;
+    pub const BG3: u8 = 1 << 3;
+    pub const OBJ: u8 = 1 << 4;
+    pub const ALL: u8 = 0x1F;
+}
+
 #[cfg(feature = "sys-msx")]
 const _: () = {
     assert!(MSX_KB_ROWS == wasmulator_msx::ppi::MSX_KB_ROWS);
@@ -84,6 +96,17 @@ const _: () = {
     assert!(nds_layer_mask::BG3 == up::BG3);
     assert!(nds_layer_mask::OBJ == up::OBJ);
     assert!(nds_layer_mask::ALL == up::ALL);
+};
+
+#[cfg(feature = "sys-gba")]
+const _: () = {
+    use wasmulator_gba::layer_mask as up;
+    assert!(gba_layer_mask::BG0 == up::BG0);
+    assert!(gba_layer_mask::BG1 == up::BG1);
+    assert!(gba_layer_mask::BG2 == up::BG2);
+    assert!(gba_layer_mask::BG3 == up::BG3);
+    assert!(gba_layer_mask::OBJ == up::OBJ);
+    assert!(gba_layer_mask::ALL == up::ALL);
 };
 
 /// Interactive TUI panel identifiers.
@@ -217,6 +240,11 @@ pub struct TuiApp {
     /// PSP Panel 2 register bank view (`0`=MIPS32 GPR/CP0, `1`=COP1 FPU, `2`=COP2 VFPU).
     pub psp_reg_bank: u8,
 
+    /// GBA debug PPU BG0..BG3/OBJ layer visibility mask (`5..9` toggles).
+    pub gba_layer_mask: u8,
+    /// GBA reflective LCD color/gamma correction LUT active state (`F6` toggles).
+    pub gba_lcd_color_correction: bool,
+
     pub inspector_cache: InspectorCache,
     pub status_message: String,
 }
@@ -298,6 +326,19 @@ impl TuiApp {
             .unwrap_or((nds_layer_mask::ALL, nds_layer_mask::ALL));
         #[cfg(not(feature = "sys-nds"))]
         let (nds_layer_mask_a, nds_layer_mask_b) = (nds_layer_mask::ALL, nds_layer_mask::ALL);
+        #[cfg(feature = "sys-gba")]
+        let (gba_layer_mask, gba_lcd_color_correction) = machine
+            .as_any()
+            .downcast_ref::<GbaMachine>()
+            .map(|gba| {
+                (
+                    gba.bus().ppu.debug_layer_mask(),
+                    gba.video_options().lcd_color_correction,
+                )
+            })
+            .unwrap_or((gba_layer_mask::ALL, false));
+        #[cfg(not(feature = "sys-gba"))]
+        let (gba_layer_mask, gba_lcd_color_correction) = (gba_layer_mask::ALL, false);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -361,6 +402,8 @@ impl TuiApp {
             psp_analog_pulse_y: 0,
             psp_analog_pulse_frames: 0,
             psp_reg_bank: 0,
+            gba_layer_mask,
+            gba_lcd_color_correction,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -545,6 +588,12 @@ impl TuiApp {
         let (psp_module_summary, psp_ram_blocks): (Option<String>, Vec<String>) =
             (None, Vec::new());
 
+        #[cfg(feature = "sys-gba")]
+        if let Some(gba) = self.machine.as_any().downcast_ref::<GbaMachine>() {
+            self.gba_layer_mask = gba.bus().ppu.debug_layer_mask();
+            self.gba_lcd_color_correction = gba.video_options().lcd_color_correction;
+        }
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -587,6 +636,7 @@ impl TuiApp {
             (SystemId::Psp, _) => String::from("Allegrex MIPS32"),
             (SystemId::Nds, 0) => String::from("ARM946E-S"),
             (SystemId::Nds, 1) => String::from("ARM7TDMI"),
+            (SystemId::Gba, _) => String::from("ARM7TDMI"),
             (SystemId::Snes, 0) => String::from("65C816"),
             (SystemId::Snes, 1) => String::from("SPC700"),
             (SystemId::Snes, 2) => coproc_name
@@ -693,7 +743,7 @@ impl TuiApp {
         let st = self.machine.step_instruction(&mut ctx, None)?;
         self.refresh_inspector_cache();
         let sys = self.machine.descriptor().id;
-        let addr_w = if sys == SystemId::Nds || sys == SystemId::Psp {
+        let addr_w = if matches!(sys, SystemId::Nds | SystemId::Gba | SystemId::Psp) {
             8
         } else if sys == SystemId::Snes && self.selected_cpu_id != 1 {
             6
@@ -804,7 +854,7 @@ impl TuiApp {
         let cpu_id = self.selected_cpu_id;
         let pc = self.inspector_cache.pc;
         let sys = self.machine.descriptor().id;
-        let addr_w = if sys == SystemId::Nds || sys == SystemId::Psp {
+        let addr_w = if matches!(sys, SystemId::Nds | SystemId::Gba | SystemId::Psp) {
             8
         } else if sys == SystemId::Snes && cpu_id != 1 {
             6
@@ -955,6 +1005,57 @@ impl TuiApp {
             let _ = (engine_b, bit);
             self.status_message =
                 String::from("NDS BG/OBJ layer toggles are only available on NDS");
+        }
+    }
+
+    /// Toggles an individual GBA PPU background/sprite debug visibility layer (`BG0..BG3`/`OBJ`).
+    pub fn toggle_gba_layer(&mut self, bit: u8) {
+        #[cfg(feature = "sys-gba")]
+        {
+            let Some(gba) = self.machine.as_any_mut().downcast_mut::<GbaMachine>() else {
+                self.status_message =
+                    String::from("GBA BG/OBJ layer toggles are only available on GBA");
+                return;
+            };
+            let next = gba.bus().ppu.debug_layer_mask() ^ bit;
+            gba.set_ppu_layer_mask(next);
+            self.gba_layer_mask = next;
+            let label = match bit {
+                gba_layer_mask::BG0 => "BG0",
+                gba_layer_mask::BG1 => "BG1",
+                gba_layer_mask::BG2 => "BG2",
+                gba_layer_mask::BG3 => "BG3",
+                gba_layer_mask::OBJ => "OBJ",
+                _ => "Layer",
+            };
+            let state = if (next & bit) != 0 { "ON" } else { "OFF" };
+            self.refresh_inspector_cache();
+            self.status_message = format!("GBA {label} {state} (mask=0x{next:02X})");
+        }
+        #[cfg(not(feature = "sys-gba"))]
+        {
+            let _ = bit;
+            self.status_message =
+                String::from("GBA BG/OBJ layer toggles are only available on GBA");
+        }
+    }
+
+    /// Toggles GBA reflective LCD color/gamma correction LUT live inside the PPU.
+    pub fn toggle_gba_lcd_color_correction(&mut self) {
+        #[cfg(feature = "sys-gba")]
+        {
+            let Some(gba) = self.machine.as_any_mut().downcast_mut::<GbaMachine>() else {
+                return;
+            };
+            let next = !gba.video_options().lcd_color_correction;
+            gba.set_lcd_color_correction(next);
+            self.gba_lcd_color_correction = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("GBA LCD Color Correction ON")
+            } else {
+                String::from("GBA LCD Color Correction OFF (Raw RGB555)")
+            };
         }
     }
 
@@ -1494,6 +1595,12 @@ impl TuiApp {
         let is_snes = self.machine.descriptor().id == SystemId::Snes;
         let is_nds = self.machine.descriptor().id == SystemId::Nds;
         let is_psp = self.machine.descriptor().id == SystemId::Psp;
+        let is_gba = self.machine.descriptor().id == SystemId::Gba;
+
+        if is_gba && key.code == KeyCode::F(6) {
+            self.toggle_gba_lcd_color_correction();
+            return Ok(());
+        }
 
         // Multi-CPU view toggle (`F3`/`C`) on SNES (65C816/SPC700/Coproc) and NDS (ARM9/ARM7),
         // or MIPS32/FPU/VFPU register bank cycle on PSP.
@@ -1710,6 +1817,11 @@ impl TuiApp {
             KeyCode::Char('9') if is_nds => {
                 self.toggle_nds_layer(self.nds_layer_target_sub, nds_layer_mask::OBJ)
             }
+            KeyCode::Char('5') if is_gba => self.toggle_gba_layer(gba_layer_mask::BG0),
+            KeyCode::Char('6') if is_gba => self.toggle_gba_layer(gba_layer_mask::BG1),
+            KeyCode::Char('7') if is_gba => self.toggle_gba_layer(gba_layer_mask::BG2),
+            KeyCode::Char('8') if is_gba => self.toggle_gba_layer(gba_layer_mask::BG3),
+            KeyCode::Char('9') if is_gba => self.toggle_gba_layer(gba_layer_mask::OBJ),
             // Execution controls: Space passes through to MSX Space on MSX, pauses on NES; `p`/F2 pause everywhere.
             KeyCode::Char(' ') => {
                 if is_msx {
@@ -1919,10 +2031,10 @@ impl TuiApp {
             KeyCode::Char('d') if is_snes || is_nds || is_psp => {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
-            KeyCode::Char('w') if is_snes || is_nds || is_psp => {
+            KeyCode::Char('w') if is_snes || is_nds || is_psp || is_gba => {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
-            KeyCode::Char('e') if is_snes || is_nds || is_psp => {
+            KeyCode::Char('e') if is_snes || is_nds || is_psp || is_gba => {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
             KeyCode::Char('h') if is_psp => {

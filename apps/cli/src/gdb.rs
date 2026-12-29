@@ -222,8 +222,9 @@ pub const W65816_GDB_REGS: &[(&str, u8)] = &[
     ("E", 8),
 ];
 
-/// Canonical GDB Remote Serial Protocol ARM32 register mapping (`SystemId::Nds`, ARM946E-S & ARM7TDMI):
-/// `R0..R12`, `SP` (`R13`), `LR` (`R14`), `PC` (`R15`), and `CPSR` = 17 × 32-bit = 68 bytes (136 hex chars).
+/// Canonical GDB Remote Serial Protocol ARM32 register mapping (`SystemId::Nds` & `SystemId::Gba`,
+/// ARM946E-S / ARM7TDMI): `R0..R12`, `SP` (`R13`), `LR` (`R14`), `PC` (`R15`), and `CPSR` =
+/// 17 × 32-bit = 68 bytes (136 hex chars).
 pub const ARM32_GDB_REGS: &[(&str, u8)] = &[
     ("R0", 32),
     ("R1", 32),
@@ -351,7 +352,7 @@ fn gdb_register_entries(
                 (name.to_string(), name.to_string(), bits, value)
             })
             .collect(),
-        SystemId::Nds => ARM32_GDB_REGS
+        SystemId::Nds | SystemId::Gba => ARM32_GDB_REGS
             .iter()
             .map(|&(name, bits)| {
                 let value = regs
@@ -429,10 +430,10 @@ fn build_target_xml(system: SystemId, entries: &[(String, String, u8, u32)]) -> 
     match system {
         SystemId::Msx => xml.push_str("<architecture>z80</architecture>"),
         SystemId::Snes => xml.push_str("<architecture>w65816</architecture>"),
-        SystemId::Nds => xml.push_str("<architecture>arm</architecture>"),
+        SystemId::Nds | SystemId::Gba => xml.push_str("<architecture>arm</architecture>"),
         _ => {}
     }
-    let feature_name = if system == SystemId::Nds {
+    let feature_name = if matches!(system, SystemId::Nds | SystemId::Gba) {
         "org.gnu.gdb.arm.core"
     } else {
         "org.wasmulator.cpu"
@@ -724,7 +725,7 @@ impl GdbSession {
                 let raw_addr = &cmd[1..];
                 if let Ok(addr) = u32::from_str_radix(raw_addr, 16) {
                     if let Some(insp) = machine.inspector() {
-                        if system == SystemId::Nds || system == SystemId::Psp {
+                        if matches!(system, SystemId::Nds | SystemId::Gba | SystemId::Psp) {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
                             if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
@@ -754,7 +755,7 @@ impl GdbSession {
                 let raw_addr = &cmd[1..];
                 if let Ok(addr) = u32::from_str_radix(raw_addr, 16) {
                     if let Some(insp) = machine.inspector() {
-                        if system == SystemId::Nds || system == SystemId::Psp {
+                        if matches!(system, SystemId::Nds | SystemId::Gba | SystemId::Psp) {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
                             if system == SystemId::Snes && (raw_addr.len() > 4 || addr > 0xFFFF) {
@@ -1011,7 +1012,8 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
 
         let sys_id = machine.descriptor().id;
         let default_addr_w = |addr: u32| -> usize {
-            if sys_id == SystemId::Nds || sys_id == SystemId::Psp || addr > 0x00FF_FFFF {
+            if matches!(sys_id, SystemId::Nds | SystemId::Gba | SystemId::Psp) || addr > 0x00FF_FFFF
+            {
                 8
             } else if sys_id == SystemId::Snes || addr > 0xFFFF {
                 6
@@ -1320,6 +1322,7 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         psp_3d_scale: args.psp_3d_scale,
         psp_wasm_jit: args.psp_wasm_jit,
         psp_lcd_correction: args.psp_lcd_correction,
+        gba_lcd_color_correction: args.gba_lcd_color_correction,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

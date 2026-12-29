@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
+#[cfg(feature = "sys-gba")]
+use wasmulator_gba::{GbaConfig, GbaMachine};
 #[cfg(feature = "sys-msx")]
 use wasmulator_msx::megarom::MapperKind;
 #[cfg(feature = "sys-msx")]
@@ -78,7 +80,23 @@ pub(crate) mod psp_firmware_ids {
     pub const FONT: &str = "psp-font";
 }
 
-#[cfg(any(feature = "sys-snes", feature = "sys-nds", feature = "sys-psp"))]
+#[allow(dead_code)]
+pub(crate) mod gba_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const SAVE: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod gba_firmware_ids {
+    pub const BIOS: &str = "gba-bios";
+}
+
+#[cfg(any(
+    feature = "sys-snes",
+    feature = "sys-nds",
+    feature = "sys-psp",
+    feature = "sys-gba"
+))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -139,12 +157,21 @@ const _: () = {
     assert!(const_str_eq(psp_firmware_ids::FONT, fw::FONT));
 };
 
+#[cfg(feature = "sys-gba")]
+const _: () = {
+    use wasmulator_gba::profile::{firmware_ids as fw, media_slots as slots};
+    assert!(gba_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(gba_media_slots::SAVE == slots::SAVE);
+    assert!(const_str_eq(gba_firmware_ids::BIOS, fw::BIOS));
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
     feature = "sys-snes",
     feature = "sys-nds",
-    feature = "sys-psp"
+    feature = "sys-psp",
+    feature = "sys-gba"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -593,6 +620,14 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
             {
                 return psp_media_slots::MEMORY_STICK;
             }
+            SystemId::Gba
+                if ext.eq_ignore_ascii_case("sav")
+                    || ext.eq_ignore_ascii_case("srm")
+                    || ext.eq_ignore_ascii_case("eep")
+                    || ext.eq_ignore_ascii_case("fla") =>
+            {
+                return gba_media_slots::SAVE;
+            }
             _ => {}
         }
     }
@@ -689,6 +724,15 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Gba => match lowered.as_str() {
+            "gba-bios" | "gba_bios" | "gbabios" | "gba" | "bios" => {
+                String::from(gba_firmware_ids::BIOS)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(gba_firmware_ids::BIOS)
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -724,9 +768,11 @@ pub struct MachineLaunchConfig {
     pub psp_wasm_jit: bool,
     /// Enable PSP LCD color/gamma correction LUT (PSP only).
     pub psp_lcd_correction: bool,
+    /// Enable GBA reflective LCD color/gamma correction LUT (GBA only).
+    pub gba_lcd_color_correction: bool,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
-    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, and PSP `ms0:/` flush back to disk. Set to `false`
-    /// in `test-suite` runs so shared test fixtures are never mutated on disk.
+    /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, and GBA `.sav` flush back to disk.
+    /// Set to `false` in `test-suite` runs so shared test fixtures are never mutated on disk.
     pub writable_file_backing: bool,
 }
 
@@ -751,6 +797,7 @@ impl MachineLaunchConfig {
             psp_3d_scale: None,
             psp_wasm_jit: false,
             psp_lcd_correction: false,
+            gba_lcd_color_correction: false,
             writable_file_backing: true,
         }
     }
@@ -937,6 +984,18 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Psp, "sys-psp"))
                 }
             }
+            SystemId::Gba => {
+                #[cfg(feature = "sys-gba")]
+                {
+                    let gba_cfg = GbaConfig::default()
+                        .with_lcd_color_correction(config.gba_lcd_color_correction);
+                    Ok(Box::new(GbaMachine::with_config(gba_cfg)))
+                }
+                #[cfg(not(feature = "sys-gba"))]
+                {
+                    Err(disabled_system_error(SystemId::Gba, "sys-gba"))
+                }
+            }
             other => Err(CliError::UnsupportedSystem(format!(
                 "system '{other}' is scheduled for a future phase"
             ))),
@@ -1046,6 +1105,11 @@ pub fn mount_launch_assets(
             machine.mount_media(slot_id, storage)?;
             continue;
         }
+        if config.system == SystemId::Gba && slot_id == gba_media_slots::SAVE {
+            let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -1121,10 +1185,10 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
         let trimmed = spec.trim();
         if let Some(file_path) = trimmed.strip_prefix('@') {
             let content = fs::read_to_string(file_path)?;
-            if system == SystemId::Nds {
-                // Keep contiguous multi-line Action Replay DS blocks intact so offset/conditional
-                // opcodes (`D3`/`DC`/`5x`/`9x`/`Ex`/`D2`) decode together; flush on blank lines
-                // or Raw `:` entries.
+            if matches!(system, SystemId::Nds | SystemId::Gba) {
+                // Keep contiguous multi-line ARDS / GBA GameShark/AR blocks intact so slide,
+                // offset, conditional, and multi-byte patch opcodes decode together; flush on
+                // blank lines or Raw `:` entries.
                 let mut ards_block = Vec::new();
                 for line in content.lines() {
                     let line = line.split('#').next().unwrap_or("").trim();
@@ -1206,7 +1270,7 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
                     }
                 }
             }
-        } else if system == SystemId::Nds || system == SystemId::Psp {
+        } else if matches!(system, SystemId::Nds | SystemId::Psp | SystemId::Gba) {
             for comma_part in trimmed.split(',') {
                 let comma_part = comma_part.trim();
                 if comma_part.is_empty() {
@@ -1367,15 +1431,15 @@ pub fn build_snes_bench_smoke_rom() -> Vec<u8> {
     rom
 }
 
-/// Minimal clean-room ARMv4T/ARMv5TE machine-code emitter for the synthetic NDS bench smoke ROM.
-#[cfg(feature = "sys-nds")]
+/// Minimal clean-room ARMv4T/ARMv5TE machine-code emitter for synthetic NDS & GBA bench smoke ROMs.
+#[cfg(any(feature = "sys-nds", feature = "sys-gba"))]
 struct MiniArmAsm {
     base: u32,
     words: Vec<u32>,
     lit_patches: Vec<(usize, u32)>,
 }
 
-#[cfg(feature = "sys-nds")]
+#[cfg(any(feature = "sys-nds", feature = "sys-gba"))]
 impl MiniArmAsm {
     fn new(base: u32) -> Self {
         Self {
@@ -1605,6 +1669,103 @@ pub fn build_nds_bench_smoke_rom() -> Vec<u8> {
 
     rom[arm9_off..arm9_off + arm9_code.len()].copy_from_slice(&arm9_code);
     rom[arm7_off..arm7_off + arm7_code.len()].copy_from_slice(&arm7_code);
+    rom
+}
+
+/// Builds a clean-room synthetic ARM7TDMI `.gba` homebrew ROM used as a fallback by
+/// `wasmulator bench --system gba` when no external `--media` ROM path is supplied.
+///
+/// Exercises real ARM7TDMI execution, Mode 3 `240×160` RGB555 framebuffer drawing,
+/// VBlank IRQ handling via `0x0300_7FFC`, and `SWI 0x05` (`VBlankIntrWait`) pacing.
+#[cfg(feature = "sys-gba")]
+pub fn build_gba_bench_smoke_rom() -> Vec<u8> {
+    let entry_addr = 0x0800_00C0u32;
+    let mut rom = vec![0u8; 0x8000];
+
+    // Branch at 0x0800_0000 -> entry at 0x0800_00C0 (diff = (0xC0 - 8) >> 2 = 0x2E)
+    let entry_branch = 0xEA00_0000u32 | (((entry_addr - 0x0800_0008) >> 2) & 0x00FF_FFFF);
+    rom[0..4].copy_from_slice(&entry_branch.to_le_bytes());
+
+    // Valid 192-byte GBA cartridge header (`0xA0..0xC0`)
+    rom[0xA0..0xAC].copy_from_slice(b"WMLT_GBABNCH");
+    rom[0xAC..0xB0].copy_from_slice(b"WMLT");
+    rom[0xB0..0xB2].copy_from_slice(b"00");
+    rom[0xB2] = 0x96;
+    let mut chk: u8 = 0;
+    for &b in &rom[0xA0..0xBD] {
+        chk = chk.wrapping_sub(b);
+    }
+    rom[0xBD] = chk.wrapping_sub(0x19);
+
+    let mut asm = MiniArmAsm::new(entry_addr);
+    // DISPCNT = Mode 3 | BG2 enable (`0x0403`)
+    asm.ldr_lit(0, 0x0400_0000);
+    asm.ldr_lit(1, 0x0403);
+    asm.str16(1, 0, 0);
+    // DISPSTAT = VBlank IRQ enable (`1 << 3`)
+    asm.mov_imm(1, 1 << 3);
+    asm.str16(1, 0, 4);
+    // IE = VBlank (`1`), IME = 1
+    asm.ldr_lit(0, 0x0400_0200);
+    asm.mov_imm(1, 1);
+    asm.str16(1, 0, 0);
+    asm.str16(1, 0, 8);
+
+    // Install minimal VBlank IRQ handler in IWRAM at 0x0300_7FFC:
+    //   LDR R0, =0x04000202; MOV R1, #1; STRH R1, [R0];
+    //   LDR R0, =0x03007FF8; STRH R1, [R0]; BX LR
+    let irq_handler_addr = 0x0800_0400u32;
+    asm.ldr_lit(0, 0x0300_7FFC);
+    asm.ldr_lit(1, irq_handler_addr);
+    asm.str32(1, 0, 0);
+
+    // Fill initial Mode 3 strip in VRAM (`0x0600_0000`) with bright cyan (`0x7FE0`)
+    asm.ldr_lit(4, 0x0600_0000);
+    asm.ldr_lit(5, 0x7FE0_7FE0);
+    asm.mov_imm(6, 120);
+    let fill_loop = asm.pc();
+    asm.str32(5, 4, 0);
+    asm.add_imm(4, 4, 4);
+    asm.emit(0xE256_6001); // SUBS R6, R6, #1
+    asm.bne(fill_loop);
+
+    // Per-frame loop: increment frame counter at EWRAM `0x0200_0000`, update a Mode 3 pixel,
+    // do a small deterministic ALU loop, then wait on VBlank via `SWI 0x05` (`VBlankIntrWait`).
+    let main_loop = asm.pc();
+    asm.ldr_lit(6, 0x0200_0000);
+    asm.ldr32(5, 6, 0);
+    asm.add_imm(5, 5, 1);
+    asm.str32(5, 6, 0);
+
+    asm.ldr_lit(4, 0x0600_0000);
+    asm.and_imm(1, 5, 0x1F);
+    asm.ldr_lit(2, 0x03E0);
+    asm.emit(0xE181_1002); // ORR R1, R1, R2
+    asm.str16(1, 4, 0);
+
+    asm.mov_imm(7, 128);
+    let work_loop = asm.pc();
+    asm.add_imm(8, 8, 1);
+    asm.emit(0xE257_7001); // SUBS R7, R7, #1
+    asm.bne(work_loop);
+
+    asm.swi(0x05); // VBlankIntrWait
+    asm.b(main_loop);
+
+    let main_bytes = asm.finish();
+    rom[0xC0..0xC0 + main_bytes.len()].copy_from_slice(&main_bytes);
+
+    // IRQ handler at 0x0800_0400
+    let mut irq = MiniArmAsm::new(irq_handler_addr);
+    irq.ldr_lit(0, 0x0400_0202);
+    irq.mov_imm(1, 1);
+    irq.str16(1, 0, 0); // Ack IF VBlank
+    irq.ldr_lit(0, 0x0300_7FF8);
+    irq.str16(1, 0, 0); // Mark BIOS IntrCheckFlags VBlank
+    irq.emit(0xE12F_FF1E); // BX LR
+    let irq_bytes = irq.finish();
+    rom[0x400..0x400 + irq_bytes.len()].copy_from_slice(&irq_bytes);
+
     rom
 }
 
@@ -2138,6 +2299,53 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "sys-gba")]
+    #[test]
+    fn gba_factory_options_cheats_firmware_and_smoke_rom() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Gba, None);
+        cfg.gba_lcd_color_correction = true;
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Gba);
+        let gba = machine.as_any().downcast_ref::<GbaMachine>().unwrap();
+        assert!(gba.video_options().lcd_color_correction);
+
+        // Firmware slot normalization
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Gba, "gba-bios", Path::new("gba_bios.bin")),
+            gba_firmware_ids::BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Gba, "bios", Path::new("bios.bin")),
+            gba_firmware_ids::BIOS
+        );
+
+        // Media slot routing
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Gba, Path::new("arm.gba")),
+            gba_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Gba, Path::new("save.sav")),
+            gba_media_slots::SAVE
+        );
+
+        // Multi-line GBA GameShark/AR + Raw cheats
+        let engine = parse_cheat_specs(
+            SystemId::Gba,
+            &[String::from(
+                "02000100 0000005A, 42000200 00000010; 00020002 00000001, 02000300:16:1234",
+            )],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 4);
+
+        // Synthetic bench smoke ROM loads cleanly in GbaMachine
+        let mut smoke = GbaMachine::new();
+        smoke.load_rom_bytes(build_gba_bench_smoke_rom()).unwrap();
+        assert!(smoke.bus().cart.as_ref().unwrap().header().complement_valid);
+    }
+
     #[test]
     fn factory_respects_per_system_cargo_features() {
         let factory = DefaultMachineFactory;
@@ -2147,6 +2355,7 @@ mod tests {
             (SystemId::Snes, cfg!(feature = "sys-snes"), "sys-snes"),
             (SystemId::Nds, cfg!(feature = "sys-nds"), "sys-nds"),
             (SystemId::Psp, cfg!(feature = "sys-psp"), "sys-psp"),
+            (SystemId::Gba, cfg!(feature = "sys-gba"), "sys-gba"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);
