@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 //! Clean-room, zero-dependency CRC32C (Castagnoli), SHA-256 (FIPS 180-4), and XXHash64.
 
-/// Precomputed 256-entry reflected Castagnoli CRC32C table (`0x82F6_3B78`).
-const CRC32C_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// Precomputed Slicing-by-8 reflected Castagnoli CRC32C tables (`0x82F6_3B78`, 8 KiB total).
+///
+/// Table 0 is the standard 1-byte CRC32C lookup table; table `k` (`1..8`) is the CRC32C
+/// contribution of a byte followed by `k` zero bytes, enabling 8 independent parallel lookups
+/// per loop iteration with zero `unsafe` code.
+const CRC32C_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -16,10 +20,20 @@ const CRC32C_TABLE: [u32; 256] = {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
 /// Streaming Castagnoli CRC32C hasher.
@@ -37,8 +51,22 @@ impl Crc32cHasher {
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
         let mut crc = self.state;
-        for &b in data {
-            crc = CRC32C_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
+        let chunks = data.chunks_exact(8);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+            let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            crc = CRC32C_TABLES[7][(lo & 0xFF) as usize]
+                ^ CRC32C_TABLES[6][((lo >> 8) & 0xFF) as usize]
+                ^ CRC32C_TABLES[5][((lo >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[4][(lo >> 24) as usize]
+                ^ CRC32C_TABLES[3][(hi & 0xFF) as usize]
+                ^ CRC32C_TABLES[2][((hi >> 8) & 0xFF) as usize]
+                ^ CRC32C_TABLES[1][((hi >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[0][(hi >> 24) as usize];
+        }
+        for &b in rem {
+            crc = CRC32C_TABLES[0][((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
         }
         self.state = crc;
     }
@@ -396,10 +424,56 @@ mod tests {
     fn crc32c_rfc3720_vector() {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0x0000_0000);
+        // RFC 3720 Appendix B.4 test vectors
+        assert_eq!(crc32c(&[0x00u8; 32]), 0x8A91_36AA);
+        assert_eq!(crc32c(&[0xFFu8; 32]), 0x62A8_AB43);
+        let asc: Vec<u8> = (0u8..32).collect();
+        assert_eq!(crc32c(&asc), 0x46DD_794E);
+        let desc: Vec<u8> = (0u8..32).rev().collect();
+        assert_eq!(crc32c(&desc), 0x113F_DB5C);
+
         let mut h = Crc32cHasher::new();
         h.update(b"1234");
         h.update(b"56789");
         assert_eq!(h.finalize(), 0xE306_9283);
+    }
+
+    #[test]
+    fn crc32c_slicing_by_8_matches_bitwise_reference_across_lengths_and_splits() {
+        fn ref_crc32c(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    if (crc & 1) != 0 {
+                        crc = (crc >> 1) ^ 0x82F6_3B78;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        }
+
+        let buf: Vec<u8> = (0..193usize)
+            .map(|i| ((i.wrapping_mul(131).wrapping_add(17)) & 0xFF) as u8)
+            .collect();
+        for len in 0..=buf.len() {
+            let slice = &buf[..len];
+            let expected = ref_crc32c(slice);
+            assert_eq!(crc32c(slice), expected, "mismatch at len={len}");
+        }
+        for chunk_sz in [1usize, 3, 7, 8, 9, 15, 16, 33] {
+            let mut h = Crc32cHasher::new();
+            for chunk in buf.chunks(chunk_sz) {
+                h.update(chunk);
+            }
+            assert_eq!(
+                h.finalize(),
+                ref_crc32c(&buf),
+                "streaming mismatch for chunk_sz={chunk_sz}"
+            );
+        }
     }
 
     #[test]

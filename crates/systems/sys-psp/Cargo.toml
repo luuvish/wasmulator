@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-psp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room PSP system engine (Allegrex MIPS32 R2 + FPU + VFPU, Stage 1 IR / Stage 2 WASM-JIT, 32/64 MiB Fastmem + Dirty-Page Rewind, 2 MiB EDRAM, GE/GU SHADER_PSP_GU + Virtual RTT + SW3D, 8-ch sceAudio + 32-voice SasCore + MP3/ATRAC3+, Clean-Room HLE OS Kernel, Zero-Key ELF/PRX/PBP/ISO/CSO streaming, CWCheat, DebugInspector, WasmulatorPsp) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-cpu-mips-allegrex = { workspace = true, features = ["serde", "std"] }
+wasmulator-psp-ge = { workspace = true }
+wasmulator-runtime-common = { workspace = true }
+wasmulator-sound-psp = { workspace = true, features = ["serde", "std"] }
+wasmulator-wasm-bridge = { workspace = true, features = ["host-block-imports"] }
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+miniz_oxide = { workspace = true }

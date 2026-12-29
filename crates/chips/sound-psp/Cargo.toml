@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: MIT
 [package]
 name = "wasmulator-sound-psp"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "Clean-room PSP audio core: Sony VAG 4-bit ADPCM, 32-voice SasCore synth with reverb, 8-channel sceAudio mixer, and pure-Rust MP3/ATRAC3+ decoders"
-
-# Standalone workspace for Wave 1 verification; Wave 2 removes this when registering in root Cargo.toml.
-[workspace]
 
 [features]
 default = ["std", "serde"]
@@ -15,7 +13,7 @@ std = ["serde?/std"]
 serde = ["dep:serde"]
 
 [dependencies]
-serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json = "1.0"
+serde_json = { workspace = true }
