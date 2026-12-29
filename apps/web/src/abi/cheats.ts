@@ -61,14 +61,18 @@ function tokenizeGbaHexPairs(rawCode: string): Array<readonly [number, number, s
 
 /**
  * Decodes GBA GameShark / Action Replay v1/v3 raw decrypted 8-hex + 8-hex lines
- * (`XXXXXXXX YYYYYYYY` single-line or multi-line):
+ * (`XXXXXXXX YYYYYYYY` single-line or multi-line), matching Rust `GbaCheatDecoder`:
  * - `0AAAAAAA 000000VV`: 8-bit RAM write
  * - `1AAAAAAA 0000VVVV`: 16-bit RAM write
  * - `2AAAAAAA VVVVVVVV`: 32-bit RAM write
- * - `4AAAAAAA VVVVVVVV` + `CCCCSSSS DDDDDDDD`: slide / serial patch write
+ * - `4AAAAAAA VVVVVVVV` + `CCCCSSSS DDDDDDDD`: slide / serial patch write (8/16/32-bit)
  * - `6AAAAAAA 0000VVVV`: 16-bit ROM patch
- * - `DAAAAAAA 0000CCCC` / `7AAAAAAA 0000CCCC` / `EAAAAAAA 0000CCCC`: 16-bit conditional compare
- *   applied to the following RAM write targeting the same address.
+ * - `8AAAAAAA 000000CC`: 8-bit equality conditional
+ * - `7AAAAAAA 0000CCCC` / `9AAAAAAA 0000CCCC` / `DAAAAAAA 0000CCCC`: 16-bit equality conditional
+ * - `AAAAAAAA CCCCCCCC`: 32-bit equality conditional
+ * - `D0000000 00000000`: end-if (pop conditional stack)
+ * - `D2000000 00000000`: full terminator (clear conditional stack)
+ * - `EAAAAAAA NNNNNNNN` + `ceil(N / 8)` LE 8-byte data lines: multi-byte patch block (U32/U16/U8)
  */
 export function parseGbaCheatLines(rawCode: string, name?: string): CheatEntry[] {
   const pairs = tokenizeGbaHexPairs(rawCode);
@@ -79,25 +83,27 @@ export function parseGbaCheatLines(rawCode: string, name?: string): CheatEntry[]
   }
 
   const normalizedScript = pairs.map((p) => `${p[2]} ${p[3]}`).join("\n");
+  const isMultiLine = pairs.length > 1;
   const entries: CheatEntry[] = [];
-  let pendingCond: { readonly addr: number; readonly expected: number } | null = null;
+  const condStack: Array<{ readonly addr: number; readonly size: 1 | 2 | 4; readonly expected: number }> = [];
 
   for (let idx = 0; idx < pairs.length; idx++) {
     const [w0, w1, w0Hex, w1Hex] = pairs[idx]!;
     const op = (w0 >>> 28) & 0xf;
     const addr = (w0 & 0x0fffffff) >>> 0;
     const lineCode = `${w0Hex} ${w1Hex}`;
+    const entryCode = isMultiLine ? normalizedScript : lineCode;
 
     if (op === 0 || op === 1 || op === 2) {
       const size: 1 | 2 | 4 = op === 0 ? 1 : op === 1 ? 2 : 4;
       const mask = size === 4 ? 0xffffffff : size === 2 ? 0xffff : 0xff;
-      const cond = pendingCond;
-      pendingCond = null;
-      const compare = cond && cond.addr === addr ? cond.expected : undefined;
+      const topCond = condStack.length > 0 ? condStack[condStack.length - 1] : undefined;
+      const compare =
+        topCond && topCond.addr === addr && topCond.size === size ? topCond.expected : undefined;
       entries.push({
         id: makeCheatId(),
         name: name?.trim() || `GBA GS/AR ${w0Hex} ${w1Hex}`,
-        code: cond ? normalizedScript : lineCode,
+        code: entryCode,
         kind: "ram-write",
         enabled: true,
         addr,
@@ -109,7 +115,6 @@ export function parseGbaCheatLines(rawCode: string, name?: string): CheatEntry[]
     }
 
     if (op === 4) {
-      pendingCond = null;
       const next = pairs[idx + 1];
       if (!next) {
         throw new Error(
@@ -122,9 +127,15 @@ export function parseGbaCheatLines(rawCode: string, name?: string): CheatEntry[]
       const count = Math.max(1, Math.min(GBA_MAX_SLIDE_EXPANSION, rawCount || 1));
       const addrStep = param0 & 0xffff;
       const valStep = param1 >>> 0;
-      const size: 2 | 4 =
-        w1 <= 0xffff && valStep <= 0xffff && addrStep > 0 && (addrStep & 3) === 2 ? 2 : 4;
-      const mask = size === 4 ? 0xffffffff : 0xffff;
+      const size: 1 | 2 | 4 =
+        w1 > 0xffff || valStep > 0xffff
+          ? 4
+          : addrStep === 1 || (addrStep & 1) !== 0
+            ? 1
+            : addrStep === 4 || (addrStep >= 4 && (addrStep & 3) === 0 && w1 > 0xff)
+              ? 4
+              : 2;
+      const mask = size === 4 ? 0xffffffff : size === 2 ? 0xffff : 0xff;
       for (let step = 0; step < count; step++) {
         entries.push({
           id: makeCheatId(),
@@ -132,7 +143,7 @@ export function parseGbaCheatLines(rawCode: string, name?: string): CheatEntry[]
             count === 1
               ? name?.trim() || `GBA GS/AR Slide ${w0Hex}`
               : `${name?.trim() || `GBA GS/AR Slide ${w0Hex}`} #${step + 1}`,
-          code: normalizedScript,
+          code: entryCode,
           kind: "ram-write",
           enabled: true,
           addr: (addr + step * addrStep) >>> 0,
@@ -144,11 +155,10 @@ export function parseGbaCheatLines(rawCode: string, name?: string): CheatEntry[]
     }
 
     if (op === 6) {
-      pendingCond = null;
       entries.push({
         id: makeCheatId(),
         name: name?.trim() || `GBA ROM Patch ${w0Hex} ${w1Hex}`,
-        code: lineCode,
+        code: entryCode,
         kind: "rom-compare-replace",
         enabled: true,
         addr,
@@ -158,11 +168,117 @@ export function parseGbaCheatLines(rawCode: string, name?: string): CheatEntry[]
       continue;
     }
 
-    if (op === 0xd || op === 0x7 || op === 0xe) {
-      pendingCond = {
-        addr,
-        expected: w1 & 0xffff,
-      };
+    if (op === 0x8) {
+      condStack.push({ addr, size: 1, expected: w1 & 0xff });
+      continue;
+    }
+
+    if (op === 0x7 || op === 0x9) {
+      condStack.push({ addr, size: 2, expected: w1 & 0xffff });
+      continue;
+    }
+
+    if (op === 0xa) {
+      condStack.push({ addr, size: 4, expected: w1 >>> 0 });
+      continue;
+    }
+
+    if (op === 0xd) {
+      if (w0 === 0xd0000000 && w1 === 0) {
+        condStack.pop();
+        continue;
+      }
+      if (w0 === 0xd2000000 && w1 === 0) {
+        condStack.length = 0;
+        continue;
+      }
+      condStack.push({ addr, size: 2, expected: w1 & 0xffff });
+      continue;
+    }
+
+    if (op === 0xe) {
+      const byteLen = w1 >>> 0;
+      const dataLines = Math.ceil(byteLen / 8);
+      const remainingLines = pairs.length - (idx + 1);
+      if (dataLines > remainingLines) {
+        throw new Error(
+          `Truncated GBA 0xE multi-byte patch block '${lineCode}': needs ${dataLines} data line(s) for ${byteLen} bytes, only ${remainingLines} available.`,
+        );
+      }
+      const patch = new Uint8Array(dataLines * 8);
+      for (let line = 0; line < dataLines; line++) {
+        const [d0, d1] = pairs[idx + 1 + line]!;
+        const off = line * 8;
+        patch[off] = d0 & 0xff;
+        patch[off + 1] = (d0 >>> 8) & 0xff;
+        patch[off + 2] = (d0 >>> 16) & 0xff;
+        patch[off + 3] = (d0 >>> 24) & 0xff;
+        patch[off + 4] = d1 & 0xff;
+        patch[off + 5] = (d1 >>> 8) & 0xff;
+        patch[off + 6] = (d1 >>> 16) & 0xff;
+        patch[off + 7] = (d1 >>> 24) & 0xff;
+      }
+      idx += dataLines;
+      const trimmedPatch = patch.subarray(0, byteLen);
+
+      let pos = 0;
+      let chunkIdx = 0;
+      while (pos + 4 <= trimmedPatch.length) {
+        const val =
+          (trimmedPatch[pos]! |
+            (trimmedPatch[pos + 1]! << 8) |
+            (trimmedPatch[pos + 2]! << 16) |
+            (trimmedPatch[pos + 3]! << 24)) >>>
+          0;
+        entries.push({
+          id: makeCheatId(),
+          name:
+            chunkIdx === 0 && pos + 4 === trimmedPatch.length
+              ? name?.trim() || `GBA Patch ${w0Hex}`
+              : `${name?.trim() || `GBA Patch ${w0Hex}`} #${chunkIdx + 1}`,
+          code: entryCode,
+          kind: "ram-write",
+          enabled: true,
+          addr: (addr + pos) >>> 0,
+          size: 4,
+          value: val,
+        });
+        pos += 4;
+        chunkIdx++;
+      }
+      if (pos + 2 <= trimmedPatch.length) {
+        const val = (trimmedPatch[pos]! | (trimmedPatch[pos + 1]! << 8)) >>> 0;
+        entries.push({
+          id: makeCheatId(),
+          name:
+            chunkIdx === 0 && pos + 2 === trimmedPatch.length
+              ? name?.trim() || `GBA Patch ${w0Hex}`
+              : `${name?.trim() || `GBA Patch ${w0Hex}`} #${chunkIdx + 1}`,
+          code: entryCode,
+          kind: "ram-write",
+          enabled: true,
+          addr: (addr + pos) >>> 0,
+          size: 2,
+          value: val,
+        });
+        pos += 2;
+        chunkIdx++;
+      }
+      if (pos < trimmedPatch.length) {
+        entries.push({
+          id: makeCheatId(),
+          name:
+            chunkIdx === 0
+              ? name?.trim() || `GBA Patch ${w0Hex}`
+              : `${name?.trim() || `GBA Patch ${w0Hex}`} #${chunkIdx + 1}`,
+          code: entryCode,
+          kind: "ram-write",
+          enabled: true,
+          addr: (addr + pos) >>> 0,
+          size: 1,
+          value: trimmedPatch[pos]!,
+        });
+      }
       continue;
     }
 
@@ -191,7 +307,7 @@ export function parseGbaCheatCode(rawCode: string, name?: string): CheatEntry {
  * Parses a user cheat code into a structured CheatEntry:
  * - Raw RAM: `ADDR:VAL` (1-byte) or `ADDR:SIZE:VAL` (hex addr, size 1|2|4, hex val)
  * - GBA GameShark / Action Replay v1/v3 (when `systemSlug === "gba"`): `XXXXXXXX YYYYYYYY`
- *   (types `0`=8-bit, `1`=16-bit, `2`=32-bit RAM write, `4`=slide/patch, `6`=ROM patch, `D`/`7`/`E`=conditional)
+ *   (types `0`/`1`/`2`=8/16/32-bit RAM write, `4`=slide, `6`=16-bit ROM patch, `7`/`8`/`9`/`A`/`D`=conditionals + `D0`/`D2` terminators, `E`=multi-byte patch)
  * - PSP CWCheat: `_L 0x0AAAAAAA 0x000000VV` (8-bit), `_L 0x1AAAAAAA 0x0000VVVV` (16-bit), `_L 0x2AAAAAAA 0xVVVVVVVV` (32-bit)
  * - Action Replay DS (ARDS): `XXXXXXXX YYYYYYYY` (16 hex digits)
  * - NES Game Genie: 6 or 8 letters from `APZLGITYEOXUKSVN` (ROM compare-and-replace)

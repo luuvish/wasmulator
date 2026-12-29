@@ -457,7 +457,7 @@ test("WasmHybridCore & gba-control.ts forward setGbaVideoOptions -> set_video_op
   assert.deepEqual(resolveGbaRuntimeConfig(null), DEFAULT_GBA_RUNTIME_CONFIG);
 });
 
-test("GBA GameShark / Action Replay 8-hex + 8-hex cheat decoder supports 8/16/32-bit, conditional, slide & ROM patch without breaking ARDS", () => {
+test("GBA GameShark / Action Replay 8-hex + 8-hex cheat decoder matches Rust GbaCheatDecoder parity (8/16/32-bit, 0xE patch, 0x7/8/9/A/D conds + D0/D2 terminators, 8/16/32-bit 0x4 slides)", () => {
   // 8-bit RAM write (op 0)
   const w8 = parseCheatCode("02001234 000000AB", "HP Byte", "gba");
   assert.equal(w8.kind, "ram-write");
@@ -482,30 +482,96 @@ test("GBA GameShark / Action Replay 8-hex + 8-hex cheat decoder supports 8/16/32
   assert.equal(w32.value, 0xdeadbeef);
   assert.equal(w32.code, "22004000 DEADBEEF");
 
-  // Conditional 16-bit compare + write (op D + op 1)
-  const cond = parseCheatCode(
+  // Conditional 8-bit (0x8), 16-bit (0x7/0x9/0xD), 32-bit (0xA) with width matching & D0/D2 terminators
+  const cond8 = parseGbaCheatLines(
+    "82001234 00000005\n02001234 00000099\nD0000000 00000000\n02001234 00000077",
+    "Cond8",
+  );
+  assert.equal(cond8.length, 2);
+  assert.equal(cond8[0]!.size, 1);
+  assert.equal(cond8[0]!.compare, 0x05);
+  assert.equal(cond8[1]!.compare, undefined, "D0000000 00000000 pops conditional");
+  assert.equal(
+    cond8[0]!.code,
+    "82001234 00000005\n02001234 00000099\nD0000000 00000000\n02001234 00000077",
+    "Multi-line script preserved verbatim on entry.code for WasmulatorGba.add_cheat",
+  );
+
+  // Width mismatch between 8-bit conditional and 16-bit write must NOT attach compare
+  const condMismatch = parseGbaCheatCode("82001234 00000005\n12001234 000003E7", "Mismatch");
+  assert.equal(condMismatch.size, 2);
+  assert.equal(condMismatch.compare, undefined);
+
+  // 16-bit conditional (0x9) + nested 32-bit conditional (0xA) + D2000000 00000000 full clear
+  const condNested = parseGbaCheatLines(
+    "92001234 00000005\nA2002000 11223344\n22002000 DEADBEEF\nD2000000 00000000\n12001234 00000123",
+    "Nested",
+  );
+  assert.equal(condNested.length, 2);
+  assert.equal(condNested[0]!.size, 4);
+  assert.equal(condNested[0]!.compare, 0x11223344);
+  assert.equal(condNested[1]!.size, 2);
+  assert.equal(condNested[1]!.compare, undefined, "D2000000 00000000 clears entire cond stack");
+
+  // 16-bit conditional (0xD + 0x1)
+  const cond16 = parseCheatCode(
     "D2001234 00000005\n12001234 000003E7",
     "Conditional Gold",
     "gba",
   );
-  assert.equal(cond.kind, "ram-write");
-  assert.equal(cond.addr, 0x02001234);
-  assert.equal(cond.size, 2);
-  assert.equal(cond.value, 0x03e7);
-  assert.equal(cond.compare, 0x0005);
-  assert.equal(cond.code, "D2001234 00000005\n12001234 000003E7");
+  assert.equal(cond16.kind, "ram-write");
+  assert.equal(cond16.addr, 0x02001234);
+  assert.equal(cond16.size, 2);
+  assert.equal(cond16.value, 0x03e7);
+  assert.equal(cond16.compare, 0x0005);
+  assert.equal(cond16.code, "D2001234 00000005\n12001234 000003E7");
 
-  // Slide / serial patch (op 4)
-  const slide = parseGbaCheatLines("42001000 00000001\n00030004 00000002", "Slide Patch");
-  assert.equal(slide.length, 3);
+  // 0xE multi-byte patch block (7 bytes -> U32 + U16 + U8 LE writes, preserving full normalized script)
+  const patchScript = "E2001000 00000007\n04030201 00070605";
+  const patchLines = parseGbaCheatLines(patchScript, "MultiPatch");
   assert.deepEqual(
-    slide.map((e) => ({ addr: e.addr, size: e.size, value: e.value })),
+    patchLines.map((e) => ({ addr: e.addr, size: e.size, value: e.value, code: e.code })),
+    [
+      { addr: 0x02001000, size: 4, value: 0x04030201, code: patchScript },
+      { addr: 0x02001004, size: 2, value: 0x0605, code: patchScript },
+      { addr: 0x02001006, size: 1, value: 0x07, code: patchScript },
+    ],
+  );
+  assert.throws(
+    () => parseGbaCheatLines("E2001000 00000010\n04030201 08070605"),
+    /Truncated GBA 0xE/,
+  );
+
+  // 0x4 slide / serial patch width parity: 8-bit, 16-bit, and 32-bit slides
+  const slide8 = parseGbaCheatLines("42001000 00000001\n00030001 00000002", "Slide8");
+  assert.deepEqual(
+    slide8.map((e) => ({ addr: e.addr, size: e.size, value: e.value })),
+    [
+      { addr: 0x02001000, size: 1, value: 1 },
+      { addr: 0x02001001, size: 1, value: 3 },
+      { addr: 0x02001002, size: 1, value: 5 },
+    ],
+  );
+  const slide16 = parseGbaCheatLines("42001000 00000010\n00020002 00000005", "Slide16");
+  assert.deepEqual(
+    slide16.map((e) => ({ addr: e.addr, size: e.size, value: e.value })),
+    [
+      { addr: 0x02001000, size: 2, value: 0x10 },
+      { addr: 0x02001002, size: 2, value: 0x15 },
+    ],
+  );
+  const slide32 = parseGbaCheatLines("42001000 00000001\n00030004 00000002", "Slide32");
+  assert.deepEqual(
+    slide32.map((e) => ({ addr: e.addr, size: e.size, value: e.value })),
     [
       { addr: 0x02001000, size: 4, value: 1 },
       { addr: 0x02001004, size: 4, value: 3 },
       { addr: 0x02001008, size: 4, value: 5 },
     ],
   );
+  const slide32BigStride = parseGbaCheatLines("42001000 00000100\n00020008 00000001", "Slide32Big");
+  assert.equal(slide32BigStride[0]!.size, 4);
+  assert.equal(slide32BigStride[1]!.addr, 0x02001008);
 
   // 16-bit ROM patch (op 6)
   const romPatch = parseGbaCheatCode("68001234 0000CAFE", "ROM Patch");
