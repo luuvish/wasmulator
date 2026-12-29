@@ -80,6 +80,17 @@ export const NDS_TEX_FLAG = {
   FLIP_T: 1 << 3,
 } as const;
 
+/**
+ * CaptureVirtualRtt flags:
+ * - Bits 0..=2 carry NDS DISPCAPCNT hardware metadata (`bit0 = source_a_3d_only`, `bits1..2 = capture_mode`).
+ * - Bit 8 (`0x0100`) opts into non-blocking 1-frame-delayed async CPU readback for direct guest VRAM reads.
+ */
+export const CAPTURE_RTT_FLAG = {
+  SOURCE_A_3D_ONLY: 1 << 0,
+  CAPTURE_MODE_MASK: 0b11 << 1,
+  ASYNC_CPU_READBACK: 1 << 8,
+} as const;
+
 export type DecodedGpuCommand =
   | { readonly opcode: GpuCommandOpcode.Nop; readonly flags: number }
   | {

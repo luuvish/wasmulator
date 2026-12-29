@@ -51,6 +51,7 @@ import {
 } from "../src/renderer/calibration.js";
 import {
   AsyncVirtualRttReadbackCache,
+  CAPTURE_RTT_FLAG,
   computePsnrDb,
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
@@ -770,14 +771,41 @@ test("1x-4x SHADER_NDS_3D execution on WebGPU & WebGL2, CPU reference parity + P
   assert.equal(glViewportCalls.length, 4);
   glBackend.dispose();
 
-  // 4. WebGPU backend execution (1x, 2x, 4x) + presentDual2D
+  // 4. WebGPU backend execution (1x, 2x, 4x) + presentDual2D + 4-byte aligned writeBuffer + CaptureVirtualRtt flags/staging guard
   let gpuCopyTexCalls = 0;
+  let gpuCopyToBufCalls = 0;
   let gpuDrawIndexedCalls = 0;
+  const writeBufferSizes: Array<{ label: string; size: number }> = [];
+  let resolveStagingMap: (() => void) | null = null;
+  const stagingPixels = new Uint8Array(256 * 4 * 192).fill(180);
   const fakeDevice = {
-    queue: { writeBuffer: () => {}, writeTexture: () => {}, submit: () => {} },
+    queue: {
+      writeBuffer: (
+        buf: { label?: string },
+        _offset: number,
+        data: BufferSource,
+        _dataOffset?: number,
+        size?: number,
+      ) => {
+        const bytes = size ?? data.byteLength;
+        assert.equal(bytes & 3, 0, `WebGPU writeBuffer(${buf.label ?? "buf"}) size ${bytes} must be 4-byte aligned`);
+        writeBufferSizes.push({ label: buf.label ?? "buf", size: bytes });
+      },
+      writeTexture: () => {},
+      submit: () => {},
+    },
     lost: new Promise(() => {}),
     createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
-    createBuffer: () => ({ destroy: () => {} }),
+    createBuffer: (desc?: { label?: string }) => ({
+      label: desc?.label ?? "buf",
+      mapAsync: () =>
+        new Promise<void>((r) => {
+          resolveStagingMap = r;
+        }),
+      getMappedRange: () => stagingPixels.buffer,
+      unmap: () => {},
+      destroy: () => {},
+    }),
     createTexture: () => ({ createView: () => ({}), destroy: () => {} }),
     createSampler: () => ({}),
     createBindGroupLayout: () => ({}),
@@ -800,6 +828,9 @@ test("1x-4x SHADER_NDS_3D execution on WebGPU & WebGL2, CPU reference parity + P
       }),
       copyTextureToTexture: () => {
         gpuCopyTexCalls++;
+      },
+      copyTextureToBuffer: () => {
+        gpuCopyToBufCalls++;
       },
       finish: () => ({}),
     }),
@@ -852,6 +883,41 @@ test("1x-4x SHADER_NDS_3D execution on WebGPU & WebGL2, CPU reference parity + P
     const gpu4x = gpuBackend.executeGpuCommands(testStream, 4, 3);
     assert.equal(gpuCopyTexCalls, 3, "WebGPU uses GPU->GPU copyTextureToTexture for CaptureVirtualRtt");
     assert.equal(gpuDrawIndexedCalls, 3);
+
+    // Odd 3-index u16 buffer (6 bytes) MUST be 4-byte padded to 8 bytes for WebGPU writeBuffer
+    const iboWrites = writeBufferSizes.filter((w) => w.label === "wmul-nds-3d-ibo");
+    assert.equal(iboWrites.length, 3);
+    assert.equal(iboWrites[0]!.size, 8, "3 u16 indices (6B) padded to 8B for GPUQueue.writeBuffer");
+
+    // CaptureVirtualRtt with NDS DISPCAPCNT bit 0 (source_a_3d_only) stays 100% GPU->GPU (zero copyTextureToBuffer)
+    const dispcapOnlyBuilder = new GpuCommandStreamBuilder(256);
+    dispcapOnlyBuilder.pushBeginPass(0, 1, 0, 1.0);
+    dispcapOnlyBuilder.pushCaptureVirtualRtt(0, 0, CAPTURE_RTT_FLAG.SOURCE_A_3D_ONLY | 0x06, 256, 192);
+    dispcapOnlyBuilder.pushEndPass();
+    gpuBackend.executeGpuCommands(dispcapOnlyBuilder.toOwnedBytes(), 1, 4);
+    assert.equal(gpuCopyToBufCalls, 0, "DISPCAPCNT bits 0..2 must not trigger async CPU readback");
+
+    // Bit 8 (CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK) schedules ONE staging copy and skips overlapping copies while in-flight
+    const asyncRbBuilder = new GpuCommandStreamBuilder(256);
+    asyncRbBuilder.pushBeginPass(0, 1, 0, 1.0);
+    asyncRbBuilder.pushCaptureVirtualRtt(0, 0, CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK, 256, 192);
+    asyncRbBuilder.pushCaptureVirtualRtt(1, 0, CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK, 256, 192);
+    asyncRbBuilder.pushEndPass();
+    gpuBackend.executeGpuCommands(asyncRbBuilder.toOwnedBytes(), 1, 5);
+    assert.equal(gpuCopyToBufCalls, 1, "Second CaptureVirtualRtt skips shared stagingReadbackBuf while in-flight");
+    // Another frame before mapAsync resolves still skips cleanly
+    gpuBackend.executeGpuCommands(asyncRbBuilder.toOwnedBytes(), 1, 6);
+    assert.equal(gpuCopyToBufCalls, 1, "Subsequent frame while stagingReadbackInFlight skips copyTextureToBuffer");
+    // Resolve mapAsync -> readback completes and frees staging buffer for future frames
+    await new Promise((r) => setTimeout(r, 5));
+    (resolveStagingMap as (() => void) | null)?.();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(gpuBackend.getVirtualRttReadback(0)?.[0], 180);
+    gpuBackend.executeGpuCommands(asyncRbBuilder.toOwnedBytes(), 1, 7);
+    assert.equal(gpuCopyToBufCalls, 2, "After mapAsync completes, next CaptureVirtualRtt can schedule again");
+    await new Promise((r) => setTimeout(r, 5));
+    (resolveStagingMap as (() => void) | null)?.();
+    await new Promise((r) => setTimeout(r, 5));
 
     // Exact decoded draw-state & PSNR parity between WebGPU and WebGL2 at 1x, 2x, and 4x!
     for (const [gpuM, glM, ref] of [

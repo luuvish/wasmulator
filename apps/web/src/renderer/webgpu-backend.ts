@@ -15,6 +15,7 @@ import {
 } from "./calibration.js";
 import {
   AsyncVirtualRttReadbackCache,
+  CAPTURE_RTT_FLAG,
   countSubmittedTriangles,
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
@@ -99,6 +100,7 @@ interface Gpu3dResources {
   rttBindGroups: GPUBindGroup[];
   stagingReadbackBuf: GPUBuffer | null;
   stagingReadbackBytesPerRow: number;
+  stagingReadbackInFlight: boolean;
 }
 
 export class WebGpuBackend implements RenderBackend {
@@ -143,6 +145,7 @@ export class WebGpuBackend implements RenderBackend {
   private readonly rttReadback = new AsyncVirtualRttReadbackCache(VIRTUAL_RTT_POOL_SIZE);
   private readonly slot0Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT0_BYTES);
   private readonly slot1Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT1_BYTES);
+  private uploadPadScratch = new Uint8Array(256);
   private has3dOutputThisFrame = false;
   private last3dMetrics: Gpu3dExecutionMetrics | null = null;
 
@@ -599,6 +602,7 @@ export class WebGpuBackend implements RenderBackend {
 
     let activeBindGroup: GPUBindGroup = res.defaultWhiteBg;
     let activeIndexFormat: "uint16" | "uint32" = "uint16";
+    let pendingReadback: { rttIdx: number; staging: GPUBuffer; bpr: number; w: number; h: number } | null = null;
     const passRef: { current: GPURenderPassEncoder | null } = { current: null };
     const encoder = this.device.createCommandEncoder({ label: "wmul-nds-3d" });
 
@@ -755,7 +759,7 @@ export class WebGpuBackend implements RenderBackend {
             });
           }
           if (cmd.data.byteLength > 0) {
-            this.device.queue.writeBuffer(res.vertexBuffer, 0, cmd.data as unknown as BufferSource);
+            this.writeBufferAligned4(res.vertexBuffer, cmd.data);
           }
           if (passRef.current) {
             passRef.current.setVertexBuffer?.(0, res.vertexBuffer);
@@ -775,7 +779,7 @@ export class WebGpuBackend implements RenderBackend {
             });
           }
           if (cmd.data.byteLength > 0) {
-            this.device.queue.writeBuffer(res.indexBuffer, 0, cmd.data as unknown as BufferSource);
+            this.writeBufferAligned4(res.indexBuffer, cmd.data);
           }
           if (passRef.current) {
             passRef.current.setIndexBuffer?.(res.indexBuffer, activeIndexFormat);
@@ -832,8 +836,16 @@ export class WebGpuBackend implements RenderBackend {
               { texture: dstTex },
               [res.targetWidth, res.targetHeight],
             );
-            // If caller requested CPU readback flag (bit 0), schedule non-blocking 1-frame async copy
-            if ((cmd.flags & 1) !== 0 && res.stagingReadbackBuf && encoder.copyTextureToBuffer) {
+            // Bit 8 (CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK) opts into non-blocking 1-frame async
+            // readback; bits 0..2 carry NDS DISPCAPCNT metadata and stay 100% GPU->GPU.
+            // Guard shared stagingReadbackBuf so we never copy into a mapped/in-flight buffer.
+            if (
+              (cmd.flags & CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK) !== 0 &&
+              !res.stagingReadbackInFlight &&
+              res.stagingReadbackBuf &&
+              encoder.copyTextureToBuffer
+            ) {
+              res.stagingReadbackInFlight = true;
               const staging = res.stagingReadbackBuf;
               const bpr = res.stagingReadbackBytesPerRow;
               encoder.copyTextureToBuffer(
@@ -841,23 +853,13 @@ export class WebGpuBackend implements RenderBackend {
                 { buffer: staging, bytesPerRow: bpr, rowsPerImage: res.targetHeight },
                 [res.targetWidth, res.targetHeight],
               );
-              const readW = res.targetWidth;
-              const readH = res.targetHeight;
-              this.rttReadback.scheduleReadback(rttIdx, frameIndex, scale, readW, readH, async () => {
-                if (!staging.mapAsync || !staging.getMappedRange || !staging.unmap) return null;
-                await staging.mapAsync(GPUMapMode?.READ ?? 1);
-                try {
-                  const mapped = new Uint8Array(staging.getMappedRange());
-                  const tight = new Uint8Array(readW * readH * 4);
-                  const rowBytes = readW * 4;
-                  for (let y = 0; y < readH; y++) {
-                    tight.set(mapped.subarray(y * bpr, y * bpr + rowBytes), y * rowBytes);
-                  }
-                  return tight;
-                } finally {
-                  staging.unmap();
-                }
-              });
+              pendingReadback = {
+                rttIdx,
+                staging,
+                bpr,
+                w: res.targetWidth,
+                h: res.targetHeight,
+              };
             }
           }
           break;
@@ -869,6 +871,41 @@ export class WebGpuBackend implements RenderBackend {
 
     closePassIfOpen();
     this.device.queue.submit([encoder.finish()]);
+    if (pendingReadback) {
+      const rb = pendingReadback;
+      this.rttReadback.scheduleReadback(rb.rttIdx, frameIndex, scale, rb.w, rb.h, async () => {
+        try {
+          if (
+            this.gpu3d?.stagingReadbackBuf !== rb.staging ||
+            !rb.staging.mapAsync ||
+            !rb.staging.getMappedRange ||
+            !rb.staging.unmap
+          ) {
+            return null;
+          }
+          const mapReadMode = typeof GPUMapMode !== "undefined" ? GPUMapMode.READ : 1;
+          await rb.staging.mapAsync(mapReadMode);
+          if (this.gpu3d?.stagingReadbackBuf !== rb.staging) {
+            return null;
+          }
+          try {
+            const mapped = new Uint8Array(rb.staging.getMappedRange());
+            const tight = new Uint8Array(rb.w * rb.h * 4);
+            const rowBytes = rb.w * 4;
+            for (let y = 0; y < rb.h; y++) {
+              tight.set(mapped.subarray(y * rb.bpr, y * rb.bpr + rowBytes), y * rowBytes);
+            }
+            return tight;
+          } finally {
+            rb.staging.unmap();
+          }
+        } finally {
+          if (this.gpu3d && this.gpu3d.stagingReadbackBuf === rb.staging) {
+            this.gpu3d.stagingReadbackInFlight = false;
+          }
+        }
+      });
+    }
     this.has3dOutputThisFrame = drawCalls > 0;
 
     const metrics: Gpu3dExecutionMetrics = {
@@ -1234,6 +1271,7 @@ export class WebGpuBackend implements RenderBackend {
       rttBindGroups: [],
       stagingReadbackBuf: null,
       stagingReadbackBytesPerRow: 0,
+      stagingReadbackInFlight: false,
     };
 
     this.create3dTargets(res, scale, targetWidth, targetHeight);
@@ -1335,11 +1373,35 @@ export class WebGpuBackend implements RenderBackend {
     // 256-byte row-aligned staging buffer for non-blocking async 1-frame readback
     const bpr = Math.ceil((width * 4) / 256) * 256;
     res.stagingReadbackBytesPerRow = bpr;
+    res.stagingReadbackInFlight = false;
     res.stagingReadbackBuf = this.device.createBuffer({
       label: `wmul-nds-rtt-staging-${scale}x`,
       size: bpr * height,
       usage: (GPUBufferUsage.MAP_READ ?? 1) | GPUBufferUsage.COPY_DST,
     });
+  }
+
+  /**
+   * WebGPU requires `GPUQueue.writeBuffer` sizes to be a multiple of 4 bytes.
+   * Odd u16 index buffers (e.g. 1 triangle = 3 u16 = 6 bytes) are zero-padded to 4-byte alignment.
+   */
+  private writeBufferAligned4(buffer: GPUBuffer, data: Uint8Array): void {
+    const len = data.byteLength;
+    if ((len & 3) === 0) {
+      this.device.queue.writeBuffer(buffer, 0, data as unknown as BufferSource);
+      return;
+    }
+    const alignedLen = (len + 3) & ~3;
+    if (this.uploadPadScratch.byteLength < alignedLen) {
+      let next = Math.max(256, this.uploadPadScratch.byteLength);
+      while (next < alignedLen) next *= 2;
+      this.uploadPadScratch = new Uint8Array(next);
+    }
+    this.uploadPadScratch.set(data, 0);
+    for (let i = len; i < alignedLen; i++) {
+      this.uploadPadScratch[i] = 0;
+    }
+    this.device.queue.writeBuffer(buffer, 0, this.uploadPadScratch, 0, alignedLen);
   }
 
   private rebuild3dTargets(
