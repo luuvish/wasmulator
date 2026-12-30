@@ -588,7 +588,8 @@ fn address_error_exact_14_byte_group0_stack_frame() {
     cpu.a[0] = 0x0000_3001; // Odd address!
 
     let cycles = cpu.step(&mut bus);
-    assert_eq!(cycles, 50);
+    // Real MC68000 hardware: 4-cycle faulted read + 54-cycle Group 0 Address Error exception = 58 cycles.
+    assert_eq!(cycles, 58);
     assert_eq!(cpu.pc, 0x0000_2600);
     assert!(cpu.in_supervisor());
     // Exact 14-byte Group 0 frame pushed onto SSP (0x8000 - 14 = 0x7FF2)!
@@ -917,7 +918,7 @@ fn addx_subx_cmpm_neg_negx_not_and_sr_ccr_immediates() {
     assert_eq!(cpu.d[2], 0);
     assert_eq!(cpu.step(&mut bus), 16); // ADDI.L #1, D2 -> 1
     assert_eq!(cpu.d[2], 1);
-    assert_eq!(cpu.step(&mut bus), 14); // ANDI.L #$FFFF, D2 -> 14 cycles!
+    assert_eq!(cpu.step(&mut bus), 16); // ANDI.L #$FFFF, D2 -> 16 cycles on real MC68000 silicon (UM typo said 14)!
     assert_eq!(cpu.step(&mut bus), 14); // CMPI.L #0, D2 -> 14 cycles!
     assert_eq!(cpu.sr & sr::Z, 0);
 }
@@ -975,7 +976,7 @@ fn user_mode_move_from_sr_usp_swap_illegal_linea_linef_and_double_fault() {
 
 #[test]
 fn link_a7_unlk_a7_move_predec_and_rtr_pea_jsr_odd_target() {
-    // LINK A7, #-4 (0x4E57, 0xFFFC): pushes decremented A7 (0x7FFC), sets A7 = 0x7FF8!
+    // LINK A7, #-4 (0x4E57, 0xFFFC): on MC68000, pushes ORIGINAL pre-decrement A7 (0x8000), sets A7 = 0x7FF8!
     // MOVE.L A0, -(A0) (0x2108): stores INITIAL A0!
     // PEA $3456.W (0x4878, 0x3456)
     // JSR (A1) with odd A1 -> Address Error BEFORE pushing return address onto stack!
@@ -985,7 +986,7 @@ fn link_a7_unlk_a7_move_predec_and_rtr_pea_jsr_odd_target() {
     bus.load_words(0x2600, &[0x4E71]);
 
     cpu.step(&mut bus); // LINK A7, #-4
-    assert_eq!(bus.read_u32_be(0x7FFC), 0x0000_7FFC);
+    assert_eq!(bus.read_u32_be(0x7FFC), 0x0000_8000);
     assert_eq!(cpu.a[7], 0x7FF8);
 
     cpu.a[0] = 0x4004;
@@ -1197,4 +1198,179 @@ fn external_bus_error_dispatches_mc68000_group0_and_mc68030_fault_frames() {
         0xA,
         "MC68030 Bus Error frame format must be 0xA"
     );
+}
+
+#[test]
+fn sst_regression_divs_chk_btst_andi_link_and_movem_self_postinc() {
+    // 1. DIVS exact microcode cycles counting zero bits across bits 15..=1 (not 14..=0):
+    //    Late overflow 1473243411 / -29801 -> |q| = 0xC11C (bit15=1, bit0=0) -> 140 base cycles.
+    assert_eq!(
+        alu::divs(0x57CF_E913, 0x8B97, 0),
+        alu::DivResult::Overflow {
+            ccr: sr::V | sr::N,
+            cycles: 140,
+        }
+    );
+    //    Normal 838973264 / 27309 -> |q| = 0x7801 (bit15=0, bit0=1) -> 142 base cycles.
+    match alu::divs(0x3201_B750, 0x6AAD, 0) {
+        alu::DivResult::Ok { cycles, .. } => assert_eq!(cycles, 142),
+        other => panic!("unexpected DIVS result: {other:?}"),
+    }
+
+    // 2. CHK exact trap cycle counts:
+    //    dn > bound -> 38 cycles; dn < 0 with (dn - bound) signed overflow -> 38 cycles;
+    //    dn < 0 without overflow -> 40 cycles; in-bounds -> 10 cycles.
+    let (mut cpu, mut bus) = setup_cpu(&[0x4181, 0x4E71]); // CHK.W D1, D0
+    bus.set_vector(vectors::CHK, 0x2200);
+    bus.load_words(0x2200, &[0x4E71]);
+    cpu.d[0] = 0x0000_0020; // +32 > +10 -> 38 cycles
+    cpu.d[1] = 0x0000_000A;
+    assert_eq!(cpu.step(&mut bus), 38);
+
+    let (mut cpu, mut bus) = setup_cpu(&[0x4181, 0x4E71]); // CHK.W D1, D0
+    bus.set_vector(vectors::CHK, 0x2200);
+    bus.load_words(0x2200, &[0x4E71]);
+    cpu.d[0] = (-24217i32) as u32; // -24217 - 22582 = -46799 (signed overflow) -> 38 cycles
+    cpu.d[1] = 22582;
+    assert_eq!(cpu.step(&mut bus), 38);
+
+    let (mut cpu, mut bus) = setup_cpu(&[0x4181, 0x4E71]); // CHK.W D1, D0
+    bus.set_vector(vectors::CHK, 0x2200);
+    bus.load_words(0x2200, &[0x4E71]);
+    cpu.d[0] = (-1733i32) as u32; // -1733 - 22013 = -23746 (no overflow) -> 40 cycles
+    cpu.d[1] = 22013;
+    assert_eq!(cpu.step(&mut bus), 40);
+
+    // 3. BTST Dn, #imm takes 10 cycles on MC68000 (not 8).
+    let (mut cpu, mut bus) = setup_cpu(&[0x013C, 0x0004, 0x4E71]); // BTST D0, #$04
+    cpu.d[0] = 2;
+    assert_eq!(cpu.step(&mut bus), 10);
+    assert_eq!(cpu.sr & sr::Z, 0);
+
+    // 4. MOVEM.L (A0)+, D0/A0: on MC68000, the final incremented A0 overwrites the loaded value.
+    let (mut cpu, mut bus) = setup_cpu(&[0x4CD8, 0x0101, 0x4E71]); // mask = D0(bit0) | A0(bit8)
+    cpu.a[0] = 0x3000;
+    bus.write_u32_be(0x3000, 0x1122_3344);
+    bus.write_u32_be(0x3004, 0xDEAD_BEEF);
+    assert_eq!(cpu.step(&mut bus), 12 + 2 * 8);
+    assert_eq!(cpu.d[0], 0x1122_3344);
+    assert_eq!(cpu.a[0], 0x3008); // Final post-inc address wins over 0xDEAD_BEEF on MC68000!
+}
+
+#[test]
+fn sst_regression_group0_address_error_silicon_edge_cases() {
+    // 1. Long (An)+ read fault leaves An unchanged (unlike word (An)+ which increments by +2).
+    //    AND.L D0, (A4)+ = 0xC19C
+    let (mut cpu, mut bus) = setup_cpu(&[0xC19C, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.a[4] = 0x0000_3001;
+    assert_eq!(cpu.step(&mut bus), 58); // 4 + 54
+    assert_eq!(cpu.a[4], 0x0000_3001); // Long (A4)+ NOT incremented on fault!
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 10), 0x1002); // saved_pc = inst_pc + 2
+
+    // 2. PC-relative read fault sets Program Space FC (FC=6 in Supervisor) in Group 0 SSW.
+    //    MULS.W d8(PC,D0.W), D1 = 0xC3FB, 0x0001
+    let (mut cpu, mut bus) = setup_cpu(&[0xC3FB, 0x0001, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.d[0] = 0;
+    assert_eq!(cpu.step(&mut bus), 64); // 10 + 54
+    assert_eq!(
+        bus.read_u16_be(cpu.ssp()) & 0x001F,
+        0x0010 | fc::SUPERVISOR_PROGRAM
+    );
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 10), 0x1002);
+
+    // 3. ADDX.L -(A1), -(A0) reads low word at A1-2 first and leaves A1 unchanged on fault.
+    //    ADDX.L -(A1), -(A0) = 0xD189
+    let (mut cpu, mut bus) = setup_cpu(&[0xD189, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.a[1] = 0x0000_3005;
+    assert_eq!(cpu.step(&mut bus), 60); // 6 + 54
+    assert_eq!(cpu.a[1], 0x0000_3005); // Unchanged!
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 2), 0x0000_3003); // Faulted at A1 - 2!
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 10), 0x1004); // saved_pc = inst_pc + 4
+
+    // 4. CMPM.L (A1)+, (A0)+ increments src A1 by +2 on src fault, leaves dst A0 unchanged on dst fault.
+    //    CMPM.L (A1)+, (A0)+ = 0xB189
+    let (mut cpu, mut bus) = setup_cpu(&[0xB189, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.a[1] = 0x0000_3001;
+    cpu.a[0] = 0x0000_3100;
+    assert_eq!(cpu.step(&mut bus), 58); // 4 + 54
+    assert_eq!(cpu.a[1], 0x0000_3003); // Src incremented by +2!
+
+    let (mut cpu, mut bus) = setup_cpu(&[0xB189, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.a[1] = 0x0000_3000;
+    cpu.a[0] = 0x0000_3101;
+    assert_eq!(cpu.step(&mut bus), 66); // 12 + 54
+    assert_eq!(cpu.a[1], 0x0000_3004); // Src completed (+4)
+    assert_eq!(cpu.a[0], 0x0000_3101); // Dst unchanged on fault!
+
+    // 5. DBcc odd branch target faults BEFORE decrementing Dn (saved_pc = inst_pc + 4, 60 cycles).
+    //    DBRA D0, +3 = 0x51C8, 0x0003
+    let (mut cpu, mut bus) = setup_cpu(&[0x51C8, 0x0003, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.d[0] = 0x0000_0005;
+    assert_eq!(cpu.step(&mut bus), 60); // 6 + 54
+    assert_eq!(cpu.d[0], 0x0000_0005); // Dn NOT decremented!
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 10), 0x1004);
+
+    // 6. MOVE.W D0, -(A1) prefetches next opcode into IRD BEFORE decrementing A1 & writing.
+    //    1000: MOVE.W D0, -(A1) (0x3300), 1002: NOP (0x4E71)
+    let (mut cpu, mut bus) = setup_cpu(&[0x3300, 0x4E71, 0x7001]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.a[1] = 0x0000_3003;
+    assert_eq!(cpu.step(&mut bus), 62); // 8 + 54
+    assert_eq!(cpu.a[1], 0x0000_3001); // Decremented by 2
+    assert_eq!(bus.read_u16_be(cpu.ssp() + 6), 0x4E71); // Next opcode already in IRD!
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 10), 0x1004);
+
+    // 7. MOVE.L (A0), (A1) with odd A1 holds low-word CCR flags on high-word write fault.
+    //    1000: MOVE.L (A0), (A1) (0x2290)
+    let (mut cpu, mut bus) = setup_cpu(&[0x2290, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.a[0] = 0x0000_3000;
+    cpu.a[1] = 0x0000_3101; // Odd dst
+    bus.write_u32_be(0x3000, 0x8000_0001); // High word negative, low word positive!
+    cpu.set_sr(sr::S | sr::V | sr::C);
+    assert_eq!(cpu.step(&mut bus), 66); // 12 + 54
+                                        // Stacked SR reflects low word (0x0001 -> N=0, Z=0, V=0, C=0)!
+    assert_eq!(bus.read_u16_be(cpu.ssp() + 8), sr::S);
+
+    // 8. RTS / RTE / Bcc odd target stack inst_pc + 2 (NOT the odd target PC) and exact cycles.
+    //    1000: BRA.S +3 (0x6003) -> target = 0x1005 (odd)
+    let (mut cpu, mut bus) = setup_cpu(&[0x6003, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    assert_eq!(cpu.step(&mut bus), 60); // 6 + 54
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 2), 0x1005); // access_addr = odd target
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 10), 0x1002); // saved_pc = inst_pc + 2
+
+    //    1000: RTS (0x4E75) with odd return address 0x2001 on stack
+    let (mut cpu, mut bus) = setup_cpu(&[0x4E75, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.set_ssp(0x7FFC);
+    bus.write_u32_be(0x7FFC, 0x0000_2001);
+    assert_eq!(cpu.step(&mut bus), 66); // 12 + 54
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 2), 0x2001);
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 10), 0x1002);
+
+    //    1000: UNLK A4 (0x4E5C) with odd A4 -> saved_pc = inst_pc + 4, 58 cycles
+    let (mut cpu, mut bus) = setup_cpu(&[0x4E5C, 0x4E71]);
+    bus.set_vector(vectors::ADDRESS_ERROR, 0x2600);
+    bus.load_words(0x2600, &[0x4E71]);
+    cpu.a[4] = 0x0000_4001;
+    assert_eq!(cpu.step(&mut bus), 58); // 4 + 54
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 2), 0x4001);
+    assert_eq!(bus.read_u32_be(cpu.ssp() + 10), 0x1004);
 }

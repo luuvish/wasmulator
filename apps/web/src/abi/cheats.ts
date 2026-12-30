@@ -1501,6 +1501,13 @@ export function parseCheatCode(
     );
   }
 
+  // PC-9801 / PC-9821 explicit mode: 20-bit Conventional & Extended Raw RAM cheats
+  if (systemSlug === "pc98") {
+    throw new Error(
+      `Unrecognized PC-9801/PC-9821 cheat '${rawCode}'. Use 20-bit Conventional or Extended Raw RAM format (e.g. 00100:FF, 00100:2:03E7, 001000:4:0000FFFF).`,
+    );
+  }
+
   // PCE explicit mode: Raw RAM/ROM colon syntax (above) + 8-hex non-hyphenated AAAAAAVV (matching Rust runtime-common)
   if (systemSlug === "pce") {
     if (rawCmp === undefined && /^[0-9A-F]{8}$/.test(cleaned)) {

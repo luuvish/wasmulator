@@ -117,6 +117,10 @@ import { CowOverlayPersistenceStore } from "../storage/cow-overlay.js";
 import { isOpfsLockError, OpfsLockManager } from "../storage/opfs-lock.js";
 import { OpfsStore, pc98CowOverlayKey, VirtualMemoryStickStore } from "../storage/opfs-store.js";
 import { createTransportBundle } from "../transport/transport.js";
+import {
+  hasPc98TelemetryChanged,
+  readPersistedPinnedFloppyOverride,
+} from "../worker/pc98-control.js";
 import { EmulatorWorkerClient, type TelemetryFrameEvent } from "../worker/worker-client.js";
 import "./components/wmul-cheat-panel.js";
 import "./components/wmul-display-panel.js";
@@ -196,6 +200,7 @@ import {
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
   resolveX68kRuntimeConfig,
+  shouldAllowPinningMediaFile,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldResetAfterOpfsFirmwareAutoMount,
@@ -278,6 +283,7 @@ export {
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
   resolveX68kRuntimeConfig,
+  shouldAllowPinningMediaFile,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldResetAfterOpfsFirmwareAutoMount,
@@ -319,6 +325,7 @@ export class WasmulatorApp {
   private readonly locks = new OpfsLockManager();
   private readonly ms0: VirtualMemoryStickStore;
   private readonly x68kCow: CowOverlayPersistenceStore;
+  private readonly pc98Cow: CowOverlayPersistenceStore;
   private readonly audio = new AudioEngine();
   private readonly pacer = new FramePacer();
   private readonly input: InputManager;
@@ -434,6 +441,26 @@ export class WasmulatorApp {
       },
       2000,
     );
+    this.pc98Cow = new CowOverlayPersistenceStore(
+      this.opfs,
+      this.locks,
+      {
+        exportOverlayBytes: async (reason) => {
+          if (!this.workerClient) return null;
+          const bytes = await this.workerClient.flushMediaSlot(PC98_MEDIA_SLOT.HDD0, reason);
+          if (!bytes || bytes.byteLength === 0) return null;
+          return bytes;
+        },
+        onOverlayFlushed: () => {
+          const info = this.mountedSlots.get(PC98_MEDIA_SLOT.HDD0);
+          if (info) {
+            info.dirty = false;
+          }
+          this.dirtyFloppySlots.delete(PC98_MEDIA_SLOT.HDD0);
+        },
+      },
+      2000,
+    );
     this.flushCtrl = new DebouncedFlushController(
       (reason) => this.performBatteryFlush(reason),
       2000,
@@ -520,13 +547,18 @@ export class WasmulatorApp {
         void this.refreshStoragePanel();
       }
     });
+    this.pc98Cow.onChange(() => {
+      if (this.systemSlug === "pc98") {
+        void this.refreshStoragePanel();
+      }
+    });
 
     // Acquire exclusive OPFS lock for initial save namespace
     this.locks.onChange((state) => {
       if (state.status === "read-only-conflict") {
         this.setReadOnlyConflict(true, state.reason ?? "Active in another tab.");
       } else if (state.status === "owned") {
-        this.setReadOnlyConflict(false, "");
+        this.syncReadOnlyConflictBanner();
       } else if (state.status === "released" && this.readOnlyConflict) {
         this.toast.show(
           state.reason ?? "Lock released in other tab. Click 'Claim Lock' to resume saving.",
@@ -591,6 +623,9 @@ export class WasmulatorApp {
         this.pc98CowStats = ev.pc98CowStats ?? null;
         this.pc98JitStats = ev.pc98JitStats ?? null;
         this.pc98LastVideoHeight = 0;
+        if (this.systemSlug === "pc98") {
+          this.workerClient?.setPc98TelemetryActive(this.activePanel === "storage");
+        }
         if (ev.mdConfig && this.systemSlug !== "md") {
           this.mdConfig = resolveMdRuntimeConfig(ev.mdConfig);
         }
@@ -784,6 +819,12 @@ export class WasmulatorApp {
       onPc98CowStats: (stats) => {
         this.pc98CowStats = stats;
         void this.refreshStoragePanel();
+      },
+      onPc98JitStats: (stats) => {
+        this.pc98JitStats = stats;
+        if (this.activePanel === "storage" && this.systemSlug === "pc98") {
+          void this.refreshStoragePanel();
+        }
       },
       onX68kProfileUpdated: (ev) => {
         this.x68kConfig = {
@@ -1153,6 +1194,7 @@ export class WasmulatorApp {
       void this.flushCtrl.flushNow(reason);
       void this.ms0.flushNow(reason);
       void this.x68kCow.flushNow(reason);
+      void this.pc98Cow.flushNow(reason);
       if (reason === "visibility-hidden") {
         void this.audio.suspend();
       }
@@ -1216,7 +1258,7 @@ export class WasmulatorApp {
         <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -1252,7 +1294,29 @@ export class WasmulatorApp {
       if (this.x68kCow.getActiveOverlayKey()) {
         await this.x68kCow.claimLock();
       }
-      if (!this.readOnlyConflict && !this.x68kCow.isReadOnly()) {
+      if (this.pc98Cow.getActiveOverlayKey()) {
+        await this.pc98Cow.claimLock();
+      }
+      const extraConflictKeys = new Set<string>(this.locks.getConflictingKeys());
+      for (const slot of this.mountedSlots.values()) {
+        if (slot.writable && slot.opfsKey && this.locks.isReadOnly(slot.opfsKey)) {
+          extraConflictKeys.add(slot.opfsKey);
+        }
+      }
+      const x68kCowLockKey = this.x68kCow.getActiveOverlayKey()
+        ? `cow/${this.x68kCow.getActiveOverlayKey()}`
+        : null;
+      const pc98CowLockKey = this.pc98Cow.getActiveOverlayKey()
+        ? `cow/${this.pc98Cow.getActiveOverlayKey()}`
+        : null;
+      for (const key of extraConflictKeys) {
+        if (key === this.currentMediaKey || key === x68kCowLockKey || key === pc98CowLockKey) {
+          continue;
+        }
+        await this.locks.acquire(key);
+      }
+      this.syncReadOnlyConflictBanner();
+      if (!this.readOnlyConflict && !this.x68kCow.isReadOnly() && !this.pc98Cow.isReadOnly()) {
         this.toast.show("OPFS exclusive save lock acquired.", "info");
       } else {
         this.toast.show("Another tab still holds the lock. Close the other tab and retry.", "warn");
@@ -2180,13 +2244,17 @@ export class WasmulatorApp {
     });
     this.root.addEventListener("wmul:pc98-reset-cow-overlay", async (ev) => {
       const { slotId } = (ev as CustomEvent<{ slotId: number }>).detail;
-      if (this.readOnlyConflict) {
+      if (this.pc98Cow.isReadOnly() || this.readOnlyConflict) {
         this.toast.show("Cannot reset CoW overlay while in Read-Only Lock Conflict mode.", "warn");
         return;
       }
       const hddInfo = this.mountedSlots.get(slotId);
-      if (hddInfo) {
+      if (this.pc98Cow.getActiveOverlayKey()) {
+        await this.pc98Cow.resetPersistedOverlay();
+      } else if (hddInfo) {
         await this.opfs.deleteCowOverlay(hddInfo.opfsKey);
+      }
+      if (hddInfo) {
         hddInfo.dirty = false;
       }
       this.dirtyFloppySlots.delete(slotId);
@@ -2199,6 +2267,7 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:flush-saves", () => {
       void this.flushCtrl.flushNow("manual-save");
       void this.x68kCow.flushNow("manual-save");
+      void this.pc98Cow.flushNow("manual-save");
     });
     this.root.addEventListener("wmul:pin-media", () => void this.pinCurrentMedia());
     this.root.addEventListener("wmul:eject-media", () => void this.ejectCurrentMedia());
@@ -2344,6 +2413,7 @@ export class WasmulatorApp {
     await this.flushCtrl.flushNow("eject");
     await this.x68kCow.detach("eject");
     this.x68kCowStats = null;
+    await this.pc98Cow.detach("eject");
     this.locks.release(this.currentMediaKey);
     for (const slotId of Array.from(this.mountedSlots.keys())) {
       this.workerClient?.ejectMedia(slotId);
@@ -2382,9 +2452,15 @@ export class WasmulatorApp {
     const isMdSave = this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE;
     const isSmsSave = this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
+    const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     if (isX68kHdd) {
       await this.x68kCow.detach("eject");
       this.x68kCowStats = null;
+      this.syncReadOnlyConflictBanner();
+    } else if (isPc98Hdd) {
+      await this.pc98Cow.detach("eject");
+      this.pc98CowStats = null;
+      this.syncReadOnlyConflictBanner();
     } else if (
       isSnesSram ||
       isNdsSave ||
@@ -2479,6 +2555,9 @@ export class WasmulatorApp {
                       : this.mountedSlots.size > 0;
     const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
     this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? null) : null;
+    if (!this.hasMountedMedia) {
+      this.currentMediaBacking = undefined;
+    }
     this.toolbarEl.update({ mediaName: this.currentMediaName });
     this.syncEmptyStateOverlay();
     await this.refreshStoragePanel();
@@ -2502,12 +2581,12 @@ export class WasmulatorApp {
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
     if (
-      !bytes &&
+      (!bytes || bytes.byteLength === 0) &&
       (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram || isMdSave || isSmsSave)
     ) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
-    if (!bytes) {
+    if (!bytes || bytes.byteLength === 0) {
       this.toast.show(
         isSnesSram
           ? "No battery SRAM data available to export."
@@ -2583,6 +2662,7 @@ export class WasmulatorApp {
     this.ms0.releaseLock();
     await this.x68kCow.detach("eject");
     this.x68kCowStats = null;
+    await this.pc98Cow.detach("eject");
     this.utilityModalEl.clear();
     this.locks.release(this.currentMediaKey);
     this.input.stopAllRumble();
@@ -2663,18 +2743,38 @@ export class WasmulatorApp {
       : isX68kHdd
         ? x68kCowOverlayKey(name)
         : `${this.systemSlug}-dsk-${name}`;
+    const persistedFloppy = await readPersistedPinnedFloppyOverride(
+      this.opfs,
+      opfsKey,
+      isWritable,
+      isPc98Hdd || isX68kHdd,
+    );
     this.mountedSlots.set(targetSlot, {
       slotId: targetSlot,
       name,
-      sizeBytes,
-      writable: isX68kHdd ? true : isWritable,
+      sizeBytes: persistedFloppy ? persistedFloppy.byteLength : sizeBytes,
+      writable: isX68kHdd || isPc98Hdd ? true : isWritable,
       dirty: false,
       opfsKey,
     });
     this.hasMountedMedia = true;
     const primarySlot = this.mountedSlots.get(0) ?? this.mountedSlots.get(targetSlot);
     this.currentMediaName = primarySlot?.name ?? name;
-    this.workerClient?.mountPinnedMedia(targetSlot, name, key, isX68kHdd ? true : isWritable);
+    if (isPc98Hdd) {
+      const { lockState } = await this.pc98Cow.attach(opfsKey);
+      if (lockState.status === "read-only-conflict") {
+        this.setReadOnlyConflict(
+          true,
+          lockState.reason ?? "PC-98 CoW HDD overlay locked by another tab.",
+        );
+      }
+      this.workerClient?.mountPinnedMedia(targetSlot, name, key, true);
+    } else if (persistedFloppy) {
+      this.workerClient?.mountMediaBytes(targetSlot, name, persistedFloppy, true);
+      this.toast.show(`Restored persisted writable disk '${name}' from OPFS.`, "info", 3200);
+    } else {
+      this.workerClient?.mountPinnedMedia(targetSlot, name, key, isX68kHdd ? true : isWritable);
+    }
     if (isX68kHdd) {
       const { lockState, savedOverlay } = await this.x68kCow.attach(opfsKey);
       if (lockState.status === "read-only-conflict") {
@@ -2886,9 +2986,10 @@ export class WasmulatorApp {
       return;
     }
 
-    // Flush existing dirty floppy in this slot before hot-swapping
+    const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
+    // Flush existing dirty floppy in this slot before hot-swapping (PC-98 HDD0 is flushed via pc98Cow.attach)
     const prevSlot = this.mountedSlots.get(slotId);
-    if (prevSlot?.writable && prevSlot.dirty) {
+    if (!isPc98Hdd && prevSlot?.writable && prevSlot.dirty) {
       await this.flushSingleFloppySlot(slotId, "eject");
     }
 
@@ -2898,16 +2999,23 @@ export class WasmulatorApp {
       this.currentFile = file;
       this.currentMediaKey = `${this.systemSlug}-${file.name}`;
       await this.acquireSaveLock(this.currentMediaKey);
-    } else if (isPceDisc) {
-      // Always allow pinning an optical CD-ROM² disc to OPFS Library even when a HuCard is mounted
+    } else if (shouldAllowPinningMediaFile(this.systemSlug, slotId, isHotSwappable)) {
+      // Always allow pinning hot-swappable optical discs (PCE CD-ROM² / PC-9821 IDE CD-ROM) to OPFS Library
       this.currentFile = file;
     }
 
-    const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     const opfsKey = isPc98Hdd
       ? pc98CowOverlayKey(file.name)
       : `${this.systemSlug}-dsk-${file.name}`;
     if (isPc98Hdd) {
+      // Acquire dedicated PC-98 HDD0 CoW lock (survives later FDD0 mounts) and flush any previous HDD0 overlay
+      const { lockState } = await this.pc98Cow.attach(opfsKey);
+      if (lockState.status === "read-only-conflict") {
+        this.setReadOnlyConflict(
+          true,
+          lockState.reason ?? "PC-98 CoW HDD overlay locked by another tab.",
+        );
+      }
       // Stream base HDD (>64 MiB FileReaderSync or <=64 MiB RAM) directly in Worker without
       // duplicating the immutable base HDD into OPFS; worker auto-restores sparse WCOV overlay.
       this.workerClient?.mountMediaFile(slotId, file, true);
@@ -3212,6 +3320,15 @@ export class WasmulatorApp {
     if (state.status === "read-only-conflict") {
       this.setReadOnlyConflict(true, state.reason ?? "Held by another browser tab.");
     } else {
+      this.syncReadOnlyConflictBanner();
+    }
+  }
+
+  private syncReadOnlyConflictBanner(): void {
+    const remaining = this.locks.getFirstConflict();
+    if (remaining) {
+      this.setReadOnlyConflict(true, remaining.reason ?? "Held by another browser tab.");
+    } else {
       this.setReadOnlyConflict(false, "");
     }
   }
@@ -3327,7 +3444,8 @@ export class WasmulatorApp {
         !(this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) &&
         !(this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) &&
-        !(this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0),
+        !(this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) &&
+        !(this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0),
     );
     for (const slotId of slotsToFlush) {
       await this.flushSingleFloppySlot(slotId, reason);
@@ -3339,7 +3457,7 @@ export class WasmulatorApp {
     const info = this.mountedSlots.get(slotId);
     if (!info || !info.writable) return;
     const bytes = await this.workerClient.flushMediaSlot(slotId, reason);
-    if (!bytes) return;
+    if (!bytes || bytes.byteLength === 0) return;
     try {
       if (this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
         await this.opfs.writeCowOverlay(info.opfsKey, bytes);
@@ -3646,6 +3764,7 @@ export class WasmulatorApp {
       void this.flushCtrl.flushNow("pause");
       void this.ms0.flushNow("pause");
       void this.x68kCow.flushNow("pause");
+      void this.pc98Cow.flushNow("pause");
     }
   }
 
@@ -3671,6 +3790,9 @@ export class WasmulatorApp {
       el.hidden = el.dataset.tab !== this.activePanel;
     });
     this.toolbarEl.update({ activePanel: this.activePanel });
+    if (this.systemSlug === "pc98") {
+      this.workerClient?.setPc98TelemetryActive(this.activePanel === "storage");
+    }
     if (this.activePanel === "storage") {
       void this.refreshStoragePanel();
     } else if (this.activePanel === "input") {
@@ -3832,6 +3954,7 @@ export class WasmulatorApp {
       pc88Config: this.systemSlug === "pc88" ? this.pc88Config : null,
       pc98Config: this.systemSlug === "pc98" ? this.pc98Config : null,
       pc98CowStats: this.systemSlug === "pc98" ? this.pc98CowStats : null,
+      pc98CowReadOnly: this.systemSlug === "pc98" ? this.pc98Cow.isReadOnly() : false,
       pc98JitStats: this.systemSlug === "pc98" ? this.pc98JitStats : null,
       mdRegion: this.systemSlug === "md" ? this.mdConfig.region : null,
       smsProfile: this.systemSlug === "sms" ? this.smsConfig.profile : null,
@@ -3860,11 +3983,19 @@ export class WasmulatorApp {
       this.cassetteStatus = ev.cassetteStatus;
     }
     if (this.systemSlug === "pc98") {
+      const prevCow = this.pc98CowStats;
+      const prevJit = this.pc98JitStats;
       if (ev.pc98CowStats !== undefined) {
         this.pc98CowStats = ev.pc98CowStats;
       }
       if (ev.pc98JitStats !== undefined) {
         this.pc98JitStats = ev.pc98JitStats;
+      }
+      if (
+        this.activePanel === "storage" &&
+        hasPc98TelemetryChanged(prevCow, this.pc98CowStats, prevJit, this.pc98JitStats)
+      ) {
+        void this.refreshStoragePanel();
       }
       if (
         typeof ev.videoHeight === "number" &&
@@ -3886,6 +4017,7 @@ export class WasmulatorApp {
             nativeFpsNum: fps.num,
             nativeFpsDen: fps.den,
           });
+          this.pacer.resetClock();
         }
       }
     }
@@ -3909,13 +4041,23 @@ export class WasmulatorApp {
     if (ev.batteryDirty && !this.readOnlyConflict) {
       needsFlush = true;
     }
-    if (ev.dirtyMediaSlots && ev.dirtyMediaSlots.length > 0 && !this.readOnlyConflict) {
+    if (ev.dirtyMediaSlots && ev.dirtyMediaSlots.length > 0) {
       for (const slotId of ev.dirtyMediaSlots) {
-        this.dirtyFloppySlots.add(slotId);
-        const info = this.mountedSlots.get(slotId);
-        if (info) info.dirty = true;
+        if (this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+          if (!this.pc98Cow.isReadOnly() && !this.readOnlyConflict) {
+            const info = this.mountedSlots.get(slotId);
+            if (info) info.dirty = true;
+            this.pc98Cow.markDirty();
+          }
+          continue;
+        }
+        if (!this.readOnlyConflict) {
+          this.dirtyFloppySlots.add(slotId);
+          const info = this.mountedSlots.get(slotId);
+          if (info) info.dirty = true;
+          needsFlush = true;
+        }
       }
-      needsFlush = true;
     }
     if (needsFlush) {
       this.flushCtrl.markDirty();
@@ -3993,7 +4135,7 @@ export class WasmulatorApp {
             "Drop a .d88 / .d77 / .t88 / .cmt file here or click Open ROM";
         } else if (this.systemSlug === "pc98") {
           promptEl.textContent =
-            "Drop a .fdi / .d88 / .hdi / .nhd / .iso image here or click Open ROM";
+            "Drop a .fdi / .d88 / .d98 / .hdi / .nhd / .iso image here or click Open ROM";
         } else if (this.systemSlug === "md") {
           promptEl.textContent =
             "Drop a .md / .gen / .smd Mega Drive ROM here or click Open ROM";
@@ -4156,6 +4298,7 @@ export class WasmulatorApp {
     this.micCapture.dispose();
     this.ms0.dispose();
     this.x68kCow.dispose();
+    this.pc98Cow.dispose();
     this.flushCtrl.dispose();
     this.locks.dispose();
     this.audio.dispose();

@@ -179,11 +179,11 @@ DISK_SPECS: tuple[DiskSpec, ...] = (
 
 # Deterministic SHA-256 checksums for all 6 generated PC-98 open test images (verified by `--verify`).
 EXPECTED_SHA256: dict[str, str] = {
-    "pc98-ipl-gdc-kanji.fdi": "022a6a9e01e62df29dcb730b79e884515ca6805b42077996b0a9fb044f86103f",
-    "pc98-grcg-egc-16col.fdi": "441001e876cf233af4570966601152385a82ac4f925feac212bd047414aab68b",
-    "pc98-pegc-386-pm-fpu.fdi": "e58baff9bb69e60e8b0638ef7899c33b60db6f3627506474bf88c469684d780b",
-    "pc98-opn-86-cs4231.fdi": "ef11908d3a9cde381834d635e44d3dfd6f1d77b5a668aa0853d0392c77193f26",
-    "pc98-fdd-hdd-cow.fdi": "d024608e57d8f5558eb5c70f8defe295d222a27a6e1e4e4acba6a083e31fe257",
+    "pc98-ipl-gdc-kanji.fdi": "194b368c5eb9d6ec3fca28751d71c52be477a788371b4c0779fd3957e18ebdce",
+    "pc98-grcg-egc-16col.fdi": "4e0cdeaca3a6b9b14ed10e263bdebc725dbbe17104d6391488e4eb66cd561508",
+    "pc98-pegc-386-pm-fpu.fdi": "3ebb96e142c03288ba35e670e0929dea742fc8b4db5e93c06a2602a62f027721",
+    "pc98-opn-86-cs4231.fdi": "7228e0aec95780ab6d80bd3227fc304d77819367eb6362b40872571d28e8d28f",
+    "pc98-fdd-hdd-cow.fdi": "9ab725ea933f877db17075d84584a0f35fd4a3e3f403c56fd263033ea118c6b3",
     "pc98-hdd-boot.hdi": "1b500b59443355b0b6e74e0e0f4e73c4502eea0cf842305fcdff7d0252c456f8",
 }
 
@@ -240,23 +240,27 @@ def make_pte(phys_addr: int, flags: int = 0x03) -> int:
 def pc98_tvram_kanji_words(jis: int) -> tuple[int, int]:
     """Convert a 7-bit JIS X 0208 code into PC-98 TVRAM `(left_u16, right_u16)` cell words.
 
-    On NEC PC-9801 TVRAM (`$A0000`), full-width Kanji occupy two consecutive 16-bit LE words:
+    On authentic NEC PC-9801 TVRAM (`$A0000`), full-width Kanji occupy two consecutive
+    16-bit LE words where word bit 15 (`ch_hi |= 0x80`) selects the right half:
     - Left cell:  `lo = (jis_hi - 0x20) & 0x7F`, `hi = jis_lo & 0x7F`
-    - Right cell: `lo = ((jis_hi - 0x20) & 0x7F) | 0x80`, `hi = jis_lo & 0x7F`
+    - Right cell: `lo = (jis_hi - 0x20) & 0x7F`, `hi = (jis_lo & 0x7F) | 0x80`
     """
     jis_hi = (jis >> 8) & 0x7F
     jis_lo = jis & 0x7F
     if jis_hi < 0x21 or jis_lo < 0x21:
         raise ValueError(f"Invalid JIS X 0208 code: {jis:#06x}")
-    lo_left = (jis_hi - 0x20) & 0x7F
-    lo_right = lo_left | 0x80
-    return ((jis_lo << 8) | lo_left, (jis_lo << 8) | lo_right)
+    lo_code = (jis_hi - 0x20) & 0x7F
+    w_left = (jis_lo << 8) | lo_code
+    w_right = ((jis_lo | 0x80) << 8) | lo_code
+    return (w_left, w_right)
 
 
 def pc98_cg_ports_for_jis(jis: int) -> tuple[int, int]:
-    """Convert an ANK (`0x00..0xFF`) or JIS X 0208 code to PC-98 CG ports `($A1, $A3)`.
+    """Convert an ANK (`0x00..0xFF`) or JIS X 0208 code to authentic PC-98 CG ports `($A1, $A3)`.
 
-    Exact inverse of `crates/chips/jis-font/src/rom_map.rs::pc98_cg_port_to_jis`.
+    Matches real NEC PC-9801 hardware and `crates/chips/jis-font/src/rom_map.rs::pc98_cg_port_to_jis`:
+    - ANK:   `$A1 = 0x00`, `$A3 = ank_code` (`0x00..0xFF`)
+    - Kanji: `$A1 = jis_lo` (`0x21..0x7E`), `$A3 = jis_hi - 0x20` (`0x01..0x5F`)
     """
     if 0 <= jis <= 0xFF:
         return (0x00, jis & 0xFF)
@@ -264,7 +268,7 @@ def pc98_cg_ports_for_jis(jis: int) -> tuple[int, int]:
     jis_lo = jis & 0x7F
     if jis_hi < 0x21 or jis_lo < 0x21:
         raise ValueError(f"Invalid JIS X 0208 code: {jis:#06x}")
-    return ((jis_hi - 0x20) & 0x7F, jis_lo)
+    return (jis_lo, (jis_hi - 0x20) & 0x7F)
 
 
 class X86Assembler:
@@ -1440,8 +1444,8 @@ def build_fdd_ipl(stage2_sectors: int) -> bytes:
     a.mov_r8_imm8(AL, 0x90)
     a.label("have_daua")
 
-    # INT 1Bh AH=0x06 (Read Data): BX=bytes, CH=3 (1024 B), CL=0, DH=0, DL=2, ES:BP=0800:0000
-    a.mov_r8_imm8(AH, 0x06)
+    # INT 1Bh AH=0x56 (MFM+Seek Read Data): BX=bytes, CH=3 (1024 B), CL=0, DH=0, DL=2, ES:BP=0800:0000
+    a.mov_r8_imm8(AH, 0x56)
     a.mov_r16_imm16(BX, stage2_sectors * FDI_SECTOR_SIZE)
     a.mov_r8_imm8(CH, FDI_SECTOR_SIZE_CODE)
     a.mov_r8_imm8(CL, 0x00)
@@ -1583,6 +1587,7 @@ def _build_disk1_ipl_gdc_kanji() -> bytes:
     a.mov_m16_al(TELEMETRY_OFF + 0x02)
     a.out8(0x68, 0x0F)  # Display ON
     a.out8(0x68, 0x0A)  # KAC=0 (CG code access mode)
+    a.out8(0x68, 0x00)  # ATR-SEL=0 (VL vertical-line attribute mode for Row 4 VLINE sample)
     a.out8(0x62, 0x0D)  # Master GDC START
     a.out8(0xA4, 0x00)  # Display page 0
     a.out8(0xA6, 0x00)  # Draw page 0
@@ -3326,9 +3331,9 @@ def _build_disk5_fdd_hdd_cow() -> bytes:
     a.alu_r8_imm8(ALU_ADD, AL, 29)
     a.loop_short("fdd_fill")
 
-    # INT 1Bh AH=0x05 Write 1024 B to FDD0 (0x90) C=1/H=0/R=1
+    # INT 1Bh AH=0x55 (MFM+Seek Write) 1024 B to FDD0 (0x90) C=1/H=0/R=1
     a.mov_m16_imm8(TELEMETRY_OFF + 0x01, 0)
-    a.mov_r16_imm16(AX, 0x0590)
+    a.mov_r16_imm16(AX, 0x5590)
     a.mov_r16_imm16(BX, FDI_SECTOR_SIZE)
     a.mov_r8_imm8(CH, FDI_SECTOR_SIZE_CODE)
     a.mov_r8_imm8(CL, 1)  # Cylinder 1
@@ -3350,8 +3355,8 @@ def _build_disk5_fdd_hdd_cow() -> bytes:
     a.rep()
     a.stosw()
 
-    # INT 1Bh AH=0x06 Read 1024 B back from FDD0 C=1/H=0/R=1 into 0800:7800
-    a.mov_r16_imm16(AX, 0x0690)
+    # INT 1Bh AH=0x56 (MFM+Seek Read) 1024 B back from FDD0 C=1/H=0/R=1 into 0800:7800
+    a.mov_r16_imm16(AX, 0x5690)
     a.mov_r16_imm16(BX, FDI_SECTOR_SIZE)
     a.mov_r8_imm8(CH, FDI_SECTOR_SIZE_CODE)
     a.mov_r8_imm8(CL, 1)

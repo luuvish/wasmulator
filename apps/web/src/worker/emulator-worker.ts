@@ -17,7 +17,6 @@ import {
 import {
   createZeroRumbleState,
   PC98_MEDIA_SLOT,
-  PCE_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
   type CoreInstance,
   type MovieStats,
@@ -74,7 +73,10 @@ import {
   queryPc98CowStats,
   queryPc98DiskInfo,
   queryPc98JitStats,
+  resolveActiveMediaBackingAfterEject,
   restorePc98CowOverlayFromOpfs,
+  shouldOpenPinnedBlockDeviceWritable,
+  shouldPollPc98FrameTelemetry,
 } from "./pc98-control.js";
 import {
   dispatchPspControlMessage,
@@ -119,6 +121,8 @@ const rewindBuffer = new RewindBuffer(64, 1);
 const scratchInput = new Uint8Array(INPUT_FRAME_BYTES);
 
 let activeMediaBacking: BlockBackingKind | undefined;
+let pc98TelemetryActive = false;
+let pc98TelemetryStepCounter = 0;
 let movieMode: "idle" | "recording" | "playing" = "idle";
 let recordedFrames: Uint8Array[] = [];
 let recordedInitialState: Uint8Array = new Uint8Array(0);
@@ -127,6 +131,47 @@ let playbackCursor = 0;
 
 function post(msg: WorkerToMainMessage, transfer?: Transferable[]): void {
   workerScope.postMessage(msg, transfer);
+}
+
+async function restorePc98HddCowOverlay(
+  activeCore: CoreInstance,
+  imageName: string,
+  slotId: number,
+): Promise<string> {
+  if (activeCore.descriptor.slug !== "pc98" || slotId !== PC98_MEDIA_SLOT.HDD0) {
+    return "";
+  }
+  try {
+    const cowRes = await restorePc98CowOverlayFromOpfs(activeCore, opfsStore, imageName, slotId);
+    if (cowRes.stats) {
+      post({ type: "pc98-cow-stats", stats: cowRes.stats });
+    }
+    if (cowRes.warning) {
+      post({ type: "notice", severity: "warn", message: cowRes.warning });
+      return " · Fresh CoW overlay (ignored corrupt OPFS .wcov)";
+    }
+    if (cowRes.restored) {
+      return ` · Restored CoW overlay (${(cowRes.overlayBytes / 1024).toFixed(1)} KiB)`;
+    }
+    return "";
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    try {
+      activeCore.importCowOverlay?.(slotId, new Uint8Array(0));
+    } catch {
+      // Base HDD remains mounted cleanly even if overlay reset is unavailable
+    }
+    const stats = queryPc98CowStats(activeCore);
+    if (stats) {
+      post({ type: "pc98-cow-stats", stats });
+    }
+    post({
+      type: "notice",
+      severity: "warn",
+      message: `Ignored PC-98 CoW overlay for '${imageName}' (${detail}); falling back to a fresh overlay.`,
+    });
+    return " · Fresh CoW overlay (ignored corrupt OPFS .wcov)";
+  }
 }
 
 function getRewindStats() {
@@ -158,6 +203,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
   core?.dispose();
   rewindBuffer.clear();
   ramSearcher.reset();
+  pc98TelemetryStepCounter = 0;
   movieMode = "idle";
   recordedFrames = [];
   playbackMovie = null;
@@ -409,13 +455,14 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           try {
             const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
             if (syncHandle) {
-              const isX68kCowHdd =
-                core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0;
-              // Keep pinned X68000 HDD base read-only so all writes stay inside the sparse WCOV overlay
+              const isCowHdd =
+                (core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0) ||
+                (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0);
+              // Keep pinned X68000 / PC-98 HDD base read-only so all writes stay inside the sparse WCOV overlay
               const dev = new OpfsSyncHandleBlockDevice(
                 msg.name,
                 syncHandle,
-                isX68kCowHdd ? false : isWritable,
+                shouldOpenPinnedBlockDeviceWritable(core.descriptor.slug, msg.slotId, isWritable),
               );
               const mounted = mountLargeMediaDevice(
                 core,
@@ -441,20 +488,11 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               if (pc98Disk) {
                 post({ type: "pc98-disk-info", info: pc98Disk });
               }
-              let cowNotice = "";
-              if (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) {
-                const cowRes = await restorePc98CowOverlayFromOpfs(core, opfsStore, msg.name, msg.slotId);
-                if (cowRes.stats) {
-                  post({ type: "pc98-cow-stats", stats: cowRes.stats });
-                }
-                if (cowRes.restored) {
-                  cowNotice = ` · Restored CoW overlay (${(cowRes.overlayBytes / 1024).toFixed(1)} KiB)`;
-                }
-              }
+              const cowNotice = await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
               post({
                 type: "notice",
                 severity: "info",
-                message: `Mounted pinned OPFS image '${msg.name}' (${(dev.byteLength / (1024 * 1024)).toFixed(1)} MiB · ${isX68kCowHdd ? "Pinned OPFS Base + CoW Overlay" : mounted.hostStreamed ? "OPFS SyncAccessHandle stream" : mounted.fullBytesLoaded ? "OPFS full image" : "header + block cache"}${cowNotice}).`,
+                message: `Mounted pinned OPFS image '${msg.name}' (${(dev.byteLength / (1024 * 1024)).toFixed(1)} MiB · ${isCowHdd ? "Pinned OPFS Base + CoW Overlay" : mounted.hostStreamed ? "OPFS SyncAccessHandle stream" : mounted.fullBytesLoaded ? "OPFS full image" : "header + block cache"}${cowNotice}).`,
               });
               break;
             }
@@ -485,16 +523,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               if (pc98Disk) {
                 post({ type: "pc98-disk-info", info: pc98Disk });
               }
-              let cowNotice = "";
-              if (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) {
-                const cowRes = await restorePc98CowOverlayFromOpfs(core, opfsStore, msg.name, msg.slotId);
-                if (cowRes.stats) {
-                  post({ type: "pc98-cow-stats", stats: cowRes.stats });
-                }
-                if (cowRes.restored) {
-                  cowNotice = ` · Restored CoW overlay (${(cowRes.overlayBytes / 1024).toFixed(1)} KiB)`;
-                }
-              }
+              const cowNotice = await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
               post({
                 type: "notice",
                 severity: "info",
@@ -566,16 +595,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           if (pc98Disk) {
             post({ type: "pc98-disk-info", info: pc98Disk });
           }
-          let cowNotice = "";
-          if (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) {
-            const cowRes = await restorePc98CowOverlayFromOpfs(core, opfsStore, msg.name, msg.slotId);
-            if (cowRes.stats) {
-              post({ type: "pc98-cow-stats", stats: cowRes.stats });
-            }
-            if (cowRes.restored) {
-              cowNotice = ` · Restored CoW overlay (${(cowRes.overlayBytes / 1024).toFixed(1)} KiB)`;
-            }
-          }
+          const cowNotice = await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
           const slotLabel = slotDesc?.label ?? `Slot ${msg.slotId}`;
           const isX68kHdd =
             core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0;
@@ -604,12 +624,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           if (pc98Disk) {
             post({ type: "pc98-disk-info", info: pc98Disk });
           }
-          if (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) {
-            const cowRes = await restorePc98CowOverlayFromOpfs(core, opfsStore, msg.name, msg.slotId);
-            if (cowRes.stats) {
-              post({ type: "pc98-cow-stats", stats: cowRes.stats });
-            }
-          }
+          await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
         }
       } catch (err) {
         post({
@@ -623,19 +638,12 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "eject-media": {
       const slotDesc = core?.descriptor.mediaSlots.find((s) => s.slotId === msg.slotId);
       blockStorage.eject(msg.slotId);
-      if (
-        msg.slotId === 0 ||
-        (core?.descriptor.slug === "pce" && msg.slotId === PCE_MEDIA_SLOT.CDROM_DISC) ||
-        (core?.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0)
-      ) {
-        activeMediaBacking =
-          blockStorage.get(0)?.kind ??
-          (core?.descriptor.slug === "pce"
-            ? blockStorage.get(PCE_MEDIA_SLOT.CDROM_DISC)?.kind
-            : core?.descriptor.slug === "x68k"
-              ? blockStorage.get(X68K_MEDIA_SLOT.HDD0)?.kind
-              : undefined);
-      }
+      activeMediaBacking = resolveActiveMediaBackingAfterEject(
+        core?.descriptor.slug,
+        msg.slotId,
+        blockStorage,
+        activeMediaBacking,
+      );
       core?.ejectMedia(msg.slotId);
       if (!slotDesc?.hotSwappable) {
         rewindBuffer.clear();
@@ -902,8 +910,27 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       if (result.response) {
         if (result.response.type === "pc98-profile-updated") {
           post({ ...result.response, rewindStats: getRewindStats() });
+          const jitStats = queryPc98JitStats(core);
+          if (jitStats) {
+            post({ type: "pc98-jit-stats", stats: jitStats });
+          }
         } else {
           post(result.response);
+        }
+      }
+      break;
+    }
+
+    case "set-pc98-telemetry-active": {
+      pc98TelemetryActive = Boolean(msg.active);
+      if (pc98TelemetryActive && core?.descriptor.slug === "pc98") {
+        const cowStats = queryPc98CowStats(core);
+        if (cowStats) {
+          post({ type: "pc98-cow-stats", stats: cowStats });
+        }
+        const jitStats = queryPc98JitStats(core);
+        if (jitStats) {
+          post({ type: "pc98-jit-stats", stats: jitStats });
         }
       }
       break;
@@ -991,7 +1018,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           bytes = read > 0 ? buf.subarray(0, read) : null;
         }
       }
-      if (bytes) {
+      if (bytes && bytes.byteLength > 0) {
         const copy = new Uint8Array(bytes);
         post(
           {
@@ -1018,6 +1045,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "reset": {
       core?.reset(msg.kind);
       rewindBuffer.clear();
+      pc98TelemetryStepCounter = 0;
       sabAudio?.clear();
       if (audioPort) {
         audioPort.postMessage({ type: "clear" });
@@ -1093,6 +1121,22 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       const dirtyMediaSlots = core.consumeDirtyMediaSlots?.() ?? [];
       const batteryDirty = core.consumeBatteryDirty();
       const pspUtilityDialog = pollCorePspUtilityDialog(core) ?? undefined;
+      let pc98CowStats = undefined;
+      let pc98JitStats = undefined;
+      if (core.descriptor.slug === "pc98") {
+        pc98TelemetryStepCounter++;
+        const { pollCow, pollJit } = shouldPollPc98FrameTelemetry(
+          pc98TelemetryStepCounter,
+          dirtyMediaSlots.includes(PC98_MEDIA_SLOT.HDD0),
+          pc98TelemetryActive,
+        );
+        if (pollCow) {
+          pc98CowStats = queryPc98CowStats(core);
+        }
+        if (pollJit) {
+          pc98JitStats = queryPc98JitStats(core);
+        }
+      }
       post(
         {
           type: "frame-done",
@@ -1124,8 +1168,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
           psx3dScale: core.descriptor.slug === "psx" ? (activeScale3d as Psx3dScale) : undefined,
           pspUtilityDialog,
-          pc98CowStats: core.descriptor.slug === "pc98" ? queryPc98CowStats(core) : undefined,
-          pc98JitStats: core.descriptor.slug === "pc98" ? queryPc98JitStats(core) : undefined,
+          pc98CowStats,
+          pc98JitStats,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
       );

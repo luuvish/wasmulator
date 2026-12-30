@@ -484,8 +484,8 @@ impl Vdp {
                     self.addr_reg = (self.addr_reg + 1) & 0x3FFF;
                 }
                 2 => {
-                    // Code 2: VDP Register Write (`R0..=R10`).
-                    let reg = usize::from(val & 0x0F);
+                    // Code 2: VDP Register Write (`R0..=R10` on SMS/GG, `R0..=R7` on SG-1000 TMS9918A).
+                    let reg = usize::from(val & if self.profile.is_sg1000() { 0x07 } else { 0x0F });
                     if reg < self.regs.len() {
                         self.regs[reg] = self.ctrl_latch_byte;
                         if reg == 0 || reg == 1 {
@@ -564,7 +564,9 @@ impl Vdp {
         let backdrop = self.cached_palette[16 + usize::from(self.regs[7] & 0x0F)];
 
         // Display blanking (`R1` bit 6 = 0): entire scanline renders as backdrop color.
+        // Hardware still scans SAT Y-table for sprite overflow (OVR), while suppressing COL.
         if (self.regs[1] & 0x40) == 0 {
+            self.eval_mode4_sprite_overflow_only(y, mode);
             if self.present_video {
                 let row = &mut self.framebuffer[row_base..row_base + SMS_DISPLAY_MAX_WIDTH * 4];
                 for px in row.chunks_exact_mut(4) {
@@ -607,8 +609,30 @@ impl Vdp {
         let v_scroll_active = usize::from(self.v_scroll_latch);
 
         // Compute both scrolled and locked Y coordinates once per scanline.
-        let y_scrolled = (y + v_scroll_active) % map_height_px;
-        let y_locked = y % map_height_px;
+        // In 192-line mode (28 rows = 224 px):
+        // - R9 < 224 wraps cleanly at 224 (`0..223`).
+        // - R9 >= 224 (`224..255`) counts through rows 28..31 and wraps at 256 -> 0 (hardware quirk).
+        let y_sum = y + v_scroll_active;
+        let y_scrolled = if map_height_px == 256 {
+            y_sum & 255
+        } else if v_scroll_active >= 224 {
+            if y_sum >= 256 {
+                y_sum - 256
+            } else {
+                y_sum
+            }
+        } else if y_sum >= 224 {
+            y_sum - 224
+        } else {
+            y_sum
+        };
+        let y_locked = if map_height_px == 256 {
+            y & 255
+        } else if y >= 224 {
+            y - 224
+        } else {
+            y
+        };
 
         let coarse_x_start = usize::from((32u8.wrapping_sub(h_scroll >> 3)) & 31);
         let fine_x = usize::from(h_scroll & 7);
@@ -712,6 +736,32 @@ impl Vdp {
         }
     }
 
+    /// Evaluates SAT Y-coordinates for Mode 4 sprite overflow (`OVR`) when display is blanked.
+    fn eval_mode4_sprite_overflow_only(&mut self, y: usize, mode: VdpMode) {
+        let sat_base = (usize::from(self.regs[5] & 0x7E)) << 7;
+        let tall = (self.regs[1] & 0x02) != 0;
+        let zoom = (self.regs[1] & 0x01) != 0;
+        let base_h: u8 = if tall { 16 } else { 8 };
+        let eff_h: u8 = if zoom { base_h * 2 } else { base_h };
+        let stop_at_d0 = matches!(mode, VdpMode::Mode4_192);
+        let mut active_count = 0usize;
+
+        for i in 0..64usize {
+            let y_raw = self.vram[(sat_base + i) & 0x3FFF];
+            if stop_at_d0 && y_raw == 0xD0 {
+                break;
+            }
+            let diff = (y as u8).wrapping_sub(y_raw.wrapping_add(1));
+            if diff < eff_h {
+                if active_count >= 8 {
+                    self.status |= 0x40;
+                    break;
+                }
+                active_count += 1;
+            }
+        }
+    }
+
     /// Evaluates Mode 4 sprites for scanline `y`, updating `OVR`/`COL` status bits and `sp_pixels`.
     fn eval_mode4_sprites(&mut self, y: usize, mode: VdpMode, sp_pixels: &mut [u8; 256]) {
         let sat_base = (usize::from(self.regs[5] & 0x7E)) << 7;
@@ -788,7 +838,10 @@ impl Vdp {
                 if color != 0 {
                     let ux = screen_x as usize;
                     if sp_pixels[ux] != 0 {
-                        self.status |= 0x20; // Sprite collision flag
+                        // Hardware only detects collisions among the 8 active hardware sprites.
+                        if s < 8 {
+                            self.status |= 0x20; // Sprite collision flag
+                        }
                     } else {
                         sp_pixels[ux] = color;
                     }
@@ -878,7 +931,8 @@ impl Vdp {
                 let color_base = (usize::from(self.regs[3] & 0x80)) << 6;
                 let color_mask = ((usize::from(self.regs[3] & 0x7F)) << 3) | 0x07;
                 let pat_base = (usize::from(self.regs[4] & 0x04)) << 11;
-                let pat_mask = ((usize::from(self.regs[4] & 0x03)) << 8) | 0xFF;
+                // TI TMS9918A silicon applies R3 lower mask bits to pattern index bits 7..3 too.
+                let pat_mask = ((usize::from(self.regs[4] & 0x03)) << 8) | (color_mask & 0xFF);
                 let tile_row = y >> 3;
                 let fine_y = y & 7;
                 let bank = (tile_row >> 3) & 3;
@@ -947,7 +1001,9 @@ impl Vdp {
         let max_sprites = if self.sprite_limit { 4 } else { 32 };
         let mut overflow_recorded = (self.status & 0x40) != 0;
 
+        let mut last_idx = 0u8;
         for i in 0..32usize {
+            last_idx = i as u8;
             let y_raw = self.vram[(sat_base + i * 4) & 0x3FFF];
             if y_raw == 0xD0 {
                 break;
@@ -966,6 +1022,9 @@ impl Vdp {
                     break;
                 }
             }
+        }
+        if !overflow_recorded {
+            self.status = (self.status & 0xE0) | (last_idx & 0x1F);
         }
 
         let mut occupied = [false; 256];

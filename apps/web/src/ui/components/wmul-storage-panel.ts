@@ -106,6 +106,7 @@ export interface StoragePanelState {
   pc88Config?: Pc88RuntimeConfig | null;
   pc98Config?: Pc98RuntimeConfig | null;
   pc98CowStats?: Pc98CowStats | null;
+  pc98CowReadOnly?: boolean;
   pc98JitStats?: Pc98JitStats | null;
   mdRegion?: MdRegion | null;
   smsProfile?: SmsProfile | null;
@@ -157,6 +158,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     pc88Config: null,
     pc98Config: null,
     pc98CowStats: null,
+    pc98CowReadOnly: false,
     pc98JitStats: null,
     mdRegion: null,
     smsProfile: null,
@@ -798,7 +800,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                         class="wmul-btn wmul-btn--danger"
                         data-el="pc98-reset-cow-overlay"
                         title="Discard sparse CoW OPFS overlay and revert HDD0 to clean base image"
-                        ${this.state.readOnlyConflict ? "disabled" : ""}
+                        ${this.state.readOnlyConflict || this.state.pc98CowReadOnly ? "disabled" : ""}
                       >Reset CoW Overlay</button>
                     </div>
                   `

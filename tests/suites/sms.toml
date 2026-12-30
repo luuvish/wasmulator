@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: MIT
-# Declarative clean-room Sega Master System / Game Gear / SG-1000 verification suite manifest:
+# Declarative clean-room & open-source Sega Master System / Game Gear / SG-1000
+# verification suite manifest:
 #   wasmulator test-suite --manifest tests/suites/sms.toml [--filter <name>]
 #
-# All cases in this manifest execute against wasmulator-sms's built-in clean-room
-# synthetic Z80 SMS & Game Gear smoke ROMs (`build_synthetic_sms_smoke_rom()` and
-# `build_synthetic_gg_smoke_rom()`) with ZERO proprietary ROMs, BIOS dumps, or
-# unverified external assets committed to Git.
+# - The 6 built-in `sms-clean-room` cases and `[determinism]` run against
+#   wasmulator-sms's built-in clean-room synthetic Z80 SMS & Game Gear smoke ROMs
+#   (`required = true`) with ZERO external files required offline.
+# - The 14 external open-source hardware test ROM cases (strictly MIT / Unlicense,
+#   pinned in `tests/fetch-suites.toml` under `local/test-suites/sms/...`) carry
+#   calibrated deterministic `xxhash64` framebuffer hashes (`required = false` so
+#   offline `cargo test` stays green before `fetch-suites.py --system sms` runs,
+#   and 100% pass with 0 failures whenever `local/test-suites/sms/` is populated).
+# - Zero proprietary ROMs, BIOS dumps, or binaries are committed to Git.
 #
 # Full Tier 1 shared silicon & engine suites (Zilog Z80 `cpu-z80`, SN76489 PSG
 # `sound-sn76489`, YM2413 FM `sound-opll`, Mode 4 + TMS9918A VDP, Sega/Codemasters/
 # Korean/4Pak/SG-1000 mappers, SRAM/93C46 EEPROM, BYO sms-bios/gg-bios, Game Genie/PAR,
-# SaveState/Rewind) run via:
+# SaveState/Rewind, and interactive multi-stage real-ROM tests) run via:
 #   cargo test --release -p wasmulator-cpu-z80 -p wasmulator-sound-sn76489 \
 #     -p wasmulator-sound-opll -p wasmulator-sms
 
@@ -138,3 +144,255 @@ description = "SG-1000 legacy TMS9918A + 1 KiB mirrored WRAM + TI SN76489 profil
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
 expected_hash = ""
+
+# =============================================================================
+# Tier 2: Open-Source Hardware Test & Verification ROMs (MIT / Unlicense)
+# Procured into git-ignored `local/test-suites/sms/` via `fetch-suites.py`.
+# =============================================================================
+
+[[cases]]
+name = "smsmemtest-v0.40-ntsc-boot-120f"
+suite = "sms-smsmemtest"
+category = "memory-diag"
+profile = "sms-ntsc"
+rom = "sms/smsmemtest/SMSmemtest.sms"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+frames = 120
+required = false
+description = "sverx/SMSmemtest v0.40 (Unlicense) Mode 4 diagnostic boot screen (full 18/18 WRAM/VRAM/Cart-SRAM run verified in real_roms.rs)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "41392c1605150ff4"
+
+[[cases]]
+name = "orion-bios-mit-splash-180f"
+suite = "sms-orion-bios"
+category = "bios"
+profile = "sms-ntsc"
+rom = "sms/orion-bios/testcart.sms"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+frames = 180
+required = false
+description = "frjoga/orion-bios (MIT) 16 KiB open SMS BIOS constellation splash and PSG chimes"
+
+[cases.bios]
+sms-bios = "sms/orion-bios/orion-sms-bios.sms"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "cd2afb2b8cc434c5"
+
+[[cases]]
+name = "orion-bios-mit-3e-handoff-480f"
+suite = "sms-orion-bios"
+category = "bios"
+profile = "sms-ntsc"
+rom = "sms/orion-bios/testcart.sms"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+frames = 480
+required = false
+description = "frjoga/orion-bios (MIT) OUT ($3E), $A8 cartridge handoff to testcart.sms (green pass screen)"
+
+[cases.bios]
+sms-bios = "sms/orion-bios/orion-sms-bios.sms"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "6b332811430149c2"
+
+[[cases]]
+name = "smsggdj-v0.48-sms-ntsc-180f"
+suite = "sms-smsggdj"
+category = "audio-vdp"
+profile = "sms-ntsc"
+rom = "sms/smsggdj/smsggdj_v0_48.sms"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+frames = 180
+required = false
+description = "little-scale/smsggdj v0.48 (MIT) SMS Export NTSC Mode 4 tracker screen"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "c7fba1653fe2d14a"
+
+[[cases]]
+name = "smsggdj-v0.48-sms-pal-180f"
+suite = "sms-smsggdj"
+category = "timing"
+profile = "sms-pal"
+rom = "sms/smsggdj/smsggdj_v0_48.sms"
+sms_fm_mode = "off"
+sms_sprite_limit = true
+frames = 180
+required = false
+description = "little-scale/smsggdj v0.48 (MIT) SMS Export PAL 50 Hz Mode 4 tracker screen"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "c7fba1653fe2d14a"
+
+[[cases]]
+name = "smsggdj-v0.48-sms-japan-fm-180f"
+suite = "sms-smsggdj"
+category = "audio"
+profile = "sms-japan-fm"
+rom = "sms/smsggdj/smsggdj_v0_48.sms"
+sms_fm_mode = "on"
+sms_sprite_limit = true
+frames = 180
+required = false
+description = "little-scale/smsggdj v0.48 (MIT) SMS Japan / Mark III with YM2413 FM enabled"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "c7fba1653fe2d14a"
+
+[[cases]]
+name = "smsggdj-v0.48-gg-auto-180f"
+suite = "sms-smsggdj"
+category = "game-gear"
+profile = "auto"
+rom = "sms/smsggdj/smsggdj_v0_48.gg"
+sms_fm_mode = "off"
+sms_sprite_limit = true
+sms_gg_lcd_cc = true
+frames = 180
+required = false
+description = "little-scale/smsggdj v0.48 (MIT) Game Gear 160x144 viewport and 12-bit CRAM tracker screen"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "15ce4d2cd922f67c"
+
+[[cases]]
+name = "planetsheep-v1.0.0-sg1000-auto-180f"
+suite = "sms-planetsheep"
+category = "sg1000"
+profile = "auto"
+rom = "sms/planetsheep/planetsheep-1.0.0.sg"
+sms_fm_mode = "off"
+sms_sprite_limit = true
+frames = 180
+required = false
+description = "amoibos/SheepASheep (MIT) SG-1000 headerless auto-detection, TMS9918A Graphics II, and TI PSG"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "902f0d14ee6d0696"
+
+[[cases]]
+name = "waternet-v1.0-sms-auto-180f"
+suite = "sms-waternet"
+category = "vdp-psg"
+profile = "auto"
+rom = "sms/waternet-sms/waternet.sms"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+frames = 180
+required = false
+description = "joyrider3774/waternet v1.0 (MIT) SMS Mode 4 tilemaps, sprites, and SN76489 PSG music"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "616f670a12f608bd"
+
+[[cases]]
+name = "waternet-v1.0-gg-lcd-cc-180f"
+suite = "sms-waternet"
+category = "game-gear"
+profile = "auto"
+rom = "sms/waternet-gg/waternet.gg"
+sms_fm_mode = "off"
+sms_sprite_limit = true
+sms_gg_lcd_cc = true
+frames = 180
+required = false
+description = "joyrider3774/waternet v1.0 (MIT) Game Gear 160x144 12-bit CRAM with LCD color correction"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "e2a489e99a81f8e2"
+
+[[cases]]
+name = "waternet-v1.0-gg-raw-180f"
+suite = "sms-waternet"
+category = "game-gear"
+profile = "auto"
+rom = "sms/waternet-gg/waternet.gg"
+sms_fm_mode = "off"
+sms_sprite_limit = true
+sms_gg_lcd_cc = false
+frames = 180
+required = false
+description = "joyrider3774/waternet v1.0 (MIT) Game Gear 160x144 raw 12-bit CRAM without LCD color correction"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "114d5900f4389e7d"
+
+[[cases]]
+name = "cinderwell-v1.0.0-4mb-sega-mapper-180f"
+suite = "sms-cinder-well"
+category = "mapper"
+profile = "sms-ntsc"
+rom = "sms/cinder-well/cinderwell v1.0.0.sms"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+frames = 180
+required = false
+description = "haroldo-ok/cinder-well-sms v1.0.0 (MIT) 4 MiB (256-bank) Sega $FFFC-$FFFF mapper stress test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "00d864f3d0c4aa3d"
+
+[[cases]]
+name = "sms-rogue-v0.8.0-mode4-180f"
+suite = "sms-rogue"
+category = "vdp"
+profile = "auto"
+rom = "sms/sms-rogue/sms-rogue-0.8.0.sms"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+frames = 180
+required = false
+description = "haroldo-ok/sms-rogue v0.8.0 (Unlicense) SMS Mode 4 tilemap and procedural dungeon ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "525a368812833da5"
+
+[[cases]]
+name = "sudoku-sms-headerless-auto-180f"
+suite = "sms-sudoku"
+category = "auto-detect"
+profile = "auto"
+rom = "sms/sudoku-sms/sudoku.sms"
+sms_fm_mode = "auto"
+sms_sprite_limit = true
+frames = 180
+required = false
+description = "nicklausw/sudoku-sms (Unlicense) headerless 32 KiB SMS Mode 4 auto-detection and rendering"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "1b0ea912706086ab"

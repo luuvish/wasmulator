@@ -334,9 +334,11 @@ fn pc98_cg_rom_read_and_port_conversion() {
         assert_eq!(pc98_cg_read(0x0041, row as u8, true), 0);
     }
 
-    // Kanji mode (port $A1 = jis_hi - 0x20, port $A3 = jis_lo)
-    assert_eq!(pc98_cg_port_to_jis(0x10, 0x21), 0x3021); // '亜'
-    assert_eq!(pc98_cg_port_to_jis(0x54, 0x26), 0x7426); // '熙'
+    // Kanji mode (authentic PC-98 hardware: port $A1 = jis_lo, port $A3 = jis_hi - 0x20)
+    assert_eq!(pc98_cg_port_to_jis(0x21, 0x10), 0x3021); // '亜'
+    assert_eq!(pc98_cg_port_to_jis(0x26, 0x54), 0x7426); // '熙'
+    assert_eq!(pc98_cg_port_to_jis(0x2A, 0x05), 0x252A); // 'オ'
+    assert_eq!(pc98_cg_port_to_jis(0x7C, 0x26), 0x467C); // '日'
 
     for &jis in &[0x2422u16, 0x3021, 0x467C, 0x5021, 0x7426] {
         let glyph = jis_16x16(jis);

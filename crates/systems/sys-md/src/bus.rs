@@ -151,10 +151,18 @@ impl MdBus {
         };
         let src_hi = dma.src_addr & 0x00FE_0000;
         let mut src_lo = dma.src_addr & 0x0001_FFFE;
+        // Authentic Sega SVP hardware quirk: VDP 68k->VRAM DMA bursts reading from SVP DRAM /
+        // cell windows (`0x300000..=0x3BFFFF`) lag by 1 word due to the SVP cartridge bus latch.
+        let svp_dma_delay = self.cart.as_ref().is_some_and(|c| c.svp.is_some())
+            && (0x30_0000..=0x3B_FFFF).contains(&dma.src_addr);
 
         for _ in 0..dma.length_words {
-            let cur_addr = src_hi | src_lo;
-            let word = self.read_dma_source16(cur_addr);
+            let read_addr = if svp_dma_delay {
+                src_hi | (src_lo.wrapping_sub(2) & 0x0001_FFFE)
+            } else {
+                src_hi | src_lo
+            };
+            let word = self.read_dma_source16(read_addr);
             self.vdp.commit_data_word(word);
             src_lo = src_lo.wrapping_add(2) & 0x0001_FFFE;
         }
@@ -525,6 +533,8 @@ impl BusM68k for MdBus {
                 if matches!(sub, 0x11 | 0x13 | 0x15 | 0x17) {
                     self.catch_up_audio();
                     self.audio.write_psg(val);
+                } else if matches!(sub, 0x10 | 0x12 | 0x14 | 0x16) {
+                    // Even byte writes to PSG ($C00010/$12/$14/$16) do not strobe /LDS on MD.
                 } else {
                     // 8-bit writes to VDP data/control ports duplicate byte into both halves.
                     let w = u16::from_be_bytes([val, val]);
@@ -589,6 +599,18 @@ impl BusM68k for MdBus {
                     0x00
                 }
             }
+            0xA1_5000..=0xA1_500F => {
+                let w = self
+                    .cart
+                    .as_ref()
+                    .and_then(|c| c.svp.as_ref())
+                    .map_or(0x0000, |svp| svp.peek_comm16(a & !1));
+                if (a & 1) == 0 {
+                    (w >> 8) as u8
+                } else {
+                    w as u8
+                }
+            }
             _ if Self::is_vdp_addr(a) => {
                 let w = match a & 0x1E {
                     0x00 | 0x02 => self.vdp.read_buffer,
@@ -622,7 +644,10 @@ impl BusM68k for MdBus {
     #[inline]
     fn ack_irq(&mut self, level: u8) -> Option<u8> {
         match level {
-            6 => self.vdp.vint_pending = false,
+            6 => {
+                self.vdp.vint_pending = false;
+                self.vdp.vint_flag = false;
+            }
             4 => self.vdp.hint_pending = false,
             2 => self.input.ext_irq_pending = false,
             _ => {}

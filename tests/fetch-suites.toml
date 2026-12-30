@@ -4508,3 +4508,372 @@ kind = "file"
 url = "https://raw.githubusercontent.com/buffis/x68k-testipl/df8fd1a19e1449ec2168b7bdbb64b75f038afba8/bin/testipl.dat"
 dest = "x68k/testipl/testipl.dat"
 sha256 = "8b9c301fbcee142b373df6b02cd6d902806743f897d071c8ec19c76162a9bcfa"
+
+# =============================================================================
+# Phase 11 — Sega Mega Drive / Genesis Open-Source Hardware Test ROM Suites
+# =============================================================================
+# Audited & strictly excluded (never fetched or referenced):
+# - Copyleft (GPL): flamewing/68k-bcd-verifier (GPL-3.0), ArtemioUrbina/240pTestSuite (GPL-2.0)
+# - Unlicensed / no standalone permissive LICENSE: clbr/gentest, WinFutureX/pcmtest,
+#   BigEvilCorporation/megadrive_samples, rhargreaves/md-sram-mapper-diag,
+#   VDPFIFOTesting, SpriteMaskingTestRom
+# - Source-only (no prebuilt ROMs): realmonster/smd_emu_tests, stoatworks-labs/av-test-roms,
+#   notaz/megadrive/testpico
+# - Third-party / commercial-cover art or music: superctr/MDSDRV (data/bgm covers),
+#   non-original Stephane-D/SGDK samples (benchmark, snd/sound-test, snd/xgm-player,
+#   sys/console, fx/sprite-masking, fx/silhouette, fx/h-int/wobble, game/sonic,
+#   demo/bad-apple, linkcable/pacman)
+
+[[suites]]
+id = "md-megadoctor"
+system = "md"
+tier = 2
+description = "krikzz/megadoctor MIT standalone Mega Drive hardware diagnostic ROM (TMSS, 68k WRAM, VDP VRAM, Z80 RAM/exec, bouncing sprite demo)"
+upstream_repo = "https://github.com/krikzz/megadoctor"
+license = "MIT"
+license_url = "https://github.com/krikzz/megadoctor/blob/46af45f3bc036870a9d6e203b788989bec2524f0/LICENSE"
+attribution = "krikzz"
+
+[[suites.assets]]
+id = "megadoctor-md"
+kind = "file"
+url = "https://raw.githubusercontent.com/krikzz/megadoctor/46af45f3bc036870a9d6e203b788989bec2524f0/dist/megadoctor.md"
+dest = "md/megadoctor/megadoctor.md"
+sha256 = "3e0ed9ed2e23db0267153d21f8f6a36b6dd108c104b6c76388ddf24fe872627c"
+
+[[suites]]
+id = "md-stereo-test"
+system = "md"
+tier = 2
+description = "sikthehedgehog/stereo-test Mega Drive stereo panning & Z80 Echo 1.6 YM2612 DAC test ROM and reference screenshot (app Public-Domain + Echo 1.6 Zlib)"
+upstream_repo = "https://github.com/sikthehedgehog/stereo-test"
+license = "Zlib"
+license_url = "https://github.com/sikthehedgehog/stereo-test/blob/a92be11543a2c4bbdc704b200a4fc07d923565a4/README.md"
+attribution = "Javier Degirolmo (Sik)"
+
+[[suites.assets]]
+id = "stereo-test-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/sikthehedgehog/stereo-test/a92be11543a2c4bbdc704b200a4fc07d923565a4/stereo-test.bin"
+dest = "md/stereo-test/stereo-test.bin"
+sha256 = "80229dea24136ac4002595dc3b425a8bf680db8e588806191e8f19c19cdb9b35"
+
+[[suites.assets]]
+id = "stereo-test-screenshot"
+kind = "file"
+url = "https://raw.githubusercontent.com/sikthehedgehog/stereo-test/a92be11543a2c4bbdc704b200a4fc07d923565a4/screenshot.png"
+dest = "md/stereo-test/screenshot.png"
+sha256 = "9dffa2e9faf31eea6a05c37de5b4dee8ea43ff0da3646ec350d1a043ed5e060c"
+
+[[suites]]
+id = "md-svpdev"
+system = "md"
+tier = 2
+description = "jdesiloniz/svpdev MIT Sega Virtua Processor (Samsung SSP1601 DSP) comm, DRAM->VDP DMA graphics, ROM/IRAM/IROM speed, and memory reader test ROMs"
+upstream_repo = "https://github.com/jdesiloniz/svpdev"
+license = "MIT"
+license_url = "https://github.com/jdesiloniz/svpdev/blob/043ea7211d2dc416eaf6d826b448f06802f8158a/LICENSE"
+attribution = "Javier de Siloniz Sandino (jdesiloniz)"
+
+[[suites.assets]]
+id = "svp-tests-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/jdesiloniz/svpdev/043ea7211d2dc416eaf6d826b448f06802f8158a/samples/SVP_tests/rom/rom_svp.bin"
+dest = "md/svpdev/svp_tests.bin"
+sha256 = "ee92f25d58367b9ac64c0820795f6f6fec7382fed2ca3d3ca6ede62929c2bba7"
+
+[[suites.assets]]
+id = "svp-basic-gfx-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/jdesiloniz/svpdev/043ea7211d2dc416eaf6d826b448f06802f8158a/samples/SVP_basic_gfx/rom/rom_svp.bin"
+dest = "md/svpdev/svp_basic_gfx.bin"
+sha256 = "0936613d21b54aaccab434a87f355a5795e5b41b6de32dc6cd1b3300c04f17dd"
+
+[[suites.assets]]
+id = "svp-speed-test-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/jdesiloniz/svpdev/043ea7211d2dc416eaf6d826b448f06802f8158a/samples/SVP_speed_test/rom/rom_svp.bin"
+dest = "md/svpdev/svp_speed_test.bin"
+sha256 = "4d285a6a96e7a23788720da07adb5d101eb10a687c5be0f2ff2fefedd8807a76"
+
+[[suites.assets]]
+id = "svp-mem-reader-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/jdesiloniz/svpdev/043ea7211d2dc416eaf6d826b448f06802f8158a/samples/SVP_mem_reader/rom/rom_svp.bin"
+dest = "md/svpdev/svp_mem_reader.bin"
+sha256 = "74788f710d0b0d2266c17a5345869230d681623f6004209f20b8578d966c815a"
+
+[[suites]]
+id = "md-sgdk-samples"
+system = "md"
+tier = 2
+description = "Stephane-D/SGDK MIT clean original technical sample ROMs covering YM7101 VDP Shadow & Highlight, H-INT scaling, per-line H-scroll, H32 bitmap DMA, 3/6-button pads, and 68k user/supervisor multitasking"
+upstream_repo = "https://github.com/Stephane-D/SGDK"
+license = "MIT"
+license_url = "https://github.com/Stephane-D/SGDK/blob/d63c5bd24088bf4ef0cdb8ff371e0399ad6023fb/license.txt"
+attribution = "Stephane Dallongeville / SGDK contributors"
+
+[[suites.assets]]
+id = "sgdk-hello-world"
+kind = "file"
+url = "https://raw.githubusercontent.com/Stephane-D/SGDK/d63c5bd24088bf4ef0cdb8ff371e0399ad6023fb/sample/basics/hello-world/out/release/rom.bin"
+dest = "md/sgdk-samples/hello-world.bin"
+sha256 = "bb92580661f957cbe1286c047a91614b3716d7c174bf3dede95b9df3477ac916"
+
+[[suites.assets]]
+id = "sgdk-joy-test"
+kind = "file"
+url = "https://raw.githubusercontent.com/Stephane-D/SGDK/d63c5bd24088bf4ef0cdb8ff371e0399ad6023fb/sample/joy-test/out/release/rom.bin"
+dest = "md/sgdk-samples/joy-test.bin"
+sha256 = "67c9de1470d7489986d9cd95b054a7ca6d18393337a0faf331ebcb252052e513"
+
+[[suites.assets]]
+id = "sgdk-hilight-shadow"
+kind = "file"
+url = "https://raw.githubusercontent.com/Stephane-D/SGDK/d63c5bd24088bf4ef0cdb8ff371e0399ad6023fb/sample/fx/hilight-shadow/out/release/rom.bin"
+dest = "md/sgdk-samples/hilight-shadow.bin"
+sha256 = "b1fc91c8ff555e9b8ad76e9d9a3e4b44b52e9be11616bea05156f0027d3a60f9"
+
+[[suites.assets]]
+id = "sgdk-hint-scaling"
+kind = "file"
+url = "https://raw.githubusercontent.com/Stephane-D/SGDK/d63c5bd24088bf4ef0cdb8ff371e0399ad6023fb/sample/fx/h-int/scaling/out/release/rom.bin"
+dest = "md/sgdk-samples/hint-scaling.bin"
+sha256 = "5c741fdf926846a303b1f4c0a5ec4aabc18dda1a2041b4a502d405184df713fe"
+
+[[suites.assets]]
+id = "sgdk-linescroll"
+kind = "file"
+url = "https://raw.githubusercontent.com/Stephane-D/SGDK/d63c5bd24088bf4ef0cdb8ff371e0399ad6023fb/sample/fx/scroll/linescroll/out/release/rom.bin"
+dest = "md/sgdk-samples/linescroll.bin"
+sha256 = "6c5db4f5b5913029ff09f680648f7b7538d23bda27562d8fa19984a382b6b5da"
+
+[[suites.assets]]
+id = "sgdk-cube-3d"
+kind = "file"
+url = "https://raw.githubusercontent.com/Stephane-D/SGDK/d63c5bd24088bf4ef0cdb8ff371e0399ad6023fb/sample/bitmap/cube-3D/out/release/rom.bin"
+dest = "md/sgdk-samples/cube-3d.bin"
+sha256 = "6f87e1d0d6b4826c6f553296d62d35b8a3db6c4a83fd870c86365ba4ec3c4527"
+
+[[suites.assets]]
+id = "sgdk-partic"
+kind = "file"
+url = "https://raw.githubusercontent.com/Stephane-D/SGDK/d63c5bd24088bf4ef0cdb8ff371e0399ad6023fb/sample/bitmap/partic/out/release/rom.bin"
+dest = "md/sgdk-samples/partic.bin"
+sha256 = "da810abc7744f819568a2b729bc87599a835a4784d7bef2beb5138fba6b64549"
+
+[[suites.assets]]
+id = "sgdk-multitasking"
+kind = "file"
+url = "https://raw.githubusercontent.com/Stephane-D/SGDK/d63c5bd24088bf4ef0cdb8ff371e0399ad6023fb/sample/sys/multitasking/out/release/rom.bin"
+dest = "md/sgdk-samples/multitasking.bin"
+sha256 = "b5181c53807b71940f1ed50314bda548e7d13c227488422a23248674b89e65c8"
+
+# =============================================================================
+# Phase 11 — Sega Master System / Game Gear / SG-1000 Open Test Suites (MIT / Unlicense)
+# =============================================================================
+# Audited & strictly excluded (never fetched or referenced):
+# - No license file / grant: sverx/SMSTestSuite, sverx/GGTestSuite,
+#   FluBBaOfWard/SmsVdpTest, maxim-zhao/sms-240-tester, GameGearSamples/ButtonTest,
+#   PeterLemon/SMS, PeterLemon/GG
+# - Copyleft (GPL-2.0): maxim-zhao/zexall-sms
+# - Non-standard restriction: Xch3l/sms_padtest ("2-Clause BSD NON-AI License")
+# - Source-only (no prebuilt ROM releases): JoppyFurr/{YM2413-TestRom,SN76489-TestRom,
+#   Sneptest-SMS}, stoatworks-labs/av-test-roms
+
+[[suites]]
+id = "sms-smsmemtest"
+system = "sms"
+tier = 2
+description = "sverx/SMSmemtest v0.40 open-source Master System WRAM, 16 KiB VRAM, and 32 KiB Cart SRAM Bank 0+1 hardware memory diagnostic ROM"
+upstream_repo = "https://github.com/sverx/SMSmemtest"
+license = "Unlicense"
+license_url = "https://github.com/sverx/SMSmemtest/blob/12771ed247b93d3a83d0c3cbe7d2d39e3ccb47d9/LICENSE.md"
+attribution = "sverx"
+
+[[suites.assets]]
+id = "smsmemtest-v0.40"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/sverx/SMSmemtest/releases/download/v.0.40/SMSmemtest_v0.40.zip"
+dest = "sms/smsmemtest"
+strip_components = 0
+expected_files = [
+  "SMSmemtest.sms",
+]
+sha256 = "850a6dc03e01c9e5600e1cf8920d28abd51a1cfe5308f58772d7e72e152fc184"
+
+[[suites]]
+id = "sms-orion-bios"
+system = "sms"
+tier = 2
+description = "frjoga/orion-bios MIT clean-room 16 KiB SMS BIOS (constellation splash, PSG chimes, $3E=$A8 cartridge handoff) and companion test cartridge"
+upstream_repo = "https://github.com/frjoga/orion-bios"
+license = "MIT"
+license_url = "https://github.com/frjoga/orion-bios/blob/3e820a050e581880e1e40f4443cd0103ab2342b2/LICENSE"
+attribution = "frjoga"
+
+[[suites.assets]]
+id = "orion-sms-bios"
+kind = "file"
+url = "https://raw.githubusercontent.com/frjoga/orion-bios/3e820a050e581880e1e40f4443cd0103ab2342b2/mastersystem/orion-sms-bios.sms"
+dest = "sms/orion-bios/orion-sms-bios.sms"
+sha256 = "e5d7aacc5b47323e4567cd16c5b8b2566f13662007b3e2a802de86c1450e4a91"
+
+[[suites.assets]]
+id = "orion-sms-testcart"
+kind = "file"
+url = "https://raw.githubusercontent.com/frjoga/orion-bios/3e820a050e581880e1e40f4443cd0103ab2342b2/mastersystem/test/testcart.sms"
+dest = "sms/orion-bios/testcart.sms"
+sha256 = "3be5392a03e6c5e3eb81770d8e57df47bdada118b80266bd29541a32af3212c6"
+
+[[suites]]
+id = "sms-smsggdj"
+system = "sms"
+tier = 2
+description = "little-scale/smsggdj v0.48 MIT SMS & Game Gear tracker ROMs exercising Mode 4 VDP, SN76489 PSG, YM2413 FM ($F0-$F2), Pause NMI, and GG $00 Start / 160x144 / 12-bit CRAM"
+upstream_repo = "https://github.com/little-scale/smsggdj"
+license = "MIT"
+license_url = "https://github.com/little-scale/smsggdj/blob/00418d944dd72da601d1f4facf8c4314f87540ab/LICENSE"
+attribution = "Sebastian Tomczak (little-scale)"
+
+[[suites.assets]]
+id = "smsggdj-v0.48-sms"
+kind = "file"
+url = "https://github.com/little-scale/smsggdj/releases/download/v0.48/smsggdj_v0_48.sms"
+dest = "sms/smsggdj/smsggdj_v0_48.sms"
+sha256 = "a1fb6db45655afaf498b184efb046e91e84e8971084b57c657c9884e69068977"
+
+[[suites.assets]]
+id = "smsggdj-v0.48-gg"
+kind = "file"
+url = "https://github.com/little-scale/smsggdj/releases/download/v0.48/smsggdj_v0_48.gg"
+dest = "sms/smsggdj/smsggdj_v0_48.gg"
+sha256 = "f4c8f53eda77f4c2c89a96c48db6f460d167e4c1c2218db52924db36ffd8f71e"
+
+[[suites]]
+id = "sms-planetsheep"
+system = "sms"
+tier = 2
+description = "amoibos/SheepASheep (Planet Sheep v1.0.0) MIT SG-1000 ROM exercising TMS9918A Graphics II, 1 KiB mirrored WRAM, and TI SN76489 PSG"
+upstream_repo = "https://github.com/amoibos/SheepASheep"
+license = "MIT"
+license_url = "https://github.com/amoibos/SheepASheep/blob/7b121982d0c9f52f355320d239f754cff88c208d/LICENSE"
+attribution = "amoibos"
+
+[[suites.assets]]
+id = "planetsheep-v1.0.0-sg"
+kind = "file"
+url = "https://github.com/amoibos/SheepASheep/releases/download/v1.0.0/planetsheep-1.0.0.sg"
+dest = "sms/planetsheep/planetsheep-1.0.0.sg"
+sha256 = "9ba11a96f582a2937359024cb2b01a271722d542f6ab39346cdb47382ed1234f"
+
+[[suites]]
+id = "sms-waternet"
+system = "sms"
+tier = 2
+description = "joyrider3774/waternet v1.0 MIT Sega Master System & Game Gear ROMs exercising Mode 4 tilemaps/sprites, PSG music, and Game Gear 160x144 12-bit CRAM"
+upstream_repo = "https://github.com/joyrider3774/waternet"
+license = "MIT"
+license_url = "https://github.com/joyrider3774/waternet/blob/c2877d4cdb3fac17047847ce0565ab0e8b095c89/LICENSE"
+attribution = "Willems Davy (joyrider3774)"
+
+[[suites.assets]]
+id = "waternet-sms-v1.0"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/joyrider3774/waternet/releases/download/v1.0/Waternet.Sega.Master.System.zip"
+dest = "sms/waternet-sms"
+strip_components = 0
+extract_prefixes = [
+  "LICENSE",
+  "waternet.sms",
+]
+expected_files = [
+  "LICENSE",
+  "waternet.sms",
+]
+sha256 = "b0abd1c7ca992709c4a3fcb4fb3e8a0ffaf42aa2fe216784d00d683347ba2581"
+
+[[suites.assets]]
+id = "waternet-gg-v1.0"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/joyrider3774/waternet/releases/download/v1.0/Waternet.Sega.Game.Gear.zip"
+dest = "sms/waternet-gg"
+strip_components = 0
+extract_prefixes = [
+  "LICENSE",
+  "waternet.gg",
+]
+expected_files = [
+  "LICENSE",
+  "waternet.gg",
+]
+sha256 = "16a06f51168717c252b08687abe6dd5980a4090d5cbe228f5e01d4ed28579fee"
+
+[[suites]]
+id = "sms-cinder-well"
+system = "sms"
+tier = 2
+description = "haroldo-ok/cinder-well-sms v1.0.0 MIT 4 MiB (256-bank) Sega $FFFC-$FFFF bank-switching mapper stress test ROM"
+upstream_repo = "https://github.com/haroldo-ok/cinder-well-sms"
+license = "MIT"
+license_url = "https://github.com/haroldo-ok/cinder-well-sms/blob/e4a098d7d921ba2d9e9396ecf4419fac13173e73/LICENSE"
+attribution = "Haroldo O. Pinheiro (haroldo-ok)"
+
+[[suites.assets]]
+id = "cinder-well-v1.0.0"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/haroldo-ok/cinder-well-sms/releases/download/v1.0.0/cinderwell.v1.0.0.sms.zip"
+dest = "sms/cinder-well"
+strip_components = 0
+expected_files = [
+  "cinderwell v1.0.0.sms",
+]
+sha256 = "69fa9f593bddbc76ae6690b6780f0ee997089f3236cc7f38dcd7c7645fdf71f4"
+
+[[suites]]
+id = "sms-rogue"
+system = "sms"
+tier = 2
+description = "haroldo-ok/sms-rogue v0.8.0 Unlicense Master System Mode 4 tilemap and procedural dungeon gameplay ROM"
+upstream_repo = "https://github.com/haroldo-ok/sms-rogue"
+license = "Unlicense"
+license_url = "https://github.com/haroldo-ok/sms-rogue/blob/329d788feb01a54d0b1ac0d4f34ecc98f8810e42/UNLICENSE"
+attribution = "Haroldo O. Pinheiro (haroldo-ok)"
+
+[[suites.assets]]
+id = "sms-rogue-v0.8.0"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/haroldo-ok/sms-rogue/releases/download/v0.8.0/sms-rogue-0.8.0.zip"
+dest = "sms/sms-rogue"
+strip_components = 0
+extract_prefixes = [
+  "sms-rogue-0.8.0.sms",
+  "src/UNLICENSE",
+]
+expected_files = [
+  "sms-rogue-0.8.0.sms",
+  "src/UNLICENSE",
+]
+sha256 = "e97e002aa52b33e50424383fc82095df88a4c4c158d9cde8ad14a5d916759f2b"
+
+[[suites]]
+id = "sms-sudoku"
+system = "sms"
+tier = 2
+description = "nicklausw/sudoku-sms Unlicense headerless 32 KiB Master System Mode 4 ROM verifying headerless auto-detection and rendering"
+upstream_repo = "https://github.com/nicklausw/sudoku-sms"
+license = "Unlicense"
+license_url = "https://github.com/nicklausw/sudoku-sms/blob/a8de25aba197659ed472a95b4b62926732cc2db7/LICENSE"
+attribution = "nicklausw"
+
+[[suites.assets]]
+id = "sudoku-sms-rom"
+kind = "file"
+url = "https://raw.githubusercontent.com/nicklausw/sudoku-sms/a8de25aba197659ed472a95b4b62926732cc2db7/sudoku.sms"
+dest = "sms/sudoku-sms/sudoku.sms"
+sha256 = "5c46e19ff2ad6ff37ef2dba69aa62f4fd215f11608e3056f7a0c91c68b319c6f"

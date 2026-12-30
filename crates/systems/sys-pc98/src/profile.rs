@@ -358,7 +358,7 @@ static PC98_INPUT_PORTS: &[InputPortDescriptor] = &[
     },
 ];
 
-static PC98_FDD_EXTENSIONS: &[&str] = &[".fdi", ".d88", ".hdm", ".nfd", ".xdf", ".flp"];
+static PC98_FDD_EXTENSIONS: &[&str] = &[".fdi", ".d88", ".d98", ".hdm", ".nfd", ".xdf", ".flp"];
 static PC98_HDD_EXTENSIONS: &[&str] = &[".hdi", ".nhd", ".thd"];
 static PC98_CDROM_EXTENSIONS: &[&str] = &[".cue", ".iso", ".chd"];
 

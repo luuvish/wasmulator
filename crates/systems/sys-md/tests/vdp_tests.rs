@@ -449,3 +449,49 @@ fn vdp_sprite_masking_x0_multisize_flip_and_irq_priorities() {
     bus.ack_irq(2);
     assert_eq!(bus.irq_level(), 0);
 }
+
+#[test]
+fn vdp_vram_copy_dma_preserves_final_addr_and_vint_flag_persists_across_status_reads() {
+    let mut bus = MdBus::new(MdEffectiveRegion::NtscU, MdVideoOptions::default());
+
+    // 1. VRAM Copy DMA (`CD5=1, CD0=0`) must NOT trigger a spurious read-ahead prefetch after copy.
+    bus.vdp.vram[0x0100..0x0104].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    bus.write16(0xC0_0004, 0x8114); // DMA enable
+    bus.write16(0xC0_0004, 0x8F01); // R15 = 1
+    bus.write16(0xC0_0004, 0x9304); // len = 4
+    bus.write16(0xC0_0004, 0x9400);
+    bus.write16(0xC0_0004, 0x9500); // src = $0100
+    bus.write16(0xC0_0004, 0x9601);
+    bus.write16(0xC0_0004, 0x97C0); // Mode = VRAM Copy
+    bus.write16(0xC0_0004, 0x4300); // dst = $0300
+    bus.write16(0xC0_0004, 0x00C0); // Trigger Copy DMA
+    assert_eq!(&bus.vdp.vram[0x0300..0x0304], &[0x12, 0x34, 0x56, 0x78]);
+    assert_eq!(
+        bus.vdp.addr, 0x0304,
+        "VRAM Copy DMA must advance vdp.addr by exact len*R15 (no spurious read-ahead +R15)"
+    );
+
+    // 2. VDP status bit 7 (`F` / VINT occurred) persists across status reads and clears on VINT ack
+    //    or at active display start (line 0).
+    bus.vdp.enter_vblank();
+    assert_ne!(bus.vdp.read_control() & (1 << 7), 0, "F set on VBlank");
+    assert_ne!(
+        bus.vdp.read_control() & (1 << 7),
+        0,
+        "F must persist across subsequent status reads until VINT ack or active display"
+    );
+    bus.ack_irq(6);
+    assert_eq!(
+        bus.vdp.read_control() & (1 << 7),
+        0,
+        "F clears when 68000 acknowledges Level 6 VINT"
+    );
+    bus.vdp.enter_vblank();
+    assert_ne!(bus.vdp.read_control() & (1 << 7), 0);
+    bus.vdp.begin_scanline(0);
+    assert_eq!(
+        bus.vdp.read_control() & (1 << 7),
+        0,
+        "F clears at start of active display (line 0)"
+    );
+}

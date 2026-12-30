@@ -17,8 +17,6 @@ import {
   createBlankPsxMemoryCard,
   createDefaultGbMbc3Rtc,
   createFormattedPceBram,
-  decodeWcovOverlay,
-  encodeWcovOverlay,
   inspectGbCartridgeHeader,
   inspectMdMediaHeader,
   inspectSmsMediaHeader,
@@ -35,7 +33,13 @@ import {
   validateX68kFirmwareBytes,
 } from "../storage/opfs-store.js";
 import { MemoryBlockDevice } from "../storage/block-storage.js";
-import { CowBlockDevice } from "../storage/cow-overlay.js";
+import {
+  CowBlockDevice,
+  decodeWcovOverlay,
+  encodeWcovOverlay,
+  WCOV_ENTRY_HEADER_BYTES,
+  WCOV_HEADER_BYTES,
+} from "../storage/cow-overlay.js";
 import {
   CAPTURE_RTT_FLAG,
   createDefaultNds3dSlot0,
@@ -1666,7 +1670,7 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
           {
             slotId: PC98_MEDIA_SLOT.FDD0,
             label: "Floppy Drive 1 (FDD0)",
-            extensions: [".fdi", ".d88", ".hdm", ".nfd", ".xdf", ".flp"],
+            extensions: [".fdi", ".d88", ".d98", ".hdm", ".nfd", ".xdf", ".flp"],
             writable: true,
             required: false,
             hotSwappable: true,
@@ -1674,7 +1678,7 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
           {
             slotId: PC98_MEDIA_SLOT.FDD1,
             label: "Floppy Drive 2 (FDD1)",
-            extensions: [".fdi", ".d88", ".hdm", ".nfd", ".xdf", ".flp"],
+            extensions: [".fdi", ".d88", ".d98", ".hdm", ".nfd", ".xdf", ".flp"],
             writable: true,
             required: false,
             hotSwappable: true,
@@ -2790,28 +2794,54 @@ export class MockCore implements CoreInstance {
 
   importCowOverlay(slotId: number, overlayBytes: Uint8Array): void {
     if (this.descriptor.slug !== "pc98" || slotId !== PC98_MEDIA_SLOT.HDD0) return;
+    if (overlayBytes.byteLength === 0) {
+      this.pc98CowBlocks.clear();
+      this.pc98CowDirty = false;
+      return;
+    }
     const decoded = decodeWcovOverlay(overlayBytes);
+    if (decoded.blockSizeBytes !== PC98_COW_BLOCK_SIZE) {
+      throw new Error(
+        `WCOV block size mismatch (overlay=${decoded.blockSizeBytes} B, expected=${PC98_COW_BLOCK_SIZE} B)`,
+      );
+    }
+    if (
+      this.pc98HddBaseSize > 0 &&
+      decoded.baseByteLength !== 0 &&
+      decoded.baseByteLength !== this.pc98HddBaseSize
+    ) {
+      throw new Error(
+        `WCOV base HDD size mismatch (overlay=${decoded.baseByteLength} B, mounted=${this.pc98HddBaseSize} B)`,
+      );
+    }
     this.pc98CowBlocks.clear();
     for (const [idx, block] of decoded.blocks.entries()) {
-      this.pc98CowBlocks.set(idx, block);
+      this.pc98CowBlocks.set(idx, new Uint8Array(block));
     }
     this.pc98CowDirty = false;
   }
 
   exportCowOverlay(slotId: number): Uint8Array | null {
     if (this.descriptor.slug !== "pc98" || slotId !== PC98_MEDIA_SLOT.HDD0) return null;
-    if (!this.pc98HddMounted) return null;
-    return encodeWcovOverlay(this.pc98CowBlocks, PC98_COW_BLOCK_SIZE);
+    if (!this.pc98HddMounted || this.pc98CowBlocks.size === 0) return null;
+    return encodeWcovOverlay({
+      blockSizeBytes: PC98_COW_BLOCK_SIZE,
+      baseByteLength: this.pc98HddBaseSize,
+      blocks: this.pc98CowBlocks,
+    });
   }
 
   getPc98CowStats(): Pc98CowStats | null {
     if (this.descriptor.slug !== "pc98") return null;
     const dirtyBlocks = this.pc98CowBlocks.size;
+    let payloadBytes = 0;
+    for (const block of this.pc98CowBlocks.values()) {
+      payloadBytes += WCOV_ENTRY_HEADER_BYTES + block.byteLength;
+    }
     return {
       mounted: this.pc98HddMounted,
       dirtyBlocks,
-      totalOverlayBytes:
-        dirtyBlocks > 0 ? 16 + dirtyBlocks * (4 + PC98_COW_BLOCK_SIZE) : 0,
+      totalOverlayBytes: dirtyBlocks > 0 ? WCOV_HEADER_BYTES + payloadBytes : 0,
       baseSizeBytes: this.pc98HddBaseSize,
     };
   }
@@ -3225,20 +3255,17 @@ export class MockCore implements CoreInstance {
       const inBlock = offset % PC98_COW_BLOCK_SIZE;
       let block = this.pc98CowBlocks.get(blockIdx);
       if (!block) {
-        block = new Uint8Array(PC98_COW_BLOCK_SIZE);
         const blockBase = blockIdx * PC98_COW_BLOCK_SIZE;
+        const blockLen = Math.min(PC98_COW_BLOCK_SIZE, this.pc98HddBaseSize - blockBase);
+        block = new Uint8Array(blockLen);
         if (this.pc98HddBaseBytes) {
-          const sliceEnd = Math.min(
-            this.pc98HddBaseBytes.byteLength,
-            blockBase + PC98_COW_BLOCK_SIZE,
-          );
+          const sliceEnd = Math.min(this.pc98HddBaseBytes.byteLength, blockBase + blockLen);
           if (blockBase < sliceEnd) {
             block.set(this.pc98HddBaseBytes.subarray(blockBase, sliceEnd), 0);
           }
         } else if (this.pc98HddHostReadFn) {
-          const avail = Math.min(PC98_COW_BLOCK_SIZE, this.pc98HddBaseSize - blockBase);
-          if (avail > 0) {
-            this.pc98HddHostReadFn(BigInt(blockBase), block.subarray(0, avail));
+          if (blockLen > 0) {
+            this.pc98HddHostReadFn(BigInt(blockBase), block);
           }
         }
         this.pc98CowBlocks.set(blockIdx, block);

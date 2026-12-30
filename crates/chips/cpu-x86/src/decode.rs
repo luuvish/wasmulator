@@ -677,9 +677,12 @@ fn decode_primary<F: FnMut(u32) -> CpuResult<u8>>(
         0xC3 => {
             insn.flags |= insn_flag::TERMINATOR;
         }
-        // LES / LDS
+        // LES / LDS (`0xC4` with `mod == 3` is `#UD` or clean-room HLE BIOS ROM trap -> terminate block!)
         0xC4 | 0xC5 => {
             decode_modrm(r, insn)?;
+            if (insn.modrm >> 6) == 3 {
+                insn.flags |= insn_flag::TERMINATOR;
+            }
         }
         // MOV r/m, imm
         0xC6 => {

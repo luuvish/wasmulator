@@ -1530,6 +1530,7 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   }
   if (
     lower.endsWith(".fdi") ||
+    lower.endsWith(".d98") ||
     lower.endsWith(".hdm") ||
     lower.endsWith(".nfd") ||
     lower.endsWith(".flp") ||
@@ -1688,6 +1689,7 @@ export function detectMediaSlotForFilename(
     if (
       lower.endsWith(".fdi") ||
       lower.endsWith(".d88") ||
+      lower.endsWith(".d98") ||
       lower.endsWith(".hdm") ||
       lower.endsWith(".nfd") ||
       lower.endsWith(".xdf") ||

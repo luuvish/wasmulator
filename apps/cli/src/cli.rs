@@ -47,7 +47,7 @@ pub enum Command {
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
     /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -61,7 +61,7 @@ pub struct RunArgs {
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     /// On PC-88, `.d88`/`.d77`/`.dsk` route to Drive 1 (slot 0) and `.t88`/`.cmt` route to Cassette (slot 2).
-    /// On PC-98, `.fdi`/`.d88`/`.hdm`/`.nfd`/`.xdf`/`.flp` route to FDD0 (slot 0), `.hdi`/`.nhd`/`.thd` route to HDD0 (slot 2), and `.cue`/`.iso`/`.chd` route to CD-ROM (slot 3).
+    /// On PC-98, `.fdi`/`.d88`/`.d98`/`.hdm`/`.nfd`/`.xdf`/`.flp` route to FDD0 (slot 0), `.hdi`/`.nhd`/`.thd` route to HDD0 (slot 2), and `.cue`/`.iso`/`.chd` route to CD-ROM (slot 3).
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
@@ -1682,6 +1682,7 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     {
         Some(SystemId::X68k)
     } else if ext.eq_ignore_ascii_case("fdi")
+        || ext.eq_ignore_ascii_case("d98")
         || ext.eq_ignore_ascii_case("hdm")
         || ext.eq_ignore_ascii_case("nfd")
         || ext.eq_ignore_ascii_case("hdi")
@@ -1727,7 +1728,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms|x68k|pc98> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.hdm/.nfd/.hdi/.nhd/.thd)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms|x68k|pc98> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd)",
     )))
 }
 
@@ -2137,6 +2138,7 @@ pub fn collect_all_media_slots(
             && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 e.eq_ignore_ascii_case("fdi")
                     || e.eq_ignore_ascii_case("d88")
+                    || e.eq_ignore_ascii_case("d98")
                     || e.eq_ignore_ascii_case("hdm")
                     || e.eq_ignore_ascii_case("nfd")
                     || e.eq_ignore_ascii_case("xdf")
@@ -2147,6 +2149,7 @@ pub fn collect_all_media_slots(
                 p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                     e.eq_ignore_ascii_case("fdi")
                         || e.eq_ignore_ascii_case("d88")
+                        || e.eq_ignore_ascii_case("d98")
                         || e.eq_ignore_ascii_case("hdm")
                         || e.eq_ignore_ascii_case("nfd")
                         || e.eq_ignore_ascii_case("xdf")
@@ -3659,6 +3662,8 @@ mod tests {
         for sample in [
             "boot.fdi",
             "BOOT.FDI",
+            "game.d98",
+            "GAME.D98",
             "disk.hdm",
             "DISK.HDM",
             "game.nfd",

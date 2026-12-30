@@ -79,6 +79,8 @@ fn default_pc98_palette() -> [[u8; 3]; 256] {
 /// Clean-room NEC μPD7220 GDC register & command state (shared by Master Text and Slave Graphics).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upd7220 {
+    #[serde(default)]
+    pub is_master: bool,
     pub display_enabled: bool,
     pub pitch: u16,
     pub cursor_addr: u32,
@@ -87,6 +89,8 @@ pub struct Upd7220 {
     pub cursor_start: u8,
     pub cursor_end: u8,
     pub lines_per_row: u8,
+    #[serde(default = "default_active_lines")]
+    pub active_lines: u16,
     pub scroll_start: [u32; 4],
     pub scroll_lines: [u16; 4],
     pub cur_cmd: u8,
@@ -101,9 +105,14 @@ pub struct Upd7220 {
     pub vect_dc: u16,
 }
 
+const fn default_active_lines() -> u16 {
+    400
+}
+
 impl Upd7220 {
     pub fn new(is_master: bool) -> Self {
         Self {
+            is_master,
             display_enabled: is_master,
             pitch: if is_master { 80 } else { 40 },
             cursor_addr: 0,
@@ -111,7 +120,8 @@ impl Upd7220 {
             cursor_blink: true,
             cursor_start: 14,
             cursor_end: 15,
-            lines_per_row: 16,
+            lines_per_row: if is_master { 16 } else { 1 },
+            active_lines: 400,
             scroll_start: [0; 4],
             scroll_lines: [400, 0, 0, 0],
             cur_cmd: 0,
@@ -198,8 +208,26 @@ impl Upd7220 {
         }
         let n = self.param_count;
         match self.cur_cmd {
+            0x0E | 0x0F => {
+                // SYNC: P7 (AL low) & P8 bits 1..0 (AL high) specify active display lines (e.g. 200 or 400).
+                if n == 8 {
+                    let al = u16::from(self.params[6]) | ((u16::from(self.params[7]) & 0x03) << 8);
+                    if al > 0 {
+                        self.active_lines = al;
+                    }
+                }
+            }
             0x46 => {
-                // CSRW: cursor address (2 or 3 bytes LE)
+                // ZOOM (1 parameter byte: display/character zoom factor; does NOT touch cursor_addr).
+            }
+            0x47 => {
+                // PITCH
+                if n == 1 && val > 0 {
+                    self.pitch = u16::from(val);
+                }
+            }
+            0x49 => {
+                // CSRW: Set Cursor Address (2 or 3 bytes LE)
                 if n == 1 {
                     self.cursor_addr = (self.cursor_addr & !0xFF) | u32::from(val);
                 } else if n == 2 {
@@ -209,17 +237,17 @@ impl Upd7220 {
                         (self.cursor_addr & 0xFFFF) | ((u32::from(val) & 0x03) << 16);
                 }
             }
-            0x47 => {
-                // PITCH
-                if n == 1 && val > 0 {
-                    self.pitch = u16::from(val);
-                }
-            }
             0x4B => {
                 // CSRFORM
                 if n == 1 {
                     self.cursor_enabled = (val & 0x80) != 0;
-                    self.lines_per_row = (val & 0x1F).saturating_add(1).max(1);
+                    let lr = val & 0x1F;
+                    // On Master text GDC, software frequently sends `CSRFORM 0x00` (`LR=0`)
+                    // solely to hide the cursor; preserve existing text row height unless
+                    // a valid text row height (`LR >= 7`, i.e., >= 8 scanlines) is supplied.
+                    if !self.is_master || lr >= 7 {
+                        self.lines_per_row = lr.saturating_add(1).max(1);
+                    }
                 } else if n == 2 {
                     self.cursor_start = val & 0x1F;
                     self.cursor_blink = (val & 0x20) == 0;
@@ -901,24 +929,30 @@ impl Pc98Video {
         if hi == 0 {
             ank_8x16_row(code_lo, r)
         } else {
-            let jis = pc98_cg_port_to_jis(hi, code_lo);
+            let jis = pc98_cg_port_to_jis(code_lo, hi);
             pc98_cg_read(jis, r, right_half)
         }
     }
 
-    /// Reads CG data port `$A9` using current `$A1`, `$A3`, `$A5`.
+    /// Reads CG data port `$A9` using current `$A1` (`cg_code_lo`), `$A3` (`cg_code_hi`), `$A5` (`cg_line`).
     ///
-    /// Authentic PC-98 `$A5` bit 5 (`0x20`): `1` = left half, `0` = right half.
-    /// For ANK (`($A1 & 0x7F) == 0`), returns the 8×16 ANK row regardless of bit 5.
+    /// Authentic PC-98 CG ports match TVRAM character words:
+    /// - ANK: `$A1 = 0x00`, `$A3 = ank_code` (`0x00..=0xFF`).
+    /// - JIS Kanji: `$A1 = jis_lo` (`0x21..=0x7E`), `$A3 = jis_hi - 0x20` (`0x01..=0x5F`).
+    /// - `$A5` bit 5 (`0x20`): `1` = left half, `0` = right half.
     #[inline]
     pub fn read_cg_port_a9(&self) -> u8 {
         let row = self.cg_line & 0x0F;
-        let hi = self.cg_code_hi & 0x7F;
-        if hi == 0 {
-            self.read_cg_glyph(0, self.cg_code_lo, row, false)
+        if self.cg_code_lo == 0 {
+            self.read_cg_glyph(0, self.cg_code_hi, row, false)
         } else {
-            let right_half = (self.cg_line & 0x20) == 0;
-            self.read_cg_glyph(hi, self.cg_code_lo, row, right_half)
+            let hi = self.cg_code_hi & 0x7F;
+            if hi == 0 {
+                self.read_cg_glyph(0, self.cg_code_lo, row, false)
+            } else {
+                let right_half = (self.cg_line & 0x20) == 0;
+                self.read_cg_glyph(hi, self.cg_code_lo, row, right_half)
+            }
         }
     }
 
@@ -1240,12 +1274,37 @@ impl Pc98Video {
             let p3_base = (page * 4 + 3) * GVRAM_PLANE_BYTES;
             let use_16 = self.analog_16_mode;
             let pitch_bytes = (usize::from(self.slave_gdc.pitch) * 2).max(80);
-            let scroll_byte =
-                (self.slave_gdc.scroll_start[0] as usize * 2) & (GVRAM_PLANE_BYTES - 1);
+
+            // Multi-partition Slave GDC `SCROLL` (`SAD1..4`, `SL1..4`) & 200-line mode detection.
+            let mut part_lens = [0usize; 4];
+            part_lens[0] = if self.slave_gdc.scroll_lines[0] == 0 {
+                400
+            } else {
+                usize::from(self.slave_gdc.scroll_lines[0])
+            };
+            let mut total_part_lines = part_lens[0];
+            for (slot, &sl) in part_lens
+                .iter_mut()
+                .zip(self.slave_gdc.scroll_lines.iter())
+                .skip(1)
+            {
+                let len = usize::from(sl);
+                *slot = len;
+                if len == 0 {
+                    break;
+                }
+                total_part_lines += len;
+            }
+            let mode_200 = !self.mode_31k
+                && (self.slave_gdc.lines_per_row >= 2
+                    || (self.slave_gdc.active_lines > 0 && self.slave_gdc.active_lines <= 200)
+                    || (self.mode_ff1 & 0x10) != 0
+                    || (total_part_lines > 0 && total_part_lines <= 200));
+            let blank_odd_200 = mode_200 && (self.mode_ff1 & 0x10) != 0;
 
             let mut dst = 0usize;
             for y in 0..height {
-                if y >= 400 {
+                if y >= 400 || (blank_odd_200 && (y & 1) != 0) {
                     for _ in 0..width {
                         fb[dst] = 0;
                         fb[dst + 1] = 0;
@@ -1255,7 +1314,28 @@ impl Pc98Video {
                     }
                     continue;
                 }
-                let line_off = (scroll_byte + y * pitch_bytes) & (GVRAM_PLANE_BYTES - 1);
+                let gy = if mode_200 { y >> 1 } else { y };
+                let eff_gy = if total_part_lines > 0 {
+                    gy % total_part_lines
+                } else {
+                    gy
+                };
+                let mut rem = eff_gy;
+                let mut line_off = ((self.slave_gdc.scroll_start[0] as usize * 2)
+                    + eff_gy * pitch_bytes)
+                    & (GVRAM_PLANE_BYTES - 1);
+                for (p, &plen) in part_lens.iter().enumerate() {
+                    if plen == 0 {
+                        break;
+                    }
+                    if rem < plen {
+                        line_off = ((self.slave_gdc.scroll_start[p] as usize * 2)
+                            + rem * pitch_bytes)
+                            & (GVRAM_PLANE_BYTES - 1);
+                        break;
+                    }
+                    rem -= plen;
+                }
                 for bx in 0..80usize {
                     let off = (line_off + bx) & (GVRAM_PLANE_BYTES - 1);
                     let b0 = self.gvram[p0_base + off];
@@ -1296,12 +1376,17 @@ impl Pc98Video {
         if self.show_text && self.master_gdc.display_enabled && (self.mode_ff1 & 0x80) != 0 {
             let line_h = usize::from(self.master_gdc.lines_per_row.clamp(8, 20));
             let text_rows = (400 / line_h).min(25);
-            let cols_40 = (self.mode_ff1 & 0x08) != 0;
+            // Authentic Mode F/F1 (`$68`): bit 0 (`0x01`) = ATR-SEL (`0`=VL Vertical Line, `1`=2×4 GR Semi-Graphic),
+            // bit 2 (`0x04`) = COLUMN (`0`=80-col, `1`=40-col).
+            let gr_mode = (self.mode_ff1 & 0x01) != 0;
+            let vl_mode = !gr_mode;
+            let cols_40 = (self.mode_ff1 & 0x04) != 0;
             let blink_phase = (self.blink_counter & 0x10) != 0;
             let cursor_word = self.master_gdc.cursor_addr as usize;
             let scroll_base = (self.master_gdc.scroll_start[0] as usize) & 0x0FFF;
 
             for trow in 0..text_rows {
+                let mut kanji_right_next = false;
                 for tcol in 0..80usize {
                     if cols_40 && (tcol & 1) != 0 {
                         continue;
@@ -1311,11 +1396,29 @@ impl Pc98Video {
                     let ch_hi = self.tvram[cell * 2 + 1];
                     let attr = self.avram[cell * 2];
 
+                    // Authentic PC-98 TVRAM Kanji word:
+                    //   low byte  (`ch_lo`): `jis_hi - 0x20` (bit 7 = 1 explicitly selects right half)
+                    //   high byte (`ch_hi`): `jis_lo` (`0x00` = ANK; some PC-98 titles set bit 7 on right half
+                    //                        relying on hardware left->right pairing across consecutive cells)
+                    let is_kanji = ch_hi != 0;
+                    let kanji_right = if is_kanji {
+                        let r = kanji_right_next || ((ch_lo | ch_hi) & 0x80) != 0;
+                        kanji_right_next = !r;
+                        r
+                    } else {
+                        kanji_right_next = false;
+                        false
+                    };
+                    let code_hi = if is_kanji { ch_lo & 0x7F } else { 0 };
+                    let code_lo = if is_kanji { ch_hi & 0x7F } else { ch_lo };
+
                     let visible = (attr & 0x01) != 0;
                     let blink = (attr & 0x02) != 0;
                     let reverse = (attr & 0x04) != 0;
                     let underline = (attr & 0x08) != 0;
-                    let vline = (attr & 0x10) != 0;
+                    let attr_bit4 = (attr & 0x10) != 0;
+                    let vline = vl_mode && attr_bit4;
+                    let semigraphic = gr_mode && attr_bit4;
                     let color_idx = usize::from((attr >> 5) & 0x07);
                     let fg = DIGITAL_TEXT_RGB[color_idx];
                     let is_cursor = self.master_gdc.cursor_enabled
@@ -1326,11 +1429,6 @@ impl Pc98Video {
                         continue;
                     }
 
-                    let is_kanji = ch_hi != 0;
-                    let kanji_right = (ch_lo & 0x80) != 0;
-                    let code_hi = if is_kanji { ch_lo & 0x7F } else { 0 };
-                    let code_lo = if is_kanji { ch_hi & 0x7F } else { ch_lo };
-
                     for py in 0..line_h {
                         let sy = trow * line_h + py;
                         if sy >= height {
@@ -1338,6 +1436,13 @@ impl Pc98Video {
                         }
                         let mut bits = if !visible || (blink && blink_phase) {
                             0u8
+                        } else if semigraphic {
+                            // 2×4 semi-graphic cell (`GR`, Mode F/F1 bit 0 == 0, AVRAM bit 4 == 1):
+                            // bits 0..3 = left 4px quarters (top..bottom), bits 4..7 = right 4px quarters.
+                            let q = ((py * 4) / line_h).min(3);
+                            let left_on = (ch_lo & (1u8 << q)) != 0;
+                            let right_on = (ch_lo & (1u8 << (q + 4))) != 0;
+                            (if left_on { 0xF0 } else { 0 }) | (if right_on { 0x0F } else { 0 })
                         } else if py < 16 {
                             self.read_cg_glyph(code_hi, code_lo, py as u8, kanji_right)
                         } else {

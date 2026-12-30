@@ -457,7 +457,7 @@ jobs:
                   "bench_warmup": 120,
                   "native_fps": 59.9227,
                   "min_realtime_x": 15,
-                  "fetch_system": "",
+                  "fetch_system": "md",
                   "chip_crates": [
                       "wasmulator-cpu-m68k",
                       "wasmulator-cpu-z80",
@@ -478,12 +478,13 @@ jobs:
                       "wasmulator-md",
                   ],
                   "test_env": {
+                      "WASMULATOR_M68K_SST_DIR": "x68k/single-step-m68000/v1",
                       "WASMULATOR_Z80_TESTS_DIR": "single-step-z80/v1",
                       "WASMULATOR_Z80TEST_DIR": "z80test",
                   },
                   "pre_test_commands": [
-                      "python3 tools/test-fetch/fetch-suites.py --suite single-step-z80 --suite z80test",
-                      "python3 tools/test-fetch/fetch-suites.py --suite single-step-z80 --suite z80test --verify-only",
+                      "python3 tools/test-fetch/fetch-suites.py --suite x68k-single-step-m68000 --suite single-step-z80 --suite z80test",
+                      "python3 tools/test-fetch/fetch-suites.py --suite x68k-single-step-m68000 --suite single-step-z80 --suite z80test --verify-only",
                   ],
               },
               {
@@ -502,7 +503,7 @@ jobs:
                   "bench_warmup": 120,
                   "native_fps": 59.9227,
                   "min_realtime_x": 25,
-                  "fetch_system": "",
+                  "fetch_system": "sms",
                   "chip_crates": [
                       "wasmulator-cpu-z80",
                       "wasmulator-sound-sn76489",

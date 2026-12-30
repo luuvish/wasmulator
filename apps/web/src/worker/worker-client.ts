@@ -226,6 +226,7 @@ export interface WorkerClientCallbacks {
   onPc98ProfileUpdated?(ev: Pc98ProfileUpdatedEvent): void;
   onPc98DiskInfo?(info: Pc98DiskSlotInfo): void;
   onPc98CowStats?(stats: Pc98CowStats): void;
+  onPc98JitStats?(stats: Pc98JitStats): void;
   onX68kProfileUpdated?(ev: X68kProfileUpdatedEvent): void;
   onX68kVideoOptionsUpdated?(options: X68kVideoOptions): void;
   onSnesRegionUpdated?(ev: SnesRegionUpdatedEvent): void;
@@ -565,6 +566,10 @@ export class EmulatorWorkerClient {
 
   resetPc98CowOverlay(slotId: number, imageName?: string): void {
     this.post({ type: "pc98-reset-cow-overlay", slotId, imageName });
+  }
+
+  setPc98TelemetryActive(active: boolean): void {
+    this.post({ type: "set-pc98-telemetry-active", active });
   }
 
   setX68kProfile(profile: X68kMachineProfile, ramMb?: number): void {
@@ -1175,6 +1180,11 @@ export class EmulatorWorkerClient {
 
       case "pc98-cow-stats": {
         this.callbacks.onPc98CowStats?.(msg.stats);
+        break;
+      }
+
+      case "pc98-jit-stats": {
+        this.callbacks.onPc98JitStats?.(msg.stats);
         break;
       }
 

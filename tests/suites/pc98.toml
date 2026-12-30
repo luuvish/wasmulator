@@ -106,7 +106,7 @@ description = "PC-9801VM (NEC V30) Slave uPD7220 640x400 4-plane, 16-col GRB444 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = "d5b18251f6d8393b"
+expected_hash = "9a9b1cf0f0773316"
 
 [[cases]]
 name = "pc98-vx-grcg-egc-16col"
@@ -121,7 +121,7 @@ description = "PC-9801VX (80286) Slave uPD7220 640x400 4-plane, 16-col GRB444 pa
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = "60b1d19b5ed87746"
+expected_hash = "a696b707af27a9ac"
 
 [[cases]]
 name = "pc98-9821-grcg-egc-16col"

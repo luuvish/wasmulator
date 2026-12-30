@@ -1189,6 +1189,8 @@ export class WasmHybridCore implements CoreInstance {
     soundBoard: Pc98SoundBoard,
     scanlines24k: boolean,
   ): void {
+    const prevProfile = this.pc98Config.profile;
+    const prevSound = this.pc98Config.soundBoard;
     const normProfile: Pc98MachineProfile =
       profile === "pc9801vm" || profile === "pc9801vx" ? profile : "pc9821";
     const normSound: Pc98SoundBoard =
@@ -1196,12 +1198,15 @@ export class WasmHybridCore implements CoreInstance {
         ? soundBoard
         : "auto";
     const normScanlines = Boolean(scanlines24k);
+    const hardwareChanged = prevProfile !== normProfile || prevSound !== normSound;
     this.pc98Config = {
       profile: normProfile,
       soundBoard: normSound,
       scanlines24k: normScanlines,
     };
-    this.rewindBufferedFrames = 0;
+    if (hardwareChanged) {
+      this.rewindBufferedFrames = 0;
+    }
     if (this.bridge.set_pc98_profile) {
       this.bridge.set_pc98_profile(normProfile, normSound, normScanlines);
       this.refreshLinearMemoryViews(true);
@@ -1287,7 +1292,7 @@ export class WasmHybridCore implements CoreInstance {
   exportCowOverlay(slotId: number): Uint8Array | null {
     if (typeof this.bridge.export_cow_overlay === "function") {
       const exported = this.bridge.export_cow_overlay(slotId);
-      return exported ? new Uint8Array(exported) : null;
+      return exported && exported.byteLength > 0 ? new Uint8Array(exported) : null;
     }
     if (typeof this.bridge.export_media === "function") {
       const exported = this.bridge.export_media(slotId);

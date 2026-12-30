@@ -20,7 +20,7 @@ use crate::bus::X86Bus;
 use crate::cache::{BlockExecutor, DecodedBlockCache};
 use crate::decode::DecodedInsn;
 use crate::ir::{BlockKey, DecodedBlock};
-use crate::jit_lower::{ctx_off, lower_single_insn, JitIrOp, JitWidth, X86JitContext};
+use crate::jit_lower::{ctx_off, lower_single_insn, JitIrOp, JitWidth};
 use crate::state::{eflags, seg, X86State};
 
 /// Linear-memory ABI layout shared between [`X86JitContext`] and `wasmulator-runtime-jit`.
@@ -926,6 +926,17 @@ fn lower_decoded_block_to_wasm_ir(
         return None;
     }
 
+    // Fast zero-allocation pre-check: if the leading instruction cannot be lowered,
+    // reject immediately without allocating a `JitIrBlock` vector!
+    let first = block.insns()[0];
+    let first_lowerable = lower_single_insn(first).is_some()
+        || (!first.is_0f()
+            && matches!(first.opcode, 0x70..=0x7F | 0xA8 | 0xA9 | 0xE2 | 0xE9 | 0xEB))
+        || (!first.is_0f() && matches!(first.opcode, 0x84 | 0x85) && (first.modrm >> 6) == 3);
+    if !first_lowerable {
+        return None;
+    }
+
     let mut ir = JitIrBlock::new(block.key().phys_pc);
     ir.push(JitOp::LoadCtx32 {
         dst: R_FL,
@@ -1287,6 +1298,9 @@ impl WasmJitExecutor {
     /// delegates cleanly to Stage 1 [`DecodedBlockCache`]).
     #[inline]
     pub fn set_enabled(&mut self, enabled: bool) {
+        if !self.enabled && enabled {
+            self.jit_cache.invalidate_all();
+        }
         self.enabled = enabled;
     }
 
@@ -1383,6 +1397,7 @@ impl WasmJitExecutor {
                     is_pm_non_v86,
                 );
                 let Some(lowered) = lowered else {
+                    self.jit_cache.mark_rejected(phys_pc);
                     self.slot_meta[slot_idx].valid = false;
                     return None;
                 };
@@ -1424,9 +1439,14 @@ impl WasmJitExecutor {
             return None;
         }
 
-        let block_page = phys_pc & crate::ir::PAGE_MASK;
-        let ctx = X86JitContext::from_state(state, block_page);
-        self.ctx_buf = ctx.to_le_bytes();
+        // Synchronize only the active GPR[0..8], EIP, and EFLAGS fields (40 bytes)
+        // into `ctx_buf` instead of copying the full 128-byte context struct.
+        for (i, &g) in state.gpr.iter().enumerate() {
+            let off = i * 4;
+            self.ctx_buf[off..off + 4].copy_from_slice(&g.to_le_bytes());
+        }
+        self.ctx_buf[32..36].copy_from_slice(&state.eip.to_le_bytes());
+        self.ctx_buf[36..40].copy_from_slice(&state.eflags.to_le_bytes());
 
         let mut adapter = X86JitBusAdapter(bus);
         let outcome = self
@@ -1440,10 +1460,23 @@ impl WasmJitExecutor {
             )?
             .ok()?;
 
-        let out_ctx = X86JitContext::from_le_bytes(&self.ctx_buf);
-        state.gpr = out_ctx.gpr;
+        for (i, g) in state.gpr.iter_mut().enumerate() {
+            let off = i * 4;
+            *g = u32::from_le_bytes([
+                self.ctx_buf[off],
+                self.ctx_buf[off + 1],
+                self.ctx_buf[off + 2],
+                self.ctx_buf[off + 3],
+            ]);
+        }
+        let out_eflags = u32::from_le_bytes([
+            self.ctx_buf[36],
+            self.ctx_buf[37],
+            self.ctx_buf[38],
+            self.ctx_buf[39],
+        ]);
         state.eip = outcome.next_pc;
-        state.eflags = state.normalize_eflags(out_ctx.eflags & !eflags::RF);
+        state.eflags = state.normalize_eflags(out_eflags & !eflags::RF);
         state.cycles = state.cycles.wrapping_add(u64::from(outcome.cycles));
 
         Some(outcome.cycles)
@@ -1617,7 +1650,9 @@ impl BlockExecutor for WasmJitExecutor {
     #[inline]
     fn invalidate_page(&mut self, phys_addr: u32) {
         self.stage1.invalidate_page(phys_addr);
-        self.jit_cache.invalidate_page(phys_addr);
+        if self.enabled {
+            self.jit_cache.invalidate_page(phys_addr);
+        }
     }
 
     #[inline]

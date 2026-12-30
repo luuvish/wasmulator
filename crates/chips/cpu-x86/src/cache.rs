@@ -205,6 +205,12 @@ pub struct DecodedBlockCache {
     #[cfg(not(feature = "alloc"))]
     page_gens: [u32; PAGE_GEN_BUCKETS],
 
+    #[cfg(feature = "alloc")]
+    page_block_counts: Box<[u16]>,
+    #[cfg(not(feature = "alloc"))]
+    page_block_counts: [u16; PAGE_GEN_BUCKETS],
+
+    live_blocks: u32,
     global_epoch: u32,
     hits: u64,
     misses: u64,
@@ -230,6 +236,12 @@ impl DecodedBlockCache {
             #[cfg(not(feature = "alloc"))]
             page_gens: [1u32; PAGE_GEN_BUCKETS],
 
+            #[cfg(feature = "alloc")]
+            page_block_counts: vec![0u16; PAGE_GEN_BUCKETS].into_boxed_slice(),
+            #[cfg(not(feature = "alloc"))]
+            page_block_counts: [0u16; PAGE_GEN_BUCKETS],
+
+            live_blocks: 0,
             global_epoch: 1,
             hits: 0,
             misses: 0,
@@ -285,6 +297,18 @@ impl DecodedBlockCache {
             self.hits = self.hits.wrapping_add(1);
         } else {
             self.misses = self.misses.wrapping_add(1);
+            // If evicting an existing live block from this slot, decrement its bucket count.
+            {
+                let old = &self.entries[idx];
+                if old.valid && old.global_epoch == gepoch {
+                    let old_bucket = Self::page_bucket(old.phys_page);
+                    if old.page_gen == self.page_gens[old_bucket] {
+                        self.page_block_counts[old_bucket] =
+                            self.page_block_counts[old_bucket].saturating_sub(1);
+                        self.live_blocks = self.live_blocks.saturating_sub(1);
+                    }
+                }
+            }
             decode_block_into(
                 state,
                 bus,
@@ -294,6 +318,10 @@ impl DecodedBlockCache {
                 gepoch,
                 pgen,
             );
+            if self.entries[idx].valid {
+                self.page_block_counts[pbucket] = self.page_block_counts[pbucket].saturating_add(1);
+                self.live_blocks = self.live_blocks.saturating_add(1);
+            }
         }
         idx
     }
@@ -484,7 +512,16 @@ impl BlockExecutor for DecodedBlockCache {
 
     #[inline]
     fn invalidate_page(&mut self, phys_addr: u32) {
+        if self.live_blocks == 0 {
+            return;
+        }
         let bucket = Self::page_bucket(phys_addr);
+        let cnt = self.page_block_counts[bucket];
+        if cnt == 0 {
+            return;
+        }
+        self.page_block_counts[bucket] = 0;
+        self.live_blocks = self.live_blocks.saturating_sub(u32::from(cnt));
         let next = self.page_gens[bucket].wrapping_add(1);
         if next == 0 {
             self.page_gens[bucket] = 1;
@@ -496,6 +533,10 @@ impl BlockExecutor for DecodedBlockCache {
 
     #[inline]
     fn invalidate_all(&mut self) {
+        if self.live_blocks > 0 {
+            self.page_block_counts.fill(0);
+            self.live_blocks = 0;
+        }
         let next = self.global_epoch.wrapping_add(1);
         if next == 0 {
             self.global_epoch = 1;
