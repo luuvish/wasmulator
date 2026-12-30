@@ -49,8 +49,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`, `dc`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -426,6 +426,42 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
     pub n64_wasm_jit: bool,
 
+    /// Internal Sega Dreamcast PowerVR2 resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "dc-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub dc_scale: Option<u8>,
+
+    /// Dreamcast AV cable mode (`vga` [default, 60 Hz 480p], `ntsc`, `pal`, `rgb`, or `composite`).
+    #[arg(long)]
+    pub dc_cable: Option<String>,
+
+    /// Enable or disable Dreamcast PowerVR2 Order-Independent Transparency (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_oit: Option<bool>,
+
+    /// Disable Dreamcast PowerVR2 Order-Independent Transparency.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_oit")]
+    pub no_dc_oit: bool,
+
+    /// Enable or disable Dreamcast PowerVR2 2-volume Modifier Volumes (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_modifier_volumes: Option<bool>,
+
+    /// Disable Dreamcast PowerVR2 2-volume Modifier Volumes.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_modifier_volumes")]
+    pub no_dc_modifier_volumes: bool,
+
+    /// Enable optional Dreamcast 16:9 widescreen aspect hack.
+    #[arg(long, default_value_t = false)]
+    pub dc_widescreen: bool,
+
+    /// Dreamcast Maple Bus sub-slot accessory (repeatable; accepts `<kind>` for Port 1 or `<1..=4>=<kind>`, where `<kind>` is `vmu+rumble` [default], `vmu`, `rumble`, or `none`; e.g. `--dc-maple 1=vmu+rumble --dc-maple 2=vmu --dc-maple 3=rumble --dc-maple 4=none`).
+    #[arg(long)]
+    pub dc_maple: Vec<String>,
+
+    /// Enable Stage 2A WASM-JIT SH-4 CPU backend on Dreamcast (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub dc_wasm_jit: bool,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -484,8 +520,8 @@ pub struct TestSuiteArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`, `dc`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -847,6 +883,42 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
     pub n64_wasm_jit: bool,
 
+    /// Internal Sega Dreamcast PowerVR2 resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "dc-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub dc_scale: Option<u8>,
+
+    /// Dreamcast AV cable mode (`vga` [default, 60 Hz 480p], `ntsc`, `pal`, `rgb`, or `composite`).
+    #[arg(long)]
+    pub dc_cable: Option<String>,
+
+    /// Enable or disable Dreamcast PowerVR2 Order-Independent Transparency (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_oit: Option<bool>,
+
+    /// Disable Dreamcast PowerVR2 Order-Independent Transparency.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_oit")]
+    pub no_dc_oit: bool,
+
+    /// Enable or disable Dreamcast PowerVR2 2-volume Modifier Volumes (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_modifier_volumes: Option<bool>,
+
+    /// Disable Dreamcast PowerVR2 2-volume Modifier Volumes.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_modifier_volumes")]
+    pub no_dc_modifier_volumes: bool,
+
+    /// Enable optional Dreamcast 16:9 widescreen aspect hack.
+    #[arg(long, default_value_t = false)]
+    pub dc_widescreen: bool,
+
+    /// Dreamcast Maple Bus sub-slot accessory (repeatable; accepts `<kind>` for Port 1 or `<1..=4>=<kind>`, where `<kind>` is `vmu+rumble` [default], `vmu`, `rumble`, or `none`; e.g. `--dc-maple 1=vmu+rumble --dc-maple 2=vmu --dc-maple 3=rumble --dc-maple 4=none`).
+    #[arg(long)]
+    pub dc_maple: Vec<String>,
+
+    /// Enable Stage 2A WASM-JIT SH-4 CPU backend on Dreamcast (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub dc_wasm_jit: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -951,6 +1023,15 @@ impl Default for BenchArgs {
             n64_widescreen: false,
             n64_pak: Vec::new(),
             n64_wasm_jit: false,
+            dc_scale: None,
+            dc_cable: None,
+            dc_oit: None,
+            no_dc_oit: false,
+            dc_modifier_volumes: None,
+            no_dc_modifier_volumes: false,
+            dc_widescreen: false,
+            dc_maple: Vec::new(),
+            dc_wasm_jit: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -1017,8 +1098,8 @@ pub struct MovieArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`, `dc`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1378,6 +1459,42 @@ pub struct DebugArgs {
     /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
     pub n64_wasm_jit: bool,
+
+    /// Internal Sega Dreamcast PowerVR2 resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "dc-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub dc_scale: Option<u8>,
+
+    /// Dreamcast AV cable mode (`vga` [default, 60 Hz 480p], `ntsc`, `pal`, `rgb`, or `composite`).
+    #[arg(long)]
+    pub dc_cable: Option<String>,
+
+    /// Enable or disable Dreamcast PowerVR2 Order-Independent Transparency (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_oit: Option<bool>,
+
+    /// Disable Dreamcast PowerVR2 Order-Independent Transparency.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_oit")]
+    pub no_dc_oit: bool,
+
+    /// Enable or disable Dreamcast PowerVR2 2-volume Modifier Volumes (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_modifier_volumes: Option<bool>,
+
+    /// Disable Dreamcast PowerVR2 2-volume Modifier Volumes.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_modifier_volumes")]
+    pub no_dc_modifier_volumes: bool,
+
+    /// Enable optional Dreamcast 16:9 widescreen aspect hack.
+    #[arg(long, default_value_t = false)]
+    pub dc_widescreen: bool,
+
+    /// Dreamcast Maple Bus sub-slot accessory (repeatable; accepts `<kind>` for Port 1 or `<1..=4>=<kind>`, where `<kind>` is `vmu+rumble` [default], `vmu`, `rumble`, or `none`; e.g. `--dc-maple 1=vmu+rumble --dc-maple 2=vmu --dc-maple 3=rumble --dc-maple 4=none`).
+    #[arg(long)]
+    pub dc_maple: Vec<String>,
+
+    /// Enable Stage 2A WASM-JIT SH-4 CPU backend on Dreamcast (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub dc_wasm_jit: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1403,8 +1520,8 @@ pub enum GraphicsModeArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`, `dc`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1764,6 +1881,42 @@ pub struct TuiArgs {
     /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
     pub n64_wasm_jit: bool,
+
+    /// Internal Sega Dreamcast PowerVR2 resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "dc-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub dc_scale: Option<u8>,
+
+    /// Dreamcast AV cable mode (`vga` [default, 60 Hz 480p], `ntsc`, `pal`, `rgb`, or `composite`).
+    #[arg(long)]
+    pub dc_cable: Option<String>,
+
+    /// Enable or disable Dreamcast PowerVR2 Order-Independent Transparency (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_oit: Option<bool>,
+
+    /// Disable Dreamcast PowerVR2 Order-Independent Transparency.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_oit")]
+    pub no_dc_oit: bool,
+
+    /// Enable or disable Dreamcast PowerVR2 2-volume Modifier Volumes (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_modifier_volumes: Option<bool>,
+
+    /// Disable Dreamcast PowerVR2 2-volume Modifier Volumes.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_modifier_volumes")]
+    pub no_dc_modifier_volumes: bool,
+
+    /// Enable optional Dreamcast 16:9 widescreen aspect hack.
+    #[arg(long, default_value_t = false)]
+    pub dc_widescreen: bool,
+
+    /// Dreamcast Maple Bus sub-slot accessory (repeatable; accepts `<kind>` for Port 1 or `<1..=4>=<kind>`, where `<kind>` is `vmu+rumble` [default], `vmu`, `rumble`, or `none`; e.g. `--dc-maple 1=vmu+rumble --dc-maple 2=vmu --dc-maple 3=rumble --dc-maple 4=none`).
+    #[arg(long)]
+    pub dc_maple: Vec<String>,
+
+    /// Enable Stage 2A WASM-JIT SH-4 CPU backend on Dreamcast (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub dc_wasm_jit: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1893,9 +2046,62 @@ pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) 
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98, n64)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98, n64, dc)"
         ))
     })
+}
+
+/// Probes an existing `.elf` file's ELF32 header (`e_machine == EM_SH = 42`) to distinguish
+/// Sega Dreamcast SH-4 homebrew ELFs from PSP Allegrex MIPS32 ELFs.
+fn probe_elf_is_sh4(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 20];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    hdr[0..4] == *b"\x7FELF"
+        && hdr[4] == 1
+        && hdr[5] == 1
+        && u16::from_le_bytes([hdr[18], hdr[19]]) == 42
+}
+
+/// Probes an existing `.bin` file's header for a Dreamcast `IP.BIN` signature (`SEGA SEGAKATANA`
+/// or `SEGA DREAMCAST` at sector offset 0 or raw 2352-byte sector offset 16).
+fn probe_bin_is_dc(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 32];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n < 15 {
+        return false;
+    }
+    buf.starts_with(b"SEGA SEGAKATANA")
+        || buf.starts_with(b"SEGA DREAMCAST")
+        || (n >= 31
+            && (&buf[16..31] == b"SEGA SEGAKATANA" || &buf[16..30] == b"SEGA DREAMCAST"))
+}
+
+/// Probes an existing `.chd` file's metadata headers for Dreamcast GD-ROM (`CHGD` / `GDROM`).
+fn probe_chd_is_dc(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 1024];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n < 8 || &buf[0..8] != b"MComprHD" {
+        return false;
+    }
+    buf[..n].windows(4).any(|w| w == b"CHGD")
 }
 
 /// Probes an existing `.iso` file's ISO9660 Primary Volume Descriptor (sector 16) to distinguish
@@ -1973,21 +2179,31 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     {
         Some(SystemId::Nds)
     } else if ext.eq_ignore_ascii_case("cue")
-        || ext.eq_ignore_ascii_case("chd")
         || ext.eq_ignore_ascii_case("psexe")
         || ext.eq_ignore_ascii_case("psx")
         || ext.eq_ignore_ascii_case("m3u")
     {
         Some(SystemId::Psx)
+    } else if ext.eq_ignore_ascii_case("chd") {
+        if probe_chd_is_dc(path) {
+            Some(SystemId::Dc)
+        } else {
+            Some(SystemId::Psx)
+        }
     } else if ext.eq_ignore_ascii_case("iso") {
         if probe_iso_is_psx(path) {
             Some(SystemId::Psx)
         } else {
             Some(SystemId::Psp)
         }
+    } else if ext.eq_ignore_ascii_case("elf") {
+        if probe_elf_is_sh4(path) {
+            Some(SystemId::Dc)
+        } else {
+            Some(SystemId::Psp)
+        }
     } else if ext.eq_ignore_ascii_case("cso")
         || ext.eq_ignore_ascii_case("pbp")
-        || ext.eq_ignore_ascii_case("elf")
         || ext.eq_ignore_ascii_case("prx")
     {
         Some(SystemId::Psp)
@@ -2027,6 +2243,14 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("n64")
     {
         Some(SystemId::N64)
+    } else if ext.eq_ignore_ascii_case("gdi")
+        || ext.eq_ignore_ascii_case("cdi")
+        || ext.eq_ignore_ascii_case("vmu")
+        || ext.eq_ignore_ascii_case("vms")
+        || ext.eq_ignore_ascii_case("dci")
+        || (ext.eq_ignore_ascii_case("bin") && probe_bin_is_dc(path))
+    {
+        Some(SystemId::Dc)
     } else {
         None
     }
@@ -2065,7 +2289,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms|x68k|pc98|n64> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms|x68k|pc98|n64|dc> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu)",
     )))
 }
 
@@ -2557,6 +2781,47 @@ pub fn collect_all_media_slots(
                 _ => (2u8..=5u8)
                     .find(|&s| !extra.iter().any(|&(used, _)| used == s))
                     .unwrap_or(2),
+            };
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
+        } else if system == SystemId::Dc
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("vmu")
+                    || e.eq_ignore_ascii_case("vms")
+                    || e.eq_ignore_ascii_case("dci")
+                    || e.eq_ignore_ascii_case("vmu1")
+                    || e.eq_ignore_ascii_case("vmu2")
+                    || e.eq_ignore_ascii_case("vmu3")
+                    || e.eq_ignore_ascii_case("vmu4")
+                    || e.eq_ignore_ascii_case("vmua")
+                    || e.eq_ignore_ascii_case("vmub")
+                    || e.eq_ignore_ascii_case("vmuc")
+                    || e.eq_ignore_ascii_case("vmud")
+                    || e.eq_ignore_ascii_case("vmua1")
+                    || e.eq_ignore_ascii_case("vmub1")
+                    || e.eq_ignore_ascii_case("vmuc1")
+                    || e.eq_ignore_ascii_case("vmud1")
+                    || e.eq_ignore_ascii_case("sav")
+            })
+        {
+            let ext_lc = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let slot_id = match ext_lc.as_str() {
+                "vmu1" | "vmua" | "vmua1" => 1,
+                "vmu2" | "vmub" | "vmub1" => 2,
+                "vmu3" | "vmuc" | "vmuc1" => 3,
+                "vmu4" | "vmud" | "vmud1" => 4,
+                _ => (1u8..=4u8)
+                    .find(|&s| !extra.iter().any(|&(used, _)| used == s))
+                    .unwrap_or(1),
             };
             if extra.iter().any(|&(s, _)| s == slot_id) {
                 return Err(CliError::InvalidArgument(format!(
@@ -3214,7 +3479,9 @@ mod tests {
         assert_eq!(parse_system_id("PC98").unwrap(), SystemId::Pc98);
         assert_eq!(parse_system_id("n64").unwrap(), SystemId::N64);
         assert_eq!(parse_system_id("N64").unwrap(), SystemId::N64);
-        let err = parse_system_id("dc").unwrap_err().to_string();
+        assert_eq!(parse_system_id("dc").unwrap(), SystemId::Dc);
+        assert_eq!(parse_system_id("DC").unwrap(), SystemId::Dc);
+        let err = parse_system_id("saturn").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
@@ -3224,6 +3491,7 @@ mod tests {
         assert!(err.contains("x68k"), "error should list x68k: {err}");
         assert!(err.contains("pc98"), "error should list pc98: {err}");
         assert!(err.contains("n64"), "error should list n64: {err}");
+        assert!(err.contains("dc"), "error should list dc: {err}");
     }
 
     #[test]
@@ -4454,7 +4722,7 @@ mod tests {
         };
         assert_eq!(tui.n64_pak, vec!["1=none", "3=rumble"]);
 
-        // `--system` help docs on run/bench/debug/tui must list all 15 systems cleanly.
+        // `--system` help docs on run/bench/debug/tui must list all 16 systems cleanly.
         use clap::CommandFactory;
         let root_cmd = Cli::command();
         for sub_name in ["run", "bench", "debug", "tui"] {
@@ -4465,7 +4733,7 @@ mod tests {
             let help = sub.render_long_help().to_string();
             for slug in [
                 "nes", "msx", "snes", "nds", "psp", "gba", "gb", "psx", "pce", "pc88", "md", "sms",
-                "x68k", "pc98", "n64",
+                "x68k", "pc98", "n64", "dc",
             ] {
                 assert!(
                     help.contains(slug),
@@ -4473,5 +4741,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_dc_extensions_and_runtime_flags() {
+        assert_eq!(parse_system_id("dc").unwrap(), SystemId::Dc);
+        for sample in ["disc.gdi", "DISC.GDI", "homebrew.cdi", "save.vmu"] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::Dc),
+                "expected SystemId::Dc for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::Dc
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "disc.gdi",
+            "--media",
+            "a1.vmu",
+            "--media",
+            "b1.vmu2",
+            "--dc-scale",
+            "3",
+            "--dc-cable",
+            "pal",
+            "--no-dc-oit",
+            "--no-dc-modifier-volumes",
+            "--dc-widescreen",
+            "--dc-maple",
+            "1=vmu+rumble",
+            "--dc-maple",
+            "2=vmu",
+            "--dc-maple",
+            "3=rumble",
+            "--dc-maple",
+            "4=none",
+            "--dc-wasm-jit",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run.dc_scale, Some(3));
+        assert_eq!(run.dc_cable.as_deref(), Some("pal"));
+        assert!(run.no_dc_oit);
+        assert!(run.no_dc_modifier_volumes);
+        assert!(run.dc_widescreen);
+        assert_eq!(
+            run.dc_maple,
+            vec!["1=vmu+rumble", "2=vmu", "3=rumble", "4=none"]
+        );
+        assert!(run.dc_wasm_jit);
+
+        let (primary, extra) = collect_all_media_slots(
+            SystemId::Dc,
+            &run.media,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(primary, Some(PathBuf::from("disc.gdi")));
+        assert_eq!(
+            extra,
+            vec![(1, PathBuf::from("a1.vmu")), (2, PathBuf::from("b1.vmu2"))]
+        );
     }
 }

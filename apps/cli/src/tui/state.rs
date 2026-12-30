@@ -13,6 +13,8 @@ use wasmulator_core_api::{
     GpuCommandBuffer, InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc,
     OwnedFramebuffer, RegisterEntry, ResetKind, SystemId, VideoDebugSnapshot,
 };
+#[cfg(feature = "sys-dc")]
+use wasmulator_dc::{DcMachine, DcMapleSlotKind};
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::{GbDmgPalettePreset, GbEffectiveMode, GbMachine, MbcKind};
 #[cfg(feature = "sys-gba")]
@@ -56,7 +58,7 @@ use crate::factory::{
     open_pc88_disk_storage, open_x68k_disk_storage, pc88_media_slots, pc98_media_slots,
     x68k_media_slots, CliMachine,
 };
-use crate::media_io::{framebuffer_to_rgba, RgbaImage};
+use crate::media_io::{framebuffer_to_rgba, surface_to_rgba, RgbaImage};
 use crate::run::{allocate_framebuffer, save_movie_file};
 use crate::tui::audio::TuiAudioOutput;
 use crate::tui::graphics::{fit_halfblock_rect, GraphicsProtocol};
@@ -158,6 +160,7 @@ pub struct InspectorCache {
     pub sub_z80_registers: Vec<RegisterEntry>,
     pub md_z80_registers: Vec<RegisterEntry>,
     pub n64_rsp_registers: Vec<RegisterEntry>,
+    pub dc_arm7_registers: Vec<RegisterEntry>,
     pub coproc_name: Option<String>,
     pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
@@ -192,6 +195,10 @@ pub struct InspectorCache {
     pub n64_rcp_summary: Option<String>,
     pub n64_vi_ai_summary: Option<String>,
     pub n64_io_summary: Option<String>,
+    pub dc_cpu_summary: Option<String>,
+    pub dc_pvr2_summary: Option<String>,
+    pub dc_aica_gdrom_summary: Option<String>,
+    pub dc_maple_vmu_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -385,6 +392,26 @@ pub struct TuiApp {
     pub n64_is_pal: bool,
     pub n64_rumble_mask: u8,
     pub n64_paks_label: String,
+
+    /// Sega Dreamcast Panel 2 CPU/Register bank (`0`=SH-4 GPR, `1`=FPU/SIMD, `2`=MMU/TLB, `3`=ARM7DI AICA).
+    pub dc_reg_bank: u8,
+    /// Sega Dreamcast Analog Stick persistent deflection (`Shift+Arrows` nudges, `o` centers).
+    pub dc_analog_x: i16,
+    pub dc_analog_y: i16,
+    /// Transient directional Dreamcast analog pulse (`i`/`j`/`k`/`l` deflects for 6 frames).
+    dc_analog_pulse_x: i16,
+    dc_analog_pulse_y: i16,
+    dc_analog_pulse_frames: u8,
+    /// Sega Dreamcast live hardware configuration, VMU LCD (`display_id = 1`), and 4P Maple rumble telemetry.
+    pub dc_oit_enabled: bool,
+    pub dc_modifier_volumes: bool,
+    pub dc_widescreen: bool,
+    pub dc_show_vmu_lcd: bool,
+    pub dc_scale: u8,
+    pub dc_cable_label: String,
+    pub dc_region_label: String,
+    pub dc_rumble_mask: u8,
+    pub dc_maple_label: String,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -666,6 +693,64 @@ impl TuiApp {
             n64_widescreen,
             n64_is_pal,
         ) = (false, false, true, 1, false, false);
+        #[cfg(feature = "sys-dc")]
+        let (
+            dc_oit_enabled,
+            dc_modifier_volumes,
+            dc_widescreen,
+            dc_show_vmu_lcd,
+            dc_scale,
+            dc_cable_label,
+            dc_region_label,
+        ) = machine
+            .as_any()
+            .downcast_ref::<DcMachine>()
+            .map(|dc| {
+                let c = dc.config();
+                let v = dc.video_options();
+                (
+                    v.oit_enabled,
+                    v.modifier_volumes,
+                    v.widescreen_16x9,
+                    v.show_vmu_lcd,
+                    v.internal_scale,
+                    c.cable.as_str().to_ascii_uppercase(),
+                    if dc.effective_is_pal() {
+                        String::from("PAL")
+                    } else {
+                        String::from("NTSC")
+                    },
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    true,
+                    true,
+                    false,
+                    true,
+                    1,
+                    String::from("VGA"),
+                    String::from("NTSC"),
+                )
+            });
+        #[cfg(not(feature = "sys-dc"))]
+        let (
+            dc_oit_enabled,
+            dc_modifier_volumes,
+            dc_widescreen,
+            dc_show_vmu_lcd,
+            dc_scale,
+            dc_cable_label,
+            dc_region_label,
+        ) = (
+            true,
+            true,
+            false,
+            true,
+            1,
+            String::from("VGA"),
+            String::from("NTSC"),
+        );
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -788,6 +873,21 @@ impl TuiApp {
             n64_is_pal,
             n64_rumble_mask: 0,
             n64_paks_label: String::from("P1:M P2:M P3:M P4:M"),
+            dc_reg_bank: 0,
+            dc_analog_x: 0,
+            dc_analog_y: 0,
+            dc_analog_pulse_x: 0,
+            dc_analog_pulse_y: 0,
+            dc_analog_pulse_frames: 0,
+            dc_oit_enabled,
+            dc_modifier_volumes,
+            dc_widescreen,
+            dc_show_vmu_lcd,
+            dc_scale,
+            dc_cable_label,
+            dc_region_label,
+            dc_rumble_mask: 0,
+            dc_maple_label: String::from("A:VR B:VR C:VR D:VR"),
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -799,7 +899,219 @@ impl TuiApp {
     /// (Display 0 alone on single-screen systems, or Stacked `256×384` / Side-by-Side `512×192`
     /// on dual-screen NDS).
     pub fn composite_viewport_rgba(&self) -> Result<Option<RgbaImage>, CliError> {
+        // On Sega Dreamcast, Display 0 (`640×480` PVR2) fills Panel 1 while Display 1
+        // (`48×32` live VMU LCD) renders in its own dedicated preview widget inside Panel 4.
+        if self.machine.descriptor().id == SystemId::Dc {
+            let (Some(m0), Some(px0)) = (
+                self.framebuffer.meta(0),
+                self.framebuffer.presented_pixels(0),
+            ) else {
+                return Ok(None);
+            };
+            return Ok(Some(surface_to_rgba(
+                px0,
+                m0.width,
+                m0.height,
+                m0.stride_bytes,
+                m0.format,
+            )?));
+        }
         framebuffer_to_rgba(&self.framebuffer, self.nds_side_by_side)
+    }
+
+    /// Extracts the live secondary `48 × 32` Dreamcast VMU LCD (`display_id = 1`) as RGBA8888.
+    pub fn vmu_lcd_rgba(&self) -> Result<Option<RgbaImage>, CliError> {
+        if self.machine.descriptor().id != SystemId::Dc {
+            return Ok(None);
+        }
+        let (Some(m1), Some(px1)) = (
+            self.framebuffer.meta(1),
+            self.framebuffer.presented_pixels(1),
+        ) else {
+            return Ok(None);
+        };
+        if m1.width == 0 || m1.height == 0 || px1.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(surface_to_rgba(
+            px1,
+            m1.width,
+            m1.height,
+            m1.stride_bytes,
+            m1.format,
+        )?))
+    }
+
+    /// Returns the active Dreamcast Analog Stick `(lx, ly)` deflection in `[-32767..=32767]`.
+    #[inline]
+    pub const fn dc_analog_xy(&self) -> (i16, i16) {
+        if self.dc_analog_pulse_frames > 0 {
+            let x = if self.dc_analog_pulse_x != 0 {
+                self.dc_analog_pulse_x
+            } else {
+                self.dc_analog_x
+            };
+            let y = if self.dc_analog_pulse_y != 0 {
+                self.dc_analog_pulse_y
+            } else {
+                self.dc_analog_y
+            };
+            (x, y)
+        } else {
+            (self.dc_analog_x, self.dc_analog_y)
+        }
+    }
+
+    /// Returns the short label for the active Dreamcast Panel 2 CPU/Register view.
+    #[inline]
+    pub const fn dc_reg_bank_label(&self) -> &'static str {
+        match self.dc_reg_bank % 4 {
+            0 => "GPR",
+            1 => "FPU/SIMD",
+            2 => "MMU/TLB",
+            _ => "ARM7DI",
+        }
+    }
+
+    /// Cycles the Dreamcast Panel 2 CPU/Register view (`SH-4 GPR -> FPU/SIMD -> MMU/TLB -> ARM7DI AICA`).
+    pub fn cycle_dc_reg_bank(&mut self) {
+        if self.machine.descriptor().id != SystemId::Dc {
+            return;
+        }
+        self.dc_reg_bank = (self.dc_reg_bank + 1) % 4;
+        self.selected_cpu_id = if self.dc_reg_bank == 3 { 1 } else { 0 };
+        self.refresh_inspector_cache();
+        self.status_message = format!("DC CPU View: {}", self.dc_reg_bank_label());
+    }
+
+    /// Adjusts persistent Dreamcast Analog Stick deflection (clamped to `[-32767..=32767]`).
+    pub fn nudge_dc_analog(&mut self, dx: i16, dy: i16) {
+        if self.machine.descriptor().id != SystemId::Dc {
+            return;
+        }
+        self.dc_analog_x =
+            (i32::from(self.dc_analog_x) + i32::from(dx)).clamp(-32_767, 32_767) as i16;
+        self.dc_analog_y =
+            (i32::from(self.dc_analog_y) + i32::from(dy)).clamp(-32_767, 32_767) as i16;
+        self.status_message = format!(
+            "DC Analog Stick: ({}, {}) [o=Center]",
+            self.dc_analog_x, self.dc_analog_y
+        );
+    }
+
+    /// Pulses transient Dreamcast Analog Stick deflection for 6 frames (`i`/`j`/`k`/`l`).
+    pub fn pulse_dc_analog(&mut self, x: i16, y: i16) {
+        if self.machine.descriptor().id != SystemId::Dc {
+            return;
+        }
+        self.dc_analog_pulse_x = x;
+        self.dc_analog_pulse_y = y;
+        self.dc_analog_pulse_frames = 6;
+    }
+
+    /// Recenters the Dreamcast Analog Stick to `(0, 0)`.
+    pub fn center_dc_analog(&mut self) {
+        if self.machine.descriptor().id != SystemId::Dc {
+            return;
+        }
+        self.dc_analog_x = 0;
+        self.dc_analog_y = 0;
+        self.dc_analog_pulse_x = 0;
+        self.dc_analog_pulse_y = 0;
+        self.dc_analog_pulse_frames = 0;
+        self.status_message = String::from("DC Analog Stick centered (0, 0)");
+    }
+
+    /// Toggles Dreamcast PowerVR2 Order-Independent Transparency (`F6`).
+    pub fn toggle_dc_oit(&mut self) {
+        #[cfg(feature = "sys-dc")]
+        {
+            let Some(dc) = self.machine.as_any_mut().downcast_mut::<DcMachine>() else {
+                return;
+            };
+            let mut opts = dc.video_options();
+            opts.oit_enabled = !opts.oit_enabled;
+            dc.set_video_options(opts);
+            self.dc_oit_enabled = opts.oit_enabled;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "DC PVR2 OIT: {}",
+                if opts.oit_enabled { "ON" } else { "OFF" }
+            );
+        }
+    }
+
+    /// Toggles Dreamcast PowerVR2 2-Volume Modifier Volumes (`F11`).
+    pub fn toggle_dc_modifier_volumes(&mut self) {
+        #[cfg(feature = "sys-dc")]
+        {
+            let Some(dc) = self.machine.as_any_mut().downcast_mut::<DcMachine>() else {
+                return;
+            };
+            let mut opts = dc.video_options();
+            opts.modifier_volumes = !opts.modifier_volumes;
+            dc.set_video_options(opts);
+            self.dc_modifier_volumes = opts.modifier_volumes;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "DC PVR2 Modifier Volumes: {}",
+                if opts.modifier_volumes { "ON" } else { "OFF" }
+            );
+        }
+    }
+
+    /// Cycles Dreamcast PowerVR2 internal resolution scale (`1x -> 2x -> 3x -> 4x -> 1x`, `F12`).
+    pub fn cycle_dc_scale(&mut self) {
+        #[cfg(feature = "sys-dc")]
+        {
+            let Some(dc) = self.machine.as_any_mut().downcast_mut::<DcMachine>() else {
+                return;
+            };
+            let mut opts = dc.video_options();
+            opts.internal_scale = (opts.internal_scale % 4) + 1;
+            dc.set_video_options(opts);
+            self.dc_scale = opts.internal_scale;
+            self.refresh_inspector_cache();
+            self.status_message = format!("DC PVR2 Scale: {}x", opts.internal_scale);
+        }
+    }
+
+    /// Toggles Dreamcast live `48 × 32` VMU LCD presentation (`display_id = 1`, `V`).
+    pub fn toggle_dc_vmu_lcd(&mut self) {
+        #[cfg(feature = "sys-dc")]
+        {
+            let Some(dc) = self.machine.as_any_mut().downcast_mut::<DcMachine>() else {
+                return;
+            };
+            let mut opts = dc.video_options();
+            opts.show_vmu_lcd = !opts.show_vmu_lcd;
+            dc.set_video_options(opts);
+            self.dc_show_vmu_lcd = opts.show_vmu_lcd;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "DC VMU LCD (display_id=1): {}",
+                if opts.show_vmu_lcd { "ON" } else { "OFF" }
+            );
+        }
+    }
+
+    /// Cycles Dreamcast Port A Maple sub-slot accessory (`VmuRumble -> VmuOnly -> RumbleOnly -> None`, `M`).
+    pub fn cycle_dc_p1_maple(&mut self) {
+        #[cfg(feature = "sys-dc")]
+        {
+            let Some(dc) = self.machine.as_any_mut().downcast_mut::<DcMachine>() else {
+                return;
+            };
+            let next = match dc.config().maple_ports[0] {
+                DcMapleSlotKind::VmuRumble => DcMapleSlotKind::VmuOnly,
+                DcMapleSlotKind::VmuOnly => DcMapleSlotKind::RumbleOnly,
+                DcMapleSlotKind::RumbleOnly => DcMapleSlotKind::None,
+                DcMapleSlotKind::None => DcMapleSlotKind::VmuRumble,
+            };
+            dc.set_maple_port(0, next);
+            self.refresh_inspector_cache();
+            self.status_message = format!("DC Maple Port A: {}", next.as_str());
+        }
     }
 
     /// Returns whether synthetic NDS Microphone Blow is currently active.
@@ -2294,6 +2606,138 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None, None);
 
+        #[cfg(feature = "sys-dc")]
+        let (dc_cpu_summary, dc_pvr2_summary, dc_aica_gdrom_summary, dc_maple_vmu_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<DcMachine>()
+            .map(|dc| {
+                let c = dc.config();
+                let v = dc.video_options();
+                self.dc_oit_enabled = v.oit_enabled;
+                self.dc_modifier_volumes = v.modifier_volumes;
+                self.dc_widescreen = v.widescreen_16x9;
+                self.dc_show_vmu_lcd = v.show_vmu_lcd;
+                self.dc_scale = v.internal_scale;
+                self.dc_cable_label = c.cable.as_str().to_ascii_uppercase();
+                self.dc_region_label = if dc.effective_is_pal() {
+                    String::from("PAL")
+                } else {
+                    String::from("NTSC")
+                };
+
+                let cpu = dc.cpu();
+                let mmu = cpu.mmu();
+                let valid_itlb = mmu.itlb.iter().filter(|e| e.valid).count();
+                let valid_utlb = mmu.utlb.iter().filter(|e| e.valid).count();
+                #[cfg(feature = "native-jit")]
+                let jit_lbl = if dc.native_jit_enabled() {
+                    format!(
+                        "Cranelift({}/{})",
+                        dc.native_jit().compilations(),
+                        dc.native_jit().jit_hits()
+                    )
+                } else if c.use_wasm_jit {
+                    String::from("WASM-JIT")
+                } else {
+                    String::from("Stage1-IR")
+                };
+                #[cfg(not(feature = "native-jit"))]
+                let jit_lbl = if c.use_wasm_jit {
+                    String::from("WASM-JIT")
+                } else {
+                    String::from("Stage1-IR")
+                };
+                let cpu_sum = format!(
+                    "SR:${:08X} FPSCR:${:08X} MMU:{} ITLB:{valid_itlb}/4 UTLB:{valid_utlb}/64 | {jit_lbl}",
+                    cpu.sr(),
+                    cpu.fpu().fpscr,
+                    if (mmu.mmucr & 1) != 0 { "ON" } else { "OFF" },
+                );
+
+                let bus = dc.bus();
+                let ta = &bus.pvr2.ta;
+                let wgp1_cmds = wasmulator_core_api::DebugInspector::inspect_video_state(dc)
+                    .extra_registers
+                    .iter()
+                    .find(|r| r.name == "WGP1_CMDS")
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                let pvr2_sum = format!(
+                    "TA:Op:{} OMV:{} Tr:{} TMV:{} PT:{} | {}x OIT:{} MV:{} WGP1:{}",
+                    ta.opaque.len(),
+                    ta.opaque_mv.len(),
+                    ta.translucent.len(),
+                    ta.translucent_mv.len(),
+                    ta.punch_through.len(),
+                    v.internal_scale,
+                    if v.oit_enabled { "ON" } else { "OFF" },
+                    if v.modifier_volumes { "ON" } else { "OFF" },
+                    wgp1_cmds,
+                );
+
+                let active_ch = bus.aica.core.channels.iter().filter(|ch| ch.active).count();
+                let arm_st = if bus.aica.arm_in_reset() { "RST" } else { "RUN" };
+                let disc_tracks = bus
+                    .gdrom
+                    .tray
+                    .active_disc()
+                    .map(|d| d.toc().tracks.len())
+                    .unwrap_or(0);
+                let gd_lbl = if bus.gdrom.has_disc() {
+                    format!(
+                        "Disc({disc_tracks}tr,{}sec{})",
+                        bus.gdrom.sectors_read,
+                        if bus.gdrom.cdda_playing { ",CDDA" } else { "" }
+                    )
+                } else {
+                    String::from("HLE-Smoke")
+                };
+                let aica_gd_sum = format!(
+                    "AICA:{active_ch}/64ch ARM7:{arm_st}(${:06X}) | GD-ROM:{gd_lbl}",
+                    bus.aica.arm().pc() & 0x001F_FFFF,
+                );
+
+                let port_names = ['A', 'B', 'C', 'D'];
+                let maple: String = (0..4)
+                    .map(|p| {
+                        let tag = match c.maple_ports[p] {
+                            DcMapleSlotKind::VmuRumble => "VR",
+                            DcMapleSlotKind::VmuOnly => "V-",
+                            DcMapleSlotKind::RumbleOnly => "-R",
+                            DcMapleSlotKind::None => "--",
+                        };
+                        format!("{}:{tag}", port_names[p])
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.dc_maple_label = maple.clone();
+                let p1 = bus.maple.pads[0];
+                let vmu_writes = bus.maple.vmus[0].lcd_write_count;
+                let maple_sum = format!(
+                    "Maple:[{maple}] Stk:({},{}) Trg:L{}R{} | VMU-LCD:{}(w={vmu_writes})",
+                    p1.joyx,
+                    p1.joyy,
+                    p1.ltrig,
+                    p1.rtrig,
+                    if v.show_vmu_lcd { "ON" } else { "OFF" },
+                );
+                (
+                    Some(cpu_sum),
+                    Some(pvr2_sum),
+                    Some(aica_gd_sum),
+                    Some(maple_sum),
+                )
+            })
+            .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-dc"))]
+        let (dc_cpu_summary, dc_pvr2_summary, dc_aica_gdrom_summary, dc_maple_vmu_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -2345,6 +2789,11 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        let dc_arm7_registers = if system == SystemId::Dc && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
         let coproc_registers = if system == SystemId::Snes && cpu_count >= 3 {
             insp.read_registers(2)
         } else {
@@ -2381,6 +2830,8 @@ impl TuiApp {
             (SystemId::Pc98, _) => String::from(pc98_cpu_name.unwrap_or("x86")),
             (SystemId::N64, 0) => String::from("VR4300i MIPS64"),
             (SystemId::N64, 1) => String::from("RCP RSP"),
+            (SystemId::Dc, 0) => String::from("SH-4 (200 MHz)"),
+            (SystemId::Dc, 1) => String::from("ARM7DI (AICA)"),
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -2411,6 +2862,7 @@ impl TuiApp {
             sub_z80_registers,
             md_z80_registers,
             n64_rsp_registers,
+            dc_arm7_registers,
             coproc_name,
             coproc_registers,
             pc,
@@ -2445,6 +2897,10 @@ impl TuiApp {
             n64_rcp_summary,
             n64_vi_ai_summary,
             n64_io_summary,
+            dc_cpu_summary,
+            dc_pvr2_summary,
+            dc_aica_gdrom_summary,
+            dc_maple_vmu_summary,
         };
     }
 
@@ -2490,6 +2946,15 @@ impl TuiApp {
                 }
                 self.n64_rumble_mask = rmask;
             }
+            if self.machine.descriptor().id == SystemId::Dc {
+                let mut rmask = 0u8;
+                for (p, motor) in stats.rumble.iter().enumerate() {
+                    if motor[0] > 0 || motor[1] > 0 {
+                        rmask |= 1u8 << p;
+                    }
+                }
+                self.dc_rumble_mask = rmask;
+            }
             self.total_frames = self.total_frames.saturating_add(1);
 
             if let Some(mov) = self.recording_movie.as_mut() {
@@ -2530,6 +2995,7 @@ impl TuiApp {
                 | SystemId::Psx
                 | SystemId::Pc98
                 | SystemId::N64
+                | SystemId::Dc
         ) || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
@@ -2652,6 +3118,7 @@ impl TuiApp {
                 | SystemId::Psx
                 | SystemId::Pc98
                 | SystemId::N64
+                | SystemId::Dc
         ) || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
@@ -3438,6 +3905,19 @@ impl TuiApp {
         } else if self.machine.descriptor().id == SystemId::N64 {
             let (ax, ay) = self.n64_analog_xy();
             self.current_input.pad_axes[0] = [ax, ay, 0, 0, 0, 0];
+        } else if self.machine.descriptor().id == SystemId::Dc {
+            let (ax, ay) = self.dc_analog_xy();
+            let lt = if (mask & button_bits::L) != 0 {
+                32_767
+            } else {
+                0
+            };
+            let rt = if (mask & button_bits::R) != 0 {
+                32_767
+            } else {
+                0
+            };
+            self.current_input.pad_axes[0] = [ax, ay, 0, 0, lt, rt];
         } else {
             self.current_input.pad_axes[0] = [0; 6];
         }
@@ -3504,6 +3984,11 @@ impl TuiApp {
         if self.n64_analog_pulse_frames == 0 {
             self.n64_analog_pulse_x = 0;
             self.n64_analog_pulse_y = 0;
+        }
+        self.dc_analog_pulse_frames = self.dc_analog_pulse_frames.saturating_sub(1);
+        if self.dc_analog_pulse_frames == 0 {
+            self.dc_analog_pulse_x = 0;
+            self.dc_analog_pulse_y = 0;
         }
         for cols in &mut self.key_hold_frames {
             for rem in cols.iter_mut() {
@@ -3693,6 +4178,55 @@ impl TuiApp {
         let is_sms = self.machine.descriptor().id == SystemId::Sms;
         let is_x68k = self.machine.descriptor().id == SystemId::X68k;
         let is_n64 = self.machine.descriptor().id == SystemId::N64;
+        let is_dc = self.machine.descriptor().id == SystemId::Dc;
+
+        if is_dc {
+            if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
+                self.cycle_dc_reg_bank();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(6) {
+                self.toggle_dc_oit();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.toggle_dc_modifier_volumes();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.cycle_dc_scale();
+                return Ok(());
+            }
+            if key.code == KeyCode::Char('V') {
+                self.toggle_dc_vmu_lcd();
+                return Ok(());
+            }
+            if key.code == KeyCode::Char('M') {
+                self.cycle_dc_p1_maple();
+                return Ok(());
+            }
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                match key.code {
+                    KeyCode::Up => {
+                        self.nudge_dc_analog(0, -8_192);
+                        return Ok(());
+                    }
+                    KeyCode::Down => {
+                        self.nudge_dc_analog(0, 8_192);
+                        return Ok(());
+                    }
+                    KeyCode::Left => {
+                        self.nudge_dc_analog(-8_192, 0);
+                        return Ok(());
+                    }
+                    KeyCode::Right => {
+                        self.nudge_dc_analog(8_192, 0);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         if is_n64 {
             if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
@@ -4383,12 +4917,26 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('a')
-                if is_snes || is_nds || is_psp || is_psx || is_pce || is_md || is_x68k =>
+                if is_snes
+                    || is_nds
+                    || is_psp
+                    || is_psx
+                    || is_pce
+                    || is_md
+                    || is_x68k
+                    || is_dc =>
             {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
             KeyCode::Char('d')
-                if is_snes || is_nds || is_psp || is_psx || is_pce || is_md || is_x68k =>
+                if is_snes
+                    || is_nds
+                    || is_psp
+                    || is_psx
+                    || is_pce
+                    || is_md
+                    || is_x68k
+                    || is_dc =>
             {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
@@ -4399,7 +4947,14 @@ impl TuiApp {
                 self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize);
             }
             KeyCode::Char('w')
-                if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce || is_n64 =>
+                if is_snes
+                    || is_nds
+                    || is_psp
+                    || is_gba
+                    || is_psx
+                    || is_pce
+                    || is_n64
+                    || is_dc =>
             {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
@@ -4412,7 +4967,8 @@ impl TuiApp {
                     || is_pce
                     || is_md
                     || is_x68k
-                    || is_n64 =>
+                    || is_n64
+                    || is_dc =>
             {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
@@ -4435,6 +4991,11 @@ impl TuiApp {
             KeyCode::Char('j') if is_n64 => self.pulse_n64_analog(-28_000, 0),
             KeyCode::Char('l') if is_n64 => self.pulse_n64_analog(28_000, 0),
             KeyCode::Char('o') if is_n64 => self.center_n64_analog(),
+            KeyCode::Char('i') if is_dc => self.pulse_dc_analog(0, -28_000),
+            KeyCode::Char('k') if is_dc => self.pulse_dc_analog(0, 28_000),
+            KeyCode::Char('j') if is_dc => self.pulse_dc_analog(-28_000, 0),
+            KeyCode::Char('l') if is_dc => self.pulse_dc_analog(28_000, 0),
+            KeyCode::Char('o') if is_dc => self.center_dc_analog(),
             KeyCode::Char('l') if is_nds => self.toggle_nds_lid(),
             KeyCode::Char('t') if is_nds => self.toggle_nds_touch(),
             KeyCode::Char('k') if is_nds => self.pulse_nds_mic_blow(),

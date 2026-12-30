@@ -393,6 +393,31 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Dc {
+        let oit = if app.dc_oit_enabled { "|OIT" } else { "" };
+        let mv = if app.dc_modifier_volumes { "|MV" } else { "" };
+        let vmu = if app.dc_show_vmu_lcd { "|VMU" } else { "" };
+        let (ax, ay) = app.dc_analog_xy();
+        let stick_tag = if ax != 0 || ay != 0 {
+            format!(" STICK({ax},{ay})")
+        } else {
+            String::new()
+        };
+        let rumble_tag = if app.dc_rumble_mask != 0 {
+            format!(" RUMBLE(0x{:X})", app.dc_rumble_mask)
+        } else {
+            String::new()
+        };
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{}|{}x{oit}{mv}{vmu}{stick_tag}{rumble_tag}] ",
+                app.inspector_cache.cpu_label,
+                app.dc_reg_bank_label(),
+                app.dc_cable_label,
+                app.dc_scale.clamp(1, 4)
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -459,6 +484,15 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
             .unwrap_or((320, 240));
         let aspect = if app.n64_widescreen { "16:9" } else { "4:3" };
         format!(" {w}x{h} {aspect}")
+    } else if sys == SystemId::Dc {
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((640, 480));
+        let aspect = if app.dc_widescreen { "16:9" } else { "4:3" };
+        format!(" {w}x{h} {aspect} {} {}", app.dc_cable_label, app.dc_region_label)
     } else {
         app.framebuffer
             .meta(0)
@@ -517,6 +551,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_x68k = sys == SystemId::X68k;
     let is_pc98 = sys == SystemId::Pc98;
     let is_n64 = sys == SystemId::N64;
+    let is_dc = sys == SystemId::Dc;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -534,6 +569,12 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             " [2] CPU: {} [{}] [F3=GPR/COP0/FPU/RSP] & Breakpoints ",
             cache.cpu_label,
             app.n64_reg_bank_label()
+        )
+    } else if is_dc {
+        format!(
+            " [2] CPU: {} [{}] [F3=SH4/FPU/TLB/ARM7] & Breakpoints ",
+            cache.cpu_label,
+            app.dc_reg_bank_label()
         )
     } else if is_x68k {
         if app.x68k_is_030 {
@@ -758,6 +799,54 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                                 | "AI_STATUS"
                                 | "SI_STATUS"
                                 | "CYC"
+                        )
+                    })
+                    .collect(),
+                _ => cache.registers.iter().collect(),
+            }
+        } else if is_dc {
+            match app.dc_reg_bank % 4 {
+                0 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        (r.name.starts_with('R') && !r.name.ends_with("_BANK"))
+                            || matches!(
+                                r.name.as_ref(),
+                                "PC" | "PR" | "SR" | "GBR" | "VBR" | "MACH" | "MACL"
+                            )
+                    })
+                    .collect(),
+                1 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        r.name == "PC"
+                            || matches!(r.name.as_ref(), "FPSCR" | "FPUL")
+                            || r.name.starts_with("FR")
+                            || r.name.starts_with("XF")
+                    })
+                    .collect(),
+                2 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.name.as_ref(),
+                            "PC" | "MMUCR"
+                                | "PTEH"
+                                | "PTEL"
+                                | "TTB"
+                                | "TEA"
+                                | "EXPEVT"
+                                | "INTEVT"
+                                | "QACR0"
+                                | "QACR1"
+                                | "SB_ISTNRM"
+                                | "SB_ISTEXT"
+                                | "SB_IML6NRM"
+                                | "SB_IML4NRM"
+                                | "SB_IML2NRM"
                         )
                     })
                     .collect(),
@@ -1170,11 +1259,42 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    if is_dc {
+        if let Some(cpu_sum) = &cache.dc_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SH-4: {cpu_sum}"),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        if cache.selected_cpu_id == 0 && !cache.dc_arm7_registers.is_empty() {
+            let find_a = |name: &str| {
+                cache
+                    .dc_arm7_registers
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "ARM7DI AICA: PC:{:08X} SP:{:08X} CPSR:{:08X} RST:{} CH:{}",
+                    find_a("PC"),
+                    find_a("SP"),
+                    find_a("CPSR"),
+                    find_a("ARM_RESET"),
+                    find_a("ACTIVE_CH"),
+                ),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
     let addr_w = if is_nds
         || is_psp
         || is_gba
         || is_psx
         || is_pc98
+        || is_dc
         || (is_n64 && cache.selected_cpu_id == 0)
         || (is_x68k && app.x68k_is_030)
     {
@@ -1360,6 +1480,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_x68k = sys == SystemId::X68k;
     let is_pc98 = sys == SystemId::Pc98;
     let is_n64 = sys == SystemId::N64;
+    let is_dc = sys == SystemId::Dc;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -1390,6 +1511,11 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_n64 {
         format!(
             " [4] N64 VR4300i / COP0-TLB / RSP / RDP / VI / 4P-IO (SL:{:03}) ",
+            v.scanline
+        )
+    } else if is_dc {
+        format!(
+            " [4] DC PVR2 TA / OIT / AICA / GD-ROM / VMU LCD 48x32 (SL:{:03}) ",
             v.scanline
         )
     } else if is_snes {
@@ -1660,6 +1786,32 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             lines.push(Line::from(Span::styled(
                 format!("IO  : {io}"),
                 Style::default().fg(Color::Cyan),
+            )));
+        }
+    }
+
+    // Sega Dreamcast SH-4/TA/PVR2/AICA/GD-ROM/Maple telemetry + live 48×32 VMU LCD (display_id = 1)
+    if is_dc {
+        if let Some(pvr2) = &app.inspector_cache.dc_pvr2_summary {
+            lines.push(Line::from(Span::styled(
+                format!("PVR2: {pvr2}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aica_gd) = &app.inspector_cache.dc_aica_gdrom_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aica_gd}"),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(maple) = &app.inspector_cache.dc_maple_vmu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("IO  : {maple}"),
+                Style::default().fg(Color::Yellow),
             )));
         }
     }
@@ -2025,7 +2177,36 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if is_dc && inner.width >= 44 && inner.height >= 6 {
+        let vmu_box_w = (inner.width / 3).clamp(18, 28);
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(24), Constraint::Length(vmu_box_w)])
+            .split(inner);
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), split[0]);
+
+        let vmu_block = Block::default()
+            .title(" VMU 48x32 [d1] ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::LightGreen));
+        let vmu_inner = vmu_block.inner(split[1]);
+        frame.render_widget(vmu_block, split[1]);
+        if vmu_inner.width > 0 && vmu_inner.height > 0 {
+            if let Ok(Some(vmu_img)) = app.vmu_lcd_rgba() {
+                frame.render_widget(
+                    HalfBlockViewport::new(&vmu_img.pixels, vmu_img.width, vmu_img.height),
+                    vmu_inner,
+                );
+            } else {
+                frame.render_widget(
+                    Paragraph::new("VMU LCD idle").style(Style::default().fg(Color::DarkGray)),
+                    vmu_inner,
+                );
+            }
+        }
+    } else {
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -2047,6 +2228,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_x68k = app.machine.descriptor().id == SystemId::X68k;
     let is_pc98 = app.machine.descriptor().id == SystemId::Pc98;
     let is_n64 = app.machine.descriptor().id == SystemId::N64;
+    let is_dc = app.machine.descriptor().id == SystemId::Dc;
     let hints = if is_x68k && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
     } else if is_x68k {
@@ -2085,6 +2267,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z=Btn1 x=Btn2 Ret=Pause/Start] [F6]FM-Mode [F11]SprLim [F12]GG-CC [Space/p]Pause [F5/F9]State [r/R]Rewind [?]Help"
     } else if is_n64 {
         " [z=A x=B a=Z w/e=L/R 5-8=C-Btns i/j/k/l=Stick o=Ctr] [F3]CPU/TLB/RSP [F6]RSP [F11]RDP [F12]Scale [M]Pak [?]Help"
+    } else if is_dc {
+        " [z=A x=B d=X a=Y w/e=LT/RT i/j/k/l=Stick o=Ctr] [F3]SH4/FPU/TLB/ARM7 [F6]OIT [F11]MV [F12]Scale [V]VMU [M]Maple [?]Help"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -2149,6 +2333,9 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
   N64 Pad/IO: Z=A  X=B  A=Z  W=L  E=R  5/6/7/8=C-U/D/L/R  Enter=Start  M=Pak\n\
               i/j/k/l=Stick Pulse  Shift+Arrows=Stick Nudge  o=Center Stick\n\
   N64 Debug : F3/C=GPR/COP0-TLB/FPU-HW/RSP  F6=RSP LLE/HLE  F11=RDP  F12=Scale\n\
+  DC Pad/IO : Z=A  X=B  D=X  A=Y  W=LT  E=RT  Enter=Start  V=VMU LCD  M=Maple\n\
+              i/j/k/l=Stick Pulse  Shift+Arrows=Stick Nudge  o=Center Stick\n\
+  DC Debug  : F3/C=SH4/FPU/TLB/ARM7DI  F6=OIT  F11=ModVol  F12=Scale(1x-4x)\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
@@ -2568,6 +2755,39 @@ mod tests {
             n64_app.cycle_n64_reg_bank();
             let rsp_screen = render_screen(&n64_app);
             assert!(rsp_screen.contains("CPU: RCP RSP [RSP]"));
+        }
+
+        #[cfg(feature = "sys-dc")]
+        {
+            let dc_m = wasmulator_dc::DcMachine::new();
+            let mut dc_app = TuiApp::new(
+                Box::new(dc_m),
+                String::from("dc-synthetic-smoke.bin"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            dc_app.step_frame().unwrap();
+            let dc_screen = render_screen(&dc_app);
+            assert!(dc_screen.contains("CPU: SH-4 (200 MHz) [GPR]"));
+            assert!(dc_screen.contains("SH-4: SR:$"));
+            assert!(dc_screen.contains("ARM7DI AICA:"));
+            assert!(dc_screen.contains("640x480 4:3"));
+            assert!(dc_screen.contains("DC PVR2 TA / OIT / AICA / GD-ROM / VMU LCD 48x32"));
+            assert!(dc_screen.contains("PVR2:"));
+            assert!(dc_screen.contains("SND :"));
+            assert!(dc_screen.contains("IO  :"));
+            assert!(dc_screen.contains("VMU 48x32 [d1]"));
+            assert!(dc_screen.contains("[F3]SH4/FPU/TLB/ARM7"));
+
+            // Cycle through FPU/SIMD -> MMU/TLB -> ARM7DI AICA (`F3` x 3)
+            dc_app.cycle_dc_reg_bank();
+            assert!(render_screen(&dc_app).contains("[FPU/SIMD]"));
+            dc_app.cycle_dc_reg_bank();
+            assert!(render_screen(&dc_app).contains("[MMU/TLB]"));
+            dc_app.cycle_dc_reg_bank();
+            assert!(render_screen(&dc_app).contains("CPU: ARM7DI (AICA) [ARM7DI]"));
         }
     }
 }

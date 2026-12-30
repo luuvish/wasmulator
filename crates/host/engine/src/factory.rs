@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Shared 15-system native machine factory, Stage 2B Cranelift native JIT wiring,
-//! `.cue` multi-track mounting, and clean-room synthetic smoke ROM builders.
+//! Shared 16-system native machine factory, Stage 2B Cranelift native JIT wiring,
+//! `.cue`/`.gdi` multi-track mounting, and clean-room synthetic smoke ROM builders.
 
 use std::any::Any;
 
@@ -9,6 +9,10 @@ use wasmulator_core_api::{
     BlockStorage, Machine, MemoryBlockStorage, OwnedFramebuffer, SystemDescriptor, SystemId,
 };
 
+#[cfg(feature = "sys-dc")]
+use wasmulator_dc::{
+    DcCableKind, DcConfig, DcMachine, DcMapleSlotKind, DcRegion, DcVideoOptions,
+};
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::{GbConfig, GbHardwareProfile, GbMachine};
 #[cfg(feature = "sys-gba")]
@@ -310,8 +314,194 @@ pub fn apply_n64_runtime_config(
     Ok(None)
 }
 
+/// Runtime configuration patch applied to a live `SystemId::Dc` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DcRuntimeConfigUpdate {
+    pub region: Option<String>,
+    pub cable: Option<String>,
+    pub internal_scale: Option<u8>,
+    pub oit_enabled: Option<bool>,
+    pub modifier_volumes: Option<bool>,
+    pub widescreen_16x9: Option<bool>,
+    pub show_vmu_lcd: Option<bool>,
+    /// Ordered `(port_0_to_3, slot_slug)` updates for Maple Bus sub-slot accessories.
+    pub maple_ports: Vec<(u8, String)>,
+}
+
+impl DcRuntimeConfigUpdate {
+    /// Returns `true` when no Dreamcast runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.region.is_none()
+            && self.cable.is_none()
+            && self.internal_scale.is_none()
+            && self.oit_enabled.is_none()
+            && self.modifier_volumes.is_none()
+            && self.widescreen_16x9.is_none()
+            && self.show_vmu_lcd.is_none()
+            && self.maple_ports.is_empty()
+    }
+}
+
+/// Snapshot of live `SystemId::Dc` runtime configuration returned by
+/// [`apply_dc_runtime_config`] and [`inspect_dc_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DcRuntimeConfigSnapshot {
+    pub region: String,
+    pub cable: String,
+    pub internal_scale: u8,
+    pub oit_enabled: bool,
+    pub modifier_volumes: bool,
+    pub widescreen_16x9: bool,
+    pub show_vmu_lcd: bool,
+    pub maple_ports: [String; 4],
+    pub timing_changed: bool,
+}
+
+#[cfg(feature = "sys-dc")]
+fn snapshot_dc_machine(dc: &DcMachine, timing_changed: bool) -> DcRuntimeConfigSnapshot {
+    let cfg = dc.config();
+    let video = dc.video_options();
+    DcRuntimeConfigSnapshot {
+        region: String::from(cfg.region.as_str()),
+        cable: String::from(cfg.cable.as_str()),
+        internal_scale: video.internal_scale,
+        oit_enabled: video.oit_enabled,
+        modifier_volumes: video.modifier_volumes,
+        widescreen_16x9: video.widescreen_16x9,
+        show_vmu_lcd: video.show_vmu_lcd,
+        maple_ports: cfg.maple_ports.map(|p| String::from(p.as_str())),
+        timing_changed,
+    }
+}
+
+/// Inspects the active Dreamcast runtime configuration of a concrete [`NativeMachine`].
+/// Returns `None` when `machine` is not a [`DcMachine`] (or `sys-dc` is disabled).
+#[must_use]
+pub fn inspect_dc_runtime_config(machine: &dyn NativeMachine) -> Option<DcRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-dc")]
+    if let Some(dc) = machine.as_any().downcast_ref::<DcMachine>() {
+        return Some(snapshot_dc_machine(dc, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`DcRuntimeConfigUpdate`] to a live [`DcMachine`].
+///
+/// Returns `Ok(None)` when `machine` is not a [`DcMachine`] (or `sys-dc` is disabled),
+/// `Ok(Some(snapshot))` after applying all validated fields, or `Err(NativeEngineError::Config)`
+/// without mutating the machine if any parameter is invalid.
+pub fn apply_dc_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &DcRuntimeConfigUpdate,
+) -> Result<Option<DcRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-dc")]
+    if let Some(dc) = machine.as_any_mut().downcast_mut::<DcMachine>() {
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some(DcRegion::Auto),
+                "ntsc-u" | "ntsc" | "us" | "usa" => Some(DcRegion::NtscU),
+                "ntsc-j" | "jp" | "japan" => Some(DcRegion::NtscJ),
+                "pal" | "eu" | "europe" => Some(DcRegion::Pal),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown Dreamcast region '{raw}' (expected 'auto', 'ntsc-u', 'ntsc-j', or 'pal')"
+                    )));
+                }
+            },
+        };
+
+        let parsed_cable = match update.cable.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "vga" => Some(DcCableKind::Vga),
+                "rgb" | "scart" => Some(DcCableKind::Rgb),
+                "composite" | "cvbs" | "ntsc" | "pal" => Some(DcCableKind::Composite),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown Dreamcast cable '{raw}' (expected 'vga', 'rgb', or 'composite')"
+                    )));
+                }
+            },
+        };
+
+        let mut parsed_ports: Vec<(u8, DcMapleSlotKind)> =
+            Vec::with_capacity(update.maple_ports.len());
+        for (port, raw_slot) in &update.maple_ports {
+            if *port >= 4 {
+                return Err(NativeEngineError::Config(format!(
+                    "invalid Dreamcast Maple port '{port}' (expected 0..=3)"
+                )));
+            }
+            let kind = match raw_slot.trim().to_ascii_lowercase().as_str() {
+                "vmu-rumble" | "vmu+rumble" | "vmu_rumble" | "both" => DcMapleSlotKind::VmuRumble,
+                "vmu-only" | "vmu" | "vmu_only" => DcMapleSlotKind::VmuOnly,
+                "rumble-only" | "rumble" | "rumble_only" | "purupuru" | "jumppack" => {
+                    DcMapleSlotKind::RumbleOnly
+                }
+                "none" | "empty" => DcMapleSlotKind::None,
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown Dreamcast Maple slot '{raw_slot}' (expected 'vmu-rumble', 'vmu-only', 'rumble-only', or 'none')"
+                    )));
+                }
+            };
+            parsed_ports.push((*port, kind));
+        }
+
+        let prev_region = dc.config().region;
+        let prev_cable = dc.config().cable;
+
+        if let Some(region) = parsed_region {
+            dc.set_region(region);
+        }
+        if let Some(cable) = parsed_cable {
+            dc.set_cable(cable);
+        }
+
+        let mut video = dc.video_options();
+        let mut video_changed = false;
+        if let Some(scale) = update.internal_scale {
+            video.internal_scale = scale.clamp(1, 4);
+            video_changed = true;
+        }
+        if let Some(oit) = update.oit_enabled {
+            video.oit_enabled = oit;
+            video_changed = true;
+        }
+        if let Some(mv) = update.modifier_volumes {
+            video.modifier_volumes = mv;
+            video_changed = true;
+        }
+        if let Some(wide) = update.widescreen_16x9 {
+            video.widescreen_16x9 = wide;
+            video_changed = true;
+        }
+        if let Some(vmu_lcd) = update.show_vmu_lcd {
+            video.show_vmu_lcd = vmu_lcd;
+            video_changed = true;
+        }
+        if video_changed {
+            dc.set_video_options(video);
+        }
+
+        for (port, kind) in parsed_ports {
+            dc.set_maple_port(port, kind);
+        }
+
+        let timing_changed = dc.config().region != prev_region || dc.config().cable != prev_cable;
+        return Ok(Some(snapshot_dc_machine(dc, timing_changed)));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
 /// Inspects live Stage 2B Cranelift native JIT telemetry on a concrete [`NativeMachine`],
-/// returning `Some(...)` for systems that wire a native Cranelift JIT (PSP, N64).
+/// returning `Some(...)` for systems that wire a native Cranelift JIT (PSP, N64, Dreamcast).
 #[must_use]
 pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJitRuntimeStats> {
     #[cfg(feature = "sys-psp")]
@@ -332,6 +522,15 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
             jit_hits: n64.native_jit().jit_hits(),
         });
     }
+    #[cfg(feature = "sys-dc")]
+    if let Some(dc) = machine.as_any().downcast_ref::<DcMachine>() {
+        return Some(NativeJitRuntimeStats {
+            enabled: dc.native_jit_enabled(),
+            active: dc.native_jit().is_native_active(),
+            compilations: dc.native_jit().compilations(),
+            jit_hits: dc.native_jit().jit_hits(),
+        });
+    }
     let _ = machine;
     None
 }
@@ -340,7 +539,7 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
 #[must_use]
 #[allow(clippy::vec_init_then_push)]
 pub fn available_systems() -> Vec<SystemId> {
-    let mut out = Vec::with_capacity(15);
+    let mut out = Vec::with_capacity(16);
     #[cfg(feature = "sys-nes")]
     out.push(SystemId::Nes);
     #[cfg(feature = "sys-msx")]
@@ -371,6 +570,8 @@ pub fn available_systems() -> Vec<SystemId> {
     out.push(SystemId::Pc98);
     #[cfg(feature = "sys-n64")]
     out.push(SystemId::N64);
+    #[cfg(feature = "sys-dc")]
+    out.push(SystemId::Dc);
     out
 }
 
@@ -452,9 +653,50 @@ pub struct LoadSystemParams {
         alias = "widescreen_16x9",
         alias = "n64Widescreen16x9",
         alias = "n64_widescreen",
+        alias = "dcWidescreen16x9",
+        alias = "dc_widescreen",
         default
     )]
     pub widescreen_16x9: Option<bool>,
+    #[serde(
+        rename = "dcCable",
+        alias = "dc_cable",
+        alias = "cable",
+        default
+    )]
+    pub dc_cable: Option<String>,
+    #[serde(
+        rename = "dcOitEnabled",
+        alias = "dc_oit_enabled",
+        alias = "oitEnabled",
+        alias = "oit_enabled",
+        default
+    )]
+    pub dc_oit_enabled: Option<bool>,
+    #[serde(
+        rename = "dcModifierVolumes",
+        alias = "dc_modifier_volumes",
+        alias = "modifierVolumes",
+        alias = "modifier_volumes",
+        default
+    )]
+    pub dc_modifier_volumes: Option<bool>,
+    #[serde(
+        rename = "dcShowVmuLcd",
+        alias = "dc_show_vmu_lcd",
+        alias = "showVmuLcd",
+        alias = "show_vmu_lcd",
+        default
+    )]
+    pub dc_show_vmu_lcd: Option<bool>,
+    #[serde(
+        rename = "dcMaplePorts",
+        alias = "dc_maple_ports",
+        alias = "maplePorts",
+        alias = "maple_ports",
+        default
+    )]
+    pub dc_maple_ports: Option<Vec<String>>,
 }
 
 /// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
@@ -776,6 +1018,50 @@ pub fn create_native_machine_with_jit(
                 "sys-n64 feature disabled",
             )))
         }
+        SystemId::Dc => {
+            #[cfg(feature = "sys-dc")]
+            {
+                let region = params
+                    .region
+                    .as_deref()
+                    .map(DcRegion::parse_str)
+                    .unwrap_or(DcRegion::Auto);
+                let cable = params
+                    .dc_cable
+                    .as_deref()
+                    .map(DcCableKind::parse_str)
+                    .unwrap_or(DcCableKind::Vga);
+                let mut maple_ports = [DcMapleSlotKind::VmuRumble; 4];
+                if let Some(ref raw_ports) = params.dc_maple_ports {
+                    for (idx, raw) in raw_ports.iter().take(4).enumerate() {
+                        maple_ports[idx] = DcMapleSlotKind::parse_str(raw);
+                    }
+                }
+                let cfg = DcConfig {
+                    region,
+                    cable,
+                    maple_ports,
+                    video: DcVideoOptions {
+                        internal_scale: scale,
+                        oit_enabled: params.dc_oit_enabled.unwrap_or(true),
+                        modifier_volumes: params.dc_modifier_volumes.unwrap_or(true),
+                        widescreen_16x9: params.widescreen_16x9.unwrap_or(false),
+                        show_vmu_lcd: params.dc_show_vmu_lcd.unwrap_or(true),
+                    },
+                    software_3d_enabled: true,
+                    use_wasm_jit: false,
+                };
+                let mut machine = DcMachine::with_config(cfg);
+                if prefer_cranelift && native_jit_supported() {
+                    machine.set_native_jit_enabled(true);
+                }
+                Ok(Box::new(machine))
+            }
+            #[cfg(not(feature = "sys-dc"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-dc feature disabled",
+            )))
+        }
     }
 }
 
@@ -830,6 +1116,40 @@ where
     Ok(false)
 }
 
+/// Mounts a multi-track Dreamcast `.gdi` disc into a `SystemId::Dc` [`NativeMachine`], resolving
+/// sibling track files through `open_track`. Returns `Ok(true)` if handled as a `.gdi` disc, or
+/// `Ok(false)` if `system` is not Dreamcast.
+pub fn mount_gdi_disc<F, E>(
+    machine: &mut dyn NativeMachine,
+    system: SystemId,
+    gdi_text: &str,
+    mut open_track: F,
+) -> Result<bool, NativeEngineError>
+where
+    F: FnMut(&str) -> Result<Box<dyn BlockStorage>, E>,
+    E: std::fmt::Display,
+{
+    #[cfg(feature = "sys-dc")]
+    if system == SystemId::Dc {
+        let sheet = wasmulator_cdrom_drive::parse_gdi(gdi_text)
+            .map_err(|e| NativeEngineError::Media(format!("invalid Dreamcast .gdi: {e}")))?;
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.tracks.len());
+        for track in &sheet.tracks {
+            files.push(
+                open_track(&track.filename)
+                    .map_err(|e| NativeEngineError::Media(e.to_string()))?,
+            );
+        }
+        if let Some(dc) = machine.as_any_mut().downcast_mut::<DcMachine>() {
+            dc.mount_gdi(gdi_text, files)?;
+            return Ok(true);
+        }
+    }
+
+    let _ = (machine, system, gdi_text, &mut open_track);
+    Ok(false)
+}
+
 /// Mounts a clean-room synthetic smoke ROM/ELF into `machine` for self-tests and live server
 /// conformance checks with zero copyrighted assets.
 pub fn mount_synthetic_smoke(
@@ -866,6 +1186,8 @@ pub fn mount_synthetic_smoke(
             let rom = wasmulator_n64::build_synthetic_smoke_z64();
             machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
         }
+        // `DcMachine::with_config` preloads its clean-room built-in SH-4 smoke workload.
+        SystemId::Dc => {}
         _ => {}
     }
     Ok(())
@@ -979,12 +1301,12 @@ mod tests {
     use wasmulator_core_api::{FrameContext, InputFrame, VecAudioSink};
 
     #[test]
-    fn native_factory_instantiates_all_15_systems() {
+    fn native_factory_instantiates_all_16_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            15,
-            "all-systems default feature must compile all 15 systems"
+            16,
+            "all-systems default feature must compile all 16 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -1153,5 +1475,125 @@ mod tests {
         let after_err = inspect_n64_runtime_config(machine.as_ref()).expect("N64 snapshot");
         assert_eq!(after_err.rsp_mode, "hle");
         assert_eq!(after_err.controller_paks[0], "rumble");
+    }
+
+    #[cfg(feature = "sys-dc")]
+    #[test]
+    fn dc_factory_runs_smoke_elf_vmu_dual_display_and_native_jit() {
+        use wasmulator_dc::{build_sh4_elf, build_synthetic_smoke_bin, DC_VMU_BYTES};
+
+        // 1. Default VGA 60 Hz + built-in SH-4 smoke workload + Cranelift native JIT when supported
+        let params = LoadSystemParams {
+            system: String::from("dc"),
+            region: Some(String::from("ntsc-u")),
+            dc_cable: Some(String::from("vga")),
+            internal_scale: Some(2),
+            dc_oit_enabled: Some(true),
+            dc_modifier_volumes: Some(true),
+            dc_show_vmu_lcd: Some(true),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine_with_jit(SystemId::Dc, &params, true).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Dc);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Dc).unwrap();
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            let stats = machine.run_frame(&mut ctx).unwrap();
+            assert!(stats.cycles_executed > 0);
+        }
+        let d0 = fb.meta(0).expect("DC primary PVR2 display 0");
+        assert!(d0.presented);
+        assert_eq!((d0.width, d0.height), (640, 480));
+        let d1 = fb.meta(1).expect("DC VMU LCD display 1");
+        assert!(d1.presented);
+        assert_eq!((d1.width, d1.height), (48, 32));
+
+        let jit_stats = inspect_native_jit_stats(machine.as_ref()).expect("DC JIT stats");
+        assert_eq!(jit_stats.enabled, native_jit_supported());
+
+        // 2. Mount SH-4 ELF + 128 KiB writable VMU A1 + PAL Composite cable with IR interpreter
+        let pal_params = LoadSystemParams {
+            system: String::from("dc"),
+            region: Some(String::from("pal")),
+            dc_cable: Some(String::from("composite")),
+            ..Default::default()
+        };
+        let mut pal_m = create_native_machine_with_jit(SystemId::Dc, &pal_params, false).unwrap();
+        let pal_jit = inspect_native_jit_stats(pal_m.as_ref()).expect("DC JIT stats");
+        assert!(!pal_jit.enabled);
+        let elf = build_sh4_elf(0x8C01_0000, &build_synthetic_smoke_bin());
+        pal_m
+            .mount_media(0, Box::new(MemoryBlockStorage::new_read_only(elf)))
+            .unwrap();
+        pal_m
+            .mount_media(
+                1,
+                Box::new(MemoryBlockStorage::new_writable(vec![0u8; DC_VMU_BYTES])),
+            )
+            .unwrap();
+        let mut pfb = allocate_framebuffer_for_descriptor(pal_m.descriptor());
+        let mut paudio = VecAudioSink::with_capacity_frames(2048);
+        pfb.begin_frame();
+        let mut pctx = FrameContext::new(&input, &mut pfb, &mut paudio);
+        let pstats = pal_m.run_frame(&mut pctx).unwrap();
+        assert!(pstats.cycles_executed > 0);
+    }
+
+    #[cfg(feature = "sys-dc")]
+    #[test]
+    fn apply_dc_runtime_config_updates_all_fields_and_rejects_invalid_atomically() {
+        let params = LoadSystemParams {
+            system: String::from("dc"),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine_with_jit(SystemId::Dc, &params, false).unwrap();
+
+        let update = DcRuntimeConfigUpdate {
+            region: Some(String::from("pal")),
+            cable: Some(String::from("rgb")),
+            internal_scale: Some(3),
+            oit_enabled: Some(false),
+            modifier_volumes: Some(false),
+            widescreen_16x9: Some(true),
+            show_vmu_lcd: Some(false),
+            maple_ports: vec![
+                (0, String::from("vmu-only")),
+                (1, String::from("rumble-only")),
+                (2, String::from("none")),
+                (3, String::from("vmu-rumble")),
+            ],
+        };
+        let snap = apply_dc_runtime_config(machine.as_mut(), &update)
+            .unwrap()
+            .expect("DC snapshot");
+        assert_eq!(snap.region, "pal");
+        assert_eq!(snap.cable, "rgb");
+        assert!(snap.timing_changed);
+        assert_eq!(snap.internal_scale, 3);
+        assert!(!snap.oit_enabled);
+        assert!(!snap.modifier_volumes);
+        assert!(snap.widescreen_16x9);
+        assert!(!snap.show_vmu_lcd);
+        assert_eq!(
+            snap.maple_ports,
+            ["vmu-only", "rumble-only", "none", "vmu-rumble"]
+        );
+
+        // Invalid Maple slot must fail atomically without mutating prior region/cable.
+        let bad = DcRuntimeConfigUpdate {
+            region: Some(String::from("ntsc-j")),
+            maple_ports: vec![(0, String::from("bogus-device"))],
+            ..Default::default()
+        };
+        assert!(apply_dc_runtime_config(machine.as_mut(), &bad).is_err());
+        let after_err = inspect_dc_runtime_config(machine.as_ref()).expect("DC snapshot");
+        assert_eq!(after_err.region, "pal");
+        assert_eq!(after_err.cable, "rgb");
+        assert_eq!(after_err.maple_ports[0], "vmu-only");
     }
 }
