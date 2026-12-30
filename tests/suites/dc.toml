@@ -1,0 +1,462 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Sega Dreamcast (`SystemId = 16`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/dc.toml [--filter <name>]
+#
+# Policy (docs/systems/dc.md, docs/architecture/04-verification-and-oracle.md):
+# - Zero proprietary Dreamcast BIOS (`dc-bios`), Flash (`dc-flash`), font ROMs,
+#   GD-ROM security keys, commercial game titles, or commercial disc hashes are
+#   committed to Git.
+# - Section 1 (`dc-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-dc's built-in clean-room HLE BIOS + synthetic SH-4 /
+#   PowerVR2 (OIT + Modifier Volumes) / AICA / Maple + VMU (`display_id = 1`)
+#   smoke workload with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (MIT /
+#   BSD-2-Clause / BSD-3-Clause) open-source KallistiOS & Dreamcast hardware
+#   test and homebrew cases targeting git-ignored `local/test-suites/dc/`
+#   (audited in `tests/fetch-suites.toml` for local/CI KallistiOS source builds
+#   and online SHA-256 pinning).
+#
+# Full Tier 1 hardware & subsystem suites (Hitachi SH-4 @ 200 MHz + Store Queues
+# SQ0/SQ1 + 4-entry ITLB / 64-entry UTLB + `simd128` FPU `FTRV`/`FIPR` + Stage 2
+# `jit-wasm` & Cranelift parity, PowerVR2 CLX2 TA/OIT/VQ/Modifier Volumes/RTT +
+# `SHADER_DC_PVR2`, AICA ARM7DI `cpu-arm` reuse + 64-ch PCM/ADPCM/DSP + 48 kHz
+# DRC, `cdrom-drive` GD-ROM `.gdi`/`.chd` streaming, Maple 4P analog stick +
+# analog L/R triggers + Jump Pack rumble + 128 KiB VMU OPFS & `48x32` LCD on
+# `display_id = 1`, Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-sh4 --release
+#   cargo test -p wasmulator-dc-pvr2 --release
+#   cargo test -p wasmulator-sound-aica --release
+#   cargo test -p wasmulator-cdrom-drive --release
+#   cargo test -p wasmulator-dc --release
+
+schema_version = 1
+system = "dc"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 3D Dual Determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying guest 16 MiB Main RAM / 8 MiB VRAM / 2 MiB AICA RAM, WGP1
+#   SHADER_DC_PVR2 GpuCommandBuffer, 48 kHz AICA DRC audio, `display_id = 1`
+#   VMU 48x32 LCD state, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (adaptive stride 6-10 Dirty-Page XOR+LZ4 over
+#   Main RAM + VRAM + AICA RAM, 64 MiB cap): run(N), rewind(K), replay(K) ==
+#   bit-exact state/frame/gpu/audio.
+# - Smoke movie (`tests/movies/dc-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 9 Dreamcast neutral digital buttons (D-Pad, A/B/X/Y, Start),
+#   analog stick (`LX/LY`), and analog `L`/`R` triggers (`LT/RT`) across all
+#   4 Maple ports (`pad0`..`pad3`, `pad0_axes`..`pad3_axes`).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/dc-smoke.wmov.jsonl"
+region = "ntsc"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE BIOS & Synthetic SH-4 / PVR2 / AICA / VMU Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "dc-boot-hle-vga-60hz-120f"
+suite = "dc-clean-room"
+category = "boot"
+region = "ntsc"
+frames = 120
+required = true
+description = "Clean-room HLE BIOS boot + SH-4 200 MHz + PVR2 640x480 VGA 60 Hz + AICA ARM7DI 48 kHz DRC + VMU display_id=1 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-timing-pal-50hz-120f"
+suite = "dc-clean-room"
+category = "timing"
+region = "pal"
+frames = 120
+required = true
+description = "Clean-room Dreamcast PAL 50.00 Hz Holly SPG/VBlank timing, AICA 48 kHz DRC audio & WGP1 SHADER_DC_PVR2 determinism smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-pvr2-oit-modifier-determinism-180f"
+suite = "dc-clean-room"
+category = "pvr2"
+region = "ntsc"
+frames = 180
+required = true
+description = "Sustained 180-frame SH-4 SQ0/SQ1 TA + PowerVR2 OIT translucent/punch-through + 2-volume modifier volumes WGP1 SHADER_DC_PVR2 determinism smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-aica-vmu-display1-maple-120f"
+suite = "dc-clean-room"
+category = "aica-vmu"
+region = "ntsc"
+frames = 120
+required = true
+description = "Clean-room AICA 64-ch ARM7DI PCM/ADPCM/DSP + Maple 4P analog triggers/rumble + 128 KiB VMU flash & 48x32 LCD (display_id=1) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive KallistiOS & Dreamcast Homebrew Suites (MIT / BSD)
+# Populated on demand in git-ignored `local/test-suites/dc/` via local/CI
+# KallistiOS builds or online-pinned `tests/fetch-suites.toml` assets.
+# =============================================================================
+
+# --- SH-4 CPU / FPU / MMU / DMA / Memory ---
+
+[[cases]]
+name = "dc-sh4zam-fpu-simd-tests"
+suite = "dc-sh4zam"
+category = "cpu-fpu"
+rom = "dc/sh4zam/Sh4zamTests.elf"
+region = "ntsc"
+frames = 240
+required = false
+description = "gyrovorbis/sh4zam (MIT): SH-4 FPU/SIMD (FTRV, FIPR, FSCA, FSRRA, XMTRX) & hardware cycle-counter test suite"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-fpu-exc"
+suite = "dc-kos-examples"
+category = "fpu"
+rom = "dc/kos-examples/fpu_exc.elf"
+region = "ntsc"
+frames = 120
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/basic/fpu/exc SH-4 FPU IEEE-754 & exception test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-mmu-utlb"
+suite = "dc-kos-examples"
+category = "mmu"
+rom = "dc/kos-examples/mmu.elf"
+region = "ntsc"
+frames = 120
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/basic/mmu SH-4 64-entry UTLB / 4-entry ITLB mapping test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-memtest32"
+suite = "dc-kos-examples"
+category = "memory"
+rom = "dc/kos-examples/memtest32.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/basic/memtest32 16 MiB Main RAM 32-bit bus diagnostic"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-dma"
+suite = "dc-kos-examples"
+category = "dma"
+rom = "dc/kos-examples/dma.elf"
+region = "ntsc"
+frames = 120
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/basic/dma SH-4 4-ch DMAC & G2/PVR burst transfer test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- PowerVR2 CLX2 (TA, OIT, VQ, Modifier Volumes, Paletted/Bump Textures, RTT) ---
+
+[[cases]]
+name = "dc-kos-pvr-modifier-volume"
+suite = "dc-kos-examples"
+category = "pvr2-modifier"
+rom = "dc/kos-examples/modifier_volume.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/pvr/modifier_volume 2-volume shadow/modifier volume test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-pvr-modifier-volume-tex"
+suite = "dc-kos-examples"
+category = "pvr2-modifier"
+rom = "dc/kos-examples/modifier_volume_tex.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/pvr/modifier_volume_tex textured modifier volumes & OIT translucency"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-pvr-texture-render-rtt"
+suite = "dc-kos-examples"
+category = "pvr2-rtt"
+rom = "dc/kos-examples/texture_render.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/pvr/texture_render 8 MiB VRAM Render-to-Texture (Virtual RTT) test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-pvr-pvrmark-strips-direct"
+suite = "dc-kos-examples"
+category = "pvr2-ta"
+rom = "dc/kos-examples/pvrmark_strips_direct.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/pvr/pvrmark_strips_direct SH-4 Store Queue SQ0/SQ1 TA strip benchmark"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-pvr-palette"
+suite = "dc-kos-examples"
+category = "pvr2-tex"
+rom = "dc/kos-examples/palette.elf"
+region = "ntsc"
+frames = 120
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/pvr/palette 4BPP/8BPP paletted textures & 1024-entry PVR palette RAM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-pvr-bumpmap"
+suite = "dc-kos-examples"
+category = "pvr2-tex"
+rom = "dc/kos-examples/bumpmap.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/pvr/bumpmap PowerVR2 bump-mapped textured polygons"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-gldc-vq-textures"
+suite = "dc-kos-examples"
+category = "pvr2-vq"
+rom = "dc/kos-examples/gldc_vq.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS & Kazade/GLdc (BSD-3-Clause / BSD-2-Clause): examples/dreamcast/gldc/basic/vq PowerVR2 VQ-compressed texture decoding"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-2ndmix-vga-240f"
+suite = "dc-kos-examples"
+category = "homebrew-3d"
+rom = "dc/kos-examples/2ndmix.elf"
+region = "ntsc"
+frames = 240
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/2ndmix flagship 3D translucent PVR2 + AICA audio demo (VGA 60 Hz)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-2ndmix-pal-240f"
+suite = "dc-kos-examples"
+category = "timing"
+rom = "dc/kos-examples/2ndmix.elf"
+region = "pal"
+frames = 240
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/2ndmix PAL 50.00 Hz Holly SPG / PVR2 / AICA determinism test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- AICA ARM7DI + 64-Channel PCM / ADPCM / DSP Sound ---
+
+[[cases]]
+name = "dc-kos-sound-sfx"
+suite = "dc-kos-examples"
+category = "aica"
+rom = "dc/kos-examples/sound_sfx.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/sound/sfx AICA 2 MiB Wave RAM PCM/ADPCM SFX playback"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-sound-multi-stream"
+suite = "dc-kos-examples"
+category = "aica-dsp"
+rom = "dc/kos-examples/sound_multi_stream.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/sound/multi-stream concurrent AICA ARM7DI multi-channel mixing & 48 kHz DRC"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-sound-cdda"
+suite = "dc-kos-examples"
+category = "aica-cdda"
+rom = "dc/kos-examples/sound_cdda.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/sound/cdda Red Book CD-DA audio routed through AICA mixer"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- Maple Bus, 4P Analog Triggers, Jump Pack Rumble & VMU (display_id = 1) ---
+
+[[cases]]
+name = "dc-kos-vmu-lcd-display1"
+suite = "dc-kos-examples"
+category = "vmu-lcd"
+rom = "dc/kos-examples/vmu_lcd.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/vmu/vmu_lcd live 48x32 monochrome VMU LCD via display_id=1"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-vmu-pkg-flashfs"
+suite = "dc-kos-examples"
+category = "vmu-fs"
+rom = "dc/kos-examples/vmu_pkg.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/vmu/vmu_pkg 128 KiB VMU flash filesystem save packaging & persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-kos-rumble-maple"
+suite = "dc-kos-examples"
+category = "maple-rumble"
+rom = "dc/kos-examples/rumble.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/rumble Purupuru / Jump Pack haptic feedback over Maple bus"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dc-joypad-tester-4p-triggers"
+suite = "dc-joypad-tester"
+category = "input"
+rom = "dc/joypad-tester/joypad-tester.cdi"
+region = "ntsc"
+frames = 180
+required = false
+description = "joypad-ai/joypad-tester dc/ (MIT): 4P Dreamcast controller D-Pad, A/B/X/Y/Start, analog stick, analog L/R triggers, VMU & Jump Pack test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- GD-ROM / CD-ROM Optical Sector Streaming ---
+
+[[cases]]
+name = "dc-kos-cdrom-stream"
+suite = "dc-kos-examples"
+category = "gdrom"
+rom = "dc/kos-examples/cdrom_stream.elf"
+region = "ntsc"
+frames = 180
+required = false
+description = "KallistiOS/KallistiOS (BSD-3-Clause / KOS License): examples/dreamcast/cdrom/stream G1-ATA GD-ROM/CD-ROM streaming & DMA verification"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
