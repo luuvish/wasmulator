@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "wasmulator-cpu-mips-vr4300i"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room NEC VR4300i (N64) 64-bit MIPS III + COP0 TLB + IEEE-754 COP1 FPU CPU core with Stage 1 IR cache, Stage 2A jit-wasm, and Stage 2B Cranelift native-jit for wasmulator"
+
+[features]
+default = ["alloc"]
+alloc = []
+std = ["alloc"]
+serde = ["dep:serde"]
+jit-wasm = ["alloc", "dep:wasmulator-jit-wasm"]
+wasm-jit = ["jit-wasm"]
+native-jit = ["std", "jit-wasm", "dep:wasmulator-jit-native"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+wasmulator-jit-wasm = { workspace = true, optional = true }
+wasmulator-jit-native = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
