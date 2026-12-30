@@ -1166,6 +1166,15 @@ test("Phase 14 QA fixes: Cycle-1 combiner, LOD_FRACTION=1.0, blender m1a_0, and 
     { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | 0x002830, lo: 0xc0000000 },
     { hi: (N64_RDP_CMD.SET_FOG_COLOR << 24), lo: 0x00ff00ff }, // green
     cmdFillRect(24, 4, 40, 20),
+    // 2-Cycle opaque (IM_RD=1, FORCE_BL=0, p0=0/a0=3[0]/b0=3[0] zero-denom -> clamp(p), p1=2[BLEND_COLOR])
+    // Exercises BOTH zero-denominator guard (returns p instead of 0) AND TwoCycle force_blend==0 (ignores IM_RD)
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | (1 << 20), lo: (2 << 28) | (3 << 26) | (3 << 18) | 0x0040 },
+    { hi: (N64_RDP_CMD.SET_BLEND_COLOR << 24), lo: 0x00ffffff }, // cyan
+    cmdFillRect(44, 4, 60, 20),
+    // 1-Cycle force_blend=1 with a0=3 (0.0), b0=3 (0.0) -> denom=0 -> must return clamp(p0=BLEND_COLOR) instead of black
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | 0x002830, lo: (2 << 30) | (3 << 26) | (3 << 18) | 0x4000 },
+    { hi: (N64_RDP_CMD.SET_BLEND_COLOR << 24), lo: 0xff00ffff }, // magenta
+    cmdFillRect(64, 4, 80, 20),
   ];
   const blendRes = executeN64RdpCpuReference(buildComputeLleOnlyStream(blendCmds, tmem), 1);
   assert.deepEqual(
@@ -1175,6 +1184,16 @@ test("Phase 14 QA fixes: Cycle-1 combiner, LOD_FRACTION=1.0, blender m1a_0, and 
   assert.deepEqual(
     Array.from(blendRes.pixels.subarray((10 * blendRes.width + 30) * 4, (10 * blendRes.width + 30) * 4 + 4)),
     [0, 255, 0, 255],
+  );
+  assert.deepEqual(
+    Array.from(blendRes.pixels.subarray((10 * blendRes.width + 50) * 4, (10 * blendRes.width + 50) * 4 + 4)),
+    [0, 255, 255, 255],
+    "TwoCycle IM_RD=1 FORCE_BL=0 must select Operand P1 without blending",
+  );
+  assert.deepEqual(
+    Array.from(blendRes.pixels.subarray((10 * blendRes.width + 70) * 4, (10 * blendRes.width + 70) * 4 + 4)),
+    [255, 0, 255, 255],
+    "Zero-denominator blender (a+b <= 0.0001) must return clamp(p, 0, 1)",
   );
 
   // 3. HLE CPU reference also evaluates Cycle 1, lod_frac=1.0, and blend_m1a_0=BLEND_COLOR

@@ -178,7 +178,7 @@ void main() {
     uint d_a1 = combine_lo & 7u;
 
     vec4 z4 = vec4(0.0);
-    if (cycle_type == 0u) {
+    if (cycle_type != 1u) {
       // Hardware 1-Cycle mode evaluates Cycle 1 (sub_a_rgb1..add_a1), NOT Cycle 0
       vec3 rgb1 = (ccRgbA(a_rgb1, z4, tex0, u0.prim_color, v_color, u0.env_color) -
         ccRgbB(b_rgb1, z4, tex0, u0.prim_color, v_color, u0.env_color)) *

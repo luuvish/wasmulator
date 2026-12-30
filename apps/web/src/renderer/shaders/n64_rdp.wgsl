@@ -186,7 +186,7 @@ fn fs_n64_rdp(in: VsOut) -> @location(0) vec4<f32> {
     let d_a1 = combine_lo & 7u;
 
     let z4 = vec4<f32>(0.0);
-    if (cycle_type == 0u) {
+    if (cycle_type != 1u) {
       // Hardware 1-Cycle mode evaluates Cycle 1 (sub_a_rgb1..add_a1), NOT Cycle 0
       let rgb1 = (cc_rgb_a(a_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color) -
         cc_rgb_b(b_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color)) *

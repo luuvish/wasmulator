@@ -342,7 +342,7 @@ fn eval_combiner_2cycle(
   let d_a1 = combine_lo & 7u;
 
   let zero4 = vec4<f32>(0.0);
-  if (cycle_type == 0u) {
+  if (cycle_type != 1u) {
     // Hardware 1-Cycle mode evaluates Cycle 1 (sub_a_rgb1..add_a1), NOT Cycle 0
     let rgb1 = (cc_rgb_a(a_rgb1, zero4, tex0, tex1, prim, shade, env, noise) -
       cc_rgb_b(b_rgb1, zero4, tex0, tex1, prim, shade, env)) *
@@ -419,7 +419,10 @@ fn eval_blender_cycle(
   else if (b_sel == 2u) { b = 1.0; }
   else if (b_sel == 3u) { b = 0.0; }
 
-  let denom = max(0.0001, a + b);
+  let denom = a + b;
+  if (denom <= 0.0001) {
+    return clamp(p, vec3<f32>(0.0), vec3<f32>(1.0));
+  }
   return clamp((p * a + m * b) / denom, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
@@ -433,7 +436,6 @@ fn apply_rdp_blender(
   shade_a: f32,
 ) -> vec3<f32> {
   let force_blend = (other_lo & 0x4000u) != 0u;
-  let image_read_en = (other_lo & 0x0040u) != 0u;
   let p0 = (other_lo >> 30u) & 3u;
   let a0 = (other_lo >> 26u) & 3u;
   let m0 = (other_lo >> 22u) & 3u;
@@ -441,7 +443,7 @@ fn apply_rdp_blender(
   if (cycle_type == 1u) {
     let c0 = eval_blender_cycle(p0, a0, m0, b0, cc.rgb, cc.a, mem_color.rgb, mem_color.a, blend_col, fog_col, shade_a);
     let p1 = (other_lo >> 28u) & 3u;
-    if (force_blend || image_read_en) {
+    if (force_blend) {
       let a1 = (other_lo >> 24u) & 3u;
       let m1 = (other_lo >> 20u) & 3u;
       let b1 = (other_lo >> 16u) & 3u;
@@ -1152,7 +1154,7 @@ fn fs_n64_rdp(in: VsOut) -> @location(0) vec4<f32> {
     let d_a1 = combine_lo & 7u;
 
     let z4 = vec4<f32>(0.0);
-    if (cycle_type == 0u) {
+    if (cycle_type != 1u) {
       // Hardware 1-Cycle mode evaluates Cycle 1 (sub_a_rgb1..add_a1), NOT Cycle 0
       let rgb1 = (cc_rgb_a(a_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color) -
         cc_rgb_b(b_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
@@ -1407,7 +1409,7 @@ void main() {
     uint d_a1 = combine_lo & 7u;
 
     vec4 z4 = vec4(0.0);
-    if (cycle_type == 0u) {
+    if (cycle_type != 1u) {
       // Hardware 1-Cycle mode evaluates Cycle 1 (sub_a_rgb1..add_a1), NOT Cycle 0
       vec3 rgb1 = (ccRgbA(a_rgb1, z4, tex0, u0.prim_color, v_color, u0.env_color) -
         ccRgbB(b_rgb1, z4, tex0, u0.prim_color, v_color, u0.env_color)) *

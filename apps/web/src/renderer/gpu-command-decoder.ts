@@ -3851,7 +3851,7 @@ function evalN64Combiner2Cycle(
   const dA1 = combineLo & 7;
 
   const z4: [number, number, number, number] = [0, 0, 0, 0];
-  if (cycleType === 0) {
+  if (cycleType !== 1) {
     // Hardware 1-Cycle mode evaluates Cycle 1 (sub_a_rgb1..add_a1), NOT Cycle 0
     const rgb1 = evalN64CcRgb(aRgb1, bRgb1, cRgb1, dRgb1, z4, tex0, tex1, prim, shade, env, lodFrac, primLod, noise);
     const a1 = evalN64CcAlpha(aA1, bA1, cA1, dA1, z4, tex0, tex1, prim, shade, env, lodFrac, primLod);
@@ -3905,7 +3905,14 @@ function evalN64BlenderCycle(
   else if (bSel === 2) b = 1;
   else if (bSel === 3) b = 0;
 
-  const denom = Math.max(0.0001, a + b);
+  const denom = a + b;
+  if (denom <= 0.0001) {
+    return [
+      Math.max(0, Math.min(1, p[0])),
+      Math.max(0, Math.min(1, p[1])),
+      Math.max(0, Math.min(1, p[2])),
+    ];
+  }
   return [
     Math.max(0, Math.min(1, (p[0] * a + m[0] * b) / denom)),
     Math.max(0, Math.min(1, (p[1] * a + m[1] * b) / denom)),
@@ -3924,7 +3931,6 @@ function applyN64RdpBlender(
   shadeA: number,
 ): [number, number, number] {
   const forceBlend = (otherLo & 0x4000) !== 0;
-  const imageReadEn = (otherLo & 0x0040) !== 0;
   const p0 = (otherLo >>> 30) & 3;
   const a0 = (otherLo >>> 26) & 3;
   const m0 = (otherLo >>> 22) & 3;
@@ -3933,7 +3939,7 @@ function applyN64RdpBlender(
   if (cycleType === 1) {
     const c0 = evalN64BlenderCycle(p0, a0, m0, b0, inRgb, cc[3], memRgb, memA, blendCol, fogCol, shadeA);
     const p1 = (otherLo >>> 28) & 3;
-    if (forceBlend || imageReadEn) {
+    if (forceBlend) {
       const a1 = (otherLo >>> 24) & 3;
       const m1 = (otherLo >>> 20) & 3;
       const b1 = (otherLo >>> 16) & 3;
