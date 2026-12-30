@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Multi-channel release & packaging workflow for wasmulator (Phase 5.5+).
 # Builds, verifies, and packages all three official distribution channels:
-#   1. Static Web SPA (`apps/web` + all 15 `wasmulator-*.wasm` + `_headers` COOP/COEP)
+#   1. Static Web SPA (`apps/web` + all 16 `wasmulator-*.wasm` + `_headers` COOP/COEP)
 #   2. Pure Rust CLI & Local Server (`wasmulator` across 5 targets + Homebrew formula + SBOM)
 #   3. Node.js `napi-rs` Server (`@wasmulator/server` + 5 platform `.node` addon packages)
 name: Release — Web SPA, Rust CLI/Server & npm napi-rs Server
@@ -158,7 +158,7 @@ jobs:
             wasmulator-server-sbom.cdx.json
 
   release-web-spa:
-    name: "Channel 1: Static Web SPA (15 WASM Modules, COOP/COEP _headers & Web SBOM)"
+    name: "Channel 1: Static Web SPA (16 WASM Modules, COOP/COEP _headers & Web SBOM)"
     runs-on: ubuntu-latest
     needs: [preflight-compliance]
     steps:
@@ -196,7 +196,7 @@ jobs:
         working-directory: apps/web
         run: npm ci
 
-      - name: Build and optimize all 15 wasmulator-*.wasm modules (+simd128)
+      - name: Build and optimize all 16 wasmulator-*.wasm modules (+simd128)
         run: |
           python3 - <<'PY'
           import gzip
@@ -221,6 +221,7 @@ jobs:
               ("x68k", 1258291),
               ("pc98", 1782579),
               ("n64", 1572864),
+              ("dc", 1887436),
           ]
 
           wasm_dir = pathlib.Path("apps/web/public/wasm")
@@ -255,13 +256,13 @@ jobs:
           npm test
           npm run build
 
-      - name: Verify apps/web/dist contains _headers COOP/COEP and all 15 WASM modules
+      - name: Verify apps/web/dist contains _headers COOP/COEP and all 16 WASM modules
         run: |
           test -f apps/web/dist/index.html
           test -f apps/web/dist/_headers
           grep -Fq "Cross-Origin-Opener-Policy: same-origin" apps/web/dist/_headers
           grep -Fq "Cross-Origin-Embedder-Policy: require-corp" apps/web/dist/_headers
-          for sys_id in nes msx snes nds psp gba gb psx pce pc88 md sms x68k pc98 n64; do
+          for sys_id in nes msx snes nds psp gba gb psx pce pc88 md sms x68k pc98 n64 dc; do
             test -f "apps/web/dist/wasm/wasmulator-${sys_id}.wasm"
             test -f "apps/web/dist/wasm/wasmulator-${sys_id}.js"
           done

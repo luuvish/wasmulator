@@ -16,7 +16,7 @@ Target baseline hardware: mid-range modern desktop/laptop (e.g., Apple M-series 
 | **NDS** | **≤ 10.0 ms** | 14.0 ms | ≥ 5× realtime (≥ 300 FPS) | ≤ 1.2 MiB |
 | **PSP** | **≤ 14.0 ms** | 16.0 ms | ≥ 3× realtime (≥ 180 FPS) | ≤ 1.5 MiB |
 
-### Post-v1 Wave 1 & Wave 2 Budgets (Phase 6 – Phase 21; Phases 6–14 Implemented, Phases 15–21 Planned)
+### Post-v1 Wave 1 & Wave 2 Budgets (Phase 6 – Phase 21; Phases 6–15 [Wave 1] Implemented, Phases 16–21 [Wave 2] Planned)
 
 | Phase | System | Worker Frame Budget (Target) | Hard Ceiling (60fps) | CLI Native Headless Target | Max Gzipped `.wasm` Budget |
 | :---: | --- | ---: | ---: | ---: | ---: |
@@ -101,12 +101,12 @@ High-clock CPU crates — `cpu-arm` (v4T/v5TE/v6K 3DS ARM11/v7-A Vita Cortex-A9)
 1. **Stage 1 — Shared Decoded IR Superblock Interpreter + SIMD (Measured First; CLI Verification Default)**:
    - Decodes hot basic blocks once into compact pre-decoded micro-op arrays, eliminates bitfield decoding inside inner loops, fuses idle/halt spin-loops, and accelerates vector/matrix math (PSP VFPU, PS1 GTE, N64 RSP, Dreamcast SH-4 FPU, Saturn SCU DSP, GameCube Paired Singles, PS2 MMI/VU, Vita NEON) via `simd128` / host SIMD.
    - Headless CLI verification and oracle comparisons (`wasmulator test-suite`, `compare`) can always run Stage 1 deterministically as a reference baseline.
-2. **Web Stage 2 — Dynamic WASM-JIT (`crates/core/jit-wasm`, Implemented — Phases 5, 13 & 14)**:
-   - Browser WebAssembly enforces W^X (no raw native machine-code emission). Implemented in `crates/core/jit-wasm` (`wasmulator-jit-wasm`, used by Phase 5 PSP Allegrex, Phase 13 PC-98 386DX, and Phase 14 N64 VR4300i, and reused by planned Dreamcast SH-4 [Phase 15], Saturn & 32X Dual SH-2 [Phase 16], DOS & FM Towns 386DX [Phase 19], and best-effort `wasm32` Wave 3 execution [Phases 22–25]).
+2. **Web Stage 2 — Dynamic WASM-JIT (`crates/core/jit-wasm`, Implemented — Phases 5, 13, 14 & 15)**:
+   - Browser WebAssembly enforces W^X (no raw native machine-code emission). Implemented in `crates/core/jit-wasm` (`wasmulator-jit-wasm`, used by Phase 5 PSP Allegrex, Phase 13 PC-98 386DX, Phase 14 N64 VR4300i, and Phase 15 Dreamcast SH-4, and reused by planned Saturn & 32X Dual SH-2 [Phase 16], DOS & FM Towns 386DX [Phase 19], and best-effort `wasm32` Wave 3 execution [Phases 22–25]).
    - Pure-Rust ISA-agnostic IR → WASM bytecode emitter compiling hot basic blocks into small dynamic `.wasm` modules instantiated via `WebAssembly.Module` inside the Worker, sharing linear `WebAssembly.Memory` directly with zero changes to HLE, bus, or GPU subsystems.
-3. **Native Server Stage 2 — Cranelift Native JIT (`crates/core/jit-native`, Implemented — Phases 5.5 & 14)**:
+3. **Native Server Stage 2 — Cranelift Native JIT (`crates/core/jit-native`, Implemented — Phases 5.5, 14 & 15)**:
    - Powered by **Cranelift `0.138`** (pure-Rust, **`Apache-2.0 WITH LLVM-exception`**, allowlisted in `deny.toml`, zero C++/LLVM dependency), targeting **`aarch64` (ARM64)** and **`x86_64`** natively inside the Local Native Server (`wasmulator serve` and `@wasmulator/server`; see [`06-local-native-server.md`](06-local-native-server.md)) and opt-in native CLI execution (`crates/host/engine`).
-   - Consumes the **exact same `BlockExecutor` IR** as `crates/core/jit-wasm` — lowering all **77 shared IR ops** to native ARM64/x86-64 machine code with **100% bit-exact Stage 1 parity** wired live into both **PSP Allegrex (`cpu-mips-allegrex` / `sys-psp`, `11.8×`–`15.8×` verified speedup)** and **N64 VR4300i (`cpu-mips-vr4300i` / `sys-n64`)** — delivering near-native throughput with zero guest-core duplication for Wave 1/2 high-clock targets and guaranteeing the strict **`≤ 14.0 ms` (60fps)** Wave 3 Next-Gen 3D budget across 3DS, GameCube, PS2, and PS Vita.
+   - Consumes the **exact same `BlockExecutor` IR** as `crates/core/jit-wasm` — lowering all **77 shared IR ops** to native ARM64/x86-64 machine code with **100% bit-exact Stage 1 parity** wired live into **PSP Allegrex (`cpu-mips-allegrex` / `sys-psp`, `11.8×`–`15.8×` verified speedup)**, **N64 VR4300i (`cpu-mips-vr4300i` / `sys-n64`)**, and **Dreamcast SH-4 (`cpu-sh4` / `sys-dc`)** — delivering near-native throughput with zero guest-core duplication for Wave 1/2 high-clock targets and guaranteeing the strict **`≤ 14.0 ms` (60fps)** Wave 3 Next-Gen 3D budget across 3DS, GameCube, PS2, and PS Vita.
 
 ---
 
