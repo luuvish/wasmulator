@@ -6,11 +6,11 @@
 
 ## 1. Per-System Single-Target WASM Modules (`wasm32 + simd128`)
 
-Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — **14 implemented** across Phases 1–13 (`nes`..`pc98`) plus **21 planned** across Phases 14–25 (`n64`, `dc`, Wave 2, Wave 3) = **35 `.wasm` modules total** (no dual scalar/SIMD build matrix):
+Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — **15 implemented** across Phases 1–14 (`nes`..`n64`) plus **20 planned** across Phases 15–25 (`dc`, Wave 2, Wave 3) = **35 `.wasm` modules total** (no dual scalar/SIMD build matrix):
 
 - **Implemented — v1 (Phases 1–5, 5 modules)**: `wasmulator-nes.wasm`, `wasmulator-msx.wasm`, `wasmulator-snes.wasm`, `wasmulator-nds.wasm`, `wasmulator-psp.wasm`
-- **Implemented — Post-v1 Wave 1 (Phases 6–13, 9 modules)**: `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, `wasmulator-pce.wasm`, `wasmulator-pc88.wasm`, `wasmulator-md.wasm`, `wasmulator-sms.wasm`, `wasmulator-x68k.wasm`, `wasmulator-pc98.wasm`
-- **Planned — Post-v1 Wave 1 remaining (Phases 14–15, 2 modules)**: `wasmulator-n64.wasm`, `wasmulator-dc.wasm`
+- **Implemented — Post-v1 Wave 1 (Phases 6–14, 10 modules)**: `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, `wasmulator-pce.wasm`, `wasmulator-pc88.wasm`, `wasmulator-md.wasm`, `wasmulator-sms.wasm`, `wasmulator-x68k.wasm`, `wasmulator-pc98.wasm`, `wasmulator-n64.wasm`
+- **Planned — Post-v1 Wave 1 finale (Phase 15, 1 module)**: `wasmulator-dc.wasm`
 - **Planned — Post-v1 Wave 2 (Phases 16–21, 15 modules incl. promoted `32x` & `mcd`)**: `wasmulator-saturn.wasm`, `wasmulator-32x.wasm`, `wasmulator-neogeo.wasm`, `wasmulator-cps.wasm`, `wasmulator-ws.wasm`, `wasmulator-ngp.wasm`, `wasmulator-vb.wasm`, `wasmulator-dos.wasm`, `wasmulator-fmtowns.wasm`, `wasmulator-mcd.wasm`, `wasmulator-c64.wasm`, `wasmulator-amiga.wasm`, `wasmulator-coleco.wasm`, `wasmulator-atari.wasm`, `wasmulator-lynx.wasm`
 - **Planned — Post-v1 Wave 3 Next-Gen 3D (Phases 22–25, 4 modules)**: `wasmulator-3ds.wasm`, `wasmulator-gc.wasm`, `wasmulator-ps2.wasm`, `wasmulator-vita.wasm` *(all 4 build for `wasm32 + simd128` for best-effort deterministic browser play, and achieve strict 60fps `≤ 14.0 ms` when paired with the Optional Local Native Server in Section 7)*
 
@@ -51,7 +51,9 @@ apps/web/src/renderer/
     ├── present_2d.*         # Integer / Sharp-Bilinear / CRT / LCD post-processing
     ├── nds_3d.*             # SHADER_NDS_3D (toon/highlight, W-buffer, edge/fog, alpha) [Phase 4]
     ├── psp_gu.*             # SHADER_PSP_GU (bone skinning, lighting, stencil, color key) [Phase 5]
-    └── psx_3d.*             # SHADER_PSX_3D (Gouraud/textured quads, dithering, semi-transparency, VRAM texture window) [Phase 8]
+    ├── psx_3d.*             # SHADER_PSX_3D (Gouraud/textured quads, dithering, semi-transparency, VRAM texture window) [Phase 8]
+    ├── n64_rdp.*            # SHADER_N64_RDP (2-cycle combiner, TMEM/fog/alpha coverage, WebGPU + WebGL2 HLE fallback) [Phase 14]
+    └── n64_rdp_lle.compute.wgsl  # WebGPU Compute parallel LLE RDP ("RDP1" RDRAM rasterizer, 1x–4x supersampling) [Phase 14]
 ```
 
 ### A. 2D Presentation, Display Calibration & Post-Processing Shaders

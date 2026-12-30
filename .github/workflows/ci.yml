@@ -57,6 +57,7 @@ jobs:
         run: |
           python3 - <<'PY'
           from __future__ import annotations
+          import fnmatch
           import json
           import os
           import pathlib
@@ -625,7 +626,53 @@ jobs:
                       "python3 tools/pc98-open-tests/generate_pc98_tests.py --verify",
                   ],
               },
+              {
+                  "id": "n64",
+                  "label": "N64",
+                  "crate": "wasmulator-n64",
+                  "crate_path": "crates/systems/sys-n64",
+                  "feature": "sys-n64",
+                  "wasm_name": "wasmulator-n64.wasm",
+                  "wasm_artifact": "wasmulator-n64-wasm",
+                  "max_gzip_bytes": 1572864,
+                  "suite_manifest": "tests/suites/n64.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 60000.0 / 1001.0,
+                  "min_realtime_x": 3,
+                  # External permissive N64 suites are staged as commented templates in
+                  # tests/fetch-suites.toml for online SHA-256 pinning; required Tier 2
+                  # cases in tests/suites/n64.toml run offline via clean-room HLE PIF boot.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-mips-vr4300i",
+                      "wasmulator-jit-wasm",
+                      "wasmulator-n64-rcp",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-mips-vr4300i",
+                      "crates/core/jit-wasm",
+                      "crates/chips/n64-rcp",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-mips-vr4300i",
+                      "wasmulator-jit-wasm",
+                      "wasmulator-n64-rcp",
+                      "wasmulator-n64",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
           ]
+
+          SYSTEM_EXTRA_PATH_PATTERNS = {
+              "n64": (
+                  "apps/web/src/renderer/shaders/n64_rdp*",
+                  "apps/web/src/worker/n64-control.ts",
+              ),
+          }
 
           SHARED_EXACT = {
               "Cargo.toml",
@@ -654,6 +701,8 @@ jobs:
               "packaging/",
               "crates/chips/cpu-mips-allegrex/",
               "crates/systems/sys-psp/",
+              "crates/chips/cpu-mips-vr4300i/",
+              "crates/systems/sys-n64/",
               "apps/web/src/server/",
           )
 
@@ -733,11 +782,13 @@ jobs:
                           server = True
 
                       for sys_cfg in SYSTEM_CATALOG:
+                          extra_patterns = SYSTEM_EXTRA_PATH_PATTERNS.get(sys_cfg["id"], ())
                           if (
                               path.startswith(sys_cfg["crate_path"] + "/")
                               or path == sys_cfg["suite_manifest"]
                               or path.startswith(f"tests/movies/{sys_cfg['id']}-")
                               or any(path.startswith(d + "/") for d in sys_cfg["chip_dirs"])
+                              or any(fnmatch.fnmatch(path, pat) for pat in extra_patterns)
                           ):
                               active_ids.add(sys_cfg["id"])
                               rust = True
@@ -1276,11 +1327,13 @@ jobs:
         with:
           command: check licenses advisories bans sources
 
-      - name: Run Cranelift Stage 2B native JIT & PSP parity tests (--release)
+      - name: Run Cranelift Stage 2B native JIT & PSP / N64 parity tests (--release)
         run: |
           cargo test -p wasmulator-jit-native --release
           cargo test -p wasmulator-cpu-mips-allegrex --features native-jit --release
           cargo test -p wasmulator-psp --features native-jit --release
+          cargo test -p wasmulator-cpu-mips-vr4300i --features native-jit --release
+          cargo test -p wasmulator-n64 --features native-jit --release
 
       - name: Run Tier 3 host crate tests (native-engine, renderer-wgpu, local-server & server-napi)
         run: |
