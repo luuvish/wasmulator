@@ -4877,3 +4877,120 @@ kind = "file"
 url = "https://raw.githubusercontent.com/nicklausw/sudoku-sms/a8de25aba197659ed472a95b4b62926732cc2db7/sudoku.sms"
 dest = "sms/sudoku-sms/sudoku.sms"
 sha256 = "5c46e19ff2ad6ff37ef2dba69aa62f4fd215f11608e3056f7a0c91c68b319c6f"
+
+# =============================================================================
+# Phase 14 — Nintendo 64 (N64) Open-Source Hardware Test & Homebrew Suites
+# =============================================================================
+# Clean-room & license audit (docs/systems/n64.md, docs/compliance/trademark-and-assets.md):
+# - ZERO proprietary PIF ROMs, CIC security keys, commercial titles, or ROM hashes.
+# - Strictly excluded (audited — never fetched or referenced as active assets):
+#   - Copyleft (GPL / AGPL): sanni/controllertest (GPL-3.0), rasky/r64emu (GPL-3.0),
+#     n64brew/N64FlashcartMenu (AGPL-3.0), ArtemioUrbina/240pTestSuite (GPL-2.0),
+#     project64/N64-Tests (org mirror; prefer upstream PeterLemon/N64 directly).
+#   - No explicit permissive LICENSE file (all rights reserved): Dillonb/n64-tests,
+#     rasky/n64-systemcrash.
+#   - Commercial-IP / fan-port repos: excluded under clean-room asset policy.
+#
+# Verified permissive upstream suites requiring local/CI source build (no formal
+# prebuilt `.z64`/`.n64` GitHub Release binaries published upstream; build into
+# git-ignored `local/test-suites/n64/` when running optional Tier 2 cases):
+# - thelemmy/nemu64-test (MIT; active successor to deprecated lemmy-64/n64-systemtest MIT):
+#   https://github.com/thelemmy/nemu64-test
+#   VR4300i CPU, COP0/TLB, exceptions, memory widths & RSP automated self-checking ROM.
+#   Build: `cargo +stable install nust64 --version 0.4.1 --locked && cargo run --release`
+#   Target path: `local/test-suites/n64/systemtest/n64-systemtest.z64`
+# - PeterLemon/N64 (Unlicense, verified root `LICENSE`):
+#   https://github.com/PeterLemon/N64
+#   Bare-metal MIPS III `CPUTest/` (ALU/LOADSTORE/COP0/CP1 FPU/TIMING), `RSPTest/`
+#   (`CPU/` + `CP2/` 128-bit Vector Unit), `RDP/`, and `HelloWorld/`.
+#   Build: ARM9 `bass` assembler (`make.bat`) -> `local/test-suites/n64/peterlemon/*.n64`
+#   (Verify exact commit SHA & prebuilt `.N64` paths online before adding raw file pins.)
+# - HailToDodongo/snapper64 (MIT, verified root `LICENSE`):
+#   https://github.com/HailToDodongo/snapper64
+#   Self-testing snapshot-based RDP color & coverage verification ROM (hardware captures).
+#   Build: libdragon preview + `7z` (`make -j10`) -> `local/test-suites/n64/snapper64/snapper64.z64`
+# - rasky/n64memtest (Unlicense, verified `LICENSE.md`):
+#   https://github.com/rasky/n64memtest
+#   Libdragon RDRAM 4 MiB / 8 MiB March-algorithm memory diagnostic ROM.
+#   Build: libdragon (`make`) -> `local/test-suites/n64/memtest/n64memtest.z64`
+# - meeq/SaveTest-N64 (Unlicense):
+#   https://github.com/meeq/SaveTest-N64
+#   Libdragon 4K/16K EEPROM, 32 KiB SRAM & 128 KiB FlashRAM save detection ROM.
+#   Build: libdragon (`make`) -> `local/test-suites/n64/savetest/savetest.z64`
+# - DragonMinded/libdragon (Unlicense) & HailToDodongo/tiny3d (MIT):
+#   https://github.com/DragonMinded/libdragon
+#   https://github.com/HailToDodongo/tiny3d
+#   Open N64 SDK & 3D RSP/RDP ucode example ROMs (`make examples`).
+#
+# Staged prebuilt permissive `.z64` suites awaiting online SHA-256 verification:
+# Kept commented out because the build sandbox is offline and
+# `tools/test-fetch/test_fetch_suites.py` enforces real 64-hex SHA-256 pins on every
+# active entry (NEVER fabricate a SHA-256 digest!).
+#
+# Maintainer pin workflow once online:
+#   1. Uncomment the `[[suites]]` blocks below and pin exact upstream commit SHAs
+#      in `license_url` / `raw.githubusercontent.com` URLs.
+#   2. Run: `python3 tools/test-fetch/fetch-suites.py --system n64 --print-sha256`
+#   3. Replace each `UNVERIFIED_PIN_REQUIRED` with the exact 64-hex SHA-256 printed.
+#   4. Verify:
+#      `python3 tools/test-fetch/fetch-suites.py --system n64`
+#      `python3 tools/test-fetch/fetch-suites.py --system n64 --verify-only`
+#      `python3 -m unittest tools/test-fetch/test_fetch_suites.py`
+#
+# [[suites]]
+# id = "n64-hash-bench"
+# system = "n64"
+# tier = 2
+# description = "dmang-dev/hash-bench-n64 MIT 64-bit VR4300i MIPS III 32-algorithm hash benchmark & COP0 COUNT timer ROM (libdragon IPL3)"
+# upstream_repo = "https://github.com/dmang-dev/hash-bench-n64"
+# license = "MIT"
+# license_url = "https://github.com/dmang-dev/hash-bench-n64/blob/<PIN_COMMIT_SHA>/LICENSE"
+# attribution = "dmang-dev"
+#
+# [[suites.assets]]
+# id = "hash-bench-n64-z64"
+# kind = "file"
+# url = "https://raw.githubusercontent.com/dmang-dev/hash-bench-n64/<PIN_COMMIT_SHA>/hash-bench-n64.z64"
+# dest = "n64/hash-bench/hash-bench-n64.z64"
+# sha256 = "UNVERIFIED_PIN_REQUIRED"
+#
+# [[suites]]
+# id = "n64-small64"
+# system = "n64"
+# tier = 2
+# description = "rasky/small64 v1.1 MIT 4K N64 intro exercising custom RSP microcode, RDP 3D rasterization, and audio synthesis (NTSC & PAL)"
+# upstream_repo = "https://github.com/rasky/small64"
+# license = "MIT"
+# license_url = "https://github.com/rasky/small64/blob/v1.1/LICENSE"
+# attribution = "Giovanni Bajo (rasky), Max Bebok (HailToDodongo), Phire, Pestis"
+#
+# [[suites.assets]]
+# id = "small64-v1.1-ntsc"
+# kind = "file"
+# url = "https://github.com/rasky/small64/releases/download/v1.1/small64_ntsc.z64"
+# dest = "n64/small64/small64_ntsc.z64"
+# sha256 = "UNVERIFIED_PIN_REQUIRED"
+#
+# [[suites.assets]]
+# id = "small64-v1.1-pal"
+# kind = "file"
+# url = "https://github.com/rasky/small64/releases/download/v1.1/small64_pal.z64"
+# dest = "n64/small64/small64_pal.z64"
+# sha256 = "UNVERIFIED_PIN_REQUIRED"
+#
+# [[suites]]
+# id = "n64-controller-test"
+# system = "n64"
+# tier = 2
+# description = "Ryzee119/n64_controller_test build-202008190836 MIT libdragon 4P N64 controller, analog stick, Rumble Pak, Controller Pak & Transfer Pak diagnostic ROM"
+# upstream_repo = "https://github.com/Ryzee119/n64_controller_test"
+# license = "MIT"
+# license_url = "https://github.com/Ryzee119/n64_controller_test/blob/c5a7829/LICENSE"
+# attribution = "Ryzee119"
+#
+# [[suites.assets]]
+# id = "n64-controller-test-main-z64"
+# kind = "file"
+# url = "https://github.com/Ryzee119/n64_controller_test/releases/download/build-202008190836/main.z64"
+# dest = "n64/controller-test/main.z64"
+# sha256 = "UNVERIFIED_PIN_REQUIRED"

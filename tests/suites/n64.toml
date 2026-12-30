@@ -1,0 +1,287 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Nintendo 64 (`SystemId = 15`) verification
+# suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/n64.toml [--filter <name>]
+#
+# Policy (docs/systems/n64.md, docs/architecture/04-verification-and-oracle.md):
+# - Zero proprietary PIF ROMs, CIC security keys, commercial game titles, or
+#   commercial ROM hashes are committed to Git.
+# - Section 1 (`n64-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-n64's built-in clean-room HLE PIF boot + synthetic MIPS III
+#   / RSP / RDP smoke workload with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (MIT / Unlicense)
+#   open-source N64 hardware test and homebrew ROM cases targeting git-ignored
+#   `local/test-suites/n64/` (staged in `tests/fetch-suites.toml` for online
+#   SHA-256 pinning and local/CI source builds).
+#
+# Full Tier 1 hardware & subsystem suites (NEC VR4300i 64-bit MIPS III + COP0
+# 32-entry TLB + COP1 IEEE-754 FPU + Stage 2 `jit-wasm`, Full LLE RSP + 128-bit
+# VU `simd128` + HLE ucodes, RDP WebGPU Compute LLE `"RDP1"` & HLE `SHADER_N64_RDP`,
+# PI/SI/AI/VI/MI bus, 4/8 MiB RDRAM, EEPROM/SRAM/FlashRAM/Mempak, 4P Rumble,
+# Dirty-Page Rewind & SaveState) run via:
+#   cargo test -p wasmulator-cpu-mips-vr4300i --release
+#   cargo test -p wasmulator-n64-rcp --release
+#   cargo test -p wasmulator-n64 --release
+
+schema_version = 1
+system = "n64"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 3D Dual Determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying guest RDRAM, WGP1 SHADER_N64_RDP / "RDP1" GpuCommandBuffer, 48 kHz AI
+#   DRC audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (adaptive stride 6-10 Dirty-Page XOR+LZ4 over 4-8 MiB RDRAM):
+#   run(N), rewind(K), replay(K) == bit-exact state/frame/gpu/audio.
+# - Smoke movie (`tests/movies/n64-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 14 N64 neutral digital buttons (D-Pad, A/B, L/R/Z/Start,
+#   C-Up/Down/Left/Right) and octagonal-gate analog sticks across all 4 ports
+#   (`pad0`..`pad3`, `pad0_axes`..`pad3_axes`).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/n64-smoke.wmov.jsonl"
+region = "ntsc"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE PIF Boot & Synthetic VR4300i / RSP / RDP Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "n64-boot-hle-ntsc-120f"
+suite = "n64-clean-room"
+category = "boot"
+region = "ntsc"
+frames = 120
+required = true
+description = "Clean-room HLE PIF boot + VR4300i MIPS III + RCP RSP/RDP NTSC 59.94 Hz VI/AI/WGP1 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-timing-pal-50hz-120f"
+suite = "n64-clean-room"
+category = "timing"
+region = "pal"
+frames = 120
+required = true
+description = "Clean-room N64 PAL 50.00 Hz VI scanline/VBlank, AI 48 kHz DRC audio & WGP1 determinism smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-rdp-lle-hle-determinism-180f"
+suite = "n64-clean-room"
+category = "rdp"
+region = "ntsc"
+frames = 180
+required = true
+description = "Sustained 180-frame VR4300i + RSP + RDP WGP1 SHADER_N64_RDP & RDP1 command stream determinism smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive N64 Hardware Test & Homebrew ROMs (MIT / Unlicense)
+# Populated on demand in git-ignored `local/test-suites/n64/` via online-pinned
+# `tests/fetch-suites.toml` assets or local/CI permissive upstream source builds.
+# =============================================================================
+
+# --- CPU / COP0 / TLB / FPU ---
+
+[[cases]]
+name = "n64-systemtest-cpu-tlb-rsp"
+suite = "n64-systemtest"
+category = "cpu-tlb"
+rom = "n64/systemtest/n64-systemtest.z64"
+region = "ntsc"
+frames = 300
+required = false
+description = "thelemmy/nemu64-test (MIT, successor to lemmy-64/n64-systemtest): VR4300i CPU, COP0/TLB, exceptions, memory & RSP automated suite"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-hash-bench-vr4300i"
+suite = "n64-hash-bench"
+category = "cpu"
+rom = "n64/hash-bench/hash-bench-n64.z64"
+region = "ntsc"
+frames = 180
+required = false
+description = "dmang-dev/hash-bench-n64 (MIT): 64-bit VR4300i MIPS III 32-algorithm hash benchmark, COP0 COUNT timer & libdragon IPL3 boot"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-peterlemon-cpu-alu"
+suite = "n64-peterlemon"
+category = "cpu"
+rom = "n64/peterlemon/cputest-cpu-add.n64"
+region = "ntsc"
+frames = 120
+required = false
+description = "PeterLemon/N64 (Unlicense): bare-metal VR4300i MIPS III CPU ALU instruction & overflow verification ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-peterlemon-fpu-cp1"
+suite = "n64-peterlemon"
+category = "fpu"
+rom = "n64/peterlemon/cputest-cp1-fpu.n64"
+region = "ntsc"
+frames = 120
+required = false
+description = "PeterLemon/N64 (Unlicense): bare-metal COP1 IEEE-754 FPU arithmetic, rounding & conversion verification ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- RSP / 128-Bit Vector Unit ---
+
+[[cases]]
+name = "n64-peterlemon-rsp-vu"
+suite = "n64-peterlemon"
+category = "rsp"
+rom = "n64/peterlemon/rsptest-cp2-vu.n64"
+region = "ntsc"
+frames = 120
+required = false
+description = "PeterLemon/N64 (Unlicense): bare-metal RSP Coprocessor 2 128-bit Vector Unit accumulator & clamp verification ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- RDP (LLE / HLE Rasterization, Color Combiner & Coverage) ---
+
+[[cases]]
+name = "n64-snapper64-rdp-snapshots"
+suite = "n64-snapper64"
+category = "rdp"
+rom = "n64/snapper64/snapper64.z64"
+region = "ntsc"
+frames = 240
+required = false
+description = "HailToDodongo/snapper64 (MIT): self-testing hardware-captured RDP color combiner, coverage & rasterization suite"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-peterlemon-rdp-primitives"
+suite = "n64-peterlemon"
+category = "rdp"
+rom = "n64/peterlemon/rdp-fillrect.n64"
+region = "ntsc"
+frames = 120
+required = false
+description = "PeterLemon/N64 (Unlicense): bare-metal RDP FillRect / TexRect primitive & color framebuffer verification ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- Open Homebrew Boot, Custom Microcode 3D Smoke, 4P Inputs & Memory/Saves ---
+
+[[cases]]
+name = "n64-small64-3d-ntsc-240f"
+suite = "n64-small64"
+category = "homebrew-3d"
+rom = "n64/small64/small64_ntsc.z64"
+region = "ntsc"
+frames = 240
+required = false
+description = "rasky/small64 v1.1 (MIT): NTSC 4K intro exercising custom RSP microcode, 3D RDP rendering & audio synthesis"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-small64-3d-pal-240f"
+suite = "n64-small64"
+category = "homebrew-3d"
+rom = "n64/small64/small64_pal.z64"
+region = "pal"
+frames = 240
+required = false
+description = "rasky/small64 v1.1 (MIT): PAL 50 Hz 4K intro exercising custom RSP/RDP 3D pipeline & PAL VI timing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-controller-test-4p-180f"
+suite = "n64-controller-test"
+category = "input"
+rom = "n64/controller-test/main.z64"
+region = "ntsc"
+frames = 180
+required = false
+description = "Ryzee119/n64_controller_test build-202008190836 (MIT): libdragon 4P controller, analog stick, Rumble Pak & Controller Pak test ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-memtest-rdram-180f"
+suite = "n64-memtest"
+category = "memory"
+rom = "n64/memtest/n64memtest.z64"
+region = "ntsc"
+frames = 180
+required = false
+description = "rasky/n64memtest (Unlicense): libdragon RDRAM 4 MiB / 8 MiB Expansion Pak March-algorithm memory diagnostic ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-savetest-eeprom-sram-flash-180f"
+suite = "n64-savetest"
+category = "saves"
+rom = "n64/savetest/savetest.z64"
+region = "ntsc"
+frames = 180
+required = false
+description = "meeq/SaveTest-N64 (Unlicense): libdragon 4K/16K EEPROM, 32 KiB SRAM & 128 KiB FlashRAM save detection ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
