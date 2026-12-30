@@ -6,7 +6,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Clean-room NEC PC-9801 / PC-9821 system engine (V30/286/386DX+80387 + Stage 2 runtime-jit, dual uPD7220 GDC/GRCG/EGC + 256-color PEGC, PC-9801-26K/86 OPN/OPNA + CS4231 WSS, uPD765A FDD + CoW WCOV HDD + IDE CD-ROM, clean-room HLE BIOS + jis-font) for wasmulator."
+description = "Clean-room NEC PC-9801 / PC-9821 system engine (V30/286/386DX+80387 + Stage 2 jit-wasm, dual uPD7220 GDC/GRCG/EGC + 256-color PEGC, PC-9801-26K/86 OPN/OPNA + CS4231 WSS, uPD765A FDD + CoW WCOV HDD + IDE CD-ROM, clean-room HLE BIOS + jis-font) for wasmulator."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -16,7 +16,7 @@ wasmulator-core-api = { workspace = true }
 wasmulator-runtime = { workspace = true }
 wasmulator-jit-wasm = { workspace = true }
 wasmulator-wasm-abi = { workspace = true }
-wasmulator-cpu-x86 = { workspace = true, features = ["std", "runtime-jit"] }
+wasmulator-cpu-x86 = { workspace = true, features = ["std", "jit-wasm"] }
 wasmulator-sound-opn = { workspace = true, features = ["serde"] }
 wasmulator-sound-psg = { workspace = true, features = ["serde"] }
 wasmulator-fdc-disk = { workspace = true }

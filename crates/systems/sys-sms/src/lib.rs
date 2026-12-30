@@ -8,7 +8,7 @@
 //! - [`vdp`]: Scanline-accurate Sega Mode 4 (192/224/240 lines, scroll locks, left-col blanking,
 //!   64 sprites, HINT/VINT, GG 160×144 viewport & LCD color correction) + legacy TMS9918A Modes 0–3.
 //! - [`audio`]: SN76489 PSG (with GG `$06` stereo) + YM2413 FM Sound Unit (`$F0..$F2`) routed
-//!   through `runtime-common`'s 16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler.
+//!   through `wasmulator-runtime`'s 16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler.
 //! - [`bus`]: Zero-allocation static-dispatch `BusZ80`, optional BYO BIOS (`sms-bios`, `gg-bios`),
 //!   Export vs Japan `$3F` TH nationalization, Dirty-Page tracking, and Game Genie / PAR cheats.
 //! - [`machine`]: [`SmsMachine`] implementing [`wasmulator_core_api::Machine`].

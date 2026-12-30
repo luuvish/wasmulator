@@ -511,7 +511,7 @@ fn test_parity_80286_pm_and_386_page_fault_restart() {
     );
 }
 
-#[cfg(feature = "runtime-jit")]
+#[cfg(feature = "jit-wasm")]
 #[test]
 fn test_three_way_bit_exact_parity_interpreter_stage1_stage2_runtime_jit() {
     use wasmulator_cpu_x86::{CpuX86, WasmJitExecutor};
@@ -667,7 +667,7 @@ fn test_three_way_bit_exact_parity_interpreter_stage1_stage2_runtime_jit() {
     );
 }
 
-#[cfg(feature = "runtime-jit")]
+#[cfg(feature = "jit-wasm")]
 #[test]
 fn test_three_way_parity_rep_stos_movs_fastpath_and_bios_rom_trap() {
     use wasmulator_cpu_x86::{CpuX86, WasmJitExecutor};

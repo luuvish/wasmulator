@@ -3,7 +3,7 @@
 //! - x86 (V30/286/386DX) GPRs, EIP, EFLAGS, Segments, CR0–CR3, GDTR/IDTR/LDTR/TR, and 80387 x87 FPU
 //! - 16/32-bit disassembly via `wasmulator_cpu_x86::disassemble_at`
 //! - 8 inspectable memory regions (`CONV_RAM`, `TVRAM`, `AVRAM`, `GVRAM`, `PEGC_VRAM`, `EXT_RAM`, `PHYS_BUS`, `IO`)
-//! - Video/Text/GDC/PEGC layer telemetry + OPN/86/CS4231 + CoW HDD + Stage 2 `runtime-jit` telemetry.
+//! - Video/Text/GDC/PEGC layer telemetry + OPN/86/CS4231 + CoW HDD + Stage 2 `jit-wasm` telemetry.
 
 use wasmulator_core_api::{
     Breakpoint, BreakpointKind, DebugInspector, DisasmLine, MemoryRegionDesc, RegisterEntry,

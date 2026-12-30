@@ -33,7 +33,7 @@ pub const X86_JIT_LAYOUT: JitContextLayout = JitContextLayout {
     block_page_off: ctx_off::BLOCK_PAGE,
 };
 
-// Virtual register allocation for x86 -> runtime-jit lowering (16 i32/i64 VRegs).
+// Virtual register allocation for x86 -> jit-wasm lowering (16 i32/i64 VRegs).
 const R_A: VReg = VReg(0);
 const R_B: VReg = VReg(1);
 const R_RES: VReg = VReg(2);
@@ -94,7 +94,7 @@ struct JitSlotMeta {
     min_budget_required: u32,
 }
 
-/// Result of lowering a Stage 1 [`DecodedBlock`] to a `runtime-jit` [`JitIrBlock`].
+/// Result of lowering a Stage 1 [`DecodedBlock`] to a `jit-wasm` [`JitIrBlock`].
 struct LoweredWasmBlock {
     ir: JitIrBlock,
     min_budget_required: u32,

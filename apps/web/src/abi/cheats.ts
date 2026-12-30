@@ -1508,7 +1508,7 @@ export function parseCheatCode(
     );
   }
 
-  // PCE explicit mode: Raw RAM/ROM colon syntax (above) + 8-hex non-hyphenated AAAAAAVV (matching Rust runtime-common)
+  // PCE explicit mode: Raw RAM/ROM colon syntax (above) + 8-hex non-hyphenated AAAAAAVV (matching Rust wasmulator-runtime)
   if (systemSlug === "pce") {
     if (rawCmp === undefined && /^[0-9A-F]{8}$/.test(cleaned)) {
       const addr = Number.parseInt(cleaned.slice(0, 6), 16) >>> 0;

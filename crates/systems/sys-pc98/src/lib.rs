@@ -262,7 +262,7 @@ impl WasmulatorPc98 {
         self.bridge().machine().cow_stats_json()
     }
 
-    /// Returns JSON Stage 2 `runtime-jit` telemetry:
+    /// Returns JSON Stage 2 `jit-wasm` telemetry:
     /// `{"enabled":bool,"blocksCompiled":u64,"blocksExecuted":u64,"smcInvalidations":u64,"bailouts":u64}`.
     pub fn pc98_jit_stats_json(&self) -> String {
         self.bridge().machine().jit_stats_json()

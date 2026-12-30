@@ -4,7 +4,7 @@
 //!
 //! Delegates directly to the canonical 32-byte-header + embedded CRC32C `WCOV` v1
 //! codec in [`wasmulator_runtime::CowBlockStorage`], ensuring 100% binary
-//! interoperability across `sys-pc98`, `runtime-common`, `sys-x68k`, and
+//! interoperability across `sys-pc98`, `wasmulator-runtime`, `sys-x68k`, and
 //! `apps/web/src/storage/cow-overlay.ts`.
 
 use wasmulator_core_api::{BlockStorage, StorageError};
@@ -89,7 +89,7 @@ impl CowBlockStorage {
 
     /// Exports the sparse CoW overlay as a canonical 32-byte-header `WCOV` v1 binary blob
     /// (`flags = 0` uncompressed, embedded CRC32C) compatible with both
-    /// `runtime-common::CowBlockStorage` and `apps/web/src/storage/cow-overlay.ts`.
+    /// `wasmulator-runtime::CowBlockStorage` and `apps/web/src/storage/cow-overlay.ts`.
     ///
     /// Returns an empty `Vec<u8>` when zero blocks have been modified.
     pub fn export_overlay_bytes(&self) -> Vec<u8> {
@@ -172,7 +172,7 @@ mod tests {
         assert_eq!(exported.len(), 32 + 2 * (12 + 4096));
         assert_eq!(cow.stats().total_overlay_bytes as usize, exported.len());
 
-        // Verify canonical 32-byte WCOV v1 header parses cleanly in `runtime-common`!
+        // Verify canonical 32-byte WCOV v1 header parses cleanly in `wasmulator-runtime`!
         let hdr = WcovHeader::from_bytes(&exported).unwrap();
         assert_eq!(hdr.version, 1);
         assert_eq!(hdr.flags, 0);
@@ -192,7 +192,7 @@ mod tests {
         cow2.read_exact_at(4093, &mut check2).unwrap();
         assert_eq!(check2, [0x11, 0xAA, 0xBB, 0xCC, 0xDD, 0x22]);
 
-        // Also accept LZ4-compressed canonical WCOV v1 produced by `runtime-common::CowBlockStorage`
+        // Also accept LZ4-compressed canonical WCOV v1 produced by `wasmulator-runtime::CowBlockStorage`
         let mut shared = SharedCowBlockStorage::new(Box::new(MemoryBlockStorage::new_read_only(
             base_bytes.clone(),
         )));

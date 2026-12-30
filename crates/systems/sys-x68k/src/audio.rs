@@ -2,7 +2,7 @@
 //! Sharp X68000 / X68030 audio subsystem:
 //! - Yamaha YM2151 (OPM, 4.000 MHz -> `62,500 Hz` internal stereo rate)
 //! - OKI MSM6258 4-bit ADPCM (`4/8 MHz`, `/1024 /768 /512` -> `3.9`–`15.625 kHz`, DMAC Ch3 driven)
-//! - Mixed into `runtime-common`'s 16-tap+ SIMD windowed-Sinc 48 kHz `DrcResampler`.
+//! - Mixed into `wasmulator-runtime`'s 16-tap+ SIMD windowed-Sinc 48 kHz `DrcResampler`.
 //!
 //! Zero heap allocations and zero `dyn` dispatch in sample-generation hot loops.
 

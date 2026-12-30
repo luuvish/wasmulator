@@ -15,7 +15,7 @@
 //!   `unsafe` code and 100% bit-exact parity with Stage 1 & Interpreter.
 //! - [`IrFallbackHost`]: compiles & validates `.wasm` modules for telemetry
 //!   and falls back to pre-decoded IR execution.
-//! - On `wasm32` browsers (Wave 2+ `wasm-bridge` / `sys-psp`), a concrete JS
+//! - On `wasm32` browsers (Wave 2+ `wasm-abi` / `sys-psp`), a concrete JS
 //!   host implements [`WasmBlockHost`] via `WebAssembly.Module` +
 //!   `WebAssembly.Instance` sharing linear `WebAssembly.Memory` directly —
 //!   requiring zero changes to CPU, HLE, bus, or GU code.
@@ -1849,7 +1849,7 @@ pub struct WasmInvokeResult {
 ///
 /// On native targets and headless tests, [`EmbeddedWasmRunner`] validates and
 /// directly executes the emitted WebAssembly 1.0 bytecode. On `wasm32` Web
-/// Workers, `sys-psp` / `wasm-bridge` can supply a `JsWebAssemblyHost` calling
+/// Workers, `sys-psp` / `wasm-abi` can supply a `JsWebAssemblyHost` calling
 /// `WebAssembly.Module` + `WebAssembly.Instance` over shared linear memory.
 pub trait WasmBlockHost: Default {
     /// Compiled module handle stored in each hot JIT cache slot.

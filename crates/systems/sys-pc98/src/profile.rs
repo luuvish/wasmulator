@@ -43,7 +43,7 @@ pub enum Pc98Profile {
     Pc9801Vm,
     /// PC-9801VX: Intel 80286 @ 10 MHz, 640 KiB + 2 MiB Ext RAM, PC-9801-86 YM2608 OPNA + PCM FIFO, GDC/GRCG/EGC.
     Pc9801Vx,
-    /// PC-9821 (default): Intel 80386DX @ 33 MHz + 80387 x87 FPU, 16 MiB RAM, OPNA-86 + CS4231 WSS, 256-color PEGC + Stage 2 runtime-jit.
+    /// PC-9821 (default): Intel 80386DX @ 33 MHz + 80387 x87 FPU, 16 MiB RAM, OPNA-86 + CS4231 WSS, 256-color PEGC + Stage 2 jit-wasm.
     #[default]
     Pc9821,
 }
@@ -123,7 +123,7 @@ impl Pc98Profile {
         matches!(self, Self::Pc9821)
     }
 
-    /// True if Stage 2 `runtime-jit` dynamic WASM-JIT should be active by default.
+    /// True if Stage 2 `jit-wasm` dynamic WASM-JIT should be active by default.
     #[inline]
     pub const fn default_jit_enabled(self) -> bool {
         matches!(self, Self::Pc9821)

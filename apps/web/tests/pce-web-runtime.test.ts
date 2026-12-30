@@ -1324,7 +1324,7 @@ test("PCE Raw RAM cheats, format hints/placeholders & MockCore('pce') live RAM f
   assert.equal(raw32.size, 4);
   assert.equal(raw32.value, 0x12345678);
 
-  // Rust runtime-common parity: conditional =CMP, ROM:ADDR:VAL=CMP, REGION:ADDR:SIZE:VAL, and 8-hex AAAAAAVV
+  // Rust wasmulator-runtime parity: conditional =CMP, ROM:ADDR:VAL=CMP, REGION:ADDR:SIZE:VAL, and 8-hex AAAAAAVV
   const rawCmp = parseCheatCode("2010:8:03=01", "Conditional RAM", "pce");
   assert.equal(rawCmp.kind, "ram-write");
   assert.equal(rawCmp.addr, 0x2010);
