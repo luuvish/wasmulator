@@ -432,33 +432,33 @@ fn serial_i2c_eeprom_protocols_across_all_chip_and_pin_variants() {
 #[test]
 fn clean_room_svp_ssp1601_dsp_comm_multiply_and_cell_window() {
     let mut svp = SvpCore::new();
-    // Place SSP1601 program in IRAM starting at `PC = 0x0000`:
+    // Place real Samsung SSP1601 program in IRAM starting at `PC = 0x0000`:
     //   LDI X, 0x0100   (op = 0x0810, imm = 0x0100)
     //   LDI Y, 0x0080   (op = 0x0820, imm = 0x0080)
-    //   LD A, P         (op = 0x0037 -> GR3 = P_hi = ((0x100 * 0x80) << 1) >> 16 = 0x0001)
-    //   ADD A, XST      (op = 0x300E -> A_hi += XST)
-    //   LD XST, A       (op = 0x00E3 -> write result to 68k XST, setting status bit 1)
+    //   LD A, P         (op = 0x0037 -> A = ((0x100 * 0x80) << 1) = 0x0001_0000)
+    //   ADD A, EXT3     (op = 0x800B -> A_hi += XST; reading EXT3 clears bit 1)
+    //   LD EXT3, A      (op = 0x00B3 -> write result to 68k XST, setting status bit 0)
     svp.pc = 0x0000;
-    svp.iram[0] = 0x0810; // LDI GR1 (X), imm
+    svp.iram[0] = 0x0810; // LDI GR1 (X), imm16
     svp.iram[1] = 0x0100;
-    svp.iram[2] = 0x0820; // LDI GR2 (Y), imm
+    svp.iram[2] = 0x0820; // LDI GR2 (Y), imm16
     svp.iram[3] = 0x0080;
     svp.iram[4] = 0x0037; // LD GR3 (A), GR7 (P)
-    svp.iram[5] = 0x300E; // ADD A, GR14 (XST)
-    svp.iram[6] = 0x00E3; // LD GR14 (XST), GR3 (A)
+    svp.iram[5] = 0x800B; // ADD A, EXT3 (XST)
+    svp.iram[6] = 0x00B3; // LD EXT3 (XST), GR3 (A)
 
-    // 68k writes command 0x0040 to `$A15000`
+    // 68k writes command 0x0040 to `$A15000` -> sets status bit 1 (`0x0002`, 68k->SSP pending)
     svp.write_comm16(0xA1_5000, 0x0040);
-    assert_eq!(svp.read_comm16(0xA1_5004) & 0x0001, 0x0001);
+    assert_eq!(svp.peek_comm16(0xA1_5004) & 0x0002, 0x0002);
 
     let dummy_rom = [0u8; 4096];
     svp.run_cycles(&dummy_rom, 7);
 
-    // Status bit 1 (SSP->68k ready) must be set; XST == 0x0001 + 0x0040 == 0x0041!
-    assert_eq!(svp.read_comm16(0xA1_5004) & 0x0002, 0x0002);
+    // Status bit 0 (SSP->68k ready) must be set; XST == 0x0001 + 0x0040 == 0x0041!
+    assert_eq!(svp.peek_comm16(0xA1_5004) & 0x0001, 0x0001);
     assert_eq!(svp.read_comm16(0xA1_5000), 0x0041);
-    // Reading XST cleared bit 1
-    assert_eq!(svp.read_comm16(0xA1_5004) & 0x0002, 0x0000);
+    // Reading XST cleared bit 0
+    assert_eq!(svp.read_comm16(0xA1_5004) & 0x0001, 0x0000);
 
     // Verify linear DRAM -> 8×8 4bpp tile cell translation window #1 (`0x390000`)
     // Row 1 of Cell (0,0) lives at DRAM word 64 (byte offset 128) -> Cell1 word index 2 (byte offset 4)!
@@ -579,10 +579,10 @@ fn wram_mirroring_z80_word_quirk_and_svp_auto_detect() {
     assert_eq!(bus.z80_ram[0x0021], 0x00);
     assert_eq!(bus.read16(0xA0_0020), 0xABAB);
 
-    // 3. Auto-detect SVP from header product code (`T-12056`) & verify 68k bus access
+    // 3. Auto-detect SVP from official Virtua Racing product code (`MK-1229`) & verify 68k bus access
     let mut svp_rom = vec![0u8; 4096];
     svp_rom[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
-    svp_rom[0x180..0x18E].copy_from_slice(b"GM T-12056 -00");
+    svp_rom[0x180..0x18E].copy_from_slice(b"GM MK-1229 -00");
     bus.cart = Some(MdCartridge::from_bytes(&svp_rom).unwrap());
     assert!(bus.cart.as_ref().unwrap().svp.is_some());
 
@@ -590,5 +590,86 @@ fn wram_mirroring_z80_word_quirk_and_svp_auto_detect() {
     assert_eq!(bus.read16(0x30_0080), 0x4321);
     assert_eq!(bus.read16(0x39_0004), 0x4321); // Cell translation window #1
     bus.write16(0xA1_5000, 0x0077);
-    assert_eq!(bus.read16(0xA1_5004) & 0x0001, 0x0001);
+    assert_eq!(bus.read16(0xA1_5004) & 0x0002, 0x0002);
+}
+
+#[test]
+fn psg_even_byte_writes_ignored_and_svp_pmc_double_indirect_and_vdp_dma_delay() {
+    let mut bus = MdBus::new(MdEffectiveRegion::NtscU, MdVideoOptions::default());
+
+    // 1. Even byte writes to PSG ($C00010/$12/$14/$16) do not strobe /LDS; odd writes ($C00011) do.
+    let psg_before = bus.audio.psg.snapshot();
+    bus.write8(0xC0_0010, 0x90); // Ch0 volume = 0 (loud) on invalid even lane -> must be ignored!
+    assert_eq!(
+        bus.audio.psg.snapshot(),
+        psg_before,
+        "even byte write to $C00010 must not modify SN76489 PSG state"
+    );
+    bus.write8(0xC0_0011, 0x90); // Odd lane -> valid PSG write!
+    assert_ne!(
+        bus.audio.psg.snapshot(),
+        psg_before,
+        "odd byte write to $C00011 must update SN76489 PSG state"
+    );
+
+    // 2. Real SSP1601 PMC/PM4 IRAM copy via `((r0))`, `LD d, (A)`, carry `L` branch, and
+    //    1-word VDP 68k->VRAM DMA bus-latch delay from SVP DRAM (`0x300000..=0x3BFFFF`).
+    let mut rom = vec![0u8; 64 * 1024];
+    rom[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+    rom[0x180..0x18E].copy_from_slice(b"GM G-7001  -00"); // JP Virtua Racing SVP code
+                                                          // Place 2 data words at ROM word 0x0500 (byte 0x0A00) to copy via `((r0))` and read via `(A)`.
+    rom[0x0A00..0x0A04].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+
+    // SSP1601 program at ROM word 0x0400 (byte 0x0800):
+    //   0400: LDI r0, 0x00            (0x1800)
+    //   0401: LDI (r0), 0x0500        (0x0C00, 0x0500)
+    //   0403: LDI EXT6, 0x0FFF        (0x08E0, 0x0FFF) -> PMC addr_lo = 0x0FFF
+    //   0405: LDI EXT6, 0x0818        (0x08E0, 0x0818) -> PMC DRAM +1 inc
+    //   0407: LD EXT4, -              (0x00C0)         -> program PM4 write
+    //   0408: LD EXT4, ((r0))         (0x0AC0)         -> DRAM[0x0FFF] = 0xCAFE, RAM0[0] -> 0x0501
+    //   0409: LD A, (r0)              (0x0230)         -> A_hi = 0x0501
+    //   040A: LD X, (A)               (0x4A10)         -> X = ROM[0x0501] = 0xBABE
+    //   040B: LD EXT4, X              (0x00C1)         -> DRAM[0x1000] = 0xBABE
+    //   040C: LDI A, 0x8000           (0x0830, 0x8000)
+    //   040E: ADDI A, 0x9000          (0x8800, 0x9000) -> 0x1000 with carry L=1!
+    //   0410: BRA l=0, 0x0413         (0x4C40, 0x0413) -> not taken because L=1
+    //   0412: ADDI 0x01               (0x9801)         -> A_hi = 0x1001
+    //   0413: LD EXT3, A              (0x00B3)         -> XST = 0x1001, bit 0 set
+    //   0414: BRA always, 0x0414      (0x4C00, 0x0414)
+    let ssp_prog: &[u16] = &[
+        0x1800, 0x0C00, 0x0500, 0x08E0, 0x0FFF, 0x08E0, 0x0818, 0x00C0, 0x0AC0, 0x0230, 0x4A10,
+        0x00C1, 0x0830, 0x8000, 0x8800, 0x9000, 0x4C40, 0x0413, 0x9801, 0x00B3, 0x4C00, 0x0414,
+    ];
+    for (i, &w) in ssp_prog.iter().enumerate() {
+        rom[0x0800 + i * 2..0x0800 + i * 2 + 2].copy_from_slice(&w.to_be_bytes());
+    }
+
+    let mut cart = MdCartridge::from_bytes(&rom).unwrap();
+    assert!(cart.svp.is_some(), "G-7001 header must auto-detect SVP");
+    {
+        let svp = cart.svp.as_mut().unwrap();
+        svp.run_cycles(&cart.rom, 64);
+        assert_eq!(svp.read_comm16(0xA1_5004) & 0x0001, 0x0001);
+        assert_eq!(svp.read_comm16(0xA1_5000), 0x1001);
+        assert_eq!(svp.read_dram16(0x1FFE), 0xCAFE);
+        assert_eq!(svp.read_dram16(0x2000), 0xBABE);
+    }
+    bus.cart = Some(cart);
+
+    // VDP 68k->VRAM DMA from SVP DRAM `0x302000` (2 words) experiences 1-word bus-latch delay,
+    // reading `0x301FFE` (`0xCAFE`) then `0x302000` (`0xBABE`)!
+    bus.write16(0xC0_0004, 0x8114); // DMA enable
+    bus.write16(0xC0_0004, 0x8F02); // R15 = 2
+    bus.write16(0xC0_0004, 0x9302); // len = 2 words
+    bus.write16(0xC0_0004, 0x9400);
+    bus.write16(0xC0_0004, 0x9500); // src = 0x302000 -> >>1 = 0x181000
+    bus.write16(0xC0_0004, 0x9610);
+    bus.write16(0xC0_0004, 0x9718);
+    bus.write16(0xC0_0004, 0x4A00); // VRAM dst = 0x0A00
+    bus.write16(0xC0_0004, 0x0080); // Trigger DMA
+    assert_eq!(
+        &bus.vdp.vram[0x0A00..0x0A04],
+        &[0xCA, 0xFE, 0xBA, 0xBE],
+        "SVP VDP DMA must apply authentic 1-word bus-latch delay from 0x300000..=0x3BFFFF"
+    );
 }

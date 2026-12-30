@@ -409,10 +409,10 @@ impl MdVdp {
             status |= 1 << 9;
         }
 
-        // Reading VDP status clears sprite collision, sprite overflow, and VINT flag latch.
+        // Reading VDP status clears sprite collision and sprite overflow latches.
+        // VINT occurred flag (bit 7) is cleared on VINT IRQ6 ack or active display start.
         self.sprite_collision = false;
         self.sprite_overflow = false;
-        self.vint_flag = false;
         status
     }
 
@@ -484,7 +484,9 @@ impl MdVdp {
             self.pending_ctrl = false;
 
             // Check DMA trigger (`CD5` set & `R1` bit 4 `M1` DMA enable set)
+            let mut triggered_dma = false;
             if (self.code & 0x20) != 0 && (self.regs[1] & 0x10) != 0 {
+                triggered_dma = true;
                 match self.regs[23] & 0xC0 {
                     0x80 => {
                         // Mode 2: VRAM Fill (executes on next Data Port write)
@@ -508,8 +510,9 @@ impl MdVdp {
                 }
             }
 
-            // Read commands (`CD0 == 0`) immediately fill the read-ahead buffer and advance `addr`.
-            if (self.code & 0x01) == 0 {
+            // Read commands (`CD0 == 0` when not a DMA trigger) immediately fill the read-ahead
+            // buffer and advance `addr` by `R15`.
+            if !triggered_dma && (self.code & 0x01) == 0 {
                 self.prefetch_read_buffer();
             }
         }

@@ -2,9 +2,11 @@
 # Declarative clean-room Sega Mega Drive / Genesis verification suite manifest for:
 #   wasmulator test-suite --manifest tests/suites/md.toml [--filter <name>]
 #
-# All cases in this manifest execute against wasmulator-md's built-in clean-room
+# All required smoke cases execute against wasmulator-md's built-in clean-room
 # synthetic 68000+Z80 Mega Drive ROM (`build_synthetic_smoke_rom()`) with ZERO
 # proprietary ROMs, BIOS dumps, or unverified external assets committed to Git.
+# Optional open-source hardware test ROM cases execute against permissively-licensed
+# (MIT / Zlib) ROMs cached in git-ignored `local/test-suites/md/`.
 #
 # Full Tier 1 shared silicon & engine suites (Motorola 68000 `cpu-m68k`, Zilog Z80
 # `cpu-z80`, Yamaha YM2612 `sound-opn`, SN76489 `sound-sn76489`, YM7101 VDP, DMA,
@@ -117,3 +119,252 @@ description = "Mega Drive VDP composite blend, bob deinterlace, no sprite limit 
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
 expected_hash = ""
+
+# =============================================================================
+# Open-Source Mega Drive / Genesis Hardware Test ROM Suites (MIT / Zlib)
+# Fetched into git-ignored `local/test-suites/md/` via `tests/fetch-suites.toml`.
+# =============================================================================
+
+# 1. krikzz/megadoctor (MIT) — Standalone 68k WRAM, VDP VRAM, Z80 RAM & Z80 Exec Diagnostics
+[[cases]]
+name = "md-megadoctor-diag-120f"
+suite = "md-megadoctor"
+category = "diagnostics"
+rom = "md/megadoctor/megadoctor.md"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 120
+required = false
+description = "krikzz/megadoctor (MIT): TMSS, 68k WRAM, VDP VRAM, Z80 BUSREQ/RAM/exec & bouncing sprite demo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "f08c2a08da67e146"
+
+# 2. sikthehedgehog/stereo-test (Zlib / Public-Domain + Echo 1.6 Zlib) — YM2612 Stereo + Z80 DAC
+[[cases]]
+name = "md-stereo-test-echo-60f"
+suite = "md-stereo-test"
+category = "audio"
+rom = "md/stereo-test/stereo-test.bin"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 60
+required = false
+description = "sikthehedgehog/stereo-test (Zlib): Z80 Echo 1.6 YM2612 DAC panning & 0-diff VDP screen match"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "a031d6dab5728963"
+
+# 3. jdesiloniz/svpdev (MIT) — Sega Virtua Processor (Samsung SSP1601 DSP) Hardware Suite
+[[cases]]
+name = "md-svp-comm-tests-60f"
+suite = "md-svpdev"
+category = "svp"
+rom = "md/svpdev/svp_tests.bin"
+region = "pal"
+md_pad_mode = "6-button"
+frames = 60
+required = false
+description = "jdesiloniz/svpdev (MIT): SSP1601 BASIC SVP COMM TEST -> OK (XST=1010, DRAM[300000]=FFAA)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "1f714e482cf25853"
+
+[[cases]]
+name = "md-svp-basic-gfx-dma-60f"
+suite = "md-svpdev"
+category = "svp"
+rom = "md/svpdev/svp_basic_gfx.bin"
+region = "pal"
+md_pad_mode = "6-button"
+frames = 60
+required = false
+description = "jdesiloniz/svpdev (MIT): SSP1601 tile framebuffer + 1-word-delayed SVP DRAM->VDP DMA"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "e720efe5117b669f"
+
+[[cases]]
+name = "md-svp-speed-test-60f"
+suite = "md-svpdev"
+category = "svp"
+rom = "md/svpdev/svp_speed_test.bin"
+region = "pal"
+md_pad_mode = "6-button"
+frames = 60
+required = false
+description = "jdesiloniz/svpdev (MIT): SSP1601 IRAM copy via ((r0)) & ROM/IRAM/IROM speed benchmark init"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "edbc2ed89a51b77d"
+
+[[cases]]
+name = "md-svp-mem-reader-60f"
+suite = "md-svpdev"
+category = "svp"
+rom = "md/svpdev/svp_mem_reader.bin"
+region = "pal"
+md_pad_mode = "6-button"
+frames = 60
+required = false
+description = "jdesiloniz/svpdev (MIT): SSP1601 program-space LD d,(A) + PM4 auto-inc DRAM memory browser"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "13b1d2d43138213f"
+
+# 4. Stephane-D/SGDK (MIT, clean original technical samples) — VDP, H-INT, S/H, Scroll, Joy, 68k
+[[cases]]
+name = "md-sgdk-hello-world-60f"
+suite = "md-sgdk-samples"
+category = "boot"
+rom = "md/sgdk-samples/hello-world.bin"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 60
+required = false
+description = "Stephane-D/SGDK (MIT): TMSS, VDP Mode 5 init, CRAM, Plane A font rendering"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "36334d4cbed3094f"
+
+[[cases]]
+name = "md-sgdk-joy-test-6button-60f"
+suite = "md-sgdk-samples"
+category = "input"
+rom = "md/sgdk-samples/joy-test.bin"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 60
+required = false
+description = "Stephane-D/SGDK (MIT): Port 1/2 6-button TH handshake identification & button matrix"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "912afbdff5e182b0"
+
+[[cases]]
+name = "md-sgdk-joy-test-3button-60f"
+suite = "md-sgdk-samples"
+category = "input"
+rom = "md/sgdk-samples/joy-test.bin"
+region = "ntsc-u"
+md_pad_mode = "3-button"
+frames = 60
+required = false
+description = "Stephane-D/SGDK (MIT): Port 1/2 3-button pad compatibility identification"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "b82f3034b82327bd"
+
+[[cases]]
+name = "md-sgdk-hilight-shadow-120f"
+suite = "md-sgdk-samples"
+category = "vdp"
+rom = "md/sgdk-samples/hilight-shadow.bin"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 120
+required = false
+description = "Stephane-D/SGDK (MIT): YM7101 Shadow & Highlight (R12 bit 3) + 0x3E/0x3F sprite operators + line-scroll"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "16a6fc5e76fe1372"
+
+[[cases]]
+name = "md-sgdk-hint-scaling-120f"
+suite = "md-sgdk-samples"
+category = "vdp"
+rom = "md/sgdk-samples/hint-scaling.bin"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 120
+required = false
+description = "Stephane-D/SGDK (MIT): YM7101 H-INT (IRQ4) per-scanline vertical raster scaling"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "6c8e49752a9e1c34"
+
+[[cases]]
+name = "md-sgdk-linescroll-120f"
+suite = "md-sgdk-samples"
+category = "vdp"
+rom = "md/sgdk-samples/linescroll.bin"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 120
+required = false
+description = "Stephane-D/SGDK (MIT): YM7101 per-line H-scroll table DMA & perspective floor"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "5e755f4b60bb6731"
+
+[[cases]]
+name = "md-sgdk-cube-3d-h32-120f"
+suite = "md-sgdk-samples"
+category = "vdp"
+rom = "md/sgdk-samples/cube-3d.bin"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 120
+required = false
+description = "Stephane-D/SGDK (MIT): H32 (256x224) bitmap double-buffered VDP DMA 3D wireframe cube"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "59f6bbb6a40c244f"
+
+[[cases]]
+name = "md-sgdk-partic-h32-120f"
+suite = "md-sgdk-samples"
+category = "vdp"
+rom = "md/sgdk-samples/partic.bin"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 120
+required = false
+description = "Stephane-D/SGDK (MIT): H32 (256x224) bitmap VDP DMA particle physics workload"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "66ace28b62baf65f"
+
+[[cases]]
+name = "md-sgdk-multitasking-350f"
+suite = "md-sgdk-samples"
+category = "cpu"
+rom = "md/sgdk-samples/multitasking.bin"
+region = "ntsc-u"
+md_pad_mode = "6-button"
+frames = 350
+required = false
+description = "Stephane-D/SGDK (MIT): M68000 user/supervisor USP/SSP context switching & VINT preemption (TIMEOUT)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = "f1dd080850acfc25"
