@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::emitter::{N64RdpVertex, RdpFrame};
-use crate::memory::{RcpMemory, RDRAM_ADDR_MASK};
+use crate::emitter::{encode_tmem_select_nop, N64RdpVertex, RdpFrame, MAX_TMEM_SNAPSHOTS};
+use crate::memory::{xxhash64, RcpMemory, RDRAM_ADDR_MASK};
 
 pub use tmem::{ImageFormat, ImageSize, RdpConvert, RdpTextureImage, RdpTile, Tmem, TMEM_BYTES};
 
@@ -533,6 +533,16 @@ pub struct Rdp {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub recorded_cmds: Vec<u64>,
     #[cfg_attr(feature = "serde", serde(skip))]
+    pub tmem_snapshots: Vec<[u8; TMEM_BYTES]>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub tmem_snapshot_hashes: Vec<u64>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub frame_z_image_addr: u32,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub frame_non_z_color_image: Option<RdpColorImage>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub frame_used_zbuf: bool,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub tmem_dirty: bool,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub pending_cmd_buf: Vec<u64>,
@@ -576,6 +586,11 @@ impl Rdp {
             noise_seed: 0x1337_BEEF,
             sw_raster_enabled: true,
             recorded_cmds: Vec::new(),
+            tmem_snapshots: Vec::new(),
+            tmem_snapshot_hashes: Vec::new(),
+            frame_z_image_addr: 0,
+            frame_non_z_color_image: None,
+            frame_used_zbuf: false,
             tmem_dirty: false,
             pending_cmd_buf: Vec::new(),
             last_tile_used: 0,
@@ -590,10 +605,47 @@ impl Rdp {
         self.sw_raster_enabled = sw_en;
     }
 
-    /// Clears per-frame recorded RDP commands & counters at the start of a new frame.
+    /// Clears per-frame recorded RDP commands, TMEM snapshots, and counters at frame start.
     pub fn begin_frame(&mut self) {
         self.recorded_cmds.clear();
+        self.tmem_snapshots.clear();
+        self.tmem_snapshot_hashes.clear();
+        self.frame_z_image_addr = self.z_image_addr;
+        self.frame_non_z_color_image = None;
+        self.frame_used_zbuf = false;
         self.pixels_written = 0;
+    }
+
+    /// Captures and hash-deduplicates the current `4096`-byte `tmem.data` into
+    /// `tmem_snapshots` (capped at `MAX_TMEM_SNAPSHOTS = 128`), returning its 0-based index.
+    pub fn capture_tmem_snapshot(&mut self) -> u16 {
+        let hash = xxhash64(&self.tmem.data, 0);
+        for (idx, &existing_hash) in self.tmem_snapshot_hashes.iter().enumerate() {
+            if existing_hash == hash && self.tmem_snapshots[idx] == self.tmem.data {
+                return idx as u16;
+            }
+        }
+        if self.tmem_snapshots.len() < MAX_TMEM_SNAPSHOTS {
+            let idx = self.tmem_snapshots.len() as u16;
+            self.tmem_snapshots.push(self.tmem.data);
+            self.tmem_snapshot_hashes.push(hash);
+            idx
+        } else {
+            let last = MAX_TMEM_SNAPSHOTS - 1;
+            self.tmem_snapshots[last] = self.tmem.data;
+            self.tmem_snapshot_hashes[last] = hash;
+            last as u16
+        }
+    }
+
+    /// Captures/dedups current TMEM state and appends the locked 64-bit `"TMEM"` Nop select
+    /// marker to `recorded_cmds` right after a `LoadTlut` / `LoadBlock` / `LoadTile`.
+    #[inline]
+    fn record_tmem_snapshot_marker(&mut self) {
+        let snap_idx = self.capture_tmem_snapshot();
+        if self.recorded_cmds.len() < MAX_RECORDED_RDP_WORDS {
+            self.recorded_cmds.push(encode_tmem_select_nop(snap_idx));
+        }
     }
 
     /// Returns the next deterministic 8-bit RDP noise value.
@@ -616,16 +668,38 @@ impl Rdp {
 
     /// Writes `DP_END` (`0x0410_0004`) and processes any queued commands from RDRAM or XBUS DMEM.
     pub fn write_dp_end<M: RcpMemory>(&mut self, val: u32, mem: &mut M, dmem: &[u8; 4096]) {
+        self.write_dp_end_with_frame(val, mem, dmem, None);
+    }
+
+    /// Internal helper forwarding optional HLE `RdpFrame` when processing `DP_END`.
+    pub(crate) fn write_dp_end_with_frame<M: RcpMemory>(
+        &mut self,
+        val: u32,
+        mem: &mut M,
+        dmem: &[u8; 4096],
+        hle_frame: Option<&mut RdpFrame>,
+    ) {
         self.dp_end = val & 0x00FF_FFF8;
         if (self.dp_status & dp_status::START_VALID) != 0 {
             self.dp_current = self.dp_start;
             self.dp_status &= !dp_status::START_VALID;
         }
-        self.process_command_fifo(mem, dmem, None);
+        self.process_command_fifo(mem, dmem, hle_frame);
     }
 
     /// Writes `DP_STATUS` (`0x0410_000C`) applying hardware set/clear control bits.
     pub fn write_dp_status<M: RcpMemory>(&mut self, val: u32, mem: &mut M, dmem: &[u8; 4096]) {
+        self.write_dp_status_with_frame(val, mem, dmem, None);
+    }
+
+    /// Internal helper forwarding optional HLE `RdpFrame` when unfreezing `DP_STATUS`.
+    pub(crate) fn write_dp_status_with_frame<M: RcpMemory>(
+        &mut self,
+        val: u32,
+        mem: &mut M,
+        dmem: &[u8; 4096],
+        hle_frame: Option<&mut RdpFrame>,
+    ) {
         use dp_status as s;
         use dp_status_write as w;
 
@@ -662,7 +736,7 @@ impl Rdp {
         }
 
         if was_frozen && (self.dp_status & s::FREEZE) == 0 {
-            self.process_command_fifo(mem, dmem, None);
+            self.process_command_fifo(mem, dmem, hle_frame);
         }
     }
 
@@ -792,6 +866,10 @@ impl Rdp {
                 self.dp_pipe_busy = self.dp_pipe_busy.wrapping_add(16);
                 let tile_idx = ((w0 >> 48) & 7) as u8;
                 self.last_tile_used = tile_idx;
+                // Preserve pre-existing TMEM at snapshot 0 if a textured draw precedes any Load*.
+                if (op & 2) != 0 && self.tmem_snapshots.is_empty() {
+                    let _ = self.capture_tmem_snapshot();
+                }
                 if self.sw_raster_enabled {
                     raster::rasterize_triangle(self, words, mem);
                 }
@@ -806,6 +884,9 @@ impl Rdp {
                     let flip = op == rdp_cmd::TEXTURE_RECTANGLE_FLIP;
                     let tile_idx = ((w0 >> 24) & 7) as u8;
                     self.last_tile_used = tile_idx;
+                    if self.tmem_snapshots.is_empty() {
+                        let _ = self.capture_tmem_snapshot();
+                    }
                     if self.sw_raster_enabled {
                         raster::rasterize_texture_rect(self, w0, words[1], flip, mem);
                     }
@@ -855,6 +936,9 @@ impl Rdp {
             rdp_cmd::SET_OTHER_MODES => {
                 self.other_modes.hi = ((w0 >> 32) & 0x00FF_FFFF) as u32;
                 self.other_modes.lo = (w0 & 0xFFFF_FFFF) as u32;
+                if self.other_modes.z_compare_en() || self.other_modes.z_update_en() {
+                    self.frame_used_zbuf = true;
+                }
             }
             rdp_cmd::LOAD_TLUT => {
                 let sl = ((w0 >> 44) & 0xFFF) as u16;
@@ -865,6 +949,7 @@ impl Rdp {
                 self.tmem
                     .load_tlut(mem, &self.texture_image, &mut self.tiles[tile_idx], sl, tl, sh, th);
                 self.tmem_dirty = true;
+                self.record_tmem_snapshot_marker();
                 self.dp_tmem_busy = self.dp_tmem_busy.wrapping_add(8);
             }
             rdp_cmd::SET_TILE_SIZE => {
@@ -895,6 +980,7 @@ impl Rdp {
                     dxt,
                 );
                 self.tmem_dirty = true;
+                self.record_tmem_snapshot_marker();
                 self.dp_tmem_busy = self.dp_tmem_busy.wrapping_add(16);
             }
             rdp_cmd::LOAD_TILE => {
@@ -913,6 +999,7 @@ impl Rdp {
                     th,
                 );
                 self.tmem_dirty = true;
+                self.record_tmem_snapshot_marker();
                 self.dp_tmem_busy = self.dp_tmem_busy.wrapping_add(16);
             }
             rdp_cmd::SET_TILE => {
@@ -992,6 +1079,9 @@ impl Rdp {
             }
             rdp_cmd::SET_Z_IMAGE => {
                 self.z_image_addr = (w0 as u32) & RDRAM_ADDR_MASK;
+                if self.z_image_addr != 0 {
+                    self.frame_z_image_addr = self.z_image_addr;
+                }
             }
             rdp_cmd::SET_COLOR_IMAGE => {
                 self.color_image = RdpColorImage {
@@ -1000,6 +1090,14 @@ impl Rdp {
                     width: (((w0 >> 32) & 0x3FF) as u16) + 1,
                     dram_addr: (w0 as u32) & RDRAM_ADDR_MASK,
                 };
+                let z_addr = if self.z_image_addr != 0 {
+                    self.z_image_addr
+                } else {
+                    self.frame_z_image_addr
+                };
+                if z_addr == 0 || self.color_image.dram_addr != z_addr {
+                    self.frame_non_z_color_image = Some(self.color_image);
+                }
             }
             _ => {}
         }
@@ -1050,30 +1148,42 @@ impl Rdp {
         (nx, ny)
     }
 
+    /// Decodes `self.colors.fill_color` into normalized RGBA `[0, 1]` for HLE `CycleType::Fill`.
+    #[inline]
+    fn fill_color_rgba_f32(&self) -> [f32; 4] {
+        let rgba = match self.color_image.size {
+            ImageSize::Bpp32 => self.colors.fill_color.to_be_bytes(),
+            ImageSize::Bpp8 => {
+                let v = (self.colors.fill_color >> 24) as u8;
+                [v, v, v, 0xFF]
+            }
+            _ => Tmem::unpack_rgba16((self.colors.fill_color >> 16) as u16),
+        };
+        [
+            rgba[0] as f32 / 255.0,
+            rgba[1] as f32 / 255.0,
+            rgba[2] as f32 / 255.0,
+            1.0,
+        ]
+    }
+
     /// Emits a quad into `frame` for an LLE `FillRectangle` so WebGL2 HLE fallback stays in sync.
     fn emit_lle_fillrect_to_hle_frame(&self, w0: u64, frame: &mut RdpFrame) {
         let xl = (((w0 >> 44) & 0xFFF) as f32) * 0.25;
         let yl = (((w0 >> 32) & 0xFFF) as f32) * 0.25;
         let xh = (((w0 >> 12) & 0xFFF) as f32) * 0.25;
         let yh = ((w0 & 0xFFF) as f32) * 0.25;
-        let (x1, y1) = if matches!(
-            self.other_modes.cycle_type(),
-            CycleType::Fill | CycleType::Copy
-        ) {
+        let cycle = self.other_modes.cycle_type();
+        let (x1, y1) = if matches!(cycle, CycleType::Fill | CycleType::Copy) {
             (xl + 1.0, yl + 1.0)
         } else {
             (xl, yl)
         };
-        let rgba = match self.color_image.size {
-            ImageSize::Bpp32 => self.colors.fill_color.to_be_bytes(),
-            _ => Tmem::unpack_rgba16((self.colors.fill_color >> 16) as u16),
+        let col = if cycle == CycleType::Fill {
+            self.fill_color_rgba_f32()
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
         };
-        let col = [
-            rgba[0] as f32 / 255.0,
-            rgba[1] as f32 / 255.0,
-            rgba[2] as f32 / 255.0,
-            rgba[3] as f32 / 255.0,
-        ];
         let (nx0, ny0) = self.screen_to_ndc(xh, yh);
         let (nx1, ny1) = self.screen_to_ndc(x1, y1);
         let lod = self.colors.prim_lod_frac as f32 / 255.0;
@@ -1113,25 +1223,43 @@ impl Rdp {
         let yh = ((w0 & 0xFFF) as f32) * 0.25;
         let s0 = (((w1 >> 48) & 0xFFFF) as i16 as f32) / 32.0;
         let t0 = (((w1 >> 32) & 0xFFFF) as i16 as f32) / 32.0;
-        let dsdx = (((w1 >> 16) & 0xFFFF) as i16 as f32) / 1024.0;
+        let raw_dsdx = (((w1 >> 16) & 0xFFFF) as i16 as f32) / 1024.0;
         let dtdy = ((w1 & 0xFFFF) as i16 as f32) / 1024.0;
+
+        let cycle = self.other_modes.cycle_type();
+        let (x1, y1) = if matches!(cycle, CycleType::Fill | CycleType::Copy) {
+            (xl + 1.0, yl + 1.0)
+        } else {
+            (xl, yl)
+        };
+        let dsdx = if cycle == CycleType::Copy {
+            raw_dsdx * 0.25
+        } else {
+            raw_dsdx
+        };
 
         let tile = &self.tiles[tile_idx as usize];
         let tw = (tile.width_texels() as f32).max(1.0);
         let th = (tile.height_texels() as f32).max(1.0);
-        let w = (xl - xh).max(1.0);
-        let h = (yl - yh).max(1.0);
-        let s1 = s0 + dsdx * if flip { h } else { w };
-        let t1 = t0 + dtdy * if flip { w } else { h };
+        let w = (x1 - xh).max(1.0);
+        let h = (y1 - yh).max(1.0);
+        let s_origin = s0 - (tile.sl as f32) * 0.25;
+        let t_origin = t0 - (tile.tl as f32) * 0.25;
+        let s1 = s_origin + dsdx * if flip { h } else { w };
+        let t1 = t_origin + dtdy * if flip { w } else { h };
 
         let (nx0, ny0) = self.screen_to_ndc(xh, yh);
-        let (nx1, ny1) = self.screen_to_ndc(xl, yl);
-        let u0 = s0 / tw;
-        let v0_uv = t0 / th;
+        let (nx1, ny1) = self.screen_to_ndc(x1, y1);
+        let u0 = s_origin / tw;
+        let v0_uv = t_origin / th;
         let u1 = s1 / tw;
         let v1_uv = t1 / th;
         let lod = self.colors.prim_lod_frac as f32 / 255.0;
-        let white = [1.0, 1.0, 1.0, 1.0];
+        let col = if cycle == CycleType::Fill {
+            self.fill_color_rgba_f32()
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
 
         let (uv_tr, uv_bl) = if flip {
             ([u0, v1_uv], [u1, v0_uv])
@@ -1141,30 +1269,30 @@ impl Rdp {
         let verts = [
             N64RdpVertex {
                 pos: [nx0, ny0, 0.0, 1.0],
-                color: white,
+                color: col,
                 uv: [u0, v0_uv],
                 fog_z: [0.0, lod],
             },
             N64RdpVertex {
                 pos: [nx1, ny0, 0.0, 1.0],
-                color: white,
+                color: col,
                 uv: uv_tr,
                 fog_z: [0.0, lod],
             },
             N64RdpVertex {
                 pos: [nx1, ny1, 0.0, 1.0],
-                color: white,
+                color: col,
                 uv: [u1, v1_uv],
                 fog_z: [0.0, lod],
             },
             N64RdpVertex {
                 pos: [nx0, ny1, 0.0, 1.0],
-                color: white,
+                color: col,
                 uv: uv_bl,
                 fog_z: [0.0, lod],
             },
         ];
-        frame.push_quad(self, true, tile_idx, verts);
+        frame.push_quad(self, cycle != CycleType::Fill, tile_idx, verts);
     }
 
     /// Emits a projected HLE triangle into `frame` from an LLE RDP triangle command (`0x08..=0x0F`).
@@ -1176,11 +1304,15 @@ impl Rdp {
         let has_shade = (op & 4) != 0;
         let has_tex = (op & 2) != 0;
         let tile_idx = ((words[0] >> 48) & 7) as u8;
+        let cycle = self.other_modes.cycle_type();
 
-        let sext14 = |v: u64| -> f32 { ((((v & 0x3FFF) as i16) << 2) >> 2) as f32 * 0.25 };
-        let yl = sext14(words[0] >> 32);
-        let ym = sext14(words[0] >> 16);
-        let yh = sext14(words[0]);
+        let sext14_i32 = |v: u64| -> i32 { ((((v & 0x3FFF) as i16) << 2) >> 2) as i32 };
+        let yl_q = sext14_i32(words[0] >> 32);
+        let ym_q = sext14_i32(words[0] >> 16);
+        let yh_q = sext14_i32(words[0]);
+        let yl = yl_q as f32 * 0.25;
+        let ym = ym_q as f32 * 0.25;
+        let yh = yh_q as f32 * 0.25;
         let xl = ((words[1] >> 32) as i32 as f32) / 65536.0;
         let xh = ((words[2] >> 32) as i32 as f32) / 65536.0;
         let dxhdy = (words[2] as i32 as f32) / 65536.0;
@@ -1188,10 +1320,16 @@ impl Rdp {
         let dxmdy = (words[3] as i32 as f32) / 65536.0;
 
         let x_top = xh;
-        let x_mid_l = xm + dxmdy * (ym - yh);
+        let x_mid_l = if ym_q == yh_q {
+            xl
+        } else {
+            xm + dxmdy * (ym - yh)
+        };
         let x_bot_h = xh + dxhdy * (yl - yh);
 
-        let col = if has_shade && words.len() >= 12 {
+        let col = if cycle == CycleType::Fill {
+            self.fill_color_rgba_f32()
+        } else if has_shade && words.len() >= 12 {
             let r = (((words[4] >> 48) & 0xFFFF) as i16 as f32 / 255.0).clamp(0.0, 1.0);
             let g = (((words[4] >> 32) & 0xFFFF) as i16 as f32 / 255.0).clamp(0.0, 1.0);
             let b = (((words[4] >> 16) & 0xFFFF) as i16 as f32 / 255.0).clamp(0.0, 1.0);
@@ -1208,7 +1346,7 @@ impl Rdp {
 
         let (nx0, ny0) = self.screen_to_ndc(x_top, yh);
         let (nx1, ny1) = self.screen_to_ndc(x_mid_l, ym);
-        let (nx2, ny2) = self.screen_to_ndc(x_bot_h.midpoint(xl), yl);
+        let (nx2, ny2) = self.screen_to_ndc(x_bot_h, yl);
         let lod = self.colors.prim_lod_frac as f32 / 255.0;
         let verts = [
             N64RdpVertex {
@@ -1230,6 +1368,6 @@ impl Rdp {
                 fog_z: [0.0, lod],
             },
         ];
-        frame.push_triangle(self, has_tex, tile_idx, verts);
+        frame.push_triangle(self, has_tex && cycle != CycleType::Fill, tile_idx, verts);
     }
 }

@@ -829,14 +829,11 @@ impl VuState {
         }
     }
 
-    /// Computes exact N64 RSP 32-bit reciprocal square root (`2^23 / sqrt(input)`) from `RSQ_LUT`.
+    /// Computes exact N64 RSP 32-bit reciprocal square root (`2^31 / sqrt(input)`) from `RSQ_LUT`.
     #[inline]
     pub const fn compute_rsq(input: i32) -> u32 {
         if input == 0 {
             return 0x7FFF_FFFF;
-        }
-        if input == -32768 {
-            return 0xFFFF_0000;
         }
         let data = input.unsigned_abs();
         let shift = 31 - data.leading_zeros();
@@ -848,7 +845,7 @@ impl VuState {
         // Even shift uses upper half (256..512), odd shift uses lower half (0..256).
         let idx = if (shift & 1) == 0 { 256 + mant8 } else { mant8 };
         let rom = RSQ_LUT[idx as usize] as u32;
-        let val = ((0x1_0000u32 | rom) << 6) >> (shift >> 1);
+        let val = ((0x1_0000u32 | rom) << 14) >> (shift >> 1);
         if input < 0 {
             !val
         } else {

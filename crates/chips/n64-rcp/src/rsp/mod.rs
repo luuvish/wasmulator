@@ -9,6 +9,7 @@ pub mod vu;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::emitter::RdpFrame;
 use crate::memory::{RcpMemory, RDRAM_ADDR_MASK};
 use crate::rdp::Rdp;
 #[cfg(feature = "serde")]
@@ -470,9 +471,20 @@ impl Rsp {
 
     /// Runs up to `max_cycles` LLE instructions (stopping immediately on `HALT` / `BREAK`).
     pub fn run_lle<M: RcpMemory>(&mut self, rdp: &mut Rdp, mem: &mut M, max_cycles: u32) -> u32 {
+        self.run_lle_with_frame(rdp, mem, max_cycles, None)
+    }
+
+    /// Runs up to `max_cycles` LLE instructions, forwarding COP0 DP commands into `hle_frame`.
+    pub(crate) fn run_lle_with_frame<M: RcpMemory>(
+        &mut self,
+        rdp: &mut Rdp,
+        mem: &mut M,
+        max_cycles: u32,
+        mut hle_frame: Option<&mut RdpFrame>,
+    ) -> u32 {
         let mut ran = 0u32;
         while ran < max_cycles && !self.is_halted() {
-            scalar::step_instruction(self, rdp, mem);
+            scalar::step_instruction_with_frame(self, rdp, mem, hle_frame.as_deref_mut());
             self.total_cycles = self.total_cycles.wrapping_add(1);
             ran += 1;
         }

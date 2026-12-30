@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use wasmulator_core_api::{GpuCommandBuffer, ShaderPipelineId};
 
+use crate::memory::RDRAM_ADDR_MASK;
 use crate::rdp::tmem::TMEM_BYTES;
 use crate::rdp::Rdp;
 
@@ -34,10 +35,25 @@ pub const SHADER_N64_RDP_UNIFORM_SLOT0_BYTES: usize = 96;
 pub const N64_COMPUTE_LLE_MAGIC: u32 = 0x3150_4452;
 /// `SetUniforms` slot carrying the `"RDP1"` Compute LLE RDP header & raw 64-bit command stream.
 pub const N64_COMPUTE_LLE_UNIFORM_SLOT: u32 = 4;
-/// `SetUniforms` slot carrying the `4096`-byte TMEM snapshot when TMEM changed.
+/// `SetUniforms` slot carrying `K × 4096`-byte TMEM snapshots (`K >= 1`).
 pub const N64_COMPUTE_TMEM_UNIFORM_SLOT: u32 = 5;
+/// Maximum unique `4096`-byte TMEM snapshots deduplicated per frame (`128 × 4 KiB = 512 KiB`).
+pub const MAX_TMEM_SNAPSHOTS: usize = 128;
+/// Upper 16-bit tag of the locked 64-bit Nop TMEM-select marker (`hi = 0x0054_0000 | (snap_idx & 0xFFFF)`).
+pub const N64_TMEM_SELECT_NOP_HI_TAG: u32 = 0x0054_0000;
+/// Lower 32-bit magic of the locked 64-bit Nop TMEM-select marker (`"TMEM"` BE = `0x544D_454D`).
+pub const N64_TMEM_SELECT_NOP_LO_MAGIC: u32 = 0x544D_454D;
 /// Header size in bytes for `SetUniforms(slot = 4)` (`8 × u32 LE = 32 bytes`).
 pub const N64_COMPUTE_LLE_HEADER_BYTES: usize = 32;
+
+/// Encodes the locked 64-bit Nop TMEM-select marker emitted into `"RDP1"` right after
+/// `LoadTlut` (`0x30`), `LoadBlock` (`0x33`), or `LoadTile` (`0x34`):
+/// `hi = 0x0054_0000 | (snap_idx & 0xFFFF)`, `lo = 0x544D_454D` (`"TMEM"`).
+#[inline]
+pub const fn encode_tmem_select_nop(snap_idx: u16) -> u64 {
+    let hi = N64_TMEM_SELECT_NOP_HI_TAG | (snap_idx as u32);
+    ((hi as u64) << 32) | (N64_TMEM_SELECT_NOP_LO_MAGIC as u64)
+}
 /// `DrawIndexed` triangle-list topology code.
 pub const TOPOLOGY_TRIANGLE_LIST: u32 = 3;
 /// `UploadIndices` format codes.
@@ -595,6 +611,20 @@ impl VirtualRttTracker {
         Some((flags, s.width, s.height))
     }
 
+    /// Deactivates any Virtual RTT slot matching `dram_addr` (used when remapping a
+    /// misclassified primary framebuffer address back to `render_target_id = 0`).
+    pub fn deactivate_addr(&mut self, dram_addr: u32) -> Option<u32> {
+        for s in &mut self.slots {
+            if s.active && s.dram_addr == dram_addr {
+                s.active = false;
+                s.dirty = false;
+                s.readback_requested = false;
+                return Some(s.id);
+            }
+        }
+        None
+    }
+
     #[inline]
     pub fn slots(&self) -> &[VirtualRttSlot; MAX_VIRTUAL_RTTS] {
         &self.slots
@@ -605,6 +635,7 @@ impl VirtualRttTracker {
 #[derive(Clone, Debug)]
 pub struct RdpDrawBatch {
     pub render_target_id: u32,
+    pub color_dram_addr: u32,
     pub first_index: u32,
     pub index_count: u32,
     pub scissor: [u16; 4],
@@ -689,9 +720,10 @@ impl RdpFrame {
 
         let fb_w = rdp.color_image.width.max(1);
         let fb_h = self.video_cfg.vi_height.max(1);
+        let color_dram_addr = rdp.color_image.dram_addr & RDRAM_ADDR_MASK;
         let rt_id = self
             .rtt_tracker
-            .resolve_target(rdp.color_image.dram_addr, fb_w, fb_h);
+            .resolve_target(color_dram_addr, fb_w, fb_h);
 
         let mut virtual_rtt_bind = None;
         let mut texture_hash = None;
@@ -761,6 +793,7 @@ impl RdpFrame {
         // Coalesce consecutive batches with identical pipeline/uniform/texture/scissor/RT state.
         if let Some(last) = self.batches.last_mut() {
             if last.render_target_id == rt_id
+                && last.color_dram_addr == color_dram_addr
                 && last.scissor == scissor
                 && last.uniform_slot0 == uniform
                 && last.texture_hash == texture_hash
@@ -773,6 +806,7 @@ impl RdpFrame {
 
         self.batches.push(RdpDrawBatch {
             render_target_id: rt_id,
+            color_dram_addr,
             first_index: first_idx,
             index_count: local_indices.len() as u32,
             scissor,
@@ -792,6 +826,7 @@ pub struct Wgp1Emitter {
     scratch_vtx: Vec<u8>,
     scratch_idx: Vec<u8>,
     scratch_slot4: Vec<u8>,
+    scratch_slot5: Vec<u8>,
 }
 
 impl Wgp1Emitter {
@@ -800,6 +835,7 @@ impl Wgp1Emitter {
             scratch_vtx: Vec::with_capacity(1024 * SHADER_N64_RDP_VERTEX_STRIDE as usize),
             scratch_idx: Vec::with_capacity(2048 * 2),
             scratch_slot4: Vec::with_capacity(1024),
+            scratch_slot5: Vec::with_capacity(TMEM_BYTES * 4),
         }
     }
 
@@ -811,13 +847,28 @@ impl Wgp1Emitter {
         out: &mut Vec<u8>,
     ) -> N64ComputeLleHeader {
         let scale = clamp_internal_scale(cfg.internal_scale) as u32;
+        let zb_origin = if rdp.z_image_addr != 0 {
+            rdp.z_image_addr
+        } else {
+            rdp.frame_z_image_addr
+        };
+        let color_img = if zb_origin != 0 && rdp.color_image.dram_addr == zb_origin {
+            rdp.frame_non_z_color_image
+                .filter(|c| c.dram_addr != zb_origin)
+                .unwrap_or(rdp.color_image)
+        } else {
+            rdp.color_image
+        };
         let flags = (scale & compute_header_flags::SCALE_MASK)
-            | (if rdp.tmem_dirty {
+            | (if rdp.tmem_dirty || !rdp.tmem_snapshots.is_empty() {
                 compute_header_flags::TMEM_DIRTY
             } else {
                 0
             })
-            | (if rdp.other_modes.z_compare_en() || rdp.other_modes.z_update_en() {
+            | (if rdp.frame_used_zbuf
+                || rdp.other_modes.z_compare_en()
+                || rdp.other_modes.z_update_en()
+            {
                 compute_header_flags::ZBUF_ENABLE
             } else {
                 0
@@ -825,11 +876,11 @@ impl Wgp1Emitter {
         let header = N64ComputeLleHeader {
             magic: N64_COMPUTE_LLE_MAGIC,
             cmd_count: rdp.recorded_cmds.len() as u32,
-            fb_width: rdp.color_image.width as u32,
+            fb_width: color_img.width as u32,
             fb_height: cfg.vi_height.max(1) as u32,
-            fb_origin: rdp.color_image.dram_addr,
-            fb_format_size: rdp.color_image.format_size_code(),
-            zb_origin: rdp.z_image_addr,
+            fb_origin: color_img.dram_addr,
+            fb_format_size: color_img.format_size_code(),
+            zb_origin,
             flags,
         };
         out.clear();
@@ -842,6 +893,21 @@ impl Wgp1Emitter {
             out.extend_from_slice(&lo.to_le_bytes());
         }
         header
+    }
+
+    /// Concatenates all unique `4096`-byte TMEM snapshots captured during the frame into `out`
+    /// (`K × 4096` bytes; if `K == 0`, emits 1 snapshot of current `rdp.tmem.data` = `4096` B
+    /// for 100% backward compatibility).
+    fn encode_tmem_snapshots(rdp: &Rdp, out: &mut Vec<u8>) {
+        out.clear();
+        if rdp.tmem_snapshots.is_empty() {
+            out.extend_from_slice(&rdp.tmem.data[..TMEM_BYTES]);
+        } else {
+            out.reserve(rdp.tmem_snapshots.len() * TMEM_BYTES);
+            for snap in &rdp.tmem_snapshots {
+                out.extend_from_slice(&snap[..TMEM_BYTES]);
+            }
+        }
     }
 
     /// Emits the complete dual-mode `WGP1` frame command stream into `out`.
@@ -862,6 +928,45 @@ impl Wgp1Emitter {
         let has_hle = !frame.is_empty();
         if !has_lle && !has_hle {
             return;
+        }
+
+        // Resolve true end-of-frame primary framebuffer address so frames where `VI_ORIGIN`
+        // was `0` (frame 0) or pointed at the previous frontbuffer (double-buffering) still
+        // render directly to primary target `render_target_id = 0` instead of offscreen RTT `1`.
+        if has_hle {
+            let zb_addr = if rdp.z_image_addr != 0 {
+                rdp.z_image_addr
+            } else {
+                rdp.frame_z_image_addr
+            };
+            let configured_primary = frame.rtt_tracker.primary_fb_addr;
+            let effective_primary = if configured_primary != 0
+                && frame
+                    .batches
+                    .iter()
+                    .any(|b| b.color_dram_addr == configured_primary)
+            {
+                Some(configured_primary)
+            } else {
+                frame
+                    .batches
+                    .iter()
+                    .rev()
+                    .find(|b| zb_addr == 0 || b.color_dram_addr != zb_addr)
+                    .or_else(|| frame.batches.last())
+                    .map(|b| b.color_dram_addr)
+            };
+            if let Some(primary_addr) = effective_primary {
+                let deactivated_id = frame.rtt_tracker.deactivate_addr(primary_addr);
+                for batch in &mut frame.batches {
+                    if batch.color_dram_addr == primary_addr {
+                        batch.render_target_id = 0;
+                    }
+                    if deactivated_id.is_some() && batch.virtual_rtt_bind == deactivated_id {
+                        batch.virtual_rtt_bind = None;
+                    }
+                }
+            }
         }
 
         // Register all staged HLE textures into the deterministic session cache.
@@ -915,10 +1020,9 @@ impl Wgp1Emitter {
             out.push_set_uniforms(0, &slot0);
             Self::encode_compute_lle_payload(rdp, cfg, &mut self.scratch_slot4);
             out.push_set_uniforms(N64_COMPUTE_LLE_UNIFORM_SLOT, &self.scratch_slot4);
-            if rdp.tmem_dirty {
-                out.push_set_uniforms(N64_COMPUTE_TMEM_UNIFORM_SLOT, &rdp.tmem.data[..TMEM_BYTES]);
-                rdp.tmem_dirty = false;
-            }
+            Self::encode_tmem_snapshots(rdp, &mut self.scratch_slot5);
+            out.push_set_uniforms(N64_COMPUTE_TMEM_UNIFORM_SLOT, &self.scratch_slot5);
+            rdp.tmem_dirty = false;
             out.push_end_pass();
             return;
         }
@@ -950,21 +1054,20 @@ impl Wgp1Emitter {
                 }
             }
 
+            let pass_fb_w = N64UniformSlot0::from_le_bytes(&frame.batches[bi].uniform_slot0)
+                .map(|u| u.vi_flags[0].max(1.0))
+                .unwrap_or(fb_w);
             out.push_begin_pass(rt_id, 0, 0xFF00_0000, 1.0);
             out.push_bind_pipeline(pipeline, bind_flags);
-            out.push_set_viewport(0.0, 0.0, fb_w, fb_h, 0.0, 1.0);
+            out.push_set_viewport(0.0, 0.0, pass_fb_w, fb_h, 0.0, 1.0);
 
             // Emit Compute LLE payload once per frame (slots 4 and 5).
             if !emitted_compute_payload && has_lle {
                 Self::encode_compute_lle_payload(rdp, cfg, &mut self.scratch_slot4);
                 out.push_set_uniforms(N64_COMPUTE_LLE_UNIFORM_SLOT, &self.scratch_slot4);
-                if rdp.tmem_dirty {
-                    out.push_set_uniforms(
-                        N64_COMPUTE_TMEM_UNIFORM_SLOT,
-                        &rdp.tmem.data[..TMEM_BYTES],
-                    );
-                    rdp.tmem_dirty = false;
-                }
+                Self::encode_tmem_snapshots(rdp, &mut self.scratch_slot5);
+                out.push_set_uniforms(N64_COMPUTE_TMEM_UNIFORM_SLOT, &self.scratch_slot5);
+                rdp.tmem_dirty = false;
                 emitted_compute_payload = true;
             }
 

@@ -2,6 +2,7 @@
 //! Complete Nintendo 64 RSP Scalar MIPS subset + COP0 SP/DP bridge + COP2 `MFC2`/`MTC2`/`CFC2`/`CTC2`
 //! + all 12 `LWC2` vector loads and 12 `SWC2` vector stores.
 
+use crate::emitter::RdpFrame;
 use crate::memory::RcpMemory;
 use crate::rdp::Rdp;
 use crate::rsp::{sp_status, Rsp};
@@ -15,6 +16,16 @@ const fn sext7(raw: u32) -> i32 {
 
 /// Executes one 32-bit RSP instruction fetched from `IMEM[pc]` (including delay slot scheduling).
 pub fn step_instruction<M: RcpMemory>(rsp: &mut Rsp, rdp: &mut Rdp, mem: &mut M) {
+    step_instruction_with_frame(rsp, rdp, mem, None);
+}
+
+/// Executes one 32-bit RSP instruction, optionally forwarding COP0 DP writes to an HLE `RdpFrame`.
+pub(crate) fn step_instruction_with_frame<M: RcpMemory>(
+    rsp: &mut Rsp,
+    rdp: &mut Rdp,
+    mem: &mut M,
+    hle_frame: Option<&mut RdpFrame>,
+) {
     let pc = rsp.pc & 0x0FFC;
     let word = rsp.read_imem_u32(pc as usize);
 
@@ -189,7 +200,7 @@ pub fn step_instruction<M: RcpMemory>(rsp: &mut Rsp, rdp: &mut Rdp, mem: &mut M)
             // MTC0
             0x04 => {
                 let val = rsp.gpr[rt];
-                write_cop0(rsp, rdp, mem, rd, val);
+                write_cop0(rsp, rdp, mem, rd, val, hle_frame);
             }
             _ => {}
         },
@@ -308,7 +319,14 @@ fn read_cop0(rsp: &mut Rsp, rdp: &Rdp, reg: usize) -> u32 {
 }
 
 /// Writes RSP COP0 register (`0..7` = SP regs, `8..15` = DP regs).
-fn write_cop0<M: RcpMemory>(rsp: &mut Rsp, rdp: &mut Rdp, mem: &mut M, reg: usize, val: u32) {
+fn write_cop0<M: RcpMemory>(
+    rsp: &mut Rsp,
+    rdp: &mut Rdp,
+    mem: &mut M,
+    reg: usize,
+    val: u32,
+    hle_frame: Option<&mut RdpFrame>,
+) {
     match reg & 0xF {
         0 => rsp.write_mem_addr(val),
         1 => rsp.write_dram_addr(val),
@@ -318,9 +336,9 @@ fn write_cop0<M: RcpMemory>(rsp: &mut Rsp, rdp: &mut Rdp, mem: &mut M, reg: usiz
         5 | 6 => {} // read-only
         7 => rsp.write_semaphore(val),
         8 => rdp.write_dp_start(val),
-        9 => rdp.write_dp_end(val, mem, &rsp.dmem),
+        9 => rdp.write_dp_end_with_frame(val, mem, &rsp.dmem, hle_frame),
         10 => {} // DP_CURRENT is read-only
-        11 => rdp.write_dp_status(val, mem, &rsp.dmem),
+        11 => rdp.write_dp_status_with_frame(val, mem, &rsp.dmem, hle_frame),
         12..=15 => {} // read-only counters
         _ => {}
     }

@@ -345,14 +345,14 @@ fn rsp_vu_vch_vcl_clip_and_vrcp_vrsq_precision() {
     assert_eq!(VuState::compute_rcp(0), 0x7FFF_FFFF);
     assert_eq!(VuState::compute_rcp(-32768), 0xFFFF_0000);
 
-    // Double-precision VRSQH + VRSQL on 4.0 (`0x0004_0000`) -> 0.5 / sqrt(4) = 0.25 (`0x0000_3FFF`)
+    // Double-precision VRSQH + VRSQL on 4.0 (`0x0004_0000`) -> `2^31 / sqrt(2^18) = 0x003F_FFE0`
     vu.execute_cop2(enc_vu(2, 10, 2, 12, 0x36)); // VRSQH
     vu.execute_cop2(enc_vu(3, 10, 3, 12, 0x35)); // VRSQL
     vu.execute_cop2(enc_vu(2, 10, 2, 12, 0x36)); // VRSQH (read div_out)
     let rsq_4 = ((vu.v[12][2] as u32) << 16) | (vu.v[12][3] as u32);
-    assert_eq!(rsq_4, 0x0000_3FFF);
-    // 1/sqrt(2.0) in 17.15 = 0.5/sqrt(2) * 65536 = 0x5A82
-    assert_eq!(VuState::compute_rsq(0x0002_0000), 0x0000_5A82);
+    assert_eq!(rsq_4, 0x003F_FFE0);
+    // `2^31 / sqrt(0x0002_0000) = ((0x1_6A09) << 14) >> 8 = 0x005A_8240`
+    assert_eq!(VuState::compute_rsq(0x0002_0000), 0x005A_8240);
 }
 
 #[test]
@@ -903,11 +903,22 @@ fn wgp1_dual_mode_wire_contract_and_determinism() {
                             saw_slot4 = true;
                             let hdr = N64ComputeLleHeader::from_le_bytes(data).unwrap();
                             assert_eq!(hdr.magic, N64_COMPUTE_LLE_MAGIC);
-                            assert_eq!(hdr.cmd_count, 12);
-                            assert_eq!(data.len(), 32 + 12 * 8);
+                            // 10 cmds + 1 locked "TMEM" Nop marker after LOAD_TILE + 2 RTT cmds = 13
+                            assert_eq!(hdr.cmd_count, 13);
+                            assert_eq!(data.len(), 32 + 13 * 8);
                             assert_eq!(hdr.zb_origin, 0xC000);
                             assert_eq!(hdr.flags & compute_header_flags::SCALE_MASK, 2);
                             assert_ne!(hdr.flags & compute_header_flags::TMEM_DIRTY, 0);
+                            // Verify command index 9 (right after LOAD_TILE at index 8) is TMEM(0) marker.
+                            let marker_off = 32 + 9 * 8;
+                            let marker_hi = u32::from_le_bytes(
+                                data[marker_off..marker_off + 4].try_into().unwrap(),
+                            );
+                            let marker_lo = u32::from_le_bytes(
+                                data[marker_off + 4..marker_off + 8].try_into().unwrap(),
+                            );
+                            assert_eq!(marker_hi, N64_TMEM_SELECT_NOP_HI_TAG);
+                            assert_eq!(marker_lo, N64_TMEM_SELECT_NOP_LO_MAGIC);
                         }
                         5 => {
                             saw_slot5 = true;
@@ -1158,12 +1169,24 @@ fn rdp_alpha_compare_blender_bilinear_and_load_block_dxt() {
     // 2. Alpha compare discards prim alpha 0x40 < blend threshold 0x80, then passes 0x80 with 50% translucent blend!
     // OneCycle | force_blend (bit 14) | alpha_compare_en (bit 0) | P=Input(0), A=InputA(0), M=Mem(1), B=1-A(0)
     let om_blend_ac: u64 = (1u64 << 22) | (1u64 << 14) | (1u64 << 0);
-    // Combine: D = Prim (rgb_d = 3, a_d = 3; A=B=Zero(15/7), C=Zero)
-    let comb_prim: u64 = ((15u64 << 20) | (31u64 << 15) | (7u64 << 12) | (7u64 << 9)) << 32
+    // Combine: D = Prim in both cycles (1-cycle mode evaluates Cycle 1: rgb_d1 = 3, a_d1 = 3)
+    let comb_prim: u64 = ((15u64 << 20)
+        | (31u64 << 15)
+        | (7u64 << 12)
+        | (7u64 << 9)
+        | (15u64 << 5)
+        | 31u64)
+        << 32
         | (15u64 << 28)
+        | (15u64 << 24)
+        | (7u64 << 21)
+        | (7u64 << 18)
         | (3u64 << 15)
         | (7u64 << 12)
-        | (3u64 << 9);
+        | (3u64 << 9)
+        | (3u64 << 6)
+        | (7u64 << 3)
+        | 3u64;
 
     let cmds: [u64; 7] = [
         ((rdp_cmd::SET_COLOR_IMAGE as u64) << 56) | (3 << 51) | (15 << 32) | 0x4000,
@@ -1330,12 +1353,24 @@ fn rdp_tex_triangle_flip_rect_and_bind_virtual_rtt() {
 
     // 2. Test TextureTriangle in 1-Cycle mode (Combiner = Tex0) into offscreen RTT 0x8000,
     // then bind 0x8000 as TextureImage and draw onto primary FB 0x4000 to verify BindVirtualRtt!
-    // Combiner D = Tex0 (1)
-    let comb_tex0: u64 = ((15u64 << 20) | (31u64 << 15) | (7u64 << 12) | (7u64 << 9)) << 32
+    // Combiner D = Tex0 (1), Alpha D = 1 (6) in both cycles (1-cycle mode evaluates Cycle 1)
+    let comb_tex0: u64 = ((15u64 << 20)
+        | (31u64 << 15)
+        | (7u64 << 12)
+        | (7u64 << 9)
+        | (15u64 << 5)
+        | 31u64)
+        << 32
         | (15u64 << 28)
+        | (15u64 << 24)
+        | (7u64 << 21)
+        | (7u64 << 18)
         | (1u64 << 15)
         | (7u64 << 12)
-        | (6u64 << 9);
+        | (6u64 << 9)
+        | (1u64 << 6)
+        | (7u64 << 3)
+        | 6u64;
     let mut tex_tri = [0u64; 12];
     tex_tri[0] = ((rdp_cmd::TEXTURE_TRIANGLE as u64) << 56)
         | (1u64 << 55) // lft=1
@@ -1458,4 +1493,441 @@ fn wgp1_upload_texture_flags_match_slot0_tex_flags_parity() {
         tex_upload_flags::TEXTURED | tex_upload_flags::CLAMP_T | tex_upload_flags::MIRROR_S;
     assert_eq!(upload_flags_seen, vec![expected_a, expected_b]);
     assert_eq!(slot0_tex_flags_seen, vec![expected_a, expected_b]);
+}
+
+// ============================================================================
+// 8. Phase 14 Real-ROM QA Regression Tests (All 7 RCP Bugs)
+// ============================================================================
+
+#[test]
+fn rsp_vu_vrsq_exact_shift_and_neg32768_rule() {
+    // Verified against PeterLemon RSPCP2VRCP.N64 expected table:
+    // VRSQ(+17) == 0x1F0B_6000 (lo=0x6000), VRSQ(-18) == 0xE1D4_8FFF (lo=0x8FFF).
+    assert_eq!(VuState::compute_rsq(17), 0x1F0B_6000);
+    assert_eq!(VuState::compute_rsq(-18), 0xE1D4_8FFF);
+    // -32768 must follow RSQ_LUT (not VRCP's 0xFFFF_0000 special-case).
+    assert_ne!(VuState::compute_rsq(-32768), 0xFFFF_0000);
+    assert_eq!(VuState::compute_rsq(-32768), 0xFF4A_FB7F);
+    assert_eq!(VuState::compute_rsq(0), 0x7FFF_FFFF);
+
+    // Execute real VU VRSQ + VRSQH instructions to verify lo/hi halves end-to-end.
+    let mut vu = VuState::new();
+    vu.v[1] = [17u16, (-18i16) as u16, (-32768i16) as u16, 0, 0, 0, 0, 0];
+
+    // VRSQ v2[0], v1[0] (+17) -> lo=0x6000, div_out=0x1F0B
+    vu.execute_cop2(enc_vu(0, 1, 0, 2, 0x34));
+    assert_eq!(vu.v[2][0], 0x6000);
+    vu.execute_cop2(enc_vu(0, 1, 1, 2, 0x36)); // VRSQH reads previous div_out
+    assert_eq!(vu.v[2][1], 0x1F0B);
+
+    // VRSQ v3[0], v1[1] (-18) -> lo=0x8FFF, div_out=0xE1D4
+    vu.execute_cop2(enc_vu(1, 1, 0, 3, 0x34));
+    assert_eq!(vu.v[3][0], 0x8FFF);
+    vu.execute_cop2(enc_vu(1, 1, 1, 3, 0x36)); // VRSQH reads previous div_out
+    assert_eq!(vu.v[3][1], 0xE1D4);
+
+    // VRSQ v4[0], v1[2] (-32768) -> lo=0xFB7F, div_out=0xFF4A
+    vu.execute_cop2(enc_vu(2, 1, 0, 4, 0x34));
+    assert_eq!(vu.v[4][0], 0xFB7F);
+    vu.execute_cop2(enc_vu(2, 1, 1, 4, 0x36));
+    assert_eq!(vu.v[4][1], 0xFF4A);
+}
+
+#[test]
+fn rdp_one_cycle_combiner_evaluates_cycle1_and_lod_frac_defaults_ff() {
+    let mut rcp = Rcp::new();
+    let mut mem = FlatRdram::new(64 * 1024);
+
+    // Pre-fill 16×16 RGBA16 FB at 0x4000 with solid yellow (0xFFC1).
+    for i in 0..(16 * 16) {
+        mem.write_u16_be(0x4000 + (i * 2) as u32, 0xFFC1);
+    }
+
+    // 2×2 RGBA16 texture at 0x1000: bright cyan opaque (0x07FF) on all 4 texels.
+    for i in 0..4u32 {
+        mem.write_u16_be(0x1000 + i * 2, 0x07FF);
+    }
+
+    // PeterLemon's exact 1-cycle SetCombine (0x3C0000C1_0F2001FF):
+    // Cycle 0 is ALL zeros; Cycle 1 RGB = (1 - 0) * TEXEL0 + 0, Alpha = (TEXEL0_A - 0) * LOD_FRAC + 0.
+    // SetOtherModes (0x2F002830_00404040): OneCycle, tex_lod_en = 0, force_blend = 1,
+    // blend = (CLR_IN * A_IN + CLR_MEM * (1 - A_IN)).
+    let cmds: [u64; 9] = [
+        ((rdp_cmd::SET_COLOR_IMAGE as u64) << 56) | (2 << 51) | (15 << 32) | 0x4000,
+        ((rdp_cmd::SET_SCISSOR as u64) << 56) | ((16u64 << 2) << 12) | (16u64 << 2),
+        ((rdp_cmd::SET_TEXTURE_IMAGE as u64) << 56) | (2 << 51) | (1 << 32) | 0x1000,
+        ((rdp_cmd::SET_TILE as u64) << 56) | (2 << 51) | (1 << 41),
+        ((rdp_cmd::LOAD_TILE as u64) << 56) | ((1u64 << 2) << 12) | (1u64 << 2),
+        0x3C00_00C1_0F20_01FF,
+        0x2F00_2830_0040_4040,
+        ((rdp_cmd::TEXTURE_RECTANGLE as u64) << 56)
+            | ((8u64 << 2) << 44)
+            | ((8u64 << 2) << 32)
+            | ((2u64 << 2) << 12)
+            | (2u64 << 2),
+        ((1u64 << 10) << 16) | (1u64 << 10),
+    ];
+    rcp.execute_rdp_commands(&cmds, &mut mem);
+
+    // Because 1-cycle evaluates Cycle 1 AND lod_frac defaults to 0xFF when !tex_lod_en,
+    // pixel (4, 4) inside the rect MUST be bright cyan (0x07FF), NOT yellow background!
+    let inside = Tmem::unpack_rgba16(mem.read_u16_be(0x4000 + (4 * 16 + 4) * 2));
+    assert!(inside[0] <= 16 && inside[1] >= 240 && inside[2] >= 240, "got {inside:?}");
+    // Outside the rect remains yellow (0xFFC1).
+    assert_eq!(mem.read_u16_be(0x4000 + (16 + 1) * 2), 0xFFC1);
+
+    // Verify tex_lod_en == 1 passes lod_frac = 0 (yielding cc.a = 0 -> blends 100% yellow background).
+    let cmds_lod_en: [u64; 3] = [
+        0x2F01_2830_0040_4040, // bit 48 (tex_lod_en) = 1
+        ((rdp_cmd::TEXTURE_RECTANGLE as u64) << 56)
+            | ((14u64 << 2) << 44)
+            | ((14u64 << 2) << 32)
+            | ((10u64 << 2) << 12)
+            | (10u64 << 2),
+        ((1u64 << 10) << 16) | (1u64 << 10),
+    ];
+    rcp.execute_rdp_commands(&cmds_lod_en, &mut mem);
+    let lod_px = Tmem::unpack_rgba16(mem.read_u16_be(0x4000 + (12 * 16 + 12) * 2));
+    assert!(lod_px[0] >= 240 && lod_px[1] >= 240 && lod_px[2] <= 16, "got {lod_px:?}");
+}
+
+#[test]
+fn rdp_one_cycle_blender_force_blend_zero_selects_operand_p() {
+    let mut rcp = Rcp::new();
+    let mut mem = FlatRdram::new(64 * 1024);
+
+    // 16×16 RGBA32 FB at 0x4000, ZImage at 0x8000 (initialized far = 0xFFFC).
+    for i in 0..(16 * 16) {
+        mem.write_u32_be(0x4000 + (i * 4) as u32, 0x1122_33FF);
+        mem.write_u16_be(0x8000 + (i * 2) as u32, 0xFFFC);
+    }
+
+    // 1. Cycle1FillRectangle pattern: SetOtherModes = 0x2F002830_80000000
+    //    (OneCycle, force_blend = 0, blend_m1a_0 = 2 = BLEND_COLOR).
+    let rect_cmds: [u64; 6] = [
+        ((rdp_cmd::SET_COLOR_IMAGE as u64) << 56) | (3 << 51) | (15 << 32) | 0x4000,
+        ((rdp_cmd::SET_Z_IMAGE as u64) << 56) | 0x8000,
+        ((rdp_cmd::SET_SCISSOR as u64) << 56) | ((16u64 << 2) << 12) | (16u64 << 2),
+        0x2F00_2830_8000_0000,
+        ((rdp_cmd::SET_BLEND_COLOR as u64) << 56) | 0xFFFF_00FF, // Yellow
+        ((rdp_cmd::FILL_RECTANGLE as u64) << 56)
+            | ((8u64 << 2) << 44)
+            | ((8u64 << 2) << 32)
+            | ((2u64 << 2) << 12)
+            | (2u64 << 2),
+    ];
+    rcp.execute_rdp_commands(&rect_cmds, &mut mem);
+    assert_eq!(mem.read_u32_be(0x4000 + (4 * 16 + 4) * 4), 0xFFFF_00FF);
+
+    // 2. Cycle1FillZBufferTriangle pattern: SetOtherModes = 0x2F002830_80000070
+    //    (OneCycle, force_blend = 0, blend_m1a_0 = 2 = BLEND_COLOR, image_read_en=1, z_upd=1, z_cmp=1).
+    let make_fill_z_tri = |z18: u64| -> [u64; 6] {
+        let w0 = ((rdp_cmd::FILL_ZBUF_TRIANGLE as u64) << 56)
+            | (1u64 << 55) // lft=1
+            | ((14u64 << 2) << 32)
+            | ((14u64 << 2) << 16)
+            | (2u64 << 2);
+        let w1 = 14u64 << 48;
+        let w2 = 2u64 << 48;
+        let w3 = (2u64 << 48) | 0x0001_0000;
+        let z_raw = (z18 << 13) as u32;
+        [w0, w1, w2, w3, (z_raw as u64) << 32, 0]
+    };
+    let z_setup: [u64; 2] = [
+        0x2F00_2830_8000_0070,
+        ((rdp_cmd::SET_BLEND_COLOR as u64) << 56) | 0xFF00_00FF, // Red (near)
+    ];
+    rcp.execute_rdp_commands(&z_setup, &mut mem);
+    rcp.execute_rdp_commands(&make_fill_z_tri(0x08000), &mut mem);
+    // Overlapping farther green triangle must be rejected by Z-compare.
+    rcp.execute_rdp_commands(
+        &[((rdp_cmd::SET_BLEND_COLOR as u64) << 56) | 0x00FF_00FF],
+        &mut mem,
+    );
+    rcp.execute_rdp_commands(&make_fill_z_tri(0x28000), &mut mem);
+    assert_eq!(mem.read_u32_be(0x4000 + (10 * 16 + 4) * 4), 0xFF00_00FF);
+
+    // 3. Verify m1a_0 = 3 (FOG_COLOR) and m1a_0 = 1 (MEM_RGB) with force_blend = 0.
+    let fog_cmds: [u64; 3] = [
+        0x2F00_2830_C000_0000, // m1a_0 = 3 (FOG_COLOR)
+        ((rdp_cmd::SET_FOG_COLOR as u64) << 56) | 0x1234_56FF,
+        ((rdp_cmd::FILL_RECTANGLE as u64) << 56)
+            | ((15u64 << 2) << 44)
+            | ((15u64 << 2) << 32)
+            | ((12u64 << 2) << 12)
+            | (12u64 << 2),
+    ];
+    rcp.execute_rdp_commands(&fog_cmds, &mut mem);
+    assert_eq!(mem.read_u32_be(0x4000 + (13 * 16 + 13) * 4), 0x1234_56FF);
+
+    // m1a_0 = 1 (MEM_RGB) preserves existing framebuffer color 0x1234_56FF!
+    let mem_cmds: [u64; 2] = [
+        0x2F00_2830_4000_0000, // m1a_0 = 1 (MEM_RGB), force_blend = 0, image_read_en = 0
+        ((rdp_cmd::FILL_RECTANGLE as u64) << 56)
+            | ((15u64 << 2) << 44)
+            | ((15u64 << 2) << 32)
+            | ((12u64 << 2) << 12)
+            | (12u64 << 2),
+    ];
+    rcp.execute_rdp_commands(&mem_cmds, &mut mem);
+    assert_eq!(mem.read_u32_be(0x4000 + (13 * 16 + 13) * 4), 0x1234_56FF);
+}
+
+#[test]
+fn rdp_fill_triangle_supports_cycle_type_fill_striped_and_scissor() {
+    let mut rcp = Rcp::new();
+    let mut mem = FlatRdram::new(64 * 1024);
+    rcp.begin_frame();
+
+    // Striped 16-bit fill color: even x = Red (0xF801), odd x = Green (0x07C1).
+    // Scissor restricts x to [4, 12), y to [4, 14).
+    let setup: [u64; 4] = [
+        ((rdp_cmd::SET_COLOR_IMAGE as u64) << 56) | (2 << 51) | (15 << 32) | 0x4000,
+        ((rdp_cmd::SET_SCISSOR as u64) << 56)
+            | ((4u64 << 2) << 44)
+            | ((4u64 << 2) << 32)
+            | ((12u64 << 2) << 12)
+            | (14u64 << 2),
+        ((rdp_cmd::SET_OTHER_MODES as u64) << 56) | (3u64 << 52), // CycleType::Fill
+        ((rdp_cmd::SET_FILL_COLOR as u64) << 56) | 0xF801_07C1,
+    ];
+    // FillTriangle spanning y=2..15, x=2..(2 + (y-2)) so scissor clips top/left/right edges.
+    let tri: [u64; 4] = [
+        ((rdp_cmd::FILL_TRIANGLE as u64) << 56)
+            | (1u64 << 55) // lft = 1
+            | ((15u64 << 2) << 32)
+            | ((15u64 << 2) << 16)
+            | (2u64 << 2),
+        15u64 << 48,
+        2u64 << 48,
+        (2u64 << 48) | 0x0001_0000,
+    ];
+    rcp.execute_rdp_commands(&setup, &mut mem);
+    rcp.execute_rdp_commands(&tri, &mut mem);
+
+    // Inside both triangle and scissor at y=10 (x span 2..=10, scissored to 4..=10):
+    assert_eq!(mem.read_u16_be(0x4000 + (10 * 16 + 4) * 2), 0xF801); // even x -> hi16 (Red)
+    assert_eq!(mem.read_u16_be(0x4000 + (10 * 16 + 5) * 2), 0x07C1); // odd x -> lo16 (Green)
+    assert_eq!(mem.read_u16_be(0x4000 + (10 * 16 + 6) * 2), 0xF801); // even x -> hi16 (Red)
+    // Clipped by scissor (x=3 < sc_min_x=4, y=3 < sc_min_y=4, y=14 >= sc_max_y=14):
+    assert_eq!(mem.read_u16_be(0x4000 + (10 * 16 + 3) * 2), 0x0000);
+    assert_eq!(mem.read_u16_be(0x4000 + (3 * 16 + 4) * 2), 0x0000);
+    assert_eq!(mem.read_u16_be(0x4000 + (14 * 16 + 6) * 2), 0x0000);
+
+    // Verify HLE frame recorded the FillTriangle using fill_color (Red from hi16), not default white!
+    assert_eq!(rcp.frame.vertices.len(), 3);
+    assert!(rcp.frame.vertices[0].color[0] > 0.95);
+    assert!(rcp.frame.vertices[0].color[1] < 0.05);
+    assert!(rcp.frame.vertices[0].color[2] < 0.05);
+}
+
+#[test]
+fn wgp1_stale_primary_fb_remaps_to_rt0_and_preserves_zbuf_origin() {
+    // Case 1: Frame 0 with stale primary_fb_addr == 0 (VI_ORIGIN not written before draws).
+    let mut rcp = Rcp::new();
+    let mut mem = FlatRdram::new(256 * 1024);
+    rcp.set_primary_fb_addr(0);
+    rcp.begin_frame();
+
+    // Clear Z-buffer at 0x20000, then draw color scene to 0x10000 (SetZImage set mid-frame).
+    let cmds: [u64; 8] = [
+        ((rdp_cmd::SET_Z_IMAGE as u64) << 56) | 0x20000,
+        ((rdp_cmd::SET_COLOR_IMAGE as u64) << 56) | (2 << 51) | (319 << 32) | 0x20000,
+        ((rdp_cmd::SET_OTHER_MODES as u64) << 56) | (3u64 << 52),
+        ((rdp_cmd::SET_FILL_COLOR as u64) << 56) | 0xFFFC_FFFC,
+        ((rdp_cmd::FILL_RECTANGLE as u64) << 56) | ((319u64 << 2) << 44) | ((239u64 << 2) << 32),
+        ((rdp_cmd::SET_COLOR_IMAGE as u64) << 56) | (2 << 51) | (319 << 32) | 0x10000,
+        ((rdp_cmd::SET_FILL_COLOR as u64) << 56) | 0xF801_F801,
+        ((rdp_cmd::FILL_RECTANGLE as u64) << 56) | ((319u64 << 2) << 44) | ((239u64 << 2) << 32),
+    ];
+    rcp.execute_rdp_commands(&cmds, &mut mem);
+
+    let mut buf = GpuCommandBuffer::with_capacity(4096);
+    rcp.emit_gpu_commands(&mut buf, ShaderPipelineId::Present2D);
+
+    let mut pass_rts = Vec::new();
+    let mut saw_z_set_color_image = false;
+    for cmd in buf.iter() {
+        match cmd.opcode {
+            GpuCommandOpcode::BeginPass => {
+                let rt_id = u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap());
+                pass_rts.push(rt_id);
+            }
+            GpuCommandOpcode::SetUniforms => {
+                let slot = u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap());
+                if slot == N64_COMPUTE_LLE_UNIFORM_SLOT {
+                    let data = &cmd.payload[8..];
+                    let hdr = N64ComputeLleHeader::from_le_bytes(data).unwrap();
+                    assert_eq!(hdr.zb_origin, 0x20000);
+                    assert_eq!(hdr.fb_origin, 0x10000);
+                    // Verify SetColorImage(0x20000) is preserved verbatim in "RDP1" payload.
+                    for i in 0..hdr.cmd_count as usize {
+                        let off = N64_COMPUTE_LLE_HEADER_BYTES + i * 8;
+                        let hi = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                        let lo = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+                        if ((hi >> 24) & 0x3F) == rdp_cmd::SET_COLOR_IMAGE as u32
+                            && (lo & RDRAM_ADDR_MASK) == 0x20000
+                        {
+                            saw_z_set_color_image = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Primary framebuffer 0x10000 MUST have been remapped to render_target_id = 0!
+    assert!(pass_rts.contains(&0), "expected primary pass rt_id=0, got {pass_rts:?}");
+    assert!(saw_z_set_color_image, "expected SetColorImage(0x20000) preserved in RDP1");
+
+    // Case 2: Double-buffered frame where primary_fb_addr still points at frontbuffer A (0x10000)
+    // while all non-Z draws target backbuffer B (0x30000).
+    rcp.set_primary_fb_addr(0x10000);
+    rcp.begin_frame();
+    let dbl_cmds: [u64; 3] = [
+        ((rdp_cmd::SET_COLOR_IMAGE as u64) << 56) | (2 << 51) | (319 << 32) | 0x30000,
+        ((rdp_cmd::SET_FILL_COLOR as u64) << 56) | 0x07C1_07C1,
+        ((rdp_cmd::FILL_RECTANGLE as u64) << 56) | ((64u64 << 2) << 44) | ((64u64 << 2) << 32),
+    ];
+    rcp.execute_rdp_commands(&dbl_cmds, &mut mem);
+    rcp.emit_gpu_commands(&mut buf, ShaderPipelineId::Present2D);
+
+    let dbl_rts: Vec<u32> = buf
+        .iter()
+        .filter(|c| c.opcode == GpuCommandOpcode::BeginPass)
+        .map(|c| u32::from_le_bytes(c.payload[0..4].try_into().unwrap()))
+        .collect();
+    assert_eq!(dbl_rts, vec![0]);
+}
+
+#[test]
+fn wgp1_multi_snapshot_tmem_markers_dedup_fallback_and_cap() {
+    let mut rcp = Rcp::new();
+    let mut mem = FlatRdram::new(64 * 1024);
+    rcp.set_primary_fb_addr(0x4000);
+    rcp.begin_frame();
+
+    // Texture A at 0x1000 (Red 0xF801), Texture B at 0x2000 (Blue 0x003F).
+    for i in 0..4u32 {
+        mem.write_u16_be(0x1000 + i * 2, 0xF801);
+        mem.write_u16_be(0x2000 + i * 2, 0x003F);
+    }
+
+    // Load A -> draw -> Load B -> draw -> Load A again (must deduplicate to snap 0!).
+    let cmds: [u64; 19] = [
+        ((rdp_cmd::SET_COLOR_IMAGE as u64) << 56) | (2 << 51) | (31 << 32) | 0x4000,
+        ((rdp_cmd::SET_SCISSOR as u64) << 56) | ((32u64 << 2) << 12) | (32u64 << 2),
+        ((rdp_cmd::SET_OTHER_MODES as u64) << 56) | (2u64 << 52), // Copy mode
+        // Load A (snap 0)
+        ((rdp_cmd::SET_TEXTURE_IMAGE as u64) << 56) | (2 << 51) | (1 << 32) | 0x1000,
+        ((rdp_cmd::SET_TILE as u64) << 56) | (2 << 51) | (1 << 41),
+        ((rdp_cmd::LOAD_TILE as u64) << 56) | ((1u64 << 2) << 12) | (1u64 << 2),
+        ((rdp_cmd::TEXTURE_RECTANGLE as u64) << 56) | ((1u64 << 2) << 44) | ((1u64 << 2) << 32),
+        ((4u64 << 10) << 16) | (1u64 << 10),
+        // Load B (snap 1)
+        ((rdp_cmd::SET_TEXTURE_IMAGE as u64) << 56) | (2 << 51) | (1 << 32) | 0x2000,
+        ((rdp_cmd::SET_TILE as u64) << 56) | (2 << 51) | (1 << 41),
+        ((rdp_cmd::LOAD_TILE as u64) << 56) | ((1u64 << 2) << 12) | (1u64 << 2),
+        ((rdp_cmd::TEXTURE_RECTANGLE as u64) << 56)
+            | ((5u64 << 2) << 44)
+            | ((1u64 << 2) << 32)
+            | ((4u64 << 2) << 12),
+        ((4u64 << 10) << 16) | (1u64 << 10),
+        // Reload A (dedups to snap 0!)
+        ((rdp_cmd::SET_TEXTURE_IMAGE as u64) << 56) | (2 << 51) | (1 << 32) | 0x1000,
+        ((rdp_cmd::SET_TILE as u64) << 56) | (2 << 51) | (1 << 41),
+        ((rdp_cmd::LOAD_TILE as u64) << 56) | ((1u64 << 2) << 12) | (1u64 << 2),
+        ((rdp_cmd::TEXTURE_RECTANGLE as u64) << 56)
+            | ((9u64 << 2) << 44)
+            | ((1u64 << 2) << 32)
+            | ((8u64 << 2) << 12),
+        ((4u64 << 10) << 16) | (1u64 << 10),
+        (rdp_cmd::SYNC_FULL as u64) << 56,
+    ];
+    rcp.execute_rdp_commands(&cmds, &mut mem);
+    assert_eq!(rcp.rdp.tmem_snapshots.len(), 2);
+
+    let mut buf = GpuCommandBuffer::with_capacity(16384);
+    rcp.emit_gpu_commands(&mut buf, ShaderPipelineId::Present2D);
+
+    let mut markers = Vec::new();
+    let mut slot5_bytes = Vec::new();
+    for cmd in buf.iter() {
+        if cmd.opcode == GpuCommandOpcode::SetUniforms {
+            let slot = u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap());
+            let data = &cmd.payload[8..];
+            if slot == N64_COMPUTE_LLE_UNIFORM_SLOT {
+                let hdr = N64ComputeLleHeader::from_le_bytes(data).unwrap();
+                assert_eq!(hdr.cmd_count, 19 + 3);
+                for i in 0..hdr.cmd_count as usize {
+                    let off = N64_COMPUTE_LLE_HEADER_BYTES + i * 8;
+                    let hi = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    let lo = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+                    if (hi >> 16) == (N64_TMEM_SELECT_NOP_HI_TAG >> 16)
+                        && lo == N64_TMEM_SELECT_NOP_LO_MAGIC
+                    {
+                        markers.push(hi & 0xFFFF);
+                    }
+                }
+            } else if slot == N64_COMPUTE_TMEM_UNIFORM_SLOT {
+                slot5_bytes = data.to_vec();
+            }
+        }
+    }
+    assert_eq!(markers, vec![0, 1, 0]);
+    assert_eq!(slot5_bytes.len(), 2 * TMEM_BYTES);
+    // Snapshot 0 starts with Red 0xF801, Snapshot 1 starts with Blue 0x003F.
+    assert_eq!(&slot5_bytes[0..2], &[0xF8, 0x01]);
+    assert_eq!(&slot5_bytes[TMEM_BYTES..TMEM_BYTES + 2], &[0x00, 0x3F]);
+
+    // Backward-compat check: frame with K == 0 snapshots (no Load* cmds) still emits 4096 B Slot 5.
+    rcp.begin_frame();
+    let fill_only: [u64; 3] = [
+        ((rdp_cmd::SET_OTHER_MODES as u64) << 56) | (3u64 << 52),
+        ((rdp_cmd::SET_FILL_COLOR as u64) << 56) | 0xFFFF_FFFF,
+        ((rdp_cmd::FILL_RECTANGLE as u64) << 56) | ((4u64 << 2) << 44) | ((4u64 << 2) << 32),
+    ];
+    rcp.execute_rdp_commands(&fill_only, &mut mem);
+    assert!(rcp.rdp.tmem_snapshots.is_empty());
+    rcp.emit_gpu_commands(&mut buf, ShaderPipelineId::Present2D);
+    let fallback_slot5_len = buf
+        .iter()
+        .find_map(|c| {
+            if c.opcode == GpuCommandOpcode::SetUniforms
+                && u32::from_le_bytes(c.payload[0..4].try_into().unwrap())
+                    == N64_COMPUTE_TMEM_UNIFORM_SLOT
+            {
+                Some(c.payload.len() - 8)
+            } else {
+                None
+            }
+        })
+        .expect("expected Slot 5 even when K == 0");
+    assert_eq!(fallback_slot5_len, TMEM_BYTES);
+
+    // Verify LoadTlut and LoadBlock also emit locked "TMEM" Nop markers immediately after them.
+    rcp.begin_frame();
+    let tlut_and_block: [u64; 6] = [
+        ((rdp_cmd::SET_TEXTURE_IMAGE as u64) << 56) | (2 << 51) | (3 << 32) | 0x1000,
+        ((rdp_cmd::SET_TILE as u64) << 56) | (256u64 << 32) | (1u64 << 24),
+        ((rdp_cmd::LOAD_TLUT as u64) << 56) | (1u64 << 24) | ((3u64 << 2) << 12),
+        ((rdp_cmd::SET_TEXTURE_IMAGE as u64) << 56) | (2 << 51) | (3 << 32) | 0x2000,
+        ((rdp_cmd::SET_TILE as u64) << 56) | (2 << 51) | (1 << 41),
+        ((rdp_cmd::LOAD_BLOCK as u64) << 56) | (3u64 << 12) | 2048u64,
+    ];
+    rcp.execute_rdp_commands(&tlut_and_block, &mut mem);
+    assert_eq!(rcp.rdp.tmem_snapshots.len(), 2);
+    assert_eq!(rcp.rdp.recorded_cmds.len(), 8);
+    assert_eq!(rcp.rdp.recorded_cmds[3], encode_tmem_select_nop(0));
+    assert_eq!(rcp.rdp.recorded_cmds[7], encode_tmem_select_nop(1));
+
+    // Cap check: inserting > 128 unique TMEM states caps at MAX_TMEM_SNAPSHOTS (128).
+    rcp.begin_frame();
+    for i in 0..(MAX_TMEM_SNAPSHOTS + 10) {
+        rcp.rdp.tmem.data[0] = (i & 0xFF) as u8;
+        rcp.rdp.tmem.data[1] = ((i >> 8) & 0xFF) as u8;
+        let idx = rcp.rdp.capture_tmem_snapshot();
+        assert!((idx as usize) < MAX_TMEM_SNAPSHOTS);
+    }
+    assert_eq!(rcp.rdp.tmem_snapshots.len(), MAX_TMEM_SNAPSHOTS);
 }
