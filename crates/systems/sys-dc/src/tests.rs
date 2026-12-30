@@ -1487,3 +1487,118 @@ fn vmu_function_data_clock_bfont_ascii_smc_audit_gaps_bba_and_wasm_gdi_mount() {
     let _ = wasm.run_frame(0.5, true).expect("run GDI frame");
     assert!(read_main_ram_u32(wasm.bridge().machine(), smoke_addr::FRAME_COUNTER) >= 1);
 }
+
+#[test]
+fn gaps_pci_bba_stateful_scratchpad_mar_linkchg_and_default_rtc_2000() {
+    use crate::bus::LoopbackNetStub;
+    use wasmulator_sound_aica::{DC_RTC_DEFAULT_SECONDS, DC_RTC_UNIX_EPOCH_OFFSET};
+
+    let mut dc = DcMachine::new();
+
+    // 1. Default AICA RTC is `2000-01-01 00:00:00 UTC` (`year >= 2000`, never < 2000 or 1970 underflow).
+    let rtc_hi = dc.bus_mut().read32(0x0071_0000);
+    let rtc_lo = dc.bus_mut().read32(0x0071_0004);
+    let rtc_secs = (rtc_hi << 16) | (rtc_lo & 0xFFFF);
+    assert_eq!(rtc_secs, DC_RTC_DEFAULT_SECONDS);
+    assert_eq!(rtc_secs, 1_577_836_800);
+    assert_eq!(rtc_secs - DC_RTC_UNIX_EPOCH_OFFSET, 946_684_800);
+
+    // 2. KOS 2.3.0 `gaps_init()` GAPS RAM clear (`0x0184_0000..0x0184_6000`) must NOT alias
+    //    into GAPS PCI bridge / RTL8139C registers at `0x0100_1400..0x0100_17FF`.
+    assert_eq!(
+        dc.bus_mut().read32(0x0100_141C),
+        LoopbackNetStub::GAPS_DEFAULT_VERIFY_ID
+    );
+    dc.bus_mut().write32(0x0184_141C, 0x0000_0000);
+    dc.bus_mut().write8(0x0184_141C, 0x00);
+    dc.bus_mut().write16(0x0184_141E, 0x0000);
+    dc.bus_mut().write32(0x0184_1708, 0xDEAD_BEEF);
+    dc.bus_mut().write32(0x0184_170C, 0xCAFE_BABE);
+    dc.bus_mut().write8(0x0184_1737, 0x00);
+    assert_eq!(dc.bus_mut().read32(0x0100_141C), 0x4147_4553);
+    assert_eq!(dc.bus_mut().read32(0x0100_1708), 0);
+    assert_eq!(dc.bus_mut().read32(0x0100_170C), 0);
+    assert_eq!(dc.bus_mut().read32(0x0184_141C), 0);
+
+    // 3. KOS 2.3.0 `gaps_init()` stateful R/W verify sequence on `0xA100_141C` (`0x0100_141C`).
+    let orig = dc.bus_mut().read32(0x0100_141C);
+    assert_eq!(orig, 0x4147_4553);
+    dc.bus_mut().write32(0x0100_141C, 0x55AA_FF00);
+    assert_eq!(dc.bus_mut().read32(0x0100_141C), 0x55AA_FF00);
+    dc.bus_mut().write32(0x0100_141C, 0xAA55_00FF);
+    assert_eq!(dc.bus_mut().read32(0x0100_141C), 0xAA55_00FF);
+    // Byte and halfword R/W on `0x141C..0x141F` match little-endian lanes.
+    dc.bus_mut().write8(0x0100_141C, 0x11);
+    dc.bus_mut().write16(0x0100_141E, 0x2233);
+    assert_eq!(dc.bus_mut().read32(0x0100_141C), 0x2233_0011);
+    assert_eq!(dc.bus_mut().read8(0x0100_141C), 0x11);
+    assert_eq!(dc.bus_mut().read16(0x0100_141E), 0x2233);
+    dc.bus_mut().write32(0x0100_141C, orig);
+    assert_eq!(dc.bus_mut().read32(0x0100_141C), 0x4147_4553);
+
+    // 4. KOS 2.3.0 `rtl_init()` stateful R/W verify on `RT_MAR0` (`0x1708`) and `RT_MAR4` (`0x170C`).
+    dc.bus_mut().write32(0x0100_1708, 0x55AA_FF00);
+    dc.bus_mut().write32(0x0100_170C, 0xAA55_00FF);
+    assert_eq!(dc.bus_mut().read32(0x0100_1708), 0x55AA_FF00);
+    assert_eq!(dc.bus_mut().read32(0x0100_170C), 0xAA55_00FF);
+    dc.bus_mut().write8(0x0100_1709, 0x77);
+    dc.bus_mut().write16(0x0100_170E, 0x8899);
+    assert_eq!(dc.bus_mut().read32(0x0100_1708), 0x55AA_7700);
+    assert_eq!(dc.bus_mut().read32(0x0100_170C), 0x8899_00FF);
+    dc.bus_mut().write32(0x0100_1708, 0xFFFF_FFFF);
+    dc.bus_mut().write32(0x0100_170C, 0xFFFF_FFFF);
+    assert_eq!(dc.bus_mut().read32(0x0100_1708), 0xFFFF_FFFF);
+    assert_eq!(dc.bus_mut().read32(0x0100_170C), 0xFFFF_FFFF);
+
+    // 5. MII BMCR reset / restart auto-negotiation (`0x1762 = 0x9200`) signals `RT_INT_LINKCHG`
+    //    (`0x0020`) into `RT_INTRSTATUS` (`0x173E`) and Holly `SB_ISTEXT` `EXPANSION`, then clears
+    //    cleanly on W1C acknowledge.
+    dc.bus_mut().write16(0x0100_173E, 0xFFFF);
+    dc.bus_mut().write16(0x0100_173C, 0xC07F);
+    assert_eq!(dc.bus_mut().holly.istext & istext::EXPANSION, 0);
+    dc.bus_mut().write16(0x0100_1762, 0x9200);
+    assert_eq!(dc.bus_mut().read16(0x0100_173E) & 0x0020, 0x0020);
+    assert_ne!(dc.bus_mut().holly.istext & istext::EXPANSION, 0);
+    assert_ne!(dc.bus_mut().read16(0x0100_1764) & 0x0004, 0); // BMSR link up
+    dc.bus_mut().write16(0x0100_173E, 0x0020);
+    assert_eq!(dc.bus_mut().read16(0x0100_173E) & 0x0020, 0);
+    assert_eq!(dc.bus_mut().holly.istext & istext::EXPANSION, 0);
+
+    // 6. Serde default compatibility for legacy JSON snapshots missing `gaps_141c`/`mar`,
+    //    plus WMLT SaveState preservation and `reset()` restoration.
+    let legacy_json = r#"{
+        "mac": [0, 208, 241, 0, 0, 1],
+        "cmd_reg": 12,
+        "irq_mask": 0,
+        "irq_status": 0,
+        "loopback_fifo": [],
+        "tx_packets": 0,
+        "rx_packets": 0
+    }"#;
+    let parsed: LoopbackNetStub =
+        serde_json::from_str(legacy_json).expect("deserialize legacy LoopbackNetStub JSON");
+    assert_eq!(parsed.gaps_141c, 0x4147_4553);
+    assert_eq!(parsed.mar, [0, 0]);
+
+    dc.bus_mut().write32(0x0100_141C, 0x1234_5678);
+    dc.bus_mut().write32(0x0100_1708, 0xCAFE_F00D);
+    dc.bus_mut().write32(0x0100_170C, 0xBEEF_1234);
+    let saved = save_machine_state(&dc, DC_SCHEMA_VERSION, true).expect("save WMLT");
+    let mut restored = DcMachine::new();
+    load_machine_state(
+        &mut restored,
+        &saved,
+        DC_SCHEMA_VERSION,
+        SchemaPolicy::StrictExact,
+        true,
+    )
+    .expect("load WMLT");
+    assert_eq!(restored.bus_mut().read32(0x0100_141C), 0x1234_5678);
+    assert_eq!(restored.bus_mut().read32(0x0100_1708), 0xCAFE_F00D);
+    assert_eq!(restored.bus_mut().read32(0x0100_170C), 0xBEEF_1234);
+
+    restored.bus_mut().net_stub.reset();
+    assert_eq!(restored.bus_mut().read32(0x0100_141C), 0x4147_4553);
+    assert_eq!(restored.bus_mut().read32(0x0100_1708), 0);
+    assert_eq!(restored.bus_mut().read32(0x0100_170C), 0);
+}

@@ -1093,7 +1093,11 @@ fn rtc_write_enable_manual_and_sample_based_increment() {
         .seconds
         .checked_sub(DC_RTC_UNIX_EPOCH_OFFSET)
         .expect("default RTC must be >= 1970 Unix epoch");
-    assert_eq!(unix_secs, 912_124_800); // 1998-11-27 00:00:00 UTC (Dreamcast launch)
+    assert_eq!(unix_secs, 946_684_800); // 2000-01-01 00:00:00 UTC (year >= 2000)
+    assert_eq!(
+        DC_RTC_DEFAULT_SECONDS,
+        DC_RTC_UNIX_EPOCH_OFFSET + 946_684_800
+    );
 
     // Write-protected by default (`RTC_CTRL = 0`)
     assert_eq!(aica.sh4_read_u32(reg::RTC_CTRL), 0);

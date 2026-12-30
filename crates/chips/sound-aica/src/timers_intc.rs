@@ -370,11 +370,12 @@ impl AicaIntc {
 /// Seconds between Dreamcast RTC epoch (`1950-01-01 00:00:00 UTC`) and Unix epoch (`1970-01-01`).
 pub const DC_RTC_UNIX_EPOCH_OFFSET: u32 = 631_152_000;
 
-/// Default Dreamcast RTC second counter (`1998-11-27 00:00:00 UTC`, Sega Dreamcast launch date:
-/// `1_543_276_800` seconds since `1950-01-01`, Unix timestamp `912_124_800`).
+/// Default Dreamcast RTC second counter (`2000-01-01 00:00:00 UTC`:
+/// `1_577_836_800` seconds since `1950-01-01`, Unix timestamp `946_684_800`).
 ///
-/// Always `>= DC_RTC_UNIX_EPOCH_OFFSET` so KOS `rtc_unix_secs()` never underflows to `2086-02-06`.
-pub const DC_RTC_DEFAULT_SECONDS: u32 = 1_543_276_800;
+/// Always `>= DC_RTC_UNIX_EPOCH_OFFSET` with `year >= 2000` so KOS `rtc_unix_secs()` never
+/// underflows to `2086-02-06` and hardware self-tests checking `year >= 2000` pass.
+pub const DC_RTC_DEFAULT_SECONDS: u32 = 1_577_836_800;
 
 /// Sega Dreamcast AICA Real-Time Clock (`0x0071_0000..=0x0071_000F`).
 ///
@@ -399,7 +400,7 @@ impl Default for AicaRtc {
 }
 
 impl AicaRtc {
-    /// Construct an RTC initialized to [`DC_RTC_DEFAULT_SECONDS`] (`1998-11-27 00:00:00 UTC`)
+    /// Construct an RTC initialized to [`DC_RTC_DEFAULT_SECONDS`] (`2000-01-01 00:00:00 UTC`)
     /// with write protection enabled.
     #[inline]
     pub const fn new() -> Self {

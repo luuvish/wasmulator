@@ -202,6 +202,10 @@ impl HollyRegs {
     }
 }
 
+fn default_gaps_141c() -> u32 {
+    LoopbackNetStub::GAPS_DEFAULT_VERIFY_ID
+}
+
 /// Clean-room Local Loopback Dreamcast Modem / Broadband Adapter (BBA / RTL8139C) stub at
 /// `0x0060_0000..=0x006F_FFFF` (**zero host network sockets**).
 ///
@@ -216,6 +220,12 @@ pub struct LoopbackNetStub {
     pub loopback_fifo: Vec<u8>,
     pub tx_packets: u32,
     pub rx_packets: u32,
+    /// GAPS PCI controller verify / scratchpad register (`0x0100_141C`, default `0x4147_4553` `"SEGA"`).
+    #[serde(default = "default_gaps_141c")]
+    pub gaps_141c: u32,
+    /// RTL8139C multicast address filter registers (`RT_MAR0` `0x0100_1708`, `RT_MAR4` `0x0100_170C`).
+    #[serde(default)]
+    pub mar: [u32; 2],
 }
 
 impl Default for LoopbackNetStub {
@@ -226,6 +236,8 @@ impl Default for LoopbackNetStub {
 
 impl LoopbackNetStub {
     pub const MAX_LOOPBACK_BYTES: usize = 2048;
+    /// Default GAPS PCI controller verify ID (`"SEGA"` little-endian, checked by KOS `gaps_init`).
+    pub const GAPS_DEFAULT_VERIFY_ID: u32 = 0x4147_4553;
 
     pub fn new() -> Self {
         Self {
@@ -236,6 +248,8 @@ impl LoopbackNetStub {
             loopback_fifo: Vec::new(),
             tx_packets: 0,
             rx_packets: 0,
+            gaps_141c: Self::GAPS_DEFAULT_VERIFY_ID,
+            mar: [0; 2],
         }
     }
 
@@ -310,7 +324,13 @@ impl LoopbackNetStub {
 
     /// Reads an 8-bit register from the Dreamcast GAPS PCI / RTL8139C loopback BBA aperture
     /// (`0x0100_0000..=0x01FF_FFFF`, zero host sockets).
+    ///
+    /// GAPS bridge / PCI config / RTL8139C registers live in `0x0100_1400..=0x0100_17FF`;
+    /// GAPS DMA RAM at `0x0184_0000..=0x0184_7FFF` must NOT alias into register space.
     pub fn read_gaps_u8(&mut self, offset: u32) -> u8 {
+        if (offset & 0x00FF_0000) != 0 {
+            return 0;
+        }
         let reg = offset & 0xFFFF;
         if (0x1400..0x1410).contains(&reg) {
             return Self::GAPS_BRIDGE_ID[(reg - 0x1400) as usize];
@@ -329,6 +349,9 @@ impl LoopbackNetStub {
 
     /// Reads a 16-bit register from the GAPS PCI / RTL8139C loopback BBA aperture.
     pub fn read_gaps_u16(&mut self, offset: u32) -> u16 {
+        if (offset & 0x00FF_0000) != 0 {
+            return 0;
+        }
         let reg = offset & 0xFFFE;
         if (0x1400..0x1410).contains(&reg) {
             let i = (reg - 0x1400) as usize;
@@ -349,6 +372,9 @@ impl LoopbackNetStub {
 
     /// Reads a 32-bit register from the GAPS PCI / RTL8139C loopback BBA aperture.
     pub fn read_gaps_u32(&mut self, offset: u32) -> u32 {
+        if (offset & 0x00FF_0000) != 0 {
+            return 0;
+        }
         let reg = offset & 0xFFFC;
         if (0x1400..0x1410).contains(&reg) {
             let i = (reg - 0x1400) as usize;
@@ -362,13 +388,16 @@ impl LoopbackNetStub {
         match reg {
             // GAPS bridge ready status (`bit 0 = 1`)
             0x1418 => 0x0000_0001,
-            // GAPS PCI controller verify ID (`0x4147_4553`, checked by KOS `gaps_init`)
-            0x141C => 0x4147_4553,
+            // GAPS PCI controller verify / scratchpad (`0x4147_4553` default, R/W verified by KOS `gaps_init`)
+            0x141C => self.gaps_141c,
             // GAPS PCI Config space: RTL8139C Vendor/Device ID
             0x1600 => 0x8139_10EC,
             // RTL8139C IDR0..IDR5 MAC address
             0x1700 => u32::from_le_bytes([self.mac[0], self.mac[1], self.mac[2], self.mac[3]]),
             0x1704 => u32::from_le_bytes([self.mac[4], self.mac[5], 0, 0]),
+            // RTL8139C multicast address filter (`RT_MAR0` / `RT_MAR4`, R/W verified by KOS `rtl_init`)
+            0x1708 => self.mar[0],
+            0x170C => self.mar[1],
             // RTL8139C TXSTATUS0..3: TX_HOST_OWNS (bit 13) set so TX descriptors never stall
             0x1710 | 0x1714 | 0x1718 | 0x171C => 0x0000_2000,
             // RT_CHIPCMD in byte 3 (`0x1737`)
@@ -389,34 +418,70 @@ impl LoopbackNetStub {
         }
     }
 
+    fn write_u32_byte(dst: &mut u32, offset: u32, val: u8) {
+        let shift = (offset & 3) * 8;
+        *dst = (*dst & !(0xFFu32 << shift)) | (u32::from(val) << shift);
+    }
+
+    fn write_u32_half(dst: &mut u32, offset: u32, val: u16) {
+        let shift = (offset & 2) * 8;
+        *dst = (*dst & !(0xFFFFu32 << shift)) | (u32::from(val) << shift);
+    }
+
     /// Writes an 8-bit register in the GAPS PCI / RTL8139C loopback BBA aperture.
     pub fn write_gaps_u8(&mut self, offset: u32, val: u8) {
-        if (offset & 0xFFFF) == 0x1737 {
-            if (val & 0x10) != 0 {
-                self.loopback_fifo.clear();
+        if (offset & 0x00FF_0000) != 0 {
+            return;
+        }
+        let reg = offset & 0xFFFF;
+        match reg {
+            0x141C..=0x141F => Self::write_u32_byte(&mut self.gaps_141c, offset, val),
+            0x1708..=0x170B => Self::write_u32_byte(&mut self.mar[0], offset, val),
+            0x170C..=0x170F => Self::write_u32_byte(&mut self.mar[1], offset, val),
+            0x1737 => {
+                if (val & 0x10) != 0 {
+                    self.loopback_fifo.clear();
+                }
+                self.cmd_reg = val & !0x10;
             }
-            self.cmd_reg = val & !0x10;
+            _ => {}
         }
     }
 
     /// Writes a 16-bit register in the GAPS PCI / RTL8139C loopback BBA aperture.
     pub fn write_gaps_u16(&mut self, offset: u32, val: u16) {
+        if (offset & 0x00FF_0000) != 0 {
+            return;
+        }
         match offset & 0xFFFE {
+            0x141C | 0x141E => Self::write_u32_half(&mut self.gaps_141c, offset, val),
+            0x1708 | 0x170A => Self::write_u32_half(&mut self.mar[0], offset, val),
+            0x170C | 0x170E => Self::write_u32_half(&mut self.mar[1], offset, val),
             0x173C => self.irq_mask = val,
             0x173E => self.irq_status &= !val,
+            // MII BMCR reset (`0x8000`) or restart auto-negotiation (`0x0200`):
+            // loopback PHY completes negotiation immediately and signals `RT_INT_LINKCHG`.
+            0x1762 if (val & 0x8200) != 0 => self.irq_status |= 0x0020,
             _ => {}
         }
     }
 
     /// Writes a 32-bit register in the GAPS PCI / RTL8139C loopback BBA aperture.
     pub fn write_gaps_u32(&mut self, offset: u32, val: u32) {
+        if (offset & 0x00FF_0000) != 0 {
+            return;
+        }
         match offset & 0xFFFC {
+            0x141C => self.gaps_141c = val,
+            0x1708 => self.mar[0] = val,
+            0x170C => self.mar[1] = val,
             0x1734 => self.write_gaps_u8(0x1737, ((val >> 24) & 0xFF) as u8),
             0x173C => {
                 self.irq_mask = (val & 0xFFFF) as u16;
                 let ack = ((val >> 16) & 0xFFFF) as u16;
                 self.irq_status &= !ack;
             }
+            0x1760 => self.write_gaps_u16(0x1762, ((val >> 16) & 0xFFFF) as u16),
             _ => {}
         }
     }
