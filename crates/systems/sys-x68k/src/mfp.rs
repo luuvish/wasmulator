@@ -111,8 +111,9 @@ impl Default for Mc68901Mfp {
 impl Mc68901Mfp {
     pub const fn new() -> Self {
         Self {
-            // Active-low IRQ lines high (/FMIRQ=1, /CIRQ=1), VDISP=1, HSYNC=1, POWSW=1, EXPON=1, ALARM=1
-            gpip_in: 0xFF,
+            // Active-low IRQ lines high (/FMIRQ=1, /CIRQ=1, /ALARM=1, /EXPON=1),
+            // active-low front power switch ON (/POWSW=0), VDISP=1, HSYNC=1.
+            gpip_in: 0xFB,
             gpip_out: 0x00,
             aer: 0x00,
             ddr: 0x00,

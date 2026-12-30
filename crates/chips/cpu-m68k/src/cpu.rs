@@ -635,7 +635,18 @@ impl<A: M68kArch> CpuM68k<A> {
     ) -> Result<u8, CpuFault> {
         let fc_code = self.data_fc();
         let phys = self.translate_addr(bus, addr, fc_code, false, false)?;
-        Ok(bus.read8(phys))
+        let val = bus.read8(phys);
+        if bus.take_bus_error() {
+            return Err(CpuFault::Bus(BusError {
+                access_addr: addr,
+                fc: fc_code & 7,
+                is_read: true,
+                is_program: false,
+                saved_pc: self.pc.wrapping_add(2),
+                mmusr_flags: 0,
+            }));
+        }
+        Ok(val)
     }
 
     #[inline]
@@ -648,6 +659,16 @@ impl<A: M68kArch> CpuM68k<A> {
         let fc_code = self.data_fc();
         let phys = self.translate_addr(bus, addr, fc_code, true, false)?;
         bus.write8(phys, val);
+        if bus.take_bus_error() {
+            return Err(CpuFault::Bus(BusError {
+                access_addr: addr,
+                fc: fc_code & 7,
+                is_read: false,
+                is_program: false,
+                saved_pc: self.pc.wrapping_add(2),
+                mmusr_flags: 0,
+            }));
+        }
         Ok(())
     }
 
@@ -700,7 +721,18 @@ impl<A: M68kArch> CpuM68k<A> {
         }
         let fc_code = self.data_fc();
         let phys = self.translate_addr(bus, addr, fc_code, false, false)?;
-        Ok(bus.read16(phys))
+        let val = bus.read16(phys);
+        if bus.take_bus_error() {
+            return Err(CpuFault::Bus(BusError {
+                access_addr: addr,
+                fc: fc_code & 7,
+                is_read: true,
+                is_program: false,
+                saved_pc: self.pc.wrapping_add(2),
+                mmusr_flags: 0,
+            }));
+        }
+        Ok(val)
     }
 
     #[inline]
@@ -728,6 +760,16 @@ impl<A: M68kArch> CpuM68k<A> {
         let fc_code = self.data_fc();
         let phys = self.translate_addr(bus, addr, fc_code, true, false)?;
         bus.write16(phys, val);
+        if bus.take_bus_error() {
+            return Err(CpuFault::Bus(BusError {
+                access_addr: addr,
+                fc: fc_code & 7,
+                is_read: false,
+                is_program: false,
+                saved_pc: self.pc.wrapping_add(2),
+                mmusr_flags: 0,
+            }));
+        }
         Ok(())
     }
 
@@ -1246,16 +1288,31 @@ impl<A: M68kArch> CpuM68k<A> {
                     } else {
                         inst_pc
                     };
-                    let c = self.take_fault_68030(
-                        bus,
-                        vectors::BUS_ERROR,
-                        self.sr,
-                        err.access_addr,
-                        err.fc,
-                        err.is_read,
-                        err.is_program,
-                        fault_pc,
-                    );
+                    let c = if A::IS_68030 {
+                        self.take_fault_68030(
+                            bus,
+                            vectors::BUS_ERROR,
+                            self.sr,
+                            err.access_addr,
+                            err.fc,
+                            err.is_read,
+                            err.is_program,
+                            fault_pc,
+                        )
+                    } else {
+                        self.take_group0_exception(
+                            bus,
+                            vectors::BUS_ERROR,
+                            self.sr,
+                            AddressError {
+                                access_addr: err.access_addr,
+                                is_read: err.is_read,
+                                is_program: err.is_program,
+                                not_instruction: false,
+                                saved_pc: fault_pc,
+                            },
+                        )
+                    };
                     (c, true, false)
                 }
             };

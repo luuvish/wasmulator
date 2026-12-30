@@ -687,6 +687,24 @@ test("WasmHybridCore('x68k') forwards all X68k WASM exports & syncs native rewin
   // Mounting HDD0 does NOT cache full image in writable floppy map
   core.mountMedia(X68K_MEDIA_SLOT.HDD0, "hdd.hdf", new Uint8Array(64), 64, true);
   assert.deepEqual(core.consumeDirtyMediaSlots(), []);
+
+  // When Rust WASM x68k_cow_stats_json omits hdd_name, WasmHybridCore supplies mounted HDD0 filename
+  const noNameBridge = makeBaseX68kBridge({
+    x68k_cow_stats_json: () =>
+      JSON.stringify({
+        mounted: true,
+        block_size_bytes: 4096,
+        base_byte_length: 4 * 1024 * 1024,
+        dirty_block_count: 1,
+        overlay_bytes: 4096,
+        dirty: true,
+      }),
+  });
+  const coreNoName = new WasmHybridCore("x68k", memory, noNameBridge);
+  coreNoName.mountMedia(X68K_MEDIA_SLOT.HDD0, "workdisk.hdf", new Uint8Array(64), 64, true);
+  assert.equal(coreNoName.getX68kCowStats().hddName, "workdisk.hdf");
+  coreNoName.ejectMedia(X68K_MEDIA_SLOT.HDD0);
+  assert.equal(coreNoName.getX68kCowStats().hddName, null);
 });
 
 test("Dual .xdf/.dim FDD hot-swap, slot routing, debounced OPFS persistence & boot-vs-hotswap policy", async () => {

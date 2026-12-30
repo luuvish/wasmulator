@@ -29,8 +29,8 @@ pub const TVRAM_PLANE_BYTES: usize = 128 * 1024;
 pub const CYNTHIA_RAM_BYTES: usize = 32 * 1024;
 /// Number of hardware Cynthia sprites (`128`).
 pub const CYNTHIA_SPRITE_COUNT: usize = 128;
-/// Authentic per-scanline Cynthia sprite limit (`16`).
-pub const CYNTHIA_HW_SPRITE_LIMIT: usize = 16;
+/// Authentic per-scanline Cynthia sprite limit (`32`).
+pub const CYNTHIA_HW_SPRITE_LIMIT: usize = 32;
 
 /// Converts a Sharp X68000 16-bit `GRB555I` color (`GGGG_GRRR_RRBB_BBBI`) into packed RGBA8888
 /// (`[r, g, b, 255]`, returned as `u32` little-endian `0xFF_BB_GG_RR` for fast bulk copy).
@@ -335,8 +335,18 @@ impl X68kVideo {
         };
 
         let interlaced = v_mode == 2;
+        let scan_doubled = is_31k && v_mode == 0;
         let height = if interlaced {
             512
+        } else if scan_doubled {
+            // 31.5 kHz 256-line scan-doubled mode: CRTC emits 2 raster lines per logical row.
+            if (400..=528).contains(&raw_h) {
+                (raw_h / 2).clamp(200, 256)
+            } else if (200..=288).contains(&raw_h) {
+                raw_h.min(256)
+            } else {
+                256
+            }
         } else if (200..=512).contains(&raw_h) {
             if !is_31k && v_mode == 0 && raw_h <= 288 {
                 256
@@ -354,17 +364,35 @@ impl X68kVideo {
         };
 
         self.active_width = width.clamp(256, X68K_DISPLAY_MAX_WIDTH);
-        self.active_height = height.clamp(256, X68K_DISPLAY_MAX_HEIGHT);
+        self.active_height = height.clamp(200, X68K_DISPLAY_MAX_HEIGHT);
         self.interlaced = interlaced;
     }
 
-    /// Returns total raster lines per frame (`V-Total + 1`, clamped to sane CRT bounds `262..=600`).
+    /// Returns `true` when CRTC `R20` configures 31.5 kHz 256-line vertical scan-doubling
+    /// (two hardware raster scanlines per logical output row).
+    #[inline]
+    pub const fn is_vertical_scan_doubled(&self) -> bool {
+        let r20 = self.crtc_regs[20];
+        (r20 & 0x0010) != 0 && ((r20 >> 2) & 0x03) == 0
+    }
+
+    /// Returns the number of visible hardware raster lines (`active_height * 2` when scan-doubled).
+    #[inline]
+    pub const fn vdisp_raster_lines(&self) -> u16 {
+        if self.is_vertical_scan_doubled() {
+            self.active_height.saturating_mul(2)
+        } else {
+            self.active_height
+        }
+    }
+
+    /// Returns total raster lines per frame (`V-Total + 1`, clamped to sane CRT bounds `262..=625`).
     #[inline]
     pub fn total_scanlines(&self) -> u16 {
         let r04 = self.crtc_regs[4].saturating_add(1);
         if (260..=625).contains(&r04) {
             r04
-        } else if self.active_height <= 256 {
+        } else if self.active_height <= 256 && !self.is_vertical_scan_doubled() {
             262
         } else {
             568
@@ -375,11 +403,12 @@ impl X68kVideo {
     #[inline]
     pub fn vdisp_start(&self) -> u16 {
         let total = self.total_scanlines();
+        let vis = self.vdisp_raster_lines();
         let start = self.crtc_regs[6];
-        if start < total && total - start >= self.active_height {
+        if start < total && total - start >= vis {
             start
         } else {
-            total.saturating_sub(self.active_height) / 2
+            total.saturating_sub(vis) / 2
         }
     }
 
@@ -912,8 +941,9 @@ impl X68kVideo {
 
         // Sort the 3 layers from back (lowest priority / highest prio value) to front.
         // Layer IDs: 0 = GR, 1 = TX, 2 = SP.
-        let mut order = [(gr_prio, 0u8), (tx_prio, 1u8), (sp_prio, 2u8)];
-        // Stable descending sort by prio (back-to-front); ties break GR < TX < SP (SP on top).
+        // Hardware Vicon R1 tie-breaking precedence (front-to-back): TX > SP > GR.
+        let mut order = [(gr_prio, 0u8), (sp_prio, 2u8), (tx_prio, 1u8)];
+        // Stable descending sort by prio (back-to-front); equal prio preserves GR < SP < TX (TX on top).
         if order[0].0 < order[1].0 {
             order.swap(0, 1);
         }
@@ -1063,40 +1093,66 @@ impl X68kVideo {
                 }
             }
             1 | 2 => {
-                // 256-color (2 pages: GP0 = low byte, GP1 = high byte)
+                // 256-color (2 pages: GP0 = low byte = Planes 0+1, GP1 = high byte = Planes 2+3).
+                // On Sharp X68000 hardware:
+                // - Page 0 (Planes 0+1) scrolls via CRTC R12/R13 (low nibble) & R14/R15 (high nibble),
+                //   enabled by Vicon R2 bits 1..0 (GR0/GR1) with priority in Vicon R1 bits 1..0.
+                // - Page 1 (Planes 2+3) scrolls via CRTC R16/R17 (low nibble) & R18/R19 (high nibble),
+                //   enabled by Vicon R2 bits 3..2 (GR2/GR3) with priority in Vicon R1 bits 5..4.
                 self.line_gr[..w].fill(0);
                 if half_color {
                     self.line_gr_special[..w].fill(0);
                 }
                 let gp0_prio = (self.vicon_r1 & 0x03) as u8;
-                let gp1_prio = ((self.vicon_r1 >> 2) & 0x03) as u8;
+                let gp1_prio = ((self.vicon_r1 >> 4) & 0x03) as u8;
                 let pages = if gp0_prio <= gp1_prio {
                     [1usize, 0usize] // back-to-front
                 } else {
                     [0usize, 1usize]
                 };
                 for p in pages {
-                    if (r2 & (1 << p)) == 0 {
+                    let en_mask = if p == 0 { 0x0003 } else { 0x000C };
+                    if (r2 & en_mask) == 0 {
                         continue;
                     }
-                    let sx = usize::from(self.crtc_regs[12 + p * 2] & 0x1FF);
-                    let sy = (y + usize::from(self.crtc_regs[13 + p * 2] & 0x1FF)) & 0x1FF;
-                    let row_base = sy << 9;
-                    let gvram_row = &self.gvram[row_base..row_base + 512];
+                    let reg_lo = 12 + p * 4;
+                    let sx_lo = usize::from(self.crtc_regs[reg_lo] & 0x1FF);
+                    let sy_lo = (y + usize::from(self.crtc_regs[reg_lo + 1] & 0x1FF)) & 0x1FF;
+                    let sx_hi = usize::from(self.crtc_regs[reg_lo + 2] & 0x1FF);
+                    let sy_hi = (y + usize::from(self.crtc_regs[reg_lo + 3] & 0x1FF)) & 0x1FF;
                     let shift = p * 8;
-                    if sx == 0 && w <= 512 {
-                        for (x, &word) in gvram_row[..w].iter().enumerate() {
-                            let ci = ((word >> shift) & 0xFF) as usize;
-                            if ci != 0 {
-                                self.line_gr[x] = self.gpal_rgba[ci];
-                                if half_color {
-                                    self.line_gr_special[x] = (self.gpal[ci] & 1) as u8;
+                    if sx_lo == sx_hi && sy_lo == sy_hi {
+                        let row_base = sy_lo << 9;
+                        let gvram_row = &self.gvram[row_base..row_base + 512];
+                        if sx_lo == 0 && w <= 512 {
+                            for (x, &word) in gvram_row[..w].iter().enumerate() {
+                                let ci = ((word >> shift) & 0xFF) as usize;
+                                if ci != 0 {
+                                    self.line_gr[x] = self.gpal_rgba[ci];
+                                    if half_color {
+                                        self.line_gr_special[x] = (self.gpal[ci] & 1) as u8;
+                                    }
+                                }
+                            }
+                        } else {
+                            for x in 0..w {
+                                let ci =
+                                    ((gvram_row[(x + sx_lo) & 0x1FF] >> shift) & 0xFF) as usize;
+                                if ci != 0 {
+                                    self.line_gr[x] = self.gpal_rgba[ci];
+                                    if half_color {
+                                        self.line_gr_special[x] = (self.gpal[ci] & 1) as u8;
+                                    }
                                 }
                             }
                         }
                     } else {
+                        let row_lo = &self.gvram[(sy_lo << 9)..(sy_lo << 9) + 512];
+                        let row_hi = &self.gvram[(sy_hi << 9)..(sy_hi << 9) + 512];
                         for x in 0..w {
-                            let ci = ((gvram_row[(x + sx) & 0x1FF] >> shift) & 0xFF) as usize;
+                            let lo = ((row_lo[(x + sx_lo) & 0x1FF] >> shift) & 0x0F) as usize;
+                            let hi = ((row_hi[(x + sx_hi) & 0x1FF] >> (shift + 4)) & 0x0F) as usize;
+                            let ci = lo | (hi << 4);
                             if ci != 0 {
                                 self.line_gr[x] = self.gpal_rgba[ci];
                                 if half_color {

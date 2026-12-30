@@ -1069,9 +1069,30 @@ fn x68030_12mib_savestate_latency_and_stride6_rewind_cap() {
 
 #[test]
 fn regressions_hdd_sram_unit_count_pmmu_cow_rom_cheat_and_live_msp() {
-    // 1) HDD0 SRAM unit count ($ED003A) stays 1 after mount_media(HDD0) and across Hard reset
+    // 1) HDD0 SRAM SASI unit count ($ED005A) stays 1 after mount_media(HDD0) and across Hard reset,
+    //    while display contrast ($ED0028), default text palette ($ED002E..$ED0039), and kbd repeat ($ED003A)
+    //    match authentic Sharp X68000 battery SRAM layout.
     let mut m_hdd = X68kMachine::for_profile(X68kProfile::X68000Xvi);
-    assert_eq!(m_hdd.bus().sram[0x3A], 0);
+    assert_eq!(
+        m_hdd.bus().sram[0x28],
+        0x0F,
+        "SRAM $ED0028 default contrast must be 15"
+    );
+    assert_eq!(
+        m_hdd.bus().sram[0x3A],
+        0x03,
+        "SRAM $ED003A kbd repeat delay must be 3"
+    );
+    assert_eq!(
+        u16::from_be_bytes([m_hdd.bus().sram[0x30], m_hdd.bus().sram[0x31]]),
+        0xF83E,
+        "SRAM $ED0030 default text palette 1 must be non-zero cyan"
+    );
+    assert_eq!(
+        m_hdd.bus().sram[0x5A],
+        0,
+        "SRAM $ED005A SASI Hd-max must start at 0"
+    );
     m_hdd
         .mount_media(
             media_slots::HDD0,
@@ -1079,20 +1100,20 @@ fn regressions_hdd_sram_unit_count_pmmu_cow_rom_cheat_and_live_msp() {
         )
         .expect("mount HDD0");
     assert_eq!(
-        m_hdd.bus().sram[0x3A],
+        m_hdd.bus().sram[0x5A],
         1,
-        "$ED003A must remain 1 after mount_media(HDD0) triggers Hard reset"
+        "$ED005A must remain 1 after mount_media(HDD0) triggers Hard reset"
     );
     m_hdd.reset(ResetKind::Hard);
     assert_eq!(
-        m_hdd.bus().sram[0x3A],
+        m_hdd.bus().sram[0x5A],
         1,
-        "$ED003A must remain 1 across subsequent Hard resets while HDD0 is mounted"
+        "$ED005A must remain 1 across subsequent Hard resets while HDD0 is mounted"
     );
     m_hdd.eject_media(media_slots::HDD0).expect("eject HDD0");
-    assert_eq!(m_hdd.bus().sram[0x3A], 0);
+    assert_eq!(m_hdd.bus().sram[0x5A], 0);
     m_hdd.reset(ResetKind::Hard);
-    assert_eq!(m_hdd.bus().sram[0x3A], 0);
+    assert_eq!(m_hdd.bus().sram[0x5A], 0);
 
     // 2) CoW IPL ROM cheat survives MC68030 PFLUSHA invalidation & invalidation counts strictly once
     let mut m_030 = X68kMachine::for_profile(X68kProfile::X68030);
@@ -1155,5 +1176,459 @@ fn regressions_hdd_sram_unit_count_pmmu_cow_rom_cheat_and_live_msp() {
     assert_eq!(
         msp_val, 0x0008_4320,
         "DebugInspector MSP must reflect live A7 in Master state (SR.S=1 && SR.M=1)"
+    );
+}
+
+#[test]
+fn regressions_hardware_mfp_ioc_fdd_sasi_crtc_vicon_and_berr() {
+    use wasmulator_x68k::IoInterruptController;
+
+    let mut m = X68kMachine::for_profile(X68kProfile::X68000Ace); // 2 MiB RAM
+    m.bus_mut().disable_rom_overlay();
+
+    // 1) MFP POWSW (GPIP bit 2) is active-low ON (0) at power-on; System Port $E8E007 reports kbd connected (bit 3)
+    assert_eq!(
+        m.bus().mfp.read_gpip() & 0x04,
+        0x00,
+        "MFP GPIP bit 2 (POWSW) must be 0 (active-low power ON)"
+    );
+    assert_eq!(
+        m.bus_mut().read8(0x00E8_E007) & 0x08,
+        0x08,
+        "System Port $E8E007 bit 3 must report keyboard connected"
+    );
+
+    // 2) I/O Interrupt Controller ($E9C001): write low nibble 3=HDD,2=FDC,1=FDD,0=PRN -> status 7=FDC,6=FDD,5=PRN,4=HDD
+    let mut ioc = IoInterruptController::new();
+    ioc.vector_base = 0x60;
+    ioc.write_enable(0x06); // Enable FDC (bit 2) + FDD (bit 1)
+    ioc.set_source(IoInterruptController::SRC_FDC, true);
+    assert!(
+        ioc.irq_active(),
+        "FDC IRQ must fire when IOC enable bit 2 (0x04) is set"
+    );
+    assert_eq!(
+        ioc.read_status() & 0x80,
+        0x80,
+        "FDC status must appear in bit 7"
+    );
+    assert_eq!(
+        ioc.acknowledge_irq(),
+        Some(0x60),
+        "FDC IRQ vector must be base + 0"
+    );
+    ioc.set_source(IoInterruptController::SRC_FDC, false);
+    ioc.write_enable(0x08); // Enable HDD (bit 3)
+    ioc.set_source(IoInterruptController::SRC_HDD, true);
+    assert!(
+        ioc.irq_active(),
+        "HDD IRQ must fire when IOC enable bit 3 (0x08) is set"
+    );
+    assert_eq!(
+        ioc.read_status() & 0x10,
+        0x10,
+        "HDD status must appear in bit 4"
+    );
+    assert_eq!(
+        ioc.acknowledge_irq(),
+        Some(0x62),
+        "HDD IRQ vector must be base + 2"
+    );
+
+    // 3) FDD $E94005 option/status port checks mounted status of the drive selected via $E94005 one-hot mask
+    m.mount_media(
+        media_slots::FDD1,
+        Box::new(MemoryBlockStorage::new_writable(vec![0u8; 1_261_568])),
+    )
+    .expect("mount FDD1 only");
+    m.bus_mut().disable_rom_overlay();
+    m.bus_mut().write8(0x00E9_4005, 0x01); // Select FDD0 (unmounted)
+    assert_eq!(
+        m.bus_mut().read8(0x00E9_4005) & 0x80,
+        0x00,
+        "Unmounted FDD0 must read not-inserted"
+    );
+    m.bus_mut().write8(0x00E9_4005, 0x02); // Select FDD1 (mounted)
+    assert_eq!(
+        m.bus_mut().read8(0x00E9_4005) & 0x80,
+        0x80,
+        "Mounted FDD1 must read inserted (0x80)"
+    );
+
+    // 4) Authentic external /BERR on unmapped expansion I/O ($EAFA00) and unpopulated RAM ($200000 on 2 MiB Ace)
+    let _ = m.bus_mut().take_bus_error();
+    let _ = m.bus_mut().read8(0x00EA_FA00);
+    assert!(
+        m.bus_mut().take_bus_error(),
+        "Unmapped expansion $EAFA00 must assert /BERR"
+    );
+    let _ = m.bus_mut().read8(0x0020_0000);
+    assert!(
+        m.bus_mut().take_bus_error(),
+        "Unpopulated RAM above 2 MiB must assert /BERR"
+    );
+    let _ = m.bus_mut().read8(0x0000_1000);
+    assert!(
+        !m.bus_mut().take_bus_error(),
+        "Populated Main RAM must not assert /BERR"
+    );
+
+    // 5) SASI HDD selection protocol ($E96007 -> $E96003) and 10-byte Specify command (0xC2)
+    let hdd_img = vec![0x5Au8; 64 * 1024];
+    m.mount_media(
+        media_slots::HDD0,
+        Box::new(MemoryBlockStorage::new_read_only(hdd_img)),
+    )
+    .expect("mount HDD0");
+    m.bus_mut().disable_rom_overlay();
+    m.bus_mut().write8(0x00E9_6007, 0x01); // Assert /SEL for Target 0
+    assert_eq!(
+        m.bus_mut().read8(0x00E9_6003),
+        0x02,
+        "SASI Selection must set BSY (0x02)"
+    );
+    m.bus_mut().write8(0x00E9_6003, 0x00); // Release /SEL -> Command phase
+    assert_eq!(
+        m.bus_mut().read8(0x00E9_6003),
+        0x0B,
+        "SASI Command phase must set BSY|C/D|REQ (0x0B)"
+    );
+    // Send 6-byte 0xC2 (Specify) CDB followed by 10 parameter bytes -> Status (0x0F) -> MessageIn (0x1F)
+    for b in [0xC2u8, 0x00, 0x00, 0x00, 0x00, 0x00] {
+        m.bus_mut().write8(0x00E9_6001, b);
+    }
+    assert_eq!(
+        m.bus_mut().read8(0x00E9_6003),
+        0x03,
+        "SASI 0xC2 must enter DataOut phase (BSY|REQ)"
+    );
+    for b in 0..10u8 {
+        m.bus_mut().write8(0x00E9_6001, b);
+    }
+    assert_eq!(
+        m.bus_mut().read8(0x00E9_6003),
+        0x0F,
+        "SASI 0xC2 must enter Status phase after 10 param bytes"
+    );
+    assert_eq!(
+        m.bus_mut().read8(0x00E9_6001),
+        0x00,
+        "SASI 0xC2 status must be GOOD (0x00)"
+    );
+    assert_eq!(
+        m.bus_mut().read8(0x00E9_6001),
+        0x00,
+        "SASI 0xC2 message must be Command Complete (0x00)"
+    );
+    assert!(
+        !m.bus().hdd.is_dirty(),
+        "SASI 0xC2 Specify must not mutate HDD sectors"
+    );
+
+    // 6) CRTC 31.5 kHz 256-line scan-doubled vertical geometry (R20=0x0110)
+    m.bus_mut().video.write_crtc16(0x04, 0x0006); // R02 H-Start
+    m.bus_mut().video.write_crtc16(0x06, 0x0026); // R03 H-End -> 256px
+    m.bus_mut().video.write_crtc16(0x0C, 0x0028); // R06 V-Start = 40
+    m.bus_mut().video.write_crtc16(0x0E, 0x0228); // R07 V-End = 552 (512 hardware rasters)
+    m.bus_mut().video.write_crtc16(0x28, 0x0110); // R20: 31.5kHz (bit 4), v_mode=0 (scan-doubled), h_mode=0 (256)
+    assert!(m.bus().video.is_vertical_scan_doubled());
+    assert_eq!(m.bus().video.active_width, 256);
+    assert_eq!(m.bus().video.active_height, 256);
+    assert_eq!(m.bus().video.vdisp_raster_lines(), 512);
+
+    // 7) Vicon R1 ($E82500) equal-priority tie-breaking: SP == TX (0x16E4) -> TX renders ON TOP of SP
+    m.bus_mut().video.write_vicon16(0x202, 0xFFFF); // Text palette 1 = White (I=1 -> 255)
+    m.bus_mut().video.write_vicon16(0x222, 0x07C0); // Sprite/BG palette block 1 color 1 = Red (251,0,0)
+    m.bus_mut().video.write_vicon16(0x500, 0x16E4); // SP=1, TX=1, GR=2 (SP/TX tie!)
+    m.bus_mut().video.write_vicon16(0x600, 0x0060); // SON + TON enabled
+    m.bus_mut().video.write_cynthia16(0x0810, 0x0010); // 8x8 BG tiles
+    m.bus_mut().video.write_cynthia16(0x0808, 0x0201); // DISP + BG0 ON (area 0 = $EBC000)
+                                                       // Fill BG0 PCG 1 (8x8 at offset 32..64) with color index 1 and tile (0,0) with pal=1, pcg=1
+    for off in 32..64usize {
+        m.bus_mut().video.cynthia_ram[off] = 0x11;
+    }
+    m.bus_mut().video.write_cynthia16(0xC000, 0x0101); // Area 0 (0,0) -> pal 1, pcg 1 (Red)
+                                                       // Draw a White Text pixel at (0, 0) on TVRAM plane 0
+    m.bus_mut().video.tvram[0] = 0x80;
+    m.bus_mut().video.render_scanline(0, 15);
+    let px0 = &m.bus().video.framebuffer[0..4];
+    assert_eq!(
+        px0,
+        &[255, 255, 255, 255],
+        "Vicon R1 SP==TX tie (0x16E4) must render Text (white) on top of Cynthia BG/Sprites (red)"
+    );
+    // Adjacent pixel (1, 0) has transparent Text (0), so Red Cynthia BG shows through cleanly
+    let px1 = &m.bus().video.framebuffer[4..8];
+    assert_eq!(
+        px1[0], 251,
+        "Red channel of BG pixel behind transparent text"
+    );
+    assert_eq!(
+        px1[1], 0,
+        "Green channel of BG pixel behind transparent text"
+    );
+}
+
+#[test]
+fn regressions_hle_ipl_iocs_work_area_and_guest_hook_chaining() {
+    // Build a clean-room synthetic 1.2 MiB XDF boot disk whose boot sector ($2000) exercises:
+    // - _BOOTINF ($8E), _ROMVER ($8F), _B_DRVCHK ($4E modes 0 & 8), _B_DRVSNS ($44)
+    // - _DATEBCD ($51) / _DATEBIN ($55), _TIMEBCD ($53) / _TIMEBIN ($57)
+    // - _CRTMOD(10) -> 256x256 + Cynthia sp_res 8x8 BG mode (0x0010)
+    // - _B_PRINT ($21) with 0x1A clear screen & ESC[2;3H cursor positioning
+    // - _B_INTVCS ($80) hooking IOCS $7F (_ONTIME) to return sentinel 0xCAFE_BABE
+    let mut disk = vec![0u8; 1_261_568];
+    let mut code: Vec<u16> = Vec::new();
+    let mut push_w = |w: u16| code.push(w);
+    // 0x2000: MOVEQ #$8E, D0 ; TRAP #15 ; MOVE.L D0, ($00010000).L
+    for w in [0x708E, 0x4E4F, 0x23C0, 0x0001, 0x0000] {
+        push_w(w);
+    }
+    // MOVEQ #$8F, D0 ; TRAP #15 ; MOVE.L D0, ($00010004).L
+    for w in [0x708F, 0x4E4F, 0x23C0, 0x0001, 0x0004] {
+        push_w(w);
+    }
+    // _B_DRVCHK(0x9000, mode=0) -> ($00010008).L
+    for w in [
+        0x323C, 0x9000, 0x7400, 0x704E, 0x4E4F, 0x23C0, 0x0001, 0x0008,
+    ] {
+        push_w(w);
+    }
+    // _B_DRVCHK(0x9000, mode=8) -> ($0001000C).L
+    for w in [
+        0x323C, 0x9000, 0x7408, 0x704E, 0x4E4F, 0x23C0, 0x0001, 0x000C,
+    ] {
+        push_w(w);
+    }
+    // _B_DRVSNS(0x9000) -> ($00010010).L
+    for w in [0x323C, 0x9000, 0x7044, 0x4E4F, 0x23C0, 0x0001, 0x0010] {
+        push_w(w);
+    }
+    // _DATEBCD(1991-05-16 = (11<<9)|(5<<5)|16 = 0x16B0) -> _DATEBIN -> ($00010014).L
+    for w in [
+        0x223C, 0x0000, 0x16B0, 0x7051, 0x4E4F, 0x2200, 0x7055, 0x4E4F, 0x23C0, 0x0001, 0x0014,
+    ] {
+        push_w(w);
+    }
+    // _CRTMOD(10) -> 256x256, sp_res=0x0010
+    for w in [0x720A, 0x7010, 0x4E4F] {
+        push_w(w);
+    }
+    // Hook IOCS $7F via _B_INTVCS(D1=$017F, A1=$00002100) then invoke TRAP #15 ($7F) -> ($00010018).L
+    for w in [0x323C, 0x017F, 0x227C, 0x0000, 0x2100, 0x7080, 0x4E4F] {
+        push_w(w);
+    }
+    for w in [0x707F, 0x4E4F, 0x23C0, 0x0001, 0x0018] {
+        push_w(w);
+    }
+    // Print string at $00002120 ("\x1a\x1b[2;3HOK\0") via _B_PRINT ($21)
+    for w in [0x227C, 0x0000, 0x2120, 0x7021, 0x4E4F] {
+        push_w(w);
+    }
+    // STOP #$2000 ; BRA.S -6
+    for w in [0x4E72, 0x2000, 0x60FA] {
+        push_w(w);
+    }
+
+    for (i, w) in code.iter().enumerate() {
+        let [hi, lo] = w.to_be_bytes();
+        disk[i * 2] = hi;
+        disk[i * 2 + 1] = lo;
+    }
+    // Custom hooked IOCS $7F handler at $2100 (offset 0x100): MOVE.L #$CAFEBABE, D0 ; RTS
+    let hook = [0x203Cu16, 0xCAFE, 0xBABE, 0x4E75];
+    for (i, w) in hook.iter().enumerate() {
+        let [hi, lo] = w.to_be_bytes();
+        disk[0x100 + i * 2] = hi;
+        disk[0x100 + i * 2 + 1] = lo;
+    }
+    // Console ESC + SUB string at $2120 (offset 0x120)
+    let msg = b"\x1a\x1b[2;3HOK\0";
+    disk[0x120..0x120 + msg.len()].copy_from_slice(msg);
+
+    let mut m = X68kMachine::for_profile(X68kProfile::X68000Xvi);
+    m.mount_media(
+        media_slots::FDD0,
+        Box::new(MemoryBlockStorage::new_writable(disk)),
+    )
+    .expect("mount synthetic HLE disk");
+
+    let mut fb = OwnedFramebuffer::new_single(1024, 512);
+    let mut audio = NullAudioSink::new();
+    let neutral = InputFrame::neutral();
+    for _ in 0..4 {
+        let mut ctx = FrameContext::new(&neutral, &mut fb, &mut audio);
+        m.run_frame(&mut ctx).unwrap();
+    }
+
+    let read_u32 = |ram: &[u8], addr: usize| {
+        u32::from_be_bytes([ram[addr], ram[addr + 1], ram[addr + 2], ram[addr + 3]])
+    };
+    let ram = &m.bus().main_ram;
+    assert_eq!(
+        read_u32(ram, 0x10000),
+        0x0000_0090,
+        "_BOOTINF must return $90 for FDD0"
+    );
+    assert_eq!(
+        read_u32(ram, 0x10004),
+        0x1191_0516,
+        "_ROMVER ($8F) must return XVI version"
+    );
+    assert_eq!(
+        read_u32(ram, 0x10008),
+        0x0000_0002,
+        "_B_DRVCHK mode 0 must return 0x02 (inserted)"
+    );
+    assert_eq!(
+        read_u32(ram, 0x1000C),
+        0x0000_0001,
+        "_B_DRVCHK mode 8 must return 0x01 (unchanged)"
+    );
+    assert_eq!(
+        read_u32(ram, 0x10010),
+        0x0000_0020,
+        "_B_DRVSNS must return ST3 READY (0x20)"
+    );
+    assert_eq!(
+        read_u32(ram, 0x10014),
+        0x0000_16B0,
+        "_DATEBCD/_DATEBIN round-trip must match"
+    );
+    assert_eq!(
+        read_u32(ram, 0x10018),
+        0xCAFE_BABE,
+        "_B_INTVCS guest IOCS hook must chain cleanly"
+    );
+
+    // Verify IOCS work area ($000970..$000973 cols-1/rows-1, $0009E6 FDD0 ready) & CRTC/Cynthia mode
+    assert_eq!(
+        u16::from_be_bytes([ram[0x0970], ram[0x0971]]),
+        31,
+        "$0970 cols-1 must be 31 (256px)"
+    );
+    assert_eq!(
+        u16::from_be_bytes([ram[0x0972], ram[0x0973]]),
+        15,
+        "$0972 rows-1 must be 15 (256px)"
+    );
+    assert_eq!(
+        ram[0x09E6], 0x80,
+        "$09E6 FDD0 work area status must be 0x80 (ready)"
+    );
+    assert_eq!(m.bus().video.active_width, 256);
+    assert_eq!(m.bus().video.active_height, 256);
+    assert_eq!(
+        m.bus().video.sp_res,
+        0x0010,
+        "_CRTMOD(10) must set Cynthia sp_res=0x0010 (8x8 BG)"
+    );
+    // Verify 0x1A cleared row 0 col 0 and ESC[2;3H positioned "OK" at row 1, col 2 -> cursor now (4, 1)
+    assert_eq!(
+        m.bus().video.tvram[0],
+        0x00,
+        "0x1A must clear top-left TVRAM cell without printing glyph"
+    );
+    assert_eq!(m.bus().hle_iocs.cursor_col, 4);
+    assert_eq!(m.bus().hle_iocs.cursor_row, 1);
+    // Verify MFP Timer C (100 Hz) was initialized by HLE IPL
+    assert_eq!(
+        m.bus().mfp.tcdcr & 0x70,
+        0x70,
+        "HLE IPL must start 100 Hz MFP Timer C"
+    );
+}
+
+#[test]
+fn regressions_256color_gvram_page1_scroll_and_cynthia_32_sprite_limit() {
+    let mut vid = wasmulator_x68k::X68kVideo::new();
+    vid.reset();
+    // Configure 256x256 256-color GVRAM mode (CRTC R20=0x0110, Vicon R0=0x0001)
+    vid.write_crtc16(40, 0x0110);
+    vid.write_vicon16(0x400, 0x0001);
+    // Palette entry 1 = bright red, palette entry 2 = bright green
+    vid.write_vicon16(0x002, 0x07C0); // GPAL[1] = red
+    vid.write_vicon16(0x004, 0xF800); // GPAL[2] = green
+                                      // Default Vicon R1 = 0x16E4 (GP0 prio 0 < GP2/Page1 prio 2), R2 = 0x007F
+    vid.write_vicon16(0x500, 0x16E4);
+    vid.write_vicon16(0x600, 0x007F);
+
+    // Draw Page 0 (low byte, $C00000) pixel at (x=40, y=0) = index 1 (red)
+    // Draw Page 1 (high byte, $C80000) pixel at (x=10, y=0) = index 2 (green)
+    vid.write_gvram16(40 * 2, 0x0001);
+    vid.write_gvram16(0x80000 + 10 * 2, 0x0002);
+
+    // Scroll Page 0 (Planes 0 & 1: R12/R13 & R14/R15) by X=+30, keep Page 1 (Planes 2 & 3: R16..R19) at (0,0)
+    vid.write_crtc16(24, 30); // R12 = 30
+    vid.write_crtc16(26, 0); // R13 = 0
+    vid.write_crtc16(28, 30); // R14 = 30
+    vid.write_crtc16(30, 0); // R15 = 0
+    vid.write_crtc16(32, 0); // R16 = 0
+    vid.write_crtc16(34, 0); // R17 = 0
+    vid.write_crtc16(36, 0); // R18 = 0
+    vid.write_crtc16(38, 0); // R19 = 0
+
+    // With R1=0x16E4 (Page 0 over Page 1), x=10 samples Page 0 at gx=40 (red) over Page 1 at gx=10 (green)
+    vid.render_scanline(0, 15);
+    let px10 = &vid.framebuffer[10 * 4..10 * 4 + 4];
+    assert!(
+        px10[0] > 200 && px10[1] < 40,
+        "Page 0 must win over Page 1 at x=10: {px10:?}"
+    );
+
+    // Move Page 0 pixel off x=10 by scrolling R12/R14 to 20 -> x=10 must show STATIC Page 1 (green at gx=10)!
+    vid.write_crtc16(24, 20);
+    vid.write_crtc16(28, 20);
+    vid.render_scanline(0, 15);
+    let px10_p1 = &vid.framebuffer[10 * 4..10 * 4 + 4];
+    assert!(
+        px10_p1[1] > 200 && px10_p1[0] < 40,
+        "256-color Page 1 must stay anchored to R16/R17 (0,0) instead of scrolling with R14/R15: {px10_p1:?}"
+    );
+    // Disabling Vicon R2 bits 3..2 (0x000C) must hide Page 1 cleanly
+    vid.write_vicon16(0x600, 0x0003);
+    vid.render_scanline(0, 15);
+    let px10_hidden = &vid.framebuffer[10 * 4..10 * 4 + 4];
+    assert_eq!(
+        px10_hidden[1], 0,
+        "clearing Vicon R2 GR2/GR3 must hide 256-color Page 1"
+    );
+
+    // Verify authentic Cynthia 32 sprites/scanline limit (32 drawn, 33rd clipped unless extended)
+    let mut sp_vid = wasmulator_x68k::X68kVideo::new();
+    sp_vid.reset();
+    sp_vid.write_crtc16(40, 0x0015); // 512x512
+    sp_vid.write_vicon16(0x600, 0x0040); // Cynthia SP/BG ON
+    sp_vid.write_vicon16(0x202, 0xFFFF); // TPAL[1] = white
+    sp_vid.write_cynthia16(0x0808, 0x0200); // DISP ON
+                                            // PCG #1 solid color 1
+    for off in (0x8080..0x8100).step_by(2) {
+        sp_vid.write_cynthia16(off, 0x1111);
+    }
+    // Place 33 sprites along scanline y=0 spaced 12px apart (x=0, 12, ..., 384)
+    for i in 0..33usize {
+        let base = i * 8;
+        sp_vid.write_cynthia16(base, (i * 12 + 16) as u16);
+        sp_vid.write_cynthia16(base + 2, 16);
+        sp_vid.write_cynthia16(base + 4, 0x0001); // PCG #1, pal 0
+        sp_vid.write_cynthia16(base + 6, 0x0003); // prio 3
+    }
+    sp_vid.render_scanline(0, 15);
+    // Sprite #31 (32nd sprite, x=372) must be visible; Sprite #32 (33rd sprite, x=396) clipped
+    assert!(
+        sp_vid.framebuffer[372 * 4] > 200,
+        "32nd sprite must render under authentic Cynthia 32/line cap"
+    );
+    assert_eq!(
+        sp_vid.framebuffer[396 * 4],
+        0,
+        "33rd sprite must clip under authentic Cynthia 32/line cap"
+    );
+
+    sp_vid.options.extended_sprite_limit = true;
+    sp_vid.render_scanline(0, 15);
+    assert!(
+        sp_vid.framebuffer[396 * 4] > 200,
+        "33rd sprite must render when extended_sprite_limit=true"
     );
 }

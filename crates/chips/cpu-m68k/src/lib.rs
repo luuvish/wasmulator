@@ -337,4 +337,15 @@ pub trait BusM68k {
     fn write_fc8(&mut self, _fc: u8, addr: u32, val: u8) {
         self.write8(addr, val);
     }
+
+    /// Optional external `/BERR` (Bus Error) latch consumed immediately after a bus read/write.
+    ///
+    /// Defaults to `false` (zero overhead via static dispatch on systems without external bus
+    /// errors such as Mega Drive). Systems with hardware bus-timeout decoding (such as Sharp
+    /// X68000 / X68030) return `true` when the last bus cycle targeted unmapped memory or
+    /// unpopulated expansion I/O so the CPU raises Vector 2 (Bus Error).
+    #[inline]
+    fn take_bus_error(&mut self) -> bool {
+        false
+    }
 }

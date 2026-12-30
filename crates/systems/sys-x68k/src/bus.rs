@@ -91,6 +91,8 @@ pub struct X68kBus {
     pub periph_clk_num: u64,
     /// Pending software/hardware NMI edge (Level 7).
     pub nmi_asserted: bool,
+    /// Latched hardware `/BERR` (Bus Error) signal for unmapped memory / unpopulated expansion I/O.
+    pub bus_error_latched: bool,
 }
 
 impl X68kBus {
@@ -132,6 +134,7 @@ impl X68kBus {
             hle_iocs: HleIocsState::new(),
             periph_clk_num: 0,
             nmi_asserted: false,
+            bus_error_latched: false,
         };
         bus.video.options = config.video_options;
         bus.ppi.joypad_mode = config.joypad_mode;
@@ -225,7 +228,7 @@ impl X68kBus {
             self.main_ram.fill(0);
             self.high_ram.fill(0);
             self.sram = init_default_sram(self.main_ram.len());
-            self.sram[0x3A] = u8::from(self.hdd.is_mounted());
+            self.sram[0x5A] = u8::from(self.hdd.is_mounted());
             self.fastmem.dirty_bitset_mut().mark_all_dirty();
         }
         self.rom_overlay = true;
@@ -234,6 +237,7 @@ impl X68kBus {
         self.printer_data = 0;
         self.periph_clk_num = 0;
         self.nmi_asserted = false;
+        self.bus_error_latched = false;
         self.video.reset();
         self.video.options = self.config.video_options;
         self.audio.reset();
@@ -603,13 +607,21 @@ impl X68kBus {
                 3 => self.audio.adpcm.read_data(),
                 _ => 0xFF,
             },
-            0x00E9_4000..=0x00E9_5FFF => self.fdc.read8((addr & 0x07) as u8),
+            0x00E9_4000..=0x00E9_5FFF => {
+                let v = self.fdc.read8((addr & 0x07) as u8);
+                self.io_int
+                    .set_source(IoInterruptController::SRC_FDC, self.fdc.irq_pending());
+                v
+            }
             0x00E9_6000..=0x00E9_7FFF => {
                 if (addr & 0x3F) >= 0x20 {
                     // Internal Sharp X68000 Super/XVI/030 MB89352 SCSI SPC ($E96020..$E9603F)
                     self.hdd.scsi_read8(((addr & 0x3F) - 0x20) as usize)
                 } else {
-                    self.hdd.sasi_read8((addr & 0x07) as u8)
+                    let v = self.hdd.sasi_read8((addr & 0x07) as u8);
+                    self.io_int
+                        .set_source(IoInterruptController::SRC_HDD, self.hdd.sasi_irq);
+                    v
                 }
             }
             0x00E9_8000..=0x00E9_9FFF => {
@@ -631,8 +643,24 @@ impl X68kBus {
                 3 => self.io_int.vector_base,
                 _ => 0xFF,
             },
-            0x00EA_0000..=0x00EA_FFFF => self.hdd.scsi_read8((addr - 0x00EA_0000) as usize),
-            _ => 0xFF,
+            0x00E9_E000..=0x00E9_FFFF => {
+                // Optional 68881 FPU expansion slot: unpopulated on standard 68000 -> Bus Error.
+                self.bus_error_latched = true;
+                0xFF
+            }
+            0x00EA_0000..=0x00EA_FFFF => {
+                if addr < 0x00EA_2000 && self.hdd.has_byo_scsi_rom() {
+                    self.hdd.scsi_read8((addr - 0x00EA_0000) as usize)
+                } else {
+                    // Unpopulated external expansion slot (SCSI / MIDI $EAFA00 / FAX / etc.)
+                    self.bus_error_latched = true;
+                    0xFF
+                }
+            }
+            _ => {
+                self.bus_error_latched = true;
+                0xFF
+            }
         }
     }
 
@@ -722,8 +750,12 @@ impl X68kBus {
                 3 => self.io_int.vector_base = val & 0xFC,
                 _ => {}
             },
-            0x00EA_0000..=0x00EA_FFFF => self.hdd.scsi_write8((addr - 0x00EA_0000) as usize, val),
-            _ => {}
+            0x00EA_0000..=0x00EA_1FFF if self.hdd.has_byo_scsi_rom() => {
+                self.hdd.scsi_write8((addr - 0x00EA_0000) as usize, val);
+            }
+            _ => {
+                self.bus_error_latched = true;
+            }
         }
     }
 
@@ -922,7 +954,10 @@ impl BusM68k for X68kBus {
                 mmio_id::CGROM => self.cgrom.read8((a - 0x00F0_0000) as usize),
                 _ => 0xFF,
             },
-            PageKind::Unmapped => 0xFF,
+            PageKind::Unmapped => {
+                self.bus_error_latched = true;
+                0xFF
+            }
         }
     }
 
@@ -978,7 +1013,10 @@ impl BusM68k for X68kBus {
                     mmio_id::CGROM => return self.cgrom.read16((a - 0x00F0_0000) as usize),
                     _ => return 0xFFFF,
                 },
-                PageKind::Unmapped => return 0xFFFF,
+                PageKind::Unmapped => {
+                    self.bus_error_latched = true;
+                    return 0xFFFF;
+                }
             }
         }
         let hi = self.read8(addr);
@@ -1024,7 +1062,10 @@ impl BusM68k for X68kBus {
                 }
                 _ => {}
             },
-            PageKind::Rom { .. } | PageKind::CowRom { .. } | PageKind::Unmapped => {}
+            PageKind::Rom { .. } | PageKind::CowRom { .. } => {}
+            PageKind::Unmapped => {
+                self.bus_error_latched = true;
+            }
         }
     }
 
@@ -1090,7 +1131,11 @@ impl BusM68k for X68kBus {
                     }
                     _ => return,
                 },
-                PageKind::Rom { .. } | PageKind::CowRom { .. } | PageKind::Unmapped => return,
+                PageKind::Rom { .. } | PageKind::CowRom { .. } => return,
+                PageKind::Unmapped => {
+                    self.bus_error_latched = true;
+                    return;
+                }
             }
         }
         let [hi, lo] = val.to_be_bytes();
@@ -1154,5 +1199,12 @@ impl BusM68k for X68kBus {
         self.mmu_invalidated_in_step = true;
         self.mmu_invalidations = self.mmu_invalidations.wrapping_add(1);
         self.rebuild_fastmem();
+    }
+
+    #[inline]
+    fn take_bus_error(&mut self) -> bool {
+        let had = self.bus_error_latched;
+        self.bus_error_latched = false;
+        had
     }
 }

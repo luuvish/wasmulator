@@ -590,7 +590,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
           </label>
           <label class="wmul-check">
             <input type="checkbox" data-el="x68k-extended-sprites" />
-            <span>Extended Sprite Limit (Bypass 16/Scanline Cap)</span>
+            <span>Extended Sprite Limit (Bypass 32/Scanline Cap)</span>
           </label>
           <p class="wmul-hint">Dynamic CRTC resolutions (256×256 @ 61.46 Hz, 512×512 / 768×512 / 1024×512 @ 55.45 Hz, progressive &amp; interlaced). Defaults to 4:3 DAR with 1:1 PAR toggle above.</p>
         </div>

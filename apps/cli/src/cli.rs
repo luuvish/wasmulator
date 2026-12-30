@@ -342,7 +342,7 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false, conflicts_with = "x68k_bg")]
     pub no_x68k_bg: bool,
 
-    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 16 to 128.
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 32 to 128.
     #[arg(long, default_value_t = false)]
     pub x68k_extended_sprites: bool,
 
@@ -706,7 +706,7 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = false, conflicts_with = "x68k_bg")]
     pub no_x68k_bg: bool,
 
-    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 16 to 128.
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 32 to 128.
     #[arg(long, default_value_t = false)]
     pub x68k_extended_sprites: bool,
 
@@ -1168,7 +1168,7 @@ pub struct DebugArgs {
     #[arg(long, default_value_t = false, conflicts_with = "x68k_bg")]
     pub no_x68k_bg: bool,
 
-    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 16 to 128.
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 32 to 128.
     #[arg(long, default_value_t = false)]
     pub x68k_extended_sprites: bool,
 
@@ -1497,7 +1497,7 @@ pub struct TuiArgs {
     #[arg(long, default_value_t = false, conflicts_with = "x68k_bg")]
     pub no_x68k_bg: bool,
 
-    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 16 to 128.
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from authentic 32 to 128.
     #[arg(long, default_value_t = false)]
     pub x68k_extended_sprites: bool,
 

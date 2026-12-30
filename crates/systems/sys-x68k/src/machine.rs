@@ -25,8 +25,8 @@ use crate::audio::X68kAudioState;
 use crate::bus::X68kBus;
 use crate::dmac::Hd63450Dmac;
 use crate::hle_ipl::{
-    build_hle_ipl_rom, handle_hle_boot, handle_hle_iocs, HleIocsState, HLE_BOOT_ENTRY_PC,
-    HLE_IOCS_ENTRY_PC,
+    build_hle_ipl_rom, dispatch_hle_trap15, handle_hle_boot, handle_hle_iocs_stub, HleIocsState,
+    HLE_BOOT_ENTRY_PC, HLE_IOCS_ENTRY_PC, HLE_IOCS_STUB_BASE, HLE_IOCS_STUB_END,
 };
 use crate::mfp::Mc68901Mfp;
 use crate::peripherals::{I8255Ppi, IoInterruptController, Rp5c15Rtc, SystemPort, Z8530Scc};
@@ -266,13 +266,22 @@ impl X68kMachine {
         // Clean-room HLE IPL / IOCS hooks run strictly when no BYO IPL ROM is mounted.
         if !self.bus.using_byo_ipl {
             let pc = self.cpu.pc();
-            if pc == HLE_BOOT_ENTRY_PC {
-                handle_hle_boot(&mut self.cpu, &mut self.bus);
-                self.bus.advance_peripherals(16);
-                return 16;
-            } else if pc == HLE_IOCS_ENTRY_PC {
-                handle_hle_iocs(&mut self.cpu, &mut self.bus);
-                // Fall through to execute the `RTE` at `$00FF0200` cleanly!
+            if pc >= 0x00FF_0000 {
+                if pc == HLE_BOOT_ENTRY_PC {
+                    handle_hle_boot(&mut self.cpu, &mut self.bus);
+                    self.bus.advance_peripherals(16);
+                    return 16;
+                } else if pc == HLE_IOCS_ENTRY_PC {
+                    if dispatch_hle_trap15(&mut self.cpu, &mut self.bus) {
+                        self.bus.advance_peripherals(16);
+                        return 16;
+                    }
+                    // Unhooked HLE IOCS: fall through to execute `RTE` at `$00FF0200` cleanly!
+                } else if (HLE_IOCS_STUB_BASE..HLE_IOCS_STUB_END).contains(&pc) {
+                    let call_num = ((pc - HLE_IOCS_STUB_BASE) >> 2) as u8;
+                    handle_hle_iocs_stub(call_num, &mut self.cpu, &mut self.bus);
+                    // Fall through to execute `RTS` at `$00FF0400 + call_num * 4` cleanly!
+                }
             }
         }
         let cycles = self.cpu.step(&mut self.bus);
@@ -414,6 +423,11 @@ impl Machine for X68kMachine {
             .mfp
             .update_keyboard_matrix(&ctx.input.keyboard_matrix);
         self.bus.scc.update_from_input_frame(ctx.input);
+        // Mirror keyboard matrix into IOCS work area ($000800..$00080F) & advance _ONTIME in HLE mode
+        if !self.bus.using_byo_ipl && self.bus.hle_iocs.booted {
+            self.bus.main_ram[0x0800..0x0810].copy_from_slice(&ctx.input.keyboard_matrix);
+            self.bus.hle_iocs.ontime_ticks = self.bus.hle_iocs.ontime_ticks.wrapping_add(2);
+        }
 
         // 2) Apply active frame RAM cheats before CPU execution
         if !self.active_cheats.entries().is_empty() {
@@ -423,8 +437,8 @@ impl Machine for X68kMachine {
         // 3) Scanline-accurate raster execution
         let total_lines = self.bus.video.total_scanlines();
         let v_start = self.bus.video.vdisp_start();
-        let active_h = self.bus.video.active_height;
-        let v_end = v_start.saturating_add(active_h);
+        let scan_doubled = self.bus.video.is_vertical_scan_doubled();
+        let v_end = v_start.saturating_add(self.bus.video.vdisp_raster_lines());
         let cpl = self.cycles_per_scanline();
         let hdisp_cycles = (cpl * 3) / 4;
         let hblank_cycles = cpl.saturating_sub(hdisp_cycles).max(16);
@@ -451,9 +465,12 @@ impl Machine for X68kMachine {
 
             // Render visible scanline with live mid-frame register state (CRTC R09 raster splits!)
             if ctx.present_video && in_vdisp {
-                let y = line - v_start;
-                let contrast = self.bus.sys_port.contrast;
-                self.bus.video.render_scanline(y, contrast);
+                let rel = line - v_start;
+                if !scan_doubled || (rel & 1) == 0 {
+                    let y = if scan_doubled { rel >> 1 } else { rel };
+                    let contrast = self.bus.sys_port.contrast;
+                    self.bus.video.render_scanline(y, contrast);
+                }
             }
 
             // H-Blank portion (`HSYNC = 0`)
@@ -595,7 +612,7 @@ impl Machine for X68kMachine {
             }
             media_slots::HDD0 => {
                 self.bus.hdd.mount_hdd(storage)?;
-                self.bus.sram[0x3A] = 1; // Mark 1 SASI HDD unit attached in SRAM
+                self.bus.sram[0x5A] = 1; // Mark 1 SASI HDD unit (`Hd-max`) in SRAM
                 self.reset(ResetKind::Hard);
                 Ok(())
             }
@@ -615,7 +632,7 @@ impl Machine for X68kMachine {
             }
             media_slots::HDD0 => {
                 let _ = self.bus.hdd.eject_hdd();
-                self.bus.sram[0x3A] = 0;
+                self.bus.sram[0x5A] = 0;
                 Ok(())
             }
             _ => Err(CoreError::InvalidSlot(slot_id)),

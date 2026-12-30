@@ -92,7 +92,7 @@ impl WasmulatorX68k {
         }
     }
 
-    /// Configures live X68k video layer toggles and Cynthia extended sprite limit (`16` vs `128`).
+    /// Configures live X68k video layer toggles and Cynthia extended sprite limit (`32` vs `128`).
     pub fn set_x68k_video_options(
         &mut self,
         text_enabled: bool,

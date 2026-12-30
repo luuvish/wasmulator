@@ -684,11 +684,15 @@ impl Z8530Scc {
 // =============================================================================
 
 /// Sharp X68000 I/O Interrupt Controller (`$E9C001` status/enable, `$E9C003` vector base).
+///
+/// Hardware bit mapping on `$E9C001`:
+/// - Read bits `7..4` (Status): bit 7 = FDC, bit 6 = FDD, bit 5 = Printer, bit 4 = HDD/SASI.
+/// - Write bits `3..0` (Enable): bit 3 = HDD/SASI, bit 2 = FDC, bit 1 = FDD, bit 0 = Printer.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IoInterruptController {
-    /// Enable mask in bits `3..0`: bit 3 = FDC, bit 2 = FDD, bit 1 = Printer, bit 0 = HDD/SASI.
+    /// Enable mask in bits `3..0`: bit 3 = HDD/SASI, bit 2 = FDC, bit 1 = FDD, bit 0 = Printer.
     pub enable: u8,
-    /// Active IRQ source flags in bits `7..4` (bit 7 = FDC, 6 = FDD, 5 = Printer, 4 = HDD/SASI).
+    /// Active IRQ source flags in bits `7..4`: bit 7 = FDC, bit 6 = FDD, bit 5 = Printer, bit 4 = HDD/SASI.
     pub status: u8,
     /// Vector base register (`$E9C003`, upper 6 bits `vector & 0xFC`).
     pub vector_base: u8,
@@ -699,6 +703,11 @@ impl IoInterruptController {
     pub const SRC_FDD: u8 = 0x40;
     pub const SRC_PRINTER: u8 = 0x20;
     pub const SRC_HDD: u8 = 0x10;
+
+    pub const EN_HDD: u8 = 0x08;
+    pub const EN_FDC: u8 = 0x04;
+    pub const EN_FDD: u8 = 0x02;
+    pub const EN_PRINTER: u8 = 0x01;
 
     pub const fn new() -> Self {
         Self {
@@ -733,27 +742,28 @@ impl IoInterruptController {
 
     #[inline]
     pub const fn irq_active(&self) -> bool {
-        ((self.status >> 4) & self.enable) != 0
+        ((self.status & Self::SRC_FDC) != 0 && (self.enable & Self::EN_FDC) != 0)
+            || ((self.status & Self::SRC_FDD) != 0 && (self.enable & Self::EN_FDD) != 0)
+            || ((self.status & Self::SRC_HDD) != 0 && (self.enable & Self::EN_HDD) != 0)
+            || ((self.status & Self::SRC_PRINTER) != 0 && (self.enable & Self::EN_PRINTER) != 0)
     }
 
     pub fn acknowledge_irq(&mut self) -> Option<u8> {
-        let active = (self.status >> 4) & self.enable;
-        if active == 0 {
-            return None;
-        }
         let base = self.vector_base & 0xFC;
-        if (active & 0x08) != 0 {
+        if (self.status & Self::SRC_FDC) != 0 && (self.enable & Self::EN_FDC) != 0 {
             self.status &= !Self::SRC_FDC;
             Some(base)
-        } else if (active & 0x04) != 0 {
+        } else if (self.status & Self::SRC_FDD) != 0 && (self.enable & Self::EN_FDD) != 0 {
             self.status &= !Self::SRC_FDD;
             Some(base | 1)
-        } else if (active & 0x02) != 0 {
+        } else if (self.status & Self::SRC_HDD) != 0 && (self.enable & Self::EN_HDD) != 0 {
+            self.status &= !Self::SRC_HDD;
+            Some(base | 2)
+        } else if (self.status & Self::SRC_PRINTER) != 0 && (self.enable & Self::EN_PRINTER) != 0 {
             self.status &= !Self::SRC_PRINTER;
             Some(base | 3)
         } else {
-            self.status &= !Self::SRC_HDD;
-            Some(base | 2)
+            None
         }
     }
 }
@@ -807,7 +817,7 @@ impl SystemPort {
             0x01 => self.contrast & 0x0F,
             0x03 => self.display_ctrl,
             0x05 => self.color_image_ctrl,
-            0x07 => self.nmi_ctrl,
+            0x07 => self.nmi_ctrl | 0x08, // bit 3 = keyboard physically connected
             // $E8E00B: Hardware clock / model ID register
             // $FF = 10 MHz (Ace/Expert), $FE = 16 MHz (XVI), $DC = X68030
             0x0B => match profile {
@@ -853,14 +863,25 @@ pub fn init_default_sram(main_ram_bytes: usize) -> Vec<u8> {
     sram[0x1B] = 0x07;
     // $ED001C: Keyboard LED ($00)
     // $ED001D: Alarm on/off ($00)
-    // $ED0026..$ED0027: Key repeat start/interval ($0302)
-    sram[0x26] = 0x03;
-    sram[0x27] = 0x02;
-    // $ED0028..$ED002B: Printer timeout ($00000000)
+    // $ED0028: Display contrast ($0F = max brightness)
+    sram[0x28] = 0x0F;
+    // $ED0029: FDD eject disable ($00)
+    // $ED002A..$ED002B: Keyboard repeat start/interval ($03, $02)
+    sram[0x2A] = 0x03;
+    sram[0x2B] = 0x02;
     // $ED002C: SRAM usage ($00 = unused)
-    // $ED002D: Contrast ($0F = max)
-    sram[0x2D] = 0x0F;
-    // $ED002E: FDD eject disable ($00)
+    // $ED002E..$ED0039: Default Text Palette (0=Black, 1=Cyan, 2=Yellow, 3=White, 4-7, 8-15)
+    sram[0x2E..0x30].copy_from_slice(&0x0000u16.to_be_bytes());
+    sram[0x30..0x32].copy_from_slice(&0xF83Eu16.to_be_bytes());
+    sram[0x32..0x34].copy_from_slice(&0xFFC0u16.to_be_bytes());
+    sram[0x34..0x36].copy_from_slice(&0xFFFEu16.to_be_bytes());
+    sram[0x36..0x38].copy_from_slice(&0xDE6Cu16.to_be_bytes());
+    sram[0x38..0x3A].copy_from_slice(&0x4022u16.to_be_bytes());
+    // $ED003A..$ED003B: Keyboard repeat delay/speed ($03, $02)
+    sram[0x3A] = 0x03;
+    sram[0x3B] = 0x02;
+    // $ED005A: SASI HDD unit count (`Hd-max`, updated to 1 when HDD0 is mounted)
+    sram[0x5A] = 0x00;
     sram
 }
 

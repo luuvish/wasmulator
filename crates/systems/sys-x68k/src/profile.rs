@@ -193,7 +193,7 @@ pub struct X68kVideoOptions {
     pub gvram_enabled: bool,
     pub sprites_enabled: bool,
     pub bg_enabled: bool,
-    /// When `true`, raises Cynthia's per-scanline sprite limit from 16 to 128.
+    /// When `true`, raises Cynthia's per-scanline sprite limit from 32 to 128.
     pub extended_sprite_limit: bool,
 }
 

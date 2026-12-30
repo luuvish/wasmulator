@@ -221,9 +221,16 @@ impl X68kFdc {
             0x01 => self.fdc.read_msr(),
             0x03 => self.fdc.read_data(),
             0x05 => {
-                // Drive status register: bit 7 = disk inserted, bit 6 = error
-                let d = usize::from(self.selected_drive & 1);
-                if self.is_mounted(d) {
+                // Drive status register: bit 7 = disk inserted, bit 6 = insert error.
+                // `$E94005` write selects drives via one-hot bitmask in bits 3..0.
+                let mask = self.blink_mask & 0x0F;
+                let inserted = if mask != 0 {
+                    (0..2usize).any(|d| ((mask >> d) & 1) != 0 && self.is_mounted(d))
+                } else {
+                    let d = usize::from(self.selected_drive);
+                    d < 2 && self.is_mounted(d)
+                };
+                if inserted {
                     0x80
                 } else {
                     0x00
@@ -524,34 +531,45 @@ impl X68kHddController {
         }
     }
 
-    /// Writes SASI MMIO port (`$E96001` Data, `$E96003` Selection, `$E96005` Reset, `$E96007` Command/Sel).
+    /// Writes SASI MMIO port (`$E96001` Data, `$E96003` Release `/SEL`, `$E96005` Reset, `$E96007` Assert `/SEL` with ID).
     pub fn sasi_write8(&mut self, offset: u8, val: u8) {
         match offset & 0x07 {
             0x01 => self.sasi_write_data(val),
             0x03 => {
-                // Selection phase
-                if self.is_mounted() && (val & 0x01) != 0 {
+                // Release /SEL: transitions Selection -> Command phase (`BSY|C/D|REQ = 0x0B`).
+                if self.sasi_phase == SasiPhase::Selection {
                     self.sasi_phase = SasiPhase::Command;
+                    self.sasi_cmd_idx = 0;
+                    self.sasi_cmd_len = 6;
+                    self.sasi_irq = false;
+                } else if self.sasi_phase == SasiPhase::BusFree
+                    && self.is_mounted()
+                    && (val & 0x01) != 0
+                {
+                    // Legacy direct selection write compatibility
+                    self.sasi_phase = SasiPhase::Command;
+                    self.sasi_cmd_idx = 0;
+                    self.sasi_cmd_len = 6;
+                    self.sasi_irq = false;
+                }
+            }
+            0x05 => {
+                // SASI Reset (`/RST`)
+                self.sasi_phase = SasiPhase::BusFree;
+                self.sasi_buf.clear();
+                self.sasi_buf_pos = 0;
+                self.sasi_irq = false;
+            }
+            0x07 => {
+                // SASI Selection start: target ID bitmask written on data bus (ID 0 = bit 0).
+                if self.is_mounted() && (val & 0x01) != 0 {
+                    self.sasi_phase = SasiPhase::Selection;
                     self.sasi_cmd_idx = 0;
                     self.sasi_cmd_len = 6;
                     self.sasi_irq = false;
                 } else {
                     self.sasi_phase = SasiPhase::BusFree;
                 }
-            }
-            0x05 => {
-                // SASI Reset
-                self.sasi_phase = SasiPhase::BusFree;
-                self.sasi_buf.clear();
-                self.sasi_buf_pos = 0;
-                self.sasi_irq = false;
-            }
-            0x07 if self.is_mounted() => {
-                // SASI Selection with data byte
-                self.sasi_phase = SasiPhase::Command;
-                self.sasi_cmd_idx = 0;
-                self.sasi_cmd_len = 6;
-                self.sasi_irq = false;
             }
             _ => {}
         }
@@ -619,14 +637,20 @@ impl X68kHddController {
                 self.sasi_buf[self.sasi_buf_pos] = val;
                 self.sasi_buf_pos += 1;
                 if self.sasi_buf_pos >= self.sasi_buf.len() {
-                    let byte_off = u64::from(self.sasi_lba) * (SASI_SECTOR_SIZE as u64);
-                    if let Some(cow) = self.cow.as_mut() {
-                        if cow.write_at(byte_off, &self.sasi_buf).is_ok() {
-                            self.sasi_status = 0x00;
-                            self.sasi_sense = 0x00;
-                        } else {
-                            self.sasi_status = 0x02;
-                            self.sasi_sense = 0x21;
+                    if self.sasi_cmd[0] == 0xC2 {
+                        // SASI Specify (`0xC2`) 10-byte drive parameter block accepted cleanly.
+                        self.sasi_status = 0x00;
+                        self.sasi_sense = 0x00;
+                    } else {
+                        let byte_off = u64::from(self.sasi_lba) * (SASI_SECTOR_SIZE as u64);
+                        if let Some(cow) = self.cow.as_mut() {
+                            if cow.write_at(byte_off, &self.sasi_buf).is_ok() {
+                                self.sasi_status = 0x00;
+                                self.sasi_sense = 0x00;
+                            } else {
+                                self.sasi_status = 0x02;
+                                self.sasi_sense = 0x21;
+                            }
                         }
                     }
                     self.sasi_phase = SasiPhase::Status;
@@ -649,12 +673,21 @@ impl X68kHddController {
         };
 
         match opcode {
-            0x00 | 0x01 | 0x0B | 0xC2 => {
-                // Test Unit Ready / Recalibrate / Seek / Specify
+            0x00 | 0x01 | 0x0B => {
+                // Test Unit Ready / Recalibrate / Seek
                 self.sasi_status = if self.is_mounted() { 0x00 } else { 0x02 };
                 self.sasi_sense = 0x00;
                 self.sasi_phase = SasiPhase::Status;
                 self.sasi_irq = true;
+            }
+            0xC2 => {
+                // SASI Specify / Assign Drive: expects 10 drive parameter bytes in DataOut phase.
+                self.sasi_buf.clear();
+                self.sasi_buf.resize(10, 0);
+                self.sasi_buf_pos = 0;
+                self.sasi_status = 0x00;
+                self.sasi_sense = 0x00;
+                self.sasi_phase = SasiPhase::DataOut;
             }
             0x03 => {
                 // Request Sense (4 bytes)

@@ -636,7 +636,7 @@ export class WmulStoragePanelElement extends HTMLElement {
             </div>
             <p class="wmul-hint">${escapeHtml(x68kFwStatus.noticeText)}</p>
             <div class="wmul-info-card wmul-mt" data-el="x68k-cow-telemetry">
-              <div class="wmul-hud-row"><span>SASI/SCSI HDD</span><strong>${x68kCow?.mounted && x68kCow.hddName ? `${escapeHtml(x68kCow.hddName)} (${fmtBytes(x68kCow.baseByteLength)})` : "None (.hdf / .hds)"}</strong></div>
+              <div class="wmul-hud-row"><span>SASI/SCSI HDD</span><strong>${x68kCow?.mounted ? `${escapeHtml(x68kCow.hddName ?? this.state.mountedMediaBySlot.get(X68K_MEDIA_SLOT.HDD0)?.name ?? "Mounted HDD")} (${fmtBytes(x68kCow.baseByteLength)})` : "None (.hdf / .hds)"}</strong></div>
               <div class="wmul-hud-row"><span>CoW Dirty Blocks</span><strong data-el="x68k-cow-dirty-blocks">${x68kCow?.dirtyBlockCount ?? 0} × ${fmtBytes(x68kCow?.blockSizeBytes ?? 4096)}</strong></div>
               <div class="wmul-hud-row"><span>CoW Overlay Size</span><strong data-el="x68k-cow-overlay-bytes">${fmtBytes(x68kCow?.overlayBytes ?? 0)}</strong></div>
               <div class="wmul-hud-row"><span>CoW OPFS Sync</span><strong>${x68kCowSyncLabel}</strong></div>

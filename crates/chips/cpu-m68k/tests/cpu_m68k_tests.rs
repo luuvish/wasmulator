@@ -1080,3 +1080,121 @@ fn disassembler_extended_instruction_coverage() {
         assert_eq!(d.format_text(), *expected);
     }
 }
+
+#[test]
+fn external_bus_error_dispatches_mc68000_group0_and_mc68030_fault_frames() {
+    struct FaultingBus {
+        ram: Vec<u8>,
+        fault_addr: u32,
+        berr: bool,
+    }
+
+    impl FaultingBus {
+        fn new(fault_addr: u32) -> Self {
+            Self {
+                ram: vec![0u8; 64 * 1024],
+                fault_addr,
+                berr: false,
+            }
+        }
+        fn write_u16(&mut self, addr: u32, val: u16) {
+            let a = (addr as usize) & 0xFFFE;
+            let [hi, lo] = val.to_be_bytes();
+            self.ram[a] = hi;
+            self.ram[a + 1] = lo;
+        }
+        fn write_u32(&mut self, addr: u32, val: u32) {
+            self.write_u16(addr, (val >> 16) as u16);
+            self.write_u16(addr + 2, val as u16);
+        }
+        fn read_u16(&self, addr: u32) -> u16 {
+            let a = (addr as usize) & 0xFFFE;
+            u16::from_be_bytes([self.ram[a], self.ram[a + 1]])
+        }
+    }
+
+    impl BusM68k for FaultingBus {
+        fn read8(&mut self, addr: u32) -> u8 {
+            if addr == self.fault_addr {
+                self.berr = true;
+                return 0xFF;
+            }
+            self.ram[(addr as usize) % self.ram.len()]
+        }
+        fn read16(&mut self, addr: u32) -> u16 {
+            let hi = self.read8(addr);
+            let lo = self.read8(addr.wrapping_add(1));
+            u16::from_be_bytes([hi, lo])
+        }
+        fn write8(&mut self, addr: u32, val: u8) {
+            if addr == self.fault_addr {
+                self.berr = true;
+                return;
+            }
+            let len = self.ram.len();
+            self.ram[(addr as usize) % len] = val;
+        }
+        fn write16(&mut self, addr: u32, val: u16) {
+            let [hi, lo] = val.to_be_bytes();
+            self.write8(addr, hi);
+            self.write8(addr.wrapping_add(1), lo);
+        }
+        fn take_bus_error(&mut self) -> bool {
+            let v = self.berr;
+            self.berr = false;
+            v
+        }
+    }
+
+    // 1) MC68000: TST.B ($00EAFA00).L (0x4A39 0x00EA 0xFA00) triggers Vector 2 Group 0 (14-byte) frame
+    let mut bus00 = FaultingBus::new(0x00EA_FA00);
+    bus00.write_u32(0x0000, 0x0000_8000); // Initial SSP
+    bus00.write_u32(0x0004, 0x0000_1000); // Initial PC
+    bus00.write_u32(u32::from(vectors::BUS_ERROR) * 4, 0x0000_2400);
+    bus00.write_u16(0x1000, 0x4A39);
+    bus00.write_u16(0x1002, 0x00EA);
+    bus00.write_u16(0x1004, 0xFA00);
+    bus00.write_u16(0x2400, 0x4E71); // NOP
+
+    let mut cpu00 = CpuM68k::new();
+    cpu00.reset(&mut bus00);
+    cpu00.step(&mut bus00);
+    assert_eq!(
+        cpu00.pc, 0x0000_2400,
+        "MC68000 must vector to Bus Error (vector 2)"
+    );
+    assert_eq!(
+        cpu00.a[7],
+        0x8000 - 14,
+        "MC68000 external /BERR must push authentic 14-byte Group 0 stack frame"
+    );
+
+    // 2) MC68030: same access triggers Vector 2 Format A (32-byte) fault frame
+    let mut bus30 = FaultingBus::new(0x00EA_FA00);
+    bus30.write_u32(0x0000, 0x0000_8000);
+    bus30.write_u32(0x0004, 0x0000_1000);
+    bus30.write_u32(u32::from(vectors::BUS_ERROR) * 4, 0x0000_2400);
+    bus30.write_u16(0x1000, 0x4A39);
+    bus30.write_u16(0x1002, 0x00EA);
+    bus30.write_u16(0x1004, 0xFA00);
+    bus30.write_u16(0x2400, 0x4E71);
+
+    let mut cpu30 = CpuM68k::new_68030();
+    cpu30.reset(&mut bus30);
+    cpu30.step(&mut bus30);
+    assert_eq!(
+        cpu30.pc, 0x0000_2400,
+        "MC68030 must vector to Bus Error (vector 2)"
+    );
+    assert_eq!(
+        cpu30.a[7],
+        0x8000 - 32,
+        "MC68030 external /BERR must push 32-byte Format A fault frame"
+    );
+    let fmt_vec = bus30.read_u16(cpu30.a[7] + 6);
+    assert_eq!(
+        fmt_vec >> 12,
+        0xA,
+        "MC68030 Bus Error frame format must be 0xA"
+    );
+}

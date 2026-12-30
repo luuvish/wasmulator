@@ -576,6 +576,7 @@ export class WasmHybridCore implements CoreInstance {
     ...DEFAULT_X68K_RUNTIME_CONFIG,
     videoOptions: { ...DEFAULT_X68K_VIDEO_OPTIONS },
   };
+  private x68kHddName: string | null = null;
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -774,7 +775,7 @@ export class WasmHybridCore implements CoreInstance {
 
   mountMedia(
     slotId: number,
-    _name: string,
+    name: string,
     bytes: Uint8Array,
     _totalSize?: number,
     writable?: boolean,
@@ -784,6 +785,9 @@ export class WasmHybridCore implements CoreInstance {
     this.bridge.mount_media(slotId, bytes, isWritable);
     const isX68kHdd = this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPc98Hdd = this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
+    if (isX68kHdd) {
+      this.x68kHddName = name || "hdd0.hdf";
+    }
     if (isWritable) {
       this.activeWritableSlotIds.add(slotId);
       if (!isPc98Hdd && !isX68kHdd) {
@@ -796,6 +800,9 @@ export class WasmHybridCore implements CoreInstance {
 
   ejectMedia(slotId: number): void {
     this.bridge.eject_media(slotId);
+    if (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) {
+      this.x68kHddName = null;
+    }
     this.mountedWritableSlots.delete(slotId);
     this.activeWritableSlotIds.delete(slotId);
     this.rewindBufferedFrames = 0;
@@ -1435,14 +1442,17 @@ export class WasmHybridCore implements CoreInstance {
     if (typeof this.bridge.x68k_cow_stats_json === "function") {
       try {
         const raw = JSON.parse(this.bridge.x68k_cow_stats_json()) as Record<string, unknown>;
+        const mounted = Boolean(raw.mounted);
         return {
-          mounted: Boolean(raw.mounted),
+          mounted,
           hddName:
-            typeof raw.hddName === "string"
+            typeof raw.hddName === "string" && raw.hddName.length > 0
               ? raw.hddName
-              : typeof raw.hdd_name === "string"
+              : typeof raw.hdd_name === "string" && raw.hdd_name.length > 0
                 ? raw.hdd_name
-                : null,
+                : mounted
+                  ? this.x68kHddName
+                  : null,
           blockSizeBytes: Number(raw.blockSizeBytes ?? raw.block_size_bytes ?? 4096) || 4096,
           baseByteLength: Number(raw.baseByteLength ?? raw.base_byte_length ?? 0) || 0,
           dirtyBlockCount: Number(raw.dirtyBlockCount ?? raw.dirty_block_count ?? 0) || 0,
@@ -1715,6 +1725,9 @@ export class WasmHybridCore implements CoreInstance {
       writable: boolean,
     ) => void;
     fn.call(this.bridge, slotId, handle, totalSize, writable);
+    if (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) {
+      this.x68kHddName = name || "hdd0.hdf";
+    }
     this.rewindBufferedFrames = 0;
     this.refreshLinearMemoryViews(true);
     return true;

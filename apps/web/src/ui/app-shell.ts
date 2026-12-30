@@ -796,6 +796,7 @@ export class WasmulatorApp {
           displayName: ev.displayName,
           defaultRewindStride: ev.recommendedRewindStride,
         };
+        this.hudEl.update({ rewindUsedMiB: 0 });
         this.displayPanelEl.update({
           systemSlug: this.systemSlug,
           x68kConfig: this.x68kConfig,

@@ -1389,7 +1389,7 @@ pub struct MachineLaunchConfig {
     pub x68k_sprites: Option<bool>,
     /// Optional Sharp X68k Cynthia BG0/BG1 visibility (`None` defaults to `true`).
     pub x68k_bg: Option<bool>,
-    /// Raise Sharp X68k Cynthia per-scanline sprite limit from 16 to 128.
+    /// Raise Sharp X68k Cynthia per-scanline sprite limit from 32 to 128.
     pub x68k_extended_sprites: bool,
     /// Optional Sharp X68k persistent `--save` file (sparse `WCOV` HDD overlay or 16 KiB `.srm` SRAM).
     pub x68k_save_path: Option<PathBuf>,
