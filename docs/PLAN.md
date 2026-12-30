@@ -3,8 +3,8 @@
 This document is the authoritative roadmap for **wasmulator**. Every phase follows the mandatory **Spec → Implement → Verify → Web/TUI Integration** cycle under a **Strict Single Phase Gate**: 100% of a phase's v1 scope and performance targets must pass before the next phase begins.
 
 > **한국어 요약**: 각 Phase는 스펙 → 구현 → 검증 → 웹/TUI 통합 순서의 **단일 엄격 게이트(공식 Exit Gate + 기종별 대표 로컬 QA 체크리스트 3~5개 시나리오)**로 진행됩니다.
-> - **현재 진행 현황: Phase 0~13 및 Phase 4.5 완료 — 35종 중 14종 구현·QA 완료; 다음 예정: Phase 5.5 로컬 네이티브 브리지 및 Phase 14~25 잔여 21종** (`sys-nes`~`sys-pc98`, `SystemId 1..=14` 활성 / `15..=35` 예약).
-> - **v1 로드맵 (Phase 1–5 + Phase 4.5 완료; Phase 5.5 예정)**: Phase 1(플랫폼 코어 + CLI/TUI + NES 20+ 매퍼) → Phase 2(MSX1/2/2+ 최대 확장) → Phase 3(SNES + 9대 확장칩) → Phase 4(NDS) → **Phase 4.5(128B 4P `InputFrame`/`WMOV` v2 + 럼블/VMU 계약 + CI 매트릭스/경로 필터 + `apps/cli` 시스템별 feature)** → Phase 4 로컬 QA 마감·푸시 → Phase 5(PSP 2단계 CPU/공용 `runtime-jit`·HLE `sce*`·1×~4× GU 3D·UMD/메모리스틱) → **Phase 5.5 (예정 — 다음 플랫폼 마일스톤: 이중 로컬 네이티브 브리지 `wasmulator bridge` + `napi-rs` `@wasmulator/bridge`, 호스트 `wgpu` 통합 렌더러, 적응형 Raw/LZ4 + WebCodecs H.264/AV1 전송, Cranelift 네이티브 JIT)**. Phase 5 완료 시점부터 시스템별 `WMLT` v1.0 독립 동결 개시.
+> - **현재 진행 현황: Phase 0~13 및 Phase 4.5·Phase 5.5 완료 — 35종 중 14종 + 로컬 네이티브 브리지 구현·검증 완료; 다음 예정: Phase 14~25 잔여 21종 (다음 착수: Wave 1 Phase 14 Nintendo 64 & Phase 15 Sega Dreamcast)** (`sys-nes`~`sys-pc98`, `SystemId 1..=14` 활성 / `15..=35` 예약).
+> - **v1 로드맵 (Phase 1–5 + Phase 4.5 + Phase 5.5 완료)**: Phase 1(플랫폼 코어 + CLI/TUI + NES 20+ 매퍼) → Phase 2(MSX1/2/2+ 최대 확장) → Phase 3(SNES + 9대 확장칩) → Phase 4(NDS) → **Phase 4.5(128B 4P `InputFrame`/`WMOV` v2 + 럼블/VMU 계약 + CI 매트릭스/경로 필터 + `apps/cli` 시스템별 feature)** → Phase 4 로컬 QA 마감·푸시 → Phase 5(PSP 2단계 CPU/공용 `runtime-jit`·HLE `sce*`·1×~4× GU 3D·UMD/메모리스틱) → **Phase 5.5 완료(이중 로컬 네이티브 브리지 `wasmulator bridge` + `napi-rs` `@wasmulator/bridge`, 호스트 `wgpu` 통합 렌더러, 적응형 Raw/LZ4 + WebCodecs H.264/AV1 전송, Cranelift 64비트 네이티브 JIT, `apps/web` `LocalBridgeCore`, 3채널 릴리스·Homebrew 패키징)**. Phase 5 완료 시점부터 시스템별 `WMLT` v1.0 독립 동결 개시.
 > - **Post-v1 기종 확장 로드맵 (Phase 6–25, 독립 `.wasm` 30종 추가 → 총 35종; 9종 완료, 21종 예정)**:
 >   - **Wave 1 (Phase 6–15, 11종 — Phase 6–13 9종 완료, Phase 14–15 2종 예정)**: Phase 6(GBA) → Phase 7(GB/GBC) → Phase 8(PS1/PSX + 공용 CD-ROM/CHD) → Phase 9(PC Engine/SuperGrafx/CD-ROM²) → Phase 10(NEC PC-8801 + 공용 OPN/μPD765 + 풀 HLE BIOS/내장 JIS 폰트) → Phase 11(Sega Mega Drive + 독립 `sys-sms` Master System/Game Gear/SG-1000 + 공용 `cpu-m68k`) → Phase 12(Sharp X68000/X68030 MMU·FPU + OPFS CoW HDD + 풀 HLE BIOS/내장 JIS 폰트) → Phase 13(NEC PC-9801/PC-9821 Win95급 386·PEGC + OPFS CoW HDD + 풀 HLE BIOS/내장 JIS 폰트) → Phase 14(Nintendo 64 풀 LLE RSP/RDP WebGPU Compute + HLE, 예정) → Phase 15(Sega Dreamcast SH-4 + PowerVR2 OIT + AICA ARM7, 예정).
 >   - **Wave 2 (Phase 16–21, 15종 — 예정, 독립 `sys-32x`·`sys-mcd` 승격 포함)**: Phase 16(Sega Saturn 듀얼 SH-2 + `SHADER_SATURN_VDP1` + SCSP **및 독립 `sys-32x` Sega 32X**) → Phase 17(Neo Geo AES/MVS + Capcom CPS-1/CPS-2) → Phase 18(WonderSwan/Color + Neo Geo Pocket/Color + Nintendo Virtual Boy) → Phase 19(IBM PC/MS-DOS + Fujitsu FM Towns **및 독립 `sys-mcd` Sega Mega-CD/Sega CD**) → Phase 20(Commodore 64 + Commodore Amiga 500/1200) → Phase 21(ColecoVision + Atari 2600/7800 + Atari Lynx; Sega SG-1000은 Phase 11 `sys-sms`에 포함).
@@ -41,14 +41,14 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ### Current Implementation Snapshot
 
-| Dimension | Completed (`Phases 0–13` + `Phase 4.5`) | Remaining Planned (`Phase 5.5` + `Phases 14–25`) |
+| Dimension | Completed (`Phases 0–13` + `Phases 4.5 & 5.5`) | Remaining Planned (`Phases 14–25`) |
 | --- | --- | --- |
-| **Target Systems** | **14 / 35** implemented & verified (`sys-nes` .. `sys-pc98`; `SystemId 1..=14` active; `ShaderPipelineId 0..=3` active: `Present2D`, `SHADER_NDS_3D`, `SHADER_PSP_GU`, `SHADER_PSX_3D`) | **21 / 35** remaining (`SystemId 15..=35`, `ShaderPipelineId 4..=10` reserved): Wave 1 remaining **2** (`sys-n64`, `sys-dc`), Wave 2 **15** (`SystemId 17..=31`, incl. `sys-32x` & `sys-mcd`), Wave 3 **4** (`SystemId 32..=35`: `sys-3ds`, `sys-gc`, `sys-ps2`, `sys-vita`) |
-| **Platform Crates & Apps** | **4** platform crates (`core-api`, `runtime-common` incl. `CowBlockStorage` `WCOV` v1, `runtime-jit` Stage 2 WASM-JIT, `wasm-bridge`) + `apps/cli` (per-system Cargo features) + `apps/web` | **Phase 5.5** *(Next Platform Milestone)*: Dual Local Native Bridge (`bridge-core`, `wasmulator bridge`, `napi-bridge` / `@wasmulator/bridge`), unified host `wgpu` renderer, adaptive Raw/LZ4 + `WebCodecs` H.264/AV1 transport, Cranelift `runtime-native-jit` |
+| **Target Systems** | **14 / 35** implemented & verified (`sys-nes` .. `sys-pc98`; `SystemId 1..=14` active; `ShaderPipelineId 0..=3` active: `Present2D`, `SHADER_NDS_3D`, `SHADER_PSP_GU`, `SHADER_PSX_3D`) | **21 / 35** remaining (`SystemId 15..=35`, `ShaderPipelineId 4..=10` reserved): **Next up: Wave 1 remaining 2** (`sys-n64`, `sys-dc`), Wave 2 **15** (`SystemId 17..=31`, incl. `sys-32x` & `sys-mcd`), Wave 3 **4** (`SystemId 32..=35`: `sys-3ds`, `sys-gc`, `sys-ps2`, `sys-vita`) |
+| **Platform & Bridge Crates & Apps** | **7** platform/bridge crates (`core-api`, `runtime-common` incl. `CowBlockStorage` `WCOV` v1, `runtime-jit` Stage 2A WASM-JIT, `runtime-native-jit` Stage 2B Cranelift ARM64/x86-64 JIT, `bridge-core` unified host `wgpu` + adaptive Raw/LZ4 & `WebCodecs` + `BridgeProtocol v1`, `napi-bridge`, `wasm-bridge`) + `apps/cli` (14 `sys-*` Cargo features + `all-systems` + `bridge`) + `apps/bridge-node` (`@wasmulator/bridge`) + `apps/web` (unified `CoreInstance` [`WasmHybridCore` & `LocalBridgeCore`] + COOP/COEP `_headers`) + 3-channel `.github/workflows/release.yml` & `packaging/homebrew/wasmulator.rb` | Platform v2 Track (Section 4: WebRTC P2P netplay, NDS Slot-2 GBA / SNES SGB cross-linkages, multipass shader graphs) |
 | **Shared Chip Crates** | **25** chip crates in `crates/chips/` (11 CPUs, 9 sound chips, `cdrom-drive`, `fdc-disk`, `jis-font`, `snes-coproc`, `psp-ge`) | New/extended silicon for Phases 14–25 (`cpu-mips-vr4300i`, `cpu-sh4`, `cpu-sh2`, `cpu-tlcs900h`, `cpu-v810`, `cpu-ppc`, `cpu-mips-ee`, `cpu-arm` ARMv6K/ARMv7-A, `sound-okim6295`, `sound-rf5c68`, `sound-sid`) |
-| **Verification Suites** | **14** declarative test suites (`tests/suites/*.toml`, one per implemented system) | Remaining system test suites + Phase 5.5 `BridgeProtocol v1` conformance & Cranelift Stage 1↔2 parity + Platform v2 Track (Section 4) |
+| **Verification Suites** | **14** declarative test suites (`tests/suites/*.toml`, one per implemented system) + **Phase 5.5** Dual-Host `BridgeProtocol v1` conformance (`wasmulator bridge` + `@wasmulator/bridge`) & Cranelift Stage 1↔2B bit-exact parity (`cpu-mips-allegrex`, `sys-psp`) | Remaining 21 system test suites (`tests/suites/n64.toml` .. `vita.toml`) + Platform v2 Track (Section 4) |
 
-*(Note: Wave 1 Phases 6–13 shipped on pure `wasm32` + native CLI ahead of Phase 5.5 Local Native Bridge.)*
+*(Phases 0–13, Phase 4.5, and Phase 5.5 Local Native Bridge are all complete; next up is Wave 1 Phase 14 Nintendo 64 & Phase 15 Sega Dreamcast.)*
 
 ---
 
@@ -151,7 +151,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ---
 
-### Phase 5.5: Local Native Bridge, Host `wgpu` & Cranelift JIT *(Planned — Next Platform Milestone; Phases 6–13 shipped on pure wasm32 + native CLI ahead of Bridge)*
+### Phase 5.5: Local Native Bridge, Host `wgpu` & Cranelift JIT *(Complete)*
 
 - **Goal**: Stand up wasmulator's optional **Dual First-Class Local Native Bridge** (`wasmulator bridge` pure Rust + `@wasmulator/bridge` Node `napi-rs`), unified native **`wgpu`** host rendering with adaptive Raw/LZ4 & `WebCodecs` H.264/AV1 transport, Dual Media Source (0-copy local directories + seamless browser drag-and-drop), and the **Cranelift** 64-bit native JIT backend (`crates/runtime-native-jit`) — empowering full-speed desktop execution across all 35 systems and providing the 64-bit foundation for Wave 3 Next-Gen 3D targets while keeping pure in-browser `wasm32` first-class. Full architecture in [`docs/architecture/06-local-native-bridge.md`](architecture/06-local-native-bridge.md).
 - **Deliverables**:
@@ -173,7 +173,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ## 3. Post-v1 Multi-System Expansion Roadmap (Phase 6 – Phase 25)
 
-Following the v1 5-system milestone (Phases 1–5 + Phase 4.5), **wasmulator** expands from 5 to **35 independent `wasm32 + simd128` system engines** across **Wave 1 (Phases 6–15, 11 systems — Phases 6–13 [9 systems] complete on pure `wasm32` + native CLI ahead of Phase 5.5; Phases 14–15 [2 systems] planned)**, **Wave 2 (Phases 16–21, 15 systems — planned, including promoted independent `sys-32x` and `sys-mcd`)**, and **Wave 3 (Phases 22–25, 4 Next-Gen 3D systems — planned, building for BOTH `wasm32` and the Phase 5.5 Local Native Bridge)** under the same **Strict Single Phase Gate** (Spec → Implement → Verify → Web/TUI Integration).
+Following the v1 5-system milestone (Phases 1–5 + Phases 4.5 & 5.5), **wasmulator** expands from 5 to **35 independent `wasm32 + simd128` system engines** across **Wave 1 (Phases 6–15, 11 systems — Phases 6–13 [9 systems] complete; Phases 14–15 [2 systems] next planned)**, **Wave 2 (Phases 16–21, 15 systems — planned, including promoted independent `sys-32x` and `sys-mcd`)**, and **Wave 3 (Phases 22–25, 4 Next-Gen 3D systems — planned, building for BOTH `wasm32` and the Phase 5.5 Local Native Bridge)** under the same **Strict Single Phase Gate** (Spec → Implement → Verify → Web/TUI Integration).
 
 ### Locked-In Post-v1 Sequencing & Scope Decisions
 

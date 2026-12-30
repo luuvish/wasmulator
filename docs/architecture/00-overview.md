@@ -9,7 +9,7 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
 | Tier 3: Host Applications (apps/web, apps/cli, apps/bridge-node)            |
 |  - Web: Vite + Pure Vanilla TS, Web Worker, WebGPU/WebGL2 (per-system 3D    |
 |    shaders + built-in/custom post shaders), AudioWorklet, OPFS, Virtual Pad |
-|  - Optional Local Native Bridge (Phase 5.5+): Dual first-class bridges      |
+|  - Optional Local Native Bridge (Phase 5.5): Dual first-class bridges       |
 |    (wasmulator bridge Rust CLI & @wasmulator/bridge Node napi-rs)           |
 |    over crates/bridge-core + Host wgpu + Adaptive Raw/LZ4 & WebCodecs       |
 |  - CLI & Full TUI: Batch Runner, Test Suites, Benchmarks, Black-Box Oracle  |
@@ -26,9 +26,9 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
 |    tracking) & EventScheduler (zero dyn in hot loops)                       |
 |  - runtime-common: 16-tap+ SIMD Sinc DRC, Input Mapper, BlockStorage LRU &  |
 |    WCOV v1 CoW Overlay, WMLT SaveState, Dirty-Page Rewind, WMOV v2, Cheats  |
-|  - 2-Backend JIT + Bridge: runtime-jit (WASM-JIT, implemented P5/P13),      |
-|    runtime-native-jit (Cranelift ARM64/x86-64, Planned P5.5),               |
-|    bridge-core (host wgpu + BridgeProtocol v1, Planned P5.5)                |
+|  - 2-Backend JIT + Bridge: runtime-jit (WASM-JIT, P5/P13),                  |
+|    runtime-native-jit (Cranelift ARM64/x86-64, P5.5),                       |
+|    bridge-core (host wgpu + BridgeProtocol v1, P5.5)                        |
 +--------------------------------------+--------------------------------------+
                                        |  direct static Rust crate dependencies
 +--------------------------------------v--------------------------------------+
@@ -56,9 +56,11 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
 
 ```text
 wasmulator/
-├── Cargo.toml                         # Cargo workspace (4 platform + 25 chip + 14 system crates + apps/cli)
+├── Cargo.toml                         # Cargo workspace (7 platform/bridge + 25 chip + 14 system crates + apps/cli)
 ├── deny.toml                          # cargo-deny MIT-compatible license & advisory gate
 ├── docs/                              # Authoritative specs & compliance docs
+├── packaging/
+│   └── homebrew/wasmulator.rb         # [Phase 5.5] MIT Homebrew formula template for wasmulator CLI & bridge
 ├── tests/
 │   ├── fetch-suites.toml              # Pinned URL + license + SHA-256 open test manifest
 │   └── suites/                        # Per-system open test manifests (14 implemented: nes..pc98; metadata/hashes only)
@@ -69,10 +71,10 @@ wasmulator/
 │   │                                  # LRU & WCOV v1 CoW-Overlay BlockStorage, SaveState, Rewind, WMOV v2, Cheats
 │   ├── runtime-jit/                   # [Implemented — Phase 5/13] Shared ISA-agnostic IR -> dynamic WASM-JIT emitter
 │   ├── wasm-bridge/                   # [Implemented] Hybrid ABI (wasm-bindgen + raw linear-memory exports)
-│   ├── runtime-native-jit/            # [Planned — Phase 5.5] Cranelift (Apache-2.0 WITH LLVM-exception) ARM64/x86-64 JIT behind BlockExecutor
-│   ├── bridge-core/                   # [Planned — Phase 5.5] Shared Local Native Bridge session, host wgpu renderer,
+│   ├── runtime-native-jit/            # [Phase 5.5] Cranelift (Apache-2.0 WITH LLVM-exception) ARM64/x86-64 JIT behind BlockExecutor
+│   ├── bridge-core/                   # [Phase 5.5] Shared Local Native Bridge session, host wgpu renderer,
 │   │                                  # adaptive Raw/LZ4 + WebCodecs H.264/AV1 video encoder, BridgeProtocol v1
-│   ├── napi-bridge/                   # [Planned — Phase 5.5] Node.js napi-rs bridge bindings over bridge-core (@wasmulator/bridge)
+│   ├── napi-bridge/                   # [Phase 5.5] Node.js napi-rs bridge bindings over bridge-core (@wasmulator/bridge)
 │   ├── chips/                         # 25 implemented (P1–13) + 10 planned (P14–25)
 │   │   ├── cpu-6502/                  # [Implemented — P1] NES (2A03); planned C64 (6510), Atari 2600/7800, Lynx (65SC02)
 │   │   ├── cpu-z80/                   # [Implemented — P2] MSX, PC-8801, MD, SMS/GG/SG-1000; planned 32X/MCD, Neo Geo, CPS, NGP, Coleco
@@ -80,7 +82,7 @@ wasmulator/
 │   │   ├── cpu-spc700/                # [Implemented — P3] SNES Audio CPU + S-DSP
 │   │   ├── cpu-arm/                   # [Implemented — P4] NDS ARM9+ARM7, GBA ARM7 [P6]; planned DC AICA [P15],
 │   │   │                              # ARMv6K (3DS ARM11 MPCore + VFPv2 [P22]) & ARMv7-A (Vita Cortex-A9 + NEON [P25])
-│   │   ├── cpu-mips-allegrex/         # [Implemented — P5] PSP MIPS32 + VFPU (+ runtime-jit; planned runtime-native-jit)
+│   │   ├── cpu-mips-allegrex/         # [Implemented — P5] PSP MIPS32 + VFPU (+ runtime-jit & runtime-native-jit [Phase 5.5])
 │   │   ├── cpu-sm83/                  # [Implemented — P7] GB / GBC
 │   │   ├── cpu-mips-r3000a/           # [Implemented — P8] PS1 R3000A + GTE; planned reuse as PS2 IOP [P24]
 │   │   ├── cpu-huc6280/               # [Implemented — P9] PC Engine / SuperGrafx
@@ -115,9 +117,9 @@ wasmulator/
 │       └── sys-n64/ .. sys-vita/      # 21 planned (Phases 14–25: Wave 1 rem. 2 + Wave 2 15 incl. sys-32x/sys-mcd + Wave 3 4) -> 35 total .wasm modules
 └── apps/
     ├── cli/                           # [Implemented] Native Rust CLI (run, test-suite, bench, compare, movie, debug --gdb,
-    │                                  # tui [ratatui/crossterm + cpal tui-audio]; `bridge [--serve-web]` [Planned — Phase 5.5])
-    ├── bridge-node/                   # [Planned — Phase 5.5] Node.js napi-rs Local Native Bridge package (npm @wasmulator/bridge)
-    └── web/                           # [Implemented] Vite + Pure Vanilla TypeScript host shell (in-browser WASM; Local Native Bridge client [Planned — Phase 5.5])
+    │                                  # tui [ratatui/crossterm + cpal tui-audio], bridge [--serve-web] [Phase 5.5])
+    ├── bridge-node/                   # [Phase 5.5] Node.js napi-rs Local Native Bridge package (npm @wasmulator/bridge)
+    └── web/                           # [Implemented] Vite + Pure Vanilla TypeScript host shell (WasmHybridCore + LocalBridgeCore [Phase 5.5] + public/_headers)
 ```
 
 ---

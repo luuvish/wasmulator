@@ -84,3 +84,54 @@ jobs:
         with:
           name: wasmulator-web-sbom
           path: wasmulator-web-sbom.cdx.json
+
+  bridge-node-license-and-sbom:
+    name: Node Bridge (@wasmulator/bridge) License Allowlist & SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check bridge-node package presence
+        id: bridge_node_check
+        run: |
+          if [ -f apps/bridge-node/package.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify @wasmulator/bridge npm license allowlist & generate CycloneDX SBOM
+        if: steps.bridge_node_check.outputs.present == 'true'
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+
+          manifests = [
+              pathlib.Path("apps/bridge-node/package.json"),
+              *sorted(pathlib.Path("apps/bridge-node/npm").glob("*/package.json")),
+          ]
+          for path in manifests:
+              doc = json.loads(path.read_text(encoding="utf-8"))
+              assert doc.get("license") == "MIT", f"Unexpected license in {path}: {doc.get('license')}"
+              assert not doc.get("dependencies"), f"Expected zero runtime dependencies in {path}"
+              print(f"Verified MIT zero-dependency manifest: {path}")
+          PY
+          (
+            cd apps/bridge-node
+            if [ -f package-lock.json ]; then
+              npm ci --ignore-scripts --omit=optional
+            else
+              npm install --ignore-scripts --omit=optional --no-audit --no-fund
+            fi
+            npx --yes license-checker-rseidelsohn --production --onlyAllow "MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;Zlib;CC0-1.0;Unlicense"
+            npx --yes @cyclonedx/cyclonedx-npm --omit optional --output-file ../../wasmulator-bridge-node-sbom.cdx.json
+          )
+
+      - name: Upload Node Bridge SBOM
+        if: steps.bridge_node_check.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasmulator-bridge-node-sbom
+          path: wasmulator-bridge-node-sbom.cdx.json
