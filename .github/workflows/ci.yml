@@ -65,7 +65,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phases 8-15 requires adding only one entry here.
+          # Adding Phases 16-25 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -665,12 +665,65 @@ jobs:
                   "test_env": {},
                   "pre_test_commands": [],
               },
+              {
+                  "id": "dc",
+                  "label": "Dreamcast",
+                  "crate": "wasmulator-dc",
+                  "crate_path": "crates/systems/sys-dc",
+                  "feature": "sys-dc",
+                  "wasm_name": "wasmulator-dc.wasm",
+                  "wasm_artifact": "wasmulator-dc-wasm",
+                  "max_gzip_bytes": 1887436,
+                  "suite_manifest": "tests/suites/dc.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 60.0,
+                  "min_realtime_x": 3,
+                  # External permissive Dreamcast suites are staged as commented templates in
+                  # tests/fetch-suites.toml for online SHA-256 pinning; required Tier 2
+                  # cases in tests/suites/dc.toml run offline via clean-room HLE BIOS boot.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-sh4",
+                      "wasmulator-dc-pvr2",
+                      "wasmulator-sound-aica",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-cpu-arm",
+                      "wasmulator-jit-wasm",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-sh4",
+                      "crates/chips/dc-pvr2",
+                      "crates/chips/sound-aica",
+                      "crates/chips/cdrom-drive",
+                      "crates/chips/cpu-arm",
+                      "crates/core/jit-wasm",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-sh4",
+                      "wasmulator-dc-pvr2",
+                      "wasmulator-sound-aica",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-cpu-arm",
+                      "wasmulator-jit-wasm",
+                      "wasmulator-dc",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
           ]
 
           SYSTEM_EXTRA_PATH_PATTERNS = {
               "n64": (
                   "apps/web/src/renderer/shaders/n64_rdp*",
                   "apps/web/src/worker/n64-control.ts",
+              ),
+              "dc": (
+                  "apps/web/src/renderer/shaders/dc_pvr2*",
+                  "apps/web/src/renderer/dc-pvr2-shaders.ts",
+                  "apps/web/src/worker/dc-control.ts",
               ),
           }
 
@@ -703,6 +756,8 @@ jobs:
               "crates/systems/sys-psp/",
               "crates/chips/cpu-mips-vr4300i/",
               "crates/systems/sys-n64/",
+              "crates/chips/cpu-sh4/",
+              "crates/systems/sys-dc/",
               "apps/web/src/server/",
           )
 
@@ -1327,13 +1382,15 @@ jobs:
         with:
           command: check licenses advisories bans sources
 
-      - name: Run Cranelift Stage 2B native JIT & PSP / N64 parity tests (--release)
+      - name: Run Cranelift Stage 2B native JIT & PSP / N64 / Dreamcast parity tests (--release)
         run: |
           cargo test -p wasmulator-jit-native --release
           cargo test -p wasmulator-cpu-mips-allegrex --features native-jit --release
           cargo test -p wasmulator-psp --features native-jit --release
           cargo test -p wasmulator-cpu-mips-vr4300i --features native-jit --release
           cargo test -p wasmulator-n64 --features native-jit --release
+          cargo test -p wasmulator-cpu-sh4 --features native-jit --release
+          cargo test -p wasmulator-dc --features native-jit --release
 
       - name: Run Tier 3 host crate tests (native-engine, renderer-wgpu, local-server & server-napi)
         run: |

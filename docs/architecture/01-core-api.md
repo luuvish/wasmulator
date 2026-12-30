@@ -9,7 +9,7 @@
 Every system crate exports static metadata so both Web UI and CLI/TUI configure viewports, audio, firmware slots, media slots, calibration options, and input controls dynamically without system-specific hardcoding.
 
 ```rust
-// Active in crates/core/api/src/system.rs (Phases 1–14); reserved wire discriminants 16..=35 activate per phase
+// Active in crates/core/api/src/system.rs (Phases 1–15 — Wave 1 Complete); reserved wire discriminants 17..=35 activate per phase
 
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub enum SystemId {
     Snes = 3,
     Nds = 4,
     Psp = 5,
-    // Post-v1 Wave 1 (Phases 6–14) — active
+    // Post-v1 Wave 1 (Phases 6–15 — Complete) — active
     Gba = 6,
     Gb = 7,
     Psx = 8,
@@ -31,10 +31,9 @@ pub enum SystemId {
     X68k = 13,
     Pc98 = 14,
     N64 = 15,
-    // Post-v1 Expansion Roadmap (Phases 15–25) — reserved wire discriminants (16..=35),
+    Dc = 16,
+    // Post-v1 Expansion Roadmap (Phases 16–25) — reserved wire discriminants (17..=35),
     // activated per phase under the Strict Single Phase Gate:
-    // Wave 1 finale (Phase 15):
-    // Dc = 16,
     // Wave 2 (Phases 16–21, incl. promoted 32X [P16] & Mega-CD [P19]):
     // Saturn = 17, Neogeo = 18,  Cps = 19,   Ws = 20,     Ngp = 21,  Vb = 22,
     // Dos = 23,    Fmtowns = 24, C64 = 25,   Amiga = 26,  Coleco = 27,
@@ -157,8 +156,8 @@ In `apps/web`, all UI components, input mappers, save/rewind/cheat panels, and c
 ### Video Surfaces & 3D Command Stream
 - **2D Surface**: `VideoSurface { display_id, width, height, stride_bytes, format: Rgba8888 | Rgb565, pixels, interlaced_field }`.
 - **3D Command Buffer**: Compact, little-endian binary stream carrying a `ShaderPipelineId`:
-  - **Active (`0..=4`, implemented in `crates/core/api/src/video.rs`)**: `0 = Present2D`, `1 = SHADER_NDS_3D` (`Nds3d`), `2 = SHADER_PSP_GU` (`PspGu`), `3 = SHADER_PSX_3D` (`Psx3d`, Phase 8), `4 = SHADER_N64_RDP` (`N64Rdp`, Phase 14).
-  - **Planned Wave 1 finale & Wave 2 (`5..=6`, reserved)**: `5 = SHADER_DC_PVR2`, `6 = SHADER_SATURN_VDP1`.
+  - **Active (`0..=5`, implemented in `crates/core/api/src/video.rs`)**: `0 = Present2D`, `1 = SHADER_NDS_3D` (`Nds3d`), `2 = SHADER_PSP_GU` (`PspGu`), `3 = SHADER_PSX_3D` (`Psx3d`, Phase 8), `4 = SHADER_N64_RDP` (`N64Rdp`, Phase 14), `5 = SHADER_DC_PVR2` (`DcPvr2`, Phase 15).
+  - **Planned Wave 2 (`6`, reserved)**: `6 = SHADER_SATURN_VDP1`.
   - **Planned Wave 3 Next-Gen 3D (`7..=10`, reserved)**: `7 = SHADER_3DS_PICA200`, `8 = SHADER_GC_GX`, `9 = SHADER_PS2_GS`, `10 = SHADER_VITA_GXM`.
   - Also carries virtual render-target IDs (for GPU→GPU `DISPCAPCNT` / EDRAM / VRAM / VDP1 / EFB / eDRAM reuse), 64-bit texture content hashes, uniform blocks, and indexed/array draw calls.
 
@@ -194,7 +193,7 @@ Total: 128 bytes (exact 2× cache-line aligned, zero #[repr(C)] padding)
 
 ### Rumble (Haptic) & Secondary Display Output Contracts
 - **4P Rumble Metadata**: `FrameStats` (and the zero-copy WASM summary block) exposes per-port low/high rumble motor intensities (`rumble: [(u8, u8); 4]`, `0..=255`) so `apps/web` drives Web Gamepad `vibrationActuator` on PS1 DualShock, N64 Rumble Pak, Dreamcast Jump Pack, GameCube controllers, and PS2 DualShock 2 with zero extra WASM calls.
-- **Secondary Display (`display_id = 1`)**: Reused uniformly by NDS bottom touchscreen (`256×192`, `touch_capable: true`), 3DS bottom touchscreen (`320×240`, `touch_capable: true`), and Dreamcast VMU LCD (`48×32`, `touch_capable: false`).
+- **Secondary Display (`display_id = 1`)**: Active on NDS bottom touchscreen (`256×192`, `touch_capable: true`) and Dreamcast VMU monochrome LCD (`48×32`, `touch_capable: false`), and reused uniformly by planned 3DS bottom touchscreen (`320×240`, `touch_capable: true`).
 
 `apps/web` reads `SystemDescriptor::input_ports` at core load time to auto-generate keyboard/gamepad remapping UIs and responsive **neutral MIT SVG virtual touch overlays**. Per-frame state is packed into the 128-byte binary `InputFrame` struct shared directly with WASM linear memory (and reused verbatim by `.wmov` v2 movie files).
 
