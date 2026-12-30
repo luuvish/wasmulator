@@ -17,9 +17,10 @@ use wasmulator_core_api::{
     CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_native_engine::{
-    allocate_framebuffer_for_descriptor, create_native_machine_with_jit, mount_cue_disc,
-    mount_synthetic_smoke, native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path,
-    JitBackendKind, LoadSystemParams, NativeMachine, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB,
+    allocate_framebuffer_for_descriptor, apply_n64_runtime_config, create_native_machine_with_jit,
+    inspect_n64_runtime_config, mount_cue_disc, mount_synthetic_smoke, native_jit_supported,
+    resolve_jit_backend, resolve_media_slot_for_path, JitBackendKind, LoadSystemParams,
+    N64RuntimeConfigUpdate, NativeMachine, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB,
     MIN_REWIND_CAP_MB,
 };
 use wasmulator_renderer_wgpu::{BuiltInPostShader, GpuBackendKind, HostWgpuRenderer};
@@ -41,6 +42,101 @@ use crate::video_encoder::{AdaptiveVideoEncoder, ClientVideoCapabilities, VideoM
 use crate::LOCAL_SERVER_PROTOCOL_VERSION;
 
 const CURRENT_SAVESTATE_SCHEMA: u16 = 1;
+const MAX_UPSCALED_2D_WIDTH: u16 = 2560;
+const MAX_UPSCALED_2D_HEIGHT: u16 = 2048;
+
+/// Last rendered host `wgpu` 3D (`WGP1`) framebuffer retained across idle/static frames so
+/// static-frame 3D ROMs (e.g. N64 `HelloWorldRDP` at `2×–4×`) never thrash resolution back down
+/// to native `1×` when subsequent frames emit zero `WGP1` commands.
+struct Cached3dFrame {
+    width: u16,
+    height: u16,
+    rgba: Vec<u8>,
+    fb2d_sig: Option<(u16, u16, u64)>,
+}
+
+/// Fast deterministic FNV-1a 64-bit digest for 2D framebuffer static-frame detection.
+fn hash_framebuffer_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in bytes.chunks_exact(8) {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h ^= word;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in bytes.chunks_exact(8).remainder() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Parses `controllerPaks` / `controllerPak` RPC payloads into `(port_0_to_3, kind_slug)` entries.
+/// Accepts:
+/// - Array of `1..=4` strings (`["rumble", "mempak", "none", "mempak"]`)
+/// - Array of `{ port, kind | pak }` objects (`[{ "port": 0, "kind": "rumble" }]`)
+/// - Single `{ port, kind | pak }` object (`{ "port": 0, "kind": "rumble" }`)
+fn parse_controller_paks_param(
+    val: &serde_json::Value,
+    out: &mut Vec<(u8, String)>,
+) -> Result<(), ServerError> {
+    let parse_obj = |obj: &serde_json::Map<String, serde_json::Value>| -> Result<(u8, String), ServerError> {
+        let port = obj
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                ServerError::Config(String::from(
+                    "controllerPaks object requires integer 'port' (0..=3)",
+                ))
+            })?;
+        if port >= 4 {
+            return Err(ServerError::Config(format!(
+                "invalid controllerPaks port '{port}' (expected 0..=3)"
+            )));
+        }
+        let kind = obj
+            .get("kind")
+            .or_else(|| obj.get("pak"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ServerError::Config(String::from(
+                    "controllerPaks object requires string 'kind' or 'pak'",
+                ))
+            })?;
+        Ok((port as u8, kind.to_string()))
+    };
+
+    match val {
+        serde_json::Value::Array(arr) => {
+            if arr.len() > 4 {
+                return Err(ServerError::Config(format!(
+                    "controllerPaks array has {} entries (maximum 4 ports)",
+                    arr.len()
+                )));
+            }
+            for (idx, item) in arr.iter().enumerate() {
+                match item {
+                    serde_json::Value::String(s) => out.push((idx as u8, s.clone())),
+                    serde_json::Value::Object(obj) => out.push(parse_obj(obj)?),
+                    other => {
+                        return Err(ServerError::Config(format!(
+                            "invalid controllerPaks entry at index {idx}: {other}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(obj) => {
+            out.push(parse_obj(obj)?);
+            Ok(())
+        }
+        other => Err(ServerError::Config(format!(
+            "invalid controllerPaks value '{other}' (expected array or {{port, kind}} object)"
+        ))),
+    }
+}
 
 /// Configuration for a single [`ServerSession`] instance.
 #[derive(Clone, Debug)]
@@ -79,6 +175,7 @@ pub struct ServerSession {
     jit_backend: JitBackendKind,
     audio_format: AudioSampleFormat,
     internal_3d_scale: u8,
+    cached_3d_frame: Option<Cached3dFrame>,
     frame_seq: u32,
     last_input: InputFrame,
     last_video_codec: VideoCodec,
@@ -113,6 +210,7 @@ impl ServerSession {
             jit_backend,
             audio_format: AudioSampleFormat::F32Le,
             internal_3d_scale: 1,
+            cached_3d_frame: None,
             frame_seq: 0,
             last_input: InputFrame::neutral(),
             last_video_codec: VideoCodec::RawRgba,
@@ -203,9 +301,22 @@ impl ServerSession {
         let mut primary_codec = self.last_video_codec;
 
         // Render and encode presented displays (display 0 primary, display 1 secondary e.g. NDS).
-        let use_wgp1_3d = machine.descriptor().supports_gpu_3d
+        // N64 always routes non-empty `WGP1` frames through `HostWgpuRenderer::execute_wgp1` even at
+        // `internalScale == 1` so Compute LLE / HLE RDP pipelines stay live at 1×..4×.
+        let is_n64 = self.active_system == Some(SystemId::N64);
+        let supports_gpu_3d = machine.descriptor().supports_gpu_3d;
+        let use_wgp1_3d = supports_gpu_3d
             && !self.gpu_commands.is_empty()
-            && self.internal_3d_scale > 1;
+            && (self.internal_3d_scale > 1 || is_n64);
+        let primary_fb2d_sig = self.framebuffer.meta(0).and_then(|meta| {
+            if meta.presented && meta.width > 0 && meta.height > 0 {
+                self.framebuffer
+                    .presented_pixels(0)
+                    .map(|px| (meta.width, meta.height, hash_framebuffer_bytes(px)))
+            } else {
+                None
+            }
+        });
 
         for display_id in 0..2u8 {
             if display_id == 0 && use_wgp1_3d {
@@ -219,21 +330,62 @@ impl ServerSession {
                         .encode_rgba(frame_seq, 0, r3d.width, r3d.height, &r3d.rgba)?;
                     total_encode_ms += enc.encode_ms;
                     primary_codec = enc.packet.header.codec;
+                    self.cached_3d_frame = Some(Cached3dFrame {
+                        width: r3d.width,
+                        height: r3d.height,
+                        rgba: r3d.rgba,
+                        fb2d_sig: primary_fb2d_sig,
+                    });
                     messages.push(ServerMessage::VideoPacket(enc.packet));
                     continue;
                 }
+                self.cached_3d_frame = None;
+            } else if display_id == 0 && self.gpu_commands.is_empty() {
+                if let Some(ref cached) = self.cached_3d_frame {
+                    // Retain the last rendered scaled WGP1 3D framebuffer on static/idle frames
+                    // (e.g. HelloWorldRDP at 2×–4×) instead of snapping resolution back down to 1×.
+                    if primary_fb2d_sig.is_none() || primary_fb2d_sig == cached.fb2d_sig {
+                        let enc = self.encoder.encode_rgba(
+                            frame_seq,
+                            0,
+                            cached.width,
+                            cached.height,
+                            &cached.rgba,
+                        )?;
+                        total_encode_ms += enc.encode_ms;
+                        primary_codec = enc.packet.header.codec;
+                        messages.push(ServerMessage::VideoPacket(enc.packet));
+                        continue;
+                    }
+                }
+                // Genuine CPU-drawn 2D screen update: drop stale 3D cache and render 2D below.
+                self.cached_3d_frame = None;
             }
 
             if let Some(meta) = self.framebuffer.meta(display_id) {
                 if meta.presented && meta.width > 0 && meta.height > 0 {
                     if let Some(pixels) = self.framebuffer.presented_pixels(display_id) {
+                        let (out_w, out_h) = if display_id == 0
+                            && supports_gpu_3d
+                            && self.internal_3d_scale > 1
+                        {
+                            let sw = meta.width.saturating_mul(u16::from(self.internal_3d_scale));
+                            let sh = meta.height.saturating_mul(u16::from(self.internal_3d_scale));
+                            if sw <= MAX_UPSCALED_2D_WIDTH && sh <= MAX_UPSCALED_2D_HEIGHT {
+                                (sw, sh)
+                            } else {
+                                (meta.width, meta.height)
+                            }
+                        } else {
+                            (meta.width, meta.height)
+                        };
                         let rendered = self.renderer.render_2d(
                             meta.width,
                             meta.height,
                             meta.format,
                             pixels,
-                            meta.width,
-                            meta.height,
+                            out_w,
+                            out_h,
                             frame_seq,
                         )?;
                         total_gpu_ms += rendered.gpu_ms;
@@ -403,6 +555,7 @@ impl ServerSession {
         });
         self.rewind.clear();
         self.encoder.reset_all_displays();
+        self.cached_3d_frame = None;
         self.cheats.clear();
         self.frame_seq = 0;
 
@@ -464,6 +617,7 @@ impl ServerSession {
         machine.reset(kind);
         self.rewind.clear();
         self.encoder.reset_all_displays();
+        self.cached_3d_frame = None;
         Ok(serde_json::json!({ "reset": kind_str }))
     }
 
@@ -471,6 +625,7 @@ impl ServerSession {
         &mut self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ServerError> {
+        let mut invalidate_cached_3d = false;
         let mut shader_result = None;
         if let Some(custom_json) = params
             .get("customShaderJson")
@@ -478,6 +633,7 @@ impl ServerSession {
             .and_then(|v| v.as_str())
         {
             shader_result = Some(self.renderer.set_custom_shader_json(custom_json));
+            invalidate_cached_3d = true;
         } else if let Some(shader_slug) = params.get("shader").and_then(|v| v.as_str()) {
             let shader = BuiltInPostShader::from_slug(shader_slug)
                 .ok_or_else(|| ServerError::Config(format!("unknown shader '{shader_slug}'")))?;
@@ -495,6 +651,7 @@ impl ServerSession {
                     p
                 });
             shader_result = Some(self.renderer.set_built_in_shader(shader, custom_params));
+            invalidate_cached_3d = true;
         }
 
         if let Some(lcd_gamma) = params
@@ -503,14 +660,123 @@ impl ServerSession {
             .and_then(|v| v.as_bool())
         {
             self.renderer.set_lcd_gamma(lcd_gamma);
+            invalidate_cached_3d = true;
         }
 
+        let n64_video_obj = params
+            .get("n64VideoOptions")
+            .or_else(|| params.get("n64_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let mut scale_updated: Option<u8> = None;
         if let Some(scale) = params
             .get("internalScale")
             .or_else(|| params.get("internal_scale"))
+            .or_else(|| {
+                n64_video_obj.and_then(|obj| {
+                    obj.get("internalScale")
+                        .or_else(|| obj.get("internal_scale"))
+                })
+            })
             .and_then(|v| v.as_u64())
         {
-            self.internal_3d_scale = (scale as u8).clamp(1, 4);
+            let clamped = (scale as u8).clamp(1, 4);
+            if clamped != self.internal_3d_scale {
+                invalidate_cached_3d = true;
+            }
+            self.internal_3d_scale = clamped;
+            scale_updated = Some(clamped);
+        }
+
+        // Parse N64 runtime config RPC fields (camelCase + snake_case aliases).
+        let mut n64_update = N64RuntimeConfigUpdate {
+            rsp_mode: params
+                .get("n64RspMode")
+                .or_else(|| params.get("rspMode"))
+                .or_else(|| params.get("n64_rsp_mode"))
+                .or_else(|| params.get("rsp_mode"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            rdp_mode: params
+                .get("n64RdpMode")
+                .or_else(|| params.get("rdpMode"))
+                .or_else(|| params.get("n64_rdp_mode"))
+                .or_else(|| params.get("rdp_mode"))
+                .or_else(|| {
+                    n64_video_obj.and_then(|obj| {
+                        obj.get("rdpMode")
+                            .or_else(|| obj.get("rdp_mode"))
+                            .or_else(|| obj.get("n64RdpMode"))
+                    })
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            expansion_pak: params
+                .get("n64ExpansionPak")
+                .or_else(|| params.get("expansionPak"))
+                .or_else(|| params.get("n64_expansion_pak"))
+                .or_else(|| params.get("expansion_pak"))
+                .and_then(|v| v.as_bool()),
+            region: params
+                .get("n64Region")
+                .or_else(|| params.get("n64_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::N64) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            internal_scale: scale_updated,
+            vi_aa_divot: params
+                .get("viAaDivot")
+                .or_else(|| params.get("n64ViAaDivot"))
+                .or_else(|| params.get("vi_aa_divot"))
+                .or_else(|| params.get("n64_vi_aa_divot"))
+                .or_else(|| {
+                    n64_video_obj.and_then(|obj| {
+                        obj.get("viAaDivot").or_else(|| obj.get("vi_aa_divot"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            vi_gamma: params
+                .get("viGamma")
+                .or_else(|| params.get("n64ViGamma"))
+                .or_else(|| params.get("vi_gamma"))
+                .or_else(|| params.get("n64_vi_gamma"))
+                .or_else(|| {
+                    n64_video_obj
+                        .and_then(|obj| obj.get("viGamma").or_else(|| obj.get("vi_gamma")))
+                })
+                .and_then(|v| v.as_bool()),
+            widescreen_16x9: params
+                .get("widescreen16x9")
+                .or_else(|| params.get("n64Widescreen16x9"))
+                .or_else(|| params.get("widescreen_16x9"))
+                .or_else(|| params.get("n64_widescreen"))
+                .or_else(|| {
+                    n64_video_obj.and_then(|obj| {
+                        obj.get("widescreen16x9")
+                            .or_else(|| obj.get("widescreen_16x9"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            controller_paks: Vec::new(),
+        };
+
+        if let Some(paks_val) = params
+            .get("controllerPaks")
+            .or_else(|| params.get("n64ControllerPaks"))
+            .or_else(|| params.get("controller_paks"))
+            .or_else(|| params.get("controllerPak"))
+            .or_else(|| params.get("n64ControllerPak"))
+            .or_else(|| params.get("controller_pak"))
+        {
+            parse_controller_paks_param(paks_val, &mut n64_update.controller_paks)?;
         }
 
         if let Some(audio_fmt) = params
@@ -531,6 +797,7 @@ impl ServerSession {
 
         let mut rw_cfg = self.rewind.config();
         let mut rw_changed = false;
+        let mut explicit_rw_stride = false;
         if let Some(enabled) = params
             .get("rewindEnabled")
             .or_else(|| params.get("rewind_enabled"))
@@ -556,18 +823,62 @@ impl ServerSession {
         {
             rw_cfg.stride = (stride as u8).clamp(1, 10);
             rw_changed = true;
+            explicit_rw_stride = true;
         }
         if rw_changed {
             self.rewind.set_config(rw_cfg);
         }
 
-        Ok(serde_json::json!({
+        let mut n64_snapshot = None;
+        if self.active_system == Some(SystemId::N64) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !n64_update.is_empty() {
+                    let affects_video_or_mode = n64_update.rsp_mode.is_some()
+                        || n64_update.rdp_mode.is_some()
+                        || n64_update.expansion_pak.is_some()
+                        || n64_update.region.is_some()
+                        || n64_update.internal_scale.is_some()
+                        || n64_update.vi_aa_divot.is_some()
+                        || n64_update.vi_gamma.is_some()
+                        || n64_update.widescreen_16x9.is_some();
+                    if let Some(snap) = apply_n64_runtime_config(machine.as_mut(), &n64_update)? {
+                        if affects_video_or_mode {
+                            invalidate_cached_3d = true;
+                        }
+                        if snap.rdram_resized {
+                            self.rewind.clear();
+                            if !explicit_rw_stride {
+                                let mut updated_rw = self.rewind.config();
+                                updated_rw.stride =
+                                    machine.descriptor().default_rewind_stride.clamp(1, 10);
+                                self.rewind.set_config(updated_rw);
+                            }
+                            self.encoder.reset_all_displays();
+                            invalidate_cached_3d = true;
+                        }
+                        n64_snapshot = Some(snap);
+                    }
+                } else {
+                    n64_snapshot = inspect_n64_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        if invalidate_cached_3d {
+            self.cached_3d_frame = None;
+        }
+
+        let mut out = serde_json::json!({
             "activeShader": self.renderer.active_shader_name(),
             "shaderApply": shader_result,
             "internalScale": self.internal_3d_scale,
             "rewindCapMb": self.rewind_cap_mb,
             "rewindEnabled": self.rewind.config().enabled,
-        }))
+        });
+        if let Some(snap) = n64_snapshot {
+            out["n64Config"] = serde_json::to_value(snap)?;
+        }
+        Ok(out)
     }
 
     fn op_save_state(
@@ -642,6 +953,7 @@ impl ServerSession {
             verify_fp,
         )?;
         self.encoder.reset_all_displays();
+        self.cached_3d_frame = None;
 
         Ok(serde_json::json!({
             "restored": true,
@@ -841,6 +1153,7 @@ impl ServerSession {
                 self.frame_seq = self.frame_seq.wrapping_add(1);
                 let frame_seq = self.frame_seq;
                 self.encoder.reset_all_displays();
+                self.cached_3d_frame = None;
                 for display_id in 0..2u8 {
                     if let Some(meta) = self.framebuffer.meta(display_id) {
                         if meta.presented && meta.width > 0 && meta.height > 0 {
@@ -1055,6 +1368,7 @@ impl ServerSession {
                 });
                 self.rewind.clear();
                 self.encoder.reset_all_displays();
+                self.cached_3d_frame = None;
                 self.machine = Some(machine);
                 self.active_system = Some(sys);
             }
@@ -1096,6 +1410,7 @@ impl ServerSession {
                 let size_bytes = bytes.len() as u64;
                 machine.mount_media(slot_id, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
                 self.encoder.reset_all_displays();
+                self.cached_3d_frame = None;
                 Ok(serde_json::json!({
                     "mounted": true,
                     "mode": "inline",
@@ -1126,6 +1441,7 @@ impl ServerSession {
                 );
                 machine.mount_media(slot_id, Box::new(lru))?;
                 self.encoder.reset_all_displays();
+                self.cached_3d_frame = None;
                 Ok(serde_json::json!({
                     "mounted": true,
                     "mode": "remote-chunks",
@@ -1153,6 +1469,7 @@ impl ServerSession {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u8;
         machine.eject_media(slot_id)?;
+        self.cached_3d_frame = None;
         Ok(serde_json::json!({
             "ejected": true,
             "slotId": slot_id,
@@ -1563,5 +1880,396 @@ mod tests {
             })
             .expect("expected FrameMeta");
         assert_eq!(fm.jit_mode, JitMode::Ir);
+    }
+
+    #[cfg(feature = "sys-n64")]
+    fn build_static_frame_n64_rdp_z64() -> Vec<u8> {
+        const BOOT_PC: u32 = 0x8000_0400;
+        const FB_PHYS: u32 = 0x0010_0000;
+        const RDP_LIST_PHYS: u32 = 0x0015_0000;
+
+        fn lui(rt: u32, imm: u16) -> u32 {
+            (0x0F << 26) | ((rt & 31) << 16) | u32::from(imm)
+        }
+        fn ori(rt: u32, rs: u32, imm: u16) -> u32 {
+            (0x0D << 26) | ((rs & 31) << 21) | ((rt & 31) << 16) | u32::from(imm)
+        }
+        fn addiu(rt: u32, rs: u32, imm: i16) -> u32 {
+            (0x09 << 26) | ((rs & 31) << 21) | ((rt & 31) << 16) | u32::from(imm as u16)
+        }
+        fn sw(rt: u32, off: i16, base: u32) -> u32 {
+            (0x2B << 26) | ((base & 31) << 21) | ((rt & 31) << 16) | u32::from(off as u16)
+        }
+        fn beq(rs: u32, rt: u32, rel_words: i16) -> u32 {
+            (0x04 << 26) | ((rs & 31) << 21) | ((rt & 31) << 16) | u32::from(rel_words as u16)
+        }
+        fn li32(out: &mut Vec<u32>, rt: u32, val: u32) {
+            out.push(lui(rt, (val >> 16) as u16));
+            let lo = (val & 0xFFFF) as u16;
+            if lo != 0 {
+                out.push(ori(rt, rt, lo));
+            }
+        }
+
+        let mut c = Vec::new();
+        // Configure VI: 320x240 RGBA5551 at FB_PHYS
+        c.push(lui(16, 0xA440));
+        li32(&mut c, 8, 0x0000_0302);
+        c.push(sw(8, 0x00, 16));
+        li32(&mut c, 8, FB_PHYS);
+        c.push(sw(8, 0x04, 16));
+        c.push(addiu(8, 0, 320));
+        c.push(sw(8, 0x08, 16));
+        c.push(addiu(8, 0, 0x200));
+        c.push(sw(8, 0x0C, 16));
+        li32(&mut c, 8, (108 << 16) | 748);
+        c.push(sw(8, 0x24, 16));
+        li32(&mut c, 8, (37 << 16) | 517);
+        c.push(sw(8, 0x28, 16));
+        c.push(addiu(8, 0, 0x0200));
+        c.push(sw(8, 0x30, 16));
+        c.push(addiu(8, 0, 0x0400));
+        c.push(sw(8, 0x34, 16));
+
+        // Submit ONE RDP display list (SetColorImage, SetScissor, SetOtherModes(Fill),
+        // SetFillColor, FillRectangle, SyncFull) then spin forever with no further RDP commands.
+        li32(&mut c, 19, 0xA000_0000 | RDP_LIST_PHYS);
+        c.push(lui(20, 0xA410));
+
+        li32(&mut c, 8, 0xFF10_013F);
+        c.push(sw(8, 0x00, 19));
+        li32(&mut c, 8, FB_PHYS);
+        c.push(sw(8, 0x04, 19));
+
+        li32(&mut c, 8, 0xED00_0000);
+        c.push(sw(8, 0x08, 19));
+        li32(&mut c, 8, ((320 << 2) << 12) | (240 << 2));
+        c.push(sw(8, 0x0C, 19));
+
+        li32(&mut c, 8, 0xEF30_0000);
+        c.push(sw(8, 0x10, 19));
+        c.push(sw(0, 0x14, 19));
+
+        li32(&mut c, 8, 0xF700_0000);
+        c.push(sw(8, 0x18, 19));
+        li32(&mut c, 8, 0x07C1_07C1);
+        c.push(sw(8, 0x1C, 19));
+
+        li32(&mut c, 8, 0xF600_0000 | ((319 << 2) << 12) | (239 << 2));
+        c.push(sw(8, 0x20, 19));
+        c.push(sw(0, 0x24, 19));
+
+        li32(&mut c, 8, 0xE900_0000);
+        c.push(sw(8, 0x28, 19));
+        c.push(sw(0, 0x2C, 19));
+
+        li32(&mut c, 8, RDP_LIST_PHYS);
+        c.push(sw(8, 0x00, 20));
+        li32(&mut c, 8, RDP_LIST_PHYS + 48);
+        c.push(sw(8, 0x04, 20));
+
+        // Static idle loop (`beq $zero, $zero, -1; nop`)
+        c.push(beq(0, 0, -1));
+        c.push(0);
+
+        let mut rom = vec![0u8; 0x2000];
+        rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[4..8].copy_from_slice(&0x0000_000Fu32.to_be_bytes());
+        rom[8..12].copy_from_slice(&BOOT_PC.to_be_bytes());
+        rom[12..16].copy_from_slice(&0x0000_1444u32.to_be_bytes());
+        rom[0x20..0x34].copy_from_slice(b"STATIC RDP TEST     ");
+        rom[0x3B..0x40].copy_from_slice(b"NWME\x00");
+        for (i, w) in c.iter().enumerate() {
+            let off = 0x1000 + i * 4;
+            rom[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        rom
+    }
+
+    #[cfg(feature = "sys-n64")]
+    #[test]
+    fn n64_session_executes_wgp1_at_1x_and_4x_forwards_config_savestate_and_rewind() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "n64", "syntheticSmoke": true }),
+        ));
+        assert!(load_resp.ok, "N64 load failed: {:?}", load_resp.error);
+        assert_eq!(session.internal_3d_scale, 1);
+
+        // 1. Live N64 frames at 1x MUST execute HostWgpuRenderer::execute_wgp1 (Bug 7).
+        let mut dims_1x = None;
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            for m in msgs {
+                if let ServerMessage::VideoPacket(v) = m {
+                    dims_1x = Some((v.header.width, v.header.height));
+                }
+            }
+        }
+        assert_eq!(dims_1x, Some((320, 240)));
+        assert!(
+            session.cached_3d_frame.is_some(),
+            "N64 1x frame with WGP1 commands must execute execute_wgp1"
+        );
+
+        // 2. Forward ALL N64 runtime config RPCs via op_set_config (Bug 8), including internalScale 4x.
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "internalScale": 4,
+                "n64RspMode": "hle",
+                "n64RdpMode": "hle",
+                "n64Region": "pal",
+                "viAaDivot": false,
+                "viGamma": false,
+                "widescreen16x9": true,
+                "controllerPaks": ["rumble", "mempak", "none", "rumble"]
+            }),
+        ));
+        assert!(cfg_resp.ok, "N64 set_config failed: {:?}", cfg_resp.error);
+        let cfg_res = cfg_resp.result.unwrap();
+        assert_eq!(cfg_res["internalScale"], 4);
+        assert_eq!(cfg_res["n64Config"]["internalScale"], 4);
+        assert_eq!(cfg_res["n64Config"]["rspMode"], "hle");
+        assert_eq!(cfg_res["n64Config"]["rdpMode"], "hle");
+        assert_eq!(cfg_res["n64Config"]["region"], "pal");
+        assert_eq!(cfg_res["n64Config"]["viAaDivot"], false);
+        assert_eq!(cfg_res["n64Config"]["viGamma"], false);
+        assert_eq!(cfg_res["n64Config"]["widescreen16x9"], true);
+        assert_eq!(
+            cfg_res["n64Config"]["controllerPaks"],
+            serde_json::json!(["rumble", "mempak", "none", "rumble"])
+        );
+        assert!(
+            session.cached_3d_frame.is_none(),
+            "mode/scale change must clear cached 3D frame"
+        );
+
+        // Live 4x frame streams 1280x960 via execute_wgp1 with updated N64Machine::video_options!
+        let msgs_4x = session
+            .step_input_packet(InputPacket {
+                input_seq: 4,
+                client_ts_us: 4 * 16_667,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let v_4x = msgs_4x
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) => Some(v),
+                _ => None,
+            })
+            .expect("expected 4x VideoPacket");
+        assert_eq!((v_4x.header.width, v_4x.header.height), (1280, 960));
+
+        // Alias keys (`rspMode`, `rdpMode`, single `{port, kind}` controllerPaks, `n64ExpansionPak`).
+        let (cfg_resp2, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "rspMode": "lle",
+                "rdpMode": "webgpu-lle",
+                "n64Region": "ntsc",
+                "n64ExpansionPak": false,
+                "controllerPaks": { "port": 2, "kind": "rumble" },
+                "rewindStride": 1
+            }),
+        ));
+        assert!(cfg_resp2.ok, "N64 alias set_config failed: {:?}", cfg_resp2.error);
+        let cfg_res2 = cfg_resp2.result.unwrap();
+        assert_eq!(cfg_res2["n64Config"]["rspMode"], "lle");
+        assert_eq!(cfg_res2["n64Config"]["rdpMode"], "webgpu-lle");
+        assert_eq!(cfg_res2["n64Config"]["region"], "ntsc");
+        assert_eq!(cfg_res2["n64Config"]["expansionPak"], false);
+        assert_eq!(cfg_res2["n64Config"]["rdramResized"], true);
+        assert_eq!(cfg_res2["n64Config"]["controllerPaks"][2], "rumble");
+
+        // Invalid N64 config RPC rejected cleanly.
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::SetConfig,
+            serde_json::json!({ "n64RspMode": "invalid-mode" }),
+        ));
+        assert!(!bad_resp.ok);
+
+        // 3. Step a few frames at 1x, then verify SaveState + LoadState + Rewind on N64.
+        let (scale1_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::SetConfig,
+            serde_json::json!({ "internalScale": 1 }),
+        ));
+        assert!(scale1_resp.ok);
+
+        for seq in 5..=9u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok, "N64 save_state failed: {:?}", save_resp.error);
+        let save_res = save_resp.result.unwrap();
+        assert_eq!(save_res["system"], "n64");
+        let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
+
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(
+            load_state_resp.ok,
+            "N64 load_state failed: {:?}",
+            load_state_resp.error
+        );
+        assert_eq!(load_state_resp.result.unwrap()["system"], "n64");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            8,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "N64 rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty(), "N64 rewind must emit restored video packet");
+    }
+
+    #[cfg(feature = "sys-n64")]
+    #[test]
+    fn n64_session_eliminates_static_frame_resolution_thrashing_at_4x() {
+        let rom = build_static_frame_n64_rdp_z64();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "n64",
+                "internalScale": 4,
+                "romBase64": BASE64_STD.encode(&rom),
+            }),
+        ));
+        assert!(load_resp.ok, "N64 static ROM load failed: {:?}", load_resp.error);
+
+        // Frame 1 executes RDP commands -> 1280x960 via execute_wgp1.
+        let msgs1 = session
+            .step_input_packet(InputPacket {
+                input_seq: 1,
+                client_ts_us: 16_667,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        assert!(
+            !session.gpu_commands.is_empty(),
+            "frame 1 must emit WGP1 commands"
+        );
+        let v1 = msgs1
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) => Some(v),
+                _ => None,
+            })
+            .expect("frame 1 VideoPacket");
+        assert_eq!((v1.header.width, v1.header.height), (1280, 960));
+
+        // Frames 2..=4 have zero RDP commands (`gpu_commands.is_empty()`), yet MUST retain
+        // 1280x960 without snapping back to 320x240!
+        for seq in 2..=4u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            assert!(
+                session.gpu_commands.is_empty(),
+                "static frame {seq} must have empty gpu_commands"
+            );
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) => Some(v),
+                    _ => None,
+                })
+                .expect("static frame VideoPacket");
+            assert_eq!(
+                (vp.header.width, vp.header.height),
+                (1280, 960),
+                "static frame {seq} must not snap down to 320x240"
+            );
+        }
+
+        // Changing internalScale resets cached 3D frame and scales 2D consistently to 2x (640x480).
+        let (scale2_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({ "internalScale": 2 }),
+        ));
+        assert!(scale2_resp.ok);
+        assert!(session.cached_3d_frame.is_none());
+
+        let msgs5 = session
+            .step_input_packet(InputPacket {
+                input_seq: 5,
+                client_ts_us: 5 * 16_667,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let v5 = msgs5
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) => Some(v),
+                _ => None,
+            })
+            .expect("frame 5 VideoPacket");
+        assert_eq!((v5.header.width, v5.header.height), (640, 480));
+
+        // Reset clears cached 3D frame cleanly and re-runs initial RDP frame at 2x (640x480).
+        let (reset_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::Reset,
+            serde_json::json!({ "kind": "hard" }),
+        ));
+        assert!(reset_resp.ok);
+        assert!(session.cached_3d_frame.is_none());
+        let msgs6 = session
+            .step_input_packet(InputPacket {
+                input_seq: 6,
+                client_ts_us: 6 * 16_667,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let v6 = msgs6
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) => Some(v),
+                _ => None,
+            })
+            .expect("post-reset VideoPacket");
+        assert_eq!((v6.header.width, v6.header.height), (640, 480));
+        assert!(session.cached_3d_frame.is_some());
     }
 }

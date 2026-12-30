@@ -96,6 +96,10 @@ class FetchSuitesTests(unittest.TestCase):
             "pce-keyboard-test",
             "x68k-single-step-m68000",
             "x68k-testipl",
+            "n64-hash-bench",
+            "n64-small64",
+            "n64-controller-test",
+            "n64-peterlemon",
         ):
             self.assertIn(required_suite, suite_ids)
 
@@ -663,6 +667,111 @@ class FetchSuitesTests(unittest.TestCase):
             self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
         self.assertEqual(covered_x68k_images, x68k_generated_rels)
         self.assertEqual(covered_x68k_profiles, valid_x68k_profiles)
+
+        # Cross-validate Phase 14 N64 fetch-suites pins, tests/suites/n64.toml, and WMOV v2 smoke movie.
+        pinned_n64_suites = (
+            "n64-hash-bench",
+            "n64-small64",
+            "n64-controller-test",
+            "n64-peterlemon",
+        )
+        for n64_suite_id in pinned_n64_suites:
+            entry = suites_by_id[n64_suite_id]
+            self.assertEqual(entry["system"], "n64")
+            self.assertEqual(entry["tier"], 2)
+            self.assertIn(entry["license"], fetch_suites.ALLOWED_LICENSES)
+            self.assertTrue(entry["assets"], f"N64 suite {n64_suite_id} must declare assets")
+            for asset in entry["assets"]:
+                self.assertTrue(
+                    fetch_suites.is_valid_sha256(asset["sha256"]),
+                    f"N64 asset {n64_suite_id}/{asset['id']} missing valid SHA-256 pin",
+                )
+
+        n64_suite_path = repo_root / "tests" / "suites" / "n64.toml"
+        self.assertTrue(n64_suite_path.is_file())
+        n64_suite_text = n64_suite_path.read_text(encoding="utf-8")
+        n64_suite = fetch_suites.loads_toml(n64_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(n64_suite_text), n64_suite)
+        self.assertEqual(n64_suite["schema_version"], 1)
+        self.assertEqual(n64_suite["system"], "n64")
+        self.assertEqual(n64_suite["asset_root"], "local/test-suites")
+        self.assertEqual(n64_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        n64_det = n64_suite["determinism"]
+        self.assertEqual(n64_det["total_frames"], 120)
+        self.assertEqual(n64_det["save_state_split_frame"], 60)
+        self.assertEqual(n64_det["rewind_frames"], 30)
+
+        seen_n64_cases: set[str] = set()
+        covered_n64_pinned_suites: set[str] = set()
+        required_n64_cases = 0
+        for case in n64_suite["cases"]:
+            self.assertNotIn(case["name"], seen_n64_cases)
+            seen_n64_cases.add(case["name"])
+            if case.get("required", True):
+                required_n64_cases += 1
+            case_suite = case["suite"]
+            if case_suite in suites_by_id:
+                self.assertEqual(suites_by_id[case_suite]["system"], "n64")
+                covered_n64_pinned_suites.add(case_suite)
+                rom_rel = case.get("rom", "")
+                self.assertTrue(rom_rel, f"N64 pinned case {case['name']} missing rom path")
+                self.assertIn(
+                    rom_rel,
+                    all_dests,
+                    f"N64 case {case['name']} references unprocured ROM {rom_rel}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_n64_cases, 3)
+        self.assertEqual(covered_n64_pinned_suites, set(pinned_n64_suites))
+
+        n64_movie_path = repo_root / n64_det["smoke_movie"]
+        self.assertTrue(n64_movie_path.is_file())
+        n64_movie_lines = [
+            json.loads(line)
+            for line in n64_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        n64_hdr = n64_movie_lines[0]
+        self.assertEqual(n64_hdr["type"], "header")
+        self.assertEqual(n64_hdr["version"], 2)
+        self.assertEqual(n64_hdr["system"], "n64")
+        self.assertEqual(n64_hdr["total_frames"], n64_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(n64_hdr[fp_key]))
+
+        n64_cursor = 0
+        n64_pad_union = 0
+        n64_axes_seen: list[list[int]] = [[], [], [], []]
+        for entry in n64_movie_lines[1:]:
+            self.assertEqual(entry["frame"], n64_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            n64_cursor += rep
+            for port_idx in range(4):
+                n64_pad_union |= int(entry.get(f"pad{port_idx}", 0))
+                axes_key = f"pad{port_idx}_axes"
+                if axes_key in entry:
+                    axes = entry[axes_key]
+                    self.assertEqual(len(axes), 6)
+                    for val in axes[:2]:
+                        self.assertGreaterEqual(val, -32768)
+                        self.assertLessEqual(val, 32767)
+                    n64_axes_seen[port_idx].extend(axes[:2])
+        self.assertEqual(n64_cursor, n64_hdr["total_frames"])
+        # All 14 N64 neutral digital buttons (D-Pad + A/B + L/R + Start + Z + C-Up/Down/Left/Right)
+        expected_n64_buttons = 0x00F8_0B3F
+        self.assertEqual(
+            n64_pad_union & expected_n64_buttons,
+            expected_n64_buttons,
+            f"N64 smoke movie must exercise all 14 buttons (0x{expected_n64_buttons:08X}), got 0x{n64_pad_union:08X}",
+        )
+        for port_idx, vals in enumerate(n64_axes_seen):
+            self.assertTrue(
+                any(v > 0 for v in vals) and any(v < 0 for v in vals),
+                f"N64 smoke movie must exercise +/- analog stick deflections on port {port_idx}",
+            )
 
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:

@@ -57,11 +57,13 @@ pub use video_encoder::{
     VideoModePreference, TIER_A_MAX_HEIGHT, TIER_A_MAX_WIDTH,
 };
 pub use wasmulator_native_engine::{
-    available_system_slugs, available_systems, build_synthetic_nes_rom, create_native_machine,
-    create_native_machine_with_jit, infer_system_from_extension, native_jit_supported,
-    open_host_file_lru, resolve_jit_backend, resolve_media_slot_for_path, GrowableHostSaveStorage,
-    HostFileBlockStorage, JitBackendKind, LoadSystemParams, NativeEngineError, NativeMachine,
-    DEFAULT_HOST_LRU_BLOCKS, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
+    apply_n64_runtime_config, available_system_slugs, available_systems, build_synthetic_nes_rom,
+    create_native_machine, create_native_machine_with_jit, infer_system_from_extension,
+    inspect_n64_runtime_config, native_jit_supported, open_host_file_lru, resolve_jit_backend,
+    resolve_media_slot_for_path, GrowableHostSaveStorage, HostFileBlockStorage, JitBackendKind,
+    LoadSystemParams, N64RuntimeConfigSnapshot, N64RuntimeConfigUpdate, NativeEngineError,
+    NativeMachine, DEFAULT_HOST_LRU_BLOCKS, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB,
+    MIN_REWIND_CAP_MB,
 };
 pub use wasmulator_renderer_wgpu::{
     build_custom_wgsl_source, parse_custom_shader_json, BuiltInPostShader, CustomShaderPreset,

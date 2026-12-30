@@ -27,10 +27,12 @@ pub use error::NativeEngineError;
 #[cfg(feature = "sys-nds")]
 pub use factory::build_synthetic_nds_rom;
 pub use factory::{
-    allocate_framebuffer_for_descriptor, available_system_slugs, available_systems,
-    build_synthetic_nes_rom, create_native_machine, create_native_machine_with_jit,
-    inspect_native_jit_stats, mount_cue_disc, mount_synthetic_smoke, native_jit_supported,
-    resolve_jit_backend, JitBackendKind, LoadSystemParams, NativeJitRuntimeStats, NativeMachine,
+    allocate_framebuffer_for_descriptor, apply_n64_runtime_config, available_system_slugs,
+    available_systems, build_synthetic_nes_rom, create_native_machine,
+    create_native_machine_with_jit, inspect_n64_runtime_config, inspect_native_jit_stats,
+    mount_cue_disc, mount_synthetic_smoke, native_jit_supported, resolve_jit_backend,
+    JitBackendKind, LoadSystemParams, N64RuntimeConfigSnapshot, N64RuntimeConfigUpdate,
+    NativeJitRuntimeStats, NativeMachine,
 };
 pub use storage::{
     infer_system_from_extension, open_host_file_lru, resolve_media_slot_for_path,

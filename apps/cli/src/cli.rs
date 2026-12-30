@@ -418,9 +418,9 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false)]
     pub n64_widescreen: bool,
 
-    /// N64 Player 1 controller accessory pak (`mempak` [default], `rumble`, `none`).
+    /// N64 controller accessory pak (repeatable; accepts `<kind>` for Port 1 or `<port>=<kind>` for ports `1..=4`, where `<kind>` is `mempak` [default], `rumble`, or `none`; e.g. `--n64-pak 1=rumble --n64-pak 2=mempak`).
     #[arg(long)]
-    pub n64_pak: Option<String>,
+    pub n64_pak: Vec<String>,
 
     /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
@@ -484,8 +484,8 @@ pub struct TestSuiteArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -839,9 +839,9 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = false)]
     pub n64_widescreen: bool,
 
-    /// N64 Player 1 controller accessory pak (`mempak` [default], `rumble`, `none`).
+    /// N64 controller accessory pak (repeatable; accepts `<kind>` for Port 1 or `<port>=<kind>` for ports `1..=4`, where `<kind>` is `mempak` [default], `rumble`, or `none`; e.g. `--n64-pak 1=rumble --n64-pak 2=mempak`).
     #[arg(long)]
-    pub n64_pak: Option<String>,
+    pub n64_pak: Vec<String>,
 
     /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
@@ -949,7 +949,7 @@ impl Default for BenchArgs {
             n64_vi_gamma: None,
             no_n64_vi_gamma: false,
             n64_widescreen: false,
-            n64_pak: None,
+            n64_pak: Vec::new(),
             n64_wasm_jit: false,
             region: None,
             frames: 1200,
@@ -1017,8 +1017,8 @@ pub struct MovieArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1371,9 +1371,9 @@ pub struct DebugArgs {
     #[arg(long, default_value_t = false)]
     pub n64_widescreen: bool,
 
-    /// N64 Player 1 controller accessory pak (`mempak` [default], `rumble`, `none`).
+    /// N64 controller accessory pak (repeatable; accepts `<kind>` for Port 1 or `<port>=<kind>` for ports `1..=4`, where `<kind>` is `mempak` [default], `rumble`, or `none`; e.g. `--n64-pak 1=rumble --n64-pak 2=mempak`).
     #[arg(long)]
-    pub n64_pak: Option<String>,
+    pub n64_pak: Vec<String>,
 
     /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
@@ -1403,8 +1403,8 @@ pub enum GraphicsModeArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1757,9 +1757,9 @@ pub struct TuiArgs {
     #[arg(long, default_value_t = false)]
     pub n64_widescreen: bool,
 
-    /// N64 Player 1 controller accessory pak (`mempak` [default], `rumble`, `none`).
+    /// N64 controller accessory pak (repeatable; accepts `<kind>` for Port 1 or `<port>=<kind>` for ports `1..=4`, where `<kind>` is `mempak` [default], `rumble`, or `none`; e.g. `--n64-pak 1=rumble --n64-pak 2=mempak`).
     #[arg(long)]
-    pub n64_pak: Option<String>,
+    pub n64_pak: Vec<String>,
 
     /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
@@ -4376,7 +4376,102 @@ mod tests {
         assert!(run.no_n64_vi_aa_divot);
         assert!(run.no_n64_vi_gamma);
         assert!(run.n64_widescreen);
-        assert_eq!(run.n64_pak.as_deref(), Some("rumble"));
+        assert_eq!(run.n64_pak, vec![String::from("rumble")]);
         assert!(run.native_jit);
+    }
+
+    #[test]
+    fn cli_n64_pak_supports_repeatable_4p_ports_and_all_subcommand_help_lists_15_systems() {
+        // Repeatable 4P `--n64-pak` across run / bench / debug / tui
+        let cli_run = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "n64",
+            "--n64-pak",
+            "1=rumble",
+            "--n64-pak",
+            "2=mempak",
+            "--n64-pak",
+            "3=none",
+            "--n64-pak",
+            "4=rumble",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli_run.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            run.n64_pak,
+            vec!["1=rumble", "2=mempak", "3=none", "4=rumble"]
+        );
+
+        let cli_bench = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "n64",
+            "--n64-pak",
+            "rumble",
+            "--n64-pak",
+            "2=none",
+        ])
+        .unwrap();
+        let Command::Bench(bench) = cli_bench.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(bench.n64_pak, vec!["rumble", "2=none"]);
+
+        let cli_debug = Cli::try_parse_from([
+            "wasmulator",
+            "debug",
+            "--system",
+            "n64",
+            "--n64-pak",
+            "2=rumble",
+            "--n64-pak",
+            "4=none",
+        ])
+        .unwrap();
+        let Command::Debug(debug) = cli_debug.command else {
+            panic!("expected Debug");
+        };
+        assert_eq!(debug.n64_pak, vec!["2=rumble", "4=none"]);
+
+        let cli_tui = Cli::try_parse_from([
+            "wasmulator",
+            "tui",
+            "--system",
+            "n64",
+            "--n64-pak",
+            "1=none",
+            "--n64-pak",
+            "3=rumble",
+        ])
+        .unwrap();
+        let Command::Tui(tui) = cli_tui.command else {
+            panic!("expected Tui");
+        };
+        assert_eq!(tui.n64_pak, vec!["1=none", "3=rumble"]);
+
+        // `--system` help docs on run/bench/debug/tui must list all 15 systems cleanly.
+        use clap::CommandFactory;
+        let root_cmd = Cli::command();
+        for sub_name in ["run", "bench", "debug", "tui"] {
+            let mut sub = root_cmd
+                .find_subcommand(sub_name)
+                .unwrap_or_else(|| panic!("missing subcommand {sub_name}"))
+                .clone();
+            let help = sub.render_long_help().to_string();
+            for slug in [
+                "nes", "msx", "snes", "nds", "psp", "gba", "gb", "psx", "pce", "pc88", "md", "sms",
+                "x68k", "pc98", "n64",
+            ] {
+                assert!(
+                    help.contains(slug),
+                    "subcommand '{sub_name}' --system help is missing system '{slug}'"
+                );
+            }
+        }
     }
 }

@@ -223,7 +223,7 @@ fn n64_autodetects_z64_v64_n64_endians_with_identical_hashes_and_dumps_all_artif
             no_n64_expansion_pak: true,
             n64_rsp: Some(String::from("hle")),
             n64_rdp: Some(String::from("hle")),
-            n64_pak: Some(String::from("rumble")),
+            n64_pak: vec![String::from("1=rumble"), String::from("2=none")],
             ..Default::default()
         },
         &factory,

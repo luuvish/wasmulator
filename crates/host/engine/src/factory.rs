@@ -19,7 +19,8 @@ use wasmulator_md::{MdConfig, MdMachine};
 use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
 #[cfg(feature = "sys-n64")]
 use wasmulator_n64::{
-    parse_rsp_mode, N64Config, N64Machine, N64RdpMode, N64Region, N64VideoOptions, RspMode,
+    parse_rsp_mode, N64Config, N64Machine, N64PakKind, N64RdpMode, N64Region, N64VideoOptions,
+    RspMode,
 };
 #[cfg(feature = "sys-nds")]
 use wasmulator_nds::{NdsConfig, NdsMachine};
@@ -103,6 +104,210 @@ impl<T: Machine + Any + Send> NativeMachine for T {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// Runtime configuration patch applied to a live `SystemId::N64` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct N64RuntimeConfigUpdate {
+    pub rsp_mode: Option<String>,
+    pub rdp_mode: Option<String>,
+    pub expansion_pak: Option<bool>,
+    pub region: Option<String>,
+    pub internal_scale: Option<u8>,
+    pub vi_aa_divot: Option<bool>,
+    pub vi_gamma: Option<bool>,
+    pub widescreen_16x9: Option<bool>,
+    /// Ordered `(port_0_to_3, pak_slug)` updates for Joybus controller paks.
+    pub controller_paks: Vec<(u8, String)>,
+}
+
+impl N64RuntimeConfigUpdate {
+    /// Returns `true` when no N64 runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rsp_mode.is_none()
+            && self.rdp_mode.is_none()
+            && self.expansion_pak.is_none()
+            && self.region.is_none()
+            && self.internal_scale.is_none()
+            && self.vi_aa_divot.is_none()
+            && self.vi_gamma.is_none()
+            && self.widescreen_16x9.is_none()
+            && self.controller_paks.is_empty()
+    }
+}
+
+/// Snapshot of live `SystemId::N64` runtime configuration returned by
+/// [`apply_n64_runtime_config`] and [`inspect_n64_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct N64RuntimeConfigSnapshot {
+    pub rsp_mode: String,
+    pub rdp_mode: String,
+    pub expansion_pak: bool,
+    pub region: String,
+    pub internal_scale: u8,
+    pub vi_aa_divot: bool,
+    pub vi_gamma: bool,
+    pub widescreen_16x9: bool,
+    pub controller_paks: [String; 4],
+    pub rdram_resized: bool,
+}
+
+#[cfg(feature = "sys-n64")]
+fn snapshot_n64_machine(n64: &N64Machine, rdram_resized: bool) -> N64RuntimeConfigSnapshot {
+    let cfg = n64.config();
+    let video = n64.video_options();
+    N64RuntimeConfigSnapshot {
+        rsp_mode: match cfg.rsp_mode {
+            RspMode::Lle => String::from("lle"),
+            RspMode::Hle => String::from("hle"),
+        },
+        rdp_mode: String::from(video.rdp_mode.as_str()),
+        expansion_pak: cfg.expansion_pak,
+        region: String::from(cfg.region.as_str()),
+        internal_scale: video.internal_scale,
+        vi_aa_divot: video.vi_aa_divot,
+        vi_gamma: video.vi_gamma,
+        widescreen_16x9: video.widescreen_16x9,
+        controller_paks: cfg.controller_paks.map(|p| String::from(p.as_str())),
+        rdram_resized,
+    }
+}
+
+/// Inspects the active N64 runtime configuration of a concrete [`NativeMachine`].
+/// Returns `None` when `machine` is not an [`N64Machine`] (or `sys-n64` is disabled).
+#[must_use]
+pub fn inspect_n64_runtime_config(machine: &dyn NativeMachine) -> Option<N64RuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-n64")]
+    if let Some(n64) = machine.as_any().downcast_ref::<N64Machine>() {
+        return Some(snapshot_n64_machine(n64, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies an [`N64RuntimeConfigUpdate`] to a live [`N64Machine`].
+///
+/// Returns `Ok(None)` when `machine` is not an [`N64Machine`] (or `sys-n64` is disabled),
+/// `Ok(Some(snapshot))` after applying all validated fields, or `Err(NativeEngineError::Config)`
+/// without mutating the machine if any parameter is invalid.
+pub fn apply_n64_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &N64RuntimeConfigUpdate,
+) -> Result<Option<N64RuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-n64")]
+    if let Some(n64) = machine.as_any_mut().downcast_mut::<N64Machine>() {
+        let parsed_rsp = match update.rsp_mode.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "lle" => Some(RspMode::Lle),
+                "hle" => Some(RspMode::Hle),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown N64 RSP mode '{raw}' (expected 'lle' or 'hle')"
+                    )));
+                }
+            },
+        };
+
+        let parsed_rdp = match update.rdp_mode.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "webgpu-lle" | "lle" | "compute" => Some(N64RdpMode::WebGpuLle),
+                "hle" => Some(N64RdpMode::Hle),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown N64 RDP mode '{raw}' (expected 'webgpu-lle' or 'hle')"
+                    )));
+                }
+            },
+        };
+
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some(N64Region::Auto),
+                "ntsc" | "ntsc-u" | "ntsc-j" | "us" | "jp" | "60hz" => Some(N64Region::Ntsc),
+                "pal" | "eu" | "europe" | "50hz" => Some(N64Region::Pal),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown N64 region '{raw}' (expected 'auto', 'ntsc', or 'pal')"
+                    )));
+                }
+            },
+        };
+
+        let mut parsed_paks: Vec<(u8, N64PakKind)> = Vec::with_capacity(update.controller_paks.len());
+        for (port, raw_pak) in &update.controller_paks {
+            if *port >= 4 {
+                return Err(NativeEngineError::Config(format!(
+                    "invalid N64 controller port '{port}' (expected 0..=3)"
+                )));
+            }
+            let kind = match raw_pak.trim().to_ascii_lowercase().as_str() {
+                "none" | "empty" => N64PakKind::None,
+                "mempak" | "cpak" | "controller-pak" => N64PakKind::Mempak,
+                "rumble" | "rumble-pak" => N64PakKind::Rumble,
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown N64 controller pak '{raw_pak}' (expected 'none', 'mempak', or 'rumble')"
+                    )));
+                }
+            };
+            parsed_paks.push((*port, kind));
+        }
+
+        if let Some(region) = parsed_region {
+            n64.set_region(region);
+        }
+        if let Some(rsp) = parsed_rsp {
+            n64.set_rsp_mode(rsp);
+        }
+
+        let mut rdram_resized = false;
+        if let Some(enabled) = update.expansion_pak {
+            if n64.config().expansion_pak != enabled {
+                rdram_resized = true;
+            }
+            n64.set_expansion_pak(enabled);
+        }
+
+        let mut video = n64.video_options();
+        let mut video_changed = false;
+        if let Some(rdp) = parsed_rdp {
+            video.rdp_mode = rdp;
+            video_changed = true;
+        }
+        if let Some(scale) = update.internal_scale {
+            video.internal_scale = scale.clamp(1, 4);
+            video_changed = true;
+        }
+        if let Some(aa) = update.vi_aa_divot {
+            video.vi_aa_divot = aa;
+            video_changed = true;
+        }
+        if let Some(gamma) = update.vi_gamma {
+            video.vi_gamma = gamma;
+            video_changed = true;
+        }
+        if let Some(wide) = update.widescreen_16x9 {
+            video.widescreen_16x9 = wide;
+            video_changed = true;
+        }
+        if video_changed {
+            n64.set_video_options(video);
+        }
+
+        for (port, kind) in parsed_paks {
+            n64.set_controller_pak(port, kind);
+        }
+
+        return Ok(Some(snapshot_n64_machine(n64, rdram_resized)));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
 }
 
 /// Inspects live Stage 2B Cranelift native JIT telemetry on a concrete [`NativeMachine`],
@@ -202,17 +407,53 @@ pub struct LoadSystemParams {
     pub scanlines: Option<bool>,
     #[serde(rename = "savePath", alias = "save_path", default)]
     pub save_path: Option<String>,
-    #[serde(rename = "expansionPak", alias = "expansion_pak", default)]
+    #[serde(
+        rename = "expansionPak",
+        alias = "expansion_pak",
+        alias = "n64ExpansionPak",
+        alias = "n64_expansion_pak",
+        default
+    )]
     pub expansion_pak: Option<bool>,
-    #[serde(rename = "rspMode", alias = "rsp_mode", default)]
+    #[serde(
+        rename = "rspMode",
+        alias = "rsp_mode",
+        alias = "n64RspMode",
+        alias = "n64_rsp_mode",
+        default
+    )]
     pub rsp_mode: Option<String>,
-    #[serde(rename = "rdpMode", alias = "rdp_mode", default)]
+    #[serde(
+        rename = "rdpMode",
+        alias = "rdp_mode",
+        alias = "n64RdpMode",
+        alias = "n64_rdp_mode",
+        default
+    )]
     pub rdp_mode: Option<String>,
-    #[serde(rename = "viAaDivot", alias = "vi_aa_divot", default)]
+    #[serde(
+        rename = "viAaDivot",
+        alias = "vi_aa_divot",
+        alias = "n64ViAaDivot",
+        alias = "n64_vi_aa_divot",
+        default
+    )]
     pub vi_aa_divot: Option<bool>,
-    #[serde(rename = "viGamma", alias = "vi_gamma", default)]
+    #[serde(
+        rename = "viGamma",
+        alias = "vi_gamma",
+        alias = "n64ViGamma",
+        alias = "n64_vi_gamma",
+        default
+    )]
     pub vi_gamma: Option<bool>,
-    #[serde(rename = "widescreen16x9", alias = "widescreen_16x9", default)]
+    #[serde(
+        rename = "widescreen16x9",
+        alias = "widescreen_16x9",
+        alias = "n64Widescreen16x9",
+        alias = "n64_widescreen",
+        default
+    )]
     pub widescreen_16x9: Option<bool>,
 }
 
@@ -858,5 +1099,59 @@ mod tests {
             JitBackendKind::IrInterpreter
         };
         assert_eq!(resolve_jit_backend(true), expected);
+    }
+
+    #[cfg(feature = "sys-n64")]
+    #[test]
+    fn apply_n64_runtime_config_updates_all_fields_and_rejects_invalid_atomically() {
+        let params = LoadSystemParams {
+            system: String::from("n64"),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine_with_jit(SystemId::N64, &params, false).unwrap();
+
+        let update = N64RuntimeConfigUpdate {
+            rsp_mode: Some(String::from("hle")),
+            rdp_mode: Some(String::from("hle")),
+            expansion_pak: Some(false),
+            region: Some(String::from("pal")),
+            internal_scale: Some(4),
+            vi_aa_divot: Some(false),
+            vi_gamma: Some(false),
+            widescreen_16x9: Some(true),
+            controller_paks: vec![
+                (0, String::from("rumble")),
+                (1, String::from("none")),
+                (2, String::from("mempak")),
+                (3, String::from("rumble")),
+            ],
+        };
+        let snap = apply_n64_runtime_config(machine.as_mut(), &update)
+            .unwrap()
+            .expect("N64 snapshot");
+        assert_eq!(snap.rsp_mode, "hle");
+        assert_eq!(snap.rdp_mode, "hle");
+        assert!(!snap.expansion_pak);
+        assert!(snap.rdram_resized);
+        assert_eq!(snap.region, "pal");
+        assert_eq!(snap.internal_scale, 4);
+        assert!(!snap.vi_aa_divot);
+        assert!(!snap.vi_gamma);
+        assert!(snap.widescreen_16x9);
+        assert_eq!(
+            snap.controller_paks,
+            ["rumble", "none", "mempak", "rumble"]
+        );
+
+        // Invalid pak must fail atomically without mutating prior RSP mode.
+        let bad = N64RuntimeConfigUpdate {
+            rsp_mode: Some(String::from("lle")),
+            controller_paks: vec![(0, String::from("bogus-pak"))],
+            ..Default::default()
+        };
+        assert!(apply_n64_runtime_config(machine.as_mut(), &bad).is_err());
+        let after_err = inspect_n64_runtime_config(machine.as_ref()).expect("N64 snapshot");
+        assert_eq!(after_err.rsp_mode, "hle");
+        assert_eq!(after_err.controller_paks[0], "rumble");
     }
 }
