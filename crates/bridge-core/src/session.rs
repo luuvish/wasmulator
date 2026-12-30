@@ -131,6 +131,8 @@ pub struct LoadSystemParams {
     pub system: String,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(rename = "relPath", alias = "rel_path", default)]
+    pub rel_path: Option<String>,
     #[serde(rename = "romBase64", alias = "rom_base64", default)]
     pub rom_base64: Option<String>,
     #[serde(rename = "syntheticSmoke", alias = "synthetic_smoke", default)]
@@ -799,7 +801,7 @@ impl BridgeSession {
         self.internal_3d_scale = load.internal_scale.unwrap_or(1).clamp(1, 4);
 
         // Mount jailed local ROM, inline base64 ROM, or optional clean-room synthetic smoke ROM.
-        if let Some(ref rel_path) = load.path {
+        if let Some(rel_path) = load.path.as_deref().or(load.rel_path.as_deref()) {
             self.mount_jailed_rom_into(machine.as_mut(), system, rel_path)?;
         } else if let Some(ref b64) = load.rom_base64 {
             let bytes = BASE64_STD
@@ -1103,16 +1105,18 @@ impl BridgeSession {
         let bytes = if let Some(b64) = params
             .get("wmltBase64")
             .or_else(|| params.get("wmlt_base64"))
+            .or_else(|| params.get("dataBase64"))
+            .or_else(|| params.get("data_base64"))
             .and_then(|v| v.as_str())
         {
             BASE64_STD
                 .decode(b64.trim())
-                .map_err(|e| BridgeError::Protocol(format!("invalid wmltBase64: {e}")))?
+                .map_err(|e| BridgeError::Protocol(format!("invalid savestate base64: {e}")))?
         } else if let Some(rel_path) = params.get("path").and_then(|v| v.as_str()) {
             self.media_manager.read_jailed_savestate(rel_path)?
         } else {
             return Err(BridgeError::Session(String::from(
-                "load_state requires 'wmltBase64' or jailed 'path'",
+                "load_state requires 'wmltBase64', 'dataBase64', or jailed 'path'",
             )));
         };
 
@@ -1150,6 +1154,72 @@ impl BridgeSession {
             let entries: Vec<CheatEntry> = serde_json::from_value(entries_val.clone())?;
             for entry in entries {
                 self.cheats.add(entry);
+            }
+        } else if let Some(web_cheats) = params.get("cheats").and_then(|v| v.as_array()) {
+            for item in web_cheats {
+                let addr = item.get("addr").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let value = item.get("value").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let compare = item
+                    .get("compare")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32);
+                let enabled = item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("cheat")
+                    .to_string();
+                let raw_code = item
+                    .get("code")
+                    .or_else(|| item.get("rawCode"))
+                    .or_else(|| item.get("raw_code"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{addr:08X}:{value:08X}"));
+                let kind_str = item
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ram-write");
+                let kind = if kind_str.eq_ignore_ascii_case("rom-compare-replace")
+                    || kind_str.eq_ignore_ascii_case("rom_compare_replace")
+                {
+                    CheatKind::RomCompareReplace {
+                        addr,
+                        value: (value & 0xFF) as u8,
+                        compare: compare.map(|c| (c & 0xFF) as u8),
+                    }
+                } else {
+                    let region_id = item
+                        .get("regionId")
+                        .or_else(|| item.get("region_id"))
+                        .or_else(|| item.get("bank"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u8;
+                    let width = match item
+                        .get("size")
+                        .or_else(|| item.get("width"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1)
+                    {
+                        2 => CheatWidth::U16,
+                        4 => CheatWidth::U32,
+                        _ => CheatWidth::U8,
+                    };
+                    CheatKind::RamWrite {
+                        region_id,
+                        addr,
+                        value,
+                        width,
+                        compare,
+                    }
+                };
+                self.cheats.add(CheatEntry {
+                    id: 0,
+                    name,
+                    raw_code,
+                    enabled,
+                    kind,
+                });
             }
         } else if let Some(ram_writes) = params.get("ramWrites").and_then(|v| v.as_array()) {
             for item in ram_writes {
@@ -1217,7 +1287,7 @@ impl BridgeSession {
                 self.rewind.clear();
                 Ok(serde_json::json!({ "cleared": true }))
             }
-            "configure" => {
+            "configure" | "config" => {
                 let mut cfg = self.rewind.config();
                 if let Some(enabled) = params.get("enabled").and_then(|v| v.as_bool()) {
                     cfg.enabled = enabled;
@@ -1225,6 +1295,8 @@ impl BridgeSession {
                 if let Some(cap_mb) = params
                     .get("capMb")
                     .or_else(|| params.get("rewindCapMb"))
+                    .or_else(|| params.get("maxMb"))
+                    .or_else(|| params.get("max_mb"))
                     .and_then(|v| v.as_u64())
                 {
                     let clamped = (cap_mb as u32).clamp(MIN_REWIND_CAP_MB, MAX_REWIND_CAP_MB);
@@ -1242,7 +1314,11 @@ impl BridgeSession {
                 }))
             }
             "step" | "rewind" => {
-                let frames = params.get("frames").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                let frames = params
+                    .get("frames")
+                    .or_else(|| params.get("steps"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as usize;
                 let machine = self
                     .machine
                     .as_mut()
@@ -1386,8 +1462,14 @@ impl BridgeSession {
         let slot_id = params
             .get("slotId")
             .or_else(|| params.get("slot_id"))
+            .or_else(|| params.get("slotKey"))
+            .or_else(|| params.get("slot_key"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| BridgeError::Session(String::from("mount_firmware requires 'slotId'")))?;
+            .ok_or_else(|| {
+                BridgeError::Session(String::from(
+                    "mount_firmware requires 'slotId' or 'slotKey'",
+                ))
+            })?;
 
         let bytes = if let Some(b64) = params
             .get("dataBase64")
@@ -1723,5 +1805,149 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, BridgeMessage::FrameMeta(_))));
         }
+    }
+
+    #[test]
+    fn web_shaped_control_rpc_payloads_match_local_bridge_core() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wasmulator_web_rpc_{}_{}",
+            std::process::id(),
+            crate::security::generate_token_128().unwrap()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let rom_bytes = build_synthetic_nes_rom();
+        std::fs::write(tmp.join("web_test.nes"), &rom_bytes).unwrap();
+
+        let media = BridgeMediaManager::from_paths(Some(&tmp), None, None).unwrap();
+        let mut session = BridgeSession::new(BridgeSessionConfig {
+            media_manager: media,
+            ..Default::default()
+        });
+
+        // 1. LoadSystem with `relPath` only AND with both `path` + `relPath`.
+        let (r1, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "nes", "relPath": "web_test.nes" }),
+        ));
+        assert!(r1.ok, "load_system with relPath failed: {:?}", r1.error);
+
+        let (r1b, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "nes",
+                "path": "web_test.nes",
+                "relPath": "web_test.nes"
+            }),
+        ));
+        assert!(r1b.ok, "load_system with path+relPath failed: {:?}", r1b.error);
+
+        // Step 3 frames so SaveState + Rewind have live history.
+        for i in 1..=3u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: i,
+                    client_ts_us: i as u64 * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+
+        // 2. LoadState with `dataBase64` (web shape).
+        let (save_r, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_r.ok);
+        let b64 = save_r.result.unwrap()["wmltBase64"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (load_r, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::LoadState,
+            serde_json::json!({ "dataBase64": b64 }),
+        ));
+        assert!(load_r.ok, "load_state with dataBase64 failed: {:?}", load_r.error);
+
+        // 3. RewindOp with `action: "config"`, `maxMb`, and `step` with `steps`.
+        let (rw_cfg, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::RewindOp,
+            serde_json::json!({
+                "action": "config",
+                "enabled": true,
+                "maxMb": 128,
+                "stride": 1
+            }),
+        ));
+        assert!(rw_cfg.ok, "rewind config failed: {:?}", rw_cfg.error);
+        assert_eq!(rw_cfg.result.unwrap()["capMb"], 128);
+
+        let (rw_step, extra) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "steps": 1 }),
+        ));
+        assert!(rw_step.ok, "rewind step with steps failed: {:?}", rw_step.error);
+        assert!(!extra.is_empty());
+
+        // 4. SyncCheats with web `cheats` array (both `ram-write` and `rom-compare-replace`).
+        let (cheat_r, _) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::SyncCheats,
+            serde_json::json!({
+                "cheats": [
+                    {
+                        "name": "Lives",
+                        "code": "075A:09",
+                        "kind": "ram-write",
+                        "enabled": true,
+                        "addr": 0x075A,
+                        "size": 1,
+                        "value": 9,
+                        "bank": 0
+                    },
+                    {
+                        "name": "Patch",
+                        "code": "SXIOPO",
+                        "kind": "rom-compare-replace",
+                        "enabled": true,
+                        "addr": 0x8000,
+                        "size": 1,
+                        "value": 0xAD,
+                        "compare": 0xA9
+                    }
+                ]
+            }),
+        ));
+        assert!(cheat_r.ok, "sync_cheats with web cheats failed: {:?}", cheat_r.error);
+        assert_eq!(cheat_r.result.unwrap()["activeCount"], 2);
+
+        // 5. MountFirmware with `slotKey` + `dataBase64` on GBA.
+        #[cfg(feature = "sys-gba")]
+        {
+            let (gba_load, _) = session.handle_control_req(&ControlReqPayload::new(
+                8,
+                ControlOp::LoadSystem,
+                serde_json::json!({ "system": "gba" }),
+            ));
+            assert!(gba_load.ok);
+            let dummy_bios = vec![0u8; 16_384];
+            let (fw_r, _) = session.handle_control_req(&ControlReqPayload::new(
+                9,
+                ControlOp::MountFirmware,
+                serde_json::json!({
+                    "slotKey": "gba-bios",
+                    "dataBase64": BASE64_STD.encode(&dummy_bios)
+                }),
+            ));
+            assert!(fw_r.ok, "mount_firmware with slotKey failed: {:?}", fw_r.error);
+            assert_eq!(fw_r.result.unwrap()["slotId"], "gba-bios");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
