@@ -24,16 +24,63 @@ use wasmulator_n64_rcp::{disassemble_rsp, RspMode, RSP_DMEM_BYTES, RSP_IMEM_BYTE
 
 use crate::machine::N64Machine;
 use crate::pif::PIF_RAM_BYTES;
-use crate::profile::{N64RdpMode, N64_RDRAM_8MB};
+use crate::profile::{N64RdpMode, N64_RDRAM_4MB, N64_RDRAM_8MB};
 
-/// Static inspectable Nintendo 64 memory regions aligned with `CheatEngine`, TUI, Web RAM Search,
-/// and MIPS64 GDB-stub.
+/// Static inspectable Nintendo 64 memory regions (`8 MiB` Expansion Pak RDRAM) aligned with
+/// `CheatEngine`, TUI, Web RAM Search, and MIPS64 GDB-stub.
 pub static N64_MEMORY_REGIONS: &[MemoryRegionDesc] = &[
     MemoryRegionDesc {
         id: 0,
         name: "RDRAM",
         base_addr: 0x8000_0000,
         size: N64_RDRAM_8MB as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 1,
+        name: "SP_DMEM",
+        base_addr: 0x0400_0000,
+        size: RSP_DMEM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 2,
+        name: "SP_IMEM",
+        base_addr: 0x0400_1000,
+        size: RSP_IMEM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 3,
+        name: "PIF_RAM",
+        base_addr: 0x1FC0_07C0,
+        size: PIF_RAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 4,
+        name: "TMEM",
+        base_addr: 0x0000_0000,
+        size: TMEM_BYTES as u32,
+        writable: false,
+    },
+    MemoryRegionDesc {
+        id: 5,
+        name: "CART_ROM",
+        base_addr: 0x1000_0000,
+        size: 64 * 1024 * 1024,
+        writable: false,
+    },
+];
+
+/// Static inspectable Nintendo 64 memory regions (`4 MiB` standard RDRAM when Expansion Pak is
+/// disabled).
+pub static N64_MEMORY_REGIONS_4MB: &[MemoryRegionDesc] = &[
+    MemoryRegionDesc {
+        id: 0,
+        name: "RDRAM",
+        base_addr: 0x8000_0000,
+        size: N64_RDRAM_4MB as u32,
         writable: true,
     },
     MemoryRegionDesc {
@@ -254,7 +301,11 @@ impl DebugInspector for N64Machine {
     }
 
     fn memory_regions(&self) -> &'static [MemoryRegionDesc] {
-        N64_MEMORY_REGIONS
+        if self.bus.mem.rdram.len() <= N64_RDRAM_4MB {
+            N64_MEMORY_REGIONS_4MB
+        } else {
+            N64_MEMORY_REGIONS
+        }
     }
 
     fn read_memory(&self, region_id: u8, offset: u32, out: &mut [u8]) -> usize {
@@ -324,14 +375,20 @@ impl DebugInspector for N64Machine {
                 let start = (offset & 0xFFF) as usize;
                 let avail = RSP_DMEM_BYTES.saturating_sub(start);
                 let n = data.len().min(avail);
-                self.bus.rcp.rsp.dmem[start..start + n].copy_from_slice(&data[..n]);
+                if n > 0 {
+                    self.bus.rcp.rsp.dmem[start..start + n].copy_from_slice(&data[..n]);
+                    self.bus.mem.sp_dmem_icache_dirty = true;
+                }
                 n
             }
             2 => {
                 let start = (offset & 0xFFF) as usize;
                 let avail = RSP_IMEM_BYTES.saturating_sub(start);
                 let n = data.len().min(avail);
-                self.bus.rcp.rsp.imem[start..start + n].copy_from_slice(&data[..n]);
+                if n > 0 {
+                    self.bus.rcp.rsp.imem[start..start + n].copy_from_slice(&data[..n]);
+                    self.bus.mem.sp_imem_icache_dirty = true;
+                }
                 n
             }
             3 => {

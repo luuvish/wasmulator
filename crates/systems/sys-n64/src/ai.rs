@@ -88,6 +88,7 @@ impl AudioInterface {
     }
 
     /// Reads one 32-bit AI MMIO register (`0x0450_0000..=0x0450_0017`).
+    #[inline]
     pub fn mmio_read(&self, phys_addr: u32) -> u32 {
         match phys_addr & 0x1C {
             // Hardware quirk: AI_LEN (`0x04`) returns remaining bytes in active DMA buffer.
@@ -154,6 +155,23 @@ impl AudioInterface {
         }
     }
 
+    /// Returns the number of VR4300i CPU cycles strictly before the current active AI DMA FIFO
+    /// slot finishes draining (which changes `AI_STATUS` / raises `MI_INTR_AI`), or `None` when
+    /// AI DMA is idle or disabled.
+    #[inline]
+    pub fn cycles_until_fifo_event(&self, is_pal: bool) -> Option<u32> {
+        if (self.control & 1) == 0 || self.fifo_count == 0 {
+            return None;
+        }
+        let needed_samples = u64::from((self.fifo[0].remaining_bytes >> 2).max(1));
+        let cpu_hz = u64::from(N64_CPU_CLOCK_HZ);
+        let rate = u64::from(self.sample_rate_hz(is_pal));
+        let needed_acc = needed_samples.saturating_mul(cpu_hz);
+        let rem_acc = needed_acc.saturating_sub(self.cycle_acc);
+        let cycles = rem_acc / rate;
+        Some(cycles.min(u64::from(u32::MAX)) as u32)
+    }
+
     /// Advances AI DMA by `cpu_cycles` VR4300i PClock cycles, appending interleaved stereo `f32`
     /// samples (`[L, R, ...]`) into `out_stereo`. Returns `true` if `MI_INTR_AI` was asserted.
     pub fn step_cycles(
@@ -170,18 +188,27 @@ impl AudioInterface {
             .saturating_add(u64::from(cpu_cycles).saturating_mul(rate));
         let samples = (self.cycle_acc / cpu_hz) as usize;
         self.cycle_acc %= cpu_hz;
+        if samples == 0 {
+            return false;
+        }
 
-        let mut irq_fired = false;
         let dma_enabled = (self.control & 1) != 0;
+        if !dma_enabled || self.fifo_count == 0 {
+            out_stereo.resize(out_stereo.len() + samples * 2, 0.0);
+            return false;
+        }
+
+        const INV_32768: f32 = 1.0 / 32768.0;
+        let mut irq_fired = false;
         out_stereo.reserve(samples * 2);
 
         for _ in 0..samples {
-            if dma_enabled && self.fifo_count > 0 && self.fifo[0].remaining_bytes >= 4 {
+            if self.fifo_count > 0 && self.fifo[0].remaining_bytes >= 4 {
                 let addr = (self.fifo[0].dram_addr & 0x00FF_FFFF) as usize;
                 let (l, r) = if addr + 3 < rdram.len() {
                     let li = i16::from_be_bytes([rdram[addr], rdram[addr + 1]]);
                     let ri = i16::from_be_bytes([rdram[addr + 2], rdram[addr + 3]]);
-                    (f32::from(li) * (1.0 / 32768.0), f32::from(ri) * (1.0 / 32768.0))
+                    (f32::from(li) * INV_32768, f32::from(ri) * INV_32768)
                 } else {
                     (0.0, 0.0)
                 };

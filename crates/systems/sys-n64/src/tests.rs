@@ -976,3 +976,315 @@ fn big_endian_raw_ram_cheats_parity_across_machine_and_wasm_bridge() {
         vec![0xDE, 0xAD, 0xBE, 0xEF]
     );
 }
+
+#[test]
+fn custom_ipl3_4k_boot_at_sp_dmem_and_sp_imem_self_modifying_jump() {
+    use mips::*;
+
+    // Build a clean-room 4 KiB (0x1000) custom-IPL3 intro ROM (like `small64`):
+    // - Header word 2 (`boot_pc`) = `0x2418_0000` (`addiu $t8, $zero, 0`, NOT KSEG0/1!)
+    // - Executable Cart ROM helper at `0xB000_0008..0xB000_0014` (`addiu $t8, $zero, 0; jr $ra; addiu $t8, $t8, 0x42`)
+    // - Custom IPL3 at `0x0040..0x1000` (executed from SP DMEM `0xFFFF_FFFF_A400_0040`):
+    //   1. Calls `0xB000_0008` in Cart ROM (`jalr`) -> sets `$t8 = 0x42`.
+    //   2. Writes a tiny MIPS III subroutine byte-by-byte via `sb` into SP IMEM `0xA400_1000`:
+    //      `addiu $v0, $zero, 0x1111; jr $ra; nop`
+    //   3. Calls `0xA400_1000` (`jalr`), stores `$v0` (`0x1111`) at RDRAM `0xA000_4000`.
+    //   4. Self-modifies SP IMEM `0xA400_1000` via `sb` with a DIFFERENT constant:
+    //      `addiu $v0, $zero, 0x2222; jr $ra; nop`
+    //   5. Re-calls `0xA400_1000` (`jalr`) — verifying Stage 1 / Stage 2A / Stage 2B do NOT run
+    //      stale cached SP IMEM code! — and stores `$v0` (`0x2222`) at `0xA000_4004`, `$t8` (`0x42`)
+    //      at `0xA000_4008`, and `$s4` (tv_type) at `0xA000_400C`.
+    let mut rom = vec![0u8; 0x1000];
+    rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[4..8].copy_from_slice(&0x0000_000Fu32.to_be_bytes());
+    // Executable Cart ROM helper placed at header offset 0x08 (`boot_pc` field = `addiu $t8, $0, 0`)!
+    rom[0x08..0x0C].copy_from_slice(&addiu(24, 0, 0).to_be_bytes());
+    rom[0x0C..0x10].copy_from_slice(&jr(31).to_be_bytes());
+    rom[0x10..0x14].copy_from_slice(&addiu(24, 24, 0x42).to_be_bytes());
+    rom[0x3E] = b'E'; // NTSC
+
+    let emit_sb_word = |out: &mut Vec<u32>, base_reg: u32, off: i16, word: u32| {
+        let bytes = word.to_be_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            out.push(addiu(8, 0, i16::from(b)));
+            out.push(sb(8, off + i as i16, base_reg));
+        }
+    };
+
+    let mut ipl3: Vec<u32> = Vec::new();
+    // 1. Call Cart ROM helper at `0xB000_0008` via `jalr $ra, $t1` (`0x0120_F809`)
+    li32(&mut ipl3, 9, 0xB000_0008);
+    ipl3.push((9 << 21) | (31 << 11) | 0x09); // jalr $ra, $t1
+    ipl3.push(NOP);
+
+    // $s0 = SP IMEM `0xA400_1000` derived from canonical `$t3` (`0xA400_0040 + 0x0FC0`)!
+    ipl3.push(addiu(16, 11, 0x0FC0));
+    // $s1 = RDRAM results buffer `0xA000_4000`
+    li32(&mut ipl3, 17, 0xA000_4000);
+
+    // 2. Write first SP IMEM routine via `sb` (`addiu $v0, $0, 0x1111; jr $ra; nop`)
+    emit_sb_word(&mut ipl3, 16, 0, addiu(2, 0, 0x1111));
+    emit_sb_word(&mut ipl3, 16, 4, jr(31));
+    emit_sb_word(&mut ipl3, 16, 8, NOP);
+
+    // 3. Call SP IMEM `0xA400_1000` (`jalr $ra, $s0`) -> store `$v0` at 0x4000
+    ipl3.push((16 << 21) | (31 << 11) | 0x09);
+    ipl3.push(NOP);
+    ipl3.push(sw(2, 0, 17));
+
+    // 4. Overwrite SP IMEM `0xA400_1000` via `sb` (`addiu $v0, $0, 0x2222; jr $ra; nop`)
+    emit_sb_word(&mut ipl3, 16, 0, addiu(2, 0, 0x2222));
+    emit_sb_word(&mut ipl3, 16, 4, jr(31));
+    emit_sb_word(&mut ipl3, 16, 8, NOP);
+
+    // 5. Re-call SP IMEM `0xA400_1000` -> store `$v0` (0x2222), `$t8` (0x42), `$s4` (tv_type)
+    ipl3.push((16 << 21) | (31 << 11) | 0x09);
+    ipl3.push(NOP);
+    ipl3.push(sw(2, 4, 17));
+    ipl3.push(sw(24, 8, 17));
+    ipl3.push(sw(20, 12, 17));
+
+    // Spin loop
+    ipl3.push(beq(0, 0, -1));
+    ipl3.push(NOP);
+
+    for (i, &w) in ipl3.iter().enumerate() {
+        let off = 0x40 + i * 4;
+        rom[off..off + 4].copy_from_slice(&w.to_be_bytes());
+    }
+
+    // Verify CartridgeRom detection flags & PAL vs NTSC tv_type handoff.
+    let cart = CartridgeRom::open(Box::new(MemoryBlockStorage::new_read_only(rom.clone()))).unwrap();
+    assert!(!cart.has_known_cic);
+    assert!(cart.has_ipl3_code);
+    assert!(cart.should_run_ipl3());
+
+    // Standard >4 KiB ROM with valid KSEG0 boot_pc must keep fast HLE boot even with custom IPL3!
+    let mut big_custom = build_z64_rom("LIBDRAGON STYLE", b'E', 0x8000_0400, None, &[NOP]);
+    big_custom[0x40..0x44].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    let cart_big =
+        CartridgeRom::open(Box::new(MemoryBlockStorage::new_read_only(big_custom))).unwrap();
+    assert!(!cart_big.has_known_cic);
+    assert!(cart_big.has_ipl3_code);
+    assert!(!cart_big.should_run_ipl3());
+
+    // Execute across Stage 1 IR, Stage 2A WASM-JIT, and Stage 2B Cranelift Native JIT!
+    for mode in 0..3u8 {
+        #[cfg(not(feature = "wasm-jit"))]
+        if mode == 1 {
+            continue;
+        }
+        #[cfg(not(feature = "native-jit"))]
+        if mode == 2 {
+            continue;
+        }
+
+        let mut m = N64Machine::new();
+        m.load_rom_bytes(rom.clone()).unwrap();
+        if mode == 1 {
+            m.set_use_wasm_jit(true);
+        }
+        #[cfg(feature = "native-jit")]
+        if mode == 2 {
+            m.set_native_jit_enabled(true);
+        }
+
+        // Verify canonical PIF IPL2 -> IPL3 exit register state right after boot!
+        assert_eq!(m.cpu().pc(), 0xFFFF_FFFF_A400_0040);
+        assert_eq!(m.cpu().gpr(reg::T3), 0xFFFF_FFFF_A400_0040);
+        assert_eq!(m.cpu().gpr(reg::S3), 0);
+        assert_eq!(m.cpu().gpr(reg::S4), 1); // NTSC
+        assert_eq!(m.cpu().gpr(reg::S5), 0); // Cold reset
+        assert_eq!(m.cpu().gpr(reg::S6), 0x3F); // CIC-6102 seed
+        assert_eq!(m.cpu().gpr(reg::S7), 0);
+        assert_eq!(m.cpu().gpr(reg::SP), 0xFFFF_FFFF_A400_1FF0);
+        assert_eq!(m.cpu().gpr(reg::RA), 0xFFFF_FFFF_A400_1550);
+        assert_eq!(m.cpu().cop0().status(), 0x3400_0000);
+        assert_eq!(
+            m.cpu().cop0().read32(cop0::reg::CONFIG) & 0x00FF_FFFF,
+            0x0006_E463
+        );
+
+        let mut fb = OwnedFramebuffer::new_single(640, 480);
+        let mut audio = CaptureAudioSink::default();
+        let input = InputFrame::neutral();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        m.step_cycles(512, &mut ctx).unwrap();
+
+        assert_eq!(m.bus().mem.read_rdram_u32_be(0x4000), 0x1111, "mode={mode}");
+        assert_eq!(
+            m.bus().mem.read_rdram_u32_be(0x4004),
+            0x2222,
+            "mode={mode}: SP IMEM SMC must invalidate cached blocks"
+        );
+        assert_eq!(
+            m.bus().mem.read_rdram_u32_be(0x4008),
+            0x42,
+            "mode={mode}: Cart ROM 0xB000_0008 execution"
+        );
+        assert_eq!(m.bus().mem.read_rdram_u32_be(0x400C), 1, "mode={mode}: NTSC tv_type");
+    }
+
+    // Verify PAL region passes `$s4 = 0` and Soft Reset passes `$s5 = 1`.
+    let mut rom_pal = rom;
+    rom_pal[0x3E] = b'X';
+    let mut m_pal = N64Machine::new();
+    m_pal.load_rom_bytes(rom_pal).unwrap();
+    assert!(m_pal.effective_is_pal());
+    assert_eq!(m_pal.cpu().pc(), 0xFFFF_FFFF_A400_0040);
+    assert_eq!(m_pal.cpu().gpr(reg::S4), 0);
+    assert_eq!(m_pal.cpu().gpr(reg::S5), 0);
+    m_pal.reset(ResetKind::Soft);
+    assert_eq!(m_pal.cpu().gpr(reg::S5), 1);
+}
+
+#[test]
+fn vi_origin_write_updates_rcp_primary_fb_addr_immediately() {
+    let mut m = N64Machine::new();
+    m.bus_mut().rcp.begin_frame();
+    assert_eq!(m.bus().rcp.frame.rtt_tracker.primary_fb_addr, 0);
+
+    // Writing VI_ORIGIN (0x0440_0004) must immediately update `rcp.frame.rtt_tracker.primary_fb_addr`
+    // BEFORE RDP commands are submitted, so HLE batches target primary `renderTargetId = 0`!
+    m.bus_mut().write32(0x0440_0004, 0x0010_0000);
+    assert_eq!(m.bus().rcp.frame.rtt_tracker.primary_fb_addr, 0x0010_0000);
+
+    // Submit a fill rect targeting 0x0010_0000 and verify HLE batch resolves render_target_id == 0.
+    let cmds: &[u64] = &[
+        0xFF10_013F_0010_0000, // SetColorImage RGBA16 width=320 addr=0x0010_0000
+        0xED00_0000_0050_03C0, // SetScissor
+        0xEF30_0000_0000_0000, // SetOtherModes(Fill)
+        0xF700_0000_F801_F801, // SetFillColor
+        0xF604_0040_0000_0000, // FillRectangle
+        0xE900_0000_0000_0000, // SyncFull
+    ];
+    {
+        let bus = m.bus_mut();
+        bus.rcp.execute_rdp_commands(cmds, &mut bus.mem);
+    }
+    assert!(!m.bus().rcp.frame.batches.is_empty());
+    assert!(
+        m.bus()
+            .rcp
+            .frame
+            .batches
+            .iter()
+            .all(|b| b.render_target_id == 0),
+        "draws to live VI_ORIGIN must target primary renderTargetId = 0"
+    );
+
+    // Double-buffer flip to 0x0013_0000 updates primary_fb_addr immediately too!
+    m.bus_mut().write32(0x0440_0004, 0x0013_0000);
+    assert_eq!(m.bus().rcp.frame.rtt_tracker.primary_fb_addr, 0x0013_0000);
+}
+
+#[test]
+fn debug_inspector_dynamic_rdram_region_size_and_wasm_config_default() {
+    // 1. N64Config::for_wasm() defaults to Stage 1 IR (`use_wasm_jit = false`), opt-in still works!
+    let wasm_cfg = N64Config::for_wasm();
+    assert!(!wasm_cfg.use_wasm_jit);
+
+    let mut wasm = WasmulatorN64::new();
+    assert!(!wasm.bridge().machine().config().use_wasm_jit);
+    assert_eq!(
+        wasm.bridge().machine().memory_regions()[0].size,
+        N64_RDRAM_8MB as u32
+    );
+
+    // Toggling Expansion Pak off dynamically updates DebugInspector region 0 size to 4 MiB!
+    wasm.set_n64_expansion_pak(false);
+    assert_eq!(
+        wasm.bridge().machine().memory_regions()[0].size,
+        N64_RDRAM_4MB as u32
+    );
+    assert!(wasm
+        .debug_memory_regions_json()
+        .contains(&format!("\"size\":{}", N64_RDRAM_4MB)));
+
+    // Toggling back on restores 8 MiB!
+    wasm.set_n64_expansion_pak(true);
+    assert_eq!(
+        wasm.bridge().machine().memory_regions()[0].size,
+        N64_RDRAM_8MB as u32
+    );
+
+    // Opt-in `set_use_wasm_jit(true)` remains functional.
+    wasm.set_use_wasm_jit(true);
+    assert!(wasm.bridge().machine().config().use_wasm_jit);
+    let audio_frames = wasm.run_frame(0.5, true).unwrap();
+    assert!(audio_frames > 0);
+}
+
+#[test]
+fn spin_loop_fast_forward_honors_cop0_compare_timer_irq_and_3way_parity() {
+    use mips::*;
+
+    // Program at `0x8000_0400`:
+    // - Installs exception handler at `0x8000_0180` that increments `[0x8000_3400]`, clears IP7 by
+    //   advancing `Compare = Count + 50_000`, and executes `eret`.
+    // - Arms `Compare = Count + 50_000` and enables COP0 `Status = 0x3400_8001` (`IM7 | IE`).
+    // - Spins forever polling `VI_V_CURRENT` (`0xA440_0010`) — fast-forward MUST stop strictly
+    //   before every `Count == Compare` boundary so all timer IRQs fire identically across
+    //   Stage 1 IR, Stage 2A WASM-JIT, and Stage 2B Cranelift Native JIT!
+    let handler: &[u32] = &[
+        lui(26, 0x8000),
+        lw(27, 0x3400, 26),
+        addiu(27, 27, 1),
+        sw(27, 0x3400, 26),
+        mfc0(27, u32::from(cop0::reg::COUNT)),
+        li_lo_addiu(27, 27, 25_000),
+        mtc0(27, u32::from(cop0::reg::COMPARE)),
+        eret(),
+        NOP,
+    ];
+    fn li_lo_addiu(rt: u32, rs: u32, imm: i16) -> u32 {
+        mips::addiu(rt, rs, imm)
+    }
+
+    let mut code = Vec::new();
+    li32(&mut code, 8, 0x8000_0180);
+    for (i, &w) in handler.iter().enumerate() {
+        li32(&mut code, 9, w);
+        code.push(sw(9, (i * 4) as i16, 8));
+    }
+    code.push(mfc0(9, u32::from(cop0::reg::COUNT)));
+    code.push(addiu(9, 9, 25_000));
+    code.push(mtc0(9, u32::from(cop0::reg::COMPARE)));
+    li32(&mut code, 9, 0x3400_8001); // CU0 | CU1 | FR | IM7 | IE
+    code.push(mtc0(9, u32::from(cop0::reg::STATUS)));
+    code.push(lui(16, 0xA440));
+    // Pure VI_V_CURRENT poll spin loop (`lw $t0, 0x10($s0); beq $0, $0, -2; nop`)
+    code.push(lw(8, 0x10, 16));
+    code.push(beq(0, 0, -2));
+    code.push(NOP);
+
+    let rom = build_z64_rom("SPIN TIMER IRQ", b'E', 0x8000_0400, None, &code);
+    let mut s1 = N64Machine::new();
+    s1.load_rom_bytes(rom.clone()).unwrap();
+    let _ = run_frames_capture(&mut s1, 2, &InputFrame::neutral());
+    let irq_count = s1.bus().mem.read_rdram_u32_be(0x3400);
+    // 2 NTSC frames = ~3.128M PClock cycles = ~1.564M Count ticks -> ~62 timer IRQs!
+    assert!(
+        (55..=70).contains(&irq_count),
+        "expected ~62 COP0 timer IRQs during VI_V_CURRENT spin, got {irq_count}"
+    );
+
+    #[cfg(feature = "wasm-jit")]
+    {
+        let mut s2a = N64Machine::new();
+        s2a.load_rom_bytes(rom.clone()).unwrap();
+        s2a.set_use_wasm_jit(true);
+        let _ = run_frames_capture(&mut s2a, 2, &InputFrame::neutral());
+        assert_eq!(s2a.bus().mem.read_rdram_u32_be(0x3400), irq_count);
+        assert_eq!(s2a.cpu().state(), s1.cpu().state());
+    }
+
+    #[cfg(feature = "native-jit")]
+    {
+        let mut s2b = N64Machine::new_with_native_jit();
+        s2b.load_rom_bytes(rom).unwrap();
+        let _ = run_frames_capture(&mut s2b, 2, &InputFrame::neutral());
+        assert_eq!(s2b.bus().mem.read_rdram_u32_be(0x3400), irq_count);
+        assert_eq!(s2b.cpu().state(), s1.cpu().state());
+    }
+}

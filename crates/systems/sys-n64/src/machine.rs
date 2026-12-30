@@ -30,7 +30,7 @@ use wasmulator_core_api::{
 use wasmulator_cpu_mips_vr4300i::Vr4300NativeJitBackend;
 #[cfg(feature = "wasm-jit")]
 use wasmulator_cpu_mips_vr4300i::{BlockExecutor, Vr4300WasmJitBackend};
-use wasmulator_cpu_mips_vr4300i::{Vr4300Cpu, Vr4300State};
+use wasmulator_cpu_mips_vr4300i::{BusVr4300, Vr4300Cpu, Vr4300State};
 use wasmulator_n64_rcp::{clamp_internal_scale, Rcp, RspMode};
 use wasmulator_runtime::{
     CheatEngine, DrcConfig, DrcResampler, DrcResamplerSnapshot, PAGE_SHIFT,
@@ -51,8 +51,14 @@ use crate::test_rom::build_synthetic_smoke_z64;
 /// Current WMLT SaveState schema version for `SystemId::N64` (`15`).
 pub const N64_SCHEMA_VERSION: u16 = 1;
 
-/// Execution quantum per scheduler slice inside a scanline (VR4300i PClock cycles).
+/// Execution quantum per scheduler slice while RSP is running (VR4300i PClock cycles).
 const CPU_QUANTUM_CYCLES: u32 = 2_048;
+
+/// Short initial probe slice when RSP is halted to detect pure read-only spin-wait loops
+/// (e.g. `VI_V_CURRENT` or VBlank flag polling) before fast-forwarding the scanline remainder.
+const SPIN_PROBE_SLICE_CYCLES: u32 = 64;
+/// Maximum loop length (in instructions) verified by exact fixed-point spin-loop probing.
+const MAX_SPIN_LOOP_INSNS: u32 = 16;
 
 /// Serializable scheduler, region, and resampler snapshot (`SCHED` SaveState section).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -376,9 +382,27 @@ impl N64Machine {
         if self.bus.mem.full_icache_dirty {
             self.invalidate_all_cpu_caches();
             self.bus.mem.full_icache_dirty = false;
+            self.bus.mem.sp_dmem_icache_dirty = false;
+            self.bus.mem.sp_imem_icache_dirty = false;
             self.bus.mem.smc_any = false;
             self.bus.mem.smc_pages.fill(0);
             return;
+        }
+        if self.bus.mem.sp_dmem_icache_dirty {
+            self.bus.mem.sp_dmem_icache_dirty = false;
+            self.cpu.invalidate_page(0x0400_0000);
+            #[cfg(feature = "wasm-jit")]
+            self.wasm_jit.invalidate_page(0x0400_0000);
+            #[cfg(feature = "native-jit")]
+            self.native_jit.invalidate_page(0x0400_0000);
+        }
+        if self.bus.mem.sp_imem_icache_dirty {
+            self.bus.mem.sp_imem_icache_dirty = false;
+            self.cpu.invalidate_page(0x0400_1000);
+            #[cfg(feature = "wasm-jit")]
+            self.wasm_jit.invalidate_page(0x0400_1000);
+            #[cfg(feature = "native-jit")]
+            self.native_jit.invalidate_page(0x0400_1000);
         }
         if !self.bus.mem.smc_any {
             return;
@@ -402,6 +426,101 @@ impl N64Machine {
             }
         }
         self.bus.mem.smc_any = false;
+    }
+
+    /// Proves whether the VR4300i CPU is currently in a 100% deterministic read-only spin-wait
+    /// loop (e.g. polling `VI_V_CURRENT` or a VBlank RDRAM flag) whose entire architectural state
+    /// `(PC, GPR[0..32], HI, LO, LL, COP0 Status/Cause/EPC)` repeats identically after `period`
+    /// (`<= MAX_SPIN_LOOP_INSNS`) cycles with ZERO stores, ZERO COP0/COP1/LL/SC ops, and ZERO
+    /// time-varying MMIO reads. When proven, advances the exact maximum integer multiple of
+    /// `period` strictly before the end of the scanline, next COP0 timer IRQ, or AI FIFO shift.
+    ///
+    /// Returns the total cycles advanced (`probe_cycles + skipped_cycles`), or `0` if ineligible.
+    fn try_fast_forward_spin_loop(
+        &mut self,
+        remaining_in_line: u32,
+        pending_ai_cycles: u32,
+        is_pal: bool,
+    ) -> u32 {
+        if remaining_in_line < MAX_SPIN_LOOP_INSNS * 2
+            || !self.bus.rcp.rsp.is_halted()
+            || self.bus.mi_irq_pending()
+            || !self.breakpoints.is_empty()
+        {
+            return 0;
+        }
+        let state = self.cpu.state();
+        if state.in_delay_slot || state.halted {
+            return 0;
+        }
+        let pc0 = state.pc;
+        // Restrict to direct-mapped KSEG0/KSEG1 so no TLB fault/mutation can occur.
+        if (pc0 & 0xFFFF_FFFF_C000_0000) != 0xFFFF_FFFF_8000_0000 || (pc0 & 3) != 0 {
+            return 0;
+        }
+
+        // Bound skip strictly before next COP0 Compare timer IRQ or AI FIFO shift.
+        let mut max_safe = remaining_in_line;
+        if let Some(timer_cyc) = state.cop0.cycles_until_timer_irq() {
+            max_safe = max_safe.min(timer_cyc.saturating_sub(1));
+        }
+        if let Some(ai_cyc) = self.bus.ai.cycles_until_fifo_event(is_pal) {
+            max_safe = max_safe.min(ai_cyc.saturating_sub(pending_ai_cycles.saturating_add(1)));
+        }
+        if max_safe < MAX_SPIN_LOOP_INSNS * 2 {
+            return 0;
+        }
+
+        let gpr0 = state.gpr;
+        let hi0 = state.hi;
+        let lo0 = state.lo;
+        let ll0 = state.ll_bit;
+        let status0 = state.cop0.status();
+        let cause0 = state.cop0.cause();
+        let epc0 = state.cop0.epc();
+
+        self.flush_smc_invalidations();
+        self.bus.yield_requested = false;
+        self.bus.non_poll_activity = false;
+
+        let mut probe_cycles = 0u32;
+        for _ in 0..MAX_SPIN_LOOP_INSNS {
+            let cur_pc = self.cpu.pc();
+            if (cur_pc & 0xFFFF_FFFF_C000_0000) != 0xFFFF_FFFF_8000_0000 || (cur_pc & 3) != 0 {
+                break;
+            }
+            let raw = self.bus.peek32((cur_pc as u32) & 0x1FFF_FFFF);
+            let op = raw >> 26;
+            // Disallow COP0 (e.g. `mfc0 Count`/`Random`, `eret`), COP1 FPU, and LL/SC ops.
+            if op == 0x10 || op == 0x11 || op == 0x30 || op == 0x34 || op == 0x38 || op == 0x3C {
+                break;
+            }
+            let ran = self.cpu.step(&mut self.bus).max(1);
+            probe_cycles = probe_cycles.saturating_add(ran);
+            if self.bus.non_poll_activity || self.bus.yield_requested || probe_cycles >= max_safe {
+                break;
+            }
+            let st = self.cpu.state();
+            if !st.in_delay_slot && st.pc == pc0 {
+                if st.gpr == gpr0
+                    && st.hi == hi0
+                    && st.lo == lo0
+                    && st.ll_bit == ll0
+                    && st.cop0.status() == status0
+                    && st.cop0.cause() == cause0
+                    && st.cop0.epc() == epc0
+                {
+                    let rem_after = max_safe.saturating_sub(probe_cycles);
+                    let skip = (rem_after / probe_cycles) * probe_cycles;
+                    if skip > 0 {
+                        self.cpu.state_mut().advance_cycles(skip);
+                        return probe_cycles.saturating_add(skip);
+                    }
+                }
+                break;
+            }
+        }
+        probe_cycles
     }
 
     fn execute_cpu_quantum(&mut self, max_cycles: u32) -> u32 {
@@ -504,9 +623,9 @@ impl N64Machine {
                     return;
                 }
                 match width {
-                    CheatWidth::U8 => mem.write_rdram_u8(off, val as u8),
-                    CheatWidth::U16 => mem.write_rdram_u16_be(off, val as u16),
-                    CheatWidth::U32 => mem.write_rdram_u32_be(off, val),
+                    CheatWidth::U8 => mem.write_rdram_u8_smc(off, val as u8),
+                    CheatWidth::U16 => mem.write_rdram_u16_be_smc(off, val as u16),
+                    CheatWidth::U32 => mem.write_rdram_u32_be_smc(off, val),
                 }
             },
         );
@@ -612,10 +731,44 @@ impl Machine for N64Machine {
 
             let line_budget = base_cycles_per_line + u32::from(line < extra_cycles as u16);
             let mut line_ran = 0u32;
+            let mut probed_this_line = false;
 
             while line_ran < line_budget {
-                let rem = (line_budget - line_ran).clamp(1, CPU_QUANTUM_CYCLES);
-                let ran = self.execute_cpu_quantum(rem).max(1);
+                let left = line_budget - line_ran;
+                let rsp_halted = self.bus.rcp.rsp.is_halted();
+                let ran = if rsp_halted && !probed_this_line && left >= SPIN_PROBE_SLICE_CYCLES * 2
+                {
+                    probed_this_line = true;
+                    let first_cap = match self.bus.ai.cycles_until_fifo_event(is_pal) {
+                        Some(ai_cyc) => ai_cyc.clamp(1, SPIN_PROBE_SLICE_CYCLES),
+                        None => SPIN_PROBE_SLICE_CYCLES,
+                    };
+                    self.bus.non_poll_activity = false;
+                    let first = self.execute_cpu_quantum(first_cap).max(1);
+                    if !self.bus.non_poll_activity && !self.bus.yield_requested {
+                        let ff = self.try_fast_forward_spin_loop(
+                            left.saturating_sub(first),
+                            first,
+                            is_pal,
+                        );
+                        first.saturating_add(ff)
+                    } else {
+                        first
+                    }
+                } else {
+                    let cap = if rsp_halted {
+                        // When RSP is halted, run the full remaining scanline (clamped only to
+                        // any imminent AI FIFO shift event so `MI_INTR_AI` fires on time).
+                        match self.bus.ai.cycles_until_fifo_event(is_pal) {
+                            Some(ai_cyc) => ai_cyc.clamp(1, left),
+                            None => left,
+                        }
+                    } else {
+                        CPU_QUANTUM_CYCLES
+                    };
+                    let rem = left.clamp(1, cap);
+                    self.execute_cpu_quantum(rem).max(1)
+                };
                 self.step_rcp_and_ai(ran, is_pal, true);
                 total_cycles = total_cycles.saturating_add(u64::from(ran));
                 total_instrs = total_instrs.saturating_add(u64::from(ran));
@@ -951,6 +1104,8 @@ impl Machine for N64Machine {
         self.resampler.restore(&sched.resampler);
         self.audio_scratch.clear();
         self.bus.mem.full_icache_dirty = false;
+        self.bus.mem.sp_dmem_icache_dirty = false;
+        self.bus.mem.sp_imem_icache_dirty = false;
         self.bus.mem.smc_any = false;
         self.bus.mem.smc_pages.fill(0);
 
@@ -958,7 +1113,7 @@ impl Machine for N64Machine {
     }
 
     fn take_dirty_pages(&mut self, out_bitset: &mut [u64]) {
-        self.bus.mem.dirty_pages.take_into(out_bitset);
+        self.bus.mem.take_dirty_pages_into(out_bitset);
     }
 
     fn sync_cheats(&mut self, cheats: &CheatTable) {

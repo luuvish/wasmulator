@@ -245,8 +245,9 @@ pub struct N64Config {
     pub video: N64VideoOptions,
     /// Enables deterministic software LLE RDP rasterization into RDRAM (default `true`).
     pub software_rdp_enabled: bool,
-    /// Enables Stage 2A `Vr4300WasmJitBackend` when compiled with `wasm-jit` (default `false` in
-    /// CLI for deterministic reference testing, `true` in `for_wasm()`).
+    /// Enables Stage 2A `Vr4300WasmJitBackend` when compiled with `wasm-jit` (default `false` —
+    /// Stage 1 `DecodedBlockCache` runs natively inside WASM without `EmbeddedWasmRunner`
+    /// software bytecode interpretation; `set_use_wasm_jit(true)` remains opt-in for testing).
     pub use_wasm_jit: bool,
 }
 
@@ -265,10 +266,11 @@ impl Default for N64Config {
 }
 
 impl N64Config {
-    /// Browser Web Worker default configuration (enables `wasm-jit` when available).
+    /// Browser Web Worker default configuration (uses fast Stage 1 IR cache by default rather
+    /// than software `EmbeddedWasmRunner`; `set_use_wasm_jit(true)` remains opt-in).
     pub fn for_wasm() -> Self {
         Self {
-            use_wasm_jit: cfg!(feature = "wasm-jit"),
+            use_wasm_jit: false,
             ..Self::default()
         }
     }

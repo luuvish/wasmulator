@@ -79,16 +79,23 @@ pub enum CicVariant {
 }
 
 impl CicVariant {
-    /// Detects the CIC boot variant from standard IEEE CRC32 of the `0x0040..0x1000` IPL3 region.
-    pub fn detect_from_ipl3(ipl3: &[u8]) -> Self {
+    /// Detects a known retail CIC boot variant (`Cic6101..Cic6106`) from standard IEEE CRC32 of
+    /// the `0x0040..0x1000` IPL3 region. Returns `None` for custom or open-source IPL3 images.
+    pub fn try_detect_from_ipl3(ipl3: &[u8]) -> Option<Self> {
         match ieee_crc32(ipl3) {
-            0x6170_A4A1 => Self::Cic6101,
-            0x90BB_6CB5 => Self::Cic6102,
-            0x0B05_0EE0 => Self::Cic6103,
-            0x98BC_2C86 => Self::Cic6105,
-            0xACC8_580A => Self::Cic6106,
-            _ => Self::Cic6102,
+            0x6170_A4A1 => Some(Self::Cic6101),
+            0x90BB_6CB5 => Some(Self::Cic6102),
+            0x0B05_0EE0 => Some(Self::Cic6103),
+            0x98BC_2C86 => Some(Self::Cic6105),
+            0xACC8_580A => Some(Self::Cic6106),
+            _ => None,
         }
+    }
+
+    /// Detects the CIC boot variant from standard IEEE CRC32 of the `0x0040..0x1000` IPL3 region,
+    /// falling back to `Cic6102` when a custom/open-source IPL3 is present.
+    pub fn detect_from_ipl3(ipl3: &[u8]) -> Self {
+        Self::try_detect_from_ipl3(ipl3).unwrap_or(Self::Cic6102)
     }
 
     /// Public HLE PIF boot seed byte placed in `$s6` (`r22`) and `osCicId`.
@@ -237,6 +244,10 @@ pub struct CartridgeRom {
     pub rom_len: u64,
     pub header: RomHeader,
     pub cic: CicVariant,
+    /// `true` when the `0x0040..0x1000` IPL3 CRC32 matches a known retail CIC (`6101..6106`).
+    pub has_known_cic: bool,
+    /// `true` when the `0x0040..min(rom_len, 0x1000)` IPL3 region contains executable code.
+    pub has_ipl3_code: bool,
     pub fingerprint: [u8; 32],
     /// Sparse Copy-on-Write ROM cheat byte patches keyed by big-endian ROM offset.
     rom_patches: BTreeMap<u32, u8>,
@@ -256,9 +267,34 @@ impl CartridgeRom {
             rom_len: 0,
             header: RomHeader::default(),
             cic: CicVariant::Cic6102,
+            has_known_cic: false,
+            has_ipl3_code: false,
             fingerprint: [0u8; 32],
             rom_patches: BTreeMap::new(),
         }
+    }
+
+    /// Returns `true` when the cartridge must execute its custom IPL3 directly from SP DMEM
+    /// (`0xFFFF_FFFF_A400_0040`) instead of skipping IPL3 via fast HLE post-IPL3 boot:
+    /// - 4 KiB (or smaller) intros whose entire program lives in `0x0040..0x1000`, OR
+    /// - Custom/non-retail IPL3 images whose header `boot_pc` is not a valid 4-byte-aligned
+    ///   KSEG0/KSEG1 RDRAM entry address.
+    #[inline]
+    pub const fn should_run_ipl3(&self) -> bool {
+        if !self.has_ipl3_code {
+            return false;
+        }
+        if self.rom_len <= N64_MIN_ROM_BYTES {
+            return true;
+        }
+        if !self.has_known_cic {
+            let eff_pc = self.cic.effective_boot_pc(self.header.boot_pc);
+            let valid_rdram_kseg = (eff_pc & 3) == 0
+                && ((eff_pc >= 0x8000_0000 && eff_pc < 0x8080_0000)
+                    || (eff_pc >= 0xA000_0000 && eff_pc < 0xA080_0000));
+            return !valid_rdram_kseg;
+        }
+        false
     }
 
     /// Opens and validates a `.z64`, `.v64`, or `.n64` cartridge image from [`BlockStorage`],
@@ -294,11 +330,14 @@ impl CartridgeRom {
                 endian.normalize_in_place(&mut ipl3[..aligned]);
             }
         }
-        let cic = if ipl3_len == 0x0FC0 {
-            CicVariant::detect_from_ipl3(&ipl3)
+        let has_ipl3_code = ipl3.iter().any(|&b| b != 0);
+        let detected_cic = if ipl3_len == 0x0FC0 {
+            CicVariant::try_detect_from_ipl3(&ipl3)
         } else {
-            CicVariant::Cic6102
+            None
         };
+        let has_known_cic = detected_cic.is_some();
+        let cic = detected_cic.unwrap_or(CicVariant::Cic6102);
 
         // Compute normalized big-endian SHA-256 fingerprint in 64 KiB streaming chunks so
         // `.z64`, `.v64`, and `.n64` representations of the same ROM share one fingerprint.
@@ -322,6 +361,8 @@ impl CartridgeRom {
             rom_len,
             header,
             cic,
+            has_known_cic,
+            has_ipl3_code,
             fingerprint,
             rom_patches: BTreeMap::new(),
         })
