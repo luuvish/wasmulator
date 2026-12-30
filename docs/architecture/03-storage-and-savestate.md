@@ -4,7 +4,7 @@
 
 Emulator cores execute synchronously inside `Machine::run_frame()`. All storage access inside Rust cores is therefore **100% synchronous** through `BlockStorage`:
 
-| Media Class | Size Threshold | Examples | Web Worker Backing | CLI / Local Native Bridge Backing |
+| Media Class | Size Threshold | Examples | Web Worker Backing | CLI / Local Native Server Backing |
 | --- | --- | --- | --- | --- |
 | **Small Read-Only** | ≤ 64 MiB | NES, MSX ROM/CAS, SNES, small NDS, 32X | In-memory `Vec<u8>` | `Vec<u8>` / `memmap` |
 | **Small Read-Write** | ≤ 16 MiB | Battery SRAM/Flash/EEPROM/FRAM/NVRAM, Floppies (`.dsk`, `.d88`, `.xdf`, `.fdi`, `.img`/`.ima`, `.d64`/`.g64`, `.adf`), Mega-CD Backup RAM | Dirty-tracked RAM buffer + debounced flush to OPFS `FileSystemSyncAccessHandle` | Local save / disk file |
@@ -24,18 +24,18 @@ Emulator cores execute synchronously inside `Machine::run_frame()`. All storage 
   - Tabs coordinate active OPFS handles over a **`BroadcastChannel("wasmulator-opfs-locks")`** lease protocol (plus catching `NoModificationAllowedError` as a hard fallback).
   - If a lock conflict occurs, the secondary tab displays a clear non-destructive **Read-Only / Lock Conflict Banner** (never silently overwriting or discarding saves) and offers a button to claim the lock once the other tab closes.
 
-### Dual Media Source on Local Native Bridge (Implemented — Phase 5.5)
-When `apps/web` is paired with the optional **Local Native Bridge** (`wasmulator bridge` or `@wasmulator/bridge`; see [`06-local-native-bridge.md`](06-local-native-bridge.md)), `crates/bridge-core` exposes a **Dual Media Source** behind the same synchronous `BlockStorage` contract:
-1. **0-Copy Native Host Files (`std::fs::File`)**: Media located in user-configured local ROM/disc and save directories opens directly via OS file descriptors — providing instant random-access seeking across **4.7 GiB PS2 DVDs** and **1–4 GiB 3DS / GameCube / PS Vita images**, direct host persistence for Memory Cards / SDMC / `ux0:` / SaveStates, and zero browser OPFS quota pressure.
-2. **Browser Drag-and-Drop Fallback**: Dragging a local file into the browser window continues working seamlessly — streaming requested 64 KiB blocks to the bridge over `BridgeProtocol v1` (cached in the bridge's LRU cache) or falling back cleanly to pure in-browser `wasm32` execution when no bridge is attached.
+### Dual Media Source on Local Native Server (Implemented — Phase 5.5)
+When `apps/web` is paired with the optional **Local Native Server** (`wasmulator serve` or `@wasmulator/server`; see [`06-local-native-server.md`](06-local-native-server.md)), `crates/host/engine` + `crates/host/server` expose a **Dual Media Source** behind the same synchronous `BlockStorage` contract:
+1. **0-Copy Native Host Files (`std::fs::File`)**: Media located in user-configured local ROM/disc and save directories opens directly via OS file descriptors (`HostFileBlockStorage` in `crates/host/engine`) — providing instant random-access seeking across **4.7 GiB PS2 DVDs** and **1–4 GiB 3DS / GameCube / PS Vita images**, direct host persistence for Memory Cards / SDMC / `ux0:` / SaveStates, and zero browser OPFS quota pressure.
+2. **Browser Drag-and-Drop Fallback**: Dragging a local file into the browser window continues working seamlessly — streaming requested 64 KiB blocks to the server over `LocalServerProtocol v1` (cached in the server's LRU cache) or falling back cleanly to pure in-browser `wasm32` execution when no server is attached.
 
-### Rust LRU Block Cache, CSO/CHD Optical Layer & CoW HDD Overlay (`runtime-common` / `cdrom-drive`)
+### Rust LRU Block Cache, CSO/CHD Optical Layer & CoW HDD Overlay (`core/runtime` / `cdrom-drive`)
 - **Block Size**: `64 KiB` (32 × 2048-byte ISO9660 sectors).
-- **Default Cache Size**: `16 MiB` (256 blocks) in WASM; configurable up to `64–128 MiB` in CLI and 64-bit Local Native Bridge.
+- **Default Cache Size**: `16 MiB` (256 blocks) in WASM; configurable up to `64–128 MiB` in CLI and 64-bit Local Native Server (`crates/host/engine`).
 - **CSO & CHD Support (100% MIT / Apache-2.0 Pure Rust)**:
   - `CsoBlockStorage<S: BlockStorage>` wraps any `BlockStorage`, parses the CSO header/index once, decompresses requested blocks using MIT/Apache-2.0 `miniz_oxide`, and populates the shared LRU cache transparently.
   - `cdrom-drive` (implemented in Phase 8+) adds pure-Rust MIT/Apache-2.0 **`.chd`** (MAME Compressed Hunks of Data — LZMA/Zlib/Zstd/FLAC/Huffman hunks) and `.cue/.bin`/`.gdi` track/CD-DA/XA streaming over the same synchronous `BlockStorage` + LRU pipeline.
-- **Copy-on-Write HDD Overlay (`CowBlockStorage<B, O>` / `crates/runtime-common/src/cow_storage.rs`)** *(Implemented in Phases 12–13 — `WCOV` v1 sparse overlay)*:
+- **Copy-on-Write HDD Overlay (`CowBlockStorage<B, O>` / `crates/core/runtime/src/cow_storage.rs`)** *(Implemented in Phases 12–13 — `WCOV` v1 sparse overlay)*:
   - Wraps an immutable base `BlockStorage` (`FileReaderSync` or pinned OPFS base HDD image) with a sparse persistent OPFS overlay (`O`) indexed by 4 KiB / 64 KiB block ID and serialized in the compact **`WCOV` v1** binary container (32-byte header, CRC32C checksum, optional `lz4_flex` compression).
   - Reads consult the overlay table first and fall through to the base image; writes update only the sparse overlay with the standard 2s debounced auto-flush + `BroadcastChannel` multi-tab lock guard — active on **Sharp X68000/X68030** (Phase 12) and **NEC PC-9801/PC-9821** (Phase 13) HDDs and reused by planned IBM PC/MS-DOS (Phase 19), Fujitsu FM Towns (Phase 19), and Commodore Amiga (Phase 20) HDDs without duplicating the entire image into OPFS quota.
 
@@ -67,7 +67,7 @@ Offset  Size   Field
 
 ---
 
-## 3. All-System Real-Time Rewind Specification (`runtime-common`)
+## 3. All-System Real-Time Rewind Specification (`crates/core/runtime`)
 
 Real-time Rewind is a **mandatory feature across all implemented systems (and all 8/16/32-bit Post-v1 systems)**, engineered to stay strictly within the 2–4 ms / 10 ms / 14 ms Web Worker frame budgets:
 
@@ -77,7 +77,7 @@ Real-time Rewind is a **mandatory feature across all implemented systems (and al
   - When rewinding smoothly frame-by-frame between 4–10-frame keyframes, the engine restores the prior keyframe and micro-replays the intermediate recorded `InputFrame`s headlessly (skipping video presentation for skipped sub-frames).
 - **Bounded Memory Cap**: Fixed ring buffer defaulting to **64 MiB** in `wasm32` (user-adjustable and toggleable On/Off in Web UI; oldest frames evict cleanly in FIFO order).
 - **Wave 3 High-RAM Rewind Policy (Phase 22–25)**:
-  - **64-bit Local Native Bridge (`crates/bridge-core`)**: Uses a configurable **256–512 MiB** ring buffer cap with Dirty-Page XOR + `lz4` keyframes (`4–10` frame stride), supporting smooth rewind on high-RAM Wave 3 targets (3DS 128–256 MiB FCRAM, GameCube 24 MiB Main + 16 MiB ARAM, PS2 32 MiB EE + 4 MiB GS, PS Vita 512 MiB Main + 128 MiB VRAM).
+  - **64-bit Local Native Server (`crates/host/engine`)**: Uses a configurable **256–512 MiB** ring buffer cap with Dirty-Page XOR + `lz4` keyframes (`4–10` frame stride), supporting smooth rewind on high-RAM Wave 3 targets (3DS 128–256 MiB FCRAM, GameCube 24 MiB Main + 16 MiB ARAM, PS2 32 MiB EE + 4 MiB GS, PS Vita 512 MiB Main + 128 MiB VRAM).
   - **In-Browser `wasm32` Mode**: Strictly bounded by the 64 MiB browser cap to avoid tab OOM within 32-bit WASM address space. Rewind is **opt-in** on 3DS, GameCube, and PS2, and **default Off** (`default_rewind_stride = 0`) on high-RAM targets such as **PS Vita** (`512 MiB` Main RAM + `128 MiB` VRAM) in `wasm32` to prevent browser tab OOM crashes.
 
 ---

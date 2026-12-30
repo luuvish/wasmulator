@@ -2,9 +2,9 @@
 # Multi-channel release & packaging workflow for wasmulator (Phase 5.5+).
 # Builds, verifies, and packages all three official distribution channels:
 #   1. Static Web SPA (`apps/web` + all 14 `wasmulator-*.wasm` + `_headers` COOP/COEP)
-#   2. Pure Rust CLI & Bridge (`wasmulator` across 5 targets + Homebrew formula + SBOM)
-#   3. Node.js `napi-rs` Bridge (`@wasmulator/bridge` + 5 platform `.node` addon packages)
-name: Release — Web SPA, Rust CLI/Bridge & npm napi-rs Bridge
+#   2. Pure Rust CLI & Local Server (`wasmulator` across 5 targets + Homebrew formula + SBOM)
+#   3. Node.js `napi-rs` Server (`@wasmulator/server` + 5 platform `.node` addon packages)
+name: Release — Web SPA, Rust CLI/Server & npm napi-rs Server
 
 on:
   push:
@@ -103,7 +103,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify npm license allowlists (apps/web & apps/bridge-node)
+      - name: Verify npm license allowlists (apps/web & apps/server)
         run: |
           (
             cd apps/web
@@ -115,10 +115,10 @@ jobs:
           import pathlib
 
           manifests = [
-              pathlib.Path("apps/bridge-node/package.json"),
-              *sorted(pathlib.Path("apps/bridge-node/npm").glob("*/package.json")),
+              pathlib.Path("apps/server/package.json"),
+              *sorted(pathlib.Path("apps/server/npm").glob("*/package.json")),
           ]
-          assert len(manifests) == 6, f"Expected 6 bridge-node manifests, found {len(manifests)}"
+          assert len(manifests) == 6, f"Expected 6 apps/server manifests, found {len(manifests)}"
           for path in manifests:
               doc = json.loads(path.read_text(encoding="utf-8"))
               assert doc.get("license") == "MIT", f"Unexpected license in {path}: {doc.get('license')}"
@@ -126,14 +126,14 @@ jobs:
               print(f"Verified MIT zero-dependency manifest: {path}")
           PY
           (
-            cd apps/bridge-node
+            cd apps/server
             if [ -f package-lock.json ]; then
               npm ci --ignore-scripts --omit=optional
             else
               npm install --ignore-scripts --omit=optional --no-audit --no-fund
             fi
             npx --yes license-checker-rseidelsohn --production --onlyAllow "MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;Zlib;CC0-1.0;Unlicense"
-            npx --yes @cyclonedx/cyclonedx-npm --omit optional --output-file ../../wasmulator-bridge-node-sbom.cdx.json
+            npx --yes @cyclonedx/cyclonedx-npm --omit optional --output-file ../../wasmulator-server-sbom.cdx.json
           )
 
       - name: Install Rust toolchain for CycloneDX SBOM
@@ -149,13 +149,13 @@ jobs:
             cp "$FIRST_SBOM" wasmulator-rust-sbom.cdx.json
           fi
 
-      - name: Upload Rust & Node Bridge SBOM artifacts
+      - name: Upload Rust & Node Server SBOM artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-sboms-core
           path: |
             wasmulator-rust-sbom.cdx.json
-            wasmulator-bridge-node-sbom.cdx.json
+            wasmulator-server-sbom.cdx.json
 
   release-web-spa:
     name: "Channel 1: Static Web SPA (14 WASM Modules, COOP/COEP _headers & Web SBOM)"
@@ -291,7 +291,7 @@ jobs:
             release-artifacts/web/wasmulator-web-sbom.cdx.json
 
   release-rust-cli:
-    name: "Channel 2: Pure Rust CLI & Bridge (${{ matrix.target }})"
+    name: "Channel 2: Pure Rust CLI & Local Server (${{ matrix.target }})"
     runs-on: ${{ matrix.os }}
     needs: [preflight-compliance]
     strategy:
@@ -348,7 +348,7 @@ jobs:
         with:
           key: release-rust-cli-${{ matrix.target }}
 
-      - name: Build wasmulator CLI & Pure Rust Bridge (--release)
+      - name: Build wasmulator CLI & Pure Rust Local Server (--release)
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -356,7 +356,7 @@ jobs:
         run: |
           cargo build --release --locked --target "${TARGET}" -p wasmulator-cli
 
-      - name: Run native CLI bridge smoke & integration tests
+      - name: Run native CLI serve smoke & integration tests
         if: matrix.native_test
         shell: bash
         env:
@@ -364,8 +364,8 @@ jobs:
           BIN_EXT: ${{ matrix.bin_ext }}
         run: |
           "${CARGO_TARGET_DIR}/${TARGET}/release/wasmulator${BIN_EXT}" --help
-          "${CARGO_TARGET_DIR}/${TARGET}/release/wasmulator${BIN_EXT}" bridge --help
-          cargo test --release --locked --target "${TARGET}" -p wasmulator-cli --test bridge_cli
+          "${CARGO_TARGET_DIR}/${TARGET}/release/wasmulator${BIN_EXT}" serve --help
+          cargo test --release --locked --target "${TARGET}" -p wasmulator-cli --test serve_cli
 
       - name: Package release archive & SHA-256 checksum
         shell: bash
@@ -422,8 +422,8 @@ jobs:
           name: release-rust-cli-${{ matrix.target }}
           path: release-artifacts/cli/wasmulator-v*
 
-  release-napi-bridge:
-    name: "Channel 3: Node.js napi-rs Addon (${{ matrix.npm_dir }})"
+  release-napi-server:
+    name: "Channel 3: Node.js napi-rs Server Addon (${{ matrix.npm_dir }})"
     runs-on: ${{ matrix.os }}
     needs: [preflight-compliance, release-rust-cli]
     strategy:
@@ -432,7 +432,7 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             npm_dir: darwin-arm64
-            cdylib_name: libwasmulator_napi_bridge.dylib
+            cdylib_name: libwasmulator_server_napi.dylib
             os: macos-14
             archive_ext: tar.gz
             bin_ext: ""
@@ -440,7 +440,7 @@ jobs:
             cross_linux_arm64: false
           - target: x86_64-apple-darwin
             npm_dir: darwin-x64
-            cdylib_name: libwasmulator_napi_bridge.dylib
+            cdylib_name: libwasmulator_server_napi.dylib
             os: macos-14
             archive_ext: tar.gz
             bin_ext: ""
@@ -448,7 +448,7 @@ jobs:
             cross_linux_arm64: false
           - target: x86_64-unknown-linux-gnu
             npm_dir: linux-x64-gnu
-            cdylib_name: libwasmulator_napi_bridge.so
+            cdylib_name: libwasmulator_server_napi.so
             os: ubuntu-latest
             archive_ext: tar.gz
             bin_ext: ""
@@ -456,7 +456,7 @@ jobs:
             cross_linux_arm64: false
           - target: aarch64-unknown-linux-gnu
             npm_dir: linux-arm64-gnu
-            cdylib_name: libwasmulator_napi_bridge.so
+            cdylib_name: libwasmulator_server_napi.so
             os: ubuntu-latest
             archive_ext: tar.gz
             bin_ext: ""
@@ -464,7 +464,7 @@ jobs:
             cross_linux_arm64: true
           - target: x86_64-pc-windows-msvc
             npm_dir: win32-x64-msvc
-            cdylib_name: wasmulator_napi_bridge.dll
+            cdylib_name: wasmulator_server_napi.dll
             os: windows-latest
             archive_ext: zip
             bin_ext: .exe
@@ -485,25 +485,25 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Cache Cargo registry and napi-bridge build artifacts
+      - name: Cache Cargo registry and server-napi build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-napi-bridge-${{ matrix.target }}
+          key: release-napi-server-${{ matrix.target }}
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Build wasmulator-napi-bridge native addon (--release)
+      - name: Build wasmulator-server-napi native addon (--release)
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --locked --target "${TARGET}" -p wasmulator-napi-bridge
+          cargo build --release --locked --target "${TARGET}" -p wasmulator-server-napi
 
-      - name: Stage .node addon into apps/bridge-node/npm/${{ matrix.npm_dir }}
+      - name: Stage .node addon into apps/server/npm/${{ matrix.npm_dir }}
         id: stage_addon
         shell: bash
         env:
@@ -525,12 +525,12 @@ jobs:
           src = cargo_target_dir / target / "release" / cdylib_name
           assert src.is_file(), f"Missing built napi cdylib: {src}"
 
-          pkg_dir = pathlib.Path("apps/bridge-node/npm") / npm_dir
+          pkg_dir = pathlib.Path("apps/server/npm") / npm_dir
           pkg_json_path = pkg_dir / "package.json"
           assert pkg_json_path.is_file(), f"Missing npm target manifest: {pkg_json_path}"
 
           pkg_doc = json.loads(pkg_json_path.read_text(encoding="utf-8"))
-          main_entry = pkg_doc.get("main") or f"wasmulator-bridge.{npm_dir}.node"
+          main_entry = pkg_doc.get("main") or f"wasmulator-server.{npm_dir}.node"
           addon_rel = main_entry.lstrip("./")
           dst = pkg_dir / addon_rel
           shutil.copy2(src, dst)
@@ -547,7 +547,7 @@ jobs:
           name: release-rust-cli-${{ matrix.target }}
           path: release-artifacts/downloaded-cli
 
-      - name: Run live Dual-Host BridgeProtocol v1 conformance (Rust CLI + napi-rs)
+      - name: Run live Dual-Host LocalServerProtocol v1 conformance (Rust CLI + napi-rs)
         if: matrix.native_test
         shell: bash
         env:
@@ -575,20 +575,20 @@ jobs:
           fi
           CLI_BIN="$(python3 -c 'import os, pathlib; print((pathlib.Path("release-artifacts/extracted-cli") / ("wasmulator" + os.environ["BIN_EXT"])).resolve())')"
           chmod +x "${CLI_BIN}" || true
-          WASMULATOR_BRIDGE_NATIVE_PATH="${ADDON_PATH}" \
+          WASMULATOR_SERVER_NATIVE_PATH="${ADDON_PATH}" \
             WASMULATOR_RUST_CLI_BIN="${CLI_BIN}" \
-            npm --prefix apps/bridge-node test
+            npm --prefix apps/server test
 
       - name: Upload staged npm platform addon package (${{ matrix.npm_dir }})
         uses: actions/upload-artifact@v4
         with:
           name: release-napi-addon-${{ matrix.npm_dir }}
-          path: apps/bridge-node/npm/${{ matrix.npm_dir }}
+          path: apps/server/npm/${{ matrix.npm_dir }}
 
   publish-github-release:
     name: Consolidate Checksums, Homebrew Formula & Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [preflight-compliance, release-web-spa, release-rust-cli, release-napi-bridge]
+    needs: [preflight-compliance, release-web-spa, release-rust-cli, release-napi-server]
     permissions:
       contents: write
     steps:
@@ -684,10 +684,10 @@ jobs:
               --generate-notes
           fi
 
-  publish-npm-bridge:
-    name: "Channel 3 Publish: @wasmulator/bridge & Platform Addons (npm)"
+  publish-npm-server:
+    name: "Channel 3 Publish: @wasmulator/server & Platform Addons (npm)"
     runs-on: ubuntu-latest
-    needs: [preflight-compliance, release-napi-bridge]
+    needs: [preflight-compliance, release-napi-server]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -724,7 +724,7 @@ jobs:
           ]
           for t in targets:
               src_dir = pathlib.Path("release-napi-addons") / f"release-napi-addon-{t}"
-              dst_dir = pathlib.Path("apps/bridge-node/npm") / t
+              dst_dir = pathlib.Path("apps/server/npm") / t
               assert src_dir.is_dir(), f"Missing downloaded addon artifact dir: {src_dir}"
               for item in src_dir.iterdir():
                   shutil.copy2(item, dst_dir / item.name)
@@ -732,29 +732,29 @@ jobs:
               doc = json.loads(pkg_path.read_text(encoding="utf-8"))
               doc["version"] = ver
               pkg_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-              main_rel = (doc.get("main") or f"wasmulator-bridge.{t}.node").lstrip("./")
+              main_rel = (doc.get("main") or f"wasmulator-server.{t}.node").lstrip("./")
               assert (dst_dir / main_rel).is_file(), f"Missing staged binary {dst_dir / main_rel}"
 
-          root_pkg_path = pathlib.Path("apps/bridge-node/package.json")
+          root_pkg_path = pathlib.Path("apps/server/package.json")
           root_doc = json.loads(root_pkg_path.read_text(encoding="utf-8"))
           root_doc["version"] = ver
           opt_deps = root_doc.get("optionalDependencies", {})
           for key in list(opt_deps.keys()):
-              if key.startswith("@wasmulator/bridge-"):
+              if key.startswith("@wasmulator/server-"):
                   opt_deps[key] = ver
           root_doc["optionalDependencies"] = opt_deps
           root_pkg_path.write_text(json.dumps(root_doc, indent=2) + "\n", encoding="utf-8")
-          print(f"Prepared @wasmulator/bridge and 5 platform packages at version {ver}")
+          print(f"Prepared @wasmulator/server and 5 platform packages at version {ver}")
           PY
 
       - name: Dry-run npm pack validation across all 6 packages
         run: |
           for dir in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc; do
-            npm --prefix "apps/bridge-node/npm/${dir}" pack --dry-run
+            npm --prefix "apps/server/npm/${dir}" pack --dry-run
           done
-          npm --prefix apps/bridge-node pack --dry-run
+          npm --prefix apps/server pack --dry-run
 
-      - name: Publish @wasmulator/bridge-* and @wasmulator/bridge to npm (tagged releases with NPM_TOKEN)
+      - name: Publish @wasmulator/server-* and @wasmulator/server to npm (tagged releases with NPM_TOKEN)
         if: needs.preflight-compliance.outputs.is_tag_release == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -764,8 +764,8 @@ jobs:
             exit 0
           fi
           for dir in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc; do
-            echo "Publishing apps/bridge-node/npm/${dir}..."
-            npm --prefix "apps/bridge-node/npm/${dir}" publish --access public
+            echo "Publishing apps/server/npm/${dir}..."
+            npm --prefix "apps/server/npm/${dir}" publish --access public
           done
-          echo "Publishing apps/bridge-node (@wasmulator/bridge)..."
-          npm --prefix apps/bridge-node publish --access public
+          echo "Publishing apps/server (@wasmulator/server)..."
+          npm --prefix apps/server publish --access public

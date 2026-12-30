@@ -99,7 +99,7 @@ body {
   border-color: rgba(88, 166, 255, 0.45);
 }
 
-.wmul-badge--bridge {
+.wmul-badge--server {
   color: #56d4dd;
   border-color: rgba(86, 212, 221, 0.55);
   background: rgba(86, 212, 221, 0.12);
@@ -226,12 +226,12 @@ body {
   image-rendering: pixelated;
 }
 
-.wmul-bridge-canvas {
+.wmul-server-canvas {
   object-fit: contain;
   background: #05070b;
 }
 
-.wmul-bridge-lib-list {
+.wmul-server-lib-list {
   display: flex;
   flex-direction: column;
   gap: 6px;

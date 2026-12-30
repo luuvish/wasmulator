@@ -49,9 +49,9 @@ Target baseline hardware: mid-range modern desktop/laptop (e.g., Apple M-series 
 
 ### Wave 3 Next-Gen 3D Dual Exit Gate Budgets (Phase 22 – Phase 25)
 
-All 4 Wave 3 systems compile for **both** 64-bit native execution (Local Native Bridge + Cranelift `crates/runtime-native-jit` + host `wgpu`; see [`06-local-native-bridge.md`](06-local-native-bridge.md)) and `wasm32 + simd128`. Under the **Dual Exit Gate**, strict 60fps real-time budgets are enforced on the **64-bit Local Native Bridge (`≤ 14.0 ms`)**, while in-browser `wasm32` targets **best-effort performance + deterministic boot & core verification**:
+All 4 Wave 3 systems compile for **both** 64-bit native execution (Local Native Server + Cranelift `crates/core/jit-native` + standalone host `wgpu` `crates/host/renderer-wgpu`; see [`06-local-native-server.md`](06-local-native-server.md)) and `wasm32 + simd128`. Under the **Dual Exit Gate**, strict 60fps real-time budgets are enforced on the **64-bit Local Native Server (`≤ 14.0 ms`)**, while in-browser `wasm32` targets **best-effort performance + deterministic boot & core verification**:
 
-| Phase | System | Local Native Bridge Budget (Strict 60fps Gate) | Native Bridge Hard Ceiling | `wasm32` Browser Policy | Max Gzipped `.wasm` Budget |
+| Phase | System | Local Native Server Budget (Strict 60fps Gate) | Native Server Hard Ceiling | `wasm32` Browser Policy | Max Gzipped `.wasm` Budget |
 | :---: | --- | ---: | ---: | --- | ---: |
 | 22 | **Nintendo 3DS** *(Old + New 3DS, `sys-3ds`, `SHADER_3DS_PICA200`)* | **≤ 14.0 ms** *(60fps)* | 16.0 ms | Best-effort + deterministic boot (Rewind opt-in) | ≤ 2.2 MiB |
 | 23 | **Nintendo GameCube** *(Standalone, `sys-gc`, `SHADER_GC_GX`)* | **≤ 14.0 ms** *(60fps)* | 16.0 ms | Best-effort + deterministic boot (Rewind opt-in) | ≤ 2.0 MiB |
@@ -60,13 +60,13 @@ All 4 Wave 3 systems compile for **both** 64-bit native execution (Local Native 
 
 ### Subsystem Overhead Budgets
 - **16-Tap+ Windowed-Sinc SIMD DRC Audio Resampler**: **< 0.05 ms/frame** (4-wide `f32x4` SIMD dot product over ~800 stereo frames/frame = ~3,200 SIMD ops/frame).
-- **Rewind Snapshot (Dirty-Page XOR + `lz4`)**: **< 0.15 ms/frame** on 8/16-bit (1-frame stride); **< 0.8 ms/keyframe** amortized (`< 0.15 ms/frame` average) on NDS/PSP (4–10 frame stride over Dirty-Page bitset only); configurable **256–512 MiB** ring cap on 64-bit Local Native Bridge for Wave 3 (default Off in `wasm32` for high-RAM targets like PS Vita).
-- **Local Native Bridge Loopback Video Transport (Implemented — Phase 5.5)**: **< 0.5 ms/frame** for `1×` / `≤ 640×480` Lossless Raw / LZ4 dirty-tile frames (verified ~0.17 ms avg at 640×480 on Apple M4 / Metal, well under the `< 0.5 ms` budget); zero-B-frame hardware H.264/AV1 → browser `WebCodecs` for `2×–4×` / HD frames.
+- **Rewind Snapshot (Dirty-Page XOR + `lz4`)**: **< 0.15 ms/frame** on 8/16-bit (1-frame stride); **< 0.8 ms/keyframe** amortized (`< 0.15 ms/frame` average) on NDS/PSP (4–10 frame stride over Dirty-Page bitset only); configurable **256–512 MiB** ring cap on 64-bit Local Native Server (`crates/host/engine`) for Wave 3 (default Off in `wasm32` for high-RAM targets like PS Vita).
+- **Local Native Server Loopback Video Transport (Implemented — Phase 5.5)**: **< 0.5 ms/frame** for `1×` / `≤ 640×480` Lossless Raw / LZ4 dirty-tile frames (verified ~0.17 ms avg at 640×480 on Apple M4 / Metal, well under the `< 0.5 ms` budget); zero-B-frame hardware H.264/AV1 → browser `WebCodecs` for `2×–4×` / HD frames.
 - **SaveState (`WMLT` + `lz4`)**: **≤ 50 ms** on 32–64 MiB PSP states, **≤ 2 ms** on 8/16-bit states.
 - **Universal Cheat Engine**: **0.00 ms** in CPU/bus hot loops (RAM cheats run once per frame; ROM compare-and-replace cheats use Copy-on-Write patched Fastmem pages).
 
 ### CI Benchmark Regression Gate
-- Every PR touching `crates/chips/*`, `crates/systems/*`, `crates/runtime-common`, `crates/runtime-jit`, `crates/runtime-native-jit`, or `crates/bridge-core` runs `wasmulator bench` on canonical open-source workloads.
+- Every PR touching `crates/core/*`, `crates/chips/*`, `crates/systems/*`, or `crates/host/*` runs `wasmulator bench` on canonical open-source workloads.
 - **Warning threshold**: > 5% frame-time regression vs `main`.
 - **Hard Failure / Block threshold**: **> 10% frame-time regression** (must be optimized or justified with an ADR).
 
@@ -92,7 +92,7 @@ All 4 Wave 3 systems compile for **both** 64-bit native execution (Local Native 
 - **WebGPU / WebGL2 / Host `wgpu` Tiering**:
   - **NDS, PSP, PS1, and Sega Saturn (`SHADER_SATURN_VDP1`)**: Full WebGPU + WebGL2 parity in the browser.
   - **N64 & Dreamcast**: WebGPU first-class (N64 Compute parallel LLE RDP + HLE; Dreamcast per-pixel OIT) with approximate WebGL2 fallback.
-  - **Wave 3 (3DS, GameCube, PS2, PS Vita) & Bridge Mode**: On the Local Native Bridge (`crates/bridge-core`), **all systems** render via unified **host `wgpu`** (Metal / Vulkan / DX12), unlocking compute shaders, framebuffer feedback, dual-source blending, and persistent shader pipeline caches required for PS2 GS & PS Vita GXM while maintaining best-effort browser WebGPU execution.
+  - **Wave 3 (3DS, GameCube, PS2, PS Vita) & Local Server Mode**: On the Local Native Server (`crates/host/renderer-wgpu` + `crates/host/server`), **all systems** render via standalone unified **host `wgpu`** (Metal / Vulkan / DX12), unlocking compute shaders, framebuffer feedback, dual-source blending, and persistent shader pipeline caches required for PS2 GS & PS Vita GXM while maintaining best-effort browser WebGPU execution.
 - NDS `DISPCAPCNT`, PSP EDRAM, PS1 VRAM, N64 RDRAM, Dreamcast PVR2 VRAM, Saturn VDP1, GameCube EFB/XFB, PS2 GS eDRAM, and 3DS/Vita framebuffers stay GPU-resident as virtual render targets (zero synchronous GPU→CPU stalls).
 
 ### E. Two-Stage / 2-Backend High-Clock CPU Execution Strategy (`BlockExecutor`)
@@ -101,12 +101,12 @@ High-clock CPU crates — `cpu-arm` (v4T/v5TE/v6K 3DS ARM11/v7-A Vita Cortex-A9)
 1. **Stage 1 — Shared Decoded IR Superblock Interpreter + SIMD (Measured First; CLI Verification Default)**:
    - Decodes hot basic blocks once into compact pre-decoded micro-op arrays, eliminates bitfield decoding inside inner loops, fuses idle/halt spin-loops, and accelerates vector/matrix math (PSP VFPU, PS1 GTE, N64 RSP, Dreamcast SH-4 FPU, Saturn SCU DSP, GameCube Paired Singles, PS2 MMI/VU, Vita NEON) via `simd128` / host SIMD.
    - Headless CLI verification and oracle comparisons (`wasmulator test-suite`, `compare`) can always run Stage 1 deterministically as a reference baseline.
-2. **Web Stage 2 — Dynamic WASM-JIT (`crates/runtime-jit`, Implemented — Phases 5 & 13)**:
-   - Browser WebAssembly enforces W^X (no raw native machine-code emission). Implemented in `crates/runtime-jit` (used by Phase 5 PSP Allegrex and Phase 13 PC-98 386DX, and reused by planned N64 VR4300i [Phase 14], Dreamcast SH-4 [Phase 15], Saturn & 32X Dual SH-2 [Phase 16], DOS & FM Towns 386DX [Phase 19], and best-effort `wasm32` Wave 3 execution [Phases 22–25]).
+2. **Web Stage 2 — Dynamic WASM-JIT (`crates/core/jit-wasm`, Implemented — Phases 5 & 13)**:
+   - Browser WebAssembly enforces W^X (no raw native machine-code emission). Implemented in `crates/core/jit-wasm` (`wasmulator-jit-wasm`, used by Phase 5 PSP Allegrex and Phase 13 PC-98 386DX, and reused by planned N64 VR4300i [Phase 14], Dreamcast SH-4 [Phase 15], Saturn & 32X Dual SH-2 [Phase 16], DOS & FM Towns 386DX [Phase 19], and best-effort `wasm32` Wave 3 execution [Phases 22–25]).
    - Pure-Rust ISA-agnostic IR → WASM bytecode emitter compiling hot basic blocks into small dynamic `.wasm` modules instantiated via `WebAssembly.Module` inside the Worker, sharing linear `WebAssembly.Memory` directly with zero changes to HLE, bus, or GPU subsystems.
-3. **Native Bridge Stage 2 — Cranelift Native JIT (`crates/runtime-native-jit`, Implemented — Phase 5.5)**:
-   - Powered by **Cranelift `0.138`** (pure-Rust, **`Apache-2.0 WITH LLVM-exception`**, allowlisted in `deny.toml`, zero C++/LLVM dependency), targeting **`aarch64` (ARM64)** and **`x86_64`** natively inside the Local Native Bridge (`wasmulator bridge` and `@wasmulator/bridge`; see [`06-local-native-bridge.md`](06-local-native-bridge.md)) and opt-in native CLI execution.
-   - Consumes the **exact same `BlockExecutor` IR** as `crates/runtime-jit` — lowering all **77 shared IR ops** to native ARM64/x86-64 machine code with **100% bit-exact Stage 1 parity** and **`11.8×`–`15.8×` verified speedup** on PSP Allegrex / `sys-psp` — delivering near-native throughput with zero guest-core duplication for Wave 1/2 high-clock targets and guaranteeing the strict **`≤ 14.0 ms` (60fps)** Wave 3 Next-Gen 3D budget across 3DS, GameCube, PS2, and PS Vita.
+3. **Native Server Stage 2 — Cranelift Native JIT (`crates/core/jit-native`, Implemented — Phase 5.5)**:
+   - Powered by **Cranelift `0.138`** (pure-Rust, **`Apache-2.0 WITH LLVM-exception`**, allowlisted in `deny.toml`, zero C++/LLVM dependency), targeting **`aarch64` (ARM64)** and **`x86_64`** natively inside the Local Native Server (`wasmulator serve` and `@wasmulator/server`; see [`06-local-native-server.md`](06-local-native-server.md)) and opt-in native CLI execution (`crates/host/engine`).
+   - Consumes the **exact same `BlockExecutor` IR** as `crates/core/jit-wasm` — lowering all **77 shared IR ops** to native ARM64/x86-64 machine code with **100% bit-exact Stage 1 parity** and **`11.8×`–`15.8×` verified speedup** on PSP Allegrex / `sys-psp` — delivering near-native throughput with zero guest-core duplication for Wave 1/2 high-clock targets and guaranteeing the strict **`≤ 14.0 ms` (60fps)** Wave 3 Next-Gen 3D budget across 3DS, GameCube, PS2, and PS Vita.
 
 ---
 

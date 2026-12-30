@@ -6,30 +6,30 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Native Rust CLI, verification/oracle comparator, GDB RSP stub, and Full Terminal TUI for wasmulator."
+description = "Native Rust CLI, Local Native Server (`wasmulator serve`), verification/oracle comparator, GDB RSP stub, and Full Terminal TUI for wasmulator."
 
 [[bin]]
 name = "wasmulator"
 path = "src/main.rs"
 
 [features]
-default = ["all-systems", "bridge", "native-jit"]
-bridge = ["dep:wasmulator-bridge-core"]
-native-jit = ["wasmulator-psp?/native-jit"]
-sys-nes = ["dep:wasmulator-nes"]
-sys-msx = ["dep:wasmulator-msx"]
-sys-snes = ["dep:wasmulator-snes"]
-sys-nds = ["dep:wasmulator-nds"]
-sys-psp = ["dep:wasmulator-psp"]
-sys-gba = ["dep:wasmulator-gba"]
-sys-gb = ["dep:wasmulator-gb"]
-sys-psx = ["dep:wasmulator-psx", "dep:wasmulator-cdrom-drive"]
-sys-pce = ["dep:wasmulator-pce", "dep:wasmulator-cdrom-drive"]
-sys-pc88 = ["dep:wasmulator-pc88"]
-sys-md = ["dep:wasmulator-md"]
-sys-sms = ["dep:wasmulator-sms"]
-sys-x68k = ["dep:wasmulator-x68k"]
-sys-pc98 = ["dep:wasmulator-pc98"]
+default = ["all-systems", "server", "native-jit"]
+server = ["dep:wasmulator-local-server"]
+native-jit = ["wasmulator-psp?/native-jit", "wasmulator-native-engine/native-jit"]
+sys-nes = ["dep:wasmulator-nes", "wasmulator-native-engine/sys-nes"]
+sys-msx = ["dep:wasmulator-msx", "wasmulator-native-engine/sys-msx"]
+sys-snes = ["dep:wasmulator-snes", "wasmulator-native-engine/sys-snes"]
+sys-nds = ["dep:wasmulator-nds", "wasmulator-native-engine/sys-nds"]
+sys-psp = ["dep:wasmulator-psp", "wasmulator-native-engine/sys-psp"]
+sys-gba = ["dep:wasmulator-gba", "wasmulator-native-engine/sys-gba"]
+sys-gb = ["dep:wasmulator-gb", "wasmulator-native-engine/sys-gb"]
+sys-psx = ["dep:wasmulator-psx", "dep:wasmulator-cdrom-drive", "wasmulator-native-engine/sys-psx"]
+sys-pce = ["dep:wasmulator-pce", "dep:wasmulator-cdrom-drive", "wasmulator-native-engine/sys-pce"]
+sys-pc88 = ["dep:wasmulator-pc88", "wasmulator-native-engine/sys-pc88"]
+sys-md = ["dep:wasmulator-md", "wasmulator-native-engine/sys-md"]
+sys-sms = ["dep:wasmulator-sms", "wasmulator-native-engine/sys-sms"]
+sys-x68k = ["dep:wasmulator-x68k", "wasmulator-native-engine/sys-x68k"]
+sys-pc98 = ["dep:wasmulator-pc98", "wasmulator-native-engine/sys-pc98"]
 all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce", "sys-pc88", "sys-md", "sys-sms", "sys-x68k", "sys-pc98"]
 # Opt-in live native audio playback for `wasmulator tui`. Disabled by default so
 # headless CI builds carry zero OS audio library dependencies.
@@ -38,7 +38,8 @@ tui-audio = ["dep:cpal"]
 [dependencies]
 wasmulator-core-api = { workspace = true }
 wasmulator-runtime = { workspace = true }
-wasmulator-bridge-core = { workspace = true, optional = true }
+wasmulator-native-engine = { workspace = true }
+wasmulator-local-server = { workspace = true, optional = true }
 wasmulator-nes = { workspace = true, optional = true }
 wasmulator-msx = { workspace = true, optional = true }
 wasmulator-snes = { workspace = true, optional = true }

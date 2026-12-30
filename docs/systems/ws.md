@@ -39,7 +39,7 @@
 - **Audio Subsystem**:
   - **4 Wavetable Channels** (`32 × 4-bit` samples per channel in Wave RAM, independent L/R 4-bit volume, 11-bit period): Channel 2 supports **direct PCM Voice mode**, Channel 3 supports **hardware frequency sweep**, and Channel 4 supports a **15-bit LFSR noise generator**.
   - **Hyper Voice Stereo DMA (WSC / SwanCrystal)**: Stereo 8/16-bit signed/unsigned PCM **Sound DMA (SDMA)** channel with hardware volume/shift control.
-  - All audio channels mix natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler** (smoothly adapting the native `75.47 Hz` rate to host `48 kHz` audio).
+  - All audio channels mix natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler** (smoothly adapting the native `75.47 Hz` rate to host `48 kHz` audio).
 - **Cartridge Mappers & Persistence (`.ws` / `.wsc`)**:
   - **Bandai 2001** and **Bandai 2003** mappers supporting ROM bank switching (up to `64 MiB`), SRAM banking, external serial **EEPROM** (`93LCx6`, up to `2 KiB`), and **Seiko S-3511A RTC**.
   - Battery SRAM, internal/external EEPROM, and RTC state persist automatically to OPFS (2s debounced flush + `BroadcastChannel` multi-tab lock guard).

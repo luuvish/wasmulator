@@ -8,8 +8,6 @@ members = [
     "crates/core/jit-wasm",
     "crates/core/jit-native",
     "crates/core/wasm-abi",
-    "crates/bridge-core",
-    "crates/napi-bridge",
     "crates/chips/cpu-6502",
     "crates/chips/cpu-65816",
     "crates/chips/cpu-arm",
@@ -49,6 +47,10 @@ members = [
     "crates/systems/sys-sms",
     "crates/systems/sys-x68k",
     "crates/systems/sys-pc98",
+    "crates/host/engine",
+    "crates/host/renderer-wgpu",
+    "crates/host/server",
+    "crates/host/server-napi",
     "apps/cli",
 ]
 
@@ -66,7 +68,11 @@ wasmulator-runtime = { path = "crates/core/runtime" }
 wasmulator-jit-wasm = { path = "crates/core/jit-wasm" }
 wasmulator-jit-native = { path = "crates/core/jit-native" }
 wasmulator-wasm-abi = { path = "crates/core/wasm-abi" }
-wasmulator-bridge-core = { path = "crates/bridge-core" }
+
+# Internal host crates (Tier 3 — Host)
+wasmulator-native-engine = { path = "crates/host/engine", default-features = false }
+wasmulator-renderer-wgpu = { path = "crates/host/renderer-wgpu" }
+wasmulator-local-server = { path = "crates/host/server" }
 
 # Internal reusable silicon/chip crates
 wasmulator-cpu-6502 = { path = "crates/chips/cpu-6502" }
@@ -138,7 +144,7 @@ sha1 = "0.11"
 base64 = "0.22"
 getrandom = "0.4"
 
-# Node.js N-API native bridge bindings (MIT)
+# Node.js N-API native server bindings (MIT)
 napi = "3"
 napi-derive = "3"
 napi-build = "2"
@@ -148,3 +154,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+# Avoid implicit `strip = "debuginfo"` triggering an Apple `strip`/Mach-O bug that misaligns
+# `LC_SYMTAB.stroff` on `cdylib` addons when `nindirectsyms` is odd (release already defaults
+# to `debug = false`, and WASM builds strip via `wasm-opt --strip-debug`).
+strip = "none"

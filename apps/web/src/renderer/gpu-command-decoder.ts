@@ -37,7 +37,7 @@ export const PSP_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSP Virtua
 export const PSX_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSX 1 MiB VRAM Virtual RTTs)
 export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP EDRAM & PSX VRAM RTTs)
 
-/** Exact wire opcodes matching `crates/core-api/src/video.rs::GpuCommandOpcode`. */
+/** Exact wire opcodes matching `crates/core/api/src/video.rs::GpuCommandOpcode`. */
 export const enum GpuCommandOpcode {
   Nop = 0x0000,
   BeginPass = 0x0001,
@@ -1046,7 +1046,7 @@ export function decodeGpuCommandStream(
 }
 
 /**
- * Clean-room TypeScript encoder mirroring `crates/core-api/src/video.rs::GpuCommandBuffer`
+ * Clean-room TypeScript encoder mirroring `crates/core/api/src/video.rs::GpuCommandBuffer`
  * byte-for-byte. Used by MockCore NDS and unit tests to emit real `WGP1` 3D command streams.
  */
 export class GpuCommandStreamBuilder {

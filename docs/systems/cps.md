@@ -20,7 +20,7 @@
   - **New Tier 1 Audio Crate (`crates/chips/sound-okim6295`)**: `#![no_std]`, `#![forbid(unsafe_code)]`, clean-room **OKI MSM6295** 4-channel 4-bit ADPCM voice synthesizer with 128-phrase table decoder, selectable clock divider (`Pin 7` rate select), per-channel attenuation, and sample ROM banking.
 - **CPS-1 QSound / CPS-2 Audio — Clean-Room HLE QSound DSP**:
   - 100% clean-room high-level implementation of the QSound register/shared-RAM protocol: **16-channel 8-bit PCM** (interpolated pitch/loop/volume) + **3-channel ADPCM** + stereo spatial panning/phase-delay & echo/reverb DSP — requiring **zero proprietary QSound DSP ROMs**.
-- **Audio Output**: Active sound chips mix natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+- **Audio Output**: Active sound chips mix natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 
 ---
 

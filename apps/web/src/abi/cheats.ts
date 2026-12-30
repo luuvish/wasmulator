@@ -97,7 +97,7 @@ export function parseGbGameGenieCode(rawCode: string, name?: string): CheatEntry
 
 /**
  * Clean-room GB / GBC GameShark decoder (`BBVVLLHH`, standard `01XXYYYY`) matching
- * `crates/runtime-common/src/cheat.rs::GbGameSharkDecoder`:
+ * `crates/core/runtime/src/cheat.rs::GbGameSharkDecoder`:
  * - `BB`: `01` (standard RAM write), `90..97` (CGB WRAM bank; SVBK maps `0 -> 1` in
  *   `$D000-$DFFF` and Echo `$F000-$FDFF`), or `80..8F` (Cartridge SRAM bank `0..15`,
  *   strictly requiring `$A000-$BFFF`)
@@ -632,7 +632,7 @@ function tokenizePsxGameSharkLines(
 
 /**
  * Clean-room PS1 / PSX GameShark & Action Replay decoder matching
- * `crates/runtime-common/src/cheat.rs::PsxGameSharkDecoder` 100% identically:
+ * `crates/core/runtime/src/cheat.rs::PsxGameSharkDecoder` 100% identically:
  * - Syntax: `TTAAAAAA VVVV`, `TTAAAAAA-VVVV`, or contiguous `TTAAAAAAVVVV` (optional `0x`, `#`/`//` comments)
  * - Address masking: `addr = w0 & 0x001F_FFFF` (2 MiB PSX Main RAM offset; no bit-0 clearing on decode)
  * - Opcodes:
@@ -942,7 +942,7 @@ export class PsxGameSharkDecoder {
 
 /**
  * Clean-room Sega Mega Drive / Genesis Game Genie decoder (`XXXX-XXXX`, 8 chars from
- * `ABCDEFGHJKLMNPRSTVWXYZ0123456789`) matching `crates/runtime-common/src/cheat.rs::MdGameGenieDecoder`
+ * `ABCDEFGHJKLMNPRSTVWXYZ0123456789`) matching `crates/core/runtime/src/cheat.rs::MdGameGenieDecoder`
  * bit-for-bit:
  * - Unscrambles 40 bits (8 × 5-bit alphabet indices `n[0..7]`) into a 24-bit ROM address
  *   (`0x000000..=0xFFFFFF`) and 16-bit big-endian replacement word (`0x0000..=0xFFFF`).
@@ -1022,7 +1022,7 @@ export class MdGameGenieDecoder {
 
 /**
  * Clean-room Sega Mega Drive / Genesis Pro Action Replay decoder (`AAAAAA:VVVV` / `AAAAAA:VV`,
- * also accepting `-` separator) matching `crates/runtime-common/src/cheat.rs::MdParDecoder` 100%:
+ * also accepting `-` separator) matching `crates/core/runtime/src/cheat.rs::MdParDecoder` 100%:
  * - `0xFF0000..=0xFFFFFF`: 64 KiB 68k Work RAM write (`kind: "ram-write"`, `addr = rawAddr & 0xFFFF`,
  *   `size: 1` for 2-hex `VV` or `size: 2` for 4-hex `VVVV`).
  * - `< 0x400000`: CoW Cartridge ROM patch (`kind: "rom-compare-replace"`, `addr = rawAddr`,
@@ -1086,7 +1086,7 @@ export class MdParDecoder {
 
 /**
  * Clean-room Sega Master System / Game Gear Game Genie decoder (`XXX-XXX` 6-hex or
- * `XXX-XXX-XXX` 9-hex) matching `crates/runtime-common/src/cheat.rs::SmsGameGenieDecoder` 100%:
+ * `XXX-XXX-XXX` 9-hex) matching `crates/core/runtime/src/cheat.rs::SmsGameGenieDecoder` 100%:
  * - Replacement byte: `(n[0] << 4) | n[1]`
  * - 16-bit ROM address (`$0000..=$BFFF`, all 3 16 KiB ROM slots):
  *   `((n[5] ^ 0xF) << 12) | (n[2] << 8) | (n[3] << 4) | n[4]` (rejects `>= $C000`)
@@ -1156,7 +1156,7 @@ export class SmsGameGenieDecoder {
 
 /**
  * Clean-room Sega Master System / Game Gear Pro Action Replay decoder (`00AAAA-VV` / `00AAAAVV`)
- * matching `crates/runtime-common/src/cheat.rs::SmsParDecoder` 100%:
+ * matching `crates/core/runtime/src/cheat.rs::SmsParDecoder` 100%:
  * - Requires 8 hex digits (after stripping `-`/whitespace) with leading byte `00`.
  * - Requires 16-bit Work RAM address in `$C000..=$DFFF` -> normalized to `addr & 0x1FFF`
  *   (8 KiB Z80 Work RAM offset), `size: 1`, `kind: "ram-write"`.

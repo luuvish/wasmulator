@@ -24,7 +24,7 @@ import {
   upgradeInputFrameV1Bytes,
 } from "../src/abi/input-frame.js";
 
-test("InputFrame packs and unpacks deterministically matching crates/core-api 128-byte Phase 4.5 layout", () => {
+test("InputFrame packs and unpacks deterministically matching crates/core/api 128-byte Phase 4.5 layout", () => {
   assert.equal(INPUT_FRAME_BYTES, 128);
   assert.equal(INPUT_FRAME_V1_BYTES, 64);
   assert.equal(INPUT_PORT_COUNT, 4);
@@ -60,7 +60,7 @@ test("InputFrame packs and unpacks deterministically matching crates/core-api 12
   buf.fill(0xff); // Verify reserved tail bytes 92..128 are zeroed
   packInputFrame(src, buf, 0);
 
-  // Verify exact little-endian byte offsets matching crates/core-api/src/input.rs
+  // Verify exact little-endian byte offsets matching crates/core/api/src/input.rs
   const dv = new DataView(buf.buffer);
   // 0..16: pad_buttons [u32; 4] LE
   assert.equal(dv.getUint32(0, true), src.padButtons[0]);

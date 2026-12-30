@@ -1,6 +1,6 @@
 # System Specification: Sega Dreamcast (`crates/systems/sys-dc`)
 
-- **Target Phase**: Phase 15 (Post-v1 Expansion Finale — Strict Single Phase Gate; High-Clock SH-4 `runtime-jit`, Reused `cpu-arm` AICA & `.chd`, WebGPU PowerVR2 OIT, & VMU `display_id = 1`)
+- **Target Phase**: Phase 15 (Post-v1 Expansion Finale — Strict Single Phase Gate; High-Clock SH-4 `core/jit-wasm`, Reused `cpu-arm` AICA & `.chd`, WebGPU PowerVR2 OIT, & VMU `display_id = 1`)
 - **Reserved `SystemId`**: `16` (`"dc"`)
 - **WASM Artifact**: `wasmulator-dc.wasm` (`wasm32-unknown-unknown + simd128`, gzipped budget **≤ 1.8 MiB**)
 - **Web Frame Budget**: **≤ 14.0 ms** (hard ceiling 16.0 ms; CLI native ≥ 3× realtime / ≥ 180 FPS)
@@ -11,11 +11,11 @@
 
 ---
 
-## 1. High-Clock CPU (`crates/chips/cpu-sh4`) + `runtime-jit` & Reused `cpu-arm`
+## 1. High-Clock CPU (`crates/chips/cpu-sh4`) + `core/jit-wasm` & Reused `cpu-arm`
 
 - **New Tier 1 CPU Crate (`crates/chips/cpu-sh4`)**: `#![no_std]`, `#![forbid(unsafe_code)]`, zero `dyn` in hot loops.
   - **Hitachi SH-4 @ `200 MHz`**: Full 16-bit fixed-width SH-4 ISA with delay slots, banked `R0_BANK`–`R7_BANK`, dual-bank `32×32-bit` FPU with **`wasm32 simd128`-accelerated `FTRV` (4×4 matrix × vec4) & `FIPR` (dot product)**, Store Queues (`SQ0`/`SQ1` 32B burst writes critical for TA geometry submission!), 4-entry ITLB / 64-entry UTLB integrated with Fastmem page tables, `8 KiB` OC/Operand Cache RAM mode, 4-ch DMAC, 3 TMU timers, and INTC.
-  - **Two-Stage Execution (`BlockExecutor` + Shared `crates/runtime-jit`)**: Stage 1 Decoded IR+SIMD (always used in CLI and differential tests) escalating seamlessly to shared ISA-agnostic **`crates/runtime-jit`** dynamic WASM-JIT in the Web Worker to sustain `200 MHz` execution within **≤ 14.0 ms**.
+  - **Two-Stage Execution (`BlockExecutor` + Shared `crates/core/jit-wasm`)**: Stage 1 Decoded IR+SIMD (always used in CLI and differential tests) escalating seamlessly to shared ISA-agnostic **`crates/core/jit-wasm`** dynamic WASM-JIT in the Web Worker to sustain `200 MHz` execution within **≤ 14.0 ms**.
 - **Reused Sound CPU (`crates/chips/cpu-arm`, Phase 4)**:
   - **AICA ARM7DI @ `2.8224 MHz`** reuses `crates/chips/cpu-arm` (ARMv4/ARMv4T core) controlling the AICA `2 MiB` Wave RAM and **64-channel Yamaha AICA PCM/ADPCM/DSP sound engine** (EG/LFO/filter/128-step DSP effects) → **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 
@@ -53,10 +53,10 @@
 
 ## 5. Strict Phase 15 Verification & Exit Criteria
 
-1. **Tier 1 (CPUs / DSP / Optical)**: `cpu-sh4` ISA, Store Queue, UTLB/MMU, and `simd128` FPU (`FTRV`/`FIPR`) unit suites 100% pass (bit-identical across Stage 1 IR & Stage 2 `runtime-jit`); `cpu-arm` AICA & `.chd` GD-ROM streaming tests pass.
+1. **Tier 1 (CPUs / DSP / Optical)**: `cpu-sh4` ISA, Store Queue, UTLB/MMU, and `simd128` FPU (`FTRV`/`FIPR`) unit suites 100% pass (bit-identical across Stage 1 IR & Stage 2 `core/jit-wasm`); `cpu-arm` AICA & `.chd` GD-ROM streaming tests pass.
 2. **Tier 2 (Manifest-Fetched Open Test Suites)**: Open KallistiOS / Dreamcast homebrew CPU/FPU, TA/PVR2 (opaque, translucent OIT, punch-through, VQ textures, modifier volumes), AICA DSP, Maple/VMU, and GD-ROM suites pass in CLI CI.
 3. **Tier 3 (Dual Determinism & Parity)**: Guest RAM/audio/SaveState/`GpuCommandBuffer` bit-exact across CLI & WASM; WebGPU OIT first-class output & WebGL2 approximate fallback verified; `wasmulator compare` passes local oracle checks.
-4. **Performance**: 1 GiB `.chd`/`.gdi` boots instantaneously via `FileReaderSync` without OOM; Web Worker **≤ 14.0 ms** (with `runtime-jit`), CLI **≥ 3× realtime**, gzipped `wasmulator-dc.wasm` **≤ 1.8 MiB**, SaveState ≤ 50 ms, compliance/SBOM green.
+4. **Performance**: 1 GiB `.chd`/`.gdi` boots instantaneously via `FileReaderSync` without OOM; Web Worker **≤ 14.0 ms** (with `core/jit-wasm`), CLI **≥ 3× realtime**, gzipped `wasmulator-dc.wasm` **≤ 1.8 MiB**, SaveState ≤ 50 ms, compliance/SBOM green.
 5. **Functional-Category Local QA Checklist** *(local developer verification; zero commercial titles/hashes committed)*:
    - **60fps 3D Arcade/Action with Analog Triggers & `4×` Scaling**: Sustained ≤ 14.0 ms frame times, VQ/twiddled textures, and responsive analog L/R triggers.
    - **Order-Independent Transparency & Modifier Volumes**: Scene with overlapping translucent particles/shadows verifying WebGPU per-pixel OIT and clean WebGL2 approximate fallback.

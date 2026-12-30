@@ -3,8 +3,8 @@
 - **Target Phase**: Phase 19 (Post-v1 Wave 2 Expansion — Strict Single Phase Gate; Reuses Phase 13 `cpu-x86`, Phase 10 `fdc-disk`, Phase 12 `CowBlockStorage`, Phase 8 `cdrom-drive`, & Phase 2 `sound-opl4`; Ships Alongside [`sys-fmtowns`](fmtowns.md))
 - **Reserved `SystemId`**: `23` (`"dos"`)
 - **WASM Artifact**: `wasmulator-dos.wasm` (`wasm32-unknown-unknown + simd128`, gzipped budget **≤ 1.4 MiB**)
-- **Web Frame Budget**: **≤ 12.0 ms** (hard ceiling 16.0 ms; CLI native ≥ 5× realtime / ≥ 300 FPS; **Stage 2 `crates/runtime-jit` allowed**)
-- **Determinism Class**: 2D Bit-Exact Determinism (pixels, 48 kHz audio, and SaveState bytes bit-identical across CLI & WASM, and identical across Stage 1 IR & Stage 2 `runtime-jit`)
+- **Web Frame Budget**: **≤ 12.0 ms** (hard ceiling 16.0 ms; CLI native ≥ 5× realtime / ≥ 300 FPS; **Stage 2 `crates/core/jit-wasm` allowed**)
+- **Determinism Class**: 2D Bit-Exact Determinism (pixels, 48 kHz audio, and SaveState bytes bit-identical across CLI & WASM, and identical across Stage 1 IR & Stage 2 `core/jit-wasm`)
 - **Native Frame Rate**: Programmable CRTC (`70.086 Hz` VGA 400-line text & Mode 13h / `59.94 Hz` CGA, EGA & VGA 480-line / `56–75 Hz` VESA SVGA modes)
 - **Display & Calibration**: CGA (`320×200` / `640×200`, optional NTSC composite color toggle), EGA (`320×200` / `640×350`), VGA (`320×200` Mode 13h, `320×240` Mode X, `640×480` 16-color, `80×25` text), and **SVGA VESA VBE 2.0** (up to `640×480` / `800×600` 256-color linear framebuffer), `4:3` DAR
 - **BIOS / Firmware**: **Full Clean-Room HLE PC BIOS & DOS Kernel (`INT 10h/13h/15h/16h/21h` + EMS/XMS/DPMI/MSCDEX) + Embedded Permissive CP437 Bitmap Font** enabling standalone `.exe`/`.com` & disk/CD DOS software to run out of the box with zero proprietary ROMs + optional local **BYO BIOS (`dos-bios`, `dos-vgabios`)** & bootable DOS floppy/HDD images (**zero proprietary ROM bytes in Git**)
@@ -18,9 +18,9 @@
   - **`PcXt8086`**: 8086/8088 @ `4.77`–`10 MHz`, `640 KiB` Conventional RAM (real-mode CGA/EGA software).
   - **`PcAt286`**: 80286 @ `8`–`16 MHz`, `1–4 MiB` RAM (16-bit protected mode, A20 gate, XMS/EMS).
   - **`Pc386Dx`**: **80386DX @ `20`–`40 MHz` + 80387 x87 FPU**, `4–64 MiB` Extended RAM (full 32-bit protected mode, 4 KiB hardware paging / TLB integrated with Fastmem Dirty-Page tables, `V86` mode, DPMI DOS-extender workloads).
-- **Two-Stage Execution (`BlockExecutor` + Shared `crates/runtime-jit`)**:
+- **Two-Stage Execution (`BlockExecutor` + Shared `crates/core/jit-wasm`)**:
   - Stage 1 Decoded IR Superblock interpreter (always used in CLI and for 8086/286 workloads).
-  - Escalates seamlessly to shared ISA-agnostic **`crates/runtime-jit`** dynamic WASM-JIT for heavy 386 protected-mode / SVGA software to stay within the **≤ 12.0 ms** Web Worker budget.
+  - Escalates seamlessly to shared ISA-agnostic **`crates/core/jit-wasm`** dynamic WASM-JIT for heavy 386 protected-mode / SVGA software to stay within the **≤ 12.0 ms** Web Worker budget.
 - **IBM PC/AT Chipset**: Dual i8259A PIC (`IRQ 0–15`), i8253/i8254 PIT (system timer `IRQ 0`, refresh counter, PC Speaker channel 2), dual i8237A DMA (4 × 8-bit + 4 × 16-bit channels with 24-bit page registers for Sound Blaster & FDC), MC146818 CMOS/RTC, i8042 PS/2 controller + i8255 PPI, NS16550A UART (COM1/COM2 serial mouse), and AT IDE/ATAPI controller.
 
 ---
@@ -42,10 +42,10 @@
 - **Audio**:
   - Reuses Phase 2 **`crates/chips/sound-opl4`** FM engine for **AdLib (YM3812 OPL2)** and **Sound Blaster Pro / SB16 (YMF262 OPL3)** stereo FM synthesis.
   - **Sound Blaster 16 DSP**: Clean-room 8-bit & 16-bit mono/stereo DMA PCM (single-cycle & auto-init DMA on 8/16-bit i8237A channels, ADPCM decode, CT1745 stereo mixer) + **i8253 PIT PC Speaker** + optional **MPU-401** UART-mode MIDI stub.
-  - Mixed natively with CD-DA audio into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+  - Mixed natively with CD-DA audio into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 - **Storage (Reuses Phase 10 `fdc-disk`, Phase 12 `CowBlockStorage`, & Phase 8 `cdrom-drive`)**:
   - **Dual 3.5"/5.25" FDD**: Phase 10 **`fdc-disk` μPD765A** supporting writable **`.img` / `.ima`** floppy images with debounced OPFS persistence and hot-swap.
-  - **IDE HDD (`.img` / `.vhd`, `>64 MiB`)**: Instant 0-copy `FileReaderSync` or pinned OPFS base image wrapped in Phase 12 **`runtime-common::CowBlockStorage`** Copy-on-Write OPFS block overlay (2s debounced flush + `BroadcastChannel` multi-tab lock guard).
+  - **IDE HDD (`.img` / `.vhd`, `>64 MiB`)**: Instant 0-copy `FileReaderSync` or pinned OPFS base image wrapped in Phase 12 **`wasmulator-runtime::CowBlockStorage`** Copy-on-Write OPFS block overlay (2s debounced flush + `BroadcastChannel` multi-tab lock guard).
   - **CD-ROM**: Reuses Phase 8 **`crates/chips/cdrom-drive`** (`.cue/.bin` & `.chd` + Red Book **CD-DA** stereo playback).
   - **Direct Executable / Directory Mount**: Mounts standalone `.exe` / `.com` programs directly onto an emulated `C:\` FAT VFS with zero disk-image preparation.
 - **Full Clean-Room HLE BIOS & DOS Kernel + Optional BYO BIOS**:
@@ -64,10 +64,10 @@
 
 ## 5. Strict Phase 19 Verification & Exit Criteria (`sys-dos`)
 
-1. **Tier 1 (CPU / Audio / Storage)**: `cpu-x86` (`SingleStepTests/8088`, `8086`, `80286`, `80386` protected mode/paging/V86 + x87 FPU, bit-identical across Stage 1 IR & Stage 2 `runtime-jit`), `sound-opl4` (OPL2/OPL3), SB16 DMA DSP, μPD765A FDD, `CowBlockStorage`, and `cdrom-drive` unit/regression suites 100% pass.
+1. **Tier 1 (CPU / Audio / Storage)**: `cpu-x86` (`SingleStepTests/8088`, `8086`, `80286`, `80386` protected mode/paging/V86 + x87 FPU, bit-identical across Stage 1 IR & Stage 2 `core/jit-wasm`), `sound-opl4` (OPL2/OPL3), SB16 DMA DSP, μPD765A FDD, `CowBlockStorage`, and `cdrom-drive` unit/regression suites 100% pass.
 2. **Tier 2 (Manifest-Fetched Open Test Suites)**: Open CGA/EGA/VGA (Mode 13h, Mode X split-screen/pel-pan, CP437 text), SVGA VBE 2.0 LFB, OPL2/OPL3/SB16 audio, PIT/PIC/DMA, and clean-room HLE BIOS/DOS (`INT 10h/13h/15h/16h/21h`, EMS/XMS/DPMI/MSCDEX) test suites pass in CLI CI.
 3. **Tier 3 (Determinism & Oracle)**: Bit-exact 2D pixel, audio, SaveState split-run, Rewind round-trip, and CLI↔WASM parity verified; `wasmulator compare` passes local oracle checks.
-4. **Performance**: Web Worker **≤ 12.0 ms** (engaging `runtime-jit` for heavy 386/SVGA workloads), CLI **≥ 5× realtime**, gzipped `wasmulator-dos.wasm` **≤ 1.4 MiB**, SaveState ≤ 50 ms, compliance/SBOM green.
+4. **Performance**: Web Worker **≤ 12.0 ms** (engaging `core/jit-wasm` for heavy 386/SVGA workloads), CLI **≥ 5× realtime**, gzipped `wasmulator-dos.wasm` **≤ 1.4 MiB**, SaveState ≤ 50 ms, compliance/SBOM green.
 5. **Functional-Category Local QA Checklist** *(local developer verification; zero commercial titles/hashes committed)*:
    - **Real-Mode Mode X / VGA Action with AdLib & SB16**: Smooth 70 Hz unchained Mode X scrolling, split-screen status bar, OPL2/OPL3 FM music, and 8/16-bit DMA PCM sound effects.
    - **32-Bit Protected-Mode DOS-Extender / DPMI & SVGA Workload**: 386DX + x87 FPU software running via DPMI/XMS in Mode 13h or VBE 2.0 `640×480` 256-color LFB within ≤ 12.0 ms.

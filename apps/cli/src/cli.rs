@@ -43,8 +43,8 @@ pub enum Command {
     /// Launch Full Terminal TUI with auto-detected Kitty/Sixel/Half-Block graphics & 4 panels.
     Tui(TuiArgs),
 
-    /// Launch the Local Native Bridge server (`BridgeProtocol v1`) for `apps/web`.
-    Bridge(BridgeArgs),
+    /// Launch the Local Native Server (`LocalServerProtocol v1`) for `apps/web`.
+    Serve(ServeArgs),
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -1582,26 +1582,26 @@ pub struct TuiArgs {
     pub cheats: Vec<String>,
 }
 
-/// Default loopback TCP port for `wasmulator bridge`.
-pub const DEFAULT_BRIDGE_PORT: u16 = 17890;
+/// Default loopback TCP port for `wasmulator serve`.
+pub const DEFAULT_SERVER_PORT: u16 = 17890;
 
-/// Default high-RAM Rewind ring buffer cap in MiB for `wasmulator bridge`.
-pub const DEFAULT_BRIDGE_REWIND_MB: u32 = 256;
+/// Default high-RAM Rewind ring buffer cap in MiB for `wasmulator serve`.
+pub const DEFAULT_SERVER_REWIND_MB: u32 = 256;
 
-/// Minimum allowed Rewind ring buffer cap in MiB for `wasmulator bridge`.
-pub const MIN_BRIDGE_REWIND_MB: u32 = 64;
+/// Minimum allowed Rewind ring buffer cap in MiB for `wasmulator serve`.
+pub const MIN_SERVER_REWIND_MB: u32 = 64;
 
-/// Maximum allowed Rewind ring buffer cap in MiB for `wasmulator bridge`.
-pub const MAX_BRIDGE_REWIND_MB: u32 = 512;
+/// Maximum allowed Rewind ring buffer cap in MiB for `wasmulator serve`.
+pub const MAX_SERVER_REWIND_MB: u32 = 512;
 
 /// Default static SPA bundle directory served when bare `--serve-web` is passed.
 pub const DEFAULT_SERVE_WEB_DIR: &str = "apps/web/dist";
 
-/// Arguments for `wasmulator bridge` (Host #1: pure-Rust single-binary Local Native Bridge).
+/// Arguments for `wasmulator serve` (Host #1: pure-Rust single-binary Local Native Server).
 #[derive(Args, Debug, Clone)]
-pub struct BridgeArgs {
+pub struct ServeArgs {
     /// TCP port to listen on (`0` selects an OS-assigned ephemeral loopback port).
-    #[arg(long, default_value_t = DEFAULT_BRIDGE_PORT)]
+    #[arg(long, default_value_t = DEFAULT_SERVER_PORT)]
     pub port: u16,
 
     /// Optional jailed local directory for ROM/disc library browsing and 0-copy playback.
@@ -1639,7 +1639,7 @@ pub struct BridgeArgs {
     /// High-RAM native Rewind ring buffer cap in MiB (`64..=512`, default `256`).
     #[arg(
         long,
-        default_value_t = DEFAULT_BRIDGE_REWIND_MB,
+        default_value_t = DEFAULT_SERVER_REWIND_MB,
         value_parser = clap::value_parser!(u32).range(64..=512)
     )]
     pub rewind_mb: u32,
@@ -1653,17 +1653,17 @@ pub struct BridgeArgs {
     pub print_ready_json: bool,
 }
 
-impl Default for BridgeArgs {
+impl Default for ServeArgs {
     fn default() -> Self {
         Self {
-            port: DEFAULT_BRIDGE_PORT,
+            port: DEFAULT_SERVER_PORT,
             roms_dir: None,
             saves_dir: None,
             firmware_dir: None,
             serve_web: None,
             allow_origin: Vec::new(),
             allow_lan: false,
-            rewind_mb: DEFAULT_BRIDGE_REWIND_MB,
+            rewind_mb: DEFAULT_SERVER_REWIND_MB,
             no_native_jit: false,
             print_ready_json: false,
         }
@@ -3913,27 +3913,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_bridge_subcommand_and_native_jit_flags() {
-        // Default `wasmulator bridge`
-        let cli = Cli::try_parse_from(["wasmulator", "bridge"]).unwrap();
-        let Command::Bridge(b) = cli.command else {
-            panic!("expected Bridge");
+    fn parses_serve_subcommand_and_native_jit_flags() {
+        // Default `wasmulator serve`
+        let cli = Cli::try_parse_from(["wasmulator", "serve"]).unwrap();
+        let Command::Serve(b) = cli.command else {
+            panic!("expected Serve");
         };
-        assert_eq!(b.port, DEFAULT_BRIDGE_PORT);
+        assert_eq!(b.port, DEFAULT_SERVER_PORT);
         assert!(b.roms_dir.is_none());
         assert!(b.saves_dir.is_none());
         assert!(b.firmware_dir.is_none());
         assert!(b.serve_web.is_none());
         assert!(b.allow_origin.is_empty());
         assert!(!b.allow_lan);
-        assert_eq!(b.rewind_mb, DEFAULT_BRIDGE_REWIND_MB);
+        assert_eq!(b.rewind_mb, DEFAULT_SERVER_REWIND_MB);
         assert!(!b.no_native_jit);
         assert!(!b.print_ready_json);
 
         // Bare `--serve-web` followed by other flags defaults to `apps/web/dist`
         let cli_bare = Cli::try_parse_from([
             "wasmulator",
-            "bridge",
+            "serve",
             "--serve-web",
             "--roms-dir",
             "/tmp/roms",
@@ -3954,8 +3954,8 @@ mod tests {
             "--print-ready-json",
         ])
         .unwrap();
-        let Command::Bridge(b2) = cli_bare.command else {
-            panic!("expected Bridge");
+        let Command::Serve(b2) = cli_bare.command else {
+            panic!("expected Serve");
         };
         assert_eq!(b2.port, 0);
         assert_eq!(b2.serve_web, Some(PathBuf::from(DEFAULT_SERVE_WEB_DIR)));
@@ -3977,19 +3977,19 @@ mod tests {
         // Explicit `--serve-web <dir>` and `--serve-web=<dir>`
         let cli_dir = Cli::try_parse_from([
             "wasmulator",
-            "bridge",
+            "serve",
             "--serve-web",
             "/tmp/custom_web",
         ])
         .unwrap();
-        let Command::Bridge(b3) = cli_dir.command else {
-            panic!("expected Bridge");
+        let Command::Serve(b3) = cli_dir.command else {
+            panic!("expected Serve");
         };
         assert_eq!(b3.serve_web, Some(PathBuf::from("/tmp/custom_web")));
 
         // Out-of-range `--rewind-mb` rejected cleanly by clap
-        assert!(Cli::try_parse_from(["wasmulator", "bridge", "--rewind-mb", "32"]).is_err());
-        assert!(Cli::try_parse_from(["wasmulator", "bridge", "--rewind-mb", "1024"]).is_err());
+        assert!(Cli::try_parse_from(["wasmulator", "serve", "--rewind-mb", "32"]).is_err());
+        assert!(Cli::try_parse_from(["wasmulator", "serve", "--rewind-mb", "1024"]).is_err());
 
         // `--native-jit` on `run`, `bench`, `debug`, and `tui` (and conflict with `--psp-wasm-jit`)
         let run_jit = Cli::try_parse_from([

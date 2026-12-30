@@ -2492,41 +2492,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasmulator-bridge-core"
-version = "0.1.0"
-dependencies = [
- "base64",
- "bytemuck",
- "getrandom",
- "lz4_flex",
- "miniz_oxide 0.8.9",
- "pollster",
- "serde",
- "serde_json",
- "sha1",
- "wasmulator-cdrom-drive",
- "wasmulator-core-api",
- "wasmulator-gb",
- "wasmulator-gba",
- "wasmulator-jit-native",
- "wasmulator-jit-wasm",
- "wasmulator-md",
- "wasmulator-msx",
- "wasmulator-nds",
- "wasmulator-nes",
- "wasmulator-pc88",
- "wasmulator-pc98",
- "wasmulator-pce",
- "wasmulator-psp",
- "wasmulator-psx",
- "wasmulator-runtime",
- "wasmulator-sms",
- "wasmulator-snes",
- "wasmulator-x68k",
- "wgpu",
-]
-
-[[package]]
 name = "wasmulator-cdrom-drive"
 version = "0.1.0"
 dependencies = [
@@ -2550,13 +2515,14 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "toml",
- "wasmulator-bridge-core",
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
  "wasmulator-gb",
  "wasmulator-gba",
+ "wasmulator-local-server",
  "wasmulator-md",
  "wasmulator-msx",
+ "wasmulator-native-engine",
  "wasmulator-nds",
  "wasmulator-nes",
  "wasmulator-pc88",
@@ -2725,6 +2691,23 @@ name = "wasmulator-jit-wasm"
 version = "0.1.0"
 
 [[package]]
+name = "wasmulator-local-server"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom",
+ "lz4_flex",
+ "serde",
+ "serde_json",
+ "sha1",
+ "wasmulator-core-api",
+ "wasmulator-jit-native",
+ "wasmulator-native-engine",
+ "wasmulator-renderer-wgpu",
+ "wasmulator-runtime",
+]
+
+[[package]]
 name = "wasmulator-md"
 version = "0.1.0"
 dependencies = [
@@ -2760,15 +2743,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasmulator-napi-bridge"
+name = "wasmulator-native-engine"
 version = "0.1.0"
 dependencies = [
- "napi",
- "napi-build",
- "napi-derive",
  "serde",
- "serde_json",
- "wasmulator-bridge-core",
+ "wasmulator-cdrom-drive",
+ "wasmulator-core-api",
+ "wasmulator-gb",
+ "wasmulator-gba",
+ "wasmulator-jit-native",
+ "wasmulator-md",
+ "wasmulator-msx",
+ "wasmulator-nds",
+ "wasmulator-nes",
+ "wasmulator-pc88",
+ "wasmulator-pc98",
+ "wasmulator-pce",
+ "wasmulator-psp",
+ "wasmulator-psx",
+ "wasmulator-runtime",
+ "wasmulator-sms",
+ "wasmulator-snes",
+ "wasmulator-x68k",
 ]
 
 [[package]]
@@ -2899,6 +2895,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-renderer-wgpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster",
+ "serde",
+ "serde_json",
+ "wasmulator-core-api",
+ "wgpu",
+]
+
+[[package]]
 name = "wasmulator-runtime"
 version = "0.1.0"
 dependencies = [
@@ -2907,6 +2915,18 @@ dependencies = [
  "serde",
  "serde_json",
  "wasmulator-core-api",
+]
+
+[[package]]
+name = "wasmulator-server-napi"
+version = "0.1.0"
+dependencies = [
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+ "wasmulator-local-server",
 ]
 
 [[package]]

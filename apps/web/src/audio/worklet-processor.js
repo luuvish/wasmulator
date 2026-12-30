@@ -38,7 +38,7 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
     this.portUnderruns = 0;
     this.portOverruns = 0;
     this.quantaCounter = 0;
-    this.bridgePortActive = false;
+    this.serverPortActive = false;
 
     this.port.onmessage = (ev) => this.handleControlMessage(ev.data);
   }
@@ -64,8 +64,8 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
       this.portOverruns = 0;
       this.audioPort = msg.port;
       this.audioPort.onmessage = (ev) => this.handlePortAudioChunk(ev.data);
-    } else if (msg.type === "bridge-pcm") {
-      this.bridgePortActive = true;
+    } else if (msg.type === "server-pcm") {
+      this.serverPortActive = true;
       if (this.mode !== "port") {
         this.mode = "port";
         this.primed = false;
@@ -188,7 +188,7 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
         this.portRead += toRead;
       }
 
-      // Report DRC fill watermark back to Worker (or main-thread Local Native Bridge) every 4 quanta (~10.7 ms at 48 kHz)
+      // Report DRC fill watermark back to Worker (or main-thread Local Native Server) every 4 quanta (~10.7 ms at 48 kHz)
       this.quantaCounter++;
       if (this.quantaCounter >= 4) {
         this.quantaCounter = 0;
@@ -202,9 +202,9 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
         if (this.audioPort) {
           this.audioPort.postMessage(fillReport);
         }
-        if (this.bridgePortActive && this.port && typeof this.port.postMessage === "function") {
+        if (this.serverPortActive && this.port && typeof this.port.postMessage === "function") {
           this.port.postMessage({
-            type: "bridge-fill",
+            type: "server-fill",
             fillFrames: fillReport.fillFrames,
             capacityFrames: cap,
           });

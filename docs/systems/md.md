@@ -35,7 +35,7 @@
 
 ## 3. Audio, Mappers & Cartridge Persistence
 
-- **Audio**: `sound-opn` (YM2612 FM + DAC) + `sound-sn76489` (PSG) mixed into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+- **Audio**: `sound-opn` (YM2612 FM + DAC) + `sound-sn76489` (PSG) mixed into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 - **Cartridge Mappers & Special Hardware**:
   - Standard ROM up to 4 MiB, **SSF2** bank switching (up to 32 MiB), battery SRAM/FRAM, serial **EEPROM** (24C01/02/08/16/65 + Acclaim/EA/Codemasters variants), and **Sega Virtua Processor (SVP)** SSP1601 DSP clean-room core.
   - Battery saves persisted automatically to OPFS (2s debounced flush + `BroadcastChannel` multi-tab lock guard).

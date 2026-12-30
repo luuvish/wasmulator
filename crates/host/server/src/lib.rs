@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MIT
+//! Local Native Server transport & session orchestration for wasmulator.
+//!
+//! Composes [`wasmulator_native_engine`] (14-system native execution + 0-copy OS file storage)
+//! and [`wasmulator_renderer_wgpu`] (standalone pure-`wgpu` 2D/3D renderer) with clean-room
+//! `LocalServerProtocol v1` wire framing, loopback WebSocket/HTTP serving (`--serve-web`),
+//! defense-in-depth pairing/Origin/Host/jail security, and adaptive Raw/LZ4 + WebCodecs encoding.
+//!
+//! Shared identically by both official Local Native Server hosts:
+//! - `apps/cli` (`wasmulator serve`)
+//! - `crates/host/server-napi` (`@wasmulator/server`)
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod media;
+pub mod protocol;
+pub mod security;
+pub mod server;
+pub mod session;
+pub mod video_encoder;
+
+/// Wire protocol major version spoken by the Local Native Server.
+pub const LOCAL_SERVER_PROTOCOL_VERSION: u8 = 1;
+
+/// Default loopback TCP port for `wasmulator serve` and `@wasmulator/server`.
+pub const DEFAULT_SERVER_PORT: u16 = 17890;
+
+pub use error::ServerError;
+pub use media::{
+    open_remote_chunk_lru, BlockReadBroker, LibraryEntry, RemoteBlockTransport,
+    RemoteChunkBlockStorage, ServerMediaManager, DEFAULT_REMOTE_BLOCK_TIMEOUT,
+    DEFAULT_SERVER_LRU_BLOCKS, DRAG_INLINE_THRESHOLD_BYTES,
+};
+pub use protocol::{
+    decode_envelope, decode_tile_records, encode_envelope, encode_tile_records, AudioPacket,
+    AudioSampleFormat, AudioWatermark, AuthOkPayload, BlockReadReq, BlockReadResp, BlockReadStatus,
+    Channel, ControlOp, ControlReqPayload, ControlRespPayload, DirtyTileRecord, EnvelopeHeader,
+    ErrorPayload, FrameMeta, HelloPayload, HostKind, InputPacket, JitMode, MsgType, ServerMessage,
+    VideoCodec, VideoPacket, VideoPacketHeader, AUDIO_PACKET_HEADER_LEN, AUDIO_WATERMARK_LEN,
+    BLOCK_READ_REQ_LEN, BLOCK_READ_RESP_HEADER_LEN, ENVELOPE_FLAG_KEYFRAME, ENVELOPE_HEADER_LEN,
+    FRAME_META_FLAG_PERSISTENT_DIRTY, FRAME_META_FLAG_REWIND_ACTIVE, FRAME_META_LEN,
+    INPUT_PACKET_LEN, VIDEO_PACKET_HEADER_LEN, VIDEO_TILE_HEADER_LEN, VIDEO_TILE_SIZE,
+};
+pub use security::{
+    constant_time_eq, generate_token_128, validate_host_header, validate_origin_header, AuthGrant,
+    JailedDir, JailedFileEntry, PairingAuth,
+};
+pub use server::{
+    compute_ws_accept_key, ws_read_frame, ws_write_client_frame, ws_write_server_frame,
+    LocalServerConfig, LocalServerHandle, LocalServerStatus, WsFrame,
+};
+pub use session::{ServerSession, ServerSessionConfig};
+pub use video_encoder::{
+    decode_tier_a_packet, probe_hardware_encoders, AdaptiveVideoEncoder, ClientVideoCapabilities,
+    EncodedHardwareFrame, EncodedVideoResult, HardwareEncoderProbe, HardwareVideoEncoder,
+    VideoModePreference, TIER_A_MAX_HEIGHT, TIER_A_MAX_WIDTH,
+};
+pub use wasmulator_native_engine::{
+    available_system_slugs, available_systems, build_synthetic_nes_rom, create_native_machine,
+    create_native_machine_with_jit, infer_system_from_extension, native_jit_supported,
+    open_host_file_lru, resolve_jit_backend, resolve_media_slot_for_path, GrowableHostSaveStorage,
+    HostFileBlockStorage, JitBackendKind, LoadSystemParams, NativeEngineError, NativeMachine,
+    DEFAULT_HOST_LRU_BLOCKS, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
+};
+pub use wasmulator_renderer_wgpu::{
+    build_custom_wgsl_source, parse_custom_shader_json, BuiltInPostShader, CustomShaderPreset,
+    Gpu3dMetrics, GpuBackendKind, HostWgpuRenderer, Render2dResult, Render3dResult, RendererError,
+    ShaderApplyResult,
+};

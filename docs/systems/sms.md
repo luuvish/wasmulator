@@ -20,7 +20,7 @@
 - **CPU**: Reuses **`crates/chips/cpu-z80`** (Phase 2) @ `3.579545 MHz` (NTSC) / `3.546893 MHz` (PAL), `8 KiB` Work RAM.
 - **PSG Audio**: Reuses **`crates/chips/sound-sn76489`** (Phase 11, stereo GG panning registers `$06` supported).
 - **FM Audio (Japanese SMS / Mark III FM Sound Unit)**: Reuses **`crates/chips/sound-opll`** (Phase 1/2 YM2413) on I/O ports `$F0`/`$F1`/`$F2` (configurable Auto / Force On / Off profile).
-- **Audio Output**: Mixed natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+- **Audio Output**: Mixed natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 
 ---
 

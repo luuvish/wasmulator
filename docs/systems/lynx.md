@@ -37,7 +37,7 @@
 
 - **Mikey 4-Channel LFSR / PCM Audio (Lynx I Mono & Lynx II Stereo)**:
   - 4 independent audio channels driven by 12-bit programmable **LFSR shift registers** (flexible tap masks for tonal waves, percussion, and noise), 8-bit cascadable countdown timers, 8-bit signed direct **PCM DAC/integrate mode**, and **Lynx II stereo panning/attenuation (`MPAN`/`MSTEREO`)**.
-  - Mixed natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+  - Mixed natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 - **Cartridge Loader & Persistence**:
   - **`.lnx`** (64-byte header: bank0/bank1 page sizes, rotation flag, EEPROM type, `AUDIN` bankswitching) and **`.o` / `.lyx`** (homebrew executables).
   - **Cartridge Serial EEPROM**: `93C46` / `93C56` / `93C66` / `93C76` / `93C86` (8-bit & 16-bit modes) persisted automatically to OPFS (2s debounced flush + `BroadcastChannel` multi-tab lock guard).

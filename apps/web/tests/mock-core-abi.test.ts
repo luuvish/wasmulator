@@ -243,7 +243,7 @@ test("CheatCodeParser & RamSearcher parse Raw/PAR/Game Genie and filter live RAM
   assert.equal(hits[0]!.previous, 10);
 });
 
-test("WasmHybridCore matches crates/wasm-bridge ABI and refreshes linear memory on memory_epoch bump", () => {
+test("WasmHybridCore matches crates/core/wasm-abi ABI and refreshes linear memory on memory_epoch bump", () => {
   const memory = new WebAssembly.Memory({ initial: 2, maximum: 8 });
   let epoch = 1;
   let frame = 0;

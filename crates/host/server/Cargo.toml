@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-local-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Local Native Server transport (LocalServerProtocol v1, loopback WebSocket/HTTP server, defense-in-depth security, adaptive video encoder, and session orchestration) for wasmulator."
+
+[features]
+default = ["all-systems"]
+native-jit = ["wasmulator-native-engine/native-jit"]
+sys-nes = ["wasmulator-native-engine/sys-nes"]
+sys-msx = ["wasmulator-native-engine/sys-msx"]
+sys-snes = ["wasmulator-native-engine/sys-snes"]
+sys-nds = ["wasmulator-native-engine/sys-nds"]
+sys-psp = ["wasmulator-native-engine/sys-psp"]
+sys-gba = ["wasmulator-native-engine/sys-gba"]
+sys-gb = ["wasmulator-native-engine/sys-gb"]
+sys-psx = ["wasmulator-native-engine/sys-psx"]
+sys-pce = ["wasmulator-native-engine/sys-pce"]
+sys-pc88 = ["wasmulator-native-engine/sys-pc88"]
+sys-md = ["wasmulator-native-engine/sys-md"]
+sys-sms = ["wasmulator-native-engine/sys-sms"]
+sys-x68k = ["wasmulator-native-engine/sys-x68k"]
+sys-pc98 = ["wasmulator-native-engine/sys-pc98"]
+all-systems = [
+    "sys-nes",
+    "sys-msx",
+    "sys-snes",
+    "sys-nds",
+    "sys-psp",
+    "sys-gba",
+    "sys-gb",
+    "sys-psx",
+    "sys-pce",
+    "sys-pc88",
+    "sys-md",
+    "sys-sms",
+    "sys-x68k",
+    "sys-pc98",
+    "wasmulator-native-engine/all-systems",
+]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-jit-native = { workspace = true }
+wasmulator-native-engine = { workspace = true }
+wasmulator-renderer-wgpu = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+lz4_flex = { workspace = true }
+sha1 = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }

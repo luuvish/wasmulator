@@ -664,7 +664,7 @@ test("Relative SNES Mouse InputFrame packing (ACTIVE | RELATIVE, signed deltas, 
   const packed = mgr.samplePacked([]);
   assert.equal(packed.byteLength, INPUT_FRAME_BYTES);
   const view = new DataView(packed.buffer, packed.byteOffset, INPUT_FRAME_BYTES);
-  // Check raw binary wire layout matching crates/core-api/src/input.rs (128B Phase 4.5 layout)
+  // Check raw binary wire layout matching crates/core/api/src/input.rs (128B Phase 4.5 layout)
   assert.equal(view.getInt16(64, true), -20, "pointer_x signed i16 LE");
   assert.equal(view.getInt16(66, true), 20, "pointer_y signed i16 LE");
   assert.equal(view.getUint8(68), 0x03, "pointer_buttons L|R");

@@ -21,7 +21,7 @@
 - **Base PSG Audio (`crates/chips/sound-sn76489`, Phase 11)**: TI SN76489AN (`$E0`–`$FF`) 3 square tone channels + 1 periodic/white LFSR noise channel (authentic TI 15-bit tapped feedback polynomial).
 - **Optional Super Game Module (SGM) Expansion Profile**:
   - Reuses Phase 2 **`crates/chips/sound-psg`** (**AY-3-8910** 3-channel tone/noise/envelope PSG on I/O ports `$50`/`$51`/`$52`) paired with **`32 KiB` expanded RAM** (switchable `$0000`–`$1FFF` RAM overlay + `$2000`–`$7FFF` linear RAM via ports `$53`/`$7F`), enabling SGM-enhanced homebrew and expanded arcade conversions out of the box.
-- **Audio Output**: SN76489 + optional SGM AY-3-8910 mix natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+- **Audio Output**: SN76489 + optional SGM AY-3-8910 mix natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 
 ---
 
