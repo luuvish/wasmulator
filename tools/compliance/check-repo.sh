@@ -42,7 +42,7 @@ if [[ ${#FILES[@]} -eq 0 ]]; then
 fi
 
 # Forbidden binary / ROM / BIOS / disc / archive extensions (lowercase)
-FORBIDDEN_EXT_RE='\.(nes|unf|fds|sfc|smc|swc|fig|rom|mx1|mx2|dsk|cas|gba|gb|gbc|nds|dsi|srl|iso|cso|chd|pbp|prx|elf|d88|fdi|hdi|nhd|xdf|dim|bios|fw|pal|sav|srm|eep|fla|state|wstate|wmov|zip|7z|rar|tar|gz|bz2|xz|exe|dll|so|dylib|wasm)$'
+FORBIDDEN_EXT_RE='\.(nes|unf|fds|sfc|smc|swc|fig|rom|mx1|mx2|dsk|cas|gba|gb|gbc|nds|dsi|srl|iso|cso|chd|pbp|prx|elf|d88|fdi|hdi|nhd|xdf|dim|bios|fw|pal|sav|srm|eep|fla|state|wstate|wmov|zip|7z|rar|tar|gz|bz2|xz|exe|dll|so|dylib|wasm|node)$'
 
 # Extensions requiring an SPDX-License-Identifier: MIT header within the first 5 lines
 SPDX_REQUIRED_RE='(\.(rs|ts|tsx|js|mjs|cjs|sh|wgsl|glsl|py|css|html|yml|yaml)$|^deny\.toml$|^\.githooks/)'
