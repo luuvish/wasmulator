@@ -561,7 +561,10 @@ impl SmsBus {
                     return cart.read_system_ram_override(addr);
                 }
             }
-            if !self.effective_profile.is_sg1000() && (self.mem_ctrl & 0x10) != 0 {
+            if !self.effective_profile.is_sg1000()
+                && !self.effective_profile.is_game_gear()
+                && (self.mem_ctrl & 0x10) != 0
+            {
                 return 0xFF;
             }
             let mask = self.effective_profile.wram_mask();
@@ -585,7 +588,7 @@ impl SmsBus {
             0x7F => self.vdp.read_h_counter(),
             0xBE => self.vdp.read_buffer,
             0xBF => self.vdp.peek_status(),
-            0xF2 => self.audio.read_fm_ctrl(),
+            0xF2 if self.audio.fm_hardware_present() => self.audio.read_fm_ctrl(),
             p if (p & 0xC0) == 0xC0 => {
                 if (p & 1) == 0 {
                     self.read_port_dc()
@@ -649,7 +652,10 @@ impl BusZ80 for SmsBus {
             }
         }
 
-        if !self.effective_profile.is_sg1000() && (self.mem_ctrl & 0x10) != 0 {
+        if !self.effective_profile.is_sg1000()
+            && !self.effective_profile.is_game_gear()
+            && (self.mem_ctrl & 0x10) != 0
+        {
             return;
         }
         let mask = self.effective_profile.wram_mask();
@@ -677,8 +683,9 @@ impl BusZ80 for SmsBus {
             };
         }
 
-        // 2. Japanese SMS FM Sound Unit audio control detect port ($F2).
-        if p == 0xF2 && self.effective_profile.supports_fm_unit() {
+        // 2. Japanese SMS / active YM2413 FM Sound Unit audio control detect port ($F2).
+        // When FM hardware is absent/disabled, $F2 falls through to the standard SMS $DC mirror.
+        if p == 0xF2 && self.audio.fm_hardware_present() {
             return self.audio.read_fm_ctrl();
         }
 
@@ -732,11 +739,11 @@ impl BusZ80 for SmsBus {
                 }
             }
             0x01 => {
-                // $3F: I/O Port Control / Nationalization + TH falling-edge H-Counter latch.
+                // $3F: I/O Port Control / Nationalization + TH rising-edge (0->1) H-Counter latch.
                 if !self.effective_profile.is_sg1000() {
                     self.io_ctrl = val;
                     let (new_a, new_b) = self.compute_th_lines();
-                    if (self.prev_th_a && !new_a) || (self.prev_th_b && !new_b) {
+                    if (!self.prev_th_a && new_a) || (!self.prev_th_b && new_b) {
                         self.vdp.latch_h_counter();
                     }
                     self.prev_th_a = new_a;

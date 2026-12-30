@@ -1054,7 +1054,7 @@ pub fn inspect_cartridge_header(rom: &[u8]) -> SmsCartHeader {
                     hdr.has_codemasters_header = true;
                     hdr.checksum = stored_chk;
                     hdr.detected_mapper = MapperKind::Codemasters;
-                    hdr.detected_profile = if has_gg_port_access(rom) {
+                    hdr.detected_profile = if has_gg_port_access(rom, true) {
                         SmsEffectiveProfile::GameGear
                     } else {
                         SmsEffectiveProfile::SmsNtsc
@@ -1115,7 +1115,7 @@ pub fn inspect_cartridge_header(rom: &[u8]) -> SmsCartHeader {
             hdr.detected_mapper = MapperKind::Sega;
         }
 
-        hdr.detected_profile = if has_gg_port_access(rom) {
+        hdr.detected_profile = if has_gg_port_access(rom, true) {
             SmsEffectiveProfile::GameGear
         } else {
             SmsEffectiveProfile::SmsNtsc
@@ -1124,10 +1124,13 @@ pub fn inspect_cartridge_header(rom: &[u8]) -> SmsCartHeader {
     }
 
     // 4. <= 48 KiB headerless ROM: distinguish GG vs SMS Mode 4 vs SG-1000 TMS9918A.
-    if has_gg_port_access(rom) {
+    // Note: SG-1000 mirrors 1 KiB WRAM up to $FFFF so SG-1000 ROMs may store normal RAM variables
+    // at $FFFC..$FFFF; never classify <= 48 KiB headerless ROMs as SMS from $FFFC..$FFFF alone.
+    let mode4_or_cram = has_mode4_or_cram_writes(rom);
+    if has_gg_port_access(rom, mode4_or_cram) {
         hdr.detected_profile = SmsEffectiveProfile::GameGear;
         hdr.detected_mapper = MapperKind::Sega;
-    } else if sega_hits > 0 || has_mode4_or_cram_writes(rom) {
+    } else if mode4_or_cram {
         hdr.detected_profile = SmsEffectiveProfile::SmsNtsc;
         hdr.detected_mapper = MapperKind::Sega;
     } else {
@@ -1138,31 +1141,76 @@ pub fn inspect_cartridge_header(rom: &[u8]) -> SmsCartHeader {
     hdr
 }
 
-/// Checks for Game Gear exclusive I/O instructions (`OUT ($06), A` stereo or `IN A, ($00)` Start).
-fn has_gg_port_access(rom: &[u8]) -> bool {
+/// Checks for genuine Game Gear exclusive Z80 I/O sequences (`LD A,imm / XOR A; OUT ($06),A`
+/// stereo pan or `IN A,($00)` followed by a Start/region bit test in a Mode 4 ROM) without
+/// false-positiving on arbitrary 2-byte patterns inside SG-1000 tile/map data.
+fn has_gg_port_access(rom: &[u8], has_mode4: bool) -> bool {
     let scan = &rom[..rom.len().min(32 * 1024)];
-    let out_06 = scan.windows(2).any(|w| w == [0xD3, 0x06]);
-    let in_00 = scan.windows(2).any(|w| w == [0xDB, 0x00]);
-    out_06 || in_00
+    // `LD A, imm; OUT ($06), A` or `XOR A; OUT ($06), A` (GG stereo pan register $06).
+    let out_06_imm = scan
+        .windows(4)
+        .any(|w| w[0] == 0x3E && w[2] == 0xD3 && w[3] == 0x06);
+    let out_06_xor = scan
+        .windows(3)
+        .any(|w| w[0] == 0xAF && w[1] == 0xD3 && w[2] == 0x06);
+    if out_06_imm || out_06_xor {
+        return true;
+    }
+    if !has_mode4 {
+        return false;
+    }
+    // `IN A, ($00)` immediately followed by bit-test/mask/rotate/compare/complement.
+    scan.windows(3).any(|w| {
+        w[0] == 0xDB
+            && w[1] == 0x00
+            && matches!(w[2], 0x07 | 0x17 | 0x2F | 0xCB | 0xE6 | 0xF6 | 0xFE)
+    })
 }
 
-/// Checks for SMS Mode 4 CRAM writes (`LD A, $C0..$FF; OUT ($BF), A`) or Mode 4 `R0` bit 2 setup.
+/// Checks for genuine SMS Mode 4 / CRAM / `$3E`/`$3F` Z80 code sequences without matching
+/// TMS9918A SG-1000 register writes (such as `LD A, $E0; OUT ($BF), A; LD A, $81; OUT ($BF), A`).
 fn has_mode4_or_cram_writes(rom: &[u8]) -> bool {
     let scan = &rom[..rom.len().min(32 * 1024)];
-    // Look for `LD A, imm; OUT ($BF), A` where imm selects CRAM (`0xC0..=0xFF`) or `R0` with M4 (`0x04`).
-    for w in scan.windows(4) {
-        if w[0] == 0x3E && w[2] == 0xD3 && w[3] == 0xBF && (w[1] & 0xC0) == 0xC0 {
-            return true;
-        }
-        // `LD A, val; OUT ($BF), A; LD A, $80; OUT ($BF), A` -> R0 write
-        if w[0] == 0x3E && (w[1] & 0x04) != 0 && w[2] == 0xD3 && w[3] == 0xBF {
-            // Confirm next 4 bytes could be `LD A, $80; OUT ($BF), A` or `R0` sequence.
-            return true;
-        }
+
+    // 1. `XOR A; OUT ($BF), A; LD A, $C0..$FF; OUT ($BF), A` (CRAM address 0 write).
+    if scan.windows(7).any(|w| {
+        w[0] == 0xAF
+            && w[1] == 0xD3
+            && w[2] == 0xBF
+            && w[3] == 0x3E
+            && (w[4] & 0xC0) == 0xC0
+            && w[5] == 0xD3
+            && w[6] == 0xBF
+    }) {
+        return true;
     }
-    // Also detect SMS port $3E / $3F control writes (`OUT ($3E), A` or `OUT ($3F), A`).
-    scan.windows(2)
-        .any(|w| w == [0xD3, 0x3E] || w == [0xD3, 0x3F])
+
+    // 2. `LD A, lo (< $40); OUT ($BF), A; LD A, $C0..$FF; OUT ($BF), A` (CRAM write)
+    //    or `LD A, val (M4 bit 2 set); OUT ($BF), A; LD A, $80; OUT ($BF), A` (R0 Mode 4 write).
+    if scan.windows(8).any(|w| {
+        w[0] == 0x3E
+            && w[2] == 0xD3
+            && w[3] == 0xBF
+            && w[4] == 0x3E
+            && w[6] == 0xD3
+            && w[7] == 0xBF
+            && ((w[1] < 0x40 && (w[5] & 0xC0) == 0xC0) || ((w[1] & 0x04) != 0 && w[5] == 0x80))
+    }) {
+        return true;
+    }
+
+    // 3. `OR $C0; OUT ($BF), A` (SMS CRAM write helper) or `LD A, imm; OUT ($3E/$3F), A`.
+    if scan.windows(4).any(|w| {
+        (w[0] == 0xF6 && w[1] == 0xC0 && w[2] == 0xD3 && w[3] == 0xBF)
+            || (w[0] == 0x3E && w[2] == 0xD3 && matches!(w[3], 0x3E | 0x3F))
+    }) {
+        return true;
+    }
+
+    // 4. SMS 11-register VDP init loop (`LD B, 11; LD C, $80` or `LD B, $80; LD C, 11`;
+    //    TMS9918A only has 8 registers R0..R7).
+    scan.windows(4)
+        .any(|w| w == [0x06, 0x0B, 0x0E, 0x80] || w == [0x06, 0x80, 0x0E, 0x0B])
 }
 
 /// Computes the standard Sega Master System / Game Gear ROM header checksum over `rom_bytes`
