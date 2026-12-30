@@ -21,8 +21,8 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
-    AudioSink, BlockStorage, Breakpoint, BreakpointKind, CheatKind, CheatTable, CheatWidth,
-    CoreError, CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, FrameStats, Machine,
+    AudioSink, BlockStorage, Breakpoint, BreakpointKind, CheatTable, CheatWidth, CoreError,
+    CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, FrameStats, Machine,
     MemoryBlockStorage, ResetKind, SaveStateReader, SaveStateWriter, ShaderPipelineId, StepStats,
     SystemDescriptor, SystemId, CANONICAL_SAMPLE_RATE_HZ,
 };
@@ -471,59 +471,45 @@ impl N64Machine {
         counting.frames_written
     }
 
-    /// Applies active N64 GameShark + Big-Endian Raw RAM cheats directly to RDRAM.
+    /// Applies active N64 GameShark + Big-Endian Raw RAM cheats directly to RDRAM in a single
+    /// Big-Endian pass preserving exact table order (zero per-frame allocation or LE corruption).
     fn apply_active_ram_cheats(&mut self) {
         if !self.cheats.table().has_active_cheats() {
             return;
         }
-        let cheats = self.cheats.clone();
-        // 1. Dynamic N64 GameShark programs (`81`/`A1`, `D0..D3`, `50` repeaters) run Big-Endian
-        //    directly through `apply_frame_to_inspector`, while static `region_id == 0` entries
-        //    (80/A0 8-bit or Raw ADDR:SIZE:VAL) are written Big-Endian explicitly below.
-        cheats.apply_frame_to_inspector(self);
-
-        let rdram_len = self.bus.mem.rdram.len();
-        for entry in cheats.table().active_ram_cheats() {
-            if let CheatKind::RamWrite {
-                region_id: 0,
-                addr,
-                value,
-                width,
-                compare,
-            } = entry.kind
-            {
+        self.cheats.apply_frame_ram_cheats(
+            &mut self.bus.mem,
+            |mem, region_id, addr, width| {
+                if region_id != 0 {
+                    return None;
+                }
                 let off = (addr & 0x007F_FFFF) as usize;
                 let n = width.byte_len();
-                if off + n > rdram_len {
-                    continue;
+                if off + n > mem.rdram.len() {
+                    return None;
                 }
-                if let Some(expected) = compare {
-                    let cur = match width {
-                        CheatWidth::U8 => u32::from(self.bus.mem.rdram[off]),
-                        CheatWidth::U16 => {
-                            u32::from(u16::from_be_bytes([
-                                self.bus.mem.rdram[off],
-                                self.bus.mem.rdram[off + 1],
-                            ]))
-                        }
-                        CheatWidth::U32 => u32::from_be_bytes([
-                            self.bus.mem.rdram[off],
-                            self.bus.mem.rdram[off + 1],
-                            self.bus.mem.rdram[off + 2],
-                            self.bus.mem.rdram[off + 3],
-                        ]),
-                    };
-                    if cur != expected {
-                        continue;
-                    }
+                Some(match width {
+                    CheatWidth::U8 => u32::from(mem.read_rdram_u8(off)),
+                    CheatWidth::U16 => u32::from(mem.read_rdram_u16_be(off)),
+                    CheatWidth::U32 => mem.read_rdram_u32_be(off),
+                })
+            },
+            |mem, region_id, addr, val, width| {
+                if region_id != 0 {
+                    return;
+                }
+                let off = (addr & 0x007F_FFFF) as usize;
+                let n = width.byte_len();
+                if off + n > mem.rdram.len() {
+                    return;
                 }
                 match width {
-                    CheatWidth::U8 => self.bus.mem.write_rdram_u8(off, value as u8),
-                    CheatWidth::U16 => self.bus.mem.write_rdram_u16_be(off, value as u16),
-                    CheatWidth::U32 => self.bus.mem.write_rdram_u32_be(off, value),
+                    CheatWidth::U8 => mem.write_rdram_u8(off, val as u8),
+                    CheatWidth::U16 => mem.write_rdram_u16_be(off, val as u16),
+                    CheatWidth::U32 => mem.write_rdram_u32_be(off, val),
                 }
-            }
-        }
+            },
+        );
     }
 
     fn check_exec_breakpoint(&self) -> Option<u32> {

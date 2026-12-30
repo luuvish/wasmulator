@@ -2672,6 +2672,35 @@ impl N64GameSharkProgram {
         &self.ops
     }
 
+    /// Builds a single-entry Big-Endian N64 program from a multi-byte Raw RAM cheat
+    /// (`ADDR:2:VAL[=CMP]` / `ADDR:4:VAL[=CMP]`) so `CheatEngine::apply_frame_to_inspector`
+    /// evaluates and writes it strictly in Big-Endian byte order.
+    pub fn from_raw_ram_write(
+        addr: u32,
+        value: u32,
+        width: CheatWidth,
+        compare: Option<u32>,
+    ) -> Self {
+        let masked_addr = addr & N64_RDRAM_MASK;
+        let mut ops = Vec::with_capacity(if compare.is_some() { 2 } else { 1 });
+        if let Some(expected) = compare {
+            ops.push(N64GameSharkOp::Conditional {
+                addr: masked_addr,
+                width,
+                op: N64GameSharkCondOp::Equal,
+                expected,
+                skip_to_op: 2,
+            });
+        }
+        ops.push(N64GameSharkOp::Write {
+            addr: masked_addr,
+            value,
+            width,
+            uncached: false,
+        });
+        Self { ops }
+    }
+
     /// Lowers this program into static [`CheatKind::RamWrite`] entries when lossless:
     /// constant writes (`80`/`81`/`A0`/`A1`), unguarded repeaters (`50` + base write), and
     /// single same-address equality conditionals (`D0` + `80`/`A0`, `D1` + `81`/`A1`).
@@ -3621,7 +3650,24 @@ impl CheatEngine {
                     region_id: DYNAMIC_N64_GS_REGION_ID,
                     ..
                 } => {
-                    if let Ok(program) = N64GameSharkDecoder::parse_program(&entry.raw_code) {
+                    if entry.raw_code.contains(':') {
+                        if let Ok(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr,
+                            value,
+                            width,
+                            compare,
+                        }) = RawCheatDecoder.decode(&entry.raw_code)
+                        {
+                            self.n64_programs.push((
+                                entry.id,
+                                N64GameSharkProgram::from_raw_ram_write(
+                                    addr, value, width, compare,
+                                ),
+                            ));
+                        }
+                    } else if let Ok(program) = N64GameSharkDecoder::parse_program(&entry.raw_code)
+                    {
                         self.n64_programs.push((entry.id, program));
                     }
                 }
@@ -3786,7 +3832,45 @@ impl CheatEngine {
             self.psx_programs.push((id, program));
             return Ok(id);
         }
-        if system == SystemId::N64 && !trimmed.contains(':') {
+        if system == SystemId::N64 {
+            if trimmed.contains(':') {
+                let kind = RawCheatDecoder.decode(trimmed)?;
+                if let CheatKind::RamWrite {
+                    region_id: 0,
+                    addr,
+                    value,
+                    width: width @ (CheatWidth::U16 | CheatWidth::U32),
+                    compare,
+                } = kind
+                {
+                    let program =
+                        N64GameSharkProgram::from_raw_ram_write(addr, value, width, compare);
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: name.into(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind: CheatKind::RamWrite {
+                            region_id: DYNAMIC_N64_GS_REGION_ID,
+                            addr: addr & N64_RDRAM_MASK,
+                            value,
+                            width,
+                            compare,
+                        },
+                    });
+                    self.n64_programs.push((id, program));
+                    return Ok(id);
+                }
+                let id = self.table.add(CheatEntry {
+                    id: 0,
+                    name: name.into(),
+                    raw_code: trimmed.to_string(),
+                    enabled: true,
+                    kind,
+                });
+                return Ok(id);
+            }
+
             let program = N64GameSharkDecoder::parse_program(trimmed)?;
             let label = name.into();
             if program.is_pure_unconditional_u8() {
@@ -7095,5 +7179,43 @@ mod tests {
         let mut insp2 = MockN64Inspector(vec![0u8; 0x100]);
         assert_eq!(engine2.apply_frame_to_inspector(&mut insp2), 6);
         assert_eq!(insp2.0, insp.0);
+
+        // Multi-byte Raw RAM cheats on SystemId::N64 must evaluate & write Big-Endian via
+        // `apply_frame_to_inspector` and survive `replace_table` cleanly (zero LE corruption!).
+        let mut raw_be = CheatEngine::new();
+        raw_be
+            .parse_and_add(SystemId::N64, "PalindromicCmp", "0010:2:1234=5555")
+            .unwrap();
+        raw_be
+            .parse_and_add(SystemId::N64, "NoFalseLeMatch", "0014:2:1234=ABCD")
+            .unwrap();
+        raw_be
+            .parse_and_add(SystemId::N64, "Raw32Be", "0020:4:DEADBEEF=01020304")
+            .unwrap();
+        raw_be
+            .parse_and_add(SystemId::N64, "RawBeforeGs", "0030:2:1234")
+            .unwrap();
+        raw_be
+            .parse_and_add(
+                SystemId::N64,
+                "GsAfterRaw",
+                "D1000030 1234\n81000032 CAFE",
+            )
+            .unwrap();
+
+        let mut raw_be_cloned = CheatEngine::new();
+        raw_be_cloned.replace_table(raw_be.table().clone());
+
+        let mut insp3 = MockN64Inspector(vec![0u8; 0x100]);
+        insp3.0[0x10..0x12].copy_from_slice(&[0x55, 0x55]); // palindromic match
+        insp3.0[0x14..0x16].copy_from_slice(&[0xCD, 0xAB]); // BE 0xCDAB != 0xABCD (LE would false-match!)
+        insp3.0[0x20..0x24].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+
+        assert_eq!(raw_be_cloned.apply_frame_to_inspector(&mut insp3), 4);
+        assert_eq!(&insp3.0[0x10..0x12], &[0x12, 0x34]);
+        assert_eq!(&insp3.0[0x14..0x16], &[0xCD, 0xAB]);
+        assert_eq!(&insp3.0[0x20..0x24], &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(&insp3.0[0x30..0x32], &[0x12, 0x34]);
+        assert_eq!(&insp3.0[0x32..0x34], &[0xCA, 0xFE]);
     }
 }

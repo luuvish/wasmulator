@@ -860,3 +860,119 @@ fn vi_640x480_interlaced_rgba8888_aa_gamma_and_pi_rom_dma_cow_cheat() {
     // Pixel (1, 0) was divot-smoothed (200 -> 100) then gamma-lifted (sqrt(100/255)*255 ≈ 159)
     assert!(px[4] > 140 && px[4] < 180, "expected divot+gamma R, got {}", px[4]);
 }
+
+#[test]
+fn big_endian_raw_ram_cheats_parity_across_machine_and_wasm_bridge() {
+    // Regression test for single-pass Big-Endian Raw RAM cheat handling on both `N64Machine`
+    // and `WasmulatorN64` (`WasmMachineBridge`):
+    // 1. Palindromic compare `006010:2:1234=5555` against `[0x55, 0x55]` -> BE `[0x12, 0x34]`.
+    // 2. Non-matching BE compare `006014:2:1234=ABCD` against `[0xCD, 0xAB]` -> untouched `[0xCD, 0xAB]`.
+    // 3. Ordering: Raw `006020:2:1234` followed by GameShark `D1006020 1234\n81006022 CAFE` ->
+    //    BE `[0x12, 0x34, 0xCA, 0xFE]`.
+    // 4. 32-bit Raw compare `006030:4:DEADBEEF=01020304` -> BE `[0xDE, 0xAD, 0xBE, 0xEF]`.
+    let spin_rom = build_z64_rom(
+        "BE CHEAT REGR",
+        b'E',
+        0x8000_0400,
+        None,
+        &[mips::beq(0, 0, -1), mips::NOP],
+    );
+
+    // A) Direct `N64Machine::sync_cheats` + `run_frame`
+    let mut m = N64Machine::new();
+    m.load_rom_bytes(spin_rom.clone()).unwrap();
+    m.bus_mut().mem.write_rdram_block(0x6010, &[0x55, 0x55]);
+    m.bus_mut().mem.write_rdram_block(0x6014, &[0xCD, 0xAB]);
+    m.bus_mut()
+        .mem
+        .write_rdram_block(0x6030, &[0x01, 0x02, 0x03, 0x04]);
+
+    let mut engine = CheatEngine::new();
+    engine
+        .parse_and_add(SystemId::N64, "Palindromic", "006010:2:1234=5555")
+        .unwrap();
+    engine
+        .parse_and_add(SystemId::N64, "NonMatch", "006014:2:1234=ABCD")
+        .unwrap();
+    engine
+        .parse_and_add(SystemId::N64, "Raw16", "006020:2:1234")
+        .unwrap();
+    engine
+        .parse_and_add(SystemId::N64, "CondAfterRaw", "D1006020 1234\n81006022 CAFE")
+        .unwrap();
+    engine
+        .parse_and_add(SystemId::N64, "Raw32", "006030:4:DEADBEEF=01020304")
+        .unwrap();
+
+    m.sync_cheats(engine.table());
+    assert_eq!(&m.bus().mem.rdram[0x6010..0x6012], &[0x12, 0x34]);
+    assert_eq!(&m.bus().mem.rdram[0x6014..0x6016], &[0xCD, 0xAB]);
+    assert_eq!(&m.bus().mem.rdram[0x6020..0x6024], &[0x12, 0x34, 0xCA, 0xFE]);
+    assert_eq!(
+        &m.bus().mem.rdram[0x6030..0x6034],
+        &[0xDE, 0xAD, 0xBE, 0xEF]
+    );
+
+    // Also test a manually constructed static `CheatTable` (region_id = 0, U16) against `N64Machine`!
+    let mut m_static = N64Machine::new();
+    m_static.load_rom_bytes(spin_rom.clone()).unwrap();
+    m_static.bus_mut().mem.write_rdram_block(0x6010, &[0x55, 0x55]);
+    m_static.bus_mut().mem.write_rdram_block(0x6014, &[0xCD, 0xAB]);
+    let mut raw_tbl = wasmulator_core_api::CheatTable::new();
+    raw_tbl.add(wasmulator_core_api::CheatEntry {
+        id: 0,
+        name: String::from("StaticPalindromic"),
+        raw_code: String::from("006010:2:1234=5555"),
+        enabled: true,
+        kind: wasmulator_core_api::CheatKind::RamWrite {
+            region_id: 0,
+            addr: 0x6010,
+            value: 0x1234,
+            width: wasmulator_core_api::CheatWidth::U16,
+            compare: Some(0x5555),
+        },
+    });
+    raw_tbl.add(wasmulator_core_api::CheatEntry {
+        id: 0,
+        name: String::from("StaticNonMatch"),
+        raw_code: String::from("006014:2:1234=ABCD"),
+        enabled: true,
+        kind: wasmulator_core_api::CheatKind::RamWrite {
+            region_id: 0,
+            addr: 0x6014,
+            value: 0x1234,
+            width: wasmulator_core_api::CheatWidth::U16,
+            compare: Some(0xABCD),
+        },
+    });
+    m_static.sync_cheats(&raw_tbl);
+    assert_eq!(&m_static.bus().mem.rdram[0x6010..0x6012], &[0x12, 0x34]);
+    assert_eq!(&m_static.bus().mem.rdram[0x6014..0x6016], &[0xCD, 0xAB]);
+
+    // B) End-to-end `WasmulatorN64` (`WasmMachineBridge::add_cheat` + `run_frame`)
+    let mut wasm = WasmulatorN64::new();
+    wasm.mount_media(media_slots::CARTRIDGE, &spin_rom, false)
+        .unwrap();
+    wasm.debug_write_memory(0, 0x6010, &[0x55, 0x55]);
+    wasm.debug_write_memory(0, 0x6014, &[0xCD, 0xAB]);
+    wasm.debug_write_memory(0, 0x6030, &[0x01, 0x02, 0x03, 0x04]);
+
+    wasm.add_cheat("Palindromic", "006010:2:1234=5555").unwrap();
+    wasm.add_cheat("NonMatch", "006014:2:1234=ABCD").unwrap();
+    wasm.add_cheat("Raw16", "006020:2:1234").unwrap();
+    wasm.add_cheat("CondAfterRaw", "D1006020 1234\n81006022 CAFE")
+        .unwrap();
+    wasm.add_cheat("Raw32", "006030:4:DEADBEEF=01020304").unwrap();
+
+    wasm.run_frame(0.5, true).unwrap();
+    assert_eq!(wasm.debug_read_memory(0, 0x6010, 2), vec![0x12, 0x34]);
+    assert_eq!(wasm.debug_read_memory(0, 0x6014, 2), vec![0xCD, 0xAB]);
+    assert_eq!(
+        wasm.debug_read_memory(0, 0x6020, 4),
+        vec![0x12, 0x34, 0xCA, 0xFE]
+    );
+    assert_eq!(
+        wasm.debug_read_memory(0, 0x6030, 4),
+        vec![0xDE, 0xAD, 0xBE, 0xEF]
+    );
+}
