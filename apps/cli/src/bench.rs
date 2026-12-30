@@ -242,7 +242,7 @@ pub fn execute_bench(
             args.no_dc_modifier_volumes,
         ),
         dc_widescreen: args.dc_widescreen,
-        dc_show_vmu_lcd: None,
+        dc_show_vmu_lcd: resolve_bool_override(args.dc_vmu_lcd, args.no_dc_vmu_lcd),
         dc_maple: args.dc_maple.clone(),
         dc_wasm_jit: args.dc_wasm_jit,
         writable_file_backing: system != SystemId::Pc98,

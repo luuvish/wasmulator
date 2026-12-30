@@ -5212,6 +5212,7 @@ mod tests {
         cfg.dc_scale = Some(3);
         cfg.dc_oit = Some(false);
         cfg.dc_modifier_volumes = Some(false);
+        cfg.dc_show_vmu_lcd = Some(false);
         cfg.dc_widescreen = true;
         cfg.dc_maple = vec![
             String::from("1=vmu"),
@@ -5227,6 +5228,7 @@ mod tests {
         assert_eq!(dc.video_options().internal_scale, 3);
         assert!(!dc.video_options().oit_enabled);
         assert!(!dc.video_options().modifier_volumes);
+        assert!(!dc.video_options().show_vmu_lcd);
         assert!(dc.video_options().widescreen_16x9);
         assert_eq!(
             dc.config().maple_ports,

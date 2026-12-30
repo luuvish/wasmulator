@@ -68,7 +68,7 @@ pub struct RunArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2; auto-flushed on exit).
+    /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM / DC VMU file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2, DC 128 KiB VMU A1 `.vmu`/`.vms`/`.dci` slot 1; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -109,7 +109,8 @@ pub struct RunArgs {
     /// `psp-font=font.pgf`, `gba-bios=gba_bios.bin`, `gb-boot=dmg_boot.bin`, `gbc-boot=cgb_boot.bin`,
     /// `psx-bios=psx_bios.bin`, `pce-syscard=syscard3.pce`,
     /// `pc88-n88=n88.rom`, `pc88-n88-0..3=...`, `pc88-disk=disk.rom`, `pc88-kanji=kanji.rom`,
-    /// `pc98-bios=bios.rom`, `pc98-font=font.rom`, `pc98-sound=sound.rom`, `pc98-itf=itf.rom`).
+    /// `pc98-bios=bios.rom`, `pc98-font=font.rom`, `pc98-sound=sound.rom`, `pc98-itf=itf.rom`,
+    /// `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -450,6 +451,14 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false, conflicts_with = "dc_modifier_volumes")]
     pub no_dc_modifier_volumes: bool,
 
+    /// Enable or disable Dreamcast Maple VMU `48×32` monochrome LCD on `display_id = 1` (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_vmu_lcd: Option<bool>,
+
+    /// Disable Dreamcast Maple VMU `48×32` monochrome LCD on `display_id = 1`.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_vmu_lcd")]
+    pub no_dc_vmu_lcd: bool,
+
     /// Enable optional Dreamcast 16:9 widescreen aspect hack.
     #[arg(long, default_value_t = false)]
     pub dc_widescreen: bool,
@@ -530,7 +539,7 @@ pub struct BenchArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 save file (`.srm`/`.sav`/`.mcr`, slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU save file (`.srm`/`.sav`/`.mcr`/`.vmu`, slot 1).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -566,7 +575,7 @@ pub struct BenchArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -906,6 +915,14 @@ pub struct BenchArgs {
     /// Disable Dreamcast PowerVR2 2-volume Modifier Volumes.
     #[arg(long, default_value_t = false, conflicts_with = "dc_modifier_volumes")]
     pub no_dc_modifier_volumes: bool,
+
+    /// Enable or disable Dreamcast Maple VMU `48×32` monochrome LCD on `display_id = 1` (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_vmu_lcd: Option<bool>,
+
+    /// Disable Dreamcast Maple VMU `48×32` monochrome LCD on `display_id = 1`.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_vmu_lcd")]
+    pub no_dc_vmu_lcd: bool,
 
     /// Enable optional Dreamcast 16:9 widescreen aspect hack.
     #[arg(long, default_value_t = false)]
@@ -1029,6 +1046,8 @@ impl Default for BenchArgs {
             no_dc_oit: false,
             dc_modifier_volumes: None,
             no_dc_modifier_volumes: false,
+            dc_vmu_lcd: None,
+            no_dc_vmu_lcd: false,
             dc_widescreen: false,
             dc_maple: Vec::new(),
             dc_wasm_jit: false,
@@ -1107,7 +1126,7 @@ pub struct DebugArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 save file (`.srm`/`.sav`/`.mcr`, slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU save file (`.srm`/`.sav`/`.mcr`/`.vmu`, slot 1).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -1143,7 +1162,7 @@ pub struct DebugArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -1483,6 +1502,14 @@ pub struct DebugArgs {
     /// Disable Dreamcast PowerVR2 2-volume Modifier Volumes.
     #[arg(long, default_value_t = false, conflicts_with = "dc_modifier_volumes")]
     pub no_dc_modifier_volumes: bool,
+
+    /// Enable or disable Dreamcast Maple VMU `48×32` monochrome LCD on `display_id = 1` (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_vmu_lcd: Option<bool>,
+
+    /// Disable Dreamcast Maple VMU `48×32` monochrome LCD on `display_id = 1`.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_vmu_lcd")]
+    pub no_dc_vmu_lcd: bool,
 
     /// Enable optional Dreamcast 16:9 widescreen aspect hack.
     #[arg(long, default_value_t = false)]
@@ -1529,7 +1556,7 @@ pub struct TuiArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 save file (`.srm`/`.sav`/`.mcr`, slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU save file (`.srm`/`.sav`/`.mcr`/`.vmu`, slot 1).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -1565,7 +1592,7 @@ pub struct TuiArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -1905,6 +1932,14 @@ pub struct TuiArgs {
     /// Disable Dreamcast PowerVR2 2-volume Modifier Volumes.
     #[arg(long, default_value_t = false, conflicts_with = "dc_modifier_volumes")]
     pub no_dc_modifier_volumes: bool,
+
+    /// Enable or disable Dreamcast Maple VMU `48×32` monochrome LCD on `display_id = 1` (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dc_vmu_lcd: Option<bool>,
+
+    /// Disable Dreamcast Maple VMU `48×32` monochrome LCD on `display_id = 1`.
+    #[arg(long, default_value_t = false, conflicts_with = "dc_vmu_lcd")]
+    pub no_dc_vmu_lcd: bool,
 
     /// Enable optional Dreamcast 16:9 widescreen aspect hack.
     #[arg(long, default_value_t = false)]
@@ -4773,6 +4808,7 @@ mod tests {
             "pal",
             "--no-dc-oit",
             "--no-dc-modifier-volumes",
+            "--no-dc-vmu-lcd",
             "--dc-widescreen",
             "--dc-maple",
             "1=vmu+rumble",
@@ -4792,12 +4828,85 @@ mod tests {
         assert_eq!(run.dc_cable.as_deref(), Some("pal"));
         assert!(run.no_dc_oit);
         assert!(run.no_dc_modifier_volumes);
+        assert!(run.no_dc_vmu_lcd);
+        assert_eq!(resolve_bool_override(run.dc_vmu_lcd, run.no_dc_vmu_lcd), Some(false));
         assert!(run.dc_widescreen);
         assert_eq!(
             run.dc_maple,
             vec!["1=vmu+rumble", "2=vmu", "3=rumble", "4=none"]
         );
         assert!(run.dc_wasm_jit);
+
+        // Verify `--no-dc-vmu-lcd` parses across bench/debug/tui and conflicts with `--dc-vmu-lcd`.
+        let cli_bench = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "dc",
+            "--no-dc-vmu-lcd",
+        ])
+        .unwrap();
+        let Command::Bench(bench) = cli_bench.command else {
+            panic!("expected Bench");
+        };
+        assert!(bench.no_dc_vmu_lcd);
+        assert_eq!(
+            resolve_bool_override(bench.dc_vmu_lcd, bench.no_dc_vmu_lcd),
+            Some(false)
+        );
+
+        let cli_debug = Cli::try_parse_from([
+            "wasmulator",
+            "debug",
+            "--system",
+            "dc",
+            "--no-dc-vmu-lcd",
+        ])
+        .unwrap();
+        let Command::Debug(debug) = cli_debug.command else {
+            panic!("expected Debug");
+        };
+        assert!(debug.no_dc_vmu_lcd);
+
+        let cli_tui = Cli::try_parse_from([
+            "wasmulator",
+            "tui",
+            "--system",
+            "dc",
+            "--no-dc-vmu-lcd",
+        ])
+        .unwrap();
+        let Command::Tui(tui) = cli_tui.command else {
+            panic!("expected Tui");
+        };
+        assert!(tui.no_dc_vmu_lcd);
+
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "dc",
+            "--dc-vmu-lcd",
+            "--no-dc-vmu-lcd",
+        ])
+        .is_err());
+
+        // Help docs on run/bench/debug/tui must document `dc-bios`, `dc-flash`, `.vmu`, and `--no-dc-vmu-lcd`.
+        use clap::CommandFactory;
+        let root_cmd = Cli::command();
+        for sub_name in ["run", "bench", "debug", "tui"] {
+            let mut sub = root_cmd
+                .find_subcommand(sub_name)
+                .unwrap_or_else(|| panic!("missing subcommand {sub_name}"))
+                .clone();
+            let help = sub.render_long_help().to_string();
+            for needle in ["dc-bios", "dc-flash", ".vmu", "--no-dc-vmu-lcd"] {
+                assert!(
+                    help.contains(needle),
+                    "subcommand '{sub_name}' help is missing '{needle}'"
+                );
+            }
+        }
 
         let (primary, extra) = collect_all_media_slots(
             SystemId::Dc,

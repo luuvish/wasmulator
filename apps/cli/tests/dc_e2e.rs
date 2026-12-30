@@ -226,7 +226,7 @@ fn dc_autodetects_gdi_elf_and_smoke_dumps_dual_display_audio_trace_gpu_vmu_and_4
     assert_eq!(rep_elf.system, SystemId::Dc);
     assert_eq!(rep_elf.final_frame_hash, rep_smoke.final_frame_hash);
 
-    // 4. Exercise PAL / NTSC cables, OIT/MV disables, 16:9 widescreen, and shorthand `--dc-maple`.
+    // 4. Exercise PAL / NTSC cables, OIT/MV/VMU-LCD disables, 16:9 widescreen, and shorthand `--dc-maple`.
     let rep_pal = execute_run(
         &RunArgs {
             system: Some(String::from("dc")),
@@ -234,6 +234,7 @@ fn dc_autodetects_gdi_elf_and_smoke_dumps_dual_display_audio_trace_gpu_vmu_and_4
             dc_cable: Some(String::from("pal")),
             no_dc_oit: true,
             no_dc_modifier_volumes: true,
+            no_dc_vmu_lcd: true,
             dc_widescreen: true,
             dc_maple: vec![String::from("vmu"), String::from("2=rumble")],
             ..Default::default()

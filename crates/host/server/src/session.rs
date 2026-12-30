@@ -320,6 +320,24 @@ impl ServerSession {
         self.media_manager.has_local_library()
     }
 
+    #[inline]
+    fn upscaled_2d_dims(
+        &self,
+        display_id: u8,
+        supports_gpu_3d: bool,
+        width: u16,
+        height: u16,
+    ) -> (u16, u16) {
+        if display_id == 0 && supports_gpu_3d && self.internal_3d_scale > 1 {
+            let sw = width.saturating_mul(u16::from(self.internal_3d_scale));
+            let sh = height.saturating_mul(u16::from(self.internal_3d_scale));
+            if sw <= MAX_UPSCALED_2D_WIDTH && sh <= MAX_UPSCALED_2D_HEIGHT {
+                return (sw, sh);
+            }
+        }
+        (width, height)
+    }
+
     /// Updates host audio ring-buffer fill ratio for Dynamic Rate Control (DRC).
     pub fn handle_audio_watermark(&mut self, wm: AudioWatermark) {
         self.audio_sink.set_fill_ratio(wm.fill_ratio());
@@ -431,20 +449,12 @@ impl ServerSession {
             if let Some(meta) = self.framebuffer.meta(display_id) {
                 if meta.presented && meta.width > 0 && meta.height > 0 {
                     if let Some(pixels) = self.framebuffer.presented_pixels(display_id) {
-                        let (out_w, out_h) = if display_id == 0
-                            && supports_gpu_3d
-                            && self.internal_3d_scale > 1
-                        {
-                            let sw = meta.width.saturating_mul(u16::from(self.internal_3d_scale));
-                            let sh = meta.height.saturating_mul(u16::from(self.internal_3d_scale));
-                            if sw <= MAX_UPSCALED_2D_WIDTH && sh <= MAX_UPSCALED_2D_HEIGHT {
-                                (sw, sh)
-                            } else {
-                                (meta.width, meta.height)
-                            }
-                        } else {
-                            (meta.width, meta.height)
-                        };
+                        let (out_w, out_h) = self.upscaled_2d_dims(
+                            display_id,
+                            supports_gpu_3d,
+                            meta.width,
+                            meta.height,
+                        );
                         let rendered = self.renderer.render_2d(
                             meta.width,
                             meta.height,
@@ -1351,26 +1361,77 @@ impl ServerSession {
                     .machine
                     .as_mut()
                     .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
+                let supports_gpu_3d = machine.descriptor().supports_gpu_3d;
                 self.framebuffer.begin_frame();
-                let reached_frame =
-                    self.rewind
-                        .rewind_frames(frames, machine.as_mut(), &mut self.framebuffer)?;
+                self.gpu_commands.clear();
+                let reached_frame = self.rewind.rewind_frames_with_gpu(
+                    frames,
+                    machine.as_mut(),
+                    &mut self.framebuffer,
+                    supports_gpu_3d.then_some(&mut self.gpu_commands),
+                )?;
 
                 self.frame_seq = self.frame_seq.wrapping_add(1);
                 let frame_seq = self.frame_seq;
                 self.encoder.reset_all_displays();
                 self.cached_3d_frame = None;
+
+                let always_wgp1_3d = matches!(self.active_system, Some(SystemId::N64 | SystemId::Dc));
+                let use_wgp1_3d = supports_gpu_3d
+                    && !self.gpu_commands.is_empty()
+                    && (self.internal_3d_scale > 1 || always_wgp1_3d);
+                let primary_fb2d_sig = self.framebuffer.meta(0).and_then(|meta| {
+                    if meta.presented && meta.width > 0 && meta.height > 0 {
+                        self.framebuffer
+                            .presented_pixels(0)
+                            .map(|px| (meta.width, meta.height, hash_framebuffer_bytes(px)))
+                    } else {
+                        None
+                    }
+                });
+
                 for display_id in 0..2u8 {
+                    if display_id == 0 && use_wgp1_3d {
+                        if let Ok(r3d) = self
+                            .renderer
+                            .execute_wgp1(self.gpu_commands.as_bytes(), self.internal_3d_scale)
+                        {
+                            let enc = self.encoder.encode_rgba(
+                                frame_seq,
+                                0,
+                                r3d.width,
+                                r3d.height,
+                                &r3d.rgba,
+                            )?;
+                            self.last_video_codec = enc.packet.header.codec;
+                            self.cached_3d_frame = Some(Cached3dFrame {
+                                width: r3d.width,
+                                height: r3d.height,
+                                rgba: r3d.rgba,
+                                fb2d_sig: primary_fb2d_sig,
+                            });
+                            extra.push(ServerMessage::VideoPacket(enc.packet));
+                            continue;
+                        }
+                        self.cached_3d_frame = None;
+                    }
+
                     if let Some(meta) = self.framebuffer.meta(display_id) {
                         if meta.presented && meta.width > 0 && meta.height > 0 {
                             if let Some(pixels) = self.framebuffer.presented_pixels(display_id) {
+                                let (out_w, out_h) = self.upscaled_2d_dims(
+                                    display_id,
+                                    supports_gpu_3d,
+                                    meta.width,
+                                    meta.height,
+                                );
                                 let rendered = self.renderer.render_2d(
                                     meta.width,
                                     meta.height,
                                     meta.format,
                                     pixels,
-                                    meta.width,
-                                    meta.height,
+                                    out_w,
+                                    out_h,
                                     frame_seq,
                                 )?;
                                 let enc = self.encoder.encode_rgba(
@@ -1380,6 +1441,9 @@ impl ServerSession {
                                     rendered.height,
                                     &rendered.rgba,
                                 )?;
+                                if display_id == 0 {
+                                    self.last_video_codec = enc.packet.header.codec;
+                                }
                                 extra.push(ServerMessage::VideoPacket(enc.packet));
                             }
                         }
@@ -2640,5 +2704,170 @@ mod tests {
         ));
         assert!(rw_resp.ok, "DC rewind failed: {:?}", rw_resp.error);
         assert!(!extra.is_empty(), "DC rewind must emit restored video packet");
+    }
+
+    #[cfg(feature = "sys-dc")]
+    #[test]
+    fn dc_session_load_preserves_dc_region_and_rewind_at_4x_retains_2560x1920() {
+        // Verify JSON serialization keeps `"region"` primary while accepting `"dcRegion"` alias.
+        let parsed_params: LoadSystemParams = serde_json::from_value(serde_json::json!({
+            "system": "dc",
+            "syntheticSmoke": true,
+            "dcRegion": "pal",
+            "internalScale": 4
+        }))
+        .expect("LoadSystemParams should accept dcRegion alias");
+        assert_eq!(parsed_params.region.as_deref(), Some("pal"));
+        let serialized_params = serde_json::to_value(&parsed_params).unwrap();
+        assert_eq!(serialized_params["region"], "pal");
+        assert!(serialized_params.get("dcRegion").is_none());
+
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "dc",
+                "syntheticSmoke": true,
+                "dcRegion": "pal",
+                "internalScale": 4
+            }),
+        ));
+        assert!(load_resp.ok, "DC load failed: {:?}", load_resp.error);
+        assert_eq!(session.internal_3d_scale, 4);
+
+        let snap = inspect_dc_runtime_config(
+            session.machine.as_deref().expect("DC machine loaded"),
+        )
+        .expect("DC runtime config");
+        assert_eq!(snap.region, "pal");
+        assert_eq!(snap.internal_scale, 4);
+
+        // Step 6 frames at 4x (2560x1920 primary PVR2 + 48x32 VMU LCD).
+        for seq in 1..=6u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 20_000,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let d0 = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => {
+                        Some((v.header.width, v.header.height))
+                    }
+                    _ => None,
+                })
+                .expect("expected 4x DC primary VideoPacket");
+            assert_eq!(d0, (2560, 1920));
+        }
+
+        // Rewind 2 frames at 4x: must re-render rewound WGP1 at 2560x1920 (never snap to 640x480)
+        // while keeping display_id=1 VMU LCD at native 48x32.
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "DC 4x rewind failed: {:?}", rw_resp.error);
+        assert!(
+            !session.gpu_commands.is_empty(),
+            "rewound DC 3D frame must populate WGP1 commands via rewind_frames_with_gpu"
+        );
+        let d0_rw = extra
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) if v.header.display_id == 0 => {
+                    Some((v.header.width, v.header.height))
+                }
+                _ => None,
+            })
+            .expect("expected rewound DC primary VideoPacket");
+        let d1_rw = extra
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) if v.header.display_id == 1 => {
+                    Some((v.header.width, v.header.height))
+                }
+                _ => None,
+            })
+            .expect("expected rewound DC VMU LCD VideoPacket");
+        assert_eq!(d0_rw, (2560, 1920), "DC Rewind@4x must preserve 2560x1920");
+        assert_eq!(d1_rw, (48, 32), "DC VMU LCD display_id=1 must stay native 48x32");
+        assert!(
+            session.cached_3d_frame.is_some(),
+            "rewound 3D frame should refresh cached_3d_frame"
+        );
+    }
+
+    #[cfg(feature = "sys-n64")]
+    #[test]
+    fn n64_session_rewind_at_4x_upscales_cleanly_when_rewound_frame_has_no_wgp1() {
+        let rom = build_static_frame_n64_rdp_z64();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "n64",
+                "internalScale": 4,
+                "romBase64": BASE64_STD.encode(&rom),
+            }),
+        ));
+        assert!(load_resp.ok, "N64 static ROM load failed: {:?}", load_resp.error);
+
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({ "rewindStride": 1 }),
+        ));
+        assert!(cfg_resp.ok);
+
+        // Frame 1 emits WGP1; frames 2..=5 emit zero WGP1 commands.
+        for seq in 1..=5u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+
+        // Rewind 2 frames to frame 3 (which emits no WGP1 snapshot): must still upscale cleanly
+        // to 4x (1280x960) instead of snapping down to native 320x240.
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "N64 4x rewind failed: {:?}", rw_resp.error);
+        assert!(
+            session.gpu_commands.is_empty(),
+            "static frame 3 should have no WGP1 commands"
+        );
+        let d0_rw = extra
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) if v.header.display_id == 0 => {
+                    Some((v.header.width, v.header.height))
+                }
+                _ => None,
+            })
+            .expect("expected rewound N64 VideoPacket");
+        assert_eq!(
+            d0_rw,
+            (1280, 960),
+            "Rewind@4x without WGP1 snapshot must cleanly upscale to base*4"
+        );
     }
 }

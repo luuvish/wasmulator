@@ -5147,12 +5147,8 @@ sha256 = "c4df03dab3db71cef8a8e7c34ed082fa13b27b97c113e1eba77067b6c5306673"
 #   Hand-optimized SH-4 FPU/SIMD (`FTRV`, `FIPR`, `FSCA`, `FSRRA`, XMTRX) math
 #   library & hardware unit-test executable (`Sh4zamTests.elf`).
 #   Build: KallistiOS CMake toolchain -> `local/test-suites/dc/sh4zam/Sh4zamTests.elf`
-# - joypad-ai/joypad-tester `dc/` (MIT, verified `LICENSE`):
-#   https://github.com/joypad-ai/joypad-tester
-#   Self-contained Dreamcast controller diagnostic ROM inspecting 4P D-Pad,
-#   A/B/X/Y/Start, analog stick (`LX/LY`), analog `L`/`R` triggers (`LT/RT`),
-#   Jump Pack rumble, and VMU over Maple bus.
-#   Build: KallistiOS (`make` in `dc/`) -> `local/test-suites/dc/joypad-tester/joypad-tester.cdi`
+# - joypad-ai/joypad-tester `dc/` (MIT, verified `LICENSE`; immutable release
+#   `dc-v1.1.0` pinned below as `dc-joypad-tester`).
 # - simulant/GLdc / Kazade/GLdc (BSD-2-Clause, verified `LICENSE`; Luke Benstead):
 #   https://gitlab.com/simulant/GLdc  (mirror: https://github.com/Kazade/GLdc)
 #   OpenGL 1.2 wrapper over Dreamcast PowerVR2 TA with `BUILD_TESTS=ON` &
@@ -5160,71 +5156,379 @@ sha256 = "c4df03dab3db71cef8a8e7c34ed082fa13b27b97c113e1eba77067b6c5306673"
 # - sega-dreamcast/libadx (BSD-2-Clause, verified `LICENSE`):
 #   https://github.com/sega-dreamcast/libadx
 #   CRI ADX ADPCM streaming audio library for Dreamcast AICA (`examples/dreamcast/sound/hello-adx`).
-# - mrneo240/openmenu (BSD-3-Clause, verified `LICENSE.md`; Hayden Kowalchuk):
-#   https://github.com/mrneo240/openmenu
-#   KallistiOS menu exercising PVR2 UI textures, GD-ROM/G1-ATA probing, Maple
-#   input, and VMU icons (`1ST_READ.BIN` / `.cdi`).
+# - mrneo240/openmenu (BSD-3-Clause, verified `LICENSE.md`; Hayden Kowalchuk;
+#   immutable release `2021-12-4_alpha2` pinned below as `dc-openmenu`).
 # - travispaul/mlcd (BSD-2-Clause, verified `LICENSE`):
 #   https://github.com/travispaul/mlcd
 #   Maple VMU `48x32` monochrome LCD drawing & protocol test utility.
 #
-# Staged permissive Dreamcast suites awaiting online immutable commit + SHA-256
-# pinning via `python3 tools/test-fetch/fetch-suites.py --print-sha256` (kept
-# commented out with `UNVERIFIED_PIN_REQUIRED`; NEVER fabricate a SHA-256 hash):
+# Optional manual homebrew note (INTENTIONALLY NOT PINNED in fetch-suites.toml):
+# - richstokes/dreamcast-homebrew (MIT, verified root `LICENSE`):
+#   https://github.com/richstokes/dreamcast-homebrew
+#   Publishes original KallistiOS 3D/VMU homebrews (`chroma-circuit`, `ping-cube`,
+#   `kos-test`) under a mutable rolling GitHub `continuous` release tag that
+#   overwrites assets on push. Because mutable rolling release URLs violate
+#   immutable SHA-256 pinning policy, they MUST NOT be pinned here; developers
+#   may build from source or download them manually into git-ignored
+#   `local/test-suites/dc/homebrew/`.
 #
-# # Tier 1: SingleStepTests/sh4 (MIT, verified root `LICENSE`)
-# # Hitachi SH-4 Dreamcast single-step instruction vectors (`.json.bin` +
-# # `transcode_json.py`, integer & FPU encodings; excludes `PREF`/`MACH`/`MACL`
-# # and non-`TRAPA` exceptions). Pin exact commit SHA and archive SHA-256 online
-# # before uncommenting:
-# # [[suites]]
-# # id = "dc-single-step-sh4"
-# # system = "dc"
-# # tier = 1
-# # description = "SingleStepTests/sh4 MIT single-step Hitachi SH-4 Dreamcast CPU/FPU instruction vectors (.json.bin + transcode_json.py)"
-# # upstream_repo = "https://github.com/SingleStepTests/sh4"
-# # license = "MIT"
-# # license_url = "https://github.com/SingleStepTests/sh4/blob/main/LICENSE"
-# # attribution = "SingleStepTests contributors"
-# #
-# # [[suites.assets]]
-# # id = "single-step-sh4-archive"
-# # kind = "archive"
-# # archive_format = "zip"
-# # url = "https://github.com/SingleStepTests/sh4/archive/<PIN_COMMIT_SHA>.zip"
-# # dest = "single-step-sh4"
-# # strip_components = 1
-# # expected_files = [
-# #   "LICENSE",
-# #   "transcode_json.py",
-# # ]
-# # sha256 = "UNVERIFIED_PIN_REQUIRED"
-#
-# # Tier 2: Prebuilt permissive KallistiOS homebrew `.elf`/`.cdi` releases
-# # richstokes/dreamcast-homebrew (MIT, verified root `LICENSE`): original
-# # KallistiOS 3D/VMU homebrews (e.g., Gravity Wave, Ridgeline, dcvmu) shipped as
-# # self-booting `.cdi` images and plain `.elf` binaries. Pin an immutable commit/
-# # release artifact URL and verified SHA-256 online before uncommenting:
-# # [[suites]]
-# # id = "dc-homebrew-prebuilt"
-# # system = "dc"
-# # tier = 2
-# # description = "richstokes/dreamcast-homebrew MIT prebuilt KallistiOS 3D/VMU homebrew .elf and .cdi releases"
-# # upstream_repo = "https://github.com/richstokes/dreamcast-homebrew"
-# # license = "MIT"
-# # license_url = "https://github.com/richstokes/dreamcast-homebrew/blob/main/LICENSE"
-# # attribution = "richstokes and KallistiOS contributors"
-# #
-# # [[suites.assets]]
-# # id = "dc-homebrew-gravity-wave-elf"
-# # kind = "file"
-# # url = "https://github.com/richstokes/dreamcast-homebrew/releases/download/<PIN_TAG>/<PIN_ASSET>.elf"
-# # dest = "dc/homebrew/gravity-wave.elf"
-# # sha256 = "UNVERIFIED_PIN_REQUIRED"
-# #
-# # [[suites.assets]]
-# # id = "dc-homebrew-gravity-wave-cdi"
-# # kind = "file"
-# # url = "https://github.com/richstokes/dreamcast-homebrew/releases/download/<PIN_TAG>/<PIN_ASSET>.cdi"
-# # dest = "dc/homebrew/gravity-wave.cdi"
-# # sha256 = "UNVERIFIED_PIN_REQUIRED"
+# Verified SHA-256 pinned immutable permissive Dreamcast suites:
+# - Tier 1: `dc-single-step-sh4` (SingleStepTests/sh4 @ 48975cb1a9569abb5a0cba587013ea54edf79100, MIT)
+# - Tier 2: `dc-joypad-tester` (joypad-ai/joypad-tester @ dc-v1.1.0, MIT)
+# - Tier 2: `dc-openmenu` (mrneo240/openmenu @ 2021-12-4_alpha2, BSD-3-Clause)
+
+[[suites]]
+id = "dc-single-step-sh4"
+system = "dc"
+tier = 1
+description = "SingleStepTests/sh4 MIT Hitachi SH-4 Dreamcast single-step CPU/FPU instruction vectors (40 curated .json.bin opcode suites + transcode_json.py)"
+upstream_repo = "https://github.com/SingleStepTests/sh4"
+license = "MIT"
+license_url = "https://github.com/SingleStepTests/sh4/blob/48975cb1a9569abb5a0cba587013ea54edf79100/LICENSE"
+attribution = "SingleStepTests contributors"
+
+[[suites.assets]]
+id = "sh4-license"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/LICENSE"
+dest = "single-step-sh4/LICENSE"
+sha256 = "9b9e332ee11019f131e945d40e20ab0c48b52921754dc03fe62cc85b579e6c61"
+
+[[suites.assets]]
+id = "sh4-readme"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/README.md"
+dest = "single-step-sh4/README.md"
+sha256 = "2222ce3ab1fe8effffba9f56a6ad67903cf1b9a6185ab79a1efe58ee8d163872"
+
+[[suites.assets]]
+id = "sh4-transcode-json"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/transcode_json.py"
+dest = "single-step-sh4/transcode_json.py"
+sha256 = "31e10831460ca9fd77e803c2a190b5d4ff3aa714b369a2a944317d7d54bd7bb7"
+
+[[suites.assets]]
+id = "sh4-0000000000001000-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0000000000001000_sz0_pr0.json.bin"
+dest = "single-step-sh4/0000000000001000_sz0_pr0.json.bin"
+sha256 = "8c823797a647e7794302ea8e413541b8e4bf5fc47472ce41ddc43efb407416df"
+
+[[suites.assets]]
+id = "sh4-0000000000001001-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0000000000001001_sz0_pr0.json.bin"
+dest = "single-step-sh4/0000000000001001_sz0_pr0.json.bin"
+sha256 = "0801b15ce88b32ccfd8867fdf0c7bc7c90da0c48c0aff63a927723189c9f6130"
+
+[[suites.assets]]
+id = "sh4-0000000000001011-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0000000000001011_sz0_pr0.json.bin"
+dest = "single-step-sh4/0000000000001011_sz0_pr0.json.bin"
+sha256 = "15f23fe40cad111131a33b03b37b2fc8a1c88008c1f4a463e89e0e6f183cff1f"
+
+[[suites.assets]]
+id = "sh4-0000000001001000-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0000000001001000_sz0_pr0.json.bin"
+dest = "single-step-sh4/0000000001001000_sz0_pr0.json.bin"
+sha256 = "30f27c9af7f4300545480b2dd6c0b7a922e4a48a0c9e3e0aa6618bd6b41d5a68"
+
+[[suites.assets]]
+id = "sh4-0000nnnn00101001-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0000nnnn00101001_sz0_pr0.json.bin"
+dest = "single-step-sh4/0000nnnn00101001_sz0_pr0.json.bin"
+sha256 = "78fc85959e604d324ddf3e5a5975cbdeef5dd4cf2bb7767cdf812d7c198f1847"
+
+[[suites.assets]]
+id = "sh4-0000nnnn10110011-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0000nnnn10110011_sz0_pr0.json.bin"
+dest = "single-step-sh4/0000nnnn10110011_sz0_pr0.json.bin"
+sha256 = "d26a5ff18dcc55ff89b88bdd37ad6d4c5b0e568a6bcb479c7fcf07c7ddaf9c9e"
+
+[[suites.assets]]
+id = "sh4-0001nnnnmmmmdddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0001nnnnmmmmdddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/0001nnnnmmmmdddd_sz0_pr0.json.bin"
+sha256 = "f301b747931c6f6c05753009381bfd17d28fd2ab0bc1fc3c6e04c22392abf83b"
+
+[[suites.assets]]
+id = "sh4-0010nnnnmmmm0000-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0010nnnnmmmm0000_sz0_pr0.json.bin"
+dest = "single-step-sh4/0010nnnnmmmm0000_sz0_pr0.json.bin"
+sha256 = "6e24a6348f8d33311fffc58b29b488528d9aa281e31431f7e69bd0e5be7ef8dd"
+
+[[suites.assets]]
+id = "sh4-0010nnnnmmmm1000-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0010nnnnmmmm1000_sz0_pr0.json.bin"
+dest = "single-step-sh4/0010nnnnmmmm1000_sz0_pr0.json.bin"
+sha256 = "61fbce7fe73b52d27fe84b69bb7e376d7e61210b0cfb4c6cdaae418a1403d9c1"
+
+[[suites.assets]]
+id = "sh4-0011nnnnmmmm0000-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0011nnnnmmmm0000_sz0_pr0.json.bin"
+dest = "single-step-sh4/0011nnnnmmmm0000_sz0_pr0.json.bin"
+sha256 = "07e5728f865fe01db937a78c72b3179cf504249a653c03f36bb720f706a9bb1b"
+
+[[suites.assets]]
+id = "sh4-0011nnnnmmmm0100-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0011nnnnmmmm0100_sz0_pr0.json.bin"
+dest = "single-step-sh4/0011nnnnmmmm0100_sz0_pr0.json.bin"
+sha256 = "f58ccd109b8d878fc4605a3dd62913370d203aa58ed38a5746f1a8a0b9f850af"
+
+[[suites.assets]]
+id = "sh4-0011nnnnmmmm0111-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0011nnnnmmmm0111_sz0_pr0.json.bin"
+dest = "single-step-sh4/0011nnnnmmmm0111_sz0_pr0.json.bin"
+sha256 = "cb9514db46e466ed7c97c2db6d233a398555f75974a9f1cf4ccaf5a254b02b70"
+
+[[suites.assets]]
+id = "sh4-0011nnnnmmmm1011-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0011nnnnmmmm1011_sz0_pr0.json.bin"
+dest = "single-step-sh4/0011nnnnmmmm1011_sz0_pr0.json.bin"
+sha256 = "75ed7af09770786f0d568b6f2d9f04dc323e279d46c5ff93fe20cbf813249f89"
+
+[[suites.assets]]
+id = "sh4-0100mmmm00000110-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0100mmmm00000110_sz0_pr0.json.bin"
+dest = "single-step-sh4/0100mmmm00000110_sz0_pr0.json.bin"
+sha256 = "42f513e22b6bc3aed861854b1585460e5d647e0952824801303015d1200e5749"
+
+[[suites.assets]]
+id = "sh4-0100mmmm00110111-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0100mmmm00110111_sz0_pr0.json.bin"
+dest = "single-step-sh4/0100mmmm00110111_sz0_pr0.json.bin"
+sha256 = "ffbadf4cb932d8d51a6ecc4f401167e5076e7a82526edd3cbb191cfd716abb14"
+
+[[suites.assets]]
+id = "sh4-0100nnnn00000010-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0100nnnn00000010_sz0_pr0.json.bin"
+dest = "single-step-sh4/0100nnnn00000010_sz0_pr0.json.bin"
+sha256 = "60ff0a8c3587f698ba9c6c08cac07f6ca14bac1d27add69ebe3c677160a6cdb8"
+
+[[suites.assets]]
+id = "sh4-0100nnnn00100000-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0100nnnn00100000_sz0_pr0.json.bin"
+dest = "single-step-sh4/0100nnnn00100000_sz0_pr0.json.bin"
+sha256 = "8bcf92352369541dda0d852dad47951b6b7b83de27cc612e423fd671e93fe538"
+
+[[suites.assets]]
+id = "sh4-0101nnnnmmmmdddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0101nnnnmmmmdddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/0101nnnnmmmmdddd_sz0_pr0.json.bin"
+sha256 = "6db0ca9bab0eaccff90f696e05c4b1989d72258afa1d38c120e8e1db995822d1"
+
+[[suites.assets]]
+id = "sh4-0110nnnnmmmm0000-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0110nnnnmmmm0000_sz0_pr0.json.bin"
+dest = "single-step-sh4/0110nnnnmmmm0000_sz0_pr0.json.bin"
+sha256 = "1e22f77aa599e077a7245f0450fbe443d322ad7b27cae43fe9fe525736acdc00"
+
+[[suites.assets]]
+id = "sh4-0110nnnnmmmm0100-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0110nnnnmmmm0100_sz0_pr0.json.bin"
+dest = "single-step-sh4/0110nnnnmmmm0100_sz0_pr0.json.bin"
+sha256 = "0cf8a282b2c8cf07f453bb408945a4775d1dbff4013cfc4edefd37266fdd9188"
+
+[[suites.assets]]
+id = "sh4-0110nnnnmmmm1000-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0110nnnnmmmm1000_sz0_pr0.json.bin"
+dest = "single-step-sh4/0110nnnnmmmm1000_sz0_pr0.json.bin"
+sha256 = "f4d5419c1f9a9b33dd43d20523e5a6466b3e740022825578f8bd5bd2ea657c73"
+
+[[suites.assets]]
+id = "sh4-0110nnnnmmmm1100-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0110nnnnmmmm1100_sz0_pr0.json.bin"
+dest = "single-step-sh4/0110nnnnmmmm1100_sz0_pr0.json.bin"
+sha256 = "4966bc7b500994de40eb11cb67443d1ffa344b74dc739a1d24d3057b5e120a2a"
+
+[[suites.assets]]
+id = "sh4-0111nnnniiiiiiii-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/0111nnnniiiiiiii_sz0_pr0.json.bin"
+dest = "single-step-sh4/0111nnnniiiiiiii_sz0_pr0.json.bin"
+sha256 = "cff0f0cc3bcbe4e2c698174b2bceb514d9cd8549e9ac294c8074c1bfc7651f47"
+
+[[suites.assets]]
+id = "sh4-10000000nnnndddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/10000000nnnndddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/10000000nnnndddd_sz0_pr0.json.bin"
+sha256 = "c39c5786123de0a759a95aac8d1e796559d222ca12ab1648a6e0cf38a5438b46"
+
+[[suites.assets]]
+id = "sh4-10000001nnnndddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/10000001nnnndddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/10000001nnnndddd_sz0_pr0.json.bin"
+sha256 = "1ec916c02f2082947f5d24d61ffa9fd97f0c75f9a4acd6c094de4536e18238ed"
+
+[[suites.assets]]
+id = "sh4-10000100mmmmdddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/10000100mmmmdddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/10000100mmmmdddd_sz0_pr0.json.bin"
+sha256 = "35bc1ab764450887ddf0146d314766ee4d7a0b1cbdc2fcffe4bca0ac7db7c461"
+
+[[suites.assets]]
+id = "sh4-10001000iiiiiiii-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/10001000iiiiiiii_sz0_pr0.json.bin"
+dest = "single-step-sh4/10001000iiiiiiii_sz0_pr0.json.bin"
+sha256 = "01b99e4e6292538482ea7cb367f10d227fe8d51a02f1f7364dd22b4860ff1e03"
+
+[[suites.assets]]
+id = "sh4-1001nnnndddddddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1001nnnndddddddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/1001nnnndddddddd_sz0_pr0.json.bin"
+sha256 = "6261d9332d55cb456ef64981a9825f7d35cdf13f346d0f60412444d0bb11eebb"
+
+[[suites.assets]]
+id = "sh4-1010dddddddddddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1010dddddddddddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/1010dddddddddddd_sz0_pr0.json.bin"
+sha256 = "3d3e1b6ed7de96654e926ee4fd2e68d1e64f0055509dfb50da1ac138b0345c07"
+
+[[suites.assets]]
+id = "sh4-1011dddddddddddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1011dddddddddddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/1011dddddddddddd_sz0_pr0.json.bin"
+sha256 = "21e5727f861635f67627e22ab9adaa573d3016fead7eea6c7528bc5a2f2016f1"
+
+[[suites.assets]]
+id = "sh4-11000000dddddddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/11000000dddddddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/11000000dddddddd_sz0_pr0.json.bin"
+sha256 = "40350ef1269db1d613ce7266937e6408f00b11e107d161443bda279f1ccb2440"
+
+[[suites.assets]]
+id = "sh4-11001000iiiiiiii-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/11001000iiiiiiii_sz0_pr0.json.bin"
+dest = "single-step-sh4/11001000iiiiiiii_sz0_pr0.json.bin"
+sha256 = "884d8fed05f0246f822514b5d7e15a9228c2e5abac5147a4223bc73f2f29820a"
+
+[[suites.assets]]
+id = "sh4-1101nnnndddddddd-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1101nnnndddddddd_sz0_pr0.json.bin"
+dest = "single-step-sh4/1101nnnndddddddd_sz0_pr0.json.bin"
+sha256 = "233ff9b654c68a356ee42e0d31f1cade9ccb39db3e8a3f5314342fbb9a3a849c"
+
+[[suites.assets]]
+id = "sh4-1110nnnniiiiiiii-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1110nnnniiiiiiii_sz0_pr0.json.bin"
+dest = "single-step-sh4/1110nnnniiiiiiii_sz0_pr0.json.bin"
+sha256 = "82de61ab1c5b840e1782798b40c805ee7d24695f11e5c3bbd10afa6c202964f3"
+
+[[suites.assets]]
+id = "sh4-1111001111111101-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1111001111111101_sz0_pr0.json.bin"
+dest = "single-step-sh4/1111001111111101_sz0_pr0.json.bin"
+sha256 = "e27e47d3c94ec1d141863a1c4b30958d356732d40e7ed92c85df6d43d3a49678"
+
+[[suites.assets]]
+id = "sh4-1111nnn001001101-sz0-pr1"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1111nnn001001101_sz0_pr1.json.bin"
+dest = "single-step-sh4/1111nnn001001101_sz0_pr1.json.bin"
+sha256 = "e8ba236a44c7b4d1bc302828155d2bd7b9e3b431bea2f2c4ce039666f770f4c3"
+
+[[suites.assets]]
+id = "sh4-1111nnn0mmm00100-sz0-pr1"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1111nnn0mmm00100_sz0_pr1.json.bin"
+dest = "single-step-sh4/1111nnn0mmm00100_sz0_pr1.json.bin"
+sha256 = "a788d00c10f5e618e750b5e8285e4ac55050be8f0cb61be4f1c855513540f7a5"
+
+[[suites.assets]]
+id = "sh4-1111nnn1mmmm0110-sz1-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1111nnn1mmmm0110_sz1_pr0.json.bin"
+dest = "single-step-sh4/1111nnn1mmmm0110_sz1_pr0.json.bin"
+sha256 = "cd64a1383b42e5b6e06f4168a6f1a6e4db76e8781d18a580e70c44cdaeddbe61"
+
+[[suites.assets]]
+id = "sh4-1111nnnn10001101-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1111nnnn10001101_sz0_pr0.json.bin"
+dest = "single-step-sh4/1111nnnn10001101_sz0_pr0.json.bin"
+sha256 = "0a16eab062ae0b0e4964ffa809794c27b46004f5e08d0532532e2d8f4ed7e0d2"
+
+[[suites.assets]]
+id = "sh4-1111nnnnmmmm0001-sz0-pr0"
+kind = "file"
+url = "https://raw.githubusercontent.com/SingleStepTests/sh4/48975cb1a9569abb5a0cba587013ea54edf79100/1111nnnnmmmm0001_sz0_pr0.json.bin"
+dest = "single-step-sh4/1111nnnnmmmm0001_sz0_pr0.json.bin"
+sha256 = "bd5c7d24a0bef5d638136ad813272500172b73f1901c78e46fc2590ea5cacb79"
+
+[[suites]]
+id = "dc-joypad-tester"
+system = "dc"
+tier = 2
+description = "joypad-ai/joypad-tester dc-v1.1.0 MIT 4P Sega Dreamcast controller, analog stick, analog L/R triggers, Jump Pack rumble & VMU diagnostic CDI"
+upstream_repo = "https://github.com/joypad-ai/joypad-tester"
+license = "MIT"
+license_url = "https://github.com/joypad-ai/joypad-tester/blob/dc-v1.1.0/LICENSE"
+attribution = "Robert Dale Smith and joypad-ai/joypad-tester contributors"
+
+[[suites.assets]]
+id = "joypad-tester-dc-v1.1.0"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/joypad-ai/joypad-tester/releases/download/dc-v1.1.0/joypad_tester_dc_v1.1.0.cdi.zip"
+dest = "dc/joypad-tester"
+strip_components = 0
+expected_files = [
+  "joypad_tester_dc_v1.1.0.cdi",
+]
+sha256 = "185b106baf36b76d643fd46e96eb5b0bd6f238b764d1ad74cf18ca17ce1522ad"
+
+[[suites]]
+id = "dc-openmenu"
+system = "dc"
+tier = 2
+description = "mrneo240/openmenu 2021-12-4_alpha2 BSD-3-Clause KallistiOS Dreamcast menu (1ST_READ.BIN, PVR2 fonts & themes)"
+upstream_repo = "https://github.com/mrneo240/openmenu"
+license = "BSD-3-Clause"
+license_url = "https://github.com/mrneo240/openmenu/blob/2021-12-4_alpha2/LICENSE.md"
+attribution = "Hayden Kowalchuk (mrneo240) and openmenu contributors"
+
+[[suites.assets]]
+id = "openmenu-2021-12-5-alpha2"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/mrneo240/openmenu/releases/download/2021-12-4_alpha2/openmenu_12-5-2021_alpha2.zip"
+dest = "dc/openmenu"
+strip_components = 0
+expected_files = [
+  "1ST_READ.BIN",
+  "EMPTY.PVR",
+]
+sha256 = "1a606c2118a1a76dbf86de849e210ee8d3fe54d7dc0fbf242c0cdaae9c5ecac8"

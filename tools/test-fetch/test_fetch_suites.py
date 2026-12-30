@@ -100,6 +100,9 @@ class FetchSuitesTests(unittest.TestCase):
             "n64-small64",
             "n64-controller-test",
             "n64-peterlemon",
+            "dc-single-step-sh4",
+            "dc-joypad-tester",
+            "dc-openmenu",
         ):
             self.assertIn(required_suite, suite_ids)
 
@@ -771,6 +774,149 @@ class FetchSuitesTests(unittest.TestCase):
             self.assertTrue(
                 any(v > 0 for v in vals) and any(v < 0 for v in vals),
                 f"N64 smoke movie must exercise +/- analog stick deflections on port {port_idx}",
+            )
+
+        # Cross-validate Phase 15 Dreamcast fetch-suites pins, tests/suites/dc.toml, and WMOV v2 smoke movie.
+        dc_pinned_specs = (
+            ("dc-single-step-sh4", 1, "MIT"),
+            ("dc-joypad-tester", 2, "MIT"),
+            ("dc-openmenu", 2, "BSD-3-Clause"),
+        )
+        for dc_suite_id, expected_tier, expected_license in dc_pinned_specs:
+            entry = suites_by_id[dc_suite_id]
+            self.assertEqual(entry["system"], "dc")
+            self.assertEqual(entry["tier"], expected_tier)
+            self.assertEqual(entry["license"], expected_license)
+            self.assertIn(entry["license"], fetch_suites.ALLOWED_LICENSES)
+            self.assertTrue(entry["assets"], f"DC suite {dc_suite_id} must declare assets")
+            for asset in entry["assets"]:
+                self.assertTrue(
+                    fetch_suites.is_valid_sha256(asset["sha256"]),
+                    f"DC asset {dc_suite_id}/{asset['id']} missing valid SHA-256 pin",
+                )
+                # Ensure no mutable rolling GitHub tag URL is ever pinned for Dreamcast.
+                self.assertNotIn("/releases/download/continuous/", asset["url"])
+                self.assertNotIn("richstokes/dreamcast-homebrew", asset["url"])
+
+        sh4_assets = suites_by_id["dc-single-step-sh4"]["assets"]
+        self.assertEqual(len(sh4_assets), 43)
+        sh4_dests = {a["dest"] for a in sh4_assets}
+        self.assertTrue(
+            {
+                "single-step-sh4/LICENSE",
+                "single-step-sh4/README.md",
+                "single-step-sh4/transcode_json.py",
+            }.issubset(sh4_dests)
+        )
+        self.assertEqual(
+            sum(1 for d in sh4_dests if d.endswith(".json.bin")),
+            40,
+            "dc-single-step-sh4 must pin all 40 .json.bin opcode vectors",
+        )
+        for asset in sh4_assets:
+            self.assertIn(
+                "/48975cb1a9569abb5a0cba587013ea54edf79100/",
+                asset["url"],
+                f"dc-single-step-sh4 asset {asset['id']} must pin immutable commit SHA",
+            )
+
+        self.assertIn("dc/joypad-tester/joypad_tester_dc_v1.1.0.cdi", all_dests)
+        self.assertIn("dc/openmenu/1ST_READ.BIN", all_dests)
+
+        dc_suite_path = repo_root / "tests" / "suites" / "dc.toml"
+        self.assertTrue(dc_suite_path.is_file())
+        dc_suite_text = dc_suite_path.read_text(encoding="utf-8")
+        dc_suite = fetch_suites.loads_toml(dc_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(dc_suite_text), dc_suite)
+        self.assertEqual(dc_suite["schema_version"], 1)
+        self.assertEqual(dc_suite["system"], "dc")
+        self.assertEqual(dc_suite["asset_root"], "local/test-suites")
+        self.assertEqual(dc_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        dc_det = dc_suite["determinism"]
+        self.assertEqual(dc_det["total_frames"], 120)
+        self.assertEqual(dc_det["save_state_split_frame"], 60)
+        self.assertEqual(dc_det["rewind_frames"], 30)
+
+        seen_dc_cases: set[str] = set()
+        covered_dc_pinned_tier2: set[str] = set()
+        required_dc_cases = 0
+        for case in dc_suite["cases"]:
+            self.assertNotIn(case["name"], seen_dc_cases)
+            seen_dc_cases.add(case["name"])
+            if case.get("required", True):
+                required_dc_cases += 1
+            case_suite = case["suite"]
+            if case_suite in suites_by_id:
+                self.assertEqual(suites_by_id[case_suite]["system"], "dc")
+                covered_dc_pinned_tier2.add(case_suite)
+                rom_rel = case.get("rom", "")
+                self.assertTrue(rom_rel, f"DC pinned case {case['name']} missing rom path")
+                self.assertIn(
+                    rom_rel,
+                    all_dests,
+                    f"DC case {case['name']} references unprocured ROM {rom_rel}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_dc_cases, 4)
+        self.assertEqual(covered_dc_pinned_tier2, {"dc-joypad-tester", "dc-openmenu"})
+
+        dc_movie_path = repo_root / dc_det["smoke_movie"]
+        self.assertTrue(dc_movie_path.is_file())
+        dc_movie_lines = [
+            json.loads(line)
+            for line in dc_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        dc_hdr = dc_movie_lines[0]
+        self.assertEqual(dc_hdr["type"], "header")
+        self.assertEqual(dc_hdr["version"], 2)
+        self.assertEqual(dc_hdr["system"], "dc")
+        self.assertEqual(dc_hdr["total_frames"], dc_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(dc_hdr[fp_key]))
+
+        dc_cursor = 0
+        dc_pad_union = 0
+        dc_stick_seen: list[list[int]] = [[], [], [], []]
+        dc_lt_seen: list[list[int]] = [[], [], [], []]
+        dc_rt_seen: list[list[int]] = [[], [], [], []]
+        for entry in dc_movie_lines[1:]:
+            self.assertEqual(entry["frame"], dc_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            dc_cursor += rep
+            for port_idx in range(4):
+                dc_pad_union |= int(entry.get(f"pad{port_idx}", 0))
+                axes_key = f"pad{port_idx}_axes"
+                if axes_key in entry:
+                    axes = entry[axes_key]
+                    self.assertEqual(len(axes), 6)
+                    for val in axes[:2]:
+                        self.assertGreaterEqual(val, -32768)
+                        self.assertLessEqual(val, 32767)
+                    dc_stick_seen[port_idx].extend(axes[:2])
+                    dc_lt_seen[port_idx].append(axes[4])
+                    dc_rt_seen[port_idx].append(axes[5])
+        self.assertEqual(dc_cursor, dc_hdr["total_frames"])
+        # All 9 Dreamcast neutral digital buttons (D-Pad + A/B/X/Y + Start)
+        expected_dc_buttons = 0x08FF
+        self.assertEqual(
+            dc_pad_union & expected_dc_buttons,
+            expected_dc_buttons,
+            f"DC smoke movie must exercise all 9 buttons (0x{expected_dc_buttons:04X}), got 0x{dc_pad_union:04X}",
+        )
+        for port_idx in range(4):
+            self.assertTrue(
+                any(v > 0 for v in dc_stick_seen[port_idx])
+                and any(v < 0 for v in dc_stick_seen[port_idx]),
+                f"DC smoke movie must exercise +/- analog stick deflections on port {port_idx}",
+            )
+            self.assertTrue(
+                any(v > 0 for v in dc_lt_seen[port_idx])
+                and any(v > 0 for v in dc_rt_seen[port_idx]),
+                f"DC smoke movie must exercise analog LT/RT triggers on port {port_idx}",
             )
 
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:

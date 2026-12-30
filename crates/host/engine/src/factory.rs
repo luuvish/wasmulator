@@ -598,7 +598,7 @@ pub struct LoadSystemParams {
     pub synthetic_smoke: bool,
     #[serde(default)]
     pub profile: Option<String>,
-    #[serde(default)]
+    #[serde(alias = "dcRegion", alias = "dc_region", default)]
     pub region: Option<String>,
     #[serde(rename = "internalScale", alias = "internal_scale", default)]
     pub internal_scale: Option<u8>,
@@ -1595,5 +1595,71 @@ mod tests {
         assert_eq!(after_err.region, "pal");
         assert_eq!(after_err.cable, "rgb");
         assert_eq!(after_err.maple_ports[0], "vmu-only");
+    }
+
+    #[cfg(feature = "sys-dc")]
+    #[test]
+    fn load_system_params_accepts_dc_region_alias_and_preserves_primary_region_key() {
+        use serde::de::value::{Error as DeError, MapDeserializer, StrDeserializer};
+        use serde::de::{Deserializer, IntoDeserializer, Visitor};
+
+        /// Minimal `serde` value adapter that supports both `String` and `Option<String>` fields.
+        struct FlexStr<'a>(&'a str);
+        impl<'de> IntoDeserializer<'de, DeError> for FlexStr<'de> {
+            type Deserializer = Self;
+            fn into_deserializer(self) -> Self::Deserializer {
+                self
+            }
+        }
+        impl<'de> Deserializer<'de> for FlexStr<'de> {
+            type Error = DeError;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                StrDeserializer::new(self.0).deserialize_any(visitor)
+            }
+            fn deserialize_option<V: Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_some(StrDeserializer::new(self.0))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        // Deserializing camelCase `dcRegion` (as sent by Web/Server clients) must populate `region`.
+        let from_camel = LoadSystemParams::deserialize(MapDeserializer::<_, DeError>::new(
+            [
+                ("system", FlexStr("dc")),
+                ("dcRegion", FlexStr("pal")),
+                ("dcCable", FlexStr("rgb")),
+            ]
+            .into_iter(),
+        ))
+        .expect("dcRegion alias should deserialize");
+        assert_eq!(from_camel.region.as_deref(), Some("pal"));
+        assert_eq!(from_camel.dc_cable.as_deref(), Some("rgb"));
+
+        // Primary key `"region"` and snake_case `"dc_region"` both deserialize cleanly.
+        let from_primary = LoadSystemParams::deserialize(MapDeserializer::<_, DeError>::new(
+            [("system", FlexStr("dc")), ("region", FlexStr("ntsc-j"))].into_iter(),
+        ))
+        .expect("primary region key should deserialize");
+        assert_eq!(from_primary.region.as_deref(), Some("ntsc-j"));
+
+        let from_snake = LoadSystemParams::deserialize(MapDeserializer::<_, DeError>::new(
+            [("system", FlexStr("dc")), ("dc_region", FlexStr("ntsc-u"))].into_iter(),
+        ))
+        .expect("dc_region alias should deserialize");
+        assert_eq!(from_snake.region.as_deref(), Some("ntsc-u"));
+
+        // Creating a Dreamcast machine from `dcRegion: "pal"` preserves PAL region selection.
+        let machine =
+            create_native_machine_with_jit(SystemId::Dc, &from_camel, false).expect("DC machine");
+        let snap = inspect_dc_runtime_config(machine.as_ref()).expect("DC runtime config");
+        assert_eq!(snap.region, "pal");
+        assert_eq!(snap.cable, "rgb");
     }
 }
