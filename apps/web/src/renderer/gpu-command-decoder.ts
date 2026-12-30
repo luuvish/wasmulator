@@ -5342,14 +5342,18 @@ export function unpackDcPvr2FogTable(bytes: Uint8Array): Float32Array {
 
 /**
  * Exact PowerVR2 128-entry logarithmic fog table lookup matching `dc_pvr2.wgsl` and `dc_pvr2.glsl`.
+ * Recovers linear `inv_w = z_c / max(1.0 - z_c, 0.000001)` from monotonic screen-space
+ * `z_norm = inv_w / (inv_w + 1.0)`.
  */
 export function evalDcPvr2TableFog(
-  invW: number,
+  zNorm: number,
   fogTable: ArrayLike<number>,
   density: number,
   clampMin = 0.0,
   clampMax = 1.0,
 ): number {
+  const zC = Math.max(0.0, Math.min(0.999999, zNorm));
+  const invW = zC / Math.max(1.0 - zC, 0.000001);
   const safeDensity = Math.max(density, 1e-6);
   const val = Math.max(1.0, Math.min(255.9999, invW * safeDensity));
   const e = Math.max(0, Math.min(7, Math.floor(Math.log2(val))));
@@ -5513,11 +5517,13 @@ export function executeDcPvr2CpuReference(
     b: number;
     a: number;
     invW: number;
+    seq: number;
     srcMode: number;
     dstMode: number;
     shadowAffected: boolean;
   }
   const oitBuckets = new Map<number, DcOitFrag[]>();
+  let oitSubmissionSeq = 0;
 
   const rttPool: Array<Uint8Array | null> = new Array(DC_VIRTUAL_RTT_POOL_SIZE).fill(null);
   const texCache = new TextureHashCache<{
@@ -5640,8 +5646,9 @@ export function executeDcPvr2CpuReference(
 
     if (oitBuckets.size > 0) {
       for (const [pidx, frags] of oitBuckets.entries()) {
-        // Sort ascending by invW: smaller invW = farther (drawn first), larger invW = nearer (drawn last)
-        frags.sort((a, b) => a.invW - b.invW);
+        // Sort ascending by z_norm: smaller = farther (drawn first), larger = nearer (drawn last);
+        // tie-break equal-depth fragments in original submission order (oldest -> newest).
+        frags.sort((a, b) => a.invW - b.invW || a.seq - b.seq);
         const mask = mvMask[pidx]!;
         const inShadow = modvolOn && (mask & 3) !== 0 && (mask & 4) === 0;
         const off = pidx * 4;
@@ -5767,12 +5774,16 @@ export function executeDcPvr2CpuReference(
         const b2 = 1 - b0 - b1;
         if (b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4) continue;
 
-        // Perspective-correct interpolation using invW = 1/w_clip
+        // Perspective-correct interpolation using invW = 1/w_clip; evaluate linear screen-space
+        // z_norm in relative plane-equation form so coplanar primitives never suffer +/-1 ULP flips.
         const iw = b0 * v0.perspInvW + b1 * v1.perspInvW + b2 * v2.perspInvW;
         const w0 = iw > 1e-7 ? (b0 * v0.perspInvW) / iw : b0;
         const w1 = iw > 1e-7 ? (b1 * v1.perspInvW) / iw : b1;
         const w2 = iw > 1e-7 ? (b2 * v2.perspInvW) / iw : b2;
-        const fragInvW = Math.max(0, Math.min(1, b0 * v0.invW + b1 * v1.invW + b2 * v2.invW));
+        const fragInvW = Math.max(
+          0,
+          Math.min(1, v0.invW + b1 * (v1.invW - v0.invW) + b2 * (v2.invW - v0.invW)),
+        );
         const pidx = py * width + px;
 
         if (!dcDepthTestPass(depthFunc, fragInvW, depthBuf[pidx]!)) continue;
@@ -5885,6 +5896,7 @@ export function executeDcPvr2CpuReference(
               b,
               a,
               invW: fragInvW,
+              seq: oitSubmissionSeq++,
               srcMode: slot0.blendModes[0] & 7,
               dstMode: slot0.blendModes[1] & 7,
               shadowAffected,
@@ -5910,10 +5922,11 @@ export function executeDcPvr2CpuReference(
           activeTargetPixels[off + 3] = Math.round(Math.max(0, Math.min(1, src[3] * sf[3] + dst[3] * df[3])) * 255);
           if (depthWrite) depthBuf[pidx] = fragInvW;
         } else {
+          const outA = listType === DC_LIST_TYPE.OPAQUE ? 1.0 : a;
           activeTargetPixels[off] = Math.round(r * 255);
           activeTargetPixels[off + 1] = Math.round(g * 255);
           activeTargetPixels[off + 2] = Math.round(b * 255);
-          activeTargetPixels[off + 3] = Math.round(a * 255);
+          activeTargetPixels[off + 3] = Math.round(outA * 255);
           if (depthWrite) depthBuf[pidx] = fragInvW;
           if (shadowAffected) {
             mvMask[pidx] = (mvMask[pidx]! | 8) & 0xff;

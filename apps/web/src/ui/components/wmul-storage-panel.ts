@@ -724,9 +724,9 @@ export class WmulStoragePanelElement extends HTMLElement {
               </select>
             </div>
             <div class="wmul-row wmul-mt">
-              <label class="wmul-btn" title="Hot-swap multi-disc GD-ROM image (.gdi / .chd / .cdi) without resetting">
+              <label class="wmul-btn" title="Hot-swap multi-disc GD-ROM image (.gdi + companion .bin/.raw tracks, .chd, or .cdi) without resetting">
                 Swap GD-ROM Disc
-                <input type="file" hidden accept=".gdi,.chd,.cdi,.elf,.bin" data-el="dc-disc-swap-input" />
+                <input type="file" multiple hidden accept=".gdi,.chd,.cdi,.elf,.bin,.raw" data-el="dc-disc-swap-input" />
               </label>
             </div>
             <div class="wmul-hle-badge wmul-hle-badge--${dcFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="dc-hle-badge" role="status">
@@ -1337,9 +1337,10 @@ export class WmulStoragePanelElement extends HTMLElement {
 
     this.querySelector<HTMLInputElement>('[data-el="dc-disc-swap-input"]')?.addEventListener("change", (ev) => {
       const input = ev.target as HTMLInputElement;
-      const file = input.files?.[0];
+      const files = Array.from(input.files ?? []);
+      const file = files[0];
       if (!file) return;
-      this.emit("wmul:dc-disc-swap", { file });
+      this.emit("wmul:dc-disc-swap", { file, files });
       input.value = "";
     });
 

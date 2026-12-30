@@ -3428,9 +3428,24 @@ export class WebGl2Backend implements RenderBackend {
     let activeTex: WebGLTexture = res.defaultWhiteTex;
     let activeIndexType: number = gl.UNSIGNED_SHORT;
     let activeIndexBytes = 2;
+    let activeBaseVertex = 0;
+    let lastUploadedIndices: Uint8Array | null = null;
+    let iboHasShiftedIndices = false;
     let activeRenderTargetId = 0;
     let activeFbo: WebGLFramebuffer = res.mainFbo;
     let activePipelineFlags = new DataView(this.dcSlot0Scratch.buffer).getUint32(80, true) & 0xffff;
+
+    const applyDcVertexBaseOffset = (baseVertex: number): void => {
+      const clamped = Math.max(0, baseVertex | 0);
+      if (clamped === activeBaseVertex) return;
+      activeBaseVertex = clamped;
+      const baseByteOffset = clamped * DC_PVR2_VERTEX_STRIDE_BYTES;
+      gl.bindBuffer?.(gl.ARRAY_BUFFER, res.vbo);
+      gl.vertexAttribPointer?.(0, 4, gl.FLOAT, false, DC_PVR2_VERTEX_STRIDE_BYTES, baseByteOffset + 0);
+      gl.vertexAttribPointer?.(1, 4, gl.FLOAT, false, DC_PVR2_VERTEX_STRIDE_BYTES, baseByteOffset + 16);
+      gl.vertexAttribPointer?.(2, 4, gl.FLOAT, false, DC_PVR2_VERTEX_STRIDE_BYTES, baseByteOffset + 32);
+      gl.vertexAttribPointer?.(3, 4, gl.FLOAT, false, DC_PVR2_VERTEX_STRIDE_BYTES, baseByteOffset + 48);
+    };
 
     const mapGlDepthFunc = (func: number): number => {
       switch (func & 7) {
@@ -3652,6 +3667,8 @@ export class WebGl2Backend implements RenderBackend {
                 texFlags: cmd.texFlags,
                 texture: tex,
               });
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, activeTex);
             }
           }
           break;
@@ -3693,6 +3710,8 @@ export class WebGl2Backend implements RenderBackend {
           activeIndexType =
             cmd.indexFormat === GpuIndexFormat.Uint32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
           activeIndexBytes = cmd.indexFormat === GpuIndexFormat.Uint32 ? 4 : 2;
+          lastUploadedIndices = new Uint8Array(cmd.data);
+          iboHasShiftedIndices = false;
           gl.bindBuffer?.(gl.ELEMENT_ARRAY_BUFFER, res.ibo);
           gl.bufferData?.(gl.ELEMENT_ARRAY_BUFFER, cmd.data, gl.DYNAMIC_DRAW);
           break;
@@ -3706,6 +3725,7 @@ export class WebGl2Backend implements RenderBackend {
           ) {
             modifierVolumesApplied = true;
           }
+          applyDcVertexBaseOffset(0);
           applyDcGlPipelineState(activePipelineFlags);
           gl.drawArrays(resolveGlTopology(cmd.topology), cmd.firstVertex, cmd.vertexCount);
           drawCalls++;
@@ -3722,12 +3742,49 @@ export class WebGl2Backend implements RenderBackend {
             modifierVolumesApplied = true;
           }
           applyDcGlPipelineState(activePipelineFlags);
-          gl.drawElements?.(
-            resolveGlTopology(cmd.topology),
-            cmd.indexCount,
-            activeIndexType,
-            cmd.firstIndex * activeIndexBytes,
-          );
+          if (cmd.baseVertex < 0 && lastUploadedIndices) {
+            applyDcVertexBaseOffset(0);
+            const srcView = new DataView(
+              lastUploadedIndices.buffer,
+              lastUploadedIndices.byteOffset,
+              lastUploadedIndices.byteLength,
+            );
+            const count = cmd.indexCount;
+            if (activeIndexBytes === 4) {
+              const shifted = new Uint32Array(count);
+              for (let i = 0; i < count; i++) {
+                const byteOff = (cmd.firstIndex + i) * 4;
+                const raw = byteOff + 4 <= lastUploadedIndices.byteLength ? srcView.getUint32(byteOff, true) : 0;
+                shifted[i] = raw === 0xffffffff ? raw : Math.max(0, raw + cmd.baseVertex) >>> 0;
+              }
+              gl.bindBuffer?.(gl.ELEMENT_ARRAY_BUFFER, res.ibo);
+              gl.bufferData?.(gl.ELEMENT_ARRAY_BUFFER, shifted, gl.DYNAMIC_DRAW);
+            } else {
+              const shifted = new Uint16Array(count);
+              for (let i = 0; i < count; i++) {
+                const byteOff = (cmd.firstIndex + i) * 2;
+                const raw = byteOff + 2 <= lastUploadedIndices.byteLength ? srcView.getUint16(byteOff, true) : 0;
+                shifted[i] = raw === 0xffff ? raw : Math.max(0, raw + cmd.baseVertex) & 0xffff;
+              }
+              gl.bindBuffer?.(gl.ELEMENT_ARRAY_BUFFER, res.ibo);
+              gl.bufferData?.(gl.ELEMENT_ARRAY_BUFFER, shifted, gl.DYNAMIC_DRAW);
+            }
+            iboHasShiftedIndices = true;
+            gl.drawElements?.(resolveGlTopology(cmd.topology), count, activeIndexType, 0);
+          } else {
+            if (iboHasShiftedIndices && lastUploadedIndices) {
+              gl.bindBuffer?.(gl.ELEMENT_ARRAY_BUFFER, res.ibo);
+              gl.bufferData?.(gl.ELEMENT_ARRAY_BUFFER, lastUploadedIndices, gl.DYNAMIC_DRAW);
+              iboHasShiftedIndices = false;
+            }
+            applyDcVertexBaseOffset(cmd.baseVertex);
+            gl.drawElements?.(
+              resolveGlTopology(cmd.topology),
+              cmd.indexCount,
+              activeIndexType,
+              cmd.firstIndex * activeIndexBytes,
+            );
+          }
           drawCalls++;
           trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
           break;
@@ -3791,6 +3848,13 @@ export class WebGl2Backend implements RenderBackend {
         default:
           break;
       }
+    }
+
+    applyDcVertexBaseOffset(0);
+    if (iboHasShiftedIndices && lastUploadedIndices) {
+      gl.bindBuffer?.(gl.ELEMENT_ARRAY_BUFFER, res.ibo);
+      gl.bufferData?.(gl.ELEMENT_ARRAY_BUFFER, lastUploadedIndices, gl.DYNAMIC_DRAW);
+      iboHasShiftedIndices = false;
     }
 
     gl.bindFramebuffer?.(gl.FRAMEBUFFER, null);

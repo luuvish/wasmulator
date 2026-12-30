@@ -191,6 +191,17 @@ export type MainToWorkerMessage =
       bytes?: Uint8Array;
       pinnedKey?: string;
     }
+  | {
+      type: "mount-dc-gdi";
+      gdiName: string;
+      gdiText: string;
+      tracks: ReadonlyArray<{
+        readonly name: string;
+        readonly file?: File;
+        readonly bytes?: Uint8Array;
+      }>;
+      swap?: boolean;
+    }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";

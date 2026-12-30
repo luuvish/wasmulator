@@ -1398,6 +1398,8 @@ export interface CoreInstance {
   getDcConfig?(): DcRuntimeConfig;
   swapDcDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
   swapDcHostDisc?(name: string, handle: number, totalSize: number): boolean;
+  mountDcGdiTrack?(name: string, bytes: Uint8Array): boolean;
+  loadDcGdiManifest?(gdiText: string): boolean;
   mountHostMedia?(
     slotId: number,
     name: string,

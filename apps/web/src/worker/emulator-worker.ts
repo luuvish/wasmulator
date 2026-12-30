@@ -54,6 +54,7 @@ import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
 import {
   dispatchDcControlMessage,
   getDcRuntimeConfig,
+  mountDcGdiBundleAsync,
   recommendedDcRewindStride,
   swapDcDiscBytes,
   swapDcDiscDevice,
@@ -1158,6 +1159,46 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             message: `GD-ROM disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
           });
         }
+      }
+      break;
+    }
+
+    case "mount-dc-gdi": {
+      if (!core) return;
+      try {
+        const result = await mountDcGdiBundleAsync(core, msg.gdiName, msg.gdiText, msg.tracks);
+        if (!result.ok) {
+          post({
+            type: result.supported ? "error" : "notice",
+            ...(result.supported ? {} : { severity: "warn" as const }),
+            message:
+              result.error ?? `Failed to mount multi-track .gdi '${msg.gdiName}'.`,
+          } as WorkerToMainMessage);
+          break;
+        }
+        activeMediaBacking = "memory";
+        if (!msg.swap) {
+          rewindBuffer.clear();
+        }
+        if (msg.swap) {
+          post({
+            type: "dc-disc-swapped",
+            name: msg.gdiName,
+            backing: "memory",
+            byteLength: result.totalBytes,
+          });
+        } else {
+          post({
+            type: "notice",
+            severity: "info",
+            message: `Mounted multi-track GD-ROM '${msg.gdiName}' (${result.tracksMounted} track${result.tracksMounted === 1 ? "" : "s"} · ${(result.totalBytes / (1024 * 1024)).toFixed(1)} MiB).`,
+          });
+        }
+      } catch (err) {
+        post({
+          type: "error",
+          message: `Failed to mount multi-track .gdi '${msg.gdiName}': ${err instanceof Error ? err.message : String(err)}`,
+        });
       }
       break;
     }

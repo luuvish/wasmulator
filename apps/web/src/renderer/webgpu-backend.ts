@@ -322,6 +322,7 @@ interface N64Gpu3dResources {
 }
 
 const DC_SLOT0_INITIAL_SLOTS = 256;
+const DC_SLOT1_INITIAL_SLOTS = 8;
 
 interface DcGpu3dResources {
   readonly bindGroupLayout: GPUBindGroupLayout;
@@ -334,7 +335,9 @@ interface DcGpu3dResources {
   slot0Buffer: GPUBuffer;
   readonly slot0Stride: number;
   slot0CapacitySlots: number;
-  readonly slot1FogBuffer: GPUBuffer;
+  slot1FogBuffer: GPUBuffer;
+  readonly slot1Stride: number;
+  slot1CapacitySlots: number;
   readonly samplerDefault: GPUSampler;
   readonly samplerByFlags: Map<number, GPUSampler>;
   readonly defaultWhiteTex: GPUTexture;
@@ -363,8 +366,10 @@ interface DcGpu3dResources {
   depthTargetView: GPUTextureView;
   oitHeadsBuffer: GPUBuffer;
   oitCounterBuffer: GPUBuffer;
+  oitCounterResetBuffer: GPUBuffer;
   oitNodesBuffer: GPUBuffer;
   mvMaskBuffer: GPUBuffer;
+  opaqueDepthBuffer: GPUBuffer;
   oitMaxNodes: number;
   oitBindGroup: GPUBindGroup;
   rttTextures: GPUTexture[];
@@ -5214,10 +5219,11 @@ export class WebGpuBackend implements RenderBackend {
     const disp = detectDcDisplayDimensions(cmdBytes);
     const res = this.ensureDcPvr2Resources(scale, disp.width, disp.height);
 
-    // Pre-scan Slot 0, BindPipeline, UploadVertices, and UploadIndices sizes so all dynamic
-    // GPU buffers grow BEFORE opening any render pass and multi-upload frames advance cleanly
-    // without overwriting offset 0 on real WebGPU queues.
+    // Pre-scan Slot 0, Slot 1 fog table, BindPipeline, UploadVertices, and UploadIndices sizes so
+    // all dynamic GPU buffers grow BEFORE opening any render pass and multi-upload frames advance
+    // cleanly without overwriting offset 0 on real WebGPU queues.
     let slot0WritesNeeded = 2;
+    let slot1WritesNeeded = 1;
     let totalVertexUploadBytes = 0;
     let totalIndexUploadBytes = 0;
     for (const cmd of iterateGpuCommands(cmdBytes)) {
@@ -5226,6 +5232,8 @@ export class WebGpuBackend implements RenderBackend {
         cmd.opcode === GpuCommandOpcode.BindPipeline
       ) {
         slot0WritesNeeded++;
+      } else if (cmd.opcode === GpuCommandOpcode.SetUniforms && cmd.slot === 1) {
+        slot1WritesNeeded++;
       } else if (cmd.opcode === GpuCommandOpcode.UploadVertices) {
         totalVertexUploadBytes += Math.max(4, (cmd.data.byteLength + 3) & ~3);
       } else if (cmd.opcode === GpuCommandOpcode.UploadIndices) {
@@ -5233,6 +5241,9 @@ export class WebGpuBackend implements RenderBackend {
       }
     }
     this.ensureDcSlot0Capacity(res, slot0WritesNeeded);
+    this.ensureDcSlot1Capacity(res, slot1WritesNeeded);
+    // Write current active fog table to ring index 0 so draws before any Slot 1 update read valid data.
+    this.device.queue.writeBuffer(res.slot1FogBuffer, 0, this.dcSlot1Scratch);
     if (totalVertexUploadBytes > res.vertexCapacityBytes) {
       res.vertexBuffer.destroy();
       res.vertexCapacityBytes = Math.max(totalVertexUploadBytes, res.vertexCapacityBytes * 2);
@@ -5278,6 +5289,8 @@ export class WebGpuBackend implements RenderBackend {
     let activePipelineFlags = new DataView(this.dcSlot0Scratch.buffer).getUint32(80, true) & 0xffff;
     let nextSlot0Index = 0;
     let activeSlot0Offset = 0;
+    let nextSlot1Index = 1;
+    let activeSlot1Offset = 0;
     let nextVertexOffset = 0;
     let activeVertexOffset = 0;
     let nextIndexOffset = 0;
@@ -5325,7 +5338,7 @@ export class WebGpuBackend implements RenderBackend {
         ],
       });
       resolvePass.setPipeline(res.resolvePipeline);
-      resolvePass.setBindGroup(0, res.opaqueResolveBg, [activeSlot0Offset]);
+      resolvePass.setBindGroup(0, res.opaqueResolveBg, [activeSlot0Offset, activeSlot1Offset]);
       resolvePass.setBindGroup(1, res.oitBindGroup);
       resolvePass.setViewport(0, 0, res.targetWidth, res.targetHeight, 0, 1);
       resolvePass.draw(3, 1, 0, 0);
@@ -5356,6 +5369,22 @@ export class WebGpuBackend implements RenderBackend {
       if (passRef.current) return passRef.current;
       const [r, g, b, a] = unpackRgba32ToFloat4(clearRgba);
       const isRtt = renderTargetId >= 1 && renderTargetId <= DC_VIRTUAL_RTT_POOL_SIZE;
+      // Reset per-pass OIT allocator counter `[0, oitMaxNodes]` in command-encoder order.
+      encoder.copyBufferToBuffer?.(res.oitCounterResetBuffer, 0, res.oitCounterBuffer, 0, 8);
+      // Sync storage-backed `opaque_depth` whenever hardware depth buffer is cleared.
+      if ((clearFlags & 2) !== 0) {
+        const clampedClearZ = Math.max(0, Math.min(1, clearDepth));
+        const depthByteLen = Math.max(1, res.targetWidth * res.targetHeight) * 4;
+        if (clampedClearZ === 0.0 && typeof encoder.clearBuffer === "function") {
+          encoder.clearBuffer(res.opaqueDepthBuffer, 0, depthByteLen);
+        } else {
+          const fill = new Float32Array(Math.max(1, res.targetWidth * res.targetHeight));
+          if (clampedClearZ !== 0.0) {
+            fill.fill(clampedClearZ);
+          }
+          this.device.queue.writeBuffer(res.opaqueDepthBuffer, 0, fill);
+        }
+      }
       // Preserve prior target contents when loadOp === "load" (no clearFlags bit 0)
       if ((clearFlags & 1) === 0) {
         const srcTex = isRtt
@@ -5388,9 +5417,10 @@ export class WebGpuBackend implements RenderBackend {
         res,
         GpuPrimitiveTopology.TriangleList,
         activePipelineFlags,
+        null,
       );
       pass.setPipeline(resolved.pipeline);
-      pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+      pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset, activeSlot1Offset]);
       pass.setBindGroup(1, res.oitBindGroup);
       pass.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
       pass.setViewport(0, 0, res.targetWidth, res.targetHeight, 0, 1);
@@ -5427,9 +5457,13 @@ export class WebGpuBackend implements RenderBackend {
               res,
               GpuPrimitiveTopology.TriangleList,
               activePipelineFlags,
+              null,
             );
             passRef.current.setPipeline(resolved.pipeline);
-            passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+            passRef.current.setBindGroup(0, activeBindGroup, [
+              activeSlot0Offset,
+              activeSlot1Offset,
+            ]);
           }
           break;
         }
@@ -5497,7 +5531,10 @@ export class WebGpuBackend implements RenderBackend {
           const entry = this.dcTex3dCache.get(cmd.contentHash);
           activeBindGroup = entry ? entry.bindGroup : res.defaultWhiteBg;
           if (passRef.current) {
-            passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+            passRef.current.setBindGroup(0, activeBindGroup, [
+              activeSlot0Offset,
+              activeSlot1Offset,
+            ]);
           }
           break;
         }
@@ -5514,11 +5551,26 @@ export class WebGpuBackend implements RenderBackend {
             }
             commitDcSlot0();
             if (passRef.current) {
-              passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+              passRef.current.setBindGroup(0, activeBindGroup, [
+                activeSlot0Offset,
+                activeSlot1Offset,
+              ]);
             }
           } else if (cmd.slot === 1 && cmd.data.byteLength >= DC_PVR2_UNIFORM_SLOT1_BYTES) {
             this.dcSlot1Scratch.set(cmd.data.subarray(0, DC_PVR2_UNIFORM_SLOT1_BYTES));
-            this.device.queue.writeBuffer(res.slot1FogBuffer, 0, this.dcSlot1Scratch);
+            const slot1Idx = nextSlot1Index++;
+            activeSlot1Offset = slot1Idx * res.slot1Stride;
+            this.device.queue.writeBuffer(
+              res.slot1FogBuffer,
+              activeSlot1Offset,
+              this.dcSlot1Scratch,
+            );
+            if (passRef.current) {
+              passRef.current.setBindGroup(0, activeBindGroup, [
+                activeSlot0Offset,
+                activeSlot1Offset,
+              ]);
+            }
           }
           break;
         }
@@ -5550,11 +5602,16 @@ export class WebGpuBackend implements RenderBackend {
         case GpuCommandOpcode.DrawArrays: {
           ensureSlot0WrittenForDraw();
           const pass = ensurePassOpen();
-          const resolved = this.resolveDcPvr2Pipeline(res, cmd.topology, activePipelineFlags);
+          const resolved = this.resolveDcPvr2Pipeline(
+            res,
+            cmd.topology,
+            activePipelineFlags,
+            null,
+          );
           if (resolved.isOitAccum) oitDrawnInPass = true;
           if (resolved.isModVol) modvolDrawnInPass = true;
           pass.setPipeline(resolved.pipeline);
-          pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+          pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset, activeSlot1Offset]);
           pass.setBindGroup(1, res.oitBindGroup);
           pass.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
           pass.draw(cmd.vertexCount, 1, cmd.firstVertex, 0);
@@ -5565,11 +5622,16 @@ export class WebGpuBackend implements RenderBackend {
         case GpuCommandOpcode.DrawIndexed: {
           ensureSlot0WrittenForDraw();
           const pass = ensurePassOpen();
-          const resolved = this.resolveDcPvr2Pipeline(res, cmd.topology, activePipelineFlags);
+          const resolved = this.resolveDcPvr2Pipeline(
+            res,
+            cmd.topology,
+            activePipelineFlags,
+            activeIndexFormat,
+          );
           if (resolved.isOitAccum) oitDrawnInPass = true;
           if (resolved.isModVol) modvolDrawnInPass = true;
           pass.setPipeline(resolved.pipeline);
-          pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+          pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset, activeSlot1Offset]);
           pass.setBindGroup(1, res.oitBindGroup);
           pass.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
           pass.setIndexBuffer?.(res.indexBuffer, activeIndexFormat, activeIndexOffset);
@@ -5583,7 +5645,10 @@ export class WebGpuBackend implements RenderBackend {
           rttBinds++;
           activeBindGroup = res.rttBindGroups[rttIdx] ?? res.defaultWhiteBg;
           if (passRef.current) {
-            passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+            passRef.current.setBindGroup(0, activeBindGroup, [
+              activeSlot0Offset,
+              activeSlot1Offset,
+            ]);
           }
           break;
         }
@@ -5712,26 +5777,21 @@ export class WebGpuBackend implements RenderBackend {
             size: DC_PVR2_UNIFORM_SLOT0_BYTES,
           },
         },
-        { binding: 1, resource: { buffer: res.slot1FogBuffer } },
+        {
+          binding: 1,
+          resource: {
+            buffer: res.slot1FogBuffer,
+            offset: 0,
+            size: DC_PVR2_UNIFORM_SLOT1_BYTES,
+          },
+        },
         { binding: 2, resource: sampler },
         { binding: 3, resource: view },
       ],
     });
   }
 
-  private ensureDcSlot0Capacity(res: DcGpu3dResources, neededSlots: number): void {
-    if (neededSlots <= res.slot0CapacitySlots) return;
-    let nextSlots = Math.max(DC_SLOT0_INITIAL_SLOTS, res.slot0CapacitySlots);
-    while (nextSlots < neededSlots) {
-      nextSlots *= 2;
-    }
-    res.slot0Buffer.destroy();
-    res.slot0CapacitySlots = nextSlots;
-    res.slot0Buffer = this.device.createBuffer({
-      label: `wmul-dc-pvr2-slot0-ring-${nextSlots}`,
-      size: nextSlots * res.slot0Stride,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+  private rebuildDcMainBindGroups(res: DcGpu3dResources): void {
     res.defaultWhiteBg = this.createDcTextureBindGroup(
       res,
       res.samplerDefault,
@@ -5761,6 +5821,38 @@ export class WebGpuBackend implements RenderBackend {
         "wmul-dc-pvr2-tex-bg",
       );
     }
+  }
+
+  private ensureDcSlot0Capacity(res: DcGpu3dResources, neededSlots: number): void {
+    if (neededSlots <= res.slot0CapacitySlots) return;
+    let nextSlots = Math.max(DC_SLOT0_INITIAL_SLOTS, res.slot0CapacitySlots);
+    while (nextSlots < neededSlots) {
+      nextSlots *= 2;
+    }
+    res.slot0Buffer.destroy();
+    res.slot0CapacitySlots = nextSlots;
+    res.slot0Buffer = this.device.createBuffer({
+      label: `wmul-dc-pvr2-slot0-ring-${nextSlots}`,
+      size: nextSlots * res.slot0Stride,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.rebuildDcMainBindGroups(res);
+  }
+
+  private ensureDcSlot1Capacity(res: DcGpu3dResources, neededSlots: number): void {
+    if (neededSlots <= res.slot1CapacitySlots) return;
+    let nextSlots = Math.max(DC_SLOT1_INITIAL_SLOTS, res.slot1CapacitySlots);
+    while (nextSlots < neededSlots) {
+      nextSlots *= 2;
+    }
+    res.slot1FogBuffer.destroy();
+    res.slot1CapacitySlots = nextSlots;
+    res.slot1FogBuffer = this.device.createBuffer({
+      label: `wmul-dc-pvr2-slot1-fog-ring-${nextSlots}`,
+      size: nextSlots * res.slot1Stride,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.rebuildDcMainBindGroups(res);
   }
 
   private mapDcDepthCompare(func: number): GPUCompareFunction {
@@ -5811,6 +5903,7 @@ export class WebGpuBackend implements RenderBackend {
     res: DcGpu3dResources,
     topology: GpuPrimitiveTopology,
     listFlags: number,
+    indexedFormat: "uint16" | "uint32" | null,
   ): {
     readonly pipeline: GPURenderPipeline;
     readonly isOitAccum: boolean;
@@ -5829,14 +5922,17 @@ export class WebGpuBackend implements RenderBackend {
 
     const isModVol = listType === DC_LIST_TYPE.OPAQUE_MV || listType === DC_LIST_TYPE.TRANSLUCENT_MV;
     const isTranslucent = listType === DC_LIST_TYPE.TRANSLUCENT;
+    const isPunchThrough = listType === DC_LIST_TYPE.PUNCH_THROUGH;
     const isOitAccum = isTranslucent && oitPreferred && oitEnabled;
-    const passKind: "opaque" | "modvol" | "oit" | "blend" = isModVol
+    const passKind: "opaque" | "punch-through" | "modvol" | "oit" | "blend" = isModVol
       ? "modvol"
       : isOitAccum
         ? "oit"
         : isTranslucent
           ? "blend"
-          : "opaque";
+          : isPunchThrough
+            ? "punch-through"
+            : "opaque";
 
     const gpuTopology: "triangle-list" | "triangle-strip" | "line-list" | "line-strip" | "point-list" =
       topology === GpuPrimitiveTopology.TriangleStrip
@@ -5849,6 +5945,11 @@ export class WebGpuBackend implements RenderBackend {
               ? "point-list"
               : "triangle-list";
 
+    const stripIndexFormat: "uint16" | "uint32" | undefined =
+      (gpuTopology === "triangle-strip" || gpuTopology === "line-strip") && indexedFormat !== null
+        ? indexedFormat
+        : undefined;
+
     // Under WebGPU frontFace = "ccw", screen-space CCW triangles are front-facing and
     // screen-space CW triangles are back-facing in Y-up NDC.
     const cullMode: "none" | "front" | "back" =
@@ -5858,8 +5959,11 @@ export class WebGpuBackend implements RenderBackend {
           ? "back"
           : "none";
 
-    const effDepthWrite = passKind === "opaque" || passKind === "blend" ? depthWrite : false;
-    const key = `${passKind}:${gpuTopology}:${effDepthWrite ? 1 : 0}:${depthFunc}:${cullMode}:${passKind === "blend" ? `${srcBlend}_${dstBlend}` : "n"}`;
+    const effDepthWrite =
+      passKind === "opaque" || passKind === "punch-through" || passKind === "blend"
+        ? depthWrite
+        : false;
+    const key = `${passKind}:${gpuTopology}:${stripIndexFormat ?? "none"}:${effDepthWrite ? 1 : 0}:${depthFunc}:${cullMode}:${passKind === "blend" ? `${srcBlend}_${dstBlend}` : "n"}`;
     const cached = res.pipelineCache.get(key);
     if (cached) {
       return { pipeline: cached, isOitAccum, isModVol };
@@ -5867,7 +5971,10 @@ export class WebGpuBackend implements RenderBackend {
 
     let entryPoint = "fs_dc_pvr2_opaque";
     let targetState: GPUColorTargetState = { format: "rgba8unorm" };
-    if (passKind === "modvol") {
+    if (passKind === "punch-through") {
+      entryPoint = "fs_dc_pvr2_punch_through";
+      targetState = { format: "rgba8unorm" };
+    } else if (passKind === "modvol") {
       entryPoint = "fs_dc_pvr2_modvol";
       targetState = { format: "rgba8unorm", writeMask: 0 };
     } else if (passKind === "oit") {
@@ -5899,7 +6006,12 @@ export class WebGpuBackend implements RenderBackend {
         entryPoint,
         targets: [targetState],
       },
-      primitive: { topology: gpuTopology, frontFace: "ccw", cullMode },
+      primitive: {
+        topology: gpuTopology,
+        ...(stripIndexFormat ? { stripIndexFormat } : {}),
+        frontFace: "ccw",
+        cullMode,
+      },
       depthStencil: {
         format: "depth24plus",
         depthWriteEnabled: effDepthWrite,
@@ -5962,6 +6074,8 @@ export class WebGpuBackend implements RenderBackend {
     }
 
     const slot0Stride = Math.max(256, this.device.limits?.minUniformBufferOffsetAlignment ?? 256);
+    const slot1Stride =
+      Math.ceil(DC_PVR2_UNIFORM_SLOT1_BYTES / slot0Stride) * slot0Stride;
 
     const bindGroupLayout = this.device.createBindGroupLayout({
       label: "wmul-dc-pvr2-bgl0",
@@ -5978,7 +6092,11 @@ export class WebGpuBackend implements RenderBackend {
         {
           binding: 1,
           visibility: GPUShaderStage.FRAGMENT,
-          buffer: { type: "uniform", minBindingSize: DC_PVR2_UNIFORM_SLOT1_BYTES },
+          buffer: {
+            type: "uniform",
+            hasDynamicOffset: true,
+            minBindingSize: DC_PVR2_UNIFORM_SLOT1_BYTES,
+          },
         },
         {
           binding: 2,
@@ -6000,6 +6118,7 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "storage" } },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "storage" } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "storage" } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "storage" } },
       ],
     });
 
@@ -6090,8 +6209,8 @@ export class WebGpuBackend implements RenderBackend {
     this.device.queue.writeBuffer(slot0Buffer, 0, this.dcSlot0Scratch);
 
     const slot1FogBuffer = this.device.createBuffer({
-      label: "wmul-dc-pvr2-slot1-fog",
-      size: DC_PVR2_UNIFORM_SLOT1_BYTES,
+      label: `wmul-dc-pvr2-slot1-fog-ring-${DC_SLOT1_INITIAL_SLOTS}`,
+      size: DC_SLOT1_INITIAL_SLOTS * slot1Stride,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     packDcPvr2FogTable(createDefaultDcPvr2FogTable(), this.dcSlot1Scratch);
@@ -6157,6 +6276,8 @@ export class WebGpuBackend implements RenderBackend {
       slot0Stride,
       slot0CapacitySlots: DC_SLOT0_INITIAL_SLOTS,
       slot1FogBuffer,
+      slot1Stride,
+      slot1CapacitySlots: DC_SLOT1_INITIAL_SLOTS,
       samplerDefault,
       samplerByFlags,
       defaultWhiteTex,
@@ -6185,8 +6306,10 @@ export class WebGpuBackend implements RenderBackend {
       depthTargetView: defaultWhiteView,
       oitHeadsBuffer: slot0Buffer,
       oitCounterBuffer: slot0Buffer,
+      oitCounterResetBuffer: slot0Buffer,
       oitNodesBuffer: slot0Buffer,
       mvMaskBuffer: slot0Buffer,
+      opaqueDepthBuffer: slot0Buffer,
       oitMaxNodes: 0,
       oitBindGroup: defaultWhiteBg,
       rttTextures: [],
@@ -6278,7 +6401,15 @@ export class WebGpuBackend implements RenderBackend {
       size: 8,
       usage: storageUsage | GPUBufferUsage.COPY_DST,
     });
-    this.device.queue.writeBuffer(res.oitCounterBuffer, 0, new Uint32Array([0, res.oitMaxNodes]));
+    const counterInit = new Uint32Array([0, res.oitMaxNodes]);
+    this.device.queue.writeBuffer(res.oitCounterBuffer, 0, counterInit);
+
+    res.oitCounterResetBuffer = this.device.createBuffer({
+      label: "wmul-dc-pvr2-oit-counter-reset",
+      size: 8,
+      usage: (GPUBufferUsage.COPY_SRC ?? 4) | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(res.oitCounterResetBuffer, 0, counterInit);
 
     res.oitNodesBuffer = this.device.createBuffer({
       label: `wmul-dc-pvr2-oit-nodes-${res.oitMaxNodes}`,
@@ -6292,6 +6423,12 @@ export class WebGpuBackend implements RenderBackend {
       usage: storageUsage | GPUBufferUsage.COPY_DST,
     });
 
+    res.opaqueDepthBuffer = this.device.createBuffer({
+      label: `wmul-dc-pvr2-opaque-depth-${width}x${height}`,
+      size: pixelCount * 4,
+      usage: storageUsage | GPUBufferUsage.COPY_DST,
+    });
+
     res.oitBindGroup = this.device.createBindGroup({
       label: `wmul-dc-pvr2-oit-bg-${width}x${height}`,
       layout: res.oitBindGroupLayout,
@@ -6300,6 +6437,7 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 1, resource: { buffer: res.oitCounterBuffer } },
         { binding: 2, resource: { buffer: res.oitNodesBuffer } },
         { binding: 3, resource: { buffer: res.mvMaskBuffer } },
+        { binding: 4, resource: { buffer: res.opaqueDepthBuffer } },
       ],
     });
 
@@ -6348,8 +6486,10 @@ export class WebGpuBackend implements RenderBackend {
     res.depthTarget.destroy();
     res.oitHeadsBuffer.destroy();
     res.oitCounterBuffer.destroy();
+    res.oitCounterResetBuffer.destroy();
     res.oitNodesBuffer.destroy();
     res.mvMaskBuffer.destroy();
+    res.opaqueDepthBuffer.destroy();
     for (const rtt of res.rttTextures) {
       rtt.destroy();
     }
@@ -6364,8 +6504,10 @@ export class WebGpuBackend implements RenderBackend {
     this.dcPvr2.depthTarget.destroy();
     this.dcPvr2.oitHeadsBuffer.destroy();
     this.dcPvr2.oitCounterBuffer.destroy();
+    this.dcPvr2.oitCounterResetBuffer.destroy();
     this.dcPvr2.oitNodesBuffer.destroy();
     this.dcPvr2.mvMaskBuffer.destroy();
+    this.dcPvr2.opaqueDepthBuffer.destroy();
     for (const rtt of this.dcPvr2.rttTextures) {
       rtt.destroy();
     }

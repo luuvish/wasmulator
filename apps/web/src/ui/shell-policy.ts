@@ -3,6 +3,8 @@
 // kept free of browser/Vite-only imports so Node unit tests exercise them directly.
 
 import {
+  DC_MEDIA_SLOT,
+  DC_VMU_SIZE_BYTES,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_GB_RUNTIME_CONFIG,
@@ -540,6 +542,77 @@ export function dcVmuFilename(portIndex: number): string {
   const clamped = Math.max(0, Math.min(3, Math.trunc(portIndex)));
   const portLetter = ["a", "b", "c", "d"][clamped] ?? "a";
   return `dc-vmu-${portLetter}1.vmu`;
+}
+
+/**
+ * Returns true ONLY for Dreamcast (`dc`), where auxiliary `display_id = 1` (`48x32` VMU LCD)
+ * renders onto the dedicated VMU bezel canvas rather than stacking onto the primary Local Server
+ * canvas (preserving NDS bottom-screen `display_id = 1` stacking on Local Server).
+ */
+export function shouldRouteServerDisplay1ToVmuCanvas(systemSlug: SystemSlug): boolean {
+  return systemSlug === "dc";
+}
+
+/**
+ * Returns true only for primary display frames (`displayId === 0`) so auxiliary `display_id = 1`
+ * Tier-A frames (e.g. `48x32` Dreamcast VMU LCD) never overwrite the `d0` `runtimeModeLabel` HUD badge.
+ */
+export function shouldUpdateServerHudRuntimeModeForDisplay(displayId: number): boolean {
+  return displayId === 0;
+}
+
+/**
+ * Resolves the OPFS `saves/` key used by `performBatteryFlush` so Dreamcast `VMU_A1` persists
+ * consistently to `dc-vmu-a1.vmu` instead of splitting into `${mediaKey}.sav`.
+ */
+export function resolveBatteryFlushFilename(systemSlug: SystemSlug, mediaKey: string): string {
+  if (systemSlug === "snes") return snesBatterySaveFilename(mediaKey);
+  if (systemSlug === "gb") return gbBatterySaveFilename(mediaKey);
+  if (systemSlug === "pce") return pceBramSaveFilename(mediaKey);
+  if (systemSlug === "md") return mdBatterySaveFilename(mediaKey);
+  if (systemSlug === "sms") return smsBatterySaveFilename(mediaKey);
+  if (systemSlug === "dc") return dcVmuFilename(0);
+  return `${mediaKey}.sav`;
+}
+
+/**
+ * Returns whether mounting a primary ROM/disc should load a per-game `${mediaKey}.sav` via
+ * `loadBattery`. Dreamcast uses global per-port VMU files (`dc-vmu-a1..d1.vmu`) loaded at boot.
+ */
+export function shouldLoadPerGameBatteryFileOnMediaMount(systemSlug: SystemSlug): boolean {
+  return systemSlug !== "dc";
+}
+
+export interface InitialDcVmuSlotEntry {
+  readonly slotId: number;
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly writable: true;
+  readonly dirty: false;
+  readonly opfsKey: string;
+}
+
+/**
+ * Builds the 4 initial Dreamcast VMU slot entries (`VMU_A1..D1` -> `dc-vmu-a1..d1.vmu`)
+ * registered at boot so first-boot writes to ports A-D flush to OPFS even before any file exists.
+ */
+export function createInitialDcVmuSlotEntries(
+  persistedSizes?: ReadonlyMap<number, number>,
+): InitialDcVmuSlotEntry[] {
+  const entries: InitialDcVmuSlotEntry[] = [];
+  for (let p = 0; p < 4; p++) {
+    const slotId = DC_MEDIA_SLOT.VMU_A1 + p;
+    const opfsKey = dcVmuFilename(p);
+    entries.push({
+      slotId,
+      name: opfsKey,
+      sizeBytes: persistedSizes?.get(slotId) ?? DC_VMU_SIZE_BYTES,
+      writable: true,
+      dirty: false,
+      opfsKey,
+    });
+  }
+  return entries;
 }
 
 /**

@@ -79,7 +79,9 @@ float dcFogTableLookup(uint idx) {
   return v.w;
 }
 
-float dcEvalTableFog(float invW) {
+float dcEvalTableFog(float zNorm) {
+  float z_c = clamp(zNorm, 0.0, 0.999999);
+  float invW = z_c / max(1.0 - z_c, 0.000001);
   float density = max(u0.fog_params.x, 0.000001);
   float val = clamp(invW * density, 1.0, 255.9999);
   float e = clamp(floor(log2(val)), 0.0, 7.0);
@@ -165,8 +167,9 @@ void main() {
     }
   }
 
+  float out_a = (list_type == 0u) ? 1.0 : col.a;
   float _keep = (u0.pvr_params.x + u0.pvr_params.y + float(u0.blend_modes.x + u0.flags_ext.z)) * 0.0;
-  fragColor = vec4(col.rgb, clamp(col.a + _keep, 0.0, 1.0));
+  fragColor = vec4(col.rgb, clamp(out_a + _keep, 0.0, 1.0));
 }
 
 #endif

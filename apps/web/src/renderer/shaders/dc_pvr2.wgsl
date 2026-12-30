@@ -37,6 +37,7 @@ struct DcOitNode {
 @group(1) @binding(1) var<storage, read_write> oit_counter: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> oit_nodes: array<DcOitNode>;
 @group(1) @binding(3) var<storage, read_write> mv_mask: array<atomic<u32>>;
+@group(1) @binding(4) var<storage, read_write> opaque_depth: array<atomic<u32>>;
 
 struct VsIn {
   @location(0) pos: vec4<f32>,
@@ -75,7 +76,9 @@ fn dc_fog_table_lookup(idx: u32) -> f32 {
   return v.w;
 }
 
-fn dc_eval_table_fog(inv_w: f32) -> f32 {
+fn dc_eval_table_fog(z_norm: f32) -> f32 {
+  let z_c = clamp(z_norm, 0.0, 0.999999);
+  let inv_w = z_c / max(1.0 - z_c, 0.000001);
   let density = max(u0.fog_params.x, 0.000001);
   let val = clamp(inv_w * density, 1.0, 255.9999);
   let e = clamp(floor(log2(val)), 0.0, 7.0);
@@ -164,6 +167,46 @@ fn dc_blend_factor(mode: u32, is_src: bool, src: vec4<f32>, dst: vec4<f32>) -> v
   return vec4<f32>(1.0 - dst.a);
 }
 
+fn dc_depth_test_pass(func: u32, incoming: f32, existing: f32) -> bool {
+  let f = func & 7u;
+  if (f == 0u) { return false; }
+  if (f == 1u) { return incoming < existing; }
+  if (f == 2u) { return abs(incoming - existing) <= 0.000001; }
+  if (f == 3u) { return incoming <= existing + 0.000001; }
+  if (f == 4u) { return incoming > existing; }
+  if (f == 5u) { return abs(incoming - existing) > 0.000001; }
+  if (f == 6u) { return incoming >= existing - 0.000001; }
+  return true;
+}
+
+fn dc_update_opaque_depth(pidx: u32, depth_func: u32, depth_write: bool, raw_z: f32) -> bool {
+  if (pidx >= arrayLength(&opaque_depth)) {
+    return true;
+  }
+  let cur_z = select(raw_z, 0.0, raw_z <= 0.0);
+  let cur_bits = bitcast<u32>(cur_z);
+  let f = depth_func & 7u;
+  if (depth_write) {
+    if (f == 4u || f == 6u) {
+      let prev_bits = atomicMax(&opaque_depth[pidx], cur_bits);
+      return dc_depth_test_pass(depth_func, cur_z, bitcast<f32>(prev_bits));
+    }
+    if (f == 1u || f == 3u) {
+      let prev_bits = atomicMin(&opaque_depth[pidx], cur_bits);
+      return dc_depth_test_pass(depth_func, cur_z, bitcast<f32>(prev_bits));
+    }
+  }
+  let existing_bits = atomicLoad(&opaque_depth[pidx]);
+  let existing_z = bitcast<f32>(existing_bits);
+  if (!dc_depth_test_pass(depth_func, cur_z, existing_z)) {
+    return false;
+  }
+  if (depth_write) {
+    atomicStore(&opaque_depth[pidx], cur_bits);
+  }
+  return true;
+}
+
 @vertex
 fn vs_dc_pvr2(in: VsIn) -> VsOut {
   var out: VsOut;
@@ -188,23 +231,62 @@ fn fs_dc_pvr2_opaque(in: VsOut) -> @location(0) vec4<f32> {
     dc_wrap_uv_axis(in.uv_flags.x, clamp_u, flip_u),
     dc_wrap_uv_axis(in.uv_flags.y, clamp_v, flip_v),
   );
-  // Sample in uniform control flow prior to conditional punch-through discard
   let sampled_tex = textureSample(u_tex, u_sampler, sample_uv);
   let shaded = dc_shade_fragment(in, sampled_tex);
 
   let list_type = u0.flags_ext.x & 7u;
-  if (list_type == 4u) {
-    let pt_ref = select(u0.pvr_params.z, in.uv_flags.w, in.uv_flags.w > 0.0);
-    if (shaded.a < pt_ref) {
-      discard;
-    }
-  }
-
+  let depth_write = (u0.flags_ext.x & 8u) != 0u;
+  let depth_func = (u0.flags_ext.x >> 4u) & 7u;
   let target_w = max(1u, u32(floor(u0.pvr_params.x * max(1.0, u0.fog_params.w) + 0.5)));
   let px = u32(max(0.0, floor(in.pos.x)));
   let py = u32(max(0.0, floor(in.pos.y)));
   let pidx = py * target_w + px;
-  if ((list_type == 0u || list_type == 4u) && pidx < arrayLength(&mv_mask)) {
+  let passed_z = dc_update_opaque_depth(pidx, depth_func, depth_write, clamp(in.pos.z, 0.0, 1.0));
+  if (passed_z && (list_type == 0u || list_type == 4u) && pidx < arrayLength(&mv_mask)) {
+    if ((u0.flags_ext.x & 8192u) != 0u) {
+      atomicOr(&mv_mask[pidx], 8u);
+    } else {
+      atomicAnd(&mv_mask[pidx], ~8u);
+    }
+  }
+
+  // Opaque passes (list_type == 0) always write alpha = 1.0 (consistent with PVR2 opaque
+  // accumulation output), while non-OIT translucent Blend passes (list_type == 2) preserve
+  // shaded.a for hardware alpha blending. Punch-through alpha-test runs exclusively in
+  // fs_dc_pvr2_punch_through (list_type == 4).
+  let out_a = select(shaded.a, 1.0, list_type == 0u);
+  let _keep = (u0.pvr_params.x + u0.pvr_params.y + f32(u0.blend_modes.x + u0.flags_ext.z)) * 0.0;
+  return vec4<f32>(shaded.rgb, clamp(out_a + _keep, 0.0, 1.0));
+}
+
+@fragment
+fn fs_dc_pvr2_punch_through(in: VsOut) -> @location(0) vec4<f32> {
+  let tex_flags = u0.flags_ext.y;
+  let clamp_u = (tex_flags & 1u) != 0u;
+  let clamp_v = (tex_flags & 2u) != 0u;
+  let flip_u = (tex_flags & 4u) != 0u;
+  let flip_v = (tex_flags & 8u) != 0u;
+  let sample_uv = vec2<f32>(
+    dc_wrap_uv_axis(in.uv_flags.x, clamp_u, flip_u),
+    dc_wrap_uv_axis(in.uv_flags.y, clamp_v, flip_v),
+  );
+  // Sample in uniform control flow prior to conditional punch-through discard
+  let sampled_tex = textureSample(u_tex, u_sampler, sample_uv);
+  let shaded = dc_shade_fragment(in, sampled_tex);
+
+  let pt_ref = select(u0.pvr_params.z, in.uv_flags.w, in.uv_flags.w > 0.0);
+  if (shaded.a < pt_ref) {
+    discard;
+  }
+
+  let depth_write = (u0.flags_ext.x & 8u) != 0u;
+  let depth_func = (u0.flags_ext.x >> 4u) & 7u;
+  let target_w = max(1u, u32(floor(u0.pvr_params.x * max(1.0, u0.fog_params.w) + 0.5)));
+  let px = u32(max(0.0, floor(in.pos.x)));
+  let py = u32(max(0.0, floor(in.pos.y)));
+  let pidx = py * target_w + px;
+  let passed_z = dc_update_opaque_depth(pidx, depth_func, depth_write, clamp(in.pos.z, 0.0, 1.0));
+  if (passed_z && pidx < arrayLength(&mv_mask)) {
     if ((u0.flags_ext.x & 8192u) != 0u) {
       atomicOr(&mv_mask[pidx], 8u);
     } else {
@@ -222,6 +304,13 @@ fn fs_dc_pvr2_modvol(in: VsOut) -> @location(0) vec4<f32> {
   let px = u32(max(0.0, floor(in.pos.x)));
   let py = u32(max(0.0, floor(in.pos.y)));
   let pidx = py * target_w + px;
+  let depth_func = (u0.flags_ext.x >> 4u) & 7u;
+  if (pidx < arrayLength(&opaque_depth)) {
+    let existing_z = bitcast<f32>(atomicLoad(&opaque_depth[pidx]));
+    if (!dc_depth_test_pass(depth_func, clamp(in.pos.z, 0.0, 1.0), existing_z)) {
+      return vec4<f32>(0.0);
+    }
+  }
   if (pidx < arrayLength(&mv_mask)) {
     let list_type = u0.flags_ext.x & 7u;
     let vol_bit = select(1u, 2u, list_type == 3u);
@@ -258,6 +347,13 @@ fn fs_dc_pvr2_oit_accum(in: VsOut) -> @location(0) vec4<f32> {
   let px = u32(max(0.0, floor(in.pos.x)));
   let py = u32(max(0.0, floor(in.pos.y)));
   let pidx = py * target_w + px;
+  let depth_func = (u0.flags_ext.x >> 4u) & 7u;
+  if (pidx < arrayLength(&opaque_depth)) {
+    let existing_z = bitcast<f32>(atomicLoad(&opaque_depth[pidx]));
+    if (!dc_depth_test_pass(depth_func, clamp(in.pos.z, 0.0, 1.0), existing_z)) {
+      return vec4<f32>(0.0);
+    }
+  }
 
   let max_nodes = atomicLoad(&oit_counter[1]);
   let node_idx = atomicAdd(&oit_counter[0], 1u);
@@ -316,30 +412,44 @@ fn fs_dc_pvr2_resolve(in: ResolveVsOut) -> @location(0) vec4<f32> {
     accum = vec4<f32>(accum.rgb * shadow_scale, accum.a);
   }
 
-  // Drain per-pixel OIT linked list (up to 16 fragments), sort back-to-front by inv_w ascending
+  // Drain per-pixel OIT linked list (up to 16 fragments). Prepending via atomicExchange
+  // visits nodes newest -> oldest; record each node's monotonic allocation index (head)
+  // so equal-depth fragments resolve in original submission order (oldest -> newest).
   var head: u32 = 0xffffffffu;
   if (pidx < arrayLength(&oit_heads)) {
     head = atomicExchange(&oit_heads[pidx], 0xffffffffu);
   }
   var frags: array<DcOitNode, 16>;
+  var frag_ids: array<u32, 16>;
   var count: u32 = 0u;
   while (head != 0xffffffffu && count < 16u) {
     let n = oit_nodes[head];
     frags[count] = n;
+    frag_ids[count] = head;
     count = count + 1u;
     head = n.next;
   }
 
-  // Insertion sort ascending by inv_w (smaller inv_w = farther, larger inv_w = nearer)
+  // Insertion sort back-to-front by (depth ascending, node_idx ascending):
+  // smaller depth = farther (blended first); equal-depth ties preserve painter's
+  // submission order (smaller node_idx = older blended first, newest blended on top).
   for (var i: u32 = 1u; i < count; i = i + 1u) {
     let key = frags[i];
+    let key_id = frag_ids[i];
     let key_z = bitcast<f32>(key.depth_bits);
     var j: u32 = i;
-    while (j > 0u && bitcast<f32>(frags[j - 1u].depth_bits) > key_z) {
-      frags[j] = frags[j - 1u];
-      j = j - 1u;
+    while (j > 0u) {
+      let prev_z = bitcast<f32>(frags[j - 1u].depth_bits);
+      if (prev_z > key_z || (prev_z == key_z && frag_ids[j - 1u] > key_id)) {
+        frags[j] = frags[j - 1u];
+        frag_ids[j] = frag_ids[j - 1u];
+        j = j - 1u;
+      } else {
+        break;
+      }
     }
     frags[j] = key;
+    frag_ids[j] = key_id;
   }
 
   for (var k: u32 = 0u; k < count; k = k + 1u) {

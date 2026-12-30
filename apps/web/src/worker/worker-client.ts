@@ -862,6 +862,21 @@ export class EmulatorWorkerClient {
     this.post({ type: "dc-swap-disc", name, pinnedKey });
   }
 
+  mountDcGdiBundle(
+    gdiName: string,
+    gdiText: string,
+    tracks: ReadonlyArray<{ readonly name: string; readonly file: File }>,
+    swap = false,
+  ): void {
+    this.post({
+      type: "mount-dc-gdi",
+      gdiName,
+      gdiText,
+      tracks: tracks.map((t) => ({ name: t.name, file: t.file })),
+      swap,
+    });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }

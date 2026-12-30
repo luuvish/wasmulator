@@ -2274,6 +2274,8 @@ export class MockCore implements CoreInstance {
   private dcTriggerL = 0;
   private dcTriggerR = 0;
   private dcDiscSwapCount = 0;
+  private readonly dcGdiTracks = new Map<string, Uint8Array>();
+  private dcGdiManifestText: string | null = null;
   private readonly dcFogTable = createDefaultDcPvr2FogTable();
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
@@ -3140,6 +3142,42 @@ export class MockCore implements CoreInstance {
 
   getDcDiscSwapCount(): number {
     return this.dcDiscSwapCount;
+  }
+
+  mountDcGdiTrack(name: string, bytes: Uint8Array): boolean {
+    if (this.descriptor.slug !== "dc") return false;
+    this.dcGdiTracks.set(name, new Uint8Array(bytes));
+    return true;
+  }
+
+  loadDcGdiManifest(gdiText: string): boolean {
+    if (this.descriptor.slug !== "dc") return false;
+    this.dcGdiManifestText = gdiText;
+    const encoded = new TextEncoder().encode(gdiText);
+    let totalBytes = encoded.byteLength;
+    for (const track of this.dcGdiTracks.values()) {
+      totalBytes += track.byteLength;
+    }
+    this.mediaSlots.set(DC_MEDIA_SLOT.DISC, {
+      name: "disc.gdi",
+      bytes: encoded,
+      writable: false,
+      dirty: false,
+    });
+    let hash = 0x811c9dc5 ^ this.dcGdiTracks.size ^ totalBytes;
+    for (let i = 0; i < Math.min(encoded.byteLength, 4096); i++) {
+      hash = Math.imul(hash ^ encoded[i]!, 0x01000193) >>> 0;
+      this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ encoded[i]!) & 0xff;
+    }
+    this.mediaColorSeed = hash & 0x3f;
+    return true;
+  }
+
+  getDcGdiState(): { readonly manifest: string | null; readonly trackNames: string[] } {
+    return {
+      manifest: this.dcGdiManifestText,
+      trackNames: Array.from(this.dcGdiTracks.keys()),
+    };
   }
 
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
@@ -6630,11 +6668,12 @@ export class MockCore implements CoreInstance {
       ];
       const out = new Uint8Array(pts.length * DC_PVR2_VERTEX_STRIDE_BYTES);
       const f = new Float32Array(out.buffer);
+      const zNorm = invW / (invW + 1.0);
       for (let i = 0; i < pts.length; i++) {
         const o = i * 16;
         f[o] = pts[i]![0];
         f[o + 1] = pts[i]![1];
-        f[o + 2] = invW;
+        f[o + 2] = zNorm;
         f[o + 3] = invW;
         f[o + 4] = base[0];
         f[o + 5] = base[1];

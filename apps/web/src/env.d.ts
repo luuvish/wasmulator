@@ -298,6 +298,7 @@ interface GPURenderPipelineDescriptor {
   };
   primitive?: {
     topology?: "point-list" | "line-list" | "line-strip" | "triangle-list" | "triangle-strip";
+    stripIndexFormat?: "uint16" | "uint32";
     frontFace?: "ccw" | "cw";
     cullMode?: "none" | "front" | "back";
   };
@@ -323,6 +324,7 @@ interface GPUCommandEncoder {
     };
   }): GPURenderPassEncoder;
   beginComputePass?(descriptor?: { label?: string }): GPUComputePassEncoder;
+  clearBuffer?(buffer: GPUBuffer, offset?: number, size?: number): void;
   copyBufferToBuffer?(
     source: GPUBuffer,
     sourceOffset: number,

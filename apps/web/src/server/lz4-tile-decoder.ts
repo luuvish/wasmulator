@@ -448,7 +448,9 @@ export class ServerVideoPresenter {
       );
     }
 
-    this.activeCodec = packet.codec;
+    if (packet.displayId === 0) {
+      this.activeCodec = packet.codec;
+    }
     switch (packet.codec) {
       case ServerVideoCodec.RawRgba:
       case ServerVideoCodec.RawDirtyTiles:

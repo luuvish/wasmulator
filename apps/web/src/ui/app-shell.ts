@@ -148,6 +148,10 @@ import { isOpfsLockError, OpfsLockManager } from "../storage/opfs-lock.js";
 import { OpfsStore, pc98CowOverlayKey, VirtualMemoryStickStore } from "../storage/opfs-store.js";
 import { createTransportBundle } from "../transport/transport.js";
 import {
+  matchGdiTrackFiles,
+  partitionDroppedMediaFiles,
+} from "../worker/dc-control.js";
+import {
   hasPc98TelemetryChanged,
   readPersistedPinnedFloppyOverride,
 } from "../worker/pc98-control.js";
@@ -178,6 +182,7 @@ import {
   buildDcVideoOptionsServerPatch,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
+  createInitialDcVmuSlotEntries,
   DC_CONFIG_STORAGE_KEY,
   DC_HLE_BIOS_BADGE,
   dcVmuFilename,
@@ -229,6 +234,7 @@ import {
   PSX_CONFIG_STORAGE_KEY,
   PSX_HLE_DEFAULT_BADGE,
   psxMemoryCardFilename,
+  resolveBatteryFlushFilename,
   resolveDcRuntimeConfig,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
@@ -249,8 +255,11 @@ import {
   shouldAllowPinningMediaFile,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
+  shouldLoadPerGameBatteryFileOnMediaMount,
   shouldResetAfterOpfsFirmwareAutoMount,
+  shouldRouteServerDisplay1ToVmuCanvas,
   shouldUpdatePrimaryMediaSession,
+  shouldUpdateServerHudRuntimeModeForDisplay,
   SMS_CONFIG_STORAGE_KEY,
   SMS_DIRECT_BOOT_DEFAULT_BADGE,
   smsBatterySaveFilename,
@@ -278,6 +287,7 @@ export {
   buildDcVideoOptionsServerPatch,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
+  createInitialDcVmuSlotEntries,
   DC_CONFIG_STORAGE_KEY,
   DC_HLE_BIOS_BADGE,
   dcVmuFilename,
@@ -329,6 +339,7 @@ export {
   PSX_CONFIG_STORAGE_KEY,
   PSX_HLE_DEFAULT_BADGE,
   psxMemoryCardFilename,
+  resolveBatteryFlushFilename,
   resolveDcRuntimeConfig,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
@@ -349,8 +360,11 @@ export {
   shouldAllowPinningMediaFile,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
+  shouldLoadPerGameBatteryFileOnMediaMount,
   shouldResetAfterOpfsFirmwareAutoMount,
+  shouldRouteServerDisplay1ToVmuCanvas,
   shouldUpdatePrimaryMediaSession,
+  shouldUpdateServerHudRuntimeModeForDisplay,
   SMS_CONFIG_STORAGE_KEY,
   SMS_DIRECT_BOOT_DEFAULT_BADGE,
   smsBatterySaveFilename,
@@ -1421,7 +1435,9 @@ export class WasmulatorApp {
 
     this.serverCore = new LocalServerCore({
       primaryCanvas: this.serverCanvasEl,
-      secondaryCanvas: this.vmuCanvasEl,
+      secondaryCanvas: shouldRouteServerDisplay1ToVmuCanvas(this.systemSlug)
+        ? this.vmuCanvasEl
+        : null,
       audioSink: {
         pushStereoFloat32: (samples) => this.audio.pushServerPcm(samples),
         getWatermark: () => this.audio.getServerWatermark(),
@@ -1433,6 +1449,7 @@ export class WasmulatorApp {
           this.serverConnecting = false;
           this.serverSystemLoaded = false;
           this.activeCore = this.serverCore;
+          this.syncServerCanvases();
           this.canvasEl.hidden = true;
           this.serverCanvasEl.hidden = false;
           this.emptyOverlayEl.hidden = true;
@@ -1474,9 +1491,11 @@ export class WasmulatorApp {
           this.handleServerFrameMeta(meta);
         },
         onVideoFrame: (pkt) => {
-          this.hudEl.update({
-            runtimeModeLabel: formatServerVideoTier(pkt.codec),
-          });
+          if (shouldUpdateServerHudRuntimeModeForDisplay(pkt.displayId)) {
+            this.hudEl.update({
+              runtimeModeLabel: formatServerVideoTier(pkt.codec),
+            });
+          }
         },
         onNotice: (message, severity) => {
           this.toast.show(message, severity);
@@ -1595,7 +1614,7 @@ export class WasmulatorApp {
         <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci" />
+      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -1682,9 +1701,9 @@ export class WasmulatorApp {
     });
 
     this.romFileInput.addEventListener("change", () => {
-      const file = this.romFileInput.files?.[0];
-      if (file) {
-        void this.handleDroppedOrSelectedFile(file);
+      const files = Array.from(this.romFileInput.files ?? []);
+      if (files.length > 0) {
+        void this.handleDroppedOrSelectedFiles(files);
       }
       this.romFileInput.value = "";
     });
@@ -2593,8 +2612,43 @@ export class WasmulatorApp {
       this.toast.show(`Dreamcast Port ${letter} Maple set to ${slot}.`, "info", 2000);
     });
     this.root.addEventListener("wmul:dc-disc-swap", (ev) => {
-      const { file } = (ev as CustomEvent<{ file: File }>).detail;
+      const detail = (ev as CustomEvent<{ file: File; files?: File[] }>).detail;
+      const files = detail.files && detail.files.length > 0 ? detail.files : [detail.file];
+      const selection = partitionDroppedMediaFiles(files);
+      if (selection?.kind === "dc-gdi-bundle") {
+        void this.handleDcGdiBundle(selection.gdiFile, selection.companionFiles, true);
+        return;
+      }
+      const file = detail.file;
       this.currentFile = file;
+      if (this.serverConnected && this.serverCore) {
+        this.syncServerCanvases();
+        void this.serverCore
+          .mountDragFile(DC_MEDIA_SLOT.DISC, file, "dc")
+          .then((mode) => {
+            this.serverSystemLoaded = true;
+            this.hasMountedMedia = true;
+            this.currentMediaName = file.name;
+            this.pacer.resetClock();
+            this.forwardServerConfig(buildDcServerConfigPayload(this.dcConfig));
+            this.syncVmuBezelVisibility();
+            this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
+            this.toast.show(
+              mode === "remote-chunks"
+                ? `Swapped Dreamcast disc '${file.name}' on Local Server via 64 KiB on-demand chunks.`
+                : `Swapped Dreamcast disc '${file.name}' on Local Server (${(file.size / 1024).toFixed(1)} KiB inline).`,
+              "info",
+              3200,
+            );
+          })
+          .catch((err) => {
+            this.toast.show(
+              `Local Server Dreamcast disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
+              "error",
+            );
+          });
+        return;
+      }
       this.workerClient?.swapDcDiscFile(file);
     });
     this.root.addEventListener("wmul:x68k-cow-flush", async () => {
@@ -3111,6 +3165,10 @@ export class WasmulatorApp {
       this.systemSlug === "n64" &&
       slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
       slotId <= N64_MEDIA_SLOT.MEMPAK4;
+    const isDcVmu =
+      this.systemSlug === "dc" &&
+      slotId >= DC_MEDIA_SLOT.VMU_A1 &&
+      slotId <= DC_MEDIA_SLOT.VMU_D1;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     if (isX68kHdd) {
@@ -3143,7 +3201,7 @@ export class WasmulatorApp {
         (slotId === PCE_MEDIA_SLOT.HUCARD || slotId === PCE_MEDIA_SLOT.CDROM_DISC))
     ) {
       await this.flushCtrl.flushNow("eject");
-    } else if (isN64Mempak || (slotInfo?.writable && slotInfo.dirty)) {
+    } else if (isN64Mempak || isDcVmu || (slotInfo?.writable && slotInfo.dirty)) {
       await this.flushSingleFloppySlot(slotId, "eject");
     }
     this.workerClient?.ejectMedia(slotId);
@@ -3381,6 +3439,7 @@ export class WasmulatorApp {
       this.serverSystemLoaded = false;
       this.systemSlug = slug;
       this.descriptor = createSystemDescriptor(slug);
+      this.syncServerCanvases();
       this.currentMediaName = null;
       this.hasMountedMedia = false;
       this.pacer.updateConfig({
@@ -3548,6 +3607,10 @@ export class WasmulatorApp {
       this.systemSlug === "n64" &&
       slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
       slotId <= N64_MEDIA_SLOT.MEMPAK4;
+    const isDcVmu =
+      this.systemSlug === "dc" &&
+      slotId >= DC_MEDIA_SLOT.VMU_A1 &&
+      slotId <= DC_MEDIA_SLOT.VMU_D1;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPsxMc =
       this.systemSlug === "psx" &&
@@ -3672,6 +3735,31 @@ export class WasmulatorApp {
       });
       this.toast.show(
         `Loaded N64 Controller Pak P${portIdx + 1} '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+        "info",
+      );
+      await this.refreshStoragePanel();
+      return;
+    }
+
+    if (isDcVmu) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const portIdx = slotId - DC_MEDIA_SLOT.VMU_A1;
+      const opfsKey = dcVmuFilename(portIdx);
+      const portLetter = ["A1", "B1", "C1", "D1"][portIdx] ?? "A1";
+      this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
+      if (!this.readOnlyConflict) {
+        await this.opfs.writeBytes("saves", opfsKey, bytes);
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: bytes.byteLength,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+      this.toast.show(
+        `Loaded Dreamcast VMU ${portLetter} '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
         "info",
       );
       await this.refreshStoragePanel();
@@ -3826,7 +3914,10 @@ export class WasmulatorApp {
     }
     this.toolbarEl.update({ mediaName: this.currentMediaName });
 
-    if (updatesPrimarySession || (isPceDisc && !this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD))) {
+    if (
+      shouldLoadPerGameBatteryFileOnMediaMount(this.systemSlug) &&
+      (updatesPrimarySession || (isPceDisc && !this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD)))
+    ) {
       const savedBattery =
         this.systemSlug === "snes"
           ? ((await this.opfs.readBytes("saves", snesBatterySaveFilename(this.currentMediaKey))) ??
@@ -3936,8 +4027,99 @@ export class WasmulatorApp {
     await this.refreshStoragePanel();
   }
 
+  private async handleDroppedOrSelectedFiles(files: readonly File[]): Promise<void> {
+    const selection = partitionDroppedMediaFiles(files);
+    if (!selection) return;
+    if (selection.kind === "dc-gdi-bundle") {
+      await this.handleDcGdiBundle(selection.gdiFile, selection.companionFiles, false);
+      return;
+    }
+    await this.handleDroppedOrSelectedFile(selection.file);
+  }
+
+  private async handleDcGdiBundle(
+    gdiFile: File,
+    companionFiles: readonly File[],
+    swap: boolean,
+  ): Promise<void> {
+    if (this.systemSlug !== "dc") {
+      await this.switchSystem("dc");
+      if ((this.systemSlug as SystemSlug) !== "dc") {
+        return;
+      }
+    } else {
+      await this.systemInitBarrier.promise;
+    }
+
+    const gdiText = await gdiFile.text();
+    const matchRes = matchGdiTrackFiles(gdiText, companionFiles);
+    if (matchRes.referencedTracks.length === 0) {
+      this.toast.show(
+        `'${gdiFile.name}' does not contain valid Dreamcast .gdi track entries.`,
+        "warn",
+        5000,
+      );
+      return;
+    }
+    if (matchRes.missing.length > 0) {
+      this.toast.show(
+        `Multi-track .gdi '${gdiFile.name}' is missing companion track file(s): ${matchRes.missing.join(", ")}. Select or drop the .gdi together with all companion .bin/.raw tracks.`,
+        "warn",
+        6500,
+      );
+      return;
+    }
+
+    if (this.serverConnected && this.serverCore) {
+      this.toast.show(
+        `Multi-track .gdi '${gdiFile.name}' requires companion track files on disk in Local Server mode — boot it from the Local Server Library (--roms-dir) or drop a single-file .chd/.cdi.`,
+        "warn",
+        6500,
+      );
+      return;
+    }
+
+    const totalSize =
+      gdiFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
+    if (!swap) {
+      await this.flushCtrl.flushNow("eject");
+      this.locks.release(this.currentMediaKey);
+      this.currentMediaKey = `dc-${gdiFile.name}`;
+      await this.acquireSaveLock(this.currentMediaKey);
+    }
+    this.currentFile = gdiFile;
+    this.mountedSlots.set(DC_MEDIA_SLOT.DISC, {
+      slotId: DC_MEDIA_SLOT.DISC,
+      name: gdiFile.name,
+      sizeBytes: totalSize,
+      writable: false,
+      dirty: false,
+      opfsKey: `dc-dsk-${gdiFile.name}`,
+    });
+    this.hasMountedMedia = true;
+    this.currentMediaName = gdiFile.name;
+    this.pacer.resetClock();
+    this.syncEmptyStateOverlay();
+    this.syncVmuBezelVisibility();
+    if (this.running) {
+      void this.audio.resume();
+    }
+    this.toolbarEl.update({ mediaName: gdiFile.name });
+    this.workerClient?.mountDcGdiBundle(
+      gdiFile.name,
+      gdiText,
+      matchRes.matched.map((m) => ({ name: m.trackName, file: m.file })),
+      swap,
+    );
+    await this.refreshStoragePanel();
+  }
+
   private async handleDroppedOrSelectedFile(file: File): Promise<void> {
     const lower = file.name.toLowerCase();
+    if (lower.endsWith(".gdi")) {
+      await this.handleDcGdiBundle(file, [], false);
+      return;
+    }
     if (lower.endsWith(".wshader.json")) {
       this.applyCustomShaderJson(file.name, await file.text());
       return;
@@ -4015,11 +4197,18 @@ export class WasmulatorApp {
     );
     if (this.serverConnected && this.serverCore) {
       try {
+        this.syncServerCanvases();
         const mode = await this.serverCore.mountDragFile(targetSlot, file, this.systemSlug);
         this.serverSystemLoaded = true;
         this.hasMountedMedia = true;
         this.currentMediaName = file.name;
         this.pacer.resetClock();
+        if (this.systemSlug === "n64") {
+          this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
+        } else if (this.systemSlug === "dc") {
+          this.forwardServerConfig(buildDcServerConfigPayload(this.dcConfig));
+          this.syncVmuBezelVisibility();
+        }
         this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
         this.toast.show(
           mode === "remote-chunks"
@@ -4139,22 +4328,20 @@ export class WasmulatorApp {
   private async performBatteryFlush(reason: FlushReason): Promise<void> {
     if (!this.workerClient || this.readOnlyConflict) return;
     const bytes = await this.workerClient.flushBattery(reason);
+    let flushedDcVmuA1 = false;
     if (bytes) {
-      const saveKey =
-        this.systemSlug === "snes"
-          ? snesBatterySaveFilename(this.currentMediaKey)
-          : this.systemSlug === "gb"
-            ? gbBatterySaveFilename(this.currentMediaKey)
-            : this.systemSlug === "pce"
-              ? pceBramSaveFilename(this.currentMediaKey)
-              : this.systemSlug === "md"
-                ? mdBatterySaveFilename(this.currentMediaKey)
-                : this.systemSlug === "sms"
-                  ? smsBatterySaveFilename(this.currentMediaKey)
-                  : `${this.currentMediaKey}.sav`;
+      const saveKey = resolveBatteryFlushFilename(this.systemSlug, this.currentMediaKey);
       try {
         await this.opfs.writeBytes("saves", saveKey, bytes);
-        if (this.systemSlug === "snes") {
+        if (this.systemSlug === "dc") {
+          flushedDcVmuA1 = true;
+          const vmuA1 = this.mountedSlots.get(DC_MEDIA_SLOT.VMU_A1);
+          if (vmuA1) {
+            vmuA1.dirty = false;
+            vmuA1.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(DC_MEDIA_SLOT.VMU_A1);
+        } else if (this.systemSlug === "snes") {
           const sramInfo = this.mountedSlots.get(SNES_MEDIA_SLOT.SRAM);
           if (sramInfo) {
             sramInfo.dirty = false;
@@ -4245,6 +4432,7 @@ export class WasmulatorApp {
         !(this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.SAVE) &&
+        !(this.systemSlug === "dc" && flushedDcVmuA1 && slotId === DC_MEDIA_SLOT.VMU_A1) &&
         !(this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) &&
         !(this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0),
     );
@@ -4566,21 +4754,26 @@ export class WasmulatorApp {
       this.rebuildVirtualPad();
     } else if (descriptor.slug === "dc") {
       this.workerClient?.setDcConfig(this.dcConfig);
+      const persistedSizes = new Map<number, number>();
       for (let p = 0; p < 4; p++) {
         const slotId = DC_MEDIA_SLOT.VMU_A1 + p;
         const opfsKey = dcVmuFilename(p);
         const savedVmu = await this.opfs.readBytes("saves", opfsKey);
         if (savedVmu) {
           this.workerClient?.mountMediaBytes(slotId, opfsKey, savedVmu, true);
-          this.mountedSlots.set(slotId, {
-            slotId,
-            name: opfsKey,
-            sizeBytes: savedVmu.byteLength,
-            writable: true,
-            dirty: false,
-            opfsKey,
-          });
+          persistedSizes.set(slotId, savedVmu.byteLength);
         }
+      }
+      // Register ALL 4 VMU slots (A1..D1) at boot so first-boot writes to ports B-D flush to OPFS.
+      for (const entry of createInitialDcVmuSlotEntries(persistedSizes)) {
+        this.mountedSlots.set(entry.slotId, {
+          slotId: entry.slotId,
+          name: entry.name,
+          sizeBytes: entry.sizeBytes,
+          writable: true,
+          dirty: false,
+          opfsKey: entry.opfsKey,
+        });
       }
       this.syncVmuBezelVisibility();
       this.rebuildVirtualPad();
@@ -4716,6 +4909,7 @@ export class WasmulatorApp {
       dcConfig: this.dcConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
+    this.syncServerCanvases();
     this.syncVmuBezelVisibility();
     this.cheatPanelEl.setSystemSlug(descriptor.slug);
     this.refreshInputPanel();
@@ -4841,6 +5035,13 @@ export class WasmulatorApp {
       opl4WavebankLoaded: this.opl4WavebankLoaded,
       ms0Snapshot,
     });
+  }
+
+  private syncServerCanvases(slug: SystemSlug = this.systemSlug): void {
+    this.serverCore?.attachCanvases(
+      this.serverCanvasEl,
+      shouldRouteServerDisplay1ToVmuCanvas(slug) ? this.vmuCanvasEl : null,
+    );
   }
 
   private syncVmuBezelVisibility(): void {
@@ -5211,10 +5412,12 @@ export class WasmulatorApp {
       (systemHint && systemHint.length > 0 ? (systemHint as SystemSlug) : null) ??
       this.systemSlug;
     try {
+      this.syncServerCanvases(detected);
       const desc = await this.serverCore.loadLocalServerFile(detected, relPath);
       this.serverSystemLoaded = true;
       this.systemSlug = desc.slug;
       this.descriptor = desc;
+      this.syncServerCanvases(desc.slug);
       this.hasMountedMedia = true;
       this.currentMediaName = relPath.split("/").pop() || relPath;
       this.pacer.updateConfig({
@@ -5338,9 +5541,9 @@ export class WasmulatorApp {
       ev.preventDefault();
       dragDepth = 0;
       this.dropOverlayEl.hidden = true;
-      const file = ev.dataTransfer?.files?.[0];
-      if (file) {
-        void this.handleDroppedOrSelectedFile(file);
+      const files = Array.from(ev.dataTransfer?.files ?? []);
+      if (files.length > 0) {
+        void this.handleDroppedOrSelectedFiles(files);
       }
     };
     this.root.addEventListener("dragenter", onEnter);

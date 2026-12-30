@@ -89,10 +89,15 @@ import {
   type ServerWebSocketLike,
 } from "../src/server/local-server-core.js";
 import {
+  ServerVideoPresenter,
+  type ServerCanvasLike,
+} from "../src/server/lz4-tile-decoder.js";
+import {
   decodeServerMessage,
   encodeAuthOk,
   encodeControlResp,
   ServerMsgType,
+  ServerVideoCodec,
 } from "../src/server/protocol.js";
 import { MemoryBlockDevice, WorkerBlockStorageBridge } from "../src/storage/block-storage.js";
 import { getDcFirmwareSlotHint, validateDcFirmwareBytes } from "../src/storage/opfs-store.js";
@@ -104,16 +109,26 @@ import {
 import {
   buildDcServerConfigPayload,
   buildDcVideoOptionsServerPatch,
+  createInitialDcVmuSlotEntries,
   DC_CONFIG_STORAGE_KEY,
   dcVmuFilename,
+  resolveBatteryFlushFilename,
   resolveDcRuntimeConfig,
   shouldKeepActiveSystemForSharedOpticalMedia,
+  shouldLoadPerGameBatteryFileOnMediaMount,
+  shouldRouteServerDisplay1ToVmuCanvas,
+  shouldUpdateServerHudRuntimeModeForDisplay,
 } from "../src/ui/shell-policy.js";
 import {
   DC_REWIND_STRIDE_DEFAULT,
   dispatchDcControlMessage,
   getDcRuntimeConfig,
+  matchGdiTrackFiles,
+  mountDcGdiBundle,
+  mountDcGdiBundleAsync,
   normalizeDcRuntimeConfig,
+  parseGdiTrackFilenames,
+  partitionDroppedMediaFiles,
   recommendedDcRewindStride,
   swapDcDiscBytes,
   swapDcDiscDevice,
@@ -834,4 +849,285 @@ test("Auxiliary 48x32 VMU LCD presentation policy & LocalServerCore forwards ALL
   assert.ok(storagePanelSrc.includes("dc-disc-swap-input"));
   assert.ok(inputMapperSrc.includes("dc-controls-card"));
   assert.ok(inputMapperSrc.includes("data-dc-maple-port"));
+});
+
+test("Local Server NDS vs DC secondaryCanvas routing (no NDS d1 regression) & d1 does not overwrite d0 runtimeModeLabel", () => {
+  // 1. Policy helpers
+  assert.equal(shouldRouteServerDisplay1ToVmuCanvas("nds"), false, "NDS must stack d1 on primary canvas, never route to VMU canvas");
+  assert.equal(shouldRouteServerDisplay1ToVmuCanvas("nes"), false);
+  assert.equal(shouldRouteServerDisplay1ToVmuCanvas("dc"), true, "Dreamcast routes d1 (48x32 VMU LCD) to dedicated VMU bezel canvas");
+
+  assert.equal(shouldUpdateServerHudRuntimeModeForDisplay(0), true, "Primary display d0 updates runtimeModeLabel");
+  assert.equal(shouldUpdateServerHudRuntimeModeForDisplay(1), false, "Secondary display d1 must NOT overwrite d0 runtimeModeLabel");
+
+  // 2. Live ServerVideoPresenter: NDS (secondaryCanvas=null) stacks d0+d1 onto primaryCanvas (256x384),
+  //    switching to DC (secondaryCanvas=vmuCanvas) routes d1 (48x32) exclusively to vmuCanvas!
+  let primaryBlits = 0;
+  let vmuBlits = 0;
+  const makeStubCanvas = (onBlit: () => void): ServerCanvasLike => ({
+    width: 1,
+    height: 1,
+    getContext() {
+      return {
+        imageSmoothingEnabled: true,
+        createImageData(w: number, h: number) {
+          return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) } as ImageData;
+        },
+        putImageData() {
+          onBlit();
+        },
+      };
+    },
+  });
+  const primaryCanvas = makeStubCanvas(() => primaryBlits++);
+  const vmuCanvas = makeStubCanvas(() => vmuBlits++);
+
+  const presenter = new ServerVideoPresenter({
+    primaryCanvas,
+    secondaryCanvas: shouldRouteServerDisplay1ToVmuCanvas("nds") ? vmuCanvas : null,
+  });
+
+  // NDS d0 (256x192) + d1 (256x192) -> stacked 256x384 on primaryCanvas, 0 blits on vmuCanvas!
+  presenter.presentPacket({
+    frameSeq: 1,
+    displayId: 0,
+    codec: ServerVideoCodec.RawRgba,
+    width: 256,
+    height: 192,
+    tileSize: 32,
+    tileCount: 0,
+    uncompressedLen: 256 * 192 * 4,
+    keyframe: true,
+    payload: new Uint8Array(256 * 192 * 4).fill(0x22),
+  });
+  presenter.presentPacket({
+    frameSeq: 1,
+    displayId: 1,
+    codec: ServerVideoCodec.RawRgba,
+    width: 256,
+    height: 192,
+    tileSize: 32,
+    tileCount: 0,
+    uncompressedLen: 256 * 192 * 4,
+    keyframe: true,
+    payload: new Uint8Array(256 * 192 * 4).fill(0x88),
+  });
+  assert.equal(primaryCanvas.width, 256);
+  assert.equal(primaryCanvas.height, 384, "NDS d1 bottom screen must stack cleanly onto primaryCanvas (192 + 192 = 384)");
+  assert.equal(vmuBlits, 0, "NDS d1 must never blit onto hidden vmuCanvas");
+
+  // Switch to DC: attach vmuCanvas, reset displays, present d0 (640x480) + d1 (48x32)
+  presenter.reset();
+  presenter.attachCanvases(primaryCanvas, shouldRouteServerDisplay1ToVmuCanvas("dc") ? vmuCanvas : null);
+  presenter.presentPacket({
+    frameSeq: 2,
+    displayId: 0,
+    codec: ServerVideoCodec.Lz4DirtyTiles,
+    width: 640,
+    height: 480,
+    tileSize: 32,
+    tileCount: 0,
+    uncompressedLen: 0,
+    keyframe: true,
+    payload: new Uint8Array(0),
+  });
+  presenter.presentPacket({
+    frameSeq: 2,
+    displayId: 1,
+    codec: ServerVideoCodec.RawRgba,
+    width: 48,
+    height: 32,
+    tileSize: 32,
+    tileCount: 0,
+    uncompressedLen: 48 * 32 * 4,
+    keyframe: true,
+    payload: new Uint8Array(48 * 32 * 4).fill(0xaa),
+  });
+  assert.equal(primaryCanvas.width, 640);
+  assert.equal(primaryCanvas.height, 480, "DC d0 stays 640x480 on primaryCanvas");
+  assert.equal(vmuCanvas.width, 48);
+  assert.equal(vmuCanvas.height, 32, "DC d1 routes 48x32 VMU LCD to vmuCanvas");
+  assert.ok(vmuBlits >= 1);
+  assert.equal(
+    presenter.getStats().activeCodec,
+    ServerVideoCodec.Lz4DirtyTiles,
+    "d1 RawRgba packet must NOT overwrite d0 activeCodec",
+  );
+  presenter.dispose();
+
+  // 3. AppShell wiring checks: conditional secondaryCanvas, d1 HUD guard, already-on-dc server drag-drop
+  //    config+VMU sync, and wmul:dc-disc-swap Local Server forwarding
+  const appShellSrc = readFileSync(resolve(process.cwd(), "src/ui/app-shell.ts"), "utf8");
+  assert.ok(appShellSrc.includes("shouldRouteServerDisplay1ToVmuCanvas"));
+  assert.ok(appShellSrc.includes("shouldUpdateServerHudRuntimeModeForDisplay(pkt.displayId)"));
+  assert.ok(!appShellSrc.includes("secondaryCanvas: this.vmuCanvasEl,"), "secondaryCanvas must NOT be unconditionally bound to vmuCanvasEl");
+  const discSwapStart = appShellSrc.indexOf('addEventListener("wmul:dc-disc-swap"');
+  const discSwapSlice = appShellSrc.slice(discSwapStart, discSwapStart + 1400);
+  assert.ok(
+    discSwapSlice.includes("this.serverConnected && this.serverCore") &&
+      discSwapSlice.includes("mountDragFile(DC_MEDIA_SLOT.DISC"),
+    "wmul:dc-disc-swap must forward to Local Server when connected",
+  );
+});
+
+test("OPFS Dreamcast VMU persistence: dc-vmu-a1..d1.vmu consistency (zero .sav split-brain) & first-boot VMU_B1..D1 flush", () => {
+  // 1. Shell policy eliminates ${currentMediaKey}.sav split-brain & registers all 4 VMUs at boot
+  assert.equal(resolveBatteryFlushFilename("dc", "dc-demo.gdi"), "dc-vmu-a1.vmu");
+  assert.equal(resolveBatteryFlushFilename("snes", "snes-rom"), "snes-rom.srm");
+  assert.equal(resolveBatteryFlushFilename("nes", "nes-rom"), "nes-rom.sav");
+  assert.equal(shouldLoadPerGameBatteryFileOnMediaMount("dc"), false);
+  assert.equal(shouldLoadPerGameBatteryFileOnMediaMount("nes"), true);
+
+  const initialSlots = createInitialDcVmuSlotEntries(new Map([[DC_MEDIA_SLOT.VMU_A1, 131072]]));
+  assert.equal(initialSlots.length, 4);
+  assert.deepEqual(
+    initialSlots.map((s) => ({ slotId: s.slotId, opfsKey: s.opfsKey, writable: s.writable, sizeBytes: s.sizeBytes })),
+    [
+      { slotId: DC_MEDIA_SLOT.VMU_A1, opfsKey: "dc-vmu-a1.vmu", writable: true, sizeBytes: DC_VMU_SIZE_BYTES },
+      { slotId: DC_MEDIA_SLOT.VMU_B1, opfsKey: "dc-vmu-b1.vmu", writable: true, sizeBytes: DC_VMU_SIZE_BYTES },
+      { slotId: DC_MEDIA_SLOT.VMU_C1, opfsKey: "dc-vmu-c1.vmu", writable: true, sizeBytes: DC_VMU_SIZE_BYTES },
+      { slotId: DC_MEDIA_SLOT.VMU_D1, opfsKey: "dc-vmu-d1.vmu", writable: true, sizeBytes: DC_VMU_SIZE_BYTES },
+    ],
+  );
+
+  // 2. WasmHybridCore("dc") first-boot test with ZERO prior mountMedia calls on VMU_A1..D1:
+  //    writes to VMU_B1..D1 MUST be reported by consumeDirtyMediaSlots() and exported cleanly!
+  let dirtyFlag = false;
+  const vmuImages = new Map<number, Uint8Array>([
+    [DC_MEDIA_SLOT.VMU_A1, new Uint8Array(DC_VMU_SIZE_BYTES).fill(0xa1)],
+    [DC_MEDIA_SLOT.VMU_B1, new Uint8Array(DC_VMU_SIZE_BYTES).fill(0xb1)],
+    [DC_MEDIA_SLOT.VMU_C1, new Uint8Array(DC_VMU_SIZE_BYTES).fill(0xc1)],
+    [DC_MEDIA_SLOT.VMU_D1, new Uint8Array(DC_VMU_SIZE_BYTES).fill(0xd1)],
+  ]);
+  const memory = new WebAssembly.Memory({ initial: 32 });
+  const bridge = makeBaseDcBridge({
+    persistent_dirty: () => dirtyFlag,
+    flush_persistent_storage: () => {
+      dirtyFlag = false;
+    },
+    export_media: (slotId: number) => new Uint8Array(vmuImages.get(slotId) ?? new Uint8Array(0)),
+  });
+
+  const hybrid = new WasmHybridCore("dc", memory, bridge);
+  assert.deepEqual(hybrid.consumeDirtyMediaSlots(), [], "Clean boot reports no dirty slots");
+
+  // Simulate first-boot guest write to Port B VMU (without any prior OPFS file existing!)
+  vmuImages.get(DC_MEDIA_SLOT.VMU_B1)![0] = 0x55;
+  dirtyFlag = true;
+  const dirtySlots = hybrid.consumeDirtyMediaSlots();
+  assert.deepEqual(
+    dirtySlots,
+    [DC_MEDIA_SLOT.VMU_A1, DC_MEDIA_SLOT.VMU_B1, DC_MEDIA_SLOT.VMU_C1, DC_MEDIA_SLOT.VMU_D1],
+    "First-boot Dreamcast dirty flush must include VMU_A1..VMU_D1",
+  );
+  assert.equal(hybrid.consumeBatteryDirty(), true);
+  assert.equal(hybrid.getBatteryRam()?.[0], 0xa1);
+  assert.equal(hybrid.getMediaBytes(DC_MEDIA_SLOT.VMU_B1)?.[0], 0x55);
+  assert.equal(hybrid.getMediaBytes(DC_MEDIA_SLOT.VMU_C1)?.[0], 0xc1);
+  assert.equal(hybrid.getMediaBytes(DC_MEDIA_SLOT.VMU_D1)?.[0], 0xd1);
+  hybrid.dispose();
+});
+
+test("Multi-file .gdi drop-in wiring: parser, track matching, WasmHybridCore feature detection, MockCore & UI inputs", async () => {
+  const sampleGdi = [
+    "3",
+    "1 0 4 2352 track01.bin 0",
+    "2 450 0 2352 track02.raw 0",
+    '3 45000 4 2352 "track 03.bin" 0',
+  ].join("\r\n");
+
+  // 1. Manifest track filename parsing (unquoted, .raw, quoted with spaces)
+  assert.deepEqual(parseGdiTrackFilenames(sampleGdi), [
+    "track01.bin",
+    "track02.raw",
+    "track 03.bin",
+  ]);
+
+  // 2. Partitioning dropped files & matching (exact + case-insensitive basename + missing detection)
+  const makeFakeFile = (name: string, fill: number) => ({
+    name,
+    size: 16,
+    async arrayBuffer() {
+      return new Uint8Array(16).fill(fill).buffer;
+    },
+  });
+  const gdiEntry = makeFakeFile("game.gdi", 0);
+  const t1 = makeFakeFile("TRACK01.BIN", 0x11);
+  const t2 = makeFakeFile("track02.raw", 0x22);
+  const t3 = makeFakeFile("track 03.bin", 0x33);
+
+  const selection = partitionDroppedMediaFiles([t1, gdiEntry, t2, t3]);
+  assert.equal(selection?.kind, "dc-gdi-bundle");
+  if (selection?.kind === "dc-gdi-bundle") {
+    assert.equal(selection.gdiFile.name, "game.gdi");
+    assert.equal(selection.companionFiles.length, 3);
+    const matchedAll = matchGdiTrackFiles(sampleGdi, selection.companionFiles);
+    assert.deepEqual(matchedAll.missing, []);
+    assert.deepEqual(
+      matchedAll.matched.map((m) => m.trackName),
+      ["track01.bin", "track02.raw", "track 03.bin"],
+    );
+  }
+  const missingRes = matchGdiTrackFiles(sampleGdi, [t1]);
+  assert.deepEqual(missingRes.missing, ["track02.raw", "track 03.bin"]);
+
+  // 3. WasmHybridCore("dc") WITH mount_gdi_track + load_gdi_manifest calls them in exact order
+  const wasmCalls: Array<readonly unknown[]> = [];
+  const memory = new WebAssembly.Memory({ initial: 32 });
+  const bridgeWithGdi = makeBaseDcBridge({
+    mount_gdi_track: (name: string, bytes: Uint8Array) =>
+      wasmCalls.push(["mount_gdi_track", name, bytes.byteLength, bytes[0]]),
+    load_gdi_manifest: (gdiText: string) =>
+      wasmCalls.push(["load_gdi_manifest", gdiText.includes("track01.bin")]),
+  });
+  const hybridWithGdi = new WasmHybridCore("dc", memory, bridgeWithGdi);
+  const asyncRes = await mountDcGdiBundleAsync(hybridWithGdi, "game.gdi", sampleGdi, [
+    { name: "track01.bin", file: t1 },
+    { name: "track02.raw", file: t2 },
+    { name: "track 03.bin", file: t3 },
+  ]);
+  assert.equal(asyncRes.ok, true);
+  assert.equal(asyncRes.supported, true);
+  assert.equal(asyncRes.tracksMounted, 3);
+  assert.deepEqual(wasmCalls, [
+    ["mount_gdi_track", "track01.bin", 16, 0x11],
+    ["mount_gdi_track", "track02.raw", 16, 0x22],
+    ["mount_gdi_track", "track 03.bin", 16, 0x33],
+    ["load_gdi_manifest", true],
+  ]);
+  hybridWithGdi.dispose();
+
+  // 4. Feature-detection safety: WasmHybridCore("dc") WITHOUT mount_gdi_track / load_gdi_manifest
+  //    (pre-rebuild WASM) returns { ok: false, supported: false } cleanly without throwing!
+  const hybridLegacy = new WasmHybridCore("dc", memory, makeBaseDcBridge());
+  const legacyRes = mountDcGdiBundle(hybridLegacy, "game.gdi", sampleGdi, [
+    { name: "track01.bin", bytes: new Uint8Array([1, 2, 3]) },
+  ]);
+  assert.equal(legacyRes.ok, false);
+  assert.equal(legacyRes.supported, false);
+  hybridLegacy.dispose();
+
+  // 5. MockCore("dc") supports multi-track .gdi drop-in end-to-end
+  const mockDc = new MockCore("dc");
+  const mockRes = mountDcGdiBundle(mockDc, "game.gdi", sampleGdi, [
+    { name: "track01.bin", bytes: new Uint8Array(32).fill(1) },
+    { name: "track02.raw", bytes: new Uint8Array(32).fill(2) },
+  ]);
+  assert.equal(mockRes.ok, true);
+  assert.equal(mockRes.tracksMounted, 2);
+  assert.deepEqual(mockDc.getDcGdiState().trackNames, ["track01.bin", "track02.raw"]);
+  mockDc.dispose();
+
+  // 6. Verify AppShell, StoragePanel & Worker wire multi-file .gdi drop-in cleanly
+  const appShellSrc = readFileSync(resolve(process.cwd(), "src/ui/app-shell.ts"), "utf8");
+  const workerSrc = readFileSync(resolve(process.cwd(), "src/worker/emulator-worker.ts"), "utf8");
+  const storageSrc = readFileSync(
+    resolve(process.cwd(), "src/ui/components/wmul-storage-panel.ts"),
+    "utf8",
+  );
+  assert.ok(appShellSrc.includes('type="file" multiple hidden data-el="rom-input"'));
+  assert.ok(appShellSrc.includes("handleDcGdiBundle"));
+  assert.ok(appShellSrc.includes("mountDcGdiBundle("));
+  assert.ok(workerSrc.includes('case "mount-dc-gdi":'));
+  assert.ok(storageSrc.includes('type="file" multiple hidden accept=".gdi,.chd,.cdi,.elf,.bin,.raw" data-el="dc-disc-swap-input"'));
 });

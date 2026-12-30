@@ -315,3 +315,278 @@ export function swapDcDiscBytes(
     byteLength: bytes.byteLength,
   };
 }
+
+export interface DcGdiTrackMatch<T extends { readonly name: string }> {
+  readonly trackName: string;
+  readonly file: T;
+}
+
+export interface DcGdiMatchResult<T extends { readonly name: string }> {
+  readonly referencedTracks: string[];
+  readonly matched: DcGdiTrackMatch<T>[];
+  readonly missing: string[];
+}
+
+export type DroppedMediaSelection<T extends { readonly name: string }> =
+  | { readonly kind: "dc-gdi-bundle"; readonly gdiFile: T; readonly companionFiles: T[] }
+  | { readonly kind: "single"; readonly file: T };
+
+export interface DcGdiTrackSource {
+  readonly name: string;
+  readonly bytes?: Uint8Array;
+  readonly file?: { arrayBuffer(): Promise<ArrayBuffer> };
+}
+
+export interface DcGdiMountResult {
+  readonly ok: boolean;
+  readonly supported: boolean;
+  readonly gdiName: string;
+  readonly tracksMounted: number;
+  readonly totalBytes: number;
+  readonly error?: string;
+}
+
+function gdiBasename(pathLike: string): string {
+  const trimmed = pathLike.trim();
+  const parts = trimmed.split(/[/\\]/);
+  return parts[parts.length - 1] ?? trimmed;
+}
+
+/**
+ * Parses track filenames referenced in a Dreamcast `.gdi` manifest
+ * (`<track_num> <lba> <type> <sector_size> <filename|"quoted filename"> [offset]`).
+ */
+export function parseGdiTrackFilenames(gdiText: string): string[] {
+  const lines = gdiText
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return [];
+  const startIdx = /^\d+$/.test(lines[0]!) ? 1 : 0;
+  const tracks: string[] = [];
+  const lineRe = /^\d+\s+\d+\s+\d+\s+\d+\s+(?:"([^"]+)"|(\S+))(?:\s+\d+)?$/;
+  for (let i = startIdx; i < lines.length; i++) {
+    const match = lineRe.exec(lines[i]!);
+    if (!match) continue;
+    const rawName = (match[1] ?? match[2] ?? "").trim();
+    if (rawName.length > 0) {
+      tracks.push(rawName);
+    }
+  }
+  return tracks;
+}
+
+/**
+ * Matches companion `.bin`/`.raw` track files dropped/selected alongside a `.gdi` manifest,
+ * preferring exact filename match and falling back to case-insensitive basename match.
+ */
+export function matchGdiTrackFiles<T extends { readonly name: string }>(
+  gdiText: string,
+  companionFiles: readonly T[],
+): DcGdiMatchResult<T> {
+  const referencedTracks = parseGdiTrackFilenames(gdiText);
+  const byExact = new Map<string, T>();
+  const byLowerBase = new Map<string, T>();
+  for (const file of companionFiles) {
+    byExact.set(file.name, file);
+    const baseLower = gdiBasename(file.name).toLowerCase();
+    if (!byLowerBase.has(baseLower)) {
+      byLowerBase.set(baseLower, file);
+    }
+  }
+
+  const matched: DcGdiTrackMatch<T>[] = [];
+  const missing: string[] = [];
+  const seenTracks = new Set<string>();
+  for (const trackName of referencedTracks) {
+    if (seenTracks.has(trackName)) continue;
+    seenTracks.add(trackName);
+    const baseName = gdiBasename(trackName);
+    const found =
+      byExact.get(trackName) ??
+      byExact.get(baseName) ??
+      byLowerBase.get(baseName.toLowerCase());
+    if (found) {
+      matched.push({ trackName, file: found });
+    } else {
+      missing.push(trackName);
+    }
+  }
+
+  return { referencedTracks, matched, missing };
+}
+
+/**
+ * Classifies a 1-or-more file selection/drop: if any `.gdi` file is present, groups it with
+ * all companion track files into a Dreamcast multi-track `.gdi` bundle.
+ */
+export function partitionDroppedMediaFiles<T extends { readonly name: string }>(
+  files: readonly T[],
+): DroppedMediaSelection<T> | null {
+  if (files.length === 0) return null;
+  const gdiFile = files.find((f) => f.name.toLowerCase().endsWith(".gdi"));
+  if (gdiFile) {
+    return {
+      kind: "dc-gdi-bundle",
+      gdiFile,
+      companionFiles: files.filter((f) => f !== gdiFile),
+    };
+  }
+  return { kind: "single", file: files[0]! };
+}
+
+/**
+ * Synchronously mounts a multi-track `.gdi` bundle into `core` via feature-detected
+ * `mountDcGdiTrack` (`WasmulatorDc.mount_gdi_track`) + `loadDcGdiManifest` (`load_gdi_manifest`).
+ */
+export function mountDcGdiBundle(
+  core: CoreInstance,
+  gdiName: string,
+  gdiText: string,
+  tracks: ReadonlyArray<{ readonly name: string; readonly bytes: Uint8Array }>,
+): DcGdiMountResult {
+  if (
+    typeof core.mountDcGdiTrack !== "function" ||
+    typeof core.loadDcGdiManifest !== "function"
+  ) {
+    return {
+      ok: false,
+      supported: false,
+      gdiName,
+      tracksMounted: 0,
+      totalBytes: 0,
+      error:
+        "Active Dreamcast core does not expose multi-track .gdi methods (mount_gdi_track / load_gdi_manifest).",
+    };
+  }
+
+  let totalBytes = new TextEncoder().encode(gdiText).byteLength;
+  let tracksMounted = 0;
+  try {
+    for (const track of tracks) {
+      const mounted = core.mountDcGdiTrack(track.name, track.bytes);
+      if (!mounted) {
+        return {
+          ok: false,
+          supported: false,
+          gdiName,
+          tracksMounted,
+          totalBytes,
+          error:
+            "Loaded Dreamcast WASM binary does not export mount_gdi_track (rebuild with npm run build:wasm:dc).",
+        };
+      }
+      totalBytes += track.bytes.byteLength;
+      tracksMounted++;
+    }
+    const loaded = core.loadDcGdiManifest(gdiText);
+    if (!loaded) {
+      return {
+        ok: false,
+        supported: false,
+        gdiName,
+        tracksMounted,
+        totalBytes,
+        error:
+          "Loaded Dreamcast WASM binary does not export load_gdi_manifest (rebuild with npm run build:wasm:dc).",
+      };
+    }
+    return {
+      ok: true,
+      supported: true,
+      gdiName,
+      tracksMounted,
+      totalBytes,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      supported: true,
+      gdiName,
+      tracksMounted,
+      totalBytes,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Streams companion track `File`s one-by-one into `mountDcGdiTrack` before loading the `.gdi`
+ * manifest via `loadDcGdiManifest` so peak JS memory holds only one track buffer at a time.
+ */
+export async function mountDcGdiBundleAsync(
+  core: CoreInstance,
+  gdiName: string,
+  gdiText: string,
+  tracks: readonly DcGdiTrackSource[],
+): Promise<DcGdiMountResult> {
+  if (
+    typeof core.mountDcGdiTrack !== "function" ||
+    typeof core.loadDcGdiManifest !== "function"
+  ) {
+    return {
+      ok: false,
+      supported: false,
+      gdiName,
+      tracksMounted: 0,
+      totalBytes: 0,
+      error:
+        "Active Dreamcast core does not expose multi-track .gdi methods (mount_gdi_track / load_gdi_manifest).",
+    };
+  }
+
+  let totalBytes = new TextEncoder().encode(gdiText).byteLength;
+  let tracksMounted = 0;
+  try {
+    for (const track of tracks) {
+      const bytes = track.bytes
+        ? track.bytes
+        : track.file
+          ? new Uint8Array(await track.file.arrayBuffer())
+          : new Uint8Array(0);
+      const mounted = core.mountDcGdiTrack(track.name, bytes);
+      if (!mounted) {
+        return {
+          ok: false,
+          supported: false,
+          gdiName,
+          tracksMounted,
+          totalBytes,
+          error:
+            "Loaded Dreamcast WASM binary does not export mount_gdi_track (rebuild with npm run build:wasm:dc).",
+        };
+      }
+      totalBytes += bytes.byteLength;
+      tracksMounted++;
+    }
+    const loaded = core.loadDcGdiManifest(gdiText);
+    if (!loaded) {
+      return {
+        ok: false,
+        supported: false,
+        gdiName,
+        tracksMounted,
+        totalBytes,
+        error:
+          "Loaded Dreamcast WASM binary does not export load_gdi_manifest (rebuild with npm run build:wasm:dc).",
+      };
+    }
+    return {
+      ok: true,
+      supported: true,
+      gdiName,
+      tracksMounted,
+      totalBytes,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      supported: true,
+      gdiName,
+      tracksMounted,
+      totalBytes,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

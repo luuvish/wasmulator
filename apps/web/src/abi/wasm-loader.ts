@@ -313,6 +313,8 @@ export interface WasmBridgeMachineInstance {
   set_controller_mode?(mode: string): void;
   swap_disc?(bytes: Uint8Array, writable?: boolean): void;
   swap_host_disc?(handle: number, byteLen: number): void;
+  mount_gdi_track?(name: string, bytes: Uint8Array): void;
+  load_gdi_manifest?(gdiText: string): void;
   poll_utility_dialog_json?(): string;
   respond_utility_dialog_json?(json: string): void;
   mount_host_media?(slotId: number, handle: number, byteLen: number, writable: boolean): void;
@@ -664,6 +666,14 @@ export class WasmHybridCore implements CoreInstance {
     this.descriptor = normalizeRustDescriptor(slug, bridge.descriptor_json());
     this.rewindEnabled = this.descriptor.supportsSaveState;
     this.rewindStride = Math.max(1, this.descriptor.defaultRewindStride);
+    if (slug === "dc") {
+      // Register all 4 formatted 128 KiB VMUs (A1..D1) at boot so first-boot writes
+      // to ports B-D are reported by consumeDirtyMediaSlots() and flushed to OPFS.
+      this.activeWritableSlotIds.add(DC_MEDIA_SLOT.VMU_A1);
+      this.activeWritableSlotIds.add(DC_MEDIA_SLOT.VMU_B1);
+      this.activeWritableSlotIds.add(DC_MEDIA_SLOT.VMU_C1);
+      this.activeWritableSlotIds.add(DC_MEDIA_SLOT.VMU_D1);
+    }
     if (slug === "gba" && typeof bridge.video_options_json === "function") {
       try {
         const parsed = JSON.parse(bridge.video_options_json()) as {
@@ -2008,6 +2018,25 @@ export class WasmHybridCore implements CoreInstance {
     return this.mountHostMedia(DC_MEDIA_SLOT.DISC, name, handle, totalSize, false);
   }
 
+  mountDcGdiTrack(name: string, bytes: Uint8Array): boolean {
+    if (typeof this.bridge.mount_gdi_track !== "function") {
+      return false;
+    }
+    this.bridge.mount_gdi_track(name, bytes);
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
+  loadDcGdiManifest(gdiText: string): boolean {
+    if (typeof this.bridge.load_gdi_manifest !== "function") {
+      return false;
+    }
+    this.bridge.load_gdi_manifest(gdiText);
+    this.rewindBufferedFrames = 0;
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -2448,6 +2477,7 @@ export class WasmHybridCore implements CoreInstance {
       this.refreshLinearMemoryViews(false);
     } else if (this.descriptor.slug === "dc" && bytes.byteLength > 0) {
       this.bridge.mount_media(DC_MEDIA_SLOT.VMU_A1, bytes, true);
+      this.activeWritableSlotIds.add(DC_MEDIA_SLOT.VMU_A1);
       this.mountedWritableSlots.set(DC_MEDIA_SLOT.VMU_A1, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
     }
