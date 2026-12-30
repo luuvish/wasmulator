@@ -3,10 +3,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust 1.97+](https://img.shields.io/badge/Rust-1.97%2B-orange.svg?logo=rust&logoColor=white)](Cargo.toml)
 [![WASM simd128](https://img.shields.io/badge/WASM-simd128-654FF0.svg?logo=webassembly&logoColor=white)](apps/web/package.json)
-[![Systems: 14 Ready / 35 Planned](https://img.shields.io/badge/Systems-14%20Ready%20%2F%2035%20Planned-brightgreen.svg)](#supported-systems)
+[![Systems: 15 Ready / 35 Planned](https://img.shields.io/badge/Systems-15%20Ready%20%2F%2035%20Planned-brightgreen.svg)](#supported-systems)
 [![Clean-Room](https://img.shields.io/badge/Policy-Clean--Room-0f766e.svg)](docs/compliance/clean-room.md)
 
-**Clean-room, MIT-licensed, performance-first multi-system emulation platform in Rust.** Run 14 classic consoles, handhelds, and computers in the browser via `wasm32 + simd128`, natively in your terminal, or at 64-bit native speed via the optional Local Native Server.
+**Clean-room, MIT-licensed, performance-first multi-system emulation platform in Rust.** Run 15 classic consoles, handhelds, and computers in the browser via `wasm32 + simd128`, natively in your terminal, or at 64-bit native speed via the optional Local Native Server.
 
 [Features](#features) · [Supported Systems](#supported-systems) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Verification](#verification) · [Documentation](#documentation) · [한국어](#한국어-요약)
 
@@ -15,7 +15,7 @@
 ## Features
 
 - **Per-System WebAssembly & Zero-Dep Web UI**: Independent `wasm32 + simd128` modules loaded dynamically by `apps/web` (Vite + Vanilla TS, `"dependencies": {}`) via unified `CoreInstance` (`WasmHybridCore` & `LocalServerCore`).
-- **Hardware 3D (`1×–4×`) & Unified Host `wgpu`**: WebGPU-first (WebGL2 fallback) 3D pipelines (`NDS`, `PSP`, `PS1`) and `.wshader.json` post shaders in-browser, mirrored natively by standalone `crates/host/renderer-wgpu` (Metal / Vulkan / DX12) with software fallback.
+- **Hardware 3D (`1×–4×`) & Unified Host `wgpu`**: WebGPU-first (WebGL2 fallback) 3D pipelines (`NDS`, `PSP`, `PS1`, `N64`) and `.wshader.json` post shaders in-browser, mirrored natively by standalone `crates/host/renderer-wgpu` (Metal / Vulkan / DX12) with software fallback.
 - **2-Backend JIT & Dual Local Native Server**: Stage 1 IR+SIMD to Stage 2A WASM-JIT (`crates/core/jit-wasm`) and Stage 2B **Cranelift** ARM64/x86-64 JIT (`crates/core/jit-native`), served over `LocalServerProtocol v1` by identical `wasmulator serve` and `npx @wasmulator/server` hosts.
 - **Unified Platform Toolkit**: 48 kHz 16-tap+ SIMD Sinc audio DRC, Dirty-Page XOR+LZ4 Rewind, `.wstate` SaveStates, deterministic `.wmov` v2 movies, zero-overhead cheats, sparse CoW `WCOV` HDD overlays, `.chd`/`.cso` streaming, and 128B 4P input (Rumble, touch, mouse, Korean 2-bulsik KB).
 - **Native CLI, Full Terminal TUI & GDB Stub**: Single Rust binary (`apps/cli`) with headless runner, benchmarks, oracle diff (`compare`), `ratatui` Terminal TUI (Kitty / Sixel / TrueColor half-block + 4 debug panels + optional `cpal` audio), and GDB RSP stub (`debug --gdb`).
@@ -25,7 +25,7 @@
 
 ## Supported Systems
 
-**14 of 35** system engines are implemented and verified across `wasm32 + simd128`, native CLI/TUI, and the Local Native Server:
+**15 of 35** system engines are implemented and verified across `wasm32 + simd128`, native CLI/TUI, and the Local Native Server:
 
 | System | Slug | Key Hardware & Features | Firmware / BIOS | Spec |
 | --- | :---: | --- | --- | :---: |
@@ -43,12 +43,13 @@
 | **SMS / GG / SG-1000** | `sms` | Z80, Mode 4 + TMS9918A VDP, GG 12-bit LCD, SN76489 stereo + YM2413 FM, multi-mapper + EEPROM | Direct boot + opt. BYO | [`sms.md`](docs/systems/sms.md) |
 | **Sharp X68000 / X68030** | `x68k` | MC68000 (10/16 MHz) & MC68030 (25 MHz + PMMU + FPU), CRTC/Cynthia/Vicon, YM2151 OPM, `.xdf` + `WCOV` HDD | HLE + `jis-font` + opt. BYO | [`x68k.md`](docs/systems/x68k.md) |
 | **NEC PC-9801 / PC-9821** | `pc98` | Clean-room x86 (V30/286/386DX + x87 + `jit-wasm`), dual μPD7220 GDC + PEGC, OPN/OPNA/CS4231, `WCOV` HDD + CD | HLE + `jis-font` + opt. BYO | [`pc98.md`](docs/systems/pc98.md) |
+| **Nintendo 64** | `n64` | NEC VR4300i 64-bit MIPS III (`jit-wasm` & Cranelift), LLE/HLE RSP + WebGPU Compute LLE/HLE RDP (`1×–4×`), 4P Analog/Rumble | HLE PIF *(no CIC/PIF ROMs)* | [`n64.md`](docs/systems/n64.md) |
 
-### Planned Roadmap (21 Remaining Systems)
+### Planned Roadmap (20 Remaining Systems)
 
 | Track | Count | Planned Systems | Highlights & Target Runtime |
 | --- | :---: | --- | --- |
-| **Wave 1 Remaining** *(Next Up)* | 2 | [N64 (`n64`)](docs/systems/n64.md), [Dreamcast (`dc`)](docs/systems/dc.md) | VR4300i + WebGPU Compute LLE/HLE RDP; SH-4 + PowerVR2 OIT & VMU (`display_id = 1`) |
+| **Wave 1 Remaining** *(Next Up)* | 1 | [Dreamcast (`dc`)](docs/systems/dc.md) | SH-4 @ 200 MHz + PowerVR2 OIT (`SHADER_DC_PVR2`), AICA ARM7, GD-ROM `.gdi`/`.chd`, VMU (`display_id = 1`) |
 | **Wave 2 Classic & Computers** | 15 | [Saturn (`saturn`)](docs/systems/saturn.md), [32X (`32x`)](docs/systems/32x.md), [Neo Geo (`neogeo`)](docs/systems/neogeo.md), [CPS-1/2 (`cps`)](docs/systems/cps.md), [WonderSwan (`ws`)](docs/systems/ws.md), [NGP (`ngp`)](docs/systems/ngp.md), [Virtual Boy (`vb`)](docs/systems/vb.md), [MS-DOS (`dos`)](docs/systems/dos.md), [FM Towns (`fmtowns`)](docs/systems/fmtowns.md), [Mega-CD (`mcd`)](docs/systems/mcd.md), [C64 (`c64`)](docs/systems/c64.md), [Amiga (`amiga`)](docs/systems/amiga.md), [ColecoVision (`coleco`)](docs/systems/coleco.md), [Atari 2600/7800 (`atari`)](docs/systems/atari.md), [Lynx (`lynx`)](docs/systems/lynx.md) | Reuses Tier 1 silicon (`cpu-m68k`, `cpu-x86`, `cpu-6502`, `cpu-z80`, `cpu-sh2`, `cdrom-drive`, `fdc-disk`, `jis-font`); unencrypted/user-decrypted sets only |
 | **Wave 3 Next-Gen 3D** *(Dual `wasm32` + Local Server)* | 4 | [3DS Old+New (`3ds`)](docs/systems/3ds.md), [GameCube (`gc`)](docs/systems/gc.md), [PS2 (`ps2`)](docs/systems/ps2.md), [PS Vita (`vita`)](docs/systems/vita.md) | Dual `wasm32` + 64-bit Local Native Server (`wgpu` + Cranelift JIT, 60 fps gate); decrypted dumps only (zero 3DS AES/boot9 or Vita F00D keys) |
 
@@ -70,7 +71,7 @@
 # Install dev tooling (Vite + TypeScript; zero runtime dependencies)
 npm --prefix apps/web install
 
-# Build any implemented engine (nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98)
+# Build any implemented engine (nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98, n64)
 npm --prefix apps/web run build:wasm:nes
 npm --prefix apps/web run build:wasm:psp
 
@@ -117,7 +118,7 @@ cargo run --release -p wasmulator-cli -- debug --system psx --media demo.psexe -
 
 ## Architecture
 
-**49 Rust workspace crates** across **4 acyclic tiers** + **3 apps** with clean `wasm <-> native` symmetry:
+**52 Rust workspace crates** across **4 acyclic tiers** + **3 apps** with clean `wasm <-> native` symmetry:
 
 ```text
 +----------------------------------------------------------------------------+
@@ -138,24 +139,24 @@ cargo run --release -p wasmulator-cli -- debug --system psx --media demo.psexe -
           |                   +----v--------v---------------------v----------+
           |                   | Tier 3: Native Host Stack (crates/host/, 4)  |
 [Browser: wasm32 + simd128]   |  - server         WS/HTTP, auth, video/audio |
- core/wasm-abi + jit-wasm     |  - engine         14-sys factory & 0-copy IO |
+ core/wasm-abi + jit-wasm     |  - engine         15-sys factory & 0-copy IO |
           |                   |  - renderer-wgpu  standalone Metal/Vk/DX12   |
           |                   |  - server-napi    thin napi-rs FFI bindings  |
           |                   +----------------------+-----------------------+
           |                                          | 64-bit native
           |                                          | + core/jit-native
 +---------v------------------------------------------v-----------------------+
-| Tier 2: System Engines (crates/systems/ -- 14 implemented / 35 planned)    |
+| Tier 2: System Engines (crates/systems/ -- 15 implemented / 35 planned)    |
 |  sys-nes, sys-msx, sys-snes, sys-nds, sys-psp, sys-gba, sys-gb,            |
-|  sys-psx, sys-pce, sys-pc88, sys-md, sys-sms, sys-x68k, sys-pc98           |
+|  sys-psx, sys-pce, sys-pc88, sys-md, sys-sms, sys-x68k, sys-pc98, sys-n64  |
 +-------------------------------------+--------------------------------------+
                                       | static Rust deps (zero dyn in loops)
 +-------------------------------------v--------------------------------------+
-| Tier 1: Reusable Silicon & Media (crates/chips/ -- 25 crates)              |
-|  - 11 CPUs : 6502, z80, 65816, spc700, arm, mips-allegrex, sm83,           |
-|              mips-r3000a, huc6280, m68k, x86                               |
+| Tier 1: Reusable Silicon & Media (crates/chips/ -- 27 crates)              |
+|  - 12 CPUs : 6502, z80, 65816, spc700, arm, mips-allegrex, sm83,           |
+|              mips-r3000a, huc6280, m68k, x86, mips-vr4300i                 |
 |  -  9 Sound: psg, opll, y8950, opl4, opn, opm, psp, psx-spu, sn76489       |
-|  -  5 Media: cdrom-drive, fdc-disk, jis-font, snes-coproc, psp-ge          |
+|  -  6 Media: cdrom-drive, fdc-disk, jis-font, snes-coproc, psp-ge, n64-rcp |
 +-------------------------------------+--------------------------------------+
                                       | pure platform contracts & runtime
 +-------------------------------------v--------------------------------------+
@@ -173,7 +174,7 @@ Dependencies flow strictly downward (`Tier 4 -> Tier 3 -> Tier 2 -> Tier 1 -> Ti
 Three-tier clean-room testing and compliance pipeline ([`docs/architecture/04-verification-and-oracle.md`](docs/architecture/04-verification-and-oracle.md)):
 
 1. **Tier 1 — Silicon & JIT Parity**: Isolated CPU/chip tests against SHA-256-pinned open vectors (`SingleStepTests`, `z80test`, etc.) and bit-exact Stage 1 IR ↔ Stage 2A `jit-wasm` / Stage 2B Cranelift parity.
-2. **Tier 2 — Declarative Suites & Dual-Host Conformance**: 14 per-system manifests (`tests/suites/*.toml`) checking SaveState, Rewind, and `wasm32` ↔ native determinism, plus side-by-side `LocalServerProtocol v1` conformance across `wasmulator serve` and `@wasmulator/server`.
+2. **Tier 2 — Declarative Suites & Dual-Host Conformance**: 15 per-system manifests (`tests/suites/*.toml`) checking SaveState, Rewind, and `wasm32` ↔ native determinism, plus side-by-side `LocalServerProtocol v1` conformance across `wasmulator serve` and `@wasmulator/server`.
 3. **Tier 3 — Black-Box Oracle Diff & Compliance**: Local `wasmulator compare` diffs (pixel bit-exact for 2D; `GpuCommandBuffer` + PSNR for 3D) and automated repo hygiene checks.
 
 ```bash
@@ -225,8 +226,8 @@ npm --prefix apps/web run typecheck && npm --prefix apps/web test
 ## 한국어 요약
 
 - **개요**: **wasmulator**는 **MIT 라이선스**와 **엄격한 클린룸 원칙** 아래 Rust로 개발하는 성능 우선 멀티 시스템 에뮬레이션 플랫폼입니다.
-- **4-Tier 아키텍처**: **49개 Rust 크레이트**(`crates/core` 5, `crates/chips` 25, `crates/systems` 14, `crates/host` 4, `apps/cli` 1)와 **3개 앱**(`apps/web`, `apps/cli`, `apps/server`)으로 구성되어 브라우저 `wasm32 + simd128`과 64비트 네이티브 실행이 대칭 동작합니다.
-- **지원 기종 (14종 구현 / 35종 계획)**: `NES`, `MSX1/2/2+`, `SNES`, `NDS`, `PSP`, `GBA`, `GB/GBC`, `PS1`, `PC Engine/SGX/CD²`, `PC-8801`, `Mega Drive`, `SMS/GG/SG-1000`, `Sharp X68000/X68030`, `PC-9801/PC-9821` 14종이 완료되었으며, 다음 예정은 `N64`·`Dreamcast`를 포함한 21종입니다. *(PlayStation 3, Nintendo Switch, Nintendo Wii는 명시적 비목표)*
+- **4-Tier 아키텍처**: **52개 Rust 크레이트**(`crates/core` 5, `crates/chips` 27, `crates/systems` 15, `crates/host` 4, `apps/cli` 1)와 **3개 앱**(`apps/web`, `apps/cli`, `apps/server`)으로 구성되어 브라우저 `wasm32 + simd128`과 64비트 네이티브 실행이 대칭 동작합니다.
+- **지원 기종 (15종 구현 / 35종 계획)**: `NES`, `MSX1/2/2+`, `SNES`, `NDS`, `PSP`, `GBA`, `GB/GBC`, `PS1`, `PC Engine/SGX/CD²`, `PC-8801`, `Mega Drive`, `SMS/GG/SG-1000`, `Sharp X68000/X68030`, `PC-9801/PC-9821`, `Nintendo 64` 15종이 완료되었으며, 다음 예정은 `Dreamcast`를 포함한 20종입니다. *(PlayStation 3, Nintendo Switch, Nintendo Wii는 명시적 비목표)*
 - **핵심 기능 & 로컬 서버**: WebGPU/WebGL2 `1×–4×` 3D, 2-백엔드 JIT(`jit-wasm` + Cranelift `jit-native`), 독립 `wgpu` 및 이중 로컬 서버(`wasmulator serve` & `npx @wasmulator/server`), 48 kHz Sinc DRC, 실시간 Rewind, `.wstate`/`.wmov`, CoW `WCOV` HDD, 한국어 2벌식 키보드, 풀 터미널 TUI 및 GDB 스텁을 지원합니다.
 - **저작권·보안 원칙**: 상용 ROM/BIOS 및 암호화 키(Kirk, Blowfish, CPS-2/Kabuki XOR, Neo Geo, 3DS AES/boot9, Vita F00D 등)를 일절 포함하지 않으며, 로컬 서버는 `127.0.0.1` 루프백·일회용 128비트 토큰·`Host`/`Origin` 허용 목록·격리 디렉터리로 보호됩니다.
 
