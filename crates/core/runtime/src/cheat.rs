@@ -2,7 +2,8 @@
 //! Clean-room Universal Cheat Engine: NES/SNES/GB/MD/SMS Game Genie, GB/GBC GameShark,
 //! Pro Action Replay (Generic, Mega Drive `MdParDecoder`, SMS/GG `SmsParDecoder`),
 //! Action Replay DS (`ArdsCheatDecoder`), GBA GameShark / Action Replay v1/v3 (`GbaCheatDecoder`),
-//! PS1 GameShark / Action Replay (`PsxGameSharkDecoder`), PSP CWCheat (`CwCheatDecoder`),
+//! PS1 GameShark / Action Replay (`PsxGameSharkDecoder`), N64 GameShark / Pro Action Replay
+//! (`N64GameSharkDecoder`), PSP CWCheat (`CwCheatDecoder`),
 //! Raw RAM/ROM memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM applicator, and
 //! interactive RAM Searcher.
 
@@ -1150,6 +1151,13 @@ pub const PSX_MAIN_RAM_MASK: u32 = 0x001F_FFFF;
 /// Sentinel `region_id` stored on `CheatTable` placeholder entries backed by a dynamic
 /// [`PsxGameSharkProgram`] (inc/dec `10`/`11`/`20`/`21`, general `D0..D3`/`E0..E3` conditionals).
 const DYNAMIC_PSX_GS_REGION_ID: u8 = u8::MAX - 1;
+
+/// Nintendo 64 8 MiB Expansion Pak RDRAM address mask (`0x0000_0000..=0x007F_FFFF`).
+pub const N64_RDRAM_MASK: u32 = 0x007F_FFFF;
+
+/// Sentinel `region_id` stored on `CheatTable` placeholder entries backed by a dynamic
+/// [`N64GameSharkProgram`] (big-endian 16-bit `81`/`A1`, `D0..D3` conditionals, `50` repeaters).
+const DYNAMIC_N64_GS_REGION_ID: u8 = u8::MAX - 2;
 
 /// Comparison predicate used by CWCheat `0xD` / `0xE` conditional opcodes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2613,6 +2621,511 @@ impl CheatCodeDecoder for PsxGameSharkDecoder {
     }
 }
 
+/// Comparison predicate used by N64 GameShark `D0`/`D1`/`D2`/`D3` conditionals.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum N64GameSharkCondOp {
+    Equal,
+    NotEqual,
+}
+
+/// One compiled Nintendo 64 GameShark / Pro Action Replay operation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum N64GameSharkOp {
+    /// Constant 8-bit (`80`/`A0`) or 16-bit big-endian (`81`/`A1`) RDRAM write.
+    Write {
+        addr: u32,
+        value: u32,
+        width: CheatWidth,
+        uncached: bool,
+    },
+    /// Serial repeater (`5000NNSS VVVV` + `80`/`81`/`A0`/`A1` base write).
+    SlideWrite {
+        addr: u32,
+        count: u8,
+        addr_step: u32,
+        value: u32,
+        value_step: u32,
+        width: CheatWidth,
+        uncached: bool,
+    },
+    /// Conditional guard (`D0`/`D1` ==, `D2`/`D3` !=) skipping to `skip_to_op` if false.
+    Conditional {
+        addr: u32,
+        width: CheatWidth,
+        op: N64GameSharkCondOp,
+        expected: u32,
+        skip_to_op: usize,
+    },
+}
+
+/// Compiled Nintendo 64 GameShark / Pro Action Replay script evaluated once per frame with
+/// zero heap allocations, matching `apps/web/src/abi/cheats.ts::N64GameSharkDecoder` 100%.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct N64GameSharkProgram {
+    ops: Vec<N64GameSharkOp>,
+}
+
+impl N64GameSharkProgram {
+    /// Inspect compiled N64 GameShark operations.
+    #[inline]
+    pub fn ops(&self) -> &[N64GameSharkOp] {
+        &self.ops
+    }
+
+    /// Lowers this program into static [`CheatKind::RamWrite`] entries when lossless:
+    /// constant writes (`80`/`81`/`A0`/`A1`), unguarded repeaters (`50` + base write), and
+    /// single same-address equality conditionals (`D0` + `80`/`A0`, `D1` + `81`/`A1`).
+    pub fn to_static_ram_writes(&self) -> Option<Vec<CheatKind>> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.ops.len() {
+            match &self.ops[i] {
+                N64GameSharkOp::Write {
+                    addr,
+                    value,
+                    width,
+                    ..
+                } => {
+                    out.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr: *addr,
+                        value: *value,
+                        width: *width,
+                        compare: None,
+                    });
+                    i += 1;
+                }
+                N64GameSharkOp::SlideWrite {
+                    addr,
+                    count,
+                    addr_step,
+                    value,
+                    value_step,
+                    width,
+                    ..
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    for step in 0..u32::from(*count) {
+                        out.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: addr.wrapping_add(step.wrapping_mul(*addr_step))
+                                & N64_RDRAM_MASK,
+                            value: value.wrapping_add(step.wrapping_mul(*value_step)) & mask,
+                            width: *width,
+                            compare: None,
+                        });
+                    }
+                    i += 1;
+                }
+                N64GameSharkOp::Conditional {
+                    addr,
+                    width,
+                    op: N64GameSharkCondOp::Equal,
+                    expected,
+                    skip_to_op,
+                } if *skip_to_op == i + 2 => {
+                    if let Some(N64GameSharkOp::Write {
+                        addr: w_addr,
+                        value: w_val,
+                        width: w_width,
+                        ..
+                    }) = self.ops.get(i + 1)
+                    {
+                        if w_addr == addr && w_width == width {
+                            out.push(CheatKind::RamWrite {
+                                region_id: 0,
+                                addr: *w_addr,
+                                value: *w_val,
+                                width: *w_width,
+                                compare: Some(*expected),
+                            });
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Returns `true` when every operation is an unconditional 8-bit write (endian-neutral).
+    fn is_pure_unconditional_u8(&self) -> bool {
+        !self.ops.is_empty()
+            && self.ops.iter().all(|op| {
+                matches!(
+                    op,
+                    N64GameSharkOp::Write {
+                        width: CheatWidth::U8,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// Executes this compiled N64 GameShark program once per frame via `(read, write)` callbacks.
+    ///
+    /// Callers supplying `read`/`write` against N64 RDRAM must interpret `CheatWidth::U16` in
+    /// **Big-Endian** byte order (matching N64 MIPS III RDRAM layout).
+    pub fn apply<T: ?Sized, R, W>(&self, target: &mut T, mut read: R, mut write: W) -> usize
+    where
+        R: FnMut(&T, u8, u32, CheatWidth) -> Option<u32>,
+        W: FnMut(&mut T, u8, u32, u32, CheatWidth),
+    {
+        let mut applied = 0usize;
+        let mut idx = 0usize;
+        while idx < self.ops.len() {
+            match &self.ops[idx] {
+                N64GameSharkOp::Write {
+                    addr,
+                    value,
+                    width,
+                    ..
+                } => {
+                    write(target, 0, *addr, *value, *width);
+                    applied += 1;
+                    idx += 1;
+                }
+                N64GameSharkOp::SlideWrite {
+                    addr,
+                    count,
+                    addr_step,
+                    value,
+                    value_step,
+                    width,
+                    ..
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    for step in 0..u32::from(*count) {
+                        let a = addr.wrapping_add(step.wrapping_mul(*addr_step)) & N64_RDRAM_MASK;
+                        let v = value.wrapping_add(step.wrapping_mul(*value_step)) & mask;
+                        write(target, 0, a, v, *width);
+                        applied += 1;
+                    }
+                    idx += 1;
+                }
+                N64GameSharkOp::Conditional {
+                    addr,
+                    width,
+                    op,
+                    expected,
+                    skip_to_op,
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    let passed = read(target, 0, *addr, *width).is_some_and(|actual| match op {
+                        N64GameSharkCondOp::Equal => (actual & mask) == *expected,
+                        N64GameSharkCondOp::NotEqual => (actual & mask) != *expected,
+                    });
+                    if passed {
+                        idx += 1;
+                    } else {
+                        idx = (*skip_to_op).max(idx + 1);
+                    }
+                }
+            }
+        }
+        applied
+    }
+
+    /// Executes this compiled N64 GameShark program directly against Big-Endian N64 RDRAM bytes,
+    /// matching `apps/web/src/abi/cheats.ts::N64GameSharkDecoder.applyToRam`.
+    pub fn apply_to_ram(&self, ram: &mut [u8]) -> usize {
+        let len = ram.len();
+        if len == 0 {
+            return 0;
+        }
+        self.apply(
+            ram,
+            |buf, _, addr, width| match width {
+                CheatWidth::U8 => Some(u32::from(buf[(addr as usize) % len])),
+                CheatWidth::U16 => {
+                    let hi = buf[(addr as usize) % len];
+                    let lo = buf[(addr.wrapping_add(1) as usize) % len];
+                    Some(u32::from(u16::from_be_bytes([hi, lo])))
+                }
+                CheatWidth::U32 => {
+                    let b0 = buf[(addr as usize) % len];
+                    let b1 = buf[(addr.wrapping_add(1) as usize) % len];
+                    let b2 = buf[(addr.wrapping_add(2) as usize) % len];
+                    let b3 = buf[(addr.wrapping_add(3) as usize) % len];
+                    Some(u32::from_be_bytes([b0, b1, b2, b3]))
+                }
+            },
+            |buf, _, addr, val, width| match width {
+                CheatWidth::U8 => {
+                    buf[(addr as usize) % len] = val as u8;
+                }
+                CheatWidth::U16 => {
+                    let b = (val as u16).to_be_bytes();
+                    buf[(addr as usize) % len] = b[0];
+                    buf[(addr.wrapping_add(1) as usize) % len] = b[1];
+                }
+                CheatWidth::U32 => {
+                    let b = val.to_be_bytes();
+                    buf[(addr as usize) % len] = b[0];
+                    buf[(addr.wrapping_add(1) as usize) % len] = b[1];
+                    buf[(addr.wrapping_add(2) as usize) % len] = b[2];
+                    buf[(addr.wrapping_add(3) as usize) % len] = b[3];
+                }
+            },
+        )
+    }
+
+    fn primary_addr(&self) -> u32 {
+        match self.ops.first() {
+            Some(
+                N64GameSharkOp::Write { addr, .. }
+                | N64GameSharkOp::SlideWrite { addr, .. }
+                | N64GameSharkOp::Conditional { addr, .. },
+            ) => *addr,
+            None => 0,
+        }
+    }
+}
+
+/// Clean-room Nintendo 64 GameShark / Pro Action Replay cheat decoder matching
+/// `apps/web/src/abi/cheats.ts::N64GameSharkDecoder`:
+/// - `80AAAAAA 00VV`: 8-bit continuous RDRAM write (KSEG0 cached)
+/// - `81AAAAAA VVVV`: 16-bit big-endian continuous RDRAM write (KSEG0 cached, aligned `addr & !1`)
+/// - `A0AAAAAA 00VV`: 8-bit uncached RDRAM write (KSEG1)
+/// - `A1AAAAAA VVVV`: 16-bit big-endian uncached RDRAM write (KSEG1, aligned `addr & !1`)
+/// - `D0AAAAAA 00VV`: 8-bit equal conditional (`RAM[addr] == VV`)
+/// - `D1AAAAAA VVVV`: 16-bit big-endian equal conditional (`RAM16_BE[addr & !1] == VVVV`)
+/// - `D2AAAAAA 00VV`: 8-bit not-equal conditional (`RAM[addr] != VV`)
+/// - `D3AAAAAA VVVV`: 16-bit big-endian not-equal conditional (`RAM16_BE[addr & !1] != VVVV`)
+/// - `5000NNSS VVVV` + `80`/`81`/`A0`/`A1` base write: serial repeater (`NN` in `1..=255`)
+#[derive(Copy, Clone, Debug, Default)]
+pub struct N64GameSharkDecoder;
+
+impl N64GameSharkDecoder {
+    /// Parses a single-line or multi-line N64 GameShark / PAR script into an executable
+    /// [`N64GameSharkProgram`].
+    pub fn parse_program(code: &str) -> Result<N64GameSharkProgram, CheatDecodeError> {
+        let lines = PsxGameSharkDecoder::parse_lines(code)?;
+        let mut ops: Vec<N64GameSharkOp> = Vec::with_capacity(lines.len());
+        let mut pending_conds: Vec<usize> = Vec::new();
+
+        let mut idx = 0usize;
+        while idx < lines.len() {
+            let (w0, w1) = lines[idx];
+            idx += 1;
+
+            let tt = (w0 >> 24) & 0xFF;
+            let addr = w0 & N64_RDRAM_MASK;
+
+            match tt {
+                0x80 | 0xA0 => {
+                    let action_idx = ops.len();
+                    ops.push(N64GameSharkOp::Write {
+                        addr,
+                        value: u32::from(w1 & 0xFF),
+                        width: CheatWidth::U8,
+                        uncached: tt == 0xA0,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let N64GameSharkOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x81 | 0xA1 => {
+                    let action_idx = ops.len();
+                    ops.push(N64GameSharkOp::Write {
+                        addr: addr & !1,
+                        value: u32::from(w1),
+                        width: CheatWidth::U16,
+                        uncached: tt == 0xA1,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let N64GameSharkOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0xD0 => {
+                    let cond_idx = ops.len();
+                    ops.push(N64GameSharkOp::Conditional {
+                        addr,
+                        width: CheatWidth::U8,
+                        op: N64GameSharkCondOp::Equal,
+                        expected: u32::from(w1 & 0xFF),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0xD1 => {
+                    let cond_idx = ops.len();
+                    ops.push(N64GameSharkOp::Conditional {
+                        addr: addr & !1,
+                        width: CheatWidth::U16,
+                        op: N64GameSharkCondOp::Equal,
+                        expected: u32::from(w1),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0xD2 => {
+                    let cond_idx = ops.len();
+                    ops.push(N64GameSharkOp::Conditional {
+                        addr,
+                        width: CheatWidth::U8,
+                        op: N64GameSharkCondOp::NotEqual,
+                        expected: u32::from(w1 & 0xFF),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0xD3 => {
+                    let cond_idx = ops.len();
+                    ops.push(N64GameSharkOp::Conditional {
+                        addr: addr & !1,
+                        width: CheatWidth::U16,
+                        op: N64GameSharkCondOp::NotEqual,
+                        expected: u32::from(w1),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0x50 => {
+                    if ((w0 >> 16) & 0xFF) != 0 {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "N64 GameShark 0x50 repeater '{w0:08X} {w1:04X}' requires header 5000NNSS"
+                        )));
+                    }
+                    let count = ((w0 >> 8) & 0xFF) as u8;
+                    if count == 0 {
+                        return Err(CheatDecodeError::InvalidSyntax(String::from(
+                            "N64 GameShark 0x50 repeater count NN must be in 1..=255",
+                        )));
+                    }
+                    let addr_step = w0 & 0xFF;
+                    if idx >= lines.len() {
+                        return Err(CheatDecodeError::InvalidSyntax(String::from(
+                            "truncated N64 GameShark 0x50 repeater (missing 80/81/A0/A1 base line)",
+                        )));
+                    }
+                    let (b0, b1) = lines[idx];
+                    idx += 1;
+                    let base_op = (b0 >> 24) & 0xFF;
+                    let base_addr = b0 & N64_RDRAM_MASK;
+                    let (width, aligned_addr, value, value_step, uncached) = match base_op {
+                        0x80 => (
+                            CheatWidth::U8,
+                            base_addr,
+                            u32::from(b1 & 0xFF),
+                            u32::from(w1 & 0xFF),
+                            false,
+                        ),
+                        0xA0 => (
+                            CheatWidth::U8,
+                            base_addr,
+                            u32::from(b1 & 0xFF),
+                            u32::from(w1 & 0xFF),
+                            true,
+                        ),
+                        0x81 => (
+                            CheatWidth::U16,
+                            base_addr & !1,
+                            u32::from(b1),
+                            u32::from(w1),
+                            false,
+                        ),
+                        0xA1 => (
+                            CheatWidth::U16,
+                            base_addr & !1,
+                            u32::from(b1),
+                            u32::from(w1),
+                            true,
+                        ),
+                        other => {
+                            return Err(CheatDecodeError::InvalidSyntax(format!(
+                                "N64 GameShark 0x50 repeater base opcode must be 80, 81, A0, or A1 (got 0x{other:02X})"
+                            )));
+                        }
+                    };
+                    let action_idx = ops.len();
+                    ops.push(N64GameSharkOp::SlideWrite {
+                        addr: aligned_addr,
+                        count,
+                        addr_step,
+                        value,
+                        value_step,
+                        width,
+                        uncached,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let N64GameSharkOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                other => {
+                    return Err(CheatDecodeError::UnsupportedFormat(format!(
+                        "unsupported N64 GameShark opcode 0x{other:02X} in '{w0:08X} {w1:04X}'"
+                    )));
+                }
+            }
+        }
+
+        if !pending_conds.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "N64 GameShark conditional code (D0..D3) has no following write operation",
+            )));
+        }
+        if ops.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "N64 GameShark script produced no write operations",
+            )));
+        }
+
+        Ok(N64GameSharkProgram { ops })
+    }
+
+    /// Parses an N64 GameShark script into static [`CheatKind::RamWrite`] entries when lossless.
+    pub fn decode_script(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        let program = Self::parse_program(code)?;
+        program.to_static_ram_writes().ok_or_else(|| {
+            CheatDecodeError::UnsupportedFormat(String::from(
+                "N64 GameShark script requires dynamic evaluation; use N64GameSharkDecoder::parse_program or CheatEngine::parse_and_add",
+            ))
+        })
+    }
+}
+
+impl CheatCodeDecoder for N64GameSharkDecoder {
+    fn format_name(&self) -> &'static str {
+        "N64 GameShark/PAR"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let writes = Self::decode_script(code)?;
+        match writes.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(CheatDecodeError::InvalidSyntax(String::from(
+                "N64 GameShark script produced no RAM write operations",
+            ))),
+            many => Err(CheatDecodeError::InvalidSyntax(format!(
+                "N64 GameShark script produced {} writes; use N64GameSharkDecoder::decode_script",
+                many.len()
+            ))),
+        }
+    }
+}
+
 /// Canonical 32-character Sega Mega Drive / Genesis Game Genie alphabet (`0..=31`, 5 bits/char).
 ///
 /// Omits `I`, `O`, `Q`, and `U` to prevent visual ambiguity.
@@ -3054,6 +3567,9 @@ pub struct CheatEngine {
     /// Compiled dynamic PS1 GameShark programs (`10`/`11`/`20`/`21` inc/dec, general/chained
     /// `D0..D3`/`E0..E3` conditionals) keyed by [`CheatEntry::id`], evaluated once per frame.
     psx_programs: Vec<(u32, PsxGameSharkProgram)>,
+    /// Compiled dynamic N64 GameShark programs (big-endian 16-bit `81`/`A1`, `D0..D3` conditionals,
+    /// `50` repeaters) keyed by [`CheatEntry::id`], evaluated once per frame in Big-Endian.
+    n64_programs: Vec<(u32, N64GameSharkProgram)>,
 }
 
 impl CheatEngine {
@@ -3063,6 +3579,7 @@ impl CheatEngine {
             last_rom_sync_revision: u64::MAX,
             cwcheat_programs: Vec::new(),
             psx_programs: Vec::new(),
+            n64_programs: Vec::new(),
         }
     }
 
@@ -3077,10 +3594,11 @@ impl CheatEngine {
     }
 
     /// Replaces the entire cheat table (e.g. from Web UI or CLI config), re-compiling any
-    /// dynamic CWCheat or PS1 GameShark entries preserved inside the table.
+    /// dynamic CWCheat, PS1 GameShark, or N64 GameShark entries preserved inside the table.
     pub fn replace_table(&mut self, table: CheatTable) {
         self.cwcheat_programs.clear();
         self.psx_programs.clear();
+        self.n64_programs.clear();
         for entry in table.entries() {
             match entry.kind {
                 CheatKind::RamWrite {
@@ -3097,6 +3615,14 @@ impl CheatEngine {
                 } => {
                     if let Ok(program) = PsxGameSharkDecoder::parse_program(&entry.raw_code) {
                         self.psx_programs.push((entry.id, program));
+                    }
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_N64_GS_REGION_ID,
+                    ..
+                } => {
+                    if let Ok(program) = N64GameSharkDecoder::parse_program(&entry.raw_code) {
+                        self.n64_programs.push((entry.id, program));
                     }
                 }
                 _ => {}
@@ -3260,6 +3786,46 @@ impl CheatEngine {
             self.psx_programs.push((id, program));
             return Ok(id);
         }
+        if system == SystemId::N64 && !trimmed.contains(':') {
+            let program = N64GameSharkDecoder::parse_program(trimmed)?;
+            let label = name.into();
+            if program.is_pure_unconditional_u8() {
+                if let Some(kinds) = program.to_static_ram_writes() {
+                    let mut first_id = 0u32;
+                    for (i, kind) in kinds.into_iter().enumerate() {
+                        let id = self.table.add(CheatEntry {
+                            id: 0,
+                            name: label.clone(),
+                            raw_code: trimmed.to_string(),
+                            enabled: true,
+                            kind,
+                        });
+                        if i == 0 {
+                            first_id = id;
+                        }
+                    }
+                    return Ok(first_id);
+                }
+            }
+            // Keep 16-bit Big-Endian writes (`81`/`A1`), `D0..D3` conditionals, and `50` repeaters
+            // inside `n64_programs` so `apply_frame_to_inspector` always uses Big-Endian RDRAM order.
+            let primary_addr = program.primary_addr();
+            let id = self.table.add(CheatEntry {
+                id: 0,
+                name: label,
+                raw_code: trimmed.to_string(),
+                enabled: true,
+                kind: CheatKind::RamWrite {
+                    region_id: DYNAMIC_N64_GS_REGION_ID,
+                    addr: primary_addr,
+                    value: 0,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+            });
+            self.n64_programs.push((id, program));
+            return Ok(id);
+        }
         if system == SystemId::Md {
             if MdParDecoder::looks_like_md_par(trimmed) {
                 let kinds = MdParDecoder::decode_entries(trimmed)?;
@@ -3394,6 +3960,7 @@ impl CheatEngine {
                 }
             }
             SystemId::Psx => PsxGameSharkDecoder.decode(trimmed),
+            SystemId::N64 => N64GameSharkDecoder.decode(trimmed),
             SystemId::Pce => {
                 if !trimmed.contains('-')
                     && stripped.len() == 8
@@ -3474,6 +4041,14 @@ impl CheatEngine {
                     }
                     continue;
                 }
+                if region_id == DYNAMIC_N64_GS_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.n64_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(target, &mut read, &mut write);
+                    }
+                    continue;
+                }
                 if let Some(expected) = compare {
                     if read(target, region_id, addr, width) != Some(expected) {
                         continue;
@@ -3547,6 +4122,45 @@ impl CheatEngine {
                     }
                     continue;
                 }
+                if region_id == DYNAMIC_N64_GS_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.n64_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(
+                            inspector,
+                            |insp, reg, a, w| match w {
+                                CheatWidth::U8 => {
+                                    let mut b = [0u8; 1];
+                                    (insp.read_memory(reg, a, &mut b) == 1)
+                                        .then_some(u32::from(b[0]))
+                                }
+                                CheatWidth::U16 => {
+                                    let mut b = [0u8; 2];
+                                    (insp.read_memory(reg, a, &mut b) == 2)
+                                        .then_some(u32::from(u16::from_be_bytes(b)))
+                                }
+                                CheatWidth::U32 => {
+                                    let mut b = [0u8; 4];
+                                    (insp.read_memory(reg, a, &mut b) == 4)
+                                        .then_some(u32::from_be_bytes(b))
+                                }
+                            },
+                            |insp, reg, a, val, w| match w {
+                                CheatWidth::U8 => {
+                                    let _ = insp.write_memory(reg, a, &[val as u8]);
+                                }
+                                CheatWidth::U16 => {
+                                    let _ =
+                                        insp.write_memory(reg, a, &(val as u16).to_be_bytes());
+                                }
+                                CheatWidth::U32 => {
+                                    let _ = insp.write_memory(reg, a, &val.to_be_bytes());
+                                }
+                            },
+                        );
+                    }
+                    continue;
+                }
                 let n = width.byte_len();
                 if let Some(expected) = compare {
                     let mut cur = [0u8; 4];
@@ -3601,6 +4215,15 @@ impl CheatEngine {
                     ..
                 } => {
                     hasher.update(&[4]);
+                    let raw = entry.raw_code.as_bytes();
+                    hasher.update(&(raw.len() as u32).to_le_bytes());
+                    hasher.update(raw);
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_N64_GS_REGION_ID,
+                    ..
+                } => {
+                    hasher.update(&[5]);
                     let raw = entry.raw_code.as_bytes();
                     hasher.update(&(raw.len() as u32).to_le_bytes());
                     hasher.update(raw);
@@ -6325,5 +6948,152 @@ mod tests {
         assert_eq!(pt.read_u8(0x0123, &wram, &rom), Some(0x3E));
         assert_eq!(pt.read_u8(0xB456, &wram, &rom), Some(0xFF));
         assert_eq!(rom[0xB456], 0x90);
+    }
+
+    #[test]
+    fn n64_gameshark_decoder_and_engine_big_endian_round_trip() {
+        assert_eq!(N64GameSharkDecoder.format_name(), "N64 GameShark/PAR");
+
+        // 80/81 cached and A0/A1 uncached writes (16-bit addresses align with & !1).
+        assert_eq!(
+            N64GameSharkDecoder.decode("8033B21E 0008").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0033_B21E,
+                value: 0x08,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            N64GameSharkDecoder.decode("8133B21F-03E7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0033_B21E,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            N64GameSharkDecoder.decode("A000123400FF").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0000_1234,
+                value: 0xFF,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            N64GameSharkDecoder.decode("A17FFFFF BEEF").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x007F_FFFE,
+                value: 0xBEEF,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+
+        // Conditional D0/D1/D2/D3 + 50 repeater executed against Big-Endian RDRAM.
+        let mut rdram = vec![0u8; 0x4000];
+        rdram[0x0100] = 0x42;
+        rdram[0x0102] = 0x12;
+        rdram[0x0103] = 0x34;
+
+        let cond_eq8 =
+            N64GameSharkDecoder::parse_program("D0000100 0042\n80000200 0099").unwrap();
+        assert_eq!(cond_eq8.apply_to_ram(&mut rdram), 1);
+        assert_eq!(rdram[0x0200], 0x99);
+
+        let cond_eq16 =
+            N64GameSharkDecoder::parse_program("D1000102 1234\n81000202 CAFE").unwrap();
+        assert_eq!(cond_eq16.apply_to_ram(&mut rdram), 1);
+        assert_eq!(&rdram[0x0202..0x0204], &[0xCA, 0xFE]);
+
+        let cond_ne8_skip =
+            N64GameSharkDecoder::parse_program("D2000100 0042\n80000204 00AA").unwrap();
+        assert_eq!(cond_ne8_skip.apply_to_ram(&mut rdram), 0);
+        assert_eq!(rdram[0x0204], 0x00);
+
+        let cond_ne16_pass =
+            N64GameSharkDecoder::parse_program("D3000102 9999\nA1000206 BEEF").unwrap();
+        assert_eq!(cond_ne16_pass.apply_to_ram(&mut rdram), 1);
+        assert_eq!(&rdram[0x0206..0x0208], &[0xBE, 0xEF]);
+
+        // 50 repeater: 4 x 16-bit writes starting at 0x0300, step +2, val 0x0100 step +0x0010
+        let rep =
+            N64GameSharkDecoder::parse_program("50000402 0010\n81000300 0100").unwrap();
+        assert_eq!(rep.apply_to_ram(&mut rdram), 4);
+        assert_eq!(&rdram[0x0300..0x0302], &[0x01, 0x00]);
+        assert_eq!(&rdram[0x0302..0x0304], &[0x01, 0x10]);
+        assert_eq!(&rdram[0x0304..0x0306], &[0x01, 0x20]);
+        assert_eq!(&rdram[0x0306..0x0308], &[0x01, 0x30]);
+
+        // Reject malformed/unsupported opcodes cleanly.
+        assert!(N64GameSharkDecoder::parse_program("D0000100 0001").is_err());
+        assert!(N64GameSharkDecoder::parse_program("50000002 0001\n81000100 0001").is_err());
+        assert!(N64GameSharkDecoder::parse_program("50010202 0001\n81000100 0001").is_err());
+        assert!(N64GameSharkDecoder::parse_program("50000202 0001\n30000100 0001").is_err());
+        assert!(N64GameSharkDecoder::parse_program("30000100 0001").is_err());
+
+        // End-to-end CheatEngine::parse_and_add + apply_frame_to_inspector on SystemId::N64.
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::N64, "Lives8", "80000010 0009")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::N64, "Coins16BE", "81000020 03E7")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::N64, "Cond16", "D1000020 03E7\n81000022 1234")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::N64, "Slide8", "50000301 0001\nA0000030 0010")
+            .unwrap();
+        let hash1 = engine.active_table_hash();
+        assert_ne!(hash1, [0u8; 32]);
+
+        struct MockN64Inspector(Vec<u8>);
+        impl DebugInspector for MockN64Inspector {
+            fn cpu_count(&self) -> u8 { 1 }
+            fn read_registers(&self, _: u8) -> Vec<wasmulator_core_api::RegisterEntry> { Vec::new() }
+            fn disassemble(&self, _: u8, _: u32, _: usize) -> Vec<wasmulator_core_api::DisasmLine> { Vec::new() }
+            fn memory_regions(&self) -> &'static [wasmulator_core_api::MemoryRegionDesc] { &[] }
+            fn read_memory(&self, _: u8, offset: u32, out: &mut [u8]) -> usize {
+                let s = offset as usize;
+                let n = out.len().min(self.0.len().saturating_sub(s));
+                out[..n].copy_from_slice(&self.0[s..s + n]);
+                n
+            }
+            fn write_memory(&mut self, _: u8, offset: u32, data: &[u8]) -> usize {
+                let s = offset as usize;
+                let n = data.len().min(self.0.len().saturating_sub(s));
+                self.0[s..s + n].copy_from_slice(&data[..n]);
+                n
+            }
+            fn inspect_video_state(&self) -> wasmulator_core_api::VideoDebugSnapshot {
+                wasmulator_core_api::VideoDebugSnapshot::default()
+            }
+            fn set_breakpoint(&mut self, _: u8, _: u32, _: wasmulator_core_api::BreakpointKind) -> u32 { 0 }
+            fn clear_breakpoint(&mut self, _: u32) {}
+        }
+
+        let mut insp = MockN64Inspector(vec![0u8; 0x100]);
+        let applied = engine.apply_frame_to_inspector(&mut insp);
+        assert_eq!(applied, 6);
+        assert_eq!(insp.0[0x10], 0x09);
+        assert_eq!(&insp.0[0x20..0x22], &[0x03, 0xE7]); // Big-Endian!
+        assert_eq!(&insp.0[0x22..0x24], &[0x12, 0x34]); // Big-Endian conditional triggered!
+        assert_eq!(&insp.0[0x30..0x33], &[0x10, 0x11, 0x12]);
+
+        // Table clone + replace_table re-compiles dynamic N64 programs deterministically.
+        let mut engine2 = CheatEngine::new();
+        engine2.replace_table(engine.table().clone());
+        assert_eq!(engine2.active_table_hash(), hash1);
+        let mut insp2 = MockN64Inspector(vec![0u8; 0x100]);
+        assert_eq!(engine2.apply_frame_to_inspector(&mut insp2), 6);
+        assert_eq!(insp2.0, insp.0);
     }
 }
