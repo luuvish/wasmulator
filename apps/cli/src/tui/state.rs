@@ -23,6 +23,8 @@ use wasmulator_md::{MdEffectiveRegion, MdMachine, MdPadMode};
 use wasmulator_msx::ppi::MsxKey;
 #[cfg(feature = "sys-msx")]
 use wasmulator_msx::MsxMachine;
+#[cfg(feature = "sys-n64")]
+use wasmulator_n64::{N64Machine, N64PakKind, N64RdpMode, RspMode};
 #[cfg(feature = "sys-nds")]
 use wasmulator_nds::NdsMachine;
 #[cfg(feature = "sys-pc88")]
@@ -155,6 +157,7 @@ pub struct InspectorCache {
     pub arm7_registers: Vec<RegisterEntry>,
     pub sub_z80_registers: Vec<RegisterEntry>,
     pub md_z80_registers: Vec<RegisterEntry>,
+    pub n64_rsp_registers: Vec<RegisterEntry>,
     pub coproc_name: Option<String>,
     pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
@@ -185,6 +188,10 @@ pub struct InspectorCache {
     pub pc98_video_summary: Option<String>,
     pub pc98_audio_summary: Option<String>,
     pub pc98_storage_summary: Option<String>,
+    pub n64_cpu_summary: Option<String>,
+    pub n64_rcp_summary: Option<String>,
+    pub n64_vi_ai_summary: Option<String>,
+    pub n64_io_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -359,6 +366,25 @@ pub struct TuiApp {
     pub pc98_profile_label: String,
     pub pc98_sound_label: String,
     pub pc98_scanlines_24k: bool,
+
+    /// Nintendo 64 Panel 2 CPU/Register bank (`0`=VR4300i GPR, `1`=COP0/TLB, `2`=FPU/HW, `3`=RSP).
+    pub n64_reg_bank: u8,
+    /// Nintendo 64 Control Stick persistent deflection (`Shift+Arrows` nudges, `o` centers).
+    pub n64_analog_x: i16,
+    pub n64_analog_y: i16,
+    /// Transient directional N64 analog pulse (`i`/`j`/`k`/`l` deflects for 6 frames).
+    n64_analog_pulse_x: i16,
+    n64_analog_pulse_y: i16,
+    n64_analog_pulse_frames: u8,
+    /// Nintendo 64 live hardware configuration & 4P rumble telemetry.
+    pub n64_rsp_hle: bool,
+    pub n64_rdp_hle: bool,
+    pub n64_expansion_pak: bool,
+    pub n64_scale: u8,
+    pub n64_widescreen: bool,
+    pub n64_is_pal: bool,
+    pub n64_rumble_mask: u8,
+    pub n64_paks_label: String,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -608,6 +634,38 @@ impl TuiApp {
         #[cfg(not(feature = "sys-pc98"))]
         let (pc98_profile_label, pc98_sound_label, pc98_scanlines_24k) =
             (String::new(), String::new(), false);
+        #[cfg(feature = "sys-n64")]
+        let (
+            n64_rsp_hle,
+            n64_rdp_hle,
+            n64_expansion_pak,
+            n64_scale,
+            n64_widescreen,
+            n64_is_pal,
+        ) = machine
+            .as_any()
+            .downcast_ref::<N64Machine>()
+            .map(|n64| {
+                let c = n64.config();
+                (
+                    c.rsp_mode == RspMode::Hle,
+                    c.video.rdp_mode == N64RdpMode::Hle,
+                    c.expansion_pak,
+                    c.video.internal_scale,
+                    c.video.widescreen_16x9,
+                    n64.effective_is_pal(),
+                )
+            })
+            .unwrap_or((false, false, true, 1, false, false));
+        #[cfg(not(feature = "sys-n64"))]
+        let (
+            n64_rsp_hle,
+            n64_rdp_hle,
+            n64_expansion_pak,
+            n64_scale,
+            n64_widescreen,
+            n64_is_pal,
+        ) = (false, false, true, 1, false, false);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -716,6 +774,20 @@ impl TuiApp {
             pc98_profile_label,
             pc98_sound_label,
             pc98_scanlines_24k,
+            n64_reg_bank: 0,
+            n64_analog_x: 0,
+            n64_analog_y: 0,
+            n64_analog_pulse_x: 0,
+            n64_analog_pulse_y: 0,
+            n64_analog_pulse_frames: 0,
+            n64_rsp_hle,
+            n64_rdp_hle,
+            n64_expansion_pak,
+            n64_scale,
+            n64_widescreen,
+            n64_is_pal,
+            n64_rumble_mask: 0,
+            n64_paks_label: String::from("P1:M P2:M P3:M P4:M"),
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -824,6 +896,159 @@ impl TuiApp {
         self.psp_analog_pulse_y = 0;
         self.psp_analog_pulse_frames = 0;
         self.status_message = String::from("PSP Analog centered (0, 0)");
+    }
+
+    /// Returns the active N64 Control Stick `(lx, ly)` deflection in `[-32767..=32767]`.
+    #[inline]
+    pub const fn n64_analog_xy(&self) -> (i16, i16) {
+        if self.n64_analog_pulse_frames > 0 {
+            let x = if self.n64_analog_pulse_x != 0 {
+                self.n64_analog_pulse_x
+            } else {
+                self.n64_analog_x
+            };
+            let y = if self.n64_analog_pulse_y != 0 {
+                self.n64_analog_pulse_y
+            } else {
+                self.n64_analog_y
+            };
+            (x, y)
+        } else {
+            (self.n64_analog_x, self.n64_analog_y)
+        }
+    }
+
+    /// Returns the short label for the active N64 Panel 2 CPU/Register bank.
+    #[inline]
+    pub const fn n64_reg_bank_label(&self) -> &'static str {
+        match self.n64_reg_bank % 4 {
+            0 => "GPR",
+            1 => "COP0/TLB",
+            2 => "FPU/HW",
+            _ => "RSP",
+        }
+    }
+
+    /// Cycles the N64 Panel 2 CPU/Register view (`GPR -> COP0/TLB -> FPU/HW -> RSP`).
+    pub fn cycle_n64_reg_bank(&mut self) {
+        if self.machine.descriptor().id != SystemId::N64 {
+            return;
+        }
+        self.n64_reg_bank = (self.n64_reg_bank + 1) % 4;
+        self.selected_cpu_id = if self.n64_reg_bank == 3 { 1 } else { 0 };
+        self.refresh_inspector_cache();
+        self.status_message = format!("N64 CPU View: {}", self.n64_reg_bank_label());
+    }
+
+    /// Adjusts persistent N64 Control Stick deflection (clamped to `[-32767..=32767]`).
+    pub fn nudge_n64_analog(&mut self, dx: i16, dy: i16) {
+        if self.machine.descriptor().id != SystemId::N64 {
+            return;
+        }
+        self.n64_analog_x =
+            (i32::from(self.n64_analog_x) + i32::from(dx)).clamp(-32_767, 32_767) as i16;
+        self.n64_analog_y =
+            (i32::from(self.n64_analog_y) + i32::from(dy)).clamp(-32_767, 32_767) as i16;
+        self.status_message = format!(
+            "N64 Control Stick: ({}, {}) [o=Center]",
+            self.n64_analog_x, self.n64_analog_y
+        );
+    }
+
+    /// Pulses transient N64 Control Stick deflection for 6 frames (`i`/`j`/`k`/`l`).
+    pub fn pulse_n64_analog(&mut self, x: i16, y: i16) {
+        if self.machine.descriptor().id != SystemId::N64 {
+            return;
+        }
+        self.n64_analog_pulse_x = x;
+        self.n64_analog_pulse_y = y;
+        self.n64_analog_pulse_frames = 6;
+    }
+
+    /// Recenters the N64 Control Stick to `(0, 0)`.
+    pub fn center_n64_analog(&mut self) {
+        if self.machine.descriptor().id != SystemId::N64 {
+            return;
+        }
+        self.n64_analog_x = 0;
+        self.n64_analog_y = 0;
+        self.n64_analog_pulse_x = 0;
+        self.n64_analog_pulse_y = 0;
+        self.n64_analog_pulse_frames = 0;
+        self.status_message = String::from("N64 Control Stick centered (0, 0)");
+    }
+
+    /// Toggles N64 RSP execution mode between LLE and HLE (`F6`).
+    pub fn toggle_n64_rsp_mode(&mut self) {
+        #[cfg(feature = "sys-n64")]
+        {
+            let Some(n64) = self.machine.as_any_mut().downcast_mut::<N64Machine>() else {
+                return;
+            };
+            let next = match n64.config().rsp_mode {
+                RspMode::Lle => RspMode::Hle,
+                RspMode::Hle => RspMode::Lle,
+            };
+            n64.set_rsp_mode(next);
+            self.n64_rsp_hle = next == RspMode::Hle;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "N64 RSP Mode: {}",
+                if self.n64_rsp_hle { "HLE" } else { "LLE" }
+            );
+        }
+    }
+
+    /// Toggles N64 RDP presentation mode between WebGPU-LLE and HLE (`F11`).
+    pub fn toggle_n64_rdp_mode(&mut self) {
+        #[cfg(feature = "sys-n64")]
+        {
+            let Some(n64) = self.machine.as_any_mut().downcast_mut::<N64Machine>() else {
+                return;
+            };
+            let next = match n64.video_options().rdp_mode {
+                N64RdpMode::WebGpuLle => N64RdpMode::Hle,
+                N64RdpMode::Hle => N64RdpMode::WebGpuLle,
+            };
+            n64.set_rdp_mode(next);
+            self.n64_rdp_hle = next == N64RdpMode::Hle;
+            self.refresh_inspector_cache();
+            self.status_message = format!("N64 RDP Mode: {}", next.as_str());
+        }
+    }
+
+    /// Cycles N64 RDP internal resolution scale (`1x -> 2x -> 3x -> 4x -> 1x`, `F12`).
+    pub fn cycle_n64_scale(&mut self) {
+        #[cfg(feature = "sys-n64")]
+        {
+            let Some(n64) = self.machine.as_any_mut().downcast_mut::<N64Machine>() else {
+                return;
+            };
+            let mut opts = n64.video_options();
+            opts.internal_scale = (opts.internal_scale % 4) + 1;
+            n64.set_video_options(opts);
+            self.n64_scale = opts.internal_scale;
+            self.refresh_inspector_cache();
+            self.status_message = format!("N64 RDP Scale: {}x", opts.internal_scale);
+        }
+    }
+
+    /// Cycles N64 Player 1 Controller Pak (`Mempak -> Rumble -> None`, `M`).
+    pub fn cycle_n64_p1_pak(&mut self) {
+        #[cfg(feature = "sys-n64")]
+        {
+            let Some(n64) = self.machine.as_any_mut().downcast_mut::<N64Machine>() else {
+                return;
+            };
+            let next = match n64.config().controller_paks[0] {
+                N64PakKind::Mempak => N64PakKind::Rumble,
+                N64PakKind::Rumble => N64PakKind::None,
+                N64PakKind::None => N64PakKind::Mempak,
+            };
+            n64.set_controller_pak(0, next);
+            self.refresh_inspector_cache();
+            self.status_message = format!("N64 P1 Accessory Pak: {}", next.as_str());
+        }
     }
 
     /// Returns the active PSX DualShock left analog stick `(lx, ly)` in `[-32767..=32767]`.
@@ -1955,6 +2180,120 @@ impl TuiApp {
             Option<&'static str>,
         ) = (None, None, None, None);
 
+        #[cfg(feature = "sys-n64")]
+        let (n64_cpu_summary, n64_rcp_summary, n64_vi_ai_summary, n64_io_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<N64Machine>()
+            .map(|n64| {
+                let c = n64.config();
+                let v = n64.video_options();
+                let is_pal = n64.effective_is_pal();
+                self.n64_rsp_hle = c.rsp_mode == RspMode::Hle;
+                self.n64_rdp_hle = v.rdp_mode == N64RdpMode::Hle;
+                self.n64_expansion_pak = c.expansion_pak;
+                self.n64_scale = v.internal_scale;
+                self.n64_widescreen = v.widescreen_16x9;
+                self.n64_is_pal = is_pal;
+
+                let c0 = n64.cpu().cop0();
+                let valid_tlb = c0
+                    .tlb
+                    .iter()
+                    .filter(|e| ((e.entry_lo0 | e.entry_lo1) & 0x2) != 0)
+                    .count();
+                #[cfg(feature = "native-jit")]
+                let jit_lbl = if n64.native_jit_enabled() {
+                    format!(
+                        "Cranelift({}/{})",
+                        n64.native_jit().compilations(),
+                        n64.native_jit().jit_hits()
+                    )
+                } else if c.use_wasm_jit {
+                    String::from("WASM-JIT")
+                } else {
+                    String::from("Stage1-IR")
+                };
+                #[cfg(not(feature = "native-jit"))]
+                let jit_lbl = if c.use_wasm_jit {
+                    String::from("WASM-JIT")
+                } else {
+                    String::from("Stage1-IR")
+                };
+                let cpu_sum = format!(
+                    "SR:${:08X} CAUSE:${:08X} CNT:${:08X} TLB:{valid_tlb}/32 | {jit_lbl}",
+                    c0.status(),
+                    c0.cause(),
+                    c0.count(),
+                );
+
+                let bus = n64.bus();
+                let rsp_lbl = if self.n64_rsp_hle { "HLE" } else { "LLE" };
+                let rsp_run = if bus.rcp.rsp.is_halted() {
+                    "HALT"
+                } else {
+                    "RUN"
+                };
+                let rdp_lbl = v.rdp_mode.as_str();
+                let rcp_sum = format!(
+                    "RSP:{rsp_lbl}({rsp_run} PC:${:03X} ST:${:04X}) | RDP:{rdp_lbl} {}x DP:${:04X}",
+                    bus.rcp.rsp.pc,
+                    bus.rcp.rsp.status,
+                    v.internal_scale,
+                    bus.rcp.rdp.dp_status,
+                );
+
+                let (vw, vh) = bus.vi.active_dimensions();
+                let reg_lbl = if is_pal { "PAL50" } else { "NTSC60" };
+                let ram_mb = if c.expansion_pak { 8 } else { 4 };
+                let ai_hz = bus.ai.sample_rate_hz(is_pal);
+                let vi_ai_sum = format!(
+                    "VI:{vw}x{vh} {reg_lbl} AA:{} Gam:{} | AI:{ai_hz}Hz FIFO:{} | RDRAM:{ram_mb}MiB",
+                    if v.vi_aa_divot { "ON" } else { "OFF" },
+                    if v.vi_gamma { "ON" } else { "OFF" },
+                    bus.ai.fifo_count,
+                );
+
+                let paks: String = (0..4)
+                    .map(|p| {
+                        let ch = match bus.pif.controllers[p].pak {
+                            N64PakKind::Mempak => 'M',
+                            N64PakKind::Rumble => {
+                                if bus.pif.controllers[p].rumble_on {
+                                    '!'
+                                } else {
+                                    'R'
+                                }
+                            }
+                            N64PakKind::None => '-',
+                        };
+                        format!("P{}:{ch}", p + 1)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.n64_paks_label = paks.clone();
+                let p1 = &bus.pif.controllers[0];
+                let title = bus.cart.header.title.trim();
+                let title_lbl = if title.is_empty() { "N64" } else { title };
+                let io_sum = format!(
+                    "4P:[{paks}] Stick:({},{}) | {} {:?} Save:{:?}",
+                    p1.stick_x,
+                    p1.stick_y,
+                    title_lbl,
+                    bus.cart.cic,
+                    bus.cart_save.save_type,
+                );
+                (Some(cpu_sum), Some(rcp_sum), Some(vi_ai_sum), Some(io_sum))
+            })
+            .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-n64"))]
+        let (n64_cpu_summary, n64_rcp_summary, n64_vi_ai_summary, n64_io_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -1965,7 +2304,11 @@ impl TuiApp {
         let regs = insp.read_registers(self.selected_cpu_id);
         let pc16 = regs
             .iter()
-            .find(|r| r.name.eq_ignore_ascii_case("PC") || r.name.eq_ignore_ascii_case("EIP"))
+            .find(|r| {
+                r.name.eq_ignore_ascii_case("PC")
+                    || r.name.eq_ignore_ascii_case("EIP")
+                    || r.name.eq_ignore_ascii_case("SP_PC")
+            })
             .map(|r| r.value)
             .unwrap_or(0);
         let pc = if let Some(pbr) = regs.iter().find(|r| r.name.eq_ignore_ascii_case("PBR")) {
@@ -1993,6 +2336,11 @@ impl TuiApp {
             Vec::new()
         };
         let md_z80_registers = if system == SystemId::Md && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
+        let n64_rsp_registers = if system == SystemId::N64 && cpu_count >= 2 {
             insp.read_registers(1)
         } else {
             Vec::new()
@@ -2031,6 +2379,8 @@ impl TuiApp {
             (SystemId::Nes, _) => String::from("6502"),
             (SystemId::Pce, _) => String::from("HuC6280"),
             (SystemId::Pc98, _) => String::from(pc98_cpu_name.unwrap_or("x86")),
+            (SystemId::N64, 0) => String::from("VR4300i MIPS64"),
+            (SystemId::N64, 1) => String::from("RCP RSP"),
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -2060,6 +2410,7 @@ impl TuiApp {
             arm7_registers,
             sub_z80_registers,
             md_z80_registers,
+            n64_rsp_registers,
             coproc_name,
             coproc_registers,
             pc,
@@ -2090,6 +2441,10 @@ impl TuiApp {
             pc98_video_summary,
             pc98_audio_summary,
             pc98_storage_summary,
+            n64_cpu_summary,
+            n64_rcp_summary,
+            n64_vi_ai_summary,
+            n64_io_summary,
         };
     }
 
@@ -2126,6 +2481,15 @@ impl TuiApp {
             if self.machine.descriptor().id == SystemId::Psx {
                 self.psx_rumble_active = stats.rumble[0][0] > 0 || stats.rumble[0][1] > 0;
             }
+            if self.machine.descriptor().id == SystemId::N64 {
+                let mut rmask = 0u8;
+                for (p, motor) in stats.rumble.iter().enumerate() {
+                    if motor[0] > 0 || motor[1] > 0 {
+                        rmask |= 1u8 << p;
+                    }
+                }
+                self.n64_rumble_mask = rmask;
+            }
             self.total_frames = self.total_frames.saturating_add(1);
 
             if let Some(mov) = self.recording_movie.as_mut() {
@@ -2160,7 +2524,12 @@ impl TuiApp {
         let sys = self.machine.descriptor().id;
         let addr_w = if matches!(
             sys,
-            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx | SystemId::Pc98
+            SystemId::Nds
+                | SystemId::Gba
+                | SystemId::Psp
+                | SystemId::Psx
+                | SystemId::Pc98
+                | SystemId::N64
         ) || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
@@ -2277,7 +2646,12 @@ impl TuiApp {
         let sys = self.machine.descriptor().id;
         let addr_w = if matches!(
             sys,
-            SystemId::Nds | SystemId::Gba | SystemId::Psp | SystemId::Psx | SystemId::Pc98
+            SystemId::Nds
+                | SystemId::Gba
+                | SystemId::Psp
+                | SystemId::Psx
+                | SystemId::Pc98
+                | SystemId::N64
         ) || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
@@ -3061,6 +3435,9 @@ impl TuiApp {
         } else if self.machine.descriptor().id == SystemId::Psx {
             let (ax, ay) = self.psx_analog_xy();
             self.current_input.pad_axes[0] = [ax, ay, 0, 0, 0, 0];
+        } else if self.machine.descriptor().id == SystemId::N64 {
+            let (ax, ay) = self.n64_analog_xy();
+            self.current_input.pad_axes[0] = [ax, ay, 0, 0, 0, 0];
         } else {
             self.current_input.pad_axes[0] = [0; 6];
         }
@@ -3122,6 +3499,11 @@ impl TuiApp {
         if self.psx_analog_pulse_frames == 0 {
             self.psx_analog_pulse_x = 0;
             self.psx_analog_pulse_y = 0;
+        }
+        self.n64_analog_pulse_frames = self.n64_analog_pulse_frames.saturating_sub(1);
+        if self.n64_analog_pulse_frames == 0 {
+            self.n64_analog_pulse_x = 0;
+            self.n64_analog_pulse_y = 0;
         }
         for cols in &mut self.key_hold_frames {
             for rem in cols.iter_mut() {
@@ -3310,6 +3692,51 @@ impl TuiApp {
         let is_md = self.machine.descriptor().id == SystemId::Md;
         let is_sms = self.machine.descriptor().id == SystemId::Sms;
         let is_x68k = self.machine.descriptor().id == SystemId::X68k;
+        let is_n64 = self.machine.descriptor().id == SystemId::N64;
+
+        if is_n64 {
+            if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
+                self.cycle_n64_reg_bank();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(6) {
+                self.toggle_n64_rsp_mode();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.toggle_n64_rdp_mode();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.cycle_n64_scale();
+                return Ok(());
+            }
+            if key.code == KeyCode::Char('M') {
+                self.cycle_n64_p1_pak();
+                return Ok(());
+            }
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                match key.code {
+                    KeyCode::Up => {
+                        self.nudge_n64_analog(0, -8_192);
+                        return Ok(());
+                    }
+                    KeyCode::Down => {
+                        self.nudge_n64_analog(0, 8_192);
+                        return Ok(());
+                    }
+                    KeyCode::Left => {
+                        self.nudge_n64_analog(-8_192, 0);
+                        return Ok(());
+                    }
+                    KeyCode::Right => {
+                        self.nudge_n64_analog(8_192, 0);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         if is_md {
             if key.code == KeyCode::F(6) {
@@ -3670,6 +4097,18 @@ impl TuiApp {
             KeyCode::Char('8') if is_psx => {
                 self.press_gamepad_bit(button_bits::R3.trailing_zeros() as usize)
             }
+            KeyCode::Char('5') if is_n64 => {
+                self.press_gamepad_bit(button_bits::C_UP.trailing_zeros() as usize)
+            }
+            KeyCode::Char('6') if is_n64 => {
+                self.press_gamepad_bit(button_bits::C_DOWN.trailing_zeros() as usize)
+            }
+            KeyCode::Char('7') if is_n64 => {
+                self.press_gamepad_bit(button_bits::C_LEFT.trailing_zeros() as usize)
+            }
+            KeyCode::Char('8') if is_n64 => {
+                self.press_gamepad_bit(button_bits::C_RIGHT.trailing_zeros() as usize)
+            }
             KeyCode::Char('5') if is_x68k => self.toggle_x68k_layer(0),
             KeyCode::Char('6') if is_x68k => self.toggle_x68k_layer(1),
             KeyCode::Char('7') if is_x68k => self.toggle_x68k_layer(2),
@@ -3953,10 +4392,15 @@ impl TuiApp {
             {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
+            KeyCode::Char('a') if is_n64 => {
+                self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize);
+            }
             KeyCode::Char('w') if is_md || is_x68k => {
                 self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize);
             }
-            KeyCode::Char('w') if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce => {
+            KeyCode::Char('w')
+                if is_snes || is_nds || is_psp || is_gba || is_psx || is_pce || is_n64 =>
+            {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
             KeyCode::Char('e')
@@ -3967,7 +4411,8 @@ impl TuiApp {
                     || is_psx
                     || is_pce
                     || is_md
-                    || is_x68k =>
+                    || is_x68k
+                    || is_n64 =>
             {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
@@ -3985,6 +4430,11 @@ impl TuiApp {
             KeyCode::Char('j') if is_psx => self.pulse_psx_analog(-28_000, 0),
             KeyCode::Char('l') if is_psx => self.pulse_psx_analog(28_000, 0),
             KeyCode::Char('o') if is_psx => self.center_psx_analog(),
+            KeyCode::Char('i') if is_n64 => self.pulse_n64_analog(0, -28_000),
+            KeyCode::Char('k') if is_n64 => self.pulse_n64_analog(0, 28_000),
+            KeyCode::Char('j') if is_n64 => self.pulse_n64_analog(-28_000, 0),
+            KeyCode::Char('l') if is_n64 => self.pulse_n64_analog(28_000, 0),
+            KeyCode::Char('o') if is_n64 => self.center_n64_analog(),
             KeyCode::Char('l') if is_nds => self.toggle_nds_lid(),
             KeyCode::Char('t') if is_nds => self.toggle_nds_touch(),
             KeyCode::Char('k') if is_nds => self.pulse_nds_mic_blow(),

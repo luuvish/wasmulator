@@ -139,7 +139,11 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         nds_lcd_correction: args.nds_lcd_correction,
         psp_3d_scale: args.psp_3d_scale,
         psp_wasm_jit: args.psp_wasm_jit,
-        native_jit: args.native_jit,
+        native_jit: args.native_jit
+            || (system == wasmulator_core_api::SystemId::N64
+                && !args.n64_wasm_jit
+                && cfg!(feature = "native-jit")
+                && wasmulator_native_engine::native_jit_supported()),
         psp_lcd_correction: args.psp_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
         gb_palette: args.gb_palette.clone(),
@@ -183,6 +187,18 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         pc98_scanlines: args.pc98_scanlines,
         pc98_disk_index: args.pc98_disk_index,
         pc98_disk2_index: args.pc98_disk2_index,
+        n64_scale: args.n64_scale,
+        n64_rsp_mode: args.n64_rsp.clone(),
+        n64_rdp_mode: args.n64_rdp.clone(),
+        n64_expansion_pak: resolve_bool_override(
+            args.n64_expansion_pak,
+            args.no_n64_expansion_pak,
+        ),
+        n64_vi_aa_divot: resolve_bool_override(args.n64_vi_aa_divot, args.no_n64_vi_aa_divot),
+        n64_vi_gamma: resolve_bool_override(args.n64_vi_gamma, args.no_n64_vi_gamma),
+        n64_widescreen: args.n64_widescreen,
+        n64_pak: args.n64_pak.clone(),
+        n64_wasm_jit: args.n64_wasm_jit,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -213,6 +229,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("x68k-hle-standby")
             } else if system == wasmulator_core_api::SystemId::Pc98 {
                 String::from("pc98-hle-bios")
+            } else if system == wasmulator_core_api::SystemId::N64 {
+                String::from("n64-synthetic-smoke.z64")
             } else {
                 system.as_str().to_string()
             }

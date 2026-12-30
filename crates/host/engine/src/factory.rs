@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Shared 14-system native machine factory, Stage 2B Cranelift native JIT wiring,
+//! Shared 15-system native machine factory, Stage 2B Cranelift native JIT wiring,
 //! `.cue` multi-track mounting, and clean-room synthetic smoke ROM builders.
 
 use std::any::Any;
@@ -17,6 +17,10 @@ use wasmulator_gba::{GbaConfig, GbaMachine};
 use wasmulator_md::{MdConfig, MdMachine};
 #[cfg(feature = "sys-msx")]
 use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
+#[cfg(feature = "sys-n64")]
+use wasmulator_n64::{
+    parse_rsp_mode, N64Config, N64Machine, N64RdpMode, N64Region, N64VideoOptions, RspMode,
+};
 #[cfg(feature = "sys-nds")]
 use wasmulator_nds::{NdsConfig, NdsMachine};
 #[cfg(feature = "sys-nes")]
@@ -102,7 +106,7 @@ impl<T: Machine + Any + Send> NativeMachine for T {
 }
 
 /// Inspects live Stage 2B Cranelift native JIT telemetry on a concrete [`NativeMachine`],
-/// returning `Some(...)` for systems that wire a native Cranelift JIT (e.g. PSP).
+/// returning `Some(...)` for systems that wire a native Cranelift JIT (PSP, N64).
 #[must_use]
 pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJitRuntimeStats> {
     #[cfg(feature = "sys-psp")]
@@ -114,6 +118,15 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
             jit_hits: psp.native_jit().jit_hits(),
         });
     }
+    #[cfg(feature = "sys-n64")]
+    if let Some(n64) = machine.as_any().downcast_ref::<N64Machine>() {
+        return Some(NativeJitRuntimeStats {
+            enabled: n64.native_jit_enabled(),
+            active: n64.native_jit().is_native_active(),
+            compilations: n64.native_jit().compilations(),
+            jit_hits: n64.native_jit().jit_hits(),
+        });
+    }
     let _ = machine;
     None
 }
@@ -122,7 +135,7 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
 #[must_use]
 #[allow(clippy::vec_init_then_push)]
 pub fn available_systems() -> Vec<SystemId> {
-    let mut out = Vec::with_capacity(14);
+    let mut out = Vec::with_capacity(15);
     #[cfg(feature = "sys-nes")]
     out.push(SystemId::Nes);
     #[cfg(feature = "sys-msx")]
@@ -151,6 +164,8 @@ pub fn available_systems() -> Vec<SystemId> {
     out.push(SystemId::X68k);
     #[cfg(feature = "sys-pc98")]
     out.push(SystemId::Pc98);
+    #[cfg(feature = "sys-n64")]
+    out.push(SystemId::N64);
     out
 }
 
@@ -187,6 +202,18 @@ pub struct LoadSystemParams {
     pub scanlines: Option<bool>,
     #[serde(rename = "savePath", alias = "save_path", default)]
     pub save_path: Option<String>,
+    #[serde(rename = "expansionPak", alias = "expansion_pak", default)]
+    pub expansion_pak: Option<bool>,
+    #[serde(rename = "rspMode", alias = "rsp_mode", default)]
+    pub rsp_mode: Option<String>,
+    #[serde(rename = "rdpMode", alias = "rdp_mode", default)]
+    pub rdp_mode: Option<String>,
+    #[serde(rename = "viAaDivot", alias = "vi_aa_divot", default)]
+    pub vi_aa_divot: Option<bool>,
+    #[serde(rename = "viGamma", alias = "vi_gamma", default)]
+    pub vi_gamma: Option<bool>,
+    #[serde(rename = "widescreen16x9", alias = "widescreen_16x9", default)]
+    pub widescreen_16x9: Option<bool>,
 }
 
 /// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
@@ -457,6 +484,57 @@ pub fn create_native_machine_with_jit(
                 "sys-pc98 feature disabled",
             )))
         }
+        SystemId::N64 => {
+            #[cfg(feature = "sys-n64")]
+            {
+                let region = params
+                    .region
+                    .as_deref()
+                    .map(N64Region::parse_str)
+                    .unwrap_or(N64Region::Auto);
+                let expansion_pak = params.expansion_pak.unwrap_or_else(|| {
+                    !params.profile.as_deref().is_some_and(|p| {
+                        p.eq_ignore_ascii_case("4mb")
+                            || p.eq_ignore_ascii_case("4m")
+                            || p.eq_ignore_ascii_case("standard")
+                    })
+                });
+                let rsp_mode = params
+                    .rsp_mode
+                    .as_deref()
+                    .map(parse_rsp_mode)
+                    .unwrap_or(RspMode::Lle);
+                let rdp_mode = params
+                    .rdp_mode
+                    .as_deref()
+                    .map(N64RdpMode::parse_str)
+                    .unwrap_or(N64RdpMode::WebGpuLle);
+                let cfg = N64Config {
+                    region,
+                    rsp_mode,
+                    expansion_pak,
+                    video: N64VideoOptions {
+                        internal_scale: scale,
+                        rdp_mode,
+                        vi_aa_divot: params.vi_aa_divot.unwrap_or(true),
+                        vi_gamma: params.vi_gamma.unwrap_or(true),
+                        widescreen_16x9: params.widescreen_16x9.unwrap_or(false),
+                    },
+                    software_rdp_enabled: true,
+                    use_wasm_jit: false,
+                    ..N64Config::default()
+                };
+                let mut machine = N64Machine::with_config(cfg);
+                if prefer_cranelift && native_jit_supported() {
+                    machine.set_native_jit_enabled(true);
+                }
+                Ok(Box::new(machine))
+            }
+            #[cfg(not(feature = "sys-n64"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-n64 feature disabled",
+            )))
+        }
     }
 }
 
@@ -540,6 +618,11 @@ pub fn mount_synthetic_smoke(
         #[cfg(feature = "sys-sms")]
         SystemId::Sms => {
             let rom = wasmulator_sms::build_synthetic_sms_smoke_rom();
+            machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
+        }
+        #[cfg(feature = "sys-n64")]
+        SystemId::N64 => {
+            let rom = wasmulator_n64::build_synthetic_smoke_z64();
             machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
         }
         _ => {}
@@ -655,12 +738,12 @@ mod tests {
     use wasmulator_core_api::{FrameContext, InputFrame, VecAudioSink};
 
     #[test]
-    fn native_factory_instantiates_all_14_systems() {
+    fn native_factory_instantiates_all_15_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            14,
-            "all-systems default feature must compile all 14 systems"
+            15,
+            "all-systems default feature must compile all 15 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -670,6 +753,79 @@ mod tests {
             let machine = create_native_machine(sys, &params)
                 .unwrap_or_else(|e| panic!("failed to instantiate {sys}: {e}"));
             assert_eq!(machine.descriptor().id, sys);
+        }
+    }
+
+    #[cfg(feature = "sys-n64")]
+    #[test]
+    fn n64_factory_runs_smoke_all_endians_config_and_native_jit() {
+        use wasmulator_n64::{build_synthetic_smoke_z64, convert_z64_endian, RomEndian};
+
+        // 1. Default NTSC 8 MiB Expansion Pak + Cranelift native JIT when host supports it
+        let params = LoadSystemParams {
+            system: String::from("n64"),
+            region: Some(String::from("ntsc")),
+            expansion_pak: Some(true),
+            rsp_mode: Some(String::from("lle")),
+            rdp_mode: Some(String::from("webgpu-lle")),
+            internal_scale: Some(2),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine_with_jit(SystemId::N64, &params, true).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::N64);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::N64).unwrap();
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            let stats = machine.run_frame(&mut ctx).unwrap();
+            assert!(stats.cycles_executed > 0);
+        }
+        let meta = fb.meta(0).expect("N64 display 0");
+        assert!(meta.presented);
+        assert!(meta.width >= 320 && meta.height >= 240);
+
+        let jit_stats = inspect_native_jit_stats(machine.as_ref()).expect("N64 JIT stats");
+        assert_eq!(jit_stats.enabled, native_jit_supported());
+
+        // 2. PAL 4 MiB + HLE RSP/RDP + .v64 / .n64 endianness normalization + save/mempak slots
+        let pal_params = LoadSystemParams {
+            system: String::from("n64"),
+            region: Some(String::from("pal")),
+            expansion_pak: Some(false),
+            rsp_mode: Some(String::from("hle")),
+            rdp_mode: Some(String::from("hle")),
+            ..Default::default()
+        };
+        let mut pal_m = create_native_machine_with_jit(SystemId::N64, &pal_params, false).unwrap();
+        let pal_jit = inspect_native_jit_stats(pal_m.as_ref()).expect("N64 JIT stats");
+        assert!(!pal_jit.enabled);
+        let z64 = build_synthetic_smoke_z64();
+        for endian in [RomEndian::Z64, RomEndian::V64, RomEndian::N64] {
+            let img = convert_z64_endian(&z64, endian);
+            pal_m
+                .mount_media(0, Box::new(MemoryBlockStorage::new_read_only(img)))
+                .unwrap();
+            pal_m
+                .mount_media(
+                    1,
+                    Box::new(MemoryBlockStorage::new_writable(vec![0u8; 2048])),
+                )
+                .unwrap();
+            pal_m
+                .mount_media(
+                    2,
+                    Box::new(MemoryBlockStorage::new_writable(vec![0u8; 32 * 1024])),
+                )
+                .unwrap();
+            let mut pfb = allocate_framebuffer_for_descriptor(pal_m.descriptor());
+            let mut paudio = VecAudioSink::with_capacity_frames(2048);
+            pfb.begin_frame();
+            let mut pctx = FrameContext::new(&input, &mut pfb, &mut paudio);
+            let pstats = pal_m.run_frame(&mut pctx).unwrap();
+            assert!(pstats.cycles_executed > 0);
         }
     }
 

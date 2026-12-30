@@ -278,6 +278,7 @@ pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
         "sms" | "gg" | "sg" => Some(SystemId::Sms),
         "xdf" | "dim" | "hdf" | "hds" => Some(SystemId::X68k),
         "fdi" | "d98" | "hdm" | "nfd" | "hdi" | "nhd" | "thd" => Some(SystemId::Pc98),
+        "z64" | "v64" | "n64" => Some(SystemId::N64),
         "iso" | "cue" | "chd" | "bin" => Some(SystemId::Psx),
         _ => None,
     }
@@ -309,6 +310,11 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
         (SystemId::X68k, "hdf" | "hds") => 2,
         (SystemId::Pc98, "hdi" | "nhd" | "thd") => 2,
         (SystemId::Pc98, "cue" | "iso" | "chd") => 3,
+        (SystemId::N64, "eep" | "sra" | "fla" | "sav" | "srm") => 1,
+        (SystemId::N64, "mpk" | "mpk1") => 2,
+        (SystemId::N64, "mpk2") => 3,
+        (SystemId::N64, "mpk3") => 4,
+        (SystemId::N64, "mpk4") => 5,
         _ => 0,
     }
 }
@@ -378,5 +384,46 @@ mod tests {
         assert_eq!(reopened.read_all().unwrap(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infers_n64_extensions_and_media_slots() {
+        for ext in ["z64", "v64", "n64", "Z64", "V64", "N64"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::N64));
+        }
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::N64, Path::new("demo.z64")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::N64, Path::new("demo.v64")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::N64, Path::new("demo.n64")),
+            0
+        );
+        for save in ["game.eep", "game.sra", "game.fla", "game.sav", "game.srm"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::N64, Path::new(save)),
+                1
+            );
+        }
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::N64, Path::new("p1.mpk")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::N64, Path::new("p2.mpk2")),
+            3
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::N64, Path::new("p3.mpk3")),
+            4
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::N64, Path::new("p4.mpk4")),
+            5
+        );
     }
 }

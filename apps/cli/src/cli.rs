@@ -49,8 +49,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -377,6 +377,54 @@ pub struct RunArgs {
     /// Sub-disk index (0-based) for a concatenated multi-disk `.d88` mounted on PC-98 FDD1.
     #[arg(long)]
     pub pc98_disk2_index: Option<usize>,
+
+    /// Internal N64 RDP resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "n64-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub n64_scale: Option<u8>,
+
+    /// N64 RSP execution mode (`lle` [default] or `hle`).
+    #[arg(long)]
+    pub n64_rsp: Option<String>,
+
+    /// N64 RDP presentation mode (`webgpu-lle` [default] or `hle`).
+    #[arg(long)]
+    pub n64_rdp: Option<String>,
+
+    /// Enable or disable N64 8 MiB Expansion Pak RDRAM (`true`/`false`; defaults to `true` [8 MiB]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_expansion_pak: Option<bool>,
+
+    /// Disable N64 Expansion Pak (use standard 4 MiB RDRAM).
+    #[arg(long, default_value_t = false, conflicts_with = "n64_expansion_pak")]
+    pub no_n64_expansion_pak: bool,
+
+    /// Enable or disable N64 VI anti-aliasing & divot filter (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_vi_aa_divot: Option<bool>,
+
+    /// Disable N64 VI anti-aliasing & divot filter.
+    #[arg(long, default_value_t = false, conflicts_with = "n64_vi_aa_divot")]
+    pub no_n64_vi_aa_divot: bool,
+
+    /// Enable or disable N64 VI hardware gamma curve (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_vi_gamma: Option<bool>,
+
+    /// Disable N64 VI hardware gamma curve.
+    #[arg(long, default_value_t = false, conflicts_with = "n64_vi_gamma")]
+    pub no_n64_vi_gamma: bool,
+
+    /// Enable optional N64 16:9 widescreen aspect hack.
+    #[arg(long, default_value_t = false)]
+    pub n64_widescreen: bool,
+
+    /// N64 Player 1 controller accessory pak (`mempak` [default], `rumble`, `none`).
+    #[arg(long)]
+    pub n64_pak: Option<String>,
+
+    /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub n64_wasm_jit: bool,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -751,6 +799,54 @@ pub struct BenchArgs {
     #[arg(long)]
     pub pc98_disk2_index: Option<usize>,
 
+    /// Internal N64 RDP resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "n64-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub n64_scale: Option<u8>,
+
+    /// N64 RSP execution mode (`lle` [default] or `hle`).
+    #[arg(long)]
+    pub n64_rsp: Option<String>,
+
+    /// N64 RDP presentation mode (`webgpu-lle` [default] or `hle`).
+    #[arg(long)]
+    pub n64_rdp: Option<String>,
+
+    /// Enable or disable N64 8 MiB Expansion Pak RDRAM (`true`/`false`; defaults to `true` [8 MiB]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_expansion_pak: Option<bool>,
+
+    /// Disable N64 Expansion Pak (use standard 4 MiB RDRAM).
+    #[arg(long, default_value_t = false, conflicts_with = "n64_expansion_pak")]
+    pub no_n64_expansion_pak: bool,
+
+    /// Enable or disable N64 VI anti-aliasing & divot filter (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_vi_aa_divot: Option<bool>,
+
+    /// Disable N64 VI anti-aliasing & divot filter.
+    #[arg(long, default_value_t = false, conflicts_with = "n64_vi_aa_divot")]
+    pub no_n64_vi_aa_divot: bool,
+
+    /// Enable or disable N64 VI hardware gamma curve (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_vi_gamma: Option<bool>,
+
+    /// Disable N64 VI hardware gamma curve.
+    #[arg(long, default_value_t = false, conflicts_with = "n64_vi_gamma")]
+    pub no_n64_vi_gamma: bool,
+
+    /// Enable optional N64 16:9 widescreen aspect hack.
+    #[arg(long, default_value_t = false)]
+    pub n64_widescreen: bool,
+
+    /// N64 Player 1 controller accessory pak (`mempak` [default], `rumble`, `none`).
+    #[arg(long)]
+    pub n64_pak: Option<String>,
+
+    /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub n64_wasm_jit: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -843,6 +939,18 @@ impl Default for BenchArgs {
             pc98_scanlines: false,
             pc98_disk_index: None,
             pc98_disk2_index: None,
+            n64_scale: None,
+            n64_rsp: None,
+            n64_rdp: None,
+            n64_expansion_pak: None,
+            no_n64_expansion_pak: false,
+            n64_vi_aa_divot: None,
+            no_n64_vi_aa_divot: false,
+            n64_vi_gamma: None,
+            no_n64_vi_gamma: false,
+            n64_widescreen: false,
+            n64_pak: None,
+            n64_wasm_jit: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -1223,6 +1331,54 @@ pub struct DebugArgs {
     #[arg(long)]
     pub pc98_disk2_index: Option<usize>,
 
+    /// Internal N64 RDP resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "n64-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub n64_scale: Option<u8>,
+
+    /// N64 RSP execution mode (`lle` [default] or `hle`).
+    #[arg(long)]
+    pub n64_rsp: Option<String>,
+
+    /// N64 RDP presentation mode (`webgpu-lle` [default] or `hle`).
+    #[arg(long)]
+    pub n64_rdp: Option<String>,
+
+    /// Enable or disable N64 8 MiB Expansion Pak RDRAM (`true`/`false`; defaults to `true` [8 MiB]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_expansion_pak: Option<bool>,
+
+    /// Disable N64 Expansion Pak (use standard 4 MiB RDRAM).
+    #[arg(long, default_value_t = false, conflicts_with = "n64_expansion_pak")]
+    pub no_n64_expansion_pak: bool,
+
+    /// Enable or disable N64 VI anti-aliasing & divot filter (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_vi_aa_divot: Option<bool>,
+
+    /// Disable N64 VI anti-aliasing & divot filter.
+    #[arg(long, default_value_t = false, conflicts_with = "n64_vi_aa_divot")]
+    pub no_n64_vi_aa_divot: bool,
+
+    /// Enable or disable N64 VI hardware gamma curve (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_vi_gamma: Option<bool>,
+
+    /// Disable N64 VI hardware gamma curve.
+    #[arg(long, default_value_t = false, conflicts_with = "n64_vi_gamma")]
+    pub no_n64_vi_gamma: bool,
+
+    /// Enable optional N64 16:9 widescreen aspect hack.
+    #[arg(long, default_value_t = false)]
+    pub n64_widescreen: bool,
+
+    /// N64 Player 1 controller accessory pak (`mempak` [default], `rumble`, `none`).
+    #[arg(long)]
+    pub n64_pak: Option<String>,
+
+    /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub n64_wasm_jit: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -1561,6 +1717,54 @@ pub struct TuiArgs {
     #[arg(long)]
     pub pc98_disk2_index: Option<usize>,
 
+    /// Internal N64 RDP resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "n64-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub n64_scale: Option<u8>,
+
+    /// N64 RSP execution mode (`lle` [default] or `hle`).
+    #[arg(long)]
+    pub n64_rsp: Option<String>,
+
+    /// N64 RDP presentation mode (`webgpu-lle` [default] or `hle`).
+    #[arg(long)]
+    pub n64_rdp: Option<String>,
+
+    /// Enable or disable N64 8 MiB Expansion Pak RDRAM (`true`/`false`; defaults to `true` [8 MiB]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_expansion_pak: Option<bool>,
+
+    /// Disable N64 Expansion Pak (use standard 4 MiB RDRAM).
+    #[arg(long, default_value_t = false, conflicts_with = "n64_expansion_pak")]
+    pub no_n64_expansion_pak: bool,
+
+    /// Enable or disable N64 VI anti-aliasing & divot filter (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_vi_aa_divot: Option<bool>,
+
+    /// Disable N64 VI anti-aliasing & divot filter.
+    #[arg(long, default_value_t = false, conflicts_with = "n64_vi_aa_divot")]
+    pub no_n64_vi_aa_divot: bool,
+
+    /// Enable or disable N64 VI hardware gamma curve (`true`/`false`; defaults to `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub n64_vi_gamma: Option<bool>,
+
+    /// Disable N64 VI hardware gamma curve.
+    #[arg(long, default_value_t = false, conflicts_with = "n64_vi_gamma")]
+    pub no_n64_vi_gamma: bool,
+
+    /// Enable optional N64 16:9 widescreen aspect hack.
+    #[arg(long, default_value_t = false)]
+    pub n64_widescreen: bool,
+
+    /// N64 Player 1 controller accessory pak (`mempak` [default], `rumble`, `none`).
+    #[arg(long)]
+    pub n64_pak: Option<String>,
+
+    /// Enable Stage 2A WASM-JIT CPU backend on N64 (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub n64_wasm_jit: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -1689,7 +1893,7 @@ pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) 
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98, n64)"
         ))
     })
 }
@@ -1818,6 +2022,11 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("thd")
     {
         Some(SystemId::Pc98)
+    } else if ext.eq_ignore_ascii_case("z64")
+        || ext.eq_ignore_ascii_case("v64")
+        || ext.eq_ignore_ascii_case("n64")
+    {
+        Some(SystemId::N64)
     } else {
         None
     }
@@ -1856,7 +2065,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms|x68k|pc98> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms|x68k|pc98|n64> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64)",
     )))
 }
 
@@ -2310,6 +2519,52 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((1, path));
+        } else if system == SystemId::N64
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("eep")
+                    || e.eq_ignore_ascii_case("sra")
+                    || e.eq_ignore_ascii_case("fla")
+                    || e.eq_ignore_ascii_case("sav")
+                    || e.eq_ignore_ascii_case("srm")
+            })
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else if system == SystemId::N64
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("mpk")
+                    || e.eq_ignore_ascii_case("mpk1")
+                    || e.eq_ignore_ascii_case("mpk2")
+                    || e.eq_ignore_ascii_case("mpk3")
+                    || e.eq_ignore_ascii_case("mpk4")
+            })
+        {
+            let ext_lc = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let slot_id = match ext_lc.as_str() {
+                "mpk1" => 2,
+                "mpk2" => 3,
+                "mpk3" => 4,
+                "mpk4" => 5,
+                _ => (2u8..=5u8)
+                    .find(|&s| !extra.iter().any(|&(used, _)| used == s))
+                    .unwrap_or(2),
+            };
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
         } else {
             return Err(CliError::InvalidArgument(format!(
                 "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
@@ -2957,7 +3212,9 @@ mod tests {
         assert_eq!(parse_system_id("X68K").unwrap(), SystemId::X68k);
         assert_eq!(parse_system_id("pc98").unwrap(), SystemId::Pc98);
         assert_eq!(parse_system_id("PC98").unwrap(), SystemId::Pc98);
-        let err = parse_system_id("n64").unwrap_err().to_string();
+        assert_eq!(parse_system_id("n64").unwrap(), SystemId::N64);
+        assert_eq!(parse_system_id("N64").unwrap(), SystemId::N64);
+        let err = parse_system_id("dc").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
@@ -2966,6 +3223,7 @@ mod tests {
         assert!(err.contains("sms"), "error should list sms: {err}");
         assert!(err.contains("x68k"), "error should list x68k: {err}");
         assert!(err.contains("pc98"), "error should list pc98: {err}");
+        assert!(err.contains("n64"), "error should list n64: {err}");
     }
 
     #[test]
@@ -4032,5 +4290,93 @@ mod tests {
             "--psp-wasm-jit",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_n64_extensions_and_runtime_flags() {
+        assert_eq!(parse_system_id("n64").unwrap(), SystemId::N64);
+        assert_eq!(parse_system_id("N64").unwrap(), SystemId::N64);
+
+        for sample in [
+            "homebrew.z64",
+            "homebrew.v64",
+            "homebrew.n64",
+            "DEMO.Z64",
+            "DEMO.V64",
+            "DEMO.N64",
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(SystemId::N64),
+                "expected SystemId::N64 for '{sample}'"
+            );
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                SystemId::N64
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.z64",
+            "--media",
+            "game.eep",
+            "--media",
+            "p1.mpk",
+            "--region",
+            "pal",
+            "--n64-scale",
+            "2",
+            "--n64-rsp",
+            "hle",
+            "--n64-rdp",
+            "hle",
+            "--no-n64-expansion-pak",
+            "--no-n64-vi-aa-divot",
+            "--no-n64-vi-gamma",
+            "--n64-widescreen",
+            "--n64-pak",
+            "rumble",
+            "--native-jit",
+            "--frames",
+            "30",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            resolve_system_id(run.system.as_deref(), &run.media, &[]).unwrap(),
+            SystemId::N64
+        );
+        let (primary, extra) = collect_all_media_slots(
+            SystemId::N64,
+            &run.media,
+            run.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(primary, Some(PathBuf::from("demo.z64")));
+        assert_eq!(
+            extra,
+            vec![
+                (1, PathBuf::from("game.eep")),
+                (2, PathBuf::from("p1.mpk")),
+            ]
+        );
+        assert_eq!(run.n64_scale, Some(2));
+        assert_eq!(run.n64_rsp.as_deref(), Some("hle"));
+        assert_eq!(run.n64_rdp.as_deref(), Some("hle"));
+        assert!(run.no_n64_expansion_pak);
+        assert!(run.no_n64_vi_aa_divot);
+        assert!(run.no_n64_vi_gamma);
+        assert!(run.n64_widescreen);
+        assert_eq!(run.n64_pak.as_deref(), Some("rumble"));
+        assert!(run.native_jit);
     }
 }

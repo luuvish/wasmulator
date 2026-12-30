@@ -370,6 +370,29 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::N64 {
+        let ram = if app.n64_expansion_pak { "8M" } else { "4M" };
+        let rsp = if app.n64_rsp_hle { "HLE" } else { "LLE" };
+        let reg = if app.n64_is_pal { "PAL" } else { "NTSC" };
+        let (ax, ay) = app.n64_analog_xy();
+        let stick_tag = if ax != 0 || ay != 0 {
+            format!(" STICK({ax},{ay})")
+        } else {
+            String::new()
+        };
+        let rumble_tag = if app.n64_rumble_mask != 0 {
+            format!(" RUMBLE(0x{:X})", app.n64_rumble_mask)
+        } else {
+            String::new()
+        };
+        Span::styled(
+            format!(
+                " CPU:VR4300i [{}|{ram}|{rsp}|{}x|{reg}{stick_tag}{rumble_tag}] ",
+                app.n64_reg_bank_label(),
+                app.n64_scale.clamp(1, 4)
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -427,6 +450,15 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
             .map(|m| m.height)
             .unwrap_or(400);
         format!(" 640x{h} 4:3")
+    } else if sys == SystemId::N64 {
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((320, 240));
+        let aspect = if app.n64_widescreen { "16:9" } else { "4:3" };
+        format!(" {w}x{h} {aspect}")
     } else {
         app.framebuffer
             .meta(0)
@@ -484,6 +516,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_sms = sys == SystemId::Sms;
     let is_x68k = sys == SystemId::X68k;
     let is_pc98 = sys == SystemId::Pc98;
+    let is_n64 = sys == SystemId::N64;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -495,6 +528,12 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             " [2] CPU: {} [{}] [F3=R3000A/COP0/GTE] & Breakpoints ",
             cache.cpu_label,
             app.psx_reg_bank_label()
+        )
+    } else if is_n64 {
+        format!(
+            " [2] CPU: {} [{}] [F3=GPR/COP0/FPU/RSP] & Breakpoints ",
+            cache.cpu_label,
+            app.n64_reg_bank_label()
         )
     } else if is_x68k {
         if app.x68k_is_030 {
@@ -688,6 +727,41 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     .iter()
                     .filter(|r| r.name == "PC" || r.name.starts_with("FP"))
                     .collect(),
+            }
+        } else if is_n64 {
+            match app.n64_reg_bank % 4 {
+                0 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        r.name.starts_with('$') || matches!(r.name.as_ref(), "PC" | "HI" | "LO")
+                    })
+                    .collect(),
+                1 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| r.name == "PC" || r.name.starts_with("COP0_"))
+                    .collect(),
+                2 => cache
+                    .registers
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.name.as_ref(),
+                            "PC" | "FCR0"
+                                | "FCR31"
+                                | "MI_INTR"
+                                | "MI_MASK"
+                                | "VI_CTRL"
+                                | "VI_ORIGIN"
+                                | "VI_V_CURRENT"
+                                | "AI_STATUS"
+                                | "SI_STATUS"
+                                | "CYC"
+                        )
+                    })
+                    .collect(),
+                _ => cache.registers.iter().collect(),
             }
         } else if is_pc98 {
             cache
@@ -1087,7 +1161,22 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
-    let addr_w = if is_nds || is_psp || is_gba || is_psx || is_pc98 || (is_x68k && app.x68k_is_030)
+    if is_n64 {
+        if let Some(cpu_sum) = &cache.n64_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VR4300i: {cpu_sum}"),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+    }
+
+    let addr_w = if is_nds
+        || is_psp
+        || is_gba
+        || is_psx
+        || is_pc98
+        || (is_n64 && cache.selected_cpu_id == 0)
+        || (is_x68k && app.x68k_is_030)
     {
         8
     } else if ((is_snes || is_md) && cache.selected_cpu_id != 1) || is_x68k {
@@ -1270,6 +1359,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_sms = sys == SystemId::Sms;
     let is_x68k = sys == SystemId::X68k;
     let is_pc98 = sys == SystemId::Pc98;
+    let is_n64 = sys == SystemId::N64;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -1297,6 +1387,11 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )
     } else if is_pc98 {
         String::from(" [4] PC-98 GDC / GRCG / EGC / PEGC / OPNA / CoW ")
+    } else if is_n64 {
+        format!(
+            " [4] N64 VR4300i / COP0-TLB / RSP / RDP / VI / 4P-IO (SL:{:03}) ",
+            v.scanline
+        )
     } else if is_snes {
         format!(
             " [4] S-PPU / VRAM / CGRAM / OAM (SL:{:03} DOT:{:03}) [5-9=BG/OBJ] ",
@@ -1533,6 +1628,38 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             lines.push(Line::from(Span::styled(
                 format!("STO : {sto}"),
                 Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
+    // Nintendo 64 VR4300i/COP0-TLB, RCP (RSP/RDP), VI/AI/RDRAM, and 4P/Analog/Rumble/Save telemetry
+    if is_n64 {
+        if let Some(cpu) = &app.inspector_cache.n64_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("CPU : {cpu}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(rcp) = &app.inspector_cache.n64_rcp_summary {
+            lines.push(Line::from(Span::styled(
+                format!("RCP : {rcp}"),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(vi_ai) = &app.inspector_cache.n64_vi_ai_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VI  : {vi_ai}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(io) = &app.inspector_cache.n64_io_summary {
+            lines.push(Line::from(Span::styled(
+                format!("IO  : {io}"),
+                Style::default().fg(Color::Cyan),
             )));
         }
     }
@@ -1919,6 +2046,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_sms = app.machine.descriptor().id == SystemId::Sms;
     let is_x68k = app.machine.descriptor().id == SystemId::X68k;
     let is_pc98 = app.machine.descriptor().id == SystemId::Pc98;
+    let is_n64 = app.machine.descriptor().id == SystemId::N64;
     let hints = if is_x68k && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
     } else if is_x68k {
@@ -1955,6 +2083,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z=A x=B e=C d=X a=Y w=Z s=Mode Ret=Start] [F3]68k/Z80 [F6]3B/6B [F11]SprLim [F12]Comp [F5/F9]State [?]Help [q]Quit"
     } else if is_sms {
         " [z=Btn1 x=Btn2 Ret=Pause/Start] [F6]FM-Mode [F11]SprLim [F12]GG-CC [Space/p]Pause [F5/F9]State [r/R]Rewind [?]Help"
+    } else if is_n64 {
+        " [z=A x=B a=Z w/e=L/R 5-8=C-Btns i/j/k/l=Stick o=Ctr] [F3]CPU/TLB/RSP [F6]RSP [F11]RDP [F12]Scale [M]Pak [?]Help"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -2016,6 +2146,9 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
   PC-9801/21: Space/Arrows/Enter -> 16x8 Matrix+Joypad  p/F2=Pause\n\
               F6/Ctrl+K=16x8 KB Capture  F11=Intl/JIS  F12=24kHz Scanlines\n\
               F8=Swap/Eject FDD0  Shift+F8/Alt+8=Swap/Eject FDD1\n\
+  N64 Pad/IO: Z=A  X=B  A=Z  W=L  E=R  5/6/7/8=C-U/D/L/R  Enter=Start  M=Pak\n\
+              i/j/k/l=Stick Pulse  Shift+Arrows=Stick Nudge  o=Center Stick\n\
+  N64 Debug : F3/C=GPR/COP0-TLB/FPU-HW/RSP  F6=RSP LLE/HLE  F11=RDP  F12=Scale\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
@@ -2405,6 +2538,36 @@ mod tests {
             assert!(pc98_screen.contains("STO :"));
             assert!(pc98_screen.contains("[Space]PC98-Space"));
             assert!(pc98_screen.contains("[F8/S+F8]FDD0/1"));
+        }
+
+        #[cfg(feature = "sys-n64")]
+        {
+            let n64_m = wasmulator_n64::N64Machine::new();
+            let mut n64_app = TuiApp::new(
+                Box::new(n64_m),
+                String::from("n64-synthetic-smoke.z64"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            n64_app.step_frame().unwrap();
+            let n64_screen = render_screen(&n64_app);
+            assert!(n64_screen.contains("CPU: VR4300i MIPS64 [GPR]"));
+            assert!(n64_screen.contains("VR4300i: SR:$"));
+            assert!(n64_screen.contains("320x240 4:3"));
+            assert!(n64_screen.contains("N64 VR4300i / COP0-TLB / RSP / RDP / VI / 4P-IO"));
+            assert!(n64_screen.contains("RCP :"));
+            assert!(n64_screen.contains("VI  :"));
+            assert!(n64_screen.contains("IO  :"));
+            assert!(n64_screen.contains("[F3]CPU/TLB/RSP"));
+
+            // Cycle to RSP view (`F3` x 3) and verify RSP CPU panel renders cleanly
+            n64_app.cycle_n64_reg_bank();
+            n64_app.cycle_n64_reg_bank();
+            n64_app.cycle_n64_reg_bank();
+            let rsp_screen = render_screen(&n64_app);
+            assert!(rsp_screen.contains("CPU: RCP RSP [RSP]"));
         }
     }
 }
