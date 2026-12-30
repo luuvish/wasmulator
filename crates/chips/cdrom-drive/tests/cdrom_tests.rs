@@ -2529,3 +2529,198 @@ fn xa_adpcm_raw_2352_sector_pipeline_and_serde_bounds() {
     assert_eq!(samples.len(), 2016);
     assert_eq!(samples[0], (256, 512)); // (1 << 12) >> 4 = 256, (2 << 12) >> 4 = 512
 }
+
+/// Synthetic DiscJuggler `.cdi` v2 / v3 / v3.5 container builder for unit testing.
+struct SyntheticCdiTrack<'a> {
+    mode: u32,
+    sector_size_code: u32,
+    control: u32,
+    start_lba: u32,
+    pregap: u32,
+    length: u32,
+    extra_flag: u32,
+    payload: &'a [u8],
+}
+
+fn build_synthetic_cdi(
+    version: CdiVersion,
+    sessions: &[&[SyntheticCdiTrack<'_>]],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for sess in sessions {
+        for tr in *sess {
+            out.extend_from_slice(tr.payload);
+        }
+    }
+    let header_offset = out.len() as u32;
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&(sessions.len() as u16).to_le_bytes());
+    for sess in sessions {
+        meta.extend_from_slice(&(sess.len() as u16).to_le_bytes());
+        for tr in *sess {
+            meta.extend_from_slice(&tr.extra_flag.to_le_bytes());
+            if tr.extra_flag != 0 {
+                meta.extend_from_slice(&[0u8; 8]);
+            }
+            meta.extend_from_slice(&CDI_TRACK_START_MARK);
+            meta.extend_from_slice(&CDI_TRACK_START_MARK);
+            meta.extend_from_slice(&[0xAB, 0x00, 0x10, 0x02]);
+            let name = b"synthetic.cdi";
+            meta.push(name.len() as u8);
+            meta.extend_from_slice(name);
+            meta.extend_from_slice(&[0u8; 11]);
+            meta.extend_from_slice(&2u32.to_le_bytes());
+            meta.extend_from_slice(&0u32.to_le_bytes());
+            // Extended flag 0x8000_0000 + 8 bytes (standard DiscJuggler layout)
+            meta.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+            meta.extend_from_slice(&[0u8; 8]);
+            meta.extend_from_slice(&2u16.to_le_bytes());
+            meta.extend_from_slice(&tr.pregap.to_le_bytes());
+            meta.extend_from_slice(&tr.length.to_le_bytes());
+            meta.extend_from_slice(&[0u8; 6]);
+            meta.extend_from_slice(&tr.mode.to_le_bytes());
+            meta.extend_from_slice(&[0u8; 12]);
+            meta.extend_from_slice(&tr.start_lba.to_le_bytes());
+            let total_len = tr.pregap + tr.length;
+            meta.extend_from_slice(&total_len.to_le_bytes());
+            meta.extend_from_slice(&[0u8; 16]);
+            meta.extend_from_slice(&tr.sector_size_code.to_le_bytes());
+            meta.extend_from_slice(&tr.control.to_le_bytes());
+            meta.extend_from_slice(&[0u8; 25]);
+            if version != CdiVersion::V2 {
+                meta.extend_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+                meta.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                meta.extend_from_slice(&[0u8; 78]);
+            }
+        }
+        // Session footer: 12B for v2, 13B for v3 / v3.5.
+        meta.extend_from_slice(&[0u8; 12]);
+        if version != CdiVersion::V2 {
+            meta.push(0);
+        }
+    }
+    out.extend_from_slice(&meta);
+    let footer_len = (meta.len() + 8) as u32;
+    out.extend_from_slice(&version.to_u32().to_le_bytes());
+    let header_val = match version {
+        CdiVersion::V2 | CdiVersion::V3 => header_offset,
+        CdiVersion::V35 => footer_len,
+    };
+    out.extend_from_slice(&header_val.to_le_bytes());
+    out
+}
+
+#[test]
+fn discjuggler_cdi_v2_v3_v35_multisession_modes_toc_and_sector_reads() {
+    // Session 1: Track 1 Audio/2352 (2 pregap + 4 data sectors) at LBA 0
+    let mut audio_payload = vec![0u8; 6 * RAW_SECTOR_SIZE];
+    // Put recognizable stereo PCM in sector 0 after the 2-sector pregap (index 2).
+    let pcm_off = 2 * RAW_SECTOR_SIZE;
+    audio_payload[pcm_off..pcm_off + 4].copy_from_slice(&[0x34, 0x12, 0xCD, 0xAB]);
+
+    // Session 2: Track 2 Mode2/2336 (2 pregap + 20 data sectors) at LBA 11_702
+    let mut m2_payload = vec![0u8; 22 * MODE2_RAW_SIZE];
+    // Sector at LBA 11_702 (index 2 after pregap): IP.BIN marker
+    let ip_off = 2 * MODE2_RAW_SIZE;
+    m2_payload[ip_off..ip_off + 8].copy_from_slice(&[0, 0, 0x09, 0, 0, 0, 0x09, 0]);
+    m2_payload[ip_off + 8..ip_off + 24].copy_from_slice(b"SEGA SEGAKATANA ");
+    // Sector at LBA 11_718 (index 2 + 16): ISO9660 PVD signature
+    let pvd_off = (2 + 16) * MODE2_RAW_SIZE;
+    m2_payload[pvd_off..pvd_off + 8].copy_from_slice(&[0, 0, 0x09, 0, 0, 0, 0x09, 0]);
+    m2_payload[pvd_off + 8] = 0x01;
+    m2_payload[pvd_off + 9..pvd_off + 14].copy_from_slice(ISO9660_STANDARD_ID);
+
+    for (ver, extra_flag) in [
+        (CdiVersion::V2, 0u32),
+        (CdiVersion::V3, 0u32),
+        (CdiVersion::V35, 0u32),
+        (CdiVersion::V35, 1u32),
+    ] {
+        let s1 = [SyntheticCdiTrack {
+            mode: 0,
+            sector_size_code: 2, // 2352
+            control: 0,
+            start_lba: 0,
+            pregap: 2,
+            length: 4,
+            extra_flag,
+            payload: &audio_payload,
+        }];
+        let s2 = [SyntheticCdiTrack {
+            mode: 2,
+            sector_size_code: 1, // 2336
+            control: 4,
+            start_lba: 11_702,
+            pregap: 2,
+            length: 20,
+            extra_flag: 0,
+            payload: &m2_payload,
+        }];
+        let cdi_bytes = build_synthetic_cdi(ver, &[&s1, &s2]);
+
+        let mut mem = MemoryBlockStorage::new_read_only(cdi_bytes.clone());
+        assert!(is_cdi_storage(&mut mem), "is_cdi_storage failed for {ver:?}");
+        let hdr = parse_cdi_header(&mut mem).expect("parse_cdi_header");
+        assert_eq!(hdr.version, ver);
+        assert_eq!(hdr.session_count, 2);
+        assert_eq!(hdr.toc.session_count(), 2);
+        assert_eq!(hdr.toc.tracks.len(), 2);
+        assert_eq!(hdr.toc.tracks[0].session, 1);
+        assert_eq!(hdr.toc.tracks[0].mode, TrackMode::Audio);
+        assert_eq!(hdr.toc.tracks[0].start_lba, 0);
+        assert_eq!(hdr.toc.tracks[1].session, 2);
+        assert_eq!(hdr.toc.tracks[1].mode, TrackMode::Mode2_2336);
+        assert_eq!(hdr.toc.tracks[1].start_lba, 11_702);
+        assert_eq!(hdr.toc.total_sectors, 11_722);
+
+        let mut disc =
+            OpenedDisc::open_auto(Box::new(MemoryBlockStorage::new_read_only(cdi_bytes)))
+                .expect("OpenedDisc::open_auto CDI");
+        assert!(matches!(disc, OpenedDisc::Cdi(_)));
+
+        // Read Session 1 Audio LBA 0 (must skip 2-sector pregap!)
+        let mut raw = [0u8; RAW_SECTOR_SIZE];
+        disc.read_sector_2352(0, &mut raw).unwrap();
+        assert_eq!(&raw[0..4], &[0x34, 0x12, 0xCD, 0xAB]);
+
+        // Read unbacked inter-session gap LBA 500 -> clean zero-fill
+        raw.fill(0xEE);
+        disc.read_sector_2352(500, &mut raw).unwrap();
+        assert!(raw.iter().all(|&b| b == 0));
+
+        // Read Session 2 Mode2/2336 IP.BIN (LBA 11_702) and PVD (LBA 11_718)
+        let mut ud = [0u8; USER_DATA_SIZE];
+        disc.read_sector_data(11_702, &mut ud).unwrap();
+        assert_eq!(&ud[0..16], b"SEGA SEGAKATANA ");
+        disc.read_sector_data(11_718, &mut ud).unwrap();
+        assert_eq!(ud[0], 0x01);
+        assert_eq!(&ud[1..6], ISO9660_STANDARD_ID);
+    }
+
+    // Also test Mode1/2048 track inside a CDI v2 container + false-positive rejection.
+    let mut m1_payload = vec![0u8; 3 * USER_DATA_SIZE];
+    m1_payload[USER_DATA_SIZE..USER_DATA_SIZE + 8].copy_from_slice(b"MODE1OK!");
+    let s1_m1 = [SyntheticCdiTrack {
+        mode: 1,
+        sector_size_code: 0, // 2048
+        control: 4,
+        start_lba: 0,
+        pregap: 1,
+        length: 2,
+        extra_flag: 0,
+        payload: &m1_payload,
+    }];
+    let m1_cdi = build_synthetic_cdi(CdiVersion::V2, &[&s1_m1]);
+    let mut m1_disc =
+        CdiImage::open(MemoryBlockStorage::new_read_only(m1_cdi)).expect("Mode1/2048 CDI");
+    assert_eq!(m1_disc.toc().tracks[0].mode, TrackMode::Mode1_2048);
+    let mut ud = [0u8; USER_DATA_SIZE];
+    m1_disc.read_sector_data(0, &mut ud).unwrap();
+    assert_eq!(&ud[0..8], b"MODE1OK!");
+
+    // False-positive rejection: random blob ending with CDI v3.5 version magic but no start marks.
+    let mut bogus = vec![0x55u8; 256];
+    bogus[248..252].copy_from_slice(&CDI_V35_VERSION.to_le_bytes());
+    bogus[252..256].copy_from_slice(&128u32.to_le_bytes());
+    assert!(!is_cdi_storage(&mut MemoryBlockStorage::new_read_only(bogus)));
+}

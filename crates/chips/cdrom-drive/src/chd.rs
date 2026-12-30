@@ -1144,6 +1144,7 @@ fn build_toc_from_chd_metadata(
 
         tracks.push(TrackDescriptor {
             number: t.number,
+            session: if start_lba >= 45_000 { 2 } else { 1 },
             mode: t.mode,
             start_lba,
             index1_lba,

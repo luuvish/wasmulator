@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod cdi;
 pub mod chd;
 pub mod cue;
 pub mod error;
@@ -28,6 +29,10 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, StorageError};
 
+pub use cdi::{
+    is_cdi_storage, parse_cdi_header, CdiHeader, CdiImage, CdiVersion, CDI_TRACK_START_MARK,
+    CDI_V2_VERSION, CDI_V35_VERSION, CDI_V3_VERSION,
+};
 pub use chd::{
     format_chd_codec, is_chd_storage, parse_chd_header, ChdCodec, ChdHeader, ChdImage,
     ChdMetadataEntry, ChdVersion, CHD_CD_TRACK_PADDING, CHD_MAGIC, CHD_V4_HEADER_LEN,
@@ -180,13 +185,19 @@ pub enum OpenedDisc {
     Raw(RawCdImage<BoxedBlockStorage>),
     Cue(CueCdImage),
     Chd(Box<ChdImage<BoxedBlockStorage>>),
+    Cdi(Box<CdiImage<BoxedBlockStorage>>),
 }
 
 impl OpenedDisc {
-    /// Opens a single-file optical disc image, automatically detecting CHD v4/v5 vs raw `.bin`/`.iso`.
+    /// Opens a single-file optical disc image, automatically detecting CHD v4/v5, DiscJuggler
+    /// `.cdi` v2/v3/v3.5, or raw `.bin`/`.iso`.
     pub fn open_auto(mut storage: Box<dyn BlockStorage>) -> Result<Self, CdError> {
         if is_chd_storage(storage.as_mut()) {
             Ok(Self::Chd(Box::new(ChdImage::open(BoxedBlockStorage(
+                storage,
+            ))?)))
+        } else if is_cdi_storage(storage.as_mut()) {
+            Ok(Self::Cdi(Box::new(CdiImage::open(BoxedBlockStorage(
                 storage,
             ))?)))
         } else {
@@ -218,6 +229,7 @@ impl CdImage for OpenedDisc {
             Self::Raw(img) => img.read_sector_2352(lba, out),
             Self::Cue(img) => img.read_sector_2352(lba, out),
             Self::Chd(img) => img.read_sector_2352(lba, out),
+            Self::Cdi(img) => img.read_sector_2352(lba, out),
         }
     }
 
@@ -231,6 +243,7 @@ impl CdImage for OpenedDisc {
             Self::Raw(img) => img.read_sector_subchannel(lba, out),
             Self::Cue(img) => img.read_sector_subchannel(lba, out),
             Self::Chd(img) => img.read_sector_subchannel(lba, out),
+            Self::Cdi(img) => img.read_sector_subchannel(lba, out),
         }
     }
 
@@ -240,6 +253,7 @@ impl CdImage for OpenedDisc {
             Self::Raw(img) => img.toc(),
             Self::Cue(img) => img.toc(),
             Self::Chd(img) => img.toc(),
+            Self::Cdi(img) => img.toc(),
         }
     }
 
@@ -249,6 +263,7 @@ impl CdImage for OpenedDisc {
             Self::Raw(img) => img.disc_fingerprint(),
             Self::Cue(img) => img.disc_fingerprint(),
             Self::Chd(img) => img.disc_fingerprint(),
+            Self::Cdi(img) => img.disc_fingerprint(),
         }
     }
 }

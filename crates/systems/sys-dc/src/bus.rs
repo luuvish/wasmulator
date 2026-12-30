@@ -304,6 +304,122 @@ impl LoopbackNetStub {
             _ => {}
         }
     }
+
+    /// GAPS PCI BBA bridge identification string at `0x0100_1400..=0x0100_140F`.
+    pub const GAPS_BRIDGE_ID: &'static [u8; 16] = b"GAPSPCI_BRIDGE_2";
+
+    /// Reads an 8-bit register from the Dreamcast GAPS PCI / RTL8139C loopback BBA aperture
+    /// (`0x0100_0000..=0x01FF_FFFF`, zero host sockets).
+    pub fn read_gaps_u8(&mut self, offset: u32) -> u8 {
+        let reg = offset & 0xFFFF;
+        if (0x1400..0x1410).contains(&reg) {
+            return Self::GAPS_BRIDGE_ID[(reg - 0x1400) as usize];
+        }
+        if (0x1700..0x1706).contains(&reg) {
+            return self.mac[(reg - 0x1700) as usize];
+        }
+        if reg == 0x1737 {
+            // RTL8139C RT_CHIPCMD: bit 4 (reset) always 0, bit 0 = RX buffer empty.
+            let rx_empty = if self.loopback_fifo.is_empty() { 0x01 } else { 0x00 };
+            return (self.cmd_reg & !0x10) | rx_empty;
+        }
+        let w = self.read_gaps_u32(offset & !3);
+        (w >> ((offset & 3) * 8)) as u8
+    }
+
+    /// Reads a 16-bit register from the GAPS PCI / RTL8139C loopback BBA aperture.
+    pub fn read_gaps_u16(&mut self, offset: u32) -> u16 {
+        let reg = offset & 0xFFFE;
+        if (0x1400..0x1410).contains(&reg) {
+            let i = (reg - 0x1400) as usize;
+            return u16::from_le_bytes([Self::GAPS_BRIDGE_ID[i], Self::GAPS_BRIDGE_ID[i + 1]]);
+        }
+        match reg {
+            0x173C => self.irq_mask,
+            0x173E => self.irq_status,
+            0x1762 => 0x1000, // MII BMCR: auto-negotiation enabled
+            0x1764 => 0x782D, // MII BMSR: link up, auto-neg complete, 100BASE-TX FD
+            0x1766 | 0x1768 => 0x05E1, // MII ANAR / ANLPAR: 100BASE-TX FD capable
+            _ => {
+                let w = self.read_gaps_u32(offset & !3);
+                (w >> ((offset & 2) * 8)) as u16
+            }
+        }
+    }
+
+    /// Reads a 32-bit register from the GAPS PCI / RTL8139C loopback BBA aperture.
+    pub fn read_gaps_u32(&mut self, offset: u32) -> u32 {
+        let reg = offset & 0xFFFC;
+        if (0x1400..0x1410).contains(&reg) {
+            let i = (reg - 0x1400) as usize;
+            return u32::from_le_bytes([
+                Self::GAPS_BRIDGE_ID[i],
+                Self::GAPS_BRIDGE_ID[i + 1],
+                Self::GAPS_BRIDGE_ID[i + 2],
+                Self::GAPS_BRIDGE_ID[i + 3],
+            ]);
+        }
+        match reg {
+            // GAPS bridge ready status (`bit 0 = 1`)
+            0x1418 => 0x0000_0001,
+            // GAPS PCI controller verify ID (`0x4147_4553`, checked by KOS `gaps_init`)
+            0x141C => 0x4147_4553,
+            // GAPS PCI Config space: RTL8139C Vendor/Device ID
+            0x1600 => 0x8139_10EC,
+            // RTL8139C IDR0..IDR5 MAC address
+            0x1700 => u32::from_le_bytes([self.mac[0], self.mac[1], self.mac[2], self.mac[3]]),
+            0x1704 => u32::from_le_bytes([self.mac[4], self.mac[5], 0, 0]),
+            // RTL8139C TXSTATUS0..3: TX_HOST_OWNS (bit 13) set so TX descriptors never stall
+            0x1710 | 0x1714 | 0x1718 | 0x171C => 0x0000_2000,
+            // RT_CHIPCMD in byte 3 (`0x1737`)
+            0x1734 => {
+                let rx_empty = if self.loopback_fifo.is_empty() { 0x01 } else { 0x00 };
+                let chipcmd = (self.cmd_reg & !0x10) | rx_empty;
+                u32::from(chipcmd) << 24
+            }
+            // RT_INTRMASK (lo16) | RT_INTRSTATUS (hi16)
+            0x173C => u32::from(self.irq_mask) | (u32::from(self.irq_status) << 16),
+            // RT_TXCONFIG: RTL8139C hardware version ID
+            0x1740 => 0x7000_0000,
+            // MII BMCR / BMSR
+            0x1760 => 0x1000u32 << 16,
+            0x1764 => 0x782D | (0x05E1u32 << 16),
+            0x1768 => 0x05E1,
+            _ => 0,
+        }
+    }
+
+    /// Writes an 8-bit register in the GAPS PCI / RTL8139C loopback BBA aperture.
+    pub fn write_gaps_u8(&mut self, offset: u32, val: u8) {
+        if (offset & 0xFFFF) == 0x1737 {
+            if (val & 0x10) != 0 {
+                self.loopback_fifo.clear();
+            }
+            self.cmd_reg = val & !0x10;
+        }
+    }
+
+    /// Writes a 16-bit register in the GAPS PCI / RTL8139C loopback BBA aperture.
+    pub fn write_gaps_u16(&mut self, offset: u32, val: u16) {
+        match offset & 0xFFFE {
+            0x173C => self.irq_mask = val,
+            0x173E => self.irq_status &= !val,
+            _ => {}
+        }
+    }
+
+    /// Writes a 32-bit register in the GAPS PCI / RTL8139C loopback BBA aperture.
+    pub fn write_gaps_u32(&mut self, offset: u32, val: u32) {
+        match offset & 0xFFFC {
+            0x1734 => self.write_gaps_u8(0x1737, ((val >> 24) & 0xFF) as u8),
+            0x173C => {
+                self.irq_mask = (val & 0xFFFF) as u16;
+                let ack = ((val >> 16) & 0xFFFF) as u16;
+                self.irq_status &= !ack;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Guest-only serializable snapshot of Dreamcast peripherals (Holly, Maple/VMUs, GD-ROM state,
@@ -645,19 +761,25 @@ impl DcBus {
         }
     }
 
-    /// Executes a 32-byte Store-Queue / Ch2 DMA burst targeting TA FIFO (`0x1000_0000`),
-    /// TA YUV converter (`0x1080_0000`), or VRAM (`0x1100_0000..=0x13FF_FFFF`).
+    /// Executes a 32-byte Store-Queue / Ch2 DMA burst targeting TA FIFO (`0x1000_0000` /
+    /// `0x1200_0000`), TA YUV converter (`0x1080_0000` / `0x1280_0000`), Area 4 LMMODE0/1 VRAM
+    /// (`0x1100_0000` / `0x1300_0000`), or direct 64-bit/32-bit VRAM (`0x0400_0000` / `0x0500_0000`).
     fn submit_ta_or_vram_burst(&mut self, dest: u32, data: &[u8; 32]) {
         let p = dest & 0x1FFF_FFE0;
-        if (0x1000_0000..=0x107F_FFFF).contains(&p) {
+        if (0x1000_0000..=0x107F_FFFF).contains(&p) || (0x1200_0000..=0x127F_FFFF).contains(&p) {
             self.pvr2.ta_submit_32b(data);
             self.sync_pvr2_interrupts();
-        } else if (0x1080_0000..=0x10FF_FFFF).contains(&p) {
+        } else if (0x1080_0000..=0x10FF_FFFF).contains(&p)
+            || (0x1280_0000..=0x12FF_FFFF).contains(&p)
+        {
             self.pvr2.ta_submit_yuv_32b(data);
             self.sync_pvr2_interrupts();
-        } else if (0x1100_0000..=0x13FF_FFFF).contains(&p) {
-            // Direct Texture / VRAM burst via Area 4 TA aperture (respects LMMODE0/1).
-            let use_32bit = if (p & 0x0100_0000) != 0 {
+        } else if (0x1100_0000..=0x11FF_FFFF).contains(&p)
+            || (0x1300_0000..=0x13FF_FFFF).contains(&p)
+        {
+            // Direct Texture / VRAM burst via Area 4 TA aperture:
+            //   `0x1100_0000` -> `SB_LMMODE0`, `0x1300_0000` -> `SB_LMMODE1`.
+            let use_32bit = if (p & 0x0200_0000) == 0 {
                 (self.holly.lmmode0 & 1) != 0
             } else {
                 (self.holly.lmmode1 & 1) != 0
@@ -671,6 +793,15 @@ impl DcBus {
                 }
             } else {
                 self.pvr2.vram.write64_slice(vram_off, data);
+            }
+        } else if (0x0400_0000..=0x04FF_FFFF).contains(&p) {
+            self.pvr2.vram.write64_slice(p & 0x007F_FFE0, data);
+        } else if (0x0500_0000..=0x05FF_FFFF).contains(&p) {
+            let vram_off = p & 0x007F_FFE0;
+            for i in 0..8 {
+                let o = i * 4;
+                let w = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+                self.pvr2.vram32_write_u32(vram_off.wrapping_add(o as u32), w);
             }
         }
     }
@@ -747,6 +878,10 @@ impl DcBus {
             sb_reg::SB_C2DLEN => self.holly.c2dlen = val & 0x00FF_FFE0,
             sb_reg::SB_C2DST => {
                 self.holly.c2dst = val & 1;
+                if self.holly.c2dst != 0 {
+                    // Yield CPU quantum immediately so `DcMachine` executes the armed SH-4 Ch2 DMA!
+                    self.yield_requested = true;
+                }
             }
             sb_reg::SB_LMMODE0 => self.holly.lmmode0 = val & 1,
             sb_reg::SB_LMMODE1 => self.holly.lmmode1 = val & 1,
@@ -877,6 +1012,9 @@ impl BusSh4 for DcBus {
             let w = self.net_stub.read_u32(p & !3);
             return (w >> ((p & 3) * 8)) as u8;
         }
+        if (0x0100_0000..=0x01FF_FFFF).contains(&p) {
+            return self.net_stub.read_gaps_u8(p - 0x0100_0000);
+        }
         let w = self.read32(p & !3);
         (w >> ((p & 3) * 8)) as u8
     }
@@ -916,6 +1054,9 @@ impl BusSh4 for DcBus {
         if (0x0060_0000..=0x006F_FFFF).contains(&p) {
             let w = self.net_stub.read_u32(p & !3);
             return (w >> ((p & 2) * 8)) as u16;
+        }
+        if (0x0100_0000..=0x01FF_FFFF).contains(&p) {
+            return self.net_stub.read_gaps_u16(p - 0x0100_0000);
         }
         let w = self.read32(p & !3);
         (w >> ((p & 2) * 8)) as u16
@@ -984,6 +1125,9 @@ impl BusSh4 for DcBus {
         if (0x0060_0000..=0x006F_FFFF).contains(&p) {
             return self.net_stub.read_u32(p - 0x0060_0000);
         }
+        if (0x0100_0000..=0x01FF_FFFF).contains(&p) {
+            return self.net_stub.read_gaps_u32(p - 0x0100_0000);
+        }
         if (0x0070_0000..=0x009F_FFFF).contains(&p) {
             return self.aica.sh4_read_u32(p);
         }
@@ -1026,6 +1170,11 @@ impl BusSh4 for DcBus {
         if (0x0060_0000..=0x006F_FFFF).contains(&p) {
             self.net_stub.write_u32(p - 0x0060_0000, u32::from(val));
             self.sync_external_interrupts();
+            return;
+        }
+        if (0x0100_0000..=0x01FF_FFFF).contains(&p) {
+            self.net_stub.write_gaps_u8(p - 0x0100_0000, val);
+            self.sync_external_interrupts();
         }
     }
 
@@ -1067,6 +1216,11 @@ impl BusSh4 for DcBus {
         if (0x0060_0000..=0x006F_FFFF).contains(&p) {
             self.net_stub.write_u32(p - 0x0060_0000, u32::from(val));
             self.sync_external_interrupts();
+            return;
+        }
+        if (0x0100_0000..=0x01FF_FFFF).contains(&p) {
+            self.net_stub.write_gaps_u16(p - 0x0100_0000, val);
+            self.sync_external_interrupts();
         }
     }
 
@@ -1096,7 +1250,16 @@ impl BusSh4 for DcBus {
             return;
         }
         if (0x1100_0000..=0x13FF_FFFF).contains(&p) {
-            let use_32bit = (self.holly.lmmode0 & 1) != 0;
+            if (0x1200_0000..=0x127F_FFFF).contains(&p) {
+                self.pvr2.ta_submit_u32(val);
+                self.sync_pvr2_interrupts();
+                return;
+            }
+            let use_32bit = if (p & 0x0200_0000) == 0 {
+                (self.holly.lmmode0 & 1) != 0
+            } else {
+                (self.holly.lmmode1 & 1) != 0
+            };
             if use_32bit {
                 self.pvr2.vram32_write_u32(p, val);
             } else {
@@ -1166,6 +1329,11 @@ impl BusSh4 for DcBus {
             self.sync_external_interrupts();
             return;
         }
+        if (0x0100_0000..=0x01FF_FFFF).contains(&p) {
+            self.net_stub.write_gaps_u32(p - 0x0100_0000, val);
+            self.sync_external_interrupts();
+            return;
+        }
         if (0x0070_0000..=0x009F_FFFF).contains(&p) {
             self.aica.sh4_write_u32(p, val);
             if p >= 0x0080_0000 {
@@ -1202,6 +1370,13 @@ impl BusSh4 for DcBus {
             self.write_main_ram_slice(off, data);
         } else if (0x0400_0000..=0x04FF_FFFF).contains(&p) {
             self.pvr2.vram.write64_slice(p, data);
+        } else if (0x0500_0000..=0x05FF_FFFF).contains(&p) {
+            let vram_off = p & 0x007F_FFE0;
+            for i in 0..8 {
+                let o = i * 4;
+                let w = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+                self.pvr2.vram32_write_u32(vram_off.wrapping_add(o as u32), w);
+            }
         } else if (0x0080_0000..=0x009F_FFFF).contains(&p) {
             let off = p - 0x0080_0000;
             self.aica.sh4_write_ram_slice(off, data);
@@ -1243,7 +1418,9 @@ impl BusSh4 for DcBus {
     }
 
     fn on_dmac_transfer(&mut self, ch: u8, sar: u32, _dar: u32, bytes: u32) -> bool {
-        if ch != 2 || bytes == 0 {
+        // Holly Ch2 DMA only executes once `SB_C2DST` bit 0 is set (so arming `CHCR2` BEFORE
+        // configuring `SB_C2DSTAT`/`SB_C2DLEN`/`SB_C2DST = 1` does not fire prematurely).
+        if ch != 2 || bytes == 0 || (self.holly.c2dst & 1) == 0 {
             return false;
         }
         let dest = if self.holly.c2dstat == 0 {
@@ -1256,24 +1433,33 @@ impl BusSh4 for DcBus {
         } else {
             bytes
         };
-        let packets = (len / 32).min(65_536);
+        let packets = (len / 32).min(262_144);
         let src_base = (sar as usize) & (DC_MAIN_RAM_BYTES - 1);
         let mask = DC_MAIN_RAM_BYTES - 1;
+        let dest_p = dest & 0x1FFF_FFE0;
+        let increments_dest = (0x1100_0000..=0x11FF_FFFF).contains(&dest_p)
+            || (0x1300_0000..=0x13FF_FFFF).contains(&dest_p)
+            || (0x0400_0000..=0x05FF_FFFF).contains(&dest_p);
         for i in 0..packets as usize {
             let mut pkt = [0u8; 32];
             let s = src_base.wrapping_add(i * 32);
             for (j, dst) in pkt.iter_mut().enumerate() {
                 *dst = self.main_ram[(s + j) & mask];
             }
-            let burst_dest = if (0x1100_0000..=0x13FF_FFFF).contains(&(dest & 0x1FFF_FFFF)) {
+            let burst_dest = if increments_dest {
                 dest.wrapping_add((i * 32) as u32)
             } else {
                 dest
             };
             self.submit_ta_or_vram_burst(burst_dest, &pkt);
         }
+        if increments_dest {
+            self.holly.c2dstat = dest.wrapping_add(packets * 32);
+        }
+        self.holly.c2dlen = 0;
         self.holly.c2dst = 0;
         self.holly.istnrm |= istnrm::CH2_TA_DMA;
+        self.sync_pvr2_interrupts();
         true
     }
 

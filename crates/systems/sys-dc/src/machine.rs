@@ -17,18 +17,18 @@
 //! - Clean-Room HLE BIOS + optional local BYO `dc-bios` (`2 MiB`) / `dc-flash` (`128 KiB`).
 
 use serde::{Deserialize, Serialize};
-use wasmulator_cdrom_drive::{CdImage, OpenedDisc};
+use wasmulator_cdrom_drive::{parse_gdi, CdImage, OpenedDisc};
 use wasmulator_core_api::{
     AudioSink, BlockStorage, Breakpoint, BreakpointKind, CheatTable, CheatWidth, CoreError,
     CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, FrameStats, InterlaceField, Machine,
-    PixelFormat, ResetKind, SaveStateReader, SaveStateWriter, ShaderPipelineId, StepStats,
-    SystemDescriptor, SystemId, CANONICAL_SAMPLE_RATE_HZ,
+    MemoryBlockStorage, PixelFormat, ResetKind, SaveStateReader, SaveStateWriter, ShaderPipelineId,
+    StepStats, SystemDescriptor, SystemId, CANONICAL_SAMPLE_RATE_HZ,
 };
 #[cfg(feature = "native-jit")]
 use wasmulator_cpu_sh4::Sh4NativeJitBackend;
 #[cfg(feature = "wasm-jit")]
 use wasmulator_cpu_sh4::{BlockExecutor, Sh4WasmJitBackend};
-use wasmulator_cpu_sh4::{Sh4Cpu, Sh4State};
+use wasmulator_cpu_sh4::{BusSh4, DmacChannel, Sh4Cpu, Sh4State};
 use wasmulator_dc_pvr2::{
     clamp_internal_scale, DcVideoConfig, DcVirtualRttTracker, Pvr2Interrupts, Pvr2Regs,
     TileAccelerator, PVR2_VRAM_BYTES,
@@ -151,6 +151,8 @@ pub struct DcMachine {
     resampler: DrcResampler,
     cheats: CheatEngine,
     vmu_storage: [Option<Box<dyn BlockStorage>>; 4],
+    /// Ephemeral staged `.gdi` track blobs populated via `mount_gdi_track` before `load_gdi_manifest`.
+    staged_gdi_tracks: Vec<(String, Vec<u8>)>,
     pub(crate) media_kind: LoadedMediaKind,
     /// Retained copy of user-mounted standalone `.elf` / `.bin` so `reset(Hard)` reloads cleanly.
     user_program_bytes: Option<Vec<u8>>,
@@ -216,6 +218,7 @@ impl DcMachine {
             )),
             cheats: CheatEngine::new(),
             vmu_storage: [None, None, None, None],
+            staged_gdi_tracks: Vec::new(),
             media_kind: LoadedMediaKind::BuiltInSmoke,
             user_program_bytes: None,
             entry_pc: DC_BOOT_ENTRY_PC,
@@ -341,6 +344,66 @@ impl DcMachine {
     pub fn set_software_3d_enabled(&mut self, enabled: bool) {
         self.config.software_3d_enabled = enabled;
         self.bus.software_3d_enabled = enabled;
+    }
+
+    /// Stages a companion `.gdi` track file in memory prior to calling [`Self::load_gdi_manifest`].
+    pub fn mount_gdi_track(&mut self, name: &str, bytes: Vec<u8>) {
+        let key = gdi_track_basename(name);
+        if let Some((_, existing)) = self
+            .staged_gdi_tracks
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        {
+            *existing = bytes;
+        } else {
+            self.staged_gdi_tracks.push((key.to_string(), bytes));
+        }
+    }
+
+    /// Clears all staged `.gdi` companion track blobs.
+    pub fn clear_gdi_tracks(&mut self) {
+        self.staged_gdi_tracks.clear();
+    }
+
+    /// Parses `gdi_text` and mounts the resulting multi-track Dreamcast GD-ROM using track blobs
+    /// previously staged via [`Self::mount_gdi_track`].
+    pub fn load_gdi_manifest(&mut self, gdi_text: &str) -> Result<(), CoreError> {
+        let sheet = parse_gdi(gdi_text)
+            .map_err(|e| CoreError::InvalidMedia(format!("failed to parse Dreamcast GDI: {e}")))?;
+
+        // Validate every referenced track file is staged before consuming any blobs.
+        let mut resolved_indices: Vec<usize> = Vec::with_capacity(sheet.tracks.len());
+        let mut use_counts = vec![0usize; self.staged_gdi_tracks.len()];
+        for tr in &sheet.tracks {
+            let want = gdi_track_basename(&tr.filename);
+            let idx = self
+                .staged_gdi_tracks
+                .iter()
+                .position(|(k, _)| k.eq_ignore_ascii_case(want))
+                .ok_or_else(|| {
+                    CoreError::InvalidMedia(format!(
+                        "missing staged GDI track file '{}'",
+                        tr.filename
+                    ))
+                })?;
+            resolved_indices.push(idx);
+            use_counts[idx] += 1;
+        }
+
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.tracks.len());
+        for idx in resolved_indices {
+            use_counts[idx] -= 1;
+            let bytes = if use_counts[idx] == 0 {
+                core::mem::take(&mut self.staged_gdi_tracks[idx].1)
+            } else {
+                self.staged_gdi_tracks[idx].1.clone()
+            };
+            files.push(Box::new(MemoryBlockStorage::new_read_only(bytes)));
+        }
+
+        let result = self.mount_gdi(gdi_text, files);
+        self.staged_gdi_tracks.clear();
+        result
     }
 
     /// Mounts a multi-track Dreamcast `.gdi` sheet backed by per-track [`BlockStorage`] files.
@@ -513,11 +576,54 @@ impl DcMachine {
             }
         };
 
+        self.service_pending_bus_events();
+        ran
+    }
+
+    /// Services deferred Holly Ch2 DMA triggers (`SB_C2DST = 1` when SH-4 `DMAOR.DME` + `CHCR2`
+    /// are armed) and pending clean-room HLE BIOS syscalls right after a CPU step/quantum returns.
+    fn service_pending_bus_events(&mut self) {
+        if self.bus.holly.c2dst != 0 {
+            let dmac = &self.cpu.state().periph.dmac;
+            if dmac.master_enabled() && dmac.channels[2].is_armed() {
+                let ch = dmac.channels[2];
+                let unit = ch.unit_bytes();
+                let raw_count = ch.dmatcr & 0x00FF_FFFF;
+                let total_bytes = if raw_count == 0 {
+                    self.bus.holly.c2dlen
+                } else {
+                    raw_count.saturating_mul(unit)
+                };
+                let sar = ch.sar;
+                let dar = ch.dar;
+                let planned = if self.bus.holly.c2dlen > 0 {
+                    self.bus.holly.c2dlen.min(total_bytes)
+                } else {
+                    total_bytes
+                };
+                if self.bus.on_dmac_transfer(2, sar, dar, total_bytes) {
+                    let c = &mut self.cpu.state_mut().periph.dmac.channels[2];
+                    match c.src_mode() {
+                        1 => c.sar = c.sar.wrapping_add(planned),
+                        2 => c.sar = c.sar.wrapping_sub(planned),
+                        _ => {}
+                    }
+                    match c.dst_mode() {
+                        1 => c.dar = c.dar.wrapping_add(planned),
+                        2 => c.dar = c.dar.wrapping_sub(planned),
+                        _ => {}
+                    }
+                    c.dmatcr = 0;
+                    c.chcr |= DmacChannel::CHCR_TE;
+                    self.bus.sync_pvr2_interrupts();
+                    self.bus.sync_external_interrupts();
+                }
+            }
+        }
         if let Some(syscall_id) = self.bus.pending_hle_syscall.take() {
             handle_syscall(syscall_id, &mut self.cpu, &mut self.bus);
             self.flush_smc_invalidations();
         }
-        ran
     }
 
     /// Advances Yamaha AICA (64-ch + 128-step DSP + reused ARM7DI @ 2.8224 MHz) and Red Book
@@ -623,58 +729,28 @@ impl DcMachine {
     }
 
     fn present_primary_video(&self, ctx: &mut FrameContext<'_>) {
-        let (w, h, rgba) = if !self.bus.pvr2.rasterizer.framebuffer.is_empty()
-            && self.bus.pvr2.rasterizer.width > 0
-            && self.bus.pvr2.rasterizer.height > 0
-            && self.config.software_3d_enabled
-        {
-            (
-                self.bus.pvr2.rasterizer.width.min(DC_DISPLAY_WIDTH),
-                self.bus.pvr2.rasterizer.height.min(DC_DISPLAY_HEIGHT),
-                self.bus.pvr2.rasterizer.framebuffer.as_slice(),
-            )
-        } else {
-            let (dw, dh, vec_px) = self.bus.pvr2.read_display_rgba8888();
-            let cw = dw.min(DC_DISPLAY_WIDTH);
-            let ch = dh.min(DC_DISPLAY_HEIGHT);
-            if let Some(mut surf) = ctx.video.surface_mut(0, cw, ch, PixelFormat::Rgba8888) {
-                let src_stride = (dw as usize) * 4;
-                let copy_row = (cw as usize) * 4;
-                for y in 0..ch {
-                    if let Some(dst_row) = surf.row_mut(y) {
-                        let s = (y as usize) * src_stride;
-                        if s + copy_row <= vec_px.len() {
-                            dst_row[..copy_row].copy_from_slice(&vec_px[s..s + copy_row]);
-                        }
-                    }
-                }
-            }
-            ctx.video.present(
-                0,
-                cw,
-                ch,
-                PixelFormat::Rgba8888,
-                InterlaceField::Progressive,
-            );
-            return;
-        };
-
-        if let Some(mut surf) = ctx.video.surface_mut(0, w, h, PixelFormat::Rgba8888) {
-            let src_stride = (self.bus.pvr2.rasterizer.width as usize) * 4;
-            let copy_row = (w as usize) * 4;
-            for y in 0..h {
+        // Always scan out via PowerVR2 `FB_R_SOF1`/`FB_R_CTRL`/`FB_R_SIZE` in VRAM so both
+        // PVR2 `STARTRENDER` writebacks (including double-buffered swaps) and direct-VRAM apps
+        // display accurately with zero stale SW rasterizer buffer override.
+        let (dw, dh, vec_px) = self.bus.pvr2.read_display_rgba8888();
+        let cw = dw.min(DC_DISPLAY_WIDTH);
+        let ch = dh.min(DC_DISPLAY_HEIGHT);
+        if let Some(mut surf) = ctx.video.surface_mut(0, cw, ch, PixelFormat::Rgba8888) {
+            let src_stride = (dw as usize) * 4;
+            let copy_row = (cw as usize) * 4;
+            for y in 0..ch {
                 if let Some(dst_row) = surf.row_mut(y) {
                     let s = (y as usize) * src_stride;
-                    if s + copy_row <= rgba.len() {
-                        dst_row[..copy_row].copy_from_slice(&rgba[s..s + copy_row]);
+                    if s + copy_row <= vec_px.len() {
+                        dst_row[..copy_row].copy_from_slice(&vec_px[s..s + copy_row]);
                     }
                 }
             }
         }
         ctx.video.present(
             0,
-            w,
-            h,
+            cw,
+            ch,
             PixelFormat::Rgba8888,
             InterlaceField::Progressive,
         );
@@ -909,10 +985,7 @@ impl Machine for DcMachine {
                 self.flush_smc_invalidations();
                 self.bus.last_mem_access = None;
                 let ran = self.cpu.step(&mut self.bus).max(1);
-                if let Some(syscall_id) = self.bus.pending_hle_syscall.take() {
-                    handle_syscall(syscall_id, &mut self.cpu, &mut self.bus);
-                    self.flush_smc_invalidations();
-                }
+                self.service_pending_bus_events();
                 self.step_aica_for_cycles(ran, false);
                 cycles = cycles.saturating_add(ran);
                 instrs = instrs.saturating_add(1);
@@ -969,10 +1042,7 @@ impl Machine for DcMachine {
         self.bus.last_mem_access = None;
 
         let ran = self.cpu.step(&mut self.bus).max(1);
-        if let Some(syscall_id) = self.bus.pending_hle_syscall.take() {
-            handle_syscall(syscall_id, &mut self.cpu, &mut self.bus);
-            self.flush_smc_invalidations();
-        }
+        self.service_pending_bus_events();
         self.step_aica_for_cycles(ran, false);
 
         self.bus.track_mem_access = false;
@@ -1286,6 +1356,14 @@ impl Machine for DcMachine {
     fn media_fingerprint(&self) -> [u8; 32] {
         self.media_fingerprint
     }
+}
+
+/// Extracts the normalized filename component from a `.gdi` track path (handles `/` and `\`).
+fn gdi_track_basename(name: &str) -> &str {
+    name.trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name.trim())
 }
 
 /// Ensures `MAIN_RAM_PAGES` constant matches `16 MiB` (`4096` pages).

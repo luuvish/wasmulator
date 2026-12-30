@@ -255,26 +255,28 @@ impl VmuUnit {
     }
 
     /// Renders this VMU's live `48 × 32` monochrome LCD into `display_id = 1` of `sink`.
+    ///
+    /// When `enabled == false`, returns immediately without touching or presenting `display_id = 1`
+    /// (prevents streaming redundant blank `d1` packets when VMU LCD display is hidden).
     pub fn present_lcd(&self, sink: &mut dyn VideoSink, enabled: bool) {
+        if !enabled {
+            return;
+        }
         if let Some(mut surface) = sink.surface_mut(
             1,
             DC_VMU_LCD_WIDTH,
             DC_VMU_LCD_HEIGHT,
             PixelFormat::Rgba8888,
         ) {
-            if !enabled {
-                surface.clear_rgba8888(VMU_LCD_BG_RGBA);
-            } else {
-                for y in 0..DC_VMU_LCD_HEIGHT {
-                    if let Some(row) = surface.row_mut(y) {
-                        let row_off = (y as usize) * 6;
-                        for x in 0..DC_VMU_LCD_WIDTH as usize {
-                            let b = self.lcd.get(row_off + (x >> 3)).copied().unwrap_or(0);
-                            let on = (b & (0x80u8 >> (x & 7))) != 0;
-                            let rgba = if on { VMU_LCD_FG_RGBA } else { VMU_LCD_BG_RGBA };
-                            let px_off = x * 4;
-                            row[px_off..px_off + 4].copy_from_slice(&rgba);
-                        }
+            for y in 0..DC_VMU_LCD_HEIGHT {
+                if let Some(row) = surface.row_mut(y) {
+                    let row_off = (y as usize) * 6;
+                    for x in 0..DC_VMU_LCD_WIDTH as usize {
+                        let b = self.lcd.get(row_off + (x >> 3)).copied().unwrap_or(0);
+                        let on = (b & (0x80u8 >> (x & 7))) != 0;
+                        let rgba = if on { VMU_LCD_FG_RGBA } else { VMU_LCD_BG_RGBA };
+                        let px_off = x * 4;
+                        row[px_off..px_off + 4].copy_from_slice(&rgba);
                     }
                 }
             }

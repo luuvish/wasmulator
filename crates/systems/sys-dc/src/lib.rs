@@ -50,9 +50,10 @@ pub use hle_bios::{
     FLASH_PARTITIONS, HLE_FONT_ROM_OFFSET, HLE_FONT_VADDR, HLE_SYSCALL_MMIO_BASE,
 };
 pub use loader::{
-    is_sh4_elf, load_disc_boot_binary, load_elf_sh4, load_flat_bin, open_auto_media,
-    read_iso9660_file_at_session, AutoDetectedMedia, BootLoadResult, IpBinInfo, LoadedMediaKind,
-    DC_BOOT_BIN_RAM_OFFSET, DC_IP_BIN_RAM_OFFSET, ELF_MACHINE_SH, ELF_MAGIC, GDROM_HD_SESSION_LBA,
+    descramble_milcd_binary, is_sh4_elf, load_disc_boot_binary, load_elf_sh4, load_flat_bin,
+    open_auto_media, read_iso9660_file_at_session, scramble_milcd_binary, AutoDetectedMedia,
+    BootLoadResult, IpBinInfo, LoadedMediaKind, DC_BOOT_BIN_RAM_OFFSET, DC_IP_BIN_RAM_OFFSET,
+    ELF_MACHINE_SH, ELF_MAGIC, GDROM_HD_SESSION_LBA,
 };
 pub use machine::{DcMachine, DcSchedulerState, DC_SCHEMA_VERSION};
 pub use maple::{
@@ -171,6 +172,25 @@ impl WasmulatorDc {
     /// Returns current Dreamcast video options serialized as JSON.
     pub fn video_options_json(&self) -> String {
         self.bridge().machine().video_options().to_json_string()
+    }
+
+    /// Stages a companion `.gdi` track file (`track01.bin`, `track02.raw`, etc.) prior to calling
+    /// [`Self::load_gdi_manifest`].
+    pub fn mount_gdi_track(&mut self, name: &str, bytes: &[u8]) {
+        self.bridge_mut()
+            .machine_mut()
+            .mount_gdi_track(name, bytes.to_vec());
+    }
+
+    /// Parses a Dreamcast `.gdi` manifest using previously staged track files from
+    /// [`Self::mount_gdi_track`] and boots the resulting GD-ROM disc image.
+    pub fn load_gdi_manifest(&mut self, gdi_text: &str) -> Result<(), JsValue> {
+        self.bridge_mut()
+            .machine_mut()
+            .load_gdi_manifest(gdi_text)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let _ = self.bridge_mut().memory_epoch();
+        Ok(())
     }
 
     /// Hot-swaps an in-memory Dreamcast GD-ROM / ELF / BIN image without resetting RAM (for discs).

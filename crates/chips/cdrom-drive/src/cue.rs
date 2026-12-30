@@ -91,11 +91,19 @@ impl TrackMode {
     }
 }
 
+fn default_track_session() -> u8 {
+    1
+}
+
 /// Resolved physical and logical layout of one track in a [`DiscToc`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackDescriptor {
     /// Track number (`1..=99`).
     pub number: u8,
+    /// 1-based optical session number (`1` for single-session / low-density, `2+` for multi-session
+    /// MIL-CD or GD-ROM high-density).
+    #[serde(default = "default_track_session")]
+    pub session: u8,
     /// Sector encoding mode.
     pub mode: TrackMode,
     /// First disc LBA belonging to this track (`INDEX 00` if present, else `INDEX 01`).
@@ -153,6 +161,7 @@ impl DiscToc {
         let sector_stride = mode.sector_size() + subchannel_size;
         let track = TrackDescriptor {
             number: 1,
+            session: 1,
             mode,
             start_lba: 0,
             index1_lba: 0,
@@ -220,6 +229,21 @@ impl DiscToc {
     #[inline]
     pub const fn lead_out_msf(&self) -> Msf {
         Msf::from_lba(self.total_sectors)
+    }
+
+    /// Total number of optical sessions present in this TOC (`1` if single-session, `>= 2` for
+    /// multi-session MIL-CD or GD-ROM high-density discs).
+    pub fn session_count(&self) -> u8 {
+        self.tracks
+            .iter()
+            .map(|t| t.session.max(1))
+            .max()
+            .unwrap_or(1)
+    }
+
+    /// Returns the first track belonging to 1-based `session`, if present.
+    pub fn first_track_of_session(&self, session: u8) -> Option<&TrackDescriptor> {
+        self.tracks.iter().find(|t| t.session == session)
     }
 }
 
@@ -575,6 +599,7 @@ impl CueSheet {
 
                 tracks_out.push(TrackDescriptor {
                     number: t.number,
+                    session: 1,
                     mode: t.mode,
                     start_lba,
                     index1_lba,
@@ -745,6 +770,7 @@ impl GdiSheet {
             }
             tracks_out.push(TrackDescriptor {
                 number: t.number,
+                session: if t.start_lba >= 45_000 { 2 } else { 1 },
                 mode,
                 start_lba: t.start_lba,
                 index1_lba: t.start_lba,

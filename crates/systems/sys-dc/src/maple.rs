@@ -497,13 +497,16 @@ impl MapleBus {
                         "Dreamcast Controller",
                     )
                 } else if is_sub1_vmu {
+                    // Maple `function_data[0..3]` is ordered MSB-to-LSB of wire function bits:
+                    // bit 3 = CLOCK (`0x403F_7E7E`), bit 2 = LCD (`0x0000_0000`),
+                    // bit 1 = MEMCARD (`0x000F_4100`).
                     write_devinfo(
                         resp,
                         code,
                         reply_dst,
                         reply_src,
                         func::MEMCARD | func::LCD | func::CLOCK,
-                        [0x000F_4100, 0x0000_0000, 0x403F_7E7E],
+                        [0x403F_7E7E, 0x0000_0000, 0x000F_4100],
                         "Visual Memory",
                     )
                 } else {
@@ -536,6 +539,12 @@ impl MapleBus {
                         | (0x80u32 << 16)
                         | (0x80u32 << 24);
                     4
+                } else if is_sub1_vmu && (req_func & func::CLOCK) != 0 {
+                    // VMU CLOCK button/condition read (active-low buttons, none pressed = 0xFF).
+                    resp[0] = pack_header(cmd::RESPONSE_DATATRF, reply_dst, reply_src, 2);
+                    resp[1] = func::CLOCK;
+                    resp[2] = 0xFFFF_FFFF;
+                    3
                 } else {
                     resp[0] = 0xFFFF_FFFF;
                     1
@@ -546,6 +555,10 @@ impl MapleBus {
                 if is_sub2_rumble && (req_func & func::PURUPURU) != 0 {
                     let effect = payload.get(1).copied().unwrap_or(0);
                     self.apply_purupuru_cmd(port, effect);
+                    resp[0] = pack_header(cmd::RESPONSE_OK, reply_dst, reply_src, 0);
+                    1
+                } else if is_sub1_vmu && (req_func & func::CLOCK) != 0 {
+                    // VMU buzzer / tone (`vmu_beep_raw`): acknowledge cleanly.
                     resp[0] = pack_header(cmd::RESPONSE_OK, reply_dst, reply_src, 0);
                     1
                 } else {
@@ -574,6 +587,11 @@ impl MapleBus {
                     resp[0] = pack_header(cmd::RESPONSE_DATATRF, reply_dst, reply_src, 2);
                     resp[1] = func::LCD;
                     resp[2] = (47u32) | (31u32 << 8) | (1u32 << 16);
+                    3
+                } else if is_sub1_vmu && (req_func & func::CLOCK) != 0 {
+                    resp[0] = pack_header(cmd::RESPONSE_DATATRF, reply_dst, reply_src, 2);
+                    resp[1] = func::CLOCK;
+                    resp[2] = 0;
                     3
                 } else {
                     resp[0] = 0xFFFF_FFFF;
@@ -612,6 +630,14 @@ impl MapleBus {
                         ]);
                     }
                     51
+                } else if is_sub1_vmu && (req_func & func::CLOCK) != 0 {
+                    // VMU clock date/time block read (`vmu_get_datetime`): 2000-01-01 12:00:00 Sat.
+                    // Wire format: `[func::CLOCK, year_le16 | month<<16 | day<<24, hour | min<<8 | sec<<16 | dow<<24]`.
+                    resp[0] = pack_header(cmd::RESPONSE_DATATRF, reply_dst, reply_src, 3);
+                    resp[1] = func::CLOCK;
+                    resp[2] = u32::from_le_bytes([0xD0, 0x07, 0x01, 0x01]);
+                    resp[3] = u32::from_le_bytes([12, 0, 0, 5]);
+                    4
                 } else {
                     resp[0] = 0xFFFF_FFFF;
                     1
@@ -640,6 +666,10 @@ impl MapleBus {
                         bmp[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
                     }
                     self.vmus[port].write_lcd_bitmap(&bmp[..count * 4]);
+                    resp[0] = pack_header(cmd::RESPONSE_OK, reply_dst, reply_src, 0);
+                    1
+                } else if is_sub1_vmu && (req_func & func::CLOCK) != 0 {
+                    // VMU clock date/time write (`vmu_set_datetime`): acknowledge cleanly.
                     resp[0] = pack_header(cmd::RESPONSE_OK, reply_dst, reply_src, 0);
                     1
                 } else {

@@ -8,8 +8,8 @@
 //! - Zero proprietary keys or BIOS dependencies.
 
 use wasmulator_cdrom_drive::{
-    is_chd_storage, strip_iso_version, CdImage, DirectoryRecord, OpenedDisc, ISO9660_STANDARD_ID,
-    USER_DATA_SIZE,
+    is_cdi_storage, is_chd_storage, strip_iso_version, CdImage, DirectoryRecord, OpenedDisc,
+    ISO9660_STANDARD_ID, USER_DATA_SIZE,
 };
 use wasmulator_core_api::{BlockStorage, CoreError};
 use wasmulator_runtime::sha256;
@@ -316,39 +316,134 @@ pub fn read_iso9660_file_at_session<I: CdImage + ?Sized>(
     Some(out)
 }
 
+/// Clean-room Dreamcast MIL-CD `1ST_READ.BIN` descrambler implementing the public Marcus Comstedt
+/// block-shuffle permutation (`2 MiB` down by powers of two to `32 B` slices, trailing `< 32 B`
+/// copied verbatim).
+pub fn descramble_milcd_binary(scrambled: &[u8]) -> Vec<u8> {
+    let size = scrambled.len();
+    let mut out = vec![0u8; size];
+    let mut seed: u32 = (size & 0xFFFF) as u32;
+    let mut next_rand = || -> u32 {
+        seed = (seed.wrapping_mul(2109).wrapping_add(9273)) & 0x7FFF;
+        (seed.wrapping_add(0xC000)) & 0xFFFF
+    };
+
+    let mut src_pos = 0usize;
+    let mut dst_pos = 0usize;
+    let mut rem = size;
+    let mut chunk_sz = 2 * 1024 * 1024usize; // 2 MiB max chunk
+
+    while chunk_sz >= 32 {
+        while rem >= chunk_sz {
+            let slices = chunk_sz / 32;
+            let mut idx: Vec<usize> = (0..slices).collect();
+            for i in (0..slices).rev() {
+                let x = ((next_rand() as usize).wrapping_mul(i)) >> 16;
+                idx.swap(i, x);
+                let out_off = dst_pos + idx[i] * 32;
+                out[out_off..out_off + 32].copy_from_slice(&scrambled[src_pos..src_pos + 32]);
+                src_pos += 32;
+            }
+            dst_pos += chunk_sz;
+            rem -= chunk_sz;
+        }
+        chunk_sz >>= 1;
+    }
+
+    if rem > 0 {
+        out[dst_pos..dst_pos + rem].copy_from_slice(&scrambled[src_pos..src_pos + rem]);
+    }
+    out
+}
+
+/// Clean-room inverse of [`descramble_milcd_binary`] (scrambles an unscrambled SH-4 binary into
+/// Dreamcast MIL-CD `1ST_READ.BIN` on-disc slice order, useful for synthetic MIL-CD disc tests).
+pub fn scramble_milcd_binary(plain: &[u8]) -> Vec<u8> {
+    let size = plain.len();
+    let mut out = vec![0u8; size];
+    let mut seed: u32 = (size & 0xFFFF) as u32;
+    let mut next_rand = || -> u32 {
+        seed = (seed.wrapping_mul(2109).wrapping_add(9273)) & 0x7FFF;
+        (seed.wrapping_add(0xC000)) & 0xFFFF
+    };
+
+    let mut src_pos = 0usize;
+    let mut dst_pos = 0usize;
+    let mut rem = size;
+    let mut chunk_sz = 2 * 1024 * 1024usize;
+
+    while chunk_sz >= 32 {
+        while rem >= chunk_sz {
+            let slices = chunk_sz / 32;
+            let mut idx: Vec<usize> = (0..slices).collect();
+            for i in (0..slices).rev() {
+                let x = ((next_rand() as usize).wrapping_mul(i)) >> 16;
+                idx.swap(i, x);
+                let in_off = src_pos + idx[i] * 32;
+                out[dst_pos..dst_pos + 32].copy_from_slice(&plain[in_off..in_off + 32]);
+                dst_pos += 32;
+            }
+            src_pos += chunk_sz;
+            rem -= chunk_sz;
+        }
+        chunk_sz >>= 1;
+    }
+
+    if rem > 0 {
+        out[dst_pos..dst_pos + rem].copy_from_slice(&plain[src_pos..src_pos + rem]);
+    }
+    out
+}
+
 /// Boots a Dreamcast optical disc (`CdImage`: `.gdi`, `.chd`, `.cdi`, `.iso`) into `main_ram`
-/// by loading `IP.BIN` to `0x8C00_8000` and `1ST_READ.BIN` (ELF or flat bin) to `0x8C01_0000`.
+/// by loading `IP.BIN` to `0x8C00_8000` and `1ST_READ.BIN` (ELF or flat bin, automatically
+/// descrambling multi-session MIL-CD binaries) to `0x8C01_0000`.
 pub fn load_disc_boot_binary(
     disc: &mut dyn CdImage,
     main_ram: &mut [u8],
 ) -> Result<BootLoadResult, CoreError> {
     let fingerprint = disc.disc_fingerprint();
 
-    // Pick candidate boot session LBAs: GD-ROM Track 3 (45000+) first, then Track 1 / LBA 0.
-    let mut candidate_sessions: Vec<u32> = Vec::new();
+    // Pick candidate boot sessions `(start_lba, session)`:
+    // 1. GD-ROM high-density data tracks (`start_lba >= 45_000`) first (unscrambled).
+    // 2. Non-HD data tracks in descending `start_lba` order so Session 2 MIL-CD boot tracks
+    //    (e.g. LBA 11702 on Audio/Data and Data/Data `.cdi`s) precede Session 1 LBA 0.
+    let mut candidate_sessions: Vec<(u32, u8)> = Vec::new();
     for tr in &disc.toc().tracks {
-        if tr.mode.is_data() && tr.start_lba >= GDROM_HD_SESSION_LBA {
-            candidate_sessions.push(tr.start_lba);
+        if tr.mode.is_data()
+            && tr.start_lba >= GDROM_HD_SESSION_LBA
+            && !candidate_sessions.iter().any(|&(l, _)| l == tr.start_lba)
+        {
+            candidate_sessions.push((tr.start_lba, tr.session));
         }
     }
-    for tr in &disc.toc().tracks {
-        if tr.mode.is_data() && !candidate_sessions.contains(&tr.start_lba) {
-            candidate_sessions.push(tr.start_lba);
+    let mut non_hd: Vec<(u32, u8)> = disc
+        .toc()
+        .tracks
+        .iter()
+        .filter(|tr| tr.mode.is_data() && tr.start_lba < GDROM_HD_SESSION_LBA)
+        .map(|tr| (tr.start_lba, tr.session))
+        .collect();
+    non_hd.sort_by_key(|&(lba, _)| core::cmp::Reverse(lba));
+    for (lba, sess) in non_hd {
+        if !candidate_sessions.iter().any(|&(l, _)| l == lba) {
+            candidate_sessions.push((lba, sess));
         }
     }
     if candidate_sessions.is_empty() {
-        candidate_sessions.push(0);
+        candidate_sessions.push((0, 1));
     }
 
     let mut ip_info: Option<IpBinInfo> = None;
-    let mut boot_session = candidate_sessions[0];
+    let (mut boot_session, mut boot_session_num) = candidate_sessions[0];
 
-    for &sess_lba in &candidate_sessions {
+    for &(sess_lba, sess_num) in &candidate_sessions {
         let mut sec0 = [0u8; USER_DATA_SIZE];
         if disc.read_sector_data(sess_lba, &mut sec0).is_ok() {
             if let Some(parsed) = IpBinInfo::parse(&sec0) {
                 ip_info = Some(parsed);
                 boot_session = sess_lba;
+                boot_session_num = sess_num;
                 // Copy up to 16 sectors (32 KiB) of IP.BIN into 0x8C00_8000..0x8C00_FFFF.
                 for s in 0..16u32 {
                     let mut buf = [0u8; USER_DATA_SIZE];
@@ -371,19 +466,34 @@ pub fn load_disc_boot_binary(
     // Search for `1ST_READ.BIN` (or IP.BIN boot filename) on the selected session, then fallbacks.
     let mut boot_bytes = read_iso9660_file_at_session(disc, boot_session, boot_name);
     if boot_bytes.is_none() {
-        for &sess_lba in &candidate_sessions {
+        for &(sess_lba, sess_num) in &candidate_sessions {
             if sess_lba != boot_session {
                 if let Some(b) = read_iso9660_file_at_session(disc, sess_lba, boot_name) {
                     boot_bytes = Some(b);
+                    boot_session = sess_lba;
+                    boot_session_num = sess_num;
                     break;
                 }
             }
         }
     }
 
+    // Per Dreamcast MIL-CD boot specification, multi-session CD-ROM / CD-ROM XA boot tracks
+    // (session >= 2 or start LBA > 0 below GD-ROM HD LBA 45000) store scrambled `1ST_READ.BIN`,
+    // whereas GD-ROM HD area (LBA >= 45000) and flat single-session `.iso`/`.bin` do not.
+    let is_milcd =
+        boot_session < GDROM_HD_SESSION_LBA && (boot_session_num >= 2 || boot_session > 0);
+
     let entry_pc = if let Some(bin) = boot_bytes {
         if is_sh4_elf(&bin) {
             load_elf_sh4(&bin, main_ram)?
+        } else if is_milcd {
+            let descrambled = descramble_milcd_binary(&bin);
+            if is_sh4_elf(&descrambled) {
+                load_elf_sh4(&descrambled, main_ram)?
+            } else {
+                load_flat_bin(&descrambled, main_ram)?
+            }
         } else {
             load_flat_bin(&bin, main_ram)?
         }
@@ -430,6 +540,14 @@ pub fn open_auto_media(mut storage: Box<dyn BlockStorage>) -> Result<AutoDetecte
     if is_chd_storage(storage.as_mut()) {
         let disc = OpenedDisc::open_auto(storage)
             .map_err(|e| CoreError::InvalidMedia(format!("failed to open Dreamcast CHD: {e}")))?;
+        return Ok(AutoDetectedMedia::Disc(Box::new(disc)));
+    }
+
+    // 2. DiscJuggler `.cdi` v2/v3/v3.5 container (sniff trailer BEFORE FlatBin fallback so
+    //    both `< 16 MiB` homebrew `.cdi`s and `740+ MiB` discs stream cleanly!)
+    if is_cdi_storage(storage.as_mut()) {
+        let disc = OpenedDisc::open_auto(storage)
+            .map_err(|e| CoreError::InvalidMedia(format!("failed to open Dreamcast CDI: {e}")))?;
         return Ok(AutoDetectedMedia::Disc(Box::new(disc)));
     }
 

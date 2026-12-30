@@ -367,13 +367,14 @@ impl GdromController {
             return toc_bytes;
         };
         let toc = disc.toc();
+        let has_hd = toc.tracks.iter().any(|t| t.start_lba >= 45_000);
         let mut first_track: Option<(u8, u8)> = None;
         let mut last_track: Option<(u8, u8)> = None;
-        let mut leadout_fad = toc.total_sectors.saturating_add(PREGAP_SECTORS);
+        let mut leadout_fad = 0u32;
 
         for tr in &toc.tracks {
             let is_hd_track = tr.start_lba >= 45_000;
-            if high_density && toc.tracks.iter().any(|t| t.start_lba >= 45_000) && !is_hd_track {
+            if high_density && has_hd && !is_hd_track {
                 continue;
             }
             if !high_density && is_hd_track {
@@ -396,6 +397,9 @@ impl GdromController {
                 }
             }
         }
+        if leadout_fad == 0 {
+            leadout_fad = toc.total_sectors.saturating_add(PREGAP_SECTORS);
+        }
         if let Some((num, ctrl)) = first_track {
             let word = (u32::from(ctrl) << 24) | (u32::from(num) << 16);
             toc_bytes[396..400].copy_from_slice(&word.to_le_bytes());
@@ -407,6 +411,46 @@ impl GdromController {
         let leadout = (0x41u32 << 24) | (leadout_fad & 0x00FF_FFFF);
         toc_bytes[404..408].copy_from_slice(&leadout.to_le_bytes());
         toc_bytes
+    }
+
+    /// Builds the 6-byte Dreamcast GD-ROM / MIL-CD session descriptor (`0x15 GET_SESSION` /
+    /// HLE `CMD_GETSES`):
+    /// - `session == 0`: total session count + lead-out FAD
+    /// - `session >= 1`: first track number of that session + starting FAD (`start_lba + 150`)
+    pub fn build_session_bytes(&mut self, session: u8) -> [u8; 6] {
+        let mut buf = [0u8; 6];
+        self.refresh_sec_num();
+        buf[0] = self.sec_num & 0x0F;
+        if let Ok(disc) = self.tray.active_disc() {
+            let toc = disc.toc();
+            if session == 0 {
+                let sessions = toc.session_count();
+                buf[2] = sessions;
+                let end_fad = toc.total_sectors.saturating_add(PREGAP_SECTORS);
+                buf[3] = ((end_fad >> 16) & 0xFF) as u8;
+                buf[4] = ((end_fad >> 8) & 0xFF) as u8;
+                buf[5] = (end_fad & 0xFF) as u8;
+            } else {
+                let target = toc.first_track_of_session(session).or_else(|| {
+                    if session == 2 {
+                        toc.tracks
+                            .iter()
+                            .find(|t| t.start_lba >= 45_000)
+                            .or_else(|| toc.tracks.last())
+                    } else {
+                        toc.tracks.first()
+                    }
+                });
+                if let Some(tr) = target {
+                    let fad = tr.start_lba.saturating_add(PREGAP_SECTORS);
+                    buf[2] = tr.number;
+                    buf[3] = ((fad >> 16) & 0xFF) as u8;
+                    buf[4] = ((fad >> 8) & 0xFF) as u8;
+                    buf[5] = (fad & 0xFF) as u8;
+                }
+            }
+        }
+        buf
     }
 
     /// Starts Red Book CD-DA audio playback from `start_fad` to `end_fad`.
@@ -663,41 +707,7 @@ impl GdromController {
                 self.begin_pio_read(toc[..len].to_vec());
             }
             spi::GET_SESSION => {
-                let session = pkt[2];
-                let mut buf = [0u8; 6];
-                self.refresh_sec_num();
-                buf[0] = self.sec_num & 0x0F;
-                if let Ok(disc) = self.tray.active_disc() {
-                    let toc = disc.toc();
-                    if session == 0 {
-                        // Session 0 query: total sessions + lead-out FAD
-                        let has_hd = toc.tracks.iter().any(|t| t.start_lba >= 45_000);
-                        buf[2] = if has_hd { 2 } else { 1 };
-                        let end_fad = toc.total_sectors.saturating_add(PREGAP_SECTORS);
-                        buf[3] = ((end_fad >> 16) & 0xFF) as u8;
-                        buf[4] = ((end_fad >> 8) & 0xFF) as u8;
-                        buf[5] = (end_fad & 0xFF) as u8;
-                    } else if session == 2 {
-                        let hd = toc
-                            .tracks
-                            .iter()
-                            .find(|t| t.start_lba >= 45_000)
-                            .or_else(|| toc.tracks.first());
-                        if let Some(tr) = hd {
-                            let fad = tr.start_lba.saturating_add(PREGAP_SECTORS);
-                            buf[2] = tr.number;
-                            buf[3] = ((fad >> 16) & 0xFF) as u8;
-                            buf[4] = ((fad >> 8) & 0xFF) as u8;
-                            buf[5] = (fad & 0xFF) as u8;
-                        }
-                    } else if let Some(tr) = toc.tracks.first() {
-                        let fad = tr.start_lba.saturating_add(PREGAP_SECTORS);
-                        buf[2] = tr.number;
-                        buf[3] = ((fad >> 16) & 0xFF) as u8;
-                        buf[4] = ((fad >> 8) & 0xFF) as u8;
-                        buf[5] = (fad & 0xFF) as u8;
-                    }
-                }
+                let buf = self.build_session_bytes(pkt[2]);
                 let max_len = usize::from(pkt[4]).clamp(1, 6);
                 self.begin_pio_read(buf[..max_len].to_vec());
             }
