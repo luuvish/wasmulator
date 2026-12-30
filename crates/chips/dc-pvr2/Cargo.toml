@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-dc-pvr2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Sega Dreamcast PowerVR2 CLX2 Tile Accelerator, texture decoder & 64-bit content-hash cache, Holly/SPG/fog/palette registers, software reference OIT+modifier-volume rasterizer, and locked WGP1 emitter for wasmulator"
+
+[features]
+default = ["alloc"]
+alloc = ["serde?/alloc"]
+std = ["alloc", "serde?/std"]
+serde = ["dep:serde"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+serde_json = { workspace = true }

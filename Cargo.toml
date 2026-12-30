@@ -30,12 +30,14 @@ members = [
     "crates/chips/sound-psp",
     "crates/chips/sound-psx-spu",
     "crates/chips/sound-sn76489",
+    "crates/chips/sound-aica",
     "crates/chips/cdrom-drive",
     "crates/chips/fdc-disk",
     "crates/chips/jis-font",
     "crates/chips/snes-coproc",
     "crates/chips/psp-ge",
     "crates/chips/n64-rcp",
+    "crates/chips/dc-pvr2",
     "crates/systems/sys-nes",
     "crates/systems/sys-msx",
     "crates/systems/sys-snes",
@@ -101,12 +103,14 @@ wasmulator-sound-opm = { path = "crates/chips/sound-opm" }
 wasmulator-sound-psp = { path = "crates/chips/sound-psp" }
 wasmulator-sound-psx-spu = { path = "crates/chips/sound-psx-spu" }
 wasmulator-sound-sn76489 = { path = "crates/chips/sound-sn76489" }
+wasmulator-sound-aica = { path = "crates/chips/sound-aica" }
 wasmulator-cdrom-drive = { path = "crates/chips/cdrom-drive" }
 wasmulator-fdc-disk = { path = "crates/chips/fdc-disk" }
 wasmulator-jis-font = { path = "crates/chips/jis-font" }
 wasmulator-snes-coproc = { path = "crates/chips/snes-coproc" }
 wasmulator-psp-ge = { path = "crates/chips/psp-ge" }
 wasmulator-n64-rcp = { path = "crates/chips/n64-rcp" }
+wasmulator-dc-pvr2 = { path = "crates/chips/dc-pvr2" }
 
 # Internal system engines
 wasmulator-nes = { path = "crates/systems/sys-nes" }

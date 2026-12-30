@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-sound-aica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Sega Dreamcast Yamaha AICA sound coprocessor (reused cpu-arm ARM7DI @ 2.8224 MHz, 2 MiB Wave RAM, 64-channel PCM/ADPCM/EG/LFO/Filter engine, 128-step programmable DSP, 3 timers, dual ARM/SH-4 INTC, and RTC) for wasmulator"
+
+[features]
+default = ["alloc"]
+alloc = ["serde?/alloc", "wasmulator-cpu-arm/alloc"]
+std = ["alloc", "serde?/std", "wasmulator-cpu-arm/std"]
+serde = ["dep:serde", "wasmulator-cpu-arm/serde"]
+
+[dependencies]
+wasmulator-cpu-arm = { workspace = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+serde_json = { workspace = true }
