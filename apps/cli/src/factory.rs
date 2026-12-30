@@ -1330,6 +1330,8 @@ pub struct MachineLaunchConfig {
     pub psp_3d_scale: Option<u8>,
     /// Enable Stage 2 `WasmJitBackend` on PSP (`false` = Stage 1 IR+SIMD).
     pub psp_wasm_jit: bool,
+    /// Enable Stage 2B Cranelift native JIT on supported systems (e.g. PSP on x86_64/aarch64).
+    pub native_jit: bool,
     /// Enable PSP LCD color/gamma correction LUT (PSP only).
     pub psp_lcd_correction: bool,
     /// Enable GBA reflective LCD color/gamma correction LUT (GBA only).
@@ -1430,6 +1432,7 @@ impl MachineLaunchConfig {
             nds_lcd_correction: false,
             psp_3d_scale: None,
             psp_wasm_jit: false,
+            native_jit: false,
             psp_lcd_correction: false,
             gba_lcd_color_correction: false,
             gb_palette: None,
@@ -1634,12 +1637,30 @@ impl MachineFactory for DefaultMachineFactory {
                             )));
                         }
                     };
+                    if config.native_jit && config.psp_wasm_jit {
+                        return Err(CliError::InvalidArgument(String::from(
+                            "--native-jit and --psp-wasm-jit cannot be enabled together",
+                        )));
+                    }
                     let psp_cfg = PspConfig::default()
                         .with_internal_3d_scale(scale)
                         .with_software_3d_enabled(true)
                         .with_use_wasm_jit(config.psp_wasm_jit)
                         .with_headless_utility_auto_confirm(true);
-                    let mut machine = PspMachine::with_config(psp_cfg);
+                    let mut machine = if config.native_jit {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            PspMachine::with_config_native_jit(psp_cfg)
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            return Err(CliError::InvalidArgument(String::from(
+                                "--native-jit is not enabled in this CLI build (recompile with `--features native-jit`)",
+                            )));
+                        }
+                    } else {
+                        PspMachine::with_config(psp_cfg)
+                    };
                     machine.set_psp_3d_scale(scale);
                     machine.set_software_3d_enabled(true);
                     machine.set_use_wasm_jit(config.psp_wasm_jit);
@@ -4062,6 +4083,20 @@ mod tests {
         assert!(psp.config().use_wasm_jit);
         assert!(psp.config().headless_utility_auto_confirm);
         assert!(psp.config().lcd_color_correction);
+
+        #[cfg(feature = "native-jit")]
+        {
+            let mut jit_cfg = MachineLaunchConfig::new(SystemId::Psp, None);
+            jit_cfg.native_jit = true;
+            let jit_machine = factory.create(&jit_cfg).unwrap();
+            let psp_jit = jit_machine.as_any().downcast_ref::<PspMachine>().unwrap();
+            assert!(psp_jit.native_jit_enabled());
+            assert!(!psp_jit.config().use_wasm_jit);
+
+            // Conflict between --native-jit and --psp-wasm-jit rejected cleanly
+            jit_cfg.psp_wasm_jit = true;
+            assert!(factory.create(&jit_cfg).is_err());
+        }
 
         // Invalid 3D scale rejected cleanly
         let mut bad = MachineLaunchConfig::new(SystemId::Psp, None);

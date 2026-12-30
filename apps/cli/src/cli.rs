@@ -42,6 +42,9 @@ pub enum Command {
 
     /// Launch Full Terminal TUI with auto-detected Kitty/Sixel/Half-Block graphics & 4 panels.
     Tui(TuiArgs),
+
+    /// Launch the Local Native Bridge server (`BridgeProtocol v1`) for `apps/web`.
+    Bridge(BridgeArgs),
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -153,6 +156,15 @@ pub struct RunArgs {
     /// Enable Stage 2 dynamic WASM-JIT CPU backend on PSP (defaults to Stage 1 IR+SIMD).
     #[arg(long, default_value_t = false)]
     pub psp_wasm_jit: bool,
+
+    /// Enable Stage 2B native Cranelift JIT CPU backend on supported systems (e.g. PSP on x86_64/aarch64).
+    #[arg(
+        long,
+        visible_alias = "psp-native-jit",
+        default_value_t = false,
+        conflicts_with = "psp_wasm_jit"
+    )]
+    pub native_jit: bool,
 
     /// Enable PSP LCD color/gamma correction LUT.
     #[arg(long, default_value_t = false)]
@@ -518,6 +530,15 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = false)]
     pub psp_wasm_jit: bool,
 
+    /// Enable Stage 2B native Cranelift JIT CPU backend on supported systems (e.g. PSP on x86_64/aarch64).
+    #[arg(
+        long,
+        visible_alias = "psp-native-jit",
+        default_value_t = false,
+        conflicts_with = "psp_wasm_jit"
+    )]
+    pub native_jit: bool,
+
     /// Enable PSP LCD color/gamma correction LUT.
     #[arg(long, default_value_t = false)]
     pub psp_lcd_correction: bool,
@@ -773,6 +794,7 @@ impl Default for BenchArgs {
             nds_lcd_correction: false,
             psp_3d_scale: None,
             psp_wasm_jit: false,
+            native_jit: false,
             psp_lcd_correction: false,
             gba_lcd_color_correction: false,
             gb_palette: None,
@@ -979,6 +1001,15 @@ pub struct DebugArgs {
     /// Enable Stage 2 dynamic WASM-JIT CPU backend on PSP (defaults to Stage 1 IR+SIMD).
     #[arg(long, default_value_t = false)]
     pub psp_wasm_jit: bool,
+
+    /// Enable Stage 2B native Cranelift JIT CPU backend on supported systems (e.g. PSP on x86_64/aarch64).
+    #[arg(
+        long,
+        visible_alias = "psp-native-jit",
+        default_value_t = false,
+        conflicts_with = "psp_wasm_jit"
+    )]
+    pub native_jit: bool,
 
     /// Enable PSP LCD color/gamma correction LUT.
     #[arg(long, default_value_t = false)]
@@ -1309,6 +1340,15 @@ pub struct TuiArgs {
     #[arg(long, default_value_t = false)]
     pub psp_wasm_jit: bool,
 
+    /// Enable Stage 2B native Cranelift JIT CPU backend on supported systems (e.g. PSP on x86_64/aarch64).
+    #[arg(
+        long,
+        visible_alias = "psp-native-jit",
+        default_value_t = false,
+        conflicts_with = "psp_wasm_jit"
+    )]
+    pub native_jit: bool,
+
     /// Enable PSP LCD color/gamma correction LUT.
     #[arg(long, default_value_t = false)]
     pub psp_lcd_correction: bool,
@@ -1540,6 +1580,94 @@ pub struct TuiArgs {
     /// Optional cheat specification(s).
     #[arg(long)]
     pub cheats: Vec<String>,
+}
+
+/// Default loopback TCP port for `wasmulator bridge`.
+pub const DEFAULT_BRIDGE_PORT: u16 = 17890;
+
+/// Default high-RAM Rewind ring buffer cap in MiB for `wasmulator bridge`.
+pub const DEFAULT_BRIDGE_REWIND_MB: u32 = 256;
+
+/// Minimum allowed Rewind ring buffer cap in MiB for `wasmulator bridge`.
+pub const MIN_BRIDGE_REWIND_MB: u32 = 64;
+
+/// Maximum allowed Rewind ring buffer cap in MiB for `wasmulator bridge`.
+pub const MAX_BRIDGE_REWIND_MB: u32 = 512;
+
+/// Default static SPA bundle directory served when bare `--serve-web` is passed.
+pub const DEFAULT_SERVE_WEB_DIR: &str = "apps/web/dist";
+
+/// Arguments for `wasmulator bridge` (Host #1: pure-Rust single-binary Local Native Bridge).
+#[derive(Args, Debug, Clone)]
+pub struct BridgeArgs {
+    /// TCP port to listen on (`0` selects an OS-assigned ephemeral loopback port).
+    #[arg(long, default_value_t = DEFAULT_BRIDGE_PORT)]
+    pub port: u16,
+
+    /// Optional jailed local directory for ROM/disc library browsing and 0-copy playback.
+    #[arg(long)]
+    pub roms_dir: Option<PathBuf>,
+
+    /// Optional jailed local directory for persistent saves and `.wstate` SaveStates.
+    #[arg(long)]
+    pub saves_dir: Option<PathBuf>,
+
+    /// Optional jailed local directory for user-supplied BYO BIOS/firmware files.
+    #[arg(long)]
+    pub firmware_dir: Option<PathBuf>,
+
+    /// Serve the static `apps/web` SPA locally on `http://localhost:<port>` with COOP/COEP
+    /// headers (for Safari / strict mixed-content browsers). Bare `--serve-web` defaults to
+    /// `apps/web/dist`, or pass `--serve-web <DIR>`.
+    #[arg(
+        long,
+        value_name = "DIR",
+        num_args = 0..=1,
+        default_missing_value = DEFAULT_SERVE_WEB_DIR
+    )]
+    pub serve_web: Option<PathBuf>,
+
+    /// Additional browser `Origin` allowed to open WebSocket connections (repeatable).
+    #[arg(long)]
+    pub allow_origin: Vec<String>,
+
+    /// Bind to `0.0.0.0` (all LAN interfaces) instead of strict `127.0.0.1` loopback.
+    /// Forbidden by default; prints a prominent security warning when enabled.
+    #[arg(long, default_value_t = false)]
+    pub allow_lan: bool,
+
+    /// High-RAM native Rewind ring buffer cap in MiB (`64..=512`, default `256`).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_BRIDGE_REWIND_MB,
+        value_parser = clap::value_parser!(u32).range(64..=512)
+    )]
+    pub rewind_mb: u32,
+
+    /// Disable Stage 2B Cranelift native JIT and force Stage 1 IR interpreter execution.
+    #[arg(long, default_value_t = false)]
+    pub no_native_jit: bool,
+
+    /// Emit a single-line machine-readable JSON readiness event to stdout once bound.
+    #[arg(long, default_value_t = false)]
+    pub print_ready_json: bool,
+}
+
+impl Default for BridgeArgs {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_BRIDGE_PORT,
+            roms_dir: None,
+            saves_dir: None,
+            firmware_dir: None,
+            serve_web: None,
+            allow_origin: Vec::new(),
+            allow_lan: false,
+            rewind_mb: DEFAULT_BRIDGE_REWIND_MB,
+            no_native_jit: false,
+            print_ready_json: false,
+        }
+    }
 }
 
 /// Resolves an optional boolean flag paired with a `--no-*` negation switch.
@@ -3782,5 +3910,127 @@ mod tests {
         assert_eq!(pc98_bench.pc98_profile.as_deref(), Some("pc9821"));
         assert_eq!(pc98_bench.pc98_sound.as_deref(), Some("86-cs4231"));
         assert_eq!(pc98_bench.frames, 300);
+    }
+
+    #[test]
+    fn parses_bridge_subcommand_and_native_jit_flags() {
+        // Default `wasmulator bridge`
+        let cli = Cli::try_parse_from(["wasmulator", "bridge"]).unwrap();
+        let Command::Bridge(b) = cli.command else {
+            panic!("expected Bridge");
+        };
+        assert_eq!(b.port, DEFAULT_BRIDGE_PORT);
+        assert!(b.roms_dir.is_none());
+        assert!(b.saves_dir.is_none());
+        assert!(b.firmware_dir.is_none());
+        assert!(b.serve_web.is_none());
+        assert!(b.allow_origin.is_empty());
+        assert!(!b.allow_lan);
+        assert_eq!(b.rewind_mb, DEFAULT_BRIDGE_REWIND_MB);
+        assert!(!b.no_native_jit);
+        assert!(!b.print_ready_json);
+
+        // Bare `--serve-web` followed by other flags defaults to `apps/web/dist`
+        let cli_bare = Cli::try_parse_from([
+            "wasmulator",
+            "bridge",
+            "--serve-web",
+            "--roms-dir",
+            "/tmp/roms",
+            "--saves-dir",
+            "/tmp/saves",
+            "--firmware-dir",
+            "/tmp/fw",
+            "--port",
+            "0",
+            "--allow-origin",
+            "https://a.example",
+            "--allow-origin",
+            "https://b.example",
+            "--allow-lan",
+            "--rewind-mb",
+            "512",
+            "--no-native-jit",
+            "--print-ready-json",
+        ])
+        .unwrap();
+        let Command::Bridge(b2) = cli_bare.command else {
+            panic!("expected Bridge");
+        };
+        assert_eq!(b2.port, 0);
+        assert_eq!(b2.serve_web, Some(PathBuf::from(DEFAULT_SERVE_WEB_DIR)));
+        assert_eq!(b2.roms_dir, Some(PathBuf::from("/tmp/roms")));
+        assert_eq!(b2.saves_dir, Some(PathBuf::from("/tmp/saves")));
+        assert_eq!(b2.firmware_dir, Some(PathBuf::from("/tmp/fw")));
+        assert_eq!(
+            b2.allow_origin,
+            vec![
+                String::from("https://a.example"),
+                String::from("https://b.example")
+            ]
+        );
+        assert!(b2.allow_lan);
+        assert_eq!(b2.rewind_mb, 512);
+        assert!(b2.no_native_jit);
+        assert!(b2.print_ready_json);
+
+        // Explicit `--serve-web <dir>` and `--serve-web=<dir>`
+        let cli_dir = Cli::try_parse_from([
+            "wasmulator",
+            "bridge",
+            "--serve-web",
+            "/tmp/custom_web",
+        ])
+        .unwrap();
+        let Command::Bridge(b3) = cli_dir.command else {
+            panic!("expected Bridge");
+        };
+        assert_eq!(b3.serve_web, Some(PathBuf::from("/tmp/custom_web")));
+
+        // Out-of-range `--rewind-mb` rejected cleanly by clap
+        assert!(Cli::try_parse_from(["wasmulator", "bridge", "--rewind-mb", "32"]).is_err());
+        assert!(Cli::try_parse_from(["wasmulator", "bridge", "--rewind-mb", "1024"]).is_err());
+
+        // `--native-jit` on `run`, `bench`, `debug`, and `tui` (and conflict with `--psp-wasm-jit`)
+        let run_jit = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "psp",
+            "--native-jit",
+            "--frames",
+            "10",
+        ])
+        .unwrap();
+        let Command::Run(r) = run_jit.command else {
+            panic!("expected Run");
+        };
+        assert!(r.native_jit);
+        assert!(!r.psp_wasm_jit);
+
+        let bench_jit = Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "psp",
+            "--native-jit",
+            "--frames",
+            "30",
+        ])
+        .unwrap();
+        let Command::Bench(bn) = bench_jit.command else {
+            panic!("expected Bench");
+        };
+        assert!(bn.native_jit);
+
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "psp",
+            "--native-jit",
+            "--psp-wasm-jit",
+        ])
+        .is_err());
     }
 }

@@ -25,6 +25,7 @@ pub enum CliError {
     TestSuiteFailed(String),
     Gdb(String),
     Tui(String),
+    Bridge(String),
 }
 
 impl fmt::Display for CliError {
@@ -46,6 +47,7 @@ impl fmt::Display for CliError {
             Self::TestSuiteFailed(msg) => write!(f, "test suite failed: {msg}"),
             Self::Gdb(msg) => write!(f, "GDB RSP error: {msg}"),
             Self::Tui(msg) => write!(f, "TUI error: {msg}"),
+            Self::Bridge(msg) => write!(f, "bridge error: {msg}"),
         }
     }
 }
@@ -103,5 +105,12 @@ impl From<serde_json::Error> for CliError {
 impl From<toml::de::Error> for CliError {
     fn from(err: toml::de::Error) -> Self {
         Self::Toml(err)
+    }
+}
+
+#[cfg(feature = "bridge")]
+impl From<wasmulator_bridge_core::BridgeError> for CliError {
+    fn from(err: wasmulator_bridge_core::BridgeError) -> Self {
+        Self::Bridge(err.to_string())
     }
 }

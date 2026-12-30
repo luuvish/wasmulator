@@ -411,6 +411,7 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         nds_lcd_correction: args.nds_lcd_correction,
         psp_3d_scale: args.psp_3d_scale,
         psp_wasm_jit: args.psp_wasm_jit,
+        native_jit: args.native_jit,
         psp_lcd_correction: args.psp_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
         gb_palette: args.gb_palette.clone(),

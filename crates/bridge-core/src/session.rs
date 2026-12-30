@@ -152,9 +152,28 @@ pub struct LoadSystemParams {
 }
 
 /// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
+///
+/// Uses Stage 2B Cranelift native JIT on supported systems (e.g. PSP) whenever the host
+/// architecture supports it. Call [`create_native_machine_with_jit`] to explicitly control
+/// whether Cranelift native JIT is preferred.
 pub fn create_native_machine(
     system: SystemId,
     params: &LoadSystemParams,
+) -> Result<Box<dyn NativeMachine>, BridgeError> {
+    create_native_machine_with_jit(
+        system,
+        params,
+        wasmulator_runtime_native_jit::is_native_jit_supported(),
+    )
+}
+
+/// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`, choosing
+/// Stage 2B Cranelift native JIT on supported targets (e.g. PSP) when `prefer_cranelift` is
+/// `true` and the host CPU architecture supports native JIT execution.
+pub fn create_native_machine_with_jit(
+    system: SystemId,
+    params: &LoadSystemParams,
+    prefer_cranelift: bool,
 ) -> Result<Box<dyn NativeMachine>, BridgeError> {
     let scale = params.internal_scale.unwrap_or(1).clamp(1, 4);
     let lcd_cc = params.lcd_color_correction.unwrap_or(false);
@@ -228,7 +247,13 @@ pub fn create_native_machine(
                     .with_software_3d_enabled(true)
                     .with_use_wasm_jit(false)
                     .with_headless_utility_auto_confirm(true);
-                let mut machine = PspMachine::with_config(cfg);
+                let mut machine = if prefer_cranelift
+                    && wasmulator_runtime_native_jit::is_native_jit_supported()
+                {
+                    PspMachine::with_config_native_jit(cfg)
+                } else {
+                    PspMachine::with_config(cfg)
+                };
                 machine.set_psp_3d_scale(scale);
                 machine.set_software_3d_enabled(true);
                 machine.set_headless_utility_auto_confirm(true);
@@ -797,7 +822,8 @@ impl BridgeSession {
 
         self.flush_persistent();
 
-        let mut machine = create_native_machine(system, &load)?;
+        let use_native_jit = self.jit_backend == JitBackendKind::Cranelift;
+        let mut machine = create_native_machine_with_jit(system, &load, use_native_jit)?;
         self.internal_3d_scale = load.internal_scale.unwrap_or(1).clamp(1, 4);
 
         // Mount jailed local ROM, inline base64 ROM, or optional clean-room synthetic smoke ROM.
@@ -1530,7 +1556,8 @@ impl BridgeSession {
                     system: sys.as_str().to_string(),
                     ..Default::default()
                 };
-                let machine = create_native_machine(sys, &load)?;
+                let use_native_jit = self.jit_backend == JitBackendKind::Cranelift;
+                let machine = create_native_machine_with_jit(sys, &load, use_native_jit)?;
                 let desc = machine.descriptor();
                 self.framebuffer = allocate_framebuffer_for_descriptor(desc);
                 self.rewind.set_config(RewindConfig {
@@ -1949,5 +1976,127 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sys-psp")]
+    #[test]
+    fn psp_session_wires_live_cranelift_native_jit_and_respects_disable_flag() {
+        use crate::protocol::JitMode;
+
+        // 1. Default (`prefer_cranelift: true`): activates live Stage 2B Cranelift JIT on supported hosts.
+        let mut jit_session = BridgeSession::new(BridgeSessionConfig {
+            prefer_cranelift: true,
+            ..Default::default()
+        });
+        let (resp, _) = jit_session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "psp", "syntheticSmoke": true }),
+        ));
+        assert!(resp.ok, "PSP load failed: {:?}", resp.error);
+
+        let supported = wasmulator_runtime_native_jit::is_native_jit_supported();
+        let expected_jit_mode = if supported {
+            JitMode::Cranelift
+        } else {
+            JitMode::Ir
+        };
+        assert_eq!(
+            jit_session.jit_backend(),
+            if supported {
+                JitBackendKind::Cranelift
+            } else {
+                JitBackendKind::IrInterpreter
+            }
+        );
+
+        {
+            let psp = jit_session
+                .machine
+                .as_ref()
+                .expect("PSP machine loaded")
+                .as_any()
+                .downcast_ref::<PspMachine>()
+                .expect("downcast to PspMachine");
+            assert_eq!(psp.native_jit_enabled(), supported);
+            if supported {
+                assert!(psp.native_jit().is_native_active());
+            }
+        }
+
+        // Step 32 frames so hot loops exceed DEFAULT_HOT_THRESHOLD=16 and execute native Cranelift code.
+        let mut last_jit_mode = None;
+        for seq in 1..=32u32 {
+            let msgs = jit_session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: seq as u64 * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            for m in msgs {
+                if let BridgeMessage::FrameMeta(fm) = m {
+                    last_jit_mode = Some(fm.jit_mode);
+                }
+            }
+        }
+        assert_eq!(last_jit_mode, Some(expected_jit_mode));
+
+        if supported {
+            let psp = jit_session
+                .machine
+                .as_ref()
+                .unwrap()
+                .as_any()
+                .downcast_ref::<PspMachine>()
+                .unwrap();
+            assert!(
+                psp.native_jit().compilations() >= 1,
+                "expected BridgeSession PSP Cranelift JIT to compile >= 1 hot block"
+            );
+            assert!(
+                psp.native_jit().jit_hits() >= 10,
+                "expected BridgeSession PSP Cranelift JIT hits >= 10, got {}",
+                psp.native_jit().jit_hits()
+            );
+        }
+
+        // 2. Explicitly disabled (`prefer_cranelift: false`): forces Stage 1 IR interpreter.
+        let mut ir_session = BridgeSession::new(BridgeSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+        assert_eq!(ir_session.jit_backend(), JitBackendKind::IrInterpreter);
+        let (resp2, _) = ir_session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "psp", "syntheticSmoke": true }),
+        ));
+        assert!(resp2.ok, "PSP IR load failed: {:?}", resp2.error);
+        {
+            let psp = ir_session
+                .machine
+                .as_ref()
+                .unwrap()
+                .as_any()
+                .downcast_ref::<PspMachine>()
+                .unwrap();
+            assert!(!psp.native_jit_enabled());
+        }
+        let msgs = ir_session
+            .step_input_packet(InputPacket {
+                input_seq: 1,
+                client_ts_us: 16_667,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let fm = msgs
+            .iter()
+            .find_map(|m| match m {
+                BridgeMessage::FrameMeta(fm) => Some(*fm),
+                _ => None,
+            })
+            .expect("expected FrameMeta");
+        assert_eq!(fm.jit_mode, JitMode::Ir);
     }
 }

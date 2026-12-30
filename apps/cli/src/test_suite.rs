@@ -76,6 +76,8 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub psp_wasm_jit: bool,
     #[serde(default)]
+    pub native_jit: bool,
+    #[serde(default)]
     pub psp_lcd_correction: bool,
     #[serde(default)]
     pub gba_lcd_color_correction: bool,
@@ -206,6 +208,8 @@ pub struct TestCaseSpec {
     pub psp_3d_scale: Option<u8>,
     #[serde(default)]
     pub psp_wasm_jit: bool,
+    #[serde(default)]
+    pub native_jit: bool,
     #[serde(default)]
     pub psp_lcd_correction: bool,
     #[serde(default)]
@@ -1550,6 +1554,7 @@ pub fn execute_test_suite(
                     nds_lcd_correction: det.nds_lcd_correction,
                     psp_3d_scale: det.psp_3d_scale,
                     psp_wasm_jit: det.psp_wasm_jit,
+                    native_jit: det.native_jit,
                     psp_lcd_correction: det.psp_lcd_correction,
                     gba_lcd_color_correction: det.gba_lcd_color_correction,
                     gb_palette: det.gb_palette.clone(),
@@ -1706,6 +1711,7 @@ pub fn execute_test_suite(
             nds_lcd_correction: case.nds_lcd_correction,
             psp_3d_scale: case.psp_3d_scale,
             psp_wasm_jit: case.psp_wasm_jit,
+            native_jit: case.native_jit,
             psp_lcd_correction: case.psp_lcd_correction,
             gba_lcd_color_correction: case.gba_lcd_color_correction,
             gb_palette: case.gb_palette.clone(),

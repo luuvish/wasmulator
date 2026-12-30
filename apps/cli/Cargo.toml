@@ -13,7 +13,9 @@ name = "wasmulator"
 path = "src/main.rs"
 
 [features]
-default = ["all-systems"]
+default = ["all-systems", "bridge", "native-jit"]
+bridge = ["dep:wasmulator-bridge-core"]
+native-jit = ["wasmulator-psp?/native-jit"]
 sys-nes = ["dep:wasmulator-nes"]
 sys-msx = ["dep:wasmulator-msx"]
 sys-snes = ["dep:wasmulator-snes"]
@@ -36,6 +38,7 @@ tui-audio = ["dep:cpal"]
 [dependencies]
 wasmulator-core-api = { workspace = true }
 wasmulator-runtime-common = { workspace = true }
+wasmulator-bridge-core = { workspace = true, optional = true }
 wasmulator-nes = { workspace = true, optional = true }
 wasmulator-msx = { workspace = true, optional = true }
 wasmulator-snes = { workspace = true, optional = true }
@@ -61,3 +64,6 @@ png = "0.17"
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 crossterm = "0.28"
 cpal = { version = "0.15", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = { version = "0.3", default-features = false }
