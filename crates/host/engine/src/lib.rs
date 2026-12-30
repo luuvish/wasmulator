@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Shared OS native execution engine for wasmulator (`crates/host/engine`).
 //!
-//! Provides the canonical 14-system native machine factory, Stage 2B Cranelift native
+//! Provides the canonical 15-system native machine factory, Stage 2B Cranelift native
 //! JIT wiring, 0-copy OS file-backed [`HostFileBlockStorage`] + 64 KiB LRU caching,
 //! lazy-create [`GrowableHostSaveStorage`], and native Rewind ring capacity bounds.
 //!

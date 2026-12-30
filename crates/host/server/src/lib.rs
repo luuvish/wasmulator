@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Local Native Server transport & session orchestration for wasmulator.
 //!
-//! Composes [`wasmulator_native_engine`] (14-system native execution + 0-copy OS file storage)
+//! Composes [`wasmulator_native_engine`] (15-system native execution + 0-copy OS file storage)
 //! and [`wasmulator_renderer_wgpu`] (standalone pure-`wgpu` 2D/3D renderer) with clean-room
 //! `LocalServerProtocol v1` wire framing, loopback WebSocket/HTTP serving (`--serve-web`),
 //! defense-in-depth pairing/Origin/Host/jail security, and adaptive Raw/LZ4 + WebCodecs encoding.

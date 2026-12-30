@@ -25,6 +25,10 @@ use wasmulator_md::{MdConfig, MdMachine, MdPadMode, MdRegionSetting, MdVideoOpti
 use wasmulator_msx::megarom::MapperKind;
 #[cfg(feature = "sys-msx")]
 use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
+#[cfg(feature = "sys-n64")]
+use wasmulator_n64::{
+    N64Config, N64Machine, N64PakKind, N64RdpMode, N64Region, N64VideoOptions, RspMode,
+};
 #[cfg(feature = "sys-nds")]
 use wasmulator_nds::{crc16_nds, NdsConfig, NdsMachine, NDS_HEADER_BYTES};
 #[cfg(feature = "sys-nes")]
@@ -222,6 +226,16 @@ pub(crate) mod pc98_firmware_ids {
     pub const ITF: &str = "pc98-itf";
 }
 
+#[allow(dead_code)]
+pub(crate) mod n64_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const SAVE: u8 = 1;
+    pub const MEMPAK1: u8 = 2;
+    pub const MEMPAK2: u8 = 3;
+    pub const MEMPAK3: u8 = 4;
+    pub const MEMPAK4: u8 = 5;
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -385,6 +399,17 @@ const _: () = {
     assert!(const_str_eq(pc98_firmware_ids::ITF, fw::ITF));
 };
 
+#[cfg(feature = "sys-n64")]
+const _: () = {
+    use wasmulator_n64::media_slots as slots;
+    assert!(n64_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(n64_media_slots::SAVE == slots::SAVE);
+    assert!(n64_media_slots::MEMPAK1 == slots::MEMPAK1);
+    assert!(n64_media_slots::MEMPAK2 == slots::MEMPAK2);
+    assert!(n64_media_slots::MEMPAK3 == slots::MEMPAK3);
+    assert!(n64_media_slots::MEMPAK4 == slots::MEMPAK4);
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -399,7 +424,8 @@ const _: () = {
     feature = "sys-md",
     feature = "sys-sms",
     feature = "sys-x68k",
-    feature = "sys-pc98"
+    feature = "sys-pc98",
+    feature = "sys-n64"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -1053,6 +1079,24 @@ pub struct MachineLaunchConfig {
     pub pc98_disk_index: Option<usize>,
     /// Optional 0-based sub-disk index for a multi-disk `.d88` mounted on PC-98 FDD1.
     pub pc98_disk2_index: Option<usize>,
+    /// Internal N64 RDP resolution scale factor (`1..=4`, default `1`).
+    pub n64_scale: Option<u8>,
+    /// Optional N64 RSP execution mode (`lle` [default] or `hle`).
+    pub n64_rsp_mode: Option<String>,
+    /// Optional N64 RDP presentation mode (`webgpu-lle` [default] or `hle`).
+    pub n64_rdp_mode: Option<String>,
+    /// Optional N64 Expansion Pak (8 MiB vs 4 MiB) override (`None` defaults to `true`).
+    pub n64_expansion_pak: Option<bool>,
+    /// Optional N64 VI AA/divot filter override (`None` defaults to `true`).
+    pub n64_vi_aa_divot: Option<bool>,
+    /// Optional N64 VI gamma curve override (`None` defaults to `true`).
+    pub n64_vi_gamma: Option<bool>,
+    /// Optional N64 16:9 widescreen aspect hack.
+    pub n64_widescreen: bool,
+    /// Optional N64 P1 accessory pak (`mempak` [default], `rumble`, `none`).
+    pub n64_pak: Option<String>,
+    /// Enable Stage 2A `Vr4300WasmJitBackend` on N64 (`false` = Stage 1 IR).
+    pub n64_wasm_jit: bool,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1118,6 +1162,15 @@ impl MachineLaunchConfig {
             pc98_scanlines: false,
             pc98_disk_index: None,
             pc98_disk2_index: None,
+            n64_scale: None,
+            n64_rsp_mode: None,
+            n64_rdp_mode: None,
+            n64_expansion_pak: None,
+            n64_vi_aa_divot: None,
+            n64_vi_gamma: None,
+            n64_widescreen: false,
+            n64_pak: None,
+            n64_wasm_jit: false,
             writable_file_backing: true,
         }
     }
@@ -1678,6 +1731,129 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Pc98, "sys-pc98"))
                 }
             }
+            SystemId::N64 => {
+                #[cfg(feature = "sys-n64")]
+                {
+                    let region = match config.region.as_deref() {
+                        None => N64Region::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => N64Region::Auto,
+                            "ntsc" | "ntsc-u" | "ntsc-j" | "us" | "jp" | "60hz" => N64Region::Ntsc,
+                            "pal" | "eu" | "europe" | "50hz" => N64Region::Pal,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown N64 region '{raw}' (expected one of: auto, ntsc, pal)"
+                                )));
+                            }
+                        },
+                    };
+                    let scale = match config.n64_scale {
+                        None => 1,
+                        Some(s @ 1..=4) => s,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid N64 RDP scale '{other}' (expected 1..=4)"
+                            )));
+                        }
+                    };
+                    let rsp_mode = match config.n64_rsp_mode.as_deref() {
+                        None => RspMode::Lle,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "lle" => RspMode::Lle,
+                            "hle" => RspMode::Hle,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown N64 RSP mode '{raw}' (expected one of: lle, hle)"
+                                )));
+                            }
+                        },
+                    };
+                    let rdp_mode = match config.n64_rdp_mode.as_deref() {
+                        None => N64RdpMode::WebGpuLle,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "webgpu-lle" | "lle" | "compute" => N64RdpMode::WebGpuLle,
+                            "hle" => N64RdpMode::Hle,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown N64 RDP mode '{raw}' (expected one of: webgpu-lle, hle)"
+                                )));
+                            }
+                        },
+                    };
+                    let expansion_pak = match config.n64_expansion_pak {
+                        Some(v) => v,
+                        None => match config.profile.as_deref() {
+                            None => true,
+                            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                                "8mb" | "8m" | "expansion" | "expansion-pak" | "default" => true,
+                                "4mb" | "4m" | "standard" => false,
+                                _ => {
+                                    return Err(CliError::InvalidArgument(format!(
+                                        "unknown N64 profile '{raw}' (expected one of: 8mb, 4mb, expansion, standard)"
+                                    )));
+                                }
+                            },
+                        },
+                    };
+                    let p1_pak = match config.n64_pak.as_deref() {
+                        None => N64PakKind::Mempak,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "mempak" | "cpak" | "controller-pak" => N64PakKind::Mempak,
+                            "rumble" | "rumble-pak" => N64PakKind::Rumble,
+                            "none" | "empty" => N64PakKind::None,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown N64 controller pak '{raw}' (expected one of: mempak, rumble, none)"
+                                )));
+                            }
+                        },
+                    };
+                    if config.native_jit && config.n64_wasm_jit {
+                        return Err(CliError::InvalidArgument(String::from(
+                            "--native-jit and --n64-wasm-jit cannot be enabled together",
+                        )));
+                    }
+                    let n64_cfg = N64Config {
+                        region,
+                        rsp_mode,
+                        expansion_pak,
+                        controller_paks: [
+                            p1_pak,
+                            N64PakKind::Mempak,
+                            N64PakKind::Mempak,
+                            N64PakKind::Mempak,
+                        ],
+                        video: N64VideoOptions {
+                            internal_scale: scale,
+                            rdp_mode,
+                            vi_aa_divot: config.n64_vi_aa_divot.unwrap_or(true),
+                            vi_gamma: config.n64_vi_gamma.unwrap_or(true),
+                            widescreen_16x9: config.n64_widescreen,
+                        },
+                        software_rdp_enabled: true,
+                        use_wasm_jit: config.n64_wasm_jit,
+                    };
+                    #[cfg_attr(not(feature = "native-jit"), allow(unused_mut))]
+                    let mut machine = N64Machine::with_config(n64_cfg);
+                    if config.native_jit {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            machine.set_native_jit_enabled(true);
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            return Err(CliError::InvalidArgument(String::from(
+                                "--native-jit is not enabled in this CLI build (recompile with `--features native-jit`)",
+                            )));
+                        }
+                    }
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-n64"))]
+                {
+                    Err(disabled_system_error(SystemId::N64, "sys-n64"))
+                }
+            }
         }
     }
 }
@@ -2167,6 +2343,25 @@ pub fn mount_launch_assets(
                 continue;
             }
         }
+        if config.system == SystemId::N64 {
+            if slot_id == n64_media_slots::CARTRIDGE {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if matches!(
+                slot_id,
+                n64_media_slots::SAVE
+                    | n64_media_slots::MEMPAK1
+                    | n64_media_slots::MEMPAK2
+                    | n64_media_slots::MEMPAK3
+                    | n64_media_slots::MEMPAK4
+            ) {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -2245,6 +2440,7 @@ pub fn mount_launch_assets(
         if (config.system == SystemId::Psx && slot.slot_id == psx_media_slots::DISC)
             || (config.system == SystemId::Md && slot.slot_id == md_media_slots::CARTRIDGE)
             || (config.system == SystemId::Sms && slot.slot_id == sms_media_slots::CARTRIDGE)
+            || (config.system == SystemId::N64 && slot.slot_id == n64_media_slots::CARTRIDGE)
         {
             continue;
         }
@@ -2368,7 +2564,10 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
         let trimmed = spec.trim();
         if let Some(file_path) = trimmed.strip_prefix('@') {
             let content = fs::read_to_string(file_path)?;
-            if matches!(system, SystemId::Nds | SystemId::Gba | SystemId::Psx) {
+            if matches!(
+                system,
+                SystemId::Nds | SystemId::Gba | SystemId::Psx | SystemId::N64
+            ) {
                 // Keep contiguous multi-line ARDS / GBA / PSX GameShark blocks intact so slide,
                 // offset, conditional, and multi-byte patch opcodes decode together; flush on
                 // blank lines or Raw `:` entries.
@@ -2455,7 +2654,7 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
             }
         } else if matches!(
             system,
-            SystemId::Nds | SystemId::Psp | SystemId::Gba | SystemId::Psx
+            SystemId::Nds | SystemId::Psp | SystemId::Gba | SystemId::Psx | SystemId::N64
         ) {
             for comma_part in trimmed.split(',') {
                 let comma_part = comma_part.trim();
@@ -4147,6 +4346,7 @@ mod tests {
             (SystemId::Sms, cfg!(feature = "sys-sms"), "sys-sms"),
             (SystemId::X68k, cfg!(feature = "sys-x68k"), "sys-x68k"),
             (SystemId::Pc98, cfg!(feature = "sys-pc98"), "sys-pc98"),
+            (SystemId::N64, cfg!(feature = "sys-n64"), "sys-n64"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);
@@ -4566,5 +4766,74 @@ mod tests {
         let engine =
             parse_cheat_specs(SystemId::Pc98, &[String::from("1000:8:AB,0:1004:16:1234")]).unwrap();
         assert_eq!(engine.table().entries().len(), 2);
+    }
+
+    #[cfg(feature = "sys-n64")]
+    #[test]
+    fn factory_n64_config_slots_native_jit_and_gameshark_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::N64, None);
+        cfg.region = Some(String::from("pal"));
+        cfg.n64_scale = Some(2);
+        cfg.n64_rsp_mode = Some(String::from("hle"));
+        cfg.n64_rdp_mode = Some(String::from("hle"));
+        cfg.n64_expansion_pak = Some(false);
+        cfg.n64_vi_aa_divot = Some(false);
+        cfg.n64_vi_gamma = Some(false);
+        cfg.n64_widescreen = true;
+        cfg.n64_pak = Some(String::from("rumble"));
+        let mut machine = factory.create(&cfg).unwrap();
+        mount_launch_assets(&mut *machine, &cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::N64);
+        let n64 = machine.as_any().downcast_ref::<N64Machine>().unwrap();
+        assert!(n64.effective_is_pal());
+        assert!(!n64.config().expansion_pak);
+        assert_eq!(n64.config().rsp_mode, RspMode::Hle);
+        assert_eq!(n64.video_options().rdp_mode, N64RdpMode::Hle);
+        assert_eq!(n64.video_options().internal_scale, 2);
+        assert!(n64.video_options().widescreen_16x9);
+        assert_eq!(n64.config().controller_paks[0], N64PakKind::Rumble);
+
+        #[cfg(feature = "native-jit")]
+        {
+            let mut jit_cfg = MachineLaunchConfig::new(SystemId::N64, None);
+            jit_cfg.native_jit = true;
+            let jit_m = factory.create(&jit_cfg).unwrap();
+            let n64_jit = jit_m.as_any().downcast_ref::<N64Machine>().unwrap();
+            assert!(n64_jit.native_jit_enabled());
+        }
+
+        // Invalid N64 options rejected cleanly
+        let mut bad = MachineLaunchConfig::new(SystemId::N64, None);
+        bad.n64_rsp_mode = Some(String::from("bogus"));
+        assert!(factory.create(&bad).is_err());
+
+        // Media slot routing
+        for rom in ["demo.z64", "demo.v64", "demo.n64"] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::N64, Path::new(rom)),
+                n64_media_slots::CARTRIDGE
+            );
+        }
+        for save in ["save.eep", "save.sra", "save.fla", "save.sav"] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::N64, Path::new(save)),
+                n64_media_slots::SAVE
+            );
+        }
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::N64, Path::new("p1.mpk")),
+            n64_media_slots::MEMPAK1
+        );
+
+        // N64 GameShark (80/81 + multi-line conditional D0 + repeater 50) + Big-Endian Raw RAM
+        let engine = parse_cheat_specs(
+            SystemId::N64,
+            &[String::from(
+                "80000100 007F,81000102 CAFE,D0000100 007F; 80000104 0099,000108:2:1234",
+            )],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 4);
     }
 }

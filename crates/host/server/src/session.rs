@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Stateful per-connection `LocalServerProtocol v1` execution session combining
-//! [`wasmulator_native_engine`] (14-system native execution + Cranelift JIT),
+//! [`wasmulator_native_engine`] (15-system native execution + Cranelift JIT),
 //! [`wasmulator_renderer_wgpu`] (headless host `wgpu` 2D/3D renderer),
 //! [`crate::video_encoder::AdaptiveVideoEncoder`], 48 kHz PCM audio, high-RAM Rewind
 //! (`64..=512 MiB`), and Dual Media Source support.
@@ -1168,12 +1168,12 @@ mod tests {
     };
 
     #[test]
-    fn native_factory_instantiates_all_14_systems() {
+    fn native_factory_instantiates_all_15_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            14,
-            "all-systems default feature must compile all 14 systems"
+            15,
+            "all-systems default feature must compile all 15 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {

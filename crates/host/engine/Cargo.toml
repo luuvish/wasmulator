@@ -6,11 +6,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Shared OS native execution engine (14-system native factory, Cranelift JIT wiring, 0-copy OS file/save storage, and rewind limits) for wasmulator."
+description = "Shared OS native execution engine (15-system native factory, Cranelift JIT wiring, 0-copy OS file/save storage, and rewind limits) for wasmulator."
 
 [features]
 default = ["all-systems"]
-native-jit = ["wasmulator-psp?/native-jit"]
+native-jit = ["wasmulator-psp?/native-jit", "wasmulator-n64?/native-jit"]
 sys-nes = ["dep:wasmulator-nes"]
 sys-msx = ["dep:wasmulator-msx"]
 sys-snes = ["dep:wasmulator-snes"]
@@ -25,6 +25,7 @@ sys-md = ["dep:wasmulator-md"]
 sys-sms = ["dep:wasmulator-sms"]
 sys-x68k = ["dep:wasmulator-x68k"]
 sys-pc98 = ["dep:wasmulator-pc98"]
+sys-n64 = ["dep:wasmulator-n64"]
 all-systems = [
     "sys-nes",
     "sys-msx",
@@ -40,6 +41,7 @@ all-systems = [
     "sys-sms",
     "sys-x68k",
     "sys-pc98",
+    "sys-n64",
 ]
 
 [dependencies]
@@ -61,4 +63,5 @@ wasmulator-md = { workspace = true, optional = true }
 wasmulator-sms = { workspace = true, optional = true }
 wasmulator-x68k = { workspace = true, optional = true }
 wasmulator-pc98 = { workspace = true, optional = true }
+wasmulator-n64 = { workspace = true, optional = true, features = ["native-jit"] }
 serde = { workspace = true, features = ["std"] }

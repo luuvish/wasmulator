@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
-    CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, InputFrame, Machine, NullAudioSink,
-    ResetKind, SystemId, VecAudioSink,
+    CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, GpuCommandIter, GpuCommandOpcode,
+    InputFrame, Machine, NullAudioSink, ResetKind, SystemId, VecAudioSink,
 };
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::GbMachine;
@@ -145,6 +145,24 @@ pub struct DeterminismSpec {
     pub pc98_disk_index: Option<usize>,
     #[serde(default)]
     pub pc98_disk2_index: Option<usize>,
+    #[serde(default)]
+    pub n64_scale: Option<u8>,
+    #[serde(default)]
+    pub n64_rsp: Option<String>,
+    #[serde(default)]
+    pub n64_rdp: Option<String>,
+    #[serde(default)]
+    pub n64_expansion_pak: Option<bool>,
+    #[serde(default)]
+    pub n64_vi_aa_divot: Option<bool>,
+    #[serde(default)]
+    pub n64_vi_gamma: Option<bool>,
+    #[serde(default)]
+    pub n64_widescreen: bool,
+    #[serde(default)]
+    pub n64_pak: Option<String>,
+    #[serde(default)]
+    pub n64_wasm_jit: bool,
     #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
@@ -278,6 +296,24 @@ pub struct TestCaseSpec {
     pub pc98_disk_index: Option<usize>,
     #[serde(default)]
     pub pc98_disk2_index: Option<usize>,
+    #[serde(default)]
+    pub n64_scale: Option<u8>,
+    #[serde(default)]
+    pub n64_rsp: Option<String>,
+    #[serde(default)]
+    pub n64_rdp: Option<String>,
+    #[serde(default)]
+    pub n64_expansion_pak: Option<bool>,
+    #[serde(default)]
+    pub n64_vi_aa_divot: Option<bool>,
+    #[serde(default)]
+    pub n64_vi_gamma: Option<bool>,
+    #[serde(default)]
+    pub n64_widescreen: bool,
+    #[serde(default)]
+    pub n64_pak: Option<String>,
+    #[serde(default)]
+    pub n64_wasm_jit: bool,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -448,6 +484,50 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
         .find(|r| r.name.eq_ignore_ascii_case("psp_bus") || r.name.eq_ignore_ascii_case("psx_bus"))
     {
         return inspector.read_memory(r.id, addr, out);
+    }
+
+    // 0b. N64 VR4300i physical/KSEG0/KSEG1 address routing (avoids physical RDRAM 0x0000_0000
+    //     colliding with TMEM region 4 and supports KSEG1 0xA000_0000.. mirrors).
+    if let Some(rdram) = regions
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case("rdram") && r.base_addr == 0x8000_0000)
+    {
+        let phys = addr & 0x1FFF_FFFF;
+        if phys < rdram.size {
+            return inspector.read_memory(rdram.id, phys, out);
+        }
+        if (0x0400_0000..0x0400_1000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("sp_dmem"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0400_0000, out);
+            }
+        }
+        if (0x0400_1000..0x0400_2000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("sp_imem"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0400_1000, out);
+            }
+        }
+        if (0x1FC0_07C0..0x1FC0_0800).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("pif_ram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x1FC0_07C0, out);
+            }
+        }
+        if (0x1000_0000..0x1400_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("cart_rom"))
+            {
+                return inspector.read_memory(r.id, phys - 0x1000_0000, out);
+            }
+        }
     }
 
     // 1. Prefer an explicit full CPU bus region covering `addr`.
@@ -1175,7 +1255,11 @@ pub fn run_determinism_checks(
             }
             m_full.run_frame(&mut ctx)?;
             if let Some(g) = gpu_full.as_ref() {
-                gpu_full_hashes.push(xxhash64(g.as_bytes(), 0));
+                gpu_full_hashes.push(hash_gpu_frame_for_determinism(
+                    g.as_bytes(),
+                    launch.system,
+                    f == split_frame,
+                ));
             }
         } else {
             let mut ctx =
@@ -1227,7 +1311,11 @@ pub fn run_determinism_checks(
         }
         m_resumed.run_frame(&mut ctx)?;
         if let Some(g) = gpu_split.as_ref() {
-            gpu_split_hashes.push(xxhash64(g.as_bytes(), 0));
+            gpu_split_hashes.push(hash_gpu_frame_for_determinism(
+                g.as_bytes(),
+                launch.system,
+                f == split_frame,
+            ));
         }
     }
     let split_video_hash = hash_framebuffer(&fb_split).unwrap_or(0);
@@ -1305,7 +1393,11 @@ pub fn run_determinism_checks(
             }
             m_rw.run_frame(&mut ctx)?;
             if let Some(g) = gpu_rw.as_ref() {
-                gpu_ref_hashes.push(xxhash64(g.as_bytes(), 0));
+                gpu_ref_hashes.push(hash_gpu_frame_for_determinism(
+                    g.as_bytes(),
+                    launch.system,
+                    f == tail_start,
+                ));
             }
         } else {
             let mut ctx =
@@ -1335,7 +1427,11 @@ pub fn run_determinism_checks(
         }
         m_rw.run_frame(&mut ctx)?;
         if let Some(g) = gpu_rw.as_ref() {
-            gpu_rep_hashes.push(xxhash64(g.as_bytes(), 0));
+            gpu_rep_hashes.push(hash_gpu_frame_for_determinism(
+                g.as_bytes(),
+                launch.system,
+                f == tail_start,
+            ));
         }
     }
     let rep_rw_video = hash_framebuffer(&fb_rw).unwrap_or(0);
@@ -1364,6 +1460,68 @@ pub fn run_determinism_checks(
     });
 
     Ok(outcomes)
+}
+
+/// Hashes a single frame's `WGP1` GPU command stream for SaveState/Rewind determinism checks.
+///
+/// For all systems and all post-resync frames, hashes the raw `WGP1` byte stream untouched.
+/// On the single frame immediately following `load_state` (`is_first_post_load_frame == true`)
+/// for `SystemId::N64`, guest-only SaveStates intentionally clear host GPU residency caches
+/// (`post_load_restore` sets `rdp.tmem_dirty = true` and empties `TextureCache`), causing one-time
+/// `UploadTexture` / `SetUniforms(slot=5)` TMEM re-uploads + the `TMEM_DIRTY` flag bit (`1 << 4`)
+/// in `SetUniforms(slot=4)`'s header. Normalizing only those host cache-resync markers still
+/// verifies 100% of every RDP command word, vertex/index buffer, viewport, scissor, pipeline, and
+/// slot-0 uniform on that frame, while all subsequent frames verify raw byte-for-byte `WGP1`.
+fn hash_gpu_frame_for_determinism(
+    bytes: &[u8],
+    system: SystemId,
+    is_first_post_load_frame: bool,
+) -> u64 {
+    if system != SystemId::N64 || !is_first_post_load_frame || bytes.is_empty() {
+        return xxhash64(bytes, 0);
+    }
+    const N64_COMPUTE_LLE_SLOT: u32 = 4;
+    const N64_COMPUTE_TMEM_SLOT: u32 = 5;
+    const TMEM_DIRTY_BIT: u32 = 1 << 4;
+
+    let mut canonical = Vec::with_capacity(bytes.len());
+    for cmd in GpuCommandIter::new(bytes) {
+        if cmd.opcode == GpuCommandOpcode::UploadTexture {
+            continue;
+        }
+        if cmd.opcode == GpuCommandOpcode::SetUniforms && cmd.payload.len() >= 8 {
+            let slot = u32::from_le_bytes([
+                cmd.payload[0],
+                cmd.payload[1],
+                cmd.payload[2],
+                cmd.payload[3],
+            ]);
+            if slot == N64_COMPUTE_TMEM_SLOT {
+                continue;
+            }
+            if slot == N64_COMPUTE_LLE_SLOT && cmd.payload.len() >= 8 + 32 {
+                canonical.extend_from_slice(&(cmd.opcode as u16).to_le_bytes());
+                canonical.extend_from_slice(&cmd.flags.to_le_bytes());
+                let mut payload = cmd.payload.to_vec();
+                let mut flags = u32::from_le_bytes([
+                    payload[8 + 28],
+                    payload[8 + 29],
+                    payload[8 + 30],
+                    payload[8 + 31],
+                ]);
+                flags &= !TMEM_DIRTY_BIT;
+                payload[8 + 28..8 + 32].copy_from_slice(&flags.to_le_bytes());
+                canonical.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                canonical.extend_from_slice(&payload);
+                continue;
+            }
+        }
+        canonical.extend_from_slice(&(cmd.opcode as u16).to_le_bytes());
+        canonical.extend_from_slice(&cmd.flags.to_le_bytes());
+        canonical.extend_from_slice(&(cmd.payload.len() as u32).to_le_bytes());
+        canonical.extend_from_slice(cmd.payload);
+    }
+    xxhash64(&canonical, 0)
 }
 
 fn hash_u64_slice(values: &[u64]) -> u64 {
@@ -1599,6 +1757,15 @@ pub fn execute_test_suite(
                     pc98_scanlines: det.pc98_scanlines,
                     pc98_disk_index: det.pc98_disk_index,
                     pc98_disk2_index: det.pc98_disk2_index,
+                    n64_scale: det.n64_scale,
+                    n64_rsp_mode: det.n64_rsp.clone(),
+                    n64_rdp_mode: det.n64_rdp.clone(),
+                    n64_expansion_pak: det.n64_expansion_pak,
+                    n64_vi_aa_divot: det.n64_vi_aa_divot,
+                    n64_vi_gamma: det.n64_vi_gamma,
+                    n64_widescreen: det.n64_widescreen,
+                    n64_pak: det.n64_pak.clone(),
+                    n64_wasm_jit: det.n64_wasm_jit,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1756,6 +1923,15 @@ pub fn execute_test_suite(
             pc98_scanlines: case.pc98_scanlines,
             pc98_disk_index: case.pc98_disk_index,
             pc98_disk2_index: case.pc98_disk2_index,
+            n64_scale: case.n64_scale,
+            n64_rsp_mode: case.n64_rsp.clone(),
+            n64_rdp_mode: case.n64_rdp.clone(),
+            n64_expansion_pak: case.n64_expansion_pak,
+            n64_vi_aa_divot: case.n64_vi_aa_divot,
+            n64_vi_gamma: case.n64_vi_gamma,
+            n64_widescreen: case.n64_widescreen,
+            n64_pak: case.n64_pak.clone(),
+            n64_wasm_jit: case.n64_wasm_jit,
             writable_file_backing: false,
         };
 
@@ -2492,6 +2668,29 @@ mod tests {
         let det = manifest.determinism.as_ref().unwrap();
         assert_eq!(det.profile.as_deref(), Some("x68000-xvi"));
         assert_eq!(det.smoke_movie, "tests/movies/x68k-smoke.wmov.jsonl");
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_n64_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/n64.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "n64");
+        assert!(manifest.cases.len() >= 15);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            3,
+            "expected 3 required clean-room N64 cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/n64-smoke.wmov.jsonl");
+        assert_eq!(det.region.as_deref(), Some("ntsc"));
         assert_eq!(det.total_frames, 120);
         assert_eq!(det.save_state_split_frame, 60);
         assert_eq!(det.rewind_frames, 30);

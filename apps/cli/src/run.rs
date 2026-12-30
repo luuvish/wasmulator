@@ -455,6 +455,18 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         pc98_scanlines: args.pc98_scanlines,
         pc98_disk_index: args.pc98_disk_index,
         pc98_disk2_index: args.pc98_disk2_index,
+        n64_scale: args.n64_scale,
+        n64_rsp_mode: args.n64_rsp.clone(),
+        n64_rdp_mode: args.n64_rdp.clone(),
+        n64_expansion_pak: resolve_bool_override(
+            args.n64_expansion_pak,
+            args.no_n64_expansion_pak,
+        ),
+        n64_vi_aa_divot: resolve_bool_override(args.n64_vi_aa_divot, args.no_n64_vi_aa_divot),
+        n64_vi_gamma: resolve_bool_override(args.n64_vi_gamma, args.no_n64_vi_gamma),
+        n64_widescreen: args.n64_widescreen,
+        n64_pak: args.n64_pak.clone(),
+        n64_wasm_jit: args.n64_wasm_jit,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -612,6 +624,7 @@ fn run_machine_inner(
             const MAX_MD_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_X68K_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_PC98_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_N64_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
@@ -619,6 +632,7 @@ fn run_machine_inner(
                 SystemId::Md => MAX_MD_TRACE_STEPS_PER_FRAME,
                 SystemId::X68k => MAX_X68K_TRACE_STEPS_PER_FRAME,
                 SystemId::Pc98 => MAX_PC98_TRACE_STEPS_PER_FRAME,
+                SystemId::N64 => MAX_N64_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -669,7 +683,7 @@ fn run_machine_inner(
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
             }
-            // PSP, PSX, PCE, MD, X68k, and PC-98 `step_instruction` do not trigger VBlank/audio/video presentation;
+            // PSP, PSX, PCE, MD, X68k, PC-98, and N64 `step_instruction` do not trigger VBlank/audio/video presentation;
             // finish the frame via `run_frame` after instruction tracing completes.
             if matches!(
                 system,
@@ -679,6 +693,7 @@ fn run_machine_inner(
                     | SystemId::Md
                     | SystemId::X68k
                     | SystemId::Pc98
+                    | SystemId::N64
             ) && !completed
             {
                 let stats = if capture_audio {
