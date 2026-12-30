@@ -5,6 +5,7 @@
 // Pin to OPFS Library / eviction, and local BYO Firmware / BIOS / DSP / OPL4 wavebank management.
 
 import {
+  DC_MEDIA_SLOT,
   DEFAULT_MSX_EXPANSION_AUDIO,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
@@ -21,6 +22,9 @@ import {
   X68K_MEDIA_SLOT,
   X68K_RAM_SIZES_MB,
   type CassetteStatus,
+  type DcCableKind,
+  type DcRegion,
+  type DcRuntimeConfig,
   type FirmwareSlotDescriptor,
   type GbHardwareProfile,
   type MdRegion,
@@ -58,6 +62,7 @@ import {
 } from "../../storage/opfs-store.js";
 import { getFirmwareSlotSizeHint } from "../firmware-registry.js";
 import {
+  formatDcFirmwareStatus,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
@@ -118,6 +123,7 @@ export interface StoragePanelState {
   x68kCowStats?: X68kCowOverlayStats | null;
   x68kCowReadOnly?: boolean;
   n64Config?: N64RuntimeConfig | null;
+  dcConfig?: DcRuntimeConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -171,6 +177,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     x68kCowStats: null,
     x68kCowReadOnly: false,
     n64Config: null,
+    dcConfig: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -206,6 +213,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isSms = this.state.systemSlug === "sms";
     const isX68k = this.state.systemSlug === "x68k";
     const isN64 = this.state.systemSlug === "n64";
+    const isDc = this.state.systemSlug === "dc";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -238,6 +246,9 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const smsFwStatus = isSms
       ? formatSmsFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const dcFwStatus = isDc
+      ? formatDcFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const x68kFwStatus = isX68k
       ? formatX68kFirmwareStatus(this.state.installedFirmwareKeys)
@@ -688,6 +699,45 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
       : "";
 
+    const dcRegionVal = this.state.dcConfig?.region ?? "auto";
+    const dcCableVal = this.state.dcConfig?.cable ?? "vga";
+    const dcConfigHtml =
+      isDc && dcFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="dc-config-card">
+            <h4>Dreamcast GD-ROM, Region/Cable &amp; 4× 128 KiB VMU Saves</h4>
+            <div class="wmul-field">
+              <label for="wmul-dc-storage-region">Console Region</label>
+              <select id="wmul-dc-storage-region" class="wmul-select" data-el="dc-storage-region">
+                <option value="auto" ${dcRegionVal === "auto" ? "selected" : ""}>Auto (IP.BIN Header)</option>
+                <option value="ntsc-u" ${dcRegionVal === "ntsc-u" ? "selected" : ""}>NTSC-U (USA)</option>
+                <option value="ntsc-j" ${dcRegionVal === "ntsc-j" ? "selected" : ""}>NTSC-J (Japan)</option>
+                <option value="pal" ${dcRegionVal === "pal" ? "selected" : ""}>PAL (Europe · 50 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-dc-storage-cable">Video Cable</label>
+              <select id="wmul-dc-storage-cable" class="wmul-select" data-el="dc-storage-cable">
+                <option value="vga" ${dcCableVal === "vga" ? "selected" : ""}>VGA Box (640×480p · 60.00 Hz)</option>
+                <option value="rgb" ${dcCableVal === "rgb" ? "selected" : ""}>RGB SCART (59.94 / 50 Hz)</option>
+                <option value="composite" ${dcCableVal === "composite" ? "selected" : ""}>Composite (59.94 / 50 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-row wmul-mt">
+              <label class="wmul-btn" title="Hot-swap multi-disc GD-ROM image (.gdi / .chd / .cdi) without resetting">
+                Swap GD-ROM Disc
+                <input type="file" hidden accept=".gdi,.chd,.cdi,.elf,.bin" data-el="dc-disc-swap-input" />
+              </label>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${dcFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="dc-hle-badge" role="status">
+              ${escapeHtml(dcFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(dcFwStatus.noticeText)}</p>
+            <p class="wmul-hint">Large GD-ROM discs (<code>.gdi</code>, <code>.chd</code>, <code>.cdi</code>) stream instantaneously via <code>FileReaderSync</code> (zero OOM). Four 128 KiB VMU flash cards persist to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -716,7 +766,10 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isN64 &&
                     ((slot.slotId === N64_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
                       (slot.slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
-                        slot.slotId <= N64_MEDIA_SLOT.MEMPAK4))));
+                        slot.slotId <= N64_MEDIA_SLOT.MEMPAK4))) ||
+                  (isDc &&
+                    slot.slotId >= DC_MEDIA_SLOT.VMU_A1 &&
+                    slot.slotId <= DC_MEDIA_SLOT.VMU_D1));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${
                     isX68kHddSlot
@@ -751,6 +804,10 @@ export class WmulStoragePanelElement extends HTMLElement {
                                         slot.slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
                                         slot.slotId <= N64_MEDIA_SLOT.MEMPAK4
                                       ? `Auto OPFS 32 KiB Controller Pak P${slot.slotId - N64_MEDIA_SLOT.MEMPAK1 + 1} (.mpk)`
+                                      : isDc &&
+                                          slot.slotId >= DC_MEDIA_SLOT.VMU_A1 &&
+                                          slot.slotId <= DC_MEDIA_SLOT.VMU_D1
+                                        ? `Auto OPFS 128 KiB VMU ${["A1", "B1", "C1", "D1"][slot.slotId - DC_MEDIA_SLOT.VMU_A1]} (.vmu)`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -1031,6 +1088,16 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const dcFwNoticeHtml =
+      isDc && dcFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${dcFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="dc-fw-hle-notice" role="status">
+            ${escapeHtml(dcFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(dcFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -1084,6 +1151,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${smsConfigHtml}
         ${x68kConfigHtml}
         ${n64ConfigHtml}
+        ${dcConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -1125,6 +1193,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${pc98FwNoticeHtml}
         ${smsFwNoticeHtml}
         ${x68kFwNoticeHtml}
+        ${dcFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -1254,6 +1323,24 @@ export class WmulStoragePanelElement extends HTMLElement {
     this.querySelector<HTMLSelectElement>('[data-el="n64-storage-exp"]')?.addEventListener("change", (ev) => {
       const enabled = (ev.target as HTMLSelectElement).value === "8mb";
       this.emit("wmul:n64-expansion-pak-change", { enabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="dc-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as DcRegion;
+      this.emit("wmul:dc-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="dc-storage-cable"]')?.addEventListener("change", (ev) => {
+      const cable = (ev.target as HTMLSelectElement).value as DcCableKind;
+      this.emit("wmul:dc-cable-change", { cable });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="dc-disc-swap-input"]')?.addEventListener("change", (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const file = input.files?.[0];
+      if (!file) return;
+      this.emit("wmul:dc-disc-swap", { file });
+      input.value = "";
     });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {

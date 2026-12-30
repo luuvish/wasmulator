@@ -6,6 +6,13 @@ import {
   createZeroRumbleState,
   type CassetteStatus,
   type CheatEntry,
+  type Dc3dScale,
+  type DcCableKind,
+  type DcMaplePorts,
+  type DcMapleSlotKind,
+  type DcRegion,
+  type DcRuntimeConfig,
+  type DcVideoOptions,
   type FrameStats,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
@@ -109,6 +116,9 @@ export interface TelemetryFrameEvent {
   readonly videoWidth?: number;
   readonly videoHeight?: number;
   readonly interlacedField?: InterlaceField;
+  readonly frame1Pixels?: Uint8Array;
+  readonly frame1Width?: number;
+  readonly frame1Height?: number;
   readonly frame1TouchCapable?: boolean;
   readonly pc98CowStats?: Pc98CowStats | null;
   readonly pc98JitStats?: Pc98JitStats | null;
@@ -141,6 +151,7 @@ export interface WorkerReadyEvent {
   readonly x68kConfig?: X68kRuntimeConfig;
   readonly x68kCowStats?: X68kCowOverlayStats;
   readonly n64Config?: N64RuntimeConfig;
+  readonly dcConfig?: DcRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -226,6 +237,32 @@ export interface N64ControllerPakUpdatedEvent {
   readonly controllerPaks: N64ControllerPaks;
 }
 
+export interface DcConfigUpdatedEvent {
+  readonly config: DcRuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface DcRegionUpdatedEvent {
+  readonly region: DcRegion;
+  readonly cable: DcCableKind;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface DcMaplePortUpdatedEvent {
+  readonly port: number;
+  readonly slot: DcMapleSlotKind;
+  readonly maplePorts: DcMaplePorts;
+}
+
+export interface DcDiscSwappedEvent {
+  readonly name: string;
+  readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+  readonly byteLength: number;
+}
+
 export interface PsxDiscSwappedEvent {
   readonly name: string;
   readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
@@ -288,6 +325,11 @@ export interface WorkerClientCallbacks {
   onN64RegionUpdated?(ev: N64RegionUpdatedEvent): void;
   onN64VideoOptionsUpdated?(options: N64VideoOptions): void;
   onN64ControllerPakUpdated?(ev: N64ControllerPakUpdatedEvent): void;
+  onDcConfigUpdated?(ev: DcConfigUpdatedEvent): void;
+  onDcRegionUpdated?(ev: DcRegionUpdatedEvent): void;
+  onDcVideoOptionsUpdated?(options: DcVideoOptions): void;
+  onDcMaplePortUpdated?(ev: DcMaplePortUpdatedEvent): void;
+  onDcDiscSwapped?(ev: DcDiscSwappedEvent): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -305,11 +347,13 @@ export interface MainThreadFramePayload {
   readonly frame1Pixels?: Uint8Array;
   readonly frame1Width?: number;
   readonly frame1Height?: number;
+  readonly frame1TouchCapable?: boolean;
   readonly gpuCmdBytes?: Uint8Array;
   readonly nds3dScale?: Nds3dScale;
   readonly psp3dScale?: Psp3dScale;
   readonly psx3dScale?: Psx3dScale;
   readonly n643dScale?: N643dScale;
+  readonly dc3dScale?: Dc3dScale;
 }
 
 /**
@@ -323,7 +367,12 @@ export function presentMainThreadFrame(
 ): { readonly gpuMs: number; readonly backend: RendererBackendKind } {
   let extra3dMs = 0;
   const activeScale =
-    payload.n643dScale ?? payload.psx3dScale ?? payload.psp3dScale ?? payload.nds3dScale ?? 1;
+    payload.dc3dScale ??
+    payload.n643dScale ??
+    payload.psx3dScale ??
+    payload.psp3dScale ??
+    payload.nds3dScale ??
+    1;
   if (renderer.executeGpuCommands) {
     if (payload.gpuCmdBytes && payload.gpuCmdBytes.byteLength > WGP1_HEADER_BYTES) {
       const m3d = renderer.executeGpuCommands(
@@ -333,6 +382,7 @@ export function presentMainThreadFrame(
       );
       extra3dMs = m3d.gpuMs;
     } else if (
+      payload.dc3dScale !== undefined ||
       payload.n643dScale !== undefined ||
       payload.psx3dScale !== undefined ||
       payload.psp3dScale !== undefined ||
@@ -361,6 +411,7 @@ export function presentMainThreadFrame(
     payload.frame1Pixels &&
     payload.frame1Width &&
     payload.frame1Height &&
+    payload.frame1TouchCapable !== false &&
     renderer.presentDual2D
       ? renderer.presentDual2D(
           topSurface,
@@ -775,6 +826,42 @@ export class EmulatorWorkerClient {
     this.post({ type: "set-n64-controller-pak", port, pak });
   }
 
+  setDcConfig(config: DcRuntimeConfig): void {
+    this.post({ type: "set-dc-config", config });
+  }
+
+  setDcRegion(region: DcRegion): void {
+    this.post({ type: "set-dc-region", region });
+  }
+
+  setDcCable(cable: DcCableKind): void {
+    this.post({ type: "set-dc-cable", cable });
+  }
+
+  setDcVideoOptions(options: DcVideoOptions): void {
+    this.post({ type: "set-dc-video-options", options });
+  }
+
+  setDcMaplePort(port: number, slot: DcMapleSlotKind): void {
+    this.post({ type: "set-dc-maple-port", port, slot });
+  }
+
+  swapDcDiscFile(file: File): void {
+    this.post({ type: "dc-swap-disc", name: file.name, file });
+  }
+
+  swapDcDiscBytes(name: string, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "dc-swap-disc", name, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  swapDcDiscPinned(name: string, pinnedKey: string): void {
+    this.post({ type: "dc-swap-disc", name, pinnedKey });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -1052,6 +1139,7 @@ export class EmulatorWorkerClient {
           x68kConfig: msg.x68kConfig,
           x68kCowStats: msg.x68kCowStats,
           n64Config: msg.n64Config,
+          dcConfig: msg.dcConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -1078,11 +1166,13 @@ export class EmulatorWorkerClient {
             frame1Pixels: msg.frame1Pixels,
             frame1Width: msg.frame1Width,
             frame1Height: msg.frame1Height,
+            frame1TouchCapable: msg.frame1TouchCapable,
             gpuCmdBytes: msg.gpuCmdBytes,
             nds3dScale: msg.nds3dScale,
             psp3dScale: msg.psp3dScale,
             psx3dScale: msg.psx3dScale,
             n643dScale: msg.n643dScale,
+            dc3dScale: msg.dc3dScale,
           });
           gpuMs = presented.gpuMs;
           backend = presented.backend;
@@ -1109,6 +1199,9 @@ export class EmulatorWorkerClient {
           videoWidth: msg.videoWidth ?? msg.frameWidth,
           videoHeight: msg.videoHeight ?? msg.frameHeight,
           interlacedField: msg.frameInterlacedField,
+          frame1Pixels: msg.frame1Pixels,
+          frame1Width: msg.frame1Width,
+          frame1Height: msg.frame1Height,
           frame1TouchCapable: msg.frame1TouchCapable,
           pc98CowStats: msg.pc98CowStats,
           pc98JitStats: msg.pc98JitStats,
@@ -1456,6 +1549,49 @@ export class EmulatorWorkerClient {
           port: msg.port,
           pak: msg.pak,
           controllerPaks: msg.controllerPaks,
+        });
+        break;
+      }
+
+      case "dc-config-updated": {
+        this.callbacks.onDcConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "dc-region-updated": {
+        this.callbacks.onDcRegionUpdated?.({
+          region: msg.region,
+          cable: msg.cable,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "dc-video-options-updated": {
+        this.callbacks.onDcVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "dc-maple-port-updated": {
+        this.callbacks.onDcMaplePortUpdated?.({
+          port: msg.port,
+          slot: msg.slot,
+          maplePorts: msg.maplePorts,
+        });
+        break;
+      }
+
+      case "dc-disc-swapped": {
+        this.callbacks.onDcDiscSwapped?.({
+          name: msg.name,
+          backing: msg.backing,
+          byteLength: msg.byteLength,
         });
         break;
       }

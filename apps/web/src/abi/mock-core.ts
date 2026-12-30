@@ -24,6 +24,7 @@ import {
   packGbBatteryAndRtc,
   PC98_COW_BLOCK_SIZE,
   unpackGbBatteryAndRtc,
+  validateDcFirmwareBytes,
   validateGbBootRomBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
@@ -42,11 +43,21 @@ import {
 } from "../storage/cow-overlay.js";
 import {
   CAPTURE_RTT_FLAG,
+  createDefaultDcPvr2FogTable,
+  createDefaultDcPvr2Slot0,
   createDefaultN64RdpSlot0,
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
   createDefaultPspGuSlot0,
   createDefaultPsx3dSlot0,
+  DC_BLEND_FACTOR,
+  DC_DEPTH_FUNC,
+  DC_FOG_MODE,
+  DC_LIST_TYPE,
+  DC_MV_TAG,
+  DC_PVR2_VERTEX_STRIDE_BYTES,
+  DC_TEX_ENV_MODE,
+  DC_TEX_FLAG,
   GpuCommandStreamBuilder,
   GpuIndexFormat,
   GpuPrimitiveTopology,
@@ -61,6 +72,10 @@ import {
   NDS_3D_VERTEX_STRIDE_BYTES,
   NDS_DISP3DCNT_BIT,
   NDS_TEX_FLAG,
+  packDcPvr2BindFlags,
+  packDcPvr2DisplayCtrl,
+  packDcPvr2FogTable,
+  packDcPvr2UniformSlot0,
   packN64Rdp1Payload,
   packN64RdpUniformSlot0,
   packN64ViCtrl,
@@ -89,7 +104,7 @@ import {
   PSX_TEX_FLAG,
 } from "../renderer/gpu-command-decoder.js";
 import { ShaderPipelineId } from "../renderer/types.js";
-import { N64GameSharkDecoder, PsxGameSharkDecoder } from "./cheats.js";
+import { DcCodeBreakerDecoder, N64GameSharkDecoder, PsxGameSharkDecoder } from "./cheats.js";
 import {
   AXIS_INDEX,
   createEmptyInputFrame,
@@ -101,6 +116,19 @@ import {
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
   createZeroRumbleState,
+  DC_BIOS_SIZE_BYTES,
+  DC_DISPLAY_HEIGHT,
+  DC_DISPLAY_WIDTH,
+  DC_FLASH_SIZE_BYTES,
+  DC_MEDIA_SLOT,
+  DC_NTSC_FPS,
+  DC_PAL_FPS,
+  DC_VGA_FPS,
+  DC_VMU_LCD_HEIGHT,
+  DC_VMU_LCD_WIDTH,
+  DC_VMU_SIZE_BYTES,
+  DEFAULT_DC_RUNTIME_CONFIG,
+  DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
@@ -195,6 +223,12 @@ import {
   type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
+  type DcCableKind,
+  type DcMaplePorts,
+  type DcMapleSlotKind,
+  type DcRegion,
+  type DcRuntimeConfig,
+  type DcVideoOptions,
   type FrameStats,
   type GbCartridgeHeaderInfo,
   type GbDmgPaletteColors,
@@ -1870,6 +1904,124 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 6,
       };
+    case "dc":
+      return {
+        id: SystemId.Dc,
+        slug: "dc",
+        displayName: "Sega Dreamcast (DC)",
+        nativeFpsNum: DC_VGA_FPS.num,
+        nativeFpsDen: DC_VGA_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "PVR2 Video Output",
+            maxWidth: DC_DISPLAY_WIDTH,
+            maxHeight: DC_DISPLAY_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+          {
+            id: 1,
+            label: "VMU LCD (48x32)",
+            maxWidth: DC_VMU_LCD_WIDTH,
+            maxHeight: DC_VMU_LCD_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 3,
+            aspectDen: 2,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [0, 1, 2, 3].map((portId) => ({
+          portId,
+          label: `Player ${portId + 1} Maple Pad`,
+          device: {
+            kind: "gamepad" as const,
+            buttons: [
+              "UP",
+              "DOWN",
+              "LEFT",
+              "RIGHT",
+              "A",
+              "B",
+              "X",
+              "Y",
+              "L",
+              "R",
+              "START",
+            ],
+            axes: ["LX", "LY", "LT", "RT"],
+          },
+        })),
+        mediaSlots: [
+          {
+            slotId: DC_MEDIA_SLOT.DISC,
+            label: "GD-ROM Disc / SH-4 ELF",
+            extensions: [".gdi", ".chd", ".cdi", ".elf", ".bin"],
+            writable: false,
+            required: true,
+            hotSwappable: true,
+          },
+          {
+            slotId: DC_MEDIA_SLOT.VMU_A1,
+            label: "VMU Port A1 (128 KiB)",
+            extensions: [".vmu", ".vms", ".dci", ".bin"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: DC_MEDIA_SLOT.VMU_B1,
+            label: "VMU Port B1 (128 KiB)",
+            extensions: [".vmu", ".vms", ".dci", ".bin"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: DC_MEDIA_SLOT.VMU_C1,
+            label: "VMU Port C1 (128 KiB)",
+            extensions: [".vmu", ".vms", ".dci", ".bin"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: DC_MEDIA_SLOT.VMU_D1,
+            label: "VMU Port D1 (128 KiB)",
+            extensions: [".vmu", ".vms", ".dci", ".bin"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "dc-bios",
+            label: "Dreamcast BIOS (Optional BYO · 2 MiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: DC_BIOS_SIZE_BYTES,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "dc-flash",
+            label: "Dreamcast Flash (Optional BYO · 128 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: DC_FLASH_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: true,
+        supportsSaveState: true,
+        defaultRewindStride: 8,
+      };
     case "x68k":
       return {
         id: SystemId.X68k,
@@ -2112,6 +2264,17 @@ export class MockCore implements CoreInstance {
   private n64AnalogX = 0;
   private n64AnalogY = 0;
   private readonly n64TmemSnapshot = new Uint8Array(N64_RDP_TMEM_BYTES);
+  private dcConfig: DcRuntimeConfig = {
+    ...DEFAULT_DC_RUNTIME_CONFIG,
+    maplePorts: [...DEFAULT_DC_RUNTIME_CONFIG.maplePorts] as DcMaplePorts,
+    videoOptions: { ...DEFAULT_DC_VIDEO_OPTIONS },
+  };
+  private dcAnalogX = 0;
+  private dcAnalogY = 0;
+  private dcTriggerL = 0;
+  private dcTriggerR = 0;
+  private dcDiscSwapCount = 0;
+  private readonly dcFogTable = createDefaultDcPvr2FogTable();
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
   private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
@@ -2210,6 +2373,18 @@ export class MockCore implements CoreInstance {
         const rgba16 = checker ? 0xf83f : 0x07c1;
         this.n64TmemSnapshot[i * 2] = (rgba16 >>> 8) & 0xff;
         this.n64TmemSnapshot[i * 2 + 1] = rgba16 & 0xff;
+      }
+    } else if (slug === "dc") {
+      this.width = DC_DISPLAY_WIDTH;
+      this.height = DC_DISPLAY_HEIGHT;
+      const vmuLabels = ["a1", "b1", "c1", "d1"] as const;
+      for (let p = 0; p < 4; p++) {
+        this.mediaSlots.set(DC_MEDIA_SLOT.VMU_A1 + p, {
+          name: `dc-vmu-${vmuLabels[p]!}.vmu`,
+          bytes: new Uint8Array(DC_VMU_SIZE_BYTES),
+          writable: true,
+          dirty: false,
+        });
       }
     } else {
       this.width = primary.maxWidth;
@@ -2543,6 +2718,11 @@ export class MockCore implements CoreInstance {
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid X68000 firmware '${slotKey}'`);
       }
+    } else if (this.descriptor.slug === "dc") {
+      const check = validateDcFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Dreamcast firmware '${slotKey}'`);
+      }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
     if (slotKey === "opl4_wavebank") {
@@ -2856,6 +3036,110 @@ export class MockCore implements CoreInstance {
       controllerPaks: [...this.n64Config.controllerPaks] as N64ControllerPaks,
       videoOptions: { ...this.n64Config.videoOptions },
     };
+  }
+
+  private refreshDcNativeFps(): void {
+    if (this.descriptor.slug !== "dc") return;
+    const fps =
+      this.dcConfig.cable === "vga"
+        ? DC_VGA_FPS
+        : this.dcConfig.region === "pal"
+          ? DC_PAL_FPS
+          : DC_NTSC_FPS;
+    this.descriptor = {
+      ...this.descriptor,
+      nativeFpsNum: fps.num,
+      nativeFpsDen: fps.den,
+    };
+  }
+
+  setDcRegion(region: DcRegion): void {
+    const norm: DcRegion =
+      region === "ntsc-u" || region === "ntsc-j" || region === "pal" ? region : "auto";
+    this.dcConfig = { ...this.dcConfig, region: norm };
+    this.refreshDcNativeFps();
+  }
+
+  getDcRegion(): DcRegion {
+    return this.dcConfig.region;
+  }
+
+  setDcCable(cable: DcCableKind): void {
+    const norm: DcCableKind =
+      cable === "rgb" || cable === "composite" ? cable : "vga";
+    this.dcConfig = { ...this.dcConfig, cable: norm };
+    this.refreshDcNativeFps();
+  }
+
+  setDcVideoOptions(options: DcVideoOptions): void {
+    const rawScale = options.internalScale;
+    const internalScale: 1 | 2 | 3 | 4 =
+      rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+    this.dcConfig = {
+      ...this.dcConfig,
+      videoOptions: {
+        internalScale,
+        oitEnabled: Boolean(options.oitEnabled),
+        modifierVolumes: Boolean(options.modifierVolumes),
+        widescreen16x9: Boolean(options.widescreen16x9),
+        showVmuLcd: Boolean(options.showVmuLcd),
+      },
+    };
+  }
+
+  setDcMaplePort(port: number, kind: DcMapleSlotKind): void {
+    if (port < 0 || port > 3) return;
+    const norm: DcMapleSlotKind =
+      kind === "vmu-only" || kind === "rumble-only" || kind === "none"
+        ? kind
+        : "vmu-rumble";
+    const nextPorts: DcMaplePorts = [...this.dcConfig.maplePorts];
+    nextPorts[port] = norm;
+    this.dcConfig = { ...this.dcConfig, maplePorts: nextPorts };
+  }
+
+  setDcConfig(config: DcRuntimeConfig): void {
+    this.setDcRegion(config.region);
+    this.setDcCable(config.cable);
+    this.setDcVideoOptions(config.videoOptions);
+    for (let p = 0; p < 4; p++) {
+      this.setDcMaplePort(p, config.maplePorts[p] ?? "vmu-rumble");
+    }
+  }
+
+  getDcConfig(): DcRuntimeConfig {
+    return {
+      region: this.dcConfig.region,
+      cable: this.dcConfig.cable,
+      maplePorts: [...this.dcConfig.maplePorts] as DcMaplePorts,
+      videoOptions: { ...this.dcConfig.videoOptions },
+    };
+  }
+
+  swapDcDisc(name: string, bytes: Uint8Array, _totalSize?: number): void {
+    this.dcDiscSwapCount++;
+    const copy = new Uint8Array(bytes);
+    this.mediaSlots.set(DC_MEDIA_SLOT.DISC, {
+      name,
+      bytes: copy,
+      writable: false,
+      dirty: false,
+    });
+    // Hot-swap updates fingerprint/seed WITHOUT resetting CPU/RAM state
+    let hash = 0x811c9dc5 ^ this.dcDiscSwapCount;
+    for (let i = 0; i < name.length; i++) {
+      hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    const sampleLimit = Math.min(copy.byteLength, 4096);
+    for (let i = 0; i < sampleLimit; i++) {
+      hash = Math.imul(hash ^ copy[i]!, 0x01000193) >>> 0;
+      this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ copy[i]!) & 0xff;
+    }
+    this.mediaColorSeed = hash & 0x3f;
+  }
+
+  getDcDiscSwapCount(): number {
+    return this.dcDiscSwapCount;
   }
 
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
@@ -3651,6 +3935,11 @@ export class MockCore implements CoreInstance {
       if (saveSlot) {
         return new Uint8Array(saveSlot.bytes);
       }
+    } else if (this.descriptor.slug === "dc") {
+      const vmuA1 = this.mediaSlots.get(DC_MEDIA_SLOT.VMU_A1);
+      if (vmuA1) {
+        return new Uint8Array(vmuA1.bytes);
+      }
     }
     return new Uint8Array(this.batteryRam);
   }
@@ -3720,6 +4009,15 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (this.descriptor.slug === "dc") {
+      const padded = new Uint8Array(DC_VMU_SIZE_BYTES);
+      padded.set(bytes.subarray(0, DC_VMU_SIZE_BYTES));
+      this.mediaSlots.set(DC_MEDIA_SLOT.VMU_A1, {
+        name: "dc-vmu-a1.vmu",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
     }
     this.batteryDirty = false;
   }
@@ -3778,14 +4076,22 @@ export class MockCore implements CoreInstance {
         }
         if (base < this.wram.length) {
           if (this.descriptor.slug === "n64" && !cheat.code.includes(":")) {
-          try {
-            const prog = N64GameSharkDecoder.decodeProgram(cheat.code);
-            N64GameSharkDecoder.applyToRam(prog, this.wram);
-            continue;
-          } catch {
-            // Fall back to standard WRAM freeze below
+            try {
+              const prog = N64GameSharkDecoder.decodeProgram(cheat.code);
+              N64GameSharkDecoder.applyToRam(prog, this.wram);
+              continue;
+            } catch {
+              // Fall back to standard WRAM freeze below
+            }
+          } else if (this.descriptor.slug === "dc" && !cheat.code.includes(":")) {
+            try {
+              const prog = DcCodeBreakerDecoder.decodeProgram(cheat.code);
+              DcCodeBreakerDecoder.applyToRam(prog, this.wram);
+              continue;
+            } catch {
+              // Fall back to standard WRAM freeze below
+            }
           }
-        }
         if (cheat.compare !== undefined) {
             const current =
               cheat.size === 4 && base + 3 < this.wram.length
@@ -3872,6 +4178,39 @@ export class MockCore implements CoreInstance {
         const btns = this.decodedInput.padButtons[p] ?? 0;
         if (this.n64Config.controllerPaks[p] === "rumble" && (btns & PAD_BIT.Z) !== 0) {
           this.rumbleState[p] = [210, 210];
+        }
+      }
+    } else if (this.descriptor.slug === "dc") {
+      this.dcAnalogX = this.decodedInput.padAxes[0][AXIS_INDEX.LX] ?? 0;
+      this.dcAnalogY = this.decodedInput.padAxes[0][AXIS_INDEX.LY] ?? 0;
+      this.dcTriggerL = Math.max(0, this.decodedInput.padAxes[0][AXIS_INDEX.LT] ?? 0);
+      this.dcTriggerR = Math.max(0, this.decodedInput.padAxes[0][AXIS_INDEX.RT] ?? 0);
+      const axStep = Math.round((this.dcAnalogX / 32767) * 3);
+      const ayStep = Math.round((this.dcAnalogY / 32767) * 3);
+      if (axStep !== 0) this.p1X = (this.p1X + axStep + this.width) % this.width;
+      if (ayStep !== 0) this.p1Y = (this.p1Y + ayStep + this.height) % this.height;
+      // 4P Jump Pack / Puru Puru Pack haptic feedback driven by analog L/R triggers (LT/RT)
+      for (let p = 0; p < 4; p++) {
+        const portKind = this.dcConfig.maplePorts[p] ?? "vmu-rumble";
+        if (portKind !== "vmu-rumble" && portKind !== "rumble-only") continue;
+        const btns = this.decodedInput.padButtons[p] ?? 0;
+        const axes = this.decodedInput.padAxes[p];
+        const ltRaw = Math.max(0, axes?.[AXIS_INDEX.LT] ?? 0);
+        const rtRaw = Math.max(0, axes?.[AXIS_INDEX.RT] ?? 0);
+        const low =
+          ltRaw > 1024
+            ? Math.min(255, Math.round((ltRaw / 32767) * 255))
+            : (btns & PAD_BIT.L) !== 0
+              ? 200
+              : 0;
+        const high =
+          rtRaw > 1024
+            ? Math.min(255, Math.round((rtRaw / 32767) * 255))
+            : (btns & PAD_BIT.R) !== 0
+              ? 220
+              : 0;
+        if (low > 0 || high > 0) {
+          this.rumbleState[p] = [low, high];
         }
       }
     }
@@ -4060,6 +4399,15 @@ export class MockCore implements CoreInstance {
           pak1.bytes[0] = this.batteryRam[0]!;
           pak1.dirty = true;
         }
+      } else if (this.descriptor.slug === "dc") {
+        const port0Kind = this.dcConfig.maplePorts[0] ?? "vmu-rumble";
+        if (port0Kind === "vmu-rumble" || port0Kind === "vmu-only") {
+          const vmuA1 = this.mediaSlots.get(DC_MEDIA_SLOT.VMU_A1);
+          if (vmuA1 && vmuA1.writable && vmuA1.bytes.byteLength > 0) {
+            vmuA1.bytes[0] = this.batteryRam[0]!;
+            vmuA1.dirty = true;
+          }
+        }
       }
     }
 
@@ -4120,6 +4468,10 @@ export class MockCore implements CoreInstance {
           this.emitPsx3dCommands();
         } else if (this.descriptor.slug === "n64") {
           this.emitN64RdpCommands();
+        } else if (this.descriptor.slug === "dc") {
+          this.renderDcHudOverlay(p1);
+          this.renderDcVmuLcd(p1);
+          this.emitDcPvr2Commands();
         }
       }
     }
@@ -4274,6 +4626,10 @@ export class MockCore implements CoreInstance {
         this.emitPsx3dCommands();
       } else if (this.descriptor.slug === "n64") {
         this.emitN64RdpCommands();
+      } else if (this.descriptor.slug === "dc") {
+        this.renderDcHudOverlay(p1);
+        this.renderDcVmuLcd(p1);
+        this.emitDcPvr2Commands();
       }
     }
   }
@@ -6120,5 +6476,282 @@ export class MockCore implements CoreInstance {
         this.drawRectRgb(rx, h - 14, 8, 8, active ? [112, 248, 144] : [36, 48, 64]);
       }
     }
+  }
+
+  /**
+   * Renders a clean-room Dreamcast HUD strip on Display 0 (`640x480`) showing Maple 11-button
+   * states, analog stick position, and live analog L/R trigger gauges (`LT` / `RT`).
+   */
+  private renderDcHudOverlay(p1Buttons: number): void {
+    const w = this.width;
+    const h = this.height;
+    const dcButtons = [
+      PAD_BIT.UP,
+      PAD_BIT.DOWN,
+      PAD_BIT.LEFT,
+      PAD_BIT.RIGHT,
+      PAD_BIT.A,
+      PAD_BIT.B,
+      PAD_BIT.X,
+      PAD_BIT.Y,
+      PAD_BIT.L,
+      PAD_BIT.R,
+      PAD_BIT.START,
+    ];
+    for (let i = 0; i < dcButtons.length; i++) {
+      const pressed = (p1Buttons & dcButtons[i]!) !== 0;
+      this.drawSquare(16 + i * 14, h - 16, 10, pressed ? 0x2a : 0x00, pressed ? 0x30 : 0x01);
+    }
+
+    // Analog L & R trigger pressure bars
+    const ltFill = Math.round((this.dcTriggerL / 32767) * 60);
+    const rtFill = Math.round((this.dcTriggerR / 32767) * 60);
+    this.drawRectRgb(w - 156, h - 22, 64, 10, [18, 28, 42], [180, 200, 224]);
+    if (ltFill > 0) this.drawRectRgb(w - 154, h - 20, ltFill, 6, [84, 212, 255]);
+    this.drawRectRgb(w - 82, h - 22, 64, 10, [18, 28, 42], [180, 200, 224]);
+    if (rtFill > 0) this.drawRectRgb(w - 80, h - 20, rtFill, 6, [255, 168, 72]);
+  }
+
+  /**
+   * Renders the live `48 x 32` monochrome VMU Secondary LCD (`display_id = 1`) into
+   * `this.rgbaSecondary`, reflecting active Maple buttons, analog L/R triggers, and frame motion.
+   */
+  private renderDcVmuLcd(p1Buttons: number): void {
+    const buf = this.rgbaSecondary;
+    if (!buf || this.secondaryWidth !== DC_VMU_LCD_WIDTH || this.secondaryHeight !== DC_VMU_LCD_HEIGHT) {
+      return;
+    }
+    const w = DC_VMU_LCD_WIDTH;
+    const h = DC_VMU_LCD_HEIGHT;
+    const setVmuPx = (x: number, y: number, on: boolean): void => {
+      if (x < 0 || x >= w || y < 0 || y >= h) return;
+      const off = (y * w + x) * 4;
+      // Authentic monochrome green-gray VMU reflective LCD tones
+      buf[off] = on ? 22 : 162;
+      buf[off + 1] = on ? 38 : 186;
+      buf[off + 2] = on ? 30 : 158;
+      buf[off + 3] = 255;
+    };
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const border = x === 0 || y === 0 || x === w - 1 || y === h - 1;
+        setVmuPx(x, y, border);
+      }
+    }
+
+    // Animated diamond emblem in upper-center reflecting live frame ticking
+    const cx = 24 + ((this.frameIndex >> 2) % 7) - 3;
+    const cy = 11;
+    const radius = (p1Buttons & PAD_BIT.A) !== 0 ? 6 : 5;
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        const d = Math.abs(dx) + Math.abs(dy);
+        if (d === radius || d === radius - 1 || d <= 1) {
+          setVmuPx(cx + dx, cy + dy, true);
+        }
+      }
+    }
+
+    // Trigger pressure mini-bars on VMU LCD (y = 22..24)
+    const ltCols = Math.min(18, Math.round((this.dcTriggerL / 32767) * 18));
+    const rtCols = Math.min(18, Math.round((this.dcTriggerR / 32767) * 18));
+    for (let i = 0; i < ltCols; i++) {
+      setVmuPx(4 + i, 22, true);
+      setVmuPx(4 + i, 23, true);
+    }
+    for (let i = 0; i < rtCols; i++) {
+      setVmuPx(43 - i, 22, true);
+      setVmuPx(43 - i, 23, true);
+    }
+
+    // Bottom 8-dot button telemetry row on VMU LCD (y = 27..28)
+    const bits = [
+      PAD_BIT.UP,
+      PAD_BIT.DOWN,
+      PAD_BIT.LEFT,
+      PAD_BIT.RIGHT,
+      PAD_BIT.A,
+      PAD_BIT.B,
+      PAD_BIT.X,
+      PAD_BIT.Y,
+    ];
+    for (let i = 0; i < bits.length; i++) {
+      const pressed = (p1Buttons & bits[i]!) !== 0;
+      const bx = 5 + i * 5;
+      setVmuPx(bx, 27, true);
+      setVmuPx(bx + 1, 27, pressed);
+      setVmuPx(bx, 28, pressed);
+      setVmuPx(bx + 1, 28, pressed);
+    }
+  }
+
+  /**
+   * Emits a deterministic locked `WGP1` `SHADER_DC_PVR2` (`ShaderPipelineId.DcPvr2 = 5`) scene:
+   * - Locked 64-byte `DcPvr2Vertex` stride, 96-byte Slot 0, 512-byte Slot 1 128-entry fog table
+   * - Opaque textured backdrop quad (`list_type = 0`, `shadow_affected`)
+   * - 2-Volume Modifier Volume shadow quad (`list_type = 1`, `FirstPolygonInclude`)
+   * - Punch-Through cutout quad (`list_type = 4`)
+   * - Overlapping Translucent quads submitted near-then-far (`list_type = 2`, `oit_preferred`)
+   *   exercising WebGPU per-pixel OIT depth-sorted resolve.
+   */
+  private emitDcPvr2Commands(): void {
+    const cmd = this.gpuCmdBuilder;
+    if (!cmd) return;
+    cmd.clear();
+
+    const opts = this.dcConfig.videoOptions;
+    const displayCtrl = packDcPvr2DisplayCtrl({
+      vga: this.dcConfig.cable === "vga",
+      widescreen16x9: opts.widescreen16x9,
+      oitEnabled: opts.oitEnabled,
+      modifierVolumes: opts.modifierVolumes,
+    });
+
+    const texHash = 0x4443505652325458n; // "DCPVR2TX"
+    const makeQuad = (
+      x0: number,
+      y0: number,
+      x1: number,
+      y1: number,
+      invW: number,
+      base: readonly [number, number, number, number],
+      offset: readonly [number, number, number, number],
+      texEnv: number,
+      ptRef: number,
+    ): Uint8Array => {
+      const pts: ReadonlyArray<readonly [number, number, number, number]> = [
+        [x0, y1, 0, 0],
+        [x0, y0, 0, 1],
+        [x1, y0, 1, 1],
+        [x0, y1, 0, 0],
+        [x1, y0, 1, 1],
+        [x1, y1, 1, 0],
+      ];
+      const out = new Uint8Array(pts.length * DC_PVR2_VERTEX_STRIDE_BYTES);
+      const f = new Float32Array(out.buffer);
+      for (let i = 0; i < pts.length; i++) {
+        const o = i * 16;
+        f[o] = pts[i]![0];
+        f[o + 1] = pts[i]![1];
+        f[o + 2] = invW;
+        f[o + 3] = invW;
+        f[o + 4] = base[0];
+        f[o + 5] = base[1];
+        f[o + 6] = base[2];
+        f[o + 7] = base[3];
+        f[o + 8] = offset[0];
+        f[o + 9] = offset[1];
+        f[o + 10] = offset[2];
+        f[o + 11] = offset[3];
+        f[o + 12] = pts[i]![2];
+        f[o + 13] = pts[i]![3];
+        f[o + 14] = texEnv;
+        f[o + 15] = ptRef;
+      }
+      return out;
+    };
+
+    const shift = Math.sin(this.frameIndex * 0.04 + (this.dcAnalogX / 32767) * 0.5) * 0.08;
+    const slot0 = createDefaultDcPvr2Slot0(opts.internalScale, this.width, this.height);
+    slot0.fogColor = [0.05, 0.09, 0.16, 1.0];
+    slot0.pvrParams = [this.width, this.height, 0.5, 0.45];
+    slot0.fogParams = [128.0, 0.0, 0.6, opts.internalScale];
+    slot0.blendModes = [DC_BLEND_FACTOR.SRC_ALPHA, DC_BLEND_FACTOR.INV_SRC_ALPHA, 0, 0];
+
+    // Begin main pass (Reverse-Z 1/w cleared to 0.0)
+    cmd.pushBeginPass(0, 3, 0xff16100a, 0.0);
+    cmd.pushSetViewport(0, 0, this.width, this.height, 0, 1);
+    cmd.pushSetScissor(0, 0, this.width, this.height);
+    cmd.pushSetUniforms(1, packDcPvr2FogTable(this.dcFogTable));
+    cmd.pushUploadTexture(texHash, 16, 16, 0, DC_TEX_FLAG.BILINEAR, this.ndsTex16x16);
+    cmd.pushBindTexture(0, texHash);
+
+    // 1. Opaque textured quad (shadow_affected = true, table fog)
+    const opaqueFlags = packDcPvr2BindFlags({
+      listType: DC_LIST_TYPE.OPAQUE,
+      depthWrite: true,
+      depthFunc: DC_DEPTH_FUNC.GEQUAL,
+      textured: true,
+      fogMode: DC_FOG_MODE.TABLE,
+      shadowAffected: true,
+    });
+    slot0.flagsExt = [opaqueFlags, DC_TEX_FLAG.BILINEAR, 0, displayCtrl];
+    cmd.pushBindPipeline(ShaderPipelineId.DcPvr2, opaqueFlags);
+    cmd.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+    cmd.pushUploadVertices(
+      DC_PVR2_VERTEX_STRIDE_BYTES,
+      6,
+      makeQuad(-0.72, -0.62, 0.72, 0.62, 0.35, [0.85, 0.9, 1.0, 1.0], [0, 0, 0, 0], DC_TEX_ENV_MODE.MODULATE, 0),
+    );
+    cmd.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+    // 2. Modifier Volume shadow quad (list_type = 1, FirstPolygonInclude = 1.0)
+    if (opts.modifierVolumes) {
+      const mvFlags = packDcPvr2BindFlags({
+        listType: DC_LIST_TYPE.OPAQUE_MV,
+        depthWrite: false,
+        depthFunc: DC_DEPTH_FUNC.GEQUAL,
+        fogMode: DC_FOG_MODE.OFF,
+      });
+      slot0.flagsExt = [mvFlags, 0, 0, displayCtrl];
+      cmd.pushBindPipeline(ShaderPipelineId.DcPvr2, mvFlags);
+      cmd.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+      cmd.pushUploadVertices(
+        DC_PVR2_VERTEX_STRIDE_BYTES,
+        6,
+        makeQuad(-0.45 + shift, -0.45, 0.15 + shift, 0.45, 0.55, [0, 0, 0, 1], [0, 0, 0, DC_MV_TAG.FIRST_POLYGON_INCLUDE], 0, 0),
+      );
+      cmd.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    }
+
+    // 3. Punch-Through quad (list_type = 4)
+    const ptFlags = packDcPvr2BindFlags({
+      listType: DC_LIST_TYPE.PUNCH_THROUGH,
+      depthWrite: true,
+      depthFunc: DC_DEPTH_FUNC.GEQUAL,
+      useAlpha: true,
+      fogMode: DC_FOG_MODE.OFF,
+    });
+    slot0.flagsExt = [ptFlags, 0, 0, displayCtrl];
+    cmd.pushBindPipeline(ShaderPipelineId.DcPvr2, ptFlags);
+    cmd.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+    cmd.pushUploadVertices(
+      DC_PVR2_VERTEX_STRIDE_BYTES,
+      6,
+      makeQuad(-0.65, 0.25, -0.25, 0.55, 0.5, [0.96, 0.72, 0.2, 0.9], [0, 0, 0, 0], 0, 0.5),
+    );
+    cmd.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+    // 4. Translucent overlapping quads submitted near-first then far-second (WebGPU OIT sorts back-to-front)
+    const transFlags = packDcPvr2BindFlags({
+      listType: DC_LIST_TYPE.TRANSLUCENT,
+      depthWrite: false,
+      depthFunc: DC_DEPTH_FUNC.GEQUAL,
+      useAlpha: true,
+      offsetColor: true,
+      fogMode: DC_FOG_MODE.OFF,
+      oitPreferred: opts.oitEnabled,
+      shadowAffected: true,
+    });
+    slot0.flagsExt = [transFlags, 0, 0, displayCtrl];
+    cmd.pushBindPipeline(ShaderPipelineId.DcPvr2, transFlags);
+    cmd.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+    // Nearer cyan translucent quad (inv_w = 0.85)
+    cmd.pushUploadVertices(
+      DC_PVR2_VERTEX_STRIDE_BYTES,
+      6,
+      makeQuad(-0.12 + shift, -0.32, 0.52 + shift, 0.32, 0.85, [0.15, 0.8, 0.95, 0.55], [0.05, 0.08, 0.1, 0], 0, 0),
+    );
+    cmd.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    // Farther coral translucent quad (inv_w = 0.6)
+    cmd.pushUploadVertices(
+      DC_PVR2_VERTEX_STRIDE_BYTES,
+      6,
+      makeQuad(-0.32 - shift, -0.22, 0.32 - shift, 0.42, 0.6, [0.95, 0.32, 0.28, 0.6], [0.08, 0.03, 0.02, 0], 0, 0),
+    );
+    cmd.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+    cmd.pushEndPass();
   }
 }

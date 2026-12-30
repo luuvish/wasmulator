@@ -5,6 +5,9 @@
 import { parseCheatCode } from "../abi/cheats.js";
 import { createSystemDescriptor } from "../abi/mock-core.js";
 import {
+  DC_MEDIA_SLOT,
+  DC_VMU_LCD_HEIGHT,
+  DC_VMU_LCD_WIDTH,
   DEFAULT_MSX_EXPANSION_AUDIO,
   detectMediaSlotForFilename,
   detectSystemFromMedia,
@@ -27,6 +30,11 @@ import {
   X68K_MEDIA_SLOT,
   type CassetteStatus,
   type CheatEntry,
+  type DcCableKind,
+  type DcMapleSlotKind,
+  type DcRegion,
+  type DcRuntimeConfig,
+  type DcVideoOptions,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
   type GbHardwareProfile,
@@ -166,8 +174,14 @@ import type {
 import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
 import type { WmulUtilityModalElement } from "./components/wmul-utility-modal.js";
 import {
+  buildDcServerConfigPayload,
+  buildDcVideoOptionsServerPatch,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
+  DC_CONFIG_STORAGE_KEY,
+  DC_HLE_BIOS_BADGE,
+  dcVmuFilename,
+  formatDcFirmwareStatus,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
@@ -215,6 +229,7 @@ import {
   PSX_CONFIG_STORAGE_KEY,
   PSX_HLE_DEFAULT_BADGE,
   psxMemoryCardFilename,
+  resolveDcRuntimeConfig,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
@@ -246,6 +261,8 @@ import {
   X68K_CONFIG_STORAGE_KEY,
   X68K_HLE_DEFAULT_BADGE,
   x68kCowOverlayKey,
+  type DcFirmwareStatusSummary,
+  type DcServerConfigPatch,
   type GlobalShortcutAction,
   type N64ServerConfigPatch,
   type Pc88FirmwareStatusSummary,
@@ -257,8 +274,14 @@ import {
 import { ToastManager } from "./toast.js";
 
 export {
+  buildDcServerConfigPayload,
+  buildDcVideoOptionsServerPatch,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
+  DC_CONFIG_STORAGE_KEY,
+  DC_HLE_BIOS_BADGE,
+  dcVmuFilename,
+  formatDcFirmwareStatus,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
@@ -306,6 +329,7 @@ export {
   PSX_CONFIG_STORAGE_KEY,
   PSX_HLE_DEFAULT_BADGE,
   psxMemoryCardFilename,
+  resolveDcRuntimeConfig,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
@@ -337,6 +361,8 @@ export {
   X68K_CONFIG_STORAGE_KEY,
   X68K_HLE_DEFAULT_BADGE,
   x68kCowOverlayKey,
+  type DcFirmwareStatusSummary,
+  type DcServerConfigPatch,
   type GlobalShortcutAction,
   type N64ServerConfigPatch,
   type Pc88FirmwareStatusSummary,
@@ -433,6 +459,7 @@ export class WasmulatorApp {
   private x68kConfig: X68kRuntimeConfig = resolveX68kRuntimeConfig(null);
   private x68kCowStats: X68kCowOverlayStats | null = null;
   private n64Config: N64RuntimeConfig = resolveN64RuntimeConfig(null);
+  private dcConfig: DcRuntimeConfig = resolveDcRuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -463,6 +490,9 @@ export class WasmulatorApp {
   private utilityModalEl!: WmulUtilityModalElement;
   private canvasEl!: HTMLCanvasElement;
   private serverCanvasEl!: HTMLCanvasElement;
+  private vmuBezelEl!: HTMLElement;
+  private vmuCanvasEl!: HTMLCanvasElement;
+  private vmuCtx: CanvasRenderingContext2D | null = null;
   private stageEl!: HTMLElement;
   private viewportEl!: HTMLElement;
   private emptyOverlayEl!: HTMLElement;
@@ -591,6 +621,10 @@ export class WasmulatorApp {
     if (savedN64Config) {
       this.n64Config = resolveN64RuntimeConfig(savedN64Config);
     }
+    const savedDcConfig = await this.opfs.loadJson<DcRuntimeConfig>(DC_CONFIG_STORAGE_KEY);
+    if (savedDcConfig) {
+      this.dcConfig = resolveDcRuntimeConfig(savedDcConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -692,6 +726,9 @@ export class WasmulatorApp {
         this.x68kCowStats = ev.x68kCowStats ?? null;
         if (ev.n64Config && this.systemSlug !== "n64") {
           this.n64Config = resolveN64RuntimeConfig(ev.n64Config);
+        }
+        if (ev.dcConfig && this.systemSlug !== "dc") {
+          this.dcConfig = resolveDcRuntimeConfig(ev.dcConfig);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -1099,6 +1136,92 @@ export class WasmulatorApp {
         this.refreshInputPanel();
         void this.refreshStoragePanel();
       },
+      onDcConfigUpdated: (ev) => {
+        this.dcConfig = resolveDcRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.calibration = {
+          ...this.calibration,
+          scale3d: this.dcConfig.videoOptions.internalScale,
+          widescreen16x9: this.dcConfig.videoOptions.widescreen16x9,
+          parMode: this.dcConfig.videoOptions.widescreen16x9 ? "16:9" : "4:3",
+        };
+        this.syncVmuBezelVisibility();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          dcConfig: this.dcConfig,
+        });
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onDcRegionUpdated: (ev) => {
+        this.dcConfig = { ...this.dcConfig, region: ev.region, cable: ev.cable };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          dcConfig: this.dcConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onDcVideoOptionsUpdated: (options) => {
+        this.dcConfig = { ...this.dcConfig, videoOptions: options };
+        this.calibration = {
+          ...this.calibration,
+          scale3d: options.internalScale,
+          widescreen16x9: options.widescreen16x9,
+          parMode: options.widescreen16x9 ? "16:9" : "4:3",
+        };
+        this.syncVmuBezelVisibility();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          dcConfig: this.dcConfig,
+        });
+      },
+      onDcMaplePortUpdated: (ev) => {
+        this.dcConfig = { ...this.dcConfig, maplePorts: ev.maplePorts };
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onDcDiscSwapped: (ev) => {
+        this.currentMediaName = ev.name;
+        this.currentMediaBacking = ev.backing;
+        this.hasMountedMedia = true;
+        this.mountedSlots.set(DC_MEDIA_SLOT.DISC, {
+          slotId: DC_MEDIA_SLOT.DISC,
+          name: ev.name,
+          sizeBytes: ev.byteLength,
+          writable: false,
+          dirty: false,
+          opfsKey: `dc-disc-${ev.name}`,
+        });
+        this.toolbarEl.update({ mediaName: ev.name });
+        this.toast.show(
+          `Swapped Dreamcast GD-ROM disc to '${ev.name}' (${ev.backing}).`,
+          "info",
+          3200,
+        );
+        void this.refreshStoragePanel();
+      },
       onPsxDiscSwapped: (ev) => {
         this.currentMediaName = ev.name;
         this.currentMediaBacking = ev.backing;
@@ -1298,6 +1421,7 @@ export class WasmulatorApp {
 
     this.serverCore = new LocalServerCore({
       primaryCanvas: this.serverCanvasEl,
+      secondaryCanvas: this.vmuCanvasEl,
       audioSink: {
         pushStereoFloat32: (samples) => this.audio.pushServerPcm(samples),
         getWatermark: () => this.audio.getServerWatermark(),
@@ -1430,6 +1554,15 @@ export class WasmulatorApp {
           <div class="wmul-viewport" data-el="viewport">
             <canvas class="wmul-canvas" data-el="canvas" width="640" height="480" aria-label="Emulator Display"></canvas>
             <canvas class="wmul-canvas wmul-server-canvas" data-el="server-canvas" width="640" height="480" aria-label="Local Server Display" hidden></canvas>
+            <div class="wmul-vmu-bezel" data-el="vmu-bezel" hidden aria-label="Dreamcast VMU Secondary LCD">
+              <div class="wmul-vmu-bezel-head">
+                <span>VMU A1 · 48×32</span>
+                <button type="button" class="wmul-btn wmul-vmu-bezel-hide" data-el="vmu-bezel-toggle" title="Hide VMU Secondary LCD">Hide</button>
+              </div>
+              <div class="wmul-vmu-screen-frame">
+                <canvas class="wmul-vmu-canvas" data-el="vmu-canvas" width="${DC_VMU_LCD_WIDTH}" height="${DC_VMU_LCD_HEIGHT}" aria-label="VMU 48x32 Monochrome LCD"></canvas>
+              </div>
+            </div>
             <div class="wmul-empty-overlay" data-el="empty-overlay" hidden>
               <div class="wmul-empty-card">
                 <div class="wmul-empty-badges">
@@ -1459,10 +1592,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds" />
+      <input type="file" hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -1476,6 +1609,9 @@ export class WasmulatorApp {
     this.utilityModalEl = this.root.querySelector("wmul-utility-modal") as WmulUtilityModalElement;
     this.canvasEl = this.root.querySelector('[data-el="canvas"]') as HTMLCanvasElement;
     this.serverCanvasEl = this.root.querySelector('[data-el="server-canvas"]') as HTMLCanvasElement;
+    this.vmuBezelEl = this.root.querySelector('[data-el="vmu-bezel"]') as HTMLElement;
+    this.vmuCanvasEl = this.root.querySelector('[data-el="vmu-canvas"]') as HTMLCanvasElement;
+    this.vmuCtx = this.vmuCanvasEl?.getContext?.("2d") ?? null;
     this.stageEl = this.root.querySelector('[data-el="stage"]') as HTMLElement;
     this.viewportEl = this.root.querySelector('[data-el="viewport"]') as HTMLElement;
     this.emptyOverlayEl = this.root.querySelector('[data-el="empty-overlay"]') as HTMLElement;
@@ -1493,6 +1629,22 @@ export class WasmulatorApp {
   private wireUiEvents(): void {
     this.root.querySelector('[data-el="empty-open-rom"]')?.addEventListener("click", () => {
       this.romFileInput.click();
+    });
+
+    this.root.querySelector('[data-el="vmu-bezel-toggle"]')?.addEventListener("click", () => {
+      const showVmuLcd = !this.dcConfig.videoOptions.showVmuLcd;
+      this.dcConfig = {
+        ...this.dcConfig,
+        videoOptions: { ...this.dcConfig.videoOptions, showVmuLcd },
+      };
+      void this.opfs.saveJson(DC_CONFIG_STORAGE_KEY, this.dcConfig);
+      this.workerClient?.setDcVideoOptions(this.dcConfig.videoOptions);
+      this.forwardServerConfig({ dcShowVmuLcd: showVmuLcd });
+      this.syncVmuBezelVisibility();
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        dcConfig: this.dcConfig,
+      });
     });
 
     this.root.querySelector('[data-el="claim-lock"]')?.addEventListener("click", async () => {
@@ -1918,6 +2070,16 @@ export class WasmulatorApp {
             videoOptions: { ...this.n64Config.videoOptions, internalScale },
           };
           void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
+        }
+      } else if (this.systemSlug === "dc") {
+        const rawScale = this.calibration.scale3d;
+        const internalScale = rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+        if (internalScale !== this.dcConfig.videoOptions.internalScale) {
+          this.dcConfig = {
+            ...this.dcConfig,
+            videoOptions: { ...this.dcConfig.videoOptions, internalScale },
+          };
+          void this.opfs.saveJson(DC_CONFIG_STORAGE_KEY, this.dcConfig);
         }
       }
       if (this.calibration.scale3d !== prevScale3d) {
@@ -2365,6 +2527,75 @@ export class WasmulatorApp {
       void this.refreshStoragePanel();
       const label = pak === "rumble" ? "Rumble Pak" : pak === "mempak" ? "Controller Pak" : "None";
       this.toast.show(`N64 Port ${p + 1} Pak set to ${label}.`, "info", 2000);
+    });
+    this.root.addEventListener("wmul:dc-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: DcRegion }>).detail;
+      this.dcConfig = { ...this.dcConfig, region };
+      void this.opfs.saveJson(DC_CONFIG_STORAGE_KEY, this.dcConfig);
+      this.workerClient?.setDcRegion(region);
+      this.forwardServerConfig({ dcRegion: region });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        dcConfig: this.dcConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`Dreamcast region set to ${region.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:dc-cable-change", (ev) => {
+      const { cable } = (ev as CustomEvent<{ cable: DcCableKind }>).detail;
+      this.dcConfig = { ...this.dcConfig, cable };
+      void this.opfs.saveJson(DC_CONFIG_STORAGE_KEY, this.dcConfig);
+      this.workerClient?.setDcCable(cable);
+      this.forwardServerConfig({ dcCable: cable });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        dcConfig: this.dcConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`Dreamcast cable set to ${cable.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:dc-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: DcVideoOptions }>).detail;
+      this.dcConfig = resolveDcRuntimeConfig({
+        ...this.dcConfig,
+        videoOptions: options,
+      });
+      this.calibration = {
+        ...this.calibration,
+        scale3d: this.dcConfig.videoOptions.internalScale,
+        widescreen16x9: this.dcConfig.videoOptions.widescreen16x9,
+        parMode: this.dcConfig.videoOptions.widescreen16x9 ? "16:9" : "4:3",
+      };
+      void this.opfs.saveJson(DC_CONFIG_STORAGE_KEY, this.dcConfig);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setDcVideoOptions(this.dcConfig.videoOptions);
+      this.workerClient?.setCalibration(this.calibration);
+      this.forwardServerConfig(buildDcVideoOptionsServerPatch(this.dcConfig.videoOptions));
+      this.syncVmuBezelVisibility();
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        calibration: this.calibration,
+        dcConfig: this.dcConfig,
+      });
+    });
+    this.root.addEventListener("wmul:dc-maple-port-change", (ev) => {
+      const { port, slot } = (ev as CustomEvent<{ port: number; slot: DcMapleSlotKind }>).detail;
+      const p = Math.max(0, Math.min(3, Math.trunc(port)));
+      const nextPorts = [...this.dcConfig.maplePorts] as typeof this.dcConfig.maplePorts;
+      nextPorts[p] = slot;
+      this.dcConfig = { ...this.dcConfig, maplePorts: nextPorts };
+      void this.opfs.saveJson(DC_CONFIG_STORAGE_KEY, this.dcConfig);
+      this.workerClient?.setDcMaplePort(p, slot);
+      this.forwardServerConfig({ dcMaplePorts: [...this.dcConfig.maplePorts] });
+      this.refreshInputPanel();
+      void this.refreshStoragePanel();
+      const letter = ["A", "B", "C", "D"][p] ?? String(p + 1);
+      this.toast.show(`Dreamcast Port ${letter} Maple set to ${slot}.`, "info", 2000);
+    });
+    this.root.addEventListener("wmul:dc-disc-swap", (ev) => {
+      const { file } = (ev as CustomEvent<{ file: File }>).detail;
+      this.currentFile = file;
+      this.workerClient?.swapDcDiscFile(file);
     });
     this.root.addEventListener("wmul:x68k-cow-flush", async () => {
       const flushed = await this.x68kCow.flushNow("manual-save");
@@ -3017,6 +3248,10 @@ export class WasmulatorApp {
       this.systemSlug === "n64" &&
       slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
       slotId <= N64_MEDIA_SLOT.MEMPAK4;
+    const isDcVmu =
+      this.systemSlug === "dc" &&
+      slotId >= DC_MEDIA_SLOT.VMU_A1 &&
+      slotId <= DC_MEDIA_SLOT.VMU_D1;
     const isPsxMc =
       this.systemSlug === "psx" &&
       (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
@@ -3052,7 +3287,9 @@ export class WasmulatorApp {
                             ? "No N64 cartridge save (EEPROM / SRAM / FlashRAM) data available to export."
                             : isN64Mempak
                               ? `No N64 Controller Pak P${slotId - N64_MEDIA_SLOT.MEMPAK1 + 1} data available to export.`
-                              : isPc98Hdd
+                              : isDcVmu
+                                ? `No Dreamcast VMU ${["A1", "B1", "C1", "D1"][slotId - DC_MEDIA_SLOT.VMU_A1]} data available to export.`
+                                : isPc98Hdd
                                 ? "No PC-98 CoW HDD overlay data available to export."
                                 : "No disk image data available to export.",
         "warn",
@@ -3093,7 +3330,9 @@ export class WasmulatorApp {
               ? `${baseStem}.sav`
               : isN64Mempak
                 ? n64MempakFilename(slotId - N64_MEDIA_SLOT.MEMPAK1)
-                : isPsxMc
+                : isDcVmu
+                  ? dcVmuFilename(slotId - DC_MEDIA_SLOT.VMU_A1)
+                  : isPsxMc
                   ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
                   : this.systemSlug === "pc88"
                     ? `pc88-drive${slotId + 1}.d88`
@@ -3155,6 +3394,8 @@ export class WasmulatorApp {
         this.serverSystemLoaded = true;
         if (slug === "n64") {
           this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
+        } else if (slug === "dc") {
+          this.forwardServerConfig(buildDcServerConfigPayload(this.dcConfig));
         }
         this.pacer.resetClock();
         this.toolbarEl.update({ systemSlug: slug, mediaName: null, serverConnected: true });
@@ -4030,7 +4271,10 @@ export class WasmulatorApp {
           (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1)) ||
         (this.systemSlug === "n64" &&
           slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
-          slotId <= N64_MEDIA_SLOT.MEMPAK4)
+          slotId <= N64_MEDIA_SLOT.MEMPAK4) ||
+        (this.systemSlug === "dc" &&
+          slotId >= DC_MEDIA_SLOT.VMU_A1 &&
+          slotId <= DC_MEDIA_SLOT.VMU_D1)
       ) {
         await this.opfs.writeBytes("saves", info.opfsKey, bytes);
       } else {
@@ -4111,7 +4355,15 @@ export class WasmulatorApp {
         widescreen16x9: this.n64Config.videoOptions.widescreen16x9,
         parMode: this.n64Config.videoOptions.widescreen16x9 ? "16:9" : "4:3",
       };
+    } else if (descriptor.slug === "dc") {
+      this.calibration = {
+        ...this.calibration,
+        scale3d: this.dcConfig.videoOptions.internalScale,
+        widescreen16x9: this.dcConfig.videoOptions.widescreen16x9,
+        parMode: this.dcConfig.videoOptions.widescreen16x9 ? "16:9" : "4:3",
+      };
     }
+    this.syncVmuBezelVisibility();
     this.workerClient?.setCalibration(this.calibration);
     this.displayPanelEl.update({
       systemSlug: descriptor.slug,
@@ -4132,6 +4384,7 @@ export class WasmulatorApp {
       smsConfig: this.smsConfig,
       x68kConfig: this.x68kConfig,
       n64Config: this.n64Config,
+      dcConfig: this.dcConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -4311,6 +4564,26 @@ export class WasmulatorApp {
         }
       }
       this.rebuildVirtualPad();
+    } else if (descriptor.slug === "dc") {
+      this.workerClient?.setDcConfig(this.dcConfig);
+      for (let p = 0; p < 4; p++) {
+        const slotId = DC_MEDIA_SLOT.VMU_A1 + p;
+        const opfsKey = dcVmuFilename(p);
+        const savedVmu = await this.opfs.readBytes("saves", opfsKey);
+        if (savedVmu) {
+          this.workerClient?.mountMediaBytes(slotId, opfsKey, savedVmu, true);
+          this.mountedSlots.set(slotId, {
+            slotId,
+            name: opfsKey,
+            sizeBytes: savedVmu.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey,
+          });
+        }
+      }
+      this.syncVmuBezelVisibility();
+      this.rebuildVirtualPad();
     }
 
     await this.refreshStoragePanel();
@@ -4440,8 +4713,10 @@ export class WasmulatorApp {
       smsConfig: this.smsConfig,
       x68kConfig: this.x68kConfig,
       n64Config: this.n64Config,
+      dcConfig: this.dcConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
+    this.syncVmuBezelVisibility();
     this.cheatPanelEl.setSystemSlug(descriptor.slug);
     this.refreshInputPanel();
   }
@@ -4465,6 +4740,7 @@ export class WasmulatorApp {
         mdPadMode: this.mdConfig.padMode,
         x68kJoypadMode: this.x68kConfig.joypadMode,
         n64ControllerPaks: this.n64Config.controllerPaks,
+        dcMaplePorts: this.dcConfig.maplePorts,
       },
     );
   }
@@ -4556,6 +4832,7 @@ export class WasmulatorApp {
       x68kCowStats: this.systemSlug === "x68k" ? this.x68kCowStats : null,
       x68kCowReadOnly: this.systemSlug === "x68k" ? this.x68kCow.isReadOnly() : false,
       n64Config: this.systemSlug === "n64" ? this.n64Config : null,
+      dcConfig: this.systemSlug === "dc" ? this.dcConfig : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -4566,9 +4843,36 @@ export class WasmulatorApp {
     });
   }
 
+  private syncVmuBezelVisibility(): void {
+    if (!this.vmuBezelEl) return;
+    const show = this.systemSlug === "dc" && this.dcConfig.videoOptions.showVmuLcd;
+    this.vmuBezelEl.hidden = !show;
+  }
+
+  private renderVmuLcdFrame(pixels: Uint8Array, width: number, height: number): void {
+    if (!this.vmuCanvasEl || !this.vmuCtx || this.vmuBezelEl.hidden) return;
+    if (width <= 0 || height <= 0 || pixels.byteLength < width * height * 4) return;
+    if (this.vmuCanvasEl.width !== width || this.vmuCanvasEl.height !== height) {
+      this.vmuCanvasEl.width = width;
+      this.vmuCanvasEl.height = height;
+    }
+    const img = this.vmuCtx.createImageData(width, height);
+    img.data.set(pixels.subarray(0, width * height * 4));
+    this.vmuCtx.putImageData(img, 0, 0);
+  }
+
   private handleFrameTelemetry(ev: TelemetryFrameEvent): void {
     const now = performance.now();
     this.input.applyRumble(ev.rumble, undefined, now);
+    if (
+      this.systemSlug === "dc" &&
+      ev.frame1Pixels &&
+      ev.frame1Width &&
+      ev.frame1Height &&
+      ev.frame1TouchCapable === false
+    ) {
+      this.renderVmuLcdFrame(ev.frame1Pixels, ev.frame1Width, ev.frame1Height);
+    }
     this.pacer.recordWorkerMs(ev.stats.workerMs);
     const fps = this.pacer.recordPresentedFrames(1, now);
     if (ev.mediaBacking) {
@@ -4740,6 +5044,9 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "x68k") {
           promptEl.textContent =
             "Drop an .xdf / .dim floppy or .hdf / .hds HDD image here or click Open ROM";
+        } else if (this.systemSlug === "dc") {
+          promptEl.textContent =
+            "Drop a .gdi / .chd / .cdi GD-ROM image or .elf / .bin homebrew here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
@@ -4868,7 +5175,9 @@ export class WasmulatorApp {
     this.toast.show(`Returned to Pure WASM (${reason}).`, "info", 3500);
   }
 
-  private forwardServerConfig(patch: Record<string, unknown> & N64ServerConfigPatch): void {
+  private forwardServerConfig(
+    patch: Record<string, unknown> & N64ServerConfigPatch & DcServerConfigPatch,
+  ): void {
     if (!this.serverConnected || !this.serverCore) return;
     void this.serverCore.setConfig(patch).catch((err) => {
       this.toast.show(
@@ -4916,6 +5225,8 @@ export class WasmulatorApp {
       await this.applyDescriptorToUi(desc);
       if (desc.slug === "n64") {
         this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
+      } else if (desc.slug === "dc") {
+        this.forwardServerConfig(buildDcServerConfigPayload(this.dcConfig));
       }
       this.toolbarEl.update({
         systemSlug: desc.slug,

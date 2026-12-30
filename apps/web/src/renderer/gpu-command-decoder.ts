@@ -46,11 +46,23 @@ export const N64_RDP_TMEM_BYTES = 4096;
 export const N64_RDP1_MAGIC = 0x31504452; // "RDP1" LE
 export const N64_RDP1_HEADER_BYTES = 32; // 8 x u32 LE
 
+export const DC_PVR2_BASE_WIDTH = 640;
+export const DC_PVR2_BASE_HEIGHT = 480;
+export const DC_PVR2_MIN_WIDTH = 320;
+export const DC_PVR2_MIN_HEIGHT = 240;
+export const DC_PVR2_MAX_WIDTH = 640;
+export const DC_PVR2_MAX_HEIGHT = 480;
+export const DC_PVR2_VERTEX_STRIDE_BYTES = 64; // 16 x f32 LE: pos(vec4), base_color(vec4), offset_color(vec4), uv_flags(vec4)
+export const DC_PVR2_UNIFORM_SLOT0_BYTES = 96; // fog_color, fog_vertex_color, blend_modes(u32x4), pvr_params, fog_params, flags_ext(u32x4)
+export const DC_PVR2_UNIFORM_SLOT1_BYTES = 512; // 128 x f32 LE PowerVR2 hardware fog table
+export const DC_PVR2_FOG_TABLE_ENTRIES = 128;
+
 export const NDS_VIRTUAL_RTT_POOL_SIZE = 4; // rtt_id 0..3 (NDS VRAM Banks A..D)
 export const PSP_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSP Virtual EDRAM RTTs)
 export const PSX_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSX 1 MiB VRAM Virtual RTTs)
 export const N64_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (N64 Virtual RDRAM RTTs)
-export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP EDRAM, PSX VRAM & N64 RDRAM RTTs)
+export const DC_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (DC PowerVR2 Virtual RTTs)
+export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP, PSX, N64 & DC RTTs)
 
 /** Exact wire opcodes matching `crates/core/api/src/video.rs::GpuCommandOpcode`. */
 export const enum GpuCommandOpcode {
@@ -337,6 +349,108 @@ export const N64_RDP_CMD = {
   SET_TEXTURE_IMAGE: 0x3d,
   SET_Z_IMAGE: 0x3e,
   SET_COLOR_IMAGE: 0x3f,
+} as const;
+
+/** Locked PowerVR2 list types (`BindPipeline(5, flags)` bits `0..2`). */
+export const DC_LIST_TYPE = {
+  OPAQUE: 0,
+  OPAQUE_MV: 1,
+  TRANSLUCENT: 2,
+  TRANSLUCENT_MV: 3,
+  PUNCH_THROUGH: 4,
+} as const;
+
+/** Locked `BindPipeline(ShaderPipelineId.DcPvr2 = 5, flags)` bit layout matching `crates/chips/dc-pvr2`. */
+export const DC_PIPELINE_FLAG = {
+  LIST_TYPE_MASK: 0x0007,
+  DEPTH_WRITE: 1 << 3,
+  DEPTH_FUNC_SHIFT: 4,
+  DEPTH_FUNC_MASK: 0x0070,
+  USE_ALPHA: 1 << 7,
+  TEXTURED: 1 << 8,
+  OFFSET_COLOR: 1 << 9,
+  FOG_MODE_SHIFT: 10,
+  FOG_MODE_MASK: 0x0c00,
+  OIT_PREFERRED: 1 << 12,
+  SHADOW_AFFECTED: 1 << 13,
+  CULL_MODE_SHIFT: 14,
+  CULL_MODE_MASK: 0xc000,
+} as const;
+
+/** Locked PowerVR2 reverse-Z (`1/w`) depth comparison functions (`0..=7`). */
+export const DC_DEPTH_FUNC = {
+  NEVER: 0,
+  LESS: 1,
+  EQUAL: 2,
+  LEQUAL: 3,
+  GREATER: 4,
+  NOTEQUAL: 5,
+  GEQUAL: 6,
+  ALWAYS: 7,
+} as const;
+
+/** Locked PowerVR2 face culling modes (`0..=3`). */
+export const DC_CULL_MODE = {
+  NONE: 0,
+  SMALL: 1,
+  CULL_CCW: 2,
+  CULL_CW: 3,
+} as const;
+
+/** Locked PowerVR2 fog modes (`0..=3`). */
+export const DC_FOG_MODE = {
+  TABLE: 0,
+  VERTEX: 1,
+  OFF: 2,
+  TABLE2: 3,
+} as const;
+
+/** Locked PowerVR2 texture environment modes (`uv_flags.z`: `0..=3`). */
+export const DC_TEX_ENV_MODE = {
+  DECAL: 0,
+  MODULATE: 1,
+  DECAL_ALPHA: 2,
+  MODULATE_ALPHA: 3,
+} as const;
+
+/** Locked PowerVR2 alpha blending factors (`blend_modes.x/y`: `0..=7`). */
+export const DC_BLEND_FACTOR = {
+  ZERO: 0,
+  ONE: 1,
+  OTHER_COLOR: 2,
+  INV_OTHER_COLOR: 3,
+  SRC_ALPHA: 4,
+  INV_SRC_ALPHA: 5,
+  DST_ALPHA: 6,
+  INV_DST_ALPHA: 7,
+} as const;
+
+/** Locked PowerVR2 modifier volume polygon tags (`offset_color.a` on lists `1` and `3`). */
+export const DC_MV_TAG = {
+  OTHER: 0,
+  FIRST_POLYGON_INCLUDE: 1,
+  LAST_POLYGON_EXCLUDE: 2,
+} as const;
+
+/** Locked PowerVR2 `UploadTexture.flags` (`DC_TEX_FLAG`) bit layout. */
+export const DC_TEX_FLAG = {
+  CLAMP_U: 1 << 0,
+  CLAMP_V: 1 << 1,
+  FLIP_U: 1 << 2,
+  FLIP_V: 1 << 3,
+  BILINEAR: 1 << 4,
+  IGNORE_TEX_ALPHA: 1 << 5,
+  MIPMAPPED: 1 << 6,
+  PVR_FMT_SHIFT: 8,
+  PVR_FMT_MASK: 0x0f00,
+} as const;
+
+/** Locked PowerVR2 Slot 0 `flags_ext[3]` (`display_ctrl`) bit layout. */
+export const DC_DISPLAY_CTRL_FLAG = {
+  VGA: 1 << 0,
+  WIDESCREEN_16_9: 1 << 1,
+  OIT_ENABLED: 1 << 2,
+  MODIFIER_VOLUMES: 1 << 3,
 } as const;
 
 /**
@@ -5038,6 +5152,991 @@ export function executeN64RdpCpuReference(
       rttBinds,
       gpuMs: performance.now() - t0,
       computeLleDispatched: false,
+    },
+  };
+}
+
+// ============================================================================
+// Phase 15: Sega Dreamcast PowerVR2 (`ShaderPipelineId.DcPvr2 = 5`) Helpers
+// ============================================================================
+
+export interface DcPvr2BindFlagsOptions {
+  listType?: 0 | 1 | 2 | 3 | 4;
+  depthWrite?: boolean;
+  depthFunc?: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+  useAlpha?: boolean;
+  textured?: boolean;
+  offsetColor?: boolean;
+  fogMode?: 0 | 1 | 2 | 3;
+  oitPreferred?: boolean;
+  shadowAffected?: boolean;
+  cullMode?: 0 | 1 | 2 | 3;
+}
+
+export function packDcPvr2BindFlags(opts: DcPvr2BindFlagsOptions): number {
+  let flags = (opts.listType ?? DC_LIST_TYPE.OPAQUE) & 7;
+  if (opts.depthWrite ?? true) flags |= DC_PIPELINE_FLAG.DEPTH_WRITE;
+  flags |= ((opts.depthFunc ?? DC_DEPTH_FUNC.GEQUAL) & 7) << DC_PIPELINE_FLAG.DEPTH_FUNC_SHIFT;
+  if (opts.useAlpha) flags |= DC_PIPELINE_FLAG.USE_ALPHA;
+  if (opts.textured) flags |= DC_PIPELINE_FLAG.TEXTURED;
+  if (opts.offsetColor) flags |= DC_PIPELINE_FLAG.OFFSET_COLOR;
+  flags |= ((opts.fogMode ?? DC_FOG_MODE.OFF) & 3) << DC_PIPELINE_FLAG.FOG_MODE_SHIFT;
+  if (opts.oitPreferred) flags |= DC_PIPELINE_FLAG.OIT_PREFERRED;
+  if (opts.shadowAffected) flags |= DC_PIPELINE_FLAG.SHADOW_AFFECTED;
+  flags |= ((opts.cullMode ?? DC_CULL_MODE.NONE) & 3) << DC_PIPELINE_FLAG.CULL_MODE_SHIFT;
+  return flags & 0xffff;
+}
+
+export function unpackDcPvr2BindFlags(flags: number): Required<DcPvr2BindFlagsOptions> {
+  const f = flags & 0xffff;
+  return {
+    listType: ((f & 7) as 0 | 1 | 2 | 3 | 4),
+    depthWrite: (f & DC_PIPELINE_FLAG.DEPTH_WRITE) !== 0,
+    depthFunc: (((f >>> DC_PIPELINE_FLAG.DEPTH_FUNC_SHIFT) & 7) as
+      | 0
+      | 1
+      | 2
+      | 3
+      | 4
+      | 5
+      | 6
+      | 7),
+    useAlpha: (f & DC_PIPELINE_FLAG.USE_ALPHA) !== 0,
+    textured: (f & DC_PIPELINE_FLAG.TEXTURED) !== 0,
+    offsetColor: (f & DC_PIPELINE_FLAG.OFFSET_COLOR) !== 0,
+    fogMode: (((f >>> DC_PIPELINE_FLAG.FOG_MODE_SHIFT) & 3) as 0 | 1 | 2 | 3),
+    oitPreferred: (f & DC_PIPELINE_FLAG.OIT_PREFERRED) !== 0,
+    shadowAffected: (f & DC_PIPELINE_FLAG.SHADOW_AFFECTED) !== 0,
+    cullMode: (((f >>> DC_PIPELINE_FLAG.CULL_MODE_SHIFT) & 3) as 0 | 1 | 2 | 3),
+  };
+}
+
+export function packDcPvr2DisplayCtrl(opts: {
+  vga?: boolean;
+  widescreen16x9?: boolean;
+  oitEnabled?: boolean;
+  modifierVolumes?: boolean;
+}): number {
+  let ctrl = 0;
+  if (opts.vga ?? true) ctrl |= DC_DISPLAY_CTRL_FLAG.VGA;
+  if (opts.widescreen16x9) ctrl |= DC_DISPLAY_CTRL_FLAG.WIDESCREEN_16_9;
+  if (opts.oitEnabled ?? true) ctrl |= DC_DISPLAY_CTRL_FLAG.OIT_ENABLED;
+  if (opts.modifierVolumes ?? true) ctrl |= DC_DISPLAY_CTRL_FLAG.MODIFIER_VOLUMES;
+  return ctrl >>> 0;
+}
+
+export interface DcPvr2UniformSlot0Data {
+  fogColor: [number, number, number, number];
+  fogVertexColor: [number, number, number, number];
+  blendModes: [number, number, number, number]; // [src_blend, dst_blend, src_select, dst_select]
+  pvrParams: [number, number, number, number]; // [fb_w, fb_h, pt_alpha_ref, shadow_scale]
+  fogParams: [number, number, number, number]; // [fog_density, fog_clamp_min, fog_clamp_max, internal_scale]
+  flagsExt: [number, number, number, number]; // [list_flags, tex_flags, palette_fmt, display_ctrl]
+}
+
+export function createDefaultDcPvr2Slot0(
+  internalScale: 1 | 2 | 3 | 4 = 1,
+  fbWidth = DC_PVR2_BASE_WIDTH,
+  fbHeight = DC_PVR2_BASE_HEIGHT,
+): DcPvr2UniformSlot0Data {
+  return {
+    fogColor: [0.05, 0.08, 0.14, 1.0],
+    fogVertexColor: [0.05, 0.08, 0.14, 1.0],
+    blendModes: [DC_BLEND_FACTOR.SRC_ALPHA, DC_BLEND_FACTOR.INV_SRC_ALPHA, 0, 0],
+    pvrParams: [fbWidth, fbHeight, 0.5, 0.5],
+    fogParams: [128.0, 0.0, 1.0, internalScale],
+    flagsExt: [
+      packDcPvr2BindFlags({ listType: DC_LIST_TYPE.OPAQUE, depthWrite: true, depthFunc: DC_DEPTH_FUNC.GEQUAL }),
+      0,
+      0,
+      packDcPvr2DisplayCtrl({ vga: true, widescreen16x9: false, oitEnabled: true, modifierVolumes: true }),
+    ],
+  };
+}
+
+export function packDcPvr2UniformSlot0(
+  slot0: DcPvr2UniformSlot0Data,
+  out = new Uint8Array(DC_PVR2_UNIFORM_SLOT0_BYTES),
+): Uint8Array {
+  const view = new DataView(out.buffer, out.byteOffset, DC_PVR2_UNIFORM_SLOT0_BYTES);
+  const writeF4 = (off: number, v: readonly [number, number, number, number]): void => {
+    view.setFloat32(off, v[0], true);
+    view.setFloat32(off + 4, v[1], true);
+    view.setFloat32(off + 8, v[2], true);
+    view.setFloat32(off + 12, v[3], true);
+  };
+  const writeU4 = (off: number, v: readonly [number, number, number, number]): void => {
+    view.setUint32(off, v[0] >>> 0, true);
+    view.setUint32(off + 4, v[1] >>> 0, true);
+    view.setUint32(off + 8, v[2] >>> 0, true);
+    view.setUint32(off + 12, v[3] >>> 0, true);
+  };
+  writeF4(0, slot0.fogColor);
+  writeF4(16, slot0.fogVertexColor);
+  writeU4(32, slot0.blendModes);
+  writeF4(48, slot0.pvrParams);
+  writeF4(64, slot0.fogParams);
+  writeU4(80, slot0.flagsExt);
+  return out;
+}
+
+export function unpackDcPvr2UniformSlot0(bytes: Uint8Array): DcPvr2UniformSlot0Data {
+  if (bytes.byteLength < DC_PVR2_UNIFORM_SLOT0_BYTES) {
+    return createDefaultDcPvr2Slot0();
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, DC_PVR2_UNIFORM_SLOT0_BYTES);
+  const readF4 = (off: number): [number, number, number, number] => [
+    view.getFloat32(off, true),
+    view.getFloat32(off + 4, true),
+    view.getFloat32(off + 8, true),
+    view.getFloat32(off + 12, true),
+  ];
+  const readU4 = (off: number): [number, number, number, number] => [
+    view.getUint32(off, true),
+    view.getUint32(off + 4, true),
+    view.getUint32(off + 8, true),
+    view.getUint32(off + 12, true),
+  ];
+  return {
+    fogColor: readF4(0),
+    fogVertexColor: readF4(16),
+    blendModes: readU4(32),
+    pvrParams: readF4(48),
+    fogParams: readF4(64),
+    flagsExt: readU4(80),
+  };
+}
+
+/** Creates a default 128-entry PowerVR2 fog table (`idx 0` = farthest = 1.0, `idx 127` = nearest = 0.0). */
+export function createDefaultDcPvr2FogTable(): Float32Array {
+  const table = new Float32Array(DC_PVR2_FOG_TABLE_ENTRIES);
+  for (let i = 0; i < DC_PVR2_FOG_TABLE_ENTRIES; i++) {
+    table[i] = 1.0 - i / (DC_PVR2_FOG_TABLE_ENTRIES - 1);
+  }
+  return table;
+}
+
+export function packDcPvr2FogTable(
+  entries: ArrayLike<number>,
+  out = new Uint8Array(DC_PVR2_UNIFORM_SLOT1_BYTES),
+): Uint8Array {
+  const view = new DataView(out.buffer, out.byteOffset, DC_PVR2_UNIFORM_SLOT1_BYTES);
+  for (let i = 0; i < DC_PVR2_FOG_TABLE_ENTRIES; i++) {
+    const raw = i < entries.length ? Number(entries[i]) : 0.0;
+    view.setFloat32(i * 4, Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0.0, true);
+  }
+  return out;
+}
+
+export function unpackDcPvr2FogTable(bytes: Uint8Array): Float32Array {
+  const table = new Float32Array(DC_PVR2_FOG_TABLE_ENTRIES);
+  if (bytes.byteLength < DC_PVR2_UNIFORM_SLOT1_BYTES) {
+    return createDefaultDcPvr2FogTable();
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, DC_PVR2_UNIFORM_SLOT1_BYTES);
+  for (let i = 0; i < DC_PVR2_FOG_TABLE_ENTRIES; i++) {
+    table[i] = view.getFloat32(i * 4, true);
+  }
+  return table;
+}
+
+/**
+ * Exact PowerVR2 128-entry logarithmic fog table lookup matching `dc_pvr2.wgsl` and `dc_pvr2.glsl`.
+ */
+export function evalDcPvr2TableFog(
+  invW: number,
+  fogTable: ArrayLike<number>,
+  density: number,
+  clampMin = 0.0,
+  clampMax = 1.0,
+): number {
+  const safeDensity = Math.max(density, 1e-6);
+  const val = Math.max(1.0, Math.min(255.9999, invW * safeDensity));
+  const e = Math.max(0, Math.min(7, Math.floor(Math.log2(val))));
+  const mF = (val / Math.pow(2, e) - 1.0) * 16.0;
+  const idx0 = Math.max(0, Math.min(127, e * 16 + Math.floor(mF)));
+  const idx1 = Math.min(127, idx0 + 1);
+  const frac = mF - Math.floor(mF);
+  const t0 = fogTable[idx0] ?? 0;
+  const t1 = fogTable[idx1] ?? t0;
+  const raw = t0 + (t1 - t0) * frac;
+  return Math.max(clampMin, Math.min(clampMax, raw));
+}
+
+/** Maps Dreamcast Virtual RTT `render_target_id` (`1..=8`) cleanly into 0-based pool index (`0..=7`). */
+export function resolveDcRttSlotIndex(rttId: number): number {
+  if (rttId >= 1 && rttId <= DC_VIRTUAL_RTT_POOL_SIZE) {
+    return rttId - 1;
+  }
+  return Math.max(0, rttId % DC_VIRTUAL_RTT_POOL_SIZE);
+}
+
+/**
+ * Probes a `WGP1` `SHADER_DC_PVR2` stream for its active 1x framebuffer dimensions
+ * (checking Slot 0 `pvr_params[0..1]`), defaulting cleanly to `640x480`.
+ */
+export function detectDcDisplayDimensions(
+  bytes: Uint8Array,
+): { readonly width: number; readonly height: number } {
+  for (const cmd of iterateGpuCommands(bytes)) {
+    if (
+      cmd.opcode === GpuCommandOpcode.SetUniforms &&
+      cmd.slot === 0 &&
+      cmd.data.byteLength >= DC_PVR2_UNIFORM_SLOT0_BYTES
+    ) {
+      const s0 = unpackDcPvr2UniformSlot0(cmd.data);
+      const w = Math.round(s0.pvrParams[0]);
+      const h = Math.round(s0.pvrParams[1]);
+      if (
+        w >= DC_PVR2_MIN_WIDTH &&
+        w <= DC_PVR2_MAX_WIDTH &&
+        h >= DC_PVR2_MIN_HEIGHT &&
+        h <= DC_PVR2_MAX_HEIGHT
+      ) {
+        return { width: w, height: h };
+      }
+    }
+  }
+  return { width: DC_PVR2_BASE_WIDTH, height: DC_PVR2_BASE_HEIGHT };
+}
+
+export interface CpuReferenceDcPvr2Result {
+  readonly width: number;
+  readonly height: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
+  readonly internalScale: 1 | 2 | 3 | 4;
+  readonly oitResolved: boolean;
+  readonly modifierVolumesApplied: boolean;
+  readonly pixels: Uint8Array;
+  readonly rttPool: ReadonlyArray<Uint8Array | null>;
+  readonly slot0: DcPvr2UniformSlot0Data;
+  readonly fogTable: Float32Array;
+  readonly metrics: Gpu3dExecutionMetrics;
+}
+
+function dcDepthTestPass(func: number, incomingInvW: number, existingInvW: number): boolean {
+  switch (func & 7) {
+    case DC_DEPTH_FUNC.NEVER:
+      return false;
+    case DC_DEPTH_FUNC.LESS:
+      return incomingInvW < existingInvW;
+    case DC_DEPTH_FUNC.EQUAL:
+      return Math.abs(incomingInvW - existingInvW) <= 1e-6;
+    case DC_DEPTH_FUNC.LEQUAL:
+      return incomingInvW <= existingInvW + 1e-6;
+    case DC_DEPTH_FUNC.GREATER:
+      return incomingInvW > existingInvW;
+    case DC_DEPTH_FUNC.NOTEQUAL:
+      return Math.abs(incomingInvW - existingInvW) > 1e-6;
+    case DC_DEPTH_FUNC.GEQUAL:
+      return incomingInvW >= existingInvW - 1e-6;
+    case DC_DEPTH_FUNC.ALWAYS:
+    default:
+      return true;
+  }
+}
+
+function dcEvalBlendFactor(
+  mode: number,
+  isSrc: boolean,
+  src: readonly [number, number, number, number],
+  dst: readonly [number, number, number, number],
+): [number, number, number, number] {
+  switch (mode & 7) {
+    case DC_BLEND_FACTOR.ZERO:
+      return [0, 0, 0, 0];
+    case DC_BLEND_FACTOR.ONE:
+      return [1, 1, 1, 1];
+    case DC_BLEND_FACTOR.OTHER_COLOR: {
+      const o = isSrc ? dst : src;
+      return [o[0], o[1], o[2], o[3]];
+    }
+    case DC_BLEND_FACTOR.INV_OTHER_COLOR: {
+      const o = isSrc ? dst : src;
+      return [1 - o[0], 1 - o[1], 1 - o[2], 1 - o[3]];
+    }
+    case DC_BLEND_FACTOR.SRC_ALPHA:
+      return [src[3], src[3], src[3], src[3]];
+    case DC_BLEND_FACTOR.INV_SRC_ALPHA:
+      return [1 - src[3], 1 - src[3], 1 - src[3], 1 - src[3]];
+    case DC_BLEND_FACTOR.DST_ALPHA:
+      return [dst[3], dst[3], dst[3], dst[3]];
+    case DC_BLEND_FACTOR.INV_DST_ALPHA:
+    default:
+      return [1 - dst[3], 1 - dst[3], 1 - dst[3], 1 - dst[3]];
+  }
+}
+
+function dcWrapUvAxisCpu(coord: number, clampEn: boolean, flipEn: boolean): number {
+  if (clampEn) {
+    return Math.max(0, Math.min(1, coord));
+  }
+  const f = Math.floor(coord);
+  const frac = coord - f;
+  if (flipEn && (f & 1) !== 0) {
+    return 1 - frac;
+  }
+  return frac;
+}
+
+/**
+ * Deterministic CPU reference rasterizer for `SHADER_DC_PVR2` (`ShaderPipelineId.DcPvr2 = 5`):
+ * - Supports full WebGPU-equivalent per-pixel OIT back-to-front depth-sorted translucency
+ *   (`allowOit = true`) AND submission-order WebGL2 approximate fallback (`allowOit = false`)
+ * - 2-Volume Modifier Volume shadow darkening (`list_type 1/3`, `FirstPolygonInclude` /
+ *   `LastPolygonExclude` / parity, `shadow_affected` bit 13, `shadow_scale`)
+ * - Reverse-Z (`1/w`) depth functions `0..7` (`clear_depth = 0.0`, default `GEQUAL`)
+ * - Punch-through alpha test (`list_type = 4`), `tex_env_mode 0..3`, `DC_TEX_FLAG`
+ *   (`CLAMP/FLIP/BILINEAR/IGNORE_TEX_ALPHA`), `offset_color.rgb`, 128-entry hardware fog table
+ *   & vertex fog, `1x-4x` internal scaling, and 8 Virtual RTTs.
+ */
+export function executeDcPvr2CpuReference(
+  cmdBytes: Uint8Array,
+  internalScale: 1 | 2 | 3 | 4 = 1,
+  allowOit = true,
+): CpuReferenceDcPvr2Result {
+  const t0 = performance.now();
+  const scale = (Math.max(1, Math.min(4, internalScale | 0)) as 1 | 2 | 3 | 4);
+  const disp = detectDcDisplayDimensions(cmdBytes);
+  const width = disp.width * scale;
+  const height = disp.height * scale;
+  const pixelCount = width * height;
+
+  const pixels = new Uint8Array(pixelCount * 4);
+  const depthBuf = new Float32Array(pixelCount); // Reverse-Z 1/w cleared to 0.0
+  const mvMask = new Uint8Array(pixelCount); // bit0=vol0, bit1=vol1, bit2=exclude, bit3=opaqueShadowAffected
+
+  interface DcOitFrag {
+    r: number;
+    g: number;
+    b: number;
+    a: number;
+    invW: number;
+    srcMode: number;
+    dstMode: number;
+    shadowAffected: boolean;
+  }
+  const oitBuckets = new Map<number, DcOitFrag[]>();
+
+  const rttPool: Array<Uint8Array | null> = new Array(DC_VIRTUAL_RTT_POOL_SIZE).fill(null);
+  const texCache = new TextureHashCache<{
+    width: number;
+    height: number;
+    texFlags: number;
+    rgba: Uint8Array;
+  }>(512);
+
+  let slot0 = createDefaultDcPvr2Slot0(scale, disp.width, disp.height);
+  let fogTable = createDefaultDcPvr2FogTable();
+  let activePipelineFlags = slot0.flagsExt[0];
+  let activeTex: { width: number; height: number; texFlags: number; rgba: Uint8Array } | null =
+    null;
+  let verticesF32 = new Float32Array(0);
+  let vertexStrideFloats = 16;
+  let indicesU16: Uint16Array | null = null;
+  let indicesU32: Uint32Array | null = null;
+  let viewport = { x: 0, y: 0, width, height };
+  let scissor = { x: 0, y: 0, width, height };
+  let activeRenderTargetId = 0;
+  let activeTargetPixels: Uint8Array = pixels;
+
+  let commandCount = 0;
+  let passCount = 0;
+  let drawCalls = 0;
+  let trianglesSubmitted = 0;
+  let texturesUploaded = 0;
+  let textureCacheHits = 0;
+  let rttCaptures = 0;
+  let rttBinds = 0;
+  let oitAccumulated = false;
+  let oitResolved = false;
+  let modvolDrawn = false;
+  let modifierVolumesApplied = false;
+
+  const ensureRttBuffer = (rttIdx: number): Uint8Array => {
+    let buf = rttPool[rttIdx];
+    if (!buf) {
+      buf = new Uint8Array(pixelCount * 4);
+      rttPool[rttIdx] = buf;
+    }
+    return buf;
+  };
+
+  const sampleTex = (
+    tex: { width: number; height: number; texFlags: number; rgba: Uint8Array },
+    u: number,
+    v: number,
+    texFlags: number,
+  ): [number, number, number, number] => {
+    const clampU = (texFlags & DC_TEX_FLAG.CLAMP_U) !== 0;
+    const clampV = (texFlags & DC_TEX_FLAG.CLAMP_V) !== 0;
+    const flipU = (texFlags & DC_TEX_FLAG.FLIP_U) !== 0;
+    const flipV = (texFlags & DC_TEX_FLAG.FLIP_V) !== 0;
+    const bilinear = (texFlags & DC_TEX_FLAG.BILINEAR) !== 0;
+    const ignoreAlpha = (texFlags & DC_TEX_FLAG.IGNORE_TEX_ALPHA) !== 0;
+    const su = dcWrapUvAxisCpu(u, clampU, flipU);
+    const sv = dcWrapUvAxisCpu(v, clampV, flipV);
+
+    const readPx = (tx: number, ty: number): [number, number, number, number] => {
+      const cx = Math.max(0, Math.min(tex.width - 1, tx));
+      const cy = Math.max(0, Math.min(tex.height - 1, ty));
+      const off = (cy * tex.width + cx) * 4;
+      return [
+        (tex.rgba[off] ?? 255) / 255,
+        (tex.rgba[off + 1] ?? 255) / 255,
+        (tex.rgba[off + 2] ?? 255) / 255,
+        ignoreAlpha ? 1.0 : (tex.rgba[off + 3] ?? 255) / 255,
+      ];
+    };
+
+    if (!bilinear || (tex.width === 1 && tex.height === 1)) {
+      const tx = Math.min(tex.width - 1, Math.floor(su * tex.width));
+      const ty = Math.min(tex.height - 1, Math.floor(sv * tex.height));
+      return readPx(tx, ty);
+    }
+
+    const fx = su * tex.width - 0.5;
+    const fy = sv * tex.height - 0.5;
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const txFrac = fx - x0;
+    const tyFrac = fy - y0;
+    const wrapIdx = (idx: number, size: number, cl: boolean): number => {
+      if (cl) return Math.max(0, Math.min(size - 1, idx));
+      return ((idx % size) + size) % size;
+    };
+    const c00 = readPx(wrapIdx(x0, tex.width, clampU), wrapIdx(y0, tex.height, clampV));
+    const c10 = readPx(wrapIdx(x0 + 1, tex.width, clampU), wrapIdx(y0, tex.height, clampV));
+    const c01 = readPx(wrapIdx(x0, tex.width, clampU), wrapIdx(y0 + 1, tex.height, clampV));
+    const c11 = readPx(wrapIdx(x0 + 1, tex.width, clampU), wrapIdx(y0 + 1, tex.height, clampV));
+    const out: [number, number, number, number] = [0, 0, 0, 0];
+    for (let ch = 0; ch < 4; ch++) {
+      const top = c00[ch]! + (c10[ch]! - c00[ch]!) * txFrac;
+      const bot = c01[ch]! + (c11[ch]! - c01[ch]!) * txFrac;
+      out[ch] = top + (bot - top) * tyFrac;
+    }
+    return out;
+  };
+
+  const resolveOitAndShadows = (targetBuf: Uint8Array): void => {
+    const modvolOn = (slot0.flagsExt[3] & DC_DISPLAY_CTRL_FLAG.MODIFIER_VOLUMES) !== 0;
+    const shadowScale = Math.max(0, Math.min(1, slot0.pvrParams[3]));
+
+    if (modvolOn && modvolDrawn) {
+      for (let pidx = 0; pidx < pixelCount; pidx++) {
+        const mask = mvMask[pidx]!;
+        const inShadow = (mask & 3) !== 0 && (mask & 4) === 0;
+        const opaqueAffected = (mask & 8) !== 0;
+        if (inShadow && opaqueAffected) {
+          const off = pidx * 4;
+          targetBuf[off] = Math.round(targetBuf[off]! * shadowScale);
+          targetBuf[off + 1] = Math.round(targetBuf[off + 1]! * shadowScale);
+          targetBuf[off + 2] = Math.round(targetBuf[off + 2]! * shadowScale);
+          modifierVolumesApplied = true;
+        }
+      }
+    }
+
+    if (oitBuckets.size > 0) {
+      for (const [pidx, frags] of oitBuckets.entries()) {
+        // Sort ascending by invW: smaller invW = farther (drawn first), larger invW = nearer (drawn last)
+        frags.sort((a, b) => a.invW - b.invW);
+        const mask = mvMask[pidx]!;
+        const inShadow = modvolOn && (mask & 3) !== 0 && (mask & 4) === 0;
+        const off = pidx * 4;
+        let dst: [number, number, number, number] = [
+          targetBuf[off]! / 255,
+          targetBuf[off + 1]! / 255,
+          targetBuf[off + 2]! / 255,
+          targetBuf[off + 3]! / 255,
+        ];
+        for (const f of frags) {
+          let sr = f.r;
+          let sg = f.g;
+          let sb = f.b;
+          if (inShadow && f.shadowAffected) {
+            sr *= shadowScale;
+            sg *= shadowScale;
+            sb *= shadowScale;
+            modifierVolumesApplied = true;
+          }
+          const src: [number, number, number, number] = [sr, sg, sb, f.a];
+          const sf = dcEvalBlendFactor(f.srcMode, true, src, dst);
+          const df = dcEvalBlendFactor(f.dstMode, false, src, dst);
+          dst = [
+            Math.max(0, Math.min(1, src[0] * sf[0] + dst[0] * df[0])),
+            Math.max(0, Math.min(1, src[1] * sf[1] + dst[1] * df[1])),
+            Math.max(0, Math.min(1, src[2] * sf[2] + dst[2] * df[2])),
+            Math.max(0, Math.min(1, src[3] * sf[3] + dst[3] * df[3])),
+          ];
+        }
+        targetBuf[off] = Math.round(dst[0] * 255);
+        targetBuf[off + 1] = Math.round(dst[1] * 255);
+        targetBuf[off + 2] = Math.round(dst[2] * 255);
+        targetBuf[off + 3] = Math.round(dst[3] * 255);
+      }
+      oitResolved = true;
+    }
+
+    oitBuckets.clear();
+    mvMask.fill(0);
+    oitAccumulated = false;
+    modvolDrawn = false;
+  };
+
+  const rasterizeTri = (i0: number, i1: number, i2: number): void => {
+    const readV = (idx: number) => {
+      const base = idx * vertexStrideFloats;
+      if (base + 15 >= verticesF32.length) return null;
+      const ndcX = verticesF32[base]!;
+      const ndcY = verticesF32[base + 1]!;
+      const invW = Math.max(0, Math.min(1, verticesF32[base + 2]!));
+      const perspInvW = Math.max(1e-6, verticesF32[base + 3]!);
+      return {
+        sx: viewport.x + (ndcX * 0.5 + 0.5) * viewport.width,
+        sy: viewport.y + (0.5 - ndcY * 0.5) * viewport.height,
+        invW,
+        perspInvW,
+        r: verticesF32[base + 4]!,
+        g: verticesF32[base + 5]!,
+        b: verticesF32[base + 6]!,
+        a: verticesF32[base + 7]!,
+        or: verticesF32[base + 8]!,
+        og: verticesF32[base + 9]!,
+        ob: verticesF32[base + 10]!,
+        oa: verticesF32[base + 11]!,
+        u: verticesF32[base + 12]!,
+        v: verticesF32[base + 13]!,
+        texEnv: verticesF32[base + 14]!,
+        ptAlphaRef: verticesF32[base + 15]!,
+      };
+    };
+
+    const v0 = readV(i0);
+    const v1 = readV(i1);
+    const v2 = readV(i2);
+    if (!v0 || !v1 || !v2) return;
+
+    const area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+    if (Math.abs(area) < 1e-5) return;
+
+    const listFlags = slot0.flagsExt[0] >>> 0;
+    const texFlags = (slot0.flagsExt[1] | (activeTex?.texFlags ?? 0)) >>> 0;
+    const displayCtrl = slot0.flagsExt[3] >>> 0;
+    const listType = listFlags & 7;
+    const depthWrite = (listFlags & DC_PIPELINE_FLAG.DEPTH_WRITE) !== 0;
+    const depthFunc = (listFlags >>> DC_PIPELINE_FLAG.DEPTH_FUNC_SHIFT) & 7;
+    const useAlpha = (listFlags & DC_PIPELINE_FLAG.USE_ALPHA) !== 0;
+    const textured = (listFlags & DC_PIPELINE_FLAG.TEXTURED) !== 0;
+    const offsetEn = (listFlags & DC_PIPELINE_FLAG.OFFSET_COLOR) !== 0;
+    const fogMode = (listFlags >>> DC_PIPELINE_FLAG.FOG_MODE_SHIFT) & 3;
+    const oitPreferred = (listFlags & DC_PIPELINE_FLAG.OIT_PREFERRED) !== 0;
+    const shadowAffected = (listFlags & DC_PIPELINE_FLAG.SHADOW_AFFECTED) !== 0;
+    const cullMode = (listFlags >>> DC_PIPELINE_FLAG.CULL_MODE_SHIFT) & 3;
+
+    // Screen-space Y grows downward: area > 0 corresponds to CW winding, area < 0 to CCW winding
+    if (cullMode === DC_CULL_MODE.CULL_CCW && area < 0) return;
+    if (cullMode === DC_CULL_MODE.CULL_CW && area > 0) return;
+
+    const isModVol = listType === DC_LIST_TYPE.OPAQUE_MV || listType === DC_LIST_TYPE.TRANSLUCENT_MV;
+    const isTranslucent = listType === DC_LIST_TYPE.TRANSLUCENT;
+    const isPunchThrough = listType === DC_LIST_TYPE.PUNCH_THROUGH;
+    const useOit =
+      allowOit &&
+      isTranslucent &&
+      oitPreferred &&
+      (displayCtrl & DC_DISPLAY_CTRL_FLAG.OIT_ENABLED) !== 0;
+    const modvolOn = (displayCtrl & DC_DISPLAY_CTRL_FLAG.MODIFIER_VOLUMES) !== 0;
+    if (isModVol && !modvolOn) return;
+
+    const invArea = 1 / area;
+    const minX = Math.max(scissor.x, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
+    const maxX = Math.min(scissor.x + scissor.width - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
+    const minY = Math.max(scissor.y, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
+    const maxY = Math.min(scissor.y + scissor.height - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+
+    for (let py = minY; py <= maxY; py++) {
+      if (py < 0 || py >= height) continue;
+      for (let px = minX; px <= maxX; px++) {
+        if (px < 0 || px >= width) continue;
+        const cx = px + 0.5;
+        const cy = py + 0.5;
+        const b0 = ((v1.sx - cx) * (v2.sy - cy) - (v2.sx - cx) * (v1.sy - cy)) * invArea;
+        const b1 = ((v2.sx - cx) * (v0.sy - cy) - (v0.sx - cx) * (v2.sy - cy)) * invArea;
+        const b2 = 1 - b0 - b1;
+        if (b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4) continue;
+
+        // Perspective-correct interpolation using invW = 1/w_clip
+        const iw = b0 * v0.perspInvW + b1 * v1.perspInvW + b2 * v2.perspInvW;
+        const w0 = iw > 1e-7 ? (b0 * v0.perspInvW) / iw : b0;
+        const w1 = iw > 1e-7 ? (b1 * v1.perspInvW) / iw : b1;
+        const w2 = iw > 1e-7 ? (b2 * v2.perspInvW) / iw : b2;
+        const fragInvW = Math.max(0, Math.min(1, b0 * v0.invW + b1 * v1.invW + b2 * v2.invW));
+        const pidx = py * width + px;
+
+        if (!dcDepthTestPass(depthFunc, fragInvW, depthBuf[pidx]!)) continue;
+
+        if (isModVol) {
+          modvolDrawn = true;
+          const volBit = listType === DC_LIST_TYPE.TRANSLUCENT_MV ? 2 : 1;
+          const mvTag = w0 * v0.oa + w1 * v1.oa + w2 * v2.oa;
+          if (mvTag >= 1.5) {
+            mvMask[pidx] = (mvMask[pidx]! | 4) & 0xff;
+          } else if (mvTag >= 0.5) {
+            mvMask[pidx] = (mvMask[pidx]! | volBit) & 0xff;
+          } else {
+            mvMask[pidx] = (mvMask[pidx]! ^ volBit) & 0xff;
+          }
+          continue;
+        }
+
+        const baseR = w0 * v0.r + w1 * v1.r + w2 * v2.r;
+        const baseG = w0 * v0.g + w1 * v1.g + w2 * v2.g;
+        const baseB = w0 * v0.b + w1 * v1.b + w2 * v2.b;
+        const baseA = useAlpha ? w0 * v0.a + w1 * v1.a + w2 * v2.a : 1.0;
+
+        let r = baseR;
+        let g = baseG;
+        let b = baseB;
+        let a = baseA;
+
+        if (textured) {
+          const u = w0 * v0.u + w1 * v1.u + w2 * v2.u;
+          const v = w0 * v0.v + w1 * v1.v + w2 * v2.v;
+          const tex: [number, number, number, number] = activeTex
+            ? sampleTex(activeTex, u, v, texFlags)
+            : [1, 1, 1, 1];
+          const envMode = Math.max(0, Math.floor(w0 * v0.texEnv + w1 * v1.texEnv + w2 * v2.texEnv + 0.5)) & 3;
+          if (envMode === DC_TEX_ENV_MODE.DECAL) {
+            r = tex[0];
+            g = tex[1];
+            b = tex[2];
+            a = tex[3];
+          } else if (envMode === DC_TEX_ENV_MODE.MODULATE) {
+            r = tex[0] * baseR;
+            g = tex[1] * baseG;
+            b = tex[2] * baseB;
+            a = tex[3];
+          } else if (envMode === DC_TEX_ENV_MODE.DECAL_ALPHA) {
+            const ta = tex[3];
+            r = baseR * (1 - ta) + tex[0] * ta;
+            g = baseG * (1 - ta) + tex[1] * ta;
+            b = baseB * (1 - ta) + tex[2] * ta;
+            a = baseA;
+          } else {
+            r = tex[0] * baseR;
+            g = tex[1] * baseG;
+            b = tex[2] * baseB;
+            a = tex[3] * baseA;
+          }
+        }
+
+        if (offsetEn) {
+          r = Math.min(1, r + (w0 * v0.or + w1 * v1.or + w2 * v2.or));
+          g = Math.min(1, g + (w0 * v0.og + w1 * v1.og + w2 * v2.og));
+          b = Math.min(1, b + (w0 * v0.ob + w1 * v1.ob + w2 * v2.ob));
+        }
+
+        if (fogMode === DC_FOG_MODE.TABLE || fogMode === DC_FOG_MODE.TABLE2) {
+          const fogA = evalDcPvr2TableFog(
+            fragInvW,
+            fogTable,
+            slot0.fogParams[0],
+            slot0.fogParams[1],
+            slot0.fogParams[2],
+          );
+          r = r * (1 - fogA) + slot0.fogColor[0] * fogA;
+          g = g * (1 - fogA) + slot0.fogColor[1] * fogA;
+          b = b * (1 - fogA) + slot0.fogColor[2] * fogA;
+          if (fogMode === DC_FOG_MODE.TABLE2) {
+            a = fogA;
+          }
+        } else if (fogMode === DC_FOG_MODE.VERTEX) {
+          const rawFog = w0 * v0.oa + w1 * v1.oa + w2 * v2.oa;
+          const fogA = Math.max(slot0.fogParams[1], Math.min(slot0.fogParams[2], rawFog));
+          r = r * (1 - fogA) + slot0.fogVertexColor[0] * fogA;
+          g = g * (1 - fogA) + slot0.fogVertexColor[1] * fogA;
+          b = b * (1 - fogA) + slot0.fogVertexColor[2] * fogA;
+        }
+
+        r = Math.max(0, Math.min(1, r));
+        g = Math.max(0, Math.min(1, g));
+        b = Math.max(0, Math.min(1, b));
+        a = Math.max(0, Math.min(1, a));
+
+        if (isPunchThrough) {
+          const vPt = w0 * v0.ptAlphaRef + w1 * v1.ptAlphaRef + w2 * v2.ptAlphaRef;
+          const ptRef = vPt > 0 ? vPt : slot0.pvrParams[2];
+          if (a < ptRef) continue;
+        }
+
+        if (useOit) {
+          oitAccumulated = true;
+          let list = oitBuckets.get(pidx);
+          if (!list) {
+            list = [];
+            oitBuckets.set(pidx, list);
+          }
+          if (list.length < 16) {
+            list.push({
+              r,
+              g,
+              b,
+              a,
+              invW: fragInvW,
+              srcMode: slot0.blendModes[0] & 7,
+              dstMode: slot0.blendModes[1] & 7,
+              shadowAffected,
+            });
+          }
+          continue;
+        }
+
+        const off = pidx * 4;
+        if (isTranslucent) {
+          const dst: [number, number, number, number] = [
+            activeTargetPixels[off]! / 255,
+            activeTargetPixels[off + 1]! / 255,
+            activeTargetPixels[off + 2]! / 255,
+            activeTargetPixels[off + 3]! / 255,
+          ];
+          const src: [number, number, number, number] = [r, g, b, a];
+          const sf = dcEvalBlendFactor(slot0.blendModes[0] & 7, true, src, dst);
+          const df = dcEvalBlendFactor(slot0.blendModes[1] & 7, false, src, dst);
+          activeTargetPixels[off] = Math.round(Math.max(0, Math.min(1, src[0] * sf[0] + dst[0] * df[0])) * 255);
+          activeTargetPixels[off + 1] = Math.round(Math.max(0, Math.min(1, src[1] * sf[1] + dst[1] * df[1])) * 255);
+          activeTargetPixels[off + 2] = Math.round(Math.max(0, Math.min(1, src[2] * sf[2] + dst[2] * df[2])) * 255);
+          activeTargetPixels[off + 3] = Math.round(Math.max(0, Math.min(1, src[3] * sf[3] + dst[3] * df[3])) * 255);
+          if (depthWrite) depthBuf[pidx] = fragInvW;
+        } else {
+          activeTargetPixels[off] = Math.round(r * 255);
+          activeTargetPixels[off + 1] = Math.round(g * 255);
+          activeTargetPixels[off + 2] = Math.round(b * 255);
+          activeTargetPixels[off + 3] = Math.round(a * 255);
+          if (depthWrite) depthBuf[pidx] = fragInvW;
+          if (shadowAffected) {
+            mvMask[pidx] = (mvMask[pidx]! | 8) & 0xff;
+          } else {
+            mvMask[pidx] = (mvMask[pidx]! & ~8) & 0xff;
+          }
+        }
+      }
+    }
+  };
+
+  for (const cmd of iterateGpuCommands(cmdBytes)) {
+    commandCount++;
+    switch (cmd.opcode) {
+      case GpuCommandOpcode.BeginPass: {
+        if (oitAccumulated || modvolDrawn) {
+          resolveOitAndShadows(activeTargetPixels);
+        }
+        passCount++;
+        activeRenderTargetId = cmd.renderTargetId;
+        activeTargetPixels =
+          cmd.renderTargetId >= 1 && cmd.renderTargetId <= DC_VIRTUAL_RTT_POOL_SIZE
+            ? ensureRttBuffer(cmd.renderTargetId - 1)
+            : pixels;
+        if ((cmd.clearFlags & 1) !== 0) {
+          const r = cmd.clearRgba & 0xff;
+          const g = (cmd.clearRgba >>> 8) & 0xff;
+          const b = (cmd.clearRgba >>> 16) & 0xff;
+          const a = (cmd.clearRgba >>> 24) & 0xff;
+          for (let i = 0; i < activeTargetPixels.length; i += 4) {
+            activeTargetPixels[i] = r;
+            activeTargetPixels[i + 1] = g;
+            activeTargetPixels[i + 2] = b;
+            activeTargetPixels[i + 3] = a;
+          }
+          mvMask.fill(0);
+          oitBuckets.clear();
+        }
+        if ((cmd.clearFlags & 2) !== 0) {
+          depthBuf.fill(cmd.clearDepth);
+        }
+        break;
+      }
+      case GpuCommandOpcode.EndPass: {
+        if (oitAccumulated || modvolDrawn) {
+          resolveOitAndShadows(activeTargetPixels);
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindPipeline: {
+        activePipelineFlags = cmd.flags & 0xffff;
+        slot0.flagsExt[0] = activePipelineFlags;
+        break;
+      }
+      case GpuCommandOpcode.SetViewport:
+        viewport = {
+          x: Math.round(cmd.x * scale),
+          y: Math.round(cmd.y * scale),
+          width: Math.max(1, Math.round(cmd.width * scale)),
+          height: Math.max(1, Math.round(cmd.height * scale)),
+        };
+        break;
+      case GpuCommandOpcode.SetScissor:
+        scissor = {
+          x: Math.round(cmd.x * scale),
+          y: Math.round(cmd.y * scale),
+          width: Math.round(cmd.width * scale),
+          height: Math.round(cmd.height * scale),
+        };
+        break;
+      case GpuCommandOpcode.UploadTexture: {
+        const existing = texCache.get(cmd.contentHash);
+        if (existing) {
+          textureCacheHits++;
+        } else {
+          texturesUploaded++;
+          texCache.set(cmd.contentHash, {
+            width: Math.max(1, cmd.width),
+            height: Math.max(1, cmd.height),
+            texFlags: cmd.texFlags,
+            rgba: new Uint8Array(cmd.data),
+          });
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindTexture:
+        activeTex = texCache.get(cmd.contentHash) ?? null;
+        break;
+      case GpuCommandOpcode.SetUniforms:
+        if (cmd.slot === 0 && cmd.data.byteLength >= DC_PVR2_UNIFORM_SLOT0_BYTES) {
+          slot0 = unpackDcPvr2UniformSlot0(cmd.data);
+          slot0.fogParams[3] = scale;
+          if (slot0.flagsExt[0] === 0 && activePipelineFlags !== 0) {
+            slot0.flagsExt[0] = activePipelineFlags;
+          } else {
+            activePipelineFlags = slot0.flagsExt[0] & 0xffff;
+          }
+        } else if (cmd.slot === 1 && cmd.data.byteLength >= DC_PVR2_UNIFORM_SLOT1_BYTES) {
+          fogTable = unpackDcPvr2FogTable(cmd.data);
+        }
+        break;
+      case GpuCommandOpcode.UploadVertices: {
+        vertexStrideFloats = Math.max(16, Math.floor(cmd.strideBytes / 4));
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        verticesF32 = new Float32Array(aligned.buffer, 0, Math.floor(aligned.byteLength / 4));
+        break;
+      }
+      case GpuCommandOpcode.UploadIndices: {
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        if (cmd.indexFormat === GpuIndexFormat.Uint32) {
+          indicesU32 = new Uint32Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU16 = null;
+        } else {
+          indicesU16 = new Uint16Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU32 = null;
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawArrays: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i += 3) {
+            rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i++) {
+            if ((i & 1) === 0) {
+              rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+            } else {
+              rasterizeTri(cmd.firstVertex + i + 1, cmd.firstVertex + i, cmd.firstVertex + i + 2);
+            }
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawIndexed: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
+        const getIdx = (pos: number): number =>
+          (indicesU32 ? (indicesU32[pos] ?? 0) : (indicesU16?.[pos] ?? 0)) + cmd.baseVertex;
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.indexCount; i += 3) {
+            rasterizeTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.indexCount; i++) {
+            const a = getIdx(cmd.firstIndex + i);
+            const b = getIdx(cmd.firstIndex + i + 1);
+            const c = getIdx(cmd.firstIndex + i + 2);
+            if ((i & 1) === 0) rasterizeTri(a, b, c);
+            else rasterizeTri(b, a, c);
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.CaptureVirtualRtt: {
+        if (oitAccumulated || modvolDrawn) {
+          resolveOitAndShadows(activeTargetPixels);
+        }
+        rttCaptures++;
+        const rttIdx = resolveDcRttSlotIndex(cmd.rttId);
+        const srcBuf =
+          activeRenderTargetId >= 1 && activeRenderTargetId <= DC_VIRTUAL_RTT_POOL_SIZE
+            ? ensureRttBuffer(activeRenderTargetId - 1)
+            : pixels;
+        const dstBuf = ensureRttBuffer(rttIdx);
+        if (dstBuf !== srcBuf) dstBuf.set(srcBuf);
+        break;
+      }
+      case GpuCommandOpcode.BindVirtualRtt: {
+        rttBinds++;
+        const rttIdx = resolveDcRttSlotIndex(cmd.rttId);
+        const captured = rttPool[rttIdx];
+        if (captured) {
+          activeTex = { width, height, texFlags: 0, rgba: captured };
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  if (oitAccumulated || modvolDrawn) {
+    resolveOitAndShadows(activeTargetPixels);
+  }
+
+  return {
+    width,
+    height,
+    displayWidth: disp.width,
+    displayHeight: disp.height,
+    internalScale: scale,
+    oitResolved,
+    modifierVolumesApplied,
+    pixels,
+    rttPool,
+    slot0,
+    fogTable,
+    metrics: {
+      backend: allowOit ? "webgpu" : "webgl2",
+      internalScale: scale,
+      targetWidth: width,
+      targetHeight: height,
+      commandCount,
+      passCount,
+      drawCalls,
+      trianglesSubmitted,
+      texturesUploaded,
+      textureCacheHits,
+      textureCacheSize: texCache.size,
+      rttCaptures,
+      rttBinds,
+      gpuMs: performance.now() - t0,
+      oitResolved,
+      modifierVolumesApplied,
     },
   };
 }

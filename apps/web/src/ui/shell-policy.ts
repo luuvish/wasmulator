@@ -3,6 +3,8 @@
 // kept free of browser/Vite-only imports so Node unit tests exercise them directly.
 
 import {
+  DEFAULT_DC_RUNTIME_CONFIG,
+  DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_RUNTIME_CONFIG,
   DEFAULT_MD_RUNTIME_CONFIG,
@@ -40,6 +42,13 @@ import {
   X68K_MEDIA_SLOT,
   X68K_RAM_MAX_MB,
   X68K_RAM_MIN_MB,
+  type Dc3dScale,
+  type DcCableKind,
+  type DcMaplePorts,
+  type DcMapleSlotKind,
+  type DcRegion,
+  type DcRuntimeConfig,
+  type DcVideoOptions,
   type DisplayDescriptor,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
@@ -90,12 +99,22 @@ import {
 } from "../abi/types.js";
 import { cloneGbDmgPalette, describeSecondaryDisplay } from "../renderer/calibration.js";
 import {
+  DC_HLE_BIOS_BADGE,
+  formatDcFirmwareStatus,
   formatPc98FirmwareStatus,
   PC98_HLE_DEFAULT_BADGE,
+  type DcFirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
 } from "./firmware-registry.js";
 
-export { formatPc98FirmwareStatus, PC98_HLE_DEFAULT_BADGE, type Pc98FirmwareStatusSummary };
+export {
+  DC_HLE_BIOS_BADGE,
+  formatDcFirmwareStatus,
+  formatPc98FirmwareStatus,
+  PC98_HLE_DEFAULT_BADGE,
+  type DcFirmwareStatusSummary,
+  type Pc98FirmwareStatusSummary,
+};
 
 export const MSX_EXPANSION_AUDIO_STORAGE_KEY = "msx-expansion-audio";
 export const SNES_CONFIG_STORAGE_KEY = "snes-config";
@@ -457,6 +476,108 @@ export function buildN64ServerConfigPayload(config: N64RuntimeConfig): Record<st
     viGamma: Boolean(config.videoOptions.viGamma),
     widescreen16x9: Boolean(config.videoOptions.widescreen16x9),
     controllerPaks: [...config.controllerPaks],
+    internalScale: config.videoOptions.internalScale,
+  };
+}
+
+export const DC_CONFIG_STORAGE_KEY = "dc-config";
+
+export function resolveDcRuntimeConfig(
+  persisted: Partial<DcRuntimeConfig> | null | undefined,
+): DcRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      ...DEFAULT_DC_RUNTIME_CONFIG,
+      maplePorts: [...DEFAULT_DC_RUNTIME_CONFIG.maplePorts] as DcMaplePorts,
+      videoOptions: { ...DEFAULT_DC_VIDEO_OPTIONS },
+    };
+  }
+  const region: DcRegion =
+    persisted.region === "ntsc-u" || persisted.region === "ntsc-j" || persisted.region === "pal"
+      ? persisted.region
+      : "auto";
+  const cable: DcCableKind =
+    persisted.cable === "rgb" || persisted.cable === "composite" ? persisted.cable : "vga";
+  const normSlot = (s: unknown): DcMapleSlotKind =>
+    s === "vmu-only" || s === "rumble-only" || s === "none" ? s : "vmu-rumble";
+  const rawPorts = Array.isArray(persisted.maplePorts) ? persisted.maplePorts : [];
+  const maplePorts: DcMaplePorts = [
+    normSlot(rawPorts[0]),
+    normSlot(rawPorts[1]),
+    normSlot(rawPorts[2]),
+    normSlot(rawPorts[3]),
+  ];
+  const rawScale = persisted.videoOptions?.internalScale;
+  const internalScale: Dc3dScale =
+    rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+  return {
+    region,
+    cable,
+    maplePorts,
+    videoOptions: {
+      internalScale,
+      oitEnabled:
+        typeof persisted.videoOptions?.oitEnabled === "boolean"
+          ? persisted.videoOptions.oitEnabled
+          : DEFAULT_DC_VIDEO_OPTIONS.oitEnabled,
+      modifierVolumes:
+        typeof persisted.videoOptions?.modifierVolumes === "boolean"
+          ? persisted.videoOptions.modifierVolumes
+          : DEFAULT_DC_VIDEO_OPTIONS.modifierVolumes,
+      widescreen16x9:
+        typeof persisted.videoOptions?.widescreen16x9 === "boolean"
+          ? persisted.videoOptions.widescreen16x9
+          : DEFAULT_DC_VIDEO_OPTIONS.widescreen16x9,
+      showVmuLcd:
+        typeof persisted.videoOptions?.showVmuLcd === "boolean"
+          ? persisted.videoOptions.showVmuLcd
+          : DEFAULT_DC_VIDEO_OPTIONS.showVmuLcd,
+    },
+  };
+}
+
+export function dcVmuFilename(portIndex: number): string {
+  const clamped = Math.max(0, Math.min(3, Math.trunc(portIndex)));
+  const portLetter = ["a", "b", "c", "d"][clamped] ?? "a";
+  return `dc-vmu-${portLetter}1.vmu`;
+}
+
+/**
+ * Locked Local Native Server `set_config` JSON payload keys for Sega Dreamcast runtime controls,
+ * matching `crates/host/server/src/session.rs::op_set_config`.
+ */
+export interface DcServerConfigPatch {
+  readonly dcRegion?: DcRegion;
+  readonly dcCable?: DcCableKind;
+  readonly dcOitEnabled?: boolean;
+  readonly dcModifierVolumes?: boolean;
+  readonly dcWidescreen16x9?: boolean;
+  readonly dcShowVmuLcd?: boolean;
+  readonly dcMaplePorts?: DcMaplePorts;
+  readonly internalScale?: Dc3dScale;
+}
+
+export function buildDcVideoOptionsServerPatch(
+  options: DcVideoOptions,
+): Record<string, unknown> {
+  return {
+    dcOitEnabled: Boolean(options.oitEnabled),
+    dcModifierVolumes: Boolean(options.modifierVolumes),
+    dcWidescreen16x9: Boolean(options.widescreen16x9),
+    dcShowVmuLcd: Boolean(options.showVmuLcd),
+    internalScale: options.internalScale,
+  };
+}
+
+export function buildDcServerConfigPayload(config: DcRuntimeConfig): Record<string, unknown> {
+  return {
+    dcRegion: config.region,
+    dcCable: config.cable,
+    dcOitEnabled: Boolean(config.videoOptions.oitEnabled),
+    dcModifierVolumes: Boolean(config.videoOptions.modifierVolumes),
+    dcWidescreen16x9: Boolean(config.videoOptions.widescreen16x9),
+    dcShowVmuLcd: Boolean(config.videoOptions.showVmuLcd),
+    dcMaplePorts: [...config.maplePorts],
     internalScale: config.videoOptions.internalScale,
   };
 }
@@ -1462,6 +1583,36 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
           ) {
             return false;
           }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+  if (activeSlug === "dc") {
+    if (
+      (detectedSlug === "psx" || detectedSlug === "psp") &&
+      (lower.endsWith(".chd") || lower.endsWith(".bin") || lower.endsWith(".elf"))
+    ) {
+      if (headerBytes && headerBytes.byteLength >= 8) {
+        if (
+          hasAsciiAt(headerBytes, 0, "PS-X EXE") ||
+          hasAsciiAt(headerBytes, 0, "CISO") ||
+          hasAsciiAt(headerBytes, 0, "~PSP")
+        ) {
+          return false;
+        }
+        // MIPS ELF (e_machine = 8) belongs to PSP, not Dreamcast SH-4
+        if (
+          headerBytes.byteLength >= 20 &&
+          headerBytes[0] === 0x7f &&
+          headerBytes[1] === 0x45 &&
+          headerBytes[2] === 0x4c &&
+          headerBytes[3] === 0x46 &&
+          headerBytes[18] === 0x08 &&
+          headerBytes[19] === 0x00
+        ) {
+          return false;
         }
       }
       return true;

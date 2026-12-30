@@ -4,6 +4,8 @@
 // NES overscan crop, user .pal upload, and Auto-Frameskip controls.
 
 import {
+  DEFAULT_DC_RUNTIME_CONFIG,
+  DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MD_RUNTIME_CONFIG,
@@ -22,6 +24,11 @@ import {
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
   X68K_RAM_SIZES_MB,
+  type Dc3dScale,
+  type DcCableKind,
+  type DcMaplePorts,
+  type DcRegion,
+  type DcRuntimeConfig,
   type DisplayDescriptor,
   type GbDmgPalettePreset,
   type GbHardwareProfile,
@@ -95,6 +102,7 @@ export interface DisplayPanelState {
   smsConfig: SmsRuntimeConfig;
   x68kConfig: X68kRuntimeConfig;
   n64Config: N64RuntimeConfig;
+  dcConfig: DcRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -147,6 +155,11 @@ export class WmulDisplayPanelElement extends HTMLElement {
       ...DEFAULT_N64_RUNTIME_CONFIG,
       controllerPaks: [...DEFAULT_N64_RUNTIME_CONFIG.controllerPaks] as N64ControllerPaks,
       videoOptions: { ...DEFAULT_N64_VIDEO_OPTIONS },
+    },
+    dcConfig: {
+      ...DEFAULT_DC_RUNTIME_CONFIG,
+      maplePorts: [...DEFAULT_DC_RUNTIME_CONFIG.maplePorts] as DcMaplePorts,
+      videoOptions: { ...DEFAULT_DC_VIDEO_OPTIONS },
     },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
@@ -220,6 +233,13 @@ export class WmulDisplayPanelElement extends HTMLElement {
             videoOptions: { ...patch.n64Config.videoOptions },
           }
         : this.state.n64Config,
+      dcConfig: patch.dcConfig
+        ? {
+            ...patch.dcConfig,
+            maplePorts: [...patch.dcConfig.maplePorts] as DcMaplePorts,
+            videoOptions: { ...patch.dcConfig.videoOptions },
+          }
+        : this.state.dcConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -670,6 +690,53 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>16:9 Widescreen Aspect (Off by default; 4:3 DAR native)</span>
           </label>
           <p class="wmul-hint">Executes 64-bit RDP command lists via WebGPU Compute Parallel LLE RDP with automatic HLE SHADER_N64_RDP fallback on WebGL2.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="dc-video-card" hidden>
+          <h4>Dreamcast PowerVR2 CLX2 (SHADER_DC_PVR2 · VGA 480p / OIT)</h4>
+          <div class="wmul-field">
+            <label for="wmul-dc-region">Console Region</label>
+            <select id="wmul-dc-region" class="wmul-select" data-el="dc-region">
+              <option value="auto">Auto (IP.BIN Header)</option>
+              <option value="ntsc-u">NTSC-U (USA)</option>
+              <option value="ntsc-j">NTSC-J (Japan)</option>
+              <option value="pal">PAL (50.00 Hz)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-dc-cable">Video Output Cable</label>
+            <select id="wmul-dc-cable" class="wmul-select" data-el="dc-cable">
+              <option value="vga">VGA Box (640×480p · 60.00 Hz)</option>
+              <option value="rgb">RGB SCART (59.94 / 50.00 Hz)</option>
+              <option value="composite">Composite (59.94 / 50.00 Hz)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-dc-3d-scale">PowerVR2 Internal Scale (1×–4×)</label>
+            <select id="wmul-dc-3d-scale" class="wmul-select" data-el="dc-3d-scale">
+              <option value="1">1× Native (640×480)</option>
+              <option value="2">2× HD (1280×960)</option>
+              <option value="3">3× (1920×1440)</option>
+              <option value="4">4× Ultra (2560×1920)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="dc-oit" />
+            <span>WebGPU Per-Pixel OIT (Order-Independent Transparency)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="dc-modvol" />
+            <span>2-Volume Modifier Shadows</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="dc-widescreen" />
+            <span>16:9 Widescreen Aspect (Off by default; 4:3 DAR native)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="dc-show-vmu-lcd" />
+            <span>Show 48×32 VMU Secondary LCD Bezel (display_id = 1)</span>
+          </label>
+          <p class="wmul-hint">WebGPU First-Class per-pixel OIT &amp; 2-volume modifier shadows with clean approximate WebGL2 multi-pass alpha fallback.</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -1184,6 +1251,76 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.sync();
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="dc-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as DcRegion;
+      this.state.dcConfig = { ...this.state.dcConfig, region };
+      this.emit("wmul:dc-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="dc-cable"]')?.addEventListener("change", (ev) => {
+      const cable = (ev.target as HTMLSelectElement).value as DcCableKind;
+      this.state.dcConfig = { ...this.state.dcConfig, cable };
+      this.emit("wmul:dc-cable-change", { cable });
+    });
+
+    const emitDcVideo = (): void => {
+      this.emit("wmul:dc-video-options-change", {
+        options: { ...this.state.dcConfig.videoOptions },
+      });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="dc-3d-scale"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const internalScale: Dc3dScale = raw === 2 || raw === 3 || raw === 4 ? raw : 1;
+      this.state.dcConfig = {
+        ...this.state.dcConfig,
+        videoOptions: { ...this.state.dcConfig.videoOptions, internalScale },
+      };
+      this.state.calibration.scale3d = internalScale;
+      emitDcVideo();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="dc-oit"]')?.addEventListener("change", (ev) => {
+      const oitEnabled = (ev.target as HTMLInputElement).checked;
+      this.state.dcConfig = {
+        ...this.state.dcConfig,
+        videoOptions: { ...this.state.dcConfig.videoOptions, oitEnabled },
+      };
+      emitDcVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="dc-modvol"]')?.addEventListener("change", (ev) => {
+      const modifierVolumes = (ev.target as HTMLInputElement).checked;
+      this.state.dcConfig = {
+        ...this.state.dcConfig,
+        videoOptions: { ...this.state.dcConfig.videoOptions, modifierVolumes },
+      };
+      emitDcVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="dc-widescreen"]')?.addEventListener("change", (ev) => {
+      const widescreen16x9 = (ev.target as HTMLInputElement).checked;
+      this.state.dcConfig = {
+        ...this.state.dcConfig,
+        videoOptions: { ...this.state.dcConfig.videoOptions, widescreen16x9 },
+      };
+      this.state.calibration.widescreen16x9 = widescreen16x9;
+      this.state.calibration.parMode = widescreen16x9 ? "16:9" : "4:3";
+      emitDcVideo();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+      this.sync();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="dc-show-vmu-lcd"]')?.addEventListener("change", (ev) => {
+      const showVmuLcd = (ev.target as HTMLInputElement).checked;
+      this.state.dcConfig = {
+        ...this.state.dcConfig,
+        videoOptions: { ...this.state.dcConfig.videoOptions, showVmuLcd },
+      };
+      emitDcVideo();
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -1248,8 +1385,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isSms = this.state.systemSlug === "sms";
     const isX68k = this.state.systemSlug === "x68k";
     const isN64 = this.state.systemSlug === "n64";
+    const isDc = this.state.systemSlug === "dc";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
-    const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
+    const showSecondaryCard = isNds || (secondaryPolicy.hasSecondaryDisplay && !isDc);
 
     const snesCard = this.querySelector<HTMLElement>('[data-el="snes-video-card"]');
     if (snesCard) snesCard.hidden = !isSnes;
@@ -1470,8 +1608,34 @@ export class WmulDisplayPanelElement extends HTMLElement {
       if (n64Wide) n64Wide.checked = this.state.n64Config.videoOptions.widescreen16x9;
     }
 
+    const dcCard = this.querySelector<HTMLElement>('[data-el="dc-video-card"]');
+    if (dcCard) dcCard.hidden = !isDc;
+
+    if (isDc) {
+      const dcRegSel = this.querySelector<HTMLSelectElement>('[data-el="dc-region"]');
+      if (dcRegSel) dcRegSel.value = this.state.dcConfig.region;
+
+      const dcCableSel = this.querySelector<HTMLSelectElement>('[data-el="dc-cable"]');
+      if (dcCableSel) dcCableSel.value = this.state.dcConfig.cable;
+
+      const dcScaleSel = this.querySelector<HTMLSelectElement>('[data-el="dc-3d-scale"]');
+      if (dcScaleSel) dcScaleSel.value = String(this.state.dcConfig.videoOptions.internalScale);
+
+      const dcOit = this.querySelector<HTMLInputElement>('[data-el="dc-oit"]');
+      if (dcOit) dcOit.checked = this.state.dcConfig.videoOptions.oitEnabled;
+
+      const dcMv = this.querySelector<HTMLInputElement>('[data-el="dc-modvol"]');
+      if (dcMv) dcMv.checked = this.state.dcConfig.videoOptions.modifierVolumes;
+
+      const dcWide = this.querySelector<HTMLInputElement>('[data-el="dc-widescreen"]');
+      if (dcWide) dcWide.checked = this.state.dcConfig.videoOptions.widescreen16x9;
+
+      const dcVmu = this.querySelector<HTMLInputElement>('[data-el="dc-show-vmu-lcd"]');
+      if (dcVmu) dcVmu.checked = this.state.dcConfig.videoOptions.showVmuLcd;
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
-    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms || isX68k || isPc98 || isN64;
+    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms || isX68k || isPc98 || isN64 || isDc;
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);

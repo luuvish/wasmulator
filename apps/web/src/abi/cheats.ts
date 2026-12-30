@@ -1233,8 +1233,10 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports Raw RAM cheats (ADDR:VAL or ADDR:SIZE:VAL, e.g. 00100:FF or 00100:2:03E7) across PC-9801 / PC-9821 Conventional & Extended RAM.";
     case "n64":
       return "Supports N64 GameShark / Pro Action Replay (80/81/A0/A1/D0/D1/D2/D3/50, e.g. 8033B21E 0008, 8133B21E 03E7) and Raw RDRAM (ADDR:VAL / ADDR:SIZE:VAL).";
+    case "dc":
+      return "Supports Dreamcast CodeBreaker / Action Replay (00/01/02/03/04/0C/0D/0E, e.g. 01012340 000003E7, 02012340 12345678) and Raw 16 MiB Main RAM (ADDR:VAL / ADDR:SIZE:VAL).";
     default:
-      return "Supports Raw (0000:FF), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
+      return "Supports Raw (0000:FF), DC CodeBreaker/AR (00/01/02/03/04/0C-0E), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
 }
 
@@ -1267,6 +1269,8 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. 00100:FF, 00100:2:03E7, 001000:4:0000FFFF)";
     case "n64":
       return "Code (e.g. 8033B21E 0008, 8133B21E 03E7, D033B21E 0000, 0010:FF)";
+    case "dc":
+      return "Code (e.g. 00012340 00000063, 01012340 000003E7, 02012340 12345678, 001000:FF)";
     default:
       return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }
@@ -1555,6 +1559,11 @@ export function parseCheatCode(
   // N64 explicit mode: route non-raw syntax to N64GameSharkDecoder (80/81/A0/A1/D0/D1/D2/D3/50)
   if (systemSlug === "n64") {
     return N64GameSharkDecoder.decode(rawCode, name);
+  }
+
+  // Dreamcast explicit mode: route non-raw syntax to DcCodeBreakerDecoder (00/01/02/03/04/0C/0D/0E)
+  if (systemSlug === "dc") {
+    return DcCodeBreakerDecoder.decode(rawCode, name);
   }
 
   // Mega Drive explicit mode: non-raw codes route to MdGameGenieDecoder (matching Rust 100%)
@@ -2039,6 +2048,400 @@ export class N64GameSharkDecoder {
           const curAddr = (step.action.addr + i * step.action.addrStep) & N64_RDRAM_MASK;
           const curVal = (step.action.baseValue + i * step.action.valueStep) & mask;
           writeBe(curAddr, step.action.size, curVal);
+          writes++;
+        }
+      }
+    }
+    return writes;
+  }
+}
+
+export const DC_MAIN_RAM_MASK = 0x00ffffff; // 16 MiB Dreamcast SH-4 Main RAM (0x8C000000..0x8CFFFFFF)
+const DC_MAX_SLIDE_COUNT = 256;
+
+export type DcCodeBreakerCondOp = "eq" | "ne" | "lt" | "gt";
+
+export interface DcCodeBreakerCondition {
+  readonly addr: number;
+  readonly size: 2 | 4;
+  readonly op: DcCodeBreakerCondOp;
+  readonly value: number;
+}
+
+export type DcCodeBreakerAction =
+  | { readonly kind: "write"; readonly addr: number; readonly size: 1 | 2 | 4; readonly value: number }
+  | { readonly kind: "inc"; readonly addr: number; readonly size: 1 | 2; readonly delta: number }
+  | { readonly kind: "dec"; readonly addr: number; readonly size: 1 | 2; readonly delta: number }
+  | {
+      readonly kind: "slide";
+      readonly addr: number;
+      readonly size: 4;
+      readonly baseValue: number;
+      readonly count: number;
+      readonly addrStepBytes: number;
+      readonly valueStep: number;
+    };
+
+export interface DcCodeBreakerStep {
+  readonly conditions: readonly DcCodeBreakerCondition[];
+  readonly action: DcCodeBreakerAction;
+}
+
+export interface DcCodeBreakerProgram {
+  readonly normalizedCode: string;
+  readonly steps: readonly DcCodeBreakerStep[];
+  readonly hasDynamicOps: boolean;
+}
+
+function tokenizeDcCodeBreakerLines(
+  rawCode: string,
+): Array<readonly [number, number, string, string]> {
+  const stripped = rawCode
+    .split(/\r?\n/)
+    .map((line) => {
+      const hashIdx = line.indexOf("#");
+      const slashIdx = line.indexOf("//");
+      let end = line.length;
+      if (hashIdx >= 0 && hashIdx < end) end = hashIdx;
+      if (slashIdx >= 0 && slashIdx < end) end = slashIdx;
+      return line.slice(0, end);
+    })
+    .join("\n");
+
+  const tokens = stripped
+    .split(/[\s;,:]+/)
+    .map((t) => stripOptionalHexPrefix(t.trim()).toUpperCase())
+    .filter((t) => t.length > 0);
+
+  if (tokens.length === 0) {
+    throw new Error("Dreamcast CodeBreaker / Action Replay code cannot be empty.");
+  }
+
+  const words: string[] = [];
+  for (const tok of tokens) {
+    if (!/^[0-9A-F]+$/.test(tok)) {
+      throw new Error(`Invalid hexadecimal token '${tok}' in Dreamcast CodeBreaker code.`);
+    }
+    if (tok.length === 16) {
+      words.push(tok.slice(0, 8), tok.slice(8, 16));
+    } else if (tok.length === 8) {
+      words.push(tok);
+    } else {
+      throw new Error(
+        `Invalid Dreamcast CodeBreaker token length '${tok}': expected 8-hex + 8-hex pairs (TTAAAAAA VVVVVVVV).`,
+      );
+    }
+  }
+
+  if (words.length < 2 || (words.length & 1) !== 0) {
+    throw new Error(
+      `Incomplete Dreamcast CodeBreaker code '${rawCode}': expected pairs of 8-hex words (TTAAAAAA VVVVVVVV).`,
+    );
+  }
+
+  const pairs: Array<readonly [number, number, string, string]> = [];
+  for (let i = 0; i < words.length; i += 2) {
+    const w0Hex = words[i]!;
+    const w1Hex = words[i + 1]!;
+    pairs.push([
+      Number.parseInt(w0Hex, 16) >>> 0,
+      Number.parseInt(w1Hex, 16) >>> 0,
+      w0Hex,
+      w1Hex,
+    ]);
+  }
+  return pairs;
+}
+
+/**
+ * Clean-room Sega Dreamcast CodeBreaker / Action Replay decoder targeting SH-4 16 MiB
+ * little-endian Main RAM (`0x8C000000..0x8CFFFFFF`, masked to `0x00FFFFFF`):
+ * - `00AAAAAA 000000VV`: 8-bit constant RAM write
+ * - `01AAAAAA 0000VVVV`: 16-bit little-endian constant RAM write
+ * - `02AAAAAA VVVVVVVV`: 32-bit little-endian constant RAM write
+ * - `030000VV AAAAAAAA` / `030100VV AAAAAAAA`: 8-bit RAM increment / decrement
+ * - `0302VVVV AAAAAAAA` / `0303VVVV AAAAAAAA`: 16-bit little-endian RAM increment / decrement
+ * - `04AAAAAA VVVVVVVV` + `CCCCSSSS DDDDDDDD`: 32-bit little-endian serial slide (`CCCC` count, `SSSS * 4` byte stride)
+ * - `0CAAAAAA VVVVVVVV`: 32-bit little-endian equal conditional (`RAM32_LE[addr] == VVVVVVVV`)
+ * - `0DAAAAAA 000SVVVV`: 16-bit little-endian conditional (`S=0: eq`, `1: ne`, `2: lt`, `3: gt`)
+ * - `0EAAAAAA 0000VVVV`: 16-bit little-endian not-equal conditional (`RAM16_LE[addr] != VVVV`)
+ */
+export class DcCodeBreakerDecoder {
+  static decodeProgram(rawCode: string): DcCodeBreakerProgram {
+    const pairs = tokenizeDcCodeBreakerLines(rawCode);
+    const normalizedCode = pairs.map((p) => `${p[2]} ${p[3]}`).join("\n");
+    const steps: DcCodeBreakerStep[] = [];
+    let pendingConds: DcCodeBreakerCondition[] = [];
+    let hasDynamicOps = false;
+
+    const flushConds = (): readonly DcCodeBreakerCondition[] => {
+      const captured = pendingConds;
+      pendingConds = [];
+      return captured;
+    };
+
+    for (let idx = 0; idx < pairs.length; idx++) {
+      const [w0, w1, w0Hex, w1Hex] = pairs[idx]!;
+      const tt = (w0 >>> 24) & 0xff;
+      const addr = (w0 & DC_MAIN_RAM_MASK) >>> 0;
+      const lineStr = `${w0Hex} ${w1Hex}`;
+
+      switch (tt) {
+        case 0x00: {
+          const conds = flushConds();
+          if (conds.length > 0) hasDynamicOps = true;
+          steps.push({
+            conditions: conds,
+            action: { kind: "write", addr, size: 1, value: w1 & 0xff },
+          });
+          break;
+        }
+        case 0x01: {
+          const conds = flushConds();
+          if (conds.length > 0) hasDynamicOps = true;
+          steps.push({
+            conditions: conds,
+            action: { kind: "write", addr: (addr & ~1) >>> 0, size: 2, value: w1 & 0xffff },
+          });
+          break;
+        }
+        case 0x02: {
+          const conds = flushConds();
+          if (conds.length > 0) hasDynamicOps = true;
+          steps.push({
+            conditions: conds,
+            action: { kind: "write", addr: (addr & ~3) >>> 0, size: 4, value: w1 >>> 0 },
+          });
+          break;
+        }
+        case 0x03: {
+          const subOp = (w0 >>> 16) & 0xff;
+          const targetAddr = (w1 & DC_MAIN_RAM_MASK) >>> 0;
+          const conds = flushConds();
+          hasDynamicOps = true;
+          if (subOp === 0x00) {
+            steps.push({
+              conditions: conds,
+              action: { kind: "inc", addr: targetAddr, size: 1, delta: w0 & 0xff },
+            });
+          } else if (subOp === 0x01) {
+            steps.push({
+              conditions: conds,
+              action: { kind: "dec", addr: targetAddr, size: 1, delta: w0 & 0xff },
+            });
+          } else if (subOp === 0x02) {
+            steps.push({
+              conditions: conds,
+              action: {
+                kind: "inc",
+                addr: (targetAddr & ~1) >>> 0,
+                size: 2,
+                delta: w0 & 0xffff,
+              },
+            });
+          } else if (subOp === 0x03) {
+            steps.push({
+              conditions: conds,
+              action: {
+                kind: "dec",
+                addr: (targetAddr & ~1) >>> 0,
+                size: 2,
+                delta: w0 & 0xffff,
+              },
+            });
+          } else {
+            throw new Error(
+              `Unsupported Dreamcast CodeBreaker 03 sub-opcode 0x${subOp.toString(16).toUpperCase().padStart(2, "0")} in '${lineStr}'.`,
+            );
+          }
+          break;
+        }
+        case 0x04: {
+          const next = pairs[idx + 1];
+          if (!next) {
+            throw new Error(
+              `Incomplete Dreamcast CodeBreaker 04 slide '${lineStr}': missing parameter line (CCCCSSSS DDDDDDDD).`,
+            );
+          }
+          idx++;
+          const [param0, param1] = next;
+          const count = (param0 >>> 16) & 0xffff;
+          if (count === 0 || count > DC_MAX_SLIDE_COUNT) {
+            throw new Error(
+              `Invalid Dreamcast CodeBreaker 04 slide count ${count} in '${lineStr}' (expected 1..${DC_MAX_SLIDE_COUNT}).`,
+            );
+          }
+          const wordStride = param0 & 0xffff;
+          const conds = flushConds();
+          hasDynamicOps = true;
+          steps.push({
+            conditions: conds,
+            action: {
+              kind: "slide",
+              addr: (addr & ~3) >>> 0,
+              size: 4,
+              baseValue: w1 >>> 0,
+              count,
+              addrStepBytes: wordStride * 4,
+              valueStep: param1 >>> 0,
+            },
+          });
+          break;
+        }
+        case 0x0c: {
+          pendingConds.push({
+            addr: (addr & ~3) >>> 0,
+            size: 4,
+            op: "eq",
+            value: w1 >>> 0,
+          });
+          break;
+        }
+        case 0x0d: {
+          const cmpMode = (w1 >>> 16) & 0xffff;
+          let op: DcCodeBreakerCondOp;
+          if (cmpMode === 0) op = "eq";
+          else if (cmpMode === 1) op = "ne";
+          else if (cmpMode === 2) op = "lt";
+          else if (cmpMode === 3) op = "gt";
+          else {
+            throw new Error(
+              `Unsupported Dreamcast CodeBreaker 0D condition mode 0x${cmpMode.toString(16).toUpperCase().padStart(4, "0")} in '${lineStr}'.`,
+            );
+          }
+          pendingConds.push({
+            addr: (addr & ~1) >>> 0,
+            size: 2,
+            op,
+            value: w1 & 0xffff,
+          });
+          break;
+        }
+        case 0x0e: {
+          pendingConds.push({
+            addr: (addr & ~1) >>> 0,
+            size: 2,
+            op: "ne",
+            value: w1 & 0xffff,
+          });
+          break;
+        }
+        default:
+          throw new Error(
+            `Unsupported Dreamcast CodeBreaker opcode 0x${tt.toString(16).toUpperCase().padStart(2, "0")} in '${lineStr}'.`,
+          );
+      }
+    }
+
+    if (pendingConds.length > 0) {
+      throw new Error(
+        `Dreamcast CodeBreaker conditional code '${normalizedCode}' has no following write operation.`,
+      );
+    }
+    if (steps.length === 0) {
+      throw new Error(`Dreamcast CodeBreaker code '${rawCode}' produced no write operations.`);
+    }
+
+    return { normalizedCode, steps, hasDynamicOps };
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const prog = DcCodeBreakerDecoder.decodeProgram(rawCode);
+    const first = prog.steps[0]!;
+    const addr = first.action.addr;
+    const size = first.action.size;
+    const value =
+      first.action.kind === "write"
+        ? first.action.value
+        : first.action.kind === "slide"
+          ? first.action.baseValue
+          : first.action.delta;
+    const firstCond = first.conditions[0];
+    const compare =
+      first.conditions.length === 1 &&
+      firstCond?.op === "eq" &&
+      firstCond.addr === addr &&
+      firstCond.size === size
+        ? firstCond.value
+        : undefined;
+    return {
+      id: makeCheatId(),
+      name:
+        name?.trim() ||
+        `DC CB $${addr.toString(16).toUpperCase().padStart(6, "0")}`,
+      code: prog.normalizedCode,
+      kind: "ram-write",
+      enabled: true,
+      addr,
+      size,
+      value,
+      ...(compare !== undefined ? { compare } : {}),
+    };
+  }
+
+  /**
+   * Executes a decoded Dreamcast CodeBreaker / Action Replay program against little-endian
+   * 16 MiB SH-4 Main RAM. Returns the number of memory write operations executed.
+   */
+  static applyToRam(program: DcCodeBreakerProgram, ram: Uint8Array): number {
+    const len = ram.byteLength;
+    if (len === 0) return 0;
+    const readLe = (addr: number, size: 1 | 2 | 4): number => {
+      if (size === 1) return ram[addr % len]!;
+      if (size === 2) {
+        return (ram[addr % len]! | (ram[(addr + 1) % len]! << 8)) & 0xffff;
+      }
+      return (
+        (ram[addr % len]! |
+          (ram[(addr + 1) % len]! << 8) |
+          (ram[(addr + 2) % len]! << 16) |
+          (ram[(addr + 3) % len]! << 24)) >>>
+        0
+      );
+    };
+    const writeLe = (addr: number, size: 1 | 2 | 4, val: number): void => {
+      ram[addr % len] = val & 0xff;
+      if (size >= 2) {
+        ram[(addr + 1) % len] = (val >>> 8) & 0xff;
+      }
+      if (size === 4) {
+        ram[(addr + 2) % len] = (val >>> 16) & 0xff;
+        ram[(addr + 3) % len] = (val >>> 24) & 0xff;
+      }
+    };
+
+    let writes = 0;
+    for (const step of program.steps) {
+      let condOk = true;
+      for (const cond of step.conditions) {
+        const cur = readLe(cond.addr, cond.size);
+        if (cond.op === "eq" && cur !== cond.value) condOk = false;
+        else if (cond.op === "ne" && cur === cond.value) condOk = false;
+        else if (cond.op === "lt" && !(cur < cond.value)) condOk = false;
+        else if (cond.op === "gt" && !(cur > cond.value)) condOk = false;
+        if (!condOk) break;
+      }
+      if (!condOk) continue;
+
+      const act = step.action;
+      if (act.kind === "write") {
+        writeLe(act.addr, act.size, act.value);
+        writes++;
+      } else if (act.kind === "inc") {
+        const mask = act.size === 2 ? 0xffff : 0xff;
+        const cur = readLe(act.addr, act.size);
+        writeLe(act.addr, act.size, (cur + act.delta) & mask);
+        writes++;
+      } else if (act.kind === "dec") {
+        const mask = act.size === 2 ? 0xffff : 0xff;
+        const cur = readLe(act.addr, act.size);
+        writeLe(act.addr, act.size, (cur - act.delta) & mask);
+        writes++;
+      } else {
+        for (let i = 0; i < act.count; i++) {
+          const curAddr = (act.addr + i * act.addrStepBytes) & DC_MAIN_RAM_MASK;
+          const curVal = (act.baseValue + i * act.valueStep) >>> 0;
+          writeLe(curAddr, 4, curVal);
           writes++;
         }
       }

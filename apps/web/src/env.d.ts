@@ -298,6 +298,7 @@ interface GPURenderPipelineDescriptor {
   };
   primitive?: {
     topology?: "point-list" | "line-list" | "line-strip" | "triangle-list" | "triangle-strip";
+    frontFace?: "ccw" | "cw";
     cullMode?: "none" | "front" | "back";
   };
   depthStencil?: GPUDepthStencilState;

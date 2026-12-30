@@ -4,6 +4,8 @@
 // with quota inspection and one-click eviction.
 
 import {
+  DC_BIOS_SIZE_BYTES,
+  DC_FLASH_SIZE_BYTES,
   GB_BOOT_ROM_SIZE_BYTES,
   GB_MBC3_RTC_BYTES,
   GBC_BOOT_ROM_SIZE_BYTES,
@@ -1862,4 +1864,43 @@ export function inspectX68kMediaHeader(
     return { format: "hdf", isFloppy: false, isHdd: true, hasScsiSignature };
   }
   return { format: "unknown", isFloppy: false, isHdd: false };
+}
+
+/**
+ * Returns a concise clean-room size hint for Sega Dreamcast optional BYO firmware slots.
+ */
+export function getDcFirmwareSlotHint(slotKey: string): string | undefined {
+  switch (slotKey) {
+    case "dc-bios":
+      return "2 MiB (Boot ROM, optional BYO override for Clean-Room HLE)";
+    case "dc-flash":
+      return "128 KiB (System Flash, optional BYO override)";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Validates optional local BYO Sega Dreamcast BIOS / Flash image sizes:
+ * - `dc-bios`: 2 MiB (`2,097,152` B)
+ * - `dc-flash`: 128 KiB (`131,072` B)
+ */
+export function validateDcFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  const len = bytes.byteLength;
+  if (slotKey === "dc-bios" && len !== DC_BIOS_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid Dreamcast BIOS ROM size (${len} B). Expected exactly ${DC_BIOS_SIZE_BYTES} B (2 MiB).`,
+    };
+  }
+  if (slotKey === "dc-flash" && len !== DC_FLASH_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid Dreamcast Flash ROM size (${len} B). Expected exactly ${DC_FLASH_SIZE_BYTES} B (128 KiB).`,
+    };
+  }
+  return { ok: true };
 }
