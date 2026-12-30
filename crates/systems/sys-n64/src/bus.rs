@@ -125,9 +125,14 @@ pub struct RdramMemory {
     pub rdram: Vec<u8>,
     /// 4 KiB dirty-page write-watch bitset consumed by `Machine::take_dirty_pages` / Rewind.
     pub dirty_pages: DirtyPageBitset,
+    /// Last 4 KiB page index marked dirty since the last `take_dirty_pages` / clear (fast-path
+    /// elides redundant bitset stores during sequential framebuffer/stack fills).
+    pub last_dirty_page: usize,
     /// 4 KiB SMC invalidation bitset flushed into CPU Stage 1 / Stage 2A / Stage 2B caches.
     pub smc_pages: Vec<u64>,
     pub smc_any: bool,
+    pub sp_dmem_icache_dirty: bool,
+    pub sp_imem_icache_dirty: bool,
     pub full_icache_dirty: bool,
     /// Optional memory access tracker enabled only during active read/write breakpoint debugging.
     pub track_mem_access: bool,
@@ -146,8 +151,11 @@ impl RdramMemory {
         Self {
             rdram: vec![0u8; len],
             dirty_pages: DirtyPageBitset::new(pages),
+            last_dirty_page: usize::MAX,
             smc_pages: vec![0u64; words],
             smc_any: false,
+            sp_dmem_icache_dirty: false,
+            sp_imem_icache_dirty: false,
             full_icache_dirty: true,
             track_mem_access: false,
             last_mem_access: None,
@@ -170,8 +178,21 @@ impl RdramMemory {
         self.mark_all_dirty();
     }
 
+    /// Marks a 4 KiB RDRAM page dirty for Rewind XOR-delta tracking ONLY (used by CPU stores
+    /// and RDP rasterization, since CPU executors already invalidate their own stored pages).
+    #[inline(always)]
+    pub fn mark_rewind_page_dirty(&mut self, page_idx: usize) {
+        if page_idx != self.last_dirty_page {
+            self.last_dirty_page = page_idx;
+            self.dirty_pages.mark_dirty(page_idx);
+        }
+    }
+
+    /// Marks a 4 KiB RDRAM page dirty for BOTH Rewind tracking AND CPU SMC cache invalidation
+    /// (used by external DMA writers, cheats, and debugger writes).
     #[inline(always)]
     pub fn mark_page_dirty(&mut self, page_idx: usize) {
+        self.last_dirty_page = page_idx;
         self.dirty_pages.mark_dirty(page_idx);
         let w = page_idx >> 6;
         if let Some(slot) = self.smc_pages.get_mut(w) {
@@ -195,9 +216,18 @@ impl RdramMemory {
 
     pub fn mark_all_dirty(&mut self) {
         self.dirty_pages.mark_all_dirty();
+        self.last_dirty_page = usize::MAX;
         self.full_icache_dirty = true;
         self.smc_any = false;
+        self.sp_dmem_icache_dirty = false;
+        self.sp_imem_icache_dirty = false;
         self.smc_pages.fill(0);
+    }
+
+    #[inline(always)]
+    pub fn take_dirty_pages_into(&mut self, out_bitset: &mut [u64]) {
+        self.dirty_pages.take_into(out_bitset);
+        self.last_dirty_page = usize::MAX;
     }
 
     #[inline(always)]
@@ -207,8 +237,8 @@ impl RdramMemory {
 
     #[inline(always)]
     pub fn read_rdram_u16_be(&self, offset: usize) -> u16 {
-        if offset + 1 < self.rdram.len() {
-            u16::from_be_bytes([self.rdram[offset], self.rdram[offset + 1]])
+        if let Some(bytes) = self.rdram.get(offset..offset + 2) {
+            u16::from_be_bytes([bytes[0], bytes[1]])
         } else {
             0
         }
@@ -216,13 +246,8 @@ impl RdramMemory {
 
     #[inline(always)]
     pub fn read_rdram_u32_be(&self, offset: usize) -> u32 {
-        if offset + 3 < self.rdram.len() {
-            u32::from_be_bytes([
-                self.rdram[offset],
-                self.rdram[offset + 1],
-                self.rdram[offset + 2],
-                self.rdram[offset + 3],
-            ])
+        if let Some(bytes) = self.rdram.get(offset..offset + 4) {
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
         } else {
             0
         }
@@ -232,32 +257,88 @@ impl RdramMemory {
     pub fn write_rdram_u8(&mut self, offset: usize, val: u8) {
         if let Some(slot) = self.rdram.get_mut(offset) {
             *slot = val;
-            self.mark_page_dirty(offset >> PAGE_SHIFT);
+            self.mark_rewind_page_dirty(offset >> PAGE_SHIFT);
         }
     }
 
     #[inline(always)]
     pub fn write_rdram_u16_be(&mut self, offset: usize, val: u16) {
+        if let Some(dst) = self.rdram.get_mut(offset..offset + 2) {
+            dst.copy_from_slice(&val.to_be_bytes());
+            let p0 = offset >> PAGE_SHIFT;
+            self.mark_rewind_page_dirty(p0);
+            let p1 = (offset + 1) >> PAGE_SHIFT;
+            if p1 != p0 {
+                self.mark_rewind_page_dirty(p1);
+            }
+        }
+    }
+
+    /// Fast-path for 2-byte-aligned RDRAM halfword stores (cannot cross a 4 KiB page boundary).
+    #[inline(always)]
+    pub fn write_rdram_u16_be_aligned(&mut self, offset: usize, val: u16) {
+        if let Some(dst) = self.rdram.get_mut(offset..offset + 2) {
+            dst.copy_from_slice(&val.to_be_bytes());
+            self.mark_rewind_page_dirty(offset >> PAGE_SHIFT);
+        }
+    }
+
+    #[inline(always)]
+    pub fn write_rdram_u32_be(&mut self, offset: usize, val: u32) {
+        if let Some(dst) = self.rdram.get_mut(offset..offset + 4) {
+            dst.copy_from_slice(&val.to_be_bytes());
+            let p0 = offset >> PAGE_SHIFT;
+            self.mark_rewind_page_dirty(p0);
+            let p1 = (offset + 3) >> PAGE_SHIFT;
+            if p1 != p0 {
+                self.mark_rewind_page_dirty(p1);
+            }
+        }
+    }
+
+    /// Fast-path for 4-byte-aligned RDRAM word stores (cannot cross a 4 KiB page boundary).
+    #[inline(always)]
+    pub fn write_rdram_u32_be_aligned(&mut self, offset: usize, val: u32) {
+        if let Some(dst) = self.rdram.get_mut(offset..offset + 4) {
+            dst.copy_from_slice(&val.to_be_bytes());
+            self.mark_rewind_page_dirty(offset >> PAGE_SHIFT);
+        }
+    }
+
+    /// Writes a big-endian byte/halfword/word and marks BOTH Rewind and CPU SMC dirty bits
+    /// (used by cheats and external code patches).
+    #[inline(always)]
+    pub fn write_rdram_u8_smc(&mut self, offset: usize, val: u8) {
+        if let Some(slot) = self.rdram.get_mut(offset) {
+            *slot = val;
+            self.mark_page_dirty(offset >> PAGE_SHIFT);
+        }
+    }
+
+    #[inline(always)]
+    pub fn write_rdram_u16_be_smc(&mut self, offset: usize, val: u16) {
         if offset + 1 < self.rdram.len() {
             let b = val.to_be_bytes();
             self.rdram[offset] = b[0];
             self.rdram[offset + 1] = b[1];
-            self.mark_page_dirty(offset >> PAGE_SHIFT);
+            let p0 = offset >> PAGE_SHIFT;
+            self.mark_page_dirty(p0);
             let p1 = (offset + 1) >> PAGE_SHIFT;
-            if p1 != (offset >> PAGE_SHIFT) {
+            if p1 != p0 {
                 self.mark_page_dirty(p1);
             }
         }
     }
 
     #[inline(always)]
-    pub fn write_rdram_u32_be(&mut self, offset: usize, val: u32) {
+    pub fn write_rdram_u32_be_smc(&mut self, offset: usize, val: u32) {
         if offset + 3 < self.rdram.len() {
             let b = val.to_be_bytes();
             self.rdram[offset..offset + 4].copy_from_slice(&b);
-            self.mark_page_dirty(offset >> PAGE_SHIFT);
+            let p0 = offset >> PAGE_SHIFT;
+            self.mark_page_dirty(p0);
             let p1 = (offset + 3) >> PAGE_SHIFT;
-            if p1 != (offset >> PAGE_SHIFT) {
+            if p1 != p0 {
                 self.mark_page_dirty(p1);
             }
         }
@@ -274,19 +355,39 @@ impl RdramMemory {
 }
 
 impl RcpMemory for RdramMemory {
-    #[inline]
+    #[inline(always)]
     fn rdram_len(&self) -> usize {
         self.rdram.len()
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_u8(&self, addr: u32) -> u8 {
         self.read_rdram_u8((addr & RDRAM_ADDR_MASK) as usize)
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_u8(&mut self, addr: u32, val: u8) {
         self.write_rdram_u8((addr & RDRAM_ADDR_MASK) as usize, val);
+    }
+
+    #[inline(always)]
+    fn read_u16_be(&self, addr: u32) -> u16 {
+        self.read_rdram_u16_be((addr & RDRAM_ADDR_MASK) as usize)
+    }
+
+    #[inline(always)]
+    fn write_u16_be(&mut self, addr: u32, val: u16) {
+        self.write_rdram_u16_be((addr & RDRAM_ADDR_MASK) as usize, val);
+    }
+
+    #[inline(always)]
+    fn read_u32_be(&self, addr: u32) -> u32 {
+        self.read_rdram_u32_be((addr & RDRAM_ADDR_MASK) as usize)
+    }
+
+    #[inline(always)]
+    fn write_u32_be(&mut self, addr: u32, val: u32) {
+        self.write_rdram_u32_be((addr & RDRAM_ADDR_MASK) as usize, val);
     }
 
     fn read_slice(&self, addr: u32, dst: &mut [u8]) {
@@ -326,6 +427,9 @@ pub struct N64Bus {
     pub cart_save: CartSave,
     /// Signals [`BusVr4300::should_yield`] so block execution yields immediately on IRQ or RSP start.
     pub yield_requested: bool,
+    /// Set by any memory write or side-effecting / time-varying MMIO read so the scheduler can
+    /// safely detect pure read-only spin-wait loops (e.g. `VI_V_CURRENT` or VBlank flag polling).
+    pub non_poll_activity: bool,
     /// Reusable DMA bounce buffer (avoids per-DMA heap allocation).
     dma_scratch: Vec<u8>,
 }
@@ -352,6 +456,7 @@ impl N64Bus {
             cart: CartridgeRom::empty(),
             cart_save: CartSave::default(),
             yield_requested: false,
+            non_poll_activity: true,
             dma_scratch: Vec::with_capacity(64 * 1024),
         }
     }
@@ -369,6 +474,7 @@ impl N64Bus {
         self.ai.reset();
         self.pif.reset();
         self.yield_requested = false;
+        self.non_poll_activity = true;
 
         // Populate PI Domain 1 timing registers from mounted cartridge header word 0.
         let cfg = self.cart.header.pi_bsd_dom1_config;
@@ -432,9 +538,11 @@ impl N64Bus {
         self.ai = snap.ai;
         self.pif = snap.pif;
         self.cart_save = snap.cart_save;
+        self.rcp.set_primary_fb_addr(self.vi.origin);
         self.yield_requested = false;
     }
 
+    #[inline]
     fn read_mi(&self, paddr: u32) -> u32 {
         match paddr & 0x0C {
             0x00 => self.mi_mode,
@@ -498,6 +606,7 @@ impl N64Bus {
         }
     }
 
+    #[inline]
     fn read_pi(&self, paddr: u32) -> u32 {
         match paddr & 0x3C {
             0x00 => self.pi.dram_addr,
@@ -564,6 +673,8 @@ impl N64Bus {
                 self.mem.write_rdram_block(dram, &self.dma_scratch);
                 self.pi.dram_addr = (dram.wrapping_add(len) as u32) & 0x00FF_FFFE;
                 self.pi.cart_addr = cart.wrapping_add(len as u32) & 0xFFFF_FFFE;
+                // Yield so newly DMA'd RDRAM code pages invalidate CPU caches before execution.
+                self.yield_requested = true;
                 self.raise_mi_intr(mi_intr::PI);
             }
             0x10 => {
@@ -583,6 +694,7 @@ impl N64Bus {
         }
     }
 
+    #[inline]
     fn read_ri(&self, paddr: u32) -> u32 {
         match paddr & 0x1C {
             0x00 => self.ri.mode,
@@ -647,23 +759,73 @@ impl N64Bus {
         }
     }
 
+    #[inline]
     fn read_mmio_u32(&mut self, paddr: u32) -> u32 {
+        // Hot-path fast exit for `VI_V_CURRENT` (`0x0440_0010`), the most frequently polled
+        // MMIO register in N64 games and homebrew wait-for-VBlank loops.
+        if paddr == 0x0440_0010 {
+            return self.vi.v_current;
+        }
+        // Only constant-within-scanline status registers are poll-safe; all other MMIO reads
+        // (such as `SP_SEMAPHORE` test-and-set or time-varying `AI_LEN`) mark non-poll activity.
         match paddr {
             0x03F0_0000..=0x03FF_FFFF => {
+                self.non_poll_activity = true;
                 let idx = ((paddr >> 2) & 0x0F) as usize;
                 self.rdram_regs.get(idx).copied().unwrap_or(0)
             }
-            0x0400_0000..=0x041F_FFFF => self.rcp.mmio_read_u32(paddr),
-            0x0420_0000..=0x042F_FFFF => 0,
-            0x0430_0000..=0x043F_FFFF => self.read_mi(paddr),
-            0x0440_0000..=0x044F_FFFF => self.vi.mmio_read(paddr),
-            0x0450_0000..=0x045F_FFFF => self.ai.mmio_read(paddr),
-            0x0460_0000..=0x046F_FFFF => self.read_pi(paddr),
-            0x0470_0000..=0x047F_FFFF => self.read_ri(paddr),
-            0x0480_0000..=0x048F_FFFF => self.pif.mmio_read(paddr),
-            0x0800_0000..=0x0FFF_FFFF => self.cart_save.cpu_read_u32(paddr - 0x0800_0000),
+            0x0400_0000..=0x041F_FFFF => {
+                let reg_addr = paddr & 0x0FFF_FFFC;
+                if reg_addr != sp_mmio::SP_STATUS && reg_addr != 0x0410_000C {
+                    self.non_poll_activity = true;
+                }
+                self.rcp.mmio_read_u32(paddr)
+            }
+            0x0420_0000..=0x042F_FFFF => {
+                self.non_poll_activity = true;
+                0
+            }
+            0x0430_0000..=0x043F_FFFF => {
+                if (paddr & 0x0C) != 0x08 {
+                    self.non_poll_activity = true;
+                }
+                self.read_mi(paddr)
+            }
+            0x0440_0000..=0x044F_FFFF => {
+                if (paddr & 0x3C) != 0x10 {
+                    self.non_poll_activity = true;
+                }
+                self.vi.mmio_read(paddr)
+            }
+            0x0450_0000..=0x045F_FFFF => {
+                if (paddr & 0x1C) != 0x0C {
+                    self.non_poll_activity = true;
+                }
+                self.ai.mmio_read(paddr)
+            }
+            0x0460_0000..=0x046F_FFFF => {
+                if (paddr & 0x3C) != 0x10 {
+                    self.non_poll_activity = true;
+                }
+                self.read_pi(paddr)
+            }
+            0x0470_0000..=0x047F_FFFF => {
+                self.non_poll_activity = true;
+                self.read_ri(paddr)
+            }
+            0x0480_0000..=0x048F_FFFF => {
+                if (paddr & 0x1C) != 0x18 {
+                    self.non_poll_activity = true;
+                }
+                self.pif.mmio_read(paddr)
+            }
+            0x0800_0000..=0x0FFF_FFFF => {
+                self.non_poll_activity = true;
+                self.cart_save.cpu_read_u32(paddr - 0x0800_0000)
+            }
             0x1000_0000..=0x1FBF_FFFF => self.cart.read_u32_be(paddr - 0x1000_0000),
             0x1FC0_0000..=0x1FC0_07FF => {
+                self.non_poll_activity = true;
                 let off = paddr - 0x1FC0_0000;
                 u32::from_be_bytes([
                     self.pif.read_pif_u8(off),
@@ -672,7 +834,10 @@ impl N64Bus {
                     self.pif.read_pif_u8(off + 3),
                 ])
             }
-            _ => 0,
+            _ => {
+                self.non_poll_activity = true;
+                0
+            }
         }
     }
 
@@ -685,13 +850,28 @@ impl N64Bus {
                 }
             }
             0x0400_0000..=0x041F_FFFF => {
-                let is_sp_status = (paddr & 0x0FFF_FFFC) == sp_mmio::SP_STATUS;
+                let reg_addr = paddr & 0x0FFF_FFFC;
+                let is_sp_status = reg_addr == sp_mmio::SP_STATUS;
                 if is_sp_status && (val & sp_status_write::CLR_INTR) != 0 && (val & sp_status_write::SET_INTR) == 0 {
                     self.mi_intr &= !mi_intr::SP;
                 }
                 let was_halted = self.rcp.rsp.is_halted();
                 self.rcp.mmio_write_u32(paddr, val, &mut self.mem);
                 self.sync_rcp_interrupts();
+                // Track SP DMEM/IMEM and SP DMA writes so VR4300i block/JIT caches never run stale code.
+                if paddr < 0x0400_1000 {
+                    self.mem.sp_dmem_icache_dirty = true;
+                    self.yield_requested = true;
+                } else if paddr < 0x0400_2000 {
+                    self.mem.sp_imem_icache_dirty = true;
+                    self.yield_requested = true;
+                } else if reg_addr == sp_mmio::SP_RD_LEN {
+                    self.mem.sp_dmem_icache_dirty = true;
+                    self.mem.sp_imem_icache_dirty = true;
+                    self.yield_requested = true;
+                } else if reg_addr == sp_mmio::SP_WR_LEN {
+                    self.yield_requested = true;
+                }
                 // Yield CPU block immediately when RSP is unhalted so LLE RSP steps promptly!
                 if was_halted && !self.rcp.rsp.is_halted() {
                     self.yield_requested = true;
@@ -701,8 +881,10 @@ impl N64Bus {
             0x0430_0000..=0x043F_FFFF => self.write_mi(paddr, val),
             0x0440_0000..=0x044F_FFFF => {
                 self.vi.mmio_write(paddr, val);
-                if (paddr & 0x3C) == 0x10 {
-                    self.mi_intr &= !mi_intr::VI;
+                match paddr & 0x3C {
+                    0x04 => self.rcp.set_primary_fb_addr(self.vi.origin),
+                    0x10 => self.mi_intr &= !mi_intr::VI,
+                    _ => {}
                 }
             }
             0x0450_0000..=0x045F_FFFF => {
@@ -731,7 +913,7 @@ impl N64Bus {
 }
 
 impl BusVr4300 for N64Bus {
-    #[inline]
+    #[inline(always)]
     fn read8(&mut self, paddr: u32) -> u8 {
         if paddr < 0x03F0_0000 {
             let v = self.mem.read_rdram_u8(paddr as usize);
@@ -744,7 +926,10 @@ impl BusVr4300 for N64Bus {
             0x0400_0000..=0x0400_0FFF => self.rcp.rsp.dmem[(paddr & 0xFFF) as usize],
             0x0400_1000..=0x0400_1FFF => self.rcp.rsp.imem[(paddr & 0xFFF) as usize],
             0x1000_0000..=0x1FBF_FFFF => self.cart.read_u8_be(paddr - 0x1000_0000),
-            0x1FC0_0000..=0x1FC0_07FF => self.pif.read_pif_u8(paddr - 0x1FC0_0000),
+            0x1FC0_0000..=0x1FC0_07FF => {
+                self.non_poll_activity = true;
+                self.pif.read_pif_u8(paddr - 0x1FC0_0000)
+            }
             _ => {
                 let word = self.read_mmio_u32(paddr & !3);
                 let shift = (3 - (paddr & 3)) * 8;
@@ -757,7 +942,7 @@ impl BusVr4300 for N64Bus {
         v
     }
 
-    #[inline]
+    #[inline(always)]
     fn read16(&mut self, paddr: u32) -> u16 {
         let addr = paddr & !1;
         if addr < 0x03F0_0000 {
@@ -795,7 +980,7 @@ impl BusVr4300 for N64Bus {
         v
     }
 
-    #[inline]
+    #[inline(always)]
     fn read32(&mut self, paddr: u32) -> u32 {
         let addr = paddr & !3;
         if addr < 0x03F0_0000 {
@@ -812,8 +997,9 @@ impl BusVr4300 for N64Bus {
         v
     }
 
-    #[inline]
+    #[inline(always)]
     fn write8(&mut self, paddr: u32, val: u8) {
+        self.non_poll_activity = true;
         if self.mem.track_mem_access {
             self.mem.last_mem_access = Some((paddr, u32::from(val), true));
         }
@@ -824,9 +1010,13 @@ impl BusVr4300 for N64Bus {
         match paddr {
             0x0400_0000..=0x0400_0FFF => {
                 self.rcp.rsp.dmem[(paddr & 0xFFF) as usize] = val;
+                self.mem.sp_dmem_icache_dirty = true;
+                self.yield_requested = true;
             }
             0x0400_1000..=0x0400_1FFF => {
                 self.rcp.rsp.imem[(paddr & 0xFFF) as usize] = val;
+                self.mem.sp_imem_icache_dirty = true;
+                self.yield_requested = true;
             }
             0x1FC0_0000..=0x1FC0_07FF => {
                 self.pif.write_pif_u8(paddr - 0x1FC0_0000, val);
@@ -841,25 +1031,30 @@ impl BusVr4300 for N64Bus {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn write16(&mut self, paddr: u32, val: u16) {
+        self.non_poll_activity = true;
         let addr = paddr & !1;
         if self.mem.track_mem_access {
             self.mem.last_mem_access = Some((addr, u32::from(val), true));
         }
         if addr < 0x03F0_0000 {
-            self.mem.write_rdram_u16_be(addr as usize, val);
+            self.mem.write_rdram_u16_be_aligned(addr as usize, val);
             return;
         }
         match addr {
             0x0400_0000..=0x0400_0FFF => {
                 self.rcp.rsp.write_dmem_u16((addr & 0xFFF) as usize, val);
+                self.mem.sp_dmem_icache_dirty = true;
+                self.yield_requested = true;
             }
             0x0400_1000..=0x0400_1FFF => {
                 let off = (addr & 0xFFF) as usize;
                 let b = val.to_be_bytes();
                 self.rcp.rsp.imem[off] = b[0];
                 self.rcp.rsp.imem[(off + 1) & 0xFFF] = b[1];
+                self.mem.sp_imem_icache_dirty = true;
+                self.yield_requested = true;
             }
             0x1FC0_0000..=0x1FC0_07FF => {
                 let off = addr - 0x1FC0_0000;
@@ -880,14 +1075,15 @@ impl BusVr4300 for N64Bus {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn write32(&mut self, paddr: u32, val: u32) {
+        self.non_poll_activity = true;
         let addr = paddr & !3;
         if self.mem.track_mem_access {
             self.mem.last_mem_access = Some((addr, val, true));
         }
         if addr < 0x03F0_0000 {
-            self.mem.write_rdram_u32_be(addr as usize, val);
+            self.mem.write_rdram_u32_be_aligned(addr as usize, val);
             return;
         }
         self.write_mmio_u32(addr, val);

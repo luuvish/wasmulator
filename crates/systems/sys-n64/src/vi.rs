@@ -87,6 +87,7 @@ impl VideoInterface {
     }
 
     /// Reads one 32-bit VI MMIO register (`0x0440_0000..=0x0440_0037`).
+    #[inline]
     pub fn mmio_read(&self, phys_addr: u32) -> u32 {
         match phys_addr & 0x3C {
             0x00 => self.ctrl,
@@ -240,6 +241,7 @@ impl VideoInterface {
                 let apply_aa = video_opts.vi_aa_divot
                     && (self.ctrl & vi_ctrl::AA_MODE_MASK) != vi_ctrl::AA_MODE_DISABLED;
 
+                let w_usize = width as usize;
                 for y in 0..height {
                     let Some(row) = surf.row_mut(y) else {
                         break;
@@ -247,37 +249,69 @@ impl VideoInterface {
                     let row_px_base = y as usize * fb_stride_px;
                     match pixel_type {
                         vi_ctrl::TYPE_RGBA5551 => {
-                            for x in 0..width as usize {
-                                let addr = origin + (row_px_base + x) * 2;
-                                let (r, g, b) = if addr + 1 < rdram.len() {
-                                    let raw = u16::from_be_bytes([rdram[addr], rdram[addr + 1]]);
+                            let row_byte_start = origin + row_px_base * 2;
+                            let row_byte_end = row_byte_start + w_usize * 2;
+                            if row_byte_end <= rdram.len() {
+                                for (src, dst) in rdram[row_byte_start..row_byte_end]
+                                    .chunks_exact(2)
+                                    .zip(row.chunks_exact_mut(4))
+                                {
+                                    let raw = u16::from_be_bytes([src[0], src[1]]);
                                     let r5 = ((raw >> 11) & 0x1F) as u8;
                                     let g5 = ((raw >> 6) & 0x1F) as u8;
                                     let b5 = ((raw >> 1) & 0x1F) as u8;
-                                    ((r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2))
-                                } else {
-                                    (0, 0, 0)
-                                };
-                                let off = x * 4;
-                                row[off] = r;
-                                row[off + 1] = g;
-                                row[off + 2] = b;
-                                row[off + 3] = 0xFF;
+                                    dst[0] = (r5 << 3) | (r5 >> 2);
+                                    dst[1] = (g5 << 3) | (g5 >> 2);
+                                    dst[2] = (b5 << 3) | (b5 >> 2);
+                                    dst[3] = 0xFF;
+                                }
+                            } else {
+                                for x in 0..w_usize {
+                                    let addr = origin + (row_px_base + x) * 2;
+                                    let (r, g, b) = if addr + 1 < rdram.len() {
+                                        let raw = u16::from_be_bytes([rdram[addr], rdram[addr + 1]]);
+                                        let r5 = ((raw >> 11) & 0x1F) as u8;
+                                        let g5 = ((raw >> 6) & 0x1F) as u8;
+                                        let b5 = ((raw >> 1) & 0x1F) as u8;
+                                        ((r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2))
+                                    } else {
+                                        (0, 0, 0)
+                                    };
+                                    let off = x * 4;
+                                    row[off] = r;
+                                    row[off + 1] = g;
+                                    row[off + 2] = b;
+                                    row[off + 3] = 0xFF;
+                                }
                             }
                         }
                         vi_ctrl::TYPE_RGBA8888 => {
-                            for x in 0..width as usize {
-                                let addr = origin + (row_px_base + x) * 4;
-                                let (r, g, b) = if addr + 3 < rdram.len() {
-                                    (rdram[addr], rdram[addr + 1], rdram[addr + 2])
-                                } else {
-                                    (0, 0, 0)
-                                };
-                                let off = x * 4;
-                                row[off] = r;
-                                row[off + 1] = g;
-                                row[off + 2] = b;
-                                row[off + 3] = 0xFF;
+                            let row_byte_start = origin + row_px_base * 4;
+                            let row_byte_end = row_byte_start + w_usize * 4;
+                            if row_byte_end <= rdram.len() {
+                                for (src, dst) in rdram[row_byte_start..row_byte_end]
+                                    .chunks_exact(4)
+                                    .zip(row.chunks_exact_mut(4))
+                                {
+                                    dst[0] = src[0];
+                                    dst[1] = src[1];
+                                    dst[2] = src[2];
+                                    dst[3] = 0xFF;
+                                }
+                            } else {
+                                for x in 0..w_usize {
+                                    let addr = origin + (row_px_base + x) * 4;
+                                    let (r, g, b) = if addr + 3 < rdram.len() {
+                                        (rdram[addr], rdram[addr + 1], rdram[addr + 2])
+                                    } else {
+                                        (0, 0, 0)
+                                    };
+                                    let off = x * 4;
+                                    row[off] = r;
+                                    row[off + 1] = g;
+                                    row[off + 2] = b;
+                                    row[off + 3] = 0xFF;
+                                }
                             }
                         }
                         _ => {}

@@ -623,24 +623,49 @@ pub fn apply_hle_pif_boot(
         cart.read_bytes_be(0, &mut sp_dmem[..copy_len]);
     }
 
-    // 2. Determine CIC boot seed and effective initial KSEG0 PC.
+    // 2. Determine CIC boot seed, TV type, and reset type.
     let cic = cart.cic;
+    let tv_type: u32 = if is_pal { 0 } else { 1 };
+    let reset_type: u32 = match reset_kind {
+        ResetKind::Hard => 0,
+        ResetKind::Soft => 1,
+    };
+
+    // 3. Initialize canonical VR4300i COP0 registers (Kernel mode, CU0|CU1|FR, BEV=0).
+    cpu.cop0.write32(cop0::reg::STATUS, 0x3400_0000);
+    cpu.cop0.write32(cop0::reg::CONFIG, 0x0006_E463);
+    cpu.cop0.write32(cop0::reg::COUNT, 0x0000_5000);
+    cpu.cop0.write32(cop0::reg::COMPARE, 0);
+
+    // 4. Initialize canonical PIF IPL2 -> IPL3 GPR handoff registers.
+    cpu.gpr = [0u64; 32];
+    cpu.gpr[reg::T3] = 0xFFFF_FFFF_A400_0040;
+    cpu.gpr[reg::S3] = 0; // ROM type = cartridge
+    cpu.gpr[reg::S4] = u64::from(tv_type); // TV type (0 = PAL, 1 = NTSC, 2 = MPAL)
+    cpu.gpr[reg::S5] = u64::from(reset_type); // Reset type (0 = cold, 1 = NMI)
+    cpu.gpr[reg::S6] = u64::from(cic.boot_seed()); // CIC boot seed (0x3F for 6102)
+    cpu.gpr[reg::S7] = 0; // Version
+    cpu.gpr[reg::SP] = 0xFFFF_FFFF_A400_1FF0;
+    cpu.gpr[reg::RA] = 0xFFFF_FFFF_A400_1550;
+
+    // 5. Custom IPL3 / 4 KiB intro path: execute IPL3 directly from SP DMEM `0xFFFF_FFFF_A400_0040`.
+    if cart.is_loaded() && cart.should_run_ipl3() {
+        cpu.pc = 0xFFFF_FFFF_A400_0040;
+        cpu.in_delay_slot = false;
+        cpu.delay_slot_pc = 0;
+        return;
+    }
+
+    // 6. Standard fast HLE post-IPL3 boot: copy initial cartridge payload (`0x1000..`) into RDRAM.
     let effective_pc = cic.effective_boot_pc(cart.header.boot_pc);
     let load_phys = (effective_pc & 0x007F_FFFF) as usize;
-
-    // 3. Copy up to 1 MiB of cartridge code starting at ROM offset 0x1000 into RDRAM.
     if cart.is_loaded() && cart.rom_len > 0x1000 && load_phys < rdram.len() {
         let max_rom_copy = (cart.rom_len - 0x1000).min(0x0010_0000) as usize;
         let copy_len = max_rom_copy.min(rdram.len() - load_phys);
         cart.read_bytes_be(0x1000, &mut rdram[load_phys..load_phys + copy_len]);
     }
 
-    // 4. Write canonical N64 OS low-memory boot variables (big-endian).
-    let tv_type: u32 = if is_pal { 0 } else { 1 };
-    let reset_type: u32 = match reset_kind {
-        ResetKind::Hard => 0,
-        ResetKind::Soft => 1,
-    };
+    // 7. Write canonical N64 OS low-memory boot variables (big-endian).
     let mem_size = rdram.len() as u32;
     let write_be = |buf: &mut [u8], off: usize, val: u32| {
         if off + 4 <= buf.len() {
@@ -658,24 +683,7 @@ pub fn apply_hle_pif_boot(
         write_be(rdram, 0x03F0, mem_size); // CIC-6105 alternate osMemSize location
     }
 
-    // 5. Initialize canonical VR4300i COP0 registers (Kernel mode, CU0|CU1|FR, BEV=0).
-    cpu.cop0.write32(cop0::reg::STATUS, 0x3400_0000);
-    cpu.cop0.write32(cop0::reg::CONFIG, 0x0006_E463);
-    cpu.cop0.write32(cop0::reg::COUNT, 0x0000_5000);
-    cpu.cop0.write32(cop0::reg::COMPARE, 0);
-
-    // 6. Initialize canonical post-IPL3 GPR handoff registers.
-    cpu.gpr = [0u64; 32];
-    cpu.gpr[reg::T3] = 0xFFFF_FFFF_A400_0040;
-    cpu.gpr[reg::S3] = 0; // ROM type = cartridge
-    cpu.gpr[reg::S4] = u64::from(tv_type);
-    cpu.gpr[reg::S5] = u64::from(reset_type);
-    cpu.gpr[reg::S6] = u64::from(cic.boot_seed());
-    cpu.gpr[reg::S7] = 0; // version
-    cpu.gpr[reg::SP] = 0xFFFF_FFFF_A400_1FF0;
-    cpu.gpr[reg::RA] = 0xFFFF_FFFF_A400_1550;
-
-    // CIC-specific canonical register seeds left by IPL3.
+    // 8. CIC-specific canonical register seeds left by retail IPL3.
     match cic {
         CicVariant::Cic6101 | CicVariant::Cic6102 => {
             cpu.gpr[reg::T4] = 0xFFFF_FFFF_D173_1BE9;

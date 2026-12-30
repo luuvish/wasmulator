@@ -38,7 +38,7 @@ pub use cart::{
     ieee_crc32, CartSave, CartridgeRom, CicVariant, FlashRam, FlashRamMode, RomEndian, RomHeader,
     N64_MAGIC, N64_MIN_ROM_BYTES, V64_MAGIC, Z64_MAGIC,
 };
-pub use debug::N64_MEMORY_REGIONS;
+pub use debug::{N64_MEMORY_REGIONS, N64_MEMORY_REGIONS_4MB};
 pub use machine::{N64Machine, N64SchedulerState, N64_SCHEMA_VERSION};
 pub use pif::{
     apply_hle_pif_boot, clamp_n64_octagonal_stick, joybus_data_crc, n64_btn, si_status,
