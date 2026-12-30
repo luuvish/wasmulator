@@ -93,13 +93,14 @@ pub mod compute_header_flags {
     pub const ZBUF_ENABLE: u32 = 1 << 5;
 }
 
-/// `UploadTexture` sampling flag bits.
+/// `UploadTexture` sampling flag bits (locked bit-for-bit with Slot 0 `tex_flags` / `N64_TEX_FLAG`).
 pub mod tex_upload_flags {
-    pub const CLAMP_S: u16 = 1 << 0;
-    pub const CLAMP_T: u16 = 1 << 1;
-    pub const NEAREST: u16 = 1 << 2;
+    pub const TEXTURED: u16 = 1 << 0;
+    pub const CLAMP_S: u16 = 1 << 1;
+    pub const CLAMP_T: u16 = 1 << 2;
     pub const MIRROR_S: u16 = 1 << 3;
     pub const MIRROR_T: u16 = 1 << 4;
+    pub const BILINEAR: u16 = 1 << 5;
 }
 
 /// Clamps N64 internal resolution scaling to `1..=4`.
@@ -702,27 +703,32 @@ impl RdpFrame {
                 virtual_rtt_bind = Some(src_rtt);
             } else {
                 let tile = &rdp.tiles[(tile_idx & 7) as usize];
-                let up_flags: u16 = (if tile.clamp_s {
-                    tex_upload_flags::CLAMP_S
-                } else {
-                    0
-                }) | (if tile.clamp_t {
-                    tex_upload_flags::CLAMP_T
-                } else {
-                    0
-                }) | (if !rdp.other_modes.bilinear() {
-                    tex_upload_flags::NEAREST
-                } else {
-                    0
-                }) | (if tile.mirror_s {
-                    tex_upload_flags::MIRROR_S
-                } else {
-                    0
-                }) | (if tile.mirror_t {
-                    tex_upload_flags::MIRROR_T
-                } else {
-                    0
-                });
+                let up_flags: u16 = tex_upload_flags::TEXTURED
+                    | (if tile.clamp_s {
+                        tex_upload_flags::CLAMP_S
+                    } else {
+                        0
+                    })
+                    | (if tile.clamp_t {
+                        tex_upload_flags::CLAMP_T
+                    } else {
+                        0
+                    })
+                    | (if tile.mirror_s {
+                        tex_upload_flags::MIRROR_S
+                    } else {
+                        0
+                    })
+                    | (if tile.mirror_t {
+                        tex_upload_flags::MIRROR_T
+                    } else {
+                        0
+                    })
+                    | (if rdp.other_modes.bilinear() {
+                        tex_upload_flags::BILINEAR
+                    } else {
+                        0
+                    });
                 let (tw, th, hash, rgba) = rdp.tmem.decode_tile_rgba8888(
                     tile,
                     rdp.other_modes.tlut_en(),

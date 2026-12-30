@@ -1375,3 +1375,87 @@ fn rdp_tex_triangle_flip_rect_and_bind_virtual_rtt() {
     });
     assert!(saw_bind_rtt, "expected BindVirtualRtt referencing RTT slot 1");
 }
+
+#[test]
+fn wgp1_upload_texture_flags_match_slot0_tex_flags_parity() {
+    // Verify constant-level bit parity between `tex_upload_flags` and Slot 0 `tex_flags` (`N64_TEX_FLAG`).
+    assert_eq!(tex_upload_flags::TEXTURED as u32, tex_flags::TEXTURED);
+    assert_eq!(tex_upload_flags::CLAMP_S as u32, tex_flags::CLAMP_S);
+    assert_eq!(tex_upload_flags::CLAMP_T as u32, tex_flags::CLAMP_T);
+    assert_eq!(tex_upload_flags::MIRROR_S as u32, tex_flags::MIRROR_S);
+    assert_eq!(tex_upload_flags::MIRROR_T as u32, tex_flags::MIRROR_T);
+    assert_eq!(tex_upload_flags::BILINEAR as u32, tex_flags::BILINEAR);
+
+    let mut rcp = Rcp::new();
+    let mut mem = FlatRdram::new(64 * 1024);
+    rcp.set_primary_fb_addr(0x4000);
+    rcp.begin_frame();
+
+    mem.write_u16_be(0x1000, 0xF801);
+    mem.write_u16_be(0x1002, 0x07C1);
+
+    // Case 1: clamp_s=1, clamp_t=0, mirror_s=0, mirror_t=1, bilinear=1 (sample_type=2 at bits 44..45)
+    let cmds_a: [u64; 8] = [
+        ((rdp_cmd::SET_COLOR_IMAGE as u64) << 56) | (2 << 51) | (31 << 32) | 0x4000,
+        ((rdp_cmd::SET_SCISSOR as u64) << 56) | ((32u64 << 2) << 12) | (32u64 << 2),
+        ((rdp_cmd::SET_TEXTURE_IMAGE as u64) << 56) | (2 << 51) | (1 << 32) | 0x1000,
+        // SetTile: RGBA16, line=1, mirror_t (bit 18), clamp_s (bit 9)
+        ((rdp_cmd::SET_TILE as u64) << 56)
+            | (2 << 51)
+            | (1 << 41)
+            | (1 << 18)
+            | (1 << 9),
+        ((rdp_cmd::LOAD_TILE as u64) << 56) | ((1u64 << 2) << 12),
+        // SetOtherModes: OneCycle + bilinear (sample_type=2 << 44)
+        ((rdp_cmd::SET_OTHER_MODES as u64) << 56) | (2u64 << 44),
+        ((rdp_cmd::TEXTURE_RECTANGLE as u64) << 56) | ((8u64 << 2) << 44) | ((8u64 << 2) << 32),
+        ((1u64 << 10) << 16) | (1u64 << 10),
+    ];
+    rcp.execute_rdp_commands(&cmds_a, &mut mem);
+
+    // Case 2: clamp_s=0, clamp_t=1, mirror_s=1, mirror_t=0, bilinear=0 (point)
+    let cmds_b: [u64; 4] = [
+        // SetTile: RGBA16, line=1, clamp_t (bit 19), mirror_s (bit 8)
+        ((rdp_cmd::SET_TILE as u64) << 56)
+            | (2 << 51)
+            | (1 << 41)
+            | (1 << 19)
+            | (1 << 8),
+        ((rdp_cmd::SET_OTHER_MODES as u64) << 56), // OneCycle + point filter
+        ((rdp_cmd::TEXTURE_RECTANGLE as u64) << 56) | ((4u64 << 2) << 44) | ((4u64 << 2) << 32),
+        ((1u64 << 10) << 16) | (1u64 << 10),
+    ];
+    rcp.execute_rdp_commands(&cmds_b, &mut mem);
+
+    let mut buf = GpuCommandBuffer::with_capacity(4096);
+    rcp.emit_gpu_commands(&mut buf, ShaderPipelineId::Present2D);
+
+    let mut upload_flags_seen = Vec::new();
+    let mut slot0_tex_flags_seen = Vec::new();
+    for cmd in buf.iter() {
+        match cmd.opcode {
+            GpuCommandOpcode::UploadTexture => {
+                let payload_flags = u16::from_le_bytes([cmd.payload[14], cmd.payload[15]]);
+                assert_eq!(cmd.flags, payload_flags);
+                upload_flags_seen.push(payload_flags);
+            }
+            GpuCommandOpcode::SetUniforms => {
+                let slot = u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap());
+                if slot == 0 {
+                    let u0 = N64UniformSlot0::from_le_bytes(&cmd.payload[8..]).unwrap();
+                    slot0_tex_flags_seen.push((u0.vi_flags[2] as u32 & 0x3F) as u16);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let expected_a = tex_upload_flags::TEXTURED
+        | tex_upload_flags::CLAMP_S
+        | tex_upload_flags::MIRROR_T
+        | tex_upload_flags::BILINEAR;
+    let expected_b =
+        tex_upload_flags::TEXTURED | tex_upload_flags::CLAMP_T | tex_upload_flags::MIRROR_S;
+    assert_eq!(upload_flags_seen, vec![expected_a, expected_b]);
+    assert_eq!(slot0_tex_flags_seen, vec![expected_a, expected_b]);
+}
