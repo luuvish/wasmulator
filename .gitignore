@@ -71,6 +71,7 @@ node_modules/
 *.so
 *.dylib
 *.wasm
+*.node
 
 # OS & editor files
 .DS_Store
