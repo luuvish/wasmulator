@@ -11,7 +11,7 @@ Run 14 classic consoles, handhelds, and computers in the browser via `wasm32 + s
 [![Systems: 14 Ready / 35 Planned](https://img.shields.io/badge/Systems-14%20Ready%20%2F%2035%20Planned-brightgreen.svg)](#supported-systems)
 [![Clean-Room](https://img.shields.io/badge/Policy-Clean--Room-0f766e.svg)](docs/compliance/clean-room.md)
 
-[Features](#features) · [Supported Systems](#supported-systems) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Testing](#verification) · [Documentation](#documentation) · [한국어](#한국어-요약)
+[Features](#features) · [Supported Systems](#supported-systems) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Verification](#verification) · [Documentation](#documentation) · [한국어](#한국어-요약)
 
 </div>
 
@@ -68,19 +68,22 @@ Run 14 classic consoles, handhelds, and computers in the browser via `wasm32 + s
 
 **Prerequisites**:
 - **Rust** `1.97+` with `rustup target add wasm32-unknown-unknown`
-- **`wasm-bindgen-cli`** (`0.2.113`, for browser WASM builds)
+- **`wasm-bindgen-cli`** (`cargo install wasm-bindgen-cli --version 0.2.113`, matching `wasm-bindgen = "=0.2.113"` in `Cargo.toml`)
 - **Node.js** `18+` (`apps/web` dev server and `@wasmulator/server`)
 - **Python 3** (`3.11+`, stdlib-only, for open test-suite scripts)
 
 ### 1. Browser (Pure WebAssembly)
 
 ```bash
+# Install dev tooling (Vite + TypeScript; zero runtime dependencies)
+npm --prefix apps/web install
+
 # Build any implemented engine (nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98)
 npm --prefix apps/web run build:wasm:nes
 npm --prefix apps/web run build:wasm:psp
 
-# Launch the zero-runtime-dependency Vite + Vanilla TypeScript web app
-npm --prefix apps/web install && npm --prefix apps/web run dev
+# Launch the Vite + Vanilla TypeScript web app
+npm --prefix apps/web run dev
 ```
 
 ### 2. Browser + Local Native Server (`LocalServerProtocol v1`)
@@ -88,15 +91,18 @@ npm --prefix apps/web install && npm --prefix apps/web run dev
 Pair `apps/web` with either identical host for 64-bit native speed, Cranelift JIT, standalone `wgpu` rendering, adaptive Tier A lossless Raw/LZ4 (`≤ 640×480`, `< 0.5 ms`) & Tier B `WebCodecs` H.264/AV1 (`> 640×480`), 48 kHz PCM audio, and 0-copy local file + drag-and-drop streaming:
 
 ```bash
+# Build apps/web/dist first so --serve-web has the static web bundle ready
+npm --prefix apps/web install && npm --prefix apps/web run build
+
 # Pure Rust single-binary host (zero Node.js dependency)
 cargo run --release -p wasmulator-cli -- serve --serve-web apps/web/dist --roms-dir ~/roms --saves-dir ~/saves
 
-# Node.js napi-rs host (zero Rust toolchain for published packages)
-npx @wasmulator/server --serve-web --roms-dir ~/roms --saves-dir ~/saves
+# Node.js napi-rs host from source (no prebuilt .node binaries in Git)
+cargo build --release -p wasmulator-server-napi && node apps/server/bin/wasmulator-server.mjs --serve-web apps/web/dist --roms-dir ~/roms --saves-dir ~/saves
 ```
 
-- **Local dev**: Build the web bundle (`npm --prefix apps/web run build` to populate `apps/web/dist` for `--serve-web`) and native addon (`cargo build --release -p wasmulator-server-napi`, no `.node` binaries in Git) before running locally; `--serve-web` sends COOP/COEP headers for Safari, Chromium, and Firefox.
-- **Security**: Strict `127.0.0.1` loopback, 128-bit single-use pairing token, `Host`/`Origin` allowlist, and jailed `--roms-dir`/`--saves-dir`/`--firmware-dir` paths. See [`apps/server/README.md`](apps/server/README.md) for the JS/TS `startServer()` API.
+- **Zero-Rust npm CLI** *(once published to npm)*: `npx @wasmulator/server --serve-web --roms-dir ~/roms --saves-dir ~/saves`
+- **Security & COOP/COEP**: `--serve-web` sends COOP/COEP headers for Safari, Chromium, and Firefox; both hosts enforce strict `127.0.0.1` loopback, a 128-bit single-use pairing token, `Host`/`Origin` allowlists, and jailed `--roms-dir`/`--saves-dir`/`--firmware-dir` paths. See [`apps/server/README.md`](apps/server/README.md) for the JS/TS `startServer()` API.
 
 ### 3. Native CLI, Full Terminal TUI & GDB Debugger
 
@@ -124,25 +130,29 @@ cargo run --release -p wasmulator-cli -- debug --system psx --media demo.psexe -
 ```text
 +----------------------------------------------------------------------------+
 | Tier 4: Applications (apps/web, apps/cli, apps/server)                     |
-|  - apps/web     Vite + Vanilla TS (zero deps), WasmHybridCore &            |
-|                 LocalServerCore, WebGPU/WebGL2, AudioWorklet, OPFS         |
-|  - apps/cli     `wasmulator`: run, tui, bench, compare, movie, test-suite, |
-|                 debug --gdb, serve                                         |
-|  - apps/server  `@wasmulator/server` (zero deps): npx CLI & startServer()  |
-+-------------------------+-------------------------+------------------------+
-                          |                         |
-     [Browser: wasm32 + simd128]      [Native 64-bit: LocalServerProtocol v1]
-      core/wasm-abi + jit-wasm           ws://127.0.0.1 + core/jit-native
-                          |                         |
-                          |   +---------------------v------------------------+
-                          |   | Tier 3: Native Host Stack (crates/host/, 4)  |
-                          |   |  - engine         14-sys factory & 0-copy IO |
-                          |   |  - renderer-wgpu  standalone Metal/Vk/DX12   |
-                          |   |  - server         WS/HTTP, auth, video/audio |
-                          |   |  - server-napi    thin napi-rs FFI bindings  |
-                          |   +---------------------+------------------------+
-                          |                         |
-+-------------------------v-------------------------v------------------------+
++----------------------------+-------------------------+---------------------+
+| apps/web (Vite + TS)       | apps/cli (wasmulator)   | apps/server (Node)  |
+| WasmHybrid OR LocalServer  | run, tui, bench, movie, | @wasmulator/server  |
+| WebGPU/WebGL2, Audio, OPFS | compare, test-suite,    | npx CLI &           |
+| (zero runtime deps)        | debug --gdb, serve      | startServer()       |
++---------+------------+-----+--------------+----------+----------+----------+
+          |            |                    |                     |
+          |     [ws://127.0.0.1]    in-process (Rust)        napi-rs FFI
+          |  LocalServerProtocol v1   host/engine &       host/server-napi
+          |     (-> host/server)       host/server                |
+          |            |                    |                     |
+          |            +-----------+        |                     |
+          |                        |        |                     |
+          |                   +----v--------v---------------------v----------+
+          |                   | Tier 3: Native Host Stack (crates/host/, 4)  |
+[Browser: wasm32 + simd128]   |  - server         WS/HTTP, auth, video/audio |
+ core/wasm-abi + jit-wasm     |  - engine         14-sys factory & 0-copy IO |
+          |                   |  - renderer-wgpu  standalone Metal/Vk/DX12   |
+          |                   |  - server-napi    thin napi-rs FFI bindings  |
+          |                   +----------------------+-----------------------+
+          |                                          | 64-bit native
+          |                                          | + core/jit-native
++---------v------------------------------------------v-----------------------+
 | Tier 2: System Engines (crates/systems/ -- 14 implemented / 35 planned)    |
 |  sys-nes, sys-msx, sys-snes, sys-nds, sys-psp, sys-gba, sys-gb,            |
 |  sys-psx, sys-pce, sys-pc88, sys-md, sys-sms, sys-x68k, sys-pc98           |
@@ -178,12 +188,12 @@ Three-tier clean-room testing and compliance pipeline ([`docs/architecture/04-ve
 # Fetch & SHA-256 verify open test suites into git-ignored local/test-suites/
 python3 tools/test-fetch/fetch-suites.py --system nes
 
-# Run Rust workspace tests & declarative system test suites
-cargo test --workspace --release
-cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/nes.toml
+# Run Rust workspace tests
+cargo test --workspace
 
-# Run Dual-Host Local Native Server conformance (Rust CLI + Node napi-rs) & Web checks
+# Build release CLI & Node napi-rs host, then run declarative suites & dual-host conformance
 cargo build --release -p wasmulator-cli -p wasmulator-server-napi
+cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/nes.toml
 WASMULATOR_RUST_CLI_BIN="$(pwd)/target/release/wasmulator" npm --prefix apps/server test
 npm --prefix apps/web run typecheck && npm --prefix apps/web test
 
@@ -225,7 +235,7 @@ npm --prefix apps/web run typecheck && npm --prefix apps/web test
 - **개요**: **wasmulator**는 **MIT 라이선스**와 **엄격한 클린룸 원칙** 아래 Rust로 개발하는 성능 우선 멀티 시스템 에뮬레이션 플랫폼입니다.
 - **4-Tier 아키텍처**: **49개 Rust 크레이트**(`crates/core` 5, `crates/chips` 25, `crates/systems` 14, `crates/host` 4, `apps/cli` 1)와 **3개 앱**(`apps/web`, `apps/cli`, `apps/server`)으로 구성되어 브라우저 `wasm32 + simd128`과 64비트 네이티브 실행이 대칭 동작합니다.
 - **지원 기종 (14종 구현 / 35종 계획)**: `NES`, `MSX1/2/2+`, `SNES`, `NDS`, `PSP`, `GBA`, `GB/GBC`, `PS1`, `PC Engine/SGX/CD²`, `PC-8801`, `Mega Drive`, `SMS/GG/SG-1000`, `Sharp X68000/X68030`, `PC-9801/PC-9821` 14종이 완료되었으며, 다음 예정은 `N64`·`Dreamcast`를 포함한 21종입니다. *(PlayStation 3, Nintendo Switch, Nintendo Wii는 명시적 비목표)*
-- **핵심 기능 & 로컬 서버**: WebGPU/WebGL2 `1×–4×` 3D, 2-백엔드 JIT(`jit-wasm` + Cranelift `jit-native`), 독립 `wgpu` 및 이중 로컬 서버(`wasmulator serve` & `npx @wasmulator/server`), 48 kHz Sinc DRC, 실시간 Rewind, `.wstate`/`.wmov`, CoW `WCOV` HDD, 2벌식 키보드, 풀 터미널 TUI 및 GDB 스텁을 지원합니다.
+- **핵심 기능 & 로컬 서버**: WebGPU/WebGL2 `1×–4×` 3D, 2-백엔드 JIT(`jit-wasm` + Cranelift `jit-native`), 독립 `wgpu` 및 이중 로컬 서버(`wasmulator serve` & `npx @wasmulator/server`), 48 kHz Sinc DRC, 실시간 Rewind, `.wstate`/`.wmov`, CoW `WCOV` HDD, 한국어 2벌식 키보드, 풀 터미널 TUI 및 GDB 스텁을 지원합니다.
 - **저작권·보안 원칙**: 상용 ROM/BIOS 및 암호화 키(Kirk, Blowfish, CPS-2/Kabuki XOR, Neo Geo, 3DS AES/boot9, Vita F00D 등)를 일절 포함하지 않으며, 로컬 서버는 `127.0.0.1` 루프백·일회용 128비트 토큰·`Host`/`Origin` 허용 목록·격리 디렉터리로 보호됩니다.
 
 ---
