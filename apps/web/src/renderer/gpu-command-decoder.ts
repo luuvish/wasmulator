@@ -298,8 +298,13 @@ export const N64_RDP1_FLAG = {
   ZBUF_ENABLE: 1 << 5,
 } as const;
 
+/** Locked multi-snapshot TMEM switch marker encoded inside RDP Nop (`0x00`) words. */
+export const N64_RDP_TMEM_MARKER_HI_PREFIX = 0x0054;
+export const N64_RDP_TMEM_MARKER_LO = 0x544d454d; // ASCII "TMEM"
+
 /** N64 RDP 64-bit command opcodes (bits 56..61, i.e. `(hi >>> 24) & 0x3f`). */
 export const N64_RDP_CMD = {
+  NOP: 0x00,
   FILL_TRIANGLE: 0x08,
   FILL_ZBUF_TRIANGLE: 0x09,
   TEXTURE_TRIANGLE: 0x0a,
@@ -3471,8 +3476,8 @@ export function createDefaultN64RdpSlot0(
     envColor: [1, 1, 1, 1],
     fogColor: [0, 0, 0, 1],
     blendColor: [0, 0, 0, 0],
-    // Standard 1-cycle SHADE combiner: (0 - 0) * 0 + SHADE (a=15, b=15, c=31, d=4)
-    combineRegs: [0x00ffffff, 0xffff29ff, 0x00000000, 0x00000000],
+    // Standard 1-cycle / 2-cycle SHADE combiner: (0 - 0) * 0 + SHADE (a=15, b=15, c=31, d=4 in both cycles)
+    combineRegs: [0x00ffffff, 0xfffe793c, 0x00000000, 0x00000000],
     viFlags: [
       w,
       h,
@@ -3728,21 +3733,24 @@ function evalN64CcRgb(
   selD: number,
   comb: readonly [number, number, number, number],
   tex0: readonly [number, number, number, number],
+  tex1: readonly [number, number, number, number],
   prim: readonly [number, number, number, number],
   shade: readonly [number, number, number, number],
   env: readonly [number, number, number, number],
+  lodFrac: number,
   primLod: number,
+  noise = 0.5,
 ): [number, number, number] {
   const pickA = (s: number): readonly [number, number, number] => {
     switch (s) {
       case 0: return [comb[0], comb[1], comb[2]];
-      case 1:
-      case 2: return [tex0[0], tex0[1], tex0[2]];
+      case 1: return [tex0[0], tex0[1], tex0[2]];
+      case 2: return [tex1[0], tex1[1], tex1[2]];
       case 3: return [prim[0], prim[1], prim[2]];
       case 4: return [shade[0], shade[1], shade[2]];
       case 5: return [env[0], env[1], env[2]];
       case 6: return [1, 1, 1];
-      case 7: return [0.5, 0.5, 0.5];
+      case 7: return [noise, noise, noise];
       default: return [0, 0, 0];
     }
   };
@@ -3754,12 +3762,12 @@ function evalN64CcRgb(
     if (s <= 6) return pickA(s);
     switch (s) {
       case 7: return [comb[3], comb[3], comb[3]];
-      case 8:
-      case 9: return [tex0[3], tex0[3], tex0[3]];
+      case 8: return [tex0[3], tex0[3], tex0[3]];
+      case 9: return [tex1[3], tex1[3], tex1[3]];
       case 10: return [prim[3], prim[3], prim[3]];
       case 11: return [shade[3], shade[3], shade[3]];
       case 12: return [env[3], env[3], env[3]];
-      case 13:
+      case 13: return [lodFrac, lodFrac, lodFrac];
       case 14: return [primLod, primLod, primLod];
       case 15: return [1, 1, 1];
       default: return [0, 0, 0];
@@ -3784,16 +3792,18 @@ function evalN64CcAlpha(
   selD: number,
   comb: readonly [number, number, number, number],
   tex0: readonly [number, number, number, number],
+  tex1: readonly [number, number, number, number],
   prim: readonly [number, number, number, number],
   shade: readonly [number, number, number, number],
   env: readonly [number, number, number, number],
+  lodFrac: number,
   primLod: number,
 ): number {
   const pickAbd = (s: number): number => {
     switch (s) {
       case 0: return comb[3];
-      case 1:
-      case 2: return tex0[3];
+      case 1: return tex0[3];
+      case 2: return tex1[3];
       case 3: return prim[3];
       case 4: return shade[3];
       case 5: return env[3];
@@ -3802,10 +3812,272 @@ function evalN64CcAlpha(
     }
   };
   const pickC = (s: number): number => {
-    if (s === 0 || s === 6) return primLod;
+    if (s === 0) return lodFrac;
+    if (s === 6) return primLod;
     return pickAbd(s);
   };
   return Math.max(0, Math.min(1, (pickAbd(selA) - pickAbd(selB)) * pickC(selC) + pickAbd(selD)));
+}
+
+function evalN64Combiner2Cycle(
+  combineHi: number,
+  combineLo: number,
+  cycleType: number,
+  tex0: readonly [number, number, number, number],
+  tex1: readonly [number, number, number, number],
+  prim: readonly [number, number, number, number],
+  shade: readonly [number, number, number, number],
+  env: readonly [number, number, number, number],
+  lodFrac: number,
+  primLod: number,
+  noise: number,
+): [number, number, number, number] {
+  const aRgb0 = (combineHi >>> 20) & 15;
+  const cRgb0 = (combineHi >>> 15) & 31;
+  const aA0 = (combineHi >>> 12) & 7;
+  const cA0 = (combineHi >>> 9) & 7;
+  const aRgb1 = (combineHi >>> 5) & 15;
+  const cRgb1 = combineHi & 31;
+
+  const bRgb0 = (combineLo >>> 28) & 15;
+  const bRgb1 = (combineLo >>> 24) & 15;
+  const aA1 = (combineLo >>> 21) & 7;
+  const cA1 = (combineLo >>> 18) & 7;
+  const dRgb0 = (combineLo >>> 15) & 7;
+  const bA0 = (combineLo >>> 12) & 7;
+  const dA0 = (combineLo >>> 9) & 7;
+  const dRgb1 = (combineLo >>> 6) & 7;
+  const bA1 = (combineLo >>> 3) & 7;
+  const dA1 = combineLo & 7;
+
+  const z4: [number, number, number, number] = [0, 0, 0, 0];
+  if (cycleType === 0) {
+    // Hardware 1-Cycle mode evaluates Cycle 1 (sub_a_rgb1..add_a1), NOT Cycle 0
+    const rgb1 = evalN64CcRgb(aRgb1, bRgb1, cRgb1, dRgb1, z4, tex0, tex1, prim, shade, env, lodFrac, primLod, noise);
+    const a1 = evalN64CcAlpha(aA1, bA1, cA1, dA1, z4, tex0, tex1, prim, shade, env, lodFrac, primLod);
+    return [rgb1[0], rgb1[1], rgb1[2], a1];
+  }
+
+  const rgb0 = evalN64CcRgb(aRgb0, bRgb0, cRgb0, dRgb0, z4, tex0, tex1, prim, shade, env, lodFrac, primLod, noise);
+  const a0 = evalN64CcAlpha(aA0, bA0, cA0, dA0, z4, tex0, tex1, prim, shade, env, lodFrac, primLod);
+  const c0: [number, number, number, number] = [rgb0[0], rgb0[1], rgb0[2], a0];
+
+  const rgb1 = evalN64CcRgb(aRgb1, bRgb1, cRgb1, dRgb1, c0, tex1, tex0, prim, shade, env, lodFrac, primLod, noise);
+  const a1 = evalN64CcAlpha(aA1, bA1, cA1, dA1, c0, tex1, tex0, prim, shade, env, lodFrac, primLod);
+  return [rgb1[0], rgb1[1], rgb1[2], a1];
+}
+
+function selectN64BlendP(
+  pSel: number,
+  inRgb: readonly [number, number, number],
+  memRgb: readonly [number, number, number],
+  blendCol: readonly [number, number, number, number],
+  fogCol: readonly [number, number, number, number],
+): [number, number, number] {
+  if (pSel === 1) return [memRgb[0], memRgb[1], memRgb[2]];
+  if (pSel === 2) return [blendCol[0], blendCol[1], blendCol[2]];
+  if (pSel === 3) return [fogCol[0], fogCol[1], fogCol[2]];
+  return [inRgb[0], inRgb[1], inRgb[2]];
+}
+
+function evalN64BlenderCycle(
+  pSel: number,
+  aSel: number,
+  mSel: number,
+  bSel: number,
+  inRgb: readonly [number, number, number],
+  inA: number,
+  memRgb: readonly [number, number, number],
+  memA: number,
+  blendCol: readonly [number, number, number, number],
+  fogCol: readonly [number, number, number, number],
+  shadeA: number,
+): [number, number, number] {
+  const p = selectN64BlendP(pSel, inRgb, memRgb, blendCol, fogCol);
+  const m = selectN64BlendP(mSel, inRgb, memRgb, blendCol, fogCol);
+  let a = inA;
+  if (aSel === 1) a = fogCol[3];
+  else if (aSel === 2) a = shadeA;
+  else if (aSel === 3) a = 0;
+
+  let b = 1 - a;
+  if (bSel === 1) b = memA;
+  else if (bSel === 2) b = 1;
+  else if (bSel === 3) b = 0;
+
+  const denom = Math.max(0.0001, a + b);
+  return [
+    Math.max(0, Math.min(1, (p[0] * a + m[0] * b) / denom)),
+    Math.max(0, Math.min(1, (p[1] * a + m[1] * b) / denom)),
+    Math.max(0, Math.min(1, (p[2] * a + m[2] * b) / denom)),
+  ];
+}
+
+function applyN64RdpBlender(
+  cycleType: number,
+  otherLo: number,
+  cc: readonly [number, number, number, number],
+  memRgb: readonly [number, number, number],
+  memA: number,
+  blendCol: readonly [number, number, number, number],
+  fogCol: readonly [number, number, number, number],
+  shadeA: number,
+): [number, number, number] {
+  const forceBlend = (otherLo & 0x4000) !== 0;
+  const imageReadEn = (otherLo & 0x0040) !== 0;
+  const p0 = (otherLo >>> 30) & 3;
+  const a0 = (otherLo >>> 26) & 3;
+  const m0 = (otherLo >>> 22) & 3;
+  const b0 = (otherLo >>> 18) & 3;
+  const inRgb: [number, number, number] = [cc[0], cc[1], cc[2]];
+  if (cycleType === 1) {
+    const c0 = evalN64BlenderCycle(p0, a0, m0, b0, inRgb, cc[3], memRgb, memA, blendCol, fogCol, shadeA);
+    const p1 = (otherLo >>> 28) & 3;
+    if (forceBlend || imageReadEn) {
+      const a1 = (otherLo >>> 24) & 3;
+      const m1 = (otherLo >>> 20) & 3;
+      const b1 = (otherLo >>> 16) & 3;
+      return evalN64BlenderCycle(p1, a1, m1, b1, c0, cc[3], memRgb, memA, blendCol, fogCol, shadeA);
+    }
+    return selectN64BlendP(p1, c0, memRgb, blendCol, fogCol);
+  }
+  if (forceBlend) {
+    return evalN64BlenderCycle(p0, a0, m0, b0, inRgb, cc[3], memRgb, memA, blendCol, fogCol, shadeA);
+  }
+  return selectN64BlendP(p0, inRgb, memRgb, blendCol, fogCol);
+}
+
+function decodeN64ZWord(raw16: number): number {
+  const z14 = (raw16 >>> 2) & 0x3fff;
+  const exp = (z14 >>> 11) & 7;
+  const mant = z14 & 0x7ff;
+  switch (exp) {
+    case 0: return mant << 6;
+    case 1: return 0x20000 + (mant << 5);
+    case 2: return 0x30000 + (mant << 4);
+    case 3: return 0x38000 + (mant << 3);
+    case 4: return 0x3c000 + (mant << 2);
+    case 5: return 0x3e000 + (mant << 1);
+    case 6: return 0x3f000 + mant;
+    default: return 0x3f800 + mant;
+  }
+}
+
+function packN64Rgba16(rgb: readonly [number, number, number]): number {
+  const r5 = Math.floor(Math.max(0, Math.min(1, rgb[0])) * 31 + 0.5) & 31;
+  const g5 = Math.floor(Math.max(0, Math.min(1, rgb[1])) * 31 + 0.5) & 31;
+  const b5 = Math.floor(Math.max(0, Math.min(1, rgb[2])) * 31 + 0.5) & 31;
+  return (r5 << 11) | (g5 << 6) | (b5 << 1) | 1;
+}
+
+function decodeN64Rgba16(px: number): [number, number, number, number] {
+  return [
+    ((px >>> 11) & 31) / 31,
+    ((px >>> 6) & 31) / 31,
+    ((px >>> 1) & 31) / 31,
+    (px & 1) !== 0 ? 1 : 0,
+  ];
+}
+
+function unpackN64RdpColorBe(word: number): [number, number, number, number] {
+  return [
+    ((word >>> 24) & 255) / 255,
+    ((word >>> 16) & 255) / 255,
+    ((word >>> 8) & 255) / 255,
+    (word & 255) / 255,
+  ];
+}
+
+interface CpuRefRdpTile {
+  fmt: number;
+  size: number;
+  line: number;
+  tmemAddr: number;
+  palette: number;
+  clampT: number;
+  mirrorT: number;
+  maskT: number;
+  shiftT: number;
+  clampS: number;
+  mirrorS: number;
+  maskS: number;
+  shiftS: number;
+  sl: number;
+  tl: number;
+  sh: number;
+  th: number;
+}
+
+function applyN64TileShift(coord: number, shift: number): number {
+  if (shift === 0) return coord;
+  if (shift <= 10) return coord / (1 << shift);
+  return coord * (1 << (16 - shift));
+}
+
+function wrapN64TileCoord(
+  rawIn: number,
+  lo: number,
+  hi: number,
+  clampEn: number,
+  mirrorEn: number,
+  mask: number,
+): number {
+  let c = rawIn;
+  if (clampEn !== 0 || mask === 0) {
+    c = Math.max(lo, Math.min(hi, c));
+  }
+  let ti = Math.floor(c - lo);
+  if (mask !== 0) {
+    const mBits = Math.min(mask, 10);
+    const wrapMask = (1 << mBits) - 1;
+    const mirrorBit = 1 << mBits;
+    if (mirrorEn !== 0 && (ti & mirrorBit) !== 0) {
+      ti = (~ti) & wrapMask;
+    } else {
+      ti = ti & wrapMask;
+    }
+  } else {
+    ti = Math.max(0, ti);
+  }
+  return ti;
+}
+
+function sampleN64TileFromTmem(
+  tile: CpuRefRdpTile,
+  activeTmem: Uint8Array,
+  sIn: number,
+  tIn: number,
+  tlutIa: boolean,
+): [number, number, number, number] {
+  const sShifted = applyN64TileShift(sIn, tile.shiftS);
+  const tShifted = applyN64TileShift(tIn, tile.shiftT);
+  const si = Math.max(0, wrapN64TileCoord(sShifted, tile.sl, tile.sh, tile.clampS, tile.mirrorS, tile.maskS));
+  const ti = Math.max(0, wrapN64TileCoord(tShifted, tile.tl, tile.th, tile.clampT, tile.mirrorT, tile.maskT));
+  return decodeN64TmemTexel(
+    activeTmem,
+    tile.fmt,
+    tile.size,
+    tile.tmemAddr,
+    tile.line,
+    tile.palette,
+    si,
+    ti,
+    tlutIa,
+  );
+}
+
+function signExtend14(v: number): number {
+  const m = v & 0x3fff;
+  return (m & 0x2000) !== 0 ? m - 16384 : m;
+}
+
+function signExtend16(v: number): number {
+  const m = v & 0xffff;
+  return (m & 0x8000) !== 0 ? m - 65536 : m;
+}
+
+function combineS16U16Fixed(intPart: number, fracPart: number): number {
+  return ((((intPart & 0xffff) << 16) | (fracPart & 0xffff)) | 0) / 65536;
 }
 
 /**
@@ -3828,7 +4100,7 @@ export function executeN64RdpCpuReference(
   const depthBuf = new Float32Array(width * height).fill(1.0);
   const rttPool: Array<Uint8Array | null> = Array.from({ length: N64_VIRTUAL_RTT_POOL_SIZE }, () => null);
   const texCache = new TextureHashCache<CpuRefTexture>(256);
-  const tmem = new Uint8Array(N64_RDP_TMEM_BYTES);
+  let tmem = new Uint8Array(N64_RDP_TMEM_BYTES);
 
   let slot0 = createDefaultN64RdpSlot0(scale, disp.width, disp.height);
   let rdp1Payload: N64Rdp1Payload | null = null;
@@ -3863,7 +4135,10 @@ export function executeN64RdpCpuReference(
       if (cmd.slot === N64_RDP_LLE_SLOT) {
         probedRdp1 = unpackN64Rdp1Payload(cmd.data);
       } else if (cmd.slot === N64_RDP_TMEM_SLOT && cmd.data.byteLength >= N64_RDP_TMEM_BYTES) {
-        tmem.set(cmd.data.subarray(0, N64_RDP_TMEM_BYTES));
+        const snapBytes =
+          Math.floor(cmd.data.byteLength / N64_RDP_TMEM_BYTES) * N64_RDP_TMEM_BYTES;
+        tmem = new Uint8Array(snapBytes);
+        tmem.set(cmd.data.subarray(0, snapBytes));
         tmemLoaded = true;
       }
     }
@@ -3884,78 +4159,481 @@ export function executeN64RdpCpuReference(
         slot0 = unpackN64RdpUniformSlot0(cmd.data);
       }
     }
-    let fillColor = 0;
-    let primCol: [number, number, number, number] = [1, 1, 1, 1];
+    const zBuf = new Uint32Array(width * height).fill(0x3ffff);
+    const cvgBuf = new Uint8Array(width * height);
+    const fbOrigin = probedRdp1.header.fbOrigin & 0x00ffffff;
+    let zbOrigin = probedRdp1.header.zbOrigin & 0x00ffffff;
+    let colorDramAddr = fbOrigin;
+    let colorIsZbuf = false;
+    let colorImgSize = probedRdp1.header.fbFormatSize & 3;
+    const maxTmemByteOffset = Math.max(0, tmem.byteLength - N64_RDP_TMEM_BYTES);
+    let activeTmemByteOffset = 0;
+    let activeTmem = tmem.subarray(0, N64_RDP_TMEM_BYTES);
+
+    let fillColorRaw = 0;
+    let combineHi = 0;
+    let combineLo = 0;
     let otherHi = 0;
+    let otherLo = 0;
+    let primColor: [number, number, number, number] = [1, 1, 1, 1];
+    let primLodFrac = 0;
+    let envColor: [number, number, number, number] = [1, 1, 1, 1];
+    let fogColor: [number, number, number, number] = [0, 0, 0, 0];
+    let blendColor: [number, number, number, number] = [0, 0, 0, 0];
+    let primZ = 0x3ffff;
     let scXl = 0;
     let scYl = 0;
-    let scXh = disp.width;
-    let scYh = disp.height;
+    let scXh = Math.max(1, probedRdp1.header.fbWidth);
+    let scYh = Math.max(1, probedRdp1.header.fbHeight);
+    const tiles: CpuRefRdpTile[] = Array.from({ length: 8 }, () => ({
+      fmt: 0,
+      size: 2,
+      line: 1,
+      tmemAddr: 0,
+      palette: 0,
+      clampT: 0,
+      mirrorT: 0,
+      maskT: 0,
+      shiftT: 0,
+      clampS: 0,
+      mirrorS: 0,
+      maskS: 0,
+      shiftS: 0,
+      sl: 0,
+      tl: 0,
+      sh: 0,
+      th: 0,
+    }));
+
     const cmds = probedRdp1.commands;
+    const cmdCount = cmds.length;
+    const pixelNoise = (px: number, py: number): number => {
+      const h =
+        (Math.imul(px, 374761393) + Math.imul(py, 668265263)) ^ Math.imul(cmdCount, 1274126177);
+      return (h & 255) / 255;
+    };
+    const writePixelRgb = (pidx: number, rgb: readonly [number, number, number]): void => {
+      const off = pidx * 4;
+      pixels[off] = Math.floor(Math.max(0, Math.min(1, rgb[0])) * 255 + 0.5);
+      pixels[off + 1] = Math.floor(Math.max(0, Math.min(1, rgb[1])) * 255 + 0.5);
+      pixels[off + 2] = Math.floor(Math.max(0, Math.min(1, rgb[2])) * 255 + 0.5);
+      pixels[off + 3] = 255;
+    };
+    const readPixelRgb = (pidx: number): [number, number, number] => {
+      const off = pidx * 4;
+      return [
+        (pixels[off] ?? 0) / 255,
+        (pixels[off + 1] ?? 0) / 255,
+        (pixels[off + 2] ?? 0) / 255,
+      ];
+    };
+    const writeFillModePixel = (pidx: number, fx: number): void => {
+      const natX = Math.max(0, Math.floor(fx));
+      const px16 = (natX & 1) === 0 ? (fillColorRaw >>> 16) & 0xffff : fillColorRaw & 0xffff;
+      if (colorIsZbuf) {
+        zBuf[pidx] = decodeN64ZWord(px16);
+      } else {
+        const c = colorImgSize === 3 ? unpackN64RdpColorBe(fillColorRaw) : decodeN64Rgba16(px16);
+        writePixelRgb(pidx, [c[0], c[1], c[2]]);
+        cvgBuf[pidx] = 7;
+      }
+    };
+
     for (let i = 0; i < cmds.length; i++) {
       const { hi, lo } = cmds[i]!;
       const op = (hi >>> 24) & 0x3f;
-      if (op === N64_RDP_CMD.SET_FILL_COLOR) {
-        fillColor = lo >>> 0;
+      if (op === N64_RDP_CMD.NOP) {
+        if (
+          ((hi >>> 16) & 0xffff) === N64_RDP_TMEM_MARKER_HI_PREFIX &&
+          (lo >>> 0) === N64_RDP_TMEM_MARKER_LO
+        ) {
+          const snapIdx = hi & 0xffff;
+          activeTmemByteOffset = Math.min(snapIdx * N64_RDP_TMEM_BYTES, maxTmemByteOffset);
+          activeTmem = tmem.subarray(activeTmemByteOffset, activeTmemByteOffset + N64_RDP_TMEM_BYTES);
+        }
+      } else if (op === N64_RDP_CMD.SET_Z_IMAGE) {
+        zbOrigin = lo & 0x00ffffff;
+        colorIsZbuf = zbOrigin !== 0 && colorDramAddr === zbOrigin && zbOrigin !== fbOrigin;
+      } else if (op === N64_RDP_CMD.SET_COLOR_IMAGE) {
+        colorImgSize = (hi >>> 19) & 3;
+        colorDramAddr = lo & 0x00ffffff;
+        colorIsZbuf = zbOrigin !== 0 && colorDramAddr === zbOrigin && zbOrigin !== fbOrigin;
+      } else if (op === N64_RDP_CMD.SET_COMBINE) {
+        combineHi = hi & 0x00ffffff;
+        combineLo = lo >>> 0;
+      } else if (op === N64_RDP_CMD.SET_ENV_COLOR) {
+        envColor = unpackN64RdpColorBe(lo >>> 0);
       } else if (op === N64_RDP_CMD.SET_PRIM_COLOR) {
-        primCol = [
-          ((lo >>> 24) & 255) / 255,
-          ((lo >>> 16) & 255) / 255,
-          ((lo >>> 8) & 255) / 255,
-          (lo & 255) / 255,
-        ];
+        primLodFrac = (hi & 255) / 255;
+        primColor = unpackN64RdpColorBe(lo >>> 0);
+      } else if (op === N64_RDP_CMD.SET_BLEND_COLOR) {
+        blendColor = unpackN64RdpColorBe(lo >>> 0);
+      } else if (op === N64_RDP_CMD.SET_FOG_COLOR) {
+        fogColor = unpackN64RdpColorBe(lo >>> 0);
+      } else if (op === N64_RDP_CMD.SET_FILL_COLOR) {
+        fillColorRaw = lo >>> 0;
       } else if (op === N64_RDP_CMD.SET_OTHER_MODES) {
         otherHi = hi & 0x00ffffff;
+        otherLo = lo >>> 0;
+      } else if (op === N64_RDP_CMD.SET_PRIM_DEPTH) {
+        primZ = ((lo >>> 16) & 0xffff) << 2;
       } else if (op === N64_RDP_CMD.SET_SCISSOR) {
         scXl = ((hi >>> 12) & 0xfff) * 0.25;
         scYl = (hi & 0xfff) * 0.25;
         scXh = ((lo >>> 12) & 0xfff) * 0.25;
         scYh = (lo & 0xfff) * 0.25;
+      } else if (op === N64_RDP_CMD.SET_TILE) {
+        const tid = (lo >>> 24) & 7;
+        const tile = tiles[tid]!;
+        tile.fmt = (hi >>> 21) & 7;
+        tile.size = (hi >>> 19) & 3;
+        tile.line = (hi >>> 9) & 0x1ff;
+        tile.tmemAddr = hi & 0x1ff;
+        tile.palette = (lo >>> 20) & 15;
+        tile.clampT = (lo >>> 19) & 1;
+        tile.mirrorT = (lo >>> 18) & 1;
+        tile.maskT = (lo >>> 14) & 15;
+        tile.shiftT = (lo >>> 10) & 15;
+        tile.clampS = (lo >>> 9) & 1;
+        tile.mirrorS = (lo >>> 8) & 1;
+        tile.maskS = (lo >>> 4) & 15;
+        tile.shiftS = lo & 15;
+      } else if (op === N64_RDP_CMD.SET_TILE_SIZE || op === N64_RDP_CMD.LOAD_TILE) {
+        const tid = (lo >>> 24) & 7;
+        const tile = tiles[tid]!;
+        tile.sl = ((hi >>> 12) & 0xfff) * 0.25;
+        tile.tl = (hi & 0xfff) * 0.25;
+        tile.sh = ((lo >>> 12) & 0xfff) * 0.25;
+        tile.th = (lo & 0xfff) * 0.25;
       } else if (op === N64_RDP_CMD.FILL_RECTANGLE) {
         const cycleType = (otherHi >>> 20) & 3;
         const pad = cycleType >= 2 ? 1 : 0;
-        const xh = ((hi >>> 12) & 0xfff) * 0.25 + pad;
-        const yh = (hi & 0xfff) * 0.25 + pad;
-        const xl = ((lo >>> 12) & 0xfff) * 0.25;
-        const yl = (lo & 0xfff) * 0.25;
-        const x0 = Math.max(0, Math.floor(Math.max(xl, scXl) * scale));
-        const y0 = Math.max(0, Math.floor(Math.max(yl, scYl) * scale));
-        const x1 = Math.min(width, Math.ceil(Math.min(xh, scXh) * scale));
-        const y1 = Math.min(height, Math.ceil(Math.min(yh, scYh) * scale));
-        let r8: number;
-        let g8: number;
-        let b8: number;
-        if (cycleType === 3) {
-          if ((probedRdp1.header.fbFormatSize & 3) === 3) {
-            r8 = (fillColor >>> 24) & 255;
-            g8 = (fillColor >>> 16) & 255;
-            b8 = (fillColor >>> 8) & 255;
-          } else {
-            const px16 = (fillColor >>> 16) & 0xffff;
-            r8 = Math.round((((px16 >>> 11) & 31) * 255) / 31);
-            g8 = Math.round((((px16 >>> 6) & 31) * 255) / 31);
-            b8 = Math.round((((px16 >>> 1) & 31) * 255) / 31);
-          }
-        } else {
-          r8 = Math.round(primCol[0] * 255);
-          g8 = Math.round(primCol[1] * 255);
-          b8 = Math.round(primCol[2] * 255);
-        }
-        for (let py = y0; py < y1; py++) {
-          for (let px = x0; px < x1; px++) {
-            const off = (py * width + px) * 4;
-            pixels[off] = r8;
-            pixels[off + 1] = g8;
-            pixels[off + 2] = b8;
-            pixels[off + 3] = 255;
+        const xMinF = Math.max(((lo >>> 12) & 0xfff) * 0.25, scXl);
+        const yMinF = Math.max((lo & 0xfff) * 0.25, scYl);
+        const xMaxF = Math.min(((hi >>> 12) & 0xfff) * 0.25 + pad, scXh);
+        const yMaxF = Math.min((hi & 0xfff) * 0.25 + pad, scYh);
+        if (xMinF < xMaxF && yMinF < yMaxF) {
+          const x0 = Math.max(0, Math.min(width, Math.floor(xMinF * scale - 1)));
+          const x1 = Math.max(0, Math.min(width, Math.ceil(xMaxF * scale + 1)));
+          const y0 = Math.max(0, Math.min(height, Math.floor(yMinF * scale - 1)));
+          const y1 = Math.max(0, Math.min(height, Math.ceil(yMaxF * scale + 1)));
+          const texLodEn = ((otherHi >>> 16) & 1) !== 0;
+          const lodFrac = texLodEn ? 0.0 : 1.0;
+          const alphaCmpEn = (otherLo & 1) !== 0;
+          const ditherAlpha = (otherLo & 2) !== 0;
+          const cvgXAlpha = (otherLo & 0x1000) !== 0;
+          const white: [number, number, number, number] = [1, 1, 1, 1];
+          for (let py = y0; py < y1; py++) {
+            const fy = (py + 0.5) / scale;
+            if (fy < yMinF || fy >= yMaxF) continue;
+            for (let px = x0; px < x1; px++) {
+              const fx = (px + 0.5) / scale;
+              if (fx < xMinF || fx >= xMaxF) continue;
+              const pidx = py * width + px;
+              if (cycleType === 3) {
+                writeFillModePixel(pidx, fx);
+              } else {
+                const noiseF = pixelNoise(px, py);
+                const cc = evalN64Combiner2Cycle(
+                  combineHi, combineLo, cycleType,
+                  white, white, primColor, white, envColor, lodFrac, primLodFrac, noiseF,
+                );
+                const thresh = ditherAlpha ? noiseF : blendColor[3];
+                if ((!alphaCmpEn || cc[3] >= thresh) && (!cvgXAlpha || cc[3] > 0.004)) {
+                  const memRgb = readPixelRgb(pidx);
+                  const memA = (pixels[pidx * 4 + 3] ?? 255) / 255;
+                  const outRgb = applyN64RdpBlender(
+                    cycleType, otherLo, cc, memRgb, memA, blendColor, fogColor, 1.0,
+                  );
+                  if (colorIsZbuf) {
+                    zBuf[pidx] = decodeN64ZWord(packN64Rgba16(outRgb));
+                  } else {
+                    writePixelRgb(pidx, outRgb);
+                    cvgBuf[pidx] = 7;
+                  }
+                }
+              }
+            }
           }
         }
         drawCalls++;
       } else if (op === N64_RDP_CMD.TEXTURE_RECTANGLE || op === N64_RDP_CMD.TEXTURE_RECTANGLE_FLIP) {
+        if (i + 1 < cmds.length) {
+          const { hi: hi2, lo: lo2 } = cmds[i + 1]!;
+          const cycleType = (otherHi >>> 20) & 3;
+          const xhRaw = ((hi >>> 12) & 0xfff) * 0.25;
+          const yhRaw = (hi & 0xfff) * 0.25;
+          const tid = (lo >>> 24) & 7;
+          const xlRaw = ((lo >>> 12) & 0xfff) * 0.25;
+          const ylRaw = (lo & 0xfff) * 0.25;
+          const pad = cycleType >= 2 ? 1 : 0;
+          const xMinF = Math.max(xlRaw, scXl);
+          const yMinF = Math.max(ylRaw, scYl);
+          const xMaxF = Math.min(xhRaw + pad, scXh);
+          const yMaxF = Math.min(yhRaw + pad, scYh);
+          if (xMinF < xMaxF && yMinF < yMaxF) {
+            const x0 = Math.max(0, Math.min(width, Math.floor(xMinF * scale - 1)));
+            const x1 = Math.max(0, Math.min(width, Math.ceil(xMaxF * scale + 1)));
+            const y0 = Math.max(0, Math.min(height, Math.floor(yMinF * scale - 1)));
+            const y1 = Math.max(0, Math.min(height, Math.ceil(yMaxF * scale + 1)));
+            const s0 = signExtend16((hi2 >>> 16) & 0xffff) / 32;
+            const t0Tex = signExtend16(hi2 & 0xffff) / 32;
+            const dsdx = signExtend16((lo2 >>> 16) & 0xffff) / 1024;
+            const dtdy = signExtend16(lo2 & 0xffff) / 1024;
+            const sStep = cycleType === 2 ? dsdx * 0.25 : dsdx;
+            const flip = op === N64_RDP_CMD.TEXTURE_RECTANGLE_FLIP;
+            const tlutIa = ((otherHi >>> 14) & 1) !== 0;
+            const texLodEn = ((otherHi >>> 16) & 1) !== 0;
+            const lodFrac = texLodEn ? 0.0 : 1.0;
+            const alphaCmpEn = (otherLo & 1) !== 0;
+            const ditherAlpha = (otherLo & 2) !== 0;
+            const cvgXAlpha = (otherLo & 0x1000) !== 0;
+            const tile0 = tiles[tid]!;
+            const tile1 = tiles[(tid + 1) & 7]!;
+            const white: [number, number, number, number] = [1, 1, 1, 1];
+            for (let py = y0; py < y1; py++) {
+              const fy = (py + 0.5) / scale;
+              if (fy < yMinF || fy >= yMaxF) continue;
+              const dy = fy - ylRaw;
+              for (let px = x0; px < x1; px++) {
+                const fx = (px + 0.5) / scale;
+                if (fx < xMinF || fx >= xMaxF) continue;
+                const pidx = py * width + px;
+                if (cycleType === 3) {
+                  writeFillModePixel(pidx, fx);
+                  continue;
+                }
+                const dx = fx - xlRaw;
+                const sCoord = flip ? s0 + dy * sStep : s0 + dx * sStep;
+                const tCoord = flip ? t0Tex + dx * dtdy : t0Tex + dy * dtdy;
+                const tex0 = sampleN64TileFromTmem(tile0, activeTmem, sCoord, tCoord, tlutIa);
+                if (cycleType === 2) {
+                  if ((!alphaCmpEn || tex0[3] >= blendColor[3]) && (!cvgXAlpha || tex0[3] > 0.004)) {
+                    if (colorIsZbuf) {
+                      zBuf[pidx] = decodeN64ZWord(packN64Rgba16([tex0[0], tex0[1], tex0[2]]));
+                    } else {
+                      writePixelRgb(pidx, [tex0[0], tex0[1], tex0[2]]);
+                      cvgBuf[pidx] = 7;
+                    }
+                  }
+                } else {
+                  const tex1 =
+                    cycleType === 1
+                      ? sampleN64TileFromTmem(tile1, activeTmem, sCoord, tCoord, tlutIa)
+                      : tex0;
+                  const noiseF = pixelNoise(px, py);
+                  const cc = evalN64Combiner2Cycle(
+                    combineHi, combineLo, cycleType,
+                    tex0, tex1, primColor, white, envColor, lodFrac, primLodFrac, noiseF,
+                  );
+                  const thresh = ditherAlpha ? noiseF : blendColor[3];
+                  if ((!alphaCmpEn || cc[3] >= thresh) && (!cvgXAlpha || cc[3] > 0.004)) {
+                    const memRgb = readPixelRgb(pidx);
+                    const memA = (pixels[pidx * 4 + 3] ?? 255) / 255;
+                    const outRgb = applyN64RdpBlender(
+                      cycleType, otherLo, cc, memRgb, memA, blendColor, fogColor, 1.0,
+                    );
+                    if (colorIsZbuf) {
+                      zBuf[pidx] = decodeN64ZWord(packN64Rgba16(outRgb));
+                    } else {
+                      writePixelRgb(pidx, outRgb);
+                      cvgBuf[pidx] = 7;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
         drawCalls++;
         i++;
       } else if (op >= N64_RDP_CMD.FILL_TRIANGLE && op <= N64_RDP_CMD.SHADE_TEXTURE_ZBUF_TRIANGLE) {
-        const wLen = 4 + ((op & 4) !== 0 ? 8 : 0) + ((op & 2) !== 0 ? 8 : 0) + ((op & 1) !== 0 ? 2 : 0);
+        const hasShade = (op & 4) !== 0;
+        const hasTex = (op & 2) !== 0;
+        const hasZ = (op & 1) !== 0;
+        const wLen = 4 + (hasShade ? 8 : 0) + (hasTex ? 8 : 0) + (hasZ ? 2 : 0);
+        if (i + wLen <= cmds.length) {
+          const lft = (hi >>> 23) & 1;
+          const tid = (hi >>> 16) & 7;
+          const yl = signExtend14(hi & 0x3fff) * 0.25;
+          const ym = signExtend14((lo >>> 16) & 0x3fff) * 0.25;
+          const yh = signExtend14(lo & 0x3fff) * 0.25;
+
+          const w1 = cmds[i + 1]!;
+          const w2 = cmds[i + 2]!;
+          const w3 = cmds[i + 3]!;
+          const xl = (w1.hi | 0) / 65536;
+          const dxldy = (w1.lo | 0) / 65536;
+          const xh = (w2.hi | 0) / 65536;
+          const dxhdy = (w2.lo | 0) / 65536;
+          const xm = (w3.hi | 0) / 65536;
+          const dxmdy = (w3.lo | 0) / 65536;
+
+          const yMinF = Math.max(yh, scYl);
+          const yMaxF = Math.min(yl, scYh);
+          if (yMinF < yMaxF) {
+            const cycleType = (otherHi >>> 20) & 3;
+            let cursor = i + 4;
+            let r0 = 255, g0 = 255, b0 = 255, a0 = 255;
+            let drdx = 0, dgdx = 0, dbdx = 0, dadx = 0;
+            let drde = 0, dgde = 0, dbde = 0, dade = 0;
+            if (hasShade) {
+              const s0 = cmds[cursor]!;
+              const s1 = cmds[cursor + 1]!;
+              const s2 = cmds[cursor + 2]!;
+              const s3 = cmds[cursor + 3]!;
+              const s4 = cmds[cursor + 4]!;
+              const s6 = cmds[cursor + 6]!;
+              r0 = combineS16U16Fixed((s0.hi >>> 16) & 0xffff, (s2.hi >>> 16) & 0xffff);
+              g0 = combineS16U16Fixed(s0.hi & 0xffff, s2.hi & 0xffff);
+              b0 = combineS16U16Fixed((s0.lo >>> 16) & 0xffff, (s2.lo >>> 16) & 0xffff);
+              a0 = combineS16U16Fixed(s0.lo & 0xffff, s2.lo & 0xffff);
+              drdx = combineS16U16Fixed((s1.hi >>> 16) & 0xffff, (s3.hi >>> 16) & 0xffff);
+              dgdx = combineS16U16Fixed(s1.hi & 0xffff, s3.hi & 0xffff);
+              dbdx = combineS16U16Fixed((s1.lo >>> 16) & 0xffff, (s3.lo >>> 16) & 0xffff);
+              dadx = combineS16U16Fixed(s1.lo & 0xffff, s3.lo & 0xffff);
+              drde = combineS16U16Fixed((s4.hi >>> 16) & 0xffff, (s6.hi >>> 16) & 0xffff);
+              dgde = combineS16U16Fixed(s4.hi & 0xffff, s6.hi & 0xffff);
+              dbde = combineS16U16Fixed((s4.lo >>> 16) & 0xffff, (s6.lo >>> 16) & 0xffff);
+              dade = combineS16U16Fixed(s4.lo & 0xffff, s6.lo & 0xffff);
+              cursor += 8;
+            }
+            let sBase = 0, tBase = 0, wBase = 0;
+            let dsdx = 0, dtdx = 0, dwdx = 0;
+            let dsde = 0, dtde = 0, dwde = 0;
+            if (hasTex) {
+              const t0c = cmds[cursor]!;
+              const t1c = cmds[cursor + 1]!;
+              const t2c = cmds[cursor + 2]!;
+              const t3c = cmds[cursor + 3]!;
+              const t4c = cmds[cursor + 4]!;
+              const t6c = cmds[cursor + 6]!;
+              sBase = combineS16U16Fixed((t0c.hi >>> 16) & 0xffff, (t2c.hi >>> 16) & 0xffff);
+              tBase = combineS16U16Fixed(t0c.hi & 0xffff, t2c.hi & 0xffff);
+              wBase = combineS16U16Fixed((t0c.lo >>> 16) & 0xffff, (t2c.lo >>> 16) & 0xffff);
+              dsdx = combineS16U16Fixed((t1c.hi >>> 16) & 0xffff, (t3c.hi >>> 16) & 0xffff);
+              dtdx = combineS16U16Fixed(t1c.hi & 0xffff, t3c.hi & 0xffff);
+              dwdx = combineS16U16Fixed((t1c.lo >>> 16) & 0xffff, (t3c.lo >>> 16) & 0xffff);
+              dsde = combineS16U16Fixed((t4c.hi >>> 16) & 0xffff, (t6c.hi >>> 16) & 0xffff);
+              dtde = combineS16U16Fixed(t4c.hi & 0xffff, t6c.hi & 0xffff);
+              dwde = combineS16U16Fixed((t4c.lo >>> 16) & 0xffff, (t6c.lo >>> 16) & 0xffff);
+              cursor += 8;
+            }
+            let z0HiI = 0, z0LoI = 0, z1HiI = 0;
+            if (hasZ) {
+              const z0c = cmds[cursor]!;
+              const z1c = cmds[cursor + 1]!;
+              z0HiI = z0c.hi | 0;
+              z0LoI = z0c.lo | 0;
+              z1HiI = z1c.hi | 0;
+            }
+
+            const perspEn = ((otherHi >>> 19) & 1) !== 0;
+            const tlutIa = ((otherHi >>> 14) & 1) !== 0;
+            const texLodEn = ((otherHi >>> 16) & 1) !== 0;
+            const lodFrac = texLodEn ? 0.0 : 1.0;
+            const zSourcePrim = ((otherLo >>> 2) & 1) !== 0;
+            const zCompareEn = ((otherLo >>> 4) & 1) !== 0;
+            const zUpdateEn = ((otherLo >>> 5) & 1) !== 0;
+            const alphaCmpEn = (otherLo & 1) !== 0;
+            const ditherAlpha = (otherLo & 2) !== 0;
+            const cvgXAlpha = (otherLo & 0x1000) !== 0;
+            const tile0 = tiles[tid]!;
+            const tile1 = tiles[(tid + 1) & 7]!;
+            const white: [number, number, number, number] = [1, 1, 1, 1];
+
+            const y0 = Math.max(0, Math.min(height, Math.floor(yMinF * scale - 1)));
+            const y1 = Math.max(0, Math.min(height, Math.ceil(yMaxF * scale + 1)));
+            for (let py = y0; py < y1; py++) {
+              const fy = (py + 0.5) / scale;
+              if (fy < yMinF || fy >= yMaxF) continue;
+              const dyTop = fy - yh;
+              const dyMid = fy - ym;
+              const xMajor = xh + dxhdy * dyTop;
+              const xMinor = fy >= ym ? xl + dxldy * dyMid : xm + dxmdy * dyTop;
+              const xLeft = lft !== 0 ? xMajor : xMinor;
+              const xRight = lft !== 0 ? xMinor : xMajor;
+              const spanMinX = Math.max(xLeft, scXl);
+              const spanMaxX = Math.min(xRight, scXh);
+              if (spanMinX > spanMaxX) continue;
+
+              const x0 = Math.max(0, Math.min(width, Math.floor(spanMinX * scale - 1)));
+              const x1 = Math.max(0, Math.min(width, Math.ceil(spanMaxX * scale + 1)));
+              for (let px = x0; px < x1; px++) {
+                const fx = (px + 0.5) / scale;
+                if (fx < scXl || fx >= scXh || fx < xLeft || fx > xRight) continue;
+                const pidx = py * width + px;
+                if (cycleType === 3) {
+                  writeFillModePixel(pidx, fx);
+                  continue;
+                }
+                const dxSpan = fx - xMajor;
+                let curZ = primZ;
+                if (hasZ && !zSourcePrim) {
+                  const zVal = (z0HiI + z1HiI * dyTop + z0LoI * dxSpan) / 65536;
+                  curZ = Math.floor(Math.max(0, Math.min(262143, zVal * 8.0)));
+                }
+                if (zCompareEn && curZ > zBuf[pidx]!) continue;
+
+                const shade: [number, number, number, number] = hasShade
+                  ? [
+                      Math.max(0, Math.min(1, (r0 + drde * dyTop + drdx * dxSpan) / 255)),
+                      Math.max(0, Math.min(1, (g0 + dgde * dyTop + dgdx * dxSpan) / 255)),
+                      Math.max(0, Math.min(1, (b0 + dbde * dyTop + dbdx * dxSpan) / 255)),
+                      Math.max(0, Math.min(1, (a0 + dade * dyTop + dadx * dxSpan) / 255)),
+                    ]
+                  : white;
+
+                let tex0: [number, number, number, number] = white;
+                let tex1: [number, number, number, number] = white;
+                if (hasTex) {
+                  const sRaw = sBase + dsde * dyTop + dsdx * dxSpan;
+                  const tRaw = tBase + dtde * dyTop + dtdx * dxSpan;
+                  const wRaw = wBase + dwde * dyTop + dwdx * dxSpan;
+                  let sTex = sRaw / 32;
+                  let tTex = tRaw / 32;
+                  if (perspEn && Math.abs(wRaw) > 0.0001) {
+                    const invW = 32768 / wRaw;
+                    sTex = (sRaw * invW) / 32;
+                    tTex = (tRaw * invW) / 32;
+                  }
+                  tex0 = sampleN64TileFromTmem(tile0, activeTmem, sTex, tTex, tlutIa);
+                  tex1 =
+                    cycleType === 1
+                      ? sampleN64TileFromTmem(tile1, activeTmem, sTex, tTex, tlutIa)
+                      : tex0;
+                }
+
+                const noiseF = pixelNoise(px, py);
+                const cc = evalN64Combiner2Cycle(
+                  combineHi, combineLo, cycleType,
+                  tex0, tex1, primColor, shade, envColor, lodFrac, primLodFrac, noiseF,
+                );
+                const thresh = ditherAlpha ? noiseF : blendColor[3];
+                if ((alphaCmpEn && cc[3] < thresh) || (cvgXAlpha && cc[3] <= 0.004)) {
+                  continue;
+                }
+                const memRgb = readPixelRgb(pidx);
+                const memA = (pixels[pidx * 4 + 3] ?? 255) / 255;
+                const outRgb = applyN64RdpBlender(
+                  cycleType, otherLo, cc, memRgb, memA, blendColor, fogColor, shade[3],
+                );
+                if (colorIsZbuf) {
+                  zBuf[pidx] = decodeN64ZWord(packN64Rgba16(outRgb));
+                } else {
+                  writePixelRgb(pidx, outRgb);
+                  if (zUpdateEn) {
+                    zBuf[pidx] = curZ;
+                  }
+                  cvgBuf[pidx] = Math.min(
+                    7,
+                    (cvgBuf[pidx] ?? 0) + Math.floor(Math.max(1, Math.min(7, cc[3] * 7 + 0.5))),
+                  );
+                }
+              }
+            }
+          }
+        }
         trianglesSubmitted++;
         drawCalls++;
         i += wLen - 1;
@@ -4101,78 +4779,61 @@ export function executeN64RdpCpuReference(
           ];
         }
 
+        const texLodEn = ((otherHi >>> 16) & 1) !== 0;
+        const lodFrac = texLodEn ? 0.0 : 1.0;
+
         let comb: [number, number, number, number] = [...shade];
         if (cycleType === 2) {
           comb = tex0;
         } else if (cycleType === 3) {
           comb = [shade[0], shade[1], shade[2], 1];
         } else if (combineHi !== 0 || combineLo !== 0) {
-          const z4: [number, number, number, number] = [0, 0, 0, 0];
-          const rgb0 = evalN64CcRgb(
-            (combineHi >>> 20) & 15,
-            (combineLo >>> 28) & 15,
-            (combineHi >>> 15) & 31,
-            (combineLo >>> 15) & 7,
-            z4,
+          comb = evalN64Combiner2Cycle(
+            combineHi,
+            combineLo,
+            cycleType,
+            tex0,
             tex0,
             slot0.primColor,
             shade,
             slot0.envColor,
+            lodFrac,
             primLod,
+            0.5,
           );
-          const a0 = evalN64CcAlpha(
-            (combineHi >>> 12) & 7,
-            (combineLo >>> 12) & 7,
-            (combineHi >>> 9) & 7,
-            (combineLo >>> 9) & 7,
-            z4,
-            tex0,
-            slot0.primColor,
-            shade,
-            slot0.envColor,
-            primLod,
-          );
-          const c0: [number, number, number, number] = [rgb0[0], rgb0[1], rgb0[2], a0];
-          if (cycleType === 1) {
-            const rgb1 = evalN64CcRgb(
-              (combineHi >>> 5) & 15,
-              (combineLo >>> 24) & 15,
-              combineHi & 31,
-              (combineLo >>> 6) & 7,
-              c0,
-              tex0,
-              slot0.primColor,
-              shade,
-              slot0.envColor,
-              primLod,
-            );
-            const a1 = evalN64CcAlpha(
-              (combineLo >>> 21) & 7,
-              (combineLo >>> 3) & 7,
-              (combineLo >>> 18) & 7,
-              combineLo & 7,
-              c0,
-              tex0,
-              slot0.primColor,
-              shade,
-              slot0.envColor,
-              primLod,
-            );
-            comb = [rgb1[0], rgb1[1], rgb1[2], a1];
-          } else {
-            comb = c0;
-          }
         } else if (vTextured) {
           comb = [tex0[0] * shade[0], tex0[1] * shade[1], tex0[2] * shade[2], tex0[3] * shade[3]];
         }
 
-        if (alphaCmpEn && comb[3] < slot0.blendColor[3]) continue;
-        if (cvgXAlpha && comb[3] < 0.004) continue;
+        if (cycleType !== 3 && alphaCmpEn && comb[3] < slot0.blendColor[3]) continue;
+        if (cycleType !== 3 && cvgXAlpha && comb[3] < 0.004) continue;
 
+        const forceBlend = (otherLo & 0x4000) !== 0;
         let outR = comb[0];
         let outG = comb[1];
         let outB = comb[2];
-        if (fogEn) {
+        let outA = comb[3];
+        if (cycleType === 0 && !forceBlend) {
+          const p0 = (otherLo >>> 30) & 3;
+          if (p0 === 1) {
+            const curOff = pidx * 4;
+            outR = (activeTargetPixels[curOff] ?? 0) / 255;
+            outG = (activeTargetPixels[curOff + 1] ?? 0) / 255;
+            outB = (activeTargetPixels[curOff + 2] ?? 0) / 255;
+            outA = 1;
+          } else if (p0 === 2) {
+            outR = slot0.blendColor[0];
+            outG = slot0.blendColor[1];
+            outB = slot0.blendColor[2];
+            outA = 1;
+          } else if (p0 === 3) {
+            outR = slot0.fogColor[0];
+            outG = slot0.fogColor[1];
+            outB = slot0.fogColor[2];
+            outA = 1;
+          }
+        }
+        if (fogEn && cycleType < 2) {
           outR = outR * (1 - fogF) + slot0.fogColor[0] * fogF;
           outG = outG * (1 - fogF) + slot0.fogColor[1] * fogF;
           outB = outB * (1 - fogF) + slot0.fogColor[2] * fogF;
@@ -4183,7 +4844,7 @@ export function executeN64RdpCpuReference(
         activeTargetPixels[off] = Math.round(Math.max(0, Math.min(1, outR)) * 255);
         activeTargetPixels[off + 1] = Math.round(Math.max(0, Math.min(1, outG)) * 255);
         activeTargetPixels[off + 2] = Math.round(Math.max(0, Math.min(1, outB)) * 255);
-        activeTargetPixels[off + 3] = Math.round(Math.max(0, Math.min(1, comb[3])) * 255);
+        activeTargetPixels[off + 3] = Math.round(Math.max(0, Math.min(1, outA)) * 255);
       }
     }
   };
