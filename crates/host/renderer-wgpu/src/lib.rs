@@ -15,6 +15,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+mod dc_pvr2;
 mod n64_rdp;
 mod renderer;
 

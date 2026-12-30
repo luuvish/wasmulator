@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Unified headless host `wgpu` renderer for all 15 emulated systems (Metal / Vulkan / DX12)
+//! Unified headless host `wgpu` renderer for all 16 emulated systems (Metal / Vulkan / DX12)
 //! with clean deterministic software fallback when no GPU adapter is available.
 //!
 //! Capabilities:
@@ -8,6 +8,7 @@
 //!   fallback to `Nearest Integer` on validation error).
 //! - `WGP1` 3D command-stream execution (`ShaderPipelineId`: `Present2D=0`, `Nds3d=1`,
 //!   `PspGu=2`, `Psx3d=3`, `N64Rdp=4` HLE + `"RDP1"` Compute LLE + VI AA/divot/gamma,
+//!   `DcPvr2=5` per-pixel OIT + 2-volume modifier shadow volumes + 128-entry fog table,
 //!   `1×–4×` internal scaling, 64-bit texture hash cache, and GPU→GPU Virtual RTT pool).
 
 use std::collections::{HashMap, VecDeque};
@@ -21,6 +22,12 @@ use wasmulator_core_api::{
     GPU_COMMAND_STREAM_VERSION,
 };
 
+use crate::dc_pvr2::{
+    default_dc_fog_table_bytes, default_dc_slot0_bytes, detect_dc_display_dimensions,
+    execute_dc_pvr2_software, resolve_dc_pipeline_key, resolve_dc_rtt_index, write_buffer_aligned4,
+    DcPassKind, DcPvr2GpuState, DcRecordedDraw, DC_DISPLAY_CTRL_MODVOL_ENABLED,
+    DC_PVR2_UNIFORM_SLOT0_BYTES, DC_PVR2_UNIFORM_SLOT1_BYTES, DC_PVR2_VERTEX_STRIDE,
+};
 use crate::n64_rdp::{
     apply_n64_vi_post, count_rdp1_draw_calls, default_n64_slot0_bytes,
     detect_n64_display_dimensions, execute_n64_hle_software, execute_n64_rdp1_software,
@@ -824,6 +831,8 @@ struct WgpuGpuState {
     n64_lle_rdram: Option<(u16, u16, u32, wgpu::Buffer, wgpu::Buffer)>,
     pipeline_n64_composite: wgpu::RenderPipeline,
     n64_vi_out_tex: Option<(u16, u16, wgpu::Texture, wgpu::TextureView)>,
+    // Phase 15 Dreamcast PowerVR2 OIT + 2-Volume Modifier Shadow resources
+    dc_pvr2: DcPvr2GpuState,
     _default_white_tex: wgpu::Texture,
     default_white_view: wgpu::TextureView,
     tex_cache_3d: HashMap<u64, CachedTexture3d>,
@@ -1420,6 +1429,9 @@ impl WgpuGpuState {
         let pipeline_n64_composite =
             Self::create_2d_pipeline(&device, &pipeline_layout_2d, &mod_n64_comp);
 
+        // Phase 15 Sega Dreamcast PowerVR2 (`SHADER_DC_PVR2`) resources
+        let dc_pvr2 = DcPvr2GpuState::new(&device, &queue);
+
         Some((
             Self {
                 device,
@@ -1460,6 +1472,7 @@ impl WgpuGpuState {
                 n64_lle_rdram: None,
                 pipeline_n64_composite,
                 n64_vi_out_tex: None,
+                dc_pvr2,
                 _default_white_tex: default_white_tex,
                 default_white_view,
                 tex_cache_3d: HashMap::new(),
@@ -2025,6 +2038,9 @@ pub struct HostWgpuRenderer {
     last_n64_compute_lle_dispatched: bool,
     n64_has_dispatched: bool,
     last_n64_pipeline_flags: u16,
+    last_dc_oit_resolved: bool,
+    last_dc_modifier_volumes_applied: bool,
+    last_dc_pipeline_flags: u16,
     last_wgp1_pipeline: Option<ShaderPipelineId>,
 }
 
@@ -2064,6 +2080,9 @@ impl HostWgpuRenderer {
             last_n64_compute_lle_dispatched: false,
             n64_has_dispatched: false,
             last_n64_pipeline_flags: 0,
+            last_dc_oit_resolved: false,
+            last_dc_modifier_volumes_applied: false,
+            last_dc_pipeline_flags: 0,
             last_wgp1_pipeline: None,
         }
     }
@@ -2088,6 +2107,9 @@ impl HostWgpuRenderer {
             last_n64_compute_lle_dispatched: false,
             n64_has_dispatched: false,
             last_n64_pipeline_flags: 0,
+            last_dc_oit_resolved: false,
+            last_dc_modifier_volumes_applied: false,
+            last_dc_pipeline_flags: 0,
             last_wgp1_pipeline: None,
         }
     }
@@ -2104,6 +2126,9 @@ impl HostWgpuRenderer {
         self.last_n64_compute_lle_dispatched = false;
         self.n64_has_dispatched = false;
         self.last_n64_pipeline_flags = 0;
+        self.last_dc_oit_resolved = false;
+        self.last_dc_modifier_volumes_applied = false;
+        self.last_dc_pipeline_flags = 0;
         self.last_wgp1_pipeline = None;
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.clear_3d_target(wgpu::Color::BLACK, 1.0);
@@ -2111,6 +2136,7 @@ impl HostWgpuRenderer {
             gpu.rtt_textures = std::array::from_fn(|_| None);
             gpu.n64_lle_rdram = None;
             gpu.n64_vi_out_tex = None;
+            gpu.dc_pvr2.targets = None;
             gpu.tex_cache_3d.clear();
             gpu.tex_cache_lru.clear();
             let zero_tmem = [0u8; N64_RDP_TMEM_BYTES];
@@ -2134,6 +2160,26 @@ impl HostWgpuRenderer {
     #[inline]
     pub fn last_n64_pipeline_flags(&self) -> u16 {
         self.last_n64_pipeline_flags
+    }
+
+    /// Returns `true` if the most recent `ShaderPipelineId::DcPvr2` frame accumulated and
+    /// back-to-front resolved per-pixel OIT translucent fragments.
+    #[inline]
+    pub fn last_dc_oit_resolved(&self) -> bool {
+        self.last_dc_oit_resolved
+    }
+
+    /// Returns `true` if the most recent `ShaderPipelineId::DcPvr2` frame applied 2-volume
+    /// modifier shadow darkening.
+    #[inline]
+    pub fn last_dc_modifier_volumes_applied(&self) -> bool {
+        self.last_dc_modifier_volumes_applied
+    }
+
+    /// Returns the `BindPipeline(ShaderPipelineId::DcPvr2, flags)` bitmask from the most recent DC frame.
+    #[inline]
+    pub fn last_dc_pipeline_flags(&self) -> u16 {
+        self.last_dc_pipeline_flags
     }
 
     #[inline]
@@ -2470,9 +2516,9 @@ impl HostWgpuRenderer {
         })
     }
 
-    /// Executes a binary `WGP1` 3D command stream (`ShaderPipelineId` `0..=4`, `1×–4×` scaling,
-    /// texture cache, Virtual RTTs, and N64 RDP HLE + `"RDP1"` Compute LLE) on the host GPU
-    /// (or deterministic software fallback).
+    /// Executes a binary `WGP1` 3D command stream (`ShaderPipelineId` `0..=5`, `1×–4×` scaling,
+    /// texture cache, Virtual RTTs, N64 RDP HLE + `"RDP1"` Compute LLE, and Dreamcast PowerVR2
+    /// OIT + 2-volume modifier shadow volumes) on the host GPU (or deterministic software fallback).
     pub fn execute_wgp1(
         &mut self,
         cmd_bytes: &[u8],
@@ -2515,12 +2561,16 @@ impl HostWgpuRenderer {
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.clear_3d_target(wgpu::Color::BLACK, 1.0);
                 gpu.rtt_textures = std::array::from_fn(|_| None);
+                gpu.dc_pvr2.targets = None;
             }
         }
         self.last_wgp1_pipeline = Some(detected_pipeline);
 
         if detected_pipeline == ShaderPipelineId::N64Rdp {
             return self.execute_wgp1_n64_rdp(cmd_bytes, scale, start);
+        }
+        if detected_pipeline == ShaderPipelineId::DcPvr2 {
+            return self.execute_wgp1_dc_pvr2(cmd_bytes, scale, start);
         }
 
         let (base_w, base_h) = match detected_pipeline {
@@ -2529,6 +2579,7 @@ impl HostWgpuRenderer {
             ShaderPipelineId::PspGu => (480u16, 272u16),
             ShaderPipelineId::Psx3d => (320u16, 240u16),
             ShaderPipelineId::N64Rdp => detect_n64_display_dimensions(cmd_bytes),
+            ShaderPipelineId::DcPvr2 => detect_dc_display_dimensions(cmd_bytes),
         };
         let target_w = base_w.saturating_mul(scale as u16);
         let target_h = base_h.saturating_mul(scale as u16);
@@ -3616,12 +3667,975 @@ impl HostWgpuRenderer {
         })
     }
 
+    /// Executes a locked Phase 15 `WGP1` `SHADER_DC_PVR2` (`ShaderPipelineId::DcPvr2 = 5`)
+    /// command stream using either:
+    /// 1. Native `wgpu` per-pixel OIT fragment linked list + 2-volume modifier shadow mask +
+    ///    back-to-front `1/w` resolve pass + 128-entry logarithmic fog table + 8 Virtual RTTs.
+    /// 2. Deterministic CPU `SoftwareFallback` with matching OIT, modifier shadows, fog, culling,
+    ///    punch-through, scaling (`1×..=4×`), Virtual RTTs, and stale-target clearing.
+    fn execute_wgp1_dc_pvr2(
+        &mut self,
+        cmd_bytes: &[u8],
+        scale: u8,
+        start: Instant,
+    ) -> Result<Render3dResult, RendererError> {
+        let (base_w, base_h) = detect_dc_display_dimensions(cmd_bytes);
+        let target_w = base_w.saturating_mul(scale as u16);
+        let target_h = base_h.saturating_mul(scale as u16);
+
+        let mut metrics = Gpu3dMetrics {
+            backend: self.backend_kind,
+            internal_scale: scale,
+            target_width: target_w,
+            target_height: target_h,
+            ..Default::default()
+        };
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.dc_pvr2
+                .ensure_targets(&gpu.device, &gpu.queue, base_w, base_h, scale);
+
+            // Pre-scan stream so dynamic uniform rings and advancing VBO/IBO buffers grow
+            // BEFORE encoding any pass, guaranteeing multi-upload frames never clobber offset 0.
+            let mut slot0_writes_needed = 2usize;
+            let mut slot1_writes_needed = 1usize;
+            let mut total_vbo_bytes = 0u64;
+            let mut total_ibo_bytes = 0u64;
+            for cmd in GpuCommandIter::new(cmd_bytes) {
+                match cmd.opcode {
+                    GpuCommandOpcode::DrawArrays
+                    | GpuCommandOpcode::DrawIndexed
+                    | GpuCommandOpcode::BeginPass
+                    | GpuCommandOpcode::EndPass
+                    | GpuCommandOpcode::CaptureVirtualRtt => {
+                        slot0_writes_needed += 1;
+                    }
+                    GpuCommandOpcode::SetUniforms if cmd.payload.len() >= 8 => {
+                        let slot =
+                            u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap_or([0; 4]));
+                        if slot == 1 {
+                            slot1_writes_needed += 1;
+                        }
+                    }
+                    GpuCommandOpcode::UploadVertices if cmd.payload.len() >= 8 => {
+                        let aligned = ((cmd.payload.len() - 8 + 3) & !3).max(4) as u64;
+                        total_vbo_bytes += aligned;
+                    }
+                    GpuCommandOpcode::UploadIndices if cmd.payload.len() >= 8 => {
+                        let aligned = ((cmd.payload.len() - 8 + 3) & !3).max(4) as u64;
+                        total_ibo_bytes += aligned;
+                    }
+                    _ => {}
+                }
+            }
+            gpu.dc_pvr2
+                .ensure_slot0_capacity(&gpu.device, slot0_writes_needed);
+            gpu.dc_pvr2
+                .ensure_slot1_capacity(&gpu.device, slot1_writes_needed);
+            gpu.dc_pvr2.ensure_vbo_capacity(&gpu.device, total_vbo_bytes);
+            gpu.dc_pvr2.ensure_ibo_capacity(&gpu.device, total_ibo_bytes);
+
+            let mut cur_slot0 = default_dc_slot0_bytes(scale, base_w, base_h);
+            let mut active_pipeline_flags =
+                (u32::from_le_bytes([cur_slot0[80], cur_slot0[81], cur_slot0[82], cur_slot0[83]])
+                    & 0xFFFF) as u16;
+            self.last_dc_pipeline_flags = active_pipeline_flags;
+
+            // Write initial default Slot 0 & Slot 1 fog table at ring index 0.
+            gpu.queue.write_buffer(&gpu.dc_pvr2.slot0_buf, 0, &cur_slot0);
+            gpu.queue.write_buffer(
+                &gpu.dc_pvr2.slot1_fog_buf,
+                0,
+                &default_dc_fog_table_bytes(),
+            );
+            let mut next_slot0_idx = 1usize;
+            let mut next_slot1_idx = 1usize;
+            let mut active_slot1_offset = 0u32;
+
+            let mut next_vbo_offset = 0u64;
+            let mut active_vbo_offset = 0u64;
+            let mut active_vbo_slice_len = 0u64;
+            let mut active_vbo_data_len = 0usize;
+
+            let mut next_ibo_offset = 0u64;
+            let mut active_ibo_offset = 0u64;
+            let mut active_ibo_slice_len = 0u64;
+            let mut active_ibo_data_len = 0usize;
+            let mut cur_index_format = wgpu::IndexFormat::Uint16;
+
+            let mut bound_tex_hash: Option<u64> = None;
+            let mut bound_rtt_dc_idx: Option<usize> = None;
+            let mut bound_tex_flags: u16 = 0;
+
+            let mut cur_viewport: Option<[f32; 6]> = None;
+            let mut cur_scissor: Option<[u32; 4]> = None;
+            let mut active_rt_id: u32 = 0;
+            let mut clear_color = wgpu::Color::BLACK;
+            let mut clear_depth = 0.0f32;
+            let mut clear_flags = 3u32;
+            let mut in_pass = false;
+            let mut draws_in_pass: Vec<DcRecordedDraw> = Vec::new();
+            let mut cleared_primary = false;
+            let mut oit_drawn_any = false;
+            let mut modvol_drawn_any = false;
+
+            let flush_pass = |gpu: &mut WgpuGpuState,
+                              in_pass: &mut bool,
+                              active_rt_id: u32,
+                              clear_flags: u32,
+                              clear_color: wgpu::Color,
+                              clear_depth: f32,
+                              cleared_primary: &mut bool,
+                              cur_slot0: &[u8; DC_PVR2_UNIFORM_SLOT0_BYTES],
+                              next_slot0_idx: &mut usize,
+                              active_slot1_offset: u32,
+                              draws: &mut Vec<DcRecordedDraw>| {
+                if !*in_pass {
+                    return;
+                }
+                let first_touch_primary = if active_rt_id == 0 {
+                    let f = !*cleared_primary;
+                    *cleared_primary = true;
+                    f
+                } else {
+                    false
+                };
+                let resolve_slot0_offset = (*next_slot0_idx as u32) * gpu.dc_pvr2.slot0_stride;
+                *next_slot0_idx += 1;
+                gpu.queue.write_buffer(
+                    &gpu.dc_pvr2.slot0_buf,
+                    resolve_slot0_offset as u64,
+                    cur_slot0,
+                );
+                let clear_color_en = (clear_flags & 1) != 0 || first_touch_primary;
+                let eff_clear_color = if (clear_flags & 1) != 0 {
+                    clear_color
+                } else {
+                    wgpu::Color::BLACK
+                };
+                let clear_depth_en = (clear_flags & 2) != 0 || first_touch_primary;
+                let eff_clear_depth = if (clear_flags & 2) != 0 {
+                    clear_depth
+                } else {
+                    0.0
+                };
+                submit_dc_pvr2_pass(
+                    gpu,
+                    active_rt_id,
+                    target_w,
+                    target_h,
+                    clear_color_en,
+                    eff_clear_color,
+                    clear_depth_en,
+                    eff_clear_depth,
+                    resolve_slot0_offset,
+                    active_slot1_offset,
+                    draws,
+                );
+                draws.clear();
+                *in_pass = false;
+            };
+
+            for cmd in GpuCommandIter::new(cmd_bytes) {
+                metrics.command_count += 1;
+                match cmd.opcode {
+                    GpuCommandOpcode::Nop => {}
+                    GpuCommandOpcode::BeginPass => {
+                        flush_pass(
+                            gpu,
+                            &mut in_pass,
+                            active_rt_id,
+                            clear_flags,
+                            clear_color,
+                            clear_depth,
+                            &mut cleared_primary,
+                            &cur_slot0,
+                            &mut next_slot0_idx,
+                            active_slot1_offset,
+                            &mut draws_in_pass,
+                        );
+                        if cmd.payload.len() >= 16 {
+                            active_rt_id = u32::from_le_bytes(
+                                cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                            );
+                            clear_flags = u32::from_le_bytes(
+                                cmd.payload[4..8].try_into().unwrap_or([0; 4]),
+                            );
+                            let clear_rgba = u32::from_le_bytes(
+                                cmd.payload[8..12].try_into().unwrap_or([0; 4]),
+                            );
+                            clear_color = unpack_rgba32_to_color(clear_rgba);
+                            clear_depth = f32::from_bits(u32::from_le_bytes(
+                                cmd.payload[12..16].try_into().unwrap_or([0; 4]),
+                            ))
+                            .clamp(0.0, 1.0);
+                        } else {
+                            active_rt_id = 0;
+                            clear_flags = 0;
+                            clear_color = wgpu::Color::BLACK;
+                            clear_depth = 0.0;
+                        }
+                        if active_rt_id >= 1 {
+                            let dc_idx = resolve_dc_rtt_index(active_rt_id);
+                            if let Some(targets) = gpu.dc_pvr2.targets.as_mut() {
+                                targets.ensure_rtt(&gpu.device, &gpu.queue, dc_idx);
+                            }
+                        }
+                        cur_viewport = None;
+                        cur_scissor = None;
+                        in_pass = true;
+                        draws_in_pass.clear();
+                        metrics.pass_count += 1;
+                    }
+                    GpuCommandOpcode::EndPass => {
+                        flush_pass(
+                            gpu,
+                            &mut in_pass,
+                            active_rt_id,
+                            clear_flags,
+                            clear_color,
+                            clear_depth,
+                            &mut cleared_primary,
+                            &cur_slot0,
+                            &mut next_slot0_idx,
+                            active_slot1_offset,
+                            &mut draws_in_pass,
+                        );
+                    }
+                    GpuCommandOpcode::BindPipeline => {
+                        let flags = if cmd.flags != 0 {
+                            cmd.flags
+                        } else if cmd.payload.len() >= 4 {
+                            u16::from_le_bytes([cmd.payload[2], cmd.payload[3]])
+                        } else {
+                            0
+                        };
+                        active_pipeline_flags = flags;
+                        cur_slot0[80..84].copy_from_slice(&(flags as u32).to_le_bytes());
+                        cur_slot0[76..80].copy_from_slice(&(scale as f32).to_bits().to_le_bytes());
+                        self.last_dc_pipeline_flags = flags;
+                    }
+                    GpuCommandOpcode::SetViewport if cmd.payload.len() >= 24 => {
+                        let read_f32 = |off: usize| {
+                            f32::from_bits(u32::from_le_bytes([
+                                cmd.payload[off],
+                                cmd.payload[off + 1],
+                                cmd.payload[off + 2],
+                                cmd.payload[off + 3],
+                            ]))
+                        };
+                        let sx = scale as f32;
+                        cur_viewport = Some([
+                            read_f32(0) * sx,
+                            read_f32(4) * sx,
+                            (read_f32(8) * sx).max(1.0),
+                            (read_f32(12) * sx).max(1.0),
+                            read_f32(16).clamp(0.0, 1.0),
+                            read_f32(20).clamp(0.0, 1.0),
+                        ]);
+                    }
+                    GpuCommandOpcode::SetScissor if cmd.payload.len() >= 8 => {
+                        let sx = scale as u32;
+                        let x = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]) as u32 * sx;
+                        let y = u16::from_le_bytes([cmd.payload[2], cmd.payload[3]]) as u32 * sx;
+                        let w = u16::from_le_bytes([cmd.payload[4], cmd.payload[5]]) as u32 * sx;
+                        let h = u16::from_le_bytes([cmd.payload[6], cmd.payload[7]]) as u32 * sx;
+                        cur_scissor = Some([x, y, w, h]);
+                    }
+                    GpuCommandOpcode::UploadTexture if cmd.payload.len() >= 20 => {
+                        let hash =
+                            u64::from_le_bytes(cmd.payload[0..8].try_into().unwrap_or([0; 8]));
+                        let tw = u16::from_le_bytes([cmd.payload[8], cmd.payload[9]]);
+                        let th = u16::from_le_bytes([cmd.payload[10], cmd.payload[11]]);
+                        let flags = u16::from_le_bytes([cmd.payload[14], cmd.payload[15]]);
+                        let data_len = u32::from_le_bytes(
+                            cmd.payload[16..20].try_into().unwrap_or([0; 4]),
+                        ) as usize;
+                        let texels = &cmd.payload[20..cmd.payload.len().min(20 + data_len)];
+                        if gpu.tex_cache_3d.contains_key(&hash) {
+                            metrics.texture_cache_hits += 1;
+                        } else {
+                            gpu.upload_3d_texture(hash, tw, th, flags, texels);
+                            metrics.textures_uploaded += 1;
+                        }
+                    }
+                    GpuCommandOpcode::BindTexture if cmd.payload.len() >= 12 => {
+                        let hash =
+                            u64::from_le_bytes(cmd.payload[4..12].try_into().unwrap_or([0; 8]));
+                        bound_tex_hash = Some(hash);
+                        bound_rtt_dc_idx = None;
+                        if let Some(entry) = gpu.tex_cache_3d.get(&hash) {
+                            bound_tex_flags = entry.flags;
+                            metrics.texture_cache_hits += 1;
+                        } else {
+                            bound_tex_flags = 0;
+                        }
+                    }
+                    GpuCommandOpcode::SetUniforms if cmd.payload.len() >= 8 => {
+                        let slot =
+                            u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap_or([0; 4]));
+                        let data_len =
+                            u32::from_le_bytes(cmd.payload[4..8].try_into().unwrap_or([0; 4]))
+                                as usize;
+                        let data = &cmd.payload[8..cmd.payload.len().min(8 + data_len)];
+                        if slot == 0 && data.len() >= DC_PVR2_UNIFORM_SLOT0_BYTES {
+                            cur_slot0.copy_from_slice(&data[..DC_PVR2_UNIFORM_SLOT0_BYTES]);
+                            // Keep target_w & internal_scale locked to the allocated OIT/MV buffer dimensions.
+                            cur_slot0[48..52]
+                                .copy_from_slice(&(base_w as f32).to_bits().to_le_bytes());
+                            cur_slot0[52..56]
+                                .copy_from_slice(&(base_h as f32).to_bits().to_le_bytes());
+                            cur_slot0[76..80]
+                                .copy_from_slice(&(scale as f32).to_bits().to_le_bytes());
+                            let u0_flags = (u32::from_le_bytes([
+                                cur_slot0[80],
+                                cur_slot0[81],
+                                cur_slot0[82],
+                                cur_slot0[83],
+                            ]) & 0xFFFF) as u16;
+                            if u0_flags == 0 && active_pipeline_flags != 0 {
+                                cur_slot0[80..84]
+                                    .copy_from_slice(&(active_pipeline_flags as u32).to_le_bytes());
+                            } else {
+                                active_pipeline_flags = u0_flags;
+                            }
+                            self.last_dc_pipeline_flags = active_pipeline_flags;
+                        } else if slot == 1 && data.len() >= DC_PVR2_UNIFORM_SLOT1_BYTES {
+                            active_slot1_offset =
+                                (next_slot1_idx as u32) * gpu.dc_pvr2.slot1_stride;
+                            next_slot1_idx += 1;
+                            gpu.queue.write_buffer(
+                                &gpu.dc_pvr2.slot1_fog_buf,
+                                active_slot1_offset as u64,
+                                &data[..DC_PVR2_UNIFORM_SLOT1_BYTES],
+                            );
+                        }
+                    }
+                    GpuCommandOpcode::UploadVertices if cmd.payload.len() >= 8 => {
+                        let data = &cmd.payload[8..];
+                        let aligned = ((data.len() + 3) & !3).max(4) as u64;
+                        active_vbo_offset = next_vbo_offset;
+                        active_vbo_slice_len = aligned;
+                        active_vbo_data_len = data.len();
+                        if !data.is_empty() {
+                            write_buffer_aligned4(
+                                &gpu.queue,
+                                &gpu.dc_pvr2.vbo,
+                                active_vbo_offset,
+                                data,
+                            );
+                        }
+                        next_vbo_offset += aligned;
+                    }
+                    GpuCommandOpcode::UploadIndices if cmd.payload.len() >= 8 => {
+                        let fmt = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]);
+                        cur_index_format = if fmt == 1 {
+                            wgpu::IndexFormat::Uint32
+                        } else {
+                            wgpu::IndexFormat::Uint16
+                        };
+                        let data = &cmd.payload[8..];
+                        let aligned = ((data.len() + 3) & !3).max(4) as u64;
+                        active_ibo_offset = next_ibo_offset;
+                        active_ibo_slice_len = aligned;
+                        active_ibo_data_len = data.len();
+                        if !data.is_empty() {
+                            write_buffer_aligned4(
+                                &gpu.queue,
+                                &gpu.dc_pvr2.ibo,
+                                active_ibo_offset,
+                                data,
+                            );
+                        }
+                        next_ibo_offset += aligned;
+                    }
+                    GpuCommandOpcode::DrawArrays
+                        if cmd.payload.len() >= 12
+                            && active_vbo_data_len >= DC_PVR2_VERTEX_STRIDE as usize =>
+                    {
+                        let topology =
+                            u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap_or([0; 4]));
+                        let first_vertex =
+                            u32::from_le_bytes(cmd.payload[4..8].try_into().unwrap_or([0; 4]));
+                        let vertex_count =
+                            u32::from_le_bytes(cmd.payload[8..12].try_into().unwrap_or([0; 4]));
+                        if vertex_count > 0 {
+                            if !in_pass {
+                                in_pass = true;
+                                clear_flags = 0;
+                                clear_color = wgpu::Color::BLACK;
+                                clear_depth = 0.0;
+                                metrics.pass_count += 1;
+                            }
+                            metrics.draw_calls += 1;
+                            let mut eff_slot0 = cur_slot0;
+                            let s0_tex = u32::from_le_bytes([
+                                eff_slot0[84],
+                                eff_slot0[85],
+                                eff_slot0[86],
+                                eff_slot0[87],
+                            ]);
+                            let eff_tex = s0_tex | (bound_tex_flags as u32);
+                            eff_slot0[84..88].copy_from_slice(&eff_tex.to_le_bytes());
+
+                            let (pipeline_key, is_oit_accum, is_modvol) =
+                                resolve_dc_pipeline_key(
+                                    topology,
+                                    None,
+                                    active_pipeline_flags,
+                                    &eff_slot0,
+                                );
+                            let display_ctrl = u32::from_le_bytes([
+                                eff_slot0[92],
+                                eff_slot0[93],
+                                eff_slot0[94],
+                                eff_slot0[95],
+                            ]);
+                            if !(is_modvol && (display_ctrl & DC_DISPLAY_CTRL_MODVOL_ENABLED) == 0)
+                            {
+                                let slot0_offset =
+                                    (next_slot0_idx as u32) * gpu.dc_pvr2.slot0_stride;
+                                next_slot0_idx += 1;
+                                gpu.queue.write_buffer(
+                                    &gpu.dc_pvr2.slot0_buf,
+                                    slot0_offset as u64,
+                                    &eff_slot0,
+                                );
+                                if is_oit_accum {
+                                    oit_drawn_any = true;
+                                }
+                                if is_modvol {
+                                    modvol_drawn_any = true;
+                                }
+                                draws_in_pass.push(DcRecordedDraw {
+                                    pipeline_key,
+                                    slot0_offset,
+                                    slot1_offset: active_slot1_offset,
+                                    sampler_key: (eff_tex & 0x1F) as u16,
+                                    tex_hash: bound_tex_hash,
+                                    rtt_dc_idx: bound_rtt_dc_idx,
+                                    vbo_offset: active_vbo_offset,
+                                    vbo_len: active_vbo_slice_len,
+                                    ibo_offset: 0,
+                                    ibo_len: 0,
+                                    index_format: cur_index_format,
+                                    is_indexed: false,
+                                    first: first_vertex,
+                                    count: vertex_count,
+                                    base_vertex: 0,
+                                    viewport: cur_viewport,
+                                    scissor: cur_scissor,
+                                });
+                            }
+                        }
+                    }
+                    GpuCommandOpcode::DrawIndexed
+                        if cmd.payload.len() >= 16
+                            && active_vbo_data_len >= DC_PVR2_VERTEX_STRIDE as usize
+                            && active_ibo_data_len > 0 =>
+                    {
+                        let topology =
+                            u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap_or([0; 4]));
+                        let index_count =
+                            u32::from_le_bytes(cmd.payload[4..8].try_into().unwrap_or([0; 4]));
+                        let first_index =
+                            u32::from_le_bytes(cmd.payload[8..12].try_into().unwrap_or([0; 4]));
+                        let base_vertex =
+                            i32::from_le_bytes(cmd.payload[12..16].try_into().unwrap_or([0; 4]));
+                        if index_count > 0 {
+                            if !in_pass {
+                                in_pass = true;
+                                clear_flags = 0;
+                                clear_color = wgpu::Color::BLACK;
+                                clear_depth = 0.0;
+                                metrics.pass_count += 1;
+                            }
+                            metrics.draw_calls += 1;
+                            let mut eff_slot0 = cur_slot0;
+                            let s0_tex = u32::from_le_bytes([
+                                eff_slot0[84],
+                                eff_slot0[85],
+                                eff_slot0[86],
+                                eff_slot0[87],
+                            ]);
+                            let eff_tex = s0_tex | (bound_tex_flags as u32);
+                            eff_slot0[84..88].copy_from_slice(&eff_tex.to_le_bytes());
+
+                            let (pipeline_key, is_oit_accum, is_modvol) =
+                                resolve_dc_pipeline_key(
+                                    topology,
+                                    Some(cur_index_format),
+                                    active_pipeline_flags,
+                                    &eff_slot0,
+                                );
+                            let display_ctrl = u32::from_le_bytes([
+                                eff_slot0[92],
+                                eff_slot0[93],
+                                eff_slot0[94],
+                                eff_slot0[95],
+                            ]);
+                            if !(is_modvol && (display_ctrl & DC_DISPLAY_CTRL_MODVOL_ENABLED) == 0)
+                            {
+                                let slot0_offset =
+                                    (next_slot0_idx as u32) * gpu.dc_pvr2.slot0_stride;
+                                next_slot0_idx += 1;
+                                gpu.queue.write_buffer(
+                                    &gpu.dc_pvr2.slot0_buf,
+                                    slot0_offset as u64,
+                                    &eff_slot0,
+                                );
+                                if is_oit_accum {
+                                    oit_drawn_any = true;
+                                }
+                                if is_modvol {
+                                    modvol_drawn_any = true;
+                                }
+                                draws_in_pass.push(DcRecordedDraw {
+                                    pipeline_key,
+                                    slot0_offset,
+                                    slot1_offset: active_slot1_offset,
+                                    sampler_key: (eff_tex & 0x1F) as u16,
+                                    tex_hash: bound_tex_hash,
+                                    rtt_dc_idx: bound_rtt_dc_idx,
+                                    vbo_offset: active_vbo_offset,
+                                    vbo_len: active_vbo_slice_len,
+                                    ibo_offset: active_ibo_offset,
+                                    ibo_len: active_ibo_slice_len,
+                                    index_format: cur_index_format,
+                                    is_indexed: true,
+                                    first: first_index,
+                                    count: index_count,
+                                    base_vertex,
+                                    viewport: cur_viewport,
+                                    scissor: cur_scissor,
+                                });
+                            }
+                        }
+                    }
+                    GpuCommandOpcode::BindVirtualRtt if cmd.payload.len() >= 8 => {
+                        let rtt_id =
+                            u32::from_le_bytes(cmd.payload[4..8].try_into().unwrap_or([0; 4]));
+                        bound_rtt_dc_idx = Some(resolve_dc_rtt_index(rtt_id));
+                        bound_tex_hash = None;
+                        bound_tex_flags = 0;
+                        metrics.rtt_binds += 1;
+                    }
+                    GpuCommandOpcode::CaptureVirtualRtt if cmd.payload.len() >= 4 => {
+                        flush_pass(
+                            gpu,
+                            &mut in_pass,
+                            active_rt_id,
+                            clear_flags,
+                            clear_color,
+                            clear_depth,
+                            &mut cleared_primary,
+                            &cur_slot0,
+                            &mut next_slot0_idx,
+                            active_slot1_offset,
+                            &mut draws_in_pass,
+                        );
+                        let rtt_id =
+                            u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap_or([0; 4]));
+                        let dst_dc_idx = resolve_dc_rtt_index(rtt_id);
+                        let dst_cpu_slot = resolve_virtual_rtt_slot(rtt_id);
+                        if let Some(targets) = gpu.dc_pvr2.targets.as_mut() {
+                            targets.ensure_rtt(&gpu.device, &gpu.queue, dst_dc_idx);
+                            let src_tex_opt = if active_rt_id == 0 {
+                                if !cleared_primary {
+                                    targets.clear_primary(&gpu.device, &gpu.queue);
+                                    cleared_primary = true;
+                                }
+                                Some(targets.color_tex.clone())
+                            } else {
+                                let src_dc_idx = resolve_dc_rtt_index(active_rt_id);
+                                if src_dc_idx == dst_dc_idx {
+                                    None
+                                } else {
+                                    targets.ensure_rtt(&gpu.device, &gpu.queue, src_dc_idx);
+                                    targets.rtt_textures[src_dc_idx]
+                                        .as_ref()
+                                        .map(|(t, _)| t.clone())
+                                }
+                            };
+                            if let (Some(src_tex), Some((ref dst_tex, _))) =
+                                (src_tex_opt, &targets.rtt_textures[dst_dc_idx])
+                            {
+                                let mut enc = gpu.device.create_command_encoder(
+                                    &wgpu::CommandEncoderDescriptor {
+                                        label: Some("wmul-dc-rtt-copy"),
+                                    },
+                                );
+                                enc.copy_texture_to_texture(
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: &src_tex,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: dst_tex,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::Extent3d {
+                                        width: target_w as u32,
+                                        height: target_h as u32,
+                                        depth_or_array_layers: 1,
+                                    },
+                                );
+                                gpu.queue.submit(Some(enc.finish()));
+                            }
+                            if let Some(dst_tex) =
+                                targets.rtt_textures[dst_dc_idx].as_ref().map(|(t, _)| t.clone())
+                            {
+                                self.virtual_rtt_rgba[dst_cpu_slot] =
+                                    gpu.readback_texture(&dst_tex, target_w, target_h)?;
+                            }
+                        }
+                        metrics.rtt_captures += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            flush_pass(
+                gpu,
+                &mut in_pass,
+                active_rt_id,
+                clear_flags,
+                clear_color,
+                clear_depth,
+                &mut cleared_primary,
+                &cur_slot0,
+                &mut next_slot0_idx,
+                active_slot1_offset,
+                &mut draws_in_pass,
+            );
+
+            if !cleared_primary {
+                if let Some(targets) = gpu.dc_pvr2.targets.as_ref() {
+                    targets.clear_primary(&gpu.device, &gpu.queue);
+                }
+            }
+
+            let color_tex = gpu
+                .dc_pvr2
+                .targets
+                .as_ref()
+                .expect("dc targets")
+                .color_tex
+                .clone();
+            let rgba = gpu.readback_texture(&color_tex, target_w, target_h)?;
+            self.last_dc_oit_resolved = oit_drawn_any;
+            self.last_dc_modifier_volumes_applied = modvol_drawn_any;
+            metrics.gpu_ms = start.elapsed().as_secs_f32() * 1000.0;
+            return Ok(Render3dResult {
+                width: target_w,
+                height: target_h,
+                rgba,
+                metrics,
+            });
+        }
+
+        // Deterministic SoftwareFallback SHADER_DC_PVR2 execution
+        let (rgba, counters) = execute_dc_pvr2_software(
+            cmd_bytes,
+            base_w,
+            base_h,
+            target_w,
+            target_h,
+            scale,
+            &mut self.sw_tex_cache,
+            &mut self.virtual_rtt_rgba,
+        );
+        self.last_dc_oit_resolved = counters.oit_resolved;
+        self.last_dc_modifier_volumes_applied = counters.modifier_volumes_applied;
+        self.last_dc_pipeline_flags = counters.last_pipeline_flags;
+        metrics.command_count = counters.command_count;
+        metrics.pass_count = counters.pass_count;
+        metrics.draw_calls = counters.draw_calls;
+        metrics.textures_uploaded = counters.textures_uploaded;
+        metrics.texture_cache_hits = counters.texture_cache_hits;
+        metrics.rtt_captures = counters.rtt_captures;
+        metrics.rtt_binds = counters.rtt_binds;
+        metrics.gpu_ms = start.elapsed().as_secs_f32() * 1000.0;
+        Ok(Render3dResult {
+            width: target_w,
+            height: target_h,
+            rgba,
+            metrics,
+        })
+    }
+
     pub fn virtual_rtt_rgba(&self, rtt_id: u32) -> Option<&[u8]> {
         self.virtual_rtt_rgba
             .get(resolve_virtual_rtt_slot(rtt_id))
             .filter(|v| !v.is_empty())
             .map(Vec::as_slice)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_dc_pvr2_pass(
+    gpu: &mut WgpuGpuState,
+    active_rt_id: u32,
+    target_w: u16,
+    target_h: u16,
+    clear_color_enabled: bool,
+    clear_color: wgpu::Color,
+    clear_depth_enabled: bool,
+    clear_depth: f32,
+    resolve_slot0_offset: u32,
+    resolve_slot1_offset: u32,
+    draws: &[DcRecordedDraw],
+) {
+    // Pre-ensure all pipelines, samplers, and RTT target textures before taking shared borrows.
+    for d in draws {
+        gpu.dc_pvr2.ensure_pipeline(&gpu.device, d.pipeline_key);
+        gpu.dc_pvr2.ensure_sampler(&gpu.device, d.sampler_key);
+    }
+    let active_rtt_dc_idx = if active_rt_id >= 1 {
+        let idx = resolve_dc_rtt_index(active_rt_id);
+        if let Some(targets) = gpu.dc_pvr2.targets.as_mut() {
+            targets.ensure_rtt(&gpu.device, &gpu.queue, idx);
+        }
+        Some(idx)
+    } else {
+        None
+    };
+
+    let Some(targets) = gpu.dc_pvr2.targets.as_ref() else {
+        return;
+    };
+
+    // Build per-draw main bind groups (`@group(0)`) and the resolve pass bind group.
+    let mut draw_bgs: Vec<wgpu::BindGroup> = Vec::with_capacity(draws.len());
+    for d in draws {
+        let tex_view: &wgpu::TextureView = if let Some(rtt_idx) = d.rtt_dc_idx {
+            targets.rtt_textures[rtt_idx]
+                .as_ref()
+                .map(|(_, v)| v)
+                .unwrap_or(&gpu.default_white_view)
+        } else if let Some(hash) = d.tex_hash {
+            gpu.tex_cache_3d
+                .get(&hash)
+                .map(|c| &c.view)
+                .unwrap_or(&gpu.default_white_view)
+        } else {
+            &gpu.default_white_view
+        };
+        let sampler = gpu
+            .dc_pvr2
+            .samplers
+            .get(&d.sampler_key)
+            .unwrap_or(&gpu.sampler_nearest);
+        draw_bgs.push(
+            gpu.dc_pvr2
+                .create_main_bind_group(&gpu.device, sampler, tex_view),
+        );
+    }
+
+    let resolve_bg = gpu.dc_pvr2.create_main_bind_group(
+        &gpu.device,
+        &gpu.sampler_nearest,
+        &targets.opaque_color_view,
+    );
+
+    let (dest_tex, dest_view): (&wgpu::Texture, &wgpu::TextureView) =
+        if let Some(idx) = active_rtt_dc_idx {
+            targets.rtt_textures[idx]
+                .as_ref()
+                .map(|(t, v)| (t, v))
+                .unwrap_or((&targets.color_tex, &targets.color_view))
+        } else {
+            (&targets.color_tex, &targets.color_view)
+        };
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wmul-dc-pvr2-enc"),
+        });
+
+    // Reset per-pass OIT linked-list allocator counter `[0, oit_max_nodes]`.
+    encoder.copy_buffer_to_buffer(
+        &targets.oit_counter_reset_buf,
+        0,
+        &targets.oit_counter_buf,
+        0,
+        8,
+    );
+
+    // Sync storage-backed `opaque_depth_buf` whenever hardware depth buffer is cleared.
+    if clear_depth_enabled {
+        if clear_depth == 0.0 {
+            encoder.clear_buffer(&targets.opaque_depth_buf, 0, None);
+        } else {
+            let px_count = (target_w as usize).saturating_mul(target_h as usize).max(1);
+            let fill = vec![clear_depth.to_bits(); px_count];
+            gpu.queue
+                .write_buffer(&targets.opaque_depth_buf, 0, bytemuck::cast_slice(&fill));
+        }
+    }
+
+    // When preserving prior target contents (`Load`), copy resolved dest into `opaque_color_tex`.
+    if !clear_color_enabled {
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: dest_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &targets.opaque_color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: target_w as u32,
+                height: target_h as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    // 1. Primary Geometry / Punch-Through / Modifier Volume / OIT Accumulation Pass(es).
+    // Split on transitions between depth-writing passes (`Opaque`/`PunchThrough`/`Blend`) and
+    // depth-reading storage passes (`ModVol`/`Oit`) so GPU storage writes to `opaque_depth` and
+    // `mv_mask` are barrier-visible across Metal, Vulkan, and DX12.
+    let mut subpasses: Vec<std::ops::Range<usize>> = Vec::new();
+    if draws.is_empty() {
+        subpasses.push(0..0);
+    } else {
+        let mut start = 0usize;
+        let is_reader = |k: DcPassKind| matches!(k, DcPassKind::ModVol | DcPassKind::Oit);
+        let mut cur_reader = is_reader(draws[0].pipeline_key.pass_kind);
+        for (i, d) in draws.iter().enumerate().skip(1) {
+            let r = is_reader(d.pipeline_key.pass_kind);
+            if r != cur_reader {
+                subpasses.push(start..i);
+                start = i;
+                cur_reader = r;
+            }
+        }
+        subpasses.push(start..draws.len());
+    }
+
+    for (sp_idx, range) in subpasses.into_iter().enumerate() {
+        let do_clear_color = sp_idx == 0 && clear_color_enabled;
+        let do_clear_depth = sp_idx == 0 && clear_depth_enabled;
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wmul-dc-pvr2-draw-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &targets.opaque_color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if do_clear_color {
+                        wgpu::LoadOp::Clear(clear_color)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: if do_clear_depth {
+                        wgpu::LoadOp::Clear(clear_depth)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        for idx in range {
+            let d = &draws[idx];
+            let bg = &draw_bgs[idx];
+            let Some(pipeline) = gpu.dc_pvr2.pipeline_cache.get(&d.pipeline_key) else {
+                continue;
+            };
+            if let Some([sx, sy, sw, sh]) = d.scissor {
+                let sx = sx.min(target_w as u32);
+                let sy = sy.min(target_h as u32);
+                let sw = sw.min((target_w as u32).saturating_sub(sx));
+                let sh = sh.min((target_h as u32).saturating_sub(sy));
+                if sw == 0 || sh == 0 {
+                    continue;
+                }
+                rpass.set_scissor_rect(sx, sy, sw, sh);
+            } else {
+                rpass.set_scissor_rect(0, 0, target_w as u32, target_h as u32);
+            }
+            if let Some([x, y, w, h, zmin, zmax]) = d.viewport {
+                let x = x.clamp(0.0, (target_w as f32 - 1.0).max(0.0));
+                let y = y.clamp(0.0, (target_h as f32 - 1.0).max(0.0));
+                let w = w.clamp(1.0, (target_w as f32 - x).max(1.0));
+                let h = h.clamp(1.0, (target_h as f32 - y).max(1.0));
+                rpass.set_viewport(x, y, w, h, zmin, zmax);
+            } else {
+                rpass.set_viewport(0.0, 0.0, target_w as f32, target_h as f32, 0.0, 1.0);
+            }
+
+            rpass.set_pipeline(pipeline);
+            rpass.set_bind_group(0, bg, &[d.slot0_offset, d.slot1_offset]);
+            rpass.set_bind_group(1, &targets.oit_bg, &[]);
+            rpass.set_vertex_buffer(
+                0,
+                gpu.dc_pvr2
+                    .vbo
+                    .slice(d.vbo_offset..d.vbo_offset + d.vbo_len),
+            );
+            if d.is_indexed {
+                rpass.set_index_buffer(
+                    gpu.dc_pvr2
+                        .ibo
+                        .slice(d.ibo_offset..d.ibo_offset + d.ibo_len),
+                    d.index_format,
+                );
+                rpass.draw_indexed(d.first..d.first + d.count, d.base_vertex, 0..1);
+            } else {
+                rpass.draw(d.first..d.first + d.count, 0..1);
+            }
+        }
+    }
+
+    // 2. Fullscreen Per-Pixel OIT Back-to-Front Depth-Sort + 2-Volume Modifier Shadow Resolve Pass
+    {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wmul-dc-pvr2-resolve-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dest_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&gpu.dc_pvr2.resolve_pipeline);
+        rpass.set_bind_group(0, &resolve_bg, &[resolve_slot0_offset, resolve_slot1_offset]);
+        rpass.set_bind_group(1, &targets.oit_bg, &[]);
+        rpass.set_viewport(0.0, 0.0, target_w as f32, target_h as f32, 0.0, 1.0);
+        rpass.draw(0..3, 0..1);
+    }
+
+    gpu.queue.submit(Some(encoder.finish()));
 }
 
 struct N64RecordedHleDraw {
@@ -4024,24 +5038,26 @@ fn submit_wgp1_pass(
                     },
                 ],
             }),
-            ShaderPipelineId::N64Rdp => gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("wmul-n64-bg"),
-                layout: &gpu.bgl_n64_hle,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: gpu.n64_u0.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&gpu.sampler_nearest),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(tex_view),
-                    },
-                ],
-            }),
+            ShaderPipelineId::N64Rdp | ShaderPipelineId::DcPvr2 => {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wmul-n64-bg"),
+                    layout: &gpu.bgl_n64_hle,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: gpu.n64_u0.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&gpu.sampler_nearest),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(tex_view),
+                        },
+                    ],
+                })
+            }
         };
 
         prepared.push(PreparedDraw {
