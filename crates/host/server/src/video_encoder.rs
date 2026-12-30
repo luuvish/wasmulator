@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Adaptive local loopback video encoder for `BridgeProtocol v1`:
+//! Adaptive local loopback video encoder for `LocalServerProtocol v1`:
 //! - **Tier A (`<= 640×480` or `ForceLossless`)**: `32×32` dirty-tile differ + raw `lz4_flex` block
 //!   compression (NO size prefix — `uncompressed_len` travels in `VideoPacketHeader`).
 //!   Zero-allocation steady state achieving `< 0.5 ms` at `640×480` with 100% pixel-exact parity.
@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::BridgeError;
+use crate::error::ServerError;
 use crate::protocol::{
     VideoCodec, VideoPacket, VideoPacketHeader, VIDEO_TILE_HEADER_LEN, VIDEO_TILE_SIZE,
 };
@@ -92,7 +92,7 @@ pub trait HardwareVideoEncoder: Send {
         height: u16,
         rgba: &[u8],
         force_keyframe: bool,
-    ) -> Result<EncodedHardwareFrame, BridgeError>;
+    ) -> Result<EncodedHardwareFrame, ServerError>;
 }
 
 /// Host Tier B hardware encoder availability summary.
@@ -300,11 +300,11 @@ impl AdaptiveVideoEncoder {
         width: u16,
         height: u16,
         rgba: &[u8],
-    ) -> Result<EncodedVideoResult, BridgeError> {
+    ) -> Result<EncodedVideoResult, ServerError> {
         let start = Instant::now();
         let expected_bytes = width as usize * height as usize * 4;
         if width == 0 || height == 0 || rgba.len() != expected_bytes {
-            return Err(BridgeError::VideoEncode(format!(
+            return Err(ServerError::VideoEncode(format!(
                 "invalid RGBA frame dimensions {width}x{height} for {} bytes",
                 rgba.len()
             )));
@@ -543,7 +543,7 @@ pub fn decode_tier_a_packet(
     fb_rgba: &mut Vec<u8>,
     fb_width: &mut u16,
     fb_height: &mut u16,
-) -> Result<(), BridgeError> {
+) -> Result<(), ServerError> {
     let w = packet.header.width;
     let h = packet.header.height;
     let expected_fb = w as usize * h as usize * 4;
@@ -556,7 +556,7 @@ pub fn decode_tier_a_packet(
     match packet.header.codec {
         VideoCodec::RawRgba => {
             if packet.payload.len() != expected_fb {
-                return Err(BridgeError::VideoEncode(format!(
+                return Err(ServerError::VideoEncode(format!(
                     "RawRgba payload len {} != expected {expected_fb}",
                     packet.payload.len()
                 )));
@@ -570,7 +570,7 @@ pub fn decode_tier_a_packet(
                 if packet.header.codec == VideoCodec::Lz4DirtyTiles {
                     let dec = lz4_flex::block::decompress(&packet.payload, uncompressed_len)
                         .map_err(|e| {
-                            BridgeError::VideoEncode(format!("LZ4 dirty-tile decode error: {e}"))
+                            ServerError::VideoEncode(format!("LZ4 dirty-tile decode error: {e}"))
                         })?;
                     std::borrow::Cow::Owned(dec)
                 } else {
@@ -583,7 +583,7 @@ pub fn decode_tier_a_packet(
                 let x_end = tile.tile_x as usize + tile.tile_w as usize;
                 let y_end = tile.tile_y as usize + tile.tile_h as usize;
                 if x_end > w as usize || y_end > h as usize {
-                    return Err(BridgeError::VideoEncode(format!(
+                    return Err(ServerError::VideoEncode(format!(
                         "dirty tile ({},{}) {}x{} out of {w}x{h} bounds",
                         tile.tile_x, tile.tile_y, tile.tile_w, tile.tile_h
                     )));
@@ -598,7 +598,7 @@ pub fn decode_tier_a_packet(
             }
             Ok(())
         }
-        VideoCodec::H264AnnexB | VideoCodec::Av1Obu => Err(BridgeError::VideoEncode(String::from(
+        VideoCodec::H264AnnexB | VideoCodec::Av1Obu => Err(ServerError::VideoEncode(String::from(
             "decode_tier_a_packet only decodes Tier A lossless packets",
         ))),
     }
@@ -636,7 +636,7 @@ mod tests {
             _height: u16,
             _rgba: &[u8],
             force_keyframe: bool,
-        ) -> Result<EncodedHardwareFrame, BridgeError> {
+        ) -> Result<EncodedHardwareFrame, ServerError> {
             self.calls += 1;
             let nal = if force_keyframe {
                 vec![0, 0, 0, 1, 0x65, 0x88]
@@ -719,7 +719,7 @@ mod tests {
         }
 
         let avg_ms = total_ms / iters as f64;
-        eprintln!("[bridge-core] Tier A 640x480 avg encode latency: {avg_ms:.4} ms");
+        eprintln!("[local-server] Tier A 640x480 avg encode latency: {avg_ms:.4} ms");
         // In release builds, enforce strict < 0.5 ms target from architecture spec.
         #[cfg(not(debug_assertions))]
         assert!(

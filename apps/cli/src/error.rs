@@ -25,7 +25,7 @@ pub enum CliError {
     TestSuiteFailed(String),
     Gdb(String),
     Tui(String),
-    Bridge(String),
+    Server(String),
 }
 
 impl fmt::Display for CliError {
@@ -47,7 +47,7 @@ impl fmt::Display for CliError {
             Self::TestSuiteFailed(msg) => write!(f, "test suite failed: {msg}"),
             Self::Gdb(msg) => write!(f, "GDB RSP error: {msg}"),
             Self::Tui(msg) => write!(f, "TUI error: {msg}"),
-            Self::Bridge(msg) => write!(f, "bridge error: {msg}"),
+            Self::Server(msg) => write!(f, "server error: {msg}"),
         }
     }
 }
@@ -108,9 +108,23 @@ impl From<toml::de::Error> for CliError {
     }
 }
 
-#[cfg(feature = "bridge")]
-impl From<wasmulator_bridge_core::BridgeError> for CliError {
-    fn from(err: wasmulator_bridge_core::BridgeError) -> Self {
-        Self::Bridge(err.to_string())
+impl From<wasmulator_native_engine::NativeEngineError> for CliError {
+    fn from(err: wasmulator_native_engine::NativeEngineError) -> Self {
+        match err {
+            wasmulator_native_engine::NativeEngineError::Io(e) => Self::Io(e),
+            wasmulator_native_engine::NativeEngineError::Core(e) => Self::Core(e),
+            wasmulator_native_engine::NativeEngineError::Storage(e) => Self::Storage(e),
+            wasmulator_native_engine::NativeEngineError::UnsupportedSystem(m) => {
+                Self::UnsupportedSystem(m)
+            }
+            other => Self::InvalidArgument(other.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl From<wasmulator_local_server::ServerError> for CliError {
+    fn from(err: wasmulator_local_server::ServerError) -> Self {
+        Self::Server(err.to_string())
     }
 }

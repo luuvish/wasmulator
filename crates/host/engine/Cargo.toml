@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: MIT
 
 [package]
-name = "wasmulator-bridge-core"
+name = "wasmulator-native-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Shared Local Native Bridge engine (BridgeProtocol v1, WebSocket/HTTP server, host wgpu renderer, adaptive encoder, and native session host) for wasmulator."
+description = "Shared OS native execution engine (14-system native factory, Cranelift JIT wiring, 0-copy OS file/save storage, and rewind limits) for wasmulator."
 
 [features]
 default = ["all-systems"]
+native-jit = ["wasmulator-psp?/native-jit"]
 sys-nes = ["dep:wasmulator-nes"]
 sys-msx = ["dep:wasmulator-msx"]
 sys-snes = ["dep:wasmulator-snes"]
@@ -17,8 +18,8 @@ sys-nds = ["dep:wasmulator-nds"]
 sys-psp = ["dep:wasmulator-psp"]
 sys-gba = ["dep:wasmulator-gba"]
 sys-gb = ["dep:wasmulator-gb"]
-sys-psx = ["dep:wasmulator-psx"]
-sys-pce = ["dep:wasmulator-pce"]
+sys-psx = ["dep:wasmulator-psx", "dep:wasmulator-cdrom-drive"]
+sys-pce = ["dep:wasmulator-pce", "dep:wasmulator-cdrom-drive"]
 sys-pc88 = ["dep:wasmulator-pc88"]
 sys-md = ["dep:wasmulator-md"]
 sys-sms = ["dep:wasmulator-sms"]
@@ -44,9 +45,8 @@ all-systems = [
 [dependencies]
 wasmulator-core-api = { workspace = true }
 wasmulator-runtime = { workspace = true }
-wasmulator-jit-wasm = { workspace = true }
 wasmulator-jit-native = { workspace = true }
-wasmulator-cdrom-drive = { workspace = true }
+wasmulator-cdrom-drive = { workspace = true, optional = true }
 wasmulator-nes = { workspace = true, optional = true }
 wasmulator-msx = { workspace = true, optional = true }
 wasmulator-snes = { workspace = true, optional = true }
@@ -62,12 +62,3 @@ wasmulator-sms = { workspace = true, optional = true }
 wasmulator-x68k = { workspace = true, optional = true }
 wasmulator-pc98 = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
-serde_json = { workspace = true }
-lz4_flex = { workspace = true }
-miniz_oxide = { workspace = true }
-wgpu = { workspace = true }
-pollster = { workspace = true }
-bytemuck = { workspace = true }
-sha1 = { workspace = true }
-base64 = { workspace = true }
-getrandom = { workspace = true }

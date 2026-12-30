@@ -2,8 +2,7 @@
 //! Synchronous file-backed `BlockStorage`, cheat spec parsing, and `MachineFactory`.
 
 use std::any::Any;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[cfg(any(feature = "sys-psx", feature = "sys-pce"))]
@@ -442,234 +441,11 @@ impl<T: Machine + Any> CliMachine for T {
 /// media `<= 64 MiB` loads directly into RAM; `> 64 MiB` streams via `FileBlockStorage` + 64 KiB LRU.
 pub const SMALL_MEDIA_RAM_THRESHOLD: u64 = 64 * 1024 * 1024;
 
-/// Synchronous random-access [`BlockStorage`] backed by `std::fs::File`.
-pub struct FileBlockStorage {
-    file: File,
-    len: u64,
-    writable: bool,
-    dirty: bool,
-}
-
-impl FileBlockStorage {
-    pub fn open_read_only(path: &Path) -> Result<Self, CliError> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Self {
-            file,
-            len,
-            writable: false,
-            dirty: false,
-        })
-    }
-
-    pub fn open_read_write(path: &Path) -> Result<Self, CliError> {
-        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Self {
-            file,
-            len,
-            writable: true,
-            dirty: false,
-        })
-    }
-}
-
-impl BlockStorage for FileBlockStorage {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn is_writable(&self) -> bool {
-        self.writable
-    }
-
-    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, StorageError> {
-        if offset > self.len {
-            return Err(StorageError::OutOfBounds {
-                offset,
-                len: out.len(),
-                capacity: self.len,
-            });
-        }
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        let avail = (self.len - offset) as usize;
-        let to_read = out.len().min(avail);
-        let n = self
-            .file
-            .read(&mut out[..to_read])
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        Ok(n)
-    }
-
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, StorageError> {
-        if !self.writable {
-            return Err(StorageError::ReadOnly);
-        }
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or(StorageError::OutOfBounds {
-                offset,
-                len: data.len(),
-                capacity: self.len,
-            })?;
-        if end > self.len {
-            return Err(StorageError::OutOfBounds {
-                offset,
-                len: data.len(),
-                capacity: self.len,
-            });
-        }
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        let n = self
-            .file
-            .write(data)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        if n > 0 {
-            self.dirty = true;
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> Result<(), StorageError> {
-        self.file
-            .flush()
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        self.dirty = false;
-        Ok(())
-    }
-
-    fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-}
-
-/// Growable file-backed [`BlockStorage`] for persistent cartridge Battery SRAM (`.srm`/`.sav`).
-///
-/// Opens an existing save file immediately so its contents load into SRAM, or defers creating a
-/// new save file until the first dirty `write_at` flush so read-only runs leave no 0-byte stubs.
-pub struct GrowableFileBlockStorage {
-    path: PathBuf,
-    file: Option<File>,
-    len: u64,
-    dirty: bool,
-}
-
-impl GrowableFileBlockStorage {
-    pub fn open_or_create(path: &Path) -> Result<Self, CliError> {
-        if path.exists() {
-            let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-            let len = file.metadata()?.len();
-            Ok(Self {
-                path: path.to_path_buf(),
-                file: Some(file),
-                len,
-                dirty: false,
-            })
-        } else {
-            Ok(Self {
-                path: path.to_path_buf(),
-                file: None,
-                len: 0,
-                dirty: false,
-            })
-        }
-    }
-
-    fn ensure_open(&mut self) -> Result<&mut File, StorageError> {
-        if self.file.is_none() {
-            if let Some(parent) = self.path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
-                }
-            }
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&self.path)
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-            self.len = file
-                .metadata()
-                .map_err(|e| StorageError::Io(e.to_string()))?
-                .len();
-            self.file = Some(file);
-        }
-        Ok(self.file.as_mut().unwrap())
-    }
-}
-
-impl BlockStorage for GrowableFileBlockStorage {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn is_writable(&self) -> bool {
-        true
-    }
-
-    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, StorageError> {
-        if offset > self.len {
-            return Err(StorageError::OutOfBounds {
-                offset,
-                len: out.len(),
-                capacity: self.len,
-            });
-        }
-        let avail = (self.len - offset) as usize;
-        let to_read = out.len().min(avail);
-        if to_read == 0 {
-            return Ok(0);
-        }
-        let Some(file) = self.file.as_mut() else {
-            return Ok(0);
-        };
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        file.read(&mut out[..to_read])
-            .map_err(|e| StorageError::Io(e.to_string()))
-    }
-
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, StorageError> {
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or(StorageError::OutOfBounds {
-                offset,
-                len: data.len(),
-                capacity: self.len,
-            })?;
-        let file = self.ensure_open()?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        let n = file
-            .write(data)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        if n > 0 {
-            self.len = self
-                .len
-                .max(offset + n as u64)
-                .max(end.min(offset + n as u64));
-            self.dirty = true;
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> Result<(), StorageError> {
-        if let Some(file) = self.file.as_mut() {
-            file.flush().map_err(|e| StorageError::Io(e.to_string()))?;
-        }
-        self.dirty = false;
-        Ok(())
-    }
-
-    fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-}
+/// Shared 0-copy OS file-backed [`BlockStorage`] and lazy-create growable save storage
+/// provided by [`wasmulator_native_engine`].
+pub use wasmulator_native_engine::{
+    GrowableHostSaveStorage as GrowableFileBlockStorage, HostFileBlockStorage as FileBlockStorage,
+};
 
 /// Growable in-memory writable [`BlockStorage`] for non-mutating test-suite runs.
 pub struct GrowableMemoryBlockStorage {
@@ -778,10 +554,10 @@ pub fn open_media_storage_for_slot(
     if writable_file_backing {
         match FileBlockStorage::open_read_write(path) {
             Ok(fbs) => Ok(Box::new(fbs)),
-            Err(CliError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 open_media_storage(path)
             }
-            Err(err) => Err(err),
+            Err(err) => Err(err.into()),
         }
     } else {
         let meta = fs::metadata(path)?;
@@ -802,10 +578,10 @@ pub fn open_growable_save_storage(
     if writable_file_backing {
         match GrowableFileBlockStorage::open_or_create(path) {
             Ok(store) => Ok(Box::new(store)),
-            Err(CliError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 open_media_storage(path)
             }
-            Err(err) => Err(err),
+            Err(err) => Err(err.into()),
         }
     } else {
         let initial = if path.exists() {
@@ -862,137 +638,10 @@ pub fn open_x68k_hdd_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliEr
     }
 }
 
-/// Resolves the target media slot ID for `--media <path>` on `system`.
-///
-/// - On MSX: `.dsk` -> Floppy A (slot 2), `.cas` -> Cassette (slot 4), else Cartridge A (slot 0).
-/// - On SNES: `.srm`/`.sav` -> Battery SRAM (slot 1), else Cartridge (slot 0).
-/// - On NDS: `.sav`/`.dsv` -> Save Backup (slot 1), else Game Card (slot 0).
-/// - On PSP: `.sav`/`.img`/`.ms0` -> Memory Stick `ms0:/` (slot 1), else UMD/Executable (slot 0).
+/// Resolves the target media slot ID for `--media <path>` on `system`, delegating to
+/// [`wasmulator_native_engine::resolve_media_slot_for_path`].
 pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        match system {
-            SystemId::Msx => {
-                if ext.eq_ignore_ascii_case("dsk") {
-                    return msx_media_slots::FLOPPY_A;
-                }
-                if ext.eq_ignore_ascii_case("cas") {
-                    return msx_media_slots::CASSETTE;
-                }
-            }
-            SystemId::Snes
-                if ext.eq_ignore_ascii_case("srm") || ext.eq_ignore_ascii_case("sav") =>
-            {
-                return snes_media_slots::BATTERY_SRAM;
-            }
-            SystemId::Nds if ext.eq_ignore_ascii_case("sav") || ext.eq_ignore_ascii_case("dsv") => {
-                return nds_media_slots::SAVE_BACKUP;
-            }
-            SystemId::Psp
-                if ext.eq_ignore_ascii_case("sav")
-                    || ext.eq_ignore_ascii_case("img")
-                    || ext.eq_ignore_ascii_case("ms0") =>
-            {
-                return psp_media_slots::MEMORY_STICK;
-            }
-            SystemId::Gba
-                if ext.eq_ignore_ascii_case("sav")
-                    || ext.eq_ignore_ascii_case("srm")
-                    || ext.eq_ignore_ascii_case("eep")
-                    || ext.eq_ignore_ascii_case("fla") =>
-            {
-                return gba_media_slots::SAVE;
-            }
-            SystemId::Gb if ext.eq_ignore_ascii_case("sav") || ext.eq_ignore_ascii_case("rtc") => {
-                return gb_media_slots::SAVE_RAM;
-            }
-            SystemId::Psx
-                if ext.eq_ignore_ascii_case("mcr")
-                    || ext.eq_ignore_ascii_case("mcd")
-                    || ext.eq_ignore_ascii_case("mc0") =>
-            {
-                return psx_media_slots::MC0;
-            }
-            SystemId::Psx if ext.eq_ignore_ascii_case("mc1") => {
-                return psx_media_slots::MC1;
-            }
-            SystemId::Pce
-                if ext.eq_ignore_ascii_case("cue")
-                    || ext.eq_ignore_ascii_case("bin")
-                    || ext.eq_ignore_ascii_case("iso")
-                    || ext.eq_ignore_ascii_case("chd") =>
-            {
-                return pce_media_slots::CDROM_DISC;
-            }
-            SystemId::Pce if ext.eq_ignore_ascii_case("brm") || ext.eq_ignore_ascii_case("sav") => {
-                return pce_media_slots::BRAM;
-            }
-            SystemId::Pc88
-                if ext.eq_ignore_ascii_case("t88") || ext.eq_ignore_ascii_case("cmt") =>
-            {
-                return pc88_media_slots::CASSETTE;
-            }
-            SystemId::Pc88
-                if ext.eq_ignore_ascii_case("d88")
-                    || ext.eq_ignore_ascii_case("d77")
-                    || ext.eq_ignore_ascii_case("dsk") =>
-            {
-                return pc88_media_slots::DRIVE_1;
-            }
-            SystemId::Md
-                if ext.eq_ignore_ascii_case("srm")
-                    || ext.eq_ignore_ascii_case("sav")
-                    || ext.eq_ignore_ascii_case("eep") =>
-            {
-                return md_media_slots::SAVE;
-            }
-            SystemId::Sms
-                if ext.eq_ignore_ascii_case("sav")
-                    || ext.eq_ignore_ascii_case("srm")
-                    || ext.eq_ignore_ascii_case("eep") =>
-            {
-                return sms_media_slots::SAVE;
-            }
-            SystemId::X68k
-                if ext.eq_ignore_ascii_case("hdf") || ext.eq_ignore_ascii_case("hds") =>
-            {
-                return x68k_media_slots::HDD0;
-            }
-            SystemId::X68k
-                if ext.eq_ignore_ascii_case("xdf")
-                    || ext.eq_ignore_ascii_case("dim")
-                    || ext.eq_ignore_ascii_case("d88") =>
-            {
-                return x68k_media_slots::FDD0;
-            }
-            SystemId::Pc98
-                if ext.eq_ignore_ascii_case("hdi")
-                    || ext.eq_ignore_ascii_case("nhd")
-                    || ext.eq_ignore_ascii_case("thd") =>
-            {
-                return pc98_media_slots::HDD0;
-            }
-            SystemId::Pc98
-                if ext.eq_ignore_ascii_case("cue")
-                    || ext.eq_ignore_ascii_case("iso")
-                    || ext.eq_ignore_ascii_case("chd") =>
-            {
-                return pc98_media_slots::CDROM;
-            }
-            SystemId::Pc98
-                if ext.eq_ignore_ascii_case("fdi")
-                    || ext.eq_ignore_ascii_case("d88")
-                    || ext.eq_ignore_ascii_case("d98")
-                    || ext.eq_ignore_ascii_case("hdm")
-                    || ext.eq_ignore_ascii_case("nfd")
-                    || ext.eq_ignore_ascii_case("xdf")
-                    || ext.eq_ignore_ascii_case("flp") =>
-            {
-                return pc98_media_slots::FDD0;
-            }
-            _ => {}
-        }
-    }
-    0
+    wasmulator_native_engine::resolve_media_slot_for_path(system, path)
 }
 
 /// Normalizes firmware slot names for `system` (MSX BIOS, SNES uPD77C25 DSP, and NDS BYO BIOS/Firmware aliases).

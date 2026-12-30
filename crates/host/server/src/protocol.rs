@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Canonical `BridgeProtocol v1` binary & JSON wire codec.
+//! Canonical `LocalServerProtocol v1` binary & JSON wire codec.
 //!
-//! Layout matches `docs/architecture/06-local-native-bridge.md` Section 3 and
-//! `apps/web/src/bridge/protocol.ts` bit-for-bit:
+//! Layout matches `docs/architecture/06-local-native-server.md` Section 3 and
+//! `apps/web/src/server/protocol.ts` bit-for-bit:
 //! - 8-byte little-endian envelope header (`msg_type`, `flags`, `channel`, `payload_len`)
 //! - Channel 0: UTF-8 JSON control/handshake packets (`0x01..=0x05`)
 //! - Channel 1: Exact 140-byte `InputPacket` (`0x10`, wrapping canonical 128B `InputFrame`)
@@ -13,9 +13,11 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{InputFrame, INPUT_FRAME_BYTES};
+use wasmulator_native_engine::JitBackendKind;
+use wasmulator_renderer_wgpu::GpuBackendKind;
 
-use crate::error::BridgeError;
-use crate::BRIDGE_PROTOCOL_VERSION;
+use crate::error::ServerError;
+use crate::LOCAL_SERVER_PROTOCOL_VERSION;
 
 /// Exact byte length of the little-endian wire envelope header.
 pub const ENVELOPE_HEADER_LEN: usize = 8;
@@ -83,7 +85,7 @@ impl Channel {
     }
 }
 
-/// Canonical `BridgeProtocol v1` message type discriminants (`u8` at envelope offset `0`).
+/// Canonical `LocalServerProtocol v1` message type discriminants (`u8` at envelope offset `0`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MsgType {
@@ -156,19 +158,19 @@ impl EnvelopeHeader {
         out
     }
 
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, BridgeError> {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ServerError> {
         if raw.len() < ENVELOPE_HEADER_LEN {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "envelope header truncated: {} < {ENVELOPE_HEADER_LEN}",
                 raw.len()
             )));
         }
         let msg_type = MsgType::from_u8(raw[0])
-            .ok_or_else(|| BridgeError::Protocol(format!("unknown msg_type 0x{:02X}", raw[0])))?;
+            .ok_or_else(|| ServerError::Protocol(format!("unknown msg_type 0x{:02X}", raw[0])))?;
         let flags = raw[1];
         let raw_ch = u16::from_le_bytes([raw[2], raw[3]]);
         let channel = Channel::from_u16(raw_ch)
-            .ok_or_else(|| BridgeError::Protocol(format!("unknown channel {raw_ch}")))?;
+            .ok_or_else(|| ServerError::Protocol(format!("unknown channel {raw_ch}")))?;
         let payload_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
         Ok(Self {
             msg_type,
@@ -179,15 +181,15 @@ impl EnvelopeHeader {
     }
 }
 
-/// Encodes a single `BridgeProtocol v1` binary frame (`8B header + payload`).
+/// Encodes a single `LocalServerProtocol v1` binary frame (`8B header + payload`).
 pub fn encode_envelope(
     msg_type: MsgType,
     flags: u8,
     channel: Channel,
     payload: &[u8],
-) -> Result<Vec<u8>, BridgeError> {
+) -> Result<Vec<u8>, ServerError> {
     let payload_len = u32::try_from(payload.len())
-        .map_err(|_| BridgeError::Protocol(format!("payload too large: {} bytes", payload.len())))?;
+        .map_err(|_| ServerError::Protocol(format!("payload too large: {} bytes", payload.len())))?;
     let header = EnvelopeHeader {
         msg_type,
         flags,
@@ -200,14 +202,14 @@ pub fn encode_envelope(
     Ok(out)
 }
 
-/// Decodes a single `BridgeProtocol v1` binary frame, returning `(header, payload_slice)`.
-pub fn decode_envelope(raw: &[u8]) -> Result<(EnvelopeHeader, &[u8]), BridgeError> {
+/// Decodes a single `LocalServerProtocol v1` binary frame, returning `(header, payload_slice)`.
+pub fn decode_envelope(raw: &[u8]) -> Result<(EnvelopeHeader, &[u8]), ServerError> {
     let header = EnvelopeHeader::from_bytes(raw)?;
     let expected_total = ENVELOPE_HEADER_LEN
         .checked_add(header.payload_len as usize)
-        .ok_or_else(|| BridgeError::Protocol(String::from("envelope payload_len overflow")))?;
+        .ok_or_else(|| ServerError::Protocol(String::from("envelope payload_len overflow")))?;
     if raw.len() != expected_total {
-        return Err(BridgeError::Protocol(format!(
+        return Err(ServerError::Protocol(format!(
             "envelope length mismatch: got {} bytes, expected {expected_total} (payload_len={})",
             raw.len(),
             header.payload_len
@@ -216,7 +218,7 @@ pub fn decode_envelope(raw: &[u8]) -> Result<(EnvelopeHeader, &[u8]), BridgeErro
     Ok((header, &raw[ENVELOPE_HEADER_LEN..]))
 }
 
-/// Identifies which official bridge host binary is serving the connection.
+/// Identifies which official local server host binary is serving the connection.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HostKind {
     #[default]
@@ -231,70 +233,6 @@ impl HostKind {
         match self {
             Self::RustCli => "rust-cli",
             Self::NapiNode => "napi-node",
-        }
-    }
-}
-
-/// Host GPU backend identifier shared between `AuthOk` JSON and `FrameMeta.gpu_backend`.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GpuBackendKind {
-    #[default]
-    #[serde(rename = "software-fallback")]
-    SoftwareFallback = 0,
-    #[serde(rename = "wgpu-metal")]
-    WgpuMetal = 1,
-    #[serde(rename = "wgpu-vulkan")]
-    WgpuVulkan = 2,
-    #[serde(rename = "wgpu-dx12")]
-    WgpuDx12 = 3,
-}
-
-impl GpuBackendKind {
-    #[inline]
-    pub const fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::SoftwareFallback),
-            1 => Some(Self::WgpuMetal),
-            2 => Some(Self::WgpuVulkan),
-            3 => Some(Self::WgpuDx12),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SoftwareFallback => "software-fallback",
-            Self::WgpuMetal => "wgpu-metal",
-            Self::WgpuVulkan => "wgpu-vulkan",
-            Self::WgpuDx12 => "wgpu-dx12",
-        }
-    }
-}
-
-/// Host CPU execution backend reported in `AuthOk`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum JitBackendKind {
-    #[serde(rename = "cranelift")]
-    Cranelift,
-    #[default]
-    #[serde(rename = "ir-interpreter")]
-    IrInterpreter,
-}
-
-impl JitBackendKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cranelift => "cranelift",
-            Self::IrInterpreter => "ir-interpreter",
-        }
-    }
-
-    #[inline]
-    pub const fn to_frame_meta_jit_mode(self) -> JitMode {
-        match self {
-            Self::Cranelift => JitMode::Cranelift,
-            Self::IrInterpreter => JitMode::Ir,
         }
     }
 }
@@ -319,6 +257,14 @@ impl JitMode {
             _ => None,
         }
     }
+
+    #[inline]
+    pub const fn from_backend(kind: JitBackendKind) -> Self {
+        match kind {
+            JitBackendKind::Cranelift => Self::Cranelift,
+            JitBackendKind::IrInterpreter => Self::Ir,
+        }
+    }
 }
 
 /// Channel 0 (`0x01`): Initial client authentication handshake payload.
@@ -338,7 +284,7 @@ pub struct HelloPayload {
 impl Default for HelloPayload {
     fn default() -> Self {
         Self {
-            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            protocol_version: LOCAL_SERVER_PROTOCOL_VERSION,
             token: String::new(),
             client_name: String::from("wasmulator-web"),
             supports_web_codecs_h264: false,
@@ -347,7 +293,7 @@ impl Default for HelloPayload {
     }
 }
 
-/// Channel 0 (`0x02`): Bridge authentication acceptance & capability advertisement payload.
+/// Channel 0 (`0x02`): Server authentication acceptance & capability advertisement payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthOkPayload {
     #[serde(rename = "protocolVersion")]
@@ -375,7 +321,7 @@ pub struct ErrorPayload {
     pub message: String,
 }
 
-/// Canonical `ControlReq::op` operations defined by `BridgeProtocol v1`.
+/// Canonical `ControlReq::op` operations defined by `LocalServerProtocol v1`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlOp {
@@ -436,7 +382,7 @@ impl ControlOp {
     }
 }
 
-/// Channel 0 (`0x04`): Client → Bridge RPC control request.
+/// Channel 0 (`0x04`): Client → Server RPC control request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlReqPayload {
     #[serde(rename = "reqId")]
@@ -460,7 +406,7 @@ impl ControlReqPayload {
     }
 }
 
-/// Channel 0 (`0x05`): Bridge → Client RPC control response.
+/// Channel 0 (`0x05`): Server → Client RPC control response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlRespPayload {
     #[serde(rename = "reqId")]
@@ -509,9 +455,9 @@ impl InputPacket {
         out
     }
 
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, BridgeError> {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ServerError> {
         if raw.len() != INPUT_PACKET_LEN {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "InputPacket must be exactly {INPUT_PACKET_LEN} bytes, got {}",
                 raw.len()
             )));
@@ -522,7 +468,7 @@ impl InputPacket {
         ]);
         let frame_arr: &[u8; INPUT_FRAME_BYTES] = raw[12..140]
             .try_into()
-            .map_err(|_| BridgeError::Protocol(String::from("InputFrame slice error")))?;
+            .map_err(|_| ServerError::Protocol(String::from("InputFrame slice error")))?;
         let frame = InputFrame::from_bytes(frame_arr);
         Ok(Self {
             input_seq,
@@ -585,15 +531,15 @@ impl VideoPacketHeader {
         out
     }
 
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, BridgeError> {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ServerError> {
         if raw.len() < VIDEO_PACKET_HEADER_LEN {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "VideoPacketHeader truncated: {} < {VIDEO_PACKET_HEADER_LEN}",
                 raw.len()
             )));
         }
         let codec = VideoCodec::from_u8(raw[5])
-            .ok_or_else(|| BridgeError::Protocol(format!("unknown VideoCodec {}", raw[5])))?;
+            .ok_or_else(|| ServerError::Protocol(format!("unknown VideoCodec {}", raw[5])))?;
         Ok(Self {
             frame_seq: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
             display_id: raw[4],
@@ -623,7 +569,7 @@ impl VideoPacket {
         out
     }
 
-    pub fn decode_body(raw: &[u8], envelope_flags: u8) -> Result<Self, BridgeError> {
+    pub fn decode_body(raw: &[u8], envelope_flags: u8) -> Result<Self, ServerError> {
         let header = VideoPacketHeader::from_bytes(raw)?;
         let payload = raw[VIDEO_PACKET_HEADER_LEN..].to_vec();
         Ok(Self {
@@ -646,12 +592,12 @@ pub struct DirtyTileRecord {
 
 /// Encodes a slice of dirty-tile records into the canonical byte stream:
 /// `u16 tile_x | u16 tile_y | u16 tile_w | u16 tile_h | [tile_w * tile_h * 4 RGBA]`.
-pub fn encode_tile_records(tiles: &[DirtyTileRecord]) -> Result<Vec<u8>, BridgeError> {
+pub fn encode_tile_records(tiles: &[DirtyTileRecord]) -> Result<Vec<u8>, ServerError> {
     let mut total = 0usize;
     for tile in tiles {
         let expected = tile.tile_w as usize * tile.tile_h as usize * 4;
         if tile.rgba.len() != expected {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "tile ({},{}) {}x{} has {} bytes, expected {expected}",
                 tile.tile_x,
                 tile.tile_y,
@@ -662,7 +608,7 @@ pub fn encode_tile_records(tiles: &[DirtyTileRecord]) -> Result<Vec<u8>, BridgeE
         }
         total = total
             .checked_add(VIDEO_TILE_HEADER_LEN + expected)
-            .ok_or_else(|| BridgeError::Protocol(String::from("tile stream size overflow")))?;
+            .ok_or_else(|| ServerError::Protocol(String::from("tile stream size overflow")))?;
     }
     let mut out = Vec::with_capacity(total);
     for tile in tiles {
@@ -679,12 +625,12 @@ pub fn encode_tile_records(tiles: &[DirtyTileRecord]) -> Result<Vec<u8>, BridgeE
 pub fn decode_tile_records(
     raw: &[u8],
     tile_count: u32,
-) -> Result<Vec<DirtyTileRecord>, BridgeError> {
+) -> Result<Vec<DirtyTileRecord>, ServerError> {
     let mut tiles = Vec::with_capacity(tile_count.min(4096) as usize);
     let mut cursor = 0usize;
     for idx in 0..tile_count {
         if cursor + VIDEO_TILE_HEADER_LEN > raw.len() {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "dirty tile #{idx} header truncated at offset {cursor}"
             )));
         }
@@ -696,12 +642,12 @@ pub fn decode_tile_records(
         let pixel_bytes = (tile_w as usize)
             .checked_mul(tile_h as usize)
             .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| BridgeError::Protocol(String::from("tile pixel size overflow")))?;
+            .ok_or_else(|| ServerError::Protocol(String::from("tile pixel size overflow")))?;
         let end = cursor
             .checked_add(pixel_bytes)
-            .ok_or_else(|| BridgeError::Protocol(String::from("tile end offset overflow")))?;
+            .ok_or_else(|| ServerError::Protocol(String::from("tile end offset overflow")))?;
         if end > raw.len() {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "dirty tile #{idx} payload truncated: needed {pixel_bytes} bytes at {cursor}, len={}",
                 raw.len()
             )));
@@ -716,7 +662,7 @@ pub fn decode_tile_records(
         cursor = end;
     }
     if cursor != raw.len() {
-        return Err(BridgeError::Protocol(format!(
+        return Err(ServerError::Protocol(format!(
             "trailing {} bytes after {tile_count} dirty tiles",
             raw.len() - cursor
         )));
@@ -802,12 +748,12 @@ impl AudioPacket {
         }
     }
 
-    pub fn encode_body(&self) -> Result<Vec<u8>, BridgeError> {
+    pub fn encode_body(&self) -> Result<Vec<u8>, ServerError> {
         let expected_len = self.sample_frames as usize
             * self.channels as usize
             * self.sample_format.bytes_per_sample();
         if self.pcm_bytes.len() != expected_len {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "AudioPacket PCM byte mismatch: got {}, expected {expected_len}",
                 self.pcm_bytes.len()
             )));
@@ -822,9 +768,9 @@ impl AudioPacket {
         Ok(out)
     }
 
-    pub fn decode_body(raw: &[u8]) -> Result<Self, BridgeError> {
+    pub fn decode_body(raw: &[u8]) -> Result<Self, ServerError> {
         if raw.len() < AUDIO_PACKET_HEADER_LEN {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "AudioPacket truncated: {} < {AUDIO_PACKET_HEADER_LEN}",
                 raw.len()
             )));
@@ -833,14 +779,14 @@ impl AudioPacket {
         let sample_rate = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
         let channels = raw[8];
         let sample_format = AudioSampleFormat::from_u8(raw[9]).ok_or_else(|| {
-            BridgeError::Protocol(format!("unknown AudioSampleFormat {}", raw[9]))
+            ServerError::Protocol(format!("unknown AudioSampleFormat {}", raw[9]))
         })?;
         let sample_frames = u16::from_le_bytes([raw[10], raw[11]]);
         let expected_len =
             sample_frames as usize * channels as usize * sample_format.bytes_per_sample();
         let pcm = &raw[AUDIO_PACKET_HEADER_LEN..];
         if pcm.len() != expected_len {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "AudioPacket PCM length mismatch: got {}, expected {expected_len}",
                 pcm.len()
             )));
@@ -871,9 +817,9 @@ impl AudioWatermark {
         out
     }
 
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, BridgeError> {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ServerError> {
         if raw.len() != AUDIO_WATERMARK_LEN {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "AudioWatermark must be {AUDIO_WATERMARK_LEN} bytes, got {}",
                 raw.len()
             )));
@@ -895,7 +841,7 @@ impl AudioWatermark {
     }
 }
 
-/// Channel 4 (`0x40`): Bridge → Browser random-access chunk request for large drag-and-drop media.
+/// Channel 4 (`0x40`): Server → Browser random-access chunk request for large drag-and-drop media.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BlockReadReq {
     pub req_id: u32,
@@ -915,9 +861,9 @@ impl BlockReadReq {
         out
     }
 
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, BridgeError> {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ServerError> {
         if raw.len() != BLOCK_READ_REQ_LEN {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "BlockReadReq must be {BLOCK_READ_REQ_LEN} bytes, got {}",
                 raw.len()
             )));
@@ -954,7 +900,7 @@ impl BlockReadStatus {
     }
 }
 
-/// Channel 4 (`0x41`): Browser → Bridge chunk read response.
+/// Channel 4 (`0x41`): Browser → Server chunk read response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockReadResp {
     pub req_id: u32,
@@ -963,9 +909,9 @@ pub struct BlockReadResp {
 }
 
 impl BlockReadResp {
-    pub fn encode_body(&self) -> Result<Vec<u8>, BridgeError> {
+    pub fn encode_body(&self) -> Result<Vec<u8>, ServerError> {
         let data_len = u32::try_from(self.data.len()).map_err(|_| {
-            BridgeError::Protocol(format!("BlockReadResp too large: {}", self.data.len()))
+            ServerError::Protocol(format!("BlockReadResp too large: {}", self.data.len()))
         })?;
         let mut out = Vec::with_capacity(BLOCK_READ_RESP_HEADER_LEN + self.data.len());
         out.extend_from_slice(&self.req_id.to_le_bytes());
@@ -975,20 +921,20 @@ impl BlockReadResp {
         Ok(out)
     }
 
-    pub fn decode_body(raw: &[u8]) -> Result<Self, BridgeError> {
+    pub fn decode_body(raw: &[u8]) -> Result<Self, ServerError> {
         if raw.len() < BLOCK_READ_RESP_HEADER_LEN {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "BlockReadResp truncated: {} < {BLOCK_READ_RESP_HEADER_LEN}",
                 raw.len()
             )));
         }
         let req_id = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
         let status = BlockReadStatus::from_u8(raw[4])
-            .ok_or_else(|| BridgeError::Protocol(format!("unknown BlockReadStatus {}", raw[4])))?;
+            .ok_or_else(|| ServerError::Protocol(format!("unknown BlockReadStatus {}", raw[4])))?;
         let data_len = u32::from_le_bytes([raw[5], raw[6], raw[7], raw[8]]) as usize;
         let payload = &raw[BLOCK_READ_RESP_HEADER_LEN..];
         if payload.len() != data_len {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "BlockReadResp data_len mismatch: header={data_len}, actual={}",
                 payload.len()
             )));
@@ -1041,9 +987,9 @@ impl FrameMeta {
         out
     }
 
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, BridgeError> {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ServerError> {
         if raw.len() != FRAME_META_LEN {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "FrameMeta must be exactly {FRAME_META_LEN} bytes, got {}",
                 raw.len()
             )));
@@ -1054,11 +1000,11 @@ impl FrameMeta {
             pair[1] = raw[5 + port * 2];
         }
         let jit_mode = JitMode::from_u8(raw[24])
-            .ok_or_else(|| BridgeError::Protocol(format!("unknown jit_mode {}", raw[24])))?;
+            .ok_or_else(|| ServerError::Protocol(format!("unknown jit_mode {}", raw[24])))?;
         let video_tier = VideoCodec::from_u8(raw[25])
-            .ok_or_else(|| BridgeError::Protocol(format!("unknown video_tier {}", raw[25])))?;
+            .ok_or_else(|| ServerError::Protocol(format!("unknown video_tier {}", raw[25])))?;
         let gpu_backend = GpuBackendKind::from_u8(raw[26])
-            .ok_or_else(|| BridgeError::Protocol(format!("unknown gpu_backend {}", raw[26])))?;
+            .ok_or_else(|| ServerError::Protocol(format!("unknown gpu_backend {}", raw[26])))?;
 
         Ok(Self {
             frame_seq: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
@@ -1080,9 +1026,9 @@ impl FrameMeta {
     }
 }
 
-/// High-level typed union of all `BridgeProtocol v1` messages.
+/// High-level typed union of all `LocalServerProtocol v1` messages.
 #[derive(Clone, Debug, PartialEq)]
-pub enum BridgeMessage {
+pub enum ServerMessage {
     Hello(HelloPayload),
     AuthOk(AuthOkPayload),
     Error(ErrorPayload),
@@ -1097,9 +1043,9 @@ pub enum BridgeMessage {
     FrameMeta(FrameMeta),
 }
 
-impl BridgeMessage {
-    /// Serializes this message into a complete `BridgeProtocol v1` binary frame (`8B header + body`).
-    pub fn encode(&self) -> Result<Vec<u8>, BridgeError> {
+impl ServerMessage {
+    /// Serializes this message into a complete `LocalServerProtocol v1` binary frame (`8B header + body`).
+    pub fn encode(&self) -> Result<Vec<u8>, ServerError> {
         match self {
             Self::Hello(p) => {
                 let body = serde_json::to_vec(p)?;
@@ -1157,11 +1103,11 @@ impl BridgeMessage {
         }
     }
 
-    /// Decodes a complete `BridgeProtocol v1` binary frame (`8B header + body`).
-    pub fn decode(raw: &[u8]) -> Result<Self, BridgeError> {
+    /// Decodes a complete `LocalServerProtocol v1` binary frame (`8B header + body`).
+    pub fn decode(raw: &[u8]) -> Result<Self, ServerError> {
         let (header, body) = decode_envelope(raw)?;
         if header.channel != header.msg_type.channel() {
-            return Err(BridgeError::Protocol(format!(
+            return Err(ServerError::Protocol(format!(
                 "channel mismatch for {:?}: got {:?}, expected {:?}",
                 header.msg_type,
                 header.channel,
@@ -1196,7 +1142,7 @@ mod tests {
     #[test]
     fn envelope_and_all_packet_types_round_trip_exact_bytes() {
         // 1. Hello
-        let hello = BridgeMessage::Hello(HelloPayload {
+        let hello = ServerMessage::Hello(HelloPayload {
             protocol_version: 1,
             token: String::from("abc123token"),
             client_name: String::from("wasmulator-web"),
@@ -1210,10 +1156,10 @@ mod tests {
         assert!(json_str.contains("\"protocolVersion\":1"));
         assert!(json_str.contains("\"supportsWebCodecsH264\":true"));
         assert!(json_str.contains("\"supportsWebCodecsAv1\":false"));
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), hello);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), hello);
 
         // 2. AuthOk
-        let auth_ok = BridgeMessage::AuthOk(AuthOkPayload {
+        let auth_ok = ServerMessage::AuthOk(AuthOkPayload {
             protocol_version: 1,
             session_token: String::from("sess_xyz"),
             host_kind: HostKind::RustCli,
@@ -1232,34 +1178,34 @@ mod tests {
         assert!(json_str.contains("\"jitBackend\":\"cranelift\""));
         assert!(json_str.contains("\"rewindCapMb\":256"));
         assert!(json_str.contains("\"hasLocalLibrary\":true"));
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), auth_ok);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), auth_ok);
 
         // 3. Error
-        let err = BridgeMessage::Error(ErrorPayload {
+        let err = ServerMessage::Error(ErrorPayload {
             code: String::from("AUTH_FAILED"),
             message: String::from("invalid token"),
         });
         let raw = err.encode().unwrap();
         assert_eq!(raw[0], 0x03);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), err);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), err);
 
         // 4. ControlReq & ControlResp
-        let req = BridgeMessage::ControlReq(ControlReqPayload::new(
+        let req = ServerMessage::ControlReq(ControlReqPayload::new(
             7,
             ControlOp::LoadSystem,
             serde_json::json!({"system": "nes"}),
         ));
         let raw = req.encode().unwrap();
         assert_eq!(raw[0], 0x04);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), req);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), req);
 
-        let resp = BridgeMessage::ControlResp(ControlRespPayload::ok(
+        let resp = ServerMessage::ControlResp(ControlRespPayload::ok(
             7,
             serde_json::json!({"loaded": true}),
         ));
         let raw = resp.encode().unwrap();
         assert_eq!(raw[0], 0x05);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), resp);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), resp);
 
         // 5. InputPacket (exact 140B payload -> 148B envelope)
         let mut frame = InputFrame::neutral();
@@ -1267,7 +1213,7 @@ mod tests {
         frame.set_axis(0, 0, -12345);
         frame.pointer_x = 120;
         frame.pointer_y = 88;
-        let inp = BridgeMessage::InputPacket(InputPacket {
+        let inp = ServerMessage::InputPacket(InputPacket {
             input_seq: 42,
             client_ts_us: 1_234_567_890,
             frame,
@@ -1277,7 +1223,7 @@ mod tests {
         assert_eq!(u16::from_le_bytes([raw[2], raw[3]]), 1);
         assert_eq!(u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]), 140);
         assert_eq!(raw.len(), 148);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), inp);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), inp);
 
         // 6. VideoPacket (20B header + tile records + keyframe flag)
         let tiles = vec![DirtyTileRecord {
@@ -1291,7 +1237,7 @@ mod tests {
         assert_eq!(tile_bytes.len(), 8 + 16);
         assert_eq!(decode_tile_records(&tile_bytes, 1).unwrap(), tiles);
 
-        let video = BridgeMessage::VideoPacket(VideoPacket {
+        let video = ServerMessage::VideoPacket(VideoPacket {
             header: VideoPacketHeader {
                 frame_seq: 99,
                 display_id: 1,
@@ -1309,10 +1255,10 @@ mod tests {
         assert_eq!(raw[0], 0x20);
         assert_eq!(raw[1], ENVELOPE_FLAG_KEYFRAME);
         assert_eq!(u16::from_le_bytes([raw[2], raw[3]]), 2);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), video);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), video);
 
         // 7. AudioPacket & AudioWatermark
-        let audio = BridgeMessage::AudioPacket(AudioPacket::from_stereo_f32(
+        let audio = ServerMessage::AudioPacket(AudioPacket::from_stereo_f32(
             99,
             48_000,
             &[0.25, -0.25, 0.5, -0.5],
@@ -1321,19 +1267,19 @@ mod tests {
         assert_eq!(raw[0], 0x30);
         assert_eq!(u16::from_le_bytes([raw[2], raw[3]]), 3);
         assert_eq!(raw.len(), 8 + 12 + 16);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), audio);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), audio);
 
-        let wm = BridgeMessage::AudioWatermark(AudioWatermark {
+        let wm = ServerMessage::AudioWatermark(AudioWatermark {
             buffered_frames: 1024,
             capacity_frames: 4096,
         });
         let raw = wm.encode().unwrap();
         assert_eq!(raw[0], 0x31);
         assert_eq!(raw.len(), 8 + 8);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), wm);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), wm);
 
         // 8. BlockReadReq & BlockReadResp
-        let breq = BridgeMessage::BlockReadReq(BlockReadReq {
+        let breq = ServerMessage::BlockReadReq(BlockReadReq {
             req_id: 77,
             slot_id: 0,
             offset: 0x0000_0001_2345_6789,
@@ -1343,9 +1289,9 @@ mod tests {
         assert_eq!(raw[0], 0x40);
         assert_eq!(u16::from_le_bytes([raw[2], raw[3]]), 4);
         assert_eq!(raw.len(), 8 + 20);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), breq);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), breq);
 
-        let bresp = BridgeMessage::BlockReadResp(BlockReadResp {
+        let bresp = ServerMessage::BlockReadResp(BlockReadResp {
             req_id: 77,
             status: BlockReadStatus::Ok,
             data: vec![1, 2, 3, 4, 5],
@@ -1353,10 +1299,10 @@ mod tests {
         let raw = bresp.encode().unwrap();
         assert_eq!(raw[0], 0x41);
         assert_eq!(raw.len(), 8 + 9 + 5);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), bresp);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), bresp);
 
         // 9. FrameMeta (exact 48B payload -> 56B envelope)
-        let meta = BridgeMessage::FrameMeta(FrameMeta {
+        let meta = ServerMessage::FrameMeta(FrameMeta {
             frame_seq: 123,
             rumble: [[255, 128], [64, 32], [0, 0], [10, 20]],
             core_ms: 1.25,
@@ -1376,6 +1322,6 @@ mod tests {
         assert_eq!(u16::from_le_bytes([raw[2], raw[3]]), 5);
         assert_eq!(u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]), 48);
         assert_eq!(raw.len(), 56);
-        assert_eq!(BridgeMessage::decode(&raw).unwrap(), meta);
+        assert_eq!(ServerMessage::decode(&raw).unwrap(), meta);
     }
 }

@@ -21,8 +21,7 @@ use wasmulator_core_api::{
     GPU_COMMAND_STREAM_VERSION,
 };
 
-use crate::error::BridgeError;
-use crate::protocol::GpuBackendKind;
+use crate::{GpuBackendKind, RendererError};
 
 const MAX_SHADER_SOURCE_CHARS: usize = 64 * 1024;
 const MAX_TEXTURE_CACHE_ENTRIES: usize = 256;
@@ -135,17 +134,17 @@ pub struct Render3dResult {
 }
 
 /// Parses and structurally validates a single-pass `.wshader.json` preset.
-pub fn parse_custom_shader_json(json_text: &str) -> Result<CustomShaderPreset, BridgeError> {
+pub fn parse_custom_shader_json(json_text: &str) -> Result<CustomShaderPreset, RendererError> {
     if json_text.len() > MAX_SHADER_SOURCE_CHARS * 2 {
-        return Err(BridgeError::Renderer(String::from(
+        return Err(RendererError::Shader(String::from(
             "custom shader preset exceeds 128 KiB limit",
         )));
     }
     let val: serde_json::Value = serde_json::from_str(json_text)
-        .map_err(|e| BridgeError::Renderer(format!("invalid .wshader.json: {e}")))?;
+        .map_err(|e| RendererError::Shader(format!("invalid .wshader.json: {e}")))?;
     let obj = val
         .as_object()
-        .ok_or_else(|| BridgeError::Renderer(String::from("shader preset must be a JSON object")))?;
+        .ok_or_else(|| RendererError::Shader(String::from("shader preset must be a JSON object")))?;
 
     let name = obj
         .get("name")
@@ -153,7 +152,7 @@ pub fn parse_custom_shader_json(json_text: &str) -> Result<CustomShaderPreset, B
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            BridgeError::Renderer(String::from(
+            RendererError::Shader(String::from(
                 "custom shader preset requires non-empty string 'name'",
             ))
         })?
@@ -164,9 +163,9 @@ pub fn parse_custom_shader_json(json_text: &str) -> Result<CustomShaderPreset, B
     let version = obj
         .get("version")
         .and_then(|v| v.as_u64())
-        .ok_or_else(|| BridgeError::Renderer(String::from("missing integer 'version'")))?;
+        .ok_or_else(|| RendererError::Shader(String::from("missing integer 'version'")))?;
     if version != 1 {
-        return Err(BridgeError::Renderer(format!(
+        return Err(RendererError::Shader(format!(
             "unsupported .wshader.json version {version} (expected 1)"
         )));
     }
@@ -183,13 +182,13 @@ pub fn parse_custom_shader_json(json_text: &str) -> Result<CustomShaderPreset, B
         .filter(|s| !s.trim().is_empty());
 
     if wgsl.is_none() && glsl300.is_none() {
-        return Err(BridgeError::Renderer(String::from(
+        return Err(RendererError::Shader(String::from(
             "custom shader preset requires 'wgsl' or 'glsl300'",
         )));
     }
     if let Some(ref w) = wgsl {
         if w.len() > MAX_SHADER_SOURCE_CHARS {
-            return Err(BridgeError::Renderer(String::from(
+            return Err(RendererError::Shader(String::from(
                 "custom WGSL source exceeds 64 KiB limit",
             )));
         }
@@ -198,19 +197,19 @@ pub fn parse_custom_shader_json(json_text: &str) -> Result<CustomShaderPreset, B
     let mut params = [0.0f32; 4];
     if let Some(raw_params) = obj.get("params") {
         let arr = raw_params.as_array().ok_or_else(|| {
-            BridgeError::Renderer(String::from("'params' must be an array of up to 4 numbers"))
+            RendererError::Shader(String::from("'params' must be an array of up to 4 numbers"))
         })?;
         if arr.len() > 4 {
-            return Err(BridgeError::Renderer(String::from(
+            return Err(RendererError::Shader(String::from(
                 "'params' array supports at most 4 elements",
             )));
         }
         for (i, item) in arr.iter().enumerate() {
             let n = item.as_f64().ok_or_else(|| {
-                BridgeError::Renderer(format!("invalid numeric value at params[{i}]"))
+                RendererError::Shader(format!("invalid numeric value at params[{i}]"))
             })? as f32;
             if !n.is_finite() {
-                return Err(BridgeError::Renderer(format!(
+                return Err(RendererError::Shader(format!(
                     "non-finite numeric value at params[{i}]"
                 )));
             }
@@ -835,7 +834,7 @@ impl WgpuGpuState {
 
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("wasmulator-bridge-wgpu-device"),
+                label: Some("wasmulator-host-wgpu-device"),
                 ..Default::default()
             }))
             .ok()?;
@@ -1352,7 +1351,7 @@ impl WgpuGpuState {
         &self.staging_buf.as_ref().expect("staging allocated").1
     }
 
-    fn readback_texture(&mut self, texture: &wgpu::Texture, width: u16, height: u16) -> Result<Vec<u8>, BridgeError> {
+    fn readback_texture(&mut self, texture: &wgpu::Texture, width: u16, height: u16) -> Result<Vec<u8>, RendererError> {
         let w = width as u32;
         let h = height as u32;
         let padded_bpr = align_copy_bytes_per_row(w);
@@ -1398,12 +1397,12 @@ impl WgpuGpuState {
         });
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv()
-            .map_err(|e| BridgeError::Renderer(format!("GPU map_async channel error: {e}")))?
-            .map_err(|e| BridgeError::Renderer(format!("GPU map_async error: {e:?}")))?;
+            .map_err(|e| RendererError::Gpu(format!("GPU map_async channel error: {e}")))?
+            .map_err(|e| RendererError::Gpu(format!("GPU map_async error: {e:?}")))?;
 
         let mapped = slice
             .get_mapped_range()
-            .map_err(|e| BridgeError::Renderer(format!("GPU get_mapped_range error: {e:?}")))?;
+            .map_err(|e| RendererError::Gpu(format!("GPU get_mapped_range error: {e:?}")))?;
         let mut out = vec![0u8; unpadded_bpr * height as usize];
         for row in 0..height as usize {
             let src_start = row * padded_bpr as usize;
@@ -1718,16 +1717,16 @@ impl HostWgpuRenderer {
         out_width: u16,
         out_height: u16,
         frame_index: u32,
-    ) -> Result<Render2dResult, BridgeError> {
+    ) -> Result<Render2dResult, RendererError> {
         let start = Instant::now();
         if src_width == 0 || src_height == 0 || out_width == 0 || out_height == 0 {
-            return Err(BridgeError::Renderer(String::from(
+            return Err(RendererError::InvalidInput(String::from(
                 "render_2d dimensions must be non-zero",
             )));
         }
         let expected_src = src_width as usize * src_height as usize * src_format.bytes_per_pixel();
         if src_pixels.len() < expected_src {
-            return Err(BridgeError::Renderer(format!(
+            return Err(RendererError::InvalidInput(format!(
                 "render_2d source buffer too small: {} < {expected_src}",
                 src_pixels.len()
             )));
@@ -1941,18 +1940,18 @@ impl HostWgpuRenderer {
         &mut self,
         cmd_bytes: &[u8],
         internal_scale: u8,
-    ) -> Result<Render3dResult, BridgeError> {
+    ) -> Result<Render3dResult, RendererError> {
         let start = Instant::now();
         let scale = internal_scale.clamp(1, 4);
 
         if cmd_bytes.len() < 12 || cmd_bytes[0..4] != GPU_COMMAND_STREAM_MAGIC {
-            return Err(BridgeError::Renderer(String::from(
+            return Err(RendererError::CommandStream(String::from(
                 "invalid WGP1 command stream magic",
             )));
         }
         let ver = u16::from_le_bytes([cmd_bytes[4], cmd_bytes[5]]);
         if ver != GPU_COMMAND_STREAM_VERSION {
-            return Err(BridgeError::Renderer(format!(
+            return Err(RendererError::CommandStream(format!(
                 "unsupported WGP1 version {ver}"
             )));
         }
@@ -2833,7 +2832,7 @@ mod tests {
     fn host_wgpu_renderer_2d_shaders_and_invalid_custom_fallback() {
         let mut renderer = HostWgpuRenderer::new();
         eprintln!(
-            "[bridge-core] Detected host GPU backend: {:?} ({})",
+            "[renderer-wgpu] Detected host GPU backend: {:?} ({})",
             renderer.backend_kind(),
             renderer.adapter_name()
         );

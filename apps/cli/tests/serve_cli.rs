@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! End-to-end integration tests for `wasmulator bridge` (Host #1 pure-Rust binary)
+//! End-to-end integration tests for `wasmulator serve` (Host #1 pure-Rust binary)
 //! and native CLI `--native-jit` execution.
 //!
 //! Spawns the real compiled `wasmulator` executable and validates:
@@ -15,7 +15,7 @@
 //! - Prominent `--allow-lan` security warning on stderr
 //! - Clean OS signal (`SIGINT` / `SIGTERM`) shutdown releasing the listening port.
 
-#![cfg(feature = "bridge")]
+#![cfg(feature = "server")]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,10 +25,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use wasmulator_bridge_core::{
+use wasmulator_local_server::{
     build_synthetic_nes_rom, compute_ws_accept_key, ws_read_frame, ws_write_client_frame,
-    BridgeMessage, BridgeServerConfig, ControlOp, ControlReqPayload, HelloPayload, HostKind,
-    InputPacket, JitBackendKind, JitMode, WsFrame,
+    ControlOp, ControlReqPayload, HelloPayload, HostKind, InputPacket, JitBackendKind, JitMode,
+    LocalServerConfig, ServerMessage, WsFrame,
 };
 use wasmulator_core_api::InputFrame;
 
@@ -37,7 +37,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "wasmulator_bridge_cli_{tag}_{}_{seq}",
+        "wasmulator_serve_cli_{tag}_{}_{seq}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&dir);
@@ -45,7 +45,7 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// RAII wrapper ensuring spawned `wasmulator bridge` child processes are never leaked on failure.
+/// RAII wrapper ensuring spawned `wasmulator serve` child processes are never leaked on failure.
 struct ChildGuard {
     child: Option<Child>,
 }
@@ -110,7 +110,7 @@ impl Drop for ChildGuard {
 }
 
 fn raw_http_exchange(addr: SocketAddr, req: &str) -> String {
-    let mut s = TcpStream::connect(addr).expect("failed to connect to bridge HTTP port");
+    let mut s = TcpStream::connect(addr).expect("failed to connect to server HTTP port");
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     s.write_all(req.as_bytes()).unwrap();
     s.flush().unwrap();
@@ -120,7 +120,7 @@ fn raw_http_exchange(addr: SocketAddr, req: &str) -> String {
 }
 
 fn connect_ws_client(addr: SocketAddr, origin: &str) -> TcpStream {
-    let mut s = TcpStream::connect(addr).expect("failed to connect to bridge WS port");
+    let mut s = TcpStream::connect(addr).expect("failed to connect to server WS port");
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let key = "dGhlIHNhbXBsZSBub25jZQ==";
     let req = format!(
@@ -152,15 +152,15 @@ fn connect_ws_client(addr: SocketAddr, origin: &str) -> TcpStream {
     s
 }
 
-fn ws_send_msg(stream: &mut TcpStream, msg: &BridgeMessage) {
+fn ws_send_msg(stream: &mut TcpStream, msg: &ServerMessage) {
     let encoded = msg.encode().unwrap();
     ws_write_client_frame(stream, 0x2, [0x42, 0x19, 0x87, 0xA5], &encoded).unwrap();
 }
 
-fn ws_recv_msg(stream: &mut TcpStream) -> BridgeMessage {
+fn ws_recv_msg(stream: &mut TcpStream) -> ServerMessage {
     loop {
         match ws_read_frame(stream, false).unwrap() {
-            Some(WsFrame::Binary(bytes)) => return BridgeMessage::decode(&bytes).unwrap(),
+            Some(WsFrame::Binary(bytes)) => return ServerMessage::decode(&bytes).unwrap(),
             Some(WsFrame::Ping(p)) => {
                 ws_write_client_frame(stream, 0xA, [1, 2, 3, 4], &p).unwrap();
             }
@@ -171,7 +171,7 @@ fn ws_recv_msg(stream: &mut TcpStream) -> BridgeMessage {
 }
 
 #[test]
-fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
+fn serve_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     let tmp = unique_temp_dir("e2e");
     let roms_dir = tmp.join("roms");
     let saves_dir = tmp.join("saves");
@@ -185,7 +185,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     fs::write(roms_dir.join("cli_smoke.nes"), build_synthetic_nes_rom()).unwrap();
     fs::write(
         web_dir.join("index.html"),
-        b"<!doctype html><title>wasmulator-bridge-cli-test</title>",
+        b"<!doctype html><title>wasmulator-serve-cli-test</title>",
     )
     .unwrap();
     fs::write(tmp.join("outside_secret.txt"), b"must-not-escape-jail").unwrap();
@@ -193,7 +193,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     let custom_origin = "https://custom.wasmulator.test";
     let child = Command::new(env!("CARGO_BIN_EXE_wasmulator"))
         .args([
-            "bridge",
+            "serve",
             "--port",
             "0",
             "--print-ready-json",
@@ -213,7 +213,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to spawn wasmulator bridge");
+        .expect("failed to spawn wasmulator serve");
 
     let mut guard = ChildGuard::new(child);
     let _pid = guard.id();
@@ -226,7 +226,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     let n = stdout_reader
         .read_line(&mut ready_line)
         .expect("failed to read ready JSON line");
-    assert!(n > 0, "wasmulator bridge exited before emitting ready JSON");
+    assert!(n > 0, "wasmulator serve exited before emitting ready JSON");
 
     let ready: serde_json::Value =
         serde_json::from_str(ready_line.trim()).expect("invalid ready JSON");
@@ -245,11 +245,11 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     assert_eq!(ready["wsUrl"], format!("ws://127.0.0.1:{port}/ws"));
     assert_eq!(
         ready["pairingUrl"],
-        format!("http://localhost:{port}/#bridge=127.0.0.1:{port}&token={token}")
+        format!("http://localhost:{port}/#server=127.0.0.1:{port}&token={token}")
     );
     assert_eq!(ready["webUrl"], format!("http://localhost:{port}"));
 
-    let native_jit_expected = BridgeServerConfig::default().prefer_cranelift;
+    let native_jit_expected = LocalServerConfig::default().prefer_cranelift;
     let expected_jit_str = if native_jit_expected {
         "cranelift"
     } else {
@@ -266,6 +266,8 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
         &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
     );
     assert!(health.starts_with("HTTP/1.1 200 OK"), "health: {health}");
+    assert!(health.contains("\"protocol\":\"LocalServerProtocol/1\""));
+    assert!(health.contains("\"status\":\"ready\""));
     assert!(health.contains("\"ok\":true"));
     assert!(health.contains("\"hostKind\":\"rust-cli\""));
     assert!(health.contains("\"serveWeb\":true"));
@@ -277,7 +279,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     assert!(spa.starts_with("HTTP/1.1 200 OK"), "spa: {spa}");
     assert!(spa.contains("Cross-Origin-Opener-Policy: same-origin"));
     assert!(spa.contains("Cross-Origin-Embedder-Policy: require-corp"));
-    assert!(spa.contains("wasmulator-bridge-cli-test"));
+    assert!(spa.contains("wasmulator-serve-cli-test"));
 
     let traversal = raw_http_exchange(
         addr,
@@ -323,16 +325,16 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     let mut ws = connect_ws_client(addr, custom_origin);
     ws_send_msg(
         &mut ws,
-        &BridgeMessage::Hello(HelloPayload {
+        &ServerMessage::Hello(HelloPayload {
             protocol_version: 1,
             token: token.clone(),
-            client_name: String::from("bridge-cli-e2e"),
+            client_name: String::from("serve-cli-e2e"),
             supports_web_codecs_h264: false,
             supports_web_codecs_av1: false,
         }),
     );
     let auth_ok = match ws_recv_msg(&mut ws) {
-        BridgeMessage::AuthOk(ok) => ok,
+        ServerMessage::AuthOk(ok) => ok,
         other => panic!("expected AuthOk, got {other:?}"),
     };
     assert_eq!(auth_ok.protocol_version, 1);
@@ -355,7 +357,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
         let mut ws_replay = connect_ws_client(addr, custom_origin);
         ws_send_msg(
             &mut ws_replay,
-            &BridgeMessage::Hello(HelloPayload {
+            &ServerMessage::Hello(HelloPayload {
                 protocol_version: 1,
                 token: token.clone(),
                 client_name: String::from("replay-attacker"),
@@ -363,7 +365,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
             }),
         );
         match ws_recv_msg(&mut ws_replay) {
-            BridgeMessage::Error(err) => assert_eq!(err.code, "AUTH_FAILED"),
+            ServerMessage::Error(err) => assert_eq!(err.code, "AUTH_FAILED"),
             other => panic!("expected AUTH_FAILED on pairing token reuse, got {other:?}"),
         }
     }
@@ -371,14 +373,14 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     // 5. `list_library` finds our jailed NES ROM.
     ws_send_msg(
         &mut ws,
-        &BridgeMessage::ControlReq(ControlReqPayload::new(
+        &ServerMessage::ControlReq(ControlReqPayload::new(
             1,
             ControlOp::ListLibrary,
             serde_json::json!({}),
         )),
     );
     let lib_resp = match ws_recv_msg(&mut ws) {
-        BridgeMessage::ControlResp(r) => r,
+        ServerMessage::ControlResp(r) => r,
         other => panic!("expected ControlResp for list_library, got {other:?}"),
     };
     assert!(lib_resp.ok, "list_library failed: {:?}", lib_resp.error);
@@ -393,28 +395,28 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     // 6. `load_system` NES from jailed `--roms-dir`, step 3 frames, receive Video + Audio + FrameMeta.
     ws_send_msg(
         &mut ws,
-        &BridgeMessage::ControlReq(ControlReqPayload::new(
+        &ServerMessage::ControlReq(ControlReqPayload::new(
             2,
             ControlOp::LoadSystem,
             serde_json::json!({ "system": "nes", "path": "cli_smoke.nes" }),
         )),
     );
     match ws_recv_msg(&mut ws) {
-        BridgeMessage::ControlResp(r) => assert!(r.ok, "NES load failed: {:?}", r.error),
+        ServerMessage::ControlResp(r) => assert!(r.ok, "NES load failed: {:?}", r.error),
         other => panic!("expected ControlResp for NES load, got {other:?}"),
     }
 
     for seq in 1..=3u32 {
         ws_send_msg(
             &mut ws,
-            &BridgeMessage::InputPacket(InputPacket {
+            &ServerMessage::InputPacket(InputPacket {
                 input_seq: seq,
                 client_ts_us: seq as u64 * 16_667,
                 frame: InputFrame::neutral(),
             }),
         );
         match ws_recv_msg(&mut ws) {
-            BridgeMessage::VideoPacket(v) => {
+            ServerMessage::VideoPacket(v) => {
                 assert_eq!(v.header.frame_seq, seq);
                 assert_eq!(v.header.display_id, 0);
                 assert_eq!(v.header.width, 256);
@@ -423,7 +425,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
             other => panic!("expected NES VideoPacket, got {other:?}"),
         }
         match ws_recv_msg(&mut ws) {
-            BridgeMessage::AudioPacket(a) => {
+            ServerMessage::AudioPacket(a) => {
                 assert_eq!(a.frame_seq, seq);
                 assert_eq!(a.sample_rate, 48_000);
                 assert_eq!(a.channels, 2);
@@ -431,7 +433,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
             other => panic!("expected NES AudioPacket, got {other:?}"),
         }
         match ws_recv_msg(&mut ws) {
-            BridgeMessage::FrameMeta(fm) => {
+            ServerMessage::FrameMeta(fm) => {
                 assert_eq!(fm.frame_seq, seq);
                 assert!(fm.cycles_executed > 0);
                 assert_eq!(fm.rewind_cap_kib, 128 * 1024);
@@ -443,28 +445,28 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     // 7. `load_system` PSP (synthetic smoke ELF), step 3 frames, verify live Cranelift JIT mode!
     ws_send_msg(
         &mut ws,
-        &BridgeMessage::ControlReq(ControlReqPayload::new(
+        &ServerMessage::ControlReq(ControlReqPayload::new(
             3,
             ControlOp::LoadSystem,
             serde_json::json!({ "system": "psp", "syntheticSmoke": true }),
         )),
     );
     match ws_recv_msg(&mut ws) {
-        BridgeMessage::ControlResp(r) => assert!(r.ok, "PSP load failed: {:?}", r.error),
+        ServerMessage::ControlResp(r) => assert!(r.ok, "PSP load failed: {:?}", r.error),
         other => panic!("expected ControlResp for PSP load, got {other:?}"),
     }
 
     for seq in 1..=3u32 {
         ws_send_msg(
             &mut ws,
-            &BridgeMessage::InputPacket(InputPacket {
+            &ServerMessage::InputPacket(InputPacket {
                 input_seq: seq,
                 client_ts_us: seq as u64 * 16_667,
                 frame: InputFrame::neutral(),
             }),
         );
         match ws_recv_msg(&mut ws) {
-            BridgeMessage::VideoPacket(v) => {
+            ServerMessage::VideoPacket(v) => {
                 assert_eq!(v.header.frame_seq, seq);
                 assert_eq!(v.header.display_id, 0);
                 assert_eq!(v.header.width, 480);
@@ -473,7 +475,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
             other => panic!("expected PSP VideoPacket, got {other:?}"),
         }
         match ws_recv_msg(&mut ws) {
-            BridgeMessage::AudioPacket(a) => {
+            ServerMessage::AudioPacket(a) => {
                 assert_eq!(a.frame_seq, seq);
                 assert_eq!(a.sample_rate, 48_000);
                 assert_eq!(a.channels, 2);
@@ -481,7 +483,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
             other => panic!("expected PSP AudioPacket, got {other:?}"),
         }
         match ws_recv_msg(&mut ws) {
-            BridgeMessage::FrameMeta(fm) => {
+            ServerMessage::FrameMeta(fm) => {
                 assert_eq!(fm.frame_seq, seq);
                 assert!(fm.cycles_executed > 0);
                 assert_eq!(
@@ -511,7 +513,7 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     let mut stderr_text = String::new();
     let _ = stderr.read_to_string(&mut stderr_text);
     assert!(
-        stderr_text.contains("wasmulator Local Native Bridge"),
+        stderr_text.contains("wasmulator Local Native Server"),
         "expected startup banner on stderr, got:\n{stderr_text}"
     );
     assert!(
@@ -520,24 +522,24 @@ fn bridge_cli_end_to_end_http_security_ws_nes_psp_and_clean_shutdown() {
     );
     #[cfg(unix)]
     assert!(
-        stderr_text.contains("wasmulator bridge stopped cleanly."),
+        stderr_text.contains("wasmulator serve stopped cleanly."),
         "expected clean shutdown log on stderr, got:\n{stderr_text}"
     );
 
     // Port must no longer accept connections after shutdown.
     assert!(
         TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
-        "bridge port remained open after clean shutdown"
+        "server port remained open after clean shutdown"
     );
 
     let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn bridge_cli_no_native_jit_and_allow_lan_warning_with_sigterm_shutdown() {
+fn serve_cli_no_native_jit_and_allow_lan_warning_with_sigterm_shutdown() {
     let child = Command::new(env!("CARGO_BIN_EXE_wasmulator"))
         .args([
-            "bridge",
+            "serve",
             "--port",
             "0",
             "--print-ready-json",
@@ -547,7 +549,7 @@ fn bridge_cli_no_native_jit_and_allow_lan_warning_with_sigterm_shutdown() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to spawn wasmulator bridge");
+        .expect("failed to spawn wasmulator serve");
 
     let mut guard = ChildGuard::new(child);
     let stdout = guard.take_stdout();
@@ -569,7 +571,7 @@ fn bridge_cli_no_native_jit_and_allow_lan_warning_with_sigterm_shutdown() {
     let token = ready["token"].as_str().unwrap().to_string();
     assert_eq!(
         ready["pairingUrl"],
-        format!("#bridge=127.0.0.1:{port}&token={token}")
+        format!("#server=127.0.0.1:{port}&token={token}")
     );
     assert!(ready.get("webUrl").is_none());
 
@@ -578,7 +580,7 @@ fn bridge_cli_no_native_jit_and_allow_lan_warning_with_sigterm_shutdown() {
     let mut ws = connect_ws_client(loopback_addr, &origin);
     ws_send_msg(
         &mut ws,
-        &BridgeMessage::Hello(HelloPayload {
+        &ServerMessage::Hello(HelloPayload {
             protocol_version: 1,
             token,
             client_name: String::from("no-jit-test"),
@@ -586,27 +588,27 @@ fn bridge_cli_no_native_jit_and_allow_lan_warning_with_sigterm_shutdown() {
         }),
     );
     let auth_ok = match ws_recv_msg(&mut ws) {
-        BridgeMessage::AuthOk(ok) => ok,
+        ServerMessage::AuthOk(ok) => ok,
         other => panic!("expected AuthOk, got {other:?}"),
     };
     assert_eq!(auth_ok.jit_backend, JitBackendKind::IrInterpreter);
 
     ws_send_msg(
         &mut ws,
-        &BridgeMessage::ControlReq(ControlReqPayload::new(
+        &ServerMessage::ControlReq(ControlReqPayload::new(
             1,
             ControlOp::LoadSystem,
             serde_json::json!({ "system": "psp", "syntheticSmoke": true }),
         )),
     );
     match ws_recv_msg(&mut ws) {
-        BridgeMessage::ControlResp(r) => assert!(r.ok, "PSP load failed: {:?}", r.error),
+        ServerMessage::ControlResp(r) => assert!(r.ok, "PSP load failed: {:?}", r.error),
         other => panic!("expected ControlResp, got {other:?}"),
     }
 
     ws_send_msg(
         &mut ws,
-        &BridgeMessage::InputPacket(InputPacket {
+        &ServerMessage::InputPacket(InputPacket {
             input_seq: 1,
             client_ts_us: 16_667,
             frame: InputFrame::neutral(),
@@ -614,8 +616,8 @@ fn bridge_cli_no_native_jit_and_allow_lan_warning_with_sigterm_shutdown() {
     );
     let fm = loop {
         match ws_recv_msg(&mut ws) {
-            BridgeMessage::FrameMeta(fm) => break fm,
-            BridgeMessage::VideoPacket(_) | BridgeMessage::AudioPacket(_) => {}
+            ServerMessage::FrameMeta(fm) => break fm,
+            ServerMessage::VideoPacket(_) | ServerMessage::AudioPacket(_) => {}
             other => panic!("unexpected msg: {other:?}"),
         }
     };

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! Node.js `napi-rs` native addon bindings wrapping [`wasmulator_bridge_core`].
+//! Node.js `napi-rs` native addon bindings wrapping [`wasmulator_local_server`].
 //!
 //! # Safety Invariants
 //!
 //! `napi-rs` procedural macros generate `extern "C"` Node-API registration and
 //! marshaling shims that interact with Node's `napi_env` / `napi_value` FFI ABI.
 //! All business logic, server threading, and media jailing live inside safe Rust
-//! in [`wasmulator_bridge_core`]; this crate maintains only thin FFI wrappers and
+//! in [`wasmulator_local_server`]; this crate maintains only thin FFI wrappers and
 //! never performs raw guest-memory pointer arithmetic.
 
 use std::net::SocketAddr;
@@ -15,21 +15,21 @@ use std::sync::Mutex;
 
 use napi::bindgen_prelude::{Error as NapiError, Status};
 use napi_derive::napi;
-use wasmulator_bridge_core::{
-    available_system_slugs, BridgeError, BridgeServerConfig, BridgeServerHandle, HostKind,
-    BRIDGE_PROTOCOL_VERSION,
+use wasmulator_local_server::{
+    available_system_slugs, HostKind, LocalServerConfig, LocalServerHandle, ServerError,
+    LOCAL_SERVER_PROTOCOL_VERSION,
 };
 
-/// Returns the `BridgeProtocol` version exposed by this native addon.
+/// Returns the `LocalServerProtocol` version exposed by this native addon.
 #[must_use]
-pub const fn bridge_protocol_version() -> u8 {
-    BRIDGE_PROTOCOL_VERSION
+pub const fn local_server_protocol_version() -> u8 {
+    LOCAL_SERVER_PROTOCOL_VERSION
 }
 
-/// Configuration options accepted by [`NativeBridgeHandle::start`] and [`start_bridge`].
+/// Configuration options accepted by [`NativeServerHandle::start`] and [`start_server`].
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
-pub struct BridgeOptions {
+pub struct ServerOptions {
     /// Listening TCP port (`0` selects an OS-assigned ephemeral loopback port; default `17890`).
     pub port: Option<u16>,
     /// Bind `0.0.0.0` instead of strict `127.0.0.1` loopback (explicit opt-in; default `false`).
@@ -61,10 +61,10 @@ fn non_empty_path(raw: Option<String>) -> Option<PathBuf> {
     })
 }
 
-fn build_server_config(options: Option<BridgeOptions>) -> BridgeServerConfig {
-    let mut cfg = BridgeServerConfig {
+fn build_server_config(options: Option<ServerOptions>) -> LocalServerConfig {
+    let mut cfg = LocalServerConfig {
         host_kind: HostKind::NapiNode,
-        ..BridgeServerConfig::default()
+        ..LocalServerConfig::default()
     };
 
     if let Some(opts) = options {
@@ -98,16 +98,16 @@ fn build_server_config(options: Option<BridgeOptions>) -> BridgeServerConfig {
     cfg
 }
 
-fn map_bridge_err(err: BridgeError) -> NapiError {
+fn map_server_err(err: ServerError) -> NapiError {
     let status = match &err {
-        BridgeError::Config(_) | BridgeError::Security(_) => Status::InvalidArg,
+        ServerError::Config(_) | ServerError::Security(_) => Status::InvalidArg,
         _ => Status::GenericFailure,
     };
     NapiError::new(status, err.to_string())
 }
 
 fn format_pairing_url_with_base(base_url: &str, port: u16, token: &str) -> String {
-    let fragment = format!("#bridge=127.0.0.1:{port}&token={token}");
+    let fragment = format!("#server=127.0.0.1:{port}&token={token}");
     let clean = base_url.trim().split('#').next().unwrap_or("").trim();
     if clean.ends_with('/') {
         format!("{clean}{fragment}")
@@ -122,20 +122,20 @@ fn format_pairing_url_with_base(base_url: &str, port: u16, token: &str) -> Strin
     }
 }
 
-/// Live lifecycle handle for a Local Native Bridge server hosted in Node.js via `napi-rs`.
+/// Live lifecycle handle for a Local Native Server hosted in Node.js via `napi-rs`.
 #[napi]
-pub struct NativeBridgeHandle {
+pub struct NativeServerHandle {
     bound_addr: SocketAddr,
-    inner: Mutex<BridgeServerHandle>,
+    inner: Mutex<LocalServerHandle>,
 }
 
 #[napi]
-impl NativeBridgeHandle {
-    /// Starts the Local Native Bridge WebSocket + optional `--serve-web` HTTP server.
+impl NativeServerHandle {
+    /// Starts the Local Native Server WebSocket + optional `--serve-web` HTTP server.
     #[napi(factory)]
-    pub fn start(options: Option<BridgeOptions>) -> napi::Result<Self> {
+    pub fn start(options: Option<ServerOptions>) -> napi::Result<Self> {
         let cfg = build_server_config(options);
-        let handle = BridgeServerHandle::start(cfg).map_err(map_bridge_err)?;
+        let handle = LocalServerHandle::start(cfg).map_err(map_server_err)?;
         let bound_addr = handle.addr();
         Ok(Self {
             bound_addr,
@@ -173,11 +173,11 @@ impl NativeBridgeHandle {
         self.lock_inner().pairing_token()
     }
 
-    /// Returns a one-click pairing URL containing `#bridge=127.0.0.1:<port>&token=<tok>`.
+    /// Returns a one-click pairing URL containing `#server=127.0.0.1:<port>&token=<tok>`.
     ///
     /// When `baseUrl` is supplied and non-empty, appends the fragment onto `baseUrl`; otherwise
     /// uses the server's default pairing URL (local `http://localhost:<port>/#...` when
-    /// `serveWebDir` is active, or bare `#bridge=...`).
+    /// `serveWebDir` is active, or bare `#server=...`).
     #[napi]
     pub fn pairing_url(&self, base_url: Option<String>) -> String {
         let guard = self.lock_inner();
@@ -194,14 +194,14 @@ impl NativeBridgeHandle {
         guard.pairing_url()
     }
 
-    /// Returns a JSON-serialized `BridgeServerStatus` snapshot.
+    /// Returns a JSON-serialized `LocalServerStatus` snapshot.
     #[napi]
     pub fn status_json(&self) -> String {
         let status = self.lock_inner().status();
         serde_json::to_string(&status).unwrap_or_else(|_| String::from("{}"))
     }
 
-    /// Returns `true` while the bridge server accept loop is running.
+    /// Returns `true` while the server accept loop is running.
     #[napi]
     pub fn is_running(&self) -> bool {
         self.lock_inner().status().running
@@ -213,8 +213,8 @@ impl NativeBridgeHandle {
         let guard = self
             .inner
             .lock()
-            .map_err(|_| NapiError::from_reason("bridge server mutex poisoned"))?;
-        guard.reset_pairing_token().map_err(map_bridge_err)
+            .map_err(|_| NapiError::from_reason("local server mutex poisoned"))?;
+        guard.reset_pairing_token().map_err(map_server_err)
     }
 
     /// Gracefully stops the listener and all active sessions (idempotent).
@@ -223,48 +223,48 @@ impl NativeBridgeHandle {
         let mut guard = self
             .inner
             .lock()
-            .map_err(|_| NapiError::from_reason("bridge server mutex poisoned"))?;
+            .map_err(|_| NapiError::from_reason("local server mutex poisoned"))?;
         guard.stop();
         Ok(())
     }
 
-    fn lock_inner(&self) -> std::sync::MutexGuard<'_, BridgeServerHandle> {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, LocalServerHandle> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-/// Returns the `BridgeProtocol` wire version (`1`).
+/// Returns the `LocalServerProtocol` wire version (`1`).
 #[napi]
 pub fn protocol_version() -> u8 {
-    BRIDGE_PROTOCOL_VERSION
+    LOCAL_SERVER_PROTOCOL_VERSION
 }
 
-/// Returns the canonical list of system slugs compiled into this native bridge.
+/// Returns the canonical list of system slugs compiled into this native server.
 #[napi]
 pub fn available_systems() -> Vec<String> {
     available_system_slugs()
 }
 
-/// Convenience factory that starts a [`NativeBridgeHandle`] with optional [`BridgeOptions`].
+/// Convenience factory that starts a [`NativeServerHandle`] with optional [`ServerOptions`].
 #[napi]
-pub fn start_bridge(options: Option<BridgeOptions>) -> napi::Result<NativeBridgeHandle> {
-    NativeBridgeHandle::start(options)
+pub fn start_server(options: Option<ServerOptions>) -> napi::Result<NativeServerHandle> {
+    NativeServerHandle::start(options)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use wasmulator_bridge_core::{
-        generate_token_128, BridgeServerStatus, DEFAULT_BRIDGE_PORT, DEFAULT_REWIND_CAP_MB,
+    use wasmulator_local_server::{
+        generate_token_128, LocalServerStatus, DEFAULT_REWIND_CAP_MB, DEFAULT_SERVER_PORT,
     };
 
     #[test]
-    fn top_level_metadata_matches_bridge_core() {
+    fn top_level_metadata_matches_local_server() {
         assert_eq!(protocol_version(), 1);
-        assert_eq!(bridge_protocol_version(), 1);
+        assert_eq!(local_server_protocol_version(), 1);
 
         let systems = available_systems();
         assert_eq!(systems.len(), 14);
@@ -276,14 +276,14 @@ mod tests {
     #[test]
     fn build_server_config_applies_defaults_and_overrides() {
         let default_cfg = build_server_config(None);
-        assert_eq!(default_cfg.port, DEFAULT_BRIDGE_PORT);
+        assert_eq!(default_cfg.port, DEFAULT_SERVER_PORT);
         assert!(!default_cfg.allow_lan);
         assert_eq!(default_cfg.host_kind, HostKind::NapiNode);
         assert_eq!(default_cfg.rewind_cap_mb, DEFAULT_REWIND_CAP_MB);
         assert!(default_cfg.roms_dir.is_none());
         assert!(default_cfg.serve_web_dir.is_none());
 
-        let custom_cfg = build_server_config(Some(BridgeOptions {
+        let custom_cfg = build_server_config(Some(ServerOptions {
             port: Some(0),
             allow_lan: Some(true),
             roms_dir: Some(String::from("  ")),
@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn native_bridge_handle_lifecycle_status_pairing_and_idempotent_stop() {
+    fn native_server_handle_lifecycle_status_pairing_and_idempotent_stop() {
         let tmp = std::env::temp_dir().join(format!(
             "wasmulator_napi_unit_{}_{}",
             std::process::id(),
@@ -322,7 +322,7 @@ mod tests {
         fs::create_dir_all(&web_dir).unwrap();
         fs::write(web_dir.join("index.html"), b"<!doctype html><p>ok</p>").unwrap();
 
-        let handle = start_bridge(Some(BridgeOptions {
+        let handle = start_server(Some(ServerOptions {
             port: Some(0),
             allow_lan: Some(false),
             serve_web_dir: Some(web_dir.to_string_lossy().into_owned()),
@@ -330,7 +330,7 @@ mod tests {
             prefer_cranelift: Some(true),
             ..Default::default()
         }))
-        .expect("start_bridge should bind ephemeral loopback port");
+        .expect("start_server should bind ephemeral loopback port");
 
         assert!(handle.is_running());
         let port = handle.port();
@@ -346,18 +346,18 @@ mod tests {
         assert_eq!(token.len(), 22);
         assert_eq!(
             handle.pairing_url(None),
-            format!("http://localhost:{port}/#bridge=127.0.0.1:{port}&token={token}")
+            format!("http://localhost:{port}/#server=127.0.0.1:{port}&token={token}")
         );
         assert_eq!(
             handle.pairing_url(Some(String::from("https://wasmulator.github.io"))),
-            format!("https://wasmulator.github.io/#bridge=127.0.0.1:{port}&token={token}")
+            format!("https://wasmulator.github.io/#server=127.0.0.1:{port}&token={token}")
         );
         assert_eq!(
             handle.pairing_url(Some(String::from("https://wasmulator.github.io/app/"))),
-            format!("https://wasmulator.github.io/app/#bridge=127.0.0.1:{port}&token={token}")
+            format!("https://wasmulator.github.io/app/#server=127.0.0.1:{port}&token={token}")
         );
 
-        let status: BridgeServerStatus =
+        let status: LocalServerStatus =
             serde_json::from_str(&handle.status_json()).expect("valid status JSON");
         assert!(status.running);
         assert_eq!(status.port, port);
@@ -371,7 +371,7 @@ mod tests {
 
         handle.stop().expect("first stop succeeds");
         assert!(!handle.is_running());
-        let stopped_status: BridgeServerStatus =
+        let stopped_status: LocalServerStatus =
             serde_json::from_str(&handle.status_json()).expect("valid stopped status JSON");
         assert!(!stopped_status.running);
 
@@ -382,13 +382,13 @@ mod tests {
     }
 
     #[test]
-    fn start_bridge_rejects_missing_jailed_directory() {
+    fn start_server_rejects_missing_jailed_directory() {
         let missing = std::env::temp_dir().join(format!(
             "wasmulator_napi_missing_{}_{}",
             std::process::id(),
             generate_token_128().unwrap()
         ));
-        let err = start_bridge(Some(BridgeOptions {
+        let err = start_server(Some(ServerOptions {
             port: Some(0),
             roms_dir: Some(missing.to_string_lossy().into_owned()),
             ..Default::default()

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-renderer-wgpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Standalone pure-wgpu host 2D/3D (WGP1) renderer (Metal / Vulkan / DX12 with software fallback) for wasmulator."
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wgpu = { workspace = true }
+pollster = { workspace = true }
+bytemuck = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }

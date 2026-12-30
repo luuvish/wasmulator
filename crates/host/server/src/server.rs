@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Clean-room RFC 6455 WebSocket + `--serve-web` static HTTP server on pure `std::net`.
 //!
-//! Shared identically by both official Local Native Bridge hosts:
-//! - `apps/cli` (`wasmulator bridge [--serve-web]`)
-//! - `crates/napi-bridge` (`@wasmulator/bridge`)
+//! Shared identically by both official Local Native Server hosts:
+//! - `apps/cli` (`wasmulator serve [--serve-web]`)
+//! - `crates/host/server-napi` (`@wasmulator/server`)
 //!
 //! Enforces strict defense-in-depth by default:
 //! - Binds strictly to `127.0.0.1:<port>` (ephemeral `port = 0` supported; `0.0.0.0` requires
@@ -29,26 +29,29 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
-use crate::error::BridgeError;
-use crate::media::{BlockReadBroker, BridgeMediaManager};
-use crate::protocol::{
-    AuthOkPayload, BridgeMessage, ErrorPayload, GpuBackendKind, HostKind, JitBackendKind,
-};
+use crate::error::ServerError;
+use crate::media::{BlockReadBroker, ServerMediaManager};
+use crate::protocol::{AuthOkPayload, ErrorPayload, HostKind, ServerMessage};
 use crate::security::{
     validate_host_header, validate_origin_header, AuthGrant, JailedDir, PairingAuth,
 };
-use crate::session::{available_system_slugs, BridgeSession, BridgeSessionConfig};
+use crate::session::{ServerSession, ServerSessionConfig};
 use crate::video_encoder::ClientVideoCapabilities;
-use crate::{BRIDGE_PROTOCOL_VERSION, DEFAULT_BRIDGE_PORT, DEFAULT_REWIND_CAP_MB};
+use crate::{DEFAULT_SERVER_PORT, LOCAL_SERVER_PROTOCOL_VERSION};
+use wasmulator_native_engine::{
+    available_system_slugs, native_jit_supported, resolve_jit_backend, JitBackendKind,
+    DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
+};
+use wasmulator_renderer_wgpu::{GpuBackendKind, HostWgpuRenderer};
 
 const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 /// Supports up to 96 MiB messages (handles base64-encoded <= 64 MiB inline drag uploads).
 const MAX_WS_MESSAGE_BYTES: usize = 96 * 1024 * 1024;
 
-/// Configuration for launching a [`BridgeServerHandle`].
+/// Configuration for launching a [`LocalServerHandle`].
 #[derive(Clone, Debug)]
-pub struct BridgeServerConfig {
+pub struct LocalServerConfig {
     /// Listening TCP port (`0` selects an OS-assigned ephemeral loopback port).
     pub port: u16,
     /// When `false` (default), binds strictly to `127.0.0.1`. `true` binds to `0.0.0.0`.
@@ -71,10 +74,10 @@ pub struct BridgeServerConfig {
     pub prefer_cranelift: bool,
 }
 
-impl Default for BridgeServerConfig {
+impl Default for LocalServerConfig {
     fn default() -> Self {
         Self {
-            port: DEFAULT_BRIDGE_PORT,
+            port: DEFAULT_SERVER_PORT,
             allow_lan: false,
             host_kind: HostKind::RustCli,
             roms_dir: None,
@@ -83,14 +86,14 @@ impl Default for BridgeServerConfig {
             serve_web_dir: None,
             allow_origins: Vec::new(),
             rewind_cap_mb: DEFAULT_REWIND_CAP_MB,
-            prefer_cranelift: wasmulator_jit_native::is_native_jit_supported(),
+            prefer_cranelift: native_jit_supported(),
         }
     }
 }
 
-/// Live status snapshot returned by [`BridgeServerHandle::status`].
+/// Live status snapshot returned by [`LocalServerHandle::status`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BridgeServerStatus {
+pub struct LocalServerStatus {
     pub running: bool,
     pub addr: String,
     pub port: u16,
@@ -110,7 +113,7 @@ struct SharedServerState {
     allow_origins: Vec<String>,
     rewind_cap_mb: u32,
     prefer_cranelift: bool,
-    media_manager: BridgeMediaManager,
+    media_manager: ServerMediaManager,
     serve_web_jail: Option<JailedDir>,
     auth: Mutex<PairingAuth>,
     shutdown: AtomicBool,
@@ -120,18 +123,18 @@ struct SharedServerState {
     jit_backend: JitBackendKind,
 }
 
-/// Lifecycle handle for a running Local Native Bridge server.
+/// Lifecycle handle for a running Local Native Server.
 ///
-/// Identical API for both `apps/cli` (`wasmulator bridge`) and `crates/napi-bridge`.
-pub struct BridgeServerHandle {
+/// Identical API for both `apps/cli` (`wasmulator serve`) and `crates/host/server-napi`.
+pub struct LocalServerHandle {
     state: Arc<SharedServerState>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
-impl BridgeServerHandle {
+impl LocalServerHandle {
     /// Starts the WebSocket + optional `--serve-web` HTTP server on a background thread.
-    pub fn start(config: BridgeServerConfig) -> Result<Self, BridgeError> {
-        let media_manager = BridgeMediaManager::from_paths(
+    pub fn start(config: LocalServerConfig) -> Result<Self, ServerError> {
+        let media_manager = ServerMediaManager::from_paths(
             config.roms_dir.as_deref(),
             config.saves_dir.as_deref(),
             config.firmware_dir.as_deref(),
@@ -143,17 +146,11 @@ impl BridgeServerHandle {
             .transpose()?;
 
         // Probe host GPU backend once at startup for `/health` & `status()`.
-        let probe_renderer = crate::renderer_wgpu::HostWgpuRenderer::new();
+        let probe_renderer = HostWgpuRenderer::new();
         let gpu_backend = probe_renderer.backend_kind();
         drop(probe_renderer);
 
-        let jit_backend = if config.prefer_cranelift
-            && wasmulator_jit_native::is_native_jit_supported()
-        {
-            JitBackendKind::Cranelift
-        } else {
-            JitBackendKind::IrInterpreter
-        };
+        let jit_backend = resolve_jit_backend(config.prefer_cranelift);
 
         let bind_ip = if config.allow_lan {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -171,7 +168,7 @@ impl BridgeServerHandle {
             allow_origins: config.allow_origins,
             rewind_cap_mb: config
                 .rewind_cap_mb
-                .clamp(crate::MIN_REWIND_CAP_MB, crate::MAX_REWIND_CAP_MB),
+                .clamp(MIN_REWIND_CAP_MB, MAX_REWIND_CAP_MB),
             prefer_cranelift: config.prefer_cranelift,
             media_manager,
             serve_web_jail,
@@ -185,7 +182,7 @@ impl BridgeServerHandle {
 
         let thread_state = Arc::clone(&state);
         let accept_thread = thread::Builder::new()
-            .name(String::from("wasmulator-bridge-accept"))
+            .name(String::from("wasmulator-server-accept"))
             .spawn(move || accept_loop(listener, thread_state))?;
 
         Ok(Self {
@@ -223,30 +220,30 @@ impl BridgeServerHandle {
             .map(|_| format!("http://localhost:{}", self.state.bound_addr.port()))
     }
 
-    /// Returns the one-click pairing URL (with URL fragment `#bridge=127.0.0.1:<port>&token=<tok>`).
+    /// Returns the one-click pairing URL (with URL fragment `#server=127.0.0.1:<port>&token=<tok>`).
     pub fn pairing_url(&self) -> String {
         let port = self.state.bound_addr.port();
         let token = self.pairing_token();
         if self.state.serve_web_jail.is_some() {
-            format!("http://localhost:{port}/#bridge=127.0.0.1:{port}&token={token}")
+            format!("http://localhost:{port}/#server=127.0.0.1:{port}&token={token}")
         } else {
-            format!("#bridge=127.0.0.1:{port}&token={token}")
+            format!("#server=127.0.0.1:{port}&token={token}")
         }
     }
 
     /// Invalidates all existing tokens and generates a fresh 128-bit one-time pairing token.
-    pub fn reset_pairing_token(&self) -> Result<String, BridgeError> {
+    pub fn reset_pairing_token(&self) -> Result<String, ServerError> {
         let mut auth = self
             .state
             .auth
             .lock()
-            .map_err(|_| BridgeError::Security(String::from("auth mutex poisoned")))?;
+            .map_err(|_| ServerError::Security(String::from("auth mutex poisoned")))?;
         auth.reset()
     }
 
-    /// Returns a live status snapshot of the bridge server.
-    pub fn status(&self) -> BridgeServerStatus {
-        BridgeServerStatus {
+    /// Returns a live status snapshot of the local server.
+    pub fn status(&self) -> LocalServerStatus {
+        LocalServerStatus {
             running: !self.state.shutdown.load(Ordering::Acquire),
             addr: self.state.bound_addr.to_string(),
             port: self.state.bound_addr.port(),
@@ -274,7 +271,7 @@ impl BridgeServerHandle {
     }
 }
 
-impl Drop for BridgeServerHandle {
+impl Drop for LocalServerHandle {
     fn drop(&mut self) {
         self.stop();
     }
@@ -290,7 +287,7 @@ fn accept_loop(listener: TcpListener, state: Arc<SharedServerState>) {
                 }
                 let conn_state = Arc::clone(&state);
                 if let Ok(h) = thread::Builder::new()
-                    .name(String::from("wasmulator-bridge-conn"))
+                    .name(String::from("wasmulator-server-conn"))
                     .spawn(move || handle_connection(stream, conn_state))
                 {
                     workers.push(h);
@@ -320,19 +317,19 @@ struct HttpRequest {
     headers: HashMap<String, String>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, BridgeError> {
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ServerError> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err(BridgeError::Protocol(String::from(
+            return Err(ServerError::Protocol(String::from(
                 "HTTP request header exceeds 16 KiB limit",
             )));
         }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
-            return Err(BridgeError::Protocol(String::from(
+            return Err(ServerError::Protocol(String::from(
                 "EOF while reading HTTP request",
             )));
         }
@@ -343,19 +340,19 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, BridgeError>
     };
 
     let head = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| BridgeError::Protocol(String::from("non-UTF-8 HTTP request header")))?;
+        .map_err(|_| ServerError::Protocol(String::from("non-UTF-8 HTTP request header")))?;
     let mut lines = head.split("\r\n");
     let req_line = lines
         .next()
-        .ok_or_else(|| BridgeError::Protocol(String::from("empty HTTP request")))?;
+        .ok_or_else(|| ServerError::Protocol(String::from("empty HTTP request")))?;
     let mut parts = req_line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| BridgeError::Protocol(String::from("missing HTTP method")))?
+        .ok_or_else(|| ServerError::Protocol(String::from("missing HTTP method")))?
         .to_string();
     let target = parts
         .next()
-        .ok_or_else(|| BridgeError::Protocol(String::from("missing HTTP target")))?
+        .ok_or_else(|| ServerError::Protocol(String::from("missing HTTP target")))?
         .to_string();
 
     let mut headers = HashMap::new();
@@ -480,8 +477,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedServerState>) {
     // 3. Health check endpoint (`GET /health`).
     if (req.method == "GET" || req.method == "HEAD") && path_only == "/health" {
         let payload = serde_json::json!({
+            "protocol": format!("LocalServerProtocol/{LOCAL_SERVER_PROTOCOL_VERSION}"),
+            "status": "ready",
             "ok": true,
-            "protocolVersion": BRIDGE_PROTOCOL_VERSION,
+            "protocolVersion": LOCAL_SERVER_PROTOCOL_VERSION,
             "hostKind": state.host_kind.as_str(),
             "gpuBackend": state.gpu_backend.as_str(),
             "jitBackend": state.jit_backend.as_str(),
@@ -553,7 +552,7 @@ fn serve_static_asset(stream: &mut TcpStream, method: &str, raw_path: &str, jail
             );
             return;
         }
-        Err(BridgeError::Security(_)) => {
+        Err(ServerError::Security(_)) => {
             write_http_response(
                 stream,
                 "403 Forbidden",
@@ -848,7 +847,7 @@ fn finish_data_frame(opcode: u8, data: Vec<u8>) -> Result<Option<WsFrame>, std::
     }
 }
 
-fn send_bridge_msg(writer: &Arc<Mutex<TcpStream>>, msg: &BridgeMessage) -> Result<(), String> {
+fn send_server_msg(writer: &Arc<Mutex<TcpStream>>, msg: &ServerMessage) -> Result<(), String> {
     let bytes = msg.encode().map_err(|e| e.to_string())?;
     let mut guard = writer
         .lock()
@@ -866,10 +865,10 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
     // Attach deadlock-free BlockReadBroker on shared WS writer.
     let broker_writer = Arc::clone(&writer);
     let broker = Arc::new(BlockReadBroker::new(move |req| {
-        send_bridge_msg(&broker_writer, &BridgeMessage::BlockReadReq(req))
+        send_server_msg(&broker_writer, &ServerMessage::BlockReadReq(req))
     }));
 
-    let (msg_tx, msg_rx) = mpsc::channel::<BridgeMessage>();
+    let (msg_tx, msg_rx) = mpsc::channel::<ServerMessage>();
     let reader_state = Arc::clone(&state);
     let reader_writer = Arc::clone(&writer);
     let reader_broker = Arc::clone(&broker);
@@ -878,7 +877,7 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
 
     // Dedicated WS reader thread: routes BlockReadResp immediately to BlockReadBroker!
     let reader_handle = thread::Builder::new()
-        .name(String::from("wasmulator-bridge-ws-rx"))
+        .name(String::from("wasmulator-server-ws-rx"))
         .spawn(move || {
             while !reader_state.shutdown.load(Ordering::Acquire)
                 && !reader_closed.load(Ordering::Acquire)
@@ -897,8 +896,8 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
                         }
                         break;
                     }
-                    Ok(Some(WsFrame::Binary(bytes))) => match BridgeMessage::decode(&bytes) {
-                        Ok(BridgeMessage::BlockReadResp(resp)) => {
+                    Ok(Some(WsFrame::Binary(bytes))) => match ServerMessage::decode(&bytes) {
+                        Ok(ServerMessage::BlockReadResp(resp)) => {
                             reader_broker.resolve(resp);
                         }
                         Ok(msg) => {
@@ -907,9 +906,9 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
                             }
                         }
                         Err(err) => {
-                            let _ = send_bridge_msg(
+                            let _ = send_server_msg(
                                 &reader_writer,
-                                &BridgeMessage::Error(ErrorPayload {
+                                &ServerMessage::Error(ErrorPayload {
                                     code: String::from("PROTOCOL_ERROR"),
                                     message: err.to_string(),
                                 }),
@@ -917,11 +916,13 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
                         }
                     },
                     Ok(Some(WsFrame::Text(_))) => {
-                        let _ = send_bridge_msg(
+                        let _ = send_server_msg(
                             &reader_writer,
-                            &BridgeMessage::Error(ErrorPayload {
+                            &ServerMessage::Error(ErrorPayload {
                                 code: String::from("BINARY_REQUIRED"),
-                                message: String::from("BridgeProtocol v1 requires binary frames"),
+                                message: String::from(
+                                    "LocalServerProtocol v1 requires binary frames",
+                                ),
                             }),
                         );
                     }
@@ -932,7 +933,7 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
             reader_broker.cancel_all();
         });
 
-    let mut session = BridgeSession::new(BridgeSessionConfig {
+    let mut session = ServerSession::new(ServerSessionConfig {
         rewind_cap_mb: state.rewind_cap_mb,
         prefer_cranelift: state.prefer_cranelift,
         media_manager: state.media_manager.clone(),
@@ -951,14 +952,14 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
 
         if !authenticated {
             match msg {
-                BridgeMessage::Hello(hello) => {
-                    if hello.protocol_version != BRIDGE_PROTOCOL_VERSION {
-                        let _ = send_bridge_msg(
+                ServerMessage::Hello(hello) => {
+                    if hello.protocol_version != LOCAL_SERVER_PROTOCOL_VERSION {
+                        let _ = send_server_msg(
                             &writer,
-                            &BridgeMessage::Error(ErrorPayload {
+                            &ServerMessage::Error(ErrorPayload {
                                 code: String::from("VERSION_MISMATCH"),
                                 message: format!(
-                                    "unsupported protocolVersion {} (expected {BRIDGE_PROTOCOL_VERSION})",
+                                    "unsupported protocolVersion {} (expected {LOCAL_SERVER_PROTOCOL_VERSION})",
                                     hello.protocol_version
                                 ),
                             }),
@@ -968,7 +969,7 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
                     let auth_res = state
                         .auth
                         .lock()
-                        .map_err(|_| BridgeError::Security(String::from("auth mutex poisoned")))
+                        .map_err(|_| ServerError::Security(String::from("auth mutex poisoned")))
                         .and_then(|mut a| a.authenticate(&hello.token));
                     match auth_res {
                         Ok(grant) => {
@@ -985,7 +986,7 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
                                 supports_web_codecs_av1: hello.supports_web_codecs_av1,
                             });
                             let auth_ok = AuthOkPayload {
-                                protocol_version: BRIDGE_PROTOCOL_VERSION,
+                                protocol_version: LOCAL_SERVER_PROTOCOL_VERSION,
                                 session_token,
                                 host_kind: state.host_kind,
                                 gpu_backend: session.gpu_backend(),
@@ -994,14 +995,14 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
                                 rewind_cap_mb: session.rewind_cap_mb(),
                                 has_local_library: session.has_local_library(),
                             };
-                            if send_bridge_msg(&writer, &BridgeMessage::AuthOk(auth_ok)).is_err() {
+                            if send_server_msg(&writer, &ServerMessage::AuthOk(auth_ok)).is_err() {
                                 break;
                             }
                         }
                         Err(err) => {
-                            let _ = send_bridge_msg(
+                            let _ = send_server_msg(
                                 &writer,
-                                &BridgeMessage::Error(ErrorPayload {
+                                &ServerMessage::Error(ErrorPayload {
                                     code: String::from("AUTH_FAILED"),
                                     message: err.to_string(),
                                 }),
@@ -1014,9 +1015,9 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
                     }
                 }
                 _ => {
-                    let _ = send_bridge_msg(
+                    let _ = send_server_msg(
                         &writer,
-                        &BridgeMessage::Error(ErrorPayload {
+                        &ServerMessage::Error(ErrorPayload {
                             code: String::from("UNAUTHENTICATED"),
                             message: String::from("first message must be Hello (0x01)"),
                         }),
@@ -1028,37 +1029,37 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
         }
 
         match msg {
-            BridgeMessage::ControlReq(req) => {
+            ServerMessage::ControlReq(req) => {
                 let (resp, extra) = session.handle_control_req(&req);
-                if send_bridge_msg(&writer, &BridgeMessage::ControlResp(resp)).is_err() {
+                if send_server_msg(&writer, &ServerMessage::ControlResp(resp)).is_err() {
                     break;
                 }
                 for out_msg in extra {
-                    if send_bridge_msg(&writer, &out_msg).is_err() {
+                    if send_server_msg(&writer, &out_msg).is_err() {
                         break;
                     }
                 }
             }
-            BridgeMessage::InputPacket(inp) => match session.step_input_packet(inp) {
+            ServerMessage::InputPacket(inp) => match session.step_input_packet(inp) {
                 Ok(out_msgs) => {
                     state.frames_emitted.fetch_add(1, Ordering::Relaxed);
                     for out_msg in out_msgs {
-                        if send_bridge_msg(&writer, &out_msg).is_err() {
+                        if send_server_msg(&writer, &out_msg).is_err() {
                             break;
                         }
                     }
                 }
                 Err(err) => {
-                    let _ = send_bridge_msg(
+                    let _ = send_server_msg(
                         &writer,
-                        &BridgeMessage::Error(ErrorPayload {
+                        &ServerMessage::Error(ErrorPayload {
                             code: String::from("EXEC_ERROR"),
                             message: err.to_string(),
                         }),
                     );
                 }
             },
-            BridgeMessage::AudioWatermark(wm) => {
+            ServerMessage::AudioWatermark(wm) => {
                 session.handle_audio_watermark(wm);
             }
             _ => {}
@@ -1090,8 +1091,8 @@ mod tests {
         BlockReadResp, BlockReadStatus, ControlOp, ControlReqPayload, HelloPayload, InputPacket,
     };
     use crate::security::generate_token_128;
-    use crate::session::build_synthetic_nes_rom;
     use wasmulator_core_api::InputFrame;
+    use wasmulator_native_engine::build_synthetic_nes_rom;
 
     fn raw_http_exchange(addr: SocketAddr, req: &str) -> String {
         let mut s = TcpStream::connect(addr).unwrap();
@@ -1132,15 +1133,15 @@ mod tests {
         s
     }
 
-    fn ws_send_msg(stream: &mut TcpStream, msg: &BridgeMessage) {
+    fn ws_send_msg(stream: &mut TcpStream, msg: &ServerMessage) {
         let encoded = msg.encode().unwrap();
         ws_write_client_frame(stream, 0x2, [0x12, 0x34, 0x56, 0x78], &encoded).unwrap();
     }
 
-    fn ws_recv_msg(stream: &mut TcpStream) -> BridgeMessage {
+    fn ws_recv_msg(stream: &mut TcpStream) -> ServerMessage {
         loop {
             match ws_read_frame(stream, false).unwrap() {
-                Some(WsFrame::Binary(bytes)) => return BridgeMessage::decode(&bytes).unwrap(),
+                Some(WsFrame::Binary(bytes)) => return ServerMessage::decode(&bytes).unwrap(),
                 Some(WsFrame::Ping(p)) => {
                     ws_write_client_frame(stream, 0xA, [1, 2, 3, 4], &p).unwrap();
                 }
@@ -1162,7 +1163,7 @@ mod tests {
         fs::write(web_dir.join("index.html"), b"<!doctype html><h1>ok</h1>").unwrap();
         fs::write(tmp.join("secret.txt"), b"top-secret").unwrap();
 
-        let mut handle = BridgeServerHandle::start(BridgeServerConfig {
+        let mut handle = LocalServerHandle::start(LocalServerConfig {
             port: 0,
             serve_web_dir: Some(web_dir),
             ..Default::default()
@@ -1228,6 +1229,8 @@ mod tests {
             ),
         );
         assert!(health.starts_with("HTTP/1.1 200 OK"));
+        assert!(health.contains("\"protocol\":\"LocalServerProtocol/1\""));
+        assert!(health.contains("\"status\":\"ready\""));
         assert!(health.contains("\"protocolVersion\":1"));
 
         handle.stop();
@@ -1249,7 +1252,7 @@ mod tests {
         let nes_rom = build_synthetic_nes_rom();
         fs::write(roms_dir.join("synthetic_test.nes"), &nes_rom).unwrap();
 
-        let mut handle = BridgeServerHandle::start(BridgeServerConfig {
+        let mut handle = LocalServerHandle::start(LocalServerConfig {
             port: 0,
             roms_dir: Some(roms_dir),
             saves_dir: Some(saves_dir),
@@ -1267,7 +1270,7 @@ mod tests {
         let mut ws = connect_ws_client(addr, &origin);
         ws_send_msg(
             &mut ws,
-            &BridgeMessage::Hello(HelloPayload {
+            &ServerMessage::Hello(HelloPayload {
                 protocol_version: 1,
                 token: pairing_token.clone(),
                 client_name: String::from("e2e-test"),
@@ -1276,7 +1279,7 @@ mod tests {
             }),
         );
         let auth_ok = match ws_recv_msg(&mut ws) {
-            BridgeMessage::AuthOk(ok) => ok,
+            ServerMessage::AuthOk(ok) => ok,
             other => panic!("expected AuthOk, got {other:?}"),
         };
         assert_eq!(auth_ok.protocol_version, 1);
@@ -1291,7 +1294,7 @@ mod tests {
             let mut ws_dup = connect_ws_client(addr, &origin);
             ws_send_msg(
                 &mut ws_dup,
-                &BridgeMessage::Hello(HelloPayload {
+                &ServerMessage::Hello(HelloPayload {
                     protocol_version: 1,
                     token: pairing_token.clone(),
                     client_name: String::from("replayer"),
@@ -1299,7 +1302,7 @@ mod tests {
                 }),
             );
             match ws_recv_msg(&mut ws_dup) {
-                BridgeMessage::Error(e) => assert_eq!(e.code, "AUTH_FAILED"),
+                ServerMessage::Error(e) => assert_eq!(e.code, "AUTH_FAILED"),
                 other => panic!("expected AUTH_FAILED on pairing reuse, got {other:?}"),
             }
         }
@@ -1307,14 +1310,14 @@ mod tests {
         // 3. List jailed library and verify our synthetic NES ROM appears.
         ws_send_msg(
             &mut ws,
-            &BridgeMessage::ControlReq(ControlReqPayload::new(
+            &ServerMessage::ControlReq(ControlReqPayload::new(
                 1,
                 ControlOp::ListLibrary,
                 serde_json::json!({}),
             )),
         );
         let lib_resp = match ws_recv_msg(&mut ws) {
-            BridgeMessage::ControlResp(r) => r,
+            ServerMessage::ControlResp(r) => r,
             other => panic!("expected ControlResp, got {other:?}"),
         };
         assert!(lib_resp.ok);
@@ -1326,14 +1329,14 @@ mod tests {
         // 4. Load jailed NES ROM via 0-copy HostFileBlockStorage.
         ws_send_msg(
             &mut ws,
-            &BridgeMessage::ControlReq(ControlReqPayload::new(
+            &ServerMessage::ControlReq(ControlReqPayload::new(
                 2,
                 ControlOp::LoadSystem,
                 serde_json::json!({ "system": "nes", "path": "synthetic_test.nes" }),
             )),
         );
         let load_resp = match ws_recv_msg(&mut ws) {
-            BridgeMessage::ControlResp(r) => r,
+            ServerMessage::ControlResp(r) => r,
             other => panic!("expected ControlResp, got {other:?}"),
         };
         assert!(load_resp.ok, "load failed: {:?}", load_resp.error);
@@ -1342,7 +1345,7 @@ mod tests {
         for seq in 1..=4u32 {
             ws_send_msg(
                 &mut ws,
-                &BridgeMessage::InputPacket(InputPacket {
+                &ServerMessage::InputPacket(InputPacket {
                     input_seq: seq,
                     client_ts_us: seq as u64 * 16_667,
                     frame: InputFrame::neutral(),
@@ -1352,7 +1355,7 @@ mod tests {
             let m2 = ws_recv_msg(&mut ws);
             let m3 = ws_recv_msg(&mut ws);
             match m1 {
-                BridgeMessage::VideoPacket(v) => {
+                ServerMessage::VideoPacket(v) => {
                     assert_eq!(v.header.frame_seq, seq);
                     assert_eq!(v.header.width, 256);
                     assert_eq!(v.header.height, 240);
@@ -1360,7 +1363,7 @@ mod tests {
                 other => panic!("expected VideoPacket, got {other:?}"),
             }
             match m2 {
-                BridgeMessage::AudioPacket(a) => {
+                ServerMessage::AudioPacket(a) => {
                     assert_eq!(a.frame_seq, seq);
                     assert_eq!(a.sample_rate, 48_000);
                     assert_eq!(a.channels, 2);
@@ -1368,7 +1371,7 @@ mod tests {
                 other => panic!("expected AudioPacket, got {other:?}"),
             }
             match m3 {
-                BridgeMessage::FrameMeta(fm) => {
+                ServerMessage::FrameMeta(fm) => {
                     assert_eq!(fm.frame_seq, seq);
                     assert!(fm.cycles_executed > 0);
                 }
@@ -1379,14 +1382,14 @@ mod tests {
         // 6. SaveState -> LoadState -> RewindOp over live WebSocket!
         ws_send_msg(
             &mut ws,
-            &BridgeMessage::ControlReq(ControlReqPayload::new(
+            &ServerMessage::ControlReq(ControlReqPayload::new(
                 3,
                 ControlOp::SaveState,
                 serde_json::json!({ "path": "slot1.wstate" }),
             )),
         );
         let save_resp = match ws_recv_msg(&mut ws) {
-            BridgeMessage::ControlResp(r) => r,
+            ServerMessage::ControlResp(r) => r,
             other => panic!("expected ControlResp, got {other:?}"),
         };
         assert!(save_resp.ok);
@@ -1397,33 +1400,33 @@ mod tests {
 
         ws_send_msg(
             &mut ws,
-            &BridgeMessage::ControlReq(ControlReqPayload::new(
+            &ServerMessage::ControlReq(ControlReqPayload::new(
                 4,
                 ControlOp::LoadState,
                 serde_json::json!({ "wmltBase64": wmlt_b64 }),
             )),
         );
         let load_st_resp = match ws_recv_msg(&mut ws) {
-            BridgeMessage::ControlResp(r) => r,
+            ServerMessage::ControlResp(r) => r,
             other => panic!("expected ControlResp, got {other:?}"),
         };
         assert!(load_st_resp.ok);
 
         ws_send_msg(
             &mut ws,
-            &BridgeMessage::ControlReq(ControlReqPayload::new(
+            &ServerMessage::ControlReq(ControlReqPayload::new(
                 5,
                 ControlOp::RewindOp,
                 serde_json::json!({ "action": "step", "frames": 1 }),
             )),
         );
         let rw_resp = match ws_recv_msg(&mut ws) {
-            BridgeMessage::ControlResp(r) => r,
+            ServerMessage::ControlResp(r) => r,
             other => panic!("expected ControlResp, got {other:?}"),
         };
         assert!(rw_resp.ok);
         // Rewind emits restored VideoPacket right after ControlResp.
-        assert!(matches!(ws_recv_msg(&mut ws), BridgeMessage::VideoPacket(_)));
+        assert!(matches!(ws_recv_msg(&mut ws), ServerMessage::VideoPacket(_)));
 
         // 7. Live WebSocket RemoteChunkBlockStorage (mount_drag_media mode="remote-chunks")!
         //    Mount our synthetic NES ROM as a remote-chunk media source; server will send
@@ -1431,7 +1434,7 @@ mod tests {
         //    with BlockReadResp(0x41) before receiving ControlResp(0x05)!
         ws_send_msg(
             &mut ws,
-            &BridgeMessage::ControlReq(ControlReqPayload::new(
+            &ServerMessage::ControlReq(ControlReqPayload::new(
                 6,
                 ControlOp::MountDragMedia,
                 serde_json::json!({
@@ -1446,7 +1449,7 @@ mod tests {
         let mut block_reqs_served = 0u32;
         loop {
             match ws_recv_msg(&mut ws) {
-                BridgeMessage::BlockReadReq(req) => {
+                ServerMessage::BlockReadReq(req) => {
                     block_reqs_served += 1;
                     let start = req.offset as usize;
                     let end = (start + req.length as usize).min(nes_rom.len());
@@ -1457,14 +1460,14 @@ mod tests {
                     };
                     ws_send_msg(
                         &mut ws,
-                        &BridgeMessage::BlockReadResp(BlockReadResp {
+                        &ServerMessage::BlockReadResp(BlockReadResp {
                             req_id: req.req_id,
                             status: BlockReadStatus::Ok,
                             data,
                         }),
                     );
                 }
-                BridgeMessage::ControlResp(r) => {
+                ServerMessage::ControlResp(r) => {
                     assert_eq!(r.req_id, 6);
                     assert!(r.ok, "remote-chunks mount failed: {:?}", r.error);
                     break;
@@ -1475,10 +1478,10 @@ mod tests {
         assert!(block_reqs_served >= 1, "expected at least 1 BlockReadReq");
 
         // 7b. Verify RFC 6455 Ping -> Pong handling on live connection.
-        ws_write_client_frame(&mut ws, 0x9, [0xAA, 0xBB, 0xCC, 0xDD], b"hi-bridge").unwrap();
+        ws_write_client_frame(&mut ws, 0x9, [0xAA, 0xBB, 0xCC, 0xDD], b"hi-server").unwrap();
         assert_eq!(
             ws_read_frame(&mut ws, false).unwrap(),
-            Some(WsFrame::Pong(b"hi-bridge".to_vec()))
+            Some(WsFrame::Pong(b"hi-server".to_vec()))
         );
 
         // 7c. Verify NDS dual-screen + PSP smoke boot over live WebSocket!
@@ -1486,19 +1489,19 @@ mod tests {
         {
             ws_send_msg(
                 &mut ws,
-                &BridgeMessage::ControlReq(ControlReqPayload::new(
+                &ServerMessage::ControlReq(ControlReqPayload::new(
                     7,
                     ControlOp::LoadSystem,
                     serde_json::json!({ "system": "nds", "syntheticSmoke": true }),
                 )),
             );
             match ws_recv_msg(&mut ws) {
-                BridgeMessage::ControlResp(r) => assert!(r.ok, "NDS live load failed: {:?}", r.error),
+                ServerMessage::ControlResp(r) => assert!(r.ok, "NDS live load failed: {:?}", r.error),
                 other => panic!("expected ControlResp, got {other:?}"),
             }
             ws_send_msg(
                 &mut ws,
-                &BridgeMessage::InputPacket(InputPacket {
+                &ServerMessage::InputPacket(InputPacket {
                     input_seq: 10,
                     client_ts_us: 166_667,
                     frame: InputFrame::neutral(),
@@ -1508,9 +1511,9 @@ mod tests {
             let mut saw_d1 = false;
             loop {
                 match ws_recv_msg(&mut ws) {
-                    BridgeMessage::VideoPacket(v) if v.header.display_id == 0 => saw_d0 = true,
-                    BridgeMessage::VideoPacket(v) if v.header.display_id == 1 => saw_d1 = true,
-                    BridgeMessage::FrameMeta(_) => break,
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => saw_d0 = true,
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 1 => saw_d1 = true,
+                    ServerMessage::FrameMeta(_) => break,
                     _ => {}
                 }
             }
@@ -1526,7 +1529,7 @@ mod tests {
             let mut ws_resume = connect_ws_client(addr, &origin);
             ws_send_msg(
                 &mut ws_resume,
-                &BridgeMessage::Hello(HelloPayload {
+                &ServerMessage::Hello(HelloPayload {
                     protocol_version: 1,
                     token: auth_ok.session_token.clone(),
                     client_name: String::from("resumed-client"),
@@ -1534,7 +1537,7 @@ mod tests {
                 }),
             );
             match ws_recv_msg(&mut ws_resume) {
-                BridgeMessage::AuthOk(ok2) => assert_eq!(ok2.session_token, auth_ok.session_token),
+                ServerMessage::AuthOk(ok2) => assert_eq!(ok2.session_token, auth_ok.session_token),
                 other => panic!("expected AuthOk on session_token resume, got {other:?}"),
             }
         }

@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT
+//! Shared OS native execution engine for wasmulator (`crates/host/engine`).
+//!
+//! Provides the canonical 14-system native machine factory, Stage 2B Cranelift native
+//! JIT wiring, 0-copy OS file-backed [`HostFileBlockStorage`] + 64 KiB LRU caching,
+//! lazy-create [`GrowableHostSaveStorage`], and native Rewind ring capacity bounds.
+//!
+//! Shared cleanly by both `crates/host/server` (`wasmulator-local-server`) and
+//! `apps/cli` (`wasmulator-cli`), with zero networking or `wgpu` dependencies.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod factory;
+pub mod storage;
+
+/// Default native host Rewind ring buffer cap in MiB (`256 MiB`).
+pub const DEFAULT_REWIND_CAP_MB: u32 = 256;
+
+/// Minimum configurable native host Rewind ring buffer cap in MiB (`64 MiB`).
+pub const MIN_REWIND_CAP_MB: u32 = 64;
+
+/// Maximum configurable native host Rewind ring buffer cap in MiB (`512 MiB`).
+pub const MAX_REWIND_CAP_MB: u32 = 512;
+
+pub use error::NativeEngineError;
+#[cfg(feature = "sys-nds")]
+pub use factory::build_synthetic_nds_rom;
+pub use factory::{
+    allocate_framebuffer_for_descriptor, available_system_slugs, available_systems,
+    build_synthetic_nes_rom, create_native_machine, create_native_machine_with_jit,
+    inspect_native_jit_stats, mount_cue_disc, mount_synthetic_smoke, native_jit_supported,
+    resolve_jit_backend, JitBackendKind, LoadSystemParams, NativeJitRuntimeStats, NativeMachine,
+};
+pub use storage::{
+    infer_system_from_extension, open_host_file_lru, resolve_media_slot_for_path,
+    GrowableHostSaveStorage, HostFileBlockStorage, DEFAULT_HOST_LRU_BLOCKS,
+};

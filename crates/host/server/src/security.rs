@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Defense-in-depth security primitives for the Local Native Bridge:
+//! Defense-in-depth security primitives for the Local Native Server:
 //! - Cryptographically random 128-bit one-time pairing tokens (`getrandom` + base64url)
 //! - Constant-time token verification & single-use pairing consumption
 //! - Strict `Host` header validation (DNS rebinding defense)
@@ -13,13 +13,13 @@ use std::path::{Component, Path, PathBuf};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 
-use crate::error::BridgeError;
+use crate::error::ServerError;
 
 /// Generates a cryptographically random 128-bit URL-safe base64 token (no padding, 22 chars).
-pub fn generate_token_128() -> Result<String, BridgeError> {
+pub fn generate_token_128() -> Result<String, ServerError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
-        .map_err(|e| BridgeError::Security(format!("CSPRNG getrandom failed: {e}")))?;
+        .map_err(|e| ServerError::Security(format!("CSPRNG getrandom failed: {e}")))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -54,7 +54,7 @@ pub struct PairingAuth {
 
 impl PairingAuth {
     /// Initializes a fresh pairing state with a random 128-bit one-time pairing token.
-    pub fn new() -> Result<Self, BridgeError> {
+    pub fn new() -> Result<Self, ServerError> {
         Ok(Self {
             active_pairing_token: Some(generate_token_128()?),
             active_session_token: None,
@@ -75,10 +75,10 @@ impl PairingAuth {
     /// - If it matches the active one-time pairing token: **immediately consumes** the pairing
     ///   token (so reuse is impossible) and mints a fresh 128-bit ephemeral `session_token`.
     /// - If it matches the active `session_token`: grants session resumption.
-    /// - Otherwise returns `Err(BridgeError::Security(_))`.
-    pub fn authenticate(&mut self, presented_token: &str) -> Result<AuthGrant, BridgeError> {
+    /// - Otherwise returns `Err(ServerError::Security(_))`.
+    pub fn authenticate(&mut self, presented_token: &str) -> Result<AuthGrant, ServerError> {
         if presented_token.is_empty() {
-            return Err(BridgeError::Security(String::from(
+            return Err(ServerError::Security(String::from(
                 "missing authentication token",
             )));
         }
@@ -109,21 +109,21 @@ impl PairingAuth {
             return Ok(AuthGrant::Resumed { session_token });
         }
 
-        Err(BridgeError::Security(String::from(
+        Err(ServerError::Security(String::from(
             "invalid or already-consumed pairing/session token",
         )))
     }
 
     /// Rotates a fresh 128-bit one-time pairing token upon client disconnect while preserving
     /// any active session token until a new pairing occurs or [`Self::reset`] is called.
-    pub fn rotate_pairing_on_disconnect(&mut self) -> Result<String, BridgeError> {
+    pub fn rotate_pairing_on_disconnect(&mut self) -> Result<String, ServerError> {
         let fresh = generate_token_128()?;
         self.active_pairing_token = Some(fresh.clone());
         Ok(fresh)
     }
 
     /// Invalidates both pairing and session tokens and generates a brand-new pairing token.
-    pub fn reset(&mut self) -> Result<String, BridgeError> {
+    pub fn reset(&mut self) -> Result<String, ServerError> {
         self.active_session_token = None;
         let fresh = generate_token_128()?;
         self.active_pairing_token = Some(fresh.clone());
@@ -366,15 +366,15 @@ pub struct JailedDir {
 
 impl JailedDir {
     /// Opens an existing directory and canonicalizes its root path.
-    pub fn new(root: impl AsRef<Path>) -> Result<Self, BridgeError> {
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, ServerError> {
         let canonical = fs::canonicalize(root.as_ref()).map_err(|e| {
-            BridgeError::Security(format!(
+            ServerError::Security(format!(
                 "failed to canonicalize jailed directory '{}': {e}",
                 root.as_ref().display()
             ))
         })?;
         if !canonical.is_dir() {
-            return Err(BridgeError::Security(format!(
+            return Err(ServerError::Security(format!(
                 "jailed path '{}' is not a directory",
                 canonical.display()
             )));
@@ -383,10 +383,10 @@ impl JailedDir {
     }
 
     /// Creates the directory if absent and canonicalizes it into a [`JailedDir`].
-    pub fn create_or_open(root: impl AsRef<Path>) -> Result<Self, BridgeError> {
+    pub fn create_or_open(root: impl AsRef<Path>) -> Result<Self, ServerError> {
         if !root.as_ref().exists() {
             fs::create_dir_all(root.as_ref()).map_err(|e| {
-                BridgeError::Security(format!(
+                ServerError::Security(format!(
                     "failed to create jailed directory '{}': {e}",
                     root.as_ref().display()
                 ))
@@ -401,24 +401,24 @@ impl JailedDir {
     }
 
     /// Validates lexical safety of a client-supplied relative path and returns clean components.
-    fn validate_rel_components(rel: &str) -> Result<Vec<String>, BridgeError> {
+    fn validate_rel_components(rel: &str) -> Result<Vec<String>, ServerError> {
         if rel.is_empty() {
-            return Err(BridgeError::Security(String::from("empty relative path")));
+            return Err(ServerError::Security(String::from("empty relative path")));
         }
         if rel.contains('\0') {
-            return Err(BridgeError::Security(String::from(
+            return Err(ServerError::Security(String::from(
                 "NUL byte rejected in path",
             )));
         }
         if rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\\') {
-            return Err(BridgeError::Security(format!(
+            return Err(ServerError::Security(format!(
                 "absolute or backslash path rejected: '{rel}'"
             )));
         }
         // Reject Windows-style drive letters (e.g. `C:foo`) even on Unix hosts.
         let bytes = rel.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return Err(BridgeError::Security(format!(
+            return Err(ServerError::Security(format!(
                 "drive-prefixed path rejected: '{rel}'"
             )));
         }
@@ -428,10 +428,10 @@ impl JailedDir {
             match comp {
                 Component::Normal(os) => {
                     let s = os.to_str().ok_or_else(|| {
-                        BridgeError::Security(String::from("non-UTF-8 path component rejected"))
+                        ServerError::Security(String::from("non-UTF-8 path component rejected"))
                     })?;
                     if s == ".." {
-                        return Err(BridgeError::Security(format!(
+                        return Err(ServerError::Security(format!(
                             "parent directory traversal rejected: '{rel}'"
                         )));
                     }
@@ -439,14 +439,14 @@ impl JailedDir {
                 }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(BridgeError::Security(format!(
+                    return Err(ServerError::Security(format!(
                         "disallowed path component rejected: '{rel}'"
                     )));
                 }
             }
         }
         if parts.is_empty() {
-            return Err(BridgeError::Security(format!(
+            return Err(ServerError::Security(format!(
                 "path resolves to jail root with no file target: '{rel}'"
             )));
         }
@@ -454,7 +454,7 @@ impl JailedDir {
     }
 
     /// Resolves an existing file or directory strictly inside this jail, rejecting symlink escapes.
-    pub fn resolve_existing(&self, rel: &str) -> Result<PathBuf, BridgeError> {
+    pub fn resolve_existing(&self, rel: &str) -> Result<PathBuf, ServerError> {
         let parts = Self::validate_rel_components(rel)?;
         let mut candidate = self.root.clone();
         for part in &parts {
@@ -462,13 +462,13 @@ impl JailedDir {
         }
         let canonical = fs::canonicalize(&candidate).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                BridgeError::Session(format!("path not found inside jail: '{rel}'"))
+                ServerError::Session(format!("path not found inside jail: '{rel}'"))
             } else {
-                BridgeError::Security(format!("failed to resolve '{rel}': {e}"))
+                ServerError::Security(format!("failed to resolve '{rel}': {e}"))
             }
         })?;
         if !canonical.starts_with(&self.root) {
-            return Err(BridgeError::Security(format!(
+            return Err(ServerError::Security(format!(
                 "symlink escape outside jail rejected for '{rel}'"
             )));
         }
@@ -477,7 +477,7 @@ impl JailedDir {
 
     /// Resolves a writable file path inside this jail (target file need not exist yet), verifying
     /// that every existing ancestor and target stays strictly within `self.root` (no symlink escape).
-    pub fn resolve_for_write(&self, rel: &str) -> Result<PathBuf, BridgeError> {
+    pub fn resolve_for_write(&self, rel: &str) -> Result<PathBuf, ServerError> {
         let parts = Self::validate_rel_components(rel)?;
         let mut current = self.root.clone();
         for (idx, part) in parts.iter().enumerate() {
@@ -488,21 +488,21 @@ impl JailedDir {
                     if meta.file_type().is_symlink() {
                         // Resolve target symlink if possible; always reject escapes or dangling symlinks.
                         let canonical = fs::canonicalize(&current).map_err(|_| {
-                            BridgeError::Security(format!(
+                            ServerError::Security(format!(
                                 "dangling or escaping symlink rejected in write path '{rel}'"
                             ))
                         })?;
                         if !canonical.starts_with(&self.root) {
-                            return Err(BridgeError::Security(format!(
+                            return Err(ServerError::Security(format!(
                                 "symlink escape rejected in write path '{rel}'"
                             )));
                         }
                     } else if !is_last {
                         let canonical = fs::canonicalize(&current).map_err(|e| {
-                            BridgeError::Security(format!("failed to verify parent of '{rel}': {e}"))
+                            ServerError::Security(format!("failed to verify parent of '{rel}': {e}"))
                         })?;
                         if !canonical.starts_with(&self.root) {
-                            return Err(BridgeError::Security(format!(
+                            return Err(ServerError::Security(format!(
                                 "parent path escapes jail for '{rel}'"
                             )));
                         }
@@ -512,7 +512,7 @@ impl JailedDir {
                     // Remaining components do not exist yet; current prefix is already verified.
                 }
                 Err(e) => {
-                    return Err(BridgeError::Security(format!(
+                    return Err(ServerError::Security(format!(
                         "failed to inspect write path '{rel}': {e}"
                     )));
                 }
@@ -522,7 +522,7 @@ impl JailedDir {
     }
 
     /// Recursively lists regular files inside this jail up to `max_depth`, skipping escaping symlinks.
-    pub fn list_files(&self, max_depth: usize) -> Result<Vec<JailedFileEntry>, BridgeError> {
+    pub fn list_files(&self, max_depth: usize) -> Result<Vec<JailedFileEntry>, ServerError> {
         let mut entries = Vec::new();
         self.walk_dir(&self.root, "", 0, max_depth, &mut entries)?;
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -536,7 +536,7 @@ impl JailedDir {
         depth: usize,
         max_depth: usize,
         out: &mut Vec<JailedFileEntry>,
-    ) -> Result<(), BridgeError> {
+    ) -> Result<(), ServerError> {
         if depth > max_depth {
             return Ok(());
         }

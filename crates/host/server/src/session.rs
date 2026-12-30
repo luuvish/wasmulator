@@ -1,514 +1,61 @@
 // SPDX-License-Identifier: MIT
-//! 14-system native machine factory, high-RAM Rewind (64..=512 MiB), and full
-//! `BridgeProtocol v1` execution session engine.
+//! Stateful per-connection `LocalServerProtocol v1` execution session combining
+//! [`wasmulator_native_engine`] (14-system native execution + Cranelift JIT),
+//! [`wasmulator_renderer_wgpu`] (headless host `wgpu` 2D/3D renderer),
+//! [`crate::video_encoder::AdaptiveVideoEncoder`], 48 kHz PCM audio, high-RAM Rewind
+//! (`64..=512 MiB`), and Dual Media Source support.
 
-use std::any::Any;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
-    BlockStorage, BreakpointKind, CheatEntry, CheatKind, CheatTable, CheatWidth, FrameContext,
-    GpuCommandBuffer, InputFrame, Machine, MemoryBlockStorage, OwnedFramebuffer,
-    ResetKind, SystemId, VecAudioSink, CANONICAL_SAMPLE_RATE_HZ,
+    BreakpointKind, CheatEntry, CheatKind, CheatTable, CheatWidth, FrameContext, GpuCommandBuffer,
+    InputFrame, MemoryBlockStorage, OwnedFramebuffer, ResetKind, SystemId, VecAudioSink,
+    CANONICAL_SAMPLE_RATE_HZ,
 };
+use wasmulator_native_engine::{
+    allocate_framebuffer_for_descriptor, create_native_machine_with_jit, mount_cue_disc,
+    mount_synthetic_smoke, native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path,
+    JitBackendKind, LoadSystemParams, NativeMachine, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB,
+    MIN_REWIND_CAP_MB,
+};
+use wasmulator_renderer_wgpu::{BuiltInPostShader, GpuBackendKind, HostWgpuRenderer};
 use wasmulator_runtime::{
     load_machine_state, save_machine_state, RewindBuffer, RewindConfig, SchemaPolicy,
 };
 
-#[cfg(feature = "sys-gb")]
-use wasmulator_gb::{GbConfig, GbHardwareProfile, GbMachine};
-#[cfg(feature = "sys-gba")]
-use wasmulator_gba::{GbaConfig, GbaMachine};
-#[cfg(feature = "sys-md")]
-use wasmulator_md::{MdConfig, MdMachine};
-#[cfg(feature = "sys-msx")]
-use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
-#[cfg(feature = "sys-nds")]
-use wasmulator_nds::{NdsConfig, NdsMachine};
-#[cfg(feature = "sys-nes")]
-use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
-#[cfg(feature = "sys-pc88")]
-use wasmulator_pc88::{Pc88BootMode, Pc88Config, Pc88Machine, Pc88Profile};
-#[cfg(feature = "sys-pc98")]
-use wasmulator_pc98::{Pc98Config, Pc98Machine, Pc98Profile, Pc98SoundBoard};
-#[cfg(feature = "sys-pce")]
-use wasmulator_pce::{PceConfig, PceHardwareProfile, PceMachine};
-#[cfg(feature = "sys-psp")]
-use wasmulator_psp::{PspConfig, PspMachine};
-#[cfg(feature = "sys-psx")]
-use wasmulator_psx::{PsxConfig, PsxMachine};
-#[cfg(feature = "sys-sms")]
-use wasmulator_sms::{SmsConfig, SmsMachine, SmsProfile};
-#[cfg(feature = "sys-snes")]
-use wasmulator_snes::{SnesConfig, SnesMachine, SnesRegion};
-#[cfg(feature = "sys-x68k")]
-use wasmulator_x68k::{X68kConfig, X68kMachine, X68kProfile};
-
-use crate::error::BridgeError;
+use crate::error::ServerError;
 use crate::media::{
-    open_remote_chunk_lru, resolve_media_slot_for_path, BridgeMediaManager, RemoteBlockTransport,
-    DEFAULT_BRIDGE_LRU_BLOCKS, DRAG_INLINE_THRESHOLD_BYTES,
+    open_remote_chunk_lru, RemoteBlockTransport, ServerMediaManager, DEFAULT_SERVER_LRU_BLOCKS,
+    DRAG_INLINE_THRESHOLD_BYTES,
 };
 use crate::protocol::{
-    AudioPacket, AudioSampleFormat, AudioWatermark, BridgeMessage, ControlOp, ControlReqPayload,
-    ControlRespPayload, FrameMeta, GpuBackendKind, InputPacket, JitBackendKind, VideoCodec,
+    AudioPacket, AudioSampleFormat, AudioWatermark, ControlOp, ControlReqPayload,
+    ControlRespPayload, FrameMeta, InputPacket, JitMode, ServerMessage, VideoCodec,
     FRAME_META_FLAG_PERSISTENT_DIRTY, FRAME_META_FLAG_REWIND_ACTIVE,
 };
-use crate::renderer_wgpu::{BuiltInPostShader, HostWgpuRenderer};
 use crate::video_encoder::{AdaptiveVideoEncoder, ClientVideoCapabilities, VideoModePreference};
-use crate::{BRIDGE_PROTOCOL_VERSION, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB};
+use crate::LOCAL_SERVER_PROTOCOL_VERSION;
 
 const CURRENT_SAVESTATE_SCHEMA: u16 = 1;
 
-/// Supertrait enabling safe downcasting to concrete system engines when needed (e.g. `.cue` mounting).
-pub trait NativeMachine: Machine + Any + Send {
-    fn as_any(&self) -> &dyn Any;
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-}
-
-impl<T: Machine + Any + Send> NativeMachine for T {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-/// Returns all system engines compiled into this `wasmulator-bridge-core` build.
-#[must_use]
-#[allow(clippy::vec_init_then_push)]
-pub fn available_systems() -> Vec<SystemId> {
-    let mut out = Vec::with_capacity(14);
-    #[cfg(feature = "sys-nes")]
-    out.push(SystemId::Nes);
-    #[cfg(feature = "sys-msx")]
-    out.push(SystemId::Msx);
-    #[cfg(feature = "sys-snes")]
-    out.push(SystemId::Snes);
-    #[cfg(feature = "sys-nds")]
-    out.push(SystemId::Nds);
-    #[cfg(feature = "sys-psp")]
-    out.push(SystemId::Psp);
-    #[cfg(feature = "sys-gba")]
-    out.push(SystemId::Gba);
-    #[cfg(feature = "sys-gb")]
-    out.push(SystemId::Gb);
-    #[cfg(feature = "sys-psx")]
-    out.push(SystemId::Psx);
-    #[cfg(feature = "sys-pce")]
-    out.push(SystemId::Pce);
-    #[cfg(feature = "sys-pc88")]
-    out.push(SystemId::Pc88);
-    #[cfg(feature = "sys-md")]
-    out.push(SystemId::Md);
-    #[cfg(feature = "sys-sms")]
-    out.push(SystemId::Sms);
-    #[cfg(feature = "sys-x68k")]
-    out.push(SystemId::X68k);
-    #[cfg(feature = "sys-pc98")]
-    out.push(SystemId::Pc98);
-    out
-}
-
-/// Returns canonical lowercase system slugs for `AuthOk.availableSystems`.
-#[must_use]
-pub fn available_system_slugs() -> Vec<String> {
-    available_systems()
-        .into_iter()
-        .map(|s| s.as_str().to_string())
-        .collect()
-}
-
-/// Parameters accepted by `ControlOp::LoadSystem` and [`create_native_machine`].
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct LoadSystemParams {
-    pub system: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(rename = "relPath", alias = "rel_path", default)]
-    pub rel_path: Option<String>,
-    #[serde(rename = "romBase64", alias = "rom_base64", default)]
-    pub rom_base64: Option<String>,
-    #[serde(rename = "syntheticSmoke", alias = "synthetic_smoke", default)]
-    pub synthetic_smoke: bool,
-    #[serde(default)]
-    pub profile: Option<String>,
-    #[serde(default)]
-    pub region: Option<String>,
-    #[serde(rename = "internalScale", alias = "internal_scale", default)]
-    pub internal_scale: Option<u8>,
-    #[serde(rename = "lcdColorCorrection", alias = "lcd_color_correction", default)]
-    pub lcd_color_correction: Option<bool>,
-    #[serde(default)]
-    pub scanlines: Option<bool>,
-    #[serde(rename = "savePath", alias = "save_path", default)]
-    pub save_path: Option<String>,
-}
-
-/// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
-///
-/// Uses Stage 2B Cranelift native JIT on supported systems (e.g. PSP) whenever the host
-/// architecture supports it. Call [`create_native_machine_with_jit`] to explicitly control
-/// whether Cranelift native JIT is preferred.
-pub fn create_native_machine(
-    system: SystemId,
-    params: &LoadSystemParams,
-) -> Result<Box<dyn NativeMachine>, BridgeError> {
-    create_native_machine_with_jit(
-        system,
-        params,
-        wasmulator_jit_native::is_native_jit_supported(),
-    )
-}
-
-/// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`, choosing
-/// Stage 2B Cranelift native JIT on supported targets (e.g. PSP) when `prefer_cranelift` is
-/// `true` and the host CPU architecture supports native JIT execution.
-pub fn create_native_machine_with_jit(
-    system: SystemId,
-    params: &LoadSystemParams,
-    prefer_cranelift: bool,
-) -> Result<Box<dyn NativeMachine>, BridgeError> {
-    let scale = params.internal_scale.unwrap_or(1).clamp(1, 4);
-    let lcd_cc = params.lcd_color_correction.unwrap_or(false);
-
-    match system {
-        SystemId::Nes => {
-            #[cfg(feature = "sys-nes")]
-            {
-                let region = match params.region.as_deref() {
-                    Some(r) if r.eq_ignore_ascii_case("pal") => NesRegion::Pal,
-                    _ => NesRegion::Ntsc,
-                };
-                Ok(Box::new(NesMachine::with_config(NesConfig {
-                    region,
-                    overscan_crop: false,
-                })))
-            }
-            #[cfg(not(feature = "sys-nes"))]
-            Err(BridgeError::Session(String::from("sys-nes feature disabled")))
-        }
-        SystemId::Msx => {
-            #[cfg(feature = "sys-msx")]
-            {
-                let profile = params
-                    .profile
-                    .as_deref()
-                    .and_then(MsxProfile::from_slug)
-                    .unwrap_or(MsxProfile::Msx2Plus);
-                let region = params
-                    .region
-                    .as_deref()
-                    .and_then(MsxRegion::from_slug)
-                    .unwrap_or(MsxRegion::Ntsc);
-                Ok(Box::new(MsxMachine::with_config(
-                    MsxConfig::for_profile(profile).with_region(region),
-                )))
-            }
-            #[cfg(not(feature = "sys-msx"))]
-            Err(BridgeError::Session(String::from("sys-msx feature disabled")))
-        }
-        SystemId::Snes => {
-            #[cfg(feature = "sys-snes")]
-            {
-                let mut cfg = SnesConfig::default();
-                if let Some(region) = params.region.as_deref().and_then(SnesRegion::from_slug) {
-                    cfg = cfg.with_region(region);
-                }
-                Ok(Box::new(SnesMachine::with_config(cfg)))
-            }
-            #[cfg(not(feature = "sys-snes"))]
-            Err(BridgeError::Session(String::from(
-                "sys-snes feature disabled",
-            )))
-        }
-        SystemId::Nds => {
-            #[cfg(feature = "sys-nds")]
-            {
-                let cfg = NdsConfig::default()
-                    .with_internal_3d_scale(scale)
-                    .with_lcd_color_correction(lcd_cc);
-                Ok(Box::new(NdsMachine::with_config(cfg)))
-            }
-            #[cfg(not(feature = "sys-nds"))]
-            Err(BridgeError::Session(String::from("sys-nds feature disabled")))
-        }
-        SystemId::Psp => {
-            #[cfg(feature = "sys-psp")]
-            {
-                let cfg = PspConfig::default()
-                    .with_internal_3d_scale(scale)
-                    .with_software_3d_enabled(true)
-                    .with_use_wasm_jit(false)
-                    .with_headless_utility_auto_confirm(true);
-                let mut machine = if prefer_cranelift
-                    && wasmulator_jit_native::is_native_jit_supported()
-                {
-                    PspMachine::with_config_native_jit(cfg)
-                } else {
-                    PspMachine::with_config(cfg)
-                };
-                machine.set_psp_3d_scale(scale);
-                machine.set_software_3d_enabled(true);
-                machine.set_headless_utility_auto_confirm(true);
-                machine.set_lcd_color_correction(lcd_cc);
-                Ok(Box::new(machine))
-            }
-            #[cfg(not(feature = "sys-psp"))]
-            Err(BridgeError::Session(String::from("sys-psp feature disabled")))
-        }
-        SystemId::Gba => {
-            #[cfg(feature = "sys-gba")]
-            {
-                let cfg = GbaConfig::default().with_lcd_color_correction(lcd_cc);
-                Ok(Box::new(GbaMachine::with_config(cfg)))
-            }
-            #[cfg(not(feature = "sys-gba"))]
-            Err(BridgeError::Session(String::from("sys-gba feature disabled")))
-        }
-        SystemId::Gb => {
-            #[cfg(feature = "sys-gb")]
-            {
-                let profile = params
-                    .profile
-                    .as_deref()
-                    .and_then(GbHardwareProfile::from_slug)
-                    .unwrap_or(GbHardwareProfile::Auto);
-                let mut cfg = GbConfig {
-                    profile,
-                    ..GbConfig::default()
-                };
-                if let Some(cc) = params.lcd_color_correction {
-                    cfg.color_correction = cc;
-                }
-                Ok(Box::new(GbMachine::with_config(cfg)))
-            }
-            #[cfg(not(feature = "sys-gb"))]
-            Err(BridgeError::Session(String::from("sys-gb feature disabled")))
-        }
-        SystemId::Psx => {
-            #[cfg(feature = "sys-psx")]
-            {
-                let mut cfg = PsxConfig::default().with_software_3d_enabled(true);
-                cfg.video.resolution_scale = scale;
-                Ok(Box::new(PsxMachine::with_config(cfg)))
-            }
-            #[cfg(not(feature = "sys-psx"))]
-            Err(BridgeError::Session(String::from("sys-psx feature disabled")))
-        }
-        SystemId::Pce => {
-            #[cfg(feature = "sys-pce")]
-            {
-                let profile = params
-                    .profile
-                    .as_deref()
-                    .and_then(PceHardwareProfile::from_slug)
-                    .unwrap_or(PceHardwareProfile::Auto);
-                let cfg = PceConfig {
-                    profile,
-                    ..PceConfig::default()
-                };
-                Ok(Box::new(PceMachine::with_config(cfg)))
-            }
-            #[cfg(not(feature = "sys-pce"))]
-            Err(BridgeError::Session(String::from("sys-pce feature disabled")))
-        }
-        SystemId::Pc88 => {
-            #[cfg(feature = "sys-pc88")]
-            {
-                let profile = params
-                    .profile
-                    .as_deref()
-                    .and_then(Pc88Profile::from_slug)
-                    .unwrap_or(Pc88Profile::Mk2Sr);
-                let mode = params
-                    .region
-                    .as_deref()
-                    .and_then(Pc88BootMode::from_slug)
-                    .unwrap_or(Pc88BootMode::V2);
-                let cfg = Pc88Config::for_profile(profile)
-                    .with_mode(mode)
-                    .with_scanlines_200(params.scanlines.unwrap_or(false));
-                Ok(Box::new(Pc88Machine::with_config(cfg)))
-            }
-            #[cfg(not(feature = "sys-pc88"))]
-            Err(BridgeError::Session(String::from(
-                "sys-pc88 feature disabled",
-            )))
-        }
-        SystemId::Md => {
-            #[cfg(feature = "sys-md")]
-            {
-                Ok(Box::new(MdMachine::with_config(MdConfig::default())))
-            }
-            #[cfg(not(feature = "sys-md"))]
-            Err(BridgeError::Session(String::from("sys-md feature disabled")))
-        }
-        SystemId::Sms => {
-            #[cfg(feature = "sys-sms")]
-            {
-                let profile = params
-                    .profile
-                    .as_deref()
-                    .and_then(SmsProfile::from_slug)
-                    .unwrap_or(SmsProfile::Auto);
-                let cfg = SmsConfig {
-                    profile,
-                    ..SmsConfig::default()
-                };
-                Ok(Box::new(SmsMachine::with_config(cfg)))
-            }
-            #[cfg(not(feature = "sys-sms"))]
-            Err(BridgeError::Session(String::from("sys-sms feature disabled")))
-        }
-        SystemId::X68k => {
-            #[cfg(feature = "sys-x68k")]
-            {
-                let profile = params
-                    .profile
-                    .as_deref()
-                    .and_then(X68kProfile::from_slug)
-                    .unwrap_or(X68kProfile::X68000Xvi);
-                Ok(Box::new(X68kMachine::with_config(X68kConfig::for_profile(
-                    profile,
-                ))))
-            }
-            #[cfg(not(feature = "sys-x68k"))]
-            Err(BridgeError::Session(String::from(
-                "sys-x68k feature disabled",
-            )))
-        }
-        SystemId::Pc98 => {
-            #[cfg(feature = "sys-pc98")]
-            {
-                let profile = params
-                    .profile
-                    .as_deref()
-                    .and_then(Pc98Profile::from_slug)
-                    .unwrap_or(Pc98Profile::Pc9821);
-                let cfg = Pc98Config {
-                    profile,
-                    sound_board: Pc98SoundBoard::Auto,
-                    scanlines_24k: params.scanlines.unwrap_or(false),
-                };
-                Ok(Box::new(Pc98Machine::with_config(cfg)))
-            }
-            #[cfg(not(feature = "sys-pc98"))]
-            Err(BridgeError::Session(String::from(
-                "sys-pc98 feature disabled",
-            )))
-        }
-    }
-}
-
-/// Builds a clean-room minimal iNES NROM test ROM (`16 KiB PRG + 8 KiB CHR`) that configures
-/// the NES PPU backdrop palette and spins deterministically so live bridge tests can boot NES
-/// with zero copyrighted assets.
-#[must_use]
-pub fn build_synthetic_nes_rom() -> Vec<u8> {
-    let mut rom = vec![0u8; 16 + 16_384 + 8_192];
-    // iNES header: 1x 16 KiB PRG, 1x 8 KiB CHR, Mapper 0 (NROM), horizontal mirroring
-    rom[0..4].copy_from_slice(b"NES\x1A");
-    rom[4] = 1;
-    rom[5] = 1;
-
-    // 6502 reset program at $C000 (PRG offset 0):
-    // SEI; CLD; LDA #$3F; STA $2006; LDA #$00; STA $2006; LDA #$12; STA $2007;
-    // LDA #$0E; STA $2001; loop: INC $00; JMP loop
-    let code: &[u8] = &[
-        0x78, // SEI
-        0xD8, // CLD
-        0xA9, 0x3F, // LDA #$3F
-        0x8D, 0x06, 0x20, // STA $2006
-        0xA9, 0x00, // LDA #$00
-        0x8D, 0x06, 0x20, // STA $2006
-        0xA9, 0x12, // LDA #$12 (blue backdrop)
-        0x8D, 0x07, 0x20, // STA $2007
-        0xA9, 0x0E, // LDA #$0E (enable BG rendering)
-        0x8D, 0x01, 0x20, // STA $2001
-        0xE6, 0x00, // INC $00
-        0x4C, 0x16, 0xC0, // JMP $C016
-    ];
-    let prg_base = 16usize;
-    rom[prg_base..prg_base + code.len()].copy_from_slice(code);
-
-    // Vectors at end of 16 KiB PRG ($FFFA..$FFFF -> offset 16 + 0x3FFA)
-    let vec_off = prg_base + 0x3FFA;
-    // NMI -> $C016, RESET -> $C000, IRQ -> $C016
-    rom[vec_off..vec_off + 2].copy_from_slice(&0xC016u16.to_le_bytes());
-    rom[vec_off + 2..vec_off + 4].copy_from_slice(&0xC000u16.to_le_bytes());
-    rom[vec_off + 4..vec_off + 6].copy_from_slice(&0xC016u16.to_le_bytes());
-    rom
-}
-
-/// Builds a clean-room minimal 64 KiB NDS homebrew ROM with valid CRC16 header and infinite
-/// ARM9/ARM7 `B .` + backdrop palette writes for dual-display (`display_id = 0` & `1`) testing.
-#[cfg(feature = "sys-nds")]
-#[must_use]
-pub fn build_synthetic_nds_rom() -> Vec<u8> {
-    let arm9_base = 0x0200_0000u32;
-    let arm7_base = 0x0238_0000u32;
-    let arm9_off: usize = 0x8000;
-    let arm7_off: usize = 0xA000;
-    let total_len: usize = 0x10000;
-
-    // ARM9: tiny infinite branch loop (0xEAFF_FFFE = `B .`)
-    let arm9_code: [u32; 4] = [0xE3A0_0000, 0xE280_0001, 0xEAFF_FFFD, 0xEAFF_FFFE];
-    let arm7_code: [u32; 2] = [0xE3A0_0000, 0xEAFF_FFFE];
-
-    let mut rom = vec![0u8; total_len];
-    rom[0x000..0x00C].copy_from_slice(b"WMLT_BRDG_ND");
-    rom[0x00C..0x010].copy_from_slice(b"WMLT");
-    rom[0x010..0x012].copy_from_slice(b"00");
-    rom[0x014] = 1;
-
-    rom[0x020..0x024].copy_from_slice(&(arm9_off as u32).to_le_bytes());
-    rom[0x024..0x028].copy_from_slice(&arm9_base.to_le_bytes());
-    rom[0x028..0x02C].copy_from_slice(&arm9_base.to_le_bytes());
-    rom[0x02C..0x030].copy_from_slice(&((arm9_code.len() * 4) as u32).to_le_bytes());
-
-    rom[0x030..0x034].copy_from_slice(&(arm7_off as u32).to_le_bytes());
-    rom[0x034..0x038].copy_from_slice(&arm7_base.to_le_bytes());
-    rom[0x038..0x03C].copy_from_slice(&arm7_base.to_le_bytes());
-    rom[0x03C..0x040].copy_from_slice(&((arm7_code.len() * 4) as u32).to_le_bytes());
-
-    rom[0x080..0x084].copy_from_slice(&(total_len as u32).to_le_bytes());
-    rom[0x084..0x088].copy_from_slice(&(wasmulator_nds::NDS_HEADER_BYTES as u32).to_le_bytes());
-
-    let crc = wasmulator_nds::crc16_nds(0xFFFF, &rom[0x000..0x15E]);
-    rom[0x15E..0x160].copy_from_slice(&crc.to_le_bytes());
-
-    for (i, word) in arm9_code.iter().enumerate() {
-        let off = arm9_off + i * 4;
-        rom[off..off + 4].copy_from_slice(&word.to_le_bytes());
-    }
-    for (i, word) in arm7_code.iter().enumerate() {
-        let off = arm7_off + i * 4;
-        rom[off..off + 4].copy_from_slice(&word.to_le_bytes());
-    }
-    rom
-}
-
-/// Configuration for a single [`BridgeSession`] instance.
+/// Configuration for a single [`ServerSession`] instance.
 #[derive(Clone, Debug)]
-pub struct BridgeSessionConfig {
+pub struct ServerSessionConfig {
     pub rewind_cap_mb: u32,
     pub prefer_cranelift: bool,
-    pub media_manager: BridgeMediaManager,
+    pub media_manager: ServerMediaManager,
 }
 
-impl Default for BridgeSessionConfig {
+impl Default for ServerSessionConfig {
     fn default() -> Self {
         Self {
             rewind_cap_mb: DEFAULT_REWIND_CAP_MB,
-            prefer_cranelift: wasmulator_jit_native::is_native_jit_supported(),
-            media_manager: BridgeMediaManager::default(),
+            prefer_cranelift: native_jit_supported(),
+            media_manager: ServerMediaManager::default(),
         }
     }
 }
@@ -516,7 +63,7 @@ impl Default for BridgeSessionConfig {
 /// Stateful per-connection emulation session combining native machine execution, host `wgpu`
 /// rendering, adaptive video encoding, 48 kHz PCM audio streaming, high-RAM Rewind, and
 /// Dual Media Source support.
-pub struct BridgeSession {
+pub struct ServerSession {
     machine: Option<Box<dyn NativeMachine>>,
     active_system: Option<SystemId>,
     framebuffer: OwnedFramebuffer,
@@ -527,7 +74,7 @@ pub struct BridgeSession {
     rewind: RewindBuffer,
     rewind_cap_mb: u32,
     cheats: CheatTable,
-    media_manager: BridgeMediaManager,
+    media_manager: ServerMediaManager,
     remote_transport: Option<Arc<dyn RemoteBlockTransport>>,
     jit_backend: JitBackendKind,
     audio_format: AudioSampleFormat,
@@ -537,19 +84,13 @@ pub struct BridgeSession {
     last_video_codec: VideoCodec,
 }
 
-impl BridgeSession {
-    /// Creates a new bridge session with a headless host `wgpu` renderer and high-RAM Rewind ring.
-    pub fn new(config: BridgeSessionConfig) -> Self {
+impl ServerSession {
+    /// Creates a new server session with a headless host `wgpu` renderer and high-RAM Rewind ring.
+    pub fn new(config: ServerSessionConfig) -> Self {
         let cap_mb = config
             .rewind_cap_mb
             .clamp(MIN_REWIND_CAP_MB, MAX_REWIND_CAP_MB);
-        let jit_backend = if config.prefer_cranelift
-            && wasmulator_jit_native::is_native_jit_supported()
-        {
-            JitBackendKind::Cranelift
-        } else {
-            JitBackendKind::IrInterpreter
-        };
+        let jit_backend = resolve_jit_backend(config.prefer_cranelift);
         let rewind_cfg = RewindConfig {
             enabled: true,
             stride: 1,
@@ -626,10 +167,10 @@ impl BridgeSession {
     pub fn step_input_packet(
         &mut self,
         input_pkt: InputPacket,
-    ) -> Result<Vec<BridgeMessage>, BridgeError> {
+    ) -> Result<Vec<ServerMessage>, ServerError> {
         self.last_input = input_pkt.frame;
         let machine = self.machine.as_mut().ok_or_else(|| {
-            BridgeError::Session(String::from("no system loaded; send load_system first"))
+            ServerError::Session(String::from("no system loaded; send load_system first"))
         })?;
 
         self.framebuffer.begin_frame();
@@ -678,7 +219,7 @@ impl BridgeSession {
                         .encode_rgba(frame_seq, 0, r3d.width, r3d.height, &r3d.rgba)?;
                     total_encode_ms += enc.encode_ms;
                     primary_codec = enc.packet.header.codec;
-                    messages.push(BridgeMessage::VideoPacket(enc.packet));
+                    messages.push(ServerMessage::VideoPacket(enc.packet));
                     continue;
                 }
             }
@@ -707,7 +248,7 @@ impl BridgeSession {
                         if display_id == 0 {
                             primary_codec = enc.packet.header.codec;
                         }
-                        messages.push(BridgeMessage::VideoPacket(enc.packet));
+                        messages.push(ServerMessage::VideoPacket(enc.packet));
                     }
                 }
             }
@@ -727,7 +268,7 @@ impl BridgeSession {
                 self.audio_sink.samples(),
             ),
         };
-        messages.push(BridgeMessage::AudioPacket(audio_pkt));
+        messages.push(ServerMessage::AudioPacket(audio_pkt));
 
         // Emit exact 48-byte FrameMeta telemetry & 4P rumble packet.
         let rw_stats = self.rewind.stats();
@@ -744,7 +285,7 @@ impl BridgeSession {
             core_ms,
             gpu_ms: total_gpu_ms,
             encode_ms: total_encode_ms,
-            jit_mode: self.jit_backend.to_frame_meta_jit_mode(),
+            jit_mode: JitMode::from_backend(self.jit_backend),
             video_tier: primary_codec,
             gpu_backend: self.renderer.backend_kind(),
             flags,
@@ -753,7 +294,7 @@ impl BridgeSession {
             rewind_frames: rw_stats.total_frames_rewindable as u32,
             cycles_executed: stats.cycles_executed,
         };
-        messages.push(BridgeMessage::FrameMeta(meta));
+        messages.push(ServerMessage::FrameMeta(meta));
 
         Ok(messages)
     }
@@ -762,7 +303,7 @@ impl BridgeSession {
     pub fn handle_control_req(
         &mut self,
         req: &ControlReqPayload,
-    ) -> (ControlRespPayload, Vec<BridgeMessage>) {
+    ) -> (ControlRespPayload, Vec<ServerMessage>) {
         let Some(op) = req.parsed_op() else {
             return (
                 ControlRespPayload::err(req.req_id, format!("unsupported control op '{}'", req.op)),
@@ -774,7 +315,7 @@ impl BridgeSession {
         let outcome = match op {
             ControlOp::Ping => Ok(serde_json::json!({
                 "pong": true,
-                "protocolVersion": BRIDGE_PROTOCOL_VERSION,
+                "protocolVersion": LOCAL_SERVER_PROTOCOL_VERSION,
                 "activeSystem": self.active_system.map(SystemId::as_str),
             })),
             ControlOp::ListLibrary => self.op_list_library(),
@@ -806,7 +347,7 @@ impl BridgeSession {
         }
     }
 
-    fn op_list_library(&self) -> Result<serde_json::Value, BridgeError> {
+    fn op_list_library(&self) -> Result<serde_json::Value, ServerError> {
         let items = self.media_manager.list_library()?;
         Ok(serde_json::json!({
             "hasLocalLibrary": self.media_manager.has_local_library(),
@@ -814,11 +355,13 @@ impl BridgeSession {
         }))
     }
 
-    fn op_load_system(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, BridgeError> {
+    fn op_load_system(
+        &mut self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServerError> {
         let load: LoadSystemParams = serde_json::from_value(params.clone())?;
-        let system = SystemId::from_slug(&load.system).ok_or_else(|| {
-            BridgeError::Session(format!("unknown system '{}'", load.system))
-        })?;
+        let system = SystemId::from_slug(&load.system)
+            .ok_or_else(|| ServerError::Session(format!("unknown system '{}'", load.system)))?;
 
         self.flush_persistent();
 
@@ -832,15 +375,15 @@ impl BridgeSession {
         } else if let Some(ref b64) = load.rom_base64 {
             let bytes = BASE64_STD
                 .decode(b64.trim())
-                .map_err(|e| BridgeError::Protocol(format!("invalid romBase64: {e}")))?;
+                .map_err(|e| ServerError::Protocol(format!("invalid romBase64: {e}")))?;
             if bytes.len() as u64 > DRAG_INLINE_THRESHOLD_BYTES {
-                return Err(BridgeError::Session(String::from(
+                return Err(ServerError::Session(String::from(
                     "inline ROM exceeds 64 MiB limit; use remote-chunks mode",
                 )));
             }
             machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
         } else if load.synthetic_smoke {
-            self.mount_synthetic_smoke(machine.as_mut(), system)?;
+            mount_synthetic_smoke(machine.as_mut(), system)?;
         }
 
         // Attach jailed save slot if requested and `--saves-dir` is configured.
@@ -881,7 +424,7 @@ impl BridgeSession {
         machine: &mut dyn NativeMachine,
         system: SystemId,
         rel_path: &str,
-    ) -> Result<(), BridgeError> {
+    ) -> Result<(), ServerError> {
         let (canonical, storage) = self.media_manager.open_jailed_rom(rel_path)?;
         let ext = canonical
             .extension()
@@ -889,90 +432,26 @@ impl BridgeSession {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        #[cfg(feature = "sys-psx")]
-        if system == SystemId::Psx && ext == "cue" {
+        if ext == "cue" {
             let cue_text = std::fs::read_to_string(&canonical)?;
-            let sheet = wasmulator_cdrom_drive::parse_cue(&cue_text).map_err(|e| {
-                BridgeError::Session(format!("invalid PSX .cue '{rel_path}': {e}"))
-            })?;
-            let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-            for cf in &sheet.files {
-                files.push(
-                    self.media_manager
-                        .open_jailed_cue_track(&canonical, &cf.filename)?,
-                );
-            }
-            if let Some(psx) = machine.as_any_mut().downcast_mut::<PsxMachine>() {
-                psx.mount_cue_disc(&cue_text, files)?;
+            if mount_cue_disc(machine, system, &cue_text, |track_filename| {
+                self.media_manager
+                    .open_jailed_cue_track(&canonical, track_filename)
+            })? {
                 return Ok(());
             }
         }
 
-        #[cfg(feature = "sys-pce")]
-        if system == SystemId::Pce && ext == "cue" {
-            let cue_text = std::fs::read_to_string(&canonical)?;
-            let sheet = wasmulator_cdrom_drive::parse_cue(&cue_text).map_err(|e| {
-                BridgeError::Session(format!("invalid PCE .cue '{rel_path}': {e}"))
-            })?;
-            let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-            for cf in &sheet.files {
-                files.push(
-                    self.media_manager
-                        .open_jailed_cue_track(&canonical, &cf.filename)?,
-                );
-            }
-            if let Some(pce) = machine.as_any_mut().downcast_mut::<PceMachine>() {
-                pce.mount_cue_disc(&cue_text, files)?;
-                return Ok(());
-            }
-        }
-
-        let _ = ext;
         let slot_id = resolve_media_slot_for_path(system, &canonical);
         machine.mount_media(slot_id, storage)?;
         Ok(())
     }
 
-    fn mount_synthetic_smoke(
-        &self,
-        machine: &mut dyn NativeMachine,
-        system: SystemId,
-    ) -> Result<(), BridgeError> {
-        match system {
-            SystemId::Nes => {
-                let rom = build_synthetic_nes_rom();
-                machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
-            }
-            #[cfg(feature = "sys-nds")]
-            SystemId::Nds => {
-                let rom = build_synthetic_nds_rom();
-                machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
-            }
-            #[cfg(feature = "sys-psp")]
-            SystemId::Psp => {
-                let elf = wasmulator_psp::build_synthetic_smoke_elf();
-                machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(elf)))?;
-            }
-            #[cfg(feature = "sys-md")]
-            SystemId::Md => {
-                let rom = wasmulator_md::build_synthetic_smoke_rom();
-                machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
-            }
-            #[cfg(feature = "sys-sms")]
-            SystemId::Sms => {
-                let rom = wasmulator_sms::build_synthetic_sms_smoke_rom();
-                machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn op_reset(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, BridgeError> {
+    fn op_reset(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, ServerError> {
         let machine = self
             .machine
             .as_mut()
-            .ok_or_else(|| BridgeError::Session(String::from("no system loaded")))?;
+            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
         let kind_str = params
             .get("kind")
             .and_then(|v| v.as_str())
@@ -991,7 +470,7 @@ impl BridgeSession {
     fn op_set_config(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<serde_json::Value, BridgeError> {
+    ) -> Result<serde_json::Value, ServerError> {
         let mut shader_result = None;
         if let Some(custom_json) = params
             .get("customShaderJson")
@@ -1000,9 +479,8 @@ impl BridgeSession {
         {
             shader_result = Some(self.renderer.set_custom_shader_json(custom_json));
         } else if let Some(shader_slug) = params.get("shader").and_then(|v| v.as_str()) {
-            let shader = BuiltInPostShader::from_slug(shader_slug).ok_or_else(|| {
-                BridgeError::Config(format!("unknown shader '{shader_slug}'"))
-            })?;
+            let shader = BuiltInPostShader::from_slug(shader_slug)
+                .ok_or_else(|| ServerError::Config(format!("unknown shader '{shader_slug}'")))?;
             let custom_params = params
                 .get("shaderParams")
                 .or_else(|| params.get("shader_params"))
@@ -1044,7 +522,7 @@ impl BridgeSession {
                 "f32" => self.audio_format = AudioSampleFormat::F32Le,
                 "i16" => self.audio_format = AudioSampleFormat::I16Le,
                 other => {
-                    return Err(BridgeError::Config(format!(
+                    return Err(ServerError::Config(format!(
                         "unsupported audioFormat '{other}' (expected 'f32' or 'i16')"
                     )));
                 }
@@ -1095,11 +573,11 @@ impl BridgeSession {
     fn op_save_state(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<serde_json::Value, BridgeError> {
+    ) -> Result<serde_json::Value, ServerError> {
         let machine = self
             .machine
             .as_ref()
-            .ok_or_else(|| BridgeError::Session(String::from("no system loaded")))?;
+            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
         let compress = params
             .get("compress")
             .and_then(|v| v.as_bool())
@@ -1109,7 +587,13 @@ impl BridgeSession {
         let mut saved_path = None;
         if let Some(rel_path) = params.get("path").and_then(|v| v.as_str()) {
             let written = self.media_manager.write_jailed_savestate(rel_path, &wmlt)?;
-            saved_path = Some(written.file_name().and_then(|s| s.to_str()).unwrap_or(rel_path).to_string());
+            saved_path = Some(
+                written
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(rel_path)
+                    .to_string(),
+            );
         }
 
         Ok(serde_json::json!({
@@ -1123,11 +607,11 @@ impl BridgeSession {
     fn op_load_state(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<serde_json::Value, BridgeError> {
+    ) -> Result<serde_json::Value, ServerError> {
         let machine = self
             .machine
             .as_mut()
-            .ok_or_else(|| BridgeError::Session(String::from("no system loaded")))?;
+            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
         let bytes = if let Some(b64) = params
             .get("wmltBase64")
             .or_else(|| params.get("wmlt_base64"))
@@ -1137,11 +621,11 @@ impl BridgeSession {
         {
             BASE64_STD
                 .decode(b64.trim())
-                .map_err(|e| BridgeError::Protocol(format!("invalid savestate base64: {e}")))?
+                .map_err(|e| ServerError::Protocol(format!("invalid savestate base64: {e}")))?
         } else if let Some(rel_path) = params.get("path").and_then(|v| v.as_str()) {
             self.media_manager.read_jailed_savestate(rel_path)?
         } else {
-            return Err(BridgeError::Session(String::from(
+            return Err(ServerError::Session(String::from(
                 "load_state requires 'wmltBase64', 'dataBase64', or jailed 'path'",
             )));
         };
@@ -1169,11 +653,11 @@ impl BridgeSession {
     fn op_sync_cheats(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<serde_json::Value, BridgeError> {
+    ) -> Result<serde_json::Value, ServerError> {
         let machine = self
             .machine
             .as_mut()
-            .ok_or_else(|| BridgeError::Session(String::from("no system loaded")))?;
+            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
         self.cheats.clear();
 
         if let Some(entries_val) = params.get("entries") {
@@ -1290,8 +774,8 @@ impl BridgeSession {
     fn op_rewind(
         &mut self,
         params: &serde_json::Value,
-        extra: &mut Vec<BridgeMessage>,
-    ) -> Result<serde_json::Value, BridgeError> {
+        extra: &mut Vec<ServerMessage>,
+    ) -> Result<serde_json::Value, ServerError> {
         let action = params
             .get("action")
             .and_then(|v| v.as_str())
@@ -1348,7 +832,7 @@ impl BridgeSession {
                 let machine = self
                     .machine
                     .as_mut()
-                    .ok_or_else(|| BridgeError::Session(String::from("no system loaded")))?;
+                    .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
                 self.framebuffer.begin_frame();
                 let reached_frame =
                     self.rewind
@@ -1377,7 +861,7 @@ impl BridgeSession {
                                     rendered.height,
                                     &rendered.rgba,
                                 )?;
-                                extra.push(BridgeMessage::VideoPacket(enc.packet));
+                                extra.push(ServerMessage::VideoPacket(enc.packet));
                             }
                         }
                     }
@@ -1390,7 +874,7 @@ impl BridgeSession {
                     "memoryUsageBytes": st.memory_usage_bytes,
                 }))
             }
-            other => Err(BridgeError::Session(format!(
+            other => Err(ServerError::Session(format!(
                 "unknown rewind_op action '{other}'"
             ))),
         }
@@ -1399,13 +883,13 @@ impl BridgeSession {
     fn op_debug_rpc(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<serde_json::Value, BridgeError> {
+    ) -> Result<serde_json::Value, ServerError> {
         let machine = self
             .machine
             .as_mut()
-            .ok_or_else(|| BridgeError::Session(String::from("no system loaded")))?;
+            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
         let inspector = machine.inspector().ok_or_else(|| {
-            BridgeError::Session(String::from("active system does not expose DebugInspector"))
+            ServerError::Session(String::from("active system does not expose DebugInspector"))
         })?;
         let method = params
             .get("method")
@@ -1456,7 +940,11 @@ impl BridgeSession {
             "set_breakpoint" => {
                 let cpu_id = params.get("cpuId").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
                 let addr = params.get("addr").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let kind = match params.get("kind").and_then(|v| v.as_str()).unwrap_or("execute") {
+                let kind = match params
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("execute")
+                {
                     "read" => BreakpointKind::Read,
                     "write" => BreakpointKind::Write,
                     "read_write" => BreakpointKind::ReadWrite,
@@ -1471,7 +959,7 @@ impl BridgeSession {
                 Ok(serde_json::json!({ "cleared": id }))
             }
             "video_state" => Ok(serde_json::to_value(inspector.inspect_video_state())?),
-            other => Err(BridgeError::Session(format!(
+            other => Err(ServerError::Session(format!(
                 "unknown debug_rpc method '{other}'"
             ))),
         }
@@ -1480,11 +968,11 @@ impl BridgeSession {
     fn op_mount_firmware(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<serde_json::Value, BridgeError> {
+    ) -> Result<serde_json::Value, ServerError> {
         let machine = self
             .machine
             .as_mut()
-            .ok_or_else(|| BridgeError::Session(String::from("no system loaded")))?;
+            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
         let slot_id = params
             .get("slotId")
             .or_else(|| params.get("slot_id"))
@@ -1492,7 +980,7 @@ impl BridgeSession {
             .or_else(|| params.get("slot_key"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                BridgeError::Session(String::from(
+                ServerError::Session(String::from(
                     "mount_firmware requires 'slotId' or 'slotKey'",
                 ))
             })?;
@@ -1504,11 +992,11 @@ impl BridgeSession {
         {
             BASE64_STD
                 .decode(b64.trim())
-                .map_err(|e| BridgeError::Protocol(format!("invalid firmware dataBase64: {e}")))?
+                .map_err(|e| ServerError::Protocol(format!("invalid firmware dataBase64: {e}")))?
         } else if let Some(rel_path) = params.get("path").and_then(|v| v.as_str()) {
             self.media_manager.read_jailed_firmware(rel_path)?
         } else {
-            return Err(BridgeError::Session(String::from(
+            return Err(ServerError::Session(String::from(
                 "mount_firmware requires 'dataBase64' or jailed 'path'",
             )));
         };
@@ -1525,13 +1013,13 @@ impl BridgeSession {
     fn op_set_video_mode(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<serde_json::Value, BridgeError> {
+    ) -> Result<serde_json::Value, ServerError> {
         let raw_mode = params
             .get("mode")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| BridgeError::Config(String::from("set_video_mode requires 'mode'")))?;
+            .ok_or_else(|| ServerError::Config(String::from("set_video_mode requires 'mode'")))?;
         let pref = VideoModePreference::from_slug(raw_mode).ok_or_else(|| {
-            BridgeError::Config(format!(
+            ServerError::Config(format!(
                 "invalid video mode '{raw_mode}' (expected auto, force-lossless, prefer-h264, prefer-av1)"
             ))
         })?;
@@ -1545,12 +1033,11 @@ impl BridgeSession {
     fn op_mount_drag_media(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<serde_json::Value, BridgeError> {
+    ) -> Result<serde_json::Value, ServerError> {
         // Optional auto-create system if `system` is passed and no machine is active yet.
         if let Some(sys_slug) = params.get("system").and_then(|v| v.as_str()) {
-            let sys = SystemId::from_slug(sys_slug).ok_or_else(|| {
-                BridgeError::Session(format!("unknown system '{sys_slug}'"))
-            })?;
+            let sys = SystemId::from_slug(sys_slug)
+                .ok_or_else(|| ServerError::Session(format!("unknown system '{sys_slug}'")))?;
             if self.active_system != Some(sys) || self.machine.is_none() {
                 let load = LoadSystemParams {
                     system: sys.as_str().to_string(),
@@ -1576,7 +1063,7 @@ impl BridgeSession {
         let machine = self
             .machine
             .as_mut()
-            .ok_or_else(|| BridgeError::Session(String::from("no system loaded")))?;
+            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
         let slot_id = params
             .get("slotId")
             .or_else(|| params.get("slot_id"))
@@ -1594,15 +1081,15 @@ impl BridgeSession {
                     .or_else(|| params.get("data_base64"))
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
-                        BridgeError::Session(String::from(
+                        ServerError::Session(String::from(
                             "mount_drag_media inline mode requires 'dataBase64'",
                         ))
                     })?;
                 let bytes = BASE64_STD
                     .decode(b64.trim())
-                    .map_err(|e| BridgeError::Protocol(format!("invalid dataBase64: {e}")))?;
+                    .map_err(|e| ServerError::Protocol(format!("invalid dataBase64: {e}")))?;
                 if bytes.len() as u64 > DRAG_INLINE_THRESHOLD_BYTES {
-                    return Err(BridgeError::Session(String::from(
+                    return Err(ServerError::Session(String::from(
                         "inline drag media exceeds 64 MiB limit; switch to remote-chunks mode",
                     )));
                 }
@@ -1622,12 +1109,12 @@ impl BridgeSession {
                     .or_else(|| params.get("size_bytes"))
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| {
-                        BridgeError::Session(String::from(
+                        ServerError::Session(String::from(
                             "mount_drag_media remote-chunks mode requires 'sizeBytes'",
                         ))
                     })?;
                 let transport = self.remote_transport.clone().ok_or_else(|| {
-                    BridgeError::Session(String::from(
+                    ServerError::Session(String::from(
                         "remote chunk transport not attached to session",
                     ))
                 })?;
@@ -1635,7 +1122,7 @@ impl BridgeSession {
                     slot_id,
                     size_bytes,
                     transport,
-                    DEFAULT_BRIDGE_LRU_BLOCKS,
+                    DEFAULT_SERVER_LRU_BLOCKS,
                 );
                 machine.mount_media(slot_id, Box::new(lru))?;
                 self.encoder.reset_all_displays();
@@ -1646,7 +1133,7 @@ impl BridgeSession {
                     "sizeBytes": size_bytes,
                 }))
             }
-            other => Err(BridgeError::Session(format!(
+            other => Err(ServerError::Session(format!(
                 "unknown mount_drag_media mode '{other}'"
             ))),
         }
@@ -1655,11 +1142,11 @@ impl BridgeSession {
     fn op_eject_media(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<serde_json::Value, BridgeError> {
+    ) -> Result<serde_json::Value, ServerError> {
         let machine = self
             .machine
             .as_mut()
-            .ok_or_else(|| BridgeError::Session(String::from("no system loaded")))?;
+            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
         let slot_id = params
             .get("slotId")
             .or_else(|| params.get("slot_id"))
@@ -1673,29 +1160,21 @@ impl BridgeSession {
     }
 }
 
-fn allocate_framebuffer_for_descriptor(
-    desc: &wasmulator_core_api::SystemDescriptor,
-) -> OwnedFramebuffer {
-    let d0 = desc
-        .displays
-        .first()
-        .map(|d| (d.max_width.max(1), d.max_height.max(1)))
-        .unwrap_or((320, 240));
-    if let Some(d1) = desc.displays.get(1) {
-        OwnedFramebuffer::new_dual(d0, (d1.max_width.max(1), d1.max_height.max(1)))
-    } else {
-        OwnedFramebuffer::new_single(d0.0, d0.1)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wasmulator_native_engine::{
+        available_systems, build_synthetic_nes_rom, create_native_machine, inspect_native_jit_stats,
+    };
 
     #[test]
     fn native_factory_instantiates_all_14_systems() {
         let systems = available_systems();
-        assert_eq!(systems.len(), 14, "all-systems default feature must compile all 14 systems");
+        assert_eq!(
+            systems.len(),
+            14,
+            "all-systems default feature must compile all 14 systems"
+        );
         for sys in systems {
             let params = LoadSystemParams {
                 system: sys.as_str().to_string(),
@@ -1709,7 +1188,7 @@ mod tests {
 
     #[test]
     fn session_runs_nes_nds_and_psp_with_savestate_and_rewind() {
-        let mut session = BridgeSession::new(BridgeSessionConfig::default());
+        let mut session = ServerSession::new(ServerSessionConfig::default());
 
         // 1. NES synthetic boot + step + save_state + load_state + rewind_op
         let (resp, _) = session.handle_control_req(&ControlReqPayload::new(
@@ -1732,18 +1211,18 @@ mod tests {
                 .unwrap();
             for m in msgs {
                 match m {
-                    BridgeMessage::VideoPacket(v) => {
+                    ServerMessage::VideoPacket(v) => {
                         assert_eq!(v.header.display_id, 0);
                         assert_eq!(v.header.width, 256);
                         assert_eq!(v.header.height, 240);
                         video_seen += 1;
                     }
-                    BridgeMessage::AudioPacket(a) => {
+                    ServerMessage::AudioPacket(a) => {
                         assert_eq!(a.sample_rate, 48_000);
                         assert_eq!(a.channels, 2);
                         audio_seen += 1;
                     }
-                    BridgeMessage::FrameMeta(fm) => {
+                    ServerMessage::FrameMeta(fm) => {
                         assert!(fm.rewind_cap_kib >= 64 * 1024);
                         meta_seen += 1;
                     }
@@ -1801,7 +1280,7 @@ mod tests {
             let display_ids: Vec<u8> = msgs
                 .iter()
                 .filter_map(|m| match m {
-                    BridgeMessage::VideoPacket(v) => Some(v.header.display_id),
+                    ServerMessage::VideoPacket(v) => Some(v.header.display_id),
                     _ => None,
                 })
                 .collect();
@@ -1827,15 +1306,15 @@ mod tests {
                 .unwrap();
             assert!(msgs
                 .iter()
-                .any(|m| matches!(m, BridgeMessage::VideoPacket(_))));
+                .any(|m| matches!(m, ServerMessage::VideoPacket(_))));
             assert!(msgs
                 .iter()
-                .any(|m| matches!(m, BridgeMessage::FrameMeta(_))));
+                .any(|m| matches!(m, ServerMessage::FrameMeta(_))));
         }
     }
 
     #[test]
-    fn web_shaped_control_rpc_payloads_match_local_bridge_core() {
+    fn web_shaped_control_rpc_payloads_match_local_server_core() {
         let tmp = std::env::temp_dir().join(format!(
             "wasmulator_web_rpc_{}_{}",
             std::process::id(),
@@ -1845,8 +1324,8 @@ mod tests {
         let rom_bytes = build_synthetic_nes_rom();
         std::fs::write(tmp.join("web_test.nes"), &rom_bytes).unwrap();
 
-        let media = BridgeMediaManager::from_paths(Some(&tmp), None, None).unwrap();
-        let mut session = BridgeSession::new(BridgeSessionConfig {
+        let media = ServerMediaManager::from_paths(Some(&tmp), None, None).unwrap();
+        let mut session = ServerSession::new(ServerSessionConfig {
             media_manager: media,
             ..Default::default()
         });
@@ -1981,10 +1460,8 @@ mod tests {
     #[cfg(feature = "sys-psp")]
     #[test]
     fn psp_session_wires_live_cranelift_native_jit_and_respects_disable_flag() {
-        use crate::protocol::JitMode;
-
         // 1. Default (`prefer_cranelift: true`): activates live Stage 2B Cranelift JIT on supported hosts.
-        let mut jit_session = BridgeSession::new(BridgeSessionConfig {
+        let mut jit_session = ServerSession::new(ServerSessionConfig {
             prefer_cranelift: true,
             ..Default::default()
         });
@@ -1995,7 +1472,7 @@ mod tests {
         ));
         assert!(resp.ok, "PSP load failed: {:?}", resp.error);
 
-        let supported = wasmulator_jit_native::is_native_jit_supported();
+        let supported = native_jit_supported();
         let expected_jit_mode = if supported {
             JitMode::Cranelift
         } else {
@@ -2010,18 +1487,13 @@ mod tests {
             }
         );
 
-        {
-            let psp = jit_session
-                .machine
-                .as_ref()
-                .expect("PSP machine loaded")
-                .as_any()
-                .downcast_ref::<PspMachine>()
-                .expect("downcast to PspMachine");
-            assert_eq!(psp.native_jit_enabled(), supported);
-            if supported {
-                assert!(psp.native_jit().is_native_active());
-            }
+        let stats_before = inspect_native_jit_stats(
+            jit_session.machine.as_deref().expect("PSP machine loaded"),
+        )
+        .expect("PSP exposes native JIT stats");
+        assert_eq!(stats_before.enabled, supported);
+        if supported {
+            assert!(stats_before.active);
         }
 
         // Step 32 frames so hot loops exceed DEFAULT_HOT_THRESHOLD=16 and execute native Cranelift code.
@@ -2035,7 +1507,7 @@ mod tests {
                 })
                 .unwrap();
             for m in msgs {
-                if let BridgeMessage::FrameMeta(fm) = m {
+                if let ServerMessage::FrameMeta(fm) = m {
                     last_jit_mode = Some(fm.jit_mode);
                 }
             }
@@ -2043,26 +1515,23 @@ mod tests {
         assert_eq!(last_jit_mode, Some(expected_jit_mode));
 
         if supported {
-            let psp = jit_session
-                .machine
-                .as_ref()
-                .unwrap()
-                .as_any()
-                .downcast_ref::<PspMachine>()
-                .unwrap();
+            let stats_after = inspect_native_jit_stats(
+                jit_session.machine.as_deref().expect("PSP machine loaded"),
+            )
+            .expect("PSP exposes native JIT stats");
             assert!(
-                psp.native_jit().compilations() >= 1,
-                "expected BridgeSession PSP Cranelift JIT to compile >= 1 hot block"
+                stats_after.compilations >= 1,
+                "expected ServerSession PSP Cranelift JIT to compile >= 1 hot block"
             );
             assert!(
-                psp.native_jit().jit_hits() >= 10,
-                "expected BridgeSession PSP Cranelift JIT hits >= 10, got {}",
-                psp.native_jit().jit_hits()
+                stats_after.jit_hits >= 10,
+                "expected ServerSession PSP Cranelift JIT hits >= 10, got {}",
+                stats_after.jit_hits
             );
         }
 
         // 2. Explicitly disabled (`prefer_cranelift: false`): forces Stage 1 IR interpreter.
-        let mut ir_session = BridgeSession::new(BridgeSessionConfig {
+        let mut ir_session = ServerSession::new(ServerSessionConfig {
             prefer_cranelift: false,
             ..Default::default()
         });
@@ -2073,16 +1542,12 @@ mod tests {
             serde_json::json!({ "system": "psp", "syntheticSmoke": true }),
         ));
         assert!(resp2.ok, "PSP IR load failed: {:?}", resp2.error);
-        {
-            let psp = ir_session
-                .machine
-                .as_ref()
-                .unwrap()
-                .as_any()
-                .downcast_ref::<PspMachine>()
-                .unwrap();
-            assert!(!psp.native_jit_enabled());
-        }
+        let ir_stats = inspect_native_jit_stats(
+            ir_session.machine.as_deref().expect("PSP machine loaded"),
+        )
+        .expect("PSP exposes native JIT stats");
+        assert!(!ir_stats.enabled);
+
         let msgs = ir_session
             .step_input_packet(InputPacket {
                 input_seq: 1,
@@ -2093,7 +1558,7 @@ mod tests {
         let fm = msgs
             .iter()
             .find_map(|m| match m {
-                BridgeMessage::FrameMeta(fm) => Some(*fm),
+                ServerMessage::FrameMeta(fm) => Some(*fm),
                 _ => None,
             })
             .expect("expected FrameMeta");

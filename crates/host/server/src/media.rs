@@ -1,26 +1,28 @@
 // SPDX-License-Identifier: MIT
-//! Dual Media Source & Jailed Native Persistence for the Local Native Bridge:
-//! 1. [`HostFileBlockStorage`]: 0-copy `std::fs::File` `BlockStorage` wrapped in a 64 KiB
-//!    [`LruBlockCache`] (64 MiB default) for jailed `--roms-dir` local libraries (instant boot on
-//!    multi-GiB optical images with zero full-file copies).
-//! 2. [`GrowableHostSaveStorage`]: Lazy-create persistent save storage inside jailed `--saves-dir`.
-//! 3. [`RemoteChunkBlockStorage`]: Synchronous `BlockStorage` for browser drag-and-drop files
+//! Dual Media Source & Jailed Native Persistence for the Local Native Server:
+//! 1. Jailed `--roms-dir`, `--saves-dir`, and `--firmware-dir` access via [`ServerMediaManager`],
+//!    backed by [`wasmulator_native_engine::HostFileBlockStorage`] + 64 KiB LRU caching and
+//!    [`wasmulator_native_engine::GrowableHostSaveStorage`].
+//! 2. [`RemoteChunkBlockStorage`]: Synchronous [`BlockStorage`] for browser drag-and-drop files
 //!    `> 64 MiB` that issues `BlockReadReq` (`0x40`) over the WebSocket transport, awaits
 //!    `BlockReadResp` (`0x41`), and caches in 64 KiB LRU blocks.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::{BlockStorage, StorageError, SystemId};
+use wasmulator_core_api::{BlockStorage, StorageError};
+use wasmulator_native_engine::{
+    infer_system_from_extension, open_host_file_lru, GrowableHostSaveStorage,
+    DEFAULT_HOST_LRU_BLOCKS,
+};
 use wasmulator_runtime::{LruBlockCache, LRU_BLOCK_SIZE};
 
-use crate::error::BridgeError;
+use crate::error::ServerError;
 use crate::protocol::{BlockReadReq, BlockReadResp, BlockReadStatus};
 use crate::security::JailedDir;
 
@@ -28,253 +30,20 @@ use crate::security::JailedDir;
 /// 64 KiB remote chunks (`BlockReadReq` / `BlockReadResp`).
 pub const DRAG_INLINE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Default native bridge LRU cache block count (`1024 × 64 KiB = 64 MiB`).
-pub const DEFAULT_BRIDGE_LRU_BLOCKS: usize = 1024;
+/// Default local server LRU cache block count (`1024 × 64 KiB = 64 MiB`).
+pub const DEFAULT_SERVER_LRU_BLOCKS: usize = DEFAULT_HOST_LRU_BLOCKS;
 
 /// Default timeout waiting for browser `BlockReadResp` chunk replies.
 pub const DEFAULT_REMOTE_BLOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 0-copy synchronous random-access [`BlockStorage`] backed directly by `std::fs::File`.
-pub struct HostFileBlockStorage {
-    file: File,
-    len: u64,
-    writable: bool,
-    dirty: bool,
-}
-
-impl HostFileBlockStorage {
-    pub fn open_read_only(path: &Path) -> Result<Self, BridgeError> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Self {
-            file,
-            len,
-            writable: false,
-            dirty: false,
-        })
-    }
-
-    pub fn open_read_write(path: &Path) -> Result<Self, BridgeError> {
-        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Self {
-            file,
-            len,
-            writable: true,
-            dirty: false,
-        })
-    }
-}
-
-impl BlockStorage for HostFileBlockStorage {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn is_writable(&self) -> bool {
-        self.writable
-    }
-
-    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, StorageError> {
-        if offset > self.len {
-            return Err(StorageError::OutOfBounds {
-                offset,
-                len: out.len(),
-                capacity: self.len,
-            });
-        }
-        let avail = (self.len - offset) as usize;
-        let to_read = out.len().min(avail);
-        if to_read == 0 {
-            return Ok(0);
-        }
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        self.file
-            .read(&mut out[..to_read])
-            .map_err(|e| StorageError::Io(e.to_string()))
-    }
-
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, StorageError> {
-        if !self.writable {
-            return Err(StorageError::ReadOnly);
-        }
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or(StorageError::OutOfBounds {
-                offset,
-                len: data.len(),
-                capacity: self.len,
-            })?;
-        if end > self.len {
-            return Err(StorageError::OutOfBounds {
-                offset,
-                len: data.len(),
-                capacity: self.len,
-            });
-        }
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        let n = self
-            .file
-            .write(data)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        if n > 0 {
-            self.dirty = true;
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> Result<(), StorageError> {
-        self.file
-            .flush()
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        self.dirty = false;
-        Ok(())
-    }
-
-    fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-}
-
-/// Opens a 0-copy [`HostFileBlockStorage`] wrapped in a 64 KiB [`LruBlockCache`].
-pub fn open_host_file_lru(
-    path: &Path,
-    cache_blocks: usize,
-) -> Result<LruBlockCache<HostFileBlockStorage>, BridgeError> {
-    let storage = HostFileBlockStorage::open_read_only(path)?;
-    Ok(LruBlockCache::with_block_size(
-        storage,
-        LRU_BLOCK_SIZE,
-        cache_blocks.max(16),
-    ))
-}
-
-/// Lazy-create growable file-backed [`BlockStorage`] for jailed battery SRAM / Memory Cards.
-pub struct GrowableHostSaveStorage {
-    path: PathBuf,
-    file: Option<File>,
-    len: u64,
-    dirty: bool,
-}
-
-impl GrowableHostSaveStorage {
-    pub fn open_or_defer(path: PathBuf) -> Result<Self, BridgeError> {
-        if path.is_file() {
-            let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
-            let len = file.metadata()?.len();
-            Ok(Self {
-                path,
-                file: Some(file),
-                len,
-                dirty: false,
-            })
-        } else {
-            Ok(Self {
-                path,
-                file: None,
-                len: 0,
-                dirty: false,
-            })
-        }
-    }
-
-    fn ensure_open(&mut self) -> Result<&mut File, StorageError> {
-        if self.file.is_none() {
-            if let Some(parent) = self.path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
-                }
-            }
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&self.path)
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-            self.len = file
-                .metadata()
-                .map_err(|e| StorageError::Io(e.to_string()))?
-                .len();
-            self.file = Some(file);
-        }
-        Ok(self.file.as_mut().expect("file opened"))
-    }
-}
-
-impl BlockStorage for GrowableHostSaveStorage {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn is_writable(&self) -> bool {
-        true
-    }
-
-    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, StorageError> {
-        if offset > self.len {
-            return Err(StorageError::OutOfBounds {
-                offset,
-                len: out.len(),
-                capacity: self.len,
-            });
-        }
-        let avail = (self.len - offset) as usize;
-        let to_read = out.len().min(avail);
-        if to_read == 0 {
-            return Ok(0);
-        }
-        let Some(file) = self.file.as_mut() else {
-            return Ok(0);
-        };
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        file.read(&mut out[..to_read])
-            .map_err(|e| StorageError::Io(e.to_string()))
-    }
-
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, StorageError> {
-        let _ = offset
-            .checked_add(data.len() as u64)
-            .ok_or(StorageError::OutOfBounds {
-                offset,
-                len: data.len(),
-                capacity: self.len,
-            })?;
-        let file = self.ensure_open()?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        let n = file
-            .write(data)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        if n > 0 {
-            self.len = self.len.max(offset + n as u64);
-            self.dirty = true;
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> Result<(), StorageError> {
-        if let Some(file) = self.file.as_mut() {
-            file.flush().map_err(|e| StorageError::Io(e.to_string()))?;
-        }
-        self.dirty = false;
-        Ok(())
-    }
-
-    fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-}
-
 /// Abstract synchronous request/response transport used by [`RemoteChunkBlockStorage`] to fetch
 /// random-access blocks from the connected browser tab (`BlockReadReq` / `BlockReadResp`).
 pub trait RemoteBlockTransport: Send + Sync {
-    fn request_block(&self, req: BlockReadReq, timeout: Duration) -> Result<BlockReadResp, StorageError>;
+    fn request_block(
+        &self,
+        req: BlockReadReq,
+        timeout: Duration,
+    ) -> Result<BlockReadResp, StorageError>;
 }
 
 /// Thread-safe broker correlating outgoing `BlockReadReq` (`0x40`) packets sent over a WebSocket
@@ -470,72 +239,21 @@ pub struct LibraryEntry {
     pub inferred_system: Option<String>,
 }
 
-/// Infers the most likely [`SystemId`] slug from a media file extension.
-pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
-    match ext.trim().to_ascii_lowercase().as_str() {
-        "nes" | "unf" | "fds" => Some(SystemId::Nes),
-        "mx1" | "mx2" | "rom" | "cas" => Some(SystemId::Msx),
-        "sfc" | "smc" | "swc" | "fig" => Some(SystemId::Snes),
-        "nds" | "dsi" | "srl" => Some(SystemId::Nds),
-        "cso" | "pbp" | "prx" | "elf" => Some(SystemId::Psp),
-        "gba" => Some(SystemId::Gba),
-        "gb" | "gbc" => Some(SystemId::Gb),
-        "psexe" | "psx" | "m3u" => Some(SystemId::Psx),
-        "pce" | "sgx" => Some(SystemId::Pce),
-        "d88" | "d77" | "t88" | "cmt" => Some(SystemId::Pc88),
-        "md" | "gen" | "smd" | "68k" => Some(SystemId::Md),
-        "sms" | "gg" | "sg" => Some(SystemId::Sms),
-        "xdf" | "dim" | "hdf" | "hds" => Some(SystemId::X68k),
-        "fdi" | "d98" | "hdm" | "nfd" | "hdi" | "nhd" | "thd" => Some(SystemId::Pc98),
-        "iso" | "cue" | "chd" | "bin" => Some(SystemId::Psx),
-        _ => None,
-    }
-}
-
-/// Resolves the primary media slot ID for `(system, path)` matching `apps/cli/src/factory.rs`.
-pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match (system, ext.as_str()) {
-        (SystemId::Msx, "dsk") => 2,
-        (SystemId::Msx, "cas") => 4,
-        (SystemId::Snes, "srm" | "sav") => 1,
-        (SystemId::Nds, "sav" | "dsv") => 1,
-        (SystemId::Psp, "sav" | "img" | "ms0") => 1,
-        (SystemId::Gba, "sav" | "srm" | "eep" | "fla") => 1,
-        (SystemId::Gb, "sav" | "rtc") => 1,
-        (SystemId::Psx, "mcr" | "mcd" | "mc0") => 1,
-        (SystemId::Psx, "mc1") => 2,
-        (SystemId::Pce, "cue" | "bin" | "iso" | "chd") => 1,
-        (SystemId::Pce, "brm" | "sav") => 2,
-        (SystemId::Pc88, "t88" | "cmt") => 2,
-        (SystemId::Md, "srm" | "sav" | "eep") => 1,
-        (SystemId::Sms, "sav" | "srm" | "eep") => 1,
-        (SystemId::X68k, "hdf" | "hds") => 2,
-        (SystemId::Pc98, "hdi" | "nhd" | "thd") => 2,
-        (SystemId::Pc98, "cue" | "iso" | "chd") => 3,
-        _ => 0,
-    }
-}
-
-/// Manages jailed local ROM, save, and firmware directories for a bridge instance.
+/// Manages jailed local ROM, save, and firmware directories for a local server instance.
 #[derive(Clone, Debug, Default)]
-pub struct BridgeMediaManager {
+pub struct ServerMediaManager {
     pub roms_dir: Option<JailedDir>,
     pub saves_dir: Option<JailedDir>,
     pub firmware_dir: Option<JailedDir>,
     pub lru_cache_blocks: usize,
 }
 
-impl BridgeMediaManager {
+impl ServerMediaManager {
     pub fn from_paths(
         roms: Option<&Path>,
         saves: Option<&Path>,
         firmware: Option<&Path>,
-    ) -> Result<Self, BridgeError> {
+    ) -> Result<Self, ServerError> {
         let roms_dir = roms.map(JailedDir::new).transpose()?;
         let saves_dir = saves.map(JailedDir::create_or_open).transpose()?;
         let firmware_dir = firmware.map(JailedDir::new).transpose()?;
@@ -543,7 +261,7 @@ impl BridgeMediaManager {
             roms_dir,
             saves_dir,
             firmware_dir,
-            lru_cache_blocks: DEFAULT_BRIDGE_LRU_BLOCKS,
+            lru_cache_blocks: DEFAULT_SERVER_LRU_BLOCKS,
         })
     }
 
@@ -553,7 +271,7 @@ impl BridgeMediaManager {
     }
 
     /// Scans the jailed `--roms-dir` (up to 6 directories deep) and returns sorted library items.
-    pub fn list_library(&self) -> Result<Vec<LibraryEntry>, BridgeError> {
+    pub fn list_library(&self) -> Result<Vec<LibraryEntry>, ServerError> {
         let Some(ref jail) = self.roms_dir else {
             return Ok(Vec::new());
         };
@@ -566,7 +284,8 @@ impl BridgeMediaManager {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let inferred_system = infer_system_from_extension(&ext).map(|s| s.as_str().to_string());
+                let inferred_system =
+                    infer_system_from_extension(&ext).map(|s| s.as_str().to_string());
                 LibraryEntry {
                     path: f.rel_path,
                     name: f.name,
@@ -582,9 +301,9 @@ impl BridgeMediaManager {
     pub fn open_jailed_rom(
         &self,
         rel_path: &str,
-    ) -> Result<(PathBuf, Box<dyn BlockStorage>), BridgeError> {
+    ) -> Result<(PathBuf, Box<dyn BlockStorage>), ServerError> {
         let jail = self.roms_dir.as_ref().ok_or_else(|| {
-            BridgeError::Security(String::from("--roms-dir is not configured on this bridge"))
+            ServerError::Security(String::from("--roms-dir is not configured on this server"))
         })?;
         let canonical = jail.resolve_existing(rel_path)?;
         let lru = open_host_file_lru(&canonical, self.lru_cache_blocks)?;
@@ -596,19 +315,19 @@ impl BridgeMediaManager {
         &self,
         cue_canonical: &Path,
         track_filename: &str,
-    ) -> Result<Box<dyn BlockStorage>, BridgeError> {
+    ) -> Result<Box<dyn BlockStorage>, ServerError> {
         let jail = self.roms_dir.as_ref().ok_or_else(|| {
-            BridgeError::Security(String::from("--roms-dir is not configured on this bridge"))
+            ServerError::Security(String::from("--roms-dir is not configured on this server"))
         })?;
         let cue_parent = cue_canonical.parent().unwrap_or_else(|| jail.root());
         let rel_parent = cue_parent.strip_prefix(jail.root()).map_err(|_| {
-            BridgeError::Security(String::from("cue parent outside jailed --roms-dir"))
+            ServerError::Security(String::from("cue parent outside jailed --roms-dir"))
         })?;
         let leaf = Path::new(track_filename)
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| {
-                BridgeError::Security(format!("invalid .cue track filename '{track_filename}'"))
+                ServerError::Security(format!("invalid .cue track filename '{track_filename}'"))
             })?;
         let rel_str = if rel_parent.as_os_str().is_empty() {
             leaf.to_string()
@@ -621,19 +340,19 @@ impl BridgeMediaManager {
     }
 
     /// Opens or defers a jailed persistent save file inside `--saves-dir`.
-    pub fn open_jailed_save(&self, rel_path: &str) -> Result<Box<dyn BlockStorage>, BridgeError> {
+    pub fn open_jailed_save(&self, rel_path: &str) -> Result<Box<dyn BlockStorage>, ServerError> {
         let jail = self.saves_dir.as_ref().ok_or_else(|| {
-            BridgeError::Security(String::from("--saves-dir is not configured on this bridge"))
+            ServerError::Security(String::from("--saves-dir is not configured on this server"))
         })?;
         let target = jail.resolve_for_write(rel_path)?;
         Ok(Box::new(GrowableHostSaveStorage::open_or_defer(target)?))
     }
 
     /// Reads a jailed firmware file from `--firmware-dir`.
-    pub fn read_jailed_firmware(&self, rel_path: &str) -> Result<Vec<u8>, BridgeError> {
+    pub fn read_jailed_firmware(&self, rel_path: &str) -> Result<Vec<u8>, ServerError> {
         let jail = self.firmware_dir.as_ref().ok_or_else(|| {
-            BridgeError::Security(String::from(
-                "--firmware-dir is not configured on this bridge",
+            ServerError::Security(String::from(
+                "--firmware-dir is not configured on this server",
             ))
         })?;
         let canonical = jail.resolve_existing(rel_path)?;
@@ -641,9 +360,13 @@ impl BridgeMediaManager {
     }
 
     /// Writes a `.wstate` save state file safely inside `--saves-dir`.
-    pub fn write_jailed_savestate(&self, rel_path: &str, bytes: &[u8]) -> Result<PathBuf, BridgeError> {
+    pub fn write_jailed_savestate(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, ServerError> {
         let jail = self.saves_dir.as_ref().ok_or_else(|| {
-            BridgeError::Security(String::from("--saves-dir is not configured on this bridge"))
+            ServerError::Security(String::from("--saves-dir is not configured on this server"))
         })?;
         let target = jail.resolve_for_write(rel_path)?;
         if let Some(parent) = target.parent() {
@@ -654,9 +377,9 @@ impl BridgeMediaManager {
     }
 
     /// Reads a `.wstate` save state file safely from `--saves-dir`.
-    pub fn read_jailed_savestate(&self, rel_path: &str) -> Result<Vec<u8>, BridgeError> {
+    pub fn read_jailed_savestate(&self, rel_path: &str) -> Result<Vec<u8>, ServerError> {
         let jail = self.saves_dir.as_ref().ok_or_else(|| {
-            BridgeError::Security(String::from("--saves-dir is not configured on this bridge"))
+            ServerError::Security(String::from("--saves-dir is not configured on this server"))
         })?;
         let canonical = jail.resolve_existing(rel_path)?;
         Ok(fs::read(canonical)?)
@@ -678,7 +401,6 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("large_dummy.iso");
 
-        // Write 256 KiB patterned file (4 x 64 KiB LRU blocks).
         let mut expected = vec![0u8; 256 * 1024];
         for (i, b) in expected.iter_mut().enumerate() {
             *b = ((i.wrapping_mul(31)) ^ (i >> 8)) as u8;
@@ -688,13 +410,11 @@ mod tests {
         let mut cached = open_host_file_lru(&file_path, 16).unwrap();
         assert_eq!(cached.len(), expected.len() as u64);
 
-        // Cross-block read spanning blocks 1 and 2.
         let mut out = vec![0u8; 4096];
         cached.read_exact_at(65_536 - 1024, &mut out).unwrap();
         assert_eq!(&out[..], &expected[65_536 - 1024..65_536 + 3072]);
         assert_eq!(cached.stats().misses, 2);
 
-        // Second read inside block 1 hits LRU cache with zero file I/O.
         let mut hit = vec![0u8; 256];
         cached.read_exact_at(65_536 + 100, &mut hit).unwrap();
         assert_eq!(&hit[..], &expected[65_536 + 100..65_536 + 356]);
@@ -705,7 +425,6 @@ mod tests {
 
     #[test]
     fn remote_chunk_block_storage_issues_64k_block_requests_and_caches_in_lru() {
-        // Simulate a 192 KiB browser Blob answered on a separate responder thread via BlockReadBroker.
         let mut backing = vec![0u8; 192 * 1024];
         for (i, b) in backing.iter_mut().enumerate() {
             *b = ((i * 17 + 5) & 0xFF) as u8;
@@ -748,13 +467,11 @@ mod tests {
 
         let mut storage = open_remote_chunk_lru(0, backing.len() as u64, broker.clone(), 8);
 
-        // Read across 64 KiB boundary -> triggers exactly two 64 KiB BlockReadReq round-trips.
         let mut buf = vec![0u8; 8192];
         storage.read_exact_at(65_536 - 2048, &mut buf).unwrap();
         assert_eq!(&buf[..], &backing[65_536 - 2048..65_536 + 6144]);
         assert_eq!(req_count.load(Ordering::Relaxed), 2);
 
-        // Subsequent reads inside the cached 64 KiB blocks trigger ZERO new network requests.
         let mut buf2 = vec![0u8; 512];
         storage.read_exact_at(65_536 + 500, &mut buf2).unwrap();
         assert_eq!(&buf2[..], &backing[65_536 + 500..65_536 + 1012]);

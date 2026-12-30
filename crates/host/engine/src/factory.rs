@@ -1,0 +1,706 @@
+// SPDX-License-Identifier: MIT
+//! Shared 14-system native machine factory, Stage 2B Cranelift native JIT wiring,
+//! `.cue` multi-track mounting, and clean-room synthetic smoke ROM builders.
+
+use std::any::Any;
+
+use serde::{Deserialize, Serialize};
+use wasmulator_core_api::{
+    BlockStorage, Machine, MemoryBlockStorage, OwnedFramebuffer, SystemDescriptor, SystemId,
+};
+
+#[cfg(feature = "sys-gb")]
+use wasmulator_gb::{GbConfig, GbHardwareProfile, GbMachine};
+#[cfg(feature = "sys-gba")]
+use wasmulator_gba::{GbaConfig, GbaMachine};
+#[cfg(feature = "sys-md")]
+use wasmulator_md::{MdConfig, MdMachine};
+#[cfg(feature = "sys-msx")]
+use wasmulator_msx::{MsxConfig, MsxMachine, MsxProfile, MsxRegion};
+#[cfg(feature = "sys-nds")]
+use wasmulator_nds::{NdsConfig, NdsMachine};
+#[cfg(feature = "sys-nes")]
+use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
+#[cfg(feature = "sys-pc88")]
+use wasmulator_pc88::{Pc88BootMode, Pc88Config, Pc88Machine, Pc88Profile};
+#[cfg(feature = "sys-pc98")]
+use wasmulator_pc98::{Pc98Config, Pc98Machine, Pc98Profile, Pc98SoundBoard};
+#[cfg(feature = "sys-pce")]
+use wasmulator_pce::{PceConfig, PceHardwareProfile, PceMachine};
+#[cfg(feature = "sys-psp")]
+use wasmulator_psp::{PspConfig, PspMachine};
+#[cfg(feature = "sys-psx")]
+use wasmulator_psx::{PsxConfig, PsxMachine};
+#[cfg(feature = "sys-sms")]
+use wasmulator_sms::{SmsConfig, SmsMachine, SmsProfile};
+#[cfg(feature = "sys-snes")]
+use wasmulator_snes::{SnesConfig, SnesMachine, SnesRegion};
+#[cfg(feature = "sys-x68k")]
+use wasmulator_x68k::{X68kConfig, X68kMachine, X68kProfile};
+
+use crate::error::NativeEngineError;
+
+/// Host CPU execution backend reported in server handshakes and CLI diagnostics.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JitBackendKind {
+    #[serde(rename = "cranelift")]
+    Cranelift,
+    #[default]
+    #[serde(rename = "ir-interpreter")]
+    IrInterpreter,
+}
+
+impl JitBackendKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cranelift => "cranelift",
+            Self::IrInterpreter => "ir-interpreter",
+        }
+    }
+}
+
+/// Returns `true` when the host CPU architecture supports Stage 2B Cranelift native JIT.
+#[must_use]
+pub const fn native_jit_supported() -> bool {
+    wasmulator_jit_native::is_native_jit_supported()
+}
+
+/// Resolves the active [`JitBackendKind`] for a `prefer_cranelift` preference.
+#[must_use]
+pub const fn resolve_jit_backend(prefer_cranelift: bool) -> JitBackendKind {
+    if prefer_cranelift && native_jit_supported() {
+        JitBackendKind::Cranelift
+    } else {
+        JitBackendKind::IrInterpreter
+    }
+}
+
+/// Runtime telemetry snapshot for a machine's Stage 2B Cranelift native JIT (when applicable).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NativeJitRuntimeStats {
+    pub enabled: bool,
+    pub active: bool,
+    pub compilations: u64,
+    pub jit_hits: u64,
+}
+
+/// Supertrait enabling safe downcasting to concrete system engines when needed
+/// (e.g. `.cue` multi-track mounting or native JIT telemetry inspection).
+pub trait NativeMachine: Machine + Any + Send {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+impl<T: Machine + Any + Send> NativeMachine for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Inspects live Stage 2B Cranelift native JIT telemetry on a concrete [`NativeMachine`],
+/// returning `Some(...)` for systems that wire a native Cranelift JIT (e.g. PSP).
+#[must_use]
+pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJitRuntimeStats> {
+    #[cfg(feature = "sys-psp")]
+    if let Some(psp) = machine.as_any().downcast_ref::<PspMachine>() {
+        return Some(NativeJitRuntimeStats {
+            enabled: psp.native_jit_enabled(),
+            active: psp.native_jit().is_native_active(),
+            compilations: psp.native_jit().compilations(),
+            jit_hits: psp.native_jit().jit_hits(),
+        });
+    }
+    let _ = machine;
+    None
+}
+
+/// Returns all system engines compiled into this `wasmulator-native-engine` build.
+#[must_use]
+#[allow(clippy::vec_init_then_push)]
+pub fn available_systems() -> Vec<SystemId> {
+    let mut out = Vec::with_capacity(14);
+    #[cfg(feature = "sys-nes")]
+    out.push(SystemId::Nes);
+    #[cfg(feature = "sys-msx")]
+    out.push(SystemId::Msx);
+    #[cfg(feature = "sys-snes")]
+    out.push(SystemId::Snes);
+    #[cfg(feature = "sys-nds")]
+    out.push(SystemId::Nds);
+    #[cfg(feature = "sys-psp")]
+    out.push(SystemId::Psp);
+    #[cfg(feature = "sys-gba")]
+    out.push(SystemId::Gba);
+    #[cfg(feature = "sys-gb")]
+    out.push(SystemId::Gb);
+    #[cfg(feature = "sys-psx")]
+    out.push(SystemId::Psx);
+    #[cfg(feature = "sys-pce")]
+    out.push(SystemId::Pce);
+    #[cfg(feature = "sys-pc88")]
+    out.push(SystemId::Pc88);
+    #[cfg(feature = "sys-md")]
+    out.push(SystemId::Md);
+    #[cfg(feature = "sys-sms")]
+    out.push(SystemId::Sms);
+    #[cfg(feature = "sys-x68k")]
+    out.push(SystemId::X68k);
+    #[cfg(feature = "sys-pc98")]
+    out.push(SystemId::Pc98);
+    out
+}
+
+/// Returns canonical lowercase system slugs for `AuthOk.availableSystems` and CLI queries.
+#[must_use]
+pub fn available_system_slugs() -> Vec<String> {
+    available_systems()
+        .into_iter()
+        .map(|s| s.as_str().to_string())
+        .collect()
+}
+
+/// Parameters accepted by `ControlOp::LoadSystem` and [`create_native_machine`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LoadSystemParams {
+    pub system: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(rename = "relPath", alias = "rel_path", default)]
+    pub rel_path: Option<String>,
+    #[serde(rename = "romBase64", alias = "rom_base64", default)]
+    pub rom_base64: Option<String>,
+    #[serde(rename = "syntheticSmoke", alias = "synthetic_smoke", default)]
+    pub synthetic_smoke: bool,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(rename = "internalScale", alias = "internal_scale", default)]
+    pub internal_scale: Option<u8>,
+    #[serde(rename = "lcdColorCorrection", alias = "lcd_color_correction", default)]
+    pub lcd_color_correction: Option<bool>,
+    #[serde(default)]
+    pub scanlines: Option<bool>,
+    #[serde(rename = "savePath", alias = "save_path", default)]
+    pub save_path: Option<String>,
+}
+
+/// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
+///
+/// Uses Stage 2B Cranelift native JIT on supported systems (e.g. PSP) whenever the host
+/// architecture supports it. Call [`create_native_machine_with_jit`] to explicitly control
+/// whether Cranelift native JIT is preferred.
+pub fn create_native_machine(
+    system: SystemId,
+    params: &LoadSystemParams,
+) -> Result<Box<dyn NativeMachine>, NativeEngineError> {
+    create_native_machine_with_jit(system, params, native_jit_supported())
+}
+
+/// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`, choosing
+/// Stage 2B Cranelift native JIT on supported targets (e.g. PSP) when `prefer_cranelift` is
+/// `true` and the host CPU architecture supports native JIT execution.
+pub fn create_native_machine_with_jit(
+    system: SystemId,
+    params: &LoadSystemParams,
+    prefer_cranelift: bool,
+) -> Result<Box<dyn NativeMachine>, NativeEngineError> {
+    let scale = params.internal_scale.unwrap_or(1).clamp(1, 4);
+    let lcd_cc = params.lcd_color_correction.unwrap_or(false);
+    let _ = (scale, lcd_cc, prefer_cranelift);
+
+    match system {
+        SystemId::Nes => {
+            #[cfg(feature = "sys-nes")]
+            {
+                let region = match params.region.as_deref() {
+                    Some(r) if r.eq_ignore_ascii_case("pal") => NesRegion::Pal,
+                    _ => NesRegion::Ntsc,
+                };
+                Ok(Box::new(NesMachine::with_config(NesConfig {
+                    region,
+                    overscan_crop: false,
+                })))
+            }
+            #[cfg(not(feature = "sys-nes"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-nes feature disabled",
+            )))
+        }
+        SystemId::Msx => {
+            #[cfg(feature = "sys-msx")]
+            {
+                let profile = params
+                    .profile
+                    .as_deref()
+                    .and_then(MsxProfile::from_slug)
+                    .unwrap_or(MsxProfile::Msx2Plus);
+                let region = params
+                    .region
+                    .as_deref()
+                    .and_then(MsxRegion::from_slug)
+                    .unwrap_or(MsxRegion::Ntsc);
+                Ok(Box::new(MsxMachine::with_config(
+                    MsxConfig::for_profile(profile).with_region(region),
+                )))
+            }
+            #[cfg(not(feature = "sys-msx"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-msx feature disabled",
+            )))
+        }
+        SystemId::Snes => {
+            #[cfg(feature = "sys-snes")]
+            {
+                let mut cfg = SnesConfig::default();
+                if let Some(region) = params.region.as_deref().and_then(SnesRegion::from_slug) {
+                    cfg = cfg.with_region(region);
+                }
+                Ok(Box::new(SnesMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-snes"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-snes feature disabled",
+            )))
+        }
+        SystemId::Nds => {
+            #[cfg(feature = "sys-nds")]
+            {
+                let cfg = NdsConfig::default()
+                    .with_internal_3d_scale(scale)
+                    .with_lcd_color_correction(lcd_cc);
+                Ok(Box::new(NdsMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-nds"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-nds feature disabled",
+            )))
+        }
+        SystemId::Psp => {
+            #[cfg(feature = "sys-psp")]
+            {
+                let cfg = PspConfig::default()
+                    .with_internal_3d_scale(scale)
+                    .with_software_3d_enabled(true)
+                    .with_use_wasm_jit(false)
+                    .with_headless_utility_auto_confirm(true);
+                let mut machine = if prefer_cranelift && native_jit_supported() {
+                    PspMachine::with_config_native_jit(cfg)
+                } else {
+                    PspMachine::with_config(cfg)
+                };
+                machine.set_psp_3d_scale(scale);
+                machine.set_software_3d_enabled(true);
+                machine.set_headless_utility_auto_confirm(true);
+                machine.set_lcd_color_correction(lcd_cc);
+                Ok(Box::new(machine))
+            }
+            #[cfg(not(feature = "sys-psp"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-psp feature disabled",
+            )))
+        }
+        SystemId::Gba => {
+            #[cfg(feature = "sys-gba")]
+            {
+                let cfg = GbaConfig::default().with_lcd_color_correction(lcd_cc);
+                Ok(Box::new(GbaMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-gba"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-gba feature disabled",
+            )))
+        }
+        SystemId::Gb => {
+            #[cfg(feature = "sys-gb")]
+            {
+                let profile = params
+                    .profile
+                    .as_deref()
+                    .and_then(GbHardwareProfile::from_slug)
+                    .unwrap_or(GbHardwareProfile::Auto);
+                let mut cfg = GbConfig {
+                    profile,
+                    ..GbConfig::default()
+                };
+                if let Some(cc) = params.lcd_color_correction {
+                    cfg.color_correction = cc;
+                }
+                Ok(Box::new(GbMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-gb"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-gb feature disabled",
+            )))
+        }
+        SystemId::Psx => {
+            #[cfg(feature = "sys-psx")]
+            {
+                let mut cfg = PsxConfig::default().with_software_3d_enabled(true);
+                cfg.video.resolution_scale = scale;
+                Ok(Box::new(PsxMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-psx"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-psx feature disabled",
+            )))
+        }
+        SystemId::Pce => {
+            #[cfg(feature = "sys-pce")]
+            {
+                let profile = params
+                    .profile
+                    .as_deref()
+                    .and_then(PceHardwareProfile::from_slug)
+                    .unwrap_or(PceHardwareProfile::Auto);
+                let cfg = PceConfig {
+                    profile,
+                    ..PceConfig::default()
+                };
+                Ok(Box::new(PceMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-pce"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-pce feature disabled",
+            )))
+        }
+        SystemId::Pc88 => {
+            #[cfg(feature = "sys-pc88")]
+            {
+                let profile = params
+                    .profile
+                    .as_deref()
+                    .and_then(Pc88Profile::from_slug)
+                    .unwrap_or(Pc88Profile::Mk2Sr);
+                let mode = params
+                    .region
+                    .as_deref()
+                    .and_then(Pc88BootMode::from_slug)
+                    .unwrap_or(Pc88BootMode::V2);
+                let cfg = Pc88Config::for_profile(profile)
+                    .with_mode(mode)
+                    .with_scanlines_200(params.scanlines.unwrap_or(false));
+                Ok(Box::new(Pc88Machine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-pc88"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-pc88 feature disabled",
+            )))
+        }
+        SystemId::Md => {
+            #[cfg(feature = "sys-md")]
+            {
+                Ok(Box::new(MdMachine::with_config(MdConfig::default())))
+            }
+            #[cfg(not(feature = "sys-md"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-md feature disabled",
+            )))
+        }
+        SystemId::Sms => {
+            #[cfg(feature = "sys-sms")]
+            {
+                let profile = params
+                    .profile
+                    .as_deref()
+                    .and_then(SmsProfile::from_slug)
+                    .unwrap_or(SmsProfile::Auto);
+                let cfg = SmsConfig {
+                    profile,
+                    ..SmsConfig::default()
+                };
+                Ok(Box::new(SmsMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-sms"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-sms feature disabled",
+            )))
+        }
+        SystemId::X68k => {
+            #[cfg(feature = "sys-x68k")]
+            {
+                let profile = params
+                    .profile
+                    .as_deref()
+                    .and_then(X68kProfile::from_slug)
+                    .unwrap_or(X68kProfile::X68000Xvi);
+                Ok(Box::new(X68kMachine::with_config(X68kConfig::for_profile(
+                    profile,
+                ))))
+            }
+            #[cfg(not(feature = "sys-x68k"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-x68k feature disabled",
+            )))
+        }
+        SystemId::Pc98 => {
+            #[cfg(feature = "sys-pc98")]
+            {
+                let profile = params
+                    .profile
+                    .as_deref()
+                    .and_then(Pc98Profile::from_slug)
+                    .unwrap_or(Pc98Profile::Pc9821);
+                let cfg = Pc98Config {
+                    profile,
+                    sound_board: Pc98SoundBoard::Auto,
+                    scanlines_24k: params.scanlines.unwrap_or(false),
+                };
+                Ok(Box::new(Pc98Machine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-pc98"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-pc98 feature disabled",
+            )))
+        }
+    }
+}
+
+/// Mounts a multi-track `.cue` disc into a PSX or PCE [`NativeMachine`], resolving sibling track
+/// files through `open_track`. Returns `Ok(true)` if handled as a `.cue` disc, or `Ok(false)` if
+/// `system` does not require special `.cue` multi-track mounting.
+pub fn mount_cue_disc<F, E>(
+    machine: &mut dyn NativeMachine,
+    system: SystemId,
+    cue_text: &str,
+    mut open_track: F,
+) -> Result<bool, NativeEngineError>
+where
+    F: FnMut(&str) -> Result<Box<dyn BlockStorage>, E>,
+    E: std::fmt::Display,
+{
+    #[cfg(feature = "sys-psx")]
+    if system == SystemId::Psx {
+        let sheet = wasmulator_cdrom_drive::parse_cue(cue_text)
+            .map_err(|e| NativeEngineError::Media(format!("invalid PSX .cue: {e}")))?;
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+        for cf in &sheet.files {
+            files.push(
+                open_track(&cf.filename)
+                    .map_err(|e| NativeEngineError::Media(e.to_string()))?,
+            );
+        }
+        if let Some(psx) = machine.as_any_mut().downcast_mut::<PsxMachine>() {
+            psx.mount_cue_disc(cue_text, files)?;
+            return Ok(true);
+        }
+    }
+
+    #[cfg(feature = "sys-pce")]
+    if system == SystemId::Pce {
+        let sheet = wasmulator_cdrom_drive::parse_cue(cue_text)
+            .map_err(|e| NativeEngineError::Media(format!("invalid PCE .cue: {e}")))?;
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+        for cf in &sheet.files {
+            files.push(
+                open_track(&cf.filename)
+                    .map_err(|e| NativeEngineError::Media(e.to_string()))?,
+            );
+        }
+        if let Some(pce) = machine.as_any_mut().downcast_mut::<PceMachine>() {
+            pce.mount_cue_disc(cue_text, files)?;
+            return Ok(true);
+        }
+    }
+
+    let _ = (machine, system, cue_text, &mut open_track);
+    Ok(false)
+}
+
+/// Mounts a clean-room synthetic smoke ROM/ELF into `machine` for self-tests and live server
+/// conformance checks with zero copyrighted assets.
+pub fn mount_synthetic_smoke(
+    machine: &mut dyn NativeMachine,
+    system: SystemId,
+) -> Result<(), NativeEngineError> {
+    match system {
+        SystemId::Nes => {
+            let rom = build_synthetic_nes_rom();
+            machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
+        }
+        #[cfg(feature = "sys-nds")]
+        SystemId::Nds => {
+            let rom = build_synthetic_nds_rom();
+            machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
+        }
+        #[cfg(feature = "sys-psp")]
+        SystemId::Psp => {
+            let elf = wasmulator_psp::build_synthetic_smoke_elf();
+            machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(elf)))?;
+        }
+        #[cfg(feature = "sys-md")]
+        SystemId::Md => {
+            let rom = wasmulator_md::build_synthetic_smoke_rom();
+            machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
+        }
+        #[cfg(feature = "sys-sms")]
+        SystemId::Sms => {
+            let rom = wasmulator_sms::build_synthetic_sms_smoke_rom();
+            machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Allocates an [`OwnedFramebuffer`] sized to fit all displays described by `desc`.
+#[must_use]
+pub fn allocate_framebuffer_for_descriptor(desc: &SystemDescriptor) -> OwnedFramebuffer {
+    let d0 = desc
+        .displays
+        .first()
+        .map(|d| (d.max_width.max(1), d.max_height.max(1)))
+        .unwrap_or((320, 240));
+    if let Some(d1) = desc.displays.get(1) {
+        OwnedFramebuffer::new_dual(d0, (d1.max_width.max(1), d1.max_height.max(1)))
+    } else {
+        OwnedFramebuffer::new_single(d0.0, d0.1)
+    }
+}
+
+/// Builds a clean-room minimal iNES NROM test ROM (`16 KiB PRG + 8 KiB CHR`) that configures
+/// the NES PPU backdrop palette and spins deterministically so live server tests can boot NES
+/// with zero copyrighted assets.
+#[must_use]
+pub fn build_synthetic_nes_rom() -> Vec<u8> {
+    let mut rom = vec![0u8; 16 + 16_384 + 8_192];
+    // iNES header: 1x 16 KiB PRG, 1x 8 KiB CHR, Mapper 0 (NROM), horizontal mirroring
+    rom[0..4].copy_from_slice(b"NES\x1A");
+    rom[4] = 1;
+    rom[5] = 1;
+
+    // 6502 reset program at $C000 (PRG offset 0):
+    // SEI; CLD; LDA #$3F; STA $2006; LDA #$00; STA $2006; LDA #$12; STA $2007;
+    // LDA #$0E; STA $2001; loop: INC $00; JMP loop
+    let code: &[u8] = &[
+        0x78, // SEI
+        0xD8, // CLD
+        0xA9, 0x3F, // LDA #$3F
+        0x8D, 0x06, 0x20, // STA $2006
+        0xA9, 0x00, // LDA #$00
+        0x8D, 0x06, 0x20, // STA $2006
+        0xA9, 0x12, // LDA #$12 (blue backdrop)
+        0x8D, 0x07, 0x20, // STA $2007
+        0xA9, 0x0E, // LDA #$0E (enable BG rendering)
+        0x8D, 0x01, 0x20, // STA $2001
+        0xE6, 0x00, // INC $00
+        0x4C, 0x16, 0xC0, // JMP $C016
+    ];
+    let prg_base = 16usize;
+    rom[prg_base..prg_base + code.len()].copy_from_slice(code);
+
+    // Vectors at end of 16 KiB PRG ($FFFA..$FFFF -> offset 16 + 0x3FFA)
+    let vec_off = prg_base + 0x3FFA;
+    // NMI -> $C016, RESET -> $C000, IRQ -> $C016
+    rom[vec_off..vec_off + 2].copy_from_slice(&0xC016u16.to_le_bytes());
+    rom[vec_off + 2..vec_off + 4].copy_from_slice(&0xC000u16.to_le_bytes());
+    rom[vec_off + 4..vec_off + 6].copy_from_slice(&0xC016u16.to_le_bytes());
+    rom
+}
+
+/// Builds a clean-room minimal 64 KiB NDS homebrew ROM with valid CRC16 header and infinite
+/// ARM9/ARM7 `B .` for dual-display (`display_id = 0` & `1`) testing.
+#[cfg(feature = "sys-nds")]
+#[must_use]
+pub fn build_synthetic_nds_rom() -> Vec<u8> {
+    let arm9_base = 0x0200_0000u32;
+    let arm7_base = 0x0238_0000u32;
+    let arm9_off: usize = 0x8000;
+    let arm7_off: usize = 0xA000;
+    let total_len: usize = 0x10000;
+
+    let arm9_code: [u32; 4] = [0xE3A0_0000, 0xE280_0001, 0xEAFF_FFFD, 0xEAFF_FFFE];
+    let arm7_code: [u32; 2] = [0xE3A0_0000, 0xEAFF_FFFE];
+
+    let mut rom = vec![0u8; total_len];
+    rom[0x000..0x00C].copy_from_slice(b"WMLT_SRVR_ND");
+    rom[0x00C..0x010].copy_from_slice(b"WMLT");
+    rom[0x010..0x012].copy_from_slice(b"00");
+    rom[0x014] = 1;
+
+    rom[0x020..0x024].copy_from_slice(&(arm9_off as u32).to_le_bytes());
+    rom[0x024..0x028].copy_from_slice(&arm9_base.to_le_bytes());
+    rom[0x028..0x02C].copy_from_slice(&arm9_base.to_le_bytes());
+    rom[0x02C..0x030].copy_from_slice(&((arm9_code.len() * 4) as u32).to_le_bytes());
+
+    rom[0x030..0x034].copy_from_slice(&(arm7_off as u32).to_le_bytes());
+    rom[0x034..0x038].copy_from_slice(&arm7_base.to_le_bytes());
+    rom[0x038..0x03C].copy_from_slice(&arm7_base.to_le_bytes());
+    rom[0x03C..0x040].copy_from_slice(&((arm7_code.len() * 4) as u32).to_le_bytes());
+
+    rom[0x080..0x084].copy_from_slice(&(total_len as u32).to_le_bytes());
+    rom[0x084..0x088].copy_from_slice(&(wasmulator_nds::NDS_HEADER_BYTES as u32).to_le_bytes());
+
+    let crc = wasmulator_nds::crc16_nds(0xFFFF, &rom[0x000..0x15E]);
+    rom[0x15E..0x160].copy_from_slice(&crc.to_le_bytes());
+
+    for (i, word) in arm9_code.iter().enumerate() {
+        let off = arm9_off + i * 4;
+        rom[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for (i, word) in arm7_code.iter().enumerate() {
+        let off = arm7_off + i * 4;
+        rom[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    rom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmulator_core_api::{FrameContext, InputFrame, VecAudioSink};
+
+    #[test]
+    fn native_factory_instantiates_all_14_systems() {
+        let systems = available_systems();
+        assert_eq!(
+            systems.len(),
+            14,
+            "all-systems default feature must compile all 14 systems"
+        );
+        for sys in systems {
+            let params = LoadSystemParams {
+                system: sys.as_str().to_string(),
+                ..Default::default()
+            };
+            let machine = create_native_machine(sys, &params)
+                .unwrap_or_else(|e| panic!("failed to instantiate {sys}: {e}"));
+            assert_eq!(machine.descriptor().id, sys);
+        }
+    }
+
+    #[test]
+    fn synthetic_nes_rom_boots_and_renders_frame() {
+        let params = LoadSystemParams {
+            system: String::from("nes"),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Nes, &params).unwrap();
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Nes).unwrap();
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(2048);
+        let input = InputFrame::neutral();
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        let stats = machine.run_frame(&mut ctx).unwrap();
+        assert!(stats.cycles_executed > 0);
+        let meta = fb.meta(0).expect("NES display 0");
+        assert!(meta.presented);
+        assert_eq!((meta.width, meta.height), (256, 240));
+    }
+
+    #[test]
+    fn jit_backend_resolution_matches_host_arch() {
+        assert_eq!(resolve_jit_backend(false), JitBackendKind::IrInterpreter);
+        let expected = if native_jit_supported() {
+            JitBackendKind::Cranelift
+        } else {
+            JitBackendKind::IrInterpreter
+        };
+        assert_eq!(resolve_jit_backend(true), expected);
+    }
+}
