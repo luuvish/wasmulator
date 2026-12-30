@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 [package]
-name = "wasmulator-runtime-jit"
+name = "wasmulator-jit-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

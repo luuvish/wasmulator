@@ -15,7 +15,7 @@ use wasmulator_core_api::{
     VideoDebugSnapshot, VideoLayerInfo,
 };
 use wasmulator_cpu_mips_r3000a::{disassemble_at, BusR3000a, GPR_NAMES};
-use wasmulator_runtime_common::PAGE_SHIFT;
+use wasmulator_runtime::PAGE_SHIFT;
 use wasmulator_sound_psx_spu::SPU_RAM_BYTES;
 
 use crate::gpu::VRAM_BYTES;

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Comprehensive unit, validator, SMC cache, and randomized differential parity
-//! tests for `wasmulator-runtime-jit`.
+//! tests for `wasmulator-jit-wasm`.
 
 use std::collections::BTreeMap;
 
-use wasmulator_runtime_jit::{
+use wasmulator_jit_wasm::{
     validate_wasm_module, BlockCodeCache, CacheCompileError, CacheProbe, CompiledWasmBlock,
     EmbeddedWasmRunner, IrReferenceRunner, JitCompileError, JitContextLayout, JitExecError,
     JitExecOutcome, JitIrBlock, JitMemoryBus, JitOp, VReg, WasmBlockHost, WasmJitCompiler,

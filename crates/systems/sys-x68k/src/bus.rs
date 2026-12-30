@@ -10,7 +10,7 @@
 
 use wasmulator_core_api::CheatEntry;
 use wasmulator_cpu_m68k::BusM68k;
-use wasmulator_runtime_common::{FastmemPageTable, PageKind, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
+use wasmulator_runtime::{FastmemPageTable, PageKind, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
 
 use crate::audio::X68kAudio;
 use crate::cgrom::X68kCgrom;

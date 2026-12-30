@@ -11,7 +11,7 @@
 use wasmulator_core_api::{CheatEntry, CheatKind, CheatWidth};
 use wasmulator_cpu_m68k::BusM68k;
 use wasmulator_cpu_z80::BusZ80;
-use wasmulator_runtime_common::DirtyPageBitset;
+use wasmulator_runtime::DirtyPageBitset;
 
 use crate::audio::MdAudio;
 use crate::cartridge::MdCartridge;

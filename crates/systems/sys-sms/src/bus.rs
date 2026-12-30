@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{button_bits, CheatKind, CheatTable, InputFrame};
 use wasmulator_cpu_z80::BusZ80;
-use wasmulator_runtime_common::DirtyPageBitset;
+use wasmulator_runtime::DirtyPageBitset;
 
 use crate::audio::SmsAudio;
 use crate::cartridge::{BatterySaveSlot, Cartridge, SEGA_SRAM_BYTES};

@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 //! Exhaustive differential tests verifying 100% bit-exact parity between
-//! `wasmulator-runtime-native-jit` (Cranelift) and `wasmulator-runtime-jit`
+//! `wasmulator-jit-native` (Cranelift) and `wasmulator-jit-wasm`
 //! (`IrReferenceRunner`) across every `JitOp` variant, SMC 4 KiB page
 //! invalidation, cache eviction, memory lifetime, and error handling.
 
 use std::collections::BTreeMap;
 
-use wasmulator_runtime_jit::{
+use wasmulator_jit_wasm::{
     IrReferenceRunner, JitContextLayout, JitExecOutcome, JitIrBlock, JitMemoryBus, JitOp, VReg,
     MAX_VREGS, PAGE_MASK, PAGE_SIZE, STORE_FLAG_BAILED_OUT, STORE_FLAG_WROTE_MEMORY,
 };
-use wasmulator_runtime_native_jit::{
+use wasmulator_jit_native::{
     host_architecture_name, is_native_jit_supported, CompiledNativeBlock, CraneliftJitCompiler,
     NativeBlockCodeCache, NativeCacheProbe, NativeJitError, MAX_IR_OPS,
 };

@@ -18,13 +18,13 @@
 ///
 /// # Example
 /// ```ignore
-/// wasmulator_wasm_bridge::export_wasm_machine!(
+/// wasmulator_wasm_abi::export_wasm_machine!(
 ///     pub struct WasmulatorNes => NesMachine,
 ///     new: NesMachine::new,
 ///     schema_version: 1
 /// );
 /// ```
-/// Internal helper macro evaluated against `wasmulator-wasm-bridge`'s own `host-block-imports`
+/// Internal helper macro evaluated against `wasmulator-wasm-abi`'s own `host-block-imports`
 /// feature so downstream crates without that Cargo feature stay 100% unchanged and warning-free.
 #[cfg(all(target_arch = "wasm32", feature = "host-block-imports"))]
 #[doc(hidden)]

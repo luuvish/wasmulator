@@ -3,12 +3,12 @@
 //! writable NEC PC-9801 / PC-9821 SASI/IDE hard disk images (`.hdi`/`.nhd`/`.thd`).
 //!
 //! Delegates directly to the canonical 32-byte-header + embedded CRC32C `WCOV` v1
-//! codec in [`wasmulator_runtime_common::CowBlockStorage`], ensuring 100% binary
+//! codec in [`wasmulator_runtime::CowBlockStorage`], ensuring 100% binary
 //! interoperability across `sys-pc98`, `runtime-common`, `sys-x68k`, and
 //! `apps/web/src/storage/cow-overlay.ts`.
 
 use wasmulator_core_api::{BlockStorage, StorageError};
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     CowBlockStorage as SharedCowBlockStorage, DEFAULT_COW_BLOCK_SIZE, WCOV_FORMAT_VERSION,
     WCOV_HEADER_LEN, WCOV_MAGIC as SHARED_WCOV_MAGIC,
 };
@@ -45,7 +45,7 @@ impl CowOverlayStats {
 }
 
 /// Sparse 4 KiB Copy-on-Write [`BlockStorage`] wrapping an immutable base storage
-/// via the canonical [`wasmulator_runtime_common::CowBlockStorage`] `WCOV` v1 codec.
+/// via the canonical [`wasmulator_runtime::CowBlockStorage`] `WCOV` v1 codec.
 pub struct CowBlockStorage {
     inner: SharedCowBlockStorage,
 }
@@ -145,7 +145,7 @@ impl BlockStorage for CowBlockStorage {
 mod tests {
     use super::*;
     use wasmulator_core_api::MemoryBlockStorage;
-    use wasmulator_runtime_common::WcovHeader;
+    use wasmulator_runtime::WcovHeader;
 
     #[test]
     fn cow_overlay_sparse_writes_and_canonical_32b_wcov_roundtrip() {

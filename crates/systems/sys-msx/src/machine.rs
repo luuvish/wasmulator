@@ -16,7 +16,7 @@ use wasmulator_core_api::{
 };
 use wasmulator_cpu_z80::{flags, BusZ80, CpuZ80, CPU_Z80_STATE_BYTES};
 use wasmulator_fdc_disk::{Tc8566BusLayout, Wd2793BusLayout};
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 use crate::audio::{
     MsxAudioMixer, Opl4SectionState, OpllSectionState, PsgSectionState, SccSectionState,

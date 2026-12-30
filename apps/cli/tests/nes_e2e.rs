@@ -27,7 +27,7 @@ use wasmulator_cli::tui::graphics::GraphicsProtocol;
 use wasmulator_cli::tui::state::TuiApp;
 use wasmulator_cli::tui::ui::draw_tui;
 use wasmulator_core_api::SystemId;
-use wasmulator_runtime_common::CheatEngine;
+use wasmulator_runtime::CheatEngine;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -16,7 +16,7 @@ use wasmulator_core_api::{
 use wasmulator_cpu_mips_allegrex::disasm::GPR_NAMES;
 use wasmulator_cpu_mips_allegrex::disassemble_at as disasm_mips_at;
 use wasmulator_cpu_mips_allegrex::vfpu::vcr;
-use wasmulator_runtime_common::PAGE_SHIFT;
+use wasmulator_runtime::PAGE_SHIFT;
 
 use crate::bus::{
     DEFAULT_MAIN_RAM_BYTES, EDRAM_BASE, EDRAM_BYTES, MAIN_RAM_BASE, SCRATCHPAD_BASE,

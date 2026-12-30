@@ -15,7 +15,7 @@ use wasmulator_core_api::{
     GpuCommandBuffer, InputFrame, Machine, MemoryBlockStorage, OwnedFramebuffer,
     ResetKind, SystemId, VecAudioSink, CANONICAL_SAMPLE_RATE_HZ,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, RewindBuffer, RewindConfig, SchemaPolicy,
 };
 
@@ -163,7 +163,7 @@ pub fn create_native_machine(
     create_native_machine_with_jit(
         system,
         params,
-        wasmulator_runtime_native_jit::is_native_jit_supported(),
+        wasmulator_jit_native::is_native_jit_supported(),
     )
 }
 
@@ -248,7 +248,7 @@ pub fn create_native_machine_with_jit(
                     .with_use_wasm_jit(false)
                     .with_headless_utility_auto_confirm(true);
                 let mut machine = if prefer_cranelift
-                    && wasmulator_runtime_native_jit::is_native_jit_supported()
+                    && wasmulator_jit_native::is_native_jit_supported()
                 {
                     PspMachine::with_config_native_jit(cfg)
                 } else {
@@ -507,7 +507,7 @@ impl Default for BridgeSessionConfig {
     fn default() -> Self {
         Self {
             rewind_cap_mb: DEFAULT_REWIND_CAP_MB,
-            prefer_cranelift: wasmulator_runtime_native_jit::is_native_jit_supported(),
+            prefer_cranelift: wasmulator_jit_native::is_native_jit_supported(),
             media_manager: BridgeMediaManager::default(),
         }
     }
@@ -544,7 +544,7 @@ impl BridgeSession {
             .rewind_cap_mb
             .clamp(MIN_REWIND_CAP_MB, MAX_REWIND_CAP_MB);
         let jit_backend = if config.prefer_cranelift
-            && wasmulator_runtime_native_jit::is_native_jit_supported()
+            && wasmulator_jit_native::is_native_jit_supported()
         {
             JitBackendKind::Cranelift
         } else {
@@ -1995,7 +1995,7 @@ mod tests {
         ));
         assert!(resp.ok, "PSP load failed: {:?}", resp.error);
 
-        let supported = wasmulator_runtime_native_jit::is_native_jit_supported();
+        let supported = wasmulator_jit_native::is_native_jit_supported();
         let expected_jit_mode = if supported {
             JitMode::Cranelift
         } else {

@@ -19,9 +19,9 @@ native-jit = ["wasmulator-cpu-mips-allegrex/native-jit"]
 wasmulator-core-api = { workspace = true }
 wasmulator-cpu-mips-allegrex = { workspace = true, features = ["serde", "std"] }
 wasmulator-psp-ge = { workspace = true }
-wasmulator-runtime-common = { workspace = true }
+wasmulator-runtime = { workspace = true }
 wasmulator-sound-psp = { workspace = true, features = ["serde", "std"] }
-wasmulator-wasm-bridge = { workspace = true, features = ["host-block-imports"] }
+wasmulator-wasm-abi = { workspace = true, features = ["host-block-imports"] }
 postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

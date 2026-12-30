@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, CoreError};
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 /// Canonical 4-byte iNES / NES 2.0 header magic (`"NES\x1A"`).
 pub const INES_MAGIC: [u8; 4] = [0x4E, 0x45, 0x53, 0x1A];

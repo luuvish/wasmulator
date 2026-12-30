@@ -83,7 +83,7 @@ impl Default for BridgeServerConfig {
             serve_web_dir: None,
             allow_origins: Vec::new(),
             rewind_cap_mb: DEFAULT_REWIND_CAP_MB,
-            prefer_cranelift: wasmulator_runtime_native_jit::is_native_jit_supported(),
+            prefer_cranelift: wasmulator_jit_native::is_native_jit_supported(),
         }
     }
 }
@@ -148,7 +148,7 @@ impl BridgeServerHandle {
         drop(probe_renderer);
 
         let jit_backend = if config.prefer_cranelift
-            && wasmulator_runtime_native_jit::is_native_jit_supported()
+            && wasmulator_jit_native::is_native_jit_supported()
         {
             JitBackendKind::Cranelift
         } else {

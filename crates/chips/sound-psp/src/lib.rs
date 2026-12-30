@@ -7,7 +7,7 @@
 //! - [`sas`]: 32-voice `sceSasCore` software synthesizer (VAG, PCM16, noise, pitch interpolation,
 //!   ADSR envelopes, dry/wet buses, and multi-tap comb/allpass stereo reverb).
 //! - [`mixer`]: 8-channel + SRC `sceAudio` mixer outputting interleaved stereo `f32` (`[-1.0, 1.0]`)
-//!   ready for `wasmulator-runtime-common::DrcResampler`.
+//!   ready for `wasmulator-runtime::DrcResampler`.
 //! - [`codecs`]: Clean-room pure-Rust MIT `Mp3Decoder` (`sceMp3`) and `Atrac3PlusDecoder`
 //!   (`sceAtrac3plus`, RIFF/WAVE `0x0270`/`0xFFFE` + OMA/AA3).
 //!

@@ -14,7 +14,7 @@ use wasmulator_gb::{
     GbMachine, Mbc3Rtc, WasmulatorGb, GBC_BOOT_ROM_BYTES, GB_BOOT_ROM_BYTES, GB_DISPLAY_HEIGHT,
     GB_DISPLAY_WIDTH, GB_SCHEMA_VERSION, MBC3_RTC_BYTES,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     decode_wmlt, encode_wmlt, xxhash64, CheatEngine, RewindBuffer, RewindConfig, SchemaPolicy,
     WmltOptions,
 };

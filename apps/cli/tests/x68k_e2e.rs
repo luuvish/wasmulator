@@ -49,7 +49,7 @@ use wasmulator_cli::tui::graphics::{encode_kitty_rgba, encode_sixel_rgba, Graphi
 use wasmulator_cli::tui::state::TuiApp;
 use wasmulator_cli::tui::ui::draw_tui;
 use wasmulator_core_api::{InputFrame, KeyboardLayout, Machine, MemoryBlockStorage, SystemId};
-use wasmulator_runtime_common::{CheatEngine, WCOV_HEADER_LEN, WCOV_MAGIC};
+use wasmulator_runtime::{CheatEngine, WCOV_HEADER_LEN, WCOV_MAGIC};
 use wasmulator_x68k::{X68kConfig, X68kMachine, X68kProfile, X68K_IPL_ROM_BYTES};
 
 /// Standard Sharp X68000 5.25" 2HD `.xdf` floppy size (77 cyls × 2 heads × 8 × 1024 B).

@@ -43,9 +43,9 @@ use wasmulator_pce::{
 use wasmulator_psp::{PspConfig, PspMachine};
 #[cfg(feature = "sys-psx")]
 use wasmulator_psx::{PsxConfig, PsxControllerMode, PsxMachine, PsxRegion, PsxVideoOptions};
-use wasmulator_runtime_common::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
+use wasmulator_runtime::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
 #[cfg(feature = "sys-x68k")]
-use wasmulator_runtime_common::{WCOV_HEADER_LEN, WCOV_MAGIC};
+use wasmulator_runtime::{WCOV_HEADER_LEN, WCOV_MAGIC};
 #[cfg(feature = "sys-sms")]
 use wasmulator_sms::{SmsConfig, SmsFmMode, SmsMachine, SmsProfile, SmsVideoOptions};
 #[cfg(feature = "sys-snes")]

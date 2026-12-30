@@ -22,7 +22,7 @@ use wasmulator_pc98::{
     firmware_ids, firmware_sizes, media_slots, Pc98Config, Pc98Machine, Pc98Profile,
     Pc98SoundBoard, WasmulatorPc98, PC98_DESCRIPTOR, PC98_DESCRIPTOR_31K, PC98_SCHEMA_VERSION,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, xxhash64, CheatEngine, RewindBuffer, RewindConfig,
     SchemaPolicy,
 };
@@ -256,7 +256,7 @@ fn test_pc9821_pegc_640x480_386_pm_paging_x87_fpu_and_stage2_jit() {
     // - Writes pixel (1,0)=99 directly to PEGC linear framebuffer `$00F0_0001`!
     // - Verifies remapped page `0x0040_0000 -> 0x0003_0000`!
     // - Runs x87 FPU (`FNINIT; FLD1; FADD ST0,ST0; FADD ST0,ST0; FSQRT; FISTP` -> `sqrt(4.0) = 2`)
-    // - Runs a hot 64-iteration 32-bit integer loop so Stage 2 `wasmulator-runtime-jit` compiles & executes!
+    // - Runs a hot 64-iteration 32-bit integer loop so Stage 2 `wasmulator-jit-wasm` compiles & executes!
     let mut m = Pc98Machine::with_config(Pc98Config::for_profile(Pc98Profile::Pc9821));
 
     // Pre-build 32-bit GDT at 0x0000_1000 & 4 KiB Page Dir/Tables at 0x0000_2000..0x0000_7000

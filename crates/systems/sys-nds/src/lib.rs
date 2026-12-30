@@ -84,7 +84,7 @@ pub use wifi::{wifi_irq, NdsWifiStub, WIFI_HARDWARE_ID, WIFI_RAM_BYTES};
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorNds => NdsMachine,
     new: NdsMachine::new,
     schema_version: NDS_SCHEMA_VERSION

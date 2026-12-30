@@ -21,7 +21,7 @@ use wasmulator_core_api::{
     SystemDescriptor, SystemId, CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_cpu_arm::{Arm7Tdmi, Arm946Es, Cp15, Mode};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot, PAGE_SHIFT};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot, PAGE_SHIFT};
 
 use crate::audio::NdsAudio;
 use crate::bus::{

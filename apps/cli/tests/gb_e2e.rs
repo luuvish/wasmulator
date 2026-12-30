@@ -49,7 +49,7 @@ use wasmulator_gb::{
     GbEffectiveMode, GbMachine, Mbc3Rtc, GBC_BOOT_ROM_BYTES, GB_BOOT_ROM_BYTES, GB_DISPLAY_HEIGHT,
     GB_DISPLAY_WIDTH, MBC3_RTC_BYTES,
 };
-use wasmulator_runtime_common::CheatEngine;
+use wasmulator_runtime::CheatEngine;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

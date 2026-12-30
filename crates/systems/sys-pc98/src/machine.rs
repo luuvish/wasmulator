@@ -3,7 +3,7 @@
 //! [`wasmulator_core_api::Machine`] and [`wasmulator_core_api::DebugInspector`].
 //!
 //! - Supports `Pc9801Vm` (V30 @ 10 MHz), `Pc9801Vx` (80286 @ 10 MHz), and `Pc9821`
-//!   (80386DX @ 33 MHz + 80387 x87 FPU + Stage 2 `wasmulator-runtime-jit`).
+//!   (80386DX @ 33 MHz + 80387 x87 FPU + Stage 2 `wasmulator-jit-wasm`).
 //! - Full clean-room HLE BIOS + embedded `wasmulator-jis-font`, seamlessly overridden by
 //!   optional BYO ROMs (`pc98-bios`, `pc98-font`, `pc98-sound`, `pc98-itf`).
 //! - Compact deterministic `WMLT` SaveState (`<= 50 ms`) with sparse 64 KiB Extended RAM
@@ -17,7 +17,7 @@ use wasmulator_core_api::{
     ResetKind, SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, SystemId,
 };
 use wasmulator_cpu_x86::{seg, CpuX86, WasmJitExecutor, X86Bus, X86Snapshot};
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 use crate::audio::Pc98AudioState;
 use crate::bus::{Pc98Bus, Pc98BusState, DIRTY_PAGE_WORDS, EXT_RAM_CHUNK_BYTES};

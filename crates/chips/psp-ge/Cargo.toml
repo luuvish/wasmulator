@@ -10,7 +10,7 @@ description = "Clean-room PSP GE/GU 3D command processor, WGP1 SHADER_PSP_GU emi
 
 [dependencies]
 wasmulator-core-api = { workspace = true }
-wasmulator-runtime-common = { workspace = true }
+wasmulator-runtime = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]

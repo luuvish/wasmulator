@@ -57,7 +57,7 @@ pub use profile::{
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorPsp => PspMachine,
     new: PspMachine::new_for_wasm,
     schema_version: PSP_SCHEMA_VERSION

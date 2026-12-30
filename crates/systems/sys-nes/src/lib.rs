@@ -3,7 +3,7 @@
 //!
 //! Exposes [`NesMachine`] implementing [`wasmulator_core_api::Machine`] and
 //! [`wasmulator_core_api::DebugInspector`], plus [`WasmulatorNes`] generated via
-//! [`wasmulator_wasm_bridge::export_wasm_machine!`] for `wasm32-unknown-unknown + simd128`.
+//! [`wasmulator_wasm_abi::export_wasm_machine!`] for `wasm32-unknown-unknown + simd128`.
 
 pub mod apu;
 pub mod bus;
@@ -621,7 +621,7 @@ impl Machine for NesMachine {
         let ppu: Ppu = reader.read_section_exact_version("PPU", 1)?;
         self.bus.ppu = ppu;
 
-        let (mut apu, resampler_snap): (Apu, wasmulator_runtime_common::DrcResamplerSnapshot) =
+        let (mut apu, resampler_snap): (Apu, wasmulator_runtime::DrcResamplerSnapshot) =
             reader.read_section_exact_version("APU", 1)?;
         apu.post_load_init(&resampler_snap);
         self.bus.apu = apu;
@@ -680,7 +680,7 @@ impl Machine for NesMachine {
     }
 }
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorNes => NesMachine,
     new: NesMachine::new,
     schema_version: NES_SCHEMA_VERSION

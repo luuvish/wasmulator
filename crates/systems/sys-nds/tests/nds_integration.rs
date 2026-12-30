@@ -19,7 +19,7 @@ use wasmulator_nds::{
     NDS_SCREEN_WIDTH, SHADER_NDS_3D_UNIFORM_SLOT0_BYTES, SHADER_NDS_3D_UNIFORM_SLOT1_BYTES,
     SHADER_NDS_3D_VERTEX_STRIDE,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     decode_wmlt, load_machine_state, save_machine_state, CheatEngine, RewindBuffer, RewindConfig,
     SchemaPolicy,
 };

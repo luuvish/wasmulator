@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Pure-Rust Cranelift IR lowerer and native machine-code compiler for shared
-//! [`wasmulator_runtime_jit::JitIrBlock`] basic blocks.
+//! [`wasmulator_jit_wasm::JitIrBlock`] basic blocks.
 
 use core::ffi::c_void;
 use core::fmt;
@@ -17,7 +17,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
 use target_lexicon::{Architecture, Triple};
-use wasmulator_runtime_jit::{
+use wasmulator_jit_wasm::{
     JitContextLayout, JitExecOutcome, JitIrBlock, JitMemoryBus, JitOp, VReg, MAX_VREGS,
     STORE_FLAG_BAILED_OUT, STORE_FLAG_WROTE_MEMORY,
 };
@@ -178,7 +178,7 @@ impl CompiledNativeBlock {
     /// Safely executes this compiled native block against guest context `ctx` and
     /// memory bus `bus`.
     ///
-    /// Preserves 100% bit-exact ABI parity with [`wasmulator_runtime_jit::IrReferenceRunner`],
+    /// Preserves 100% bit-exact ABI parity with [`wasmulator_jit_wasm::IrReferenceRunner`],
     /// including `max_cycles == 0` early exit, `store_flag`/`store_min`/`store_max`
     /// tracking, and `Bailout` reason propagation.
     pub fn execute<B: JitMemoryBus>(
@@ -453,7 +453,7 @@ fn make_write_sig(module: &JITModule, ptr_ty: types::Type) -> Signature {
 }
 
 // ============================================================================
-// IR Validation (100% matching `wasmulator-runtime-jit`)
+// IR Validation (100% matching `wasmulator-jit-wasm`)
 // ============================================================================
 
 #[inline]

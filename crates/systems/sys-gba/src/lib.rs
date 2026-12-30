@@ -59,7 +59,7 @@ pub use profile::{
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorGba => GbaMachine,
     new: GbaMachine::new,
     schema_version: GBA_SCHEMA_VERSION

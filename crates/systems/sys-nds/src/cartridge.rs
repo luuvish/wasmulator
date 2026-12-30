@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, CoreError, MemoryBlockStorage, StorageError};
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     sha256, LruBlockCache, LruCacheStats, DEFAULT_WASM_CACHE_BLOCKS, LRU_BLOCK_SIZE,
 };
 

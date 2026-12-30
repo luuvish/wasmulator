@@ -29,7 +29,7 @@ const PAGE_GEN_BUCKETS: usize = 64;
 /// Implemented by:
 /// - [`InterpreterExecutor`] — exact single-instruction reference executor
 /// - [`DecodedBlockCache`] — Stage 1 pre-decoded IR superblock cache
-/// - Wave 2 `crates/runtime-jit` dynamic WASM-JIT backend
+/// - Wave 2 `crates/core/jit-wasm` dynamic WASM-JIT backend
 pub trait BlockExecutor: Default {
     /// Execute instructions/blocks until at least `max_cycles` have elapsed
     /// (or `0` if `max_cycles == 0`), or until [`X86Bus::should_yield`] requests exit.

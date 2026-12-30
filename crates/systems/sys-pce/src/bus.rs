@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{CheatEntry, CheatKind, CheatTable};
 use wasmulator_cpu_huc6280::{BusHuC6280, HARDWARE_BANK};
-use wasmulator_runtime_common::{DirtyPageBitset, PAGE_SHIFT};
+use wasmulator_runtime::{DirtyPageBitset, PAGE_SHIFT};
 
 use crate::cdrom::{CdRomUnit, ARCADE_DRAM_BYTES};
 use crate::hle_bios::{build_hle_bios_rom, HLE_BIOS_ROM_BYTES};
@@ -707,7 +707,7 @@ impl PceBus {
         }
     }
 
-    /// Resolves a cheat byte read matching `crates/runtime-common/src/cheat.rs` conventions:
+    /// Resolves a cheat byte read matching `crates/core/runtime/src/cheat.rs` conventions:
     /// - `region_id == 2`: 2 MiB Arcade Card DRAM (`0x00_0000..=0x1F_FFFF`)
     /// - `region_id == 0`:
     ///   - `0x0000..0x2000` or `0x2000..0x4000`: Work RAM (`0x0000..0x1FFF`)

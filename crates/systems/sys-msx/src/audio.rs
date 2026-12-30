@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{AudioSink, CANONICAL_SAMPLE_RATE_HZ};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
 use wasmulator_sound_opl4::{Opl4, Opl4SaveState};
 use wasmulator_sound_opll::{Opll, OpllVariant};
 use wasmulator_sound_psg::{Psg, PsgIoPorts, PsgVariant};

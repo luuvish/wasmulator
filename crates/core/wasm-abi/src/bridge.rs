@@ -6,7 +6,7 @@ use wasmulator_core_api::{
     MemoryBlockStorage, NullAudioSink, OwnedFramebuffer, ResetKind, SliceAudioSink, StepStats,
     SystemDescriptor, CANONICAL_SAMPLE_RATE_HZ, INPUT_FRAME_BYTES,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, CheatEngine, CowBlockStorage, LruBlockCache,
     RewindBuffer, RewindConfig, RewindStats, SchemaPolicy, WmltHeader, WmovMovie, WmovPlayer,
     DEFAULT_COW_BLOCK_SIZE, DEFAULT_REWIND_MAX_BYTES, DEFAULT_WASM_CACHE_BLOCKS, LRU_BLOCK_SIZE,

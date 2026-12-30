@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Linear-memory [`X86JitContext`] ABI layout constants and SSA-friendly IR
-//! lowering helpers enabling Wave 2 `crates/runtime-jit` to compile hot 386
+//! lowering helpers enabling Wave 2 `crates/core/jit-wasm` to compile hot 386
 //! protected-mode basic blocks directly to WebAssembly with minimal glue.
 
 #[cfg(feature = "alloc")]
@@ -11,7 +11,7 @@ use crate::ir::DecodedBlock;
 use crate::state::X86State;
 
 /// Linear-memory byte offsets of [`X86JitContext`] shared between the host CPU
-/// state and Wave 2 `crates/runtime-jit` compiled WebAssembly block functions.
+/// state and Wave 2 `crates/core/jit-wasm` compiled WebAssembly block functions.
 pub mod ctx_off {
     /// `gpr[0..8]` (`EAX..EDI`, `8 × u32` = 32 bytes at offsets `0..32`).
     pub const GPR_BASE: u32 = 0;
@@ -46,7 +46,7 @@ pub mod ctx_off {
 }
 
 /// Flat `#[repr(C)]` linear-memory context synchronized before/after a Stage 2
-/// `crates/runtime-jit` compiled block invocation.
+/// `crates/core/jit-wasm` compiled block invocation.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct X86JitContext {
@@ -190,7 +190,7 @@ pub enum JitWidth {
 }
 
 /// ISA-agnostic flat micro-IR operations lowered from x86 [`DecodedBlock`]s
-/// for direct consumption by Wave 2 `crates/runtime-jit`.
+/// for direct consumption by Wave 2 `crates/core/jit-wasm`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum JitIrOp {
     /// No-op (`NOP`).
@@ -245,7 +245,7 @@ pub enum JitIrOp {
     InterpreterBailout { raw_opcode: u8, is_0f: bool },
 }
 
-/// Lowered IR block ready for Wave 2 `crates/runtime-jit` WebAssembly emission.
+/// Lowered IR block ready for Wave 2 `crates/core/jit-wasm` WebAssembly emission.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JitLoweredBlock {

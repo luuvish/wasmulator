@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use wasmulator_runtime_jit::JitContextLayout;
+use wasmulator_jit_wasm::JitContextLayout;
 
 /// Errors produced when initializing, compiling, or executing native Cranelift
 /// JIT blocks.

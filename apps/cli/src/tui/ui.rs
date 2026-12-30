@@ -2042,7 +2042,7 @@ mod tests {
     use crate::mock::MockMachine;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
-    use wasmulator_runtime_common::CheatEngine;
+    use wasmulator_runtime::CheatEngine;
 
     #[test]
     fn tui_renders_all_4_panels_into_test_backend() {

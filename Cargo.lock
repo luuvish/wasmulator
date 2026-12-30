@@ -2508,6 +2508,8 @@ dependencies = [
  "wasmulator-core-api",
  "wasmulator-gb",
  "wasmulator-gba",
+ "wasmulator-jit-native",
+ "wasmulator-jit-wasm",
  "wasmulator-md",
  "wasmulator-msx",
  "wasmulator-nds",
@@ -2517,9 +2519,7 @@ dependencies = [
  "wasmulator-pce",
  "wasmulator-psp",
  "wasmulator-psx",
- "wasmulator-runtime-common",
- "wasmulator-runtime-jit",
- "wasmulator-runtime-native-jit",
+ "wasmulator-runtime",
  "wasmulator-sms",
  "wasmulator-snes",
  "wasmulator-x68k",
@@ -2564,7 +2564,7 @@ dependencies = [
  "wasmulator-pce",
  "wasmulator-psp",
  "wasmulator-psx",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-sms",
  "wasmulator-snes",
  "wasmulator-x68k",
@@ -2623,8 +2623,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "wasmulator-runtime-jit",
- "wasmulator-runtime-native-jit",
+ "wasmulator-jit-native",
+ "wasmulator-jit-wasm",
 ]
 
 [[package]]
@@ -2658,7 +2658,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
- "wasmulator-runtime-jit",
+ "wasmulator-jit-wasm",
 ]
 
 [[package]]
@@ -2686,8 +2686,8 @@ dependencies = [
  "wasm-bindgen",
  "wasmulator-core-api",
  "wasmulator-cpu-sm83",
- "wasmulator-runtime-common",
- "wasmulator-wasm-bridge",
+ "wasmulator-runtime",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2699,12 +2699,29 @@ dependencies = [
  "wasm-bindgen",
  "wasmulator-core-api",
  "wasmulator-cpu-arm",
- "wasmulator-runtime-common",
- "wasmulator-wasm-bridge",
+ "wasmulator-runtime",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
 name = "wasmulator-jis-font"
+version = "0.1.0"
+
+[[package]]
+name = "wasmulator-jit-native"
+version = "0.1.0"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-native",
+ "target-lexicon",
+ "wasmulator-jit-wasm",
+]
+
+[[package]]
+name = "wasmulator-jit-wasm"
 version = "0.1.0"
 
 [[package]]
@@ -2718,10 +2735,10 @@ dependencies = [
  "wasmulator-core-api",
  "wasmulator-cpu-m68k",
  "wasmulator-cpu-z80",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-sound-opn",
  "wasmulator-sound-sn76489",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2734,12 +2751,12 @@ dependencies = [
  "wasmulator-core-api",
  "wasmulator-cpu-z80",
  "wasmulator-fdc-disk",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-sound-opl4",
  "wasmulator-sound-opll",
  "wasmulator-sound-psg",
  "wasmulator-sound-y8950",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2763,8 +2780,8 @@ dependencies = [
  "wasm-bindgen",
  "wasmulator-core-api",
  "wasmulator-cpu-arm",
- "wasmulator-runtime-common",
- "wasmulator-wasm-bridge",
+ "wasmulator-runtime",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2775,10 +2792,10 @@ dependencies = [
  "wasm-bindgen",
  "wasmulator-core-api",
  "wasmulator-cpu-6502",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-sound-opll",
  "wasmulator-sound-psg",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2792,10 +2809,10 @@ dependencies = [
  "wasmulator-cpu-z80",
  "wasmulator-fdc-disk",
  "wasmulator-jis-font",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-sound-opn",
  "wasmulator-sound-psg",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2813,11 +2830,11 @@ dependencies = [
  "wasmulator-cpu-x86",
  "wasmulator-fdc-disk",
  "wasmulator-jis-font",
- "wasmulator-runtime-common",
- "wasmulator-runtime-jit",
+ "wasmulator-jit-wasm",
+ "wasmulator-runtime",
  "wasmulator-sound-opn",
  "wasmulator-sound-psg",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2832,8 +2849,8 @@ dependencies = [
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
  "wasmulator-cpu-huc6280",
- "wasmulator-runtime-common",
- "wasmulator-wasm-bridge",
+ "wasmulator-runtime",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2848,9 +2865,9 @@ dependencies = [
  "wasmulator-core-api",
  "wasmulator-cpu-mips-allegrex",
  "wasmulator-psp-ge",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-sound-psp",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2861,7 +2878,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wasmulator-core-api",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
 ]
 
 [[package]]
@@ -2876,13 +2893,13 @@ dependencies = [
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
  "wasmulator-cpu-mips-r3000a",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-sound-psx-spu",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
-name = "wasmulator-runtime-common"
+name = "wasmulator-runtime"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
@@ -2890,23 +2907,6 @@ dependencies = [
  "serde",
  "serde_json",
  "wasmulator-core-api",
-]
-
-[[package]]
-name = "wasmulator-runtime-jit"
-version = "0.1.0"
-
-[[package]]
-name = "wasmulator-runtime-native-jit"
-version = "0.1.0"
-dependencies = [
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-native",
- "target-lexicon",
- "wasmulator-runtime-jit",
 ]
 
 [[package]]
@@ -2919,10 +2919,10 @@ dependencies = [
  "wasm-bindgen",
  "wasmulator-core-api",
  "wasmulator-cpu-z80",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-sound-opll",
  "wasmulator-sound-sn76489",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2935,9 +2935,9 @@ dependencies = [
  "wasmulator-core-api",
  "wasmulator-cpu-65816",
  "wasmulator-cpu-spc700",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-snes-coproc",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -3025,14 +3025,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasmulator-wasm-bridge"
+name = "wasmulator-wasm-abi"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "wasm-bindgen",
  "wasmulator-core-api",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
 ]
 
 [[package]]
@@ -3047,9 +3047,9 @@ dependencies = [
  "wasmulator-cpu-m68k",
  "wasmulator-fdc-disk",
  "wasmulator-jis-font",
- "wasmulator-runtime-common",
+ "wasmulator-runtime",
  "wasmulator-sound-opm",
- "wasmulator-wasm-bridge",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]

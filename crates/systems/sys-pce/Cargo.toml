@@ -15,8 +15,8 @@ crate-type = ["cdylib", "rlib"]
 wasmulator-core-api = { workspace = true }
 wasmulator-cpu-huc6280 = { workspace = true, features = ["serde", "std"] }
 wasmulator-cdrom-drive = { workspace = true }
-wasmulator-runtime-common = { workspace = true }
-wasmulator-wasm-bridge = { workspace = true, features = ["host-block-imports"] }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, features = ["host-block-imports"] }
 postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

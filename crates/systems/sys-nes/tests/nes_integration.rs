@@ -19,7 +19,7 @@ use wasmulator_core_api::{
 use wasmulator_nes::cartridge::{Mirroring, INES_MAGIC};
 use wasmulator_nes::mappers::{Cartridge, Mapper, PrgPageMapping};
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion, WasmulatorNes, NES_SCHEMA_VERSION};
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, xxhash64, CheatEngine, RewindBuffer, RewindConfig,
     SchemaPolicy,
 };

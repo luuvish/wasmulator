@@ -50,7 +50,7 @@ pub use sa1::{Sa1, SA1_DEFAULT_BWRAM_BYTES, SA1_IRAM_BYTES, SA1_MAX_BWRAM_BYTES}
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorSnes => SnesMachine,
     new: SnesMachine::new,
     schema_version: SNES_SCHEMA_VERSION

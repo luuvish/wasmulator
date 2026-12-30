@@ -17,11 +17,11 @@ use wasmulator_core_api::{
     SystemId, VecAudioSink,
 };
 use wasmulator_cpu_m68k::BusM68k;
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, xxhash64, CheatEngine, RewindBuffer, RewindConfig,
     SchemaPolicy, WmovMovie, WmovPlayer, DEFAULT_REWIND_MAX_BYTES, WCOV_HEADER_LEN, WCOV_MAGIC,
 };
-use wasmulator_wasm_bridge::{HostBlockCallbacks, WasmMachineBridge};
+use wasmulator_wasm_abi::{HostBlockCallbacks, WasmMachineBridge};
 use wasmulator_x68k::{
     firmware_ids, media_slots, WasmulatorX68k, X68kMachine, X68kProfile, X68kVideoOptions,
     X68030_HIGH_RAM_BASE, X68K_SCHEMA_VERSION,

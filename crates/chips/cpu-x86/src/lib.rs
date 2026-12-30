@@ -18,7 +18,7 @@
 //!   - Stage 1 [`DecodedBlockCache`] — pre-decoded IR superblocks with O(1) 4 KiB
 //!     physical page dirty-generation SMC invalidation and HLT/idle-loop fusion
 //!   - [`jit_lower`] — linear-memory [`X86JitContext`] ABI layout + flat IR
-//!     lowering helper for Wave 2 `crates/runtime-jit`
+//!     lowering helper for Wave 2 `crates/core/jit-wasm`
 //! - Compact deterministic `serde` [`X86Snapshot`] excluding host caches.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -66,7 +66,7 @@ pub use wasm_jit::{WasmJitExecutor, X86_JIT_LAYOUT};
 /// Type alias for Stage 1 x86 CPU using [`DecodedBlockCache`].
 pub type X86Cpu = CpuX86<DecodedBlockCache>;
 
-/// Type alias for Stage 2 x86 CPU using [`WasmJitExecutor`] backed by `wasmulator-runtime-jit`.
+/// Type alias for Stage 2 x86 CPU using [`WasmJitExecutor`] backed by `wasmulator-jit-wasm`.
 #[cfg(feature = "runtime-jit")]
 pub type X86JitCpu = CpuX86<WasmJitExecutor>;
 

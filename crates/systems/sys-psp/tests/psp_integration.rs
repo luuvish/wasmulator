@@ -31,7 +31,7 @@ use wasmulator_psp::{
 };
 use wasmulator_psp_ge::regs::{cmd, encode_ge_float24, pack_ge_cmd};
 use wasmulator_psp_ge::CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK;
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, CheatEngine, RewindBuffer, RewindConfig, SchemaPolicy,
 };
 

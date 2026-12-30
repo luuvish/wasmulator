@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Native 64-bit Stage 2B Cranelift JIT backend for wasmulator.
 //!
-//! Translates shared [`wasmulator_runtime_jit::JitIrBlock`] superblocks to native
+//! Translates shared [`wasmulator_jit_wasm::JitIrBlock`] superblocks to native
 //! `x86_64` / `aarch64` machine code via pure-Rust Cranelift (`cranelift-codegen`
 //! and `cranelift-jit`), exposing a 100% safe public API while maintaining
-//! bit-exact parity with [`wasmulator_runtime_jit::IrReferenceRunner`].
+//! bit-exact parity with [`wasmulator_jit_wasm::IrReferenceRunner`].
 //!
 //! # Safety Invariants
 //!
@@ -17,7 +17,7 @@
 //!   host C-ABI signature emitted by the IR lowerer.
 //! - Guest context slices are statically bounds-checked against `JitContextLayout`
 //!   at compile time and length-checked at call time.
-//! - Guest context and [`wasmulator_runtime_jit::JitMemoryBus`] pointers passed
+//! - Guest context and [`wasmulator_jit_wasm::JitMemoryBus`] pointers passed
 //!   into compiled code originate from distinct `&mut` references and remain
 //!   valid and non-aliasing for the entire synchronous invocation.
 //!
@@ -40,7 +40,7 @@ pub use cache::{
 };
 pub use compiler::{CompiledNativeBlock, CraneliftJitCompiler, MAX_IR_OPS};
 pub use error::NativeJitError;
-pub use wasmulator_runtime_jit::{
+pub use wasmulator_jit_wasm::{
     JitContextLayout, JitExecOutcome, JitIrBlock, JitMemoryBus, JitOp, VReg, DEFAULT_HOT_THRESHOLD,
     MAX_VREGS, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, STORE_FLAG_BAILED_OUT, STORE_FLAG_WROTE_MEMORY,
 };

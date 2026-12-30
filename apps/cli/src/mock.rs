@@ -9,7 +9,7 @@ use wasmulator_core_api::{
     MediaSlotDescriptor, MemoryRegionDesc, PixelFormat, RegisterEntry, ResetKind, SaveStateReader,
     SaveStateWriter, StepStats, SystemDescriptor, SystemId, VideoDebugSnapshot, VideoLayerInfo,
 };
-use wasmulator_runtime_common::{sha256, DirtyPageBitset, PAGE_SIZE};
+use wasmulator_runtime::{sha256, DirtyPageBitset, PAGE_SIZE};
 
 const MOCK_BUTTONS: &[ButtonDescriptor] = &[
     ButtonDescriptor {

@@ -19,7 +19,7 @@ use wasmulator_core_api::{
     SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_cpu_mips_r3000a::{cop0, CpuR3000a, R3000aState};
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     CheatEngine, DrcConfig, DrcResampler, DrcResamplerSnapshot, Sha256, PAGE_SHIFT,
 };
 use wasmulator_sound_psx_spu::PsxSpuSnapshot;

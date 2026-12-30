@@ -3,12 +3,12 @@
 //! - Yamaha YM2612 (OPN2) via `wasmulator-sound-opn` (`OpnVariant::Ym2612`, 6 FM channels,
 //!   LFO, stereo panning, Ch3 special mode, Ch6 8-bit PCM DAC, optional discrete ladder effect)
 //! - Sega DCSG PSG via `wasmulator-sound-sn76489` (`Sn76489::new_sega()`, 3 square + 1 noise)
-//! - Master-clock catch-up mixer feeding `wasmulator-runtime-common`'s 16-tap+ SIMD windowed-Sinc
+//! - Master-clock catch-up mixer feeding `wasmulator-runtime`'s 16-tap+ SIMD windowed-Sinc
 //!   48 kHz [`DrcResampler`] with zero per-frame/per-sample heap allocations.
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{AudioSink, CANONICAL_SAMPLE_RATE_HZ};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
 use wasmulator_sound_opn::{NoIoPorts, OpnChip, OpnSnapshot, OpnVariant};
 use wasmulator_sound_sn76489::{Sn76489, Sn76489Snapshot};
 

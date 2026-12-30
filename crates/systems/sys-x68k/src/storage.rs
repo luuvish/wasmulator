@@ -12,7 +12,7 @@ use wasmulator_core_api::{BlockStorage, CoreError, StorageError};
 use wasmulator_fdc_disk::{
     Upd765, Upd765Error, Upd765MediaKind, Upd765Snapshot, XdfImage, XDF_IMAGE_SIZE,
 };
-use wasmulator_runtime_common::{CowBlockStorage, DEFAULT_COW_BLOCK_SIZE};
+use wasmulator_runtime::{CowBlockStorage, DEFAULT_COW_BLOCK_SIZE};
 
 use crate::profile::{X68K_PERIPH_CLOCK_HZ, X68K_SCSI_ROM_BYTES};
 

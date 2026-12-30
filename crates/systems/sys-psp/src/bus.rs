@@ -9,7 +9,7 @@
 
 use wasmulator_cpu_mips_allegrex::{AllegrexState, BusMips, SyscallAction};
 use wasmulator_psp_ge::{GeMemory, PspGe};
-use wasmulator_runtime_common::{FastmemPageTable, PageKind, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
+use wasmulator_runtime::{FastmemPageTable, PageKind, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
 use wasmulator_sound_psp::{PspAudioMixer, SasCore};
 
 use crate::hle::{PspHleKernel, SYSCALL_CALLBACK_RET_TRAMPOLINE, SYSCALL_THREAD_EXIT_TRAMPOLINE};

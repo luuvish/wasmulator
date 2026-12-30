@@ -5,7 +5,7 @@
 //! - Dual 8-bit Signed Direct Sound FIFOs (`FIFO_A` at `0x0400_00A0`, `FIFO_B` at `0x0400_00A4`),
 //!   32-byte circular queues clocked by Timers 0/1 with DMA1/DMA2 refill requests (`len <= 16`)
 //! - `SOUNDCNT_L`, `SOUNDCNT_H`, `SOUNDCNT_X`, and `SOUNDBIAS` DAC mixing -> native `32,768 Hz`
-//!   stereo `f32` samples fed into `wasmulator-runtime-common::DrcResampler` (16-tap+ SIMD Sinc
+//!   stereo `f32` samples fed into `wasmulator-runtime::DrcResampler` (16-tap+ SIMD Sinc
 //!   48 kHz).
 //!
 //! Zero `dyn` and zero heap allocations in the hot audio step loop.

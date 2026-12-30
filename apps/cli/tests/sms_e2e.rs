@@ -44,7 +44,7 @@ use wasmulator_cli::tui::graphics::{encode_kitty_rgba, encode_sixel_rgba, Graphi
 use wasmulator_cli::tui::state::TuiApp;
 use wasmulator_cli::tui::ui::draw_tui;
 use wasmulator_core_api::{button_bits, SystemId};
-use wasmulator_runtime_common::{CheatEngine, WmovMovie};
+use wasmulator_runtime::{CheatEngine, WmovMovie};
 use wasmulator_sms::{
     build_synthetic_gg_smoke_rom, build_synthetic_sms_smoke_rom, SmsMachine, SmsProfile,
 };

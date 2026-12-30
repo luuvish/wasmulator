@@ -39,7 +39,7 @@ use wasmulator_cli::tui::graphics::{encode_kitty_rgba, encode_sixel_rgba, Graphi
 use wasmulator_cli::tui::state::TuiApp;
 use wasmulator_cli::tui::ui::draw_tui;
 use wasmulator_core_api::{button_bits, pointer_flags, SystemId};
-use wasmulator_runtime_common::CheatEngine;
+use wasmulator_runtime::CheatEngine;
 use wasmulator_snes::{compute_snes_checksum, layer_mask, MappingMode, SnesMachine};
 
 fn repo_root() -> PathBuf {

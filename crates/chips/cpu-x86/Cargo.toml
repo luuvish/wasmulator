@@ -12,11 +12,11 @@ description = "Clean-room x86 (8086/8088, NEC V30, 80286, 80386DX) + 80387 x87 F
 default = ["alloc", "runtime-jit"]
 alloc = []
 std = ["alloc"]
-runtime-jit = ["alloc", "dep:wasmulator-runtime-jit"]
+runtime-jit = ["alloc", "dep:wasmulator-jit-wasm"]
 
 [dependencies]
 serde = { workspace = true }
-wasmulator-runtime-jit = { workspace = true, optional = true }
+wasmulator-jit-wasm = { workspace = true, optional = true }
 
 [dev-dependencies]
 miniz_oxide = { workspace = true }

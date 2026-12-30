@@ -15,7 +15,7 @@ use wasmulator_pc88::{
     build_synthetic_smoke_d88, build_t88_image, firmware_ids, media_slots, smoke_addrs,
     Pc88BootMode, Pc88Config, Pc88Machine, Pc88Profile, PC88_SCHEMA_VERSION,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, CheatEngine, RewindBuffer, RewindConfig, SchemaPolicy,
 };
 

@@ -21,7 +21,7 @@ use wasmulator_gba::{
     BIOS_LATCH_POST_BOOT, BIOS_LATCH_POST_SWI, GBA_BIOS_BYTES, GBA_BIOS_CHECKSUM, GBA_FPS_DEN,
     GBA_FPS_NUM, GBA_SCHEMA_VERSION, GBA_SCREEN_HEIGHT, GBA_SCREEN_WIDTH,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     decode_wmlt, load_machine_state, save_machine_state, xxhash64, CheatEngine, RewindBuffer,
     RewindConfig, SchemaPolicy,
 };

@@ -15,7 +15,7 @@ use wasmulator_core_api::{
     ResetKind, SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, SystemId,
 };
 use wasmulator_cpu_z80::{BusZ80, CpuZ80, CPU_Z80_STATE_BYTES};
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 use crate::audio::Pc88AudioState;
 use crate::bus::{Pc88Bus, Pc88BusState, EXRAM_BANK_SIZE, MAIN_RAM_SIZE};

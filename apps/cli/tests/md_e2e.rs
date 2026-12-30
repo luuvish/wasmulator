@@ -44,7 +44,7 @@ use wasmulator_cli::tui::state::TuiApp;
 use wasmulator_cli::tui::ui::draw_tui;
 use wasmulator_core_api::{button_bits, SystemId};
 use wasmulator_md::{build_synthetic_smoke_rom, smoke_addrs, MdMachine};
-use wasmulator_runtime_common::{CheatEngine, WmovMovie};
+use wasmulator_runtime::{CheatEngine, WmovMovie};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("wasmulator-md-e2e-{tag}-{}", std::process::id()));

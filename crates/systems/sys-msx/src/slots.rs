@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::CoreError;
-use wasmulator_runtime_common::{FastmemPageTable, PAGE_SIZE};
+use wasmulator_runtime::{FastmemPageTable, PAGE_SIZE};
 
 use crate::megarom::{Cartridge, CartridgeSaveState, MapperKind};
 use crate::profile::{MsxConfig, MsxProfile};
@@ -1322,7 +1322,7 @@ mod tests {
         // Verify DirtyPageBitset recorded page 0 (seg 0 offset 0) and page 1020 (seg 255 * 4)
         slots.take_dirty_pages(&mut dirty);
         let mut pages = Vec::new();
-        wasmulator_runtime_common::DirtyPageBitset::for_each_dirty_bit(&dirty, |p| pages.push(p));
+        wasmulator_runtime::DirtyPageBitset::for_each_dirty_bit(&dirty, |p| pages.push(p));
         assert_eq!(pages, vec![0, 255 * 4]);
     }
 

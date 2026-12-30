@@ -62,7 +62,7 @@ pub use video::{
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorX68k => X68kMachine,
     new: X68kMachine::new,
     schema_version: X68K_SCHEMA_VERSION

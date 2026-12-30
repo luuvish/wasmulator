@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{AudioSink, CANONICAL_SAMPLE_RATE_HZ};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
 use wasmulator_sound_opm::{
     mix_stereo_f32, Msm6258, Msm6258Clock, Msm6258Snapshot, OpmSnapshot, Ym2151,
     OPM_CLOCKS_PER_SAMPLE, YM2151_X68K_CLOCK_HZ, YM2151_X68K_SAMPLE_RATE_HZ,

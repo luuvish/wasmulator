@@ -27,7 +27,7 @@ use wasmulator_core_api::{
     StorageError, SystemId, CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_cpu_mips_r3000a::BusR3000a;
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, CheatEngine, RewindBuffer, RewindConfig, SchemaPolicy,
 };
 use wasmulator_sound_psx_spu::{encode_adpcm_block, reg as spu_reg, spucnt, AdpcmFlags};

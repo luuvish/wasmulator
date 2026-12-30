@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{button_bits, CheatEntry, CheatTable, InputFrame};
 use wasmulator_cpu_6502::Bus6502;
-use wasmulator_runtime_common::{EventScheduler, FastmemPageTable, SchedulerSnapshot};
+use wasmulator_runtime::{EventScheduler, FastmemPageTable, SchedulerSnapshot};
 
 use crate::apu::Apu;
 use crate::cartridge::BatterySaveSlot;

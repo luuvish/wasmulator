@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, CoreError, StorageError};
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 use crate::profile::SmsEffectiveProfile;
 

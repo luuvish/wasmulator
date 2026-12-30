@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use wasmulator_runtime_jit::{
+use wasmulator_jit_wasm::{
     JitContextLayout, JitExecOutcome, JitIrBlock, JitMemoryBus, DEFAULT_HOT_THRESHOLD, PAGE_MASK,
     PAGE_SHIFT, PAGE_SIZE,
 };
@@ -15,11 +15,11 @@ use crate::error::NativeJitError;
 use crate::CraneliftJitCompiler;
 
 /// Fixed number of direct-mapped cache slots (`2048`, power of two), matching
-/// [`wasmulator_runtime_jit::CACHE_SLOTS`].
+/// [`wasmulator_jit_wasm::CACHE_SLOTS`].
 pub const CACHE_SLOTS: usize = 2048;
 
 /// Fixed number of 4 KiB page-generation SMC buckets (`4096`, power of two),
-/// matching [`wasmulator_runtime_jit::PAGE_GEN_BUCKETS`].
+/// matching [`wasmulator_jit_wasm::PAGE_GEN_BUCKETS`].
 pub const PAGE_GEN_BUCKETS: usize = 4096;
 
 /// Maximum individual pages invalidated in a range before escalating to `invalidate_all`.
@@ -40,7 +40,7 @@ pub struct NativeJitStats {
     pub native_bytes_emitted: u64,
     /// Total self-modifying code invalidation events (page or global).
     pub smc_invalidations: u64,
-    /// Total compiled block executions that exited via [`wasmulator_runtime_jit::JitOp::Bailout`].
+    /// Total compiled block executions that exited via [`wasmulator_jit_wasm::JitOp::Bailout`].
     pub bailouts: u64,
     /// Total times the shared executable code arena was reclaimed and reset.
     pub arena_resets: u64,
@@ -215,7 +215,7 @@ impl NativeBlockCodeCache {
         &self.compiler
     }
 
-    /// Direct-mapped slot hash matching [`wasmulator_runtime_jit::BlockCodeCache::slot_index`].
+    /// Direct-mapped slot hash matching [`wasmulator_jit_wasm::BlockCodeCache::slot_index`].
     #[inline(always)]
     #[must_use]
     pub const fn slot_index(guest_pc: u32) -> usize {
@@ -482,7 +482,7 @@ impl NativeBlockCodeCache {
         Ok(outcome)
     }
 
-    /// Unified hot-path entry point matching [`wasmulator_runtime_jit::BlockCodeCache::execute_or_promote`]:
+    /// Unified hot-path entry point matching [`wasmulator_jit_wasm::BlockCodeCache::execute_or_promote`]:
     /// - Executes immediately on a valid compiled cache hit (zero heap allocation).
     /// - On a cold block below `hot_threshold`, returns `Ok(None)` so the caller can
     ///   execute Stage 1 IR / interpreter.

@@ -9,7 +9,7 @@ use wasmulator_core_api::{
     VideoDebugSnapshot, VideoLayerInfo,
 };
 use wasmulator_cpu_arm::disassemble_at as disasm_arm_at;
-use wasmulator_runtime_common::PAGE_SHIFT;
+use wasmulator_runtime::PAGE_SHIFT;
 
 use crate::bus::{GbaPeekBus, EWRAM_BYTES, IWRAM_BYTES};
 use crate::cartridge::FLASH_128K_BYTES;

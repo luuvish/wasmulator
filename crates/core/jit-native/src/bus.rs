@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! C-ABI memory bus vtable bridging compiled Cranelift native code safely back
-//! into any Rust [`wasmulator_runtime_jit::JitMemoryBus`] implementation.
+//! into any Rust [`wasmulator_jit_wasm::JitMemoryBus`] implementation.
 
 use core::ffi::c_void;
 
-use wasmulator_runtime_jit::JitMemoryBus;
+use wasmulator_jit_wasm::JitMemoryBus;
 
 /// C-ABI function signature of every compiled native Cranelift basic block:
 /// `(ctx_ptr, max_cycles, bus_ptr, vtable_ptr) -> elapsed_cycles`.

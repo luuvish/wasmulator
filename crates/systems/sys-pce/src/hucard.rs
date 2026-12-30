@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::CoreError;
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 /// HuCard 8 KiB bank size.
 pub const HUCARD_BANK_BYTES: usize = 8192;

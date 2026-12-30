@@ -21,7 +21,7 @@ use wasmulator_psp::{
     build_synthetic_smoke_elf, PspConfig, PspMachine, PSP_SCHEMA_VERSION, PSP_SCREEN_HEIGHT,
     PSP_SCREEN_WIDTH,
 };
-use wasmulator_runtime_common::{load_machine_state, save_machine_state, SchemaPolicy};
+use wasmulator_runtime::{load_machine_state, save_machine_state, SchemaPolicy};
 
 /// Builds a minimal valid MIPS32 little-endian static ELF32 running `code_words` at
 /// `0x0890_0000` (clean-room user RAM).

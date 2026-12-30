@@ -18,7 +18,7 @@ use wasmulator_cpu_z80::BusZ80;
 use wasmulator_fdc_disk::{
     FdcController, FdcSnapshot, Tc8566BusLayout, Wd2793BusLayout, MAX_SECTOR_SIZE,
 };
-use wasmulator_runtime_common::{EventScheduler, SchedulerSnapshot};
+use wasmulator_runtime::{EventScheduler, SchedulerSnapshot};
 use wasmulator_sound_psg::PsgIoPorts;
 
 use crate::audio::MsxAudioMixer;

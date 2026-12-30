@@ -14,7 +14,7 @@ use wasmulator_core_api::{
     button_bits, FrameContext, InputFrame, Machine, NullAudioSink, OwnedFramebuffer, VecAudioSink,
 };
 use wasmulator_md::{MdMachine, MD_SCHEMA_VERSION};
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, sha256, RewindBuffer, RewindConfig, SchemaPolicy,
 };
 

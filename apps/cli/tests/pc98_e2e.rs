@@ -43,7 +43,7 @@ use wasmulator_cli::tui::state::TuiApp;
 use wasmulator_cli::tui::ui::draw_tui;
 use wasmulator_core_api::{InputFrame, KeyboardLayout, SystemId};
 use wasmulator_pc98::{firmware_sizes, Pc98Machine, Pc98Profile, ResolvedSoundBoard, WCOV_MAGIC};
-use wasmulator_runtime_common::{CheatEngine, WmovMovie};
+use wasmulator_runtime::{CheatEngine, WmovMovie};
 
 const TELEMETRY_LINEAR: u32 = 0x0F000;
 const OPEN_TEST_FILES: &[&str] = &[

@@ -4,7 +4,7 @@
 //! - Side-effect-free HuC6280 disassembly
 //! - Inspectable memory regions (`WRAM`, `BRAM`, `ARCADE_DRAM`, `CD_RAM`, `SUPER_CD_RAM`,
 //!   `ADPCM_RAM`, `VDC1_VRAM`, `VDC2_VRAM`, `VDC1_SATB`, `VDC2_SATB`, `VCE_CRAM`, `CPU_BUS`, `ROM`)
-//!   aligned with `apps/web` RAM Search and `crates/runtime-common/src/cheat.rs`
+//!   aligned with `apps/web` RAM Search and `crates/core/runtime/src/cheat.rs`
 //! - Video debug snapshot (VDC1/VDC2/VPC/VCE state & palettes) and breakpoints.
 
 use wasmulator_core_api::{
@@ -12,7 +12,7 @@ use wasmulator_core_api::{
     VideoDebugSnapshot, VideoLayerInfo,
 };
 use wasmulator_cpu_huc6280::{disassemble_at, BusHuC6280};
-use wasmulator_runtime_common::PAGE_SHIFT;
+use wasmulator_runtime::PAGE_SHIFT;
 
 use crate::adpcm::ADPCM_RAM_BYTES;
 use crate::bus::SGX_WRAM_BYTES;
@@ -24,7 +24,7 @@ use crate::vdc::{cr_bits, VDC_SATB_WORDS, VDC_VRAM_WORDS};
 
 /// Inspectable PC Engine / SuperGrafx / CD-ROM² / Arcade Card memory regions.
 ///
-/// Region IDs align with `crates/runtime-common/src/cheat.rs` and `crates/wasm-bridge`:
+/// Region IDs align with `crates/core/runtime/src/cheat.rs` and `crates/core/wasm-abi`:
 /// - `0`: `WRAM` (8 KiB PCE / 32 KiB SuperGrafx + 21-bit physical aliases)
 /// - `1`: `BRAM` (2 KiB `HUBM` Backup RAM)
 /// - `2`: `ARCADE_DRAM` (2 MiB Arcade Card DRAM)

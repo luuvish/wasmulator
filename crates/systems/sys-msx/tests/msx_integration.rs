@@ -27,7 +27,7 @@ use wasmulator_msx::vdp::ScreenMode;
 use wasmulator_msx::{
     MsxConfig, MsxFdcKind, MsxMachine, MsxProfile, MsxRegion, WasmulatorMsx, MSX_SCHEMA_VERSION,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, sha256, xxhash64, CheatEngine, RewindBuffer,
     RewindConfig, SchemaPolicy,
 };

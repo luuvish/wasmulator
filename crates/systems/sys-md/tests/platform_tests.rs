@@ -20,7 +20,7 @@ use wasmulator_md::{
     build_synthetic_smoke_rom, media_slots, MdAudio, MdEffectiveRegion, MdMachine, WasmulatorMd,
     MD_SCHEMA_VERSION,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, sha256, CheatEngine, MdGameGenieDecoder, RewindBuffer,
     RewindConfig, SchemaPolicy,
 };

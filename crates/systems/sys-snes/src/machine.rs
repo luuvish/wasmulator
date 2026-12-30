@@ -16,7 +16,7 @@ use wasmulator_core_api::{
 };
 use wasmulator_cpu_65816::{Cpu65816, CPU_65816_STATE_BYTES};
 use wasmulator_cpu_spc700::{SDsp, Spc700SectionSnapshot, SDSP_SAMPLE_RATE_HZ};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler};
+use wasmulator_runtime::{DrcConfig, DrcResampler};
 use wasmulator_snes_coproc::{Dsp1Variant, Upd77c25};
 
 use crate::bus::{ActiveCoprocessor, SnesBus, SnesSchedulerState, WRAM_BYTES, WRAM_PAGES};

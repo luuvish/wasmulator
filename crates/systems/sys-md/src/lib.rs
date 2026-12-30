@@ -58,7 +58,7 @@ pub use vdp::{
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorMd => MdMachine,
     new: MdMachine::new,
     schema_version: MD_SCHEMA_VERSION
