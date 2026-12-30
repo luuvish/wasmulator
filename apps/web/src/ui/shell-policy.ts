@@ -57,6 +57,7 @@ import {
   type N64Region,
   type N64RspMode,
   type N64RuntimeConfig,
+  type N64VideoOptions,
   type Nds3dScale,
   type NdsDualScreenLayout,
   type NdsRuntimeConfig,
@@ -416,6 +417,48 @@ export function n64SaveFilename(mediaKey: string): string {
 export function n64MempakFilename(portIndex: number): string {
   const clamped = Math.max(0, Math.min(3, Math.trunc(portIndex)));
   return `n64-mempak-p${clamped + 1}.mpk`;
+}
+
+/**
+ * Locked Local Native Server `set_config` JSON payload keys for Nintendo 64 runtime controls,
+ * matching `crates/host/server/src/session.rs::op_set_config`.
+ */
+export interface N64ServerConfigPatch {
+  readonly n64RspMode?: N64RspMode;
+  readonly n64RdpMode?: N64RdpMode;
+  readonly n64ExpansionPak?: boolean;
+  readonly n64Region?: N64Region;
+  readonly viAaDivot?: boolean;
+  readonly viGamma?: boolean;
+  readonly widescreen16x9?: boolean;
+  readonly controllerPaks?: [N64PakKind, N64PakKind, N64PakKind, N64PakKind];
+  readonly internalScale?: N643dScale;
+}
+
+export function buildN64VideoOptionsServerPatch(
+  options: N64VideoOptions,
+): Record<string, unknown> {
+  return {
+    n64RdpMode: options.rdpMode,
+    internalScale: options.internalScale,
+    viAaDivot: Boolean(options.viAaDivot),
+    viGamma: Boolean(options.viGamma),
+    widescreen16x9: Boolean(options.widescreen16x9),
+  };
+}
+
+export function buildN64ServerConfigPayload(config: N64RuntimeConfig): Record<string, unknown> {
+  return {
+    n64RspMode: config.rspMode,
+    n64RdpMode: config.videoOptions.rdpMode,
+    n64ExpansionPak: Boolean(config.expansionPak),
+    n64Region: config.region,
+    viAaDivot: Boolean(config.videoOptions.viAaDivot),
+    viGamma: Boolean(config.videoOptions.viGamma),
+    widescreen16x9: Boolean(config.videoOptions.widescreen16x9),
+    controllerPaks: [...config.controllerPaks],
+    internalScale: config.videoOptions.internalScale,
+  };
 }
 
 export interface Pc88FirmwareStatusSummary {

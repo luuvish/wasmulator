@@ -166,6 +166,8 @@ import type {
 import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
 import type { WmulUtilityModalElement } from "./components/wmul-utility-modal.js";
 import {
+  buildN64ServerConfigPayload,
+  buildN64VideoOptionsServerPatch,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
@@ -245,6 +247,7 @@ import {
   X68K_HLE_DEFAULT_BADGE,
   x68kCowOverlayKey,
   type GlobalShortcutAction,
+  type N64ServerConfigPatch,
   type Pc88FirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
@@ -254,6 +257,8 @@ import {
 import { ToastManager } from "./toast.js";
 
 export {
+  buildN64ServerConfigPayload,
+  buildN64VideoOptionsServerPatch,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
@@ -333,6 +338,7 @@ export {
   X68K_HLE_DEFAULT_BADGE,
   x68kCowOverlayKey,
   type GlobalShortcutAction,
+  type N64ServerConfigPatch,
   type Pc88FirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
   type SecondaryDisplayUiPolicy,
@@ -1883,6 +1889,7 @@ export class WasmulatorApp {
       this.applyCustomShaderJson(filename, jsonText);
     });
     this.root.addEventListener("wmul:calibration-change", (ev) => {
+      const prevScale3d = this.calibration.scale3d;
       this.calibration = (ev as CustomEvent<{ calibration: CalibrationConfig }>).detail.calibration;
       this.workerClient?.setCalibration(this.calibration);
       void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
@@ -1902,6 +1909,19 @@ export class WasmulatorApp {
           internal3dScale: this.calibration.scale3d,
         };
         void this.opfs.saveJson(PSP_CONFIG_STORAGE_KEY, this.pspConfig);
+      } else if (this.systemSlug === "n64") {
+        const rawScale = this.calibration.scale3d;
+        const internalScale = rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+        if (internalScale !== this.n64Config.videoOptions.internalScale) {
+          this.n64Config = {
+            ...this.n64Config,
+            videoOptions: { ...this.n64Config.videoOptions, internalScale },
+          };
+          void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
+        }
+      }
+      if (this.calibration.scale3d !== prevScale3d) {
+        this.forwardServerConfig({ internalScale: this.calibration.scale3d });
       }
     });
     this.root.addEventListener("wmul:snes-region-change", (ev) => {
@@ -2247,6 +2267,7 @@ export class WasmulatorApp {
       this.n64Config = { ...this.n64Config, region };
       void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
       this.workerClient?.setN64Region(region);
+      this.forwardServerConfig({ n64Region: region });
       this.displayPanelEl.update({
         systemSlug: this.systemSlug,
         n64Config: this.n64Config,
@@ -2259,6 +2280,7 @@ export class WasmulatorApp {
       this.n64Config = { ...this.n64Config, rspMode: mode };
       void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
       this.workerClient?.setN64RspMode(mode);
+      this.forwardServerConfig({ n64RspMode: mode });
       this.displayPanelEl.update({
         systemSlug: this.systemSlug,
         n64Config: this.n64Config,
@@ -2273,6 +2295,7 @@ export class WasmulatorApp {
       };
       void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
       this.workerClient?.setN64RdpMode(mode);
+      this.forwardServerConfig({ n64RdpMode: mode });
       this.displayPanelEl.update({
         systemSlug: this.systemSlug,
         n64Config: this.n64Config,
@@ -2290,6 +2313,7 @@ export class WasmulatorApp {
       this.n64Config = { ...this.n64Config, expansionPak: Boolean(enabled) };
       void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
       this.workerClient?.setN64ExpansionPak(this.n64Config.expansionPak);
+      this.forwardServerConfig({ n64ExpansionPak: this.n64Config.expansionPak });
       this.displayPanelEl.update({
         systemSlug: this.systemSlug,
         n64Config: this.n64Config,
@@ -2321,6 +2345,7 @@ export class WasmulatorApp {
       void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
       this.workerClient?.setN64VideoOptions(this.n64Config.videoOptions);
       this.workerClient?.setCalibration(this.calibration);
+      this.forwardServerConfig(buildN64VideoOptionsServerPatch(this.n64Config.videoOptions));
       this.displayPanelEl.update({
         systemSlug: this.systemSlug,
         calibration: this.calibration,
@@ -2335,6 +2360,7 @@ export class WasmulatorApp {
       this.n64Config = { ...this.n64Config, controllerPaks: nextPaks };
       void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
       this.workerClient?.setN64ControllerPak(p, pak);
+      this.forwardServerConfig({ controllerPaks: [...this.n64Config.controllerPaks] });
       this.refreshInputPanel();
       void this.refreshStoragePanel();
       const label = pak === "rumble" ? "Rumble Pak" : pak === "mempak" ? "Controller Pak" : "None";
@@ -3127,6 +3153,9 @@ export class WasmulatorApp {
       try {
         await this.serverCore.loadSystem(slug);
         this.serverSystemLoaded = true;
+        if (slug === "n64") {
+          this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
+        }
         this.pacer.resetClock();
         this.toolbarEl.update({ systemSlug: slug, mediaName: null, serverConnected: true });
       } catch (err) {
@@ -4839,6 +4868,16 @@ export class WasmulatorApp {
     this.toast.show(`Returned to Pure WASM (${reason}).`, "info", 3500);
   }
 
+  private forwardServerConfig(patch: Record<string, unknown> & N64ServerConfigPatch): void {
+    if (!this.serverConnected || !this.serverCore) return;
+    void this.serverCore.setConfig(patch).catch((err) => {
+      this.toast.show(
+        `Local Server config update failed: ${err instanceof Error ? err.message : String(err)}`,
+        "warn",
+      );
+    });
+  }
+
   private async refreshServerLibrary(): Promise<void> {
     if (!this.serverConnected || !this.serverCore) return;
     this.serverPanelEl.update({ libraryLoading: true, libraryError: null });
@@ -4875,6 +4914,9 @@ export class WasmulatorApp {
       });
       this.pacer.resetClock();
       await this.applyDescriptorToUi(desc);
+      if (desc.slug === "n64") {
+        this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
+      }
       this.toolbarEl.update({
         systemSlug: desc.slug,
         mediaName: this.currentMediaName,

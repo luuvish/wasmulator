@@ -80,7 +80,7 @@ vec3 ccRgbB(uint sel, vec4 comb, vec4 tex0, vec4 prim, vec4 shade, vec4 env) {
   return vec3(0.0);
 }
 
-vec3 ccRgbC(uint sel, vec4 comb, vec4 tex0, vec4 prim, vec4 shade, vec4 env, float primLod) {
+vec3 ccRgbC(uint sel, vec4 comb, vec4 tex0, vec4 prim, vec4 shade, vec4 env, float lodFrac, float primLod) {
   if (sel == 0u) return comb.rgb;
   if (sel == 1u || sel == 2u) return tex0.rgb;
   if (sel == 3u) return prim.rgb;
@@ -92,7 +92,8 @@ vec3 ccRgbC(uint sel, vec4 comb, vec4 tex0, vec4 prim, vec4 shade, vec4 env, flo
   if (sel == 10u) return vec3(prim.a);
   if (sel == 11u) return vec3(shade.a);
   if (sel == 12u) return vec3(env.a);
-  if (sel == 13u || sel == 14u) return vec3(primLod);
+  if (sel == 13u) return vec3(lodFrac);
+  if (sel == 14u) return vec3(primLod);
   if (sel == 15u) return vec3(1.0);
   return vec3(0.0);
 }
@@ -117,12 +118,13 @@ float ccAlphaAbd(uint sel, vec4 comb, vec4 tex0, vec4 prim, vec4 shade, vec4 env
   return 0.0;
 }
 
-float ccAlphaC(uint sel, vec4 tex0, vec4 prim, vec4 shade, vec4 env, float primLod) {
-  if (sel == 0u || sel == 6u) return primLod;
+float ccAlphaC(uint sel, vec4 tex0, vec4 prim, vec4 shade, vec4 env, float lodFrac, float primLod) {
+  if (sel == 0u) return lodFrac;
   if (sel == 1u || sel == 2u) return tex0.a;
   if (sel == 3u) return prim.a;
   if (sel == 4u) return shade.a;
   if (sel == 5u) return env.a;
+  if (sel == 6u) return primLod;
   return 0.0;
 }
 
@@ -147,7 +149,9 @@ void main() {
   uint other_hi = u0.combine_regs.z;
   uint other_lo = u0.combine_regs.w;
   uint cycle_type = (other_hi >> 20u) & 3u;
+  bool tex_lod_en = ((other_hi >> 16u) & 1u) != 0u;
   float prim_lod = clamp(v_fog_z.y, 0.0, 1.0);
+  float lod_frac = tex_lod_en ? 0.0 : 1.0;
 
   vec4 combined = v_color;
   if (cycle_type == 2u) {
@@ -174,28 +178,37 @@ void main() {
     uint d_a1 = combine_lo & 7u;
 
     vec4 z4 = vec4(0.0);
-    vec3 rgb0 = (ccRgbA(a_rgb0, z4, tex0, u0.prim_color, v_color, u0.env_color) -
-      ccRgbB(b_rgb0, z4, tex0, u0.prim_color, v_color, u0.env_color)) *
-      ccRgbC(c_rgb0, z4, tex0, u0.prim_color, v_color, u0.env_color, prim_lod) +
-      ccRgbD(d_rgb0, z4, tex0, u0.prim_color, v_color, u0.env_color);
-    float a0 = (ccAlphaAbd(a_a0, z4, tex0, u0.prim_color, v_color, u0.env_color) -
-      ccAlphaAbd(b_a0, z4, tex0, u0.prim_color, v_color, u0.env_color)) *
-      ccAlphaC(c_a0, tex0, u0.prim_color, v_color, u0.env_color, prim_lod) +
-      ccAlphaAbd(d_a0, z4, tex0, u0.prim_color, v_color, u0.env_color);
-    vec4 c0 = clamp(vec4(rgb0, a0), vec4(0.0), vec4(1.0));
+    if (cycle_type != 1u) {
+      // Hardware 1-Cycle mode evaluates Cycle 1 (sub_a_rgb1..add_a1), NOT Cycle 0
+      vec3 rgb1 = (ccRgbA(a_rgb1, z4, tex0, u0.prim_color, v_color, u0.env_color) -
+        ccRgbB(b_rgb1, z4, tex0, u0.prim_color, v_color, u0.env_color)) *
+        ccRgbC(c_rgb1, z4, tex0, u0.prim_color, v_color, u0.env_color, lod_frac, prim_lod) +
+        ccRgbD(d_rgb1, z4, tex0, u0.prim_color, v_color, u0.env_color);
+      float a1 = (ccAlphaAbd(a_a1, z4, tex0, u0.prim_color, v_color, u0.env_color) -
+        ccAlphaAbd(b_a1, z4, tex0, u0.prim_color, v_color, u0.env_color)) *
+        ccAlphaC(c_a1, tex0, u0.prim_color, v_color, u0.env_color, lod_frac, prim_lod) +
+        ccAlphaAbd(d_a1, z4, tex0, u0.prim_color, v_color, u0.env_color);
+      combined = clamp(vec4(rgb1, a1), vec4(0.0), vec4(1.0));
+    } else {
+      vec3 rgb0 = (ccRgbA(a_rgb0, z4, tex0, u0.prim_color, v_color, u0.env_color) -
+        ccRgbB(b_rgb0, z4, tex0, u0.prim_color, v_color, u0.env_color)) *
+        ccRgbC(c_rgb0, z4, tex0, u0.prim_color, v_color, u0.env_color, lod_frac, prim_lod) +
+        ccRgbD(d_rgb0, z4, tex0, u0.prim_color, v_color, u0.env_color);
+      float a0 = (ccAlphaAbd(a_a0, z4, tex0, u0.prim_color, v_color, u0.env_color) -
+        ccAlphaAbd(b_a0, z4, tex0, u0.prim_color, v_color, u0.env_color)) *
+        ccAlphaC(c_a0, tex0, u0.prim_color, v_color, u0.env_color, lod_frac, prim_lod) +
+        ccAlphaAbd(d_a0, z4, tex0, u0.prim_color, v_color, u0.env_color);
+      vec4 c0 = clamp(vec4(rgb0, a0), vec4(0.0), vec4(1.0));
 
-    if (cycle_type == 1u) {
       vec3 rgb1 = (ccRgbA(a_rgb1, c0, tex0, u0.prim_color, v_color, u0.env_color) -
         ccRgbB(b_rgb1, c0, tex0, u0.prim_color, v_color, u0.env_color)) *
-        ccRgbC(c_rgb1, c0, tex0, u0.prim_color, v_color, u0.env_color, prim_lod) +
+        ccRgbC(c_rgb1, c0, tex0, u0.prim_color, v_color, u0.env_color, lod_frac, prim_lod) +
         ccRgbD(d_rgb1, c0, tex0, u0.prim_color, v_color, u0.env_color);
       float a1 = (ccAlphaAbd(a_a1, c0, tex0, u0.prim_color, v_color, u0.env_color) -
         ccAlphaAbd(b_a1, c0, tex0, u0.prim_color, v_color, u0.env_color)) *
-        ccAlphaC(c_a1, tex0, u0.prim_color, v_color, u0.env_color, prim_lod) +
+        ccAlphaC(c_a1, tex0, u0.prim_color, v_color, u0.env_color, lod_frac, prim_lod) +
         ccAlphaAbd(d_a1, c0, tex0, u0.prim_color, v_color, u0.env_color);
       combined = clamp(vec4(rgb1, a1), vec4(0.0), vec4(1.0));
-    } else {
-      combined = c0;
     }
   } else if (v_textured) {
     combined = clamp(tex0 * v_color, vec4(0.0), vec4(1.0));
@@ -203,21 +216,36 @@ void main() {
 
   bool alpha_compare_en = (other_lo & 1u) != 0u;
   bool cvg_x_alpha = (other_lo & 0x1000u) != 0u;
-  if (alpha_compare_en && combined.a < u0.blend_color.a) {
+  if (cycle_type != 3u && alpha_compare_en && combined.a < u0.blend_color.a) {
     discard;
   }
-  if (cvg_x_alpha && combined.a < 0.004) {
+  if (cycle_type != 3u && cvg_x_alpha && combined.a < 0.004) {
     discard;
   }
 
+  bool force_blend = (other_lo & 0x4000u) != 0u;
   vec3 out_rgb = combined.rgb;
-  if (fog_en) {
+  float out_a = combined.a;
+  if (cycle_type == 0u && !force_blend) {
+    uint p0 = (other_lo >> 30u) & 3u;
+    if (p0 == 1u) {
+      out_a = 0.0;
+    } else if (p0 == 2u) {
+      out_rgb = u0.blend_color.rgb;
+      out_a = 1.0;
+    } else if (p0 == 3u) {
+      out_rgb = u0.fog_color.rgb;
+      out_a = 1.0;
+    }
+  }
+
+  if (fog_en && cycle_type < 2u) {
     float fog_f = clamp(v_fog_z.x, 0.0, 1.0);
     out_rgb = mix(out_rgb, u0.fog_color.rgb, fog_f);
   }
 
   float _keep = (u0.vi_flags.x + u0.vi_flags.y + u0.vi_flags.w + u0.fog_color.a) * 0.0;
-  fragColor = vec4(clamp(out_rgb, vec3(0.0), vec3(1.0)), clamp(combined.a + _keep, 0.0, 1.0));
+  fragColor = vec4(clamp(out_rgb, vec3(0.0), vec3(1.0)), clamp(out_a + _keep, 0.0, 1.0));
 }
 
 #endif

@@ -69,7 +69,7 @@ fn cc_rgb_b(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, shade: 
   return vec3<f32>(0.0);
 }
 
-fn cc_rgb_c(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32) -> vec3<f32> {
+fn cc_rgb_c(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, lod_frac: f32, prim_lod: f32) -> vec3<f32> {
   if (sel == 0u) { return comb.rgb; }
   if (sel == 1u) { return tex0.rgb; }
   if (sel == 2u) { return tex0.rgb; }
@@ -82,7 +82,8 @@ fn cc_rgb_c(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, shade: 
   if (sel == 10u) { return vec3<f32>(prim.a); }
   if (sel == 11u) { return vec3<f32>(shade.a); }
   if (sel == 12u) { return vec3<f32>(env.a); }
-  if (sel == 13u || sel == 14u) { return vec3<f32>(prim_lod); }
+  if (sel == 13u) { return vec3<f32>(lod_frac); }
+  if (sel == 14u) { return vec3<f32>(prim_lod); }
   if (sel == 15u) { return vec3<f32>(1.0); }
   return vec3<f32>(0.0);
 }
@@ -107,12 +108,13 @@ fn cc_alpha_abd(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, sha
   return 0.0;
 }
 
-fn cc_alpha_c(sel: u32, tex0: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32) -> f32 {
-  if (sel == 0u || sel == 6u) { return prim_lod; }
+fn cc_alpha_c(sel: u32, tex0: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, lod_frac: f32, prim_lod: f32) -> f32 {
+  if (sel == 0u) { return lod_frac; }
   if (sel == 1u || sel == 2u) { return tex0.a; }
   if (sel == 3u) { return prim.a; }
   if (sel == 4u) { return shade.a; }
   if (sel == 5u) { return env.a; }
+  if (sel == 6u) { return prim_lod; }
   return 0.0;
 }
 
@@ -153,7 +155,9 @@ fn fs_n64_rdp(in: VsOut) -> @location(0) vec4<f32> {
   let other_hi = u0.combine_regs.z;
   let other_lo = u0.combine_regs.w;
   let cycle_type = (other_hi >> 20u) & 3u;
+  let tex_lod_en = ((other_hi >> 16u) & 1u) != 0u;
   let prim_lod = clamp(in.fog_z.y, 0.0, 1.0);
+  let lod_frac = select(1.0, 0.0, tex_lod_en);
 
   var combined = in.color;
   if (cycle_type == 2u) {
@@ -182,28 +186,37 @@ fn fs_n64_rdp(in: VsOut) -> @location(0) vec4<f32> {
     let d_a1 = combine_lo & 7u;
 
     let z4 = vec4<f32>(0.0);
-    let rgb0 = (cc_rgb_a(a_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color) -
-      cc_rgb_b(b_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
-      cc_rgb_c(c_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color, prim_lod) +
-      cc_rgb_d(d_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color);
-    let a0 = (cc_alpha_abd(a_a0, z4, tex0, u0.prim_color, in.color, u0.env_color) -
-      cc_alpha_abd(b_a0, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
-      cc_alpha_c(c_a0, tex0, u0.prim_color, in.color, u0.env_color, prim_lod) +
-      cc_alpha_abd(d_a0, z4, tex0, u0.prim_color, in.color, u0.env_color);
-    let c0 = clamp(vec4<f32>(rgb0, a0), vec4<f32>(0.0), vec4<f32>(1.0));
+    if (cycle_type != 1u) {
+      // Hardware 1-Cycle mode evaluates Cycle 1 (sub_a_rgb1..add_a1), NOT Cycle 0
+      let rgb1 = (cc_rgb_a(a_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color) -
+        cc_rgb_b(b_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
+        cc_rgb_c(c_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
+        cc_rgb_d(d_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color);
+      let a1 = (cc_alpha_abd(a_a1, z4, tex0, u0.prim_color, in.color, u0.env_color) -
+        cc_alpha_abd(b_a1, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
+        cc_alpha_c(c_a1, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
+        cc_alpha_abd(d_a1, z4, tex0, u0.prim_color, in.color, u0.env_color);
+      combined = clamp(vec4<f32>(rgb1, a1), vec4<f32>(0.0), vec4<f32>(1.0));
+    } else {
+      let rgb0 = (cc_rgb_a(a_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color) -
+        cc_rgb_b(b_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
+        cc_rgb_c(c_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
+        cc_rgb_d(d_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color);
+      let a0 = (cc_alpha_abd(a_a0, z4, tex0, u0.prim_color, in.color, u0.env_color) -
+        cc_alpha_abd(b_a0, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
+        cc_alpha_c(c_a0, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
+        cc_alpha_abd(d_a0, z4, tex0, u0.prim_color, in.color, u0.env_color);
+      let c0 = clamp(vec4<f32>(rgb0, a0), vec4<f32>(0.0), vec4<f32>(1.0));
 
-    if (cycle_type == 1u) {
       let rgb1 = (cc_rgb_a(a_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color) -
         cc_rgb_b(b_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color)) *
-        cc_rgb_c(c_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color, prim_lod) +
+        cc_rgb_c(c_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
         cc_rgb_d(d_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color);
       let a1 = (cc_alpha_abd(a_a1, c0, tex0, u0.prim_color, in.color, u0.env_color) -
         cc_alpha_abd(b_a1, c0, tex0, u0.prim_color, in.color, u0.env_color)) *
-        cc_alpha_c(c_a1, tex0, u0.prim_color, in.color, u0.env_color, prim_lod) +
+        cc_alpha_c(c_a1, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
         cc_alpha_abd(d_a1, c0, tex0, u0.prim_color, in.color, u0.env_color);
       combined = clamp(vec4<f32>(rgb1, a1), vec4<f32>(0.0), vec4<f32>(1.0));
-    } else {
-      combined = c0;
     }
   } else if (v_textured) {
     combined = clamp(tex0 * in.color, vec4<f32>(0.0), vec4<f32>(1.0));
@@ -212,21 +225,37 @@ fn fs_n64_rdp(in: VsOut) -> @location(0) vec4<f32> {
   // Alpha compare & coverage discard (other_lo bit 0 = ALPHA_COMPARE_EN, bit 12 = CVG_X_ALPHA)
   let alpha_compare_en = (other_lo & 1u) != 0u;
   let cvg_x_alpha = (other_lo & 0x1000u) != 0u;
-  if (alpha_compare_en && combined.a < u0.blend_color.a) {
+  if (cycle_type != 3u && alpha_compare_en && combined.a < u0.blend_color.a) {
     discard;
   }
-  if (cvg_x_alpha && combined.a < 0.004) {
+  if (cycle_type != 3u && cvg_x_alpha && combined.a < 0.004) {
     discard;
   }
 
-  // Distance fog (tex_flags bit 6)
+  // 1-Cycle Blender (force_blend == 0): select Operand P via blend_m1a_0()
+  let force_blend = (other_lo & 0x4000u) != 0u;
   var out_rgb = combined.rgb;
-  if (fog_en) {
+  var out_a = combined.a;
+  if (cycle_type == 0u && !force_blend) {
+    let p0 = (other_lo >> 30u) & 3u;
+    if (p0 == 1u) {
+      out_a = 0.0;
+    } else if (p0 == 2u) {
+      out_rgb = u0.blend_color.rgb;
+      out_a = 1.0;
+    } else if (p0 == 3u) {
+      out_rgb = u0.fog_color.rgb;
+      out_a = 1.0;
+    }
+  }
+
+  // Distance fog (tex_flags bit 6)
+  if (fog_en && cycle_type < 2u) {
     let fog_f = clamp(in.fog_z.x, 0.0, 1.0);
     out_rgb = mix(out_rgb, u0.fog_color.rgb, fog_f);
   }
 
   // Keep locked 96-byte Uniform Slot 0 layout statically live
   let _keep = (u0.vi_flags.x + u0.vi_flags.y + u0.vi_flags.w + u0.fog_color.a) * 0.0;
-  return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(combined.a + _keep, 0.0, 1.0));
+  return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(out_a + _keep, 0.0, 1.0));
 }

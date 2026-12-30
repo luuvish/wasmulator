@@ -86,6 +86,18 @@ import {
 } from "../src/renderer/gpu-command-decoder.js";
 import { ShaderPipelineId } from "../src/renderer/types.js";
 import {
+  LocalServerCore,
+  type ServerWebSocketLike,
+} from "../src/server/local-server-core.js";
+import {
+  decodeServerMessage,
+  encodeAuthOk,
+  encodeControlResp,
+  ServerMsgType,
+} from "../src/server/protocol.js";
+import {
+  buildN64ServerConfigPayload,
+  buildN64VideoOptionsServerPatch,
   N64_CONFIG_STORAGE_KEY,
   N64_HLE_PIF_BOOT_BADGE,
   n64MempakFilename,
@@ -684,4 +696,135 @@ test("MockCore('n64') full lifecycle: Compute LLE + HLE WGP1 streams, GameShark 
   assert.equal(decodedMovie.frames.length, 2);
 
   core.dispose();
+});
+
+test("LocalServerCore N64 config forwarding uses locked op_set_config JSON keys and app-shell forwards all 6 controls + internalScale", async () => {
+  // 1. Pure payload builders emit exact locked JSON keys matching crates/host/server/src/session.rs
+  const cfg = resolveN64RuntimeConfig({
+    region: "pal",
+    rspMode: "hle",
+    expansionPak: false,
+    controllerPaks: ["rumble", "mempak", "none", "rumble"],
+    videoOptions: {
+      internalScale: 4,
+      rdpMode: "hle",
+      viAaDivot: false,
+      viGamma: true,
+      widescreen16x9: true,
+    },
+  });
+  assert.deepEqual(buildN64ServerConfigPayload(cfg), {
+    n64RspMode: "hle",
+    n64RdpMode: "hle",
+    n64ExpansionPak: false,
+    n64Region: "pal",
+    viAaDivot: false,
+    viGamma: true,
+    widescreen16x9: true,
+    controllerPaks: ["rumble", "mempak", "none", "rumble"],
+    internalScale: 4,
+  });
+  assert.deepEqual(buildN64VideoOptionsServerPatch(cfg.videoOptions), {
+    n64RdpMode: "hle",
+    internalScale: 4,
+    viAaDivot: false,
+    viGamma: true,
+    widescreen16x9: true,
+  });
+
+  // 2. End-to-end LocalServerCore.setConfig wire RPC check over mock ServerWebSocketLike
+  class MockWs implements ServerWebSocketLike {
+    binaryType = "arraybuffer";
+    readyState = 0;
+    onopen: ((ev: unknown) => void) | null = null;
+    onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+    onerror: ((ev: unknown) => void) | null = null;
+    onmessage: ((ev: { data: unknown }) => void) | null = null;
+    readonly sent: Uint8Array[] = [];
+    send(data: Uint8Array | ArrayBuffer): void {
+      this.sent.push(data instanceof Uint8Array ? new Uint8Array(data) : new Uint8Array(data));
+    }
+    close(): void {
+      this.readyState = 3;
+    }
+    open(): void {
+      this.readyState = 1;
+      this.onopen?.({});
+    }
+    recv(bytes: Uint8Array): void {
+      this.onmessage?.({
+        data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      });
+    }
+  }
+
+  let ws!: MockWs;
+  const server = new LocalServerCore({
+    webSocketFactory() {
+      ws = new MockWs();
+      return ws;
+    },
+  });
+  const connectP = server.connect({ hostPort: "127.0.0.1:17890", token: "n64-tok" });
+  await Promise.resolve();
+  ws.open();
+  ws.recv(
+    encodeAuthOk({
+      protocolVersion: 1,
+      sessionToken: "n64-sess",
+      hostKind: "rust-cli",
+      gpuBackend: "wgpu-metal",
+      jitBackend: "cranelift",
+      availableSystems: ["n64"],
+      rewindCapMb: 256,
+      hasLocalLibrary: true,
+    }),
+  );
+  await connectP;
+
+  const patches: Record<string, unknown>[] = [
+    { n64Region: "pal" },
+    { n64RspMode: "hle" },
+    { n64RdpMode: "webgpu-lle" },
+    { n64ExpansionPak: false },
+    buildN64VideoOptionsServerPatch(cfg.videoOptions),
+    { controllerPaks: ["rumble", "mempak", "none", "rumble"] },
+    { internalScale: 3 },
+  ];
+
+  for (const patch of patches) {
+    const before = ws.sent.length;
+    const rpcP = server.setConfig(patch);
+    assert.equal(ws.sent.length, before + 1);
+    const decoded = decodeServerMessage(ws.sent[ws.sent.length - 1]!);
+    assert.equal(decoded.type, ServerMsgType.ControlReq);
+    if (decoded.type === ServerMsgType.ControlReq) {
+      assert.equal(decoded.payload.op, "set_config");
+      assert.deepEqual(decoded.payload.params, patch);
+      ws.recv(encodeControlResp({ reqId: decoded.payload.reqId, ok: true, result: { ok: true } }));
+    }
+    await rpcP;
+  }
+  server.dispose();
+
+  // 3. Verify app-shell.ts wires all 6 wmul:n64-*-change listeners + internalScale to forwardServerConfig -> serverCore.setConfig
+  const appShellSrc = readFileSync(resolve(process.cwd(), "src/ui/app-shell.ts"), "utf8");
+  assert.ok(appShellSrc.includes("this.serverCore.setConfig(patch)"));
+  assert.ok(appShellSrc.includes("this.forwardServerConfig({ n64Region: region })"));
+  assert.ok(appShellSrc.includes("this.forwardServerConfig({ n64RspMode: mode })"));
+  assert.ok(appShellSrc.includes("this.forwardServerConfig({ n64RdpMode: mode })"));
+  assert.ok(
+    appShellSrc.includes("this.forwardServerConfig({ n64ExpansionPak: this.n64Config.expansionPak })"),
+  );
+  assert.ok(
+    appShellSrc.includes(
+      "this.forwardServerConfig(buildN64VideoOptionsServerPatch(this.n64Config.videoOptions))",
+    ),
+  );
+  assert.ok(
+    appShellSrc.includes(
+      "this.forwardServerConfig({ controllerPaks: [...this.n64Config.controllerPaks] })",
+    ),
+  );
+  assert.ok(appShellSrc.includes("this.forwardServerConfig({ internalScale: this.calibration.scale3d })"));
 });

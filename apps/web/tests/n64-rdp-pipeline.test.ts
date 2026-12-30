@@ -31,6 +31,8 @@ import {
   N64_RDP_CMD,
   N64_RDP_LLE_SLOT,
   N64_RDP_TMEM_BYTES,
+  N64_RDP_TMEM_MARKER_HI_PREFIX,
+  N64_RDP_TMEM_MARKER_LO,
   N64_RDP_TMEM_SLOT,
   N64_RDP_UNIFORM_SLOT0_BYTES,
   N64_RDP_VERTEX_STRIDE_BYTES,
@@ -470,12 +472,23 @@ test("N64 RDP WGSL & GLSL shader files stay byte-exact with n64-rdp-shaders.ts a
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("z_val * 8.0"));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("fn eval_combiner_2cycle("));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("fn eval_blender_cycle("));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("fn apply_rdp_blender("));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("fn select_blend_p("));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("fn decode_z_word("));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("active_tmem_word_offset"));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("0x544d454du"));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("op == 0x32u || op == 0x34u"));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("color_is_zbuf"));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("rdram_color"));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("rdram_z"));
 
-  // HLE WGSL + GLSL structural checks (OpenGL clip Z mapping in WGSL, 2-cycle combiner, fog, alpha compare)
+  // HLE WGSL + GLSL structural checks (OpenGL clip Z mapping in WGSL, Cycle-1 combiner, lod_frac, m1a_0)
   assert.ok(N64_RDP_WGSL.includes("(pos.z + safe_w) * 0.5"));
   assert.ok(N64_RDP_WGSL.includes("fn cc_rgb_a("));
+  assert.ok(N64_RDP_WGSL.includes("lod_frac"));
+  assert.ok(N64_RDP_WGSL.includes("(other_lo >> 30u) & 3u"));
+  assert.ok(N64_RDP_GLSL.includes("lod_frac"));
+  assert.ok(N64_RDP_GLSL.includes("(other_lo >> 30u) & 3u"));
   assert.ok(N64_RDP_COMPOSITE_WGSL.includes("median3"));
   assert.ok(N64_RDP_COMPOSITE_WGSL.includes("apply_vi_gamma"));
 
@@ -785,6 +798,8 @@ test("WebGpuBackend dispatches Compute Parallel LLE RDP when Slot 4 RDP1 + bit 0
 
   // 2. WebGpuBackend Compute Parallel LLE RDP + HLE Fallback + VI Composite
   const computeDispatches: Array<readonly [number, number, number]> = [];
+  const tmemWriteSizes: number[] = [];
+  const tmemBufferSizes: number[] = [];
   let computePipelinesCreated = 0;
   let copyBufToTexCalls = 0;
   let gpuPresentPipelines: string[] = [];
@@ -792,7 +807,7 @@ test("WebGpuBackend dispatches Compute Parallel LLE RDP when Slot 4 RDP1 + bit 0
   const fakeDevice = {
     queue: {
       writeBuffer: (
-        _buf: unknown,
+        buf: { label?: string },
         _off: number,
         data: BufferSource,
         _dOff?: number,
@@ -800,19 +815,27 @@ test("WebGpuBackend dispatches Compute Parallel LLE RDP when Slot 4 RDP1 + bit 0
       ) => {
         const bytes = size ?? data.byteLength;
         assert.equal(bytes & 3, 0, "WebGPU writeBuffer size must be 4-byte aligned");
+        if (buf?.label === "wmul-n64-rdp-tmem") {
+          tmemWriteSizes.push(bytes);
+        }
       },
       writeTexture: () => {},
       submit: () => {},
     },
     lost: new Promise(() => {}),
     createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
-    createBuffer: (desc?: { label?: string }) => ({
-      label: desc?.label ?? "buf",
-      mapAsync: async () => {},
-      getMappedRange: () => new ArrayBuffer(320 * 240 * 4),
-      unmap: () => {},
-      destroy: () => {},
-    }),
+    createBuffer: (desc?: { label?: string; size?: number }) => {
+      if (desc?.label === "wmul-n64-rdp-tmem" && typeof desc.size === "number") {
+        tmemBufferSizes.push(desc.size);
+      }
+      return {
+        label: desc?.label ?? "buf",
+        mapAsync: async () => {},
+        getMappedRange: () => new ArrayBuffer(320 * 240 * 4),
+        unmap: () => {},
+        destroy: () => {},
+      };
+    },
     createTexture: (desc?: { label?: string }) => ({
       label: desc?.label ?? "tex",
       createView: () => ({}),
@@ -948,6 +971,35 @@ test("WebGpuBackend dispatches Compute Parallel LLE RDP when Slot 4 RDP1 + bit 0
     assert.equal(hleM.rttCaptures, 1);
     assert.equal(hleM.rttBinds, 1);
 
+    // Multi-snapshot Slot 5 TMEM (3 × 4096 = 12288 B) grows tmemBuffer & uploads full slice
+    const multiTmemBuilder = new GpuCommandStreamBuilder(16384);
+    multiTmemBuilder.pushBeginPass(0, 0, 0, 1.0);
+    multiTmemBuilder.pushBindPipeline(ShaderPipelineId.N64Rdp, N64_PIPELINE_FLAG.COMPUTE_LLE);
+    const multiRdp1 = packN64Rdp1Payload(
+      {
+        fbWidth: 320,
+        fbHeight: 240,
+        fbOrigin: 0x00100000,
+        fbFormatSize: 2,
+        zbOrigin: 0x00200000,
+        flags: 1 | N64_RDP1_FLAG.TMEM_DIRTY,
+      },
+      [
+        { hi: (N64_RDP_TMEM_MARKER_HI_PREFIX << 16) | 2, lo: N64_RDP_TMEM_MARKER_LO },
+        { hi: (N64_RDP_CMD.SYNC_FULL << 24), lo: 0 },
+      ],
+    );
+    multiTmemBuilder.pushSetUniforms(N64_RDP_LLE_SLOT, multiRdp1);
+    multiTmemBuilder.pushSetUniforms(N64_RDP_TMEM_SLOT, new Uint8Array(N64_RDP_TMEM_BYTES * 3));
+    multiTmemBuilder.pushEndPass();
+    const multiMetrics = gpuBackend.executeGpuCommands(multiTmemBuilder.toOwnedBytes(), 1, 4);
+    assert.equal(multiMetrics.computeLleDispatched, true);
+    assert.equal(tmemWriteSizes[tmemWriteSizes.length - 1], N64_RDP_TMEM_BYTES * 3);
+    assert.ok(
+      tmemBufferSizes[tmemBufferSizes.length - 1]! >= N64_RDP_TMEM_BYTES * 3,
+      `Expected resized TMEM buffer >= 12288 B, got ${tmemBufferSizes[tmemBufferSizes.length - 1]}`,
+    );
+
     gpuBackend.dispose();
   } finally {
     if (prevNavDesc) {
@@ -957,4 +1009,314 @@ test("WebGpuBackend dispatches Compute Parallel LLE RDP when Slot 4 RDP1 + bit 0
     g.GPUTextureUsage = prevTex;
     g.GPUShaderStage = prevStage;
   }
+});
+
+function buildComputeLleOnlyStream(
+  cmds: readonly N64Rdp1Command64[],
+  tmem: Uint8Array,
+  opts: { fbWidth?: number; fbHeight?: number; fbOrigin?: number; zbOrigin?: number; fbFormatSize?: number } = {},
+): Uint8Array {
+  const fbW = opts.fbWidth ?? 160;
+  const fbH = opts.fbHeight ?? 120;
+  const b = new GpuCommandStreamBuilder(Math.max(16384, tmem.byteLength + cmds.length * 8 + 1024));
+  b.pushBeginPass(0, 0, 0xff000000, 1.0);
+  b.pushBindPipeline(ShaderPipelineId.N64Rdp, N64_PIPELINE_FLAG.COMPUTE_LLE);
+  b.pushSetUniforms(0, packN64RdpUniformSlot0(createDefaultN64RdpSlot0(1, fbW, fbH)));
+  const rdp1 = packN64Rdp1Payload(
+    {
+      fbWidth: fbW,
+      fbHeight: fbH,
+      fbOrigin: opts.fbOrigin ?? 0x00100000,
+      fbFormatSize: opts.fbFormatSize ?? 2,
+      zbOrigin: opts.zbOrigin ?? 0x00200000,
+      flags: 1 | N64_RDP1_FLAG.TMEM_DIRTY | N64_RDP1_FLAG.ZBUF_ENABLE,
+    },
+    cmds,
+  );
+  b.pushSetUniforms(N64_RDP_LLE_SLOT, rdp1);
+  b.pushSetUniforms(N64_RDP_TMEM_SLOT, tmem);
+  b.pushEndPass();
+  return b.toOwnedBytes();
+}
+
+function cmdFillRect(xl: number, yl: number, xh: number, yh: number): N64Rdp1Command64 {
+  return {
+    hi:
+      ((N64_RDP_CMD.FILL_RECTANGLE & 0x3f) << 24) |
+      (((xh << 2) & 0xfff) << 12) |
+      ((yh << 2) & 0xfff),
+    lo: (((xl << 2) & 0xfff) << 12) | ((yl << 2) & 0xfff),
+  };
+}
+
+function cmdTexRect(
+  op: number,
+  tid: number,
+  xl: number,
+  yl: number,
+  xh: number,
+  yh: number,
+  s0: number,
+  t0: number,
+  dsdx: number,
+  dtdy: number,
+): [N64Rdp1Command64, N64Rdp1Command64] {
+  const s16 = (v: number) => Math.round(v) & 0xffff;
+  return [
+    {
+      hi: ((op & 0x3f) << 24) | (((xh << 2) & 0xfff) << 12) | ((yh << 2) & 0xfff),
+      lo: ((tid & 7) << 24) | (((xl << 2) & 0xfff) << 12) | ((yl << 2) & 0xfff),
+    },
+    {
+      hi: (s16(s0 * 32) << 16) | s16(t0 * 32),
+      lo: (s16(dsdx * 1024) << 16) | s16(dtdy * 1024),
+    },
+  ];
+}
+
+function cmdTriEdge(
+  op: number,
+  lft: number,
+  tid: number,
+  yh: number,
+  ym: number,
+  yl: number,
+  xl: number,
+  dxldy: number,
+  xh: number,
+  dxhdy: number,
+  xm: number,
+  dxmdy: number,
+): N64Rdp1Command64[] {
+  const fx16 = (v: number) => Math.round(v * 65536) >>> 0;
+  return [
+    {
+      hi: ((op & 0x3f) << 24) | ((lft & 1) << 23) | ((tid & 7) << 16) | ((yl << 2) & 0x3fff),
+      lo: (((ym << 2) & 0x3fff) << 16) | ((yh << 2) & 0x3fff),
+    },
+    { hi: fx16(xl), lo: fx16(dxldy) },
+    { hi: fx16(xh), lo: fx16(dxhdy) },
+    { hi: fx16(xm), lo: fx16(dxmdy) },
+  ];
+}
+
+test("Phase 14 QA fixes: Cycle-1 combiner, LOD_FRACTION=1.0, blender m1a_0, and FillTriangle striped fill", () => {
+  // 1. Cycle-1 combiner (SET_COMBINE = 3C0000C1_0F2001FF: Cycle 0 all zero, Cycle 1 = TEXEL0, Alpha = TEXEL0_A * LOD_FRAC)
+  //    with tex_lod_en = 0 -> LOD_FRACTION defaults to 1.0 even though prim_lod_frac = 0.0!
+  const tmem = new Uint8Array(N64_RDP_TMEM_BYTES);
+  // Texel (0,0) = opaque blue RGBA5551 (0x003F), Texel (1,0) = transparent black (0x0000)
+  tmem[0] = 0x00;
+  tmem[1] = 0x3f;
+  tmem[2] = 0x00;
+  tmem[3] = 0x00;
+
+  const makeCycle1TexStream = (texLodEn: boolean): Uint8Array => {
+    const otherHi = texLodEn ? (0x002830 | (1 << 16)) : 0x002830;
+    const cmds: N64Rdp1Command64[] = [
+      { hi: (N64_RDP_CMD.SET_COLOR_IMAGE << 24) | (2 << 19) | 159, lo: 0x00100000 },
+      { hi: (N64_RDP_CMD.SET_SCISSOR << 24), lo: ((160 << 2) << 12) | (120 << 2) },
+      // Fill yellow background (RGBA5551 0xFFC1)
+      { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | (3 << 20), lo: 0 },
+      { hi: (N64_RDP_CMD.SET_FILL_COLOR << 24), lo: 0xffc1ffc1 },
+      cmdFillRect(0, 0, 159, 119),
+      // SetTile RGBA16 line=1 tmem=0, SetTileSize (0,0)-(3,3)
+      { hi: (N64_RDP_CMD.SET_TILE << 24) | (2 << 19) | (1 << 9), lo: 0 },
+      { hi: (N64_RDP_CMD.SET_TILE_SIZE << 24), lo: ((3 << 2) << 12) | (3 << 2) },
+      // 1-Cycle mode + force_blend = 1 (CLR_IN*A_IN + CLR_MEM*(1-A_IN)) + non-zero prim_lod_frac (0x80)
+      { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | otherHi, lo: 0x00404040 },
+      { hi: (N64_RDP_CMD.SET_PRIM_COLOR << 24) | 0x80, lo: 0x00000000 },
+      { hi: (N64_RDP_CMD.SET_COMBINE << 24) | 0x0000c1, lo: 0x0f2001ff },
+      ...cmdTexRect(N64_RDP_CMD.TEXTURE_RECTANGLE, 0, 8, 8, 12, 12, 0, 0, 1, 1),
+    ];
+    return buildComputeLleOnlyStream(cmds, tmem);
+  };
+
+  const resLodDefault = executeN64RdpCpuReference(makeCycle1TexStream(false), 1);
+  assert.equal(resLodDefault.width, 160);
+  const pxBlue = (8 * resLodDefault.width + 8) * 4;
+  const pxTrans = (8 * resLodDefault.width + 9) * 4;
+  assert.deepEqual(
+    Array.from(resLodDefault.pixels.subarray(pxBlue, pxBlue + 4)),
+    [0, 0, 255, 255],
+    "1-Cycle combiner must evaluate Cycle 1 with lod_frac=1.0 when tex_lod_en=0",
+  );
+  assert.deepEqual(
+    Array.from(resLodDefault.pixels.subarray(pxTrans, pxTrans + 4)),
+    [255, 255, 0, 255],
+    "Transparent texel (a=0) with force_blend=1 must preserve yellow background",
+  );
+
+  const resLodEnabledZero = executeN64RdpCpuReference(makeCycle1TexStream(true), 1);
+  assert.deepEqual(
+    Array.from(resLodEnabledZero.pixels.subarray(pxBlue, pxBlue + 4)),
+    [255, 255, 0, 255],
+    "When tex_lod_en=1, lod_frac=0.0 (distinct from prim_lod_frac) blends 100% background",
+  );
+
+  // 2. 1-Cycle Blender (force_blend == 0) selects Operand P via blend_m1a_0()
+  const blendCmds: N64Rdp1Command64[] = [
+    { hi: (N64_RDP_CMD.SET_COLOR_IMAGE << 24) | (2 << 19) | 159, lo: 0x00100000 },
+    { hi: (N64_RDP_CMD.SET_SCISSOR << 24), lo: ((160 << 2) << 12) | (120 << 2) },
+    { hi: (N64_RDP_CMD.SET_COMBINE << 24), lo: 0 }, // CC outputs black
+    // m1a_0 = 2 (BLEND_COLOR), force_blend = 0
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | 0x002830, lo: 0x80000000 },
+    { hi: (N64_RDP_CMD.SET_BLEND_COLOR << 24), lo: 0xffff00ff }, // yellow
+    cmdFillRect(4, 4, 20, 20),
+    // m1a_0 = 3 (FOG_COLOR), force_blend = 0
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | 0x002830, lo: 0xc0000000 },
+    { hi: (N64_RDP_CMD.SET_FOG_COLOR << 24), lo: 0x00ff00ff }, // green
+    cmdFillRect(24, 4, 40, 20),
+    // 2-Cycle opaque (IM_RD=1, FORCE_BL=0, p0=0/a0=3[0]/b0=3[0] zero-denom -> clamp(p), p1=2[BLEND_COLOR])
+    // Exercises BOTH zero-denominator guard (returns p instead of 0) AND TwoCycle force_blend==0 (ignores IM_RD)
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | (1 << 20), lo: (2 << 28) | (3 << 26) | (3 << 18) | 0x0040 },
+    { hi: (N64_RDP_CMD.SET_BLEND_COLOR << 24), lo: 0x00ffffff }, // cyan
+    cmdFillRect(44, 4, 60, 20),
+    // 1-Cycle force_blend=1 with a0=3 (0.0), b0=3 (0.0) -> denom=0 -> must return clamp(p0=BLEND_COLOR) instead of black
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | 0x002830, lo: (2 << 30) | (3 << 26) | (3 << 18) | 0x4000 },
+    { hi: (N64_RDP_CMD.SET_BLEND_COLOR << 24), lo: 0xff00ffff }, // magenta
+    cmdFillRect(64, 4, 80, 20),
+  ];
+  const blendRes = executeN64RdpCpuReference(buildComputeLleOnlyStream(blendCmds, tmem), 1);
+  assert.deepEqual(
+    Array.from(blendRes.pixels.subarray((10 * blendRes.width + 10) * 4, (10 * blendRes.width + 10) * 4 + 4)),
+    [255, 255, 0, 255],
+  );
+  assert.deepEqual(
+    Array.from(blendRes.pixels.subarray((10 * blendRes.width + 30) * 4, (10 * blendRes.width + 30) * 4 + 4)),
+    [0, 255, 0, 255],
+  );
+  assert.deepEqual(
+    Array.from(blendRes.pixels.subarray((10 * blendRes.width + 50) * 4, (10 * blendRes.width + 50) * 4 + 4)),
+    [0, 255, 255, 255],
+    "TwoCycle IM_RD=1 FORCE_BL=0 must select Operand P1 without blending",
+  );
+  assert.deepEqual(
+    Array.from(blendRes.pixels.subarray((10 * blendRes.width + 70) * 4, (10 * blendRes.width + 70) * 4 + 4)),
+    [255, 0, 255, 255],
+    "Zero-denominator blender (a+b <= 0.0001) must return clamp(p, 0, 1)",
+  );
+
+  // 3. HLE CPU reference also evaluates Cycle 1, lod_frac=1.0, and blend_m1a_0=BLEND_COLOR
+  const hleB = new GpuCommandStreamBuilder(4096);
+  hleB.pushBeginPass(0, 1, 0xff000000, 1.0);
+  hleB.pushBindPipeline(ShaderPipelineId.N64Rdp, 0);
+  hleB.pushSetViewport(0, 0, 160, 120, 0, 1);
+  hleB.pushSetScissor(0, 0, 160, 120);
+  const hleSlot0 = createDefaultN64RdpSlot0(1, 160, 120);
+  hleSlot0.blendColor = [1.0, 0.0, 1.0, 1.0];
+  hleSlot0.combineRegs = [0x0000c1, 0x0f2001ff, 0x002830, 0x80000000];
+  hleB.pushSetUniforms(0, packN64RdpUniformSlot0(hleSlot0));
+  hleB.pushUploadVertices(N64_RDP_VERTEX_STRIDE_BYTES, 6, makeN64HleQuadVertices([0, 0, 0, 0], 0, 0));
+  hleB.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+  hleB.pushEndPass();
+  const hleRes = executeN64RdpCpuReference(hleB.toOwnedBytes(), 1);
+  const hleMid = (60 * hleRes.width + 80) * 4;
+  assert.deepEqual(
+    Array.from(hleRes.pixels.subarray(hleMid, hleMid + 4)),
+    [255, 0, 255, 255],
+    "HLE 1-Cycle force_blend=0 with m1a_0=2 must output blend_color opaquely",
+  );
+
+  // 4. FillTriangle in CycleType::Fill with 16-bit even/odd striped fill_color (white / red)
+  const fillTriCmds: N64Rdp1Command64[] = [
+    { hi: (N64_RDP_CMD.SET_COLOR_IMAGE << 24) | (2 << 19) | 159, lo: 0x00100000 },
+    { hi: (N64_RDP_CMD.SET_SCISSOR << 24), lo: ((160 << 2) << 12) | (120 << 2) },
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | (3 << 20), lo: 0 }, // CycleType::Fill
+    { hi: (N64_RDP_CMD.SET_FILL_COLOR << 24), lo: 0xfffff801 }, // even=white, odd=red
+    // Left-major triangle covering y=[10, 40), x=[10, 10 + (y - 10)]
+    ...cmdTriEdge(N64_RDP_CMD.FILL_TRIANGLE, 1, 0, 10, 40, 40, 10, 0, 10, 0, 10, 1.0),
+  ];
+  const fillTriRes = executeN64RdpCpuReference(buildComputeLleOnlyStream(fillTriCmds, tmem), 1);
+  const triEven = (30 * fillTriRes.width + 14) * 4;
+  const triOdd = (30 * fillTriRes.width + 15) * 4;
+  const triOut = (30 * fillTriRes.width + 45) * 4;
+  assert.deepEqual(Array.from(fillTriRes.pixels.subarray(triEven, triEven + 4)), [255, 255, 255, 255]);
+  assert.deepEqual(Array.from(fillTriRes.pixels.subarray(triOdd, triOdd + 4)), [255, 0, 0, 255]);
+  assert.deepEqual(Array.from(fillTriRes.pixels.subarray(triOut, triOut + 4)), [0, 0, 0, 0]);
+});
+
+test("Phase 14 QA fixes: multi-snapshot TMEM switching, LoadTile, TexRectFlip, and Z-buffer routing + depth test", () => {
+  // 2 TMEM snapshots (8192 B):
+  // - Snapshot 0: row 0 = red (0xF801), row 1 (odd ^ 4 -> offset 8^4=12) = green (0x07C1)
+  // - Snapshot 1: row 0 = blue (0x003F)
+  const tmem = new Uint8Array(N64_RDP_TMEM_BYTES * 2);
+  tmem[0] = 0xf8;
+  tmem[1] = 0x01; // snap 0, row 0, s=0 -> red
+  tmem[12] = 0x07;
+  tmem[13] = 0xc1; // snap 0, row 1 (base=8, ^4=12), s=0 -> green
+  tmem[N64_RDP_TMEM_BYTES + 0] = 0x00;
+  tmem[N64_RDP_TMEM_BYTES + 1] = 0x3f; // snap 1, row 0, s=0 -> blue
+
+  const cmds: N64Rdp1Command64[] = [
+    { hi: (N64_RDP_CMD.SET_Z_IMAGE << 24), lo: 0x00200000 },
+    { hi: (N64_RDP_CMD.SET_COLOR_IMAGE << 24) | (2 << 19) | 159, lo: 0x00100000 },
+    { hi: (N64_RDP_CMD.SET_SCISSOR << 24), lo: ((160 << 2) << 12) | (120 << 2) },
+    // 1. Clear color framebuffer to yellow (0xFFC1)
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | (3 << 20), lo: 0 },
+    { hi: (N64_RDP_CMD.SET_FILL_COLOR << 24), lo: 0xffc1ffc1 },
+    cmdFillRect(0, 0, 159, 119),
+    // 2. Switch ColorImage to zb_origin (0x00200000) and clear Z-buffer to 0xFFFC (max Z = 0x3FFFF)
+    //    Must route to mem_z WITHOUT overwriting yellow mem_color!
+    { hi: (N64_RDP_CMD.SET_COLOR_IMAGE << 24) | (2 << 19) | 159, lo: 0x00200000 },
+    { hi: (N64_RDP_CMD.SET_FILL_COLOR << 24), lo: 0xfffcfffc },
+    cmdFillRect(0, 0, 159, 119),
+    // 3. Switch ColorImage back to fb_origin (0x00100000)
+    { hi: (N64_RDP_CMD.SET_COLOR_IMAGE << 24) | (2 << 19) | 159, lo: 0x00100000 },
+    // 4. SetTile RGBA16 line=1, LoadTile (0x34!) sets sl=0, tl=0, sh=3, th=3
+    { hi: (N64_RDP_CMD.SET_TILE << 24) | (2 << 19) | (1 << 9), lo: 0 },
+    { hi: (N64_RDP_CMD.LOAD_TILE << 24), lo: ((3 << 2) << 12) | (3 << 2) },
+    // Copy mode: draw TexRect using TMEM snapshot 0
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | (2 << 20), lo: 0 },
+    { hi: (N64_RDP_TMEM_MARKER_HI_PREFIX << 16) | 0, lo: N64_RDP_TMEM_MARKER_LO },
+    ...cmdTexRect(N64_RDP_CMD.TEXTURE_RECTANGLE, 0, 4, 4, 7, 7, 0, 0, 4, 1),
+    // Switch to TMEM snapshot 1 via locked "TMEM" Nop marker and draw TextureRectangleFlip (0x25)
+    { hi: (N64_RDP_TMEM_MARKER_HI_PREFIX << 16) | 1, lo: N64_RDP_TMEM_MARKER_LO },
+    ...cmdTexRect(N64_RDP_CMD.TEXTURE_RECTANGLE_FLIP, 0, 16, 4, 19, 7, 0, 0, 4, 1),
+    // 5. Z-buffered triangles (0x09 FILL_ZBUF_TRIANGLE) using Cycle-1 BLEND_COLOR (m1a_0 = 2, z_cmp + z_upd)
+    { hi: (N64_RDP_CMD.SET_COMBINE << 24), lo: 0 },
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | 0x002830, lo: 0x80000070 },
+    // Near triangle (RED, z = 4096 -> z_val * 8 = 32768) covering y=[30, 50), x=[10..30]
+    { hi: (N64_RDP_CMD.SET_BLEND_COLOR << 24), lo: 0xff0000ff },
+    ...cmdTriEdge(N64_RDP_CMD.FILL_ZBUF_TRIANGLE, 1, 0, 30, 50, 50, 10, 0, 10, 0, 30, 0),
+    { hi: (4096 * 65536) >>> 0, lo: 0 }, // z0, dzdx=0
+    { hi: 0, lo: 0 }, // dzde=0, dzdy=0
+    // Far overlapping triangle (GREEN, z = 16384 -> z_val * 8 = 131072) covering y=[30, 50), x=[20..45]
+    { hi: (N64_RDP_CMD.SET_BLEND_COLOR << 24), lo: 0x00ff00ff },
+    ...cmdTriEdge(N64_RDP_CMD.FILL_ZBUF_TRIANGLE, 1, 0, 30, 50, 50, 20, 0, 20, 0, 45, 0),
+    { hi: (16384 * 65536) >>> 0, lo: 0 },
+    { hi: 0, lo: 0 },
+    // 6. Textured 1-Cycle triangle (0x0A TEXTURE_TRIANGLE) sampling TMEM snapshot 1 (BLUE) via Cycle-1 combiner
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | 0x002830, lo: 0x00404040 },
+    { hi: (N64_RDP_CMD.SET_COMBINE << 24) | 0x0000c1, lo: 0x0f2001ff },
+    ...cmdTriEdge(N64_RDP_CMD.TEXTURE_TRIANGLE, 1, 0, 60, 80, 80, 10, 0, 10, 0, 30, 0),
+    // 8 texture coefficient words (s=0, t=0, w=32768 -> sTex=0, tTex=0 -> snap 1 blue!)
+    { hi: 0, lo: 0 },
+    { hi: 0, lo: 0 },
+    { hi: 0, lo: 0 },
+    { hi: 0, lo: 0 },
+    { hi: 0, lo: 0 },
+    { hi: 0, lo: 0 },
+    { hi: 0, lo: 0 },
+    { hi: 0, lo: 0 },
+  ];
+
+  const res = executeN64RdpCpuReference(buildComputeLleOnlyStream(cmds, tmem), 1);
+  assert.equal(res.width, 160);
+  const pxAt = (x: number, y: number) =>
+    Array.from(res.pixels.subarray((y * res.width + x) * 4, (y * res.width + x) * 4 + 4));
+
+  // Uncovered background pixel must stay yellow (proving Z-buffer clear routed to mem_z, NOT mem_color!)
+  assert.deepEqual(pxAt(120, 100), [255, 255, 0, 255]);
+  // Snapshot 0 TexRect row 0 -> red, row 1 -> green (odd-row ^ 4 swap + LoadTile bounds)
+  assert.deepEqual(pxAt(4, 4), [255, 0, 0, 255]);
+  assert.deepEqual(pxAt(4, 5), [0, 255, 0, 255]);
+  // Snapshot 1 TexRectFlip -> blue (proving multi-snapshot "TMEM" switch!)
+  assert.deepEqual(pxAt(16, 4), [0, 0, 255, 255]);
+  // Z-buffer depth test: overlap (x=25, y=40) keeps NEAR RED; non-overlap (x=40, y=40) draws FAR GREEN
+  assert.deepEqual(pxAt(25, 40), [255, 0, 0, 255]);
+  assert.deepEqual(pxAt(40, 40), [0, 255, 0, 255]);
+  // 1-Cycle Textured Triangle sampling Snapshot 1 -> BLUE
+  assert.deepEqual(pxAt(20, 70), [0, 0, 255, 255]);
+  assert.equal(res.metrics.trianglesSubmitted, 3);
+  assert.ok(res.metrics.drawCalls >= 7);
 });

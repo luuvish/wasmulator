@@ -290,7 +290,9 @@ interface N64Gpu3dResources {
   readonly computePipelineLayout: GPUPipelineLayout | null;
   readonly computePipeline: GPUComputePipeline | null;
   readonly computeDispatchUniformBuffer: GPUBuffer | null;
-  readonly tmemBuffer: GPUBuffer | null;
+  tmemBuffer: GPUBuffer | null;
+  tmemCapacityBytes: number;
+  tmemBoundBytes: number;
   rdpCmdBuffer: GPUBuffer | null;
   rdpCmdCapacityBytes: number;
   rdramColorBuffer: GPUBuffer | null;
@@ -4001,7 +4003,7 @@ export class WebGpuBackend implements RenderBackend {
     const disp = detectN64DisplayDimensions(cmdBytes);
     const res = this.ensureN64RdpResources(scale, disp.width, disp.height);
 
-    // Pre-scan for BindPipeline(4, flags), Slot 4 "RDP1" LLE payload, and Slot 5 4096 B TMEM
+    // Pre-scan for BindPipeline(4, flags), Slot 4 "RDP1" LLE payload, and Slot 5 K×4096 B TMEM
     let probedBindFlags = 0;
     let rdp1Bytes: Uint8Array | null = null;
     let tmemBytes: Uint8Array | null = null;
@@ -4020,7 +4022,9 @@ export class WebGpuBackend implements RenderBackend {
         if (cmd.slot === N64_RDP_LLE_SLOT && isValidN64Rdp1Payload(cmd.data)) {
           rdp1Bytes = cmd.data;
         } else if (cmd.slot === N64_RDP_TMEM_SLOT && cmd.data.byteLength >= N64_RDP_TMEM_BYTES) {
-          tmemBytes = cmd.data.subarray(0, N64_RDP_TMEM_BYTES);
+          const snapBytes =
+            Math.floor(cmd.data.byteLength / N64_RDP_TMEM_BYTES) * N64_RDP_TMEM_BYTES;
+          tmemBytes = cmd.data.subarray(0, snapBytes);
         }
       }
     }
@@ -4048,6 +4052,25 @@ export class WebGpuBackend implements RenderBackend {
       res.rdramZBuffer
     ) {
       if (tmemBytes) {
+        let needRebindTmem = tmemBytes.byteLength !== res.tmemBoundBytes;
+        if (tmemBytes.byteLength > res.tmemCapacityBytes) {
+          res.tmemBuffer.destroy();
+          res.tmemCapacityBytes = Math.max(
+            tmemBytes.byteLength,
+            res.tmemCapacityBytes * 2,
+            N64_RDP_TMEM_BYTES,
+          );
+          res.tmemBuffer = this.device.createBuffer({
+            label: "wmul-n64-rdp-tmem",
+            size: res.tmemCapacityBytes,
+            usage: (GPUBufferUsage.STORAGE ?? 0x80) | GPUBufferUsage.COPY_DST,
+          });
+          needRebindTmem = true;
+        }
+        if (needRebindTmem) {
+          res.tmemBoundBytes = tmemBytes.byteLength;
+          this.rebuildN64ComputeBindGroup(res);
+        }
         this.device.queue.writeBuffer(
           res.tmemBuffer,
           0,
@@ -4781,6 +4804,8 @@ export class WebGpuBackend implements RenderBackend {
       computePipeline,
       computeDispatchUniformBuffer,
       tmemBuffer,
+      tmemCapacityBytes: computeAvailable ? N64_RDP_TMEM_BYTES : 0,
+      tmemBoundBytes: computeAvailable ? N64_RDP_TMEM_BYTES : 0,
       rdpCmdBuffer,
       rdpCmdCapacityBytes: computeAvailable ? initialRdpCmdBytes : 0,
       rdramColorBuffer: null,
@@ -4812,7 +4837,7 @@ export class WebGpuBackend implements RenderBackend {
       layout: res.computeBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: res.rdpCmdBuffer } },
-        { binding: 1, resource: { buffer: res.tmemBuffer } },
+        { binding: 1, resource: { buffer: res.tmemBuffer, offset: 0, size: res.tmemBoundBytes } },
         { binding: 2, resource: { buffer: res.rdramColorBuffer } },
         { binding: 3, resource: { buffer: res.rdramZBuffer } },
         { binding: 4, resource: { buffer: res.computeDispatchUniformBuffer } },
