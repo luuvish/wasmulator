@@ -78,6 +78,10 @@ impl<I> CacheSlot<I> {
 pub struct BlockCodeCache<H: WasmBlockHost> {
     slots: Box<[CacheSlot<H::Instance>]>,
     page_gens: Box<[u32]>,
+    /// Number of currently live compiled block instances mapped to each page-gen bucket.
+    page_compiled_counts: Box<[u16]>,
+    /// Total number of currently live compiled block instances across all buckets.
+    compiled_total: u32,
     global_epoch: u32,
     hot_threshold: u32,
     host: H,
@@ -106,6 +110,8 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
         Self {
             slots: slots.into_boxed_slice(),
             page_gens: vec![1u32; PAGE_GEN_BUCKETS].into_boxed_slice(),
+            page_compiled_counts: vec![0u16; PAGE_GEN_BUCKETS].into_boxed_slice(),
+            compiled_total: 0,
             global_epoch: 1,
             hot_threshold: hot_threshold.max(1),
             host,
@@ -174,6 +180,23 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
         }
     }
 
+    #[inline]
+    fn slot_has_live_compiled(&self, slot: &CacheSlot<H::Instance>) -> bool {
+        slot.valid
+            && slot.instance.is_some()
+            && slot.global_epoch == self.global_epoch
+            && slot.page_gen == self.page_gens[Self::page_bucket(slot.block_page)]
+    }
+
+    #[inline]
+    fn release_live_compiled_in_slot(&mut self, idx: usize) {
+        if self.slot_has_live_compiled(&self.slots[idx]) {
+            let bucket = Self::page_bucket(self.slots[idx].block_page);
+            self.page_compiled_counts[bucket] = self.page_compiled_counts[bucket].saturating_sub(1);
+            self.compiled_total = self.compiled_total.saturating_sub(1);
+        }
+    }
+
     /// Probes the cache for `guest_pc` and updates its hotness profile counter.
     ///
     /// Zero heap allocations occur on any path.
@@ -184,9 +207,9 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
         let gepoch = self.global_epoch;
 
         let is_live = self.slot_is_live(&self.slots[idx], guest_pc);
-        let slot = &mut self.slots[idx];
-
         if !is_live {
+            self.release_live_compiled_in_slot(idx);
+            let slot = &mut self.slots[idx];
             slot.valid = true;
             slot.guest_pc = guest_pc;
             slot.block_page = page;
@@ -202,6 +225,7 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
             };
         }
 
+        let slot = &mut self.slots[idx];
         if slot.instance.is_some() {
             return CacheProbe::CompiledHit(idx);
         }
@@ -214,6 +238,14 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
                 exec_count: slot.exec_count,
             }
         }
+    }
+
+    /// Marks `guest_pc` as ineligible for JIT compilation so subsequent probes
+    /// stay cold (`CacheProbe::Cold`) instead of retrying lowering on every hit.
+    #[inline]
+    pub fn mark_rejected(&mut self, guest_pc: u32) {
+        let idx = Self::slot_index(guest_pc);
+        self.mark_compile_failed(idx, guest_pc, guest_pc & PAGE_MASK);
     }
 
     /// Compiles `block` under `layout`, instantiates it via the host, and installs
@@ -246,9 +278,12 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
         let instance = self.host.instantiate(compiled)?;
         let idx = Self::slot_index(compiled.guest_pc);
         let block_page = compiled.block_page & PAGE_MASK;
-        let pgen = self.page_gens[Self::page_bucket(block_page)];
-        let slot = &mut self.slots[idx];
+        let bucket = Self::page_bucket(block_page);
+        let pgen = self.page_gens[bucket];
 
+        self.release_live_compiled_in_slot(idx);
+
+        let slot = &mut self.slots[idx];
         slot.valid = true;
         slot.guest_pc = compiled.guest_pc;
         slot.block_page = block_page;
@@ -257,6 +292,9 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
         slot.exec_count = self.hot_threshold;
         slot.compile_attempted = true;
         slot.instance = Some(instance);
+
+        self.page_compiled_counts[bucket] = self.page_compiled_counts[bucket].saturating_add(1);
+        self.compiled_total = self.compiled_total.saturating_add(1);
 
         self.stats.blocks_compiled = self.stats.blocks_compiled.wrapping_add(1);
         self.stats.wasm_bytes_emitted = self
@@ -358,6 +396,7 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
     }
 
     fn mark_compile_failed(&mut self, idx: usize, guest_pc: u32, block_page: u32) {
+        self.release_live_compiled_in_slot(idx);
         let page = block_page & PAGE_MASK;
         let pgen = self.page_gens[Self::page_bucket(page)];
         let slot = &mut self.slots[idx];
@@ -372,10 +411,22 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
 
     /// Invalidates all compiled blocks residing on the 4 KiB page containing `page`
     /// (either a 4 KiB page base or any byte address inside that page) in O(1) time.
+    ///
+    /// Returns immediately without touching page generations or incrementing
+    /// `smc_invalidations` when zero live compiled blocks reside on `page`.
     #[inline]
     pub fn invalidate_page(&mut self, page: u32) {
-        self.stats.smc_invalidations = self.stats.smc_invalidations.wrapping_add(1);
+        if self.compiled_total == 0 {
+            return;
+        }
         let bucket = Self::page_bucket(page);
+        let count = self.page_compiled_counts[bucket];
+        if count == 0 {
+            return;
+        }
+        self.page_compiled_counts[bucket] = 0;
+        self.compiled_total = self.compiled_total.saturating_sub(u32::from(count));
+        self.stats.smc_invalidations = self.stats.smc_invalidations.wrapping_add(1);
         let next = self.page_gens[bucket].wrapping_add(1);
         if next == 0 {
             self.page_gens[bucket] = 1;
@@ -389,6 +440,9 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
     /// range `[min, max]`. Escalates to [`Self::invalidate_all`] if the range spans
     /// more than 16 4 KiB pages.
     pub fn invalidate_range(&mut self, min: u32, max: u32) {
+        if self.compiled_total == 0 {
+            return;
+        }
         if min > max {
             self.invalidate_all();
             return;
@@ -413,11 +467,17 @@ impl<H: WasmBlockHost> BlockCodeCache<H> {
     /// Invalidates every cached block in O(1) time via the global epoch counter.
     #[inline]
     pub fn invalidate_all(&mut self) {
-        self.stats.smc_invalidations = self.stats.smc_invalidations.wrapping_add(1);
+        if self.compiled_total > 0 {
+            self.stats.smc_invalidations = self.stats.smc_invalidations.wrapping_add(1);
+        }
         self.bump_global_epoch();
     }
 
     fn bump_global_epoch(&mut self) {
+        if self.compiled_total > 0 {
+            self.page_compiled_counts.fill(0);
+            self.compiled_total = 0;
+        }
         let next = self.global_epoch.wrapping_add(1);
         if next == 0 {
             self.global_epoch = 1;

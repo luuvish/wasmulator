@@ -27,6 +27,18 @@ pub mod stub_off {
     pub const MASTER_EOI: u16 = 0x0010;
     /// Slave + Master PIC EOI (`OUT 0x08, 0x20; OUT 0x00, 0x20`) + `IRET` (`0xF800:0020`).
     pub const SLAVE_EOI: u16 = 0x0020;
+    /// Dedicated HLE BIOS ROM trap stub for `INT 18h` (`0xF800:0040`: `0xC4 0xC4; IRET`).
+    pub const INT_18: u16 = 0x0040;
+    /// Dedicated HLE BIOS ROM trap stub for `INT 19h` (`0xF800:0048`: `0xC4 0xC4; IRET`).
+    pub const INT_19: u16 = 0x0048;
+    /// Dedicated HLE BIOS ROM trap stub for `INT 1Ah` (`0xF800:0050`: `0xC4 0xC4; IRET`).
+    pub const INT_1A: u16 = 0x0050;
+    /// Dedicated HLE BIOS ROM trap stub for `INT 1Bh` (`0xF800:0058`: `0xC4 0xC4; IRET`).
+    pub const INT_1B: u16 = 0x0058;
+    /// Dedicated HLE BIOS ROM trap stub for `INT 1Ch` (`0xF800:0060`: `0xC4 0xC4; IRET`).
+    pub const INT_1C: u16 = 0x0060;
+    /// Dedicated HLE BIOS ROM trap stub for `INT 1Fh` (`0xF800:0068`: `0xC4 0xC4; IRET`).
+    pub const INT_1F: u16 = 0x0068;
     /// Diskless HLE BIOS interactive keyboard echo loop (`0xF800:0100`).
     pub const DISKLESS_LOOP: u16 = 0x0100;
 }
@@ -51,6 +63,22 @@ pub fn build_hle_bios_rom() -> Vec<u8> {
     rom[base + usize::from(stub_off::SLAVE_EOI)
         ..base + usize::from(stub_off::SLAVE_EOI) + slave_eoi.len()]
         .copy_from_slice(&slave_eoi);
+
+    // Dedicated HLE BIOS ROM trap stubs (`0xC4 0xC4` hypercall trap + `0xCF` IRET)
+    // so both direct `INT n` and OS/DOS IVT chaining (`JMP FAR`/`PUSHF; CALL FAR`)
+    // invoke the exact HLE handler and return via `IRET` with updated stacked `FLAGS`.
+    let hle_trap_stub: [u8; 3] = [0xC4, 0xC4, 0xCF];
+    for off in [
+        stub_off::INT_18,
+        stub_off::INT_19,
+        stub_off::INT_1A,
+        stub_off::INT_1B,
+        stub_off::INT_1C,
+        stub_off::INT_1F,
+    ] {
+        let pos = base + usize::from(off);
+        rom[pos..pos + hle_trap_stub.len()].copy_from_slice(&hle_trap_stub);
+    }
 
     // 0xF800:0100 -> Clean-room diskless HLE interactive keyboard echo loop:
     //   DI = cursor cell offset in TVRAM (initialized to row 14 col 2 = 14*80+2 = 1122, byte off 2244 = 0x08C4)
@@ -202,15 +230,15 @@ fn draw_jis_kanji(bus: &mut Pc98Bus, row: usize, col: usize, jis_codes: &[u16], 
         let jis_hi = ((jis >> 8) & 0x7F) as u8;
         let jis_lo = (jis & 0x7F) as u8;
         let code_hi = jis_hi.saturating_sub(0x20);
-        // Left half: lo = code_hi (bit7=0), hi = jis_lo
+        // Left half: lo = code_hi, hi = jis_lo (bit 7 = 0)
         let left_cell = row * 80 + c;
         bus.video.tvram[left_cell * 2] = code_hi;
         bus.video.tvram[left_cell * 2 + 1] = jis_lo;
         bus.video.avram[left_cell * 2] = attr;
-        // Right half: lo = code_hi | 0x80 (bit7=1), hi = jis_lo
+        // Right half: lo = code_hi, hi = jis_lo | 0x80 (word bit 15 = 1)
         let right_cell = left_cell + 1;
-        bus.video.tvram[right_cell * 2] = code_hi | 0x80;
-        bus.video.tvram[right_cell * 2 + 1] = jis_lo;
+        bus.video.tvram[right_cell * 2] = code_hi;
+        bus.video.tvram[right_cell * 2 + 1] = jis_lo | 0x80;
         bus.video.avram[right_cell * 2] = attr;
     }
 }
@@ -279,7 +307,7 @@ pub fn render_diskless_status_screen(bus: &mut Pc98Bus) {
         bus,
         11,
         2,
-        "HLE Services: INT 18h (CRT/KBD/CG), 19h (COM), 1Ah (PRN), 1Bh (DISK), 1Ch (RTC)",
+        "HLE BIOS: INT 18h (CRT/KBD/CG), 19h (COM), 1Ah (PRN), 1Bh (DISK), 1Ch (RTC)",
         0xA1,
     );
     draw_ascii(
@@ -294,11 +322,17 @@ pub fn render_diskless_status_screen(bus: &mut Pc98Bus) {
 
 /// Initializes IVT (`0000:0000..03FF`), BDA (`0000:0400..05FF`), and performs HLE IPL boot.
 pub fn init_hle_bios_and_boot(cpu: &mut X86State, bus: &mut Pc98Bus) {
-    // 1. Populate IVT (`0x00..=0xFF`) with clean HLE ROM vectors in `0xF800`.
+    // 1. Populate IVT (`0x00..=0xFF`) with dedicated HLE ROM trap vectors in `0xF800`.
     for vec in 0..256u16 {
         let off = match vec {
             0x08..=0x0F => stub_off::MASTER_EOI,
             0x10..=0x17 => stub_off::SLAVE_EOI,
+            0x18 => stub_off::INT_18,
+            0x19 => stub_off::INT_19,
+            0x1A => stub_off::INT_1A,
+            0x1B => stub_off::INT_1B,
+            0x1C => stub_off::INT_1C,
+            0x1F => stub_off::INT_1F,
             _ => stub_off::IRET,
         };
         let addr = u32::from(vec) * 4;
@@ -308,8 +342,8 @@ pub fn init_hle_bios_and_boot(cpu: &mut X86State, bus: &mut Pc98Bus) {
 
     // 2. Initialize PC-98 BIOS Data Area (`0000:0400..05FF`).
     let ext_128k_units = (bus.config.profile.ext_ram_bytes() / (128 * 1024)).min(127) as u8;
-    bus.write_conv_ram8(0x0401, ext_128k_units);
-    bus.write_conv_ram8(0x0458, 0x80); // High-res / 16-color capable
+    bus.write_conv_ram8(0x0401, ext_128k_units); // EXPMMSZ: ext RAM above 1 MiB in 128 KiB units
+    bus.write_conv_ram8(0x0458, 0x80); // BIOS_FLAG5: extended BIOS flags
     bus.write_conv_ram8(
         0x0480,
         if bus.config.profile.has_pegc() {
@@ -318,19 +352,38 @@ pub fn init_hle_bios_and_boot(cpu: &mut X86State, bus: &mut Pc98Bus) {
             0x01
         },
     );
-    bus.write_conv_ram8(0x0500, 0x00); // PRXCRT
-    bus.write_conv_ram8(0x0501, 0x88); // 16-color + 5/10 MHz clock family
+    bus.write_conv_ram8(0x0500, 0x00); // BIOS_FLAG0
+                                       // BIOS_FLAG1 (`0000:0501`): bits 2..0 = 4 -> (4+1)*128 = 640 KiB conv RAM;
+                                       // bit 3 = 0 -> Normal 640×400 CRT ($A0000 TVRAM, NOT High-Reso $E0000!);
+                                       // bit 5 = 1 -> PC-9801VM/VX/9821 class (required by games checking `(al ^ 0x24) & 0x3F == 0`);
+                                       // bit 7 = 0 -> 5/10 MHz clock family (2.4576 MHz PIT).
+    bus.write_conv_ram8(0x0501, 0x24);
     bus.write_conv_ram8(0x053B, 25); // 25 text rows
-    bus.write_conv_ram8(0x053C, 0x00);
-    bus.write_conv_ram8(0x054C, 0x84); // GDC sync flags
+    bus.write_conv_ram8(0x053C, 0x80); // CRT_STS_FLAG: bit 7 = 1 (24.8 kHz 640×400 CRT)
+    bus.write_conv_ram8(
+        0x054C,
+        if bus.config.profile.has_egc() {
+            0xC4 // PRXCRT: 16-color + EGC + 400-line
+        } else {
+            0x84 // PRXCRT: 16-color + 400-line
+        },
+    );
 
-    // Equipment flags for mounted FDDs & HDD0
+    // Equipment flags (`0000:055C`: bits 0..3 = 2HD 1MB FDD0..3, bits 4..7 = 2DD 640KB FDD0..3)
     let mut fdd_equip = 0u8;
-    if bus.storage.fdc.is_disk_mounted(0) {
-        fdd_equip |= 0x01;
+    for drive in 0..2usize {
+        if bus.storage.fdc.is_disk_mounted(drive) {
+            if bus.storage.fdd_is_2dd(drive) {
+                fdd_equip |= 0x10u8 << drive;
+            } else {
+                fdd_equip |= 0x01u8 << drive;
+            }
+        }
     }
-    if bus.storage.fdc.is_disk_mounted(1) {
-        fdd_equip |= 0x02;
+    if bus.storage.fdc.is_disk_mounted(0) && bus.storage.fdd_is_2dd(0) {
+        bus.storage.fdd_mode_be = 0x00;
+    } else {
+        bus.storage.fdd_mode_be = 0x01;
     }
     bus.write_conv_ram8(0x055C, fdd_equip);
     let hdd_equip = if bus.storage.hdd0.is_some() {
@@ -340,42 +393,112 @@ pub fn init_hle_bios_and_boot(cpu: &mut X86State, bus: &mut Pc98Bus) {
     };
     bus.write_conv_ram8(0x055D, hdd_equip);
 
-    // 3. Attempt PC-98 IPL boot in canonical priority order: FDD0 (0x90) -> FDD1 (0x91) -> HDD0 (0x80).
+    // 3. Attempt PC-98 IPL boot in canonical priority order:
+    //    FDD0 (0x90 2HD / 0x70 2DD) -> FDD1 (0x91 2HD / 0x71 2DD) -> HDD0 (0x80).
     let mut booted_daua: Option<u8> = None;
     let mut ipl_buf = vec![0u8; 1024];
 
-    for (drive, daua) in [(0usize, 0x90u8), (1usize, 0x91u8)] {
-        if bus.storage.fdc.is_disk_mounted(drive) {
-            let geom = bus.storage.fdd_effective_geometry(drive);
-            let n_code = match geom.sector_size {
-                256 => 1,
-                512 => 2,
-                _ => 3,
-            };
-            let read_len = usize::from(geom.sector_size).min(1024);
+    for drive in 0..2usize {
+        if !bus.storage.fdc.is_disk_mounted(drive) {
+            continue;
+        }
+        let is_2dd = bus.storage.fdd_is_2dd(drive);
+        let daua = if is_2dd {
+            0x70u8 | (drive as u8)
+        } else {
+            0x90u8 | (drive as u8)
+        };
+        let geom = bus.storage.fdd_effective_geometry(drive);
+        let default_n = match geom.sector_size {
+            128 => 0u8,
+            256 => 1,
+            512 => 2,
+            _ => 3,
+        };
+
+        // Dynamically probe Track 0 C=0/H=0/R=1 across authentic PC-98 2HD/2DD MFM & FM formats:
+        // N=3 (1024B 2HD), N=2 (512B 2DD/1.44M), N=1 (256B 2HD), N=0 FM (128B IBM-3740).
+        let candidates: [(u8, bool); 6] = if is_2dd {
+            [
+                (default_n, true),
+                (2, true),
+                (1, true),
+                (0, false),
+                (3, true),
+                (0, true),
+            ]
+        } else {
+            [
+                (default_n, true),
+                (3, true),
+                (2, true),
+                (1, true),
+                (0, false),
+                (1, false),
+            ]
+        };
+
+        let mut loaded_len = 0usize;
+        for (i, &(n_code, mfm)) in candidates.iter().enumerate() {
+            if candidates[..i].contains(&(n_code, mfm)) {
+                continue;
+            }
+            let sec_size = (128usize << u32::from(n_code)).min(1024);
             ipl_buf.fill(0);
             if bus
                 .storage
-                .hle_fdd_read(drive, 0, 0, 1, n_code, &mut ipl_buf[..read_len])
+                .hle_fdd_read_with_mfm(drive, 0, 0, 1, n_code, mfm, &mut ipl_buf[..sec_size])
                 .is_ok()
-                && ipl_buf[..read_len].iter().any(|&b| b != 0)
+                && ipl_buf[..sec_size].iter().any(|&b| b != 0)
             {
-                for (i, &b) in ipl_buf[..read_len].iter().enumerate() {
-                    bus.write_conv_ram8(0x1FC00 + i as u32, b);
+                loaded_len = sec_size;
+                // Load up to 1024 bytes total from consecutive Track 0 sectors (authentic PC-98 IPL size).
+                let mut rec = 2u8;
+                while loaded_len + sec_size <= 1024 {
+                    if bus
+                        .storage
+                        .hle_fdd_read_with_mfm(
+                            drive,
+                            0,
+                            0,
+                            rec,
+                            n_code,
+                            mfm,
+                            &mut ipl_buf[loaded_len..loaded_len + sec_size],
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                    loaded_len += sec_size;
+                    rec = rec.saturating_add(1);
                 }
-                booted_daua = Some(daua);
                 break;
             }
+        }
+
+        if loaded_len > 0 {
+            for (i, &b) in ipl_buf[..loaded_len].iter().enumerate() {
+                bus.write_conv_ram8(0x1FC00 + i as u32, b);
+            }
+            booted_daua = Some(daua);
+            break;
         }
     }
 
     if booted_daua.is_none() && bus.storage.hdd0.is_some() {
-        let sec_sz = usize::from(bus.storage.hdd0_geom.sector_size.max(512)).min(1024);
+        let sec_sz = usize::from(bus.storage.hdd0_geom.sector_size.max(256));
+        let max_ipl = (bus.storage.hdd0_geom.data_bytes as usize).min(1024);
+        let read_len = max_ipl.max(sec_sz.min(1024)).min(1024);
         ipl_buf.fill(0);
-        if bus.storage.hdd_read_lba(0, &mut ipl_buf[..sec_sz]).is_ok()
-            && ipl_buf[..sec_sz].iter().any(|&b| b != 0)
+        if read_len > 0
+            && bus
+                .storage
+                .hdd_read_lba(0, &mut ipl_buf[..read_len])
+                .is_ok()
+            && ipl_buf[..read_len].iter().any(|&b| b != 0)
         {
-            for (i, &b) in ipl_buf[..sec_sz].iter().enumerate() {
+            for (i, &b) in ipl_buf[..read_len].iter().enumerate() {
                 bus.write_conv_ram8(0x1FC00 + i as u32, b);
             }
             booted_daua = Some(0x80);
@@ -409,19 +532,63 @@ pub fn init_hle_bios_and_boot(cpu: &mut X86State, bus: &mut Pc98Bus) {
     }
 }
 
-/// Dispatches clean-room HLE BIOS interrupts (`INT 18h`, `19h`, `1Ah`, `1Bh`, `1Ch`, `1Fh`).
+/// Dispatches dedicated `0xF800` HLE BIOS ROM trap stubs (`INT 18h/19h/1Ah/1Bh/1Ch/1Fh`).
 ///
-/// Returns `true` when handled completely by HLE (bypassing IVT frame push).
+/// Triggered whenever the CPU arrives at a `0xF800:stub_off` sentinel (`0xC4 0xC4; IRET`),
+/// whether via direct `INT n` OR via OS/DOS IVT chaining (`JMP FAR` / `PUSHF; CALL FAR`).
+/// Updates the stacked interrupt frame `FLAGS` (`CF`) at `SS:(SP+4)` cleanly before `IRET`.
+pub fn handle_bios_trap(bus: &mut Pc98Bus, cs: u16, ip: u32, cpu: &mut X86State) -> bool {
+    if bus.byo_bios.is_some() || cs != HLE_BIOS_SEG {
+        return false;
+    }
+    let off = (ip & 0xFFFF) as u16;
+    let vector = match off {
+        stub_off::INT_18 => 0x18u8,
+        stub_off::INT_19 => 0x19u8,
+        stub_off::INT_1A => 0x1Au8,
+        stub_off::INT_1B => 0x1Bu8,
+        stub_off::INT_1C => 0x1Cu8,
+        stub_off::INT_1F => 0x1Fu8,
+        _ => return false,
+    };
+
+    // Synchronize caller's stacked `CF` from `[SS:(SP+4)]` into `cpu.eflags` before running
+    // the HLE handler, then reflect any updated `CF` back into `[SS:(SP+4)]` for `IRET`.
+    let sp_flags = u32::from(cpu.reg16(reg::SP).wrapping_add(4));
+    let stacked_flags = cpu.read_mem16(bus, seg::SS, sp_flags).ok();
+    if let Some(sf) = stacked_flags {
+        cpu.set_flag(eflags::CF, (sf & (eflags::CF as u16)) != 0);
+    }
+
+    match vector {
+        0x18 => handle_int18(bus, cpu),
+        0x19 => handle_int19(bus, cpu),
+        0x1A => handle_int1a(cpu),
+        0x1B => handle_int1b(bus, cpu),
+        0x1C => handle_int1c(bus, cpu),
+        0x1F => handle_int1f(bus, cpu),
+        _ => unreachable!(),
+    }
+
+    if let Some(sf) = stacked_flags {
+        let cf_bit = (cpu.eflags & eflags::CF) as u16;
+        let updated = (sf & !(eflags::CF as u16)) | cf_bit;
+        if updated != sf {
+            let _ = cpu.write_mem16(bus, seg::SS, sp_flags, updated);
+        }
+    }
+    true
+}
+
+/// Legacy direct `INT n` dispatch helper (retained for compatibility tests).
 pub fn handle_bios_int(bus: &mut Pc98Bus, vector: u8, cpu: &mut X86State) -> bool {
     if bus.byo_bios.is_some() {
         return false;
     }
-    // Respect custom guest IVT hooks pointing outside the HLE BIOS ROM (`< 0xE800`).
     let ivt_seg = bus.peek_conv_ram16(u32::from(vector) * 4 + 2);
     if ivt_seg < 0xE800 {
         return false;
     }
-
     match vector {
         0x18 => {
             handle_int18(bus, cpu);
@@ -457,15 +624,16 @@ fn handle_int18(bus: &mut Pc98Bus, cpu: &mut X86State) {
     let al = (cpu.reg16(reg::AX) & 0xFF) as u8;
     match ah {
         0x00 => {
-            // Wait for keypress
+            // Wait for keypress (matches real PC-98 BIOS `STI; HLT` loop so `IF=0` callers
+            // still wake cleanly on Keyboard IRQ1 / VSync IRQ2, and `IRET` restores caller `IF`).
             if let Some((sc, ascii)) = bus.chipset.kbd.bios_key_fifo.pop_front() {
                 cpu.set_reg16(reg::AX, (u16::from(sc) << 8) | u16::from(ascii));
                 let sh = bus.chipset.kbd.shift_status();
                 let bx = (cpu.reg16(reg::BX) & 0x00FF) | (u16::from(sh) << 8);
                 cpu.set_reg16(reg::BX, bx);
             } else {
-                // Re-execute `INT 18h` after waking from next HLT / interrupt
                 cpu.eip = cpu.eip.wrapping_sub(2) & 0xFFFF;
+                cpu.set_flag(eflags::IF, true);
                 cpu.halted = true;
             }
         }
@@ -504,8 +672,10 @@ fn handle_int18(bus: &mut Pc98Bus, cpu: &mut X86State) {
             }
         }
         0x0A => {
-            // Set CRT mode (`AL`: bit 0 = 20-line/25-line, bit 1 = 40-col/80-col, bit 2 = attr)
-            bus.write_conv_ram8(0x053C, al);
+            // Set CRT mode (`AL`: bit 0 = 20/25 lines, bit 1 = 40/80 cols, bit 2 = VL/GR, bit 3 = KAC)
+            // Preserve `0000:053C` bit 7 (24.8 kHz 640×400 CRT flag).
+            let prev_53c = bus.peek_conv_ram8(0x053C);
+            bus.write_conv_ram8(0x053C, (prev_53c & 0x80) | (al & 0x7F));
             if (al & 0x01) != 0 {
                 bus.video.master_gdc.lines_per_row = 20;
                 bus.write_conv_ram8(0x053B, 20);
@@ -513,10 +683,23 @@ fn handle_int18(bus: &mut Pc98Bus, cpu: &mut X86State) {
                 bus.video.master_gdc.lines_per_row = 16;
                 bus.write_conv_ram8(0x053B, 25);
             }
+            // Mode F/F1 bit 2 (`0x04`): `1` = 40 columns, `0` = 80 columns
             if (al & 0x02) != 0 {
-                bus.video.mode_ff1 |= 0x08;
+                bus.video.mode_ff1 |= 0x04;
             } else {
-                bus.video.mode_ff1 &= !0x08;
+                bus.video.mode_ff1 &= !0x04;
+            }
+            // Mode F/F1 bit 0 (`0x01`, ATR-SEL): `1` = 2×4 Semi-Graphic (`GR`), `0` = Vertical Line (`VL`)
+            if (al & 0x04) != 0 {
+                bus.video.mode_ff1 |= 0x01;
+            } else {
+                bus.video.mode_ff1 &= !0x01;
+            }
+            // Mode F/F1 bit 5 (`0x20`, KAC): `1` = dot access, `0` = code access
+            if (al & 0x08) != 0 {
+                bus.video.mode_ff1 |= 0x20;
+            } else {
+                bus.video.mode_ff1 &= !0x20;
             }
         }
         0x0B => {
@@ -604,9 +787,21 @@ fn handle_int18(bus: &mut Pc98Bus, cpu: &mut X86State) {
             bus.video.slave_gdc.display_enabled = false;
         }
         0x42 => {
-            // Set graphics display area (`CH`: bit 4 = display page, bit 6 = color/mono)
+            // Set graphics display area (`CH`: bit 7 = 400-line/200-line, bit 6 = color/mono,
+            // bit 5 = 200-line lower/upper half, bit 4 = display page).
             let ch = (cpu.reg16(reg::CX) >> 8) as u8;
             bus.video.disp_page = (ch >> 4) & 1;
+            if (ch & 0x80) != 0 {
+                bus.video.slave_gdc.lines_per_row = 1;
+                bus.video.slave_gdc.active_lines = 400;
+                bus.video.slave_gdc.scroll_start[0] = 0;
+                bus.video.slave_gdc.scroll_lines = [400, 0, 0, 0];
+            } else {
+                bus.video.slave_gdc.lines_per_row = 2;
+                bus.video.slave_gdc.active_lines = 200;
+                bus.video.slave_gdc.scroll_start[0] = if (ch & 0x20) != 0 { 8000 } else { 0 };
+                bus.video.slave_gdc.scroll_lines = [200, 0, 0, 0];
+            }
             bus.video.slave_gdc.display_enabled = true;
         }
         _ => {}
@@ -676,13 +871,27 @@ fn handle_int1b(bus: &mut Pc98Bus, cpu: &mut X86State) {
     let dev_class = daua & 0xF0;
     let unit = usize::from(daua & 0x0F);
 
-    // ---- SASI / IDE Hard Disk (`DA/UA = 0x80 / 0x81`) ----
-    if dev_class == 0x80 {
+    // ---- SASI / IDE Hard Disk (`DA/UA = 0x80..=0x83` CHS, `0x00..=0x03` 21-bit LBA) ----
+    if dev_class == 0x80 || dev_class == 0x00 {
         if unit != 0 || bus.storage.hdd0.is_none() {
             set_status(cpu, 0x60); // Not ready
             return;
         }
         let geom = bus.storage.hdd0_geom;
+        let is_lba = dev_class == 0x00;
+
+        let resolve_hdd_lba = |cx: u16, dx: u16| -> Option<u64> {
+            if is_lba {
+                let lba = (u64::from(dx & 0x001F) << 16) | u64::from(cx);
+                if lba < geom.total_sectors() {
+                    Some(lba)
+                } else {
+                    None
+                }
+            } else {
+                geom.chs_to_lba(cx, (dx >> 8) as u8, (dx & 0xFF) as u8)
+            }
+        };
 
         // `AH = 0x84`: Sense HDD Geometry -> `BX=sector_size, CX=cyls, DH=heads, DL=sectors`
         if ah == 0x84 {
@@ -698,16 +907,21 @@ fn handle_int1b(bus: &mut Pc98Bus, cpu: &mut X86State) {
 
         let cmd = ah & 0x0F;
         match cmd {
-            0x03 | 0x04 | 0x07 | 0x0F => {
-                // Init / Sense / Recalibrate / Seek -> Ready
+            0x01 => {
+                // Verify Data
+                if resolve_hdd_lba(cx, dx).is_some() {
+                    set_status(cpu, 0x00);
+                } else {
+                    set_status(cpu, 0xC0);
+                }
+            }
+            0x03 | 0x04 | 0x07 | 0x0E | 0x0F => {
+                // Init / Sense / Recalibrate / Mode Set-Sense (`0x0E`/`0x8E`) / Seek -> Ready
                 set_status(cpu, 0x00);
             }
             0x06 => {
-                // Read Data: CHS (`CX = cyl, DH = head, DL = sector 0-based`), `BX = bytes`, `ES:BP = buf`
-                let cyl = cx;
-                let head = (dx >> 8) as u8;
-                let sect = (dx & 0xFF) as u8;
-                let Some(lba) = geom.chs_to_lba(cyl, head, sect) else {
+                // Read Data (CHS `0x80` or 21-bit LBA `0x00`), `BX = bytes`, `ES:BP = buf`
+                let Some(lba) = resolve_hdd_lba(cx, dx) else {
                     set_status(cpu, 0xC0);
                     return;
                 };
@@ -725,11 +939,8 @@ fn handle_int1b(bus: &mut Pc98Bus, cpu: &mut X86State) {
                 set_status(cpu, 0x00);
             }
             0x05 => {
-                // Write Data: CHS (`CX = cyl, DH = head, DL = sector 0-based`), `BX = bytes`, `ES:BP = buf`
-                let cyl = cx;
-                let head = (dx >> 8) as u8;
-                let sect = (dx & 0xFF) as u8;
-                let Some(lba) = geom.chs_to_lba(cyl, head, sect) else {
+                // Write Data (CHS `0x80` or 21-bit LBA `0x00`), `BX = bytes`, `ES:BP = buf`
+                let Some(lba) = resolve_hdd_lba(cx, dx) else {
                     set_status(cpu, 0xC0);
                     return;
                 };
@@ -747,9 +958,12 @@ fn handle_int1b(bus: &mut Pc98Bus, cpu: &mut X86State) {
             }
             0x0D => {
                 // Format Track -> zero-fill track sectors via CoW overlay
-                let cyl = cx;
-                let head = (dx >> 8) as u8;
-                if let Some(lba) = geom.chs_to_lba(cyl, head, 0) {
+                let track_lba = if is_lba {
+                    resolve_hdd_lba(cx, dx)
+                } else {
+                    geom.chs_to_lba(cx, (dx >> 8) as u8, 0)
+                };
+                if let Some(lba) = track_lba {
                     let zeros = vec![
                         0u8;
                         usize::from(geom.sectors_per_track)
@@ -766,17 +980,36 @@ fn handle_int1b(bus: &mut Pc98Bus, cpu: &mut X86State) {
         return;
     }
 
-    // ---- Floppy Disk (`DA/UA = 0x90/0x91` 1 MB 2HD, `0x70/0x71` 640 KB 2DD, `0x10/0x11` 2D) ----
-    if matches!(dev_class, 0x90 | 0x70 | 0x10 | 0x30) {
+    // ---- Floppy Disk (`DA/UA = 0x90/0x91` 1 MB 2HD, `0x70/0x71` 640 KB 2DD, `0x30/0x31` 1.44 MB) ----
+    if matches!(dev_class, 0x90 | 0x70 | 0x30) {
         if unit >= 2 || !bus.storage.fdc.is_disk_mounted(unit) {
             set_status(cpu, 0x60); // Not ready
             return;
         }
         let geom = bus.storage.fdd_effective_geometry(unit);
         let cmd = ah & 0x0F;
+        // Authentic PC-98 `INT 1Bh` FDD bit 6 (`MF`): `1` = MFM double-density, `0` = FM single-density.
+        let mfm = (ah & 0x40) != 0;
         match cmd {
-            0x03 | 0x04 | 0x07 | 0x0F => {
-                // Init / Sense / Recalibrate / Seek
+            0x03 => {
+                // Initialize drive
+                set_status(cpu, 0x00);
+            }
+            0x04 => {
+                // Sense FDD status (`CF = 0`, `AH` bit 0 = `1` for double-sided 2HD/2DD media)
+                let ah_sense = if geom.sides >= 2 { 0x01u8 } else { 0x00u8 };
+                cpu.set_reg16(reg::AX, (u16::from(ah_sense) << 8) | u16::from(daua));
+                cpu.set_flag(eflags::CF, false);
+            }
+            0x07 => {
+                // Recalibrate -> seek to cylinder 0
+                bus.storage.hle_fdd_seek(unit, 0);
+                set_status(cpu, 0x00);
+            }
+            0x0F => {
+                // Seek -> seek to cylinder `CL`
+                let cyl = (cx & 0xFF) as u8;
+                bus.storage.hle_fdd_seek(unit, cyl);
                 set_status(cpu, 0x00);
             }
             0x06 | 0x0E => {
@@ -793,7 +1026,7 @@ fn handle_int1b(bus: &mut Pc98Bus, cpu: &mut X86State) {
                 let mut tmp = vec![0u8; byte_len];
                 match bus
                     .storage
-                    .hle_fdd_read(unit, cyl, head, rec, n_code, &mut tmp)
+                    .hle_fdd_read_with_mfm(unit, cyl, head, rec, n_code, mfm, &mut tmp)
                 {
                     Ok(_) => {
                         let dst_base = es_base.wrapping_add(u32::from(bp));
@@ -824,24 +1057,28 @@ fn handle_int1b(bus: &mut Pc98Bus, cpu: &mut X86State) {
                 }
                 match bus
                     .storage
-                    .hle_fdd_write(unit, cyl, head, rec, n_code, &tmp)
+                    .hle_fdd_write_with_mfm(unit, cyl, head, rec, n_code, mfm, &tmp)
                 {
                     Ok(_) => set_status(cpu, 0x00),
                     Err(code) => set_status(cpu, code),
                 }
             }
             0x0A => {
-                // Read ID -> returns `CH=N, CL=C, DH=H, DL=R(1)`
-                let n_code = match geom.sector_size {
-                    128 => 0u16,
-                    256 => 1,
-                    512 => 2,
-                    _ => 3,
-                };
-                let cyl = u16::from(bus.storage.fdc.physical_track(unit).unwrap_or(0));
-                cpu.set_reg16(reg::CX, (n_code << 8) | cyl);
-                cpu.set_reg16(reg::DX, (dx & 0xFF00) | 0x0001);
-                set_status(cpu, 0x00);
+                // Read ID -> seek to `CL` first when SEEK bit (`AH` bit 4 = `0x10`) is set,
+                // then return `CH=N, CL=C, DH=H, DL=R` matching actual track density (`mfm`).
+                if (ah & 0x10) != 0 {
+                    let cyl = (cx & 0xFF) as u8;
+                    bus.storage.hle_fdd_seek(unit, cyl);
+                }
+                let head = (dx >> 8) as u8;
+                match bus.storage.hle_fdd_read_id(unit, head, mfm) {
+                    Ok((c, h, r, n)) => {
+                        cpu.set_reg16(reg::CX, (u16::from(n) << 8) | u16::from(c));
+                        cpu.set_reg16(reg::DX, (u16::from(h) << 8) | u16::from(r));
+                        set_status(cpu, 0x00);
+                    }
+                    Err(code) => set_status(cpu, code),
+                }
             }
             0x0D => {
                 // Format Track -> zero-fill track sectors cleanly
@@ -851,9 +1088,15 @@ fn handle_int1b(bus: &mut Pc98Bus, cpu: &mut X86State) {
                 let fill = (dx & 0xFF) as u8;
                 let track_bytes =
                     vec![fill; usize::from(geom.sectors_per_track) * usize::from(geom.sector_size)];
-                let _ = bus
-                    .storage
-                    .hle_fdd_write(unit, cyl, head, 1, n_code, &track_bytes);
+                let _ = bus.storage.hle_fdd_write_with_mfm(
+                    unit,
+                    cyl,
+                    head,
+                    1,
+                    n_code,
+                    mfm,
+                    &track_bytes,
+                );
                 set_status(cpu, 0x00);
             }
             _ => set_status(cpu, 0x00),

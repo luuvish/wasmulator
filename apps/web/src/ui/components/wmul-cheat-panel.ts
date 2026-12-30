@@ -64,11 +64,14 @@ export class WmulCheatPanelElement extends HTMLElement {
             ? "Run a search to inspect live SMS / Game Gear 8 KiB Z80 Work RAM ($C000–$DFFF / 0x0000–0x1FFF; mock core stores P1 X/Y at $0000/$0001)."
             : this.systemSlug === "x68k"
               ? "Run a search to inspect live X68000 (24-bit $000000–$BFFFFF) / X68030 (32-bit $01000000+) Main RAM (mock core stores P1 X/Y at $000000/$000001)."
-              : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+              : this.systemSlug === "pc98"
+                ? "Run a search to inspect live PC-9801 / PC-9821 20-bit Conventional RAM ($00000–$9FFFF) & Extended RAM (mock core stores P1 X/Y at $00000/$00001)."
+                : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
-    const addrPadWidth = this.systemSlug === "x68k" ? 6 : 4;
+    const addrPadWidth =
+      this.systemSlug === "x68k" ? 6 : this.systemSlug === "pc98" ? 5 : 4;
     const formatAddr = (addr: number): string =>
-      `$${addr.toString(16).toUpperCase().padStart(addr > 0xffffff ? 8 : addrPadWidth, "0")}`;
+      `$${addr.toString(16).toUpperCase().padStart(addr > 0xffffff ? 8 : addr > 0xfffff && this.systemSlug === "pc98" ? 6 : addrPadWidth, "0")}`;
 
     const hitsHtml =
       this.hits.length === 0

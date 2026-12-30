@@ -145,16 +145,16 @@ fn test_descriptor_and_all_three_profiles_diskless_boot_and_keyboard_echo() {
 #[test]
 fn test_gdc_kanji_cg_port_and_grcg_egc_16col_plus_inputs() {
     // Clean-room 16-bit IPL program testing:
-    //  1) CG port `$A1/$A3/$A5/$A9` reading JIS Kanji '日' (0x467C -> $A1=0x26, $A3=0x7C) left & right halves
+    //  1) CG port `$A1/$A3/$A5/$A9` reading JIS Kanji '日' (0x467C -> $A1=0x7C, $A3=0x26) left & right halves
     //  2) 16-color analog palette (`$6A=0x01`, `$A8/$AA/$AC/$AE`) + Slave GDC START (`$A2=0x0D`)
     //  3) GRCG TDW (`$7C=0x80`, `$7E=tile`) + TCR compare readback (`$A8000` -> `0xFF`)
     //  4) EGC (`$6A=0x05,0x07`, `$4A0..=$4AE` ROP `0xF0` FG fill + `0xCC` shifted blit)
     //  5) Live Bus Mouse `$7FD9/$7FDD` + OPN Joypad `$188/$18A` reg `$0E`/`$0F`
     #[rustfmt::skip]
     let ipl: Vec<u8> = vec![
-        // 1. Read Kanji '日' (JIS 0x467C -> $A1=0x26, $A3=0x7C, row 4, left=$A5=0x24, right=$A5=0x04)
-        0xB0, 0x26, 0xE6, 0xA1,             // MOV AL, 0x26; OUT 0xA1, AL
-        0xB0, 0x7C, 0xE6, 0xA3,             // MOV AL, 0x7C; OUT 0xA3, AL
+        // 1. Read Kanji '日' (JIS 0x467C -> $A1=0x7C, $A3=0x26, row 4, left=$A5=0x24, right=$A5=0x04)
+        0xB0, 0x7C, 0xE6, 0xA1,             // MOV AL, 0x7C; OUT 0xA1, AL
+        0xB0, 0x26, 0xE6, 0xA3,             // MOV AL, 0x26; OUT 0xA3, AL
         0xB0, 0x24, 0xE6, 0xA5,             // MOV AL, 0x24 (bit5=1 left, row=4); OUT 0xA5, AL
         0xE4, 0xA9,                         // IN AL, 0xA9
         0xA2, 0x00, 0x20,                   // MOV [0x2000], AL
@@ -698,7 +698,7 @@ fn test_fdd_fdi_d88_cow_hdi_boot_overlay_rtc_and_extmem() {
         0xBD, 0x00, 0x40,                         // MOV BP, 0x4000
         0xCD, 0x1B,                               // INT 1Bh
         // Read sector C=0/H=0/R=2 back into 0000:4800
-        0xB8, 0x90, 0x06,                         // MOV AX, 0x0690
+        0xB8, 0x90, 0x56,                         // MOV AX, 0x5690 (MFM+Seek Read)
         0xBD, 0x00, 0x48,                         // MOV BP, 0x4800
         0xCD, 0x1B,                               // INT 1Bh
         // INT 1Fh AH=90h extended memory copy (4 bytes: 0x0000_4000 -> 0x0010_0000) via GDT at 0000:5000
@@ -905,4 +905,276 @@ fn test_savestate_rewind_cheats_debug_byo_firmware_and_wasm_wrapper() {
     assert!(wasm_core.pc98_jit_stats_json().contains("\"enabled\":true"));
     assert!(wasm_core.run_frame(0.5, true).is_ok());
     assert_eq!(wasm_core.frame_number(), 1);
+
+    // 6. Toggling ONLY `scanlines_24k` preserves native rewind history AND refreshes framebuffer immediately!
+    wasm_core.set_rewind_config(true, 16, 1);
+    for _ in 0..4 {
+        assert!(wasm_core.run_frame(0.5, true).is_ok());
+    }
+    let rewind_before = wasm_core.rewind_memory_bytes();
+    assert!(rewind_before > 0, "rewind buffer should hold frames");
+    let before_fb = wasm_core.bridge().machine().bus().video.framebuffer.clone();
+    wasm_core.set_pc98_profile("pc9821", "86-cs4231", true);
+    assert_eq!(
+        wasm_core.rewind_memory_bytes(),
+        rewind_before,
+        "scanlines_24k-only toggle must NOT wipe rewind buffer"
+    );
+    assert_ne!(
+        wasm_core.bridge().machine().bus().video.framebuffer,
+        before_fb,
+        "scanlines_24k-only toggle must immediately re-render paused framebuffer"
+    );
+    // Changing hardware sound_board DOES clear rewind buffer
+    wasm_core.set_pc98_profile("pc9821", "86", true);
+    assert_eq!(wasm_core.rewind_memory_bytes(), 0);
+}
+
+#[test]
+fn test_phase13_qa_fixes_bda_lba_ivt_chaining_seek_kanji_gr_vl_200line_and_if0_kbd() {
+    // 1. Verify BDA (`0000:0501 = 0x04`, `0000:053C = 0x80`), PPI `$33` bit 3 = 1 (24.8 kHz CRT),
+    //    and `.d98` extension in `PC98_DESCRIPTOR`.
+    assert!(PC98_DESCRIPTOR.media_slots[0].extensions.contains(&".d98"));
+
+    let mut hdi = build_anex86_hdi(&[
+        // Hook INT 1Bh -> custom handler at 1FC0:0080 that chains via `PUSHF; CALL FAR [0x2000]`
+        // and also reads LBA 1 via 21-bit LBA DA/UA = 0x00!
+        0xFA, // CLI
+        0x31, 0xC0, 0x8E, 0xD8, // XOR AX, AX; MOV DS, AX
+        // Save original INT 1Bh vector (0000:006C..006F) -> [0x2000..0x2003]
+        0xA1, 0x6C, 0x00, 0xA3, 0x00, 0x20, // MOV AX,[006C]; MOV [2000],AX
+        0xA1, 0x6E, 0x00, 0xA3, 0x02, 0x20, // MOV AX,[006E]; MOV [2002],AX
+        // Install custom INT 1Bh hook at 1FC0:0080
+        0xC7, 0x06, 0x6C, 0x00, 0x80, 0x00, // MOV WORD [006C], 0x0080
+        0xC7, 0x06, 0x6E, 0x00, 0xC0, 0x1F, // MOV WORD [006E], 0x1FC0
+        // Read PPI Port B ($33) -> [0x2010]
+        0xE4, 0x33, 0xA2, 0x10, 0x20,
+        // Read LBA 1 via 21-bit LBA DA/UA = 0x00 through hooked INT 1Bh -> 0000:3000
+        0xB8, 0x00, 0x06, // MOV AX, 0x0600 (AH=06 Read, AL=00 LBA HDD0!)
+        0xBB, 0x00, 0x02, // MOV BX, 512
+        0xB9, 0x01, 0x00, // MOV CX, 1 (LBA low 16 = 1)
+        0xBA, 0x00, 0x00, // MOV DX, 0 (LBA hi 5 = 0)
+        0x31, 0xED, 0x8E, 0xC5, // XOR BP, BP; MOV ES, BP
+        0xBD, 0x00, 0x30, // MOV BP, 0x3000
+        0xF9, // STC (verify HLE clears stacked CF on success!)
+        0xCD, 0x1B, // INT 1Bh (hits custom hook -> chains via PUSHF; CALL FAR!)
+        0x72, 0x05, // JC fail (should NOT jump!)
+        0xC6, 0x06, 0x11, 0x20, 0xAA, // MOV BYTE [0x2011], 0xAA (success!)
+        // Now test INT 18h AH=00h called with IF=0 (must wake cleanly on keypress, restore IF=0!)
+        0xFA, // CLI (IF=0!)
+        0xB4, 0x00, 0xCD, 0x18, // INT 18h AH=00h
+        0xA3, 0x12, 0x20, // MOV [0x2012], AX (scancode + ascii)
+        0x9C, 0x58, 0xA3, 0x14, 0x20, // PUSHF; POP AX; MOV [0x2014], AX (IF must be 0!)
+        0xF4, // HLT
+    ]);
+    // Pad IPL code up to 0x80 and put custom INT 1Bh chaining hook at 1FC0:0080:
+    //   INC BYTE PTR DS:[0x2016]
+    //   PUSHF
+    //   CALL FAR [0x2000]  ; chains to 0xF800:0058 HLE ROM trap stub, returns with updated CF in FLAGS!
+    //   RETF 2             ; returns to INT 1Bh caller preserving updated FLAGS (authentic DOS hook idiom)
+    let hook: [u8; 12] = [
+        0xFE, 0x06, 0x16, 0x20, // INC BYTE PTR [0x2016]
+        0x9C, // PUSHF
+        0xFF, 0x1E, 0x00, 0x20, // CALL FAR [0x2000]
+        0xCA, 0x02, 0x00, // RETF 2
+    ];
+    hdi[4096 + 0x80..4096 + 0x80 + hook.len()].copy_from_slice(&hook);
+    // Write signature into LBA 1 (`offset 4096 + 512`)
+    hdi[4096 + 512..4096 + 516].copy_from_slice(b"LBA1");
+
+    let mut m = Pc98Machine::with_config(Pc98Config::for_profile(Pc98Profile::Pc9801Vx));
+    m.mount_media(
+        media_slots::HDD0,
+        Box::new(MemoryBlockStorage::new_read_only(hdi)),
+    )
+    .unwrap();
+    m.reset(ResetKind::Hard);
+
+    // Check BDA immediately after HLE boot init
+    assert_eq!(
+        m.bus().conv_ram[0x0501],
+        0x24,
+        "0000:0501 must be 640K VM/VX normal CRT"
+    );
+    assert_eq!(
+        m.bus().conv_ram[0x053C],
+        0x80,
+        "0000:053C must be 24.8kHz CRT"
+    );
+
+    // Frame 1: runs up to INT 18h AH=00h (IF=0) and halts waiting for key
+    let _ = run_frames(&mut m, 1, &InputFrame::neutral());
+    assert_eq!(
+        m.bus().conv_ram[0x2010] & 0x08,
+        0x08,
+        "PPI $33 bit 3 must be 1"
+    );
+    assert_eq!(
+        m.bus().conv_ram[0x2011],
+        0xAA,
+        "chained INT 1Bh must clear CF"
+    );
+    assert_eq!(
+        m.bus().conv_ram[0x2016],
+        1,
+        "custom INT 1Bh hook must have run once"
+    );
+    assert_eq!(
+        &m.bus().conv_ram[0x3000..0x3004],
+        b"LBA1",
+        "21-bit LBA 0x00 read must succeed"
+    );
+
+    // Frame 2: press 'a' (scancode 0x1D) -> must wake INT 18h AH=00h despite caller IF=0!
+    let mut kbd = InputFrame::neutral();
+    kbd.keyboard_matrix[0x1D >> 3] |= 1u8 << (0x1D & 7);
+    let _ = run_frames(&mut m, 2, &kbd);
+    assert_eq!(m.bus().conv_ram[0x2012], b'a');
+    assert_eq!(m.bus().conv_ram[0x2013], 0x1D);
+    assert_eq!(
+        u16::from_le_bytes([m.bus().conv_ram[0x2014], m.bus().conv_ram[0x2015]]) & 0x0200,
+        0,
+        "IRET from INT 18h AH=00h must restore caller's original IF=0"
+    );
+
+    // 2. Verify P0-4 long seek (>33 tracks on 2HD, >16 tracks on 2DD) + P1-2 FM Track 0 IPL probe + 2DD DA/UA=0x70
+    use wasmulator_fdc_disk::{
+        D88Disk, D88Image, D88MediaType, D88Sector, D88_DENSITY_FM, D88_DENSITY_MFM,
+    };
+    let mut d2dd = D88Disk::new_unformatted(D88MediaType::TwoDd, "2DD-FM-TEST");
+    // Track 0 Head 0: FM 128-byte IBM-3740 IPL sector!
+    let mut ipl_fm = vec![0x90u8; 128];
+    ipl_fm[0] = 0xF4; // HLT
+    d2dd.track_mut(0).unwrap().sectors.push(D88Sector {
+        c: 0,
+        h: 0,
+        r: 1,
+        n: 0,
+        density: D88_DENSITY_FM,
+        deleted: false,
+        status: 0,
+        reserved: [0; 5],
+        data: ipl_fm,
+    });
+    // Track 40 Head 0 (40 * 6ms = 240ms > old 100ms timeout!): MFM 512-byte sector
+    let mut sec40 = vec![0u8; 512];
+    sec40[0..4].copy_from_slice(b"TR40");
+    d2dd.track_mut(40 * 2).unwrap().sectors.push(D88Sector {
+        c: 40,
+        h: 0,
+        r: 1,
+        n: 2,
+        density: D88_DENSITY_MFM,
+        deleted: false,
+        status: 0,
+        reserved: [0; 5],
+        data: sec40,
+    });
+    let d88_2dd = D88Image::from_disks(vec![d2dd]).unwrap().to_bytes();
+    let mut m_2dd = Pc98Machine::with_config(Pc98Config::for_profile(Pc98Profile::Pc9801Vm));
+    m_2dd
+        .mount_media(
+            media_slots::FDD0,
+            Box::new(MemoryBlockStorage::new_writable(d88_2dd)),
+        )
+        .unwrap();
+    m_2dd.reset(ResetKind::Hard);
+    assert_eq!(
+        m_2dd.bus().conv_ram[0x0584],
+        0x70,
+        "2DD must boot with DA/UA 0x70"
+    );
+    assert_eq!(
+        m_2dd.bus().conv_ram[0x055C] & 0x10,
+        0x10,
+        "2DD equip bit 4 must be set"
+    );
+    let mut rb = [0u8; 512];
+    m_2dd
+        .bus_mut()
+        .storage
+        .hle_fdd_read_with_mfm(0, 40, 0, 1, 2, true, &mut rb)
+        .expect("40-track 2DD seek must succeed without 100ms timeout");
+    assert_eq!(&rb[0..4], b"TR40");
+
+    // 3. Verify P0-8 GR vs VL mode, P1-1 200-line Slave GDC, P1-6 CSRW=0x49 vs ZOOM=0x46, P2-2 CSRFORM LR=0
+    let mut vid = wasmulator_pc98::Pc98Video::new(Pc98Profile::Pc9801Vx, false);
+    // P1-6: 0x46 ZOOM must NOT overwrite cursor_addr; 0x49 CSRW MUST update cursor_addr
+    vid.master_gdc.write_cmd(0x49);
+    vid.master_gdc.write_param(0x34);
+    vid.master_gdc.write_param(0x01);
+    assert_eq!(vid.master_gdc.cursor_addr, 0x0134);
+    vid.master_gdc.write_cmd(0x46);
+    vid.master_gdc.write_param(0x02);
+    assert_eq!(vid.master_gdc.cursor_addr, 0x0134);
+    // P2-2: Master GDC CSRFORM LR=0 cursor-hide preserves lines_per_row=16
+    vid.master_gdc.write_cmd(0x4B);
+    vid.master_gdc.write_param(0x00);
+    assert!(!vid.master_gdc.cursor_enabled);
+    assert_eq!(vid.master_gdc.lines_per_row, 16);
+    // P0-8: GR mode (`OUT 0x68, 0x01`, mode_ff1 bit 0 == 1) + AVRAM 0xF1 + TVRAM 0x00 renders BLANK (not white stripe!)
+    vid.clear_text(0x00, 0xF1);
+    vid.write_mode_ff1(0x01);
+    vid.render_frame();
+    assert_eq!(&vid.framebuffer[0..4], &[0, 0, 0, 0xFF]);
+    // Enabling VL mode (`OUT 0x68, 0x00`, mode_ff1 bit 0 == 0) draws vertical line at pixel x=0
+    vid.write_mode_ff1(0x00);
+    vid.render_frame();
+    assert_eq!(&vid.framebuffer[0..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    // P0-6: TVRAM Kanji renders both `ch_lo |= 0x80` and `ch_hi |= 0x80` right-half encodings identically!
+    vid.clear_text(0x20, 0xE1);
+    // Cell (0,0)-(0,1): JIS 0x2537 ('シ') with ch_lo |= 0x80
+    vid.tvram[0] = 0x05;
+    vid.tvram[1] = 0x37;
+    vid.tvram[2] = 0x85;
+    vid.tvram[3] = 0x37;
+    // Cell (1,0)-(1,1): JIS 0x2537 ('シ') with ch_hi |= 0x80
+    vid.tvram[160] = 0x05;
+    vid.tvram[161] = 0x37;
+    vid.tvram[162] = 0x05;
+    vid.tvram[163] = 0xB7;
+    vid.render_frame();
+    for py in 0..16usize {
+        let r0 = py * 640 * 4;
+        let r1 = (16 + py) * 640 * 4;
+        assert_eq!(
+            &vid.framebuffer[r0..r0 + 16 * 4],
+            &vid.framebuffer[r1..r1 + 16 * 4],
+            "ch_lo|=0x80 and ch_hi|=0x80 Kanji encodings must render identically on row {py}"
+        );
+    }
+    // Verify FDD Read ID rotates sectors across consecutive calls on raw/FDI media
+    let fdi_rot = build_anex86_fdi(&[0xF4]);
+    let mut m_rot = Pc98Machine::with_config(Pc98Config::for_profile(Pc98Profile::Pc9801Vx));
+    m_rot
+        .mount_media(
+            media_slots::FDD0,
+            Box::new(MemoryBlockStorage::new_writable(fdi_rot)),
+        )
+        .unwrap();
+    m_rot.reset(ResetKind::Hard);
+    let (_, _, r1, n1) = m_rot.bus_mut().storage.hle_fdd_read_id(0, 0, true).unwrap();
+    let (_, _, r2, n2) = m_rot.bus_mut().storage.hle_fdd_read_id(0, 0, true).unwrap();
+    assert_eq!((r1, n1), (1, 3));
+    assert_eq!((r2, n2), (2, 3));
+    // P1-1: Slave GDC 200-line mode (SL1=200, pitch=80 words = 160B/line) scan-doubles cleanly!
+    vid.master_gdc.display_enabled = false;
+    vid.slave_gdc.display_enabled = true;
+    vid.analog_16_mode = true;
+    vid.palette_rgb[1] = [0x12, 0x34, 0x56];
+    vid.slave_gdc.pitch = 80;
+    vid.slave_gdc.scroll_start[0] = 0;
+    vid.slave_gdc.scroll_lines = [200, 0, 0, 0];
+    // Write pixel (0, gy=199) at byte offset 199 * 160 = 31840 in plane 0
+    vid.gvram[199 * 160] = 0x80;
+    vid.render_frame();
+    // Both y=398 and y=399 must display color #1 (scan-doubled from gy=199, ZERO wrap!)
+    assert_eq!(
+        &vid.framebuffer[398 * 640 * 4..398 * 640 * 4 + 4],
+        &[0x12, 0x34, 0x56, 0xFF]
+    );
+    assert_eq!(
+        &vid.framebuffer[399 * 640 * 4..399 * 640 * 4 + 4],
+        &[0x12, 0x34, 0x56, 0xFF]
+    );
 }

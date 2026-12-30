@@ -142,18 +142,21 @@ pub fn pc88_kanji_rom_read(level2: bool, rom_addr: u32) -> (u8, u8) {
     decode_jis_row(jis, row).unwrap_or((0, 0))
 }
 
-/// Converts NEC PC-9801 CG-ROM register port values (`$A1` high, `$A3` low) to a 16-bit
-/// ANK or standard 7-bit JIS X 0208 code.
+/// Converts NEC PC-9801 CG-ROM register port values (`$A1` high byte of PC-98
+/// internal character code, `$A3` low byte of PC-98 internal character code) to a
+/// 16-bit ANK (`0x0000..=0x00FF`) or standard 7-bit JIS X 0208 code (`(jis_hi << 8) | jis_lo`).
 ///
-/// On PC-9801 hardware, `$A1` holds `0x00` for 8x16 ANK or `jis_hi - 0x20` for Kanji, while
-/// `$A3` holds the raw ANK code or `jis_lo`.
+/// On authentic PC-9801 hardware, CG ports match the 16-bit TVRAM character word layout:
+/// - **ANK (`8x16`)**: `$A1 = 0x00`, `$A3 = ank_code` (`0x00..=0xFF`).
+/// - **JIS Kanji (`16x16`)**: `$A1 = jis_lo` (`0x21..=0x7E`), `$A3 = jis_hi - 0x20` (`0x01..=0x5F`).
 #[inline]
 pub const fn pc98_cg_port_to_jis(port_a1: u8, port_a3: u8) -> u16 {
-    let hi = port_a1 & 0x7F;
-    if hi == 0 {
+    if port_a1 == 0 {
         port_a3 as u16
     } else {
-        (((hi.wrapping_add(0x20)) as u16) << 8) | ((port_a3 & 0x7F) as u16)
+        let jis_hi = (port_a3 & 0x7F).wrapping_add(0x20);
+        let jis_lo = port_a1 & 0x7F;
+        ((jis_hi as u16) << 8) | (jis_lo as u16)
     }
 }
 

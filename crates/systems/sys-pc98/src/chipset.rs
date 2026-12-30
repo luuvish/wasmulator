@@ -1409,7 +1409,7 @@ impl Pc98Chipset {
             rtc: RtcUpd4990a::new(),
             kbd: Pc98Keyboard::new(),
             mouse: Pc98BusMouse::new(),
-            ppi_dipsw2: 0x3D, // Standard 80×25, GDC 2.5 MHz, 16-color, normal boot
+            ppi_dipsw2: 0xBD, // Standard 80×25, GDC 5 MHz (SW2-8 UP), 16-color, normal boot
             ppi_port_c: 0xF8, // Bit 3 = 1 (buzzer OFF)
             ppi_ctrl: 0x92,
             serial_tx_last: 0,
@@ -1455,9 +1455,10 @@ impl Pc98Chipset {
         }
     }
 
-    /// Reads PPI Port B (`$33`: bit 0 = RTC data out, bit 5 = 5/10 MHz clock ID = 0).
+    /// Reads PPI Port B (`$33`: bit 0 = RTC data out, bit 3 = 1 for 24.8 kHz 640×400 CRT,
+    /// bit 4 = 1 RAM parity OK, bit 5 = 0 for 5/10 MHz clock ID).
     #[inline]
     pub const fn read_ppi_port_b(&self) -> u8 {
-        0x10 | (self.rtc.data_out_bit() & 0x01)
+        0x18 | (self.rtc.data_out_bit() & 0x01)
     }
 }

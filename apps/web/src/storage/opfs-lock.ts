@@ -154,6 +154,21 @@ export class OpfsLockManager {
     return this.conflicts.get(resourceKey)?.status === "read-only-conflict";
   }
 
+  hasAnyConflict(): boolean {
+    return this.conflicts.size > 0;
+  }
+
+  getConflictingKeys(): string[] {
+    return Array.from(this.conflicts.keys());
+  }
+
+  getFirstConflict(): OpfsLockState | null {
+    for (const state of this.conflicts.values()) {
+      return state;
+    }
+    return null;
+  }
+
   getState(resourceKey: string): OpfsLockState {
     if (this.ownedKeys.has(resourceKey)) {
       return { resourceKey, status: "owned" };

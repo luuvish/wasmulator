@@ -1177,9 +1177,16 @@ impl X86State {
                 Ok(10)
             }
 
-            // ---- LES / LDS ----
+            // ---- LES / LDS (plus `0xC4 0xC4` clean-room HLE BIOS ROM trap in real/V86 mode) ----
             0xC4 | 0xC5 => {
                 if (insn.modrm >> 6) == 3 {
+                    if op == 0xC4
+                        && insn.modrm == 0xC4
+                        && (!self.is_pm() || self.is_v86())
+                        && bus.on_bios_trap(self.segs[seg::CS].selector, start_eip, self)
+                    {
+                        return Ok(24);
+                    }
                     return Err(X86Fault::InvalidOpcode);
                 }
                 let target_seg = if op == 0xC4 { seg::ES } else { seg::DS };
@@ -2052,6 +2059,97 @@ impl X86State {
         };
 
         let mut cycles = 4u32;
+
+        // Fast bulk path for common real-mode forward `REP MOVSB/MOVSW/STOSB/STOSW` loops
+        // when no segment-wrap or A20 wrap occurs (100% bit-exact bus, register, SMC & cycle parity).
+        if has_rep
+            && !self.is_pm()
+            && !self.is_v86()
+            && !addr32
+            && !op32
+            && !self.flag(eflags::DF)
+            && matches!(op, 0xA4 | 0xA5 | 0xAA | 0xAB)
+        {
+            let count = u32::from(self.reg16(reg::CX));
+            if count == 0 {
+                return Ok(cycles);
+            }
+            let total_bytes = count * step_size;
+            let di = u32::from(self.reg16(reg::DI));
+            let es_base = self.segs[seg::ES].base;
+            let es_limit = self.segs[seg::ES].limit;
+            let phys_mask = self.model.phys_addr_mask(bus.a20_enabled());
+            let dst_ok = di + total_bytes <= 0x1_0000
+                && di + total_bytes - 1 <= es_limit
+                && ((es_base.wrapping_add(di)) & !phys_mask)
+                    == ((es_base.wrapping_add(di + total_bytes - 1)) & !phys_mask);
+
+            if dst_ok {
+                let dst_phys = es_base.wrapping_add(di) & phys_mask;
+                if op == 0xAA || op == 0xAB {
+                    if op == 0xAA {
+                        let v = self.reg8(0);
+                        for i in 0..count {
+                            bus.write8(dst_phys.wrapping_add(i), v);
+                        }
+                    } else {
+                        let v = self.reg16(reg::AX);
+                        for i in 0..count {
+                            bus.write16(dst_phys.wrapping_add(i << 1), v);
+                        }
+                    }
+                    let p_start = dst_phys & !0xFFF;
+                    let p_end = dst_phys.wrapping_add(total_bytes - 1) & !0xFFF;
+                    let mut p = p_start;
+                    loop {
+                        self.record_dirty_phys(p);
+                        if p == p_end || self.dirty_overflow {
+                            break;
+                        }
+                        p = p.wrapping_add(4096);
+                    }
+                    self.set_reg16(reg::DI, di.wrapping_add(total_bytes) as u16);
+                    self.set_reg16(reg::CX, 0);
+                    return Ok(cycles.saturating_add(count.saturating_mul(4)));
+                } else {
+                    let si = u32::from(self.reg16(reg::SI));
+                    let src_base = self.segs[src_seg].base;
+                    let src_limit = self.segs[src_seg].limit;
+                    let src_ok = si + total_bytes <= 0x1_0000
+                        && si + total_bytes - 1 <= src_limit
+                        && ((src_base.wrapping_add(si)) & !phys_mask)
+                            == ((src_base.wrapping_add(si + total_bytes - 1)) & !phys_mask);
+                    if src_ok {
+                        let src_phys = src_base.wrapping_add(si) & phys_mask;
+                        if op == 0xA4 {
+                            for i in 0..count {
+                                let v = bus.read8(src_phys.wrapping_add(i));
+                                bus.write8(dst_phys.wrapping_add(i), v);
+                            }
+                        } else {
+                            for i in 0..count {
+                                let v = bus.read16(src_phys.wrapping_add(i << 1));
+                                bus.write16(dst_phys.wrapping_add(i << 1), v);
+                            }
+                        }
+                        let p_start = dst_phys & !0xFFF;
+                        let p_end = dst_phys.wrapping_add(total_bytes - 1) & !0xFFF;
+                        let mut p = p_start;
+                        loop {
+                            self.record_dirty_phys(p);
+                            if p == p_end || self.dirty_overflow {
+                                break;
+                            }
+                            p = p.wrapping_add(4096);
+                        }
+                        self.set_reg16(reg::SI, si.wrapping_add(total_bytes) as u16);
+                        self.set_reg16(reg::DI, di.wrapping_add(total_bytes) as u16);
+                        self.set_reg16(reg::CX, 0);
+                        return Ok(cycles.saturating_add(count.saturating_mul(4)));
+                    }
+                }
+            }
+        }
 
         loop {
             if has_rep {

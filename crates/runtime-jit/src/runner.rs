@@ -126,7 +126,9 @@ pub struct CompiledWasmInstance {
     code_start: usize,
     code_end: usize,
     num_locals: usize,
+    max_local_used: usize,
     imports: Box<[ImportFnKind]>,
+    fast_ops: Option<Box<[FastOp]>>,
 }
 
 impl CompiledWasmInstance {
@@ -145,13 +147,16 @@ impl CompiledWasmInstance {
 
 /// Clean-room, zero-`unsafe` WebAssembly 1.0 MVP bytecode interpreter.
 ///
-/// Validates every emitted `.wasm` module on [`WasmBlockHost::instantiate`] and
-/// directly decodes and executes its WebAssembly 1.0 bytecode against `ctx` and
-/// [`JitMemoryBus`] with zero heap allocations in the hot execution path.
+/// Validates every emitted `.wasm` module on [`WasmBlockHost::instantiate`],
+/// pre-decodes its WebAssembly 1.0 bytecode once into a flat peephole-fused
+/// instruction stream with resolved branch targets, and executes against `ctx`
+/// and [`JitMemoryBus`] with zero heap allocations in the hot execution path.
 #[derive(Clone, Debug, Default)]
 pub struct EmbeddedWasmRunner {
     instantiated_count: u64,
     executed_count: u64,
+    locals_buf: Vec<u64>,
+    stack_buf: Vec<u64>,
 }
 
 impl EmbeddedWasmRunner {
@@ -161,6 +166,8 @@ impl EmbeddedWasmRunner {
         Self {
             instantiated_count: 0,
             executed_count: 0,
+            locals_buf: Vec::new(),
+            stack_buf: Vec::new(),
         }
     }
 
@@ -185,6 +192,8 @@ impl WasmBlockHost for EmbeddedWasmRunner {
         validate_wasm_module(bytes).map_err(JitExecError::InvalidModule)?;
 
         let parsed = parse_module_for_exec(bytes)?;
+        let code = &bytes[parsed.code_start..parsed.code_end];
+        let (fast_ops, max_local_used) = compile_fast_ops(code, parsed.num_locals, &parsed.imports);
         self.instantiated_count = self.instantiated_count.wrapping_add(1);
 
         Ok(CompiledWasmInstance {
@@ -193,7 +202,9 @@ impl WasmBlockHost for EmbeddedWasmRunner {
             code_start: parsed.code_start,
             code_end: parsed.code_end,
             num_locals: parsed.num_locals,
+            max_local_used,
             imports: parsed.imports.into_boxed_slice(),
+            fast_ops,
         })
     }
 
@@ -221,28 +232,1575 @@ impl WasmBlockHost for EmbeddedWasmRunner {
         write_le_u32(ctx, layout.store_max_off, 0);
         write_le_u32(ctx, layout.block_page_off, instance.block_page);
 
-        let code = &instance.wasm_bytes[instance.code_start..instance.code_end];
-        let cycles = if instance.num_locals <= INLINE_LOCALS {
-            let mut locals = [0u64; INLINE_LOCALS];
+        let need_locals = instance.num_locals.max(2);
+        if self.locals_buf.len() < need_locals {
+            self.locals_buf.resize(need_locals.max(INLINE_LOCALS), 0);
+        }
+        if self.stack_buf.len() < MAX_EXEC_STACK {
+            self.stack_buf.resize(MAX_EXEC_STACK, 0);
+        }
+
+        let cycles = if let Some(ops) = instance.fast_ops.as_deref() {
+            let used = instance.max_local_used.min(need_locals).max(2);
+            let locals = &mut self.locals_buf[..used];
             locals[0] = 0; // ctx linear memory pointer = 0
             locals[1] = u64::from(max_cycles);
-            execute_wasm_bytecode(
-                code,
-                &mut locals[..instance.num_locals],
-                &instance.imports,
-                ctx,
-                bus,
-            )?
+            locals[2..used].fill(0);
+            execute_fast_ops(ops, locals, &mut self.stack_buf[..MAX_EXEC_STACK], ctx, bus)?
         } else {
-            let mut locals = vec![0u64; instance.num_locals];
+            let locals = &mut self.locals_buf[..need_locals];
             locals[0] = 0;
             locals[1] = u64::from(max_cycles);
-            execute_wasm_bytecode(code, &mut locals, &instance.imports, ctx, bus)?
+            locals[2..need_locals].fill(0);
+            let code = &instance.wasm_bytes[instance.code_start..instance.code_end];
+            execute_wasm_bytecode(code, locals, &instance.imports, ctx, bus)?
         };
 
         self.executed_count = self.executed_count.wrapping_add(1);
         Ok(unpack_outcome(ctx, layout, cycles))
     }
+}
+
+// ============================================================================
+// Pre-Decoded & Peephole-Fused WebAssembly 1.0 Fast Execution Engine
+// ============================================================================
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Alu32Op {
+    Add,
+    Sub,
+    Mul,
+    DivS,
+    DivU,
+    RemS,
+    RemU,
+    And,
+    Or,
+    Xor,
+    Shl,
+    ShrS,
+    ShrU,
+    Rotl,
+    Rotr,
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Un32Op {
+    Eqz,
+    Clz,
+    Ctz,
+    Popcnt,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Alu64Op {
+    Add,
+    Sub,
+    Mul,
+    DivS,
+    DivU,
+    RemS,
+    RemU,
+    And,
+    Or,
+    Xor,
+    Shl,
+    ShrS,
+    ShrU,
+    Rotl,
+    Rotr,
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Un64Op {
+    Eqz,
+    Clz,
+    Ctz,
+    Popcnt,
+    WrapI64,
+    ExtendI32S,
+    ExtendI32U,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MemLoadKind {
+    I32U8,
+    I32S8,
+    I32U16,
+    I32S16,
+    I32,
+    I64U8,
+    I64S8,
+    I64U16,
+    I64S16,
+    I64U32,
+    I64S32,
+    I64,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MemStoreKind {
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum FastOp {
+    // Fused zero-stack register-to-register ops
+    SetConst32 {
+        dst: u8,
+        val: u32,
+    },
+    SetConst64 {
+        dst: u8,
+        val: u64,
+    },
+    MovLocal {
+        dst: u8,
+        src: u8,
+    },
+    RegAlu32 {
+        op: Alu32Op,
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    RegAlu32Imm {
+        op: Alu32Op,
+        dst: u8,
+        a: u8,
+        imm: u32,
+    },
+    RegUn32 {
+        op: Un32Op,
+        dst: u8,
+        a: u8,
+    },
+    RegAlu64 {
+        op: Alu64Op,
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    RegUn64 {
+        op: Un64Op,
+        dst: u8,
+        a: u8,
+    },
+    RegLoad {
+        kind: MemLoadKind,
+        dst: u8,
+        base: u8,
+        off: u32,
+    },
+    RegStore {
+        kind: MemStoreKind,
+        base: u8,
+        src: u8,
+        off: u32,
+    },
+    RegStoreImm32 {
+        kind: MemStoreKind,
+        base: u8,
+        off: u32,
+        val: u32,
+    },
+    RegCallRead {
+        kind: ImportFnKind,
+        dst: u8,
+        addr: u8,
+    },
+    RegCallWrite {
+        kind: ImportFnKind,
+        addr: u8,
+        val: u8,
+    },
+    JumpIfZeroLocal {
+        local: u8,
+        target: u32,
+        sp: u16,
+    },
+    JumpIfNonZeroLocal {
+        local: u8,
+        target: u32,
+        sp: u16,
+    },
+    ReturnLocal(u8),
+    ReturnConst(u32),
+
+    // General stack ops (for any unfused valid WebAssembly sequence)
+    Unreachable,
+    Drop,
+    Select,
+    LocalGet(u8),
+    LocalSet(u8),
+    LocalTee(u8),
+    Const32(u32),
+    Const64(u64),
+    Load {
+        kind: MemLoadKind,
+        off: u32,
+    },
+    Store {
+        kind: MemStoreKind,
+        off: u32,
+    },
+    Alu32(Alu32Op),
+    Un32(Un32Op),
+    Alu64(Alu64Op),
+    Un64(Un64Op),
+    Call(ImportFnKind),
+    Jump {
+        target: u32,
+        sp: u16,
+    },
+    JumpIfZero {
+        target: u32,
+        sp: u16,
+    },
+    JumpIfNonZero {
+        target: u32,
+        sp: u16,
+    },
+    Return,
+    ReturnIfNonZero,
+}
+
+#[derive(Clone)]
+struct CompileFrame {
+    kind: ExecBlockKind,
+    start_sp: u16,
+    loop_pc: u32,
+    outer_reachable: bool,
+    end_reachable: bool,
+    if_patch: Option<usize>,
+    br_patches: Vec<usize>,
+}
+
+fn compile_fast_ops(
+    code: &[u8],
+    num_locals: usize,
+    imports: &[ImportFnKind],
+) -> (Option<Box<[FastOp]>>, usize) {
+    if num_locals > 255 {
+        return (None, num_locals);
+    }
+
+    let mut raw: Vec<FastOp> = Vec::with_capacity(code.len() / 2);
+    let mut ctrl: Vec<CompileFrame> = Vec::with_capacity(16);
+    ctrl.push(CompileFrame {
+        kind: ExecBlockKind::Function,
+        start_sp: 0,
+        loop_pc: 0,
+        outer_reachable: true,
+        end_reachable: false,
+        if_patch: None,
+        br_patches: Vec::new(),
+    });
+
+    let mut r = Reader::new(code);
+    let mut sp: i32 = 0;
+    let mut reachable = true;
+    let mut max_local_used: usize = 2;
+
+    macro_rules! track_local {
+        ($idx:expr) => {{
+            let idx = $idx as usize;
+            if idx >= num_locals {
+                return (None, num_locals);
+            }
+            if idx + 1 > max_local_used {
+                max_local_used = idx + 1;
+            }
+            idx as u8
+        }};
+    }
+
+    while r.remaining() > 0 {
+        let Ok(opc) = r.read_u8() else {
+            return (None, num_locals);
+        };
+
+        if !reachable {
+            match opc {
+                op::ELSE => {
+                    let Some(top) = ctrl.last_mut() else {
+                        return (None, num_locals);
+                    };
+                    if top.kind != ExecBlockKind::If {
+                        return (None, num_locals);
+                    }
+                    let else_pc = raw.len() as u32;
+                    if let Some(patch_idx) = top.if_patch.take() {
+                        if let FastOp::JumpIfZero { target, .. } = &mut raw[patch_idx] {
+                            *target = else_pc;
+                        }
+                    } else {
+                        return (None, num_locals);
+                    }
+                    sp = i32::from(top.start_sp);
+                    reachable = top.outer_reachable;
+                    continue;
+                }
+                op::END => {
+                    let Some(frame) = ctrl.pop() else {
+                        return (None, num_locals);
+                    };
+                    if frame.kind == ExecBlockKind::Function {
+                        if r.remaining() != 0 {
+                            return (None, num_locals);
+                        }
+                        break;
+                    }
+                    let end_pc = raw.len() as u32;
+                    let had_if = frame.if_patch.is_some();
+                    if let Some(patch_idx) = frame.if_patch {
+                        if let FastOp::JumpIfZero { target, .. } = &mut raw[patch_idx] {
+                            *target = end_pc;
+                        }
+                    }
+                    for patch_idx in &frame.br_patches {
+                        match &mut raw[*patch_idx] {
+                            FastOp::Jump { target, .. }
+                            | FastOp::JumpIfZero { target, .. }
+                            | FastOp::JumpIfNonZero { target, .. } => *target = end_pc,
+                            _ => {}
+                        }
+                    }
+                    sp = i32::from(frame.start_sp);
+                    reachable = frame.end_reachable || (had_if && frame.outer_reachable);
+                    continue;
+                }
+                _ => return (None, num_locals),
+            }
+        }
+
+        match opc {
+            op::NOP => {}
+            op::UNREACHABLE => {
+                raw.push(FastOp::Unreachable);
+                reachable = false;
+            }
+            op::BLOCK => {
+                let Ok(bt) = r.read_u8() else {
+                    return (None, num_locals);
+                };
+                if bt != valtype::EMPTY || ctrl.len() >= MAX_CTRL_DEPTH || sp < 0 {
+                    return (None, num_locals);
+                }
+                ctrl.push(CompileFrame {
+                    kind: ExecBlockKind::Block,
+                    start_sp: sp as u16,
+                    loop_pc: 0,
+                    outer_reachable: true,
+                    end_reachable: false,
+                    if_patch: None,
+                    br_patches: Vec::new(),
+                });
+            }
+            op::LOOP => {
+                let Ok(bt) = r.read_u8() else {
+                    return (None, num_locals);
+                };
+                if bt != valtype::EMPTY || ctrl.len() >= MAX_CTRL_DEPTH || sp < 0 {
+                    return (None, num_locals);
+                }
+                ctrl.push(CompileFrame {
+                    kind: ExecBlockKind::Loop,
+                    start_sp: sp as u16,
+                    loop_pc: raw.len() as u32,
+                    outer_reachable: true,
+                    end_reachable: false,
+                    if_patch: None,
+                    br_patches: Vec::new(),
+                });
+            }
+            op::IF => {
+                let Ok(bt) = r.read_u8() else {
+                    return (None, num_locals);
+                };
+                if bt != valtype::EMPTY || ctrl.len() >= MAX_CTRL_DEPTH || sp < 1 {
+                    return (None, num_locals);
+                }
+                sp -= 1;
+                let patch_idx = raw.len();
+                raw.push(FastOp::JumpIfZero {
+                    target: 0,
+                    sp: sp as u16,
+                });
+                ctrl.push(CompileFrame {
+                    kind: ExecBlockKind::If,
+                    start_sp: sp as u16,
+                    loop_pc: 0,
+                    outer_reachable: true,
+                    end_reachable: false,
+                    if_patch: Some(patch_idx),
+                    br_patches: Vec::new(),
+                });
+            }
+            op::ELSE => {
+                let Some(top) = ctrl.last_mut() else {
+                    return (None, num_locals);
+                };
+                if top.kind != ExecBlockKind::If {
+                    return (None, num_locals);
+                }
+                let jmp_idx = raw.len();
+                raw.push(FastOp::Jump {
+                    target: 0,
+                    sp: top.start_sp,
+                });
+                top.br_patches.push(jmp_idx);
+                top.end_reachable = true;
+                let else_pc = raw.len() as u32;
+                if let Some(patch_idx) = top.if_patch.take() {
+                    if let FastOp::JumpIfZero { target, .. } = &mut raw[patch_idx] {
+                        *target = else_pc;
+                    }
+                } else {
+                    return (None, num_locals);
+                }
+                sp = i32::from(top.start_sp);
+            }
+            op::END => {
+                let Some(frame) = ctrl.pop() else {
+                    return (None, num_locals);
+                };
+                if frame.kind == ExecBlockKind::Function {
+                    raw.push(FastOp::Return);
+                    if r.remaining() != 0 {
+                        return (None, num_locals);
+                    }
+                    break;
+                }
+                let end_pc = raw.len() as u32;
+                if let Some(patch_idx) = frame.if_patch {
+                    if let FastOp::JumpIfZero { target, .. } = &mut raw[patch_idx] {
+                        *target = end_pc;
+                    }
+                }
+                for patch_idx in &frame.br_patches {
+                    match &mut raw[*patch_idx] {
+                        FastOp::Jump { target, .. }
+                        | FastOp::JumpIfZero { target, .. }
+                        | FastOp::JumpIfNonZero { target, .. } => *target = end_pc,
+                        _ => {}
+                    }
+                }
+                sp = i32::from(frame.start_sp);
+            }
+            op::BR => {
+                let Ok(depth) = r.read_u32_leb() else {
+                    return (None, num_locals);
+                };
+                let depth = depth as usize;
+                if depth >= ctrl.len() {
+                    return (None, num_locals);
+                }
+                let tidx = ctrl.len() - 1 - depth;
+                match ctrl[tidx].kind {
+                    ExecBlockKind::Function => {
+                        raw.push(FastOp::Return);
+                    }
+                    ExecBlockKind::Loop => {
+                        raw.push(FastOp::Jump {
+                            target: ctrl[tidx].loop_pc,
+                            sp: ctrl[tidx].start_sp,
+                        });
+                    }
+                    ExecBlockKind::Block | ExecBlockKind::If => {
+                        let jmp_idx = raw.len();
+                        raw.push(FastOp::Jump {
+                            target: 0,
+                            sp: ctrl[tidx].start_sp,
+                        });
+                        ctrl[tidx].br_patches.push(jmp_idx);
+                        ctrl[tidx].end_reachable = true;
+                    }
+                }
+                reachable = false;
+            }
+            op::BR_IF => {
+                let Ok(depth) = r.read_u32_leb() else {
+                    return (None, num_locals);
+                };
+                let depth = depth as usize;
+                if depth >= ctrl.len() || sp < 1 {
+                    return (None, num_locals);
+                }
+                sp -= 1;
+                let tidx = ctrl.len() - 1 - depth;
+                match ctrl[tidx].kind {
+                    ExecBlockKind::Function => {
+                        raw.push(FastOp::ReturnIfNonZero);
+                    }
+                    ExecBlockKind::Loop => {
+                        raw.push(FastOp::JumpIfNonZero {
+                            target: ctrl[tidx].loop_pc,
+                            sp: ctrl[tidx].start_sp,
+                        });
+                    }
+                    ExecBlockKind::Block | ExecBlockKind::If => {
+                        let jmp_idx = raw.len();
+                        raw.push(FastOp::JumpIfNonZero {
+                            target: 0,
+                            sp: ctrl[tidx].start_sp,
+                        });
+                        ctrl[tidx].br_patches.push(jmp_idx);
+                        ctrl[tidx].end_reachable = true;
+                    }
+                }
+            }
+            op::BR_TABLE => return (None, num_locals),
+            op::RETURN => {
+                if sp < 1 {
+                    return (None, num_locals);
+                }
+                raw.push(FastOp::Return);
+                reachable = false;
+            }
+            op::CALL => {
+                let Ok(fidx) = r.read_u32_leb() else {
+                    return (None, num_locals);
+                };
+                let Some(&kind) = imports.get(fidx as usize) else {
+                    return (None, num_locals);
+                };
+                match kind {
+                    ImportFnKind::Read8 | ImportFnKind::Read16 | ImportFnKind::Read32 => {
+                        if sp < 1 {
+                            return (None, num_locals);
+                        }
+                    }
+                    ImportFnKind::Write8 | ImportFnKind::Write16 | ImportFnKind::Write32 => {
+                        if sp < 2 {
+                            return (None, num_locals);
+                        }
+                        sp -= 2;
+                    }
+                }
+                raw.push(FastOp::Call(kind));
+            }
+            op::DROP => {
+                if sp < 1 {
+                    return (None, num_locals);
+                }
+                sp -= 1;
+                raw.push(FastOp::Drop);
+            }
+            op::SELECT => {
+                if sp < 3 {
+                    return (None, num_locals);
+                }
+                sp -= 2;
+                raw.push(FastOp::Select);
+            }
+            op::LOCAL_GET => {
+                let Ok(idx) = r.read_u32_leb() else {
+                    return (None, num_locals);
+                };
+                let l = track_local!(idx);
+                sp += 1;
+                raw.push(FastOp::LocalGet(l));
+            }
+            op::LOCAL_SET => {
+                let Ok(idx) = r.read_u32_leb() else {
+                    return (None, num_locals);
+                };
+                if sp < 1 {
+                    return (None, num_locals);
+                }
+                let l = track_local!(idx);
+                sp -= 1;
+                raw.push(FastOp::LocalSet(l));
+            }
+            op::LOCAL_TEE => {
+                let Ok(idx) = r.read_u32_leb() else {
+                    return (None, num_locals);
+                };
+                if sp < 1 {
+                    return (None, num_locals);
+                }
+                let l = track_local!(idx);
+                raw.push(FastOp::LocalTee(l));
+            }
+            op::I32_LOAD
+            | op::I32_LOAD8_U
+            | op::I32_LOAD8_S
+            | op::I32_LOAD16_U
+            | op::I32_LOAD16_S
+            | op::I64_LOAD
+            | op::I64_LOAD8_U
+            | op::I64_LOAD8_S
+            | op::I64_LOAD16_U
+            | op::I64_LOAD16_S
+            | op::I64_LOAD32_U
+            | op::I64_LOAD32_S => {
+                let (Ok(_align), Ok(off)) = (r.read_u32_leb(), r.read_u32_leb()) else {
+                    return (None, num_locals);
+                };
+                if sp < 1 {
+                    return (None, num_locals);
+                }
+                let kind = match opc {
+                    op::I32_LOAD8_U => MemLoadKind::I32U8,
+                    op::I32_LOAD8_S => MemLoadKind::I32S8,
+                    op::I32_LOAD16_U => MemLoadKind::I32U16,
+                    op::I32_LOAD16_S => MemLoadKind::I32S16,
+                    op::I32_LOAD => MemLoadKind::I32,
+                    op::I64_LOAD8_U => MemLoadKind::I64U8,
+                    op::I64_LOAD8_S => MemLoadKind::I64S8,
+                    op::I64_LOAD16_U => MemLoadKind::I64U16,
+                    op::I64_LOAD16_S => MemLoadKind::I64S16,
+                    op::I64_LOAD32_U => MemLoadKind::I64U32,
+                    op::I64_LOAD32_S => MemLoadKind::I64S32,
+                    _ => MemLoadKind::I64,
+                };
+                raw.push(FastOp::Load { kind, off });
+            }
+            op::I32_STORE8
+            | op::I64_STORE8
+            | op::I32_STORE16
+            | op::I64_STORE16
+            | op::I32_STORE
+            | op::I64_STORE32
+            | op::I64_STORE => {
+                let (Ok(_align), Ok(off)) = (r.read_u32_leb(), r.read_u32_leb()) else {
+                    return (None, num_locals);
+                };
+                if sp < 2 {
+                    return (None, num_locals);
+                }
+                sp -= 2;
+                let kind = match opc {
+                    op::I32_STORE8 | op::I64_STORE8 => MemStoreKind::U8,
+                    op::I32_STORE16 | op::I64_STORE16 => MemStoreKind::U16,
+                    op::I32_STORE | op::I64_STORE32 => MemStoreKind::U32,
+                    _ => MemStoreKind::U64,
+                };
+                raw.push(FastOp::Store { kind, off });
+            }
+            op::I32_CONST => {
+                let Ok(v) = r.read_i32_leb() else {
+                    return (None, num_locals);
+                };
+                sp += 1;
+                raw.push(FastOp::Const32(v as u32));
+            }
+            op::I64_CONST => {
+                let Ok(v) = r.read_i64_leb() else {
+                    return (None, num_locals);
+                };
+                sp += 1;
+                raw.push(FastOp::Const64(v as u64));
+            }
+            op::I32_EQZ | op::I32_CLZ | op::I32_CTZ | op::I32_POPCNT => {
+                if sp < 1 {
+                    return (None, num_locals);
+                }
+                let u = match opc {
+                    op::I32_EQZ => Un32Op::Eqz,
+                    op::I32_CLZ => Un32Op::Clz,
+                    op::I32_CTZ => Un32Op::Ctz,
+                    _ => Un32Op::Popcnt,
+                };
+                raw.push(FastOp::Un32(u));
+            }
+            op::I32_EQ
+            | op::I32_NE
+            | op::I32_LT_S
+            | op::I32_LT_U
+            | op::I32_GT_S
+            | op::I32_GT_U
+            | op::I32_LE_S
+            | op::I32_LE_U
+            | op::I32_GE_S
+            | op::I32_GE_U
+            | op::I32_ADD
+            | op::I32_SUB
+            | op::I32_MUL
+            | op::I32_DIV_S
+            | op::I32_DIV_U
+            | op::I32_REM_S
+            | op::I32_REM_U
+            | op::I32_AND
+            | op::I32_OR
+            | op::I32_XOR
+            | op::I32_SHL
+            | op::I32_SHR_S
+            | op::I32_SHR_U
+            | op::I32_ROTL
+            | op::I32_ROTR => {
+                if sp < 2 {
+                    return (None, num_locals);
+                }
+                sp -= 1;
+                let a = match opc {
+                    op::I32_EQ => Alu32Op::Eq,
+                    op::I32_NE => Alu32Op::Ne,
+                    op::I32_LT_S => Alu32Op::LtS,
+                    op::I32_LT_U => Alu32Op::LtU,
+                    op::I32_GT_S => Alu32Op::GtS,
+                    op::I32_GT_U => Alu32Op::GtU,
+                    op::I32_LE_S => Alu32Op::LeS,
+                    op::I32_LE_U => Alu32Op::LeU,
+                    op::I32_GE_S => Alu32Op::GeS,
+                    op::I32_GE_U => Alu32Op::GeU,
+                    op::I32_ADD => Alu32Op::Add,
+                    op::I32_SUB => Alu32Op::Sub,
+                    op::I32_MUL => Alu32Op::Mul,
+                    op::I32_DIV_S => Alu32Op::DivS,
+                    op::I32_DIV_U => Alu32Op::DivU,
+                    op::I32_REM_S => Alu32Op::RemS,
+                    op::I32_REM_U => Alu32Op::RemU,
+                    op::I32_AND => Alu32Op::And,
+                    op::I32_OR => Alu32Op::Or,
+                    op::I32_XOR => Alu32Op::Xor,
+                    op::I32_SHL => Alu32Op::Shl,
+                    op::I32_SHR_S => Alu32Op::ShrS,
+                    op::I32_SHR_U => Alu32Op::ShrU,
+                    op::I32_ROTL => Alu32Op::Rotl,
+                    _ => Alu32Op::Rotr,
+                };
+                raw.push(FastOp::Alu32(a));
+            }
+            op::I64_EQZ
+            | op::I64_CLZ
+            | op::I64_CTZ
+            | op::I64_POPCNT
+            | op::I32_WRAP_I64
+            | op::I64_EXTEND_I32_S
+            | op::I64_EXTEND_I32_U => {
+                if sp < 1 {
+                    return (None, num_locals);
+                }
+                let u = match opc {
+                    op::I64_EQZ => Un64Op::Eqz,
+                    op::I64_CLZ => Un64Op::Clz,
+                    op::I64_CTZ => Un64Op::Ctz,
+                    op::I64_POPCNT => Un64Op::Popcnt,
+                    op::I32_WRAP_I64 => Un64Op::WrapI64,
+                    op::I64_EXTEND_I32_S => Un64Op::ExtendI32S,
+                    _ => Un64Op::ExtendI32U,
+                };
+                raw.push(FastOp::Un64(u));
+            }
+            op::I64_EQ
+            | op::I64_NE
+            | op::I64_LT_S
+            | op::I64_LT_U
+            | op::I64_GT_S
+            | op::I64_GT_U
+            | op::I64_LE_S
+            | op::I64_LE_U
+            | op::I64_GE_S
+            | op::I64_GE_U
+            | op::I64_ADD
+            | op::I64_SUB
+            | op::I64_MUL
+            | op::I64_DIV_S
+            | op::I64_DIV_U
+            | op::I64_REM_S
+            | op::I64_REM_U
+            | op::I64_AND
+            | op::I64_OR
+            | op::I64_XOR
+            | op::I64_SHL
+            | op::I64_SHR_S
+            | op::I64_SHR_U
+            | op::I64_ROTL
+            | op::I64_ROTR => {
+                if sp < 2 {
+                    return (None, num_locals);
+                }
+                sp -= 1;
+                let a = match opc {
+                    op::I64_EQ => Alu64Op::Eq,
+                    op::I64_NE => Alu64Op::Ne,
+                    op::I64_LT_S => Alu64Op::LtS,
+                    op::I64_LT_U => Alu64Op::LtU,
+                    op::I64_GT_S => Alu64Op::GtS,
+                    op::I64_GT_U => Alu64Op::GtU,
+                    op::I64_LE_S => Alu64Op::LeS,
+                    op::I64_LE_U => Alu64Op::LeU,
+                    op::I64_GE_S => Alu64Op::GeS,
+                    op::I64_GE_U => Alu64Op::GeU,
+                    op::I64_ADD => Alu64Op::Add,
+                    op::I64_SUB => Alu64Op::Sub,
+                    op::I64_MUL => Alu64Op::Mul,
+                    op::I64_DIV_S => Alu64Op::DivS,
+                    op::I64_DIV_U => Alu64Op::DivU,
+                    op::I64_REM_S => Alu64Op::RemS,
+                    op::I64_REM_U => Alu64Op::RemU,
+                    op::I64_AND => Alu64Op::And,
+                    op::I64_OR => Alu64Op::Or,
+                    op::I64_XOR => Alu64Op::Xor,
+                    op::I64_SHL => Alu64Op::Shl,
+                    op::I64_SHR_S => Alu64Op::ShrS,
+                    op::I64_SHR_U => Alu64Op::ShrU,
+                    op::I64_ROTL => Alu64Op::Rotl,
+                    _ => Alu64Op::Rotr,
+                };
+                raw.push(FastOp::Alu64(a));
+            }
+            _ => return (None, num_locals),
+        }
+    }
+
+    if !ctrl.is_empty() || raw.is_empty() {
+        return (None, num_locals);
+    }
+
+    // Mark branch target indices so peephole fusion never crosses a label boundary.
+    let n = raw.len();
+    let mut is_target = vec![false; n + 1];
+    for op in &raw {
+        match *op {
+            FastOp::Jump { target, .. }
+            | FastOp::JumpIfZero { target, .. }
+            | FastOp::JumpIfNonZero { target, .. } => {
+                let t = target as usize;
+                if t > n {
+                    return (None, num_locals);
+                }
+                is_target[t] = true;
+            }
+            _ => {}
+        }
+    }
+
+    // Peephole-fuse dominant register-transfer idioms emitted by `WasmJitCompiler`.
+    let mut fused: Vec<FastOp> = Vec::with_capacity(n / 2 + 1);
+    let mut old_to_new = vec![0u32; n + 1];
+    let mut i = 0usize;
+    while i < n {
+        let new_idx = fused.len() as u32;
+        old_to_new[i] = new_idx;
+
+        if i + 3 < n && !is_target[i + 1] && !is_target[i + 2] && !is_target[i + 3] {
+            match (raw[i], raw[i + 1], raw[i + 2], raw[i + 3]) {
+                (
+                    FastOp::LocalGet(a),
+                    FastOp::LocalGet(b),
+                    FastOp::Alu32(op),
+                    FastOp::LocalSet(dst),
+                ) => {
+                    fused.push(FastOp::RegAlu32 { op, dst, a, b });
+                    i += 4;
+                    continue;
+                }
+                (
+                    FastOp::LocalGet(a),
+                    FastOp::Const32(imm),
+                    FastOp::Alu32(op),
+                    FastOp::LocalSet(dst),
+                ) => {
+                    fused.push(FastOp::RegAlu32Imm { op, dst, a, imm });
+                    i += 4;
+                    continue;
+                }
+                (
+                    FastOp::LocalGet(a),
+                    FastOp::LocalGet(b),
+                    FastOp::Alu64(op),
+                    FastOp::LocalSet(dst),
+                ) => {
+                    fused.push(FastOp::RegAlu64 { op, dst, a, b });
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        if i + 2 < n && !is_target[i + 1] && !is_target[i + 2] {
+            match (raw[i], raw[i + 1], raw[i + 2]) {
+                (FastOp::LocalGet(a), FastOp::Un32(op), FastOp::LocalSet(dst)) => {
+                    fused.push(FastOp::RegUn32 { op, dst, a });
+                    i += 3;
+                    continue;
+                }
+                (FastOp::LocalGet(a), FastOp::Un64(op), FastOp::LocalSet(dst)) => {
+                    fused.push(FastOp::RegUn64 { op, dst, a });
+                    i += 3;
+                    continue;
+                }
+                (FastOp::LocalGet(base), FastOp::Load { kind, off }, FastOp::LocalSet(dst)) => {
+                    fused.push(FastOp::RegLoad {
+                        kind,
+                        dst,
+                        base,
+                        off,
+                    });
+                    i += 3;
+                    continue;
+                }
+                (FastOp::LocalGet(base), FastOp::LocalGet(src), FastOp::Store { kind, off }) => {
+                    fused.push(FastOp::RegStore {
+                        kind,
+                        base,
+                        src,
+                        off,
+                    });
+                    i += 3;
+                    continue;
+                }
+                (FastOp::LocalGet(base), FastOp::Const32(val), FastOp::Store { kind, off }) => {
+                    fused.push(FastOp::RegStoreImm32 {
+                        kind,
+                        base,
+                        off,
+                        val,
+                    });
+                    i += 3;
+                    continue;
+                }
+                (
+                    FastOp::LocalGet(addr),
+                    FastOp::Call(
+                        kind @ (ImportFnKind::Read8 | ImportFnKind::Read16 | ImportFnKind::Read32),
+                    ),
+                    FastOp::LocalSet(dst),
+                ) => {
+                    fused.push(FastOp::RegCallRead { kind, dst, addr });
+                    i += 3;
+                    continue;
+                }
+                (
+                    FastOp::LocalGet(addr),
+                    FastOp::LocalGet(val),
+                    FastOp::Call(
+                        kind @ (ImportFnKind::Write8
+                        | ImportFnKind::Write16
+                        | ImportFnKind::Write32),
+                    ),
+                ) => {
+                    fused.push(FastOp::RegCallWrite { kind, addr, val });
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        if i + 1 < n && !is_target[i + 1] {
+            match (raw[i], raw[i + 1]) {
+                (FastOp::Const32(val), FastOp::LocalSet(dst)) => {
+                    fused.push(FastOp::SetConst32 { dst, val });
+                    i += 2;
+                    continue;
+                }
+                (FastOp::Const64(val), FastOp::LocalSet(dst)) => {
+                    fused.push(FastOp::SetConst64 { dst, val });
+                    i += 2;
+                    continue;
+                }
+                (FastOp::LocalGet(src), FastOp::LocalSet(dst)) => {
+                    fused.push(FastOp::MovLocal { dst, src });
+                    i += 2;
+                    continue;
+                }
+                (FastOp::LocalGet(local), FastOp::JumpIfZero { target, sp }) => {
+                    fused.push(FastOp::JumpIfZeroLocal { local, target, sp });
+                    i += 2;
+                    continue;
+                }
+                (FastOp::LocalGet(local), FastOp::JumpIfNonZero { target, sp }) => {
+                    fused.push(FastOp::JumpIfNonZeroLocal { local, target, sp });
+                    i += 2;
+                    continue;
+                }
+                (FastOp::LocalGet(local), FastOp::Return) => {
+                    fused.push(FastOp::ReturnLocal(local));
+                    i += 2;
+                    continue;
+                }
+                (FastOp::Const32(val), FastOp::Return) => {
+                    fused.push(FastOp::ReturnConst(val));
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        fused.push(raw[i]);
+        i += 1;
+    }
+    old_to_new[n] = fused.len() as u32;
+
+    // Remap all jump targets from `raw` indices to `fused` indices.
+    for op in &mut fused {
+        match op {
+            FastOp::Jump { target, .. }
+            | FastOp::JumpIfZero { target, .. }
+            | FastOp::JumpIfNonZero { target, .. }
+            | FastOp::JumpIfZeroLocal { target, .. }
+            | FastOp::JumpIfNonZeroLocal { target, .. } => {
+                *target = old_to_new[*target as usize];
+            }
+            _ => {}
+        }
+    }
+
+    (Some(fused.into_boxed_slice()), max_local_used)
+}
+
+#[inline(always)]
+fn eval_alu32(op: Alu32Op, a: u32, b: u32) -> Result<u32, JitExecError> {
+    Ok(match op {
+        Alu32Op::Add => a.wrapping_add(b),
+        Alu32Op::Sub => a.wrapping_sub(b),
+        Alu32Op::Mul => a.wrapping_mul(b),
+        Alu32Op::And => a & b,
+        Alu32Op::Or => a | b,
+        Alu32Op::Xor => a ^ b,
+        Alu32Op::Shl => a.wrapping_shl(b & 31),
+        Alu32Op::ShrS => (a as i32).wrapping_shr(b & 31) as u32,
+        Alu32Op::ShrU => a.wrapping_shr(b & 31),
+        Alu32Op::Rotl => a.rotate_left(b & 31),
+        Alu32Op::Rotr => a.rotate_right(b & 31),
+        Alu32Op::Eq => u32::from(a == b),
+        Alu32Op::Ne => u32::from(a != b),
+        Alu32Op::LtS => u32::from((a as i32) < (b as i32)),
+        Alu32Op::LtU => u32::from(a < b),
+        Alu32Op::GtS => u32::from((a as i32) > (b as i32)),
+        Alu32Op::GtU => u32::from(a > b),
+        Alu32Op::LeS => u32::from((a as i32) <= (b as i32)),
+        Alu32Op::LeU => u32::from(a <= b),
+        Alu32Op::GeS => u32::from((a as i32) >= (b as i32)),
+        Alu32Op::GeU => u32::from(a >= b),
+        Alu32Op::DivS => {
+            let (ai, bi) = (a as i32, b as i32);
+            if bi == 0 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerDivideByZero));
+            }
+            if ai == i32::MIN && bi == -1 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerOverflow));
+            }
+            ai.wrapping_div(bi) as u32
+        }
+        Alu32Op::DivU => {
+            if b == 0 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerDivideByZero));
+            }
+            a / b
+        }
+        Alu32Op::RemS => {
+            let (ai, bi) = (a as i32, b as i32);
+            if bi == 0 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerDivideByZero));
+            }
+            ai.wrapping_rem(bi) as u32
+        }
+        Alu32Op::RemU => {
+            if b == 0 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerDivideByZero));
+            }
+            a % b
+        }
+    })
+}
+
+#[inline(always)]
+fn eval_un32(op: Un32Op, a: u32) -> u32 {
+    match op {
+        Un32Op::Eqz => u32::from(a == 0),
+        Un32Op::Clz => a.leading_zeros(),
+        Un32Op::Ctz => a.trailing_zeros(),
+        Un32Op::Popcnt => a.count_ones(),
+    }
+}
+
+#[inline(always)]
+fn eval_alu64(op: Alu64Op, a: u64, b: u64) -> Result<u64, JitExecError> {
+    Ok(match op {
+        Alu64Op::Add => a.wrapping_add(b),
+        Alu64Op::Sub => a.wrapping_sub(b),
+        Alu64Op::Mul => a.wrapping_mul(b),
+        Alu64Op::And => a & b,
+        Alu64Op::Or => a | b,
+        Alu64Op::Xor => a ^ b,
+        Alu64Op::Shl => a.wrapping_shl((b & 63) as u32),
+        Alu64Op::ShrS => (a as i64).wrapping_shr((b & 63) as u32) as u64,
+        Alu64Op::ShrU => a.wrapping_shr((b & 63) as u32),
+        Alu64Op::Rotl => a.rotate_left((b & 63) as u32),
+        Alu64Op::Rotr => a.rotate_right((b & 63) as u32),
+        Alu64Op::Eq => u64::from(a == b),
+        Alu64Op::Ne => u64::from(a != b),
+        Alu64Op::LtS => u64::from((a as i64) < (b as i64)),
+        Alu64Op::LtU => u64::from(a < b),
+        Alu64Op::GtS => u64::from((a as i64) > (b as i64)),
+        Alu64Op::GtU => u64::from(a > b),
+        Alu64Op::LeS => u64::from((a as i64) <= (b as i64)),
+        Alu64Op::LeU => u64::from(a <= b),
+        Alu64Op::GeS => u64::from((a as i64) >= (b as i64)),
+        Alu64Op::GeU => u64::from(a >= b),
+        Alu64Op::DivS => {
+            let (ai, bi) = (a as i64, b as i64);
+            if bi == 0 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerDivideByZero));
+            }
+            if ai == i64::MIN && bi == -1 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerOverflow));
+            }
+            ai.wrapping_div(bi) as u64
+        }
+        Alu64Op::DivU => {
+            if b == 0 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerDivideByZero));
+            }
+            a / b
+        }
+        Alu64Op::RemS => {
+            let (ai, bi) = (a as i64, b as i64);
+            if bi == 0 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerDivideByZero));
+            }
+            ai.wrapping_rem(bi) as u64
+        }
+        Alu64Op::RemU => {
+            if b == 0 {
+                return Err(JitExecError::Trap(WasmTrap::IntegerDivideByZero));
+            }
+            a % b
+        }
+    })
+}
+
+#[inline(always)]
+fn eval_un64(op: Un64Op, a: u64) -> u64 {
+    match op {
+        Un64Op::Eqz => u64::from(a == 0),
+        Un64Op::Clz => u64::from(a.leading_zeros()),
+        Un64Op::Ctz => u64::from(a.trailing_zeros()),
+        Un64Op::Popcnt => u64::from(a.count_ones()),
+        Un64Op::WrapI64 => u64::from(a as u32),
+        Un64Op::ExtendI32S => (a as u32 as i32 as i64) as u64,
+        Un64Op::ExtendI32U => u64::from(a as u32),
+    }
+}
+
+#[inline(always)]
+fn fast_mem_load(kind: MemLoadKind, mem: &[u8], base: u32, off: u32) -> Result<u64, JitExecError> {
+    let ea = u64::from(base) + u64::from(off);
+    let w = match kind {
+        MemLoadKind::I32U8 | MemLoadKind::I32S8 | MemLoadKind::I64U8 | MemLoadKind::I64S8 => 1u64,
+        MemLoadKind::I32U16 | MemLoadKind::I32S16 | MemLoadKind::I64U16 | MemLoadKind::I64S16 => 2,
+        MemLoadKind::I32 | MemLoadKind::I64U32 | MemLoadKind::I64S32 => 4,
+        MemLoadKind::I64 => 8,
+    };
+    if ea + w > mem.len() as u64 {
+        return Err(JitExecError::Trap(WasmTrap::MemoryOutOfBounds));
+    }
+    let a = ea as usize;
+    Ok(match kind {
+        MemLoadKind::I32U8 | MemLoadKind::I64U8 => u64::from(mem[a]),
+        MemLoadKind::I32S8 => u64::from((mem[a] as i8 as i32) as u32),
+        MemLoadKind::I64S8 => (mem[a] as i8 as i64) as u64,
+        MemLoadKind::I32U16 | MemLoadKind::I64U16 => {
+            u64::from(u16::from_le_bytes([mem[a], mem[a + 1]]))
+        }
+        MemLoadKind::I32S16 => u64::from((i16::from_le_bytes([mem[a], mem[a + 1]]) as i32) as u32),
+        MemLoadKind::I64S16 => (i16::from_le_bytes([mem[a], mem[a + 1]]) as i64) as u64,
+        MemLoadKind::I32 | MemLoadKind::I64U32 => u64::from(u32::from_le_bytes([
+            mem[a],
+            mem[a + 1],
+            mem[a + 2],
+            mem[a + 3],
+        ])),
+        MemLoadKind::I64S32 => {
+            (i32::from_le_bytes([mem[a], mem[a + 1], mem[a + 2], mem[a + 3]]) as i64) as u64
+        }
+        MemLoadKind::I64 => u64::from_le_bytes([
+            mem[a],
+            mem[a + 1],
+            mem[a + 2],
+            mem[a + 3],
+            mem[a + 4],
+            mem[a + 5],
+            mem[a + 6],
+            mem[a + 7],
+        ]),
+    })
+}
+
+#[inline(always)]
+fn fast_mem_store(
+    kind: MemStoreKind,
+    mem: &mut [u8],
+    base: u32,
+    off: u32,
+    val: u64,
+) -> Result<(), JitExecError> {
+    let ea = u64::from(base) + u64::from(off);
+    let w = match kind {
+        MemStoreKind::U8 => 1u64,
+        MemStoreKind::U16 => 2,
+        MemStoreKind::U32 => 4,
+        MemStoreKind::U64 => 8,
+    };
+    if ea + w > mem.len() as u64 {
+        return Err(JitExecError::Trap(WasmTrap::MemoryOutOfBounds));
+    }
+    let a = ea as usize;
+    match kind {
+        MemStoreKind::U8 => mem[a] = val as u8,
+        MemStoreKind::U16 => mem[a..a + 2].copy_from_slice(&(val as u16).to_le_bytes()),
+        MemStoreKind::U32 => mem[a..a + 4].copy_from_slice(&(val as u32).to_le_bytes()),
+        MemStoreKind::U64 => mem[a..a + 8].copy_from_slice(&val.to_le_bytes()),
+    }
+    Ok(())
+}
+
+fn execute_fast_ops<B: JitMemoryBus>(
+    ops: &[FastOp],
+    locals: &mut [u64],
+    stack: &mut [u64],
+    mem: &mut [u8],
+    bus: &mut B,
+) -> Result<u32, JitExecError> {
+    let mut pc = 0usize;
+    let mut sp = 0usize;
+    let len = ops.len();
+
+    while pc < len {
+        let op = ops[pc];
+        pc += 1;
+        match op {
+            FastOp::SetConst32 { dst, val } => {
+                locals[usize::from(dst)] = u64::from(val);
+            }
+            FastOp::SetConst64 { dst, val } => {
+                locals[usize::from(dst)] = val;
+            }
+            FastOp::MovLocal { dst, src } => {
+                locals[usize::from(dst)] = locals[usize::from(src)];
+            }
+            FastOp::RegAlu32 { op, dst, a, b } => {
+                let r = eval_alu32(
+                    op,
+                    locals[usize::from(a)] as u32,
+                    locals[usize::from(b)] as u32,
+                )?;
+                locals[usize::from(dst)] = u64::from(r);
+            }
+            FastOp::RegAlu32Imm { op, dst, a, imm } => {
+                let r = eval_alu32(op, locals[usize::from(a)] as u32, imm)?;
+                locals[usize::from(dst)] = u64::from(r);
+            }
+            FastOp::RegUn32 { op, dst, a } => {
+                locals[usize::from(dst)] = u64::from(eval_un32(op, locals[usize::from(a)] as u32));
+            }
+            FastOp::RegAlu64 { op, dst, a, b } => {
+                locals[usize::from(dst)] =
+                    eval_alu64(op, locals[usize::from(a)], locals[usize::from(b)])?;
+            }
+            FastOp::RegUn64 { op, dst, a } => {
+                locals[usize::from(dst)] = eval_un64(op, locals[usize::from(a)]);
+            }
+            FastOp::RegLoad {
+                kind,
+                dst,
+                base,
+                off,
+            } => {
+                locals[usize::from(dst)] =
+                    fast_mem_load(kind, mem, locals[usize::from(base)] as u32, off)?;
+            }
+            FastOp::RegStore {
+                kind,
+                base,
+                src,
+                off,
+            } => {
+                fast_mem_store(
+                    kind,
+                    mem,
+                    locals[usize::from(base)] as u32,
+                    off,
+                    locals[usize::from(src)],
+                )?;
+            }
+            FastOp::RegStoreImm32 {
+                kind,
+                base,
+                off,
+                val,
+            } => {
+                fast_mem_store(
+                    kind,
+                    mem,
+                    locals[usize::from(base)] as u32,
+                    off,
+                    u64::from(val),
+                )?;
+            }
+            FastOp::RegCallRead { kind, dst, addr } => {
+                let a = locals[usize::from(addr)] as u32;
+                let v = match kind {
+                    ImportFnKind::Read8 => u64::from(bus.read8(a)),
+                    ImportFnKind::Read16 => u64::from(bus.read16(a)),
+                    _ => u64::from(bus.read32(a)),
+                };
+                locals[usize::from(dst)] = v;
+            }
+            FastOp::RegCallWrite { kind, addr, val } => {
+                let a = locals[usize::from(addr)] as u32;
+                let v = locals[usize::from(val)];
+                match kind {
+                    ImportFnKind::Write8 => bus.write8(a, v as u8),
+                    ImportFnKind::Write16 => bus.write16(a, v as u16),
+                    _ => bus.write32(a, v as u32),
+                }
+            }
+            FastOp::JumpIfZeroLocal {
+                local,
+                target,
+                sp: restore_sp,
+            } => {
+                if (locals[usize::from(local)] as u32) == 0 {
+                    sp = usize::from(restore_sp);
+                    pc = target as usize;
+                }
+            }
+            FastOp::JumpIfNonZeroLocal {
+                local,
+                target,
+                sp: restore_sp,
+            } => {
+                if (locals[usize::from(local)] as u32) != 0 {
+                    sp = usize::from(restore_sp);
+                    pc = target as usize;
+                }
+            }
+            FastOp::ReturnLocal(local) => {
+                return Ok(locals[usize::from(local)] as u32);
+            }
+            FastOp::ReturnConst(val) => {
+                return Ok(val);
+            }
+            FastOp::Unreachable => return Err(JitExecError::Trap(WasmTrap::Unreachable)),
+            FastOp::Drop => {
+                if sp == 0 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                sp -= 1;
+            }
+            FastOp::Select => {
+                if sp < 3 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                let cond = stack[sp - 1] as u32;
+                let v2 = stack[sp - 2];
+                let v1 = stack[sp - 3];
+                sp -= 2;
+                stack[sp - 1] = if cond != 0 { v1 } else { v2 };
+            }
+            FastOp::LocalGet(l) => {
+                if sp >= MAX_EXEC_STACK {
+                    return Err(JitExecError::Trap(WasmTrap::StackOverflow));
+                }
+                stack[sp] = locals[usize::from(l)];
+                sp += 1;
+            }
+            FastOp::LocalSet(l) => {
+                if sp == 0 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                sp -= 1;
+                locals[usize::from(l)] = stack[sp];
+            }
+            FastOp::LocalTee(l) => {
+                if sp == 0 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                locals[usize::from(l)] = stack[sp - 1];
+            }
+            FastOp::Const32(v) => {
+                if sp >= MAX_EXEC_STACK {
+                    return Err(JitExecError::Trap(WasmTrap::StackOverflow));
+                }
+                stack[sp] = u64::from(v);
+                sp += 1;
+            }
+            FastOp::Const64(v) => {
+                if sp >= MAX_EXEC_STACK {
+                    return Err(JitExecError::Trap(WasmTrap::StackOverflow));
+                }
+                stack[sp] = v;
+                sp += 1;
+            }
+            FastOp::Load { kind, off } => {
+                if sp == 0 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                let base = stack[sp - 1] as u32;
+                stack[sp - 1] = fast_mem_load(kind, mem, base, off)?;
+            }
+            FastOp::Store { kind, off } => {
+                if sp < 2 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                let val = stack[sp - 1];
+                let base = stack[sp - 2] as u32;
+                sp -= 2;
+                fast_mem_store(kind, mem, base, off, val)?;
+            }
+            FastOp::Alu32(op) => {
+                if sp < 2 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                let b = stack[sp - 1] as u32;
+                let a = stack[sp - 2] as u32;
+                sp -= 1;
+                stack[sp - 1] = u64::from(eval_alu32(op, a, b)?);
+            }
+            FastOp::Un32(op) => {
+                if sp == 0 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                stack[sp - 1] = u64::from(eval_un32(op, stack[sp - 1] as u32));
+            }
+            FastOp::Alu64(op) => {
+                if sp < 2 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                let b = stack[sp - 1];
+                let a = stack[sp - 2];
+                sp -= 1;
+                stack[sp - 1] = eval_alu64(op, a, b)?;
+            }
+            FastOp::Un64(op) => {
+                if sp == 0 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                stack[sp - 1] = eval_un64(op, stack[sp - 1]);
+            }
+            FastOp::Call(kind) => match kind {
+                ImportFnKind::Read8 => {
+                    if sp == 0 {
+                        return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                    }
+                    let a = stack[sp - 1] as u32;
+                    stack[sp - 1] = u64::from(bus.read8(a));
+                }
+                ImportFnKind::Read16 => {
+                    if sp == 0 {
+                        return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                    }
+                    let a = stack[sp - 1] as u32;
+                    stack[sp - 1] = u64::from(bus.read16(a));
+                }
+                ImportFnKind::Read32 => {
+                    if sp == 0 {
+                        return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                    }
+                    let a = stack[sp - 1] as u32;
+                    stack[sp - 1] = u64::from(bus.read32(a));
+                }
+                ImportFnKind::Write8 => {
+                    if sp < 2 {
+                        return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                    }
+                    let v = stack[sp - 1] as u8;
+                    let a = stack[sp - 2] as u32;
+                    sp -= 2;
+                    bus.write8(a, v);
+                }
+                ImportFnKind::Write16 => {
+                    if sp < 2 {
+                        return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                    }
+                    let v = stack[sp - 1] as u16;
+                    let a = stack[sp - 2] as u32;
+                    sp -= 2;
+                    bus.write16(a, v);
+                }
+                ImportFnKind::Write32 => {
+                    if sp < 2 {
+                        return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                    }
+                    let v = stack[sp - 1] as u32;
+                    let a = stack[sp - 2] as u32;
+                    sp -= 2;
+                    bus.write32(a, v);
+                }
+            },
+            FastOp::Jump {
+                target,
+                sp: restore_sp,
+            } => {
+                sp = usize::from(restore_sp);
+                pc = target as usize;
+            }
+            FastOp::JumpIfZero {
+                target,
+                sp: restore_sp,
+            } => {
+                if sp == 0 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                sp -= 1;
+                if (stack[sp] as u32) == 0 {
+                    sp = usize::from(restore_sp);
+                    pc = target as usize;
+                }
+            }
+            FastOp::JumpIfNonZero {
+                target,
+                sp: restore_sp,
+            } => {
+                if sp == 0 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                sp -= 1;
+                if (stack[sp] as u32) != 0 {
+                    sp = usize::from(restore_sp);
+                    pc = target as usize;
+                }
+            }
+            FastOp::Return => {
+                if sp == 0 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                return Ok(stack[sp - 1] as u32);
+            }
+            FastOp::ReturnIfNonZero => {
+                if sp < 2 {
+                    return Err(JitExecError::Trap(WasmTrap::StackUnderflow));
+                }
+                sp -= 1;
+                if (stack[sp] as u32) != 0 {
+                    return Ok(stack[sp - 1] as u32);
+                }
+            }
+        }
+    }
+
+    Err(JitExecError::Trap(WasmTrap::UnexpectedEof))
 }
 
 struct ParsedExecModule {

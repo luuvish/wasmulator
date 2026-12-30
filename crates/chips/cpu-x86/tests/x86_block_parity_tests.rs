@@ -666,3 +666,108 @@ fn test_three_way_bit_exact_parity_interpreter_stage1_stage2_runtime_jit() {
         "Stage 2 WASM-JIT must record SMC page invalidations, got {stats:?}"
     );
 }
+
+#[cfg(feature = "runtime-jit")]
+#[test]
+fn test_three_way_parity_rep_stos_movs_fastpath_and_bios_rom_trap() {
+    use wasmulator_cpu_x86::{CpuX86, WasmJitExecutor};
+    #[derive(Clone)]
+    struct TrapTestBus {
+        ram: Vec<u8>,
+        trap_hits: u32,
+    }
+    impl X86Bus for TrapTestBus {
+        fn read8(&mut self, phys_addr: u32) -> u8 {
+            self.ram.get(phys_addr as usize).copied().unwrap_or(0xFF)
+        }
+        fn write8(&mut self, phys_addr: u32, val: u8) {
+            if let Some(slot) = self.ram.get_mut(phys_addr as usize) {
+                *slot = val;
+            }
+        }
+        fn peek8(&self, phys_addr: u32) -> u8 {
+            self.ram.get(phys_addr as usize).copied().unwrap_or(0xFF)
+        }
+        fn on_bios_trap(
+            &mut self,
+            cs: u16,
+            ip: u32,
+            cpu: &mut wasmulator_cpu_x86::X86State,
+        ) -> bool {
+            if cs == 0xF800 && ip == 0x0058 {
+                self.trap_hits += 1;
+                let ax = cpu.reg16(reg::AX);
+                cpu.set_reg16(reg::AX, ax.wrapping_add(0x0101));
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    let mut bus = TrapTestBus {
+        ram: vec![0u8; 0x10_0000],
+        trap_hits: 0,
+    };
+    // Place HLE ROM trap stub `0xC4 0xC4; IRET` at `0xF800:0058` (phys `0xF8058`).
+    bus.ram[0xF8058..0xF805B].copy_from_slice(&[0xC4, 0xC4, 0xCF]);
+    // Program at `0x0000:1000`:
+    //   CLD; MOV AX, 0x5A5A; MOV DI, 0x2000; MOV CX, 32; REP STOSW
+    //   MOV SI, 0x2000; MOV DI, 0x2200; MOV CX, 32; REP MOVSW
+    //   PUSHF; CALL FAR 0xF800:0058; HLT
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0xFC,                               // CLD
+        0xB8, 0x5A, 0x5A,                   // MOV AX, 0x5A5A
+        0xBF, 0x00, 0x20,                   // MOV DI, 0x2000
+        0xB9, 0x20, 0x00,                   // MOV CX, 32
+        0xF3, 0xAB,                         // REP STOSW
+        0xBE, 0x00, 0x20,                   // MOV SI, 0x2000
+        0xBF, 0x00, 0x22,                   // MOV DI, 0x2200
+        0xB9, 0x20, 0x00,                   // MOV CX, 32
+        0xF3, 0xA5,                         // REP MOVSW
+        0x9C,                               // PUSHF
+        0x9A, 0x58, 0x00, 0x00, 0xF8,       // CALL FAR 0xF800:0058
+        0xF4,                               // HLT
+    ];
+    bus.ram[0x1000..0x1000 + code.len()].copy_from_slice(code);
+
+    let init = |s: &mut wasmulator_cpu_x86::X86State| {
+        s.segs[seg::CS] = SegmentReg::new_real_code(0);
+        s.segs[seg::DS] = SegmentReg::new_real(0);
+        s.segs[seg::ES] = SegmentReg::new_real(0);
+        s.segs[seg::SS] = SegmentReg::new_real(0);
+        s.eip = 0x1000;
+        s.set_reg16(reg::SP, 0x0800);
+    };
+
+    let mut interp = X86InterpreterCpu::new(CpuModel::I80386);
+    let mut stage1 = X86Cpu::new(CpuModel::I80386);
+    let mut stage2 = CpuX86 {
+        state: wasmulator_cpu_x86::X86State::new(CpuModel::I80386),
+        executor: WasmJitExecutor::with_hot_threshold(2),
+    };
+    init(&mut interp.state);
+    init(&mut stage1.state);
+    init(&mut stage2.state);
+
+    let mut b0 = bus.clone();
+    let mut b1 = bus.clone();
+    let mut b2 = bus;
+
+    let c0 = interp.step_block(&mut b0, 2000);
+    let c1 = stage1.step_block(&mut b1, 2000);
+    let c2 = stage2.step_block(&mut b2, 2000);
+
+    assert_eq!(c0, c1);
+    assert_eq!(c0, c2);
+    assert_eq!(interp.snapshot(), stage1.snapshot());
+    assert_eq!(interp.snapshot(), stage2.snapshot());
+    assert_eq!(b0.ram, b1.ram);
+    assert_eq!(b0.ram, b2.ram);
+    assert_eq!(b0.trap_hits, 1);
+    assert_eq!(b1.trap_hits, 1);
+    assert_eq!(b2.trap_hits, 1);
+    assert_eq!(interp.state.reg16(reg::AX), 0x5B5B);
+    assert_eq!(&b0.ram[0x2200..0x2240], &[0x5Au8; 64]);
+}

@@ -140,6 +140,18 @@ pub trait X86Bus {
         false
     }
 
+    /// Clean-room HLE BIOS ROM trap hook invoked when executing the sentinel
+    /// trap encoding (`0xC4 0xC4`, illegal register-operand `LES`) in real mode
+    /// or V86 mode (e.g., at a dedicated `0xF800:xxxx` HLE BIOS ROM vector stub
+    /// reached via `INT n` or DOS/OS `CALL FAR`/`JMP FAR` IVT chaining).
+    ///
+    /// Returning `true` indicates the bus handled the HLE ROM trap cleanly;
+    /// returning `false` raises the architectural `#UD` (`InvalidOpcode`) fault.
+    #[inline]
+    fn on_bios_trap(&mut self, _cs: u16, _ip: u32, _cpu: &mut X86State) -> bool {
+        false
+    }
+
     /// Optional hint allowing the bus to request early exit from [`crate::BlockExecutor::execute_block`].
     #[inline]
     fn should_yield(&self) -> bool {

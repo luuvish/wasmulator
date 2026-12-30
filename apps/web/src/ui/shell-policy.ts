@@ -29,6 +29,7 @@ import {
   PC88_MEDIA_SLOT,
   PC98_MEDIA_SLOT,
   PCE_FIRMWARE_KEYS,
+  PCE_MEDIA_SLOT,
   PSP_FIRMWARE_KEYS,
   PSX_FIRMWARE_KEYS,
   SMS_FIRMWARE_KEYS,
@@ -1207,6 +1208,28 @@ export function shouldUpdatePrimaryMediaSession(
   return slotId === 0 || !isHotSwappable;
 }
 
+/**
+ * Determines whether mounting a host `File` in `slotId` should populate `currentFile` so
+ * **Pin to OPFS Library** stays enabled (primary media slots plus hot-swappable optical discs
+ * such as PCE CD-ROM² and PC-9821 IDE CD-ROM).
+ */
+export function shouldAllowPinningMediaFile(
+  systemSlug: SystemSlug,
+  slotId: number,
+  isHotSwappable: boolean,
+): boolean {
+  if (shouldUpdatePrimaryMediaSession(slotId, isHotSwappable)) {
+    return true;
+  }
+  if (systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.CDROM_DISC) {
+    return true;
+  }
+  if (systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.CDROM) {
+    return true;
+  }
+  return false;
+}
+
 export function shouldHardResetOnMediaMount(
   systemSlug: SystemSlug,
   slotId: number,
@@ -1234,7 +1257,8 @@ export function shouldHardResetOnMediaMount(
     }
     return (
       slotId === PC98_MEDIA_SLOT.FDD0 &&
-      !occupiedSlotsBeforeMount.has(PC98_MEDIA_SLOT.FDD0)
+      !occupiedSlotsBeforeMount.has(PC98_MEDIA_SLOT.FDD0) &&
+      !occupiedSlotsBeforeMount.has(PC98_MEDIA_SLOT.HDD0)
     );
   }
   if (systemSlug !== "msx") return false;

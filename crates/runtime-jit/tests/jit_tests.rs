@@ -2167,3 +2167,43 @@ fn test_embedded_runner_wasm_spec_traps() {
         Err(JitExecError::Trap(WasmTrap::MemoryOutOfBounds))
     );
 }
+
+#[test]
+fn test_block_code_cache_skips_empty_page_invalidation_and_remembers_rejected_blocks() {
+    let mut cache = BlockCodeCache::with_hot_threshold(EmbeddedWasmRunner::new(), 2);
+
+    // Invalidating empty cache / empty pages must be a zero-cost no-op (0 SMC invalidations).
+    for page in (0u32..64).map(|p| p << 12) {
+        cache.invalidate_page(page);
+    }
+    cache.invalidate_range(0x0000, 0x10_0000);
+    cache.invalidate_all();
+    assert_eq!(cache.stats().smc_invalidations, 0);
+
+    // Compile one block on page 0x1000; invalidating unrelated page 0x2000 must NOT count as SMC.
+    cache
+        .compile_and_insert(&make_inc_block(0x1000, 1), &TEST_LAYOUT)
+        .unwrap();
+    cache.invalidate_page(0x2000);
+    assert!(cache.lookup(0x1000).is_some());
+    assert_eq!(cache.stats().smc_invalidations, 0);
+
+    // Invalidating page 0x1000 (where the live block resides) counts once; repeating is a no-op!
+    cache.invalidate_page(0x1000);
+    assert!(cache.lookup(0x1000).is_none());
+    assert_eq!(cache.stats().smc_invalidations, 1);
+    cache.invalidate_page(0x1000);
+    assert_eq!(cache.stats().smc_invalidations, 1);
+
+    // `mark_rejected` keeps hot non-JIT-able blocks cold instead of returning PromoteNeeded forever.
+    let pc = 0x3010;
+    assert_eq!(
+        cache.probe_and_count(pc),
+        CacheProbe::Cold { exec_count: 1 }
+    );
+    assert_eq!(cache.probe_and_count(pc), CacheProbe::PromoteNeeded);
+    cache.mark_rejected(pc);
+    for _ in 0..10 {
+        assert!(matches!(cache.probe_and_count(pc), CacheProbe::Cold { .. }));
+    }
+}
