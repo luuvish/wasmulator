@@ -83,6 +83,21 @@ import {
 } from "../abi/types.js";
 import { AudioEngine } from "../audio/audio-engine.js";
 import {
+  WasmHybridCore,
+  type BridgeVideoMode,
+  type CoreInstance,
+} from "../bridge/core-instance.js";
+import {
+  LocalBridgeCore,
+  parseBridgeFragmentResult,
+  type BridgeFrameTelemetry,
+} from "../bridge/local-bridge-core.js";
+import {
+  formatBridgeGpuBackend,
+  formatBridgeJitBackend,
+  formatBridgeVideoTier,
+} from "../bridge/protocol.js";
+import {
   InputManager,
   type AnalogKeyBindings,
   type InputBindingsSnapshot,
@@ -122,6 +137,7 @@ import {
   readPersistedPinnedFloppyOverride,
 } from "../worker/pc98-control.js";
 import { EmulatorWorkerClient, type TelemetryFrameEvent } from "../worker/worker-client.js";
+import "./components/wmul-bridge-panel.js";
 import "./components/wmul-cheat-panel.js";
 import "./components/wmul-display-panel.js";
 import "./components/wmul-hud.js";
@@ -130,6 +146,7 @@ import "./components/wmul-movie-panel.js";
 import "./components/wmul-storage-panel.js";
 import "./components/wmul-toolbar.js";
 import "./components/wmul-utility-modal.js";
+import type { WmulBridgePanelElement } from "./components/wmul-bridge-panel.js";
 import type { WmulCheatPanelElement } from "./components/wmul-cheat-panel.js";
 import type { WmulDisplayPanelElement } from "./components/wmul-display-panel.js";
 import type { WmulHudElement } from "./components/wmul-hud.js";
@@ -332,6 +349,13 @@ export class WasmulatorApp {
   private readonly micCapture = new MicCaptureController();
   private readonly flushCtrl: DebouncedFlushController;
   private workerClient: EmulatorWorkerClient | null = null;
+  private wasmCore: WasmHybridCore | null = null;
+  private bridgeCore: LocalBridgeCore | null = null;
+  private activeCore: CoreInstance | null = null;
+  private bridgeConnected = false;
+  private bridgeConnecting = false;
+  private bridgeSystemLoaded = false;
+  private bridgeVideoMode: BridgeVideoMode = "auto";
 
   private descriptor: SystemDescriptor = createSystemDescriptor("nes");
   private systemSlug: SystemSlug = "nes";
@@ -411,8 +435,10 @@ export class WasmulatorApp {
   private storagePanelEl!: WmulStoragePanelElement;
   private cheatPanelEl!: WmulCheatPanelElement;
   private moviePanelEl!: WmulMoviePanelElement;
+  private bridgePanelEl!: WmulBridgePanelElement;
   private utilityModalEl!: WmulUtilityModalElement;
   private canvasEl!: HTMLCanvasElement;
+  private bridgeCanvasEl!: HTMLCanvasElement;
   private stageEl!: HTMLElement;
   private viewportEl!: HTMLElement;
   private emptyOverlayEl!: HTMLElement;
@@ -1168,6 +1194,72 @@ export class WasmulatorApp {
       transport,
       sampleRate: actualSampleRate,
     });
+    this.wasmCore = new WasmHybridCore(this.workerClient);
+    this.activeCore = this.wasmCore;
+
+    this.bridgeCore = new LocalBridgeCore({
+      primaryCanvas: this.bridgeCanvasEl,
+      audioSink: {
+        pushStereoFloat32: (samples) => this.audio.pushBridgePcm(samples),
+        getWatermark: () => this.audio.getBridgeWatermark(),
+        clear: () => this.audio.clearBuffer(),
+      },
+      callbacks: {
+        onConnected: (auth, hostPort) => {
+          this.bridgeConnected = true;
+          this.bridgeConnecting = false;
+          this.bridgeSystemLoaded = false;
+          this.activeCore = this.bridgeCore;
+          this.canvasEl.hidden = true;
+          this.bridgeCanvasEl.hidden = false;
+          this.emptyOverlayEl.hidden = true;
+          this.audio.clearBuffer();
+          this.pacer.resetClock();
+          this.toolbarEl.update({
+            bridgeConnected: true,
+            bridgeConnecting: false,
+          });
+          this.hudEl.update({
+            runtimeModeLabel: "Native Bridge [Raw/LZ4]",
+            gpuLabel: formatBridgeGpuBackend(auth.gpuBackend),
+            cpuJitLabel: formatBridgeJitBackend(auth.jitBackend),
+            rewindMaxMiB: auth.rewindCapMb,
+            rewindUsedMiB: 0,
+            encodeMs: 0,
+          });
+          this.bridgePanelEl.update({
+            connected: true,
+            connecting: false,
+            hostPort,
+            token: "",
+            auth,
+            lastError: null,
+          });
+          this.toast.show(
+            `Connected to Local Native Bridge (${formatBridgeGpuBackend(auth.gpuBackend)} · ${formatBridgeJitBackend(auth.jitBackend)}).`,
+            "info",
+            4500,
+          );
+          if (auth.hasLocalLibrary) {
+            void this.refreshBridgeLibrary();
+          }
+        },
+        onDisconnected: (reason) => {
+          this.handleBridgeDisconnected(reason);
+        },
+        onFrameMeta: (meta) => {
+          this.handleBridgeFrameMeta(meta);
+        },
+        onVideoFrame: (pkt) => {
+          this.hudEl.update({
+            runtimeModeLabel: formatBridgeVideoTier(pkt.codec),
+          });
+        },
+        onNotice: (message, severity) => {
+          this.toast.show(message, severity);
+        },
+      },
+    });
 
     // Attach keyboard, pointer lock, absolute touch (NDS Display 1), resize observer, drag-and-drop, and lifecycle flush hooks
     this.input.attachKeyboard(window);
@@ -1213,6 +1305,17 @@ export class WasmulatorApp {
     // Start main rAF pacing loop
     void this.audio.resume();
     this.startLoop();
+
+    // Auto-pair if launched with #bridge=127.0.0.1:<port>&token=<tok> (strips fragment immediately)
+    if (typeof window !== "undefined" && window.location?.hash) {
+      const parsed = parseBridgeFragmentResult(window.location.hash, window);
+      if (parsed.kind === "ok") {
+        this.bridgePanelEl.update({ hostPort: parsed.config.hostPort });
+        void this.connectToBridge(parsed.config.hostPort, parsed.config.token, false);
+      } else if (parsed.kind === "rejected") {
+        this.toast.show(`Bridge URL pairing rejected: ${parsed.reason}`, "warn", 6000);
+      }
+    }
   }
 
   private buildLayout(): void {
@@ -1227,6 +1330,7 @@ export class WasmulatorApp {
           <wmul-hud></wmul-hud>
           <div class="wmul-viewport" data-el="viewport">
             <canvas class="wmul-canvas" data-el="canvas" width="640" height="480" aria-label="Emulator Display"></canvas>
+            <canvas class="wmul-canvas wmul-bridge-canvas" data-el="bridge-canvas" width="640" height="480" aria-label="Native Bridge Display" hidden></canvas>
             <div class="wmul-empty-overlay" data-el="empty-overlay" hidden>
               <div class="wmul-empty-card">
                 <div class="wmul-empty-badges">
@@ -1251,6 +1355,7 @@ export class WasmulatorApp {
           <wmul-storage-panel data-tab="storage" hidden></wmul-storage-panel>
           <wmul-cheat-panel data-tab="cheats" hidden></wmul-cheat-panel>
           <wmul-movie-panel data-tab="movie" hidden></wmul-movie-panel>
+          <wmul-bridge-panel data-tab="bridge" hidden></wmul-bridge-panel>
         </aside>
       </main>
       <footer class="wmul-footer">
@@ -1268,8 +1373,10 @@ export class WasmulatorApp {
     this.storagePanelEl = this.root.querySelector("wmul-storage-panel") as WmulStoragePanelElement;
     this.cheatPanelEl = this.root.querySelector("wmul-cheat-panel") as WmulCheatPanelElement;
     this.moviePanelEl = this.root.querySelector("wmul-movie-panel") as WmulMoviePanelElement;
+    this.bridgePanelEl = this.root.querySelector("wmul-bridge-panel") as WmulBridgePanelElement;
     this.utilityModalEl = this.root.querySelector("wmul-utility-modal") as WmulUtilityModalElement;
     this.canvasEl = this.root.querySelector('[data-el="canvas"]') as HTMLCanvasElement;
+    this.bridgeCanvasEl = this.root.querySelector('[data-el="bridge-canvas"]') as HTMLCanvasElement;
     this.stageEl = this.root.querySelector('[data-el="stage"]') as HTMLElement;
     this.viewportEl = this.root.querySelector('[data-el="viewport"]') as HTMLElement;
     this.emptyOverlayEl = this.root.querySelector('[data-el="empty-overlay"]') as HTMLElement;
@@ -1340,6 +1447,15 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:toggle-play", () => this.togglePause());
     this.root.addEventListener("wmul:reset-soft", () => {
       this.audio.clearBuffer();
+      if (this.bridgeConnected && this.bridgeCore) {
+        const kind = this.pendingBiosHardReset ? "hard" : "soft";
+        this.pendingBiosHardReset = false;
+        void this.bridgeCore.reset(kind).catch((err) => {
+          this.toast.show(`Bridge reset failed: ${err instanceof Error ? err.message : String(err)}`, "warn");
+        });
+        this.toast.show(`Native Bridge ${kind} reset triggered.`, "info", 1800);
+        return;
+      }
       if (this.pendingBiosHardReset) {
         this.pendingBiosHardReset = false;
         this.workerClient?.reset("hard");
@@ -2301,7 +2417,11 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:state-import", async (ev) => {
       const { bytes, filename } = (ev as CustomEvent<{ bytes: Uint8Array; filename: string }>).detail;
       try {
-        await this.workerClient?.loadState(bytes);
+        if (this.bridgeConnected && this.bridgeCore) {
+          await this.bridgeCore.loadState(bytes);
+        } else {
+          await this.workerClient?.loadState(bytes);
+        }
         this.toast.show(`Loaded SaveState '${filename}'.`, "info");
       } catch (err) {
         this.toast.show(`SaveState load failed: ${err instanceof Error ? err.message : String(err)}`, "warn");
@@ -2312,6 +2432,19 @@ export class WasmulatorApp {
         ev as CustomEvent<{ key: string; filename: string; bytes: Uint8Array }>
       ).detail;
       await this.opfs.writeFirmware(this.systemSlug, key, bytes);
+      if (this.bridgeConnected && this.bridgeCore) {
+        try {
+          await this.bridgeCore.mountFirmware(key, bytes);
+          this.toast.show(`Mounted firmware '${filename}' on Local Native Bridge.`, "info");
+        } catch (err) {
+          this.toast.show(
+            `Bridge firmware mount failed: ${err instanceof Error ? err.message : String(err)}`,
+            "warn",
+          );
+        }
+        await this.refreshStoragePanel();
+        return;
+      }
       this.pendingFirmwareUploads.set(key, filename);
       this.workerClient?.mountFirmware(key, bytes);
       if (key === "opl4_wavebank") {
@@ -2348,7 +2481,11 @@ export class WasmulatorApp {
       try {
         const entry = parseCheatCode(code, name, this.systemSlug);
         this.cheats = [...this.cheats, entry];
-        this.workerClient?.syncCheats(this.cheats);
+        if (this.bridgeConnected && this.bridgeCore) {
+          void this.bridgeCore.syncCheats(this.cheats);
+        } else {
+          this.workerClient?.syncCheats(this.cheats);
+        }
         this.cheatPanelEl.updateCheats(this.cheats);
         this.toast.show(`Added cheat '${entry.name}'.`, "info", 2200);
       } catch (err) {
@@ -2358,13 +2495,21 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:cheat-toggle", (ev) => {
       const { id, enabled } = (ev as CustomEvent<{ id: string; enabled: boolean }>).detail;
       this.cheats = this.cheats.map((c) => (c.id === id ? { ...c, enabled } : c));
-      this.workerClient?.syncCheats(this.cheats);
+      if (this.bridgeConnected && this.bridgeCore) {
+        void this.bridgeCore.syncCheats(this.cheats);
+      } else {
+        this.workerClient?.syncCheats(this.cheats);
+      }
       this.cheatPanelEl.updateCheats(this.cheats);
     });
     this.root.addEventListener("wmul:cheat-delete", (ev) => {
       const { id } = (ev as CustomEvent<{ id: string }>).detail;
       this.cheats = this.cheats.filter((c) => c.id !== id);
-      this.workerClient?.syncCheats(this.cheats);
+      if (this.bridgeConnected && this.bridgeCore) {
+        void this.bridgeCore.syncCheats(this.cheats);
+      } else {
+        this.workerClient?.syncCheats(this.cheats);
+      }
       this.cheatPanelEl.updateCheats(this.cheats);
     });
     this.root.addEventListener("wmul:ram-search", async (ev) => {
@@ -2380,7 +2525,54 @@ export class WasmulatorApp {
     this.root.addEventListener("wmul:rewind-config", (ev) => {
       const { enabled, maxMiB } = (ev as CustomEvent<{ enabled: boolean; maxMiB: number }>).detail;
       this.rewindMaxMiB = maxMiB;
-      this.workerClient?.setRewindConfig(enabled, maxMiB);
+      if (this.bridgeConnected && this.bridgeCore) {
+        void this.bridgeCore.setRewindConfig(enabled, maxMiB);
+      } else {
+        this.workerClient?.setRewindConfig(enabled, maxMiB);
+      }
+    });
+
+    // Local Native Bridge pairing & library events
+    this.root.addEventListener("wmul:bridge-connect", (ev) => {
+      const { hostPort, token, manualEntry } = (
+        ev as CustomEvent<{ hostPort: string; token: string; manualEntry?: boolean }>
+      ).detail;
+      void this.connectToBridge(hostPort, token, Boolean(manualEntry));
+    });
+    this.root.addEventListener("wmul:bridge-disconnect", () => {
+      this.bridgeCore?.disconnect("Disconnected by user");
+    });
+    this.root.addEventListener("wmul:bridge-video-mode", (ev) => {
+      const { mode } = (ev as CustomEvent<{ mode: BridgeVideoMode }>).detail;
+      this.bridgeVideoMode = mode;
+      if (this.bridgeConnected && this.bridgeCore) {
+        void this.bridgeCore
+          .setVideoMode(mode)
+          .then(() => {
+            this.toast.show(
+              mode === "force-lossless"
+                ? "Bridge video set to Force Lossless Raw (pixel-exact)."
+                : "Bridge video set to Auto (Raw/LZ4 ≤640×480, WebCodecs HD).",
+              "info",
+              2600,
+            );
+          })
+          .catch((err) => {
+            this.toast.show(
+              `Video mode switch failed: ${err instanceof Error ? err.message : String(err)}`,
+              "warn",
+            );
+          });
+      }
+    });
+    this.root.addEventListener("wmul:bridge-refresh-library", () => {
+      void this.refreshBridgeLibrary();
+    });
+    this.root.addEventListener("wmul:bridge-boot-library", (ev) => {
+      const { relPath, systemSlug } = (
+        ev as CustomEvent<{ relPath: string; systemSlug?: string }>
+      ).detail;
+      void this.bootBridgeLibraryFile(relPath, systemSlug);
     });
     this.root.addEventListener("wmul:rewind-mode", (ev) => {
       const { mode } = (ev as CustomEvent<{ mode: RewindMode }>).detail;
@@ -2410,6 +2602,21 @@ export class WasmulatorApp {
   }
 
   private async ejectCurrentMedia(): Promise<void> {
+    if (this.bridgeConnected && this.bridgeCore) {
+      try {
+        await this.bridgeCore.ejectMedia(0);
+      } catch (err) {
+        this.toast.show(
+          `Bridge eject failed: ${err instanceof Error ? err.message : String(err)}`,
+          "warn",
+        );
+      }
+      this.currentMediaName = null;
+      this.hasMountedMedia = false;
+      this.toolbarEl.update({ mediaName: null, bridgeConnected: true });
+      this.toast.show("Bridge media ejected.", "info", 2000);
+      return;
+    }
     await this.flushCtrl.flushNow("eject");
     await this.x68kCow.detach("eject");
     this.x68kCowStats = null;
@@ -2688,6 +2895,32 @@ export class WasmulatorApp {
     this.currentMediaBacking = undefined;
     this.currentMediaKey = `${slug}-default`;
     await this.acquireSaveLock(this.currentMediaKey);
+    if (this.bridgeConnected && this.bridgeCore) {
+      this.bridgeSystemLoaded = false;
+      this.systemSlug = slug;
+      this.descriptor = createSystemDescriptor(slug);
+      this.currentMediaName = null;
+      this.hasMountedMedia = false;
+      this.pacer.updateConfig({
+        nativeFpsNum: this.descriptor.nativeFpsNum,
+        nativeFpsDen: this.descriptor.nativeFpsDen,
+      });
+      this.pacer.resetClock();
+      await this.applyDescriptorToUi(this.descriptor);
+      try {
+        await this.bridgeCore.loadSystem(slug);
+        this.bridgeSystemLoaded = true;
+        this.pacer.resetClock();
+        this.toolbarEl.update({ systemSlug: slug, mediaName: null, bridgeConnected: true });
+      } catch (err) {
+        this.toast.show(
+          `Bridge load_system('${slug}') failed: ${err instanceof Error ? err.message : String(err)}`,
+          "warn",
+        );
+      }
+      return;
+    }
+
     if (this.workerClient) {
       this.systemInitBarrier.begin();
       this.workerClient.loadSystem(slug);
@@ -3192,7 +3425,12 @@ export class WasmulatorApp {
     }
     if (lower.endsWith(".wstate")) {
       try {
-        await this.workerClient?.loadState(new Uint8Array(await file.arrayBuffer()));
+        const stateBytes = new Uint8Array(await file.arrayBuffer());
+        if (this.bridgeConnected && this.bridgeCore) {
+          await this.bridgeCore.loadState(stateBytes);
+        } else {
+          await this.workerClient?.loadState(stateBytes);
+        }
         this.toast.show(`Loaded SaveState '${file.name}'.`, "info");
       } catch (err) {
         this.toast.show(err instanceof Error ? err.message : String(err), "warn");
@@ -3245,6 +3483,29 @@ export class WasmulatorApp {
       file.name,
       new Set(this.mountedSlots.keys()),
     );
+    if (this.bridgeConnected && this.bridgeCore) {
+      try {
+        const mode = await this.bridgeCore.mountDragFile(targetSlot, file, this.systemSlug);
+        this.bridgeSystemLoaded = true;
+        this.hasMountedMedia = true;
+        this.currentMediaName = file.name;
+        this.pacer.resetClock();
+        this.toolbarEl.update({ mediaName: file.name, bridgeConnected: true });
+        this.toast.show(
+          mode === "remote-chunks"
+            ? `Streaming '${file.name}' (${(file.size / (1024 * 1024)).toFixed(1)} MiB) to Native Bridge via 64 KiB on-demand chunks.`
+            : `Mounted '${file.name}' on Native Bridge (${(file.size / 1024).toFixed(1)} KiB inline).`,
+          "info",
+          3600,
+        );
+      } catch (err) {
+        this.toast.show(
+          `Bridge drag-and-drop mount failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+        );
+      }
+      return;
+    }
     await this.mountFileIntoSlot(targetSlot, file);
   }
 
@@ -3270,13 +3531,14 @@ export class WasmulatorApp {
   }
 
   private async saveStateToSlot(slot: number): Promise<void> {
-    if (!this.workerClient) return;
+    const core = this.bridgeConnected ? this.bridgeCore : this.workerClient;
+    if (!core) return;
     if (this.readOnlyConflict) {
       this.toast.show("Cannot overwrite OPFS SaveState while in Read-Only Lock Conflict mode.", "warn");
       return;
     }
     try {
-      const bytes = await this.workerClient.saveState();
+      const bytes = await core.saveState();
       await this.opfs.writeBytes("states", `${this.currentMediaKey}-slot${slot}.wstate`, bytes);
       this.toast.show(`Saved Slot ${slot} (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info", 2200);
       await this.refreshStoragePanel();
@@ -3289,14 +3551,15 @@ export class WasmulatorApp {
   }
 
   private async loadStateFromSlot(slot: number): Promise<void> {
-    if (!this.workerClient) return;
+    const core = this.bridgeConnected ? this.bridgeCore : this.workerClient;
+    if (!core) return;
     const bytes = await this.opfs.readBytes("states", `${this.currentMediaKey}-slot${slot}.wstate`);
     if (!bytes) {
       this.toast.show(`Slot ${slot} is empty.`, "warn", 2000);
       return;
     }
     try {
-      await this.workerClient.loadState(bytes);
+      await core.loadState(bytes);
       this.toast.show(`Loaded Slot ${slot}.`, "info", 2000);
     } catch (err) {
       this.toast.show(`LoadState failed: ${err instanceof Error ? err.message : String(err)}`, "warn");
@@ -4091,7 +4354,7 @@ export class WasmulatorApp {
   }
 
   private syncEmptyStateOverlay(): void {
-    const showEmpty = this.workerReady && this.isIdleWaitingForMedia();
+    const showEmpty = !this.bridgeConnected && this.workerReady && this.isIdleWaitingForMedia();
     this.emptyOverlayEl.hidden = !showEmpty;
     if (showEmpty) {
       this.audio.clearBuffer();
@@ -4163,28 +4426,190 @@ export class WasmulatorApp {
   private startLoop(): void {
     const loop = (nowMs: number): void => {
       this.rafId = requestAnimationFrame(loop);
-      if (!this.running || !this.workerReady || !this.workerClient || this.isIdleWaitingForMedia()) {
-        return;
-      }
-      if (this.workerClient.isBusy) {
-        return;
+      if (this.bridgeConnected && this.bridgeCore) {
+        if (!this.running || !this.bridgeSystemLoaded || this.bridgeCore.isBusy) {
+          return;
+        }
+      } else {
+        if (!this.running || !this.workerReady || !this.workerClient || this.isIdleWaitingForMedia()) {
+          return;
+        }
+        if (this.workerClient.isBusy) {
+          return;
+        }
       }
 
       const plan = this.pacer.tick(nowMs);
       if (plan.action === "idle" || plan.steps <= 0) return;
 
+      const core = this.activeCore;
+      if (!core) return;
       if (plan.action === "rewind") {
-        this.workerClient.rewindStep(plan.steps);
+        core.rewindStep(plan.steps);
       } else {
         if (this.input.hasMicrophone()) {
           const mic = this.micCapture.sample();
           this.input.setMicState(mic.level, mic.flags);
         }
         const packed = this.input.samplePacked();
-        this.workerClient.step(plan.steps, plan.skipVideoSteps, plan.muteAudio, packed);
+        core.step(plan.steps, plan.skipVideoSteps, plan.muteAudio, packed);
       }
     };
     this.rafId = requestAnimationFrame(loop);
+  }
+
+  private async connectToBridge(
+    hostPort: string,
+    token: string,
+    allowNonLoopback: boolean,
+  ): Promise<void> {
+    if (!this.bridgeCore || this.bridgeConnecting) return;
+    this.bridgeConnecting = true;
+    this.toolbarEl.update({ bridgeConnecting: true, bridgeConnected: false });
+    this.bridgePanelEl.update({
+      connecting: true,
+      connected: false,
+      hostPort,
+      lastError: null,
+    });
+    try {
+      await this.bridgeCore.connect({
+        hostPort,
+        token,
+        allowNonLoopback,
+      });
+      if (this.bridgeVideoMode !== "auto") {
+        await this.bridgeCore.setVideoMode(this.bridgeVideoMode);
+      }
+      if (this.running) {
+        void this.audio.resume();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.bridgeConnecting = false;
+      this.bridgeConnected = false;
+      this.activeCore = this.wasmCore;
+      this.toolbarEl.update({ bridgeConnecting: false, bridgeConnected: false });
+      this.bridgePanelEl.update({
+        connecting: false,
+        connected: false,
+        lastError: msg,
+      });
+      this.toast.show(`Local Native Bridge connect failed: ${msg}`, "error", 5500);
+    }
+  }
+
+  private handleBridgeDisconnected(reason: string): void {
+    this.bridgeConnected = false;
+    this.bridgeConnecting = false;
+    this.bridgeSystemLoaded = false;
+    this.activeCore = this.wasmCore;
+    this.bridgeCanvasEl.hidden = true;
+    this.canvasEl.hidden = false;
+    this.input.stopAllRumble();
+    this.audio.clearBuffer();
+    this.pacer.resetClock();
+    this.toolbarEl.update({
+      bridgeConnected: false,
+      bridgeConnecting: false,
+      mediaName: this.hasMountedMedia ? this.currentMediaName : null,
+    });
+    this.hudEl.update({
+      runtimeModeLabel: null,
+      gpuLabel: null,
+      cpuJitLabel: null,
+      encodeMs: undefined,
+      transportMode: this.transportMode,
+      rendererBackend: this.rendererBackend,
+      rewindMaxMiB: this.rewindMaxMiB,
+    });
+    this.bridgePanelEl.update({
+      connected: false,
+      connecting: false,
+      auth: null,
+      library: [],
+      libraryLoading: false,
+      libraryError: null,
+      lastError: null,
+    });
+    this.syncEmptyStateOverlay();
+    this.toast.show(`Returned to Pure WASM (${reason}).`, "info", 3500);
+  }
+
+  private async refreshBridgeLibrary(): Promise<void> {
+    if (!this.bridgeConnected || !this.bridgeCore) return;
+    this.bridgePanelEl.update({ libraryLoading: true, libraryError: null });
+    try {
+      const entries = await this.bridgeCore.listLibrary();
+      this.bridgePanelEl.update({
+        library: entries,
+        libraryLoading: false,
+        libraryError: null,
+      });
+    } catch (err) {
+      this.bridgePanelEl.update({
+        libraryLoading: false,
+        libraryError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async bootBridgeLibraryFile(relPath: string, systemHint?: string): Promise<void> {
+    if (!this.bridgeConnected || !this.bridgeCore) return;
+    const detected =
+      (systemHint && systemHint.length > 0 ? (systemHint as SystemSlug) : null) ??
+      this.systemSlug;
+    try {
+      const desc = await this.bridgeCore.loadLocalBridgeFile(detected, relPath);
+      this.bridgeSystemLoaded = true;
+      this.systemSlug = desc.slug;
+      this.descriptor = desc;
+      this.hasMountedMedia = true;
+      this.currentMediaName = relPath.split("/").pop() || relPath;
+      this.pacer.updateConfig({
+        nativeFpsNum: desc.nativeFpsNum,
+        nativeFpsDen: desc.nativeFpsDen,
+      });
+      this.pacer.resetClock();
+      await this.applyDescriptorToUi(desc);
+      this.toolbarEl.update({
+        systemSlug: desc.slug,
+        mediaName: this.currentMediaName,
+        bridgeConnected: true,
+      });
+      if (this.running) {
+        void this.audio.resume();
+      }
+      this.toast.show(`Booted '${this.currentMediaName}' (0-copy native).`, "info", 3000);
+    } catch (err) {
+      this.toast.show(
+        `Failed to boot '${relPath}': ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+    }
+  }
+
+  private handleBridgeFrameMeta(meta: BridgeFrameTelemetry): void {
+    const now = performance.now();
+    this.input.applyRumble(meta.rumble, undefined, now);
+    this.pacer.recordWorkerMs(meta.coreMs);
+    const fps = this.pacer.recordPresentedFrames(1, now);
+
+    if (now - this.lastHudUpdate >= 160) {
+      this.lastHudUpdate = now;
+      this.hudEl.update({
+        fps,
+        workerMs: meta.coreMs,
+        gpuMs: meta.gpuMs,
+        encodeMs: meta.encodeMs,
+        audioFillPct: meta.audioFillPct,
+        runtimeModeLabel: meta.videoModeLabel,
+        gpuLabel: meta.gpuLabel,
+        cpuJitLabel: meta.jitLabel,
+        rewindUsedMiB: meta.rewindUsedKiB / 1024,
+        rewindMaxMiB: Math.max(1, Math.round(meta.rewindCapKiB / 1024)),
+      });
+    }
   }
 
   private attachGlobalShortcuts(): void {
@@ -4302,7 +4727,9 @@ export class WasmulatorApp {
     this.flushCtrl.dispose();
     this.locks.dispose();
     this.audio.dispose();
-    this.workerClient?.dispose();
+    this.bridgeCore?.dispose();
+    this.wasmCore?.dispose();
+    this.activeCore = null;
     void this.rewindMaxMiB;
     void this.readOnlyReason;
   }

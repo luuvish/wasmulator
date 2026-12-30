@@ -1,0 +1,2991 @@
+// SPDX-License-Identifier: MIT
+//! Unified headless host `wgpu` renderer for all 14 emulated systems (Metal / Vulkan / DX12)
+//! with clean deterministic software fallback when no GPU adapter is available.
+//!
+//! Capabilities:
+//! - 2D presentation WGSL pipelines (`Nearest Integer`, `Sharp-Bilinear`, `Lightweight CRT`,
+//!   `LCD Dot Grid`, plus validated single-pass `.wshader.json` custom WGSL with automatic
+//!   fallback to `Nearest Integer` on validation error).
+//! - `WGP1` 3D command-stream execution (`ShaderPipelineId`: `Present2D=0`, `Nds3d=1`,
+//!   `PspGu=2`, `Psx3d=3`, `1×–4×` internal scaling, 64-bit texture hash cache, and
+//!   GPU→GPU Virtual RTT pool).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
+use wasmulator_core_api::{
+    GpuCommandIter, GpuCommandOpcode, PixelFormat, ShaderPipelineId, GPU_COMMAND_STREAM_MAGIC,
+    GPU_COMMAND_STREAM_VERSION,
+};
+
+use crate::error::BridgeError;
+use crate::protocol::GpuBackendKind;
+
+const MAX_SHADER_SOURCE_CHARS: usize = 64 * 1024;
+const MAX_TEXTURE_CACHE_ENTRIES: usize = 256;
+const VIRTUAL_RTT_SLOTS: usize = 4;
+
+/// Built-in 2D post-processing shader IDs matching `apps/web/src/renderer/post-shaders.ts`.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BuiltInPostShader {
+    #[default]
+    #[serde(rename = "nearest-integer")]
+    NearestInteger = 0,
+    #[serde(rename = "sharp-bilinear")]
+    SharpBilinear = 1,
+    #[serde(rename = "lightweight-crt")]
+    LightweightCrt = 2,
+    #[serde(rename = "lcd-dot-grid")]
+    LcdDotGrid = 3,
+}
+
+impl BuiltInPostShader {
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "nearest" | "nearest-integer" | "nearest_integer" => Some(Self::NearestInteger),
+            "sharp-bilinear" | "sharp_bilinear" => Some(Self::SharpBilinear),
+            "crt" | "lightweight-crt" | "lightweight_crt" => Some(Self::LightweightCrt),
+            "lcd" | "lcd-dot-grid" | "lcd_dot_grid" => Some(Self::LcdDotGrid),
+            _ => None,
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::NearestInteger => "Nearest Integer",
+            Self::SharpBilinear => "Sharp-Bilinear",
+            Self::LightweightCrt => "Lightweight CRT",
+            Self::LcdDotGrid => "LCD Dot Grid",
+        }
+    }
+
+    pub const fn default_params(self) -> [f32; 4] {
+        match self {
+            Self::NearestInteger => [0.0, 0.0, 0.0, 0.0],
+            Self::SharpBilinear => [1.0, 0.0, 0.0, 0.0],
+            Self::LightweightCrt => [0.05, 0.28, 0.12, 0.0],
+            Self::LcdDotGrid => [0.24, 0.12, 0.0, 0.0],
+        }
+    }
+}
+
+/// Validated single-pass `.wshader.json` custom shader preset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomShaderPreset {
+    pub name: String,
+    pub version: u32,
+    #[serde(default)]
+    pub wgsl: Option<String>,
+    #[serde(default)]
+    pub glsl300: Option<String>,
+    #[serde(default)]
+    pub params: [f32; 4],
+}
+
+/// Result of selecting a built-in or custom `.wshader.json` presentation shader.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShaderApplyResult {
+    pub ok: bool,
+    #[serde(rename = "activeShaderName")]
+    pub active_shader_name: String,
+    #[serde(rename = "fellBackToNearest")]
+    pub fell_back_to_nearest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Output of a 2D host presentation render pass.
+#[derive(Clone, Debug)]
+pub struct Render2dResult {
+    pub width: u16,
+    pub height: u16,
+    pub rgba: Vec<u8>,
+    pub gpu_ms: f32,
+    pub backend: GpuBackendKind,
+}
+
+/// Execution telemetry for a `WGP1` 3D command-stream frame.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Gpu3dMetrics {
+    pub backend: GpuBackendKind,
+    pub internal_scale: u8,
+    pub target_width: u16,
+    pub target_height: u16,
+    pub command_count: u32,
+    pub pass_count: u32,
+    pub draw_calls: u32,
+    pub textures_uploaded: u32,
+    pub texture_cache_hits: u32,
+    pub rtt_captures: u32,
+    pub rtt_binds: u32,
+    pub gpu_ms: f32,
+}
+
+/// Output of a `WGP1` 3D render pass.
+#[derive(Clone, Debug)]
+pub struct Render3dResult {
+    pub width: u16,
+    pub height: u16,
+    pub rgba: Vec<u8>,
+    pub metrics: Gpu3dMetrics,
+}
+
+/// Parses and structurally validates a single-pass `.wshader.json` preset.
+pub fn parse_custom_shader_json(json_text: &str) -> Result<CustomShaderPreset, BridgeError> {
+    if json_text.len() > MAX_SHADER_SOURCE_CHARS * 2 {
+        return Err(BridgeError::Renderer(String::from(
+            "custom shader preset exceeds 128 KiB limit",
+        )));
+    }
+    let val: serde_json::Value = serde_json::from_str(json_text)
+        .map_err(|e| BridgeError::Renderer(format!("invalid .wshader.json: {e}")))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| BridgeError::Renderer(String::from("shader preset must be a JSON object")))?;
+
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BridgeError::Renderer(String::from(
+                "custom shader preset requires non-empty string 'name'",
+            ))
+        })?
+        .chars()
+        .take(64)
+        .collect::<String>();
+
+    let version = obj
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| BridgeError::Renderer(String::from("missing integer 'version'")))?;
+    if version != 1 {
+        return Err(BridgeError::Renderer(format!(
+            "unsupported .wshader.json version {version} (expected 1)"
+        )));
+    }
+
+    let wgsl = obj
+        .get("wgsl")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty());
+    let glsl300 = obj
+        .get("glsl300")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty());
+
+    if wgsl.is_none() && glsl300.is_none() {
+        return Err(BridgeError::Renderer(String::from(
+            "custom shader preset requires 'wgsl' or 'glsl300'",
+        )));
+    }
+    if let Some(ref w) = wgsl {
+        if w.len() > MAX_SHADER_SOURCE_CHARS {
+            return Err(BridgeError::Renderer(String::from(
+                "custom WGSL source exceeds 64 KiB limit",
+            )));
+        }
+    }
+
+    let mut params = [0.0f32; 4];
+    if let Some(raw_params) = obj.get("params") {
+        let arr = raw_params.as_array().ok_or_else(|| {
+            BridgeError::Renderer(String::from("'params' must be an array of up to 4 numbers"))
+        })?;
+        if arr.len() > 4 {
+            return Err(BridgeError::Renderer(String::from(
+                "'params' array supports at most 4 elements",
+            )));
+        }
+        for (i, item) in arr.iter().enumerate() {
+            let n = item.as_f64().ok_or_else(|| {
+                BridgeError::Renderer(format!("invalid numeric value at params[{i}]"))
+            })? as f32;
+            if !n.is_finite() {
+                return Err(BridgeError::Renderer(format!(
+                    "non-finite numeric value at params[{i}]"
+                )));
+            }
+            params[i] = n;
+        }
+    }
+
+    Ok(CustomShaderPreset {
+        name,
+        version: 1,
+        wgsl,
+        glsl300,
+        params,
+    })
+}
+
+/// Prepends the canonical 2D vertex shader and `WmulUniforms` bindings if a user's custom
+/// `.wshader.json` WGSL defines only `@fragment fn fs_main(...)`.
+pub fn build_custom_wgsl_source(user_wgsl: &str) -> String {
+    if user_wgsl.contains("@vertex") {
+        return user_wgsl.to_string();
+    }
+    format!(
+        r#"// SPDX-License-Identifier: MIT
+struct WmulUniforms {{
+  u_resolution: vec2<f32>,
+  u_source_size: vec2<f32>,
+  u_params: vec4<f32>,
+  u_uv_rect: vec4<f32>,
+  u_frame: u32,
+  u_mode: u32,
+  u_lcd_gamma: u32,
+  _pad: u32,
+}};
+
+@group(0) @binding(0) var<uniform> u: WmulUniforms;
+@group(0) @binding(1) var u_sampler: sampler;
+@group(0) @binding(2) var u_tex: texture_2d<f32>;
+
+struct VsOut {{
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+}};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {{
+  var positions = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0),
+  );
+  let p = positions[vid];
+  var out: VsOut;
+  out.pos = vec4<f32>(p, 0.0, 1.0);
+  out.uv = vec2<f32>((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+  return out;
+}}
+
+{user_wgsl}
+"#
+    )
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct WmulUniforms {
+    u_resolution: [f32; 2],
+    u_source_size: [f32; 2],
+    u_params: [f32; 4],
+    u_uv_rect: [f32; 4],
+    u_frame: u32,
+    u_mode: u32,
+    u_lcd_gamma: u32,
+    _pad: u32,
+}
+
+const PRESENT_2D_WGSL: &str = r#"// SPDX-License-Identifier: MIT
+struct WmulUniforms {
+  u_resolution: vec2<f32>,
+  u_source_size: vec2<f32>,
+  u_params: vec4<f32>,
+  u_uv_rect: vec4<f32>,
+  u_frame: u32,
+  u_mode: u32,
+  u_lcd_gamma: u32,
+  _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: WmulUniforms;
+@group(0) @binding(1) var u_sampler: sampler;
+@group(0) @binding(2) var u_tex: texture_2d<f32>;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  var positions = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0),
+  );
+  let p = positions[vid];
+  var out: VsOut;
+  out.pos = vec4<f32>(p, 0.0, 1.0);
+  out.uv = vec2<f32>((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+  return out;
+}
+
+fn map_crop_uv(uv: vec2<f32>) -> vec2<f32> {
+  return mix(u.u_uv_rect.xy, u.u_uv_rect.zw, uv);
+}
+
+fn sample_nearest(uv: vec2<f32>) -> vec3<f32> {
+  let texel = (floor(uv * u.u_source_size) + vec2<f32>(0.5)) / u.u_source_size;
+  return textureSampleLevel(u_tex, u_sampler, texel, 0.0).rgb;
+}
+
+fn sample_sharp_bilinear(uv: vec2<f32>, sharpness: f32) -> vec3<f32> {
+  let texel = uv * u.u_source_size;
+  let texel_floor = floor(texel);
+  let f = texel - texel_floor;
+  let scale = max(vec2<f32>(1.0), u.u_resolution / max(u.u_source_size, vec2<f32>(1.0)));
+  let region = clamp(vec2<f32>(0.5) / (scale * max(0.25, sharpness)), vec2<f32>(0.001), vec2<f32>(0.5));
+  let smooth_f = smoothstep(vec2<f32>(0.5) - region, vec2<f32>(0.5) + region, f);
+  let sample_uv = (texel_floor + smooth_f + vec2<f32>(0.5)) / u.u_source_size;
+  return textureSampleLevel(u_tex, u_sampler, clamp(sample_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+}
+
+fn apply_lcd_gamma(color: vec3<f32>) -> vec3<f32> {
+  let lin = pow(max(color, vec3<f32>(0.0)), vec3<f32>(2.4));
+  let corrected = vec3<f32>(
+    lin.r * 0.88 + lin.g * 0.09 + lin.b * 0.03,
+    lin.r * 0.05 + lin.g * 0.86 + lin.b * 0.09,
+    lin.r * 0.02 + lin.g * 0.12 + lin.b * 0.86,
+  );
+  return pow(clamp(corrected, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let uv = in.uv;
+  var color: vec3<f32>;
+
+  if (u.u_mode == 0u) {
+    color = sample_nearest(map_crop_uv(uv));
+  } else if (u.u_mode == 1u) {
+    let sharpness = select(1.0, u.u_params.x, u.u_params.x > 0.0);
+    color = sample_sharp_bilinear(map_crop_uv(uv), sharpness);
+  } else if (u.u_mode == 2u) {
+    let curve = clamp(u.u_params.x, 0.0, 0.25);
+    let scan_strength = clamp(u.u_params.y, 0.0, 0.75);
+    let mask_strength = clamp(u.u_params.z, 0.0, 0.45);
+    let centered = uv * 2.0 - vec2<f32>(1.0);
+    let r2 = dot(centered, centered);
+    let warped = centered * (1.0 + curve * r2);
+    let crt_uv = warped * 0.5 + vec2<f32>(0.5);
+    if (crt_uv.x < 0.0 || crt_uv.x > 1.0 || crt_uv.y < 0.0 || crt_uv.y > 1.0) {
+      return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let crop_uv = map_crop_uv(crt_uv);
+    let base = sample_sharp_bilinear(crop_uv, 1.0);
+    let scan_phase = sin(crop_uv.y * u.u_source_size.y * 3.14159265 * 2.0);
+    let scanline = 1.0 - scan_strength * (0.5 - 0.5 * scan_phase);
+    let px_col = u32(floor(in.pos.x)) % 3u;
+    var mask = vec3<f32>(1.0);
+    if (px_col == 0u) {
+      mask = vec3<f32>(1.0, 1.0 - mask_strength, 1.0 - mask_strength);
+    } else if (px_col == 1u) {
+      mask = vec3<f32>(1.0 - mask_strength, 1.0, 1.0 - mask_strength);
+    } else {
+      mask = vec3<f32>(1.0 - mask_strength, 1.0 - mask_strength, 1.0);
+    }
+    let vig = clamp(1.0 - 0.14 * r2, 0.6, 1.0);
+    color = base * scanline * mask * vig * 1.08;
+  } else {
+    let grid_strength = clamp(u.u_params.x, 0.0, 0.6);
+    let subpixel_strength = clamp(u.u_params.y, 0.0, 0.35);
+    let crop_uv = map_crop_uv(uv);
+    let base = sample_nearest(crop_uv);
+    let cell = fract(crop_uv * u.u_source_size);
+    let border_x = smoothstep(0.0, 0.12, cell.x) * smoothstep(0.0, 0.12, 1.0 - cell.x);
+    let border_y = smoothstep(0.0, 0.12, cell.y) * smoothstep(0.0, 0.12, 1.0 - cell.y);
+    let grid = mix(1.0 - grid_strength, 1.0, border_x * border_y);
+    let sub_idx = u32(floor(cell.x * 3.0));
+    var sub = vec3<f32>(1.0);
+    if (sub_idx == 0u) {
+      sub = vec3<f32>(1.0 + subpixel_strength, 1.0 - subpixel_strength * 0.5, 1.0 - subpixel_strength * 0.5);
+    } else if (sub_idx == 1u) {
+      sub = vec3<f32>(1.0 - subpixel_strength * 0.5, 1.0 + subpixel_strength, 1.0 - subpixel_strength * 0.5);
+    } else {
+      sub = vec3<f32>(1.0 - subpixel_strength * 0.5, 1.0 - subpixel_strength * 0.5, 1.0 + subpixel_strength);
+    }
+    color = base * grid * sub;
+  }
+
+  if (u.u_lcd_gamma != 0u) {
+    color = apply_lcd_gamma(color);
+  }
+  return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+const NDS_3D_WGSL: &str = r#"// SPDX-License-Identifier: MIT
+struct Nds3dUniformSlot0 {
+  disp3dcnt: u32,
+  alpha_test_ref: u32,
+  w_buffer: u32,
+  internal_scale: u32,
+  fog_color: vec4<f32>,
+  fog_offset: f32,
+  fog_shift: f32,
+  fog_enable: f32,
+  edge_enable: f32,
+  clear_color: vec4<f32>,
+};
+
+struct Nds3dUniformSlot1 {
+  toon_table: array<vec4<f32>, 32>,
+  edge_colors: array<vec4<f32>, 8>,
+};
+
+@group(0) @binding(0) var<uniform> u0: Nds3dUniformSlot0;
+@group(0) @binding(1) var<uniform> u1: Nds3dUniformSlot1;
+@group(0) @binding(2) var u_sampler: sampler;
+@group(0) @binding(3) var u_tex: texture_2d<f32>;
+
+struct VsIn {
+  @location(0) clip_pos: vec4<f32>,
+  @location(1) color: vec4<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) attr: vec2<f32>,
+};
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) color: vec4<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) @interpolate(flat) poly_flags: u32,
+  @location(3) w_depth: f32,
+};
+
+@vertex
+fn vs_nds_3d(in: VsIn) -> VsOut {
+  var out: VsOut;
+  var pos = in.clip_pos;
+  let safe_w = select(pos.w, 1.0, abs(pos.w) < 0.00001);
+  if (u0.w_buffer != 0u) {
+    let w_norm = clamp(in.attr.y / 4096.0, 0.0, 1.0);
+    pos.z = w_norm * safe_w;
+  } else {
+    pos.z = (pos.z + safe_w) * 0.5;
+  }
+  out.pos = pos;
+  out.color = in.color;
+  out.uv = in.uv;
+  out.poly_flags = u32(max(0.0, floor(in.attr.x + 0.5)));
+  out.w_depth = in.attr.y;
+  return out;
+}
+
+@fragment
+fn fs_nds_3d(in: VsOut) -> @location(0) vec4<f32> {
+  let sampled_tex = textureSample(u_tex, u_sampler, in.uv);
+  let depth_grad = fwidth(in.w_depth);
+
+  let flags = in.poly_flags;
+  let poly_textured = (flags & 1u) != 0u;
+  let poly_mode = (flags >> 1u) & 3u;
+  let poly_fog = (flags & 8u) != 0u;
+  let poly_alpha_test = (flags & 16u) != 0u;
+  let poly_id = (flags >> 6u) & 63u;
+
+  let tex_enabled = poly_textured && ((u0.disp3dcnt & 1u) != 0u);
+  let tex = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), sampled_tex, tex_enabled);
+
+  var rgb = in.color.rgb;
+  var alpha = in.color.a;
+
+  if (poly_mode == 0u) {
+    rgb = tex.rgb * in.color.rgb;
+    alpha = tex.a * in.color.a;
+  } else if (poly_mode == 1u) {
+    rgb = mix(in.color.rgb, tex.rgb, tex.a);
+    alpha = in.color.a;
+  } else if (poly_mode == 2u) {
+    let toon_idx = clamp(u32(floor(clamp(in.color.r, 0.0, 1.0) * 31.0 + 0.5)), 0u, 31u);
+    let toon_color = u1.toon_table[toon_idx].rgb;
+    if ((u0.disp3dcnt & 2u) == 0u) {
+      rgb = tex.rgb * toon_color;
+    } else {
+      rgb = clamp(tex.rgb * in.color.rgb + toon_color, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    alpha = tex.a * in.color.a;
+  } else {
+    rgb = tex.rgb * in.color.rgb * 0.5;
+    alpha = tex.a * in.color.a;
+  }
+
+  if (alpha < (1.0 / 62.0)) {
+    discard;
+  }
+  let alpha_test_enabled = ((u0.disp3dcnt & 4u) != 0u) || poly_alpha_test;
+  if (alpha_test_enabled) {
+    let alpha5 = floor(clamp(alpha, 0.0, 1.0) * 31.0 + 0.5);
+    if (alpha5 <= f32(u0.alpha_test_ref & 31u)) {
+      discard;
+    }
+  }
+
+  if ((u0.edge_enable > 0.5) && ((u0.disp3dcnt & 32u) != 0u)) {
+    let scale_f = f32(max(1u, u0.internal_scale));
+    let edge_threshold = 48.0 / scale_f;
+    if (depth_grad > edge_threshold) {
+      let edge_idx = (poly_id >> 3u) & 7u;
+      rgb = mix(rgb, u1.edge_colors[edge_idx].rgb, 0.75);
+    }
+  }
+
+  if ((u0.fog_enable > 0.5) && ((u0.disp3dcnt & 128u) != 0u) && poly_fog) {
+    let depth_norm = clamp(in.w_depth / 4096.0, 0.0, 1.0);
+    let fog_span = max(0.0001, exp2(-clamp(u0.fog_shift, 0.0, 10.0)));
+    let fog_factor = clamp((depth_norm - u0.fog_offset) / fog_span, 0.0, 1.0) * u0.fog_color.a;
+    if ((u0.disp3dcnt & 64u) != 0u) {
+      alpha = mix(alpha, u0.fog_color.a, fog_factor);
+    } else {
+      rgb = mix(rgb, u0.fog_color.rgb, fog_factor);
+      alpha = mix(alpha, u0.fog_color.a, fog_factor);
+    }
+  }
+
+  let _keep = u0.clear_color.a * 0.0;
+  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha + _keep, 0.0, 1.0));
+}
+"#;
+
+const PSP_GU_WGSL: &str = r#"// SPDX-License-Identifier: MIT
+struct PspGuUniformSlot0 {
+  gu_flags: u32,
+  alpha_params: u32,
+  color_test_ref: u32,
+  color_test_mask: u32,
+  tex_env_color: vec4<f32>,
+  fog_color: vec4<f32>,
+  fog_params: vec4<f32>,
+  ambient_color: vec4<f32>,
+  clear_color: vec4<f32>,
+  blend_fix_a: vec4<f32>,
+  blend_fix_b: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u0: PspGuUniformSlot0;
+@group(0) @binding(1) var u_sampler: sampler;
+@group(0) @binding(2) var u_tex: texture_2d<f32>;
+
+struct VsIn {
+  @location(0) clip_pos: vec4<f32>,
+  @location(1) color: vec4<f32>,
+  @location(2) specular: vec4<f32>,
+  @location(3) uv: vec2<f32>,
+  @location(4) attr: vec2<f32>,
+};
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) color: vec4<f32>,
+  @location(1) specular: vec4<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) @interpolate(flat) attr_flags: u32,
+};
+
+fn psp_alpha_test_pass(func: u32, val: u32, ref_val: u32) -> bool {
+  if (func == 0u) { return false; }
+  else if (func == 1u) { return true; }
+  else if (func == 2u) { return val == ref_val; }
+  else if (func == 3u) { return val != ref_val; }
+  else if (func == 4u) { return val < ref_val; }
+  else if (func == 5u) { return val <= ref_val; }
+  else if (func == 6u) { return val > ref_val; }
+  return val >= ref_val;
+}
+
+@vertex
+fn vs_psp_gu(in: VsIn) -> VsOut {
+  var out: VsOut;
+  var pos = in.clip_pos;
+  let safe_w = select(pos.w, 1.0, abs(pos.w) < 0.00001);
+  pos.z = (pos.z + safe_w) * 0.5;
+  out.pos = pos;
+  out.color = in.color;
+  out.specular = in.specular;
+  out.uv = in.uv;
+  out.attr_flags = u32(max(0.0, floor(in.attr.x + 0.5)));
+  return out;
+}
+
+@fragment
+fn fs_psp_gu(in: VsOut) -> @location(0) vec4<f32> {
+  let sampled_tex = textureSample(u_tex, u_sampler, in.uv);
+  let flags = in.attr_flags;
+  let v_textured = (flags & 1u) != 0u;
+  let tex_func = (flags >> 1u) & 7u;
+  let tex_alpha = (flags & 16u) != 0u;
+  let tex_double = (flags & 32u) != 0u;
+  let v_alpha_test = (flags & 128u) != 0u;
+  let v_alpha_func = (flags >> 8u) & 7u;
+  let sep_spec = (flags & 32768u) != 0u;
+  let clear_mode = (u0.gu_flags & 256u) != 0u;
+
+  var rgb = in.color.rgb;
+  var alpha = in.color.a;
+
+  if (!clear_mode) {
+    let tex_enabled = v_textured && ((u0.gu_flags & 1u) != 0u);
+    if (tex_enabled) {
+      let color_scale = select(1.0, 2.0, tex_double);
+      if (tex_func == 0u) {
+        rgb = in.color.rgb * sampled_tex.rgb * color_scale;
+        alpha = select(in.color.a, in.color.a * sampled_tex.a, tex_alpha);
+      } else if (tex_func == 1u) {
+        rgb = select(sampled_tex.rgb, mix(in.color.rgb, sampled_tex.rgb, sampled_tex.a), tex_alpha) * color_scale;
+        alpha = in.color.a;
+      } else if (tex_func == 2u) {
+        rgb = mix(in.color.rgb, u0.tex_env_color.rgb, sampled_tex.rgb) * color_scale;
+        alpha = select(in.color.a, in.color.a * sampled_tex.a, tex_alpha);
+      } else if (tex_func == 3u) {
+        rgb = sampled_tex.rgb * color_scale;
+        alpha = select(in.color.a, sampled_tex.a, tex_alpha);
+      } else {
+        rgb = (in.color.rgb + sampled_tex.rgb) * color_scale;
+        alpha = select(in.color.a, in.color.a * sampled_tex.a, tex_alpha);
+      }
+      rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+      alpha = clamp(alpha, 0.0, 1.0);
+    }
+    if (sep_spec) {
+      rgb = clamp(rgb + in.specular.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let alpha_test_on = v_alpha_test || ((u0.gu_flags & 8u) != 0u);
+    if (alpha_test_on) {
+      let alpha_ref = u0.alpha_params & 255u;
+      let alpha_mask = (u0.alpha_params >> 8u) & 255u;
+      let alpha_func = select((u0.alpha_params >> 16u) & 7u, v_alpha_func, v_alpha_test);
+      let a8 = u32(floor(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5)) & alpha_mask;
+      if (!psp_alpha_test_pass(alpha_func, a8, alpha_ref & alpha_mask)) {
+        discard;
+      }
+    }
+  }
+  let _keep = (u0.fog_color.a + u0.fog_params.x + u0.ambient_color.a + u0.clear_color.a + u0.blend_fix_a.a + u0.blend_fix_b.a + f32(u0.color_test_ref & 1u) + f32(u0.color_test_mask & 1u)) * 0.0;
+  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha + _keep, 0.0, 1.0));
+}
+"#;
+
+const PSX_3D_WGSL: &str = r#"// SPDX-License-Identifier: MIT
+struct Psx3dUniformSlot0 {
+  psx_flags: u32,
+  tex_window: u32,
+  internal_scale: u32,
+  blend_mode: u32,
+  draw_area: vec4<f32>,
+  display_area: vec4<f32>,
+  clear_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u0: Psx3dUniformSlot0;
+@group(0) @binding(1) var u_sampler: sampler;
+@group(0) @binding(2) var u_tex: texture_2d<f32>;
+
+struct VsIn {
+  @location(0) clip_pos: vec4<f32>,
+  @location(1) color: vec4<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) attr: vec2<f32>,
+};
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) color: vec4<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) @interpolate(flat) poly_flags: u32,
+  @location(3) pgxp_depth: f32,
+};
+
+@vertex
+fn vs_psx_3d(in: VsIn) -> VsOut {
+  var out: VsOut;
+  var pos = in.clip_pos;
+  let pgxp_on = (u0.psx_flags & 1u) != 0u;
+  if (!pgxp_on && abs(pos.w) >= 0.00001) {
+    pos = vec4<f32>(pos.x / pos.w, pos.y / pos.w, pos.z / pos.w, 1.0);
+  }
+  let safe_w = select(pos.w, 1.0, abs(pos.w) < 0.00001);
+  pos.z = (pos.z + safe_w) * 0.5;
+  out.pos = pos;
+  out.color = in.color;
+  out.uv = in.uv;
+  out.poly_flags = u32(max(0.0, floor(in.attr.x + 0.5)));
+  out.pgxp_depth = in.attr.y;
+  return out;
+}
+
+@fragment
+fn fs_psx_3d(in: VsOut) -> @location(0) vec4<f32> {
+  let sampled_tex = textureSample(u_tex, u_sampler, in.uv);
+  let flags = in.poly_flags;
+  let v_textured = (flags & 1u) != 0u;
+  let raw_tex = (flags & 2u) != 0u;
+  let alpha_test_discard = (flags & 2048u) != 0u;
+  let tex_enabled = v_textured && ((u0.psx_flags & 32u) == 0u);
+
+  var rgb = clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+  if (tex_enabled) {
+    if (alpha_test_discard && (sampled_tex.a < 0.05)) {
+      discard;
+    }
+    if (raw_tex) {
+      rgb = sampled_tex.rgb;
+    } else {
+      rgb = clamp(sampled_tex.rgb * in.color.rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+  }
+  let _keep = (u0.draw_area.x + u0.display_area.x + u0.clear_color.a + in.pgxp_depth + f32(u0.tex_window & 1u) + f32(u0.internal_scale & 1u) + f32(u0.blend_mode & 1u)) * 0.0;
+  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(1.0 + _keep, 0.0, 1.0));
+}
+"#;
+
+#[inline]
+fn align_copy_bytes_per_row(width: u32) -> u32 {
+    let raw = width * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    raw.div_ceil(align) * align
+}
+
+#[inline]
+fn unpack_rgba32_to_color(rgba: u32) -> wgpu::Color {
+    wgpu::Color {
+        r: (rgba & 0xFF) as f64 / 255.0,
+        g: ((rgba >> 8) & 0xFF) as f64 / 255.0,
+        b: ((rgba >> 16) & 0xFF) as f64 / 255.0,
+        a: ((rgba >> 24) & 0xFF) as f64 / 255.0,
+    }
+}
+
+struct CachedTexture3d {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+struct WgpuGpuState {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    // 2D presentation resources
+    bgl_2d: wgpu::BindGroupLayout,
+    pipeline_layout_2d: wgpu::PipelineLayout,
+    builtin_pipeline_2d: wgpu::RenderPipeline,
+    custom_pipeline_2d: Option<wgpu::RenderPipeline>,
+    uniform_buf_2d: wgpu::Buffer,
+    sampler_nearest: wgpu::Sampler,
+    sampler_linear: wgpu::Sampler,
+    src_tex_2d: Option<(u16, u16, wgpu::Texture, wgpu::TextureView)>,
+    dst_tex_2d: Option<(u16, u16, wgpu::Texture, wgpu::TextureView)>,
+    staging_buf: Option<(u64, wgpu::Buffer)>,
+    // 3D WGP1 resources (NDS / PSP / PSX)
+    bgl_nds: wgpu::BindGroupLayout,
+    pipeline_nds_list: wgpu::RenderPipeline,
+    pipeline_nds_strip: wgpu::RenderPipeline,
+    nds_u0: wgpu::Buffer,
+    nds_u1: wgpu::Buffer,
+    bgl_psp: wgpu::BindGroupLayout,
+    pipeline_psp_list: wgpu::RenderPipeline,
+    pipeline_psp_strip: wgpu::RenderPipeline,
+    psp_u0: wgpu::Buffer,
+    bgl_psx: wgpu::BindGroupLayout,
+    pipeline_psx_list: wgpu::RenderPipeline,
+    pipeline_psx_strip: wgpu::RenderPipeline,
+    psx_u0: wgpu::Buffer,
+    _default_white_tex: wgpu::Texture,
+    default_white_view: wgpu::TextureView,
+    tex_cache_3d: HashMap<u64, CachedTexture3d>,
+    tex_cache_lru: VecDeque<u64>,
+    target_3d: Option<(
+        u16,
+        u16,
+        wgpu::Texture,
+        wgpu::TextureView,
+        wgpu::Texture,
+        wgpu::TextureView,
+    )>,
+    rtt_textures: [Option<(u16, u16, wgpu::Texture, wgpu::TextureView)>; VIRTUAL_RTT_SLOTS],
+}
+
+impl WgpuGpuState {
+    fn try_init() -> Option<(Self, GpuBackendKind, String)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .ok()
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            }))
+            .ok()
+        })?;
+
+        let info = adapter.get_info();
+        let backend_kind = match info.backend {
+            wgpu::Backend::Metal => GpuBackendKind::WgpuMetal,
+            wgpu::Backend::Vulkan => GpuBackendKind::WgpuVulkan,
+            wgpu::Backend::Dx12 => GpuBackendKind::WgpuDx12,
+            _ => return None,
+        };
+
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("wasmulator-bridge-wgpu-device"),
+                ..Default::default()
+            }))
+            .ok()?;
+
+        // 2D presentation pipeline
+        let bgl_2d = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wmul-2d-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout_2d = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wmul-2d-pl"),
+            bind_group_layouts: &[Some(&bgl_2d)],
+            immediate_size: 0,
+        });
+
+        let shader_2d = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wmul-present-2d"),
+            source: wgpu::ShaderSource::Wgsl(PRESENT_2D_WGSL.into()),
+        });
+        let builtin_pipeline_2d = Self::create_2d_pipeline(&device, &pipeline_layout_2d, &shader_2d);
+
+        let uniform_buf_2d = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-2d-uniforms"),
+            size: std::mem::size_of::<WmulUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wmul-sampler-nearest"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wmul-sampler-linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        // Default 1x1 white RGBA texture for untextured 3D draws
+        let default_white_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wmul-default-white"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &default_white_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255u8, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let default_white_view =
+            default_white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // 3D pipelines: NDS (u0 + u1 + sampler + tex), PSP (u0 + sampler + tex), PSX (u0 + sampler + tex)
+        let bgl_nds = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wmul-nds-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl_nds = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wmul-nds-pl"),
+            bind_group_layouts: &[Some(&bgl_nds)],
+            immediate_size: 0,
+        });
+        let mod_nds = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wmul-nds-3d"),
+            source: wgpu::ShaderSource::Wgsl(NDS_3D_WGSL.into()),
+        });
+        let attrs_48 = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 32,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 40,
+                shader_location: 3,
+            },
+        ];
+        let pipeline_nds_list = Self::create_3d_pipeline(
+            &device,
+            &pl_nds,
+            &mod_nds,
+            "vs_nds_3d",
+            "fs_nds_3d",
+            48,
+            &attrs_48,
+            wgpu::PrimitiveTopology::TriangleList,
+        );
+        let pipeline_nds_strip = Self::create_3d_pipeline(
+            &device,
+            &pl_nds,
+            &mod_nds,
+            "vs_nds_3d",
+            "fs_nds_3d",
+            48,
+            &attrs_48,
+            wgpu::PrimitiveTopology::TriangleStrip,
+        );
+        let nds_u0 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-nds-u0"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let nds_u1 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-nds-u1"),
+            size: 640,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bgl_psp = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wmul-psp-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl_psp = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wmul-psp-pl"),
+            bind_group_layouts: &[Some(&bgl_psp)],
+            immediate_size: 0,
+        });
+        let mod_psp = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wmul-psp-gu"),
+            source: wgpu::ShaderSource::Wgsl(PSP_GU_WGSL.into()),
+        });
+        let attrs_64 = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 48,
+                shader_location: 3,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 56,
+                shader_location: 4,
+            },
+        ];
+        let pipeline_psp_list = Self::create_3d_pipeline(
+            &device,
+            &pl_psp,
+            &mod_psp,
+            "vs_psp_gu",
+            "fs_psp_gu",
+            64,
+            &attrs_64,
+            wgpu::PrimitiveTopology::TriangleList,
+        );
+        let pipeline_psp_strip = Self::create_3d_pipeline(
+            &device,
+            &pl_psp,
+            &mod_psp,
+            "vs_psp_gu",
+            "fs_psp_gu",
+            64,
+            &attrs_64,
+            wgpu::PrimitiveTopology::TriangleStrip,
+        );
+        let psp_u0 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-psp-u0"),
+            size: 128,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bgl_psx = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wmul-psx-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl_psx = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wmul-psx-pl"),
+            bind_group_layouts: &[Some(&bgl_psx)],
+            immediate_size: 0,
+        });
+        let mod_psx = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wmul-psx-3d"),
+            source: wgpu::ShaderSource::Wgsl(PSX_3D_WGSL.into()),
+        });
+        let pipeline_psx_list = Self::create_3d_pipeline(
+            &device,
+            &pl_psx,
+            &mod_psx,
+            "vs_psx_3d",
+            "fs_psx_3d",
+            48,
+            &attrs_48,
+            wgpu::PrimitiveTopology::TriangleList,
+        );
+        let pipeline_psx_strip = Self::create_3d_pipeline(
+            &device,
+            &pl_psx,
+            &mod_psx,
+            "vs_psx_3d",
+            "fs_psx_3d",
+            48,
+            &attrs_48,
+            wgpu::PrimitiveTopology::TriangleStrip,
+        );
+        let psx_u0 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-psx-u0"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Some((
+            Self {
+                device,
+                queue,
+                bgl_2d,
+                pipeline_layout_2d,
+                builtin_pipeline_2d,
+                custom_pipeline_2d: None,
+                uniform_buf_2d,
+                sampler_nearest,
+                sampler_linear,
+                src_tex_2d: None,
+                dst_tex_2d: None,
+                staging_buf: None,
+                bgl_nds,
+                pipeline_nds_list,
+                pipeline_nds_strip,
+                nds_u0,
+                nds_u1,
+                bgl_psp,
+                pipeline_psp_list,
+                pipeline_psp_strip,
+                psp_u0,
+                bgl_psx,
+                pipeline_psx_list,
+                pipeline_psx_strip,
+                psx_u0,
+                _default_white_tex: default_white_tex,
+                default_white_view,
+                tex_cache_3d: HashMap::new(),
+                tex_cache_lru: VecDeque::new(),
+                target_3d: None,
+                rtt_textures: [None, None, None, None],
+            },
+            backend_kind,
+            info.name,
+        ))
+    }
+
+    fn create_2d_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wmul-2d-pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_3d_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        vs_entry: &str,
+        fs_entry: &str,
+        stride: u64,
+        attributes: &[wgpu::VertexAttribute],
+        topology: wgpu::PrimitiveTopology,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(fs_entry),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some(vs_entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: stride,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some(fs_entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    fn ensure_staging_buffer(&mut self, needed_bytes: u64) -> &wgpu::Buffer {
+        let realloc = self
+            .staging_buf
+            .as_ref()
+            .is_none_or(|(cap, _)| *cap < needed_bytes);
+        if realloc {
+            let cap = needed_bytes.next_power_of_two().max(4096);
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wmul-readback-staging"),
+                size: cap,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.staging_buf = Some((cap, buf));
+        }
+        &self.staging_buf.as_ref().expect("staging allocated").1
+    }
+
+    fn readback_texture(&mut self, texture: &wgpu::Texture, width: u16, height: u16) -> Result<Vec<u8>, BridgeError> {
+        let w = width as u32;
+        let h = height as u32;
+        let padded_bpr = align_copy_bytes_per_row(w);
+        let unpadded_bpr = (w * 4) as usize;
+        let total_bytes = padded_bpr as u64 * h as u64;
+
+        // Allocate staging buffer before encoding so borrow scopes stay clean.
+        let _ = self.ensure_staging_buffer(total_bytes);
+        let staging = &self.staging_buf.as_ref().expect("staging").1;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wmul-readback-enc"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..total_bytes);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|e| BridgeError::Renderer(format!("GPU map_async channel error: {e}")))?
+            .map_err(|e| BridgeError::Renderer(format!("GPU map_async error: {e:?}")))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| BridgeError::Renderer(format!("GPU get_mapped_range error: {e:?}")))?;
+        let mut out = vec![0u8; unpadded_bpr * height as usize];
+        for row in 0..height as usize {
+            let src_start = row * padded_bpr as usize;
+            let dst_start = row * unpadded_bpr;
+            out[dst_start..dst_start + unpadded_bpr]
+                .copy_from_slice(&mapped[src_start..src_start + unpadded_bpr]);
+        }
+        drop(mapped);
+        staging.unmap();
+        Ok(out)
+    }
+
+    fn try_compile_custom_2d(&mut self, full_wgsl: &str) -> Result<wgpu::RenderPipeline, String> {
+        let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("wmul-custom-2d"),
+                source: wgpu::ShaderSource::Wgsl(full_wgsl.into()),
+            });
+        let pipeline = Self::create_2d_pipeline(&self.device, &self.pipeline_layout_2d, &module);
+        if let Some(err) = pollster::block_on(guard.pop()) {
+            return Err(format!("{err}"));
+        }
+        Ok(pipeline)
+    }
+
+    fn upload_3d_texture(&mut self, hash: u64, width: u16, height: u16, rgba: &[u8]) {
+        if width == 0 || height == 0 || rgba.len() < width as usize * height as usize * 4 {
+            return;
+        }
+        if self.tex_cache_3d.contains_key(&hash) {
+            return;
+        }
+        if self.tex_cache_3d.len() >= MAX_TEXTURE_CACHE_ENTRIES {
+            if let Some(oldest) = self.tex_cache_lru.pop_front() {
+                self.tex_cache_3d.remove(&oldest);
+            }
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wmul-3d-tex"),
+            size: wgpu::Extent3d {
+                width: width as u32,
+                height: height as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba[..width as usize * height as usize * 4],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width as u32 * 4),
+                rows_per_image: Some(height as u32),
+            },
+            wgpu::Extent3d {
+                width: width as u32,
+                height: height as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.tex_cache_3d.insert(
+            hash,
+            CachedTexture3d {
+                _texture: tex,
+                view,
+            },
+        );
+        self.tex_cache_lru.push_back(hash);
+    }
+
+    fn ensure_3d_target(&mut self, width: u16, height: u16) {
+        let need_new = self
+            .target_3d
+            .as_ref()
+            .is_none_or(|(w, h, ..)| *w != width || *h != height);
+        if need_new {
+            let color = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wmul-3d-color-target"),
+                size: wgpu::Extent3d {
+                    width: width as u32,
+                    height: height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wmul-3d-depth-target"),
+                size: wgpu::Extent3d {
+                    width: width as u32,
+                    height: height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth24Plus,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+            self.target_3d = Some((width, height, color, color_view, depth, depth_view));
+        }
+    }
+}
+
+/// Unified host `wgpu` renderer (Metal / Vulkan / DX12) with deterministic CPU software fallback.
+pub struct HostWgpuRenderer {
+    gpu: Option<WgpuGpuState>,
+    backend_kind: GpuBackendKind,
+    adapter_name: String,
+    active_builtin: BuiltInPostShader,
+    active_params: [f32; 4],
+    active_shader_name: String,
+    using_custom_shader: bool,
+    lcd_gamma: bool,
+    rgb565_scratch: Vec<u8>,
+    virtual_rtt_rgba: [Vec<u8>; VIRTUAL_RTT_SLOTS],
+}
+
+impl Default for HostWgpuRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostWgpuRenderer {
+    /// Initializes a headless host `wgpu` device (Metal / Vulkan / DX12), falling back cleanly
+    /// to deterministic software rendering if no compatible GPU adapter is present.
+    pub fn new() -> Self {
+        let (gpu, backend_kind, adapter_name) = match WgpuGpuState::try_init() {
+            Some((state, kind, name)) => (Some(state), kind, name),
+            None => (
+                None,
+                GpuBackendKind::SoftwareFallback,
+                String::from("software-fallback"),
+            ),
+        };
+        Self {
+            gpu,
+            backend_kind,
+            adapter_name,
+            active_builtin: BuiltInPostShader::NearestInteger,
+            active_params: BuiltInPostShader::NearestInteger.default_params(),
+            active_shader_name: BuiltInPostShader::NearestInteger
+                .display_name()
+                .to_string(),
+            using_custom_shader: false,
+            lcd_gamma: false,
+            rgb565_scratch: Vec::new(),
+            virtual_rtt_rgba: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+
+    /// Creates a renderer explicitly using deterministic CPU software fallback (useful for tests).
+    pub fn new_software_fallback() -> Self {
+        Self {
+            gpu: None,
+            backend_kind: GpuBackendKind::SoftwareFallback,
+            adapter_name: String::from("software-fallback"),
+            active_builtin: BuiltInPostShader::NearestInteger,
+            active_params: BuiltInPostShader::NearestInteger.default_params(),
+            active_shader_name: BuiltInPostShader::NearestInteger
+                .display_name()
+                .to_string(),
+            using_custom_shader: false,
+            lcd_gamma: false,
+            rgb565_scratch: Vec::new(),
+            virtual_rtt_rgba: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+
+    #[inline]
+    pub fn backend_kind(&self) -> GpuBackendKind {
+        self.backend_kind
+    }
+
+    #[inline]
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    #[inline]
+    pub fn active_shader_name(&self) -> &str {
+        &self.active_shader_name
+    }
+
+    pub fn set_lcd_gamma(&mut self, enabled: bool) {
+        self.lcd_gamma = enabled;
+    }
+
+    pub fn set_built_in_shader(
+        &mut self,
+        shader: BuiltInPostShader,
+        params: Option<[f32; 4]>,
+    ) -> ShaderApplyResult {
+        self.active_builtin = shader;
+        self.active_params = params.unwrap_or_else(|| shader.default_params());
+        self.active_shader_name = shader.display_name().to_string();
+        self.using_custom_shader = false;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.custom_pipeline_2d = None;
+        }
+        ShaderApplyResult {
+            ok: true,
+            active_shader_name: self.active_shader_name.clone(),
+            fell_back_to_nearest: false,
+            warning: None,
+        }
+    }
+
+    /// Parses, validates, and compiles a single-pass `.wshader.json` custom WGSL shader.
+    /// Automatically falls back to `Nearest Integer` on ANY parse or WGSL validation error.
+    pub fn set_custom_shader_json(&mut self, json_text: &str) -> ShaderApplyResult {
+        let preset = match parse_custom_shader_json(json_text) {
+            Ok(p) => p,
+            Err(err) => return self.fallback_to_nearest(err.to_string()),
+        };
+
+        let Some(wgsl_raw) = preset.wgsl.as_deref() else {
+            return self.fallback_to_nearest(String::from(
+                "host wgpu renderer requires a 'wgsl' shader field in .wshader.json",
+            ));
+        };
+
+        let full_wgsl = build_custom_wgsl_source(wgsl_raw);
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            match gpu.try_compile_custom_2d(&full_wgsl) {
+                Ok(pipeline) => {
+                    gpu.custom_pipeline_2d = Some(pipeline);
+                    self.active_params = preset.params;
+                    self.active_shader_name = preset.name;
+                    self.using_custom_shader = true;
+                    ShaderApplyResult {
+                        ok: true,
+                        active_shader_name: self.active_shader_name.clone(),
+                        fell_back_to_nearest: false,
+                        warning: None,
+                    }
+                }
+                Err(val_err) => self.fallback_to_nearest(format!(
+                    "WGSL validation failed; fell back to Nearest Integer: {val_err}"
+                )),
+            }
+        } else {
+            // Software fallback WGSL validation check.
+            if let Err(reason) = validate_wgsl_fallback(&full_wgsl) {
+                return self.fallback_to_nearest(format!(
+                    "WGSL validation failed; fell back to Nearest Integer: {reason}"
+                ));
+            }
+            self.active_params = preset.params;
+            self.active_shader_name = preset.name;
+            self.using_custom_shader = true;
+            ShaderApplyResult {
+                ok: true,
+                active_shader_name: self.active_shader_name.clone(),
+                fell_back_to_nearest: false,
+                warning: None,
+            }
+        }
+    }
+
+    fn fallback_to_nearest(&mut self, warning: String) -> ShaderApplyResult {
+        self.active_builtin = BuiltInPostShader::NearestInteger;
+        self.active_params = BuiltInPostShader::NearestInteger.default_params();
+        self.active_shader_name = BuiltInPostShader::NearestInteger
+            .display_name()
+            .to_string();
+        self.using_custom_shader = false;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.custom_pipeline_2d = None;
+        }
+        ShaderApplyResult {
+            ok: false,
+            active_shader_name: self.active_shader_name.clone(),
+            fell_back_to_nearest: true,
+            warning: Some(warning),
+        }
+    }
+
+    /// Renders a 2D emulated surface through the active WGSL post shader on host `wgpu`
+    /// (or deterministic software fallback) and returns RGBA8888 output pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_2d(
+        &mut self,
+        src_width: u16,
+        src_height: u16,
+        src_format: PixelFormat,
+        src_pixels: &[u8],
+        out_width: u16,
+        out_height: u16,
+        frame_index: u32,
+    ) -> Result<Render2dResult, BridgeError> {
+        let start = Instant::now();
+        if src_width == 0 || src_height == 0 || out_width == 0 || out_height == 0 {
+            return Err(BridgeError::Renderer(String::from(
+                "render_2d dimensions must be non-zero",
+            )));
+        }
+        let expected_src = src_width as usize * src_height as usize * src_format.bytes_per_pixel();
+        if src_pixels.len() < expected_src {
+            return Err(BridgeError::Renderer(format!(
+                "render_2d source buffer too small: {} < {expected_src}",
+                src_pixels.len()
+            )));
+        }
+
+        // Convert RGB565 -> RGBA8888 if needed.
+        let src_rgba: &[u8] = match src_format {
+            PixelFormat::Rgba8888 => &src_pixels[..expected_src],
+            PixelFormat::Rgb565 => {
+                let px_count = src_width as usize * src_height as usize;
+                self.rgb565_scratch.resize(px_count * 4, 0xFF);
+                for i in 0..px_count {
+                    let lo = src_pixels[i * 2] as u16;
+                    let hi = src_pixels[i * 2 + 1] as u16;
+                    let rgb = lo | (hi << 8);
+                    let r5 = ((rgb >> 11) & 0x1F) as u8;
+                    let g6 = ((rgb >> 5) & 0x3F) as u8;
+                    let b5 = (rgb & 0x1F) as u8;
+                    let off = i * 4;
+                    self.rgb565_scratch[off] = (r5 << 3) | (r5 >> 2);
+                    self.rgb565_scratch[off + 1] = (g6 << 2) | (g6 >> 4);
+                    self.rgb565_scratch[off + 2] = (b5 << 3) | (b5 >> 2);
+                    self.rgb565_scratch[off + 3] = 0xFF;
+                }
+                &self.rgb565_scratch
+            }
+        };
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            // Reallocate source texture if dimensions changed.
+            let need_src = gpu
+                .src_tex_2d
+                .as_ref()
+                .is_none_or(|(w, h, ..)| *w != src_width || *h != src_height);
+            if need_src {
+                let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("wmul-2d-src"),
+                    size: wgpu::Extent3d {
+                        width: src_width as u32,
+                        height: src_height as u32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                gpu.src_tex_2d = Some((src_width, src_height, tex, view));
+            }
+            let (_, _, ref src_tex, ref src_view) = *gpu.src_tex_2d.as_ref().expect("src_tex");
+
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: src_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                src_rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(src_width as u32 * 4),
+                    rows_per_image: Some(src_height as u32),
+                },
+                wgpu::Extent3d {
+                    width: src_width as u32,
+                    height: src_height as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            // Reallocate destination render target if output dimensions changed.
+            let need_dst = gpu
+                .dst_tex_2d
+                .as_ref()
+                .is_none_or(|(w, h, ..)| *w != out_width || *h != out_height);
+            if need_dst {
+                let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("wmul-2d-dst"),
+                    size: wgpu::Extent3d {
+                        width: out_width as u32,
+                        height: out_height as u32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                gpu.dst_tex_2d = Some((out_width, out_height, tex, view));
+            }
+
+            let uniforms = WmulUniforms {
+                u_resolution: [out_width as f32, out_height as f32],
+                u_source_size: [src_width as f32, src_height as f32],
+                u_params: self.active_params,
+                u_uv_rect: [0.0, 0.0, 1.0, 1.0],
+                u_frame: frame_index,
+                u_mode: self.active_builtin as u32,
+                u_lcd_gamma: u32::from(self.lcd_gamma),
+                _pad: 0,
+            };
+            gpu.queue
+                .write_buffer(&gpu.uniform_buf_2d, 0, bytemuck::bytes_of(&uniforms));
+
+            let sampler = match self.active_builtin {
+                BuiltInPostShader::NearestInteger | BuiltInPostShader::LcdDotGrid
+                    if !self.using_custom_shader =>
+                {
+                    &gpu.sampler_nearest
+                }
+                _ => &gpu.sampler_linear,
+            };
+
+            let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wmul-2d-bg"),
+                layout: &gpu.bgl_2d,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gpu.uniform_buf_2d.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                ],
+            });
+
+            let dst_view = &gpu.dst_tex_2d.as_ref().expect("dst").3;
+            let pipeline = if self.using_custom_shader {
+                gpu.custom_pipeline_2d
+                    .as_ref()
+                    .unwrap_or(&gpu.builtin_pipeline_2d)
+            } else {
+                &gpu.builtin_pipeline_2d
+            };
+
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wmul-2d-enc"),
+                });
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("wmul-2d-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(pipeline);
+                rpass.set_bind_group(0, &bind_group, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+            gpu.queue.submit(Some(encoder.finish()));
+
+            // Readback rendered RGBA8888 target into CPU Vec<u8> for adaptive video encoder.
+            let dst_tex_clone = gpu.dst_tex_2d.as_ref().expect("dst").2.clone();
+            let rgba = gpu.readback_texture(&dst_tex_clone, out_width, out_height)?;
+            return Ok(Render2dResult {
+                width: out_width,
+                height: out_height,
+                rgba,
+                gpu_ms: start.elapsed().as_secs_f32() * 1000.0,
+                backend: self.backend_kind,
+            });
+        }
+
+        // Deterministic software fallback (nearest/scanline scaling) when no GPU adapter exists.
+        let rgba = software_render_2d(
+            src_width,
+            src_height,
+            src_rgba,
+            out_width,
+            out_height,
+            self.active_builtin,
+            self.active_params,
+        );
+        Ok(Render2dResult {
+            width: out_width,
+            height: out_height,
+            rgba,
+            gpu_ms: start.elapsed().as_secs_f32() * 1000.0,
+            backend: GpuBackendKind::SoftwareFallback,
+        })
+    }
+
+    /// Executes a binary `WGP1` 3D command stream (`ShaderPipelineId` `0..=3`, `1×–4×` scaling,
+    /// texture cache, and Virtual RTTs) on the host GPU (or software fallback).
+    pub fn execute_wgp1(
+        &mut self,
+        cmd_bytes: &[u8],
+        internal_scale: u8,
+    ) -> Result<Render3dResult, BridgeError> {
+        let start = Instant::now();
+        let scale = internal_scale.clamp(1, 4);
+
+        if cmd_bytes.len() < 12 || cmd_bytes[0..4] != GPU_COMMAND_STREAM_MAGIC {
+            return Err(BridgeError::Renderer(String::from(
+                "invalid WGP1 command stream magic",
+            )));
+        }
+        let ver = u16::from_le_bytes([cmd_bytes[4], cmd_bytes[5]]);
+        if ver != GPU_COMMAND_STREAM_VERSION {
+            return Err(BridgeError::Renderer(format!(
+                "unsupported WGP1 version {ver}"
+            )));
+        }
+
+        // First scan pipeline ID to pick canonical base resolution.
+        let mut detected_pipeline = ShaderPipelineId::Nds3d;
+        for cmd in GpuCommandIter::new(cmd_bytes) {
+            if cmd.opcode == GpuCommandOpcode::BindPipeline && cmd.payload.len() >= 2 {
+                let raw = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]);
+                if let Some(id) = ShaderPipelineId::from_u16(raw) {
+                    detected_pipeline = id;
+                    break;
+                }
+            }
+        }
+        let (base_w, base_h) = match detected_pipeline {
+            ShaderPipelineId::Present2D => (256u16, 240u16),
+            ShaderPipelineId::Nds3d => (256u16, 192u16),
+            ShaderPipelineId::PspGu => (480u16, 272u16),
+            ShaderPipelineId::Psx3d => (320u16, 240u16),
+        };
+        let target_w = base_w.saturating_mul(scale as u16);
+        let target_h = base_h.saturating_mul(scale as u16);
+
+        let mut metrics = Gpu3dMetrics {
+            backend: self.backend_kind,
+            internal_scale: scale,
+            target_width: target_w,
+            target_height: target_h,
+            ..Default::default()
+        };
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.ensure_3d_target(target_w, target_h);
+
+            // Track state across commands.
+            let mut active_pipeline = detected_pipeline;
+            let mut bound_tex_hash: Option<u64> = None;
+            let mut bound_rtt_slot: Option<usize> = None;
+            let mut cur_vertices: Vec<u8> = Vec::new();
+            let mut cur_indices: Vec<u8> = Vec::new();
+            let mut cur_index_format = wgpu::IndexFormat::Uint16;
+            let mut cur_viewport: Option<[f32; 6]> = None;
+            let mut cur_scissor: Option<[u32; 4]> = None;
+            let mut clear_color = wgpu::Color::BLACK;
+            let mut clear_depth = 1.0f32;
+            let mut clear_flags = 3u32;
+            let mut in_pass = false;
+            let mut draws_in_pass: Vec<RecordedDraw> = Vec::new();
+            let mut first_pass_submitted = false;
+
+            for cmd in GpuCommandIter::new(cmd_bytes) {
+                metrics.command_count += 1;
+                match cmd.opcode {
+                    GpuCommandOpcode::Nop => {}
+                    GpuCommandOpcode::BeginPass => {
+                        if cmd.payload.len() >= 16 {
+                            clear_flags = u32::from_le_bytes(
+                                cmd.payload[4..8].try_into().unwrap_or([0; 4]),
+                            );
+                            let clear_rgba = u32::from_le_bytes(
+                                cmd.payload[8..12].try_into().unwrap_or([0; 4]),
+                            );
+                            clear_color = unpack_rgba32_to_color(clear_rgba);
+                            clear_depth = f32::from_bits(u32::from_le_bytes(
+                                cmd.payload[12..16].try_into().unwrap_or([0; 4]),
+                            ))
+                            .clamp(0.0, 1.0);
+                        }
+                        in_pass = true;
+                        draws_in_pass.clear();
+                        metrics.pass_count += 1;
+                    }
+                    GpuCommandOpcode::EndPass => {
+                        if in_pass {
+                            submit_wgp1_pass(
+                                gpu,
+                                target_w,
+                                target_h,
+                                !first_pass_submitted || (clear_flags & 1) != 0,
+                                clear_color,
+                                !first_pass_submitted || (clear_flags & 2) != 0,
+                                clear_depth,
+                                &draws_in_pass,
+                            );
+                            first_pass_submitted = true;
+                            draws_in_pass.clear();
+                            in_pass = false;
+                        }
+                    }
+                    GpuCommandOpcode::BindPipeline => {
+                        if cmd.payload.len() >= 2 {
+                            let raw = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]);
+                            if let Some(id) = ShaderPipelineId::from_u16(raw) {
+                                active_pipeline = id;
+                            }
+                        }
+                    }
+                    GpuCommandOpcode::SetViewport => {
+                        if cmd.payload.len() >= 24 {
+                            let read_f32 = |off: usize| {
+                                f32::from_bits(u32::from_le_bytes([
+                                    cmd.payload[off],
+                                    cmd.payload[off + 1],
+                                    cmd.payload[off + 2],
+                                    cmd.payload[off + 3],
+                                ]))
+                            };
+                            let sx = scale as f32;
+                            cur_viewport = Some([
+                                read_f32(0) * sx,
+                                read_f32(4) * sx,
+                                (read_f32(8) * sx).max(1.0),
+                                (read_f32(12) * sx).max(1.0),
+                                read_f32(16).clamp(0.0, 1.0),
+                                read_f32(20).clamp(0.0, 1.0),
+                            ]);
+                        }
+                    }
+                    GpuCommandOpcode::SetScissor => {
+                        if cmd.payload.len() >= 8 {
+                            let sx = scale as u32;
+                            let x = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]) as u32 * sx;
+                            let y = u16::from_le_bytes([cmd.payload[2], cmd.payload[3]]) as u32 * sx;
+                            let w = u16::from_le_bytes([cmd.payload[4], cmd.payload[5]]) as u32 * sx;
+                            let h = u16::from_le_bytes([cmd.payload[6], cmd.payload[7]]) as u32 * sx;
+                            cur_scissor = Some([x, y, w, h]);
+                        }
+                    }
+                    GpuCommandOpcode::UploadTexture => {
+                        if cmd.payload.len() >= 20 {
+                            let hash = u64::from_le_bytes(
+                                cmd.payload[0..8].try_into().unwrap_or([0; 8]),
+                            );
+                            let tw = u16::from_le_bytes([cmd.payload[8], cmd.payload[9]]);
+                            let th = u16::from_le_bytes([cmd.payload[10], cmd.payload[11]]);
+                            let data_len = u32::from_le_bytes(
+                                cmd.payload[16..20].try_into().unwrap_or([0; 4]),
+                            ) as usize;
+                            let texels = &cmd.payload[20..cmd.payload.len().min(20 + data_len)];
+                            if gpu.tex_cache_3d.contains_key(&hash) {
+                                metrics.texture_cache_hits += 1;
+                            } else {
+                                gpu.upload_3d_texture(hash, tw, th, texels);
+                                metrics.textures_uploaded += 1;
+                            }
+                        }
+                    }
+                    GpuCommandOpcode::BindTexture => {
+                        if cmd.payload.len() >= 12 {
+                            let hash = u64::from_le_bytes(
+                                cmd.payload[4..12].try_into().unwrap_or([0; 8]),
+                            );
+                            bound_tex_hash = Some(hash);
+                            bound_rtt_slot = None;
+                            if gpu.tex_cache_3d.contains_key(&hash) {
+                                metrics.texture_cache_hits += 1;
+                            }
+                        }
+                    }
+                    GpuCommandOpcode::SetUniforms => {
+                        if cmd.payload.len() >= 8 {
+                            let slot = u32::from_le_bytes(
+                                cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                            );
+                            let data_len = u32::from_le_bytes(
+                                cmd.payload[4..8].try_into().unwrap_or([0; 4]),
+                            ) as usize;
+                            let data = &cmd.payload[8..cmd.payload.len().min(8 + data_len)];
+                            match (active_pipeline, slot) {
+                                (ShaderPipelineId::Nds3d, 0) if data.len() >= 64 => {
+                                    gpu.queue.write_buffer(&gpu.nds_u0, 0, &data[..64]);
+                                }
+                                (ShaderPipelineId::Nds3d, 1) if data.len() >= 640 => {
+                                    gpu.queue.write_buffer(&gpu.nds_u1, 0, &data[..640]);
+                                }
+                                (ShaderPipelineId::PspGu, 0) if data.len() >= 128 => {
+                                    gpu.queue.write_buffer(&gpu.psp_u0, 0, &data[..128]);
+                                }
+                                (ShaderPipelineId::Psx3d, 0) if data.len() >= 64 => {
+                                    gpu.queue.write_buffer(&gpu.psx_u0, 0, &data[..64]);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    GpuCommandOpcode::UploadVertices => {
+                        if cmd.payload.len() >= 8 {
+                            cur_vertices.clear();
+                            cur_vertices.extend_from_slice(&cmd.payload[8..]);
+                        }
+                    }
+                    GpuCommandOpcode::UploadIndices => {
+                        if cmd.payload.len() >= 8 {
+                            let fmt = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]);
+                            cur_index_format = if fmt == 1 {
+                                wgpu::IndexFormat::Uint32
+                            } else {
+                                wgpu::IndexFormat::Uint16
+                            };
+                            cur_indices.clear();
+                            cur_indices.extend_from_slice(&cmd.payload[8..]);
+                        }
+                    }
+                    GpuCommandOpcode::DrawArrays => {
+                        if cmd.payload.len() >= 12 && !cur_vertices.is_empty() {
+                            let topology = u32::from_le_bytes(
+                                cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                            );
+                            let first_vertex = u32::from_le_bytes(
+                                cmd.payload[4..8].try_into().unwrap_or([0; 4]),
+                            );
+                            let vertex_count = u32::from_le_bytes(
+                                cmd.payload[8..12].try_into().unwrap_or([0; 4]),
+                            );
+                            if vertex_count > 0 {
+                                draws_in_pass.push(RecordedDraw {
+                                    pipeline: active_pipeline,
+                                    is_strip: topology == 4,
+                                    tex_hash: bound_tex_hash,
+                                    rtt_slot: bound_rtt_slot,
+                                    vertices: cur_vertices.clone(),
+                                    indices: None,
+                                    index_format: cur_index_format,
+                                    first: first_vertex,
+                                    count: vertex_count,
+                                    base_vertex: 0,
+                                    viewport: cur_viewport,
+                                    scissor: cur_scissor,
+                                });
+                                metrics.draw_calls += 1;
+                            }
+                        }
+                    }
+                    GpuCommandOpcode::DrawIndexed => {
+                        if cmd.payload.len() >= 16
+                            && !cur_vertices.is_empty()
+                            && !cur_indices.is_empty()
+                        {
+                            let topology = u32::from_le_bytes(
+                                cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                            );
+                            let index_count = u32::from_le_bytes(
+                                cmd.payload[4..8].try_into().unwrap_or([0; 4]),
+                            );
+                            let first_index = u32::from_le_bytes(
+                                cmd.payload[8..12].try_into().unwrap_or([0; 4]),
+                            );
+                            let base_vertex = i32::from_le_bytes(
+                                cmd.payload[12..16].try_into().unwrap_or([0; 4]),
+                            );
+                            if index_count > 0 {
+                                draws_in_pass.push(RecordedDraw {
+                                    pipeline: active_pipeline,
+                                    is_strip: topology == 4,
+                                    tex_hash: bound_tex_hash,
+                                    rtt_slot: bound_rtt_slot,
+                                    vertices: cur_vertices.clone(),
+                                    indices: Some(cur_indices.clone()),
+                                    index_format: cur_index_format,
+                                    first: first_index,
+                                    count: index_count,
+                                    base_vertex,
+                                    viewport: cur_viewport,
+                                    scissor: cur_scissor,
+                                });
+                                metrics.draw_calls += 1;
+                            }
+                        }
+                    }
+                    GpuCommandOpcode::BindVirtualRtt => {
+                        if cmd.payload.len() >= 8 {
+                            let rtt_id = u32::from_le_bytes(
+                                cmd.payload[4..8].try_into().unwrap_or([0; 4]),
+                            ) as usize;
+                            bound_rtt_slot = Some(rtt_id % VIRTUAL_RTT_SLOTS);
+                            bound_tex_hash = None;
+                            metrics.rtt_binds += 1;
+                        }
+                    }
+                    GpuCommandOpcode::CaptureVirtualRtt => {
+                        if cmd.payload.len() >= 4 {
+                            let rtt_id = (u32::from_le_bytes(
+                                cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                            ) as usize)
+                                % VIRTUAL_RTT_SLOTS;
+                            let need_rtt = gpu.rtt_textures[rtt_id]
+                                .as_ref()
+                                .is_none_or(|(w, h, ..)| *w != target_w || *h != target_h);
+                            if need_rtt {
+                                let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                                    label: Some("wmul-virtual-rtt"),
+                                    size: wgpu::Extent3d {
+                                        width: target_w as u32,
+                                        height: target_h as u32,
+                                        depth_or_array_layers: 1,
+                                    },
+                                    mip_level_count: 1,
+                                    sample_count: 1,
+                                    dimension: wgpu::TextureDimension::D2,
+                                    format: wgpu::TextureFormat::Rgba8Unorm,
+                                    usage: wgpu::TextureUsages::COPY_DST
+                                        | wgpu::TextureUsages::COPY_SRC
+                                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                                    view_formats: &[],
+                                });
+                                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                                gpu.rtt_textures[rtt_id] = Some((target_w, target_h, tex, view));
+                            }
+                            if let (Some((_, _, src, ..)), Some((_, _, dst, _))) =
+                                (&gpu.target_3d, &gpu.rtt_textures[rtt_id])
+                            {
+                                let mut enc = gpu.device.create_command_encoder(
+                                    &wgpu::CommandEncoderDescriptor {
+                                        label: Some("wmul-rtt-copy"),
+                                    },
+                                );
+                                enc.copy_texture_to_texture(
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: src,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: dst,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::Extent3d {
+                                        width: target_w as u32,
+                                        height: target_h as u32,
+                                        depth_or_array_layers: 1,
+                                    },
+                                );
+                                gpu.queue.submit(Some(enc.finish()));
+                                metrics.rtt_captures += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if in_pass {
+                submit_wgp1_pass(
+                    gpu,
+                    target_w,
+                    target_h,
+                    !first_pass_submitted || (clear_flags & 1) != 0,
+                    clear_color,
+                    !first_pass_submitted || (clear_flags & 2) != 0,
+                    clear_depth,
+                    &draws_in_pass,
+                );
+            }
+
+            let target_tex = gpu.target_3d.as_ref().expect("3d target").2.clone();
+            let rgba = gpu.readback_texture(&target_tex, target_w, target_h)?;
+            if metrics.rtt_captures > 0 {
+                self.virtual_rtt_rgba[0] = rgba.clone();
+            }
+            metrics.gpu_ms = start.elapsed().as_secs_f32() * 1000.0;
+            return Ok(Render3dResult {
+                width: target_w,
+                height: target_h,
+                rgba,
+                metrics,
+            });
+        }
+
+        // Software fallback WGP1 execution (clears target + rasterizes flat/vertex colors).
+        let mut rgba = vec![0u8; target_w as usize * target_h as usize * 4];
+        let mut cur_vertices: Vec<u8> = Vec::new();
+        let mut cur_stride = 48usize;
+        for cmd in GpuCommandIter::new(cmd_bytes) {
+            metrics.command_count += 1;
+            match cmd.opcode {
+                GpuCommandOpcode::BeginPass => {
+                    metrics.pass_count += 1;
+                    if cmd.payload.len() >= 12 {
+                        let clear_rgba =
+                            u32::from_le_bytes(cmd.payload[8..12].try_into().unwrap_or([0; 4]));
+                        let px = [
+                            (clear_rgba & 0xFF) as u8,
+                            ((clear_rgba >> 8) & 0xFF) as u8,
+                            ((clear_rgba >> 16) & 0xFF) as u8,
+                            ((clear_rgba >> 24) & 0xFF) as u8,
+                        ];
+                        for chunk in rgba.chunks_exact_mut(4) {
+                            chunk.copy_from_slice(&px);
+                        }
+                    }
+                }
+                GpuCommandOpcode::UploadVertices if cmd.payload.len() >= 8 => {
+                    cur_stride = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]).max(32) as usize;
+                    cur_vertices.clear();
+                    cur_vertices.extend_from_slice(&cmd.payload[8..]);
+                }
+                GpuCommandOpcode::DrawArrays if cmd.payload.len() >= 12 => {
+                    let first = u32::from_le_bytes(cmd.payload[4..8].try_into().unwrap_or([0; 4]))
+                        as usize;
+                    let count = u32::from_le_bytes(cmd.payload[8..12].try_into().unwrap_or([0; 4]))
+                        as usize;
+                    metrics.draw_calls += 1;
+                    software_rasterize_triangles(
+                        &mut rgba,
+                        target_w,
+                        target_h,
+                        &cur_vertices,
+                        cur_stride,
+                        first,
+                        count,
+                    );
+                }
+                GpuCommandOpcode::DrawIndexed => {
+                    metrics.draw_calls += 1;
+                }
+                GpuCommandOpcode::UploadTexture => {
+                    metrics.textures_uploaded += 1;
+                }
+                GpuCommandOpcode::BindVirtualRtt => {
+                    metrics.rtt_binds += 1;
+                }
+                GpuCommandOpcode::CaptureVirtualRtt => {
+                    metrics.rtt_captures += 1;
+                    if cmd.payload.len() >= 4 {
+                        let slot = (u32::from_le_bytes(
+                            cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                        ) as usize)
+                            % VIRTUAL_RTT_SLOTS;
+                        self.virtual_rtt_rgba[slot] = rgba.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        metrics.gpu_ms = start.elapsed().as_secs_f32() * 1000.0;
+        Ok(Render3dResult {
+            width: target_w,
+            height: target_h,
+            rgba,
+            metrics,
+        })
+    }
+
+    pub fn virtual_rtt_rgba(&self, rtt_id: u32) -> Option<&[u8]> {
+        self.virtual_rtt_rgba
+            .get((rtt_id as usize) % VIRTUAL_RTT_SLOTS)
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
+    }
+}
+
+struct RecordedDraw {
+    pipeline: ShaderPipelineId,
+    is_strip: bool,
+    tex_hash: Option<u64>,
+    rtt_slot: Option<usize>,
+    vertices: Vec<u8>,
+    indices: Option<Vec<u8>>,
+    index_format: wgpu::IndexFormat,
+    first: u32,
+    count: u32,
+    base_vertex: i32,
+    viewport: Option<[f32; 6]>,
+    scissor: Option<[u32; 4]>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_wgp1_pass(
+    gpu: &WgpuGpuState,
+    target_w: u16,
+    target_h: u16,
+    clear_color_enabled: bool,
+    clear_color: wgpu::Color,
+    clear_depth_enabled: bool,
+    clear_depth: f32,
+    draws: &[RecordedDraw],
+) {
+    let Some((_, _, _, ref color_view, _, ref depth_view)) = gpu.target_3d else {
+        return;
+    };
+
+    // Pre-allocate per-draw buffers & bind groups so they outlive the render pass borrow.
+    struct PreparedDraw {
+        pipeline_kind: ShaderPipelineId,
+        is_strip: bool,
+        vb: wgpu::Buffer,
+        ib: Option<wgpu::Buffer>,
+        index_format: wgpu::IndexFormat,
+        bg: wgpu::BindGroup,
+        first: u32,
+        count: u32,
+        base_vertex: i32,
+        viewport: Option<[f32; 6]>,
+        scissor: Option<[u32; 4]>,
+    }
+
+    let mut prepared = Vec::with_capacity(draws.len());
+    for d in draws {
+        let min_stride = match d.pipeline {
+            ShaderPipelineId::PspGu => 64usize,
+            _ => 48usize,
+        };
+        if d.vertices.len() < min_stride {
+            continue;
+        }
+        let vb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-3d-vb"),
+            size: ((d.vertices.len() + 3) & !3) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&vb, 0, &d.vertices);
+
+        let ib = d.indices.as_ref().map(|idx_bytes| {
+            let padded_len = ((idx_bytes.len() + 3) & !3).max(4);
+            let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wmul-3d-ib"),
+                size: padded_len as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut tmp = idx_bytes.clone();
+            tmp.resize(padded_len, 0);
+            gpu.queue.write_buffer(&buf, 0, &tmp);
+            buf
+        });
+
+        let tex_view: &wgpu::TextureView = if let Some(slot) = d.rtt_slot {
+            gpu.rtt_textures
+                .get(slot)
+                .and_then(|opt| opt.as_ref())
+                .map(|(_, _, _, v)| v)
+                .unwrap_or(&gpu.default_white_view)
+        } else if let Some(hash) = d.tex_hash {
+            gpu.tex_cache_3d
+                .get(&hash)
+                .map(|c| &c.view)
+                .unwrap_or(&gpu.default_white_view)
+        } else {
+            &gpu.default_white_view
+        };
+
+        let bg = match d.pipeline {
+            ShaderPipelineId::Nds3d | ShaderPipelineId::Present2D => {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wmul-nds-bg"),
+                    layout: &gpu.bgl_nds,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: gpu.nds_u0.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: gpu.nds_u1.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&gpu.sampler_nearest),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(tex_view),
+                        },
+                    ],
+                })
+            }
+            ShaderPipelineId::PspGu => gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wmul-psp-bg"),
+                layout: &gpu.bgl_psp,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gpu.psp_u0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&gpu.sampler_linear),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(tex_view),
+                    },
+                ],
+            }),
+            ShaderPipelineId::Psx3d => gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wmul-psx-bg"),
+                layout: &gpu.bgl_psx,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gpu.psx_u0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&gpu.sampler_nearest),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(tex_view),
+                    },
+                ],
+            }),
+        };
+
+        prepared.push(PreparedDraw {
+            pipeline_kind: d.pipeline,
+            is_strip: d.is_strip,
+            vb,
+            ib,
+            index_format: d.index_format,
+            bg,
+            first: d.first,
+            count: d.count,
+            base_vertex: d.base_vertex,
+            viewport: d.viewport,
+            scissor: d.scissor,
+        });
+    }
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wmul-3d-enc"),
+        });
+    {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wmul-3d-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if clear_color_enabled {
+                        wgpu::LoadOp::Clear(clear_color)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: if clear_depth_enabled {
+                        wgpu::LoadOp::Clear(clear_depth)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        for pd in &prepared {
+            let pipeline = match (pd.pipeline_kind, pd.is_strip) {
+                (ShaderPipelineId::PspGu, false) => &gpu.pipeline_psp_list,
+                (ShaderPipelineId::PspGu, true) => &gpu.pipeline_psp_strip,
+                (ShaderPipelineId::Psx3d, false) => &gpu.pipeline_psx_list,
+                (ShaderPipelineId::Psx3d, true) => &gpu.pipeline_psx_strip,
+                (_, false) => &gpu.pipeline_nds_list,
+                (_, true) => &gpu.pipeline_nds_strip,
+            };
+            rpass.set_pipeline(pipeline);
+            rpass.set_bind_group(0, &pd.bg, &[]);
+            rpass.set_vertex_buffer(0, pd.vb.slice(..));
+            if let Some([x, y, w, h, zmin, zmax]) = pd.viewport {
+                let x = x.clamp(0.0, target_w as f32 - 1.0);
+                let y = y.clamp(0.0, target_h as f32 - 1.0);
+                let w = w.clamp(1.0, (target_w as f32 - x).max(1.0));
+                let h = h.clamp(1.0, (target_h as f32 - y).max(1.0));
+                rpass.set_viewport(x, y, w, h, zmin, zmax);
+            }
+            if let Some([sx, sy, sw, sh]) = pd.scissor {
+                let sx = sx.min(target_w as u32);
+                let sy = sy.min(target_h as u32);
+                let sw = sw.min((target_w as u32).saturating_sub(sx));
+                let sh = sh.min((target_h as u32).saturating_sub(sy));
+                if sw > 0 && sh > 0 {
+                    rpass.set_scissor_rect(sx, sy, sw, sh);
+                }
+            }
+            if let Some(ref ib) = pd.ib {
+                rpass.set_index_buffer(ib.slice(..), pd.index_format);
+                rpass.draw_indexed(pd.first..pd.first + pd.count, pd.base_vertex, 0..1);
+            } else {
+                rpass.draw(pd.first..pd.first + pd.count, 0..1);
+            }
+        }
+    }
+    gpu.queue.submit(Some(encoder.finish()));
+}
+
+fn validate_wgsl_fallback(src: &str) -> Result<(), &'static str> {
+    if !src.contains("@vertex") || !src.contains("@fragment") || !src.contains("fn fs_main") {
+        return Err("missing required @vertex / @fragment fn fs_main entry points");
+    }
+    if src.contains("!!!") || !src.contains("return ") {
+        return Err("invalid WGSL fragment body syntax");
+    }
+    let mut brace_depth = 0i32;
+    let mut paren_depth = 0i32;
+    for ch in src.chars() {
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return Err("unbalanced closing '}'");
+                }
+            }
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err("unbalanced closing ')'");
+                }
+            }
+            _ => {}
+        }
+    }
+    if brace_depth != 0 || paren_depth != 0 {
+        return Err("unbalanced delimiters in WGSL source");
+    }
+    // Verify the fragment function body contains only well-formed semicolon-terminated statements.
+    if let Some(fs_idx) = src.find("fn fs_main") {
+        let tail = &src[fs_idx..];
+        if let Some(open) = tail.find('{') {
+            if let Some(close) = tail[open + 1..].rfind('}') {
+                let body = tail[open + 1..open + 1 + close].trim();
+                if body.is_empty() || !body.ends_with(';') {
+                    return Err("fragment body statement must end with ';'");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn software_render_2d(
+    src_w: u16,
+    src_h: u16,
+    src_rgba: &[u8],
+    out_w: u16,
+    out_h: u16,
+    shader: BuiltInPostShader,
+    params: [f32; 4],
+) -> Vec<u8> {
+    if src_w == out_w && src_h == out_h && shader == BuiltInPostShader::NearestInteger {
+        return src_rgba.to_vec();
+    }
+    let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
+    let scan_strength = if shader == BuiltInPostShader::LightweightCrt {
+        params[1].clamp(0.0, 0.75)
+    } else {
+        0.0
+    };
+    for y in 0..out_h as usize {
+        let sy = (y * src_h as usize / out_h as usize).min(src_h as usize - 1);
+        let scan_mul = if scan_strength > 0.0 && (y & 1) == 1 {
+            1.0 - scan_strength * 0.5
+        } else {
+            1.0
+        };
+        for x in 0..out_w as usize {
+            let sx = (x * src_w as usize / out_w as usize).min(src_w as usize - 1);
+            let s_off = (sy * src_w as usize + sx) * 4;
+            let d_off = (y * out_w as usize + x) * 4;
+            out[d_off] = (src_rgba[s_off] as f32 * scan_mul).clamp(0.0, 255.0) as u8;
+            out[d_off + 1] = (src_rgba[s_off + 1] as f32 * scan_mul).clamp(0.0, 255.0) as u8;
+            out[d_off + 2] = (src_rgba[s_off + 2] as f32 * scan_mul).clamp(0.0, 255.0) as u8;
+            out[d_off + 3] = 255;
+        }
+    }
+    out
+}
+
+fn software_rasterize_triangles(
+    rgba: &mut [u8],
+    w: u16,
+    h: u16,
+    vertices: &[u8],
+    stride: usize,
+    first: usize,
+    count: usize,
+) {
+    let read_f32 = |base: usize| -> f32 {
+        f32::from_bits(u32::from_le_bytes([
+            vertices[base],
+            vertices[base + 1],
+            vertices[base + 2],
+            vertices[base + 3],
+        ]))
+    };
+
+    let tris = count / 3;
+    for t in 0..tris {
+        let base_idx = first + t * 3;
+        if (base_idx + 3) * stride > vertices.len() {
+            break;
+        }
+        let mut pts = [(0.0f32, 0.0f32); 3];
+        let mut color = [255u8; 4];
+        for (k, pt) in pts.iter_mut().enumerate() {
+            let off = (base_idx + k) * stride;
+            let cx = read_f32(off);
+            let cy = read_f32(off + 4);
+            let cw = read_f32(off + 12);
+            let inv_w = if cw.abs() < 1e-5 { 1.0 } else { 1.0 / cw };
+            let ndc_x = cx * inv_w;
+            let ndc_y = cy * inv_w;
+            *pt = (
+                (ndc_x * 0.5 + 0.5) * w as f32,
+                (0.5 - ndc_y * 0.5) * h as f32,
+            );
+            if k == 0 {
+                color[0] = (read_f32(off + 16).clamp(0.0, 1.0) * 255.0) as u8;
+                color[1] = (read_f32(off + 20).clamp(0.0, 1.0) * 255.0) as u8;
+                color[2] = (read_f32(off + 24).clamp(0.0, 1.0) * 255.0) as u8;
+                color[3] = (read_f32(off + 28).clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        }
+        let min_x = pts[0].0.min(pts[1].0).min(pts[2].0).floor().max(0.0) as usize;
+        let max_x = pts[0]
+            .0
+            .max(pts[1].0)
+            .max(pts[2].0)
+            .ceil()
+            .min(w as f32 - 1.0) as usize;
+        let min_y = pts[0].1.min(pts[1].1).min(pts[2].1).floor().max(0.0) as usize;
+        let max_y = pts[0]
+            .1
+            .max(pts[1].1)
+            .max(pts[2].1)
+            .ceil()
+            .min(h as f32 - 1.0) as usize;
+
+        let edge = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| {
+            (p.0 - a.0) * (b.1 - a.1) - (p.1 - a.1) * (b.0 - a.0)
+        };
+        let area = edge(pts[0], pts[1], pts[2]);
+        if area.abs() < 1e-4 {
+            continue;
+        }
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let p = (x as f32 + 0.5, y as f32 + 0.5);
+                let e0 = edge(pts[0], pts[1], p);
+                let e1 = edge(pts[1], pts[2], p);
+                let e2 = edge(pts[2], pts[0], p);
+                let inside = if area > 0.0 {
+                    e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0
+                } else {
+                    e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0
+                };
+                if inside {
+                    let off = (y * w as usize + x) * 4;
+                    rgba[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmulator_core_api::GpuCommandBuffer;
+
+    #[test]
+    fn host_wgpu_renderer_2d_shaders_and_invalid_custom_fallback() {
+        let mut renderer = HostWgpuRenderer::new();
+        eprintln!(
+            "[bridge-core] Detected host GPU backend: {:?} ({})",
+            renderer.backend_kind(),
+            renderer.adapter_name()
+        );
+
+        let w = 64u16;
+        let h = 48u16;
+        let mut src = vec![0u8; w as usize * h as usize * 4];
+        for px in src.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x20, 0x80, 0xE0, 0xFF]);
+        }
+
+        // Render with Nearest Integer
+        let out = renderer
+            .render_2d(w, h, PixelFormat::Rgba8888, &src, w, h, 1)
+            .unwrap();
+        assert_eq!(out.width, w);
+        assert_eq!(out.height, h);
+        assert_eq!(out.rgba.len(), src.len());
+        // Center pixel matches solid input closely.
+        let mid = ((h as usize / 2) * w as usize + (w as usize / 2)) * 4;
+        assert!((out.rgba[mid] as i16 - 0x20).abs() <= 2);
+        assert!((out.rgba[mid + 1] as i16 - 0x80).abs() <= 2);
+        assert!((out.rgba[mid + 2] as i16 - 0xE0).abs() <= 2);
+
+        // Render with Lightweight CRT and LCD Dot Grid
+        assert!(renderer
+            .set_built_in_shader(BuiltInPostShader::LightweightCrt, None)
+            .ok);
+        let crt = renderer
+            .render_2d(w, h, PixelFormat::Rgba8888, &src, w * 2, h * 2, 2)
+            .unwrap();
+        assert_eq!(crt.rgba.len(), (w * 2) as usize * (h * 2) as usize * 4);
+
+        assert!(renderer
+            .set_built_in_shader(BuiltInPostShader::LcdDotGrid, None)
+            .ok);
+        let lcd = renderer
+            .render_2d(w, h, PixelFormat::Rgba8888, &src, w, h, 3)
+            .unwrap();
+        assert_eq!(lcd.rgba.len(), src.len());
+
+        // Valid custom .wshader.json compiles cleanly.
+        let valid_custom = serde_json::json!({
+            "name": "Invert Test",
+            "version": 1,
+            "wgsl": "@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> { let c = textureSample(u_tex, u_sampler, in.uv).rgb; return vec4<f32>(vec3<f32>(1.0) - c, 1.0); }",
+            "params": [1.0, 0.0, 0.0, 0.0]
+        })
+        .to_string();
+        let ok_res = renderer.set_custom_shader_json(&valid_custom);
+        assert!(ok_res.ok, "valid custom shader failed: {:?}", ok_res.warning);
+        assert!(!ok_res.fell_back_to_nearest);
+        let inv = renderer
+            .render_2d(w, h, PixelFormat::Rgba8888, &src, w, h, 4)
+            .unwrap();
+        assert_eq!(inv.rgba.len(), src.len());
+
+        // Invalid custom .wshader.json MUST fall back cleanly to Nearest Integer.
+        let broken_custom = serde_json::json!({
+            "name": "Broken WGSL",
+            "version": 1,
+            "wgsl": "@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> { this is not valid wgsl !!! }"
+        })
+        .to_string();
+        let fail_res = renderer.set_custom_shader_json(&broken_custom);
+        assert!(!fail_res.ok);
+        assert!(fail_res.fell_back_to_nearest);
+        assert_eq!(renderer.active_shader_name(), "Nearest Integer");
+        let after_fallback = renderer
+            .render_2d(w, h, PixelFormat::Rgba8888, &src, w, h, 5)
+            .unwrap();
+        assert_eq!(after_fallback.rgba.len(), src.len());
+    }
+
+    #[test]
+    fn host_wgpu_renderer_executes_wgp1_3d_stream_and_rtt() {
+        let mut renderer = HostWgpuRenderer::new();
+        let mut cmd = GpuCommandBuffer::with_capacity(1024);
+
+        // Build a bright green fullscreen triangle using NDS 48-byte vertex layout.
+        let mut verts = Vec::new();
+        let push_v = |buf: &mut Vec<u8>, x: f32, y: f32| {
+            for f in [
+                x, y, 0.0, 1.0, // clip_pos
+                0.0, 1.0, 0.25, 1.0, // color (bright green)
+                0.0, 0.0, // uv
+                0.0, 100.0, // attr (untextured, modulate)
+            ] {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+        };
+        push_v(&mut verts, -1.0, -1.0);
+        push_v(&mut verts, 3.0, -1.0);
+        push_v(&mut verts, -1.0, 3.0);
+
+        let mut u0 = [0u8; 64];
+        u0[12..16].copy_from_slice(&1u32.to_le_bytes()); // internal_scale = 1
+        let u1 = [0u8; 640];
+
+        // Clear to dark red (0xFF000040 -> R=0x40, G=0, B=0, A=0xFF), draw green triangle.
+        cmd.push_begin_pass(0, 3, 0xFF00_0040, 1.0);
+        cmd.push_bind_pipeline(ShaderPipelineId::Nds3d, 0);
+        cmd.push_set_uniforms(0, &u0);
+        cmd.push_set_uniforms(1, &u1);
+        cmd.push_upload_vertices(48, 3, &verts);
+        cmd.push_draw_arrays(3, 0, 3);
+        cmd.push_end_pass();
+        cmd.push_capture_virtual_rtt(0, 0, 0, 256, 192);
+
+        let res = renderer.execute_wgp1(cmd.as_bytes(), 1).unwrap();
+        assert_eq!(res.width, 256);
+        assert_eq!(res.height, 192);
+        assert_eq!(res.metrics.pass_count, 1);
+        assert_eq!(res.metrics.draw_calls, 1);
+        assert_eq!(res.metrics.rtt_captures, 1);
+        assert!(renderer.virtual_rtt_rgba(0).is_some());
+
+        // Center pixel should be green from the rasterized triangle!
+        let mid = (96 * 256 + 128) * 4;
+        assert!(
+            res.rgba[mid + 1] > 200 && res.rgba[mid] < 20,
+            "expected green 3D triangle at center, got {:?}",
+            &res.rgba[mid..mid + 4]
+        );
+    }
+
+    #[test]
+    fn software_fallback_renderer_handles_2d_invalid_custom_and_wgp1_3d() {
+        let mut sw = HostWgpuRenderer::new_software_fallback();
+        assert_eq!(sw.backend_kind(), GpuBackendKind::SoftwareFallback);
+
+        let src = vec![0x40u8; 32 * 32 * 4];
+        let out = sw
+            .render_2d(32, 32, PixelFormat::Rgba8888, &src, 64, 64, 1)
+            .unwrap();
+        assert_eq!(out.backend, GpuBackendKind::SoftwareFallback);
+        assert_eq!(out.rgba.len(), 64 * 64 * 4);
+
+        let broken = r#"{"name":"Bad","version":1,"wgsl":"@fragment fn fs_main() { !!! }"}"#;
+        let res = sw.set_custom_shader_json(broken);
+        assert!(!res.ok);
+        assert!(res.fell_back_to_nearest);
+        assert_eq!(sw.active_shader_name(), "Nearest Integer");
+
+        let mut cmd = GpuCommandBuffer::with_capacity(256);
+        cmd.push_begin_pass(0, 3, 0xFF22_4488, 1.0);
+        cmd.push_bind_pipeline(ShaderPipelineId::Psx3d, 0);
+        cmd.push_end_pass();
+        cmd.push_capture_virtual_rtt(0, 0, 0, 320, 240);
+        let r3d = sw.execute_wgp1(cmd.as_bytes(), 1).unwrap();
+        assert_eq!(r3d.width, 320);
+        assert_eq!(r3d.height, 240);
+        assert_eq!(&r3d.rgba[0..4], &[0x88, 0x44, 0x22, 0xFF]);
+    }
+}

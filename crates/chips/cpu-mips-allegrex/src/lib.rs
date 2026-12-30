@@ -33,6 +33,8 @@ pub mod fpu;
 pub mod ir;
 pub mod math;
 pub mod mips;
+#[cfg(feature = "native-jit")]
+pub mod native_jit;
 pub mod vfpu;
 #[cfg(feature = "alloc")]
 pub mod wasm_jit;
@@ -46,6 +48,11 @@ pub use disasm::{disassemble, disassemble_at, disassemble_word, DisassembledInst
 pub use fpu::FpuState;
 pub use ir::{DecodedOp, ExecResult, OpKind, StoreSpan};
 pub use mips::{decode_mips, execute_op};
+#[cfg(feature = "native-jit")]
+pub use native_jit::{
+    lower_allegrex_block_to_ir, AllegrexNativeJitBackend, AllegrexNativeJitStats,
+    ALLEGREX_JIT_LAYOUT,
+};
 pub use vfpu::VfpuState;
 #[cfg(feature = "alloc")]
 pub use wasm_jit::{
@@ -96,6 +103,10 @@ pub type AllegrexCpu = CpuMips<DecodedBlockCache>;
 /// Type alias for Stage 2 PSP Allegrex CPU (`WasmJitBackend`).
 #[cfg(feature = "alloc")]
 pub type AllegrexJitCpu = CpuMips<WasmJitBackend<EmbeddedWasmRunner>>;
+
+/// Type alias for Stage 2B Native Cranelift JIT PSP Allegrex CPU (`AllegrexNativeJitBackend`).
+#[cfg(feature = "native-jit")]
+pub type AllegrexNativeJitCpu = CpuMips<AllegrexNativeJitBackend>;
 
 /// Action returned by [`BusMips::on_syscall`] / [`BusMips::on_break`] to steer
 /// CPU execution after an HLE kernel trap or hardware exception.
