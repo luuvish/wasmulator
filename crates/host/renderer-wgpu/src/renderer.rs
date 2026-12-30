@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Unified headless host `wgpu` renderer for all 14 emulated systems (Metal / Vulkan / DX12)
+//! Unified headless host `wgpu` renderer for all 15 emulated systems (Metal / Vulkan / DX12)
 //! with clean deterministic software fallback when no GPU adapter is available.
 //!
 //! Capabilities:
@@ -7,8 +7,8 @@
 //!   `LCD Dot Grid`, plus validated single-pass `.wshader.json` custom WGSL with automatic
 //!   fallback to `Nearest Integer` on validation error).
 //! - `WGP1` 3D command-stream execution (`ShaderPipelineId`: `Present2D=0`, `Nds3d=1`,
-//!   `PspGu=2`, `Psx3d=3`, `1×–4×` internal scaling, 64-bit texture hash cache, and
-//!   GPU→GPU Virtual RTT pool).
+//!   `PspGu=2`, `Psx3d=3`, `N64Rdp=4` HLE + `"RDP1"` Compute LLE + VI AA/divot/gamma,
+//!   `1×–4×` internal scaling, 64-bit texture hash cache, and GPU→GPU Virtual RTT pool).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc;
@@ -21,11 +21,31 @@ use wasmulator_core_api::{
     GPU_COMMAND_STREAM_VERSION,
 };
 
+use crate::n64_rdp::{
+    apply_n64_vi_post, count_rdp1_draw_calls, default_n64_slot0_bytes,
+    detect_n64_display_dimensions, execute_n64_hle_software, execute_n64_rdp1_software,
+    n64_vi_mode_from_flags, probe_n64_stream, N64LleDispatchUniforms, SwTexture,
+    N64_PIPELINE_FLAG_COMPUTE_LLE, N64_RDP1_HEADER_BYTES, N64_RDP_COMPOSITE_WGSL,
+    N64_RDP_HLE_WGSL, N64_RDP_LLE_COMPUTE_WGSL, N64_RDP_TMEM_BYTES, N64_RDP_UNIFORM_SLOT0_BYTES,
+    N64_RDP_VERTEX_STRIDE, N64_TEX_FLAG_BILINEAR, N64_TEX_FLAG_CLAMP_S, N64_TEX_FLAG_CLAMP_T,
+    N64_TEX_FLAG_MIRROR_S, N64_TEX_FLAG_MIRROR_T,
+};
 use crate::{GpuBackendKind, RendererError};
 
 const MAX_SHADER_SOURCE_CHARS: usize = 64 * 1024;
 const MAX_TEXTURE_CACHE_ENTRIES: usize = 256;
-const VIRTUAL_RTT_SLOTS: usize = 4;
+/// Supports 0-based NDS banks (`0..=3`) and 1-based PSP/PSX/N64 Virtual RTTs (`1..=8`) cleanly.
+const VIRTUAL_RTT_SLOTS: usize = 9;
+
+#[inline]
+fn resolve_virtual_rtt_slot(rtt_id: u32) -> usize {
+    let idx = rtt_id as usize;
+    if idx < VIRTUAL_RTT_SLOTS {
+        idx
+    } else {
+        idx % VIRTUAL_RTT_SLOTS
+    }
+}
 
 /// Built-in 2D post-processing shader IDs matching `apps/web/src/renderer/post-shaders.ts`.
 #[repr(u32)]
@@ -759,6 +779,7 @@ fn unpack_rgba32_to_color(rgba: u32) -> wgpu::Color {
 struct CachedTexture3d {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+    flags: u16,
 }
 
 struct WgpuGpuState {
@@ -775,7 +796,7 @@ struct WgpuGpuState {
     src_tex_2d: Option<(u16, u16, wgpu::Texture, wgpu::TextureView)>,
     dst_tex_2d: Option<(u16, u16, wgpu::Texture, wgpu::TextureView)>,
     staging_buf: Option<(u64, wgpu::Buffer)>,
-    // 3D WGP1 resources (NDS / PSP / PSX)
+    // 3D WGP1 resources (NDS / PSP / PSX / N64 RDP)
     bgl_nds: wgpu::BindGroupLayout,
     pipeline_nds_list: wgpu::RenderPipeline,
     pipeline_nds_strip: wgpu::RenderPipeline,
@@ -789,6 +810,20 @@ struct WgpuGpuState {
     pipeline_psx_list: wgpu::RenderPipeline,
     pipeline_psx_strip: wgpu::RenderPipeline,
     psx_u0: wgpu::Buffer,
+    // Phase 14 N64 RDP HLE + Compute LLE + VI composite resources
+    bgl_n64_hle: wgpu::BindGroupLayout,
+    pipeline_n64_list: wgpu::RenderPipeline,
+    pipeline_n64_strip: wgpu::RenderPipeline,
+    n64_u0: wgpu::Buffer,
+    n64_samplers: HashMap<u16, wgpu::Sampler>,
+    bgl_n64_lle: wgpu::BindGroupLayout,
+    pipeline_n64_lle: wgpu::ComputePipeline,
+    n64_lle_cfg_buf: wgpu::Buffer,
+    n64_tmem_buf: wgpu::Buffer,
+    n64_rdp_stream_buf: (u64, wgpu::Buffer),
+    n64_lle_rdram: Option<(u16, u16, u32, wgpu::Buffer, wgpu::Buffer)>,
+    pipeline_n64_composite: wgpu::RenderPipeline,
+    n64_vi_out_tex: Option<(u16, u16, wgpu::Texture, wgpu::TextureView)>,
     _default_white_tex: wgpu::Texture,
     default_white_view: wgpu::TextureView,
     tex_cache_3d: HashMap<u64, CachedTexture3d>,
@@ -1208,6 +1243,179 @@ impl WgpuGpuState {
             mapped_at_creation: false,
         });
 
+        // Phase 14 N64 RDP HLE pipeline (`SHADER_N64_RDP`, 48-byte stride, 96-byte Slot 0)
+        let bgl_n64_hle = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wmul-n64-hle-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl_n64_hle = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wmul-n64-hle-pl"),
+            bind_group_layouts: &[Some(&bgl_n64_hle)],
+            immediate_size: 0,
+        });
+        let mod_n64_hle = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wmul-n64-rdp-hle"),
+            source: wgpu::ShaderSource::Wgsl(N64_RDP_HLE_WGSL.into()),
+        });
+        let pipeline_n64_list = Self::create_3d_pipeline(
+            &device,
+            &pl_n64_hle,
+            &mod_n64_hle,
+            "vs_n64_rdp",
+            "fs_n64_rdp",
+            N64_RDP_VERTEX_STRIDE,
+            &attrs_48,
+            wgpu::PrimitiveTopology::TriangleList,
+        );
+        let pipeline_n64_strip = Self::create_3d_pipeline(
+            &device,
+            &pl_n64_hle,
+            &mod_n64_hle,
+            "vs_n64_rdp",
+            "fs_n64_rdp",
+            N64_RDP_VERTEX_STRIDE,
+            &attrs_48,
+            wgpu::PrimitiveTopology::TriangleStrip,
+        );
+        let n64_u0 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-n64-u0"),
+            size: N64_RDP_UNIFORM_SLOT0_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&n64_u0, 0, &default_n64_slot0_bytes(1, 320, 240));
+
+        // Phase 14 N64 RDP Compute Parallel LLE pipeline (`"RDP1"` Slot 4 + 4 KiB TMEM Slot 5)
+        let bgl_n64_lle = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wmul-n64-lle-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl_n64_lle = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wmul-n64-lle-pl"),
+            bind_group_layouts: &[Some(&bgl_n64_lle)],
+            immediate_size: 0,
+        });
+        let mod_n64_lle = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wmul-n64-rdp-lle-compute"),
+            source: wgpu::ShaderSource::Wgsl(N64_RDP_LLE_COMPUTE_WGSL.into()),
+        });
+        let pipeline_n64_lle = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("wmul-n64-rdp-lle-compute-pl"),
+            layout: Some(&pl_n64_lle),
+            module: &mod_n64_lle,
+            entry_point: Some("cs_n64_rdp_lle"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let n64_lle_cfg_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-n64-lle-cfg"),
+            size: std::mem::size_of::<N64LleDispatchUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let n64_tmem_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-n64-tmem"),
+            size: N64_RDP_TMEM_BYTES as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let init_rdp_stream_cap = 65_536u64;
+        let n64_rdp_stream_buf = (
+            init_rdp_stream_cap,
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wmul-n64-rdp-stream"),
+                size: init_rdp_stream_cap,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        );
+
+        // Phase 14 N64 VI AA/divot/gamma composite pipeline (shares `pipeline_layout_2d`)
+        let mod_n64_comp = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wmul-n64-vi-composite"),
+            source: wgpu::ShaderSource::Wgsl(N64_RDP_COMPOSITE_WGSL.into()),
+        });
+        let pipeline_n64_composite =
+            Self::create_2d_pipeline(&device, &pipeline_layout_2d, &mod_n64_comp);
+
         Some((
             Self {
                 device,
@@ -1235,12 +1443,25 @@ impl WgpuGpuState {
                 pipeline_psx_list,
                 pipeline_psx_strip,
                 psx_u0,
+                bgl_n64_hle,
+                pipeline_n64_list,
+                pipeline_n64_strip,
+                n64_u0,
+                n64_samplers: HashMap::new(),
+                bgl_n64_lle,
+                pipeline_n64_lle,
+                n64_lle_cfg_buf,
+                n64_tmem_buf,
+                n64_rdp_stream_buf,
+                n64_lle_rdram: None,
+                pipeline_n64_composite,
+                n64_vi_out_tex: None,
                 _default_white_tex: default_white_tex,
                 default_white_view,
                 tex_cache_3d: HashMap::new(),
                 tex_cache_lru: VecDeque::new(),
                 target_3d: None,
-                rtt_textures: [None, None, None, None],
+                rtt_textures: std::array::from_fn(|_| None),
             },
             backend_kind,
             info.name,
@@ -1430,7 +1651,7 @@ impl WgpuGpuState {
         Ok(pipeline)
     }
 
-    fn upload_3d_texture(&mut self, hash: u64, width: u16, height: u16, rgba: &[u8]) {
+    fn upload_3d_texture(&mut self, hash: u64, width: u16, height: u16, flags: u16, rgba: &[u8]) {
         if width == 0 || height == 0 || rgba.len() < width as usize * height as usize * 4 {
             return;
         }
@@ -1481,9 +1702,209 @@ impl WgpuGpuState {
             CachedTexture3d {
                 _texture: tex,
                 view,
+                flags,
             },
         );
         self.tex_cache_lru.push_back(hash);
+    }
+
+    fn ensure_n64_sampler(&mut self, tex_flags: u16) {
+        let key = tex_flags & 0x3F;
+        if self.n64_samplers.contains_key(&key) {
+            return;
+        }
+        let f32_bits = key as u32;
+        let mode_u = if (f32_bits & N64_TEX_FLAG_CLAMP_S) != 0 {
+            wgpu::AddressMode::ClampToEdge
+        } else if (f32_bits & N64_TEX_FLAG_MIRROR_S) != 0 {
+            wgpu::AddressMode::MirrorRepeat
+        } else {
+            wgpu::AddressMode::Repeat
+        };
+        let mode_v = if (f32_bits & N64_TEX_FLAG_CLAMP_T) != 0 {
+            wgpu::AddressMode::ClampToEdge
+        } else if (f32_bits & N64_TEX_FLAG_MIRROR_T) != 0 {
+            wgpu::AddressMode::MirrorRepeat
+        } else {
+            wgpu::AddressMode::Repeat
+        };
+        let filter = if (f32_bits & N64_TEX_FLAG_BILINEAR) != 0 {
+            wgpu::FilterMode::Linear
+        } else {
+            wgpu::FilterMode::Nearest
+        };
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wmul-n64-sampler"),
+            address_mode_u: mode_u,
+            address_mode_v: mode_v,
+            mag_filter: filter,
+            min_filter: filter,
+            ..Default::default()
+        });
+        self.n64_samplers.insert(key, sampler);
+    }
+
+    fn ensure_rtt_texture(&mut self, slot: usize, width: u16, height: u16) {
+        let need_rtt = self.rtt_textures[slot]
+            .as_ref()
+            .is_none_or(|(w, h, ..)| *w != width || *h != height);
+        if need_rtt {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wmul-virtual-rtt"),
+                size: wgpu::Extent3d {
+                    width: width as u32,
+                    height: height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.rtt_textures[slot] = Some((width, height, tex, view));
+        }
+    }
+
+    fn ensure_n64_rdp_stream_buffer(&mut self, needed_bytes: u64) {
+        if needed_bytes <= self.n64_rdp_stream_buf.0 {
+            return;
+        }
+        let cap = needed_bytes.next_power_of_two().max(65_536);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-n64-rdp-stream"),
+            size: cap,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.n64_rdp_stream_buf = (cap, buf);
+    }
+
+    fn ensure_n64_lle_buffers(&mut self, width: u16, height: u16) {
+        let need_new = self
+            .n64_lle_rdram
+            .as_ref()
+            .is_none_or(|(w, h, ..)| *w != width || *h != height);
+        if need_new {
+            let bpr = align_copy_bytes_per_row(width as u32);
+            let row_stride_px = bpr / 4;
+            let total_bytes = (bpr as u64) * (height as u64);
+            let color_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wmul-n64-lle-rdram-color"),
+                size: total_bytes.max(256),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let z_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wmul-n64-lle-rdram-z"),
+                size: total_bytes.max(256),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.n64_lle_rdram = Some((width, height, row_stride_px, color_buf, z_buf));
+        }
+    }
+
+    fn apply_n64_vi_composite_wgpu(
+        &mut self,
+        width: u16,
+        height: u16,
+        vi_mode: u32,
+    ) -> Result<Vec<u8>, RendererError> {
+        let need_out = self
+            .n64_vi_out_tex
+            .as_ref()
+            .is_none_or(|(w, h, ..)| *w != width || *h != height);
+        if need_out {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wmul-n64-vi-out"),
+                size: wgpu::Extent3d {
+                    width: width as u32,
+                    height: height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.n64_vi_out_tex = Some((width, height, tex, view));
+        }
+
+        let uniforms = WmulUniforms {
+            u_resolution: [width as f32, height as f32],
+            u_source_size: [width as f32, height as f32],
+            u_params: [0.0; 4],
+            u_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            u_frame: 0,
+            u_mode: vi_mode,
+            u_lcd_gamma: 0,
+            _pad: 0,
+        };
+        self.queue
+            .write_buffer(&self.uniform_buf_2d, 0, bytemuck::bytes_of(&uniforms));
+
+        let src_view = &self.target_3d.as_ref().expect("3d target").3;
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wmul-n64-vi-bg"),
+            layout: &self.bgl_2d,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf_2d.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler_nearest),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+            ],
+        });
+
+        let out_view = &self.n64_vi_out_tex.as_ref().expect("n64 vi out").3;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wmul-n64-vi-enc"),
+            });
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wmul-n64-vi-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&self.pipeline_n64_composite);
+            rpass.set_bind_group(0, &bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        let out_tex = self.n64_vi_out_tex.as_ref().expect("n64 vi out").2.clone();
+        self.readback_texture(&out_tex, width, height)
     }
 
     fn ensure_3d_target(&mut self, width: u16, height: u16) {
@@ -1505,6 +1926,7 @@ impl WgpuGpuState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
@@ -1541,6 +1963,10 @@ pub struct HostWgpuRenderer {
     lcd_gamma: bool,
     rgb565_scratch: Vec<u8>,
     virtual_rtt_rgba: [Vec<u8>; VIRTUAL_RTT_SLOTS],
+    n64_tmem: [u8; N64_RDP_TMEM_BYTES],
+    sw_tex_cache: HashMap<u64, SwTexture>,
+    last_n64_compute_lle_dispatched: bool,
+    last_n64_pipeline_flags: u16,
 }
 
 impl Default for HostWgpuRenderer {
@@ -1573,7 +1999,11 @@ impl HostWgpuRenderer {
             using_custom_shader: false,
             lcd_gamma: false,
             rgb565_scratch: Vec::new(),
-            virtual_rtt_rgba: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            virtual_rtt_rgba: std::array::from_fn(|_| Vec::new()),
+            n64_tmem: [0u8; N64_RDP_TMEM_BYTES],
+            sw_tex_cache: HashMap::new(),
+            last_n64_compute_lle_dispatched: false,
+            last_n64_pipeline_flags: 0,
         }
     }
 
@@ -1591,13 +2021,30 @@ impl HostWgpuRenderer {
             using_custom_shader: false,
             lcd_gamma: false,
             rgb565_scratch: Vec::new(),
-            virtual_rtt_rgba: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            virtual_rtt_rgba: std::array::from_fn(|_| Vec::new()),
+            n64_tmem: [0u8; N64_RDP_TMEM_BYTES],
+            sw_tex_cache: HashMap::new(),
+            last_n64_compute_lle_dispatched: false,
+            last_n64_pipeline_flags: 0,
         }
     }
 
     #[inline]
     pub fn backend_kind(&self) -> GpuBackendKind {
         self.backend_kind
+    }
+
+    /// Returns `true` if the most recent `ShaderPipelineId::N64Rdp` frame executed via the
+    /// `"RDP1"` Compute LLE path (native `wgpu` compute shader or deterministic CPU LLE).
+    #[inline]
+    pub fn last_n64_compute_lle_dispatched(&self) -> bool {
+        self.last_n64_compute_lle_dispatched
+    }
+
+    /// Returns the `BindPipeline(ShaderPipelineId::N64Rdp, flags)` bitmask from the most recent N64 frame.
+    #[inline]
+    pub fn last_n64_pipeline_flags(&self) -> u16 {
+        self.last_n64_pipeline_flags
     }
 
     #[inline]
@@ -1934,8 +2381,9 @@ impl HostWgpuRenderer {
         })
     }
 
-    /// Executes a binary `WGP1` 3D command stream (`ShaderPipelineId` `0..=3`, `1×–4×` scaling,
-    /// texture cache, and Virtual RTTs) on the host GPU (or software fallback).
+    /// Executes a binary `WGP1` 3D command stream (`ShaderPipelineId` `0..=4`, `1×–4×` scaling,
+    /// texture cache, Virtual RTTs, and N64 RDP HLE + `"RDP1"` Compute LLE) on the host GPU
+    /// (or deterministic software fallback).
     pub fn execute_wgp1(
         &mut self,
         cmd_bytes: &[u8],
@@ -1967,11 +2415,16 @@ impl HostWgpuRenderer {
                 }
             }
         }
+        if detected_pipeline == ShaderPipelineId::N64Rdp {
+            return self.execute_wgp1_n64_rdp(cmd_bytes, scale, start);
+        }
+
         let (base_w, base_h) = match detected_pipeline {
             ShaderPipelineId::Present2D => (256u16, 240u16),
             ShaderPipelineId::Nds3d => (256u16, 192u16),
             ShaderPipelineId::PspGu => (480u16, 272u16),
             ShaderPipelineId::Psx3d => (320u16, 240u16),
+            ShaderPipelineId::N64Rdp => detect_n64_display_dimensions(cmd_bytes),
         };
         let target_w = base_w.saturating_mul(scale as u16);
         let target_h = base_h.saturating_mul(scale as u16);
@@ -2088,6 +2541,7 @@ impl HostWgpuRenderer {
                             );
                             let tw = u16::from_le_bytes([cmd.payload[8], cmd.payload[9]]);
                             let th = u16::from_le_bytes([cmd.payload[10], cmd.payload[11]]);
+                            let flags = u16::from_le_bytes([cmd.payload[14], cmd.payload[15]]);
                             let data_len = u32::from_le_bytes(
                                 cmd.payload[16..20].try_into().unwrap_or([0; 4]),
                             ) as usize;
@@ -2095,7 +2549,7 @@ impl HostWgpuRenderer {
                             if gpu.tex_cache_3d.contains_key(&hash) {
                                 metrics.texture_cache_hits += 1;
                             } else {
-                                gpu.upload_3d_texture(hash, tw, th, texels);
+                                gpu.upload_3d_texture(hash, tw, th, flags, texels);
                                 metrics.textures_uploaded += 1;
                             }
                         }
@@ -2133,6 +2587,15 @@ impl HostWgpuRenderer {
                                 }
                                 (ShaderPipelineId::Psx3d, 0) if data.len() >= 64 => {
                                     gpu.queue.write_buffer(&gpu.psx_u0, 0, &data[..64]);
+                                }
+                                (ShaderPipelineId::N64Rdp, 0)
+                                    if data.len() >= N64_RDP_UNIFORM_SLOT0_BYTES =>
+                                {
+                                    gpu.queue.write_buffer(
+                                        &gpu.n64_u0,
+                                        0,
+                                        &data[..N64_RDP_UNIFORM_SLOT0_BYTES],
+                                    );
                                 }
                                 _ => {}
                             }
@@ -2226,41 +2689,18 @@ impl HostWgpuRenderer {
                         if cmd.payload.len() >= 8 {
                             let rtt_id = u32::from_le_bytes(
                                 cmd.payload[4..8].try_into().unwrap_or([0; 4]),
-                            ) as usize;
-                            bound_rtt_slot = Some(rtt_id % VIRTUAL_RTT_SLOTS);
+                            );
+                            bound_rtt_slot = Some(resolve_virtual_rtt_slot(rtt_id));
                             bound_tex_hash = None;
                             metrics.rtt_binds += 1;
                         }
                     }
                     GpuCommandOpcode::CaptureVirtualRtt => {
                         if cmd.payload.len() >= 4 {
-                            let rtt_id = (u32::from_le_bytes(
+                            let rtt_id = resolve_virtual_rtt_slot(u32::from_le_bytes(
                                 cmd.payload[0..4].try_into().unwrap_or([0; 4]),
-                            ) as usize)
-                                % VIRTUAL_RTT_SLOTS;
-                            let need_rtt = gpu.rtt_textures[rtt_id]
-                                .as_ref()
-                                .is_none_or(|(w, h, ..)| *w != target_w || *h != target_h);
-                            if need_rtt {
-                                let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                                    label: Some("wmul-virtual-rtt"),
-                                    size: wgpu::Extent3d {
-                                        width: target_w as u32,
-                                        height: target_h as u32,
-                                        depth_or_array_layers: 1,
-                                    },
-                                    mip_level_count: 1,
-                                    sample_count: 1,
-                                    dimension: wgpu::TextureDimension::D2,
-                                    format: wgpu::TextureFormat::Rgba8Unorm,
-                                    usage: wgpu::TextureUsages::COPY_DST
-                                        | wgpu::TextureUsages::COPY_SRC
-                                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                                    view_formats: &[],
-                                });
-                                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                                gpu.rtt_textures[rtt_id] = Some((target_w, target_h, tex, view));
-                            }
+                            ));
+                            gpu.ensure_rtt_texture(rtt_id, target_w, target_h);
                             if let (Some((_, _, src, ..)), Some((_, _, dst, _))) =
                                 (&gpu.target_3d, &gpu.rtt_textures[rtt_id])
                             {
@@ -2379,10 +2819,9 @@ impl HostWgpuRenderer {
                 GpuCommandOpcode::CaptureVirtualRtt => {
                     metrics.rtt_captures += 1;
                     if cmd.payload.len() >= 4 {
-                        let slot = (u32::from_le_bytes(
+                        let slot = resolve_virtual_rtt_slot(u32::from_le_bytes(
                             cmd.payload[0..4].try_into().unwrap_or([0; 4]),
-                        ) as usize)
-                            % VIRTUAL_RTT_SLOTS;
+                        ));
                         self.virtual_rtt_rgba[slot] = rgba.clone();
                     }
                 }
@@ -2398,12 +2837,898 @@ impl HostWgpuRenderer {
         })
     }
 
+    /// Executes a locked Phase 14 `WGP1` `SHADER_N64_RDP` (`ShaderPipelineId::N64Rdp = 4`)
+    /// command stream using either:
+    /// 1. Native `wgpu` Compute LLE (`"RDP1"` Slot 4 + 4 KiB TMEM Slot 5) / deterministic CPU LLE
+    ///    when `BindPipeline(N64Rdp, flags)` bit 0 is set and Slot 4 carries a valid `"RDP1"` packet.
+    /// 2. Native `wgpu` HLE (`48` B vertices, `96` B Slot 0, `UploadTexture.flags`, Virtual RTTs) /
+    ///    deterministic CPU HLE otherwise.
+    ///
+    /// Both paths apply optional VI AA/divot (`bit 1`) and VI gamma (`bit 2`) filtering.
+    fn execute_wgp1_n64_rdp(
+        &mut self,
+        cmd_bytes: &[u8],
+        scale: u8,
+        start: Instant,
+    ) -> Result<Render3dResult, RendererError> {
+        let (base_w, base_h) = detect_n64_display_dimensions(cmd_bytes);
+        let target_w = base_w.saturating_mul(scale as u16);
+        let target_h = base_h.saturating_mul(scale as u16);
+
+        let probe = probe_n64_stream(cmd_bytes);
+        self.last_n64_pipeline_flags = probe.bind_flags;
+
+        if let Some(tmem) = probe.tmem_bytes {
+            self.n64_tmem.copy_from_slice(tmem);
+            if let Some(gpu) = self.gpu.as_ref() {
+                gpu.queue.write_buffer(&gpu.n64_tmem_buf, 0, tmem);
+            }
+        }
+
+        let vi_mode = n64_vi_mode_from_flags(probe.bind_flags);
+        let prefer_compute_lle = (probe.bind_flags & N64_PIPELINE_FLAG_COMPUTE_LLE) != 0;
+        let use_compute_lle = prefer_compute_lle && probe.rdp1_bytes.is_some();
+        self.last_n64_compute_lle_dispatched = use_compute_lle;
+
+        let mut metrics = Gpu3dMetrics {
+            backend: self.backend_kind,
+            internal_scale: scale,
+            target_width: target_w,
+            target_height: target_h,
+            ..Default::default()
+        };
+
+        // 1. Compute Parallel LLE ("RDP1" Slot 4 + 4 KiB TMEM Slot 5) Path
+        if let (true, Some(rdp1_bytes)) = (use_compute_lle, probe.rdp1_bytes) {
+            metrics.command_count = probe.total_commands;
+            metrics.pass_count = probe.total_passes.max(1);
+
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.ensure_3d_target(target_w, target_h);
+                gpu.ensure_n64_lle_buffers(target_w, target_h);
+
+                // Patch header flags bits 0..3 with active supersampling scale.
+                let aligned_len = ((rdp1_bytes.len() + 3) & !3).max(N64_RDP1_HEADER_BYTES);
+                let mut patched = vec![0u8; aligned_len];
+                patched[..rdp1_bytes.len()].copy_from_slice(rdp1_bytes);
+                let cur_flags = u32::from_le_bytes([
+                    patched[28],
+                    patched[29],
+                    patched[30],
+                    patched[31],
+                ]);
+                let new_flags = (cur_flags & !0x0F) | ((scale as u32) & 0x0F);
+                patched[28..32].copy_from_slice(&new_flags.to_le_bytes());
+                gpu.ensure_n64_rdp_stream_buffer(aligned_len as u64);
+                gpu.queue
+                    .write_buffer(&gpu.n64_rdp_stream_buf.1, 0, &patched);
+
+                let (_, _, row_stride_px, ref color_buf, ref z_buf) =
+                    *gpu.n64_lle_rdram.as_ref().expect("n64 lle rdram");
+                let total_u32 = (row_stride_px as usize) * (target_h as usize);
+                let clear_color_words = vec![probe.clear_rgba; total_u32];
+                let z_clear =
+                    ((probe.clear_depth.clamp(0.0, 1.0) * 262_143.0).round() as u32) & 0x3_FFFF;
+                let clear_z_words = vec![z_clear; total_u32];
+                gpu.queue
+                    .write_buffer(color_buf, 0, bytemuck::cast_slice(&clear_color_words));
+                gpu.queue
+                    .write_buffer(z_buf, 0, bytemuck::cast_slice(&clear_z_words));
+
+                let dispatch_cfg = N64LleDispatchUniforms {
+                    target_w: target_w as u32,
+                    target_h: target_h as u32,
+                    row_stride_px,
+                    scale: scale as u32,
+                };
+                gpu.queue
+                    .write_buffer(&gpu.n64_lle_cfg_buf, 0, bytemuck::bytes_of(&dispatch_cfg));
+
+                let compute_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wmul-n64-lle-bg"),
+                    layout: &gpu.bgl_n64_lle,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: gpu.n64_rdp_stream_buf.1.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: gpu.n64_tmem_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: color_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: z_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: gpu.n64_lle_cfg_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+
+                let target_tex = gpu.target_3d.as_ref().expect("3d target").2.clone();
+                let mut encoder =
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("wmul-n64-lle-enc"),
+                        });
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("wmul-n64-lle-pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&gpu.pipeline_n64_lle);
+                    cpass.set_bind_group(0, &compute_bg, &[]);
+                    cpass.dispatch_workgroups(
+                        (target_w as u32).div_ceil(8),
+                        (target_h as u32).div_ceil(8),
+                        1,
+                    );
+                }
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: color_buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row_stride_px * 4),
+                            rows_per_image: Some(target_h as u32),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &target_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: target_w as u32,
+                        height: target_h as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                gpu.queue.submit(Some(encoder.finish()));
+                metrics.draw_calls = count_rdp1_draw_calls(rdp1_bytes);
+
+                // Honor any Virtual RTT capture commands present in the stream.
+                let mut captured_slots: Vec<usize> = Vec::new();
+                for cmd in GpuCommandIter::new(cmd_bytes) {
+                    if cmd.opcode == GpuCommandOpcode::CaptureVirtualRtt && cmd.payload.len() >= 4 {
+                        let slot = resolve_virtual_rtt_slot(u32::from_le_bytes(
+                            cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                        ));
+                        gpu.ensure_rtt_texture(slot, target_w, target_h);
+                        if let Some((_, _, ref dst, _)) = gpu.rtt_textures[slot] {
+                            let mut enc = gpu.device.create_command_encoder(
+                                &wgpu::CommandEncoderDescriptor {
+                                    label: Some("wmul-n64-lle-rtt-copy"),
+                                },
+                            );
+                            enc.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &target_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: dst,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: target_w as u32,
+                                    height: target_h as u32,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                            gpu.queue.submit(Some(enc.finish()));
+                            metrics.rtt_captures += 1;
+                            captured_slots.push(slot);
+                        }
+                    }
+                }
+
+                let raw_rgba = if !captured_slots.is_empty() || vi_mode == 0 {
+                    Some(gpu.readback_texture(&target_tex, target_w, target_h)?)
+                } else {
+                    None
+                };
+                if let Some(ref raw) = raw_rgba {
+                    for slot in captured_slots {
+                        self.virtual_rtt_rgba[slot] = raw.clone();
+                    }
+                }
+                let rgba = if vi_mode != 0 {
+                    gpu.apply_n64_vi_composite_wgpu(target_w, target_h, vi_mode)?
+                } else {
+                    raw_rgba.expect("raw readback")
+                };
+                metrics.gpu_ms = start.elapsed().as_secs_f32() * 1000.0;
+                return Ok(Render3dResult {
+                    width: target_w,
+                    height: target_h,
+                    rgba,
+                    metrics,
+                });
+            }
+
+            // Deterministic SoftwareFallback Compute LLE ("RDP1") execution
+            let (mut rgba, lle_draws) = execute_n64_rdp1_software(
+                rdp1_bytes,
+                &self.n64_tmem,
+                target_w,
+                target_h,
+                scale,
+                probe.clear_rgba,
+                probe.clear_depth,
+            );
+            metrics.draw_calls = lle_draws;
+            for cmd in GpuCommandIter::new(cmd_bytes) {
+                if cmd.opcode == GpuCommandOpcode::CaptureVirtualRtt && cmd.payload.len() >= 4 {
+                    let slot = resolve_virtual_rtt_slot(u32::from_le_bytes(
+                        cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                    ));
+                    self.virtual_rtt_rgba[slot] = rgba.clone();
+                    metrics.rtt_captures += 1;
+                }
+            }
+            if vi_mode != 0 {
+                apply_n64_vi_post(&mut rgba, target_w, target_h, vi_mode);
+            }
+            metrics.gpu_ms = start.elapsed().as_secs_f32() * 1000.0;
+            return Ok(Render3dResult {
+                width: target_w,
+                height: target_h,
+                rgba,
+                metrics,
+            });
+        }
+
+        // 2. HLE SHADER_N64_RDP Vertex/Fragment Path (48 B vertices, 96 B Slot 0, Virtual RTT)
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.ensure_3d_target(target_w, target_h);
+
+            let mut cur_slot0 = default_n64_slot0_bytes(scale, base_w, base_h);
+            let mut bound_tex_hash: Option<u64> = None;
+            let mut bound_rtt_slot: Option<usize> = None;
+            let mut cur_vertices: Vec<u8> = Vec::new();
+            let mut cur_indices: Vec<u8> = Vec::new();
+            let mut cur_index_format = wgpu::IndexFormat::Uint16;
+            let mut cur_viewport: Option<[f32; 6]> = None;
+            let mut cur_scissor: Option<[u32; 4]> = None;
+            let mut active_rt_id: u32 = 0;
+            let mut clear_color = wgpu::Color::BLACK;
+            let mut clear_depth = 1.0f32;
+            let mut clear_flags = 3u32;
+            let mut in_pass = false;
+            let mut draws_in_pass: Vec<N64RecordedHleDraw> = Vec::new();
+            let mut cleared_primary = false;
+            let mut cleared_rtt = [false; VIRTUAL_RTT_SLOTS];
+
+            let flush_pass = |gpu: &mut WgpuGpuState,
+                              in_pass: &mut bool,
+                              active_rt_id: u32,
+                              clear_flags: u32,
+                              clear_color: wgpu::Color,
+                              clear_depth: f32,
+                              cleared_primary: &mut bool,
+                              cleared_rtt: &mut [bool; VIRTUAL_RTT_SLOTS],
+                              draws: &mut Vec<N64RecordedHleDraw>| {
+                if !*in_pass {
+                    return;
+                }
+                let first_touch = if active_rt_id >= 1 {
+                    let slot = resolve_virtual_rtt_slot(active_rt_id);
+                    let f = !cleared_rtt[slot];
+                    cleared_rtt[slot] = true;
+                    f
+                } else {
+                    let f = !*cleared_primary;
+                    *cleared_primary = true;
+                    f
+                };
+                submit_n64_hle_pass(
+                    gpu,
+                    active_rt_id,
+                    target_w,
+                    target_h,
+                    first_touch || (clear_flags & 1) != 0,
+                    clear_color,
+                    first_touch || (clear_flags & 2) != 0,
+                    clear_depth,
+                    draws,
+                );
+                draws.clear();
+                *in_pass = false;
+            };
+
+            for cmd in GpuCommandIter::new(cmd_bytes) {
+                metrics.command_count += 1;
+                match cmd.opcode {
+                    GpuCommandOpcode::Nop | GpuCommandOpcode::BindPipeline => {}
+                    GpuCommandOpcode::BeginPass => {
+                        flush_pass(
+                            gpu,
+                            &mut in_pass,
+                            active_rt_id,
+                            clear_flags,
+                            clear_color,
+                            clear_depth,
+                            &mut cleared_primary,
+                            &mut cleared_rtt,
+                            &mut draws_in_pass,
+                        );
+                        if cmd.payload.len() >= 16 {
+                            active_rt_id = u32::from_le_bytes(
+                                cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                            );
+                            clear_flags = u32::from_le_bytes(
+                                cmd.payload[4..8].try_into().unwrap_or([0; 4]),
+                            );
+                            let clear_rgba = u32::from_le_bytes(
+                                cmd.payload[8..12].try_into().unwrap_or([0; 4]),
+                            );
+                            clear_color = unpack_rgba32_to_color(clear_rgba);
+                            clear_depth = f32::from_bits(u32::from_le_bytes(
+                                cmd.payload[12..16].try_into().unwrap_or([0; 4]),
+                            ))
+                            .clamp(0.0, 1.0);
+                        } else {
+                            active_rt_id = 0;
+                        }
+                        if active_rt_id >= 1 {
+                            let slot = resolve_virtual_rtt_slot(active_rt_id);
+                            gpu.ensure_rtt_texture(slot, target_w, target_h);
+                        }
+                        cur_viewport = None;
+                        cur_scissor = None;
+                        in_pass = true;
+                        draws_in_pass.clear();
+                        metrics.pass_count += 1;
+                    }
+                    GpuCommandOpcode::EndPass => {
+                        flush_pass(
+                            gpu,
+                            &mut in_pass,
+                            active_rt_id,
+                            clear_flags,
+                            clear_color,
+                            clear_depth,
+                            &mut cleared_primary,
+                            &mut cleared_rtt,
+                            &mut draws_in_pass,
+                        );
+                    }
+                    GpuCommandOpcode::SetViewport if cmd.payload.len() >= 24 => {
+                        let read_f32 = |off: usize| {
+                            f32::from_bits(u32::from_le_bytes([
+                                cmd.payload[off],
+                                cmd.payload[off + 1],
+                                cmd.payload[off + 2],
+                                cmd.payload[off + 3],
+                            ]))
+                        };
+                        let sx = scale as f32;
+                        cur_viewport = Some([
+                            read_f32(0) * sx,
+                            read_f32(4) * sx,
+                            (read_f32(8) * sx).max(1.0),
+                            (read_f32(12) * sx).max(1.0),
+                            read_f32(16).clamp(0.0, 1.0),
+                            read_f32(20).clamp(0.0, 1.0),
+                        ]);
+                    }
+                    GpuCommandOpcode::SetScissor if cmd.payload.len() >= 8 => {
+                        let sx = scale as u32;
+                        let x = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]) as u32 * sx;
+                        let y = u16::from_le_bytes([cmd.payload[2], cmd.payload[3]]) as u32 * sx;
+                        let w = u16::from_le_bytes([cmd.payload[4], cmd.payload[5]]) as u32 * sx;
+                        let h = u16::from_le_bytes([cmd.payload[6], cmd.payload[7]]) as u32 * sx;
+                        cur_scissor = Some([x, y, w, h]);
+                    }
+                    GpuCommandOpcode::UploadTexture if cmd.payload.len() >= 20 => {
+                        let hash =
+                            u64::from_le_bytes(cmd.payload[0..8].try_into().unwrap_or([0; 8]));
+                        let tw = u16::from_le_bytes([cmd.payload[8], cmd.payload[9]]);
+                        let th = u16::from_le_bytes([cmd.payload[10], cmd.payload[11]]);
+                        let flags = u16::from_le_bytes([cmd.payload[14], cmd.payload[15]]);
+                        let data_len = u32::from_le_bytes(
+                            cmd.payload[16..20].try_into().unwrap_or([0; 4]),
+                        ) as usize;
+                        let texels = &cmd.payload[20..cmd.payload.len().min(20 + data_len)];
+                        if gpu.tex_cache_3d.contains_key(&hash) {
+                            metrics.texture_cache_hits += 1;
+                        } else {
+                            gpu.upload_3d_texture(hash, tw, th, flags, texels);
+                            metrics.textures_uploaded += 1;
+                        }
+                    }
+                    GpuCommandOpcode::BindTexture if cmd.payload.len() >= 12 => {
+                        let hash =
+                            u64::from_le_bytes(cmd.payload[4..12].try_into().unwrap_or([0; 8]));
+                        bound_tex_hash = Some(hash);
+                        bound_rtt_slot = None;
+                        if gpu.tex_cache_3d.contains_key(&hash) {
+                            metrics.texture_cache_hits += 1;
+                        }
+                    }
+                    GpuCommandOpcode::SetUniforms if cmd.payload.len() >= 8 => {
+                        let slot =
+                            u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap_or([0; 4]));
+                        let data_len =
+                            u32::from_le_bytes(cmd.payload[4..8].try_into().unwrap_or([0; 4]))
+                                as usize;
+                        let data = &cmd.payload[8..cmd.payload.len().min(8 + data_len)];
+                        if slot == 0 && data.len() >= N64_RDP_UNIFORM_SLOT0_BYTES {
+                            cur_slot0.copy_from_slice(&data[..N64_RDP_UNIFORM_SLOT0_BYTES]);
+                        }
+                    }
+                    GpuCommandOpcode::UploadVertices if cmd.payload.len() >= 8 => {
+                        cur_vertices.clear();
+                        cur_vertices.extend_from_slice(&cmd.payload[8..]);
+                    }
+                    GpuCommandOpcode::UploadIndices if cmd.payload.len() >= 8 => {
+                        let fmt = u16::from_le_bytes([cmd.payload[0], cmd.payload[1]]);
+                        cur_index_format = if fmt == 1 {
+                            wgpu::IndexFormat::Uint32
+                        } else {
+                            wgpu::IndexFormat::Uint16
+                        };
+                        cur_indices.clear();
+                        cur_indices.extend_from_slice(&cmd.payload[8..]);
+                    }
+                    GpuCommandOpcode::DrawArrays
+                        if cmd.payload.len() >= 12 && !cur_vertices.is_empty() =>
+                    {
+                        let topology =
+                            u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap_or([0; 4]));
+                        let first_vertex =
+                            u32::from_le_bytes(cmd.payload[4..8].try_into().unwrap_or([0; 4]));
+                        let vertex_count =
+                            u32::from_le_bytes(cmd.payload[8..12].try_into().unwrap_or([0; 4]));
+                        if vertex_count > 0 {
+                            draws_in_pass.push(N64RecordedHleDraw {
+                                is_strip: topology == 4,
+                                tex_hash: bound_tex_hash,
+                                rtt_slot: bound_rtt_slot,
+                                slot0: cur_slot0,
+                                vertices: cur_vertices.clone(),
+                                indices: None,
+                                index_format: cur_index_format,
+                                first: first_vertex,
+                                count: vertex_count,
+                                base_vertex: 0,
+                                viewport: cur_viewport,
+                                scissor: cur_scissor,
+                            });
+                            metrics.draw_calls += 1;
+                        }
+                    }
+                    GpuCommandOpcode::DrawIndexed
+                        if cmd.payload.len() >= 16
+                            && !cur_vertices.is_empty()
+                            && !cur_indices.is_empty() =>
+                    {
+                        let topology =
+                            u32::from_le_bytes(cmd.payload[0..4].try_into().unwrap_or([0; 4]));
+                        let index_count =
+                            u32::from_le_bytes(cmd.payload[4..8].try_into().unwrap_or([0; 4]));
+                        let first_index =
+                            u32::from_le_bytes(cmd.payload[8..12].try_into().unwrap_or([0; 4]));
+                        let base_vertex =
+                            i32::from_le_bytes(cmd.payload[12..16].try_into().unwrap_or([0; 4]));
+                        if index_count > 0 {
+                            draws_in_pass.push(N64RecordedHleDraw {
+                                is_strip: topology == 4,
+                                tex_hash: bound_tex_hash,
+                                rtt_slot: bound_rtt_slot,
+                                slot0: cur_slot0,
+                                vertices: cur_vertices.clone(),
+                                indices: Some(cur_indices.clone()),
+                                index_format: cur_index_format,
+                                first: first_index,
+                                count: index_count,
+                                base_vertex,
+                                viewport: cur_viewport,
+                                scissor: cur_scissor,
+                            });
+                            metrics.draw_calls += 1;
+                        }
+                    }
+                    GpuCommandOpcode::BindVirtualRtt if cmd.payload.len() >= 8 => {
+                        let rtt_id =
+                            u32::from_le_bytes(cmd.payload[4..8].try_into().unwrap_or([0; 4]));
+                        bound_rtt_slot = Some(resolve_virtual_rtt_slot(rtt_id));
+                        bound_tex_hash = None;
+                        metrics.rtt_binds += 1;
+                    }
+                    GpuCommandOpcode::CaptureVirtualRtt if cmd.payload.len() >= 4 => {
+                        flush_pass(
+                            gpu,
+                            &mut in_pass,
+                            active_rt_id,
+                            clear_flags,
+                            clear_color,
+                            clear_depth,
+                            &mut cleared_primary,
+                            &mut cleared_rtt,
+                            &mut draws_in_pass,
+                        );
+                        let dst_slot = resolve_virtual_rtt_slot(u32::from_le_bytes(
+                            cmd.payload[0..4].try_into().unwrap_or([0; 4]),
+                        ));
+                        gpu.ensure_rtt_texture(dst_slot, target_w, target_h);
+
+                        let src_tex_opt = if active_rt_id == 0 {
+                            gpu.target_3d.as_ref().map(|(_, _, t, ..)| t.clone())
+                        } else {
+                            let src_slot = resolve_virtual_rtt_slot(active_rt_id);
+                            if src_slot == dst_slot {
+                                None
+                            } else {
+                                gpu.rtt_textures[src_slot]
+                                    .as_ref()
+                                    .map(|(_, _, t, _)| t.clone())
+                            }
+                        };
+                        if let (Some(src_tex), Some((_, _, ref dst_tex, _))) =
+                            (src_tex_opt, &gpu.rtt_textures[dst_slot])
+                        {
+                            let mut enc = gpu.device.create_command_encoder(
+                                &wgpu::CommandEncoderDescriptor {
+                                    label: Some("wmul-n64-rtt-copy"),
+                                },
+                            );
+                            enc.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &src_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: dst_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: target_w as u32,
+                                    height: target_h as u32,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                            gpu.queue.submit(Some(enc.finish()));
+                        }
+                        if let Some(dst_tex) =
+                            gpu.rtt_textures[dst_slot].as_ref().map(|(_, _, t, _)| t.clone())
+                        {
+                            self.virtual_rtt_rgba[dst_slot] =
+                                gpu.readback_texture(&dst_tex, target_w, target_h)?;
+                        }
+                        metrics.rtt_captures += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            flush_pass(
+                gpu,
+                &mut in_pass,
+                active_rt_id,
+                clear_flags,
+                clear_color,
+                clear_depth,
+                &mut cleared_primary,
+                &mut cleared_rtt,
+                &mut draws_in_pass,
+            );
+
+            let rgba = if vi_mode != 0 {
+                gpu.apply_n64_vi_composite_wgpu(target_w, target_h, vi_mode)?
+            } else {
+                let target_tex = gpu.target_3d.as_ref().expect("3d target").2.clone();
+                gpu.readback_texture(&target_tex, target_w, target_h)?
+            };
+            metrics.gpu_ms = start.elapsed().as_secs_f32() * 1000.0;
+            return Ok(Render3dResult {
+                width: target_w,
+                height: target_h,
+                rgba,
+                metrics,
+            });
+        }
+
+        // Deterministic SoftwareFallback HLE SHADER_N64_RDP execution
+        let (mut rgba, counters) = execute_n64_hle_software(
+            cmd_bytes,
+            base_w,
+            base_h,
+            target_w,
+            target_h,
+            scale,
+            &mut self.sw_tex_cache,
+            &mut self.virtual_rtt_rgba,
+        );
+        if vi_mode != 0 {
+            apply_n64_vi_post(&mut rgba, target_w, target_h, vi_mode);
+        }
+        metrics.command_count = counters.command_count;
+        metrics.pass_count = counters.pass_count;
+        metrics.draw_calls = counters.draw_calls;
+        metrics.textures_uploaded = counters.textures_uploaded;
+        metrics.texture_cache_hits = counters.texture_cache_hits;
+        metrics.rtt_captures = counters.rtt_captures;
+        metrics.rtt_binds = counters.rtt_binds;
+        metrics.gpu_ms = start.elapsed().as_secs_f32() * 1000.0;
+        Ok(Render3dResult {
+            width: target_w,
+            height: target_h,
+            rgba,
+            metrics,
+        })
+    }
+
     pub fn virtual_rtt_rgba(&self, rtt_id: u32) -> Option<&[u8]> {
         self.virtual_rtt_rgba
-            .get((rtt_id as usize) % VIRTUAL_RTT_SLOTS)
+            .get(resolve_virtual_rtt_slot(rtt_id))
             .filter(|v| !v.is_empty())
             .map(Vec::as_slice)
     }
+}
+
+struct N64RecordedHleDraw {
+    is_strip: bool,
+    tex_hash: Option<u64>,
+    rtt_slot: Option<usize>,
+    slot0: [u8; N64_RDP_UNIFORM_SLOT0_BYTES],
+    vertices: Vec<u8>,
+    indices: Option<Vec<u8>>,
+    index_format: wgpu::IndexFormat,
+    first: u32,
+    count: u32,
+    base_vertex: i32,
+    viewport: Option<[f32; 6]>,
+    scissor: Option<[u32; 4]>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_n64_hle_pass(
+    gpu: &mut WgpuGpuState,
+    active_rt_id: u32,
+    target_w: u16,
+    target_h: u16,
+    clear_color_enabled: bool,
+    clear_color: wgpu::Color,
+    clear_depth_enabled: bool,
+    clear_depth: f32,
+    draws: &[N64RecordedHleDraw],
+) {
+    // Pre-ensure all N64 samplers before taking immutable texture/view borrows.
+    let mut sampler_keys: Vec<u16> = Vec::with_capacity(draws.len());
+    for d in draws {
+        let slot0_flags = (f32::from_bits(u32::from_le_bytes([
+            d.slot0[88],
+            d.slot0[89],
+            d.slot0[90],
+            d.slot0[91],
+        ])) + 0.5)
+            .floor()
+            .max(0.0) as u16;
+        let tex_flags = d
+            .tex_hash
+            .and_then(|h| gpu.tex_cache_3d.get(&h).map(|c| c.flags))
+            .unwrap_or(slot0_flags);
+        let key = (tex_flags | (slot0_flags & (N64_TEX_FLAG_BILINEAR as u16))) & 0x3F;
+        gpu.ensure_n64_sampler(key);
+        sampler_keys.push(key);
+    }
+
+    let active_rtt_slot = if active_rt_id >= 1 {
+        Some(resolve_virtual_rtt_slot(active_rt_id))
+    } else {
+        None
+    };
+
+    let Some((_, _, _, ref primary_color_view, _, ref depth_view)) = gpu.target_3d else {
+        return;
+    };
+    let color_view: &wgpu::TextureView = if let Some(slot) = active_rtt_slot {
+        gpu.rtt_textures
+            .get(slot)
+            .and_then(|opt| opt.as_ref())
+            .map(|(_, _, _, v)| v)
+            .unwrap_or(primary_color_view)
+    } else {
+        primary_color_view
+    };
+
+    struct PreparedN64Draw {
+        is_strip: bool,
+        vb: wgpu::Buffer,
+        ib: Option<wgpu::Buffer>,
+        _u0: wgpu::Buffer,
+        index_format: wgpu::IndexFormat,
+        bg: wgpu::BindGroup,
+        first: u32,
+        count: u32,
+        base_vertex: i32,
+        viewport: Option<[f32; 6]>,
+        scissor: Option<[u32; 4]>,
+    }
+
+    let mut prepared = Vec::with_capacity(draws.len());
+    for (d, &smp_key) in draws.iter().zip(sampler_keys.iter()) {
+        if d.vertices.len() < N64_RDP_VERTEX_STRIDE as usize {
+            continue;
+        }
+        let vb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-n64-vb"),
+            size: ((d.vertices.len() + 3) & !3) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&vb, 0, &d.vertices);
+
+        let ib = d.indices.as_ref().map(|idx_bytes| {
+            let padded_len = ((idx_bytes.len() + 3) & !3).max(4);
+            let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wmul-n64-ib"),
+                size: padded_len as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut tmp = idx_bytes.clone();
+            tmp.resize(padded_len, 0);
+            gpu.queue.write_buffer(&buf, 0, &tmp);
+            buf
+        });
+
+        let u0 = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wmul-n64-draw-u0"),
+            size: N64_RDP_UNIFORM_SLOT0_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&u0, 0, &d.slot0);
+
+        let tex_view: &wgpu::TextureView = if let Some(slot) = d.rtt_slot {
+            // Avoid sampling the active render target attachment simultaneously.
+            if active_rtt_slot == Some(slot) {
+                &gpu.default_white_view
+            } else {
+                gpu.rtt_textures
+                    .get(slot)
+                    .and_then(|opt| opt.as_ref())
+                    .map(|(_, _, _, v)| v)
+                    .unwrap_or(&gpu.default_white_view)
+            }
+        } else if let Some(hash) = d.tex_hash {
+            gpu.tex_cache_3d
+                .get(&hash)
+                .map(|c| &c.view)
+                .unwrap_or(&gpu.default_white_view)
+        } else {
+            &gpu.default_white_view
+        };
+
+        let sampler = gpu
+            .n64_samplers
+            .get(&smp_key)
+            .unwrap_or(&gpu.sampler_nearest);
+
+        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wmul-n64-hle-bg"),
+            layout: &gpu.bgl_n64_hle,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u0.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(tex_view),
+                },
+            ],
+        });
+
+        prepared.push(PreparedN64Draw {
+            is_strip: d.is_strip,
+            vb,
+            ib,
+            _u0: u0,
+            index_format: d.index_format,
+            bg,
+            first: d.first,
+            count: d.count,
+            base_vertex: d.base_vertex,
+            viewport: d.viewport,
+            scissor: d.scissor,
+        });
+    }
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wmul-n64-hle-enc"),
+        });
+    {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wmul-n64-hle-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if clear_color_enabled {
+                        wgpu::LoadOp::Clear(clear_color)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: if clear_depth_enabled {
+                        wgpu::LoadOp::Clear(clear_depth)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        for pd in &prepared {
+            let pipeline = if pd.is_strip {
+                &gpu.pipeline_n64_strip
+            } else {
+                &gpu.pipeline_n64_list
+            };
+            rpass.set_pipeline(pipeline);
+            rpass.set_bind_group(0, &pd.bg, &[]);
+            rpass.set_vertex_buffer(0, pd.vb.slice(..));
+            if let Some([x, y, w, h, zmin, zmax]) = pd.viewport {
+                let x = x.clamp(0.0, target_w as f32 - 1.0);
+                let y = y.clamp(0.0, target_h as f32 - 1.0);
+                let w = w.clamp(1.0, (target_w as f32 - x).max(1.0));
+                let h = h.clamp(1.0, (target_h as f32 - y).max(1.0));
+                rpass.set_viewport(x, y, w, h, zmin, zmax);
+            }
+            if let Some([sx, sy, sw, sh]) = pd.scissor {
+                let sx = sx.min(target_w as u32);
+                let sy = sy.min(target_h as u32);
+                let sw = sw.min((target_w as u32).saturating_sub(sx));
+                let sh = sh.min((target_h as u32).saturating_sub(sy));
+                if sw > 0 && sh > 0 {
+                    rpass.set_scissor_rect(sx, sy, sw, sh);
+                }
+            }
+            if let Some(ref ib) = pd.ib {
+                rpass.set_index_buffer(ib.slice(..), pd.index_format);
+                rpass.draw_indexed(pd.first..pd.first + pd.count, pd.base_vertex, 0..1);
+            } else {
+                rpass.draw(pd.first..pd.first + pd.count, 0..1);
+            }
+        }
+    }
+    gpu.queue.submit(Some(encoder.finish()));
 }
 
 struct RecordedDraw {
@@ -2558,6 +3883,24 @@ fn submit_wgp1_pass(
                     },
                 ],
             }),
+            ShaderPipelineId::N64Rdp => gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wmul-n64-bg"),
+                layout: &gpu.bgl_n64_hle,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gpu.n64_u0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&gpu.sampler_nearest),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(tex_view),
+                    },
+                ],
+            }),
         };
 
         prepared.push(PreparedDraw {
@@ -2619,6 +3962,8 @@ fn submit_wgp1_pass(
                 (ShaderPipelineId::PspGu, true) => &gpu.pipeline_psp_strip,
                 (ShaderPipelineId::Psx3d, false) => &gpu.pipeline_psx_list,
                 (ShaderPipelineId::Psx3d, true) => &gpu.pipeline_psx_strip,
+                (ShaderPipelineId::N64Rdp, false) => &gpu.pipeline_n64_list,
+                (ShaderPipelineId::N64Rdp, true) => &gpu.pipeline_n64_strip,
                 (_, false) => &gpu.pipeline_nds_list,
                 (_, true) => &gpu.pipeline_nds_strip,
             };
@@ -2986,5 +4331,644 @@ mod tests {
         assert_eq!(r3d.width, 320);
         assert_eq!(r3d.height, 240);
         assert_eq!(&r3d.rgba[0..4], &[0x88, 0x44, 0x22, 0xFF]);
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 14 Nintendo 64 SHADER_N64_RDP (ShaderPipelineId::N64Rdp = 4) Tests
+    // ------------------------------------------------------------------------
+
+    fn push_n64_vtx(
+        out: &mut Vec<u8>,
+        pos: [f32; 4],
+        color: [f32; 4],
+        uv: [f32; 2],
+        fog_z: [f32; 2],
+    ) {
+        for f in [
+            pos[0], pos[1], pos[2], pos[3], color[0], color[1], color[2], color[3], uv[0], uv[1],
+            fog_z[0], fog_z[1],
+        ] {
+            out.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pack_n64_slot0(
+        prim: [f32; 4],
+        env: [f32; 4],
+        fog: [f32; 4],
+        blend: [f32; 4],
+        combine_regs: [u32; 4],
+        fb_w: u16,
+        fb_h: u16,
+        tex_flags: u32,
+        vi_ctrl: u32,
+    ) -> [u8; N64_RDP_UNIFORM_SLOT0_BYTES] {
+        let mut out = [0u8; N64_RDP_UNIFORM_SLOT0_BYTES];
+        let wf = |dst: &mut [u8], off: usize, v: [f32; 4]| {
+            for (i, &f) in v.iter().enumerate() {
+                dst[off + i * 4..off + i * 4 + 4].copy_from_slice(&f.to_bits().to_le_bytes());
+            }
+        };
+        wf(&mut out, 0, prim);
+        wf(&mut out, 16, env);
+        wf(&mut out, 32, fog);
+        wf(&mut out, 48, blend);
+        for (i, &u) in combine_regs.iter().enumerate() {
+            out[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&u.to_le_bytes());
+        }
+        wf(
+            &mut out,
+            80,
+            [fb_w as f32, fb_h as f32, tex_flags as f32, vi_ctrl as f32],
+        );
+        out
+    }
+
+    fn encode_rdp1_packet(
+        fb_w: u32,
+        fb_h: u32,
+        fb_format_size: u32,
+        flags: u32,
+        cmds: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(N64_RDP1_HEADER_BYTES + cmds.len() * 8);
+        out.extend_from_slice(&crate::n64_rdp::N64_RDP1_MAGIC.to_le_bytes());
+        out.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+        out.extend_from_slice(&fb_w.to_le_bytes());
+        out.extend_from_slice(&fb_h.to_le_bytes());
+        out.extend_from_slice(&0x0010_0000u32.to_le_bytes()); // fb_origin
+        out.extend_from_slice(&fb_format_size.to_le_bytes());
+        out.extend_from_slice(&0x0020_0000u32.to_le_bytes()); // zb_origin
+        out.extend_from_slice(&flags.to_le_bytes());
+        for &(hi, lo) in cmds {
+            out.extend_from_slice(&hi.to_le_bytes());
+            out.extend_from_slice(&lo.to_le_bytes());
+        }
+        out
+    }
+
+    fn assert_rgba_parity(a: &[u8], b: &[u8], max_diff: i16, context: &str) {
+        assert_eq!(a.len(), b.len(), "{context}: RGBA byte length mismatch");
+        let mut worst = 0i16;
+        let mut worst_idx = 0usize;
+        for (i, (&ca, &cb)) in a.iter().zip(b.iter()).enumerate() {
+            let d = (ca as i16 - cb as i16).abs();
+            if d > worst {
+                worst = d;
+                worst_idx = i;
+            }
+        }
+        assert!(
+            worst <= max_diff,
+            "{context}: max channel diff {worst} > {max_diff} at byte {worst_idx} ({} vs {})",
+            a[worst_idx],
+            b[worst_idx]
+        );
+    }
+
+    #[test]
+    fn n64_rdp_hle_draw_2cycle_combiner_textures_fog_and_scaling() {
+        // 2-cycle combiner:
+        //   Cycle 0 RGB: (TEX0 - 0) * PRIM + 0  (a=1, b=8, c=3, d=7)
+        //   Cycle 1 RGB: (COMB - 0) * ENV  + 0  (a=0, b=8, c=5, d=7)
+        //   Alpha (both): 1.0 (a=7, b=7, c=7, d=6)
+        let combine_hi: u32 = (1 << 20) | (3 << 15) | (7 << 12) | (7 << 9) | 5;
+        let combine_lo: u32 = (8 << 28)
+            | (8 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (7 << 15)
+            | (7 << 12)
+            | (6 << 9)
+            | (7 << 6)
+            | (7 << 3)
+            | 6;
+        let other_hi: u32 = 1 << 20; // CycleType::TwoCycle (1)
+        let other_lo: u32 = 0;
+
+        // 2x2 RGBA8888 texture: solid (200, 100, 50, 255)
+        let tex_rgba: [u8; 16] = [
+            200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255,
+        ];
+        let tex_hash: u64 = 0x6464_CAFE_1234_5678;
+        let tex_flags: u32 = crate::n64_rdp::N64_TEX_FLAG_TEXTURED
+            | N64_TEX_FLAG_CLAMP_S
+            | N64_TEX_FLAG_CLAMP_T
+            | crate::n64_rdp::N64_TEX_FLAG_FOG_ENABLE;
+
+        // Two overlapping quads at different OpenGL clip Z values:
+        //   Quad 0 (NEAR, z = -0.5 -> [0,1] depth 0.25): fog = 0.0 -> TEX0 * PRIM(1,1,1) * ENV(0.5, 1.0, 1.0) = (100, 100, 50)
+        //   Quad 1 (FAR,  z = +0.5 -> [0,1] depth 0.75): covers entire screen with fog = 1.0 -> fog_color (0, 0, 200)
+        let mut verts = Vec::new();
+        // Quad 0: center box [-0.5, 0.5] x [-0.5, 0.5], z = -0.5 (in front!)
+        for (x, y, u, v) in [
+            (-0.5, 0.5, 0.0, 0.0),
+            (0.5, 0.5, 1.0, 0.0),
+            (0.5, -0.5, 1.0, 1.0),
+            (-0.5, -0.5, 0.0, 1.0),
+        ] {
+            push_n64_vtx(&mut verts, [x, y, -0.5, 1.0], [1.0; 4], [u, v], [0.0, 0.0]);
+        }
+        // Quad 1: fullscreen [-1, 1] x [-1, 1], z = +0.5 (behind Quad 0!)
+        for (x, y, u, v) in [
+            (-1.0, 1.0, 0.0, 0.0),
+            (1.0, 1.0, 1.0, 0.0),
+            (1.0, -1.0, 1.0, 1.0),
+            (-1.0, -1.0, 0.0, 1.0),
+        ] {
+            push_n64_vtx(&mut verts, [x, y, 0.5, 1.0], [1.0; 4], [u, v], [1.0, 0.0]);
+        }
+        let indices_u16: [u16; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let mut idx_bytes = Vec::with_capacity(24);
+        for i in indices_u16 {
+            idx_bytes.extend_from_slice(&i.to_le_bytes());
+        }
+
+        let build_stream = |fb_w: u16, fb_h: u16| -> GpuCommandBuffer {
+            let slot0 = pack_n64_slot0(
+                [1.0, 1.0, 1.0, 1.0],
+                [0.5, 1.0, 1.0, 1.0],
+                [0.0, 0.0, 200.0 / 255.0, 1.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [combine_hi, combine_lo, other_hi, other_lo],
+                fb_w,
+                fb_h,
+                tex_flags,
+                1 << 8,
+            );
+            let mut cmd = GpuCommandBuffer::with_capacity(2048);
+            cmd.push_upload_texture(tex_hash, 2, 2, 0, (tex_flags & 0x3F) as u16, &tex_rgba);
+            cmd.push_begin_pass(0, 3, 0xFF00_0000, 1.0);
+            cmd.push_bind_pipeline(ShaderPipelineId::N64Rdp, 0); // HLE mode (bit 0 = 0)
+            cmd.push_set_viewport(0.0, 0.0, fb_w as f32, fb_h as f32, 0.0, 1.0);
+            cmd.push_set_scissor(0, 0, fb_w, fb_h);
+            cmd.push_set_uniforms(0, &slot0);
+            cmd.push_bind_texture(0, tex_hash);
+            cmd.push_upload_vertices(N64_RDP_VERTEX_STRIDE as u16, 8, &verts);
+            cmd.push_upload_indices(0, 12, &idx_bytes);
+            cmd.push_draw_indexed(3, 6, 0, 0);
+            cmd.push_draw_indexed(3, 6, 6, 0);
+            cmd.push_end_pass();
+            cmd
+        };
+
+        let stream_320 = build_stream(320, 240);
+        let mut host = HostWgpuRenderer::new();
+        let mut sw = HostWgpuRenderer::new_software_fallback();
+
+        // 1x native (320x240)
+        let r_host_1x = host.execute_wgp1(stream_320.as_bytes(), 1).unwrap();
+        let r_sw_1x = sw.execute_wgp1(stream_320.as_bytes(), 1).unwrap();
+        assert!(!host.last_n64_compute_lle_dispatched());
+        assert!(!sw.last_n64_compute_lle_dispatched());
+        assert_eq!((r_host_1x.width, r_host_1x.height), (320, 240));
+        assert_eq!((r_sw_1x.width, r_sw_1x.height), (320, 240));
+        assert_eq!(r_host_1x.metrics.draw_calls, 2);
+        assert_eq!(r_sw_1x.metrics.draw_calls, 2);
+
+        // Center pixel: Quad 0 (near, no fog) => (100, 100, 50)
+        let mid_1x = (120 * 320 + 160) * 4;
+        for (label, res) in [("host", &r_host_1x), ("sw", &r_sw_1x)] {
+            assert!(
+                (res.rgba[mid_1x] as i16 - 100).abs() <= 2
+                    && (res.rgba[mid_1x + 1] as i16 - 100).abs() <= 2
+                    && (res.rgba[mid_1x + 2] as i16 - 50).abs() <= 2,
+                "{label} 1x center mismatch: {:?}",
+                &res.rgba[mid_1x..mid_1x + 4]
+            );
+            // Corner pixel (10, 10): Quad 1 (far, full fog) => (0, 0, 200)
+            let corner = (10 * 320 + 10) * 4;
+            assert!(
+                res.rgba[corner] <= 2
+                    && res.rgba[corner + 1] <= 2
+                    && (res.rgba[corner + 2] as i16 - 200).abs() <= 2,
+                "{label} 1x corner fog mismatch: {:?}",
+                &res.rgba[corner..corner + 4]
+            );
+        }
+        assert_rgba_parity(&r_host_1x.rgba, &r_sw_1x.rgba, 2, "N64 HLE 1x");
+
+        // 2x scaling (640x480) + dynamic Slot 0 resolution (400x240 -> 800x480 at 2x)
+        let r_host_2x = host.execute_wgp1(stream_320.as_bytes(), 2).unwrap();
+        let r_sw_2x = sw.execute_wgp1(stream_320.as_bytes(), 2).unwrap();
+        assert_eq!((r_host_2x.width, r_host_2x.height), (640, 480));
+        assert_eq!((r_sw_2x.width, r_sw_2x.height), (640, 480));
+        assert_eq!(r_host_2x.metrics.internal_scale, 2);
+        assert_rgba_parity(&r_host_2x.rgba, &r_sw_2x.rgba, 2, "N64 HLE 2x");
+
+        let stream_400 = build_stream(400, 240);
+        let r_dyn = sw.execute_wgp1(stream_400.as_bytes(), 2).unwrap();
+        assert_eq!((r_dyn.width, r_dyn.height), (800, 480));
+    }
+
+    #[test]
+    fn n64_rdp_compute_lle_rdp1_tmem_odd_row_swap_tlut_zbuf_and_scaling() {
+        // Populate 4 KiB TMEM snapshot:
+        // 1) RGBA16 4x2 texture at tmem_addr=0, line=1 (8 bytes/row):
+        //    Row 0 (even, unswapped): (0,0)=Red 0xF801, (1,0)=Green 0x07C1, (2,0)=Blue 0x003F, (3,0)=White 0xFFFF
+        //    Row 1 (odd, hardware ^ 4 word-pair swapped):
+        //      logical (0,1)=Cyan 0x07FF   stored at (8 + 0) ^ 4 = 12..14
+        //      logical (2,1)=Yellow 0xFFC1 stored at (8 + 4) ^ 4 =  8..10
+        let mut tmem = [0u8; N64_RDP_TMEM_BYTES];
+        let write_be16 = |buf: &mut [u8], addr: usize, val: u16| {
+            buf[addr] = (val >> 8) as u8;
+            buf[addr + 1] = (val & 0xFF) as u8;
+        };
+        write_be16(&mut tmem, 0, 0xF801); // (0, 0) Red
+        write_be16(&mut tmem, 2, 0x07C1); // (1, 0) Green
+        write_be16(&mut tmem, 4, 0x003F); // (2, 0) Blue
+        write_be16(&mut tmem, 6, 0xFFFF); // (3, 0) White
+        write_be16(&mut tmem, 8 ^ 4, 0x07FF); // (0, 1) Cyan (odd row swapped -> byte 12)
+        write_be16(&mut tmem, (8 + 4) ^ 4, 0xFFC1); // (2, 1) Yellow (odd row swapped -> byte 8)
+
+        // 2) CI8 texture at tmem_addr=4 (byte 32), line=1 (8 bytes/row):
+        //    Row 1 (odd, base=40): logical (0,1) holds palette index 5 at 40 ^ 4 = 44
+        //    Upper-TMEM TLUT (UNSWAPPED!) at 2048 + 5 * 8 = Magenta 0xF83F
+        tmem[40 ^ 4] = 5;
+        write_be16(&mut tmem, 2048 + 5 * 8, 0xF83F);
+
+        // Build RDP1 command list:
+        // a) SetScissor 0..320 x 0..240
+        // b) FillRectangle (0..320 x 0..240) in FILL mode with dark gray (0x4211_4211)
+        // c) Tile 0 = RGBA16 at tmem=0, line=1; TextureRectangle (0..40 x 0..20) in COPY mode
+        //    sampling (s=0..3, t=0..1) -> top half (y<10) samples row 0, bottom half (y>=10) samples row 1 (odd!)
+        // d) Tile 1 = CI8 at tmem=4, line=1; TextureRectangle (40..60 x 0..20) in COPY mode
+        //    sampling (s=0, t=1) -> Magenta via odd-row CI8 + unswapped TLUT!
+        // e) 2-cycle combiner + Z-buffer triangles (0x0D Shade+Zbuf):
+        //    - Near triangle (x=100..180, y=80..160, z_val=2000 -> cur_z=16000) Shade=(255,0,0), Env=(1,1,1) => Red
+        //    - Far  triangle (x=140..220, y=80..160, z_val=10000 -> cur_z=80000) Shade=(0,255,0) => Green
+        //      Overlap [140..180] MUST stay Red; non-overlap [180..220] MUST be Green!
+        let mut rdp_cmds: Vec<(u32, u32)> = vec![
+            // SetScissor (0,0)-(320,240) in 10.2 fixed
+            (0x2D00_0000, ((320u32 << 2) << 12) | (240u32 << 2)),
+            // SetOtherModes: Fill mode (cycle_type = 3)
+            (0x2F00_0000 | (3 << 20), 0),
+            // SetFillColor: dark slate 0x2109_2109 (R=4, G=4, B=4 -> ~33)
+            (0x3700_0000, 0x2109_2109),
+            // FillRectangle (0..319, 0..239)
+            (0x3600_0000 | ((319u32 << 2) << 12) | (239u32 << 2), 0),
+            // SetTile 0: fmt=0 (RGBA), size=2 (16b), line=1, tmem=0, clamp_s=1, clamp_t=1
+            (0x3500_0000 | (2 << 19) | (1 << 9), (1 << 19) | (1 << 9)),
+            // SetTileSize 0: sl=0, tl=0, sh=3.0 (12), th=1.0 (4)
+            (0x3200_0000, (12 << 12) | 4),
+            // SetOtherModes: Copy mode (cycle_type = 2)
+            (0x2F00_0000 | (2 << 20), 0),
+            // TextureRectangle (0..39, 0..19) using tile 0:
+            //   dsdx = 0.1 * 4 * 1024 = 410 -> s_step = 0.1 texels/px (x=5 -> s=0.5->0, x=25 -> s=2.5->2)
+            //   dtdy = 0.1 * 1024 = 102 -> t_step = 0.1 texels/px (y=5 -> t=0.5->0, y=15 -> t=1.5->1!)
+            (0x2400_0000 | ((39u32 << 2) << 12) | (19u32 << 2), 0),
+            (0, (410u32 << 16) | 102u32),
+            // SetTile 1: fmt=2 (CI), size=1 (8b), line=1, tmem=4, clamp_s=1, clamp_t=1
+            (
+                0x3500_0000 | (2 << 21) | (1 << 19) | (1 << 9) | 4,
+                (1 << 24) | (1 << 19) | (1 << 9),
+            ),
+            // SetTileSize 1: sl=0, tl=0, sh=3.0 (12), th=1.0 (4)
+            (0x3200_0000, (1 << 24) | (12 << 12) | 4),
+            // TextureRectangle (40..59, 0..19) tile 1: s0=0, t0=1.0 (32 in s10.5), dsdx=0, dtdy=0
+            (
+                0x2400_0000 | ((59u32 << 2) << 12) | (19u32 << 2),
+                (1 << 24) | ((40u32 << 2) << 12),
+            ),
+            (32u32, 0),
+        ];
+
+        // 2-cycle combiner: Cycle 0 = SHADE * PRIM, Cycle 1 = COMB * ENV
+        let combine_hi: u32 = (4 << 20) | (3 << 15) | (7 << 12) | (7 << 9) | 5;
+        let combine_lo: u32 = (8 << 28)
+            | (8 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (7 << 15)
+            | (7 << 12)
+            | (6 << 9)
+            | (7 << 6)
+            | (7 << 3)
+            | 6;
+        rdp_cmds.push((0x3C00_0000 | combine_hi, combine_lo));
+        // SetPrimColor = white (0xFFFF_FFFF), SetEnvColor = white (0xFFFF_FFFF)
+        rdp_cmds.push((0x3A00_0000, 0xFFFF_FFFF));
+        rdp_cmds.push((0x3B00_0000, 0xFFFF_FFFF));
+        // SetOtherModes: TwoCycle (1 << 20), z_compare_en (1 << 4) | z_update_en (1 << 5)
+        rdp_cmds.push((0x2F00_0000 | (1 << 20), (1 << 4) | (1 << 5)));
+
+        let push_rect_tri_shade_z = |cmds: &mut Vec<(u32, u32)>,
+                                     x0: u32,
+                                     x1: u32,
+                                     y0: u32,
+                                     y1: u32,
+                                     rgba: [u32; 4],
+                                     z_int: u32| {
+            let yh = (y0 << 2) & 0x3FFF;
+            let ym = (y0 << 2) & 0x3FFF;
+            let yl = (y1 << 2) & 0x3FFF;
+            cmds.push((0x0D00_0000 | (1 << 23) | yl, (ym << 16) | yh)); // lft=1
+            cmds.push((x1 << 16, 0)); // xl, dxldy
+            cmds.push((x0 << 16, 0)); // xh, dxhdy
+            cmds.push((x1 << 16, 0)); // xm, dxmdy
+            // 8 shade words: s0_hi=(R<<16|G), s0_lo=(B<<16|A), derivatives=0
+            cmds.push(((rgba[0] << 16) | rgba[1], (rgba[2] << 16) | rgba[3]));
+            for _ in 0..7 {
+                cmds.push((0, 0));
+            }
+            // 2 Z words: z0_hi = z_int << 16, dzdx = 0, dzde = 0, dzdy = 0
+            cmds.push((z_int << 16, 0));
+            cmds.push((0, 0));
+        };
+
+        // Near Red triangle [100..180, 80..160], z_val = 2000 -> cur_z = 16000
+        push_rect_tri_shade_z(&mut rdp_cmds, 100, 180, 80, 160, [255, 0, 0, 255], 2000);
+        // Far Green triangle [140..220, 80..160], z_val = 10000 -> cur_z = 80000 (> 16000!)
+        push_rect_tri_shade_z(&mut rdp_cmds, 140, 220, 80, 160, [0, 255, 0, 255], 10000);
+
+        let rdp1 = encode_rdp1_packet(320, 240, 2, 1 | (1 << 4) | (1 << 5), &rdp_cmds);
+
+        let mut cmd = GpuCommandBuffer::with_capacity(8192);
+        cmd.push_begin_pass(0, 3, 0xFF00_0000, 1.0);
+        cmd.push_bind_pipeline(ShaderPipelineId::N64Rdp, N64_PIPELINE_FLAG_COMPUTE_LLE);
+        cmd.push_set_uniforms(crate::n64_rdp::N64_RDP_LLE_SLOT, &rdp1);
+        cmd.push_set_uniforms(crate::n64_rdp::N64_RDP_TMEM_SLOT, &tmem);
+        cmd.push_end_pass();
+
+        let mut host = HostWgpuRenderer::new();
+        let mut sw = HostWgpuRenderer::new_software_fallback();
+
+        let r_host_1x = host.execute_wgp1(cmd.as_bytes(), 1).unwrap();
+        let r_sw_1x = sw.execute_wgp1(cmd.as_bytes(), 1).unwrap();
+        assert!(host.last_n64_compute_lle_dispatched());
+        assert!(sw.last_n64_compute_lle_dispatched());
+        assert_eq!((r_host_1x.width, r_host_1x.height), (320, 240));
+        assert_eq!((r_sw_1x.width, r_sw_1x.height), (320, 240));
+        assert_eq!(r_host_1x.metrics.draw_calls, 5);
+        assert_eq!(r_sw_1x.metrics.draw_calls, 5);
+
+        for (label, res) in [("host", &r_host_1x), ("sw", &r_sw_1x)] {
+            let px = |x: usize, y: usize| -> [u8; 4] {
+                let off = (y * 320 + x) * 4;
+                [
+                    res.rgba[off],
+                    res.rgba[off + 1],
+                    res.rgba[off + 2],
+                    res.rgba[off + 3],
+                ]
+            };
+            // Even row (y=4, x=5 => s=0, t=0): Red (255, 0, 0)
+            let p_even = px(5, 4);
+            assert!(
+                p_even[0] > 240 && p_even[1] < 10 && p_even[2] < 10,
+                "{label}: even row RGBA16 expected Red, got {p_even:?}"
+            );
+            // Odd row ^ 4 swap (y=14, x=5 => s=0, t=1): Cyan (0, 255, 255)
+            let p_odd0 = px(5, 14);
+            assert!(
+                p_odd0[0] < 10 && p_odd0[1] > 240 && p_odd0[2] > 240,
+                "{label}: odd row ^4 swap (0,1) expected Cyan, got {p_odd0:?}"
+            );
+            // Odd row ^ 4 swap (y=14, x=25 => s=2, t=1): Yellow (255, 255, 0)
+            let p_odd2 = px(25, 14);
+            assert!(
+                p_odd2[0] > 240 && p_odd2[1] > 240 && p_odd2[2] < 10,
+                "{label}: odd row ^4 swap (2,1) expected Yellow, got {p_odd2:?}"
+            );
+            // CI8 odd row + unswapped TLUT at 2048 + 5*8 (y=10, x=50): Magenta (255, 0, 255)
+            let p_ci8 = px(50, 10);
+            assert!(
+                p_ci8[0] > 240 && p_ci8[1] < 10 && p_ci8[2] > 240,
+                "{label}: CI8 + unswapped TLUT expected Magenta, got {p_ci8:?}"
+            );
+            // Z-buffer overlap (160, 120): Near Red (z=16000) MUST occlude Far Green (z=80000)
+            let p_overlap = px(160, 120);
+            assert!(
+                p_overlap[0] > 240 && p_overlap[1] < 10 && p_overlap[2] < 10,
+                "{label}: Z-buffer near overlap expected Red, got {p_overlap:?}"
+            );
+            // Non-overlapping far region (200, 120): Far Green
+            let p_far = px(200, 120);
+            assert!(
+                p_far[0] < 10 && p_far[1] > 240 && p_far[2] < 10,
+                "{label}: Z-buffer far non-overlap expected Green, got {p_far:?}"
+            );
+        }
+
+        // Exact parity between host wgpu and deterministic SoftwareFallback!
+        assert_rgba_parity(&r_host_1x.rgba, &r_sw_1x.rgba, 1, "N64 Compute LLE 1x");
+
+        // 2x compute supersampling (640x480) + determinism check
+        let r_host_2x = host.execute_wgp1(cmd.as_bytes(), 2).unwrap();
+        let r_sw_2x = sw.execute_wgp1(cmd.as_bytes(), 2).unwrap();
+        let r_sw_2x_repeat = sw.execute_wgp1(cmd.as_bytes(), 2).unwrap();
+        assert_eq!((r_host_2x.width, r_host_2x.height), (640, 480));
+        assert_eq!((r_sw_2x.width, r_sw_2x.height), (640, 480));
+        assert_eq!(r_sw_2x.rgba, r_sw_2x_repeat.rgba);
+        assert_rgba_parity(&r_host_2x.rgba, &r_sw_2x.rgba, 1, "N64 Compute LLE 2x");
+
+        // Dynamic fb_w/fb_h from Slot 4 (400x240 -> 800x480 at 2x)
+        let rdp1_400 = encode_rdp1_packet(400, 240, 2, 2, &rdp_cmds[..4]);
+        let mut cmd_dyn = GpuCommandBuffer::with_capacity(512);
+        cmd_dyn.push_begin_pass(0, 3, 0xFF00_0000, 1.0);
+        cmd_dyn.push_bind_pipeline(ShaderPipelineId::N64Rdp, N64_PIPELINE_FLAG_COMPUTE_LLE);
+        cmd_dyn.push_set_uniforms(crate::n64_rdp::N64_RDP_LLE_SLOT, &rdp1_400);
+        cmd_dyn.push_end_pass();
+        let r_dyn = sw.execute_wgp1(cmd_dyn.as_bytes(), 2).unwrap();
+        assert_eq!((r_dyn.width, r_dyn.height), (800, 480));
+    }
+
+    #[test]
+    fn n64_rdp_virtual_rtt_offscreen_capture_and_bind() {
+        let mut verts = Vec::new();
+        // Quad 0 (for offscreen RTT #1): solid bright yellow (1.0, 0.9, 0.1, 1.0)
+        for (x, y) in [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+            push_n64_vtx(
+                &mut verts,
+                [x, y, 0.0, 1.0],
+                [1.0, 0.9, 0.1, 1.0],
+                [0.0, 0.0],
+                [0.0, 0.0],
+            );
+        }
+        // Quad 1 (for primary RT #0): white shade + UV [0..1] sampling Virtual RTT #1
+        for (x, y, u, v) in [
+            (-0.5, 0.5, 0.0, 0.0),
+            (0.5, 0.5, 1.0, 0.0),
+            (0.5, -0.5, 1.0, 1.0),
+            (-0.5, -0.5, 0.0, 1.0),
+        ] {
+            push_n64_vtx(&mut verts, [x, y, 0.0, 1.0], [1.0; 4], [u, v], [0.0, 0.0]);
+        }
+        let mut idx_bytes = Vec::new();
+        for i in [0u16, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7] {
+            idx_bytes.extend_from_slice(&i.to_le_bytes());
+        }
+
+        let slot0_untextured = pack_n64_slot0(
+            [1.0; 4],
+            [1.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0, 0, 0, 0],
+            320,
+            240,
+            0,
+            1 << 8,
+        );
+        let slot0_sample_rtt = pack_n64_slot0(
+            [1.0; 4],
+            [1.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0, 0, 0, 0],
+            320,
+            240,
+            crate::n64_rdp::N64_TEX_FLAG_TEXTURED | N64_TEX_FLAG_CLAMP_S | N64_TEX_FLAG_CLAMP_T,
+            1 << 8,
+        );
+
+        let mut cmd = GpuCommandBuffer::with_capacity(2048);
+        // Pass 1: render yellow quad directly to offscreen Virtual RTT #1
+        cmd.push_begin_pass(1, 3, 0xFF00_0000, 1.0);
+        cmd.push_bind_pipeline(ShaderPipelineId::N64Rdp, 0);
+        cmd.push_set_viewport(0.0, 0.0, 320.0, 240.0, 0.0, 1.0);
+        cmd.push_set_scissor(0, 0, 320, 240);
+        cmd.push_set_uniforms(0, &slot0_untextured);
+        cmd.push_upload_vertices(N64_RDP_VERTEX_STRIDE as u16, 8, &verts);
+        cmd.push_upload_indices(0, 12, &idx_bytes);
+        cmd.push_draw_indexed(3, 6, 0, 0);
+        cmd.push_end_pass();
+        cmd.push_capture_virtual_rtt(1, 0, 0x0100, 320, 240);
+
+        // Pass 2: clear primary RT #0 to dark blue, bind Virtual RTT #1, draw centered quad
+        cmd.push_begin_pass(0, 3, 0xFF80_1000, 1.0); // R=0, G=16, B=128
+        cmd.push_bind_pipeline(ShaderPipelineId::N64Rdp, 0);
+        cmd.push_set_viewport(0.0, 0.0, 320.0, 240.0, 0.0, 1.0);
+        cmd.push_set_scissor(0, 0, 320, 240);
+        cmd.push_set_uniforms(0, &slot0_sample_rtt);
+        cmd.push_bind_virtual_rtt(0, 1);
+        cmd.push_draw_indexed(3, 6, 6, 0);
+        cmd.push_end_pass();
+
+        let mut host = HostWgpuRenderer::new();
+        let mut sw = HostWgpuRenderer::new_software_fallback();
+        let r_host = host.execute_wgp1(cmd.as_bytes(), 1).unwrap();
+        let r_sw = sw.execute_wgp1(cmd.as_bytes(), 1).unwrap();
+
+        for (label, renderer, res) in [("host", &host, &r_host), ("sw", &sw, &r_sw)] {
+            assert_eq!(res.metrics.pass_count, 2, "{label}: pass_count");
+            assert_eq!(res.metrics.rtt_captures, 1, "{label}: rtt_captures");
+            assert_eq!(res.metrics.rtt_binds, 1, "{label}: rtt_binds");
+
+            // Captured Virtual RTT #1 buffer must contain yellow!
+            let rtt1 = renderer
+                .virtual_rtt_rgba(1)
+                .expect("Virtual RTT #1 captured");
+            let mid = (120 * 320 + 160) * 4;
+            assert!(
+                rtt1[mid] > 240 && rtt1[mid + 1] > 220 && rtt1[mid + 2] < 40,
+                "{label}: RTT #1 expected yellow, got {:?}",
+                &rtt1[mid..mid + 4]
+            );
+
+            // Primary RT #0 center sampled RTT #1 => yellow; corner => dark blue background!
+            assert!(
+                res.rgba[mid] > 240 && res.rgba[mid + 1] > 220 && res.rgba[mid + 2] < 40,
+                "{label}: primary center expected sampled yellow RTT, got {:?}",
+                &res.rgba[mid..mid + 4]
+            );
+            let corner = (10 * 320 + 10) * 4;
+            assert!(
+                res.rgba[corner] < 10
+                    && (res.rgba[corner + 1] as i16 - 16).abs() <= 2
+                    && (res.rgba[corner + 2] as i16 - 128).abs() <= 2,
+                "{label}: primary corner expected dark blue clear, got {:?}",
+                &res.rgba[corner..corner + 4]
+            );
+        }
+        assert_rgba_parity(&r_host.rgba, &r_sw.rgba, 2, "N64 Virtual RTT");
+    }
+
+    #[test]
+    fn n64_rdp_vi_aa_divot_gamma_and_widescreen_flags() {
+        // Fill 320x240 with mid-gray (128, 128, 128) + a 1-px white divot spike at (160, 120).
+        let rdp_cmds: [(u32, u32); 6] = [
+            (0x2D00_0000, ((320u32 << 2) << 12) | (240u32 << 2)),
+            (0x2F00_0000 | (3 << 20), 0), // Fill mode
+            (0x3F00_0000 | (3 << 19), 0), // RGBA32 color image size
+            (0x3700_0000, 0x8080_80FF),   // Mid-gray (128, 128, 128)
+            (0x3600_0000 | ((319u32 << 2) << 12) | (239u32 << 2), 0),
+            (0x3700_0000, 0xFFFF_FFFF),   // White for 1-px spike next
+        ];
+        let mut spike_cmds = rdp_cmds.to_vec();
+        // 1-pixel spike at (160, 120)
+        spike_cmds.push((
+            0x3600_0000 | ((160u32 << 2) << 12) | (120u32 << 2),
+            ((160u32 << 2) << 12) | (120u32 << 2),
+        ));
+        let rdp1 = encode_rdp1_packet(320, 240, 3, 1, &spike_cmds);
+
+        let build = |flags: u16| -> GpuCommandBuffer {
+            let mut cmd = GpuCommandBuffer::with_capacity(512);
+            cmd.push_begin_pass(0, 3, 0xFF00_0000, 1.0);
+            cmd.push_bind_pipeline(ShaderPipelineId::N64Rdp, flags);
+            cmd.push_set_uniforms(crate::n64_rdp::N64_RDP_LLE_SLOT, &rdp1);
+            cmd.push_end_pass();
+            cmd
+        };
+
+        let raw_cmd = build(N64_PIPELINE_FLAG_COMPUTE_LLE);
+        let vi_flags = N64_PIPELINE_FLAG_COMPUTE_LLE
+            | crate::n64_rdp::N64_PIPELINE_FLAG_VI_AA_DIVOT
+            | crate::n64_rdp::N64_PIPELINE_FLAG_VI_GAMMA
+            | crate::n64_rdp::N64_PIPELINE_FLAG_WIDESCREEN_16_9;
+        let vi_cmd = build(vi_flags);
+
+        let mut host = HostWgpuRenderer::new();
+        let mut sw = HostWgpuRenderer::new_software_fallback();
+
+        let raw_sw = sw.execute_wgp1(raw_cmd.as_bytes(), 1).unwrap();
+        let vi_host = host.execute_wgp1(vi_cmd.as_bytes(), 1).unwrap();
+        let vi_sw = sw.execute_wgp1(vi_cmd.as_bytes(), 1).unwrap();
+
+        assert_eq!(host.last_n64_pipeline_flags(), vi_flags);
+        assert_eq!(sw.last_n64_pipeline_flags(), vi_flags);
+
+        let spike_off = (120 * 320 + 160) * 4;
+        let bg_off = (50 * 320 + 50) * 4;
+        // Raw: spike is 255, flat background is 128
+        assert_eq!(raw_sw.rgba[spike_off], 255);
+        assert_eq!(raw_sw.rgba[bg_off], 128);
+
+        // With VI AA/divot + VI gamma:
+        // - Flat background lifts from 128 -> round((128/255)^0.8 * 255) = 147
+        // - 1-px white spike is suppressed by divot median3(128, 255, 128) = 128 -> ~147!
+        for (label, res) in [("host", &vi_host), ("sw", &vi_sw)] {
+            assert!(
+                (res.rgba[bg_off] as i16 - 147).abs() <= 2,
+                "{label}: VI gamma bg expected ~147, got {}",
+                res.rgba[bg_off]
+            );
+            assert!(
+                res.rgba[spike_off] < 165,
+                "{label}: VI divot should suppress 255 spike, got {}",
+                res.rgba[spike_off]
+            );
+        }
+        assert_rgba_parity(&vi_host.rgba, &vi_sw.rgba, 2, "N64 VI AA/Divot/Gamma");
+    }
+
+    #[test]
+    fn n64_rdp_wire_constants_and_wgsl_shader_structure() {
+        assert_eq!(ShaderPipelineId::N64Rdp as u16, 4);
+        assert_eq!(N64_RDP_VERTEX_STRIDE, 48);
+        assert_eq!(N64_RDP_UNIFORM_SLOT0_BYTES, 96);
+        assert_eq!(crate::n64_rdp::N64_RDP1_MAGIC, u32::from_le_bytes(*b"RDP1"));
+        assert_eq!(N64_RDP_TMEM_BYTES, 4096);
+
+        assert!(N64_RDP_HLE_WGSL.contains("fn vs_n64_rdp"));
+        assert!(N64_RDP_HLE_WGSL.contains("fn fs_n64_rdp"));
+        assert!(N64_RDP_LLE_COMPUTE_WGSL.contains("fn cs_n64_rdp_lle"));
+        assert!(N64_RDP_LLE_COMPUTE_WGSL.contains("odd_xor"));
+        assert!(N64_RDP_LLE_COMPUTE_WGSL.contains("z_val * 8.0"));
+        assert!(N64_RDP_COMPOSITE_WGSL.contains("fn vs_main"));
+        assert!(N64_RDP_COMPOSITE_WGSL.contains("fn fs_main"));
     }
 }

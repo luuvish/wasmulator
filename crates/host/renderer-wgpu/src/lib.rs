@@ -15,6 +15,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+mod n64_rdp;
 mod renderer;
 
 /// Host GPU backend identifier shared between server handshake JSON and `FrameMeta.gpu_backend`.
