@@ -5083,3 +5083,148 @@ kind = "file"
 url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RDP/16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleRGBA16B320x240/Cycle1TextureTriangle16BPPRGBA16B320X240.N64"
 dest = "n64/peterlemon/RDP_16BPP_Triangle_TextureTriangle_Cycle1TextureTriangleRGBA16B320x240_Cycle1TextureTriangle16BPPRGBA16B320X240.N64"
 sha256 = "c4df03dab3db71cef8a8e7c34ed082fa13b27b97c113e1eba77067b6c5306673"
+
+# =============================================================================
+# Phase 15 — Sega Dreamcast (DC) Open-Source Hardware Test & Homebrew Suites
+# =============================================================================
+# Clean-room & license audit (docs/systems/dc.md, docs/compliance/trademark-and-assets.md):
+# - ZERO proprietary Dreamcast BIOS (`dc-bios`), Flash (`dc-flash`), font ROMs,
+#   GD-ROM keys, commercial game titles, or commercial disc hashes are committed
+#   to Git or fetched by this manifest.
+# - Strictly excluded (audited — never fetched or referenced as active assets):
+#   - Copyleft (GPL / LGPL): ArtemioUrbina/240pTestSuite (GPL-2.0),
+#     KallistiOS/dcload-ip & KallistiOS/dcload-serial (GPL-2.0),
+#     flyinghead/flycast (GPL-2.0), skmp/reicast-emulator (GPL/LGPL),
+#     washingtondc-emu/washingtondc (GPL-3.0), bucanero/dcvmu-tool (GPL-3.0),
+#     dclxvi/dcdivx (GPL-3.0), TapamN/dcaconv (GPL wav2adpcm components).
+#   - Non-permissive / Noncommercial / Custom resale restriction:
+#     DC-SWAT/DreamShell (PolyForm Noncommercial 1.0.0),
+#     SH4DER-PVR (custom commercial resale restriction on shading libraries).
+#   - No explicit permissive LICENSE file (all rights reserved):
+#     snickerbockers/pvr2_mem_test, fpgadc/dreamcast-tests,
+#     maslevin/dreamcast-samples.
+#   - Commercial-IP / fan-port repos (e.g., pedrobatistalopes/redriver2-dreamcast):
+#     excluded under clean-room asset policy.
+#
+# Verified permissive upstream source-built KallistiOS / Dreamcast suites
+# (no formal prebuilt `.elf`/`.cdi`/`.gdi` GitHub Release binaries published
+# upstream; build locally/in CI with KallistiOS `sh-elf-gcc` / `kos-cc` and
+# `mkdcdisc` into git-ignored `local/test-suites/dc/` for optional Tier 2 cases):
+# - KallistiOS/KallistiOS (BSD-3-Clause / KOS License, verified `doc/license/LICENSE.KOS`
+#   & `LICENSE.md`; attribution required: Megan Potter, Lawrence Sebald & KallistiOS
+#   Contributors): https://github.com/KallistiOS/KallistiOS
+#   Official Dreamcast pseudo-OS & hardware verification examples under `examples/dreamcast/`:
+#   * SH-4 CPU / FPU / MMU / DMA / RAM:
+#     - `examples/dreamcast/basic/fpu/exc`    -> `local/test-suites/dc/kos-examples/fpu_exc.elf`
+#     - `examples/dreamcast/basic/mmu`        -> `local/test-suites/dc/kos-examples/mmu.elf`
+#     - `examples/dreamcast/basic/memtest32`  -> `local/test-suites/dc/kos-examples/memtest32.elf`
+#     - `examples/dreamcast/basic/dma`        -> `local/test-suites/dc/kos-examples/dma.elf`
+#   * PowerVR2 CLX2 TA / OIT / Modifier Volumes / VQ / RTT / Paletted / Bump-Map:
+#     - `examples/dreamcast/pvr/modifier_volume`       -> `local/test-suites/dc/kos-examples/modifier_volume.elf`
+#     - `examples/dreamcast/pvr/modifier_volume_tex`   -> `local/test-suites/dc/kos-examples/modifier_volume_tex.elf`
+#     - `examples/dreamcast/pvr/cheap_shadow`          -> `local/test-suites/dc/kos-examples/cheap_shadow.elf`
+#     - `examples/dreamcast/pvr/texture_render`        -> `local/test-suites/dc/kos-examples/texture_render.elf`
+#     - `examples/dreamcast/pvr/pvrmark_strips_direct` -> `local/test-suites/dc/kos-examples/pvrmark_strips_direct.elf`
+#     - `examples/dreamcast/pvr/palette`               -> `local/test-suites/dc/kos-examples/palette.elf`
+#     - `examples/dreamcast/pvr/bumpmap`               -> `local/test-suites/dc/kos-examples/bumpmap.elf`
+#     - `examples/dreamcast/pvr/strided_texture`       -> `local/test-suites/dc/kos-examples/strided_texture.elf`
+#     - `examples/dreamcast/gldc/basic/vq` (with `utils/vqenc`) -> `local/test-suites/dc/kos-examples/gldc_vq.elf`
+#     - `examples/dreamcast/2ndmix`                    -> `local/test-suites/dc/kos-examples/2ndmix.elf`
+#   * AICA ARM7DI + 64-Channel PCM / ADPCM / DSP Sound:
+#     - `examples/dreamcast/sound/sfx`          -> `local/test-suites/dc/kos-examples/sound_sfx.elf`
+#     - `examples/dreamcast/sound/sfxbuf`       -> `local/test-suites/dc/kos-examples/sound_sfxbuf.elf`
+#     - `examples/dreamcast/sound/multi-stream` -> `local/test-suites/dc/kos-examples/sound_multi_stream.elf`
+#     - `examples/dreamcast/sound/cdda`         -> `local/test-suites/dc/kos-examples/sound_cdda.elf`
+#   * Maple Bus, Jump Pack Rumble & VMU (128 KiB Flash FS + 48x32 LCD):
+#     - `examples/dreamcast/vmu/vmu_lcd`  -> `local/test-suites/dc/kos-examples/vmu_lcd.elf`
+#     - `examples/dreamcast/vmu/vmu_pkg`  -> `local/test-suites/dc/kos-examples/vmu_pkg.elf`
+#     - `examples/dreamcast/vmu/vmu_beep` -> `local/test-suites/dc/kos-examples/vmu_beep.elf`
+#     - `examples/dreamcast/rumble`       -> `local/test-suites/dc/kos-examples/rumble.elf`
+#   * GD-ROM / CD-ROM Optical Sector Streaming:
+#     - `examples/dreamcast/cdrom/stream` -> `local/test-suites/dc/kos-examples/cdrom_stream.elf`
+# - gyrovorbis/sh4zam (MIT, verified root `LICENSE`; Falco Girgis & contributors):
+#   https://github.com/gyrovorbis/sh4zam
+#   Hand-optimized SH-4 FPU/SIMD (`FTRV`, `FIPR`, `FSCA`, `FSRRA`, XMTRX) math
+#   library & hardware unit-test executable (`Sh4zamTests.elf`).
+#   Build: KallistiOS CMake toolchain -> `local/test-suites/dc/sh4zam/Sh4zamTests.elf`
+# - joypad-ai/joypad-tester `dc/` (MIT, verified `LICENSE`):
+#   https://github.com/joypad-ai/joypad-tester
+#   Self-contained Dreamcast controller diagnostic ROM inspecting 4P D-Pad,
+#   A/B/X/Y/Start, analog stick (`LX/LY`), analog `L`/`R` triggers (`LT/RT`),
+#   Jump Pack rumble, and VMU over Maple bus.
+#   Build: KallistiOS (`make` in `dc/`) -> `local/test-suites/dc/joypad-tester/joypad-tester.cdi`
+# - simulant/GLdc / Kazade/GLdc (BSD-2-Clause, verified `LICENSE`; Luke Benstead):
+#   https://gitlab.com/simulant/GLdc  (mirror: https://github.com/Kazade/GLdc)
+#   OpenGL 1.2 wrapper over Dreamcast PowerVR2 TA with `BUILD_TESTS=ON` &
+#   `BUILD_SAMPLES=ON` (VQ textures, multi-texturing, alpha blending, depth sort).
+# - sega-dreamcast/libadx (BSD-2-Clause, verified `LICENSE`):
+#   https://github.com/sega-dreamcast/libadx
+#   CRI ADX ADPCM streaming audio library for Dreamcast AICA (`examples/dreamcast/sound/hello-adx`).
+# - mrneo240/openmenu (BSD-3-Clause, verified `LICENSE.md`; Hayden Kowalchuk):
+#   https://github.com/mrneo240/openmenu
+#   KallistiOS menu exercising PVR2 UI textures, GD-ROM/G1-ATA probing, Maple
+#   input, and VMU icons (`1ST_READ.BIN` / `.cdi`).
+# - travispaul/mlcd (BSD-2-Clause, verified `LICENSE`):
+#   https://github.com/travispaul/mlcd
+#   Maple VMU `48x32` monochrome LCD drawing & protocol test utility.
+#
+# Staged permissive Dreamcast suites awaiting online immutable commit + SHA-256
+# pinning via `python3 tools/test-fetch/fetch-suites.py --print-sha256` (kept
+# commented out with `UNVERIFIED_PIN_REQUIRED`; NEVER fabricate a SHA-256 hash):
+#
+# # Tier 1: SingleStepTests/sh4 (MIT, verified root `LICENSE`)
+# # Hitachi SH-4 Dreamcast single-step instruction vectors (`.json.bin` +
+# # `transcode_json.py`, integer & FPU encodings; excludes `PREF`/`MACH`/`MACL`
+# # and non-`TRAPA` exceptions). Pin exact commit SHA and archive SHA-256 online
+# # before uncommenting:
+# # [[suites]]
+# # id = "dc-single-step-sh4"
+# # system = "dc"
+# # tier = 1
+# # description = "SingleStepTests/sh4 MIT single-step Hitachi SH-4 Dreamcast CPU/FPU instruction vectors (.json.bin + transcode_json.py)"
+# # upstream_repo = "https://github.com/SingleStepTests/sh4"
+# # license = "MIT"
+# # license_url = "https://github.com/SingleStepTests/sh4/blob/main/LICENSE"
+# # attribution = "SingleStepTests contributors"
+# #
+# # [[suites.assets]]
+# # id = "single-step-sh4-archive"
+# # kind = "archive"
+# # archive_format = "zip"
+# # url = "https://github.com/SingleStepTests/sh4/archive/<PIN_COMMIT_SHA>.zip"
+# # dest = "single-step-sh4"
+# # strip_components = 1
+# # expected_files = [
+# #   "LICENSE",
+# #   "transcode_json.py",
+# # ]
+# # sha256 = "UNVERIFIED_PIN_REQUIRED"
+#
+# # Tier 2: Prebuilt permissive KallistiOS homebrew `.elf`/`.cdi` releases
+# # richstokes/dreamcast-homebrew (MIT, verified root `LICENSE`): original
+# # KallistiOS 3D/VMU homebrews (e.g., Gravity Wave, Ridgeline, dcvmu) shipped as
+# # self-booting `.cdi` images and plain `.elf` binaries. Pin an immutable commit/
+# # release artifact URL and verified SHA-256 online before uncommenting:
+# # [[suites]]
+# # id = "dc-homebrew-prebuilt"
+# # system = "dc"
+# # tier = 2
+# # description = "richstokes/dreamcast-homebrew MIT prebuilt KallistiOS 3D/VMU homebrew .elf and .cdi releases"
+# # upstream_repo = "https://github.com/richstokes/dreamcast-homebrew"
+# # license = "MIT"
+# # license_url = "https://github.com/richstokes/dreamcast-homebrew/blob/main/LICENSE"
+# # attribution = "richstokes and KallistiOS contributors"
+# #
+# # [[suites.assets]]
+# # id = "dc-homebrew-gravity-wave-elf"
+# # kind = "file"
+# # url = "https://github.com/richstokes/dreamcast-homebrew/releases/download/<PIN_TAG>/<PIN_ASSET>.elf"
+# # dest = "dc/homebrew/gravity-wave.elf"
+# # sha256 = "UNVERIFIED_PIN_REQUIRED"
+# #
+# # [[suites.assets]]
+# # id = "dc-homebrew-gravity-wave-cdi"
+# # kind = "file"
+# # url = "https://github.com/richstokes/dreamcast-homebrew/releases/download/<PIN_TAG>/<PIN_ASSET>.cdi"
+# # dest = "dc/homebrew/gravity-wave.cdi"
+# # sha256 = "UNVERIFIED_PIN_REQUIRED"
