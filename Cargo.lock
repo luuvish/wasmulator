@@ -2517,6 +2517,7 @@ dependencies = [
  "toml",
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
+ "wasmulator-dc",
  "wasmulator-gb",
  "wasmulator-gba",
  "wasmulator-local-server",
@@ -2613,6 +2614,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-cpu-sh4"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasmulator-jit-native",
+ "wasmulator-jit-wasm",
+]
+
+[[package]]
 name = "wasmulator-cpu-sm83"
 version = "0.1.0"
 dependencies = [
@@ -2643,6 +2654,35 @@ name = "wasmulator-cpu-z80"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "wasmulator-dc"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-cdrom-drive",
+ "wasmulator-core-api",
+ "wasmulator-cpu-arm",
+ "wasmulator-cpu-sh4",
+ "wasmulator-dc-pvr2",
+ "wasmulator-runtime",
+ "wasmulator-sound-aica",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
+name = "wasmulator-dc-pvr2"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasmulator-core-api",
 ]
 
 [[package]]
@@ -2786,6 +2826,7 @@ dependencies = [
  "serde",
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
+ "wasmulator-dc",
  "wasmulator-gb",
  "wasmulator-gba",
  "wasmulator-jit-native",
@@ -3006,6 +3047,16 @@ dependencies = [
  "serde",
  "serde_json",
  "wasmulator-core-api",
+]
+
+[[package]]
+name = "wasmulator-sound-aica"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasmulator-cpu-arm",
 ]
 
 [[package]]
