@@ -95,7 +95,7 @@ cargo run --release -p wasmulator-cli -- serve --serve-web apps/web/dist --roms-
 npx @wasmulator/server --serve-web --roms-dir ~/roms --saves-dir ~/saves
 ```
 
-- **Local dev**: Build the native addon with `cargo build --release -p wasmulator-server-napi` first (no `.node` binaries in Git); `--serve-web` sends COOP/COEP headers for Safari, Chromium, and Firefox.
+- **Local dev**: Build the web bundle (`npm --prefix apps/web run build` to populate `apps/web/dist` for `--serve-web`) and native addon (`cargo build --release -p wasmulator-server-napi`, no `.node` binaries in Git) before running locally; `--serve-web` sends COOP/COEP headers for Safari, Chromium, and Firefox.
 - **Security**: Strict `127.0.0.1` loopback, 128-bit single-use pairing token, `Host`/`Origin` allowlist, and jailed `--roms-dir`/`--saves-dir`/`--firmware-dir` paths. See [`apps/server/README.md`](apps/server/README.md) for the JS/TS `startServer()` API.
 
 ### 3. Native CLI, Full Terminal TUI & GDB Debugger
@@ -182,10 +182,10 @@ python3 tools/test-fetch/fetch-suites.py --system nes
 cargo test --workspace --release
 cargo run --release -p wasmulator-cli -- test-suite --manifest tests/suites/nes.toml
 
-# Run Dual-Host Local Native Server conformance (Rust CLI + Node napi-rs) & Web tests
+# Run Dual-Host Local Native Server conformance (Rust CLI + Node napi-rs) & Web checks
 cargo build --release -p wasmulator-cli -p wasmulator-server-napi
 WASMULATOR_RUST_CLI_BIN="$(pwd)/target/release/wasmulator" npm --prefix apps/server test
-npm --prefix apps/web test
+npm --prefix apps/web run typecheck && npm --prefix apps/web test
 
 # Run full repository compliance gate (SPDX headers, extensions, size limits, paths)
 ./tools/compliance/check-repo.sh --all
