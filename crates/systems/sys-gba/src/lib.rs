@@ -8,7 +8,7 @@
 //! - [`ppu`]: Scanline 2D PPU (`240 × 160` Modes 0–5, 128 OAM sprites, windows, mosaic, 5-bit
 //!   color math, reflective GBA LCD color-correction LUT).
 //! - [`audio`]: 4 DMG legacy PSG channels + Dual 8-bit Signed Direct Sound FIFOs (`FIFO_A`/`FIFO_B`)
-//!   clocked by Timers 0/1 -> `runtime-common::DrcResampler` (16-tap+ SIMD Sinc 48 kHz).
+//!   clocked by Timers 0/1 -> `wasmulator-runtime::DrcResampler` (16-tap+ SIMD Sinc 48 kHz).
 //! - [`hle_bios`]: Clean-room `16 KiB` HLE BIOS (protected read-latch, IRQ trampoline, documented
 //!   SWIs `0x00..=0x2A`), seamlessly overridden when optional BYO `gba-bios` is mounted.
 //! - [`bus`]: `BusArm` impl for `CpuArm<ArmV4T>` with Fastmem 4 KiB pages + Dirty-Page bitset,

@@ -4,7 +4,7 @@
 //! - Diskless HLE BIOS boot with embedded `jis-font` Kanji + interactive keyboard echo
 //! - Master GDC 80×25 text/attributes + CG ports (`$A1/$A3/$A5/$A9`) ANK & JIS Kanji
 //! - Slave GDC 16-color GRB444 + GRCG (TDW/RMW/TCR) + EGC (`$4A0..=$4AE` 16-bit ROP/shifter)
-//! - PC-9821 256-color PEGC (`640×480` 60 Hz) + 80386 PM + 4 KiB Paging + x87 FPU + Stage 2 `runtime-jit`
+//! - PC-9821 256-color PEGC (`640×480` 60 Hz) + 80386 PM + 4 KiB Paging + x87 FPU + Stage 2 `jit-wasm`
 //! - PC-9801-26K / PC-9801-86 (OPNA + PCM FIFO) / CS4231 WSS + PIT Beeper audio (`peak <= 1.0`, 0 NaN/Inf)
 //! - Writable `.fdi`, multi-disk `.d88`, CoW `.hdi` (`WCOV`) overlay round-trip & standalone HDD IPL boot
 //! - `WMLT` SaveState split-run determinism, stride-4 Rewind, Raw RAM cheats, `DebugInspector`,
@@ -366,7 +366,7 @@ fn test_pc9821_pegc_640x480_386_pm_paging_x87_fpu_and_stage2_jit() {
             0xD8, 0xC0,                               // FADD ST(0), ST(0) (4.0)
             0xD9, 0xFA,                               // FSQRT (2.0)
             0xDB, 0x1D, 0x04, 0x00, 0x40, 0x00,       // FISTP DWORD [0x00400004]
-            // Hot 64-iteration 32-bit loop triggering Stage 2 runtime-jit compilation & execution!
+            // Hot 64-iteration 32-bit loop triggering Stage 2 jit-wasm compilation & execution!
             0x31, 0xC0,                               // XOR EAX, EAX
             0xB9, 0x40, 0x00, 0x00, 0x00,             // MOV ECX, 64
             // loop_start:
@@ -406,11 +406,11 @@ fn test_pc9821_pegc_640x480_386_pm_paging_x87_fpu_and_stage2_jit() {
         2080
     );
 
-    // Confirm Stage 2 runtime-jit compiled and executed the hot 32-bit loop!
+    // Confirm Stage 2 jit-wasm compiled and executed the hot 32-bit loop!
     let jit_stats = m.cpu().executor().jit_stats();
     assert!(
         jit_stats.blocks_compiled >= 1 && jit_stats.blocks_executed >= 40,
-        "Stage 2 runtime-jit must compile & execute hot 386 loop, got {jit_stats:?}"
+        "Stage 2 jit-wasm must compile & execute hot 386 loop, got {jit_stats:?}"
     );
 }
 

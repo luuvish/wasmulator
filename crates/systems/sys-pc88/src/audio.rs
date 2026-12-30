@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! NEC PC-8801 audio subsystem: Yamaha YM2203 (OPN) / YM2608 (OPNA Sound Board II) +
 //! hardware beeper (`$40` bit 5 2.4 kHz tone + bit 7 1-bit click) mixed into
-//! `runtime-common`'s 16-tap+ SIMD windowed-Sinc 48 kHz `DrcResampler`.
+//! `wasmulator-runtime`'s 16-tap+ SIMD windowed-Sinc 48 kHz `DrcResampler`.
 //!
 //! Zero heap allocations and zero `dyn` dispatch in sample-generation hot loops.
 

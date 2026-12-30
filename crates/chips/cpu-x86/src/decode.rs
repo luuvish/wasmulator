@@ -31,7 +31,7 @@ pub mod insn_flag {
     pub const HAS_MODRM: u8 = 1 << 3;
     /// Instruction has a valid 32-bit SIB byte.
     pub const HAS_SIB: u8 = 1 << 4;
-    /// Eligible for direct Stage 2 `runtime-jit` integer lowering.
+    /// Eligible for direct Stage 2 `jit-wasm` integer lowering.
     pub const JIT_SUPPORTED: u8 = 1 << 5;
 }
 

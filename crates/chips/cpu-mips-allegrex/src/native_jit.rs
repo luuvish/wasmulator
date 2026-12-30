@@ -54,7 +54,7 @@ pub mod native_ctx_off {
     pub const SIZE: usize = 156;
 }
 
-/// Shared [`JitContextLayout`] describing [`native_ctx_off`] for `runtime-native-jit`.
+/// Shared [`JitContextLayout`] describing [`native_ctx_off`] for `jit-native`.
 pub const ALLEGREX_JIT_LAYOUT: JitContextLayout = JitContextLayout {
     ctx_size: native_ctx_off::SIZE,
     pc_off: native_ctx_off::PC,
@@ -71,7 +71,7 @@ pub struct AllegrexNativeJitStats {
     pub jit_hits: u64,
     /// Total block executions served by Stage 1 [`DecodedBlockCache`] fallback.
     pub ir_hits: u64,
-    /// Underlying `runtime-native-jit` code cache statistics.
+    /// Underlying `jit-native` code cache statistics.
     pub native_cache: NativeJitStats,
 }
 
@@ -1808,7 +1808,7 @@ impl AllegrexNativeJitBackend {
         self.native_stats().blocks_compiled
     }
 
-    /// Returns the underlying `runtime-native-jit` statistics snapshot.
+    /// Returns the underlying `jit-native` statistics snapshot.
     #[inline]
     #[must_use]
     pub fn native_stats(&self) -> NativeJitStats {

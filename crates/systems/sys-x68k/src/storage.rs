@@ -3,7 +3,7 @@
 //! - Dual 5.25" 2HD Floppy Drives (`FDD0`, `FDD1`) via `wasmulator-fdc-disk::Upd765`
 //!   supporting writable `.xdf`, `.dim`, and `.d88` images with live hot-swap & export.
 //! - SASI (`$E96000..$E9600F`) & Fujitsu MB89352 SCSI SPC (`$EA0000..$EA1FFF`) HDD controller
-//!   wrapping ANY mounted `HDD0` (`Box<dyn BlockStorage>`) inside `runtime-common::CowBlockStorage`
+//!   wrapping ANY mounted `HDD0` (`Box<dyn BlockStorage>`) inside `wasmulator-runtime::CowBlockStorage`
 //!   so >64 MiB `.hdf`/`.hds` images boot with zero base-image RAM duplication and persist sparse
 //!   dirty 4 KiB blocks in the canonical 32-byte-header `WCOV` v1 format.
 

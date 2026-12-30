@@ -256,7 +256,7 @@ pub struct JitLoweredBlock {
     pub ops: Vec<JitIrOp>,
 }
 
-/// Lower a Stage 1 [`DecodedBlock`] into flat [`JitIrOp`]s for Wave 2 `runtime-jit`.
+/// Lower a Stage 1 [`DecodedBlock`] into flat [`JitIrOp`]s for Wave 2 `jit-wasm`.
 #[cfg(feature = "alloc")]
 pub fn lower_block_to_jit_ir(block: &DecodedBlock) -> JitLoweredBlock {
     let mut ops = Vec::with_capacity(block.len() * 2);

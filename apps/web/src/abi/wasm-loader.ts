@@ -486,7 +486,7 @@ export function normalizeRustDescriptor(slug: SystemSlug, jsonText: string): Sys
 }
 
 /**
- * Decodes a `wasm-bridge` packed `u16` rumble word (`low_motor | (high_motor << 8)`)
+ * Decodes a `wasm-abi` packed `u16` rumble word (`low_motor | (high_motor << 8)`)
  * into a `[lowMotor, highMotor]` tuple in `0..255`.
  */
 export function decodeRumbleU16(packed: number): RumblePair {
@@ -495,7 +495,7 @@ export function decodeRumbleU16(packed: number): RumblePair {
 }
 
 /**
- * Reads 4-player rumble intensities (`[[low, high]; 4]`) from a `wasm-bridge` instance:
+ * Reads 4-player rumble intensities (`[[low, high]; 4]`) from a `wasm-abi` instance:
  * prefers zero-allocation scalar `last_frame_rumble(port)` (`port 0..3`), falls back to
  * `last_frame_summary_json().rumble` if present, and safely defaults to all zeros when absent.
  */

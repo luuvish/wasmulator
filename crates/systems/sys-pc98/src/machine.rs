@@ -142,7 +142,7 @@ impl Pc98Machine {
         }
     }
 
-    /// Explicitly enables or disables Stage 2 `runtime-jit` dynamic WASM-JIT execution.
+    /// Explicitly enables or disables Stage 2 `jit-wasm` dynamic WASM-JIT execution.
     pub fn set_jit_enabled(&mut self, enabled: bool) {
         self.cpu.executor_mut().set_enabled(enabled);
     }
@@ -266,7 +266,7 @@ impl Pc98Machine {
         self.bus.storage.hdd_cow_stats().to_json_string()
     }
 
-    /// Returns JSON Stage 2 `runtime-jit` telemetry matching Web UI contract:
+    /// Returns JSON Stage 2 `jit-wasm` telemetry matching Web UI contract:
     /// `{"enabled":bool,"blocksCompiled":u64,"blocksExecuted":u64,"smcInvalidations":u64,"bailouts":u64}`.
     pub fn jit_stats_json(&self) -> String {
         let exec = self.cpu.executor();

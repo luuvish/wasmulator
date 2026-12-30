@@ -9,7 +9,7 @@
 //! - Pure integer fixed-point synthesis for bit-exact cross-target determinism (CLI & WASM)
 //! - Native X68000 YM2151 clock (`4.000 MHz` -> `62,500 Hz` internal output rate) and
 //!   OKI MSM6258 ADPCM (`3.9` / `5.2` / `7.8` / `10.4` / `15.6 kHz` from `4 MHz` / `8 MHz`
-//!   master clocks), ready to mix directly into `runtime-common`'s 16-tap+ SIMD Sinc DRC resampler.
+//!   master clocks), ready to mix directly into `wasmulator-runtime`'s 16-tap+ SIMD Sinc DRC resampler.
 
 #![no_std]
 #![forbid(unsafe_code)]

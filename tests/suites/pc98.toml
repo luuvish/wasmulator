@@ -10,9 +10,9 @@
 # Zero `.fdi`/`.hdi` disk images, proprietary NEC ROMs, or binary files are committed to Git.
 #
 # Full Tier 1 shared silicon & engine suites (`cpu-x86` 8086/V30/286/386DX + 80387 x87 FPU +
-# Stage 2 `runtime-jit`, YM2203/YM2608 `sound-opn`, uPD765A `fdc-disk`, embedded JIS X 0208
+# Stage 2 `jit-wasm`, YM2203/YM2608 `sound-opn`, uPD765A `fdc-disk`, embedded JIS X 0208
 # `jis-font`, `cdrom-drive`, and `sys-pc98` Dual-uPD7220/GRCG/EGC/PEGC/CoW/HLE/BYO) run via:
-#   cargo test -p wasmulator-runtime-jit --release
+#   cargo test -p wasmulator-jit-wasm --release
 #   cargo test -p wasmulator-cpu-x86 --release
 #   cargo test -p wasmulator-sound-opn --release
 #   cargo test -p wasmulator-fdc-disk --release
