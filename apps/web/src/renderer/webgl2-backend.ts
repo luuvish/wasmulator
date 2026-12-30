@@ -3493,7 +3493,8 @@ export class WebGl2Backend implements RenderBackend {
 
       if (cullBits === DC_CULL_MODE.CULL_CCW || cullBits === DC_CULL_MODE.CULL_CW) {
         gl.enable?.(gl.CULL_FACE);
-        gl.cullFace?.(cullBits === DC_CULL_MODE.CULL_CW ? gl.FRONT : gl.BACK);
+        gl.frontFace?.(gl.CCW);
+        gl.cullFace?.(cullBits === DC_CULL_MODE.CULL_CCW ? gl.FRONT : gl.BACK);
       } else {
         gl.disable?.(gl.CULL_FACE);
       }
@@ -3534,6 +3535,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.bindBufferBase?.(gl.UNIFORM_BUFFER, 1, res.uboSlot1);
     applyDcGlPipelineState(activePipelineFlags);
     gl.viewport(0, 0, res.targetWidth, res.targetHeight);
+    gl.depthRange?.(0, 1);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, activeTex);
     if (res.uTex) gl.uniform1i(res.uTex, 0);

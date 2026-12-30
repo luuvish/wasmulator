@@ -5849,6 +5849,9 @@ export function executeDcPvr2CpuReference(
           r = r * (1 - fogA) + slot0.fogColor[0] * fogA;
           g = g * (1 - fogA) + slot0.fogColor[1] * fogA;
           b = b * (1 - fogA) + slot0.fogColor[2] * fogA;
+          if (fogMode === DC_FOG_MODE.TABLE2) {
+            a = fogA;
+          }
         } else if (fogMode === DC_FOG_MODE.VERTEX) {
           const rawFog = w0 * v0.oa + w1 * v1.oa + w2 * v2.oa;
           const fogA = Math.max(slot0.fogParams[1], Math.min(slot0.fogParams[2], rawFog));

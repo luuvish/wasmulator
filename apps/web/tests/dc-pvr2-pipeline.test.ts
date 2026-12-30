@@ -50,6 +50,7 @@ import {
   evalDcPvr2TableFog,
   executeDcPvr2CpuReference,
   GpuCommandStreamBuilder,
+  GpuIndexFormat,
   GpuPrimitiveTopology,
   packDcPvr2BindFlags,
   packDcPvr2DisplayCtrl,
@@ -439,12 +440,20 @@ test("DC PVR2 WGSL & GLSL shader files stay byte-exact with dc-pvr2-shaders.ts a
   assert.ok(DC_PVR2_WGSL.includes("fn vs_dc_pvr2_resolve("));
   assert.ok(DC_PVR2_WGSL.includes("fn fs_dc_pvr2_resolve("));
   assert.ok(DC_PVR2_WGSL.includes("fn dc_eval_table_fog("));
+  assert.ok(DC_PVR2_WGSL.includes("dc_eval_table_fog(in.pos.z)"), "WGSL fog must use linear screen-space in.pos.z");
+  assert.ok(DC_PVR2_WGSL.includes("bitcast<u32>(in.pos.z)"), "WGSL OIT depth_bits must use linear screen-space in.pos.z");
+  assert.ok(!DC_PVR2_WGSL.includes("@location(3) inv_w"), "WGSL must not perspective-interpolate inv_w");
+  assert.ok(DC_PVR2_WGSL.includes("select(col.a, fog_a, fog_mode == 3u)"), "WGSL TABLE2 fog must set alpha = fog_a");
+  assert.ok(DC_PVR2_WGSL.includes("(list_type == 0u || list_type == 4u) && pidx < arrayLength(&mv_mask)"), "WGSL non-OIT blend must not overwrite opaque mv_mask");
   assert.ok(DC_PVR2_COMPOSITE_WGSL.includes("fn fs_main("));
 
   // Approximate WebGL2 GLSL ES 3.00 structural checks
   assert.ok(DC_PVR2_GLSL.includes("uniform DcPvr2UniformSlot0"));
   assert.ok(DC_PVR2_GLSL.includes("uniform DcPvr2FogTable"));
   assert.ok(DC_PVR2_GLSL.includes("float dcEvalTableFog("));
+  assert.ok(DC_PVR2_GLSL.includes("dcEvalTableFog(gl_FragCoord.z)"), "GLSL fog must use linear screen-space gl_FragCoord.z");
+  assert.ok(!DC_PVR2_GLSL.includes("v_inv_w"), "GLSL must not perspective-interpolate v_inv_w");
+  assert.ok(DC_PVR2_GLSL.includes("if (fog_mode == 3u)"), "GLSL TABLE2 fog must set col.a = fog_a");
   assert.ok(DC_PVR2_COMPOSITE_GLSL_FRAG.includes("#version 300 es"));
 
   const glslVert = buildDcPvr2GlslVertexSource();
@@ -664,9 +673,13 @@ function createMockWebGpuEnv() {
   g.GPUMapMode = { READ: 1 };
 
   const createdPipelines: string[] = [];
+  const createdPipelineDescs: Array<{ label: string; frontFace?: string; cullMode?: string }> = [];
   const createdShaders: string[] = [];
   const createdBuffers: Array<{ label: string; destroyed: boolean }> = [];
   const createdTextures: Array<{ label: string; destroyed: boolean }> = [];
+  const bufferWrites: Array<{ label: string; offset: number; byteLength: number }> = [];
+  const boundVertexOffsets: number[] = [];
+  const boundIndexOffsets: number[] = [];
   let submitCount = 0;
   let passCount = 0;
   let drawCount = 0;
@@ -690,6 +703,7 @@ function createMockWebGpuEnv() {
       createdBuffers.push(rec);
       const backing = new ArrayBuffer(Math.min(desc.size, 4096));
       return {
+        label: rec.label,
         destroy: () => {
           rec.destroyed = true;
         },
@@ -707,9 +721,18 @@ function createMockWebGpuEnv() {
       createdShaders.push(desc.label ?? "mod");
       return { label: desc.label ?? "mod", code: desc.code };
     },
-    createRenderPipeline: (desc: { label?: string }) => {
-      createdPipelines.push(desc.label ?? "rp");
-      return { label: desc.label ?? "rp" };
+    createRenderPipeline: (desc: {
+      label?: string;
+      primitive?: { frontFace?: string; cullMode?: string };
+    }) => {
+      const label = desc.label ?? "rp";
+      createdPipelines.push(label);
+      createdPipelineDescs.push({
+        label,
+        frontFace: desc.primitive?.frontFace,
+        cullMode: desc.primitive?.cullMode,
+      });
+      return { label };
     },
     createCommandEncoder: () => ({
       beginRenderPass: () => {
@@ -717,8 +740,12 @@ function createMockWebGpuEnv() {
         return {
           setPipeline: () => {},
           setBindGroup: () => {},
-          setVertexBuffer: () => {},
-          setIndexBuffer: () => {},
+          setVertexBuffer: (_slot: number, _buf: unknown, offset = 0) => {
+            boundVertexOffsets.push(offset);
+          },
+          setIndexBuffer: (_buf: unknown, _fmt: string, offset = 0) => {
+            boundIndexOffsets.push(offset);
+          },
           setViewport: () => {},
           setScissorRect: () => {},
           draw: () => {
@@ -737,7 +764,17 @@ function createMockWebGpuEnv() {
       finish: () => ({}),
     }),
     queue: {
-      writeBuffer: () => {},
+      writeBuffer: (
+        buf: { label?: string },
+        offset: number,
+        data: ArrayBufferView | ArrayBuffer,
+        _dataOffset?: number,
+        size?: number,
+      ) => {
+        const byteLength =
+          size ?? (ArrayBuffer.isView(data) ? data.byteLength : data.byteLength);
+        bufferWrites.push({ label: buf.label ?? "buf", offset, byteLength });
+      },
       writeTexture: () => {},
       submit: () => {
         submitCount++;
@@ -768,9 +805,13 @@ function createMockWebGpuEnv() {
     device,
     canvas,
     createdPipelines,
+    createdPipelineDescs,
     createdShaders,
     createdBuffers,
     createdTextures,
+    bufferWrites,
+    boundVertexOffsets,
+    boundIndexOffsets,
     getStats: () => ({ submitCount, passCount, drawCount, copyTexToBufCount }),
     restore,
   };
@@ -1021,4 +1062,263 @@ test("WebGl2Backend executes approximate SHADER_DC_PVR2 fallback cleanly (Slot 0
   );
   assert.equal(presentMetrics.backend, "webgl2");
   backend.dispose();
+});
+
+test("DC PVR2 parity regressions: CULL_CCW/CULL_CW across CPU/WebGPU/WebGL2, TABLE2 fog alpha & multi-upload VBO/IBO offsets", async () => {
+  const makeTri = (
+    pts: ReadonlyArray<readonly [number, number]>,
+    color: readonly [number, number, number, number],
+  ): Uint8Array => {
+    const out = new Uint8Array(3 * DC_PVR2_VERTEX_STRIDE_BYTES);
+    const f = new Float32Array(out.buffer);
+    for (let i = 0; i < 3; i++) {
+      const o = i * 16;
+      f[o] = pts[i]![0];
+      f[o + 1] = pts[i]![1];
+      f[o + 2] = 0.6;
+      f[o + 3] = 0.6;
+      f[o + 4] = color[0];
+      f[o + 5] = color[1];
+      f[o + 6] = color[2];
+      f[o + 7] = color[3];
+    }
+    return out;
+  };
+
+  // Screen-space CW triangle (top -> bottom-right -> bottom-left) vs screen-space CCW triangle
+  const cwTri = makeTri(
+    [
+      [0.0, 0.6],
+      [0.6, -0.6],
+      [-0.6, -0.6],
+    ],
+    [1.0, 0.0, 0.0, 1.0],
+  );
+  const ccwTri = makeTri(
+    [
+      [0.0, 0.6],
+      [-0.6, -0.6],
+      [0.6, -0.6],
+    ],
+    [0.0, 1.0, 0.0, 1.0],
+  );
+
+  const buildCullStream = (cullMode: 2 | 3, triBytes: Uint8Array, fogMode: 0 | 2 | 3 = 2): Uint8Array => {
+    const b = new GpuCommandStreamBuilder(4096);
+    const slot0 = createDefaultDcPvr2Slot0(1, 320, 240);
+    const flags = packDcPvr2BindFlags({
+      listType: DC_LIST_TYPE.OPAQUE,
+      depthWrite: true,
+      depthFunc: DC_DEPTH_FUNC.GEQUAL,
+      useAlpha: true,
+      fogMode,
+      cullMode,
+    });
+    slot0.fogColor = [0.2, 0.4, 0.8, 1.0];
+    slot0.flagsExt = [flags, 0, 0, packDcPvr2DisplayCtrl({})];
+    b.pushBeginPass(0, 3, 0xff000000, 0.0);
+    b.pushSetViewport(0, 0, 320, 240, 0, 1);
+    b.pushSetScissor(0, 0, 320, 240);
+    b.pushSetUniforms(1, packDcPvr2FogTable(new Float32Array(128).fill(0.25)));
+    b.pushBindPipeline(ShaderPipelineId.DcPvr2, flags);
+    b.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+    b.pushUploadVertices(DC_PVR2_VERTEX_STRIDE_BYTES, 3, triBytes);
+    b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 3);
+    b.pushEndPass();
+    return b.toOwnedBytes();
+  };
+
+  // 1. CPU reference CULL_CCW (2) keeps CW & culls CCW; CULL_CW (3) keeps CCW & culls CW
+  const cpuCullCcw_cw = executeDcPvr2CpuReference(buildCullStream(DC_CULL_MODE.CULL_CCW, cwTri), 1, true);
+  const cpuCullCcw_ccw = executeDcPvr2CpuReference(buildCullStream(DC_CULL_MODE.CULL_CCW, ccwTri), 1, true);
+  const cpuCullCw_cw = executeDcPvr2CpuReference(buildCullStream(DC_CULL_MODE.CULL_CW, cwTri), 1, true);
+  const cpuCullCw_ccw = executeDcPvr2CpuReference(buildCullStream(DC_CULL_MODE.CULL_CW, ccwTri), 1, true);
+
+  assert.equal(readCenterRgba(cpuCullCcw_cw.pixels, 320, 240)[0], 255, "CULL_CCW must keep CW triangle");
+  assert.equal(readCenterRgba(cpuCullCcw_ccw.pixels, 320, 240)[1], 0, "CULL_CCW must cull CCW triangle");
+  assert.equal(readCenterRgba(cpuCullCw_cw.pixels, 320, 240)[0], 0, "CULL_CW must cull CW triangle");
+  assert.equal(readCenterRgba(cpuCullCw_ccw.pixels, 320, 240)[1], 255, "CULL_CW must keep CCW triangle");
+
+  // 2. fog_mode == 3 (TABLE2) replaces alpha with fog_a (~0.25 -> 64) while fog_mode == 0 (TABLE) preserves alpha (255)
+  const fogTable0 = executeDcPvr2CpuReference(buildCullStream(DC_CULL_MODE.CULL_CCW, cwTri, DC_FOG_MODE.TABLE), 1, true);
+  const fogTable2 = executeDcPvr2CpuReference(buildCullStream(DC_CULL_MODE.CULL_CCW, cwTri, DC_FOG_MODE.TABLE2), 1, true);
+  assert.equal(readCenterRgba(fogTable0.pixels, 320, 240)[3], 255, "TABLE fog preserves original alpha");
+  const t2Alpha = readCenterRgba(fogTable2.pixels, 320, 240)[3];
+  assert.ok(Math.abs(t2Alpha - 64) <= 2, `TABLE2 fog must set alpha = fog_a (~64), got ${t2Alpha}`);
+
+  // 3. WebGpuBackend: CULL_CCW -> frontFace:"ccw" + cullMode:"front", CULL_CW -> cullMode:"back",
+  //    AND multi-UploadVertices / multi-UploadIndices advance non-zero VBO/IBO offsets without overwriting offset 0!
+  const multiBuilder = new GpuCommandStreamBuilder(8192);
+  const slot0 = createDefaultDcPvr2Slot0(1, 320, 240);
+  const flagsCullCcw = packDcPvr2BindFlags({ listType: DC_LIST_TYPE.OPAQUE, cullMode: DC_CULL_MODE.CULL_CCW });
+  const flagsCullCw = packDcPvr2BindFlags({ listType: DC_LIST_TYPE.OPAQUE, cullMode: DC_CULL_MODE.CULL_CW });
+  const idxBytes1 = new Uint8Array(new Uint16Array([0, 1, 2]).buffer); // 6 bytes -> 8-byte aligned
+  const idxBytes2 = new Uint8Array(new Uint16Array([0, 1, 2]).buffer);
+
+  multiBuilder.pushBeginPass(0, 3, 0xff000000, 0.0);
+  multiBuilder.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+  multiBuilder.pushBindPipeline(ShaderPipelineId.DcPvr2, flagsCullCcw);
+  multiBuilder.pushUploadVertices(DC_PVR2_VERTEX_STRIDE_BYTES, 3, cwTri);
+  multiBuilder.pushUploadIndices(GpuIndexFormat.Uint16, 3, idxBytes1);
+  multiBuilder.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, 3, 0, 0);
+
+  multiBuilder.pushBindPipeline(ShaderPipelineId.DcPvr2, flagsCullCw);
+  multiBuilder.pushUploadVertices(DC_PVR2_VERTEX_STRIDE_BYTES, 3, ccwTri);
+  multiBuilder.pushUploadIndices(GpuIndexFormat.Uint16, 3, idxBytes2);
+  multiBuilder.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, 3, 0, 0);
+
+  multiBuilder.pushUploadVertices(DC_PVR2_VERTEX_STRIDE_BYTES, 3, cwTri);
+  multiBuilder.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 3);
+  multiBuilder.pushEndPass();
+
+  const multiStream = multiBuilder.toOwnedBytes();
+
+  const env = createMockWebGpuEnv();
+  const nav = globalThis.navigator;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      gpu: {
+        requestAdapter: async () => ({ requestDevice: async () => env.device }),
+        getPreferredCanvasFormat: () => "bgra8unorm",
+      },
+    },
+  });
+  try {
+    const gpuBackend = await WebGpuBackend.create(env.canvas as unknown as HTMLCanvasElement);
+    assert.ok(gpuBackend !== null);
+    gpuBackend.executeGpuCommands(multiStream, 1, 1);
+
+    const frontPl = env.createdPipelineDescs.find((p) => p.label.includes(":front:"));
+    const backPl = env.createdPipelineDescs.find((p) => p.label.includes(":back:"));
+    assert.ok(frontPl && frontPl.frontFace === "ccw" && frontPl.cullMode === "front", "CULL_CCW must use frontFace=ccw + cullMode=front");
+    assert.ok(backPl && backPl.frontFace === "ccw" && backPl.cullMode === "back", "CULL_CW must use frontFace=ccw + cullMode=back");
+
+    const vboWrites = env.bufferWrites.filter((w) => w.label === "wmul-dc-pvr2-vbo").map((w) => w.offset);
+    const iboWrites = env.bufferWrites.filter((w) => w.label === "wmul-dc-pvr2-ibo").map((w) => w.offset);
+    assert.deepEqual(vboWrites, [0, 192, 384], "3 x 3-vertex uploads must advance VBO offsets [0, 192, 384]");
+    assert.deepEqual(iboWrites, [0, 8], "2 x 6-byte u16 index uploads must advance 4B-aligned IBO offsets [0, 8]");
+    assert.ok(env.boundVertexOffsets.includes(192) && env.boundVertexOffsets.includes(384), "setVertexBuffer must bind non-zero offsets");
+    assert.ok(env.boundIndexOffsets.includes(8), "setIndexBuffer must bind non-zero offset");
+
+    gpuBackend.dispose();
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: nav });
+    env.restore();
+  }
+
+  // 4. WebGl2Backend: frontFace(gl.CCW) + cullFace(gl.FRONT) for CULL_CCW and cullFace(gl.BACK) for CULL_CW
+  const frontFaces: number[] = [];
+  const cullFaces: number[] = [];
+  const glStub: Record<string, unknown> = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    RGBA8: 0x8058,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_SHORT: 0x1403,
+    UNSIGNED_INT: 0x1405,
+    FLOAT: 0x1406,
+    CLAMP_TO_EDGE: 0x812f,
+    REPEAT: 0x2901,
+    NEAREST: 0x2600,
+    LINEAR: 0x2601,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    DEPTH_TEST: 0x0b71,
+    SCISSOR_TEST: 0x0c11,
+    BLEND: 0x0be2,
+    CULL_FACE: 0x0b44,
+    CCW: 0x0901,
+    FRONT: 0x0404,
+    BACK: 0x0405,
+    TRIANGLES: 0x0004,
+    FRAMEBUFFER: 0x8d40,
+    RENDERBUFFER: 0x8d41,
+    DEPTH_COMPONENT24: 0x81a6,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_ATTACHMENT: 0x8d00,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    UNIFORM_BUFFER: 0x8a11,
+    DYNAMIC_DRAW: 0x88e8,
+    GEQUAL: 0x0206,
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => "",
+    deleteShader: () => {},
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => "",
+    deleteProgram: () => {},
+    getUniformLocation: () => ({}),
+    getUniformBlockIndex: () => 0,
+    uniformBlockBinding: () => {},
+    createVertexArray: () => ({}),
+    bindVertexArray: () => {},
+    deleteVertexArray: () => {},
+    createBuffer: () => ({}),
+    bindBuffer: () => {},
+    bindBufferBase: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    deleteBuffer: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    createTexture: () => ({}),
+    bindTexture: () => {},
+    deleteTexture: () => {},
+    activeTexture: () => {},
+    texParameteri: () => {},
+    pixelStorei: () => {},
+    texImage2D: () => {},
+    createFramebuffer: () => ({}),
+    bindFramebuffer: () => {},
+    framebufferTexture2D: () => {},
+    framebufferRenderbuffer: () => {},
+    deleteFramebuffer: () => {},
+    createRenderbuffer: () => ({}),
+    bindRenderbuffer: () => {},
+    renderbufferStorage: () => {},
+    deleteRenderbuffer: () => {},
+    viewport: () => {},
+    depthRange: () => {},
+    depthFunc: () => {},
+    depthMask: () => {},
+    frontFace: (mode: number) => frontFaces.push(mode),
+    cullFace: (mode: number) => cullFaces.push(mode),
+    clearColor: () => {},
+    clearDepth: () => {},
+    clear: () => {},
+    enable: () => {},
+    disable: () => {},
+    useProgram: () => {},
+    uniform1i: () => {},
+    drawArrays: () => {},
+    drawElements: () => {},
+  };
+  const glBackend = WebGl2Backend.create({
+    width: 320,
+    height: 240,
+    getContext: (kind: string) => (kind === "webgl2" ? glStub : null),
+  } as unknown as HTMLCanvasElement);
+  assert.ok(glBackend !== null);
+  glBackend.executeGpuCommands(multiStream, 1, 1);
+  assert.ok(frontFaces.length >= 2 && frontFaces.every((f) => f === 0x0901), "WebGL2 must set frontFace(gl.CCW)");
+  assert.ok(cullFaces.includes(0x0404) && cullFaces.includes(0x0405), "WebGL2 must map CULL_CCW->FRONT (0x0404) and CULL_CW->BACK (0x0405)");
+  assert.equal(cullFaces[0], 0x0404, "First draw (CULL_CCW) must cull gl.FRONT");
+  glBackend.dispose();
 });

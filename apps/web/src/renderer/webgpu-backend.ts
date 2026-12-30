@@ -1924,9 +1924,13 @@ export class WebGpuBackend implements RenderBackend {
    * Odd u16 index buffers (e.g. 1 triangle = 3 u16 = 6 bytes) are zero-padded to 4-byte alignment.
    */
   private writeBufferAligned4(buffer: GPUBuffer, data: Uint8Array): void {
+    this.writeBufferAligned4At(buffer, 0, data);
+  }
+
+  private writeBufferAligned4At(buffer: GPUBuffer, offset: number, data: Uint8Array): void {
     const len = data.byteLength;
     if ((len & 3) === 0) {
-      this.device.queue.writeBuffer(buffer, 0, data as unknown as BufferSource);
+      this.device.queue.writeBuffer(buffer, offset, data as unknown as BufferSource);
       return;
     }
     const alignedLen = (len + 3) & ~3;
@@ -1939,7 +1943,7 @@ export class WebGpuBackend implements RenderBackend {
     for (let i = len; i < alignedLen; i++) {
       this.uploadPadScratch[i] = 0;
     }
-    this.device.queue.writeBuffer(buffer, 0, this.uploadPadScratch, 0, alignedLen);
+    this.device.queue.writeBuffer(buffer, offset, this.uploadPadScratch, 0, alignedLen);
   }
 
   private rebuild3dTargets(
@@ -5210,18 +5214,43 @@ export class WebGpuBackend implements RenderBackend {
     const disp = detectDcDisplayDimensions(cmdBytes);
     const res = this.ensureDcPvr2Resources(scale, disp.width, disp.height);
 
-    // Pre-scan Slot 0 and BindPipeline mutations so the dynamic uniform ring buffer grows
-    // BEFORE any render pass binds it.
+    // Pre-scan Slot 0, BindPipeline, UploadVertices, and UploadIndices sizes so all dynamic
+    // GPU buffers grow BEFORE opening any render pass and multi-upload frames advance cleanly
+    // without overwriting offset 0 on real WebGPU queues.
     let slot0WritesNeeded = 2;
+    let totalVertexUploadBytes = 0;
+    let totalIndexUploadBytes = 0;
     for (const cmd of iterateGpuCommands(cmdBytes)) {
       if (
         (cmd.opcode === GpuCommandOpcode.SetUniforms && cmd.slot === 0) ||
         cmd.opcode === GpuCommandOpcode.BindPipeline
       ) {
         slot0WritesNeeded++;
+      } else if (cmd.opcode === GpuCommandOpcode.UploadVertices) {
+        totalVertexUploadBytes += Math.max(4, (cmd.data.byteLength + 3) & ~3);
+      } else if (cmd.opcode === GpuCommandOpcode.UploadIndices) {
+        totalIndexUploadBytes += Math.max(4, (cmd.data.byteLength + 3) & ~3);
       }
     }
     this.ensureDcSlot0Capacity(res, slot0WritesNeeded);
+    if (totalVertexUploadBytes > res.vertexCapacityBytes) {
+      res.vertexBuffer.destroy();
+      res.vertexCapacityBytes = Math.max(totalVertexUploadBytes, res.vertexCapacityBytes * 2);
+      res.vertexBuffer = this.device.createBuffer({
+        label: "wmul-dc-pvr2-vbo",
+        size: res.vertexCapacityBytes,
+        usage: (GPUBufferUsage.VERTEX ?? 0x20) | GPUBufferUsage.COPY_DST,
+      });
+    }
+    if (totalIndexUploadBytes > res.indexCapacityBytes) {
+      res.indexBuffer.destroy();
+      res.indexCapacityBytes = Math.max(totalIndexUploadBytes, res.indexCapacityBytes * 2);
+      res.indexBuffer = this.device.createBuffer({
+        label: "wmul-dc-pvr2-ibo",
+        size: res.indexCapacityBytes,
+        usage: (GPUBufferUsage.INDEX ?? 0x10) | GPUBufferUsage.COPY_DST,
+      });
+    }
 
     // Reset per-frame OIT linked-list allocator counter[0] = 0, counter[1] = oitMaxNodes
     this.device.queue.writeBuffer(
@@ -5249,6 +5278,10 @@ export class WebGpuBackend implements RenderBackend {
     let activePipelineFlags = new DataView(this.dcSlot0Scratch.buffer).getUint32(80, true) & 0xffff;
     let nextSlot0Index = 0;
     let activeSlot0Offset = 0;
+    let nextVertexOffset = 0;
+    let activeVertexOffset = 0;
+    let nextIndexOffset = 0;
+    let activeIndexOffset = 0;
     let wroteSlot0ThisFrame = false;
     let passNeedsResolve = false;
     let pendingReadback: {
@@ -5359,7 +5392,7 @@ export class WebGpuBackend implements RenderBackend {
       pass.setPipeline(resolved.pipeline);
       pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
       pass.setBindGroup(1, res.oitBindGroup);
-      pass.setVertexBuffer?.(0, res.vertexBuffer);
+      pass.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
       pass.setViewport(0, 0, res.targetWidth, res.targetHeight, 0, 1);
       passRef.current = pass;
       passNeedsResolve = true;
@@ -5491,40 +5524,26 @@ export class WebGpuBackend implements RenderBackend {
         }
         case GpuCommandOpcode.UploadVertices: {
           const alignedLen = Math.max(4, (cmd.data.byteLength + 3) & ~3);
-          if (alignedLen > res.vertexCapacityBytes) {
-            res.vertexBuffer.destroy();
-            res.vertexCapacityBytes = Math.max(alignedLen, res.vertexCapacityBytes * 2);
-            res.vertexBuffer = this.device.createBuffer({
-              label: "wmul-dc-pvr2-vbo",
-              size: res.vertexCapacityBytes,
-              usage: (GPUBufferUsage.VERTEX ?? 0x20) | GPUBufferUsage.COPY_DST,
-            });
-          }
+          activeVertexOffset = nextVertexOffset;
           if (cmd.data.byteLength > 0) {
-            this.writeBufferAligned4(res.vertexBuffer, cmd.data);
+            this.writeBufferAligned4At(res.vertexBuffer, activeVertexOffset, cmd.data);
           }
+          nextVertexOffset += alignedLen;
           if (passRef.current) {
-            passRef.current.setVertexBuffer?.(0, res.vertexBuffer);
+            passRef.current.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
           }
           break;
         }
         case GpuCommandOpcode.UploadIndices: {
           activeIndexFormat = cmd.indexFormat === GpuIndexFormat.Uint32 ? "uint32" : "uint16";
           const alignedLen = Math.max(4, (cmd.data.byteLength + 3) & ~3);
-          if (alignedLen > res.indexCapacityBytes) {
-            res.indexBuffer.destroy();
-            res.indexCapacityBytes = Math.max(alignedLen, res.indexCapacityBytes * 2);
-            res.indexBuffer = this.device.createBuffer({
-              label: "wmul-dc-pvr2-ibo",
-              size: res.indexCapacityBytes,
-              usage: (GPUBufferUsage.INDEX ?? 0x10) | GPUBufferUsage.COPY_DST,
-            });
-          }
+          activeIndexOffset = nextIndexOffset;
           if (cmd.data.byteLength > 0) {
-            this.writeBufferAligned4(res.indexBuffer, cmd.data);
+            this.writeBufferAligned4At(res.indexBuffer, activeIndexOffset, cmd.data);
           }
+          nextIndexOffset += alignedLen;
           if (passRef.current) {
-            passRef.current.setIndexBuffer?.(res.indexBuffer, activeIndexFormat);
+            passRef.current.setIndexBuffer?.(res.indexBuffer, activeIndexFormat, activeIndexOffset);
           }
           break;
         }
@@ -5537,7 +5556,7 @@ export class WebGpuBackend implements RenderBackend {
           pass.setPipeline(resolved.pipeline);
           pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
           pass.setBindGroup(1, res.oitBindGroup);
-          pass.setVertexBuffer?.(0, res.vertexBuffer);
+          pass.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
           pass.draw(cmd.vertexCount, 1, cmd.firstVertex, 0);
           drawCalls++;
           trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
@@ -5552,8 +5571,8 @@ export class WebGpuBackend implements RenderBackend {
           pass.setPipeline(resolved.pipeline);
           pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
           pass.setBindGroup(1, res.oitBindGroup);
-          pass.setVertexBuffer?.(0, res.vertexBuffer);
-          pass.setIndexBuffer?.(res.indexBuffer, activeIndexFormat);
+          pass.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
+          pass.setIndexBuffer?.(res.indexBuffer, activeIndexFormat, activeIndexOffset);
           pass.drawIndexed?.(cmd.indexCount, 1, cmd.firstIndex, cmd.baseVertex, 0);
           drawCalls++;
           trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
@@ -5830,11 +5849,13 @@ export class WebGpuBackend implements RenderBackend {
               ? "point-list"
               : "triangle-list";
 
+    // Under WebGPU frontFace = "ccw", screen-space CCW triangles are front-facing and
+    // screen-space CW triangles are back-facing in Y-up NDC.
     const cullMode: "none" | "front" | "back" =
       cullBits === DC_CULL_MODE.CULL_CCW
-        ? "back"
+        ? "front"
         : cullBits === DC_CULL_MODE.CULL_CW
-          ? "front"
+          ? "back"
           : "none";
 
     const effDepthWrite = passKind === "opaque" || passKind === "blend" ? depthWrite : false;
@@ -5878,7 +5899,7 @@ export class WebGpuBackend implements RenderBackend {
         entryPoint,
         targets: [targetState],
       },
-      primitive: { topology: gpuTopology, cullMode },
+      primitive: { topology: gpuTopology, frontFace: "ccw", cullMode },
       depthStencil: {
         format: "depth24plus",
         depthWriteEnabled: effDepthWrite,

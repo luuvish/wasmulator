@@ -50,7 +50,6 @@ struct VsOut {
   @location(0) base_color: vec4<f32>,
   @location(1) offset_color: vec4<f32>,
   @location(2) uv_flags: vec4<f32>,
-  @location(3) inv_w: f32,
 };
 
 fn dc_wrap_uv_axis(coord: f32, clamp_en: bool, flip_en: bool) -> f32 {
@@ -125,8 +124,9 @@ fn dc_shade_fragment(in: VsOut, sampled_tex: vec4<f32>) -> vec4<f32> {
   }
 
   if (fog_mode == 0u || fog_mode == 3u) {
-    let fog_a = dc_eval_table_fog(in.inv_w);
-    col = vec4<f32>(mix(col.rgb, u0.fog_color.rgb, fog_a), col.a);
+    let fog_a = dc_eval_table_fog(in.pos.z);
+    let out_a = select(col.a, fog_a, fog_mode == 3u);
+    col = vec4<f32>(mix(col.rgb, u0.fog_color.rgb, fog_a), out_a);
   } else if (fog_mode == 1u) {
     let fog_a = clamp(in.offset_color.a, u0.fog_params.y, u0.fog_params.z);
     col = vec4<f32>(mix(col.rgb, u0.fog_vertex_color.rgb, fog_a), col.a);
@@ -174,7 +174,6 @@ fn vs_dc_pvr2(in: VsIn) -> VsOut {
   out.base_color = in.base_color;
   out.offset_color = in.offset_color;
   out.uv_flags = in.uv_flags;
-  out.inv_w = depth_z;
   return out;
 }
 
@@ -205,7 +204,7 @@ fn fs_dc_pvr2_opaque(in: VsOut) -> @location(0) vec4<f32> {
   let px = u32(max(0.0, floor(in.pos.x)));
   let py = u32(max(0.0, floor(in.pos.y)));
   let pidx = py * target_w + px;
-  if (pidx < arrayLength(&mv_mask)) {
+  if ((list_type == 0u || list_type == 4u) && pidx < arrayLength(&mv_mask)) {
     if ((u0.flags_ext.x & 8192u) != 0u) {
       atomicOr(&mv_mask[pidx], 8u);
     } else {
@@ -268,7 +267,7 @@ fn fs_dc_pvr2_oit_accum(in: VsOut) -> @location(0) vec4<f32> {
     let blend_packed = (u0.blend_modes.x & 7u) | ((u0.blend_modes.y & 7u) << 4u) | shadow_bit;
     oit_nodes[node_idx] = DcOitNode(
       dc_pack_rgba8(shaded),
-      bitcast<u32>(in.inv_w),
+      bitcast<u32>(in.pos.z),
       blend_packed,
       prev,
     );

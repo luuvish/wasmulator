@@ -34,18 +34,16 @@ layout(location = 3) in vec4 a_uv_flags;
 out vec4 v_base_color;
 out vec4 v_offset_color;
 out vec4 v_uv_flags;
-out float v_inv_w;
 
 void main() {
   float inv_w = max(a_pos.w, 0.000001);
   float w_clip = 1.0 / inv_w;
   float depth_z = clamp(a_pos.z, 0.0, 1.0);
-  // Map [0, 1] PVR2 1/w depth into WebGL2 [-1, 1] clip Z so gl_FragCoord.z equals depth_z
+  // Map [0, 1] PVR2 1/w depth into WebGL2 [-1, 1] clip Z so gl_FragCoord.z equals linear depth_z
   gl_Position = vec4(a_pos.x * w_clip, a_pos.y * w_clip, (depth_z * 2.0 - 1.0) * w_clip, w_clip);
   v_base_color = a_base_color;
   v_offset_color = a_offset_color;
   v_uv_flags = a_uv_flags;
-  v_inv_w = depth_z;
 }
 
 #else
@@ -55,7 +53,6 @@ uniform sampler2D u_tex;
 in vec4 v_base_color;
 in vec4 v_offset_color;
 in vec4 v_uv_flags;
-in float v_inv_w;
 
 out vec4 fragColor;
 
@@ -149,8 +146,11 @@ void main() {
   }
 
   if (fog_mode == 0u || fog_mode == 3u) {
-    float fog_a = dcEvalTableFog(v_inv_w);
+    float fog_a = dcEvalTableFog(gl_FragCoord.z);
     col.rgb = mix(col.rgb, u0.fog_color.rgb, fog_a);
+    if (fog_mode == 3u) {
+      col.a = fog_a;
+    }
   } else if (fog_mode == 1u) {
     float fog_a = clamp(v_offset_color.a, u0.fog_params.y, u0.fog_params.z);
     col.rgb = mix(col.rgb, u0.fog_vertex_color.rgb, fog_a);
