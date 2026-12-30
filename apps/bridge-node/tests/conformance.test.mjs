@@ -1,0 +1,1646 @@
+// SPDX-License-Identifier: MIT
+// Reusable Dual-Host BridgeProtocol v1 Conformance Test Suite (zero external dependencies).
+// Always verifies `@wasmulator/bridge` (`napi-node`), and when `WASMULATOR_RUST_CLI_BIN` is set,
+// runs the exact same wire-protocol, security, media, and emulation conformance assertions
+// against `wasmulator bridge` (`rust-cli`) and verifies cross-host parity.
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  NativeBridgeHandle,
+  availableSystems,
+  protocolVersion,
+  resolveNativeAddonPath,
+  startBridge,
+} from "../index.mjs";
+import { parseBridgeCliArgs } from "../bin/wasmulator-bridge.mjs";
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PKG_DIR = path.resolve(TESTS_DIR, "..");
+const REPO_ROOT = path.resolve(PKG_DIR, "..", "..");
+const NODE_BRIDGE_BIN = path.join(PKG_DIR, "bin", "wasmulator-bridge.mjs");
+
+const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+// ---------------------------------------------------------------------------
+// BridgeProtocol v1 Constants & Clean-Room Binary Wire Codec
+// ---------------------------------------------------------------------------
+
+const PROTOCOL_VERSION = 1;
+const ENVELOPE_HEADER_LEN = 8;
+const FLAG_KEYFRAME = 0x01;
+
+const Channel = Object.freeze({
+  Control: 0,
+  Input: 1,
+  Video: 2,
+  Audio: 3,
+  BlockIo: 4,
+  Telemetry: 5,
+});
+
+const MsgType = Object.freeze({
+  Hello: 0x01,
+  AuthOk: 0x02,
+  Error: 0x03,
+  ControlReq: 0x04,
+  ControlResp: 0x05,
+  InputPacket: 0x10,
+  VideoPacket: 0x20,
+  AudioPacket: 0x30,
+  AudioWatermark: 0x31,
+  BlockReadReq: 0x40,
+  BlockReadResp: 0x41,
+  FrameMeta: 0x50,
+});
+
+const VideoCodec = Object.freeze({
+  RawRgba: 0,
+  RawDirtyTiles: 1,
+  Lz4DirtyTiles: 2,
+  H264AnnexB: 3,
+  Av1Obu: 4,
+});
+
+const AudioSampleFormat = Object.freeze({
+  F32Le: 0,
+  I16Le: 1,
+});
+
+const BlockReadStatus = Object.freeze({
+  Ok: 0,
+  Eof: 1,
+  IoError: 2,
+});
+
+const VALID_GPU_BACKENDS = new Set([
+  "wgpu-metal",
+  "wgpu-vulkan",
+  "wgpu-dx12",
+  "software-fallback",
+]);
+const VALID_JIT_BACKENDS = new Set(["cranelift", "ir-interpreter"]);
+
+const EXPECTED_SYSTEMS_SUBSET = [
+  "nes",
+  "msx",
+  "snes",
+  "nds",
+  "psp",
+  "gba",
+  "gb",
+  "psx",
+  "pce",
+  "pc88",
+  "md",
+  "sms",
+  "x68k",
+  "pc98",
+];
+
+function encodeEnvelope(msgType, flags, channel, payloadBuf) {
+  const out = Buffer.allocUnsafe(ENVELOPE_HEADER_LEN + payloadBuf.length);
+  out.writeUInt8(msgType, 0);
+  out.writeUInt8(flags, 1);
+  out.writeUInt16LE(channel, 2);
+  out.writeUInt32LE(payloadBuf.length, 4);
+  payloadBuf.copy(out, ENVELOPE_HEADER_LEN);
+  return out;
+}
+
+function encodeJsonMsg(msgType, obj) {
+  const body = Buffer.from(JSON.stringify(obj), "utf8");
+  return encodeEnvelope(msgType, 0, Channel.Control, body);
+}
+
+function encodeInputPacket(inputSeq, clientTsUs, inputFrame128 = Buffer.alloc(128)) {
+  assert.equal(inputFrame128.length, 128, "InputFrame must be exact 128 bytes");
+  const body = Buffer.alloc(140);
+  body.writeUInt32LE(inputSeq >>> 0, 0);
+  body.writeBigUInt64LE(BigInt(clientTsUs), 4);
+  inputFrame128.copy(body, 12);
+  return encodeEnvelope(MsgType.InputPacket, 0, Channel.Input, body);
+}
+
+function encodeAudioWatermark(bufferedFrames, capacityFrames) {
+  const body = Buffer.alloc(8);
+  body.writeUInt32LE(bufferedFrames >>> 0, 0);
+  body.writeUInt32LE(capacityFrames >>> 0, 4);
+  return encodeEnvelope(MsgType.AudioWatermark, 0, Channel.Audio, body);
+}
+
+function encodeBlockReadResp(reqId, status, dataBuf) {
+  const body = Buffer.allocUnsafe(9 + dataBuf.length);
+  body.writeUInt32LE(reqId >>> 0, 0);
+  body.writeUInt8(status & 0xff, 4);
+  body.writeUInt32LE(dataBuf.length >>> 0, 5);
+  dataBuf.copy(body, 9);
+  return encodeEnvelope(MsgType.BlockReadResp, 0, Channel.BlockIo, body);
+}
+
+function decodeBridgeMessage(buf) {
+  assert.ok(buf.length >= ENVELOPE_HEADER_LEN, `envelope truncated: ${buf.length}`);
+  const msgType = buf.readUInt8(0);
+  const flags = buf.readUInt8(1);
+  const channel = buf.readUInt16LE(2);
+  const payloadLen = buf.readUInt32LE(4);
+  assert.equal(
+    buf.length,
+    ENVELOPE_HEADER_LEN + payloadLen,
+    `envelope length mismatch: got ${buf.length}, expected ${ENVELOPE_HEADER_LEN + payloadLen}`,
+  );
+  const body = buf.subarray(ENVELOPE_HEADER_LEN);
+
+  switch (msgType) {
+    case MsgType.Hello:
+    case MsgType.AuthOk:
+    case MsgType.Error:
+    case MsgType.ControlReq:
+    case MsgType.ControlResp:
+      assert.equal(channel, Channel.Control);
+      return { msgType, flags, channel, payload: JSON.parse(body.toString("utf8")) };
+
+    case MsgType.VideoPacket: {
+      assert.equal(channel, Channel.Video);
+      assert.ok(body.length >= 20, `VideoPacket header truncated: ${body.length}`);
+      return {
+        msgType,
+        flags,
+        channel,
+        payload: {
+          frameSeq: body.readUInt32LE(0),
+          displayId: body.readUInt8(4),
+          codec: body.readUInt8(5),
+          width: body.readUInt16LE(6),
+          height: body.readUInt16LE(8),
+          tileSize: body.readUInt16LE(10),
+          tileCount: body.readUInt32LE(12),
+          uncompressedLen: body.readUInt32LE(16),
+          isKeyframe: (flags & FLAG_KEYFRAME) !== 0,
+          data: body.subarray(20),
+        },
+      };
+    }
+
+    case MsgType.AudioPacket: {
+      assert.equal(channel, Channel.Audio);
+      assert.ok(body.length >= 12, `AudioPacket header truncated: ${body.length}`);
+      const frameSeq = body.readUInt32LE(0);
+      const sampleRate = body.readUInt32LE(4);
+      const channels = body.readUInt8(8);
+      const sampleFormat = body.readUInt8(9);
+      const sampleFrames = body.readUInt16LE(10);
+      const pcmBytes = body.subarray(12);
+      const sampleWidth = sampleFormat === AudioSampleFormat.F32Le ? 4 : 2;
+      assert.equal(
+        pcmBytes.length,
+        sampleFrames * channels * sampleWidth,
+        "AudioPacket PCM length mismatch",
+      );
+      return {
+        msgType,
+        flags,
+        channel,
+        payload: { frameSeq, sampleRate, channels, sampleFormat, sampleFrames, pcmBytes },
+      };
+    }
+
+    case MsgType.BlockReadReq: {
+      assert.equal(channel, Channel.BlockIo);
+      assert.equal(body.length, 20, `BlockReadReq must be 20B, got ${body.length}`);
+      return {
+        msgType,
+        flags,
+        channel,
+        payload: {
+          reqId: body.readUInt32LE(0),
+          slotId: body.readUInt8(4),
+          offset: body.readBigUInt64LE(8),
+          length: body.readUInt32LE(16),
+        },
+      };
+    }
+
+    case MsgType.FrameMeta: {
+      assert.equal(channel, Channel.Telemetry);
+      assert.equal(body.length, 48, `FrameMeta must be exact 48B, got ${body.length}`);
+      const rumble = [
+        [body.readUInt8(4), body.readUInt8(5)],
+        [body.readUInt8(6), body.readUInt8(7)],
+        [body.readUInt8(8), body.readUInt8(9)],
+        [body.readUInt8(10), body.readUInt8(11)],
+      ];
+      return {
+        msgType,
+        flags,
+        channel,
+        payload: {
+          frameSeq: body.readUInt32LE(0),
+          rumble,
+          coreMs: body.readFloatLE(12),
+          gpuMs: body.readFloatLE(16),
+          encodeMs: body.readFloatLE(20),
+          jitMode: body.readUInt8(24),
+          videoTier: body.readUInt8(25),
+          gpuBackend: body.readUInt8(26),
+          metaFlags: body.readUInt8(27),
+          rewindUsedKiB: body.readUInt32LE(28),
+          rewindCapKiB: body.readUInt32LE(32),
+          rewindFrames: body.readUInt32LE(36),
+          cyclesExecuted: body.readBigUInt64LE(40),
+        },
+      };
+    }
+
+    default:
+      throw new Error(`Unexpected BridgeProtocol msgType 0x${msgType.toString(16)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Clean-Room Raw LZ4 Block Decoder + Tier A Dirty-Tile Framebuffer Decoder
+// ---------------------------------------------------------------------------
+
+function lz4DecompressRawBlock(src, uncompressedLen) {
+  const dst = new Uint8Array(uncompressedLen);
+  if (uncompressedLen === 0) {
+    assert.equal(src.length, 0);
+    return dst;
+  }
+  let ip = 0;
+  let op = 0;
+  while (ip < src.length) {
+    const token = src[ip++];
+    let litLen = token >>> 4;
+    if (litLen === 15) {
+      let extra;
+      do {
+        assert.ok(ip < src.length, "truncated LZ4 literal len");
+        extra = src[ip++];
+        litLen += extra;
+      } while (extra === 255);
+    }
+    assert.ok(ip + litLen <= src.length, "truncated LZ4 literals");
+    assert.ok(op + litLen <= uncompressedLen, "LZ4 literal overflow");
+    dst.set(src.subarray(ip, ip + litLen), op);
+    ip += litLen;
+    op += litLen;
+
+    if (ip === src.length) break;
+
+    assert.ok(ip + 2 <= src.length, "truncated LZ4 match offset");
+    const offset = src[ip] | (src[ip + 1] << 8);
+    ip += 2;
+    assert.ok(offset >= 1 && offset <= op, `invalid LZ4 offset ${offset} at op=${op}`);
+
+    let matchLen = (token & 0x0f) + 4;
+    if ((token & 0x0f) === 15) {
+      let extra;
+      do {
+        assert.ok(ip < src.length, "truncated LZ4 match len");
+        extra = src[ip++];
+        matchLen += extra;
+      } while (extra === 255);
+    }
+    assert.ok(op + matchLen <= uncompressedLen, "LZ4 match overflow");
+
+    let matchPos = op - offset;
+    for (let i = 0; i < matchLen; i++) {
+      dst[op++] = dst[matchPos++];
+    }
+  }
+  assert.equal(op, uncompressedLen, `LZ4 decoded ${op} != expected ${uncompressedLen}`);
+  return dst;
+}
+
+class TierADecoder {
+  constructor() {
+    this.displays = new Map();
+  }
+
+  apply(videoPkt) {
+    const { displayId, width, height, codec, tileCount, uncompressedLen, data } = videoPkt;
+    const expectedBytes = width * height * 4;
+    let state = this.displays.get(displayId);
+    if (!state || state.width !== width || state.height !== height) {
+      state = { width, height, rgba: new Uint8Array(expectedBytes) };
+      this.displays.set(displayId, state);
+    }
+
+    if (codec === VideoCodec.RawRgba) {
+      assert.equal(data.length, expectedBytes, "RawRgba payload byte length mismatch");
+      state.rgba.set(data);
+      return state;
+    }
+
+    assert.ok(
+      codec === VideoCodec.RawDirtyTiles || codec === VideoCodec.Lz4DirtyTiles,
+      `Expected Tier A lossless codec (0..2), got ${codec}`,
+    );
+
+    const tileStream =
+      codec === VideoCodec.Lz4DirtyTiles
+        ? lz4DecompressRawBlock(data, uncompressedLen)
+        : data;
+    assert.equal(tileStream.length, uncompressedLen);
+
+    const dv = new DataView(
+      tileStream.buffer,
+      tileStream.byteOffset,
+      tileStream.byteLength,
+    );
+    let cursor = 0;
+    const stride = width * 4;
+    for (let t = 0; t < tileCount; t++) {
+      assert.ok(cursor + 8 <= tileStream.length, `truncated tile header ${t}`);
+      const tx = dv.getUint16(cursor, true);
+      const ty = dv.getUint16(cursor + 2, true);
+      const tw = dv.getUint16(cursor + 4, true);
+      const th = dv.getUint16(cursor + 6, true);
+      cursor += 8;
+      assert.ok(tw > 0 && th > 0);
+      assert.ok(tx + tw <= width && ty + th <= height);
+      const tileBytes = tw * th * 4;
+      assert.ok(cursor + tileBytes <= tileStream.length, `truncated tile body ${t}`);
+      const rowBytes = tw * 4;
+      for (let row = 0; row < th; row++) {
+        const srcOff = cursor + row * rowBytes;
+        const dstOff = (ty + row) * stride + tx * 4;
+        state.rgba.set(tileStream.subarray(srcOff, srcOff + rowBytes), dstOff);
+      }
+      cursor += tileBytes;
+    }
+    assert.equal(cursor, tileStream.length, "unexpected trailing tile stream bytes");
+    return state;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Independent Pure-Node RFC 6455 WebSocket + Raw HTTP Helpers
+// ---------------------------------------------------------------------------
+
+function rawHttpExchange(port, rawRequest, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    const chunks = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        socket.destroy();
+        reject(new Error(`rawHttpExchange timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+
+    socket.on("connect", () => {
+      socket.write(rawRequest);
+    });
+    socket.on("data", (chunk) => chunks.push(chunk));
+    socket.on("end", () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      }
+    });
+    socket.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  });
+}
+
+function httpGet(port, reqPath, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: reqPath,
+        method: "GET",
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+    req.setTimeout(5000, () => {
+      req.destroy(new Error(`HTTP GET ${reqPath} timed out`));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+class RawWebSocketClient {
+  constructor(socket, initialRemainder) {
+    this.socket = socket;
+    this.rxBuf = initialRemainder;
+    this.frames = [];
+    this.waiters = [];
+    this.closed = false;
+    this.fragOpcode = null;
+    this.fragChunks = [];
+
+    this.socket.on("data", (chunk) => {
+      this.rxBuf = Buffer.concat([this.rxBuf, chunk]);
+      this.drainFrames();
+    });
+    this.socket.on("close", () => {
+      this.closed = true;
+      this.flushWaitersWithClose();
+    });
+    this.socket.on("error", (err) => {
+      this.closed = true;
+      while (this.waiters.length > 0) {
+        const w = this.waiters.shift();
+        clearTimeout(w.timer);
+        w.reject(err);
+      }
+    });
+    this.drainFrames();
+  }
+
+  static connect(port, origin, targetPath = "/ws", timeoutMs = 5000) {
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection({ host: "127.0.0.1", port });
+      const wsKey = crypto.randomBytes(16).toString("base64");
+      const expectedAccept = crypto
+        .createHash("sha1")
+        .update(wsKey + WS_MAGIC_GUID)
+        .digest("base64");
+
+      let headerBuf = Buffer.alloc(0);
+      let upgraded = false;
+      const timer = setTimeout(() => {
+        if (!upgraded) {
+          socket.destroy();
+          reject(new Error(`WebSocket upgrade timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+
+      const onData = (chunk) => {
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        const endIdx = headerBuf.indexOf("\r\n\r\n");
+        if (endIdx === -1) return;
+
+        upgraded = true;
+        clearTimeout(timer);
+        socket.off("data", onData);
+
+        const headText = headerBuf.subarray(0, endIdx).toString("utf8");
+        const remainder = headerBuf.subarray(endIdx + 4);
+        const lines = headText.split("\r\n");
+        const statusLine = lines[0] ?? "";
+        if (!statusLine.startsWith("HTTP/1.1 101")) {
+          socket.destroy();
+          reject(new Error(`WebSocket upgrade rejected: ${statusLine}`));
+          return;
+        }
+        const hdrs = new Map();
+        for (let i = 1; i < lines.length; i++) {
+          const idx = lines[i].indexOf(":");
+          if (idx !== -1) {
+            hdrs.set(lines[i].slice(0, idx).trim().toLowerCase(), lines[i].slice(idx + 1).trim());
+          }
+        }
+        if (hdrs.get("sec-websocket-accept") !== expectedAccept) {
+          socket.destroy();
+          reject(
+            new Error(
+              `Invalid Sec-WebSocket-Accept: got '${hdrs.get("sec-websocket-accept")}', expected '${expectedAccept}'`,
+            ),
+          );
+          return;
+        }
+        resolve(new RawWebSocketClient(socket, remainder));
+      };
+
+      socket.on("data", onData);
+      socket.on("error", (err) => {
+        if (!upgraded) {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+      socket.on("connect", () => {
+        const req =
+          `GET ${targetPath} HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${port}\r\n` +
+          `Origin: ${origin}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${wsKey}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n\r\n`;
+        socket.write(req);
+      });
+    });
+  }
+
+  sendFrame(opcode, payloadBuf = Buffer.alloc(0)) {
+    const maskKey = crypto.randomBytes(4);
+    const len = payloadBuf.length;
+    let hdrLen = 2 + 4;
+    if (len >= 126 && len <= 65535) hdrLen += 2;
+    else if (len > 65535) hdrLen += 8;
+
+    const frame = Buffer.allocUnsafe(hdrLen + len);
+    frame[0] = 0x80 | (opcode & 0x0f);
+    let off = 2;
+    if (len < 126) {
+      frame[1] = 0x80 | len;
+    } else if (len <= 65535) {
+      frame[1] = 0x80 | 126;
+      frame.writeUInt16BE(len, 2);
+      off = 4;
+    } else {
+      frame[1] = 0x80 | 127;
+      frame.writeBigUInt64BE(BigInt(len), 2);
+      off = 10;
+    }
+    maskKey.copy(frame, off);
+    off += 4;
+    for (let i = 0; i < len; i++) {
+      frame[off + i] = payloadBuf[i] ^ maskKey[i & 3];
+    }
+    this.socket.write(frame);
+  }
+
+  sendBinary(buf) {
+    this.sendFrame(0x2, buf);
+  }
+
+  sendPing(payloadBuf) {
+    this.sendFrame(0x9, payloadBuf);
+  }
+
+  close(code = 1000) {
+    if (!this.closed) {
+      const payload = Buffer.alloc(2);
+      payload.writeUInt16BE(code, 0);
+      try {
+        this.sendFrame(0x8, payload);
+      } catch {
+        // Ignore already-closed write error.
+      }
+      this.socket.end();
+      this.closed = true;
+    }
+  }
+
+  drainFrames() {
+    while (this.rxBuf.length >= 2) {
+      const b0 = this.rxBuf[0];
+      const b1 = this.rxBuf[1];
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let payloadLen = b1 & 0x7f;
+      let offset = 2;
+
+      if (payloadLen === 126) {
+        if (this.rxBuf.length < 4) return;
+        payloadLen = this.rxBuf.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (this.rxBuf.length < 10) return;
+        payloadLen = Number(this.rxBuf.readBigUInt64BE(2));
+        offset = 10;
+      }
+
+      const maskLen = masked ? 4 : 0;
+      if (this.rxBuf.length < offset + maskLen + payloadLen) return;
+
+      let maskKey = null;
+      if (masked) {
+        maskKey = this.rxBuf.subarray(offset, offset + 4);
+        offset += 4;
+      }
+
+      const payload = Buffer.from(this.rxBuf.subarray(offset, offset + payloadLen));
+      if (maskKey) {
+        for (let i = 0; i < payload.length; i++) {
+          payload[i] ^= maskKey[i & 3];
+        }
+      }
+      this.rxBuf = this.rxBuf.subarray(offset + payloadLen);
+
+      if (opcode === 0x9) {
+        this.sendFrame(0xa, payload);
+        continue;
+      }
+      if (opcode === 0xa) {
+        this.pushFrame({ type: "pong", payload });
+        continue;
+      }
+      if (opcode === 0x8) {
+        const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1000;
+        this.pushFrame({ type: "close", code, payload });
+        continue;
+      }
+      if (opcode === 0x0) {
+        this.fragChunks.push(payload);
+        if (fin) {
+          const full = Buffer.concat(this.fragChunks);
+          const op = this.fragOpcode;
+          this.fragOpcode = null;
+          this.fragChunks = [];
+          this.pushFrame({ type: op === 0x2 ? "binary" : "text", payload: full });
+        }
+        continue;
+      }
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (fin) {
+          this.pushFrame({ type: opcode === 0x2 ? "binary" : "text", payload });
+        } else {
+          this.fragOpcode = opcode;
+          this.fragChunks = [payload];
+        }
+      }
+    }
+  }
+
+  pushFrame(frame) {
+    if (this.waiters.length > 0) {
+      const w = this.waiters.shift();
+      clearTimeout(w.timer);
+      w.resolve(frame);
+    } else {
+      this.frames.push(frame);
+    }
+  }
+
+  flushWaitersWithClose() {
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift();
+      clearTimeout(w.timer);
+      w.resolve({ type: "eof" });
+    }
+  }
+
+  nextFrame(timeoutMs = 5000) {
+    if (this.frames.length > 0) {
+      return Promise.resolve(this.frames.shift());
+    }
+    if (this.closed) {
+      return Promise.resolve({ type: "eof" });
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.resolve === resolve);
+        if (idx !== -1) this.waiters.splice(idx, 1);
+        reject(new Error(`WebSocket nextFrame timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.waiters.push({ resolve, reject, timer });
+    });
+  }
+
+  async nextBridgeMsg(timeoutMs = 5000) {
+    const frame = await this.nextFrame(timeoutMs);
+    assert.equal(
+      frame.type,
+      "binary",
+      `Expected binary WebSocket frame, got ${frame.type}`,
+    );
+    return decodeBridgeMessage(frame.payload);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Clean-Room Synthetic iNES Test ROM (16 KiB PRG + 8 KiB CHR)
+// ---------------------------------------------------------------------------
+
+function buildSyntheticNesRom() {
+  const rom = Buffer.alloc(16 + 16384 + 8192);
+  rom.write("NES\x1a", 0, "latin1");
+  rom[4] = 1; // 1x 16 KiB PRG
+  rom[5] = 1; // 1x 8 KiB CHR
+
+  // 6502 reset program at $C000: sets PPU backdrop palette $12 (blue) and loops INC $00.
+  const code = Uint8Array.from([
+    0x78, // SEI
+    0xd8, // CLD
+    0xa9, 0x3f, // LDA #$3F
+    0x8d, 0x06, 0x20, // STA $2006
+    0xa9, 0x00, // LDA #$00
+    0x8d, 0x06, 0x20, // STA $2006
+    0xa9, 0x12, // LDA #$12 (blue backdrop)
+    0x8d, 0x07, 0x20, // STA $2007
+    0xa9, 0x0e, // LDA #$0E (enable BG rendering)
+    0x8d, 0x01, 0x20, // STA $2001
+    0xe6, 0x00, // INC $00
+    0x4c, 0x16, 0xc0, // JMP $C016
+  ]);
+  Buffer.from(code).copy(rom, 16);
+
+  // Vectors: NMI=$C016, RESET=$C000, IRQ=$C016
+  const vecOff = 16 + 0x3ffa;
+  rom.writeUInt16LE(0xc016, vecOff);
+  rom.writeUInt16LE(0xc000, vecOff + 2);
+  rom.writeUInt16LE(0xc016, vecOff + 4);
+  return rom;
+}
+
+// ---------------------------------------------------------------------------
+// Fixture & Subprocess Harness
+// ---------------------------------------------------------------------------
+
+function createBridgeFixture(prefix) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `wasmulator-conf-${prefix}-`));
+  const romsDir = path.join(root, "roms");
+  const savesDir = path.join(root, "saves");
+  const webDir = path.join(root, "web");
+  const outsideDir = path.join(root, "outside");
+
+  fs.mkdirSync(romsDir, { recursive: true });
+  fs.mkdirSync(savesDir, { recursive: true });
+  fs.mkdirSync(webDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const nesRom = buildSyntheticNesRom();
+  fs.writeFileSync(path.join(romsDir, "synthetic_conformance.nes"), nesRom);
+  fs.writeFileSync(path.join(outsideDir, "secret.nes"), nesRom);
+  fs.writeFileSync(path.join(root, "secret.txt"), "top-secret-outside-jail\n");
+  fs.writeFileSync(
+    path.join(webDir, "index.html"),
+    "<!doctype html><title>wasmulator</title><h1>bridge-spa-ok</h1>\n",
+  );
+  fs.writeFileSync(path.join(webDir, "app.js"), "export const ok = true;\n");
+
+  if (process.platform !== "win32") {
+    fs.symlinkSync(
+      path.join(outsideDir, "secret.nes"),
+      path.join(romsDir, "escape_symlink.nes"),
+    );
+  }
+
+  return {
+    root,
+    romsDir,
+    savesDir,
+    webDir,
+    nesRom,
+    cleanup() {
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function spawnBridgeSubprocess(cmd, args, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: process.env,
+    });
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    let resolved = false;
+
+    const timer = setTimeout(() => {
+      if (!resolved) {
+        resolved = true;
+        child.kill("SIGKILL");
+        reject(
+          new Error(
+            `Bridge subprocess timed out waiting for ready JSON (${cmd} ${args.join(" ")}).\n` +
+              `stdout: ${stdoutBuf}\nstderr: ${stderrBuf}`,
+          ),
+        );
+      }
+    }, timeoutMs);
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderrBuf += chunk;
+    });
+    child.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk;
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && parsed.event === "ready") {
+            resolved = true;
+            clearTimeout(timer);
+            resolve({
+              ready: parsed,
+              child,
+              getStderr: () => stderrBuf,
+              async stop() {
+                if (child.exitCode !== null || child.signalCode !== null) return;
+                await new Promise((done) => {
+                  const killTimer = setTimeout(() => {
+                    child.kill("SIGKILL");
+                  }, 3000);
+                  child.once("exit", () => {
+                    clearTimeout(killTimer);
+                    done();
+                  });
+                  child.kill("SIGTERM");
+                });
+              },
+            });
+            return;
+          }
+        } catch {
+          // Keep scanning lines.
+        }
+      }
+    });
+
+    child.once("error", (err) => {
+      if (!resolved) {
+        resolved = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+    child.once("exit", (code, sig) => {
+      if (!resolved) {
+        resolved = true;
+        clearTimeout(timer);
+        reject(
+          new Error(
+            `Bridge exited prematurely (code=${code}, signal=${sig}).\n` +
+              `stdout: ${stdoutBuf}\nstderr: ${stderrBuf}`,
+          ),
+        );
+      }
+    });
+  });
+}
+
+function resolveRustCliBinary() {
+  const raw = process.env.WASMULATOR_RUST_CLI_BIN?.trim();
+  if (!raw) return null;
+  if (path.isAbsolute(raw)) return raw;
+  const candidates = [];
+  if (process.env.INIT_CWD) {
+    candidates.push(path.resolve(process.env.INIT_CWD, raw));
+  }
+  candidates.push(path.resolve(process.cwd(), raw));
+  candidates.push(path.resolve(REPO_ROOT, raw));
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Full BridgeProtocol v1 Conformance Runner (Host-Agnostic!)
+// ---------------------------------------------------------------------------
+
+async function runFullBridgeConformance({
+  expectedHostKind,
+  port,
+  pairingToken,
+  fixture,
+  extraAllowedOrigin,
+}) {
+  const summary = {
+    hostKind: expectedHostKind,
+    protocolVersion: 0,
+    gpuBackend: "",
+    jitBackend: "",
+    availableSystems: [],
+    nesFrame1RgbaSha256: "",
+    nesFrame4RgbaSha256: "",
+    pspDimensions: null,
+  };
+
+  // =========================================================================
+  // 1. GET /health & --serve-web COOP/COEP + Traversal Rejection
+  // =========================================================================
+  const healthRes = await httpGet(port, "/health", { Host: `127.0.0.1:${port}` });
+  assert.equal(healthRes.statusCode, 200);
+  const healthJson = JSON.parse(healthRes.body.toString("utf8"));
+  assert.equal(healthJson.ok, true);
+  assert.equal(healthJson.protocolVersion, PROTOCOL_VERSION);
+  assert.equal(healthJson.hostKind, expectedHostKind);
+  assert.ok(VALID_GPU_BACKENDS.has(healthJson.gpuBackend), `bad gpuBackend: ${healthJson.gpuBackend}`);
+  assert.ok(VALID_JIT_BACKENDS.has(healthJson.jitBackend), `bad jitBackend: ${healthJson.jitBackend}`);
+  assert.equal(healthJson.serveWeb, true);
+
+  const spaRes = await httpGet(port, "/", { Host: `localhost:${port}` });
+  assert.equal(spaRes.statusCode, 200);
+  assert.equal(spaRes.headers["cross-origin-opener-policy"], "same-origin");
+  assert.equal(spaRes.headers["cross-origin-embedder-policy"], "require-corp");
+  assert.match(spaRes.body.toString("utf8"), /bridge-spa-ok/);
+
+  const jsAssetRes = await httpGet(port, "/app.js", { Host: `localhost:${port}` });
+  assert.equal(jsAssetRes.statusCode, 200);
+  assert.equal(jsAssetRes.headers["cross-origin-opener-policy"], "same-origin");
+  assert.equal(jsAssetRes.headers["cross-origin-embedder-policy"], "require-corp");
+  assert.match(jsAssetRes.headers["content-type"] ?? "", /javascript/);
+
+  // Raw TCP traversal checks (`..` and URL-encoded `%2e%2e`) without client path normalization.
+  const travRaw = await rawHttpExchange(
+    port,
+    `GET /../secret.txt HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(travRaw, /^HTTP\/1\.1 (403|404)\b/, `Expected 403/404 on /../secret.txt, got: ${travRaw}`);
+  assert.doesNotMatch(travRaw, /top-secret-outside-jail/);
+
+  const travEncoded = await rawHttpExchange(
+    port,
+    `GET /%2e%2e/secret.txt HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(
+    travEncoded,
+    /^HTTP\/1\.1 (403|404)\b/,
+    `Expected 403/404 on /%2e%2e/secret.txt, got: ${travEncoded}`,
+  );
+  assert.doesNotMatch(travEncoded, /top-secret-outside-jail/);
+
+  // =========================================================================
+  // 2. Security Gates: Host, Origin, Bad Token, Single-Use Token, Session Resume
+  // =========================================================================
+  const badHostResp = await rawHttpExchange(
+    port,
+    `GET /health HTTP/1.1\r\nHost: evil.example:${port}\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(badHostResp, /^HTTP\/1\.1 403\b/, `Bad Host must be 403, got: ${badHostResp}`);
+
+  const missingOriginResp = await rawHttpExchange(
+    port,
+    `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+  );
+  assert.match(
+    missingOriginResp,
+    /^HTTP\/1\.1 403\b/,
+    `Missing Origin must be 403, got: ${missingOriginResp}`,
+  );
+
+  const badOriginResp = await rawHttpExchange(
+    port,
+    `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+  );
+  assert.match(
+    badOriginResp,
+    /^HTTP\/1\.1 403\b/,
+    `Disallowed Origin must be 403, got: ${badOriginResp}`,
+  );
+
+  const loopbackOrigin = `http://127.0.0.1:${port}`;
+
+  // 2a. Wrong pairing token -> Error(AUTH_FAILED) + close
+  {
+    const wsBad = await RawWebSocketClient.connect(port, loopbackOrigin);
+    wsBad.sendBinary(
+      encodeJsonMsg(MsgType.Hello, {
+        protocolVersion: PROTOCOL_VERSION,
+        token: "wrong-pairing-token-0000",
+        clientName: "conformance-bad-auth",
+        supportsWebCodecsH264: false,
+        supportsWebCodecsAv1: false,
+      }),
+    );
+    const errMsg = await wsBad.nextBridgeMsg();
+    assert.equal(errMsg.msgType, MsgType.Error);
+    assert.equal(errMsg.payload.code, "AUTH_FAILED");
+    const closeOrEof = await wsBad.nextFrame();
+    assert.ok(
+      closeOrEof.type === "close" || closeOrEof.type === "eof",
+      `Expected close/eof after AUTH_FAILED, got ${closeOrEof.type}`,
+    );
+    wsBad.close();
+  }
+
+  // 2b. Valid one-time pairing token using custom --allow-origin -> AuthOk!
+  const ws = await RawWebSocketClient.connect(port, extraAllowedOrigin);
+  try {
+    ws.sendBinary(
+      encodeJsonMsg(MsgType.Hello, {
+        protocolVersion: PROTOCOL_VERSION,
+        token: pairingToken,
+        clientName: "conformance-suite",
+        supportsWebCodecsH264: true,
+        supportsWebCodecsAv1: false,
+      }),
+    );
+    const authMsg = await ws.nextBridgeMsg();
+    assert.equal(authMsg.msgType, MsgType.AuthOk);
+    const auth = authMsg.payload;
+    assert.equal(auth.protocolVersion, PROTOCOL_VERSION);
+    assert.equal(auth.hostKind, expectedHostKind);
+    assert.ok(VALID_GPU_BACKENDS.has(auth.gpuBackend));
+    assert.ok(VALID_JIT_BACKENDS.has(auth.jitBackend));
+    assert.equal(auth.hasLocalLibrary, true);
+    assert.equal(auth.rewindCapMb, 128);
+    assert.ok(typeof auth.sessionToken === "string" && auth.sessionToken.length >= 16);
+    assert.notEqual(auth.sessionToken, pairingToken);
+    for (const sys of EXPECTED_SYSTEMS_SUBSET) {
+      assert.ok(
+        auth.availableSystems.includes(sys),
+        `availableSystems missing '${sys}': ${JSON.stringify(auth.availableSystems)}`,
+      );
+    }
+
+    summary.protocolVersion = auth.protocolVersion;
+    summary.gpuBackend = auth.gpuBackend;
+    summary.jitBackend = auth.jitBackend;
+    summary.availableSystems = [...auth.availableSystems].sort();
+
+    // 2c. Consumed one-time pairing token MUST fail reuse!
+    {
+      const wsReuse = await RawWebSocketClient.connect(port, loopbackOrigin);
+      wsReuse.sendBinary(
+        encodeJsonMsg(MsgType.Hello, {
+          protocolVersion: PROTOCOL_VERSION,
+          token: pairingToken,
+          clientName: "conformance-replay",
+          supportsWebCodecsH264: false,
+          supportsWebCodecsAv1: false,
+        }),
+      );
+      const reuseErr = await wsReuse.nextBridgeMsg();
+      assert.equal(reuseErr.msgType, MsgType.Error);
+      assert.equal(reuseErr.payload.code, "AUTH_FAILED");
+      wsReuse.close();
+    }
+
+    // 2d. Ephemeral session token reconnect succeeds!
+    {
+      const wsResume = await RawWebSocketClient.connect(port, loopbackOrigin);
+      wsResume.sendBinary(
+        encodeJsonMsg(MsgType.Hello, {
+          protocolVersion: PROTOCOL_VERSION,
+          token: auth.sessionToken,
+          clientName: "conformance-resume",
+          supportsWebCodecsH264: false,
+          supportsWebCodecsAv1: false,
+        }),
+      );
+      const resumeOk = await wsResume.nextBridgeMsg();
+      assert.equal(resumeOk.msgType, MsgType.AuthOk);
+      assert.equal(resumeOk.payload.sessionToken, auth.sessionToken);
+      assert.equal(resumeOk.payload.hostKind, expectedHostKind);
+      wsResume.close();
+    }
+
+    let nextReqId = 1;
+    async function callControl(op, params = {}) {
+      const reqId = nextReqId++;
+      ws.sendBinary(encodeJsonMsg(MsgType.ControlReq, { reqId, op, params }));
+      const resp = await ws.nextBridgeMsg();
+      assert.equal(resp.msgType, MsgType.ControlResp);
+      assert.equal(resp.payload.reqId, reqId);
+      return resp.payload;
+    }
+
+    // =======================================================================
+    // 3. list_library & Jailed Path Traversal / Symlink Escape Rejection
+    // =======================================================================
+    const libResp = await callControl("list_library");
+    assert.equal(libResp.ok, true);
+    assert.equal(libResp.result.hasLocalLibrary, true);
+    assert.equal(libResp.result.items.length, 1, "escaping symlink must be excluded");
+    assert.equal(libResp.result.items[0].path, "synthetic_conformance.nes");
+    assert.equal(libResp.result.items[0].inferredSystem, "nes");
+
+    const escapeParent = await callControl("load_system", {
+      system: "nes",
+      path: "../outside/secret.nes",
+    });
+    assert.equal(escapeParent.ok, false, "parent traversal must be rejected");
+
+    const escapeAbs = await callControl("load_system", {
+      system: "nes",
+      path: "/etc/passwd",
+    });
+    assert.equal(escapeAbs.ok, false, "absolute path must be rejected");
+
+    if (process.platform !== "win32") {
+      const escapeSym = await callControl("load_system", {
+        system: "nes",
+        path: "escape_symlink.nes",
+      });
+      assert.equal(escapeSym.ok, false, "escaping symlink must be rejected");
+    }
+
+    // =======================================================================
+    // 4. NES Jailed 0-Copy Local ROM + 140B InputPacket + Tier A + Audio + 48B FrameMeta
+    // =======================================================================
+    const loadNes = await callControl("load_system", {
+      system: "nes",
+      path: "synthetic_conformance.nes",
+    });
+    assert.equal(loadNes.ok, true, `NES load_system failed: ${loadNes.error}`);
+    assert.equal(loadNes.result.system, "nes");
+
+    const tierA = new TierADecoder();
+    for (let seq = 1; seq <= 4; seq++) {
+      ws.sendBinary(encodeInputPacket(seq, seq * 16667));
+      const vMsg = await ws.nextBridgeMsg();
+      const aMsg = await ws.nextBridgeMsg();
+      const mMsg = await ws.nextBridgeMsg();
+
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.frameSeq, seq);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 256);
+      assert.equal(vMsg.payload.height, 240);
+      if (seq === 1) {
+        assert.equal(vMsg.payload.codec, VideoCodec.RawRgba);
+      } else {
+        assert.ok(
+          vMsg.payload.codec === VideoCodec.RawDirtyTiles ||
+            vMsg.payload.codec === VideoCodec.Lz4DirtyTiles ||
+            vMsg.payload.codec === VideoCodec.RawRgba,
+        );
+      }
+      const fb = tierA.apply(vMsg.payload);
+      assert.equal(fb.rgba.length, 256 * 240 * 4);
+      // Verify synthetic NES backdrop palette ($12 = blue) rendered non-black opaque pixels.
+      assert.equal(fb.rgba[3], 0xff);
+      if (seq >= 2) {
+        let nonBlackBlue = 0;
+        for (let i = 0; i < fb.rgba.length; i += 4) {
+          if (fb.rgba[i + 2] > fb.rgba[i] && fb.rgba[i + 3] === 0xff) {
+            nonBlackBlue++;
+          }
+        }
+        assert.ok(
+          nonBlackBlue > 1000,
+          `Expected NES backdrop blue pixels (>1000), got ${nonBlackBlue}`,
+        );
+      }
+      if (seq === 1) {
+        summary.nesFrame1RgbaSha256 = crypto.createHash("sha256").update(fb.rgba).digest("hex");
+      }
+      if (seq === 4) {
+        summary.nesFrame4RgbaSha256 = crypto.createHash("sha256").update(fb.rgba).digest("hex");
+      }
+
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.frameSeq, seq);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.equal(aMsg.payload.sampleFormat, AudioSampleFormat.F32Le);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.equal(mMsg.payload.frameSeq, seq);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+      assert.ok(mMsg.payload.rewindCapKiB >= 64 * 1024);
+
+      // Feed DRC audio watermark on frame 2 to exercise Channel 3 AudioWatermark handling.
+      if (seq === 2) {
+        ws.sendBinary(encodeAudioWatermark(1024, 4096));
+      }
+    }
+
+    // =======================================================================
+    // 5. SaveState, LoadState, RewindOp, and set_video_mode(force-lossless)
+    // =======================================================================
+    const saveResp = await callControl("save_state", { path: "slot1.wstate" });
+    assert.equal(saveResp.ok, true, `save_state failed: ${saveResp.error}`);
+    const wmltBuf = Buffer.from(saveResp.result.wmltBase64, "base64");
+    assert.equal(wmltBuf.subarray(0, 4).toString("ascii"), "WMLT");
+    assert.ok(
+      fs.existsSync(path.join(fixture.savesDir, "slot1.wstate")),
+      "slot1.wstate must be persisted in jailed savesDir",
+    );
+
+    const loadStateResp = await callControl("load_state", {
+      wmltBase64: saveResp.result.wmltBase64,
+    });
+    assert.equal(loadStateResp.ok, true, `load_state failed: ${loadStateResp.error}`);
+    assert.equal(loadStateResp.result.restored, true);
+    assert.equal(loadStateResp.result.system, "nes");
+
+    const rwStats = await callControl("rewind_op", { action: "stats" });
+    assert.equal(rwStats.ok, true);
+    assert.ok(rwStats.result.framesRewindable >= 1);
+
+    const rwStepReqId = nextReqId++;
+    ws.sendBinary(
+      encodeJsonMsg(MsgType.ControlReq, {
+        reqId: rwStepReqId,
+        op: "rewind_op",
+        params: { action: "step", frames: 1 },
+      }),
+    );
+    const rwStepResp = await ws.nextBridgeMsg();
+    assert.equal(rwStepResp.msgType, MsgType.ControlResp);
+    assert.equal(rwStepResp.payload.reqId, rwStepReqId);
+    assert.equal(rwStepResp.payload.ok, true, `rewind step failed: ${rwStepResp.payload.error}`);
+    const rwVideo = await ws.nextBridgeMsg();
+    assert.equal(rwVideo.msgType, MsgType.VideoPacket);
+    tierA.apply(rwVideo.payload);
+
+    const videoModeResp = await callControl("set_video_mode", { mode: "force-lossless" });
+    assert.equal(videoModeResp.ok, true);
+    assert.equal(videoModeResp.result.mode, "force-lossless");
+
+    ws.sendBinary(encodeInputPacket(5, 5 * 16667));
+    const losslessV = await ws.nextBridgeMsg();
+    const losslessA = await ws.nextBridgeMsg();
+    const losslessM = await ws.nextBridgeMsg();
+    assert.equal(losslessV.msgType, MsgType.VideoPacket);
+    assert.ok(losslessV.payload.codec <= VideoCodec.Lz4DirtyTiles);
+    tierA.apply(losslessV.payload);
+    assert.equal(losslessA.msgType, MsgType.AudioPacket);
+    assert.equal(losslessM.msgType, MsgType.FrameMeta);
+
+    // =======================================================================
+    // 6. Dual Media: mount_drag_media (remote-chunks: BlockReadReq <-> BlockReadResp)
+    // =======================================================================
+    const dragReqId = nextReqId++;
+    ws.sendBinary(
+      encodeJsonMsg(MsgType.ControlReq, {
+        reqId: dragReqId,
+        op: "mount_drag_media",
+        params: {
+          system: "nes",
+          slotId: 0,
+          mode: "remote-chunks",
+          sizeBytes: fixture.nesRom.length,
+          fileName: "dragged.nes",
+        },
+      }),
+    );
+    let blockReqsServed = 0;
+    while (true) {
+      const msg = await ws.nextBridgeMsg();
+      if (msg.msgType === MsgType.BlockReadReq) {
+        blockReqsServed++;
+        const start = Number(msg.payload.offset);
+        const end = Math.min(start + msg.payload.length, fixture.nesRom.length);
+        const slice =
+          start < fixture.nesRom.length
+            ? fixture.nesRom.subarray(start, end)
+            : Buffer.alloc(0);
+        ws.sendBinary(
+          encodeBlockReadResp(msg.payload.reqId, BlockReadStatus.Ok, slice),
+        );
+      } else if (msg.msgType === MsgType.ControlResp) {
+        assert.equal(msg.payload.reqId, dragReqId);
+        assert.equal(msg.payload.ok, true, `remote-chunks failed: ${msg.payload.error}`);
+        assert.equal(msg.payload.result.mode, "remote-chunks");
+        break;
+      } else {
+        assert.fail(`Unexpected msgType 0x${msg.msgType.toString(16)} during mount_drag_media`);
+      }
+    }
+    assert.ok(blockReqsServed >= 1, "Expected at least one BlockReadReq");
+
+    ws.sendBinary(encodeInputPacket(6, 6 * 16667));
+    const dragV = await ws.nextBridgeMsg();
+    const dragA = await ws.nextBridgeMsg();
+    const dragM = await ws.nextBridgeMsg();
+    assert.equal(dragV.msgType, MsgType.VideoPacket);
+    tierA.apply(dragV.payload);
+    assert.equal(dragA.msgType, MsgType.AudioPacket);
+    assert.equal(dragM.msgType, MsgType.FrameMeta);
+
+    // =======================================================================
+    // 7. PSP Live Emulation (Synthetic Smoke ELF) + NDS Dual-Display + RFC 6455 Ping/Pong
+    // =======================================================================
+    const loadPsp = await callControl("load_system", {
+      system: "psp",
+      syntheticSmoke: true,
+    });
+    assert.equal(loadPsp.ok, true, `PSP load_system failed: ${loadPsp.error}`);
+    assert.equal(loadPsp.result.system, "psp");
+
+    ws.sendBinary(encodeInputPacket(7, 7 * 16667));
+    const pspV = await ws.nextBridgeMsg();
+    const pspA = await ws.nextBridgeMsg();
+    const pspM = await ws.nextBridgeMsg();
+    assert.equal(pspV.msgType, MsgType.VideoPacket);
+    assert.equal(pspV.payload.displayId, 0);
+    assert.equal(pspV.payload.width, 480);
+    assert.equal(pspV.payload.height, 272);
+    tierA.apply(pspV.payload);
+    summary.pspDimensions = `${pspV.payload.width}x${pspV.payload.height}`;
+    assert.equal(pspA.msgType, MsgType.AudioPacket);
+    assert.equal(pspA.payload.sampleRate, 48000);
+    assert.equal(pspA.payload.channels, 2);
+    assert.equal(pspM.msgType, MsgType.FrameMeta);
+    assert.ok(pspM.payload.cyclesExecuted > 0n);
+
+    // NDS dual-display check (`displayId = 0` and `displayId = 1`).
+    const loadNds = await callControl("load_system", {
+      system: "nds",
+      syntheticSmoke: true,
+    });
+    assert.equal(loadNds.ok, true, `NDS load_system failed: ${loadNds.error}`);
+    ws.sendBinary(encodeInputPacket(8, 8 * 16667));
+    const seenDisplays = new Set();
+    let sawNdsAudio = false;
+    while (true) {
+      const msg = await ws.nextBridgeMsg();
+      if (msg.msgType === MsgType.VideoPacket) {
+        seenDisplays.add(msg.payload.displayId);
+        tierA.apply(msg.payload);
+      } else if (msg.msgType === MsgType.AudioPacket) {
+        sawNdsAudio = true;
+      } else if (msg.msgType === MsgType.FrameMeta) {
+        break;
+      }
+    }
+    assert.ok(seenDisplays.has(0) && seenDisplays.has(1), "NDS must emit displays 0 and 1");
+    assert.equal(sawNdsAudio, true);
+
+    // RFC 6455 Ping -> Pong liveness check.
+    ws.sendPing(Buffer.from("wasmulator-ping"));
+    const pong = await ws.nextFrame();
+    assert.equal(pong.type, "pong");
+    assert.equal(pong.payload.toString("utf8"), "wasmulator-ping");
+  } finally {
+    ws.close();
+  }
+
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
+// Test Suite Registration
+// ---------------------------------------------------------------------------
+
+describe("@wasmulator/bridge native API & CLI flag parser", () => {
+  it("resolves native addon and exposes protocolVersion, availableSystems, and NativeBridgeHandle", () => {
+    const addonPath = resolveNativeAddonPath();
+    assert.ok(fs.existsSync(addonPath), `resolved addon must exist: ${addonPath}`);
+    assert.equal(protocolVersion(), PROTOCOL_VERSION);
+
+    const systems = availableSystems();
+    assert.equal(systems.length, 14);
+    for (const s of EXPECTED_SYSTEMS_SUBSET) {
+      assert.ok(systems.includes(s), `missing system ${s}`);
+    }
+
+    const handle = startBridge({ port: 0, rewindCapMb: 128 });
+    try {
+      assert.equal(handle.isRunning(), true);
+      assert.ok(handle.port() > 0);
+      assert.equal(handle.addr(), `127.0.0.1:${handle.port()}`);
+      assert.equal(handle.wsUrl(), `ws://127.0.0.1:${handle.port()}/ws`);
+      assert.equal(handle.webUrl(), null);
+      const token = handle.pairingToken();
+      assert.equal(token.length, 22);
+      assert.equal(
+        handle.pairingUrl(),
+        `#bridge=127.0.0.1:${handle.port()}&token=${token}`,
+      );
+      assert.equal(
+        handle.pairingUrl("https://wasmulator.github.io"),
+        `https://wasmulator.github.io/#bridge=127.0.0.1:${handle.port()}&token=${token}`,
+      );
+
+      const status = JSON.parse(handle.statusJson());
+      assert.equal(status.running, true);
+      assert.equal(status.host_kind, "napi-node");
+      assert.equal(status.port, handle.port());
+    } finally {
+      handle.stop();
+    }
+    assert.equal(handle.isRunning(), false);
+
+    // Also confirm factory static entrypoint `NativeBridgeHandle.start(...)`.
+    const factoryHandle = NativeBridgeHandle.start({ port: 0, preferCranelift: false });
+    try {
+      const st = JSON.parse(factoryHandle.statusJson());
+      assert.equal(st.host_kind, "napi-node");
+      assert.equal(st.jit_backend, "ir-interpreter");
+    } finally {
+      factoryHandle.stop();
+    }
+  });
+
+  it("parses all CLI flags identically to wasmulator bridge", () => {
+    const parsed = parseBridgeCliArgs([
+      "--port",
+      "0",
+      "--roms-dir",
+      "/tmp/roms",
+      "--saves-dir=/tmp/saves",
+      "--firmware-dir",
+      "/tmp/fw",
+      "--serve-web",
+      "/tmp/web",
+      "--allow-origin",
+      "https://a.example",
+      "--allow-origin=https://b.example",
+      "--allow-lan",
+      "--rewind-mb",
+      "128",
+      "--no-native-jit",
+      "--print-ready-json",
+    ]);
+    assert.equal(parsed.port, 0);
+    assert.equal(parsed.romsDir, "/tmp/roms");
+    assert.equal(parsed.savesDir, "/tmp/saves");
+    assert.equal(parsed.firmwareDir, "/tmp/fw");
+    assert.equal(parsed.serveWebDir, "/tmp/web");
+    assert.deepEqual(parsed.allowOrigins, ["https://a.example", "https://b.example"]);
+    assert.equal(parsed.allowLan, true);
+    assert.equal(parsed.rewindCapMb, 128);
+    assert.equal(parsed.preferCranelift, false);
+    assert.equal(parsed.printReadyJson, true);
+
+    // Bare --serve-web followed by another flag must not consume the next flag as a path.
+    const bareServe = parseBridgeCliArgs(["--serve-web", "--port", "0"]);
+    assert.ok(bareServe.serveWebDir && !bareServe.serveWebDir.startsWith("-"));
+    assert.equal(bareServe.port, 0);
+  });
+
+  it("supports WASMULATOR_BRIDGE_NATIVE_PATH override, symlinked bin invocation, and --allow-lan warning", async () => {
+    // 1. Missing WASMULATOR_BRIDGE_NATIVE_PATH fails with a clear diagnostic.
+    const prevEnv = process.env.WASMULATOR_BRIDGE_NATIVE_PATH;
+    try {
+      process.env.WASMULATOR_BRIDGE_NATIVE_PATH = path.join(
+        os.tmpdir(),
+        "does-not-exist-wasmulator-bridge.node",
+      );
+      assert.throws(() => resolveNativeAddonPath(), /WASMULATOR_BRIDGE_NATIVE_PATH/);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.WASMULATOR_BRIDGE_NATIVE_PATH;
+      } else {
+        process.env.WASMULATOR_BRIDGE_NATIVE_PATH = prevEnv;
+      }
+    }
+
+    // 2. Verify raw LZ4 decoder handles overlapping RLE matches + Tier A dirty-tile blit.
+    // Encode 4 literal bytes [0x11, 0x22, 0x33, 0x44] followed by match offset=4, len=12 (token 0x48).
+    const lz4Sample = Uint8Array.from([0x48, 0x11, 0x22, 0x33, 0x44, 0x04, 0x00]);
+    const lz4Out = lz4DecompressRawBlock(lz4Sample, 16);
+    assert.deepEqual(
+      Array.from(lz4Out),
+      [
+        0x11, 0x22, 0x33, 0x44,
+        0x11, 0x22, 0x33, 0x44,
+        0x11, 0x22, 0x33, 0x44,
+        0x11, 0x22, 0x33, 0x44,
+      ],
+    );
+
+    // 3. Symlinked bin invocation (simulates `npx @wasmulator/bridge`) + `--allow-lan` warning.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wasmulator-bin-sym-"));
+    try {
+      let binEntry = NODE_BRIDGE_BIN;
+      if (process.platform !== "win32") {
+        binEntry = path.join(tmpDir, "wasmulator-bridge");
+        fs.symlinkSync(NODE_BRIDGE_BIN, binEntry);
+      }
+      const proc = await spawnBridgeSubprocess(process.execPath, [
+        binEntry,
+        "--port",
+        "0",
+        "--allow-lan",
+        "--print-ready-json",
+      ]);
+      try {
+        assert.equal(proc.ready.event, "ready");
+        assert.equal(proc.ready.hostKind, "napi-node");
+        assert.match(proc.getStderr(), /SECURITY WARNING.*--allow-lan/i);
+      } finally {
+        await proc.stop();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Dual-Host BridgeProtocol v1 Conformance Suite", () => {
+  let napiSummary = null;
+  const rustCliBin = resolveRustCliBinary();
+
+  it("passes full BridgeProtocol v1 conformance against @wasmulator/bridge (napi-node)", async () => {
+    const fixture = createBridgeFixture("napi");
+    const extraOrigin = "https://custom.wasmulator.test";
+    const proc = await spawnBridgeSubprocess(process.execPath, [
+      NODE_BRIDGE_BIN,
+      "--port",
+      "0",
+      "--print-ready-json",
+      "--roms-dir",
+      fixture.romsDir,
+      "--saves-dir",
+      fixture.savesDir,
+      "--serve-web",
+      fixture.webDir,
+      "--allow-origin",
+      extraOrigin,
+      "--rewind-mb",
+      "128",
+    ]);
+
+    try {
+      assert.equal(proc.ready.event, "ready");
+      assert.equal(proc.ready.hostKind, "napi-node");
+      assert.ok(proc.ready.port > 0);
+      assert.equal(proc.ready.addr, `127.0.0.1:${proc.ready.port}`);
+      assert.equal(proc.ready.wsUrl, `ws://127.0.0.1:${proc.ready.port}/ws`);
+      assert.ok(proc.ready.token.length >= 16);
+      assert.ok(proc.ready.pairingUrl.includes(`token=${proc.ready.token}`));
+
+      napiSummary = await runFullBridgeConformance({
+        expectedHostKind: "napi-node",
+        port: proc.ready.port,
+        pairingToken: proc.ready.token,
+        fixture,
+        extraAllowedOrigin: extraOrigin,
+      });
+    } finally {
+      await proc.stop();
+      fixture.cleanup();
+    }
+  });
+
+  it(
+    rustCliBin
+      ? `passes identical BridgeProtocol v1 conformance & parity against wasmulator bridge (rust-cli: ${rustCliBin})`
+      : "skips rust-cli parity when WASMULATOR_RUST_CLI_BIN is unset",
+    { skip: !rustCliBin },
+    async () => {
+      assert.ok(
+        fs.existsSync(rustCliBin),
+        `WASMULATOR_RUST_CLI_BIN does not exist: ${rustCliBin}`,
+      );
+      const fixture = createBridgeFixture("rust-cli");
+      const extraOrigin = "https://custom.wasmulator.test";
+      const proc = await spawnBridgeSubprocess(rustCliBin, [
+        "bridge",
+        "--port",
+        "0",
+        "--print-ready-json",
+        "--roms-dir",
+        fixture.romsDir,
+        "--saves-dir",
+        fixture.savesDir,
+        "--serve-web",
+        fixture.webDir,
+        "--allow-origin",
+        extraOrigin,
+        "--rewind-mb",
+        "128",
+      ]);
+
+      try {
+        assert.equal(proc.ready.event, "ready");
+        assert.equal(proc.ready.hostKind, "rust-cli");
+        assert.ok(proc.ready.port > 0);
+        assert.equal(proc.ready.addr, `127.0.0.1:${proc.ready.port}`);
+        assert.equal(proc.ready.wsUrl, `ws://127.0.0.1:${proc.ready.port}/ws`);
+        assert.ok(proc.ready.token.length >= 16);
+        assert.ok(proc.ready.pairingUrl.includes(`token=${proc.ready.token}`));
+
+        const rustSummary = await runFullBridgeConformance({
+          expectedHostKind: "rust-cli",
+          port: proc.ready.port,
+          pairingToken: proc.ready.token,
+          fixture,
+          extraAllowedOrigin: extraOrigin,
+        });
+
+        // Cross-Host 100% Wire & Pixel Parity Assertions (napi-node === rust-cli)!
+        assert.ok(napiSummary, "napi-node conformance must have run first");
+        assert.equal(rustSummary.protocolVersion, napiSummary.protocolVersion);
+        assert.equal(rustSummary.gpuBackend, napiSummary.gpuBackend);
+        assert.deepEqual(rustSummary.availableSystems, napiSummary.availableSystems);
+        assert.equal(rustSummary.pspDimensions, napiSummary.pspDimensions);
+        assert.equal(
+          rustSummary.nesFrame1RgbaSha256,
+          napiSummary.nesFrame1RgbaSha256,
+          "NES frame 1 RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(
+          rustSummary.nesFrame4RgbaSha256,
+          napiSummary.nesFrame4RgbaSha256,
+          "NES frame 4 RGBA must be bit-identical between napi-node and rust-cli",
+        );
+      } finally {
+        await proc.stop();
+        fixture.cleanup();
+      }
+    },
+  );
+});

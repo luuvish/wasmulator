@@ -1,0 +1,19 @@
+{
+  "name": "@wasmulator/bridge-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt darwin-arm64 napi-rs native addon for @wasmulator/bridge",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "wasmulator-bridge.darwin-arm64.node",
+  "files": [
+    "wasmulator-bridge.darwin-arm64.node"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
