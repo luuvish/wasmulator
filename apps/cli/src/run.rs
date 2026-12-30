@@ -467,6 +467,17 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         n64_widescreen: args.n64_widescreen,
         n64_pak: args.n64_pak.clone(),
         n64_wasm_jit: args.n64_wasm_jit,
+        dc_scale: args.dc_scale,
+        dc_cable: args.dc_cable.clone(),
+        dc_oit: resolve_bool_override(args.dc_oit, args.no_dc_oit),
+        dc_modifier_volumes: resolve_bool_override(
+            args.dc_modifier_volumes,
+            args.no_dc_modifier_volumes,
+        ),
+        dc_widescreen: args.dc_widescreen,
+        dc_show_vmu_lcd: None,
+        dc_maple: args.dc_maple.clone(),
+        dc_wasm_jit: args.dc_wasm_jit,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -625,6 +636,7 @@ fn run_machine_inner(
             const MAX_X68K_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_PC98_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_N64_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_DC_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
@@ -633,6 +645,7 @@ fn run_machine_inner(
                 SystemId::X68k => MAX_X68K_TRACE_STEPS_PER_FRAME,
                 SystemId::Pc98 => MAX_PC98_TRACE_STEPS_PER_FRAME,
                 SystemId::N64 => MAX_N64_TRACE_STEPS_PER_FRAME,
+                SystemId::Dc => MAX_DC_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -683,7 +696,7 @@ fn run_machine_inner(
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
             }
-            // PSP, PSX, PCE, MD, X68k, PC-98, and N64 `step_instruction` do not trigger VBlank/audio/video presentation;
+            // PSP, PSX, PCE, MD, X68k, PC-98, N64, and DC `step_instruction` do not trigger VBlank/audio/video presentation;
             // finish the frame via `run_frame` after instruction tracing completes.
             if matches!(
                 system,
@@ -694,6 +707,7 @@ fn run_machine_inner(
                     | SystemId::X68k
                     | SystemId::Pc98
                     | SystemId::N64
+                    | SystemId::Dc
             ) && !completed
             {
                 let stats = if capture_audio {

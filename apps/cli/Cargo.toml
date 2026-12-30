@@ -15,7 +15,7 @@ path = "src/main.rs"
 [features]
 default = ["all-systems", "server", "native-jit"]
 server = ["dep:wasmulator-local-server"]
-native-jit = ["wasmulator-psp?/native-jit", "wasmulator-n64?/native-jit", "wasmulator-native-engine/native-jit"]
+native-jit = ["wasmulator-psp?/native-jit", "wasmulator-n64?/native-jit", "wasmulator-dc?/native-jit", "wasmulator-native-engine/native-jit"]
 sys-nes = ["dep:wasmulator-nes", "wasmulator-native-engine/sys-nes"]
 sys-msx = ["dep:wasmulator-msx", "wasmulator-native-engine/sys-msx"]
 sys-snes = ["dep:wasmulator-snes", "wasmulator-native-engine/sys-snes"]
@@ -31,7 +31,8 @@ sys-sms = ["dep:wasmulator-sms", "wasmulator-native-engine/sys-sms"]
 sys-x68k = ["dep:wasmulator-x68k", "wasmulator-native-engine/sys-x68k"]
 sys-pc98 = ["dep:wasmulator-pc98", "wasmulator-native-engine/sys-pc98"]
 sys-n64 = ["dep:wasmulator-n64", "wasmulator-native-engine/sys-n64", "native-jit"]
-all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce", "sys-pc88", "sys-md", "sys-sms", "sys-x68k", "sys-pc98", "sys-n64"]
+sys-dc = ["dep:wasmulator-dc", "dep:wasmulator-cdrom-drive", "wasmulator-native-engine/sys-dc", "native-jit"]
+all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce", "sys-pc88", "sys-md", "sys-sms", "sys-x68k", "sys-pc98", "sys-n64", "sys-dc"]
 # Opt-in live native audio playback for `wasmulator tui`. Disabled by default so
 # headless CI builds carry zero OS audio library dependencies.
 tui-audio = ["dep:cpal"]
@@ -56,6 +57,7 @@ wasmulator-sms = { workspace = true, optional = true }
 wasmulator-x68k = { workspace = true, optional = true }
 wasmulator-pc98 = { workspace = true, optional = true }
 wasmulator-n64 = { workspace = true, optional = true }
+wasmulator-dc = { workspace = true, optional = true }
 wasmulator-cdrom-drive = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }

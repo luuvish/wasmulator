@@ -1199,7 +1199,6 @@ impl Machine for DcMachine {
         self.bus.pvr2.video_cfg = pvr2_snap.video_cfg;
         self.bus.pvr2.render_ready = pvr2_snap.render_ready;
         self.bus.pvr2.frames_rendered = pvr2_snap.frames_rendered;
-        self.bus.pvr2.vram.write_epoch = pvr2_snap.vram_write_epoch;
         self.bus.pvr2.post_load_restore();
 
         self.bus.aica.arm = aica_snap.arm;
@@ -1246,6 +1245,7 @@ impl Machine for DcMachine {
         self.resampler.restore(&sched.resampler);
         self.audio_scratch.clear();
         self.bus.mark_all_dirty();
+        self.bus.pvr2.vram.write_epoch = pvr2_snap.vram_write_epoch;
         self.bus.full_icache_dirty = false;
         self.bus.smc_any = false;
         self.bus.smc_pages.fill(0);

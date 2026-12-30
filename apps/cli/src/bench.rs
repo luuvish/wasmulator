@@ -53,8 +53,9 @@ use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{
-    flush_x68k_persistent_save, md_media_slots, mount_launch_assets, n64_media_slots,
-    psp_media_slots, psx_media_slots, sms_media_slots, MachineFactory, MachineLaunchConfig,
+    dc_media_slots, flush_x68k_persistent_save, md_media_slots, mount_launch_assets,
+    n64_media_slots, psp_media_slots, psx_media_slots, sms_media_slots, MachineFactory,
+    MachineLaunchConfig,
 };
 use crate::media_io::hash_framebuffer;
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
@@ -173,6 +174,10 @@ pub fn execute_bench(
             || (system == SystemId::N64
                 && !args.n64_wasm_jit
                 && cfg!(feature = "native-jit")
+                && wasmulator_native_engine::native_jit_supported())
+            || (system == SystemId::Dc
+                && !args.dc_wasm_jit
+                && cfg!(feature = "native-jit")
                 && wasmulator_native_engine::native_jit_supported()),
         psp_lcd_correction: args.psp_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
@@ -229,6 +234,17 @@ pub fn execute_bench(
         n64_widescreen: args.n64_widescreen,
         n64_pak: args.n64_pak.clone(),
         n64_wasm_jit: args.n64_wasm_jit,
+        dc_scale: args.dc_scale,
+        dc_cable: args.dc_cable.clone(),
+        dc_oit: resolve_bool_override(args.dc_oit, args.no_dc_oit),
+        dc_modifier_volumes: resolve_bool_override(
+            args.dc_modifier_volumes,
+            args.no_dc_modifier_volumes,
+        ),
+        dc_widescreen: args.dc_widescreen,
+        dc_show_vmu_lcd: None,
+        dc_maple: args.dc_maple.clone(),
+        dc_wasm_jit: args.dc_wasm_jit,
         writable_file_backing: system != SystemId::Pc98,
     };
     let mut machine = factory.create(&config)?;
@@ -528,6 +544,14 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == n64_media_slots::CARTRIDGE)
         {
             String::from("n64-synthetic-smoke.z64")
+        } else if system == SystemId::Dc
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == dc_media_slots::DISC)
+        {
+            String::from("dc-synthetic-smoke.bin")
         } else {
             config.media_display_label()
         }
@@ -641,7 +665,8 @@ mod tests {
         feature = "sys-sms",
         feature = "sys-x68k",
         feature = "sys-pc98",
-        feature = "sys-n64"
+        feature = "sys-n64",
+        feature = "sys-dc"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -953,6 +978,28 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "n64");
         assert_eq!(report.media, "n64-synthetic-smoke.z64");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-dc")]
+    #[test]
+    fn execute_bench_dc_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("dc")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "dc");
+        assert_eq!(report.media, "dc-synthetic-smoke.bin");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

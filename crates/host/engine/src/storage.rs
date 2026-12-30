@@ -279,6 +279,7 @@ pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
         "xdf" | "dim" | "hdf" | "hds" => Some(SystemId::X68k),
         "fdi" | "d98" | "hdm" | "nfd" | "hdi" | "nhd" | "thd" => Some(SystemId::Pc98),
         "z64" | "v64" | "n64" => Some(SystemId::N64),
+        "gdi" | "cdi" | "vmu" | "vms" | "dci" => Some(SystemId::Dc),
         "iso" | "cue" | "chd" | "bin" => Some(SystemId::Psx),
         _ => None,
     }
@@ -315,6 +316,10 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
         (SystemId::N64, "mpk2") => 3,
         (SystemId::N64, "mpk3") => 4,
         (SystemId::N64, "mpk4") => 5,
+        (SystemId::Dc, "vmu" | "vms" | "dci" | "vmu1" | "vmua" | "vmua1" | "sav") => 1,
+        (SystemId::Dc, "vmu2" | "vmub" | "vmub1") => 2,
+        (SystemId::Dc, "vmu3" | "vmuc" | "vmuc1") => 3,
+        (SystemId::Dc, "vmu4" | "vmud" | "vmud1") => 4,
         _ => 0,
     }
 }
@@ -424,6 +429,37 @@ mod tests {
         assert_eq!(
             resolve_media_slot_for_path(SystemId::N64, Path::new("p4.mpk4")),
             5
+        );
+    }
+
+    #[test]
+    fn infers_dc_extensions_and_media_slots() {
+        for ext in ["gdi", "cdi", "vmu", "vms", "dci", "GDI", "CDI", "VMU"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::Dc));
+        }
+        for disc in ["disc.gdi", "disc.chd", "disc.cdi", "homebrew.elf", "1st_read.bin"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Dc, Path::new(disc)),
+                0
+            );
+        }
+        for vmu_a in ["slot.vmu", "slot.vms", "slot.dci", "a1.vmu1", "a1.vmua1"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Dc, Path::new(vmu_a)),
+                1
+            );
+        }
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dc, Path::new("b1.vmu2")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dc, Path::new("c1.vmu3")),
+            3
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dc, Path::new("d1.vmu4")),
+            4
         );
     }
 }

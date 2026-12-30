@@ -26,6 +26,7 @@ sys-sms = ["wasmulator-native-engine/sys-sms"]
 sys-x68k = ["wasmulator-native-engine/sys-x68k"]
 sys-pc98 = ["wasmulator-native-engine/sys-pc98"]
 sys-n64 = ["wasmulator-native-engine/sys-n64"]
+sys-dc = ["wasmulator-native-engine/sys-dc"]
 all-systems = [
     "sys-nes",
     "sys-msx",
@@ -42,6 +43,7 @@ all-systems = [
     "sys-x68k",
     "sys-pc98",
     "sys-n64",
+    "sys-dc",
     "wasmulator-native-engine/all-systems",
 ]
 

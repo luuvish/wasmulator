@@ -143,6 +143,10 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
             || (system == wasmulator_core_api::SystemId::N64
                 && !args.n64_wasm_jit
                 && cfg!(feature = "native-jit")
+                && wasmulator_native_engine::native_jit_supported())
+            || (system == wasmulator_core_api::SystemId::Dc
+                && !args.dc_wasm_jit
+                && cfg!(feature = "native-jit")
                 && wasmulator_native_engine::native_jit_supported()),
         psp_lcd_correction: args.psp_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
@@ -199,6 +203,17 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         n64_widescreen: args.n64_widescreen,
         n64_pak: args.n64_pak.clone(),
         n64_wasm_jit: args.n64_wasm_jit,
+        dc_scale: args.dc_scale,
+        dc_cable: args.dc_cable.clone(),
+        dc_oit: resolve_bool_override(args.dc_oit, args.no_dc_oit),
+        dc_modifier_volumes: resolve_bool_override(
+            args.dc_modifier_volumes,
+            args.no_dc_modifier_volumes,
+        ),
+        dc_widescreen: args.dc_widescreen,
+        dc_show_vmu_lcd: None,
+        dc_maple: args.dc_maple.clone(),
+        dc_wasm_jit: args.dc_wasm_jit,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -231,6 +246,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("pc98-hle-bios")
             } else if system == wasmulator_core_api::SystemId::N64 {
                 String::from("n64-synthetic-smoke.z64")
+            } else if system == wasmulator_core_api::SystemId::Dc {
+                String::from("dc-synthetic-smoke.bin")
             } else {
                 system.as_str().to_string()
             }

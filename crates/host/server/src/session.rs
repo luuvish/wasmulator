@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Stateful per-connection `LocalServerProtocol v1` execution session combining
-//! [`wasmulator_native_engine`] (15-system native execution + Cranelift JIT),
+//! [`wasmulator_native_engine`] (16-system native execution + Cranelift JIT),
 //! [`wasmulator_renderer_wgpu`] (headless host `wgpu` 2D/3D renderer),
 //! [`crate::video_encoder::AdaptiveVideoEncoder`], 48 kHz PCM audio, high-RAM Rewind
 //! (`64..=512 MiB`), and Dual Media Source support.
@@ -17,11 +17,12 @@ use wasmulator_core_api::{
     CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_native_engine::{
-    allocate_framebuffer_for_descriptor, apply_n64_runtime_config, create_native_machine_with_jit,
-    inspect_n64_runtime_config, mount_cue_disc, mount_synthetic_smoke, native_jit_supported,
-    resolve_jit_backend, resolve_media_slot_for_path, JitBackendKind, LoadSystemParams,
-    N64RuntimeConfigUpdate, NativeMachine, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB,
-    MIN_REWIND_CAP_MB,
+    allocate_framebuffer_for_descriptor, apply_dc_runtime_config, apply_n64_runtime_config,
+    create_native_machine_with_jit, inspect_dc_runtime_config, inspect_n64_runtime_config,
+    mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke, native_jit_supported,
+    resolve_jit_backend, resolve_media_slot_for_path, DcRuntimeConfigUpdate, JitBackendKind,
+    LoadSystemParams, N64RuntimeConfigUpdate, NativeMachine, DEFAULT_REWIND_CAP_MB,
+    MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
 };
 use wasmulator_renderer_wgpu::{BuiltInPostShader, GpuBackendKind, HostWgpuRenderer};
 use wasmulator_runtime::{
@@ -134,6 +135,70 @@ fn parse_controller_paks_param(
         }
         other => Err(ServerError::Config(format!(
             "invalid controllerPaks value '{other}' (expected array or {{port, kind}} object)"
+        ))),
+    }
+}
+
+/// Parses `dcMaplePorts` / `dcMaplePort` RPC payloads into `(port_0_to_3, slot_slug)` entries.
+/// Accepts:
+/// - Array of `1..=4` strings (`["vmu-rumble", "vmu-only", "rumble-only", "none"]`)
+/// - Array of `{ port, slot | kind }` objects (`[{ "port": 0, "slot": "vmu-only" }]`)
+/// - Single `{ port, slot | kind }` object (`{ "port": 0, "slot": "vmu-only" }`)
+fn parse_dc_maple_ports_param(
+    val: &serde_json::Value,
+    out: &mut Vec<(u8, String)>,
+) -> Result<(), ServerError> {
+    let parse_obj =
+        |obj: &serde_json::Map<String, serde_json::Value>| -> Result<(u8, String), ServerError> {
+            let port = obj.get("port").and_then(|v| v.as_u64()).ok_or_else(|| {
+                ServerError::Config(String::from(
+                    "dcMaplePorts object requires integer 'port' (0..=3)",
+                ))
+            })?;
+            if port >= 4 {
+                return Err(ServerError::Config(format!(
+                    "invalid dcMaplePorts port '{port}' (expected 0..=3)"
+                )));
+            }
+            let slot = obj
+                .get("slot")
+                .or_else(|| obj.get("kind"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ServerError::Config(String::from(
+                        "dcMaplePorts object requires string 'slot' or 'kind'",
+                    ))
+                })?;
+            Ok((port as u8, slot.to_string()))
+        };
+
+    match val {
+        serde_json::Value::Array(arr) => {
+            if arr.len() > 4 {
+                return Err(ServerError::Config(format!(
+                    "dcMaplePorts array has {} entries (maximum 4 ports)",
+                    arr.len()
+                )));
+            }
+            for (idx, item) in arr.iter().enumerate() {
+                match item {
+                    serde_json::Value::String(s) => out.push((idx as u8, s.clone())),
+                    serde_json::Value::Object(obj) => out.push(parse_obj(obj)?),
+                    other => {
+                        return Err(ServerError::Config(format!(
+                            "invalid dcMaplePorts entry at index {idx}: {other}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(obj) => {
+            out.push(parse_obj(obj)?);
+            Ok(())
+        }
+        other => Err(ServerError::Config(format!(
+            "invalid dcMaplePorts value '{other}' (expected array or {{port, slot}} object)"
         ))),
     }
 }
@@ -300,14 +365,15 @@ impl ServerSession {
         let mut total_encode_ms = 0.0f32;
         let mut primary_codec = self.last_video_codec;
 
-        // Render and encode presented displays (display 0 primary, display 1 secondary e.g. NDS).
-        // N64 always routes non-empty `WGP1` frames through `HostWgpuRenderer::execute_wgp1` even at
-        // `internalScale == 1` so Compute LLE / HLE RDP pipelines stay live at 1×..4×.
-        let is_n64 = self.active_system == Some(SystemId::N64);
+        // Render and encode presented displays (display 0 primary, display 1 secondary e.g. NDS/DC VMU).
+        // N64 and Dreamcast always route non-empty `WGP1` frames through `HostWgpuRenderer::execute_wgp1`
+        // even at `internalScale == 1` so N64 Compute LLE / HLE RDP and DC PVR2 OIT + Modifier Volumes
+        // pipelines stay live at 1×..4×.
+        let always_wgp1_3d = matches!(self.active_system, Some(SystemId::N64 | SystemId::Dc));
         let supports_gpu_3d = machine.descriptor().supports_gpu_3d;
         let use_wgp1_3d = supports_gpu_3d
             && !self.gpu_commands.is_empty()
-            && (self.internal_3d_scale > 1 || is_n64);
+            && (self.internal_3d_scale > 1 || always_wgp1_3d);
         let primary_fb2d_sig = self.framebuffer.meta(0).and_then(|meta| {
             if meta.presented && meta.width > 0 && meta.height > 0 {
                 self.framebuffer
@@ -595,6 +661,16 @@ impl ServerSession {
             }
         }
 
+        if ext == "gdi" {
+            let gdi_text = std::fs::read_to_string(&canonical)?;
+            if mount_gdi_disc(machine, system, &gdi_text, |track_filename| {
+                self.media_manager
+                    .open_jailed_cue_track(&canonical, track_filename)
+            })? {
+                return Ok(());
+            }
+        }
+
         let slot_id = resolve_media_slot_for_path(system, &canonical);
         machine.mount_media(slot_id, storage)?;
         Ok(())
@@ -670,12 +746,25 @@ impl ServerSession {
             .or_else(|| params.get("video_options"))
             .and_then(|v| v.as_object());
 
+        let dc_video_obj = params
+            .get("dcVideoOptions")
+            .or_else(|| params.get("dc_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
         let mut scale_updated: Option<u8> = None;
         if let Some(scale) = params
             .get("internalScale")
             .or_else(|| params.get("internal_scale"))
             .or_else(|| {
                 n64_video_obj.and_then(|obj| {
+                    obj.get("internalScale")
+                        .or_else(|| obj.get("internal_scale"))
+                })
+            })
+            .or_else(|| {
+                dc_video_obj.and_then(|obj| {
                     obj.get("internalScale")
                         .or_else(|| obj.get("internal_scale"))
                 })
@@ -779,6 +868,92 @@ impl ServerSession {
             parse_controller_paks_param(paks_val, &mut n64_update.controller_paks)?;
         }
 
+        // Parse Sega Dreamcast runtime config RPC fields (all 8 locked web keys + snake_case aliases).
+        let mut dc_update = DcRuntimeConfigUpdate {
+            region: params
+                .get("dcRegion")
+                .or_else(|| params.get("dc_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Dc) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            cable: params
+                .get("dcCable")
+                .or_else(|| params.get("dc_cable"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Dc) {
+                        params.get("cable")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            internal_scale: scale_updated,
+            oit_enabled: params
+                .get("dcOitEnabled")
+                .or_else(|| params.get("dc_oit_enabled"))
+                .or_else(|| params.get("oitEnabled"))
+                .or_else(|| params.get("oit_enabled"))
+                .or_else(|| {
+                    dc_video_obj
+                        .and_then(|obj| obj.get("oitEnabled").or_else(|| obj.get("oit_enabled")))
+                })
+                .and_then(|v| v.as_bool()),
+            modifier_volumes: params
+                .get("dcModifierVolumes")
+                .or_else(|| params.get("dc_modifier_volumes"))
+                .or_else(|| params.get("modifierVolumes"))
+                .or_else(|| params.get("modifier_volumes"))
+                .or_else(|| {
+                    dc_video_obj.and_then(|obj| {
+                        obj.get("modifierVolumes")
+                            .or_else(|| obj.get("modifier_volumes"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            widescreen_16x9: params
+                .get("dcWidescreen16x9")
+                .or_else(|| params.get("dc_widescreen_16x9"))
+                .or_else(|| params.get("dc_widescreen"))
+                .or_else(|| params.get("widescreen16x9"))
+                .or_else(|| params.get("widescreen_16x9"))
+                .or_else(|| {
+                    dc_video_obj.and_then(|obj| {
+                        obj.get("widescreen16x9")
+                            .or_else(|| obj.get("widescreen_16x9"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            show_vmu_lcd: params
+                .get("dcShowVmuLcd")
+                .or_else(|| params.get("dc_show_vmu_lcd"))
+                .or_else(|| params.get("showVmuLcd"))
+                .or_else(|| params.get("show_vmu_lcd"))
+                .or_else(|| {
+                    dc_video_obj
+                        .and_then(|obj| obj.get("showVmuLcd").or_else(|| obj.get("show_vmu_lcd")))
+                })
+                .and_then(|v| v.as_bool()),
+            maple_ports: Vec::new(),
+        };
+
+        if let Some(maple_val) = params
+            .get("dcMaplePorts")
+            .or_else(|| params.get("dc_maple_ports"))
+            .or_else(|| params.get("dcMaplePort"))
+            .or_else(|| params.get("dc_maple_port"))
+            .or_else(|| params.get("maplePorts"))
+            .or_else(|| params.get("maple_ports"))
+        {
+            parse_dc_maple_ports_param(maple_val, &mut dc_update.maple_ports)?;
+        }
+
         if let Some(audio_fmt) = params
             .get("audioFormat")
             .or_else(|| params.get("audio_format"))
@@ -864,6 +1039,34 @@ impl ServerSession {
             }
         }
 
+        let mut dc_snapshot = None;
+        if self.active_system == Some(SystemId::Dc) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !dc_update.is_empty() {
+                    let affects_video_or_mode = dc_update.region.is_some()
+                        || dc_update.cable.is_some()
+                        || dc_update.internal_scale.is_some()
+                        || dc_update.oit_enabled.is_some()
+                        || dc_update.modifier_volumes.is_some()
+                        || dc_update.widescreen_16x9.is_some()
+                        || dc_update.show_vmu_lcd.is_some();
+                    if let Some(snap) = apply_dc_runtime_config(machine.as_mut(), &dc_update)? {
+                        if affects_video_or_mode {
+                            invalidate_cached_3d = true;
+                        }
+                        if snap.timing_changed {
+                            self.rewind.clear();
+                            self.encoder.reset_all_displays();
+                            invalidate_cached_3d = true;
+                        }
+                        dc_snapshot = Some(snap);
+                    }
+                } else {
+                    dc_snapshot = inspect_dc_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
         if invalidate_cached_3d {
             self.cached_3d_frame = None;
         }
@@ -877,6 +1080,9 @@ impl ServerSession {
         });
         if let Some(snap) = n64_snapshot {
             out["n64Config"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = dc_snapshot {
+            out["dcConfig"] = serde_json::to_value(snap)?;
         }
         Ok(out)
     }
@@ -1485,12 +1691,12 @@ mod tests {
     };
 
     #[test]
-    fn native_factory_instantiates_all_15_systems() {
+    fn native_factory_instantiates_all_16_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            15,
-            "all-systems default feature must compile all 15 systems"
+            16,
+            "all-systems default feature must compile all 16 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -2271,5 +2477,168 @@ mod tests {
             .expect("post-reset VideoPacket");
         assert_eq!((v6.header.width, v6.header.height), (640, 480));
         assert!(session.cached_3d_frame.is_some());
+    }
+
+    #[cfg(feature = "sys-dc")]
+    #[test]
+    fn dc_session_runs_dual_display_forwards_all_8_config_keys_savestate_and_rewind() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "dc", "syntheticSmoke": true }),
+        ));
+        assert!(load_resp.ok, "DC load failed: {:?}", load_resp.error);
+        assert_eq!(session.internal_3d_scale, 1);
+
+        // 1. Live Dreamcast frames emit primary PVR2 (display_id=0, 640x480) + VMU LCD (display_id=1, 48x32)
+        //    + 48 kHz stereo PCM audio + FrameMeta.
+        let mut d0_dims = None;
+        let mut d1_dims = None;
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            for m in msgs {
+                match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => {
+                        d0_dims = Some((v.header.width, v.header.height));
+                    }
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 1 => {
+                        d1_dims = Some((v.header.width, v.header.height));
+                    }
+                    ServerMessage::AudioPacket(a) => {
+                        assert_eq!(a.sample_rate, 48_000);
+                        assert_eq!(a.channels, 2);
+                    }
+                    ServerMessage::FrameMeta(fm) => {
+                        assert!(fm.cycles_executed > 0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(d0_dims, Some((640, 480)));
+        assert_eq!(d1_dims, Some((48, 32)));
+
+        // 2. Forward ALL 8 Dreamcast runtime config RPC keys via op_set_config.
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "dcRegion": "pal",
+                "dcCable": "rgb",
+                "dcOitEnabled": false,
+                "dcModifierVolumes": false,
+                "dcWidescreen16x9": true,
+                "dcShowVmuLcd": false,
+                "dcMaplePorts": ["vmu-only", "rumble-only", "none", "vmu-rumble"],
+                "internalScale": 2
+            }),
+        ));
+        assert!(cfg_resp.ok, "DC set_config failed: {:?}", cfg_resp.error);
+        let cfg_res = cfg_resp.result.unwrap();
+        assert_eq!(cfg_res["internalScale"], 2);
+        assert_eq!(cfg_res["dcConfig"]["region"], "pal");
+        assert_eq!(cfg_res["dcConfig"]["cable"], "rgb");
+        assert_eq!(cfg_res["dcConfig"]["oitEnabled"], false);
+        assert_eq!(cfg_res["dcConfig"]["modifierVolumes"], false);
+        assert_eq!(cfg_res["dcConfig"]["widescreen16x9"], true);
+        assert_eq!(cfg_res["dcConfig"]["showVmuLcd"], false);
+        assert_eq!(cfg_res["dcConfig"]["internalScale"], 2);
+        assert_eq!(cfg_res["dcConfig"]["timingChanged"], true);
+        assert_eq!(
+            cfg_res["dcConfig"]["maplePorts"],
+            serde_json::json!(["vmu-only", "rumble-only", "none", "vmu-rumble"])
+        );
+        assert!(session.cached_3d_frame.is_none());
+
+        // Scaled 2x frame streams 1280x960 cleanly.
+        let msgs_2x = session
+            .step_input_packet(InputPacket {
+                input_seq: 4,
+                client_ts_us: 4 * 16_667,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let v_2x = msgs_2x
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                _ => None,
+            })
+            .expect("expected 2x DC VideoPacket");
+        assert_eq!((v_2x.header.width, v_2x.header.height), (1280, 960));
+
+        // Single `{port, slot}` object update + invalid cable rejection.
+        let (cfg_resp2, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "dcRegion": "ntsc-u",
+                "dcCable": "vga",
+                "dcShowVmuLcd": true,
+                "dcMaplePorts": { "port": 2, "slot": "vmu-only" },
+                "internalScale": 1,
+                "rewindStride": 1
+            }),
+        ));
+        assert!(cfg_resp2.ok, "DC single-port set_config failed: {:?}", cfg_resp2.error);
+        assert_eq!(cfg_resp2.result.unwrap()["dcConfig"]["maplePorts"][2], "vmu-only");
+
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::SetConfig,
+            serde_json::json!({ "dcCable": "invalid-cable" }),
+        ));
+        assert!(!bad_resp.ok);
+
+        // 3. SaveState + LoadState + Rewind round-trip on Dreamcast.
+        for seq in 5..=8u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok, "DC save_state failed: {:?}", save_resp.error);
+        let save_res = save_resp.result.unwrap();
+        assert_eq!(save_res["system"], "dc");
+        let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
+
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(
+            load_state_resp.ok,
+            "DC load_state failed: {:?}",
+            load_state_resp.error
+        );
+        assert_eq!(load_state_resp.result.unwrap()["system"], "dc");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "DC rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty(), "DC rewind must emit restored video packet");
     }
 }

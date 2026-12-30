@@ -7,10 +7,16 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(feature = "sys-psx", feature = "sys-pce"))]
 use wasmulator_cdrom_drive::parse_cue;
+#[cfg(feature = "sys-dc")]
+use wasmulator_cdrom_drive::parse_gdi;
 #[cfg(feature = "sys-psx")]
 use wasmulator_cdrom_drive::{parse_m3u, OpenedDisc};
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
+};
+#[cfg(feature = "sys-dc")]
+use wasmulator_dc::{
+    DcCableKind, DcConfig, DcMachine, DcMapleSlotKind, DcRegion, DcVideoOptions,
 };
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::{
@@ -236,6 +242,21 @@ pub(crate) mod n64_media_slots {
     pub const MEMPAK4: u8 = 5;
 }
 
+#[allow(dead_code)]
+pub(crate) mod dc_media_slots {
+    pub const DISC: u8 = 0;
+    pub const VMU_A1: u8 = 1;
+    pub const VMU_B1: u8 = 2;
+    pub const VMU_C1: u8 = 3;
+    pub const VMU_D1: u8 = 4;
+}
+
+#[allow(dead_code)]
+pub(crate) mod dc_firmware_ids {
+    pub const BIOS: &str = "dc-bios";
+    pub const FLASH: &str = "dc-flash";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -247,7 +268,8 @@ pub(crate) mod n64_media_slots {
     feature = "sys-pc88",
     feature = "sys-sms",
     feature = "sys-x68k",
-    feature = "sys-pc98"
+    feature = "sys-pc98",
+    feature = "sys-dc"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -410,6 +432,18 @@ const _: () = {
     assert!(n64_media_slots::MEMPAK4 == slots::MEMPAK4);
 };
 
+#[cfg(feature = "sys-dc")]
+const _: () = {
+    use wasmulator_dc::{firmware_ids as fw, media_slots as slots};
+    assert!(dc_media_slots::DISC == slots::DISC);
+    assert!(dc_media_slots::VMU_A1 == slots::VMU_A1);
+    assert!(dc_media_slots::VMU_B1 == slots::VMU_B1);
+    assert!(dc_media_slots::VMU_C1 == slots::VMU_C1);
+    assert!(dc_media_slots::VMU_D1 == slots::VMU_D1);
+    assert!(const_str_eq(dc_firmware_ids::BIOS, fw::BIOS));
+    assert!(const_str_eq(dc_firmware_ids::FLASH, fw::FLASH));
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -425,7 +459,8 @@ const _: () = {
     feature = "sys-sms",
     feature = "sys-x68k",
     feature = "sys-pc98",
-    feature = "sys-n64"
+    feature = "sys-n64",
+    feature = "sys-dc"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -498,6 +533,64 @@ pub fn parse_n64_pak_specs(specs: &[String]) -> Result<[N64PakKind; 4], CliError
         }
     }
     Ok(paks)
+}
+
+/// Parses one or more Dreamcast `--dc-maple` specifications into the 4 Maple port sub-slots.
+///
+/// Each entry may be a Port 1 shorthand (`<kind>`) or an explicit 1-based port assignment
+/// (`<port>=<kind>`, `port` in `1..=4`), where `<kind>` is `vmu+rumble` (`vmu-rumble`),
+/// `vmu` (`vmu-only`), `rumble` (`rumble-only`), or `none`.
+/// Comma-separated entries inside a single flag are also accepted (e.g. `1=vmu+rumble,2=vmu`).
+#[cfg(feature = "sys-dc")]
+pub fn parse_dc_maple_specs(specs: &[String]) -> Result<[DcMapleSlotKind; 4], CliError> {
+    let mut ports = [DcMapleSlotKind::VmuRumble; 4];
+    for raw_spec in specs {
+        let trimmed_spec = raw_spec.trim();
+        if trimmed_spec.is_empty() {
+            return Err(CliError::InvalidArgument(String::from(
+                "empty --dc-maple value (expected `<kind>` or `<1..=4>=<kind>` where kind is vmu+rumble, vmu, rumble, or none)",
+            )));
+        }
+        for part in trimmed_spec.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                return Err(CliError::InvalidArgument(format!(
+                    "empty entry in --dc-maple '{raw_spec}' (expected `<kind>` or `<1..=4>=<kind>`)"
+                )));
+            }
+            let (port_idx, kind_raw) = if let Some((port_str, kind_str)) = item.split_once('=') {
+                let port: u8 = port_str.trim().parse().map_err(|_| {
+                    CliError::InvalidArgument(format!(
+                        "invalid Dreamcast Maple port '{}' in '--dc-maple {item}' (expected 1..=4)",
+                        port_str.trim()
+                    ))
+                })?;
+                if !(1..=4).contains(&port) {
+                    return Err(CliError::InvalidArgument(format!(
+                        "invalid Dreamcast Maple port '{port}' in '--dc-maple {item}' (expected 1..=4)"
+                    )));
+                }
+                ((port - 1) as usize, kind_str.trim())
+            } else {
+                (0usize, item)
+            };
+            let kind = match kind_raw.to_ascii_lowercase().as_str() {
+                "vmu+rumble" | "vmu-rumble" | "vmu_rumble" | "both" => DcMapleSlotKind::VmuRumble,
+                "vmu" | "vmu-only" | "vmu_only" => DcMapleSlotKind::VmuOnly,
+                "rumble" | "rumble-only" | "rumble_only" | "purupuru" | "jumppack" => {
+                    DcMapleSlotKind::RumbleOnly
+                }
+                "none" | "empty" => DcMapleSlotKind::None,
+                _ => {
+                    return Err(CliError::InvalidArgument(format!(
+                        "unknown Dreamcast Maple slot '{kind_raw}' (expected one of: vmu+rumble, vmu, rumble, none)"
+                    )));
+                }
+            };
+            ports[port_idx] = kind;
+        }
+    }
+    Ok(ports)
 }
 
 /// CLI-local [`Machine`] supertrait enabling safe downcasting to concrete system engines
@@ -1026,6 +1119,30 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Dc => match lowered.as_str() {
+            "dc-bios" | "dc_bios" | "dcbios" | "dc-boot" | "dc_boot" | "boot" => {
+                String::from(dc_firmware_ids::BIOS)
+            }
+            "dc-flash" | "dc_flash" | "dcflash" | "flash" => String::from(dc_firmware_ids::FLASH),
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("flash") {
+                    String::from(dc_firmware_ids::FLASH)
+                } else if let Ok(meta) = fs::metadata(path) {
+                    match meta.len() {
+                        131_072 => String::from(dc_firmware_ids::FLASH),
+                        _ => String::from(dc_firmware_ids::BIOS),
+                    }
+                } else {
+                    String::from(dc_firmware_ids::BIOS)
+                }
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -1151,6 +1268,22 @@ pub struct MachineLaunchConfig {
     pub n64_pak: Vec<String>,
     /// Enable Stage 2A `Vr4300WasmJitBackend` on N64 (`false` = Stage 1 IR).
     pub n64_wasm_jit: bool,
+    /// Internal Sega Dreamcast PowerVR2 resolution scale factor (`1..=4`, default `1`).
+    pub dc_scale: Option<u8>,
+    /// Optional Dreamcast AV cable mode (`vga`, `ntsc`, `pal`, `rgb`, or `composite`).
+    pub dc_cable: Option<String>,
+    /// Optional Dreamcast PowerVR2 OIT override (`None` defaults to `true`).
+    pub dc_oit: Option<bool>,
+    /// Optional Dreamcast PowerVR2 2-volume Modifier Volumes override (`None` defaults to `true`).
+    pub dc_modifier_volumes: Option<bool>,
+    /// Optional Dreamcast 16:9 widescreen aspect hack.
+    pub dc_widescreen: bool,
+    /// Optional Dreamcast VMU `48×32` LCD (`display_id = 1`) override (`None` defaults to `true`).
+    pub dc_show_vmu_lcd: Option<bool>,
+    /// Optional Dreamcast Maple port accessory specs (`<kind>` for Port 1 or `<1..=4>=<kind>`).
+    pub dc_maple: Vec<String>,
+    /// Enable Stage 2A `Sh4WasmJitBackend` on Dreamcast (`false` = Stage 1 IR).
+    pub dc_wasm_jit: bool,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1225,6 +1358,14 @@ impl MachineLaunchConfig {
             n64_widescreen: false,
             n64_pak: Vec::new(),
             n64_wasm_jit: false,
+            dc_scale: None,
+            dc_cable: None,
+            dc_oit: None,
+            dc_modifier_volumes: None,
+            dc_widescreen: false,
+            dc_show_vmu_lcd: None,
+            dc_maple: Vec::new(),
+            dc_wasm_jit: false,
             writable_file_backing: true,
         }
     }
@@ -1891,6 +2032,88 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::N64, "sys-n64"))
                 }
             }
+            SystemId::Dc => {
+                #[cfg(feature = "sys-dc")]
+                {
+                    let (cable, cable_region_hint) = match config.dc_cable.as_deref() {
+                        None => (DcCableKind::Vga, None),
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "vga" => (DcCableKind::Vga, None),
+                            "rgb" | "scart" => (DcCableKind::Rgb, None),
+                            "composite" | "cvbs" => (DcCableKind::Composite, None),
+                            "ntsc" => (DcCableKind::Composite, Some(DcRegion::NtscU)),
+                            "pal" => (DcCableKind::Composite, Some(DcRegion::Pal)),
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Dreamcast cable '{raw}' (expected one of: vga, ntsc, pal, rgb, composite)"
+                                )));
+                            }
+                        },
+                    };
+                    let region = match config.region.as_deref() {
+                        None => cable_region_hint.unwrap_or(DcRegion::Auto),
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => DcRegion::Auto,
+                            "ntsc-u" | "ntsc" | "us" | "usa" => DcRegion::NtscU,
+                            "ntsc-j" | "jp" | "japan" => DcRegion::NtscJ,
+                            "pal" | "eu" | "europe" => DcRegion::Pal,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Dreamcast region '{raw}' (expected one of: auto, ntsc-u, ntsc-j, pal)"
+                                )));
+                            }
+                        },
+                    };
+                    let scale = match config.dc_scale {
+                        None => 1,
+                        Some(s @ 1..=4) => s,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid Dreamcast PVR2 scale '{other}' (expected 1..=4)"
+                            )));
+                        }
+                    };
+                    let maple_ports = parse_dc_maple_specs(&config.dc_maple)?;
+                    if config.native_jit && config.dc_wasm_jit {
+                        return Err(CliError::InvalidArgument(String::from(
+                            "--native-jit and --dc-wasm-jit cannot be enabled together",
+                        )));
+                    }
+                    let dc_cfg = DcConfig {
+                        region,
+                        cable,
+                        maple_ports,
+                        video: DcVideoOptions {
+                            internal_scale: scale,
+                            oit_enabled: config.dc_oit.unwrap_or(true),
+                            modifier_volumes: config.dc_modifier_volumes.unwrap_or(true),
+                            widescreen_16x9: config.dc_widescreen,
+                            show_vmu_lcd: config.dc_show_vmu_lcd.unwrap_or(true),
+                        },
+                        software_3d_enabled: true,
+                        use_wasm_jit: config.dc_wasm_jit,
+                    };
+                    #[cfg_attr(not(feature = "native-jit"), allow(unused_mut))]
+                    let mut machine = DcMachine::with_config(dc_cfg);
+                    if config.native_jit {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            machine.set_native_jit_enabled(true);
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            return Err(CliError::InvalidArgument(String::from(
+                                "--native-jit is not enabled in this CLI build (recompile with `--features native-jit`)",
+                            )));
+                        }
+                    }
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-dc"))]
+                {
+                    Err(disabled_system_error(SystemId::Dc, "sys-dc"))
+                }
+            }
         }
     }
 }
@@ -1973,7 +2196,7 @@ pub fn flush_pc98_persistent_media(
 /// Opens a read-only streaming [`BlockStorage`] for optical discs / executables:
 /// always streams via [`FileBlockStorage`] (wrapping in a 64 KiB `LruBlockCache` when
 /// `> 64 MiB`) so 700 MiB+ CD-ROM images mount instantaneously with zero full-file RAM copy.
-#[cfg(any(feature = "sys-psx", feature = "sys-pce"))]
+#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-dc"))]
 fn open_optical_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliError> {
     let fbs = FileBlockStorage::open_read_only(path)?;
     if fbs.len() > SMALL_MEDIA_RAM_THRESHOLD {
@@ -1986,9 +2209,9 @@ fn open_optical_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, Cli
     }
 }
 
-/// Resolves a `.cue` `FILE "<name>"` path against `base_dir` with case-insensitive fallback
-/// so `.cue` sheets referencing e.g. `Seektest2.iso` vs `seektest2.iso` work on Linux & macOS.
-#[cfg(any(feature = "sys-psx", feature = "sys-pce"))]
+/// Resolves a `.cue`/`.gdi` track filename against `base_dir` with case-insensitive fallback
+/// so sheets referencing e.g. `Seektest2.iso` vs `seektest2.iso` work on Linux & macOS.
+#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-dc"))]
 fn resolve_cue_track_path(base_dir: &Path, filename: &str) -> PathBuf {
     let exact = base_dir.join(filename);
     if exact.is_file() {
@@ -2131,6 +2354,42 @@ fn mount_psx_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), 
     }
     let storage = open_optical_stream_storage(path)?;
     machine.mount_media(psx_media_slots::DISC, storage)?;
+    Ok(())
+}
+
+/// Mounts a Dreamcast GD-ROM disc or SH-4 executable path (`.gdi`, `.chd`, `.cdi`, `.iso`,
+/// `.elf`, `.bin`) onto `machine` via streaming [`FileBlockStorage`].
+#[cfg(feature = "sys-dc")]
+fn mount_dc_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "gdi" {
+        let gdi_text = fs::read_to_string(path)?;
+        let sheet = parse_gdi(&gdi_text).map_err(|e| {
+            CliError::InvalidArgument(format!("invalid .gdi sheet '{}': {e}", path.display()))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.tracks.len());
+        for track in &sheet.tracks {
+            let file_path = resolve_cue_track_path(base_dir, &track.filename);
+            files.push(open_optical_stream_storage(&file_path)?);
+        }
+        let dc = machine
+            .as_any_mut()
+            .downcast_mut::<DcMachine>()
+            .ok_or_else(|| {
+                CliError::InvalidArgument(String::from(
+                    ".gdi mounting requires a DcMachine instance",
+                ))
+            })?;
+        dc.mount_gdi(&gdi_text, files)?;
+        return Ok(());
+    }
+    let storage = open_optical_stream_storage(path)?;
+    machine.mount_media(dc_media_slots::DISC, storage)?;
     Ok(())
 }
 
@@ -2399,6 +2658,30 @@ pub fn mount_launch_assets(
                 continue;
             }
         }
+        if config.system == SystemId::Dc {
+            if slot_id == dc_media_slots::DISC {
+                #[cfg(feature = "sys-dc")]
+                {
+                    mount_dc_disc_path(machine, path)?;
+                    continue;
+                }
+                #[cfg(not(feature = "sys-dc"))]
+                {
+                    return Err(disabled_system_error(SystemId::Dc, "sys-dc"));
+                }
+            }
+            if matches!(
+                slot_id,
+                dc_media_slots::VMU_A1
+                    | dc_media_slots::VMU_B1
+                    | dc_media_slots::VMU_C1
+                    | dc_media_slots::VMU_D1
+            ) {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -2478,6 +2761,7 @@ pub fn mount_launch_assets(
             || (config.system == SystemId::Md && slot.slot_id == md_media_slots::CARTRIDGE)
             || (config.system == SystemId::Sms && slot.slot_id == sms_media_slots::CARTRIDGE)
             || (config.system == SystemId::N64 && slot.slot_id == n64_media_slots::CARTRIDGE)
+            || (config.system == SystemId::Dc && slot.slot_id == dc_media_slots::DISC)
         {
             continue;
         }
@@ -2603,7 +2887,7 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
             let content = fs::read_to_string(file_path)?;
             if matches!(
                 system,
-                SystemId::Nds | SystemId::Gba | SystemId::Psx | SystemId::N64
+                SystemId::Nds | SystemId::Gba | SystemId::Psx | SystemId::N64 | SystemId::Dc
             ) {
                 // Keep contiguous multi-line ARDS / GBA / PSX GameShark blocks intact so slide,
                 // offset, conditional, and multi-byte patch opcodes decode together; flush on
@@ -2691,7 +2975,12 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
             }
         } else if matches!(
             system,
-            SystemId::Nds | SystemId::Psp | SystemId::Gba | SystemId::Psx | SystemId::N64
+            SystemId::Nds
+                | SystemId::Psp
+                | SystemId::Gba
+                | SystemId::Psx
+                | SystemId::N64
+                | SystemId::Dc
         ) {
             for comma_part in trimmed.split(',') {
                 let comma_part = comma_part.trim();
@@ -4384,6 +4673,7 @@ mod tests {
             (SystemId::X68k, cfg!(feature = "sys-x68k"), "sys-x68k"),
             (SystemId::Pc98, cfg!(feature = "sys-pc98"), "sys-pc98"),
             (SystemId::N64, cfg!(feature = "sys-n64"), "sys-n64"),
+            (SystemId::Dc, cfg!(feature = "sys-dc"), "sys-dc"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);
@@ -4906,6 +5196,127 @@ mod tests {
             SystemId::N64,
             &[String::from(
                 "80000100 007F,81000102 CAFE,D0000100 007F; 80000104 0099,000108:2:1234",
+            )],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 4);
+    }
+
+    #[cfg(feature = "sys-dc")]
+    #[test]
+    fn factory_dc_config_slots_native_jit_and_codebreaker_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Dc, None);
+        cfg.region = Some(String::from("pal"));
+        cfg.dc_cable = Some(String::from("rgb"));
+        cfg.dc_scale = Some(3);
+        cfg.dc_oit = Some(false);
+        cfg.dc_modifier_volumes = Some(false);
+        cfg.dc_widescreen = true;
+        cfg.dc_maple = vec![
+            String::from("1=vmu"),
+            String::from("2=rumble"),
+            String::from("3=none"),
+            String::from("4=vmu+rumble"),
+        ];
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Dc);
+        let dc = machine.as_any().downcast_ref::<DcMachine>().unwrap();
+        assert!(dc.effective_is_pal());
+        assert_eq!(dc.config().cable, DcCableKind::Rgb);
+        assert_eq!(dc.video_options().internal_scale, 3);
+        assert!(!dc.video_options().oit_enabled);
+        assert!(!dc.video_options().modifier_volumes);
+        assert!(dc.video_options().widescreen_16x9);
+        assert_eq!(
+            dc.config().maple_ports,
+            [
+                DcMapleSlotKind::VmuOnly,
+                DcMapleSlotKind::RumbleOnly,
+                DcMapleSlotKind::None,
+                DcMapleSlotKind::VmuRumble,
+            ]
+        );
+
+        // Verify parse_dc_maple_specs shorthand, comma-separated multi-port override, and validation.
+        assert_eq!(
+            parse_dc_maple_specs(&[String::from("none")]).unwrap(),
+            [
+                DcMapleSlotKind::None,
+                DcMapleSlotKind::VmuRumble,
+                DcMapleSlotKind::VmuRumble,
+                DcMapleSlotKind::VmuRumble,
+            ]
+        );
+        assert_eq!(
+            parse_dc_maple_specs(&[
+                String::from("1=vmu,2=rumble"),
+                String::from("4=none")
+            ])
+            .unwrap(),
+            [
+                DcMapleSlotKind::VmuOnly,
+                DcMapleSlotKind::RumbleOnly,
+                DcMapleSlotKind::VmuRumble,
+                DcMapleSlotKind::None,
+            ]
+        );
+        assert!(parse_dc_maple_specs(&[String::from("0=vmu")]).is_err());
+        assert!(parse_dc_maple_specs(&[String::from("5=vmu")]).is_err());
+        assert!(parse_dc_maple_specs(&[String::from("2=bogus")]).is_err());
+        assert!(parse_dc_maple_specs(&[String::from("")]).is_err());
+
+        // Cable `pal` implies PAL region when `--region` is omitted.
+        let mut pal_cable_cfg = MachineLaunchConfig::new(SystemId::Dc, None);
+        pal_cable_cfg.dc_cable = Some(String::from("pal"));
+        let pal_m = factory.create(&pal_cable_cfg).unwrap();
+        let pal_dc = pal_m.as_any().downcast_ref::<DcMachine>().unwrap();
+        assert!(pal_dc.effective_is_pal());
+        assert_eq!(pal_dc.config().cable, DcCableKind::Composite);
+
+        #[cfg(feature = "native-jit")]
+        {
+            let mut jit_cfg = MachineLaunchConfig::new(SystemId::Dc, None);
+            jit_cfg.native_jit = true;
+            let jit_m = factory.create(&jit_cfg).unwrap();
+            let dc_jit = jit_m.as_any().downcast_ref::<DcMachine>().unwrap();
+            assert!(dc_jit.native_jit_enabled());
+        }
+
+        // Invalid DC cable rejected cleanly.
+        let mut bad = MachineLaunchConfig::new(SystemId::Dc, None);
+        bad.dc_cable = Some(String::from("bogus"));
+        assert!(factory.create(&bad).is_err());
+
+        // Firmware normalization & media slot routing.
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Dc, "dc-bios", Path::new("dc_boot.bin")),
+            dc_firmware_ids::BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Dc, "flash", Path::new("dc_flash.bin")),
+            dc_firmware_ids::FLASH
+        );
+        for disc in ["disc.gdi", "disc.chd", "disc.cdi", "demo.elf", "1st_read.bin"] {
+            assert_eq!(
+                resolve_primary_media_slot(SystemId::Dc, Path::new(disc)),
+                dc_media_slots::DISC
+            );
+        }
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Dc, Path::new("a1.vmu")),
+            dc_media_slots::VMU_A1
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Dc, Path::new("b1.vmu2")),
+            dc_media_slots::VMU_B1
+        );
+
+        // Dreamcast CodeBreaker (00/01/02 + multi-line conditional 0E) + Little-Endian Raw RAM
+        let engine = parse_cheat_specs(
+            SystemId::Dc,
+            &[String::from(
+                "00000100 0000007F,02000104 12345678,0E000104 00000000; 01000108 0000BEEF,00010C:2:CAFE",
             )],
         )
         .unwrap();

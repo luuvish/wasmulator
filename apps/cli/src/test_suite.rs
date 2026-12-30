@@ -164,6 +164,22 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub n64_wasm_jit: bool,
     #[serde(default)]
+    pub dc_scale: Option<u8>,
+    #[serde(default)]
+    pub dc_cable: Option<String>,
+    #[serde(default)]
+    pub dc_oit: Option<bool>,
+    #[serde(default)]
+    pub dc_modifier_volumes: Option<bool>,
+    #[serde(default)]
+    pub dc_widescreen: bool,
+    #[serde(default)]
+    pub dc_show_vmu_lcd: Option<bool>,
+    #[serde(default)]
+    pub dc_maple: Option<String>,
+    #[serde(default)]
+    pub dc_wasm_jit: bool,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -314,6 +330,22 @@ pub struct TestCaseSpec {
     pub n64_pak: Option<String>,
     #[serde(default)]
     pub n64_wasm_jit: bool,
+    #[serde(default)]
+    pub dc_scale: Option<u8>,
+    #[serde(default)]
+    pub dc_cable: Option<String>,
+    #[serde(default)]
+    pub dc_oit: Option<bool>,
+    #[serde(default)]
+    pub dc_modifier_volumes: Option<bool>,
+    #[serde(default)]
+    pub dc_widescreen: bool,
+    #[serde(default)]
+    pub dc_show_vmu_lcd: Option<bool>,
+    #[serde(default)]
+    pub dc_maple: Option<String>,
+    #[serde(default)]
+    pub dc_wasm_jit: bool,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -526,6 +558,50 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
                 .find(|r| r.name.eq_ignore_ascii_case("cart_rom"))
             {
                 return inspector.read_memory(r.id, phys - 0x1000_0000, out);
+            }
+        }
+    }
+
+    // 0c. Dreamcast SH-4 P0/P1/P2 address routing (`0x0C/8C/AC` Main RAM, `0x04/84/A4` PVR2 VRAM,
+    //     `0x0080/8080/A080` AICA RAM, `0x0020/8020/A020` Flash ROM, `0x0000/8000/A000` BIOS ROM).
+    if let Some(dc_ram) = regions
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case("main_ram") && r.base_addr == 0x8C00_0000)
+    {
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x0C00_0000..0x0C00_0000 + dc_ram.size).contains(&phys) {
+            return inspector.read_memory(dc_ram.id, phys - 0x0C00_0000, out);
+        }
+        if (0x0400_0000..0x0480_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("pvr2_vram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0400_0000, out);
+            }
+        }
+        if (0x0080_0000..0x00A0_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("aica_ram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0080_0000, out);
+            }
+        }
+        if (0x0020_0000..0x0022_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("flash_rom"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0020_0000, out);
+            }
+        }
+        if phys < 0x0020_0000 {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("bios_rom"))
+            {
+                return inspector.read_memory(r.id, phys, out);
             }
         }
     }
@@ -1477,7 +1553,27 @@ fn hash_gpu_frame_for_determinism(
     system: SystemId,
     is_first_post_load_frame: bool,
 ) -> u64 {
-    if system != SystemId::N64 || !is_first_post_load_frame || bytes.is_empty() {
+    if !is_first_post_load_frame || bytes.is_empty() {
+        return xxhash64(bytes, 0);
+    }
+    if system == SystemId::Dc {
+        // Guest-only Dreamcast SaveStates clear host `DcTextureCache` in `Pvr2::post_load_restore`,
+        // causing one-time `UploadTexture` re-uploads on the first post-load frame. Strip only
+        // `UploadTexture` on that frame while hashing every pass, vertex/index buffer, pipeline,
+        // scissor, uniform, and `BindTexture` (including its content hash) byte-for-byte.
+        let mut canonical = Vec::with_capacity(bytes.len());
+        for cmd in GpuCommandIter::new(bytes) {
+            if cmd.opcode == GpuCommandOpcode::UploadTexture {
+                continue;
+            }
+            canonical.extend_from_slice(&(cmd.opcode as u16).to_le_bytes());
+            canonical.extend_from_slice(&cmd.flags.to_le_bytes());
+            canonical.extend_from_slice(&(cmd.payload.len() as u32).to_le_bytes());
+            canonical.extend_from_slice(cmd.payload);
+        }
+        return xxhash64(&canonical, 0);
+    }
+    if system != SystemId::N64 {
         return xxhash64(bytes, 0);
     }
     const N64_COMPUTE_LLE_SLOT: u32 = 4;
@@ -1766,6 +1862,14 @@ pub fn execute_test_suite(
                     n64_widescreen: det.n64_widescreen,
                     n64_pak: det.n64_pak.iter().cloned().collect(),
                     n64_wasm_jit: det.n64_wasm_jit,
+                    dc_scale: det.dc_scale,
+                    dc_cable: det.dc_cable.clone(),
+                    dc_oit: det.dc_oit,
+                    dc_modifier_volumes: det.dc_modifier_volumes,
+                    dc_widescreen: det.dc_widescreen,
+                    dc_show_vmu_lcd: det.dc_show_vmu_lcd,
+                    dc_maple: det.dc_maple.iter().cloned().collect(),
+                    dc_wasm_jit: det.dc_wasm_jit,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -1932,6 +2036,14 @@ pub fn execute_test_suite(
             n64_widescreen: case.n64_widescreen,
             n64_pak: case.n64_pak.iter().cloned().collect(),
             n64_wasm_jit: case.n64_wasm_jit,
+            dc_scale: case.dc_scale,
+            dc_cable: case.dc_cable.clone(),
+            dc_oit: case.dc_oit,
+            dc_modifier_volumes: case.dc_modifier_volumes,
+            dc_widescreen: case.dc_widescreen,
+            dc_show_vmu_lcd: case.dc_show_vmu_lcd,
+            dc_maple: case.dc_maple.iter().cloned().collect(),
+            dc_wasm_jit: case.dc_wasm_jit,
             writable_file_backing: false,
         };
 
@@ -2690,6 +2802,29 @@ mod tests {
         let det = manifest.determinism.as_ref().unwrap();
         assert_eq!(det.smoke_rom, "");
         assert_eq!(det.smoke_movie, "tests/movies/n64-smoke.wmov.jsonl");
+        assert_eq!(det.region.as_deref(), Some("ntsc"));
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_dc_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/dc.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "dc");
+        assert!(manifest.cases.len() >= 20);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            4,
+            "expected 4 required clean-room Dreamcast cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/dc-smoke.wmov.jsonl");
         assert_eq!(det.region.as_deref(), Some("ntsc"));
         assert_eq!(det.total_frames, 120);
         assert_eq!(det.save_state_split_frame, 60);
