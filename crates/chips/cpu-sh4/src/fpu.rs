@@ -220,6 +220,36 @@ impl FpuState {
         }
     }
 
+    /// Read the two 32-bit registers `(even, odd)` for a Little-Endian 64-bit `FMOV`
+    /// (`FPSCR.SZ == 1`) memory transfer:
+    /// - even `r`: `(FR[r & 0xE], FR[(r & 0xE) + 1])` -> stored to `(vaddr + 0, vaddr + 4)`
+    /// - odd `r`: `(XF[r & 0xE], XF[(r & 0xE) + 1])` -> stored to `(vaddr + 0, vaddr + 4)`
+    #[inline(always)]
+    pub const fn read_fmov_pair(&self, r: usize) -> (u32, u32) {
+        let base = r & 0xE;
+        if (r & 1) == 0 {
+            (self.fr[base], self.fr[base + 1])
+        } else {
+            (self.xf[base], self.xf[base + 1])
+        }
+    }
+
+    /// Write the two 32-bit registers `(even, odd)` for a Little-Endian 64-bit `FMOV`
+    /// (`FPSCR.SZ == 1`) memory transfer:
+    /// - even `r`: `FR[r & 0xE] = w0` (`vaddr + 0`), `FR[(r & 0xE) + 1] = w1` (`vaddr + 4`)
+    /// - odd `r`: `XF[r & 0xE] = w0` (`vaddr + 0`), `XF[(r & 0xE) + 1] = w1` (`vaddr + 4`)
+    #[inline(always)]
+    pub fn write_fmov_pair(&mut self, r: usize, even_word: u32, odd_word: u32) {
+        let base = r & 0xE;
+        if (r & 1) == 0 {
+            self.fr[base] = even_word;
+            self.fr[base + 1] = odd_word;
+        } else {
+            self.xf[base] = even_word;
+            self.xf[base + 1] = odd_word;
+        }
+    }
+
     /// Update `FPSCR.Cause` and sticky `FPSCR.Flag` from `flags`.
     /// Returns `true` if an enabled FPU exception trap should fire (`EXPEVT = 0x120`).
     #[inline]

@@ -20,7 +20,7 @@
 
 use wasmulator_jit_wasm::{JitContextLayout, JitIrBlock, JitMemoryBus, JitOp, VReg};
 
-use crate::cache::{BlockExecutor, DecodedBlock, DecodedBlockCache, PAGE_MASK, PAGE_SHIFT};
+use crate::cache::{DecodedBlock, DecodedBlockCache, PAGE_MASK};
 use crate::ir::{ctrl_reg, sys_reg, DecodedOp, OpKind};
 use crate::{sr_bit, BusSh4, Sh4State};
 
@@ -3549,25 +3549,8 @@ pub(crate) fn unpack_ctx_to_state(ctx: &[u8; jit_ctx_off::SIZE], state: &mut Sh4
     state.pc = read_ctx_u32(ctx, jit_ctx_off::PC);
 }
 
-/// Invalidate Stage 1 IR cache pages covering physical byte span `[min, max]`.
+/// Invalidate Stage 1 IR cache blocks overlapping physical byte span `[min, max]`.
+#[inline]
 pub(crate) fn invalidate_ir_range(ir_cache: &mut DecodedBlockCache, min: u32, max: u32) {
-    if min > max {
-        ir_cache.invalidate_all();
-        return;
-    }
-    let p0 = min & PAGE_MASK;
-    let p1 = max & PAGE_MASK;
-    let span_pages = p1.wrapping_sub(p0) >> PAGE_SHIFT;
-    if span_pages <= 16 {
-        let mut p = p0;
-        loop {
-            ir_cache.invalidate_page(p);
-            if p == p1 {
-                break;
-            }
-            p = p.wrapping_add(1u32 << PAGE_SHIFT);
-        }
-    } else {
-        ir_cache.invalidate_all();
-    }
+    ir_cache.invalidate_range(min, max);
 }

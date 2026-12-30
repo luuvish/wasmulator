@@ -551,3 +551,108 @@ fn test_four_way_parity_guarded_misaligned_and_oc_ram_fallback() {
         cpu.set_gpr(6, 0x8000_3001); // misaligned!
     });
 }
+
+#[test]
+fn test_four_way_parity_rte_to_user_mode_from_p1_p2_p3_and_cross_page() {
+    // Verify `RTE` returning from P1 (`0x8000_xxxx`), P2 (`0xA000_xxxx`), and P3 (`0xC000_xxxx`)
+    // handlers to `SSR.MD == 0` user mode (`0x0000_2000`) succeeds identically across all 4 engines
+    // (Interpreter, Stage 1 IR, Stage 2A WASM-JIT, Stage 2B Cranelift Native JIT) across all
+    // quantum boundaries (including quantum = 1 splitting right between `RTE` and its delay slot!).
+    for &(handler_pc, delay_op, expected_r0, expected_r1) in &[
+        // Intra-page P1 handler: RTE; NOP -> U0 MOV #0x42, R0
+        (0x8000_1000u32, 0x0009u16, 0x42u32, 0x00u32),
+        // Intra-page P2 handler: RTE; MOV #0x19, R1 (writes user Bank 0 R1 under restored SSR.RB=0!)
+        (0xA000_1000u32, 0xE119u16, 0x42u32, 0x19u32),
+        // Intra-page P3 handler: RTE; NOP -> U0 MOV #0x42, R0
+        (0xC000_1000u32, 0x0009u16, 0x42u32, 0x00u32),
+        // Cross-page P1 handler: RTE at 0x8000_1FFE, delay slot at 0x8000_2000!
+        (0x8000_1FFEu32, 0xE12Au16, 0x42u32, 0x2Au32),
+    ] {
+        let mut bus = ParityBus::new(0x10000);
+        let h_paddr = handler_pc & 0x1FFF_FFFF;
+        bus.load_code(h_paddr, &[0x002B, delay_op]); // RTE; delay_op
+
+        // User-mode target at U0 0x0000_3000 (phys 0x3000):
+        //   3000: MOV #0x42, R0
+        //   3002: ADD #1, R3
+        //   3004: DT R4
+        //   3006: BF 0x0000_3002
+        //   3008: BRA -2; NOP
+        bus.load_code(0x3000, &[0xE042, 0x7301, 0x4410, 0x8BFC, 0xAFFE, 0x0009]);
+
+        // Test BOTH single-cycle quantum (splits RTE from its delay slot!) and larger quantums!
+        for quantums in [&[1u32, 1, 1, 10, 20][..], &[3u32, 15, 21][..]] {
+            let mut base_interp = CpuSh4::with_executor(InterpreterExecutor);
+            base_interp.set_vbr(0x8000_5000);
+            base_interp.set_sr(sr_bit::MD | sr_bit::BL | sr_bit::RB);
+            base_interp.set_pc(handler_pc);
+            base_interp.state_mut().spc = 0x0000_3000;
+            base_interp.state_mut().ssr = 0x0000_0000; // MD = 0 (User mode), BL = 0, RB = 0
+            base_interp.set_gpr_bank(4, 6); // Bank 0 R4 = 6 (becomes active R4 after RTE!)
+            let init_state = base_interp.save_state();
+
+            let mut cpu_interp = base_interp;
+            let mut bus_interp = bus.clone();
+
+            let mut cpu_ir = CpuSh4::with_executor(DecodedBlockCache::new());
+            cpu_ir.load_state(init_state.clone());
+            let mut bus_ir = bus.clone();
+
+            let mut cpu_wasm = CpuSh4::with_executor(Sh4WasmJitBackend::with_hot_threshold(
+                EmbeddedWasmRunner::default(),
+                2,
+            ));
+            cpu_wasm.load_state(init_state.clone());
+            let mut bus_wasm = bus.clone();
+
+            #[cfg(feature = "native-jit")]
+            let (mut cpu_native, mut bus_native) = {
+                let mut c = CpuSh4::with_executor(Sh4NativeJitBackend::with_hot_threshold(2));
+                c.load_state(init_state);
+                (c, bus.clone())
+            };
+
+            for (q_idx, &cycles) in quantums.iter().enumerate() {
+                let c0 = cpu_interp.step_block(&mut bus_interp, cycles);
+                let c1 = cpu_ir.step_block(&mut bus_ir, cycles);
+                let c2 = cpu_wasm.step_block(&mut bus_wasm, cycles);
+
+                assert_eq!(c0, c1, "handler=0x{handler_pc:08X} q={q_idx} interp vs IR cycles");
+                assert_eq!(
+                    cpu_interp.state(),
+                    cpu_ir.state(),
+                    "handler=0x{handler_pc:08X} q={q_idx} interp vs IR state"
+                );
+                assert_eq!(c0, c2, "handler=0x{handler_pc:08X} q={q_idx} interp vs wasm cycles");
+                assert_eq!(
+                    cpu_interp.state(),
+                    cpu_wasm.state(),
+                    "handler=0x{handler_pc:08X} q={q_idx} interp vs wasm state"
+                );
+
+                #[cfg(feature = "native-jit")]
+                {
+                    let c3 = cpu_native.step_block(&mut bus_native, cycles);
+                    assert_eq!(c0, c3, "handler=0x{handler_pc:08X} q={q_idx} interp vs native cycles");
+                    assert_eq!(
+                        cpu_interp.state(),
+                        cpu_native.state(),
+                        "handler=0x{handler_pc:08X} q={q_idx} interp vs native state"
+                    );
+                }
+            }
+
+            // Verify user-mode execution succeeded cleanly with zero faults!
+            // (`DT R4` down to 0 leaves `SR.T == 1`, `SR.MD == 0`, `SR.BL == 0`, `SR.RB == 0`.)
+            assert_eq!(
+                cpu_interp.sr(),
+                sr_bit::T,
+                "handler=0x{handler_pc:08X} must end in MD=0 user mode with T=1"
+            );
+            assert_eq!(cpu_interp.gpr(0), expected_r0);
+            assert_eq!(cpu_interp.gpr(1), expected_r1);
+            assert_eq!(cpu_interp.gpr(3), 6);
+            assert_eq!(cpu_interp.pc(), 0x0000_3008);
+        }
+    }
+}

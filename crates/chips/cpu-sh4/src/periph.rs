@@ -83,19 +83,32 @@ impl TmuChannel {
         }
     }
 
+    /// Power-of-two shift matching [`Self::cpu_cycles_per_tick`] (`4, 6, 8, 10, 12`).
+    #[inline(always)]
+    const fn tick_shift(&self) -> u32 {
+        match self.tcr & 7 {
+            0 => 4,
+            1 => 6,
+            2 => 8,
+            3 => 10,
+            _ => 12,
+        }
+    }
+
     /// True if underflow flag (`UNF`) and interrupt enable (`UNIE`) are both set.
     #[inline(always)]
     pub const fn irq_pending(&self) -> bool {
         (self.tcr & (Self::TCR_UNF | Self::TCR_UNIE)) == (Self::TCR_UNF | Self::TCR_UNIE)
     }
 
-    /// Advance this running TMU channel by `cpu_cycles` in O(1) time.
-    #[inline]
+    /// Advance this running TMU channel by `cpu_cycles` in O(1) time without division.
+    #[inline(always)]
     pub fn tick(&mut self, cpu_cycles: u32) {
-        let div = u64::from(self.cpu_cycles_per_tick());
+        let shift = self.tick_shift();
         let total = u64::from(self.sub_cycles) + u64::from(cpu_cycles);
-        let ticks = total / div;
-        self.sub_cycles = (total % div) as u16;
+        let mask = (1u64 << shift) - 1;
+        self.sub_cycles = (total & mask) as u16;
+        let ticks = total >> shift;
         if ticks == 0 {
             return;
         }
@@ -180,7 +193,7 @@ impl TmuState {
     /// Returns `None` if no running channel has `UNIE` enabled above `imask` (or if `blocked`).
     #[inline]
     pub fn cycles_until_next_irq(&self, intc: &IntcState, imask: u8, blocked: bool) -> Option<u32> {
-        if blocked || self.tstr == 0 {
+        if blocked || self.tstr == 0 || imask == 15 {
             return None;
         }
         let mut min_cyc: Option<u32> = None;

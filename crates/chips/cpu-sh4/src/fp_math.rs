@@ -22,13 +22,14 @@ pub enum Sh4RoundMode {
 }
 
 impl Sh4RoundMode {
-    /// Extract rounding mode from `FPSCR` (SH-4 bit 0: `0` = RN, `1` = RZ).
+    /// Extract rounding mode from `FPSCR.RM[1:0]`: `01` = RZ (`Trunc`),
+    /// while `00` and reserved `10`/`11` fall back to RN (`NearestEven`).
     #[inline(always)]
     pub const fn from_fpscr(fpscr: u32) -> Self {
-        if (fpscr & 1) == 0 {
-            Self::NearestEven
-        } else {
+        if (fpscr & 3) == 1 {
             Self::Trunc
+        } else {
+            Self::NearestEven
         }
     }
 }

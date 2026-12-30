@@ -554,3 +554,116 @@ fn test_user_mode_privilege_faults_and_bl_reset() {
     assert_eq!(cpu.pc(), 0xA000_0000);
     assert_eq!(cpu.mmu().expevt, expevt::MANUAL_RESET);
 }
+
+#[test]
+fn test_ldc_ssr_preserves_raw_32bit_bits_and_rte_masks_sr() {
+    let mut bus = FlatBus::new(0x10000);
+    // Raw unmasked 32-bit value with reserved bits set (including bit 31, bits 27..16, bits 14..10, bits 3..2)
+    let raw_ssr_1 = 0xFFFF_FFFFu32;
+    let raw_ssr_2 = 0x8F12_3C0Cu32 | sr_bit::MD | sr_bit::T;
+    bus.put_u32(0x2000, raw_ssr_2);
+
+    let ops: [u16; 8] = [
+        0x403E, // LDC R0, SSR     -> SSR = raw_ssr_1 (unmasked!)
+        0x0132, // STC SSR, R1     -> R1 == raw_ssr_1
+        0x4237, // LDC.L @R2+, SSR -> SSR = raw_ssr_2 (unmasked!), R2 += 4
+        0x0332, // STC SSR, R3     -> R3 == raw_ssr_2
+        0x444E, // LDC R4, SPC     -> SPC = 0x8000_1020
+        0x002B, // RTE             -> SR = raw_ssr_2 & VALID_MASK
+        0x0009, // NOP (delay slot)
+        0x0009,
+    ];
+    bus.load_code(0x1000, &ops);
+    bus.load_code(0x1020, &[0x0009]);
+
+    let mut cpu = new_cpu_at(0x8000_1000);
+    cpu.set_gpr(0, raw_ssr_1);
+    cpu.set_gpr(2, 0x8000_2000);
+    cpu.set_gpr(4, 0x8000_1020);
+
+    for _ in 0..7 {
+        cpu.step(&mut bus);
+    }
+
+    assert_eq!(cpu.gpr(1), raw_ssr_1, "LDC Rm, SSR must preserve all 32 raw bits");
+    assert_eq!(cpu.gpr(3), raw_ssr_2, "LDC.L @Rm+, SSR must preserve all 32 raw bits");
+    assert_eq!(cpu.gpr(2), 0x8000_2004);
+    assert_eq!(cpu.ssr(), raw_ssr_2);
+    assert_eq!(cpu.pc(), 0x8000_1020);
+    assert_eq!(
+        cpu.sr(),
+        raw_ssr_2 & sr_bit::VALID_MASK,
+        "RTE must mask SSR via set_sr(VALID_MASK)"
+    );
+}
+
+#[test]
+fn test_decoded_block_cache_exact_non_colliding_page_invalidation() {
+    use wasmulator_cpu_sh4::{DecodedBlockCache, PAGE_SHIFT};
+
+    let mut bus = FlatBus::new(0x10000);
+    // Code on physical page 0x1000: `ADD #1, R1; DT R2; BF -6`
+    bus.load_code(
+        0x1000,
+        &[
+            0x7101, // ADD #1, R1
+            0x4210, // DT R2
+            0x8BFD, // BF 0x8000_1000 (disp=-3: (1004+4)-6 = 1002? wait: 1004+4 - 8 = 1000 -> -4 = 0xFC)
+            0x0009,
+        ],
+    );
+    bus.load_code(0x1004, &[0x8BFC]);
+
+    let mut cpu = CpuSh4::with_executor(DecodedBlockCache::new());
+    cpu.set_sr(sr_bit::MD);
+    cpu.set_pc(0x8000_1000);
+    cpu.set_gpr(1, 0);
+    cpu.set_gpr(2, 100);
+
+    // Warm block on page 0x0000_1000
+    cpu.step_block(&mut bus, 9);
+    let misses_before = cpu.executor().misses();
+    assert_eq!(misses_before, 1);
+
+    // Find a distinct physical page that hashes to the exact same 4096-entry bucket as 0x0000_1000
+    let page_bucket = |p: u32| -> usize {
+        let page_num = p >> PAGE_SHIFT;
+        let mixed = page_num.wrapping_mul(0x9E37_79B9);
+        ((mixed ^ (mixed >> 16)) as usize) & 4095
+    };
+    let target_bucket = page_bucket(0x0000_1000);
+    let mut colliding = 0x0400_0000u32;
+    while page_bucket(colliding) != target_bucket || colliding == 0x0000_1000 {
+        colliding = colliding.wrapping_add(0x1000);
+    }
+
+    // Invalidating the colliding non-code page MUST NOT cause any cache miss on 0x0000_1000!
+    cpu.invalidate_page(colliding);
+    cpu.step_block(&mut bus, 9);
+    assert_eq!(
+        cpu.executor().misses(),
+        misses_before,
+        "colliding non-code page invalidation must not evict decoded block"
+    );
+
+    // Sub-page disjoint data write on the SAME 4 KiB page (like KOS `krn_stack`
+    // at `+0x0078..+0x007B` adjacent to `_irq_save_regs` at `+0x007C`) MUST NOT
+    // evict the decoded block at `0x0000_1000..=0x0000_1007`!
+    cpu.executor_mut().invalidate_range(0x0000_1078, 0x0000_107B);
+    cpu.step_block(&mut bus, 9);
+    assert_eq!(
+        cpu.executor().misses(),
+        misses_before,
+        "disjoint same-page data write must not evict decoded block"
+    );
+
+    // Sub-page write overlapping the code span (`0x0000_1004..=0x0000_1005`) MUST evict!
+    cpu.executor_mut().invalidate_range(0x0000_1004, 0x0000_1005);
+    cpu.step_block(&mut bus, 9);
+    assert_eq!(cpu.executor().misses(), misses_before + 1);
+
+    // Full-page invalidation of the exact code page MUST also invalidate and re-decode!
+    cpu.invalidate_page(0x0000_1000);
+    cpu.step_block(&mut bus, 9);
+    assert_eq!(cpu.executor().misses(), misses_before + 2);
+}

@@ -298,6 +298,11 @@ pub struct Sh4State {
     pub delay_slot_pc: u32,
     /// True if instruction at `pc` executes in a branch delay slot.
     pub in_delay_slot: bool,
+    /// True if the pending delay slot belongs to an `RTE` instruction (per SH-4
+    /// spec, fetching `RTE`'s delay slot uses pre-`RTE` privileged `SR.MD = 1`
+    /// while execution uses the restored `SR = SSR`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rte_delay_slot: bool,
     /// Status Register (`SR`, reset `0x7000_00F0`).
     pub sr: u32,
     /// Global Base Register (`GBR`).
@@ -353,6 +358,7 @@ impl Sh4State {
             pc: Self::RESET_PC,
             delay_slot_pc: 0,
             in_delay_slot: false,
+            rte_delay_slot: false,
             sr: sr_bit::RESET,
             gbr: 0,
             vbr: 0,
@@ -476,6 +482,7 @@ impl Sh4State {
         self.pc = Self::RESET_PC;
         self.vbr = 0;
         self.in_delay_slot = false;
+        self.rte_delay_slot = false;
         self.delay_slot_pc = 0;
         self.sleeping = false;
         self.mmu.expevt = evt;
@@ -504,6 +511,7 @@ impl Sh4State {
         self.mmu.expevt = evt;
         self.pc = self.vbr.wrapping_add(if is_tlb_miss { 0x400 } else { 0x100 });
         self.in_delay_slot = false;
+        self.rte_delay_slot = false;
         self.delay_slot_pc = 0;
         self.sleeping = false;
     }
@@ -518,6 +526,7 @@ impl Sh4State {
         self.mmu.intevt = intevt_code;
         self.pc = self.vbr.wrapping_add(0x600);
         self.in_delay_slot = false;
+        self.rte_delay_slot = false;
         self.delay_slot_pc = 0;
         self.sleeping = false;
     }
@@ -529,6 +538,10 @@ impl Sh4State {
         if self.is_blocked() {
             return false;
         }
+        let imask = self.imask();
+        if imask == 15 && !bus.nmi_pending() {
+            return false;
+        }
         if let Some((prio, _)) = self.periph.intc.highest_pending_irq(
             &self.periph.tmu,
             &self.periph.dmac,
@@ -536,7 +549,7 @@ impl Sh4State {
             bus.external_irl(),
             bus.nmi_pending(),
         ) {
-            prio > self.imask()
+            prio > imask
         } else {
             false
         }
@@ -548,6 +561,10 @@ impl Sh4State {
         if self.in_delay_slot || self.is_blocked() {
             return false;
         }
+        let imask = self.imask();
+        if imask == 15 && !bus.nmi_pending() {
+            return false;
+        }
         if let Some((prio, evt)) = self.periph.intc.highest_pending_irq(
             &self.periph.tmu,
             &self.periph.dmac,
@@ -555,7 +572,7 @@ impl Sh4State {
             bus.external_irl(),
             bus.nmi_pending(),
         ) {
-            if prio > self.imask() {
+            if prio > imask {
                 self.enter_interrupt(evt);
                 self.advance_cycles(1);
                 return true;
@@ -583,7 +600,9 @@ impl Sh4State {
 
         let insn_pc = self.pc;
         let in_delay_slot = self.in_delay_slot;
-        let priv_mode = self.is_privileged();
+        // Per SH-4 architecture, instruction fetch of an `RTE` delay slot uses
+        // pre-`RTE` privileged `SR.MD = 1` even when `SSR.MD == 0`.
+        let priv_mode = self.is_privileged() || self.rte_delay_slot;
 
         let resolved = match self.mmu.translate(insn_pc, AccessType::Fetch, 1, priv_mode) {
             Ok(r) => r,
@@ -737,6 +756,7 @@ impl<E: BlockExecutor> CpuSh4<E> {
     pub fn set_pc(&mut self, pc: u32) {
         self.state.pc = pc;
         self.state.in_delay_slot = false;
+        self.state.rte_delay_slot = false;
         self.state.delay_slot_pc = 0;
     }
 

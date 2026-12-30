@@ -352,6 +352,7 @@ fn finish_insn(state: &mut Sh4State, insn_pc: u32, in_delay_slot: bool) {
     if in_delay_slot {
         state.pc = state.delay_slot_pc;
         state.in_delay_slot = false;
+        state.rte_delay_slot = false;
         state.delay_slot_pc = 0;
     } else {
         state.pc = insn_pc.wrapping_add(2);
@@ -414,6 +415,12 @@ fn raise_fpu_exception(state: &mut Sh4State, insn_pc: u32, in_delay_slot: bool) 
 #[inline]
 fn read_vaddr8<B: BusSh4>(state: &mut Sh4State, bus: &mut B, vaddr: u32) -> Result<u8, MmuFault> {
     let priv_mode = state.is_privileged();
+    if priv_mode && !state.mmu.mmu_enabled() && !state.mmu.oc_ram_enabled() && vaddr < 0xE000_0000 {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        if paddr < 0x1C00_0000 {
+            return Ok(bus.read8(paddr));
+        }
+    }
     match state.mmu.translate(vaddr, AccessType::Read, 0, priv_mode)? {
         ResolvedAddr::External(paddr) => Ok(bus.read8(paddr)),
         ResolvedAddr::OcRam(off) => Ok(state.mmu.oc_ram_read8(off)),
@@ -426,6 +433,17 @@ fn read_vaddr8<B: BusSh4>(state: &mut Sh4State, bus: &mut B, vaddr: u32) -> Resu
 #[inline]
 fn read_vaddr16<B: BusSh4>(state: &mut Sh4State, bus: &mut B, vaddr: u32) -> Result<u16, MmuFault> {
     let priv_mode = state.is_privileged();
+    if priv_mode
+        && !state.mmu.mmu_enabled()
+        && !state.mmu.oc_ram_enabled()
+        && (vaddr & 1) == 0
+        && vaddr < 0xE000_0000
+    {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        if paddr < 0x1C00_0000 {
+            return Ok(bus.read16(paddr));
+        }
+    }
     match state.mmu.translate(vaddr, AccessType::Read, 1, priv_mode)? {
         ResolvedAddr::External(paddr) => Ok(bus.read16(paddr)),
         ResolvedAddr::OcRam(off) => Ok(state.mmu.oc_ram_read16(off)),
@@ -438,12 +456,67 @@ fn read_vaddr16<B: BusSh4>(state: &mut Sh4State, bus: &mut B, vaddr: u32) -> Res
 #[inline]
 fn read_vaddr32<B: BusSh4>(state: &mut Sh4State, bus: &mut B, vaddr: u32) -> Result<u32, MmuFault> {
     let priv_mode = state.is_privileged();
+    if priv_mode
+        && !state.mmu.mmu_enabled()
+        && !state.mmu.oc_ram_enabled()
+        && (vaddr & 3) == 0
+        && vaddr < 0xE000_0000
+    {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        if paddr < 0x1C00_0000 {
+            return Ok(bus.read32(paddr));
+        }
+    }
     match state.mmu.translate(vaddr, AccessType::Read, 3, priv_mode)? {
         ResolvedAddr::External(paddr) => Ok(bus.read32(paddr)),
         ResolvedAddr::OcRam(off) => Ok(state.mmu.oc_ram_read32(off)),
         ResolvedAddr::StoreQueue { queue, offset } => Ok(state.mmu.sq_read32(queue, offset)),
         ResolvedAddr::CacheTlbArray(a) => Ok(state.mmu.read_cache_tlb_array(a)),
         ResolvedAddr::OnChipPeriph(a) => Ok(read_onchip(state, bus, a, 4)),
+    }
+}
+
+/// Read an 8-byte aligned quadword (`align_mask = 7`) returning `(word_at_addr, word_at_addr_plus_4)`.
+#[inline]
+fn read_vaddr64<B: BusSh4>(
+    state: &mut Sh4State,
+    bus: &mut B,
+    vaddr: u32,
+) -> Result<(u32, u32), MmuFault> {
+    let priv_mode = state.is_privileged();
+    if priv_mode
+        && !state.mmu.mmu_enabled()
+        && !state.mmu.oc_ram_enabled()
+        && (vaddr & 7) == 0
+        && vaddr < 0xE000_0000
+    {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        if paddr < 0x1C00_0000 {
+            let raw = bus.read64(paddr);
+            return Ok((raw as u32, (raw >> 32) as u32));
+        }
+    }
+    match state.mmu.translate(vaddr, AccessType::Read, 7, priv_mode)? {
+        ResolvedAddr::External(paddr) => {
+            let raw = bus.read64(paddr);
+            Ok((raw as u32, (raw >> 32) as u32))
+        }
+        ResolvedAddr::OcRam(off) => Ok((
+            state.mmu.oc_ram_read32(off),
+            state.mmu.oc_ram_read32(off.wrapping_add(4)),
+        )),
+        ResolvedAddr::StoreQueue { queue, offset } => Ok((
+            state.mmu.sq_read32(queue, offset),
+            state.mmu.sq_read32(queue, offset.wrapping_add(4)),
+        )),
+        ResolvedAddr::CacheTlbArray(a) => Ok((
+            state.mmu.read_cache_tlb_array(a),
+            state.mmu.read_cache_tlb_array(a.wrapping_add(4)),
+        )),
+        ResolvedAddr::OnChipPeriph(a) => Ok((
+            read_onchip(state, bus, a, 4),
+            read_onchip(state, bus, a.wrapping_add(4), 4),
+        )),
     }
 }
 
@@ -455,6 +528,13 @@ fn write_vaddr8<B: BusSh4>(
     val: u8,
 ) -> Result<Option<StoreSpan>, MmuFault> {
     let priv_mode = state.is_privileged();
+    if priv_mode && !state.mmu.mmu_enabled() && !state.mmu.oc_ram_enabled() && vaddr < 0xE000_0000 {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        if paddr < 0x1C00_0000 {
+            bus.write8(paddr, val);
+            return Ok(Some(StoreSpan::single(paddr, 1)));
+        }
+    }
     match state.mmu.translate(vaddr, AccessType::Write, 0, priv_mode)? {
         ResolvedAddr::External(paddr) => {
             bus.write8(paddr, val);
@@ -484,6 +564,18 @@ fn write_vaddr16<B: BusSh4>(
     val: u16,
 ) -> Result<Option<StoreSpan>, MmuFault> {
     let priv_mode = state.is_privileged();
+    if priv_mode
+        && !state.mmu.mmu_enabled()
+        && !state.mmu.oc_ram_enabled()
+        && (vaddr & 1) == 0
+        && vaddr < 0xE000_0000
+    {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        if paddr < 0x1C00_0000 {
+            bus.write16(paddr, val);
+            return Ok(Some(StoreSpan::single(paddr, 2)));
+        }
+    }
     match state.mmu.translate(vaddr, AccessType::Write, 1, priv_mode)? {
         ResolvedAddr::External(paddr) => {
             bus.write16(paddr, val);
@@ -513,6 +605,18 @@ fn write_vaddr32<B: BusSh4>(
     val: u32,
 ) -> Result<Option<StoreSpan>, MmuFault> {
     let priv_mode = state.is_privileged();
+    if priv_mode
+        && !state.mmu.mmu_enabled()
+        && !state.mmu.oc_ram_enabled()
+        && (vaddr & 3) == 0
+        && vaddr < 0xE000_0000
+    {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        if paddr < 0x1C00_0000 {
+            bus.write32(paddr, val);
+            return Ok(Some(StoreSpan::single(paddr, 4)));
+        }
+    }
     match state.mmu.translate(vaddr, AccessType::Write, 3, priv_mode)? {
         ResolvedAddr::External(paddr) => {
             bus.write32(paddr, val);
@@ -531,6 +635,57 @@ fn write_vaddr32<B: BusSh4>(
             Ok(None)
         }
         ResolvedAddr::OnChipPeriph(a) => Ok(write_onchip(state, bus, a, val, 4)),
+    }
+}
+
+/// Write an 8-byte aligned quadword (`align_mask = 7`) placing `w0` at `vaddr + 0`
+/// and `w1` at `vaddr + 4`.
+#[inline]
+fn write_vaddr64<B: BusSh4>(
+    state: &mut Sh4State,
+    bus: &mut B,
+    vaddr: u32,
+    w0: u32,
+    w1: u32,
+) -> Result<Option<StoreSpan>, MmuFault> {
+    let priv_mode = state.is_privileged();
+    if priv_mode
+        && !state.mmu.mmu_enabled()
+        && !state.mmu.oc_ram_enabled()
+        && (vaddr & 7) == 0
+        && vaddr < 0xE000_0000
+    {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        if paddr < 0x1C00_0000 {
+            bus.write64(paddr, u64::from(w0) | (u64::from(w1) << 32));
+            return Ok(Some(StoreSpan::single(paddr, 8)));
+        }
+    }
+    match state.mmu.translate(vaddr, AccessType::Write, 7, priv_mode)? {
+        ResolvedAddr::External(paddr) => {
+            bus.write64(paddr, u64::from(w0) | (u64::from(w1) << 32));
+            Ok(Some(StoreSpan::single(paddr, 8)))
+        }
+        ResolvedAddr::OcRam(off) => {
+            state.mmu.oc_ram_write32(off, w0);
+            state.mmu.oc_ram_write32(off.wrapping_add(4), w1);
+            Ok(None)
+        }
+        ResolvedAddr::StoreQueue { queue, offset } => {
+            state.mmu.sq_write32(queue, offset, w0);
+            state.mmu.sq_write32(queue, offset.wrapping_add(4), w1);
+            Ok(None)
+        }
+        ResolvedAddr::CacheTlbArray(a) => {
+            write_cache_tlb_with_hooks(state, bus, a, w0);
+            write_cache_tlb_with_hooks(state, bus, a.wrapping_add(4), w1);
+            Ok(None)
+        }
+        ResolvedAddr::OnChipPeriph(a) => {
+            let s0 = write_onchip(state, bus, a, w0, 4);
+            let s1 = write_onchip(state, bus, a.wrapping_add(4), w1, 4);
+            Ok(merge_spans(s0, s1))
+        }
     }
 }
 
@@ -924,8 +1079,9 @@ fn run_dmac_if_armed<B: BusSh4>(
 
 /// Helper: execute one 32-bit or 64-bit `FMOV` memory load according to `FPSCR.SZ`.
 ///
-/// On Little-Endian SH-4 with `SZ == 1`, `addr + 0` loads into the low 32 bits
-/// (`FR[n+1]` / `XF[n+1]`) and `addr + 4` loads into the high 32 bits (`FR[n]` / `XF[n]`).
+/// On Little-Endian SH-4 with `SZ == 1`, `vaddr` must be 8-byte aligned; `vaddr + 0`
+/// loads into even `FR[n & 0xE]` / `XF[n & 0xE]` and `vaddr + 4` loads into odd
+/// `FR[(n & 0xE) + 1]` / `XF[(n & 0xE) + 1]`.
 fn fmov_load_at<B: BusSh4>(
     state: &mut Sh4State,
     bus: &mut B,
@@ -936,15 +1092,17 @@ fn fmov_load_at<B: BusSh4>(
         let w = read_vaddr32(state, bus, vaddr)?;
         state.fpu.fr[reg_n & 15] = w;
     } else {
-        let lo = read_vaddr32(state, bus, vaddr)?;
-        let hi = read_vaddr32(state, bus, vaddr.wrapping_add(4))?;
-        let bits = (u64::from(hi) << 32) | u64::from(lo);
-        state.fpu.write_pair64(reg_n, bits);
+        let (w0, w1) = read_vaddr64(state, bus, vaddr)?;
+        state.fpu.write_fmov_pair(reg_n, w0, w1);
     }
     Ok(())
 }
 
 /// Helper: execute one 32-bit or 64-bit `FMOV` memory store according to `FPSCR.SZ`.
+///
+/// On Little-Endian SH-4 with `SZ == 1`, `vaddr` must be 8-byte aligned; even
+/// `FR/XF[m & 0xE]` stores to `vaddr + 0` and odd `FR/XF[(m & 0xE) + 1]` stores
+/// to `vaddr + 4`.
 fn fmov_store_at<B: BusSh4>(
     state: &mut Sh4State,
     bus: &mut B,
@@ -955,12 +1113,8 @@ fn fmov_store_at<B: BusSh4>(
         let w = state.fpu.fr[reg_m & 15];
         write_vaddr32(state, bus, vaddr, w)
     } else {
-        let bits = state.fpu.read_pair64(reg_m);
-        let lo = bits as u32;
-        let hi = (bits >> 32) as u32;
-        let s0 = write_vaddr32(state, bus, vaddr, lo)?;
-        let s1 = write_vaddr32(state, bus, vaddr.wrapping_add(4), hi)?;
-        Ok(merge_spans(s0, s1))
+        let (w0, w1) = state.fpu.read_fmov_pair(reg_m);
+        write_vaddr64(state, bus, vaddr, w0, w1)
     }
 }
 
@@ -1017,7 +1171,7 @@ fn write_ctrl_reg(state: &mut Sh4State, sel: u8, val: u32) -> Result<bool, ()> {
             Ok(false)
         }
         ctrl_reg::SSR => {
-            state.ssr = val & sr_bit::VALID_MASK;
+            state.ssr = val;
             Ok(false)
         }
         ctrl_reg::SPC => {
@@ -2130,6 +2284,7 @@ pub fn execute_op<B: BusSh4>(state: &mut Sh4State, bus: &mut B, op: DecodedOp) -
             state.set_sr(new_sr);
             state.delay_slot_pc = target;
             state.in_delay_slot = true;
+            state.rte_delay_slot = true;
             state.pc = insn_pc.wrapping_add(2);
             state.advance_cycles(1);
             ExecResult::normal(None)

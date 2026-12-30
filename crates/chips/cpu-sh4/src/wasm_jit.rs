@@ -24,7 +24,7 @@ use wasmulator_jit_wasm::{
     WasmJitCompiler, CACHE_SLOTS, DEFAULT_HOT_THRESHOLD,
 };
 
-use crate::cache::{BlockExecutor, DecodedBlock, DecodedBlockCache, PAGE_MASK};
+use crate::cache::{BlockExecutor, DecodedBlock, DecodedBlockCache};
 use crate::jit_lower::{
     invalidate_ir_range, is_direct_jit_mode, is_direct_jit_pc, jit_ctx_off, lower_sh4_block_to_ir,
     pack_state_to_ctx, unpack_ctx_to_state, Sh4BusAdapter, SH4_JIT_LAYOUT,
@@ -213,12 +213,10 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh4WasmJitBackend<H> {
                 let res = state.step_one(bus);
                 elapsed = elapsed.saturating_add(res.cycles);
                 if let Some(span) = res.store {
-                    let p0 = span.first_paddr & PAGE_MASK;
-                    let p1 = span.last_paddr & PAGE_MASK;
-                    self.invalidate_page(p0);
-                    if p1 != p0 {
-                        self.invalidate_page(p1);
-                    }
+                    self.ir_fallback
+                        .invalidate_range(span.first_paddr, span.last_paddr);
+                    self.wasm_cache
+                        .invalidate_range(span.first_paddr, span.last_paddr);
                 }
                 self.sync_epochs(state);
                 if res.yielded || bus.should_yield() {
@@ -248,73 +246,70 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh4WasmJitBackend<H> {
 
             // 6. Hot Stage 2A WASM-JIT loop (stays in `self.ctx` across chained hits).
             if direct_mode {
-                let first_slot = BlockCodeCache::<H>::slot_index(start_pc);
-                if self.wasm_cache.lookup(start_pc).is_some()
-                    && self.slot_cycles[first_slot] <= budget
-                {
-                    pack_state_to_ctx(state, &mut self.ctx);
-                    let mut jit_elapsed = 0u32;
-                    let mut cur_pc = start_pc;
-                    let mut yielded = false;
+                if let Some(first_slot) = self.wasm_cache.lookup_slot(start_pc) {
+                    if self.slot_cycles[first_slot] <= budget {
+                        pack_state_to_ctx(state, &mut self.ctx);
+                        let mut jit_elapsed = 0u32;
+                        let mut cur_slot = first_slot;
+                        let mut yielded = false;
 
-                    loop {
-                        let rem_budget = budget - jit_elapsed;
-                        let mut adapter = Sh4BusAdapter { bus };
-                        let Some(Ok(outcome)) = self.wasm_cache.execute_cached(
-                            cur_pc,
-                            &mut self.ctx,
-                            &SH4_JIT_LAYOUT,
-                            &mut adapter,
-                            rem_budget,
-                        ) else {
-                            break;
-                        };
+                        loop {
+                            let rem_budget = budget - jit_elapsed;
+                            let mut adapter = Sh4BusAdapter { bus };
+                            let Ok(outcome) = self.wasm_cache.execute_slot(
+                                cur_slot,
+                                &mut self.ctx,
+                                &SH4_JIT_LAYOUT,
+                                &mut adapter,
+                                rem_budget,
+                            ) else {
+                                break;
+                            };
 
-                        jit_elapsed = jit_elapsed.saturating_add(outcome.cycles);
-                        self.jit_hits = self.jit_hits.wrapping_add(1);
+                            jit_elapsed = jit_elapsed.saturating_add(outcome.cycles);
+                            self.jit_hits = self.jit_hits.wrapping_add(1);
 
-                        if outcome.wrote_memory {
-                            invalidate_ir_range(
-                                &mut self.ir_fallback,
-                                outcome.write_min,
-                                outcome.write_max,
-                            );
-                            if bus.should_yield() {
-                                yielded = true;
+                            if outcome.wrote_memory {
+                                invalidate_ir_range(
+                                    &mut self.ir_fallback,
+                                    outcome.write_min,
+                                    outcome.write_max,
+                                );
+                                if bus.should_yield() {
+                                    yielded = true;
+                                    break;
+                                }
+                                if bus.external_irl() != 0 || bus.nmi_pending() {
+                                    break;
+                                }
+                            }
+
+                            if outcome.cycles == 0 || jit_elapsed >= budget {
                                 break;
                             }
-                            if bus.external_irl() != 0 || bus.nmi_pending() {
+
+                            if !is_direct_jit_pc(outcome.next_pc) {
                                 break;
+                            }
+
+                            let next_rem = budget - jit_elapsed;
+                            match self.wasm_cache.lookup_slot(outcome.next_pc) {
+                                Some(next_slot) if self.slot_cycles[next_slot] <= next_rem => {
+                                    cur_slot = next_slot;
+                                }
+                                _ => break,
                             }
                         }
 
-                        if outcome.cycles == 0 || jit_elapsed >= budget {
+                        unpack_ctx_to_state(&self.ctx, state);
+                        state.advance_cycles(jit_elapsed);
+                        elapsed = elapsed.saturating_add(jit_elapsed);
+                        if yielded {
                             break;
                         }
-
-                        if !is_direct_jit_pc(outcome.next_pc) {
-                            break;
+                        if jit_elapsed > 0 {
+                            continue;
                         }
-
-                        let next_rem = budget - jit_elapsed;
-                        let next_slot = BlockCodeCache::<H>::slot_index(outcome.next_pc);
-                        if self.wasm_cache.lookup(outcome.next_pc).is_some()
-                            && self.slot_cycles[next_slot] <= next_rem
-                        {
-                            cur_pc = outcome.next_pc;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    unpack_ctx_to_state(&self.ctx, state);
-                    state.advance_cycles(jit_elapsed);
-                    elapsed = elapsed.saturating_add(jit_elapsed);
-                    if yielded {
-                        break;
-                    }
-                    if jit_elapsed > 0 {
-                        continue;
                     }
                 }
             }
@@ -332,15 +327,29 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh4WasmJitBackend<H> {
             let ir_idx = self.ir_fallback.lookup_or_decode(bus, start_pc, start_paddr);
 
             // Profile block hotness and compile via `wasmulator-jit-wasm` once threshold reached.
-            if direct_mode {
+            // Skip blocks starting with an unsupported op (e.g. FPU/privileged) so they
+            // never churn JIT cache slot counters; blocks with a supported prefix still promote.
+            if direct_mode
+                && self
+                    .ir_fallback
+                    .slot(ir_idx)
+                    .ops()
+                    .first()
+                    .is_some_and(|op| op.is_jit_supported())
+            {
                 if let CacheProbe::PromoteNeeded = self.wasm_cache.probe_and_count(start_pc) {
-                    match lower_sh4_block_to_ir(self.ir_fallback.slot(ir_idx)) {
+                    let decoded = self.ir_fallback.slot(ir_idx);
+                    let code_start_off = (decoded.start_paddr() & 0xFFF) as u16;
+                    let code_len_bytes = (decoded.len() as u16).saturating_mul(2);
+                    match lower_sh4_block_to_ir(decoded) {
                         Some(ir_block) => {
                             let max_block_cycles = ir_block.guest_cycles;
-                            if let Ok(slot_idx) = self
-                                .wasm_cache
-                                .compile_and_insert(&ir_block, &SH4_JIT_LAYOUT)
-                            {
+                            if let Ok(slot_idx) = self.wasm_cache.compile_and_insert_span(
+                                &ir_block,
+                                &SH4_JIT_LAYOUT,
+                                code_start_off,
+                                code_len_bytes,
+                            ) {
                                 self.slot_cycles[slot_idx] = max_block_cycles;
                                 if max_block_cycles <= budget {
                                     continue;
@@ -354,31 +363,15 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh4WasmJitBackend<H> {
                 }
             }
 
-            // 8. Stage 1 IR fallback with deduplicated `dirty_pages` (zero false invalidation storms).
+            // 8. Stage 1 IR fallback with direct byte-exact SMC invalidation (zero overflow / false storms).
             self.ir_hits = self.ir_hits.wrapping_add(1);
-            let mut dirty_pages = [0u32; 16];
-            let mut dirty_len = 0usize;
-            let mut dirty_overflow = false;
+            let wasm_cache = &mut self.wasm_cache;
             let (added, yielded) =
                 self.ir_fallback
-                    .run_decoded_slot_with_hook(ir_idx, state, bus, budget, |p| {
-                        if !dirty_pages[..dirty_len].contains(&p) {
-                            if dirty_len < dirty_pages.len() {
-                                dirty_pages[dirty_len] = p;
-                                dirty_len += 1;
-                            } else {
-                                dirty_overflow = true;
-                            }
-                        }
+                    .run_decoded_slot_with_hook(ir_idx, state, bus, budget, |span| {
+                        wasm_cache.invalidate_range(span.first_paddr, span.last_paddr);
                     });
             elapsed = elapsed.saturating_add(added);
-            if dirty_overflow {
-                self.wasm_cache.invalidate_all();
-            } else {
-                for &p in dirty_pages.iter().take(dirty_len) {
-                    self.wasm_cache.invalidate_page(p);
-                }
-            }
             self.sync_epochs(state);
             if yielded {
                 break;
