@@ -21,7 +21,7 @@ Before opening a pull request, install local Git hooks and run the full complian
 
 Every commit and PR must satisfy:
 
-- **SPDX License Header**: Every source and script file (`.rs`, `.ts`, `.js`, `.sh`, `.wgsl`, `.glsl`, `.css`, `.html`, `.py`, `.githooks/*`) must include `SPDX-License-Identifier: MIT` within the first 5 lines.
-- **Zero Commercial/Proprietary Assets**: Never commit ROMs, disc/floppy images, BIOS/font dumps, save dumps, proprietary SDK headers, or copyrighted screenshots/logos.
-- **MIT-Compatible Dependencies Only**: Rust crates must pass `deny.toml` (`cargo deny check licenses`) and Web dependencies must use only approved permissive licenses (MIT, Apache-2.0, BSD-2/3-Clause, ISC, Zlib).
+- **SPDX License Header**: Every source, script, workflow, and policy file (`.rs`, `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.sh`, `.wgsl`, `.glsl`, `.css`, `.html`, `.py`, `.yml`, `.yaml`, `deny.toml`, `.githooks/*`) must include `SPDX-License-Identifier: MIT` within the first 5 lines.
+- **Zero Commercial/Proprietary Assets or Prebuilt Binaries**: Never commit ROMs, disc/floppy images, BIOS/font dumps, save dumps, proprietary SDK headers, copyrighted screenshots/logos, or prebuilt `.wasm` / `.node` native addon binaries.
+- **MIT-Compatible Dependencies Only**: Rust crates must pass `deny.toml` (`cargo deny check licenses`, permitting `MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception` for Cranelift, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`), and both `apps/web` and `apps/bridge-node` npm packages must pass the CI permissive license allowlist (`apps/bridge-node` must maintain zero runtime npm dependencies).
 - **Clean-Room Attestation**: Complete the checklist in `.github/PULL_REQUEST_TEMPLATE.md` on every PR.
