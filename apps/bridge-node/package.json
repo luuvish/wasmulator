@@ -1,0 +1,37 @@
+{
+  "name": "@wasmulator/bridge",
+  "version": "0.1.0",
+  "description": "Local Native Bridge host for wasmulator (BridgeProtocol v1 over napi-rs)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "bin": {
+    "wasmulator-bridge": "./bin/wasmulator-bridge.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "bin/wasmulator-bridge.mjs"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {},
+  "optionalDependencies": {
+    "@wasmulator/bridge-darwin-arm64": "0.1.0",
+    "@wasmulator/bridge-darwin-x64": "0.1.0",
+    "@wasmulator/bridge-linux-x64-gnu": "0.1.0",
+    "@wasmulator/bridge-linux-arm64-gnu": "0.1.0",
+    "@wasmulator/bridge-win32-x64-msvc": "0.1.0"
+  }
+}

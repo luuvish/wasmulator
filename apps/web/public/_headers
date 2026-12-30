@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# Static host security headers for Cloudflare Pages, Netlify, and compatible static hosts.
+# Enables cross-origin isolation so apps/web uses SharedArrayBuffer primary transport
+# (with automatic Transferable fallback on hosts that do not emit custom headers).
+
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
+
+/wasm/*.wasm
+  Content-Type: application/wasm
+  Cross-Origin-Resource-Policy: same-origin
+  Cache-Control: public, max-age=31536000, immutable

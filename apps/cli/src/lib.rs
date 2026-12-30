@@ -4,6 +4,7 @@
 //! `.wmov` converter, GDB Remote Serial Protocol stub, and Full Terminal TUI.
 
 pub mod bench;
+pub mod bridge_cmd;
 pub mod cli;
 pub mod compare;
 pub mod error;
@@ -116,5 +117,6 @@ pub fn dispatch(cli: Cli, factory: &dyn MachineFactory) -> Result<(), CliError> 
         }
         Command::Debug(args) => gdb::execute_debug(&args, factory),
         Command::Tui(args) => tui::execute_tui(&args, factory),
+        Command::Bridge(args) => bridge_cmd::execute_bridge(&args),
     }
 }

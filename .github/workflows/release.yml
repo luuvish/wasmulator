@@ -1,0 +1,771 @@
+# SPDX-License-Identifier: MIT
+# Multi-channel release & packaging workflow for wasmulator (Phase 5.5+).
+# Builds, verifies, and packages all three official distribution channels:
+#   1. Static Web SPA (`apps/web` + all 14 `wasmulator-*.wasm` + `_headers` COOP/COEP)
+#   2. Pure Rust CLI & Bridge (`wasmulator` across 5 targets + Homebrew formula + SBOM)
+#   3. Node.js `napi-rs` Bridge (`@wasmulator/bridge` + 5 platform `.node` addon packages)
+name: Release — Web SPA, Rust CLI/Bridge & npm napi-rs Bridge
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional semver override for dry-run packaging (e.g. 0.1.0; defaults to Cargo.toml workspace version)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  preflight-compliance:
+    name: Preflight Compliance, License Allowlists, Metadata & Rust SBOM
+    runs-on: ubuntu-latest
+    outputs:
+      release_version: ${{ steps.meta.outputs.release_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_tag_release: ${{ steps.meta.outputs.is_tag_release }}
+      wasm_bindgen_version: ${{ steps.meta.outputs.wasm_bindgen_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version & pinned toolchain versions
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import tomllib
+
+          cargo_doc = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          workspace_ver = cargo_doc["workspace"]["package"]["version"]
+          wasm_bindgen_spec = cargo_doc["workspace"]["dependencies"]["wasm-bindgen"]
+          if isinstance(wasm_bindgen_spec, dict):
+              wasm_bindgen_ver = wasm_bindgen_spec["version"]
+          else:
+              wasm_bindgen_ver = str(wasm_bindgen_spec)
+          wasm_bindgen_ver = wasm_bindgen_ver.lstrip("=^~")
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          input_ver = os.environ.get("INPUT_VERSION", "").strip().lstrip("v")
+
+          is_tag = event_name == "push" and ref_name.startswith("v")
+          if is_tag:
+              release_version = ref_name.lstrip("v")
+              release_tag = ref_name
+          else:
+              release_version = input_ver or workspace_ver
+              release_tag = f"v{release_version}"
+
+          print(f"release_version={release_version} release_tag={release_tag} is_tag_release={str(is_tag).lower()} wasm_bindgen_version={wasm_bindgen_ver}")
+          out = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with out.open("a", encoding="utf-8") as fh:
+              fh.write(f"release_version={release_version}\n")
+              fh.write(f"release_tag={release_tag}\n")
+              fh.write(f"is_tag_release={'true' if is_tag else 'false'}\n")
+              fh.write(f"wasm_bindgen_version={wasm_bindgen_ver}\n")
+          PY
+
+      - name: Run repository compliance gate
+        run: ./tools/compliance/check-repo.sh --all
+
+      - name: Validate static COOP/COEP headers & Homebrew formula template
+        run: |
+          grep -Fq "Cross-Origin-Opener-Policy: same-origin" apps/web/public/_headers
+          grep -Fq "Cross-Origin-Embedder-Policy: require-corp" apps/web/public/_headers
+          ruby -c packaging/homebrew/wasmulator.rb
+
+      - name: Enforce cargo-deny license and advisory policy
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses advisories bans sources
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify npm license allowlists (apps/web & apps/bridge-node)
+        run: |
+          (
+            cd apps/web
+            npm ci --ignore-scripts
+            npx --yes license-checker-rseidelsohn --production --onlyAllow "MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;Zlib;CC0-1.0;Unlicense"
+          )
+          python3 - <<'PY'
+          import json
+          import pathlib
+
+          manifests = [
+              pathlib.Path("apps/bridge-node/package.json"),
+              *sorted(pathlib.Path("apps/bridge-node/npm").glob("*/package.json")),
+          ]
+          assert len(manifests) == 6, f"Expected 6 bridge-node manifests, found {len(manifests)}"
+          for path in manifests:
+              doc = json.loads(path.read_text(encoding="utf-8"))
+              assert doc.get("license") == "MIT", f"Unexpected license in {path}: {doc.get('license')}"
+              assert not doc.get("dependencies"), f"Expected zero runtime dependencies in {path}"
+              print(f"Verified MIT zero-dependency manifest: {path}")
+          PY
+          (
+            cd apps/bridge-node
+            if [ -f package-lock.json ]; then
+              npm ci --ignore-scripts --omit=optional
+            else
+              npm install --ignore-scripts --omit=optional --no-audit --no-fund
+            fi
+            npx --yes license-checker-rseidelsohn --production --onlyAllow "MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;Zlib;CC0-1.0;Unlicense"
+            npx --yes @cyclonedx/cyclonedx-npm --omit optional --output-file ../../wasmulator-bridge-node-sbom.cdx.json
+          )
+
+      - name: Install Rust toolchain for CycloneDX SBOM
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Generate Rust CycloneDX SBOM
+        run: |
+          cargo install --locked cargo-cyclonedx
+          cargo cyclonedx --format json --override-filename wasmulator-rust-sbom
+          if [ ! -f wasmulator-rust-sbom.cdx.json ]; then
+            FIRST_SBOM="$(find . -maxdepth 2 -name '*wasmulator-rust-sbom*.json' | head -n 1)"
+            test -f "$FIRST_SBOM"
+            cp "$FIRST_SBOM" wasmulator-rust-sbom.cdx.json
+          fi
+
+      - name: Upload Rust & Node Bridge SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-sboms-core
+          path: |
+            wasmulator-rust-sbom.cdx.json
+            wasmulator-bridge-node-sbom.cdx.json
+
+  release-web-spa:
+    name: "Channel 1: Static Web SPA (14 WASM Modules, COOP/COEP _headers & Web SBOM)"
+    runs-on: ubuntu-latest
+    needs: [preflight-compliance]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32-unknown-unknown
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and WASM artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-web-spa-wasm
+
+      - name: Install binaryen (wasm-opt) and pinned wasm-bindgen-cli
+        env:
+          WASM_BINDGEN_VERSION: ${{ needs.preflight-compliance.outputs.wasm_bindgen_version }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends binaryen
+          wasm-opt --version
+          cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}"
+          wasm-bindgen --version
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci
+
+      - name: Build and optimize all 14 wasmulator-*.wasm modules (+simd128)
+        run: |
+          python3 - <<'PY'
+          import gzip
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+
+          SYSTEMS = [
+              ("nes", 307200),
+              ("msx", 409600),
+              ("snes", 460800),
+              ("nds", 1258291),
+              ("psp", 1572864),
+              ("gba", 409600),
+              ("gb", 307200),
+              ("psx", 1258291),
+              ("pce", 460800),
+              ("pc88", 716800),
+              ("md", 460800),
+              ("sms", 307200),
+              ("x68k", 1258291),
+              ("pc98", 1782579),
+          ]
+
+          wasm_dir = pathlib.Path("apps/web/public/wasm")
+          for sys_id, max_gzip in SYSTEMS:
+              print(f"=== Building wasmulator-{sys_id}.wasm ===")
+              subprocess.run(
+                  ["npm", "--prefix", "apps/web", "run", f"build:wasm:{sys_id}"],
+                  check=True,
+              )
+              bg_wasm = wasm_dir / f"wasmulator-{sys_id}_bg.wasm"
+              out_wasm = wasm_dir / f"wasmulator-{sys_id}.wasm"
+              opt_tmp = wasm_dir / f"wasmulator-{sys_id}.opt.wasm"
+              subprocess.run(
+                  ["wasm-opt", "-O3", "--enable-simd", "--strip-debug", str(bg_wasm), "-o", str(opt_tmp)],
+                  check=True,
+              )
+              shutil.copy2(opt_tmp, bg_wasm)
+              shutil.move(opt_tmp, out_wasm)
+
+              raw_bytes = out_wasm.stat().st_size
+              gz_bytes = len(gzip.compress(out_wasm.read_bytes(), compresslevel=9))
+              print(f"wasmulator-{sys_id}.wasm: {raw_bytes} B raw, {gz_bytes} B gzipped (budget {max_gzip} B)")
+              if gz_bytes > max_gzip:
+                  print(f"::error::wasmulator-{sys_id}.wasm gzipped size {gz_bytes} exceeds {max_gzip}", file=sys.stderr)
+                  sys.exit(1)
+          PY
+
+      - name: Typecheck, test, and build static Web SPA (apps/web/dist)
+        working-directory: apps/web
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Verify apps/web/dist contains _headers COOP/COEP and all 14 WASM modules
+        run: |
+          test -f apps/web/dist/index.html
+          test -f apps/web/dist/_headers
+          grep -Fq "Cross-Origin-Opener-Policy: same-origin" apps/web/dist/_headers
+          grep -Fq "Cross-Origin-Embedder-Policy: require-corp" apps/web/dist/_headers
+          for sys_id in nes msx snes nds psp gba gb psx pce pc88 md sms x68k pc98; do
+            test -f "apps/web/dist/wasm/wasmulator-${sys_id}.wasm"
+            test -f "apps/web/dist/wasm/wasmulator-${sys_id}.js"
+          done
+
+      - name: Generate Web CycloneDX SBOM & package GitHub/Cloudflare Pages bundle
+        env:
+          RELEASE_VERSION: ${{ needs.preflight-compliance.outputs.release_version }}
+        run: |
+          (
+            cd apps/web
+            npx --yes @cyclonedx/cyclonedx-npm --output-file ../../wasmulator-web-sbom.cdx.json
+          )
+          mkdir -p release-artifacts/web
+          cp wasmulator-web-sbom.cdx.json release-artifacts/web/wasmulator-web-sbom.cdx.json
+          tar -czf "release-artifacts/web/wasmulator-web-v${RELEASE_VERSION}.tar.gz" -C apps/web/dist .
+          (
+            cd release-artifacts/web
+            sha256sum "wasmulator-web-v${RELEASE_VERSION}.tar.gz" > "wasmulator-web-v${RELEASE_VERSION}.tar.gz.sha256"
+          )
+
+      - name: Upload Static Web SPA release bundle & SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web-spa
+          path: |
+            release-artifacts/web/wasmulator-web-v*.tar.gz
+            release-artifacts/web/wasmulator-web-v*.tar.gz.sha256
+            release-artifacts/web/wasmulator-web-sbom.cdx.json
+
+  release-rust-cli:
+    name: "Channel 2: Pure Rust CLI & Bridge (${{ matrix.target }})"
+    runs-on: ${{ matrix.os }}
+    needs: [preflight-compliance]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive_ext: tar.gz
+            bin_ext: ""
+            native_test: true
+            cross_linux_arm64: false
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive_ext: tar.gz
+            bin_ext: ""
+            native_test: false
+            cross_linux_arm64: false
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            native_test: true
+            cross_linux_arm64: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            native_test: false
+            cross_linux_arm64: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_ext: .exe
+            native_test: true
+            cross_linux_arm64: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux aarch64 cross-linker
+        if: matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and target build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-rust-cli-${{ matrix.target }}
+
+      - name: Build wasmulator CLI & Pure Rust Bridge (--release)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target "${TARGET}" -p wasmulator-cli
+
+      - name: Run native CLI bridge smoke & integration tests
+        if: matrix.native_test
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+        run: |
+          "${CARGO_TARGET_DIR}/${TARGET}/release/wasmulator${BIN_EXT}" --help
+          "${CARGO_TARGET_DIR}/${TARGET}/release/wasmulator${BIN_EXT}" bridge --help
+          cargo test --release --locked --target "${TARGET}" -p wasmulator-cli --test bridge_cli
+
+      - name: Package release archive & SHA-256 checksum
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+          RELEASE_VERSION: ${{ needs.preflight-compliance.outputs.release_version }}
+        run: |
+          ARCHIVE_BASE="wasmulator-v${RELEASE_VERSION}-${TARGET}"
+          STAGE_DIR="release-artifacts/stage/${ARCHIVE_BASE}"
+          OUT_DIR="release-artifacts/cli"
+          mkdir -p "${STAGE_DIR}" "${OUT_DIR}"
+
+          cp "${CARGO_TARGET_DIR}/${TARGET}/release/wasmulator${BIN_EXT}" "${STAGE_DIR}/"
+          cp LICENSE README.md "${STAGE_DIR}/"
+
+          if [ "${ARCHIVE_EXT}" = "zip" ]; then
+            python3 - <<'PY'
+          import os
+          import pathlib
+          import zipfile
+
+          ver = os.environ["RELEASE_VERSION"]
+          target = os.environ["TARGET"]
+          stage = pathlib.Path(f"release-artifacts/stage/wasmulator-v{ver}-{target}")
+          archive = pathlib.Path(f"release-artifacts/cli/wasmulator-v{ver}-{target}.zip")
+          with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for item in sorted(stage.iterdir()):
+                  zf.write(item, arcname=item.name)
+          PY
+          else
+            tar -czf "${OUT_DIR}/${ARCHIVE_BASE}.tar.gz" -C "${STAGE_DIR}" .
+          fi
+
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+
+          ver = os.environ["RELEASE_VERSION"]
+          target = os.environ["TARGET"]
+          ext = os.environ["ARCHIVE_EXT"]
+          archive = pathlib.Path(f"release-artifacts/cli/wasmulator-v{ver}-{target}.{ext}")
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          chk = archive.with_suffix(archive.suffix + ".sha256")
+          chk.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+          print(f"{digest}  {archive.name}")
+          PY
+
+      - name: Upload Rust CLI release archive (${{ matrix.target }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-rust-cli-${{ matrix.target }}
+          path: release-artifacts/cli/wasmulator-v*
+
+  release-napi-bridge:
+    name: "Channel 3: Node.js napi-rs Addon (${{ matrix.npm_dir }})"
+    runs-on: ${{ matrix.os }}
+    needs: [preflight-compliance, release-rust-cli]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            npm_dir: darwin-arm64
+            cdylib_name: libwasmulator_napi_bridge.dylib
+            os: macos-14
+            archive_ext: tar.gz
+            bin_ext: ""
+            native_test: true
+            cross_linux_arm64: false
+          - target: x86_64-apple-darwin
+            npm_dir: darwin-x64
+            cdylib_name: libwasmulator_napi_bridge.dylib
+            os: macos-14
+            archive_ext: tar.gz
+            bin_ext: ""
+            native_test: false
+            cross_linux_arm64: false
+          - target: x86_64-unknown-linux-gnu
+            npm_dir: linux-x64-gnu
+            cdylib_name: libwasmulator_napi_bridge.so
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            native_test: true
+            cross_linux_arm64: false
+          - target: aarch64-unknown-linux-gnu
+            npm_dir: linux-arm64-gnu
+            cdylib_name: libwasmulator_napi_bridge.so
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            native_test: false
+            cross_linux_arm64: true
+          - target: x86_64-pc-windows-msvc
+            npm_dir: win32-x64-msvc
+            cdylib_name: wasmulator_napi_bridge.dll
+            os: windows-latest
+            archive_ext: zip
+            bin_ext: .exe
+            native_test: true
+            cross_linux_arm64: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux aarch64 cross-linker
+        if: matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and napi-bridge build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-napi-bridge-${{ matrix.target }}
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build wasmulator-napi-bridge native addon (--release)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target "${TARGET}" -p wasmulator-napi-bridge
+
+      - name: Stage .node addon into apps/bridge-node/npm/${{ matrix.npm_dir }}
+        id: stage_addon
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NPM_DIR: ${{ matrix.npm_dir }}
+          CDYLIB_NAME: ${{ matrix.cdylib_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import shutil
+
+          target = os.environ["TARGET"]
+          npm_dir = os.environ["NPM_DIR"]
+          cdylib_name = os.environ["CDYLIB_NAME"]
+          cargo_target_dir = pathlib.Path(os.environ["CARGO_TARGET_DIR"])
+
+          src = cargo_target_dir / target / "release" / cdylib_name
+          assert src.is_file(), f"Missing built napi cdylib: {src}"
+
+          pkg_dir = pathlib.Path("apps/bridge-node/npm") / npm_dir
+          pkg_json_path = pkg_dir / "package.json"
+          assert pkg_json_path.is_file(), f"Missing npm target manifest: {pkg_json_path}"
+
+          pkg_doc = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+          main_entry = pkg_doc.get("main") or f"wasmulator-bridge.{npm_dir}.node"
+          addon_rel = main_entry.lstrip("./")
+          dst = pkg_dir / addon_rel
+          shutil.copy2(src, dst)
+          print(f"Staged {src} -> {dst} ({dst.stat().st_size} bytes)")
+
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"addon_path={dst.resolve()}\n")
+          PY
+
+      - name: Download matching Pure Rust CLI release archive for Dual-Host conformance
+        if: matrix.native_test
+        uses: actions/download-artifact@v4
+        with:
+          name: release-rust-cli-${{ matrix.target }}
+          path: release-artifacts/downloaded-cli
+
+      - name: Run live Dual-Host BridgeProtocol v1 conformance (Rust CLI + napi-rs)
+        if: matrix.native_test
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+          RELEASE_VERSION: ${{ needs.preflight-compliance.outputs.release_version }}
+          ADDON_PATH: ${{ steps.stage_addon.outputs.addon_path }}
+        run: |
+          mkdir -p release-artifacts/extracted-cli
+          if [ "${ARCHIVE_EXT}" = "zip" ]; then
+            python3 - <<'PY'
+          import os
+          import pathlib
+          import zipfile
+
+          ver = os.environ["RELEASE_VERSION"]
+          target = os.environ["TARGET"]
+          archive = pathlib.Path(f"release-artifacts/downloaded-cli/wasmulator-v{ver}-{target}.zip")
+          with zipfile.ZipFile(archive, "r") as zf:
+              zf.extractall("release-artifacts/extracted-cli")
+          PY
+          else
+            tar -xzf "release-artifacts/downloaded-cli/wasmulator-v${RELEASE_VERSION}-${TARGET}.tar.gz" -C release-artifacts/extracted-cli
+          fi
+          CLI_BIN="$(python3 -c 'import os, pathlib; print((pathlib.Path("release-artifacts/extracted-cli") / ("wasmulator" + os.environ["BIN_EXT"])).resolve())')"
+          chmod +x "${CLI_BIN}" || true
+          WASMULATOR_BRIDGE_NATIVE_PATH="${ADDON_PATH}" \
+            WASMULATOR_RUST_CLI_BIN="${CLI_BIN}" \
+            npm --prefix apps/bridge-node test
+
+      - name: Upload staged npm platform addon package (${{ matrix.npm_dir }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-napi-addon-${{ matrix.npm_dir }}
+          path: apps/bridge-node/npm/${{ matrix.npm_dir }}
+
+  publish-github-release:
+    name: Consolidate Checksums, Homebrew Formula & Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [preflight-compliance, release-web-spa, release-rust-cli, release-napi-bridge]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts & SBOMs
+        uses: actions/download-artifact@v4
+        with:
+          path: release-downloads
+
+      - name: Assemble checksums, SBOMs, and release-ready Homebrew formula
+        env:
+          RELEASE_VERSION: ${{ needs.preflight-compliance.outputs.release_version }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+
+          ver = os.environ["RELEASE_VERSION"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          downloads = pathlib.Path("release-downloads")
+          dist = pathlib.Path("release-dist")
+          dist.mkdir(parents=True, exist_ok=True)
+
+          # Collect CLI archives, Web SPA bundle, and CycloneDX SBOMs
+          for pattern in (
+              f"**/wasmulator-v{ver}-*.tar.gz",
+              f"**/wasmulator-v{ver}-*.zip",
+              f"**/wasmulator-web-v{ver}.tar.gz",
+              "**/*-sbom.cdx.json",
+          ):
+              for path in sorted(downloads.glob(pattern)):
+                  shutil.copy2(path, dist / path.name)
+
+          archives = sorted(
+              p for p in dist.iterdir()
+              if p.name.endswith(".tar.gz") or p.name.endswith(".zip")
+          )
+          assert len(archives) == 6, f"Expected 5 CLI + 1 Web SPA archives, found {[a.name for a in archives]}"
+
+          sha_map = {}
+          lines = []
+          for archive in archives:
+              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+              sha_map[archive.name] = digest
+              lines.append(f"{digest}  {archive.name}")
+
+          sums_path = dist / f"wasmulator-v{ver}-SHA256SUMS.txt"
+          sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(sums_path.read_text(encoding="utf-8"))
+
+          # Render release-ready Homebrew formula from template
+          formula = pathlib.Path("packaging/homebrew/wasmulator.rb").read_text(encoding="utf-8")
+          formula = formula.replace("https://github.com/luuvish/wasmulator", f"https://github.com/{repo}")
+          formula = formula.replace('version "0.1.0"', f'version "{ver}"', 1)
+          replacements = {
+              "REPLACE_WITH_AARCH64_APPLE_DARWIN_SHA256": sha_map[f"wasmulator-v{ver}-aarch64-apple-darwin.tar.gz"],
+              "REPLACE_WITH_X86_64_APPLE_DARWIN_SHA256": sha_map[f"wasmulator-v{ver}-x86_64-apple-darwin.tar.gz"],
+              "REPLACE_WITH_AARCH64_UNKNOWN_LINUX_GNU_SHA256": sha_map[f"wasmulator-v{ver}-aarch64-unknown-linux-gnu.tar.gz"],
+              "REPLACE_WITH_X86_64_UNKNOWN_LINUX_GNU_SHA256": sha_map[f"wasmulator-v{ver}-x86_64-unknown-linux-gnu.tar.gz"],
+          }
+          for placeholder, digest in replacements.items():
+              assert placeholder in formula, f"Missing placeholder {placeholder} in Homebrew template"
+              formula = formula.replace(placeholder, digest)
+
+          rendered_formula = dist / "wasmulator.rb"
+          rendered_formula.write_text(formula, encoding="utf-8")
+          subprocess.run(["ruby", "-c", str(rendered_formula)], check=True)
+          PY
+
+      - name: Upload consolidated release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasmulator-release-bundle-v${{ needs.preflight-compliance.outputs.release_version }}
+          path: release-dist/*
+
+      - name: Publish GitHub Release on version tags
+        if: needs.preflight-compliance.outputs.is_tag_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.preflight-compliance.outputs.release_tag }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-dist/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-dist/* \
+              --title "wasmulator ${RELEASE_TAG}" \
+              --generate-notes
+          fi
+
+  publish-npm-bridge:
+    name: "Channel 3 Publish: @wasmulator/bridge & Platform Addons (npm)"
+    runs-on: ubuntu-latest
+    needs: [preflight-compliance, release-napi-bridge]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 with npm registry auth
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download all 5 staged napi-rs platform addon packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-napi-addon-*
+          path: release-napi-addons
+
+      - name: Assemble npm packages & synchronize release version
+        env:
+          RELEASE_VERSION: ${{ needs.preflight-compliance.outputs.release_version }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import shutil
+
+          ver = os.environ["RELEASE_VERSION"]
+          targets = [
+              "darwin-arm64",
+              "darwin-x64",
+              "linux-x64-gnu",
+              "linux-arm64-gnu",
+              "win32-x64-msvc",
+          ]
+          for t in targets:
+              src_dir = pathlib.Path("release-napi-addons") / f"release-napi-addon-{t}"
+              dst_dir = pathlib.Path("apps/bridge-node/npm") / t
+              assert src_dir.is_dir(), f"Missing downloaded addon artifact dir: {src_dir}"
+              for item in src_dir.iterdir():
+                  shutil.copy2(item, dst_dir / item.name)
+              pkg_path = dst_dir / "package.json"
+              doc = json.loads(pkg_path.read_text(encoding="utf-8"))
+              doc["version"] = ver
+              pkg_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+              main_rel = (doc.get("main") or f"wasmulator-bridge.{t}.node").lstrip("./")
+              assert (dst_dir / main_rel).is_file(), f"Missing staged binary {dst_dir / main_rel}"
+
+          root_pkg_path = pathlib.Path("apps/bridge-node/package.json")
+          root_doc = json.loads(root_pkg_path.read_text(encoding="utf-8"))
+          root_doc["version"] = ver
+          opt_deps = root_doc.get("optionalDependencies", {})
+          for key in list(opt_deps.keys()):
+              if key.startswith("@wasmulator/bridge-"):
+                  opt_deps[key] = ver
+          root_doc["optionalDependencies"] = opt_deps
+          root_pkg_path.write_text(json.dumps(root_doc, indent=2) + "\n", encoding="utf-8")
+          print(f"Prepared @wasmulator/bridge and 5 platform packages at version {ver}")
+          PY
+
+      - name: Dry-run npm pack validation across all 6 packages
+        run: |
+          for dir in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc; do
+            npm --prefix "apps/bridge-node/npm/${dir}" pack --dry-run
+          done
+          npm --prefix apps/bridge-node pack --dry-run
+
+      - name: Publish @wasmulator/bridge-* and @wasmulator/bridge to npm (tagged releases with NPM_TOKEN)
+        if: needs.preflight-compliance.outputs.is_tag_release == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::notice::NPM_TOKEN secret is not configured; skipping npm registry publish."
+            exit 0
+          fi
+          for dir in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc; do
+            echo "Publishing apps/bridge-node/npm/${dir}..."
+            npm --prefix "apps/bridge-node/npm/${dir}" publish --access public
+          done
+          echo "Publishing apps/bridge-node (@wasmulator/bridge)..."
+          npm --prefix apps/bridge-node publish --access public

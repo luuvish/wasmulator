@@ -1,6 +1,8 @@
 # Local Native Bridge, Host `wgpu` & Cranelift JIT Specification
 
-Introduced in **Phase 5.5** (immediately following Phase 5 PSP), the optional **Local Native Bridge** keeps `apps/web` as wasmulator's single zero-install browser frontend while unlocking 64-bit native execution (`>4 GiB` address space and multi-GiB optical media), native OS multi-threading, **Cranelift** ARM64/x86-64 machine-code JIT (`crates/runtime-native-jit`), and unified native **`wgpu`** (Metal / Vulkan / DX12) GPU rendering across all **35 target systems**.
+> **Status: Implemented (`[Phase 5.5]` Complete)** — All 14 currently implemented systems (`sys-nes` .. `sys-pc98`) run natively over `crates/bridge-core` via both `wasmulator bridge` (Pure Rust CLI) and `@wasmulator/bridge` (Node.js `napi-rs`), with live Stage 2B Cranelift JIT wired into `cpu-mips-allegrex` / `sys-psp` and `apps/web` `LocalBridgeCore` + 3-channel release & Homebrew packaging active.
+
+Implemented in **Phase 5.5** (completing the v1 + bridge platform foundation ahead of Phases 14–25), the optional **Local Native Bridge** keeps `apps/web` as wasmulator's single zero-install browser frontend while unlocking 64-bit native execution (`>4 GiB` address space and multi-GiB optical media), native OS multi-threading, **Cranelift** ARM64/x86-64 machine-code JIT (`crates/runtime-native-jit`), and unified native **`wgpu`** (Metal / Vulkan / DX12) GPU rendering across all **35 target systems**.
 
 Pure in-browser `wasm32 + simd128` execution remains a permanent first-class zero-install mode: inside `apps/web`, a single `CoreInstance` interface transparently abstracts both **`WasmHybridCore`** (in-browser Web Worker `.wasm`) and **`LocalBridgeCore`** (localhost WebSocket speaking `BridgeProtocol v1`).
 
@@ -41,15 +43,15 @@ Both official bridge hosts wrap the **exact same shared Rust core crate (`crates
 +-------------------------------------------------------------------------------+
 ```
 
-### Component Responsibilities
+### Component Responsibilities (`[Phase 5.5]` Implemented)
 
-| Crate / App | Role |
-| --- | --- |
-| **`crates/bridge-core`** | Shared native bridge engine: WebSocket/HTTP server, one-time pairing token & Origin validation, session lifecycle, unified host `wgpu` renderer, adaptive frame encoder, 48 kHz PCM streamer, 128B `InputFrame` receiver, Dual Media Source, and `BridgeProtocol v1` codec. |
-| **`crates/runtime-native-jit`** | Native 64-bit Stage 2 JIT backend behind `BlockExecutor` powered by pure-Rust **Cranelift** (`Apache-2.0 WITH LLVM-exception`) targeting `x86_64` and `aarch64`. |
-| **`apps/cli` (`wasmulator bridge`)** | **Host #1 (Pure Rust Single Binary)**: Exposes `wasmulator bridge` directly from the native Rust CLI binary with zero Node.js runtime dependency and zero FFI boundary overhead; includes `--serve-web` to serve `apps/web` locally on `http://localhost:<port>`. |
-| **`crates/napi-bridge` + `apps/bridge-node`** | **Host #2 (Node.js `napi-rs` Bridge)**: Thin `napi-rs` binding around `crates/bridge-core` packaged on npm as **`@wasmulator/bridge`** with prebuilt platform `.node` binaries so `npx @wasmulator/bridge` launches immediately with zero Rust compiler required; includes `--serve-web`. |
-| **`apps/web` (`LocalBridgeCore`)** | Implements `CoreInstance` over `BridgeProtocol v1`, rendering adaptive Raw/LZ4 tiles or `WebCodecs` H.264/AV1 frames onto the existing canvas, feeding 48 kHz PCM into `AudioWorklet`, and forwarding 128B `InputFrame` / drag-and-drop chunks. |
+| Crate / App | Status | Role |
+| --- | :---: | --- |
+| **`crates/bridge-core`** | `[Phase 5.5]` | Shared native bridge engine (`#![forbid(unsafe_code)]`): RFC 6455 WebSocket & `--serve-web` HTTP server, one-time pairing token & Host/Origin validation, session lifecycle, unified host `wgpu` renderer (with deterministic software fallback), adaptive Tier A Raw/LZ4 & Tier B hardware encoder, 48 kHz PCM streamer, 128B `InputFrame` receiver, jailed Dual Media Source, and `BridgeProtocol v1` codec. |
+| **`crates/runtime-native-jit`** | `[Phase 5.5]` | Native 64-bit Stage 2B JIT backend behind `BlockExecutor` powered by pure-Rust **Cranelift** (`Apache-2.0 WITH LLVM-exception`) targeting `x86_64` and `aarch64`, wired live into `cpu-mips-allegrex` / `sys-psp`. |
+| **`apps/cli` (`wasmulator bridge`)** | `[Phase 5.5]` | **Host #1 (Pure Rust Single Binary)**: Exposes `wasmulator bridge` directly from the native Rust CLI binary with zero Node.js runtime dependency and zero FFI boundary overhead; includes `--serve-web [DIR]` to serve `apps/web` locally on `http://localhost:<port>` with COOP/COEP headers. |
+| **`crates/napi-bridge` + `apps/bridge-node`** | `[Phase 5.5]` | **Host #2 (Node.js `napi-rs` Bridge)**: Thin `napi-rs` 3.x binding around `crates/bridge-core` packaged on npm as **`@wasmulator/bridge`** (zero runtime npm dependencies) with 5 prebuilt platform `.node` binaries so `npx @wasmulator/bridge` launches immediately with zero Rust compiler required; includes `--serve-web [DIR]`. |
+| **`apps/web` (`LocalBridgeCore`)** | `[Phase 5.5]` | Implements unified `CoreInstance` (`WasmHybridCore` & `LocalBridgeCore`) over `BridgeProtocol v1`, rendering adaptive Raw/LZ4 dirty tiles or `WebCodecs` H.264/AV1 frames onto the existing canvas, feeding 48 kHz PCM into `AudioWorklet`, and forwarding 128B `InputFrame` / drag-and-drop chunks. |
 
 ---
 
@@ -154,6 +156,8 @@ High-clock CPU crates (`cpu-mips-allegrex`, `cpu-x86` [386+], `cpu-mips-vr4300i`
 
 ### CLI & Node.js Invocation Examples
 
+Both `wasmulator bridge` and `npx @wasmulator/bridge` share identical CLI flags (`--port <u16>`, `--roms-dir <dir>`, `--saves-dir <dir>`, `--firmware-dir <dir>`, `--serve-web [dir]`, `--allow-origin <origin>`, `--allow-lan`, `--rewind-mb <64..=512>`, `--no-native-jit`, `--print-ready-json`):
+
 ```bash
 # Option 1: Pure Rust single-binary bridge (zero Node.js dependency)
 wasmulator bridge \
@@ -170,25 +174,25 @@ npx @wasmulator/bridge --roms-dir ~/roms --saves-dir ~/saves
 npx @wasmulator/bridge --serve-web --roms-dir ~/roms --saves-dir ~/saves
 ```
 
-### Three Official Distribution Channels
+### Three Official Distribution Channels (`.github/workflows/release.yml`)
 
-| Channel | Artifact | Delivery & Targets | Notes |
+| Channel | Artifact | Delivery & Targets | Packaging Files & Notes |
 | --- | --- | --- | --- |
-| **1. Static Web SPA (`apps/web`)** | Static HTML/JS/CSS + 35 `wasmulator-*.wasm` modules | **GitHub Pages / Cloudflare Pages** | Deployed with COOP/COEP headers for `SharedArrayBuffer` primary mode + automatic `Transferable` fallback. Runs standalone in pure `wasm32` or pairs with either local bridge. |
-| **2. Pure Rust CLI & Bridge (`wasmulator`)** | Single native executable (`apps/cli` incl. `wasmulator bridge`) | **GitHub Releases** prebuilt binaries (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`) + **Homebrew** + **`cargo install`** | Zero Node.js dependency, zero FFI overhead, bundles CLI/TUI/oracle tools plus `wasmulator bridge [--serve-web]`. |
-| **3. Node.js `napi-rs` Bridge (`@wasmulator/bridge`)** | npm package + prebuilt platform `.node` native addons | **npm registry** (`npx @wasmulator/bridge`) with prebuilt `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64` binaries | Launches directly via `npx` with zero Rust compiler required; shares `crates/bridge-core` and 100% identical `BridgeProtocol v1`. |
+| **1. Static Web SPA (`apps/web`)** | Static HTML/JS/CSS + `wasmulator-*.wasm` modules (14 active, scaling to 35) + Web CycloneDX SBOM | **GitHub Pages / Cloudflare Pages** (`wasmulator-web-v<ver>.tar.gz`) | Ships [`apps/web/public/_headers`](../../apps/web/public/_headers) (`COOP: same-origin`, `COEP: require-corp`) for `SharedArrayBuffer` primary mode + automatic `Transferable` fallback. Runs standalone in pure `wasm32` or pairs with either local bridge. |
+| **2. Pure Rust CLI & Bridge (`wasmulator`)** | Single native executable (`apps/cli` incl. `wasmulator bridge`) + `SHA256SUMS.txt` + Rust CycloneDX SBOM | **GitHub Releases** prebuilt archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`) + **Homebrew** + **`cargo install`** | Zero Node.js dependency, zero FFI overhead; pairs with [`packaging/homebrew/wasmulator.rb`](../../packaging/homebrew/wasmulator.rb) (rendered per tagged release with exact SHA-256 digests). |
+| **3. Node.js `napi-rs` Bridge (`@wasmulator/bridge`)** | npm package + 5 prebuilt platform `.node` native addon packages + Node Bridge CycloneDX SBOM | **npm registry** (`npx @wasmulator/bridge`) with `@wasmulator/bridge-{darwin-arm64,darwin-x64,linux-x64-gnu,linux-arm64-gnu,win32-x64-msvc}` | Manifests in `apps/bridge-node/` & `apps/bridge-node/npm/<target>/` (zero `.node` binaries committed to Git); live Dual-Host conformance runs on native targets before tagged npm publish (gated on `NPM_TOKEN`). |
 
-All three release channels pass `cargo-deny`, npm license allowlists, `./tools/compliance/check-repo.sh --all`, and ship CycloneDX SBOMs on release with **zero proprietary BIOS, ROMs, or cryptographic keys**.
+All three release channels pass `cargo-deny`, npm license allowlists (`apps/web` & `apps/bridge-node`), `./tools/compliance/check-repo.sh --all`, and attach CycloneDX SBOMs on release with **zero proprietary BIOS, ROMs, or cryptographic keys**.
 
 ---
 
-## 8. Phase 5.5 Strict Exit Gate Criteria
+## 8. Phase 5.5 Strict Exit Gate Criteria *(Implemented & Verified)*
 
-Before advancing from Phase 5.5 into Post-v1 Wave 1/2/3 implementation (and gating Wave 3 Next-Gen 3D targets):
+All six Phase 5.5 Exit Gate criteria are enforced continuously in `.github/workflows/ci.yml` (`phase55-native-bridge`), `.github/workflows/compliance.yml`, and `.github/workflows/release.yml` before advancing into Post-v1 Phases 14–25 (and gating Wave 3 Next-Gen 3D targets):
 
-1. **Dual-Host Protocol Parity**: Automated `BridgeProtocol v1` conformance tests pass identically against both `wasmulator bridge` (pure Rust) and `@wasmulator/bridge` (`napi-rs`).
-2. **Security & Browser Compatibility**: Tests verify strict `127.0.0.1` loopback default, `Host` & `Origin` allowlist enforcement, one-time pairing token consumption, directory jail traversal rejection, direct HTTPS→loopback pairing (Chromium/Firefox), and `--serve-web` local SPA operation (Safari).
-3. **Unified Host `wgpu` & Adaptive Transport**: All implemented v1 systems render via native host `wgpu` (Metal/Vulkan/DX12); Tier A Lossless Raw/LZ4 dirty-tile achieves `< 0.5 ms` pixel-exact loopback at `≤ 640×480`; Tier B hardware H.264/AV1 → `WebCodecs` runs smoothly at `2×–4×` HD with working manual Lossless Raw toggle and 48 kHz stereo PCM audio.
+1. **Dual-Host Protocol Parity**: Automated `BridgeProtocol v1` conformance tests (`WASMULATOR_RUST_CLI_BIN="$(pwd)/target/release/wasmulator" npm --prefix apps/bridge-node test` and `cargo test -p wasmulator-cli --test bridge_cli --release`) pass identically against both `wasmulator bridge` (pure Rust) and `@wasmulator/bridge` (`napi-rs`).
+2. **Security & Browser Compatibility**: Tests verify strict `127.0.0.1` loopback default, `Host` & `Origin` allowlist enforcement, one-time pairing token consumption, directory jail traversal rejection, direct HTTPS→loopback pairing (Chromium/Firefox), and `--serve-web` local SPA operation with COOP/COEP headers (Safari).
+3. **Unified Host `wgpu` & Adaptive Transport**: All implemented systems render via native host `wgpu` (Metal/Vulkan/DX12, with deterministic software fallback on headless runners); Tier A Lossless Raw/LZ4 dirty-tile achieves `< 0.5 ms` pixel-exact loopback at `≤ 640×480`; Tier B hardware H.264/AV1 → `WebCodecs` runs smoothly at `2×–4×` HD with working manual Lossless Raw toggle and 48 kHz stereo PCM audio (`cargo test -p wasmulator-bridge-core --release`).
 4. **Dual Media Source**: Both 0-copy local `std::fs::File` directories and browser drag-and-drop chunk streaming (`>64 MiB` ISO/CSO) pass automated tests without OOM.
-5. **Cranelift Native JIT Parity**: `crates/runtime-native-jit` passes 100% bit-exact guest state, audio, and `GpuCommandBuffer` parity against Stage 1 IR on `x86_64` and `aarch64` (validated on Phase 5 PSP Allegrex) and beats Stage 1 native throughput substantially.
-6. **Compliance & Packaging**: `cargo-deny` (verifying `Apache-2.0 WITH LLVM-exception` for Cranelift), npm allowlist, `./tools/compliance/check-repo.sh --all`, and multi-platform release packaging checks pass with 0 violations.
+5. **Cranelift Native JIT Parity**: `crates/runtime-native-jit` passes 100% bit-exact guest state, audio, and `GpuCommandBuffer` parity against Stage 1 IR on `x86_64` and `aarch64` (`cargo test -p wasmulator-runtime-native-jit --release`, `cargo test -p wasmulator-cpu-mips-allegrex --features native-jit --release`, `cargo test -p wasmulator-psp --features native-jit --release`) and beats Stage 1 native throughput substantially.
+6. **Compliance & Packaging**: `cargo-deny` (verifying `Apache-2.0 WITH LLVM-exception` for Cranelift), npm allowlists (`apps/web` & `apps/bridge-node`), `./tools/compliance/check-repo.sh --all`, static `_headers`, Homebrew formula syntax, and multi-platform release packaging checks pass with 0 violations.
