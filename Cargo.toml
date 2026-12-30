@@ -154,3 +154,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+# Avoid implicit `strip = "debuginfo"` triggering an Apple `strip`/Mach-O bug that misaligns
+# `LC_SYMTAB.stroff` on `cdylib` addons when `nindirectsyms` is odd (release already defaults
+# to `debug = false`, and WASM builds strip via `wasm-opt --strip-debug`).
+strip = "none"
