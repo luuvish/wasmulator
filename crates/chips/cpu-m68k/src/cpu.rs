@@ -45,14 +45,43 @@ pub struct BusError {
 /// Internal unified fault returned by memory/EA/instruction execution helpers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CpuFault {
-    Address(AddressError),
+    Address { err: AddressError, pre_cycles: u32 },
     Bus(BusError),
+}
+
+impl CpuFault {
+    /// Override the MC68000 Group 0 stacked `saved_pc` and elapsed pre-fault cycles.
+    #[inline]
+    pub(crate) fn with_addr_ctx(self, saved_pc: u32, pre_cycles: u32) -> Self {
+        match self {
+            Self::Address { mut err, .. } => {
+                err.saved_pc = saved_pc;
+                Self::Address { err, pre_cycles }
+            }
+            other => other,
+        }
+    }
+
+    /// Tag an Address Error with Program Space vs Data Space (for PC-relative data reads).
+    #[inline]
+    pub(crate) fn with_is_program(self, is_program: bool) -> Self {
+        match self {
+            Self::Address {
+                mut err,
+                pre_cycles,
+            } => {
+                err.is_program = is_program;
+                Self::Address { err, pre_cycles }
+            }
+            other => other,
+        }
+    }
 }
 
 impl From<AddressError> for CpuFault {
     #[inline]
     fn from(err: AddressError) -> Self {
-        Self::Address(err)
+        Self::Address { err, pre_cycles: 4 }
     }
 }
 
@@ -571,7 +600,7 @@ impl<A: M68kArch> CpuM68k<A> {
         self.pc = pc;
         match self.refill_prefetch(bus, false) {
             Ok(()) => Ok(()),
-            Err(CpuFault::Address(err)) => Err(err),
+            Err(CpuFault::Address { err, .. }) => Err(err),
             Err(CpuFault::Bus(err)) => Err(AddressError {
                 access_addr: err.access_addr,
                 is_read: err.is_read,
@@ -685,13 +714,16 @@ impl<A: M68kArch> CpuM68k<A> {
     ) -> Result<u16, CpuFault> {
         if (addr & 1) != 0 {
             if A::STRICT_DATA_ALIGNMENT {
-                return Err(CpuFault::Address(AddressError {
-                    access_addr: addr,
-                    is_read: true,
-                    is_program: false,
-                    not_instruction: false,
-                    saved_pc: self.pc.wrapping_add(2),
-                }));
+                return Err(CpuFault::Address {
+                    err: AddressError {
+                        access_addr: addr,
+                        is_read: true,
+                        is_program: false,
+                        not_instruction: false,
+                        saved_pc: self.pc.wrapping_add(2),
+                    },
+                    pre_cycles: 4,
+                });
             }
             // MC68030 allows unaligned word reads (split into two bytes to preserve bus & page alignment).
             let hi = self.read_data8(bus, addr)?;
@@ -712,13 +744,16 @@ impl<A: M68kArch> CpuM68k<A> {
     ) -> Result<(), CpuFault> {
         if (addr & 1) != 0 {
             if A::STRICT_DATA_ALIGNMENT {
-                return Err(CpuFault::Address(AddressError {
-                    access_addr: addr,
-                    is_read: false,
-                    is_program: false,
-                    not_instruction: false,
-                    saved_pc: self.pc.wrapping_add(2),
-                }));
+                return Err(CpuFault::Address {
+                    err: AddressError {
+                        access_addr: addr,
+                        is_read: false,
+                        is_program: false,
+                        not_instruction: false,
+                        saved_pc: self.pc.wrapping_add(2),
+                    },
+                    pre_cycles: 4,
+                });
             }
             let [hi, lo] = val.to_be_bytes();
             self.write_data8(bus, addr, hi)?;
@@ -773,13 +808,16 @@ impl<A: M68kArch> CpuM68k<A> {
         addr: u32,
     ) -> Result<u16, CpuFault> {
         if (addr & 1) != 0 {
-            return Err(CpuFault::Address(AddressError {
-                access_addr: addr,
-                is_read: true,
-                is_program: true,
-                not_instruction: false,
-                saved_pc: addr,
-            }));
+            return Err(CpuFault::Address {
+                err: AddressError {
+                    access_addr: addr,
+                    is_read: true,
+                    is_program: true,
+                    not_instruction: false,
+                    saved_pc: addr,
+                },
+                pre_cycles: 4,
+            });
         }
         let fc_code = self.prog_fc();
         let phys = self.translate_addr(bus, addr, fc_code, false, true)?;
@@ -814,13 +852,16 @@ impl<A: M68kArch> CpuM68k<A> {
         not_instruction: bool,
     ) -> Result<(), CpuFault> {
         if (self.pc & 1) != 0 {
-            return Err(CpuFault::Address(AddressError {
-                access_addr: self.pc,
-                is_read: true,
-                is_program: true,
-                not_instruction,
-                saved_pc: self.pc,
-            }));
+            return Err(CpuFault::Address {
+                err: AddressError {
+                    access_addr: self.pc,
+                    is_read: true,
+                    is_program: true,
+                    not_instruction,
+                    saved_pc: self.pc,
+                },
+                pre_cycles: 4,
+            });
         }
         let fc_code = self.prog_fc();
         let p0 = self.translate_addr(bus, self.pc, fc_code, false, true)?;
@@ -892,15 +933,17 @@ impl<A: M68kArch> CpuM68k<A> {
                 not_instruction: true,
                 saved_pc,
             };
-            return self.take_group0_exception(bus, vectors::ADDRESS_ERROR, old_sr, err);
+            return self.take_group0_exception(bus, vectors::ADDRESS_ERROR, old_sr, err, 4);
         }
 
-        // Stack 6-byte frame: low PC at SSP-2, high PC at SSP-4, old SR at SSP-6.
-        let sp_after_pc = sp.wrapping_sub(4);
-        bus.write16(sp_after_pc.wrapping_add(2) & A::ADDR_MASK, saved_pc as u16);
-        bus.write16(sp_after_pc & A::ADDR_MASK, (saved_pc >> 16) as u16);
-        let sp_final = sp_after_pc.wrapping_sub(2);
+        // Stack 6-byte frame in real MC68000 bus order: PC low (SSP-2), old SR (SSP-6), PC high (SSP-4).
+        let sp_final = sp.wrapping_sub(6);
+        bus.write16(sp_final.wrapping_add(4) & A::ADDR_MASK, saved_pc as u16);
         bus.write16(sp_final & A::ADDR_MASK, old_sr);
+        bus.write16(
+            sp_final.wrapping_add(2) & A::ADDR_MASK,
+            (saved_pc >> 16) as u16,
+        );
         self.a[7] = sp_final;
         self.ssp = sp_final;
 
@@ -910,8 +953,15 @@ impl<A: M68kArch> CpuM68k<A> {
         let lo = bus.read16(vec_addr.wrapping_add(2) & A::ADDR_MASK);
         self.pc = (u32::from(hi) << 16) | u32::from(lo);
 
-        if let Err(CpuFault::Address(err)) = self.refill_prefetch(bus, true) {
-            return cycles + self.take_group0_exception(bus, vectors::ADDRESS_ERROR, self.sr, err);
+        if let Err(CpuFault::Address { err, pre_cycles }) = self.refill_prefetch(bus, true) {
+            return cycles
+                + self.take_group0_exception(
+                    bus,
+                    vectors::ADDRESS_ERROR,
+                    self.sr,
+                    err,
+                    pre_cycles,
+                );
         }
         cycles
     }
@@ -1102,6 +1152,7 @@ impl<A: M68kArch> CpuM68k<A> {
         vector: u8,
         old_sr: u16,
         err: AddressError,
+        pre_cycles: u32,
     ) -> u32 {
         let was_supervisor = (old_sr & sr::S) != 0;
         let func_code = match (was_supervisor, err.is_program) {
@@ -1135,30 +1186,31 @@ impl<A: M68kArch> CpuM68k<A> {
         let sp = self.a[7];
         if (sp & 1) != 0 {
             self.halted = true;
-            return 50;
+            return pre_cycles + 54;
         }
 
-        // Write 14-byte Group 0 frame onto SSP.
+        // Write 14-byte Group 0 frame onto SSP in exact MC68000 silicon bus order:
+        // +12 (PC lo), +8 (SR), +10 (PC hi), +6 (IRD), +4 (addr lo), +0 (SSW), +2 (addr hi).
         let frame_base = sp.wrapping_sub(14);
         bus.write16(
             frame_base.wrapping_add(12) & A::ADDR_MASK,
             err.saved_pc as u16,
         );
+        bus.write16(frame_base.wrapping_add(8) & A::ADDR_MASK, old_sr);
         bus.write16(
             frame_base.wrapping_add(10) & A::ADDR_MASK,
             (err.saved_pc >> 16) as u16,
         );
-        bus.write16(frame_base.wrapping_add(8) & A::ADDR_MASK, old_sr);
         bus.write16(frame_base.wrapping_add(6) & A::ADDR_MASK, self.ird);
         bus.write16(
             frame_base.wrapping_add(4) & A::ADDR_MASK,
             err.access_addr as u16,
         );
+        bus.write16(frame_base & A::ADDR_MASK, ssw);
         bus.write16(
             frame_base.wrapping_add(2) & A::ADDR_MASK,
             (err.access_addr >> 16) as u16,
         );
-        bus.write16(frame_base & A::ADDR_MASK, ssw);
 
         self.a[7] = frame_base;
         self.ssp = frame_base;
@@ -1172,7 +1224,7 @@ impl<A: M68kArch> CpuM68k<A> {
             // Double fault: Address Error vector itself is odd.
             self.halted = true;
         }
-        50
+        pre_cycles + 54
     }
 
     /// Sample external interrupt pins (including rising-edge Level 7 NMI) and return
@@ -1198,6 +1250,18 @@ impl<A: M68kArch> CpuM68k<A> {
     /// Execute one Motorola 68000 / MC68030 instruction (or service a pending interrupt/idle cycle)
     /// and return the elapsed clock cycles.
     pub fn step<B: BusM68k>(&mut self, bus: &mut B) -> u32 {
+        self.step_inner(bus, true)
+    }
+
+    /// Execute one single instruction without firing a post-instruction Trace exception
+    /// (preserving `SR.T` as architectural state during execution). Used by single-step
+    /// hardware verification harnesses such as `SingleStepTests/m68000`.
+    pub fn step_without_trace<B: BusM68k>(&mut self, bus: &mut B) -> u32 {
+        self.step_inner(bus, false)
+    }
+
+    #[inline]
+    fn step_inner<B: BusM68k>(&mut self, bus: &mut B, enable_trace: bool) -> u32 {
         if self.halted {
             self.total_cycles = self.total_cycles.wrapping_add(4);
             bus.on_cycles(4);
@@ -1223,8 +1287,8 @@ impl<A: M68kArch> CpuM68k<A> {
         }
 
         // Sample Trace mode bits BEFORE executing the instruction.
-        let trace_t1 = (self.sr & sr::T1) != 0;
-        let trace_t0 = A::IS_68030 && !trace_t1 && (self.sr & sr::T0) != 0;
+        let trace_t1 = enable_trace && (self.sr & sr::T1) != 0;
+        let trace_t0 = enable_trace && A::IS_68030 && !trace_t1 && (self.sr & sr::T0) != 0;
         let inst_pc = self.pc;
         let op = self.ird;
         let kind = if A::IS_68030 {
@@ -1236,8 +1300,14 @@ impl<A: M68kArch> CpuM68k<A> {
         let (mut cycles, took_exception, changed_flow) =
             match self.execute_op(bus, kind, op, inst_pc) {
                 Ok(outcome) => outcome,
-                Err(CpuFault::Address(err)) => {
-                    let c = self.take_group0_exception(bus, vectors::ADDRESS_ERROR, self.sr, err);
+                Err(CpuFault::Address { err, pre_cycles }) => {
+                    let c = self.take_group0_exception(
+                        bus,
+                        vectors::ADDRESS_ERROR,
+                        self.sr,
+                        err,
+                        pre_cycles,
+                    );
                     (c, true, false)
                 }
                 Err(CpuFault::Bus(err)) => {

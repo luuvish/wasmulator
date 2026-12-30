@@ -400,7 +400,7 @@ pub const fn divs(dividend: u32, divisor: u16, old_ccr: u16) -> DivResult {
             mcycles += 1;
         }
     }
-    let mut q = (abs_quot as u16) << 1;
+    let mut q = abs_quot as u16;
     let mut i = 0;
     while i < 15 {
         if (q & 0x8000) == 0 {
