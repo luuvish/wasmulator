@@ -395,6 +395,7 @@ interface WebCodecsVideoDecoderConfig {
   codedHeight?: number;
   optimizeForLatency?: boolean;
   hardwareAcceleration?: "no-preference" | "prefer-hardware" | "prefer-software";
+  avc?: { format: "annexb" | "avc" };
 }
 
 interface WebCodecsVideoDecoderLike {

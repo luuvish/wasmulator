@@ -38,6 +38,7 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
     this.portUnderruns = 0;
     this.portOverruns = 0;
     this.quantaCounter = 0;
+    this.bridgePortActive = false;
 
     this.port.onmessage = (ev) => this.handleControlMessage(ev.data);
   }
@@ -63,6 +64,13 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
       this.portOverruns = 0;
       this.audioPort = msg.port;
       this.audioPort.onmessage = (ev) => this.handlePortAudioChunk(ev.data);
+    } else if (msg.type === "bridge-pcm") {
+      this.bridgePortActive = true;
+      if (this.mode !== "port") {
+        this.mode = "port";
+        this.primed = false;
+      }
+      this.handlePortAudioChunk(msg);
     } else if (msg.type === "mute") {
       this.muted = Boolean(msg.muted);
     } else if (msg.type === "clear") {
@@ -180,17 +188,27 @@ class WasmulatorAudioWorkletProcessor extends AudioWorkletProcessor {
         this.portRead += toRead;
       }
 
-      // Report DRC fill watermark back to Worker every 4 quanta (~10.7 ms at 48 kHz)
+      // Report DRC fill watermark back to Worker (or main-thread Local Native Bridge) every 4 quanta (~10.7 ms at 48 kHz)
       this.quantaCounter++;
-      if (this.quantaCounter >= 4 && this.audioPort) {
+      if (this.quantaCounter >= 4) {
         this.quantaCounter = 0;
-        this.audioPort.postMessage({
+        const fillReport = {
           type: "fill",
           fillFrames: Math.max(0, this.portWrite - this.portRead),
           capacityFrames: cap,
           underruns: this.portUnderruns,
           overruns: this.portOverruns,
-        });
+        };
+        if (this.audioPort) {
+          this.audioPort.postMessage(fillReport);
+        }
+        if (this.bridgePortActive && this.port && typeof this.port.postMessage === "function") {
+          this.port.postMessage({
+            type: "bridge-fill",
+            fillFrames: fillReport.fillFrames,
+            capacityFrames: cap,
+          });
+        }
       }
     } else {
       outL.fill(0);
