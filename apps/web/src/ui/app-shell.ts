@@ -354,6 +354,7 @@ export class WasmulatorApp {
   private activeCore: CoreInstance | null = null;
   private bridgeConnected = false;
   private bridgeConnecting = false;
+  private bridgeSystemLoaded = false;
   private bridgeVideoMode: BridgeVideoMode = "auto";
 
   private descriptor: SystemDescriptor = createSystemDescriptor("nes");
@@ -1207,6 +1208,7 @@ export class WasmulatorApp {
         onConnected: (auth, hostPort) => {
           this.bridgeConnected = true;
           this.bridgeConnecting = false;
+          this.bridgeSystemLoaded = false;
           this.activeCore = this.bridgeCore;
           this.canvasEl.hidden = true;
           this.bridgeCanvasEl.hidden = false;
@@ -2894,6 +2896,7 @@ export class WasmulatorApp {
     this.currentMediaKey = `${slug}-default`;
     await this.acquireSaveLock(this.currentMediaKey);
     if (this.bridgeConnected && this.bridgeCore) {
+      this.bridgeSystemLoaded = false;
       this.systemSlug = slug;
       this.descriptor = createSystemDescriptor(slug);
       this.currentMediaName = null;
@@ -2906,6 +2909,8 @@ export class WasmulatorApp {
       await this.applyDescriptorToUi(this.descriptor);
       try {
         await this.bridgeCore.loadSystem(slug);
+        this.bridgeSystemLoaded = true;
+        this.pacer.resetClock();
         this.toolbarEl.update({ systemSlug: slug, mediaName: null, bridgeConnected: true });
       } catch (err) {
         this.toast.show(
@@ -3480,9 +3485,11 @@ export class WasmulatorApp {
     );
     if (this.bridgeConnected && this.bridgeCore) {
       try {
-        const mode = await this.bridgeCore.mountDragFile(targetSlot, file);
+        const mode = await this.bridgeCore.mountDragFile(targetSlot, file, this.systemSlug);
+        this.bridgeSystemLoaded = true;
         this.hasMountedMedia = true;
         this.currentMediaName = file.name;
+        this.pacer.resetClock();
         this.toolbarEl.update({ mediaName: file.name, bridgeConnected: true });
         this.toast.show(
           mode === "remote-chunks"
@@ -4420,7 +4427,7 @@ export class WasmulatorApp {
     const loop = (nowMs: number): void => {
       this.rafId = requestAnimationFrame(loop);
       if (this.bridgeConnected && this.bridgeCore) {
-        if (!this.running || this.bridgeCore.isBusy) {
+        if (!this.running || !this.bridgeSystemLoaded || this.bridgeCore.isBusy) {
           return;
         }
       } else {
@@ -4495,6 +4502,7 @@ export class WasmulatorApp {
   private handleBridgeDisconnected(reason: string): void {
     this.bridgeConnected = false;
     this.bridgeConnecting = false;
+    this.bridgeSystemLoaded = false;
     this.activeCore = this.wasmCore;
     this.bridgeCanvasEl.hidden = true;
     this.canvasEl.hidden = false;
@@ -4553,6 +4561,7 @@ export class WasmulatorApp {
       this.systemSlug;
     try {
       const desc = await this.bridgeCore.loadLocalBridgeFile(detected, relPath);
+      this.bridgeSystemLoaded = true;
       this.systemSlug = desc.slug;
       this.descriptor = desc;
       this.hasMountedMedia = true;

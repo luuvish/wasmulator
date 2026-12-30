@@ -575,8 +575,9 @@ export class LocalBridgeCore implements CoreInstance {
 
   rewindStep(steps: number): boolean {
     if (!this.connected) return false;
+    const count = Math.max(1, steps | 0);
     this.inFlightFrames++;
-    void this.rewindOp({ action: "step", steps: Math.max(1, steps | 0) })
+    void this.rewindOp({ action: "step", steps: count, frames: count })
       .catch(() => {
         // Handled cleanly if bridge reports rewind empty/disabled
       })
@@ -632,11 +633,13 @@ export class LocalBridgeCore implements CoreInstance {
     const rawEntries = Array.isArray(rawResult)
       ? rawResult
       : rawResult && typeof rawResult === "object"
-        ? Array.isArray((rawResult as { entries?: unknown }).entries)
-          ? (rawResult as { entries: unknown[] }).entries
-          : Array.isArray((rawResult as { files?: unknown }).files)
-            ? (rawResult as { files: unknown[] }).files
-            : []
+        ? Array.isArray((rawResult as { items?: unknown }).items)
+          ? (rawResult as { items: unknown[] }).items
+          : Array.isArray((rawResult as { entries?: unknown }).entries)
+            ? (rawResult as { entries: unknown[] }).entries
+            : Array.isArray((rawResult as { files?: unknown }).files)
+              ? (rawResult as { files: unknown[] }).files
+              : []
         : [];
 
     const out: BridgeLibraryEntry[] = [];
@@ -658,7 +661,12 @@ export class LocalBridgeCore implements CoreInstance {
           : relPath.split("/").pop() || relPath;
       const sizeRaw = obj.sizeBytes ?? obj.size_bytes ?? obj.size ?? 0;
       const sizeBytes = typeof sizeRaw === "number" && Number.isFinite(sizeRaw) ? sizeRaw : 0;
-      const sysRaw = obj.systemSlug ?? obj.system_slug ?? obj.system;
+      const sysRaw =
+        obj.inferredSystem ??
+        obj.inferred_system ??
+        obj.systemSlug ??
+        obj.system_slug ??
+        obj.system;
       const systemSlug: SystemSlug | null =
         typeof sysRaw === "string" && isSystemSlug(sysRaw)
           ? sysRaw
@@ -688,6 +696,7 @@ export class LocalBridgeCore implements CoreInstance {
     this.inFlightFrames = 0;
     const resp = await this.sendControl("load_system", {
       system: systemSlug,
+      path: relPath,
       relPath,
     });
     const resObj =
@@ -710,7 +719,11 @@ export class LocalBridgeCore implements CoreInstance {
    *   (`mode: "remote-chunks"`, `sizeBytes`, `fileName`), answering subsequent `BlockReadReq`
    *   packets on demand via `file.slice(offset, offset + length).arrayBuffer()`.
    */
-  async mountDragFile(slotId: number, file: BridgeDragFileLike): Promise<"inline" | "remote-chunks"> {
+  async mountDragFile(
+    slotId: number,
+    file: BridgeDragFileLike,
+    systemSlug?: SystemSlug,
+  ): Promise<"inline" | "remote-chunks"> {
     if (file.size <= BRIDGE_INLINE_MEDIA_LIMIT_BYTES) {
       this.remoteDragFiles.delete(slotId);
       const buf = await file.arrayBuffer();
@@ -721,6 +734,7 @@ export class LocalBridgeCore implements CoreInstance {
         fileName: file.name,
         sizeBytes: bytes.byteLength,
         dataBase64: encodeBase64(bytes),
+        ...(systemSlug ? { system: systemSlug } : {}),
       });
       return "inline";
     }
@@ -732,6 +746,7 @@ export class LocalBridgeCore implements CoreInstance {
         slotId,
         fileName: file.name,
         sizeBytes: file.size,
+        ...(systemSlug ? { system: systemSlug } : {}),
       });
       return "remote-chunks";
     } catch (err) {
@@ -780,13 +795,17 @@ export class LocalBridgeCore implements CoreInstance {
     if (res && typeof res === "object") {
       const obj = res as Record<string, unknown>;
       const b64 =
-        typeof obj.dataBase64 === "string"
-          ? obj.dataBase64
-          : typeof obj.bytesBase64 === "string"
-            ? obj.bytesBase64
-            : typeof obj.stateBase64 === "string"
-              ? obj.stateBase64
-              : null;
+        typeof obj.wmltBase64 === "string"
+          ? obj.wmltBase64
+          : typeof obj.wmlt_base64 === "string"
+            ? obj.wmlt_base64
+            : typeof obj.dataBase64 === "string"
+              ? obj.dataBase64
+              : typeof obj.bytesBase64 === "string"
+                ? obj.bytesBase64
+                : typeof obj.stateBase64 === "string"
+                  ? obj.stateBase64
+                  : null;
       if (b64 !== null) {
         return decodeBase64(b64);
       }
@@ -798,8 +817,10 @@ export class LocalBridgeCore implements CoreInstance {
   }
 
   async loadState(bytes: Uint8Array): Promise<void> {
+    const b64 = encodeBase64(bytes);
     await this.sendControl("load_state", {
-      dataBase64: encodeBase64(bytes),
+      dataBase64: b64,
+      wmltBase64: b64,
       verifyFingerprint: false,
     });
   }
@@ -818,6 +839,7 @@ export class LocalBridgeCore implements CoreInstance {
       action: "config",
       enabled,
       maxMb: maxMiB,
+      capMb: maxMiB,
       ...(stride !== undefined ? { stride } : {}),
     });
   }
@@ -829,6 +851,7 @@ export class LocalBridgeCore implements CoreInstance {
 
   async mountFirmware(slotKey: string, bytes: Uint8Array): Promise<void> {
     await this.sendControl("mount_firmware", {
+      slotId: slotKey,
       slotKey,
       dataBase64: encodeBase64(bytes),
     });
@@ -892,6 +915,7 @@ export class LocalBridgeCore implements CoreInstance {
         if (this.handshakePending) {
           this.failHandshake(new Error(`${msg.payload.code}: ${msg.payload.message}`));
         } else {
+          this.inFlightFrames = Math.max(0, this.inFlightFrames - 1);
           this.callbacks.onNotice?.(
             `Bridge error (${msg.payload.code}): ${msg.payload.message}`,
             "error",

@@ -335,7 +335,7 @@ test("LocalBridgeCore executes Hello/AuthOk handshake, InputPacket->Video/Audio/
   assert.equal(metaEvents[0]!.videoModeLabel, "Native Bridge [Raw/LZ4]");
   assert.equal(metaEvents[0]!.audioFillPct, 25);
 
-  // 6. Control RPCs: listLibrary, loadLocalBridgeFile, saveState, setVideoMode
+  // 6. Control RPCs: listLibrary (both `items`+`inferredSystem` and `entries`), loadLocalBridgeFile, saveState (`wmltBase64`), setVideoMode
   const libPromise = bridge.listLibrary();
   const libReq = expectMsg(decodeBridgeMessage(ws.sent[ws.sent.length - 1]!), BridgeMsgType.ControlReq);
   assert.equal(libReq.payload.op, "list_library");
@@ -344,8 +344,13 @@ test("LocalBridgeCore executes Hello/AuthOk handshake, InputPacket->Video/Audio/
       reqId: libReq.payload.reqId,
       ok: true,
       result: {
-        entries: [
-          { relPath: "psp/demo.iso", name: "demo.iso", sizeBytes: 1_500_000_000, systemSlug: "psp" },
+        items: [
+          {
+            relPath: "psp/demo.iso",
+            name: "demo.iso",
+            sizeBytes: 1_500_000_000,
+            inferredSystem: "psp",
+          },
         ],
       },
     }),
@@ -355,6 +360,18 @@ test("LocalBridgeCore executes Hello/AuthOk handshake, InputPacket->Video/Audio/
   assert.equal(lib[0]!.relPath, "psp/demo.iso");
   assert.equal(lib[0]!.systemSlug, "psp");
 
+  const bootPromise = bridge.loadLocalBridgeFile("psp", "psp/demo.iso");
+  const bootReq = expectMsg(decodeBridgeMessage(ws.sent[ws.sent.length - 1]!), BridgeMsgType.ControlReq);
+  assert.equal(bootReq.payload.op, "load_system");
+  assert.deepEqual(bootReq.payload.params, {
+    system: "psp",
+    path: "psp/demo.iso",
+    relPath: "psp/demo.iso",
+  });
+  ws.simulateServerBytes(encodeControlResp({ reqId: bootReq.payload.reqId, ok: true, result: {} }));
+  const bootDesc = await bootPromise;
+  assert.equal(bootDesc.slug, "psp");
+
   const savePromise = bridge.saveState();
   const saveReq = expectMsg(decodeBridgeMessage(ws.sent[ws.sent.length - 1]!), BridgeMsgType.ControlReq);
   assert.equal(saveReq.payload.op, "save_state");
@@ -363,11 +380,18 @@ test("LocalBridgeCore executes Hello/AuthOk handshake, InputPacket->Video/Audio/
     encodeControlResp({
       reqId: saveReq.payload.reqId,
       ok: true,
-      result: { dataBase64: encodeBase64(wmltBytes) },
+      result: { wmltBase64: encodeBase64(wmltBytes) },
     }),
   );
   const saved = await savePromise;
   assert.deepEqual(Array.from(saved), Array.from(wmltBytes));
+
+  // 7. Post-handshake BridgeMsgType.Error decrements inFlightFrames so isBusy never wedges
+  assert.equal(bridge.isBusy, false);
+  bridge.step(2, 0, false, packed);
+  assert.equal(bridge.isBusy, true);
+  ws.simulateServerBytes(encodeError({ code: "EXEC_ERROR", message: "No machine loaded" }));
+  assert.equal(bridge.isBusy, false);
 
   const modePromise = bridge.setVideoMode("force-lossless");
   const modeReq = expectMsg(decodeBridgeMessage(ws.sent[ws.sent.length - 1]!), BridgeMsgType.ControlReq);
@@ -425,12 +449,13 @@ test("LocalBridgeCore handles Dual Media drag-and-drop: inline (<=64 MiB) and >6
       };
     },
   };
-  const inlineP = bridge.mountDragFile(0, smallFile);
+  const inlineP = bridge.mountDragFile(0, smallFile, "nes");
   await new Promise((r) => setTimeout(r, 0));
   const inlineReq = expectMsg(decodeBridgeMessage(ws.sent[ws.sent.length - 1]!), BridgeMsgType.ControlReq);
   assert.equal(inlineReq.payload.op, "mount_drag_media");
   assert.equal(inlineReq.payload.params?.mode, "inline");
   assert.equal(inlineReq.payload.params?.fileName, "homebrew.nes");
+  assert.equal(inlineReq.payload.params?.system, "nes");
   assert.deepEqual(
     Array.from(decodeBase64(String(inlineReq.payload.params?.dataBase64))),
     Array.from(smallPayload),
@@ -461,7 +486,7 @@ test("LocalBridgeCore handles Dual Media drag-and-drop: inline (<=64 MiB) and >6
     },
   };
 
-  const remoteP = bridge.mountDragFile(0, hugeVirtualFile);
+  const remoteP = bridge.mountDragFile(0, hugeVirtualFile, "psp");
   await new Promise((r) => setTimeout(r, 0));
   const remoteReq = expectMsg(decodeBridgeMessage(ws.sent[ws.sent.length - 1]!), BridgeMsgType.ControlReq);
   assert.equal(remoteReq.payload.op, "mount_drag_media");
@@ -470,6 +495,7 @@ test("LocalBridgeCore handles Dual Media drag-and-drop: inline (<=64 MiB) and >6
     slotId: 0,
     fileName: "huge-disc.iso",
     sizeBytes: virtualDiscSize,
+    system: "psp",
   });
   ws.simulateServerBytes(encodeControlResp({ reqId: remoteReq.payload.reqId, ok: true }));
   assert.equal(await remoteP, "remote-chunks");
@@ -640,4 +666,6 @@ test("UI components and AppShell wire Local Native Bridge panel, badges, HUD tel
   assert.ok(shellSrc.includes("new WasmHybridCore(this.workerClient)"));
   assert.ok(shellSrc.includes("new LocalBridgeCore("));
   assert.ok(shellSrc.includes("wmul-bridge-panel"));
+  assert.ok(shellSrc.includes("!this.bridgeSystemLoaded"));
+  assert.ok(shellSrc.includes("mountDragFile(targetSlot, file, this.systemSlug)"));
 });
