@@ -34,13 +34,14 @@ use wasmulator_core_api::{GpuCommandBuffer, ShaderPipelineId};
 
 pub use disasm::{disassemble_rdp, disassemble_rsp, COP0_NAMES, GPR_NAMES};
 pub use emitter::{
-    clamp_internal_scale, compute_header_flags, pipeline_flags, tex_flags, tex_upload_flags,
-    vi_ctrl_bits, CachedTexture, N64ComputeLleHeader, N64RdpVertex, N64UniformSlot0,
-    N64VideoConfig, RdpDrawBatch, RdpFrame, TextureCache, VirtualRttSlot, VirtualRttTracker,
-    Wgp1Emitter, CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK, INDEX_FORMAT_U16, INDEX_FORMAT_U32,
-    MAX_FRAME_BATCHES, MAX_FRAME_INDICES, MAX_FRAME_VERTICES, MAX_VIRTUAL_RTTS,
-    N64_COMPUTE_LLE_HEADER_BYTES, N64_COMPUTE_LLE_MAGIC, N64_COMPUTE_LLE_UNIFORM_SLOT,
-    N64_COMPUTE_TMEM_UNIFORM_SLOT, N64_RDP_PIPELINE_RAW, SHADER_N64_RDP_UNIFORM_SLOT0_BYTES,
+    clamp_internal_scale, compute_header_flags, encode_tmem_select_nop, pipeline_flags, tex_flags,
+    tex_upload_flags, vi_ctrl_bits, CachedTexture, N64ComputeLleHeader, N64RdpVertex,
+    N64UniformSlot0, N64VideoConfig, RdpDrawBatch, RdpFrame, TextureCache, VirtualRttSlot,
+    VirtualRttTracker, Wgp1Emitter, CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK, INDEX_FORMAT_U16,
+    INDEX_FORMAT_U32, MAX_FRAME_BATCHES, MAX_FRAME_INDICES, MAX_FRAME_VERTICES,
+    MAX_TMEM_SNAPSHOTS, MAX_VIRTUAL_RTTS, N64_COMPUTE_LLE_HEADER_BYTES, N64_COMPUTE_LLE_MAGIC,
+    N64_COMPUTE_LLE_UNIFORM_SLOT, N64_COMPUTE_TMEM_UNIFORM_SLOT, N64_RDP_PIPELINE_RAW,
+    N64_TMEM_SELECT_NOP_HI_TAG, N64_TMEM_SELECT_NOP_LO_MAGIC, SHADER_N64_RDP_UNIFORM_SLOT0_BYTES,
     SHADER_N64_RDP_VERTEX_STRIDE, TEX_FORMAT_RGBA8888, TOPOLOGY_TRIANGLE_LIST,
 };
 pub use memory::{xxhash64, FlatRdram, RcpMemory, N64_RDRAM_4MB, N64_RDRAM_8MB, RDRAM_ADDR_MASK};
@@ -117,6 +118,8 @@ impl Rcp {
         self.tex_cache = TextureCache::new();
         self.emitter = Wgp1Emitter::new();
         self.rdp.tmem_dirty = true;
+        self.rdp.tmem_snapshots.clear();
+        self.rdp.tmem_snapshot_hashes.clear();
     }
 
     /// Selects RSP execution mode (`RspMode::Lle` default, or `RspMode::Hle`).
@@ -210,7 +213,8 @@ impl Rcp {
 
     /// Steps the RSP up to `max_cycles` in LLE mode (no-op if halted).
     pub fn step_rsp<M: RcpMemory>(&mut self, mem: &mut M, max_cycles: u32) -> u32 {
-        self.rsp.run_lle(&mut self.rdp, mem, max_cycles)
+        self.rsp
+            .run_lle_with_frame(&mut self.rdp, mem, max_cycles, Some(&mut self.frame))
     }
 
     /// Explicitly runs an HLE RSP task (with optional explicit [`MicrocodeFamily`] override).

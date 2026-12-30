@@ -277,60 +277,61 @@ pub fn evaluate_combiner(
     ];
     let prim_lod = rdp.colors.prim_lod_frac as i32;
     let lod = lod_frac as i32;
-    let noise = if rdp.combine.sub_a_rgb0() == 7 || rdp.combine.sub_a_rgb1() == 7 {
-        rdp.next_noise() as i32
-    } else {
-        0
-    };
-
     let c = rdp.combine;
     let key_c = rdp.key.center;
     let key_s = rdp.key.scale;
     let k4 = rdp.convert.k4;
     let k5 = rdp.convert.k5;
+    let two_cycle = rdp.other_modes.cycle_type() == CycleType::TwoCycle;
+    let need_noise = if two_cycle {
+        c.sub_a_rgb0() == 7 || c.sub_a_rgb1() == 7
+    } else {
+        c.sub_a_rgb1() == 7
+    };
+    let noise = if need_noise {
+        rdp.next_noise() as i32
+    } else {
+        0
+    };
 
-    // Cycle 0
-    let zero_comb = [0i32; 4];
-    let a0 = cc_rgb_a(c.sub_a_rgb0(), zero_comb, t0, t1, pr, sh, en, noise);
-    let b0 = cc_rgb_b(c.sub_b_rgb0(), zero_comb, t0, t1, pr, sh, en, key_c, k4);
-    let m0 = cc_rgb_c(
-        c.mul_rgb0(),
-        zero_comb,
-        t0,
-        t1,
-        pr,
-        sh,
-        en,
-        key_s,
-        lod,
-        prim_lod,
-        k5,
-    );
-    let d0 = cc_rgb_d(c.add_rgb0(), zero_comb, t0, t1, pr, sh, en);
+    // On real N64 hardware, `CycleType::TwoCycle` evaluates Cycle 0 -> Cycle 1, whereas
+    // `CycleType::OneCycle` evaluates Cycle 1 directly (with `COMBINED` = 0).
+    let comb = if two_cycle {
+        let zero_comb = [0i32; 4];
+        let a0 = cc_rgb_a(c.sub_a_rgb0(), zero_comb, t0, t1, pr, sh, en, noise);
+        let b0 = cc_rgb_b(c.sub_b_rgb0(), zero_comb, t0, t1, pr, sh, en, key_c, k4);
+        let m0 = cc_rgb_c(
+            c.mul_rgb0(),
+            zero_comb,
+            t0,
+            t1,
+            pr,
+            sh,
+            en,
+            key_s,
+            lod,
+            prim_lod,
+            k5,
+        );
+        let d0 = cc_rgb_d(c.add_rgb0(), zero_comb, t0, t1, pr, sh, en);
 
-    let aa0 = cc_alpha_abd(c.sub_a_a0(), 0, t0[3], t1[3], pr[3], sh[3], en[3]);
-    let ba0 = cc_alpha_abd(c.sub_b_a0(), 0, t0[3], t1[3], pr[3], sh[3], en[3]);
-    let ma0 = cc_alpha_c(c.mul_a0(), lod, t0[3], t1[3], pr[3], sh[3], en[3], prim_lod);
-    let da0 = cc_alpha_abd(c.add_a0(), 0, t0[3], t1[3], pr[3], sh[3], en[3]);
+        let aa0 = cc_alpha_abd(c.sub_a_a0(), 0, t0[3], t1[3], pr[3], sh[3], en[3]);
+        let ba0 = cc_alpha_abd(c.sub_b_a0(), 0, t0[3], t1[3], pr[3], sh[3], en[3]);
+        let ma0 = cc_alpha_c(c.mul_a0(), lod, t0[3], t1[3], pr[3], sh[3], en[3], prim_lod);
+        let da0 = cc_alpha_abd(c.add_a0(), 0, t0[3], t1[3], pr[3], sh[3], en[3]);
 
-    let mut comb = [0i32; 4];
-    for ch in 0..3 {
-        let v = (((a0[ch] - b0[ch]) * m0[ch] + 128) / 255) + d0[ch];
-        comb[ch] = v.clamp(0, 255);
-    }
-    comb[3] = ((((aa0 - ba0) * ma0 + 128) / 255) + da0).clamp(0, 255);
+        let mut c0 = [0i32; 4];
+        for ch in 0..3 {
+            let v = (((a0[ch] - b0[ch]) * m0[ch] + 128) / 255) + d0[ch];
+            c0[ch] = v.clamp(0, 255);
+        }
+        c0[3] = ((((aa0 - ba0) * ma0 + 128) / 255) + da0).clamp(0, 255);
+        c0
+    } else {
+        [0i32; 4]
+    };
 
-    if rdp.other_modes.cycle_type() != CycleType::TwoCycle {
-        return [
-            comb[0] as u8,
-            comb[1] as u8,
-            comb[2] as u8,
-            comb[3] as u8,
-        ];
-    }
-
-    // Cycle 1 (note: on real N64 hardware, tex0/tex1 swap roles in cycle 1 — we pass tex1 as t0, tex0 as t1
-    // only when tex1 differs; for standard 2-cycle combiner patterns `Combined` feeds from Cycle 0).
+    // Cycle 1 (evaluated in both 1-Cycle and 2-Cycle modes).
     let a1 = cc_rgb_a(c.sub_a_rgb1(), comb, t0, t1, pr, sh, en, noise);
     let b1 = cc_rgb_b(c.sub_b_rgb1(), comb, t0, t1, pr, sh, en, key_c, k4);
     let m1 = cc_rgb_c(
@@ -469,6 +470,56 @@ fn write_fb_pixel<M: RcpMemory>(rdp: &mut Rdp, mem: &mut M, x: i32, y: i32, rgba
     rdp.pixels_written = rdp.pixels_written.wrapping_add(1);
 }
 
+/// Writes one `CycleType::Fill` pixel directly into RDRAM `ColorImage` using `rdp.colors.fill_color`
+/// (even/odd `x & 1` 16-bit halfword selection for `Bpp16`, matching real N64 hardware).
+#[inline]
+fn write_fill_pixel<M: RcpMemory>(rdp: &mut Rdp, mem: &mut M, x: i32, y: i32) {
+    let fb_w = rdp.color_image.width as usize;
+    let base = rdp.color_image.dram_addr;
+    let fc = rdp.colors.fill_color;
+    let idx = (y as usize) * fb_w + (x as usize);
+    match rdp.color_image.size {
+        ImageSize::Bpp16 => {
+            let word = if (x & 1) == 0 {
+                (fc >> 16) as u16
+            } else {
+                fc as u16
+            };
+            mem.write_u16_be(base.wrapping_add((idx * 2) as u32), word);
+        }
+        ImageSize::Bpp32 => {
+            mem.write_u32_be(base.wrapping_add((idx * 4) as u32), fc);
+        }
+        ImageSize::Bpp8 => {
+            let shift = 24 - ((x & 3) * 8);
+            mem.write_u8(base.wrapping_add(idx as u32), (fc >> shift) as u8);
+        }
+        ImageSize::Bpp4 => {}
+    }
+    rdp.pixels_written = rdp.pixels_written.wrapping_add(1);
+}
+
+/// Selects blender Operand `P` (`m1a`) when `force_blend == 0`.
+#[inline(always)]
+const fn blender_operand_p(
+    p_sel: u8,
+    input_rgb: [i32; 3],
+    mem_rgb: [i32; 3],
+    blend_col: [u8; 4],
+    fog_col: [u8; 4],
+) -> [i32; 3] {
+    match p_sel & 3 {
+        0 => input_rgb,
+        1 => mem_rgb,
+        2 => [
+            blend_col[0] as i32,
+            blend_col[1] as i32,
+            blend_col[2] as i32,
+        ],
+        _ => [fog_col[0] as i32, fog_col[1] as i32, fog_col[2] as i32],
+    }
+}
+
 /// Full per-pixel pipeline (Z-test, CC, alpha-compare, dither, 1/2-cycle blender, Z-write, FB-write).
 #[allow(clippy::too_many_arguments)]
 fn shade_and_write_pixel<M: RcpMemory>(
@@ -511,8 +562,9 @@ fn shade_and_write_pixel<M: RcpMemory>(
         }
     }
 
-    // 2. Color Combiner (1-cycle or 2-cycle)
-    let cc = evaluate_combiner(rdp, tex0, tex1, shade, 0);
+    // 2. Color Combiner (1-cycle or 2-cycle; `LOD_FRACTION` defaults to 0xFF when `!tex_lod_en`)
+    let lod_frac = if om.tex_lod_en() { 0 } else { 0xFF };
+    let cc = evaluate_combiner(rdp, tex0, tex1, shade, lod_frac);
 
     // 3. Alpha Compare
     if om.alpha_compare_en() {
@@ -547,7 +599,10 @@ fn shade_and_write_pixel<M: RcpMemory>(
     }
 
     // 6. Blender (1-cycle or 2-cycle)
-    let mem_px = if om.force_blend() || om.image_read_en() || om.cycle_type() == CycleType::TwoCycle
+    let mem_px = if om.force_blend()
+        || om.image_read_en()
+        || om.cycle_type() == CycleType::TwoCycle
+        || (om.blend_m1a_0() & 3) == 1
     {
         read_fb_pixel(rdp, mem, x, y)
     } else {
@@ -571,7 +626,7 @@ fn shade_and_write_pixel<M: RcpMemory>(
                 rdp.colors.fog_color,
                 shade[3] as i32,
             );
-            if om.force_blend() || om.image_read_en() {
+            if om.force_blend() {
                 blend_cycle(
                     om.blend_m1a_1(),
                     om.blend_m1b_1(),
@@ -586,7 +641,13 @@ fn shade_and_write_pixel<M: RcpMemory>(
                     shade[3] as i32,
                 )
             } else {
-                c0
+                blender_operand_p(
+                    om.blend_m1a_1(),
+                    c0,
+                    mem_rgb,
+                    rdp.colors.blend_color,
+                    rdp.colors.fog_color,
+                )
             }
         }
         CycleType::OneCycle => {
@@ -605,7 +666,13 @@ fn shade_and_write_pixel<M: RcpMemory>(
                     shade[3] as i32,
                 )
             } else {
-                rgb
+                blender_operand_p(
+                    om.blend_m1a_0(),
+                    rgb,
+                    mem_rgb,
+                    rdp.colors.blend_color,
+                    rdp.colors.fog_color,
+                )
             }
         }
         _ => rgb,
@@ -657,29 +724,9 @@ pub fn rasterize_fill_rect<M: RcpMemory>(rdp: &mut Rdp, w0: u64, mem: &mut M) {
     }
 
     if cycle == CycleType::Fill {
-        let fb_w = rdp.color_image.width as usize;
-        let base = rdp.color_image.dram_addr;
-        let fc = rdp.colors.fill_color;
-        let fc_hi16 = (fc >> 16) as u16;
-        let fc_lo16 = fc as u16;
         for y in min_y..max_y {
             for x in min_x..max_x {
-                let idx = (y as usize) * fb_w + (x as usize);
-                match rdp.color_image.size {
-                    ImageSize::Bpp16 => {
-                        let word = if (x & 1) == 0 { fc_hi16 } else { fc_lo16 };
-                        mem.write_u16_be(base.wrapping_add((idx * 2) as u32), word);
-                    }
-                    ImageSize::Bpp32 => {
-                        mem.write_u32_be(base.wrapping_add((idx * 4) as u32), fc);
-                    }
-                    ImageSize::Bpp8 => {
-                        let shift = 24 - ((x & 3) * 8);
-                        mem.write_u8(base.wrapping_add(idx as u32), (fc >> shift) as u8);
-                    }
-                    ImageSize::Bpp4 => {}
-                }
-                rdp.pixels_written = rdp.pixels_written.wrapping_add(1);
+                write_fill_pixel(rdp, mem, x, y);
             }
         }
     } else {
@@ -772,22 +819,7 @@ pub fn rasterize_texture_rect<M: RcpMemory>(
                 }
                 write_fb_pixel(rdp, mem, x, y, tex0);
             } else if cycle == CycleType::Fill {
-                let fb_w = rdp.color_image.width as usize;
-                let idx = (y as usize) * fb_w + (x as usize);
-                let fc = rdp.colors.fill_color;
-                if rdp.color_image.size == ImageSize::Bpp16 {
-                    let word = if (x & 1) == 0 { (fc >> 16) as u16 } else { fc as u16 };
-                    mem.write_u16_be(
-                        rdp.color_image.dram_addr.wrapping_add((idx * 2) as u32),
-                        word,
-                    );
-                } else if rdp.color_image.size == ImageSize::Bpp32 {
-                    mem.write_u32_be(
-                        rdp.color_image.dram_addr.wrapping_add((idx * 4) as u32),
-                        fc,
-                    );
-                }
-                rdp.pixels_written = rdp.pixels_written.wrapping_add(1);
+                write_fill_pixel(rdp, mem, x, y);
             } else {
                 let tex1 = if cycle == CycleType::TwoCycle {
                     rdp
@@ -944,13 +976,15 @@ pub fn rasterize_triangle<M: RcpMemory>(rdp: &mut Rdp, words: &[u64], mem: &mut 
         return;
     }
 
+    let cycle = rdp.other_modes.cycle_type();
+    let is_fill = cycle == CycleType::Fill;
     let tile0 = rdp.tiles[tile_idx];
     let tile1 = rdp.tiles[(tile_idx + 1) & 7];
     let bilinear = rdp.other_modes.bilinear();
     let persp = rdp.other_modes.persp_tex_en();
     let tlut_en = rdp.other_modes.tlut_en();
     let tlut_ia16 = rdp.other_modes.tlut_ia16();
-    let two_cycle = rdp.other_modes.cycle_type() == CycleType::TwoCycle;
+    let two_cycle = cycle == CycleType::TwoCycle;
     let conv = rdp.convert;
 
     // Advance initial edge attributes if y_start < sc_min_y.
@@ -990,54 +1024,60 @@ pub fn rasterize_triangle<M: RcpMemory>(rdp: &mut Rdp, words: &[u64], mem: &mut 
         let x0 = span_l.max(sc_min_x);
         let x1 = span_r.min(sc_max_x - 1);
         if x0 <= x1 {
-            for x in x0..=x1 {
-                let dx = (x - xh_px) as i64;
-                let sh_px = if has_shade {
-                    [
-                        ((r_edge + dx * drdx) >> 16).clamp(0, 255) as u8,
-                        ((g_edge + dx * dgdx) >> 16).clamp(0, 255) as u8,
-                        ((b_edge + dx * dbdx) >> 16).clamp(0, 255) as u8,
-                        ((a_edge + dx * dadx) >> 16).clamp(0, 255) as u8,
-                    ]
-                } else {
-                    [255, 255, 255, 255]
-                };
-
-                let (tex0, tex1) = if has_tex {
-                    let s_cur = s_edge + dx * dsdx;
-                    let t_cur = t_edge + dx * dtdx;
-                    let w_cur = w_edge + dx * dwdx;
-                    let (s_fix, t_fix) = if persp && w_cur != 0 {
-                        // Perspective division: (s / w) in s10.5 (both s and w are s15.16, target is s10.5).
-                        let wf = w_cur as f64;
-                        let sf = ((s_cur as f64 / wf) * 32.0) as i32;
-                        let tf = ((t_cur as f64 / wf) * 32.0) as i32;
-                        (sf, tf)
+            if is_fill {
+                for x in x0..=x1 {
+                    write_fill_pixel(rdp, mem, x, y);
+                }
+            } else {
+                for x in x0..=x1 {
+                    let dx = (x - xh_px) as i64;
+                    let sh_px = if has_shade {
+                        [
+                            ((r_edge + dx * drdx) >> 16).clamp(0, 255) as u8,
+                            ((g_edge + dx * dgdx) >> 16).clamp(0, 255) as u8,
+                            ((b_edge + dx * dbdx) >> 16).clamp(0, 255) as u8,
+                            ((a_edge + dx * dadx) >> 16).clamp(0, 255) as u8,
+                        ]
                     } else {
-                        ((s_cur >> 16) as i32, (t_cur >> 16) as i32)
+                        [255, 255, 255, 255]
                     };
-                    let c0 = rdp.tmem.sample_tile(
-                        &tile0, s_fix, t_fix, bilinear, tlut_en, tlut_ia16, &conv,
-                    );
-                    let c1 = if two_cycle {
-                        rdp.tmem.sample_tile(
-                            &tile1, s_fix, t_fix, bilinear, tlut_en, tlut_ia16, &conv,
-                        )
+
+                    let (tex0, tex1) = if has_tex {
+                        let s_cur = s_edge + dx * dsdx;
+                        let t_cur = t_edge + dx * dtdx;
+                        let w_cur = w_edge + dx * dwdx;
+                        let (s_fix, t_fix) = if persp && w_cur != 0 {
+                            // Perspective division: (s / w) in s10.5 (both s and w are s15.16, target is s10.5).
+                            let wf = w_cur as f64;
+                            let sf = ((s_cur as f64 / wf) * 32.0) as i32;
+                            let tf = ((t_cur as f64 / wf) * 32.0) as i32;
+                            (sf, tf)
+                        } else {
+                            ((s_cur >> 16) as i32, (t_cur >> 16) as i32)
+                        };
+                        let c0 = rdp.tmem.sample_tile(
+                            &tile0, s_fix, t_fix, bilinear, tlut_en, tlut_ia16, &conv,
+                        );
+                        let c1 = if two_cycle {
+                            rdp.tmem.sample_tile(
+                                &tile1, s_fix, t_fix, bilinear, tlut_en, tlut_ia16, &conv,
+                            )
+                        } else {
+                            c0
+                        };
+                        (c0, c1)
                     } else {
-                        c0
+                        ([255, 255, 255, 255], [255, 255, 255, 255])
                     };
-                    (c0, c1)
-                } else {
-                    ([255, 255, 255, 255], [255, 255, 255, 255])
-                };
 
-                let z18 = if has_z {
-                    ((z_edge + dx * dzdx) >> 13).clamp(0, 0x3_FFFF) as u32
-                } else {
-                    0
-                };
+                    let z18 = if has_z {
+                        ((z_edge + dx * dzdx) >> 13).clamp(0, 0x3_FFFF) as u32
+                    } else {
+                        0
+                    };
 
-                shade_and_write_pixel(rdp, mem, x, y, tex0, tex1, sh_px, z18, 0);
+                    shade_and_write_pixel(rdp, mem, x, y, tex0, tex1, sh_px, z18, 0);
+                }
             }
         }
 
