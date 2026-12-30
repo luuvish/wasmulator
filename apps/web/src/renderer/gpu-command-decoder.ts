@@ -3648,13 +3648,16 @@ export function decodeN64TmemTexel(
     (px & 1) !== 0 ? 1 : 0,
   ];
   const rowBytes = Math.max(8, (lineWords | 0) * 8);
-  const base = ((tmemWordAddr | 0) * 8 + Math.max(0, t | 0) * rowBytes) & 4095;
+  const ti = Math.max(0, t | 0);
+  const base = ((tmemWordAddr | 0) * 8 + ti * rowBytes) & 4095;
   const si = Math.max(0, s | 0);
+  // N64 TMEM hardware swaps 32-bit word pairs (^ 4) on odd scanlines (non-TLUT reads).
+  const oddXor = (ti & 1) !== 0 ? 4 : 0;
 
   if (format === 0) {
-    if (size === 2) return decodeRgba16(readU16Be(base + si * 2));
+    if (size === 2) return decodeRgba16(readU16Be((base + si * 2) ^ oddXor));
     if (size === 3) {
-      const addrLo = (base + si * 2) & 2047;
+      const addrLo = ((base + si * 2) ^ oddXor) & 2047;
       const rg = readU16Be(addrLo);
       const ba = readU16Be(addrLo + 2048);
       return [((rg >>> 8) & 255) / 255, (rg & 255) / 255, ((ba >>> 8) & 255) / 255, (ba & 255) / 255];
@@ -3662,11 +3665,11 @@ export function decodeN64TmemTexel(
   } else if (format === 2) {
     let ciIdx: number;
     if (size === 0) {
-      const b = readU8(base + (si >>> 1));
+      const b = readU8((base + (si >>> 1)) ^ oddXor);
       const nib = (si & 1) !== 0 ? b & 15 : (b >>> 4) & 15;
       ciIdx = ((palette & 15) << 4) | nib;
     } else {
-      ciIdx = readU8(base + si);
+      ciIdx = readU8((base + si) ^ oddXor);
     }
     const tlutVal = readU16Be(2048 + (ciIdx & 255) * 8);
     if (tlutIa) {
@@ -3676,27 +3679,27 @@ export function decodeN64TmemTexel(
     return decodeRgba16(tlutVal);
   } else if (format === 3) {
     if (size === 0) {
-      const b = readU8(base + (si >>> 1));
+      const b = readU8((base + (si >>> 1)) ^ oddXor);
       const nib = (si & 1) !== 0 ? b & 15 : (b >>> 4) & 15;
       const iF = ((nib >>> 1) & 7) / 7;
       return [iF, iF, iF, (nib & 1) !== 0 ? 1 : 0];
     }
     if (size === 1) {
-      const b = readU8(base + si);
+      const b = readU8((base + si) ^ oddXor);
       const iF = ((b >>> 4) & 15) / 15;
       return [iF, iF, iF, (b & 15) / 15];
     }
-    const w = readU16Be(base + si * 2);
+    const w = readU16Be((base + si * 2) ^ oddXor);
     const iF = ((w >>> 8) & 255) / 255;
     return [iF, iF, iF, (w & 255) / 255];
   } else if (format === 4) {
     if (size === 0) {
-      const b = readU8(base + (si >>> 1));
+      const b = readU8((base + (si >>> 1)) ^ oddXor);
       const nib = (si & 1) !== 0 ? b & 15 : (b >>> 4) & 15;
       const iF = nib / 15;
       return [iF, iF, iF, iF];
     }
-    const iF = readU8(base + si) / 255;
+    const iF = readU8((base + si) ^ oddXor) / 255;
     return [iF, iF, iF, iF];
   }
   return [1, 1, 1, 1];

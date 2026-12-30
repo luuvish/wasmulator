@@ -412,6 +412,39 @@ test("TMEM texel decoder covers RGBA16, RGBA32, CI4/CI8 + upper-TMEM TLUT, IA4/I
   // I8 (fmt=4, size=1): 0x7E
   tmem[64] = 0x7e;
   assert.deepEqual(toU8(decodeN64TmemTexel(tmem, 4, 1, 8, 1, 0, 0, 0)), [0x7e, 0x7e, 0x7e, 0x7e]);
+
+  // Multi-row odd-scanline (t = 1) 32-bit word-pair swap (^ 4) matching n64-rcp/src/rdp/tmem.rs:
+  // Row 0 at word 16 (byte 128), row 1 at word 17 (byte 136); s=0 on odd row reads byte (136 ^ 4) = 140
+  // and s=2 (offset +4) on odd row reads byte (140 ^ 4) = 136.
+  tmem[128] = 0xf8;
+  tmem[129] = 0x01; // even row s=0 -> red
+  tmem[136] = 0x00;
+  tmem[137] = 0x3f; // odd row stored at bytes 136..137 -> sampled at s=2 (blue)
+  tmem[140] = 0x07;
+  tmem[141] = 0xc1; // odd row stored at bytes 140..141 -> sampled at s=0 (green)
+  assert.deepEqual(toU8(decodeN64TmemTexel(tmem, 0, 2, 16, 1, 0, 0, 0)), [255, 0, 0, 255]);
+  assert.deepEqual(toU8(decodeN64TmemTexel(tmem, 0, 2, 16, 1, 0, 0, 1)), [0, 255, 0, 255]);
+  assert.deepEqual(toU8(decodeN64TmemTexel(tmem, 0, 2, 16, 1, 0, 2, 1)), [0, 0, 255, 255]);
+
+  // Odd-row RGBA32 splits RG (lower bank ^ 4) and BA (upper bank ^ 4)
+  tmem[152 + 4] = 0x22;
+  tmem[153 + 4] = 0x44;
+  tmem[0x800 + 152 + 4] = 0x66;
+  tmem[0x800 + 153 + 4] = 0x88;
+  assert.deepEqual(
+    toU8(decodeN64TmemTexel(tmem, 0, 3, 18, 1, 0, 0, 1)),
+    [0x22, 0x44, 0x66, 0x88],
+  );
+
+  // Odd-row CI8 swaps index lookup (^ 4) while upper-TMEM TLUT stays unswapped
+  tmem[168 + 4] = 3; // row 1 of word 20 (byte 160 + 8 = 168), ^ 4 -> byte 172 -> TLUT index 3 (green)
+  assert.deepEqual(toU8(decodeN64TmemTexel(tmem, 2, 1, 20, 1, 0, 0, 1, false)), [0, 255, 0, 255]);
+
+  // Odd-row IA8 & I8 swap (^ 4)
+  tmem[184 + 4] = 0xcf; // row 1 of word 22 (byte 176 + 8 = 184) ^ 4 -> byte 188
+  assert.deepEqual(toU8(decodeN64TmemTexel(tmem, 3, 1, 22, 1, 0, 0, 1)), [0xcc, 0xcc, 0xcc, 0xff]);
+  tmem[200 + 4] = 0x5a; // row 1 of word 24 (byte 192 + 8 = 200) ^ 4 -> byte 204
+  assert.deepEqual(toU8(decodeN64TmemTexel(tmem, 4, 1, 24, 1, 0, 0, 1)), [0x5a, 0x5a, 0x5a, 0x5a]);
 });
 
 test("N64 RDP WGSL & GLSL shader files stay byte-exact with n64-rdp-shaders.ts and pass structural validation", () => {
@@ -433,6 +466,8 @@ test("N64 RDP WGSL & GLSL shader files stay byte-exact with n64-rdp-shaders.ts a
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("@compute @workgroup_size(8, 8, 1)"));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("0x31504452u")); // "RDP1" magic
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("fn sample_tmem_tile("));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("let odd_xor = select(0u, 4u, (ti & 1u) != 0u);"));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("z_val * 8.0"));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("fn eval_combiner_2cycle("));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("fn eval_blender_cycle("));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("rdram_color"));

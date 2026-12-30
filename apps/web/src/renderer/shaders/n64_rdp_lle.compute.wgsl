@@ -131,15 +131,17 @@ fn sample_tmem_tile(tile: RdpTile, s_in: f32, t_in: f32, tlut_ia: bool) -> vec4<
 
   let row_bytes = max(8u, tile.line * 8u);
   let base = (tile.tmem_addr * 8u) + ti * row_bytes;
+  // N64 TMEM hardware swaps 32-bit word pairs (^ 4) on odd scanlines (non-TLUT reads).
+  let odd_xor = select(0u, 4u, (ti & 1u) != 0u);
 
   // Format: 0=RGBA, 1=YUV, 2=CI, 3=IA, 4=I
   // Size:   0=4b, 1=8b, 2=16b, 3=32b
   if (tile.fmt == 0u) {
     if (tile.size == 2u) {
-      return decode_rgba16(tmem_read_u16_be(base + si * 2u));
+      return decode_rgba16(tmem_read_u16_be((base + si * 2u) ^ odd_xor));
     } else if (tile.size == 3u) {
       // RGBA32 splits RG in lower 2 KiB and BA in upper 2 KiB, or linear 4B/texel
-      let addr_lo = (base + si * 2u) & 2047u;
+      let addr_lo = ((base + si * 2u) ^ odd_xor) & 2047u;
       let rg = tmem_read_u16_be(addr_lo);
       let ba = tmem_read_u16_be(addr_lo + 2048u);
       return vec4<f32>(
@@ -150,14 +152,14 @@ fn sample_tmem_tile(tile: RdpTile, s_in: f32, t_in: f32, tlut_ia: bool) -> vec4<
       );
     }
   } else if (tile.fmt == 2u) {
-    // CI4 / CI8 + upper-TMEM TLUT lookup (0x800 + idx * 8)
+    // CI4 / CI8 + upper-TMEM TLUT lookup (0x800 + idx * 8; TLUT bank stays unswapped)
     var ci_idx = 0u;
     if (tile.size == 0u) {
-      let b = tmem_read_u8(base + (si >> 1u));
+      let b = tmem_read_u8((base + (si >> 1u)) ^ odd_xor);
       let nib = select((b >> 4u) & 15u, b & 15u, (si & 1u) != 0u);
       ci_idx = ((tile.palette & 15u) << 4u) | nib;
     } else {
-      ci_idx = tmem_read_u8(base + si);
+      ci_idx = tmem_read_u8((base + si) ^ odd_xor);
     }
     let tlut_val = tmem_read_u16_be(2048u + (ci_idx & 255u) * 8u);
     if (tlut_ia) {
@@ -169,18 +171,18 @@ fn sample_tmem_tile(tile: RdpTile, s_in: f32, t_in: f32, tlut_ia: bool) -> vec4<
   } else if (tile.fmt == 3u) {
     // IA4 / IA8 / IA16
     if (tile.size == 0u) {
-      let b = tmem_read_u8(base + (si >> 1u));
+      let b = tmem_read_u8((base + (si >> 1u)) ^ odd_xor);
       let nib = select((b >> 4u) & 15u, b & 15u, (si & 1u) != 0u);
       let i_f = f32((nib >> 1u) & 7u) / 7.0;
       let a_f = select(0.0, 1.0, (nib & 1u) != 0u);
       return vec4<f32>(i_f, i_f, i_f, a_f);
     } else if (tile.size == 1u) {
-      let b = tmem_read_u8(base + si);
+      let b = tmem_read_u8((base + si) ^ odd_xor);
       let i_f = f32((b >> 4u) & 15u) / 15.0;
       let a_f = f32(b & 15u) / 15.0;
       return vec4<f32>(i_f, i_f, i_f, a_f);
     } else {
-      let w = tmem_read_u16_be(base + si * 2u);
+      let w = tmem_read_u16_be((base + si * 2u) ^ odd_xor);
       let i_f = f32((w >> 8u) & 255u) / 255.0;
       let a_f = f32(w & 255u) / 255.0;
       return vec4<f32>(i_f, i_f, i_f, a_f);
@@ -188,12 +190,12 @@ fn sample_tmem_tile(tile: RdpTile, s_in: f32, t_in: f32, tlut_ia: bool) -> vec4<
   } else if (tile.fmt == 4u) {
     // I4 / I8
     if (tile.size == 0u) {
-      let b = tmem_read_u8(base + (si >> 1u));
+      let b = tmem_read_u8((base + (si >> 1u)) ^ odd_xor);
       let nib = select((b >> 4u) & 15u, b & 15u, (si & 1u) != 0u);
       let i_f = f32(nib) / 15.0;
       return vec4<f32>(i_f, i_f, i_f, i_f);
     } else {
-      let i_f = f32(tmem_read_u8(base + si)) / 255.0;
+      let i_f = f32(tmem_read_u8((base + si) ^ odd_xor)) / 255.0;
       return vec4<f32>(i_f, i_f, i_f, i_f);
     }
   }
@@ -777,7 +779,7 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
               let z0_lo = rdp_stream[8u + cursor * 2u + 1u];
               let z1_hi = rdp_stream[8u + (cursor + 1u) * 2u];
               let z_val = (f32(bitcast<i32>(z0_hi)) + f32(bitcast<i32>(z1_hi)) * dy_top + f32(bitcast<i32>(z0_lo)) * dx_span) / 65536.0;
-              cur_z = u32(clamp(z_val * 4.0, 0.0, 262143.0));
+              cur_z = u32(clamp(z_val * 8.0, 0.0, 262143.0));
             }
 
             let z_compare_en = ((other_lo >> 4u) & 1u) != 0u;
