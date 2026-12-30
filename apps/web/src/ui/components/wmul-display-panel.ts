@@ -8,6 +8,8 @@ import {
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MD_RUNTIME_CONFIG,
   DEFAULT_MD_VIDEO_OPTIONS,
+  DEFAULT_N64_RUNTIME_CONFIG,
+  DEFAULT_N64_VIDEO_OPTIONS,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
@@ -28,6 +30,12 @@ import {
   type MdDeinterlaceMode,
   type MdRegion,
   type MdRuntimeConfig,
+  type N643dScale,
+  type N64ControllerPaks,
+  type N64RdpMode,
+  type N64Region,
+  type N64RspMode,
+  type N64RuntimeConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
   type Pc88BootMode,
@@ -86,6 +94,7 @@ export interface DisplayPanelState {
   mdConfig: MdRuntimeConfig;
   smsConfig: SmsRuntimeConfig;
   x68kConfig: X68kRuntimeConfig;
+  n64Config: N64RuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -133,6 +142,11 @@ export class WmulDisplayPanelElement extends HTMLElement {
     x68kConfig: {
       ...DEFAULT_X68K_RUNTIME_CONFIG,
       videoOptions: { ...DEFAULT_X68K_VIDEO_OPTIONS },
+    },
+    n64Config: {
+      ...DEFAULT_N64_RUNTIME_CONFIG,
+      controllerPaks: [...DEFAULT_N64_RUNTIME_CONFIG.controllerPaks] as N64ControllerPaks,
+      videoOptions: { ...DEFAULT_N64_VIDEO_OPTIONS },
     },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
@@ -199,6 +213,13 @@ export class WmulDisplayPanelElement extends HTMLElement {
             videoOptions: { ...patch.x68kConfig.videoOptions },
           }
         : this.state.x68kConfig,
+      n64Config: patch.n64Config
+        ? {
+            ...patch.n64Config,
+            controllerPaks: [...patch.n64Config.controllerPaks] as N64ControllerPaks,
+            videoOptions: { ...patch.n64Config.videoOptions },
+          }
+        : this.state.n64Config,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -246,6 +267,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <option value="8:7">8:7 (NTSC NES / SNES)</option>
             <option value="1:1">1:1 (Square Pixels)</option>
             <option value="4:3">4:3 (Classic CRT)</option>
+            <option value="16:9">16:9 (Widescreen)</option>
           </select>
         </div>
 
@@ -593,6 +615,61 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>Extended Sprite Limit (Bypass 32/Scanline Cap)</span>
           </label>
           <p class="wmul-hint">Dynamic CRTC resolutions (256×256 @ 61.46 Hz, 512×512 / 768×512 / 1024×512 @ 55.45 Hz, progressive &amp; interlaced). Defaults to 4:3 DAR with 1:1 PAR toggle above.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="n64-video-card" hidden>
+          <h4>N64 RCP / RDP (SHADER_N64_RDP · 4:3 / 16:9)</h4>
+          <div class="wmul-field">
+            <label for="wmul-n64-region">Video Region</label>
+            <select id="wmul-n64-region" class="wmul-select" data-el="n64-region">
+              <option value="auto">Auto (Cartridge Header)</option>
+              <option value="ntsc">NTSC (59.94 Hz)</option>
+              <option value="pal">PAL (50.00 Hz)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-n64-rsp-mode">RSP Execution Mode</label>
+            <select id="wmul-n64-rsp-mode" class="wmul-select" data-el="n64-rsp-mode">
+              <option value="lle">RSP LLE (Exact Microcode / VU)</option>
+              <option value="hle">RSP HLE (Fast Audio/Graphics ABI)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-n64-rdp-mode">RDP Renderer Pipeline</label>
+            <select id="wmul-n64-rdp-mode" class="wmul-select" data-el="n64-rdp-mode">
+              <option value="webgpu-lle">WebGPU Compute Parallel LLE RDP</option>
+              <option value="hle">HLE SHADER_N64_RDP (WebGPU / WebGL2 Fallback)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-n64-3d-scale">Internal Resolution Scale (1×–4×)</label>
+            <select id="wmul-n64-3d-scale" class="wmul-select" data-el="n64-3d-scale">
+              <option value="1">1× Native (320×240 – 640×480)</option>
+              <option value="2">2× HD (640×480 – 1280×960)</option>
+              <option value="3">3× (960×720 – 1920×1440)</option>
+              <option value="4">4× Ultra (1280×960 – 2560×1920)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-n64-expansion-pak">RDRAM Memory (Expansion Pak)</label>
+            <select id="wmul-n64-expansion-pak" class="wmul-select" data-el="n64-expansion-pak">
+              <option value="8mb">8 MiB (Expansion Pak Enabled)</option>
+              <option value="4mb">4 MiB (Standard Jumper Pak)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="n64-vi-aa-divot" />
+            <span>VI Anti-Aliasing &amp; Divot Filter</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="n64-vi-gamma" />
+            <span>VI Hardware Gamma Curve</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="n64-widescreen" />
+            <span>16:9 Widescreen Aspect (Off by default; 4:3 DAR native)</span>
+          </label>
+          <p class="wmul-hint">Executes 64-bit RDP command lists via WebGPU Compute Parallel LLE RDP with automatic HLE SHADER_N64_RDP fallback on WebGL2.</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -1027,6 +1104,86 @@ export class WmulDisplayPanelElement extends HTMLElement {
     bindX68kLayerCheckbox('[data-el="x68k-layer-bg"]', "bgEnabled");
     bindX68kLayerCheckbox('[data-el="x68k-extended-sprites"]', "extendedSpriteLimit");
 
+    this.querySelector<HTMLSelectElement>('[data-el="n64-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as N64Region;
+      this.state.n64Config = { ...this.state.n64Config, region };
+      this.emit("wmul:n64-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="n64-rsp-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as N64RspMode;
+      this.state.n64Config = { ...this.state.n64Config, rspMode: mode };
+      this.emit("wmul:n64-rsp-mode-change", { mode });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="n64-rdp-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as N64RdpMode;
+      this.state.n64Config = {
+        ...this.state.n64Config,
+        videoOptions: { ...this.state.n64Config.videoOptions, rdpMode: mode },
+      };
+      this.emit("wmul:n64-rdp-mode-change", { mode });
+    });
+
+    const emitN64Video = (): void => {
+      this.emit("wmul:n64-video-options-change", {
+        options: { ...this.state.n64Config.videoOptions },
+      });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="n64-3d-scale"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const internalScale: N643dScale = raw === 2 || raw === 3 || raw === 4 ? raw : 1;
+      this.state.n64Config = {
+        ...this.state.n64Config,
+        videoOptions: { ...this.state.n64Config.videoOptions, internalScale },
+      };
+      this.state.calibration.scale3d = internalScale;
+      emitN64Video();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="n64-expansion-pak"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLSelectElement).value === "8mb";
+      this.state.n64Config = { ...this.state.n64Config, expansionPak: enabled };
+      this.emit("wmul:n64-expansion-pak-change", { enabled });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="n64-vi-aa-divot"]')?.addEventListener("change", (ev) => {
+      const viAaDivot = (ev.target as HTMLInputElement).checked;
+      this.state.n64Config = {
+        ...this.state.n64Config,
+        videoOptions: { ...this.state.n64Config.videoOptions, viAaDivot },
+      };
+      this.state.calibration.viAaDivot = viAaDivot;
+      emitN64Video();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="n64-vi-gamma"]')?.addEventListener("change", (ev) => {
+      const viGamma = (ev.target as HTMLInputElement).checked;
+      this.state.n64Config = {
+        ...this.state.n64Config,
+        videoOptions: { ...this.state.n64Config.videoOptions, viGamma },
+      };
+      this.state.calibration.viGamma = viGamma;
+      emitN64Video();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="n64-widescreen"]')?.addEventListener("change", (ev) => {
+      const widescreen16x9 = (ev.target as HTMLInputElement).checked;
+      this.state.n64Config = {
+        ...this.state.n64Config,
+        videoOptions: { ...this.state.n64Config.videoOptions, widescreen16x9 },
+      };
+      this.state.calibration.widescreen16x9 = widescreen16x9;
+      this.state.calibration.parMode = widescreen16x9 ? "16:9" : "4:3";
+      emitN64Video();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+      this.sync();
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -1090,6 +1247,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isMd = this.state.systemSlug === "md";
     const isSms = this.state.systemSlug === "sms";
     const isX68k = this.state.systemSlug === "x68k";
+    const isN64 = this.state.systemSlug === "n64";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || secondaryPolicy.hasSecondaryDisplay;
 
@@ -1283,8 +1441,37 @@ export class WmulDisplayPanelElement extends HTMLElement {
       if (smsGgCc) smsGgCc.checked = this.state.smsConfig.videoOptions.ggLcdColorCorrection;
     }
 
+    const n64Card = this.querySelector<HTMLElement>('[data-el="n64-video-card"]');
+    if (n64Card) n64Card.hidden = !isN64;
+
+    if (isN64) {
+      const n64RegSel = this.querySelector<HTMLSelectElement>('[data-el="n64-region"]');
+      if (n64RegSel) n64RegSel.value = this.state.n64Config.region;
+
+      const n64RspSel = this.querySelector<HTMLSelectElement>('[data-el="n64-rsp-mode"]');
+      if (n64RspSel) n64RspSel.value = this.state.n64Config.rspMode;
+
+      const n64RdpSel = this.querySelector<HTMLSelectElement>('[data-el="n64-rdp-mode"]');
+      if (n64RdpSel) n64RdpSel.value = this.state.n64Config.videoOptions.rdpMode;
+
+      const n64ScaleSel = this.querySelector<HTMLSelectElement>('[data-el="n64-3d-scale"]');
+      if (n64ScaleSel) n64ScaleSel.value = String(this.state.n64Config.videoOptions.internalScale);
+
+      const n64ExpSel = this.querySelector<HTMLSelectElement>('[data-el="n64-expansion-pak"]');
+      if (n64ExpSel) n64ExpSel.value = this.state.n64Config.expansionPak ? "8mb" : "4mb";
+
+      const n64Aa = this.querySelector<HTMLInputElement>('[data-el="n64-vi-aa-divot"]');
+      if (n64Aa) n64Aa.checked = this.state.n64Config.videoOptions.viAaDivot;
+
+      const n64Gamma = this.querySelector<HTMLInputElement>('[data-el="n64-vi-gamma"]');
+      if (n64Gamma) n64Gamma.checked = this.state.n64Config.videoOptions.viGamma;
+
+      const n64Wide = this.querySelector<HTMLInputElement>('[data-el="n64-widescreen"]');
+      if (n64Wide) n64Wide.checked = this.state.n64Config.videoOptions.widescreen16x9;
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
-    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms || isX68k || isPc98;
+    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms || isX68k || isPc98 || isN64;
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);

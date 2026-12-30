@@ -1231,8 +1231,10 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports X68000 (24-bit $000000–$BFFFFF) & X68030 (32-bit $01000000+) Raw RAM/ROM cheats (001000:FF, 001000:2:03E7, 01000000:4:DEADBEEF, ROM:FF0000:4E=71).";
     case "pc98":
       return "Supports Raw RAM cheats (ADDR:VAL or ADDR:SIZE:VAL, e.g. 00100:FF or 00100:2:03E7) across PC-9801 / PC-9821 Conventional & Extended RAM.";
+    case "n64":
+      return "Supports N64 GameShark / Pro Action Replay (80/81/A0/A1/D0/D1/D2/D3/50, e.g. 8033B21E 0008, 8133B21E 03E7) and Raw RDRAM (ADDR:VAL / ADDR:SIZE:VAL).";
     default:
-      return "Supports Raw (0000:FF), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
+      return "Supports Raw (0000:FF), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
 }
 
@@ -1263,6 +1265,8 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. 001000:FF, 001000:2:03E7, 01000000:4:12345678, ROM:FF0000:4E=71)";
     case "pc98":
       return "Code (e.g. 00100:FF, 00100:2:03E7, 001000:4:0000FFFF)";
+    case "n64":
+      return "Code (e.g. 8033B21E 0008, 8133B21E 03E7, D033B21E 0000, 0010:FF)";
     default:
       return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }
@@ -1548,6 +1552,11 @@ export function parseCheatCode(
     return PsxGameSharkDecoder.decode(rawCode, name);
   }
 
+  // N64 explicit mode: route non-raw syntax to N64GameSharkDecoder (80/81/A0/A1/D0/D1/D2/D3/50)
+  if (systemSlug === "n64") {
+    return N64GameSharkDecoder.decode(rawCode, name);
+  }
+
   // Mega Drive explicit mode: non-raw codes route to MdGameGenieDecoder (matching Rust 100%)
   if (systemSlug === "md") {
     return MdGameGenieDecoder.decode(rawCode, name);
@@ -1783,5 +1792,257 @@ export class RamSearcher {
     this.candidates = nextCandidates;
     this.prevSnapshot = new Uint8Array(ram);
     return hits;
+  }
+}
+
+export const N64_RDRAM_MASK = 0x007fffff; // 8 MiB Expansion Pak RDRAM address mask
+
+export type N64GameSharkCondOp = "eq" | "ne";
+
+export interface N64GameSharkCondition {
+  readonly addr: number;
+  readonly size: 1 | 2;
+  readonly op: N64GameSharkCondOp;
+  readonly value: number;
+}
+
+export type N64GameSharkAction =
+  | {
+      readonly kind: "write";
+      readonly addr: number;
+      readonly size: 1 | 2;
+      readonly value: number;
+      readonly uncached: boolean;
+    }
+  | {
+      readonly kind: "slide";
+      readonly addr: number;
+      readonly size: 1 | 2;
+      readonly baseValue: number;
+      readonly count: number;
+      readonly addrStep: number;
+      readonly valueStep: number;
+      readonly uncached: boolean;
+    };
+
+export interface N64GameSharkStep {
+  readonly conditions: readonly N64GameSharkCondition[];
+  readonly action: N64GameSharkAction;
+}
+
+export interface N64GameSharkProgram {
+  readonly normalizedCode: string;
+  readonly steps: readonly N64GameSharkStep[];
+  readonly hasDynamicOps: boolean;
+}
+
+/**
+ * Clean-room Nintendo 64 GameShark / Pro Action Replay decoder supporting:
+ * - `80AAAAAA 00VV`: 8-bit constant RAM write (KSEG0 cached)
+ * - `81AAAAAA VVVV`: 16-bit big-endian constant RAM write (KSEG0 cached)
+ * - `A0AAAAAA 00VV`: 8-bit uncached constant RAM write (KSEG1)
+ * - `A1AAAAAA VVVV`: 16-bit big-endian uncached constant RAM write (KSEG1)
+ * - `D0AAAAAA 00VV`: 8-bit equal conditional (`RAM[addr] == VV`)
+ * - `D1AAAAAA VVVV`: 16-bit big-endian equal conditional (`RAM16_BE[addr] == VVVV`)
+ * - `D2AAAAAA 00VV`: 8-bit not-equal conditional (`RAM[addr] != VV`)
+ * - `D3AAAAAA VVVV`: 16-bit big-endian not-equal conditional (`RAM16_BE[addr] != VVVV`)
+ * - `5000NNSS VVVV` + `80`/`81`/`A0`/`A1` base write: repeater / patch slide (`NN` in `1..=255`)
+ */
+export class N64GameSharkDecoder {
+  static decodeProgram(rawCode: string): N64GameSharkProgram {
+    const pairs = tokenizePsxGameSharkLines(rawCode);
+    const normalizedCode = pairs.map((p) => `${p[2]} ${p[3]}`).join("\n");
+    const steps: N64GameSharkStep[] = [];
+    let pendingConds: N64GameSharkCondition[] = [];
+    let hasDynamicOps = false;
+
+    const flushConds = (): readonly N64GameSharkCondition[] => {
+      const captured = pendingConds;
+      pendingConds = [];
+      return captured;
+    };
+
+    for (let idx = 0; idx < pairs.length; idx++) {
+      const [w0, w1, w0Hex, w1Hex] = pairs[idx]!;
+      const tt = (w0 >>> 24) & 0xff;
+      const addr = (w0 & N64_RDRAM_MASK) >>> 0;
+      const val16 = w1 & 0xffff;
+      const val8 = w1 & 0xff;
+      const lineStr = `${w0Hex} ${w1Hex}`;
+
+      switch (tt) {
+        case 0x80:
+        case 0xa0: {
+          const conds = flushConds();
+          if (conds.length > 0) hasDynamicOps = true;
+          steps.push({
+            conditions: conds,
+            action: { kind: "write", addr, size: 1, value: val8, uncached: tt === 0xa0 },
+          });
+          break;
+        }
+        case 0x81:
+        case 0xa1: {
+          const conds = flushConds();
+          if (conds.length > 0) hasDynamicOps = true;
+          steps.push({
+            conditions: conds,
+            action: { kind: "write", addr: addr & ~1, size: 2, value: val16, uncached: tt === 0xa1 },
+          });
+          break;
+        }
+        case 0xd0:
+          pendingConds.push({ addr, size: 1, op: "eq", value: val8 });
+          break;
+        case 0xd1:
+          pendingConds.push({ addr: addr & ~1, size: 2, op: "eq", value: val16 });
+          break;
+        case 0xd2:
+          pendingConds.push({ addr, size: 1, op: "ne", value: val8 });
+          break;
+        case 0xd3:
+          pendingConds.push({ addr: addr & ~1, size: 2, op: "ne", value: val16 });
+          break;
+        case 0x50: {
+          const midByte = (w0 >>> 16) & 0xff;
+          if (midByte !== 0) {
+            throw new Error(
+              `Invalid N64 GameShark 50 repeater header '${lineStr}': byte 2 must be 00.`,
+            );
+          }
+          const count = (w0 >>> 8) & 0xff;
+          if (count === 0) {
+            throw new Error(`Invalid N64 GameShark 50 repeater count 0 in '${lineStr}' (expected 1..255).`);
+          }
+          const addrStep = w0 & 0xff;
+          const next = pairs[idx + 1];
+          if (!next) {
+            throw new Error(
+              `Incomplete N64 GameShark 50 repeater '${lineStr}': missing base 80/81/A0/A1 line.`,
+            );
+          }
+          idx++;
+          const [baseW0, baseW1, baseW0Hex, baseW1Hex] = next;
+          const baseTt = (baseW0 >>> 24) & 0xff;
+          if (baseTt !== 0x80 && baseTt !== 0x81 && baseTt !== 0xa0 && baseTt !== 0xa1) {
+            throw new Error(
+              `Invalid N64 GameShark 50 repeater base opcode '${baseW0Hex} ${baseW1Hex}': expected 80, 81, A0, or A1.`,
+            );
+          }
+          const size: 1 | 2 = baseTt === 0x81 || baseTt === 0xa1 ? 2 : 1;
+          const baseAddr = (baseW0 & N64_RDRAM_MASK) >>> 0;
+          const conds = flushConds();
+          hasDynamicOps = true;
+          steps.push({
+            conditions: conds,
+            action: {
+              kind: "slide",
+              addr: size === 2 ? baseAddr & ~1 : baseAddr,
+              size,
+              baseValue: size === 2 ? baseW1 & 0xffff : baseW1 & 0xff,
+              count,
+              addrStep,
+              valueStep: val16,
+              uncached: baseTt === 0xa0 || baseTt === 0xa1,
+            },
+          });
+          break;
+        }
+        default:
+          throw new Error(
+            `Unsupported N64 GameShark opcode 0x${tt.toString(16).toUpperCase().padStart(2, "0")} in '${lineStr}'.`,
+          );
+      }
+    }
+
+    if (pendingConds.length > 0) {
+      throw new Error(
+        `N64 GameShark conditional code '${normalizedCode}' has no following write operation.`,
+      );
+    }
+    if (steps.length === 0) {
+      throw new Error(`N64 GameShark code '${rawCode}' produced no write operations.`);
+    }
+
+    return { normalizedCode, steps, hasDynamicOps };
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const prog = N64GameSharkDecoder.decodeProgram(rawCode);
+    const first = prog.steps[0]!;
+    const addr = first.action.addr;
+    const size = first.action.size;
+    const value = first.action.kind === "write" ? first.action.value : first.action.baseValue;
+    const firstCond = first.conditions[0];
+    const compare =
+      first.conditions.length === 1 &&
+      firstCond?.op === "eq" &&
+      firstCond.addr === addr &&
+      firstCond.size === size
+        ? firstCond.value
+        : undefined;
+    return {
+      id: makeCheatId(),
+      name:
+        name?.trim() ||
+        `N64 GS $${addr.toString(16).toUpperCase().padStart(6, "0")}`,
+      code: prog.normalizedCode,
+      kind: "ram-write",
+      enabled: true,
+      addr,
+      size,
+      value,
+      ...(compare !== undefined ? { compare } : {}),
+    };
+  }
+
+  /**
+   * Executes a decoded N64 GameShark / PAR program against big-endian N64 RDRAM.
+   * Returns the number of memory write operations executed.
+   */
+  static applyToRam(program: N64GameSharkProgram, ram: Uint8Array): number {
+    const len = ram.byteLength;
+    if (len === 0) return 0;
+    const readBe = (addr: number, size: 1 | 2): number => {
+      if (size === 1) return ram[addr % len]!;
+      const hi = ram[addr % len]!;
+      const lo = ram[(addr + 1) % len]!;
+      return ((hi << 8) | lo) & 0xffff;
+    };
+    const writeBe = (addr: number, size: 1 | 2, val: number): void => {
+      if (size === 1) {
+        ram[addr % len] = val & 0xff;
+      } else {
+        ram[addr % len] = (val >>> 8) & 0xff;
+        ram[(addr + 1) % len] = val & 0xff;
+      }
+    };
+
+    let writes = 0;
+    for (const step of program.steps) {
+      let condOk = true;
+      for (const cond of step.conditions) {
+        const cur = readBe(cond.addr, cond.size);
+        if (cond.op === "eq" ? cur !== cond.value : cur === cond.value) {
+          condOk = false;
+          break;
+        }
+      }
+      if (!condOk) continue;
+
+      if (step.action.kind === "write") {
+        writeBe(step.action.addr, step.action.size, step.action.value);
+        writes++;
+      } else {
+        const mask = step.action.size === 2 ? 0xffff : 0xff;
+        for (let i = 0; i < step.action.count; i++) {
+          const curAddr = (step.action.addr + i * step.action.addrStep) & N64_RDRAM_MASK;
+          const curVal = (step.action.baseValue + i * step.action.valueStep) & mask;
+          writeBe(curAddr, step.action.size, curVal);
+          writes++;
+        }
+      }
+    }
+    return writes;
   }
 }

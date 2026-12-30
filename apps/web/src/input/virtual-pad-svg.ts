@@ -48,10 +48,12 @@ export interface VirtualPadLayout {
   readonly systemName: string;
   readonly hasShoulders: boolean;
   readonly hasL2R2: boolean;
+  readonly hasZTrigger?: boolean;
   readonly shoulderLeftId: string;
   readonly shoulderRightId: string;
   readonly hasAnalogStick: boolean;
   readonly hasRightAnalogStick: boolean;
+  readonly octagonalGate?: boolean;
   readonly actionButtons: readonly VirtualPadButtonSpec[];
   readonly centerButtons: readonly string[];
 }
@@ -215,6 +217,32 @@ export function deriveVirtualPadLayout(
     };
   }
 
+  const isN64 =
+    descriptor.slug === "n64" ||
+    (has("C_UP") && has("C_DOWN") && has("C_LEFT") && has("C_RIGHT") && has("Z"));
+  if (isN64) {
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: true,
+      hasL2R2: false,
+      hasZTrigger: true,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: true,
+      hasRightAnalogStick: false,
+      octagonalGate: true,
+      actionButtons: [
+        { id: "B", label: "B", cx: 24, cy: 96, r: 19 },
+        { id: "A", label: "A", cx: 56, cy: 126, r: 21 },
+        { id: "C_UP", label: "CU", cx: 108, cy: 30, r: 16 },
+        { id: "C_DOWN", label: "CD", cx: 108, cy: 94, r: 16 },
+        { id: "C_LEFT", label: "CL", cx: 76, cy: 62, r: 16 },
+        { id: "C_RIGHT", label: "CR", cx: 140, cy: 62, r: 16 },
+      ],
+      centerButtons: has("START") ? ["START"] : [],
+    };
+  }
+
   const hasShoulders = has("L") || has("R") || has("L1") || has("R1");
   const hasL2R2 = has("L2") || has("R2");
   const shoulderLeftId = has("L1") ? "L1" : "L";
@@ -295,10 +323,16 @@ export function renderVirtualPadSvgMarkup(
             <button type="button" class="vpad-pill" data-btn="R2" aria-label="Right Trigger R2">R2</button>
           </div>
         </div>`
-      : `<div class="vpad-shoulders">
-          <button type="button" class="vpad-pill" data-btn="${layout.shoulderLeftId}" aria-label="Left Shoulder">${layout.shoulderLeftId}</button>
-          <button type="button" class="vpad-pill" data-btn="${layout.shoulderRightId}" aria-label="Right Shoulder">${layout.shoulderRightId}</button>
-        </div>`
+      : layout.hasZTrigger
+        ? `<div class="vpad-shoulders">
+            <button type="button" class="vpad-pill" data-btn="${layout.shoulderLeftId}" aria-label="Left Shoulder">${layout.shoulderLeftId}</button>
+            <button type="button" class="vpad-pill" data-btn="Z" aria-label="Z Trigger">Z</button>
+            <button type="button" class="vpad-pill" data-btn="${layout.shoulderRightId}" aria-label="Right Shoulder">${layout.shoulderRightId}</button>
+          </div>`
+        : `<div class="vpad-shoulders">
+            <button type="button" class="vpad-pill" data-btn="${layout.shoulderLeftId}" aria-label="Left Shoulder">${layout.shoulderLeftId}</button>
+            <button type="button" class="vpad-pill" data-btn="${layout.shoulderRightId}" aria-label="Right Shoulder">${layout.shoulderRightId}</button>
+          </div>`
     : "";
 
   const centerHtml = layout.centerButtons
@@ -326,8 +360,12 @@ export function renderVirtualPadSvgMarkup(
 
   const analogStickSvg = layout.hasAnalogStick
     ? `
-        <svg class="vpad-stick" data-el="vpad-stick" viewBox="0 0 120 120" width="112" height="112" role="slider" aria-label="Left Analog Thumbstick">
-          <circle cx="60" cy="60" r="50" class="vpad-stick-base" />
+        <svg class="vpad-stick" data-el="vpad-stick" viewBox="0 0 120 120" width="112" height="112" role="slider" aria-label="${layout.octagonalGate ? "Octagonal Analog Thumbstick" : "Left Analog Thumbstick"}">
+          ${
+            layout.octagonalGate
+              ? `<polygon points="81,10 110,39 110,81 81,110 39,110 10,81 10,39 39,10" class="vpad-stick-base" data-el="vpad-octagon-gate" />`
+              : `<circle cx="60" cy="60" r="50" class="vpad-stick-base" />`
+          }
           <line x1="60" y1="18" x2="60" y2="102" class="vpad-stick-axis" />
           <line x1="18" y1="60" x2="102" y2="60" class="vpad-stick-axis" />
           <circle cx="60" cy="60" r="22" class="vpad-stick-knob" data-el="vpad-stick-knob" />

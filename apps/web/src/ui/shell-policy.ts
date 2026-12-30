@@ -8,6 +8,8 @@ import {
   DEFAULT_MD_RUNTIME_CONFIG,
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_N64_RUNTIME_CONFIG,
+  DEFAULT_N64_VIDEO_OPTIONS,
   DEFAULT_NDS_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
@@ -48,6 +50,13 @@ import {
   type MdRegion,
   type MdRuntimeConfig,
   type MsxExpansionAudioConfig,
+  type N643dScale,
+  type N64ControllerPaks,
+  type N64PakKind,
+  type N64RdpMode,
+  type N64Region,
+  type N64RspMode,
+  type N64RuntimeConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
   type NdsRuntimeConfig,
@@ -117,6 +126,9 @@ export const SMS_DIRECT_BOOT_DEFAULT_BADGE =
 export const X68K_CONFIG_STORAGE_KEY = "x68k-config";
 export const X68K_HLE_DEFAULT_BADGE =
   "Clean-Room HLE IPL/IOCS + Embedded JIS Font Active (Zero Proprietary ROMs)";
+export const N64_CONFIG_STORAGE_KEY = "n64-config";
+export const N64_HLE_PIF_BOOT_BADGE =
+  "Clean-Room HLE PIF Boot Active (Zero Proprietary PIF ROM / CIC Keys)";
 
 export interface SmsFirmwareStatusSummary {
   readonly mode: "direct-boot" | "byo-partial" | "byo-all";
@@ -338,6 +350,72 @@ export function formatX68kFirmwareStatus(
 
 export function x68kCowOverlayKey(hddFilename: string): string {
   return `x68k-hdd-${hddFilename}.wcov`;
+}
+
+export function resolveN64RuntimeConfig(
+  persisted: Partial<N64RuntimeConfig> | null | undefined,
+): N64RuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      ...DEFAULT_N64_RUNTIME_CONFIG,
+      controllerPaks: [...DEFAULT_N64_RUNTIME_CONFIG.controllerPaks] as N64ControllerPaks,
+      videoOptions: { ...DEFAULT_N64_VIDEO_OPTIONS },
+    };
+  }
+  const region: N64Region =
+    persisted.region === "ntsc" || persisted.region === "pal" ? persisted.region : "auto";
+  const rspMode: N64RspMode = persisted.rspMode === "hle" ? "hle" : "lle";
+  const expansionPak =
+    typeof persisted.expansionPak === "boolean"
+      ? persisted.expansionPak
+      : DEFAULT_N64_RUNTIME_CONFIG.expansionPak;
+  const normPak = (raw: unknown): N64PakKind =>
+    raw === "none" || raw === "rumble" ? raw : "mempak";
+  const rawPaks = Array.isArray(persisted.controllerPaks)
+    ? persisted.controllerPaks
+    : DEFAULT_N64_RUNTIME_CONFIG.controllerPaks;
+  const controllerPaks: N64ControllerPaks = [
+    normPak(rawPaks[0]),
+    normPak(rawPaks[1]),
+    normPak(rawPaks[2]),
+    normPak(rawPaks[3]),
+  ];
+  const rawScale = persisted.videoOptions?.internalScale;
+  const internalScale: N643dScale =
+    rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+  const rdpMode: N64RdpMode =
+    persisted.videoOptions?.rdpMode === "hle" ? "hle" : "webgpu-lle";
+  return {
+    region,
+    rspMode,
+    expansionPak,
+    controllerPaks,
+    videoOptions: {
+      internalScale,
+      rdpMode,
+      viAaDivot:
+        typeof persisted.videoOptions?.viAaDivot === "boolean"
+          ? persisted.videoOptions.viAaDivot
+          : DEFAULT_N64_VIDEO_OPTIONS.viAaDivot,
+      viGamma:
+        typeof persisted.videoOptions?.viGamma === "boolean"
+          ? persisted.videoOptions.viGamma
+          : DEFAULT_N64_VIDEO_OPTIONS.viGamma,
+      widescreen16x9:
+        typeof persisted.videoOptions?.widescreen16x9 === "boolean"
+          ? persisted.videoOptions.widescreen16x9
+          : DEFAULT_N64_VIDEO_OPTIONS.widescreen16x9,
+    },
+  };
+}
+
+export function n64SaveFilename(mediaKey: string): string {
+  return `${mediaKey}.sav`;
+}
+
+export function n64MempakFilename(portIndex: number): string {
+  const clamped = Math.max(0, Math.min(3, Math.trunc(portIndex)));
+  return `n64-mempak-p${clamped + 1}.mpk`;
 }
 
 export interface Pc88FirmwareStatusSummary {

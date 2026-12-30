@@ -64,6 +64,7 @@ export interface Gpu3dExecutionMetrics {
   readonly rttCaptures: number;
   readonly rttBinds: number;
   readonly gpuMs: number;
+  readonly computeLleDispatched?: boolean;
 }
 
 export interface RenderBackend {
@@ -92,12 +93,13 @@ export interface RenderBackend {
   dispose(): void;
 }
 
-// Forward-compatible 3D pipeline IDs (Phase 4 NDS GX / Phase 5 PSP GU / Phase 8 PSX GPU)
+// Forward-compatible 3D pipeline IDs (Phase 4 NDS GX / Phase 5 PSP GU / Phase 8 PSX GPU / Phase 14 N64 RDP)
 export const enum ShaderPipelineId {
   Present2D = 0,
   Nds3D = 1,
   PspGu = 2,
   Psx3d = 3,
+  N64Rdp = 4,
 }
 
 export interface GpuCommandBatchHeader {

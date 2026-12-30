@@ -12,6 +12,7 @@ import {
   GBA_MEDIA_SLOT,
   MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
+  N64_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
   PC98_DISPLAY_HEIGHT_31K,
@@ -41,6 +42,12 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type N64PakKind,
+  type N64RdpMode,
+  type N64Region,
+  type N64RspMode,
+  type N64RuntimeConfig,
+  type N64VideoOptions,
   type Nds3dScale,
   type NdsRuntimeConfig,
   type Pc88BootMode,
@@ -186,6 +193,10 @@ import {
   MD_DIRECT_BOOT_BADGE,
   mdBatterySaveFilename,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
+  N64_CONFIG_STORAGE_KEY,
+  N64_HLE_PIF_BOOT_BADGE,
+  n64MempakFilename,
+  n64SaveFilename,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
@@ -207,6 +218,7 @@ import {
   resolveGlobalShortcut,
   resolveMdRuntimeConfig,
   resolveMsxExpansionAudioConfig,
+  resolveN64RuntimeConfig,
   resolveNdsRuntimeConfig,
   resolvePc88RuntimeConfig,
   resolvePc98RuntimeConfig,
@@ -269,6 +281,10 @@ export {
   MD_DIRECT_BOOT_BADGE,
   mdBatterySaveFilename,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
+  N64_CONFIG_STORAGE_KEY,
+  N64_HLE_PIF_BOOT_BADGE,
+  n64MempakFilename,
+  n64SaveFilename,
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
@@ -290,6 +306,7 @@ export {
   resolveGlobalShortcut,
   resolveMdRuntimeConfig,
   resolveMsxExpansionAudioConfig,
+  resolveN64RuntimeConfig,
   resolveNdsRuntimeConfig,
   resolvePc88RuntimeConfig,
   resolvePc98RuntimeConfig,
@@ -409,6 +426,7 @@ export class WasmulatorApp {
   private smsConfig: SmsRuntimeConfig = resolveSmsRuntimeConfig(null);
   private x68kConfig: X68kRuntimeConfig = resolveX68kRuntimeConfig(null);
   private x68kCowStats: X68kCowOverlayStats | null = null;
+  private n64Config: N64RuntimeConfig = resolveN64RuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -563,6 +581,10 @@ export class WasmulatorApp {
     if (savedX68kConfig) {
       this.x68kConfig = resolveX68kRuntimeConfig(savedX68kConfig);
     }
+    const savedN64Config = await this.opfs.loadJson<N64RuntimeConfig>(N64_CONFIG_STORAGE_KEY);
+    if (savedN64Config) {
+      this.n64Config = resolveN64RuntimeConfig(savedN64Config);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -662,6 +684,9 @@ export class WasmulatorApp {
           this.x68kConfig = resolveX68kRuntimeConfig(ev.x68kConfig);
         }
         this.x68kCowStats = ev.x68kCowStats ?? null;
+        if (ev.n64Config && this.systemSlug !== "n64") {
+          this.n64Config = resolveN64RuntimeConfig(ev.n64Config);
+        }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
           nativeFpsDen: ev.descriptor.nativeFpsDen,
@@ -997,6 +1022,74 @@ export class WasmulatorApp {
       },
       onPsxControllerModeUpdated: (mode) => {
         this.psxConfig = { ...this.psxConfig, controllerMode: mode };
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onN64ConfigUpdated: (ev) => {
+        this.n64Config = resolveN64RuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.calibration = {
+          ...this.calibration,
+          scale3d: this.n64Config.videoOptions.internalScale,
+          viAaDivot: this.n64Config.videoOptions.viAaDivot,
+          viGamma: this.n64Config.videoOptions.viGamma,
+          widescreen16x9: this.n64Config.videoOptions.widescreen16x9,
+          parMode: this.n64Config.videoOptions.widescreen16x9 ? "16:9" : "4:3",
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          n64Config: this.n64Config,
+        });
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onN64RegionUpdated: (ev) => {
+        this.n64Config = { ...this.n64Config, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          n64Config: this.n64Config,
+        });
+        void this.refreshStoragePanel();
+      },
+      onN64VideoOptionsUpdated: (options) => {
+        this.n64Config = { ...this.n64Config, videoOptions: options };
+        this.calibration = {
+          ...this.calibration,
+          scale3d: options.internalScale,
+          viAaDivot: options.viAaDivot,
+          viGamma: options.viGamma,
+          widescreen16x9: options.widescreen16x9,
+          parMode: options.widescreen16x9 ? "16:9" : "4:3",
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          n64Config: this.n64Config,
+        });
+      },
+      onN64ControllerPakUpdated: (ev) => {
+        this.n64Config = { ...this.n64Config, controllerPaks: ev.controllerPaks };
         this.refreshInputPanel();
         void this.refreshStoragePanel();
       },
@@ -2149,6 +2242,104 @@ export class WasmulatorApp {
       this.refreshInputPanel();
       this.toast.show(`X68000 controller profile set to ${this.x68kConfig.joypadMode}.`, "info", 2200);
     });
+    this.root.addEventListener("wmul:n64-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: N64Region }>).detail;
+      this.n64Config = { ...this.n64Config, region };
+      void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
+      this.workerClient?.setN64Region(region);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        n64Config: this.n64Config,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`N64 region set to ${region.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:n64-rsp-mode-change", (ev) => {
+      const { mode } = (ev as CustomEvent<{ mode: N64RspMode }>).detail;
+      this.n64Config = { ...this.n64Config, rspMode: mode };
+      void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
+      this.workerClient?.setN64RspMode(mode);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        n64Config: this.n64Config,
+      });
+      this.toast.show(`N64 RSP mode set to ${mode.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:n64-rdp-mode-change", (ev) => {
+      const { mode } = (ev as CustomEvent<{ mode: N64RdpMode }>).detail;
+      this.n64Config = {
+        ...this.n64Config,
+        videoOptions: { ...this.n64Config.videoOptions, rdpMode: mode },
+      };
+      void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
+      this.workerClient?.setN64RdpMode(mode);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        n64Config: this.n64Config,
+      });
+      this.toast.show(
+        mode === "webgpu-lle"
+          ? "N64 RDP mode: WebGPU Compute Parallel LLE RDP."
+          : "N64 RDP mode: HLE SHADER_N64_RDP (WebGPU / WebGL2).",
+        "info",
+        2400,
+      );
+    });
+    this.root.addEventListener("wmul:n64-expansion-pak-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.n64Config = { ...this.n64Config, expansionPak: Boolean(enabled) };
+      void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
+      this.workerClient?.setN64ExpansionPak(this.n64Config.expansionPak);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        n64Config: this.n64Config,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        this.n64Config.expansionPak
+          ? "N64 Expansion Pak enabled (8 MiB RDRAM)."
+          : "N64 standard Jumper Pak active (4 MiB RDRAM).",
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:n64-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: N64VideoOptions }>).detail;
+      this.n64Config = resolveN64RuntimeConfig({
+        ...this.n64Config,
+        videoOptions: options,
+      });
+      this.calibration = {
+        ...this.calibration,
+        scale3d: this.n64Config.videoOptions.internalScale,
+        viAaDivot: this.n64Config.videoOptions.viAaDivot,
+        viGamma: this.n64Config.videoOptions.viGamma,
+        widescreen16x9: this.n64Config.videoOptions.widescreen16x9,
+        parMode: this.n64Config.videoOptions.widescreen16x9 ? "16:9" : "4:3",
+      };
+      void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setN64VideoOptions(this.n64Config.videoOptions);
+      this.workerClient?.setCalibration(this.calibration);
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        calibration: this.calibration,
+        n64Config: this.n64Config,
+      });
+    });
+    this.root.addEventListener("wmul:n64-controller-pak-change", (ev) => {
+      const { port, pak } = (ev as CustomEvent<{ port: number; pak: N64PakKind }>).detail;
+      const p = Math.max(0, Math.min(3, Math.trunc(port)));
+      const nextPaks = [...this.n64Config.controllerPaks] as typeof this.n64Config.controllerPaks;
+      nextPaks[p] = pak;
+      this.n64Config = { ...this.n64Config, controllerPaks: nextPaks };
+      void this.opfs.saveJson(N64_CONFIG_STORAGE_KEY, this.n64Config);
+      this.workerClient?.setN64ControllerPak(p, pak);
+      this.refreshInputPanel();
+      void this.refreshStoragePanel();
+      const label = pak === "rumble" ? "Rumble Pak" : pak === "mempak" ? "Controller Pak" : "None";
+      this.toast.show(`N64 Port ${p + 1} Pak set to ${label}.`, "info", 2000);
+    });
     this.root.addEventListener("wmul:x68k-cow-flush", async () => {
       const flushed = await this.x68kCow.flushNow("manual-save");
       this.toast.show(
@@ -2658,6 +2849,11 @@ export class WasmulatorApp {
     const isPceBram = this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM;
     const isMdSave = this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE;
     const isSmsSave = this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE;
+    const isN64Save = this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.SAVE;
+    const isN64Mempak =
+      this.systemSlug === "n64" &&
+      slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
+      slotId <= N64_MEDIA_SLOT.MEMPAK4;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     if (isX68kHdd) {
@@ -2677,6 +2873,7 @@ export class WasmulatorApp {
       isPceBram ||
       isMdSave ||
       isSmsSave ||
+      isN64Save ||
       (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) ||
       (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) ||
@@ -2684,11 +2881,12 @@ export class WasmulatorApp {
       (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) ||
+      (this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "pce" &&
         (slotId === PCE_MEDIA_SLOT.HUCARD || slotId === PCE_MEDIA_SLOT.CDROM_DISC))
     ) {
       await this.flushCtrl.flushNow("eject");
-    } else if (slotInfo?.writable && slotInfo.dirty) {
+    } else if (isN64Mempak || (slotInfo?.writable && slotInfo.dirty)) {
       await this.flushSingleFloppySlot(slotId, "eject");
     }
     this.workerClient?.ejectMedia(slotId);
@@ -2727,6 +2925,10 @@ export class WasmulatorApp {
       this.mountedSlots.delete(SMS_MEDIA_SLOT.SAVE);
       this.dirtyFloppySlots.delete(SMS_MEDIA_SLOT.SAVE);
     }
+    if (this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(N64_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(N64_MEDIA_SLOT.SAVE);
+    }
     if (
       this.systemSlug === "pce" &&
       !this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD) &&
@@ -2759,7 +2961,9 @@ export class WasmulatorApp {
                     ? this.mountedSlots.has(MD_MEDIA_SLOT.CARTRIDGE)
                     : this.systemSlug === "sms"
                       ? this.mountedSlots.has(SMS_MEDIA_SLOT.CARTRIDGE)
-                      : this.mountedSlots.size > 0;
+                      : this.systemSlug === "n64"
+                        ? this.mountedSlots.has(N64_MEDIA_SLOT.CARTRIDGE)
+                        : this.mountedSlots.size > 0;
     const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
     this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? null) : null;
     if (!this.hasMountedMedia) {
@@ -2782,6 +2986,11 @@ export class WasmulatorApp {
     const isPceBram = this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM;
     const isMdSave = this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE;
     const isSmsSave = this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE;
+    const isN64Save = this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.SAVE;
+    const isN64Mempak =
+      this.systemSlug === "n64" &&
+      slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
+      slotId <= N64_MEDIA_SLOT.MEMPAK4;
     const isPsxMc =
       this.systemSlug === "psx" &&
       (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
@@ -2789,7 +2998,7 @@ export class WasmulatorApp {
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
     if (
       (!bytes || bytes.byteLength === 0) &&
-      (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram || isMdSave || isSmsSave)
+      (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram || isMdSave || isSmsSave || isN64Save)
     ) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
@@ -2813,9 +3022,13 @@ export class WasmulatorApp {
                         ? "No Mega Drive SRAM / EEPROM save data available to export."
                         : isSmsSave
                           ? "No SMS / Game Gear SRAM / EEPROM save data available to export."
-                          : isPc98Hdd
-                            ? "No PC-98 CoW HDD overlay data available to export."
-                            : "No disk image data available to export.",
+                          : isN64Save
+                            ? "No N64 cartridge save (EEPROM / SRAM / FlashRAM) data available to export."
+                            : isN64Mempak
+                              ? `No N64 Controller Pak P${slotId - N64_MEDIA_SLOT.MEMPAK1 + 1} data available to export.`
+                              : isPc98Hdd
+                                ? "No PC-98 CoW HDD overlay data available to export."
+                                : "No disk image data available to export.",
         "warn",
       );
       return;
@@ -2837,10 +3050,12 @@ export class WasmulatorApp {
                   ? "md-save"
                   : isSmsSave
                     ? "sms-save"
-                    : isPc98Hdd
-                      ? "pc98-hdd0"
-                      : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|sms|gg|sg|hdi|nhd|thd)$/i, "");
+                    : isN64Save
+                      ? "n64-save"
+                      : isPc98Hdd
+                        ? "pc98-hdd0"
+                        : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|sms|gg|sg|hdi|nhd|thd|z64|n64|v64)$/i, "");
     const name = isPc98Hdd
       ? `${baseStem}.wcov`
       : (slotInfo?.name ??
@@ -2848,17 +3063,19 @@ export class WasmulatorApp {
           ? `${baseStem}.srm`
           : isPceBram
             ? `${baseStem}.brm`
-            : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave
+            : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave || isN64Save
               ? `${baseStem}.sav`
-              : isPsxMc
-                ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
-                : this.systemSlug === "pc88"
-                  ? `pc88-drive${slotId + 1}.d88`
-                  : this.systemSlug === "pc98"
-                    ? `pc98-fdd${slotId}.fdi`
-                    : this.systemSlug === "x68k"
-                      ? `x68k-fdd${slotId}.xdf`
-                      : `msx-slot${slotId}.dsk`));
+              : isN64Mempak
+                ? n64MempakFilename(slotId - N64_MEDIA_SLOT.MEMPAK1)
+                : isPsxMc
+                  ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
+                  : this.systemSlug === "pc88"
+                    ? `pc88-drive${slotId + 1}.d88`
+                    : this.systemSlug === "pc98"
+                      ? `pc98-fdd${slotId}.fdi`
+                      : this.systemSlug === "x68k"
+                        ? `x68k-fdd${slotId}.xdf`
+                        : `msx-slot${slotId}.dsk`));
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
   }
@@ -3056,6 +3273,11 @@ export class WasmulatorApp {
     const isPceDisc = this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.CDROM_DISC;
     const isMdSave = this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE;
     const isSmsSave = this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE;
+    const isN64Save = this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.SAVE;
+    const isN64Mempak =
+      this.systemSlug === "n64" &&
+      slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
+      slotId <= N64_MEDIA_SLOT.MEMPAK4;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPsxMc =
       this.systemSlug === "psx" &&
@@ -3162,7 +3384,31 @@ export class WasmulatorApp {
       return;
     }
 
-    if (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram || isMdSave || isSmsSave) {
+    if (isN64Mempak) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const portIdx = slotId - N64_MEDIA_SLOT.MEMPAK1;
+      const opfsKey = n64MempakFilename(portIdx);
+      this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
+      if (!this.readOnlyConflict) {
+        await this.opfs.writeBytes("saves", opfsKey, bytes);
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: bytes.byteLength,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+      this.toast.show(
+        `Loaded N64 Controller Pak P${portIdx + 1} '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+        "info",
+      );
+      await this.refreshStoragePanel();
+      return;
+    }
+
+    if (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram || isMdSave || isSmsSave || isN64Save) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const isGbRtcFile = isGbSave && file.name.toLowerCase().endsWith(".rtc");
       const saveKey = isSnesSram
@@ -3179,9 +3425,11 @@ export class WasmulatorApp {
                   ? mdBatterySaveFilename(this.currentMediaKey)
                   : isSmsSave
                     ? smsBatterySaveFilename(this.currentMediaKey)
-                    : isGbRtcFile
-                      ? gbRtcSaveFilename(this.currentMediaKey)
-                      : gbBatterySaveFilename(this.currentMediaKey);
+                    : isN64Save
+                      ? n64SaveFilename(this.currentMediaKey)
+                      : isGbRtcFile
+                        ? gbRtcSaveFilename(this.currentMediaKey)
+                        : gbBatterySaveFilename(this.currentMediaKey);
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (!this.readOnlyConflict) {
         await this.opfs.writeBytes("saves", saveKey, bytes);
@@ -3212,7 +3460,9 @@ export class WasmulatorApp {
                     ? `Loaded Mega Drive Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
                     : isSmsSave
                       ? `Loaded SMS / Game Gear Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-                      : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+                      : isN64Save
+                        ? `Loaded N64 Cartridge Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                        : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
         "info",
       );
       await this.refreshStoragePanel();
@@ -3399,6 +3649,16 @@ export class WasmulatorApp {
             writable: true,
             dirty: false,
             opfsKey: smsBatterySaveFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "n64") {
+          const savName = `${file.name.replace(/\.(z64|n64|v64)$/i, "")}.sav`;
+          this.mountedSlots.set(N64_MEDIA_SLOT.SAVE, {
+            slotId: N64_MEDIA_SLOT.SAVE,
+            name: savName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: n64SaveFilename(this.currentMediaKey),
           });
         }
       }
@@ -3680,6 +3940,13 @@ export class WasmulatorApp {
             saveInfo.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(SMS_MEDIA_SLOT.SAVE);
+        } else if (this.systemSlug === "n64") {
+          const saveInfo = this.mountedSlots.get(N64_MEDIA_SLOT.SAVE);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(N64_MEDIA_SLOT.SAVE);
         }
       } catch (err) {
         if (isOpfsLockError(err)) {
@@ -3707,6 +3974,7 @@ export class WasmulatorApp {
         !(this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) &&
         !(this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) &&
+        !(this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) &&
         !(this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0),
     );
@@ -3729,8 +3997,11 @@ export class WasmulatorApp {
         return;
       }
       if (
-        this.systemSlug === "psx" &&
-        (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1)
+        (this.systemSlug === "psx" &&
+          (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1)) ||
+        (this.systemSlug === "n64" &&
+          slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
+          slotId <= N64_MEDIA_SLOT.MEMPAK4)
       ) {
         await this.opfs.writeBytes("saves", info.opfsKey, bytes);
       } else {
@@ -3802,6 +4073,15 @@ export class WasmulatorApp {
         ...this.calibration,
         deinterlace: this.mdConfig.videoOptions.deinterlace,
       };
+    } else if (descriptor.slug === "n64") {
+      this.calibration = {
+        ...this.calibration,
+        scale3d: this.n64Config.videoOptions.internalScale,
+        viAaDivot: this.n64Config.videoOptions.viAaDivot,
+        viGamma: this.n64Config.videoOptions.viGamma,
+        widescreen16x9: this.n64Config.videoOptions.widescreen16x9,
+        parMode: this.n64Config.videoOptions.widescreen16x9 ? "16:9" : "4:3",
+      };
     }
     this.workerClient?.setCalibration(this.calibration);
     this.displayPanelEl.update({
@@ -3822,6 +4102,7 @@ export class WasmulatorApp {
       mdConfig: this.mdConfig,
       smsConfig: this.smsConfig,
       x68kConfig: this.x68kConfig,
+      n64Config: this.n64Config,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -3982,6 +4263,25 @@ export class WasmulatorApp {
         void this.workerClient?.setBuiltInShader(targetShader, params);
       }
       this.rebuildVirtualPad();
+    } else if (descriptor.slug === "n64") {
+      this.workerClient?.setN64Config(this.n64Config);
+      for (let p = 0; p < 4; p++) {
+        const slotId = N64_MEDIA_SLOT.MEMPAK1 + p;
+        const opfsKey = n64MempakFilename(p);
+        const savedPak = await this.opfs.readBytes("saves", opfsKey);
+        if (savedPak) {
+          this.workerClient?.mountMediaBytes(slotId, opfsKey, savedPak, true);
+          this.mountedSlots.set(slotId, {
+            slotId,
+            name: opfsKey,
+            sizeBytes: savedPak.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey,
+          });
+        }
+      }
+      this.rebuildVirtualPad();
     }
 
     await this.refreshStoragePanel();
@@ -4110,6 +4410,7 @@ export class WasmulatorApp {
       mdConfig: this.mdConfig,
       smsConfig: this.smsConfig,
       x68kConfig: this.x68kConfig,
+      n64Config: this.n64Config,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.cheatPanelEl.setSystemSlug(descriptor.slug);
@@ -4134,6 +4435,7 @@ export class WasmulatorApp {
         pcePadConfig: this.pceConfig.padConfig,
         mdPadMode: this.mdConfig.padMode,
         x68kJoypadMode: this.x68kConfig.joypadMode,
+        n64ControllerPaks: this.n64Config.controllerPaks,
       },
     );
   }
@@ -4224,6 +4526,7 @@ export class WasmulatorApp {
       x68kConfig: this.systemSlug === "x68k" ? this.x68kConfig : null,
       x68kCowStats: this.systemSlug === "x68k" ? this.x68kCowStats : null,
       x68kCowReadOnly: this.systemSlug === "x68k" ? this.x68kCow.isReadOnly() : false,
+      n64Config: this.systemSlug === "n64" ? this.n64Config : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,

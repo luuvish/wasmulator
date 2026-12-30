@@ -16,6 +16,7 @@ export const enum SystemId {
   Sms = 12,
   X68k = 13,
   Pc98 = 14,
+  N64 = 15,
 }
 
 export type SystemSlug =
@@ -32,7 +33,8 @@ export type SystemSlug =
   | "md"
   | "sms"
   | "x68k"
-  | "pc98";
+  | "pc98"
+  | "n64";
 
 export type ResetKind = "soft" | "hard";
 
@@ -866,6 +868,77 @@ export interface X68kCowOverlayStats {
   readonly dirty: boolean;
   readonly readOnlyLockConflict?: boolean;
 }
+
+export const N64_DISPLAY_BASE_WIDTH = 320;
+export const N64_DISPLAY_BASE_HEIGHT = 240;
+export const N64_DISPLAY_MAX_WIDTH = 640;
+export const N64_DISPLAY_MAX_HEIGHT = 480;
+
+/** Nintendo 64 NTSC native refresh rate (`59.94 Hz`). */
+export const N64_NTSC_FPS = {
+  num: 60000,
+  den: 1001,
+} as const;
+
+/** Nintendo 64 PAL native refresh rate (`50.00 Hz`). */
+export const N64_PAL_FPS = {
+  num: 50,
+  den: 1,
+} as const;
+
+export const N64_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  SAVE: 1,
+  MEMPAK1: 2,
+  MEMPAK2: 3,
+  MEMPAK3: 4,
+  MEMPAK4: 5,
+} as const;
+
+export const N64_EEPROM_4K_BYTES = 512;
+export const N64_EEPROM_16K_BYTES = 2048;
+export const N64_SRAM_SIZE_BYTES = 32768;
+export const N64_FLASHRAM_SIZE_BYTES = 131072;
+export const N64_MEMPAK_SIZE_BYTES = 32768;
+
+export type N64Region = "auto" | "ntsc" | "pal";
+export type N64RspMode = "lle" | "hle";
+export type N64RdpMode = "webgpu-lle" | "hle";
+export type N643dScale = 1 | 2 | 3 | 4;
+export type N64PakKind = "none" | "mempak" | "rumble";
+export type N64ControllerPaks = [N64PakKind, N64PakKind, N64PakKind, N64PakKind];
+
+export interface N64VideoOptions {
+  readonly internalScale: N643dScale;
+  readonly rdpMode: N64RdpMode;
+  readonly viAaDivot: boolean;
+  readonly viGamma: boolean;
+  readonly widescreen16x9: boolean;
+}
+
+export const DEFAULT_N64_VIDEO_OPTIONS: N64VideoOptions = {
+  internalScale: 1,
+  rdpMode: "webgpu-lle",
+  viAaDivot: true,
+  viGamma: true,
+  widescreen16x9: false,
+};
+
+export interface N64RuntimeConfig {
+  readonly region: N64Region;
+  readonly rspMode: N64RspMode;
+  readonly expansionPak: boolean;
+  readonly controllerPaks: N64ControllerPaks;
+  readonly videoOptions: N64VideoOptions;
+}
+
+export const DEFAULT_N64_RUNTIME_CONFIG: N64RuntimeConfig = {
+  region: "auto",
+  rspMode: "lle",
+  expansionPak: true,
+  controllerPaks: ["mempak", "mempak", "mempak", "mempak"],
+  videoOptions: { ...DEFAULT_N64_VIDEO_OPTIONS },
+};
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -1233,6 +1306,15 @@ export interface CoreInstance {
   getPceVideoOptions?(): PceVideoOptions;
   setPcePadConfig?(config: PcePadConfig): void;
   getPcePadConfig?(): PcePadConfig;
+  setN64Region?(region: N64Region): void;
+  getN64Region?(): N64Region;
+  setN64RspMode?(mode: N64RspMode): void;
+  setN64RdpMode?(mode: N64RdpMode): void;
+  setN64ExpansionPak?(enabled: boolean): void;
+  setN64VideoOptions?(options: N64VideoOptions): void;
+  setN64ControllerPak?(port: number, pak: N64PakKind): void;
+  setN64Config?(config: N64RuntimeConfig): void;
+  getN64Config?(): N64RuntimeConfig;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -1282,6 +1364,7 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "sms",
   "x68k",
   "pc98",
+  "n64",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -1314,6 +1397,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "x68k";
     case SystemId.Pc98:
       return "pc98";
+    case SystemId.N64:
+      return "n64";
   }
 }
 
@@ -1347,6 +1432,8 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.X68k;
     case "pc98":
       return SystemId.Pc98;
+    case "n64":
+      return SystemId.N64;
   }
 }
 
@@ -1451,6 +1538,23 @@ export function detectSystemFromMedia(
     ) {
       return "md";
     }
+    // N64 ROM PI DOM1 header magic (.z64 big-endian, .v64 byte-swapped, .n64 word-swapped)
+    if (
+      (headerBytes[0] === 0x80 &&
+        headerBytes[1] === 0x37 &&
+        headerBytes[2] === 0x12 &&
+        headerBytes[3] === 0x40) ||
+      (headerBytes[0] === 0x37 &&
+        headerBytes[1] === 0x80 &&
+        headerBytes[2] === 0x40 &&
+        headerBytes[3] === 0x12) ||
+      (headerBytes[0] === 0x40 &&
+        headerBytes[1] === 0x12 &&
+        headerBytes[2] === 0x37 &&
+        headerBytes[3] === 0x80)
+    ) {
+      return "n64";
+    }
     // Master System / Game Gear "TMR SEGA" header at $7FF0 / $3FF0 / $1FF0 (+ optional 512B copier header)
     const smsHeaderOffsets = [0x7ff0, 0x3ff0, 0x1ff0, 0x81f0, 0x41f0, 0x21f0];
     for (const off of smsHeaderOffsets) {
@@ -1539,6 +1643,9 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
     lower.endsWith(".thd")
   ) {
     return "pc98";
+  }
+  if (lower.endsWith(".z64") || lower.endsWith(".n64") || lower.endsWith(".v64")) {
+    return "n64";
   }
   return null;
 }
@@ -1704,6 +1811,33 @@ export function detectMediaSlotForFilename(
       return PC98_MEDIA_SLOT.FDD0;
     }
     return PC98_MEDIA_SLOT.FDD0;
+  }
+  if (slug === "n64") {
+    if (
+      lower.endsWith(".eep") ||
+      lower.endsWith(".sra") ||
+      lower.endsWith(".srm") ||
+      lower.endsWith(".fla") ||
+      lower.endsWith(".sav")
+    ) {
+      return N64_MEDIA_SLOT.SAVE;
+    }
+    if (lower.endsWith(".mpk")) {
+      if (/(?:^|[._-])(?:p4|pak4|slot4)(?:[._-]|$)/.test(lower)) return N64_MEDIA_SLOT.MEMPAK4;
+      if (/(?:^|[._-])(?:p3|pak3|slot3)(?:[._-]|$)/.test(lower)) return N64_MEDIA_SLOT.MEMPAK3;
+      if (/(?:^|[._-])(?:p2|pak2|slot2)(?:[._-]|$)/.test(lower)) return N64_MEDIA_SLOT.MEMPAK2;
+      const slots = [
+        N64_MEDIA_SLOT.MEMPAK1,
+        N64_MEDIA_SLOT.MEMPAK2,
+        N64_MEDIA_SLOT.MEMPAK3,
+        N64_MEDIA_SLOT.MEMPAK4,
+      ];
+      for (const s of slots) {
+        if (!occupiedSlots?.has(s)) return s;
+      }
+      return N64_MEDIA_SLOT.MEMPAK1;
+    }
+    return N64_MEDIA_SLOT.CARTRIDGE;
   }
   return 0;
 }

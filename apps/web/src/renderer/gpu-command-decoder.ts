@@ -32,10 +32,25 @@ export const PSX_VRAM_BYTES = PSX_VRAM_WIDTH * PSX_VRAM_HEIGHT * 2; // 1 MiB VRA
 export const PSX_3D_VERTEX_STRIDE_BYTES = 48; // 12 x f32 LE
 export const PSX_3D_UNIFORM_SLOT0_BYTES = 64;
 
+export const N64_RDP_BASE_WIDTH = 320;
+export const N64_RDP_BASE_HEIGHT = 240;
+export const N64_RDP_MIN_WIDTH = 160;
+export const N64_RDP_MIN_HEIGHT = 120;
+export const N64_RDP_MAX_WIDTH = 640;
+export const N64_RDP_MAX_HEIGHT = 480;
+export const N64_RDP_VERTEX_STRIDE_BYTES = 48; // 12 x f32 LE: pos(vec4), color(vec4), uv(vec2), fog_z(vec2)
+export const N64_RDP_UNIFORM_SLOT0_BYTES = 96; // 4x vec4<f32> + vec4<u32> + vec4<f32>
+export const N64_RDP_LLE_SLOT = 4;
+export const N64_RDP_TMEM_SLOT = 5;
+export const N64_RDP_TMEM_BYTES = 4096;
+export const N64_RDP1_MAGIC = 0x31504452; // "RDP1" LE
+export const N64_RDP1_HEADER_BYTES = 32; // 8 x u32 LE
+
 export const NDS_VIRTUAL_RTT_POOL_SIZE = 4; // rtt_id 0..3 (NDS VRAM Banks A..D)
 export const PSP_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSP Virtual EDRAM RTTs)
 export const PSX_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSX 1 MiB VRAM Virtual RTTs)
-export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP EDRAM & PSX VRAM RTTs)
+export const N64_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (N64 Virtual RDRAM RTTs)
+export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP EDRAM, PSX VRAM & N64 RDRAM RTTs)
 
 /** Exact wire opcodes matching `crates/core/api/src/video.rs::GpuCommandOpcode`. */
 export const enum GpuCommandOpcode {
@@ -247,6 +262,77 @@ export const PSX_BAYER_4X4_TABLE: readonly number[] = [
   -3, 1, -4, 0,
   3, -1, 2, -2,
 ];
+
+/** Locked N64 RDP `BindPipeline(ShaderPipelineId.N64Rdp = 4, flags)` bits matching `crates/chips/n64-rcp`. */
+export const N64_PIPELINE_FLAG = {
+  COMPUTE_LLE: 1 << 0, // WebGPU Compute Parallel LLE RDP preferred
+  VI_AA_DIVOT: 1 << 1, // VI Anti-Aliasing + Divot filter
+  VI_GAMMA: 1 << 2, // VI Gamma filter
+  WIDESCREEN_16_9: 1 << 3, // Optional 16:9 widescreen mode
+} as const;
+
+/** Locked N64 RDP Slot 0 `vi_flags[2]` (`tex_flags`) bit layout matching `crates/chips/n64-rcp`. */
+export const N64_TEX_FLAG = {
+  TEXTURED: 1 << 0,
+  CLAMP_S: 1 << 1,
+  CLAMP_T: 1 << 2,
+  MIRROR_S: 1 << 3,
+  MIRROR_T: 1 << 4,
+  BILINEAR: 1 << 5,
+  FOG_ENABLE: 1 << 6,
+} as const;
+
+/** Locked N64 RDP Slot 0 `vi_flags[3]` (`vi_ctrl`) bit layout matching `crates/chips/n64-rcp`. */
+export const N64_VI_CTRL_FLAG = {
+  AA_DIVOT: 1 << 0,
+  GAMMA: 1 << 1,
+  WIDESCREEN_16_9: 1 << 2,
+  INTERNAL_SCALE_SHIFT: 8,
+  INTERNAL_SCALE_MASK: 0x0f << 8,
+} as const;
+
+/** Locked N64 RDP Slot 4 `"RDP1"` header `flags` bits matching `crates/chips/n64-rcp`. */
+export const N64_RDP1_FLAG = {
+  INTERNAL_SCALE_MASK: 0x0f,
+  TMEM_DIRTY: 1 << 4,
+  ZBUF_ENABLE: 1 << 5,
+} as const;
+
+/** N64 RDP 64-bit command opcodes (bits 56..61, i.e. `(hi >>> 24) & 0x3f`). */
+export const N64_RDP_CMD = {
+  FILL_TRIANGLE: 0x08,
+  FILL_ZBUF_TRIANGLE: 0x09,
+  TEXTURE_TRIANGLE: 0x0a,
+  TEXTURE_ZBUF_TRIANGLE: 0x0b,
+  SHADE_TRIANGLE: 0x0c,
+  SHADE_ZBUF_TRIANGLE: 0x0d,
+  SHADE_TEXTURE_TRIANGLE: 0x0e,
+  SHADE_TEXTURE_ZBUF_TRIANGLE: 0x0f,
+  TEXTURE_RECTANGLE: 0x24,
+  TEXTURE_RECTANGLE_FLIP: 0x25,
+  SYNC_LOAD: 0x26,
+  SYNC_PIPE: 0x27,
+  SYNC_TILE: 0x28,
+  SYNC_FULL: 0x29,
+  SET_SCISSOR: 0x2d,
+  SET_PRIM_DEPTH: 0x2e,
+  SET_OTHER_MODES: 0x2f,
+  LOAD_TLUT: 0x30,
+  SET_TILE_SIZE: 0x32,
+  LOAD_BLOCK: 0x33,
+  LOAD_TILE: 0x34,
+  SET_TILE: 0x35,
+  FILL_RECTANGLE: 0x36,
+  SET_FILL_COLOR: 0x37,
+  SET_FOG_COLOR: 0x38,
+  SET_BLEND_COLOR: 0x39,
+  SET_PRIM_COLOR: 0x3a,
+  SET_ENV_COLOR: 0x3b,
+  SET_COMBINE: 0x3c,
+  SET_TEXTURE_IMAGE: 0x3d,
+  SET_Z_IMAGE: 0x3e,
+  SET_COLOR_IMAGE: 0x3f,
+} as const;
 
 /**
  * CaptureVirtualRtt flags:
@@ -3324,6 +3410,964 @@ export function executePsx3dCpuReference(
       rttCaptures,
       rttBinds,
       gpuMs: performance.now() - t0,
+    },
+  };
+}
+
+export interface N64RdpUniformSlot0Data {
+  primColor: [number, number, number, number];
+  envColor: [number, number, number, number];
+  fogColor: [number, number, number, number];
+  blendColor: [number, number, number, number];
+  combineRegs: [number, number, number, number]; // [combine_hi, combine_lo, other_hi, other_lo]
+  viFlags: [number, number, number, number]; // [fb_w, fb_h, tex_flags, vi_ctrl]
+}
+
+export interface N64Rdp1Header {
+  readonly magic: number;
+  readonly cmdCount: number;
+  readonly fbWidth: number;
+  readonly fbHeight: number;
+  readonly fbOrigin: number;
+  readonly fbFormatSize: number; // ((format & 7) << 2) | (size & 3)
+  readonly zbOrigin: number;
+  readonly flags: number; // bits 0..3 = scale (1..4), bit 4 = tmem_dirty, bit 5 = zbuf_enable
+}
+
+export interface N64Rdp1Command64 {
+  readonly hi: number;
+  readonly lo: number;
+}
+
+export interface N64Rdp1Payload {
+  readonly header: N64Rdp1Header;
+  readonly commands: readonly N64Rdp1Command64[];
+}
+
+export function packN64ViCtrl(opts: {
+  aaDivot?: boolean;
+  gamma?: boolean;
+  widescreen16x9?: boolean;
+  internalScale?: 1 | 2 | 3 | 4;
+}): number {
+  let ctrl = 0;
+  if (opts.aaDivot) ctrl |= N64_VI_CTRL_FLAG.AA_DIVOT;
+  if (opts.gamma) ctrl |= N64_VI_CTRL_FLAG.GAMMA;
+  if (opts.widescreen16x9) ctrl |= N64_VI_CTRL_FLAG.WIDESCREEN_16_9;
+  const scale = Math.max(1, Math.min(4, (opts.internalScale ?? 1) | 0));
+  ctrl |= (scale & 0x0f) << N64_VI_CTRL_FLAG.INTERNAL_SCALE_SHIFT;
+  return ctrl >>> 0;
+}
+
+export function createDefaultN64RdpSlot0(
+  internalScale: 1 | 2 | 3 | 4 = 1,
+  fbWidth = N64_RDP_BASE_WIDTH,
+  fbHeight = N64_RDP_BASE_HEIGHT,
+): N64RdpUniformSlot0Data {
+  const w = Math.max(N64_RDP_MIN_WIDTH, Math.min(N64_RDP_MAX_WIDTH, fbWidth | 0));
+  const h = Math.max(N64_RDP_MIN_HEIGHT, Math.min(N64_RDP_MAX_HEIGHT, fbHeight | 0));
+  return {
+    primColor: [1, 1, 1, 1],
+    envColor: [1, 1, 1, 1],
+    fogColor: [0, 0, 0, 1],
+    blendColor: [0, 0, 0, 0],
+    // Standard 1-cycle SHADE combiner: (0 - 0) * 0 + SHADE (a=15, b=15, c=31, d=4)
+    combineRegs: [0x00ffffff, 0xffff29ff, 0x00000000, 0x00000000],
+    viFlags: [
+      w,
+      h,
+      0,
+      packN64ViCtrl({ aaDivot: true, gamma: true, widescreen16x9: false, internalScale }),
+    ],
+  };
+}
+
+export function packN64RdpUniformSlot0(
+  slot0: N64RdpUniformSlot0Data,
+  out = new Uint8Array(N64_RDP_UNIFORM_SLOT0_BYTES),
+): Uint8Array {
+  const view = new DataView(out.buffer, out.byteOffset, N64_RDP_UNIFORM_SLOT0_BYTES);
+  const writeVec4 = (offset: number, v: readonly [number, number, number, number]): void => {
+    view.setFloat32(offset, v[0], true);
+    view.setFloat32(offset + 4, v[1], true);
+    view.setFloat32(offset + 8, v[2], true);
+    view.setFloat32(offset + 12, v[3], true);
+  };
+  writeVec4(0, slot0.primColor);
+  writeVec4(16, slot0.envColor);
+  writeVec4(32, slot0.fogColor);
+  writeVec4(48, slot0.blendColor);
+  view.setUint32(64, slot0.combineRegs[0] >>> 0, true);
+  view.setUint32(68, slot0.combineRegs[1] >>> 0, true);
+  view.setUint32(72, slot0.combineRegs[2] >>> 0, true);
+  view.setUint32(76, slot0.combineRegs[3] >>> 0, true);
+  writeVec4(80, slot0.viFlags);
+  return out;
+}
+
+export function unpackN64RdpUniformSlot0(bytes: Uint8Array): N64RdpUniformSlot0Data {
+  if (bytes.byteLength < N64_RDP_UNIFORM_SLOT0_BYTES) {
+    return createDefaultN64RdpSlot0(1);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, N64_RDP_UNIFORM_SLOT0_BYTES);
+  const readVec4 = (offset: number): [number, number, number, number] => [
+    view.getFloat32(offset, true),
+    view.getFloat32(offset + 4, true),
+    view.getFloat32(offset + 8, true),
+    view.getFloat32(offset + 12, true),
+  ];
+  return {
+    primColor: readVec4(0),
+    envColor: readVec4(16),
+    fogColor: readVec4(32),
+    blendColor: readVec4(48),
+    combineRegs: [
+      view.getUint32(64, true),
+      view.getUint32(68, true),
+      view.getUint32(72, true),
+      view.getUint32(76, true),
+    ],
+    viFlags: readVec4(80),
+  };
+}
+
+export function isValidN64Rdp1Payload(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < N64_RDP1_HEADER_BYTES) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, N64_RDP1_HEADER_BYTES);
+  if (view.getUint32(0, true) !== N64_RDP1_MAGIC) return false;
+  const cmdCount = view.getUint32(4, true);
+  return bytes.byteLength >= N64_RDP1_HEADER_BYTES + cmdCount * 8;
+}
+
+export function packN64Rdp1Payload(
+  header: Omit<N64Rdp1Header, "magic" | "cmdCount">,
+  commands: readonly N64Rdp1Command64[],
+): Uint8Array {
+  const out = new Uint8Array(N64_RDP1_HEADER_BYTES + commands.length * 8);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, N64_RDP1_MAGIC, true);
+  view.setUint32(4, commands.length >>> 0, true);
+  view.setUint32(8, Math.max(1, header.fbWidth | 0) >>> 0, true);
+  view.setUint32(12, Math.max(1, header.fbHeight | 0) >>> 0, true);
+  view.setUint32(16, header.fbOrigin >>> 0, true);
+  view.setUint32(20, header.fbFormatSize >>> 0, true);
+  view.setUint32(24, header.zbOrigin >>> 0, true);
+  view.setUint32(28, header.flags >>> 0, true);
+  for (let i = 0; i < commands.length; i++) {
+    const off = N64_RDP1_HEADER_BYTES + i * 8;
+    view.setUint32(off, commands[i]!.hi >>> 0, true);
+    view.setUint32(off + 4, commands[i]!.lo >>> 0, true);
+  }
+  return out;
+}
+
+export function unpackN64Rdp1Payload(bytes: Uint8Array): N64Rdp1Payload | null {
+  if (!isValidN64Rdp1Payload(bytes)) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const cmdCount = view.getUint32(4, true);
+  const header: N64Rdp1Header = {
+    magic: view.getUint32(0, true),
+    cmdCount,
+    fbWidth: Math.max(1, view.getUint32(8, true)),
+    fbHeight: Math.max(1, view.getUint32(12, true)),
+    fbOrigin: view.getUint32(16, true),
+    fbFormatSize: view.getUint32(20, true),
+    zbOrigin: view.getUint32(24, true),
+    flags: view.getUint32(28, true),
+  };
+  const commands: N64Rdp1Command64[] = [];
+  for (let i = 0; i < cmdCount; i++) {
+    const off = N64_RDP1_HEADER_BYTES + i * 8;
+    commands.push({
+      hi: view.getUint32(off, true),
+      lo: view.getUint32(off + 4, true),
+    });
+  }
+  return { header, commands };
+}
+
+/** Maps N64 Virtual RDRAM RTT `render_target_id` (`1..=8`) cleanly into 0-based pool index (`0..=7`). */
+export function resolveN64RttSlotIndex(rttId: number): number {
+  if (rttId >= 1 && rttId <= N64_VIRTUAL_RTT_POOL_SIZE) {
+    return rttId - 1;
+  }
+  return Math.max(0, rttId % N64_VIRTUAL_RTT_POOL_SIZE);
+}
+
+/**
+ * Probes a `WGP1` `SHADER_N64_RDP` stream for its active 1x VI/framebuffer dimensions
+ * (checking Slot 4 `"RDP1"` header and Slot 0 `vi_flags[0..1]`), defaulting cleanly to `320×240`.
+ */
+export function detectN64DisplayDimensions(
+  bytes: Uint8Array,
+): { readonly width: number; readonly height: number } {
+  for (const cmd of iterateGpuCommands(bytes)) {
+    if (cmd.opcode === GpuCommandOpcode.SetUniforms) {
+      if (cmd.slot === N64_RDP_LLE_SLOT && isValidN64Rdp1Payload(cmd.data)) {
+        const view = new DataView(cmd.data.buffer, cmd.data.byteOffset, N64_RDP1_HEADER_BYTES);
+        const w = view.getUint32(8, true);
+        const h = view.getUint32(12, true);
+        if (w >= N64_RDP_MIN_WIDTH && w <= N64_RDP_MAX_WIDTH && h >= N64_RDP_MIN_HEIGHT && h <= N64_RDP_MAX_HEIGHT) {
+          return { width: w, height: h };
+        }
+      }
+      if (cmd.slot === 0 && cmd.data.byteLength >= N64_RDP_UNIFORM_SLOT0_BYTES) {
+        const s0 = unpackN64RdpUniformSlot0(cmd.data);
+        const w = Math.round(s0.viFlags[0]);
+        const h = Math.round(s0.viFlags[1]);
+        if (w >= N64_RDP_MIN_WIDTH && w <= N64_RDP_MAX_WIDTH && h >= N64_RDP_MIN_HEIGHT && h <= N64_RDP_MAX_HEIGHT) {
+          return { width: w, height: h };
+        }
+      }
+    }
+  }
+  return { width: N64_RDP_BASE_WIDTH, height: N64_RDP_BASE_HEIGHT };
+}
+
+/**
+ * Clean-room N64 TMEM texel decoder supporting RGBA16, RGBA32, CI4/CI8 (+ upper-TMEM TLUT),
+ * IA4/IA8/IA16, and I4/I8, matching `n64_rdp_lle.compute.wgsl` identically.
+ */
+export function decodeN64TmemTexel(
+  tmem: Uint8Array,
+  format: number,
+  size: number,
+  tmemWordAddr: number,
+  lineWords: number,
+  palette: number,
+  s: number,
+  t: number,
+  tlutIa = false,
+): [number, number, number, number] {
+  const readU8 = (addr: number): number => tmem[addr & 4095] ?? 0;
+  const readU16Be = (addr: number): number => (readU8(addr) << 8) | readU8(addr + 1);
+  const decodeRgba16 = (px: number): [number, number, number, number] => [
+    ((px >>> 11) & 31) / 31,
+    ((px >>> 6) & 31) / 31,
+    ((px >>> 1) & 31) / 31,
+    (px & 1) !== 0 ? 1 : 0,
+  ];
+  const rowBytes = Math.max(8, (lineWords | 0) * 8);
+  const base = ((tmemWordAddr | 0) * 8 + Math.max(0, t | 0) * rowBytes) & 4095;
+  const si = Math.max(0, s | 0);
+
+  if (format === 0) {
+    if (size === 2) return decodeRgba16(readU16Be(base + si * 2));
+    if (size === 3) {
+      const addrLo = (base + si * 2) & 2047;
+      const rg = readU16Be(addrLo);
+      const ba = readU16Be(addrLo + 2048);
+      return [((rg >>> 8) & 255) / 255, (rg & 255) / 255, ((ba >>> 8) & 255) / 255, (ba & 255) / 255];
+    }
+  } else if (format === 2) {
+    let ciIdx: number;
+    if (size === 0) {
+      const b = readU8(base + (si >>> 1));
+      const nib = (si & 1) !== 0 ? b & 15 : (b >>> 4) & 15;
+      ciIdx = ((palette & 15) << 4) | nib;
+    } else {
+      ciIdx = readU8(base + si);
+    }
+    const tlutVal = readU16Be(2048 + (ciIdx & 255) * 8);
+    if (tlutIa) {
+      const iF = ((tlutVal >>> 8) & 255) / 255;
+      return [iF, iF, iF, (tlutVal & 255) / 255];
+    }
+    return decodeRgba16(tlutVal);
+  } else if (format === 3) {
+    if (size === 0) {
+      const b = readU8(base + (si >>> 1));
+      const nib = (si & 1) !== 0 ? b & 15 : (b >>> 4) & 15;
+      const iF = ((nib >>> 1) & 7) / 7;
+      return [iF, iF, iF, (nib & 1) !== 0 ? 1 : 0];
+    }
+    if (size === 1) {
+      const b = readU8(base + si);
+      const iF = ((b >>> 4) & 15) / 15;
+      return [iF, iF, iF, (b & 15) / 15];
+    }
+    const w = readU16Be(base + si * 2);
+    const iF = ((w >>> 8) & 255) / 255;
+    return [iF, iF, iF, (w & 255) / 255];
+  } else if (format === 4) {
+    if (size === 0) {
+      const b = readU8(base + (si >>> 1));
+      const nib = (si & 1) !== 0 ? b & 15 : (b >>> 4) & 15;
+      const iF = nib / 15;
+      return [iF, iF, iF, iF];
+    }
+    const iF = readU8(base + si) / 255;
+    return [iF, iF, iF, iF];
+  }
+  return [1, 1, 1, 1];
+}
+
+export interface CpuReferenceN64RdpResult {
+  readonly width: number;
+  readonly height: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
+  readonly internalScale: 1 | 2 | 3 | 4;
+  readonly computeLleExecuted: boolean;
+  readonly bindPipelineFlags: number;
+  readonly pixels: Uint8Array;
+  readonly rttPool: ReadonlyArray<Uint8Array | null>;
+  readonly slot0: N64RdpUniformSlot0Data;
+  readonly rdp1Payload: N64Rdp1Payload | null;
+  readonly tmemLoaded: boolean;
+  readonly metrics: Gpu3dExecutionMetrics;
+}
+
+function evalN64CcRgb(
+  selA: number,
+  selB: number,
+  selC: number,
+  selD: number,
+  comb: readonly [number, number, number, number],
+  tex0: readonly [number, number, number, number],
+  prim: readonly [number, number, number, number],
+  shade: readonly [number, number, number, number],
+  env: readonly [number, number, number, number],
+  primLod: number,
+): [number, number, number] {
+  const pickA = (s: number): readonly [number, number, number] => {
+    switch (s) {
+      case 0: return [comb[0], comb[1], comb[2]];
+      case 1:
+      case 2: return [tex0[0], tex0[1], tex0[2]];
+      case 3: return [prim[0], prim[1], prim[2]];
+      case 4: return [shade[0], shade[1], shade[2]];
+      case 5: return [env[0], env[1], env[2]];
+      case 6: return [1, 1, 1];
+      case 7: return [0.5, 0.5, 0.5];
+      default: return [0, 0, 0];
+    }
+  };
+  const pickB = (s: number): readonly [number, number, number] => {
+    if (s === 6 || s === 7) return [1, 1, 1];
+    return pickA(s);
+  };
+  const pickC = (s: number): readonly [number, number, number] => {
+    if (s <= 6) return pickA(s);
+    switch (s) {
+      case 7: return [comb[3], comb[3], comb[3]];
+      case 8:
+      case 9: return [tex0[3], tex0[3], tex0[3]];
+      case 10: return [prim[3], prim[3], prim[3]];
+      case 11: return [shade[3], shade[3], shade[3]];
+      case 12: return [env[3], env[3], env[3]];
+      case 13:
+      case 14: return [primLod, primLod, primLod];
+      case 15: return [1, 1, 1];
+      default: return [0, 0, 0];
+    }
+  };
+  const pickD = (s: number): readonly [number, number, number] => (s <= 6 ? pickA(s) : [0, 0, 0]);
+  const a = pickA(selA);
+  const b = pickB(selB);
+  const c = pickC(selC);
+  const d = pickD(selD);
+  return [
+    Math.max(0, Math.min(1, (a[0] - b[0]) * c[0] + d[0])),
+    Math.max(0, Math.min(1, (a[1] - b[1]) * c[1] + d[1])),
+    Math.max(0, Math.min(1, (a[2] - b[2]) * c[2] + d[2])),
+  ];
+}
+
+function evalN64CcAlpha(
+  selA: number,
+  selB: number,
+  selC: number,
+  selD: number,
+  comb: readonly [number, number, number, number],
+  tex0: readonly [number, number, number, number],
+  prim: readonly [number, number, number, number],
+  shade: readonly [number, number, number, number],
+  env: readonly [number, number, number, number],
+  primLod: number,
+): number {
+  const pickAbd = (s: number): number => {
+    switch (s) {
+      case 0: return comb[3];
+      case 1:
+      case 2: return tex0[3];
+      case 3: return prim[3];
+      case 4: return shade[3];
+      case 5: return env[3];
+      case 6: return 1;
+      default: return 0;
+    }
+  };
+  const pickC = (s: number): number => {
+    if (s === 0 || s === 6) return primLod;
+    return pickAbd(s);
+  };
+  return Math.max(0, Math.min(1, (pickAbd(selA) - pickAbd(selB)) * pickC(selC) + pickAbd(selD)));
+}
+
+/**
+ * Deterministic CPU reference implementation of the locked `WGP1` `SHADER_N64_RDP` pipeline
+ * (`ShaderPipelineId.N64Rdp = 4`), covering both WebGPU Compute Parallel LLE (`"RDP1"` Slot 4 +
+ * 4096 B TMEM Slot 5 when `BindPipeline` bit 0 is set) and HLE / WebGL2 fallback (`48` B vertices,
+ * `96` B Slot 0, 2-cycle combiner, fog, alpha compare/coverage, 1x-4x scaling, 8 Virtual RTTs).
+ */
+export function executeN64RdpCpuReference(
+  cmdBytes: Uint8Array,
+  internalScale: 1 | 2 | 3 | 4 = 1,
+  allowComputeLle = true,
+): CpuReferenceN64RdpResult {
+  const t0 = performance.now();
+  const scale = (Math.max(1, Math.min(4, internalScale | 0)) as 1 | 2 | 3 | 4);
+  const disp = detectN64DisplayDimensions(cmdBytes);
+  const width = disp.width * scale;
+  const height = disp.height * scale;
+  const pixels = new Uint8Array(width * height * 4);
+  const depthBuf = new Float32Array(width * height).fill(1.0);
+  const rttPool: Array<Uint8Array | null> = Array.from({ length: N64_VIRTUAL_RTT_POOL_SIZE }, () => null);
+  const texCache = new TextureHashCache<CpuRefTexture>(256);
+  const tmem = new Uint8Array(N64_RDP_TMEM_BYTES);
+
+  let slot0 = createDefaultN64RdpSlot0(scale, disp.width, disp.height);
+  let rdp1Payload: N64Rdp1Payload | null = null;
+  let tmemLoaded = false;
+  let bindPipelineFlags = 0;
+  let viewport = { x: 0, y: 0, width, height };
+  let scissor = { x: 0, y: 0, width, height };
+  let activeTex: CpuRefTexture | null = null;
+  let activeTargetPixels: Uint8Array = pixels;
+  let activeRenderTargetId = 0;
+  let verticesF32 = new Float32Array(0);
+  let vertexStrideFloats = 12;
+  let indicesU16: Uint16Array | null = null;
+  let indicesU32: Uint32Array | null = null;
+
+  let commandCount = 0;
+  let passCount = 0;
+  let drawCalls = 0;
+  let trianglesSubmitted = 0;
+  let texturesUploaded = 0;
+  let textureCacheHits = 0;
+  let rttCaptures = 0;
+  let rttBinds = 0;
+
+  // Probe whether Compute LLE path is requested & valid
+  let probedBindFlags = 0;
+  let probedRdp1: N64Rdp1Payload | null = null;
+  for (const cmd of iterateGpuCommands(cmdBytes)) {
+    if (cmd.opcode === GpuCommandOpcode.BindPipeline && cmd.pipelineId === ShaderPipelineId.N64Rdp) {
+      probedBindFlags = cmd.flags;
+    } else if (cmd.opcode === GpuCommandOpcode.SetUniforms) {
+      if (cmd.slot === N64_RDP_LLE_SLOT) {
+        probedRdp1 = unpackN64Rdp1Payload(cmd.data);
+      } else if (cmd.slot === N64_RDP_TMEM_SLOT && cmd.data.byteLength >= N64_RDP_TMEM_BYTES) {
+        tmem.set(cmd.data.subarray(0, N64_RDP_TMEM_BYTES));
+        tmemLoaded = true;
+      }
+    }
+  }
+
+  const computeLleExecuted =
+    allowComputeLle &&
+    (probedBindFlags & N64_PIPELINE_FLAG.COMPUTE_LLE) !== 0 &&
+    probedRdp1 !== null;
+
+  if (computeLleExecuted && probedRdp1) {
+    bindPipelineFlags = probedBindFlags;
+    rdp1Payload = probedRdp1;
+    for (const cmd of iterateGpuCommands(cmdBytes)) {
+      commandCount++;
+      if (cmd.opcode === GpuCommandOpcode.BeginPass) passCount++;
+      if (cmd.opcode === GpuCommandOpcode.SetUniforms && cmd.slot === 0) {
+        slot0 = unpackN64RdpUniformSlot0(cmd.data);
+      }
+    }
+    let fillColor = 0;
+    let primCol: [number, number, number, number] = [1, 1, 1, 1];
+    let otherHi = 0;
+    let scXl = 0;
+    let scYl = 0;
+    let scXh = disp.width;
+    let scYh = disp.height;
+    const cmds = probedRdp1.commands;
+    for (let i = 0; i < cmds.length; i++) {
+      const { hi, lo } = cmds[i]!;
+      const op = (hi >>> 24) & 0x3f;
+      if (op === N64_RDP_CMD.SET_FILL_COLOR) {
+        fillColor = lo >>> 0;
+      } else if (op === N64_RDP_CMD.SET_PRIM_COLOR) {
+        primCol = [
+          ((lo >>> 24) & 255) / 255,
+          ((lo >>> 16) & 255) / 255,
+          ((lo >>> 8) & 255) / 255,
+          (lo & 255) / 255,
+        ];
+      } else if (op === N64_RDP_CMD.SET_OTHER_MODES) {
+        otherHi = hi & 0x00ffffff;
+      } else if (op === N64_RDP_CMD.SET_SCISSOR) {
+        scXl = ((hi >>> 12) & 0xfff) * 0.25;
+        scYl = (hi & 0xfff) * 0.25;
+        scXh = ((lo >>> 12) & 0xfff) * 0.25;
+        scYh = (lo & 0xfff) * 0.25;
+      } else if (op === N64_RDP_CMD.FILL_RECTANGLE) {
+        const cycleType = (otherHi >>> 20) & 3;
+        const pad = cycleType >= 2 ? 1 : 0;
+        const xh = ((hi >>> 12) & 0xfff) * 0.25 + pad;
+        const yh = (hi & 0xfff) * 0.25 + pad;
+        const xl = ((lo >>> 12) & 0xfff) * 0.25;
+        const yl = (lo & 0xfff) * 0.25;
+        const x0 = Math.max(0, Math.floor(Math.max(xl, scXl) * scale));
+        const y0 = Math.max(0, Math.floor(Math.max(yl, scYl) * scale));
+        const x1 = Math.min(width, Math.ceil(Math.min(xh, scXh) * scale));
+        const y1 = Math.min(height, Math.ceil(Math.min(yh, scYh) * scale));
+        let r8: number;
+        let g8: number;
+        let b8: number;
+        if (cycleType === 3) {
+          if ((probedRdp1.header.fbFormatSize & 3) === 3) {
+            r8 = (fillColor >>> 24) & 255;
+            g8 = (fillColor >>> 16) & 255;
+            b8 = (fillColor >>> 8) & 255;
+          } else {
+            const px16 = (fillColor >>> 16) & 0xffff;
+            r8 = Math.round((((px16 >>> 11) & 31) * 255) / 31);
+            g8 = Math.round((((px16 >>> 6) & 31) * 255) / 31);
+            b8 = Math.round((((px16 >>> 1) & 31) * 255) / 31);
+          }
+        } else {
+          r8 = Math.round(primCol[0] * 255);
+          g8 = Math.round(primCol[1] * 255);
+          b8 = Math.round(primCol[2] * 255);
+        }
+        for (let py = y0; py < y1; py++) {
+          for (let px = x0; px < x1; px++) {
+            const off = (py * width + px) * 4;
+            pixels[off] = r8;
+            pixels[off + 1] = g8;
+            pixels[off + 2] = b8;
+            pixels[off + 3] = 255;
+          }
+        }
+        drawCalls++;
+      } else if (op === N64_RDP_CMD.TEXTURE_RECTANGLE || op === N64_RDP_CMD.TEXTURE_RECTANGLE_FLIP) {
+        drawCalls++;
+        i++;
+      } else if (op >= N64_RDP_CMD.FILL_TRIANGLE && op <= N64_RDP_CMD.SHADE_TEXTURE_ZBUF_TRIANGLE) {
+        const wLen = 4 + ((op & 4) !== 0 ? 8 : 0) + ((op & 2) !== 0 ? 8 : 0) + ((op & 1) !== 0 ? 2 : 0);
+        trianglesSubmitted++;
+        drawCalls++;
+        i += wLen - 1;
+      }
+    }
+
+    return {
+      width,
+      height,
+      displayWidth: disp.width,
+      displayHeight: disp.height,
+      internalScale: scale,
+      computeLleExecuted: true,
+      bindPipelineFlags,
+      pixels,
+      rttPool,
+      slot0,
+      rdp1Payload,
+      tmemLoaded,
+      metrics: {
+        backend: "webgpu",
+        internalScale: scale,
+        targetWidth: width,
+        targetHeight: height,
+        commandCount,
+        passCount,
+        drawCalls,
+        trianglesSubmitted,
+        texturesUploaded,
+        textureCacheHits,
+        textureCacheSize: texCache.size,
+        rttCaptures,
+        rttBinds,
+        gpuMs: performance.now() - t0,
+        computeLleDispatched: true,
+      },
+    };
+  }
+
+  const ensureRttBuffer = (rttIdx: number): Uint8Array => {
+    let buf = rttPool[rttIdx];
+    if (!buf) {
+      buf = new Uint8Array(width * height * 4);
+      rttPool[rttIdx] = buf;
+    }
+    return buf;
+  };
+
+  const wrapAxis = (coord: number, clampEn: boolean, mirrorEn: boolean): number => {
+    if (clampEn) return Math.max(0, Math.min(0.999999, coord));
+    const f = Math.floor(coord);
+    const frac = coord - f;
+    if (mirrorEn && (f & 1) !== 0) return 1 - frac;
+    return frac;
+  };
+
+  const rasterizeHleTri = (i0: number, i1: number, i2: number): void => {
+    const readV = (idx: number) => {
+      const base = idx * vertexStrideFloats;
+      if (base + 11 >= verticesF32.length) return null;
+      const cx = verticesF32[base]!;
+      const cy = verticesF32[base + 1]!;
+      const cz = verticesF32[base + 2]!;
+      const cw = Math.abs(verticesF32[base + 3]!) < 1e-5 ? 1.0 : verticesF32[base + 3]!;
+      return {
+        sx: viewport.x + ((cx / cw) * 0.5 + 0.5) * viewport.width,
+        sy: viewport.y + (0.5 - (cy / cw) * 0.5) * viewport.height,
+        z: Math.max(0, Math.min(1, (cz / cw + 1.0) * 0.5)),
+        r: verticesF32[base + 4]!,
+        g: verticesF32[base + 5]!,
+        b: verticesF32[base + 6]!,
+        a: verticesF32[base + 7]!,
+        u: verticesF32[base + 8]!,
+        v: verticesF32[base + 9]!,
+        fog: verticesF32[base + 10]!,
+        primLod: verticesF32[base + 11]!,
+      };
+    };
+    const v0 = readV(i0);
+    const v1 = readV(i1);
+    const v2 = readV(i2);
+    if (!v0 || !v1 || !v2) return;
+    const area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+    if (Math.abs(area) < 1e-5) return;
+    const invArea = 1 / area;
+
+    const minX = Math.max(scissor.x, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
+    const maxX = Math.min(scissor.x + scissor.width - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
+    const minY = Math.max(scissor.y, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
+    const maxY = Math.min(scissor.y + scissor.height - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+
+    const texFlags = Math.max(0, Math.floor(slot0.viFlags[2] + 0.5)) >>> 0;
+    const vTextured = (texFlags & N64_TEX_FLAG.TEXTURED) !== 0;
+    const clampS = (texFlags & N64_TEX_FLAG.CLAMP_S) !== 0;
+    const clampT = (texFlags & N64_TEX_FLAG.CLAMP_T) !== 0;
+    const mirrorS = (texFlags & N64_TEX_FLAG.MIRROR_S) !== 0;
+    const mirrorT = (texFlags & N64_TEX_FLAG.MIRROR_T) !== 0;
+    const fogEn = (texFlags & N64_TEX_FLAG.FOG_ENABLE) !== 0;
+
+    const [combineHi, combineLo, otherHi, otherLo] = slot0.combineRegs;
+    const cycleType = (otherHi >>> 20) & 3;
+    const alphaCmpEn = (otherLo & 1) !== 0;
+    const cvgXAlpha = (otherLo & 0x1000) !== 0;
+
+    for (let py = minY; py <= maxY; py++) {
+      if (py < 0 || py >= height) continue;
+      for (let px = minX; px <= maxX; px++) {
+        if (px < 0 || px >= width) continue;
+        const cx = px + 0.5;
+        const cy = py + 0.5;
+        const w0 = ((v1.sx - cx) * (v2.sy - cy) - (v2.sx - cx) * (v1.sy - cy)) * invArea;
+        const w1 = ((v2.sx - cx) * (v0.sy - cy) - (v0.sx - cx) * (v2.sy - cy)) * invArea;
+        const w2 = 1 - w0 - w1;
+        if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+
+        const z = w0 * v0.z + w1 * v1.z + w2 * v2.z;
+        const pidx = py * width + px;
+        if (z > depthBuf[pidx]!) continue;
+
+        const shade: [number, number, number, number] = [
+          w0 * v0.r + w1 * v1.r + w2 * v2.r,
+          w0 * v0.g + w1 * v1.g + w2 * v2.g,
+          w0 * v0.b + w1 * v1.b + w2 * v2.b,
+          w0 * v0.a + w1 * v1.a + w2 * v2.a,
+        ];
+        const u = w0 * v0.u + w1 * v1.u + w2 * v2.u;
+        const v = w0 * v0.v + w1 * v1.v + w2 * v2.v;
+        const fogF = Math.max(0, Math.min(1, w0 * v0.fog + w1 * v1.fog + w2 * v2.fog));
+        const primLod = Math.max(0, Math.min(1, w0 * v0.primLod + w1 * v1.primLod + w2 * v2.primLod));
+
+        let tex0: [number, number, number, number] = [1, 1, 1, 1];
+        if (vTextured && activeTex) {
+          const su = wrapAxis(u, clampS, mirrorS);
+          const sv = wrapAxis(v, clampT, mirrorT);
+          const tx = Math.max(0, Math.min(activeTex.width - 1, Math.floor(su * activeTex.width)));
+          const ty = Math.max(0, Math.min(activeTex.height - 1, Math.floor(sv * activeTex.height)));
+          const toff = (ty * activeTex.width + tx) * 4;
+          tex0 = [
+            (activeTex.rgba[toff] ?? 255) / 255,
+            (activeTex.rgba[toff + 1] ?? 255) / 255,
+            (activeTex.rgba[toff + 2] ?? 255) / 255,
+            (activeTex.rgba[toff + 3] ?? 255) / 255,
+          ];
+        }
+
+        let comb: [number, number, number, number] = [...shade];
+        if (cycleType === 2) {
+          comb = tex0;
+        } else if (cycleType === 3) {
+          comb = [shade[0], shade[1], shade[2], 1];
+        } else if (combineHi !== 0 || combineLo !== 0) {
+          const z4: [number, number, number, number] = [0, 0, 0, 0];
+          const rgb0 = evalN64CcRgb(
+            (combineHi >>> 20) & 15,
+            (combineLo >>> 28) & 15,
+            (combineHi >>> 15) & 31,
+            (combineLo >>> 15) & 7,
+            z4,
+            tex0,
+            slot0.primColor,
+            shade,
+            slot0.envColor,
+            primLod,
+          );
+          const a0 = evalN64CcAlpha(
+            (combineHi >>> 12) & 7,
+            (combineLo >>> 12) & 7,
+            (combineHi >>> 9) & 7,
+            (combineLo >>> 9) & 7,
+            z4,
+            tex0,
+            slot0.primColor,
+            shade,
+            slot0.envColor,
+            primLod,
+          );
+          const c0: [number, number, number, number] = [rgb0[0], rgb0[1], rgb0[2], a0];
+          if (cycleType === 1) {
+            const rgb1 = evalN64CcRgb(
+              (combineHi >>> 5) & 15,
+              (combineLo >>> 24) & 15,
+              combineHi & 31,
+              (combineLo >>> 6) & 7,
+              c0,
+              tex0,
+              slot0.primColor,
+              shade,
+              slot0.envColor,
+              primLod,
+            );
+            const a1 = evalN64CcAlpha(
+              (combineLo >>> 21) & 7,
+              (combineLo >>> 3) & 7,
+              (combineLo >>> 18) & 7,
+              combineLo & 7,
+              c0,
+              tex0,
+              slot0.primColor,
+              shade,
+              slot0.envColor,
+              primLod,
+            );
+            comb = [rgb1[0], rgb1[1], rgb1[2], a1];
+          } else {
+            comb = c0;
+          }
+        } else if (vTextured) {
+          comb = [tex0[0] * shade[0], tex0[1] * shade[1], tex0[2] * shade[2], tex0[3] * shade[3]];
+        }
+
+        if (alphaCmpEn && comb[3] < slot0.blendColor[3]) continue;
+        if (cvgXAlpha && comb[3] < 0.004) continue;
+
+        let outR = comb[0];
+        let outG = comb[1];
+        let outB = comb[2];
+        if (fogEn) {
+          outR = outR * (1 - fogF) + slot0.fogColor[0] * fogF;
+          outG = outG * (1 - fogF) + slot0.fogColor[1] * fogF;
+          outB = outB * (1 - fogF) + slot0.fogColor[2] * fogF;
+        }
+
+        depthBuf[pidx] = z;
+        const off = pidx * 4;
+        activeTargetPixels[off] = Math.round(Math.max(0, Math.min(1, outR)) * 255);
+        activeTargetPixels[off + 1] = Math.round(Math.max(0, Math.min(1, outG)) * 255);
+        activeTargetPixels[off + 2] = Math.round(Math.max(0, Math.min(1, outB)) * 255);
+        activeTargetPixels[off + 3] = Math.round(Math.max(0, Math.min(1, comb[3])) * 255);
+      }
+    }
+  };
+
+  for (const cmd of iterateGpuCommands(cmdBytes)) {
+    commandCount++;
+    switch (cmd.opcode) {
+      case GpuCommandOpcode.BeginPass: {
+        passCount++;
+        activeRenderTargetId = cmd.renderTargetId;
+        activeTargetPixels =
+          cmd.renderTargetId >= 1 && cmd.renderTargetId <= N64_VIRTUAL_RTT_POOL_SIZE
+            ? ensureRttBuffer(cmd.renderTargetId - 1)
+            : pixels;
+        if ((cmd.clearFlags & 1) !== 0) {
+          const r = cmd.clearRgba & 0xff;
+          const g = (cmd.clearRgba >>> 8) & 0xff;
+          const b = (cmd.clearRgba >>> 16) & 0xff;
+          const a = (cmd.clearRgba >>> 24) & 0xff;
+          for (let i = 0; i < activeTargetPixels.length; i += 4) {
+            activeTargetPixels[i] = r;
+            activeTargetPixels[i + 1] = g;
+            activeTargetPixels[i + 2] = b;
+            activeTargetPixels[i + 3] = a;
+          }
+        }
+        if ((cmd.clearFlags & 2) !== 0) {
+          depthBuf.fill(cmd.clearDepth);
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindPipeline: {
+        bindPipelineFlags = cmd.flags;
+        break;
+      }
+      case GpuCommandOpcode.SetViewport:
+        viewport = {
+          x: Math.round(cmd.x * scale),
+          y: Math.round(cmd.y * scale),
+          width: Math.max(1, Math.round(cmd.width * scale)),
+          height: Math.max(1, Math.round(cmd.height * scale)),
+        };
+        break;
+      case GpuCommandOpcode.SetScissor:
+        scissor = {
+          x: cmd.x * scale,
+          y: cmd.y * scale,
+          width: cmd.width * scale,
+          height: cmd.height * scale,
+        };
+        break;
+      case GpuCommandOpcode.UploadTexture: {
+        const existing = texCache.get(cmd.contentHash);
+        if (existing) {
+          textureCacheHits++;
+        } else {
+          texturesUploaded++;
+          texCache.set(cmd.contentHash, {
+            width: Math.max(1, cmd.width),
+            height: Math.max(1, cmd.height),
+            texFlags: cmd.texFlags,
+            rgba: new Uint8Array(cmd.data),
+          });
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindTexture:
+        activeTex = texCache.get(cmd.contentHash) ?? null;
+        break;
+      case GpuCommandOpcode.SetUniforms:
+        if (cmd.slot === 0) {
+          slot0 = unpackN64RdpUniformSlot0(cmd.data);
+        } else if (cmd.slot === N64_RDP_LLE_SLOT) {
+          rdp1Payload = unpackN64Rdp1Payload(cmd.data);
+        }
+        break;
+      case GpuCommandOpcode.UploadVertices: {
+        vertexStrideFloats = Math.max(12, Math.floor(cmd.strideBytes / 4));
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        verticesF32 = new Float32Array(aligned.buffer, 0, Math.floor(aligned.byteLength / 4));
+        break;
+      }
+      case GpuCommandOpcode.UploadIndices: {
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        if (cmd.indexFormat === GpuIndexFormat.Uint32) {
+          indicesU32 = new Uint32Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU16 = null;
+        } else {
+          indicesU16 = new Uint16Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU32 = null;
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawArrays: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i += 3) {
+            rasterizeHleTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i++) {
+            rasterizeHleTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawIndexed: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
+        const getIdx = (pos: number): number =>
+          (indicesU32 ? (indicesU32[pos] ?? 0) : (indicesU16?.[pos] ?? 0)) + cmd.baseVertex;
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.indexCount; i += 3) {
+            rasterizeHleTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.indexCount; i++) {
+            rasterizeHleTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.CaptureVirtualRtt: {
+        rttCaptures++;
+        const rttIdx = resolveN64RttSlotIndex(cmd.rttId);
+        const srcBuf =
+          activeRenderTargetId >= 1 && activeRenderTargetId <= N64_VIRTUAL_RTT_POOL_SIZE
+            ? ensureRttBuffer(activeRenderTargetId - 1)
+            : pixels;
+        const dstBuf = ensureRttBuffer(rttIdx);
+        if (dstBuf !== srcBuf) dstBuf.set(srcBuf);
+        break;
+      }
+      case GpuCommandOpcode.BindVirtualRtt: {
+        rttBinds++;
+        const rttIdx = resolveN64RttSlotIndex(cmd.rttId);
+        const captured = rttPool[rttIdx];
+        if (captured) {
+          activeTex = { width, height, texFlags: 0, rgba: captured };
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return {
+    width,
+    height,
+    displayWidth: disp.width,
+    displayHeight: disp.height,
+    internalScale: scale,
+    computeLleExecuted: false,
+    bindPipelineFlags,
+    pixels,
+    rttPool,
+    slot0,
+    rdp1Payload,
+    tmemLoaded,
+    metrics: {
+      backend: "webgpu",
+      internalScale: scale,
+      targetWidth: width,
+      targetHeight: height,
+      commandCount,
+      passCount,
+      drawCalls,
+      trianglesSubmitted,
+      texturesUploaded,
+      textureCacheHits,
+      textureCacheSize: texCache.size,
+      rttCaptures,
+      rttBinds,
+      gpuMs: performance.now() - t0,
+      computeLleDispatched: false,
     },
   };
 }

@@ -23,6 +23,14 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type N643dScale,
+  type N64ControllerPaks,
+  type N64PakKind,
+  type N64RdpMode,
+  type N64Region,
+  type N64RspMode,
+  type N64RuntimeConfig,
+  type N64VideoOptions,
   type Nds3dScale,
   type NdsRuntimeConfig,
   type Pc88BootMode,
@@ -132,6 +140,7 @@ export interface WorkerReadyEvent {
   readonly smsConfig?: SmsRuntimeConfig;
   readonly x68kConfig?: X68kRuntimeConfig;
   readonly x68kCowStats?: X68kCowOverlayStats;
+  readonly n64Config?: N64RuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -198,6 +207,25 @@ export interface SmsProfileUpdatedEvent {
   readonly nativeFpsDen: number;
 }
 
+export interface N64ConfigUpdatedEvent {
+  readonly config: N64RuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface N64RegionUpdatedEvent {
+  readonly region: N64Region;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface N64ControllerPakUpdatedEvent {
+  readonly port: number;
+  readonly pak: N64PakKind;
+  readonly controllerPaks: N64ControllerPaks;
+}
+
 export interface PsxDiscSwappedEvent {
   readonly name: string;
   readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
@@ -256,6 +284,10 @@ export interface WorkerClientCallbacks {
   onMdVideoOptionsUpdated?(options: MdVideoOptions): void;
   onSmsProfileUpdated?(ev: SmsProfileUpdatedEvent): void;
   onSmsVideoOptionsUpdated?(options: SmsVideoOptions): void;
+  onN64ConfigUpdated?(ev: N64ConfigUpdatedEvent): void;
+  onN64RegionUpdated?(ev: N64RegionUpdatedEvent): void;
+  onN64VideoOptionsUpdated?(options: N64VideoOptions): void;
+  onN64ControllerPakUpdated?(ev: N64ControllerPakUpdatedEvent): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -277,6 +309,7 @@ export interface MainThreadFramePayload {
   readonly nds3dScale?: Nds3dScale;
   readonly psp3dScale?: Psp3dScale;
   readonly psx3dScale?: Psx3dScale;
+  readonly n643dScale?: N643dScale;
 }
 
 /**
@@ -289,7 +322,8 @@ export function presentMainThreadFrame(
   payload: MainThreadFramePayload,
 ): { readonly gpuMs: number; readonly backend: RendererBackendKind } {
   let extra3dMs = 0;
-  const activeScale = payload.psx3dScale ?? payload.psp3dScale ?? payload.nds3dScale ?? 1;
+  const activeScale =
+    payload.n643dScale ?? payload.psx3dScale ?? payload.psp3dScale ?? payload.nds3dScale ?? 1;
   if (renderer.executeGpuCommands) {
     if (payload.gpuCmdBytes && payload.gpuCmdBytes.byteLength > WGP1_HEADER_BYTES) {
       const m3d = renderer.executeGpuCommands(
@@ -299,6 +333,7 @@ export function presentMainThreadFrame(
       );
       extra3dMs = m3d.gpuMs;
     } else if (
+      payload.n643dScale !== undefined ||
       payload.psx3dScale !== undefined ||
       payload.psp3dScale !== undefined ||
       payload.nds3dScale !== undefined ||
@@ -712,6 +747,34 @@ export class EmulatorWorkerClient {
     this.post({ type: "set-sms-video-options", options });
   }
 
+  setN64Config(config: N64RuntimeConfig): void {
+    this.post({ type: "set-n64-config", config });
+  }
+
+  setN64Region(region: N64Region): void {
+    this.post({ type: "set-n64-region", region });
+  }
+
+  setN64RspMode(mode: N64RspMode): void {
+    this.post({ type: "set-n64-rsp-mode", mode });
+  }
+
+  setN64RdpMode(mode: N64RdpMode): void {
+    this.post({ type: "set-n64-rdp-mode", mode });
+  }
+
+  setN64ExpansionPak(enabled: boolean): void {
+    this.post({ type: "set-n64-expansion-pak", enabled });
+  }
+
+  setN64VideoOptions(options: N64VideoOptions): void {
+    this.post({ type: "set-n64-video-options", options });
+  }
+
+  setN64ControllerPak(port: number, pak: N64PakKind): void {
+    this.post({ type: "set-n64-controller-pak", port, pak });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -988,6 +1051,7 @@ export class EmulatorWorkerClient {
           smsConfig: msg.smsConfig,
           x68kConfig: msg.x68kConfig,
           x68kCowStats: msg.x68kCowStats,
+          n64Config: msg.n64Config,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -1018,6 +1082,7 @@ export class EmulatorWorkerClient {
             nds3dScale: msg.nds3dScale,
             psp3dScale: msg.psp3dScale,
             psx3dScale: msg.psx3dScale,
+            n643dScale: msg.n643dScale,
           });
           gpuMs = presented.gpuMs;
           backend = presented.backend;
@@ -1359,6 +1424,39 @@ export class EmulatorWorkerClient {
 
       case "sms-video-options-updated": {
         this.callbacks.onSmsVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "n64-config-updated": {
+        this.callbacks.onN64ConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "n64-region-updated": {
+        this.callbacks.onN64RegionUpdated?.({
+          region: msg.region,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "n64-video-options-updated": {
+        this.callbacks.onN64VideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "n64-controller-pak-updated": {
+        this.callbacks.onN64ControllerPakUpdated?.({
+          port: msg.port,
+          pak: msg.pak,
+          controllerPaks: msg.controllerPaks,
+        });
         break;
       }
 

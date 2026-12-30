@@ -66,10 +66,16 @@ export class WmulCheatPanelElement extends HTMLElement {
               ? "Run a search to inspect live X68000 (24-bit $000000–$BFFFFF) / X68030 (32-bit $01000000+) Main RAM (mock core stores P1 X/Y at $000000/$000001)."
               : this.systemSlug === "pc98"
                 ? "Run a search to inspect live PC-9801 / PC-9821 20-bit Conventional RAM ($00000–$9FFFF) & Extended RAM (mock core stores P1 X/Y at $00000/$00001)."
-                : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+                : this.systemSlug === "n64"
+                  ? "Run a search to inspect live N64 4/8 MiB RDRAM (0x80000000–0x807FFFFF; mock core stores P1 X/Y at $000000/$000001)."
+                  : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
     const addrPadWidth =
-      this.systemSlug === "x68k" ? 6 : this.systemSlug === "pc98" ? 5 : 4;
+      this.systemSlug === "x68k" || this.systemSlug === "n64"
+        ? 6
+        : this.systemSlug === "pc98"
+          ? 5
+          : 4;
     const formatAddr = (addr: number): string =>
       `$${addr.toString(16).toUpperCase().padStart(addr > 0xffffff ? 8 : addr > 0xfffff && this.systemSlug === "pc98" ? 6 : addrPadWidth, "0")}`;
 
@@ -168,7 +174,12 @@ export class WmulCheatPanelElement extends HTMLElement {
       btn.addEventListener("click", () => {
         const addr = Number(btn.dataset.ramFreeze ?? 0);
         const val = Number(btn.dataset.ramVal ?? 0);
-        const width = addr > 0xffffff ? 8 : this.systemSlug === "x68k" ? 6 : 4;
+        const width =
+          addr > 0xffffff
+            ? 8
+            : this.systemSlug === "x68k" || this.systemSlug === "n64"
+              ? 6
+              : 4;
         const hexAddr = addr.toString(16).toUpperCase().padStart(width, "0");
         const hexCode = `${hexAddr}:${val.toString(16).toUpperCase().padStart(2, "0")}`;
         this.emit("wmul:cheat-add", { code: hexCode, name: `Freeze $${hexAddr}` });

@@ -5,9 +5,12 @@
 // Korean 2-bulsik) + keyboard-capture toggle, and relative Mouse Pointer Lock controls.
 
 import {
+  DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
   type KeyboardLayoutId,
   type MdPadMode,
+  type N64ControllerPaks,
+  type N64PakKind,
   type PcePadConfig,
   type PcePadMode,
   type PsxControllerMode,
@@ -41,6 +44,7 @@ export interface InputMapperExtraState {
   readonly pcePadConfig?: PcePadConfig;
   readonly mdPadMode?: MdPadMode;
   readonly x68kJoypadMode?: X68kJoypadMode;
+  readonly n64ControllerPaks?: N64ControllerPaks;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -59,6 +63,9 @@ export class WmulInputMapperElement extends HTMLElement {
   private pcePadConfig: PcePadConfig = { ...DEFAULT_PCE_PAD_CONFIG };
   private mdPadMode: MdPadMode = "6button";
   private x68kJoypadMode: X68kJoypadMode = "6-button";
+  private n64ControllerPaks: N64ControllerPaks = [
+    ...DEFAULT_N64_RUNTIME_CONFIG.controllerPaks,
+  ] as N64ControllerPaks;
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -85,6 +92,9 @@ export class WmulInputMapperElement extends HTMLElement {
       if (extra.pcePadConfig !== undefined) this.pcePadConfig = { ...extra.pcePadConfig };
       if (extra.mdPadMode !== undefined) this.mdPadMode = extra.mdPadMode;
       if (extra.x68kJoypadMode !== undefined) this.x68kJoypadMode = extra.x68kJoypadMode;
+      if (extra.n64ControllerPaks !== undefined) {
+        this.n64ControllerPaks = [...extra.n64ControllerPaks] as N64ControllerPaks;
+      }
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
     }
@@ -409,6 +419,31 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isN64 = this.descriptor?.slug === "n64";
+    const n64ControlsHtml = isN64
+      ? `
+          <div class="wmul-port-card" data-el="n64-controls-card">
+            <h4>N64 4P Controllers, Octagonal Gate &amp; Paks</h4>
+            ${[0, 1, 2, 3]
+              .map((portIdx) => {
+                const pak = this.n64ControllerPaks[portIdx] ?? "mempak";
+                return `
+                  <div class="wmul-field">
+                    <label for="wmul-n64-pak-${portIdx}">Port ${portIdx + 1} Expansion Pak</label>
+                    <select id="wmul-n64-pak-${portIdx}" class="wmul-select" data-n64-pak-port="${portIdx}">
+                      <option value="mempak" ${pak === "mempak" ? "selected" : ""}>Controller Pak (32 KiB OPFS)</option>
+                      <option value="rumble" ${pak === "rumble" ? "selected" : ""}>Rumble Pak (Web Gamepad Haptics)</option>
+                      <option value="none" ${pak === "none" ? "selected" : ""}>None</option>
+                    </select>
+                  </div>
+                `;
+              })
+              .join("")}
+            <p class="wmul-hint">4P N64 pads apply octagonal-gate analog clamping (cardinal ±1.0, 45° diagonal ±0.707) and route 4P Rumble Pak motor telemetry to connected Web Gamepads via <code>vibrationActuator</code>.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -470,6 +505,7 @@ export class WmulInputMapperElement extends HTMLElement {
         ${mdControlsHtml}
         ${smsControlsHtml}
         ${x68kControlsHtml}
+        ${n64ControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -547,6 +583,17 @@ export class WmulInputMapperElement extends HTMLElement {
       const mode = (ev.target as HTMLSelectElement).value as X68kJoypadMode;
       this.x68kJoypadMode = mode;
       this.emit("wmul:x68k-joypad-mode-change", { mode });
+    });
+
+    this.querySelectorAll<HTMLSelectElement>("[data-n64-pak-port]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const port = Number(sel.dataset.n64PakPort);
+        const pak = sel.value as N64PakKind;
+        if (port >= 0 && port <= 3) {
+          this.n64ControllerPaks[port] = pak;
+          this.emit("wmul:n64-controller-pak-change", { port, pak });
+        }
+      });
     });
 
     this.querySelector<HTMLButtonElement>('[data-el="reset-keys"]')?.addEventListener("click", () => {

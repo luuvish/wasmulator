@@ -34,6 +34,8 @@ import {
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_N64_RUNTIME_CONFIG,
+  DEFAULT_N64_VIDEO_OPTIONS,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
@@ -50,6 +52,9 @@ import {
   MD_NTSC_FPS,
   MD_PAL_FPS,
   MD_REGION_CODE,
+  N64_MEDIA_SLOT,
+  N64_NTSC_FPS,
+  N64_PAL_FPS,
   NDS_MEDIA_SLOT,
   normalizeRumbleState,
   PC88_FPS_15KHZ,
@@ -97,6 +102,13 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type N64ControllerPaks,
+  type N64PakKind,
+  type N64RdpMode,
+  type N64Region,
+  type N64RspMode,
+  type N64RuntimeConfig,
+  type N64VideoOptions,
   type Nds3dScale,
   type Pc88BootMode,
   type Pc88DiskSlotInfo,
@@ -236,6 +248,25 @@ export interface WasmBridgeMachineInstance {
     spritesEnabled: boolean,
     bgEnabled: boolean,
     extendedSpriteLimit: boolean,
+  ): void;
+  set_n64_rsp_mode?(mode: string): void;
+  set_n64_rdp_mode?(mode: string): void;
+  set_n64_expansion_pak?(enabled: boolean): void;
+  set_n64_video_options?(
+    scale: number,
+    viAaDivot: boolean,
+    viGamma: boolean,
+    widescreen16x9: boolean,
+  ): void;
+  set_n64_controller_pak?(port: number, pak: string): void;
+  set_n64_config?(
+    rspMode: string,
+    rdpMode: string,
+    expansionPak: boolean,
+    scale: number,
+    viAaDivot: boolean,
+    viGamma: boolean,
+    widescreen16x9: boolean,
   ): void;
   x68k_cow_stats_json?(): string;
   export_x68k_cow_overlay?(): Uint8Array;
@@ -577,6 +608,11 @@ export class WasmHybridCore implements CoreInstance {
     videoOptions: { ...DEFAULT_X68K_VIDEO_OPTIONS },
   };
   private x68kHddName: string | null = null;
+  private n64Config: N64RuntimeConfig = {
+    ...DEFAULT_N64_RUNTIME_CONFIG,
+    controllerPaks: [...DEFAULT_N64_RUNTIME_CONFIG.controllerPaks] as N64ControllerPaks,
+    videoOptions: { ...DEFAULT_N64_VIDEO_OPTIONS },
+  };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -1707,6 +1743,117 @@ export class WasmHybridCore implements CoreInstance {
     return { ...this.smsVideoOptions };
   }
 
+  setN64Region(region: N64Region): void {
+    const norm: N64Region = region === "ntsc" || region === "pal" ? region : "auto";
+    this.n64Config = { ...this.n64Config, region: norm };
+    this.bridge.set_region?.(norm);
+    if (this.descriptor.slug === "n64") {
+      const fps = norm === "pal" ? N64_PAL_FPS : N64_NTSC_FPS;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getN64Region(): N64Region {
+    return this.n64Config.region;
+  }
+
+  setN64RspMode(mode: N64RspMode): void {
+    const norm: N64RspMode = mode === "hle" ? "hle" : "lle";
+    this.n64Config = { ...this.n64Config, rspMode: norm };
+    this.bridge.set_n64_rsp_mode?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setN64RdpMode(mode: N64RdpMode): void {
+    const norm: N64RdpMode = mode === "hle" ? "hle" : "webgpu-lle";
+    this.n64Config = {
+      ...this.n64Config,
+      videoOptions: { ...this.n64Config.videoOptions, rdpMode: norm },
+    };
+    this.bridge.set_n64_rdp_mode?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setN64ExpansionPak(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.n64Config = { ...this.n64Config, expansionPak: norm };
+    this.bridge.set_n64_expansion_pak?.(norm);
+    if (this.descriptor.slug === "n64") {
+      this.descriptor = {
+        ...this.descriptor,
+        defaultRewindStride: norm ? 8 : 6,
+      };
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setN64VideoOptions(options: N64VideoOptions): void {
+    const rawScale = options.internalScale;
+    const internalScale: 1 | 2 | 3 | 4 =
+      rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+    const next: N64VideoOptions = {
+      internalScale,
+      rdpMode: options.rdpMode === "hle" ? "hle" : "webgpu-lle",
+      viAaDivot: Boolean(options.viAaDivot),
+      viGamma: Boolean(options.viGamma),
+      widescreen16x9: Boolean(options.widescreen16x9),
+    };
+    this.n64Config = { ...this.n64Config, videoOptions: next };
+    this.bridge.set_n64_rdp_mode?.(next.rdpMode);
+    this.bridge.set_n64_video_options?.(
+      next.internalScale,
+      next.viAaDivot,
+      next.viGamma,
+      next.widescreen16x9,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setN64ControllerPak(port: number, pak: N64PakKind): void {
+    if (port < 0 || port > 3) return;
+    const norm: N64PakKind = pak === "mempak" || pak === "rumble" ? pak : "none";
+    const nextPaks: N64ControllerPaks = [...this.n64Config.controllerPaks];
+    nextPaks[port] = norm;
+    this.n64Config = { ...this.n64Config, controllerPaks: nextPaks };
+    this.bridge.set_n64_controller_pak?.(port, norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setN64Config(config: N64RuntimeConfig): void {
+    this.setN64Region(config.region);
+    this.setN64RspMode(config.rspMode);
+    this.setN64ExpansionPak(config.expansionPak);
+    this.setN64VideoOptions(config.videoOptions);
+    for (let p = 0; p < 4; p++) {
+      this.setN64ControllerPak(p, config.controllerPaks[p] ?? "none");
+    }
+    this.bridge.set_n64_config?.(
+      this.n64Config.rspMode,
+      this.n64Config.videoOptions.rdpMode,
+      this.n64Config.expansionPak,
+      this.n64Config.videoOptions.internalScale,
+      this.n64Config.videoOptions.viAaDivot,
+      this.n64Config.videoOptions.viGamma,
+      this.n64Config.videoOptions.widescreen16x9,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getN64Config(): N64RuntimeConfig {
+    return {
+      region: this.n64Config.region,
+      rspMode: this.n64Config.rspMode,
+      expansionPak: this.n64Config.expansionPak,
+      controllerPaks: [...this.n64Config.controllerPaks] as N64ControllerPaks,
+      videoOptions: { ...this.n64Config.videoOptions },
+    };
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -2087,6 +2234,9 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "sms") {
       return this.getMediaBytes(SMS_MEDIA_SLOT.SAVE);
     }
+    if (this.descriptor.slug === "n64") {
+      return this.getMediaBytes(N64_MEDIA_SLOT.SAVE);
+    }
     return null;
   }
 
@@ -2135,6 +2285,10 @@ export class WasmHybridCore implements CoreInstance {
       this.bridge.mount_media(SMS_MEDIA_SLOT.SAVE, bytes, true);
       this.mountedWritableSlots.set(SMS_MEDIA_SLOT.SAVE, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "n64" && bytes.byteLength > 0) {
+      this.bridge.mount_media(N64_MEDIA_SLOT.SAVE, bytes, true);
+      this.mountedWritableSlots.set(N64_MEDIA_SLOT.SAVE, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
     }
   }
 
@@ -2176,7 +2330,8 @@ export class WasmHybridCore implements CoreInstance {
       }
       if (regions[0] && regions[0].size > 0) {
         this.ramRegionId = regions[0].id ?? 0;
-        this.ramRegionSize = Math.min(regions[0].size, 1024 * 1024);
+        const cap = this.descriptor.slug === "n64" ? 8 * 1024 * 1024 : 1024 * 1024;
+        this.ramRegionSize = Math.min(regions[0].size, cap);
       }
     } catch {
       this.ramRegionId = 0;
@@ -2207,6 +2362,7 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   sms: "WasmulatorSms",
   x68k: "WasmulatorX68k",
   pc98: "WasmulatorPc98",
+  n64: "WasmulatorN64",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {
