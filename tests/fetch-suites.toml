@@ -4899,12 +4899,6 @@ sha256 = "5c46e19ff2ad6ff37ef2dba69aa62f4fd215f11608e3056f7a0c91c68b319c6f"
 #   VR4300i CPU, COP0/TLB, exceptions, memory widths & RSP automated self-checking ROM.
 #   Build: `cargo +stable install nust64 --version 0.4.1 --locked && cargo run --release`
 #   Target path: `local/test-suites/n64/systemtest/n64-systemtest.z64`
-# - PeterLemon/N64 (Unlicense, verified root `LICENSE`):
-#   https://github.com/PeterLemon/N64
-#   Bare-metal MIPS III `CPUTest/` (ALU/LOADSTORE/COP0/CP1 FPU/TIMING), `RSPTest/`
-#   (`CPU/` + `CP2/` 128-bit Vector Unit), `RDP/`, and `HelloWorld/`.
-#   Build: ARM9 `bass` assembler (`make.bat`) -> `local/test-suites/n64/peterlemon/*.n64`
-#   (Verify exact commit SHA & prebuilt `.N64` paths online before adding raw file pins.)
 # - HailToDodongo/snapper64 (MIT, verified root `LICENSE`):
 #   https://github.com/HailToDodongo/snapper64
 #   Self-testing snapshot-based RDP color & coverage verification ROM (hardware captures).
@@ -4922,75 +4916,170 @@ sha256 = "5c46e19ff2ad6ff37ef2dba69aa62f4fd215f11608e3056f7a0c91c68b319c6f"
 #   https://github.com/HailToDodongo/tiny3d
 #   Open N64 SDK & 3D RSP/RDP ucode example ROMs (`make examples`).
 #
-# Staged prebuilt permissive `.z64` suites awaiting online SHA-256 verification:
-# Kept commented out because the build sandbox is offline and
-# `tools/test-fetch/test_fetch_suites.py` enforces real 64-hex SHA-256 pins on every
-# active entry (NEVER fabricate a SHA-256 digest!).
-#
-# Maintainer pin workflow once online:
-#   1. Uncomment the `[[suites]]` blocks below and pin exact upstream commit SHAs
-#      in `license_url` / `raw.githubusercontent.com` URLs.
-#   2. Run: `python3 tools/test-fetch/fetch-suites.py --system n64 --print-sha256`
-#   3. Replace each `UNVERIFIED_PIN_REQUIRED` with the exact 64-hex SHA-256 printed.
-#   4. Verify:
-#      `python3 tools/test-fetch/fetch-suites.py --system n64`
-#      `python3 tools/test-fetch/fetch-suites.py --system n64 --verify-only`
-#      `python3 -m unittest tools/test-fetch/test_fetch_suites.py`
-#
-# [[suites]]
-# id = "n64-hash-bench"
-# system = "n64"
-# tier = 2
-# description = "dmang-dev/hash-bench-n64 MIT 64-bit VR4300i MIPS III 32-algorithm hash benchmark & COP0 COUNT timer ROM (libdragon IPL3)"
-# upstream_repo = "https://github.com/dmang-dev/hash-bench-n64"
-# license = "MIT"
-# license_url = "https://github.com/dmang-dev/hash-bench-n64/blob/<PIN_COMMIT_SHA>/LICENSE"
-# attribution = "dmang-dev"
-#
-# [[suites.assets]]
-# id = "hash-bench-n64-z64"
-# kind = "file"
-# url = "https://raw.githubusercontent.com/dmang-dev/hash-bench-n64/<PIN_COMMIT_SHA>/hash-bench-n64.z64"
-# dest = "n64/hash-bench/hash-bench-n64.z64"
-# sha256 = "UNVERIFIED_PIN_REQUIRED"
-#
-# [[suites]]
-# id = "n64-small64"
-# system = "n64"
-# tier = 2
-# description = "rasky/small64 v1.1 MIT 4K N64 intro exercising custom RSP microcode, RDP 3D rasterization, and audio synthesis (NTSC & PAL)"
-# upstream_repo = "https://github.com/rasky/small64"
-# license = "MIT"
-# license_url = "https://github.com/rasky/small64/blob/v1.1/LICENSE"
-# attribution = "Giovanni Bajo (rasky), Max Bebok (HailToDodongo), Phire, Pestis"
-#
-# [[suites.assets]]
-# id = "small64-v1.1-ntsc"
-# kind = "file"
-# url = "https://github.com/rasky/small64/releases/download/v1.1/small64_ntsc.z64"
-# dest = "n64/small64/small64_ntsc.z64"
-# sha256 = "UNVERIFIED_PIN_REQUIRED"
-#
-# [[suites.assets]]
-# id = "small64-v1.1-pal"
-# kind = "file"
-# url = "https://github.com/rasky/small64/releases/download/v1.1/small64_pal.z64"
-# dest = "n64/small64/small64_pal.z64"
-# sha256 = "UNVERIFIED_PIN_REQUIRED"
-#
-# [[suites]]
-# id = "n64-controller-test"
-# system = "n64"
-# tier = 2
-# description = "Ryzee119/n64_controller_test build-202008190836 MIT libdragon 4P N64 controller, analog stick, Rumble Pak, Controller Pak & Transfer Pak diagnostic ROM"
-# upstream_repo = "https://github.com/Ryzee119/n64_controller_test"
-# license = "MIT"
-# license_url = "https://github.com/Ryzee119/n64_controller_test/blob/c5a7829/LICENSE"
-# attribution = "Ryzee119"
-#
-# [[suites.assets]]
-# id = "n64-controller-test-main-z64"
-# kind = "file"
-# url = "https://github.com/Ryzee119/n64_controller_test/releases/download/build-202008190836/main.z64"
-# dest = "n64/controller-test/main.z64"
-# sha256 = "UNVERIFIED_PIN_REQUIRED"
+# Verified SHA-256 pinned permissive N64 hardware test & homebrew ROM suites:
+
+[[suites]]
+id = "n64-hash-bench"
+system = "n64"
+tier = 2
+description = "dmang-dev/hash-bench-n64 MIT 64-bit VR4300i MIPS III 32-algorithm hash benchmark & COP0 COUNT timer ROM (libdragon IPL3)"
+upstream_repo = "https://github.com/dmang-dev/hash-bench-n64"
+license = "MIT"
+license_url = "https://github.com/dmang-dev/hash-bench-n64/blob/93ac38fc0035557558711ed02f35cd8b0f2a4ac5/LICENSE"
+attribution = "dmang-dev"
+
+[[suites.assets]]
+id = "hash-bench-n64-z64"
+kind = "file"
+url = "https://raw.githubusercontent.com/dmang-dev/hash-bench-n64/93ac38fc0035557558711ed02f35cd8b0f2a4ac5/hash-bench-n64.z64"
+dest = "n64/hash-bench/hash-bench-n64.z64"
+sha256 = "f1fb12f779d9cc9ade07aa00cb3683b1adf89c5c5a282f83e1cf05b0caedd108"
+
+[[suites]]
+id = "n64-small64"
+system = "n64"
+tier = 2
+description = "rasky/small64 v1.1 MIT 4K N64 intro exercising custom RSP microcode, RDP 3D rasterization, and audio synthesis (NTSC & PAL)"
+upstream_repo = "https://github.com/rasky/small64"
+license = "MIT"
+license_url = "https://github.com/rasky/small64/blob/v1.1/LICENSE"
+attribution = "Giovanni Bajo (rasky), Max Bebok (HailToDodongo), Phire, Pestis"
+
+[[suites.assets]]
+id = "small64-v1.1-ntsc"
+kind = "file"
+url = "https://github.com/rasky/small64/releases/download/v1.1/small64_ntsc.z64"
+dest = "n64/small64/small64_ntsc.z64"
+sha256 = "fe9b9915dc1de8c5207fd229a312063d43eb49aeaea443839e2653f9e44eebef"
+
+[[suites.assets]]
+id = "small64-v1.1-pal"
+kind = "file"
+url = "https://github.com/rasky/small64/releases/download/v1.1/small64_pal.z64"
+dest = "n64/small64/small64_pal.z64"
+sha256 = "ec6c5ec6a5d33ee664cf46ff2a7a650a2c230534fd9124116380f366dfdbc48b"
+
+[[suites]]
+id = "n64-controller-test"
+system = "n64"
+tier = 2
+description = "Ryzee119/n64_controller_test build-202008190836 MIT libdragon 4P N64 controller, analog stick, Rumble Pak, Controller Pak & Transfer Pak diagnostic ROM"
+upstream_repo = "https://github.com/Ryzee119/n64_controller_test"
+license = "MIT"
+license_url = "https://github.com/Ryzee119/n64_controller_test/blob/c5a7829/LICENSE"
+attribution = "Ryzee119"
+
+[[suites.assets]]
+id = "n64-controller-test-main-z64"
+kind = "file"
+url = "https://github.com/Ryzee119/n64_controller_test/releases/download/build-202008190836/main.z64"
+dest = "n64/controller-test/main.z64"
+sha256 = "6b042a945797401b2fb4f6dea11ace65ea07ebf6557830b7bda665826a0a2b2b"
+
+[[suites]]
+id = "n64-peterlemon"
+system = "n64"
+tier = 2
+description = "PeterLemon/N64 Unlicense bare-metal VR4300i CPU, COP0, COP1 FPU, RSP CP2 VU, RDP, and HelloWorld verification ROMs"
+upstream_repo = "https://github.com/PeterLemon/N64"
+license = "Unlicense"
+license_url = "https://github.com/PeterLemon/N64/blob/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/LICENSE"
+attribution = "Peter Lemon (krom)"
+
+[[suites.assets]]
+id = "peterlemon-helloworld-cpu-16bpp"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/HelloWorld/16BPP/HelloWorldCPU320x240/HelloWorldCPU16BPP320X240.N64"
+dest = "n64/peterlemon/HelloWorld_16BPP_HelloWorldCPU320x240_HelloWorldCPU16BPP320X240.N64"
+sha256 = "3635a9379d908fd8ed0bf5de80512b0a51dac73ff34c9f3931e7f89db88ab074"
+
+[[suites.assets]]
+id = "peterlemon-helloworld-rdp-16bpp"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/HelloWorld/16BPP/HelloWorldRDP320x240/HelloWorldRDP16BPP320X240.N64"
+dest = "n64/peterlemon/HelloWorld_16BPP_HelloWorldRDP320x240_HelloWorldRDP16BPP320X240.N64"
+sha256 = "74e63bf025d1c075f0d8d47c510ed80fa245098e622330bdcc3cf5a23818ceed"
+
+[[suites.assets]]
+id = "peterlemon-cputest-cpu-add"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/CPUTest/CPU/ADD/CPUADD.N64"
+dest = "n64/peterlemon/CPUTest_CPU_ADD_CPUADD.N64"
+sha256 = "eeae7f56e932386659bdebdfd33d5e4221832d1807523218a6cd6db0b9fb0526"
+
+[[suites.assets]]
+id = "peterlemon-cputest-cpu-dadd"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/CPUTest/CPU/DADD/CPUDADD.N64"
+dest = "n64/peterlemon/CPUTest_CPU_DADD_CPUDADD.N64"
+sha256 = "bc3146866a06d25c63db430f38d2cdcc2119903014bbda7f83eaa8d8f8b43095"
+
+[[suites.assets]]
+id = "peterlemon-cputest-cp0-register"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/CPUTest/CP0/COP0Register/COP0Register.N64"
+dest = "n64/peterlemon/CPUTest_CP0_COP0Register_COP0Register.N64"
+sha256 = "49b54ea468ca8fab05f6da83c22eb73e9df2ee8fcfc9bae6490afbdfb7982a81"
+
+[[suites.assets]]
+id = "peterlemon-cputest-cp1-add"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/CPUTest/CP1/ADD/CP1ADD.N64"
+dest = "n64/peterlemon/CPUTest_CP1_ADD_CP1ADD.N64"
+sha256 = "18ed186e7e2f11117e1d45c36294836b93e1e488fb02974e67879860a2e05d3c"
+
+[[suites.assets]]
+id = "peterlemon-cputest-cp1-cvt"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/CPUTest/CP1/CVT/CP1CVT.N64"
+dest = "n64/peterlemon/CPUTest_CP1_CVT_CP1CVT.N64"
+sha256 = "0a554be283a392eacd0305952c76547263be03b900cb300a7b330daadb3dd645"
+
+[[suites.assets]]
+id = "peterlemon-rsptest-cpu-add"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RSPTest/CPU/ADD/RSPCPUADD.N64"
+dest = "n64/peterlemon/RSPTest_CPU_ADD_RSPCPUADD.N64"
+sha256 = "bf59bde37eb24654273cec3db78848255705728769a731e240773bb7df2ab2d0"
+
+[[suites.assets]]
+id = "peterlemon-rsptest-cp2-vadd"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RSPTest/CP2/VADD/RSPCP2VADD.N64"
+dest = "n64/peterlemon/RSPTest_CP2_VADD_RSPCP2VADD.N64"
+sha256 = "cd5abc4b860fd86246e1231f0d75857e42247aeb2491125e27a7eaeebc9e0e5f"
+
+[[suites.assets]]
+id = "peterlemon-rsptest-cp2-vrcp"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RSPTest/CP2/VRCP/RSPCP2VRCP.N64"
+dest = "n64/peterlemon/RSPTest_CP2_VRCP_RSPCP2VRCP.N64"
+sha256 = "ebec88e4d6f2b424bdaffca8bcb6eb5f9a166256a3f9076ea646b8efe6943ddb"
+
+[[suites.assets]]
+id = "peterlemon-rdp-fillrect-16bpp"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RDP/16BPP/Rectangle/FillRectangle/FillRectangle320x240/FillRectangle16BPP320X240.N64"
+dest = "n64/peterlemon/RDP_16BPP_Rectangle_FillRectangle_FillRectangle320x240_FillRectangle16BPP320X240.N64"
+sha256 = "b779379c0030ab4cebff047e828f3072640db578f54dcd957684c85fa3fb6b6d"
+
+[[suites.assets]]
+id = "peterlemon-rdp-copytexrect-rgba16"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RDP/16BPP/Rectangle/TextureRectangle/CopyTextureRectangleRGBA16B320x240/CopyTextureRectangle16BPPRGBA16B320X240.N64"
+dest = "n64/peterlemon/RDP_16BPP_Rectangle_TextureRectangle_CopyTextureRectangleRGBA16B320x240_CopyTextureRectangle16BPPRGBA16B320X240.N64"
+sha256 = "eb3ba41bf9d7cd249ae62086b4b8ab71b49f61f4a9e586c0e4d1d556ae929057"
+
+[[suites.assets]]
+id = "peterlemon-rdp-filltriangle-16bpp"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RDP/16BPP/Triangle/FillTriangle/FillTriangle320x240/FillTriangle16BPP320X240.N64"
+dest = "n64/peterlemon/RDP_16BPP_Triangle_FillTriangle_FillTriangle320x240_FillTriangle16BPP320X240.N64"
+sha256 = "37f1b7a7910ae2085168fc4614152aab358b0a46f391b779bc532ebd8cdee293"
+
+[[suites.assets]]
+id = "peterlemon-rdp-cycle1-textriangle-rgba16"
+kind = "file"
+url = "https://raw.githubusercontent.com/PeterLemon/N64/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RDP/16BPP/Triangle/TextureTriangle/Cycle1TextureTriangleRGBA16B320x240/Cycle1TextureTriangle16BPPRGBA16B320X240.N64"
+dest = "n64/peterlemon/RDP_16BPP_Triangle_TextureTriangle_Cycle1TextureTriangleRGBA16B320x240_Cycle1TextureTriangle16BPPRGBA16B320X240.N64"
+sha256 = "c4df03dab3db71cef8a8e7c34ed082fa13b27b97c113e1eba77067b6c5306673"

@@ -134,7 +134,7 @@ expected_hash = ""
 name = "n64-peterlemon-cpu-alu"
 suite = "n64-peterlemon"
 category = "cpu"
-rom = "n64/peterlemon/cputest-cpu-add.n64"
+rom = "n64/peterlemon/CPUTest_CPU_ADD_CPUADD.N64"
 region = "ntsc"
 frames = 120
 required = false
@@ -149,7 +149,7 @@ expected_hash = ""
 name = "n64-peterlemon-fpu-cp1"
 suite = "n64-peterlemon"
 category = "fpu"
-rom = "n64/peterlemon/cputest-cp1-fpu.n64"
+rom = "n64/peterlemon/CPUTest_CP1_ADD_CP1ADD.N64"
 region = "ntsc"
 frames = 120
 required = false
@@ -166,7 +166,7 @@ expected_hash = ""
 name = "n64-peterlemon-rsp-vu"
 suite = "n64-peterlemon"
 category = "rsp"
-rom = "n64/peterlemon/rsptest-cp2-vu.n64"
+rom = "n64/peterlemon/RSPTest_CP2_VADD_RSPCP2VADD.N64"
 region = "ntsc"
 frames = 120
 required = false
@@ -198,11 +198,41 @@ expected_hash = ""
 name = "n64-peterlemon-rdp-primitives"
 suite = "n64-peterlemon"
 category = "rdp"
-rom = "n64/peterlemon/rdp-fillrect.n64"
+rom = "n64/peterlemon/RDP_16BPP_Rectangle_FillRectangle_FillRectangle320x240_FillRectangle16BPP320X240.N64"
 region = "ntsc"
 frames = 120
 required = false
 description = "PeterLemon/N64 (Unlicense): bare-metal RDP FillRect / TexRect primitive & color framebuffer verification ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-peterlemon-helloworld-rdp"
+suite = "n64-peterlemon"
+category = "rdp"
+rom = "n64/peterlemon/HelloWorld_16BPP_HelloWorldRDP320x240_HelloWorldRDP16BPP320X240.N64"
+region = "ntsc"
+frames = 120
+required = false
+description = "PeterLemon/N64 (Unlicense): bare-metal RDP CI4+TLUT multi-texture HelloWorld verification ROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "n64-peterlemon-rdp-filltriangle"
+suite = "n64-peterlemon"
+category = "rdp"
+rom = "n64/peterlemon/RDP_16BPP_Triangle_FillTriangle_FillTriangle320x240_FillTriangle16BPP320X240.N64"
+region = "ntsc"
+frames = 120
+required = false
+description = "PeterLemon/N64 (Unlicense): bare-metal RDP Fill-mode 16BPP FillTriangle rasterization verification ROM"
 
 [cases.pass]
 kind = "framebuffer_hash"

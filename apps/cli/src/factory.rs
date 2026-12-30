@@ -446,6 +446,60 @@ pub fn parse_msx_mapper(raw: &str) -> Result<MapperKind, CliError> {
     })
 }
 
+/// Parses one or more N64 `--n64-pak` specifications into the 4 controller port accessory slots.
+///
+/// Each entry may be a Port 1 shorthand (`<kind>`) or an explicit 1-based port assignment
+/// (`<port>=<kind>`, `port` in `1..=4`), where `<kind>` is `mempak`, `rumble`, or `none`.
+/// Comma-separated entries inside a single flag are also accepted (e.g. `1=rumble,2=none`).
+#[cfg(feature = "sys-n64")]
+pub fn parse_n64_pak_specs(specs: &[String]) -> Result<[N64PakKind; 4], CliError> {
+    let mut paks = [N64PakKind::Mempak; 4];
+    for raw_spec in specs {
+        let trimmed_spec = raw_spec.trim();
+        if trimmed_spec.is_empty() {
+            return Err(CliError::InvalidArgument(String::from(
+                "empty --n64-pak value (expected `<kind>` or `<1..=4>=<kind>` where kind is mempak, rumble, or none)",
+            )));
+        }
+        for part in trimmed_spec.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                return Err(CliError::InvalidArgument(format!(
+                    "empty entry in --n64-pak '{raw_spec}' (expected `<kind>` or `<1..=4>=<kind>`)"
+                )));
+            }
+            let (port_idx, kind_raw) = if let Some((port_str, kind_str)) = item.split_once('=') {
+                let port: u8 = port_str.trim().parse().map_err(|_| {
+                    CliError::InvalidArgument(format!(
+                        "invalid N64 controller port '{}' in '--n64-pak {item}' (expected 1..=4)",
+                        port_str.trim()
+                    ))
+                })?;
+                if !(1..=4).contains(&port) {
+                    return Err(CliError::InvalidArgument(format!(
+                        "invalid N64 controller port '{port}' in '--n64-pak {item}' (expected 1..=4)"
+                    )));
+                }
+                ((port - 1) as usize, kind_str.trim())
+            } else {
+                (0usize, item)
+            };
+            let kind = match kind_raw.to_ascii_lowercase().as_str() {
+                "mempak" | "cpak" | "controller-pak" => N64PakKind::Mempak,
+                "rumble" | "rumble-pak" => N64PakKind::Rumble,
+                "none" | "empty" => N64PakKind::None,
+                _ => {
+                    return Err(CliError::InvalidArgument(format!(
+                        "unknown N64 controller pak '{kind_raw}' (expected one of: mempak, rumble, none)"
+                    )));
+                }
+            };
+            paks[port_idx] = kind;
+        }
+    }
+    Ok(paks)
+}
+
 /// CLI-local [`Machine`] supertrait enabling safe downcasting to concrete system engines
 /// (such as [`MsxMachine`] or [`SnesMachine`]) without modifying `wasmulator-core-api`.
 pub trait CliMachine: Machine + Any {
@@ -1093,8 +1147,8 @@ pub struct MachineLaunchConfig {
     pub n64_vi_gamma: Option<bool>,
     /// Optional N64 16:9 widescreen aspect hack.
     pub n64_widescreen: bool,
-    /// Optional N64 P1 accessory pak (`mempak` [default], `rumble`, `none`).
-    pub n64_pak: Option<String>,
+    /// Optional N64 controller accessory pak specs (`<kind>` for Port 1 or `<1..=4>=<kind>`).
+    pub n64_pak: Vec<String>,
     /// Enable Stage 2A `Vr4300WasmJitBackend` on N64 (`false` = Stage 1 IR).
     pub n64_wasm_jit: bool,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
@@ -1169,7 +1223,7 @@ impl MachineLaunchConfig {
             n64_vi_aa_divot: None,
             n64_vi_gamma: None,
             n64_widescreen: false,
-            n64_pak: None,
+            n64_pak: Vec::new(),
             n64_wasm_jit: false,
             writable_file_backing: true,
         }
@@ -1795,19 +1849,7 @@ impl MachineFactory for DefaultMachineFactory {
                             },
                         },
                     };
-                    let p1_pak = match config.n64_pak.as_deref() {
-                        None => N64PakKind::Mempak,
-                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-                            "mempak" | "cpak" | "controller-pak" => N64PakKind::Mempak,
-                            "rumble" | "rumble-pak" => N64PakKind::Rumble,
-                            "none" | "empty" => N64PakKind::None,
-                            _ => {
-                                return Err(CliError::InvalidArgument(format!(
-                                    "unknown N64 controller pak '{raw}' (expected one of: mempak, rumble, none)"
-                                )));
-                            }
-                        },
-                    };
+                    let controller_paks = parse_n64_pak_specs(&config.n64_pak)?;
                     if config.native_jit && config.n64_wasm_jit {
                         return Err(CliError::InvalidArgument(String::from(
                             "--native-jit and --n64-wasm-jit cannot be enabled together",
@@ -1817,12 +1859,7 @@ impl MachineFactory for DefaultMachineFactory {
                         region,
                         rsp_mode,
                         expansion_pak,
-                        controller_paks: [
-                            p1_pak,
-                            N64PakKind::Mempak,
-                            N64PakKind::Mempak,
-                            N64PakKind::Mempak,
-                        ],
+                        controller_paks,
                         video: N64VideoOptions {
                             internal_scale: scale,
                             rdp_mode,
@@ -4781,7 +4818,12 @@ mod tests {
         cfg.n64_vi_aa_divot = Some(false);
         cfg.n64_vi_gamma = Some(false);
         cfg.n64_widescreen = true;
-        cfg.n64_pak = Some(String::from("rumble"));
+        cfg.n64_pak = vec![
+            String::from("rumble"),
+            String::from("2=none"),
+            String::from("3=mempak"),
+            String::from("4=rumble"),
+        ];
         let mut machine = factory.create(&cfg).unwrap();
         mount_launch_assets(&mut *machine, &cfg).unwrap();
         assert_eq!(machine.descriptor().id, SystemId::N64);
@@ -4792,7 +4834,40 @@ mod tests {
         assert_eq!(n64.video_options().rdp_mode, N64RdpMode::Hle);
         assert_eq!(n64.video_options().internal_scale, 2);
         assert!(n64.video_options().widescreen_16x9);
-        assert_eq!(n64.config().controller_paks[0], N64PakKind::Rumble);
+        assert_eq!(
+            n64.config().controller_paks,
+            [
+                N64PakKind::Rumble,
+                N64PakKind::None,
+                N64PakKind::Mempak,
+                N64PakKind::Rumble,
+            ]
+        );
+
+        // Verify parse_n64_pak_specs shorthand, multi-port override, and error handling.
+        assert_eq!(
+            parse_n64_pak_specs(&[String::from("none")]).unwrap(),
+            [
+                N64PakKind::None,
+                N64PakKind::Mempak,
+                N64PakKind::Mempak,
+                N64PakKind::Mempak,
+            ]
+        );
+        assert_eq!(
+            parse_n64_pak_specs(&[String::from("1=rumble,2=none"), String::from("4=rumble")])
+                .unwrap(),
+            [
+                N64PakKind::Rumble,
+                N64PakKind::None,
+                N64PakKind::Mempak,
+                N64PakKind::Rumble,
+            ]
+        );
+        assert!(parse_n64_pak_specs(&[String::from("0=rumble")]).is_err());
+        assert!(parse_n64_pak_specs(&[String::from("5=rumble")]).is_err());
+        assert!(parse_n64_pak_specs(&[String::from("2=bogus")]).is_err());
+        assert!(parse_n64_pak_specs(&[String::from("")]).is_err());
 
         #[cfg(feature = "native-jit")]
         {

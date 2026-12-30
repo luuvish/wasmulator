@@ -1764,7 +1764,7 @@ pub fn execute_test_suite(
                     n64_vi_aa_divot: det.n64_vi_aa_divot,
                     n64_vi_gamma: det.n64_vi_gamma,
                     n64_widescreen: det.n64_widescreen,
-                    n64_pak: det.n64_pak.clone(),
+                    n64_pak: det.n64_pak.iter().cloned().collect(),
                     n64_wasm_jit: det.n64_wasm_jit,
                     writable_file_backing: false,
                 };
@@ -1930,7 +1930,7 @@ pub fn execute_test_suite(
             n64_vi_aa_divot: case.n64_vi_aa_divot,
             n64_vi_gamma: case.n64_vi_gamma,
             n64_widescreen: case.n64_widescreen,
-            n64_pak: case.n64_pak.clone(),
+            n64_pak: case.n64_pak.iter().cloned().collect(),
             n64_wasm_jit: case.n64_wasm_jit,
             writable_file_backing: false,
         };
