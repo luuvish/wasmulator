@@ -391,6 +391,41 @@ const N64_ANALOG_KEYS: AnalogKeyBindings = {
   right: "KeyD",
 };
 
+const DC_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyX",
+  B: "KeyZ",
+  X: "KeyC",
+  Y: "KeyV",
+  L: "KeyQ",
+  R: "KeyE",
+  START: "Enter",
+};
+
+const DC_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  A: "KeyO",
+  B: "KeyU",
+  X: "KeyP",
+  Y: "BracketLeft",
+  L: "Digit7",
+  R: "Digit9",
+  START: "KeyM",
+};
+
+const DC_ANALOG_KEYS: AnalogKeyBindings = {
+  up: "KeyW",
+  down: "KeyS",
+  left: "KeyA",
+  right: "KeyD",
+};
+
 const DEFAULT_ANALOG_KEYS: AnalogKeyBindings = {
   up: "KeyI",
   down: "KeyK",
@@ -478,11 +513,17 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
             : gamepadIndex === 1
               ? N64_P2_KEYS
               : {}
-          : gamepadIndex === 0
-            ? DEFAULT_P1_KEYS
-            : gamepadIndex === 1
-              ? DEFAULT_P2_KEYS
-              : {};
+          : descriptor.slug === "dc"
+            ? gamepadIndex === 0
+              ? DC_P1_KEYS
+              : gamepadIndex === 1
+                ? DC_P2_KEYS
+                : {}
+            : gamepadIndex === 0
+              ? DEFAULT_P1_KEYS
+              : gamepadIndex === 1
+                ? DEFAULT_P2_KEYS
+                : {};
     const buttons: Record<string, string> = {};
     for (const btn of port.device.buttons) {
       buttons[btn] = defaults[btn] ?? "";
@@ -498,7 +539,11 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
     (p) => p.device.kind === "gamepad" && p.device.axes.length >= 2,
   );
   const defaultAnalog =
-    descriptor.slug === "n64" ? N64_ANALOG_KEYS : DEFAULT_ANALOG_KEYS;
+    descriptor.slug === "n64"
+      ? N64_ANALOG_KEYS
+      : descriptor.slug === "dc"
+        ? DC_ANALOG_KEYS
+        : DEFAULT_ANALOG_KEYS;
   return {
     systemSlug: descriptor.slug,
     ports,
@@ -596,6 +641,17 @@ export function analogTriggerToI16(value: number): number {
 export function analogAxisToPspU8(axisI16: number): number {
   const clamped = Math.max(-32768, Math.min(32767, axisI16 | 0));
   return Math.max(0, Math.min(255, Math.round(((clamped + 32768) / 65535) * 255)));
+}
+
+/** Converts a signed 16-bit `InputFrame` axis (`-32768..32767`) to Dreamcast Maple 8-bit stick axis (`0..255`, center `128`). */
+export function analogAxisToDcU8(axisI16: number): number {
+  return analogAxisToPspU8(axisI16);
+}
+
+/** Converts a signed 16-bit `InputFrame` trigger axis (`0..32767`) to Dreamcast Maple 8-bit analog trigger (`0..255`). */
+export function analogTriggerToDcU8(triggerI16: number): number {
+  const clamped = Math.max(0, Math.min(32767, triggerI16 | 0));
+  return Math.max(0, Math.min(255, Math.round((clamped / 32767) * 255)));
 }
 
 export interface DualRumbleEffectParams {
@@ -741,6 +797,8 @@ export class InputManager {
   private virtualAxis0Y = 0;
   private virtualAxis0RX = 0;
   private virtualAxis0RY = 0;
+  private virtualTrigger0L = 0;
+  private virtualTrigger0R = 0;
   private pointerX = 0;
   private pointerY = 0;
   private pointerButtons = 0;
@@ -799,6 +857,8 @@ export class InputManager {
     this.virtualAxis0Y = 0;
     this.virtualAxis0RX = 0;
     this.virtualAxis0RY = 0;
+    this.virtualTrigger0L = 0;
+    this.virtualTrigger0R = 0;
     if (!this.hasKeyboardMatrix()) {
       this.keyboardCaptureEnabled = false;
       this.manualMatrix.fill(0);
@@ -1078,6 +1138,8 @@ export class InputManager {
       this.virtualAxis0Y = 0;
       this.virtualAxis0RX = 0;
       this.virtualAxis0RY = 0;
+      this.virtualTrigger0L = 0;
+      this.virtualTrigger0R = 0;
       this.relativeDeltaX = 0;
       this.relativeDeltaY = 0;
       this.relativeMouseButtons = 0;
@@ -1185,6 +1247,12 @@ export class InputManager {
     );
     this.virtualAxis0RX = ax;
     this.virtualAxis0RY = ay;
+  }
+
+  /** Sets normalized analog triggers `[0, 1]` for virtual touch or test injection (`axes[LT/RT]`). */
+  setVirtualTriggers(lt: number, rt: number): void {
+    this.virtualTrigger0L = analogTriggerToI16(lt);
+    this.virtualTrigger0R = analogTriggerToI16(rt);
   }
 
   setPointer(x: number, y: number, buttons: number, displayId?: number): void {
@@ -1336,6 +1404,8 @@ export class InputManager {
     padAxes[0][AXIS_INDEX.LY] = this.virtualAxis0Y;
     padAxes[0][AXIS_INDEX.RX] = this.virtualAxis0RX;
     padAxes[0][AXIS_INDEX.RY] = this.virtualAxis0RY;
+    padAxes[0][AXIS_INDEX.LT] = this.virtualTrigger0L;
+    padAxes[0][AXIS_INDEX.RT] = this.virtualTrigger0R;
 
     // 1. Keyboard bindings (Ports 0..3 local split keyboard)
     // When keyboard-capture mode is active for a KeyboardMatrix system (e.g. MSX),
@@ -1396,8 +1466,30 @@ export class InputManager {
         axes[AXIS_INDEX.RX] = r.rx;
         axes[AXIS_INDEX.RY] = r.ry;
       }
-      axes[AXIS_INDEX.LT] = r.lt;
-      axes[AXIS_INDEX.RT] = r.rt;
+      axes[AXIS_INDEX.LT] = port === 0 ? Math.max(axes[AXIS_INDEX.LT]!, r.lt) : r.lt;
+      axes[AXIS_INDEX.RT] = port === 0 ? Math.max(axes[AXIS_INDEX.RT]!, r.rt) : r.rt;
+    }
+
+    // Dreamcast Maple analog L/R triggers: mirror digital L/R (keyboard or virtual touch pad)
+    // onto LT/RT analog axes (0..32767) whenever an analog trigger isn't already pulling harder,
+    // and mirror analog trigger pull >= 50% onto digital L/R bits for compatibility.
+    if (this.descriptor.slug === "dc") {
+      for (let p = 0; p < INPUT_PORT_COUNT; p++) {
+        const axes = padAxes[p]!;
+        const btns = padButtons[p]!;
+        if ((btns & (BUTTON_BITS.L | BUTTON_BITS.L2)) !== 0 && axes[AXIS_INDEX.LT] === 0) {
+          axes[AXIS_INDEX.LT] = 32767;
+        }
+        if ((btns & (BUTTON_BITS.R | BUTTON_BITS.R2)) !== 0 && axes[AXIS_INDEX.RT] === 0) {
+          axes[AXIS_INDEX.RT] = 32767;
+        }
+        if (axes[AXIS_INDEX.LT] >= 16384) {
+          padButtons[p] = (padButtons[p]! | BUTTON_BITS.L) >>> 0;
+        }
+        if (axes[AXIS_INDEX.RT] >= 16384) {
+          padButtons[p] = (padButtons[p]! | BUTTON_BITS.R) >>> 0;
+        }
+      }
     }
 
     if (this.lidClosed) {

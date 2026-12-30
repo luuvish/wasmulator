@@ -5,8 +5,11 @@
 // Korean 2-bulsik) + keyboard-capture toggle, and relative Mouse Pointer Lock controls.
 
 import {
+  DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
+  type DcMaplePorts,
+  type DcMapleSlotKind,
   type KeyboardLayoutId,
   type MdPadMode,
   type N64ControllerPaks,
@@ -45,6 +48,7 @@ export interface InputMapperExtraState {
   readonly mdPadMode?: MdPadMode;
   readonly x68kJoypadMode?: X68kJoypadMode;
   readonly n64ControllerPaks?: N64ControllerPaks;
+  readonly dcMaplePorts?: DcMaplePorts;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -66,6 +70,9 @@ export class WmulInputMapperElement extends HTMLElement {
   private n64ControllerPaks: N64ControllerPaks = [
     ...DEFAULT_N64_RUNTIME_CONFIG.controllerPaks,
   ] as N64ControllerPaks;
+  private dcMaplePorts: DcMaplePorts = [
+    ...DEFAULT_DC_RUNTIME_CONFIG.maplePorts,
+  ] as DcMaplePorts;
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -94,6 +101,9 @@ export class WmulInputMapperElement extends HTMLElement {
       if (extra.x68kJoypadMode !== undefined) this.x68kJoypadMode = extra.x68kJoypadMode;
       if (extra.n64ControllerPaks !== undefined) {
         this.n64ControllerPaks = [...extra.n64ControllerPaks] as N64ControllerPaks;
+      }
+      if (extra.dcMaplePorts !== undefined) {
+        this.dcMaplePorts = [...extra.dcMaplePorts] as DcMaplePorts;
       }
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
@@ -444,6 +454,33 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isDc = this.descriptor?.slug === "dc";
+    const dcControlsHtml = isDc
+      ? `
+          <div class="wmul-port-card" data-el="dc-controls-card">
+            <h4>Dreamcast 4P Maple Bus (Analog L/R Triggers, VMU &amp; Jump Pack Rumble)</h4>
+            ${[0, 1, 2, 3]
+              .map((portIdx) => {
+                const slot = this.dcMaplePorts[portIdx] ?? "vmu-rumble";
+                const letter = ["A", "B", "C", "D"][portIdx] ?? String(portIdx + 1);
+                return `
+                  <div class="wmul-field">
+                    <label for="wmul-dc-maple-${portIdx}">Port ${letter} (P${portIdx + 1}) Maple Accessories</label>
+                    <select id="wmul-dc-maple-${portIdx}" class="wmul-select" data-dc-maple-port="${portIdx}">
+                      <option value="vmu-rumble" ${slot === "vmu-rumble" ? "selected" : ""}>VMU (128 KiB + 48×32 LCD) + Jump Pack Rumble</option>
+                      <option value="vmu-only" ${slot === "vmu-only" ? "selected" : ""}>VMU Only (128 KiB OPFS + LCD)</option>
+                      <option value="rumble-only" ${slot === "rumble-only" ? "selected" : ""}>Jump Pack Rumble Only</option>
+                      <option value="none" ${slot === "none" ? "selected" : ""}>None (Controller Only)</option>
+                    </select>
+                  </div>
+                `;
+              })
+              .join("")}
+            <p class="wmul-hint">Maps 4P D-Pad, A/B/X/Y/Start, Analog Stick (LX/LY), and <strong>Analog L &amp; R Triggers (LT/RT)</strong> directly onto the 128B InputFrame, routing 4P Jump Pack Rumble to connected Web Gamepads via <code>vibrationActuator</code>.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -506,6 +543,7 @@ export class WmulInputMapperElement extends HTMLElement {
         ${smsControlsHtml}
         ${x68kControlsHtml}
         ${n64ControlsHtml}
+        ${dcControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -592,6 +630,17 @@ export class WmulInputMapperElement extends HTMLElement {
         if (port >= 0 && port <= 3) {
           this.n64ControllerPaks[port] = pak;
           this.emit("wmul:n64-controller-pak-change", { port, pak });
+        }
+      });
+    });
+
+    this.querySelectorAll<HTMLSelectElement>("[data-dc-maple-port]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const port = Number(sel.dataset.dcMaplePort);
+        const slot = sel.value as DcMapleSlotKind;
+        if (port >= 0 && port <= 3) {
+          this.dcMaplePorts[port] = slot;
+          this.emit("wmul:dc-maple-port-change", { port, slot });
         }
       });
     });

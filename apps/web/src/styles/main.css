@@ -231,6 +231,59 @@ body {
   background: #05070b;
 }
 
+/* Dreamcast Secondary Display (display_id = 1): Crisp 48x32 VMU Monochrome LCD Bezel */
+.wmul-vmu-bezel {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 7;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px 9px 9px;
+  border-radius: 10px;
+  background: rgba(15, 21, 32, 0.92);
+  border: 1px solid rgba(88, 166, 255, 0.35);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(4px);
+}
+
+.wmul-vmu-bezel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text-1);
+}
+
+.wmul-vmu-bezel-hide {
+  padding: 1px 6px;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.wmul-vmu-screen-frame {
+  padding: 4px;
+  border-radius: 5px;
+  background: #232d26;
+  border: 1px solid #3c4d41;
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+
+.wmul-vmu-canvas {
+  display: block;
+  width: 144px;
+  height: 96px;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  background: #9db89c;
+  border-radius: 2px;
+}
+
 .wmul-server-lib-list {
   display: flex;
   flex-direction: column;

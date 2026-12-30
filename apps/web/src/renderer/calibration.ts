@@ -4,10 +4,15 @@
 // clean-room mathematical NTSC YIQ 64-color palette, and user .pal file parser.
 
 import {
+  DC_NTSC_FPS,
+  DC_PAL_FPS,
+  DC_VGA_FPS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_DMG_PALETTE_POCKET_GRAY,
   X68K_FPS_15KHZ,
   X68K_FPS_31KHZ,
+  type DcCableKind,
+  type DcRegion,
   type DisplayDescriptor,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
@@ -222,6 +227,16 @@ export function createCalibrationForSystem(
         widescreen16x9: false,
         viAaDivot: true,
         viGamma: true,
+        scale3d: 1,
+        ...overrides,
+      };
+    case "dc":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        widescreen16x9: false,
         scale3d: 1,
         ...overrides,
       };
@@ -930,6 +945,74 @@ export function describeN64ViMode(
     aspectLabel,
     aaDivot,
     gamma,
+    label: `${w}×${h} (${flags.join(" · ")})`,
+  };
+}
+
+export interface DcDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly cable: DcCableKind;
+  readonly region: DcRegion;
+  readonly aspectLabel: "4:3" | "16:9";
+  readonly progressive: boolean;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/**
+ * Resolves native Dreamcast frame rate from region & video cable selection:
+ * - PAL (`region === "pal"`): `50.00 Hz` (`50/1`)
+ * - VGA (`cable === "vga"`): `60.00 Hz` (`60/1`, 480p progressive)
+ * - NTSC RGB/Composite: `59.94 Hz` (`60000/1001`)
+ */
+export function resolveDcNativeFps(
+  region: DcRegion,
+  cable: DcCableKind = "vga",
+): { readonly num: number; readonly den: number } {
+  if (cable === "vga") return DC_VGA_FPS;
+  if (region === "pal") return DC_PAL_FPS;
+  return DC_NTSC_FPS;
+}
+
+export function describeDcDisplayMode(
+  width: number,
+  height: number,
+  options?: {
+    readonly cable?: DcCableKind;
+    readonly region?: DcRegion;
+    readonly widescreen16x9?: boolean;
+    readonly oitEnabled?: boolean;
+  },
+): DcDisplayModeInfo {
+  const w = Math.max(1, width | 0);
+  const h = Math.max(1, height | 0);
+  const cable: DcCableKind = options?.cable ?? "vga";
+  const region: DcRegion = options?.region ?? "auto";
+  const aspectLabel = options?.widescreen16x9 ? "16:9" : "4:3";
+  const progressive = cable === "vga";
+  const fps = resolveDcNativeFps(region, cable);
+  const hzText = (fps.num / fps.den).toFixed(2);
+  const modeTag =
+    region === "pal"
+      ? "PAL"
+      : cable === "vga"
+        ? "VGA 480p"
+        : cable === "rgb"
+          ? "NTSC RGB"
+          : "NTSC Composite";
+  const flags: string[] = [modeTag, `${hzText} Hz`, aspectLabel];
+  if (options?.oitEnabled !== false) flags.push("OIT");
+  return {
+    width: w,
+    height: h,
+    cable,
+    region,
+    aspectLabel,
+    progressive,
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
     label: `${w}×${h} (${flags.join(" · ")})`,
   };
 }

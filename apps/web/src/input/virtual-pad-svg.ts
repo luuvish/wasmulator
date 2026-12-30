@@ -243,6 +243,25 @@ export function deriveVirtualPadLayout(
     };
   }
 
+  if (descriptor.slug === "dc") {
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: true,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: true,
+      hasRightAnalogStick: false,
+      actionButtons: [
+        { id: "Y", label: "Y", cx: 80, cy: 36, r: 22 },
+        { id: "A", label: "A", cx: 80, cy: 124, r: 22 },
+        { id: "X", label: "X", cx: 36, cy: 80, r: 22 },
+        { id: "B", label: "B", cx: 124, cy: 80, r: 22 },
+      ],
+      centerButtons: has("START") ? ["START"] : [],
+    };
+  }
+
   const hasShoulders = has("L") || has("R") || has("L1") || has("R1");
   const hasL2R2 = has("L2") || has("R2");
   const shoulderLeftId = has("L1") ? "L1" : "L";

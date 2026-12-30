@@ -8,9 +8,11 @@
 import {
   cloneGbDmgPalette,
   packGbDmgPaletteRgb12,
+  resolveDcNativeFps,
   resolveGbDmgPalette,
 } from "../renderer/calibration.js";
 import {
+  validateDcFirmwareBytes,
   validateGbBootRomBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
@@ -31,6 +33,9 @@ import {
 } from "./mock-core.js";
 import {
   createZeroRumbleState,
+  DC_MEDIA_SLOT,
+  DEFAULT_DC_RUNTIME_CONFIG,
+  DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
@@ -84,6 +89,13 @@ import {
   type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
+  type Dc3dScale,
+  type DcCableKind,
+  type DcMaplePorts,
+  type DcMapleSlotKind,
+  type DcRegion,
+  type DcRuntimeConfig,
+  type DcVideoOptions,
   type DisplayDescriptor,
   type FirmwareSlotDescriptor,
   type FrameRunSummary,
@@ -267,6 +279,24 @@ export interface WasmBridgeMachineInstance {
     viAaDivot: boolean,
     viGamma: boolean,
     widescreen16x9: boolean,
+  ): void;
+  set_dc_cable?(cable: string): void;
+  set_dc_video_options?(
+    scale: number,
+    oitEnabled: boolean,
+    modifierVolumes: boolean,
+    widescreen16x9: boolean,
+    showVmuLcd: boolean,
+  ): void;
+  set_dc_maple_port?(port: number, slot: string): void;
+  set_dc_config?(
+    region: string,
+    cable: string,
+    scale: number,
+    oitEnabled: boolean,
+    modifierVolumes: boolean,
+    widescreen16x9: boolean,
+    showVmuLcd: boolean,
   ): void;
   x68k_cow_stats_json?(): string;
   export_x68k_cow_overlay?(): Uint8Array;
@@ -613,6 +643,11 @@ export class WasmHybridCore implements CoreInstance {
     controllerPaks: [...DEFAULT_N64_RUNTIME_CONFIG.controllerPaks] as N64ControllerPaks,
     videoOptions: { ...DEFAULT_N64_VIDEO_OPTIONS },
   };
+  private dcConfig: DcRuntimeConfig = {
+    ...DEFAULT_DC_RUNTIME_CONFIG,
+    maplePorts: [...DEFAULT_DC_RUNTIME_CONFIG.maplePorts] as DcMaplePorts,
+    videoOptions: { ...DEFAULT_DC_VIDEO_OPTIONS },
+  };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -880,6 +915,11 @@ export class WasmHybridCore implements CoreInstance {
       const check = validateX68kFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid X68000 firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "dc") {
+      const check = validateDcFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Dreamcast firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -1854,6 +1894,120 @@ export class WasmHybridCore implements CoreInstance {
     };
   }
 
+  setDcRegion(region: DcRegion): void {
+    const norm: DcRegion =
+      region === "ntsc-u" || region === "ntsc-j" || region === "pal" ? region : "auto";
+    this.dcConfig = { ...this.dcConfig, region: norm };
+    this.bridge.set_region?.(norm);
+    if (this.descriptor.slug === "dc") {
+      const fps = resolveDcNativeFps(norm, this.dcConfig.cable);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getDcRegion(): DcRegion {
+    return this.dcConfig.region;
+  }
+
+  setDcCable(cable: DcCableKind): void {
+    const norm: DcCableKind = cable === "rgb" || cable === "composite" ? cable : "vga";
+    this.dcConfig = { ...this.dcConfig, cable: norm };
+    this.bridge.set_dc_cable?.(norm);
+    if (this.descriptor.slug === "dc") {
+      const fps = resolveDcNativeFps(this.dcConfig.region, norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setDcVideoOptions(options: DcVideoOptions): void {
+    const rawScale = options.internalScale;
+    const internalScale: Dc3dScale =
+      rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+    const next: DcVideoOptions = {
+      internalScale,
+      oitEnabled: Boolean(options.oitEnabled),
+      modifierVolumes: Boolean(options.modifierVolumes),
+      widescreen16x9: Boolean(options.widescreen16x9),
+      showVmuLcd: Boolean(options.showVmuLcd),
+    };
+    this.dcConfig = { ...this.dcConfig, videoOptions: next };
+    this.bridge.set_dc_video_options?.(
+      next.internalScale,
+      next.oitEnabled,
+      next.modifierVolumes,
+      next.widescreen16x9,
+      next.showVmuLcd,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setDcMaplePort(port: number, slot: DcMapleSlotKind): void {
+    if (port < 0 || port > 3) return;
+    const norm: DcMapleSlotKind =
+      slot === "vmu-only" || slot === "rumble-only" || slot === "none" ? slot : "vmu-rumble";
+    const nextPorts: DcMaplePorts = [...this.dcConfig.maplePorts];
+    nextPorts[port] = norm;
+    this.dcConfig = { ...this.dcConfig, maplePorts: nextPorts };
+    this.bridge.set_dc_maple_port?.(port, norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setDcConfig(config: DcRuntimeConfig): void {
+    this.setDcRegion(config.region);
+    this.setDcCable(config.cable);
+    this.setDcVideoOptions(config.videoOptions);
+    for (let p = 0; p < 4; p++) {
+      this.setDcMaplePort(p, config.maplePorts[p] ?? "vmu-rumble");
+    }
+    this.bridge.set_dc_config?.(
+      this.dcConfig.region,
+      this.dcConfig.cable,
+      this.dcConfig.videoOptions.internalScale,
+      this.dcConfig.videoOptions.oitEnabled,
+      this.dcConfig.videoOptions.modifierVolumes,
+      this.dcConfig.videoOptions.widescreen16x9,
+      this.dcConfig.videoOptions.showVmuLcd,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getDcConfig(): DcRuntimeConfig {
+    return {
+      region: this.dcConfig.region,
+      cable: this.dcConfig.cable,
+      maplePorts: [...this.dcConfig.maplePorts] as DcMaplePorts,
+      videoOptions: { ...this.dcConfig.videoOptions },
+    };
+  }
+
+  swapDcDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
+    if (typeof this.bridge.swap_disc === "function") {
+      this.bridge.swap_disc(bytes, false);
+    } else {
+      this.bridge.mount_media(DC_MEDIA_SLOT.DISC, bytes, false);
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  swapDcHostDisc(name: string, handle: number, totalSize: number): boolean {
+    if (typeof this.bridge.swap_host_disc === "function") {
+      this.bridge.swap_host_disc(handle, totalSize);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.mountHostMedia(DC_MEDIA_SLOT.DISC, name, handle, totalSize, false);
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -2237,6 +2391,9 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "n64") {
       return this.getMediaBytes(N64_MEDIA_SLOT.SAVE);
     }
+    if (this.descriptor.slug === "dc") {
+      return this.getMediaBytes(DC_MEDIA_SLOT.VMU_A1);
+    }
     return null;
   }
 
@@ -2289,6 +2446,10 @@ export class WasmHybridCore implements CoreInstance {
       this.bridge.mount_media(N64_MEDIA_SLOT.SAVE, bytes, true);
       this.mountedWritableSlots.set(N64_MEDIA_SLOT.SAVE, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "dc" && bytes.byteLength > 0) {
+      this.bridge.mount_media(DC_MEDIA_SLOT.VMU_A1, bytes, true);
+      this.mountedWritableSlots.set(DC_MEDIA_SLOT.VMU_A1, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
     }
   }
 
@@ -2330,7 +2491,12 @@ export class WasmHybridCore implements CoreInstance {
       }
       if (regions[0] && regions[0].size > 0) {
         this.ramRegionId = regions[0].id ?? 0;
-        const cap = this.descriptor.slug === "n64" ? 8 * 1024 * 1024 : 1024 * 1024;
+        const cap =
+          this.descriptor.slug === "dc"
+            ? 16 * 1024 * 1024
+            : this.descriptor.slug === "n64"
+              ? 8 * 1024 * 1024
+              : 1024 * 1024;
         this.ramRegionSize = Math.min(regions[0].size, cap);
       }
     } catch {
@@ -2363,6 +2529,7 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   x68k: "WasmulatorX68k",
   pc98: "WasmulatorPc98",
   n64: "WasmulatorN64",
+  dc: "WasmulatorDc",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

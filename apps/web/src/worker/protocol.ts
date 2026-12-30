@@ -4,6 +4,13 @@
 import type {
   CassetteStatus,
   CheatEntry,
+  Dc3dScale,
+  DcCableKind,
+  DcMaplePorts,
+  DcMapleSlotKind,
+  DcRegion,
+  DcRuntimeConfig,
+  DcVideoOptions,
   FrameStats,
   GbDmgPaletteColors,
   GbDmgPalettePreset,
@@ -172,6 +179,18 @@ export type MainToWorkerMessage =
   | { type: "set-n64-expansion-pak"; enabled: boolean }
   | { type: "set-n64-video-options"; options: N64VideoOptions }
   | { type: "set-n64-controller-pak"; port: number; pak: N64PakKind }
+  | { type: "set-dc-config"; config: DcRuntimeConfig }
+  | { type: "set-dc-region"; region: DcRegion }
+  | { type: "set-dc-cable"; cable: DcCableKind }
+  | { type: "set-dc-video-options"; options: DcVideoOptions }
+  | { type: "set-dc-maple-port"; port: number; slot: DcMapleSlotKind }
+  | {
+      type: "dc-swap-disc";
+      name: string;
+      file?: File;
+      bytes?: Uint8Array;
+      pinnedKey?: string;
+    }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -247,6 +266,7 @@ export type WorkerToMainMessage =
       x68kConfig?: X68kRuntimeConfig;
       x68kCowStats?: X68kCowOverlayStats;
       n64Config?: N64RuntimeConfig;
+      dcConfig?: DcRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -282,6 +302,7 @@ export type WorkerToMainMessage =
       psp3dScale?: Psp3dScale;
       psx3dScale?: Psx3dScale;
       n643dScale?: N643dScale;
+      dc3dScale?: Dc3dScale;
       pspUtilityDialog?: PspUtilityDialogRequest;
       pc98CowStats?: Pc98CowStats | null;
       pc98JitStats?: Pc98JitStats | null;
@@ -499,6 +520,36 @@ export type WorkerToMainMessage =
       port: number;
       pak: N64PakKind;
       controllerPaks: N64ControllerPaks;
+    }
+  | {
+      type: "dc-config-updated";
+      config: DcRuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "dc-region-updated";
+      region: DcRegion;
+      cable: DcCableKind;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "dc-video-options-updated";
+      options: DcVideoOptions;
+    }
+  | {
+      type: "dc-maple-port-updated";
+      port: number;
+      slot: DcMapleSlotKind;
+      maplePorts: DcMaplePorts;
+    }
+  | {
+      type: "dc-disc-swapped";
+      name: string;
+      backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+      byteLength: number;
     }
   | {
       type: "psp-utility-dialog";

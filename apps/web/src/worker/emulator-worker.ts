@@ -19,6 +19,7 @@ import {
   PC98_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
   type CoreInstance,
+  type Dc3dScale,
   type MovieStats,
   type N643dScale,
   type Nds3dScale,
@@ -50,6 +51,13 @@ import {
 } from "../transport/sab-ring-buffer.js";
 import { computeDrcRatioFromFill } from "../transport/transport.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
+import {
+  dispatchDcControlMessage,
+  getDcRuntimeConfig,
+  recommendedDcRewindStride,
+  swapDcDiscBytes,
+  swapDcDiscDevice,
+} from "./dc-control.js";
 import { dispatchGbaControlMessage, getGbaRuntimeConfig } from "./gba-control.js";
 import {
   dispatchGbControlMessage,
@@ -240,6 +248,12 @@ async function initSystem(slug: SystemSlug): Promise<void> {
       activeScale3d = curCfg.videoOptions.internalScale;
     }
     pspMpegPrefetcher?.reset();
+  } else if (core.descriptor.slug === "dc") {
+    const curCfg = getDcRuntimeConfig(core);
+    if (curCfg) {
+      activeScale3d = curCfg.videoOptions.internalScale;
+    }
+    pspMpegPrefetcher?.reset();
   } else {
     pspMpegPrefetcher?.reset();
   }
@@ -252,6 +266,8 @@ async function initSystem(slug: SystemSlug): Promise<void> {
         ? recommendedN64RewindStride(curCfg.expansionPak)
         : core.descriptor.defaultRewindStride,
     );
+  } else if (core.descriptor.slug === "dc") {
+    rewindBuffer.setStride(recommendedDcRewindStride());
   } else {
     rewindBuffer.setStride(core.descriptor.defaultRewindStride);
   }
@@ -284,6 +300,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     x68kConfig: getX68kRuntimeConfig(core),
     x68kCowStats: getX68kCowStats(core),
     n64Config: getN64RuntimeConfig(core),
+    dcConfig: getDcRuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -336,6 +353,8 @@ function presentActiveCoreFrame(frameIndex: number): {
   let gpuCmdBytes: Uint8Array | undefined;
   const transfer: Transferable[] = [];
 
+  const isAuxiliaryLcd = isDual && display1Desc !== null && !display1Desc.touchCapable;
+
   if (renderer) {
     if (renderer.executeGpuCommands) {
       if (hasGpuCmds) {
@@ -346,12 +365,20 @@ function presentActiveCoreFrame(frameIndex: number): {
         renderer.executeGpuCommands(EMPTY_GPU_CMD_BYTES, activeScale3d, frameIndex);
       }
     }
-    if (isDual && surface1 && renderer.presentDual2D) {
+    if (isDual && surface1 && !isAuxiliaryLcd && renderer.presentDual2D) {
       const metrics = renderer.presentDual2D(surface0, surface1, frameIndex);
       gpuMs += metrics.gpuMs;
     } else {
       const metrics = renderer.present2D(surface0, frameIndex);
       gpuMs += metrics.gpuMs;
+    }
+    // Non-touch auxiliary LCD (e.g. Dreamcast 48x32 VMU display_id = 1): transfer the compact
+    // RGBA surface to the main thread so the toggleable UI bezel renders live alongside OffscreenCanvas.
+    if (isAuxiliaryLcd && surface1) {
+      frame1Pixels = new Uint8Array(surface1.pixels);
+      frame1Width = surface1.width;
+      frame1Height = surface1.height;
+      transfer.push(frame1Pixels.buffer);
     }
   } else {
     // Main-thread renderer fallback: transfer copies of RGBA frame(s) and optional WGP1 stream
@@ -1026,6 +1053,115 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-dc-config":
+    case "set-dc-region":
+    case "set-dc-cable":
+    case "set-dc-video-options":
+    case "set-dc-maple-port": {
+      if (msg.type === "set-dc-video-options") {
+        activeScale3d = (Math.max(1, Math.min(4, msg.options.internalScale | 0)) as Dc3dScale);
+      } else if (msg.type === "set-dc-config") {
+        activeScale3d = (Math.max(
+          1,
+          Math.min(4, msg.config.videoOptions.internalScale | 0),
+        ) as Dc3dScale);
+      }
+      if (!core) return;
+      const result = dispatchDcControlMessage(core, msg);
+      if (result.scale3d !== undefined) {
+        activeScale3d = result.scale3d;
+      }
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "dc-swap-disc": {
+      if (!core) return;
+      try {
+        if (msg.pinnedKey) {
+          const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
+          if (syncHandle) {
+            const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, false);
+            const swapped = swapDcDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "dc-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+            break;
+          }
+        }
+        if (msg.file) {
+          const strategy = selectMediaBackingStrategy(msg.file.size);
+          if (strategy === "memory") {
+            const bytes = new Uint8Array(await msg.file.arrayBuffer());
+            const swapped = swapDcDiscBytes(core, blockStorage, msg.name, bytes);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "dc-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          } else {
+            const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
+            const swapped = swapDcDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "dc-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          }
+        } else if (msg.bytes) {
+          const swapped = swapDcDiscBytes(core, blockStorage, msg.name, msg.bytes);
+          activeMediaBacking = swapped.backing;
+          post({
+            type: "dc-disc-swapped",
+            name: swapped.name,
+            backing: swapped.backing,
+            byteLength: swapped.byteLength,
+          });
+        }
+      } catch (err) {
+        if (isOpfsLockError(err)) {
+          post({
+            type: "opfs-lock-error",
+            resourceKey: `pinned/${msg.pinnedKey ?? msg.name}`,
+            reason: "OPFS SyncAccessHandle locked by another tab (NoModificationAllowedError).",
+          });
+        } else {
+          post({
+            type: "error",
+            message: `GD-ROM disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+      break;
+    }
+
     case "set-x68k-profile":
     case "set-x68k-ram-mb":
     case "set-x68k-video-options":
@@ -1231,6 +1367,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
           psx3dScale: core.descriptor.slug === "psx" ? (activeScale3d as Psx3dScale) : undefined,
           n643dScale: core.descriptor.slug === "n64" ? (activeScale3d as N643dScale) : undefined,
+          dc3dScale: core.descriptor.slug === "dc" ? (activeScale3d as Dc3dScale) : undefined,
           pspUtilityDialog,
           pc98CowStats,
           pc98JitStats,
@@ -1299,6 +1436,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
           psx3dScale: core.descriptor.slug === "psx" ? (activeScale3d as Psx3dScale) : undefined,
           n643dScale: core.descriptor.slug === "n64" ? (activeScale3d as N643dScale) : undefined,
+          dc3dScale: core.descriptor.slug === "dc" ? (activeScale3d as Dc3dScale) : undefined,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
       );
@@ -1318,6 +1456,11 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         const cur = core.getN64Config().videoOptions;
         if (cur.internalScale !== activeScale3d) {
           core.setN64VideoOptions({ ...cur, internalScale: activeScale3d as N643dScale });
+        }
+      } else if (core?.descriptor.slug === "dc" && core.getDcConfig && core.setDcVideoOptions) {
+        const cur = core.getDcConfig().videoOptions;
+        if (cur.internalScale !== activeScale3d) {
+          core.setDcVideoOptions({ ...cur, internalScale: activeScale3d as Dc3dScale });
         }
       }
       const effectiveCalibration = resolveRendererCalibration(

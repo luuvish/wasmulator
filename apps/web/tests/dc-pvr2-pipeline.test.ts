@@ -1,0 +1,1024 @@
+// SPDX-License-Identifier: MIT
+// Phase 15 Sega Dreamcast PowerVR2 (`SHADER_DC_PVR2`, ShaderPipelineId = 5) pipeline unit tests:
+// - Locked WGP1 wire contract: BindPipeline flags (bits 0..15), 64-byte DcPvr2Vertex stride,
+//   96-byte Uniform Slot 0, 512-byte Uniform Slot 1 (128-entry hardware fog table), DC_TEX_FLAG
+// - Byte-exact sync of dc_pvr2.wgsl & dc_pvr2.glsl with dc-pvr2-shaders.ts
+// - Deterministic CPU reference execution:
+//   * True per-pixel Order-Independent Transparency (OIT): near->far vs far->near produces bit-exact output
+//   * 2-Volume Modifier Volume shadow darkening (FirstPolygonInclude, LastPolygonExclude, shadow_affected)
+//   * 128-entry logarithmic hardware fog table, per-vertex fog, offset/specular RGB
+//   * Punch-through alpha test, tex_env_mode (0..3), DC_TEX_FLAG (CLAMP/FLIP/BILINEAR/IGNORE_TEX_ALPHA)
+//   * 1x-4x internal resolution scaling and 8 Virtual RTTs
+// - WebGpuBackend first-class OIT + Modifier Volumes + Resolve pass + async RTT readback
+// - WebGl2Backend approximate fallback (multi-pass alpha blend, Slot 0/1 UBOs, 8 RTTs).
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import test from "node:test";
+import {
+  buildDcPvr2GlslFragmentSource,
+  buildDcPvr2GlslVertexSource,
+  DC_PVR2_COMPOSITE_GLSL_FRAG,
+  DC_PVR2_COMPOSITE_WGSL,
+  DC_PVR2_GLSL,
+  DC_PVR2_WGSL,
+} from "../src/renderer/dc-pvr2-shaders.js";
+import {
+  CAPTURE_RTT_FLAG,
+  createDefaultDcPvr2FogTable,
+  createDefaultDcPvr2Slot0,
+  DC_BLEND_FACTOR,
+  DC_CULL_MODE,
+  DC_DEPTH_FUNC,
+  DC_DISPLAY_CTRL_FLAG,
+  DC_FOG_MODE,
+  DC_LIST_TYPE,
+  DC_MV_TAG,
+  DC_PIPELINE_FLAG,
+  DC_PVR2_BASE_HEIGHT,
+  DC_PVR2_BASE_WIDTH,
+  DC_PVR2_FOG_TABLE_ENTRIES,
+  DC_PVR2_UNIFORM_SLOT0_BYTES,
+  DC_PVR2_UNIFORM_SLOT1_BYTES,
+  DC_PVR2_VERTEX_STRIDE_BYTES,
+  DC_TEX_ENV_MODE,
+  DC_TEX_FLAG,
+  DC_VIRTUAL_RTT_POOL_SIZE,
+  detectDcDisplayDimensions,
+  detectGpuStreamPipeline,
+  evalDcPvr2TableFog,
+  executeDcPvr2CpuReference,
+  GpuCommandStreamBuilder,
+  GpuPrimitiveTopology,
+  packDcPvr2BindFlags,
+  packDcPvr2DisplayCtrl,
+  packDcPvr2FogTable,
+  packDcPvr2UniformSlot0,
+  resolveDcRttSlotIndex,
+  unpackDcPvr2BindFlags,
+  unpackDcPvr2FogTable,
+  unpackDcPvr2UniformSlot0,
+} from "../src/renderer/gpu-command-decoder.js";
+import { ShaderPipelineId } from "../src/renderer/types.js";
+import { WebGl2Backend } from "../src/renderer/webgl2-backend.js";
+import { WebGpuBackend } from "../src/renderer/webgpu-backend.js";
+
+function makeDcQuadVertices(opts: {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  invW: number;
+  baseColor: readonly [number, number, number, number];
+  offsetColor?: readonly [number, number, number, number];
+  uvRect?: readonly [number, number, number, number];
+  texEnvMode?: number;
+  ptAlphaRef?: number;
+}): Uint8Array {
+  const [u0, v0, u1, v1] = opts.uvRect ?? [0, 0, 1, 1];
+  const off = opts.offsetColor ?? [0, 0, 0, 0];
+  const env = opts.texEnvMode ?? DC_TEX_ENV_MODE.MODULATE;
+  const ptRef = opts.ptAlphaRef ?? 0;
+  const pts: ReadonlyArray<readonly [number, number, number, number]> = [
+    [opts.x0, opts.y1, u0, v0],
+    [opts.x0, opts.y0, u0, v1],
+    [opts.x1, opts.y0, u1, v1],
+    [opts.x0, opts.y1, u0, v0],
+    [opts.x1, opts.y0, u1, v1],
+    [opts.x1, opts.y1, u1, v0],
+  ];
+  const bytes = new Uint8Array(pts.length * DC_PVR2_VERTEX_STRIDE_BYTES);
+  const f = new Float32Array(bytes.buffer);
+  for (let i = 0; i < pts.length; i++) {
+    const o = i * 16;
+    f[o] = pts[i]![0];
+    f[o + 1] = pts[i]![1];
+    f[o + 2] = opts.invW;
+    f[o + 3] = opts.invW;
+    f[o + 4] = opts.baseColor[0];
+    f[o + 5] = opts.baseColor[1];
+    f[o + 6] = opts.baseColor[2];
+    f[o + 7] = opts.baseColor[3];
+    f[o + 8] = off[0];
+    f[o + 9] = off[1];
+    f[o + 10] = off[2];
+    f[o + 11] = off[3];
+    f[o + 12] = pts[i]![2];
+    f[o + 13] = pts[i]![3];
+    f[o + 14] = env;
+    f[o + 15] = ptRef;
+  }
+  return bytes;
+}
+
+function readCenterRgba(
+  pixels: Uint8Array,
+  width: number,
+  height: number,
+  px = width >> 1,
+  py = height >> 1,
+): [number, number, number, number] {
+  const off = (py * width + px) * 4;
+  return [pixels[off]!, pixels[off + 1]!, pixels[off + 2]!, pixels[off + 3]!];
+}
+
+function makeFullDcTestStream(opts: {
+  fbW?: number;
+  fbH?: number;
+  nearFirst?: boolean;
+  includeModVol?: boolean;
+  includeExcludeVol?: boolean;
+  oitEnabled?: boolean;
+  modVolEnabled?: boolean;
+  rttTargetId?: number;
+}): Uint8Array {
+  const fbW = opts.fbW ?? 320;
+  const fbH = opts.fbH ?? 240;
+  const oitEnabled = opts.oitEnabled ?? true;
+  const modVolEnabled = opts.modVolEnabled ?? true;
+  const displayCtrl = packDcPvr2DisplayCtrl({
+    vga: true,
+    widescreen16x9: false,
+    oitEnabled,
+    modifierVolumes: modVolEnabled,
+  });
+
+  const b = new GpuCommandStreamBuilder(16384);
+  const fogTable = createDefaultDcPvr2FogTable();
+
+  const texHash = 0x4443505652323031n;
+  const texPixels = new Uint8Array(4 * 4 * 4);
+  for (let i = 0; i < 16; i++) {
+    texPixels[i * 4] = 200;
+    texPixels[i * 4 + 1] = 200;
+    texPixels[i * 4 + 2] = 200;
+    texPixels[i * 4 + 3] = 255;
+  }
+
+  const slot0 = createDefaultDcPvr2Slot0(1, fbW, fbH);
+  slot0.pvrParams = [fbW, fbH, 0.5, 0.5];
+  slot0.blendModes = [DC_BLEND_FACTOR.SRC_ALPHA, DC_BLEND_FACTOR.INV_SRC_ALPHA, 0, 0];
+
+  b.pushBeginPass(0, 3, 0xff202020, 0.0);
+  b.pushSetViewport(0, 0, fbW, fbH, 0, 1);
+  b.pushSetScissor(0, 0, fbW, fbH);
+  b.pushSetUniforms(1, packDcPvr2FogTable(fogTable));
+  b.pushUploadTexture(texHash, 4, 4, 0, DC_TEX_FLAG.BILINEAR, texPixels);
+  b.pushBindTexture(0, texHash);
+
+  // 1. Opaque backdrop quad (shadow_affected)
+  const opqFlags = packDcPvr2BindFlags({
+    listType: DC_LIST_TYPE.OPAQUE,
+    depthWrite: true,
+    depthFunc: DC_DEPTH_FUNC.GEQUAL,
+    fogMode: DC_FOG_MODE.OFF,
+    shadowAffected: true,
+  });
+  slot0.flagsExt = [opqFlags, 0, 0, displayCtrl];
+  b.pushBindPipeline(ShaderPipelineId.DcPvr2, opqFlags);
+  b.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+  b.pushUploadVertices(
+    DC_PVR2_VERTEX_STRIDE_BYTES,
+    6,
+    makeDcQuadVertices({
+      x0: -0.9,
+      y0: -0.9,
+      x1: 0.9,
+      y1: 0.9,
+      invW: 0.2,
+      baseColor: [0.0, 0.0, 0.8, 1.0],
+    }),
+  );
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+  // 2. Modifier volume shadow quad (list_type = 1)
+  if (opts.includeModVol) {
+    const mvFlags = packDcPvr2BindFlags({
+      listType: DC_LIST_TYPE.OPAQUE_MV,
+      depthWrite: false,
+      depthFunc: DC_DEPTH_FUNC.GEQUAL,
+      fogMode: DC_FOG_MODE.OFF,
+    });
+    slot0.flagsExt = [mvFlags, 0, 0, displayCtrl];
+    b.pushBindPipeline(ShaderPipelineId.DcPvr2, mvFlags);
+    b.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+    b.pushUploadVertices(
+      DC_PVR2_VERTEX_STRIDE_BYTES,
+      6,
+      makeDcQuadVertices({
+        x0: -0.6,
+        y0: -0.6,
+        x1: 0.6,
+        y1: 0.6,
+        invW: 0.4,
+        baseColor: [0, 0, 0, 1],
+        offsetColor: [0, 0, 0, DC_MV_TAG.FIRST_POLYGON_INCLUDE],
+      }),
+    );
+    b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+    if (opts.includeExcludeVol) {
+      b.pushUploadVertices(
+        DC_PVR2_VERTEX_STRIDE_BYTES,
+        6,
+        makeDcQuadVertices({
+          x0: 0.0,
+          y0: -0.6,
+          x1: 0.6,
+          y1: 0.6,
+          invW: 0.4,
+          baseColor: [0, 0, 0, 1],
+          offsetColor: [0, 0, 0, DC_MV_TAG.LAST_POLYGON_EXCLUDE],
+        }),
+      );
+      b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    }
+  }
+
+  // 3. Two overlapping translucent quads at distinct inv_w depths
+  const transFlags = packDcPvr2BindFlags({
+    listType: DC_LIST_TYPE.TRANSLUCENT,
+    depthWrite: false,
+    depthFunc: DC_DEPTH_FUNC.GEQUAL,
+    useAlpha: true,
+    fogMode: DC_FOG_MODE.OFF,
+    oitPreferred: oitEnabled,
+  });
+  slot0.flagsExt = [transFlags, 0, 0, displayCtrl];
+  b.pushBindPipeline(ShaderPipelineId.DcPvr2, transFlags);
+  b.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+
+  const nearQuad = makeDcQuadVertices({
+    x0: -0.5,
+    y0: -0.5,
+    x1: 0.5,
+    y1: 0.5,
+    invW: 0.85,
+    baseColor: [1.0, 0.0, 0.0, 0.5], // Near Red (alpha 0.5)
+  });
+  const farQuad = makeDcQuadVertices({
+    x0: -0.5,
+    y0: -0.5,
+    x1: 0.5,
+    y1: 0.5,
+    invW: 0.5,
+    baseColor: [0.0, 1.0, 0.0, 0.5], // Far Green (alpha 0.5)
+  });
+  if (opts.nearFirst ?? true) {
+    b.pushUploadVertices(DC_PVR2_VERTEX_STRIDE_BYTES, 6, nearQuad);
+    b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    b.pushUploadVertices(DC_PVR2_VERTEX_STRIDE_BYTES, 6, farQuad);
+    b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+  } else {
+    b.pushUploadVertices(DC_PVR2_VERTEX_STRIDE_BYTES, 6, farQuad);
+    b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    b.pushUploadVertices(DC_PVR2_VERTEX_STRIDE_BYTES, 6, nearQuad);
+    b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+  }
+
+  if (opts.rttTargetId !== undefined) {
+    b.pushCaptureVirtualRtt(
+      opts.rttTargetId,
+      0,
+      CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK,
+      fbW,
+      fbH,
+    );
+  }
+  b.pushEndPass();
+
+  if (opts.rttTargetId !== undefined) {
+    b.pushBeginPass(0, 0, 0, 0.0);
+    b.pushBindPipeline(ShaderPipelineId.DcPvr2, opqFlags);
+    b.pushBindVirtualRtt(0, opts.rttTargetId);
+    b.pushUploadVertices(
+      DC_PVR2_VERTEX_STRIDE_BYTES,
+      6,
+      makeDcQuadVertices({
+        x0: -0.25,
+        y0: -0.25,
+        x1: 0.25,
+        y1: 0.25,
+        invW: 0.95,
+        baseColor: [1, 1, 1, 1],
+      }),
+    );
+    b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    b.pushEndPass();
+  }
+
+  return b.toOwnedBytes();
+}
+
+test("Locked DC PVR2 WGP1 wire contract: ShaderPipelineId=5, 64B vertex, 96B Slot 0, 512B Slot 1 fog table", () => {
+  assert.equal(ShaderPipelineId.DcPvr2, 5);
+  assert.equal(DC_PVR2_BASE_WIDTH, 640);
+  assert.equal(DC_PVR2_BASE_HEIGHT, 480);
+  assert.equal(DC_PVR2_VERTEX_STRIDE_BYTES, 64);
+  assert.equal(DC_PVR2_UNIFORM_SLOT0_BYTES, 96);
+  assert.equal(DC_PVR2_UNIFORM_SLOT1_BYTES, 512);
+  assert.equal(DC_PVR2_FOG_TABLE_ENTRIES, 128);
+  assert.equal(DC_VIRTUAL_RTT_POOL_SIZE, 8);
+
+  // BindPipeline bit-exact packing (bits 0..15)
+  const packedFlags = packDcPvr2BindFlags({
+    listType: DC_LIST_TYPE.TRANSLUCENT,
+    depthWrite: true,
+    depthFunc: DC_DEPTH_FUNC.GEQUAL,
+    useAlpha: true,
+    textured: true,
+    offsetColor: true,
+    fogMode: DC_FOG_MODE.TABLE,
+    oitPreferred: true,
+    shadowAffected: true,
+    cullMode: DC_CULL_MODE.CULL_CCW,
+  });
+  assert.equal(packedFlags & DC_PIPELINE_FLAG.LIST_TYPE_MASK, 2);
+  assert.ok((packedFlags & DC_PIPELINE_FLAG.DEPTH_WRITE) !== 0);
+  assert.equal((packedFlags >>> DC_PIPELINE_FLAG.DEPTH_FUNC_SHIFT) & 7, 6);
+  assert.ok((packedFlags & DC_PIPELINE_FLAG.USE_ALPHA) !== 0);
+  assert.ok((packedFlags & DC_PIPELINE_FLAG.TEXTURED) !== 0);
+  assert.ok((packedFlags & DC_PIPELINE_FLAG.OFFSET_COLOR) !== 0);
+  assert.equal((packedFlags >>> DC_PIPELINE_FLAG.FOG_MODE_SHIFT) & 3, 0);
+  assert.ok((packedFlags & DC_PIPELINE_FLAG.OIT_PREFERRED) !== 0);
+  assert.ok((packedFlags & DC_PIPELINE_FLAG.SHADOW_AFFECTED) !== 0);
+  assert.equal((packedFlags >>> DC_PIPELINE_FLAG.CULL_MODE_SHIFT) & 3, 2);
+
+  const unpacked = unpackDcPvr2BindFlags(packedFlags);
+  assert.deepEqual(unpacked, {
+    listType: DC_LIST_TYPE.TRANSLUCENT,
+    depthWrite: true,
+    depthFunc: DC_DEPTH_FUNC.GEQUAL,
+    useAlpha: true,
+    textured: true,
+    offsetColor: true,
+    fogMode: DC_FOG_MODE.TABLE,
+    oitPreferred: true,
+    shadowAffected: true,
+    cullMode: DC_CULL_MODE.CULL_CCW,
+  });
+
+  // Slot 0 (96 B) round-trip
+  const displayCtrl = packDcPvr2DisplayCtrl({
+    vga: true,
+    widescreen16x9: true,
+    oitEnabled: true,
+    modifierVolumes: false,
+  });
+  assert.equal(displayCtrl, DC_DISPLAY_CTRL_FLAG.VGA | DC_DISPLAY_CTRL_FLAG.WIDESCREEN_16_9 | DC_DISPLAY_CTRL_FLAG.OIT_ENABLED);
+
+  const slot0In = {
+    fogColor: [0.1, 0.2, 0.3, 1.0] as [number, number, number, number],
+    fogVertexColor: [0.4, 0.5, 0.6, 1.0] as [number, number, number, number],
+    blendModes: [DC_BLEND_FACTOR.SRC_ALPHA, DC_BLEND_FACTOR.INV_SRC_ALPHA, 1, 0] as [number, number, number, number],
+    pvrParams: [640, 480, 0.5, 0.45] as [number, number, number, number],
+    fogParams: [128.0, 0.05, 0.95, 3] as [number, number, number, number],
+    flagsExt: [packedFlags, DC_TEX_FLAG.CLAMP_U | DC_TEX_FLAG.BILINEAR | (3 << DC_TEX_FLAG.PVR_FMT_SHIFT), 2, displayCtrl] as [number, number, number, number],
+  };
+  const slot0Bytes = packDcPvr2UniformSlot0(slot0In);
+  assert.equal(slot0Bytes.byteLength, 96);
+  const slot0Out = unpackDcPvr2UniformSlot0(slot0Bytes);
+  assert.deepEqual(slot0Out.blendModes, slot0In.blendModes);
+  assert.deepEqual(slot0Out.flagsExt, slot0In.flagsExt);
+  assert.ok(Math.abs(slot0Out.fogColor[1] - 0.2) < 1e-5);
+  assert.ok(Math.abs(slot0Out.pvrParams[3] - 0.45) < 1e-5);
+  assert.equal(slot0Out.fogParams[3], 3);
+
+  // Slot 1 (512 B) 128-entry hardware fog table round-trip & logarithmic lookup
+  const fogTable = createDefaultDcPvr2FogTable();
+  assert.equal(fogTable.length, 128);
+  assert.ok(Math.abs(fogTable[0]! - 1.0) < 1e-6);
+  assert.ok(Math.abs(fogTable[127]! - 0.0) < 1e-6);
+  const fogBytes = packDcPvr2FogTable(fogTable);
+  assert.equal(fogBytes.byteLength, 512);
+  const fogOut = unpackDcPvr2FogTable(fogBytes);
+  for (let i = 0; i < 128; i++) {
+    assert.ok(Math.abs(fogOut[i]! - fogTable[i]!) < 1e-6);
+  }
+  const farFog = evalDcPvr2TableFog(0.005, fogOut, 128.0, 0.0, 1.0);
+  const nearFog = evalDcPvr2TableFog(2.0, fogOut, 128.0, 0.0, 1.0);
+  assert.ok(farFog > 0.95, `Expected far fog near 1.0, got ${farFog}`);
+  assert.ok(nearFog < 0.05, `Expected near fog near 0.0, got ${nearFog}`);
+
+  // RTT slot resolver & stream detection
+  assert.equal(resolveDcRttSlotIndex(1), 0);
+  assert.equal(resolveDcRttSlotIndex(8), 7);
+  assert.equal(resolveDcRttSlotIndex(9), 1);
+
+  const stream = makeFullDcTestStream({ fbW: 640, fbH: 480 });
+  assert.equal(detectGpuStreamPipeline(stream), ShaderPipelineId.DcPvr2);
+  assert.deepEqual(detectDcDisplayDimensions(stream), { width: 640, height: 480 });
+});
+
+test("DC PVR2 WGSL & GLSL shader files stay byte-exact with dc-pvr2-shaders.ts and pass structural validation", () => {
+  const shaderDir = resolve(process.cwd(), "src/renderer/shaders");
+  const wgslFile = readFileSync(resolve(shaderDir, "dc_pvr2.wgsl"), "utf8");
+  const glslFile = readFileSync(resolve(shaderDir, "dc_pvr2.glsl"), "utf8");
+
+  assert.equal(wgslFile, DC_PVR2_WGSL);
+  assert.equal(glslFile, DC_PVR2_GLSL);
+
+  // SPDX license headers + GLSL ES 3.00 line-1 pragma
+  assert.ok(wgslFile.startsWith("// SPDX-License-Identifier: MIT"));
+  assert.ok(glslFile.startsWith("#version 300 es\n// SPDX-License-Identifier: MIT"));
+
+  // WebGPU first-class OIT + 2-Volume Modifier Shadow + 128-entry fog table structural checks
+  assert.ok(DC_PVR2_WGSL.includes("struct DcPvr2UniformSlot0"));
+  assert.ok(DC_PVR2_WGSL.includes("struct DcPvr2FogTable"));
+  assert.ok(DC_PVR2_WGSL.includes("entries: array<vec4<f32>, 32>"));
+  assert.ok(DC_PVR2_WGSL.includes("struct DcOitNode"));
+  assert.ok(DC_PVR2_WGSL.includes("var<storage, read_write> oit_heads: array<atomic<u32>>"));
+  assert.ok(DC_PVR2_WGSL.includes("var<storage, read_write> oit_counter: array<atomic<u32>>"));
+  assert.ok(DC_PVR2_WGSL.includes("var<storage, read_write> oit_nodes: array<DcOitNode>"));
+  assert.ok(DC_PVR2_WGSL.includes("var<storage, read_write> mv_mask: array<atomic<u32>>"));
+  assert.ok(DC_PVR2_WGSL.includes("fn vs_dc_pvr2("));
+  assert.ok(DC_PVR2_WGSL.includes("fn fs_dc_pvr2_opaque("));
+  assert.ok(DC_PVR2_WGSL.includes("fn fs_dc_pvr2_modvol("));
+  assert.ok(DC_PVR2_WGSL.includes("fn fs_dc_pvr2_oit_accum("));
+  assert.ok(DC_PVR2_WGSL.includes("fn vs_dc_pvr2_resolve("));
+  assert.ok(DC_PVR2_WGSL.includes("fn fs_dc_pvr2_resolve("));
+  assert.ok(DC_PVR2_WGSL.includes("fn dc_eval_table_fog("));
+  assert.ok(DC_PVR2_COMPOSITE_WGSL.includes("fn fs_main("));
+
+  // Approximate WebGL2 GLSL ES 3.00 structural checks
+  assert.ok(DC_PVR2_GLSL.includes("uniform DcPvr2UniformSlot0"));
+  assert.ok(DC_PVR2_GLSL.includes("uniform DcPvr2FogTable"));
+  assert.ok(DC_PVR2_GLSL.includes("float dcEvalTableFog("));
+  assert.ok(DC_PVR2_COMPOSITE_GLSL_FRAG.includes("#version 300 es"));
+
+  const glslVert = buildDcPvr2GlslVertexSource();
+  const glslFrag = buildDcPvr2GlslFragmentSource();
+  assert.ok(glslVert.startsWith("#version 300 es\n#define VERTEX_SHADER\n"));
+  assert.ok(glslFrag.startsWith("#version 300 es\n// SPDX-License-Identifier: MIT\n"));
+  assert.ok(!glslFrag.includes("#define VERTEX_SHADER"));
+});
+
+test("executeDcPvr2CpuReference: true per-pixel OIT is bit-identical regardless of near/far submission order", () => {
+  const streamNearFirst = makeFullDcTestStream({
+    fbW: 320,
+    fbH: 240,
+    nearFirst: true,
+    includeModVol: false,
+    oitEnabled: true,
+  });
+  const streamFarFirst = makeFullDcTestStream({
+    fbW: 320,
+    fbH: 240,
+    nearFirst: false,
+    includeModVol: false,
+    oitEnabled: true,
+  });
+
+  // WebGPU first-class OIT mode (allowOit = true): MUST be bit-exact regardless of submission order!
+  const oitNearFirst = executeDcPvr2CpuReference(streamNearFirst, 1, true);
+  const oitFarFirst = executeDcPvr2CpuReference(streamFarFirst, 1, true);
+  assert.equal(oitNearFirst.oitResolved, true);
+  assert.equal(oitFarFirst.oitResolved, true);
+  assert.deepEqual(oitNearFirst.pixels, oitFarFirst.pixels);
+
+  // Analytic verification at center pixel:
+  // Base opaque = (0, 0, 0.8)
+  // Step 1 (Far Green 0.5 over Base): (0, 0.5, 0.4)
+  // Step 2 (Near Red 0.5 over Step 1): (0.5, 0.25, 0.2) -> ~(128, 64, 51)
+  const centerOit = readCenterRgba(oitNearFirst.pixels, 320, 240);
+  assert.ok(Math.abs(centerOit[0] - 128) <= 2, `Expected R~128, got ${centerOit[0]}`);
+  assert.ok(Math.abs(centerOit[1] - 64) <= 2, `Expected G~64, got ${centerOit[1]}`);
+  assert.ok(Math.abs(centerOit[2] - 51) <= 2, `Expected B~51, got ${centerOit[2]}`);
+
+  // Approximate WebGL2 fallback mode (allowOit = false): submission order DOES alter center pixel!
+  const approxNearFirst = executeDcPvr2CpuReference(streamNearFirst, 1, false);
+  const approxFarFirst = executeDcPvr2CpuReference(streamFarFirst, 1, false);
+  assert.equal(approxNearFirst.oitResolved, false);
+  const cApproxNear = readCenterRgba(approxNearFirst.pixels, 320, 240);
+  const cApproxFar = readCenterRgba(approxFarFirst.pixels, 320, 240);
+  assert.ok(cApproxNear[1] > cApproxNear[0], "Near-first without OIT leaves far green on top");
+  assert.ok(cApproxFar[0] > cApproxFar[1], "Far-first without OIT puts near red on top");
+});
+
+test("executeDcPvr2CpuReference: 2-volume modifier shadow darkening, LastPolygonExclude, shadow_affected & toggle", () => {
+  const withShadow = executeDcPvr2CpuReference(
+    makeFullDcTestStream({
+      fbW: 320,
+      fbH: 240,
+      includeModVol: true,
+      includeExcludeVol: true,
+      modVolEnabled: true,
+      oitEnabled: true,
+    }),
+    1,
+    true,
+  );
+  assert.equal(withShadow.modifierVolumesApplied, true);
+
+  // Pixel (-0.55, 0) -> x = 72, y = 120: inside opaque backdrop & inside Include MV, outside translucent quads
+  // Unshadowed blue = 0.8 * 255 = 204; Shadowed (shadow_scale=0.5) -> ~102
+  const shadowedPx = readCenterRgba(withShadow.pixels, 320, 240, 72, 120);
+  assert.ok(Math.abs(shadowedPx[2] - 102) <= 2, `Expected shadowed B~102, got ${shadowedPx[2]}`);
+
+  // Pixel (+0.55, 0) -> x = 248, y = 120: inside Include MV AND inside LastPolygonExclude -> UNSHADOWED (~204)
+  const excludedPx = readCenterRgba(withShadow.pixels, 320, 240, 248, 120);
+  assert.ok(Math.abs(excludedPx[2] - 204) <= 2, `Expected excluded B~204, got ${excludedPx[2]}`);
+
+  // Pixel (-0.8, 0) -> x = 32, y = 120: outside MV -> UNSHADOWED (~204)
+  const outsidePx = readCenterRgba(withShadow.pixels, 320, 240, 32, 120);
+  assert.ok(Math.abs(outsidePx[2] - 204) <= 2, `Expected outside B~204, got ${outsidePx[2]}`);
+
+  // Disabling DC_DISPLAY_CTRL_FLAG.MODIFIER_VOLUMES disables shadow darkening cleanly
+  const mvDisabled = executeDcPvr2CpuReference(
+    makeFullDcTestStream({
+      fbW: 320,
+      fbH: 240,
+      includeModVol: true,
+      modVolEnabled: false,
+    }),
+    1,
+    true,
+  );
+  assert.equal(mvDisabled.modifierVolumesApplied, false);
+  const unshadowedPx = readCenterRgba(mvDisabled.pixels, 320, 240, 72, 120);
+  assert.ok(Math.abs(unshadowedPx[2] - 204) <= 2, `Expected unshadowed B~204 when MV disabled, got ${unshadowedPx[2]}`);
+});
+
+test("executeDcPvr2CpuReference: 128-entry fog table, vertex fog, offset RGB, punch-through, DC_TEX_FLAG & 1x-4x RTT", () => {
+  const b = new GpuCommandStreamBuilder(16384);
+  const fbW = 320;
+  const fbH = 240;
+
+  // Custom flat 0.5 fog table
+  const fogTable = new Float32Array(128).fill(0.5);
+  const texHash = 0x44435445583032n;
+  // 2x2 texture: left half alpha=0.1 (fails PT ref 0.5), right half alpha=0.9 (passes PT)
+  const tex = new Uint8Array([
+    255, 0, 0, 25, 0, 255, 0, 230,
+    255, 0, 0, 25, 0, 255, 0, 230,
+  ]);
+
+  const slot0 = createDefaultDcPvr2Slot0(1, fbW, fbH);
+  slot0.fogColor = [1.0, 1.0, 1.0, 1.0];
+  slot0.fogParams = [128.0, 0.0, 1.0, 1.0];
+  slot0.pvrParams = [fbW, fbH, 0.5, 0.5];
+
+  b.pushBeginPass(0, 3, 0xff101010, 0.0);
+  b.pushSetViewport(0, 0, fbW, fbH, 0, 1);
+  b.pushSetScissor(0, 0, fbW, fbH);
+  b.pushSetUniforms(1, packDcPvr2FogTable(fogTable));
+  b.pushUploadTexture(texHash, 2, 2, 0, DC_TEX_FLAG.CLAMP_U | DC_TEX_FLAG.CLAMP_V, tex);
+  b.pushBindTexture(0, texHash);
+
+  // Quad 1 (left side): Opaque + Offset RGB (+0.5 green) + Table Fog (0.5 toward white)
+  const fogOffsetFlags = packDcPvr2BindFlags({
+    listType: DC_LIST_TYPE.OPAQUE,
+    depthWrite: true,
+    depthFunc: DC_DEPTH_FUNC.GEQUAL,
+    offsetColor: true,
+    fogMode: DC_FOG_MODE.TABLE,
+  });
+  slot0.flagsExt = [fogOffsetFlags, 0, 0, packDcPvr2DisplayCtrl({})];
+  b.pushBindPipeline(ShaderPipelineId.DcPvr2, fogOffsetFlags);
+  b.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+  b.pushUploadVertices(
+    DC_PVR2_VERTEX_STRIDE_BYTES,
+    6,
+    makeDcQuadVertices({
+      x0: -0.9,
+      y0: -0.5,
+      x1: -0.1,
+      y1: 0.5,
+      invW: 0.5,
+      baseColor: [0.0, 0.0, 0.0, 1.0],
+      offsetColor: [0.0, 0.5, 0.0, 0.0],
+    }),
+  );
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+
+  // Quad 2 (right side): Punch-Through (list_type = 4, textured DECAL, alpha ref 0.5)
+  const ptFlags = packDcPvr2BindFlags({
+    listType: DC_LIST_TYPE.PUNCH_THROUGH,
+    depthWrite: true,
+    depthFunc: DC_DEPTH_FUNC.GEQUAL,
+    textured: true,
+    fogMode: DC_FOG_MODE.OFF,
+  });
+  slot0.flagsExt = [ptFlags, DC_TEX_FLAG.CLAMP_U | DC_TEX_FLAG.CLAMP_V, 0, packDcPvr2DisplayCtrl({})];
+  b.pushBindPipeline(ShaderPipelineId.DcPvr2, ptFlags);
+  b.pushSetUniforms(0, packDcPvr2UniformSlot0(slot0));
+  b.pushUploadVertices(
+    DC_PVR2_VERTEX_STRIDE_BYTES,
+    6,
+    makeDcQuadVertices({
+      x0: 0.1,
+      y0: -0.5,
+      x1: 0.9,
+      y1: 0.5,
+      invW: 0.6,
+      baseColor: [1, 1, 1, 1],
+      texEnvMode: DC_TEX_ENV_MODE.DECAL,
+      ptAlphaRef: 0.5,
+    }),
+  );
+  b.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+  b.pushCaptureVirtualRtt(3, 0, 0, fbW, fbH);
+  b.pushEndPass();
+
+  const res2x = executeDcPvr2CpuReference(b.toOwnedBytes(), 2, true);
+  assert.equal(res2x.width, 640);
+  assert.equal(res2x.height, 480);
+  assert.equal(res2x.internalScale, 2);
+  assert.ok(res2x.rttPool[2] !== null, "Virtual RTT slot 3 (index 2) must be captured");
+
+  // Left quad at x = 160 (NDC -0.5), y = 240: base(0,0,0) + offset(0,0.5,0) = (0,0.5,0), mixed 0.5 with white -> (0.5, 0.75, 0.5) => ~(128, 191, 128)
+  const fogPx = readCenterRgba(res2x.pixels, 640, 480, 160, 240);
+  assert.ok(Math.abs(fogPx[0] - 128) <= 3 && Math.abs(fogPx[1] - 191) <= 3, `Expected fog+offset ~(128,191,128), got ${fogPx.join(",")}`);
+
+  // Punch-through left half of right quad (u < 0.5 -> alpha 25/255 < 0.5) discarded -> clear color (16, 16, 16)
+  const ptDiscardPx = readCenterRgba(res2x.pixels, 640, 480, 400, 240);
+  assert.equal(ptDiscardPx[0], 16);
+  assert.equal(ptDiscardPx[1], 16);
+
+  // Punch-through right half of right quad (u > 0.5 -> alpha 230/255 >= 0.5) kept -> green (0, 255, 0)
+  const ptKeepPx = readCenterRgba(res2x.pixels, 640, 480, 560, 240);
+  assert.equal(ptKeepPx[0], 0);
+  assert.equal(ptKeepPx[1], 255);
+});
+
+function createMockWebGpuEnv() {
+  const g = globalThis as Record<string, unknown>;
+  const saved = {
+    GPUShaderStage: g.GPUShaderStage,
+    GPUBufferUsage: g.GPUBufferUsage,
+    GPUTextureUsage: g.GPUTextureUsage,
+    GPUMapMode: g.GPUMapMode,
+  };
+  g.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+  g.GPUBufferUsage = {
+    MAP_READ: 1,
+    COPY_SRC: 4,
+    COPY_DST: 8,
+    INDEX: 16,
+    VERTEX: 32,
+    UNIFORM: 64,
+    STORAGE: 128,
+  };
+  g.GPUTextureUsage = { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 };
+  g.GPUMapMode = { READ: 1 };
+
+  const createdPipelines: string[] = [];
+  const createdShaders: string[] = [];
+  const createdBuffers: Array<{ label: string; destroyed: boolean }> = [];
+  const createdTextures: Array<{ label: string; destroyed: boolean }> = [];
+  let submitCount = 0;
+  let passCount = 0;
+  let drawCount = 0;
+  let copyTexToBufCount = 0;
+
+  const makeTex = (label: string) => {
+    const rec = { label, destroyed: false };
+    createdTextures.push(rec);
+    return {
+      createView: () => ({ label: `${label}-view` }),
+      destroy: () => {
+        rec.destroyed = true;
+      },
+    };
+  };
+
+  const device = {
+    limits: { minUniformBufferOffsetAlignment: 256 },
+    createBuffer: (desc: { label?: string; size: number }) => {
+      const rec = { label: desc.label ?? "buf", destroyed: false };
+      createdBuffers.push(rec);
+      const backing = new ArrayBuffer(Math.min(desc.size, 4096));
+      return {
+        destroy: () => {
+          rec.destroyed = true;
+        },
+        mapAsync: async () => {},
+        getMappedRange: () => backing,
+        unmap: () => {},
+      };
+    },
+    createTexture: (desc: { label?: string }) => makeTex(desc.label ?? "tex"),
+    createSampler: (desc: { label?: string }) => ({ label: desc.label ?? "smp" }),
+    createBindGroupLayout: (desc: { label?: string }) => ({ label: desc.label ?? "bgl" }),
+    createBindGroup: (desc: { label?: string }) => ({ label: desc.label ?? "bg" }),
+    createPipelineLayout: (desc: { label?: string }) => ({ label: desc.label ?? "pl-layout" }),
+    createShaderModule: (desc: { label?: string; code: string }) => {
+      createdShaders.push(desc.label ?? "mod");
+      return { label: desc.label ?? "mod", code: desc.code };
+    },
+    createRenderPipeline: (desc: { label?: string }) => {
+      createdPipelines.push(desc.label ?? "rp");
+      return { label: desc.label ?? "rp" };
+    },
+    createCommandEncoder: () => ({
+      beginRenderPass: () => {
+        passCount++;
+        return {
+          setPipeline: () => {},
+          setBindGroup: () => {},
+          setVertexBuffer: () => {},
+          setIndexBuffer: () => {},
+          setViewport: () => {},
+          setScissorRect: () => {},
+          draw: () => {
+            drawCount++;
+          },
+          drawIndexed: () => {
+            drawCount++;
+          },
+          end: () => {},
+        };
+      },
+      copyTextureToTexture: () => {},
+      copyTextureToBuffer: () => {
+        copyTexToBufCount++;
+      },
+      finish: () => ({}),
+    }),
+    queue: {
+      writeBuffer: () => {},
+      writeTexture: () => {},
+      submit: () => {
+        submitCount++;
+      },
+    },
+    destroy: () => {},
+  };
+
+  const context = {
+    configure: () => {},
+    getCurrentTexture: () => makeTex("swapchain"),
+  };
+
+  const canvas = {
+    width: 640,
+    height: 480,
+    getContext: (kind: string) => (kind === "webgpu" ? context : null),
+  };
+
+  const restore = () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete g[k];
+      else g[k] = v;
+    }
+  };
+
+  return {
+    device,
+    canvas,
+    createdPipelines,
+    createdShaders,
+    createdBuffers,
+    createdTextures,
+    getStats: () => ({ submitCount, passCount, drawCount, copyTexToBufCount }),
+    restore,
+  };
+}
+
+test("WebGpuBackend executes first-class SHADER_DC_PVR2 OIT + Modifier Volumes + Resolve pass + Virtual RTTs", async () => {
+  const env = createMockWebGpuEnv();
+  const nav = globalThis.navigator;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      gpu: {
+        requestAdapter: async () => ({ requestDevice: async () => env.device }),
+        getPreferredCanvasFormat: () => "bgra8unorm",
+      },
+    },
+  });
+
+  try {
+    const backend = await WebGpuBackend.create(env.canvas as unknown as HTMLCanvasElement);
+    assert.ok(backend !== null);
+    const stream = makeFullDcTestStream({
+      fbW: 640,
+      fbH: 480,
+      includeModVol: true,
+      oitEnabled: true,
+      modVolEnabled: true,
+      rttTargetId: 2,
+    });
+
+    const m = backend.executeGpuCommands(stream, 2, 1);
+    assert.equal(m.backend, "webgpu");
+    assert.equal(m.internalScale, 2);
+    assert.equal(m.targetWidth, 1280);
+    assert.equal(m.targetHeight, 960);
+    assert.equal(m.oitResolved, true);
+    assert.equal(m.modifierVolumesApplied, true);
+    assert.equal(m.rttCaptures, 1);
+    assert.equal(m.rttBinds, 1);
+    assert.ok(m.drawCalls >= 5);
+
+    // Verify all 4 SHADER_DC_PVR2 sub-pipelines (opaque, modvol, oit, resolve) + composite overlay were built
+    assert.ok(env.createdShaders.includes("wmul-shader-dc-pvr2"));
+    assert.ok(env.createdShaders.includes("wmul-dc-pvr2-overlay"));
+    assert.ok(env.createdPipelines.includes("wmul-dc-pvr2-resolve-pl"));
+    assert.ok(env.createdPipelines.some((p) => p.includes("wmul-dc-pvr2-pl-opaque:")));
+    assert.ok(env.createdPipelines.some((p) => p.includes("wmul-dc-pvr2-pl-modvol:")));
+    assert.ok(env.createdPipelines.some((p) => p.includes("wmul-dc-pvr2-pl-oit:")));
+    assert.ok(env.getStats().copyTexToBufCount >= 1, "Async RTT readback copy must be scheduled");
+
+    // present2D composites resolved SHADER_DC_PVR2 output cleanly
+    const presentMetrics = backend.present2D(
+      {
+        displayId: 0,
+        width: 640,
+        height: 480,
+        strideBytes: 640 * 4,
+        format: "rgba8888",
+        pixels: new Uint8Array(640 * 480 * 4),
+        interlacedField: "progressive",
+      },
+      1,
+    );
+    assert.equal(presentMetrics.backend, "webgpu");
+
+    backend.dispose();
+    const dcBufs = env.createdBuffers.filter((b) => b.label.startsWith("wmul-dc-"));
+    assert.ok(dcBufs.length > 0 && dcBufs.every((b) => b.destroyed), "All DC GPU buffers must be destroyed on dispose");
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: nav });
+    env.restore();
+  }
+});
+
+test("WebGl2Backend executes approximate SHADER_DC_PVR2 fallback cleanly (Slot 0/1 UBOs, blend, RTT, dispose)", () => {
+  const boundUboIndices: number[] = [];
+  let drawCalls = 0;
+  let blitCalls = 0;
+  let blendEnabled = 0;
+
+  const glStub: Record<string, unknown> = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    RGBA8: 0x8058,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_SHORT: 0x1403,
+    UNSIGNED_INT: 0x1405,
+    FLOAT: 0x1406,
+    CLAMP_TO_EDGE: 0x812f,
+    REPEAT: 0x2901,
+    MIRRORED_REPEAT: 0x8370,
+    NEAREST: 0x2600,
+    LINEAR: 0x2601,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    DEPTH_TEST: 0x0b71,
+    SCISSOR_TEST: 0x0c11,
+    BLEND: 0x0be2,
+    CULL_FACE: 0x0b44,
+    FRONT: 0x0404,
+    BACK: 0x0405,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    FUNC_ADD: 0x8006,
+    TRIANGLES: 0x0004,
+    FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
+    RENDERBUFFER: 0x8d41,
+    DEPTH_COMPONENT24: 0x81a6,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_ATTACHMENT: 0x8d00,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    UNIFORM_BUFFER: 0x8a11,
+    DYNAMIC_DRAW: 0x88e8,
+    GEQUAL: 0x0206,
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => "",
+    deleteShader: () => {},
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => "",
+    deleteProgram: () => {},
+    getUniformLocation: () => ({}),
+    getUniformBlockIndex: (_p: unknown, name: string) =>
+      name === "DcPvr2UniformSlot0" ? 0 : name === "DcPvr2FogTable" ? 1 : 0,
+    uniformBlockBinding: (_p: unknown, _idx: number, binding: number) => {
+      boundUboIndices.push(binding);
+    },
+    createVertexArray: () => ({}),
+    bindVertexArray: () => {},
+    deleteVertexArray: () => {},
+    createBuffer: () => ({}),
+    bindBuffer: () => {},
+    bindBufferBase: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    deleteBuffer: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    createTexture: () => ({}),
+    bindTexture: () => {},
+    deleteTexture: () => {},
+    activeTexture: () => {},
+    texParameteri: () => {},
+    pixelStorei: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    createFramebuffer: () => ({}),
+    bindFramebuffer: () => {},
+    framebufferTexture2D: () => {},
+    framebufferRenderbuffer: () => {},
+    deleteFramebuffer: () => {},
+    createRenderbuffer: () => ({}),
+    bindRenderbuffer: () => {},
+    renderbufferStorage: () => {},
+    deleteRenderbuffer: () => {},
+    blitFramebuffer: () => {
+      blitCalls++;
+    },
+    viewport: () => {},
+    scissor: () => {},
+    depthRange: () => {},
+    depthFunc: () => {},
+    depthMask: () => {},
+    cullFace: () => {},
+    clearColor: () => {},
+    clearDepth: () => {},
+    clear: () => {},
+    enable: (cap: number) => {
+      if (cap === 0x0be2) blendEnabled++;
+    },
+    disable: () => {},
+    blendFunc: () => {},
+    blendEquationSeparate: () => {},
+    useProgram: () => {},
+    uniform1i: () => {},
+    uniform1ui: () => {},
+    uniform2f: () => {},
+    uniform4f: () => {},
+    drawArrays: () => {
+      drawCalls++;
+    },
+    drawElements: () => {
+      drawCalls++;
+    },
+    readPixels: () => {},
+  };
+
+  const canvas = {
+    width: 640,
+    height: 480,
+    getContext: (kind: string) => (kind === "webgl2" ? glStub : null),
+  };
+
+  const backend = WebGl2Backend.create(canvas as unknown as HTMLCanvasElement);
+  assert.ok(backend !== null);
+  const stream = makeFullDcTestStream({
+    fbW: 640,
+    fbH: 480,
+    includeModVol: true,
+    oitEnabled: true,
+    modVolEnabled: true,
+    rttTargetId: 4,
+  });
+
+  const m = backend.executeGpuCommands(stream, 2, 1);
+  assert.equal(m.backend, "webgl2");
+  assert.equal(m.internalScale, 2);
+  assert.equal(m.targetWidth, 1280);
+  assert.equal(m.targetHeight, 960);
+  assert.equal(m.oitResolved, false, "WebGL2 fallback reports approximate non-OIT execution");
+  assert.equal(m.modifierVolumesApplied, true);
+  assert.equal(m.rttCaptures, 1);
+  assert.equal(m.rttBinds, 1);
+  assert.ok(boundUboIndices.includes(0) && boundUboIndices.includes(1), "Slot 0 & Slot 1 fog table UBOs must bind");
+  assert.ok(drawCalls >= 5);
+  assert.ok(blendEnabled > 0);
+  assert.ok(blitCalls >= 1);
+
+  const presentMetrics = backend.present2D(
+    {
+      displayId: 0,
+      width: 640,
+      height: 480,
+      strideBytes: 640 * 4,
+      format: "rgba8888",
+      pixels: new Uint8Array(640 * 480 * 4),
+      interlacedField: "progressive",
+    },
+    1,
+  );
+  assert.equal(presentMetrics.backend, "webgl2");
+  backend.dispose();
+});

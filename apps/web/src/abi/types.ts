@@ -17,6 +17,7 @@ export const enum SystemId {
   X68k = 13,
   Pc98 = 14,
   N64 = 15,
+  Dc = 16,
 }
 
 export type SystemSlug =
@@ -34,7 +35,8 @@ export type SystemSlug =
   | "sms"
   | "x68k"
   | "pc98"
-  | "n64";
+  | "n64"
+  | "dc";
 
 export type ResetKind = "soft" | "hard";
 
@@ -939,6 +941,78 @@ export const DEFAULT_N64_RUNTIME_CONFIG: N64RuntimeConfig = {
   controllerPaks: ["mempak", "mempak", "mempak", "mempak"],
   videoOptions: { ...DEFAULT_N64_VIDEO_OPTIONS },
 };
+
+export const DC_DISPLAY_WIDTH = 640;
+export const DC_DISPLAY_HEIGHT = 480;
+export const DC_VMU_LCD_WIDTH = 48;
+export const DC_VMU_LCD_HEIGHT = 32;
+
+/** Sega Dreamcast VGA 480p progressive native refresh rate (`60.00 Hz`). */
+export const DC_VGA_FPS = {
+  num: 60,
+  den: 1,
+} as const;
+
+/** Sega Dreamcast NTSC RGB/Composite native refresh rate (`59.94 Hz`). */
+export const DC_NTSC_FPS = {
+  num: 60000,
+  den: 1001,
+} as const;
+
+/** Sega Dreamcast PAL native refresh rate (`50.00 Hz`). */
+export const DC_PAL_FPS = {
+  num: 50,
+  den: 1,
+} as const;
+
+export const DC_MEDIA_SLOT = {
+  DISC: 0,
+  VMU_A1: 1,
+  VMU_B1: 2,
+  VMU_C1: 3,
+  VMU_D1: 4,
+} as const;
+
+export const DC_FIRMWARE_KEYS = ["dc-bios", "dc-flash"] as const;
+export const DC_BIOS_SIZE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const DC_FLASH_SIZE_BYTES = 128 * 1024; // 128 KiB
+export const DC_VMU_SIZE_BYTES = 128 * 1024; // 128 KiB
+
+export type DcRegion = "auto" | "ntsc-u" | "ntsc-j" | "pal";
+export type DcCableKind = "vga" | "rgb" | "composite";
+export type Dc3dScale = 1 | 2 | 3 | 4;
+export type DcMapleSlotKind = "vmu-rumble" | "vmu-only" | "rumble-only" | "none";
+export type DcMaplePorts = [DcMapleSlotKind, DcMapleSlotKind, DcMapleSlotKind, DcMapleSlotKind];
+
+export interface DcVideoOptions {
+  readonly internalScale: Dc3dScale;
+  readonly oitEnabled: boolean;
+  readonly modifierVolumes: boolean;
+  readonly widescreen16x9: boolean;
+  readonly showVmuLcd: boolean;
+}
+
+export const DEFAULT_DC_VIDEO_OPTIONS: DcVideoOptions = {
+  internalScale: 1,
+  oitEnabled: true,
+  modifierVolumes: true,
+  widescreen16x9: false,
+  showVmuLcd: true,
+};
+
+export interface DcRuntimeConfig {
+  readonly region: DcRegion;
+  readonly cable: DcCableKind;
+  readonly maplePorts: DcMaplePorts;
+  readonly videoOptions: DcVideoOptions;
+}
+
+export const DEFAULT_DC_RUNTIME_CONFIG: DcRuntimeConfig = {
+  region: "auto",
+  cable: "vga",
+  maplePorts: ["vmu-rumble", "vmu-rumble", "vmu-rumble", "vmu-rumble"],
+  videoOptions: { ...DEFAULT_DC_VIDEO_OPTIONS },
+};
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -1315,6 +1389,15 @@ export interface CoreInstance {
   setN64ControllerPak?(port: number, pak: N64PakKind): void;
   setN64Config?(config: N64RuntimeConfig): void;
   getN64Config?(): N64RuntimeConfig;
+  setDcRegion?(region: DcRegion): void;
+  getDcRegion?(): DcRegion;
+  setDcCable?(cable: DcCableKind): void;
+  setDcVideoOptions?(options: DcVideoOptions): void;
+  setDcMaplePort?(port: number, slot: DcMapleSlotKind): void;
+  setDcConfig?(config: DcRuntimeConfig): void;
+  getDcConfig?(): DcRuntimeConfig;
+  swapDcDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
+  swapDcHostDisc?(name: string, handle: number, totalSize: number): boolean;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -1365,6 +1448,7 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "x68k",
   "pc98",
   "n64",
+  "dc",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -1399,6 +1483,8 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "pc98";
     case SystemId.N64:
       return "n64";
+    case SystemId.Dc:
+      return "dc";
   }
 }
 
@@ -1434,6 +1520,8 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Pc98;
     case "n64":
       return SystemId.N64;
+    case "dc":
+      return SystemId.Dc;
   }
 }
 
@@ -1467,6 +1555,27 @@ export function detectSystemFromMedia(
 
   // Explicit header magic checks take priority when header bytes are supplied
   if (headerBytes && headerBytes.byteLength >= 8) {
+    // Sega Dreamcast IP.BIN ("SEGA SEGAKATANA") at raw 0x00, Mode 1 +0x10, or Mode 2 Form 1 +0x18
+    if (
+      asciiMatchAt(headerBytes, 0, "SEGA SEGAKATANA") ||
+      asciiMatchAt(headerBytes, 16, "SEGA SEGAKATANA") ||
+      asciiMatchAt(headerBytes, 24, "SEGA SEGAKATANA")
+    ) {
+      return "dc";
+    }
+    // Sega Dreamcast Hitachi SH-4 ELF executable ("\x7fELF", e_machine = EM_SH = 42 = 0x2A LE)
+    if (
+      headerBytes.byteLength >= 20 &&
+      headerBytes[0] === 0x7f &&
+      headerBytes[1] === 0x45 &&
+      headerBytes[2] === 0x4c &&
+      headerBytes[3] === 0x46 &&
+      headerBytes[5] === 1 &&
+      headerBytes[18] === 0x2a &&
+      headerBytes[19] === 0x00
+    ) {
+      return "dc";
+    }
     // PS-X EXE executable magic ("PS-X EXE")
     if (asciiMatchAt(headerBytes, 0, "PS-X EXE")) {
       return "psx";
@@ -1646,6 +1755,9 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   }
   if (lower.endsWith(".z64") || lower.endsWith(".n64") || lower.endsWith(".v64")) {
     return "n64";
+  }
+  if (lower.endsWith(".gdi") || lower.endsWith(".cdi")) {
+    return "dc";
   }
   return null;
 }
@@ -1838,6 +1950,25 @@ export function detectMediaSlotForFilename(
       return N64_MEDIA_SLOT.MEMPAK1;
     }
     return N64_MEDIA_SLOT.CARTRIDGE;
+  }
+  if (slug === "dc") {
+    if (lower.endsWith(".vmu") || lower.endsWith(".vms") || lower.endsWith(".dci")) {
+      if (/(?:^|[._-])(?:d1|p4|port4|slot4)(?:[._-]|$)/.test(lower)) return DC_MEDIA_SLOT.VMU_D1;
+      if (/(?:^|[._-])(?:c1|p3|port3|slot3)(?:[._-]|$)/.test(lower)) return DC_MEDIA_SLOT.VMU_C1;
+      if (/(?:^|[._-])(?:b1|p2|port2|slot2)(?:[._-]|$)/.test(lower)) return DC_MEDIA_SLOT.VMU_B1;
+      if (/(?:^|[._-])(?:a1|p1|port1|slot1)(?:[._-]|$)/.test(lower)) return DC_MEDIA_SLOT.VMU_A1;
+      const slots = [
+        DC_MEDIA_SLOT.VMU_A1,
+        DC_MEDIA_SLOT.VMU_B1,
+        DC_MEDIA_SLOT.VMU_C1,
+        DC_MEDIA_SLOT.VMU_D1,
+      ];
+      for (const s of slots) {
+        if (!occupiedSlots?.has(s)) return s;
+      }
+      return DC_MEDIA_SLOT.VMU_A1;
+    }
+    return DC_MEDIA_SLOT.DISC;
   }
   return 0;
 }
