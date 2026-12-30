@@ -10,7 +10,7 @@ use wasmulator_core_api::{
     ResetKind, SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, SystemId,
 };
 use wasmulator_cpu_sm83::{CpuSm83, CPU_SM83_STATE_BYTES};
-use wasmulator_runtime_common::DrcResamplerSnapshot;
+use wasmulator_runtime::DrcResamplerSnapshot;
 
 use crate::apu::Apu;
 use crate::bus::{GbBus, GbBusSaveState, WRAM_BYTES};

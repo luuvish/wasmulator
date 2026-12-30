@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{CheatEntry, CheatKind, CheatTable, CoreError, RegisterEntry};
 use wasmulator_cpu_65816::Bus65816;
 use wasmulator_cpu_spc700::{SnesApu, SPC700_CLOCK_HZ};
-use wasmulator_runtime_common::{FastmemPageTable, PAGE_SIZE};
+use wasmulator_runtime::{FastmemPageTable, PAGE_SIZE};
 use wasmulator_snes_coproc::{
     Cx4, Dsp1, Dsp1Variant, Dsp2, Dsp3, Dsp4, Obc1, Sdd1, SuperFx, SuperFxVariant,
     DEFAULT_GAME_PAK_RAM_SIZE, MAX_GAME_PAK_RAM_SIZE,
@@ -268,7 +268,7 @@ pub struct SnesSchedulerState {
     pub auto_joy_busy_cycles: u32,
     pub pending_nmi: bool,
     pub input: SnesInputController,
-    pub resampler: wasmulator_runtime_common::DrcResamplerSnapshot,
+    pub resampler: wasmulator_runtime::DrcResamplerSnapshot,
     pub pending_audio_samples: Vec<f32>,
 }
 
@@ -1376,7 +1376,7 @@ impl SnesBus {
         let bank = ((addr >> 16) & 0xFF) as u8;
         let off = (addr & 0xFFFF) as u16;
         let handler = match self.fastmem.entry((addr as usize) >> 12).kind {
-            wasmulator_runtime_common::PageKind::Mmio { handler_id } => handler_id,
+            wasmulator_runtime::PageKind::Mmio { handler_id } => handler_id,
             _ => return self.open_bus,
         };
 
@@ -1467,7 +1467,7 @@ impl SnesBus {
         let bank = ((addr >> 16) & 0xFF) as u8;
         let off = (addr & 0xFFFF) as u16;
         let handler = match self.fastmem.entry((addr as usize) >> 12).kind {
-            wasmulator_runtime_common::PageKind::Mmio { handler_id } => handler_id,
+            wasmulator_runtime::PageKind::Mmio { handler_id } => handler_id,
             _ => return,
         };
 
@@ -1612,10 +1612,10 @@ impl SnesBus {
         let bank = ((a >> 16) & 0xFF) as u8;
         let off = (a & 0xFFFF) as u16;
         match self.fastmem.entry((a as usize) >> 12).kind {
-            wasmulator_runtime_common::PageKind::Mmio {
+            wasmulator_runtime::PageKind::Mmio {
                 handler_id: MMIO_SRAM,
             } => self.write_sram_at(bank, off, val),
-            wasmulator_runtime_common::PageKind::Mmio {
+            wasmulator_runtime::PageKind::Mmio {
                 handler_id: MMIO_COPROC,
             } if (0x40..=0x43).contains(&bank) || bank == 0x70 || bank == 0x71 => {
                 self.write_coproc_space(bank, off, val);
@@ -1634,7 +1634,7 @@ impl SnesBus {
         let bank = ((a >> 16) & 0xFF) as u8;
         let off = (a & 0xFFFF) as u16;
         let handler = match self.fastmem.entry((a as usize) >> 12).kind {
-            wasmulator_runtime_common::PageKind::Mmio { handler_id } => handler_id,
+            wasmulator_runtime::PageKind::Mmio { handler_id } => handler_id,
             _ => return self.open_bus,
         };
         match handler {

@@ -75,7 +75,7 @@ pub use vpc::{Vpc, VpcSaveState};
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorPce => PceMachine,
     new: PceMachine::new,
     schema_version: PCE_SCHEMA_VERSION

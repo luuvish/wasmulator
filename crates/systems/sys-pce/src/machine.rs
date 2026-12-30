@@ -737,11 +737,11 @@ impl Machine for PceMachine {
                 self.bus.wram.copy_from_slice(wram_aux);
             }
             self.bus.dirty_pages =
-                wasmulator_runtime_common::DirtyPageBitset::for_byte_len(ARCADE_DRAM_BYTES);
+                wasmulator_runtime::DirtyPageBitset::for_byte_len(ARCADE_DRAM_BYTES);
         } else if main_ram.len() == SGX_WRAM_BYTES {
             self.bus.wram.copy_from_slice(main_ram);
             self.bus.dirty_pages =
-                wasmulator_runtime_common::DirtyPageBitset::for_byte_len(SGX_WRAM_BYTES);
+                wasmulator_runtime::DirtyPageBitset::for_byte_len(SGX_WRAM_BYTES);
         }
 
         if let (Some(hc), Some(st)) = (self.bus.hucard.as_mut(), hucard_st.as_ref()) {

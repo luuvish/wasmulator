@@ -21,7 +21,7 @@ use wasmulator_core_api::{
 use wasmulator_gb::GbMachine;
 #[cfg(feature = "sys-pce")]
 use wasmulator_pce::PceMachine;
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, xxhash64, RewindBuffer, RewindConfig, SchemaPolicy,
 };
 #[cfg(feature = "sys-x68k")]

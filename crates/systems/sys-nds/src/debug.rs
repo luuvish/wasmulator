@@ -12,7 +12,7 @@ use wasmulator_core_api::{
     VideoDebugSnapshot, VideoLayerInfo,
 };
 use wasmulator_cpu_arm::disassemble_at as disasm_arm_at;
-use wasmulator_runtime_common::PAGE_SHIFT;
+use wasmulator_runtime::PAGE_SHIFT;
 
 use crate::bus::{
     Arm7PeekBus, Arm9PeekBus, ARM7_WRAM_BYTES, DTCM_BYTES, ITCM_BYTES, MAIN_RAM_BYTES,

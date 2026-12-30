@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, StorageError, SystemId};
-use wasmulator_runtime_common::{LruBlockCache, LRU_BLOCK_SIZE};
+use wasmulator_runtime::{LruBlockCache, LRU_BLOCK_SIZE};
 
 use crate::error::BridgeError;
 use crate::protocol::{BlockReadReq, BlockReadResp, BlockReadStatus};

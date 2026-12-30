@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::CoreError;
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 /// Standard 24-byte ASCII signature for PC-8801 `.t88` tape container images.
 pub const T88_HEADER_SIGNATURE: &[u8; 24] = b"PC-8801 Tape Image(T88)\0";

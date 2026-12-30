@@ -37,7 +37,7 @@ tui-audio = ["dep:cpal"]
 
 [dependencies]
 wasmulator-core-api = { workspace = true }
-wasmulator-runtime-common = { workspace = true }
+wasmulator-runtime = { workspace = true }
 wasmulator-bridge-core = { workspace = true, optional = true }
 wasmulator-nes = { workspace = true, optional = true }
 wasmulator-msx = { workspace = true, optional = true }

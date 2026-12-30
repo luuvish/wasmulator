@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use wasmulator_core_api::{BlockStorage, CoreError};
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 use crate::profile::SnesRegion;
 

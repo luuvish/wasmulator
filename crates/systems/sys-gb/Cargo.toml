@@ -13,8 +13,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasmulator-core-api = { workspace = true }
-wasmulator-runtime-common = { workspace = true }
-wasmulator-wasm-bridge = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true }
 wasmulator-cpu-sm83 = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 wasm-bindgen = { workspace = true }

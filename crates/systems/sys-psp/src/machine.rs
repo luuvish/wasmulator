@@ -27,7 +27,7 @@ use wasmulator_cpu_mips_allegrex::{
     AllegrexCpu, AllegrexState, BlockExecutor, EmbeddedWasmRunner, WasmJitBackend,
 };
 use wasmulator_psp_ge::PspGe;
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot, PAGE_SHIFT};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot, PAGE_SHIFT};
 use wasmulator_sound_psp::{PspAudioMixerSnapshot, SasCore};
 
 use crate::bus::{

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use wasmulator_core_api::{GpuCommandIter, GPU_COMMAND_STREAM_MAGIC, GPU_COMMAND_STREAM_VERSION};
-use wasmulator_runtime_common::xxhash64;
+use wasmulator_runtime::xxhash64;
 
 use crate::cli::{CompareArgs, CompareMode};
 use crate::error::CliError;

@@ -231,7 +231,7 @@ pub mod wasm_extern {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmulator_runtime_common::LruBlockCache;
+    use wasmulator_runtime::LruBlockCache;
 
     struct VecHostCallbacks {
         data: Vec<u8>,

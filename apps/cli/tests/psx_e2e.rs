@@ -60,7 +60,7 @@ use wasmulator_psx::{
     build_synthetic_smoke_psx_exe, create_blank_memory_card, PsxControllerMode, PsxMachine,
     PSX_BIOS_BYTES, PSX_DEFAULT_HEIGHT, PSX_DEFAULT_WIDTH, PSX_MEMORY_CARD_BYTES,
 };
-use wasmulator_runtime_common::{CheatEngine, WmovMovie};
+use wasmulator_runtime::{CheatEngine, WmovMovie};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("wasmulator-psx-e2e-{tag}-{}", std::process::id()));
@@ -776,7 +776,7 @@ fn psx_e2e_test_suite_determinism_and_repo_manifest() {
     mov.push_run(18, act);
     fs::write(
         &movie_path,
-        wasmulator_runtime_common::export_jsonl(&mov).unwrap(),
+        wasmulator_runtime::export_jsonl(&mov).unwrap(),
     )
     .unwrap();
 

@@ -10,7 +10,7 @@ use wasmulator_core_api::{
     BreakpointKind, FrameContext, InputFrame, Machine, NullAudioSink, RegisterEntry, ResetKind,
     SystemId,
 };
-use wasmulator_runtime_common::CheatEngine;
+use wasmulator_runtime::CheatEngine;
 
 use crate::cli::{
     collect_all_media_slots, parse_firmware_specs, resolve_bool_override,

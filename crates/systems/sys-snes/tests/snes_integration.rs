@@ -15,7 +15,7 @@ use wasmulator_core_api::{
     DebugProbe, FrameContext, InputFrame, Machine, MemoryBlockStorage, NullAudioSink,
     OwnedFramebuffer, ResetKind, SaveStateReader, SystemId, VecAudioSink,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, CheatEngine, RewindBuffer, RewindConfig, SchemaPolicy,
 };
 use wasmulator_snes::{
@@ -1029,7 +1029,7 @@ fn snes_13_section_wmlt_savestate_determinism_and_rewind() {
     let saved_wmlt = save_machine_state(&split, SNES_SCHEMA_VERSION, false).unwrap();
 
     // Verify all 13 mandatory WMLT section names from docs/systems/snes.md!
-    let header_end = wasmulator_runtime_common::WMLT_HEADER_LEN;
+    let header_end = wasmulator_runtime::WMLT_HEADER_LEN;
     let reader = SaveStateReader::from_payload(
         SystemId::Snes,
         SNES_SCHEMA_VERSION,

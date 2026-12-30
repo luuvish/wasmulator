@@ -3,7 +3,7 @@
 //!
 //! Exposes [`Pc98Machine`] implementing [`wasmulator_core_api::Machine`] and
 //! [`wasmulator_core_api::DebugInspector`], plus [`WasmulatorPc98`] generated via
-//! [`wasmulator_wasm_bridge::export_wasm_machine!`] alongside the locked Phase 13
+//! [`wasmulator_wasm_abi::export_wasm_machine!`] alongside the locked Phase 13
 //! PC-98 WebAssembly control plane aligned 100% with `apps/web`.
 
 #![forbid(unsafe_code)]
@@ -42,7 +42,7 @@ use std::cell::RefCell;
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 use wasmulator_core_api::{BlockStorage, Machine, StorageError};
-use wasmulator_runtime_common::{LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
+use wasmulator_runtime::{LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
 
 // Zero-`unsafe`, `Send`-safe handle registry for JS `FileReaderSync` host read callbacks
 // on single-threaded `wasm32` Web Workers.
@@ -144,7 +144,7 @@ impl BlockStorage for JsReadFnBlockStorage {
     }
 }
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorPc98 => Pc98Machine,
     new: Pc98Machine::new,
     schema_version: PC98_SCHEMA_VERSION

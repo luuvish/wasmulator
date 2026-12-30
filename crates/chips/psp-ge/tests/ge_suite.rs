@@ -24,7 +24,7 @@ use wasmulator_psp_ge::{
     PSP_SCREEN_HEIGHT, PSP_SCREEN_WIDTH, SHADER_PSP_GU_UNIFORM_SLOT0_BYTES,
     SHADER_PSP_GU_VERTEX_STRIDE, TEX_FORMAT_RGBA8888, TOPOLOGY_TRIANGLE_LIST,
 };
-use wasmulator_runtime_common::xxhash64;
+use wasmulator_runtime::xxhash64;
 
 const RAM_BASE: u32 = 0x0800_0000;
 

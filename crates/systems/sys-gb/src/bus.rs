@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{button_bits, CheatEntry, CheatKind, CheatTable, InputFrame};
 use wasmulator_cpu_sm83::{interrupts, BusSm83, StopOutcome, CGB_SPEED_SWITCH_M_CYCLES};
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     FastmemPageTable, GbGameSharkDecoder, GB_CHEAT_REGION_RAM, GB_CHEAT_REGION_SRAM,
 };
 

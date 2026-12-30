@@ -4,11 +4,11 @@
 //! Implements Pulse 1/2 (sweep/duty/length/envelope), Triangle (linear counter), Noise (15-bit
 //! LFSR), DMC (sample reader + DMA trigger + IRQ), 4-step & 5-step frame counter with exact
 //! `$4017` write jitter and IRQ timing, non-linear DAC mixer LUT, expansion audio mixing, and
-//! 16-tap+ SIMD windowed-Sinc 48 kHz DRC resampling via `wasmulator_runtime_common::DrcResampler`.
+//! 16-tap+ SIMD windowed-Sinc 48 kHz DRC resampling via `wasmulator_runtime::DrcResampler`.
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{AudioSink, CANONICAL_SAMPLE_RATE_HZ};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
 
 use crate::NesRegion;
 

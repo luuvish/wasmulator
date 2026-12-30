@@ -3,7 +3,7 @@
 //!
 //! Exposes [`Pc88Machine`] implementing [`wasmulator_core_api::Machine`] and
 //! [`wasmulator_core_api::DebugInspector`], plus [`WasmulatorPc88`] generated via
-//! [`wasmulator_wasm_bridge::export_wasm_machine!`] alongside PC-88-specific WASM control plane
+//! [`wasmulator_wasm_abi::export_wasm_machine!`] alongside PC-88-specific WASM control plane
 //! methods aligned 100% with `apps/web/src/abi/wasm-loader.ts`.
 
 #![forbid(unsafe_code)]
@@ -31,7 +31,7 @@ pub use video::{CrtcUpd3301, DmacUpd8257, HardwareAlu, Pc88Video};
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorPc88 => Pc88Machine,
     new: Pc88Machine::new,
     schema_version: PC88_SCHEMA_VERSION

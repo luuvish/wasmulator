@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Stage 2 dynamic WebAssembly 1.0 JIT executor (`WasmJitExecutor`) for [`crate::CpuX86`],
-//! backed by shared [`wasmulator_runtime_jit::BlockCodeCache`] and
-//! [`wasmulator_runtime_jit::EmbeddedWasmRunner`].
+//! backed by shared [`wasmulator_jit_wasm::BlockCodeCache`] and
+//! [`wasmulator_jit_wasm::EmbeddedWasmRunner`].
 //!
 //! Executes cold blocks via Stage 1 [`DecodedBlockCache`] and promotes hot
 //! integer/branch basic blocks to compiled WebAssembly 1.0 MVP bytecode while
@@ -11,7 +11,7 @@
 use alloc::boxed::Box;
 use alloc::vec;
 
-use wasmulator_runtime_jit::{
+use wasmulator_jit_wasm::{
     BlockCodeCache, CacheProbe, EmbeddedWasmRunner, JitContextLayout, JitIrBlock, JitMemoryBus,
     JitOp, JitStats, VReg, CACHE_SLOTS, DEFAULT_HOT_THRESHOLD,
 };
@@ -23,7 +23,7 @@ use crate::ir::{BlockKey, DecodedBlock};
 use crate::jit_lower::{ctx_off, lower_single_insn, JitIrOp, JitWidth};
 use crate::state::{eflags, seg, X86State};
 
-/// Linear-memory ABI layout shared between [`X86JitContext`] and `wasmulator-runtime-jit`.
+/// Linear-memory ABI layout shared between [`X86JitContext`] and `wasmulator-jit-wasm`.
 pub const X86_JIT_LAYOUT: JitContextLayout = JitContextLayout {
     ctx_size: ctx_off::SIZE,
     pc_off: ctx_off::EIP,
@@ -910,7 +910,7 @@ fn emit_eval_cc(ir: &mut JitIrBlock, cc: u8) {
     }
 }
 
-/// Lowers a single Stage 1 [`DecodedBlock`] into a `wasmulator-runtime-jit` [`JitIrBlock`]
+/// Lowers a single Stage 1 [`DecodedBlock`] into a `wasmulator-jit-wasm` [`JitIrBlock`]
 /// covering pure-register ALU/MOV/INC/DEC/XCHG/NOP/TEST instructions plus control-flow
 /// terminators (`Jcc rel8`, `JMP rel8`, `JMP rel16/32`, `LOOP rel8`).
 ///

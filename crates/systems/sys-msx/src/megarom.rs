@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::CoreError;
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 use crate::scc::{Scc, SccVariant};
 

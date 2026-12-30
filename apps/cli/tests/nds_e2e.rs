@@ -48,7 +48,7 @@ use wasmulator_nds::{
     crc16_nds, layer_mask, NdsMachine, BIOS7_BYTES, BIOS9_BYTES, MAIN_RAM_BYTES, NDS_HEADER_BYTES,
     VIRTUAL_FIRMWARE_BYTES,
 };
-use wasmulator_runtime_common::CheatEngine;
+use wasmulator_runtime::CheatEngine;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

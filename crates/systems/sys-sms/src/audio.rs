@@ -2,13 +2,13 @@
 //! Unified Sega Master System / Game Gear / SG-1000 Audio Mixer:
 //! - **SN76489 / Sega DCSG PSG** (`wasmulator-sound-sn76489`) with Game Gear `$06` stereo panning
 //! - **Yamaha YM2413 (OPLL) FM Sound Unit** (`wasmulator-sound-opll`) on ports `$F0`/`$F1`/`$F2`
-//! - Routed through `wasmulator-runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**
+//! - Routed through `wasmulator-runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**
 //!
 //! Zero heap allocations and zero dynamic dispatch in per-sample / per-frame hot paths.
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{AudioSink, CANONICAL_SAMPLE_RATE_HZ};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
 use wasmulator_sound_opll::{Opll, OpllVariant};
 use wasmulator_sound_sn76489::{Sn76489, DEFAULT_STEREO_PAN};
 

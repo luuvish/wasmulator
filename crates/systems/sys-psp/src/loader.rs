@@ -12,7 +12,7 @@
 
 use wasmulator_core_api::{BlockStorage, CoreError};
 use wasmulator_psp_ge::regs::{cmd, encode_ge_float24, pack_ge_cmd};
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     CsoBlockStorage, LruBlockCache, Sha256, DEFAULT_WASM_CACHE_BLOCKS,
 };
 

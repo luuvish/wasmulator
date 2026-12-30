@@ -3,7 +3,7 @@
 //!
 //! Exposes [`MsxMachine`] implementing [`wasmulator_core_api::Machine`] and
 //! [`wasmulator_core_api::DebugInspector`], plus [`WasmulatorMsx`] generated via
-//! [`wasmulator_wasm_bridge::export_wasm_machine!`] alongside MSX-specific WASM control plane
+//! [`wasmulator_wasm_abi::export_wasm_machine!`] alongside MSX-specific WASM control plane
 //! methods aligned with `apps/web/src/abi/wasm-loader.ts`.
 
 pub mod audio;
@@ -26,7 +26,7 @@ pub use profile::{MsxConfig, MsxFdcKind, MsxProfile, MsxRegion, MSX_DESCRIPTOR};
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorMsx => MsxMachine,
     new: MsxMachine::new,
     schema_version: MSX_SCHEMA_VERSION

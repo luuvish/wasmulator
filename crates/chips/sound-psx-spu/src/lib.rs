@@ -15,7 +15,7 @@
 //!   buffer, same/diff-side reflection, 4-tap comb filters, 2-stage all-pass filters, and 39-tap
 //!   half-band FIR `44.1 kHz <-> 22.05 kHz` downsampling/upsampling
 //! - `44,100 Hz` stereo `(i16, i16)` and `(f32, f32)` output ready for
-//!   `wasmulator-runtime-common::DrcResampler`, plus guest-only `serde` SaveState snapshots.
+//!   `wasmulator-runtime::DrcResampler`, plus guest-only `serde` SaveState snapshots.
 //!
 //! `#![no_std]` (+ `alloc`) compatible, `#![forbid(unsafe_code)]`, zero `dyn` in hot loops.
 
@@ -206,7 +206,7 @@ impl TransferMode {
 }
 
 /// Converts a signed 16-bit SPU PCM sample into normalized `f32` (`[-1.0, 1.0)`) ready for
-/// `wasmulator-runtime-common::DrcResampler`.
+/// `wasmulator-runtime::DrcResampler`.
 #[inline]
 pub fn sample_i16_to_f32(sample: i16) -> f32 {
     f32::from(sample) * (1.0 / 32768.0)
@@ -864,7 +864,7 @@ impl PsxSpu {
     }
 
     /// Steps the SPU by one `44,100 Hz` sample tick and returns normalized `f32` stereo `(l, r)`
-    /// in `[-1.0, 1.0)` ready for `wasmulator-runtime-common::DrcResampler`.
+    /// in `[-1.0, 1.0)` ready for `wasmulator-runtime::DrcResampler`.
     #[inline]
     pub fn step_sample_f32(&mut self, cd_l: i16, cd_r: i16) -> (f32, f32) {
         let (l, r) = self.step_sample_with_ext(cd_l, cd_r, 0, 0);

@@ -3,12 +3,12 @@
 //!
 //! Lowers hot pre-decoded Allegrex [`DecodedBlock`] integer, ALU, shift/rotate,
 //! bit-manipulation, HI/LO multiply/divide, load/store, and branch/delay-slot
-//! basic blocks into the shared ISA-agnostic [`wasmulator_runtime_jit::JitIrBlock`]
+//! basic blocks into the shared ISA-agnostic [`wasmulator_jit_wasm::JitIrBlock`]
 //! representation and compiles/executes them to native `x86_64` / `aarch64`
-//! machine code through [`wasmulator_runtime_native_jit::NativeBlockCodeCache`].
+//! machine code through [`wasmulator_jit_native::NativeBlockCodeCache`].
 //!
 //! All `unsafe` machine-code allocation and C-ABI invocation remain strictly
-//! encapsulated inside `crates/runtime-native-jit`; this crate preserves
+//! encapsulated inside `crates/core/jit-native`; this crate preserves
 //! `#![forbid(unsafe_code)]`.
 //!
 //! Instructions outside the fast integer subset (`SYSCALL`, `BREAK`, `CACHE`,
@@ -20,8 +20,8 @@
 
 use core::fmt;
 
-use wasmulator_runtime_jit::{JitContextLayout, JitIrBlock, JitMemoryBus, JitOp, VReg};
-use wasmulator_runtime_native_jit::{
+use wasmulator_jit_wasm::{JitContextLayout, JitIrBlock, JitMemoryBus, JitOp, VReg};
+use wasmulator_jit_native::{
     is_native_jit_supported, NativeBlockCodeCache, NativeCacheProbe, NativeJitStats,
     DEFAULT_HOT_THRESHOLD,
 };
@@ -76,7 +76,7 @@ pub struct AllegrexNativeJitStats {
 }
 
 // ============================================================================
-// Allegrex `DecodedBlock` -> Shared `wasmulator_runtime_jit::JitIrBlock` Lowerer
+// Allegrex `DecodedBlock` -> Shared `wasmulator_jit_wasm::JitIrBlock` Lowerer
 // ============================================================================
 
 /// Scratch virtual registers reserved for instruction lowering (`VReg(0..=3)`).
@@ -97,7 +97,7 @@ const fn gpr_off(reg: u8) -> u32 {
     native_ctx_off::GPR_BASE + (reg as u32) * 4
 }
 
-/// Returns `true` if `op` can be lowered directly to `wasmulator_runtime_jit::JitOp`
+/// Returns `true` if `op` can be lowered directly to `wasmulator_jit_wasm::JitOp`
 /// with 100% bit-exact parity against [`crate::execute_op`].
 #[inline]
 const fn is_native_jit_op_supported(op: DecodedOp) -> bool {
@@ -321,7 +321,7 @@ impl GprCache {
 }
 
 /// Lowers a pre-decoded Allegrex [`DecodedBlock`] into a shared
-/// [`wasmulator_runtime_jit::JitIrBlock`].
+/// [`wasmulator_jit_wasm::JitIrBlock`].
 ///
 /// Returns `None` if the block is empty, is a pure idle spin loop (handled in
 /// O(1) directly by [`AllegrexNativeJitBackend`]), or starts with an operation
@@ -1691,7 +1691,7 @@ fn invalidate_ir_range(ir_cache: &mut DecodedBlockCache, min: u32, max: u32) {
 /// Stage 2B Native Cranelift JIT [`BlockExecutor`] for PSP Allegrex.
 ///
 /// Compiles hot integer/ALU/shift/mul/div/load/store/branch Allegrex basic blocks
-/// to native `x86_64` / `aarch64` machine code via `wasmulator-runtime-native-jit`,
+/// to native `x86_64` / `aarch64` machine code via `wasmulator-jit-native`,
 /// while falling back seamlessly to Stage 1 [`DecodedBlockCache`] for syscalls,
 /// CP0, FPU, VFPU, and unsupported edge instructions.
 ///

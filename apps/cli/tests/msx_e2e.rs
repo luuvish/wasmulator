@@ -32,7 +32,7 @@ use wasmulator_cli::tui::ui::draw_tui;
 use wasmulator_core_api::{KeyboardLayout, SystemId};
 use wasmulator_msx::cassette::CAS_HEADER;
 use wasmulator_msx::ppi::MsxKey;
-use wasmulator_runtime_common::CheatEngine;
+use wasmulator_runtime::CheatEngine;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

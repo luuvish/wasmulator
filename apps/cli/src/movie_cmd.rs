@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use wasmulator_runtime_common::{export_jsonl, import_jsonl, WmovMovie};
+use wasmulator_runtime::{export_jsonl, import_jsonl, WmovMovie};
 
 use crate::cli::{MovieAction, MovieArgs};
 use crate::error::CliError;

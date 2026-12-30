@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use wasmulator_runtime_common::xxhash64;
+use wasmulator_runtime::xxhash64;
 
 use crate::dl::GeMemory;
 use crate::regs::{

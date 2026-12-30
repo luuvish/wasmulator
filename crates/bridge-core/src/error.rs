@@ -4,7 +4,7 @@
 use std::fmt;
 
 use wasmulator_core_api::{CoreError, StorageError};
-use wasmulator_runtime_common::RewindError;
+use wasmulator_runtime::RewindError;
 
 /// Unified error returned by Local Native Bridge subsystems.
 #[derive(Debug)]

@@ -529,7 +529,7 @@ fn test_three_way_bit_exact_parity_interpreter_stage1_stage2_runtime_jit() {
     // workload across ALL THREE executors simultaneously:
     //   1. InterpreterExecutor
     //   2. Stage 1 DecodedBlockCache
-    //   3. Stage 2 WasmJitExecutor (backed by wasmulator-runtime-jit::BlockCodeCache<EmbeddedWasmRunner>)
+    //   3. Stage 2 WasmJitExecutor (backed by wasmulator-jit-wasm::BlockCodeCache<EmbeddedWasmRunner>)
     let mut bus = ParityBus::new(0x40000);
     bus.w64(0x1008, make_seg(0, 0xF_FFFF, 0x9A, 0xC0));
     bus.w64(0x1010, make_seg(0, 0xF_FFFF, 0x92, 0xC0));

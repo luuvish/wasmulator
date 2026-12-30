@@ -26,7 +26,7 @@ use wasmulator_pce::{
     PcePadConfig, PcePadMode, PceVideoOptions, WasmulatorPce, ARCADE_DRAM_BYTES, HUCARD_BANK_BYTES,
     PCE_BRAM_SIZE_BYTES, PCE_DESCRIPTOR, PCE_SCHEMA_VERSION,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, xxhash64, CheatEngine, RewindBuffer, RewindConfig,
     SchemaPolicy,
 };

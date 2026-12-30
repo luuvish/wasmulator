@@ -4,7 +4,7 @@
 use std::fmt;
 
 use wasmulator_core_api::{CheatDecodeError, CoreError, SaveStateError, StorageError};
-use wasmulator_runtime_common::{MovieError, RewindError};
+use wasmulator_runtime::{MovieError, RewindError};
 
 /// Unified error type returned by CLI subcommands and library helpers.
 #[derive(Debug)]

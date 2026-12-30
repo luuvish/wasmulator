@@ -13,8 +13,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasmulator-core-api = { workspace = true }
-wasmulator-runtime-common = { workspace = true }
-wasmulator-wasm-bridge = { workspace = true, features = ["host-block-imports"] }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, features = ["host-block-imports"] }
 wasmulator-cpu-m68k = { workspace = true, features = ["serde"] }
 wasmulator-sound-opm = { workspace = true, features = ["alloc", "serde"] }
 wasmulator-fdc-disk = { workspace = true }

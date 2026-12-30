@@ -16,7 +16,7 @@ use wasmulator_core_api::{
     VecAudioSink,
 };
 use wasmulator_cpu_z80::BusZ80;
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, RewindBuffer, RewindConfig, SchemaPolicy,
 };
 use wasmulator_sms::{

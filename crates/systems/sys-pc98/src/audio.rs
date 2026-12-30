@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{button_bits, AudioSink, CANONICAL_SAMPLE_RATE_HZ};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
 use wasmulator_sound_opn::{OpnChip, OpnSnapshot, OpnVariant};
 use wasmulator_sound_psg::PsgIoPorts;
 

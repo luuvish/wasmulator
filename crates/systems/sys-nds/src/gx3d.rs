@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{GpuCommandBuffer, ShaderPipelineId};
-use wasmulator_runtime_common::xxhash64;
+use wasmulator_runtime::xxhash64;
 
 use crate::ppu2d::DispCapRequest;
 use crate::profile::{clamp_3d_scale, NDS_SCREEN_HEIGHT, NDS_SCREEN_WIDTH};

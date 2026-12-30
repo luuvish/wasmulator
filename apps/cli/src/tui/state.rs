@@ -37,7 +37,7 @@ use wasmulator_pce::{
 use wasmulator_psp::PspMachine;
 #[cfg(feature = "sys-psx")]
 use wasmulator_psx::{PsxControllerMode, PsxMachine};
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
 };

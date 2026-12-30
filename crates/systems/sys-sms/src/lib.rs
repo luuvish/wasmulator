@@ -55,7 +55,7 @@ pub use vdp::{Vdp, VdpMode, VdpSaveState, CRAM_BYTES, VRAM_BYTES};
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorSms => SmsMachine,
     new: SmsMachine::new,
     schema_version: SMS_SCHEMA_VERSION

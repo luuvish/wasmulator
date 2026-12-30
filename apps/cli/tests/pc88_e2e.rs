@@ -39,7 +39,7 @@ use wasmulator_pc88::{
     build_synthetic_smoke_d88, build_t88_image, smoke_addrs, HleSubDiskBios, Pc88BootMode,
     Pc88Machine, Pc88Profile,
 };
-use wasmulator_runtime_common::{CheatEngine, WmovMovie};
+use wasmulator_runtime::{CheatEngine, WmovMovie};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     let dir =

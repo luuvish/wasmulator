@@ -6,7 +6,7 @@ use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
 
 use wasmulator_core_api::{OwnedFramebuffer, PixelFormat};
-use wasmulator_runtime_common::xxhash64;
+use wasmulator_runtime::xxhash64;
 
 use crate::error::CliError;
 

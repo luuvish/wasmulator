@@ -3,11 +3,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/core-api",
-    "crates/runtime-common",
-    "crates/runtime-jit",
-    "crates/runtime-native-jit",
-    "crates/wasm-bridge",
+    "crates/core/api",
+    "crates/core/runtime",
+    "crates/core/jit-wasm",
+    "crates/core/jit-native",
+    "crates/core/wasm-abi",
     "crates/bridge-core",
     "crates/napi-bridge",
     "crates/chips/cpu-6502",
@@ -60,12 +60,12 @@ authors = ["wasmulator contributors"]
 readme = "README.md"
 
 [workspace.dependencies]
-# Internal platform crates
-wasmulator-core-api = { path = "crates/core-api" }
-wasmulator-runtime-common = { path = "crates/runtime-common" }
-wasmulator-runtime-jit = { path = "crates/runtime-jit" }
-wasmulator-runtime-native-jit = { path = "crates/runtime-native-jit" }
-wasmulator-wasm-bridge = { path = "crates/wasm-bridge" }
+# Internal platform crates (Tier 0 — Core)
+wasmulator-core-api = { path = "crates/core/api" }
+wasmulator-runtime = { path = "crates/core/runtime" }
+wasmulator-jit-wasm = { path = "crates/core/jit-wasm" }
+wasmulator-jit-native = { path = "crates/core/jit-native" }
+wasmulator-wasm-abi = { path = "crates/core/wasm-abi" }
 wasmulator-bridge-core = { path = "crates/bridge-core" }
 
 # Internal reusable silicon/chip crates

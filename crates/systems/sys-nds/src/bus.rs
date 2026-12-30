@@ -22,7 +22,7 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{button_bits, mic_flags, pointer_flags, InputFrame};
 use wasmulator_cpu_arm::{cpsr, BusArm, Cp15};
-use wasmulator_runtime_common::{FastmemPageTable, PAGE_SHIFT};
+use wasmulator_runtime::{FastmemPageTable, PAGE_SHIFT};
 
 use crate::audio::{AudioMemoryBus, NdsAudio};
 use crate::cartridge::NdsCartridge;
@@ -3867,7 +3867,7 @@ struct AudioBusView<'a> {
     sh_wram: &'a mut [u8],
     arm7_wram: &'a mut [u8],
     vram: &'a mut NdsVram,
-    dirty: &'a mut wasmulator_runtime_common::DirtyPageBitset,
+    dirty: &'a mut wasmulator_runtime::DirtyPageBitset,
     wramcnt: u8,
 }
 

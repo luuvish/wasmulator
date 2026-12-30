@@ -13,9 +13,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasmulator-core-api = { workspace = true }
-wasmulator-runtime-common = { workspace = true }
-wasmulator-runtime-jit = { workspace = true }
-wasmulator-wasm-bridge = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-jit-wasm = { workspace = true }
+wasmulator-wasm-abi = { workspace = true }
 wasmulator-cpu-x86 = { workspace = true, features = ["std", "runtime-jit"] }
 wasmulator-sound-opn = { workspace = true, features = ["serde"] }
 wasmulator-sound-psg = { workspace = true, features = ["serde"] }

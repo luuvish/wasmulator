@@ -46,7 +46,7 @@ pub use timer::{TimaState, Timer, TimerTickEvents};
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorGb => GbMachine,
     new: GbMachine::new,
     schema_version: GB_SCHEMA_VERSION

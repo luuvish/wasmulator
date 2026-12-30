@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, CoreError, StorageError};
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 /// Standard 48-byte little-endian MBC3 RTC binary persistence footer size
 /// matching `apps/web/src/storage/opfs-store.ts` (`GB_MBC3_RTC_BYTES`).

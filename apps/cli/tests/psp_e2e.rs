@@ -53,7 +53,7 @@ use wasmulator_psp::{
     build_synthetic_smoke_elf, psp_ctrl, PspMachine, CSO_MAGIC, ENCRYPTED_PSP_MAGIC, PBP_MAGIC,
     PSP_SCREEN_HEIGHT, PSP_SCREEN_WIDTH, SFO_MAGIC,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     CheatEngine, WmovMovie, WMOV_FORMAT_VERSION_V1, WMOV_HEADER_LEN, WMOV_MAGIC,
 };
 
@@ -808,7 +808,7 @@ fn psp_e2e_test_suite_synthetic_and_determinism() {
     act.pad_buttons[0] = button_bits::RIGHT | button_bits::B;
     act.pad_axes[0] = [14_000, -10_000, 0, 0, 0, 0];
     mov.push_run(26, act);
-    let jsonl = wasmulator_runtime_common::export_jsonl(&mov).unwrap();
+    let jsonl = wasmulator_runtime::export_jsonl(&mov).unwrap();
     fs::write(&movie_path, jsonl).unwrap();
 
     let manifest_path = tmp.join("psp_local.toml");

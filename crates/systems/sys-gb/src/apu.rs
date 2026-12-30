@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Clean-room 4-channel Game Boy / Game Boy Color APU + 16-tap+ SIMD windowed-Sinc 48 kHz DRC
-//! resampler (`wasmulator_runtime_common::DrcResampler`).
+//! resampler (`wasmulator_runtime::DrcResampler`).
 //!
 //! Implements CH1 (Pulse + Sweep), CH2 (Pulse), CH3 (4-bit Wave RAM with DMG/CGB quirks),
 //! CH4 (7/15-bit LFSR Noise), 512 Hz Frame Sequencer clocked by DIV falling edge, extra length
@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::AudioSink;
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
 
 /// Master APU clock frequency (`4.194304 MHz`, invariant across DMG and CGB double-speed).
 pub const APU_CLOCK_HZ: f64 = 4_194_304.0;

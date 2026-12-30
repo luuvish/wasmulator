@@ -10,7 +10,7 @@ use wasmulator_core_api::{
     Machine, NullAudioSink, OwnedFramebuffer, StepStats, SystemDescriptor, SystemId, VecAudioSink,
     CANONICAL_SAMPLE_RATE_HZ,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     decode_wmlt, export_jsonl, import_jsonl, xxhash64, CheatEngine, WmovMovie, WmovPlayer,
     WMOV_MAGIC,
 };

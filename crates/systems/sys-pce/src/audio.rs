@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! PC Engine / CD-ROM² unified audio mixer feeding `wasmulator-runtime-common`'s
+//! PC Engine / CD-ROM² unified audio mixer feeding `wasmulator-runtime`'s
 //! **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**:
 //! - Internal HuC6280 6-channel stereo 5-bit wavetable PSG (`3.579545 MHz`)
 //! - CD-ROM² OKI MSM5205 ADPCM (`2..32 kHz`, with fader)
@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{AudioSink, CANONICAL_SAMPLE_RATE_HZ};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
 
 use crate::cdrom::CdRomUnit;
 use crate::profile::PCE_MASTER_CLOCK_HZ;

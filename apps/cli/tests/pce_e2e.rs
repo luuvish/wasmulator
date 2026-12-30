@@ -56,7 +56,7 @@ use wasmulator_pce::{
     create_formatted_bram, has_bram_hubm_header, PceConfig, PceEffectiveMode, PceHardwareProfile,
     PceMachine, PcePadConfig, PcePadMode, PCE_BRAM_SIZE_BYTES,
 };
-use wasmulator_runtime_common::{
+use wasmulator_runtime::{
     load_machine_state, save_machine_state, xxhash64, CheatEngine, RewindBuffer, RewindConfig,
     SchemaPolicy, WmovMovie,
 };

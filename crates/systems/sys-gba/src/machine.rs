@@ -19,7 +19,7 @@ use wasmulator_core_api::{
     SystemId, CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_cpu_arm::{Arm7Tdmi, Mode};
-use wasmulator_runtime_common::{DrcConfig, DrcResampler, DrcResamplerSnapshot, PAGE_SHIFT};
+use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot, PAGE_SHIFT};
 
 use crate::audio::GbaAudio;
 use crate::bus::{irq_bits, GbaBus, GbaBusStateSnapshot, GbaPeekBus, EWRAM_BYTES, IWRAM_BYTES};

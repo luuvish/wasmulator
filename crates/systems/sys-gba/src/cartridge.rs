@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, CoreError};
-use wasmulator_runtime_common::sha256;
+use wasmulator_runtime::sha256;
 
 /// Maximum supported GBA Game Pak ROM size (`32 MiB`).
 pub const MAX_GBA_ROM_BYTES: usize = 32 * 1024 * 1024;

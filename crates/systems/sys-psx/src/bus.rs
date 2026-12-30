@@ -10,7 +10,7 @@
 //! - Clean-Room HLE BIOS PC/SYSCALL hooks seamlessly bypassed when optional `512 KiB` BYO BIOS is mounted.
 
 use wasmulator_cpu_mips_r3000a::{virtual_to_physical, BusR3000a, R3000aState};
-use wasmulator_runtime_common::{DirtyPageBitset, PAGE_SHIFT};
+use wasmulator_runtime::{DirtyPageBitset, PAGE_SHIFT};
 use wasmulator_sound_psx_spu::PsxSpu;
 
 use crate::cdrom::PsxCdrom;

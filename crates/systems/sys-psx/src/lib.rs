@@ -63,7 +63,7 @@ pub use timers::{PsxTimers, RootTimer, IRQ_TIMER0, IRQ_TIMER1, IRQ_TIMER2};
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 use wasmulator_core_api::MemoryBlockStorage;
 
-wasmulator_wasm_bridge::export_wasm_machine!(
+wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorPsx => PsxMachine,
     new: PsxMachine::new_for_wasm,
     schema_version: PSX_SCHEMA_VERSION
@@ -133,15 +133,15 @@ impl WasmulatorPsx {
                 "invalid host disc byte_len (expected non-negative safe integer)",
             ));
         }
-        let host = wasmulator_wasm_bridge::HostBlockStorage::new(
+        let host = wasmulator_wasm_abi::HostBlockStorage::new(
             handle,
             byte_len as u64,
             false,
-            wasmulator_wasm_bridge::WasmExternBlockCallbacks,
+            wasmulator_wasm_abi::WasmExternBlockCallbacks,
         );
-        let cached = wasmulator_runtime_common::LruBlockCache::new(
+        let cached = wasmulator_runtime::LruBlockCache::new(
             host,
-            wasmulator_runtime_common::DEFAULT_WASM_CACHE_BLOCKS,
+            wasmulator_runtime::DEFAULT_WASM_CACHE_BLOCKS,
         );
         self.bridge_mut()
             .machine_mut()

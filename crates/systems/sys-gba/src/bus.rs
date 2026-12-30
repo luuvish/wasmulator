@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{button_bits, CheatEntry, InputFrame};
 use wasmulator_cpu_arm::{cpsr, BusArm};
-use wasmulator_runtime_common::{FastmemPageTable, PAGE_SHIFT, PAGE_SIZE};
+use wasmulator_runtime::{FastmemPageTable, PAGE_SHIFT, PAGE_SIZE};
 
 use crate::audio::GbaAudio;
 use crate::cartridge::GbaCartridge;
