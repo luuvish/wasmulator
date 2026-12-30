@@ -7,13 +7,20 @@
 ## 1. Three-Tier Verification Pyramid
 
 ### Tier 1: Silicon / CPU Single-Step Unit Tests (CI Mandatory)
-- Every CPU crate (`cpu-6502`, `cpu-z80`, `cpu-65816`, `cpu-spc700`, `cpu-arm`, `cpu-mips-allegrex`, and Post-v1 `cpu-sm83`, `cpu-mips-r3000a`, `cpu-huc6280`, `cpu-m68k` [68000+68030/FPU], `cpu-x86` [8086/V30/286/386/x87], `cpu-mips-vr4300i`, `cpu-sh4`) is verified in isolation against open-source instruction vector suites (e.g., `SingleStepTests`, `raxoft/z80test`, ARM/MIPS/VFPU/m68k/x86/SH-4 suites) covering official instructions plus required stable undocumented opcodes.
+- Every CPU crate is verified in isolation against open-source instruction vector suites (e.g., `SingleStepTests`, `raxoft/z80test`, ARM/MIPS/VFPU/m68k/x86/SH-4/SH-2/PowerPC suites) covering official instructions plus required stable undocumented opcodes:
+  - **Implemented (Phases 1–13, 11 CPU crates)**: `cpu-6502`, `cpu-z80`, `cpu-65816`, `cpu-spc700`, `cpu-arm` (ARMv4T/ARMv5TE), `cpu-mips-allegrex`, `cpu-sm83`, `cpu-mips-r3000a`, `cpu-huc6280`, `cpu-m68k` (68000 + 68030/FPU), and `cpu-x86` (8086/V30/286/386DX/x87).
+  - **Planned (Phases 14–25, 7 new CPU crates + `cpu-arm` extensions)**: `cpu-mips-vr4300i` (P14), `cpu-sh4` (P15), `cpu-sh2` (P16), `cpu-tlcs900h` (P18), `cpu-v810` (P18), `cpu-arm` extended to **ARMv6K** (3DS ARM11 MPCore + VFPv2, P22) and **ARMv7-A** (Vita Cortex-A9 + NEON, P25), `cpu-ppc` (P23), and `cpu-mips-ee` (P24).
 - Exact instruction-level cycle counts, flags, registers, and memory reads/writes are validated before wiring into a system bus.
 
 ### Tier 2: Headless Open-Source Test ROM Regression Suite (CI Mandatory)
 - `apps/cli` runs curated, permissively licensed open-source hardware test ROMs/homebrews headlessly:
-  - **v1 (Phases 1–5)**: NES (`nestest`, Blargg, 20+ mappers), MSX (C-BIOS, VDP/audio/FDC/CAS), SNES (65816/PPU/HDMA/APU/9 coprocessors), NDS (ARM/2D/GX 3D/IPC/HLE), PSP (MIPS/VFPU/GU/`sce*` HLE).
-  - **Post-v1 (Phases 6–15)**: GBA (`jsmolka/gba-tests`, open PPU/DMA/APU), GB/GBC (Blargg/Mooneye/SameSuite/acid2), PS1 (open CPU/GTE/GPU/SPU/CD-ROM), PC Engine (HuC6280/VDC/PSG/CD-ROM²), PC-8801 (Z80/OPN/FDC/HLE BIOS), Mega Drive & SMS/GG (68k/VDP/YM2612/PSG), X68000/X68030 (68030/FPU/OPM/CRTC/CoW-HDD/HLE), PC-9801/PC-9821 (x86/GDC/PEGC/OPN/CoW-HDD/HLE), N64 (`n64-systemtest`/RSP/RDP LLE+HLE), Dreamcast (SH-4/KallistiOS/PVR2/AICA/GD-ROM).
+  - **Implemented (Phases 1–13, 14 suites in `tests/suites/*.toml`)**:
+    - *v1 (Phases 1–5)*: NES (`nestest`, Blargg, 20+ mappers), MSX (C-BIOS, VDP/audio/FDC/CAS), SNES (65816/PPU/HDMA/APU/9 coprocessors), NDS (ARM/2D/GX 3D/IPC/HLE), PSP (MIPS/VFPU/GU/`sce*` HLE).
+    - *Post-v1 Wave 1 (Phases 6–13)*: GBA (`jsmolka/gba-tests`, open PPU/DMA/APU), GB/GBC (Blargg/Mooneye/SameSuite/acid2), PS1 (open CPU/GTE/GPU/SPU/CD-ROM), PC Engine (HuC6280/VDC/PSG/CD-ROM²), PC-8801 (Z80/OPN/FDC/HLE BIOS), Mega Drive & SMS/GG/SG-1000 (68k/VDP/YM2612/PSG), X68000/X68030 (68030/FPU/OPM/CRTC/CoW-HDD/HLE), PC-9801/PC-9821 (x86/GDC/PEGC/OPN/CoW-HDD/HLE).
+  - **Planned — Local Native Bridge (Phase 5.5)**: `BridgeProtocol v1` conformance suite passing identically against both `wasmulator bridge` (Rust) and `@wasmulator/bridge` (`napi-rs`), loopback/Origin/pairing-token/directory-jail security checks, unified host `wgpu` + adaptive Raw/LZ4 & `WebCodecs` transport checks, and **Cranelift Stage 1 ↔ Stage 2B bit-exact parity** on `x86_64` and `aarch64`.
+  - **Planned — Wave 1 Remaining (Phases 14–15, 2 suites)**: N64 (`n64-systemtest`/RSP/RDP LLE+HLE), Dreamcast (SH-4/KallistiOS/PVR2/AICA/GD-ROM).
+  - **Planned — Wave 2 (Phases 16–21, 15 suites)**: Saturn (`libyaul`/VDP1/VDP2/SCSP) & Sega 32X (`sys-32x`), Neo Geo (LSPC2/YM2610) & CPS-1/CPS-2 (PPU/OKIM6295/HLE QSound), WonderSwan / NGP / Virtual Boy, IBM PC/MS-DOS (VGA/VBE/SB16/HLE DOS), Fujitsu FM Towns (CRTC/RF5C68/CD-ROM) & Sega Mega-CD (`sys-mcd`), Commodore 64 (Lorenz/VIC-II/CIA/SID) & Amiga 500/1200 (OCS/ECS/AGA), ColecoVision, Atari 2600/7800 (TIA/MARIA/POKEY) & Atari Lynx.
+  - **Planned — Wave 3 Dual Exit Gate (Phases 22–25, 4 suites)**: Nintendo 3DS (`devkitARM`/`libctru`), GameCube (`devkitPPC`/`libogc`), PS2 (`ps2sdk`), and PS Vita (`VitaSDK`) — enforcing strict 60fps (`≤ 14.0 ms`) on the 64-bit Local Native Bridge + Cranelift JIT + host `wgpu` alongside deterministic `wasm32` boot and core verification.
 - **Manifest-Driven Test Asset Procurement (`tests/fetch-suites.toml`)**:
   - Zero ROM/BIOS/archive binaries are committed to Git.
   - `tests/fetch-suites.toml` lists each open-source suite's upstream URL, explicit permissive license (`MIT`, `BSD`, `Zlib`, `CC0`, `Public Domain`), and **pinned SHA-256 checksum**.
@@ -26,7 +33,7 @@
 
 ### CI & CLI Scaling Architecture (Phase 4.5+)
 - **Declarative Matrix + Path-Filtered CI (`.github/workflows/ci.yml`)**: PRs run compliance + shared core/web checks + only the affected system matrix slices (`crates/systems/sys-<id>`, its chip dependencies, and its `tests/suites/<id>.toml` + `.wasm` budget + benchmark). Pushes to `main` and scheduled nightly workflows execute the complete multi-system matrix.
-- **Per-System `apps/cli` Cargo Features**: `apps/cli/Cargo.toml` exposes opt-in per-system features (`sys-nes`, `sys-msx`, ..., `sys-dc`) with `default = ["all-systems"]` so full native builds include every implemented engine while single-system dev/CI builds compile rapidly via `--no-default-features --features sys-<id>`.
+- **Per-System `apps/cli` Cargo Features**: `apps/cli/Cargo.toml` exposes opt-in per-system features (currently active: `sys-nes`, `sys-msx`, `sys-snes`, `sys-nds`, `sys-psp`, `sys-gba`, `sys-gb`, `sys-psx`, `sys-pce`, `sys-pc88`, `sys-md`, `sys-sms`, `sys-x68k`, `sys-pc98`; expanding through `sys-vita` across Phases 14–25) with `default = ["all-systems"]` so full native builds include every implemented engine while single-system dev/CI builds compile rapidly via `--no-default-features --features sys-<id>`.
 
 ---
 
@@ -56,6 +63,10 @@ wasmulator tui        --system <id> --media <path> [--bios <path>]
 
 wasmulator debug      --system <id> --media <path> [--bios <path>]
                       [--gdb <host:port>]
+
+wasmulator bridge     [--port <P>] [--serve-web] [--roms-dir <DIR>]
+                      [--saves-dir <DIR>] [--firmware-dir <DIR>]
+                      [--allow-origin <ORIGIN>]  [Planned — Phase 5.5]
 ```
 
 ---
@@ -85,8 +96,8 @@ wasmulator debug      --system <id> --media <path> [--bios <path>]
 
 - **Trace Mode (`--mode trace`)**: Canonical JSONL (`{"cpu":0,"cycle":1240,"pc":"0xC000","op":"0x4C","regs":{...},"flags":"0x24"}`) or compact binary `.wtrc`. Reports first divergent instruction, ±10 instruction window, and register diff (supports optional cycle/flag masks).
 - **Frame Mode (`--mode frame`)**:
-  - **2D Systems (NES/MSX/SNES)**: Exact `xxHash64` and pixel-exact diff count (enforcing 2D bit-determinism).
-  - **3D Systems (NDS/PSP)**: Perceptual **PSNR (dB)**, max per-channel delta, % mismatched pixels, and visual diff heatmap PNG (matching our Dual Determinism contract).
+  - **2D Systems (NES, MSX, SNES, GBA, GB/GBC, PCE, PC-88, MD, SMS, X68k, PC-98, and all planned Wave 2 2D systems incl. 32X & Mega-CD)**: Exact `xxHash64` and pixel-exact diff count (enforcing 2D bit-determinism).
+  - **3D Systems (NDS, PSP, PS1, and planned N64, Dreamcast, Saturn, plus Wave 3 3DS, GameCube, PS2, and PS Vita)**: Perceptual **PSNR (dB)**, max per-channel delta, % mismatched pixels, and visual diff heatmap PNG (matching our Dual Determinism contract).
 - **Audio Mode (`--mode audio`)**: DC-offset removal + cross-correlation lag alignment + windowed RMS envelope and FFT spectral magnitude distance (dB).
 
 ---

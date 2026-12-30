@@ -20,24 +20,27 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
 +--------------------------------------v--------------------------------------+
 | Tier 2: System Engines (crates/systems/sys-*) + Common & Bridge Runtimes    |
 |  - Independent per-system cores -> 35 single-target wasm32+simd128 modules  |
-|    (5 v1 + 30 Post-v1 across Phases 1–25: Wave 1, Wave 2 incl. 32X/MCD,     |
-|    Wave 3 Next-Gen 3D)                                                      |
+|    (14 implemented in Phases 1–13 + 21 planned in Phases 14–25: Wave 1,     |
+|    Wave 2 incl. 32X/MCD, Wave 3 Next-Gen 3D)                                |
 |  - Static-dispatch internal buses, Fastmem page tables (with Dirty-Page     |
 |    tracking) & EventScheduler (zero dyn in hot loops)                       |
-|  - runtime-common: 16-tap+ SIMD Sinc DRC, Input Mapper, BlockStorage LRU,   |
-|    WMLT SaveState, Dirty-Page Rewind, WMOV Movie, Zero-Overhead CheatEngine |
-|  - 2-Backend JIT + Bridge: runtime-jit (WASM-JIT), runtime-native-jit       |
-|    (Cranelift ARM64/x86-64), bridge-core (host wgpu + BridgeProtocol v1)    |
+|  - runtime-common: 16-tap+ SIMD Sinc DRC, Input Mapper, BlockStorage LRU &  |
+|    WCOV v1 CoW Overlay, WMLT SaveState, Dirty-Page Rewind, WMOV v2, Cheats  |
+|  - 2-Backend JIT + Bridge: runtime-jit (WASM-JIT, implemented P5/P13),      |
+|    runtime-native-jit (Cranelift ARM64/x86-64, Planned P5.5),               |
+|    bridge-core (host wgpu + BridgeProtocol v1, Planned P5.5)                |
 +--------------------------------------+--------------------------------------+
                                        |  direct static Rust crate dependencies
 +--------------------------------------v--------------------------------------+
-| Tier 1: Reusable Silicon / Chip Crates (crates/chips/*)                     |
+| Tier 1: Reusable Silicon / Chip Crates (crates/chips/* — 25 implemented)    |
 |  - Pure, no_std-compatible Rust chip implementations                        |
-|  - CPUs: cpu-6502, cpu-z80, cpu-65816, cpu-spc700, cpu-arm (v4T/v5TE/v6K/   |
-|    v7-A), cpu-mips-allegrex, cpu-ppc, cpu-mips-ee, etc.                     |
+|  - CPUs: cpu-6502, cpu-z80, cpu-65816, cpu-spc700, cpu-arm (v4T/v5TE;       |
+|    planned v6K/v7-A), cpu-mips-allegrex, cpu-sm83, cpu-mips-r3000a,         |
+|    cpu-huc6280, cpu-m68k, cpu-x86; planned cpu-mips-vr4300i..cpu-mips-ee    |
 |    (BlockExecutor: Stage 1 IR+SIMD -> Stage 2 WASM-JIT / Cranelift Native)  |
-|  - Sound/IO: sound-psg, sound-opll, sound-y8950, sound-opl4, sound-sdsp,    |
-|    sound-opn, sound-rf5c68, cdrom-drive, fdc-disk, etc.                     |
+|  - Sound/GPU/IO: sound-psg, sound-opll, sound-y8950, sound-opl4, sound-psp, |
+|    sound-psx-spu, sound-opn, sound-sn76489, sound-opm, psp-ge, snes-coproc, |
+|    jis-font, cdrom-drive, fdc-disk; planned sound-okim6295/rf5c68/sid       |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -49,69 +52,72 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
 
 ---
 
-## 2. Target Monorepo Layout (Phase 1+ Structure)
+## 2. Monorepo Layout (Implemented + Planned)
 
 ```text
 wasmulator/
-├── Cargo.toml                         # Cargo workspace (created in Phase 1)
+├── Cargo.toml                         # Cargo workspace (4 platform + 25 chip + 14 system crates + apps/cli)
 ├── deny.toml                          # cargo-deny MIT-compatible license & advisory gate
 ├── docs/                              # Authoritative specs & compliance docs
 ├── tests/
 │   ├── fetch-suites.toml              # Pinned URL + license + SHA-256 open test manifest
-│   └── suites/                        # Per-system open test manifests (metadata/hashes only)
+│   └── suites/                        # Per-system open test manifests (14 implemented: nes..pc98; metadata/hashes only)
 ├── tools/compliance/                  # Pre-commit & CI hygiene checks
 ├── crates/
-│   ├── core-api/                      # Platform traits, 128B 4P InputFrame, Rumble/VMU, DebugInspector, ABI
-│   ├── runtime-common/                # EventScheduler, Fastmem Dirty-Page, 16-tap+ SIMD Sinc
-│   │                                  # DRC, LRU/CoW-Overlay BlockStorage, SaveState, Rewind, WMOV v2, Cheats
-│   ├── runtime-jit/                   # Shared ISA-agnostic IR -> dynamic WASM-JIT emitter (on demand, Phase 5+)
-│   ├── runtime-native-jit/            # Phase 5.5 Cranelift (Apache-2.0 WITH LLVM-exception) ARM64/x86-64 JIT behind BlockExecutor
-│   ├── bridge-core/                   # Phase 5.5 shared Local Native Bridge session, host wgpu renderer,
+│   ├── core-api/                      # [Implemented] Platform traits, 128B 4P InputFrame, Rumble/VMU, DebugInspector, ABI
+│   ├── runtime-common/                # [Implemented] EventScheduler, Fastmem Dirty-Page, 16-tap+ SIMD Sinc DRC,
+│   │                                  # LRU & WCOV v1 CoW-Overlay BlockStorage, SaveState, Rewind, WMOV v2, Cheats
+│   ├── runtime-jit/                   # [Implemented — Phase 5/13] Shared ISA-agnostic IR -> dynamic WASM-JIT emitter
+│   ├── wasm-bridge/                   # [Implemented] Hybrid ABI (wasm-bindgen + raw linear-memory exports)
+│   ├── runtime-native-jit/            # [Planned — Phase 5.5] Cranelift (Apache-2.0 WITH LLVM-exception) ARM64/x86-64 JIT behind BlockExecutor
+│   ├── bridge-core/                   # [Planned — Phase 5.5] Shared Local Native Bridge session, host wgpu renderer,
 │   │                                  # adaptive Raw/LZ4 + WebCodecs H.264/AV1 video encoder, BridgeProtocol v1
-│   ├── napi-bridge/                   # Phase 5.5 Node.js napi-rs bridge bindings over bridge-core (@wasmulator/bridge)
-│   ├── wasm-bridge/                   # Hybrid ABI (wasm-bindgen + raw linear-memory exports)
-│   ├── chips/
-│   │   ├── cpu-6502/                  # NES (2A03) [P1], C64 (6510), Atari 2600/7800 (6507/6502C), Lynx (65SC02)
-│   │   ├── cpu-z80/                   # MSX, PC-8801, MD/32X/MCD, SMS/GG/SG-1000, Neo Geo, CPS, NGP, ColecoVision [P2]
-│   │   ├── cpu-65816/                 # SNES Main CPU + SA-1 coprocessor [Phase 3]
-│   │   ├── cpu-spc700/                # SNES Audio CPU + S-DSP [Phase 3]
-│   │   ├── cpu-arm/                   # NDS ARM9+ARM7, GBA ARM7, DC AICA ARM7 [P4]; extended to ARMv6K
-│   │   │                              # (3DS ARM11 MPCore + VFPv2 [P22]) & ARMv7-A (Vita Cortex-A9 + NEON [P25])
-│   │   ├── cpu-mips-allegrex/         # PSP MIPS32 + VFPU (+ runtime-jit / runtime-native-jit) [Phase 5]
-│   │   ├── cpu-sm83/                  # GB / GBC [Phase 7]
-│   │   ├── cpu-mips-r3000a/           # PS1 R3000A + GTE [Phase 8]; reused as PS2 IOP [Phase 24]
-│   │   ├── cpu-huc6280/               # PC Engine / SuperGrafx [Phase 9]
-│   │   ├── cpu-m68k/                  # MD/32X/MCD [P11/16/19], X68k/X68030 (68030+FPU) [P12], Saturn SCSP, Neo Geo, CPS, Amiga
-│   │   ├── cpu-x86/                   # PC-9801/9821 [P13], WonderSwan (V30MZ), IBM PC/DOS & FM Towns (8086-386DX+x87)
-│   │   ├── cpu-mips-vr4300i/          # Nintendo 64 MIPS III 64-bit (+ runtime-jit / runtime-native-jit) [Phase 14]
-│   │   ├── cpu-sh4/                   # Sega Dreamcast SH-4 (+ runtime-jit / runtime-native-jit) [Phase 15]
-│   │   ├── cpu-sh2/                   # Sega Saturn & Sega 32X Dual SH-2 (+ runtime-jit / runtime-native-jit) [Phase 16]
-│   │   ├── cpu-tlcs900h/              # SNK Neo Geo Pocket / Color Toshiba TLCS-900H [Phase 18]
-│   │   ├── cpu-v810/                  # Nintendo Virtual Boy NEC V810 32-bit RISC [Phase 18]
-│   │   ├── cpu-ppc/                   # Nintendo GameCube PowerPC 750CXe Gekko + Paired Singles (+ JIT) [Phase 23]
-│   │   ├── cpu-mips-ee/               # PlayStation 2 MIPS64 R5900 Emotion Engine + 128-bit MMI + VU0/VU1 (+ JIT) [Phase 24]
-│   │   ├── sound-psg/                 # AY-3-8910 / YM2149 (MSX, NES 5B, OPN/YM2610 SSG, ColecoVision SGM)
-│   │   ├── sound-opll/                # YM2413 FM-PAC (MSX, NES VRC7, SMS FM)
-│   │   ├── sound-y8950/               # MSX-AUDIO (Y8950 FM + ADPCM)
-│   │   ├── sound-opl4/                # MoonSound (YMF278B OPL3 FM + wavetable PCM; OPL2/3 reused by DOS)
-│   │   ├── sound-opn/                 # YM2203/YM2608/YM2612/YM2610 (PC-88, MD/32X/MCD, PC-98, Neo Geo, FM Towns) [Phase 10]
-│   │   ├── sound-sn76489/             # DCSG PSG / T6W28 (MD/32X/MCD, SMS/GG/SG-1000, NGP/NGPC, ColecoVision) [Phase 11]
-│   │   ├── sound-opm/                 # YM2151 OPM (Sharp X68000/X68030, Capcom CPS-1) [Phase 12]
-│   │   ├── sound-okim6295/            # OKI MSM6295 4-ch ADPCM (Capcom CPS-1 / CPS-2) [Phase 17]
-│   │   ├── sound-rf5c68/              # Ricoh RF5C68 8-ch PCM (FM Towns & Sega Mega-CD) [Phase 19]
-│   │   ├── sound-sid/                 # MOS 6581 / 8580 SID analog multimode filter (Commodore 64) [Phase 20]
-│   │   ├── fdc-disk/                  # WD2793 / TC8566 (MSX) + μPD765A (PC-88, X68k, PC-98, DOS, FM Towns)
-│   │   ├── jis-font/                  # Compressed PD/MIT/CC0 16x16 JIS Kanji bitmap table (PC-88, X68k, PC-98, FM Towns) [Phase 10]
-│   │   ├── snes-coproc/               # SNES expansion chips (DSP-1..4, SuperFX, Cx4, S-DD1, OBC1)
-│   │   └── cdrom-drive/               # Pure-Rust MIT/Apache-2.0 .cue/.bin/.chd/CD-DA/XA (PS1, PCE-CD, DC, Saturn, DOS, FM Towns, Mega-CD, PS2) [Phase 8]
+│   ├── napi-bridge/                   # [Planned — Phase 5.5] Node.js napi-rs bridge bindings over bridge-core (@wasmulator/bridge)
+│   ├── chips/                         # 25 implemented (P1–13) + 10 planned (P14–25)
+│   │   ├── cpu-6502/                  # [Implemented — P1] NES (2A03); planned C64 (6510), Atari 2600/7800, Lynx (65SC02)
+│   │   ├── cpu-z80/                   # [Implemented — P2] MSX, PC-8801, MD, SMS/GG/SG-1000; planned 32X/MCD, Neo Geo, CPS, NGP, Coleco
+│   │   ├── cpu-65816/                 # [Implemented — P3] SNES Main CPU + SA-1 coprocessor
+│   │   ├── cpu-spc700/                # [Implemented — P3] SNES Audio CPU + S-DSP
+│   │   ├── cpu-arm/                   # [Implemented — P4] NDS ARM9+ARM7, GBA ARM7 [P6]; planned DC AICA [P15],
+│   │   │                              # ARMv6K (3DS ARM11 MPCore + VFPv2 [P22]) & ARMv7-A (Vita Cortex-A9 + NEON [P25])
+│   │   ├── cpu-mips-allegrex/         # [Implemented — P5] PSP MIPS32 + VFPU (+ runtime-jit; planned runtime-native-jit)
+│   │   ├── cpu-sm83/                  # [Implemented — P7] GB / GBC
+│   │   ├── cpu-mips-r3000a/           # [Implemented — P8] PS1 R3000A + GTE; planned reuse as PS2 IOP [P24]
+│   │   ├── cpu-huc6280/               # [Implemented — P9] PC Engine / SuperGrafx
+│   │   ├── cpu-m68k/                  # [Implemented — P11–12] MD [P11], X68k/X68030 (68030+FPU) [P12]; planned 32X/MCD, Saturn SCSP, Neo Geo, CPS, Amiga
+│   │   ├── cpu-x86/                   # [Implemented — P13] PC-9801/9821 (V30/286/386DX+x87); planned WS (V30MZ), DOS & FM Towns
+│   │   ├── cpu-mips-vr4300i/          # [Planned — Phase 14] Nintendo 64 MIPS III 64-bit (+ runtime-jit / runtime-native-jit)
+│   │   ├── cpu-sh4/                   # [Planned — Phase 15] Sega Dreamcast SH-4 (+ runtime-jit / runtime-native-jit)
+│   │   ├── cpu-sh2/                   # [Planned — Phase 16] Sega Saturn & Sega 32X Dual SH-2 (+ runtime-jit / runtime-native-jit)
+│   │   ├── cpu-tlcs900h/              # [Planned — Phase 18] SNK Neo Geo Pocket / Color Toshiba TLCS-900H
+│   │   ├── cpu-v810/                  # [Planned — Phase 18] Nintendo Virtual Boy NEC V810 32-bit RISC
+│   │   ├── cpu-ppc/                   # [Planned — Phase 23] Nintendo GameCube PowerPC 750CXe Gekko + Paired Singles (+ JIT)
+│   │   ├── cpu-mips-ee/               # [Planned — Phase 24] PlayStation 2 MIPS64 R5900 Emotion Engine + 128-bit MMI + VU0/VU1 (+ JIT)
+│   │   ├── sound-psg/                 # [Implemented — P1–2] AY-3-8910 / YM2149 (MSX, NES 5B, OPN/YM2610 SSG, planned Coleco SGM)
+│   │   ├── sound-opll/                # [Implemented — P1–2] YM2413 FM-PAC (MSX, NES VRC7, SMS FM)
+│   │   ├── sound-y8950/               # [Implemented — P2] MSX-AUDIO (Y8950 FM + ADPCM)
+│   │   ├── sound-opl4/                # [Implemented — P2] MoonSound (YMF278B OPL3 FM + wavetable PCM; planned OPL2/3 for DOS)
+│   │   ├── sound-psp/                 # [Implemented — P5] PSP VAG ADPCM, 32-voice SasCore, sceAudio mixer, pure-Rust MP3/ATRAC3+
+│   │   ├── sound-psx-spu/             # [Implemented — P8] PS1 24-ch SPU (512 KiB Sound RAM, ADPCM, Gaussian, ADSR, reverb)
+│   │   ├── sound-opn/                 # [Implemented — P10] YM2203/YM2608/YM2612 (PC-88, MD, PC-98; planned YM2610 Neo Geo, 32X/MCD, FM Towns)
+│   │   ├── sound-sn76489/             # [Implemented — P11] DCSG PSG / T6W28 (MD, SMS/GG/SG-1000; planned 32X/MCD, NGP/NGPC, Coleco)
+│   │   ├── sound-opm/                 # [Implemented — P12] YM2151 OPM (Sharp X68000/X68030; planned Capcom CPS-1)
+│   │   ├── sound-okim6295/            # [Planned — Phase 17] OKI MSM6295 4-ch ADPCM (Capcom CPS-1 / CPS-2)
+│   │   ├── sound-rf5c68/              # [Planned — Phase 19] Ricoh RF5C68 8-ch PCM (FM Towns & Sega Mega-CD)
+│   │   ├── sound-sid/                 # [Planned — Phase 20] MOS 6581 / 8580 SID analog multimode filter (Commodore 64)
+│   │   ├── fdc-disk/                  # [Implemented — P2/10] WD2793 / TC8566 (MSX) + μPD765A (PC-88, X68k, PC-98; planned DOS, FM Towns)
+│   │   ├── jis-font/                  # [Implemented — P10] Compressed PD/MIT/CC0 16x16 JIS Kanji bitmap table (PC-88, X68k, PC-98; planned FM Towns)
+│   │   ├── snes-coproc/               # [Implemented — P3] SNES expansion chips (DSP-1..4, SuperFX, Cx4, S-DD1, OBC1)
+│   │   ├── psp-ge/                    # [Implemented — P5] PSP GE/GU 3D command processor, WGP1 SHADER_PSP_GU emitter & Virtual EDRAM RTT
+│   │   └── cdrom-drive/               # [Implemented — P8] Pure-Rust MIT/Apache-2.0 .cue/.bin/.chd/CD-DA/XA (PS1, PCE-CD; planned DC, Saturn, DOS, FM Towns, Mega-CD, PS2)
 │   └── systems/
-│       ├── sys-nes/ .. sys-psp/       # v1 systems (Phase 1–5) -> 5 .wasm modules
-│       └── sys-gba/ .. sys-vita/      # Post-v1 expansion (Phase 6–25: Wave 1 + Wave 2 incl. sys-32x/sys-mcd + Wave 3) -> 30 independent .wasm modules (35 total)
+│       ├── sys-nes/ .. sys-pc98/      # 14 implemented (Phases 1–13: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98)
+│       └── sys-n64/ .. sys-vita/      # 21 planned (Phases 14–25: Wave 1 rem. 2 + Wave 2 15 incl. sys-32x/sys-mcd + Wave 3 4) -> 35 total .wasm modules
 └── apps/
-    ├── cli/                           # Native Rust CLI (run, bridge [--serve-web], test-suite, bench, compare,
-    │                                  # movie, debug --gdb) + Full Terminal TUI (ratatui/crossterm + cpal tui-audio)
-    ├── bridge-node/                   # Phase 5.5 Node.js napi-rs Local Native Bridge package (npm @wasmulator/bridge)
-    └── web/                           # Vite + Pure Vanilla TypeScript host shell (in-browser WASM + Local Native Bridge client)
+    ├── cli/                           # [Implemented] Native Rust CLI (run, test-suite, bench, compare, movie, debug --gdb,
+    │                                  # tui [ratatui/crossterm + cpal tui-audio]; `bridge [--serve-web]` [Planned — Phase 5.5])
+    ├── bridge-node/                   # [Planned — Phase 5.5] Node.js napi-rs Local Native Bridge package (npm @wasmulator/bridge)
+    └── web/                           # [Implemented] Vite + Pure Vanilla TypeScript host shell (in-browser WASM; Local Native Bridge client [Planned — Phase 5.5])
 ```
 
 ---

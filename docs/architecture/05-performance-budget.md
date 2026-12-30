@@ -16,7 +16,7 @@ Target baseline hardware: mid-range modern desktop/laptop (e.g., Apple M-series 
 | **NDS** | **≤ 10.0 ms** | 14.0 ms | ≥ 5× realtime (≥ 300 FPS) | ≤ 1.2 MiB |
 | **PSP** | **≤ 14.0 ms** | 16.0 ms | ≥ 3× realtime (≥ 180 FPS) | ≤ 1.5 MiB |
 
-### Post-v1 Wave 1 & Wave 2 Budgets (Phase 6 – Phase 21)
+### Post-v1 Wave 1 & Wave 2 Budgets (Phase 6 – Phase 21; Phases 6–13 Implemented, Phases 14–21 Planned)
 
 | Phase | System | Worker Frame Budget (Target) | Hard Ceiling (60fps) | CLI Native Headless Target | Max Gzipped `.wasm` Budget |
 | :---: | --- | ---: | ---: | ---: | ---: |
@@ -84,7 +84,7 @@ All 4 Wave 3 systems compile for **both** 64-bit native execution (Local Native 
 - Write paths to guest RAM set a single bit in a compact `dirty_pages: [u64; N]` bitset (1 branchless bitwise OR), powering **both** self-modifying code / IR block invalidation **and** O(dirty) Rewind XOR-delta snapshots simultaneously!
 
 ### C. Scanline & Catch-Up Rendering + `wasm32 simd128`
-- 2D PPUs/VDPs (NES, MSX TMS9918A/V9938/V9958, SNES Modes 0–7, NDS 2D) render whole scanlines with tile/palette dirty caching and mid-scanline catch-up sync only on register mutations.
+- 2D PPUs/VDPs (NES, MSX TMS9918A/V9938/V9958, SNES Modes 0–7, NDS 2D, and Post-v1 2D engines) render whole scanlines with tile/palette dirty caching and mid-scanline catch-up sync only on register mutations.
 - Single release target **`wasm32-unknown-unknown + simd128`** allows unconditional use of `core::arch::wasm32` SIMD for 16-tap+ Sinc audio resampling, pixel blending/YJK-to-RGBA conversion, MSX FM/OPL4 mixing, and PSP VFPU 4×4 matrix math.
 
 ### D. Hardware 3D Offloading, Compute LLE, Virtual RTTs & Unified Host `wgpu`
@@ -101,10 +101,10 @@ High-clock CPU crates — `cpu-arm` (v4T/v5TE/v6K 3DS ARM11/v7-A Vita Cortex-A9)
 1. **Stage 1 — Shared Decoded IR Superblock Interpreter + SIMD (Measured First; CLI Verification Default)**:
    - Decodes hot basic blocks once into compact pre-decoded micro-op arrays, eliminates bitfield decoding inside inner loops, fuses idle/halt spin-loops, and accelerates vector/matrix math (PSP VFPU, PS1 GTE, N64 RSP, Dreamcast SH-4 FPU, Saturn SCU DSP, GameCube Paired Singles, PS2 MMI/VU, Vita NEON) via `simd128` / host SIMD.
    - Headless CLI verification and oracle comparisons (`wasmulator test-suite`, `compare`) can always run Stage 1 deterministically as a reference baseline.
-2. **Web Stage 2 — Dynamic WASM-JIT (`crates/runtime-jit`)**:
-   - Browser WebAssembly enforces W^X (no raw native machine-code emission). Introduced on demand if Phase 5 PSP Stage 1 profiling exceeds the **14.0 ms** Web Worker budget, `crates/runtime-jit` is reused uniformly by PC-98 386 (Phase 13), N64 VR4300i (Phase 14), Dreamcast SH-4 (Phase 15), Saturn & 32X Dual SH-2 (Phase 16), DOS & FM Towns 386DX (Phase 19), and best-effort `wasm32` Wave 3 execution (Phases 22–25).
+2. **Web Stage 2 — Dynamic WASM-JIT (`crates/runtime-jit`, Implemented — Phases 5 & 13)**:
+   - Browser WebAssembly enforces W^X (no raw native machine-code emission). Implemented in `crates/runtime-jit` (used by Phase 5 PSP Allegrex and Phase 13 PC-98 386DX, and reused by planned N64 VR4300i [Phase 14], Dreamcast SH-4 [Phase 15], Saturn & 32X Dual SH-2 [Phase 16], DOS & FM Towns 386DX [Phase 19], and best-effort `wasm32` Wave 3 execution [Phases 22–25]).
    - Pure-Rust ISA-agnostic IR → WASM bytecode emitter compiling hot basic blocks into small dynamic `.wasm` modules instantiated via `WebAssembly.Module` inside the Worker, sharing linear `WebAssembly.Memory` directly with zero changes to HLE, bus, or GPU subsystems.
-3. **Native Bridge Stage 2 — Cranelift Native JIT (`crates/runtime-native-jit`, Phase 5.5+)**:
+3. **Native Bridge Stage 2 — Cranelift Native JIT (`crates/runtime-native-jit`, Planned — Phase 5.5+)**:
    - Powered by **Cranelift** (pure-Rust, **`Apache-2.0 WITH LLVM-exception`**, allowlisted in `deny.toml`, zero C++/LLVM dependency), targeting **`aarch64` (ARM64)** and **`x86_64`** natively inside the Local Native Bridge (`wasmulator bridge` and `@wasmulator/bridge`; see [`06-local-native-bridge.md`](06-local-native-bridge.md)) and opt-in native CLI execution.
    - Consumes the **exact same `BlockExecutor` IR** as `crates/runtime-jit`, compiling hot blocks directly to native machine code with zero guest-core duplication — delivering near-native throughput for Wave 1/2 high-clock targets and guaranteeing the strict **`≤ 14.0 ms` (60fps)** Wave 3 Next-Gen 3D budget across 3DS, GameCube, PS2, and PS Vita.
 
