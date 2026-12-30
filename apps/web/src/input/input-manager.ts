@@ -350,6 +350,47 @@ const MD_P2_KEYS: Record<string, string> = {
   MODE: "KeyN",
 };
 
+const N64_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyX",
+  B: "KeyZ",
+  Z: "KeyC",
+  L: "KeyQ",
+  R: "KeyE",
+  START: "Enter",
+  C_UP: "KeyT",
+  C_DOWN: "KeyG",
+  C_LEFT: "KeyF",
+  C_RIGHT: "KeyH",
+};
+
+const N64_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  A: "KeyO",
+  B: "KeyU",
+  Z: "BracketLeft",
+  L: "Digit7",
+  R: "Digit9",
+  START: "KeyM",
+  C_UP: "Numpad8",
+  C_DOWN: "Numpad5",
+  C_LEFT: "Numpad4",
+  C_RIGHT: "Numpad6",
+};
+
+const N64_ANALOG_KEYS: AnalogKeyBindings = {
+  up: "KeyW",
+  down: "KeyS",
+  left: "KeyA",
+  right: "KeyD",
+};
+
 const DEFAULT_ANALOG_KEYS: AnalogKeyBindings = {
   up: "KeyI",
   down: "KeyK",
@@ -431,11 +472,17 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
           : gamepadIndex === 1
             ? MD_P2_KEYS
             : {}
-        : gamepadIndex === 0
-          ? DEFAULT_P1_KEYS
-          : gamepadIndex === 1
-            ? DEFAULT_P2_KEYS
-            : {};
+        : descriptor.slug === "n64"
+          ? gamepadIndex === 0
+            ? N64_P1_KEYS
+            : gamepadIndex === 1
+              ? N64_P2_KEYS
+              : {}
+          : gamepadIndex === 0
+            ? DEFAULT_P1_KEYS
+            : gamepadIndex === 1
+              ? DEFAULT_P2_KEYS
+              : {};
     const buttons: Record<string, string> = {};
     for (const btn of port.device.buttons) {
       buttons[btn] = defaults[btn] ?? "";
@@ -450,12 +497,14 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
   const hasAxes = descriptor.inputPorts.some(
     (p) => p.device.kind === "gamepad" && p.device.axes.length >= 2,
   );
+  const defaultAnalog =
+    descriptor.slug === "n64" ? N64_ANALOG_KEYS : DEFAULT_ANALOG_KEYS;
   return {
     systemSlug: descriptor.slug,
     ports,
     analogDeadzone: 0.15,
     analogCircularityClamp: true,
-    ...(hasAxes ? { analogKeys: { ...DEFAULT_ANALOG_KEYS } } : {}),
+    ...(hasAxes ? { analogKeys: { ...defaultAnalog } } : {}),
   };
 }
 
@@ -492,6 +541,48 @@ export function applyAnalogDeadzone(
     Math.max(-32768, Math.min(32767, Math.round(nx * 32767))),
     Math.max(-32768, Math.min(32767, Math.round(ny * 32767))),
   ];
+}
+
+/**
+ * Applies radial deadzone and N64 octagonal-gate clamping (`|x| <= 1`, `|y| <= 1`,
+ * `|x| + |y| <= Math.SQRT2`) to normalized 2-axis stick input (`x, y in [-1, 1]`),
+ * returning signed 16-bit `InputFrame` axis coordinates (`[-32768, 32767]`).
+ * Cardinal axes reach `±32767` while 45° diagonals clamp cleanly to `±23170` (`~0.7071`).
+ */
+export function clampN64OctagonalGate(
+  x: number,
+  y: number,
+  deadzone = 0.15,
+): readonly [number, number] {
+  const safeDz = Math.max(0, Math.min(0.95, Number.isFinite(deadzone) ? deadzone : 0.15));
+  const rawX = Number.isFinite(x) ? x : 0;
+  const rawY = Number.isFinite(y) ? y : 0;
+  const mag = Math.hypot(rawX, rawY);
+  if (mag <= safeDz || mag === 0) return [0, 0];
+
+  const absX = Math.abs(rawX);
+  const absY = Math.abs(rawY);
+  const octNorm = Math.max(absX, absY, (absX + absY) / Math.SQRT2);
+  const rBound = octNorm > 0 ? mag / octNorm : 1;
+  const clampedMag = Math.min(mag, rBound);
+  const denom = Math.max(0.001, rBound - safeDz);
+  const scaledMag = ((clampedMag - safeDz) / denom) * rBound;
+
+  const nx = Math.max(-1, Math.min(1, (rawX / mag) * scaledMag));
+  const ny = Math.max(-1, Math.min(1, (rawY / mag) * scaledMag));
+
+  return [
+    Math.max(-32768, Math.min(32767, Math.round(nx * 32767))),
+    Math.max(-32768, Math.min(32767, Math.round(ny * 32767))),
+  ];
+}
+
+/** Converts a signed 16-bit `InputFrame` axis (`-32768..32767`) to N64 hardware signed 8-bit stick range (`-85..85` default). */
+export function analogAxisToN64I8(axisI16: number, maxRange = 85): number {
+  const clamped = Math.max(-32768, Math.min(32767, axisI16 | 0));
+  const safeMax = Math.max(1, Math.min(127, Math.round(maxRange)));
+  const scaled = Math.round((clamped / 32767) * safeMax);
+  return Math.max(-128, Math.min(127, scaled));
 }
 
 /** Converts a normalized analog trigger value (`[0, 1]`) into signed 16-bit `InputFrame` axis (`0..32767`). */
@@ -1072,12 +1163,15 @@ export class InputManager {
   }
 
   setVirtualAnalog(x: number, y: number): void {
-    const [ax, ay] = applyAnalogDeadzone(
-      x,
-      y,
-      this.bindings.analogDeadzone,
-      this.bindings.analogCircularityClamp ?? true,
-    );
+    const [ax, ay] =
+      this.descriptor.slug === "n64"
+        ? clampN64OctagonalGate(x, y, this.bindings.analogDeadzone)
+        : applyAnalogDeadzone(
+            x,
+            y,
+            this.bindings.analogDeadzone,
+            this.bindings.analogCircularityClamp ?? true,
+          );
     this.virtualAxis0X = ax;
     this.virtualAxis0Y = ay;
   }
@@ -1266,12 +1360,15 @@ export class InputManager {
         const kbY = (ak.down && this.pressedKeys.has(ak.down) ? 1 : 0) -
           (ak.up && this.pressedKeys.has(ak.up) ? 1 : 0);
         if (kbX !== 0 || kbY !== 0) {
-          const [kx, ky] = applyAnalogDeadzone(
-            kbX,
-            kbY,
-            0,
-            this.bindings.analogCircularityClamp ?? true,
-          );
+          const [kx, ky] =
+            this.descriptor.slug === "n64"
+              ? clampN64OctagonalGate(kbX, kbY, 0)
+              : applyAnalogDeadzone(
+                  kbX,
+                  kbY,
+                  0,
+                  this.bindings.analogCircularityClamp ?? true,
+                );
           padAxes[0][AXIS_INDEX.LX] = kx;
           padAxes[0][AXIS_INDEX.LY] = ky;
         }
@@ -1504,7 +1601,10 @@ export class InputManager {
 
     const rawLX = gp.axes[0] ?? 0;
     const rawLY = gp.axes[1] ?? 0;
-    const [lx, ly] = applyAnalogDeadzone(rawLX, rawLY, deadzone, circularity);
+    const [lx, ly] =
+      this.descriptor.slug === "n64"
+        ? clampN64OctagonalGate(rawLX, rawLY, deadzone)
+        : applyAnalogDeadzone(rawLX, rawLY, deadzone, circularity);
 
     const rawRX = gp.axes[2] ?? 0;
     const rawRY = gp.axes[3] ?? 0;

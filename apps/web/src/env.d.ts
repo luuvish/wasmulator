@@ -147,6 +147,11 @@ interface GPUDevice {
       };
       sampler?: { type?: "filtering" | "non-filtering" | "comparison" };
       texture?: { sampleType?: "float" | "unfilterable-float" | "uint" | "sint" };
+      storageTexture?: {
+        access?: "write-only" | "read-only" | "read-write";
+        format: GPUTextureFormat;
+        viewDimension?: "1d" | "2d" | "2d-array" | "3d";
+      };
     }>;
   }): GPUBindGroupLayout;
   createPipelineLayout(descriptor: { label?: string; bindGroupLayouts: GPUBindGroupLayout[] }): GPUPipelineLayout;
@@ -156,6 +161,7 @@ interface GPUDevice {
     entries: Array<{ binding: number; resource: GPUBindingResource }>;
   }): GPUBindGroup;
   createRenderPipeline(descriptor: GPURenderPipelineDescriptor): GPURenderPipeline;
+  createComputePipeline?(descriptor: GPUComputePipelineDescriptor): GPUComputePipeline;
   createCommandEncoder(descriptor?: { label?: string }): GPUCommandEncoder;
   pushErrorScope(filter: "validation" | "out-of-memory" | "internal"): void;
   popErrorScope(): Promise<GPUError | null>;
@@ -192,6 +198,17 @@ interface GPUPipelineLayout {}
 interface GPUBindGroup {}
 interface GPURenderPipeline {
   getBindGroupLayout(index: number): GPUBindGroupLayout;
+}
+interface GPUComputePipeline {
+  getBindGroupLayout?(index: number): GPUBindGroupLayout;
+}
+interface GPUComputePipelineDescriptor {
+  label?: string;
+  layout: "auto" | GPUPipelineLayout;
+  compute: {
+    module: GPUShaderModule;
+    entryPoint: string;
+  };
 }
 interface GPUCommandBuffer {}
 
@@ -304,6 +321,19 @@ interface GPUCommandEncoder {
       stencilStoreOp?: "store" | "discard";
     };
   }): GPURenderPassEncoder;
+  beginComputePass?(descriptor?: { label?: string }): GPUComputePassEncoder;
+  copyBufferToBuffer?(
+    source: GPUBuffer,
+    sourceOffset: number,
+    destination: GPUBuffer,
+    destinationOffset: number,
+    size: number,
+  ): void;
+  copyBufferToTexture?(
+    source: { buffer: GPUBuffer; offset?: number; bytesPerRow: number; rowsPerImage?: number },
+    destination: { texture: GPUTexture; mipLevel?: number; origin?: { x?: number; y?: number; z?: number } },
+    copySize: [number, number] | { width: number; height: number; depthOrArrayLayers?: number },
+  ): void;
   copyTextureToTexture?(
     source: { texture: GPUTexture; mipLevel?: number; origin?: { x?: number; y?: number; z?: number } },
     destination: { texture: GPUTexture; mipLevel?: number; origin?: { x?: number; y?: number; z?: number } },
@@ -342,6 +372,21 @@ interface GPURenderPassEncoder {
   end(): void;
 }
 
+interface GPUComputePassEncoder {
+  setPipeline(pipeline: GPUComputePipeline): void;
+  setBindGroup(
+    index: number,
+    bindGroup: GPUBindGroup,
+    dynamicOffsets?: Iterable<number> | Uint32Array,
+  ): void;
+  dispatchWorkgroups(
+    workgroupCountX: number,
+    workgroupCountY?: number,
+    workgroupCountZ?: number,
+  ): void;
+  end(): void;
+}
+
 declare var GPUBufferUsage: {
   readonly MAP_READ?: number;
   readonly COPY_SRC?: number;
@@ -349,18 +394,21 @@ declare var GPUBufferUsage: {
   readonly INDEX?: number;
   readonly VERTEX?: number;
   readonly UNIFORM: number;
+  readonly STORAGE?: number;
 };
 
 declare var GPUTextureUsage: {
   readonly COPY_SRC?: number;
   readonly COPY_DST: number;
   readonly TEXTURE_BINDING: number;
+  readonly STORAGE_BINDING?: number;
   readonly RENDER_ATTACHMENT: number;
 };
 
 declare var GPUShaderStage: {
   readonly VERTEX: number;
   readonly FRAGMENT: number;
+  readonly COMPUTE?: number;
 };
 
 declare var GPUMapMode:

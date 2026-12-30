@@ -20,7 +20,7 @@ import {
   type VideoSurfaceView,
 } from "../abi/types.js";
 
-export type ParMode = "8:7" | "1:1" | "4:3";
+export type ParMode = "8:7" | "1:1" | "4:3" | "16:9";
 
 export interface CalibrationConfig {
   parMode: ParMode;
@@ -32,6 +32,9 @@ export interface CalibrationConfig {
   scale3d: 1 | 2 | 3 | 4;
   pseudoHiresBlend?: boolean;
   deinterlace?: SnesDeinterlaceMode;
+  widescreen16x9?: boolean; // Optional 16:9 widescreen DAR (N64 off by default)
+  viAaDivot?: boolean; // N64 VI AA / Divot filter
+  viGamma?: boolean; // N64 VI hardware gamma curve
 }
 
 export interface HingeGapRect {
@@ -210,6 +213,18 @@ export function createCalibrationForSystem(
         lcdColorCorrection: false,
         ...overrides,
       };
+    case "n64":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        widescreen16x9: false,
+        viAaDivot: true,
+        viGamma: true,
+        scale3d: 1,
+        ...overrides,
+      };
     case "nes":
     default:
       return { ...base, ...overrides };
@@ -299,15 +314,20 @@ export function computeDisplayViewport(
 
   const { logicalWidth, logicalHeight } = resolveLogicalDisplaySize(sw, visibleHeight);
 
+  const effectivePar: ParMode = config.widescreen16x9 ? "16:9" : config.parMode;
   let targetAspect: number;
-  switch (config.parMode) {
+  switch (effectivePar) {
     case "8:7":
       targetAspect = (logicalWidth * (8 / 7)) / logicalHeight;
       break;
     case "1:1":
       targetAspect = logicalWidth / logicalHeight;
       break;
+    case "16:9":
+      targetAspect = 16 / 9;
+      break;
     case "4:3":
+    default:
       targetAspect = 4 / 3;
       break;
   }
@@ -318,11 +338,13 @@ export function computeDisplayViewport(
   if (config.integerScale) {
     const scaleY = Math.max(1, Math.floor(ch / logicalHeight));
     const parScaleX =
-      config.parMode === "8:7"
+      effectivePar === "8:7"
         ? 8 / 7
-        : config.parMode === "4:3"
+        : effectivePar === "4:3"
           ? (4 / 3) * (logicalHeight / logicalWidth)
-          : 1;
+          : effectivePar === "16:9"
+            ? (16 / 9) * (logicalHeight / logicalWidth)
+            : 1;
     const rawW = Math.round(logicalWidth * scaleY * parScaleX);
     if (rawW <= cw) {
       width = rawW;
@@ -869,4 +891,45 @@ export function applyGgLcdColorCorrectionRgb(r: number, g: number, b: number): G
     clampColorChannel(Math.pow(Math.max(0, Math.min(1, cg)), 1 / 2.2) * 255),
     clampColorChannel(Math.pow(Math.max(0, Math.min(1, cb)), 1 / 2.2) * 255),
   ];
+}
+
+/**
+ * Clean-room Nintendo 64 VI hardware gamma LUT approximation matching `N64_RDP_COMPOSITE_WGSL`.
+ */
+export function applyN64ViGammaRgb(r: number, g: number, b: number): GbRgbTriple {
+  const lift = (c: number): number =>
+    clampColorChannel(Math.pow(Math.max(0, Math.min(1, c / 255)), 0.8) * 255);
+  return [lift(r), lift(g), lift(b)];
+}
+
+export interface N64ViModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly aspectLabel: "4:3" | "16:9";
+  readonly aaDivot: boolean;
+  readonly gamma: boolean;
+  readonly label: string;
+}
+
+export function describeN64ViMode(
+  width: number,
+  height: number,
+  options?: { readonly widescreen16x9?: boolean; readonly viAaDivot?: boolean; readonly viGamma?: boolean },
+): N64ViModeInfo {
+  const w = Math.max(1, width | 0);
+  const h = Math.max(1, height | 0);
+  const aspectLabel = options?.widescreen16x9 ? "16:9" : "4:3";
+  const aaDivot = options?.viAaDivot ?? true;
+  const gamma = options?.viGamma ?? true;
+  const flags: string[] = [aspectLabel];
+  if (aaDivot) flags.push("VI AA/Divot");
+  if (gamma) flags.push("VI Gamma");
+  return {
+    width: w,
+    height: h,
+    aspectLabel,
+    aaDivot,
+    gamma,
+    label: `${w}×${h} (${flags.join(" · ")})`,
+  };
 }

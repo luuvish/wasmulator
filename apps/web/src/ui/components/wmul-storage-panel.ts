@@ -10,6 +10,7 @@ import {
   GBA_MEDIA_SLOT,
   MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
+  N64_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
   PC98_MEDIA_SLOT,
@@ -28,6 +29,8 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type N64Region,
+  type N64RuntimeConfig,
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
@@ -70,6 +73,7 @@ import {
   formatSnesDspFirmwareStatus,
   formatX68kFirmwareStatus,
   MD_DIRECT_BOOT_BADGE,
+  N64_HLE_PIF_BOOT_BADGE,
 } from "../shell-policy.js";
 
 export { classifyFirmwareSlotStatus };
@@ -113,6 +117,7 @@ export interface StoragePanelState {
   x68kConfig?: X68kRuntimeConfig | null;
   x68kCowStats?: X68kCowOverlayStats | null;
   x68kCowReadOnly?: boolean;
+  n64Config?: N64RuntimeConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -165,6 +170,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     x68kConfig: null,
     x68kCowStats: null,
     x68kCowReadOnly: false,
+    n64Config: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -199,6 +205,7 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isMd = this.state.systemSlug === "md";
     const isSms = this.state.systemSlug === "sms";
     const isX68k = this.state.systemSlug === "x68k";
+    const isN64 = this.state.systemSlug === "n64";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -652,6 +659,35 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const n64RegionVal = this.state.n64Config?.region ?? "auto";
+    const n64ExpVal = this.state.n64Config?.expansionPak ?? true;
+    const n64ConfigHtml = isN64
+      ? `
+          <div class="wmul-port-card" data-el="n64-config-card">
+            <h4>N64 Console, Expansion Pak &amp; Cartridge / Pak Saves</h4>
+            <div class="wmul-field">
+              <label for="wmul-n64-storage-region">Video Region</label>
+              <select id="wmul-n64-storage-region" class="wmul-select" data-el="n64-storage-region">
+                <option value="auto" ${n64RegionVal === "auto" ? "selected" : ""}>Auto (Cartridge Header)</option>
+                <option value="ntsc" ${n64RegionVal === "ntsc" ? "selected" : ""}>NTSC (59.94 Hz)</option>
+                <option value="pal" ${n64RegionVal === "pal" ? "selected" : ""}>PAL (50.00 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-n64-storage-exp">RDRAM (Expansion Pak)</label>
+              <select id="wmul-n64-storage-exp" class="wmul-select" data-el="n64-storage-exp">
+                <option value="8mb" ${n64ExpVal ? "selected" : ""}>8 MiB (Expansion Pak)</option>
+                <option value="4mb" ${!n64ExpVal ? "selected" : ""}>4 MiB (Standard Jumper Pak)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--hle" data-el="n64-hle-badge" role="status">
+              ${escapeHtml(N64_HLE_PIF_BOOT_BADGE)}
+            </div>
+            <p class="wmul-hint">Auto-detects Big-Endian (<code>.z64</code>), Byte-Swapped (<code>.v64</code>), and Little-Endian (<code>.n64</code>) ROMs. EEPROM (4k/16k), 32 KiB SRAM, 128 KiB FlashRAM, and 4× 32 KiB Controller Paks persist to OPFS with 2s debounced flush.</p>
+          </div>
+        `
+      : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -676,7 +712,11 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isPsx && (slot.slotId === PSX_MEDIA_SLOT.MC0 || slot.slotId === PSX_MEDIA_SLOT.MC1)) ||
                   (isPce && slot.slotId === PCE_MEDIA_SLOT.BRAM && Boolean(this.state.mediaName)) ||
                   (isMd && slot.slotId === MD_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
-                  (isSms && slot.slotId === SMS_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)));
+                  (isSms && slot.slotId === SMS_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
+                  (isN64 &&
+                    ((slot.slotId === N64_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
+                      (slot.slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
+                        slot.slotId <= N64_MEDIA_SLOT.MEMPAK4))));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${
                     isX68kHddSlot
@@ -705,6 +745,12 @@ export class WmulStoragePanelElement extends HTMLElement {
                                 ? `Auto OPFS Battery SRAM / EEPROM (${slot.extensions.join(", ")})`
                                 : isSms && slot.slotId === SMS_MEDIA_SLOT.SAVE && this.state.mediaName
                                   ? `Auto OPFS Battery SRAM / EEPROM (${slot.extensions.join(", ")})`
+                                  : isN64 && slot.slotId === N64_MEDIA_SLOT.SAVE && this.state.mediaName
+                                    ? `Auto OPFS EEPROM / SRAM / FlashRAM (${slot.extensions.join(", ")})`
+                                    : isN64 &&
+                                        slot.slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
+                                        slot.slotId <= N64_MEDIA_SLOT.MEMPAK4
+                                      ? `Auto OPFS 32 KiB Controller Pak P${slot.slotId - N64_MEDIA_SLOT.MEMPAK1 + 1} (.mpk)`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -1037,6 +1083,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${mdConfigHtml}
         ${smsConfigHtml}
         ${x68kConfigHtml}
+        ${n64ConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -1197,6 +1244,16 @@ export class WmulStoragePanelElement extends HTMLElement {
 
     this.querySelector('[data-el="x68k-cow-reset"]')?.addEventListener("click", () => {
       this.emit("wmul:x68k-cow-reset");
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="n64-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as N64Region;
+      this.emit("wmul:n64-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="n64-storage-exp"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLSelectElement).value === "8mb";
+      this.emit("wmul:n64-expansion-pak-change", { enabled });
     });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {

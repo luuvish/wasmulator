@@ -42,6 +42,7 @@ import {
 } from "../storage/cow-overlay.js";
 import {
   CAPTURE_RTT_FLAG,
+  createDefaultN64RdpSlot0,
   createDefaultNds3dSlot0,
   createDefaultNds3dSlot1,
   createDefaultPspGuSlot0,
@@ -49,9 +50,20 @@ import {
   GpuCommandStreamBuilder,
   GpuIndexFormat,
   GpuPrimitiveTopology,
+  N64_PIPELINE_FLAG,
+  N64_RDP_CMD,
+  N64_RDP_LLE_SLOT,
+  N64_RDP_TMEM_BYTES,
+  N64_RDP_TMEM_SLOT,
+  N64_RDP_VERTEX_STRIDE_BYTES,
+  N64_RDP1_FLAG,
+  N64_TEX_FLAG,
   NDS_3D_VERTEX_STRIDE_BYTES,
   NDS_DISP3DCNT_BIT,
   NDS_TEX_FLAG,
+  packN64Rdp1Payload,
+  packN64RdpUniformSlot0,
+  packN64ViCtrl,
   packNds3dUniformSlot0,
   packNds3dUniformSlot1,
   packNds3dVertexAttr,
@@ -77,7 +89,7 @@ import {
   PSX_TEX_FLAG,
 } from "../renderer/gpu-command-decoder.js";
 import { ShaderPipelineId } from "../renderer/types.js";
-import { PsxGameSharkDecoder } from "./cheats.js";
+import { N64GameSharkDecoder, PsxGameSharkDecoder } from "./cheats.js";
 import {
   AXIS_INDEX,
   createEmptyInputFrame,
@@ -92,6 +104,8 @@ import {
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DEFAULT_N64_RUNTIME_CONFIG,
+  DEFAULT_N64_VIDEO_OPTIONS,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
@@ -121,6 +135,14 @@ import {
   MD_NTSC_FPS,
   MD_PAL_FPS,
   MSX_MEDIA_SLOT,
+  N64_DISPLAY_BASE_HEIGHT,
+  N64_DISPLAY_BASE_WIDTH,
+  N64_DISPLAY_MAX_HEIGHT,
+  N64_DISPLAY_MAX_WIDTH,
+  N64_MEDIA_SLOT,
+  N64_MEMPAK_SIZE_BYTES,
+  N64_NTSC_FPS,
+  N64_PAL_FPS,
   NDS_FPS,
   NDS_MEDIA_SLOT,
   PC88_DISPLAY_HEIGHT,
@@ -188,6 +210,13 @@ import {
   type MsxMachineProfile,
   type MsxProfileConfig,
   type MsxRegion,
+  type N64ControllerPaks,
+  type N64PakKind,
+  type N64RdpMode,
+  type N64Region,
+  type N64RspMode,
+  type N64RuntimeConfig,
+  type N64VideoOptions,
   type Nds3dScale,
   type Pc88BootMode,
   type Pc88DiskSlotInfo,
@@ -1742,6 +1771,105 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 4,
       };
+    case "n64":
+      return {
+        id: SystemId.N64,
+        slug: "n64",
+        displayName: "Nintendo 64",
+        nativeFpsNum: N64_NTSC_FPS.num,
+        nativeFpsDen: N64_NTSC_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "VI Display",
+            maxWidth: N64_DISPLAY_MAX_WIDTH,
+            maxHeight: N64_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [0, 1, 2, 3].map((portId) => ({
+          portId,
+          label: `Player ${portId + 1} N64 Pad`,
+          device: {
+            kind: "gamepad" as const,
+            buttons: [
+              "UP",
+              "DOWN",
+              "LEFT",
+              "RIGHT",
+              "A",
+              "B",
+              "Z",
+              "L",
+              "R",
+              "START",
+              "C_UP",
+              "C_DOWN",
+              "C_LEFT",
+              "C_RIGHT",
+            ],
+            axes: ["LX", "LY"],
+          },
+        })),
+        mediaSlots: [
+          {
+            slotId: N64_MEDIA_SLOT.CARTRIDGE,
+            label: "Cartridge (.z64/.n64/.v64)",
+            extensions: [".z64", ".n64", ".v64"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: N64_MEDIA_SLOT.SAVE,
+            label: "Cartridge Save (EEPROM / SRAM / FlashRAM)",
+            extensions: [".eep", ".sra", ".fla", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: N64_MEDIA_SLOT.MEMPAK1,
+            label: "Controller Pak P1 (32 KiB)",
+            extensions: [".mpk"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: N64_MEDIA_SLOT.MEMPAK2,
+            label: "Controller Pak P2 (32 KiB)",
+            extensions: [".mpk"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: N64_MEDIA_SLOT.MEMPAK3,
+            label: "Controller Pak P3 (32 KiB)",
+            extensions: [".mpk"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: N64_MEDIA_SLOT.MEMPAK4,
+            label: "Controller Pak P4 (32 KiB)",
+            extensions: [".mpk"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+        ],
+        firmwareSlots: [],
+        supportsGpu3d: true,
+        supportsSaveState: true,
+        defaultRewindStride: 6,
+      };
     case "x68k":
       return {
         id: SystemId.X68k,
@@ -1976,6 +2104,14 @@ export class MockCore implements CoreInstance {
   private psxRegion: PsxRegion = "auto";
   private psxVideoOptions: PsxVideoOptions = { ...DEFAULT_PSX_VIDEO_OPTIONS };
   private psxControllerMode: PsxControllerMode = "dualshock";
+  private n64Config: N64RuntimeConfig = {
+    ...DEFAULT_N64_RUNTIME_CONFIG,
+    controllerPaks: [...DEFAULT_N64_RUNTIME_CONFIG.controllerPaks] as N64ControllerPaks,
+    videoOptions: { ...DEFAULT_N64_VIDEO_OPTIONS },
+  };
+  private n64AnalogX = 0;
+  private n64AnalogY = 0;
+  private readonly n64TmemSnapshot = new Uint8Array(N64_RDP_TMEM_BYTES);
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
   private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
@@ -2057,6 +2193,24 @@ export class MockCore implements CoreInstance {
     } else if (slug === "x68k") {
       this.width = 512;
       this.height = 512;
+    } else if (slug === "n64") {
+      this.width = N64_DISPLAY_BASE_WIDTH;
+      this.height = N64_DISPLAY_BASE_HEIGHT;
+      for (let p = 0; p < 4; p++) {
+        this.mediaSlots.set(N64_MEDIA_SLOT.MEMPAK1 + p, {
+          name: `n64-mempak-p${p + 1}.mpk`,
+          bytes: new Uint8Array(N64_MEMPAK_SIZE_BYTES),
+          writable: true,
+          dirty: false,
+        });
+      }
+      // Populate a deterministic RGBA16 checker pattern in lower TMEM for Compute LLE testing
+      for (let i = 0; i < 512; i++) {
+        const checker = ((i >> 2) + (i >> 5)) & 1;
+        const rgba16 = checker ? 0xf83f : 0x07c1;
+        this.n64TmemSnapshot[i * 2] = (rgba16 >>> 8) & 0xff;
+        this.n64TmemSnapshot[i * 2 + 1] = rgba16 & 0xff;
+      }
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -2616,6 +2770,92 @@ export class MockCore implements CoreInstance {
 
   getPsxControllerMode(): PsxControllerMode {
     return this.psxControllerMode;
+  }
+
+  setN64Region(region: N64Region): void {
+    const norm: N64Region = region === "ntsc" || region === "pal" ? region : "auto";
+    this.n64Config = { ...this.n64Config, region: norm };
+    if (this.descriptor.slug === "n64") {
+      const fps = norm === "pal" ? N64_PAL_FPS : N64_NTSC_FPS;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getN64Region(): N64Region {
+    return this.n64Config.region;
+  }
+
+  setN64RspMode(mode: N64RspMode): void {
+    this.n64Config = { ...this.n64Config, rspMode: mode === "hle" ? "hle" : "lle" };
+  }
+
+  setN64RdpMode(mode: N64RdpMode): void {
+    this.n64Config = {
+      ...this.n64Config,
+      videoOptions: {
+        ...this.n64Config.videoOptions,
+        rdpMode: mode === "hle" ? "hle" : "webgpu-lle",
+      },
+    };
+  }
+
+  setN64ExpansionPak(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.n64Config = { ...this.n64Config, expansionPak: norm };
+    if (this.descriptor.slug === "n64") {
+      this.descriptor = {
+        ...this.descriptor,
+        defaultRewindStride: norm ? 8 : 6,
+      };
+    }
+  }
+
+  setN64VideoOptions(options: N64VideoOptions): void {
+    const rawScale = options.internalScale;
+    const internalScale: 1 | 2 | 3 | 4 =
+      rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+    this.n64Config = {
+      ...this.n64Config,
+      videoOptions: {
+        internalScale,
+        rdpMode: options.rdpMode === "hle" ? "hle" : "webgpu-lle",
+        viAaDivot: Boolean(options.viAaDivot),
+        viGamma: Boolean(options.viGamma),
+        widescreen16x9: Boolean(options.widescreen16x9),
+      },
+    };
+  }
+
+  setN64ControllerPak(port: number, pak: N64PakKind): void {
+    if (port < 0 || port > 3) return;
+    const norm: N64PakKind = pak === "mempak" || pak === "rumble" ? pak : "none";
+    const nextPaks: N64ControllerPaks = [...this.n64Config.controllerPaks];
+    nextPaks[port] = norm;
+    this.n64Config = { ...this.n64Config, controllerPaks: nextPaks };
+  }
+
+  setN64Config(config: N64RuntimeConfig): void {
+    this.setN64Region(config.region);
+    this.setN64RspMode(config.rspMode);
+    this.setN64ExpansionPak(config.expansionPak);
+    this.setN64VideoOptions(config.videoOptions);
+    for (let p = 0; p < 4; p++) {
+      this.setN64ControllerPak(p, config.controllerPaks[p] ?? "none");
+    }
+  }
+
+  getN64Config(): N64RuntimeConfig {
+    return {
+      region: this.n64Config.region,
+      rspMode: this.n64Config.rspMode,
+      expansionPak: this.n64Config.expansionPak,
+      controllerPaks: [...this.n64Config.controllerPaks] as N64ControllerPaks,
+      videoOptions: { ...this.n64Config.videoOptions },
+    };
   }
 
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
@@ -3537,7 +3777,16 @@ export class MockCore implements CoreInstance {
           base = (base - 0x01000000) % this.wram.length;
         }
         if (base < this.wram.length) {
-          if (cheat.compare !== undefined) {
+          if (this.descriptor.slug === "n64" && !cheat.code.includes(":")) {
+          try {
+            const prog = N64GameSharkDecoder.decodeProgram(cheat.code);
+            N64GameSharkDecoder.applyToRam(prog, this.wram);
+            continue;
+          } catch {
+            // Fall back to standard WRAM freeze below
+          }
+        }
+        if (cheat.compare !== undefined) {
             const current =
               cheat.size === 4 && base + 3 < this.wram.length
                 ? ((this.wram[base]! |
@@ -3609,6 +3858,20 @@ export class MockCore implements CoreInstance {
             (btns & PAD_BIT.L2) !== 0 ? 192 : 0,
             (btns & PAD_BIT.R2) !== 0 ? 224 : 0,
           ];
+        }
+      }
+    } else if (this.descriptor.slug === "n64") {
+      this.n64AnalogX = this.decodedInput.padAxes[0][AXIS_INDEX.LX] ?? 0;
+      this.n64AnalogY = this.decodedInput.padAxes[0][AXIS_INDEX.LY] ?? 0;
+      const axStep = Math.round((this.n64AnalogX / 32767) * 3);
+      const ayStep = Math.round((this.n64AnalogY / 32767) * 3);
+      if (axStep !== 0) this.p1X = (this.p1X + axStep + this.width) % this.width;
+      if (ayStep !== 0) this.p1Y = (this.p1Y + ayStep + this.height) % this.height;
+      // 4P Rumble Pak haptic feedback when Z is held on a port configured with Rumble Pak
+      for (let p = 0; p < 4; p++) {
+        const btns = this.decodedInput.padButtons[p] ?? 0;
+        if (this.n64Config.controllerPaks[p] === "rumble" && (btns & PAD_BIT.Z) !== 0) {
+          this.rumbleState[p] = [210, 210];
         }
       }
     }
@@ -3786,6 +4049,17 @@ export class MockCore implements CoreInstance {
           saveSlot.bytes[0] = this.batteryRam[0]!;
           saveSlot.dirty = true;
         }
+      } else if (this.descriptor.slug === "n64") {
+        const saveSlot = this.mediaSlots.get(N64_MEDIA_SLOT.SAVE);
+        if (saveSlot && saveSlot.writable && saveSlot.bytes.byteLength > 0) {
+          saveSlot.bytes[0] = this.batteryRam[0]!;
+          saveSlot.dirty = true;
+        }
+        const pak1 = this.mediaSlots.get(N64_MEDIA_SLOT.MEMPAK1);
+        if (pak1 && pak1.writable && pak1.bytes.byteLength > 0 && this.n64Config.controllerPaks[0] === "mempak") {
+          pak1.bytes[0] = this.batteryRam[0]!;
+          pak1.dirty = true;
+        }
       }
     }
 
@@ -3844,6 +4118,8 @@ export class MockCore implements CoreInstance {
         } else if (this.descriptor.slug === "psx") {
           this.renderPsxHudOverlay(p1);
           this.emitPsx3dCommands();
+        } else if (this.descriptor.slug === "n64") {
+          this.emitN64RdpCommands();
         }
       }
     }
@@ -3996,6 +4272,8 @@ export class MockCore implements CoreInstance {
       } else if (this.descriptor.slug === "psx") {
         this.renderPsxHudOverlay(p1);
         this.emitPsx3dCommands();
+      } else if (this.descriptor.slug === "n64") {
+        this.emitN64RdpCommands();
       }
     }
   }
@@ -5420,6 +5698,156 @@ export class MockCore implements CoreInstance {
     cmd.pushSetScissor(0, 0, this.width, this.height);
     cmd.pushSetUniforms(0, slot0Bytes);
     cmd.pushBindVirtualRtt(0, 1);
+    cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
+    cmd.pushEndPass();
+  }
+
+  /**
+   * Emits a deterministic locked `WGP1` `SHADER_N64_RDP` (`ShaderPipelineId.N64Rdp = 4`) stream:
+   * - Always includes HLE 48-byte vertices + 96-byte Slot 0 (for WebGPU HLE & WebGL2 fallback)
+   * - When `rdpMode === "webgpu-lle"`, also sets `BindPipeline` bit 0 and attaches Slot 4 `"RDP1"`
+   *   64-bit RDP command list + Slot 5 `4096`-byte TMEM snapshot for WebGPU Compute Parallel LLE RDP.
+   */
+  private emitN64RdpCommands(): void {
+    const cmd = this.gpuCmdBuilder;
+    if (!cmd) return;
+    cmd.clear();
+
+    const opts = this.n64Config.videoOptions;
+    let pipeFlags = 0;
+    if (opts.rdpMode === "webgpu-lle") pipeFlags |= N64_PIPELINE_FLAG.COMPUTE_LLE;
+    if (opts.viAaDivot) pipeFlags |= N64_PIPELINE_FLAG.VI_AA_DIVOT;
+    if (opts.viGamma) pipeFlags |= N64_PIPELINE_FLAG.VI_GAMMA;
+    if (opts.widescreen16x9) pipeFlags |= N64_PIPELINE_FLAG.WIDESCREEN_16_9;
+
+    const slot0 = createDefaultN64RdpSlot0(opts.internalScale, this.width, this.height);
+    slot0.primColor = [0.95, 0.85, 0.35, 1.0];
+    slot0.envColor = [0.22, 0.45, 0.88, 1.0];
+    slot0.fogColor = [0.06, 0.1, 0.18, 1.0];
+    slot0.blendColor = [0, 0, 0, 0.05];
+    // 1-cycle Modulate Tex0 * Shade
+    slot0.combineRegs = [0x00127fff, 0xfffff3f8, 0x00000000, 0x00000000];
+    slot0.viFlags = [
+      this.width,
+      this.height,
+      N64_TEX_FLAG.TEXTURED | N64_TEX_FLAG.BILINEAR | N64_TEX_FLAG.FOG_ENABLE,
+      packN64ViCtrl({
+        aaDivot: opts.viAaDivot,
+        gamma: opts.viGamma,
+        widescreen16x9: opts.widescreen16x9,
+        internalScale: opts.internalScale,
+      }),
+    ];
+
+    const angle = this.frameIndex * 0.03 + (this.n64AnalogX / 32767) * 0.75;
+    const tilt = 0.25 + (this.n64AnalogY / 32767) * 0.45;
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const cosT = Math.cos(tilt);
+    const sinT = Math.sin(tilt);
+
+    const pts: ReadonlyArray<readonly [number, number, number, number, number, number, number, number]> = [
+      [0.0, 0.62, 0.0, 0.95, 0.32, 0.26, 0.5, 0.0],
+      [-0.55, -0.42, 0.45, 0.24, 0.88, 0.42, 0.0, 1.0],
+      [0.55, -0.42, 0.45, 0.28, 0.54, 0.96, 1.0, 1.0],
+    ];
+    const vBytes = new Uint8Array(pts.length * N64_RDP_VERTEX_STRIDE_BYTES);
+    const vf = new Float32Array(vBytes.buffer);
+    for (let i = 0; i < pts.length; i++) {
+      const [lx, ly, lz, r, g, b, u, v] = pts[i]!;
+      const rx = lx * cosA - lz * sinA;
+      const rz0 = lx * sinA + lz * cosA;
+      const ry = ly * cosT - rz0 * sinT;
+      const rz = ly * sinT + rz0 * cosT;
+      const wClip = 2.2 + rz;
+      const o = i * 12;
+      vf[o] = rx * 1.35;
+      vf[o + 1] = ry * 1.35;
+      vf[o + 2] = rz * 0.4;
+      vf[o + 3] = wClip;
+      vf[o + 4] = r;
+      vf[o + 5] = g;
+      vf[o + 6] = b;
+      vf[o + 7] = 1.0;
+      vf[o + 8] = u;
+      vf[o + 9] = v;
+      vf[o + 10] = 0.08; // fog factor
+      vf[o + 11] = 0.5; // prim_lod_frac
+    }
+
+    const indices = new Uint16Array([0, 1, 2]);
+    const texHash = 0x4e36345445583031n; // "N64TEX01"
+
+    cmd.pushBeginPass(0, 3, 0xff16100a, 1.0);
+    cmd.pushBindPipeline(ShaderPipelineId.N64Rdp, pipeFlags);
+    cmd.pushSetViewport(0, 0, this.width, this.height, 0, 1);
+    cmd.pushSetScissor(0, 0, this.width, this.height);
+    cmd.pushUploadTexture(
+      texHash,
+      16,
+      16,
+      0,
+      N64_TEX_FLAG.TEXTURED | N64_TEX_FLAG.BILINEAR,
+      this.ndsTex16x16,
+    );
+    cmd.pushBindTexture(0, texHash);
+    cmd.pushSetUniforms(0, packN64RdpUniformSlot0(slot0));
+
+    if (opts.rdpMode === "webgpu-lle") {
+      // Attach Slot 4 "RDP1" 64-bit RDP command list & Slot 5 4096 B TMEM snapshot
+      const scXh = (this.width * 4) & 0xfff;
+      const scYh = (this.height * 4) & 0xfff;
+      const rdpCmds = [
+        {
+          hi: (N64_RDP_CMD.SET_COLOR_IMAGE << 24) | (2 << 19) | ((this.width - 1) & 0x3ff),
+          lo: 0x00100000,
+        },
+        {
+          hi: (N64_RDP_CMD.SET_SCISSOR << 24),
+          lo: (scXh << 12) | scYh,
+        },
+        {
+          hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | (3 << 20), // Fill cycle mode
+          lo: 0,
+        },
+        {
+          hi: N64_RDP_CMD.SET_FILL_COLOR << 24,
+          lo: 0x08430843, // Dark slate RGBA5551 pair
+        },
+        {
+          hi: (N64_RDP_CMD.FILL_RECTANGLE << 24) | (((this.width - 1) * 4) << 12) | ((this.height - 1) * 4),
+          lo: 0,
+        },
+        {
+          hi: N64_RDP_CMD.SET_FILL_COLOR << 24,
+          lo: 0xf83ff83f, // Accent magenta/gold RGBA5551
+        },
+        {
+          hi: (N64_RDP_CMD.FILL_RECTANGLE << 24) | ((220 * 4) << 12) | (180 * 4),
+          lo: ((100 * 4) << 12) | (60 * 4),
+        },
+        { hi: N64_RDP_CMD.SYNC_FULL << 24, lo: 0 },
+      ];
+      const rdp1Payload = packN64Rdp1Payload(
+        {
+          fbWidth: this.width,
+          fbHeight: this.height,
+          fbOrigin: 0x00100000,
+          fbFormatSize: (0 << 2) | 2, // RGBA16
+          zbOrigin: 0x00200000,
+          flags:
+            (opts.internalScale & N64_RDP1_FLAG.INTERNAL_SCALE_MASK) |
+            N64_RDP1_FLAG.TMEM_DIRTY |
+            N64_RDP1_FLAG.ZBUF_ENABLE,
+        },
+        rdpCmds,
+      );
+      cmd.pushSetUniforms(N64_RDP_LLE_SLOT, rdp1Payload);
+      cmd.pushSetUniforms(N64_RDP_TMEM_SLOT, this.n64TmemSnapshot);
+    }
+
+    cmd.pushUploadVertices(N64_RDP_VERTEX_STRIDE_BYTES, pts.length, vBytes);
+    cmd.pushUploadIndices(GpuIndexFormat.Uint16, indices.length, new Uint8Array(indices.buffer));
     cmd.pushDrawIndexed(GpuPrimitiveTopology.TriangleList, indices.length, 0, 0);
     cmd.pushEndPass();
   }

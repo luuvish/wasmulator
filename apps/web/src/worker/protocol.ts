@@ -21,6 +21,14 @@ import type {
   MsxMachineProfile,
   MsxProfileConfig,
   MsxRegion,
+  N643dScale,
+  N64ControllerPaks,
+  N64PakKind,
+  N64RdpMode,
+  N64Region,
+  N64RspMode,
+  N64RuntimeConfig,
+  N64VideoOptions,
   Nds3dScale,
   NdsRuntimeConfig,
   Pc88BootMode,
@@ -157,6 +165,13 @@ export type MainToWorkerMessage =
   | { type: "set-md-video-options"; options: MdVideoOptions }
   | { type: "set-sms-profile"; profile: SmsProfile }
   | { type: "set-sms-video-options"; options: SmsVideoOptions }
+  | { type: "set-n64-config"; config: N64RuntimeConfig }
+  | { type: "set-n64-region"; region: N64Region }
+  | { type: "set-n64-rsp-mode"; mode: N64RspMode }
+  | { type: "set-n64-rdp-mode"; mode: N64RdpMode }
+  | { type: "set-n64-expansion-pak"; enabled: boolean }
+  | { type: "set-n64-video-options"; options: N64VideoOptions }
+  | { type: "set-n64-controller-pak"; port: number; pak: N64PakKind }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -231,6 +246,7 @@ export type WorkerToMainMessage =
       smsConfig?: SmsRuntimeConfig;
       x68kConfig?: X68kRuntimeConfig;
       x68kCowStats?: X68kCowOverlayStats;
+      n64Config?: N64RuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -265,6 +281,7 @@ export type WorkerToMainMessage =
       nds3dScale?: Nds3dScale;
       psp3dScale?: Psp3dScale;
       psx3dScale?: Psx3dScale;
+      n643dScale?: N643dScale;
       pspUtilityDialog?: PspUtilityDialogRequest;
       pc98CowStats?: Pc98CowStats | null;
       pc98JitStats?: Pc98JitStats | null;
@@ -459,6 +476,29 @@ export type WorkerToMainMessage =
   | {
       type: "sms-video-options-updated";
       options: SmsVideoOptions;
+    }
+  | {
+      type: "n64-config-updated";
+      config: N64RuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "n64-region-updated";
+      region: N64Region;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "n64-video-options-updated";
+      options: N64VideoOptions;
+    }
+  | {
+      type: "n64-controller-pak-updated";
+      port: number;
+      pak: N64PakKind;
+      controllerPaks: N64ControllerPaks;
     }
   | {
       type: "psp-utility-dialog";

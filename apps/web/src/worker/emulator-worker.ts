@@ -20,6 +20,7 @@ import {
   X68K_MEDIA_SLOT,
   type CoreInstance,
   type MovieStats,
+  type N643dScale,
   type Nds3dScale,
   type Psp3dScale,
   type Psx3dScale,
@@ -56,6 +57,11 @@ import {
   resolveRendererCalibration,
 } from "./gb-control.js";
 import { dispatchMdControlMessage, getMdRuntimeConfig } from "./md-control.js";
+import {
+  dispatchN64ControlMessage,
+  getN64RuntimeConfig,
+  recommendedN64RewindStride,
+} from "./n64-control.js";
 import {
   dispatchNdsControlMessage,
   getNdsRuntimeConfig,
@@ -228,11 +234,24 @@ async function initSystem(slug: SystemSlug): Promise<void> {
       activeScale3d = curOpts.resolutionScale;
     }
     pspMpegPrefetcher?.reset();
+  } else if (core.descriptor.slug === "n64") {
+    const curCfg = getN64RuntimeConfig(core);
+    if (curCfg) {
+      activeScale3d = curCfg.videoOptions.internalScale;
+    }
+    pspMpegPrefetcher?.reset();
   } else {
     pspMpegPrefetcher?.reset();
   }
   if (core.handlesNativeRewind) {
     rewindBuffer.clear();
+  } else if (core.descriptor.slug === "n64") {
+    const curCfg = getN64RuntimeConfig(core);
+    rewindBuffer.setStride(
+      curCfg
+        ? recommendedN64RewindStride(curCfg.expansionPak)
+        : core.descriptor.defaultRewindStride,
+    );
   } else {
     rewindBuffer.setStride(core.descriptor.defaultRewindStride);
   }
@@ -264,6 +283,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     smsConfig: getSmsRuntimeConfig(core),
     x68kConfig: getX68kRuntimeConfig(core),
     x68kCowStats: getX68kCowStats(core),
+    n64Config: getN64RuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -963,6 +983,49 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-n64-config":
+    case "set-n64-region":
+    case "set-n64-rsp-mode":
+    case "set-n64-rdp-mode":
+    case "set-n64-expansion-pak":
+    case "set-n64-video-options":
+    case "set-n64-controller-pak": {
+      if (msg.type === "set-n64-video-options") {
+        activeScale3d = (Math.max(1, Math.min(4, msg.options.internalScale | 0)) as N643dScale);
+      } else if (msg.type === "set-n64-config") {
+        activeScale3d = (Math.max(
+          1,
+          Math.min(4, msg.config.videoOptions.internalScale | 0),
+        ) as N643dScale);
+      }
+      if (!core) return;
+      const result = dispatchN64ControlMessage(core, msg);
+      if (result.scale3d !== undefined) {
+        activeScale3d = result.scale3d;
+      }
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
     case "set-x68k-profile":
     case "set-x68k-ram-mb":
     case "set-x68k-video-options":
@@ -1167,6 +1230,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           nds3dScale: presented.nds3dScale,
           psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
           psx3dScale: core.descriptor.slug === "psx" ? (activeScale3d as Psx3dScale) : undefined,
+          n643dScale: core.descriptor.slug === "n64" ? (activeScale3d as N643dScale) : undefined,
           pspUtilityDialog,
           pc98CowStats,
           pc98JitStats,
@@ -1234,6 +1298,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           nds3dScale: presented.nds3dScale,
           psp3dScale: core.descriptor.slug === "psp" ? (activeScale3d as Psp3dScale) : undefined,
           psx3dScale: core.descriptor.slug === "psx" ? (activeScale3d as Psx3dScale) : undefined,
+          n643dScale: core.descriptor.slug === "n64" ? (activeScale3d as N643dScale) : undefined,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
       );
@@ -1248,6 +1313,11 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         const cur = core.getPsxVideoOptions();
         if (cur.resolutionScale !== activeScale3d) {
           core.setPsxVideoOptions({ ...cur, resolutionScale: activeScale3d as Psx3dScale });
+        }
+      } else if (core?.descriptor.slug === "n64" && core.getN64Config && core.setN64VideoOptions) {
+        const cur = core.getN64Config().videoOptions;
+        if (cur.internalScale !== activeScale3d) {
+          core.setN64VideoOptions({ ...cur, internalScale: activeScale3d as N643dScale });
         }
       }
       const effectiveCalibration = resolveRendererCalibration(
