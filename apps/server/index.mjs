@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Platform-aware native addon loader and ergonomic JS wrapper for @wasmulator/bridge.
+// Platform-aware native addon loader and ergonomic JS wrapper for @wasmulator/server.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -12,7 +12,7 @@ const PKG_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(PKG_DIR, "..", "..");
 const requireFromPkg = createRequire(import.meta.url);
 
-export const DEFAULT_BRIDGE_PORT = 17890;
+export const DEFAULT_SERVER_PORT = 17890;
 export const DEFAULT_REWIND_CAP_MB = 256;
 export const MIN_REWIND_CAP_MB = 64;
 export const MAX_REWIND_CAP_MB = 512;
@@ -29,45 +29,45 @@ export function currentPlatformTarget() {
   if (platform === "darwin" && arch === "arm64") {
     return {
       target: "darwin-arm64",
-      pkgName: "@wasmulator/bridge-darwin-arm64",
-      binaryName: "wasmulator-bridge.darwin-arm64.node",
-      cargoLibName: "libwasmulator_napi_bridge.dylib",
+      pkgName: "@wasmulator/server-darwin-arm64",
+      binaryName: "wasmulator-server.darwin-arm64.node",
+      cargoLibName: "libwasmulator_server_napi.dylib",
     };
   }
   if (platform === "darwin" && arch === "x64") {
     return {
       target: "darwin-x64",
-      pkgName: "@wasmulator/bridge-darwin-x64",
-      binaryName: "wasmulator-bridge.darwin-x64.node",
-      cargoLibName: "libwasmulator_napi_bridge.dylib",
+      pkgName: "@wasmulator/server-darwin-x64",
+      binaryName: "wasmulator-server.darwin-x64.node",
+      cargoLibName: "libwasmulator_server_napi.dylib",
     };
   }
   if (platform === "linux" && arch === "x64") {
     return {
       target: "linux-x64-gnu",
-      pkgName: "@wasmulator/bridge-linux-x64-gnu",
-      binaryName: "wasmulator-bridge.linux-x64-gnu.node",
-      cargoLibName: "libwasmulator_napi_bridge.so",
+      pkgName: "@wasmulator/server-linux-x64-gnu",
+      binaryName: "wasmulator-server.linux-x64-gnu.node",
+      cargoLibName: "libwasmulator_server_napi.so",
     };
   }
   if (platform === "linux" && arch === "arm64") {
     return {
       target: "linux-arm64-gnu",
-      pkgName: "@wasmulator/bridge-linux-arm64-gnu",
-      binaryName: "wasmulator-bridge.linux-arm64-gnu.node",
-      cargoLibName: "libwasmulator_napi_bridge.so",
+      pkgName: "@wasmulator/server-linux-arm64-gnu",
+      binaryName: "wasmulator-server.linux-arm64-gnu.node",
+      cargoLibName: "libwasmulator_server_napi.so",
     };
   }
   if (platform === "win32" && arch === "x64") {
     return {
       target: "win32-x64-msvc",
-      pkgName: "@wasmulator/bridge-win32-x64-msvc",
-      binaryName: "wasmulator-bridge.win32-x64-msvc.node",
-      cargoLibName: "wasmulator_napi_bridge.dll",
+      pkgName: "@wasmulator/server-win32-x64-msvc",
+      binaryName: "wasmulator-server.win32-x64-msvc.node",
+      cargoLibName: "wasmulator_server_napi.dll",
     };
   }
   throw new Error(
-    `Unsupported platform/arch for @wasmulator/bridge: ${platform}-${arch}`,
+    `Unsupported platform/arch for @wasmulator/server: ${platform}-${arch}`,
   );
 }
 
@@ -93,13 +93,13 @@ function resolveMaybeRelative(rawPath) {
 }
 
 /**
- * Resolves the filesystem path to the `wasmulator-napi-bridge` native addon binary.
+ * Resolves the filesystem path to the `wasmulator-server-napi` native addon binary.
  *
  * Resolution order:
- * 1. `process.env.WASMULATOR_BRIDGE_NATIVE_PATH` override (local dev / CI builds).
+ * 1. `process.env.WASMULATOR_SERVER_NATIVE_PATH` override (local dev / CI builds).
  * 2. Local repo Cargo build output (`$CARGO_TARGET_DIR` or `../../target/{release,debug}`)
  *    or local unpacked `npm/<target>/*.node` file.
- * 3. Published npm optionalDependency (`@wasmulator/bridge-<target>`).
+ * 3. Published npm optionalDependency (`@wasmulator/server-<target>`).
  *
  * @returns {string}
  */
@@ -107,14 +107,14 @@ export function resolveNativeAddonPath() {
   const searched = [];
 
   // 1. Explicit environment override (dev / CI without committing .node binaries).
-  const envOverride = process.env.WASMULATOR_BRIDGE_NATIVE_PATH?.trim();
+  const envOverride = process.env.WASMULATOR_SERVER_NATIVE_PATH?.trim();
   if (envOverride) {
     const resolved = resolveMaybeRelative(envOverride);
     if (fs.existsSync(resolved)) {
       return resolved;
     }
     throw new Error(
-      `WASMULATOR_BRIDGE_NATIVE_PATH points to a missing file: ${resolved}`,
+      `WASMULATOR_SERVER_NATIVE_PATH points to a missing file: ${resolved}`,
     );
   }
 
@@ -137,7 +137,7 @@ export function resolveNativeAddonPath() {
     }
   }
 
-  // Local unpacked platform directory inside apps/bridge-node/npm/<target>/.
+  // Local unpacked platform directory inside apps/server/npm/<target>/.
   const localNpmCandidates = [
     path.join(PKG_DIR, "npm", info.target, info.binaryName),
     path.join(PKG_DIR, "npm", info.target, "index.node"),
@@ -149,7 +149,7 @@ export function resolveNativeAddonPath() {
     }
   }
 
-  // 3. Published optionalDependency package (`npx @wasmulator/bridge`).
+  // 3. Published optionalDependency package (`npx @wasmulator/server`).
   try {
     return requireFromPkg.resolve(info.pkgName);
   } catch {
@@ -157,9 +157,9 @@ export function resolveNativeAddonPath() {
   }
 
   throw new Error(
-    `Unable to locate native addon for @wasmulator/bridge (${info.target}). ` +
+    `Unable to locate native addon for @wasmulator/server (${info.target}). ` +
       `Searched: ${searched.join(", ")}. ` +
-      `Build locally with 'cargo build -p wasmulator-napi-bridge --release' or set WASMULATOR_BRIDGE_NATIVE_PATH.`,
+      `Build locally with 'cargo build -p wasmulator-server-napi --release' or set WASMULATOR_SERVER_NATIVE_PATH.`,
   );
 }
 
@@ -186,7 +186,7 @@ function loadAddonFromPath(addonPath) {
       .slice(0, 16);
     const tmpPath = path.join(
       os.tmpdir(),
-      `wasmulator-bridge-${process.pid}-${hash}.node`,
+      `wasmulator-server-${process.pid}-${hash}.node`,
     );
     fs.copyFileSync(addonPath, tmpPath);
     process.once("exit", () => {
@@ -221,7 +221,7 @@ function loadNativeAddon() {
 }
 
 /**
- * Returns the `BridgeProtocol` wire version (`1`).
+ * Returns the `LocalServerProtocol` wire version (`1`).
  * @returns {number}
  */
 export function protocolVersion() {
@@ -229,7 +229,7 @@ export function protocolVersion() {
 }
 
 /**
- * Returns the canonical list of system slugs compiled into the native bridge.
+ * Returns the canonical list of system slugs compiled into the native server.
  * @returns {string[]}
  */
 export function availableSystems() {
@@ -237,19 +237,23 @@ export function availableSystems() {
 }
 
 /**
- * Starts the Local Native Bridge server in-process via `napi-rs` and returns a live handle.
- * @param {import("./index.d.ts").BridgeOptions} [options]
- * @returns {import("./index.d.ts").NativeBridgeHandle}
+ * Starts the Local Native Server in-process via `napi-rs` and returns a live handle.
+ * @param {import("./index.d.ts").ServerOptions} [options]
+ * @returns {import("./index.d.ts").NativeServerHandle}
  */
-export function startBridge(options) {
-  return loadNativeAddon().startBridge(options);
+export function startServer(options) {
+  const addon = loadNativeAddon();
+  if (typeof addon.startServer === "function") {
+    return addon.startServer(options);
+  }
+  return addon.NativeServerHandle.start(options);
 }
 
 /**
- * Factory facade exposing `NativeBridgeHandle.start(options)` lazily.
+ * Factory facade exposing `NativeServerHandle.start(options)` lazily.
  */
-export const NativeBridgeHandle = {
+export const NativeServerHandle = {
   start(options) {
-    return loadNativeAddon().NativeBridgeHandle.start(options);
+    return loadNativeAddon().NativeServerHandle.start(options);
   },
 };

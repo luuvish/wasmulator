@@ -1,35 +1,35 @@
-# `@wasmulator/bridge`
+# `@wasmulator/server`
 
-Node.js `napi-rs` **Local Native Bridge** host for **wasmulator** — letting `apps/web` run all compiled emulation cores natively on 64-bit host hardware with **zero Rust toolchain required** and **zero runtime npm dependencies**.
+Node.js `napi-rs` **Local Native Server** host for **wasmulator** — letting `apps/web` run all compiled emulation cores natively on 64-bit host hardware with **zero Rust toolchain required** and **zero runtime npm dependencies**.
 
-- **Shared Rust Engine (`crates/bridge-core`)**: Speaks the exact same `BridgeProtocol v1` binary wire protocol as the pure-Rust `wasmulator bridge` CLI binary.
-- **Unified Host GPU (`wgpu`)**: Renders every system natively via Metal (macOS), Vulkan (Linux/Windows), or DirectX 12 (Windows), with automatic deterministic software fallback on headless machines.
-- **Cranelift 64-bit Native JIT (`crates/runtime-native-jit`)**: Lowers hot guest IR blocks to native `aarch64` / `x86_64` machine code with 100% bit-exact Stage 1 IR parity (disableable via `--no-native-jit`).
+- **Shared Rust Host Stack (`crates/host/{engine,renderer-wgpu,server,server-napi}`)**: Speaks the exact same `LocalServerProtocol v1` binary wire protocol as the pure-Rust `wasmulator serve` CLI subcommand.
+- **Unified Host GPU (`crates/host/renderer-wgpu`)**: Renders every system natively via Metal (macOS), Vulkan (Linux/Windows), or DirectX 12 (Windows), with automatic deterministic software fallback on headless machines.
+- **Cranelift 64-bit Native JIT (`crates/core/jit-native`)**: Lowers hot guest IR blocks to native `aarch64` / `x86_64` machine code with 100% bit-exact Stage 1 IR parity (disableable via `--no-native-jit`).
 - **Prebuilt Platform Addons**: Ships optional platform packages (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`) for Node.js `>= 18.0.0`.
 
-See [`docs/architecture/06-local-native-bridge.md`](../../docs/architecture/06-local-native-bridge.md) for the complete wire protocol, rendering, and dual-host architecture specification.
+See [`docs/architecture/06-local-native-server.md`](../../docs/architecture/06-local-native-server.md) for the complete wire protocol, rendering, and dual-host architecture specification.
 
 ---
 
 ## CLI Quickstart
 
-Launch the bridge immediately with `npx` (no Rust compiler needed):
+Launch the local server immediately with `npx` (no Rust compiler needed):
 
 ```bash
 # Default strict loopback (127.0.0.1:17890) with jailed local directories
-npx @wasmulator/bridge \
+npx @wasmulator/server \
   --roms-dir ~/roms \
   --saves-dir ~/saves \
   --firmware-dir ~/firmware
 
 # Safari / strict mixed-content browsers: serve apps/web locally on http://localhost:<port>
 # with COOP/COEP headers alongside the same-origin WebSocket endpoint
-npx @wasmulator/bridge --serve-web --roms-dir ~/roms --saves-dir ~/saves
+npx @wasmulator/server --serve-web --roms-dir ~/roms --saves-dir ~/saves
 ```
 
 ### CLI Options
 
-All flags match `wasmulator bridge` identically:
+All flags match `wasmulator serve` identically:
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ All flags match `wasmulator bridge` identically:
 
 ## Security Model
 
-`@wasmulator/bridge` enforces defense-in-depth defaults out of the box:
+`@wasmulator/server` enforces defense-in-depth defaults out of the box:
 
 1. **Loopback-Only Binding (`127.0.0.1`)**: Refuses external network interfaces unless `--allow-lan` is explicitly passed.
 2. **128-Bit Single-Use Pairing Token**: Each launch generates a cryptographically random 128-bit base64url pairing token verified in constant time during `Hello` → `AuthOk` and immediately invalidated upon pairing (rotated on disconnect or `resetPairingToken()`).
@@ -68,14 +68,14 @@ import {
   availableSystems,
   protocolVersion,
   resolveNativeAddonPath,
-  startBridge,
-} from "@wasmulator/bridge";
+  startServer,
+} from "@wasmulator/server";
 
-console.log("BridgeProtocol:", protocolVersion());
+console.log("LocalServerProtocol:", protocolVersion());
 console.log("Systems:", availableSystems());
 console.log("Native addon:", resolveNativeAddonPath());
 
-const bridge = startBridge({
+const server = startServer({
   port: 0, // ephemeral loopback port
   romsDir: "./roms",
   savesDir: "./saves",
@@ -83,43 +83,43 @@ const bridge = startBridge({
   preferCranelift: true,
 });
 
-console.log("WebSocket:", bridge.wsUrl());
-console.log("Pairing URL:", bridge.pairingUrl());
-console.log("Status:", JSON.parse(bridge.statusJson()));
+console.log("WebSocket:", server.wsUrl());
+console.log("Pairing URL:", server.pairingUrl());
+console.log("Status:", JSON.parse(server.statusJson()));
 
 // Clean shutdown
-bridge.stop();
+server.stop();
 ```
 
 ### Addon Resolution (`resolveNativeAddonPath`)
 
-1. `WASMULATOR_BRIDGE_NATIVE_PATH` environment variable override (useful in local dev and CI).
-2. Local Cargo build output (`$CARGO_TARGET_DIR/{release,debug}` or workspace `target/{release,debug}`) or unpacked `apps/bridge-node/npm/<target>/*.node`.
-3. Installed optional platform package (`@wasmulator/bridge-<target>`).
+1. `WASMULATOR_SERVER_NATIVE_PATH` environment variable override (useful in local dev and CI).
+2. Local Cargo build output (`$CARGO_TARGET_DIR/{release,debug}` or workspace `target/{release,debug}`) or unpacked `apps/server/npm/<target>/*.node`.
+3. Installed optional platform package (`@wasmulator/server-<target>`).
 
 ---
 
 ## Local Development & Dual-Host Conformance Testing
 
-No `.node` binaries are committed to Git. To build the native addon locally and run the zero-dependency conformance suite against `@wasmulator/bridge`:
+No `.node` binaries are committed to Git. To build the native addon locally and run the zero-dependency conformance suite against `@wasmulator/server`:
 
 ```bash
 # 1. Build the Rust napi-rs addon
-cargo build --release -p wasmulator-napi-bridge
+cargo build --release -p wasmulator-server-napi
 
-# 2. Run Node Bridge BridgeProtocol v1 conformance tests
-npm --prefix apps/bridge-node test
+# 2. Run Node Server LocalServerProtocol v1 conformance tests
+npm --prefix apps/server test
 ```
 
-To run the full **Dual-Host Conformance Suite** (verifying byte-for-byte wire, security, media, and emulation parity between `@wasmulator/bridge` and the pure-Rust `wasmulator bridge` CLI):
+To run the full **Dual-Host Conformance Suite** (verifying byte-for-byte wire, security, media, and emulation parity between `@wasmulator/server` and the pure-Rust `wasmulator serve` CLI):
 
 ```bash
 # Build both hosts in release mode
-cargo build --release -p wasmulator-napi-bridge -p wasmulator-cli
+cargo build --release -p wasmulator-server-napi -p wasmulator-cli
 
 # Run dual-host conformance (tests napi-node and rust-cli side by side)
 WASMULATOR_RUST_CLI_BIN="$(pwd)/target/release/wasmulator" \
-  npm --prefix apps/bridge-node test
+  npm --prefix apps/server test
 ```
 
 ---

@@ -1,0 +1,22 @@
+{
+  "name": "@wasmulator/server-linux-x64-gnu",
+  "version": "0.1.0",
+  "description": "Prebuilt linux-x64-gnu napi-rs native addon for @wasmulator/server",
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "main": "wasmulator-server.linux-x64-gnu.node",
+  "files": [
+    "wasmulator-server.linux-x64-gnu.node"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

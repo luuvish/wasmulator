@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
-// CLI entry point for `@wasmulator/bridge` (`npx @wasmulator/bridge`).
+// CLI entry point for `@wasmulator/server` (`npx @wasmulator/server`).
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
-  DEFAULT_BRIDGE_PORT,
   DEFAULT_REWIND_CAP_MB,
+  DEFAULT_SERVER_PORT,
   MAX_REWIND_CAP_MB,
   MIN_REWIND_CAP_MB,
   protocolVersion,
-  startBridge,
+  startServer,
 } from "../index.mjs";
 
 const BIN_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -46,14 +46,14 @@ function defaultServeWebDir() {
 }
 
 function printHelp() {
-  const text = `wasmulator-bridge v${readPackageVersion()} (@wasmulator/bridge — napi-rs Local Native Bridge)
+  const text = `wasmulator-server v${readPackageVersion()} (@wasmulator/server — napi-rs Local Native Server)
 
 Usage:
-  wasmulator-bridge [options]
-  npx @wasmulator/bridge [options]
+  wasmulator-server [options]
+  npx @wasmulator/server [options]
 
 Options:
-  --port <u16>              TCP port to bind (default: ${DEFAULT_BRIDGE_PORT}; 0 = ephemeral)
+  --port <u16>              TCP port to bind (default: ${DEFAULT_SERVER_PORT}; 0 = ephemeral)
   --roms-dir <dir>          Jailed local ROM/disc library directory (0-copy host I/O)
   --saves-dir <dir>         Jailed local persistent saves & SaveState directory
   --firmware-dir <dir>      Jailed local BYO firmware/BIOS directory
@@ -71,12 +71,12 @@ Options:
 }
 
 /**
- * Parses CLI flags identically to `wasmulator bridge`.
+ * Parses CLI flags identically to `wasmulator serve`.
  * @param {string[]} argv
  */
-export function parseBridgeCliArgs(argv) {
+export function parseServerCliArgs(argv) {
   const opts = {
-    port: DEFAULT_BRIDGE_PORT,
+    port: DEFAULT_SERVER_PORT,
     allowLan: false,
     romsDir: undefined,
     savesDir: undefined,
@@ -206,7 +206,7 @@ export function parseBridgeCliArgs(argv) {
 function main() {
   let cli;
   try {
-    cli = parseBridgeCliArgs(process.argv.slice(2));
+    cli = parseServerCliArgs(process.argv.slice(2));
   } catch (err) {
     process.stderr.write(
       `error: ${err instanceof Error ? err.message : String(err)}\n`,
@@ -220,35 +220,35 @@ function main() {
   }
 
   if (cli.version) {
-    process.stdout.write(`wasmulator-bridge ${readPackageVersion()}\n`);
+    process.stdout.write(`wasmulator-server ${readPackageVersion()}\n`);
     process.exit(0);
   }
 
   if (cli.allowLan) {
     process.stderr.write(
-      "[SECURITY WARNING] --allow-lan enabled: binding 0.0.0.0 exposes the Local Native Bridge to your local network.\n" +
+      "[SECURITY WARNING] --allow-lan enabled: binding 0.0.0.0 exposes the Local Native Server to your local network.\n" +
         "[SECURITY WARNING] Only use --allow-lan on trusted networks and protect your one-time pairing token.\n",
     );
   }
 
-  const bridgeOptions = {
+  const serverOptions = {
     port: cli.port,
     allowLan: cli.allowLan,
     rewindCapMb: cli.rewindCapMb,
     allowOrigins: cli.allowOrigins,
   };
-  if (cli.romsDir !== undefined) bridgeOptions.romsDir = cli.romsDir;
-  if (cli.savesDir !== undefined) bridgeOptions.savesDir = cli.savesDir;
-  if (cli.firmwareDir !== undefined) bridgeOptions.firmwareDir = cli.firmwareDir;
-  if (cli.serveWebDir !== undefined) bridgeOptions.serveWebDir = cli.serveWebDir;
-  if (cli.preferCranelift !== undefined) bridgeOptions.preferCranelift = cli.preferCranelift;
+  if (cli.romsDir !== undefined) serverOptions.romsDir = cli.romsDir;
+  if (cli.savesDir !== undefined) serverOptions.savesDir = cli.savesDir;
+  if (cli.firmwareDir !== undefined) serverOptions.firmwareDir = cli.firmwareDir;
+  if (cli.serveWebDir !== undefined) serverOptions.serveWebDir = cli.serveWebDir;
+  if (cli.preferCranelift !== undefined) serverOptions.preferCranelift = cli.preferCranelift;
 
   let handle;
   try {
-    handle = startBridge(bridgeOptions);
+    handle = startServer(serverOptions);
   } catch (err) {
     process.stderr.write(
-      `failed to start @wasmulator/bridge: ${err instanceof Error ? err.message : String(err)}\n`,
+      `failed to start @wasmulator/server: ${err instanceof Error ? err.message : String(err)}\n`,
     );
     process.exit(1);
   }
@@ -276,16 +276,21 @@ function main() {
     if (webUrl) {
       readyPayload.webUrl = webUrl;
     }
+    readyPayload.rewindCapMb = cli.rewindCapMb;
+    readyPayload.allowLan = status.allow_lan;
+    readyPayload.serveWeb = status.serve_web;
+    readyPayload.protocolVersion = protocolVersion();
     process.stdout.write(`${JSON.stringify(readyPayload)}\n`);
   } else {
     process.stdout.write(
-      `wasmulator Local Native Bridge (@wasmulator/bridge v${readPackageVersion()}, BridgeProtocol v${protocolVersion()})\n` +
+      `wasmulator Local Native Server (@wasmulator/server v${readPackageVersion()}, LocalServerProtocol v${protocolVersion()})\n` +
         `  Host:        ${status.host_kind}\n` +
         `  Listen:      ${addr}${cli.allowLan ? " (LAN ENABLED)" : " (loopback-only)"}\n` +
         `  WebSocket:   ${wsUrl}\n` +
         (webUrl ? `  Web SPA:     ${webUrl}\n` : "") +
         `  GPU Backend: ${status.gpu_backend}\n` +
         `  JIT Backend: ${status.jit_backend}\n` +
+        `  Rewind Cap:  ${cli.rewindCapMb} MiB\n` +
         `  Token:       ${token}\n` +
         `  Pairing URL: ${pairingUrl}\n` +
         `Press Ctrl-C to stop.\n`,
@@ -306,7 +311,7 @@ function main() {
       // Ignore shutdown error during signal handling.
     }
     if (!cli.printReadyJson) {
-      process.stderr.write(`\nReceived ${signal}; bridge stopped.\n`);
+      process.stderr.write(`\nReceived ${signal}; server stopped.\n`);
     }
     process.exit(0);
   };

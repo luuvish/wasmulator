@@ -1,0 +1,19 @@
+{
+  "name": "@wasmulator/server-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt darwin-arm64 napi-rs native addon for @wasmulator/server",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "wasmulator-server.darwin-arm64.node",
+  "files": [
+    "wasmulator-server.darwin-arm64.node"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

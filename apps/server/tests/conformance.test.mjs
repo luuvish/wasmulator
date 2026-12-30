@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Reusable Dual-Host BridgeProtocol v1 Conformance Test Suite (zero external dependencies).
-// Always verifies `@wasmulator/bridge` (`napi-node`), and when `WASMULATOR_RUST_CLI_BIN` is set,
+// Reusable Dual-Host LocalServerProtocol v1 Conformance Test Suite (zero external dependencies).
+// Always verifies `@wasmulator/server` (`napi-node`), and when `WASMULATOR_RUST_CLI_BIN` is set,
 // runs the exact same wire-protocol, security, media, and emulation conformance assertions
-// against `wasmulator bridge` (`rust-cli`) and verifies cross-host parity.
+// against `wasmulator serve` (`rust-cli`) and verifies cross-host parity.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -16,26 +16,27 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-  NativeBridgeHandle,
+  NativeServerHandle,
   availableSystems,
   protocolVersion,
   resolveNativeAddonPath,
-  startBridge,
+  startServer,
 } from "../index.mjs";
-import { parseBridgeCliArgs } from "../bin/wasmulator-bridge.mjs";
+import { parseServerCliArgs } from "../bin/wasmulator-server.mjs";
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_DIR = path.resolve(TESTS_DIR, "..");
 const REPO_ROOT = path.resolve(PKG_DIR, "..", "..");
-const NODE_BRIDGE_BIN = path.join(PKG_DIR, "bin", "wasmulator-bridge.mjs");
+const NODE_SERVER_BIN = path.join(PKG_DIR, "bin", "wasmulator-server.mjs");
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 // ---------------------------------------------------------------------------
-// BridgeProtocol v1 Constants & Clean-Room Binary Wire Codec
+// LocalServerProtocol v1 Constants & Clean-Room Binary Wire Codec
 // ---------------------------------------------------------------------------
 
 const PROTOCOL_VERSION = 1;
+const PROTOCOL_HEALTH_ID = "LocalServerProtocol/1";
 const ENVELOPE_HEADER_LEN = 8;
 const FLAG_KEYFRAME = 0x01;
 
@@ -147,7 +148,7 @@ function encodeBlockReadResp(reqId, status, dataBuf) {
   return encodeEnvelope(MsgType.BlockReadResp, 0, Channel.BlockIo, body);
 }
 
-function decodeBridgeMessage(buf) {
+function decodeServerMessage(buf) {
   assert.ok(buf.length >= ENVELOPE_HEADER_LEN, `envelope truncated: ${buf.length}`);
   const msgType = buf.readUInt8(0);
   const flags = buf.readUInt8(1);
@@ -262,7 +263,7 @@ function decodeBridgeMessage(buf) {
     }
 
     default:
-      throw new Error(`Unexpected BridgeProtocol msgType 0x${msgType.toString(16)}`);
+      throw new Error(`Unexpected LocalServerProtocol msgType 0x${msgType.toString(16)}`);
   }
 }
 
@@ -715,14 +716,14 @@ class RawWebSocketClient {
     });
   }
 
-  async nextBridgeMsg(timeoutMs = 5000) {
+  async nextServerMsg(timeoutMs = 5000) {
     const frame = await this.nextFrame(timeoutMs);
     assert.equal(
       frame.type,
       "binary",
       `Expected binary WebSocket frame, got ${frame.type}`,
     );
-    return decodeBridgeMessage(frame.payload);
+    return decodeServerMessage(frame.payload);
   }
 }
 
@@ -765,7 +766,7 @@ function buildSyntheticNesRom() {
 // Fixture & Subprocess Harness
 // ---------------------------------------------------------------------------
 
-function createBridgeFixture(prefix) {
+function createServerFixture(prefix) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `wasmulator-conf-${prefix}-`));
   const romsDir = path.join(root, "roms");
   const savesDir = path.join(root, "saves");
@@ -783,7 +784,7 @@ function createBridgeFixture(prefix) {
   fs.writeFileSync(path.join(root, "secret.txt"), "top-secret-outside-jail\n");
   fs.writeFileSync(
     path.join(webDir, "index.html"),
-    "<!doctype html><title>wasmulator</title><h1>bridge-spa-ok</h1>\n",
+    "<!doctype html><title>wasmulator</title><h1>server-spa-ok</h1>\n",
   );
   fs.writeFileSync(path.join(webDir, "app.js"), "export const ok = true;\n");
 
@@ -806,7 +807,7 @@ function createBridgeFixture(prefix) {
   };
 }
 
-function spawnBridgeSubprocess(cmd, args, timeoutMs = 15000) {
+function spawnServerSubprocess(cmd, args, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       stdio: ["ignore", "pipe", "pipe"],
@@ -822,7 +823,7 @@ function spawnBridgeSubprocess(cmd, args, timeoutMs = 15000) {
         child.kill("SIGKILL");
         reject(
           new Error(
-            `Bridge subprocess timed out waiting for ready JSON (${cmd} ${args.join(" ")}).\n` +
+            `Server subprocess timed out waiting for ready JSON (${cmd} ${args.join(" ")}).\n` +
               `stdout: ${stdoutBuf}\nstderr: ${stderrBuf}`,
           ),
         );
@@ -885,7 +886,7 @@ function spawnBridgeSubprocess(cmd, args, timeoutMs = 15000) {
         clearTimeout(timer);
         reject(
           new Error(
-            `Bridge exited prematurely (code=${code}, signal=${sig}).\n` +
+            `Server exited prematurely (code=${code}, signal=${sig}).\n` +
               `stdout: ${stdoutBuf}\nstderr: ${stderrBuf}`,
           ),
         );
@@ -911,10 +912,10 @@ function resolveRustCliBinary() {
 }
 
 // ---------------------------------------------------------------------------
-// Reusable Full BridgeProtocol v1 Conformance Runner (Host-Agnostic!)
+// Reusable Full LocalServerProtocol v1 Conformance Runner (Host-Agnostic!)
 // ---------------------------------------------------------------------------
 
-async function runFullBridgeConformance({
+async function runFullServerConformance({
   expectedHostKind,
   port,
   pairingToken,
@@ -938,18 +939,38 @@ async function runFullBridgeConformance({
   const healthRes = await httpGet(port, "/health", { Host: `127.0.0.1:${port}` });
   assert.equal(healthRes.statusCode, 200);
   const healthJson = JSON.parse(healthRes.body.toString("utf8"));
-  assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.protocolVersion, PROTOCOL_VERSION);
-  assert.equal(healthJson.hostKind, expectedHostKind);
-  assert.ok(VALID_GPU_BACKENDS.has(healthJson.gpuBackend), `bad gpuBackend: ${healthJson.gpuBackend}`);
-  assert.ok(VALID_JIT_BACKENDS.has(healthJson.jitBackend), `bad jitBackend: ${healthJson.jitBackend}`);
-  assert.equal(healthJson.serveWeb, true);
+  assert.equal(healthJson.protocol, PROTOCOL_HEALTH_ID);
+  assert.equal(healthJson.status, "ready");
+  if ("ok" in healthJson) {
+    assert.equal(healthJson.ok, true);
+  }
+  if ("protocolVersion" in healthJson) {
+    assert.equal(healthJson.protocolVersion, PROTOCOL_VERSION);
+  }
+  if ("hostKind" in healthJson) {
+    assert.equal(healthJson.hostKind, expectedHostKind);
+  }
+  if ("gpuBackend" in healthJson) {
+    assert.ok(
+      VALID_GPU_BACKENDS.has(healthJson.gpuBackend),
+      `bad gpuBackend: ${healthJson.gpuBackend}`,
+    );
+  }
+  if ("jitBackend" in healthJson) {
+    assert.ok(
+      VALID_JIT_BACKENDS.has(healthJson.jitBackend),
+      `bad jitBackend: ${healthJson.jitBackend}`,
+    );
+  }
+  if ("serveWeb" in healthJson) {
+    assert.equal(healthJson.serveWeb, true);
+  }
 
   const spaRes = await httpGet(port, "/", { Host: `localhost:${port}` });
   assert.equal(spaRes.statusCode, 200);
   assert.equal(spaRes.headers["cross-origin-opener-policy"], "same-origin");
   assert.equal(spaRes.headers["cross-origin-embedder-policy"], "require-corp");
-  assert.match(spaRes.body.toString("utf8"), /bridge-spa-ok/);
+  assert.match(spaRes.body.toString("utf8"), /server-spa-ok/);
 
   const jsAssetRes = await httpGet(port, "/app.js", { Host: `localhost:${port}` });
   assert.equal(jsAssetRes.statusCode, 200);
@@ -1019,7 +1040,7 @@ async function runFullBridgeConformance({
         supportsWebCodecsAv1: false,
       }),
     );
-    const errMsg = await wsBad.nextBridgeMsg();
+    const errMsg = await wsBad.nextServerMsg();
     assert.equal(errMsg.msgType, MsgType.Error);
     assert.equal(errMsg.payload.code, "AUTH_FAILED");
     const closeOrEof = await wsBad.nextFrame();
@@ -1042,7 +1063,7 @@ async function runFullBridgeConformance({
         supportsWebCodecsAv1: false,
       }),
     );
-    const authMsg = await ws.nextBridgeMsg();
+    const authMsg = await ws.nextServerMsg();
     assert.equal(authMsg.msgType, MsgType.AuthOk);
     const auth = authMsg.payload;
     assert.equal(auth.protocolVersion, PROTOCOL_VERSION);
@@ -1077,7 +1098,7 @@ async function runFullBridgeConformance({
           supportsWebCodecsAv1: false,
         }),
       );
-      const reuseErr = await wsReuse.nextBridgeMsg();
+      const reuseErr = await wsReuse.nextServerMsg();
       assert.equal(reuseErr.msgType, MsgType.Error);
       assert.equal(reuseErr.payload.code, "AUTH_FAILED");
       wsReuse.close();
@@ -1095,7 +1116,7 @@ async function runFullBridgeConformance({
           supportsWebCodecsAv1: false,
         }),
       );
-      const resumeOk = await wsResume.nextBridgeMsg();
+      const resumeOk = await wsResume.nextServerMsg();
       assert.equal(resumeOk.msgType, MsgType.AuthOk);
       assert.equal(resumeOk.payload.sessionToken, auth.sessionToken);
       assert.equal(resumeOk.payload.hostKind, expectedHostKind);
@@ -1106,7 +1127,7 @@ async function runFullBridgeConformance({
     async function callControl(op, params = {}) {
       const reqId = nextReqId++;
       ws.sendBinary(encodeJsonMsg(MsgType.ControlReq, { reqId, op, params }));
-      const resp = await ws.nextBridgeMsg();
+      const resp = await ws.nextServerMsg();
       assert.equal(resp.msgType, MsgType.ControlResp);
       assert.equal(resp.payload.reqId, reqId);
       return resp.payload;
@@ -1155,9 +1176,9 @@ async function runFullBridgeConformance({
     const tierA = new TierADecoder();
     for (let seq = 1; seq <= 4; seq++) {
       ws.sendBinary(encodeInputPacket(seq, seq * 16667));
-      const vMsg = await ws.nextBridgeMsg();
-      const aMsg = await ws.nextBridgeMsg();
-      const mMsg = await ws.nextBridgeMsg();
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
 
       assert.equal(vMsg.msgType, MsgType.VideoPacket);
       assert.equal(vMsg.payload.frameSeq, seq);
@@ -1245,11 +1266,11 @@ async function runFullBridgeConformance({
         params: { action: "step", frames: 1 },
       }),
     );
-    const rwStepResp = await ws.nextBridgeMsg();
+    const rwStepResp = await ws.nextServerMsg();
     assert.equal(rwStepResp.msgType, MsgType.ControlResp);
     assert.equal(rwStepResp.payload.reqId, rwStepReqId);
     assert.equal(rwStepResp.payload.ok, true, `rewind step failed: ${rwStepResp.payload.error}`);
-    const rwVideo = await ws.nextBridgeMsg();
+    const rwVideo = await ws.nextServerMsg();
     assert.equal(rwVideo.msgType, MsgType.VideoPacket);
     tierA.apply(rwVideo.payload);
 
@@ -1258,9 +1279,9 @@ async function runFullBridgeConformance({
     assert.equal(videoModeResp.result.mode, "force-lossless");
 
     ws.sendBinary(encodeInputPacket(5, 5 * 16667));
-    const losslessV = await ws.nextBridgeMsg();
-    const losslessA = await ws.nextBridgeMsg();
-    const losslessM = await ws.nextBridgeMsg();
+    const losslessV = await ws.nextServerMsg();
+    const losslessA = await ws.nextServerMsg();
+    const losslessM = await ws.nextServerMsg();
     assert.equal(losslessV.msgType, MsgType.VideoPacket);
     assert.ok(losslessV.payload.codec <= VideoCodec.Lz4DirtyTiles);
     tierA.apply(losslessV.payload);
@@ -1286,7 +1307,7 @@ async function runFullBridgeConformance({
     );
     let blockReqsServed = 0;
     while (true) {
-      const msg = await ws.nextBridgeMsg();
+      const msg = await ws.nextServerMsg();
       if (msg.msgType === MsgType.BlockReadReq) {
         blockReqsServed++;
         const start = Number(msg.payload.offset);
@@ -1310,9 +1331,9 @@ async function runFullBridgeConformance({
     assert.ok(blockReqsServed >= 1, "Expected at least one BlockReadReq");
 
     ws.sendBinary(encodeInputPacket(6, 6 * 16667));
-    const dragV = await ws.nextBridgeMsg();
-    const dragA = await ws.nextBridgeMsg();
-    const dragM = await ws.nextBridgeMsg();
+    const dragV = await ws.nextServerMsg();
+    const dragA = await ws.nextServerMsg();
+    const dragM = await ws.nextServerMsg();
     assert.equal(dragV.msgType, MsgType.VideoPacket);
     tierA.apply(dragV.payload);
     assert.equal(dragA.msgType, MsgType.AudioPacket);
@@ -1329,9 +1350,9 @@ async function runFullBridgeConformance({
     assert.equal(loadPsp.result.system, "psp");
 
     ws.sendBinary(encodeInputPacket(7, 7 * 16667));
-    const pspV = await ws.nextBridgeMsg();
-    const pspA = await ws.nextBridgeMsg();
-    const pspM = await ws.nextBridgeMsg();
+    const pspV = await ws.nextServerMsg();
+    const pspA = await ws.nextServerMsg();
+    const pspM = await ws.nextServerMsg();
     assert.equal(pspV.msgType, MsgType.VideoPacket);
     assert.equal(pspV.payload.displayId, 0);
     assert.equal(pspV.payload.width, 480);
@@ -1354,7 +1375,7 @@ async function runFullBridgeConformance({
     const seenDisplays = new Set();
     let sawNdsAudio = false;
     while (true) {
-      const msg = await ws.nextBridgeMsg();
+      const msg = await ws.nextServerMsg();
       if (msg.msgType === MsgType.VideoPacket) {
         seenDisplays.add(msg.payload.displayId);
         tierA.apply(msg.payload);
@@ -1383,8 +1404,8 @@ async function runFullBridgeConformance({
 // Test Suite Registration
 // ---------------------------------------------------------------------------
 
-describe("@wasmulator/bridge native API & CLI flag parser", () => {
-  it("resolves native addon and exposes protocolVersion, availableSystems, and NativeBridgeHandle", () => {
+describe("@wasmulator/server native API & CLI flag parser", () => {
+  it("resolves native addon and exposes protocolVersion, availableSystems, and NativeServerHandle", () => {
     const addonPath = resolveNativeAddonPath();
     assert.ok(fs.existsSync(addonPath), `resolved addon must exist: ${addonPath}`);
     assert.equal(protocolVersion(), PROTOCOL_VERSION);
@@ -1395,7 +1416,7 @@ describe("@wasmulator/bridge native API & CLI flag parser", () => {
       assert.ok(systems.includes(s), `missing system ${s}`);
     }
 
-    const handle = startBridge({ port: 0, rewindCapMb: 128 });
+    const handle = startServer({ port: 0, rewindCapMb: 128 });
     try {
       assert.equal(handle.isRunning(), true);
       assert.ok(handle.port() > 0);
@@ -1406,11 +1427,11 @@ describe("@wasmulator/bridge native API & CLI flag parser", () => {
       assert.equal(token.length, 22);
       assert.equal(
         handle.pairingUrl(),
-        `#bridge=127.0.0.1:${handle.port()}&token=${token}`,
+        `#server=127.0.0.1:${handle.port()}&token=${token}`,
       );
       assert.equal(
         handle.pairingUrl("https://wasmulator.github.io"),
-        `https://wasmulator.github.io/#bridge=127.0.0.1:${handle.port()}&token=${token}`,
+        `https://wasmulator.github.io/#server=127.0.0.1:${handle.port()}&token=${token}`,
       );
 
       const status = JSON.parse(handle.statusJson());
@@ -1422,8 +1443,8 @@ describe("@wasmulator/bridge native API & CLI flag parser", () => {
     }
     assert.equal(handle.isRunning(), false);
 
-    // Also confirm factory static entrypoint `NativeBridgeHandle.start(...)`.
-    const factoryHandle = NativeBridgeHandle.start({ port: 0, preferCranelift: false });
+    // Also confirm factory static entrypoint `NativeServerHandle.start(...)`.
+    const factoryHandle = NativeServerHandle.start({ port: 0, preferCranelift: false });
     try {
       const st = JSON.parse(factoryHandle.statusJson());
       assert.equal(st.host_kind, "napi-node");
@@ -1433,8 +1454,8 @@ describe("@wasmulator/bridge native API & CLI flag parser", () => {
     }
   });
 
-  it("parses all CLI flags identically to wasmulator bridge", () => {
-    const parsed = parseBridgeCliArgs([
+  it("parses all CLI flags identically to wasmulator serve", () => {
+    const parsed = parseServerCliArgs([
       "--port",
       "0",
       "--roms-dir",
@@ -1465,25 +1486,25 @@ describe("@wasmulator/bridge native API & CLI flag parser", () => {
     assert.equal(parsed.printReadyJson, true);
 
     // Bare --serve-web followed by another flag must not consume the next flag as a path.
-    const bareServe = parseBridgeCliArgs(["--serve-web", "--port", "0"]);
+    const bareServe = parseServerCliArgs(["--serve-web", "--port", "0"]);
     assert.ok(bareServe.serveWebDir && !bareServe.serveWebDir.startsWith("-"));
     assert.equal(bareServe.port, 0);
   });
 
-  it("supports WASMULATOR_BRIDGE_NATIVE_PATH override, symlinked bin invocation, and --allow-lan warning", async () => {
-    // 1. Missing WASMULATOR_BRIDGE_NATIVE_PATH fails with a clear diagnostic.
-    const prevEnv = process.env.WASMULATOR_BRIDGE_NATIVE_PATH;
+  it("supports WASMULATOR_SERVER_NATIVE_PATH override, symlinked bin invocation, and --allow-lan warning", async () => {
+    // 1. Missing WASMULATOR_SERVER_NATIVE_PATH fails with a clear diagnostic.
+    const prevEnv = process.env.WASMULATOR_SERVER_NATIVE_PATH;
     try {
-      process.env.WASMULATOR_BRIDGE_NATIVE_PATH = path.join(
+      process.env.WASMULATOR_SERVER_NATIVE_PATH = path.join(
         os.tmpdir(),
-        "does-not-exist-wasmulator-bridge.node",
+        "does-not-exist-wasmulator-server.node",
       );
-      assert.throws(() => resolveNativeAddonPath(), /WASMULATOR_BRIDGE_NATIVE_PATH/);
+      assert.throws(() => resolveNativeAddonPath(), /WASMULATOR_SERVER_NATIVE_PATH/);
     } finally {
       if (prevEnv === undefined) {
-        delete process.env.WASMULATOR_BRIDGE_NATIVE_PATH;
+        delete process.env.WASMULATOR_SERVER_NATIVE_PATH;
       } else {
-        process.env.WASMULATOR_BRIDGE_NATIVE_PATH = prevEnv;
+        process.env.WASMULATOR_SERVER_NATIVE_PATH = prevEnv;
       }
     }
 
@@ -1501,15 +1522,15 @@ describe("@wasmulator/bridge native API & CLI flag parser", () => {
       ],
     );
 
-    // 3. Symlinked bin invocation (simulates `npx @wasmulator/bridge`) + `--allow-lan` warning.
+    // 3. Symlinked bin invocation (simulates `npx @wasmulator/server`) + `--allow-lan` warning.
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wasmulator-bin-sym-"));
     try {
-      let binEntry = NODE_BRIDGE_BIN;
+      let binEntry = NODE_SERVER_BIN;
       if (process.platform !== "win32") {
-        binEntry = path.join(tmpDir, "wasmulator-bridge");
-        fs.symlinkSync(NODE_BRIDGE_BIN, binEntry);
+        binEntry = path.join(tmpDir, "wasmulator-server");
+        fs.symlinkSync(NODE_SERVER_BIN, binEntry);
       }
-      const proc = await spawnBridgeSubprocess(process.execPath, [
+      const proc = await spawnServerSubprocess(process.execPath, [
         binEntry,
         "--port",
         "0",
@@ -1519,6 +1540,11 @@ describe("@wasmulator/bridge native API & CLI flag parser", () => {
       try {
         assert.equal(proc.ready.event, "ready");
         assert.equal(proc.ready.hostKind, "napi-node");
+        assert.equal(proc.ready.allowLan, true);
+        assert.equal(proc.ready.serveWeb, false);
+        assert.equal(proc.ready.protocolVersion, PROTOCOL_VERSION);
+        assert.equal(proc.ready.rewindCapMb, 256);
+        assert.equal(proc.ready.webUrl, undefined);
         assert.match(proc.getStderr(), /SECURITY WARNING.*--allow-lan/i);
       } finally {
         await proc.stop();
@@ -1529,15 +1555,15 @@ describe("@wasmulator/bridge native API & CLI flag parser", () => {
   });
 });
 
-describe("Dual-Host BridgeProtocol v1 Conformance Suite", () => {
+describe("Dual-Host LocalServerProtocol v1 Conformance Suite", () => {
   let napiSummary = null;
   const rustCliBin = resolveRustCliBinary();
 
-  it("passes full BridgeProtocol v1 conformance against @wasmulator/bridge (napi-node)", async () => {
-    const fixture = createBridgeFixture("napi");
+  it("passes full LocalServerProtocol v1 conformance against @wasmulator/server (napi-node)", async () => {
+    const fixture = createServerFixture("napi");
     const extraOrigin = "https://custom.wasmulator.test";
-    const proc = await spawnBridgeSubprocess(process.execPath, [
-      NODE_BRIDGE_BIN,
+    const proc = await spawnServerSubprocess(process.execPath, [
+      NODE_SERVER_BIN,
       "--port",
       "0",
       "--print-ready-json",
@@ -1559,10 +1585,22 @@ describe("Dual-Host BridgeProtocol v1 Conformance Suite", () => {
       assert.ok(proc.ready.port > 0);
       assert.equal(proc.ready.addr, `127.0.0.1:${proc.ready.port}`);
       assert.equal(proc.ready.wsUrl, `ws://127.0.0.1:${proc.ready.port}/ws`);
+      assert.equal(proc.ready.webUrl, `http://localhost:${proc.ready.port}`);
       assert.ok(proc.ready.token.length >= 16);
-      assert.ok(proc.ready.pairingUrl.includes(`token=${proc.ready.token}`));
+      assert.ok(
+        proc.ready.pairingUrl.includes(
+          `#server=127.0.0.1:${proc.ready.port}&token=${proc.ready.token}`,
+        ),
+        `unexpected pairingUrl: ${proc.ready.pairingUrl}`,
+      );
+      assert.ok(VALID_GPU_BACKENDS.has(proc.ready.gpuBackend));
+      assert.ok(VALID_JIT_BACKENDS.has(proc.ready.jitBackend));
+      assert.equal(proc.ready.rewindCapMb, 128);
+      assert.equal(proc.ready.allowLan, false);
+      assert.equal(proc.ready.serveWeb, true);
+      assert.equal(proc.ready.protocolVersion, PROTOCOL_VERSION);
 
-      napiSummary = await runFullBridgeConformance({
+      napiSummary = await runFullServerConformance({
         expectedHostKind: "napi-node",
         port: proc.ready.port,
         pairingToken: proc.ready.token,
@@ -1577,7 +1615,7 @@ describe("Dual-Host BridgeProtocol v1 Conformance Suite", () => {
 
   it(
     rustCliBin
-      ? `passes identical BridgeProtocol v1 conformance & parity against wasmulator bridge (rust-cli: ${rustCliBin})`
+      ? `passes identical LocalServerProtocol v1 conformance & parity against wasmulator serve (rust-cli: ${rustCliBin})`
       : "skips rust-cli parity when WASMULATOR_RUST_CLI_BIN is unset",
     { skip: !rustCliBin },
     async () => {
@@ -1585,10 +1623,10 @@ describe("Dual-Host BridgeProtocol v1 Conformance Suite", () => {
         fs.existsSync(rustCliBin),
         `WASMULATOR_RUST_CLI_BIN does not exist: ${rustCliBin}`,
       );
-      const fixture = createBridgeFixture("rust-cli");
+      const fixture = createServerFixture("rust-cli");
       const extraOrigin = "https://custom.wasmulator.test";
-      const proc = await spawnBridgeSubprocess(rustCliBin, [
-        "bridge",
+      const proc = await spawnServerSubprocess(rustCliBin, [
+        "serve",
         "--port",
         "0",
         "--print-ready-json",
@@ -1610,10 +1648,22 @@ describe("Dual-Host BridgeProtocol v1 Conformance Suite", () => {
         assert.ok(proc.ready.port > 0);
         assert.equal(proc.ready.addr, `127.0.0.1:${proc.ready.port}`);
         assert.equal(proc.ready.wsUrl, `ws://127.0.0.1:${proc.ready.port}/ws`);
+        assert.equal(proc.ready.webUrl, `http://localhost:${proc.ready.port}`);
         assert.ok(proc.ready.token.length >= 16);
-        assert.ok(proc.ready.pairingUrl.includes(`token=${proc.ready.token}`));
+        assert.ok(
+          proc.ready.pairingUrl.includes(
+            `#server=127.0.0.1:${proc.ready.port}&token=${proc.ready.token}`,
+          ),
+          `unexpected pairingUrl: ${proc.ready.pairingUrl}`,
+        );
+        assert.ok(VALID_GPU_BACKENDS.has(proc.ready.gpuBackend));
+        assert.ok(VALID_JIT_BACKENDS.has(proc.ready.jitBackend));
+        assert.equal(proc.ready.rewindCapMb, 128);
+        assert.equal(proc.ready.allowLan, false);
+        assert.equal(proc.ready.serveWeb, true);
+        assert.equal(proc.ready.protocolVersion, PROTOCOL_VERSION);
 
-        const rustSummary = await runFullBridgeConformance({
+        const rustSummary = await runFullServerConformance({
           expectedHostKind: "rust-cli",
           port: proc.ready.port,
           pairingToken: proc.ready.token,

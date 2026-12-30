@@ -1,0 +1,19 @@
+{
+  "name": "@wasmulator/server-win32-x64-msvc",
+  "version": "0.1.0",
+  "description": "Prebuilt win32-x64-msvc napi-rs native addon for @wasmulator/server",
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "wasmulator-server.win32-x64-msvc.node",
+  "files": [
+    "wasmulator-server.win32-x64-msvc.node"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
