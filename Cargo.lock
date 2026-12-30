@@ -2522,6 +2522,7 @@ dependencies = [
  "wasmulator-local-server",
  "wasmulator-md",
  "wasmulator-msx",
+ "wasmulator-n64",
  "wasmulator-native-engine",
  "wasmulator-nds",
  "wasmulator-nes",
@@ -2599,6 +2600,16 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "wasmulator-cpu-mips-vr4300i"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasmulator-jit-native",
+ "wasmulator-jit-wasm",
 ]
 
 [[package]]
@@ -2743,6 +2754,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-n64"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-mips-vr4300i",
+ "wasmulator-n64-rcp",
+ "wasmulator-runtime",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
+name = "wasmulator-n64-rcp"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasmulator-core-api",
+]
+
+[[package]]
 name = "wasmulator-native-engine"
 version = "0.1.0"
 dependencies = [
@@ -2754,6 +2791,7 @@ dependencies = [
  "wasmulator-jit-native",
  "wasmulator-md",
  "wasmulator-msx",
+ "wasmulator-n64",
  "wasmulator-nds",
  "wasmulator-nes",
  "wasmulator-pc88",
