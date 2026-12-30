@@ -2621,6 +2621,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "wasmulator-runtime-jit",
+ "wasmulator-runtime-native-jit",
 ]
 
 [[package]]
