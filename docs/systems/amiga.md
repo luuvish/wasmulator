@@ -40,7 +40,7 @@
   - 4 independent 8-bit signed PCM DMA channels (`L-R-R-L` stereo pairing with configurable headphone stereo-separation blend), 6-bit PWM volume (`0..=64`), 16-bit period timers, **hardware volume and period modulation** (`ADKCON`), and authentic switchable **A500 RC / power-LED low-pass filter** → **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 - **Floppy & CoW OPFS HDD Storage**:
   - **Up to 4 Floppy Drives (`DF0:`–`DF3:`)**: Paula MFM DMA controller (`DSKSYNC`/`DSKLEN`/`DSKBYTR`) mounting writable **`.adf`** (880 KiB DD / 1.76 MiB HD) images with debounced OPFS persistence, hot-swap, and optional turbo-seek speed toggle.
-  - **IDE / SCSI HDD (`.hdf`, `>64 MiB`)**: A1200 Gayle IDE & Autoconfig HDD backed by Phase 12 **`runtime-common::CowBlockStorage`** immutable base (`FileReaderSync` or pinned OPFS) + sparse Copy-on-Write OPFS block overlay (2s debounced flush + `BroadcastChannel` multi-tab lock guard).
+  - **IDE / SCSI HDD (`.hdf`, `>64 MiB`)**: A1200 Gayle IDE & Autoconfig HDD backed by Phase 12 **`wasmulator-runtime::CowBlockStorage`** immutable base (`FileReaderSync` or pinned OPFS) + sparse Copy-on-Write OPFS block overlay (2s debounced flush + `BroadcastChannel` multi-tab lock guard).
 - **Clean-Room HLE Kickstart Boot Stub + Optional BYO Kickstart ROM**:
   - Clean-room HLE Kickstart stub handles cold reset, Autoconfig RAM setup, `DF0:` bootblock execution (open homebrew & NDOS trackloader floppies), and core `exec`/`dos`/`graphics` stub vectors so compatible disk software boots with zero proprietary ROMs.
   - Optional local BYO Kickstart ROM slot (`amiga-kickstart`) seamlessly enables full Kickstart 1.3 / 3.x OS & Workbench compatibility when mounted.

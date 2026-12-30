@@ -33,7 +33,7 @@ jobs:
       shared: ${{ steps.filter.outputs.shared }}
       rust: ${{ steps.filter.outputs.rust }}
       web: ${{ steps.filter.outputs.web }}
-      bridge: ${{ steps.filter.outputs.bridge }}
+      server: ${{ steps.filter.outputs.server }}
       has_systems: ${{ steps.filter.outputs.has_systems }}
       systems_matrix: ${{ steps.filter.outputs.systems_matrix }}
       active_system_ids: ${{ steps.filter.outputs.active_system_ids }}
@@ -594,7 +594,7 @@ jobs:
                   "fetch_system": "",
                   "chip_crates": [
                       "wasmulator-cpu-x86",
-                      "wasmulator-runtime-jit",
+                      "wasmulator-jit-wasm",
                       "wasmulator-sound-opn",
                       "wasmulator-fdc-disk",
                       "wasmulator-jis-font",
@@ -602,7 +602,7 @@ jobs:
                   ],
                   "chip_dirs": [
                       "crates/chips/cpu-x86",
-                      "crates/runtime-jit",
+                      "crates/core/jit-wasm",
                       "crates/chips/sound-opn",
                       "crates/chips/fdc-disk",
                       "crates/chips/jis-font",
@@ -610,7 +610,7 @@ jobs:
                   ],
                   "release_test_crates": [
                       "wasmulator-cpu-x86",
-                      "wasmulator-runtime-jit",
+                      "wasmulator-jit-wasm",
                       "wasmulator-sound-opn",
                       "wasmulator-fdc-disk",
                       "wasmulator-jis-font",
@@ -635,28 +635,26 @@ jobs:
               ".github/workflows/ci.yml",
           }
           SHARED_PREFIXES = (
-              "crates/core-api/",
-              "crates/runtime-common/",
-              "crates/wasm-bridge/",
+              "crates/core/",
+              "crates/host/engine/",
               "apps/cli/",
               "tools/",
           )
           WEB_PREFIXES = (
               "apps/web/",
           )
-          BRIDGE_EXACT = {
+          SERVER_EXACT = {
               ".github/workflows/release.yml",
           }
-          BRIDGE_PREFIXES = (
-              "crates/runtime-native-jit/",
-              "crates/bridge-core/",
-              "crates/napi-bridge/",
-              "apps/bridge-node/",
+          SERVER_PREFIXES = (
+              "crates/core/jit-native/",
+              "crates/core/jit-wasm/",
+              "crates/host/",
+              "apps/server/",
               "packaging/",
-              "crates/runtime-jit/",
               "crates/chips/cpu-mips-allegrex/",
               "crates/systems/sys-psp/",
-              "apps/web/src/bridge/",
+              "apps/web/src/server/",
           )
 
           def get_pr_changed_files(base_sha: str) -> list[str] | None:
@@ -692,7 +690,7 @@ jobs:
           shared = False
           rust = False
           web = False
-          bridge = False
+          server = False
           active_ids: set[str] = set()
 
           if event_name != "pull_request":
@@ -700,7 +698,7 @@ jobs:
               shared = True
               rust = True
               web = True
-              bridge = True
+              server = True
               active_ids.update(all_system_ids)
           else:
               changed_files = get_pr_changed_files(base_sha)
@@ -712,7 +710,7 @@ jobs:
                   shared = True
                   rust = True
                   web = True
-                  bridge = True
+                  server = True
                   active_ids.update(all_system_ids)
               else:
                   print(f"Detected {len(changed_files)} changed file(s) against PR base {base_sha}:")
@@ -723,7 +721,7 @@ jobs:
                       if path in SHARED_EXACT or any(path.startswith(p) for p in SHARED_PREFIXES):
                           shared = True
                           rust = True
-                          bridge = True
+                          server = True
                           active_ids.update(all_system_ids)
                           if path == ".github/workflows/ci.yml":
                               web = True
@@ -731,8 +729,8 @@ jobs:
                       if any(path.startswith(p) for p in WEB_PREFIXES):
                           web = True
 
-                      if path in BRIDGE_EXACT or any(path.startswith(p) for p in BRIDGE_PREFIXES):
-                          bridge = True
+                      if path in SERVER_EXACT or any(path.startswith(p) for p in SERVER_PREFIXES):
+                          server = True
 
                       for sys_cfg in SYSTEM_CATALOG:
                           if (
@@ -756,7 +754,7 @@ jobs:
 
           print(
               f"Slice summary: shared={str(shared).lower()} rust={str(rust).lower()} "
-              f"web={str(web).lower()} bridge={str(bridge).lower()} "
+              f"web={str(web).lower()} server={str(server).lower()} "
               f"has_systems={str(has_systems).lower()} active_systems=[{active_system_ids}]"
           )
 
@@ -765,7 +763,7 @@ jobs:
               fh.write(f"shared={'true' if shared else 'false'}\n")
               fh.write(f"rust={'true' if rust else 'false'}\n")
               fh.write(f"web={'true' if web else 'false'}\n")
-              fh.write(f"bridge={'true' if bridge else 'false'}\n")
+              fh.write(f"server={'true' if server else 'false'}\n")
               fh.write(f"has_systems={'true' if has_systems else 'false'}\n")
               fh.write(f"systems_matrix={systems_matrix_json}\n")
               fh.write(f"active_system_ids={active_system_ids}\n")
@@ -910,8 +908,8 @@ jobs:
 
           core_crates = [
               "wasmulator-core-api",
-              "wasmulator-runtime-common",
-              "wasmulator-wasm-bridge",
+              "wasmulator-runtime",
+              "wasmulator-wasm-abi",
           ]
           chip_crates = json.loads(os.environ["CHIP_CRATES_JSON"])
 
@@ -1249,11 +1247,11 @@ jobs:
         working-directory: apps/web
         run: npx --yes license-checker-rseidelsohn --production --onlyAllow "MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;Zlib;CC0-1.0;Unlicense"
 
-  phase55-native-bridge:
-    name: Phase 5.5 Local Native Bridge, Host wgpu & Cranelift JIT
+  phase55-local-server:
+    name: Phase 5.5 Local Native Server, Host wgpu & Cranelift JIT
     runs-on: ubuntu-latest
     needs: [changes]
-    if: needs.changes.outputs.bridge == 'true'
+    if: needs.changes.outputs.server == 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -1266,7 +1264,7 @@ jobs:
       - name: Cache Cargo registry and Phase 5.5 build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: phase55-native-bridge
+          key: phase55-local-server
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -1280,34 +1278,36 @@ jobs:
 
       - name: Run Cranelift Stage 2B native JIT & PSP parity tests (--release)
         run: |
-          cargo test -p wasmulator-runtime-native-jit --release
+          cargo test -p wasmulator-jit-native --release
           cargo test -p wasmulator-cpu-mips-allegrex --features native-jit --release
           cargo test -p wasmulator-psp --features native-jit --release
 
-      - name: Run shared bridge-core tests (wgpu/fallback, Tier A LZ4, WS server & security)
-        run: cargo test -p wasmulator-bridge-core --release
+      - name: Run Tier 3 host crate tests (native-engine, renderer-wgpu, local-server & server-napi)
+        run: |
+          cargo test -p wasmulator-native-engine --release
+          cargo test -p wasmulator-renderer-wgpu --release
+          cargo test -p wasmulator-local-server --release
+          cargo test -p wasmulator-server-napi --release
 
-      - name: Build Pure Rust CLI Bridge & Node napi-rs Bridge (--release)
+      - name: Build Pure Rust CLI Local Server & Node napi-rs Server (--release)
         run: |
           cargo build -p wasmulator-cli --release
-          cargo build -p wasmulator-napi-bridge --release
+          cargo build -p wasmulator-server-napi --release
 
-      - name: Run Pure Rust CLI bridge integration tests & napi-bridge unit tests
-        run: |
-          cargo test -p wasmulator-cli --test bridge_cli --release
-          cargo test -p wasmulator-napi-bridge --release
+      - name: Run Pure Rust CLI serve integration tests
+        run: cargo test -p wasmulator-cli --test serve_cli --release
 
-      - name: Verify @wasmulator/bridge (apps/bridge-node) npm license allowlist & zero runtime deps
+      - name: Verify @wasmulator/server (apps/server) npm license allowlist & zero runtime deps
         run: |
           python3 - <<'PY'
           import json
           import pathlib
 
           manifests = [
-              pathlib.Path("apps/bridge-node/package.json"),
-              *sorted(pathlib.Path("apps/bridge-node/npm").glob("*/package.json")),
+              pathlib.Path("apps/server/package.json"),
+              *sorted(pathlib.Path("apps/server/npm").glob("*/package.json")),
           ]
-          assert len(manifests) == 6, f"Expected 6 bridge-node manifests, found {len(manifests)}"
+          assert len(manifests) == 6, f"Expected 6 apps/server manifests, found {len(manifests)}"
           for path in manifests:
               doc = json.loads(path.read_text(encoding="utf-8"))
               assert doc.get("license") == "MIT", f"Unexpected license in {path}: {doc.get('license')}"
@@ -1315,7 +1315,7 @@ jobs:
               print(f"Verified MIT zero-dependency manifest: {path}")
           PY
           (
-            cd apps/bridge-node
+            cd apps/server
             if [ -f package-lock.json ]; then
               npm ci --ignore-scripts --omit=optional
             else
@@ -1324,8 +1324,8 @@ jobs:
             npx --yes license-checker-rseidelsohn --production --onlyAllow "MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;Zlib;CC0-1.0;Unlicense"
           )
 
-      - name: Run Dual-Host BridgeProtocol v1 conformance (Rust CLI + napi-rs)
-        run: WASMULATOR_RUST_CLI_BIN="${CARGO_TARGET_DIR}/release/wasmulator" npm --prefix apps/bridge-node test
+      - name: Run Dual-Host LocalServerProtocol v1 conformance (Rust CLI + napi-rs)
+        run: WASMULATOR_RUST_CLI_BIN="${CARGO_TARGET_DIR}/release/wasmulator" npm --prefix apps/server test
 
       - name: Validate packaging formula & static COOP/COEP headers
         run: |
@@ -1342,7 +1342,7 @@ jobs:
       - wasm-simd128-matrix
       - system-verification-matrix
       - web-runtime
-      - phase55-native-bridge
+      - phase55-local-server
     if: always()
     steps:
       - name: Verify all triggered CI jobs succeeded
@@ -1352,11 +1352,11 @@ jobs:
           WASM_RESULT: ${{ needs.wasm-simd128-matrix.result }}
           SYS_RESULT: ${{ needs.system-verification-matrix.result }}
           WEB_RESULT: ${{ needs.web-runtime.result }}
-          BRIDGE_RESULT: ${{ needs.phase55-native-bridge.result }}
+          SERVER_RESULT: ${{ needs.phase55-local-server.result }}
           ACTIVE_SYSTEMS: ${{ needs.changes.outputs.active_system_ids }}
         run: |
-          echo "CI results: changes=${CHANGES_RESULT} rust=${RUST_RESULT} wasm=${WASM_RESULT} verify=${SYS_RESULT} web=${WEB_RESULT} bridge=${BRIDGE_RESULT} active_systems=[${ACTIVE_SYSTEMS}]"
-          for result in "$CHANGES_RESULT" "$RUST_RESULT" "$WASM_RESULT" "$SYS_RESULT" "$WEB_RESULT" "$BRIDGE_RESULT"; do
+          echo "CI results: changes=${CHANGES_RESULT} rust=${RUST_RESULT} wasm=${WASM_RESULT} verify=${SYS_RESULT} web=${WEB_RESULT} server=${SERVER_RESULT} active_systems=[${ACTIVE_SYSTEMS}]"
+          for result in "$CHANGES_RESULT" "$RUST_RESULT" "$WASM_RESULT" "$SYS_RESULT" "$WEB_RESULT" "$SERVER_RESULT"; do
             case "$result" in
               success|skipped) ;;
               *)

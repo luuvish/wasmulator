@@ -17,10 +17,10 @@
   - **Implemented (Phases 1–13, 14 suites in `tests/suites/*.toml`)**:
     - *v1 (Phases 1–5)*: NES (`nestest`, Blargg, 20+ mappers), MSX (C-BIOS, VDP/audio/FDC/CAS), SNES (65816/PPU/HDMA/APU/9 coprocessors), NDS (ARM/2D/GX 3D/IPC/HLE), PSP (MIPS/VFPU/GU/`sce*` HLE).
     - *Post-v1 Wave 1 (Phases 6–13)*: GBA (`jsmolka/gba-tests`, open PPU/DMA/APU), GB/GBC (Blargg/Mooneye/SameSuite/acid2), PS1 (open CPU/GTE/GPU/SPU/CD-ROM), PC Engine (HuC6280/VDC/PSG/CD-ROM²), PC-8801 (Z80/OPN/FDC/HLE BIOS), Mega Drive & SMS/GG/SG-1000 (68k/VDP/YM2612/PSG), X68000/X68030 (68030/FPU/OPM/CRTC/CoW-HDD/HLE), PC-9801/PC-9821 (x86/GDC/PEGC/OPN/CoW-HDD/HLE).
-  - **Implemented — Local Native Bridge (Phase 5.5)**: `BridgeProtocol v1` Dual-Host conformance suite (`WASMULATOR_RUST_CLI_BIN=... npm --prefix apps/bridge-node test`) passing identically against both `wasmulator bridge` (Rust CLI, `cargo test -p wasmulator-cli --test bridge_cli --release`) and `@wasmulator/bridge` (`napi-rs`), loopback/Host/Origin/pairing-token/directory-jail security checks, unified host `wgpu` + adaptive Raw/LZ4 & `WebCodecs` transport checks (`cargo test -p wasmulator-bridge-core --release`), and **Cranelift Stage 1 ↔ Stage 2B bit-exact parity** (`cargo test -p wasmulator-runtime-native-jit --release`, `cargo test -p wasmulator-cpu-mips-allegrex --features native-jit --release`, `cargo test -p wasmulator-psp --features native-jit --release`) on `x86_64` and `aarch64`.
+  - **Implemented — Local Native Server (Phase 5.5)**: `LocalServerProtocol v1` Dual-Host conformance suite (`WASMULATOR_RUST_CLI_BIN=... npm --prefix apps/server test`) passing identically against both `wasmulator serve` (Rust CLI, `cargo test -p wasmulator-cli --test serve_cli --release`) and `@wasmulator/server` (`napi-rs`, `cargo test -p wasmulator-server-napi --release`), loopback/Host/Origin/pairing-token/directory-jail security checks, standalone unified host `wgpu` (`cargo test -p wasmulator-renderer-wgpu --release`), shared native engine (`cargo test -p wasmulator-native-engine --release`), adaptive Raw/LZ4 & `WebCodecs` transport checks (`cargo test -p wasmulator-local-server --release`), and **Cranelift Stage 1 ↔ Stage 2B bit-exact parity** (`cargo test -p wasmulator-jit-native --release`, `cargo test -p wasmulator-cpu-mips-allegrex --features native-jit --release`, `cargo test -p wasmulator-psp --features native-jit --release`) on `x86_64` and `aarch64`.
   - **Planned — Wave 1 Remaining (Phases 14–15, 2 suites)**: N64 (`n64-systemtest`/RSP/RDP LLE+HLE), Dreamcast (SH-4/KallistiOS/PVR2/AICA/GD-ROM).
   - **Planned — Wave 2 (Phases 16–21, 15 suites)**: Saturn (`libyaul`/VDP1/VDP2/SCSP) & Sega 32X (`sys-32x`), Neo Geo (LSPC2/YM2610) & CPS-1/CPS-2 (PPU/OKIM6295/HLE QSound), WonderSwan / NGP / Virtual Boy, IBM PC/MS-DOS (VGA/VBE/SB16/HLE DOS), Fujitsu FM Towns (CRTC/RF5C68/CD-ROM) & Sega Mega-CD (`sys-mcd`), Commodore 64 (Lorenz/VIC-II/CIA/SID) & Amiga 500/1200 (OCS/ECS/AGA), ColecoVision, Atari 2600/7800 (TIA/MARIA/POKEY) & Atari Lynx.
-  - **Planned — Wave 3 Dual Exit Gate (Phases 22–25, 4 suites)**: Nintendo 3DS (`devkitARM`/`libctru`), GameCube (`devkitPPC`/`libogc`), PS2 (`ps2sdk`), and PS Vita (`VitaSDK`) — enforcing strict 60fps (`≤ 14.0 ms`) on the 64-bit Local Native Bridge + Cranelift JIT + host `wgpu` alongside deterministic `wasm32` boot and core verification.
+  - **Planned — Wave 3 Dual Exit Gate (Phases 22–25, 4 suites)**: Nintendo 3DS (`devkitARM`/`libctru`), GameCube (`devkitPPC`/`libogc`), PS2 (`ps2sdk`), and PS Vita (`VitaSDK`) — enforcing strict 60fps (`≤ 14.0 ms`) on the 64-bit Local Native Server + Cranelift JIT + host `wgpu` alongside deterministic `wasm32` boot and core verification.
 - **Manifest-Driven Test Asset Procurement (`tests/fetch-suites.toml`)**:
   - Zero ROM/BIOS/archive binaries are committed to Git.
   - `tests/fetch-suites.toml` lists each open-source suite's upstream URL, explicit permissive license (`MIT`, `BSD`, `Zlib`, `CC0`, `Public Domain`), and **pinned SHA-256 checksum**.
@@ -32,8 +32,8 @@
 - **Phase Closure Local QA Gate**: Every phase closes only after passing its Official CI Exit Gate **plus 3–5 functional-category local real-game QA scenarios** defined in `docs/systems/<system>.md` (e.g., 2D+3D alpha blending, >64 MiB streaming, CoW HDD persistence, HLE BIOS boot). To honor strict clean-room & trademark hygiene, `docs/` records only neutral functional categories — **never commercial titles, dump tags, or commercial ROM hashes**. Individual per-title bugs discovered after phase closure are tracked on a maintenance track without blocking subsequent phases.
 
 ### CI & CLI Scaling Architecture (Phase 4.5 & Phase 5.5)
-- **Declarative Matrix + Path-Filtered CI (`.github/workflows/ci.yml`)**: PRs run compliance + shared core/web checks + Phase 5.5 `phase55-native-bridge` (Cranelift JIT, `bridge-core`, `bridge_cli`, and Dual-Host Rust CLI + `napi-rs` `BridgeProtocol v1` conformance when bridge/JIT/packaging paths change) + only the affected system matrix slices (`crates/systems/sys-<id>`, its chip dependencies, and its `tests/suites/<id>.toml` + `.wasm` budget + benchmark). Pushes to `main` and scheduled nightly workflows execute the complete multi-system & Phase 5.5 matrix.
-- **Per-System & Bridge `apps/cli` Cargo Features**: `apps/cli/Cargo.toml` exposes opt-in per-system features (currently active: `sys-nes`, `sys-msx`, `sys-snes`, `sys-nds`, `sys-psp`, `sys-gba`, `sys-gb`, `sys-psx`, `sys-pce`, `sys-pc88`, `sys-md`, `sys-sms`, `sys-x68k`, `sys-pc98`; expanding through `sys-vita` across Phases 14–25) plus `bridge` (`wasmulator-bridge-core`) and `native-jit` (`wasmulator-psp/native-jit`), with `default` shipping all implemented engines + the Local Native Bridge while single-system dev/CI builds compile rapidly via `--no-default-features --features sys-<id>`.
+- **Declarative Matrix + Path-Filtered CI (`.github/workflows/ci.yml`)**: PRs run compliance + shared core/web checks + Phase 5.5 `phase55-local-server` (Cranelift JIT, `crates/host/*`, `serve_cli`, and Dual-Host Rust CLI + `napi-rs` `LocalServerProtocol v1` conformance when host/server/JIT/packaging paths change) + only the affected system matrix slices (`crates/systems/sys-<id>`, its chip dependencies, and its `tests/suites/<id>.toml` + `.wasm` budget + benchmark). Pushes to `main` and scheduled nightly workflows execute the complete multi-system & Phase 5.5 matrix.
+- **Per-System & Server `apps/cli` Cargo Features**: `apps/cli/Cargo.toml` exposes opt-in per-system features (currently active: `sys-nes`, `sys-msx`, `sys-snes`, `sys-nds`, `sys-psp`, `sys-gba`, `sys-gb`, `sys-psx`, `sys-pce`, `sys-pc88`, `sys-md`, `sys-sms`, `sys-x68k`, `sys-pc98`; expanding through `sys-vita` across Phases 14–25) plus `server` (`wasmulator-local-server`) and `native-jit` (`wasmulator-psp/native-jit`), consuming `wasmulator-native-engine` with `default` shipping all implemented engines + the Local Native Server while single-system dev/CI builds compile rapidly via `--no-default-features --features sys-<id>`.
 
 ---
 
@@ -64,7 +64,7 @@ wasmulator tui        --system <id> --media <path> [--bios <path>]
 wasmulator debug      --system <id> --media <path> [--bios <path>]
                       [--gdb <host:port>]
 
-wasmulator bridge     [--port <P>] [--serve-web [DIR]] [--roms-dir <DIR>]
+wasmulator serve      [--port <P>] [--serve-web [DIR]] [--roms-dir <DIR>]
                       [--saves-dir <DIR>] [--firmware-dir <DIR>]
                       [--allow-origin <ORIGIN>] [--allow-lan]
                       [--rewind-mb <64..=512>] [--no-native-jit]
@@ -75,7 +75,7 @@ wasmulator bridge     [--port <P>] [--serve-web [DIR]] [--roms-dir <DIR>]
 
 ## 3. Full Terminal TUI & Debugger (`wasmulator tui` / `debug`)
 
-`apps/cli` ships a full interactive terminal experience built on MIT-licensed `ratatui` + `crossterm` consuming `core-api::DebugInspector`:
+`apps/cli` ships a full interactive terminal experience built on MIT-licensed `ratatui` + `crossterm` consuming `wasmulator-core-api::DebugInspector`:
 
 - **Auto-Detected 3-Tier Terminal Graphics Output**:
   1. **Kitty Graphics Protocol** (sharp pixel framebuffer in Kitty, Ghostty, WezTerm, etc.)

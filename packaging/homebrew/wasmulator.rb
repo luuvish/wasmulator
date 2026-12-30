@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
-# Homebrew formula template for wasmulator (Pure Rust CLI, Full TUI & Local Native Bridge).
+# Homebrew formula template for wasmulator (Pure Rust CLI, Full TUI & Local Native Server).
 # Tagged releases built by `.github/workflows/release.yml` render a release-ready copy of
 # this formula populated with the exact version and platform SHA-256 digests from
 # `wasmulator-v<version>-SHA256SUMS.txt`.
 
 class Wasmulator < Formula
-  desc "Clean-room, MIT-licensed multi-system emulator CLI, TUI, and Local Native Bridge"
+  desc "Clean-room, MIT-licensed multi-system emulator CLI, TUI, and Local Native Server"
   homepage "https://github.com/luuvish/wasmulator"
   version "0.1.0"
   license "MIT"
@@ -42,12 +42,12 @@ class Wasmulator < Formula
 
   def caveats
     <<~EOS
-      Launch the Local Native Bridge on strict loopback (127.0.0.1:17890):
-        wasmulator bridge --roms-dir ~/roms --saves-dir ~/saves
+      Launch the Local Native Server on strict loopback (127.0.0.1:17890):
+        wasmulator serve --roms-dir ~/roms --saves-dir ~/saves
 
       For Safari or browsers blocking HTTPS -> ws://127.0.0.1 loopback connections,
       serve apps/web locally on http://localhost:17890 (with COOP/COEP headers):
-        wasmulator bridge --serve-web --roms-dir ~/roms --saves-dir ~/saves
+        wasmulator serve --serve-web --roms-dir ~/roms --saves-dir ~/saves
 
       Zero proprietary BIOS, ROMs, or cryptographic keys are bundled.
     EOS
@@ -55,6 +55,6 @@ class Wasmulator < Formula
 
   test do
     assert_match "wasmulator", shell_output("#{bin}/wasmulator --help")
-    assert_match "bridge", shell_output("#{bin}/wasmulator bridge --help")
+    assert_match "serve", shell_output("#{bin}/wasmulator serve --help")
   end
 end

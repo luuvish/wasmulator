@@ -41,7 +41,7 @@
   - **CDD & CDC (Sanyo LC89510) Controllers**: Clean-room CDD serial drive state machine (`1×` `75 Hz` sector cadence, TOC, subcode, seek/play/pause), CDC `16 KiB` sector ring buffer, header/ECC status, and DMA transfers targeting PRG-RAM, Word RAM, PCM Wave RAM, or Main 68k host port.
 - **Reused 8-Channel PCM Audio (`crates/chips/sound-rf5c68`, Phase 19 FM Towns) + CD-DA**:
   - Reuses Phase 19 **`crates/chips/sound-rf5c68`** in Mega-CD **Ricoh RF5C164** mode: 8-channel 8-bit sign-magnitude PCM synthesizer with `64 KiB` banked Wave RAM (`4 KiB` windows), per-channel 16-bit frequency step, loop address, `$FF` loop-stop sentinel, and independent L/R stereo panning.
-  - Mixed natively with Red Book **CD-DA** stereo playback (including hardware CDD volume/fader attenuation), Mega Drive `sound-opn` (YM2612), and `sound-sn76489` (PSG) into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+  - Mixed natively with Red Book **CD-DA** stereo playback (including hardware CDD volume/fader attenuation), Mega Drive `sound-opn` (YM2612), and `sound-sn76489` (PSG) into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 - **Backup RAM Persistence & Clean-Room HLE CD Boot Stub**:
   - Internal **`8 KiB` Backup RAM (BRAM)** plus selectable **`128 KiB` Backup RAM Cartridge** formatted and persisted automatically to OPFS (2s debounced flush + `BroadcastChannel` multi-tab lock guard).
   - **Clean-Room HLE CD Boot Stub**: Implements clean-room IP/SP disc bootstrap, PRG-RAM/Word RAM setup, and documented `_CDBIOS` / `_CDBOOT` / BRAM entry stubs so open homebrew and compatible disc images boot cleanly with zero proprietary ROMs.

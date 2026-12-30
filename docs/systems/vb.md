@@ -42,7 +42,7 @@
 - **VSU (Virtual Sound Unit)**:
   - **5 Wavetable Channels** (`32 × 6-bit` programmable waveforms across 5 shared Wave RAM slots, independent L/R 4-bit stereo panning, envelope generator with auto-reload/repeat): **Channel 5** adds hardware **Frequency Sweep & 32-byte Modulation Table**.
   - **Channel 6**: Selectable **8-tap LFSR Noise** generator with stereo envelope.
-  - Mixed natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler** (cleanly adapting `50.27 Hz` native pacing to host `48 kHz`).
+  - Mixed natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler** (cleanly adapting `50.27 Hz` native pacing to host `48 kHz`).
 - **Cartridge Media & OPFS Persistence**:
   - `.vb` cartridge loader (up to `16 MiB` ROM via `BlockStorage`) with battery-backed **SRAM** (`8 KiB` – `64 KiB` at `$06000000`) persisted automatically to OPFS (2s debounced flush + `BroadcastChannel` multi-tab lock guard).
 

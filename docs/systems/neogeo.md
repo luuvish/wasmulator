@@ -19,7 +19,7 @@
 - **Sound CPU (`crates/chips/cpu-z80`, Phase 2)**: Zilog Z80A @ `4.0 MHz`, `2 KiB` Sound RAM, 4 programmable M-ROM bank windows (`2 KiB`, `4 KiB`, `8 KiB`, `16 KiB`), and 68k↔Z80 NMI command latch (`$320000`).
 - **Extended `crates/chips/sound-opn` (Phase 10) — Yamaha YM2610 (OPNB)**:
   - `#![no_std]`, `#![forbid(unsafe_code)]`, extending `sound-opn` cleanly with **4-channel 4-operator FM** (stereo panning & Ch2 extended 4-frequency mode), **3-channel SSG** (shared `sound-psg` lineage), **6-channel fixed-rate `18.5 kHz` ADPCM-A** (`V-ROM` sample playback with per-channel stereo panning & attenuation), and **1-channel variable-rate Delta-T ADPCM-B** (`1.8`–`55.5 kHz` streaming from `V-ROM`).
-  - Mixed natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+  - Mixed natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 
 ---
 

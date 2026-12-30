@@ -15,7 +15,7 @@
 
 - **New Tier 1 CPU Crate (`crates/chips/cpu-sh2`)**: `#![no_std]`, `#![forbid(unsafe_code)]`, zero `dyn` in hot loops *(directly reusable for optional Mega Drive 32X support on the Platform v2 Track)*.
   - **Dual Hitachi SH-2 (SH7604) @ `28.63636 MHz`** (`26.8741 MHz` in 320px dot-clock mode): Complete 16-bit fixed-width SH-2 ISA with branch delay slots, `MAC.W`/`MAC.L` multiply-accumulate, hardware 32-bit divider (`DIVU`), `4 KiB` unified instruction/data cache (including 2 KiB cache-as-RAM scratchpad mode), 2-channel DMAC, Free-Running Timer (FRT), WDT, INTC, and deterministic Master↔Slave SH-2 bus arbitration & cache-through memory coherency.
-  - **Two-Stage Execution (`BlockExecutor` + Shared `crates/runtime-jit`)**: Stage 1 Decoded IR Superblock interpreter + `wasm32 simd128` (always used in CLI and differential testing) with optional escalation to shared ISA-agnostic **`crates/runtime-jit`** dynamic WASM-JIT in the Web Worker to sustain dual-SH-2 workloads comfortably within **≤ 14.0 ms**.
+  - **Two-Stage Execution (`BlockExecutor` + Shared `crates/core/jit-wasm`)**: Stage 1 Decoded IR Superblock interpreter + `wasm32 simd128` (always used in CLI and differential testing) with optional escalation to shared ISA-agnostic **`crates/core/jit-wasm`** dynamic WASM-JIT in the Web Worker to sustain dual-SH-2 workloads comfortably within **≤ 14.0 ms**.
 - **SCU (System Control Unit) & SMPC**:
   - **SCU DSP**: Clean-room `14.3 MHz` 32-bit Harvard VLIW geometry/math coprocessor (`256 × 32-bit` Program RAM, 4 × 64-word Data RAM banks, ALU/multiplier parallel issue, DMA D0 transfers) plus 3-level SCU indirect/direct DMA (A-Bus/B-Bus/Work RAM) and prioritized interrupt controller.
   - **SMPC**: Master/Slave reset & clock-speed switching, RTC calendar clock, region code reporting, and `INTBACK` peripheral polling state machine.
@@ -57,10 +57,10 @@
 
 ## 5. Strict Phase 16 Verification & Exit Criteria
 
-1. **Tier 1 (CPUs / DSP / Optical)**: `cpu-sh2` ISA, delay-slot, `MAC`, `DIVU`, cache/scratchpad, DMAC, and Master↔Slave bus coherency unit suites 100% pass (bit-identical across Stage 1 IR & Stage 2 `runtime-jit`); SCU DSP, `cpu-m68k` + SCSP, and `cdrom-drive` `.chd` tests pass.
+1. **Tier 1 (CPUs / DSP / Optical)**: `cpu-sh2` ISA, delay-slot, `MAC`, `DIVU`, cache/scratchpad, DMAC, and Master↔Slave bus coherency unit suites 100% pass (bit-identical across Stage 1 IR & Stage 2 `core/jit-wasm`); SCU DSP, `cpu-m68k` + SCSP, and `cdrom-drive` `.chd` tests pass.
 2. **Tier 2 (Manifest-Fetched Open Test Suites)**: Open Saturn homebrew (`libyaul` / Jo Engine open suites) testing Dual SH-2 sync, SCU DSP, VDP1 (quads, Gouraud, mesh), VDP2 (`NBG0`–`3`, `RBG0`/`RBG1`, line scroll, windows, color calc), SCSP FM/PCM, and CD Block pass in CLI CI.
 3. **Tier 3 (Dual Determinism & Parity)**: Guest RAM, audio, SaveState, and `GpuCommandBuffer` (`SHADER_SATURN_VDP1`) bit-exact across CLI & WASM; WebGPU primary & WebGL2 fallback outputs verified; `wasmulator compare` passes local oracle checks.
-4. **Performance**: 700 MiB `.chd`/`.cue` boots instantaneously via `FileReaderSync` without OOM; Web Worker **≤ 14.0 ms** (with optional `runtime-jit`), CLI **≥ 3× realtime**, gzipped `wasmulator-saturn.wasm` **≤ 1.6 MiB**, SaveState ≤ 50 ms, compliance/SBOM green.
+4. **Performance**: 700 MiB `.chd`/`.cue` boots instantaneously via `FileReaderSync` without OOM; Web Worker **≤ 14.0 ms** (with optional `core/jit-wasm`), CLI **≥ 3× realtime**, gzipped `wasmulator-saturn.wasm` **≤ 1.6 MiB**, SaveState ≤ 50 ms, compliance/SBOM green.
 5. **Functional-Category Local QA Checklist** *(local developer verification; zero commercial titles/hashes committed)*:
    - **Dual SH-2 + VDP1 Distorted Quads & `4×` Scaling**: High-frame-rate 3D racing/action scene exercising Master+Slave SH-2 parallelism, SCU DSP transforms, Gouraud/mesh quads, and VDP1 Virtual RTT within ≤ 14.0 ms.
    - **VDP2 `RBG0`/`RBG1` Rotation, Line Scroll & Color Calculation**: Complex multi-layer scene combining `NBG0`–`NBG3` parallax, rotated 3D planes, window clipping, and translucent priority compositing.

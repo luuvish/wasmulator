@@ -35,7 +35,7 @@
 - **CD-ROM² / Super CD-ROM² / Arcade Card (Reuses Phase 8 `crates/chips/cdrom-drive`)**:
   - Mounts `.cue/.bin` and `.chd` disc images via synchronous `BlockStorage` (`FileReaderSync` / OPFS Pin + 64 KiB LRU).
   - SCSI command controller, **OKI MSM5205 ADPCM** (`64 KiB` ADPCM RAM), Red Book **CD-DA** stereo playback, `64 KiB` / `256 KiB` CD RAM, **Arcade Card (`2 MiB` DRAM + 4 auto-increment ports)**, and `2 KiB` **BRAM** backup RAM persisted to OPFS.
-  - All audio (PSG + ADPCM + CD-DA) feeds `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+  - All audio (PSG + ADPCM + CD-DA) feeds `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 - **HuCard Mappers**: Standard up to 1 MiB, Street Fighter II 2.5 MiB bank-switched mapper, Populous on-card RAM, and Ten no Koe Bank BRAM.
 
 ---

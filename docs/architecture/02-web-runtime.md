@@ -12,14 +12,14 @@ Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary w
 - **Implemented — Post-v1 Wave 1 (Phases 6–13, 9 modules)**: `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, `wasmulator-pce.wasm`, `wasmulator-pc88.wasm`, `wasmulator-md.wasm`, `wasmulator-sms.wasm`, `wasmulator-x68k.wasm`, `wasmulator-pc98.wasm`
 - **Planned — Post-v1 Wave 1 remaining (Phases 14–15, 2 modules)**: `wasmulator-n64.wasm`, `wasmulator-dc.wasm`
 - **Planned — Post-v1 Wave 2 (Phases 16–21, 15 modules incl. promoted `32x` & `mcd`)**: `wasmulator-saturn.wasm`, `wasmulator-32x.wasm`, `wasmulator-neogeo.wasm`, `wasmulator-cps.wasm`, `wasmulator-ws.wasm`, `wasmulator-ngp.wasm`, `wasmulator-vb.wasm`, `wasmulator-dos.wasm`, `wasmulator-fmtowns.wasm`, `wasmulator-mcd.wasm`, `wasmulator-c64.wasm`, `wasmulator-amiga.wasm`, `wasmulator-coleco.wasm`, `wasmulator-atari.wasm`, `wasmulator-lynx.wasm`
-- **Planned — Post-v1 Wave 3 Next-Gen 3D (Phases 22–25, 4 modules)**: `wasmulator-3ds.wasm`, `wasmulator-gc.wasm`, `wasmulator-ps2.wasm`, `wasmulator-vita.wasm` *(all 4 build for `wasm32 + simd128` for best-effort deterministic browser play, and achieve strict 60fps `≤ 14.0 ms` when paired with the Optional Local Native Bridge in Section 7)*
+- **Planned — Post-v1 Wave 3 Next-Gen 3D (Phases 22–25, 4 modules)**: `wasmulator-3ds.wasm`, `wasmulator-gc.wasm`, `wasmulator-ps2.wasm`, `wasmulator-vita.wasm` *(all 4 build for `wasm32 + simd128` for best-effort deterministic browser play, and achieve strict 60fps `≤ 14.0 ms` when paired with the Optional Local Native Server in Section 7)*
 
 ### Dynamic Loading Lifecycle (`CoreInstance`)
 1. Main UI loads the minimal Vanilla TS shell (~25–45 KiB gzipped).
-2. User picks a system or drops a local media file (auto-detected by extension & header), or launches a file directly from a Local Native Bridge directory.
+2. User picks a system or drops a local media file (auto-detected by extension & header), or launches a file directly from a Local Native Server directory.
 3. Shell instantiates a `CoreInstance`:
    - **Default (`WasmHybridCore`)**: spawns/reuses a Dedicated **Emulator Web Worker** and dynamically instantiates `wasmulator-<system>.wasm` via `WebAssembly.instantiateStreaming`, querying `SystemDescriptor` over the **Hybrid ABI** and initializing fixed linear-memory hot buffers.
-   - **Bridge-Paired (`LocalBridgeCore`, Phase 5.5+)**: opens a `BridgeProtocol v1` session over `ws://127.0.0.1:<port>` to `wasmulator bridge` or `@wasmulator/bridge` (`crates/bridge-core`) and receives the exact same `SystemDescriptor`.
+   - **Server-Paired (`LocalServerCore`, Phase 5.5+)**: opens a `LocalServerProtocol v1` session over `ws://127.0.0.1:<port>` to `wasmulator serve` or `@wasmulator/server` (`crates/host/server`) and receives the exact same `SystemDescriptor`.
 4. Main Thread configures Canvas viewport(s), `AudioWorklet`, dynamic input bindings (plus responsive neutral SVG virtual controls), firmware slots, and storage handles identically in both modes.
 
 ---
@@ -80,7 +80,7 @@ apps/web/src/renderer/
     - **N64**: WebGPU runs **Compute Shader parallel LLE RDP** (pixel-exact RDRAM effects + `1×–4×` scaling) alongside HLE `SHADER_N64_RDP`; WebGL2 falls back cleanly to HLE `SHADER_N64_RDP` vertex/fragment rendering.
     - **Dreamcast**: WebGPU runs full per-pixel **Order-Independent Transparency (OIT)** translucent sorting & modifier volumes in `SHADER_DC_PVR2`; WebGL2 falls back cleanly to approximate depth-peel / alpha-sort rendering.
   - **Host `wgpu` First-Class + Best-Effort Browser WebGPU (Wave 3: 3DS, GameCube, PS2, PS Vita)**:
-    - When paired with the Local Native Bridge (Section 7), all rendering runs natively on **host `wgpu`** (Metal / Vulkan / DX12), unlocking compute shaders, framebuffer feedback, dual-source blending, and persistent pipeline caches required by PS2 GS and PS Vita GXM.
+    - When paired with the Local Native Server (Section 7), all rendering runs natively on **host `wgpu`** (`crates/host/renderer-wgpu`, Metal / Vulkan / DX12), unlocking compute shaders, framebuffer feedback, dual-source blending, and persistent pipeline caches required by PS2 GS and PS Vita GXM.
     - In pure in-browser `wasm32` mode, Wave 3 targets use browser WebGPU best-effort (with approximate fallback where browser limits apply).
 - **Official `1×–4×` Internal 3D Resolution Scaling**:
   - Users can select `1×`, `2×`, `3×`, or `4×` 3D render target resolution on all 3D systems.
@@ -99,7 +99,7 @@ apps/web/src/renderer/
   - **Optional Auto-Frameskip**: Disabled by default on 8/16-bit; user-toggleable (especially helpful on lower-end laptops for heavy NDS/PSP scenes).
 - **Fast-Forward & Rewind**:
   - **Fast-Forward**: `2×`, `4×`, or uncapped modes with audio cleanly muted/ramped to zero.
-  - **Rewind**: `1×` or `2×` smooth reverse playback stepping back through the Dirty-Page XOR+`lz4` ring buffer with audio muted (64 MiB cap in `wasm32`, configurable 256–512 MiB on Local Native Bridge; default Off in `wasm32` for high-RAM Wave 3 targets like PS Vita — see [`03-storage-and-savestate.md`](03-storage-and-savestate.md)).
+  - **Rewind**: `1×` or `2×` smooth reverse playback stepping back through the Dirty-Page XOR+`lz4` ring buffer with audio muted (64 MiB cap in `wasm32`, configurable 256–512 MiB on Local Native Server; default Off in `wasm32` for high-RAM Wave 3 targets like PS Vita — see [`03-storage-and-savestate.md`](03-storage-and-savestate.md)).
 - **Audio Pipeline (`AudioWorklet` + 16-Tap+ SIMD Sinc DRC)**:
   - Host `AudioContext` targets `48000` Hz stereo (`44100` Hz auto-adapted via actual `sampleRate`).
   - Ring buffer capacity `4096–8192` stereo frames (~85–171 ms; currently `8192` frames in `apps/web`), target watermark `1024–2048` stereo frames (~21–43 ms; currently `2048` frames in the hardened NDS/3D audio pipeline).
@@ -108,7 +108,7 @@ apps/web/src/renderer/
 
 ---
 
-## 5. PSP WebCodecs Media & `sceUtility` UI Bridge
+## 5. PSP WebCodecs Media & `sceUtility` UI Integration
 
 - **Async `WebCodecs` H.264 Prefetch (`sceMpeg`)**:
   - When `sys-psp` submits compressed H.264 access units, the Worker feeds a non-blocking `VideoDecoder` prefetch ring buffer (1–2 frame lead time). Synchronous `run_frame()` consumes the latest ready decoded frame (holding the previous frame on initial latency) without ever awaiting inside Rust/WASM.
@@ -120,47 +120,47 @@ apps/web/src/renderer/
 
 ## 6. Pure Vanilla TypeScript UI & Accessibility
 
-- **Zero Framework Dependencies**: Native DOM, CSS custom properties, and lightweight Web Components (`<wmul-toolbar>`, `<wmul-input-mapper>`, `<wmul-storage-panel>`, `<wmul-cheat-panel>`, `<wmul-hud>`, and `<wmul-bridge-panel>` in `apps/web/src/ui/components/wmul-bridge-panel.ts` for Local Native Bridge pairing, adaptive transport override, and jailed library browsing).
-- **Local Native Bridge Client & Static Isolation Headers**:
-  - `apps/web/src/bridge/` implements the zero-dependency TypeScript bridge layer: `protocol.ts` (`BridgeProtocol v1` binary wire codec), `lz4-tile-decoder.ts` (clean-room LZ4 raw block / 32×32 dirty-tile reconstructor + adaptive `WebCodecs` video presenter), `core-instance.ts` (unified `CoreInstance` interface shared by `WasmHybridCore` and `LocalBridgeCore`), and `local-bridge-core.ts` (loopback WebSocket transport, URL-fragment token stripping, 4P rumble/HUD telemetry, and Dual Media chunk streaming).
+- **Zero Framework Dependencies**: Native DOM, CSS custom properties, and lightweight Web Components (`<wmul-toolbar>`, `<wmul-input-mapper>`, `<wmul-storage-panel>`, `<wmul-cheat-panel>`, `<wmul-hud>`, and `<wmul-server-panel>` in `apps/web/src/ui/components/wmul-server-panel.ts` for Local Native Server pairing, adaptive transport override, and jailed library browsing).
+- **Local Native Server Client & Static Isolation Headers**:
+  - `apps/web/src/server/` implements the zero-dependency TypeScript local server client layer: `protocol.ts` (`LocalServerProtocol v1` binary wire codec), `lz4-tile-decoder.ts` (clean-room LZ4 raw block / 32×32 dirty-tile reconstructor + adaptive `WebCodecs` video presenter), `core-instance.ts` (unified `CoreInstance` interface shared by `WasmHybridCore` and `LocalServerCore`), and `local-server-core.ts` (loopback WebSocket transport, `#server=` URL-fragment token stripping via `parseServerFragment`, 4P rumble/HUD telemetry, and Dual Media chunk streaming).
   - `apps/web/public/_headers` configures `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for static hosts (Cloudflare Pages / Netlify), activating Mode A `SharedArrayBuffer` automatically with zero-config Mode B `Transferable` fallback where custom headers are unavailable.
 - **Local 4P + Rumble + Secondary LCD + Responsive Virtual Touch Controls**:
   - Supports up to **4 local Web Gamepads** (Phase 4.5+ 128B `InputFrame` with 6 axes/player including analog triggers) plus `vibrationActuator` **Rumble** feedback and split keyboard layouts.
   - Supports secondary display rendering (`display_id = 1`) for NDS & 3DS dual screens and **Dreamcast VMU `48×32` LCD** panel.
   - Auto-generated responsive touch controller overlays rendered with **original neutral MIT SVGs** (zero vendor logos or trademarked button glyphs).
-- **Live Telemetry HUD**: Worker/Bridge frame time (ms), GPU time (ms), audio buffer fill %, active runtime & transport mode (`WASM [SAB/Transferable]` vs `Native Bridge [Raw/LZ4 or WebCodecs]`), active GPU backend (`WebGPU` / `WebGL2` / `Host wgpu`), active CPU backend (`IR+SIMD` / `WASM-JIT` / `Cranelift`), and Rewind buffer usage (MiB).
+- **Live Telemetry HUD**: Worker/Server frame time (ms), GPU time (ms), audio buffer fill %, active runtime & transport mode (`Pure WASM [SAB/Transferable]` vs `Local Server [Raw/LZ4 or WebCodecs]`), active GPU backend (`WebGPU` / `WebGL2` / `Host wgpu`), active CPU backend (`IR+SIMD` / `WASM-JIT` / `Cranelift`), and Rewind buffer usage (MiB).
 
 ---
 
-## 7. Optional Local Native Bridge Transport (Implemented — Phase 5.5)
+## 7. Optional Local Native Server Transport (Implemented — Phase 5.5)
 
-`apps/web` runs 100% standalone in the browser with zero installation, and optionally pairs with a **Local Native Bridge** (`LocalBridgeCore` implementing `CoreInstance`) to run all 35 systems natively on 64-bit host hardware with **Cranelift JIT** (`crates/runtime-native-jit`) and unified **host `wgpu`** rendering. See [`06-local-native-bridge.md`](06-local-native-bridge.md) for the complete protocol, security, and implementation specification.
+`apps/web` runs 100% standalone in the browser with zero installation, and optionally pairs with a **Local Native Server** (`LocalServerCore` implementing `CoreInstance`) to run all 35 systems natively on 64-bit host hardware with **Cranelift JIT** (`crates/core/jit-native`) and standalone unified **host `wgpu`** rendering (`crates/host/renderer-wgpu`). See [`06-local-native-server.md`](06-local-native-server.md) for the complete protocol, security, and implementation specification.
 
-### A. Dual First-Class Bridges & Connection Security
-- **Identical `BridgeProtocol v1` Wire Contract**: `apps/web` connects transparently to either:
-  1. **Pure Rust Single-Binary Bridge**: `wasmulator bridge` (`apps/cli`, zero Node.js dependency, zero FFI overhead).
-  2. **Node.js `napi-rs` Bridge**: `npx @wasmulator/bridge` (`crates/napi-bridge` + `apps/bridge-node`, zero Rust toolchain required).
-  Both embed the exact same shared **`crates/bridge-core`** engine.
+### A. Dual First-Class Server Hosts & Connection Security
+- **Identical `LocalServerProtocol v1` Wire Contract**: `apps/web` connects transparently to either:
+  1. **Pure Rust Single-Binary Server**: `wasmulator serve` (`apps/cli`, zero Node.js dependency, zero FFI overhead).
+  2. **Node.js `napi-rs` Server**: `npx @wasmulator/server` (`crates/host/server-napi` + `apps/server`, zero Rust toolchain required).
+  Both embed the exact same shared Tier-3 stack (**`crates/host/server`** composing **`crates/host/engine`** + **`crates/host/renderer-wgpu`**).
 - **Strict Loopback + Pairing Token + Origin Allowlist**:
   - Binds strictly to **`127.0.0.1`** loopback by default (never `0.0.0.0` without explicit opt-in).
   - Hosted HTTPS `apps/web` connects over `ws://127.0.0.1:<port>` authenticated with a **one-time pairing token** and a **strict HTTP `Origin` allowlist** (preventing unauthorized cross-site WebSocket hijacking from other tabs).
 - **`--serve-web` Mode (Safari & Mixed-Content Compatibility)**:
-  - Running `wasmulator bridge --serve-web` (or `npx @wasmulator/bridge --serve-web`) serves the static `apps/web` bundle locally on `http://localhost:<port>` alongside the WebSocket endpoint, guaranteeing smooth pairing on Safari and browsers enforcing strict HTTPS→loopback mixed-content policies with zero custom TLS certificates.
+  - Running `wasmulator serve --serve-web` (or `npx @wasmulator/server --serve-web`) serves the static `apps/web` bundle locally on `http://localhost:<port>` alongside the WebSocket endpoint, guaranteeing smooth pairing on Safari and browsers enforcing strict HTTPS→loopback mixed-content policies with zero custom TLS certificates.
 
 ### B. Unified Host `wgpu` Canvas Presentation & Adaptive Video/Audio
-- Whenever connected to the local bridge, **every system renders natively via host `wgpu`** (Metal / Vulkan / DX12) inside `crates/bridge-core`, eliminating browser WebGPU driver inconsistencies and enabling full Wave 3 GPU capabilities.
+- Whenever connected to the local server, **every system renders natively via host `wgpu`** (`crates/host/renderer-wgpu`, Metal / Vulkan / DX12), eliminating browser WebGPU driver inconsistencies and enabling full Wave 3 GPU capabilities.
 - **Adaptive Local Video Transport**:
   - **`1×` / low-res (`≤ 640×480`)**: Streams **Lossless Raw / LZ4 dirty-tile** frames (`< 0.5 ms` loopback, pixel-exact) directly to the browser canvas (preserving built-in/custom `.wshader.json` post-shaders client-side if desired).
   - **`2×–4×` / high-res (`> 640×480` / HD)**: Streams **low-latency intra / zero-B-frame hardware H.264 / AV1** decoded on the client via browser **`WebCodecs` `VideoDecoder`** directly onto the canvas (with a manual lossless raw toggle for pixel-purists).
 - **Audio**: Streams uncompressed **48 kHz stereo `f32` PCM** directly into `apps/web`'s existing `AudioWorklet` ring buffer with DRC.
 
 ### C. Dual Media Source
-- **0-Copy Host File Access (`std::fs::File`)**: Users can browse and launch ROMs/ISOs from configured local directories on the bridge machine with zero copying (instant seeks on 4.7 GiB PS2 DVDs and 1–4 GiB 3DS/GC/Vita dumps) and native save persistence.
-- **Browser Drag-and-Drop Fallback**: Dropping a local file into the browser UI continues working seamlessly — streaming chunks on demand to the connected bridge or running locally in pure in-browser WASM.
+- **0-Copy Host File Access (`std::fs::File`)**: Users can browse and launch ROMs/ISOs from configured local directories on the server machine with zero copying (instant seeks on 4.7 GiB PS2 DVDs and 1–4 GiB 3DS/GC/Vita dumps) and native save persistence.
+- **Browser Drag-and-Drop Fallback**: Dropping a local file into the browser UI continues working seamlessly — streaming chunks on demand to the connected local server or running locally in pure in-browser WASM.
 
 ### D. Packaging & Distribution Channels
 | Channel | Artifact | Distribution |
 | --- | --- | --- |
 | **Static Web SPA (`apps/web`)** | Zero-install Vanilla TS + `.wasm` bundle | **GitHub Pages / Cloudflare Pages** (COOP/COEP headers for SAB primary + automatic Transferable fallback) |
-| **Rust CLI & Bridge (`wasmulator`)** | Native single binary (CLI + TUI + `wasmulator bridge`) | **GitHub Releases** prebuilt archives (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`), **Homebrew**, and **`cargo install`** |
-| **Node.js `napi-rs` Bridge (`@wasmulator/bridge`)** | npm package + prebuilt platform `.node` binaries | **npm registry** (`npx @wasmulator/bridge` with zero Rust compiler required) |
+| **Rust CLI & Local Server (`wasmulator`)** | Native single binary (CLI + TUI + `wasmulator serve`) | **GitHub Releases** prebuilt archives (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`), **Homebrew**, and **`cargo install`** |
+| **Node.js `napi-rs` Server (`@wasmulator/server`)** | npm package + prebuilt platform `.node` binaries | **npm registry** (`npx @wasmulator/server` with zero Rust compiler required) |

@@ -19,7 +19,7 @@
 - **Reused Sound CPU (`crates/chips/cpu-z80`, Phase 2)**: Zilog Z80A @ `3.072 MHz` executing out of `4 KiB` shared RAM (`$7000`–`$7FFF` on TLCS-900H bus) with TLCS-900H↔Z80 command latch, IRQ, and NMI synchronization.
 - **Reused Audio (`crates/chips/sound-sn76489`, Phase 11 — T6W28 Stereo Variant) + Dual 8-Bit DACs**:
   - Extends `sound-sn76489` with the Toshiba **T6W28 dual-PSG stereo variant** (3 tone channels on Left port, noise channel on Right port, independent L/R channel attenuation) plus **dual 8-bit stereo PCM DACs** (`$A2`/`$A3`, CPU or MicroDMA driven).
-  - Mixed natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+  - Mixed natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 
 ---
 

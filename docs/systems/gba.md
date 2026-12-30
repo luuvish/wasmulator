@@ -39,7 +39,7 @@
 
 - **Audio**:
   - 4 DMG legacy PSG channels (2 pulse with sweep, 1 wave with 32/64-sample dual banks, 1 LFSR noise) + **Dual 8-bit Signed Direct Sound FIFOs (`DMA Sound A/B`)** fed by Timers 0/1.
-  - Mixed natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+  - Mixed natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 - **Cartridge Save & RTC Persistence**:
   - Auto-detection of **SRAM (32 KiB)**, **EEPROM (512 B / 8 KiB)**, **Flash 64 KiB / 128 KiB** (Macronix/Sanyo/SST/Panasonic command sets), and **GPIO Seiko S-3511A RTC**; persisted automatically to OPFS (2s debounced flush + `BroadcastChannel` multi-tab lock guard).
   - Clean architecture seam preserved for the separate **Platform v2 Track** NDS Slot-2 GBA cartridge linkage.

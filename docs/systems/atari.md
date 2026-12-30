@@ -38,7 +38,7 @@
 - **Audio**:
   - **TIA 2-Channel Polynomial Audio** (both 2600 & 7800): 4/5/9-bit LFSR polynomial counters (`AUDC0/1`), 5-bit frequency dividers (`AUDF0/1`), and 4-bit volume DACs (`AUDV0/1`).
   - **Optional Cartridge POKEY (7800)**: Clean-room 4-channel **Atari POKEY** (mapped at `$4000` or `$0450` per `.a78` header) supporting 8/16-bit paired dividers, 4/5/9/17-bit poly-noise, high-pass filters, and 4-bit volume-only PCM.
-  - Mixed natively into `runtime-common`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
+  - Mixed natively into `crates/core/runtime`'s **16-tap+ SIMD windowed-Sinc 48 kHz DRC resampler**.
 - **Atari 2600 Bankswitching Mappers**:
   - Clean heuristic & metadata auto-detection across **`2K/4K`**, **`F8`** (8K + Superchip RAM), **`F6`** (16K + SC), **`F4`** (32K + SC), **`FE`**, **`E0`**, **`E7`**, **`3F`**, **`FA`** (256B RAM), **`UA`**, and **`DPC` / `DPC+`** (data fetchers, fractional counters, 3-voice music fetcher).
 - **Atari 7800 `.a78` Mappers & Persistence**:

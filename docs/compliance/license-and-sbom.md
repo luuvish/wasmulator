@@ -33,16 +33,16 @@ Because `wasmulator` is distributed under the MIT License, **copyleft dependenci
 - `Unicode-3.0`, `Unicode-DFS-2016` (for Rust standard Unicode tables)
 
 ### Key Runtime Dependencies (Implemented)
-- **Rust Core / Storage / Optical / JIT (Implemented)**: `serde` + `postcard` (`MIT`/`Apache-2.0`), `lz4_flex` (`MIT`), `miniz_oxide` (`MIT`/`Apache-2.0`/`Zlib`), `wasm-bindgen` + `js-sys` (`MIT`/`Apache-2.0`), `crates/chips/cdrom-drive` pure-Rust `.cue/.bin/.chd`/ISO9660/XA-ADPCM codecs (`MIT`, backed by `miniz_oxide` & `lz4_flex`), and `crates/runtime-jit` zero-dependency pure-Rust dynamic WASM-JIT (`MIT`).
+- **Rust Core / Storage / Optical / JIT (Implemented)**: `serde` + `postcard` (`MIT`/`Apache-2.0`), `lz4_flex` (`MIT`), `miniz_oxide` (`MIT`/`Apache-2.0`/`Zlib`), `wasm-bindgen` + `js-sys` (`MIT`/`Apache-2.0`), `crates/chips/cdrom-drive` pure-Rust `.cue/.bin/.chd`/ISO9660/XA-ADPCM codecs (`MIT`, backed by `miniz_oxide` & `lz4_flex`), and `crates/core/jit-wasm` (`wasmulator-jit-wasm`) zero-dependency pure-Rust dynamic WASM-JIT (`MIT`).
 - **CLI / Full TUI (Implemented)**: `clap` (`MIT`/`Apache-2.0`), `toml` (`MIT`/`Apache-2.0`), `png` (`MIT`/`Apache-2.0`), `ratatui` (`MIT`), `crossterm` (`MIT`), optional feature-gated `cpal` (`Apache-2.0`) under `tui-audio` (disabled in headless CI builds).
-- **Local Native Bridge & 64-bit JIT (Implemented — Phase 5.5)**: `wgpu` `30` (`MIT`/`Apache-2.0`, pure-Rust unified host Metal/Vulkan/DX12 renderer in `crates/bridge-core`), **Cranelift `0.138`** (`cranelift-codegen` / `cranelift-jit`, **`Apache-2.0 WITH LLVM-exception`**, pure-Rust ARM64/x86-64 native JIT in `crates/runtime-native-jit` with zero C++/LLVM dependency), **`napi-rs` `3`** (`MIT`, Node.js bindings in `crates/napi-bridge` / `apps/bridge-node` for `@wasmulator/bridge`, with zero runtime npm dependencies), and `sha1` / `base64` / `getrandom` (`MIT`/`Apache-2.0`, RFC 6455 WebSocket handshake and pairing-token entropy).
+- **Local Native Server & 64-bit JIT (Implemented — Phase 5.5)**: `wgpu` `30` (`MIT`/`Apache-2.0`, pure-Rust standalone unified host Metal/Vulkan/DX12 renderer in `crates/host/renderer-wgpu` / `wasmulator-renderer-wgpu`), **Cranelift `0.138`** (`cranelift-codegen` / `cranelift-jit`, **`Apache-2.0 WITH LLVM-exception`**, pure-Rust ARM64/x86-64 native JIT in `crates/core/jit-native` / `wasmulator-jit-native` with zero C++/LLVM dependency), **`napi-rs` `3`** (`MIT`, Node.js bindings in `crates/host/server-napi` / `apps/server` for `@wasmulator/server`, with zero runtime npm dependencies), and `sha1` / `base64` / `getrandom` (`MIT`/`Apache-2.0`, RFC 6455 WebSocket handshake and pairing-token entropy in `crates/host/server` / `wasmulator-local-server`).
 - **Web (`apps/web`, Implemented)**: Vite + pure Vanilla TypeScript (zero UI framework runtime dependencies; tiny auditable npm tree).
-- **PSP & Bridge Media**: Browser **WebCodecs** API for H.264/AV1 (zero GPL FFmpeg dependency) + MIT/Apache-2.0/BSD pure-Rust audio decoders (`sound-psp`, `sound-psx-spu`) only.
+- **PSP & Local Server Media**: Browser **WebCodecs** API for H.264/AV1 (zero GPL FFmpeg dependency) + MIT/Apache-2.0/BSD pure-Rust audio decoders (`sound-psp`, `sound-psx-spu`) only.
 
 ### Automated Enforcement
 - **Rust (`crates/`, `apps/cli`)**: Enforced by [`deny.toml`](../../deny.toml) via `cargo deny check licenses advisories bans sources`.
   - Unknown registries, unknown git sources, wildcard versions, and yanked crates are denied.
-- **Web & Node Bridge (`apps/web`, `apps/bridge-node`)**: Enforced in both `.github/workflows/ci.yml` and `.github/workflows/compliance.yml` via `license-checker-rseidelsohn --production --onlyAllow ...` (plus manifest verification ensuring `MIT` licensing and zero runtime npm dependencies across `apps/bridge-node` and its 5 platform addon packages).
+- **Web & Node Server (`apps/web`, `apps/server`)**: Enforced in both `.github/workflows/ci.yml` and `.github/workflows/compliance.yml` via `license-checker-rseidelsohn --production --onlyAllow ...` (plus manifest verification ensuring `MIT` licensing and zero runtime npm dependencies across `apps/server` and its 5 platform addon packages).
 
 ## 3. Automated SBOM (Software Bill of Materials)
 
@@ -50,8 +50,8 @@ To maintain complete supply-chain transparency on every CI build and release (`.
 
 - **Rust SBOM**: Generated in CycloneDX JSON format (`wasmulator-rust-sbom.cdx.json`) using `cargo-cyclonedx`.
 - **Web SBOM**: Generated in CycloneDX JSON format (`wasmulator-web-sbom.cdx.json`) using `@cyclonedx/cyclonedx-npm`.
-- **Node Bridge SBOM (`@wasmulator/bridge`)**: Generated in CycloneDX JSON format (`wasmulator-bridge-node-sbom.cdx.json`) using `@cyclonedx/cyclonedx-npm --omit optional`.
-- **Release Artifacts**: Every tagged release attaches all three CycloneDX SBOM files (`wasmulator-rust-sbom.cdx.json`, `wasmulator-web-sbom.cdx.json`, and `wasmulator-bridge-node-sbom.cdx.json`) and a consolidated `THIRD_PARTY_NOTICES.md` generated from the dependency graph.
+- **Node Server SBOM (`@wasmulator/server`)**: Generated in CycloneDX JSON format (`wasmulator-server-sbom.cdx.json`) using `@cyclonedx/cyclonedx-npm --omit optional`.
+- **Release Artifacts**: Every tagged release attaches all three CycloneDX SBOM files (`wasmulator-rust-sbom.cdx.json`, `wasmulator-web-sbom.cdx.json`, and `wasmulator-server-sbom.cdx.json`) and a consolidated `THIRD_PARTY_NOTICES.md` generated from the dependency graph.
 
 ## 4. Repository Contamination Guardrails
 
