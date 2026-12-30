@@ -18,7 +18,7 @@ use crate::mips::{decode_vr4300, execute_op, sext32};
 use crate::{BusVr4300, Vr4300State};
 
 /// Maximum number of pre-decoded micro-ops stored in one cached basic block.
-pub const MAX_BLOCK_OPS: usize = 32;
+pub const MAX_BLOCK_OPS: usize = 64;
 
 /// Page shift matching 4 KiB Fastmem pages (`4096` bytes).
 pub const PAGE_SHIFT: u32 = 12;
@@ -107,6 +107,32 @@ impl BlockExecutor for InterpreterExecutor {
     fn invalidate_all(&mut self) {}
 }
 
+/// Detected `COP0 Count` polling spin-wait loop pattern for O(1) cycle-exact fast-skip.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CountWaitLoop {
+    None,
+    /// `mfc0 rt, Count; subu rd, rt, start; sltu rc, rd, limit; bne/bnel rc, $0, self; nop`
+    SubuSltuBne {
+        rt: u8,
+        rd: u8,
+        rc: u8,
+        start_reg: u8,
+        limit_reg: u8,
+    },
+    /// `mfc0 rt, Count; subu rd, target, rt; bgtz/bgtzl rd, self; nop`
+    SubuBgtz {
+        rt: u8,
+        rd: u8,
+        target_reg: u8,
+    },
+    /// `mfc0 rt, Count; subu rd, rt, target; bltz/bltzl rd, self; nop`
+    SubuBltz {
+        rt: u8,
+        rd: u8,
+        target_reg: u8,
+    },
+}
+
 /// One pre-decoded VR4300i basic block residing strictly within a single 4 KiB physical page.
 #[derive(Clone, Debug)]
 pub struct DecodedBlock {
@@ -126,6 +152,8 @@ pub struct DecodedBlock {
     pub(crate) has_branch_pair: bool,
     /// True if block is an unconditional pure self-spin (`b self; nop` or `j self; nop`).
     pub(crate) is_idle_loop: bool,
+    /// Detected `COP0 Count` polling spin-wait pattern (`CountWaitLoop::None` for normal blocks).
+    pub(crate) count_wait_loop: CountWaitLoop,
     /// True if every op in `ops[..len]` is lowerable by Stage 2A/2B JIT.
     pub(crate) all_jit_supported: bool,
     /// Whether this slot holds a valid decoded block.
@@ -146,6 +174,7 @@ impl DecodedBlock {
             len: 0,
             has_branch_pair: false,
             is_idle_loop: false,
+            count_wait_loop: CountWaitLoop::None,
             all_jit_supported: false,
             valid: false,
             ops: [DecodedOp::empty(); MAX_BLOCK_OPS],
@@ -194,6 +223,12 @@ impl DecodedBlock {
         self.is_idle_loop
     }
 
+    /// True if the block is a `COP0 Count` polling spin-wait loop accelerated in O(1).
+    #[inline]
+    pub const fn is_count_wait_loop(&self) -> bool {
+        !matches!(self.count_wait_loop, CountWaitLoop::None)
+    }
+
     /// True if every instruction in this block is lowerable by Stage 2A/2B JIT.
     #[inline]
     pub const fn all_jit_supported(&self) -> bool {
@@ -221,6 +256,102 @@ fn is_unconditional_self_branch(op: DecodedOp, start_pc: u64) -> bool {
             op.a == 0 && delay_pc.wrapping_add(sext32(op.imm)) == start_pc
         }
         _ => false,
+    }
+}
+
+/// Detect libdragon / MIPS III `COP0 Count` polling spin-wait loops for O(1)
+/// bit-exact cycle advancement.
+#[inline]
+fn detect_count_wait_loop(
+    ops: &[DecodedOp],
+    has_branch_pair: bool,
+    start_pc: u64,
+) -> CountWaitLoop {
+    if !has_branch_pair {
+        return CountWaitLoop::None;
+    }
+    match ops.len() {
+        5 => {
+            let op0 = ops[0];
+            let op1 = ops[1];
+            let op2 = ops[2];
+            let op3 = ops[3];
+            let op4 = ops[4];
+            if op0.kind == OpKind::Mfc0
+                && op0.c == crate::cop0::reg::COUNT
+                && op0.b != 0
+                && op1.kind == OpKind::Subu
+                && op1.a == op0.b
+                && op1.c != 0
+                && op1.b != op0.b
+                && op1.b != op1.c
+                && op2.kind == OpKind::Sltu
+                && op2.a == op1.c
+                && op2.c != 0
+                && op2.b != op0.b
+                && op2.b != op1.c
+                && op2.b != op2.c
+                && op1.b != op2.c
+                && matches!(op3.kind, OpKind::Bne | OpKind::Bnel)
+                && ((op3.a == op2.c && op3.b == 0) || (op3.a == 0 && op3.b == op2.c))
+                && op4.kind == OpKind::Nop
+            {
+                let delay_pc = start_pc.wrapping_add(16);
+                if delay_pc.wrapping_add(sext32(op3.imm)) == start_pc {
+                    return CountWaitLoop::SubuSltuBne {
+                        rt: op0.b,
+                        rd: op1.c,
+                        rc: op2.c,
+                        start_reg: op1.b,
+                        limit_reg: op2.b,
+                    };
+                }
+            }
+            CountWaitLoop::None
+        }
+        4 => {
+            let op0 = ops[0];
+            let op1 = ops[1];
+            let op2 = ops[2];
+            let op3 = ops[3];
+            if op0.kind == OpKind::Mfc0
+                && op0.c == crate::cop0::reg::COUNT
+                && op0.b != 0
+                && op1.kind == OpKind::Subu
+                && op1.c != 0
+                && op3.kind == OpKind::Nop
+            {
+                let delay_pc = start_pc.wrapping_add(12);
+                if delay_pc.wrapping_add(sext32(op2.imm)) == start_pc {
+                    if op1.b == op0.b
+                        && op1.a != op0.b
+                        && op1.a != op1.c
+                        && matches!(op2.kind, OpKind::Bgtz | OpKind::Bgtzl)
+                        && op2.a == op1.c
+                    {
+                        return CountWaitLoop::SubuBgtz {
+                            rt: op0.b,
+                            rd: op1.c,
+                            target_reg: op1.a,
+                        };
+                    }
+                    if op1.a == op0.b
+                        && op1.b != op0.b
+                        && op1.b != op1.c
+                        && matches!(op2.kind, OpKind::Bltz | OpKind::Bltzl)
+                        && op2.a == op1.c
+                    {
+                        return CountWaitLoop::SubuBltz {
+                            rt: op0.b,
+                            rd: op1.c,
+                            target_reg: op1.b,
+                        };
+                    }
+                }
+            }
+            CountWaitLoop::None
+        }
+        _ => CountWaitLoop::None,
     }
 }
 
@@ -288,6 +419,7 @@ pub(crate) fn decode_block_into<B: BusVr4300>(
         && has_branch_pair
         && is_unconditional_self_branch(slot.ops[0], start_pc)
         && slot.ops[1].kind == OpKind::Nop;
+    let count_wait_loop = detect_count_wait_loop(&slot.ops[..count], has_branch_pair, start_pc);
 
     slot.start_pc = start_pc;
     slot.start_paddr = start_paddr;
@@ -297,6 +429,7 @@ pub(crate) fn decode_block_into<B: BusVr4300>(
     slot.len = count as u8;
     slot.has_branch_pair = has_branch_pair;
     slot.is_idle_loop = is_idle_loop;
+    slot.count_wait_loop = count_wait_loop;
     slot.all_jit_supported = all_jit;
     slot.valid = true;
 }
@@ -422,6 +555,13 @@ impl DecodedBlockCache {
         idx
     }
 
+    /// Immutable access to a decoded cache slot previously returned by [`Self::lookup_or_decode`].
+    #[cfg(feature = "jit-wasm")]
+    #[inline]
+    pub(crate) fn slot(&self, idx: usize) -> &DecodedBlock {
+        &self.entries[idx]
+    }
+
     /// Execute one already-decoded block slot `idx` with budget `remaining_cycles`,
     /// invoking `on_page_dirty(phys_page)` for every physical 4 KiB page written by stores.
     /// Returns `(added_cycles, yielded)`.
@@ -436,19 +576,115 @@ impl DecodedBlockCache {
         let block_len = usize::from(self.entries[idx].len);
         let block_phys_page = self.entries[idx].phys_page;
         let is_idle_loop = self.entries[idx].is_idle_loop;
+        let count_wait_loop = self.entries[idx].count_wait_loop;
         let has_branch_pair = self.entries[idx].has_branch_pair;
 
-        // Fast-path: pure unconditional self-spin loop (`b .; nop` / `j .; nop`).
-        if is_idle_loop && remaining_cycles >= 2 {
-            let cap = match state.cop0.cycles_until_timer_irq() {
-                Some(d) => remaining_cycles.min(d),
-                None => remaining_cycles,
-            };
-            let even_skip = cap & !1;
+        // Compute exact safe cycle cap before COP0 `Count`/`Compare` timer IRQ (`IP7`)
+        // can become pending (callers have already checked `check_pending_interrupt`).
+        let timer_cap = match state.cop0.cycles_until_timer_irq() {
+            Some(d) => remaining_cycles.min(d),
+            None => remaining_cycles,
+        };
+
+        // Fast-path 1: pure unconditional self-spin loop (`b .; nop` / `j .; nop`).
+        if is_idle_loop && timer_cap >= 2 {
+            let even_skip = timer_cap & !1;
             if even_skip >= 2 {
                 bus.idle_cycles(even_skip);
                 state.advance_cycles(even_skip);
                 return (even_skip, bus.should_yield());
+            }
+        }
+
+        // Fast-path 2: O(1) bit-exact `COP0 Count` polling spin-wait loop (`wait_ticks`).
+        match count_wait_loop {
+            CountWaitLoop::None => {}
+            CountWaitLoop::SubuSltuBne {
+                rt,
+                rd,
+                rc,
+                start_reg,
+                limit_reg,
+            } => {
+                if timer_cap >= 5 && state.cop0.cop0_usable() {
+                    let limit64 = state.read_gpr(limit_reg);
+                    if limit64 > 0 && limit64 <= 0x7FFF_FFFF {
+                        let limit32 = limit64 as u32;
+                        let start32 = state.read_gpr(start_reg) as u32;
+                        let c0 = state.cop0.count();
+                        let h0 = u64::from(state.cop0.count_half);
+                        let diff0 = c0.wrapping_sub(start32);
+                        if diff0 < limit32 {
+                            let ticks_needed = u64::from(limit32 - diff0);
+                            let max_taken_i = (2 * ticks_needed - 1 - h0) / 5;
+                            let taken_iters = max_taken_i + 1;
+                            let k = taken_iters.min(u64::from(timer_cap / 5));
+                            if k >= 1 {
+                                let last_i = k - 1;
+                                let last_count =
+                                    c0.wrapping_add(((5 * last_i + h0) >> 1) as u32);
+                                let last_diff = last_count.wrapping_sub(start32);
+                                state.write_gpr(rt, sext32(last_count));
+                                state.write_gpr(rd, sext32(last_diff));
+                                state.write_gpr(rc, 1);
+                                let skip = (5 * k) as u32;
+                                bus.idle_cycles(skip);
+                                state.advance_cycles(skip);
+                                return (skip, bus.should_yield());
+                            }
+                        }
+                    }
+                }
+            }
+            CountWaitLoop::SubuBgtz { rt, rd, target_reg } => {
+                if timer_cap >= 4 && state.cop0.cop0_usable() {
+                    let target32 = state.read_gpr(target_reg) as u32;
+                    let c0 = state.cop0.count();
+                    let h0 = u64::from(state.cop0.count_half);
+                    let diff0 = target32.wrapping_sub(c0) as i32;
+                    if diff0 > 0 {
+                        let ticks_needed = diff0 as u64;
+                        let max_taken_i = (ticks_needed - 1) / 2;
+                        let taken_iters = max_taken_i + 1;
+                        let k = taken_iters.min(u64::from(timer_cap / 4));
+                        if k >= 1 {
+                            let last_i = k - 1;
+                            let last_count = c0.wrapping_add(((4 * last_i + h0) >> 1) as u32);
+                            let last_diff = target32.wrapping_sub(last_count);
+                            state.write_gpr(rt, sext32(last_count));
+                            state.write_gpr(rd, sext32(last_diff));
+                            let skip = (4 * k) as u32;
+                            bus.idle_cycles(skip);
+                            state.advance_cycles(skip);
+                            return (skip, bus.should_yield());
+                        }
+                    }
+                }
+            }
+            CountWaitLoop::SubuBltz { rt, rd, target_reg } => {
+                if timer_cap >= 4 && state.cop0.cop0_usable() {
+                    let target32 = state.read_gpr(target_reg) as u32;
+                    let c0 = state.cop0.count();
+                    let h0 = u64::from(state.cop0.count_half);
+                    let diff0 = c0.wrapping_sub(target32) as i32;
+                    if diff0 < 0 {
+                        let ticks_needed = i64::from(diff0).unsigned_abs();
+                        let max_taken_i = (ticks_needed - 1) / 2;
+                        let taken_iters = max_taken_i + 1;
+                        let k = taken_iters.min(u64::from(timer_cap / 4));
+                        if k >= 1 {
+                            let last_i = k - 1;
+                            let last_count = c0.wrapping_add(((4 * last_i + h0) >> 1) as u32);
+                            let last_diff = last_count.wrapping_sub(target32);
+                            state.write_gpr(rt, sext32(last_count));
+                            state.write_gpr(rd, sext32(last_diff));
+                            let skip = (4 * k) as u32;
+                            bus.idle_cycles(skip);
+                            state.advance_cycles(skip);
+                            return (skip, bus.should_yield());
+                        }
+                    }
+                }
             }
         }
 
@@ -460,12 +696,8 @@ impl DecodedBlockCache {
         };
 
         for op_idx in 0..straight_end {
-            if added >= remaining_cycles {
+            if added >= timer_cap {
                 return (added, false);
-            }
-            if state.check_pending_interrupt(bus) {
-                added = added.saturating_add(1);
-                return (added, bus.should_yield());
             }
 
             let op = self.entries[idx].ops[op_idx];
@@ -482,7 +714,10 @@ impl DecodedBlockCache {
                     self.invalidate_page(p1);
                     on_page_dirty(p1);
                 }
-                if p0 == block_phys_page || p1 == block_phys_page {
+                if p0 == block_phys_page
+                    || p1 == block_phys_page
+                    || bus.external_irq_mask() != 0
+                {
                     break_block = true;
                 }
             }
@@ -501,12 +736,7 @@ impl DecodedBlockCache {
         }
 
         // Execute pre-resolved (branch, delay_slot) pair if present.
-        if has_branch_pair && added < remaining_cycles {
-            if state.check_pending_interrupt(bus) {
-                added = added.saturating_add(1);
-                return (added, bus.should_yield());
-            }
-
+        if has_branch_pair && added < timer_cap {
             let branch_op = self.entries[idx].ops[block_len - 2];
             let delay_op = self.entries[idx].ops[block_len - 1];
             let delay_pc = state.pc.wrapping_add(4);
@@ -521,7 +751,8 @@ impl DecodedBlockCache {
             }
 
             // If branch-likely was NOT taken, `state.pc` skipped to `branch_pc + 8`;
-            // otherwise `state.pc == delay_pc` and we execute the pre-decoded delay slot.
+            // otherwise `state.pc == delay_pc` and we execute the pre-decoded delay slot
+            // (interrupts are architecturally masked inside delay slots, so check `remaining_cycles`).
             if state.pc == delay_pc && added < remaining_cycles {
                 let dres = execute_op(state, bus, delay_op);
                 added = added.saturating_add(dres.cycles);

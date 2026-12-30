@@ -24,9 +24,7 @@ use wasmulator_jit_wasm::{
     WasmJitCompiler, CACHE_SLOTS, DEFAULT_HOT_THRESHOLD,
 };
 
-use crate::cache::{
-    decode_block_into, BlockExecutor, DecodedBlock, DecodedBlockCache, PAGE_MASK,
-};
+use crate::cache::{BlockExecutor, DecodedBlock, DecodedBlockCache, PAGE_MASK};
 use crate::cop0::PrivilegeMode;
 use crate::jit_lower::{
     invalidate_ir_range, is_kseg01_pc, jit_ctx_off, lower_vr4300_block_to_ir, pack_state_to_ctx,
@@ -83,7 +81,6 @@ pub struct Vr4300WasmJitBackend<H: WasmBlockHost = EmbeddedWasmRunner> {
     /// Exact max cycle count for each direct-mapped slot in `wasm_cache`.
     slot_cycles: Box<[u32]>,
     ir_fallback: DecodedBlockCache,
-    scratch_block: DecodedBlock,
     ctx: [u8; jit_ctx_off::SIZE],
     last_icache_epoch: u64,
     last_tlb_epoch: u64,
@@ -120,7 +117,6 @@ impl<H: WasmBlockHost> Vr4300WasmJitBackend<H> {
             wasm_cache: BlockCodeCache::with_hot_threshold(host, hot_threshold),
             slot_cycles: vec![0u32; CACHE_SLOTS].into_boxed_slice(),
             ir_fallback: DecodedBlockCache::new(),
-            scratch_block: DecodedBlock::empty(),
             ctx: [0u8; jit_ctx_off::SIZE],
             last_icache_epoch: 0,
             last_tlb_epoch: 0,
@@ -353,8 +349,7 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Vr4300WasmJitBackend<H> {
             if kernel_kseg01 {
                 let start_pc32 = start_pc as u32;
                 if let CacheProbe::PromoteNeeded = self.wasm_cache.probe_and_count(start_pc32) {
-                    decode_block_into(bus, &mut self.scratch_block, start_pc, start_paddr, 0, 0);
-                    match lower_vr4300_block_to_ir(&self.scratch_block) {
+                    match lower_vr4300_block_to_ir(self.ir_fallback.slot(ir_idx)) {
                         Some(ir_block) => {
                             let max_block_cycles = ir_block.guest_cycles;
                             if let Ok(slot_idx) = self
@@ -376,17 +371,19 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Vr4300WasmJitBackend<H> {
 
             // 8. Stage 1 IR fallback (cold blocks, partial-budget tails, COP0/TLB/FPU/syscalls).
             self.ir_hits = self.ir_hits.wrapping_add(1);
-            let mut dirty_pages = [0u32; 8];
+            let mut dirty_pages = [0u32; 16];
             let mut dirty_len = 0usize;
             let mut dirty_overflow = false;
             let (added, yielded) =
                 self.ir_fallback
                     .run_decoded_slot_with_hook(ir_idx, state, bus, budget, |p| {
-                        if dirty_len < dirty_pages.len() {
-                            dirty_pages[dirty_len] = p;
-                            dirty_len += 1;
-                        } else {
-                            dirty_overflow = true;
+                        if !dirty_pages[..dirty_len].contains(&p) {
+                            if dirty_len < dirty_pages.len() {
+                                dirty_pages[dirty_len] = p;
+                                dirty_len += 1;
+                            } else {
+                                dirty_overflow = true;
+                            }
                         }
                     });
             elapsed = elapsed.saturating_add(added);

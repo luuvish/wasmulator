@@ -349,3 +349,84 @@ fn test_mi_external_irq_bev_vectors_erl_bypass_tlbwr_and_dcache() {
     cpu.step_block(&mut bus, 6);
     assert_eq!(cpu.gpr(3), 0x0000_24C0);
 }
+
+#[test]
+fn test_cop0_reset_values_epc_error_epc_and_unmapped_tlb_refill() {
+    use wasmulator_cpu_mips_vr4300i::cop0::{TlbEntry, TLB_ENTRIES};
+
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = Vr4300Cpu::new();
+
+    // 1. Hardware reset register values: EPC & ErrorEPC = u64::MAX, cold-boot Status = 0x3400_0000, Cause = 0.
+    assert_eq!(cpu.cop0().epc(), u64::MAX);
+    assert_eq!(cpu.cop0().error_epc(), u64::MAX);
+    assert_eq!(cpu.cop0().status(), 0x3400_0000);
+    assert_eq!(cpu.cop0().cause(), 0);
+    assert_eq!(cpu.cop0().tlb.len(), TLB_ENTRIES);
+    for (i, entry) in cpu.cop0().tlb.iter().enumerate() {
+        assert_eq!(*entry, TlbEntry::UNMAPPED, "TLB slot {i} must start UNMAPPED");
+    }
+
+    // TLBR on slot 0 must read back unmapped KSEG0 EntryHi (R=3, VPN2=0xFF_8000_0000, ASID=0).
+    cpu.cop0_mut().write32(c0::INDEX, 0);
+    cpu.cop0_mut().tlb_read();
+    assert_eq!(cpu.cop0().read64(c0::ENTRY_HI), 0xC000_00FF_8000_0000);
+    assert_eq!(cpu.cop0().read32(c0::ENTRY_LO0), 0);
+    assert_eq!(cpu.cop0().read32(c0::ENTRY_LO1), 0);
+    assert_eq!(cpu.cop0().read32(c0::PAGE_MASK), 0);
+
+    // TLBP for 0x0000_0000 must miss (Index.P bit 31 set).
+    cpu.cop0_mut().write64(c0::ENTRY_HI, 0);
+    cpu.cop0_mut().tlb_probe();
+    assert_ne!(cpu.cop0().index() & 0x8000_0000, 0);
+
+    // 2. Unmapped KUSEG 0x0000_0010 read/write with UX=0, KX=0 -> 32-bit TLB Refill (+0x000), NOT +0x180!
+    cpu.set_pc32(0x8000_0400);
+    cpu.set_gpr(1, 0x0000_0010);
+    bus.load_program(0x0400, &[lw(2, 0, 1), sw(2, 0, 1)]);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), sext32(0x8000_0000), "unmapped 0x10 read must jump to TLB Refill +0x000");
+    assert_eq!(
+        (cpu.cop0().cause() & cause::EXC_CODE_MASK) >> 2,
+        ExceptionCode::TlbLoad as u32
+    );
+    assert_eq!(cpu.cop0().bad_vaddr(), 0x0000_0010);
+
+    cpu.cop0_mut().set_status(0x3400_0000);
+    cpu.set_pc32(0x8000_0404);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), sext32(0x8000_0000), "unmapped 0x10 write must jump to TLB Refill +0x000");
+    assert_eq!(
+        (cpu.cop0().cause() & cause::EXC_CODE_MASK) >> 2,
+        ExceptionCode::TlbStore as u32
+    );
+    assert_eq!(cpu.cop0().bad_vaddr(), 0x0000_0010);
+
+    // 3. With 64-bit addressing enabled (KX=1 in Kernel mode), unmapped 0x0000_0010 read/write -> XTLB Refill (+0x080)!
+    cpu.cop0_mut().set_status(0x3400_0000 | status::KX);
+    cpu.set_pc32(0x8000_0400);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), sext32(0x8000_0080), "KX=1 unmapped 0x10 read must jump to XTLB Refill +0x080");
+    assert_eq!(
+        (cpu.cop0().cause() & cause::EXC_CODE_MASK) >> 2,
+        ExceptionCode::TlbLoad as u32
+    );
+
+    cpu.cop0_mut().set_status(0x3400_0000 | status::KX);
+    cpu.set_pc32(0x8000_0404);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), sext32(0x8000_0080), "KX=1 unmapped 0x10 write must jump to XTLB Refill +0x080");
+    assert_eq!(
+        (cpu.cop0().cause() & cause::EXC_CODE_MASK) >> 2,
+        ExceptionCode::TlbStore as u32
+    );
+
+    // 4. Direct translate check in User mode (KSU=2) with UX=1 -> TlbRefill64 (+0x080)!
+    cpu.cop0_mut().set_status(status::KSU_MASK & (2 << 3) | status::UX);
+    let err_r = cpu.cop0().translate(0x0000_0010, AccessType::Load).unwrap_err();
+    assert_eq!(err_r.code, ExceptionCode::TlbLoad);
+    assert_eq!(err_r.vector, ExceptionVectorKind::TlbRefill64);
+    let err_w = cpu.cop0().translate(0x0000_0010, AccessType::Store).unwrap_err();
+    assert_eq!(err_w.code, ExceptionCode::TlbStore);
+    assert_eq!(err_w.vector, ExceptionVectorKind::TlbRefill64);
+}

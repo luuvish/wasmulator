@@ -212,6 +212,19 @@ pub struct TlbEntry {
 }
 
 impl TlbEntry {
+    /// Unmapped KSEG0 TLB slot (`EntryHi = 0xFFFF_FFFF_8000_0000`, `V=0`, `G=0`),
+    /// matching real N64 PIF / `osUnmapTLBAll` so unmapped KUSEG accesses (`0x0000_0000..`)
+    /// miss cleanly to the TLB Refill vector (`+0x000`/`+0x080`) rather than TLB Invalid (`+0x180`).
+    pub const UNMAPPED: Self = Self {
+        page_mask: 0,
+        region: 3,
+        asid: 0,
+        global: false,
+        vpn2: 0x0000_00FF_8000_0000,
+        entry_lo0: 0,
+        entry_lo1: 0,
+    };
+
     /// Extract the half-page size in bytes (`4 KiB`..`16 MiB`) for this entry.
     #[inline(always)]
     pub const fn page_size_bytes(&self) -> u32 {
@@ -371,19 +384,13 @@ impl Cop0State {
         let mut regs = [0u64; 32];
         regs[reg::RANDOM as usize] = 31;
         regs[reg::STATUS as usize] = Self::DEFAULT_STATUS as u64;
+        regs[reg::EPC as usize] = u64::MAX;
         regs[reg::PRID as usize] = Self::DEFAULT_PRID as u64;
         regs[reg::CONFIG as usize] = Self::DEFAULT_CONFIG as u64;
+        regs[reg::ERROR_EPC as usize] = u64::MAX;
         Self {
             regs,
-            tlb: [TlbEntry {
-                page_mask: 0,
-                region: 0,
-                asid: 0,
-                global: false,
-                vpn2: 0,
-                entry_lo0: 0,
-                entry_lo1: 0,
-            }; TLB_ENTRIES],
+            tlb: [TlbEntry::UNMAPPED; TLB_ENTRIES],
             count_half: 0,
             timer_armed: false,
             tlb_epoch: 0,

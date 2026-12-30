@@ -112,9 +112,9 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
             0x1D => make!(OpKind::Dmultu, rs, rt, 0, 0, 0, FLAG_JIT_SUPPORTED),
             0x1E => make!(OpKind::Ddiv, rs, rt, 0, 0, 0, FLAG_JIT_SUPPORTED),
             0x1F => make!(OpKind::Ddivu, rs, rt, 0, 0, 0, FLAG_JIT_SUPPORTED),
-            0x20 => make!(OpKind::Add, rs, rt, rd, 0, 0, 0),
+            0x20 => make!(OpKind::Add, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
             0x21 => make!(OpKind::Addu, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
-            0x22 => make!(OpKind::Sub, rs, rt, rd, 0, 0, 0),
+            0x22 => make!(OpKind::Sub, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
             0x23 => make!(OpKind::Subu, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
             0x24 => make!(OpKind::And, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
             0x25 => make!(OpKind::Or, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
@@ -122,11 +122,13 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
             0x27 => make!(OpKind::Nor, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
             0x2A => make!(OpKind::Slt, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
             0x2B => make!(OpKind::Sltu, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
-            0x2C => make!(OpKind::Dadd, rs, rt, rd, 0, 0, 0),
+            0x2C => make!(OpKind::Dadd, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
             0x2D => make!(OpKind::Daddu, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
-            0x2E => make!(OpKind::Dsub, rs, rt, rd, 0, 0, 0),
+            0x2E => make!(OpKind::Dsub, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
             0x2F => make!(OpKind::Dsubu, rs, rt, rd, 0, 0, FLAG_JIT_SUPPORTED),
-            0x30..=0x34 | 0x36 => make!(OpKind::TrapReg, rs, rt, 0, funct, 0, 0),
+            0x30..=0x34 | 0x36 => {
+                make!(OpKind::TrapReg, rs, rt, 0, funct, 0, FLAG_JIT_SUPPORTED)
+            }
             0x38 => make!(OpKind::Dsll, rs, rt, rd, sa, 0, FLAG_JIT_SUPPORTED),
             0x3A => make!(OpKind::Dsrl, rs, rt, rd, sa, 0, FLAG_JIT_SUPPORTED),
             0x3B => make!(OpKind::Dsra, rs, rt, rd, sa, 0, FLAG_JIT_SUPPORTED),
@@ -174,7 +176,15 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
                 branch_offset_u32(imm16),
                 FLAG_BRANCH | FLAG_BRANCH_LIKELY | FLAG_JIT_SUPPORTED,
             ),
-            0x08..=0x0C | 0x0E => make!(OpKind::TrapImm, rs, 0, 0, rt, sext16_u32(imm16), 0),
+            0x08..=0x0C | 0x0E => make!(
+                OpKind::TrapImm,
+                rs,
+                0,
+                0,
+                rt,
+                sext16_u32(imm16),
+                FLAG_JIT_SUPPORTED,
+            ),
             0x10 => make!(
                 OpKind::Bltzal,
                 rs,
@@ -271,7 +281,15 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
         ),
 
         // ---- Immediate Integer ALU ----
-        0x08 => make!(OpKind::Addi, rs, rt, 0, 0, sext16_u32(imm16), 0),
+        0x08 => make!(
+            OpKind::Addi,
+            rs,
+            rt,
+            0,
+            0,
+            sext16_u32(imm16),
+            FLAG_JIT_SUPPORTED,
+        ),
         0x09 => make!(
             OpKind::Addiu,
             rs,
@@ -424,7 +442,15 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
         ),
 
         // ---- 64-bit Immediate ALU & Unaligned 64-bit Loads ----
-        0x18 => make!(OpKind::Daddi, rs, rt, 0, 0, sext16_u32(imm16), 0),
+        0x18 => make!(
+            OpKind::Daddi,
+            rs,
+            rt,
+            0,
+            0,
+            sext16_u32(imm16),
+            FLAG_JIT_SUPPORTED,
+        ),
         0x19 => make!(
             OpKind::Daddiu,
             rs,
@@ -434,8 +460,24 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
             sext16_u32(imm16),
             FLAG_JIT_SUPPORTED,
         ),
-        0x1A => make!(OpKind::Ldl, rs, rt, 0, 0, sext16_u32(imm16), FLAG_MEM_OP),
-        0x1B => make!(OpKind::Ldr, rs, rt, 0, 0, sext16_u32(imm16), FLAG_MEM_OP),
+        0x1A => make!(
+            OpKind::Ldl,
+            rs,
+            rt,
+            0,
+            0,
+            sext16_u32(imm16),
+            FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
+        ),
+        0x1B => make!(
+            OpKind::Ldr,
+            rs,
+            rt,
+            0,
+            0,
+            sext16_u32(imm16),
+            FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
+        ),
 
         // ---- Integer Loads ----
         0x20 => make!(
@@ -456,7 +498,15 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
             sext16_u32(imm16),
             FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
         ),
-        0x22 => make!(OpKind::Lwl, rs, rt, 0, 0, sext16_u32(imm16), FLAG_MEM_OP),
+        0x22 => make!(
+            OpKind::Lwl,
+            rs,
+            rt,
+            0,
+            0,
+            sext16_u32(imm16),
+            FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
+        ),
         0x23 => make!(
             OpKind::Lw,
             rs,
@@ -484,7 +534,15 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
             sext16_u32(imm16),
             FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
         ),
-        0x26 => make!(OpKind::Lwr, rs, rt, 0, 0, sext16_u32(imm16), FLAG_MEM_OP),
+        0x26 => make!(
+            OpKind::Lwr,
+            rs,
+            rt,
+            0,
+            0,
+            sext16_u32(imm16),
+            FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
+        ),
         0x27 => make!(
             OpKind::Lwu,
             rs,
@@ -521,7 +579,7 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
             0,
             0,
             sext16_u32(imm16),
-            FLAG_STORE | FLAG_MEM_OP,
+            FLAG_STORE | FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
         ),
         0x2B => make!(
             OpKind::Sw,
@@ -539,7 +597,7 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
             0,
             0,
             sext16_u32(imm16),
-            FLAG_STORE | FLAG_MEM_OP,
+            FLAG_STORE | FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
         ),
         0x2D => make!(
             OpKind::Sdr,
@@ -548,7 +606,7 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
             0,
             0,
             sext16_u32(imm16),
-            FLAG_STORE | FLAG_MEM_OP,
+            FLAG_STORE | FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
         ),
         0x2E => make!(
             OpKind::Swr,
@@ -557,7 +615,7 @@ pub const fn decode_vr4300(raw: u32) -> DecodedOp {
             0,
             0,
             sext16_u32(imm16),
-            FLAG_STORE | FLAG_MEM_OP,
+            FLAG_STORE | FLAG_MEM_OP | FLAG_JIT_SUPPORTED,
         ),
         0x2F => make!(
             OpKind::Cache,
@@ -739,6 +797,11 @@ pub fn execute_op<B: BusVr4300>(
     let insn_pc = cpu.pc;
     let next_pc = insn_pc.wrapping_add(4);
     let in_delay_slot = cpu.in_delay_slot;
+    let branch_delay_pc = if in_delay_slot {
+        cpu.delay_slot_pc
+    } else {
+        next_pc
+    };
 
     // Helper closure for raising a general exception cleanly.
     macro_rules! trap_general {
@@ -1173,106 +1236,106 @@ pub fn execute_op<B: BusVr4300>(
 
         // ---- Jumps & Branches ----
         OpKind::J => {
-            let target = (next_pc & 0xFFFF_FFFF_F000_0000) | u64::from(op.imm);
-            finish_branch(cpu, next_pc, target, true)
+            let target = (branch_delay_pc & 0xFFFF_FFFF_F000_0000) | u64::from(op.imm);
+            finish_branch(cpu, branch_delay_pc, target, true)
         }
         OpKind::Jal => {
-            let target = (next_pc & 0xFFFF_FFFF_F000_0000) | u64::from(op.imm);
+            let target = (branch_delay_pc & 0xFFFF_FFFF_F000_0000) | u64::from(op.imm);
             cpu.write_gpr(31, insn_pc.wrapping_add(8));
-            finish_branch(cpu, next_pc, target, true)
+            finish_branch(cpu, branch_delay_pc, target, true)
         }
         OpKind::Jr => {
             let target = cpu.read_gpr(op.a);
-            finish_branch(cpu, next_pc, target, true)
+            finish_branch(cpu, branch_delay_pc, target, true)
         }
         OpKind::Jalr => {
             let target = cpu.read_gpr(op.a);
             cpu.write_gpr(op.c, insn_pc.wrapping_add(8));
-            finish_branch(cpu, next_pc, target, true)
+            finish_branch(cpu, branch_delay_pc, target, true)
         }
         OpKind::Beq => {
             let taken = cpu.read_gpr(op.a) == cpu.read_gpr(op.b);
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bne => {
             let taken = cpu.read_gpr(op.a) != cpu.read_gpr(op.b);
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Blez => {
             let taken = (cpu.read_gpr(op.a) as i64) <= 0;
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bgtz => {
             let taken = (cpu.read_gpr(op.a) as i64) > 0;
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bltz => {
             let taken = (cpu.read_gpr(op.a) as i64) < 0;
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bgez => {
             let taken = (cpu.read_gpr(op.a) as i64) >= 0;
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bltzal => {
             let taken = (cpu.read_gpr(op.a) as i64) < 0;
             cpu.write_gpr(31, insn_pc.wrapping_add(8));
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bgezal => {
             let taken = (cpu.read_gpr(op.a) as i64) >= 0;
             cpu.write_gpr(31, insn_pc.wrapping_add(8));
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Beql => {
             let taken = cpu.read_gpr(op.a) == cpu.read_gpr(op.b);
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch_likely(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch_likely(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bnel => {
             let taken = cpu.read_gpr(op.a) != cpu.read_gpr(op.b);
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch_likely(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch_likely(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Blezl => {
             let taken = (cpu.read_gpr(op.a) as i64) <= 0;
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch_likely(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch_likely(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bgtzl => {
             let taken = (cpu.read_gpr(op.a) as i64) > 0;
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch_likely(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch_likely(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bltzl => {
             let taken = (cpu.read_gpr(op.a) as i64) < 0;
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch_likely(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch_likely(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bgezl => {
             let taken = (cpu.read_gpr(op.a) as i64) >= 0;
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch_likely(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch_likely(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bltzall => {
             let taken = (cpu.read_gpr(op.a) as i64) < 0;
             cpu.write_gpr(31, insn_pc.wrapping_add(8));
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch_likely(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch_likely(cpu, branch_delay_pc, target, taken)
         }
         OpKind::Bgezall => {
             let taken = (cpu.read_gpr(op.a) as i64) >= 0;
             cpu.write_gpr(31, insn_pc.wrapping_add(8));
-            let target = next_pc.wrapping_add(sext32(op.imm));
-            finish_branch_likely(cpu, next_pc, target, taken)
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
+            finish_branch_likely(cpu, branch_delay_pc, target, taken)
         }
 
         // ---- Integer Loads ----
@@ -1966,11 +2029,11 @@ pub fn execute_op<B: BusVr4300>(
             let want_true = (op.sub & 1) != 0;
             let likely = (op.sub & 2) != 0;
             let taken = cpu.cop1.cond() == want_true;
-            let target = next_pc.wrapping_add(sext32(op.imm));
+            let target = branch_delay_pc.wrapping_add(sext32(op.imm));
             if likely {
-                finish_branch_likely(cpu, next_pc, target, taken)
+                finish_branch_likely(cpu, branch_delay_pc, target, taken)
             } else {
-                finish_branch(cpu, next_pc, target, taken)
+                finish_branch(cpu, branch_delay_pc, target, taken)
             }
         }
         OpKind::Cop1FmtS => {

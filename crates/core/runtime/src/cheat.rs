@@ -2312,6 +2312,42 @@ impl PsxGameSharkProgram {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct PsxGameSharkDecoder;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum GameShark12HexSystem {
+    Ps1,
+    N64,
+}
+
+impl GameShark12HexSystem {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ps1 => "PS1 GameShark",
+            Self::N64 => "N64 GameShark",
+        }
+    }
+
+    const fn expected_u32(self) -> &'static str {
+        match self {
+            Self::Ps1 => "8 hex digits for PS1 GameShark command+address word",
+            Self::N64 => "8 hex digits for N64 GameShark command+address word",
+        }
+    }
+
+    const fn expected_u16(self) -> &'static str {
+        match self {
+            Self::Ps1 => "4 hex digits for PS1 GameShark value word",
+            Self::N64 => "4 hex digits for N64 GameShark value word",
+        }
+    }
+
+    const fn expected_line(self) -> &'static str {
+        match self {
+            Self::Ps1 => "8-hex + 4-hex or 12-hex PS1 GameShark code",
+            Self::N64 => "8-hex + 4-hex or 12-hex N64 GameShark code",
+        }
+    }
+}
+
 impl PsxGameSharkDecoder {
     fn strip_hex_prefix(tok: &str) -> &str {
         tok.strip_prefix("0x")
@@ -2326,35 +2362,38 @@ impl PsxGameSharkDecoder {
         Ok(())
     }
 
-    fn parse_word_u32(tok: &str) -> Result<u32, CheatDecodeError> {
+    fn parse_word_u32(tok: &str, sys: GameShark12HexSystem) -> Result<u32, CheatDecodeError> {
         let hex = Self::strip_hex_prefix(tok);
         Self::validate_hex(hex)?;
         if hex.len() != 8 {
             return Err(CheatDecodeError::InvalidLength {
-                expected: "8 hex digits for PS1 GameShark command+address word",
+                expected: sys.expected_u32(),
                 actual: hex.len(),
             });
         }
         u32::from_str_radix(hex, 16).map_err(|_| {
-            CheatDecodeError::InvalidSyntax(format!("invalid PS1 GameShark hex '{tok}'"))
+            CheatDecodeError::InvalidSyntax(format!("invalid {} hex '{tok}'", sys.label()))
         })
     }
 
-    fn parse_word_u16(tok: &str) -> Result<u16, CheatDecodeError> {
+    fn parse_word_u16(tok: &str, sys: GameShark12HexSystem) -> Result<u16, CheatDecodeError> {
         let hex = Self::strip_hex_prefix(tok);
         Self::validate_hex(hex)?;
         if hex.len() != 4 {
             return Err(CheatDecodeError::InvalidLength {
-                expected: "4 hex digits for PS1 GameShark value word",
+                expected: sys.expected_u16(),
                 actual: hex.len(),
             });
         }
         u16::from_str_radix(hex, 16).map_err(|_| {
-            CheatDecodeError::InvalidSyntax(format!("invalid PS1 GameShark hex '{tok}'"))
+            CheatDecodeError::InvalidSyntax(format!("invalid {} hex '{tok}'", sys.label()))
         })
     }
 
-    fn parse_lines(code: &str) -> Result<Vec<(u32, u16)>, CheatDecodeError> {
+    fn parse_lines(
+        code: &str,
+        sys: GameShark12HexSystem,
+    ) -> Result<Vec<(u32, u16)>, CheatDecodeError> {
         let mut lines = Vec::new();
         for segment in code.split(['\n', ';']) {
             let no_comment = segment
@@ -2375,11 +2414,12 @@ impl PsxGameSharkDecoder {
                 if let Some((lhs, rhs)) = tok.split_once('-') {
                     if rhs.contains('-') {
                         return Err(CheatDecodeError::InvalidSyntax(format!(
-                            "unexpected multiple '-' in PS1 GameShark code '{tok}'"
+                            "unexpected multiple '-' in {} code '{tok}'",
+                            sys.label()
                         )));
                     }
-                    let w0 = Self::parse_word_u32(lhs)?;
-                    let w1 = Self::parse_word_u16(rhs)?;
+                    let w0 = Self::parse_word_u32(lhs, sys)?;
+                    let w1 = Self::parse_word_u16(rhs, sys)?;
                     lines.push((w0, w1));
                     i += 1;
                     continue;
@@ -2390,12 +2430,14 @@ impl PsxGameSharkDecoder {
                 if hex.len() == 12 {
                     let w0 = u32::from_str_radix(&hex[0..8], 16).map_err(|_| {
                         CheatDecodeError::InvalidSyntax(format!(
-                            "invalid PS1 GameShark hex '{tok}'"
+                            "invalid {} hex '{tok}'",
+                            sys.label()
                         ))
                     })?;
                     let w1 = u16::from_str_radix(&hex[8..12], 16).map_err(|_| {
                         CheatDecodeError::InvalidSyntax(format!(
-                            "invalid PS1 GameShark hex '{tok}'"
+                            "invalid {} hex '{tok}'",
+                            sys.label()
                         ))
                     })?;
                     lines.push((w0, w1));
@@ -2403,21 +2445,22 @@ impl PsxGameSharkDecoder {
                 } else if hex.len() == 8 {
                     let Some(&tok1) = tokens.get(i + 1) else {
                         return Err(CheatDecodeError::InvalidLength {
-                            expected: "4 hex digits for PS1 GameShark value word",
+                            expected: sys.expected_u16(),
                             actual: 0,
                         });
                     };
                     let w0 = u32::from_str_radix(hex, 16).map_err(|_| {
                         CheatDecodeError::InvalidSyntax(format!(
-                            "invalid PS1 GameShark hex '{tok}'"
+                            "invalid {} hex '{tok}'",
+                            sys.label()
                         ))
                     })?;
-                    let w1 = Self::parse_word_u16(tok1)?;
+                    let w1 = Self::parse_word_u16(tok1, sys)?;
                     lines.push((w0, w1));
                     i += 2;
                 } else {
                     return Err(CheatDecodeError::InvalidLength {
-                        expected: "8-hex + 4-hex or 12-hex PS1 GameShark code",
+                        expected: sys.expected_line(),
                         actual: hex.len(),
                     });
                 }
@@ -2433,7 +2476,7 @@ impl PsxGameSharkDecoder {
     /// Parses a single-line or multi-line PS1 GameShark / Action Replay script into an
     /// executable [`PsxGameSharkProgram`].
     pub fn parse_program(code: &str) -> Result<PsxGameSharkProgram, CheatDecodeError> {
-        let lines = Self::parse_lines(code)?;
+        let lines = Self::parse_lines(code, GameShark12HexSystem::Ps1)?;
         let mut ops: Vec<PsxGameSharkOp> = Vec::with_capacity(lines.len());
         let mut pending_conds: Vec<usize> = Vec::new();
 
@@ -2944,7 +2987,7 @@ impl N64GameSharkDecoder {
     /// Parses a single-line or multi-line N64 GameShark / PAR script into an executable
     /// [`N64GameSharkProgram`].
     pub fn parse_program(code: &str) -> Result<N64GameSharkProgram, CheatDecodeError> {
-        let lines = PsxGameSharkDecoder::parse_lines(code)?;
+        let lines = PsxGameSharkDecoder::parse_lines(code, GameShark12HexSystem::N64)?;
         let mut ops: Vec<N64GameSharkOp> = Vec::with_capacity(lines.len());
         let mut pending_conds: Vec<usize> = Vec::new();
 
@@ -7115,12 +7158,32 @@ mod tests {
         assert_eq!(&rdram[0x0304..0x0306], &[0x01, 0x20]);
         assert_eq!(&rdram[0x0306..0x0308], &[0x01, 0x30]);
 
-        // Reject malformed/unsupported opcodes cleanly.
+        // Reject malformed/unsupported opcodes cleanly and ensure error messages say "N64 GameShark" (never "PS1 GameShark").
         assert!(N64GameSharkDecoder::parse_program("D0000100 0001").is_err());
         assert!(N64GameSharkDecoder::parse_program("50000002 0001\n81000100 0001").is_err());
         assert!(N64GameSharkDecoder::parse_program("50010202 0001\n81000100 0001").is_err());
         assert!(N64GameSharkDecoder::parse_program("50000202 0001\n30000100 0001").is_err());
         assert!(N64GameSharkDecoder::parse_program("30000100 0001").is_err());
+        for bad_n64 in [
+            "800001",
+            "80000100",
+            "80000100 01",
+            "800001-0001",
+            "80000100-01",
+            "80000100-00-01",
+        ] {
+            let err_msg = N64GameSharkDecoder::parse_program(bad_n64)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_msg.contains("N64 GameShark") && !err_msg.contains("PS1 GameShark"),
+                "expected N64 GameShark error for '{bad_n64}', got: {err_msg}"
+            );
+        }
+        let ps1_err = PsxGameSharkDecoder::parse_program("800001")
+            .unwrap_err()
+            .to_string();
+        assert!(ps1_err.contains("PS1 GameShark"));
 
         // End-to-end CheatEngine::parse_and_add + apply_frame_to_inspector on SystemId::N64.
         let mut engine = CheatEngine::new();
