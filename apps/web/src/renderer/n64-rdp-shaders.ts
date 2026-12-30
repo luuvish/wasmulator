@@ -519,7 +519,7 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
   var prim_lod_frac: f32 = 0.0;
   var env_color = vec4<f32>(1.0);
   var fog_color = vec4<f32>(0.0);
-  var blend_color = vec4<f32>(0.0);
+  var blend_color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
   var prim_z: u32 = 0x3ffffu;
   var color_img_size: u32 = fb_format_size & 3u;
 

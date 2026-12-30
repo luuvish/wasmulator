@@ -836,7 +836,7 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
   var prim_lod_frac: f32 = 0.0;
   var env_color = vec4<f32>(1.0);
   var fog_color = vec4<f32>(0.0);
-  var blend_color = vec4<f32>(0.0);
+  var blend_color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
   var prim_z: u32 = 0x3ffffu;
   var color_img_size: u32 = fb_format_size & 3u;
   var color_dram_addr: u32 = fb_origin;
@@ -2360,7 +2360,7 @@ pub(crate) fn execute_n64_rdp1_software(
     let mut prim_lod_frac: f32 = 0.0;
     let mut env_color = [1.0f32; 4];
     let mut fog_color = [0.0f32; 4];
-    let mut blend_color = [0.0f32; 4];
+    let mut blend_color = [0.0f32, 0.0, 0.0, 1.0];
     let mut prim_z: u32 = 0x3_FFFF;
     let mut color_img_size: u32 = fb_format_size & 3;
     let mut color_dram_addr: u32 = fb_origin;
@@ -3846,4 +3846,142 @@ pub(crate) fn execute_n64_hle_software(
     }
 
     (primary_rgba, counters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HostWgpuRenderer;
+    use wasmulator_core_api::GpuCommandBuffer;
+
+    #[test]
+    fn n64_rdp_compute_lle_copy_mode_alpha_compare_default_blend_color_discards_transparent_texels()
+    {
+        // Regression for HelloWorldRDP16BPP Line 5:
+        // Copy mode (`cycle_type = 2`) with `ALPHA_COMPARE_EN = 1` (`0x2F208000_00000001`)
+        // and NO prior `SET_BLEND_COLOR` must default `blend_color.a` to `1.0`
+        // (matching `n64-rcp` `RdpColors::default()` = `[0, 0, 0, 255]`), discarding
+        // `alpha == 0` background texels while preserving `alpha == 1` glyph texels.
+        assert!(
+            N64_RDP_LLE_COMPUTE_WGSL.contains("var blend_color = vec4<f32>(0.0, 0.0, 0.0, 1.0);"),
+            "N64_RDP_LLE_COMPUTE_WGSL must initialize blend_color.a to 1.0"
+        );
+
+        let fb_w: u32 = 160;
+        let fb_h: u32 = 120;
+
+        // 4 RGBA16 texels in row 0: [transparent black, opaque red, transparent black, opaque green]
+        let mut tmem = vec![0u8; N64_RDP_TMEM_BYTES];
+        // Texel 0: 0x0000 (alpha = 0)
+        tmem[0] = 0x00;
+        tmem[1] = 0x00;
+        // Texel 1: 0xF801 (opaque red, alpha = 1)
+        tmem[2] = 0xF8;
+        tmem[3] = 0x01;
+        // Texel 2: 0x0000 (alpha = 0)
+        tmem[4] = 0x00;
+        tmem[5] = 0x00;
+        // Texel 3: 0x07C1 (opaque green, alpha = 1)
+        tmem[6] = 0x07;
+        tmem[7] = 0xC1;
+
+        let cmds: [(u32, u32); 10] = [
+            // SetColorImage: RGBA16, width = 160
+            (0x3F00_0000 | (2 << 19) | (fb_w - 1), 0x0010_0000),
+            // SetScissor: (0, 0) -> (160, 120)
+            (0x2D00_0000, ((fb_w << 2) << 12) | (fb_h << 2)),
+            // Fill yellow background (RGBA5551 0xFFC1)
+            (0x2F00_0000 | (3 << 20), 0),
+            (0x3700_0000, 0xFFC1_FFC1),
+            (
+                0x3600_0000 | (((fb_w - 1) << 2) << 12) | ((fb_h - 1) << 2),
+                0,
+            ),
+            // SetTile RGBA16 line=1 tmem=0, SetTileSize (0,0)-(3,3)
+            (0x3500_0000 | (2 << 19) | (1 << 9), 0),
+            (0x3200_0000, ((3 << 2) << 12) | (3 << 2)),
+            // Exact HelloWorldRDP16BPP Line 5 OTHER_MODES: Copy mode + ALPHA_COMPARE_EN = 1,
+            // with NO prior SET_BLEND_COLOR.
+            (0x2F20_8000, 0x0000_0001),
+            // 2-word TextureRectangle (8..=11, 8..=11), dsdx=4.0 (Copy 1px/texel)
+            (
+                0x2400_0000 | ((11u32 << 2) << 12) | (11u32 << 2),
+                ((8u32 << 2) << 12) | (8u32 << 2),
+            ),
+            (0, ((4u32 << 10) << 16) | (1u32 << 10)),
+        ];
+
+        let mut rdp1 = Vec::with_capacity(N64_RDP1_HEADER_BYTES + cmds.len() * 8);
+        rdp1.extend_from_slice(&N64_RDP1_MAGIC.to_le_bytes());
+        rdp1.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+        rdp1.extend_from_slice(&fb_w.to_le_bytes());
+        rdp1.extend_from_slice(&fb_h.to_le_bytes());
+        rdp1.extend_from_slice(&0x0010_0000u32.to_le_bytes());
+        rdp1.extend_from_slice(&2u32.to_le_bytes());
+        rdp1.extend_from_slice(&0x0020_0000u32.to_le_bytes());
+        rdp1.extend_from_slice(&1u32.to_le_bytes());
+        for (hi, lo) in cmds {
+            rdp1.extend_from_slice(&hi.to_le_bytes());
+            rdp1.extend_from_slice(&lo.to_le_bytes());
+        }
+
+        // 1. Direct software reference (`execute_n64_rdp1_software`)
+        let (sw_rgba, draw_calls) =
+            execute_n64_rdp1_software(&rdp1, &tmem, fb_w as u16, fb_h as u16, 1, 0xFF00_0000, 1.0);
+        assert_eq!(draw_calls, 2);
+
+        // 2. Full WGP1 execution via both HostWgpuRenderer (WGSL compute) and software fallback
+        let mut wgp1 = GpuCommandBuffer::with_capacity(8192);
+        wgp1.push_begin_pass(0, 3, 0xFF00_0000, 1.0);
+        wgp1.push_bind_pipeline(ShaderPipelineId::N64Rdp, N64_PIPELINE_FLAG_COMPUTE_LLE);
+        wgp1.push_set_uniforms(N64_RDP_LLE_SLOT, &rdp1);
+        wgp1.push_set_uniforms(N64_RDP_TMEM_SLOT, &tmem);
+        wgp1.push_end_pass();
+
+        let mut host = HostWgpuRenderer::new();
+        let mut sw = HostWgpuRenderer::new_software_fallback();
+        let host_res = host.execute_wgp1(wgp1.as_bytes(), 1).unwrap();
+        let sw_res = sw.execute_wgp1(wgp1.as_bytes(), 1).unwrap();
+
+        for (label, rgba, stride) in [
+            ("execute_n64_rdp1_software", &sw_rgba, fb_w as usize),
+            (
+                "HostWgpuRenderer (compute WGSL)",
+                &host_res.rgba,
+                host_res.width as usize,
+            ),
+            (
+                "HostWgpuRenderer (software fallback)",
+                &sw_res.rgba,
+                sw_res.width as usize,
+            ),
+        ] {
+            let px = |x: usize, y: usize| -> [u8; 4] {
+                let off = (y * stride + x) * 4;
+                [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+            };
+            // Transparent texels (x=8, x=10) must be discarded -> yellow background preserved!
+            assert_eq!(
+                px(8, 8),
+                [255, 255, 0, 255],
+                "{label}: alpha==0 texel at (8,8) must be discarded"
+            );
+            assert_eq!(
+                px(10, 8),
+                [255, 255, 0, 255],
+                "{label}: alpha==0 texel at (10,8) must be discarded"
+            );
+            // Opaque texels (x=9 red, x=11 green) must pass alpha compare cleanly!
+            assert_eq!(
+                px(9, 8),
+                [255, 0, 0, 255],
+                "{label}: alpha==1 red texel at (9,8) must render"
+            );
+            assert_eq!(
+                px(11, 8),
+                [0, 255, 0, 255],
+                "{label}: alpha==1 green texel at (11,8) must render"
+            );
+        }
+    }
 }

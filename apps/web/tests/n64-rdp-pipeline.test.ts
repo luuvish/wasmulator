@@ -479,6 +479,7 @@ test("N64 RDP WGSL & GLSL shader files stay byte-exact with n64-rdp-shaders.ts a
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("0x544d454du"));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("op == 0x32u || op == 0x34u"));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("color_is_zbuf"));
+  assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("var blend_color = vec4<f32>(0.0, 0.0, 0.0, 1.0);"));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("rdram_color"));
   assert.ok(N64_RDP_LLE_COMPUTE_WGSL.includes("rdram_z"));
 
@@ -1319,4 +1320,47 @@ test("Phase 14 QA fixes: multi-snapshot TMEM switching, LoadTile, TexRectFlip, a
   assert.deepEqual(pxAt(20, 70), [0, 0, 255, 255]);
   assert.equal(res.metrics.trianglesSubmitted, 3);
   assert.ok(res.metrics.drawCalls >= 7);
+});
+
+test("Compute LLE Copy mode + ALPHA_COMPARE_EN=1 with unset SET_BLEND_COLOR discards alpha==0 texels", () => {
+  // Regression for HelloWorldRDP16BPP Line 5 (`OTHER_MODES = 0x2F208000_00000001`):
+  // Default `blend_color` is `(0, 0, 0, 1)` matching hardware `RdpColors::default()`,
+  // so `alpha == 0` background texels are discarded while `alpha == 1` glyph texels render cleanly.
+  const tmem = new Uint8Array(N64_RDP_TMEM_BYTES);
+  // Row 0 RGBA16 texels: [0x0000 transparent, 0xF801 red, 0x0000 transparent, 0x07C1 green]
+  tmem[0] = 0x00;
+  tmem[1] = 0x00;
+  tmem[2] = 0xf8;
+  tmem[3] = 0x01;
+  tmem[4] = 0x00;
+  tmem[5] = 0x00;
+  tmem[6] = 0x07;
+  tmem[7] = 0xc1;
+
+  const cmds: N64Rdp1Command64[] = [
+    { hi: (N64_RDP_CMD.SET_COLOR_IMAGE << 24) | (2 << 19) | 159, lo: 0x00100000 },
+    { hi: (N64_RDP_CMD.SET_SCISSOR << 24), lo: ((160 << 2) << 12) | (120 << 2) },
+    // Fill yellow background (RGBA5551 0xFFC1)
+    { hi: (N64_RDP_CMD.SET_OTHER_MODES << 24) | (3 << 20), lo: 0 },
+    { hi: (N64_RDP_CMD.SET_FILL_COLOR << 24), lo: 0xffc1ffc1 },
+    cmdFillRect(0, 0, 159, 119),
+    // SetTile RGBA16 line=1 tmem=0, SetTileSize (0,0)-(3,3)
+    { hi: (N64_RDP_CMD.SET_TILE << 24) | (2 << 19) | (1 << 9), lo: 0 },
+    { hi: (N64_RDP_CMD.SET_TILE_SIZE << 24), lo: ((3 << 2) << 12) | (3 << 2) },
+    // Copy mode + ALPHA_COMPARE_EN = 1 with NO prior SET_BLEND_COLOR
+    { hi: 0x2f208000, lo: 0x00000001 },
+    ...cmdTexRect(N64_RDP_CMD.TEXTURE_RECTANGLE, 0, 8, 8, 11, 11, 0, 0, 4, 1),
+  ];
+
+  const res = executeN64RdpCpuReference(buildComputeLleOnlyStream(cmds, tmem), 1);
+  assert.equal(res.computeLleExecuted, true);
+  const pxAt = (x: number, y: number) =>
+    Array.from(res.pixels.subarray((y * res.width + x) * 4, (y * res.width + x) * 4 + 4));
+
+  // Transparent texels (x=8, x=10) discarded -> yellow background preserved
+  assert.deepEqual(pxAt(8, 8), [255, 255, 0, 255]);
+  assert.deepEqual(pxAt(10, 8), [255, 255, 0, 255]);
+  // Opaque texels (x=9 red, x=11 green) pass alpha compare cleanly
+  assert.deepEqual(pxAt(9, 8), [255, 0, 0, 255]);
+  assert.deepEqual(pxAt(11, 8), [0, 255, 0, 255]);
 });

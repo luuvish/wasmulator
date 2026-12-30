@@ -4185,7 +4185,7 @@ export function executeN64RdpCpuReference(
     let primLodFrac = 0;
     let envColor: [number, number, number, number] = [1, 1, 1, 1];
     let fogColor: [number, number, number, number] = [0, 0, 0, 0];
-    let blendColor: [number, number, number, number] = [0, 0, 0, 0];
+    let blendColor: [number, number, number, number] = [0, 0, 0, 1];
     let primZ = 0x3ffff;
     let scXl = 0;
     let scYl = 0;
