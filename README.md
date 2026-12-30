@@ -1,9 +1,4 @@
-<div align="center">
-
 # wasmulator
-
-**Clean-room, MIT-licensed, performance-first multi-system emulation platform in Rust.**<br>
-Run 14 classic consoles, handhelds, and computers in the browser via `wasm32 + simd128`, natively in your terminal, or at 64-bit native speed via the optional Local Native Server.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust 1.97+](https://img.shields.io/badge/Rust-1.97%2B-orange.svg?logo=rust&logoColor=white)](Cargo.toml)
@@ -11,9 +6,9 @@ Run 14 classic consoles, handhelds, and computers in the browser via `wasm32 + s
 [![Systems: 14 Ready / 35 Planned](https://img.shields.io/badge/Systems-14%20Ready%20%2F%2035%20Planned-brightgreen.svg)](#supported-systems)
 [![Clean-Room](https://img.shields.io/badge/Policy-Clean--Room-0f766e.svg)](docs/compliance/clean-room.md)
 
-[Features](#features) · [Supported Systems](#supported-systems) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Verification](#verification) · [Documentation](#documentation) · [한국어](#한국어-요약)
+**Clean-room, MIT-licensed, performance-first multi-system emulation platform in Rust.** Run 14 classic consoles, handhelds, and computers in the browser via `wasm32 + simd128`, natively in your terminal, or at 64-bit native speed via the optional Local Native Server.
 
-</div>
+[Features](#features) · [Supported Systems](#supported-systems) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Verification](#verification) · [Documentation](#documentation) · [한국어](#한국어-요약)
 
 ---
 
@@ -49,8 +44,7 @@ Run 14 classic consoles, handhelds, and computers in the browser via `wasm32 + s
 | **Sharp X68000 / X68030** | `x68k` | MC68000 (10/16 MHz) & MC68030 (25 MHz + PMMU + FPU), CRTC/Cynthia/Vicon, YM2151 OPM, `.xdf` + `WCOV` HDD | HLE + `jis-font` + opt. BYO | [`x68k.md`](docs/systems/x68k.md) |
 | **NEC PC-9801 / PC-9821** | `pc98` | Clean-room x86 (V30/286/386DX + x87 + `jit-wasm`), dual μPD7220 GDC + PEGC, OPN/OPNA/CS4231, `WCOV` HDD + CD | HLE + `jis-font` + opt. BYO | [`pc98.md`](docs/systems/pc98.md) |
 
-<details>
-<summary><strong>Planned Roadmap — 21 Remaining Systems (All Specs Drafted in <code>docs/systems/</code>)</strong></summary>
+### Planned Roadmap (21 Remaining Systems)
 
 | Track | Count | Planned Systems | Highlights & Target Runtime |
 | --- | :---: | --- | --- |
@@ -59,8 +53,6 @@ Run 14 classic consoles, handhelds, and computers in the browser via `wasm32 + s
 | **Wave 3 Next-Gen 3D** *(Dual `wasm32` + Local Server)* | 4 | [3DS Old+New (`3ds`)](docs/systems/3ds.md), [GameCube (`gc`)](docs/systems/gc.md), [PS2 (`ps2`)](docs/systems/ps2.md), [PS Vita (`vita`)](docs/systems/vita.md) | Dual `wasm32` + 64-bit Local Native Server (`wgpu` + Cranelift JIT, 60 fps gate); decrypted dumps only (zero 3DS AES/boot9 or Vita F00D keys) |
 
 **Explicit Non-Goals**: PlayStation 3, Nintendo Switch, and Nintendo Wii are explicitly out of scope. See [`docs/PLAN.md`](docs/PLAN.md) and [`docs/systems/README.md`](docs/systems/README.md).
-
-</details>
 
 ---
 
