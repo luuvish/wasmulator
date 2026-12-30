@@ -161,6 +161,9 @@ pub struct Channel {
     pub disdl: u8,
     /// Filter Resonance `0..=31` (`+0x28[4:0]`).
     pub q: u8,
+    /// Low-Pass Filter Off / Bypass (`+0x28` bit 5: `1` = bypass resonant LPF completely).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lpoff: bool,
     /// Total Level attenuation `0..=255` (`+0x28[15:8]`).
     pub tl: u8,
     /// Filter Cutoff Levels `FLV0..FLV4` (`+0x2C..+0x3C`, 13-bit `0..=0x1FFF`).
@@ -259,6 +262,7 @@ impl Channel {
             dipan: 0,
             disdl: 0,
             q: 0,
+            lpoff: false,
             tl: 0,
             flv: [FILTER_MAX_LEVEL; 5],
             far: 0,
@@ -369,7 +373,11 @@ impl Channel {
             }
             0x20 => (u16::from(self.imxl & 0x0F) << 4) | u16::from(self.isel & 0x0F),
             0x24 => (u16::from(self.disdl & 0x0F) << 8) | u16::from(self.dipan & 0x1F),
-            0x28 => (u16::from(self.tl) << 8) | u16::from(self.q & 0x1F),
+            0x28 => {
+                (u16::from(self.tl) << 8)
+                    | ((self.lpoff as u16) << 5)
+                    | u16::from(self.q & 0x1F)
+            }
             0x2C => self.flv[0] & FILTER_MAX_LEVEL,
             0x30 => self.flv[1] & FILTER_MAX_LEVEL,
             0x34 => self.flv[2] & FILTER_MAX_LEVEL,
@@ -452,6 +460,7 @@ impl Channel {
             }
             0x28 => {
                 self.tl = ((next >> 8) & 0xFF) as u8;
+                self.lpoff = (next & 0x20) != 0;
                 self.q = (next & 0x1F) as u8;
                 false
             }
@@ -862,10 +871,13 @@ impl Channel {
 
     /// Apply the 2-pole resonant State-Variable Low-Pass Filter (2x oversampled for stability).
     ///
-    /// Cleanly bypassed when flat/open (`Q == 0` and cutoff `>= 0x1FF8`) so unmodified PCM
-    /// passes bit-clean.
+    /// Cleanly bypassed when `LPOFF` (`+0x28` bit 5) is set or when flat/open (`Q == 0` and
+    /// cutoff `>= 0x1FF8`) so unmodified PCM passes bit-clean.
     #[inline]
     fn apply_lpf(&mut self, sample: i32) -> i32 {
+        if self.lpoff {
+            return sample;
+        }
         let fv = self.current_fv();
         if self.q == 0 && fv >= FILTER_BYPASS_THRESHOLD {
             return sample;

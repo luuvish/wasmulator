@@ -1080,13 +1080,27 @@ fn all_three_timers_and_sh4_intc() {
 #[test]
 fn rtc_write_enable_manual_and_sample_based_increment() {
     let mut aica = Aica::new();
+    let def_hi = (DC_RTC_DEFAULT_SECONDS >> 16) & 0xFFFF;
+    let def_lo = DC_RTC_DEFAULT_SECONDS & 0xFFFF;
+
+    // Initialized to a valid post-1970 Dreamcast epoch (never underflows KOS rtc_unix_secs()!)
+    const { assert!(DC_RTC_DEFAULT_SECONDS >= DC_RTC_UNIX_EPOCH_OFFSET) };
+    assert_eq!(aica.sh4_read_u32(reg::RTC_HI), def_hi);
+    assert_eq!(aica.sh4_read_u32(reg::RTC_LO), def_lo);
+    let unix_secs = aica
+        .core
+        .rtc
+        .seconds
+        .checked_sub(DC_RTC_UNIX_EPOCH_OFFSET)
+        .expect("default RTC must be >= 1970 Unix epoch");
+    assert_eq!(unix_secs, 912_124_800); // 1998-11-27 00:00:00 UTC (Dreamcast launch)
 
     // Write-protected by default (`RTC_CTRL = 0`)
     assert_eq!(aica.sh4_read_u32(reg::RTC_CTRL), 0);
     aica.sh4_write_u32(reg::RTC_HI, 0x5E12);
     aica.sh4_write_u32(reg::RTC_LO, 0x3456);
-    assert_eq!(aica.sh4_read_u32(reg::RTC_HI), 0);
-    assert_eq!(aica.sh4_read_u32(reg::RTC_LO), 0);
+    assert_eq!(aica.sh4_read_u32(reg::RTC_HI), def_hi);
+    assert_eq!(aica.sh4_read_u32(reg::RTC_LO), def_lo);
 
     // Enable write-enable (`RTC_CTRL = 1`), write HI and LO, then re-lock.
     aica.sh4_write_u32(reg::RTC_CTRL, 1);
@@ -1113,6 +1127,76 @@ fn rtc_write_enable_manual_and_sample_based_increment() {
     assert_eq!(aica.sh4_read_u32(reg::RTC_LO), 0x0000);
     let _ = aica.step_sample_i16();
     assert_eq!(aica.sh4_read_u32(reg::RTC_LO), 0x0001);
+
+    // Reset restores valid post-1970 default epoch (not 0 / 1950-01-01).
+    aica.reset();
+    assert_eq!(aica.core.rtc.seconds, DC_RTC_DEFAULT_SECONDS);
+    assert_eq!(aica.sh4_read_u32(reg::RTC_HI), def_hi);
+    assert_eq!(aica.sh4_read_u32(reg::RTC_LO), def_lo);
+}
+
+#[test]
+fn channel_lpoff_bit5_bypasses_lpf_for_kos_arm7_driver() {
+    // Reproduces the KOS ARM7 audio driver configuration:
+    // FLV0..4 = 0 (minimum ~45 Hz cutoff) and reg +0x28 = 0x24 (LPOFF = 1 | Q = 4).
+    let mut aica = Aica::new();
+    aica.sh4_write_reg_u32(reg::COMMON_CTRL, 0x000F);
+
+    // Alternating high-frequency square wave (+/- 16000) in Wave RAM
+    for i in 0..32u32 {
+        let s: i16 = if (i & 1) == 0 { 16000 } else { -16000 };
+        aica.sh4_write_ram_u16(i * 2, s as u16);
+    }
+
+    setup_channel(&mut aica, 0, 0, 0, 32, 0, true, 15, 0x00);
+    for flv_reg in [
+        reg::CH_FLV0,
+        reg::CH_FLV1,
+        reg::CH_FLV2,
+        reg::CH_FLV3,
+        reg::CH_FLV4,
+    ] {
+        aica.sh4_write_reg_u32(reg::channel_reg(0, flv_reg), 0x0000);
+    }
+    // Write LPOFF (bit 5 = 0x20) | Q = 4 -> 0x0024
+    aica.sh4_write_reg_u32(reg::channel_reg(0, reg::CH_TL_Q), 0x0024);
+    assert_eq!(
+        aica.sh4_read_reg_u16(reg::channel_reg(0, reg::CH_TL_Q)),
+        0x0024,
+        "LPOFF bit 5 must be preserved in +0x28 readback"
+    );
+    assert!(aica.core.channels[0].lpoff);
+    assert_eq!(aica.core.channels[0].q, 4);
+
+    // High-byte TL write must preserve LPOFF bit 5 & Q in low byte
+    aica.sh4_write_reg_u8(reg::channel_reg(0, reg::CH_TL_Q) + 1, 0x00);
+    assert_eq!(
+        aica.sh4_read_reg_u16(reg::channel_reg(0, reg::CH_TL_Q)),
+        0x0024
+    );
+
+    trigger_kyonex(&mut aica, 0);
+    // With LPOFF = 1, audio bypasses the LPF bit-cleanly (0 dB attenuation instead of -52 dB!)
+    for i in 0..32 {
+        let exp: i16 = if (i & 1) == 0 { 16000 } else { -16000 };
+        assert_eq!(
+            aica.step_sample_i16().0,
+            exp,
+            "LPOFF=1 must bypass LPF bit-cleanly at sample {i}"
+        );
+    }
+
+    // Clearing LPOFF (writing 0x0004: LPOFF = 0, Q = 4, FLV = 0) re-engages heavy LPF attenuation
+    aica.sh4_write_reg_u32(reg::channel_reg(0, reg::CH_TL_Q), 0x0004);
+    assert!(!aica.core.channels[0].lpoff);
+    let mut peak_filtered = 0i32;
+    for _ in 0..64 {
+        peak_filtered = peak_filtered.max(i32::from(aica.step_sample_i16().0).abs());
+    }
+    assert!(
+        peak_filtered < 1000,
+        "LPOFF=0 with FLV=0 must engage low-pass filter, got peak={peak_filtered}"
+    );
 }
 
 #[cfg(feature = "serde")]

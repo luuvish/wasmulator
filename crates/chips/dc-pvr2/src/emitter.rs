@@ -225,10 +225,25 @@ pub const fn pack_mv_pipeline_flags(
     list_type | depth_func | fog_off | oit_preferred | cull
 }
 
+/// Encodes an unbounded positive `1/w` depth value into `(0.0, 1.0)` via the strictly
+/// monotonic bijection `z_norm = inv_w / (inv_w + 1.0)`.
+///
+/// Preserves all hardware depth comparisons (`Less`, `Equal`, `LEqual`, `Greater`, `NotEqual`,
+/// `GEqual`) for arbitrary `inv_w > 0` (including `inv_w > 1.0` such as `1.8, 2.0, 5.0, 8.0`).
+/// Host shaders recover `inv_w = z_norm / max(1.0 - z_norm, 1e-6)` for `FOG_TABLE` evaluation.
+#[inline]
+pub fn encode_inv_w_depth(inv_w: f32) -> f32 {
+    if !inv_w.is_finite() || inv_w <= 0.0 {
+        0.0
+    } else {
+        inv_w / (inv_w + 1.0)
+    }
+}
+
 /// One locked `64`-byte (`16 × f32` LE) `SHADER_DC_PVR2` vertex.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct DcPvr2Vertex {
-    /// `0..16`: `[x_ndc, y_ndc, z = 1/w (0..1), w = 1/w (>0)]`.
+    /// `0..16`: `[x_ndc, y_ndc, z = inv_w / (inv_w + 1.0) in (0..1), w = inv_w (>0)]`.
     pub pos: [f32; 4],
     /// `16..32`: `[r, g, b, a]` base color in `[0, 1]`.
     pub base_color: [f32; 4],
@@ -255,8 +270,9 @@ impl DcPvr2Vertex {
         } else {
             1e-6
         };
+        let z_norm = encode_inv_w_depth(inv_w);
         Self {
-            pos: [x_ndc, y_ndc, inv_w.clamp(0.0, 1.0), inv_w],
+            pos: [x_ndc, y_ndc, z_norm, inv_w],
             base_color: v.base_color,
             offset_color: v.offset_color,
             uv_flags: [v.u, v.v, (tex_env_mode & 3) as f32, pt_alpha_ref],
@@ -273,8 +289,9 @@ impl DcPvr2Vertex {
         } else {
             1e-6
         };
+        let z_norm = encode_inv_w_depth(inv_w);
         Self {
-            pos: [x_ndc, y_ndc, inv_w.clamp(0.0, 1.0), inv_w],
+            pos: [x_ndc, y_ndc, z_norm, inv_w],
             base_color: [0.0, 0.0, 0.0, 1.0],
             offset_color: [0.0, 0.0, 0.0, mv_tag],
             uv_flags: [0.0, 0.0, 0.0, 0.0],
@@ -527,6 +544,21 @@ impl DcVirtualRttTracker {
         None
     }
 
+    /// Deactivates any active Virtual RTT slot currently mapped to `vram_addr` (e.g., when
+    /// `FB_R_SOF1` flips to scan out that VRAM region as the primary display framebuffer).
+    pub fn deactivate_addr(&mut self, vram_addr: u32) -> Option<u32> {
+        let addr = vram_addr & PVR2_VRAM_MASK;
+        for s in &mut self.slots {
+            if s.active && s.vram_addr == addr {
+                s.active = false;
+                s.dirty = false;
+                s.readback_requested = false;
+                return Some(s.id);
+            }
+        }
+        None
+    }
+
     /// Marks the Virtual RTT covering `vram_addr` for async 1-frame CPU readback.
     pub fn request_cpu_readback(&mut self, vram_addr: u32) -> Option<u32> {
         let addr = vram_addr & PVR2_VRAM_MASK;
@@ -604,8 +636,8 @@ impl DcWgp1Emitter {
 
     /// Emits a deterministic `WGP1` stream for the active TA frame into `out`.
     ///
-    /// Accepts `pipeline: ShaderPipelineId` from the caller so Wave 1 does not modify
-    /// `crates/core/api` (Wave 2 passes `ShaderPipelineId::DcPvr2`, raw value `DC_PVR2_PIPELINE_RAW = 5`).
+    /// Accepts `pipeline: ShaderPipelineId` from the caller (`ShaderPipelineId::DcPvr2`,
+    /// raw value `DC_PVR2_PIPELINE_RAW = 5`).
     #[allow(clippy::too_many_arguments)]
     pub fn emit_frame(
         &mut self,
@@ -618,6 +650,35 @@ impl DcWgp1Emitter {
         rtt_tracker: &mut DcVirtualRttTracker,
         cfg: &DcVideoConfig,
     ) {
+        let _ = self.emit_frame_tracked(
+            out,
+            pipeline,
+            ta,
+            regs,
+            vram,
+            tex_cache,
+            rtt_tracker,
+            cfg,
+            None,
+        );
+    }
+
+    /// Emits a deterministic `WGP1` pass into `out`, returning the resolved `render_target_id`
+    /// (`0` = primary display, `1..=8` = Virtual RTT) and optionally logging newly uploaded
+    /// texture content hashes for unpresented-frame rollback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_frame_tracked(
+        &mut self,
+        out: &mut GpuCommandBuffer,
+        pipeline: ShaderPipelineId,
+        ta: &TileAccelerator,
+        regs: &Pvr2Regs,
+        vram: &Pvr2Vram,
+        tex_cache: &mut DcTextureCache,
+        rtt_tracker: &mut DcVirtualRttTracker,
+        cfg: &DcVideoConfig,
+        mut uploaded_hashes: Option<&mut Vec<u64>>,
+    ) -> u32 {
         self.vertices.clear();
         self.indices.clear();
         self.batches.clear();
@@ -688,6 +749,9 @@ impl DcWgp1Emitter {
                         tex.upload_flags,
                         &tex.rgba,
                     );
+                    if let Some(ref mut log) = uploaded_hashes {
+                        log.push(tex.content_hash);
+                    }
                 }
             }
         }
@@ -696,7 +760,7 @@ impl DcWgp1Emitter {
         // matches BeginPass clear_rgba convention in apps/web).
         let border = regs.border_rgba8888();
         let clear_rgba = u32::from_le_bytes(border);
-        let clear_depth = regs.backgnd_depth();
+        let clear_depth = encode_inv_w_depth(regs.backgnd_depth());
 
         out.push_begin_pass(rt_id, 3, clear_rgba, clear_depth);
         out.push_set_viewport(0.0, 0.0, fb_w, fb_h, 0.0, 1.0);
@@ -722,7 +786,7 @@ impl DcWgp1Emitter {
                     out.push_capture_virtual_rtt(rt_id, 0, cap_flags, cw, ch);
                 }
             }
-            return;
+            return rt_id;
         }
 
         let any_fog = self.batches.iter().any(|b| b.uses_fog);
@@ -806,6 +870,7 @@ impl DcWgp1Emitter {
                 out.push_capture_virtual_rtt(rt_id, 0, cap_flags, cw, ch);
             }
         }
+        rt_id
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -867,9 +932,15 @@ impl DcWgp1Emitter {
             let base_v = self.vertices.len() as u32;
             let first_idx = self.indices.len() as u32;
             let tex_env = g.tex_env_mode();
+            let flat_base = tri.verts[2].base_color;
+            let flat_offset = tri.verts[2].offset_color;
             for v in &tri.verts {
-                self.vertices
-                    .push(DcPvr2Vertex::from_ta_vertex(v, fb_w, fb_h, tex_env, pt_ref));
+                let mut dv = DcPvr2Vertex::from_ta_vertex(v, fb_w, fb_h, tex_env, pt_ref);
+                if !g.gouraud {
+                    dv.base_color = flat_base;
+                    dv.offset_color = flat_offset;
+                }
+                self.vertices.push(dv);
             }
             self.indices.push(base_v);
             self.indices.push(base_v + 1);

@@ -38,10 +38,10 @@ use wasmulator_core_api::{GpuCommandBuffer, ShaderPipelineId};
 
 pub use emitter::{
     clamp_internal_scale, dc_pipeline_flags, display_ctrl_bits, encode_fog_table_slot1,
-    pack_mv_pipeline_flags, pack_pipeline_flags, DcPvr2Vertex, DcUniformSlot0, DcVideoConfig,
-    DcVirtualRttSlot, DcVirtualRttTracker, DcWgp1Emitter, CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK,
-    DC_PVR2_PIPELINE_RAW, INDEX_FORMAT_U16, INDEX_FORMAT_U32, MAX_VIRTUAL_RTTS,
-    SHADER_DC_PVR2_UNIFORM_SLOT0_BYTES, SHADER_DC_PVR2_UNIFORM_SLOT1_BYTES,
+    encode_inv_w_depth, pack_mv_pipeline_flags, pack_pipeline_flags, DcPvr2Vertex, DcUniformSlot0,
+    DcVideoConfig, DcVirtualRttSlot, DcVirtualRttTracker, DcWgp1Emitter,
+    CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK, DC_PVR2_PIPELINE_RAW, INDEX_FORMAT_U16, INDEX_FORMAT_U32,
+    MAX_VIRTUAL_RTTS, SHADER_DC_PVR2_UNIFORM_SLOT0_BYTES, SHADER_DC_PVR2_UNIFORM_SLOT1_BYTES,
     SHADER_DC_PVR2_VERTEX_STRIDE, TEX_FORMAT_RGBA8888, TOPOLOGY_TRIANGLE_LIST,
 };
 pub use raster::{blend_pvr2, read_display_vram_rgba8888, SwRasterizer, MAX_OIT_LAYERS_PER_PIXEL};
@@ -57,14 +57,15 @@ pub use ta::{
     TaVertex, TileAccelerator, TileClipRect, MAX_TA_MODIFIER_TRIS, MAX_TA_TRIANGLES,
 };
 pub use texture::{
-    compute_texture_content_hash, dc_tex_flag, decode_bumpmap, decode_texture_rgba8888,
-    decode_yuv422_pair, dim_log2, mipmap_base_offset, twiddle_index, CachedDcTexture,
-    DcTextureCache, PvrPixelFormat, TextureDescriptor, MIP_OFFSET_16BPP, MIP_OFFSET_4BPP,
-    MIP_OFFSET_8BPP, MIP_OFFSET_VQ,
+    compute_texture_content_hash, dc_tex_flag, decode_bumpmap, decode_mipmap_chain_rgba8888,
+    decode_texture_rgba8888, decode_yuv422_pair, dim_log2, mipmap_base_offset, twiddle_index,
+    CachedDcTexture, DcTextureCache, PvrPixelFormat, TextureDescriptor, MIP_OFFSET_16BPP,
+    MIP_OFFSET_4BPP, MIP_OFFSET_8BPP, MIP_OFFSET_VQ,
 };
 pub use vram::{
-    ceil_f32, floor_f32, fract_f32, map_32bit_to_64bit, map_64bit_to_32bit, norm_to_u8, pow2_i32,
-    xxhash64, Pvr2Vram, PVR2_VRAM_BYTES, PVR2_VRAM_MASK, VRAM_DIRTY_WORDS, VRAM_PAGE_SHIFT,
+    ceil_f32, floor_f32, fract_f32, log2_f32, map_32bit_to_64bit, map_64bit_to_32bit, norm_to_u8,
+    pow2_i32, xxhash64, Pvr2Vram, PVR2_VRAM_BYTES, PVR2_VRAM_MASK, VRAM_DIRTY_WORDS,
+    VRAM_PAGE_SHIFT,
 };
 
 /// Unified Dreamcast PowerVR2 CLX2 Coprocessor combining Holly/SPG/Fog/Palette registers,
@@ -93,6 +94,24 @@ pub struct Pvr2 {
     pub rasterizer: SwRasterizer,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub emitter: DcWgp1Emitter,
+
+    /// Per-frame `WGP1` command stream snapshotted at `STARTRENDER` (before guest `TA_LIST_INIT`
+    /// wipes `self.ta`), accumulating multi-`STARTRENDER` RTT + primary passes in one frame.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    captured_wgp1: GpuCommandBuffer,
+    /// True once at least one `STARTRENDER` has populated `captured_wgp1`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    has_captured_wgp1: bool,
+    /// When true, the next `STARTRENDER` resets `captured_wgp1` to begin a fresh frame.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    wgp1_reset_next: bool,
+    /// Number of passes accumulated in the current `captured_wgp1` frame.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    captured_wgp1_passes: u32,
+    /// Texture content hashes uploaded into `captured_wgp1` that have not yet been delivered
+    /// via `emit_gpu_commands` (re-marked unloaded if overwritten without being presented).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    wgp1_unflushed_tex_hashes: alloc::vec::Vec<u64>,
 }
 
 impl Default for Pvr2 {
@@ -116,6 +135,11 @@ impl Pvr2 {
             tex_cache: DcTextureCache::new(),
             rasterizer: SwRasterizer::new(),
             emitter: DcWgp1Emitter::new(),
+            captured_wgp1: GpuCommandBuffer::with_capacity(4096),
+            has_captured_wgp1: false,
+            wgp1_reset_next: false,
+            captured_wgp1_passes: 0,
+            wgp1_unflushed_tex_hashes: alloc::vec::Vec::new(),
         }
     }
 
@@ -132,6 +156,11 @@ impl Pvr2 {
         self.tex_cache.clear();
         self.rasterizer = SwRasterizer::new();
         self.emitter = DcWgp1Emitter::new();
+        self.captured_wgp1.clear();
+        self.has_captured_wgp1 = false;
+        self.wgp1_reset_next = false;
+        self.captured_wgp1_passes = 0;
+        self.wgp1_unflushed_tex_hashes.clear();
     }
 
     /// Re-initializes transient host caches and validates VRAM/table invariants after SaveState load.
@@ -142,6 +171,11 @@ impl Pvr2 {
         self.tex_cache = DcTextureCache::new();
         self.rasterizer = SwRasterizer::new();
         self.emitter = DcWgp1Emitter::new();
+        self.captured_wgp1 = GpuCommandBuffer::with_capacity(4096);
+        self.has_captured_wgp1 = false;
+        self.wgp1_reset_next = false;
+        self.captured_wgp1_passes = 0;
+        self.wgp1_unflushed_tex_hashes = alloc::vec::Vec::new();
     }
 
     /// Updates presentation / scaling / OIT / modifier-volume configuration.
@@ -235,20 +269,73 @@ impl Pvr2 {
         }
     }
 
-    /// Executes a `STARTRENDER` pass: optionally runs the deterministic SW reference rasterizer
-    /// (writing RGBA8888 & VRAM `FB_W_SOF1`) and raises `EndOfRenderIsp`/`Tsp`/`Video` IRQs.
+    /// Executes a `STARTRENDER` pass: classifies primary (`rt = 0`) vs off-screen Virtual RTT
+    /// (`rt = 1..=8`) targets, snapshots/appends the locked `WGP1` pass before subsequent
+    /// `TA_LIST_INIT` calls clear `self.ta`, optionally runs the deterministic SW reference
+    /// rasterizer (writing RGBA8888 & VRAM `FB_W_SOF1`), and raises `EndOfRenderIsp`/`Tsp`/`Video` IRQs.
     pub fn start_render(&mut self, run_sw_rasterizer: bool) {
-        // Sync primary display target address from FB_R_SOF1 when not already explicitly pinned.
-        if self.regs.fb_r_sof1 == self.regs.fb_w_sof1 {
-            self.rtt_tracker.primary_fb_addr = self.regs.fb_r_sof1 & PVR2_VRAM_MASK;
+        // Classify double-buffered display frames (`rt = 0`) vs off-screen Virtual RTT (`rt = 1..=8`):
+        // A pass writing to the active display SOF (`FB_R_SOF1`/`FB_R_SOF2`) OR to a display-sized
+        // framebuffer that is not already an active off-screen RTT texture maps to primary `rt = 0`.
+        let fb_w_addr = self.regs.fb_w_sof1 & PVR2_VRAM_MASK;
+        let fb_r1_addr = self.regs.fb_r_sof1 & PVR2_VRAM_MASK;
+        let fb_r2_addr = self.regs.fb_r_sof2 & PVR2_VRAM_MASK;
+        let interlaced = (self.regs.spg_control & (1 << 4)) != 0;
+        let (disp_w, disp_h) = self.regs.display_dimensions();
+        let (raw_w, raw_h) = self.regs.raw_display_dimensions();
+        let (rend_w, rend_h) = self.regs.render_dimensions();
+
+        let matches_display_sof =
+            fb_w_addr == fb_r1_addr || (interlaced && fb_w_addr == fb_r2_addr);
+        let matches_display_size =
+            (rend_w == disp_w && rend_h == disp_h) || (rend_w == raw_w && rend_h == raw_h);
+        let is_existing_rtt = self.rtt_tracker.find_rtt_for_texture(fb_w_addr).is_some();
+
+        if matches_display_sof || (matches_display_size && !is_existing_rtt) {
+            self.rtt_tracker.primary_fb_addr = fb_w_addr;
+            if matches_display_sof && is_existing_rtt {
+                self.rtt_tracker.deactivate_addr(fb_w_addr);
+            }
+        } else if self.rtt_tracker.primary_fb_addr == fb_w_addr {
+            // Avoid colliding an off-screen RTT at address 0 with the initial default primary_fb_addr.
+            self.rtt_tracker.primary_fb_addr = fb_r1_addr;
         }
+
+        // Snapshot/append WGP1 BEFORE SwRasterizer modifies VRAM and BEFORE guest calls TA_LIST_INIT!
+        if self.wgp1_reset_next || self.captured_wgp1_passes >= (MAX_VIRTUAL_RTTS as u32 + 1) {
+            for hash in self.wgp1_unflushed_tex_hashes.drain(..) {
+                self.tex_cache.mark_unloaded(hash);
+            }
+            self.captured_wgp1.clear();
+            self.captured_wgp1_passes = 0;
+            self.wgp1_reset_next = false;
+        }
+        let rt_id = self.emitter.emit_frame_tracked(
+            &mut self.captured_wgp1,
+            ShaderPipelineId::DcPvr2,
+            &self.ta,
+            &self.regs,
+            &self.vram,
+            &mut self.tex_cache,
+            &mut self.rtt_tracker,
+            &self.video_cfg,
+            Some(&mut self.wgp1_unflushed_tex_hashes),
+        );
+        self.has_captured_wgp1 = true;
+        self.captured_wgp1_passes = self.captured_wgp1_passes.saturating_add(1);
+        if rt_id == 0 {
+            self.wgp1_reset_next = true;
+        }
+
         if run_sw_rasterizer {
-            self.rasterizer.render_scene(
+            self.rasterizer.render_scene_with_options(
                 &self.ta,
                 &self.regs,
                 &mut self.vram,
                 &mut self.tex_cache,
                 self.video_cfg.modifier_volumes_enabled,
+                self.video_cfg.oit_enabled,
+                rt_id >= 1,
             );
         }
         self.render_ready = true;
@@ -259,7 +346,18 @@ impl Pvr2 {
     }
 
     /// Clears `out` and emits the deterministic locked `WGP1` `SHADER_DC_PVR2` (`5`) command stream.
+    ///
+    /// When `STARTRENDER` has captured one or more passes (e.g., off-screen RTT + primary display),
+    /// copies the captured `STARTRENDER` snapshot (surviving mid-frame `TA_LIST_INIT` wipes and
+    /// preserving the last completed frame across frames without `STARTRENDER`). Falls back to
+    /// emitting directly from `self.ta` if `start_render` was never called.
     pub fn emit_gpu_commands(&mut self, out: &mut GpuCommandBuffer, pipeline: ShaderPipelineId) {
+        if self.has_captured_wgp1 && pipeline == ShaderPipelineId::DcPvr2 {
+            *out = self.captured_wgp1.clone();
+            self.wgp1_unflushed_tex_hashes.clear();
+            self.wgp1_reset_next = true;
+            return;
+        }
         out.clear();
         self.emit_gpu_pass(out, pipeline);
     }

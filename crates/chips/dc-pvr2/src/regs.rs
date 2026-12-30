@@ -832,6 +832,20 @@ impl Pvr2Regs {
         PaletteFormat::from_bits(self.pal_ram_ctrl)
     }
 
+    /// Computes raw unscaled display `(width, height)` directly from `FB_R_SIZE` and `FB_R_CTRL`
+    /// (before `fb_line_double`, `scaler_ctl` horizontal 2× scaling, or interlace field doubling).
+    pub fn raw_display_dimensions(&self) -> (u16, u16) {
+        let fmt = self.fb_read_format();
+        let x_dwords = (self.fb_r_size & 0x3FF) + 1;
+        let y_lines = ((self.fb_r_size >> 10) & 0x3FF) + 1;
+        let width = match fmt {
+            FbReadFormat::Rgb0555 | FbReadFormat::Rgb565 => x_dwords * 2,
+            FbReadFormat::Rgb888 => (x_dwords * 4) / 3,
+            FbReadFormat::Rgb0888 => x_dwords,
+        };
+        (width.clamp(16, 1024) as u16, y_lines.clamp(16, 1024) as u16)
+    }
+
     /// Computes active display `(width, height)` from `FB_R_SIZE`, `FB_R_CTRL`, and `SCALER_CTL`.
     pub fn display_dimensions(&self) -> (u16, u16) {
         let fmt = self.fb_read_format();
@@ -1004,10 +1018,15 @@ impl Pvr2Regs {
         ]
     }
 
-    /// Returns the background clear depth (`1/w`) decoded from `ISP_BACKGND_D`.
+    /// Returns the background clear depth (`1/w`) decoded from `ISP_BACKGND_D` (unbounded `>= 0.0`).
     #[inline]
     pub fn backgnd_depth(&self) -> f32 {
-        f32::from_bits(self.isp_backgnd_d).clamp(0.0, 1.0)
+        let d = f32::from_bits(self.isp_backgnd_d);
+        if d.is_finite() && d > 0.0 {
+            d
+        } else {
+            0.0
+        }
     }
 
     /// Returns texture stride in pixels from `TEXT_CONTROL` (`(bits 4..0) * 32`).

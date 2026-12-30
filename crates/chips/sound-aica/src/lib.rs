@@ -65,7 +65,9 @@ pub use tables::{
     FILTER_DAMP_LUT, FILTER_FREQ_LUT, FILTER_RATE_STEP, LFO_PHASE_INC, PAN_ATTEN_LUT,
     SEND_LEVEL_LUT,
 };
-pub use timers_intc::{irq_bit, AicaIntc, AicaRtc, AicaTimer};
+pub use timers_intc::{
+    irq_bit, AicaIntc, AicaRtc, AicaTimer, DC_RTC_DEFAULT_SECONDS, DC_RTC_UNIX_EPOCH_OFFSET,
+};
 
 /// Native Sega Dreamcast AICA output sample rate (`44,100 Hz`).
 pub const AICA_SAMPLE_RATE_HZ: u32 = 44_100;

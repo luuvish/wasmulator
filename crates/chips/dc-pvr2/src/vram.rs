@@ -86,6 +86,23 @@ pub fn fract_f32(x: f32) -> f32 {
     x - floor_f32(x)
 }
 
+/// Deterministic `no_std` base-2 logarithm `log2(x)` for positive finite `f32`
+/// (bit-exact across native & WASM without `std`/`libm`).
+#[inline]
+pub fn log2_f32(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return -126.0;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000); // [1.0, 2.0)
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    // (2 / ln(2)) * y * (1 + y^2/3 + y^4/5)
+    let frac = 2.885_39 * y * (1.0 + y2 * (0.333_333_34 + y2 * 0.2));
+    exp as f32 + frac
+}
+
 /// Deterministic `no_std` rounding of normalized `[0.0, 1.0]` float into `u8`.
 #[inline]
 pub fn norm_to_u8(x: f32) -> u8 {

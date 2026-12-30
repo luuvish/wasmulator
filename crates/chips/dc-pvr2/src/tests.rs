@@ -1127,3 +1127,640 @@ fn sw_rasterizer_cull_mode_cw_and_ccw_parity() {
     assert_eq!(render_single(3, false), bg);
     assert_eq!(render_single(3, true), red);
 }
+
+#[test]
+fn double_buffer_primary_rt0_and_multi_startrender_rtt_snapshot() {
+    let mut pvr = Pvr2::new();
+    // Standard 640×480 display, front buffer at 0x0000_0000, back buffer at 0x0020_0000.
+    pvr.mmio_write_u32(reg::FB_R_SOF1, 0x0000_0000);
+    pvr.mmio_write_u32(reg::FB_W_SOF1, 0x0020_0000);
+
+    // 1. Double-buffered primary frame (`fb_w_sof1 != fb_r_sof1`, display-sized 640×480) -> rt = 0!
+    pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+    pvr.ta_submit_words(&ta_cmd_polygon_global(
+        0x02,
+        ListType::Opaque,
+        ISP_GEQ,
+        TSP_ALPHA_NOFOG,
+        0,
+    ));
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.5, 0xFFFF_0000, false));
+    pvr.ta_submit_words(&ta_vtx_type0(640.0, 0.0, 0.5, 0xFFFF_0000, false));
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 480.0, 0.5, 0xFFFF_0000, true));
+    pvr.ta_submit_words(&ta_cmd_end_of_list());
+    pvr.start_render(false);
+
+    // Guest immediately calls TA_LIST_INIT and starts next frame with 1 partial tri BEFORE VBlank!
+    pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+    pvr.ta_submit_words(&ta_cmd_polygon_global(
+        0x02,
+        ListType::Opaque,
+        ISP_GEQ,
+        TSP_ALPHA_NOFOG,
+        0,
+    ));
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.5, 0xFF00_FF00, false));
+    assert!(pvr.ta.opaque.is_empty(), "TA was wiped before VBlank");
+
+    // VBlank emit_gpu_commands must return the STARTRENDER snapshot (NOT empty wiped TA!) with rt=0.
+    let mut cmd = GpuCommandBuffer::with_capacity(4096);
+    pvr.emit_gpu_commands(&mut cmd, ShaderPipelineId::DcPvr2);
+    let mut pass_rts = Vec::new();
+    let mut draw_count = 0u32;
+    for c in cmd.iter() {
+        match c.opcode {
+            GpuCommandOpcode::BeginPass => {
+                pass_rts.push(u32::from_le_bytes([
+                    c.payload[0],
+                    c.payload[1],
+                    c.payload[2],
+                    c.payload[3],
+                ]));
+            }
+            GpuCommandOpcode::DrawIndexed => draw_count += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(pass_rts, [0], "double-buffered primary frame must map to rt=0");
+    assert_eq!(draw_count, 1, "STARTRENDER snapshot must survive TA_LIST_INIT");
+
+    // Frame with NO STARTRENDER preserves the last completed frame bit-for-bit!
+    let mut cmd_repeat = GpuCommandBuffer::with_capacity(4096);
+    pvr.emit_gpu_commands(&mut cmd_repeat, ShaderPipelineId::DcPvr2);
+    assert_eq!(cmd.as_bytes(), cmd_repeat.as_bytes());
+
+    // 2. Multi-STARTRENDER frame (kos-test GPU P13): 256×256 RTT pass (rt=1) + 640×480 primary (rt=0)
+    // Pass 1: 256×256 RTT at 0x0030_0000
+    pvr.mmio_write_u32(reg::FB_X_CLIP, 255 << 16);
+    pvr.mmio_write_u32(reg::FB_Y_CLIP, 255 << 16);
+    pvr.mmio_write_u32(reg::FB_W_LINESTRIDE, (256 * 2) / 8);
+    pvr.mmio_write_u32(reg::FB_W_SOF1, 0x0030_0000);
+    pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+    pvr.ta_submit_words(&ta_cmd_polygon_global(
+        0x02,
+        ListType::Opaque,
+        ISP_GEQ,
+        TSP_ALPHA_NOFOG,
+        0,
+    ));
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.5, 0xFF00_FF00, false));
+    pvr.ta_submit_words(&ta_vtx_type0(256.0, 0.0, 0.5, 0xFF00_FF00, false));
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 256.0, 0.5, 0xFF00_FF00, false));
+    pvr.ta_submit_words(&ta_vtx_type0(256.0, 256.0, 0.5, 0xFF00_FF00, true));
+    pvr.ta_submit_words(&ta_cmd_end_of_list());
+    pvr.start_render(true);
+
+    // Pass 2: 640×480 double-buffered primary back buffer at 0x0010_0000 sampling RTT at 0x0030_0000
+    pvr.mmio_write_u32(reg::FB_X_CLIP, 639 << 16);
+    pvr.mmio_write_u32(reg::FB_Y_CLIP, 479 << 16);
+    pvr.mmio_write_u32(reg::FB_W_LINESTRIDE, (640 * 2) / 8);
+    pvr.mmio_write_u32(reg::FB_W_SOF1, 0x0010_0000);
+    pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+    // 256×256 non-twiddled RGB565 texture at 0x0030_0000 (u_shift=5, v_shift=5)
+    let tsp_rtt = (4 << 29) | (5 << 26) | (2 << 22) | (1 << 20) | (5 << 3) | 5;
+    let tcw_rtt = (1 << 27) | (1 << 26) | (0x0030_0000 >> 3);
+    pvr.ta_submit_words(&ta_cmd_polygon_global(
+        (1 << 3) | 0x02,
+        ListType::Opaque,
+        ISP_GEQ,
+        tsp_rtt,
+        tcw_rtt,
+    ));
+    pvr.ta_submit_words(&ta_vtx_type3(0.0, 0.0, 0.6, 0.0, 0.0, 0xFFFF_FFFF, 0, false));
+    pvr.ta_submit_words(&ta_vtx_type3(640.0, 0.0, 0.6, 1.0, 0.0, 0xFFFF_FFFF, 0, false));
+    pvr.ta_submit_words(&ta_vtx_type3(0.0, 480.0, 0.6, 0.0, 1.0, 0xFFFF_FFFF, 0, false));
+    pvr.ta_submit_words(&ta_vtx_type3(640.0, 480.0, 0.6, 1.0, 1.0, 0xFFFF_FFFF, 0, true));
+    pvr.ta_submit_words(&ta_cmd_end_of_list());
+    pvr.start_render(true);
+
+    // Wipe TA again before VBlank!
+    pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+
+    // Both RTT pass (rt=1 + CaptureVirtualRtt) and Primary pass (rt=0 + BindVirtualRtt) accumulated!
+    let mut multi_cmd = GpuCommandBuffer::with_capacity(4096);
+    pvr.emit_gpu_commands(&mut multi_cmd, ShaderPipelineId::DcPvr2);
+    let mut rts = Vec::new();
+    let mut captured_rtt = None;
+    let mut bound_rtt = None;
+    for c in multi_cmd.iter() {
+        match c.opcode {
+            GpuCommandOpcode::BeginPass => {
+                rts.push(u32::from_le_bytes([
+                    c.payload[0],
+                    c.payload[1],
+                    c.payload[2],
+                    c.payload[3],
+                ]));
+            }
+            GpuCommandOpcode::CaptureVirtualRtt => {
+                captured_rtt = Some(u32::from_le_bytes([
+                    c.payload[0],
+                    c.payload[1],
+                    c.payload[2],
+                    c.payload[3],
+                ]));
+            }
+            GpuCommandOpcode::BindVirtualRtt => {
+                bound_rtt = Some(u32::from_le_bytes([
+                    c.payload[4],
+                    c.payload[5],
+                    c.payload[6],
+                    c.payload[7],
+                ]));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(rts, [1, 0], "RTT pass 1 + primary pass 2 must both be emitted");
+    assert_eq!(captured_rtt, Some(1));
+    assert_eq!(bound_rtt, Some(1));
+
+    // SwRasterizer wrote RTT to 64-bit VRAM and sampled green cleanly onto Pass 2 primary display!
+    assert_eq!(px_at(&pvr, 320, 240), [0, 255, 0, 255]);
+
+    // 3. Unpresented frame texture rollback: if frame 1 with a texture is overwritten without
+    //    emit_gpu_commands, frame 2 MUST still re-emit UploadTexture so host GPU gets the texture!
+    let mut pvr_tex = setup_small_pvr2(32, 32);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let tw = twiddle_index(x, y, 8, 8);
+            pvr_tex.vram.write64_u16(0x4000 + tw * 2, 0xF800);
+        }
+    }
+    let tcw_t = (1 << 27) | (0x4000 >> 3);
+    for _ in 0..2 {
+        pvr_tex.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+        pvr_tex.ta_submit_words(&ta_cmd_polygon_global(
+            (1 << 3) | 0x02,
+            ListType::Opaque,
+            ISP_GEQ,
+            TSP_ALPHA_NOFOG,
+            tcw_t,
+        ));
+        pvr_tex.ta_submit_words(&ta_vtx_type3(0.0, 0.0, 0.5, 0.0, 0.0, 0xFFFF_FFFF, 0, false));
+        pvr_tex.ta_submit_words(&ta_vtx_type3(32.0, 0.0, 0.5, 1.0, 0.0, 0xFFFF_FFFF, 0, false));
+        pvr_tex.ta_submit_words(&ta_vtx_type3(0.0, 32.0, 0.5, 0.0, 1.0, 0xFFFF_FFFF, 0, true));
+        pvr_tex.ta_submit_words(&ta_cmd_end_of_list());
+        pvr_tex.start_render(false); // Frame 0 unpresented, Frame 1 overwrites!
+    }
+    let mut tex_cmd = GpuCommandBuffer::with_capacity(4096);
+    pvr_tex.emit_gpu_commands(&mut tex_cmd, ShaderPipelineId::DcPvr2);
+    assert!(
+        tex_cmd
+            .iter()
+            .any(|c| c.opcode == GpuCommandOpcode::UploadTexture),
+        "texture upload must be re-emitted when earlier unpresented snapshot was overwritten"
+    );
+}
+
+#[test]
+fn display_vram_32bit_linear_writeback_and_scanout_all_formats() {
+    // 1. Direct KOS `vram_s` (`0x0500_0000` 32-bit VRAM) writes across consecutive pixels
+    //    (crossing Bank 0/1 dword boundaries where 64-bit reads used to produce 2px black stripes!)
+    let mut pvr = setup_small_pvr2(16, 16);
+    pvr.mmio_write_u32(reg::FB_R_SOF1, 0x0000_0000);
+
+    // RGB565: write 8 distinct pixels across x=0..8 via 32-bit VRAM area
+    let rgb565_cols = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+        [0, 255, 255, 255],
+        [255, 0, 255, 255],
+        [255, 255, 255, 255],
+        [248, 124, 56, 255],
+    ];
+    for (x, &col) in rgb565_cols.iter().enumerate() {
+        pvr.vram.write32_area_u16((x * 2) as u32, encode_rgb565(col));
+    }
+    let (dw, dh, disp) = pvr.read_display_rgba8888();
+    assert_eq!((dw, dh), (16, 16));
+    for (x, &col) in rgb565_cols.iter().enumerate() {
+        let expected = decode_rgb565(encode_rgb565(col));
+        assert_eq!(
+            &disp[x * 4..x * 4 + 4],
+            &expected,
+            "32-bit VRAM RGB565 scanout mismatch at x={x}"
+        );
+    }
+
+    // RGB0555 (16-bit 555 format): 4 pixels at row 0
+    pvr.mmio_write_u32(reg::FB_R_CTRL, 0x0000_0001); // Rgb0555 (fmt = 0)
+    for (x, &col) in rgb565_cols[..4].iter().enumerate() {
+        pvr.vram.write32_area_u16((x * 2) as u32, encode_argb1555(col));
+    }
+    let (_, _, disp555) = pvr.read_display_rgba8888();
+    for (x, &col) in rgb565_cols[..4].iter().enumerate() {
+        let mut expected = decode_argb1555(encode_argb1555(col));
+        expected[3] = 0xFF;
+        assert_eq!(
+            &disp555[x * 4..x * 4 + 4],
+            &expected,
+            "32-bit VRAM Rgb0555 scanout mismatch at x={x}"
+        );
+    }
+
+    // RGB888 (24-bit packed BGR): 16 pixels per row = 48 bytes = 12 dwords
+    pvr.mmio_write_u32(reg::FB_R_CTRL, 0x0000_0001 | (2 << 2)); // Rgb888
+    pvr.mmio_write_u32(reg::FB_R_SIZE, (1 << 20) | (15 << 10) | 11);
+    for x in 0..8u32 {
+        let p = x * 3;
+        pvr.vram.write32_area_u8(p, (0x08 * x) as u8); // B
+        pvr.vram.write32_area_u8(p + 1, (0x18 * x) as u8); // G
+        pvr.vram.write32_area_u8(p + 2, (0x20 * x) as u8); // R
+    }
+    let (_, _, disp24) = pvr.read_display_rgba8888();
+    for x in 0..8usize {
+        assert_eq!(
+            &disp24[x * 4..x * 4 + 4],
+            &[(0x20 * x) as u8, (0x18 * x) as u8, (0x08 * x) as u8, 0xFF],
+            "32-bit VRAM Rgb888 scanout mismatch at x={x}"
+        );
+    }
+
+    // ARGB0888 (32-bit display format): 8 pixels at row 0
+    pvr.mmio_write_u32(reg::FB_R_CTRL, 0x0000_0001 | (3 << 2)); // Rgb0888
+    pvr.mmio_write_u32(reg::FB_R_SIZE, (1 << 20) | (15 << 10) | 15); // 16 dwords = 16 px
+    for x in 0..8u32 {
+        let word = ((0x10 * x) << 16) | ((0x20 * x) << 8) | (0x08 * x);
+        pvr.vram32_write_u32(x * 4, word);
+    }
+    let (_, _, disp32) = pvr.read_display_rgba8888();
+    for x in 0..8usize {
+        assert_eq!(
+            &disp32[x * 4..x * 4 + 4],
+            &[(0x10 * x) as u8, (0x20 * x) as u8, (0x08 * x) as u8, 0xFF],
+            "32-bit VRAM Rgb0888 scanout mismatch at x={x}"
+        );
+    }
+
+    // 2. STARTRENDER primary writeback writes to 32-bit VRAM (no 2px black stripes at x=2,3!)
+    let mut pvr2 = setup_small_pvr2(16, 16);
+    pvr2.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+    pvr2.ta_submit_words(&ta_cmd_polygon_global(
+        0x02,
+        ListType::Opaque,
+        ISP_GEQ,
+        TSP_ALPHA_NOFOG,
+        0,
+    ));
+    pvr2.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.5, 0xFF00_FF00, false));
+    pvr2.ta_submit_words(&ta_vtx_type0(16.0, 0.0, 0.5, 0xFF00_FF00, false));
+    pvr2.ta_submit_words(&ta_vtx_type0(0.0, 16.0, 0.5, 0xFF00_FF00, false));
+    pvr2.ta_submit_words(&ta_vtx_type0(16.0, 16.0, 0.5, 0xFF00_FF00, true));
+    pvr2.ta_submit_words(&ta_cmd_end_of_list());
+    pvr2.mmio_write_u32(reg::STARTRENDER, 1);
+
+    let green565 = encode_rgb565([0, 255, 0, 255]);
+    for x in 0..16u32 {
+        assert_eq!(
+            pvr2.vram.read32_area_u16(x * 2),
+            green565,
+            "32-bit VRAM writeback mismatch at x={x}"
+        );
+    }
+    let (_, _, disp_back) = pvr2.read_display_rgba8888();
+    assert_eq!(disp_back, pvr2.rasterizer.framebuffer);
+}
+
+#[test]
+fn unbounded_inv_w_depth_and_z_norm_bijection() {
+    // 1. Verify encode_inv_w_depth strict monotonicity and exact inverse across (0, +inf)
+    let samples = [1e-5f32, 0.1, 0.5, 1.0, 1.8, 2.0, 5.0, 8.0, 50.0, 250.0];
+    let mut prev_z = 0.0f32;
+    for &w in &samples {
+        let z = encode_inv_w_depth(w);
+        assert!(z > prev_z && z < 1.0, "non-monotonic z={z} for inv_w={w}");
+        let recovered = z / (1.0 - z).max(1e-6);
+        let rel_err = (recovered - w).abs() / w;
+        assert!(
+            rel_err < 1e-4,
+            "z_norm inversion error too large for inv_w={w}: recovered={recovered}"
+        );
+        prev_z = z;
+    }
+
+    // 2. Verify DcPvr2Vertex::from_ta_vertex & from_mv_pos encode pos.z = inv_w/(inv_w+1) & pos.w = inv_w
+    let v_far = TaVertex {
+        x: 10.0,
+        y: 10.0,
+        inv_w: 1.8,
+        ..TaVertex::default()
+    };
+    let v_near = TaVertex {
+        x: 10.0,
+        y: 10.0,
+        inv_w: 2.0,
+        ..TaVertex::default()
+    };
+    let dv_far = DcPvr2Vertex::from_ta_vertex(&v_far, 640.0, 480.0, 0, 0.5);
+    let dv_near = DcPvr2Vertex::from_ta_vertex(&v_near, 640.0, 480.0, 0, 0.5);
+    assert!((dv_far.pos[2] - 1.8 / 2.8).abs() < 1e-6);
+    assert!((dv_near.pos[2] - 2.0 / 3.0).abs() < 1e-6);
+    assert!(dv_near.pos[2] > dv_far.pos[2]);
+    assert_eq!(dv_near.pos[3], 2.0);
+    let mv_vtx = DcPvr2Vertex::from_mv_pos([10.0, 10.0, 5.0], 640.0, 480.0, 1.0);
+    assert!((mv_vtx.pos[2] - 5.0 / 6.0).abs() < 1e-6);
+    assert_eq!(mv_vtx.pos[3], 5.0);
+
+    // 3. SwRasterizer GREATER depth tests with inv_w > 1.0 (chroma-circuit HUD 2.0 > 1.8,
+    //    kos-test GPU P8 Depth 8.0 > 2.0, and Punch-Through 5.0 > 2.0!)
+    let mut pvr = setup_small_pvr2(32, 32);
+    let isp_greater = 4u32 << 29; // Strict GREATER
+    pvr.mmio_write_u32(reg::PT_ALPHA_REF, 128);
+    pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+
+    // Opaque box at inv_w = 1.8 (Red), then HUD text at inv_w = 2.0 (Green) using strict GREATER
+    pvr.ta_submit_words(&ta_cmd_polygon_global(
+        0x02,
+        ListType::Opaque,
+        isp_greater,
+        TSP_ALPHA_NOFOG,
+        0,
+    ));
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 1.8, 0xFFFF_0000, false));
+    pvr.ta_submit_words(&ta_vtx_type0(32.0, 0.0, 1.8, 0xFFFF_0000, false));
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 32.0, 1.8, 0xFFFF_0000, false));
+    pvr.ta_submit_words(&ta_vtx_type0(32.0, 32.0, 1.8, 0xFFFF_0000, true));
+    // Nearer HUD at inv_w = 2.0 (x=0..16)
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 2.0, 0xFF00_FF00, false));
+    pvr.ta_submit_words(&ta_vtx_type0(16.0, 0.0, 2.0, 0xFF00_FF00, false));
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 32.0, 2.0, 0xFF00_FF00, false));
+    pvr.ta_submit_words(&ta_vtx_type0(16.0, 32.0, 2.0, 0xFF00_FF00, true));
+    // Even nearer Depth quad at inv_w = 8.0 (x=0..8)
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 8.0, 0xFF00_00FF, false));
+    pvr.ta_submit_words(&ta_vtx_type0(8.0, 0.0, 8.0, 0xFF00_00FF, false));
+    pvr.ta_submit_words(&ta_vtx_type0(0.0, 32.0, 8.0, 0xFF00_00FF, false));
+    pvr.ta_submit_words(&ta_vtx_type0(8.0, 32.0, 8.0, 0xFF00_00FF, true));
+    pvr.ta_submit_words(&ta_cmd_end_of_list());
+
+    // Punch-through at inv_w = 5.0 (Yellow) over inv_w = 2.0 (x=10..14) and behind inv_w = 8.0 (x=2..6)
+    pvr.ta_submit_words(&ta_cmd_polygon_global(
+        0x02,
+        ListType::PunchThrough,
+        isp_greater,
+        TSP_ALPHA_NOFOG,
+        0,
+    ));
+    pvr.ta_submit_words(&ta_vtx_type0(2.0, 0.0, 5.0, 0xFFFF_FF00, false));
+    pvr.ta_submit_words(&ta_vtx_type0(14.0, 0.0, 5.0, 0xFFFF_FF00, false));
+    pvr.ta_submit_words(&ta_vtx_type0(2.0, 32.0, 5.0, 0xFFFF_FF00, false));
+    pvr.ta_submit_words(&ta_vtx_type0(14.0, 32.0, 5.0, 0xFFFF_FF00, true));
+    pvr.ta_submit_words(&ta_cmd_end_of_list());
+
+    pvr.mmio_write_u32(reg::STARTRENDER, 1);
+
+    assert_eq!(px_at(&pvr, 24, 16), [255, 0, 0, 255]); // 1.8 Red
+    assert_eq!(px_at(&pvr, 15, 16), [0, 255, 0, 255]); // 2.0 > 1.8 Green
+    assert_eq!(px_at(&pvr, 12, 16), [255, 255, 0, 255]); // PT 5.0 > 2.0 Yellow
+    assert_eq!(px_at(&pvr, 4, 16), [0, 0, 255, 255]); // 8.0 beats PT 5.0 Blue
+}
+
+#[test]
+fn ta_group_en_strip_len_does_not_truncate_strip_before_eos() {
+    let mut pvr = Pvr2::new();
+    pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+    // group_en = 1 (bit 23), strip_len = 2 (bits 19..18 = 1), gouraud = 1 (chroma-circuit header)
+    let para_low = (1 << 23) | (1 << 18) | (1 << 1);
+    pvr.ta_submit_words(&ta_cmd_polygon_global(
+        para_low,
+        ListType::Opaque,
+        ISP_GEQ,
+        TSP_ALPHA_NOFOG,
+        0,
+    ));
+    // Submit a 6-vertex continuous ribbon (2 quads = 4 triangles) with EOS only on vertex 5
+    for i in 0..6u32 {
+        let x = (i / 2) as f32 * 10.0;
+        let y = (i % 2) as f32 * 10.0;
+        pvr.ta_submit_words(&ta_vtx_type0(x, y, 0.5, 0xFFFF_FFFF, i == 5));
+    }
+    pvr.ta_submit_words(&ta_cmd_end_of_list());
+
+    assert_eq!(
+        pvr.ta.opaque.len(),
+        4,
+        "6-vertex strip with group_en+strip_len=2 must emit all 4 triangles until EndOfStrip"
+    );
+}
+
+#[test]
+fn sw_rasterizer_flat_shading_top_left_seam_opaque_alpha_mv_or_oit_toggle_and_mipmaps() {
+    // 1. Flat shading (`!g.gouraud`) uses provoking vertex (v2 = Blue), while Gouraud interpolates
+    let render_shade = |gouraud: bool| -> ([u8; 4], DcPvr2Vertex) {
+        let mut pvr = setup_small_pvr2(32, 32);
+        pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+        let para_low = if gouraud { 1 << 1 } else { 0 };
+        pvr.ta_submit_words(&ta_cmd_polygon_global(
+            para_low,
+            ListType::Opaque,
+            ISP_GEQ,
+            TSP_ALPHA_NOFOG,
+            0,
+        ));
+        pvr.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.5, 0xFFFF_0000, false)); // Red
+        pvr.ta_submit_words(&ta_vtx_type0(32.0, 0.0, 0.5, 0xFF00_FF00, false)); // Green
+        pvr.ta_submit_words(&ta_vtx_type0(0.0, 32.0, 0.5, 0xFF00_00FF, true)); // Blue (provoking)
+        pvr.ta_submit_words(&ta_cmd_end_of_list());
+        pvr.mmio_write_u32(reg::STARTRENDER, 1);
+
+        let mut cmd = GpuCommandBuffer::with_capacity(1024);
+        pvr.emit_gpu_commands(&mut cmd, ShaderPipelineId::DcPvr2);
+        let v0 = cmd
+            .iter()
+            .find_map(|c| {
+                if c.opcode == GpuCommandOpcode::UploadVertices {
+                    DcPvr2Vertex::from_le_bytes(&c.payload[8..72])
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        (px_at(&pvr, 4, 4), v0)
+    };
+    let (flat_px, flat_v0) = render_shade(false);
+    let (gouraud_px, _) = render_shade(true);
+    assert_eq!(flat_px, [0, 0, 255, 255], "flat shading must use provoking vertex color");
+    assert_eq!(flat_v0.base_color, [0.0, 0.0, 1.0, 1.0]);
+    assert!(gouraud_px[0] > 150, "gouraud shading near red vertex must interpolate red");
+
+    // 2. Top-left fill rule: translucent quad split along diagonal has ZERO double-blended seams
+    let mut pvr_seam = setup_small_pvr2(16, 16);
+    pvr_seam.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+    pvr_seam.ta_submit_words(&ta_cmd_polygon_global(
+        0x02,
+        ListType::Translucent,
+        ISP_GEQ,
+        TSP_ALPHA_NOFOG,
+        0,
+    ));
+    // Two triangles sharing diagonal (0,0) -- (16,16)
+    pvr_seam.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.5, 0x80FF_0000, false));
+    pvr_seam.ta_submit_words(&ta_vtx_type0(16.0, 0.0, 0.5, 0x80FF_0000, false));
+    pvr_seam.ta_submit_words(&ta_vtx_type0(16.0, 16.0, 0.5, 0x80FF_0000, true));
+    pvr_seam.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.5, 0x80FF_0000, false));
+    pvr_seam.ta_submit_words(&ta_vtx_type0(16.0, 16.0, 0.5, 0x80FF_0000, false));
+    pvr_seam.ta_submit_words(&ta_vtx_type0(0.0, 16.0, 0.5, 0x80FF_0000, true));
+    pvr_seam.ta_submit_words(&ta_cmd_end_of_list());
+    pvr_seam.mmio_write_u32(reg::STARTRENDER, 1);
+    for y in 0..16u16 {
+        for x in 0..16u16 {
+            let p = px_at(&pvr_seam, x, y);
+            assert!(
+                (p[0] as i32 - 128).abs() <= 2 && p[3] == 0xFF,
+                "seam or crack detected at ({x},{y}): {p:?}"
+            );
+        }
+    }
+
+    // 3. Opaque output alpha = 0xFF even for (Zero, Zero) and (InvDstAlpha, Zero) blend modes
+    let mut pvr_alpha = setup_small_pvr2(16, 16);
+    pvr_alpha.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+    // src_blend = 0 (Zero), dst_blend = 0 (Zero), fog = Off (2), use_alpha = 1
+    let tsp_zero_zero = (2 << 22) | (1 << 20);
+    pvr_alpha.ta_submit_words(&ta_cmd_polygon_global(
+        0x02,
+        ListType::Translucent,
+        ISP_GEQ,
+        tsp_zero_zero,
+        0,
+    ));
+    pvr_alpha.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.5, 0xFFFF_FFFF, false));
+    pvr_alpha.ta_submit_words(&ta_vtx_type0(16.0, 0.0, 0.5, 0xFFFF_FFFF, false));
+    pvr_alpha.ta_submit_words(&ta_vtx_type0(0.0, 16.0, 0.5, 0xFFFF_FFFF, false));
+    pvr_alpha.ta_submit_words(&ta_vtx_type0(16.0, 16.0, 0.5, 0xFFFF_FFFF, true));
+    pvr_alpha.ta_submit_words(&ta_cmd_end_of_list());
+    pvr_alpha.mmio_write_u32(reg::STARTRENDER, 1);
+    assert_eq!(
+        px_at(&pvr_alpha, 8, 8),
+        [0, 0, 0, 0xFF],
+        "(Zero, Zero) blend must output opaque black alpha=0xFF"
+    );
+
+    // 4. Modifier Volume FirstPolygonInclude uses OR (overlapping tris stay shadowed) &
+    //    behind-surface LastPolygonExclude does not cancel front shadow (matches WGP1 smoke ROM)
+    let mut pvr_mv = setup_small_pvr2(32, 32);
+    pvr_mv.mmio_write_u32(reg::FPU_SHAD_SCALE, 0x0000_0180); // 0.5 shadow
+    pvr_mv.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+    pvr_mv.ta_submit_words(&ta_cmd_polygon_global(
+        (1 << 7) | 0x02,
+        ListType::Opaque,
+        ISP_GEQ,
+        TSP_ALPHA_NOFOG,
+        0,
+    ));
+    pvr_mv.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.5, 0xFFC8_C8C8, false));
+    pvr_mv.ta_submit_words(&ta_vtx_type0(32.0, 0.0, 0.5, 0xFFC8_C8C8, false));
+    pvr_mv.ta_submit_words(&ta_vtx_type0(0.0, 32.0, 0.5, 0xFFC8_C8C8, false));
+    pvr_mv.ta_submit_words(&ta_vtx_type0(32.0, 32.0, 0.5, 0xFFC8_C8C8, true));
+    pvr_mv.ta_submit_words(&ta_cmd_end_of_list());
+
+    // Two identical overlapping FirstPolygonInclude tris at z=0.85 + Exclude behind at z=0.15
+    pvr_mv.ta_submit_words(&ta_cmd_polygon_global(
+        0,
+        ListType::OpaqueModifierVolume,
+        1 << 29,
+        0,
+        0,
+    ));
+    let (m0, m1) = ta_vtx_type17_mv([0.0, 0.0, 0.85], [32.0, 0.0, 0.85], [0.0, 32.0, 0.85], true);
+    pvr_mv.ta_submit_words(&m0);
+    pvr_mv.ta_submit_words(&m1);
+    pvr_mv.ta_submit_words(&m0); // Second overlapping FirstPolygonInclude tri!
+    pvr_mv.ta_submit_words(&m1);
+    pvr_mv.ta_submit_words(&ta_cmd_polygon_global(
+        0,
+        ListType::OpaqueModifierVolume,
+        2 << 29, // LastPolygonExclude behind opaque z=0.5
+        0,
+        0,
+    ));
+    let (e0, e1) = ta_vtx_type17_mv([0.0, 0.0, 0.15], [32.0, 0.0, 0.15], [0.0, 32.0, 0.15], true);
+    pvr_mv.ta_submit_words(&e0);
+    pvr_mv.ta_submit_words(&e1);
+    pvr_mv.ta_submit_words(&ta_cmd_end_of_list());
+    pvr_mv.mmio_write_u32(reg::STARTRENDER, 1);
+    let mv_px = px_at(&pvr_mv, 8, 8);
+    assert!(
+        (mv_px[0] as i32 - 100).abs() <= 2,
+        "overlapping FirstPolygonInclude must OR (not XOR) and stay shadowed: {mv_px:?}"
+    );
+
+    // 5. SwRasterizer honors `video_cfg.oit_enabled = false` (`--no-dc-oit`)
+    let run_oit_mode = |oit: bool| -> [u8; 4] {
+        let mut pvr = setup_small_pvr2(16, 16);
+        let mut cfg = pvr.video_cfg;
+        cfg.oit_enabled = oit;
+        pvr.set_video_config(cfg);
+        pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+        // Submit Near Red (0.8) BEFORE Far Blue (0.4) over black
+        pvr.ta_submit_words(&ta_cmd_polygon_global(
+            0x02,
+            ListType::Translucent,
+            ISP_GEQ,
+            TSP_ALPHA_NOFOG,
+            0,
+        ));
+        pvr.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.8, 0x80FF_0000, false));
+        pvr.ta_submit_words(&ta_vtx_type0(16.0, 0.0, 0.8, 0x80FF_0000, false));
+        pvr.ta_submit_words(&ta_vtx_type0(0.0, 16.0, 0.8, 0x80FF_0000, false));
+        pvr.ta_submit_words(&ta_vtx_type0(16.0, 16.0, 0.8, 0x80FF_0000, true));
+        pvr.ta_submit_words(&ta_vtx_type0(0.0, 0.0, 0.4, 0x8000_00FF, false));
+        pvr.ta_submit_words(&ta_vtx_type0(16.0, 0.0, 0.4, 0x8000_00FF, false));
+        pvr.ta_submit_words(&ta_vtx_type0(0.0, 16.0, 0.4, 0x8000_00FF, false));
+        pvr.ta_submit_words(&ta_vtx_type0(16.0, 16.0, 0.4, 0x8000_00FF, true));
+        pvr.ta_submit_words(&ta_cmd_end_of_list());
+        pvr.mmio_write_u32(reg::STARTRENDER, 1);
+        px_at(&pvr, 8, 8)
+    };
+    let with_oit = run_oit_mode(true);
+    let without_oit = run_oit_mode(false);
+    assert!(with_oit[0] > with_oit[2], "OIT puts Near Red on top: {with_oit:?}");
+    assert!(
+        without_oit[2] > without_oit[0],
+        "--no-dc-oit blends Far Blue last in submission order: {without_oit:?}"
+    );
+
+    // 6. Mipmap LOD selection: 32×32 mipmapped RGB565 (LOD0=Red, LOD1=Green, LOD2=Blue)
+    let mut pvr_mip = setup_small_pvr2(64, 64);
+    let mip_base = 0x1_0000u32;
+    let fill_mip = |vram: &mut Pvr2Vram, dim: u32, log2_idx: usize, col565: u16| {
+        let base = mip_base + MIP_OFFSET_16BPP[log2_idx];
+        for y in 0..dim {
+            for x in 0..dim {
+                let tw = twiddle_index(x, y, dim, dim);
+                vram.write64_u16(base + tw * 2, col565);
+            }
+        }
+    };
+    fill_mip(&mut pvr_mip.vram, 32, 5, 0xF800); // LOD 0 (32×32): Red
+    fill_mip(&mut pvr_mip.vram, 16, 4, 0x07E0); // LOD 1 (16×16): Green
+    fill_mip(&mut pvr_mip.vram, 8, 3, 0x001F); // LOD 2 (8×8): Blue
+    fill_mip(&mut pvr_mip.vram, 4, 2, 0xFFFF); // LOD 3 (4×4): White
+
+    // 32×32 texture (u_shift=2, v_shift=2), mip_d_adjust=4 (normal 1.0x), Decal, fog Off
+    let tsp_mip = (4 << 29) | (5 << 26) | (2 << 22) | (1 << 20) | (4 << 8) | (2 << 3) | 2;
+    let tcw_mip = (1 << 31) | (1 << 27) | (mip_base >> 3); // mipmapped RGB565 twiddled
+
+    let sample_quad_size = |pvr: &mut Pvr2, sz: f32| -> [u8; 4] {
+        pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+        pvr.ta_submit_words(&ta_cmd_polygon_global(
+            (1 << 3) | 0x02,
+            ListType::Opaque,
+            ISP_GEQ,
+            tsp_mip,
+            tcw_mip,
+        ));
+        pvr.ta_submit_words(&ta_vtx_type3(0.0, 0.0, 0.5, 0.0, 0.0, 0xFFFF_FFFF, 0, false));
+        pvr.ta_submit_words(&ta_vtx_type3(sz, 0.0, 0.5, 1.0, 0.0, 0xFFFF_FFFF, 0, false));
+        pvr.ta_submit_words(&ta_vtx_type3(0.0, sz, 0.5, 0.0, 1.0, 0xFFFF_FFFF, 0, false));
+        pvr.ta_submit_words(&ta_vtx_type3(sz, sz, 0.5, 1.0, 1.0, 0xFFFF_FFFF, 0, true));
+        pvr.ta_submit_words(&ta_cmd_end_of_list());
+        pvr.mmio_write_u32(reg::STARTRENDER, 1);
+        px_at(pvr, (sz * 0.5) as u16, (sz * 0.5) as u16)
+    };
+    assert_eq!(sample_quad_size(&mut pvr_mip, 32.0), [255, 0, 0, 255]); // LOD 0 Red
+    assert_eq!(sample_quad_size(&mut pvr_mip, 16.0), [0, 255, 0, 255]); // LOD 1 Green
+    assert_eq!(sample_quad_size(&mut pvr_mip, 8.0), [0, 0, 255, 255]); // LOD 2 Blue
+}

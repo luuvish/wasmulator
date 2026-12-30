@@ -367,11 +367,20 @@ impl AicaIntc {
     }
 }
 
+/// Seconds between Dreamcast RTC epoch (`1950-01-01 00:00:00 UTC`) and Unix epoch (`1970-01-01`).
+pub const DC_RTC_UNIX_EPOCH_OFFSET: u32 = 631_152_000;
+
+/// Default Dreamcast RTC second counter (`1998-11-27 00:00:00 UTC`, Sega Dreamcast launch date:
+/// `1_543_276_800` seconds since `1950-01-01`, Unix timestamp `912_124_800`).
+///
+/// Always `>= DC_RTC_UNIX_EPOCH_OFFSET` so KOS `rtc_unix_secs()` never underflows to `2086-02-06`.
+pub const DC_RTC_DEFAULT_SECONDS: u32 = 1_543_276_800;
+
 /// Sega Dreamcast AICA Real-Time Clock (`0x0071_0000..=0x0071_000F`).
 ///
 /// Tracks a 32-bit second counter split across `RTC_HI` (`0x0071_0000`, upper 16 bits) and
 /// `RTC_LO` (`0x0071_0004`, lower 16 bits), gated by `RTC_CTRL` (`0x0071_0008`, bit 0 write-enable).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct AicaRtc {
     /// 32-bit RTC second counter (Dreamcast epoch: seconds since 1950-01-01 00:00:00 UTC).
@@ -382,12 +391,20 @@ pub struct AicaRtc {
     pub write_enable: bool,
 }
 
+impl Default for AicaRtc {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AicaRtc {
-    /// Construct a zeroed RTC with write protection enabled.
+    /// Construct an RTC initialized to [`DC_RTC_DEFAULT_SECONDS`] (`1998-11-27 00:00:00 UTC`)
+    /// with write protection enabled.
     #[inline]
     pub const fn new() -> Self {
         Self {
-            seconds: 0,
+            seconds: DC_RTC_DEFAULT_SECONDS,
             sample_acc: 0,
             write_enable: false,
         }
@@ -403,10 +420,10 @@ impl AicaRtc {
         }
     }
 
-    /// Reset RTC write-enable and sub-second accumulator (retaining or clearing seconds via `reset_all`).
+    /// Reset RTC to [`DC_RTC_DEFAULT_SECONDS`], clearing sub-second accumulator and write-enable.
     #[inline]
     pub fn reset(&mut self) {
-        self.seconds = 0;
+        self.seconds = DC_RTC_DEFAULT_SECONDS;
         self.sample_acc = 0;
         self.write_enable = false;
     }

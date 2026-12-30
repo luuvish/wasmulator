@@ -481,6 +481,15 @@ fn decode_16bpp_linear(
 fn decode_yuv422_twiddled(desc: &TextureDescriptor, base: u32, vram: &Pvr2Vram, out: &mut [u8]) {
     let w = desc.width as u32;
     let h = desc.height as u32;
+    if w == 1 {
+        for y in 0..h {
+            let tw0 = twiddle_index(0, y, w, h);
+            let w0 = vram.read64_u16(base.wrapping_add(tw0 * 2));
+            let (p0, _) = decode_yuv422_pair(w0, w0);
+            put_px(out, w as usize, 0, y as usize, p0);
+        }
+        return;
+    }
     for y in 0..h {
         let mut x = 0u32;
         while x + 1 < w {
@@ -578,6 +587,29 @@ fn put_px(out: &mut [u8], stride: usize, x: usize, y: usize, rgba: [u8; 4]) {
     }
 }
 
+/// Decodes lower mipmap levels (`LOD 1..=log2(width)`) for a square mipmapped PowerVR2 texture.
+/// Returns an empty `Vec` if `!desc.mipmapped` or the texture is non-square.
+pub fn decode_mipmap_chain_rgba8888(
+    desc: &TextureDescriptor,
+    vram: &Pvr2Vram,
+    regs: &Pvr2Regs,
+) -> Vec<(u16, u16, Vec<u8>)> {
+    if !desc.mipmapped || desc.width != desc.height || desc.width < 2 || desc.non_twiddled {
+        return Vec::new();
+    }
+    let max_log2 = dim_log2(desc.width);
+    let mut levels = Vec::with_capacity(max_log2);
+    for lod in 1..=max_log2 {
+        let mip_dim = 1u16 << (max_log2 - lod);
+        let mut mip_desc = *desc;
+        mip_desc.width = mip_dim;
+        mip_desc.height = mip_dim;
+        let rgba = decode_texture_rgba8888(&mip_desc, vram, regs);
+        levels.push((mip_dim, mip_dim, rgba));
+    }
+    levels
+}
+
 /// Computes the deterministic 64-bit content hash for decoded RGBA8888 texels + metadata.
 #[inline]
 pub fn compute_texture_content_hash(width: u16, height: u16, flags: u16, rgba: &[u8]) -> u64 {
@@ -596,6 +628,8 @@ pub struct CachedDcTexture {
     pub height: u16,
     pub upload_flags: u16,
     pub rgba: Vec<u8>,
+    /// Optional decoded hardware mipmap chain (`LOD 1..=log2(width)`) when `MIPMAPPED` is set.
+    pub mip_levels: Vec<(u16, u16, Vec<u8>)>,
     pub uploaded: bool,
 }
 
@@ -641,6 +675,14 @@ impl DcTextureCache {
         }
     }
 
+    /// Marks a single cached texture as needing upload again (e.g., if a captured `WGP1`
+    /// stream containing its upload was overwritten before delivery to the host GPU).
+    pub fn mark_unloaded(&mut self, content_hash: u64) {
+        if let Some(entry) = self.entries.get_mut(&content_hash) {
+            entry.uploaded = false;
+        }
+    }
+
     /// Decodes or retrieves a texture by descriptor, deduplicating identical decoded contents
     /// via 64-bit `xxhash64` content hash.
     pub fn get_or_decode(
@@ -662,7 +704,13 @@ impl DcTextureCache {
         }
 
         let rgba = decode_texture_rgba8888(&desc, vram, regs);
-        let hash = compute_texture_content_hash(desc.width, desc.height, desc.upload_flags, &rgba);
+        let mip_levels = decode_mipmap_chain_rgba8888(&desc, vram, regs);
+        let mut hash =
+            compute_texture_content_hash(desc.width, desc.height, desc.upload_flags, &rgba);
+        for (mw, mh, mip_rgba) in &mip_levels {
+            let mip_seed = hash ^ ((*mw as u64) << 16) ^ (*mh as u64);
+            hash = xxhash64(mip_rgba, mip_seed);
+        }
 
         if self.entries.contains_key(&hash) {
             self.hits += 1;
@@ -682,6 +730,7 @@ impl DcTextureCache {
                     height: desc.height,
                     upload_flags: desc.upload_flags,
                     rgba,
+                    mip_levels,
                     uploaded: false,
                 },
             );

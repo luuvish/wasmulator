@@ -1139,14 +1139,11 @@ impl TileAccelerator {
             self.strip_v0 = self.strip_v1;
             self.strip_v1 = vtx;
             self.strip_count += 1;
-
-            if self.current_global.group_en
-                && (self.strip_count - 2) >= self.current_global.strip_len as u32
-            {
-                self.strip_count = 0;
-                return;
-            }
         }
+        // `group_en` + `strip_len` is only a hardware Object-List tiling/splitting hint:
+        // the TA breaks long strips into sub-chunks in VRAM by duplicating the shared edge,
+        // without terminating the guest's strip. A strip ends only on `EndOfStrip` (bit 28)
+        // or a new Global Parameter / EndOfList packet.
         if end_of_strip {
             self.strip_count = 0;
         }
