@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Phase 14 Nintendo 64 `SHADER_N64_RDP` (`ShaderPipelineId::N64Rdp = 4`) WGSL shaders,
 //! locked `WGP1` wire helpers, and deterministic CPU software reference implementations
-//! for both Compute Parallel LLE (`"RDP1"` Slot 4 + 4 KiB TMEM Slot 5) and HLE draw paths
+//! for both Compute Parallel LLE (`"RDP1"` Slot 4 + `K × 4 KiB` TMEM Slot 5) and HLE draw paths
 //! plus VI AA/divot/gamma composite filtering.
 
 use std::collections::HashMap;
@@ -23,10 +23,16 @@ pub(crate) const N64_RDP_VERTEX_STRIDE: u64 = 48;
 pub(crate) const N64_RDP_UNIFORM_SLOT0_BYTES: usize = 96;
 /// `SetUniforms` slot carrying `"RDP1"` Compute LLE header + 64-bit command stream.
 pub(crate) const N64_RDP_LLE_SLOT: u32 = 4;
-/// `SetUniforms` slot carrying the `4096`-byte TMEM snapshot.
+/// `SetUniforms` slot carrying one or more `4096`-byte TMEM snapshots (`K × 4096` bytes).
 pub(crate) const N64_RDP_TMEM_SLOT: u32 = 5;
-/// N64 TMEM size in bytes (`4 KiB`).
+/// N64 TMEM size per snapshot in bytes (`4 KiB`).
 pub(crate) const N64_RDP_TMEM_BYTES: usize = 4096;
+/// N64 TMEM size per snapshot in `u32` words (`1024`).
+pub(crate) const N64_RDP_TMEM_WORDS: u32 = (N64_RDP_TMEM_BYTES / 4) as u32;
+/// Locked `"TMEM"` Nop marker upper 16-bit prefix (`hi >> 16 == 0x0054`).
+pub(crate) const N64_TMEM_MARKER_HI_PREFIX: u32 = 0x0054;
+/// Locked `"TMEM"` Nop marker lower 32-bit magic (`0x544D_454D`).
+pub(crate) const N64_TMEM_MARKER_LO: u32 = 0x544D_454D;
 /// Locked `"RDP1"` little-endian magic (`0x31504452`).
 pub(crate) const N64_RDP1_MAGIC: u32 = 0x3150_4452;
 /// Locked `"RDP1"` header size (`8 × u32 LE = 32 bytes`).
@@ -131,7 +137,7 @@ fn cc_rgb_b(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, shade: 
   return vec3<f32>(0.0);
 }
 
-fn cc_rgb_c(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32) -> vec3<f32> {
+fn cc_rgb_c(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, lod_frac: f32, prim_lod: f32) -> vec3<f32> {
   if (sel == 0u) { return comb.rgb; }
   if (sel == 1u) { return tex0.rgb; }
   if (sel == 2u) { return tex0.rgb; }
@@ -144,7 +150,8 @@ fn cc_rgb_c(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, shade: 
   if (sel == 10u) { return vec3<f32>(prim.a); }
   if (sel == 11u) { return vec3<f32>(shade.a); }
   if (sel == 12u) { return vec3<f32>(env.a); }
-  if (sel == 13u || sel == 14u) { return vec3<f32>(prim_lod); }
+  if (sel == 13u) { return vec3<f32>(lod_frac); }
+  if (sel == 14u) { return vec3<f32>(prim_lod); }
   if (sel == 15u) { return vec3<f32>(1.0); }
   return vec3<f32>(0.0);
 }
@@ -169,12 +176,13 @@ fn cc_alpha_abd(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, prim: vec4<f32>, sha
   return 0.0;
 }
 
-fn cc_alpha_c(sel: u32, tex0: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32) -> f32 {
-  if (sel == 0u || sel == 6u) { return prim_lod; }
+fn cc_alpha_c(sel: u32, tex0: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, lod_frac: f32, prim_lod: f32) -> f32 {
+  if (sel == 0u) { return lod_frac; }
   if (sel == 1u || sel == 2u) { return tex0.a; }
   if (sel == 3u) { return prim.a; }
   if (sel == 4u) { return shade.a; }
   if (sel == 5u) { return env.a; }
+  if (sel == 6u) { return prim_lod; }
   return 0.0;
 }
 
@@ -215,7 +223,9 @@ fn fs_n64_rdp(in: VsOut) -> @location(0) vec4<f32> {
   let other_hi = u0.combine_regs.z;
   let other_lo = u0.combine_regs.w;
   let cycle_type = (other_hi >> 20u) & 3u;
+  let tex_lod_en = (other_hi & 0x10000u) != 0u;
   let prim_lod = clamp(in.fog_z.y, 0.0, 1.0);
+  let lod_frac = select(1.0, 0.0, tex_lod_en);
 
   var combined = in.color;
   if (cycle_type == 2u) {
@@ -244,28 +254,37 @@ fn fs_n64_rdp(in: VsOut) -> @location(0) vec4<f32> {
     let d_a1 = combine_lo & 7u;
 
     let z4 = vec4<f32>(0.0);
-    let rgb0 = (cc_rgb_a(a_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color) -
-      cc_rgb_b(b_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
-      cc_rgb_c(c_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color, prim_lod) +
-      cc_rgb_d(d_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color);
-    let a0 = (cc_alpha_abd(a_a0, z4, tex0, u0.prim_color, in.color, u0.env_color) -
-      cc_alpha_abd(b_a0, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
-      cc_alpha_c(c_a0, tex0, u0.prim_color, in.color, u0.env_color, prim_lod) +
-      cc_alpha_abd(d_a0, z4, tex0, u0.prim_color, in.color, u0.env_color);
-    let c0 = clamp(vec4<f32>(rgb0, a0), vec4<f32>(0.0), vec4<f32>(1.0));
-
     if (cycle_type == 1u) {
+      let rgb0 = (cc_rgb_a(a_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color) -
+        cc_rgb_b(b_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
+        cc_rgb_c(c_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
+        cc_rgb_d(d_rgb0, z4, tex0, u0.prim_color, in.color, u0.env_color);
+      let a0 = (cc_alpha_abd(a_a0, z4, tex0, u0.prim_color, in.color, u0.env_color) -
+        cc_alpha_abd(b_a0, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
+        cc_alpha_c(c_a0, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
+        cc_alpha_abd(d_a0, z4, tex0, u0.prim_color, in.color, u0.env_color);
+      let c0 = clamp(vec4<f32>(rgb0, a0), vec4<f32>(0.0), vec4<f32>(1.0));
+
       let rgb1 = (cc_rgb_a(a_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color) -
         cc_rgb_b(b_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color)) *
-        cc_rgb_c(c_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color, prim_lod) +
+        cc_rgb_c(c_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
         cc_rgb_d(d_rgb1, c0, tex0, u0.prim_color, in.color, u0.env_color);
       let a1 = (cc_alpha_abd(a_a1, c0, tex0, u0.prim_color, in.color, u0.env_color) -
         cc_alpha_abd(b_a1, c0, tex0, u0.prim_color, in.color, u0.env_color)) *
-        cc_alpha_c(c_a1, tex0, u0.prim_color, in.color, u0.env_color, prim_lod) +
+        cc_alpha_c(c_a1, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
         cc_alpha_abd(d_a1, c0, tex0, u0.prim_color, in.color, u0.env_color);
       combined = clamp(vec4<f32>(rgb1, a1), vec4<f32>(0.0), vec4<f32>(1.0));
     } else {
-      combined = c0;
+      // Hardware 1-Cycle mode evaluates Cycle 1 fields directly (COMBINED = 0).
+      let rgb1 = (cc_rgb_a(a_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color) -
+        cc_rgb_b(b_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
+        cc_rgb_c(c_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
+        cc_rgb_d(d_rgb1, z4, tex0, u0.prim_color, in.color, u0.env_color);
+      let a1 = (cc_alpha_abd(a_a1, z4, tex0, u0.prim_color, in.color, u0.env_color) -
+        cc_alpha_abd(b_a1, z4, tex0, u0.prim_color, in.color, u0.env_color)) *
+        cc_alpha_c(c_a1, tex0, u0.prim_color, in.color, u0.env_color, lod_frac, prim_lod) +
+        cc_alpha_abd(d_a1, z4, tex0, u0.prim_color, in.color, u0.env_color);
+      combined = clamp(vec4<f32>(rgb1, a1), vec4<f32>(0.0), vec4<f32>(1.0));
     }
   } else if (v_textured) {
     combined = clamp(tex0 * in.color, vec4<f32>(0.0), vec4<f32>(1.0));
@@ -274,23 +293,42 @@ fn fs_n64_rdp(in: VsOut) -> @location(0) vec4<f32> {
   // Alpha compare & coverage discard (other_lo bit 0 = ALPHA_COMPARE_EN, bit 12 = CVG_X_ALPHA)
   let alpha_compare_en = (other_lo & 1u) != 0u;
   let cvg_x_alpha = (other_lo & 0x1000u) != 0u;
-  if (alpha_compare_en && combined.a < u0.blend_color.a) {
-    discard;
+  if (cycle_type != 3u) {
+    if (alpha_compare_en && combined.a < u0.blend_color.a) {
+      discard;
+    }
+    if (cvg_x_alpha && combined.a < 0.004) {
+      discard;
+    }
   }
-  if (cvg_x_alpha && combined.a < 0.004) {
-    discard;
+
+  // 1-Cycle blender (force_blend == 0): select Operand P via blend_m1a_0 (other_lo >> 30).
+  let force_blend = (other_lo & 0x4000u) != 0u;
+  var out_rgb = combined.rgb;
+  var out_a = combined.a;
+  if (cycle_type == 0u && !force_blend) {
+    let p0 = (other_lo >> 30u) & 3u;
+    if (p0 == 1u) {
+      // Operand P = MEM_RGB preserves framebuffer destination via alpha=0 blend
+      out_a = 0.0;
+    } else if (p0 == 2u) {
+      out_rgb = u0.blend_color.rgb;
+      out_a = 1.0;
+    } else if (p0 == 3u) {
+      out_rgb = u0.fog_color.rgb;
+      out_a = 1.0;
+    }
   }
 
   // Distance fog (tex_flags bit 6)
-  var out_rgb = combined.rgb;
-  if (fog_en) {
+  if (fog_en && cycle_type != 3u) {
     let fog_f = clamp(in.fog_z.x, 0.0, 1.0);
     out_rgb = mix(out_rgb, u0.fog_color.rgb, fog_f);
   }
 
   // Keep locked 96-byte Uniform Slot 0 layout statically live
   let _keep = (u0.vi_flags.x + u0.vi_flags.y + u0.vi_flags.w + u0.fog_color.a) * 0.0;
-  return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(combined.a + _keep, 0.0, 1.0));
+  return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(out_a + _keep, 0.0, 1.0));
 }
 "#;
 
@@ -376,14 +414,44 @@ fn decode_rgba16(px: u32) -> vec4<f32> {
   return vec4<f32>(r, g, b, a);
 }
 
-fn tmem_read_u8(byte_addr: u32) -> u32 {
+fn pack_rgba16(c: vec4<f32>) -> u32 {
+  let r5 = u32(floor(clamp(c.r, 0.0, 1.0) * 31.0 + 0.5)) & 31u;
+  let g5 = u32(floor(clamp(c.g, 0.0, 1.0) * 31.0 + 0.5)) & 31u;
+  let b5 = u32(floor(clamp(c.b, 0.0, 1.0) * 31.0 + 0.5)) & 31u;
+  let a1 = select(0u, 1u, c.a >= 0.5);
+  return (r5 << 11u) | (g5 << 6u) | (b5 << 1u) | a1;
+}
+
+fn decode_z_word(raw16: u32) -> u32 {
+  let z14 = (raw16 >> 2u) & 0x3fffu;
+  let exp = (z14 >> 11u) & 7u;
+  let mant = z14 & 0x7ffu;
+  var base: u32 = 0u;
+  var shift: u32 = 0u;
+  if (exp == 0u) { base = 0x00000u; shift = 6u; }
+  else if (exp == 1u) { base = 0x20000u; shift = 5u; }
+  else if (exp == 2u) { base = 0x30000u; shift = 4u; }
+  else if (exp == 3u) { base = 0x38000u; shift = 3u; }
+  else if (exp == 4u) { base = 0x3c000u; shift = 2u; }
+  else if (exp == 5u) { base = 0x3e000u; shift = 1u; }
+  else if (exp == 6u) { base = 0x3f000u; shift = 0u; }
+  else { base = 0x3f800u; shift = 0u; }
+  return min(0x3ffffu, base + (mant << shift));
+}
+
+fn tmem_read_u8(byte_addr: u32, tmem_word_offset: u32) -> u32 {
   let a = byte_addr & 4095u;
-  let word = tmem[a >> 2u];
+  let word_idx = tmem_word_offset + (a >> 2u);
+  if (word_idx >= arrayLength(&tmem)) {
+    return 0u;
+  }
+  let word = tmem[word_idx];
   return (word >> ((a & 3u) * 8u)) & 255u;
 }
 
-fn tmem_read_u16_be(byte_addr: u32) -> u32 {
-  return (tmem_read_u8(byte_addr) << 8u) | tmem_read_u8(byte_addr + 1u);
+fn tmem_read_u16_be(byte_addr: u32, tmem_word_offset: u32) -> u32 {
+  return (tmem_read_u8(byte_addr, tmem_word_offset) << 8u)
+    | tmem_read_u8(byte_addr + 1u, tmem_word_offset);
 }
 
 fn apply_tile_shift(coord: f32, shift: u32) -> f32 {
@@ -417,7 +485,7 @@ fn wrap_tile_coord(raw_in: f32, lo: f32, hi: f32, clamp_en: u32, mirror_en: u32,
   return ti;
 }
 
-fn sample_tmem_tile(tile: RdpTile, s_in: f32, t_in: f32, tlut_ia: bool) -> vec4<f32> {
+fn sample_tmem_tile(tile: RdpTile, s_in: f32, t_in: f32, tlut_ia: bool, tmem_word_offset: u32) -> vec4<f32> {
   let s_shifted = apply_tile_shift(s_in, tile.shift_s);
   let t_shifted = apply_tile_shift(t_in, tile.shift_t);
   let si = u32(max(0, wrap_tile_coord(s_shifted, tile.sl, tile.sh, tile.clamp_s, tile.mirror_s, tile.mask_s)));
@@ -430,11 +498,11 @@ fn sample_tmem_tile(tile: RdpTile, s_in: f32, t_in: f32, tlut_ia: bool) -> vec4<
 
   if (tile.fmt == 0u) {
     if (tile.size == 2u) {
-      return decode_rgba16(tmem_read_u16_be((base + si * 2u) ^ odd_xor));
+      return decode_rgba16(tmem_read_u16_be((base + si * 2u) ^ odd_xor, tmem_word_offset));
     } else if (tile.size == 3u) {
       let addr_lo = ((base + si * 2u) ^ odd_xor) & 2047u;
-      let rg = tmem_read_u16_be(addr_lo);
-      let ba = tmem_read_u16_be(addr_lo + 2048u);
+      let rg = tmem_read_u16_be(addr_lo, tmem_word_offset);
+      let ba = tmem_read_u16_be(addr_lo + 2048u, tmem_word_offset);
       return vec4<f32>(
         f32((rg >> 8u) & 255u) / 255.0,
         f32(rg & 255u) / 255.0,
@@ -445,13 +513,13 @@ fn sample_tmem_tile(tile: RdpTile, s_in: f32, t_in: f32, tlut_ia: bool) -> vec4<
   } else if (tile.fmt == 2u) {
     var ci_idx = 0u;
     if (tile.size == 0u) {
-      let b = tmem_read_u8((base + (si >> 1u)) ^ odd_xor);
+      let b = tmem_read_u8((base + (si >> 1u)) ^ odd_xor, tmem_word_offset);
       let nib = select((b >> 4u) & 15u, b & 15u, (si & 1u) != 0u);
       ci_idx = ((tile.palette & 15u) << 4u) | nib;
     } else {
-      ci_idx = tmem_read_u8((base + si) ^ odd_xor);
+      ci_idx = tmem_read_u8((base + si) ^ odd_xor, tmem_word_offset);
     }
-    let tlut_val = tmem_read_u16_be(2048u + (ci_idx & 255u) * 8u);
+    let tlut_val = tmem_read_u16_be(2048u + (ci_idx & 255u) * 8u, tmem_word_offset);
     if (tlut_ia) {
       let i_f = f32((tlut_val >> 8u) & 255u) / 255.0;
       let a_f = f32(tlut_val & 255u) / 255.0;
@@ -460,30 +528,30 @@ fn sample_tmem_tile(tile: RdpTile, s_in: f32, t_in: f32, tlut_ia: bool) -> vec4<
     return decode_rgba16(tlut_val);
   } else if (tile.fmt == 3u) {
     if (tile.size == 0u) {
-      let b = tmem_read_u8((base + (si >> 1u)) ^ odd_xor);
+      let b = tmem_read_u8((base + (si >> 1u)) ^ odd_xor, tmem_word_offset);
       let nib = select((b >> 4u) & 15u, b & 15u, (si & 1u) != 0u);
       let i_f = f32((nib >> 1u) & 7u) / 7.0;
       let a_f = select(0.0, 1.0, (nib & 1u) != 0u);
       return vec4<f32>(i_f, i_f, i_f, a_f);
     } else if (tile.size == 1u) {
-      let b = tmem_read_u8((base + si) ^ odd_xor);
+      let b = tmem_read_u8((base + si) ^ odd_xor, tmem_word_offset);
       let i_f = f32((b >> 4u) & 15u) / 15.0;
       let a_f = f32(b & 15u) / 15.0;
       return vec4<f32>(i_f, i_f, i_f, a_f);
     } else {
-      let w = tmem_read_u16_be((base + si * 2u) ^ odd_xor);
+      let w = tmem_read_u16_be((base + si * 2u) ^ odd_xor, tmem_word_offset);
       let i_f = f32((w >> 8u) & 255u) / 255.0;
       let a_f = f32(w & 255u) / 255.0;
       return vec4<f32>(i_f, i_f, i_f, a_f);
     }
   } else if (tile.fmt == 4u) {
     if (tile.size == 0u) {
-      let b = tmem_read_u8((base + (si >> 1u)) ^ odd_xor);
+      let b = tmem_read_u8((base + (si >> 1u)) ^ odd_xor, tmem_word_offset);
       let nib = select((b >> 4u) & 15u, b & 15u, (si & 1u) != 0u);
       let i_f = f32(nib) / 15.0;
       return vec4<f32>(i_f, i_f, i_f, i_f);
     } else {
-      let i_f = f32(tmem_read_u8((base + si) ^ odd_xor)) / 255.0;
+      let i_f = f32(tmem_read_u8((base + si) ^ odd_xor, tmem_word_offset)) / 255.0;
       return vec4<f32>(i_f, i_f, i_f, i_f);
     }
   }
@@ -514,7 +582,7 @@ fn cc_rgb_b(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, tex1: vec4<f32>, prim: v
   return vec3<f32>(0.0);
 }
 
-fn cc_rgb_c(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, tex1: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32) -> vec3<f32> {
+fn cc_rgb_c(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, tex1: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, lod_frac: f32, prim_lod: f32) -> vec3<f32> {
   if (sel == 0u) { return comb.rgb; }
   if (sel == 1u) { return tex0.rgb; }
   if (sel == 2u) { return tex1.rgb; }
@@ -528,7 +596,7 @@ fn cc_rgb_c(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, tex1: vec4<f32>, prim: v
   if (sel == 10u) { return vec3<f32>(prim.a); }
   if (sel == 11u) { return vec3<f32>(shade.a); }
   if (sel == 12u) { return vec3<f32>(env.a); }
-  if (sel == 13u) { return vec3<f32>(prim_lod); }
+  if (sel == 13u) { return vec3<f32>(lod_frac); }
   if (sel == 14u) { return vec3<f32>(prim_lod); }
   if (sel == 15u) { return vec3<f32>(1.0); }
   return vec3<f32>(0.0);
@@ -556,8 +624,8 @@ fn cc_alpha_abd(sel: u32, comb: vec4<f32>, tex0: vec4<f32>, tex1: vec4<f32>, pri
   return 0.0;
 }
 
-fn cc_alpha_c(sel: u32, tex0: vec4<f32>, tex1: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32) -> f32 {
-  if (sel == 0u) { return prim_lod; }
+fn cc_alpha_c(sel: u32, tex0: vec4<f32>, tex1: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, lod_frac: f32, prim_lod: f32) -> f32 {
+  if (sel == 0u) { return lod_frac; }
   if (sel == 1u) { return tex0.a; }
   if (sel == 2u) { return tex1.a; }
   if (sel == 3u) { return prim.a; }
@@ -576,6 +644,7 @@ fn eval_combiner_2cycle(
   prim: vec4<f32>,
   shade: vec4<f32>,
   env: vec4<f32>,
+  lod_frac: f32,
   prim_lod: f32,
   noise: f32,
 ) -> vec4<f32> {
@@ -598,29 +667,51 @@ fn eval_combiner_2cycle(
   let d_a1 = combine_lo & 7u;
 
   let zero4 = vec4<f32>(0.0);
+  if (cycle_type != 1u) {
+    // Hardware 1-Cycle mode evaluates Cycle 1 fields directly (COMBINED = 0, TEXEL0 = tex0).
+    let rgb1 = (cc_rgb_a(a_rgb1, zero4, tex0, tex1, prim, shade, env, noise) -
+      cc_rgb_b(b_rgb1, zero4, tex0, tex1, prim, shade, env)) *
+      cc_rgb_c(c_rgb1, zero4, tex0, tex1, prim, shade, env, lod_frac, prim_lod) +
+      cc_rgb_d(d_rgb1, zero4, tex0, tex1, prim, shade, env);
+    let a1 = (cc_alpha_abd(a_a1, zero4, tex0, tex1, prim, shade, env) -
+      cc_alpha_abd(b_a1, zero4, tex0, tex1, prim, shade, env)) *
+      cc_alpha_c(c_a1, tex0, tex1, prim, shade, env, lod_frac, prim_lod) +
+      cc_alpha_abd(d_a1, zero4, tex0, tex1, prim, shade, env);
+    return clamp(vec4<f32>(rgb1, a1), vec4<f32>(0.0), vec4<f32>(1.0));
+  }
+
   let rgb0 = (cc_rgb_a(a_rgb0, zero4, tex0, tex1, prim, shade, env, noise) -
     cc_rgb_b(b_rgb0, zero4, tex0, tex1, prim, shade, env)) *
-    cc_rgb_c(c_rgb0, zero4, tex0, tex1, prim, shade, env, prim_lod) +
+    cc_rgb_c(c_rgb0, zero4, tex0, tex1, prim, shade, env, lod_frac, prim_lod) +
     cc_rgb_d(d_rgb0, zero4, tex0, tex1, prim, shade, env);
   let a0 = (cc_alpha_abd(a_a0, zero4, tex0, tex1, prim, shade, env) -
     cc_alpha_abd(b_a0, zero4, tex0, tex1, prim, shade, env)) *
-    cc_alpha_c(c_a0, tex0, tex1, prim, shade, env, prim_lod) +
+    cc_alpha_c(c_a0, tex0, tex1, prim, shade, env, lod_frac, prim_lod) +
     cc_alpha_abd(d_a0, zero4, tex0, tex1, prim, shade, env);
   let comb0 = clamp(vec4<f32>(rgb0, a0), vec4<f32>(0.0), vec4<f32>(1.0));
 
-  if (cycle_type != 1u) {
-    return comb0;
-  }
-
   let rgb1 = (cc_rgb_a(a_rgb1, comb0, tex1, tex0, prim, shade, env, noise) -
     cc_rgb_b(b_rgb1, comb0, tex1, tex0, prim, shade, env)) *
-    cc_rgb_c(c_rgb1, comb0, tex1, tex0, prim, shade, env, prim_lod) +
+    cc_rgb_c(c_rgb1, comb0, tex1, tex0, prim, shade, env, lod_frac, prim_lod) +
     cc_rgb_d(d_rgb1, comb0, tex1, tex0, prim, shade, env);
   let a1 = (cc_alpha_abd(a_a1, comb0, tex1, tex0, prim, shade, env) -
     cc_alpha_abd(b_a1, comb0, tex1, tex0, prim, shade, env)) *
-    cc_alpha_c(c_a1, tex1, tex0, prim, shade, env, prim_lod) +
+    cc_alpha_c(c_a1, tex1, tex0, prim, shade, env, lod_frac, prim_lod) +
     cc_alpha_abd(d_a1, comb0, tex1, tex0, prim, shade, env);
   return clamp(vec4<f32>(rgb1, a1), vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+fn select_blend_p(
+  p_sel: u32,
+  in_rgb: vec3<f32>,
+  mem_rgb: vec3<f32>,
+  blend_col: vec4<f32>,
+  fog_col: vec4<f32>,
+) -> vec3<f32> {
+  if (p_sel == 1u) { return mem_rgb; }
+  if (p_sel == 2u) { return blend_col.rgb; }
+  if (p_sel == 3u) { return fog_col.rgb; }
+  return in_rgb;
 }
 
 fn eval_blender_cycle(
@@ -636,15 +727,8 @@ fn eval_blender_cycle(
   fog_col: vec4<f32>,
   shade_a: f32,
 ) -> vec3<f32> {
-  var p = in_rgb;
-  if (p_sel == 1u) { p = mem_rgb; }
-  else if (p_sel == 2u) { p = blend_col.rgb; }
-  else if (p_sel == 3u) { p = fog_col.rgb; }
-
-  var m = in_rgb;
-  if (m_sel == 1u) { m = mem_rgb; }
-  else if (m_sel == 2u) { m = blend_col.rgb; }
-  else if (m_sel == 3u) { m = fog_col.rgb; }
+  let p = select_blend_p(p_sel, in_rgb, mem_rgb, blend_col, fog_col);
+  let m = select_blend_p(m_sel, in_rgb, mem_rgb, blend_col, fog_col);
 
   var a = in_a;
   if (a_sel == 1u) { a = fog_col.a; }
@@ -656,8 +740,44 @@ fn eval_blender_cycle(
   else if (b_sel == 2u) { b = 1.0; }
   else if (b_sel == 3u) { b = 0.0; }
 
-  let denom = max(0.0001, a + b);
+  let denom = a + b;
+  if (denom <= 0.0001) {
+    return clamp(p, vec3<f32>(0.0), vec3<f32>(1.0));
+  }
   return clamp((p * a + m * b) / denom, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn eval_rdp_blender(
+  other_lo: u32,
+  cycle_type: u32,
+  cc_rgb: vec3<f32>,
+  cc_a: f32,
+  mem_rgb: vec3<f32>,
+  mem_a: f32,
+  blend_col: vec4<f32>,
+  fog_col: vec4<f32>,
+  shade_a: f32,
+) -> vec3<f32> {
+  let force_blend = (other_lo & 0x4000u) != 0u;
+  let p0 = (other_lo >> 30u) & 3u;
+  let a0 = (other_lo >> 26u) & 3u;
+  let m0 = (other_lo >> 22u) & 3u;
+  let b0 = (other_lo >> 18u) & 3u;
+  if (cycle_type == 1u) {
+    let c0 = eval_blender_cycle(p0, a0, m0, b0, cc_rgb, cc_a, mem_rgb, mem_a, blend_col, fog_col, shade_a);
+    let p1 = (other_lo >> 28u) & 3u;
+    if (force_blend) {
+      let a1 = (other_lo >> 24u) & 3u;
+      let m1 = (other_lo >> 20u) & 3u;
+      let b1 = (other_lo >> 16u) & 3u;
+      return eval_blender_cycle(p1, a1, m1, b1, c0, cc_a, mem_rgb, mem_a, blend_col, fog_col, shade_a);
+    }
+    return select_blend_p(p1, c0, mem_rgb, blend_col, fog_col);
+  }
+  if (force_blend) {
+    return eval_blender_cycle(p0, a0, m0, b0, cc_rgb, cc_a, mem_rgb, mem_a, blend_col, fog_col, shade_a);
+  }
+  return select_blend_p(p0, cc_rgb, mem_rgb, blend_col, fog_col);
 }
 
 fn sign_extend_14(v: u32) -> i32 {
@@ -687,12 +807,15 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cmd_count = rdp_stream[1];
   let fb_w = max(1u, rdp_stream[2]);
   let fb_h = max(1u, rdp_stream[3]);
+  let fb_origin = rdp_stream[4] & 0x00ffffffu;
   let fb_format_size = rdp_stream[5];
+  var zb_origin = rdp_stream[6] & 0x00ffffffu;
   let stream_flags = rdp_stream[7];
   let scale = max(1u, min(4u, select(u_cfg.scale, stream_flags & 15u, (stream_flags & 15u) != 0u)));
 
   let fx = (f32(gid.x) + 0.5) / f32(scale);
   let fy = (f32(gid.y) + 0.5) / f32(scale);
+  let native_x = u32(floor(fx));
   let pidx = gid.y * u_cfg.row_stride_px + gid.x;
 
   var mem_color = unpack_rgba8(rdram_color[pidx]);
@@ -716,6 +839,9 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
   var blend_color = vec4<f32>(0.0);
   var prim_z: u32 = 0x3ffffu;
   var color_img_size: u32 = fb_format_size & 3u;
+  var color_dram_addr: u32 = fb_origin;
+  var color_is_zbuf: bool = false;
+  var active_tmem_word_offset: u32 = 0u;
 
   var tiles: array<RdpTile, 8>;
   for (var t: u32 = 0u; t < 8u; t = t + 1u) {
@@ -737,8 +863,22 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lo = rdp_stream[8u + idx * 2u + 1u];
     let op = (hi >> 24u) & 0x3fu;
 
-    if (op == 0x3fu) {
+    if (op == 0x00u) {
+      if ((hi >> 16u) == 0x0054u && lo == 0x544d454du) {
+        let snap_idx = hi & 0xffffu;
+        let tmem_len = arrayLength(&tmem);
+        let max_snap = select(0u, (tmem_len / 1024u) - 1u, tmem_len >= 1024u);
+        active_tmem_word_offset = min(snap_idx, max_snap) * 1024u;
+      }
+      idx = idx + 1u;
+    } else if (op == 0x3eu) {
+      zb_origin = lo & 0x00ffffffu;
+      color_is_zbuf = (color_dram_addr == zb_origin && zb_origin != 0u && zb_origin != fb_origin);
+      idx = idx + 1u;
+    } else if (op == 0x3fu) {
       color_img_size = (hi >> 19u) & 3u;
+      color_dram_addr = lo & 0x00ffffffu;
+      color_is_zbuf = (color_dram_addr == zb_origin && zb_origin != 0u && zb_origin != fb_origin);
       idx = idx + 1u;
     } else if (op == 0x3cu) {
       combine_hi = hi & 0x00ffffffu;
@@ -789,7 +929,7 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
       tiles[tid].mask_s = (lo >> 4u) & 15u;
       tiles[tid].shift_s = lo & 15u;
       idx = idx + 1u;
-    } else if (op == 0x32u) {
+    } else if (op == 0x32u || op == 0x34u) {
       let tid = (lo >> 24u) & 7u;
       tiles[tid].sl = f32((hi >> 12u) & 0xfffu) * 0.25;
       tiles[tid].tl = f32(hi & 0xfffu) * 0.25;
@@ -812,40 +952,39 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
         fy < min(yh_raw + pad_y, scissor_yh)
       ) {
         if (cycle_type == 3u) {
-          if (color_img_size == 3u) {
-            mem_color = unpack_rdp_color_be(fill_color_raw);
+          if (color_is_zbuf) {
+            let z16 = select(fill_color_raw & 0xffffu, (fill_color_raw >> 16u) & 0xffffu, (native_x & 1u) == 0u);
+            mem_z = decode_z_word(z16);
           } else {
-            let px16 = select(fill_color_raw & 0xffffu, (fill_color_raw >> 16u) & 0xffffu, (gid.x & 1u) == 0u);
-            mem_color = decode_rgba16(px16);
+            if (color_img_size == 3u) {
+              mem_color = unpack_rdp_color_be(fill_color_raw);
+            } else {
+              let px16 = select(fill_color_raw & 0xffffu, (fill_color_raw >> 16u) & 0xffffu, (native_x & 1u) == 0u);
+              mem_color = decode_rgba16(px16);
+            }
+            mem_color.a = 1.0;
+            mem_cvg = 7u;
           }
-          mem_color.a = 1.0;
-          mem_cvg = 7u;
         } else {
+          let tex_lod_en = (other_hi & 0x10000u) != 0u;
+          let lod_frac = select(1.0, 0.0, tex_lod_en);
           let cc = eval_combiner_2cycle(
             combine_hi, combine_lo, cycle_type,
-            vec4<f32>(1.0), vec4<f32>(1.0), prim_color, vec4<f32>(1.0), env_color, prim_lod_frac, noise_f,
+            vec4<f32>(1.0), vec4<f32>(1.0), prim_color, vec4<f32>(1.0), env_color, lod_frac, prim_lod_frac, noise_f,
           );
           let alpha_cmp_en = (other_lo & 1u) != 0u;
           let thresh = select(blend_color.a, noise_f, (other_lo & 2u) != 0u);
-          if (!alpha_cmp_en || cc.a >= thresh) {
-            let force_blend = (other_lo & 0x4000u) != 0u;
-            var out_rgb = cc.rgb;
-            if (force_blend) {
-              let p0 = (other_lo >> 30u) & 3u;
-              let a0 = (other_lo >> 26u) & 3u;
-              let m0 = (other_lo >> 22u) & 3u;
-              let b0 = (other_lo >> 18u) & 3u;
-              out_rgb = eval_blender_cycle(p0, a0, m0, b0, cc.rgb, cc.a, mem_color.rgb, mem_color.a, blend_color, fog_color, 1.0);
-              if (cycle_type == 1u) {
-                let p1 = (other_lo >> 28u) & 3u;
-                let a1 = (other_lo >> 24u) & 3u;
-                let m1 = (other_lo >> 20u) & 3u;
-                let b1 = (other_lo >> 16u) & 3u;
-                out_rgb = eval_blender_cycle(p1, a1, m1, b1, out_rgb, cc.a, mem_color.rgb, mem_color.a, blend_color, fog_color, 1.0);
-              }
+          let cvg_x_alpha = (other_lo & 0x1000u) != 0u;
+          if ((!alpha_cmp_en || cc.a >= thresh) && (!cvg_x_alpha || cc.a > 0.004)) {
+            let out_rgb = eval_rdp_blender(
+              other_lo, cycle_type, cc.rgb, cc.a, mem_color.rgb, mem_color.a, blend_color, fog_color, 1.0,
+            );
+            if (color_is_zbuf) {
+              mem_z = decode_z_word(pack_rgba16(vec4<f32>(out_rgb, 1.0)));
+            } else {
+              mem_color = vec4<f32>(out_rgb, 1.0);
+              mem_cvg = 7u;
             }
-            mem_color = vec4<f32>(out_rgb, 1.0);
-            mem_cvg = 7u;
           }
         }
       }
@@ -868,44 +1007,66 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
           fy >= max(yl_raw, scissor_yl) &&
           fy < min(yh_raw + pad, scissor_yh)
         ) {
-          let s0 = f32(sign_extend_16((hi2 >> 16u) & 0xffffu)) / 32.0;
-          let t0 = f32(sign_extend_16(hi2 & 0xffffu)) / 32.0;
-          let dsdx = f32(sign_extend_16((lo2 >> 16u) & 0xffffu)) / 1024.0;
-          let dtdy = f32(sign_extend_16(lo2 & 0xffffu)) / 1024.0;
-          let dx = fx - xl_raw;
-          let dy = fy - yl_raw;
-          let s_step = select(dsdx, dsdx * 0.25, cycle_type == 2u);
-          let s_coord = select(s0 + dx * s_step, s0 + dy * s_step, op == 0x25u);
-          let t_coord = select(t0 + dy * dtdy, t0 + dx * dtdy, op == 0x25u);
-          let tlut_ia = ((other_hi >> 14u) & 1u) != 0u;
-          let tex0 = sample_tmem_tile(tiles[tid], s_coord, t_coord, tlut_ia);
-          let tex1 = sample_tmem_tile(tiles[(tid + 1u) & 7u], s_coord, t_coord, tlut_ia);
-
-          if (cycle_type == 2u) {
-            let alpha_cmp_en = (other_lo & 1u) != 0u;
-            if (!alpha_cmp_en || tex0.a >= blend_color.a) {
-              mem_color = vec4<f32>(tex0.rgb, 1.0);
+          if (cycle_type == 3u) {
+            if (color_is_zbuf) {
+              let z16 = select(fill_color_raw & 0xffffu, (fill_color_raw >> 16u) & 0xffffu, (native_x & 1u) == 0u);
+              mem_z = decode_z_word(z16);
+            } else {
+              if (color_img_size == 3u) {
+                mem_color = unpack_rdp_color_be(fill_color_raw);
+              } else {
+                let px16 = select(fill_color_raw & 0xffffu, (fill_color_raw >> 16u) & 0xffffu, (native_x & 1u) == 0u);
+                mem_color = decode_rgba16(px16);
+              }
+              mem_color.a = 1.0;
               mem_cvg = 7u;
             }
           } else {
-            let cc = eval_combiner_2cycle(
-              combine_hi, combine_lo, cycle_type,
-              tex0, tex1, prim_color, vec4<f32>(1.0), env_color, prim_lod_frac, noise_f,
-            );
-            let alpha_cmp_en = (other_lo & 1u) != 0u;
-            let thresh = select(blend_color.a, noise_f, (other_lo & 2u) != 0u);
-            if (!alpha_cmp_en || cc.a >= thresh) {
-              let force_blend = (other_lo & 0x4000u) != 0u;
-              var out_rgb = cc.rgb;
-              if (force_blend) {
-                let p0 = (other_lo >> 30u) & 3u;
-                let a0 = (other_lo >> 26u) & 3u;
-                let m0 = (other_lo >> 22u) & 3u;
-                let b0 = (other_lo >> 18u) & 3u;
-                out_rgb = eval_blender_cycle(p0, a0, m0, b0, cc.rgb, cc.a, mem_color.rgb, mem_color.a, blend_color, fog_color, 1.0);
+            let s0 = f32(sign_extend_16((hi2 >> 16u) & 0xffffu)) / 32.0;
+            let t0 = f32(sign_extend_16(hi2 & 0xffffu)) / 32.0;
+            let dsdx = f32(sign_extend_16((lo2 >> 16u) & 0xffffu)) / 1024.0;
+            let dtdy = f32(sign_extend_16(lo2 & 0xffffu)) / 1024.0;
+            let dx = fx - xl_raw;
+            let dy = fy - yl_raw;
+            let s_step = select(dsdx, dsdx * 0.25, cycle_type == 2u);
+            let s_coord = select(s0 + dx * s_step, s0 + dy * s_step, op == 0x25u);
+            let t_coord = select(t0 + dy * dtdy, t0 + dx * dtdy, op == 0x25u);
+            let tlut_ia = ((other_hi >> 14u) & 1u) != 0u;
+            let tex0 = sample_tmem_tile(tiles[tid], s_coord, t_coord, tlut_ia, active_tmem_word_offset);
+            let tex1 = sample_tmem_tile(tiles[(tid + 1u) & 7u], s_coord, t_coord, tlut_ia, active_tmem_word_offset);
+
+            if (cycle_type == 2u) {
+              let alpha_cmp_en = (other_lo & 1u) != 0u;
+              let cvg_x_alpha = (other_lo & 0x1000u) != 0u;
+              if ((!alpha_cmp_en || tex0.a >= blend_color.a) && (!cvg_x_alpha || tex0.a > 0.004)) {
+                if (color_is_zbuf) {
+                  mem_z = decode_z_word(pack_rgba16(vec4<f32>(tex0.rgb, 1.0)));
+                } else {
+                  mem_color = vec4<f32>(tex0.rgb, 1.0);
+                  mem_cvg = 7u;
+                }
               }
-              mem_color = vec4<f32>(out_rgb, 1.0);
-              mem_cvg = 7u;
+            } else {
+              let tex_lod_en = (other_hi & 0x10000u) != 0u;
+              let lod_frac = select(1.0, 0.0, tex_lod_en);
+              let cc = eval_combiner_2cycle(
+                combine_hi, combine_lo, cycle_type,
+                tex0, tex1, prim_color, vec4<f32>(1.0), env_color, lod_frac, prim_lod_frac, noise_f,
+              );
+              let alpha_cmp_en = (other_lo & 1u) != 0u;
+              let thresh = select(blend_color.a, noise_f, (other_lo & 2u) != 0u);
+              let cvg_x_alpha = (other_lo & 0x1000u) != 0u;
+              if ((!alpha_cmp_en || cc.a >= thresh) && (!cvg_x_alpha || cc.a > 0.004)) {
+                let out_rgb = eval_rdp_blender(
+                  other_lo, cycle_type, cc.rgb, cc.a, mem_color.rgb, mem_color.a, blend_color, fog_color, 1.0,
+                );
+                if (color_is_zbuf) {
+                  mem_z = decode_z_word(pack_rgba16(vec4<f32>(out_rgb, 1.0)));
+                } else {
+                  mem_color = vec4<f32>(out_rgb, 1.0);
+                  mem_cvg = 7u;
+                }
+              }
             }
           }
         }
@@ -947,152 +1108,156 @@ fn cs_n64_rdp_lle(@builtin(global_invocation_id) gid: vec3<u32>) {
           let x_right = select(x_major, x_minor, lft != 0u);
 
           if (fx >= x_left && fx <= x_right) {
-            let dx_span = fx - x_major;
-            var cursor = idx + 4u;
-
-            var shade = vec4<f32>(1.0);
-            if (has_shade) {
-              let s0_hi = rdp_stream[8u + cursor * 2u];
-              let s0_lo = rdp_stream[8u + cursor * 2u + 1u];
-              let s1_hi = rdp_stream[8u + (cursor + 1u) * 2u];
-              let s1_lo = rdp_stream[8u + (cursor + 1u) * 2u + 1u];
-              let s2_hi = rdp_stream[8u + (cursor + 2u) * 2u];
-              let s2_lo = rdp_stream[8u + (cursor + 2u) * 2u + 1u];
-              let s3_hi = rdp_stream[8u + (cursor + 3u) * 2u];
-              let s3_lo = rdp_stream[8u + (cursor + 3u) * 2u + 1u];
-              let s4_hi = rdp_stream[8u + (cursor + 4u) * 2u];
-              let s4_lo = rdp_stream[8u + (cursor + 4u) * 2u + 1u];
-              let s5_hi = rdp_stream[8u + (cursor + 5u) * 2u];
-              let s5_lo = rdp_stream[8u + (cursor + 5u) * 2u + 1u];
-
-              let r0 = combine_s16_u16_fixed((s0_hi >> 16u) & 0xffffu, (s2_hi >> 16u) & 0xffffu);
-              let g0 = combine_s16_u16_fixed(s0_hi & 0xffffu, s2_hi & 0xffffu);
-              let b0 = combine_s16_u16_fixed((s0_lo >> 16u) & 0xffffu, (s2_lo >> 16u) & 0xffffu);
-              let a0 = combine_s16_u16_fixed(s0_lo & 0xffffu, s2_lo & 0xffffu);
-
-              let drdx = combine_s16_u16_fixed((s1_hi >> 16u) & 0xffffu, (s3_hi >> 16u) & 0xffffu);
-              let dgdx = combine_s16_u16_fixed(s1_hi & 0xffffu, s3_hi & 0xffffu);
-              let dbdx = combine_s16_u16_fixed((s1_lo >> 16u) & 0xffffu, (s3_lo >> 16u) & 0xffffu);
-              let dadx = combine_s16_u16_fixed(s1_lo & 0xffffu, s3_lo & 0xffffu);
-
-              let drde = combine_s16_u16_fixed((s4_hi >> 16u) & 0xffffu, (rdp_stream[8u + (cursor + 6u) * 2u] >> 16u) & 0xffffu);
-              let dgde = combine_s16_u16_fixed(s4_hi & 0xffffu, rdp_stream[8u + (cursor + 6u) * 2u] & 0xffffu);
-              let dbde = combine_s16_u16_fixed((s4_lo >> 16u) & 0xffffu, (rdp_stream[8u + (cursor + 6u) * 2u + 1u] >> 16u) & 0xffffu);
-              let dade = combine_s16_u16_fixed(s4_lo & 0xffffu, rdp_stream[8u + (cursor + 6u) * 2u + 1u] & 0xffffu);
-
-              let _keep_dy = f32(s5_hi & 0u) + f32(s5_lo & 0u);
-              shade = clamp(
-                vec4<f32>(
-                  r0 + drde * dy_top + drdx * dx_span + _keep_dy,
-                  g0 + dgde * dy_top + dgdx * dx_span,
-                  b0 + dbde * dy_top + dbdx * dx_span,
-                  a0 + dade * dy_top + dadx * dx_span,
-                ) / 255.0,
-                vec4<f32>(0.0),
-                vec4<f32>(1.0),
-              );
-              cursor = cursor + 8u;
-            }
-
-            var tex0 = vec4<f32>(1.0);
-            var tex1 = vec4<f32>(1.0);
-            if (has_tex) {
-              let t0_hi = rdp_stream[8u + cursor * 2u];
-              let t0_lo = rdp_stream[8u + cursor * 2u + 1u];
-              let t1_hi = rdp_stream[8u + (cursor + 1u) * 2u];
-              let t1_lo = rdp_stream[8u + (cursor + 1u) * 2u + 1u];
-              let t2_hi = rdp_stream[8u + (cursor + 2u) * 2u];
-              let t2_lo = rdp_stream[8u + (cursor + 2u) * 2u + 1u];
-              let t3_hi = rdp_stream[8u + (cursor + 3u) * 2u];
-              let t3_lo = rdp_stream[8u + (cursor + 3u) * 2u + 1u];
-              let t4_hi = rdp_stream[8u + (cursor + 4u) * 2u];
-              let t4_lo = rdp_stream[8u + (cursor + 4u) * 2u + 1u];
-              let t6_hi = rdp_stream[8u + (cursor + 6u) * 2u];
-              let t6_lo = rdp_stream[8u + (cursor + 6u) * 2u + 1u];
-
-              let s_base = combine_s16_u16_fixed((t0_hi >> 16u) & 0xffffu, (t2_hi >> 16u) & 0xffffu);
-              let t_base = combine_s16_u16_fixed(t0_hi & 0xffffu, t2_hi & 0xffffu);
-              let w_base = combine_s16_u16_fixed((t0_lo >> 16u) & 0xffffu, (t2_lo >> 16u) & 0xffffu);
-
-              let dsdx = combine_s16_u16_fixed((t1_hi >> 16u) & 0xffffu, (t3_hi >> 16u) & 0xffffu);
-              let dtdx = combine_s16_u16_fixed(t1_hi & 0xffffu, t3_hi & 0xffffu);
-              let dwdx = combine_s16_u16_fixed((t1_lo >> 16u) & 0xffffu, (t3_lo >> 16u) & 0xffffu);
-
-              let dsde = combine_s16_u16_fixed((t4_hi >> 16u) & 0xffffu, (t6_hi >> 16u) & 0xffffu);
-              let dtde = combine_s16_u16_fixed(t4_hi & 0xffffu, t6_hi & 0xffffu);
-              let dwde = combine_s16_u16_fixed((t4_lo >> 16u) & 0xffffu, (t6_lo >> 16u) & 0xffffu);
-
-              let s_raw = s_base + dsde * dy_top + dsdx * dx_span;
-              let t_raw = t_base + dtde * dy_top + dtdx * dx_span;
-              let w_raw = w_base + dwde * dy_top + dwdx * dx_span;
-
-              let persp_en = ((other_hi >> 19u) & 1u) != 0u;
-              var s_tex = s_raw / 32.0;
-              var t_tex = t_raw / 32.0;
-              if (persp_en && abs(w_raw) > 0.0001) {
-                let inv_w = 32768.0 / w_raw;
-                s_tex = (s_raw * inv_w) / 32.0;
-                t_tex = (t_raw * inv_w) / 32.0;
+            let cycle_type = (other_hi >> 20u) & 3u;
+            if (cycle_type == 3u) {
+              // Hardware Fill mode writes fill_color directly (even/odd x & 1 halfword for 16-bit).
+              if (color_is_zbuf) {
+                let z16 = select(fill_color_raw & 0xffffu, (fill_color_raw >> 16u) & 0xffffu, (native_x & 1u) == 0u);
+                mem_z = decode_z_word(z16);
+              } else {
+                if (color_img_size == 3u) {
+                  mem_color = unpack_rdp_color_be(fill_color_raw);
+                } else {
+                  let px16 = select(fill_color_raw & 0xffffu, (fill_color_raw >> 16u) & 0xffffu, (native_x & 1u) == 0u);
+                  mem_color = decode_rgba16(px16);
+                }
+                mem_color.a = 1.0;
+                mem_cvg = 7u;
               }
-              let tlut_ia = ((other_hi >> 14u) & 1u) != 0u;
-              tex0 = sample_tmem_tile(tiles[tid], s_tex, t_tex, tlut_ia);
-              tex1 = sample_tmem_tile(tiles[(tid + 1u) & 7u], s_tex, t_tex, tlut_ia);
-              cursor = cursor + 8u;
-            }
+            } else {
+              let dx_span = fx - x_major;
+              var cursor = idx + 4u;
 
-            var cur_z: u32 = prim_z;
-            let z_source_prim = ((other_lo >> 2u) & 1u) != 0u;
-            if (has_z && !z_source_prim) {
-              let z0_hi = rdp_stream[8u + cursor * 2u];
-              let z0_lo = rdp_stream[8u + cursor * 2u + 1u];
-              let z1_hi = rdp_stream[8u + (cursor + 1u) * 2u];
-              let z_val = (f32(bitcast<i32>(z0_hi)) + f32(bitcast<i32>(z1_hi)) * dy_top + f32(bitcast<i32>(z0_lo)) * dx_span) / 65536.0;
-              cur_z = u32(clamp(z_val * 8.0, 0.0, 262143.0));
-            }
+              var shade = vec4<f32>(1.0);
+              if (has_shade) {
+                let s0_hi = rdp_stream[8u + cursor * 2u];
+                let s0_lo = rdp_stream[8u + cursor * 2u + 1u];
+                let s1_hi = rdp_stream[8u + (cursor + 1u) * 2u];
+                let s1_lo = rdp_stream[8u + (cursor + 1u) * 2u + 1u];
+                let s2_hi = rdp_stream[8u + (cursor + 2u) * 2u];
+                let s2_lo = rdp_stream[8u + (cursor + 2u) * 2u + 1u];
+                let s3_hi = rdp_stream[8u + (cursor + 3u) * 2u];
+                let s3_lo = rdp_stream[8u + (cursor + 3u) * 2u + 1u];
+                let s4_hi = rdp_stream[8u + (cursor + 4u) * 2u];
+                let s4_lo = rdp_stream[8u + (cursor + 4u) * 2u + 1u];
+                let s5_hi = rdp_stream[8u + (cursor + 5u) * 2u];
+                let s5_lo = rdp_stream[8u + (cursor + 5u) * 2u + 1u];
 
-            let z_compare_en = ((other_lo >> 4u) & 1u) != 0u;
-            let z_update_en = ((other_lo >> 5u) & 1u) != 0u;
-            let z_pass = !z_compare_en || (cur_z <= mem_z);
+                let r0 = combine_s16_u16_fixed((s0_hi >> 16u) & 0xffffu, (s2_hi >> 16u) & 0xffffu);
+                let g0 = combine_s16_u16_fixed(s0_hi & 0xffffu, s2_hi & 0xffffu);
+                let b0 = combine_s16_u16_fixed((s0_lo >> 16u) & 0xffffu, (s2_lo >> 16u) & 0xffffu);
+                let a0 = combine_s16_u16_fixed(s0_lo & 0xffffu, s2_lo & 0xffffu);
 
-            if (z_pass) {
-              let cycle_type = (other_hi >> 20u) & 3u;
-              let cc = eval_combiner_2cycle(
-                combine_hi, combine_lo, cycle_type,
-                tex0, tex1, prim_color, shade, env_color, prim_lod_frac, noise_f,
-              );
-              let alpha_cmp_en = (other_lo & 1u) != 0u;
-              let thresh = select(blend_color.a, noise_f, (other_lo & 2u) != 0u);
-              let cvg_x_alpha = (other_lo & 0x1000u) != 0u;
-              let alpha_pass = (!alpha_cmp_en || cc.a >= thresh) && (!cvg_x_alpha || cc.a > 0.004);
+                let drdx = combine_s16_u16_fixed((s1_hi >> 16u) & 0xffffu, (s3_hi >> 16u) & 0xffffu);
+                let dgdx = combine_s16_u16_fixed(s1_hi & 0xffffu, s3_hi & 0xffffu);
+                let dbdx = combine_s16_u16_fixed((s1_lo >> 16u) & 0xffffu, (s3_lo >> 16u) & 0xffffu);
+                let dadx = combine_s16_u16_fixed(s1_lo & 0xffffu, s3_lo & 0xffffu);
 
-              if (alpha_pass) {
-                let force_blend = (other_lo & 0x4000u) != 0u;
-                var out_rgb = cc.rgb;
-                if (force_blend || cycle_type == 1u) {
-                  let p0 = (other_lo >> 30u) & 3u;
-                  let a0 = (other_lo >> 26u) & 3u;
-                  let m0 = (other_lo >> 22u) & 3u;
-                  let b0 = (other_lo >> 18u) & 3u;
-                  if (cycle_type == 1u) {
-                    let c0 = eval_blender_cycle(p0, a0, m0, b0, cc.rgb, cc.a, mem_color.rgb, mem_color.a, blend_color, fog_color, shade.a);
-                    if (force_blend) {
-                      let p1 = (other_lo >> 28u) & 3u;
-                      let a1 = (other_lo >> 24u) & 3u;
-                      let m1 = (other_lo >> 20u) & 3u;
-                      let b1 = (other_lo >> 16u) & 3u;
-                      out_rgb = eval_blender_cycle(p1, a1, m1, b1, c0, cc.a, mem_color.rgb, mem_color.a, blend_color, fog_color, shade.a);
-                    } else {
-                      out_rgb = c0;
+                let drde = combine_s16_u16_fixed((s4_hi >> 16u) & 0xffffu, (rdp_stream[8u + (cursor + 6u) * 2u] >> 16u) & 0xffffu);
+                let dgde = combine_s16_u16_fixed(s4_hi & 0xffffu, rdp_stream[8u + (cursor + 6u) * 2u] & 0xffffu);
+                let dbde = combine_s16_u16_fixed((s4_lo >> 16u) & 0xffffu, (rdp_stream[8u + (cursor + 6u) * 2u + 1u] >> 16u) & 0xffffu);
+                let dade = combine_s16_u16_fixed(s4_lo & 0xffffu, rdp_stream[8u + (cursor + 6u) * 2u + 1u] & 0xffffu);
+
+                let _keep_dy = f32(s5_hi & 0u) + f32(s5_lo & 0u);
+                shade = clamp(
+                  vec4<f32>(
+                    r0 + drde * dy_top + drdx * dx_span + _keep_dy,
+                    g0 + dgde * dy_top + dgdx * dx_span,
+                    b0 + dbde * dy_top + dbdx * dx_span,
+                    a0 + dade * dy_top + dadx * dx_span,
+                  ) / 255.0,
+                  vec4<f32>(0.0),
+                  vec4<f32>(1.0),
+                );
+                cursor = cursor + 8u;
+              }
+
+              var tex0 = vec4<f32>(1.0);
+              var tex1 = vec4<f32>(1.0);
+              if (has_tex) {
+                let t0_hi = rdp_stream[8u + cursor * 2u];
+                let t0_lo = rdp_stream[8u + cursor * 2u + 1u];
+                let t1_hi = rdp_stream[8u + (cursor + 1u) * 2u];
+                let t1_lo = rdp_stream[8u + (cursor + 1u) * 2u + 1u];
+                let t2_hi = rdp_stream[8u + (cursor + 2u) * 2u];
+                let t2_lo = rdp_stream[8u + (cursor + 2u) * 2u + 1u];
+                let t3_hi = rdp_stream[8u + (cursor + 3u) * 2u];
+                let t3_lo = rdp_stream[8u + (cursor + 3u) * 2u + 1u];
+                let t4_hi = rdp_stream[8u + (cursor + 4u) * 2u];
+                let t4_lo = rdp_stream[8u + (cursor + 4u) * 2u + 1u];
+                let t6_hi = rdp_stream[8u + (cursor + 6u) * 2u];
+                let t6_lo = rdp_stream[8u + (cursor + 6u) * 2u + 1u];
+
+                let s_base = combine_s16_u16_fixed((t0_hi >> 16u) & 0xffffu, (t2_hi >> 16u) & 0xffffu);
+                let t_base = combine_s16_u16_fixed(t0_hi & 0xffffu, t2_hi & 0xffffu);
+                let w_base = combine_s16_u16_fixed((t0_lo >> 16u) & 0xffffu, (t2_lo >> 16u) & 0xffffu);
+
+                let dsdx = combine_s16_u16_fixed((t1_hi >> 16u) & 0xffffu, (t3_hi >> 16u) & 0xffffu);
+                let dtdx = combine_s16_u16_fixed(t1_hi & 0xffffu, t3_hi & 0xffffu);
+                let dwdx = combine_s16_u16_fixed((t1_lo >> 16u) & 0xffffu, (t3_lo >> 16u) & 0xffffu);
+
+                let dsde = combine_s16_u16_fixed((t4_hi >> 16u) & 0xffffu, (t6_hi >> 16u) & 0xffffu);
+                let dtde = combine_s16_u16_fixed(t4_hi & 0xffffu, t6_hi & 0xffffu);
+                let dwde = combine_s16_u16_fixed((t4_lo >> 16u) & 0xffffu, (t6_lo >> 16u) & 0xffffu);
+
+                let s_raw = s_base + dsde * dy_top + dsdx * dx_span;
+                let t_raw = t_base + dtde * dy_top + dtdx * dx_span;
+                let w_raw = w_base + dwde * dy_top + dwdx * dx_span;
+
+                let persp_en = ((other_hi >> 19u) & 1u) != 0u;
+                var s_tex = s_raw / 32.0;
+                var t_tex = t_raw / 32.0;
+                if (persp_en && abs(w_raw) > 0.0001) {
+                  let inv_w = 32768.0 / w_raw;
+                  s_tex = (s_raw * inv_w) / 32.0;
+                  t_tex = (t_raw * inv_w) / 32.0;
+                }
+                let tlut_ia = ((other_hi >> 14u) & 1u) != 0u;
+                tex0 = sample_tmem_tile(tiles[tid], s_tex, t_tex, tlut_ia, active_tmem_word_offset);
+                tex1 = sample_tmem_tile(tiles[(tid + 1u) & 7u], s_tex, t_tex, tlut_ia, active_tmem_word_offset);
+                cursor = cursor + 8u;
+              }
+
+              var cur_z: u32 = prim_z;
+              let z_source_prim = ((other_lo >> 2u) & 1u) != 0u;
+              if (has_z && !z_source_prim) {
+                let z0_hi = rdp_stream[8u + cursor * 2u];
+                let z0_lo = rdp_stream[8u + cursor * 2u + 1u];
+                let z1_hi = rdp_stream[8u + (cursor + 1u) * 2u];
+                let z_val = (f32(bitcast<i32>(z0_hi)) + f32(bitcast<i32>(z1_hi)) * dy_top + f32(bitcast<i32>(z0_lo)) * dx_span) / 65536.0;
+                cur_z = u32(clamp(z_val * 8.0, 0.0, 262143.0));
+              }
+
+              let z_compare_en = ((other_lo >> 4u) & 1u) != 0u;
+              let z_update_en = ((other_lo >> 5u) & 1u) != 0u;
+              let z_pass = !z_compare_en || (cur_z <= mem_z);
+
+              if (z_pass) {
+                let tex_lod_en = (other_hi & 0x10000u) != 0u;
+                let lod_frac = select(1.0, 0.0, tex_lod_en);
+                let cc = eval_combiner_2cycle(
+                  combine_hi, combine_lo, cycle_type,
+                  tex0, tex1, prim_color, shade, env_color, lod_frac, prim_lod_frac, noise_f,
+                );
+                let alpha_cmp_en = (other_lo & 1u) != 0u;
+                let thresh = select(blend_color.a, noise_f, (other_lo & 2u) != 0u);
+                let cvg_x_alpha = (other_lo & 0x1000u) != 0u;
+                let alpha_pass = (!alpha_cmp_en || cc.a >= thresh) && (!cvg_x_alpha || cc.a > 0.004);
+
+                if (alpha_pass) {
+                  let out_rgb = eval_rdp_blender(
+                    other_lo, cycle_type, cc.rgb, cc.a, mem_color.rgb, mem_color.a, blend_color, fog_color, shade.a,
+                  );
+                  if (color_is_zbuf) {
+                    mem_z = decode_z_word(pack_rgba16(vec4<f32>(out_rgb, 1.0)));
+                  } else {
+                    mem_color = vec4<f32>(out_rgb, 1.0);
+                    if (z_update_en) {
+                      mem_z = cur_z;
                     }
-                  } else if (force_blend) {
-                    out_rgb = eval_blender_cycle(p0, a0, m0, b0, cc.rgb, cc.a, mem_color.rgb, mem_color.a, blend_color, fog_color, shade.a);
+                    mem_cvg = min(7u, mem_cvg + u32(clamp(cc.a * 7.0 + 0.5, 1.0, 7.0)));
                   }
                 }
-                mem_color = vec4<f32>(out_rgb, 1.0);
-                if (z_update_en) {
-                  mem_z = cur_z;
-                }
-                mem_cvg = min(7u, mem_cvg + u32(clamp(cc.a * 7.0 + 0.5, 1.0, 7.0)));
               }
             }
           }
@@ -1362,7 +1527,8 @@ pub(crate) fn probe_n64_stream(cmd_bytes: &[u8]) -> N64StreamProbe<'_> {
                 if slot == N64_RDP_LLE_SLOT && is_valid_rdp1_payload(data) {
                     rdp1_bytes = Some(data);
                 } else if slot == N64_RDP_TMEM_SLOT && data.len() >= N64_RDP_TMEM_BYTES {
-                    tmem_bytes = Some(&data[..N64_RDP_TMEM_BYTES]);
+                    let usable = (data.len() / N64_RDP_TMEM_BYTES) * N64_RDP_TMEM_BYTES;
+                    tmem_bytes = Some(&data[..usable]);
                 }
             }
             _ => {}
@@ -1565,13 +1731,39 @@ fn sw_decode_rgba16(px: u32) -> [f32; 4] {
 }
 
 #[inline]
-fn sw_tmem_read_u8(tmem: &[u8; N64_RDP_TMEM_BYTES], byte_addr: u32) -> u32 {
-    tmem[(byte_addr & 4095) as usize] as u32
+fn sw_pack_rgba16(c: [f32; 4]) -> u32 {
+    let r5 = ((c[0].clamp(0.0, 1.0) * 31.0 + 0.5).floor() as u32) & 31;
+    let g5 = ((c[1].clamp(0.0, 1.0) * 31.0 + 0.5).floor() as u32) & 31;
+    let b5 = ((c[2].clamp(0.0, 1.0) * 31.0 + 0.5).floor() as u32) & 31;
+    let a1 = if c[3] >= 0.5 { 1 } else { 0 };
+    (r5 << 11) | (g5 << 6) | (b5 << 1) | a1
 }
 
 #[inline]
-fn sw_tmem_read_u16_be(tmem: &[u8; N64_RDP_TMEM_BYTES], byte_addr: u32) -> u32 {
-    (sw_tmem_read_u8(tmem, byte_addr) << 8) | sw_tmem_read_u8(tmem, byte_addr.wrapping_add(1))
+fn sw_decode_z_word(raw16: u32) -> u32 {
+    const Z_BASE: [u32; 8] = [
+        0x0_0000, 0x2_0000, 0x3_0000, 0x3_8000, 0x3_C000, 0x3_E000, 0x3_F000, 0x3_F800,
+    ];
+    const Z_SHIFT: [u32; 8] = [6, 5, 4, 3, 2, 1, 0, 0];
+    let z14 = (raw16 >> 2) & 0x3FFF;
+    let exp = ((z14 >> 11) & 7) as usize;
+    let mant = z14 & 0x7FF;
+    (Z_BASE[exp] + (mant << Z_SHIFT[exp])).min(0x3_FFFF)
+}
+
+#[inline]
+fn sw_tmem_read_u8(tmem: &[u8], byte_addr: u32, tmem_word_offset: u32) -> u32 {
+    let a = byte_addr & 4095;
+    let off = (tmem_word_offset as usize)
+        .saturating_mul(4)
+        .saturating_add(a as usize);
+    tmem.get(off).copied().unwrap_or(0) as u32
+}
+
+#[inline]
+fn sw_tmem_read_u16_be(tmem: &[u8], byte_addr: u32, tmem_word_offset: u32) -> u32 {
+    (sw_tmem_read_u8(tmem, byte_addr, tmem_word_offset) << 8)
+        | sw_tmem_read_u8(tmem, byte_addr.wrapping_add(1), tmem_word_offset)
 }
 
 #[inline]
@@ -1615,11 +1807,12 @@ fn sw_wrap_tile_coord(
 }
 
 fn sw_sample_tmem_tile(
-    tmem: &[u8; N64_RDP_TMEM_BYTES],
+    tmem: &[u8],
     tile: &SwRdpTile,
     s_in: f32,
     t_in: f32,
     tlut_ia: bool,
+    tmem_word_offset: u32,
 ) -> [f32; 4] {
     let s_shifted = sw_apply_tile_shift(s_in, tile.shift_s);
     let t_shifted = sw_apply_tile_shift(t_in, tile.shift_t);
@@ -1650,11 +1843,15 @@ fn sw_sample_tmem_tile(
     match tile.fmt {
         0 => {
             if tile.size == 2 {
-                sw_decode_rgba16(sw_tmem_read_u16_be(tmem, (base + si * 2) ^ odd_xor))
+                sw_decode_rgba16(sw_tmem_read_u16_be(
+                    tmem,
+                    (base + si * 2) ^ odd_xor,
+                    tmem_word_offset,
+                ))
             } else if tile.size == 3 {
                 let addr_lo = ((base + si * 2) ^ odd_xor) & 2047;
-                let rg = sw_tmem_read_u16_be(tmem, addr_lo);
-                let ba = sw_tmem_read_u16_be(tmem, addr_lo + 2048);
+                let rg = sw_tmem_read_u16_be(tmem, addr_lo, tmem_word_offset);
+                let ba = sw_tmem_read_u16_be(tmem, addr_lo + 2048, tmem_word_offset);
                 [
                     ((rg >> 8) & 255) as f32 / 255.0,
                     (rg & 255) as f32 / 255.0,
@@ -1667,7 +1864,7 @@ fn sw_sample_tmem_tile(
         }
         2 => {
             let ci_idx = if tile.size == 0 {
-                let b = sw_tmem_read_u8(tmem, (base + (si >> 1)) ^ odd_xor);
+                let b = sw_tmem_read_u8(tmem, (base + (si >> 1)) ^ odd_xor, tmem_word_offset);
                 let nib = if (si & 1) != 0 {
                     b & 15
                 } else {
@@ -1675,10 +1872,10 @@ fn sw_sample_tmem_tile(
                 };
                 ((tile.palette & 15) << 4) | nib
             } else {
-                sw_tmem_read_u8(tmem, (base + si) ^ odd_xor)
+                sw_tmem_read_u8(tmem, (base + si) ^ odd_xor, tmem_word_offset)
             };
             // Upper-TMEM TLUT bank (2048 + idx * 8) stays unswapped.
-            let tlut_val = sw_tmem_read_u16_be(tmem, 2048 + (ci_idx & 255) * 8);
+            let tlut_val = sw_tmem_read_u16_be(tmem, 2048 + (ci_idx & 255) * 8, tmem_word_offset);
             if tlut_ia {
                 let i_f = ((tlut_val >> 8) & 255) as f32 / 255.0;
                 let a_f = (tlut_val & 255) as f32 / 255.0;
@@ -1689,7 +1886,7 @@ fn sw_sample_tmem_tile(
         }
         3 => {
             if tile.size == 0 {
-                let b = sw_tmem_read_u8(tmem, (base + (si >> 1)) ^ odd_xor);
+                let b = sw_tmem_read_u8(tmem, (base + (si >> 1)) ^ odd_xor, tmem_word_offset);
                 let nib = if (si & 1) != 0 {
                     b & 15
                 } else {
@@ -1699,12 +1896,12 @@ fn sw_sample_tmem_tile(
                 let a_f = if (nib & 1) != 0 { 1.0 } else { 0.0 };
                 [i_f, i_f, i_f, a_f]
             } else if tile.size == 1 {
-                let b = sw_tmem_read_u8(tmem, (base + si) ^ odd_xor);
+                let b = sw_tmem_read_u8(tmem, (base + si) ^ odd_xor, tmem_word_offset);
                 let i_f = ((b >> 4) & 15) as f32 / 15.0;
                 let a_f = (b & 15) as f32 / 15.0;
                 [i_f, i_f, i_f, a_f]
             } else {
-                let w = sw_tmem_read_u16_be(tmem, (base + si * 2) ^ odd_xor);
+                let w = sw_tmem_read_u16_be(tmem, (base + si * 2) ^ odd_xor, tmem_word_offset);
                 let i_f = ((w >> 8) & 255) as f32 / 255.0;
                 let a_f = (w & 255) as f32 / 255.0;
                 [i_f, i_f, i_f, a_f]
@@ -1712,7 +1909,7 @@ fn sw_sample_tmem_tile(
         }
         4 => {
             if tile.size == 0 {
-                let b = sw_tmem_read_u8(tmem, (base + (si >> 1)) ^ odd_xor);
+                let b = sw_tmem_read_u8(tmem, (base + (si >> 1)) ^ odd_xor, tmem_word_offset);
                 let nib = if (si & 1) != 0 {
                     b & 15
                 } else {
@@ -1721,7 +1918,8 @@ fn sw_sample_tmem_tile(
                 let i_f = nib as f32 / 15.0;
                 [i_f, i_f, i_f, i_f]
             } else {
-                let i_f = sw_tmem_read_u8(tmem, (base + si) ^ odd_xor) as f32 / 255.0;
+                let i_f =
+                    sw_tmem_read_u8(tmem, (base + si) ^ odd_xor, tmem_word_offset) as f32 / 255.0;
                 [i_f, i_f, i_f, i_f]
             }
         }
@@ -1787,6 +1985,7 @@ fn cc_rgb_c(
     prim: [f32; 4],
     shade: [f32; 4],
     env: [f32; 4],
+    lod_frac: f32,
     prim_lod: f32,
 ) -> [f32; 3] {
     match sel {
@@ -1803,7 +2002,8 @@ fn cc_rgb_c(
         10 => [prim[3]; 3],
         11 => [shade[3]; 3],
         12 => [env[3]; 3],
-        13 | 14 => [prim_lod; 3],
+        13 => [lod_frac; 3],
+        14 => [prim_lod; 3],
         _ => [0.0, 0.0, 0.0],
     }
 }
@@ -1854,6 +2054,7 @@ fn cc_alpha_abd(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn cc_alpha_c(
     sel: u32,
     tex0: [f32; 4],
@@ -1861,15 +2062,17 @@ fn cc_alpha_c(
     prim: [f32; 4],
     shade: [f32; 4],
     env: [f32; 4],
+    lod_frac: f32,
     prim_lod: f32,
 ) -> f32 {
     match sel {
-        0 | 6 => prim_lod,
+        0 => lod_frac,
         1 => tex0[3],
         2 => tex1[3],
         3 => prim[3],
         4 => shade[3],
         5 => env[3],
+        6 => prim_lod,
         _ => 0.0,
     }
 }
@@ -1884,6 +2087,7 @@ fn eval_combiner_2cycle(
     prim: [f32; 4],
     shade: [f32; 4],
     env: [f32; 4],
+    lod_frac: f32,
     prim_lod: f32,
     noise: f32,
 ) -> [f32; 4] {
@@ -1906,13 +2110,31 @@ fn eval_combiner_2cycle(
     let d_a1 = combine_lo & 7;
 
     let z4 = [0.0; 4];
+    if cycle_type != 1 {
+        // Hardware 1-Cycle mode evaluates Cycle 1 fields directly (COMBINED = 0, TEXEL0 = tex0).
+        let a1_rgb = cc_rgb_a(a_rgb1, z4, tex0, tex1, prim, shade, env, noise);
+        let b1_rgb = cc_rgb_b(b_rgb1, z4, tex0, tex1, prim, shade, env);
+        let c1_rgb = cc_rgb_c(c_rgb1, z4, tex0, tex1, prim, shade, env, lod_frac, prim_lod);
+        let d1_rgb = cc_rgb_d(d_rgb1, z4, tex0, tex1, prim, shade, env);
+        let a1 = (cc_alpha_abd(a_a1, z4, tex0, tex1, prim, shade, env)
+            - cc_alpha_abd(b_a1, z4, tex0, tex1, prim, shade, env))
+            * cc_alpha_c(c_a1, tex0, tex1, prim, shade, env, lod_frac, prim_lod)
+            + cc_alpha_abd(d_a1, z4, tex0, tex1, prim, shade, env);
+        return [
+            ((a1_rgb[0] - b1_rgb[0]) * c1_rgb[0] + d1_rgb[0]).clamp(0.0, 1.0),
+            ((a1_rgb[1] - b1_rgb[1]) * c1_rgb[1] + d1_rgb[1]).clamp(0.0, 1.0),
+            ((a1_rgb[2] - b1_rgb[2]) * c1_rgb[2] + d1_rgb[2]).clamp(0.0, 1.0),
+            a1.clamp(0.0, 1.0),
+        ];
+    }
+
     let a0_rgb = cc_rgb_a(a_rgb0, z4, tex0, tex1, prim, shade, env, noise);
     let b0_rgb = cc_rgb_b(b_rgb0, z4, tex0, tex1, prim, shade, env);
-    let c0_rgb = cc_rgb_c(c_rgb0, z4, tex0, tex1, prim, shade, env, prim_lod);
+    let c0_rgb = cc_rgb_c(c_rgb0, z4, tex0, tex1, prim, shade, env, lod_frac, prim_lod);
     let d0_rgb = cc_rgb_d(d_rgb0, z4, tex0, tex1, prim, shade, env);
     let a0 = (cc_alpha_abd(a_a0, z4, tex0, tex1, prim, shade, env)
         - cc_alpha_abd(b_a0, z4, tex0, tex1, prim, shade, env))
-        * cc_alpha_c(c_a0, tex0, tex1, prim, shade, env, prim_lod)
+        * cc_alpha_c(c_a0, tex0, tex1, prim, shade, env, lod_frac, prim_lod)
         + cc_alpha_abd(d_a0, z4, tex0, tex1, prim, shade, env);
     let comb0 = [
         ((a0_rgb[0] - b0_rgb[0]) * c0_rgb[0] + d0_rgb[0]).clamp(0.0, 1.0),
@@ -1921,17 +2143,15 @@ fn eval_combiner_2cycle(
         a0.clamp(0.0, 1.0),
     ];
 
-    if cycle_type != 1 {
-        return comb0;
-    }
-
     let a1_rgb = cc_rgb_a(a_rgb1, comb0, tex1, tex0, prim, shade, env, noise);
     let b1_rgb = cc_rgb_b(b_rgb1, comb0, tex1, tex0, prim, shade, env);
-    let c1_rgb = cc_rgb_c(c_rgb1, comb0, tex1, tex0, prim, shade, env, prim_lod);
+    let c1_rgb = cc_rgb_c(
+        c_rgb1, comb0, tex1, tex0, prim, shade, env, lod_frac, prim_lod,
+    );
     let d1_rgb = cc_rgb_d(d_rgb1, comb0, tex1, tex0, prim, shade, env);
     let a1 = (cc_alpha_abd(a_a1, comb0, tex1, tex0, prim, shade, env)
         - cc_alpha_abd(b_a1, comb0, tex1, tex0, prim, shade, env))
-        * cc_alpha_c(c_a1, tex1, tex0, prim, shade, env, prim_lod)
+        * cc_alpha_c(c_a1, tex1, tex0, prim, shade, env, lod_frac, prim_lod)
         + cc_alpha_abd(d_a1, comb0, tex1, tex0, prim, shade, env);
     [
         ((a1_rgb[0] - b1_rgb[0]) * c1_rgb[0] + d1_rgb[0]).clamp(0.0, 1.0),
@@ -1939,6 +2159,22 @@ fn eval_combiner_2cycle(
         ((a1_rgb[2] - b1_rgb[2]) * c1_rgb[2] + d1_rgb[2]).clamp(0.0, 1.0),
         a1.clamp(0.0, 1.0),
     ]
+}
+
+#[inline]
+fn sw_select_blend_p(
+    p_sel: u32,
+    in_rgb: [f32; 3],
+    mem_rgb: [f32; 3],
+    blend_col: [f32; 4],
+    fog_col: [f32; 4],
+) -> [f32; 3] {
+    match p_sel {
+        1 => mem_rgb,
+        2 => [blend_col[0], blend_col[1], blend_col[2]],
+        3 => [fog_col[0], fog_col[1], fog_col[2]],
+        _ => in_rgb,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1955,18 +2191,8 @@ fn eval_blender_cycle(
     fog_col: [f32; 4],
     shade_a: f32,
 ) -> [f32; 3] {
-    let p = match p_sel {
-        1 => mem_rgb,
-        2 => [blend_col[0], blend_col[1], blend_col[2]],
-        3 => [fog_col[0], fog_col[1], fog_col[2]],
-        _ => in_rgb,
-    };
-    let m = match m_sel {
-        1 => mem_rgb,
-        2 => [blend_col[0], blend_col[1], blend_col[2]],
-        3 => [fog_col[0], fog_col[1], fog_col[2]],
-        _ => in_rgb,
-    };
+    let p = sw_select_blend_p(p_sel, in_rgb, mem_rgb, blend_col, fog_col);
+    let m = sw_select_blend_p(m_sel, in_rgb, mem_rgb, blend_col, fog_col);
     let a = match a_sel {
         1 => fog_col[3],
         2 => shade_a,
@@ -1979,12 +2205,59 @@ fn eval_blender_cycle(
         3 => 0.0,
         _ => 1.0 - a,
     };
-    let denom = (a + b).max(0.0001);
+    let denom = a + b;
+    if denom <= 0.0001 {
+        return [
+            p[0].clamp(0.0, 1.0),
+            p[1].clamp(0.0, 1.0),
+            p[2].clamp(0.0, 1.0),
+        ];
+    }
     [
         ((p[0] * a + m[0] * b) / denom).clamp(0.0, 1.0),
         ((p[1] * a + m[1] * b) / denom).clamp(0.0, 1.0),
         ((p[2] * a + m[2] * b) / denom).clamp(0.0, 1.0),
     ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sw_eval_rdp_blender(
+    other_lo: u32,
+    cycle_type: u32,
+    cc_rgb: [f32; 3],
+    cc_a: f32,
+    mem_rgb: [f32; 3],
+    mem_a: f32,
+    blend_col: [f32; 4],
+    fog_col: [f32; 4],
+    shade_a: f32,
+) -> [f32; 3] {
+    let force_blend = (other_lo & 0x4000) != 0;
+    let p0 = (other_lo >> 30) & 3;
+    let a0 = (other_lo >> 26) & 3;
+    let m0 = (other_lo >> 22) & 3;
+    let b0 = (other_lo >> 18) & 3;
+    if cycle_type == 1 {
+        let c0 = eval_blender_cycle(
+            p0, a0, m0, b0, cc_rgb, cc_a, mem_rgb, mem_a, blend_col, fog_col, shade_a,
+        );
+        let p1 = (other_lo >> 28) & 3;
+        if force_blend {
+            let a1 = (other_lo >> 24) & 3;
+            let m1 = (other_lo >> 20) & 3;
+            let b1 = (other_lo >> 16) & 3;
+            return eval_blender_cycle(
+                p1, a1, m1, b1, c0, cc_a, mem_rgb, mem_a, blend_col, fog_col, shade_a,
+            );
+        }
+        return sw_select_blend_p(p1, c0, mem_rgb, blend_col, fog_col);
+    }
+    if force_blend {
+        return eval_blender_cycle(
+            p0, a0, m0, b0, cc_rgb, cc_a, mem_rgb, mem_a, blend_col, fog_col, shade_a,
+        );
+    }
+    sw_select_blend_p(p0, cc_rgb, mem_rgb, blend_col, fog_col)
 }
 
 #[inline]
@@ -2023,12 +2296,12 @@ fn pixel_noise(x: u32, y: u32, cmd_count: u32) -> f32 {
     h as f32 / 255.0
 }
 
-/// Deterministic CPU reference execution of a locked `"RDP1"` Compute LLE packet + 4 KiB TMEM.
+/// Deterministic CPU reference execution of a locked `"RDP1"` Compute LLE packet + multi-snapshot TMEM.
 /// Returns `(rgba8888, draw_calls)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_n64_rdp1_software(
     rdp1_bytes: &[u8],
-    tmem: &[u8; N64_RDP_TMEM_BYTES],
+    tmem: &[u8],
     target_w: u16,
     target_h: u16,
     scale: u8,
@@ -2057,9 +2330,17 @@ pub(crate) fn execute_n64_rdp1_software(
     let cmd_count = rd_u32_le(rdp1_bytes, 4);
     let fb_w = rd_u32_le(rdp1_bytes, 8).max(1);
     let fb_h = rd_u32_le(rdp1_bytes, 12).max(1);
+    let fb_origin = rd_u32_le(rdp1_bytes, 16) & 0x00FF_FFFF;
     let fb_format_size = rd_u32_le(rdp1_bytes, 20);
+    let mut zb_origin = rd_u32_le(rdp1_bytes, 24) & 0x00FF_FFFF;
     let max_words = ((rdp1_bytes.len() - N64_RDP1_HEADER_BYTES) / 8) as u32;
     let limit = cmd_count.min(max_words);
+    let tmem_words = (tmem.len() / 4) as u32;
+    let max_tmem_snap = if tmem_words >= N64_RDP_TMEM_WORDS {
+        (tmem_words / N64_RDP_TMEM_WORDS) - 1
+    } else {
+        0
+    };
 
     let read_cmd = |i: u32| -> (u32, u32) {
         let off = N64_RDP1_HEADER_BYTES + (i as usize) * 8;
@@ -2082,6 +2363,9 @@ pub(crate) fn execute_n64_rdp1_software(
     let mut blend_color = [0.0f32; 4];
     let mut prim_z: u32 = 0x3_FFFF;
     let mut color_img_size: u32 = fb_format_size & 3;
+    let mut color_dram_addr: u32 = fb_origin;
+    let mut color_is_zbuf: bool = false;
+    let mut active_tmem_word_offset: u32 = 0;
     let mut tiles = [SwRdpTile::default(); 8];
 
     let mut draw_calls = 0u32;
@@ -2092,8 +2376,24 @@ pub(crate) fn execute_n64_rdp1_software(
         let op = (hi >> 24) & 0x3F;
 
         match op {
+            0x00 => {
+                if (hi >> 16) == N64_TMEM_MARKER_HI_PREFIX && lo == N64_TMEM_MARKER_LO {
+                    let snap_idx = hi & 0xFFFF;
+                    active_tmem_word_offset = snap_idx.min(max_tmem_snap) * N64_RDP_TMEM_WORDS;
+                }
+                idx += 1;
+            }
+            0x3E => {
+                zb_origin = lo & 0x00FF_FFFF;
+                color_is_zbuf =
+                    color_dram_addr == zb_origin && zb_origin != 0 && zb_origin != fb_origin;
+                idx += 1;
+            }
             0x3F => {
                 color_img_size = (hi >> 19) & 3;
+                color_dram_addr = lo & 0x00FF_FFFF;
+                color_is_zbuf =
+                    color_dram_addr == zb_origin && zb_origin != 0 && zb_origin != fb_origin;
                 idx += 1;
             }
             0x3C => {
@@ -2155,7 +2455,7 @@ pub(crate) fn execute_n64_rdp1_software(
                 tiles[tid].shift_s = lo & 15;
                 idx += 1;
             }
-            0x32 => {
+            0x32 | 0x34 => {
                 let tid = ((lo >> 24) & 7) as usize;
                 tiles[tid].sl = ((hi >> 12) & 0xFFF) as f32 * 0.25;
                 tiles[tid].tl = (hi & 0xFFF) as f32 * 0.25;
@@ -2167,6 +2467,8 @@ pub(crate) fn execute_n64_rdp1_software(
                 // FillRectangle
                 draw_calls += 1;
                 let cycle_type = (other_hi >> 20) & 3;
+                let tex_lod_en = (other_hi & 0x1_0000) != 0;
+                let lod_frac = if tex_lod_en { 0.0 } else { 1.0 };
                 let xh_raw = ((hi >> 12) & 0xFFF) as f32 * 0.25;
                 let yh_raw = (hi & 0xFFF) as f32 * 0.25;
                 let xl_raw = ((lo >> 12) & 0xFFF) as f32 * 0.25;
@@ -2195,20 +2497,30 @@ pub(crate) fn execute_n64_rdp1_software(
                                 continue;
                             }
                             let pidx = (py * tw + px) as usize;
+                            let native_x = px / scale_u;
                             if cycle_type == 3 {
-                                let mut mc = if color_img_size == 3 {
-                                    sw_unpack_rdp_color_be(fill_color_raw)
-                                } else {
-                                    let px16 = if (px & 1) == 0 {
+                                if color_is_zbuf {
+                                    let z16 = if (native_x & 1) == 0 {
                                         (fill_color_raw >> 16) & 0xFFFF
                                     } else {
                                         fill_color_raw & 0xFFFF
                                     };
-                                    sw_decode_rgba16(px16)
-                                };
-                                mc[3] = 1.0;
-                                color_u32[pidx] = sw_pack_rgba8(mc);
-                                cvg_buf[pidx] = 7;
+                                    z_buf[pidx] = sw_decode_z_word(z16);
+                                } else {
+                                    let mut mc = if color_img_size == 3 {
+                                        sw_unpack_rdp_color_be(fill_color_raw)
+                                    } else {
+                                        let px16 = if (native_x & 1) == 0 {
+                                            (fill_color_raw >> 16) & 0xFFFF
+                                        } else {
+                                            fill_color_raw & 0xFFFF
+                                        };
+                                        sw_decode_rgba16(px16)
+                                    };
+                                    mc[3] = 1.0;
+                                    color_u32[pidx] = sw_pack_rgba8(mc);
+                                    cvg_buf[pidx] = 7;
+                                }
                             } else {
                                 let noise_f = pixel_noise(px, py, cmd_count);
                                 let cc = eval_combiner_2cycle(
@@ -2220,6 +2532,7 @@ pub(crate) fn execute_n64_rdp1_software(
                                     prim_color,
                                     [1.0; 4],
                                     env_color,
+                                    lod_frac,
                                     prim_lod_frac,
                                     noise_f,
                                 );
@@ -2229,34 +2542,32 @@ pub(crate) fn execute_n64_rdp1_software(
                                 } else {
                                     blend_color[3]
                                 };
-                                if !alpha_cmp_en || cc[3] >= thresh {
-                                    let force_blend = (other_lo & 0x4000) != 0;
-                                    let mut out_rgb = [cc[0], cc[1], cc[2]];
-                                    if force_blend {
-                                        let mem_c = sw_unpack_rgba8(color_u32[pidx]);
-                                        let mem_rgb = [mem_c[0], mem_c[1], mem_c[2]];
-                                        let p0 = (other_lo >> 30) & 3;
-                                        let a0 = (other_lo >> 26) & 3;
-                                        let m0 = (other_lo >> 22) & 3;
-                                        let b0 = (other_lo >> 18) & 3;
-                                        out_rgb = eval_blender_cycle(
-                                            p0, a0, m0, b0, out_rgb, cc[3], mem_rgb, mem_c[3],
-                                            blend_color, fog_color, 1.0,
-                                        );
-                                        if cycle_type == 1 {
-                                            let p1 = (other_lo >> 28) & 3;
-                                            let a1 = (other_lo >> 24) & 3;
-                                            let m1 = (other_lo >> 20) & 3;
-                                            let b1 = (other_lo >> 16) & 3;
-                                            out_rgb = eval_blender_cycle(
-                                                p1, a1, m1, b1, out_rgb, cc[3], mem_rgb, mem_c[3],
-                                                blend_color, fog_color, 1.0,
-                                            );
-                                        }
+                                let cvg_x_alpha = (other_lo & 0x1000) != 0;
+                                if (!alpha_cmp_en || cc[3] >= thresh)
+                                    && (!cvg_x_alpha || cc[3] > 0.004)
+                                {
+                                    let mem_c = sw_unpack_rgba8(color_u32[pidx]);
+                                    let mem_rgb = [mem_c[0], mem_c[1], mem_c[2]];
+                                    let out_rgb = sw_eval_rdp_blender(
+                                        other_lo,
+                                        cycle_type,
+                                        [cc[0], cc[1], cc[2]],
+                                        cc[3],
+                                        mem_rgb,
+                                        mem_c[3],
+                                        blend_color,
+                                        fog_color,
+                                        1.0,
+                                    );
+                                    if color_is_zbuf {
+                                        z_buf[pidx] = sw_decode_z_word(sw_pack_rgba16([
+                                            out_rgb[0], out_rgb[1], out_rgb[2], 1.0,
+                                        ]));
+                                    } else {
+                                        color_u32[pidx] =
+                                            sw_pack_rgba8([out_rgb[0], out_rgb[1], out_rgb[2], 1.0]);
+                                        cvg_buf[pidx] = 7;
                                     }
-                                    color_u32[pidx] =
-                                        sw_pack_rgba8([out_rgb[0], out_rgb[1], out_rgb[2], 1.0]);
-                                    cvg_buf[pidx] = 7;
                                 }
                             }
                         }
@@ -2270,6 +2581,8 @@ pub(crate) fn execute_n64_rdp1_software(
                     draw_calls += 1;
                     let (hi2, lo2) = read_cmd(idx + 1);
                     let cycle_type = (other_hi >> 20) & 3;
+                    let tex_lod_en = (other_hi & 0x1_0000) != 0;
+                    let lod_frac = if tex_lod_en { 0.0 } else { 1.0 };
                     let xh_raw = ((hi >> 12) & 0xFFF) as f32 * 0.25;
                     let yh_raw = (hi & 0xFFF) as f32 * 0.25;
                     let tid = ((lo >> 24) & 7) as usize;
@@ -2307,6 +2620,33 @@ pub(crate) fn execute_n64_rdp1_software(
                                 if fx < x_min_f || fx >= x_max_f {
                                     continue;
                                 }
+                                let pidx = (py * tw + px) as usize;
+                                let native_x = px / scale_u;
+                                if cycle_type == 3 {
+                                    if color_is_zbuf {
+                                        let z16 = if (native_x & 1) == 0 {
+                                            (fill_color_raw >> 16) & 0xFFFF
+                                        } else {
+                                            fill_color_raw & 0xFFFF
+                                        };
+                                        z_buf[pidx] = sw_decode_z_word(z16);
+                                    } else {
+                                        let mut mc = if color_img_size == 3 {
+                                            sw_unpack_rdp_color_be(fill_color_raw)
+                                        } else {
+                                            let px16 = if (native_x & 1) == 0 {
+                                                (fill_color_raw >> 16) & 0xFFFF
+                                            } else {
+                                                fill_color_raw & 0xFFFF
+                                            };
+                                            sw_decode_rgba16(px16)
+                                        };
+                                        mc[3] = 1.0;
+                                        color_u32[pidx] = sw_pack_rgba8(mc);
+                                        cvg_buf[pidx] = 7;
+                                    }
+                                    continue;
+                                }
                                 let dx = fx - xl_raw;
                                 let s_coord = if flipped {
                                     s0 + dy * s_step
@@ -2318,22 +2658,37 @@ pub(crate) fn execute_n64_rdp1_software(
                                 } else {
                                     t0 + dy * dtdy
                                 };
-                                let tex0 =
-                                    sw_sample_tmem_tile(tmem, &tiles[tid], s_coord, t_coord, tlut_ia);
+                                let tex0 = sw_sample_tmem_tile(
+                                    tmem,
+                                    &tiles[tid],
+                                    s_coord,
+                                    t_coord,
+                                    tlut_ia,
+                                    active_tmem_word_offset,
+                                );
                                 let tex1 = sw_sample_tmem_tile(
                                     tmem,
                                     &tiles[(tid + 1) & 7],
                                     s_coord,
                                     t_coord,
                                     tlut_ia,
+                                    active_tmem_word_offset,
                                 );
-                                let pidx = (py * tw + px) as usize;
                                 if cycle_type == 2 {
                                     let alpha_cmp_en = (other_lo & 1) != 0;
-                                    if !alpha_cmp_en || tex0[3] >= blend_color[3] {
-                                        color_u32[pidx] =
-                                            sw_pack_rgba8([tex0[0], tex0[1], tex0[2], 1.0]);
-                                        cvg_buf[pidx] = 7;
+                                    let cvg_x_alpha = (other_lo & 0x1000) != 0;
+                                    if (!alpha_cmp_en || tex0[3] >= blend_color[3])
+                                        && (!cvg_x_alpha || tex0[3] > 0.004)
+                                    {
+                                        if color_is_zbuf {
+                                            z_buf[pidx] = sw_decode_z_word(sw_pack_rgba16([
+                                                tex0[0], tex0[1], tex0[2], 1.0,
+                                            ]));
+                                        } else {
+                                            color_u32[pidx] =
+                                                sw_pack_rgba8([tex0[0], tex0[1], tex0[2], 1.0]);
+                                            cvg_buf[pidx] = 7;
+                                        }
                                     }
                                 } else {
                                     let noise_f = pixel_noise(px, py, cmd_count);
@@ -2346,6 +2701,7 @@ pub(crate) fn execute_n64_rdp1_software(
                                         prim_color,
                                         [1.0; 4],
                                         env_color,
+                                        lod_frac,
                                         prim_lod_frac,
                                         noise_f,
                                     );
@@ -2355,24 +2711,33 @@ pub(crate) fn execute_n64_rdp1_software(
                                     } else {
                                         blend_color[3]
                                     };
-                                    if !alpha_cmp_en || cc[3] >= thresh {
-                                        let force_blend = (other_lo & 0x4000) != 0;
-                                        let mut out_rgb = [cc[0], cc[1], cc[2]];
-                                        if force_blend {
-                                            let mem_c = sw_unpack_rgba8(color_u32[pidx]);
-                                            let mem_rgb = [mem_c[0], mem_c[1], mem_c[2]];
-                                            let p0 = (other_lo >> 30) & 3;
-                                            let a0 = (other_lo >> 26) & 3;
-                                            let m0 = (other_lo >> 22) & 3;
-                                            let b0 = (other_lo >> 18) & 3;
-                                            out_rgb = eval_blender_cycle(
-                                                p0, a0, m0, b0, out_rgb, cc[3], mem_rgb, mem_c[3],
-                                                blend_color, fog_color, 1.0,
-                                            );
+                                    let cvg_x_alpha = (other_lo & 0x1000) != 0;
+                                    if (!alpha_cmp_en || cc[3] >= thresh)
+                                        && (!cvg_x_alpha || cc[3] > 0.004)
+                                    {
+                                        let mem_c = sw_unpack_rgba8(color_u32[pidx]);
+                                        let mem_rgb = [mem_c[0], mem_c[1], mem_c[2]];
+                                        let out_rgb = sw_eval_rdp_blender(
+                                            other_lo,
+                                            cycle_type,
+                                            [cc[0], cc[1], cc[2]],
+                                            cc[3],
+                                            mem_rgb,
+                                            mem_c[3],
+                                            blend_color,
+                                            fog_color,
+                                            1.0,
+                                        );
+                                        if color_is_zbuf {
+                                            z_buf[pidx] = sw_decode_z_word(sw_pack_rgba16([
+                                                out_rgb[0], out_rgb[1], out_rgb[2], 1.0,
+                                            ]));
+                                        } else {
+                                            color_u32[pidx] = sw_pack_rgba8([
+                                                out_rgb[0], out_rgb[1], out_rgb[2], 1.0,
+                                            ]);
+                                            cvg_buf[pidx] = 7;
                                         }
-                                        color_u32[pidx] =
-                                            sw_pack_rgba8([out_rgb[0], out_rgb[1], out_rgb[2], 1.0]);
-                                        cvg_buf[pidx] = 7;
                                     }
                                 }
                             }
@@ -2490,9 +2855,10 @@ pub(crate) fn execute_n64_rdp1_software(
                         let z_compare_en = ((other_lo >> 4) & 1) != 0;
                         let z_update_en = ((other_lo >> 5) & 1) != 0;
                         let cycle_type = (other_hi >> 20) & 3;
+                        let tex_lod_en = (other_hi & 0x1_0000) != 0;
+                        let lod_frac = if tex_lod_en { 0.0 } else { 1.0 };
                         let alpha_cmp_en = (other_lo & 1) != 0;
                         let cvg_x_alpha = (other_lo & 0x1000) != 0;
-                        let force_blend = (other_lo & 0x4000) != 0;
 
                         for py in y0..y1 {
                             let fy = (py as f32 + 0.5) / scale_f;
@@ -2526,6 +2892,35 @@ pub(crate) fn execute_n64_rdp1_software(
                                 {
                                     continue;
                                 }
+                                let pidx = (py * tw + px) as usize;
+                                if cycle_type == 3 {
+                                    // Hardware Fill mode writes fill_color directly (even/odd x & 1 halfword for 16-bit).
+                                    let native_x = px / scale_u;
+                                    if color_is_zbuf {
+                                        let z16 = if (native_x & 1) == 0 {
+                                            (fill_color_raw >> 16) & 0xFFFF
+                                        } else {
+                                            fill_color_raw & 0xFFFF
+                                        };
+                                        z_buf[pidx] = sw_decode_z_word(z16);
+                                    } else {
+                                        let mut mc = if color_img_size == 3 {
+                                            sw_unpack_rdp_color_be(fill_color_raw)
+                                        } else {
+                                            let px16 = if (native_x & 1) == 0 {
+                                                (fill_color_raw >> 16) & 0xFFFF
+                                            } else {
+                                                fill_color_raw & 0xFFFF
+                                            };
+                                            sw_decode_rgba16(px16)
+                                        };
+                                        mc[3] = 1.0;
+                                        color_u32[pidx] = sw_pack_rgba8(mc);
+                                        cvg_buf[pidx] = 7;
+                                    }
+                                    continue;
+                                }
+
                                 let dx_span = fx - x_major;
 
                                 let cur_z = if let (Some((z0, dzdx, dzde)), false) =
@@ -2537,7 +2932,6 @@ pub(crate) fn execute_n64_rdp1_software(
                                     prim_z
                                 };
 
-                                let pidx = (py * tw + px) as usize;
                                 if z_compare_en && cur_z > z_buf[pidx] {
                                     continue;
                                 }
@@ -2574,6 +2968,7 @@ pub(crate) fn execute_n64_rdp1_software(
                                             s_tex,
                                             t_tex,
                                             tlut_ia,
+                                            active_tmem_word_offset,
                                         ),
                                         sw_sample_tmem_tile(
                                             tmem,
@@ -2581,6 +2976,7 @@ pub(crate) fn execute_n64_rdp1_software(
                                             s_tex,
                                             t_tex,
                                             tlut_ia,
+                                            active_tmem_word_offset,
                                         ),
                                     )
                                 } else {
@@ -2597,6 +2993,7 @@ pub(crate) fn execute_n64_rdp1_software(
                                     prim_color,
                                     shade,
                                     env_color,
+                                    lod_frac,
                                     prim_lod_frac,
                                     noise_f,
                                 );
@@ -2612,46 +3009,33 @@ pub(crate) fn execute_n64_rdp1_software(
                                     continue;
                                 }
 
-                                let mut out_rgb = [cc[0], cc[1], cc[2]];
-                                if force_blend || cycle_type == 1 {
-                                    let mem_c = sw_unpack_rgba8(color_u32[pidx]);
-                                    let mem_rgb = [mem_c[0], mem_c[1], mem_c[2]];
-                                    let p0 = (other_lo >> 30) & 3;
-                                    let a0 = (other_lo >> 26) & 3;
-                                    let m0 = (other_lo >> 22) & 3;
-                                    let b0 = (other_lo >> 18) & 3;
-                                    if cycle_type == 1 {
-                                        let c0 = eval_blender_cycle(
-                                            p0, a0, m0, b0, out_rgb, cc[3], mem_rgb, mem_c[3],
-                                            blend_color, fog_color, shade[3],
-                                        );
-                                        if force_blend {
-                                            let p1 = (other_lo >> 28) & 3;
-                                            let a1 = (other_lo >> 24) & 3;
-                                            let m1 = (other_lo >> 20) & 3;
-                                            let b1 = (other_lo >> 16) & 3;
-                                            out_rgb = eval_blender_cycle(
-                                                p1, a1, m1, b1, c0, cc[3], mem_rgb, mem_c[3],
-                                                blend_color, fog_color, shade[3],
-                                            );
-                                        } else {
-                                            out_rgb = c0;
-                                        }
-                                    } else if force_blend {
-                                        out_rgb = eval_blender_cycle(
-                                            p0, a0, m0, b0, out_rgb, cc[3], mem_rgb, mem_c[3],
-                                            blend_color, fog_color, shade[3],
-                                        );
-                                    }
-                                }
+                                let mem_c = sw_unpack_rgba8(color_u32[pidx]);
+                                let mem_rgb = [mem_c[0], mem_c[1], mem_c[2]];
+                                let out_rgb = sw_eval_rdp_blender(
+                                    other_lo,
+                                    cycle_type,
+                                    [cc[0], cc[1], cc[2]],
+                                    cc[3],
+                                    mem_rgb,
+                                    mem_c[3],
+                                    blend_color,
+                                    fog_color,
+                                    shade[3],
+                                );
 
-                                color_u32[pidx] =
-                                    sw_pack_rgba8([out_rgb[0], out_rgb[1], out_rgb[2], 1.0]);
-                                if z_update_en {
-                                    z_buf[pidx] = cur_z;
+                                if color_is_zbuf {
+                                    z_buf[pidx] = sw_decode_z_word(sw_pack_rgba16([
+                                        out_rgb[0], out_rgb[1], out_rgb[2], 1.0,
+                                    ]));
+                                } else {
+                                    color_u32[pidx] =
+                                        sw_pack_rgba8([out_rgb[0], out_rgb[1], out_rgb[2], 1.0]);
+                                    if z_update_en {
+                                        z_buf[pidx] = cur_z;
+                                    }
+                                    let add_cvg = ((cc[3] * 7.0 + 0.5).clamp(1.0, 7.0)) as u8;
+                                    cvg_buf[pidx] = (cvg_buf[pidx].saturating_add(add_cvg)).min(7);
                                 }
-                                let add_cvg = ((cc[3] * 7.0 + 0.5).clamp(1.0, 7.0)) as u8;
-                                cvg_buf[pidx] = (cvg_buf[pidx].saturating_add(add_cvg)).min(7);
                             }
                         }
                     }
@@ -2922,8 +3306,10 @@ fn rasterize_hle_tri(
     let other_hi = slot0.combine_regs[2];
     let other_lo = slot0.combine_regs[3];
     let cycle_type = (other_hi >> 20) & 3;
+    let tex_lod_en = (other_hi & 0x1_0000) != 0;
     let alpha_cmp_en = (other_lo & 1) != 0;
     let cvg_x_alpha = (other_lo & 0x1000) != 0;
+    let force_blend = (other_lo & 0x4000) != 0;
 
     let w_usize = target_w as usize;
 
@@ -2965,6 +3351,7 @@ fn rasterize_hle_tri(
             let fog_f = (k0 * v0.fog_z[0] + k1 * v1.fog_z[0] + k2 * v2.fog_z[0]).clamp(0.0, 1.0);
             let prim_lod =
                 (k0 * v0.fog_z[1] + k1 * v1.fog_z[1] + k2 * v2.fog_z[1]).clamp(0.0, 1.0);
+            let lod_frac = if tex_lod_en { 0.0 } else { 1.0 };
 
             let tex0 = if v_textured {
                 if let Some(tex) = active_tex {
@@ -2990,6 +3377,7 @@ fn rasterize_hle_tri(
                     slot0.prim_color,
                     shade,
                     slot0.env_color,
+                    lod_frac,
                     prim_lod,
                     0.5,
                 )
@@ -3004,20 +3392,45 @@ fn rasterize_hle_tri(
                 shade
             };
 
-            if alpha_cmp_en && combined[3] < slot0.blend_color[3] {
-                continue;
-            }
-            if cvg_x_alpha && combined[3] < 0.004 {
-                continue;
+            if cycle_type != 3 {
+                if alpha_cmp_en && combined[3] < slot0.blend_color[3] {
+                    continue;
+                }
+                if cvg_x_alpha && combined[3] < 0.004 {
+                    continue;
+                }
             }
 
             let mut out_rgb = [combined[0], combined[1], combined[2]];
-            if fog_en {
+            let mut out_a = combined[3];
+            if cycle_type == 0 && !force_blend {
+                let p0 = (other_lo >> 30) & 3;
+                match p0 {
+                    1 => {
+                        out_a = 0.0;
+                    }
+                    2 => {
+                        out_rgb = [
+                            slot0.blend_color[0],
+                            slot0.blend_color[1],
+                            slot0.blend_color[2],
+                        ];
+                        out_a = 1.0;
+                    }
+                    3 => {
+                        out_rgb = [slot0.fog_color[0], slot0.fog_color[1], slot0.fog_color[2]];
+                        out_a = 1.0;
+                    }
+                    _ => {}
+                }
+            }
+
+            if fog_en && cycle_type != 3 {
                 out_rgb[0] = out_rgb[0] + (slot0.fog_color[0] - out_rgb[0]) * fog_f;
                 out_rgb[1] = out_rgb[1] + (slot0.fog_color[1] - out_rgb[1]) * fog_f;
                 out_rgb[2] = out_rgb[2] + (slot0.fog_color[2] - out_rgb[2]) * fog_f;
             }
-            let src_a = combined[3].clamp(0.0, 1.0);
+            let src_a = out_a.clamp(0.0, 1.0);
 
             depth_buf[pidx] = z;
             let off = pidx * 4;
@@ -3065,6 +3478,9 @@ pub(crate) fn execute_n64_hle_software(
     let px_count = target_w as usize * target_h as usize;
     let byte_len = px_count * 4;
     let mut primary_rgba = vec![0u8; byte_len];
+    for chunk in primary_rgba.chunks_exact_mut(4) {
+        chunk[3] = 0xFF;
+    }
     let mut depth_buf = vec![1.0f32; px_count];
     let mut cleared_primary = false;
     let mut cleared_rtt = vec![false; virtual_rtt_rgba.len()];
