@@ -24,7 +24,7 @@ Emulator cores execute synchronously inside `Machine::run_frame()`. All storage 
   - Tabs coordinate active OPFS handles over a **`BroadcastChannel("wasmulator-opfs-locks")`** lease protocol (plus catching `NoModificationAllowedError` as a hard fallback).
   - If a lock conflict occurs, the secondary tab displays a clear non-destructive **Read-Only / Lock Conflict Banner** (never silently overwriting or discarding saves) and offers a button to claim the lock once the other tab closes.
 
-### Dual Media Source on Local Native Bridge (Planned — Phase 5.5+)
+### Dual Media Source on Local Native Bridge (Implemented — Phase 5.5)
 When `apps/web` is paired with the optional **Local Native Bridge** (`wasmulator bridge` or `@wasmulator/bridge`; see [`06-local-native-bridge.md`](06-local-native-bridge.md)), `crates/bridge-core` exposes a **Dual Media Source** behind the same synchronous `BlockStorage` contract:
 1. **0-Copy Native Host Files (`std::fs::File`)**: Media located in user-configured local ROM/disc and save directories opens directly via OS file descriptors — providing instant random-access seeking across **4.7 GiB PS2 DVDs** and **1–4 GiB 3DS / GameCube / PS Vita images**, direct host persistence for Memory Cards / SDMC / `ux0:` / SaveStates, and zero browser OPFS quota pressure.
 2. **Browser Drag-and-Drop Fallback**: Dragging a local file into the browser window continues working seamlessly — streaming requested 64 KiB blocks to the bridge over `BridgeProtocol v1` (cached in the bridge's LRU cache) or falling back cleanly to pure in-browser `wasm32` execution when no bridge is attached.

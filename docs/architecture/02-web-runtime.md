@@ -120,7 +120,10 @@ apps/web/src/renderer/
 
 ## 6. Pure Vanilla TypeScript UI & Accessibility
 
-- **Zero Framework Dependencies**: Native DOM, CSS custom properties, and lightweight Web Components (`<wmul-toolbar>`, `<wmul-input-mapper>`, `<wmul-storage-panel>`, `<wmul-cheat-panel>`, `<wmul-hud>`).
+- **Zero Framework Dependencies**: Native DOM, CSS custom properties, and lightweight Web Components (`<wmul-toolbar>`, `<wmul-input-mapper>`, `<wmul-storage-panel>`, `<wmul-cheat-panel>`, `<wmul-hud>`, and `<wmul-bridge-panel>` in `apps/web/src/ui/components/wmul-bridge-panel.ts` for Local Native Bridge pairing, adaptive transport override, and jailed library browsing).
+- **Local Native Bridge Client & Static Isolation Headers**:
+  - `apps/web/src/bridge/` implements the zero-dependency TypeScript bridge layer: `protocol.ts` (`BridgeProtocol v1` binary wire codec), `lz4-tile-decoder.ts` (clean-room LZ4 raw block / 32×32 dirty-tile reconstructor + adaptive `WebCodecs` video presenter), `core-instance.ts` (unified `CoreInstance` interface shared by `WasmHybridCore` and `LocalBridgeCore`), and `local-bridge-core.ts` (loopback WebSocket transport, URL-fragment token stripping, 4P rumble/HUD telemetry, and Dual Media chunk streaming).
+  - `apps/web/public/_headers` configures `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for static hosts (Cloudflare Pages / Netlify), activating Mode A `SharedArrayBuffer` automatically with zero-config Mode B `Transferable` fallback where custom headers are unavailable.
 - **Local 4P + Rumble + Secondary LCD + Responsive Virtual Touch Controls**:
   - Supports up to **4 local Web Gamepads** (Phase 4.5+ 128B `InputFrame` with 6 axes/player including analog triggers) plus `vibrationActuator` **Rumble** feedback and split keyboard layouts.
   - Supports secondary display rendering (`display_id = 1`) for NDS & 3DS dual screens and **Dreamcast VMU `48×32` LCD** panel.
@@ -129,7 +132,7 @@ apps/web/src/renderer/
 
 ---
 
-## 7. Optional Local Native Bridge Transport (Planned — Phase 5.5+)
+## 7. Optional Local Native Bridge Transport (Implemented — Phase 5.5)
 
 `apps/web` runs 100% standalone in the browser with zero installation, and optionally pairs with a **Local Native Bridge** (`LocalBridgeCore` implementing `CoreInstance`) to run all 35 systems natively on 64-bit host hardware with **Cranelift JIT** (`crates/runtime-native-jit`) and unified **host `wgpu`** rendering. See [`06-local-native-bridge.md`](06-local-native-bridge.md) for the complete protocol, security, and implementation specification.
 
