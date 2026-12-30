@@ -15,14 +15,15 @@ pub mod storage;
 pub use audio_drc::{DrcConfig, DrcResampler, DrcResamplerSnapshot, SINC_PHASES, SINC_TAPS};
 pub use cheat::{
     ArdsCheatDecoder, CheatEngine, CwCheatCmp, CwCheatDecoder, CwCheatOp, CwCheatProgram,
+    DcCodeBreakerCondOp, DcCodeBreakerDecoder, DcCodeBreakerOp, DcCodeBreakerProgram,
     GbGameGenieDecoder, GbGameSharkDecoder, GbaCheatDecoder, MdGameGenieDecoder, MdParDecoder,
     N64GameSharkCondOp, N64GameSharkDecoder, N64GameSharkOp, N64GameSharkProgram,
     NesGameGenieDecoder, ProActionReplayDecoder, PsxGameSharkCmp, PsxGameSharkDecoder,
     PsxGameSharkOp, PsxGameSharkProgram, RamCandidate, RamSearcher, RawCheatDecoder, SearchFilter,
-    SearchWidth, SmsGameGenieDecoder, SmsParDecoder, SnesGameGenieDecoder, GB_CHEAT_REGION_RAM,
-    GB_CHEAT_REGION_SRAM, MD_GAME_GENIE_ALPHABET, MD_ROM_MAX_ADDR, MD_WORK_RAM_BASE,
-    MD_WORK_RAM_MASK, N64_RDRAM_MASK, PSP_USER_RAM_BASE, PSX_MAIN_RAM_MASK, SMS_ROM_MAX_ADDR,
-    SMS_WORK_RAM_END, SMS_WORK_RAM_MASK, SMS_WORK_RAM_START,
+    SearchWidth, SmsGameGenieDecoder, SmsParDecoder, SnesGameGenieDecoder, DC_MAIN_RAM_MASK,
+    GB_CHEAT_REGION_RAM, GB_CHEAT_REGION_SRAM, MD_GAME_GENIE_ALPHABET, MD_ROM_MAX_ADDR,
+    MD_WORK_RAM_BASE, MD_WORK_RAM_MASK, N64_RDRAM_MASK, PSP_USER_RAM_BASE, PSX_MAIN_RAM_MASK,
+    SMS_ROM_MAX_ADDR, SMS_WORK_RAM_END, SMS_WORK_RAM_MASK, SMS_WORK_RAM_START,
 };
 pub use cow_storage::{
     CowBlockStorage, WcovHeader, DEFAULT_COW_BLOCK_SIZE, LARGE_COW_BLOCK_SIZE, MAX_COW_BLOCK_SIZE,

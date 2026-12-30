@@ -180,15 +180,35 @@ impl SaveStateWriter {
         version: u16,
         bytes: &[u8],
     ) -> Result<(), SaveStateError> {
+        self.write_section_slices(tag, version, &[bytes])
+    }
+
+    /// Appends a raw TLV section concatenated directly from multiple slices with zero extra
+    /// temporary allocation (ideal for multi-bank dirty-tracked RAM sections such as Dreamcast
+    /// `16 MiB` Main RAM + `8 MiB` VRAM + `2 MiB` AICA RAM).
+    pub fn write_section_slices(
+        &mut self,
+        tag: &str,
+        version: u16,
+        slices: &[&[u8]],
+    ) -> Result<(), SaveStateError> {
         let fixed_tag = encode_tag(tag)?;
+        let mut total_len = 0usize;
+        for s in slices {
+            total_len = total_len
+                .checked_add(s.len())
+                .ok_or(SaveStateError::PayloadTooLarge(usize::MAX))?;
+        }
         let len_u32 =
-            u32::try_from(bytes.len()).map_err(|_| SaveStateError::PayloadTooLarge(bytes.len()))?;
-        self.payload.reserve(SECTION_HEADER_LEN + bytes.len());
+            u32::try_from(total_len).map_err(|_| SaveStateError::PayloadTooLarge(total_len))?;
+        self.payload.reserve(SECTION_HEADER_LEN + total_len);
         self.payload.extend_from_slice(&fixed_tag);
         self.payload.extend_from_slice(&version.to_le_bytes());
         self.payload.extend_from_slice(&0u16.to_le_bytes());
         self.payload.extend_from_slice(&len_u32.to_le_bytes());
-        self.payload.extend_from_slice(bytes);
+        for s in slices {
+            self.payload.extend_from_slice(s);
+        }
         self.section_count = self.section_count.wrapping_add(1);
         Ok(())
     }

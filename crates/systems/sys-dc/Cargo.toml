@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-dc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Sega Dreamcast system engine (Hitachi SH-4 @ 200 MHz + Dual-Bank FPU/SIMD + Store Queues + ITLB/UTLB MMU with Stage 1 IR / Stage 2A wasm-jit / Stage 2B Cranelift native-jit, PowerVR2 CLX2 Tile Accelerator + 8 MiB VRAM + WGP1 SHADER_DC_PVR2 OIT & 2-Volume Modifier Shadows, Yamaha AICA 64-ch DSP + Reused ARM7DI + 48 kHz Sinc DRC, G1-ATA GD-ROM .gdi/.chd/.cdi + CD-DA, Maple 4P + Analog Triggers + Jump Pack Rumble + 128 KiB VMU Flash & Live 48x32 LCD on display_id=1, Clean-Room HLE BIOS + Optional BYO BIOS/Flash, Loopback Modem/BBA Stub, CodeBreaker Cheats, Dirty-Page Rewind, DebugInspector, WasmulatorDc) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm-jit"]
+wasm-jit = ["wasmulator-cpu-sh4/wasm-jit"]
+native-jit = ["wasm-jit", "wasmulator-cpu-sh4/native-jit"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-cpu-arm = { workspace = true, features = ["serde", "std"] }
+wasmulator-cpu-sh4 = { workspace = true, features = ["serde", "std"] }
+wasmulator-dc-pvr2 = { workspace = true, features = ["serde", "std"] }
+wasmulator-sound-aica = { workspace = true, features = ["serde", "std"] }
+wasmulator-cdrom-drive = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, features = ["host-block-imports"] }
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+miniz_oxide = { workspace = true }

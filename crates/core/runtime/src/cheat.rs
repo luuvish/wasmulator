@@ -1159,6 +1159,16 @@ pub const N64_RDRAM_MASK: u32 = 0x007F_FFFF;
 /// [`N64GameSharkProgram`] (big-endian 16-bit `81`/`A1`, `D0..D3` conditionals, `50` repeaters).
 const DYNAMIC_N64_GS_REGION_ID: u8 = u8::MAX - 2;
 
+/// Sega Dreamcast 16 MiB SH-4 Main RAM address mask (`0x0C00_0000` / `0x8C00_0000` -> `0x00FF_FFFF`).
+pub const DC_MAIN_RAM_MASK: u32 = 0x00FF_FFFF;
+
+/// Maximum serial expansion count allowed for Dreamcast CodeBreaker `04` slide codes.
+const DC_MAX_SLIDE_COUNT: u32 = 256;
+
+/// Sentinel `region_id` stored on `CheatTable` placeholder entries backed by a dynamic
+/// [`DcCodeBreakerProgram`] (`03` inc/dec, `04` slide, `05`/`06`/`0C`/`0D`/`0E` conditionals).
+const DYNAMIC_DC_CB_REGION_ID: u8 = u8::MAX - 3;
+
 /// Comparison predicate used by CWCheat `0xD` / `0xE` conditional opcodes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CwCheatCmp {
@@ -3198,6 +3208,594 @@ impl CheatCodeDecoder for N64GameSharkDecoder {
     }
 }
 
+/// Comparison predicate used by Dreamcast CodeBreaker / Action Replay conditionals
+/// (`05`/`06`/`0C`/`0D`/`0E`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DcCodeBreakerCondOp {
+    Equal,
+    NotEqual,
+    LessThan,
+    GreaterThan,
+}
+
+/// One compiled Sega Dreamcast CodeBreaker / Action Replay operation targeting SH-4 16 MiB
+/// little-endian Main RAM (`0x0C00_0000` / `0x8C00_0000` -> `0x00FF_FFFF` offset).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DcCodeBreakerOp {
+    /// Constant 8-bit (`00`), 16-bit LE (`01`), or 32-bit LE (`02`) Main RAM write.
+    Write {
+        addr: u32,
+        value: u32,
+        width: CheatWidth,
+    },
+    /// Wrapping 8-bit (`030000VV`) or 16-bit LE (`0302VVVV`) Main RAM increment.
+    Inc {
+        addr: u32,
+        delta: u32,
+        width: CheatWidth,
+    },
+    /// Wrapping 8-bit (`030100VV`) or 16-bit LE (`0303VVVV`) Main RAM decrement.
+    Dec {
+        addr: u32,
+        delta: u32,
+        width: CheatWidth,
+    },
+    /// 32-bit LE serial slide/repeater (`04AAAAAA VVVVVVVV` + `CCCCSSSS DDDDDDDD`).
+    SlideWrite {
+        addr: u32,
+        count: u32,
+        addr_step_bytes: u32,
+        value: u32,
+        value_step: u32,
+    },
+    /// Conditional guard (`05`/`0C` 32-bit ==, `06` 32-bit !=, `0D` 16-bit eq/ne/lt/gt,
+    /// `0E` 16-bit !=) skipping to `skip_to_op` if false.
+    Conditional {
+        addr: u32,
+        width: CheatWidth,
+        op: DcCodeBreakerCondOp,
+        expected: u32,
+        skip_to_op: usize,
+    },
+}
+
+/// Compiled Sega Dreamcast CodeBreaker / Action Replay program evaluated once per frame with
+/// zero heap allocations, 100% aligned with `apps/web/src/abi/cheats.ts::DcCodeBreakerDecoder`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DcCodeBreakerProgram {
+    ops: Vec<DcCodeBreakerOp>,
+}
+
+impl DcCodeBreakerProgram {
+    /// Inspect compiled Dreamcast CodeBreaker operations.
+    #[inline]
+    pub fn ops(&self) -> &[DcCodeBreakerOp] {
+        &self.ops
+    }
+
+    /// Lowers this program into static little-endian [`CheatKind::RamWrite`] entries when
+    /// lossless (`00`/`01`/`02` writes, unguarded `04` slides, and single same-address
+    /// equality conditionals).
+    pub fn to_static_ram_writes(&self) -> Option<Vec<CheatKind>> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.ops.len() {
+            match &self.ops[i] {
+                DcCodeBreakerOp::Write { addr, value, width } => {
+                    out.push(CheatKind::RamWrite {
+                        region_id: 0,
+                        addr: *addr,
+                        value: *value,
+                        width: *width,
+                        compare: None,
+                    });
+                    i += 1;
+                }
+                DcCodeBreakerOp::SlideWrite {
+                    addr,
+                    count,
+                    addr_step_bytes,
+                    value,
+                    value_step,
+                } => {
+                    for step in 0..*count {
+                        out.push(CheatKind::RamWrite {
+                            region_id: 0,
+                            addr: addr.wrapping_add(step.wrapping_mul(*addr_step_bytes))
+                                & DC_MAIN_RAM_MASK,
+                            value: value.wrapping_add(step.wrapping_mul(*value_step)),
+                            width: CheatWidth::U32,
+                            compare: None,
+                        });
+                    }
+                    i += 1;
+                }
+                DcCodeBreakerOp::Conditional {
+                    addr,
+                    width,
+                    op: DcCodeBreakerCondOp::Equal,
+                    expected,
+                    skip_to_op,
+                } if *skip_to_op == i + 2 => {
+                    if let Some(DcCodeBreakerOp::Write {
+                        addr: w_addr,
+                        value: w_val,
+                        width: w_width,
+                    }) = self.ops.get(i + 1)
+                    {
+                        if w_addr == addr && w_width == width {
+                            out.push(CheatKind::RamWrite {
+                                region_id: 0,
+                                addr: *w_addr,
+                                value: *w_val,
+                                width: *w_width,
+                                compare: Some(*expected),
+                            });
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Executes this compiled Dreamcast CodeBreaker program once per frame via little-endian
+    /// `(read, write)` callbacks targeting Region 0 (`16 MiB` SH-4 Main RAM).
+    pub fn apply<T: ?Sized, R, W>(&self, target: &mut T, mut read: R, mut write: W) -> usize
+    where
+        R: FnMut(&T, u8, u32, CheatWidth) -> Option<u32>,
+        W: FnMut(&mut T, u8, u32, u32, CheatWidth),
+    {
+        let mut applied = 0usize;
+        let mut idx = 0usize;
+        while idx < self.ops.len() {
+            match &self.ops[idx] {
+                DcCodeBreakerOp::Write { addr, value, width } => {
+                    write(target, 0, *addr, *value, *width);
+                    applied += 1;
+                    idx += 1;
+                }
+                DcCodeBreakerOp::Inc { addr, delta, width } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    if let Some(cur) = read(target, 0, *addr, *width) {
+                        write(target, 0, *addr, cur.wrapping_add(*delta) & mask, *width);
+                        applied += 1;
+                    }
+                    idx += 1;
+                }
+                DcCodeBreakerOp::Dec { addr, delta, width } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    if let Some(cur) = read(target, 0, *addr, *width) {
+                        write(target, 0, *addr, cur.wrapping_sub(*delta) & mask, *width);
+                        applied += 1;
+                    }
+                    idx += 1;
+                }
+                DcCodeBreakerOp::SlideWrite {
+                    addr,
+                    count,
+                    addr_step_bytes,
+                    value,
+                    value_step,
+                } => {
+                    for step in 0..*count {
+                        let a =
+                            addr.wrapping_add(step.wrapping_mul(*addr_step_bytes)) & DC_MAIN_RAM_MASK;
+                        let v = value.wrapping_add(step.wrapping_mul(*value_step));
+                        write(target, 0, a, v, CheatWidth::U32);
+                        applied += 1;
+                    }
+                    idx += 1;
+                }
+                DcCodeBreakerOp::Conditional {
+                    addr,
+                    width,
+                    op,
+                    expected,
+                    skip_to_op,
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    let passed = read(target, 0, *addr, *width).is_some_and(|raw| {
+                        let actual = raw & mask;
+                        match op {
+                            DcCodeBreakerCondOp::Equal => actual == *expected,
+                            DcCodeBreakerCondOp::NotEqual => actual != *expected,
+                            DcCodeBreakerCondOp::LessThan => actual < *expected,
+                            DcCodeBreakerCondOp::GreaterThan => actual > *expected,
+                        }
+                    });
+                    if passed {
+                        idx += 1;
+                    } else {
+                        idx = (*skip_to_op).max(idx + 1);
+                    }
+                }
+            }
+        }
+        applied
+    }
+
+    /// Executes this compiled Dreamcast CodeBreaker program directly against little-endian
+    /// SH-4 Main RAM bytes, matching `apps/web/src/abi/cheats.ts::DcCodeBreakerDecoder.applyToRam`.
+    pub fn apply_to_ram(&self, ram: &mut [u8]) -> usize {
+        let len = ram.len();
+        if len == 0 {
+            return 0;
+        }
+        self.apply(
+            ram,
+            |buf, _, addr, width| match width {
+                CheatWidth::U8 => Some(u32::from(buf[(addr as usize) % len])),
+                CheatWidth::U16 => {
+                    let b0 = buf[(addr as usize) % len];
+                    let b1 = buf[(addr.wrapping_add(1) as usize) % len];
+                    Some(u32::from(u16::from_le_bytes([b0, b1])))
+                }
+                CheatWidth::U32 => {
+                    let b0 = buf[(addr as usize) % len];
+                    let b1 = buf[(addr.wrapping_add(1) as usize) % len];
+                    let b2 = buf[(addr.wrapping_add(2) as usize) % len];
+                    let b3 = buf[(addr.wrapping_add(3) as usize) % len];
+                    Some(u32::from_le_bytes([b0, b1, b2, b3]))
+                }
+            },
+            |buf, _, addr, val, width| match width {
+                CheatWidth::U8 => {
+                    buf[(addr as usize) % len] = val as u8;
+                }
+                CheatWidth::U16 => {
+                    let b = (val as u16).to_le_bytes();
+                    buf[(addr as usize) % len] = b[0];
+                    buf[(addr.wrapping_add(1) as usize) % len] = b[1];
+                }
+                CheatWidth::U32 => {
+                    let b = val.to_le_bytes();
+                    buf[(addr as usize) % len] = b[0];
+                    buf[(addr.wrapping_add(1) as usize) % len] = b[1];
+                    buf[(addr.wrapping_add(2) as usize) % len] = b[2];
+                    buf[(addr.wrapping_add(3) as usize) % len] = b[3];
+                }
+            },
+        )
+    }
+
+    fn primary_addr(&self) -> u32 {
+        match self.ops.first() {
+            Some(
+                DcCodeBreakerOp::Write { addr, .. }
+                | DcCodeBreakerOp::Inc { addr, .. }
+                | DcCodeBreakerOp::Dec { addr, .. }
+                | DcCodeBreakerOp::SlideWrite { addr, .. }
+                | DcCodeBreakerOp::Conditional { addr, .. },
+            ) => *addr,
+            None => 0,
+        }
+    }
+}
+
+/// Clean-room Sega Dreamcast CodeBreaker / Action Replay decoder targeting SH-4 16 MiB
+/// little-endian Main RAM (`0x0C00_0000` / `0x8C00_0000`, masked to `0x00FF_FFFF`):
+/// - `00AAAAAA 000000VV`: 8-bit constant RAM write
+/// - `01AAAAAA 0000VVVV`: 16-bit little-endian constant RAM write (`addr & !1`)
+/// - `02AAAAAA VVVVVVVV`: 32-bit little-endian constant RAM write (`addr & !3`)
+/// - `030000VV AAAAAAAA` / `030100VV AAAAAAAA`: 8-bit wrapping inc / dec
+/// - `0302VVVV AAAAAAAA` / `0303VVVV AAAAAAAA`: 16-bit little-endian wrapping inc / dec
+/// - `04AAAAAA VVVVVVVV` + `CCCCSSSS DDDDDDDD`: 32-bit LE serial slide/repeater (`CCCC` in `1..=256`, `SSSS * 4` byte stride)
+/// - `05AAAAAA VVVVVVVV` / `0CAAAAAA VVVVVVVV`: 32-bit LE equal conditional (`RAM32_LE[addr & !3] == VVVVVVVV`)
+/// - `06AAAAAA VVVVVVVV`: 32-bit LE not-equal conditional (`RAM32_LE[addr & !3] != VVVVVVVV`)
+/// - `0DAAAAAA 000SVVVV`: 16-bit LE conditional (`S=0: eq`, `1: ne`, `2: lt`, `3: gt`)
+/// - `0EAAAAAA 0000VVVV`: 16-bit LE not-equal conditional (`RAM16_LE[addr & !1] != VVVV`)
+#[derive(Copy, Clone, Debug, Default)]
+pub struct DcCodeBreakerDecoder;
+
+impl DcCodeBreakerDecoder {
+    fn parse_word_pairs(code: &str) -> Result<Vec<(u32, u32)>, CheatDecodeError> {
+        let mut words: Vec<u32> = Vec::new();
+        for raw_line in code.lines() {
+            let line = raw_line
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("");
+            for tok in line.split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | ',' | ':'))
+            {
+                let trimmed = tok.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let clean = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                    .unwrap_or(trimmed);
+                if !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(CheatDecodeError::InvalidSyntax(format!(
+                        "invalid hex token '{trimmed}' in Dreamcast CodeBreaker code"
+                    )));
+                }
+                if clean.len() == 16 {
+                    let w0 = u32::from_str_radix(&clean[0..8], 16)
+                        .map_err(|_| CheatDecodeError::InvalidSyntax(trimmed.to_string()))?;
+                    let w1 = u32::from_str_radix(&clean[8..16], 16)
+                        .map_err(|_| CheatDecodeError::InvalidSyntax(trimmed.to_string()))?;
+                    words.push(w0);
+                    words.push(w1);
+                } else if clean.len() == 8 {
+                    let w = u32::from_str_radix(clean, 16)
+                        .map_err(|_| CheatDecodeError::InvalidSyntax(trimmed.to_string()))?;
+                    words.push(w);
+                } else {
+                    return Err(CheatDecodeError::InvalidLength {
+                        expected: "8-hex + 8-hex pairs (TTAAAAAA VVVVVVVV)",
+                        actual: clean.len(),
+                    });
+                }
+            }
+        }
+        if words.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if !words.len().is_multiple_of(2) {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "incomplete Dreamcast CodeBreaker code (expected pairs of 8-hex words)",
+            )));
+        }
+        let mut pairs = Vec::with_capacity(words.len() / 2);
+        for chunk in words.chunks_exact(2) {
+            pairs.push((chunk[0], chunk[1]));
+        }
+        Ok(pairs)
+    }
+
+    /// Parses a single-line or multi-line Dreamcast CodeBreaker script into an executable
+    /// [`DcCodeBreakerProgram`].
+    pub fn parse_program(code: &str) -> Result<DcCodeBreakerProgram, CheatDecodeError> {
+        let pairs = Self::parse_word_pairs(code)?;
+        let mut ops: Vec<DcCodeBreakerOp> = Vec::with_capacity(pairs.len());
+        let mut pending_conds: Vec<usize> = Vec::new();
+
+        let mut idx = 0usize;
+        while idx < pairs.len() {
+            let (w0, w1) = pairs[idx];
+            idx += 1;
+
+            let tt = (w0 >> 24) & 0xFF;
+            let addr = w0 & DC_MAIN_RAM_MASK;
+
+            match tt {
+                0x00 => {
+                    let action_idx = ops.len();
+                    ops.push(DcCodeBreakerOp::Write {
+                        addr,
+                        value: w1 & 0xFF,
+                        width: CheatWidth::U8,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let DcCodeBreakerOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x01 => {
+                    let action_idx = ops.len();
+                    ops.push(DcCodeBreakerOp::Write {
+                        addr: addr & !1,
+                        value: w1 & 0xFFFF,
+                        width: CheatWidth::U16,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let DcCodeBreakerOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x02 => {
+                    let action_idx = ops.len();
+                    ops.push(DcCodeBreakerOp::Write {
+                        addr: addr & !3,
+                        value: w1,
+                        width: CheatWidth::U32,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let DcCodeBreakerOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x03 => {
+                    let sub_op = (w0 >> 16) & 0xFF;
+                    let target_addr = w1 & DC_MAIN_RAM_MASK;
+                    let op = match sub_op {
+                        0x00 => DcCodeBreakerOp::Inc {
+                            addr: target_addr,
+                            delta: w0 & 0xFF,
+                            width: CheatWidth::U8,
+                        },
+                        0x01 => DcCodeBreakerOp::Dec {
+                            addr: target_addr,
+                            delta: w0 & 0xFF,
+                            width: CheatWidth::U8,
+                        },
+                        0x02 => DcCodeBreakerOp::Inc {
+                            addr: target_addr & !1,
+                            delta: w0 & 0xFFFF,
+                            width: CheatWidth::U16,
+                        },
+                        0x03 => DcCodeBreakerOp::Dec {
+                            addr: target_addr & !1,
+                            delta: w0 & 0xFFFF,
+                            width: CheatWidth::U16,
+                        },
+                        other => {
+                            return Err(CheatDecodeError::UnsupportedFormat(format!(
+                                "unsupported Dreamcast CodeBreaker 03 sub-opcode 0x{other:02X}"
+                            )));
+                        }
+                    };
+                    let action_idx = ops.len();
+                    ops.push(op);
+                    for c_idx in pending_conds.drain(..) {
+                        if let DcCodeBreakerOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x04 => {
+                    if idx >= pairs.len() {
+                        return Err(CheatDecodeError::InvalidSyntax(String::from(
+                            "incomplete Dreamcast CodeBreaker 04 slide (missing CCCCSSSS DDDDDDDD line)",
+                        )));
+                    }
+                    let (param0, param1) = pairs[idx];
+                    idx += 1;
+                    let count = (param0 >> 16) & 0xFFFF;
+                    if count == 0 || count > DC_MAX_SLIDE_COUNT {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "Dreamcast CodeBreaker 04 slide count {count} out of range 1..={DC_MAX_SLIDE_COUNT}"
+                        )));
+                    }
+                    let addr_step_bytes = (param0 & 0xFFFF).wrapping_mul(4);
+                    let action_idx = ops.len();
+                    ops.push(DcCodeBreakerOp::SlideWrite {
+                        addr: addr & !3,
+                        count,
+                        addr_step_bytes,
+                        value: w1,
+                        value_step: param1,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let DcCodeBreakerOp::Conditional { skip_to_op, .. } = &mut ops[c_idx] {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x05 | 0x0C => {
+                    let cond_idx = ops.len();
+                    ops.push(DcCodeBreakerOp::Conditional {
+                        addr: addr & !3,
+                        width: CheatWidth::U32,
+                        op: DcCodeBreakerCondOp::Equal,
+                        expected: w1,
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0x06 => {
+                    let cond_idx = ops.len();
+                    ops.push(DcCodeBreakerOp::Conditional {
+                        addr: addr & !3,
+                        width: CheatWidth::U32,
+                        op: DcCodeBreakerCondOp::NotEqual,
+                        expected: w1,
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0x0D => {
+                    let cmp_mode = (w1 >> 16) & 0xFFFF;
+                    let op = match cmp_mode {
+                        0 => DcCodeBreakerCondOp::Equal,
+                        1 => DcCodeBreakerCondOp::NotEqual,
+                        2 => DcCodeBreakerCondOp::LessThan,
+                        3 => DcCodeBreakerCondOp::GreaterThan,
+                        other => {
+                            return Err(CheatDecodeError::UnsupportedFormat(format!(
+                                "unsupported Dreamcast CodeBreaker 0D condition mode 0x{other:04X}"
+                            )));
+                        }
+                    };
+                    let cond_idx = ops.len();
+                    ops.push(DcCodeBreakerOp::Conditional {
+                        addr: addr & !1,
+                        width: CheatWidth::U16,
+                        op,
+                        expected: w1 & 0xFFFF,
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0x0E => {
+                    let cond_idx = ops.len();
+                    ops.push(DcCodeBreakerOp::Conditional {
+                        addr: addr & !1,
+                        width: CheatWidth::U16,
+                        op: DcCodeBreakerCondOp::NotEqual,
+                        expected: w1 & 0xFFFF,
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                other => {
+                    return Err(CheatDecodeError::UnsupportedFormat(format!(
+                        "unsupported Dreamcast CodeBreaker opcode 0x{other:02X} in '{w0:08X} {w1:08X}'"
+                    )));
+                }
+            }
+        }
+
+        if !pending_conds.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "Dreamcast CodeBreaker conditional code has no following write operation",
+            )));
+        }
+        if ops.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "Dreamcast CodeBreaker script produced no write operations",
+            )));
+        }
+
+        Ok(DcCodeBreakerProgram { ops })
+    }
+
+    /// Parses a Dreamcast CodeBreaker script into static [`CheatKind::RamWrite`] entries when
+    /// lossless.
+    pub fn decode_script(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        let program = Self::parse_program(code)?;
+        program.to_static_ram_writes().ok_or_else(|| {
+            CheatDecodeError::UnsupportedFormat(String::from(
+                "Dreamcast CodeBreaker script requires dynamic evaluation; use DcCodeBreakerDecoder::parse_program or CheatEngine::parse_and_add",
+            ))
+        })
+    }
+}
+
+impl CheatCodeDecoder for DcCodeBreakerDecoder {
+    fn format_name(&self) -> &'static str {
+        "Dreamcast CodeBreaker/AR"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let writes = Self::decode_script(code)?;
+        match writes.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(CheatDecodeError::InvalidSyntax(String::from(
+                "Dreamcast CodeBreaker script produced no RAM write operations",
+            ))),
+            many => Err(CheatDecodeError::InvalidSyntax(format!(
+                "Dreamcast CodeBreaker script produced {} writes; use DcCodeBreakerDecoder::decode_script",
+                many.len()
+            ))),
+        }
+    }
+}
+
 /// Canonical 32-character Sega Mega Drive / Genesis Game Genie alphabet (`0..=31`, 5 bits/char).
 ///
 /// Omits `I`, `O`, `Q`, and `U` to prevent visual ambiguity.
@@ -3642,6 +4240,9 @@ pub struct CheatEngine {
     /// Compiled dynamic N64 GameShark programs (big-endian 16-bit `81`/`A1`, `D0..D3` conditionals,
     /// `50` repeaters) keyed by [`CheatEntry::id`], evaluated once per frame in Big-Endian.
     n64_programs: Vec<(u32, N64GameSharkProgram)>,
+    /// Compiled dynamic Dreamcast CodeBreaker programs (`03` inc/dec, `04` slide, `05`/`06`/`0C`/
+    /// `0D`/`0E` conditionals) keyed by [`CheatEntry::id`], evaluated once per frame in Little-Endian.
+    dc_programs: Vec<(u32, DcCodeBreakerProgram)>,
 }
 
 impl CheatEngine {
@@ -3652,6 +4253,7 @@ impl CheatEngine {
             cwcheat_programs: Vec::new(),
             psx_programs: Vec::new(),
             n64_programs: Vec::new(),
+            dc_programs: Vec::new(),
         }
     }
 
@@ -3666,11 +4268,12 @@ impl CheatEngine {
     }
 
     /// Replaces the entire cheat table (e.g. from Web UI or CLI config), re-compiling any
-    /// dynamic CWCheat, PS1 GameShark, or N64 GameShark entries preserved inside the table.
+    /// dynamic CWCheat, PS1 GameShark, N64 GameShark, or Dreamcast CodeBreaker entries.
     pub fn replace_table(&mut self, table: CheatTable) {
         self.cwcheat_programs.clear();
         self.psx_programs.clear();
         self.n64_programs.clear();
+        self.dc_programs.clear();
         for entry in table.entries() {
             match entry.kind {
                 CheatKind::RamWrite {
@@ -3712,6 +4315,14 @@ impl CheatEngine {
                     } else if let Ok(program) = N64GameSharkDecoder::parse_program(&entry.raw_code)
                     {
                         self.n64_programs.push((entry.id, program));
+                    }
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_DC_CB_REGION_ID,
+                    ..
+                } => {
+                    if let Ok(program) = DcCodeBreakerDecoder::parse_program(&entry.raw_code) {
+                        self.dc_programs.push((entry.id, program));
                     }
                 }
                 _ => {}
@@ -3953,6 +4564,47 @@ impl CheatEngine {
             self.n64_programs.push((id, program));
             return Ok(id);
         }
+        if system == SystemId::Dc && !trimmed.contains(':') {
+            let program = DcCodeBreakerDecoder::parse_program(trimmed)?;
+            let label = name.into();
+            if let Some(kinds) = program.to_static_ram_writes() {
+                if kinds.is_empty() {
+                    return Err(CheatDecodeError::InvalidSyntax(String::from(
+                        "Dreamcast CodeBreaker script produced no RAM write operations",
+                    )));
+                }
+                let mut first_id = 0u32;
+                for (i, kind) in kinds.into_iter().enumerate() {
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label.clone(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind,
+                    });
+                    if i == 0 {
+                        first_id = id;
+                    }
+                }
+                return Ok(first_id);
+            }
+            let primary_addr = program.primary_addr();
+            let id = self.table.add(CheatEntry {
+                id: 0,
+                name: label,
+                raw_code: trimmed.to_string(),
+                enabled: true,
+                kind: CheatKind::RamWrite {
+                    region_id: DYNAMIC_DC_CB_REGION_ID,
+                    addr: primary_addr,
+                    value: 0,
+                    width: CheatWidth::U32,
+                    compare: None,
+                },
+            });
+            self.dc_programs.push((id, program));
+            return Ok(id);
+        }
         if system == SystemId::Md {
             if MdParDecoder::looks_like_md_par(trimmed) {
                 let kinds = MdParDecoder::decode_entries(trimmed)?;
@@ -4088,6 +4740,7 @@ impl CheatEngine {
             }
             SystemId::Psx => PsxGameSharkDecoder.decode(trimmed),
             SystemId::N64 => N64GameSharkDecoder.decode(trimmed),
+            SystemId::Dc => DcCodeBreakerDecoder.decode(trimmed),
             SystemId::Pce => {
                 if !trimmed.contains('-')
                     && stripped.len() == 8
@@ -4171,6 +4824,14 @@ impl CheatEngine {
                 if region_id == DYNAMIC_N64_GS_REGION_ID {
                     if let Some((_, prog)) =
                         self.n64_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(target, &mut read, &mut write);
+                    }
+                    continue;
+                }
+                if region_id == DYNAMIC_DC_CB_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.dc_programs.iter().find(|(id, _)| *id == entry.id)
                     {
                         applied += prog.apply(target, &mut read, &mut write);
                     }
@@ -4288,6 +4949,30 @@ impl CheatEngine {
                     }
                     continue;
                 }
+                if region_id == DYNAMIC_DC_CB_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.dc_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(
+                            inspector,
+                            |insp, reg, a, w| {
+                                let n = w.byte_len();
+                                let mut buf = [0u8; 4];
+                                if insp.read_memory(reg, a, &mut buf[..n]) == n {
+                                    Some(u32::from_le_bytes(buf))
+                                } else {
+                                    None
+                                }
+                            },
+                            |insp, reg, a, val, w| {
+                                let n = w.byte_len();
+                                let bytes = val.to_le_bytes();
+                                let _ = insp.write_memory(reg, a, &bytes[..n]);
+                            },
+                        );
+                    }
+                    continue;
+                }
                 let n = width.byte_len();
                 if let Some(expected) = compare {
                     let mut cur = [0u8; 4];
@@ -4351,6 +5036,15 @@ impl CheatEngine {
                     ..
                 } => {
                     hasher.update(&[5]);
+                    let raw = entry.raw_code.as_bytes();
+                    hasher.update(&(raw.len() as u32).to_le_bytes());
+                    hasher.update(raw);
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_DC_CB_REGION_ID,
+                    ..
+                } => {
+                    hasher.update(&[6]);
                     let raw = entry.raw_code.as_bytes();
                     hasher.update(&(raw.len() as u32).to_le_bytes());
                     hasher.update(raw);
@@ -7280,5 +7974,133 @@ mod tests {
         assert_eq!(&insp3.0[0x20..0x24], &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(&insp3.0[0x30..0x32], &[0x12, 0x34]);
         assert_eq!(&insp3.0[0x32..0x34], &[0xCA, 0xFE]);
+    }
+
+    #[test]
+    fn dc_codebreaker_decode_execute_and_cheat_engine_wiring() {
+        // 00 (8-bit), 01 (16-bit LE), 02 (32-bit LE) writes with 0C/8C/00 Main RAM masking
+        assert_eq!(
+            DcCodeBreakerDecoder.decode("00012345 00000099").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0001_2345,
+                value: 0x99,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            DcCodeBreakerDecoder.decode("01012347 00001234").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0001_2346,
+                value: 0x1234,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            DcCodeBreakerDecoder.decode("0201234B DEADBEEF").unwrap(),
+            CheatKind::RamWrite {
+                region_id: 0,
+                addr: 0x0001_2348,
+                value: 0xDEAD_BEEF,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+
+        // 04 slide/repeater + 05/06/0C 32-bit conditionals + 0D/0E 16-bit conditionals + 03 inc/dec
+        let prog = DcCodeBreakerDecoder::parse_program(
+            "04000040 10000001\n\
+             00030001 00000010\n\
+             05000040 10000001\n\
+             02000060 CAFEBABE\n\
+             06000040 10000001\n\
+             02000064 11111111\n\
+             0D000060 0000BABE\n\
+             01000070 000003E7\n\
+             0E000070 00001234\n\
+             00000072 0000005A\n\
+             03000005 8C000072\n\
+             03030007 0C000070",
+        )
+        .unwrap();
+
+        let mut ram = vec![0u8; 0x100];
+        let writes = prog.apply_to_ram(&mut ram);
+        assert_eq!(writes, 8);
+        assert_eq!(u32::from_le_bytes(ram[0x40..0x44].try_into().unwrap()), 0x1000_0001);
+        assert_eq!(u32::from_le_bytes(ram[0x44..0x48].try_into().unwrap()), 0x1000_0011);
+        assert_eq!(u32::from_le_bytes(ram[0x48..0x4C].try_into().unwrap()), 0x1000_0021);
+        assert_eq!(u32::from_le_bytes(ram[0x60..0x64].try_into().unwrap()), 0xCAFE_BABE);
+        assert_eq!(u32::from_le_bytes(ram[0x64..0x68].try_into().unwrap()), 0);
+        // 0x70 written 0x03E7 then decremented by 7 -> 0x03E0 (LE)
+        assert_eq!(u16::from_le_bytes(ram[0x70..0x72].try_into().unwrap()), 0x03E0);
+        // 0x72 written 0x5A then incremented by 5 -> 0x5F
+        assert_eq!(ram[0x72], 0x5F);
+
+        // CheatEngine wiring + replace_table + apply_frame_to_inspector + Raw fallback
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::Dc, "Lives8", "00000010 00000009")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Dc, "Score32", "02000020 12345678")
+            .unwrap();
+        engine
+            .parse_and_add(
+                SystemId::Dc,
+                "CondNe16",
+                "0E000020 00000000\n01000024 0000BEEF",
+            )
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Dc, "RawLe", "000030:16:CAFE")
+            .unwrap();
+        let hash1 = engine.active_table_hash();
+        assert_ne!(hash1, [0u8; 32]);
+
+        struct MockDcInspector(Vec<u8>);
+        impl DebugInspector for MockDcInspector {
+            fn cpu_count(&self) -> u8 { 2 }
+            fn read_registers(&self, _: u8) -> Vec<wasmulator_core_api::RegisterEntry> { Vec::new() }
+            fn write_register(&mut self, _: u8, _: &str, _: u32) -> bool { false }
+            fn disassemble(&self, _: u8, _: u32, _: usize) -> Vec<wasmulator_core_api::DisasmLine> { Vec::new() }
+            fn memory_regions(&self) -> &'static [wasmulator_core_api::MemoryRegionDesc] { &[] }
+            fn read_memory(&self, _: u8, offset: u32, out: &mut [u8]) -> usize {
+                let s = (offset & DC_MAIN_RAM_MASK) as usize;
+                let n = out.len().min(self.0.len().saturating_sub(s));
+                out[..n].copy_from_slice(&self.0[s..s + n]);
+                n
+            }
+            fn write_memory(&mut self, _: u8, offset: u32, data: &[u8]) -> usize {
+                let s = (offset & DC_MAIN_RAM_MASK) as usize;
+                let n = data.len().min(self.0.len().saturating_sub(s));
+                self.0[s..s + n].copy_from_slice(&data[..n]);
+                n
+            }
+            fn inspect_video_state(&self) -> wasmulator_core_api::VideoDebugSnapshot {
+                wasmulator_core_api::VideoDebugSnapshot::default()
+            }
+            fn set_breakpoint(&mut self, _: u8, _: u32, _: wasmulator_core_api::BreakpointKind) -> u32 { 0 }
+            fn clear_breakpoint(&mut self, _: u32) {}
+        }
+
+        let mut engine2 = CheatEngine::new();
+        engine2.replace_table(engine.table().clone());
+        assert_eq!(engine2.active_table_hash(), hash1);
+
+        let mut insp = MockDcInspector(vec![0u8; 0x100]);
+        assert_eq!(engine2.apply_frame_to_inspector(&mut insp), 4);
+        assert_eq!(insp.0[0x10], 0x09);
+        assert_eq!(&insp.0[0x20..0x24], &0x1234_5678u32.to_le_bytes());
+        assert_eq!(&insp.0[0x24..0x26], &0xBEEFu16.to_le_bytes());
+        assert_eq!(&insp.0[0x30..0x32], &0xCAFEu16.to_le_bytes());
+
+        // Invalid syntax / unsupported opcodes rejected cleanly.
+        assert!(DcCodeBreakerDecoder::parse_program("FF000010 00000001").is_err());
+        assert!(DcCodeBreakerDecoder::parse_program("04000010 00000001").is_err());
+        assert!(DcCodeBreakerDecoder::parse_program("05000010 00000001").is_err());
     }
 }
