@@ -33,6 +33,7 @@ members = [
     "crates/chips/jis-font",
     "crates/chips/snes-coproc",
     "crates/chips/psp-ge",
+    "crates/chips/n64-rcp",
     "crates/systems/sys-nes",
     "crates/systems/sys-msx",
     "crates/systems/sys-snes",
@@ -100,6 +101,7 @@ wasmulator-fdc-disk = { path = "crates/chips/fdc-disk" }
 wasmulator-jis-font = { path = "crates/chips/jis-font" }
 wasmulator-snes-coproc = { path = "crates/chips/snes-coproc" }
 wasmulator-psp-ge = { path = "crates/chips/psp-ge" }
+wasmulator-n64-rcp = { path = "crates/chips/n64-rcp" }
 
 # Internal system engines
 wasmulator-nes = { path = "crates/systems/sys-nes" }
