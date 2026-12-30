@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: MIT
-// <wmul-bridge-panel> Web Component: Optional Local Native Bridge pairing UI,
+// <wmul-server-panel> Web Component: Optional Local Native Server pairing UI,
 // connection status, adaptive video transport override (Auto vs Force Lossless Raw),
 // and 0-copy jailed --roms-dir library browser.
 
-import type { BridgeLibraryEntry, BridgeVideoMode } from "../../bridge/core-instance.js";
-import { DEFAULT_BRIDGE_HOST_PORT } from "../../bridge/local-bridge-core.js";
+import type { ServerLibraryEntry, ServerVideoMode } from "../../server/core-instance.js";
+import { DEFAULT_SERVER_HOST_PORT } from "../../server/local-server-core.js";
 import {
-  formatBridgeGpuBackend,
-  formatBridgeJitBackend,
-  type BridgeAuthOkPayload,
-} from "../../bridge/protocol.js";
+  formatServerGpuBackend,
+  formatServerJitBackend,
+  type ServerAuthOkPayload,
+} from "../../server/protocol.js";
 
-export interface BridgePanelState {
+export interface ServerPanelState {
   connected: boolean;
   connecting: boolean;
   hostPort: string;
   token: string;
-  videoMode: BridgeVideoMode;
-  auth: BridgeAuthOkPayload | null;
-  library: readonly BridgeLibraryEntry[];
+  videoMode: ServerVideoMode;
+  auth: ServerAuthOkPayload | null;
+  library: readonly ServerLibraryEntry[];
   libraryLoading: boolean;
   libraryError: string | null;
   lastError: string | null;
@@ -45,11 +45,11 @@ function formatByteSize(bytes: number): string {
   return `${bytes} B`;
 }
 
-export class WmulBridgePanelElement extends HTMLElement {
-  private state: BridgePanelState = {
+export class WmulServerPanel extends HTMLElement {
+  private state: ServerPanelState = {
     connected: false,
     connecting: false,
-    hostPort: DEFAULT_BRIDGE_HOST_PORT,
+    hostPort: DEFAULT_SERVER_HOST_PORT,
     token: "",
     videoMode: "auto",
     auth: null,
@@ -68,7 +68,7 @@ export class WmulBridgePanelElement extends HTMLElement {
     }
   }
 
-  update(patch: Partial<BridgePanelState>): void {
+  update(patch: Partial<ServerPanelState>): void {
     this.state = {
       ...this.state,
       ...patch,
@@ -90,64 +90,64 @@ export class WmulBridgePanelElement extends HTMLElement {
     this.innerHTML = `
       <section class="wmul-panel">
         <div class="wmul-panel-head">
-          <h3 class="wmul-panel-title">Local Native Bridge</h3>
-          <span class="wmul-status-pill" data-el="bridge-status-pill">Pure WASM</span>
+          <h3 class="wmul-panel-title">Local Native Server</h3>
+          <span class="wmul-status-pill" data-el="server-status-pill">Pure WASM</span>
         </div>
 
         <p class="wmul-hint">
-          Run standalone in pure in-browser WASM, or pair with <code>wasmulator bridge</code> /
-          <code>npx @wasmulator/bridge</code> for native 64-bit host <code>wgpu</code> &amp; Cranelift JIT.
+          Run standalone in pure in-browser WASM, or pair with <code>wasmulator serve</code> /
+          <code>npx @wasmulator/server</code> for native 64-bit host <code>wgpu</code> &amp; Cranelift JIT.
         </p>
 
-        <div class="wmul-notice-banner" data-el="bridge-error-banner" hidden></div>
+        <div class="wmul-notice-banner" data-el="server-error-banner" hidden></div>
 
-        <div class="wmul-port-card" data-el="bridge-connect-card">
-          <h4>Bridge Pairing (<code>BridgeProtocol v1</code>)</h4>
+        <div class="wmul-port-card" data-el="server-connect-card">
+          <h4>Server Pairing (<code>LocalServerProtocol v1</code>)</h4>
           <div class="wmul-field">
-            <label for="wmul-bridge-host">Host:Port (Loopback Default)</label>
+            <label for="wmul-server-host">Host:Port (Loopback Default)</label>
             <input
-              id="wmul-bridge-host"
+              id="wmul-server-host"
               type="text"
               class="wmul-input"
-              data-el="bridge-host"
+              data-el="server-host"
               placeholder="127.0.0.1:17890"
               autocomplete="off"
               spellcheck="false"
             />
           </div>
           <div class="wmul-field">
-            <label for="wmul-bridge-token">One-Time Pairing Token</label>
+            <label for="wmul-server-token">One-Time Pairing Token</label>
             <input
-              id="wmul-bridge-token"
+              id="wmul-server-token"
               type="password"
               class="wmul-input"
-              data-el="bridge-token"
-              placeholder="Paste token or open #bridge=127.0.0.1:17890&amp;token=..."
+              data-el="server-token"
+              placeholder="Paste token or open #server=127.0.0.1:17890&amp;token=..."
               autocomplete="off"
               spellcheck="false"
             />
           </div>
           <div class="wmul-row">
-            <button type="button" class="wmul-btn wmul-btn--accent" data-el="bridge-connect-btn">Connect</button>
-            <button type="button" class="wmul-btn wmul-btn--danger" data-el="bridge-disconnect-btn" hidden>Disconnect</button>
+            <button type="button" class="wmul-btn wmul-btn--accent" data-el="server-connect-btn">Connect</button>
+            <button type="button" class="wmul-btn wmul-btn--danger" data-el="server-disconnect-btn" hidden>Disconnect</button>
           </div>
           <p class="wmul-hint wmul-mt">
-            URL pairing fragments (<code>#bridge=...&amp;token=...</code>) connect strictly to loopback and are stripped immediately from browser history.
+            URL pairing fragments (<code>#server=...&amp;token=...</code>) connect strictly to loopback and are stripped immediately from browser history.
           </p>
         </div>
 
-        <div class="wmul-info-card wmul-mt" data-el="bridge-session-card" hidden>
-          <div class="wmul-hud-row"><span>Host Runtime</span><strong data-el="bridge-host-kind">—</strong></div>
-          <div class="wmul-hud-row"><span>Host GPU</span><strong data-el="bridge-gpu">—</strong></div>
-          <div class="wmul-hud-row"><span>CPU JIT</span><strong data-el="bridge-jit">—</strong></div>
-          <div class="wmul-hud-row"><span>Rewind Cap</span><strong data-el="bridge-rewind-cap">—</strong></div>
+        <div class="wmul-info-card wmul-mt" data-el="server-session-card" hidden>
+          <div class="wmul-hud-row"><span>Host Runtime</span><strong data-el="server-host-kind">—</strong></div>
+          <div class="wmul-hud-row"><span>Host GPU</span><strong data-el="server-gpu">—</strong></div>
+          <div class="wmul-hud-row"><span>CPU JIT</span><strong data-el="server-jit">—</strong></div>
+          <div class="wmul-hud-row"><span>Rewind Cap</span><strong data-el="server-rewind-cap">—</strong></div>
         </div>
 
         <hr class="wmul-sep" />
 
         <div class="wmul-field">
-          <label for="wmul-bridge-video-mode">Video Transport Mode</label>
-          <select id="wmul-bridge-video-mode" class="wmul-select" data-el="bridge-video-mode">
+          <label for="wmul-server-video-mode">Video Transport Mode</label>
+          <select id="wmul-server-video-mode" class="wmul-select" data-el="server-video-mode">
             <option value="auto">Auto (Raw/LZ4 ≤640×480, WebCodecs HD)</option>
             <option value="force-lossless">Force Lossless Raw (Pixel-Exact)</option>
           </select>
@@ -157,23 +157,23 @@ export class WmulBridgePanelElement extends HTMLElement {
         <hr class="wmul-sep" />
 
         <div class="wmul-panel-head">
-          <h4>Native Bridge Library (0-Copy)</h4>
-          <button type="button" class="wmul-btn" data-el="bridge-refresh-lib">Refresh</button>
+          <h4>Local Server Library (0-Copy)</h4>
+          <button type="button" class="wmul-btn" data-el="server-refresh-lib">Refresh</button>
         </div>
-        <p class="wmul-hint" data-el="bridge-lib-hint">
-          Connect to a bridge launched with <code>--roms-dir</code> to browse and boot 0-copy local files, or drag-and-drop any file directly into the tab.
+        <p class="wmul-hint" data-el="server-lib-hint">
+          Connect to a server launched with <code>--roms-dir</code> to browse and boot 0-copy local files, or drag-and-drop any file directly into the tab.
         </p>
-        <div class="wmul-bridge-lib-list" data-el="bridge-lib-list"></div>
+        <div class="wmul-server-lib-list" data-el="server-lib-list"></div>
       </section>
     `;
 
-    const hostInput = this.querySelector<HTMLInputElement>('[data-el="bridge-host"]');
-    const tokenInput = this.querySelector<HTMLInputElement>('[data-el="bridge-token"]');
-    const connectBtn = this.querySelector<HTMLButtonElement>('[data-el="bridge-connect-btn"]');
-    const disconnectBtn = this.querySelector<HTMLButtonElement>('[data-el="bridge-disconnect-btn"]');
-    const videoModeSel = this.querySelector<HTMLSelectElement>('[data-el="bridge-video-mode"]');
-    const refreshBtn = this.querySelector<HTMLButtonElement>('[data-el="bridge-refresh-lib"]');
-    const libList = this.querySelector<HTMLElement>('[data-el="bridge-lib-list"]');
+    const hostInput = this.querySelector<HTMLInputElement>('[data-el="server-host"]');
+    const tokenInput = this.querySelector<HTMLInputElement>('[data-el="server-token"]');
+    const connectBtn = this.querySelector<HTMLButtonElement>('[data-el="server-connect-btn"]');
+    const disconnectBtn = this.querySelector<HTMLButtonElement>('[data-el="server-disconnect-btn"]');
+    const videoModeSel = this.querySelector<HTMLSelectElement>('[data-el="server-video-mode"]');
+    const refreshBtn = this.querySelector<HTMLButtonElement>('[data-el="server-refresh-lib"]');
+    const libList = this.querySelector<HTMLElement>('[data-el="server-lib-list"]');
 
     hostInput?.addEventListener("input", () => {
       this.state.hostPort = hostInput.value;
@@ -183,11 +183,11 @@ export class WmulBridgePanelElement extends HTMLElement {
     });
 
     const submitConnect = (): void => {
-      const hostPort = (hostInput?.value ?? this.state.hostPort).trim() || DEFAULT_BRIDGE_HOST_PORT;
+      const hostPort = (hostInput?.value ?? this.state.hostPort).trim() || DEFAULT_SERVER_HOST_PORT;
       const token = (tokenInput?.value ?? this.state.token).trim();
       this.state.hostPort = hostPort;
       this.state.token = token;
-      this.emit("wmul:bridge-connect", { hostPort, token, manualEntry: true });
+      this.emit("wmul:server-connect", { hostPort, token, manualEntry: true });
     };
 
     connectBtn?.addEventListener("click", submitConnect);
@@ -199,19 +199,19 @@ export class WmulBridgePanelElement extends HTMLElement {
     });
 
     disconnectBtn?.addEventListener("click", () => {
-      this.emit("wmul:bridge-disconnect");
+      this.emit("wmul:server-disconnect");
     });
 
     videoModeSel?.addEventListener("change", () => {
       const mode = (videoModeSel.value === "force-lossless"
         ? "force-lossless"
-        : "auto") as BridgeVideoMode;
+        : "auto") as ServerVideoMode;
       this.state.videoMode = mode;
-      this.emit("wmul:bridge-video-mode", { mode });
+      this.emit("wmul:server-video-mode", { mode });
     });
 
     refreshBtn?.addEventListener("click", () => {
-      this.emit("wmul:bridge-refresh-library");
+      this.emit("wmul:server-refresh-library");
     });
 
     libList?.addEventListener("click", (ev) => {
@@ -220,7 +220,7 @@ export class WmulBridgePanelElement extends HTMLElement {
       const relPath = btn.dataset.bootPath;
       const systemSlug = btn.dataset.bootSystem || "";
       if (relPath) {
-        this.emit("wmul:bridge-boot-library", { relPath, systemSlug });
+        this.emit("wmul:server-boot-library", { relPath, systemSlug });
       }
     });
 
@@ -228,10 +228,10 @@ export class WmulBridgePanelElement extends HTMLElement {
   }
 
   private sync(): void {
-    const pill = this.querySelector<HTMLElement>('[data-el="bridge-status-pill"]');
+    const pill = this.querySelector<HTMLElement>('[data-el="server-status-pill"]');
     if (pill) {
       if (this.state.connected) {
-        pill.textContent = "Native Bridge";
+        pill.textContent = "Local Server";
         pill.className = "wmul-status-pill wmul-status-pill--loaded";
       } else if (this.state.connecting) {
         pill.textContent = "Connecting...";
@@ -242,37 +242,37 @@ export class WmulBridgePanelElement extends HTMLElement {
       }
     }
 
-    const errBanner = this.querySelector<HTMLElement>('[data-el="bridge-error-banner"]');
+    const errBanner = this.querySelector<HTMLElement>('[data-el="server-error-banner"]');
     if (errBanner) {
       errBanner.hidden = !this.state.lastError;
       errBanner.textContent = this.state.lastError ?? "";
     }
 
-    const hostInput = this.querySelector<HTMLInputElement>('[data-el="bridge-host"]');
+    const hostInput = this.querySelector<HTMLInputElement>('[data-el="server-host"]');
     if (hostInput && document.activeElement !== hostInput) {
       hostInput.value = this.state.hostPort;
     }
     if (hostInput) hostInput.disabled = this.state.connected || this.state.connecting;
 
-    const tokenInput = this.querySelector<HTMLInputElement>('[data-el="bridge-token"]');
+    const tokenInput = this.querySelector<HTMLInputElement>('[data-el="server-token"]');
     if (tokenInput && document.activeElement !== tokenInput) {
       tokenInput.value = this.state.token;
     }
     if (tokenInput) tokenInput.disabled = this.state.connected || this.state.connecting;
 
-    const connectBtn = this.querySelector<HTMLButtonElement>('[data-el="bridge-connect-btn"]');
+    const connectBtn = this.querySelector<HTMLButtonElement>('[data-el="server-connect-btn"]');
     if (connectBtn) {
       connectBtn.hidden = this.state.connected;
       connectBtn.disabled = this.state.connecting;
       connectBtn.textContent = this.state.connecting ? "Connecting..." : "Connect";
     }
 
-    const disconnectBtn = this.querySelector<HTMLButtonElement>('[data-el="bridge-disconnect-btn"]');
+    const disconnectBtn = this.querySelector<HTMLButtonElement>('[data-el="server-disconnect-btn"]');
     if (disconnectBtn) {
       disconnectBtn.hidden = !this.state.connected;
     }
 
-    const sessionCard = this.querySelector<HTMLElement>('[data-el="bridge-session-card"]');
+    const sessionCard = this.querySelector<HTMLElement>('[data-el="server-session-card"]');
     if (sessionCard) {
       sessionCard.hidden = !this.state.connected || !this.state.auth;
       if (this.state.auth) {
@@ -281,34 +281,36 @@ export class WmulBridgePanelElement extends HTMLElement {
           if (el) el.textContent = text;
         };
         setEl(
-          "bridge-host-kind",
-          this.state.auth.hostKind === "napi-node" ? "@wasmulator/bridge (napi-rs)" : "wasmulator bridge (Rust)",
+          "server-host-kind",
+          this.state.auth.hostKind === "napi-node"
+            ? "@wasmulator/server (napi-rs)"
+            : "wasmulator serve (Rust)",
         );
-        setEl("bridge-gpu", formatBridgeGpuBackend(this.state.auth.gpuBackend));
-        setEl("bridge-jit", formatBridgeJitBackend(this.state.auth.jitBackend));
-        setEl("bridge-rewind-cap", `${this.state.auth.rewindCapMb} MiB`);
+        setEl("server-gpu", formatServerGpuBackend(this.state.auth.gpuBackend));
+        setEl("server-jit", formatServerJitBackend(this.state.auth.jitBackend));
+        setEl("server-rewind-cap", `${this.state.auth.rewindCapMb} MiB`);
       }
     }
 
-    const videoModeSel = this.querySelector<HTMLSelectElement>('[data-el="bridge-video-mode"]');
+    const videoModeSel = this.querySelector<HTMLSelectElement>('[data-el="server-video-mode"]');
     if (videoModeSel) {
       videoModeSel.value = this.state.videoMode;
       videoModeSel.disabled = !this.state.connected;
     }
 
-    const refreshBtn = this.querySelector<HTMLButtonElement>('[data-el="bridge-refresh-lib"]');
+    const refreshBtn = this.querySelector<HTMLButtonElement>('[data-el="server-refresh-lib"]');
     if (refreshBtn) {
       refreshBtn.disabled = !this.state.connected || this.state.libraryLoading;
       refreshBtn.textContent = this.state.libraryLoading ? "Loading..." : "Refresh";
     }
 
-    const libHint = this.querySelector<HTMLElement>('[data-el="bridge-lib-hint"]');
-    const libList = this.querySelector<HTMLElement>('[data-el="bridge-lib-list"]');
+    const libHint = this.querySelector<HTMLElement>('[data-el="server-lib-hint"]');
+    const libList = this.querySelector<HTMLElement>('[data-el="server-lib-list"]');
     if (libHint && libList) {
       if (!this.state.connected) {
         libHint.hidden = false;
         libHint.innerHTML =
-          "Connect to a bridge launched with <code>--roms-dir</code> to browse and boot 0-copy local files, or drag-and-drop any file directly into the tab.";
+          "Connect to a server launched with <code>--roms-dir</code> to browse and boot 0-copy local files, or drag-and-drop any file directly into the tab.";
         libList.innerHTML = "";
       } else if (this.state.libraryError) {
         libHint.hidden = false;
@@ -317,7 +319,7 @@ export class WmulBridgePanelElement extends HTMLElement {
       } else if (this.state.auth && !this.state.auth.hasLocalLibrary) {
         libHint.hidden = false;
         libHint.innerHTML =
-          "Bridge started without <code>--roms-dir</code>. Drag-and-drop ROMs/ISOs directly into the window (≤64 MiB inline, &gt;64 MiB streamed on demand).";
+          "Server started without <code>--roms-dir</code>. Drag-and-drop ROMs/ISOs directly into the window (≤64 MiB inline, &gt;64 MiB streamed on demand).";
         libList.innerHTML = "";
       } else if (this.state.library.length === 0) {
         libHint.hidden = false;
@@ -352,6 +354,6 @@ export class WmulBridgePanelElement extends HTMLElement {
   }
 }
 
-if (typeof customElements !== "undefined" && !customElements.get("wmul-bridge-panel")) {
-  customElements.define("wmul-bridge-panel", WmulBridgePanelElement);
+if (typeof customElements !== "undefined" && !customElements.get("wmul-server-panel")) {
+  customElements.define("wmul-server-panel", WmulServerPanel);
 }

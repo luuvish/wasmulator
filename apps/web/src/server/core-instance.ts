@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Unified main-thread CoreInstance abstraction shared cleanly by:
 // - WasmHybridCore (thin adapter over EmulatorWorkerClient preserving 100% pure-WASM behavior)
-// - LocalBridgeCore (localhost WebSocket client speaking BridgeProtocol v1).
+// - LocalServerCore (localhost WebSocket client speaking LocalServerProtocol v1).
 
 import type {
   CheatEntry,
@@ -9,11 +9,11 @@ import type {
   SystemSlug,
 } from "../abi/types.js";
 
-export type CoreRuntimeKind = "wasm" | "local-bridge";
+export type CoreRuntimeKind = "wasm" | "local-server";
 
-export type BridgeVideoMode = "auto" | "force-lossless";
+export type ServerVideoMode = "auto" | "force-lossless";
 
-export interface BridgeLibraryEntry {
+export interface ServerLibraryEntry {
   readonly relPath: string;
   readonly name: string;
   readonly sizeBytes: number;
@@ -25,7 +25,7 @@ export interface BridgeLibraryEntry {
  * Minimal virtual File/Blob contract accepted by Dual Media drag-and-drop mounting so both
  * browser `File` objects and virtual >64 MiB Node test blobs work identically.
  */
-export interface BridgeDragFileLike {
+export interface ServerDragFileLike {
   readonly name: string;
   readonly size: number;
   arrayBuffer(): Promise<ArrayBuffer>;
@@ -34,7 +34,7 @@ export interface BridgeDragFileLike {
 
 /**
  * Unified main-thread CoreInstance contract shared by `WasmHybridCore` (in-browser Web Worker)
- * and `LocalBridgeCore` (localhost `BridgeProtocol v1` WebSocket session).
+ * and `LocalServerCore` (localhost `LocalServerProtocol v1` WebSocket session).
  */
 export interface CoreInstance {
   readonly kind: CoreRuntimeKind;
@@ -50,7 +50,7 @@ export interface CoreInstance {
     inputPacked: Uint8Array,
   ): boolean;
   rewindStep(steps: number): boolean;
-  mountMediaFile(slotId: number, file: BridgeDragFileLike, writable?: boolean): void | Promise<void>;
+  mountMediaFile(slotId: number, file: ServerDragFileLike, writable?: boolean): void | Promise<void>;
   mountMediaBytes(
     slotId: number,
     name: string,
@@ -136,7 +136,7 @@ export class WasmHybridCore implements CoreInstance {
     return this.workerClient.rewindStep(steps);
   }
 
-  mountMediaFile(slotId: number, file: BridgeDragFileLike, writable?: boolean): void {
+  mountMediaFile(slotId: number, file: ServerDragFileLike, writable?: boolean): void {
     this.workerClient.mountMediaFile(slotId, file as File, writable);
   }
 

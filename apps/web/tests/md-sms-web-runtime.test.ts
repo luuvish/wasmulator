@@ -794,7 +794,7 @@ test("WasmHybridCore('sms') & sms-control.ts enforce exact WasmulatorSms WASM co
   );
 });
 
-test("All 4 Sega cheat decoders match Rust crates/runtime-common 100% identically (MD GG/PAR & SMS/GG GG/PAR)", () => {
+test("All 4 Sega cheat decoders match Rust crates/core/runtime 100% identically (MD GG/PAR & SMS/GG GG/PAR)", () => {
   // 1. MdGameGenieDecoder exact reference vectors locked with Rust (#102)
   const vectors: ReadonlyArray<readonly [string, number, number]> = [
     ["AAAA-AAAA", 0x000000, 0x0000],

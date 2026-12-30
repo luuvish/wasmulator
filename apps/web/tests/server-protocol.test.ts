@@ -11,29 +11,30 @@ import {
   unpackInputFrame,
 } from "../src/abi/input-frame.js";
 import {
-  BRIDGE_AUDIO_HEADER_BYTES,
-  BRIDGE_AUDIO_WATERMARK_BYTES,
-  BRIDGE_BLOCK_READ_REQ_BYTES,
-  BRIDGE_BLOCK_READ_RESP_HEADER_BYTES,
-  BRIDGE_ENVELOPE_HEADER_BYTES,
-  BRIDGE_FLAG_KEYFRAME,
-  BRIDGE_FRAME_META_BYTES,
-  BRIDGE_FRAME_META_FLAG_PERSISTENT_DIRTY,
-  BRIDGE_FRAME_META_FLAG_REWIND_ACTIVE,
-  BRIDGE_INPUT_PACKET_BYTES,
-  BRIDGE_PROTOCOL_VERSION,
-  BRIDGE_VIDEO_HEADER_BYTES,
-  BridgeAudioSampleFormat,
-  BridgeBlockReadStatus,
-  BridgeChannel,
-  BridgeGpuBackendCode,
-  BridgeJitMode,
-  BridgeMsgType,
-  BridgeVideoCodec,
+  DEFAULT_SERVER_PORT,
+  SERVER_AUDIO_HEADER_BYTES,
+  SERVER_AUDIO_WATERMARK_BYTES,
+  SERVER_BLOCK_READ_REQ_BYTES,
+  SERVER_BLOCK_READ_RESP_HEADER_BYTES,
+  SERVER_ENVELOPE_HEADER_BYTES,
+  SERVER_FLAG_KEYFRAME,
+  SERVER_FRAME_META_BYTES,
+  SERVER_FRAME_META_FLAG_PERSISTENT_DIRTY,
+  SERVER_FRAME_META_FLAG_REWIND_ACTIVE,
+  SERVER_INPUT_PACKET_BYTES,
+  SERVER_PROTOCOL_VERSION,
+  SERVER_VIDEO_HEADER_BYTES,
+  ServerAudioSampleFormat,
+  ServerBlockReadStatus,
+  ServerChannel,
+  ServerGpuBackendCode,
+  ServerJitMode,
+  ServerMsgType,
+  ServerVideoCodec,
   decodeAudioPacketToStereoFloat32,
   decodeBase64,
-  decodeBridgeMessage,
   decodeEnvelope,
+  decodeServerMessage,
   encodeAudioPacket,
   encodeAudioWatermark,
   encodeAuthOk,
@@ -47,24 +48,25 @@ import {
   encodeHello,
   encodeInputPacket,
   encodeVideoPacket,
-  formatBridgeGpuBackend,
-  formatBridgeJitBackend,
-  formatBridgeVideoTier,
-  type BridgeControlOp,
-  type DecodedBridgeMessage,
-} from "../src/bridge/protocol.js";
+  formatServerGpuBackend,
+  formatServerJitBackend,
+  formatServerVideoTier,
+  type DecodedServerMessage,
+  type ServerControlOp,
+} from "../src/server/protocol.js";
 
-function expectMsg<T extends BridgeMsgType>(
-  msg: DecodedBridgeMessage,
+function expectMsg<T extends ServerMsgType>(
+  msg: DecodedServerMessage,
   expected: T,
-): Extract<DecodedBridgeMessage, { type: T }> {
+): Extract<DecodedServerMessage, { type: T }> {
   assert.equal(msg.type, expected);
-  return msg as Extract<DecodedBridgeMessage, { type: T }>;
+  return msg as Extract<DecodedServerMessage, { type: T }>;
 }
 
-test("BridgeProtocol v1 Control JSON packets (Ch 0: Hello, AuthOk, Error, ControlReq, ControlResp) round-trip with exact envelope offsets", () => {
-  assert.equal(BRIDGE_PROTOCOL_VERSION, 1);
-  assert.equal(BRIDGE_ENVELOPE_HEADER_BYTES, 8);
+test("LocalServerProtocol v1 Control JSON packets (Ch 0: Hello, AuthOk, Error, ControlReq, ControlResp) round-trip with exact envelope offsets", () => {
+  assert.equal(SERVER_PROTOCOL_VERSION, 1);
+  assert.equal(DEFAULT_SERVER_PORT, 17890);
+  assert.equal(SERVER_ENVELOPE_HEADER_BYTES, 8);
 
   // 0x01 Hello
   const helloRaw = encodeHello({
@@ -77,9 +79,9 @@ test("BridgeProtocol v1 Control JSON packets (Ch 0: Hello, AuthOk, Error, Contro
   const helloDv = new DataView(helloRaw.buffer, helloRaw.byteOffset, 8);
   assert.equal(helloDv.getUint8(0), 0x01);
   assert.equal(helloDv.getUint8(1), 0x00);
-  assert.equal(helloDv.getUint16(2, true), BridgeChannel.Control);
+  assert.equal(helloDv.getUint16(2, true), ServerChannel.Control);
   assert.equal(helloDv.getUint32(4, true), helloRaw.byteLength - 8);
-  const helloDec = expectMsg(decodeBridgeMessage(helloRaw), BridgeMsgType.Hello);
+  const helloDec = expectMsg(decodeServerMessage(helloRaw), ServerMsgType.Hello);
   assert.deepEqual(helloDec.payload, {
     protocolVersion: 1,
     token: "pair-tok-128bit",
@@ -100,7 +102,7 @@ test("BridgeProtocol v1 Control JSON packets (Ch 0: Hello, AuthOk, Error, Contro
     hasLocalLibrary: true,
   });
   assert.equal(authRaw[0], 0x02);
-  const authDec = expectMsg(decodeBridgeMessage(authRaw), BridgeMsgType.AuthOk);
+  const authDec = expectMsg(decodeServerMessage(authRaw), ServerMsgType.AuthOk);
   assert.deepEqual(authDec.payload, {
     protocolVersion: 1,
     sessionToken: "sess-ephemeral-xyz",
@@ -115,11 +117,11 @@ test("BridgeProtocol v1 Control JSON packets (Ch 0: Hello, AuthOk, Error, Contro
   // 0x03 Error
   const errRaw = encodeError({ code: "AUTH_FAILED", message: "Invalid one-time token" });
   assert.equal(errRaw[0], 0x03);
-  const errDec = expectMsg(decodeBridgeMessage(errRaw), BridgeMsgType.Error);
+  const errDec = expectMsg(decodeServerMessage(errRaw), ServerMsgType.Error);
   assert.deepEqual(errDec.payload, { code: "AUTH_FAILED", message: "Invalid one-time token" });
 
   // 0x04 ControlReq across all 14 canonical operations
-  const ops: readonly BridgeControlOp[] = [
+  const ops: readonly ServerControlOp[] = [
     "list_library",
     "load_system",
     "reset",
@@ -138,7 +140,7 @@ test("BridgeProtocol v1 Control JSON packets (Ch 0: Hello, AuthOk, Error, Contro
   for (let i = 0; i < ops.length; i++) {
     const reqRaw = encodeControlReq({ reqId: i + 1, op: ops[i]!, params: { idx: i } });
     assert.equal(reqRaw[0], 0x04);
-    const reqDec = expectMsg(decodeBridgeMessage(reqRaw), BridgeMsgType.ControlReq);
+    const reqDec = expectMsg(decodeServerMessage(reqRaw), ServerMsgType.ControlReq);
     assert.equal(reqDec.payload.reqId, i + 1);
     assert.equal(reqDec.payload.op, ops[i]);
     assert.deepEqual(reqDec.payload.params, { idx: i });
@@ -146,19 +148,19 @@ test("BridgeProtocol v1 Control JSON packets (Ch 0: Hello, AuthOk, Error, Contro
 
   // 0x05 ControlResp (ok + error variants)
   const respOkRaw = encodeControlResp({ reqId: 7, ok: true, result: { pong: true } });
-  const respOkDec = expectMsg(decodeBridgeMessage(respOkRaw), BridgeMsgType.ControlResp);
+  const respOkDec = expectMsg(decodeServerMessage(respOkRaw), ServerMsgType.ControlResp);
   assert.equal(respOkDec.payload.reqId, 7);
   assert.equal(respOkDec.payload.ok, true);
   assert.deepEqual(respOkDec.payload.result, { pong: true });
 
   const respErrRaw = encodeControlResp({ reqId: 8, ok: false, error: "Path escapes jail" });
-  const respErrDec = expectMsg(decodeBridgeMessage(respErrRaw), BridgeMsgType.ControlResp);
+  const respErrDec = expectMsg(decodeServerMessage(respErrRaw), ServerMsgType.ControlResp);
   assert.equal(respErrDec.payload.ok, false);
   assert.equal(respErrDec.payload.error, "Path escapes jail");
 });
 
-test("BridgeProtocol v1 InputPacket (Ch 1, 0x10) enforces exact 140B LE wire layout", () => {
-  assert.equal(BRIDGE_INPUT_PACKET_BYTES, 140);
+test("LocalServerProtocol v1 InputPacket (Ch 1, 0x10) enforces exact 140B LE wire layout", () => {
+  assert.equal(SERVER_INPUT_PACKET_BYTES, 140);
   const frame = createEmptyInputFrame();
   frame.padButtons[0] = BUTTON_BITS.A | BUTTON_BITS.START;
   frame.padButtons[3] = BUTTON_BITS.R3 | BUTTON_BITS.MODE;
@@ -182,13 +184,13 @@ test("BridgeProtocol v1 InputPacket (Ch 1, 0x10) enforces exact 140B LE wire lay
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   assert.equal(dv.getUint8(0), 0x10);
   assert.equal(dv.getUint8(1), 0x00);
-  assert.equal(dv.getUint16(2, true), BridgeChannel.Input);
+  assert.equal(dv.getUint16(2, true), ServerChannel.Input);
   assert.equal(dv.getUint32(4, true), 140);
   // Payload offsets
   assert.equal(dv.getUint32(8 + 0, true), 0x11223344);
   assert.equal(dv.getBigUint64(8 + 4, true), clientTsUs);
 
-  const dec = expectMsg(decodeBridgeMessage(raw), BridgeMsgType.InputPacket);
+  const dec = expectMsg(decodeServerMessage(raw), ServerMsgType.InputPacket);
   assert.equal(dec.payload.inputSeq, 0x11223344);
   assert.equal(dec.payload.clientTsUs, clientTsUs);
   assert.equal(dec.payload.inputFrame.byteLength, 128);
@@ -205,13 +207,13 @@ test("BridgeProtocol v1 InputPacket (Ch 1, 0x10) enforces exact 140B LE wire lay
   );
 });
 
-test("BridgeProtocol v1 VideoPacket (Ch 2, 0x20) encodes exact 20B header, codecs 0..4, and keyframe flag", () => {
-  assert.equal(BRIDGE_VIDEO_HEADER_BYTES, 20);
+test("LocalServerProtocol v1 VideoPacket (Ch 2, 0x20) encodes exact 20B header, codecs 0..4, and keyframe flag", () => {
+  assert.equal(SERVER_VIDEO_HEADER_BYTES, 20);
   const payload = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1e]);
   const raw = encodeVideoPacket({
     frameSeq: 4200,
     displayId: 1,
-    codec: BridgeVideoCodec.H264AnnexB,
+    codec: ServerVideoCodec.H264AnnexB,
     width: 1920,
     height: 1080,
     tileSize: 32,
@@ -224,22 +226,22 @@ test("BridgeProtocol v1 VideoPacket (Ch 2, 0x20) encodes exact 20B header, codec
   assert.equal(raw.byteLength, 8 + 20 + payload.byteLength);
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   assert.equal(dv.getUint8(0), 0x20);
-  assert.equal(dv.getUint8(1), BRIDGE_FLAG_KEYFRAME);
-  assert.equal(dv.getUint16(2, true), BridgeChannel.Video);
+  assert.equal(dv.getUint8(1), SERVER_FLAG_KEYFRAME);
+  assert.equal(dv.getUint16(2, true), ServerChannel.Video);
   assert.equal(dv.getUint32(4, true), 20 + payload.byteLength);
   assert.equal(dv.getUint32(8 + 0, true), 4200);
   assert.equal(dv.getUint8(8 + 4), 1);
-  assert.equal(dv.getUint8(8 + 5), BridgeVideoCodec.H264AnnexB);
+  assert.equal(dv.getUint8(8 + 5), ServerVideoCodec.H264AnnexB);
   assert.equal(dv.getUint16(8 + 6, true), 1920);
   assert.equal(dv.getUint16(8 + 8, true), 1080);
   assert.equal(dv.getUint16(8 + 10, true), 32);
   assert.equal(dv.getUint32(8 + 12, true), 0);
   assert.equal(dv.getUint32(8 + 16, true), 1920 * 1080 * 4);
 
-  const dec = expectMsg(decodeBridgeMessage(raw), BridgeMsgType.VideoPacket);
+  const dec = expectMsg(decodeServerMessage(raw), ServerMsgType.VideoPacket);
   assert.equal(dec.payload.frameSeq, 4200);
   assert.equal(dec.payload.displayId, 1);
-  assert.equal(dec.payload.codec, BridgeVideoCodec.H264AnnexB);
+  assert.equal(dec.payload.codec, ServerVideoCodec.H264AnnexB);
   assert.equal(dec.payload.width, 1920);
   assert.equal(dec.payload.height, 1080);
   assert.equal(dec.payload.tileSize, 32);
@@ -247,9 +249,9 @@ test("BridgeProtocol v1 VideoPacket (Ch 2, 0x20) encodes exact 20B header, codec
   assert.deepEqual(Array.from(dec.payload.payload), Array.from(payload));
 });
 
-test("BridgeProtocol v1 AudioPacket (Ch 3, 0x30) & AudioWatermark (0x31) match exact offsets and PCM conversion", () => {
-  assert.equal(BRIDGE_AUDIO_HEADER_BYTES, 12);
-  assert.equal(BRIDGE_AUDIO_WATERMARK_BYTES, 8);
+test("LocalServerProtocol v1 AudioPacket (Ch 3, 0x30) & AudioWatermark (0x31) match exact offsets and PCM conversion", () => {
+  assert.equal(SERVER_AUDIO_HEADER_BYTES, 12);
+  assert.equal(SERVER_AUDIO_WATERMARK_BYTES, 8);
 
   // f32 LE stereo AudioPacket
   const f32Pcm = new Uint8Array(4 * 2 * 4); // 4 stereo frames
@@ -261,21 +263,21 @@ test("BridgeProtocol v1 AudioPacket (Ch 3, 0x30) & AudioWatermark (0x31) match e
     frameSeq: 77,
     sampleRate: 48000,
     channels: 2,
-    sampleFormat: BridgeAudioSampleFormat.F32Le,
+    sampleFormat: ServerAudioSampleFormat.F32Le,
     sampleFrames: 4,
     pcmBytes: f32Pcm,
   });
   const dv = new DataView(f32Raw.buffer, f32Raw.byteOffset, f32Raw.byteLength);
   assert.equal(dv.getUint8(0), 0x30);
-  assert.equal(dv.getUint16(2, true), BridgeChannel.Audio);
+  assert.equal(dv.getUint16(2, true), ServerChannel.Audio);
   assert.equal(dv.getUint32(4, true), 12 + 32);
   assert.equal(dv.getUint32(8 + 0, true), 77);
   assert.equal(dv.getUint32(8 + 4, true), 48000);
   assert.equal(dv.getUint8(8 + 8), 2);
-  assert.equal(dv.getUint8(8 + 9), BridgeAudioSampleFormat.F32Le);
+  assert.equal(dv.getUint8(8 + 9), ServerAudioSampleFormat.F32Le);
   assert.equal(dv.getUint16(8 + 10, true), 4);
 
-  const f32Dec = expectMsg(decodeBridgeMessage(f32Raw), BridgeMsgType.AudioPacket);
+  const f32Dec = expectMsg(decodeServerMessage(f32Raw), ServerMsgType.AudioPacket);
   const stereoF32 = decodeAudioPacketToStereoFloat32(f32Dec.payload);
   assert.equal(stereoF32.length, 8);
   for (let i = 0; i < expectedSamples.length; i++) {
@@ -291,11 +293,11 @@ test("BridgeProtocol v1 AudioPacket (Ch 3, 0x30) & AudioWatermark (0x31) match e
     frameSeq: 78,
     sampleRate: 48000,
     channels: 1,
-    sampleFormat: BridgeAudioSampleFormat.I16Le,
+    sampleFormat: ServerAudioSampleFormat.I16Le,
     sampleFrames: 2,
     pcmBytes: i16Pcm,
   });
-  const i16Dec = expectMsg(decodeBridgeMessage(i16Raw), BridgeMsgType.AudioPacket);
+  const i16Dec = expectMsg(decodeServerMessage(i16Raw), ServerMsgType.AudioPacket);
   const monoToStereo = decodeAudioPacketToStereoFloat32(i16Dec.payload);
   assert.deepEqual(Array.from(monoToStereo), [0.5, 0.5, -1.0, -1.0]);
 
@@ -304,18 +306,18 @@ test("BridgeProtocol v1 AudioPacket (Ch 3, 0x30) & AudioWatermark (0x31) match e
   assert.equal(wmRaw.byteLength, 16);
   const wmDv = new DataView(wmRaw.buffer, wmRaw.byteOffset, 16);
   assert.equal(wmDv.getUint8(0), 0x31);
-  assert.equal(wmDv.getUint16(2, true), BridgeChannel.Audio);
+  assert.equal(wmDv.getUint16(2, true), ServerChannel.Audio);
   assert.equal(wmDv.getUint32(4, true), 8);
   assert.equal(wmDv.getUint32(8, true), 2048);
   assert.equal(wmDv.getUint32(12, true), 8192);
-  const wmDec = expectMsg(decodeBridgeMessage(wmRaw), BridgeMsgType.AudioWatermark);
+  const wmDec = expectMsg(decodeServerMessage(wmRaw), ServerMsgType.AudioWatermark);
   assert.deepEqual(wmDec.payload, { bufferedFrames: 2048, capacityFrames: 8192 });
 });
 
-test("BridgeProtocol v1 BlockIO (Ch 4: 0x40 BlockReadReq 20B & 0x41 BlockReadResp 9B+data) & FrameMeta (Ch 5: 0x50 48B)", () => {
-  assert.equal(BRIDGE_BLOCK_READ_REQ_BYTES, 20);
-  assert.equal(BRIDGE_BLOCK_READ_RESP_HEADER_BYTES, 9);
-  assert.equal(BRIDGE_FRAME_META_BYTES, 48);
+test("LocalServerProtocol v1 BlockIO (Ch 4: 0x40 BlockReadReq 20B & 0x41 BlockReadResp 9B+data) & FrameMeta (Ch 5: 0x50 48B)", () => {
+  assert.equal(SERVER_BLOCK_READ_REQ_BYTES, 20);
+  assert.equal(SERVER_BLOCK_READ_RESP_HEADER_BYTES, 9);
+  assert.equal(SERVER_FRAME_META_BYTES, 48);
 
   // 0x40 BlockReadReq (>4 GiB u64 offset)
   const offset = 0x0000_0001_2800_0000n; // 4.625 GiB
@@ -323,7 +325,7 @@ test("BridgeProtocol v1 BlockIO (Ch 4: 0x40 BlockReadReq 20B & 0x41 BlockReadRes
   assert.equal(reqRaw.byteLength, 8 + 20);
   const reqDv = new DataView(reqRaw.buffer, reqRaw.byteOffset, reqRaw.byteLength);
   assert.equal(reqDv.getUint8(0), 0x40);
-  assert.equal(reqDv.getUint16(2, true), BridgeChannel.BlockIO);
+  assert.equal(reqDv.getUint16(2, true), ServerChannel.BlockIO);
   assert.equal(reqDv.getUint32(4, true), 20);
   assert.equal(reqDv.getUint32(8 + 0, true), 901);
   assert.equal(reqDv.getUint8(8 + 4), 2);
@@ -333,27 +335,27 @@ test("BridgeProtocol v1 BlockIO (Ch 4: 0x40 BlockReadReq 20B & 0x41 BlockReadRes
   assert.equal(reqDv.getBigUint64(8 + 8, true), offset);
   assert.equal(reqDv.getUint32(8 + 16, true), 65536);
 
-  const reqDec = expectMsg(decodeBridgeMessage(reqRaw), BridgeMsgType.BlockReadReq);
+  const reqDec = expectMsg(decodeServerMessage(reqRaw), ServerMsgType.BlockReadReq);
   assert.deepEqual(reqDec.payload, { reqId: 901, slotId: 2, offset, length: 65536 });
 
   // 0x41 BlockReadResp
   const chunk = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x42]);
   const respRaw = encodeBlockReadResp({
     reqId: 901,
-    status: BridgeBlockReadStatus.Ok,
+    status: ServerBlockReadStatus.Ok,
     data: chunk,
   });
   assert.equal(respRaw.byteLength, 8 + 9 + 5);
   const respDv = new DataView(respRaw.buffer, respRaw.byteOffset, respRaw.byteLength);
   assert.equal(respDv.getUint8(0), 0x41);
-  assert.equal(respDv.getUint16(2, true), BridgeChannel.BlockIO);
+  assert.equal(respDv.getUint16(2, true), ServerChannel.BlockIO);
   assert.equal(respDv.getUint32(4, true), 14);
   assert.equal(respDv.getUint32(8 + 0, true), 901);
-  assert.equal(respDv.getUint8(8 + 4), BridgeBlockReadStatus.Ok);
+  assert.equal(respDv.getUint8(8 + 4), ServerBlockReadStatus.Ok);
   assert.equal(respDv.getUint32(8 + 5, true), 5);
-  const respDec = expectMsg(decodeBridgeMessage(respRaw), BridgeMsgType.BlockReadResp);
+  const respDec = expectMsg(decodeServerMessage(respRaw), ServerMsgType.BlockReadResp);
   assert.equal(respDec.payload.reqId, 901);
-  assert.equal(respDec.payload.status, BridgeBlockReadStatus.Ok);
+  assert.equal(respDec.payload.status, ServerBlockReadStatus.Ok);
   assert.deepEqual(Array.from(respDec.payload.data), [0xde, 0xad, 0xbe, 0xef, 0x42]);
 
   // 0x50 FrameMeta (exact 48B)
@@ -368,10 +370,10 @@ test("BridgeProtocol v1 BlockIO (Ch 4: 0x40 BlockReadReq 20B & 0x41 BlockReadRes
     coreMs: 2.5,
     gpuMs: 1.25,
     encodeMs: 0.375,
-    jitMode: BridgeJitMode.Cranelift,
-    videoTier: BridgeVideoCodec.Lz4DirtyTiles,
-    gpuBackend: BridgeGpuBackendCode.Metal,
-    flags: BRIDGE_FRAME_META_FLAG_PERSISTENT_DIRTY | BRIDGE_FRAME_META_FLAG_REWIND_ACTIVE,
+    jitMode: ServerJitMode.Cranelift,
+    videoTier: ServerVideoCodec.Lz4DirtyTiles,
+    gpuBackend: ServerGpuBackendCode.Metal,
+    flags: SERVER_FRAME_META_FLAG_PERSISTENT_DIRTY | SERVER_FRAME_META_FLAG_REWIND_ACTIVE,
     persistentDirty: true,
     rewindActive: true,
     rewindUsedKiB: 32768,
@@ -383,7 +385,7 @@ test("BridgeProtocol v1 BlockIO (Ch 4: 0x40 BlockReadReq 20B & 0x41 BlockReadRes
   assert.equal(metaRaw.byteLength, 8 + 48);
   const mDv = new DataView(metaRaw.buffer, metaRaw.byteOffset, metaRaw.byteLength);
   assert.equal(mDv.getUint8(0), 0x50);
-  assert.equal(mDv.getUint16(2, true), BridgeChannel.Telemetry);
+  assert.equal(mDv.getUint16(2, true), ServerChannel.Telemetry);
   assert.equal(mDv.getUint32(4, true), 48);
   assert.equal(mDv.getUint32(8 + 0, true), 12345);
   assert.equal(mDv.getUint8(8 + 4), 10);
@@ -393,16 +395,16 @@ test("BridgeProtocol v1 BlockIO (Ch 4: 0x40 BlockReadReq 20B & 0x41 BlockReadRes
   assert.equal(mDv.getFloat32(8 + 12, true), 2.5);
   assert.equal(mDv.getFloat32(8 + 16, true), 1.25);
   assert.equal(mDv.getFloat32(8 + 20, true), 0.375);
-  assert.equal(mDv.getUint8(8 + 24), BridgeJitMode.Cranelift);
-  assert.equal(mDv.getUint8(8 + 25), BridgeVideoCodec.Lz4DirtyTiles);
-  assert.equal(mDv.getUint8(8 + 26), BridgeGpuBackendCode.Metal);
+  assert.equal(mDv.getUint8(8 + 24), ServerJitMode.Cranelift);
+  assert.equal(mDv.getUint8(8 + 25), ServerVideoCodec.Lz4DirtyTiles);
+  assert.equal(mDv.getUint8(8 + 26), ServerGpuBackendCode.Metal);
   assert.equal(mDv.getUint8(8 + 27), 0x03);
   assert.equal(mDv.getUint32(8 + 28, true), 32768);
   assert.equal(mDv.getUint32(8 + 32, true), 262144);
   assert.equal(mDv.getUint32(8 + 36, true), 600);
   assert.equal(mDv.getBigUint64(8 + 40, true), 0x0000_0005_0000_1234n);
 
-  const metaDec = expectMsg(decodeBridgeMessage(metaRaw), BridgeMsgType.FrameMeta);
+  const metaDec = expectMsg(decodeServerMessage(metaRaw), ServerMsgType.FrameMeta);
   assert.equal(metaDec.payload.frameSeq, 12345);
   assert.deepEqual(metaDec.payload.rumble, [
     [10, 20],
@@ -413,9 +415,9 @@ test("BridgeProtocol v1 BlockIO (Ch 4: 0x40 BlockReadReq 20B & 0x41 BlockReadRes
   assert.equal(metaDec.payload.coreMs, 2.5);
   assert.equal(metaDec.payload.gpuMs, 1.25);
   assert.equal(metaDec.payload.encodeMs, 0.375);
-  assert.equal(metaDec.payload.jitMode, BridgeJitMode.Cranelift);
-  assert.equal(metaDec.payload.videoTier, BridgeVideoCodec.Lz4DirtyTiles);
-  assert.equal(metaDec.payload.gpuBackend, BridgeGpuBackendCode.Metal);
+  assert.equal(metaDec.payload.jitMode, ServerJitMode.Cranelift);
+  assert.equal(metaDec.payload.videoTier, ServerVideoCodec.Lz4DirtyTiles);
+  assert.equal(metaDec.payload.gpuBackend, ServerGpuBackendCode.Metal);
   assert.equal(metaDec.payload.persistentDirty, true);
   assert.equal(metaDec.payload.rewindActive, true);
   assert.equal(metaDec.payload.rewindUsedKiB, 32768);
@@ -424,53 +426,53 @@ test("BridgeProtocol v1 BlockIO (Ch 4: 0x40 BlockReadReq 20B & 0x41 BlockReadRes
   assert.equal(metaDec.payload.cyclesExecuted, 0x0000_0005_0000_1234n);
 
   // Label formatters
-  assert.equal(formatBridgeGpuBackend("wgpu-metal"), "Host wgpu (Metal)");
-  assert.equal(formatBridgeGpuBackend(BridgeGpuBackendCode.Vulkan), "Host wgpu (Vulkan)");
-  assert.equal(formatBridgeGpuBackend(BridgeGpuBackendCode.Dx12), "Host wgpu (DX12)");
-  assert.equal(formatBridgeJitBackend("cranelift"), "Cranelift");
-  assert.equal(formatBridgeJitBackend(BridgeJitMode.Ir), "IR");
-  assert.equal(formatBridgeVideoTier(BridgeVideoCodec.Lz4DirtyTiles), "Native Bridge [Raw/LZ4]");
-  assert.equal(formatBridgeVideoTier(BridgeVideoCodec.H264AnnexB), "Native Bridge [WebCodecs]");
+  assert.equal(formatServerGpuBackend("wgpu-metal"), "Host wgpu (Metal)");
+  assert.equal(formatServerGpuBackend(ServerGpuBackendCode.Vulkan), "Host wgpu (Vulkan)");
+  assert.equal(formatServerGpuBackend(ServerGpuBackendCode.Dx12), "Host wgpu (DX12)");
+  assert.equal(formatServerJitBackend("cranelift"), "Cranelift");
+  assert.equal(formatServerJitBackend(ServerJitMode.Ir), "IR");
+  assert.equal(formatServerVideoTier(ServerVideoCodec.Lz4DirtyTiles), "Local Server [Raw/LZ4]");
+  assert.equal(formatServerVideoTier(ServerVideoCodec.H264AnnexB), "Local Server [WebCodecs]");
 });
 
-test("BridgeProtocol v1 rejects truncated, mismatched, unknown, or malformed packets strictly", () => {
+test("LocalServerProtocol v1 rejects truncated, mismatched, unknown, or malformed packets strictly", () => {
   // Truncated envelope (< 8B)
   assert.throws(() => decodeEnvelope(new Uint8Array(7)), /Truncated/);
 
   // Payload length mismatch (header says 10, only 4 provided)
   const badLen = new Uint8Array(12);
-  badLen[0] = BridgeMsgType.AudioWatermark;
-  new DataView(badLen.buffer).setUint16(2, BridgeChannel.Audio, true);
+  badLen[0] = ServerMsgType.AudioWatermark;
+  new DataView(badLen.buffer).setUint16(2, ServerChannel.Audio, true);
   new DataView(badLen.buffer).setUint32(4, 10, true);
-  assert.throws(() => decodeBridgeMessage(badLen), /length mismatch/);
+  assert.throws(() => decodeServerMessage(badLen), /length mismatch/);
 
   // Wrong channel for msg_type
   const wrongChan = encodeAudioWatermark({ bufferedFrames: 1, capacityFrames: 2 });
-  new DataView(wrongChan.buffer).setUint16(2, BridgeChannel.Video, true);
-  assert.throws(() => decodeBridgeMessage(wrongChan), /channel mismatch/);
+  new DataView(wrongChan.buffer).setUint16(2, ServerChannel.Video, true);
+  assert.throws(() => decodeServerMessage(wrongChan), /channel mismatch/);
 
   // Unknown msg_type
   const badType = new Uint8Array(8);
   badType[0] = 0xfe;
-  assert.throws(() => decodeBridgeMessage(badType), /Unknown BridgeProtocol msg_type/);
+  assert.throws(() => decodeServerMessage(badType), /Unknown LocalServerProtocol msg_type/);
 
   // Invalid UTF-8 in Control JSON
   const badUtf8 = new Uint8Array(10);
-  badUtf8[0] = BridgeMsgType.Hello;
-  new DataView(badUtf8.buffer).setUint16(2, BridgeChannel.Control, true);
+  badUtf8[0] = ServerMsgType.Hello;
+  new DataView(badUtf8.buffer).setUint16(2, ServerChannel.Control, true);
   new DataView(badUtf8.buffer).setUint32(4, 2, true);
   badUtf8[8] = 0xff;
   badUtf8[9] = 0xfe;
-  assert.throws(() => decodeBridgeMessage(badUtf8), /Invalid UTF-8/);
+  assert.throws(() => decodeServerMessage(badUtf8), /Invalid UTF-8/);
 
   // BlockReadResp header data_len mismatch
   const badResp = encodeBlockReadResp({
     reqId: 1,
-    status: BridgeBlockReadStatus.Ok,
+    status: ServerBlockReadStatus.Ok,
     data: new Uint8Array([1, 2, 3]),
   });
   new DataView(badResp.buffer).setUint32(8 + 5, 99, true);
-  assert.throws(() => decodeBridgeMessage(badResp), /data_len mismatch/);
+  assert.throws(() => decodeServerMessage(badResp), /data_len mismatch/);
 
   // Base64 round-trip across 0, 1, 2, 3, and 257 byte lengths
   for (const len of [0, 1, 2, 3, 4, 17, 257]) {

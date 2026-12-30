@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-// LocalBridgeCore implementing CoreInstance over BridgeProtocol v1 (ws://127.0.0.1:<port>/ws):
-// - Strict loopback URL fragment pairing (#bridge=127.0.0.1:<port>&token=<tok>) with immediate
+// LocalServerCore implementing CoreInstance over LocalServerProtocol v1 (ws://127.0.0.1:<port>/ws):
+// - Strict loopback URL fragment pairing (#server=127.0.0.1:<port>&token=<tok>) with immediate
 //   history.replaceState stripping so pairing tokens never linger in browser history
 // - Authenticated Hello -> AuthOk handshake + ControlReq/Resp RPC multiplexer
-// - Hot per-frame InputPacket (128B InputFrame), VideoPacket -> BridgeVideoPresenter,
+// - Hot per-frame InputPacket (128B InputFrame), VideoPacket -> ServerVideoPresenter,
 //   AudioPacket -> AudioWorklet PCM sink + periodic AudioWatermark, FrameMeta -> 4P Rumble + HUD
 // - Dual Media Source: 0-copy jailed --roms-dir library browser + drag-and-drop inline (<=64 MiB)
 //   and on-demand BlockReadReq/BlockReadResp chunk streaming (>64 MiB).
@@ -19,52 +19,53 @@ import {
   type SystemSlug,
 } from "../abi/types.js";
 import {
-  type BridgeDragFileLike,
-  type BridgeLibraryEntry,
-  type BridgeVideoMode,
   type CoreInstance,
   type CoreRuntimeKind,
+  type ServerDragFileLike,
+  type ServerLibraryEntry,
+  type ServerVideoMode,
 } from "./core-instance.js";
 import {
-  BridgeVideoPresenter,
-  probeBridgeWebCodecsCapabilities,
-  type BridgeCanvasLike,
-  type BridgeWebCodecsCapabilities,
-  type BridgeWebCodecsEnv,
+  probeServerWebCodecsCapabilities,
+  ServerVideoPresenter,
+  type ServerCanvasLike,
+  type ServerWebCodecsCapabilities,
+  type ServerWebCodecsEnv,
 } from "./lz4-tile-decoder.js";
 import {
-  BRIDGE_PROTOCOL_VERSION,
-  BridgeBlockReadStatus,
-  BridgeMsgType,
-  BridgeVideoCodec,
+  DEFAULT_SERVER_PORT,
+  SERVER_PROTOCOL_VERSION,
+  ServerBlockReadStatus,
+  ServerMsgType,
+  ServerVideoCodec,
   decodeAudioPacketToStereoFloat32,
   decodeBase64,
-  decodeBridgeMessage,
+  decodeServerMessage,
   encodeAudioWatermark,
   encodeBase64,
   encodeBlockReadResp,
   encodeControlReq,
   encodeHello,
   encodeInputPacket,
-  formatBridgeGpuBackend,
-  formatBridgeJitBackend,
-  formatBridgeVideoTier,
-  type BridgeAuthOkPayload,
-  type BridgeBlockReadReq,
-  type BridgeControlOp,
-  type BridgeControlRespPayload,
-  type BridgeErrorPayload,
-  type BridgeFrameMeta,
-  type BridgeVideoPacket,
+  formatServerGpuBackend,
+  formatServerJitBackend,
+  formatServerVideoTier,
+  type ServerAuthOkPayload,
+  type ServerBlockReadReq,
+  type ServerControlOp,
+  type ServerControlRespPayload,
+  type ServerErrorPayload,
+  type ServerFrameMeta,
+  type ServerVideoPacket,
 } from "./protocol.js";
 
-/** Default local native bridge host:port matching docs/architecture/06-local-native-bridge.md. */
-export const DEFAULT_BRIDGE_HOST_PORT = "127.0.0.1:17890";
+/** Default local native server host:port matching docs/architecture/06-local-native-server.md. */
+export const DEFAULT_SERVER_HOST_PORT = `127.0.0.1:${DEFAULT_SERVER_PORT}`;
 
 /** Inline drag-and-drop upload threshold (64 MiB). Larger files stream via BlockReadReq/Resp. */
-export const BRIDGE_INLINE_MEDIA_LIMIT_BYTES = 64 * 1024 * 1024;
+export const SERVER_INLINE_MEDIA_LIMIT_BYTES = 64 * 1024 * 1024;
 
-export interface BridgePairingConfig {
+export interface ServerPairingConfig {
   readonly host: string;
   readonly port: number;
   readonly hostPort: string;
@@ -72,12 +73,12 @@ export interface BridgePairingConfig {
   readonly wsUrl: string;
 }
 
-export type BridgeFragmentParseResult =
+export type ServerFragmentParseResult =
   | { readonly kind: "none" }
-  | { readonly kind: "ok"; readonly config: BridgePairingConfig }
+  | { readonly kind: "ok"; readonly config: ServerPairingConfig }
   | { readonly kind: "rejected"; readonly reason: string };
 
-export interface BridgeHistoryLocationLike {
+export interface ServerHistoryLocationLike {
   readonly history?: {
     readonly state?: unknown;
     replaceState(data: unknown, unused: string, url?: string | URL | null): void;
@@ -102,33 +103,33 @@ export function isLoopbackHost(host: string): boolean {
  * Validates `host:port` and constructs the WebSocket URL `ws://<host>:<port>/ws`.
  * Rejects non-loopback hosts unless `allowNonLoopback` is explicitly true (manual user entry).
  */
-export function parseBridgeHostPort(
+export function parseServerHostPort(
   rawHostPort: string,
   allowNonLoopback = false,
 ): { readonly host: string; readonly port: number; readonly hostPort: string; readonly wsUrl: string } {
   const trimmed = rawHostPort.trim();
   if (!trimmed) {
-    throw new Error("Bridge host:port cannot be empty");
+    throw new Error("Server host:port cannot be empty");
   }
   if (/[\s/@?#\\]/.test(trimmed)) {
-    throw new Error(`Invalid bridge host:port '${trimmed}'`);
+    throw new Error(`Invalid server host:port '${trimmed}'`);
   }
   const colonIdx = trimmed.lastIndexOf(":");
   if (colonIdx <= 0 || colonIdx === trimmed.length - 1) {
-    throw new Error(`Bridge address must be in host:port format (got '${trimmed}')`);
+    throw new Error(`Server address must be in host:port format (got '${trimmed}')`);
   }
   const host = trimmed.slice(0, colonIdx);
   const portStr = trimmed.slice(colonIdx + 1);
   if (!/^\d+$/.test(portStr)) {
-    throw new Error(`Invalid bridge port '${portStr}'`);
+    throw new Error(`Invalid server port '${portStr}'`);
   }
   const port = Number(portStr);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Bridge port must be in 1..65535 (got ${port})`);
+    throw new Error(`Server port must be in 1..65535 (got ${port})`);
   }
   if (!allowNonLoopback && !isLoopbackHost(host)) {
     throw new Error(
-      `Refusing non-loopback bridge host '${host}' (only 127.0.0.1 or localhost allowed)`,
+      `Refusing non-loopback server host '${host}' (only 127.0.0.1 or localhost allowed)`,
     );
   }
   const normalizedHost = host.toLowerCase();
@@ -142,15 +143,15 @@ export function parseBridgeHostPort(
 }
 
 /**
- * Immediately clears `#bridge=...&token=...` from browser history via `history.replaceState`
+ * Immediately clears `#server=...&token=...` from browser history via `history.replaceState`
  * so one-time pairing tokens never linger in session history or logs.
  */
-export function stripBridgeFragmentFromHistory(
-  win: BridgeHistoryLocationLike | undefined = typeof window !== "undefined" ? window : undefined,
+export function stripServerFragmentFromHistory(
+  win: ServerHistoryLocationLike | undefined = typeof window !== "undefined" ? window : undefined,
 ): boolean {
   if (!win?.history?.replaceState || !win.location) return false;
   const hash = win.location.hash ?? "";
-  if (!hash || (!hash.includes("bridge=") && !hash.includes("token="))) {
+  if (!hash || (!hash.includes("server=") && !hash.includes("token="))) {
     return false;
   }
   const cleanUrl = `${win.location.pathname}${win.location.search}`;
@@ -159,36 +160,36 @@ export function stripBridgeFragmentFromHistory(
 }
 
 /**
- * Parses a URL fragment `#bridge=127.0.0.1:<port>&token=<tok>`, enforcing strict loopback host
+ * Parses a URL fragment `#server=127.0.0.1:<port>&token=<tok>`, enforcing strict loopback host
  * validation (`127.0.0.1` or `localhost` ONLY) and optionally stripping the fragment immediately
  * via `history.replaceState` even if validation rejects it.
  */
-export function parseBridgeFragmentResult(
+export function parseServerFragmentResult(
   hash: string,
-  win?: BridgeHistoryLocationLike,
-): BridgeFragmentParseResult {
+  win?: ServerHistoryLocationLike,
+): ServerFragmentParseResult {
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;
-  if (!raw || (!raw.includes("bridge=") && !raw.includes("token="))) {
+  if (!raw || (!raw.includes("server=") && !raw.includes("token="))) {
     return { kind: "none" };
   }
 
   // Always strip sensitive pairing fragment from history immediately before returning.
   if (win) {
-    stripBridgeFragmentFromHistory(win);
+    stripServerFragmentFromHistory(win);
   }
 
   const params = new URLSearchParams(raw);
-  const bridgeParam = params.get("bridge")?.trim() ?? "";
+  const serverParam = params.get("server")?.trim() ?? "";
   const token = params.get("token")?.trim() ?? "";
 
-  if (!bridgeParam) {
-    return { kind: "rejected", reason: "Bridge URL fragment is missing 'bridge=host:port'." };
+  if (!serverParam) {
+    return { kind: "rejected", reason: "Server URL fragment is missing 'server=host:port'." };
   }
   if (!token) {
-    return { kind: "rejected", reason: "Bridge URL fragment is missing pairing 'token'." };
+    return { kind: "rejected", reason: "Server URL fragment is missing pairing 'token'." };
   }
   try {
-    const parsed = parseBridgeHostPort(bridgeParam, false);
+    const parsed = parseServerHostPort(serverParam, false);
     return {
       kind: "ok",
       config: {
@@ -205,15 +206,15 @@ export function parseBridgeFragmentResult(
 }
 
 /**
- * Convenience wrapper returning `BridgePairingConfig | null` for `#bridge=127.0.0.1:<port>&token=<tok>`.
+ * Convenience wrapper returning `ServerPairingConfig | null` for `#server=127.0.0.1:<port>&token=<tok>`.
  * Enforces strict loopback host (`127.0.0.1` / `localhost` only) and strips the fragment via
  * `history.replaceState` when `win` (or global `window`) has a matching hash.
  */
-export function parseBridgeFragment(
+export function parseServerFragment(
   hash: string,
-  win: BridgeHistoryLocationLike | undefined = typeof window !== "undefined" ? window : undefined,
-): BridgePairingConfig | null {
-  const res = parseBridgeFragmentResult(hash, win);
+  win: ServerHistoryLocationLike | undefined = typeof window !== "undefined" ? window : undefined,
+): ServerPairingConfig | null {
+  const res = parseServerFragmentResult(hash, win);
   return res.kind === "ok" ? res.config : null;
 }
 
@@ -221,7 +222,7 @@ export function parseBridgeFragment(
 // Injectable WebSocket & Audio Sink Interfaces
 // ---------------------------------------------------------------------------
 
-export interface BridgeWebSocketLike {
+export interface ServerWebSocketLike {
   binaryType: string;
   readonly readyState: number;
   onopen: ((ev: unknown) => void) | null;
@@ -232,15 +233,15 @@ export interface BridgeWebSocketLike {
   close(code?: number, reason?: string): void;
 }
 
-export type BridgeWebSocketFactory = (url: string) => BridgeWebSocketLike;
+export type ServerWebSocketFactory = (url: string) => ServerWebSocketLike;
 
-export interface BridgeAudioSink {
+export interface ServerAudioSink {
   pushStereoFloat32(samples: Float32Array, sampleRate: number): void;
   getWatermark(): { readonly bufferedFrames: number; readonly capacityFrames: number };
   clear(): void;
 }
 
-export interface BridgeFrameTelemetry {
+export interface ServerFrameTelemetry {
   readonly frameSeq: number;
   readonly rumble: RumbleState;
   readonly coreMs: number;
@@ -249,7 +250,7 @@ export interface BridgeFrameTelemetry {
   readonly jitLabel: string;
   readonly videoModeLabel: string;
   readonly gpuLabel: string;
-  readonly videoTier: BridgeVideoCodec;
+  readonly videoTier: ServerVideoCodec;
   readonly persistentDirty: boolean;
   readonly rewindActive: boolean;
   readonly rewindUsedKiB: number;
@@ -259,23 +260,23 @@ export interface BridgeFrameTelemetry {
   readonly audioFillPct: number;
 }
 
-export interface LocalBridgeCoreCallbacks {
-  onConnected?(auth: BridgeAuthOkPayload, hostPort: string): void;
+export interface LocalServerCoreCallbacks {
+  onConnected?(auth: ServerAuthOkPayload, hostPort: string): void;
   onDisconnected?(reason: string): void;
-  onFrameMeta?(meta: BridgeFrameTelemetry): void;
-  onVideoFrame?(packet: BridgeVideoPacket): void;
-  onBridgeError?(err: BridgeErrorPayload): void;
+  onFrameMeta?(meta: ServerFrameTelemetry): void;
+  onVideoFrame?(packet: ServerVideoPacket): void;
+  onServerError?(err: ServerErrorPayload): void;
   onNotice?(message: string, severity: "info" | "warn" | "error"): void;
 }
 
-export interface LocalBridgeCoreOptions {
-  readonly callbacks?: LocalBridgeCoreCallbacks;
-  readonly audioSink?: BridgeAudioSink | null;
-  readonly primaryCanvas?: BridgeCanvasLike | null;
-  readonly secondaryCanvas?: BridgeCanvasLike | null;
-  readonly webSocketFactory?: BridgeWebSocketFactory;
-  readonly webCodecsEnv?: BridgeWebCodecsEnv;
-  readonly webCodecsCapabilities?: BridgeWebCodecsCapabilities;
+export interface LocalServerCoreOptions {
+  readonly callbacks?: LocalServerCoreCallbacks;
+  readonly audioSink?: ServerAudioSink | null;
+  readonly primaryCanvas?: ServerCanvasLike | null;
+  readonly secondaryCanvas?: ServerCanvasLike | null;
+  readonly webSocketFactory?: ServerWebSocketFactory;
+  readonly webCodecsEnv?: ServerWebCodecsEnv;
+  readonly webCodecsCapabilities?: ServerWebCodecsCapabilities;
   readonly clientName?: string;
   readonly rpcTimeoutMs?: number;
   readonly handshakeTimeoutMs?: number;
@@ -286,18 +287,18 @@ export interface LocalBridgeCoreOptions {
 const WS_OPEN = 1;
 
 interface PendingRpc {
-  readonly resolve: (resp: BridgeControlRespPayload) => void;
+  readonly resolve: (resp: ServerControlRespPayload) => void;
   readonly reject: (err: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
-function defaultWebSocketFactory(url: string): BridgeWebSocketLike {
+function defaultWebSocketFactory(url: string): ServerWebSocketLike {
   if (typeof WebSocket === "undefined") {
     throw new Error("WebSocket API is unavailable in this environment");
   }
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
-  return ws as unknown as BridgeWebSocketLike;
+  return ws as unknown as ServerWebSocketLike;
 }
 
 function isSystemSlug(value: string): value is SystemSlug {
@@ -313,38 +314,38 @@ function extractBinaryBytes(data: unknown): Uint8Array | null {
   return null;
 }
 
-function extractControlErrorMessage(resp: BridgeControlRespPayload): string {
+function extractControlErrorMessage(resp: ServerControlRespPayload): string {
   if (typeof resp.error === "string" && resp.error.length > 0) {
     return resp.error;
   }
   if (resp.error && typeof resp.error === "object" && typeof resp.error.message === "string") {
     return resp.error.code ? `${resp.error.code}: ${resp.error.message}` : resp.error.message;
   }
-  return "Bridge control request failed";
+  return "Server control request failed";
 }
 
 /**
- * Local Native Bridge implementation of `CoreInstance` speaking `BridgeProtocol v1`.
+ * Local Native Server implementation of `CoreInstance` speaking `LocalServerProtocol v1`.
  */
-export class LocalBridgeCore implements CoreInstance {
-  readonly kind: CoreRuntimeKind = "local-bridge";
-  readonly videoPresenter: BridgeVideoPresenter;
+export class LocalServerCore implements CoreInstance {
+  readonly kind: CoreRuntimeKind = "local-server";
+  readonly videoPresenter: ServerVideoPresenter;
 
-  private readonly callbacks: LocalBridgeCoreCallbacks;
-  private readonly audioSink: BridgeAudioSink | null;
-  private readonly wsFactory: BridgeWebSocketFactory;
-  private readonly webCodecsEnv?: BridgeWebCodecsEnv;
-  private readonly webCodecsCapOverride?: BridgeWebCodecsCapabilities;
+  private readonly callbacks: LocalServerCoreCallbacks;
+  private readonly audioSink: ServerAudioSink | null;
+  private readonly wsFactory: ServerWebSocketFactory;
+  private readonly webCodecsEnv?: ServerWebCodecsEnv;
+  private readonly webCodecsCapOverride?: ServerWebCodecsCapabilities;
   private readonly clientName: string;
   private readonly rpcTimeoutMs: number;
   private readonly handshakeTimeoutMs: number;
   private readonly maxInFlightFrames: number;
   private readonly watermarkIntervalPackets: number;
 
-  private ws: BridgeWebSocketLike | null = null;
-  private authInfo: BridgeAuthOkPayload | null = null;
+  private ws: ServerWebSocketLike | null = null;
+  private authInfo: ServerAuthOkPayload | null = null;
   private activeHostPort: string | null = null;
-  private activeVideoMode: BridgeVideoMode = "auto";
+  private activeVideoMode: ServerVideoMode = "auto";
   private isConnected = false;
   private inputSeq = 0;
   private inFlightFrames = 0;
@@ -352,15 +353,15 @@ export class LocalBridgeCore implements CoreInstance {
   private nextReqId = 1;
 
   private readonly pendingRpcs = new Map<number, PendingRpc>();
-  private readonly remoteDragFiles = new Map<number, BridgeDragFileLike>();
+  private readonly remoteDragFiles = new Map<number, ServerDragFileLike>();
 
   private handshakePending: {
-    resolve: (auth: BridgeAuthOkPayload) => void;
+    resolve: (auth: ServerAuthOkPayload) => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
 
-  constructor(options: LocalBridgeCoreOptions = {}) {
+  constructor(options: LocalServerCoreOptions = {}) {
     this.callbacks = options.callbacks ?? {};
     this.audioSink = options.audioSink ?? null;
     this.wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
@@ -372,7 +373,7 @@ export class LocalBridgeCore implements CoreInstance {
     this.maxInFlightFrames = Math.max(1, options.maxInFlightFrames ?? 2);
     this.watermarkIntervalPackets = Math.max(1, options.watermarkIntervalPackets ?? 4);
 
-    this.videoPresenter = new BridgeVideoPresenter({
+    this.videoPresenter = new ServerVideoPresenter({
       primaryCanvas: options.primaryCanvas ?? null,
       secondaryCanvas: options.secondaryCanvas ?? null,
       env: options.webCodecsEnv,
@@ -399,7 +400,7 @@ export class LocalBridgeCore implements CoreInstance {
     return this.authInfo?.sessionToken ?? null;
   }
 
-  get auth(): BridgeAuthOkPayload | null {
+  get auth(): ServerAuthOkPayload | null {
     return this.authInfo;
   }
 
@@ -407,39 +408,39 @@ export class LocalBridgeCore implements CoreInstance {
     return this.activeHostPort;
   }
 
-  get videoMode(): BridgeVideoMode {
+  get videoMode(): ServerVideoMode {
     return this.activeVideoMode;
   }
 
   attachCanvases(
-    primaryCanvas: BridgeCanvasLike | null,
-    secondaryCanvas: BridgeCanvasLike | null = null,
+    primaryCanvas: ServerCanvasLike | null,
+    secondaryCanvas: ServerCanvasLike | null = null,
   ): void {
     this.videoPresenter.attachCanvases(primaryCanvas, secondaryCanvas);
   }
 
   /**
-   * Opens a `BridgeProtocol v1` WebSocket connection to the Local Native Bridge, performs the
+   * Opens a `LocalServerProtocol v1` WebSocket connection to the Local Native Server, performs the
    * `Hello` -> `AuthOk` one-time token handshake, and stores the ephemeral `sessionToken`.
    */
   async connect(params: {
     readonly hostPort: string;
     readonly token: string;
     readonly allowNonLoopback?: boolean;
-  }): Promise<BridgeAuthOkPayload> {
+  }): Promise<ServerAuthOkPayload> {
     const token = params.token.trim();
     if (!token) {
-      throw new Error("Pairing token is required to connect to the Local Native Bridge");
+      throw new Error("Pairing token is required to connect to the Local Native Server");
     }
-    const parsed = parseBridgeHostPort(params.hostPort, Boolean(params.allowNonLoopback));
+    const parsed = parseServerHostPort(params.hostPort, Boolean(params.allowNonLoopback));
 
     if (this.ws) {
-      this.disconnect("Reconnecting to Local Native Bridge");
+      this.disconnect("Reconnecting to Local Native Server");
     }
 
     const caps =
       this.webCodecsCapOverride ??
-      (await probeBridgeWebCodecsCapabilities(this.webCodecsEnv));
+      (await probeServerWebCodecsCapabilities(this.webCodecsEnv));
 
     this.activeHostPort = parsed.hostPort;
     this.inFlightFrames = 0;
@@ -450,12 +451,12 @@ export class LocalBridgeCore implements CoreInstance {
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
-    return new Promise<BridgeAuthOkPayload>((resolve, reject) => {
+    return new Promise<ServerAuthOkPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.handshakePending) {
           this.handshakePending = null;
-          this.cleanupConnection("Bridge handshake timed out");
-          reject(new Error(`Bridge handshake timed out connecting to ${parsed.wsUrl}`));
+          this.cleanupConnection("Server handshake timed out");
+          reject(new Error(`Server handshake timed out connecting to ${parsed.wsUrl}`));
         }
       }, this.handshakeTimeoutMs);
 
@@ -464,7 +465,7 @@ export class LocalBridgeCore implements CoreInstance {
       ws.onopen = () => {
         if (this.ws !== ws) return;
         const helloBytes = encodeHello({
-          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          protocolVersion: SERVER_PROTOCOL_VERSION,
           token,
           clientName: this.clientName,
           supportsWebCodecsH264: caps.h264,
@@ -489,13 +490,13 @@ export class LocalBridgeCore implements CoreInstance {
         if (this.handshakePending) {
           this.failHandshake(new Error(`WebSocket connection failed (${parsed.wsUrl})`));
         } else {
-          this.callbacks.onNotice?.(`Bridge WebSocket error (${parsed.hostPort}).`, "error");
+          this.callbacks.onNotice?.(`Server WebSocket error (${parsed.hostPort}).`, "error");
         }
       };
 
       ws.onclose = (ev) => {
         if (this.ws !== ws) return;
-        const reason = ev?.reason || `Bridge disconnected (code ${ev?.code ?? 1000})`;
+        const reason = ev?.reason || `Server disconnected (code ${ev?.code ?? 1000})`;
         if (this.handshakePending) {
           this.failHandshake(new Error(reason));
         } else {
@@ -541,7 +542,7 @@ export class LocalBridgeCore implements CoreInstance {
   }
 
   dispose(): void {
-    this.disconnect("LocalBridgeCore disposed");
+    this.disconnect("LocalServerCore disposed");
     this.videoPresenter.dispose();
   }
 
@@ -579,7 +580,7 @@ export class LocalBridgeCore implements CoreInstance {
     this.inFlightFrames++;
     void this.rewindOp({ action: "step", steps: count, frames: count })
       .catch(() => {
-        // Handled cleanly if bridge reports rewind empty/disabled
+        // Handled cleanly if server reports rewind empty/disabled
       })
       .finally(() => {
         this.inFlightFrames = Math.max(0, this.inFlightFrames - 1);
@@ -588,7 +589,7 @@ export class LocalBridgeCore implements CoreInstance {
   }
 
   resize(_width: number, _height: number): void {
-    // BridgeVideoPresenter sizes the bridge canvas to the native frame surface and scales via CSS.
+    // ServerVideoPresenter sizes the server canvas to the native frame surface and scales via CSS.
   }
 
   // ---------------------------------------------------------------------------
@@ -596,19 +597,19 @@ export class LocalBridgeCore implements CoreInstance {
   // ---------------------------------------------------------------------------
 
   async sendControl(
-    op: BridgeControlOp,
+    op: ServerControlOp,
     params: Record<string, unknown> = {},
-  ): Promise<BridgeControlRespPayload> {
+  ): Promise<ServerControlRespPayload> {
     if (!this.connected || !this.ws) {
-      throw new Error(`Cannot send '${op}': not connected to Local Native Bridge`);
+      throw new Error(`Cannot send '${op}': not connected to Local Native Server`);
     }
     const reqId = this.nextReqId++;
     const encoded = encodeControlReq({ reqId, op, params });
 
-    return new Promise<BridgeControlRespPayload>((resolve, reject) => {
+    return new Promise<ServerControlRespPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(reqId);
-        reject(new Error(`Bridge control RPC '${op}' (reqId=${reqId}) timed out`));
+        reject(new Error(`Server control RPC '${op}' (reqId=${reqId}) timed out`));
       }, this.rpcTimeoutMs);
 
       this.pendingRpcs.set(reqId, { resolve, reject, timer });
@@ -627,7 +628,7 @@ export class LocalBridgeCore implements CoreInstance {
     return resp.result;
   }
 
-  async listLibrary(subpath?: string): Promise<BridgeLibraryEntry[]> {
+  async listLibrary(subpath?: string): Promise<ServerLibraryEntry[]> {
     const resp = await this.sendControl("list_library", subpath ? { path: subpath } : {});
     const rawResult = resp.result;
     const rawEntries = Array.isArray(rawResult)
@@ -642,7 +643,7 @@ export class LocalBridgeCore implements CoreInstance {
               : []
         : [];
 
-    const out: BridgeLibraryEntry[] = [];
+    const out: ServerLibraryEntry[] = [];
     for (const item of rawEntries) {
       if (!item || typeof item !== "object") continue;
       const obj = item as Record<string, unknown>;
@@ -685,9 +686,9 @@ export class LocalBridgeCore implements CoreInstance {
   }
 
   /**
-   * Launches a 0-copy local file from the bridge's jailed `--roms-dir` library.
+   * Launches a 0-copy local file from the server's jailed `--roms-dir` library.
    */
-  async loadLocalBridgeFile(
+  async loadLocalServerFile(
     systemSlug: SystemSlug,
     relPath: string,
   ): Promise<SystemDescriptor> {
@@ -721,10 +722,10 @@ export class LocalBridgeCore implements CoreInstance {
    */
   async mountDragFile(
     slotId: number,
-    file: BridgeDragFileLike,
+    file: ServerDragFileLike,
     systemSlug?: SystemSlug,
   ): Promise<"inline" | "remote-chunks"> {
-    if (file.size <= BRIDGE_INLINE_MEDIA_LIMIT_BYTES) {
+    if (file.size <= SERVER_INLINE_MEDIA_LIMIT_BYTES) {
       this.remoteDragFiles.delete(slotId);
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
@@ -755,7 +756,7 @@ export class LocalBridgeCore implements CoreInstance {
     }
   }
 
-  async mountMediaFile(slotId: number, file: BridgeDragFileLike): Promise<void> {
+  async mountMediaFile(slotId: number, file: ServerDragFileLike): Promise<void> {
     await this.mountDragFile(slotId, file);
   }
 
@@ -813,7 +814,7 @@ export class LocalBridgeCore implements CoreInstance {
         return Uint8Array.from(obj.bytes as number[]);
       }
     }
-    throw new Error("Bridge save_state response missing binary payload");
+    throw new Error("Server save_state response missing binary payload");
   }
 
   async loadState(bytes: Uint8Array): Promise<void> {
@@ -844,7 +845,7 @@ export class LocalBridgeCore implements CoreInstance {
     });
   }
 
-  async setVideoMode(mode: BridgeVideoMode): Promise<void> {
+  async setVideoMode(mode: ServerVideoMode): Promise<void> {
     this.activeVideoMode = mode;
     await this.sendControl("set_video_mode", { mode });
   }
@@ -862,7 +863,7 @@ export class LocalBridgeCore implements CoreInstance {
     return resp.result;
   }
 
-  /** Sends an explicit AudioWatermark report to the bridge for loopback DRC pacing. */
+  /** Sends an explicit AudioWatermark report to the server for loopback DRC pacing. */
   sendAudioWatermark(): boolean {
     if (!this.connected || !this.ws || !this.audioSink) return false;
     const wm = this.audioSink.getWatermark();
@@ -887,44 +888,44 @@ export class LocalBridgeCore implements CoreInstance {
 
     let msg;
     try {
-      msg = decodeBridgeMessage(bytes);
+      msg = decodeServerMessage(bytes);
     } catch (err) {
       this.callbacks.onNotice?.(
-        `Bridge protocol decode error: ${err instanceof Error ? err.message : String(err)}`,
+        `Server protocol decode error: ${err instanceof Error ? err.message : String(err)}`,
         "warn",
       );
       return;
     }
 
     switch (msg.type) {
-      case BridgeMsgType.AuthOk: {
+      case ServerMsgType.AuthOk: {
         if (this.handshakePending) {
           clearTimeout(this.handshakePending.timer);
           const pending = this.handshakePending;
           this.handshakePending = null;
           this.authInfo = msg.payload;
           this.isConnected = true;
-          this.callbacks.onConnected?.(msg.payload, this.activeHostPort ?? DEFAULT_BRIDGE_HOST_PORT);
+          this.callbacks.onConnected?.(msg.payload, this.activeHostPort ?? DEFAULT_SERVER_HOST_PORT);
           pending.resolve(msg.payload);
         }
         break;
       }
 
-      case BridgeMsgType.Error: {
-        this.callbacks.onBridgeError?.(msg.payload);
+      case ServerMsgType.Error: {
+        this.callbacks.onServerError?.(msg.payload);
         if (this.handshakePending) {
           this.failHandshake(new Error(`${msg.payload.code}: ${msg.payload.message}`));
         } else {
           this.inFlightFrames = Math.max(0, this.inFlightFrames - 1);
           this.callbacks.onNotice?.(
-            `Bridge error (${msg.payload.code}): ${msg.payload.message}`,
+            `Server error (${msg.payload.code}): ${msg.payload.message}`,
             "error",
           );
         }
         break;
       }
 
-      case BridgeMsgType.ControlResp: {
+      case ServerMsgType.ControlResp: {
         const pending = this.pendingRpcs.get(msg.payload.reqId);
         if (pending) {
           this.pendingRpcs.delete(msg.payload.reqId);
@@ -938,20 +939,20 @@ export class LocalBridgeCore implements CoreInstance {
         break;
       }
 
-      case BridgeMsgType.VideoPacket: {
+      case ServerMsgType.VideoPacket: {
         try {
           this.videoPresenter.presentPacket(msg.payload);
           this.callbacks.onVideoFrame?.(msg.payload);
         } catch (err) {
           this.callbacks.onNotice?.(
-            `Bridge video frame error: ${err instanceof Error ? err.message : String(err)}`,
+            `Server video frame error: ${err instanceof Error ? err.message : String(err)}`,
             "warn",
           );
         }
         break;
       }
 
-      case BridgeMsgType.AudioPacket: {
+      case ServerMsgType.AudioPacket: {
         if (this.audioSink && msg.payload.sampleFrames > 0) {
           const stereo = decodeAudioPacketToStereoFloat32(msg.payload);
           this.audioSink.pushStereoFloat32(stereo, msg.payload.sampleRate);
@@ -964,12 +965,12 @@ export class LocalBridgeCore implements CoreInstance {
         break;
       }
 
-      case BridgeMsgType.BlockReadReq: {
+      case ServerMsgType.BlockReadReq: {
         await this.handleBlockReadReq(msg.payload);
         break;
       }
 
-      case BridgeMsgType.FrameMeta: {
+      case ServerMsgType.FrameMeta: {
         this.inFlightFrames = Math.max(0, this.inFlightFrames - 1);
         this.dispatchFrameMeta(msg.payload);
         break;
@@ -980,7 +981,7 @@ export class LocalBridgeCore implements CoreInstance {
     }
   }
 
-  private async handleBlockReadReq(req: BridgeBlockReadReq): Promise<void> {
+  private async handleBlockReadReq(req: ServerBlockReadReq): Promise<void> {
     if (!this.ws || this.ws.readyState !== WS_OPEN) return;
 
     const file = this.remoteDragFiles.get(req.slotId);
@@ -988,7 +989,7 @@ export class LocalBridgeCore implements CoreInstance {
       this.ws.send(
         encodeBlockReadResp({
           reqId: req.reqId,
-          status: BridgeBlockReadStatus.IoError,
+          status: ServerBlockReadStatus.IoError,
           data: new Uint8Array(0),
         }),
       );
@@ -1000,7 +1001,7 @@ export class LocalBridgeCore implements CoreInstance {
       this.ws.send(
         encodeBlockReadResp({
           reqId: req.reqId,
-          status: BridgeBlockReadStatus.Eof,
+          status: ServerBlockReadStatus.Eof,
           data: new Uint8Array(0),
         }),
       );
@@ -1015,7 +1016,7 @@ export class LocalBridgeCore implements CoreInstance {
       this.ws.send(
         encodeBlockReadResp({
           reqId: req.reqId,
-          status: BridgeBlockReadStatus.Ok,
+          status: ServerBlockReadStatus.Ok,
           data: new Uint8Array(buf),
         }),
       );
@@ -1024,14 +1025,14 @@ export class LocalBridgeCore implements CoreInstance {
       this.ws.send(
         encodeBlockReadResp({
           reqId: req.reqId,
-          status: BridgeBlockReadStatus.IoError,
+          status: ServerBlockReadStatus.IoError,
           data: new Uint8Array(0),
         }),
       );
     }
   }
 
-  private dispatchFrameMeta(meta: BridgeFrameMeta): void {
+  private dispatchFrameMeta(meta: ServerFrameMeta): void {
     let audioFillPct = 0;
     if (this.audioSink) {
       const wm = this.audioSink.getWatermark();
@@ -1046,9 +1047,9 @@ export class LocalBridgeCore implements CoreInstance {
       coreMs: meta.coreMs,
       gpuMs: meta.gpuMs,
       encodeMs: meta.encodeMs,
-      jitLabel: formatBridgeJitBackend(meta.jitMode),
-      videoModeLabel: formatBridgeVideoTier(meta.videoTier),
-      gpuLabel: formatBridgeGpuBackend(meta.gpuBackend),
+      jitLabel: formatServerJitBackend(meta.jitMode),
+      videoModeLabel: formatServerVideoTier(meta.videoTier),
+      gpuLabel: formatServerGpuBackend(meta.gpuBackend),
       videoTier: meta.videoTier,
       persistentDirty: meta.persistentDirty,
       rewindActive: meta.rewindActive,
@@ -1098,7 +1099,7 @@ export class LocalBridgeCore implements CoreInstance {
   private rejectAllPendingRpcs(reason: string): void {
     for (const [reqId, entry] of this.pendingRpcs.entries()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error(`Bridge RPC ${reqId} aborted: ${reason}`));
+      entry.reject(new Error(`Server RPC ${reqId} aborted: ${reason}`));
     }
     this.pendingRpcs.clear();
   }

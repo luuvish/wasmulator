@@ -27,8 +27,8 @@ export class AudioEngine {
   private userMuted = false;
   private running = false;
   private gestureHookAttached = false;
-  private bridgePortBufferedFrames = 0;
-  private bridgePortCapacityFrames = AUDIO_RING_CAPACITY_FRAMES;
+  private serverPortBufferedFrames = 0;
+  private serverPortCapacityFrames = AUDIO_RING_CAPACITY_FRAMES;
 
   get sampleRate(): number {
     return this.ctx ? this.ctx.sampleRate : 48000;
@@ -87,9 +87,9 @@ export class AudioEngine {
     this.workletNode.connect(this.gainNode);
     this.workletNode.port.onmessage = (ev: MessageEvent) => {
       const data = ev.data as { type?: string; fillFrames?: number; capacityFrames?: number } | null;
-      if (data && data.type === "bridge-fill") {
-        this.bridgePortBufferedFrames = Math.max(0, Number(data.fillFrames) || 0);
-        this.bridgePortCapacityFrames = Math.max(
+      if (data && data.type === "server-fill") {
+        this.serverPortBufferedFrames = Math.max(0, Number(data.fillFrames) || 0);
+        this.serverPortCapacityFrames = Math.max(
           1,
           Number(data.capacityFrames) || AUDIO_RING_CAPACITY_FRAMES,
         );
@@ -165,16 +165,16 @@ export class AudioEngine {
   }
 
   clearBuffer(): void {
-    this.bridgePortBufferedFrames = 0;
+    this.serverPortBufferedFrames = 0;
     this.sabRing?.clear();
     this.workletNode?.port.postMessage({ type: "clear" });
   }
 
   /**
-   * Pushes uncompressed interleaved stereo Float32 PCM frames from the Local Native Bridge
+   * Pushes uncompressed interleaved stereo Float32 PCM frames from the Local Native Server
    * directly into the active AudioWorklet ring buffer (SAB primary or port fallback).
    */
-  pushBridgePcm(interleavedStereo: Float32Array): void {
+  pushServerPcm(interleavedStereo: Float32Array): void {
     const frames = interleavedStereo.length >> 1;
     if (frames <= 0) return;
     if (this.sabRing) {
@@ -184,18 +184,18 @@ export class AudioEngine {
     if (this.workletNode) {
       const copy = new Float32Array(interleavedStereo);
       this.workletNode.port.postMessage(
-        { type: "bridge-pcm", samples: copy },
+        { type: "server-pcm", samples: copy },
         [copy.buffer],
       );
-      this.bridgePortBufferedFrames = Math.min(
-        this.bridgePortCapacityFrames,
-        this.bridgePortBufferedFrames + frames,
+      this.serverPortBufferedFrames = Math.min(
+        this.serverPortCapacityFrames,
+        this.serverPortBufferedFrames + frames,
       );
     }
   }
 
-  /** Reports current AudioWorklet ring buffer fill level for BridgeProtocol AudioWatermark. */
-  getBridgeWatermark(): { readonly bufferedFrames: number; readonly capacityFrames: number } {
+  /** Reports current AudioWorklet ring buffer fill level for LocalServerProtocol AudioWatermark. */
+  getServerWatermark(): { readonly bufferedFrames: number; readonly capacityFrames: number } {
     if (this.sabRing) {
       return {
         bufferedFrames: this.sabRing.availableReadFrames(),
@@ -203,8 +203,8 @@ export class AudioEngine {
       };
     }
     return {
-      bufferedFrames: this.bridgePortBufferedFrames,
-      capacityFrames: this.bridgePortCapacityFrames,
+      bufferedFrames: this.serverPortBufferedFrames,
+      capacityFrames: this.serverPortCapacityFrames,
     };
   }
 

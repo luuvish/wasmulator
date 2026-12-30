@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Dynamic per-system WASM loader & Hybrid ABI bridge aligned 100% with crates/wasm-bridge:
+// Dynamic per-system WASM loader & Hybrid ABI bridge aligned 100% with crates/core/wasm-abi:
 // - Control/metadata plane via wasm-bindgen (`export_wasm_machine!` class)
 // - Hot per-frame data plane via Raw Linear Memory pointer views with `memory_epoch` growth tracking
 // - Sync BlockStorage host callbacks (`host_block_read` / `host_block_write` / `host_block_flush`)
@@ -522,7 +522,7 @@ export function readBridgeRumble(bridge: WasmMachineBridge): RumbleState {
 }
 
 /**
- * Wraps a live `wasm-bindgen` Hybrid ABI machine instance (`crates/wasm-bridge`) with
+ * Wraps a live `wasm-bindgen` Hybrid ABI machine instance (`crates/core/wasm-abi`) with
  * zero-allocation Raw Linear Memory views that refresh safely whenever `memory.grow()`
  * bumps `memory_epoch`.
  */
@@ -2229,7 +2229,7 @@ export function resolveAssetUrl(path: string, baseHref?: string): string {
 
 /**
  * Dynamically loads `/wasm/wasmulator-<system>.js` + `/wasm/wasmulator-<system>.wasm`
- * (produced by `wasm-pack --target web` or `wasm-bindgen --target web` over `crates/wasm-bridge`).
+ * (produced by `wasm-pack --target web` or `wasm-bindgen --target web` over `crates/core/wasm-abi`).
  * Resolves module URLs to full origin-qualified URLs so Vite dev's `injectQuery` does not append
  * `?import` onto static `public/wasm/*` ES modules (which Vite dev rejects with HTTP 500).
  * Gracefully falls back to the built-in interactive MockCore if the compiled artifact

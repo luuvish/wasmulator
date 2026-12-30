@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Mirror of crates/core-api platform contracts for apps/web.
+// Mirror of crates/core/api platform contracts for apps/web.
 
 export const enum SystemId {
   Nes = 1,

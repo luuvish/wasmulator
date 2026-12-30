@@ -1094,7 +1094,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         const audio = core.getAudioSamples();
         audioFillPct = pushAudioToTransport(audio, msg.muteAudio);
 
-        // When backed by WasmHybridCore (`crates/wasm-bridge`), Rust handles Dirty-Page XOR + lz4
+        // When backed by WasmHybridCore (`crates/core/wasm-abi`), Rust handles Dirty-Page XOR + lz4
         // rewind natively inside `run_frame()` with zero WASM->JS heap allocation.
         if (
           !core.handlesNativeRewind &&

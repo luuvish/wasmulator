@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyDirtyTilesToRgba,
-  BridgeVideoPresenter,
   encodeDirtyTileStream,
   lz4DecompressBlock,
-  probeBridgeWebCodecsCapabilities,
-  type BridgeCanvasLike,
+  probeServerWebCodecsCapabilities,
+  ServerVideoPresenter,
   type DirtyTileRecord,
-} from "../src/bridge/lz4-tile-decoder.js";
-import { BridgeVideoCodec } from "../src/bridge/protocol.js";
+  type ServerCanvasLike,
+} from "../src/server/lz4-tile-decoder.js";
+import { ServerVideoCodec } from "../src/server/protocol.js";
 
 /** Helper to encode an arbitrary literal-only raw LZ4 block (matches lz4_flex raw block spec). */
 function buildLz4LiteralOnlyBlock(data: Uint8Array): Uint8Array {
@@ -171,7 +171,7 @@ test("32x32 dirty-tile framebuffer reconstruction (RawRgba + RawDirtyTiles + Lz4
   }
 
   let blitCount = 0;
-  const fakeCanvas: BridgeCanvasLike = {
+  const fakeCanvas: ServerCanvasLike = {
     width: 1,
     height: 1,
     getContext() {
@@ -187,13 +187,13 @@ test("32x32 dirty-tile framebuffer reconstruction (RawRgba + RawDirtyTiles + Lz4
     },
   };
 
-  const presenter = new BridgeVideoPresenter({ primaryCanvas: fakeCanvas });
+  const presenter = new ServerVideoPresenter({ primaryCanvas: fakeCanvas });
 
   // Frame 1: full RawRgba
   presenter.presentPacket({
     frameSeq: 1,
     displayId: 0,
-    codec: BridgeVideoCodec.RawRgba,
+    codec: ServerVideoCodec.RawRgba,
     width,
     height,
     tileSize: 32,
@@ -242,7 +242,7 @@ test("32x32 dirty-tile framebuffer reconstruction (RawRgba + RawDirtyTiles + Lz4
   presenter.presentPacket({
     frameSeq: 2,
     displayId: 0,
-    codec: BridgeVideoCodec.RawDirtyTiles,
+    codec: ServerVideoCodec.RawDirtyTiles,
     width,
     height,
     tileSize: 32,
@@ -281,7 +281,7 @@ test("32x32 dirty-tile framebuffer reconstruction (RawRgba + RawDirtyTiles + Lz4
   presenter.presentPacket({
     frameSeq: 3,
     displayId: 0,
-    codec: BridgeVideoCodec.Lz4DirtyTiles,
+    codec: ServerVideoCodec.Lz4DirtyTiles,
     width,
     height,
     tileSize: 32,
@@ -302,7 +302,7 @@ test("32x32 dirty-tile framebuffer reconstruction (RawRgba + RawDirtyTiles + Lz4
   presenter.presentPacket({
     frameSeq: 4,
     displayId: 1,
-    codec: BridgeVideoCodec.RawRgba,
+    codec: ServerVideoCodec.RawRgba,
     width: 48,
     height: 32,
     tileSize: 32,
@@ -330,20 +330,20 @@ test("32x32 dirty-tile framebuffer reconstruction (RawRgba + RawDirtyTiles + Lz4
   presenter.dispose();
 });
 
-test("BridgeVideoPresenter decodes Tier B WebCodecs H.264/AV1 with keyframe gating and falls back gracefully when unavailable", async () => {
+test("ServerVideoPresenter decodes Tier B WebCodecs H.264/AV1 with keyframe gating and falls back gracefully when unavailable", async () => {
   // 1. Graceful fallback when WebCodecs is unavailable
-  const capsAbsent = await probeBridgeWebCodecsCapabilities({});
+  const capsAbsent = await probeServerWebCodecsCapabilities({});
   assert.deepEqual(capsAbsent, { h264: false, av1: false });
 
   let fallbackReasons: string[] = [];
-  const noWebCodecsPresenter = new BridgeVideoPresenter({
+  const noWebCodecsPresenter = new ServerVideoPresenter({
     env: {},
     onTierBFallback: (_codec, reason) => fallbackReasons.push(reason),
   });
   const okAbsent = noWebCodecsPresenter.presentPacket({
     frameSeq: 1,
     displayId: 0,
-    codec: BridgeVideoCodec.H264AnnexB,
+    codec: ServerVideoCodec.H264AnnexB,
     width: 1280,
     height: 720,
     tileSize: 0,
@@ -415,10 +415,10 @@ test("BridgeVideoPresenter decodes Tier B WebCodecs H.264/AV1 with keyframe gati
     VideoDecoder: MockVideoDecoder as unknown as WebCodecsVideoDecoderCtor,
     EncodedVideoChunk: MockEncodedVideoChunk as unknown as WebCodecsEncodedVideoChunkCtor,
   };
-  const caps = await probeBridgeWebCodecsCapabilities(env);
+  const caps = await probeServerWebCodecsCapabilities(env);
   assert.deepEqual(caps, { h264: true, av1: false });
 
-  const mockCanvas: BridgeCanvasLike = {
+  const mockCanvas: ServerCanvasLike = {
     width: 640,
     height: 480,
     getContext() {
@@ -431,13 +431,13 @@ test("BridgeVideoPresenter decodes Tier B WebCodecs H.264/AV1 with keyframe gati
     },
   };
 
-  const presenter = new BridgeVideoPresenter({ primaryCanvas: mockCanvas, env });
+  const presenter = new ServerVideoPresenter({ primaryCanvas: mockCanvas, env });
 
   // Delta frame before first keyframe is ignored cleanly
   const deltaFirst = presenter.presentPacket({
     frameSeq: 1,
     displayId: 0,
-    codec: BridgeVideoCodec.H264AnnexB,
+    codec: ServerVideoCodec.H264AnnexB,
     width: 1280,
     height: 720,
     tileSize: 0,
@@ -453,7 +453,7 @@ test("BridgeVideoPresenter decodes Tier B WebCodecs H.264/AV1 with keyframe gati
   const keyOk = presenter.presentPacket({
     frameSeq: 2,
     displayId: 0,
-    codec: BridgeVideoCodec.H264AnnexB,
+    codec: ServerVideoCodec.H264AnnexB,
     width: 1280,
     height: 720,
     tileSize: 0,

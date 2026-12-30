@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Fixed-size 128-byte binary InputFrame encoder/decoder matching crates/core-api/src/input.rs
+// Fixed-size 128-byte binary InputFrame encoder/decoder matching crates/core/api/src/input.rs
 // bit-for-bit, plus backward-compatible 64-byte v1 InputFrame decoder (WMOV v1 compat).
 
 import type { KeyboardLayoutId } from "./types.js";
@@ -215,7 +215,7 @@ function clampI16(v: number): number {
 
 /**
  * Packs an InputFrame into the canonical 128-byte little-endian binary wire layout
- * matching `crates/core-api/src/input.rs` with zero heap allocations:
+ * matching `crates/core/api/src/input.rs` with zero heap allocations:
  * - `0..16`: `pad_buttons` (`[u32; 4]` LE)
  * - `16..64`: `pad_axes` (`[[i16; 6]; 4]` LE: `[LX, LY, RX, RY, LT, RT]` per port)
  * - `64..66`: `pointer_x` (`i16` LE)

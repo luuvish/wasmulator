@@ -140,7 +140,7 @@ function framesEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export function encodeWmov(movie: WmovMovie): Uint8Array {
-  // Exact crates/runtime-common/src/movie.rs WMOV v2 128-byte delta-mask RLE wire format:
+  // Exact crates/core/runtime/src/movie.rs WMOV v2 128-byte delta-mask RLE wire format:
   // [count: u32 LE][mask_lo: u64 LE][mask_hi: u64 LE][changed byte values in ascending index 0..127]
   // where [mask_lo, mask_hi] is identical to u128 LE (20-byte run header).
   const runs: Array<{ count: number; frame: Uint8Array }> = [];

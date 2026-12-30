@@ -56,7 +56,7 @@ export interface WcovDecodedOverlay {
 
 /**
  * Performs a lightweight header check for the canonical 32-byte `WCOV` v1 overlay format
- * matching `crates/runtime-common/src/cow_storage.rs`.
+ * matching `crates/core/runtime/src/cow_storage.rs`.
  */
 export function isValidWcovOverlay(bytes: Uint8Array): boolean {
   if (bytes.byteLength < WCOV_HEADER_BYTES) {
@@ -83,7 +83,7 @@ export function isValidWcovOverlay(bytes: Uint8Array): boolean {
 
 /**
  * Encodes sparse dirty CoW blocks into the canonical 32-byte-header `WCOV` v1 container
- * matching `crates/runtime-common/src/cow_storage.rs` bit-for-bit:
+ * matching `crates/core/runtime/src/cow_storage.rs` bit-for-bit:
  * - `0..4`:   Magic `"WCOV"`
  * - `4..6`:   Format version (`u16 LE`, `1`)
  * - `6..8`:   Flags (`u16 LE`, `0` = raw uncompressed, bit 0 = LZ4)
@@ -162,7 +162,7 @@ export function encodeWcovOverlay(params: {
 
 /**
  * Decodes and CRC32C-verifies a sparse 32-byte-header `WCOV` v1 overlay container
- * matching `crates/runtime-common/src/cow_storage.rs`.
+ * matching `crates/core/runtime/src/cow_storage.rs`.
  */
 export function decodeWcovOverlay(bytes: Uint8Array): WcovDecodedOverlay {
   if (bytes.byteLength < WCOV_HEADER_BYTES) {

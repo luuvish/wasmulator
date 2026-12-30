@@ -11,7 +11,7 @@ import {
 } from "../../abi/types.js";
 import type { FastForwardMode, RewindMode } from "../../pacing/frame-pacer.js";
 
-export type PanelTabId = "none" | "display" | "input" | "storage" | "cheats" | "movie" | "bridge";
+export type PanelTabId = "none" | "display" | "input" | "storage" | "cheats" | "movie" | "server";
 
 export interface ToolbarState {
   systemSlug: SystemSlug;
@@ -33,8 +33,8 @@ export interface ToolbarState {
   syntheticBlowActive: boolean;
   lidClosed: boolean;
   pc98Config?: Pc98RuntimeConfig;
-  bridgeConnected?: boolean;
-  bridgeConnecting?: boolean;
+  serverConnected?: boolean;
+  serverConnecting?: boolean;
 }
 
 export class WmulToolbarElement extends HTMLElement {
@@ -58,8 +58,8 @@ export class WmulToolbarElement extends HTMLElement {
     syntheticBlowActive: false,
     lidClosed: false,
     pc98Config: { ...DEFAULT_PC98_RUNTIME_CONFIG },
-    bridgeConnected: false,
-    bridgeConnecting: false,
+    serverConnected: false,
+    serverConnecting: false,
   };
 
   private rendered = false;
@@ -121,9 +121,9 @@ export class WmulToolbarElement extends HTMLElement {
           <button
             type="button"
             class="wmul-badge wmul-badge--btn"
-            data-panel="bridge"
-            data-el="bridge-mode-badge"
-            title="Toggle Local Native Bridge pairing panel"
+            data-panel="server"
+            data-el="server-mode-badge"
+            title="Toggle Local Native Server pairing panel"
           >Pure WASM</button>
           <select class="wmul-select" data-el="system" aria-label="Target System">${sysOptions}</select>
           <div class="wmul-toolbar-group" data-el="pc98-toolbar-controls" hidden>
@@ -164,7 +164,7 @@ export class WmulToolbarElement extends HTMLElement {
           <button type="button" class="wmul-tab" data-panel="storage">Storage</button>
           <button type="button" class="wmul-tab" data-panel="cheats">Cheats</button>
           <button type="button" class="wmul-tab" data-panel="movie">Movie</button>
-          <button type="button" class="wmul-tab" data-panel="bridge">Bridge</button>
+          <button type="button" class="wmul-tab" data-panel="server">Server</button>
           <button type="button" class="wmul-btn" data-action="toggle-kbd-capture" data-el="kbd-btn" hidden title="Capture Keyboard Matrix (Ctrl+Shift+K / Esc to release)">KBD</button>
           <button type="button" class="wmul-btn" data-action="toggle-mouse-lock" data-el="mouse-btn" hidden title="Lock Mouse (Pointer Lock)">Mouse</button>
           <button type="button" class="wmul-btn" data-el="mic-blow-btn" hidden title="Hold for Synthetic Microphone Blow">Blow Mic</button>
@@ -259,29 +259,29 @@ export class WmulToolbarElement extends HTMLElement {
     if (badge) {
       badge.textContent = this.state.mediaName
         ? this.state.mediaName
-        : this.state.bridgeConnected
+        : this.state.serverConnected
           ? "Native Core"
           : this.state.isMockCore
             ? "Mock Core"
             : "WASM simd128";
       badge.className = `wmul-badge ${
-        this.state.bridgeConnected
-          ? "wmul-badge--bridge"
+        this.state.serverConnected
+          ? "wmul-badge--server"
           : this.state.isMockCore
             ? "wmul-badge--mock"
             : "wmul-badge--wasm"
       }`;
     }
 
-    const bridgeBadge = this.querySelector<HTMLButtonElement>('[data-el="bridge-mode-badge"]');
-    if (bridgeBadge) {
-      bridgeBadge.textContent = this.state.bridgeConnected
-        ? "Native Bridge"
-        : this.state.bridgeConnecting
-          ? "Bridge..."
+    const serverBadge = this.querySelector<HTMLButtonElement>('[data-el="server-mode-badge"]');
+    if (serverBadge) {
+      serverBadge.textContent = this.state.serverConnected
+        ? "Local Server"
+        : this.state.serverConnecting
+          ? "Server..."
           : "Pure WASM";
-      bridgeBadge.className = `wmul-badge wmul-badge--btn ${
-        this.state.bridgeConnected ? "wmul-badge--bridge" : "wmul-badge--wasm"
+      serverBadge.className = `wmul-badge wmul-badge--btn ${
+        this.state.serverConnected ? "wmul-badge--server" : "wmul-badge--wasm"
       }`;
     }
 
