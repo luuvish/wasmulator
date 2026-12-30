@@ -20,10 +20,11 @@
 //!   - `bits 14..=15`: `cull_mode` (`0=None, 1=Small, 2=CullCCW, 3=CullCW`)
 //! - `64`-byte `DcPvr2Vertex` stride (`pos: vec4`, `base_color: vec4`, `offset_color: vec4`,
 //!   `uv_flags: vec4`), `96`-byte `SetUniforms(slot = 0)`, `512`-byte `SetUniforms(slot = 1)`
-//!   128-entry logarithmic fog table, `UploadTexture.flags` (`DC_TEX_FLAG`), reverse-Z linear
-//!   screen-space `pos.z` (`1/w`, `clear_depth = 0.0`, default `GEqual`), per-pixel OIT fragment
-//!   accumulation & back-to-front `1/w` resolve pass, 2-volume modifier shadow mask, punch-through
-//!   alpha test, and 8 offscreen Virtual RTTs (`1..=8`).
+//!   128-entry logarithmic fog table, `UploadTexture.flags` (`DC_TEX_FLAG`), reverse-Z monotonic
+//!   screen-space `pos.z = inv_w / (inv_w + 1.0)` (`pos.w = inv_w`, `clear_depth = 0.0`, default
+//!   `GEqual`), per-pixel OIT fragment accumulation & back-to-front `(z_norm, node_idx)` resolve
+//!   pass preserving submission order on equal-depth ties, 2-volume modifier shadow mask,
+//!   punch-through alpha test, and 8 offscreen Virtual RTTs (`1..=8`).
 
 use std::collections::HashMap;
 
@@ -205,7 +206,9 @@ fn dc_fog_table_lookup(idx: u32) -> f32 {
   return v.w;
 }
 
-fn dc_eval_table_fog(inv_w: f32) -> f32 {
+fn dc_eval_table_fog(z_norm: f32) -> f32 {
+  let z_c = clamp(z_norm, 0.0, 0.999999);
+  let inv_w = z_c / max(1.0 - z_c, 0.000001);
   let density = max(u0.fog_params.x, 0.000001);
   let val = clamp(inv_w * density, 1.0, 255.9999);
   let e = clamp(floor(log2(val)), 0.0, 7.0);
@@ -377,8 +380,13 @@ fn fs_dc_pvr2_opaque(in: VsOut) -> @location(0) vec4<f32> {
     }
   }
 
+  // Opaque passes (`list_type == 0`) always write alpha = 1.0 (consistent with PVR2 opaque
+  // accumulation output), while non-OIT translucent Blend passes (`list_type == 2`) preserve
+  // `shaded.a` for hardware alpha blending. Punch-through discard runs exclusively in
+  // `fs_dc_pvr2_punch_through` (`list_type == 4`).
+  let out_a = select(shaded.a, 1.0, list_type == 0u);
   let _keep = (u0.pvr_params.x + u0.pvr_params.y + f32(u0.blend_modes.x + u0.flags_ext.z)) * 0.0;
-  return vec4<f32>(shaded.rgb, clamp(shaded.a + _keep, 0.0, 1.0));
+  return vec4<f32>(shaded.rgb, clamp(out_a + _keep, 0.0, 1.0));
 }
 
 @fragment
@@ -534,30 +542,44 @@ fn fs_dc_pvr2_resolve(in: ResolveVsOut) -> @location(0) vec4<f32> {
     accum = vec4<f32>(accum.rgb * shadow_scale, accum.a);
   }
 
-  // Drain per-pixel OIT linked list (up to 16 fragments), sort back-to-front by inv_w ascending
+  // Drain per-pixel OIT linked list (up to 16 fragments). Prepending via atomicExchange
+  // visits nodes newest -> oldest; record each node's monotonic allocation index (`head`)
+  // so equal-depth fragments resolve in original submission order (oldest -> newest).
   var head: u32 = 0xffffffffu;
   if (pidx < arrayLength(&oit_heads)) {
     head = atomicExchange(&oit_heads[pidx], 0xffffffffu);
   }
   var frags: array<DcOitNode, 16>;
+  var frag_ids: array<u32, 16>;
   var count: u32 = 0u;
   while (head != 0xffffffffu && count < 16u) {
     let n = oit_nodes[head];
     frags[count] = n;
+    frag_ids[count] = head;
     count = count + 1u;
     head = n.next;
   }
 
-  // Insertion sort ascending by inv_w (smaller inv_w = farther, larger inv_w = nearer)
+  // Insertion sort back-to-front by (depth ascending, node_idx ascending):
+  // smaller depth = farther (blended first); equal-depth ties preserve painter's
+  // submission order (smaller node_idx = older blended first, newest blended on top).
   for (var i: u32 = 1u; i < count; i = i + 1u) {
     let key = frags[i];
+    let key_id = frag_ids[i];
     let key_z = bitcast<f32>(key.depth_bits);
     var j: u32 = i;
-    while (j > 0u && bitcast<f32>(frags[j - 1u].depth_bits) > key_z) {
-      frags[j] = frags[j - 1u];
-      j = j - 1u;
+    while (j > 0u) {
+      let prev_z = bitcast<f32>(frags[j - 1u].depth_bits);
+      if (prev_z > key_z || (prev_z == key_z && frag_ids[j - 1u] > key_id)) {
+        frags[j] = frags[j - 1u];
+        frag_ids[j] = frag_ids[j - 1u];
+        j = j - 1u;
+      } else {
+        break;
+      }
     }
     frags[j] = key;
+    frag_ids[j] = key_id;
   }
 
   for (var k: u32 = 0u; k < count; k = k + 1u) {
@@ -860,14 +882,36 @@ pub(crate) fn detect_dc_display_dimensions(cmd_bytes: &[u8]) -> (u16, u16) {
     (DC_PVR2_BASE_WIDTH, DC_PVR2_BASE_HEIGHT)
 }
 
+/// Encodes an unbounded positive `1/w` depth value into strictly monotonic `(0, 1)` `z_norm`
+/// (`inv_w / (inv_w + 1.0)`), matching `dc-pvr2`'s locked `DcPvr2Vertex.pos.z` contract.
+#[cfg(test)]
+#[inline]
+pub(crate) fn encode_dc_z_norm(inv_w: f32) -> f32 {
+    let w = if inv_w.is_finite() {
+        inv_w.max(1e-6)
+    } else {
+        1e-6
+    };
+    w / (w + 1.0)
+}
+
+/// Recovers unbounded `1/w` from monotonic `z_norm = inv_w / (inv_w + 1.0)` (matching
+/// `DC_PVR2_WGSL::dc_eval_table_fog`).
+#[inline]
+pub(crate) fn decode_dc_z_norm_to_inv_w(z_norm: f32) -> f32 {
+    let z_c = z_norm.clamp(0.0, 0.999_999);
+    z_c / (1.0 - z_c).max(0.000_001)
+}
+
 /// Exact PowerVR2 128-entry logarithmic fog table lookup matching `DC_PVR2_WGSL`.
 pub(crate) fn eval_dc_table_fog(
-    inv_w: f32,
+    z_norm: f32,
     fog_table: &[f32; DC_PVR2_FOG_TABLE_ENTRIES],
     density: f32,
     clamp_min: f32,
     clamp_max: f32,
 ) -> f32 {
+    let inv_w = decode_dc_z_norm_to_inv_w(z_norm);
     let safe_density = density.max(1e-6);
     let val = (inv_w * safe_density).clamp(1.0, 255.9999);
     let e = val.log2().floor().clamp(0.0, 7.0);
@@ -925,7 +969,8 @@ struct SwDcOitFrag {
     g: f32,
     b: f32,
     a: f32,
-    inv_w: f32,
+    z_norm: f32,
+    submit_order: u32,
     src_mode: u8,
     dst_mode: u8,
     shadow_affected: bool,
@@ -1163,9 +1208,13 @@ pub(crate) fn execute_dc_pvr2_software(
 
         if !oit_buckets.is_empty() {
             for (&pidx, frags) in oit_buckets.iter_mut() {
-                // Sort ascending by inv_w: smaller inv_w = farther (blended first),
-                // larger inv_w = nearer (blended last).
-                frags.sort_by(|a, b| a.inv_w.total_cmp(&b.inv_w));
+                // Sort ascending by (z_norm, submit_order): smaller z_norm = farther
+                // (blended first); equal-depth ties preserve original painter's order.
+                frags.sort_by(|a, b| {
+                    a.z_norm
+                        .total_cmp(&b.z_norm)
+                        .then_with(|| a.submit_order.cmp(&b.submit_order))
+                });
                 let mask = mv_mask[pidx];
                 let in_shadow = modvol_on && (mask & 3) != 0 && (mask & 4) == 0;
                 let off = pidx * 4;
@@ -1207,7 +1256,7 @@ pub(crate) fn execute_dc_pvr2_software(
     struct SwVert {
         sx: f32,
         sy: f32,
-        inv_w: f32,
+        z_norm: f32,
         persp_inv_w: f32,
         base: [f32; 4],
         offset: [f32; 4],
@@ -1228,12 +1277,12 @@ pub(crate) fn execute_dc_pvr2_software(
         let rf = |o: usize| read_f32_le(verts, base_off + o);
         let ndc_x = rf(0);
         let ndc_y = rf(4);
-        let inv_w = rf(8).clamp(0.0, 1.0);
+        let z_norm = rf(8).clamp(0.0, 1.0);
         let persp_inv_w = rf(12).max(1e-6);
         Some(SwVert {
             sx: vp[0] + (ndc_x * 0.5 + 0.5) * vp[2],
             sy: vp[1] + (0.5 - ndc_y * 0.5) * vp[3],
-            inv_w,
+            z_norm,
             persp_inv_w,
             base: [rf(16), rf(20), rf(24), rf(28)],
             offset: [rf(32), rf(36), rf(40), rf(44)],
@@ -1337,10 +1386,16 @@ pub(crate) fn execute_dc_pvr2_software(
                 } else {
                     (b0, b1, b2)
                 };
-                let frag_inv_w = (b0 * v0.inv_w + b1 * v1.inv_w + b2 * v2.inv_w).clamp(0.0, 1.0);
+                // Evaluate linear screen-space depth in relative form (`z0 + b1*(z1-z0) + b2*(z2-z0)`)
+                // matching GPU plane-equation interpolation so constant-depth coplanar triangles have
+                // zero barycentric rounding error (bit-exact `z0`).
+                let frag_z_norm = (v0.z_norm
+                    + b1 * (v1.z_norm - v0.z_norm)
+                    + b2 * (v2.z_norm - v0.z_norm))
+                    .clamp(0.0, 1.0);
                 let pidx = (py as usize) * w + (px as usize);
 
-                if !dc_depth_test_pass(depth_func, frag_inv_w, depth_buf[pidx]) {
+                if !dc_depth_test_pass(depth_func, frag_z_norm, depth_buf[pidx]) {
                     continue;
                 }
 
@@ -1431,7 +1486,7 @@ pub(crate) fn execute_dc_pvr2_software(
 
                 if fog_mode == DC_FOG_TABLE || fog_mode == DC_FOG_TABLE2 {
                     let fog_a = eval_dc_table_fog(
-                        frag_inv_w,
+                        frag_z_norm,
                         fog_table,
                         slot0.fog_params[0],
                         slot0.fog_params[1],
@@ -1468,12 +1523,14 @@ pub(crate) fn execute_dc_pvr2_software(
                     *oit_accumulated = true;
                     let list = oit_buckets.entry(pidx).or_default();
                     if list.len() < DC_OIT_MAX_FRAGS_PER_PIXEL {
+                        let submit_order = list.len() as u32;
                         list.push(SwDcOitFrag {
                             r: quantize_f32_rgba8(r),
                             g: quantize_f32_rgba8(g),
                             b: quantize_f32_rgba8(b),
                             a: quantize_f32_rgba8(a),
-                            inv_w: frag_inv_w,
+                            z_norm: frag_z_norm,
+                            submit_order,
                             src_mode: (slot0.blend_modes[0] & 7) as u8,
                             dst_mode: (slot0.blend_modes[1] & 7) as u8,
                             shadow_affected,
@@ -1499,15 +1556,16 @@ pub(crate) fn execute_dc_pvr2_software(
                     target_buf[off + 2] = quantize_u8(src[2] * sf[2] + dst[2] * df[2]);
                     target_buf[off + 3] = quantize_u8(src[3] * sf[3] + dst[3] * df[3]);
                     if depth_write {
-                        depth_buf[pidx] = frag_inv_w;
+                        depth_buf[pidx] = frag_z_norm;
                     }
                 } else {
+                    let out_a = if list_type == DC_LIST_OPAQUE { 1.0 } else { a };
                     target_buf[off] = quantize_u8(r);
                     target_buf[off + 1] = quantize_u8(g);
                     target_buf[off + 2] = quantize_u8(b);
-                    target_buf[off + 3] = quantize_u8(a);
+                    target_buf[off + 3] = quantize_u8(out_a);
                     if depth_write {
-                        depth_buf[pidx] = frag_inv_w;
+                        depth_buf[pidx] = frag_z_norm;
                     }
                     if shadow_affected {
                         mv_mask[pidx] |= 8;
@@ -2887,11 +2945,12 @@ mod tests {
             (x1, y0, uv[2], uv[3]),
             (x1, y1, uv[2], uv[1]),
         ];
+        let z_norm = encode_dc_z_norm(inv_w);
         let mut out = Vec::with_capacity(6 * DC_PVR2_VERTEX_STRIDE as usize);
         for (x, y, u, v) in pts {
             push_dc_vtx(
                 &mut out,
-                [x, y, inv_w, inv_w],
+                [x, y, z_norm, inv_w],
                 base,
                 offset,
                 [u, v, tex_env as f32, pt_ref],
@@ -2906,11 +2965,30 @@ mod tests {
         base: [f32; 4],
         offset: [f32; 4],
     ) -> Vec<u8> {
+        let z_norm = encode_dc_z_norm(inv_w);
         let mut out = Vec::with_capacity(3 * DC_PVR2_VERTEX_STRIDE as usize);
         for (x, y) in pts {
-            push_dc_vtx(&mut out, [x, y, inv_w, inv_w], base, offset, [0.0; 4]);
+            push_dc_vtx(&mut out, [x, y, z_norm, inv_w], base, offset, [0.0; 4]);
         }
         out
+    }
+
+    fn compute_psnr_db(a: &[u8], b: &[u8]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        if a.is_empty() {
+            return f64::INFINITY;
+        }
+        let mut sq_err = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = x as f64 - y as f64;
+            sq_err += d * d;
+        }
+        let mse = sq_err / (a.len() as f64);
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * ((255.0 * 255.0) / mse).log10()
+        }
     }
 
     fn pack_fog_table(entries: &[f32; DC_PVR2_FOG_TABLE_ENTRIES]) -> [u8; DC_PVR2_UNIFORM_SLOT1_BYTES] {
@@ -3008,8 +3086,11 @@ mod tests {
         assert!(DC_PVR2_WGSL.contains("fn vs_dc_pvr2_resolve("));
         assert!(DC_PVR2_WGSL.contains("fn fs_dc_pvr2_resolve("));
         assert!(DC_PVR2_WGSL.contains("dc_eval_table_fog(in.pos.z)"));
+        assert!(DC_PVR2_WGSL.contains("let inv_w = z_c / max(1.0 - z_c, 0.000001);"));
         assert!(DC_PVR2_WGSL.contains("bitcast<u32>(in.pos.z)"));
         assert!(DC_PVR2_WGSL.contains("select(col.a, fog_a, fog_mode == 3u)"));
+        assert!(DC_PVR2_WGSL.contains("select(shaded.a, 1.0, list_type == 0u)"));
+        assert!(DC_PVR2_WGSL.contains("prev_z == key_z && frag_ids[j - 1u] > key_id"));
 
         // Default resolution (no Slot 0) must be (640, 480) at 1x and (1280, 960) at 2x.
         let mut cmd = GpuCommandBuffer::with_capacity(256);
@@ -3699,14 +3780,14 @@ mod tests {
         let fog_table = [0.25f32; DC_PVR2_FOG_TABLE_ENTRIES];
         let fog_bytes = pack_fog_table(&fog_table);
 
-        let run_fog = |fog_mode: u8| -> (Vec<u8>, Vec<u8>) {
+        let run_fog = |list_type: u16, fog_mode: u8| -> (Vec<u8>, Vec<u8>) {
             let mut cmd = GpuCommandBuffer::with_capacity(2048);
             cmd.push_begin_pass(0, 3, 0xFF00_0000, 0.0);
             cmd.push_set_viewport(0.0, 0.0, fb_w as f32, fb_h as f32, 0.0, 1.0);
             cmd.push_set_scissor(0, 0, fb_w, fb_h);
             cmd.push_set_uniforms(1, &fog_bytes);
             let flags = pack_dc_flags(
-                DC_LIST_OPAQUE,
+                list_type,
                 true,
                 DC_DEPTH_GEQUAL,
                 true,
@@ -3717,10 +3798,15 @@ mod tests {
                 false,
                 DC_CULL_NONE,
             );
+            let blend_modes = if list_type == DC_LIST_TRANSLUCENT {
+                [DC_BLEND_ONE as u32, DC_BLEND_ZERO as u32, 0, 0]
+            } else {
+                [DC_BLEND_SRC_ALPHA as u32, DC_BLEND_INV_SRC_ALPHA as u32, 0, 0]
+            };
             let s0 = pack_dc_slot0(
                 [0.2, 0.4, 0.8, 1.0], // fog_color (TABLE / TABLE2)
                 [0.0, 1.0, 0.0, 1.0], // fog_vertex_color (VERTEX)
-                [DC_BLEND_SRC_ALPHA as u32, DC_BLEND_INV_SRC_ALPHA as u32, 0, 0],
+                blend_modes,
                 [fb_w as f32, fb_h as f32, 0.5, 0.5],
                 [128.0, 0.0, 1.0, 1.0],
                 [flags as u32, 0, 0, display_ctrl],
@@ -3751,21 +3837,33 @@ mod tests {
             )
         };
 
-        // TABLE (0): mix((1,0,0), (0.2,0.4,0.8), 0.25) = (0.8, 0.1, 0.2) -> ~(204, 26, 51, 255)
-        let (h_t0, s_t0) = run_fog(DC_FOG_TABLE);
+        // TABLE (0) on Opaque: mix((1,0,0), (0.2,0.4,0.8), 0.25) = (0.8, 0.1, 0.2) -> ~(204, 26, 51, 255)
+        let (h_t0, s_t0) = run_fog(DC_LIST_OPAQUE, DC_FOG_TABLE);
         let c_t0 = px_at(&h_t0, fb_w, 160, 120);
         assert!(c_t0[0].abs_diff(204) <= 2 && c_t0[1].abs_diff(26) <= 2 && c_t0[2].abs_diff(51) <= 2);
-        assert_eq!(c_t0[3], 255, "TABLE fog must preserve original alpha");
+        assert_eq!(c_t0[3], 255, "TABLE fog on opaque must output alpha = 255");
         assert_dc_rgba_parity(&h_t0, &s_t0, 2, "TABLE fog parity");
 
-        // TABLE2 (3): same RGB, but alpha = fog_a = 0.25 -> ~64!
-        let (h_t2, s_t2) = run_fog(DC_FOG_TABLE2);
+        // TABLE2 (3) on Opaque: PVR2 opaque pass still writes alpha = 1.0 (255)!
+        let (h_t2_opq, s_t2_opq) = run_fog(DC_LIST_OPAQUE, DC_FOG_TABLE2);
+        let c_t2_opq = px_at(&h_t2_opq, fb_w, 160, 120);
+        assert!(
+            c_t2_opq[0].abs_diff(204) <= 2 && c_t2_opq[3] == 255,
+            "Opaque pass with TABLE2 must still write alpha = 255, got {c_t2_opq:?}"
+        );
+        assert_dc_rgba_parity(&h_t2_opq, &s_t2_opq, 2, "TABLE2 opaque parity");
+
+        // TABLE2 (3) on Translucent (ONE, ZERO): same RGB, and alpha = fog_a = 0.25 -> ~64!
+        let (h_t2, s_t2) = run_fog(DC_LIST_TRANSLUCENT, DC_FOG_TABLE2);
         let c_t2 = px_at(&h_t2, fb_w, 160, 120);
-        assert!(c_t2[0].abs_diff(204) <= 2 && c_t2[3].abs_diff(64) <= 2, "TABLE2 fog must set col.a = fog_a (~64), got {c_t2:?}");
-        assert_dc_rgba_parity(&h_t2, &s_t2, 2, "TABLE2 fog parity");
+        assert!(
+            c_t2[0].abs_diff(204) <= 2 && c_t2[3].abs_diff(64) <= 2,
+            "TABLE2 fog on translucent must set col.a = fog_a (~64), got {c_t2:?}"
+        );
+        assert_dc_rgba_parity(&h_t2, &s_t2, 2, "TABLE2 translucent fog parity");
 
         // VERTEX (1): mix((1,0,0), (0,1,0), 0.5) = (0.5, 0.5, 0.0, 1.0) -> ~(128, 128, 0, 255)
-        let (h_v, s_v) = run_fog(DC_FOG_VERTEX);
+        let (h_v, s_v) = run_fog(DC_LIST_OPAQUE, DC_FOG_VERTEX);
         let c_v = px_at(&h_v, fb_w, 160, 120);
         assert!(c_v[0].abs_diff(128) <= 2 && c_v[1].abs_diff(128) <= 2 && c_v[3] == 255);
         assert_dc_rgba_parity(&h_v, &s_v, 2, "VERTEX fog parity");
@@ -4157,8 +4255,8 @@ mod tests {
         cmd.push_bind_texture(0, tex_hash);
 
         let flags = pack_dc_flags(
-            DC_LIST_OPAQUE,
-            true,
+            DC_LIST_TRANSLUCENT,
+            false,
             DC_DEPTH_GEQUAL,
             true,
             true,
@@ -4169,10 +4267,11 @@ mod tests {
             DC_CULL_NONE,
         );
         // Deliberately pass tex_flags = 0 in Slot 0 to verify UploadTexture.flags propagates cleanly!
+        // Use translucent (ONE, ZERO) blend to observe exact shaded.a = 1.0 * base.a = 128 directly.
         let s0 = pack_dc_slot0(
             [0.0; 4],
             [0.0; 4],
-            [1, 0, 0, 0],
+            [DC_BLEND_ONE as u32, DC_BLEND_ZERO as u32, 0, 0],
             [fb_w as f32, fb_h as f32, 0.5, 0.5],
             [128.0, 0.0, 1.0, 1.0],
             [flags as u32, 0, 0, display_ctrl],
@@ -4224,5 +4323,554 @@ mod tests {
             );
         }
         assert_dc_rgba_parity(&rh.rgba, &rs.rgba, 2, "DC_TEX_FLAG + tex_env_mode parity");
+    }
+
+    #[test]
+    fn dc_pvr2_oit_equal_depth_coplanar_submission_order_parity() {
+        let fb_w = 320u16;
+        let fb_h = 240u16;
+        let display_ctrl =
+            DC_DISPLAY_CTRL_VGA | DC_DISPLAY_CTRL_OIT_ENABLED | DC_DISPLAY_CTRL_MODVOL_ENABLED;
+
+        let mut cmd = GpuCommandBuffer::with_capacity(8192);
+        cmd.push_begin_pass(0, 3, 0xFF00_0000, 0.0);
+        cmd.push_set_viewport(0.0, 0.0, fb_w as f32, fb_h as f32, 0.0, 1.0);
+        cmd.push_set_scissor(0, 0, fb_w, fb_h);
+
+        // Opaque black backdrop at inv_w = 0.2 (z_norm = 0.2 / 1.2)
+        let opq_flags = pack_dc_flags(
+            DC_LIST_OPAQUE,
+            true,
+            DC_DEPTH_GEQUAL,
+            false,
+            false,
+            false,
+            DC_FOG_OFF,
+            false,
+            false,
+            DC_CULL_NONE,
+        );
+        let s0_opq = pack_dc_slot0(
+            [0.0; 4],
+            [0.0; 4],
+            [DC_BLEND_SRC_ALPHA as u32, DC_BLEND_INV_SRC_ALPHA as u32, 0, 0],
+            [fb_w as f32, fb_h as f32, 0.5, 0.5],
+            [128.0, 0.0, 1.0, 1.0],
+            [opq_flags as u32, 0, 0, display_ctrl],
+        );
+        cmd.push_bind_pipeline(ShaderPipelineId::DcPvr2, opq_flags);
+        cmd.push_set_uniforms(0, &s0_opq);
+        let bg = make_dc_quad(
+            -1.0,
+            -1.0,
+            1.0,
+            1.0,
+            0.2,
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        );
+        cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, &bg);
+        cmd.push_draw_arrays(3, 0, 6);
+
+        // OIT translucent pipeline
+        let tr_flags = pack_dc_flags(
+            DC_LIST_TRANSLUCENT,
+            false,
+            DC_DEPTH_GEQUAL,
+            true,
+            false,
+            false,
+            DC_FOG_OFF,
+            true,
+            false,
+            DC_CULL_NONE,
+        );
+        let s0_tr = pack_dc_slot0(
+            [0.0; 4],
+            [0.0; 4],
+            [DC_BLEND_SRC_ALPHA as u32, DC_BLEND_INV_SRC_ALPHA as u32, 0, 0],
+            [fb_w as f32, fb_h as f32, 0.5, 0.5],
+            [128.0, 0.0, 1.0, 1.0],
+            [tr_flags as u32, 0, 0, display_ctrl],
+        );
+        cmd.push_bind_pipeline(ShaderPipelineId::DcPvr2, tr_flags);
+        cmd.push_set_uniforms(0, &s0_tr);
+
+        // Region 1 (left: x in [-0.9, -0.35]): 3 coplanar translucent quads A -> B -> C at
+        // IDENTICAL inv_w = 1.0 (z_norm = 0.5) submitted in 3 separate draw calls.
+        // Painter's order [A(Red 0.5), B(Green 0.5), C(Blue 0.5)] over black uniquely yields
+        // RGB = (0.125, 0.25, 0.5) ~= (32, 64, 128) — newest C wins on top!
+        let quad_a = make_dc_quad(
+            -0.9,
+            -0.6,
+            -0.35,
+            0.6,
+            1.0,
+            [1.0, 0.0, 0.0, 0.5],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        );
+        let quad_b = make_dc_quad(
+            -0.9,
+            -0.6,
+            -0.35,
+            0.6,
+            1.0,
+            [0.0, 1.0, 0.0, 0.5],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        );
+        let quad_c = make_dc_quad(
+            -0.9,
+            -0.6,
+            -0.35,
+            0.6,
+            1.0,
+            [0.0, 0.0, 1.0, 0.5],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        );
+        for q in [&quad_a, &quad_b, &quad_c] {
+            cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, q);
+            cmd.push_draw_arrays(3, 0, 6);
+        }
+
+        // Region 2 (center: x in [-0.25, 0.25]): kos-test.elf regression repro — coplanar
+        // opaque-alpha translucent blue bar submitted BEFORE yellow A1 text at identical
+        // inv_w = 1.0 (z_norm = 0.5). Yellow text MUST survive on top (255, 255, 0), NOT blue!
+        let bar_blue = make_dc_quad(
+            -0.25,
+            -0.6,
+            0.25,
+            0.6,
+            1.0,
+            [0.0, 0.2, 0.8, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        );
+        let text_yellow = make_dc_quad(
+            -0.18,
+            -0.3,
+            0.18,
+            0.3,
+            1.0,
+            [1.0, 1.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        );
+        cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, &bar_blue);
+        cmd.push_draw_arrays(3, 0, 6);
+        cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, &text_yellow);
+        cmd.push_draw_arrays(3, 0, 6);
+
+        // Region 3 (right: x in [0.35, 0.9]): mixed depths + equal-depth tie at inv_w = 2.0
+        // (z_norm = 2/3) submitted in scrambled depth order within a single draw batch:
+        //   1) Near White (inv_w=5.0, a=0.25) — must sort LAST
+        //   2) Coplanar A Red (inv_w=2.0, a=1.0) — must sort 2nd
+        //   3) Far Magenta (inv_w=0.4, a=1.0) — must sort 1st (occluded by A)
+        //   4) Coplanar B Cyan (inv_w=2.0, a=0.5) — must sort 3rd (over A -> 0.5, 0.5, 0.5)
+        //   5) Coplanar C Yellow (inv_w=2.0, a=0.5) — must sort 4th (over B -> 0.75, 0.75, 0.25)
+        //   After Near White (a=0.25): (0.8125, 0.8125, 0.4375) ~= (207, 207, 112).
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&make_dc_quad(
+            0.35,
+            -0.6,
+            0.9,
+            0.6,
+            5.0,
+            [1.0, 1.0, 1.0, 0.25],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        ));
+        mixed.extend_from_slice(&make_dc_quad(
+            0.35,
+            -0.6,
+            0.9,
+            0.6,
+            2.0,
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        ));
+        mixed.extend_from_slice(&make_dc_quad(
+            0.35,
+            -0.6,
+            0.9,
+            0.6,
+            0.4,
+            [1.0, 0.0, 1.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        ));
+        mixed.extend_from_slice(&make_dc_quad(
+            0.35,
+            -0.6,
+            0.9,
+            0.6,
+            2.0,
+            [0.0, 1.0, 1.0, 0.5],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        ));
+        mixed.extend_from_slice(&make_dc_quad(
+            0.35,
+            -0.6,
+            0.9,
+            0.6,
+            2.0,
+            [1.0, 1.0, 0.0, 0.5],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        ));
+        cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 30, &mixed);
+        cmd.push_draw_arrays(3, 0, 30);
+        cmd.push_end_pass();
+
+        let mut host = HostWgpuRenderer::new();
+        let mut sw = HostWgpuRenderer::new_software_fallback();
+
+        for scale in [1u8, 2u8] {
+            let rh = host.execute_wgp1(cmd.as_bytes(), scale).unwrap();
+            let rs = sw.execute_wgp1(cmd.as_bytes(), scale).unwrap();
+            assert!(host.last_dc_oit_resolved());
+            assert!(sw.last_dc_oit_resolved());
+            let tw = fb_w * scale as u16;
+            let th = fb_h * scale as u16;
+
+            for (tag, res) in [("wgpu", &rh), ("sw", &rs)] {
+                // Region 1 center (NDC -0.625, 0.0) -> x = tw * 3 / 16
+                let r1 = px_at(&res.rgba, tw, (tw * 3) / 16, th / 2);
+                assert!(
+                    r1[0].abs_diff(32) <= 2 && r1[1].abs_diff(64) <= 2 && r1[2].abs_diff(128) <= 2,
+                    "{tag} @{scale}x equal-depth A->B->C expected ~(32, 64, 128), got {r1:?}"
+                );
+                // Region 2 center (NDC 0.0, 0.0): yellow text over blue bar
+                let r2_text = px_at(&res.rgba, tw, tw / 2, th / 2);
+                assert!(
+                    r2_text[0] >= 253 && r2_text[1] >= 253 && r2_text[2] <= 2,
+                    "{tag} @{scale}x kos-test yellow text over coplanar blue bar erased: {r2_text:?}"
+                );
+                // Region 2 border (NDC 0.0, 0.45): blue bar outside yellow text
+                let r2_bar = px_at(&res.rgba, tw, tw / 2, (th * 27) / 100);
+                assert!(
+                    r2_bar[0] <= 2 && r2_bar[1].abs_diff(51) <= 2 && r2_bar[2].abs_diff(204) <= 2,
+                    "{tag} @{scale}x blue bar region expected ~(0, 51, 204), got {r2_bar:?}"
+                );
+                // Region 3 center (NDC +0.625, 0.0) -> x = tw * 13 / 16
+                let r3 = px_at(&res.rgba, tw, (tw * 13) / 16, th / 2);
+                assert!(
+                    r3[0].abs_diff(207) <= 2
+                        && r3[1].abs_diff(207) <= 2
+                        && r3[2].abs_diff(112) <= 2,
+                    "{tag} @{scale}x mixed-depth + coplanar tie expected ~(207, 207, 112), got {r3:?}"
+                );
+            }
+
+            let psnr = compute_psnr_db(&rh.rgba, &rs.rgba);
+            eprintln!(
+                "[dc-pvr2-oit-equal-depth] backend={:?} scale={scale}x PSNR={psnr:.2} dB",
+                host.backend_kind()
+            );
+            assert!(
+                psnr >= 45.0,
+                "equal-depth OIT parity @{scale}x PSNR {psnr:.2} dB < 45 dB"
+            );
+            assert_dc_rgba_parity(&rh.rgba, &rs.rgba, 2, &format!("OIT equal-depth @{scale}x"));
+        }
+    }
+
+    #[test]
+    fn dc_pvr2_unbounded_inv_w_depth_ordering_and_table_fog_inversion() {
+        // 1. Direct monotonic z_norm encoding & dc_eval_table_fog inversion checks
+        let samples = [0.5f32, 1.0, 1.8, 2.0, 5.0, 8.0];
+        let mut prev_z = 0.0f32;
+        for &iw in &samples {
+            let z = encode_dc_z_norm(iw);
+            assert!(
+                z > prev_z && z < 1.0,
+                "z_norm({iw})={z} must be strictly monotonic in (0, 1)"
+            );
+            let recovered = decode_dc_z_norm_to_inv_w(z);
+            assert!(
+                (recovered - iw).abs() <= 1e-4,
+                "decode(encode({iw}))={recovered} diverged"
+            );
+            prev_z = z;
+        }
+
+        // Linear ramp fog table `table[i] = i / 127.0` with density = 16.0:
+        // inv_w = 0.5 -> val=8 (idx 48), 1.0 -> val=16 (idx 64),
+        // inv_w = 2.0 -> val=32 (idx 80), 8.0 -> val=128 (idx 112).
+        let mut ramp_table = [0.0f32; DC_PVR2_FOG_TABLE_ENTRIES];
+        for (i, entry) in ramp_table.iter_mut().enumerate() {
+            *entry = (i as f32) / 127.0;
+        }
+        let fog_checks: [(f32, usize); 4] = [(0.5, 48), (1.0, 64), (2.0, 80), (8.0, 112)];
+        for &(iw, expected_idx) in &fog_checks {
+            let z_norm = encode_dc_z_norm(iw);
+            let got = eval_dc_table_fog(z_norm, &ramp_table, 16.0, 0.0, 1.0);
+            let want = (expected_idx as f32) / 127.0;
+            assert!(
+                (got - want).abs() <= 1e-4,
+                "eval_dc_table_fog(z_norm({iw})={z_norm}) = {got}, expected {want} (idx {expected_idx})"
+            );
+        }
+
+        // 2. End-to-end Wgpu + SoftwareFallback unbounded inv_w > 1.0 depth ordering +
+        //    opaque alpha = 1.0 (no PT discard on opaque) + table fog inversion!
+        let fb_w = 320u16;
+        let fb_h = 240u16;
+        let display_ctrl = DC_DISPLAY_CTRL_VGA | DC_DISPLAY_CTRL_OIT_ENABLED;
+        let fog_bytes = pack_fog_table(&ramp_table);
+
+        let mut cmd = GpuCommandBuffer::with_capacity(8192);
+        cmd.push_begin_pass(0, 3, 0xFF00_0000, 0.0);
+        cmd.push_set_viewport(0.0, 0.0, fb_w as f32, fb_h as f32, 0.0, 1.0);
+        cmd.push_set_scissor(0, 0, fb_w, fb_h);
+        cmd.push_set_uniforms(1, &fog_bytes);
+
+        // Top half (y in [0.1, 0.9]): unbounded inv_w > 1.0 depth ordering & opaque alpha = 1.0
+        let opq_gt = pack_dc_flags(
+            DC_LIST_OPAQUE,
+            true,
+            DC_DEPTH_GREATER,
+            true, // base.a = 0.1 < pt_ref 0.5 -> opaque MUST NOT discard & MUST write alpha = 255!
+            false,
+            false,
+            DC_FOG_OFF,
+            false,
+            false,
+            DC_CULL_NONE,
+        );
+        let s0_opq_gt = pack_dc_slot0(
+            [0.0; 4],
+            [0.0; 4],
+            [DC_BLEND_SRC_ALPHA as u32, DC_BLEND_INV_SRC_ALPHA as u32, 0, 0],
+            [fb_w as f32, fb_h as f32, 0.5, 0.5],
+            [16.0, 0.0, 1.0, 1.0],
+            [opq_gt as u32, 0, 0, display_ctrl],
+        );
+        cmd.push_bind_pipeline(ShaderPipelineId::DcPvr2, opq_gt);
+        cmd.push_set_uniforms(0, &s0_opq_gt);
+
+        // Top-left (x in [-0.9, -0.1]): inv_w = 1.8 (Blue) then inv_w = 2.0 (Yellow, alpha=0.1) with GREATER.
+        // Previously [0,1] clamp collapsed both to 1.0 and GREATER rejected Yellow!
+        let box_1p8 = make_dc_quad(
+            -0.9,
+            0.1,
+            -0.1,
+            0.9,
+            1.8,
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        );
+        let hud_2p0 = make_dc_quad(
+            -0.9,
+            0.1,
+            -0.1,
+            0.9,
+            2.0,
+            [1.0, 1.0, 0.0, 0.1],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.5,
+        );
+        cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, &box_1p8);
+        cmd.push_draw_arrays(3, 0, 6);
+        cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, &hud_2p0);
+        cmd.push_draw_arrays(3, 0, 6);
+
+        // Top-right (x in [0.1, 0.9]): Opaque at inv_w = 2.0 (Red), then PunchThrough at
+        // inv_w = 5.0 (Green, alpha=0.9 > pt_ref 0.5) with GREATER, then Opaque at inv_w = 1.8 (Blue).
+        let base_2p0 = make_dc_quad(
+            0.1,
+            0.1,
+            0.9,
+            0.9,
+            2.0,
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        );
+        cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, &base_2p0);
+        cmd.push_draw_arrays(3, 0, 6);
+
+        let pt_gt = pack_dc_flags(
+            DC_LIST_PUNCH_THROUGH,
+            true,
+            DC_DEPTH_GREATER,
+            true,
+            false,
+            false,
+            DC_FOG_OFF,
+            false,
+            false,
+            DC_CULL_NONE,
+        );
+        let s0_pt_gt = pack_dc_slot0(
+            [0.0; 4],
+            [0.0; 4],
+            [DC_BLEND_SRC_ALPHA as u32, DC_BLEND_INV_SRC_ALPHA as u32, 0, 0],
+            [fb_w as f32, fb_h as f32, 0.5, 0.5],
+            [16.0, 0.0, 1.0, 1.0],
+            [pt_gt as u32, 0, 0, display_ctrl],
+        );
+        cmd.push_bind_pipeline(ShaderPipelineId::DcPvr2, pt_gt);
+        cmd.push_set_uniforms(0, &s0_pt_gt);
+        let pt_5p0 = make_dc_quad(
+            0.1,
+            0.1,
+            0.9,
+            0.9,
+            5.0,
+            [0.0, 1.0, 0.0, 0.9],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.5,
+        );
+        cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, &pt_5p0);
+        cmd.push_draw_arrays(3, 0, 6);
+
+        // Behind inv_w = 5.0: inv_w = 2.0 Blue MUST be rejected!
+        cmd.push_bind_pipeline(ShaderPipelineId::DcPvr2, opq_gt);
+        cmd.push_set_uniforms(0, &s0_opq_gt);
+        let behind_2p0 = make_dc_quad(
+            0.1,
+            0.1,
+            0.9,
+            0.9,
+            2.0,
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            0,
+            0.0,
+        );
+        cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, &behind_2p0);
+        cmd.push_draw_arrays(3, 0, 6);
+
+        // Bottom half (y in [-0.9, -0.1]): 4 strips with TABLE fog (density=16.0, fog_color=white,
+        // base_color=black) at inv_w = 0.5, 1.0, 2.0, 8.0 to verify GPU + SW z_norm -> inv_w inversion!
+        let fog_flags = pack_dc_flags(
+            DC_LIST_OPAQUE,
+            true,
+            DC_DEPTH_GEQUAL,
+            false,
+            false,
+            false,
+            DC_FOG_TABLE,
+            false,
+            false,
+            DC_CULL_NONE,
+        );
+        let s0_fog = pack_dc_slot0(
+            [1.0, 1.0, 1.0, 1.0],
+            [0.0; 4],
+            [DC_BLEND_SRC_ALPHA as u32, DC_BLEND_INV_SRC_ALPHA as u32, 0, 0],
+            [fb_w as f32, fb_h as f32, 0.5, 0.5],
+            [16.0, 0.0, 1.0, 1.0],
+            [fog_flags as u32, 0, 0, display_ctrl],
+        );
+        cmd.push_bind_pipeline(ShaderPipelineId::DcPvr2, fog_flags);
+        cmd.push_set_uniforms(0, &s0_fog);
+        let x_bands: [(f32, f32, f32, u8); 4] = [
+            (-0.95, -0.55, 0.5, 96),  // idx 48 -> round(48/127 * 255) = 96
+            (-0.45, -0.05, 1.0, 129), // idx 64 -> round(64/127 * 255) = 129
+            (0.05, 0.45, 2.0, 161),   // idx 80 -> round(80/127 * 255) = 161
+            (0.55, 0.95, 8.0, 225),   // idx 112 -> round(112/127 * 255) = 225
+        ];
+        for &(x0, x1, iw, _) in &x_bands {
+            let strip = make_dc_quad(
+                x0,
+                -0.9,
+                x1,
+                -0.1,
+                iw,
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0; 4],
+                [0.0; 4],
+                0,
+                0.0,
+            );
+            cmd.push_upload_vertices(DC_PVR2_VERTEX_STRIDE as u16, 6, &strip);
+            cmd.push_draw_arrays(3, 0, 6);
+        }
+        cmd.push_end_pass();
+
+        let mut host = HostWgpuRenderer::new();
+        let mut sw = HostWgpuRenderer::new_software_fallback();
+        let rh = host.execute_wgp1(cmd.as_bytes(), 1).unwrap();
+        let rs = sw.execute_wgp1(cmd.as_bytes(), 1).unwrap();
+
+        for (tag, res) in [("wgpu", &rh), ("sw", &rs)] {
+            // Top-left (NDC -0.5, +0.5 -> x=80, y=60): inv_w=2.0 Yellow beats 1.8 Blue, not PT-discarded, alpha=255!
+            let tl = px_at(&res.rgba, fb_w, 80, 60);
+            assert_eq!(
+                tl,
+                [255, 255, 0, 255],
+                "{tag}: inv_w=2.0 must beat 1.8 with GREATER and write opaque alpha=255"
+            );
+            // Top-right (NDC +0.5, +0.5 -> x=240, y=60): inv_w=5.0 PT Green beats 2.0 Red and rejects 2.0 Blue!
+            let tr = px_at(&res.rgba, fb_w, 240, 60);
+            assert!(
+                tr[0] == 0 && tr[1] == 255 && tr[2] == 0,
+                "{tag}: inv_w=5.0 PT Green must beat 2.0 Red/Blue, got {tr:?}"
+            );
+            // Bottom 4 fog bands (NDC y = -0.5 -> y = 180)
+            let band_xs = [40u16, 120, 200, 280];
+            for (idx, (&bx, &(_, _, iw, expected_rgb))) in
+                band_xs.iter().zip(x_bands.iter()).enumerate()
+            {
+                let p = px_at(&res.rgba, fb_w, bx, 180);
+                assert!(
+                    p[0].abs_diff(expected_rgb) <= 2
+                        && p[1].abs_diff(expected_rgb) <= 2
+                        && p[2].abs_diff(expected_rgb) <= 2
+                        && p[3] == 255,
+                    "{tag}: fog band {idx} (inv_w={iw}) expected ~({expected_rgb},{expected_rgb},{expected_rgb},255), got {p:?}"
+                );
+            }
+        }
+        let psnr = compute_psnr_db(&rh.rgba, &rs.rgba);
+        eprintln!(
+            "[dc-pvr2-unbounded-inv-w-fog] backend={:?} PSNR={psnr:.2} dB",
+            host.backend_kind()
+        );
+        assert_dc_rgba_parity(
+            &rh.rgba,
+            &rs.rgba,
+            2,
+            "unbounded inv_w depth + fog inversion parity",
+        );
     }
 }
