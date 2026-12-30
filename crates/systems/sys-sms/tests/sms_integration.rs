@@ -602,7 +602,8 @@ fn sms_smoke_vint_hint_pause_nmi_joypads_nationalization_and_fm_audio() {
     assert_eq!(dc & 0xC0, 0x80); // P2 Up low (bit 6 = 0), P2 Down high (bit 7 = 1)
     assert_eq!(dd & 0x0F, 0x0F & !((1 << 0) | (1 << 2) | (1 << 3))); // P2 Left, 1, 2 low
 
-    // Verify Export vs Japan $3F nationalization & TH H-counter latching
+    // Verify Export vs Japan $3F nationalization & TH rising-edge (0->1) H-counter latching
+    m.bus_mut().vdp.h_counter_latch = 0;
     m.bus_mut().vdp.line_cycle = 100;
     m.bus_mut().write_io(0x3F, 0x05); // Port A TH=out low (bit1=0,bit5=0), Port B TH=out low (bit3=0,bit7=0)
     assert_eq!(
@@ -610,9 +611,21 @@ fn sms_smoke_vint_hint_pause_nmi_joypads_nationalization_and_fm_audio() {
         0x00,
         "Export SMS must reflect $3F TH=0 into $DD bits 6..7"
     );
+    assert_eq!(
+        m.bus().vdp.read_h_counter(),
+        0,
+        "TH 1->0 falling edge must NOT latch VDP H-counter"
+    );
+    m.bus_mut().vdp.line_cycle = 120;
+    m.bus_mut().write_io(0x3F, 0xA5); // Port A/B TH=out high (0->1 rising edge!)
+    assert_eq!(
+        m.bus().read_port_dd() & 0xC0,
+        0xC0,
+        "Export SMS must reflect $3F TH=1 into $DD bits 6..7"
+    );
     assert!(
         m.bus().vdp.read_h_counter() > 0,
-        "TH 1->0 edge must latch VDP H-counter"
+        "TH 0->1 rising edge must latch VDP H-counter"
     );
 
     // Switch to Japanese SMS FM profile: $DD bits 6..7 MUST stay 1 regardless of $3F!
@@ -630,11 +643,21 @@ fn sms_smoke_vint_hint_pause_nmi_joypads_nationalization_and_fm_audio() {
     m.bus_mut().write_io(0xF2, 0x01); // FM only
     assert_eq!(m.bus_mut().read_io(0xF2), 0x01);
     m.set_video_options(SmsFmMode::Off, true, true);
+    // Reset input to neutral so $DC mirror returns 0xFF when FM is absent
+    let _ = m.bus_mut().apply_input_frame(&neutral);
     assert_eq!(
         m.bus_mut().read_io(0xF2),
         0xFF,
-        "fm_mode=Off must hide FM Sound Unit ($F2 -> $FF)"
+        "fm_mode=Off must hide FM Sound Unit ($F2 mirrors $DC -> $FF when idle)"
     );
+    // When a button is pressed and FM is Off, $F2 mirrors $DC just like real Export SMS hardware!
+    let _ = m.bus_mut().apply_input_frame(&pad_in);
+    assert_eq!(
+        m.bus_mut().read_io(0xF2),
+        m.bus().read_port_dc(),
+        "fm_mode=Off must fall through $F2 reads to $DC joypad mirror"
+    );
+    let _ = m.bus_mut().apply_input_frame(&neutral);
     m.set_profile(SmsProfile::SmsPal);
     m.set_video_options(SmsFmMode::On, true, true);
     assert_eq!(
@@ -1482,4 +1505,175 @@ fn sms_release_throughput_exceeds_25x_realtime() {
             "release throughput {realtime_x:.1}x ({fps:.1} FPS) below 25x realtime target!"
         );
     }
+}
+
+// ============================================================================
+// 10. Phase 11 Hardware Accuracy Regression Tests
+// ============================================================================
+
+#[test]
+fn hardware_regressions_vdp_display_off_ovr_r9_wrap_9th_col_and_tms_quirks() {
+    // 1. Mode 4 Display OFF (R1 bit 6 = 0): OVR still sets on >8 sprites, COL stays clear!
+    let mut vdp = Vdp::new(SmsEffectiveProfile::SmsNtsc);
+    write_vdp_reg(&mut vdp, 0, 0x06);
+    write_vdp_reg(&mut vdp, 1, 0x80); // Display OFF (bit 6 = 0)
+    write_vdp_reg(&mut vdp, 5, 0xFF); // SAT $3F00
+    write_vdp_reg(&mut vdp, 6, 0xFB);
+    set_vdp_vram_write(&mut vdp, 32);
+    for _ in 0..8 {
+        vdp.write_data(0xFF);
+        vdp.write_data(0x00);
+        vdp.write_data(0x00);
+        vdp.write_data(0x00);
+    }
+    set_vdp_vram_write(&mut vdp, 0x3F00);
+    for _ in 0..9 {
+        vdp.write_data(19); // 9 overlapping sprites at y=20
+    }
+    vdp.write_data(0xD0);
+    set_vdp_vram_write(&mut vdp, 0x3F80);
+    for _ in 0..9 {
+        vdp.write_data(50);
+        vdp.write_data(1);
+    }
+    run_vdp_full_frame(&mut vdp);
+    let st = vdp.read_status();
+    assert_ne!(
+        st & 0x40,
+        0,
+        "OVR must still trigger when display is blanked"
+    );
+    assert_eq!(st & 0x20, 0, "COL must NOT trigger when display is blanked");
+
+    // 2. Mode 4 sprite_limit=false: 9th sprite draws visually but does NOT set COL!
+    write_vdp_reg(&mut vdp, 1, 0xC0); // Display ON
+    set_vdp_vram_write(&mut vdp, 0x3F80);
+    for i in 0..8u8 {
+        vdp.write_data(10 + i * 16); // Non-overlapping sprites 0..7
+        vdp.write_data(1);
+    }
+    // 9th sprite overlaps sprite 0 at x=10!
+    vdp.write_data(10);
+    vdp.write_data(1);
+    vdp.sprite_limit = false;
+    run_vdp_full_frame(&mut vdp);
+    let st2 = vdp.read_status();
+    assert_ne!(st2 & 0x40, 0, "OVR must report >8 sprites");
+    assert_eq!(
+        st2 & 0x20,
+        0,
+        "9th sprite must NOT trigger hardware COL even when sprite_limit=false"
+    );
+
+    // 3. Mode 4 192-line R9 >= 224 (0xE0..0xFF): reads rows 28..31 before wrapping at 256 -> 0
+    let mut vdp_r9 = Vdp::new(SmsEffectiveProfile::SmsNtsc);
+    write_vdp_reg(&mut vdp_r9, 0, 0x06);
+    write_vdp_reg(&mut vdp_r9, 1, 0xC0);
+    write_vdp_reg(&mut vdp_r9, 2, 0xFF); // Name table $3800 -> row 28 = $3800 + 28*64 = $3F00
+    write_vdp_reg(&mut vdp_r9, 5, 0x80); // Move SAT away from $3F00 so row 28 is free
+    write_vdp_reg(&mut vdp_r9, 9, 224); // R9 = 224 (row 28!)
+    set_vdp_cram_write(&mut vdp_r9, 1);
+    vdp_r9.write_data(0x03); // Color 1 = red
+    vdp_r9.write_data(0x30); // Color 2 = blue
+    set_vdp_vram_write(&mut vdp_r9, 32);
+    for _ in 0..8 {
+        vdp_r9.write_data(0xFF);
+        vdp_r9.write_data(0x00);
+        vdp_r9.write_data(0x00);
+        vdp_r9.write_data(0x00);
+    }
+    for _ in 0..8 {
+        vdp_r9.write_data(0x00);
+        vdp_r9.write_data(0xFF);
+        vdp_r9.write_data(0x00);
+        vdp_r9.write_data(0x00);
+    }
+    // Row 0 col 0 = Tile 1 (red), Row 28 col 0 ($3F00) = Tile 2 (blue)
+    set_vdp_vram_write(&mut vdp_r9, 0x3800);
+    vdp_r9.write_data(1);
+    vdp_r9.write_data(0);
+    set_vdp_vram_write(&mut vdp_r9, 0x3F00);
+    vdp_r9.write_data(2);
+    vdp_r9.write_data(0);
+    run_vdp_full_frame(&mut vdp_r9);
+    let mut out = vec![0u8; 256 * 192 * 4];
+    vdp_r9.copy_output_frame(&mut out, 256 * 4);
+    assert_eq!(
+        &out[0..4],
+        &sms_cram6_to_rgba(0x30),
+        "R9=224 line y=0 must read row 28 (blue), not row 0"
+    );
+    let row0_y32 = (32 * 256) * 4;
+    assert_eq!(
+        &out[row0_y32..row0_y32 + 4],
+        &sms_cram6_to_rgba(0x03),
+        "R9=224 line y=32 must wrap 256->0 to row 0 (red)"
+    );
+
+    // 4. SG-1000 TMS9918A: R8..R15 mask to R0..R7, and status[4..0] tracks last processed sprite
+    let mut tms = Vdp::new(SmsEffectiveProfile::Sg1000);
+    write_vdp_reg(&mut tms, 0x0F, 0x4E); // 0x0F & 7 == 7 (R7 backdrop!)
+    assert_eq!(
+        tms.regs[7], 0x4E,
+        "SG-1000 must mask VDP register index & 7"
+    );
+    write_vdp_reg(&mut tms, 0, 0x00);
+    write_vdp_reg(&mut tms, 1, 0xC0);
+    write_vdp_reg(&mut tms, 5, 0x36); // SAT $1B00
+    set_vdp_vram_write(&mut tms, 0x1B00);
+    for i in 0..3u8 {
+        tms.write_data(10 + i * 20);
+        tms.write_data(20);
+        tms.write_data(0);
+        tms.write_data(15);
+    }
+    tms.write_data(0xD0); // Terminator at index 3 -> last_idx = 3!
+    run_vdp_full_frame(&mut tms);
+    let tms_st = tms.read_status();
+    assert_eq!(tms_st & 0x40, 0);
+    assert_eq!(
+        tms_st & 0x1F,
+        3,
+        "TMS9918A status[4..0] must record last processed sprite index when no overflow"
+    );
+}
+
+#[test]
+fn hardware_regressions_headerless_sg1000_vs_sms_gg_detection_and_gg_mem_ctrl() {
+    // 1. Headerless SG-1000 ROM containing random [0xDB, 0x00] in tile data, TMS9918A R1=$E0,
+    //    and SG-1000 mirrored WRAM variable access at $FFFE (`LD ($FFFE), A`)!
+    let mut sg_rom = vec![0x00u8; 32 * 1024];
+    // Standard SG-1000 VDP init: LD A, $E0; OUT ($BF), A; LD A, $81; OUT ($BF), A
+    sg_rom[0..8].copy_from_slice(&[0x3E, 0xE0, 0xD3, 0xBF, 0x3E, 0x81, 0xD3, 0xBF]);
+    // SG-1000 mirrored 1 KiB WRAM write at $FFFE (`32 FE FF`) must NOT trigger SMS detection!
+    sg_rom[0x2C..0x2F].copy_from_slice(&[0x32, 0xFE, 0xFF]);
+    // Random [0xDB, 0x00, 0x00] inside tilemap data must NOT false-positive as Game Gear!
+    sg_rom[0x3753..0x3756].copy_from_slice(&[0xDB, 0x00, 0x00]);
+    let sg_hdr = inspect_cartridge_header(&sg_rom);
+    assert_eq!(sg_hdr.detected_profile, SmsEffectiveProfile::Sg1000);
+    assert_eq!(sg_hdr.detected_mapper, MapperKind::Sg1000);
+
+    // 2. Headerless SMS Mode 4 ROM with CRAM write (XOR A; OUT ($BF), A; LD A, $C0; OUT ($BF), A)
+    let mut sms_rom = vec![0x00u8; 32 * 1024];
+    sms_rom[0..7].copy_from_slice(&[0xAF, 0xD3, 0xBF, 0x3E, 0xC0, 0xD3, 0xBF]);
+    let sms_hdr = inspect_cartridge_header(&sms_rom);
+    assert_eq!(sms_hdr.detected_profile, SmsEffectiveProfile::SmsNtsc);
+    assert_eq!(sms_hdr.detected_mapper, MapperKind::Sega);
+
+    // 3. Headerless Game Gear ROM with stereo init (LD A, $FF; OUT ($06), A)
+    let mut gg_rom = vec![0x00u8; 32 * 1024];
+    gg_rom[0..4].copy_from_slice(&[0x3E, 0xFF, 0xD3, 0x06]);
+    let gg_hdr = inspect_cartridge_header(&gg_rom);
+    assert_eq!(gg_hdr.detected_profile, SmsEffectiveProfile::GameGear);
+
+    // 4. Game Gear port $3E bit 4 must NEVER disable Work RAM at $C000..$FFFF
+    let mut m = SmsMachine::new();
+    m.set_profile(SmsProfile::GameGear);
+    m.bus_mut().write_mem(0xC123, 0x5A);
+    m.bus_mut().write_io(0x3E, 0xFF); // Set bit 4 (RAM disable on SMS)
+    assert_eq!(
+        m.bus().peek_mem(0xC123),
+        0x5A,
+        "Game Gear Work RAM must remain accessible regardless of $3E bit 4"
+    );
 }

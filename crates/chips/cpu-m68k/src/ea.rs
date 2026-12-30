@@ -19,10 +19,42 @@ pub enum ResolvedEa {
     /// Address register direct (`An`).
     AddrReg(usize),
     /// Memory location at 32-bit effective address.
-    /// `predec` is true when resolved via `-(An)` (for 68000 low-word-first 32-bit write order).
-    Memory { addr: u32, predec: bool },
+    /// - `predec`: true when resolved via `-(An)` (for 68000 low-word-first 32-bit write order).
+    /// - `is_program`: true for PC-relative `(d16,PC)` / `(d8,PC,Xn)` (Program Space FC).
+    /// - `postinc_long_reg`: on MC68000, `(An)+` `.L` increments `An` after high word succeeds.
+    Memory {
+        addr: u32,
+        predec: bool,
+        is_program: bool,
+        postinc_long_reg: Option<u8>,
+    },
     /// Immediate operand already fetched from the instruction stream.
     Immediate(u32),
+}
+
+/// Exact MC68000 Group 0 Address Error `(saved_pc, pre_cycles)` for a data EA read fault.
+#[inline]
+pub(crate) const fn ea_read_fault_ctx(
+    pc_before_ea: u32,
+    cycles_before_ea: u32,
+    mode: u16,
+    reg: u16,
+    size: Size,
+) -> (u32, u32) {
+    let pc_delta = match mode & 7 {
+        4 => match size {
+            Size::Word => 4,
+            _ => 2,
+        },
+        7 => match reg & 7 {
+            0 => 4,
+            1 => 6,
+            _ => 2,
+        },
+        _ => 2,
+    };
+    let pre_cycles = cycles_before_ea + ea_cycles(mode, reg, Size::Word, false);
+    (pc_before_ea.wrapping_add(pc_delta), pre_cycles)
 }
 
 /// Standard Motorola 68000 EA calculation cycles (excluding base instruction time).
@@ -212,25 +244,39 @@ impl<A: M68kArch> CpuM68k<A> {
             2 => Ok(ResolvedEa::Memory {
                 addr: self.a[r],
                 predec: false,
+                is_program: false,
+                postinc_long_reg: None,
             }),
             3 => {
                 let addr = self.a[r];
-                self.a[r] = addr.wrapping_add(stack_aligned_step(r, size));
+                let deferred = !A::IS_68030 && size == Size::Long;
+                if !deferred {
+                    self.a[r] = addr.wrapping_add(stack_aligned_step(r, size));
+                }
                 Ok(ResolvedEa::Memory {
                     addr,
                     predec: false,
+                    is_program: false,
+                    postinc_long_reg: if deferred { Some(r as u8) } else { None },
                 })
             }
             4 => {
                 let addr = self.a[r].wrapping_sub(stack_aligned_step(r, size));
                 self.a[r] = addr;
-                Ok(ResolvedEa::Memory { addr, predec: true })
+                Ok(ResolvedEa::Memory {
+                    addr,
+                    predec: true,
+                    is_program: false,
+                    postinc_long_reg: None,
+                })
             }
             5 => {
                 let disp = (self.fetch_ext_word(bus)? as i16) as i32 as u32;
                 Ok(ResolvedEa::Memory {
                     addr: self.a[r].wrapping_add(disp),
                     predec: false,
+                    is_program: false,
+                    postinc_long_reg: None,
                 })
             }
             6 => {
@@ -239,6 +285,8 @@ impl<A: M68kArch> CpuM68k<A> {
                 Ok(ResolvedEa::Memory {
                     addr,
                     predec: false,
+                    is_program: false,
+                    postinc_long_reg: None,
                 })
             }
             _ => match r {
@@ -247,6 +295,8 @@ impl<A: M68kArch> CpuM68k<A> {
                     Ok(ResolvedEa::Memory {
                         addr,
                         predec: false,
+                        is_program: false,
+                        postinc_long_reg: None,
                     })
                 }
                 1 => {
@@ -256,6 +306,8 @@ impl<A: M68kArch> CpuM68k<A> {
                     Ok(ResolvedEa::Memory {
                         addr,
                         predec: false,
+                        is_program: false,
+                        postinc_long_reg: None,
                     })
                 }
                 2 => {
@@ -264,6 +316,8 @@ impl<A: M68kArch> CpuM68k<A> {
                     Ok(ResolvedEa::Memory {
                         addr: base.wrapping_add(disp),
                         predec: false,
+                        is_program: true,
+                        postinc_long_reg: None,
                     })
                 }
                 3 => {
@@ -273,6 +327,8 @@ impl<A: M68kArch> CpuM68k<A> {
                     Ok(ResolvedEa::Memory {
                         addr,
                         predec: false,
+                        is_program: true,
+                        postinc_long_reg: None,
                     })
                 }
                 4 => {
@@ -442,12 +498,52 @@ impl<A: M68kArch> CpuM68k<A> {
             ResolvedEa::DataReg(r) => Ok(self.d[r] & size.mask()),
             ResolvedEa::AddrReg(r) => Ok(self.a[r] & size.mask()),
             ResolvedEa::Immediate(v) => Ok(v & size.mask()),
-            ResolvedEa::Memory { addr, .. } => match size {
+            ResolvedEa::Memory {
+                addr,
+                is_program,
+                postinc_long_reg,
+                ..
+            } => match size {
                 Size::Byte => Ok(u32::from(self.read_data8(bus, addr)?)),
-                Size::Word => Ok(u32::from(self.read_data16(bus, addr)?)),
-                Size::Long => self.read_data32(bus, addr),
+                Size::Word => Ok(u32::from(
+                    self.read_data16(bus, addr)
+                        .map_err(|f| f.with_is_program(is_program))?,
+                )),
+                Size::Long => {
+                    let hi = self
+                        .read_data16(bus, addr)
+                        .map_err(|f| f.with_is_program(is_program))?;
+                    if let Some(r) = postinc_long_reg {
+                        let idx = usize::from(r);
+                        self.a[idx] = self.a[idx].wrapping_add(4);
+                    }
+                    let lo = self
+                        .read_data16(bus, addr.wrapping_add(2))
+                        .map_err(|f| f.with_is_program(is_program))?;
+                    Ok((u32::from(hi) << 16) | u32::from(lo))
+                }
             },
         }
+    }
+
+    /// Read from a [`ResolvedEa`] while annotating any MC68000 Group 0 Address Error
+    /// with exact hardware `(saved_pc, pre_cycles)`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_ea_checked<B: BusM68k>(
+        &mut self,
+        bus: &mut B,
+        ea: ResolvedEa,
+        size: Size,
+        pc_before_ea: u32,
+        cycles_before_ea: u32,
+        mode: u16,
+        reg: u16,
+    ) -> Result<u32, CpuFault> {
+        let (saved_pc, pre_cycles) =
+            ea_read_fault_ctx(pc_before_ea, cycles_before_ea, mode, reg, size);
+        self.read_ea(bus, ea, size)
+            .map_err(|f| f.with_addr_ctx(saved_pc, pre_cycles))
     }
 
     /// Write a value of width `size` to a [`ResolvedEa`].
@@ -471,7 +567,7 @@ impl<A: M68kArch> CpuM68k<A> {
                 };
                 Ok(())
             }
-            ResolvedEa::Memory { addr, predec } => match size {
+            ResolvedEa::Memory { addr, predec, .. } => match size {
                 Size::Byte => self.write_data8(bus, addr, val as u8),
                 Size::Word => self.write_data16(bus, addr, val as u16),
                 Size::Long => {

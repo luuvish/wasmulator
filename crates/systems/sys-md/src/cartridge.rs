@@ -989,12 +989,17 @@ fn parse_cart_header(rom: &[u8]) -> MdCartHeader {
     }
 
     let console = ascii_field(&rom[0x100..0x110]);
+    let domestic_title = ascii_field(&rom[0x120..0x150]);
     let product_code = ascii_field(&rom[0x180..0x18E]);
     let detected_region = detect_region_from_header(&rom[0x1F0..0x200]);
 
     let ssf2_mapper = rom.len() > 0x40_0000 || console.starts_with("SEGA SSF");
-    let has_svp =
-        console.contains("SVP") || product_code.contains("SVP") || product_code.contains("T-12056");
+    let has_svp = console.contains("SVP")
+        || domestic_title.starts_with("SVP ")
+        || product_code.contains("SVP")
+        || product_code.contains("MK-1229")
+        || product_code.contains("G-7001")
+        || product_code.contains("T-12056");
 
     let mut has_sram = false;
     let mut sram_battery = false;

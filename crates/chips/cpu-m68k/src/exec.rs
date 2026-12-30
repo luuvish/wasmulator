@@ -45,8 +45,11 @@ impl<A: M68kArch> CpuM68k<A> {
             OpKind::Ori | OpKind::Andi | OpKind::Subi | OpKind::Addi | OpKind::Eori => {
                 let size = Size::from_bits(op >> 6).unwrap_or(Size::Word);
                 let imm = self.fetch_immediate(bus, size)?;
+                let pc_before_ea = self.pc;
+                let imm_cycles = if size == Size::Long { 8 } else { 4 };
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
-                let dst = self.read_ea(bus, ea, size)?;
+                let dst =
+                    self.read_ea_checked(bus, ea, size, pc_before_ea, imm_cycles, mode, reg)?;
                 let (res, ccr) = match kind {
                     OpKind::Ori => {
                         let v = (dst | imm) & size.mask();
@@ -70,13 +73,17 @@ impl<A: M68kArch> CpuM68k<A> {
                     }
                 };
                 self.set_ccr(ccr);
-                self.write_ea(bus, ea, size, res)?;
-                self.advance_prefetch(bus)?;
-                let cycles = match (ea, size, kind) {
-                    (ResolvedEa::DataReg(_), Size::Long, OpKind::Andi) => 14,
-                    (ResolvedEa::DataReg(_), Size::Long, _) => 16,
-                    (ResolvedEa::DataReg(_), _, _) => 8,
-                    (_, Size::Long, _) => 20 + ea_cycles(mode, reg, size, false),
+                if !A::IS_68030 && matches!(ea, ResolvedEa::Memory { .. }) {
+                    self.advance_prefetch(bus)?;
+                    self.write_ea_rmw_68000(bus, ea, size, res)?;
+                } else {
+                    self.write_ea(bus, ea, size, res)?;
+                    self.advance_prefetch(bus)?;
+                }
+                let cycles = match (ea, size) {
+                    (ResolvedEa::DataReg(_), Size::Long) => 16,
+                    (ResolvedEa::DataReg(_), _) => 8,
+                    (_, Size::Long) => 20 + ea_cycles(mode, reg, size, false),
                     _ => 12 + ea_cycles(mode, reg, size, false),
                 };
                 Ok((cycles, false, false))
@@ -84,8 +91,11 @@ impl<A: M68kArch> CpuM68k<A> {
             OpKind::Cmpi => {
                 let size = Size::from_bits(op >> 6).unwrap_or(Size::Word);
                 let imm = self.fetch_immediate(bus, size)?;
+                let pc_before_ea = self.pc;
+                let imm_cycles = if size == Size::Long { 8 } else { 4 };
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
-                let dst = self.read_ea(bus, ea, size)?;
+                let dst =
+                    self.read_ea_checked(bus, ea, size, pc_before_ea, imm_cycles, mode, reg)?;
                 let ccr = alu::cmp(dst, imm, size, self.sr);
                 self.set_ccr(ccr);
                 self.advance_prefetch(bus)?;
@@ -205,12 +215,27 @@ impl<A: M68kArch> CpuM68k<A> {
                         } else {
                             val | mask
                         };
-                        self.write_ea(bus, ea, Size::Byte, u32::from(next))?;
+                        if !A::IS_68030 {
+                            self.advance_prefetch(bus)?;
+                            self.write_ea(bus, ea, Size::Byte, u32::from(next))?;
+                        } else {
+                            self.write_ea(bus, ea, Size::Byte, u32::from(next))?;
+                        }
                     }
-                    let base = if is_btst { 4 } else { 8 } + if is_static { 4 } else { 0 };
+                    let base = if is_btst {
+                        if !is_static && mode == 7 && reg == 4 {
+                            6
+                        } else {
+                            4
+                        }
+                    } else {
+                        8
+                    } + if is_static { 4 } else { 0 };
                     base + ea_cycles(mode, reg, Size::Byte, false)
                 };
-                self.advance_prefetch(bus)?;
+                if A::IS_68030 || mode == 0 || is_btst {
+                    self.advance_prefetch(bus)?;
+                }
                 Ok((cycles, false, false))
             }
 
@@ -270,19 +295,24 @@ impl<A: M68kArch> CpuM68k<A> {
                 let dst_mode = (op >> 6) & 7;
                 let dst_reg = (op >> 9) & 7;
                 let src_ea = self.resolve_ea(bus, mode, reg, size)?;
-                let val = self.read_ea(bus, src_ea, size)?;
+                let val = self.read_ea_checked(bus, src_ea, size, inst_pc, 0, mode, reg)?;
                 if kind == OpKind::Movea {
                     self.a[dst_reg as usize] = match size {
                         Size::Word => ((val as i16) as i32) as u32,
                         _ => val,
                     };
+                    self.advance_prefetch(bus)?;
+                } else if !A::IS_68030 && dst_mode != 0 {
+                    self.exec_move_mem_dst_68000(
+                        bus, inst_pc, mode, reg, dst_mode, dst_reg, size, val,
+                    )?;
                 } else {
                     let dst_ea = self.resolve_ea(bus, dst_mode, dst_reg, size)?;
                     let ccr = alu::nz_flags(val, size, self.sr);
                     self.set_ccr(ccr);
                     self.write_ea(bus, dst_ea, size, val)?;
+                    self.advance_prefetch(bus)?;
                 }
-                self.advance_prefetch(bus)?;
                 let cycles = 4
                     + ea_cycles(mode, reg, size, false)
                     + ea_cycles(dst_mode, dst_reg, size, true);
@@ -293,7 +323,7 @@ impl<A: M68kArch> CpuM68k<A> {
             OpKind::Negx | OpKind::Neg | OpKind::Not => {
                 let size = Size::from_bits(op >> 6).unwrap_or(Size::Word);
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
-                let val = self.read_ea(bus, ea, size)?;
+                let val = self.read_ea_checked(bus, ea, size, inst_pc, 0, mode, reg)?;
                 let (res, ccr) = match kind {
                     OpKind::Negx => {
                         let r = alu::negx(val, size, self.sr);
@@ -309,8 +339,13 @@ impl<A: M68kArch> CpuM68k<A> {
                     }
                 };
                 self.set_ccr(ccr);
-                self.write_ea(bus, ea, size, res)?;
-                self.advance_prefetch(bus)?;
+                if !A::IS_68030 && matches!(ea, ResolvedEa::Memory { .. }) {
+                    self.advance_prefetch(bus)?;
+                    self.write_ea_rmw_68000(bus, ea, size, res)?;
+                } else {
+                    self.write_ea(bus, ea, size, res)?;
+                    self.advance_prefetch(bus)?;
+                }
                 let cycles = unary_cycles(ea, mode, reg, size);
                 Ok((cycles, false, false))
             }
@@ -318,19 +353,24 @@ impl<A: M68kArch> CpuM68k<A> {
                 let size = Size::from_bits(op >> 6).unwrap_or(Size::Word);
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
                 if A::DUMMY_READ_ON_CLR_AND_MOVE_SR && matches!(ea, ResolvedEa::Memory { .. }) {
-                    let _ = self.read_ea(bus, ea, size)?;
+                    let _ = self.read_ea_checked(bus, ea, size, inst_pc, 0, mode, reg)?;
                 }
                 let ccr = (self.sr & sr::X) | sr::Z;
                 self.set_ccr(ccr);
-                self.write_ea(bus, ea, size, 0)?;
-                self.advance_prefetch(bus)?;
+                if !A::IS_68030 && matches!(ea, ResolvedEa::Memory { .. }) {
+                    self.advance_prefetch(bus)?;
+                    self.write_ea_rmw_68000(bus, ea, size, 0)?;
+                } else {
+                    self.write_ea(bus, ea, size, 0)?;
+                    self.advance_prefetch(bus)?;
+                }
                 let cycles = unary_cycles(ea, mode, reg, size);
                 Ok((cycles, false, false))
             }
             OpKind::Tst => {
                 let size = Size::from_bits(op >> 6).unwrap_or(Size::Word);
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
-                let val = self.read_ea(bus, ea, size)?;
+                let val = self.read_ea_checked(bus, ea, size, inst_pc, 0, mode, reg)?;
                 let ccr = alu::nz_flags(val, size, self.sr);
                 self.set_ccr(ccr);
                 self.advance_prefetch(bus)?;
@@ -363,8 +403,13 @@ impl<A: M68kArch> CpuM68k<A> {
                 let val = self.read_ea(bus, ea, Size::Byte)? as u8;
                 let r = alu::nbcd(val, self.sr);
                 self.set_ccr(r.ccr);
-                self.write_ea(bus, ea, Size::Byte, r.value)?;
-                self.advance_prefetch(bus)?;
+                if !A::IS_68030 && matches!(ea, ResolvedEa::Memory { .. }) {
+                    self.advance_prefetch(bus)?;
+                    self.write_ea(bus, ea, Size::Byte, r.value)?;
+                } else {
+                    self.write_ea(bus, ea, Size::Byte, r.value)?;
+                    self.advance_prefetch(bus)?;
+                }
                 let cycles = match ea {
                     ResolvedEa::DataReg(_) => 6,
                     _ => 8 + ea_cycles(mode, reg, Size::Byte, false),
@@ -407,10 +452,15 @@ impl<A: M68kArch> CpuM68k<A> {
                 }
                 let ea = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 if A::DUMMY_READ_ON_CLR_AND_MOVE_SR && matches!(ea, ResolvedEa::Memory { .. }) {
-                    let _ = self.read_ea(bus, ea, Size::Word)?;
+                    let _ = self.read_ea_checked(bus, ea, Size::Word, inst_pc, 0, mode, reg)?;
                 }
-                self.write_ea(bus, ea, Size::Word, u32::from(self.sr))?;
-                self.advance_prefetch(bus)?;
+                if !A::IS_68030 && matches!(ea, ResolvedEa::Memory { .. }) {
+                    self.advance_prefetch(bus)?;
+                    self.write_ea(bus, ea, Size::Word, u32::from(self.sr))?;
+                } else {
+                    self.write_ea(bus, ea, Size::Word, u32::from(self.sr))?;
+                    self.advance_prefetch(bus)?;
+                }
                 let cycles = match ea {
                     ResolvedEa::DataReg(_) => 6,
                     _ => 8 + ea_cycles(mode, reg, Size::Word, false),
@@ -429,7 +479,7 @@ impl<A: M68kArch> CpuM68k<A> {
             }
             OpKind::MoveToCcr => {
                 let ea = self.resolve_ea(bus, mode, reg, Size::Word)?;
-                let val = self.read_ea(bus, ea, Size::Word)? as u16;
+                let val = self.read_ea_checked(bus, ea, Size::Word, inst_pc, 0, mode, reg)? as u16;
                 self.set_ccr(val);
                 self.advance_prefetch(bus)?;
                 Ok((12 + ea_cycles(mode, reg, Size::Word, false), false, false))
@@ -441,9 +491,15 @@ impl<A: M68kArch> CpuM68k<A> {
                     return Ok((c, true, false));
                 }
                 let ea = self.resolve_ea(bus, mode, reg, Size::Word)?;
-                let val = self.read_ea(bus, ea, Size::Word)? as u16;
+                let val = self.read_ea_checked(bus, ea, Size::Word, inst_pc, 0, mode, reg)? as u16;
                 self.set_sr(val);
-                self.advance_prefetch(bus)?;
+                if !A::IS_68030 {
+                    // MC68000 re-fetches both prefetch words under the new privilege/FC level.
+                    self.pc = self.pc.wrapping_add(2);
+                    self.refill_prefetch(bus, false)?;
+                } else {
+                    self.advance_prefetch(bus)?;
+                }
                 Ok((12 + ea_cycles(mode, reg, Size::Word, false), false, false))
             }
             OpKind::Lea => {
@@ -454,8 +510,21 @@ impl<A: M68kArch> CpuM68k<A> {
             }
             OpKind::Pea => {
                 let addr = self.resolve_control_ea(bus, mode, reg)?;
-                self.push32(bus, addr)?;
-                self.advance_prefetch(bus)?;
+                if !A::IS_68030 {
+                    let abs_mode = mode == 7 && (reg == 0 || reg == 1);
+                    if !abs_mode {
+                        self.advance_prefetch(bus)?;
+                    }
+                    let sp = self.a[7].wrapping_sub(4);
+                    self.a[7] = sp;
+                    self.write_data32(bus, sp, addr)?;
+                    if abs_mode {
+                        self.advance_prefetch(bus)?;
+                    }
+                } else {
+                    self.push32(bus, addr)?;
+                    self.advance_prefetch(bus)?;
+                }
                 Ok((lea_cycles(mode, reg) + 8, false, false))
             }
             OpKind::MovemToMem => self.exec_movem_to_mem(bus, op, mode, reg),
@@ -466,7 +535,7 @@ impl<A: M68kArch> CpuM68k<A> {
                 let is_long = A::IS_68030 && ((op >> 6) & 7) == 4;
                 let size = if is_long { Size::Long } else { Size::Word };
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
-                let raw_bound = self.read_ea(bus, ea, size)?;
+                let raw_bound = self.read_ea_checked(bus, ea, size, inst_pc, 0, mode, reg)?;
                 let (dn, bound) = if is_long {
                     (self.d[rx] as i32, raw_bound as i32)
                 } else {
@@ -474,14 +543,20 @@ impl<A: M68kArch> CpuM68k<A> {
                 };
                 let x = self.sr & sr::X;
                 let ea_c = ea_cycles(mode, reg, size, false);
+                let sub_ovf = if is_long {
+                    dn.overflowing_sub(bound).1
+                } else {
+                    (dn as i16).overflowing_sub(bound as i16).1
+                };
                 if dn < 0 {
                     self.set_ccr(x | sr::N);
+                    let base = if dn > bound || sub_ovf { 38 } else { 40 };
                     let c = self.take_format2_exception(
                         bus,
                         vectors::CHK,
                         self.pc.wrapping_add(2),
                         inst_pc,
-                        40 + ea_c,
+                        base + ea_c,
                     );
                     Ok((c, true, false))
                 } else if dn > bound {
@@ -492,7 +567,7 @@ impl<A: M68kArch> CpuM68k<A> {
                         vectors::CHK,
                         self.pc.wrapping_add(2),
                         inst_pc,
-                        40 + ea_c,
+                        38 + ea_c,
                     );
                     Ok((c, true, false))
                 } else {
@@ -525,10 +600,17 @@ impl<A: M68kArch> CpuM68k<A> {
             OpKind::Link => {
                 let disp = (self.fetch_ext_word(bus)? as i16) as i32 as u32;
                 let sp = self.a[7].wrapping_sub(4);
-                self.a[7] = sp;
-                // On MC68000/MC68030, LINK A7 pushes the decremented A7 value.
-                let pushed = self.a[ry];
-                self.write_data32_predec(bus, sp, pushed)?;
+                // On MC68000, LINK A7 pushes the original (pre-decrement) A7 and writes high word first.
+                // On MC68020/MC68030, LINK A7 pushes the decremented A7 value.
+                let pushed = if A::IS_68030 {
+                    self.a[7] = sp;
+                    self.a[ry]
+                } else {
+                    let orig = self.a[ry];
+                    self.a[7] = sp;
+                    orig
+                };
+                self.write_data32(bus, sp, pushed)?;
                 self.a[ry] = sp;
                 self.a[7] = sp.wrapping_add(disp);
                 self.advance_prefetch(bus)?;
@@ -549,7 +631,9 @@ impl<A: M68kArch> CpuM68k<A> {
             }
             OpKind::Unlk => {
                 let sp = self.a[ry];
-                let restored = self.read_data32(bus, sp)?;
+                let restored = self
+                    .read_data32(bus, sp)
+                    .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 4))?;
                 self.a[7] = sp.wrapping_add(4);
                 self.a[ry] = restored;
                 self.advance_prefetch(bus)?;
@@ -614,7 +698,8 @@ impl<A: M68kArch> CpuM68k<A> {
             OpKind::Rts => {
                 let new_pc = self.pop32(bus)?;
                 self.pc = new_pc;
-                self.refill_prefetch(bus, false)?;
+                self.refill_prefetch(bus, false)
+                    .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(2), 12))?;
                 Ok((16, false, true))
             }
             OpKind::Rtr => {
@@ -622,20 +707,27 @@ impl<A: M68kArch> CpuM68k<A> {
                 let new_pc = self.pop32(bus)?;
                 self.set_ccr(new_ccr);
                 self.pc = new_pc;
-                self.refill_prefetch(bus, false)?;
+                self.refill_prefetch(bus, false)
+                    .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(2), 16))?;
                 Ok((20, false, true))
             }
             OpKind::Jmp => {
-                let (target, _) = self.resolve_jump_ea(bus, mode, reg)?;
+                let (target, ret_pc) = self.resolve_jump_ea(bus, mode, reg)?;
                 self.pc = target;
-                self.refill_prefetch(bus, false)?;
+                self.refill_prefetch(bus, false)
+                    .map_err(|f| f.with_addr_ctx(ret_pc, jmp_cycles(mode, reg) - 4))?;
                 Ok((jmp_cycles(mode, reg), false, true))
             }
             OpKind::Jsr => {
                 let (target, ret_pc) = self.resolve_jump_ea(bus, mode, reg)?;
                 // Fetch first word at target (checking odd PC) before pushing ret_pc.
-                let first_word = self.read_prog16(bus, target)?;
-                self.push32(bus, ret_pc)?;
+                let first_word = self
+                    .read_prog16(bus, target)
+                    .map_err(|f| f.with_addr_ctx(ret_pc, jmp_cycles(mode, reg) - 4))?;
+                // Real MC68000 pushes JSR return address high word first at SP-4, then low at SP-2.
+                let sp = self.a[7].wrapping_sub(4);
+                self.a[7] = sp;
+                self.write_data32(bus, sp, ret_pc)?;
                 let second_word = self.read_prog16(bus, target.wrapping_add(2))?;
                 self.pc = target;
                 self.ird = first_word;
@@ -658,15 +750,20 @@ impl<A: M68kArch> CpuM68k<A> {
                     Ok((8, false, false))
                 } else {
                     let ea = self.resolve_ea(bus, mode, reg, size)?;
-                    let dst = self.read_ea(bus, ea, size)?;
+                    let dst = self.read_ea_checked(bus, ea, size, inst_pc, 0, mode, reg)?;
                     let r = if is_sub {
                         alu::sub(dst, imm, size)
                     } else {
                         alu::add(dst, imm, size)
                     };
                     self.set_ccr(r.ccr);
-                    self.write_ea(bus, ea, size, r.value)?;
-                    self.advance_prefetch(bus)?;
+                    if !A::IS_68030 && matches!(ea, ResolvedEa::Memory { .. }) {
+                        self.advance_prefetch(bus)?;
+                        self.write_ea_rmw_68000(bus, ea, size, r.value)?;
+                    } else {
+                        self.write_ea(bus, ea, size, r.value)?;
+                        self.advance_prefetch(bus)?;
+                    }
                     let cycles = match (ea, size) {
                         (ResolvedEa::DataReg(_), Size::Long) => 8,
                         (ResolvedEa::DataReg(_), _) => 4,
@@ -683,8 +780,13 @@ impl<A: M68kArch> CpuM68k<A> {
                     let _ = self.read_ea(bus, ea, Size::Byte)?;
                 }
                 let val = if cond { 0xFF } else { 0x00 };
-                self.write_ea(bus, ea, Size::Byte, val)?;
-                self.advance_prefetch(bus)?;
+                if !A::IS_68030 && matches!(ea, ResolvedEa::Memory { .. }) {
+                    self.advance_prefetch(bus)?;
+                    self.write_ea(bus, ea, Size::Byte, val)?;
+                } else {
+                    self.write_ea(bus, ea, Size::Byte, val)?;
+                    self.advance_prefetch(bus)?;
+                }
                 let cycles = match ea {
                     ResolvedEa::DataReg(_) => {
                         if cond {
@@ -704,18 +806,38 @@ impl<A: M68kArch> CpuM68k<A> {
                     self.advance_prefetch(bus)?;
                     Ok((12, false, false))
                 } else {
+                    let base = self.pc.wrapping_add(2);
+                    let disp = (self.irc as i16) as i32 as u32;
+                    let target = base.wrapping_add(disp);
                     let next = (self.d[ry] as u16).wrapping_sub(1);
-                    self.write_d(ry, Size::Word, u32::from(next));
-                    if next != 0xFFFF {
-                        let base = self.pc.wrapping_add(2);
-                        let disp = (self.irc as i16) as i32 as u32;
-                        self.pc = base.wrapping_add(disp);
-                        self.refill_prefetch(bus, false)?;
-                        Ok((10, false, true))
+                    if !A::IS_68030 {
+                        // MC68000 speculatively fetches target word before committing Dn - 1.
+                        let first_word = self
+                            .read_prog16(bus, target)
+                            .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 6))?;
+                        self.write_d(ry, Size::Word, u32::from(next));
+                        if next != 0xFFFF {
+                            let second_word = self.read_prog16(bus, target.wrapping_add(2))?;
+                            self.pc = target;
+                            self.ird = first_word;
+                            self.irc = second_word;
+                            Ok((10, false, true))
+                        } else {
+                            let _ = self.fetch_ext_word(bus)?;
+                            self.advance_prefetch(bus)?;
+                            Ok((14, false, false))
+                        }
                     } else {
-                        let _ = self.fetch_ext_word(bus)?;
-                        self.advance_prefetch(bus)?;
-                        Ok((14, false, false))
+                        self.write_d(ry, Size::Word, u32::from(next));
+                        if next != 0xFFFF {
+                            self.pc = target;
+                            self.refill_prefetch(bus, false)?;
+                            Ok((10, false, true))
+                        } else {
+                            let _ = self.fetch_ext_word(bus)?;
+                            self.advance_prefetch(bus)?;
+                            Ok((14, false, false))
+                        }
                     }
                 }
             }
@@ -778,7 +900,8 @@ impl<A: M68kArch> CpuM68k<A> {
                         self.push32(bus, ret_pc)?;
                     }
                     self.pc = target;
-                    self.refill_prefetch(bus, false)?;
+                    self.refill_prefetch(bus, false)
+                        .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(2), 6))?;
                     let cycles = if kind == OpKind::Bsr { 18 } else { 10 };
                     Ok((cycles, false, true))
                 } else if disp8 == 0 {
@@ -804,7 +927,7 @@ impl<A: M68kArch> CpuM68k<A> {
             // ---- Group 8 / C: MULU / MULS / DIVU / DIVS ----
             OpKind::Mulu | OpKind::Muls => {
                 let ea = self.resolve_ea(bus, mode, reg, Size::Word)?;
-                let src = self.read_ea(bus, ea, Size::Word)? as u16;
+                let src = self.read_ea_checked(bus, ea, Size::Word, inst_pc, 0, mode, reg)? as u16;
                 let (prod, ccr, base_cycles) = if kind == OpKind::Mulu {
                     alu::mulu(self.d[rx], src, self.sr)
                 } else {
@@ -821,7 +944,8 @@ impl<A: M68kArch> CpuM68k<A> {
             }
             OpKind::Divu | OpKind::Divs => {
                 let ea = self.resolve_ea(bus, mode, reg, Size::Word)?;
-                let divisor = self.read_ea(bus, ea, Size::Word)? as u16;
+                let divisor =
+                    self.read_ea_checked(bus, ea, Size::Word, inst_pc, 0, mode, reg)? as u16;
                 let ea_c = ea_cycles(mode, reg, Size::Word, false);
                 let result = if kind == OpKind::Divu {
                     alu::divu(self.d[rx], divisor, self.sr)
@@ -871,7 +995,13 @@ impl<A: M68kArch> CpuM68k<A> {
                         alu::sbcd(dst, src, self.sr)
                     };
                     self.set_ccr(r.ccr);
-                    self.write_data8(bus, dst_addr, r.value as u8)?;
+                    if !A::IS_68030 {
+                        self.advance_prefetch(bus)?;
+                        self.write_data8(bus, dst_addr, r.value as u8)?;
+                    } else {
+                        self.write_data8(bus, dst_addr, r.value as u8)?;
+                        self.advance_prefetch(bus)?;
+                    }
                     18
                 } else {
                     let src = self.d[ry] as u8;
@@ -883,9 +1013,9 @@ impl<A: M68kArch> CpuM68k<A> {
                     };
                     self.set_ccr(r.ccr);
                     self.write_d(rx, Size::Byte, r.value);
+                    self.advance_prefetch(bus)?;
                     6
                 };
-                self.advance_prefetch(bus)?;
                 Ok((cycles, false, false))
             }
             OpKind::Pack => {
@@ -952,7 +1082,7 @@ impl<A: M68kArch> CpuM68k<A> {
                 let to_mem = opmode >= 4;
                 let size = Size::from_bits(opmode & 3).unwrap_or(Size::Word);
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
-                let ea_val = self.read_ea(bus, ea, size)?;
+                let ea_val = self.read_ea_checked(bus, ea, size, inst_pc, 0, mode, reg)?;
                 let dn_val = self.d[rx] & size.mask();
                 let (dst, src) = if to_mem {
                     (ea_val, dn_val)
@@ -979,11 +1109,17 @@ impl<A: M68kArch> CpuM68k<A> {
                 };
                 self.set_ccr(ccr);
                 if to_mem {
-                    self.write_ea(bus, ea, size, res)?;
+                    if !A::IS_68030 {
+                        self.advance_prefetch(bus)?;
+                        self.write_ea_rmw_68000(bus, ea, size, res)?;
+                    } else {
+                        self.write_ea(bus, ea, size, res)?;
+                        self.advance_prefetch(bus)?;
+                    }
                 } else {
                     self.write_d(rx, size, res);
+                    self.advance_prefetch(bus)?;
                 }
-                self.advance_prefetch(bus)?;
                 let ea_c = ea_cycles(mode, reg, size, false);
                 let cycles = if to_mem {
                     if size == Size::Long {
@@ -1008,13 +1144,18 @@ impl<A: M68kArch> CpuM68k<A> {
             OpKind::Eor => {
                 let size = Size::from_bits(op >> 6).unwrap_or(Size::Word);
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
-                let dst = self.read_ea(bus, ea, size)?;
+                let dst = self.read_ea_checked(bus, ea, size, inst_pc, 0, mode, reg)?;
                 let src = self.d[rx] & size.mask();
                 let res = (dst ^ src) & size.mask();
                 let ccr = alu::nz_flags(res, size, self.sr);
                 self.set_ccr(ccr);
-                self.write_ea(bus, ea, size, res)?;
-                self.advance_prefetch(bus)?;
+                if !A::IS_68030 && matches!(ea, ResolvedEa::Memory { .. }) {
+                    self.advance_prefetch(bus)?;
+                    self.write_ea_rmw_68000(bus, ea, size, res)?;
+                } else {
+                    self.write_ea(bus, ea, size, res)?;
+                    self.advance_prefetch(bus)?;
+                }
                 let cycles = match (ea, size) {
                     (ResolvedEa::DataReg(_), Size::Long) => 8,
                     (ResolvedEa::DataReg(_), _) => 4,
@@ -1026,7 +1167,7 @@ impl<A: M68kArch> CpuM68k<A> {
             OpKind::Cmp => {
                 let size = Size::from_bits(op >> 6).unwrap_or(Size::Word);
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
-                let src = self.read_ea(bus, ea, size)?;
+                let src = self.read_ea_checked(bus, ea, size, inst_pc, 0, mode, reg)?;
                 let ccr = alu::cmp(self.d[rx], src, size, self.sr);
                 self.set_ccr(ccr);
                 self.advance_prefetch(bus)?;
@@ -1040,7 +1181,7 @@ impl<A: M68kArch> CpuM68k<A> {
                     Size::Long
                 };
                 let ea = self.resolve_ea(bus, mode, reg, size)?;
-                let raw = self.read_ea(bus, ea, size)?;
+                let raw = self.read_ea_checked(bus, ea, size, inst_pc, 0, mode, reg)?;
                 let src = match size {
                     Size::Word => ((raw as i16) as i32) as u32,
                     _ => raw,
@@ -1074,21 +1215,59 @@ impl<A: M68kArch> CpuM68k<A> {
                 let is_mem = (op & 0x0008) != 0;
                 let is_add = kind == OpKind::Addx;
                 let cycles = if is_mem {
-                    let src_ea = self.resolve_ea(bus, 4, ry as u16, size)?;
-                    let src = self.read_ea(bus, src_ea, size)?;
-                    let dst_ea = self.resolve_ea(bus, 4, rx as u16, size)?;
-                    let dst = self.read_ea(bus, dst_ea, size)?;
-                    let r = if is_add {
-                        alu::addx(dst, src, size, self.sr)
+                    if !A::IS_68030 && size == Size::Long {
+                        // MC68000 ADDX.L/SUBX.L -(Ay), -(Ax) reads low words first (at An-2)
+                        // and leaves An unchanged if the initial low-word read faults.
+                        let src_lo_addr = self.a[ry].wrapping_sub(2);
+                        let src_lo = self
+                            .read_data16(bus, src_lo_addr)
+                            .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 6))?;
+                        let src_hi_addr = src_lo_addr.wrapping_sub(2);
+                        let src_hi = self.read_data16(bus, src_hi_addr)?;
+                        self.a[ry] = src_hi_addr;
+                        let src = (u32::from(src_hi) << 16) | u32::from(src_lo);
+
+                        let dst_lo_addr = self.a[rx].wrapping_sub(2);
+                        let dst_lo = self
+                            .read_data16(bus, dst_lo_addr)
+                            .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 14))?;
+                        let dst_hi_addr = dst_lo_addr.wrapping_sub(2);
+                        let dst_hi = self.read_data16(bus, dst_hi_addr)?;
+                        self.a[rx] = dst_hi_addr;
+                        let dst = (u32::from(dst_hi) << 16) | u32::from(dst_lo);
+
+                        let r = if is_add {
+                            alu::addx(dst, src, Size::Long, self.sr)
+                        } else {
+                            alu::subx(dst, src, Size::Long, self.sr)
+                        };
+                        self.set_ccr(r.ccr);
+                        // MC68000 ADDX.L/SUBX.L writes low word, prefetches next word, then writes high word.
+                        self.write_data16(bus, dst_hi_addr.wrapping_add(2), r.value as u16)?;
+                        self.advance_prefetch(bus)?;
+                        self.write_data16(bus, dst_hi_addr, (r.value >> 16) as u16)?;
+                        return Ok((30, false, false));
                     } else {
-                        alu::subx(dst, src, size, self.sr)
-                    };
-                    self.set_ccr(r.ccr);
-                    self.write_ea(bus, dst_ea, size, r.value)?;
-                    if size == Size::Long {
-                        30
-                    } else {
-                        18
+                        let src_ea = self.resolve_ea(bus, 4, ry as u16, size)?;
+                        let src = self
+                            .read_ea(bus, src_ea, size)
+                            .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 6))?;
+                        let dst_ea = self.resolve_ea(bus, 4, rx as u16, size)?;
+                        let dst = self
+                            .read_ea(bus, dst_ea, size)
+                            .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 10))?;
+                        let r = if is_add {
+                            alu::addx(dst, src, size, self.sr)
+                        } else {
+                            alu::subx(dst, src, size, self.sr)
+                        };
+                        self.set_ccr(r.ccr);
+                        self.write_ea(bus, dst_ea, size, r.value)?;
+                        if size == Size::Long {
+                            30
+                        } else {
+                            18
+                        }
                     }
                 } else {
                     let src = self.d[ry];
@@ -1111,10 +1290,39 @@ impl<A: M68kArch> CpuM68k<A> {
             }
             OpKind::Cmpm => {
                 let size = Size::from_bits(op >> 6).unwrap_or(Size::Word);
-                let src_ea = self.resolve_ea(bus, 3, ry as u16, size)?;
-                let src = self.read_ea(bus, src_ea, size)?;
-                let dst_ea = self.resolve_ea(bus, 3, rx as u16, size)?;
-                let dst = self.read_ea(bus, dst_ea, size)?;
+                let (src, dst) = if !A::IS_68030 && size == Size::Long {
+                    // MC68000 CMPM.L increments Ay/Ax by +2 per word read (even on fault).
+                    let src_hi_addr = self.a[ry];
+                    self.a[ry] = src_hi_addr.wrapping_add(2);
+                    let src_hi = self
+                        .read_data16(bus, src_hi_addr)
+                        .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 4))?;
+                    let src_lo_addr = self.a[ry];
+                    self.a[ry] = src_lo_addr.wrapping_add(2);
+                    let src_lo = self.read_data16(bus, src_lo_addr)?;
+
+                    let dst_hi_addr = self.a[rx];
+                    let dst_hi = self
+                        .read_data16(bus, dst_hi_addr)
+                        .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 12))?;
+                    let dst_lo = self.read_data16(bus, dst_hi_addr.wrapping_add(2))?;
+                    self.a[rx] = dst_hi_addr.wrapping_add(4);
+
+                    (
+                        (u32::from(src_hi) << 16) | u32::from(src_lo),
+                        (u32::from(dst_hi) << 16) | u32::from(dst_lo),
+                    )
+                } else {
+                    let src_ea = self.resolve_ea(bus, 3, ry as u16, size)?;
+                    let src = self
+                        .read_ea(bus, src_ea, size)
+                        .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 4))?;
+                    let dst_ea = self.resolve_ea(bus, 3, rx as u16, size)?;
+                    let dst = self
+                        .read_ea(bus, dst_ea, size)
+                        .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(4), 8))?;
+                    (src, dst)
+                };
                 let ccr = alu::cmp(dst, src, size, self.sr);
                 self.set_ccr(ccr);
                 self.advance_prefetch(bus)?;
@@ -1146,11 +1354,16 @@ impl<A: M68kArch> CpuM68k<A> {
                 let left = (op & 0x0100) != 0;
                 let kind_bits = ShiftKind::from_bits(op >> 9);
                 let ea = self.resolve_ea(bus, mode, reg, Size::Word)?;
-                let val = self.read_ea(bus, ea, Size::Word)?;
+                let val = self.read_ea_checked(bus, ea, Size::Word, inst_pc, 0, mode, reg)?;
                 let r = alu::shift_rotate(kind_bits, left, val, Size::Word, 1, self.sr);
                 self.set_ccr(r.ccr);
-                self.write_ea(bus, ea, Size::Word, r.value)?;
-                self.advance_prefetch(bus)?;
+                if !A::IS_68030 && matches!(ea, ResolvedEa::Memory { .. }) {
+                    self.advance_prefetch(bus)?;
+                    self.write_ea(bus, ea, Size::Word, r.value)?;
+                } else {
+                    self.write_ea(bus, ea, Size::Word, r.value)?;
+                    self.advance_prefetch(bus)?;
+                }
                 Ok((8 + ea_cycles(mode, reg, Size::Word, false), false, false))
             }
             OpKind::Bitfield => self.exec_bitfield(bus, op, mode, reg),
@@ -1189,7 +1402,8 @@ impl<A: M68kArch> CpuM68k<A> {
             let new_pc = self.pop32(bus)?;
             self.set_sr(new_sr);
             self.pc = new_pc;
-            self.refill_prefetch(bus, false)?;
+            self.refill_prefetch(bus, false)
+                .map_err(|f| f.with_addr_ctx(inst_pc.wrapping_add(2), 16))?;
             return Ok((20, false, true));
         }
 
@@ -2681,6 +2895,197 @@ impl<A: M68kArch> CpuM68k<A> {
         }
     }
 
+    /// Write back an MC68000 RMW memory result: byte/word normally, longword low-word-first.
+    #[inline]
+    fn write_ea_rmw_68000<B: BusM68k>(
+        &mut self,
+        bus: &mut B,
+        ea: ResolvedEa,
+        size: Size,
+        val: u32,
+    ) -> Result<(), CpuFault> {
+        match (ea, size) {
+            (ResolvedEa::Memory { addr, .. }, Size::Long) => {
+                self.write_data32_predec(bus, addr, val)
+            }
+            _ => self.write_ea(bus, ea, size, val),
+        }
+    }
+
+    /// Exact MC68000 `MOVE.B` / `MOVE.W` / `MOVE.L` memory destination write with authentic
+    /// hardware prefetch ordering, intermediate CCR visibility, `(An)+` / `-(An)` register commit
+    /// timing, and Group 0 Address Error `saved_pc` / pre-fault cycle counts.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_move_mem_dst_68000<B: BusM68k>(
+        &mut self,
+        bus: &mut B,
+        inst_pc: u32,
+        src_mode: u16,
+        src_reg: u16,
+        dst_mode: u16,
+        dst_reg: u16,
+        size: Size,
+        val: u32,
+    ) -> Result<(), CpuFault> {
+        let src_is_reg = src_mode <= 1;
+        let src_is_imm = src_mode == 7 && src_reg == 4;
+        let src_is_mem = !src_is_reg && !src_is_imm;
+        let src_ext_bytes = self.pc.wrapping_sub(inst_pc);
+        let src_cycles = ea_cycles(src_mode, src_reg, size, false);
+        let dreg = (dst_reg & 7) as usize;
+
+        if dst_mode == 4 {
+            let saved_pc = inst_pc.wrapping_add(4).wrapping_add(src_ext_bytes);
+            let pre_cycles = src_cycles + 8;
+            match size {
+                Size::Byte => {
+                    self.set_ccr(alu::nz_flags(val, Size::Byte, self.sr));
+                    self.advance_prefetch(bus)?;
+                    let addr = self.a[dreg].wrapping_sub(stack_aligned_step(dreg, Size::Byte));
+                    self.a[dreg] = addr;
+                    self.write_data8(bus, addr, val as u8)?;
+                }
+                Size::Word => {
+                    // MOVE.W <ea>, -(An): sets CCR and advances prefetch (updating IRD!) BEFORE
+                    // decrementing An and writing the destination word.
+                    self.set_ccr(alu::nz_flags(val, Size::Word, self.sr));
+                    self.advance_prefetch(bus)?;
+                    let addr = self.a[dreg].wrapping_sub(2);
+                    self.a[dreg] = addr;
+                    self.write_data16(bus, addr, val as u16)
+                        .map_err(|f| f.with_addr_ctx(saved_pc, pre_cycles))?;
+                }
+                Size::Long => {
+                    // MOVE.L <ea>, -(An): prefetches next IRC (keeping IRD = MOVE opcode), sets full
+                    // 32-bit CCR, then writes low word at An-2 before committing An -= 4.
+                    let next_irc = self.read_prog16(bus, self.pc.wrapping_add(4))?;
+                    self.set_ccr(alu::nz_flags(val, Size::Long, self.sr));
+                    let addr_lo = self.a[dreg].wrapping_sub(2);
+                    self.write_data16(bus, addr_lo, val as u16)
+                        .map_err(|f| f.with_addr_ctx(saved_pc, pre_cycles))?;
+                    let addr_hi = addr_lo.wrapping_sub(2);
+                    self.write_data16(bus, addr_hi, (val >> 16) as u16)?;
+                    self.a[dreg] = addr_hi;
+                    self.ird = self.irc;
+                    self.pc = self.pc.wrapping_add(2);
+                    self.irc = next_irc;
+                }
+            }
+            return Ok(());
+        }
+
+        // Non-predec memory destinations: resolve address without incrementing (An)+ yet.
+        // Memory-source MOVE to (xxx).l avoids prefetching past the low address word before write.
+        let dst_is_absl_mem_src = dst_mode == 7 && dst_reg == 1 && src_is_mem;
+        let addr = if dst_is_absl_mem_src {
+            let hi = self.irc;
+            let lo = self.read_prog16(bus, self.pc.wrapping_add(4))?;
+            (u32::from(hi) << 16) | u32::from(lo)
+        } else {
+            match dst_mode & 7 {
+                2 | 3 => self.a[dreg],
+                5 => {
+                    let disp = (self.fetch_ext_word(bus)? as i16) as i32 as u32;
+                    self.a[dreg].wrapping_add(disp)
+                }
+                6 => {
+                    let ext = self.fetch_ext_word(bus)?;
+                    self.compute_brief_indexed_ea(self.a[dreg], ext)
+                }
+                7 => match dreg {
+                    0 => (self.fetch_ext_word(bus)? as i16) as i32 as u32,
+                    1 => {
+                        let hi = self.fetch_ext_word(bus)?;
+                        let lo = self.fetch_ext_word(bus)?;
+                        (u32::from(hi) << 16) | u32::from(lo)
+                    }
+                    _ => 0,
+                },
+                _ => 0,
+            }
+        };
+
+        let dst_pre = match (dst_mode, dst_reg) {
+            (2 | 3, _) => 4,
+            (5, _) | (7, 0) => 8,
+            (6, _) => 10,
+            (7, 1) => {
+                if src_is_mem {
+                    8
+                } else {
+                    12
+                }
+            }
+            _ => 4,
+        };
+        let saved_pc = inst_pc
+            .wrapping_add(4)
+            .wrapping_add(src_ext_bytes)
+            .wrapping_add(if !src_is_mem && dst_mode == 7 && dst_reg == 1 {
+                2
+            } else {
+                0
+            });
+        let pre_cycles = src_cycles + dst_pre;
+
+        match size {
+            Size::Byte => {
+                self.set_ccr(alu::nz_flags(val, Size::Byte, self.sr));
+                self.write_data8(bus, addr, val as u8)?;
+                if dst_mode == 3 {
+                    self.a[dreg] = self.a[dreg].wrapping_add(stack_aligned_step(dreg, Size::Byte));
+                }
+            }
+            Size::Word => {
+                self.set_ccr(alu::nz_flags(val, Size::Word, self.sr));
+                self.write_data16(bus, addr, val as u16)
+                    .map_err(|f| f.with_addr_ctx(saved_pc, pre_cycles))?;
+                if dst_mode == 3 {
+                    self.a[dreg] = self.a[dreg].wrapping_add(2);
+                }
+            }
+            Size::Long => {
+                // Apply intermediate MC68000 MOVE.L CCR state visible if destination write faults.
+                if (src_is_reg || src_is_imm) && (dst_mode == 2 || dst_mode == 3) {
+                    // CCR remains unchanged on high-word write fault.
+                } else if (src_is_reg || src_is_imm) && (dst_mode == 5 || dst_mode == 6) {
+                    // N and Z updated from 32-bit value, V and C preserved until write finishes.
+                    let mut ccr = self.sr & (sr::X | sr::V | sr::C);
+                    if (val & 0x8000_0000) != 0 {
+                        ccr |= sr::N;
+                    }
+                    if val == 0 {
+                        ccr |= sr::Z;
+                    }
+                    self.set_ccr(ccr);
+                } else if src_is_mem
+                    && (dst_mode == 2 || dst_mode == 3 || (dst_mode == 7 && dst_reg == 1))
+                {
+                    // Low-word ALU flags temporarily held in CCR before high-word write.
+                    self.set_ccr(alu::nz_flags(val & 0xFFFF, Size::Word, self.sr));
+                } else {
+                    self.set_ccr(alu::nz_flags(val, Size::Long, self.sr));
+                }
+
+                self.write_data16(bus, addr, (val >> 16) as u16)
+                    .map_err(|f| f.with_addr_ctx(saved_pc, pre_cycles))?;
+                self.write_data16(bus, addr.wrapping_add(2), val as u16)?;
+                self.set_ccr(alu::nz_flags(val, Size::Long, self.sr));
+                if dst_mode == 3 {
+                    self.a[dreg] = self.a[dreg].wrapping_add(4);
+                }
+            }
+        }
+
+        if dst_is_absl_mem_src {
+            self.pc = self.pc.wrapping_add(6);
+            self.refill_prefetch(bus, false)?;
+        } else {
+            self.advance_prefetch(bus)?;
+        }
+        Ok(())
+    }
+
     /// Execute `MOVEM.W/L <list>, <ea>` (register-to-memory) with exact MC68000
     /// pre-decrement mask order (`A7..A0, D7..D0`) and initial-`An` self-store semantics.
     fn exec_movem_to_mem<B: BusM68k>(
@@ -2697,6 +3102,14 @@ impl<A: M68kArch> CpuM68k<A> {
         };
         let mask = self.fetch_ext_word(bus)?;
         let start_addr = self.resolve_control_ea(bus, mode, reg)?;
+        let fault_pc = self.pc.wrapping_add(4);
+        let base = match mode {
+            2 | 4 => 8,
+            5 => 12,
+            6 => 14,
+            7 if reg == 0 => 12,
+            _ => 16,
+        };
         let mut count = 0u32;
 
         if mode == 4 {
@@ -2707,11 +3120,13 @@ impl<A: M68kArch> CpuM68k<A> {
                     match size {
                         Size::Word => {
                             cur = cur.wrapping_sub(2);
-                            self.write_data16(bus, cur, val as u16)?;
+                            self.write_data16(bus, cur, val as u16)
+                                .map_err(|f| f.with_addr_ctx(fault_pc, base))?;
                         }
                         _ => {
                             cur = cur.wrapping_sub(4);
-                            self.write_data32_predec(bus, cur, val)?;
+                            self.write_data32_predec(bus, cur, val)
+                                .map_err(|f| f.with_addr_ctx(fault_pc, base))?;
                         }
                     }
                     count += 1;
@@ -2725,11 +3140,13 @@ impl<A: M68kArch> CpuM68k<A> {
                     let val = if i < 8 { self.d[i] } else { self.a[i - 8] };
                     match size {
                         Size::Word => {
-                            self.write_data16(bus, cur, val as u16)?;
+                            self.write_data16(bus, cur, val as u16)
+                                .map_err(|f| f.with_addr_ctx(fault_pc, base))?;
                             cur = cur.wrapping_add(2);
                         }
                         _ => {
-                            self.write_data32(bus, cur, val)?;
+                            self.write_data32(bus, cur, val)
+                                .map_err(|f| f.with_addr_ctx(fault_pc, base))?;
                             cur = cur.wrapping_add(4);
                         }
                     }
@@ -2739,19 +3156,12 @@ impl<A: M68kArch> CpuM68k<A> {
         }
 
         self.advance_prefetch(bus)?;
-        let base = match mode {
-            2 | 4 => 8,
-            5 => 12,
-            6 => 14,
-            7 if reg == 0 => 12,
-            _ => 16,
-        };
         let per_reg = if size == Size::Long { 8 } else { 4 };
         Ok((base + count * per_reg, false, false))
     }
 
     /// Execute `MOVEM.W/L <ea>, <list>` (memory-to-register) with exact MC68000 sign-extension,
-    /// `(An)+` self-load precedence, and extra trailing word read.
+    /// `(An)+` final pointer update, and extra trailing word read.
     fn exec_movem_to_reg<B: BusM68k>(
         &mut self,
         bus: &mut B,
@@ -2766,18 +3176,35 @@ impl<A: M68kArch> CpuM68k<A> {
         };
         let mask = self.fetch_ext_word(bus)?;
         let mut cur = self.resolve_control_ea(bus, mode, reg)?;
+        let fault_pc = self.pc.wrapping_add(4);
+        let is_prog = mode == 7 && (reg == 2 || reg == 3);
+        let base = match mode {
+            2 | 3 => 12,
+            5 => 16,
+            6 => 18,
+            7 if reg == 0 || reg == 2 => 16,
+            7 if reg == 3 => 18,
+            _ => 20,
+        };
+        let fault_pre = base - 4;
         let mut count = 0u32;
 
         for i in 0..16usize {
             if (mask & (1u16 << i)) != 0 {
                 let val = match size {
                     Size::Word => {
-                        let w = self.read_data16(bus, cur)?;
+                        let w = self.read_data16(bus, cur).map_err(|f| {
+                            f.with_is_program(is_prog)
+                                .with_addr_ctx(fault_pc, fault_pre)
+                        })?;
                         cur = cur.wrapping_add(2);
                         ((w as i16) as i32) as u32
                     }
                     _ => {
-                        let l = self.read_data32(bus, cur)?;
+                        let l = self.read_data32(bus, cur).map_err(|f| {
+                            f.with_is_program(is_prog)
+                                .with_addr_ctx(fault_pc, fault_pre)
+                        })?;
                         cur = cur.wrapping_add(4);
                         l
                     }
@@ -2793,23 +3220,19 @@ impl<A: M68kArch> CpuM68k<A> {
 
         // MC68000 performs one extra trailing word read after the last transferred register.
         if !A::IS_68030 {
-            let _ = self.read_data16(bus, cur)?;
+            let _ = self.read_data16(bus, cur).map_err(|f| {
+                f.with_is_program(is_prog)
+                    .with_addr_ctx(fault_pc, fault_pre)
+            })?;
         }
 
-        // For (An)+, update An ONLY if An itself was not loaded from the register list.
-        if mode == 3 && (mask & (1u16 << (8 + reg))) == 0 {
+        // On MC68000, (An)+ always updates An to the final incremented address at the end
+        // of MOVEM (overwriting An even if An appeared in the register list).
+        if mode == 3 && (!A::IS_68030 || (mask & (1u16 << (8 + reg))) == 0) {
             self.a[reg as usize] = cur;
         }
 
         self.advance_prefetch(bus)?;
-        let base = match mode {
-            2 | 3 => 12,
-            5 => 16,
-            6 => 18,
-            7 if reg == 0 || reg == 2 => 16,
-            7 if reg == 3 => 18,
-            _ => 20,
-        };
         let per_reg = if size == Size::Long { 8 } else { 4 };
         Ok((base + count * per_reg, false, false))
     }
