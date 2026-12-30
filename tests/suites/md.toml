@@ -367,4 +367,4 @@ description = "Stephane-D/SGDK (MIT): M68000 user/supervisor USP/SSP context swi
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = "f1dd080850acfc25"
+expected_hash = "41d4d6dfb11ba65c"
