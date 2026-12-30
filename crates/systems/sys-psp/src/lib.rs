@@ -44,6 +44,10 @@ pub use loader::{
     SFO_MAGIC,
 };
 pub use machine::{PspMachine, PspSchedulerState, PSP_SCHEMA_VERSION};
+#[cfg(feature = "native-jit")]
+pub use wasmulator_cpu_mips_allegrex::{
+    AllegrexNativeJitBackend, AllegrexNativeJitCpu, AllegrexNativeJitStats,
+};
 pub use profile::{
     clamp_3d_scale, clamp_ram_mb, firmware_ids, media_slots, PspConfig, PSP_AUDIO_SAMPLE_RATE_HZ,
     PSP_AUDIO_SAMPLE_RATE_HZ_EXACT, PSP_DEFAULT_CPU_CLOCK_HZ, PSP_DEFAULT_RAM_MB, PSP_DESCRIPTOR,

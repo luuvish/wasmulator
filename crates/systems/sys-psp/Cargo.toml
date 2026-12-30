@@ -11,6 +11,10 @@ description = "Clean-room PSP system engine (Allegrex MIPS32 R2 + FPU + VFPU, St
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+native-jit = ["wasmulator-cpu-mips-allegrex/native-jit"]
+
 [dependencies]
 wasmulator-core-api = { workspace = true }
 wasmulator-cpu-mips-allegrex = { workspace = true, features = ["serde", "std"] }

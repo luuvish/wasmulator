@@ -12,9 +12,12 @@ default = ["alloc"]
 alloc = []
 std = ["alloc"]
 serde = ["dep:serde"]
+native-jit = ["std", "dep:wasmulator-runtime-jit", "dep:wasmulator-runtime-native-jit"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
+wasmulator-runtime-jit = { workspace = true, optional = true }
+wasmulator-runtime-native-jit = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

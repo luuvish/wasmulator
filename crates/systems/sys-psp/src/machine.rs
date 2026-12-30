@@ -21,6 +21,8 @@ use wasmulator_core_api::{
     MemoryBlockStorage, ResetKind, SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor,
     SystemId, CANONICAL_SAMPLE_RATE_HZ,
 };
+#[cfg(feature = "native-jit")]
+use wasmulator_cpu_mips_allegrex::AllegrexNativeJitBackend;
 use wasmulator_cpu_mips_allegrex::{
     AllegrexCpu, AllegrexState, BlockExecutor, EmbeddedWasmRunner, WasmJitBackend,
 };
@@ -101,6 +103,10 @@ pub struct PspMachine {
     pub(crate) config: PspConfig,
     pub(crate) cpu: AllegrexCpu,
     pub(crate) jit: WasmJitBackend<EmbeddedWasmRunner>,
+    #[cfg(feature = "native-jit")]
+    pub(crate) native_jit: AllegrexNativeJitBackend,
+    #[cfg(feature = "native-jit")]
+    use_native_jit: bool,
     pub(crate) bus: PspBus,
     resampler: DrcResampler,
     ms0_storage: Option<Box<dyn BlockStorage>>,
@@ -136,6 +142,20 @@ impl PspMachine {
         Self::with_config(PspConfig::for_wasm())
     }
 
+    /// Creates a new PSP machine with Stage 2B native Cranelift JIT enabled.
+    #[cfg(feature = "native-jit")]
+    pub fn new_with_native_jit() -> Self {
+        Self::with_config_native_jit(PspConfig::default())
+    }
+
+    /// Creates a new PSP machine with explicit [`PspConfig`] and Stage 2B native Cranelift JIT enabled.
+    #[cfg(feature = "native-jit")]
+    pub fn with_config_native_jit(config: PspConfig) -> Self {
+        let mut machine = Self::with_config(config);
+        machine.set_native_jit_enabled(true);
+        machine
+    }
+
     /// Creates a new PSP machine with explicit [`PspConfig`].
     pub fn with_config(config: PspConfig) -> Self {
         let bus = PspBus::new(config);
@@ -143,6 +163,10 @@ impl PspMachine {
             config,
             cpu: AllegrexCpu::new(),
             jit: WasmJitBackend::new(),
+            #[cfg(feature = "native-jit")]
+            native_jit: AllegrexNativeJitBackend::new(),
+            #[cfg(feature = "native-jit")]
+            use_native_jit: false,
             bus,
             resampler: DrcResampler::new(DrcConfig::new(
                 PSP_AUDIO_SAMPLE_RATE_HZ_EXACT,
@@ -229,6 +253,37 @@ impl PspMachine {
         self.bus.config.use_wasm_jit = enabled;
     }
 
+    /// Enables or disables Stage 2B native Cranelift JIT execution (`AllegrexNativeJitBackend`).
+    #[cfg(feature = "native-jit")]
+    #[inline]
+    pub fn set_native_jit_enabled(&mut self, enabled: bool) {
+        if enabled != self.use_native_jit {
+            self.native_jit.invalidate_all();
+        }
+        self.use_native_jit = enabled;
+    }
+
+    /// Returns `true` when Stage 2B native Cranelift JIT execution is enabled.
+    #[cfg(feature = "native-jit")]
+    #[inline]
+    pub const fn native_jit_enabled(&self) -> bool {
+        self.use_native_jit
+    }
+
+    /// Returns an immutable reference to the Stage 2B native Cranelift JIT backend.
+    #[cfg(feature = "native-jit")]
+    #[inline]
+    pub const fn native_jit(&self) -> &AllegrexNativeJitBackend {
+        &self.native_jit
+    }
+
+    /// Returns a mutable reference to the Stage 2B native Cranelift JIT backend.
+    #[cfg(feature = "native-jit")]
+    #[inline]
+    pub fn native_jit_mut(&mut self) -> &mut AllegrexNativeJitBackend {
+        &mut self.native_jit
+    }
+
     /// Enables or disables deterministic headless auto-confirmation of `sceUtility` dialogs.
     #[inline]
     pub fn set_headless_utility_auto_confirm(&mut self, enabled: bool) {
@@ -303,6 +358,8 @@ impl PspMachine {
     fn boot_current_source(&mut self) -> Result<(), CoreError> {
         self.cpu.reset();
         self.jit.invalidate_all();
+        #[cfg(feature = "native-jit")]
+        self.native_jit.invalidate_all();
         self.bus.reset();
 
         let (elf_bytes, args_str, sfo, fp) = match &self.boot_source {
@@ -360,6 +417,8 @@ impl PspMachine {
 
         self.cpu.invalidate_all();
         self.jit.invalidate_all();
+        #[cfg(feature = "native-jit")]
+        self.native_jit.invalidate_all();
         self.bus.mem.mark_all_dirty();
         self.bus.mem.full_icache_dirty = false;
         self.bus.mem.smc_any = false;
@@ -372,6 +431,8 @@ impl PspMachine {
         if self.bus.mem.full_icache_dirty {
             self.cpu.invalidate_all();
             self.jit.invalidate_all();
+            #[cfg(feature = "native-jit")]
+            self.native_jit.invalidate_all();
             self.bus.mem.full_icache_dirty = false;
             self.bus.mem.smc_any = false;
             self.bus.mem.smc_pages.fill(0);
@@ -401,6 +462,13 @@ impl PspMachine {
                     self.jit.invalidate_page(0x4800_0000 | offset);
                     self.jit.invalidate_page(0x8800_0000 | offset);
                     self.jit.invalidate_page(0xA800_0000 | offset);
+                }
+                #[cfg(feature = "native-jit")]
+                if self.use_native_jit {
+                    self.native_jit.invalidate_page(va);
+                    self.native_jit.invalidate_page(0x4800_0000 | offset);
+                    self.native_jit.invalidate_page(0x8800_0000 | offset);
+                    self.native_jit.invalidate_page(0xA800_0000 | offset);
                 }
             }
         }
@@ -603,6 +671,17 @@ impl Machine for PspMachine {
                 (max_frame_cycles - total_cycles).min(u64::from(CPU_QUANTUM_CYCLES)) as u32;
             self.bus.hle.should_yield = false;
 
+            #[cfg(feature = "native-jit")]
+            let ran = if self.use_native_jit {
+                self.cpu
+                    .step_with_executor(&mut self.native_jit, &mut self.bus, rem_cycles)
+            } else if self.config.use_wasm_jit {
+                self.cpu
+                    .step_with_executor(&mut self.jit, &mut self.bus, rem_cycles)
+            } else {
+                self.cpu.step_block(&mut self.bus, rem_cycles)
+            };
+            #[cfg(not(feature = "native-jit"))]
             let ran = if self.config.use_wasm_jit {
                 self.cpu
                     .step_with_executor(&mut self.jit, &mut self.bus, rem_cycles)
@@ -729,6 +808,17 @@ impl Machine for PspMachine {
             if !has_bp {
                 let rem = (max_cycles - cycles).min(CPU_QUANTUM_CYCLES);
                 self.bus.hle.should_yield = false;
+                #[cfg(feature = "native-jit")]
+                let ran = if self.use_native_jit {
+                    self.cpu
+                        .step_with_executor(&mut self.native_jit, &mut self.bus, rem)
+                } else if self.config.use_wasm_jit {
+                    self.cpu
+                        .step_with_executor(&mut self.jit, &mut self.bus, rem)
+                } else {
+                    self.cpu.step_block(&mut self.bus, rem)
+                };
+                #[cfg(not(feature = "native-jit"))]
                 let ran = if self.config.use_wasm_jit {
                     self.cpu
                         .step_with_executor(&mut self.jit, &mut self.bus, rem)
@@ -1059,6 +1149,8 @@ impl Machine for PspMachine {
 
         self.cpu.load_state(cpu_state);
         self.jit.invalidate_all();
+        #[cfg(feature = "native-jit")]
+        self.native_jit.invalidate_all();
 
         self.bus.ge = ge;
         self.bus.audio.load_state(&mixer_snap);
